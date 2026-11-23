@@ -181,6 +181,28 @@ test("a settings file that cannot be checked, for any cause but its absence, fai
   assert.deepEqual(failures.map(({ source, error }) => [source, error.code ?? error]), [["droid", "ENAMETOOLONG"]]);
 });
 
+test("a settings file over 1 MiB is not read: its total and model are unknown (unmetered), its calls still count", async (t) => {
+  const MiB = 1024 * 1024;
+  // A settings file of exactly `size` bytes, its total and model as any other's.
+  const sized = (size) => {
+    const base = { model: "claude-fixture-1", tokenUsage: tokens(300, 40), pad: "" };
+    return JSON.stringify({ ...base, pad: "x".repeat(size - JSON.stringify(base).length) });
+  };
+  const at = async (size) => {
+    const home = await tempHome(t);
+    const file = await writeJsonl(droidFile(home), opening);
+    await writeFile(settingsOf(file), sized(size));
+    const [line] = await parseHome(home, { sources: ["droid"], catalog: false });
+    const session = await readSession(file, "droid");
+    return { line, session };
+  };
+  const fits = await at(MiB);
+  assert.deepEqual([fits.line.calls, fits.line.tokens.input, fits.session.model], [2, 300, "anthropic/claude-fixture-1"], "1 MiB exactly is read");
+  const over = await at(MiB + 1);
+  assert.deepEqual([over.line.calls, over.line.tokens.input, over.line.cost, over.session.model], [2, 0, null, undefined]);
+  assert.ok(over.session.turns.filter((turn) => turn.role === "assistant").every((turn) => turn.usage === undefined), "unmetered, not 0 tokens");
+});
+
 test("droidSessionId: session_start's id, else the file's name; the reader and serve read it alike", async (t) => {
   assert.equal(droidSessionId(`/x/${FORK}.jsonl`, start(PARENT)), PARENT);
   assert.equal(droidSessionId(`/x/${FORK}.jsonl`), FORK);

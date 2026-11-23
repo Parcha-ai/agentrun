@@ -72,7 +72,7 @@ total (`tokenUsage`, its own calls alone; `inclusiveTokenUsage` is not read, as 
 latest `model`, read whole on each read. That total goes on the session's last request, the others 0 and marked
 `folded: true` (their tokens are counted in that later request: known, not unknown), or on a request of its own when
 the transcript holds none and the total is not all zeros (a fork that made no request of its own adds none). A settings
-file that cannot be checked for any cause but its absence fails the read. So:
+file that cannot be checked for any cause but its absence fails the read; one over 1 MiB is not read (unmetered). So:
 
 - A session with no settings file, or one with no `tokenUsage`, is unmetered: its requests have no usage, and cost
   `null`.

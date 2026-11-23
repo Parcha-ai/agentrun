@@ -134,8 +134,13 @@ const spec: LineSource<"droid", undefined> = {
   idOf: (file) => droidSessionId(file),
 };
 
+/** The most a settings file may hold to be read: Droid's is a few hundred bytes. A larger one is left unread, so a
+ *  file in its place cannot make a read take any size of memory. */
+const MAX_SETTINGS_BYTES = 1024 * 1024;
+
 /** What the settings file beside `file` holds, read whole: the session's total and its model id (counts and an id, no
- *  text). Nothing when there is none, it is no regular file, or it is not whole JSON (being written). */
+ *  text). Nothing when there is none, it is no regular file, it is over MAX_SETTINGS_BYTES (its total and model
+ *  unknown: unmetered), or it is not whole JSON (being written). */
 async function settingsOf(file: string): Promise<{ usage?: Usage; model?: string; read: number }> {
   const path = `${file.replace(/\.jsonl$/, "")}.settings.json`;
   // No file there is no settings; any other failure is the read's.
@@ -143,7 +148,7 @@ async function settingsOf(file: string): Promise<{ usage?: Usage; model?: string
     if (error.code === "ENOENT" || error.code === "ENOTDIR") return null;
     throw error;
   });
-  if (!stats?.isFile()) return { read: 0 };
+  if (!stats?.isFile() || stats.size > MAX_SETTINGS_BYTES) return { read: 0 };
   const bytes = await readFile(path).catch((error: NodeJS.ErrnoException) => {
     if (error.code === "ENOENT") return undefined;
     throw error;
