@@ -539,7 +539,7 @@ test("a dumped value whose name is a key's is cut where the answer says it bare:
   const { doc, body } = await exported(dumpThenAnswer("env", `HOME=/root\nAPP_TOKEN=${token}`, answer));
   assert.deepEqual(cutsAt(doc, "/rows/1/tool_result_preview").map((cut) => cut.kind), ["dump"], JSON.stringify(doc.cuts));
   assert.ok(!body.includes(token), "the token is carried");
-  assert.equal(valueAt(doc, "/rows/2/text"), "Found it: the token is [redacted:held].");
+  assert.equal(valueAt(doc, "/rows/2/text"), "Found it: the token is [redacted:held-value].");
 });
 
 // Over-cut control: a dumped value whose name is no key's is held only as its assignment, so the same text alone
