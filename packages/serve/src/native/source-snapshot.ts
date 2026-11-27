@@ -1,9 +1,10 @@
-/** Source-side exporter. No service, native CLI, model or network calls; credentials are never copied/exported. */
+/** Source-side exporter. One-off deployment may privately verify native account policy; no model task runs and
+ * source credentials are never copied or exported. Ordinary snapshot capture remains local filesystem only. */
 import { constants } from "node:fs";
-import { open, opendir, mkdtemp, mkdir, readlink, rm, writeFile, type FileHandle } from "node:fs/promises";
+import { open, opendir, mkdtemp, mkdir, readlink, lstat, rm, writeFile, type FileHandle } from "node:fs/promises";
 import { createHash } from "node:crypto";
 import { spawn } from "node:child_process";
-import { basename, dirname, isAbsolute, join, relative, resolve, sep } from "node:path";
+import { basename, dirname, isAbsolute, join, posix, relative, resolve, sep } from "node:path";
 import { tmpdir } from "node:os";
 import { parse as toml } from "smol-toml";
 import { parseDocument } from "yaml";
@@ -11,7 +12,10 @@ import { secretsIn, keyShaped } from "../secret-cut.js";
 import { secretShapes, valueMatcher } from "../learn/secrets.js";
 import type { SourceSnapshot, SourceSnapshotOptions, SourceSnapshotEntry } from "./source-snapshot-types.js";
 import { removeOwnedCaptureHooks } from "./source-capture-hooks.js";
-import { sourceRuntimeProtocol } from "./source-snapshot-types.js";
+import { sourceRuntimeProtocol, SOURCE_NATIVE_EXCLUSIONS } from "./source-snapshot-types.js";
+import { sourceCodexSetting, sourceCodexNativeProjection, sourceCodexInactiveHookState } from "./source-codex-config.js";
+import { portableRemoteMcp } from "./source-mcp-remote.js";
+import { inspectCodexPolicyAccount, codexPolicyEvidence } from "./source-codex-policy.js";
 import { isNativeRuntime } from "./runtimes.js";
 import { SOURCE_CODEX_FEATURES, SOURCE_CODEX_VERSIONS, sourceNativeTools } from "./source-runtime-tools.js";
 import { claudeMcpSelector, nativeToolNames, selectedMcpServer, sourceMcpSelection } from "./source-mcp-selection.js";
@@ -82,6 +86,7 @@ class Reader {
   readonly records = new Map<string, { stamp: string; identity: string; bytes?: Buffer; names?: string[] } | null>();
   readonly refreshableFiles = new Set<string>();
   readonly refreshableDirectories = new Set<string>();
+  private readonly skillLinks = new Map<string, { target: string; stamp: string }>();
   readonly policyStamps = new Map<string, string | null>();
   private readonly accountStamps = new Map<string, string>();
   private readonly checkedContents = new Map<string, string>();
@@ -104,12 +109,47 @@ class Reader {
     if (process.platform === "darwin") this.portable = new PosixSourceReader(this.deadline, options.signal);
   }
   private open(path: string): Promise<SourceHandle> { return this.portable ? this.portable.open(path, this.options.expectedRoots) : noLinks(path, this.options.expectedRoots); }
+  private async link(path: string): Promise<{ target: string; stamp: string } | null> {
+    const parent = await this.open(dirname(path));
+    try {
+      if (parent instanceof PosixSourceHandle) return await parent.link(basename(path));
+      const anchored = `/proc/self/fd/${parent.fd}/${basename(path)}`;
+      let before;
+      try { before = await lstat(anchored); } catch (error) { if ((error as NodeJS.ErrnoException).code === "ENOENT") return null; throw error; }
+      if (!before.isSymbolicLink()) return null;
+      const target = await readlink(anchored), stamp = signature(before);
+      if (signature(await lstat(anchored)) !== stamp) throw new SourceSnapshotError("source_changed", "A selected skill link changed during capture.");
+      return { target, stamp };
+    } finally { await parent.close(); }
+  }
+  /** Resolve only explicitly selected skill paths. Every link is read relative to a held parent descriptor,
+   * targets stay inside the existing grant, and the link itself is checked again before publication. */
+  async skillPath(path: string, depth = 0): Promise<string> {
+    this.check(); path = resolve(path);
+    if (depth > 40 || !this.granted(path)) throw new SourceSnapshotError("source_unavailable", "A skill link exceeds the approved source closure.");
+    let handle: SourceHandle | undefined;
+    try { handle = await this.open(path); return path; }
+    catch (error) {
+      if (error instanceof SourceSnapshotError || !["ELOOP", "ENOTDIR"].includes((error as NodeJS.ErrnoException).code ?? "")) throw error;
+    } finally { await handle?.close(); }
+    const parent = await this.skillPath(dirname(path), depth + 1), candidate = join(parent, basename(path)), link = await this.link(candidate);
+    if (!link) return candidate;
+    const previous = this.skillLinks.get(candidate);
+    if (previous && canonical(previous) !== canonical(link)) throw new SourceSnapshotError("source_changed", "A selected skill link changed during capture.");
+    this.skillLinks.set(candidate, link);
+    if (this.skillLinks.size > this.limits.files) throw new SourceSnapshotError("limit", "The skill closure contains too many links.");
+    return this.skillPath(resolve(parent, link.target), depth + 1);
+  }
   async names(handle: SourceHandle): Promise<string[]> {
     if (handle instanceof PosixSourceHandle) return handle.names(this.limits.files);
     const names: string[] = [], directory = await opendir(`/proc/self/fd/${handle.fd}`, { bufferSize: 16 });
     try { for (;;) { const entry = await directory.read(); if (!entry) break; names.push(entry.name); if (names.length > this.limits.files) throw new SourceSnapshotError("limit", "A source directory exceeds the file limit."); } }
     finally { await directory.close(); }
     return names;
+  }
+  async isDirectory(path: string): Promise<boolean> {
+    this.check(); const handle = await this.open(path);
+    try { return (await handle.stat()).isDirectory(); } finally { await handle.close(); }
   }
   async verifyRoots() {
     for (const root of this.options.expectedRoots ?? []) {
@@ -192,6 +232,11 @@ class Reader {
       if (!old !== !current || (old && current && ((!refreshed && old.stamp !== current.stamp) || (old.bytes ? !current.bytes?.equals(old.bytes) : canonical(old.names) !== canonical(current.names)))))
         throw new SourceSnapshotError("source_changed", "Source content changed during export; retry from fresh discovery.");
     }
+    for (const [path, expected] of this.skillLinks) {
+      let current;
+      try { current = await this.link(path); } catch { throw new SourceSnapshotError("source_changed", "A selected skill link changed during capture."); }
+      if (canonical(current) !== canonical(expected)) throw new SourceSnapshotError("source_changed", "A selected skill link changed during capture.");
+    }
   }
   /** A separate private read: never puts credentials in records, blobs, provenance or diagnostics.
    * The descriptor, bytes fingerprint and classification are checked again before publication. */
@@ -212,6 +257,8 @@ class Reader {
         if (fresh && this.accountStamps.get(path) !== stamp + ":" + canonical(projection)) throw new SourceSnapshotError("source_changed", "Source account metadata changed during export.");
         if (fresh && sourceAccountContainsSecret(bytes.subarray(0, offset), function* (contents: Iterable<string>) { if (metadata) yield metadata; yield* contents; }(this.checkedContents.values()), this.options.target.runtime))
           throw new SourceSnapshotError("source_unavailable", "Source content contains a native credential and cannot be exported.");
+        await inspectCodexPolicyAccount(this.options, bytes.subarray(0, offset), fresh);
+        if (signature(await handle.stat()) !== signature(before)) throw new SourceSnapshotError("source_changed", "Source account metadata changed during policy inspection.");
       } else {
         if (sourceRuntimeProtocol(this.options.target.runtime) === "pi-settings") throw new SourceSnapshotError("source_unavailable", "Pi authentication metadata exceeds its private inspection bound.");
         projection = sourceAccountMetadata(new Uint8Array(65_537));
@@ -309,6 +356,8 @@ async function git(reader: Reader, args: string[], max = reader.limits.gitBytes)
 export async function exportSourceSnapshot(options: SourceSnapshotOptions): Promise<SourceSnapshot> {
   if (process.platform !== "linux" && process.platform !== "darwin") throw new SourceSnapshotError("unsupported_platform", "Whole-setup capture requires Linux or macOS (with Python 3).");
   if (![options.target.project, options.home, ...options.authorizedRoots].every(isAbsolute)) throw new SourceSnapshotError("source_unavailable", "Snapshot roots must be explicit absolute paths.");
+  if (options.scope !== undefined && options.scope !== "setup" && options.scope !== "project") throw new SourceSnapshotError("source_unavailable", "Choose a supported source capture scope.");
+  const setup = options.scope === "setup";
   const reader = new Reader(options), target = options.target;
   reader.check();
   try {
@@ -316,7 +365,7 @@ export async function exportSourceSnapshot(options: SourceSnapshotOptions): Prom
   const sourceIdentity = { runtime: target.runtime, machine_id: target.machine_id, project: target.project, selector: target.selector };
   if (options.secretValues?.some(secret => secret && JSON.stringify(sourceIdentity).includes(secret))) throw new SourceSnapshotError("source_unavailable", "Source identity contains a held credential and cannot be exported.");
   const result: Omit<SourceSnapshot, "digest" | "complete"> = {
-    version: 1, source: { runtime: target.runtime, machine_id: target.machine_id, project: target.project, selector: target.selector }, entries: [], blobs: {},
+    version: 1, ...(options.scope ? { scope: options.scope } : {}), source: { runtime: target.runtime, machine_id: target.machine_id, project: target.project, selector: target.selector }, entries: [], blobs: {},
     instructions: { text: "", layers: [] }, skills: [], configuration: { model: target.model, tools: [], permissions: {}, credentials: ["model-provider"] }, project: { git: null }, blockers: [], transforms: [],
   };
   const block = (code: string, message: string, path?: string) => { if (path && (options.secretValues?.some(secret => secret && path!.includes(secret)) || secretShapes(path).length)) path = undefined; if (!result.blockers.some(x => x.code === code && x.path === path)) result.blockers.push({ code, message, ...(path ? { path } : {}) }); };
@@ -353,6 +402,14 @@ export async function exportSourceSnapshot(options: SourceSnapshotOptions): Prom
     try { return await reader.read(source); }
     catch (error) { if (error instanceof SourceSnapshotError && error.code === "source_changed") throw error; block(error instanceof SourceSnapshotError ? error.code : "source_unavailable", "Required source content could not be captured safely and completely.", label); return null; }
   };
+  const skillSource = async (source: string): Promise<string | undefined> => {
+    try { return await reader.skillPath(source); }
+    catch (error) {
+      if (error instanceof SourceSnapshotError && error.code === "source_changed") throw error;
+      if ((error as NodeJS.ErrnoException).code !== "ENOENT") block(error instanceof SourceSnapshotError ? error.code : "source_unavailable", "A selected skill path cannot be captured inside the approved source folders.", "skills");
+      return undefined;
+    }
+  };
   const add = async (source: string, path: string, role: SourceSnapshotEntry["role"]): Promise<Buffer | undefined> => {
     if (!portable(path)) { block("path", "A source filename is not portable."); return; }
     const value = await read(source, path); if (!value) return;
@@ -367,12 +424,21 @@ export async function exportSourceSnapshot(options: SourceSnapshotOptions): Prom
     expandedBytes += value.bytes.length;
     result.entries.push({ path, role, type: "file", mode, bytes: value.bytes.length, sha256: blob(value.bytes) }); return value.bytes;
   };
-  const tree = async (source: string, path: string, role: SourceSnapshotEntry["role"]) => {
+  const tree = async (source: string, path: string, role: SourceSnapshotEntry["role"], ancestors = new Set<string>()) => {
+    if (role === "skill") { const selected = await skillSource(source); if (!selected) return; source = selected; }
     const value = await read(source, path); if (!value) return;
+    if (role === "skill" && value.bytes && basename(dirname(source)) === "__pycache__") {
+      const generated = basename(source).match(/^([A-Za-z_][A-Za-z_0-9]*)\.cpython-\d+(?:\.opt-\d+)?\.pyc$/);
+      if (generated && await add(join(dirname(dirname(source)), `${generated[1]}.py`), `${path.slice(0, path.lastIndexOf("/__pycache__/"))}/${generated[1]}.py`, role)) {
+        (result.omissions ??= []).push({ path, reason: "python-bytecode" }); return;
+      }
+    }
+    if (value.names && ancestors.has(source)) { block("skill_cycle", "A skill asset link forms a directory cycle.", path); return; }
     await add(source, path, role);
+    const visited = new Set(ancestors); if (value.names) visited.add(source);
     if (value.names) for (const name of value.names) {
       if (name === ".git") { block("nested_git", "Nested repositories require their own complete Git export.", path); continue; }
-      await tree(join(source, name), `${path}/${name}`, role);
+      await tree(join(source, name), `${path}/${name}`, role, visited);
     }
   };
   const instructionTexts: string[] = [];
@@ -405,11 +471,11 @@ export async function exportSourceSnapshot(options: SourceSnapshotOptions): Prom
       const transformed = removeOwnedCaptureHooks(original.bytes, receipt.bytes, result.source);
       const expected = join(transformed.configRoot, sourceRuntimeProtocol(target.runtime) === "codex-json" ? ".codex/hooks.json" : ".claude/settings.local.json");
       if (resolve(path) !== resolve(expected) || transformed.configRoot !== target.project && (!gitCommonDirectory || resolve(transformed.configRoot) !== dirname(gitCommonDirectory))) return value;
-      const projectPath = within(resolve(target.project), resolve(path)) ? `project/${relative(target.project, path).split(sep).join("/")}` : undefined;
+      const projectPath = !setup && within(resolve(target.project), resolve(path)) ? `project/${relative(target.project, path).split(sep).join("/")}` : undefined;
       const sourceEntry = projectPath ?? `instructions/capture-hooks/${hash(path).slice(0, 12)}/${basename(path)}`;
-      const receiptEntry = `project/.agentrun/cli-learning/${target.runtime}.json`;
-      for (const directory of [".agentrun", ".agentrun/cli-learning"]) await add(join(target.project, directory), `project/${directory}`, "project");
-      if (!await add(receiptPath, receiptEntry, "project") || !await add(path, sourceEntry, projectPath ? "project" : "instruction")) return value;
+      const receiptEntry = setup ? `instructions/capture-receipts/${target.runtime}.json` : `project/.agentrun/cli-learning/${target.runtime}.json`;
+      if (!setup) for (const directory of [".agentrun", ".agentrun/cli-learning"]) await add(join(target.project, directory), `project/${directory}`, "project");
+      if (!await add(receiptPath, receiptEntry, setup ? "instruction" : "project") || !await add(path, sourceEntry, projectPath ? "project" : "instruction")) return value;
       const originalEntry = result.entries.find(entry => entry.path === sourceEntry)!;
       const heldReceipt = result.entries.find(entry => entry.path === receiptEntry)!;
       if (!await safe(transformed.bytes, sourceEntry) || transformed.bytes.length > reader.limits.fileBytes) return value;
@@ -422,6 +488,13 @@ export async function exportSourceSnapshot(options: SourceSnapshotOptions): Prom
     } catch { return value; } // An unproven installation remains required source policy, never an exemption.
   };
   const toolDefinitions = new Map<string, Record<string, any>>(), handledTools = new Set<string>();
+  const excludedTools = new Set(options.excludeTools ?? []), excludedNative = new Set(options.excludeNative ?? []);
+  if ([...excludedTools].some(name => typeof name !== "string" || !name || name.length > 160 || /[\x00-\x1f\x7f]/.test(name))
+    || [...excludedNative].some(name => !(SOURCE_NATIVE_EXCLUSIONS as readonly string[]).includes(name)))
+    throw new SourceSnapshotError("source_unavailable", "The source deployment exclusions are invalid.");
+  if (excludedNative.size && sourceRuntimeProtocol(target.runtime) !== "codex-json") block("native_exclusion", "Native capability exclusions require a supported Codex source.", "configuration/exclusions");
+  for (const [kind, values] of [["tool", excludedTools], ["native", excludedNative]] as const)
+    for (const name of [...values].sort()) if (await safe(Buffer.from(name), "configuration/exclusions")) (result.exclusions ??= []).push({ kind, name });
   const codexTools = sourceRuntimeProtocol(target.runtime) === "codex-json";
   const mergeTable = (prior: Record<string, any>, next: Record<string, any>): Record<string, any> => {
     const merged: Record<string, any> = Object.assign(Object.create(null), prior);
@@ -433,9 +506,11 @@ export async function exportSourceSnapshot(options: SourceSnapshotOptions): Prom
     for (const [name, raw] of Object.entries(object(servers))) {
       if (!await safe(Buffer.alloc(0), `${label}/${name}`)) continue;
       handledTools.add(name);
+      if (excludedTools.has(name)) continue;
       // Codex config tables merge from lower to higher precedence. Claude scope entries are
       // selected whole before reaching this function, rather than merging credentials across scopes.
-      const value = codexTools ? { ...toolDefinitions.get(name), ...object(raw) } : object(raw), credentials: string[] = [];
+      const rawValue = codexTools ? { ...toolDefinitions.get(name), ...object(raw) } : object(raw);
+      const value = portableRemoteMcp(rawValue) ?? rawValue, credentials: string[] = [];
       toolDefinitions.set(name, value);
       if (codexTools && value.enabled === false) { result.configuration.tools = result.configuration.tools.filter(tool => tool.name !== name); continue; }
       const supported = new Set(["url", "type", "env_vars", "required_env_vars", "bearer_token_env_var", "env", "headers", "http_headers", "command", ...(codexTools ? ["enabled", "enabled_tools", "disabled_tools"] : [])]);
@@ -488,23 +563,36 @@ export async function exportSourceSnapshot(options: SourceSnapshotOptions): Prom
     const commonDirectory = common?.bytes ? resolve(gitDirectory, text(common.bytes).trim()) : gitDirectory; gitCommonDirectory = commonDirectory;
     if (!reader.granted(commonDirectory)) throw new Error();
     for (const directory of new Set([gitDirectory, commonDirectory])) {
-      for (const name of ["HEAD", "packed-refs", "index", "shallow", "config", "config.worktree"]) {
+      for (const name of setup ? ["config", "config.worktree"] : ["HEAD", "packed-refs", "index", "shallow", "config", "config.worktree"]) {
         const file = await reader.read(join(directory, name));
-        if (name.startsWith("config") && file?.bytes && /^\s*\[\s*(?:include|includeIf|filter|extensions|submodule)(?:\s|\]|\")/mi.test(text(file.bytes)))
+        if (name.startsWith("config") && file?.bytes && /^\s*\[\s*(?:include|includeIf|filter|submodule)(?:\s|\]|\")/mi.test(text(file.bytes)))
           throw new Error();
+        if (name.startsWith("config") && file?.bytes) {
+          let extensions = false;
+          for (const line of text(file.bytes).split(/\r?\n/)) {
+            if (/^\s*\[/.test(line)) {
+              extensions = /^\s*\[\s*extensions\s*\]\s*(?:[#;].*)?$/i.test(line);
+              if (/^\s*\[\s*extensions(?:\s|\]|\")/i.test(line) && !extensions) throw new Error();
+            } else if (extensions && !/^\s*(?:[#;].*)?$/.test(line) && !/^\s*worktreeconfig\s*=\s*(?:true|false)\s*(?:[#;].*)?$/i.test(line)) throw new Error();
+          }
+        }
         if (name.startsWith("config") && file?.bytes && /^\s*(?:worktree\s*=|bare\s*=\s*true|excludesfile\s*=|sparsecheckout\s*=)/mi.test(text(file.bytes))) throw new Error();
       }
-      for (const name of ["refs", "objects"]) if (await reader.read(join(directory, name))) await reader.inspectObjects(join(directory, name));
-      for (const name of ["alternates", "http-alternates"]) if ((await reader.read(join(directory, "objects", "info", name)))?.bytes?.length) throw new Error();
+      if (!setup) for (const name of ["refs", "objects"]) if (await reader.read(join(directory, name))) await reader.inspectObjects(join(directory, name));
+      if (!setup) for (const name of ["alternates", "http-alternates"]) if ((await reader.read(join(directory, "objects", "info", name)))?.bytes?.length) throw new Error();
     }
-    await reader.isolateGit(gitDirectory, commonDirectory);
-  } catch (error) { if (error instanceof SourceSnapshotError && error.code === "source_changed") throw error; block("git_control", "Git links, filters, included settings, extensions or external object stores need an explicit safe export."); }
+    if (!setup) await reader.isolateGit(gitDirectory, commonDirectory);
+  } catch (error) {
+    if (error instanceof SourceSnapshotError && error.code === "source_changed") throw error;
+    if (error instanceof SourceSnapshotError && error.code === "limit") block("git_limit", error.message, "project/.git");
+    else block("git_control", "Git links, filters, included settings, extensions or external object stores need an explicit safe export.");
+  }
   let gitStart: { head: string | null; status: string; index: string; untracked: string } | undefined;
   const gitState = async () => {
     let head: string | null = null; try { head = text(await git(reader, ["rev-parse", "--verify", "HEAD"])).trim(); } catch { /* unborn HEAD is handled explicitly */ }
     return { head, status: text(await git(reader, ["status", "--porcelain=v1", "-z", "--untracked-files=all", "--ignore-submodules=all"])), index: text(await git(reader, ["ls-files", "--stage", "-z"])), untracked: text(await git(reader, ["ls-files", "--others", "--exclude-standard", "-z"])) };
   };
-  if (gitRoot && gitControl && !result.blockers.some(x => x.code === "git_control")) {
+  if (!setup && gitRoot && gitControl && !result.blockers.some(x => x.code === "git_control" || x.code === "git_limit")) {
     if (gitRoot !== root) block("git_subdirectory", "Select the repository root so its history and working tree have the same portable paths.");
     else try {
       gitStart = await gitState(); let branch: string | null = null; try { branch = text(await git(reader, ["symbolic-ref", "--short", "HEAD"])).trim(); } catch { /* detached HEAD */ }
@@ -568,7 +656,7 @@ export async function exportSourceSnapshot(options: SourceSnapshotOptions): Prom
         } else block("git_history", "Git history contains excluded credentials, unsupported paths, or exceeds the export limit; no bundle was exported.");
       }
     } catch (error) { if (error instanceof SourceSnapshotError && error.code === "source_changed") throw error; block("git_export", "The complete Git project could not be exported within its safe bounds."); }
-  } else if (!gitRoot) await tree(root, "project", "project");
+  } else if (!setup && !gitRoot) await tree(root, "project", "project");
 
   const ancestors: string[] = [];
   for (let path = root; ; path = dirname(path)) { ancestors.unshift(path); if (path === (gitRoot ?? root) || dirname(path) === path) break; }
@@ -590,10 +678,11 @@ export async function exportSourceSnapshot(options: SourceSnapshotOptions): Prom
     for (const path of SYSTEM_POLICY_PATHS) if (await reader.policyPresent(path))
       block("native_managed_policy", "This source has managed system policy that needs a verified destination equivalent before Move.", "configuration/managed_policy");
     // Only fixed, nonsecret labels leave the private auth reader. Saved claims establish source
-    // policy eligibility, never destination authentication; managed/unknown accounts still block.
+    // policy eligibility, never destination authentication. Managed accounts require private live policy evidence.
     const account = await reader.accountMetadata(join(home, "auth.json"));
     result.configuration.native_account = account;
-    if (account.plan === "managed" || account.plan === "unknown")
+    const policy = codexPolicyEvidence(options); if (policy) result.configuration.native_policy = policy;
+    if (account.plan === "managed" && !policy || account.plan === "unknown")
       block("native_account_policy", "The source account policy is managed or unresolved. Resolve it locally before Move; native sign-in is never copied.", "configuration/account_policy");
     const accountPaths = [join(home, "cloud-config-bundle-cache.json")];
     const homeNames = (await reader.read(home))?.names ?? [];
@@ -628,6 +717,12 @@ export async function exportSourceSnapshot(options: SourceSnapshotOptions): Prom
         continue;
       }
       for (const [key, setting] of Object.entries(value)) {
+        if (key === "hooks" && sourceCodexInactiveHookState(setting, [...configs, ...SYSTEM_POLICY_PATHS,
+          join(home, "hooks.json"), ...ancestors.map(dir => join(dir, ".codex", "hooks.json")), ...sharedHooks])) continue;
+        const projected = sourceCodexSetting(key, setting, options.excludeNative);
+        if (projected?.kind === "thinking") { result.configuration.thinking = projected.thinking; continue; }
+        if (projected?.kind === "display" || projected?.kind === "excluded") continue;
+        if (projected?.kind === "blocked") { block(projected.code, projected.message, `configuration/${key}`); continue; }
         if (key === "model" && typeof setting === "string") result.configuration.model = setting;
         else if (key === "projects") {
           const projects = object(setting), selected = projects[root];
@@ -764,12 +859,22 @@ export async function exportSourceSnapshot(options: SourceSnapshotOptions): Prom
       block("native_environment", "An enabled source provider or tool environment override needs verified destination equivalence.");
   } else if (sourceRuntimeProtocol(target.runtime) === "codex-json" && environment.OPENAI_BASE_URL) block("native_environment", "The source model endpoint needs verified destination equivalence before Move.");
   if (isNativeRuntime(target.runtime)) {
+  const projection = sourceRuntimeProtocol(target.runtime) === "codex-json"
+    ? sourceCodexNativeProjection(runtimeConfiguration, result.configuration.permissions, options.excludeNative)
+    : { configuration: runtimeConfiguration, permissions: result.configuration.permissions };
+  result.configuration.permissions = projection.permissions;
   const native = sourceNativeTools({ runtime: target.runtime, version: target.version, model: result.configuration.model,
-    config: runtimeConfiguration, permissions: result.configuration.permissions, mcp: result.configuration.tools.length > 0, modelCache });
+    config: projection.configuration, permissions: result.configuration.permissions, mcp: result.configuration.tools.length > 0, modelCache });
   result.configuration.native_tools = native.tools;
   for (const reason of native.blockers) block(reason.code, reason.message, reason.path);
   }
-  const skillNames = new Set<string>(), skillSources = new Set(target.configuration.filter(file => basename(file.path) === "SKILL.md").map(file => dirname(file.path)));
+  const skillNames = new Set<string>(), skillSources = new Set<string>();
+  for (const file of target.configuration.filter(file => basename(file.path) === "SKILL.md")) {
+    const source = await skillSource(dirname(file.path)); if (!source) continue;
+    const definition = await read(join(source, "SKILL.md"), "skills");
+    if (definition?.bytes && hash(definition.bytes) !== file.sha256) throw new SourceSnapshotError("source_changed", "An authored skill changed after discovery.");
+    if (definition?.bytes) skillSources.add(source);
+  }
   const skillRoots = sourceRuntimeProtocol(target.runtime) === "pi-settings" ? piSkillRoots : sourceRuntimeProtocol(target.runtime) === "codex-json"
     ? [join(options.codexHome ?? join(options.home, ".codex"), "skills"), join(options.home, ".agents", "skills"), ...ancestors.flatMap(dir => [join(dir, ".agents", "skills"), join(dir, ".codex", "skills")])]
     : [join(options.claudeHome ?? join(options.home, ".claude"), "skills"), ...ancestors.map(dir => join(dir, ".claude", "skills"))];
@@ -785,14 +890,39 @@ export async function exportSourceSnapshot(options: SourceSnapshotOptions): Prom
       else if (name.endsWith(".md")) block("pi_skill_format", "Use a skill directory with SKILL.md and its supporting files before deploying standalone Pi skill files.", "configuration/skills");
     }
   };
+  const codexSkills = async (directory: string, depth = 0, seen = new Set<string>()): Promise<void> => {
+    const selected = await skillSource(directory); if (!selected || seen.has(selected)) return;
+    seen.add(selected);
+    if (!await reader.isDirectory(selected)) return;
+    const value = await read(selected, "skills"); if (!value?.names) return;
+    if (value.names.includes("SKILL.md") && (await read(join(selected, "SKILL.md"), "skills"))?.bytes) skillSources.add(selected);
+    // Codex discovers nested skill directories to this depth and ignores hidden directories.
+    if (depth < 6) for (const name of value.names) if (!name.startsWith(".")) await codexSkills(join(selected, name), depth + 1, seen);
+  };
   for (const directory of new Set(skillRoots)) {
     if (sourceRuntimeProtocol(target.runtime) === "pi-settings") { await piSkills(directory); continue; }
-    const value = await read(directory, "skills");
-    for (const name of value?.names ?? []) if ((await read(join(directory, name, "SKILL.md"), "skills"))?.bytes) skillSources.add(join(directory, name));
+    if (sourceRuntimeProtocol(target.runtime) === "codex-json") { await codexSkills(directory); continue; }
+    const selected = await skillSource(directory); if (!selected) continue;
+    const value = await read(selected, "skills");
+    for (const name of value?.names ?? []) {
+      if (name.startsWith(".")) continue;
+      const source = await skillSource(join(selected, name));
+      if (source && (await read(join(source, "SKILL.md"), "skills"))?.bytes) skillSources.add(source);
+    }
   }
-  for (const source of [...skillSources].sort()) {
+  const orderedSkills = [...skillSources].sort((a, b) => Number(within(root, b)) - Number(within(root, a)) || basename(a).localeCompare(basename(b)) || a.localeCompare(b));
+  for (const source of orderedSkills) {
     if (options.secretValues?.some(secret => secret && source.includes(secret))) { block("secret_content", "A skill path contains a held credential and was withheld."); continue; }
-    const name = basename(source), path = `skills/${hash(source).slice(0, 12)}/${name}`;
+    let name = basename(source); const path = `skills/${hash(source).slice(0, 12)}/${name}`;
+    if (sourceRuntimeProtocol(target.runtime) === "codex-json") {
+      const definition = await read(join(source, "SKILL.md"), "skills");
+      const front = definition?.bytes && text(definition.bytes).replace(/^\uFEFF/, "").match(/^---\r?\n([\s\S]*?)\r?\n---(?:\r?\n|$)/)?.[1];
+      if (front) try {
+        const document = parseDocument(front), declared = object(document.toJS({ maxAliasCount: 0 })).name;
+        if (document.errors.length || declared !== undefined && (typeof declared !== "string" || !portable(declared) || declared.includes("/"))) block("skill_definition", "A skill name must be a supported portable identifier.", path);
+        else if (typeof declared === "string") name = declared;
+      } catch { block("skill_definition", "The authored skill front matter cannot be parsed safely.", path); }
+    }
     if (sourceRuntimeProtocol(target.runtime) === "pi-settings") {
       const definition = await read(join(source, "SKILL.md"), "skills");
       if (definition?.bytes) {
@@ -810,19 +940,43 @@ export async function exportSourceSnapshot(options: SourceSnapshotOptions): Prom
         else block("pi_skill_definition", "Add the description Pi requires to activate this authored skill before deploying it.", path);
       }
     }
-    if (skillNames.has(name)) block("skill_precedence", "Multiple authored skills have the same name; choose an explicit managed precedence.", `skills/${name}`);
+    if (skillNames.has(name) && sourceRuntimeProtocol(target.runtime) !== "codex-json") block("skill_precedence", "Multiple authored skills have the same name; choose an explicit managed precedence.", `skills/${name}`);
     skillNames.add(name); result.skills.push({ name, path, source }); await tree(source, path, "skill");
+  }
+  // Local Markdown links are relocatable only inside their authored skill directory. A setup import never
+  // follows those links into application files; explicit missing dependencies remain reviewable blockers.
+  if (setup) for (const skill of result.skills) for (const entry of result.entries.filter(entry => entry.type === "file" && entry.path.startsWith(`${skill.path}/`) && /\.md$/i.test(entry.path))) {
+    const body = Buffer.from(result.blobs[entry.sha256!]!, "base64").toString("utf8").replace(/^(`{3,}|~{3,})[^\n]*\n[\s\S]*?^\1[^\n]*(?:\n|$)/gm, "");
+    const links = [...body.matchAll(/!?\[[^\]\n]*\]\(\s*(?:<([^>\n]+)>|([^\s)]+))(?:\s+["'][^\n]*?["'])?\s*\)/g)].map(match => match[1] ?? match[2]!);
+    links.push(...[...body.matchAll(/^\s{0,3}\[[^\]\n]+\]:\s*(?:<([^>\n]+)>|(\S+))/gm)].map(match => match[1] ?? match[2]!));
+    for (const link of links) {
+      if (/^(?:[a-z][a-z0-9+.-]*:|#|\/\/)/i.test(link) && !/^file:/i.test(link)) continue;
+      let path: string;
+      try { path = decodeURIComponent(link.split(/[?#]/, 1)[0]!); } catch { path = ""; }
+      const selected = posix.normalize(posix.join(posix.dirname(entry.path), path));
+      if (!path || path.startsWith("/") || path.includes("\\") || /^file:/i.test(path) || !within(skill.path, selected)
+        || !result.entries.some(candidate => candidate.path === selected)) block("skill_dependency", "A skill links to a local asset outside its captured folder or to a missing asset. Bundle that asset inside the skill or connect its repository separately.", entry.path);
+    }
+  }
+  const usedSkillKeys = new Set(result.skills.map(skill => skill.name));
+  for (const skill of result.skills) if (result.skills.filter(other => other.name === skill.name).length > 1) {
+    if (skill.source === join(root, ".agents", "skills", skill.name)) continue;
+    let key = `${skill.name.slice(0, 96)}--${hash(skill.source).slice(0, 16)}`;
+    while (usedSkillKeys.has(key)) key += "-source";
+    usedSkillKeys.add(key); skill.key = key;
   }
   for (const name of target.skills) if (!skillNames.has(name)) block("skill_missing", "A discovered authored skill is missing from the complete source closure.", `skills/${name}`);
   for (const name of target.mcp_servers) if (!handledTools.has(name)) block("tool_missing", "A discovered tool was not captured by the supported configuration resolver.", `tools/${name}`);
+  for (const name of excludedTools) if (!handledTools.has(name)) block("excluded_tool_missing", "The excluded tool is not present in the selected source configuration.", `tools/${name}`);
   // Discovery already reports managed/plugin/rules sources it cannot resolve. Never turn that uncertainty into ready.
   if (!target.capabilities.learning) block("policy_unresolved", "Discovery could not establish complete source policy; resolve its policy prerequisites before moving.");
   result.instructions.text = instructionTexts.join("\n\n");
   if (result.configuration.model !== null && !await safe(Buffer.from(result.configuration.model), "configuration/model")) result.configuration.model = null;
   if (gitStart && canonical(await gitState()) !== canonical(gitStart)) throw new SourceSnapshotError("source_changed", "Git HEAD, index or working-tree inventory changed during export.");
   reader.check(); await reader.verify(JSON.stringify({ ...result, blobs: {} }));
-  result.entries.sort((a, b) => a.path.localeCompare(b.path)); result.skills.sort((a, b) => a.path.localeCompare(b.path)); result.configuration.tools.sort((a, b) => a.name.localeCompare(b.name));
+  result.entries.sort((a, b) => a.path.localeCompare(b.path)); result.configuration.tools.sort((a, b) => a.name.localeCompare(b.name));
   result.transforms!.sort((a, b) => a.path.localeCompare(b.path));
+  result.omissions?.sort((a, b) => a.path.localeCompare(b.path));
   result.blockers.sort((a, b) => `${a.code}:${a.path ?? ""}`.localeCompare(`${b.code}:${b.path ?? ""}`));
   const complete = result.blockers.length === 0;
   return { ...result, complete, digest: sourceSnapshotDigest({ ...result, complete }) };

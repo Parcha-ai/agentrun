@@ -29,11 +29,13 @@ function destination(overrides = {}) {
 const refused = (promise, code) => assert.rejects(promise, error => error.blockers?.some(b => b.code === code));
 
 test("prepare keeps original instructions, authored skill metadata and exact supported destination settings", async () => {
-  const s = snapshot(), before = structuredClone(s); let checked;
-  const made = await prepareSource(s, destination({ check: async revision => { checked = structuredClone(revision); return { warnings: [], stamp: { mcpPin: { fixture: "validated" } } }; } }));
+  const s = snapshot(); s.configuration.thinking = "ultra"; s.digest = sourceSnapshotDigest(s);
+  const before = structuredClone(s); let checked;
+  const made = await prepareSource(s, destination({ model: async source => ({ sourceModel: source.configuration.model, model: "openai/fixture-model", harness: "codex", thinking: source.configuration.thinking }), check: async revision => { checked = structuredClone(revision); return { warnings: [], stamp: { mcpPin: { fixture: "validated" } } }; } }));
   assert.equal(made.revision.kind, "agentic");
   assert.equal(made.revision.body.instructions, s.instructions.text);
   assert.equal(made.revision.body.model, "openai/fixture-model");
+  assert.equal(made.revision.body.thinking, "ultra");
   assert.deepEqual(made.revision.body.tools, ["read", "write", "edit", "bash", "mcp:tracker/read_issue"]);
   assert.deepEqual(made.revision.body.toolSettings, { bash: { permission: "ask" } });
   assert.deepEqual(made.revision.body.computer, { kind: "container" });
@@ -65,6 +67,10 @@ test("unsupported permissions, unresolved aliases and missing destination creden
   await refused(prepareSource(sign(unknown), destination()), "model_mapping");
   await refused(prepareSource(snapshot(), destination({ credentials: async () => ({ resolved: ["model-provider"] }) })), "credentials_missing");
   await refused(prepareSource(snapshot(), destination({ policy: async () => ({ blockers: [{ code: "unsupported_policy", path: "approval_policy", message: "Select an equivalent destination approval policy." }] }) })), "unsupported_policy");
+  const thinking = snapshot(); thinking.configuration.thinking = "ultra";
+  for (const downgraded of [undefined, "xhigh"]) await refused(prepareSource(sign(thinking), destination({
+    model: async s => ({ sourceModel: s.configuration.model, model: "openai/fixture-model", harness: "codex", thinking: downgraded }),
+  })), "reasoning_mapping");
 });
 
 test("Move treats ordinary host setup warnings as blockers and preserves their actionable field", async () => {

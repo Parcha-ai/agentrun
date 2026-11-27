@@ -172,7 +172,7 @@ export interface SessionSpec {
   deferCatalog?: boolean;
   tier?: NodeRequest["tier"];
   effort?: NodeRequest["effort"];
-  thinking?: NodeRequest["thinking"];
+  thinking?: NodeRequest["thinking"] | "xhigh" | "max" | "ultra";
   /** The session model's context window in tokens, when the host knows it (its catalog's). Each harness holds every tool
    *  result to its share of it (process/tools.ts resultMaxChars), under HOST_RESULT_MAX_CHARS; a harness that tells its
    *  CLI a window tells it this one. Absent: the harness's own (its adapter's option), else the host's bound alone. */
@@ -511,7 +511,7 @@ export interface AdapterFacts {
   /** What one run of it holds in memory, in MiB: the host admits runs by it. */
   readonly runMib: number;
   /** The thinking levels it takes, lowest first: a run's level above its highest runs at that highest. */
-  readonly thinking: readonly ("low" | "medium" | "high" | "xhigh" | "max")[];
+  readonly thinking: readonly ("low" | "medium" | "high" | "xhigh" | "max" | "ultra")[];
   /** Its own web search, when the provider runs it: `native`, the provider's search through the session's proxy (its
    *  input read at an allowance); `live`, the harness's own live search, booked per call. None: it has no search of
    *  its own. */

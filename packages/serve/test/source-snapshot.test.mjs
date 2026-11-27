@@ -165,7 +165,11 @@ test('deployment source exports the selected Pi setup with private consent and n
   assert.equal(captured.target.capabilities.launch, false);
   assert.equal(captured.target.runtime, 'pi');
   assert.equal(captured.snapshot.source.project, f.project);
-  assert.equal(content(captured.snapshot, 'project/work.txt').toString(), 'Current work.');
+  assert.equal(captured.snapshot.scope, 'setup');
+  assert.equal(file(captured.snapshot, 'project/work.txt'), undefined);
+  await f.put(join(f.project, 'work.txt'), 'Changed application bytes.');
+  const repeated = await deploymentSource({ project: f.project, runtime: 'pi', environment: { HOME: f.home, PATH: bin }, secretValues: ['private-provider-value'] });
+  assert.equal(repeated.snapshot.digest, captured.snapshot.digest, 'application edits do not change the agent setup');
   assert.equal(JSON.stringify(captured).includes('private-provider-value'), false);
 });
 
@@ -412,6 +416,10 @@ test('Git never invokes a configured fsmonitor and refuses external object alter
   command(f.project, 'config', 'core.fsmonitor', monitor);
   const s = await f.snapshot(); assert.equal(s.complete, true, JSON.stringify(s.blockers));
   await assert.rejects(readFile(marker), { code: 'ENOENT' });
+  const limited = await f.snapshot({ limits: { gitBytes: 128 } });
+  assert.equal(limited.complete, false);
+  assert.ok(limited.blockers.some(item => item.code === 'git_limit' && item.path === 'project/.git'), JSON.stringify(limited.blockers));
+  assert.equal(limited.blockers.some(item => item.code === 'git_control'), false, 'a large repository is not an unsupported Git policy');
   await f.put(join(f.project, '.git', 'objects', 'info', 'alternates'), `${join(f.root, 'outside-objects')}\n`);
   const blocked = await f.snapshot(); assert.equal(blocked.complete, false); assert.equal(blocked.project.git, null);
   assert.ok(blocked.blockers.some(x => x.code === 'git_control'));
@@ -422,9 +430,93 @@ test('new authored skills are discovered independently of metadata-only skill fi
   const f = await fixture(t); const before = await f.snapshot();
   await f.put(join(f.home, '.codex', 'skills', 'new-skill', 'SKILL.md'), 'New authored skill.');
   await f.put(join(f.home, '.codex', 'skills', 'new-skill', 'refs', 'source.md'), 'New reference.');
+  await f.put(join(f.home, '.codex', 'skills', 'namespace', 'nested', 'SKILL.md'), '---\nname: nested\ndescription: Nested authored guidance.\n---\nRead nested files.');
   const after = await f.snapshot(); assert.equal(after.complete, true, JSON.stringify(after.blockers));
-  assert.notEqual(after.digest, before.digest); assert.equal(after.skills[0].name, 'new-skill');
-  assert.equal(content(after, `${after.skills[0].path}/refs/source.md`).toString(), 'New reference.');
+  assert.notEqual(after.digest, before.digest); assert.deepEqual(after.skills.map(skill => skill.name).sort(), ['nested', 'new-skill']);
+  assert.equal(content(after, `${after.skills.find(skill => skill.name === 'new-skill').path}/refs/source.md`).toString(), 'New reference.');
+});
+
+test('linked and same-name Codex skills retain each canonical directory and its complete assets', async t => {
+  const f = await fixture(t), shared = join(f.home, 'shared', 'review');
+  await f.put(join(shared, 'SKILL.md'), '---\nname: review\ndescription: Shared review.\n---\nRead assets/data.bin.');
+  await f.put(join(shared, 'assets', 'data.bin'), Buffer.from([0, 128, 255]));
+  await mkdir(join(f.home, '.agents', 'skills'), { recursive: true });
+  await mkdir(join(f.home, '.codex', 'skills'), { recursive: true });
+  await symlink(shared, join(f.home, '.agents', 'skills', 'review'));
+  await symlink(shared, join(f.home, '.codex', 'skills', 'review'));
+  await f.put(join(f.project, '.agents', 'skills', 'review', 'SKILL.md'), '---\nname: review\ndescription: Project review.\n---\nRead scripts/check.sh.');
+  await f.put(join(f.project, '.agents', 'skills', 'review', 'scripts', 'check.sh'), '#!/bin/sh\nprintf project', false, 0o755);
+  const snapshot = await f.snapshot();
+  assert.equal(snapshot.complete, true, JSON.stringify(snapshot.blockers));
+  assert.equal(snapshot.skills.length, 2, 'the two aliases identify one shared skill; the project skill stays distinct');
+  assert.deepEqual(snapshot.skills.map(skill => skill.name), ['review', 'review']);
+  validateSourceSnapshot(snapshot);
+  const { seedEntries } = await import('../dist/source-sync/snapshots.js');
+  const placed = seedEntries(snapshot);
+  assert.equal(placed.filter(entry => entry.path.endsWith('/SKILL.md')).length, 2);
+  assert.ok(placed.some(entry => entry.path === '.agents/skills/review/scripts/check.sh' && entry.mode === 0o755));
+  assert.ok(placed.some(entry => entry.path.endsWith('/assets/data.bin') && entry.bytes === 3));
+  assert.equal(snapshot.skills.some(skill => skill.source === shared), true);
+});
+
+for (const change of ['outside', 'retarget']) test(`skill aliases cannot broaden the grant or change during capture: ${change}`, async t => {
+  const f = await fixture(t), selected = join(f.home, 'shared', 'review'), outside = join(f.root, 'outside');
+  await f.put(join(selected, 'SKILL.md'), 'Read assets/data.txt.');
+  await f.put(join(selected, 'assets', 'data.txt'), 'Approved asset.');
+  await f.put(join(outside, 'SKILL.md'), 'Unapproved source.');
+  const alias = join(f.home, '.codex', 'skills', 'review'); await mkdir(dirname(alias), { recursive: true });
+  await symlink(change === 'outside' ? outside : selected, alias);
+  if (change === 'outside') {
+    const snapshot = await f.snapshot(); assert.equal(snapshot.complete, false);
+    assert.ok(!Object.values(snapshot.blobs).some(bytes => Buffer.from(bytes, 'base64').toString().includes('Unapproved source.')));
+    return;
+  }
+  const path = join(selected, 'assets', 'data.txt'), probe = await open(path), prototype = Object.getPrototypeOf(probe); await probe.close();
+  const original = prototype.read; let changed = false;
+  t.mock.method(prototype, 'read', async function (...args) {
+    const value = await original.apply(this, args);
+    if (!changed && await readlink(`/proc/self/fd/${this.fd}`) === path) { changed = true; await rm(alias); await symlink(outside, alias); }
+    return value;
+  });
+  await assert.rejects(f.snapshot(), error => error.code === 'source_changed'); assert.equal(changed, true);
+});
+
+test('Python skill bytecode caches are explicit omissions only when the authored source is captured', async t => {
+  for (const source of [true, false]) await t.test(source ? 'generated cache' : 'unresolved asset', async t => {
+    const f = await fixture(t), skill = join(f.home, '.codex', 'skills', 'script');
+    await f.put(join(skill, 'SKILL.md'), 'Run scripts/check.py and read assets/reference.bin.');
+    await f.put(join(skill, 'assets', 'reference.bin'), Buffer.from([0, 255, 128]));
+    if (source) await f.put(join(skill, 'scripts', 'check.py'), 'print("checked")\n');
+    await f.put(join(skill, 'scripts', '__pycache__', 'check.cpython-312.pyc'), 'sk-proj-not-a-real-token');
+    const snapshot = await f.snapshot(), cache = `${snapshot.skills[0].path}/scripts/__pycache__/check.cpython-312.pyc`;
+    assert.equal(snapshot.complete, source, JSON.stringify(snapshot.blockers));
+    if (source) {
+      validateSourceSnapshot(snapshot);
+      assert.deepEqual(snapshot.omissions, [{ path: cache, reason: 'python-bytecode' }]);
+      assert.equal(snapshot.entries.some(entry => entry.path === cache), false);
+      assert.equal(content(snapshot, `${snapshot.skills[0].path}/assets/reference.bin`).length, 3);
+    } else assert.ok(snapshot.blockers.some(item => item.code === 'secret_content'));
+  });
+});
+
+test('ordinary Git worktree configuration preserves history without copying host configuration', async t => {
+  const f = await fixture(t), common = join(f.home, 'repository'), selected = join(f.home, 'checkout');
+  await mkdir(common); command(common, 'init', '--quiet');
+  await f.put(join(common, 'work.txt'), 'Committed source.'); command(common, 'add', '.');
+  command(common, '-c', 'user.name=Fixture', '-c', 'user.email=fixture@example.invalid', 'commit', '--quiet', '-m', 'Fixture');
+  command(common, 'config', 'extensions.worktreeConfig', 'true');
+  command(common, 'worktree', 'add', '--quiet', '-b', 'selected', selected);
+  command(selected, 'config', '--worktree', 'codex.localEnvironmentConfigPath', '/host-only/config.toml');
+  await f.put(join(f.home, '.codex', 'config.toml'), trusted(selected));
+  await f.put(join(selected, '.codex', 'config.toml'), '[features]\napps = false\nplugins = false\nimage_generation = false\n[cloud.skills]\nenabled = false\n');
+  const snapshot = await f.snapshot({ target: { ...f.target, project: selected, configuration: [] } });
+  assert.equal(snapshot.complete, true, JSON.stringify(snapshot.blockers));
+  assert.equal(snapshot.project.git.history, 'complete');
+  assert.equal(content(snapshot, 'project/work.txt').toString(), 'Committed source.');
+  assert.ok(!Object.values(snapshot.blobs).some(bytes => Buffer.from(bytes, 'base64').includes(Buffer.from('/host-only/config.toml'))));
+  command(selected, 'config', '--worktree', 'extensions.unknownMode', 'true');
+  const refused = await f.snapshot({ target: { ...f.target, project: selected, configuration: [] } });
+  assert.ok(refused.blockers.some(item => item.code === 'git_control'));
 });
 
 test('unsupported hooks, stdio, imports and unhandled policy never report complete', async t => {
@@ -637,24 +729,27 @@ test('a held credential in an empty directory name never reaches entries or diag
   assert.equal(JSON.stringify(snapshot).includes(held), false);
 });
 
-for (const runtime of ['codex', 'claude-code']) test(`${runtime}: exact owned capture hooks have an explicit, independently reproducible destination transform`, async t => {
+for (const runtime of ['codex', 'claude-code']) for (const scope of [undefined, 'setup']) test(`${runtime} ${scope ?? 'legacy'}: exact owned capture hooks have an explicit, independently reproducible destination transform`, async t => {
   const f = await fixture(t, runtime), { installCliLearning } = await import('../dist/cli-learning/install.js');
   await installCliLearning({ project: f.project, runtime, dataDir: join(f.home, 'source-data') });
   const hooksPath = runtime === 'codex' ? '.codex/hooks.json' : '.claude/settings.local.json';
   const original = await readFile(join(f.project, hooksPath));
-  const snapshot = await f.snapshot();
+  const snapshot = await f.snapshot({ scope });
   assert.equal(snapshot.complete, true, JSON.stringify(snapshot.blockers));
   assert.equal(snapshot.transforms.length, 1);
   const transform = snapshot.transforms[0];
-  assert.equal(transform.kind, 'agentrun-capture-hooks'); assert.equal(transform.path, `project/${hooksPath}`);
+  assert.equal(transform.kind, 'agentrun-capture-hooks');
+  if (scope === 'setup') { assert.match(transform.path, /^instructions\/capture-hooks\/[a-f0-9]{12}\//); assert.equal(snapshot.entries.some(entry => entry.role === 'project'), false); }
+  else assert.equal(transform.path, `project/${hooksPath}`);
   assert.equal(transform.original_sha256, sha(original));
   assert.equal(snapshot.entries.find(entry => entry.path === transform.path).sha256, sha(original));
   assert.equal(Buffer.from(snapshot.blobs[transform.destination_sha256], 'base64').toString(), '{}\n');
-  assert.equal(transform.receipt.path, `project/.agentrun/cli-learning/${runtime}.json`);
+  assert.equal(transform.receipt.path, scope === 'setup' ? `instructions/capture-receipts/${runtime}.json` : `project/.agentrun/cli-learning/${runtime}.json`);
+  const { validateSourceSnapshot } = await import('../dist/source-sync/snapshots.js'); validateSourceSnapshot(snapshot);
   assert.equal((await readFile(join(f.project, hooksPath))).toString(), original.toString(), 'no source hooks were changed');
   const user = JSON.parse(original); user.hooks.PreToolUse = [{ hooks: [{ type: 'command', command: 'user-policy', timeout: 3 }] }];
   await writeFile(join(f.project, hooksPath), JSON.stringify(user));
-  const mixed = await f.snapshot();
+  const mixed = await f.snapshot({ scope });
   assert.equal(mixed.complete, false, 'user policy still needs its own managed equivalent');
   const destination = JSON.parse(Buffer.from(mixed.blobs[mixed.transforms[0].destination_sha256], 'base64'));
   assert.equal(destination.hooks.PreToolUse[0].hooks[0].command, 'user-policy');
@@ -945,4 +1040,37 @@ test('a held credential split by a control character, a terminal sequence or a b
   await f.put(join(f.home, '.codex', 'config.toml'), 'model = "gpt-5.5"\n' + trusted(f.project), true);
   const s = await f.snapshot({ secretValues: [held] });
   assert.equal(s.complete, true, JSON.stringify(s.blockers));
+});
+
+for (const runtime of ['codex', 'claude-code', 'pi']) test(`${runtime} setup scope captures instructions and complete skills without reading application files or Git objects`, async t => {
+  const f = await fixture(t, runtime);
+  await f.put(join(f.project, 'AGENTS.md'), 'Use the connected repository to review application code.\n');
+  await f.put(join(f.project, 'CLAUDE.md'), 'Use the connected repository to review application code.\n');
+  await f.put(join(f.project, '.git', 'config'), '[core]\nrepositoryformatversion = 0\nbare = false\n');
+  await f.put(join(f.project, '.git', 'objects', 'aa', 'large-object'), Buffer.alloc(128 * 1024, 1));
+  await f.put(join(f.project, 'application.txt'), 'application files are not agent setup\n'.repeat(8192));
+  const directory = join(f.home, runtime === 'claude-code' ? '.claude/skills/check' : runtime === 'pi' ? '.pi/agent/skills/check' : '.codex/skills/check');
+  await f.put(join(directory, 'SKILL.md'), '---\nname: check\ndescription: Check a reference.\n---\nRead [the reference](assets/reference.txt).\n');
+  await f.put(join(directory, 'assets', 'reference.txt'), 'AUTHORED-SKILL-ASSET\n');
+  const value = await f.snapshot({ scope: 'setup', limits: { bytes: 64 * 1024, gitBytes: 64, fileBytes: 16 * 1024 } });
+  assert.equal(value.complete, true, JSON.stringify(value.blockers));
+  assert.equal(value.scope, 'setup');
+  assert.equal(value.project.git, null);
+  assert.equal(value.entries.some(entry => entry.role === 'project'), false);
+  assert.equal(value.instructions.layers.filter(layer => layer.source === join(f.project, runtime === 'claude-code' ? 'CLAUDE.md' : 'AGENTS.md')).length, 1);
+  assert.equal(value.skills.length, 1);
+  assert.ok(value.entries.some(entry => entry.path.endsWith('/assets/reference.txt')));
+  assert.equal(Object.values(value.blobs).some(value => Buffer.from(value, 'base64').includes(Buffer.from('application files'))), false);
+});
+
+test('setup scope retains project policy checks while reporting a skill dependency outside its captured folder', async t => {
+  const f = await fixture(t);
+  await f.put(join(f.home, '.codex', 'skills', 'check', 'SKILL.md'), '---\nname: check\ndescription: Check a reference.\n---\nRead [the reference](../outside.txt).\n');
+  await f.put(join(f.home, '.codex', 'skills', 'outside.txt'), 'Outside the selected skill.');
+  const value = await f.snapshot({ scope: 'setup' });
+  assert.equal(value.complete, false);
+  assert.ok(value.blockers.some(item => item.code === 'skill_dependency'));
+  await f.put(join(f.project, '.git', 'config'), '[include]\npath = /outside/settings\n');
+  const unsafe = await f.snapshot({ scope: 'setup' });
+  assert.ok(unsafe.blockers.some(item => item.code === 'git_control'));
 });

@@ -7,7 +7,7 @@ description: Set up AgentRun, an open-source platform for running agents. Offer 
 
 AgentRun is an open-source platform for running agents: a console in the browser, runs that survive a restart, a
 spend cap on every run, and agents that learn from their own runs. Guide the person from this prompt to their chosen destination and a deployed agent. Run the setup commands for them;
-keep the selected project, skills, tools and permissions together. Never ask for a password, key
+keep the selected instructions, settings, skills, tools and permissions together. Connect application repositories separately. Never ask for a password, key
 or token in this chat, never print one, and never put one on a command line.
 
 The person saves every secret (a model or tool key, an MCP server's token or headers, the webhook's secret, Slack's incoming-webhook URL, GitHub) in
@@ -299,18 +299,38 @@ explain the prerequisite and install it only within the person's setup authoriza
 1. **Preview the setup.** Run `~/.agentrun/bin/agentrun connect <folder> --from codex --to <destination> --dry-run`.
    Use `claude-code` or `pi` for the other harnesses, with `--source-agent NAME` for a named Claude agent or
    `--profile NAME` for a Codex profile. For a Cloud workspace handoff, also pass `--workspace WORKSPACE_ID`.
-   Show the source selection, destination, file/skill/tool counts and blockers. This captures project files,
-   instructions, authored skills and assets, effective settings and tool requirements. Credentials stay private.
-   Unsupported extensions, tools or policy are blockers; never remove them or widen permissions to make deployment pass.
+   Show the source selection, destination, file/skill/tool counts and blockers. The upload contains the agent's
+   instructions, authored skills and their assets, effective settings and tool requirements. The folder selects
+   its local configuration context; application files and Git history are not uploaded. Agent setup belongs in
+   AgentRun's agent storage. Application code stays in its Git provider and is connected separately. Credentials stay private.
+   Unsupported extensions, tools or policy are blockers. Show each one and its effect on the deployed agent.
+   If the person explicitly chooses to leave an integration out, pass `--exclude-tool NAME` for that MCP or
+   `--exclude-native CATEGORY` for a supported Codex integration category (`apps`, `plugins`, `image_generation`,
+   `cloud_skills`, `goals`, `web_search`). Keep these exact selections on retries and show the returned `exclusions`.
+   They do not edit the local setup. Never silently remove requirements or widen permissions to make deployment pass.
 2. **Connect and deploy it.** After the person selects this setup and authorizes deployment, run
    `~/.agentrun/bin/agentrun deploy <folder> --from codex --to <destination> --yes` with the same selector and workspace.
    This connects, uploads and moves the same agent into managed execution. A separate connect without `--dry-run`
    stops after upload; use it only when they requested connection first. If they already selected a connected console agent,
    use `~/.agentrun/bin/agentrun deploy --connected <agent-id> --to <destination> --yes` to preserve its identity.
-3. **Resolve destination setup.** Model and tool accounts are configured at the destination. Open the console setup
-   links for missing requirements, then retry the same command. Keep the private deployment journal after interrupted
-   responses; it retains the identity and exact pending upload. Do not enroll another copy. Some source configurations
-   require an equivalent the destination does not yet offer; report that blocker instead of claiming success.
+3. **Connect the application repository and tools during onboarding.** If the agent works on an application, select
+   its Git-provider tools with access to the intended repository. Review that access and identify the repository
+   and branch or ref for the task; application checkout is not automatic. Keep this repository
+   connection separate from the uploaded agent settings and skills. Review the returned `tool_connections` with the person: Ready, Needs sign-in,
+   Choose an account or Needs setup. Open the returned `setup_url` for this agent. That page keeps their imported
+   setup selected while they connect required accounts; do not send them to a generic integration catalog.
+   A connection must match the source MCP endpoint and preserve its selected tools and resources. A provider's
+   catalog integration is not automatically equivalent to that provider's separate MCP server. Source OAuth tokens
+   and secrets stay local; the person signs in or saves a key in the destination's form.
+   If the coding agent is choosing an already connected account, pass `--tool-connection NAME=CONNECTION_ID`
+   after reviewing the matching candidate; self-hosted destinations use the saved MCP server name for that ID.
+   Never select a different account just because its display name matches. Local MCP processes and scripts need a
+   separately hosted reachable endpoint or an explicit exclusion; this flow does not host their implementation.
+   Once connections are ready, retry the same command or use the returned `resume` arguments with this session's CLI.
+   Keep its workspace, selector and exclusions. Keep the private deployment journal after interrupted responses;
+   it retains the identity and exact pending upload. Do not enroll another copy. An older whole-project snapshot
+   requires a reviewed agent-only replacement; never replay it as the selected setup. Unavailable repository, model,
+   policy or tool equivalents remain visible prerequisites; report them instead of claiming success.
 4. **Verify deployment.** Only `status: deployed` and its confirmed snapshot establish managed execution. Show the
    returned `console_url`; an upload or a connected status alone is incomplete. The source machine can be offline
    for subsequent managed runs. No conversation history is imported and no original source session is stopped.

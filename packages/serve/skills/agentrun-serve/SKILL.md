@@ -49,9 +49,12 @@ with `claude-code` or `pi` and selecting `--source-agent NAME` or `--profile NAM
 connected console agent uses `agentrun deploy --connected AGENT_ID --to <destination> --yes`. A Cloud handoff's
 `--workspace WORKSPACE_ID` must match the signed-in workspace. Never create a second identity to bypass a blocker.
 
-The CLI checks `source_deployment` capability before capture, uploads the project and complete authored skill assets,
-and checks destination model, tool and policy requirements before Move. It never copies source credentials or imports
-session history. Unsupported configuration stays visible as blockers. `connected` means the setup was copied;
+The CLI checks that `source_deployment` supports setup scope before capture, uploads agent instructions, settings and
+complete authored skill assets, and checks destination model, tool and policy requirements before Move. The selected
+folder supplies configuration context; application files and Git history are not uploaded. For tasks needing application
+code, connect Git-provider tools separately with reviewed repository access and identify the repository and branch or ref.
+Application checkout is not automatic. Source credentials and session history stay local. Unsupported configuration stays
+visible as blockers. `connected` means the setup was copied;
 `deployed` with a confirmed snapshot means AgentRun owns execution and can run while the source machine is offline.
 Show the returned console link and offer a first run only when requested. Browser import uses this same coding-agent
 handoff and CLI, without a separate file uploader.

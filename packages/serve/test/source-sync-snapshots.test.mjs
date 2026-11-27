@@ -275,3 +275,26 @@ test('native capability evidence rejects unknown, duplicate, overlapping or inco
     assert.throws(() => validateSourceSnapshot(signed(snapshot)), error => error.code === 'invalid');
   }
 });
+
+test('setup scope explicitly excludes project entries and Git history while legacy manifests keep full project meaning', () => {
+  const original = fixture({ git: true });
+  validateSourceSnapshot(original);
+  assert.throws(() => validateSourceSnapshot(signed({ ...original, scope: 'setup' })), error => error.code === 'invalid');
+  const scoped = fixture(); scoped.scope = 'setup';
+  scoped.entries = scoped.entries.filter(entry => entry.role !== 'project');
+  const kept = new Set(scoped.entries.filter(entry => entry.sha256).map(entry => entry.sha256));
+  scoped.blobs = Object.fromEntries(Object.entries(scoped.blobs).filter(([sha]) => kept.has(sha)));
+  validateSourceSnapshot(signed(scoped));
+  assert.throws(() => validateSourceSnapshot(signed({ ...scoped, scope: 'anything' })), error => error.code === 'invalid');
+});
+
+
+test('setup scope refuses surplus blobs even with a valid manifest digest', () => {
+  const original = fixture();
+  const entries = original.entries.filter(entry => entry.role !== 'project');
+  const referenced = new Set(entries.filter(entry => entry.type === 'file').map(entry => entry.sha256));
+  const snapshot = signed({ ...original, scope: 'setup', entries, project: { git: null }, blobs: Object.fromEntries(Object.entries(original.blobs).filter(([sha]) => referenced.has(sha))) });
+  validateSourceSnapshot(snapshot);
+  const application = Buffer.from('Application source must remain outside the setup bundle.');
+  assert.throws(() => validateSourceSnapshot(signed({ ...snapshot, blobs: { ...snapshot.blobs, [sha(application)]: application.toString('base64') } })), error => error.code === 'invalid');
+});

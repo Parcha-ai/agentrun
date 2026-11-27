@@ -67,6 +67,28 @@ export function sourceAccountMetadata(bytes: Uint8Array | null, now = Date.now()
   } catch { return unknown(); }
 }
 
+/** Exact private account binding for read-only native policy inspection. The selected workspace
+ * and user must match both the live account and the active saved session; no identity is returned. */
+export function sourceAccountMatches(bytes: Uint8Array, response: unknown, sessionsResponse: unknown): boolean {
+  if (sourceAccountMetadata(bytes).plan !== "managed") return false;
+  try {
+    const auth = object(JSON.parse(new TextDecoder("utf-8", { fatal: true }).decode(bytes))), tokens = object(auth.tokens);
+    const id = claims(tokens.id_token), access = claims(tokens.access_token);
+    if (!id || !access) return false;
+    const selected = object(id["https://api.openai.com/auth"]), current = object(access["https://api.openai.com/auth"]);
+    const accountId = tokens.account_id ?? selected.chatgpt_account_id;
+    const userId = selected.chatgpt_user_id ?? selected.user_id;
+    if (typeof accountId !== "string" || !accountId || typeof userId !== "string" || !userId
+      || accountId !== selected.chatgpt_account_id && (accountId !== current.chatgpt_account_id || userId !== (current.chatgpt_user_id ?? current.user_id))) return false;
+    const live = object(response), account = object(live.account), sessions = object(sessionsResponse);
+    if (account.type !== "chatgpt" || live.userId !== userId || !Array.isArray(sessions.sessions) || typeof sessions.activeSessionId !== "string") return false;
+    const active = sessions.sessions.filter((value: unknown) => object(value).isActive === true);
+    if (active.length !== 1 || active[0].sessionId !== sessions.activeSessionId || active[0].userId !== userId || active[0].selectedWorkspaceAccountId !== accountId) return false;
+    if (live.workspaceRouting != null && object(live.workspaceRouting).chatgptAccountId !== accountId) return false;
+    return true;
+  } catch { return false; }
+}
+
 export function sourceAccountMetadataValid(value: unknown): value is SourceNativeAccount {
   const v = object(value);
   return Object.keys(v).length === 3 && v.source === "codex-auth-file"

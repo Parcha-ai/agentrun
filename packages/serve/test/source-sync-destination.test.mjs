@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
 import { sourcePolicy } from '../dist/source-sync/destination.js';
-import { bindSourceTool, destinationPreparation } from '../dist/source-sync/destination.js';
+import { bindSourceTool, destinationPreparation, sourceToolConnections } from '../dist/source-sync/destination.js';
 import { resourceTools } from '../dist/mcp-resources.js';
 import { sourceNativeTools } from '../dist/native/source-runtime-tools.js';
 
@@ -40,6 +40,46 @@ test('MCP selection: a required normal tool missing from the destination cannot 
 test('MCP selection: source credential requirements cannot bind to an anonymous destination', async () => {
   const f = mcpFixture([mcpTool('read')]); f.source.credentials = ['DOCS_ACCESS_TOKEN'];
   await assert.rejects(f.bind(), /sign in|credential|auth/i);
+});
+
+test('an owner-attested per-run route preserves source selections without storing source credentials', async () => {
+  const f = mcpFixture([mcpTool('read'), mcpTool('delete'), mcpTool('agentrun_read_resource', 'read')]);
+  f.source.credentials = ['SOURCE_ACCESS_TOKEN'];
+  f.source.selection = { dialect: 'exact', allow: ['read'], deny: [] };
+  f.source.resources = ['read'];
+  Object.assign(f.row, { url: 'https://proxy.example.invalid/routes/owned', auth: 'per_run', credentialChangedAt: 1 });
+  const status = await sourceToolConnections(f.store, 'source-agent', { configuration: { tools: [f.source] } });
+  assert.deepEqual(status[0].requirement, f.source);
+  assert.match(status[0].requirement_digest, /^[a-f0-9]{64}$/);
+  const equivalent = { source_url: f.source.url, requirement_digest: status[0].requirement_digest };
+  await f.bind().then(() => assert.fail('different endpoints need an explicit owner attestation'), () => {});
+  await bindSourceTool(f.store, 'source-agent', f.source, f.row.name, equivalent);
+  assert.equal((await sourceToolConnections(f.store, 'source-agent', { configuration: { tools: [f.source] } }))[0].ready, true);
+  const prepared = await f.deps.tool(f.source);
+  assert.deepEqual(prepared.tools, ['mcp:destination/read', 'mcp:destination/agentrun_read_resource']);
+  assert.deepEqual(await f.deps.credentials(['SOURCE_ACCESS_TOKEN']), { resolved: ['SOURCE_ACCESS_TOKEN'] });
+  assert.equal(prepared.mcpGuards[0].sealed, null);
+  f.row.credentialChangedAt = 2;
+  assert.equal((await f.deps.tool(f.source)).blockers[0].code, 'tool_connection');
+});
+
+test('route equivalence refuses anonymous/shared credentials, wrong source proof and missing selected tools', async () => {
+  const f = mcpFixture([mcpTool('read')]);
+  const [{ requirement_digest }] = await sourceToolConnections(f.store, 'source-agent', { configuration: { tools: [f.source] } });
+  const equivalent = { source_url: f.source.url, requirement_digest };
+  f.row.url = 'https://proxy.example.invalid/routes/owned';
+  for (const auth of ['none', 'header', 'oauth']) {
+    f.row.auth = auth;
+    await assert.rejects(bindSourceTool(f.store, 'source-agent', f.source, f.row.name, equivalent), /per.run/i);
+  }
+  f.row.auth = 'per_run'; f.row.sealed = Uint8Array.of(1);
+  await assert.rejects(bindSourceTool(f.store, 'source-agent', f.source, f.row.name, equivalent), /per.run/i);
+  f.row.sealed = null;
+  await assert.rejects(bindSourceTool(f.store, 'source-agent', f.source, f.row.name, { ...equivalent, source_url: 'https://other.example.invalid/mcp' }), /requirement/i);
+  await assert.rejects(bindSourceTool(f.store, 'source-agent', f.source, f.row.name, { ...equivalent, requirement_digest: '0'.repeat(64) }), /requirement/i);
+  f.source.selection.allow = ['missing'];
+  const [changed] = await sourceToolConnections(f.store, 'source-agent', { configuration: { tools: [f.source] } });
+  await assert.rejects(bindSourceTool(f.store, 'source-agent', f.source, f.row.name, { ...equivalent, requirement_digest: changed.requirement_digest }), /required.*tool/i);
 });
 
 test('MCP selection: refreshed destination credentials or catalog require a new explicit binding', async () => {
@@ -188,4 +228,28 @@ for (const runtime of ['codex', 'claude-code', 'pi']) test(`${runtime} shell fam
       runtime !== 'claude-code' || SHELL_WATCHERS.has(name) ? 'allow' : 'ask');
   }
   assert.equal(Object.keys(resolved.toolSettings).filter(name => name.startsWith('bash')).length, 1);
+});
+
+for (const failure of [null, 'before-commit', 'after-commit']) test(`a moved connection stays non-ready until refresh completes and handles ${failure ?? 'success'}`, async t => {
+  const { storeOn, agentWithRevision } = await import('./store-helpers.mjs');
+  const { store } = await storeOn(t); await agentWithRevision(store);
+  const source = { name: 'docs', transport: 'http', url: 'https://tools.example.invalid/mcp', credentials: [], selection: { dialect: 'exact', allow: null, deny: [] }, resources: [] };
+  for (const name of ['old', 'new']) await store.mcp.put({ name, url: source.url, auth: 'none', sealed: null, tools: [mcpTool('read')] });
+  const snapshot = { configuration: { tools: [source] } };
+  await bindSourceTool(store, 'agent-1', source, 'old');
+  const operation = bindSourceTool(store, 'agent-1', source, 'new', undefined, false, async () => {
+    const selected = (await sourceToolConnections(store, 'agent-1', snapshot))[0];
+    assert.equal(selected.ready, false, 'a staged account must not be advertised before its managed revision');
+    if (failure === 'before-commit') throw new Error('destination refused');
+    await store.agents.addRevision({ agentId: 'agent-1', id: 'new-destination', kind: 'agentic', ifCurrent: 'rev-1', body: { instructions: 'Managed.', tools: ['mcp:new/read'] } });
+    if (failure === 'after-commit') throw new Error('acknowledgement lost');
+  });
+  if (failure) await assert.rejects(operation, failure === 'before-commit' ? /destination refused/ : /acknowledgement lost/); else await operation;
+  const selected = (await sourceToolConnections(store, 'agent-1', snapshot))[0];
+  assert.equal(selected.ready, failure !== 'after-commit');
+  assert.equal(selected.selected, failure === 'before-commit' ? 'old' : failure === 'after-commit' ? undefined : 'new');
+  if (failure === 'after-commit') {
+    await bindSourceTool(store, 'agent-1', source, 'new', undefined, false, async () => {});
+    assert.equal((await sourceToolConnections(store, 'agent-1', snapshot))[0].selected, 'new', 'retry finishes the committed destination');
+  }
 });

@@ -4871,9 +4871,9 @@ const FIELD_EXTENSIONS: Record<string, Record<string, Json>> = {
       "x-agentrun-serve": "serve/1",
     },
     source_deployment: {
-      type: "object", additionalProperties: false, required: ["version", "runtimes"],
-      properties: { version: { const: 1 }, runtimes: { type: "array", items: { enum: ["claude-code", "codex", "pi"] } } },
-      description: "Setup-only source upload and deployment support. Imports reserve one agent without granting native execution or history access; Move enables managed execution after a complete validated upload.",
+      oneOf: [{ const: false }, { type: "object", additionalProperties: false, required: ["version", "runtimes", "scopes"],
+        properties: { version: { const: 1 }, runtimes: { type: "array", items: { enum: ["claude-code", "codex", "pi"] } }, scopes: { type: "array", items: { const: "setup" } } } }],
+      description: "Setup upload and deployment support, or false when this profile does not serve source routes. Setup captures instructions and skills without application files or Git history; Move enables managed execution after a complete validated upload.",
       "x-agentrun-serve": "sourcedeployment/1",
     },
     run_isolation: {

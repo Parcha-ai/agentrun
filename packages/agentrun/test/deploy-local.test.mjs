@@ -16,9 +16,9 @@ const NOW = Date.parse("2026-01-01T00:00:00Z");
 const MINUTE = 60_000, DAY = 24 * 60 * MINUTE;
 const deployCapturedSetup = (ctx, source, target, options) => runCaptured(ctx, source, target, { now: () => NOW, ...options });
 const localSetup = (ctx, options) => runLocal(ctx, { now: () => NOW, ...options });
-const snapshot = (digest = "a".repeat(64)) => ({ version: 1, digest, complete: true,
+const snapshot = (digest = "a".repeat(64)) => ({ version: 1, scope: "setup", digest, complete: true,
   source: { runtime: "codex", machine_id: "machine", project: "/projects/example", selector: { kind: "project" } },
-  entries: [{ path: "project/main.ts", type: "file", bytes: 4 }], blobs: {}, skills: [{ name: "test" }],
+  entries: [{ path: "instructions/AGENTS.md", role: "instruction", type: "file", bytes: 4 }], project: { git: null }, blobs: {}, skills: [{ name: "test" }],
   configuration: { tools: [] }, blockers: [] });
 const captured = (digest) => ({ snapshot: snapshot(digest), target: { ...snapshot().source, skills: ["test"], capabilities: { launch: true } } });
 const fail = (code, message) => Object.assign(new Error(message), { code });
@@ -31,7 +31,7 @@ function setup(t) {
     cli: { fail, alive: pid => { try { process.kill(pid, 0); return true; } catch { return false; } }, privateFile: file => { try { return readFileSync(file, "utf8"); } catch (e) { if (e.code !== "ENOENT") throw e; } } } };
   return { dir, ctx, output: () => ({ out, err }), clear: () => { out = ""; err = ""; } };
 }
-function destination({ loseUpload = false, loseRegistration = false, blocker = false, capability = { version: 1, runtimes: ["claude-code", "codex", "pi"] }, staleCurrent = false, clock = { now: NOW } } = {}) {
+function destination({ loseUpload = false, loseRegistration = false, blocker = false, capability = { version: 1, scopes: ["setup"], runtimes: ["claude-code", "codex", "pi"] }, staleCurrent = false, clock = { now: NOW } } = {}) {
   const seen = [], state = { generation: "generation", sequence: -1, enabled: true, agent_id: "remote-existing", source: snapshot().source };
   let moved = false, currentSnapshot, uploaded = false, registered = false;
   const call = async (path, init = {}) => {
@@ -53,7 +53,7 @@ function destination({ loseUpload = false, loseRegistration = false, blocker = f
       if (loseUpload && !uploaded) { uploaded = true; throw new Error("connection reset"); }
       value = state;
     } else if (route.endsWith("/source/move")) { moved = true; currentSnapshot = staleCurrent ? "b".repeat(64) : state.snapshot; value = { source: { moved: true }, agent: { agent_id: state.agent_id } }; }
-    else if (route.endsWith("/source")) value = { enabled: true, moved, state: blocker ? "needs_attention" : moved ? "moved" : "ready", snapshot: state.snapshot, current_snapshot: moved ? currentSnapshot : undefined,
+    else if (route.endsWith("/source")) value = { scope: "setup", enabled: true, moved, state: blocker ? "needs_attention" : moved ? "moved" : "ready", snapshot: state.snapshot, current_snapshot: moved ? currentSnapshot : undefined,
       connection: { connector_id: "connector", target_id: state.target_id ?? "target" }, blockers: blocker ? [{ code: "model", message: "Choose a destination model." }] : [] };
     else if (route === "/agents/remote-existing") value = { agent_id: "remote-existing", console_url: "https://console.example/#/agents/remote-existing", revision: "revision" };
     else throw Error("Unexpected request " + route);
@@ -67,6 +67,8 @@ test("connect then deploy keeps its identity, source assets, least-privilege gra
   const local = setup(t), peer = destination();
   assert.equal(await deployCapturedSetup(local.ctx, captured(), target, { fetch: peer.fetch, connectOnly: true }), 0);
   assert.equal(JSON.parse(local.output().out).status, "connected");
+  assert.equal(JSON.parse(local.output().out).scope, "setup");
+  assert.equal(JSON.parse(local.output().out).application_repository, "not_uploaded");
   assert.equal(peer.seen.some(x => x.path.endsWith("/move")), false);
   const sent = peer.seen.find(x => x.path.endsWith("/sync")).body.snapshot;
   assert.deepEqual(sent, snapshot());
@@ -205,7 +207,7 @@ test("paused journal publication and release cannot interfere with a competing c
       })().catch(error => { throw error; });
     `, { eval: true, workerData: { gate: gate.buffer, module: new URL("../lib/deploy-local.mjs", import.meta.url).href,
       env: local.ctx.env, captured: captured(), target, now: NOW, phase,
-      responses: phase === "publish" ? [] : [peer.state, { state: "ready", snapshot: snapshot().digest, blockers: [] }, { agent_id: "remote-existing" }] } });
+      responses: phase === "publish" ? [] : [peer.state, { scope: "setup", state: "ready", snapshot: snapshot().digest, blockers: [] }, { agent_id: "remote-existing" }] } });
     t.after(() => worker.terminate());
     assert.deepEqual((await once(worker, "message"))[0], { paused: true });
     const entered = Promise.withResolvers(), release = Promise.withResolvers();
@@ -247,12 +249,41 @@ test("source blockers, destination blockers and missing confirmation never cut o
   }
 });
 
+test("agent-only deployment refuses application payloads and preserves legacy journal bytes without requests", async t => {
+  for (const mutate of [snapshot => { delete snapshot.scope; }, snapshot => { snapshot.entries[0].role = "project"; },
+    snapshot => { snapshot.entries[0].path = "project/main.ts"; }, snapshot => { snapshot.project.git = { bundle: { sha256: "a".repeat(64) } }; }]) {
+    const local = setup(t), peer = destination(), source = captured(); mutate(source.snapshot);
+    await assert.rejects(deployCapturedSetup(local.ctx, source, target, { fetch: peer.fetch }), error => error.code === 2);
+    assert.equal(peer.seen.length, 0);
+  }
+  for (const legacy of ["journal", "pending"]) {
+    const local = setup(t), peer = destination({ loseUpload: true });
+    await assert.rejects(deployCapturedSetup(local.ctx, captured(), target, { fetch: peer.fetch }), error => error.code === 1);
+    const root = join(local.dir, ".config/agentrun/deployments"), folder = join(root, readdirSync(root)[0]);
+    const file = join(folder, legacy === "journal" ? "state.json" : "pending.json"), value = JSON.parse(readFileSync(file, "utf8"));
+    if (legacy === "journal") delete value.scope; else delete value.snapshot.scope;
+    writeFileSync(file, JSON.stringify(value));
+    const before = ["state.json", "pending.json"].map(name => readFileSync(join(folder, name), "utf8")), calls = peer.seen.length;
+    await assert.rejects(deployCapturedSetup(local.ctx, captured(), target, { fetch: peer.fetch }), error => error.code === 2);
+    assert.equal(peer.seen.length, calls, legacy);
+    assert.deepEqual(["state.json", "pending.json"].map(name => readFileSync(join(folder, name), "utf8")), before, legacy);
+  }
+});
+
 test("deploying an already connected agent moves that exact identity without enrollment or import", async t => {
   const local = setup(t), peer = destination();
   peer.state.snapshot = snapshot().digest;
   assert.equal(await deployConnected(local.ctx, "remote-existing", target, { fetch: peer.fetch }), 0);
   assert.equal(JSON.parse(local.output().out).agent_id, "remote-existing");
   assert.equal(peer.seen.some(x => x.path.includes("connectors")), false);
+  for (const scope of [undefined, "project"]) {
+    const legacy = destination(); legacy.state.snapshot = snapshot().digest;
+    await assert.rejects(deployConnected(setup(t).ctx, "remote-existing", target, { fetch: async (url, init) => {
+      const response = await legacy.fetch(url, init), value = await response.json();
+      return Response.json({ ...value, scope });
+    } }), error => error.code === 2);
+    assert.deepEqual(legacy.seen.map(request => request.method), ["GET"]);
+  }
 
   const connected = setup(t), updating = destination();
   assert.equal(await deployCapturedSetup(connected.ctx, captured(), target, { fetch: updating.fetch }), 0);
@@ -277,7 +308,7 @@ test("a connected agent never sends its saved connector credential to another de
 });
 
 test("a missing or incompatible destination capability refuses before reading the local setup", async t => {
-  for (const capability of [undefined, false, { version: 1, runtimes: ["codex"] }]) {
+  for (const capability of [undefined, false, { version: 1, scopes: ["setup"], runtimes: ["codex"] }, { version: 1, runtimes: ["pi"] }, { version: 1, scopes: ["project"], runtimes: ["pi"] }]) {
     const local = setup(t), peer = destination({ capability: capability ?? null });
     local.ctx.values = { from: "pi", to: "cloud", yes: true };
     local.ctx.args = ["/projects/example"];
@@ -288,6 +319,82 @@ test("a missing or incompatible destination capability refuses before reading th
     assert.equal(captures, 0);
     assert.deepEqual(peer.seen.map(x => [x.method, x.path]), [["GET", "/v2/capabilities"]]);
   }
+});
+
+test("explicit exclusions reach capture and remain visible in a dry-run without uploads", async t => {
+  const local = setup(t), peer = destination();
+  local.ctx.values = { from: 'codex', to: 'cloud', yes: true, 'dry-run': true, 'exclude-tool': ['local-server'], 'exclude-native': ['plugins'] };
+  local.ctx.args = ['/projects/example'];
+  local.ctx.cli.targetOf = () => target; local.ctx.cli.baseOf = value => value;
+  const exclusions = [{ kind: 'tool', name: 'local-server' }, { kind: 'native', name: 'plugins' }];
+  assert.equal(await localSetup(local.ctx, { fetch: peer.fetch, capture: options => {
+    assert.deepEqual(options.excludeTools, ['local-server']); assert.deepEqual(options.excludeNative, ['plugins']);
+    const result = captured(); result.snapshot.exclusions = exclusions; return result;
+  } }), 0);
+  assert.deepEqual(JSON.parse(local.output().out).exclusions, exclusions);
+  assert.match(local.output().err, /Excluded tool: "local-server"/);
+  assert.deepEqual(peer.seen.map(request => request.method), ['GET']);
+});
+
+for (const workspace of [null, 'user:fixture-owner']) test(`reviewed MCP mapping binds the uploaded snapshot in ${workspace ? 'Cloud' : 'self-hosted'} before Move`, async t => {
+  const local = setup(t), peer = destination({ blocker: true });
+  local.ctx.values['tool-connection'] = ['docs=account-123'];
+  let bound = false, binds = 0;
+  const fetch = async (url, init) => {
+    const path = new URL(url).pathname;
+    if (path.endsWith(workspace ? '/source/tools/docs/bind' : '/source/tools')) {
+      binds++;
+      assert.equal(new Headers(init.headers).get('authorization'), `Bearer ${OWNER}`);
+      assert.deepEqual(JSON.parse(init.body), workspace ? { snapshot: snapshot().digest, connection_id: 'account-123' }
+        : { snapshot: snapshot().digest, tool: 'docs', server: 'account-123' });
+      bound = true;
+      return new Response(JSON.stringify({ scope: "setup", snapshot: snapshot().digest, state: 'ready', blockers: [], tool_connections: [{ name: 'docs', ready: true }] }));
+    }
+    if (path.endsWith('/source/move')) assert.equal(bound, true);
+    const response = await peer.fetch(url, init);
+    if (!path.endsWith('/source')) return response;
+    const state = await response.json();
+    return new Response(JSON.stringify({ ...state, tool_connections: [{ name: 'docs', ready: bound }],
+      ...(bound ? { state: state.moved ? 'moved' : 'ready', blockers: [] } : {}) }));
+  };
+  assert.equal(await deployCapturedSetup(local.ctx, captured(), { ...target, workspace }, { fetch }), 0);
+  assert.equal(binds, 1);
+  assert.equal(JSON.parse(local.output().out).status, 'deployed');
+});
+
+test("unknown MCP mapping refuses without binding or moving and reports connection requirements", async t => {
+  const local = setup(t), peer = destination({ blocker: true });
+  local.ctx.values['tool-connection'] = ['typo=account-123'];
+  await assert.rejects(deployCapturedSetup(local.ctx, captured(), { ...target, workspace: 'user:fixture' }, { fetch: peer.fetch }), /no tool requirement/);
+  assert.equal(peer.seen.some(request => request.path.endsWith('/move') || request.path.endsWith('/bind')), false);
+});
+
+test("missing connections keep the upload and give onboarding a workspace-bound resume before deployment", async t => {
+  const local = setup(t), peer = destination({ blocker: true }), workspace = 'team:chosen';
+  let ready = false;
+  const fetch = async (url, init) => {
+    const response = await peer.fetch(url, init);
+    if (!new URL(url).pathname.endsWith('/source')) return response;
+    const state = await response.json();
+    return new Response(JSON.stringify({ ...state, state: ready ? state.moved ? 'moved' : 'ready' : 'needs_attention',
+      blockers: ready ? [] : [{ code: 'workspace_tool_connection', message: 'Connect the required tool.' }],
+      setup_url: 'https://console.example/agents/cloud-id/setup',
+      tool_connections: [{ name: 'docs', ready, reason: ready ? undefined : 'needs_connection', candidates: [] }] }));
+  };
+  const source = captured(); source.snapshot.exclusions = [{ kind: 'tool', name: 'local-server' }];
+  assert.equal(await deployCapturedSetup(local.ctx, source, { ...target, workspace }, { fetch }), 3);
+  const pending = JSON.parse(local.output().out);
+  assert.equal(pending.setup_url, 'https://console.example/agents/cloud-id/setup');
+  assert.deepEqual(pending.exclusions, source.snapshot.exclusions);
+  assert.deepEqual(pending.resume, { command: 'deploy', args: ['--connected', 'remote-existing', '--to', BASE, '--workspace', workspace] });
+  assert.match(local.output().err, /"docs": Needs sign-in/);
+  assert.equal(peer.seen.some(request => request.path.endsWith('/move')), false);
+  ready = true; local.clear();
+  assert.equal(await deployConnected(local.ctx, pending.agent_id, { ...target, workspace }, { fetch }), 0);
+  assert.equal(JSON.parse(local.output().out).agent_id, pending.agent_id);
+  assert.equal(peer.seen.filter(request => request.path.endsWith('/import')).length, 1);
+  assert.equal(peer.seen.filter(request => request.path.endsWith('/sync')).length, 1);
+  assert.equal(peer.seen.filter(request => request.path.endsWith('/move')).length, 1);
 });
 
 test("a resumed source grant requeues the confirmed snapshot without changing identity, and a different serving snapshot is never reported deployed", async t => {
@@ -307,7 +414,7 @@ test("a resumed source grant requeues the confirmed snapshot without changing id
 });
 
 test("a dashboard workspace mismatch refuses export, and separate authenticated workspaces never reuse a source connection", async t => {
-  const local = setup(t), capability = { version: 1, runtimes: ["codex"], workspace_id: "team:first" };
+  const local = setup(t), capability = { version: 1, scopes: ["setup"], runtimes: ["codex"], workspace_id: "team:first" };
   local.ctx.values = { from: "codex", workspace: "team:second", yes: true };
   local.ctx.args = ["/projects/example"];
   local.ctx.cli.targetOf = () => target;
@@ -329,14 +436,14 @@ test("a dashboard workspace mismatch refuses export, and separate authenticated 
 });
 
 
-test("the CLI uploads a real Pi project and skill assets to a real server while destination blockers keep it pending", async t => {
+test("the CLI uploads Pi settings and complete skill assets without application code or Git history", async t => {
   const { dir, env } = scratch("deploy-source");
   const destination = await server(t, { data: join(dir, "destination"), env });
   const home = join(dir, "source-home"), project = join(dir, "project"), bin = join(dir, "bin");
   for (const path of [join(home, ".pi/agent"), join(project, ".agents/skills/check"), bin]) mkdirSync(path, { recursive: true });
   writeFileSync(join(bin, "pi"), '#!/bin/sh\nprintf "1.5.2\\n"\n', { mode: 0o755 });
   writeFileSync(join(home, ".pi/agent/settings.json"), JSON.stringify({ defaultProvider: "openai", defaultModel: "gpt-5.5", defaultProjectTrust: "always" }));
-  writeFileSync(join(project, "AGENTS.md"), "Read reference.txt before answering.");
+  writeFileSync(join(project, "AGENTS.md"), "Use the check skill before answering.");
   writeFileSync(join(project, "reference.txt"), "Source project asset.");
   writeFileSync(join(project, ".agents/skills/check/SKILL.md"), "---\nname: check\ndescription: Read the reference.\n---\nRead references.txt.");
   writeFileSync(join(project, ".agents/skills/check/references.txt"), "Whole skill asset.");
@@ -345,7 +452,11 @@ test("the CLI uploads a real Pi project and skill assets to a real server while 
   const preview = await cli(sourceEnv, [...args, "--dry-run"]);
   assert.equal(preview.code, 0, preview.err);
   assert.equal(preview.json().skills, 1);
-  assert.ok(preview.json().files >= 4);
+  assert.equal(preview.json().scope, "setup");
+  assert.equal(preview.json().application_repository, "not_uploaded");
+  assert.equal(preview.json().git_history, "not_uploaded");
+  assert.equal(preview.json().files, 3);
+  writeFileSync(join(project, "reference.txt"), "Application code changed after preview and must not affect the setup upload.");
   const first = await cli(sourceEnv, args);
   assert.equal(first.code, 3, first.err);
   assert.equal(first.json().status, "needs_attention");

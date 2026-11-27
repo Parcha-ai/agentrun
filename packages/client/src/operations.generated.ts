@@ -179,7 +179,7 @@ export type DefinitionInput = {
     fast?: string;
     strong?: string;
   };
-  thinking?: "low" | "medium" | "high" | "xhigh" | "max";
+  thinking?: "low" | "medium" | "high" | "xhigh" | "max" | "ultra";
   harness?: string;
   place?: {
     mode: "runner";
@@ -1338,9 +1338,10 @@ export type Capabilities = {
     condition: string;
     limit: string;
   };
-  source_deployment?: {
+  source_deployment?: false | {
     version: 1;
     runtimes: Array<"claude-code" | "codex" | "pi">;
+    scopes: Array<"setup">;
   };
   run_isolation?: "uid" | "process";
   runner_refused?: string | null;
@@ -1550,6 +1551,11 @@ export type ArchiveAgentResponse = Record<string, unknown>;
 export type BindSourceToolBody = {
   tool: string;
   server: string;
+  snapshot?: string;
+  equivalent?: {
+    source_url: string;
+    requirement_digest: string;
+  };
 };
 export type BindSourceToolResponse = {
   project_issues?: Array<{
@@ -1573,7 +1579,9 @@ export type BindSourceToolResponse = {
     path?: string;
   }>;
   snapshot?: string;
+  scope?: "setup" | "project";
   current_snapshot?: string;
+  current_project?: string;
   connection?: {
     connector_id: string;
     target_id: string;
@@ -1584,6 +1592,19 @@ export type BindSourceToolResponse = {
   tools?: number;
   tool_connections?: Array<{
     name: string;
+    requirement?: {
+      name: string;
+      transport: "http" | "stdio";
+      url?: string;
+      credentials: Array<string>;
+      selection?: {
+        dialect: "exact" | "claude";
+        allow: Array<string> | null;
+        deny: Array<string>;
+      };
+      resources?: Array<"list" | "templates" | "read">;
+    };
+    requirement_digest?: string;
     ready: boolean;
     selected?: string;
     candidates: Array<{
@@ -1851,7 +1872,9 @@ export type GetSourceSyncResponse = {
     path?: string;
   }>;
   snapshot?: string;
+  scope?: "setup" | "project";
   current_snapshot?: string;
+  current_project?: string;
   connection?: {
     connector_id: string;
     target_id: string;
@@ -1862,6 +1885,19 @@ export type GetSourceSyncResponse = {
   tools?: number;
   tool_connections?: Array<{
     name: string;
+    requirement?: {
+      name: string;
+      transport: "http" | "stdio";
+      url?: string;
+      credentials: Array<string>;
+      selection?: {
+        dialect: "exact" | "claude";
+        allow: Array<string> | null;
+        deny: Array<string>;
+      };
+      resources?: Array<"list" | "templates" | "read">;
+    };
+    requirement_digest?: string;
     ready: boolean;
     selected?: string;
     candidates: Array<{
@@ -2219,7 +2255,9 @@ export type MoveSourceAgentResponse = {
       path?: string;
     }>;
     snapshot?: string;
+    scope?: "setup" | "project";
     current_snapshot?: string;
+    current_project?: string;
     connection?: {
       connector_id: string;
       target_id: string;
@@ -2230,6 +2268,19 @@ export type MoveSourceAgentResponse = {
     tools?: number;
     tool_connections?: Array<{
       name: string;
+      requirement?: {
+        name: string;
+        transport: "http" | "stdio";
+        url?: string;
+        credentials: Array<string>;
+        selection?: {
+          dialect: "exact" | "claude";
+          allow: Array<string> | null;
+          deny: Array<string>;
+        };
+        resources?: Array<"list" | "templates" | "read">;
+      };
+      requirement_digest?: string;
       ready: boolean;
       selected?: string;
       candidates: Array<{
@@ -2292,7 +2343,9 @@ export type ResolveSourceSyncResponse = {
       path?: string;
     }>;
     snapshot?: string;
+    scope?: "setup" | "project";
     current_snapshot?: string;
+    current_project?: string;
     connection?: {
       connector_id: string;
       target_id: string;
@@ -2303,6 +2356,19 @@ export type ResolveSourceSyncResponse = {
     tools?: number;
     tool_connections?: Array<{
       name: string;
+      requirement?: {
+        name: string;
+        transport: "http" | "stdio";
+        url?: string;
+        credentials: Array<string>;
+        selection?: {
+          dialect: "exact" | "claude";
+          allow: Array<string> | null;
+          deny: Array<string>;
+        };
+        resources?: Array<"list" | "templates" | "read">;
+      };
+      requirement_digest?: string;
       ready: boolean;
       selected?: string;
       candidates: Array<{
@@ -2346,7 +2412,9 @@ export type ReviewSourceProjectResponse = {
     path?: string;
   }>;
   snapshot?: string;
+  scope?: "setup" | "project";
   current_snapshot?: string;
+  current_project?: string;
   connection?: {
     connector_id: string;
     target_id: string;
@@ -2357,6 +2425,19 @@ export type ReviewSourceProjectResponse = {
   tools?: number;
   tool_connections?: Array<{
     name: string;
+    requirement?: {
+      name: string;
+      transport: "http" | "stdio";
+      url?: string;
+      credentials: Array<string>;
+      selection?: {
+        dialect: "exact" | "claude";
+        allow: Array<string> | null;
+        deny: Array<string>;
+      };
+      resources?: Array<"list" | "templates" | "read">;
+    };
+    requirement_digest?: string;
     ready: boolean;
     selected?: string;
     candidates: Array<{
@@ -2402,7 +2483,9 @@ export type SetSourceSyncResponse = {
     path?: string;
   }>;
   snapshot?: string;
+  scope?: "setup" | "project";
   current_snapshot?: string;
+  current_project?: string;
   connection?: {
     connector_id: string;
     target_id: string;
@@ -2413,6 +2496,19 @@ export type SetSourceSyncResponse = {
   tools?: number;
   tool_connections?: Array<{
     name: string;
+    requirement?: {
+      name: string;
+      transport: "http" | "stdio";
+      url?: string;
+      credentials: Array<string>;
+      selection?: {
+        dialect: "exact" | "claude";
+        allow: Array<string> | null;
+        deny: Array<string>;
+      };
+      resources?: Array<"list" | "templates" | "read">;
+    };
+    requirement_digest?: string;
     ready: boolean;
     selected?: string;
     candidates: Array<{
@@ -2431,6 +2527,16 @@ export interface UpdateDefinitionParams {
   "If-Match"?: string;
 }
 export type UpdateDefinitionResponse = Agent;
+
+/** Validate complete setup bytes without storing, publishing or moving the agent (POST /agents/{agent_id}/source/validate). */
+export type ValidateSourceSetupBody = {
+  snapshot: Record<string, unknown>;
+};
+export type ValidateSourceSetupResponse = {
+  digest: string;
+  scope: "setup";
+  complete: true;
+};
 
 /** Check native CLI and sign-in without a paid model call (POST /agents/{agent_id}/native/verify). */
 export type VerifyNativeResponse = {
@@ -2670,6 +2776,16 @@ export type StartCliLearningRunResponse = {
       };
     };
   };
+};
+
+/** Check upload authority and replay identity without publishing or changing its grant (POST /connectors/{connector_id}/targets/{target_id}/sync/check). */
+export type CheckSourceSyncBody = {
+  generation: string;
+  sequence: number;
+  snapshot: string;
+};
+export type CheckSourceSyncResponse = {
+  accepted: true;
 };
 
 /** Complete a source command once under its valid lease (POST /connectors/{connector_id}/commands/{command_id}/complete). */
@@ -7954,6 +8070,7 @@ export const OPERATIONS: Readonly<Record<string, Operation>> = {
   setSourceSync: {"method":"PATCH","path":"/agents/{agent_id}/source","pathParams":["agent_id"],"multiSegment":[],"query":[],"headers":[],"body":{"required":true,"types":["application/json"]},"answer":"json","secret":false,"publicFields":[],"tagged":false},
   unarchiveAgent: {"method":"POST","path":"/agents/{agent_id}/unarchive","pathParams":["agent_id"],"multiSegment":[],"query":[],"headers":[],"body":null,"answer":"json","secret":false,"publicFields":[],"tagged":false},
   updateDefinition: {"method":"PUT","path":"/agents/{agent_id}/definition","pathParams":["agent_id"],"multiSegment":[],"query":[],"headers":["If-Match"],"body":{"required":true,"types":["application/json"]},"answer":"json","secret":false,"publicFields":[],"tagged":true},
+  validateSourceSetup: {"method":"POST","path":"/agents/{agent_id}/source/validate","pathParams":["agent_id"],"multiSegment":[],"query":[],"headers":[],"body":{"required":true,"types":["application/json"]},"answer":"json","secret":false,"publicFields":[],"tagged":false},
   verifyNative: {"method":"POST","path":"/agents/{agent_id}/native/verify","pathParams":["agent_id"],"multiSegment":[],"query":[],"headers":[],"body":null,"answer":"json","secret":false,"publicFields":[],"tagged":false},
   listApiKeys: {"method":"GET","path":"/settings/api-keys","pathParams":[],"multiSegment":[],"query":[],"headers":[],"body":null,"answer":"json","secret":false,"publicFields":[],"tagged":false},
   getCapacity: {"method":"GET","path":"/capacity","pathParams":[],"multiSegment":[],"query":["window"],"headers":[],"body":null,"answer":"json","secret":false,"publicFields":[],"tagged":false},
@@ -7964,6 +8081,7 @@ export const OPERATIONS: Readonly<Record<string, Operation>> = {
   listCliLearning: {"method":"GET","path":"/cli-learning/connections","pathParams":[],"multiSegment":[],"query":[],"headers":[],"body":null,"answer":"json","secret":false,"publicFields":[],"tagged":false},
   revokeCliLearning: {"method":"DELETE","path":"/cli-learning/connections/{connection_id}","pathParams":["connection_id"],"multiSegment":[],"query":[],"headers":[],"body":null,"answer":"json","secret":false,"publicFields":[],"tagged":false},
   startCliLearningRun: {"method":"POST","path":"/cli-learning/connections/{connection_id}/runs","pathParams":["connection_id"],"multiSegment":[],"query":[],"headers":["Idempotency-Key"],"body":{"required":true,"types":["application/json"]},"answer":"json","secret":false,"publicFields":[],"tagged":false},
+  checkSourceSync: {"method":"POST","path":"/connectors/{connector_id}/targets/{target_id}/sync/check","pathParams":["connector_id","target_id"],"multiSegment":[],"query":[],"headers":[],"body":{"required":true,"types":["application/json"]},"answer":"json","secret":false,"publicFields":[],"tagged":false},
   completeRemoteCommand: {"method":"POST","path":"/connectors/{connector_id}/commands/{command_id}/complete","pathParams":["connector_id","command_id"],"multiSegment":[],"query":[],"headers":[],"body":{"required":true,"types":["application/json"]},"answer":"json","secret":false,"publicFields":[],"tagged":false},
   enrollRemoteConnector: {"method":"POST","path":"/connectors/enrollment","pathParams":[],"multiSegment":[],"query":[],"headers":[],"body":{"required":true,"types":["application/json"]},"answer":"json","secret":false,"publicFields":[],"tagged":false},
   grantSourceSync: {"method":"POST","path":"/connectors/{connector_id}/targets/{target_id}/sync/grant","pathParams":["connector_id","target_id"],"multiSegment":[],"query":[],"headers":[],"body":{"required":true,"types":["application/json"]},"answer":"json","secret":false,"publicFields":[],"tagged":false},
@@ -8206,6 +8324,8 @@ export function resources(call: Call) {
       unarchive: (agentId: string, options?: RequestOptions): Promise<UnarchiveAgentResponse> => call("unarchiveAgent", [agentId], undefined, undefined, options),
       /** Replace the agent's definition (PUT /agents/{agent_id}/definition). */
       update: (agentId: string, body: UpdateDefinitionBody, params?: UpdateDefinitionParams, options?: RequestOptions): Promise<Tagged<UpdateDefinitionResponse>> => call("updateDefinition", [agentId], body, params, options),
+      /** Validate complete setup bytes without storing, publishing or moving the agent (POST /agents/{agent_id}/source/validate). */
+      validateSourceSetup: (agentId: string, body: ValidateSourceSetupBody, options?: RequestOptions): Promise<ValidateSourceSetupResponse> => call("validateSourceSetup", [agentId], body, undefined, options),
       /** Check native CLI and sign-in without a paid model call (POST /agents/{agent_id}/native/verify). */
       verifyNative: (agentId: string, options?: RequestOptions): Promise<VerifyNativeResponse> => call("verifyNative", [agentId], undefined, undefined, options),
     },
@@ -8234,6 +8354,8 @@ export function resources(call: Call) {
       start: (connectionId: string, body: StartCliLearningRunBody, params: StartCliLearningRunParams, options?: RequestOptions): Promise<StartCliLearningRunResponse> => call("startCliLearningRun", [connectionId], body, params, options),
     },
     connectors: {
+      /** Check upload authority and replay identity without publishing or changing its grant (POST /connectors/{connector_id}/targets/{target_id}/sync/check). */
+      checkSourceSync: (connectorId: string, targetId: string, body: CheckSourceSyncBody, options?: RequestOptions): Promise<CheckSourceSyncResponse> => call("checkSourceSync", [connectorId, targetId], body, undefined, options),
       /** Complete a source command once under its valid lease (POST /connectors/{connector_id}/commands/{command_id}/complete). */
       completeRemoteCommand: (connectorId: string, commandId: string, body: CompleteRemoteCommandBody, options?: RequestOptions): Promise<CompleteRemoteCommandResponse> => call("completeRemoteCommand", [connectorId, commandId], body, undefined, options),
       /** Create a ten-minute one-use connection code (POST /connectors/enrollment). */

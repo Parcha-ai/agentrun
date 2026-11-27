@@ -9,7 +9,8 @@ import { selectedNative } from "./native/connection.js";
 import { nativeMachineId, nativeMetadata } from "./native/discovery.js";
 import { isNativeRuntime, SOURCE_RUNTIME_FACTS } from "./native/runtimes.js";
 import { exportSourceSnapshot, SourceSnapshotError } from "./native/source-snapshot.js";
-import { isSourceRuntime, type SourceRuntime, type SourceTarget, type SourceSnapshot } from "./native/source-snapshot-types.js";
+import { isSourceRuntime, type SourceRuntime, type SourceTarget, type SourceSnapshot, type SourceSnapshotOptions, type SourceNativeExclusion } from "./native/source-snapshot-types.js";
+import { withCodexPolicyCapture } from "./native/source-codex-policy.js";
 import type { NativeSelector } from "./native/types.js";
 import { runnerSecrets } from "./runner/redact.js";
 
@@ -20,6 +21,8 @@ export type DeploymentSourceOptions = {
   environment?: NodeJS.ProcessEnv;
   secretValues?: readonly string[];
   signal?: AbortSignal;
+  excludeNative?: readonly SourceNativeExclusion[];
+  excludeTools?: readonly string[];
 };
 
 async function setupTarget(runtime: SourceRuntime, project: string, selector: NativeSelector, environment: NodeJS.ProcessEnv): Promise<SourceTarget> {
@@ -39,7 +42,7 @@ async function setupTarget(runtime: SourceRuntime, project: string, selector: Na
 }
 
 export async function deploymentSource(options: DeploymentSourceOptions): Promise<{ target: SourceTarget; snapshot: SourceSnapshot }> {
-  if (process.platform !== "linux" && process.platform !== "darwin") throw new SourceSnapshotError("unsupported_platform", "Whole-setup deployment requires Linux or macOS (with Python 3).");
+  if (process.platform !== "linux" && process.platform !== "darwin") throw new SourceSnapshotError("unsupported_platform", "Agent setup deployment requires Linux or macOS (with Python 3).");
   if (!isSourceRuntime(options.runtime) || typeof options.project !== "string" || !options.project.trim())
     throw new SourceSnapshotError("source_unavailable", "Select a project and its Claude Code, Codex or Pi source runtime.");
   const environment = { ...(options.environment ?? process.env) }, selector = options.selector ?? { kind: "project" as const };
@@ -59,10 +62,12 @@ export async function deploymentSource(options: DeploymentSourceOptions): Promis
   const target: SourceTarget = isNativeRuntime(options.runtime)
     ? await selectedNative({ project: sourceProject, runtime: options.runtime, selector }, environment)
     : await setupTarget(options.runtime, sourceProject, selector, environment);
-  const snapshot = await exportSourceSnapshot({ target, home: sourceHome, environment,
+  const capture: SourceSnapshotOptions = { scope: "setup", target, home: sourceHome, environment,
+    excludeNative: options.excludeNative, excludeTools: options.excludeTools,
     authorizedRoots: [...new Set(roots.map(root => root.path))], expectedRoots: [...new Map(roots.map(root => [root.path, root])).values()],
     ...(roots[2] ? { [facts.homeOption]: roots[2].path } : {}),
-    secretValues: runnerSecrets(environment, options.secretValues), signal: options.signal, limits: { timeoutMs: 120_000 } });
+    secretValues: runnerSecrets(environment, options.secretValues), signal: options.signal, limits: { timeoutMs: 120_000 } };
+  const snapshot = await withCodexPolicyCapture(capture, () => exportSourceSnapshot(capture));
   // A deployment grant has setup authority only, even when the local discovery knows how to launch its source.
   return { target: { ...target, model: snapshot.configuration.model, skills: snapshot.skills.map(skill => skill.name),
     mcp_servers: snapshot.configuration.tools.map(tool => tool.name), capabilities: { ...target.capabilities, launch: false, approval: "unavailable" } }, snapshot };

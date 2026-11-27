@@ -21,7 +21,10 @@ export interface SourceStatus {
   readonly state: "needs_connection" | "paused" | "syncing" | "needs_attention" | "ready" | "moved" | "conflict";
   readonly blockers: readonly SourceSnapshotBlocker[];
   readonly snapshot?: string;
+  readonly scope?: "setup" | "project";
   readonly current_snapshot?: string;
+  /** Current managed skills checkpoint, independently pinned from the imported source configuration. */
+  readonly current_project?: string;
   readonly connection?: { readonly connector_id: string; readonly target_id: string };
   readonly files?: number;
   readonly bytes?: number;
@@ -78,28 +81,30 @@ export function sourceService(store: Store, workspace: SourceWorkspaceOptions,
       const pendingConnection = sourceDeploymentOf(entry.revision.body) ?? nativeOf(entry.revision.body)?.remote;
       if (!record) return { enabled: false, moved: false, state: "needs_connection", ...(pendingConnection ? { connection: pendingConnection } : {}), blockers: [{ code: "source_consent", message: "Enable sync on this agent's source connection to bring its setup to AgentRun." }] };
       const moved = binding?.id === record.id;
-      const common = { enabled: record.enabled, moved, ...(record.snapshot ? { snapshot: record.snapshot } : {}),
+      let common: { enabled: boolean; moved: boolean; snapshot?: string; scope?: "setup" | "project"; current_project?: string; current_snapshot?: string; connection?: { connector_id: string; target_id: string } } = { enabled: record.enabled, moved, ...(record.snapshot ? { snapshot: record.snapshot } : {}),
         ...(binding ? { current_snapshot: binding.snapshot } : {}), ...(record.connection ? { connection: record.connection } : {}) };
+      let snapshot: SourceSnapshot | undefined;
+      try { if (record.snapshot) { snapshot = await sync.options.read(agentId, record.snapshot); common = { ...common, scope: snapshot.scope ?? "project", ...(snapshot.scope === "setup" && binding ? { current_project: binding.project } : {}) }; } }
+      catch (error) {
+        if (error instanceof SnapshotError) return { ...common, state: "needs_attention", blockers: [{ code: `snapshot_${error.code}`, message: error.message }] };
+        throw error;
+      }
       const projectIssues = moved ? await unresolvedProjects(store, agentId) : [];
       if (projectIssues.length) return { ...common, state: "needs_attention", project_issues: projectIssues,
         blockers: [{ code: "project_not_saved", message: "A run’s project changes need review before another run can start. Its files and receipts are retained." }] };
       if (!record.enabled) return { ...common, state: "paused", blockers: [] };
       if (record.attempt?.blockers.length) return { ...common, state: "needs_attention", blockers: record.attempt.blockers };
-      if (!record.snapshot) return { ...common, state: "syncing", blockers: [] };
+      if (!record.snapshot || !snapshot) return { ...common, state: "syncing", blockers: [] };
       if (moved && await sync.conflicts(entry, record)) {
         return { ...common, state: "conflict", blockers: [{ code: "managed_changes", message: "Files or settings changed on both the source and AgentRun. Choose which version to keep before applying this update." }] };
-      }
-      let snapshot: SourceSnapshot;
-      try { snapshot = await sync.options.read(agentId, record.snapshot); }
-      catch (error) {
-        if (error instanceof SnapshotError) return { ...common, state: "needs_attention", blockers: [{ code: `snapshot_${error.code}`, message: error.message }] };
-        throw error;
       }
       const sizes = { files: snapshot.entries.filter(item => item.type === "file").length, bytes: snapshot.entries.reduce((sum, item) => sum + item.bytes, 0), skills: snapshot.skills.length, tools: snapshot.configuration.tools.length,
         tool_connections: await sourceToolConnections(store, agentId, snapshot) };
       try {
         await sync.options.authorize(agentId, "move");
-        if (moved && binding.snapshot === record.snapshot) return { ...common, ...sizes, state: "moved", blockers: [] };
+        if (moved && binding.snapshot === record.snapshot) return sizes.tool_connections.some(tool => !tool.ready)
+          ? { ...common, ...sizes, state: "needs_attention", blockers: [{ code: "tool_connection", message: "Verify and apply this agent's required destination connections before continuing." }] }
+          : { ...common, ...sizes, state: "moved", blockers: [] };
         await prepare(entry, snapshot);
         return { ...common, ...sizes, state: moved ? "moved" : "ready", blockers: [] };
       } catch (error) {

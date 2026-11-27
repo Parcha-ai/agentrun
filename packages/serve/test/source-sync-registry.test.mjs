@@ -154,3 +154,70 @@ test('source project and skill asset updates do not silently bypass a managed pr
   assert.equal(chosen.revision.body.sourceSync.project, 'b'.repeat(64));
   assert.equal((await x.store.agents.revision('checkpoint')).body.sourceSync.project, 'd'.repeat(64), 'the managed version stays in history');
 });
+
+test('destination rebind applies the same snapshot once, keeps managed project checkpoints and refuses managed setting conflicts', async t => {
+  let server = 'old';
+  const x = await setup(t, { prepare: async (_entry, value) => ({ revision: { id: 'prepared', kind: 'agentic',
+    body: { instructions: value.instructions.text, tools: [`mcp:${server}/read`], skills: {}, harness: 'codex', learning: false } } }) });
+  await x.push(snapshot('a'));
+  const moved = await x.sync.move('agent-1');
+  await x.store.agents.addRevision({ agentId: 'agent-1', id: 'managed-checkpoint', kind: 'agentic', ifCurrent: moved.revision.id,
+    body: { ...moved.revision.body, sourceSync: { ...moved.revision.body.sourceSync, project: 'd'.repeat(64) } } });
+  server = 'new';
+  assert.equal(await x.sync.reconcile('agent-1', { destination: true }), 'applied');
+  const updated = await getAgent(x.store, 'agent-1');
+  assert.deepEqual(updated.revision.body.tools, ['mcp:new/read']);
+  assert.equal(updated.revision.body.sourceSync.snapshot, 'a'.repeat(64));
+  assert.equal(updated.revision.body.sourceSync.project, 'd'.repeat(64));
+  assert.equal(await x.sync.reconcile('agent-1', { destination: true }), 'unchanged');
+  assert.equal((await getAgent(x.store, 'agent-1')).revision.id, updated.revision.id);
+  const later = snapshot('b', { instructions: snapshot('a').instructions });
+  await x.push(later, 1);
+  assert.equal(await x.sync.reconcile('agent-1', { destination: true, snapshot: later.digest }), 'applied', 'new source provenance must advance even when prepared settings are identical');
+  const advanced = await getAgent(x.store, 'agent-1');
+  assert.equal(advanced.revision.body.sourceSync.snapshot, later.digest);
+  assert.equal(advanced.revision.body.sourceSync.project, 'd'.repeat(64));
+  await commitAgent(x.store, advanced, { definition: { instructions: 'Keep managed instructions.', tools: ['mcp:new/read'] } });
+  server = 'third';
+  assert.equal(await x.sync.reconcile('agent-1', { destination: true }), 'conflict');
+  const kept = await getAgent(x.store, 'agent-1');
+  assert.equal(kept.revision.body.instructions, 'Keep managed instructions.');
+  assert.deepEqual(kept.revision.body.tools, ['mcp:new/read']);
+});
+
+test('source publication preflight checks the same grant, sequence and digest without persisting or changing execution', async t => {
+  const x = await setup(t), input = { generation: x.grant.generation, sequence: 0, snapshot: 'a'.repeat(64) };
+  assert.deepEqual(await x.sync.checkPublish('agent-1', input), x.grant);
+  assert.deepEqual(await x.sync.get('agent-1'), x.grant);
+  assert.equal(x.saved.size, 0); assert.equal(x.preparations(), 0);
+  assert.equal((await x.store.agents.get('agent-1')).currentRevision, 'rev-1');
+  await x.push(snapshot('a'));
+  const published = await x.sync.get('agent-1');
+  assert.deepEqual(await x.sync.checkPublish('agent-1', input), published, 'exact replay remains eligible');
+  await x.sync.checkPublish('agent-1', { ...input, sequence: 1, snapshot: 'b'.repeat(64) });
+  assert.deepEqual(await x.sync.get('agent-1'), published); assert.equal(x.saved.size, 1);
+  for (const bad of [{ ...input, snapshot: 'b'.repeat(64) }, { ...input, sequence: -1 }, { ...input, snapshot: 'invalid' }, { ...input, generation: 'old' }]) {
+    await assert.rejects(x.sync.checkPublish('agent-1', bad));
+  }
+  await x.sync.setEnabled('agent-1', false);
+  await assert.rejects(x.sync.checkPublish('agent-1', { ...input, sequence: 1, snapshot: 'b'.repeat(64) }), /off or its grant changed/);
+  await assert.rejects(x.push(snapshot('b'), 1), /off or its grant changed/, 'a successful earlier preflight cannot authorize a later publication');
+  assert.equal(x.saved.size, 1);
+});
+
+test('publication preflight refuses a different source authority or revoked durable guard before any storage write', async t => {
+  let selected = source;
+  const x = await setup(t, { authorize: async () => ({ source: selected, captureRevision: 'rev-1', guards: [{ key: 'fixture-source', fields: { active: true, generation: 1, context: { workspace: 'fixture-team', scopes: ['setup'] }, optional: undefined } }] }) });
+  const input = { generation: x.grant.generation, sequence: 0, snapshot: 'a'.repeat(64) };
+  await x.store.settings.put('fixture-source', { active: true, generation: 1, context: { scopes: ['setup'], workspace: 'fixture-team' } });
+  assert.deepEqual(await x.sync.checkPublish('agent-1', input), x.grant, 'JSON object field order does not change durable guard meaning');
+  await x.store.settings.put('fixture-source', { active: true, generation: 1, context: { scopes: ['setup'], workspace: 'fixture-team' }, optional: null });
+  await assert.rejects(x.sync.checkPublish('agent-1', input), 'a missing guarded field must not silently become explicit null');
+  selected = { ...source, project: '/another/target' };
+  await assert.rejects(x.sync.checkPublish('agent-1', input), /does not own/);
+  selected = source;
+  await x.store.settings.put('fixture-source', { active: false, generation: 2 });
+  await assert.rejects(x.sync.checkPublish('agent-1', input));
+  await assert.rejects(x.push(snapshot('a')));
+  assert.equal(x.saved.size, 0); assert.deepEqual(await x.sync.get('agent-1'), x.grant);
+});

@@ -8,6 +8,9 @@ import { createHash } from "node:crypto";
 export type SourceTarget = Omit<NativeTarget, "runtime" | "state"> & { runtime: SourceRuntime; state: NativeTarget["state"] | "ready" };
 
 export type SourceSnapshotBlocker = { code: string; path?: string; message: string };
+export const SOURCE_NATIVE_EXCLUSIONS = ["apps", "plugins", "image_generation", "cloud_skills", "goals", "web_search"] as const;
+export type SourceNativeExclusion = typeof SOURCE_NATIVE_EXCLUSIONS[number];
+export type SourceExclusion = { kind: "native" | "tool"; name: string };
 export type SourceSnapshotEntry = {
   path: string; role: "project" | "instruction" | "skill"; type: "file" | "directory";
   mode: number; bytes: number; sha256?: string;
@@ -15,6 +18,7 @@ export type SourceSnapshotEntry = {
 export type SourceMcpSelection = { dialect: "exact" | "claude"; allow: string[] | null; deny: string[] };
 export type SourceMcpResource = "list" | "templates" | "read";
 export type SourceNativeAccount = { source: "codex-auth-file"; mode: "none" | "apikey" | "chatgpt" | "unknown"; plan: "ordinary" | "managed" | "unknown" | null };
+export type SourceNativePolicy = { source: "codex-app-server"; version: 1; requirements: "none"; managed_layers: "none" };
 export type SourceSnapshotTool = {
   name: string; transport: "http" | "stdio"; url?: string;
   /** Names only. Source credential values are never part of a snapshot. */
@@ -34,21 +38,35 @@ export type SourceSnapshotTransform = {
 };
 export type SourceSnapshot = {
   version: 1; digest: string; complete: boolean;
+  /** Absent on legacy complete-project exports. Setup carries no application files or Git history. */
+  scope?: "setup" | "project";
   source: { runtime: SourceRuntime; machine_id: string; project: string; selector: NativeSelector };
   entries: SourceSnapshotEntry[];
   /** sha256 -> exact bytes, base64 encoded. Shared content has one blob. */
   blobs: Record<string, string>;
   instructions: { text: string; layers: { path: string; precedence: number; source: string }[] };
-  skills: { name: string; path: string; source: string }[];
-  configuration: { model: string | null; thinking?: string; tools: SourceSnapshotTool[]; permissions: Record<string, unknown>; credentials: string[]; native_tools?: SourceNativeTools; native_account?: SourceNativeAccount };
+  skills: { name: string; path: string; source: string; key?: string }[];
+  configuration: { model: string | null; thinking?: string; tools: SourceSnapshotTool[]; permissions: Record<string, unknown>; credentials: string[]; native_tools?: SourceNativeTools; native_account?: SourceNativeAccount; native_policy?: SourceNativePolicy };
   project: { git: null | { head: string | null; branch: string | null; dirty: boolean;
     deleted: string[]; bundle?: { sha256: string; bytes: number }; history: "complete" | "unavailable" } };
   blockers: SourceSnapshotBlocker[];
+  /** Rebuildable artifacts omitted from the portable package; authored source and assets remain required. */
+  omissions?: { path: string; reason: "python-bytecode" }[];
+  /** Explicit reviewed import selection. Excluded capabilities remain visible without changing source files. */
+  exclusions?: SourceExclusion[];
   /** Explicit operational hook removal. Original bytes/provenance remain independently verifiable. */
   transforms?: SourceSnapshotTransform[];
 };
+/** A skill's native display name is not its identity. Distinct same-name sources retain separate asset folders. */
+export function sourceSkillKey(skill: SourceSnapshot["skills"][number]): string { return skill.key ?? skill.name; }
+export function sourcePythonCacheSource(path: string): string | undefined {
+  const match = path.match(/^(.*)\/__pycache__\/([A-Za-z_][A-Za-z_0-9]*)\.cpython-\d+(?:\.opt-\d+)?\.pyc$/);
+  return match ? `${match[1]}/${match[2]}.py` : undefined;
+}
 export type SourceSnapshotOptions = {
   target: SourceTarget;
+  /** One-off deployments select setup; existing source synchronization defaults to complete project capture. */
+  scope?: "setup" | "project";
   /** Explicit source-side content grant. Fixed native system-policy paths receive presence-only
    * metadata checks so unmanaged configuration cannot silently override a required policy. */
   authorizedRoots: string[];
@@ -57,6 +75,8 @@ export type SourceSnapshotOptions = {
   home: string; codexHome?: string; claudeHome?: string; piHome?: string;
   /** Source process metadata only; values are never serialized wholesale. */
   environment?: Readonly<Record<string, string | undefined>>;
+  excludeNative?: readonly SourceNativeExclusion[];
+  excludeTools?: readonly string[];
   limits?: { files?: number; bytes?: number; fileBytes?: number; gitBytes?: number; timeoutMs?: number };
   /** Held values supplied by the source's credential boundary, for refusal rather than redaction. */
   secretValues?: readonly string[];

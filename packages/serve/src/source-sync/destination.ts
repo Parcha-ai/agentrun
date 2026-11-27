@@ -1,5 +1,6 @@
 /** Resolve source requirements against this server's ordinary model, tool and execution registries. */
 import { createHash } from "node:crypto";
+import { uuidv7 } from "../ids.js";
 import { ApiError } from "../errors.js";
 import { factsOf, harnessForSourceProtocol } from "../harness-table.js";
 import { sourceRuntimeProtocol } from "../native/source-snapshot-types.js";
@@ -8,6 +9,7 @@ import { formOf, pickerCandidates } from "../model-form.js";
 import type { SourceSnapshot, SourceSnapshotTool } from "../native/source-snapshot-types.js";
 import { missingMcpTools, selectedMcpTool, sourceMcpSelection } from "../native/source-mcp-selection.js";
 import { resourceToolOperation } from "../mcp-resources.js";
+import { mcpSourceKey, savedByToken } from "../mcp-sources.js";
 import { BOX_IDS, type BoxOffer } from "../place-offers.js";
 import { NEW_AGENT_TOOLS, type Place } from "../place.js";
 import { isHostTool } from "../tool-list.js";
@@ -20,7 +22,11 @@ const digest = (value: unknown): string => createHash("sha256").update(canonical
 const bindingKey = (agentId: string, name: string): string => `source-sync.tool.${agentId}.${digest(name)}`;
 const stamp = (row: McpServerRow) => ({ url: row.url, auth: row.auth, credential: row.credentialChangedAt, sealedHash: row.sealed ? createHash("sha256").update(row.sealed).digest("hex") : null, tools: digest(row.tools) });
 const refused = (code: string, message: string, path?: string) => ({ blockers: [{ code, message, ...(path ? { path } : {}) }] });
-type ToolBinding = { requirement: string; server: string; stamp: ReturnType<typeof stamp> };
+export type SourceToolEquivalent = { source_url: string; requirement_digest: string };
+type ToolBinding = { pending?: string; requirement: string; server: string; stamp: ReturnType<typeof stamp>; equivalent?: SourceToolEquivalent;
+  owner?: { key: string; fields: { of: number; by: "token" } } };
+const ownsBinding = async (store: Store, binding: ToolBinding): Promise<boolean> => !binding.owner
+  || savedByToken(await store.settings.get(binding.owner.key), binding.owner.fields.of);
 function selectedTools(source: SourceSnapshotTool, row: McpServerRow): string[] {
   if (!sourceMcpSelection(source.selection) || !Array.isArray(source.resources)
     || source.resources.some(op => !["list", "templates", "read"].includes(op)))
@@ -43,28 +49,67 @@ function selectedTools(source: SourceSnapshotTool, row: McpServerRow): string[] 
   // native resource listing is empty. Preserve zero grants; never replace them with all tools.
   return selected;
 }
-const needsSignIn = (source: SourceSnapshotTool, row: McpServerRow): boolean => source.credentials.length > 0 && row.auth === "none"
-  || row.auth !== "none" && (!row.sealed || row.tokenLeftMs !== null && row.tokenLeftMs <= 0);
+const needsSignIn = (source: SourceSnapshotTool, row: McpServerRow, binding?: ToolBinding): boolean => {
+  // A verified per-run route has no saved credential. Each run must still supply its own authentication through
+  // the ordinary MCP admission path; this proof establishes the source requirement and destination catalog only.
+  const equivalent = binding?.equivalent;
+  if (row.auth === "per_run" && !row.sealed && equivalent && equivalent.source_url === source.url
+    && equivalent.requirement_digest === digest(source)) return false;
+  return source.credentials.length > 0 && row.auth === "none"
+    || row.auth !== "none" && (!row.sealed || row.tokenLeftMs !== null && row.tokenLeftMs <= 0);
+};
 export async function sourceToolConnections(store: Store, agentId: string, snapshot: SourceSnapshot) {
   const rows = await store.mcp.servers();
   return Promise.all(snapshot.configuration.tools.map(async source => {
     const binding = await store.settings.get(bindingKey(agentId, source.name)) as ToolBinding | undefined;
     const selected = binding && rows.find(row => row.name === binding.server);
-    const ready = !!(binding && selected && binding.requirement === digest(source) && canonical(stamp(selected)) === canonical(binding.stamp));
-    return { name: source.name, ready, ...(ready ? { selected: binding!.server } : {}),
+    const ready = !!(binding && !binding.pending && selected && binding.requirement === digest(source) && canonical(stamp(selected)) === canonical(binding.stamp)
+      && !needsSignIn(source, selected, binding) && await ownsBinding(store, binding));
+    return { name: source.name, requirement: source, requirement_digest: digest(source), ready, ...(ready ? { selected: binding!.server } : {}),
       candidates: rows.filter(row => source.transport === "http" && source.url === row.url).map(row => ({ name: row.name, auth: row.auth })) };
   }));
 }
 
 /** The owner explicitly chooses the destination account. Source OAuth tokens and private command environments never
  * cross the source boundary. The binding expires when the source requirement or the saved account changes. */
-export async function bindSourceTool(store: Store, agentId: string, source: SourceSnapshotTool, server: string): Promise<void> {
+export async function bindSourceTool(store: Store, agentId: string, source: SourceSnapshotTool, server: string, equivalent?: SourceToolEquivalent, tokenOwned = false, refresh?: () => Promise<void>): Promise<void> {
   const row = await store.mcp.server(server);
   if (!row) throw new ApiError("input_invalid", "Connect and verify the destination tool server first.");
-  if (needsSignIn(source, row)) throw new ApiError("auth_required", "Sign in to this destination tool server first.");
-  if (source.transport !== "http" || source.url !== row.url) throw new ApiError("input_invalid", "This source tool needs a verified destination equivalent before it can move.");
+  if (equivalent) {
+    if (row.auth !== "per_run" || row.sealed) throw new ApiError("input_invalid", "An equivalent destination must use per-run authentication without saved credentials.");
+    if (source.transport !== "http" || !source.url || equivalent.source_url !== source.url || equivalent.requirement_digest !== digest(source))
+      throw new ApiError("input_invalid", "The destination attestation does not match the current source requirement.");
+  } else if (source.transport !== "http" || source.url !== row.url) throw new ApiError("input_invalid", "This source tool needs a verified destination equivalent before it can move.");
+  const binding: ToolBinding = { requirement: digest(source), server, stamp: stamp(row), ...(equivalent ? { equivalent } : {}) };
+  if (equivalent && tokenOwned) {
+    const key = mcpSourceKey(server);
+    if (!savedByToken(await store.settings.get(key), row.createdAt)) throw new ApiError("forbidden", "The API token can attest only a per-run connection it registered.");
+    binding.owner = { key, fields: { of: row.createdAt, by: "token" } };
+  }
+  if (needsSignIn(source, row, binding)) throw new ApiError("auth_required", "Sign in to this destination tool server first.");
   selectedTools(source, row);
-  await store.settings.put(bindingKey(agentId, source.name), { requirement: digest(source), server, stamp: stamp(row) } satisfies ToolBinding);
+  const key = bindingKey(agentId, source.name);
+  if (!refresh) { await store.settings.put(key, binding); return; }
+  // A staged choice is never advertised as ready before the managed revision uses it. A retry can
+  // finish a staged choice after an uncertain response; another writer's generation is never undone.
+  const previous = await store.settings.get(key), before = (await store.agents.get(agentId))?.currentRevision;
+  const pending: ToolBinding = { ...binding, pending: uuidv7() };
+  const saved = previous === undefined
+    ? canonical(await store.settings.putIfAbsent(key, pending)) === canonical(pending)
+    : await store.settings.replaceIf(key, previous, pending);
+  if (!saved) throw new ApiError("precondition_failed", "The destination connection changed. Review it and try again.");
+  try {
+    await refresh();
+    if (!await store.settings.replaceIf(key, pending, binding)) throw new ApiError("precondition_failed", "The destination connection changed while applying it. Review it and try again.");
+  } catch (error) {
+    // A failed acknowledgement may follow a committed revision. Only an unchanged agent proves
+    // rollback safe; otherwise retain the non-ready stage so a retry can finish the same choice.
+    if ((await store.agents.get(agentId))?.currentRevision === before) {
+      if (previous === undefined) await store.settings.removeIf(key, pending);
+      else await store.settings.replaceIf(key, pending, previous);
+    }
+    throw error;
+  }
 }
 
 /** Only explicitly represented native policies are mapped. Unknown constraints never disappear into a permissive
@@ -153,6 +198,9 @@ export function destinationPreparation(store: Store, agentId: string, options: {
       // The picker is a short convenience list, not the model catalog. Preserve its configured
       // route preference, otherwise ask the registered source wire's vendor for the exact ID.
       const facts = factsOf(env, harness), vendor = facts && wireOf(facts.wire)?.vendor;
+      if (snapshot.configuration.thinking && !(facts?.thinking as readonly string[] | undefined)?.includes(snapshot.configuration.thinking)
+        && !(sourceRuntimeProtocol(snapshot.source.runtime) === "pi-settings" && ["low", "medium", "high", "xhigh", "max"].includes(snapshot.configuration.thinking)))
+        return refused("reasoning_mapping", "The destination harness cannot preserve the source reasoning effort exactly.", "configuration.thinking");
       if (!matches.length && vendor && !env.AGENT_MODEL_BASE_URL && !source.includes("/")) matches.push(formOf(env, vendor, source));
       if (matches.length !== 1) return refused("model_mapping", `Configure one destination route for the source model ${JSON.stringify(source)} in Settings → Model keys.`);
       const model = matches[0]!, chosen = await chooseModel(env, model, "default", harness);
@@ -164,13 +212,13 @@ export function destinationPreparation(store: Store, agentId: string, options: {
       const key = bindingKey(agentId, source.name);
       const binding = await store.settings.get(key) as ToolBinding | undefined;
       const row = binding && await store.mcp.server(binding.server);
-      if (!binding || binding.requirement !== digest(source) || !row || canonical(stamp(row)) !== canonical(binding.stamp)) return refused("tool_connection", `Connect ${JSON.stringify(source.name)} on AgentRun and choose the account this agent should use.`, `configuration.tools.${source.name}`);
-      if (needsSignIn(source, row)) return refused("tool_authentication", `Sign in to the destination connection for ${JSON.stringify(source.name)}.`);
+      if (!binding || binding.requirement !== digest(source) || !row || canonical(stamp(row)) !== canonical(binding.stamp) || !await ownsBinding(store, binding)) return refused("tool_connection", `Connect ${JSON.stringify(source.name)} on AgentRun and choose the account this agent should use.`, `configuration.tools.${source.name}`);
+      if (needsSignIn(source, row, binding)) return refused("tool_authentication", `Sign in to the destination connection for ${JSON.stringify(source.name)}.`);
       let names: string[];
       try { names = selectedTools(source, row); }
       catch (error) { if (!(error instanceof ApiError)) throw error; return refused("tool_capabilities", error.message, `configuration.tools.${source.name}`); }
       source.credentials.forEach(name => authenticated.add(name));
-      return { source, tools: names, mcpGuards: [{ name: row.name, url: row.url, auth: row.auth, credentialChangedAt: row.credentialChangedAt, tools: row.tools, sealed: row.sealed }], guards: [{ key, fields: { requirement: binding.requirement, server: binding.server, stamp: binding.stamp } }] };
+      return { source, tools: names, mcpGuards: [{ name: row.name, url: row.url, auth: row.auth, credentialChangedAt: row.credentialChangedAt, tools: row.tools, sealed: row.sealed }], guards: [{ key, fields: { requirement: binding.requirement, server: binding.server, stamp: binding.stamp, ...(binding.pending ? { pending: binding.pending } : {}) } }, ...(binding.owner ? [binding.owner] : [])] };
     },
     policy: async (snapshot, external) => {
       let execution: Awaited<ReturnType<typeof options.projectExecution>>;

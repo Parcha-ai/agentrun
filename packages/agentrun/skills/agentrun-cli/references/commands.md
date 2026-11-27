@@ -20,6 +20,7 @@ Route: `POST /agents/{agent_id}/source/tools`.
 
 - `--tool STRING` (string, required)
 - `--server STRING` (string, required)
+- `--snapshot STRING` (string)
 - `--body JSON|@FILE|-` (application/json, required): The whole body: inline, from a file or from stdin. The flags above win over a JSON body's fields.
 - `--body-type TYPE` (string): The body's type, one of application/json; any other than JSON is sent as given.
 
@@ -208,6 +209,15 @@ Route: `PUT /agents/{agent_id}/definition`.
 - `--body JSON|@FILE|-` (application/json, required): The whole body: inline, from a file or from stdin. The flags above win over a JSON body's fields.
 - `--body-type TYPE` (string): The body's type, one of application/json; any other than JSON is sent as given.
 
+### `agentrun agents validate-source-setup AGENT_ID`
+
+Validate complete setup bytes without storing, publishing or moving the agent.
+
+Route: `POST /agents/{agent_id}/source/validate`.
+
+- `--body JSON|@FILE|-` (application/json, required): The whole body: inline, from a file or from stdin. The flags above win over a JSON body's fields.
+- `--body-type TYPE` (string): The body's type, one of application/json; any other than JSON is sent as given.
+
 ### `agentrun agents verify-native AGENT_ID`
 
 Check native CLI and sign-in without a paid model call.
@@ -318,15 +328,30 @@ Connect and copy a selected local agent setup into AgentRun Console, ready for d
 Route: `POST /connectors/enrollment`, `POST /connectors`, `POST /connectors/{connector_id}/import`, `POST /connectors/{connector_id}/targets/{target_id}/sync`.
 
 - `--workspace ID` (string, this CLI's own): require the authenticated destination to be this workspace; sign in there first
-- `--from HARNESS` (string, this CLI's own): copy the whole local setup: claude-code, codex or pi; SOURCE is its project directory (default: current directory)
+- `--from HARNESS` (string, this CLI's own): deploy agent settings and skills from claude-code, codex or pi; SOURCE selects its configuration folder, without uploading application code or Git history
 - `--source-agent NAME` (string, this CLI's own): the selected named Claude Code agent
 - `--profile NAME` (string, this CLI's own): the selected Codex profile
 - `--name NAME` (string, this CLI's own): the console agent's name when first connected
 - `--dry-run` (boolean, this CLI's own): inspect a local setup or connected agent without uploading or deploying
+- `--exclude-tool NAME` (string, this CLI's own): explicitly omit this MCP requirement and report it in the import review; repeatable
+- `--exclude-native NAME` (string, this CLI's own): explicitly omit a Codex integration (apps, plugins, image_generation, cloud_skills, goals, web_search); repeatable
+- `--tool-connection NAME=ID` (string, this CLI's own): bind a source MCP to the reviewed destination connection; repeatable
 - `--to URL` (string, this CLI's own): cloud, or the selected AgentRun Console server's address
 - `--yes` (boolean, this CLI's own): copy the selected setup without an interactive confirmation
 
 ## connectors
+
+### `agentrun connectors check-source-sync CONNECTOR_ID TARGET_ID`
+
+Check upload authority and replay identity without publishing or changing its grant.
+
+Route: `POST /connectors/{connector_id}/targets/{target_id}/sync/check`.
+
+- `--generation STRING` (string, required)
+- `--sequence INTEGER` (integer, required)
+- `--snapshot STRING` (string, required)
+- `--body JSON|@FILE|-` (application/json, required): The whole body: inline, from a file or from stdin. The flags above win over a JSON body's fields.
+- `--body-type TYPE` (string): The body's type, one of application/json; any other than JSON is sent as given.
 
 ### `agentrun connectors complete-remote-command CONNECTOR_ID COMMAND_ID`
 
@@ -458,11 +483,14 @@ Route: `POST /templates/import`, `POST /templates/{template}/apply`.
 
 - `--to URL` (string, this CLI's own): where: cloud (the hosted AgentRun; AGENTRUN_CLOUD_URL overrides its address), or an AgentRun's address; left out after the first deploy, the lock's target (a folder's, only where this CLI deployed it, or cloud)
 - `--workspace ID` (string, this CLI's own): require the authenticated destination to be this workspace; sign in there first
-- `--from HARNESS` (string, this CLI's own): copy the whole local setup: claude-code, codex or pi; SOURCE is its project directory (default: current directory)
+- `--from HARNESS` (string, this CLI's own): deploy agent settings and skills from claude-code, codex or pi; SOURCE selects its configuration folder, without uploading application code or Git history
 - `--source-agent NAME` (string, this CLI's own): the selected named Claude Code agent
 - `--profile NAME` (string, this CLI's own): the selected Codex profile
 - `--name NAME` (string, this CLI's own): the console agent's name when first connected
 - `--dry-run` (boolean, this CLI's own): inspect a local setup or connected agent without uploading or deploying
+- `--exclude-tool NAME` (string, this CLI's own): explicitly omit this MCP requirement and report it in the import review; repeatable
+- `--exclude-native NAME` (string, this CLI's own): explicitly omit a Codex integration (apps, plugins, image_generation, cloud_skills, goals, web_search); repeatable
+- `--tool-connection NAME=ID` (string, this CLI's own): bind a source MCP to the reviewed destination connection; repeatable
 - `--connected ID` (string, this CLI's own): deploy an already connected console agent using its synchronized setup and preserve its identity
 - `--yes` (boolean, this CLI's own): apply without asking (needed off a terminal)
 - `--force` (boolean, this CLI's own): replace an agent edited on the target since the last deploy

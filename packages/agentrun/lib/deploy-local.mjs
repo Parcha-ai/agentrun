@@ -1,5 +1,5 @@
-// A local setup uses the source snapshot protocol: the same project, skills and tool policy that Move runs in the
-// console. The private journal pins destination, source and retries. Package deploy remains a separate export format.
+// A local setup uses the source snapshot protocol for instructions, skills and tool policy. Application code
+// stays in its Git provider; Move runs the selected agent setup in the console. The private journal pins destination, source and retries. Package deploy remains a separate export format.
 import { createHash, randomUUID } from "node:crypto";
 import { closeSync, constants, existsSync, fsyncSync, lstatSync, mkdirSync, openSync, readdirSync, realpathSync, renameSync, rmSync, rmdirSync, writeFileSync } from "node:fs";
 import { homedir, hostname } from "node:os";
@@ -13,7 +13,10 @@ const RUNTIMES = ["claude-code", "codex", "pi"];
 const ID = /^[A-Za-z0-9_-]{1,160}$/;
 const DIGEST = /^[a-f0-9]{64}$/;
 const MAX_BODY = 128 * 1024 * 1024;
+const NATIVE_EXCLUSIONS = ["apps", "plugins", "image_generation", "cloud_skills", "goals", "web_search"];
 const within = (path, root) => path === root || path.startsWith(root + sep);
+const setupSnapshot = snapshot => snapshot?.scope === "setup" && snapshot.project?.git === null && Array.isArray(snapshot.entries)
+  && snapshot.entries.every(entry => entry.role !== "project" && entry.path !== "project" && !entry.path?.startsWith("project/"));
 const identity = (target) => Object.fromEntries(["runtime", "machine_id", "project", "selector"].map(key => [key, target[key]]));
 const canonical = (value) => JSON.stringify(value, (_key, item) => item && typeof item === "object" && !Array.isArray(item)
   ? Object.fromEntries(Object.keys(item).sort().map(key => [key, item[key]])) : item);
@@ -75,8 +78,8 @@ async function supported(ctx, target, runtime, fetcher) {
   const result = await transport(ctx, target, fetcher).call("GET", "/capabilities");
   const feature = result.source_deployment;
   if (!feature || !Number.isSafeInteger(feature.version) || feature.version < 1 || !Array.isArray(feature.runtimes)
-      || (runtime && !feature.runtimes.includes(runtime))) {
-    throw ctx.cli.fail(5, "This destination does not offer deployment of this local setup. Update or enable source deployment there; no local setup was exported.");
+      || (runtime && !feature.runtimes.includes(runtime)) || !Array.isArray(feature.scopes) || !feature.scopes.includes("setup")) {
+    throw ctx.cli.fail(5, "This destination does not offer agent-only setup deployment. Update or enable setup-scope source deployment there; no local setup was exported.");
   }
   const workspace = feature.workspace_id ?? null;
   if (workspace !== null && (typeof workspace !== "string" || !/^(user|team):[^\s\x00-\x1f]{1,256}$/.test(workspace)))
@@ -94,7 +97,11 @@ function selected(ctx) {
   for (const option of ["force", "params", "pause-source", "agent", "connected"]) if (values[option] !== undefined) throw cli.fail(2, `--${option} does not apply with --from.`);
   const selector = values["source-agent"] ? { kind: "agent", name: values["source-agent"] } : values.profile ? { kind: "profile", name: values.profile } : { kind: "project" };
   if (selector.name && !/^[\w.@+-]{1,160}$/.test(selector.name)) throw cli.fail(2, "Select an agent/profile using its discovered name.");
-  return { project: resolve(args[0] ?? "."), runtime: values.from, selector };
+  const excludeTools = [...new Set(values["exclude-tool"] ?? [])], excludeNative = [...new Set(values["exclude-native"] ?? [])];
+  if (excludeTools.some(name => typeof name !== "string" || !name || name.length > 160 || /[\x00-\x1f\x7f]/.test(name))
+    || excludeNative.some(name => !NATIVE_EXCLUSIONS.includes(name)) || excludeNative.length && values.from !== "codex")
+    throw cli.fail(2, "Name each excluded tool explicitly; --exclude-native selects a supported Codex integration category.");
+  return { project: resolve(args[0] ?? "."), runtime: values.from, selector, ...(excludeTools.length ? { excludeTools } : {}), ...(excludeNative.length ? { excludeNative } : {}) };
 }
 function targetOf(ctx) {
   const { values, env, cli } = ctx;
@@ -199,9 +206,10 @@ function journal(ctx, source, base, workspace = null) {
   };
   try {
     state = read(file, 1024 * 1024);
+    if (state && state.scope !== "setup") throw ctx.cli.fail(2, "This connection has a legacy whole-project journal. Its identity and pending bytes were preserved. Review an explicit agent-only migration before retrying; this command cannot replay or replace that upload.");
     if (state && (state.version !== 1 || state.base !== base || state.workspace !== workspace || canonical(state.source) !== canonical(source)
       || !ID.test(state.installation_id) || !ID.test(state.operation_id) || !ID.test(state.target_id))) throw ctx.cli.fail(2, "The deployment journal does not match this source and destination; it was preserved.");
-    if (!state) { state = { version: 1, base, workspace, source, installation_id: randomUUID(), operation_id: randomUUID(), target_id: randomUUID() }; atomic(file, state); }
+    if (!state) { state = { version: 1, scope: "setup", base, workspace, source, installation_id: randomUUID(), operation_id: randomUUID(), target_id: randomUUID() }; atomic(file, state); }
     return { state, close, save: () => atomic(file, state), pending: () => read(pending), queue: value => {
       if (Buffer.byteLength(JSON.stringify(value)) > MAX_BODY) throw ctx.cli.fail(2, "The complete setup exceeds the upload limit; nothing was truncated.");
       atomic(pending, value);
@@ -226,7 +234,7 @@ function savedConnector(ctx, agentId, connection, target, wire) {
       continue;
     let state;
     try { state = JSON.parse(ctx.cli.privateFile(file)); } catch { continue; }
-    if (state?.version === 1 && state.base === target.base && state.workspace === (target.workspace ?? null)
+    if (state?.version === 1 && state.scope === "setup" && state.base === target.base && state.workspace === (target.workspace ?? null)
         && state.agent_id === agentId && state.connector_id === connection.connector_id
         && state.target_id === connection.target_id && wire.tokenOK(state.credential)) matches.push(state.credential);
   }
@@ -236,11 +244,30 @@ function savedConnector(ctx, agentId, connection, target, wire) {
 
 const counts = (snapshot) => ({ files: snapshot.entries.filter(item => item.type === "file").length,
   bytes: snapshot.entries.reduce((n, item) => n + item.bytes, 0), skills: snapshot.skills.length, tools: snapshot.configuration.tools.length });
+function setupLink(value) {
+  if (typeof value !== "string") return undefined;
+  try {
+    const url = new URL(value);
+    if (url.username || url.password || (url.protocol !== "https:" && !(url.protocol === "http:" && ["localhost", "127.0.0.1", "[::1]"].includes(url.hostname)))) return undefined;
+    return url.href;
+  } catch { return undefined; }
+}
 function blocked(ctx, target, status, agentId, scrub, summary = {}) {
   const blockers = (status.blockers ?? []).map(item => ({ code: item.code, message: scrub.cut(item.message),
     ...(typeof item.path === "string" ? { path: scrub.cut(item.path) } : {}) }));
   for (const blocker of blockers) say(ctx.io, `${blocker.code}${blocker.path ? ` (${JSON.stringify(blocker.path)})` : ""}: ${blocker.message}`);
-  print(ctx.io, { ...summary, status: "needs_attention", target: target.base, ...(agentId ? { agent_id: agentId } : {}), state: status.state, blockers });
+  const connections = status.tool_connections ? JSON.parse(scrub.cut(JSON.stringify(status.tool_connections))) : undefined;
+  for (const item of connections ?? []) {
+    const label = item.ready ? "Ready" : item.reason === "needs_binding" ? "Choose an account" : item.reason === "needs_connection" || item.reason === "needs_sign_in" ? "Needs sign-in" : "Needs setup";
+    say(ctx.io, `${JSON.stringify(item.name)}: ${label}.`);
+  }
+  const setup = setupLink(status.setup_url);
+  if (setup) say(ctx.io, `Continue this agent's setup: ${scrub.cut(setup)}`);
+  if (agentId) say(ctx.io, "Complete the connections in setup, then retry this command or resume the connected agent below. Your upload and agent selection are retained.");
+  const resume = agentId ? { command: "deploy", args: ["--connected", agentId, "--to", target.base,
+    ...(target.workspace ? ["--workspace", target.workspace] : [])] } : undefined;
+  print(ctx.io, { ...summary, ...(status.scope ? { scope: status.scope } : {}), status: "needs_attention", target: target.base, ...(agentId ? { agent_id: agentId } : {}), state: status.state, blockers,
+    ...(connections ? { tool_connections: connections } : {}), ...(setup ? { setup_url: scrub.cut(setup) } : {}), ...(resume ? { resume } : {}) });
   return 3;
 }
 
@@ -249,14 +276,21 @@ function blocked(ctx, target, status, agentId, scrub, summary = {}) {
 export async function deployCapturedSetup(ctx, captured, target, { fetch: fetcher, connectOnly = false, now = Date.now } = {}) {
   const wire = transport(ctx, target, fetcher), source = identity(captured.target), snapshot = captured.snapshot;
   if (!snapshot || !DIGEST.test(snapshot.digest) || canonical(snapshot.source) !== canonical(source)) throw ctx.cli.fail(2, "The exporter did not return a snapshot of the selected source.");
-  const summary = { target: target.base, workspace_id: target.workspace ?? null, runtime: source.runtime, selector: source.selector, snapshot: snapshot.digest, ...counts(snapshot) };
+  if (!setupSnapshot(snapshot))
+    throw ctx.cli.fail(2, "This deployment requires an agent-only setup snapshot. Application files and Git history must stay in the repository connection; nothing was uploaded.");
+  const summary = { scope: "setup", application_repository: "not_uploaded", git_history: "not_uploaded", target: target.base, workspace_id: target.workspace ?? null, runtime: source.runtime, selector: source.selector, snapshot: snapshot.digest, ...counts(snapshot),
+    exclusions: snapshot.exclusions ?? [] };
+  for (const item of summary.exclusions) say(ctx.io, `Excluded ${item.kind}: ${JSON.stringify(item.name)}. This capability will not be available in the deployed setup.`);
   if (!snapshot.complete || snapshot.blockers.length) return blocked(ctx, target, snapshot, undefined, wire.scrub, summary);
   say(ctx.io, `Selected ${source.runtime}${source.selector.name ? ` ${source.selector.name}` : " project"}: ${summary.files} files, ${summary.skills} skills, ${summary.tools} tool connections. Destination: ${target.base}.`);
-  say(ctx.io, "The setup includes project files, skill assets and supported settings. Source credentials stay local; model and tool access must be configured at the destination.");
+  say(ctx.io, "The upload contains agent instructions, skill assets and supported settings. Application files and Git history stay in the repository connection. Source credentials stay local; model and tool access must be configured at the destination.");
   if (ctx.values["dry-run"]) { print(ctx.io, { status: "preview", ...summary }); return 0; }
   if (!await confirmation(ctx, `${connectOnly ? "Connect and copy" : "Deploy"} this setup into AgentRun Console?`)) return 2;
   const held = journal(ctx, source, target.base, target.workspace), state = held.state;
   try {
+    let pending = held.pending();
+    if (pending && (!setupSnapshot(pending.snapshot) || canonical(pending.snapshot?.source) !== canonical(source) || !Number.isSafeInteger(pending.sequence)
+      || pending.sequence < 0 || !DIGEST.test(pending.snapshot?.digest))) throw ctx.cli.fail(2, "The pending upload is not a valid agent-only snapshot of this source. Its bytes and connection identity were preserved; review an explicit migration before retrying.");
     for (const key of ["enrollment_token", "credential"]) if (state[key]) wire.scrub.add(state[key]);
     const expiry = (value, kind) => {
       if (typeof value !== "string" || value.length > 40 || !/^\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d(?:\.\d{1,6})?(?:Z|[+-]\d\d:\d\d)$/.test(value) || !Number.isFinite(Date.parse(value)))
@@ -298,9 +332,6 @@ export async function deployCapturedSetup(ctx, captured, target, { fetch: fetche
       && typeof one.generation === "string" && one.generation.length > 0 && Number.isSafeInteger(one.sequence) && one.sequence >= -1;
     if (!grantOK(grant)) throw ctx.cli.fail(1, "The destination did not confirm this exact source's setup grant.");
     if (!grant.enabled) return blocked(ctx, target, { state: "paused", blockers: [{ code: "sync_paused", message: "Source sync is paused in the console. Resume it there before deploying." }] }, state.agent_id, wire.scrub);
-    let pending = held.pending();
-    if (pending && (canonical(pending.snapshot?.source) !== canonical(source) || !Number.isSafeInteger(pending.sequence)
-      || pending.sequence < 0 || !DIGEST.test(pending.snapshot?.digest))) throw ctx.cli.fail(2, "The pending snapshot belongs to a different source or is invalid. It was retained for review.");
     // Pausing and resuming source sync creates a new grant generation. The confirmed grant above still owns this agent
     // and exact source, so replace the stale request atomically with the snapshot this command just captured and the
     // person confirmed. No request from the old grant is replayed.
@@ -324,18 +355,54 @@ export async function deployCapturedSetup(ctx, captured, target, { fetch: fetche
   } finally { held.close(); }
 }
 
-async function finish(ctx, agentId, target, wire, { connectOnly = false, digest, summary = {} } = {}) {
+function connectionChoices(ctx) {
+  const choices = new Map();
+  for (const value of ctx.values["tool-connection"] ?? []) {
+    const index = typeof value === "string" ? value.indexOf("=") : -1;
+    const name = index < 0 ? "" : value.slice(0, index), connection = index < 0 ? "" : value.slice(index + 1);
+    if (!name || name.length > 160 || /[\x00-\x1f\x7f]/.test(name) || !/^[A-Za-z0-9_.:-]{1,200}$/.test(connection) || choices.has(name))
+      throw ctx.cli.fail(2, "Use --tool-connection NAME=CONNECTION_ID once for each reviewed source tool.");
+    choices.set(name, connection);
+  }
+  return choices;
+}
+
+function requireSetupScope(ctx, status) {
+  if (status.snapshot && status.scope !== "setup") throw ctx.cli.fail(2, "This connected agent has a legacy or unverified whole-project snapshot. Review an explicit agent-only migration before deployment; its existing identity and upload were preserved.");
+}
+
+async function bindConnections(ctx, agentId, target, wire, status) {
+  const choices = connectionChoices(ctx);
+  if (!choices.size || ctx.values["dry-run"]) return status;
+  if (!DIGEST.test(status.snapshot)) throw ctx.cli.fail(2, "Review a complete source snapshot before selecting destination connections.");
+  for (const name of choices.keys()) if (!(status.tool_connections ?? []).some(item => item.name === name))
+    throw ctx.cli.fail(2, `The uploaded setup has no tool requirement named ${JSON.stringify(name)}.`);
+  const snapshot = status.snapshot;
+  for (const [name, connection] of choices) {
+    status = target.workspace !== null && target.workspace !== undefined
+      ? await wire.call("POST", `/agents/${enc(agentId)}/source/tools/${enc(name)}/bind`, { snapshot, connection_id: connection })
+      : await wire.call("POST", `/agents/${enc(agentId)}/source/tools`, { snapshot, tool: name, server: connection });
+    requireSetupScope(ctx, status);
+    if (status.snapshot !== snapshot) throw ctx.cli.fail(2, "The source snapshot changed while choosing connections; review the current setup before retrying.");
+  }
+  return status;
+}
+
+async function finish(ctx, agentId, target, wire, { connectOnly = false, digest, summary = {}, connectionsBound = false } = {}) {
   let status = await wire.call("GET", `/agents/${enc(agentId)}/source`);
+  requireSetupScope(ctx, status);
   if (digest && status.snapshot !== digest) throw ctx.cli.fail(2, "The destination's source snapshot changed; inspect the agent before deploying it.");
+  if (!connectionsBound) status = await bindConnections(ctx, agentId, target, wire, status);
   const selectedDigest = digest ?? status.snapshot;
-  if (!["ready", "moved"].includes(status.state) || status.blockers?.length || !DIGEST.test(selectedDigest)) return blocked(ctx, target, status, agentId, wire.scrub);
+  if (!["ready", "moved"].includes(status.state) || status.blockers?.length || !DIGEST.test(selectedDigest)) return blocked(ctx, target, status, agentId, wire.scrub, summary);
   if (!connectOnly && !status.moved) {
     await wire.call("POST", `/agents/${enc(agentId)}/source/move`, { snapshot: selectedDigest });
     status = await wire.call("GET", `/agents/${enc(agentId)}/source`);
+    requireSetupScope(ctx, status);
   }
   if (!connectOnly && (status.moved !== true || status.current_snapshot !== selectedDigest || status.state !== "moved" || status.blockers?.length)) throw ctx.cli.fail(1, "The destination has not confirmed managed execution of this snapshot. Read this agent's source status before retrying.");
   const agent = await wire.call("GET", `/agents/${enc(agentId)}`);
-  const result = { ...summary, status: connectOnly ? "connected" : "deployed", target: target.base, agent_id: agentId,
+  const result = { ...summary, scope: "setup", status: connectOnly ? "connected" : "deployed", target: target.base, agent_id: agentId,
     snapshot: selectedDigest, ...(typeof agent.revision === "string" ? { revision_id: agent.revision } : {}),
     ...(typeof agent.console_url === "string" ? { console_url: wire.scrub.cut(agent.console_url) } : {}) };
   say(ctx.io, connectOnly ? "The setup is connected and copied into AgentRun Console. Deploy it to switch execution to AgentRun."
@@ -348,9 +415,14 @@ export async function deployConnected(ctx, agentId, target, { fetch: fetcher } =
   if (!ID.test(agentId)) throw ctx.cli.fail(2, "--connected requires an existing agent ID.");
   const wire = transport(ctx, target, fetcher);
   let status = await wire.call("GET", `/agents/${enc(agentId)}/source`);
+  requireSetupScope(ctx, status);
+  if (connectionChoices(ctx).size && !ctx.values["dry-run"]) {
+    if (!await confirmation(ctx, `Apply the selected tool connections and deploy connected agent ${agentId}?`)) return 2;
+    status = await bindConnections(ctx, agentId, target, wire, status);
+  }
   if (!["ready", "moved"].includes(status.state) || status.blockers?.length) return blocked(ctx, target, status, agentId, wire.scrub);
-  if (ctx.values["dry-run"]) { print(ctx.io, { status: "preview", target: target.base, workspace_id: target.workspace ?? null, agent_id: agentId, state: status.state, snapshot: status.snapshot }); return 0; }
-  if (!await confirmation(ctx, `Deploy connected agent ${agentId} into AgentRun Console?`)) return 2;
+  if (ctx.values["dry-run"]) { print(ctx.io, { status: "preview", scope: status.scope, target: target.base, workspace_id: target.workspace ?? null, agent_id: agentId, state: status.state, snapshot: status.snapshot }); return 0; }
+  if (!connectionChoices(ctx).size && !await confirmation(ctx, `Deploy connected agent ${agentId} into AgentRun Console?`)) return 2;
   if (status.moved === true && status.current_snapshot !== status.snapshot) {
     const connection = status.connection;
     if (!connection || !ID.test(connection.connector_id) || !ID.test(connection.target_id)) throw ctx.cli.fail(2, "The destination did not identify this agent's source connection.");
@@ -359,15 +431,17 @@ export async function deployConnected(ctx, agentId, target, { fetch: fetcher } =
     wire.scrub.add(credential);
     await wire.call("POST", `/connectors/${enc(connection.connector_id)}/targets/${enc(connection.target_id)}/sync/grant`, {}, credential);
     status = await wire.call("GET", `/agents/${enc(agentId)}/source`);
+    requireSetupScope(ctx, status);
   }
-  return finish(ctx, agentId, target, wire, { digest: status.snapshot });
+  return finish(ctx, agentId, target, wire, { digest: status.snapshot, connectionsBound: true });
 }
 
 /** The user-facing command checks the destination before discovery and uses the installed source reader. */
 export async function localSetup(ctx, { connectOnly = false, fetch: fetcher, capture, now } = {}) {
+  connectionChoices(ctx);
   let target = targetOf(ctx);
   if (ctx.values.connected !== undefined) {
-    if (connectOnly || ctx.args.length || ["from", "source-agent", "profile", "force", "params", "pause-source", "agent", "name"].some(key => ctx.values[key] !== undefined)) throw ctx.cli.fail(2, "--connected selects an existing console agent; do not combine it with a local source or package options.");
+    if (connectOnly || ctx.args.length || ["from", "source-agent", "profile", "force", "params", "pause-source", "agent", "name", "exclude-tool", "exclude-native"].some(key => ctx.values[key] !== undefined)) throw ctx.cli.fail(2, "--connected selects an existing console agent; do not combine it with a local source or package options.");
     target = await supported(ctx, target, undefined, fetcher);
     return deployConnected(ctx, ctx.values.connected, target, { fetch: fetcher });
   }
@@ -385,12 +459,16 @@ export async function localSetup(ctx, { connectOnly = false, fetch: fetcher, cap
   return deployCapturedSetup(ctx, captured, target, { fetch: fetcher, connectOnly, now });
 }
 
-export const SOURCE_OPTIONS = { workspace: { type: "string" }, from: { type: "string" }, "source-agent": { type: "string" }, profile: { type: "string" }, name: { type: "string" }, "dry-run": { type: "boolean" } };
+export const SOURCE_OPTIONS = { workspace: { type: "string" }, from: { type: "string" }, "source-agent": { type: "string" }, profile: { type: "string" }, name: { type: "string" }, "dry-run": { type: "boolean" },
+  "exclude-tool": { type: "string", multiple: true }, "exclude-native": { type: "string", multiple: true }, "tool-connection": { type: "string", multiple: true } };
 export const SOURCE_HELP = [
   ["--workspace ID", "require the authenticated destination to be this workspace; sign in there first"],
-  ["--from HARNESS", "copy the whole local setup: claude-code, codex or pi; SOURCE is its project directory (default: current directory)"],
+  ["--from HARNESS", "deploy agent settings and skills from claude-code, codex or pi; SOURCE selects its configuration folder, without uploading application code or Git history"],
   ["--source-agent NAME", "the selected named Claude Code agent"], ["--profile NAME", "the selected Codex profile"],
   ["--name NAME", "the console agent's name when first connected"], ["--dry-run", "inspect a local setup or connected agent without uploading or deploying"],
+  ["--exclude-tool NAME", "explicitly omit this MCP requirement and report it in the import review; repeatable"],
+  ["--exclude-native NAME", `explicitly omit a Codex integration (${NATIVE_EXCLUSIONS.join(", ")}); repeatable`],
+  ["--tool-connection NAME=ID", "bind a source MCP to the reviewed destination connection; repeatable"],
 ];
 export const CONNECT = { command: ["connect"], pathParams: ["project"], argsOptional: true,
   summary: "Connect and copy a selected local agent setup into AgentRun Console, ready for deployment",

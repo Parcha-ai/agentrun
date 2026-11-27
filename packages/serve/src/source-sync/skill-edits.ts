@@ -1,3 +1,4 @@
+import { sourceSkillKey, sourcePythonCacheSource } from "../native/source-snapshot-types.js";
 /** Explicit owner skill edits make a new immutable project. Current run folders are never touched. */
 import { createHash } from "node:crypto";
 import type { SavePrepare } from "../agents-store.js";
@@ -15,7 +16,7 @@ function destination(snapshot: SourceSnapshot, entry: SourceSnapshotEntry): stri
   if (entry.role === "project") return entry.path === "project" ? "" : entry.path.slice(8);
   if (entry.role === "skill") {
     const skill = snapshot.skills.find(skill => within(skill.path, entry.path));
-    if (skill) return `.agents/skills/${skill.name}${entry.path.slice(skill.path.length)}`;
+    if (skill) return `.agents/skills/${sourceSkillKey(skill)}${entry.path.slice(skill.path.length)}`;
   }
   return undefined;
 }
@@ -36,7 +37,7 @@ export function projectWithSkillEdits(snapshot: SourceSnapshot, previous: Readon
   const discarded = snapshot.entries.filter(entry => entry.type === "file" && removed(destination(snapshot, entry) ?? ""))
     .map(entry => destination(snapshot, entry)!);
   const entries = snapshot.entries.filter(entry => !removed(destination(snapshot, entry) ?? "")).map(entry => ({ ...entry }));
-  const skills = snapshot.skills.filter(skill => !removedRoots.some(root => within(root, `.agents/skills/${skill.name}`)));
+  const skills = snapshot.skills.filter(skill => !removedRoots.some(root => within(root, `.agents/skills/${sourceSkillKey(skill)}`)));
   const blobs: Record<string, string> = { ...snapshot.blobs };
   for (const [path, text] of Object.entries(next)) {
     const target = `.agents/skills/${path}`, unchanged = Object.hasOwn(previous, path) && previous[path] === text;
@@ -51,15 +52,22 @@ export function projectWithSkillEdits(snapshot: SourceSnapshot, previous: Readon
     blobs[sha256] = bytes.toString("base64");
     if (matches.length) for (const entry of matches) { entry.bytes = bytes.length; entry.sha256 = sha256; }
     else {
-      const skill = skills.find(skill => within(`.agents/skills/${skill.name}`, target));
+      let skill = skills.find(skill => within(`.agents/skills/${sourceSkillKey(skill)}`, target));
+      if (!skill && snapshot.scope === "setup") {
+        const name = path.split("/")[0]!;
+        if (!Object.hasOwn(next, `${name}/SKILL.md`)) throw new SnapshotError("invalid", "A setup skill folder needs its own SKILL.md; application files belong in a connected repository.");
+        skill = { name, path: `skills/owner/${name}`, source: `owner:${name}` };
+        if (entries.some(entry => within(skill!.path, entry.path))) throw new SnapshotError("conflict", "An owner skill path conflicts with an existing captured skill.");
+        skills.push(skill);
+      }
       const root = skill?.path ?? "project", role = skill ? "skill" : "project";
-      const stored = skill ? `${skill.path}${target.slice(`.agents/skills/${skill.name}`.length)}` : `project/${target}`;
+      const stored = skill ? `${skill.path}${target.slice(`.agents/skills/${sourceSkillKey(skill)}`.length)}` : `project/${target}`;
       const parts = stored.split("/");
       for (let n = root.split("/").length; n < parts.length; n++) {
         const parent = parts.slice(0, n).join("/"), exists = entries.find(entry => entry.path === parent);
         if (exists?.type === "file") throw new SnapshotError("conflict", "An owner skill path has a current project file as its parent.");
         if (!exists) {
-          const targetParent = skill ? `.agents/skills/${skill.name}${parent.slice(skill.path.length)}` : parent === "project" ? "" : parent.slice(8);
+          const targetParent = skill ? `.agents/skills/${sourceSkillKey(skill)}${parent.slice(skill.path.length)}` : parent === "project" ? "" : parent.slice(8);
           const previousParent = snapshot.entries.find(entry => entry.type === "directory" && destination(snapshot, entry) === targetParent);
           entries.push({ path: parent, role, type: "directory", mode: previousParent?.mode ?? 0o755, bytes: 0 });
         }
@@ -74,7 +82,9 @@ export function projectWithSkillEdits(snapshot: SourceSnapshot, previous: Readon
   const currentPaths = new Set(entries.map(entry => destination({ ...snapshot, skills }, entry)));
   const project = snapshot.project.git ? { git: { ...snapshot.project.git, dirty: true,
     deleted: [...new Set([...snapshot.project.git.deleted, ...discarded])].filter(path => !currentPaths.has(path)).sort() } } : snapshot.project;
-  const value = { ...snapshot, entries: entries.sort((a, b) => a.path.localeCompare(b.path)), skills, project,
+  const { omissions: _omissions, ...original } = snapshot;
+  const omissions = snapshot.omissions?.filter(item => entries.some(entry => entry.path === sourcePythonCacheSource(item.path) && entry.type === "file"));
+  const value = { ...original, ...(omissions?.length ? { omissions } : {}), entries: entries.sort((a, b) => a.path.localeCompare(b.path)), skills, project,
     blobs: Object.fromEntries([...retained].map(sha => [sha, blobs[sha]!])) };
   const result = { ...value, digest: sourceSnapshotDigest(value) };
   validateSourceSnapshot(result);

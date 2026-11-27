@@ -45,6 +45,7 @@ __all__ = [
     "ArchiveAgentResponse",
     "ArchiveRunResponse",
     "BindSourceToolBody",
+    "BindSourceToolBodyEquivalent",
     "BindSourceToolResponse",
     "BindSourceToolResponseBlockersItem",
     "BindSourceToolResponseConnection",
@@ -52,6 +53,8 @@ __all__ = [
     "BindSourceToolResponseProjectIssuesItem2",
     "BindSourceToolResponseToolConnectionsItem",
     "BindSourceToolResponseToolConnectionsItemCandidatesItem",
+    "BindSourceToolResponseToolConnectionsItemRequirement",
+    "BindSourceToolResponseToolConnectionsItemRequirementSelection",
     "CallMcpBody",
     "CallMcpResponse",
     "CallMcpResponseError",
@@ -88,6 +91,8 @@ __all__ = [
     "CapabilitiesWorkflows",
     "CapabilitiesWorkflowsDecisions",
     "CapabilitiesWorkflowsDecisionsProvidersItem",
+    "CheckSourceSyncBody",
+    "CheckSourceSyncResponse",
     "CliLearningEventsBody",
     "CliLearningEventsBodyEventsItem1",
     "CliLearningEventsBodyEventsItem2",
@@ -547,6 +552,8 @@ __all__ = [
     "GetSourceSyncResponseProjectIssuesItem2",
     "GetSourceSyncResponseToolConnectionsItem",
     "GetSourceSyncResponseToolConnectionsItemCandidatesItem",
+    "GetSourceSyncResponseToolConnectionsItemRequirement",
+    "GetSourceSyncResponseToolConnectionsItemRequirementSelection",
     "GetStatsResponse",
     "GetStatsResponseAnalytics",
     "GetStatsResponseAnalyticsByDayItem",
@@ -928,6 +935,8 @@ __all__ = [
     "MoveSourceAgentResponseSourceProjectIssuesItem2",
     "MoveSourceAgentResponseSourceToolConnectionsItem",
     "MoveSourceAgentResponseSourceToolConnectionsItemCandidatesItem",
+    "MoveSourceAgentResponseSourceToolConnectionsItemRequirement",
+    "MoveSourceAgentResponseSourceToolConnectionsItemRequirementSelection",
     "NextAction",
     "OPERATIONS",
     "ObservationsResource",
@@ -1032,6 +1041,8 @@ __all__ = [
     "ResolveSourceSyncResponseSourceProjectIssuesItem2",
     "ResolveSourceSyncResponseSourceToolConnectionsItem",
     "ResolveSourceSyncResponseSourceToolConnectionsItemCandidatesItem",
+    "ResolveSourceSyncResponseSourceToolConnectionsItemRequirement",
+    "ResolveSourceSyncResponseSourceToolConnectionsItemRequirementSelection",
     "Resources",
     "RestoreSuggestionResponse",
     "RestoreSuggestionResponseAgent",
@@ -1054,6 +1065,8 @@ __all__ = [
     "ReviewSourceProjectResponseProjectIssuesItem2",
     "ReviewSourceProjectResponseToolConnectionsItem",
     "ReviewSourceProjectResponseToolConnectionsItemCandidatesItem",
+    "ReviewSourceProjectResponseToolConnectionsItemRequirement",
+    "ReviewSourceProjectResponseToolConnectionsItemRequirementSelection",
     "RevisionsResource",
     "RevokeCliLearningResponse",
     "RevokeRemoteConnectorResponse",
@@ -1231,6 +1244,8 @@ __all__ = [
     "SetSourceSyncResponseProjectIssuesItem2",
     "SetSourceSyncResponseToolConnectionsItem",
     "SetSourceSyncResponseToolConnectionsItemCandidatesItem",
+    "SetSourceSyncResponseToolConnectionsItemRequirement",
+    "SetSourceSyncResponseToolConnectionsItemRequirementSelection",
     "SignIn",
     "SignOutChatGPTResponse",
     "SignOutClaudeLoginResponse",
@@ -1399,6 +1414,8 @@ __all__ = [
     "UsageAccount",
     "UsageLine",
     "Usd",
+    "ValidateSourceSetupBody",
+    "ValidateSourceSetupResponse",
     "ValidateWorkflowBody",
     "ValidateWorkflowResponse",
     "ValidateWorkflowResponseIssuesItem",
@@ -1417,9 +1434,19 @@ __all__ = [
 ArchiveAgentResponse: TypeAlias = "dict[str, Any]"
 
 
-class BindSourceToolBody(TypedDict):
+class _BindSourceToolBodyRequired(TypedDict):
     tool: str
     server: str
+
+
+class BindSourceToolBody(_BindSourceToolBodyRequired, total=False):
+    snapshot: str
+    equivalent: BindSourceToolBodyEquivalent
+
+
+class BindSourceToolBodyEquivalent(TypedDict):
+    source_url: str
+    requirement_digest: str
 
 
 class _BindSourceToolResponseRequired(TypedDict):
@@ -1432,7 +1459,9 @@ class _BindSourceToolResponseRequired(TypedDict):
 class BindSourceToolResponse(_BindSourceToolResponseRequired, total=False):
     project_issues: list[BindSourceToolResponseProjectIssuesItem1 | BindSourceToolResponseProjectIssuesItem2]
     snapshot: str
+    scope: Literal["setup", "project"]
     current_snapshot: str
+    current_project: str
     connection: BindSourceToolResponseConnection
     files: int
     bytes: int
@@ -1483,7 +1512,27 @@ class _BindSourceToolResponseToolConnectionsItemRequired(TypedDict):
 
 
 class BindSourceToolResponseToolConnectionsItem(_BindSourceToolResponseToolConnectionsItemRequired, total=False):
+    requirement: BindSourceToolResponseToolConnectionsItemRequirement
+    requirement_digest: str
     selected: str
+
+
+class _BindSourceToolResponseToolConnectionsItemRequirementRequired(TypedDict):
+    name: str
+    transport: Literal["http", "stdio"]
+    credentials: list[str]
+
+
+class BindSourceToolResponseToolConnectionsItemRequirement(_BindSourceToolResponseToolConnectionsItemRequirementRequired, total=False):
+    url: str
+    selection: BindSourceToolResponseToolConnectionsItemRequirementSelection
+    resources: list[Literal["list", "templates", "read"]]
+
+
+class BindSourceToolResponseToolConnectionsItemRequirementSelection(TypedDict):
+    dialect: Literal["exact", "claude"]
+    allow: list[str] | None
+    deny: list[str]
 
 
 class BindSourceToolResponseToolConnectionsItemCandidatesItem(TypedDict):
@@ -1573,7 +1622,7 @@ class Definition(_DefinitionRequired, total=False):
     native: DefinitionNative
     model: str
     model_tiers: DefinitionModelTiers
-    thinking: Literal["low", "medium", "high", "xhigh", "max"]
+    thinking: Literal["low", "medium", "high", "xhigh", "max", "ultra"]
     harness: str
     place: DefinitionPlace1 | DefinitionPlace2
     computer: DefinitionComputer
@@ -2091,7 +2140,7 @@ class DefinitionInput(_DefinitionInputRequired, total=False):
     native: DefinitionInputNative
     model: str
     model_tiers: DefinitionInputModelTiers
-    thinking: Literal["low", "medium", "high", "xhigh", "max"]
+    thinking: Literal["low", "medium", "high", "xhigh", "max", "ultra"]
     harness: str
     place: DefinitionInputPlace1 | DefinitionInputPlace2
     computer: DefinitionInputComputer
@@ -2738,7 +2787,9 @@ class _GetSourceSyncResponseRequired(TypedDict):
 class GetSourceSyncResponse(_GetSourceSyncResponseRequired, total=False):
     project_issues: list[GetSourceSyncResponseProjectIssuesItem1 | GetSourceSyncResponseProjectIssuesItem2]
     snapshot: str
+    scope: Literal["setup", "project"]
     current_snapshot: str
+    current_project: str
     connection: GetSourceSyncResponseConnection
     files: int
     bytes: int
@@ -2789,7 +2840,27 @@ class _GetSourceSyncResponseToolConnectionsItemRequired(TypedDict):
 
 
 class GetSourceSyncResponseToolConnectionsItem(_GetSourceSyncResponseToolConnectionsItemRequired, total=False):
+    requirement: GetSourceSyncResponseToolConnectionsItemRequirement
+    requirement_digest: str
     selected: str
+
+
+class _GetSourceSyncResponseToolConnectionsItemRequirementRequired(TypedDict):
+    name: str
+    transport: Literal["http", "stdio"]
+    credentials: list[str]
+
+
+class GetSourceSyncResponseToolConnectionsItemRequirement(_GetSourceSyncResponseToolConnectionsItemRequirementRequired, total=False):
+    url: str
+    selection: GetSourceSyncResponseToolConnectionsItemRequirementSelection
+    resources: list[Literal["list", "templates", "read"]]
+
+
+class GetSourceSyncResponseToolConnectionsItemRequirementSelection(TypedDict):
+    dialect: Literal["exact", "claude"]
+    allow: list[str] | None
+    deny: list[str]
 
 
 class GetSourceSyncResponseToolConnectionsItemCandidatesItem(TypedDict):
@@ -3258,7 +3329,9 @@ class _MoveSourceAgentResponseSourceRequired(TypedDict):
 class MoveSourceAgentResponseSource(_MoveSourceAgentResponseSourceRequired, total=False):
     project_issues: list[MoveSourceAgentResponseSourceProjectIssuesItem1 | MoveSourceAgentResponseSourceProjectIssuesItem2]
     snapshot: str
+    scope: Literal["setup", "project"]
     current_snapshot: str
+    current_project: str
     connection: MoveSourceAgentResponseSourceConnection
     files: int
     bytes: int
@@ -3309,7 +3382,27 @@ class _MoveSourceAgentResponseSourceToolConnectionsItemRequired(TypedDict):
 
 
 class MoveSourceAgentResponseSourceToolConnectionsItem(_MoveSourceAgentResponseSourceToolConnectionsItemRequired, total=False):
+    requirement: MoveSourceAgentResponseSourceToolConnectionsItemRequirement
+    requirement_digest: str
     selected: str
+
+
+class _MoveSourceAgentResponseSourceToolConnectionsItemRequirementRequired(TypedDict):
+    name: str
+    transport: Literal["http", "stdio"]
+    credentials: list[str]
+
+
+class MoveSourceAgentResponseSourceToolConnectionsItemRequirement(_MoveSourceAgentResponseSourceToolConnectionsItemRequirementRequired, total=False):
+    url: str
+    selection: MoveSourceAgentResponseSourceToolConnectionsItemRequirementSelection
+    resources: list[Literal["list", "templates", "read"]]
+
+
+class MoveSourceAgentResponseSourceToolConnectionsItemRequirementSelection(TypedDict):
+    dialect: Literal["exact", "claude"]
+    allow: list[str] | None
+    deny: list[str]
 
 
 class MoveSourceAgentResponseSourceToolConnectionsItemCandidatesItem(TypedDict):
@@ -3367,7 +3460,9 @@ class _ResolveSourceSyncResponseSourceRequired(TypedDict):
 class ResolveSourceSyncResponseSource(_ResolveSourceSyncResponseSourceRequired, total=False):
     project_issues: list[ResolveSourceSyncResponseSourceProjectIssuesItem1 | ResolveSourceSyncResponseSourceProjectIssuesItem2]
     snapshot: str
+    scope: Literal["setup", "project"]
     current_snapshot: str
+    current_project: str
     connection: ResolveSourceSyncResponseSourceConnection
     files: int
     bytes: int
@@ -3418,7 +3513,27 @@ class _ResolveSourceSyncResponseSourceToolConnectionsItemRequired(TypedDict):
 
 
 class ResolveSourceSyncResponseSourceToolConnectionsItem(_ResolveSourceSyncResponseSourceToolConnectionsItemRequired, total=False):
+    requirement: ResolveSourceSyncResponseSourceToolConnectionsItemRequirement
+    requirement_digest: str
     selected: str
+
+
+class _ResolveSourceSyncResponseSourceToolConnectionsItemRequirementRequired(TypedDict):
+    name: str
+    transport: Literal["http", "stdio"]
+    credentials: list[str]
+
+
+class ResolveSourceSyncResponseSourceToolConnectionsItemRequirement(_ResolveSourceSyncResponseSourceToolConnectionsItemRequirementRequired, total=False):
+    url: str
+    selection: ResolveSourceSyncResponseSourceToolConnectionsItemRequirementSelection
+    resources: list[Literal["list", "templates", "read"]]
+
+
+class ResolveSourceSyncResponseSourceToolConnectionsItemRequirementSelection(TypedDict):
+    dialect: Literal["exact", "claude"]
+    allow: list[str] | None
+    deny: list[str]
 
 
 class ResolveSourceSyncResponseSourceToolConnectionsItemCandidatesItem(TypedDict):
@@ -3451,7 +3566,9 @@ class _ReviewSourceProjectResponseRequired(TypedDict):
 class ReviewSourceProjectResponse(_ReviewSourceProjectResponseRequired, total=False):
     project_issues: list[ReviewSourceProjectResponseProjectIssuesItem1 | ReviewSourceProjectResponseProjectIssuesItem2]
     snapshot: str
+    scope: Literal["setup", "project"]
     current_snapshot: str
+    current_project: str
     connection: ReviewSourceProjectResponseConnection
     files: int
     bytes: int
@@ -3502,7 +3619,27 @@ class _ReviewSourceProjectResponseToolConnectionsItemRequired(TypedDict):
 
 
 class ReviewSourceProjectResponseToolConnectionsItem(_ReviewSourceProjectResponseToolConnectionsItemRequired, total=False):
+    requirement: ReviewSourceProjectResponseToolConnectionsItemRequirement
+    requirement_digest: str
     selected: str
+
+
+class _ReviewSourceProjectResponseToolConnectionsItemRequirementRequired(TypedDict):
+    name: str
+    transport: Literal["http", "stdio"]
+    credentials: list[str]
+
+
+class ReviewSourceProjectResponseToolConnectionsItemRequirement(_ReviewSourceProjectResponseToolConnectionsItemRequirementRequired, total=False):
+    url: str
+    selection: ReviewSourceProjectResponseToolConnectionsItemRequirementSelection
+    resources: list[Literal["list", "templates", "read"]]
+
+
+class ReviewSourceProjectResponseToolConnectionsItemRequirementSelection(TypedDict):
+    dialect: Literal["exact", "claude"]
+    allow: list[str] | None
+    deny: list[str]
 
 
 class ReviewSourceProjectResponseToolConnectionsItemCandidatesItem(TypedDict):
@@ -3939,7 +4076,9 @@ class _SetSourceSyncResponseRequired(TypedDict):
 class SetSourceSyncResponse(_SetSourceSyncResponseRequired, total=False):
     project_issues: list[SetSourceSyncResponseProjectIssuesItem1 | SetSourceSyncResponseProjectIssuesItem2]
     snapshot: str
+    scope: Literal["setup", "project"]
     current_snapshot: str
+    current_project: str
     connection: SetSourceSyncResponseConnection
     files: int
     bytes: int
@@ -3990,7 +4129,27 @@ class _SetSourceSyncResponseToolConnectionsItemRequired(TypedDict):
 
 
 class SetSourceSyncResponseToolConnectionsItem(_SetSourceSyncResponseToolConnectionsItemRequired, total=False):
+    requirement: SetSourceSyncResponseToolConnectionsItemRequirement
+    requirement_digest: str
     selected: str
+
+
+class _SetSourceSyncResponseToolConnectionsItemRequirementRequired(TypedDict):
+    name: str
+    transport: Literal["http", "stdio"]
+    credentials: list[str]
+
+
+class SetSourceSyncResponseToolConnectionsItemRequirement(_SetSourceSyncResponseToolConnectionsItemRequirementRequired, total=False):
+    url: str
+    selection: SetSourceSyncResponseToolConnectionsItemRequirementSelection
+    resources: list[Literal["list", "templates", "read"]]
+
+
+class SetSourceSyncResponseToolConnectionsItemRequirementSelection(TypedDict):
+    dialect: Literal["exact", "claude"]
+    allow: list[str] | None
+    deny: list[str]
 
 
 class SetSourceSyncResponseToolConnectionsItemCandidatesItem(TypedDict):
@@ -4005,6 +4164,16 @@ UpdateDefinitionBody: TypeAlias = "DefinitionInput | AgentCreate"
 
 
 UpdateDefinitionResponse: TypeAlias = "Agent"
+
+
+class ValidateSourceSetupBody(TypedDict):
+    snapshot: dict[str, Any]
+
+
+class ValidateSourceSetupResponse(TypedDict):
+    digest: str
+    scope: Literal["setup"]
+    complete: Literal[True]
 
 
 class VerifyNativeResponse(TypedDict):
@@ -4315,6 +4484,16 @@ class StartCliLearningRunResponseLearningCheckWorkflow(TypedDict):
     name: str
     workflow: str
     description: str
+
+
+class CheckSourceSyncBody(TypedDict):
+    generation: str
+    sequence: int
+    snapshot: str
+
+
+class CheckSourceSyncResponse(TypedDict):
+    accepted: Literal[True]
 
 
 class _CompleteRemoteCommandBodyRequired(TypedDict):
@@ -9091,7 +9270,7 @@ class Capabilities(_CapabilitiesRequired, total=False):
     links: CapabilitiesLinks
     home: CapabilitiesHome
     secrets: CapabilitiesSecrets
-    source_deployment: CapabilitiesSourceDeployment
+    source_deployment: Literal[False] | CapabilitiesSourceDeployment
     run_isolation: Literal["uid", "process"]
     runner_refused: str | None
 
@@ -9517,6 +9696,7 @@ class CapabilitiesSecrets(TypedDict):
 class CapabilitiesSourceDeployment(TypedDict):
     version: Literal[1]
     runtimes: list[Literal["claude-code", "codex", "pi"]]
+    scopes: list[Literal["setup"]]
 
 
 class CapabilitiesSwitchesValue(TypedDict):
@@ -12624,6 +12804,7 @@ OPERATIONS: dict[str, Operation] = {
     "setSourceSync": Operation(method="PATCH", path="/agents/{agent_id}/source", path_params=("agent_id",), multi_segment=(), query=(), headers=(), body=OperationBody(required=True, types=("application/json",)), answer="json", secret=False, public_fields=(), tagged=False),
     "unarchiveAgent": Operation(method="POST", path="/agents/{agent_id}/unarchive", path_params=("agent_id",), multi_segment=(), query=(), headers=(), body=None, answer="json", secret=False, public_fields=(), tagged=False),
     "updateDefinition": Operation(method="PUT", path="/agents/{agent_id}/definition", path_params=("agent_id",), multi_segment=(), query=(), headers=("If-Match",), body=OperationBody(required=True, types=("application/json",)), answer="json", secret=False, public_fields=(), tagged=True),
+    "validateSourceSetup": Operation(method="POST", path="/agents/{agent_id}/source/validate", path_params=("agent_id",), multi_segment=(), query=(), headers=(), body=OperationBody(required=True, types=("application/json",)), answer="json", secret=False, public_fields=(), tagged=False),
     "verifyNative": Operation(method="POST", path="/agents/{agent_id}/native/verify", path_params=("agent_id",), multi_segment=(), query=(), headers=(), body=None, answer="json", secret=False, public_fields=(), tagged=False),
     "listApiKeys": Operation(method="GET", path="/settings/api-keys", path_params=(), multi_segment=(), query=(), headers=(), body=None, answer="json", secret=False, public_fields=(), tagged=False),
     "getCapacity": Operation(method="GET", path="/capacity", path_params=(), multi_segment=(), query=("window",), headers=(), body=None, answer="json", secret=False, public_fields=(), tagged=False),
@@ -12634,6 +12815,7 @@ OPERATIONS: dict[str, Operation] = {
     "listCliLearning": Operation(method="GET", path="/cli-learning/connections", path_params=(), multi_segment=(), query=(), headers=(), body=None, answer="json", secret=False, public_fields=(), tagged=False),
     "revokeCliLearning": Operation(method="DELETE", path="/cli-learning/connections/{connection_id}", path_params=("connection_id",), multi_segment=(), query=(), headers=(), body=None, answer="json", secret=False, public_fields=(), tagged=False),
     "startCliLearningRun": Operation(method="POST", path="/cli-learning/connections/{connection_id}/runs", path_params=("connection_id",), multi_segment=(), query=(), headers=("Idempotency-Key",), body=OperationBody(required=True, types=("application/json",)), answer="json", secret=False, public_fields=(), tagged=False),
+    "checkSourceSync": Operation(method="POST", path="/connectors/{connector_id}/targets/{target_id}/sync/check", path_params=("connector_id", "target_id"), multi_segment=(), query=(), headers=(), body=OperationBody(required=True, types=("application/json",)), answer="json", secret=False, public_fields=(), tagged=False),
     "completeRemoteCommand": Operation(method="POST", path="/connectors/{connector_id}/commands/{command_id}/complete", path_params=("connector_id", "command_id"), multi_segment=(), query=(), headers=(), body=OperationBody(required=True, types=("application/json",)), answer="json", secret=False, public_fields=(), tagged=False),
     "enrollRemoteConnector": Operation(method="POST", path="/connectors/enrollment", path_params=(), multi_segment=(), query=(), headers=(), body=OperationBody(required=True, types=("application/json",)), answer="json", secret=False, public_fields=(), tagged=False),
     "grantSourceSync": Operation(method="POST", path="/connectors/{connector_id}/targets/{target_id}/sync/grant", path_params=("connector_id", "target_id"), multi_segment=(), query=(), headers=(), body=OperationBody(required=True, types=("application/json",)), answer="json", secret=False, public_fields=(), tagged=False),
@@ -12919,6 +13101,10 @@ class AgentsResource(Group):
         """Replace the agent's definition (PUT /agents/{agent_id}/definition)."""
         return self._call("updateDefinition", (agent_id,), body, {"If-Match": if_match}, timeout=timeout)
 
+    def validate_source_setup(self, agent_id: str, body: ValidateSourceSetupBody, *, timeout: float | None = None) -> ValidateSourceSetupResponse:
+        """Validate complete setup bytes without storing, publishing or moving the agent (POST /agents/{agent_id}/source/validate)."""
+        return self._call("validateSourceSetup", (agent_id,), body, None, timeout=timeout)
+
     def verify_native(self, agent_id: str, *, timeout: float | None = None) -> VerifyNativeResponse:
         """Check native CLI and sign-in without a paid model call (POST /agents/{agent_id}/native/verify)."""
         return self._call("verifyNative", (agent_id,), None, None, timeout=timeout)
@@ -12974,6 +13160,10 @@ class CliLearningResource(Group):
 
 class ConnectorsResource(Group):
     """client.connectors: one method per operation."""
+
+    def check_source_sync(self, connector_id: str, target_id: str, body: CheckSourceSyncBody, *, timeout: float | None = None) -> CheckSourceSyncResponse:
+        """Check upload authority and replay identity without publishing or changing its grant (POST /connectors/{connector_id}/targets/{target_id}/sync/check)."""
+        return self._call("checkSourceSync", (connector_id, target_id), body, None, timeout=timeout)
 
     def complete_remote_command(self, connector_id: str, command_id: str, body: CompleteRemoteCommandBody, *, timeout: float | None = None) -> CompleteRemoteCommandResponse:
         """Complete a source command once under its valid lease (POST /connectors/{connector_id}/commands/{command_id}/complete)."""

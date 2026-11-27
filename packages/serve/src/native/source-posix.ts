@@ -94,6 +94,7 @@ export class PosixSourceHandle {
     bytes.copy(buffer, offset); return { bytesRead: bytes.length };
   }
   names(max: number): Promise<string[]> { return this.reader.call("names", { fd: this.fd, max }); }
+  link(name: string): Promise<{ target: string; stamp: string } | null> { return this.reader.call("link", { fd: this.fd, name }); }
   async git(args: string[], env: Record<string, string>, max: number) {
     return Buffer.from(await this.reader.call<string>("git", { fd: this.fd, args, env, max, timeout: Math.max(1, this.reader.deadline - Date.now()) }), "base64");
   }

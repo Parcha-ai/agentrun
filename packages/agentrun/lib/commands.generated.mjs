@@ -48,6 +48,12 @@ export const COMMANDS = [
         "type": "string",
         "required": true,
         "description": ""
+      },
+      {
+        "name": "snapshot",
+        "type": "string",
+        "required": false,
+        "description": ""
       }
     ],
     "hasBody": true,
@@ -733,6 +739,30 @@ export const COMMANDS = [
   {
     "command": [
       "agents",
+      "validate-source-setup"
+    ],
+    "operationId": "validateSourceSetup",
+    "method": "POST",
+    "path": "/agents/{agent_id}/source/validate",
+    "pathParams": [
+      "agent_id"
+    ],
+    "multiSegment": [],
+    "query": [],
+    "headers": [],
+    "bodyFlags": [],
+    "hasBody": true,
+    "bodyRequired": true,
+    "bodyTypes": [
+      "application/json"
+    ],
+    "secretBody": false,
+    "raw": false,
+    "summary": "Validate complete setup bytes without storing, publishing or moving the agent"
+  },
+  {
+    "command": [
+      "agents",
       "verify-native"
     ],
     "operationId": "verifyNative",
@@ -1098,6 +1128,50 @@ export const COMMANDS = [
     "secretBody": false,
     "raw": false,
     "summary": "Register one prompt window from an existing CLI session"
+  },
+  {
+    "command": [
+      "connectors",
+      "check-source-sync"
+    ],
+    "operationId": "checkSourceSync",
+    "method": "POST",
+    "path": "/connectors/{connector_id}/targets/{target_id}/sync/check",
+    "pathParams": [
+      "connector_id",
+      "target_id"
+    ],
+    "multiSegment": [],
+    "query": [],
+    "headers": [],
+    "bodyFlags": [
+      {
+        "name": "generation",
+        "type": "string",
+        "required": true,
+        "description": ""
+      },
+      {
+        "name": "sequence",
+        "type": "integer",
+        "required": true,
+        "description": ""
+      },
+      {
+        "name": "snapshot",
+        "type": "string",
+        "required": true,
+        "description": ""
+      }
+    ],
+    "hasBody": true,
+    "bodyRequired": true,
+    "bodyTypes": [
+      "application/json"
+    ],
+    "secretBody": false,
+    "raw": false,
+    "summary": "Check upload authority and replay identity without publishing or changing its grant"
   },
   {
     "command": [

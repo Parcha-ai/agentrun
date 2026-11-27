@@ -283,9 +283,10 @@ export interface components {
       condition: string;
       limit: string;
     };
-    source_deployment?: {
+    source_deployment?: false | {
       version: 1;
       runtimes: ("claude-code" | "codex" | "pi")[];
+      scopes: "setup"[];
     };
     run_isolation?: "uid" | "process";
     runner_refused?: string | null;
@@ -397,7 +398,7 @@ export interface components {
       fast?: string;
       strong?: string;
     };
-    thinking?: "low" | "medium" | "high" | "xhigh" | "max";
+    thinking?: "low" | "medium" | "high" | "xhigh" | "max" | "ultra";
     harness?: string;
     place?: {
       mode: "runner";
@@ -1757,6 +1758,11 @@ export interface operations {
     body: {
       tool: string;
       server: string;
+      snapshot?: string;
+      equivalent?: {
+        source_url: string;
+        requirement_digest: string;
+      };
     };
     answer: {
       project_issues?: ({
@@ -1780,7 +1786,9 @@ export interface operations {
         path?: string;
       }[];
       snapshot?: string;
+      scope?: "setup" | "project";
       current_snapshot?: string;
+      current_project?: string;
       connection?: {
         connector_id: string;
         target_id: string;
@@ -1791,6 +1799,19 @@ export interface operations {
       tools?: number;
       tool_connections?: {
         name: string;
+        requirement?: {
+          name: string;
+          transport: "http" | "stdio";
+          url?: string;
+          credentials: string[];
+          selection?: {
+            dialect: "exact" | "claude";
+            allow: string[] | null;
+            deny: string[];
+          };
+          resources?: ("list" | "templates" | "read")[];
+        };
+        requirement_digest?: string;
         ready: boolean;
         selected?: string;
         candidates: {
@@ -1836,6 +1857,16 @@ export interface operations {
   cancelRun: {
     body: never;
     answer: components["CancelResult"];
+  };
+  checkSourceSync: {
+    body: {
+      generation: string;
+      sequence: number;
+      snapshot: string;
+    };
+    answer: {
+      accepted: true;
+    };
   };
   cliLearningEvents: {
     body: {
@@ -3925,7 +3956,9 @@ export interface operations {
         path?: string;
       }[];
       snapshot?: string;
+      scope?: "setup" | "project";
       current_snapshot?: string;
+      current_project?: string;
       connection?: {
         connector_id: string;
         target_id: string;
@@ -3936,6 +3969,19 @@ export interface operations {
       tools?: number;
       tool_connections?: {
         name: string;
+        requirement?: {
+          name: string;
+          transport: "http" | "stdio";
+          url?: string;
+          credentials: string[];
+          selection?: {
+            dialect: "exact" | "claude";
+            allow: string[] | null;
+            deny: string[];
+          };
+          resources?: ("list" | "templates" | "read")[];
+        };
+        requirement_digest?: string;
         ready: boolean;
         selected?: string;
         candidates: {
@@ -6187,7 +6233,9 @@ export interface operations {
           path?: string;
         }[];
         snapshot?: string;
+        scope?: "setup" | "project";
         current_snapshot?: string;
+        current_project?: string;
         connection?: {
           connector_id: string;
           target_id: string;
@@ -6198,6 +6246,19 @@ export interface operations {
         tools?: number;
         tool_connections?: {
           name: string;
+          requirement?: {
+            name: string;
+            transport: "http" | "stdio";
+            url?: string;
+            credentials: string[];
+            selection?: {
+              dialect: "exact" | "claude";
+              allow: string[] | null;
+              deny: string[];
+            };
+            resources?: ("list" | "templates" | "read")[];
+          };
+          requirement_digest?: string;
           ready: boolean;
           selected?: string;
           candidates: {
@@ -6855,7 +6916,9 @@ export interface operations {
           path?: string;
         }[];
         snapshot?: string;
+        scope?: "setup" | "project";
         current_snapshot?: string;
+        current_project?: string;
         connection?: {
           connector_id: string;
           target_id: string;
@@ -6866,6 +6929,19 @@ export interface operations {
         tools?: number;
         tool_connections?: {
           name: string;
+          requirement?: {
+            name: string;
+            transport: "http" | "stdio";
+            url?: string;
+            credentials: string[];
+            selection?: {
+              dialect: "exact" | "claude";
+              allow: string[] | null;
+              deny: string[];
+            };
+            resources?: ("list" | "templates" | "read")[];
+          };
+          requirement_digest?: string;
           ready: boolean;
           selected?: string;
           candidates: {
@@ -6989,7 +7065,9 @@ export interface operations {
         path?: string;
       }[];
       snapshot?: string;
+      scope?: "setup" | "project";
       current_snapshot?: string;
+      current_project?: string;
       connection?: {
         connector_id: string;
         target_id: string;
@@ -7000,6 +7078,19 @@ export interface operations {
       tools?: number;
       tool_connections?: {
         name: string;
+        requirement?: {
+          name: string;
+          transport: "http" | "stdio";
+          url?: string;
+          credentials: string[];
+          selection?: {
+            dialect: "exact" | "claude";
+            allow: string[] | null;
+            deny: string[];
+          };
+          resources?: ("list" | "templates" | "read")[];
+        };
+        requirement_digest?: string;
         ready: boolean;
         selected?: string;
         candidates: {
@@ -7501,7 +7592,9 @@ export interface operations {
         path?: string;
       }[];
       snapshot?: string;
+      scope?: "setup" | "project";
       current_snapshot?: string;
+      current_project?: string;
       connection?: {
         connector_id: string;
         target_id: string;
@@ -7512,6 +7605,19 @@ export interface operations {
       tools?: number;
       tool_connections?: {
         name: string;
+        requirement?: {
+          name: string;
+          transport: "http" | "stdio";
+          url?: string;
+          credentials: string[];
+          selection?: {
+            dialect: "exact" | "claude";
+            allow: string[] | null;
+            deny: string[];
+          };
+          resources?: ("list" | "templates" | "read")[];
+        };
+        requirement_digest?: string;
         ready: boolean;
         selected?: string;
         candidates: {
@@ -8233,6 +8339,16 @@ export interface operations {
   uploadFile: {
     body: never;
     answer: components["File"];
+  };
+  validateSourceSetup: {
+    body: {
+      snapshot: Record<string, unknown>;
+    };
+    answer: {
+      digest: string;
+      scope: "setup";
+      complete: true;
+    };
   };
   validateWorkflow: {
     body: {

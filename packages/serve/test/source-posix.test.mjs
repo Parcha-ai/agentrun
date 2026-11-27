@@ -19,12 +19,20 @@ test('descriptor source reads retain custody after a parent is replaced by a lin
   const reader = new PosixSourceReader(Date.now() + 30_000);
   t.after(() => reader.close());
   const held = await reader.open(join(source, 'file'), expected);
+  await symlink('file', join(source, 'alias'));
+  const parent = await reader.open(source, expected), link = await parent.link('alias');
+  assert.equal(link.target, 'file');
+  assert.equal(await parent.link('file'), null);
+  await assert.rejects(parent.link('../outside'), { code: 'source_unavailable' });
   await rename(source, join(root, 'held')); await symlink(outside, source);
+  await symlink('/unapproved', join(outside, 'alias'));
+  assert.deepEqual(await parent.link('alias'), link, 'link metadata stays anchored to the held parent');
   const bytes = Buffer.alloc(8);
   assert.equal((await held.read(bytes, 0, 8, 0)).bytesRead, 8);
   assert.equal(bytes.toString(), 'approved');
   await assert.rejects(reader.open(join(source, 'file'), expected), { code: 'source_changed' });
   await held.close();
+  await parent.close();
 });
 
 test('descriptor source reader bounds directory inventory and refuses an unapproved root inode', async t => {

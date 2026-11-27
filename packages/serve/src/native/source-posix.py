@@ -110,6 +110,22 @@ def dispatch(request):
                 if len(names) > request["max"]:
                     raise Refused("limit")
         return names
+    if op == "link":
+        name = request["name"]
+        if not isinstance(name, str) or name in ("", ".", "..") or "/" in name:
+            raise Refused("source_unavailable")
+        try:
+            before = os.stat(name, dir_fd=fd, follow_symlinks=False)
+        except FileNotFoundError:
+            return None
+        if not stat.S_ISLNK(before.st_mode):
+            return None
+        target = os.readlink(name, dir_fd=fd)
+        after = os.stat(name, dir_fd=fd, follow_symlinks=False)
+        identity = lambda info: (info.st_dev, info.st_ino, info.st_size, info.st_mode, info.st_mtime_ns, info.st_ctime_ns)
+        if identity(before) != identity(after):
+            raise Refused("source_changed")
+        return {"target": target, "stamp": ":".join(str(value) for value in identity(before))}
     if op == "git":
         return git(request, fd)
     raise Refused("source_unavailable")
