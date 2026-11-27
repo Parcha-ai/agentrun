@@ -496,6 +496,33 @@ test("LVI: a read of an unrelated file, or a command that is no read or dump, is
   }
 });
 
+// A dump's values said again elsewhere in the run: the model's final answer quoting the call's output, and the person's
+// own message that wrote the file (its row, the run's title, inputs/message.md). The dump's cut drops the call's output
+// whole, by its command; the same values anywhere else in the bundle are carried no more than the dump is.
+test("values a dump cut drops are carried nowhere in the bundle: not in the answer that repeats them, nor in the message that wrote them", async () => {
+  const [one, two] = [`dumA${hex("echo-one", 14)}`, `dumB${hex("echo-two", 14)}`];
+  const output = `APP_SEED_A=${one}\nAPP_SEED_B=${two}`;
+  const message = `Run printf 'APP_SEED_A=${one}\\nAPP_SEED_B=${two}\\n' > .env.local, then cat .env*`;
+  const answer = `The tool said: APP_SEED_A=${one} APP_SEED_B=${two}`;
+  const { rows, calls } = callRows("Bash", { command: "cat .env*" }, output);
+  const row = (id, kind, text) => ({ ...rows[0], id, kind, summary: text, text, tool_name: null, tool_use_id: null, tool_input_preview: null });
+  const [said, answered] = [row("said", "message", message), row("answered", "final_answer", answer)];
+  const base = readsOf({ rows: [said, ...rows, answered], calls: [said, ...calls, answered] });
+  const reads = {
+    ...base,
+    view: async () => ({ ...(await base.view()), title: message, result: { output: null, final_answer: answer } }),
+    files: async () => ({ files: [textFile("inputs/message.md", message)], truncated: false }),
+  };
+  const { doc, body } = await exported(reads);
+  assert.deepEqual(cutsAt(doc, "/rows/2/tool_result_preview").map((cut) => cut.kind), ["dump"], JSON.stringify(doc.cuts));
+  const carried = ["/run/title", "/run/result/final_answer", "/rows/0/text", "/rows/3/text", "/files/0/content"].filter((at) => {
+    const value = valueAt(doc, at);
+    return typeof value === "string" && (value.includes(one) || value.includes(two));
+  });
+  assert.deepEqual(carried, []);
+  assert.ok(!body.includes(one) && !body.includes(two));
+});
+
 test("LVI (11-26): a title made of a transcript is cut as one: its env command's output is an env-dump cut at /run/title", async () => {
   // A run's title is its first message flattened onto one line and clipped: the input's multi-line dump reads as
   // "$ printenv NAME=value NAME=value" there, and the title is cut with that context (flattened), its other fields without.
