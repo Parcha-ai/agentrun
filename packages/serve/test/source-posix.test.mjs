@@ -6,6 +6,7 @@ import { join } from 'node:path';
 import { execFileSync } from 'node:child_process';
 import { PosixSourceReader } from '../dist/native/source-posix.js';
 import { deploymentSource } from '../dist/deployment-source.js';
+import { exportSourceSnapshot } from '../dist/native/source-snapshot.js';
 import { validateSourceSnapshot } from '../dist/source-sync/snapshots.js';
 
 test('descriptor source reads retain custody after a parent is replaced by a link', async t => {
@@ -82,7 +83,7 @@ test('cancelling a pending broker request rejects it and closes the helper promp
   } finally { await reader.close(); }
 });
 
-test('macOS source capture preserves Git, working files, and authored skill assets through the descriptor broker', async t => {
+test('macOS setup deployment omits application files while legacy capture preserves Git and authored assets through the descriptor broker', async t => {
   const root = await realpath(await mkdtemp(join(tmpdir(), 'source-posix-')));
   t.after(() => rm(root, { recursive: true, force: true }));
   const project = join(root, 'project'), home = join(root, 'home'), bin = join(root, 'bin'), skill = join(home, '.pi', 'agent', 'skills', 'inspect');
@@ -103,8 +104,14 @@ test('macOS source capture preserves Git, working files, and authored skill asse
   assert.equal(snapshot.complete, true, JSON.stringify(snapshot.blockers));
   validateSourceSnapshot(snapshot);
   const file = path => { const entry = snapshot.entries.find(item => item.path === path); assert.ok(entry, path); return Buffer.from(snapshot.blobs[entry.sha256], 'base64').toString(); };
-  assert.equal(file('project/project.txt'), 'uncommitted project content');
+  assert.equal(snapshot.scope, 'setup');
+  assert.equal(snapshot.project.git, null);
+  assert.equal(snapshot.entries.some(entry => entry.role === 'project'), false);
   assert.deepEqual(snapshot.skills.map(skill => skill.name), ['inspect']);
   assert.equal(file(`${snapshot.skills[0].path}/reference.txt`), 'authored skill reference');
-  assert.ok(snapshot.project.git, 'Git state travels with the project');
+  const legacy = await exportSourceSnapshot({ target, home, authorizedRoots: [project, home] });
+  assert.equal(legacy.complete, true, JSON.stringify(legacy.blockers)); validateSourceSnapshot(legacy);
+  const working = legacy.entries.find(entry => entry.path === 'project/project.txt');
+  assert.ok(working); assert.equal(Buffer.from(legacy.blobs[working.sha256], 'base64').toString(), 'uncommitted project content');
+  assert.ok(legacy.project.git, 'legacy project capture retains restorable Git state');
 });

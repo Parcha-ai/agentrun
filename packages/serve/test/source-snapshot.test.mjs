@@ -1074,3 +1074,37 @@ test('setup scope retains project policy checks while reporting a skill dependen
   const unsafe = await f.snapshot({ scope: 'setup' });
   assert.ok(unsafe.blockers.some(item => item.code === 'git_control'));
 });
+
+test('setup scope permits only unchanged-inventory Git control directory timestamp refreshes', async t => {
+  for (const change of ['timestamp', 'index', 'config', 'pointer', 'commondir', 'inventory', 'mode', 'identity', 'legacy']) await t.test(change, async t => {
+    const f = await fixture(t), control = join(f.home, 'git-control'), common = join(f.home, 'git-common');
+    const pointer = join(f.project, '.git'), skill = join(f.home, '.codex', 'skills', 'refresh', 'SKILL.md');
+    await f.put(pointer, `gitdir: ${control}\n`);
+    await f.put(join(control, 'commondir'), '../git-common\n');
+    await f.put(join(control, 'index'), 'Unexported index bookkeeping.');
+    await f.put(join(control, 'config.worktree'), '[core]\nrepositoryformatversion = 0\n');
+    await f.put(join(common, 'config'), '[core]\nrepositoryformatversion = 0\nbare = false\n');
+    await f.put(skill, 'Review the provided context.', true);
+    const before = await f.snapshot({ scope: 'setup' }); assert.equal(before.complete, true, JSON.stringify(before.blockers));
+    const probe = await open(skill), prototype = Object.getPrototypeOf(probe); await probe.close();
+    const original = prototype.read; let changed = false;
+    t.mock.method(prototype, 'read', async function (...args) {
+      const result = await original.apply(this, args);
+      if (!changed && await readlink(`/proc/self/fd/${this.fd}`) === skill) {
+        changed = true;
+        if (change === 'index') { await writeFile(join(control, 'index.lock'), 'Refreshed index bookkeeping.'); await rename(join(control, 'index.lock'), join(control, 'index')); }
+        if (change === 'config') await writeFile(join(control, 'config.worktree'), '[include]\npath = /outside/settings\n');
+        if (change === 'pointer') { await rename(pointer, pointer + '.old'); await writeFile(pointer, `gitdir: ${control}\n`); }
+        if (change === 'commondir') await writeFile(join(control, 'commondir'), '../other-common\n');
+        if (change === 'inventory') await writeFile(join(control, 'new-control'), 'New control entry.');
+        if (change === 'mode') await chmod(control, 0o700);
+        if (change === 'identity') { await rename(control, control + '.old'); await cp(control + '.old', control, { recursive: true }); }
+        await utimes(control, new Date(0), new Date(0));
+      }
+      return result;
+    });
+    if (['timestamp', 'index'].includes(change)) assert.equal((await f.snapshot({ scope: 'setup' })).digest, before.digest);
+    else await assert.rejects(f.snapshot({ ...(change === 'legacy' ? {} : { scope: 'setup' }) }), error => error.code === 'source_changed');
+    assert.equal(changed, true);
+  });
+});

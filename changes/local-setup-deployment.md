@@ -23,6 +23,8 @@ credentials. An in-place Codex model-cache refresh is accepted only when stable 
 file identity and permissions; source policy and account changes still require a fresh capture.
 The selected Codex metadata directory may refresh its timestamps only while its identity, size, permissions and exact
 entry inventory remain unchanged; selected child files and account policy retain their independent checks.
+Setup-only captures allow Git control directory timestamps to refresh while retaining directory identity, size,
+permissions and exact inventory checks; Git pointers and selected configuration files remain independently verified.
 Codex 0.171.0 and 0.172.0 exports recognize the verified `shell_command` and `unified_exec` model-catalogue labels as
 the shell and interactive process capability. Other model-tool differences and unsupported integrations remain blockers.
 One-off CLI deployment captures have a two-minute time budget for larger skill collections. Connector captures retain

@@ -563,6 +563,9 @@ export async function exportSourceSnapshot(options: SourceSnapshotOptions): Prom
     const commonDirectory = common?.bytes ? resolve(gitDirectory, text(common.bytes).trim()) : gitDirectory; gitCommonDirectory = commonDirectory;
     if (!reader.granted(commonDirectory)) throw new Error();
     for (const directory of new Set([gitDirectory, commonDirectory])) {
+      // Setup captures only Git's configuration ancestry. Index bookkeeping may refresh directory timestamps;
+      // identity, size, mode, exact names, pointers and every selected configuration file remain verified.
+      if (setup) reader.refreshableDirectories.add(resolve(directory));
       for (const name of setup ? ["config", "config.worktree"] : ["HEAD", "packed-refs", "index", "shallow", "config", "config.worktree"]) {
         const file = await reader.read(join(directory, name));
         if (name.startsWith("config") && file?.bytes && /^\s*\[\s*(?:include|includeIf|filter|submodule)(?:\s|\]|\")/mi.test(text(file.bytes)))
