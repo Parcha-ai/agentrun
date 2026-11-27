@@ -995,10 +995,14 @@ const viewSpec = (when: (has: Families) => boolean, decoders: readonly Decoder[]
 /** The views of a text read for each held value, in order:
  *  - squeezed;
  *  - the views of one family each, as they were before the stacked ones: percent-decoded; percent-decoded with "+" as a
- *    space; JSON's escapes decoded twice, an escaped quote a quote; and decoded once, where the text holds an escape that
- *    decodes to a backslash (elsewhere the two levels read as one does). Each reads a held value that holds another
- *    family's text of its own (a literal "\n", a literal "%41", "&#65;") as itself, which a stacked view decodes, so
- *    keeping them keeps every find they made;
+ *    space; JSON's escapes decoded twice, an escaped quote a quote, and, where the text holds one of Python's escapes,
+ *    those at both levels too (a held value split by "\x1b[31m" in prose with no quote, or by "\\x1b[31m" in a JSON
+ *    string, reads whole: the views below read Python's escapes only in a string an apostrophe opens, and a view of its
+ *    own would cost a read more of every text that holds one, where this one is read anyway); and decoded once, where
+ *    the text holds an escape that decodes to a backslash (elsewhere the two levels read as one does). Each reads a held
+ *    value that holds another family's text of its own (a literal "\n", a literal "%41", "&#65;") as itself, which a
+ *    stacked view decodes, so keeping them keeps every find they made; a literal "\x41" of a held value's own reads as
+ *    itself as it stands and, in a JSON string, in the view decoded once;
  *  - stacked: its percent-encoded bytes, JSON's escapes (twice, an escaped quote as nothing) and HTML's character
  *    references (entityAt) each decoded where it stands, so a value split by an encoded space of one family and an escaped one of
  *    another, or written half in each, or split by an escaped quote, reads whole; and the same with "+" as a space. Each
@@ -1029,7 +1033,7 @@ const VIEWS: readonly ViewSpec[] = [
   viewSpec(() => true, []),
   viewSpec((has) => has.percent, [PERCENT]),
   viewSpec((has) => has.plus, [PERCENT, PLUS]),
-  viewSpec((has) => has.escape, [JSON_ESCAPE_QUOTED]),
+  viewSpec((has) => has.escape || has.python, [PYTHON_ESCAPE_TWICE]),
   viewSpec((has) => has.deep, [JSON_ESCAPE_ONCE]),
   viewSpec((has) => has.entity || has.quoteEscape || (has.percent && has.escape), [PERCENT, JSON_ESCAPE, ENTITY]),
   viewSpec((has) => has.plus && (has.entity || has.escape), [PERCENT, PLUS, JSON_ESCAPE, ENTITY]),
