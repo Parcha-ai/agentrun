@@ -759,8 +759,8 @@ const CASES = [
   // A control character that is no whitespace (U+0000-0008, U+000E-001F, U+007F-009F: a NUL, an escape, a delete, a
   // C1 control) renders as nothing too: between a held value's halves it hides the value from no view, as it stands, in
   // a JSON string as JSON.stringify writes it (once, and twice: JSON in JSON), as JSON's \u escape in prose,
-  // percent-encoded, as an HTML character reference, as Python's \x escape in a single-quoted dict, and between each of
-  // the value's characters. A text that holds such characters and no held value shows as it came, and so does one whose
+  // percent-encoded, as an HTML character reference, as Python's \x escape (in a single-quoted dict, in prose with no
+  // quote), and between each of the value's characters. A text that holds such characters and no held value shows as it came, and so does one whose
   // control stands after a held value's head with no rest after it.
   ...(() => {
     const [H, R] = P24;
@@ -777,6 +777,7 @@ const CASES = [
         [`${at} as JSON's \\u escape in prose`, `x ${H}${B}u${hex(code, 4)}${R} y`],
         [`${at} percent-encoded`, `x ${H}${encodeURIComponent(control)}${R} y`],
         [`${at} as Python's \\x escape in a single-quoted dict`, `{'a': 'see ${H}${B}x${hex(code, 2)}${R} more'}`],
+        [`${at} as Python's \\x escape in prose`, `x ${H}${B}x${hex(code, 2)}${R} y`],
         [`${at} between each of its characters`, `v=${[...H, ...R].join(control)} ok`],
         // A browser reads "&#0;" as U+FFFD, which shows, so it is no control (match.ts entityAt).
         ...(code > 0 ? [[`${at} as an HTML character reference`, `x ${H}&#x${code.toString(16)};${R} y`]] : []),
@@ -802,9 +803,10 @@ const CASES = [
   // whole there, so it withholds the text, whether the sequence is a CSI (ESC "[", parameters, intermediates, a final
   // byte: a colour, a cursor move, a private mode), an OSC (ESC "]" to a BEL or ESC and a backslash: a title, a hyperlink), the
   // 8-bit CSI and OSC (U+009B, U+009D, to U+009C), or a two-character escape (ESC "7", ESC "(" "B"), as it stands, in a
-  // JSON string (once, and twice), as JSON's \u escape in prose, as Python's \x escape in a single-quoted dict,
-  // percent-encoded, as an HTML character reference, and before each of the value's characters. So does a backspace
-  // that strikes a character out: the terminal shows what comes after it in its place.
+  // JSON string (once, and twice), as JSON's \u escape in prose, as Python's \x escape (in a single-quoted dict, in
+  // prose with no quote, in a JSON string), percent-encoded, as an HTML character reference, and before each of the
+  // value's characters. So does a backspace that strikes a character out: the terminal shows what comes after it in its
+  // place.
   ...(() => {
     const [H, R] = P24;
     const all = Object.fromEntries(Object.keys(ENTRIES).map((name) => [name, "[redacted]"]));
@@ -824,6 +826,8 @@ const CASES = [
       ["a CSI colour in JSON written in a JSON string", JSON.stringify({ out: JSON.stringify({ note: `see ${H}${E}[31m${R} more` }) })],
       ["a CSI colour as JSON's \\u escape in prose", `x ${H}\\u001b[0m${R} y`],
       ["a CSI colour as Python's \\x escape in a single-quoted dict", `{'a': 'see ${H}\\x1b[0m${R} more'}`],
+      ["a CSI colour as Python's \\x escape in prose", `x ${H}\\x1b[31m${R} y`],
+      ["a CSI colour as Python's \\x escape in a JSON string", JSON.stringify({ note: `see ${H}\\x1b[31m${R} more` })],
       ["a CSI colour percent-encoded", `x ${H}%1B%5B0m${R} y`],
       ["a CSI colour with its ESC as an HTML character reference", `x ${H}&#x1b;[0m${R} y`],
       ["a CSI colour before each of its characters", `v=${[...H, ...R].map((char, i) => `${E}[3${i % 8}m${char}`).join("")}${E}[0m ok`],
@@ -891,10 +895,12 @@ const CASES = [
     const E = "\u001b";
     const ls = `${E}[0m${E}[01;34mbin${E}[0m  ${E}[01;32mrun.sh${E}[0m  ${E}[01;31mdata.tar.gz${E}[0m \n`;
     const same = (text) => Object.fromEntries(Object.keys(ENTRIES).map((name) => [name, text]));
+    const pyLs = `${ls.replaceAll(E, "\\x1b")} and ${JSON.stringify({ out: ls.replaceAll(E, "\\x1b") })}`;
     const coloured = `${E}[31m${V}${E}[0m done`;
     const cut = `${E}[31m[redacted]${E}[0m done`;
     return [
       { name: "coloured output with no held value shows as it came (control)", text: ls, values: [V], hides: [], exact: same(ls) },
+      { name: "output coloured by Python's \\x escapes with no held value shows as it came (control)", text: pyLs, values: [V], hides: [], exact: same(pyLs) },
       { name: "a held value coloured whole is cut in place, its colours kept (control)", text: coloured, values: [V], hides: [H.slice(0, 8), R.slice(0, 8)], exact: { redacted: cut, redactedAnswer: cut, redactSecrets: cut, runFile: cut } },
       { name: "a backspace striking out the last character of a held value's head, its rest after, shows as it came (control)", text: `x ${H}\b${R.slice(0, 4)}zzzz y`, values: [V], hides: [], exact: same(`x ${H}\b${R.slice(0, 4)}zzzz y`) },
       { name: "a held value split by an ESC and its rest's first letter withholds the text (control)", text: `x ${H}${E}${R} y`, values: [V], hides: [H.slice(0, 8), R.slice(0, 8)], exact: Object.fromEntries(Object.keys(ENTRIES).map((name) => [name, "[redacted]"])) },
