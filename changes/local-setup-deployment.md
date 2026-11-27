@@ -42,3 +42,7 @@ in the snapshot. Linked authored skills and distinct same-name skills retain the
 Connection onboarding returns an agent-specific setup link and workspace-bound resume arguments, preserving the
 pending upload while accounts are connected. Credential-free per-run MCP equivalents require exact source evidence
 and owner or token-owned authority; changing account ownership invalidates the binding.
+
+Setup previews list each skill's canonical source and full stable ID. Explicit skill exclusions omit its complete
+asset directory and retain readable source receipts through connected-agent resume. Recapture commands preserve
+the reviewed selection, and a pending upload with different exclusions remains untouched until resolved.

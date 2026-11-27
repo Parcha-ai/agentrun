@@ -1,4 +1,5 @@
 import assert from 'node:assert/strict';
+import { createHash } from 'node:crypto';
 import { test } from 'node:test';
 import { serve, client, agent } from './support.mjs';
 import { BACKGROUND_CONTEXT } from '@earendil-works/chord/context';
@@ -83,6 +84,7 @@ for (const deploymentRuntime of [undefined, 'claude-code', 'codex', 'pi']) test(
 test('owner validates setup bytes before external storage without publishing or accepting legacy project uploads', async t => {
   const s = await connected(t, true, 'codex'), path = `/agents/${s.agent}/source/validate`;
   const snap = { ...snapshot(), scope: 'setup' };
+  snap.exclusions = [{ kind: 'skill', name: createHash('sha256').update('/fixture/excluded').digest('hex'), source: '/fixture/excluded' }];
   snap.digest = sourceSnapshotDigest(snap);
   assert.equal((await s.worker('POST', path, { snapshot: snap })).status, 401, 'connector credentials cannot use owner validation');
   const before = (await s.api('GET', `/agents/${s.agent}/source`)).body;
@@ -198,6 +200,7 @@ test('a moved-source rebind refuses incomplete destination preparation and resto
   const { configurationDigest, sourceKey } = await import('../dist/source-sync/registry.js');
   const s = await connected(t, true, 'codex'), grant = (await s.worker('POST', `${s.path}/grant`, {})).body;
   const snap = { ...snapshot(), scope: 'setup' };
+  snap.exclusions = [{ kind: 'skill', name: createHash('sha256').update('/fixture/excluded').digest('hex'), source: '/fixture/excluded' }];
   snap.configuration.tools = [{ name: 'docs', transport: 'http', url: 'https://docs.example.invalid/mcp', credentials: [], selection: { dialect: 'exact', allow: null, deny: [] }, resources: [] }];
   snap.digest = sourceSnapshotDigest(snap);
   await s.worker('POST', s.path, { generation: grant.generation, sequence: 0, snapshot: snap });
@@ -214,6 +217,7 @@ test('a moved-source rebind refuses incomplete destination preparation and resto
   const status = (await s.api('GET', `/agents/${s.agent}/source`)).body;
   assert.equal(status.tool_connections[0].selected, 'old');
   assert.equal(status.scope, 'setup'); assert.equal(status.current_project, 'd'.repeat(64));
+  assert.deepEqual(status.exclusions, snap.exclusions, 'connected resume retains the reviewed skill selection without the source machine');
   assert.equal(status.current_snapshot, snap.digest, 'managed skill changes are visible separately from the imported setup identity');
   assert.deepEqual((await s.store.agents.revision('managed')).body.tools, ['mcp:old/read']);
   const { bindSourceTool } = await import('../dist/source-sync/destination.js');

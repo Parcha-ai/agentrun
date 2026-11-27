@@ -335,6 +335,7 @@ Route: `POST /connectors/enrollment`, `POST /connectors`, `POST /connectors/{con
 - `--dry-run` (boolean, this CLI's own): inspect a local setup or connected agent without uploading or deploying
 - `--exclude-tool NAME` (string, this CLI's own): explicitly omit this MCP requirement and report it in the import review; repeatable
 - `--exclude-native NAME` (string, this CLI's own): explicitly omit a Codex integration (apps, plugins, image_generation, cloud_skills, goals, web_search); repeatable
+- `--exclude-skill ID` (string, this CLI's own): explicitly omit one skill and its assets using its full ID from dry-run skill_selections; repeatable
 - `--tool-connection NAME=ID` (string, this CLI's own): bind a source MCP to the reviewed destination connection; repeatable
 - `--to URL` (string, this CLI's own): cloud, or the selected AgentRun Console server's address
 - `--yes` (boolean, this CLI's own): copy the selected setup without an interactive confirmation
@@ -490,6 +491,7 @@ Route: `POST /templates/import`, `POST /templates/{template}/apply`.
 - `--dry-run` (boolean, this CLI's own): inspect a local setup or connected agent without uploading or deploying
 - `--exclude-tool NAME` (string, this CLI's own): explicitly omit this MCP requirement and report it in the import review; repeatable
 - `--exclude-native NAME` (string, this CLI's own): explicitly omit a Codex integration (apps, plugins, image_generation, cloud_skills, goals, web_search); repeatable
+- `--exclude-skill ID` (string, this CLI's own): explicitly omit one skill and its assets using its full ID from dry-run skill_selections; repeatable
 - `--tool-connection NAME=ID` (string, this CLI's own): bind a source MCP to the reviewed destination connection; repeatable
 - `--connected ID` (string, this CLI's own): deploy an already connected console agent using its synchronized setup and preserve its identity
 - `--yes` (boolean, this CLI's own): apply without asking (needed off a terminal)

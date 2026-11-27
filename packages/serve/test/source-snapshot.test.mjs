@@ -457,6 +457,74 @@ test('linked and same-name Codex skills retain each canonical directory and its 
   assert.ok(placed.some(entry => entry.path === '.agents/skills/review/scripts/check.sh' && entry.mode === 0o755));
   assert.ok(placed.some(entry => entry.path.endsWith('/assets/data.bin') && entry.bytes === 3));
   assert.equal(snapshot.skills.some(skill => skill.source === shared), true);
+  const selected = await f.snapshot({ scope: 'setup', excludeSkills: [sha(shared)] });
+  assert.equal(selected.complete, true, JSON.stringify(selected.blockers));
+  assert.equal(selected.skills.length, 1, 'excluding one canonical source keeps its distinct same-name sibling');
+  assert.equal(selected.skills[0].source, join(f.project, '.agents', 'skills', 'review'));
+  assert.deepEqual(selected.exclusions, [{ kind: 'skill', name: sha(shared), source: shared }]);
+  assert.equal(Object.values(selected.blobs).some(value => Buffer.from(value, 'base64').equals(Buffer.from([0, 128, 255]))), false);
+  validateSourceSnapshot(selected);
+  const alias = await f.snapshot({ scope: 'setup', excludeSkills: [sha(join(f.home, '.codex', 'skills', 'review'))] });
+  assert.equal(alias.complete, false, 'an alias spelling is not the canonical source identity');
+  assert.ok(alias.blockers.some(item => item.code === 'excluded_skill_missing'));
+  await assert.rejects(f.snapshot({ scope: 'setup', excludeSkills: [''] }), error => error.code === 'source_unavailable');
+  await assert.rejects(f.snapshot({ excludeSkills: [sha(shared)] }), error => error.code === 'source_unavailable', 'complete project capture must not retain excluded skills as application files');
+});
+
+test('cross-skill references remain readable after seeding only when source and managed targets identify the same captured asset', async t => {
+  const f = await fixture(t), caller = join(f.home, '.agents/skills/caller'), library = join(f.home, '.agents/skills/library');
+  await f.put(join(caller, 'SKILL.md'), '---\nname: caller\ndescription: Read the shared reference.\n---\nRead [reference](../library/references/check.txt).\n');
+  await f.put(join(library, 'SKILL.md'), '---\nname: library\ndescription: Shared references.\n---\nUse references/check.txt.\n');
+  await f.put(join(library, 'references/check.txt'), 'CANONICAL-SHARED-REFERENCE\n');
+  const snapshot = await f.snapshot({ scope: 'setup' });
+  assert.equal(snapshot.complete, true, JSON.stringify(snapshot.blockers));
+  const { localWorkspace } = await import('../dist/workspace/index.js');
+  const { commitSourceSnapshot, seedSourceSnapshot } = await import('../dist/source-sync/snapshots.js');
+  const paths = Object.fromEntries(['snapshots', 'destination', 'control'].map(name => [name, join(f.root, name)]));
+  for (const path of Object.values(paths)) await mkdir(path);
+  const places = Object.fromEntries(Object.entries(paths).map(([key, path]) => [key, localWorkspace(path)]));
+  await commitSourceSnapshot(places.snapshots, snapshot);
+  await seedSourceSnapshot({ ...places, digest: snapshot.digest, beforeDispatch: true, exclusiveInitialization: true,
+    preparation: { applyModes: async (_work, entries) => { for (const entry of entries) await chmod(join(paths.destination, entry.path), entry.mode); } } });
+  const copied = join(paths.destination, '.agents/skills/caller/SKILL.md'), definition = await readFile(copied, 'utf8');
+  const reference = definition.match(/\[reference\]\(([^)]+)\)/)[1];
+  assert.equal(await readFile(join(dirname(copied), reference), 'utf8'), 'CANONICAL-SHARED-REFERENCE\n');
+  const excluded = await f.snapshot({ scope: 'setup', excludeSkills: [sha(library)] });
+  assert.equal(excluded.complete, false);
+  assert.ok(excluded.blockers.some(item => item.code === 'skill_dependency'));
+  await f.put(join(f.project, '.agents/skills/library/SKILL.md'), '---\nname: library\ndescription: Different library.\n---\nUse its own reference.\n');
+  await f.put(join(f.project, '.agents/skills/library/references/check.txt'), 'DIFFERENT-REFERENCE\n');
+  const renamed = await f.snapshot({ scope: 'setup' });
+  assert.equal(renamed.complete, false, 'a valid source link cannot silently resolve to the other same-name managed skill');
+  assert.ok(renamed.blockers.some(item => item.code === 'skill_dependency'));
+});
+
+test('invalid skill front matter is identified separately from a skill name and can be explicitly excluded', async t => {
+  const f = await fixture(t), skill = join(f.home, '.agents/skills/review');
+  await f.put(join(skill, 'SKILL.md'), '---\nname: review\ndescription: Review: internally.\n---\nReview the selected source.\n');
+  const snapshot = await f.snapshot({ scope: 'setup' });
+  assert.equal(snapshot.complete, false);
+  assert.ok(snapshot.blockers.some(item => item.code === 'skill_definition' && /front matter/.test(item.message)));
+  const excluded = await f.snapshot({ scope: 'setup', excludeSkills: [sha(skill)] });
+  assert.equal(excluded.complete, true, JSON.stringify(excluded.blockers));
+  assert.deepEqual(excluded.exclusions, [{ kind: 'skill', name: sha(skill), source: skill }]);
+});
+
+test('nested skill exclusions refuse overlapping retained closures without copying excluded assets', async t => {
+  const f = await fixture(t), parent = join(f.home, '.agents/skills/parent'), child = join(parent, 'child');
+  await f.put(join(parent, 'SKILL.md'), '---\nname: parent\ndescription: Parent skill.\n---\nUse the parent skill.\n');
+  await f.put(join(child, 'SKILL.md'), '---\nname: child\ndescription: Child skill.\n---\nUse the child skill.\n');
+  await f.put(join(child, 'asset.txt'), 'EXCLUDED-NESTED-SKILL-ASSET\n');
+  for (const source of [parent, child]) {
+    const snapshot = await f.snapshot({ scope: 'setup', excludeSkills: [sha(source)] });
+    assert.equal(snapshot.complete, false, 'overlapping skills require an explicit complete selection');
+    const retained = source === parent ? child : parent;
+    assert.ok(snapshot.blockers.some(item => item.code === 'skill_exclusion_overlap' && item.path === retained && item.message.includes(sha(retained))), 'review exposes the exact containing or contained skill ID needed to resolve the selection');
+    assert.equal(Object.values(snapshot.blobs).some(value => Buffer.from(value, 'base64').includes(Buffer.from('EXCLUDED-NESTED-SKILL-ASSET'))), false);
+  }
+  const excluded = await f.snapshot({ scope: 'setup', excludeSkills: [sha(parent), sha(child)] });
+  assert.equal(excluded.complete, true, JSON.stringify(excluded.blockers));
+  assert.equal(excluded.skills.length, 0);
 });
 
 for (const change of ['outside', 'retarget']) test(`skill aliases cannot broaden the grant or change during capture: ${change}`, async t => {
@@ -568,11 +636,16 @@ test('a changed source file is rejected instead of committing mixed bytes', asyn
   await assert.rejects(f.snapshot(), error => error.code === 'source_changed'); assert.equal(changed, true);
 });
 
-test('a model cache refresh preserves identical content but rejects changed bytes, permissions or identity', async t => {
-  for (const change of ['timestamp', 'content', 'mode', 'identity']) await t.test(change, async t => {
+test('a model cache refresh permits only stable bytes or a verified catalog freshness extension', async t => {
+  for (const change of ['timestamp', 'fetched-at', 'fetched-at-reordered', 'backwards', 'invalid-date', 'invalidated', 'missing-timestamp', 'models', 'version', 'account', 'etag', 'extra', 'content', 'mode', 'identity', 'size', 'unsupported-version', 'before-capture', 'future']) await t.test(change, async t => {
     const f = await fixture(t), cache = join(f.home, '.codex', 'models_cache.json');
+    f.target.version = change === 'unsupported-version' ? '0.171.0' : '0.172.0';
+    t.mock.method(Date, 'now', () => Date.parse('2026-01-01T00:00:00.123Z'));
+    const initial = { fetched_at: '2026-01-01T00:00:00.123456789Z', client_version: f.target.version, identity: 'fixture-scope', etag: 'catalog-one', models: [{ slug: 'fixture-model', shell_type: 'unified_exec' }] };
+    if (change === 'before-capture') initial.fetched_at = '2026-01-01T00:00:00.121456789Z';
+    const bytes = JSON.stringify(initial);
     const skill = join(f.home, '.codex', 'skills', 'refresh', 'SKILL.md');
-    await f.put(cache, '{"models":[]}'); await f.put(skill, 'Read the project files.', true);
+    await f.put(cache, bytes); await f.put(skill, 'Read the project files.', true);
     const before = await f.snapshot();
     const probe = await open(skill), prototype = Object.getPrototypeOf(probe); await probe.close();
     const original = prototype.read; let changed = false;
@@ -580,14 +653,27 @@ test('a model cache refresh preserves identical content but rejects changed byte
       const result = await original.apply(this, args);
       if (!changed && await readlink(`/proc/self/fd/${this.fd}`) === skill) {
         changed = true;
-        if (change === 'timestamp') { await writeFile(cache, '{"models":[]}'); await utimes(cache, new Date(0), new Date(0)); }
-        if (change === 'content') await writeFile(cache, '{"models":{}}');
-        if (change === 'mode') await chmod(cache, 0o600);
-        if (change === 'identity') { await rename(cache, cache + '.old'); await writeFile(cache, '{"models":[]}'); }
+        const next = { ...initial, fetched_at: '2026-01-01T00:00:00.123456790Z' };
+        if (change === 'backwards') next.fetched_at = '2026-01-01T00:00:00.123456788Z';
+        if (change === 'invalid-date') next.fetched_at = '2026-02-31T00:00:00.123456790Z';
+        if (change === 'invalidated') next.fetched_at = '-262143-01-01T00:00:00Z';
+        if (change === 'missing-timestamp') delete next.fetched_at;
+        if (change === 'models') next.models = [{ ...initial.models[0], shell_type: 'shell_broken' }];
+        if (change === 'before-capture') next.fetched_at = '2026-01-01T00:00:00.122456790Z';
+        if (change === 'future') next.fetched_at = '2026-01-01T00:00:00.124456790Z';
+        if (change === 'version') next.client_version = '0.173.0';
+        if (change === 'account') next.identity = 'fixture-other';
+        if (change === 'etag') next.etag = 'catalog-two';
+        if (change === 'extra') next.unrecognized = true;
+        if (change === 'content') { await writeFile(cache, bytes.replace('unified_exec', 'shell_broken')); }
+        else if (change === 'timestamp') { await writeFile(cache, bytes); await utimes(cache, new Date(0), new Date(0)); }
+        else if (change === 'mode') await chmod(cache, 0o600);
+        else if (change === 'identity') { await rename(cache, cache + '.old'); await writeFile(cache, bytes); }
+        else await writeFile(cache, JSON.stringify(change === 'fetched-at-reordered' ? Object.fromEntries(Object.entries(next).reverse()) : next) + (change === 'size' ? ' ' : ''));
       }
       return result;
     });
-    if (change === 'timestamp') assert.equal((await f.snapshot()).digest, before.digest);
+    if (['timestamp', 'fetched-at'].includes(change)) assert.equal((await f.snapshot()).digest, before.digest);
     else await assert.rejects(f.snapshot(), error => error.code === 'source_changed');
     assert.equal(changed, true);
   });
@@ -1061,6 +1147,18 @@ for (const runtime of ['codex', 'claude-code', 'pi']) test(`${runtime} setup sco
   assert.equal(value.skills.length, 1);
   assert.ok(value.entries.some(entry => entry.path.endsWith('/assets/reference.txt')));
   assert.equal(Object.values(value.blobs).some(value => Buffer.from(value, 'base64').includes(Buffer.from('application files'))), false);
+  const bound = join(dirname(directory), 'repository-only');
+  await f.put(join(bound, 'SKILL.md'), '---\nname: repository-only\ndescription: Review repository internals.\n---\nRead [the implementation](../../application.txt).\n');
+  await f.put(join(bound, 'notes.txt'), 'EXCLUDED-SKILL-ASSET\n');
+  f.target.skills.push('repository-only');
+  const excluded = await f.snapshot({ scope: 'setup', excludeSkills: [sha(bound)] });
+  assert.equal(excluded.complete, true, JSON.stringify(excluded.blockers));
+  assert.equal(excluded.skills.length, 1);
+  assert.deepEqual(excluded.exclusions, [{ kind: 'skill', name: sha(bound), source: bound }]);
+  assert.ok(excluded.entries.some(entry => entry.path.endsWith('/assets/reference.txt')));
+  assert.equal(Object.values(excluded.blobs).some(value => Buffer.from(value, 'base64').includes(Buffer.from('EXCLUDED-SKILL-ASSET'))), false);
+  assert.equal(await readFile(join(bound, 'notes.txt'), 'utf8'), 'EXCLUDED-SKILL-ASSET\n', 'source skill files remain unchanged');
+  validateSourceSnapshot(excluded);
 });
 
 test('setup scope retains project policy checks while reporting a skill dependency outside its captured folder', async t => {

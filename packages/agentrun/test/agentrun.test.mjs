@@ -52,6 +52,8 @@ function bare(t) {
   const home = mkdtempSync(join(tmpdir(), "agentrun-npx-"));
   removeAtEnd(home);
   const env = Object.fromEntries(Object.entries(process.env).filter(([name]) => !MODEL_KEYS.includes(name)));
+  // Harness homes must follow this fixture's HOME rather than inspect the caller's configured sessions.
+  for (const name of ["CODEX_HOME", "CLAUDE_CONFIG_DIR", "PI_CODING_AGENT_DIR"]) delete env[name];
   // AGENTRUN_BOXES=none: the server it starts asks no Docker (on by default when the setting is not set).
   return { home, env: { ...env, HOME: home, XDG_CONFIG_HOME: join(home, ".config"), XDG_DATA_HOME: join(home, ".local", "share"), CI: "1", AGENTRUN_BOXES: "none" } };
 }

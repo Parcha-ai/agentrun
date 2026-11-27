@@ -10,7 +10,8 @@ export type SourceTarget = Omit<NativeTarget, "runtime" | "state"> & { runtime: 
 export type SourceSnapshotBlocker = { code: string; path?: string; message: string };
 export const SOURCE_NATIVE_EXCLUSIONS = ["apps", "plugins", "image_generation", "cloud_skills", "goals", "web_search"] as const;
 export type SourceNativeExclusion = typeof SOURCE_NATIVE_EXCLUSIONS[number];
-export type SourceExclusion = { kind: "native" | "tool"; name: string };
+export type SourceExclusion = { kind: "native" | "tool"; name: string }
+  | { kind: "skill"; name: string; source: string };
 export type SourceSnapshotEntry = {
   path: string; role: "project" | "instruction" | "skill"; type: "file" | "directory";
   mode: number; bytes: number; sha256?: string;
@@ -59,6 +60,8 @@ export type SourceSnapshot = {
 };
 /** A skill's native display name is not its identity. Distinct same-name sources retain separate asset folders. */
 export function sourceSkillKey(skill: SourceSnapshot["skills"][number]): string { return skill.key ?? skill.name; }
+/** Selection identity uses the canonical source directory, independently of display names and destination keys. */
+export function sourceSkillId(source: string): string { return createHash("sha256").update(source).digest("hex"); }
 export function sourcePythonCacheSource(path: string): string | undefined {
   const match = path.match(/^(.*)\/__pycache__\/([A-Za-z_][A-Za-z_0-9]*)\.cpython-\d+(?:\.opt-\d+)?\.pyc$/);
   return match ? `${match[1]}/${match[2]}.py` : undefined;
@@ -77,6 +80,8 @@ export type SourceSnapshotOptions = {
   environment?: Readonly<Record<string, string | undefined>>;
   excludeNative?: readonly SourceNativeExclusion[];
   excludeTools?: readonly string[];
+  /** Canonical sourceSkillId values; supported only for setup capture. */
+  excludeSkills?: readonly string[];
   limits?: { files?: number; bytes?: number; fileBytes?: number; gitBytes?: number; timeoutMs?: number };
   /** Held values supplied by the source's credential boundary, for refusal rather than redaction. */
   secretValues?: readonly string[];

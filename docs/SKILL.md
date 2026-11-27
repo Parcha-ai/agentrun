@@ -307,6 +307,10 @@ explain the prerequisite and install it only within the person's setup authoriza
    If the person explicitly chooses to leave an integration out, pass `--exclude-tool NAME` for that MCP or
    `--exclude-native CATEGORY` for a supported Codex integration category (`apps`, `plugins`, `image_generation`,
    `cloud_skills`, `goals`, `web_search`). Keep these exact selections on retries and show the returned `exclusions`.
+   The dry-run's `skill_selections` lists each skill's name, canonical source directory and full ID. If the person
+   chooses to omit a nonportable skill, pass `--exclude-skill ID` using that full ID, once per skill. This omits
+   that skill and all its assets; same-name skills from other directories remain selected. Show each excluded
+   skill's source and ID in the returned receipt. Unknown IDs are blockers, never a reason to guess another skill.
    They do not edit the local setup. Never silently remove requirements or widen permissions to make deployment pass.
 2. **Connect and deploy it.** After the person selects this setup and authorizes deployment, run
    `~/.agentrun/bin/agentrun deploy <folder> --from codex --to <destination> --yes` with the same selector and workspace.
@@ -327,8 +331,11 @@ explain the prerequisite and install it only within the person's setup authoriza
    Never select a different account just because its display name matches. Local MCP processes and scripts need a
    separately hosted reachable endpoint or an explicit exclusion; this flow does not host their implementation.
    Once connections are ready, retry the same command or use the returned `resume` arguments with this session's CLI.
-   Keep its workspace, selector and exclusions. Keep the private deployment journal after interrupted responses;
-   it retains the identity and exact pending upload. Do not enroll another copy. An older whole-project snapshot
+   The connected `resume` keeps the uploaded selection; `source_resume` captures the local source again with its
+   workspace, selector and reviewed exclusion flags. Keep the private deployment journal after interrupted responses;
+   it retains the identity and exact pending upload. Do not enroll another copy. A pending upload with different
+   exclusions cannot be replayed as a new selection. Resolve the original
+   upload with its reviewed exclusions before recapturing a changed selection. An older whole-project snapshot
    requires a reviewed agent-only replacement; never replay it as the selected setup. Unavailable repository, model,
    policy or tool equivalents remain visible prerequisites; report them instead of claiming success.
 4. **Verify deployment.** Only `status: deployed` and its confirmed snapshot establish managed execution. Show the

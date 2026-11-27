@@ -565,7 +565,7 @@ async function dropUpload(io, to, imported, status) {
 
 async function deploy(ctx) {
   if (ctx.values.from !== undefined || ctx.values.connected !== undefined) return localSetup(ctx);
-  if (["source-agent", "profile", "name", "dry-run", "workspace", "exclude-tool", "exclude-native", "tool-connection"].some(key => ctx.values[key] !== undefined)) throw ctx.cli.fail(2, "Local setup options require --from; --dry-run also accepts --connected AGENT_ID.");
+  if (["source-agent", "profile", "name", "dry-run", "workspace", "exclude-tool", "exclude-native", "exclude-skill", "tool-connection"].some(key => ctx.values[key] !== undefined)) throw ctx.cli.fail(2, "Local setup options require --from; --dry-run also accepts --connected AGENT_ID.");
   const { values, env, io, cli } = ctx;
   const fail = cli.fail;
   const from = await sourceOf(ctx, fail);

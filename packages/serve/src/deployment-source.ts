@@ -13,6 +13,7 @@ import { isSourceRuntime, type SourceRuntime, type SourceTarget, type SourceSnap
 import { withCodexPolicyCapture } from "./native/source-codex-policy.js";
 import type { NativeSelector } from "./native/types.js";
 import { runnerSecrets } from "./runner/redact.js";
+export { sourceSkillId } from "./native/source-snapshot-types.js";
 
 export type DeploymentSourceOptions = {
   project: string;
@@ -23,6 +24,7 @@ export type DeploymentSourceOptions = {
   signal?: AbortSignal;
   excludeNative?: readonly SourceNativeExclusion[];
   excludeTools?: readonly string[];
+  excludeSkills?: readonly string[];
 };
 
 async function setupTarget(runtime: SourceRuntime, project: string, selector: NativeSelector, environment: NodeJS.ProcessEnv): Promise<SourceTarget> {
@@ -63,7 +65,7 @@ export async function deploymentSource(options: DeploymentSourceOptions): Promis
     ? await selectedNative({ project: sourceProject, runtime: options.runtime, selector }, environment)
     : await setupTarget(options.runtime, sourceProject, selector, environment);
   const capture: SourceSnapshotOptions = { scope: "setup", target, home: sourceHome, environment,
-    excludeNative: options.excludeNative, excludeTools: options.excludeTools,
+    excludeNative: options.excludeNative, excludeTools: options.excludeTools, excludeSkills: options.excludeSkills,
     authorizedRoots: [...new Set(roots.map(root => root.path))], expectedRoots: [...new Map(roots.map(root => [root.path, root])).values()],
     ...(roots[2] ? { [facts.homeOption]: roots[2].path } : {}),
     secretValues: runnerSecrets(environment, options.secretValues), signal: options.signal, limits: { timeoutMs: 120_000 } };

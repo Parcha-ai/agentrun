@@ -12,7 +12,7 @@ import { secretsIn, keyShaped } from "../secret-cut.js";
 import { secretShapes, valueMatcher } from "../learn/secrets.js";
 import type { SourceSnapshot, SourceSnapshotOptions, SourceSnapshotEntry } from "./source-snapshot-types.js";
 import { removeOwnedCaptureHooks } from "./source-capture-hooks.js";
-import { sourceRuntimeProtocol, SOURCE_NATIVE_EXCLUSIONS } from "./source-snapshot-types.js";
+import { sourceRuntimeProtocol, sourceSkillId, sourceSkillKey, SOURCE_NATIVE_EXCLUSIONS } from "./source-snapshot-types.js";
 import { sourceCodexSetting, sourceCodexNativeProjection, sourceCodexInactiveHookState } from "./source-codex-config.js";
 import { portableRemoteMcp } from "./source-mcp-remote.js";
 import { inspectCodexPolicyAccount, codexPolicyEvidence } from "./source-codex-policy.js";
@@ -43,6 +43,31 @@ const object = (value: unknown): Record<string, any> => value !== null && typeof
 const canonical = (value: any): string => JSON.stringify(value, function (_key, item) {
   return item && typeof item === "object" && !Array.isArray(item) ? Object.fromEntries(Object.keys(item).sort().map(key => [key, item[key]])) : item;
 });
+/** Codex's file cache renews fetched_at after validating the unchanged catalog ETag and scope.
+ * Only the verified cache contract may change; authored configuration remains byte-exact. */
+function codexCacheRefresh(before: Buffer, after: Buffer, version: string | null, started: number, verified: number): boolean {
+  if (version !== "0.172.0") return false;
+  const instant = (value: unknown): bigint | undefined => {
+    if (typeof value !== "string") return;
+    const match = /^(\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2})(?:\.(\d{1,9}))?(?:Z|\+00:00)$/.exec(value);
+    if (!match || match[1]!.startsWith("0000")) return;
+    const milliseconds = Date.parse(`${match[1]}Z`);
+    if (!Number.isFinite(milliseconds) || new Date(milliseconds).toISOString() !== `${match[1]}.000Z`) return;
+    return BigInt(milliseconds) * 1_000_000n + BigInt((match[2] ?? "").padEnd(9, "0"));
+  };
+  try {
+    const original = text(before), current = text(after);
+    const a = object(JSON.parse(original)), b = object(JSON.parse(current));
+    const previous = instant(a.fetched_at), next = instant(b.fetched_at);
+    if (previous === undefined || next === undefined || next < previous
+      || next < BigInt(started) * 1_000_000n || next >= BigInt(verified + 1) * 1_000_000n
+      || a.client_version !== version || typeof a.identity !== "string" || !Array.isArray(a.models)) return false;
+    const timestamp = JSON.stringify(a.fetched_at), replacement = JSON.stringify(b.fetched_at);
+    const offset = original.indexOf(timestamp);
+    if (offset < 0 || original.indexOf(timestamp, offset + timestamp.length) >= 0) return false;
+    return original.slice(0, offset) + replacement + original.slice(offset + timestamp.length) === current;
+  } catch { return false; }
+}
 const within = (root: string, path: string) => path === root || path.startsWith(root.endsWith(sep) ? root : root + sep);
 const credentialPath = (path: string) => path.split(/[\\/]/).some(part => /^(?:\.env(?:\..*)?|(?:mcp-)?auth\.json|credentials(?:\.json)?|\.credentials\.json|\.claude\.json|id_(?:rsa|ed25519)|\.netrc|\.npmrc|\.pypirc|\.ssh|\.aws|\.gnupg)$/i.test(part)) || /\.(?:pem|p12|pfx|key)$/i.test(path);
 const portable = (path: string) => path.length > 0 && Buffer.byteLength(path) <= 4096 && !path.includes("\\") && !/[\x00-\x1f\x7f]/.test(path)
@@ -92,6 +117,7 @@ class Reader {
   private readonly checkedContents = new Map<string, string>();
   private checkedContentBytes = 0;
   readonly objectStamps = new Map<string, string>();
+  readonly started: number;
   readonly deadline: number;
   readonly limits: Required<NonNullable<SourceSnapshotOptions["limits"]>>;
   private readBytes = 0;
@@ -105,7 +131,8 @@ class Reader {
       || new Set(options.expectedRoots.map(root => root.path)).size !== options.expectedRoots.length
       || options.authorizedRoots.some(path => !options.expectedRoots!.some(root => root.path === resolve(path)))))
       throw new SourceSnapshotError("source_unavailable", "Source consent must bind every authorized root exactly.");
-    this.deadline = Date.now() + this.limits.timeoutMs;
+    this.started = Date.now();
+    this.deadline = this.started + this.limits.timeoutMs;
     if (process.platform === "darwin") this.portable = new PosixSourceReader(this.deadline, options.signal);
   }
   private open(path: string): Promise<SourceHandle> { return this.portable ? this.portable.open(path, this.options.expectedRoots) : noLinks(path, this.options.expectedRoots); }
@@ -229,7 +256,9 @@ class Reader {
       const refreshable = this.refreshableFiles.has(path) && old?.bytes && current?.bytes
         || this.refreshableDirectories.has(path) && old?.names && current?.names;
       const refreshed = refreshable && old?.identity === current?.identity;
-      if (!old !== !current || (old && current && ((!refreshed && old.stamp !== current.stamp) || (old.bytes ? !current.bytes?.equals(old.bytes) : canonical(old.names) !== canonical(current.names)))))
+      const cacheRefreshed = refreshed && this.refreshableFiles.has(path) && old?.bytes && current?.bytes
+        && codexCacheRefresh(old.bytes, current.bytes, this.options.target.version, this.started, Date.now());
+      if (!old !== !current || (old && current && ((!refreshed && old.stamp !== current.stamp) || (old.bytes ? !current.bytes?.equals(old.bytes) && !cacheRefreshed : canonical(old.names) !== canonical(current.names)))))
         throw new SourceSnapshotError("source_changed", "Source content changed during export; retry from fresh discovery.");
     }
     for (const [path, expected] of this.skillLinks) {
@@ -488,9 +517,11 @@ export async function exportSourceSnapshot(options: SourceSnapshotOptions): Prom
     } catch { return value; } // An unproven installation remains required source policy, never an exemption.
   };
   const toolDefinitions = new Map<string, Record<string, any>>(), handledTools = new Set<string>();
-  const excludedTools = new Set(options.excludeTools ?? []), excludedNative = new Set(options.excludeNative ?? []);
+  const excludedTools = new Set(options.excludeTools ?? []), excludedNative = new Set(options.excludeNative ?? []), excludedSkills = new Set(options.excludeSkills ?? []);
   if ([...excludedTools].some(name => typeof name !== "string" || !name || name.length > 160 || /[\x00-\x1f\x7f]/.test(name))
-    || [...excludedNative].some(name => !(SOURCE_NATIVE_EXCLUSIONS as readonly string[]).includes(name)))
+    || [...excludedNative].some(name => !(SOURCE_NATIVE_EXCLUSIONS as readonly string[]).includes(name))
+    || [...excludedSkills].some(name => typeof name !== "string" || !/^[a-f0-9]{64}$/.test(name))
+    || excludedSkills.size && !setup || excludedTools.size + excludedNative.size + excludedSkills.size > 256)
     throw new SourceSnapshotError("source_unavailable", "The source deployment exclusions are invalid.");
   if (excludedNative.size && sourceRuntimeProtocol(target.runtime) !== "codex-json") block("native_exclusion", "Native capability exclusions require a supported Codex source.", "configuration/exclusions");
   for (const [kind, values] of [["tool", excludedTools], ["native", excludedNative]] as const)
@@ -768,8 +799,8 @@ export async function exportSourceSnapshot(options: SourceSnapshotOptions): Prom
     }
     await tools(Object.fromEntries(toolDefinitions), "tools");
     modelCache = await config(join(home, "models_cache.json"));
-    // A cache may refresh in place during export. Both reads must be stable and its bytes, inode and mode must agree;
-    // authored policy, account metadata and Git objects retain their stricter timestamp checks.
+    // Both cache reads stay stable with identical inode, size and mode. Only a verified fetched_at refresh may
+    // differ; authored policy, account metadata and Git objects retain their stricter timestamp checks.
     reader.refreshableFiles.add(resolve(home, "models_cache.json"));
     if (SOURCE_CODEX_VERSIONS.includes(target.version ?? "") && result.configuration.permissions.web_search === undefined) result.configuration.permissions.web_search = "cached";
     if (target.selector.kind === "agent") block("selector", "Codex agent selectors are not supported by this exporter.");
@@ -871,7 +902,7 @@ export async function exportSourceSnapshot(options: SourceSnapshotOptions): Prom
   result.configuration.native_tools = native.tools;
   for (const reason of native.blockers) block(reason.code, reason.message, reason.path);
   }
-  const skillNames = new Set<string>(), skillSources = new Set<string>();
+  const skillNames = new Set<string>(), skillSources = new Set<string>(), excludedSkillNames = new Set<string>(), matchedSkillExclusions = new Set<string>();
   for (const file of target.configuration.filter(file => basename(file.path) === "SKILL.md")) {
     const source = await skillSource(dirname(file.path)); if (!source) continue;
     const definition = await read(join(source, "SKILL.md"), "skills");
@@ -914,17 +945,30 @@ export async function exportSourceSnapshot(options: SourceSnapshotOptions): Prom
     }
   }
   const orderedSkills = [...skillSources].sort((a, b) => Number(within(root, b)) - Number(within(root, a)) || basename(a).localeCompare(basename(b)) || a.localeCompare(b));
+  const excludedSkillSources = orderedSkills.filter(source => excludedSkills.has(sourceSkillId(source)));
   for (const source of orderedSkills) {
     if (options.secretValues?.some(secret => secret && source.includes(secret))) { block("secret_content", "A skill path contains a held credential and was withheld."); continue; }
+    const selection = sourceSkillId(source), excluded = excludedSkills.has(selection);
     let name = basename(source); const path = `skills/${hash(source).slice(0, 12)}/${name}`;
     if (sourceRuntimeProtocol(target.runtime) === "codex-json") {
       const definition = await read(join(source, "SKILL.md"), "skills");
       const front = definition?.bytes && text(definition.bytes).replace(/^\uFEFF/, "").match(/^---\r?\n([\s\S]*?)\r?\n---(?:\r?\n|$)/)?.[1];
       if (front) try {
         const document = parseDocument(front), declared = object(document.toJS({ maxAliasCount: 0 })).name;
-        if (document.errors.length || declared !== undefined && (typeof declared !== "string" || !portable(declared) || declared.includes("/"))) block("skill_definition", "A skill name must be a supported portable identifier.", path);
+        if (document.errors.length) { if (!excluded) block("skill_definition", "The authored skill front matter is invalid. Review its YAML metadata locally before deploying it.", path); }
+        else if (declared !== undefined && (typeof declared !== "string" || !portable(declared) || declared.includes("/"))) { if (!excluded) block("skill_definition", "A skill name must be a supported portable identifier.", path); }
         else if (typeof declared === "string") name = declared;
-      } catch { block("skill_definition", "The authored skill front matter cannot be parsed safely.", path); }
+      } catch { if (!excluded) block("skill_definition", "The authored skill front matter cannot be parsed safely.", path); }
+    }
+    if (excluded) {
+      matchedSkillExclusions.add(selection); excludedSkillNames.add(name); excludedSkillNames.add(basename(source));
+      if (await safe(Buffer.from(source), "configuration/exclusions")) (result.exclusions ??= []).push({ kind: "skill", name: selection, source });
+      continue;
+    }
+    if (excludedSkillSources.some(other => within(source, other) || within(other, source))) {
+      skillNames.add(name);
+      if (await safe(Buffer.from(source), "configuration/exclusions")) block("skill_exclusion_overlap", `This retained skill (${selection}) overlaps an explicitly excluded skill. Exclude both skill directories or separate their authored assets before deploying.`, source);
+      continue;
     }
     if (sourceRuntimeProtocol(target.runtime) === "pi-settings") {
       const definition = await read(join(source, "SKILL.md"), "skills");
@@ -946,8 +990,21 @@ export async function exportSourceSnapshot(options: SourceSnapshotOptions): Prom
     if (skillNames.has(name) && sourceRuntimeProtocol(target.runtime) !== "codex-json") block("skill_precedence", "Multiple authored skills have the same name; choose an explicit managed precedence.", `skills/${name}`);
     skillNames.add(name); result.skills.push({ name, path, source }); await tree(source, path, "skill");
   }
-  // Local Markdown links are relocatable only inside their authored skill directory. A setup import never
-  // follows those links into application files; explicit missing dependencies remain reviewable blockers.
+  const usedSkillKeys = new Set(result.skills.map(skill => skill.name));
+  for (const skill of result.skills) if (result.skills.filter(other => other.name === skill.name).length > 1) {
+    if (skill.source === join(root, ".agents", "skills", skill.name)) continue;
+    let key = `${skill.name.slice(0, 96)}--${hash(skill.source).slice(0, 16)}`;
+    while (usedSkillKeys.has(key)) key += "-source";
+    usedSkillKeys.add(key); skill.key = key;
+  }
+  // A relative link must keep identifying the same captured asset after skill placement. Setup capture
+  // never follows a link into application files or rewrites it to compensate for a renamed skill.
+  const skillAssets = new Map<string, Set<string>>();
+  if (setup) for (const skill of result.skills) for (const entry of result.entries.filter(entry => entry.path === skill.path || entry.path.startsWith(`${skill.path}/`))) {
+    const suffix = posix.relative(skill.path, entry.path), source = posix.resolve(skill.source, suffix);
+    const destinations = skillAssets.get(source) ?? new Set<string>();
+    destinations.add(posix.join(".agents/skills", sourceSkillKey(skill), suffix)); skillAssets.set(source, destinations);
+  }
   if (setup) for (const skill of result.skills) for (const entry of result.entries.filter(entry => entry.type === "file" && entry.path.startsWith(`${skill.path}/`) && /\.md$/i.test(entry.path))) {
     const body = Buffer.from(result.blobs[entry.sha256!]!, "base64").toString("utf8").replace(/^(`{3,}|~{3,})[^\n]*\n[\s\S]*?^\1[^\n]*(?:\n|$)/gm, "");
     const links = [...body.matchAll(/!?\[[^\]\n]*\]\(\s*(?:<([^>\n]+)>|([^\s)]+))(?:\s+["'][^\n]*?["'])?\s*\)/g)].map(match => match[1] ?? match[2]!);
@@ -956,21 +1013,16 @@ export async function exportSourceSnapshot(options: SourceSnapshotOptions): Prom
       if (/^(?:[a-z][a-z0-9+.-]*:|#|\/\/)/i.test(link) && !/^file:/i.test(link)) continue;
       let path: string;
       try { path = decodeURIComponent(link.split(/[?#]/, 1)[0]!); } catch { path = ""; }
-      const selected = posix.normalize(posix.join(posix.dirname(entry.path), path));
-      if (!path || path.startsWith("/") || path.includes("\\") || /^file:/i.test(path) || !within(skill.path, selected)
-        || !result.entries.some(candidate => candidate.path === selected)) block("skill_dependency", "A skill links to a local asset outside its captured folder or to a missing asset. Bundle that asset inside the skill or connect its repository separately.", entry.path);
+      const suffix = posix.relative(skill.path, posix.dirname(entry.path));
+      const source = posix.resolve(skill.source, suffix, path), destination = posix.normalize(posix.join(".agents/skills", sourceSkillKey(skill), suffix, path));
+      if (!path || path.startsWith("/") || path.includes("\\") || /^file:/i.test(path)
+        || !skillAssets.get(source)?.has(destination)) block("skill_dependency", "A skill links to a missing asset or a relative path that changes after deployment. Include the referenced skill with compatible paths, bundle the asset inside this skill, or connect its repository separately.", entry.path);
     }
   }
-  const usedSkillKeys = new Set(result.skills.map(skill => skill.name));
-  for (const skill of result.skills) if (result.skills.filter(other => other.name === skill.name).length > 1) {
-    if (skill.source === join(root, ".agents", "skills", skill.name)) continue;
-    let key = `${skill.name.slice(0, 96)}--${hash(skill.source).slice(0, 16)}`;
-    while (usedSkillKeys.has(key)) key += "-source";
-    usedSkillKeys.add(key); skill.key = key;
-  }
-  for (const name of target.skills) if (!skillNames.has(name)) block("skill_missing", "A discovered authored skill is missing from the complete source closure.", `skills/${name}`);
+  for (const name of target.skills) if (!skillNames.has(name) && !excludedSkillNames.has(name)) block("skill_missing", "A discovered authored skill is missing from the complete source closure.", `skills/${name}`);
   for (const name of target.mcp_servers) if (!handledTools.has(name)) block("tool_missing", "A discovered tool was not captured by the supported configuration resolver.", `tools/${name}`);
   for (const name of excludedTools) if (!handledTools.has(name)) block("excluded_tool_missing", "The excluded tool is not present in the selected source configuration.", `tools/${name}`);
+  for (const name of excludedSkills) if (!matchedSkillExclusions.has(name)) block("excluded_skill_missing", "The excluded skill is not present under that canonical source identity. Review the current skill selections before continuing.", `skills/${name}`);
   // Discovery already reports managed/plugin/rules sources it cannot resolve. Never turn that uncertainty into ready.
   if (!target.capabilities.learning) block("policy_unresolved", "Discovery could not establish complete source policy; resolve its policy prerequisites before moving.");
   result.instructions.text = instructionTexts.join("\n\n");

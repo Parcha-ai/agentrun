@@ -11,6 +11,36 @@ import { commitSourceSnapshot, readSourceSnapshot, seedSourceSnapshot, validateS
 
 const sha = bytes => createHash("sha256").update(bytes).digest("hex");
 const signed = snapshot => ({ ...snapshot, digest: sourceSnapshotDigest(snapshot) });
+test('skill exclusion receipts pin canonical source identity and cannot also retain the excluded skill', () => {
+  const setup = () => {
+    const snapshot = fixture(); snapshot.scope = 'setup';
+    snapshot.entries = snapshot.entries.filter(entry => entry.role !== 'project');
+    const used = new Set(snapshot.entries.filter(entry => entry.type === 'file').map(entry => entry.sha256));
+    snapshot.blobs = Object.fromEntries(Object.entries(snapshot.blobs).filter(([id]) => used.has(id)));
+    snapshot.skills[0].source = '/fixture/retained';
+    return snapshot;
+  };
+  const receipt = { kind: 'skill', name: sha('/fixture/excluded'), source: '/fixture/excluded' };
+  const valid = setup(); valid.exclusions = [receipt]; validateSourceSnapshot(signed(valid));
+  for (const scope of [undefined, 'project']) {
+    const invalid = setup(); invalid.scope = scope; if (scope === undefined) delete invalid.scope;
+    invalid.exclusions = [receipt];
+    assert.throws(() => validateSourceSnapshot(signed(invalid)), error => error.code === 'invalid');
+  }
+  for (const source of ['/fixture/retained/../excluded', 'relative', '/fixture/retained/', '/fixture/retained\u0000']) {
+    const invalid = setup(); invalid.exclusions = [receipt]; invalid.skills[0].source = source;
+    assert.throws(() => validateSourceSnapshot(signed(invalid)), error => error.code === 'invalid');
+  }
+  for (const change of [{ name: '' }, { name: 'excluded' }, { name: 'b'.repeat(64) },
+    { source: '/fixture/../excluded', name: sha('/fixture/../excluded') }, { source: 'relative', name: sha('relative') },
+    { source: '/fixture/excluded/', name: sha('/fixture/excluded/') }, { source: '/', name: sha('/') },
+    { source: '/fixture/retained', name: sha('/fixture/retained') },
+    { source: '/fixture/retained/child', name: sha('/fixture/retained/child') }, { source: '/fixture', name: sha('/fixture') },
+    { display: 'extra field' }]) {
+    const invalid = setup(); invalid.exclusions = [{ ...receipt, ...change }];
+    assert.throws(() => validateSourceSnapshot(signed(invalid)), error => error.code === 'invalid');
+  }
+});
 test('MCP selection: malformed selection and resource grants are refused before storage', () => {
   const source = { name: 'docs', transport: 'http', url: 'https://tools.example.invalid/mcp', credentials: [],
     selection: { dialect: 'exact', allow: [], deny: [] }, resources: ['read'] };

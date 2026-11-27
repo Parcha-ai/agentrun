@@ -21,6 +21,9 @@ const identity = (target) => Object.fromEntries(["runtime", "machine_id", "proje
 const canonical = (value) => JSON.stringify(value, (_key, item) => item && typeof item === "object" && !Array.isArray(item)
   ? Object.fromEntries(Object.keys(item).sort().map(key => [key, item[key]])) : item);
 const hash = (value) => createHash("sha256").update(canonical(value)).digest("hex");
+// Source skill IDs hash the canonical directory supplied by the custody-checked exporter, not a display name.
+const skillId = source => createHash("sha256").update(source).digest("hex");
+const exclusionSelection = snapshot => canonical((snapshot.exclusions ?? []).map(({ kind, name }) => [kind, name]).sort());
 const say = (io, text) => io.stderr.write(`${text}\n`);
 const print = (io, value) => io.stdout.write(`${JSON.stringify(value)}\n`);
 const enc = encodeURIComponent;
@@ -97,11 +100,12 @@ function selected(ctx) {
   for (const option of ["force", "params", "pause-source", "agent", "connected"]) if (values[option] !== undefined) throw cli.fail(2, `--${option} does not apply with --from.`);
   const selector = values["source-agent"] ? { kind: "agent", name: values["source-agent"] } : values.profile ? { kind: "profile", name: values.profile } : { kind: "project" };
   if (selector.name && !/^[\w.@+-]{1,160}$/.test(selector.name)) throw cli.fail(2, "Select an agent/profile using its discovered name.");
-  const excludeTools = [...new Set(values["exclude-tool"] ?? [])], excludeNative = [...new Set(values["exclude-native"] ?? [])];
+  const excludeTools = [...new Set(values["exclude-tool"] ?? [])], excludeNative = [...new Set(values["exclude-native"] ?? [])], excludeSkills = [...new Set(values["exclude-skill"] ?? [])];
+  if (excludeSkills.some(id => typeof id !== "string" || !DIGEST.test(id))) throw cli.fail(2, "--exclude-skill requires a full lowercase skill ID from the dry-run's skill_selections; names and shortened IDs are ambiguous.");
   if (excludeTools.some(name => typeof name !== "string" || !name || name.length > 160 || /[\x00-\x1f\x7f]/.test(name))
     || excludeNative.some(name => !NATIVE_EXCLUSIONS.includes(name)) || excludeNative.length && values.from !== "codex")
     throw cli.fail(2, "Name each excluded tool explicitly; --exclude-native selects a supported Codex integration category.");
-  return { project: resolve(args[0] ?? "."), runtime: values.from, selector, ...(excludeTools.length ? { excludeTools } : {}), ...(excludeNative.length ? { excludeNative } : {}) };
+  return { project: resolve(args[0] ?? "."), runtime: values.from, selector, ...(excludeTools.length ? { excludeTools } : {}), ...(excludeNative.length ? { excludeNative } : {}), ...(excludeSkills.length ? { excludeSkills } : {}) };
 }
 function targetOf(ctx) {
   const { values, env, cli } = ctx;
@@ -253,6 +257,7 @@ function setupLink(value) {
   } catch { return undefined; }
 }
 function blocked(ctx, target, status, agentId, scrub, summary = {}) {
+  const exclusions = JSON.parse(scrub.cut(JSON.stringify(status.exclusions ?? summary.exclusions ?? [])));
   const blockers = (status.blockers ?? []).map(item => ({ code: item.code, message: scrub.cut(item.message),
     ...(typeof item.path === "string" ? { path: scrub.cut(item.path) } : {}) }));
   for (const blocker of blockers) say(ctx.io, `${blocker.code}${blocker.path ? ` (${JSON.stringify(blocker.path)})` : ""}: ${blocker.message}`);
@@ -265,8 +270,9 @@ function blocked(ctx, target, status, agentId, scrub, summary = {}) {
   if (setup) say(ctx.io, `Continue this agent's setup: ${scrub.cut(setup)}`);
   if (agentId) say(ctx.io, "Complete the connections in setup, then retry this command or resume the connected agent below. Your upload and agent selection are retained.");
   const resume = agentId ? { command: "deploy", args: ["--connected", agentId, "--to", target.base,
-    ...(target.workspace ? ["--workspace", target.workspace] : [])] } : undefined;
+    ...(target.workspace ? ["--workspace", target.workspace] : [])], ...(exclusions.length ? { exclusions } : {}) } : undefined;
   print(ctx.io, { ...summary, ...(status.scope ? { scope: status.scope } : {}), status: "needs_attention", target: target.base, ...(agentId ? { agent_id: agentId } : {}), state: status.state, blockers,
+    exclusions,
     ...(connections ? { tool_connections: connections } : {}), ...(setup ? { setup_url: scrub.cut(setup) } : {}), ...(resume ? { resume } : {}) });
   return 3;
 }
@@ -278,9 +284,23 @@ export async function deployCapturedSetup(ctx, captured, target, { fetch: fetche
   if (!snapshot || !DIGEST.test(snapshot.digest) || canonical(snapshot.source) !== canonical(source)) throw ctx.cli.fail(2, "The exporter did not return a snapshot of the selected source.");
   if (!setupSnapshot(snapshot))
     throw ctx.cli.fail(2, "This deployment requires an agent-only setup snapshot. Application files and Git history must stay in the repository connection; nothing was uploaded.");
-  const summary = { scope: "setup", application_repository: "not_uploaded", git_history: "not_uploaded", target: target.base, workspace_id: target.workspace ?? null, runtime: source.runtime, selector: source.selector, snapshot: snapshot.digest, ...counts(snapshot),
-    exclusions: snapshot.exclusions ?? [] };
-  for (const item of summary.exclusions) say(ctx.io, `Excluded ${item.kind}: ${JSON.stringify(item.name)}. This capability will not be available in the deployed setup.`);
+  const exclusions = snapshot.exclusions ?? [];
+  const requestedExclusions = [...exclusions];
+  // An unknown ID has no source receipt, but a recapture must not silently drop the person's unresolved choice.
+  for (const kind of ["tool", "native", "skill"]) for (const name of ctx.values[`exclude-${kind}`] ?? [])
+    if (!requestedExclusions.some(item => item.kind === kind && item.name === name)) {
+      if (snapshot.complete) throw ctx.cli.fail(2, "The exporter did not confirm every requested exclusion. Update the matching CLI and exporter, then review a new dry-run; nothing was uploaded.");
+      requestedExclusions.push({ kind, name });
+    }
+  const summary = JSON.parse(wire.scrub.cut(JSON.stringify({ scope: "setup", application_repository: "not_uploaded", git_history: "not_uploaded", target: target.base, workspace_id: target.workspace ?? null, runtime: source.runtime, selector: source.selector, snapshot: snapshot.digest, ...counts(snapshot),
+    exclusions, skill_selections: snapshot.skills.map(skill => ({ id: skillId(skill.source), name: skill.name, source: skill.source })),
+    source_resume: { command: "deploy", args: [source.project, "--from", source.runtime,
+      ...(source.selector.kind === "agent" ? ["--source-agent", source.selector.name] : source.selector.kind === "profile" ? ["--profile", source.selector.name] : []),
+      "--to", target.base, ...(target.workspace ? ["--workspace", target.workspace] : []),
+      ...requestedExclusions.flatMap(item => [`--exclude-${item.kind}`, item.name]),
+      ...(ctx.values.name ? ["--name", ctx.values.name] : []),
+      ...(ctx.values["tool-connection"] ?? []).flatMap(value => ["--tool-connection", value])] } })));
+  for (const item of summary.exclusions) say(ctx.io, `Excluded ${item.kind}: ${JSON.stringify(item.name)}${item.kind === "skill" ? ` (${JSON.stringify(item.source)})` : ""}. This capability will not be available in the deployed setup.`);
   if (!snapshot.complete || snapshot.blockers.length) return blocked(ctx, target, snapshot, undefined, wire.scrub, summary);
   say(ctx.io, `Selected ${source.runtime}${source.selector.name ? ` ${source.selector.name}` : " project"}: ${summary.files} files, ${summary.skills} skills, ${summary.tools} tool connections. Destination: ${target.base}.`);
   say(ctx.io, "The upload contains agent instructions, skill assets and supported settings. Application files and Git history stay in the repository connection. Source credentials stay local; model and tool access must be configured at the destination.");
@@ -291,6 +311,7 @@ export async function deployCapturedSetup(ctx, captured, target, { fetch: fetche
     let pending = held.pending();
     if (pending && (!setupSnapshot(pending.snapshot) || canonical(pending.snapshot?.source) !== canonical(source) || !Number.isSafeInteger(pending.sequence)
       || pending.sequence < 0 || !DIGEST.test(pending.snapshot?.digest))) throw ctx.cli.fail(2, "The pending upload is not a valid agent-only snapshot of this source. Its bytes and connection identity were preserved; review an explicit migration before retrying.");
+    if (pending && exclusionSelection(pending.snapshot) !== exclusionSelection(snapshot)) throw ctx.cli.fail(2, "The pending upload has different exclusions. Its bytes and connection identity were preserved, and nothing was sent. Resolve that upload using its original exclusions before reviewing a changed selection.");
     for (const key of ["enrollment_token", "credential"]) if (state[key]) wire.scrub.add(state[key]);
     const expiry = (value, kind) => {
       if (typeof value !== "string" || value.length > 40 || !/^\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d(?:\.\d{1,6})?(?:Z|[+-]\d\d:\d\d)$/.test(value) || !Number.isFinite(Date.parse(value)))
@@ -331,7 +352,7 @@ export async function deployCapturedSetup(ctx, captured, target, { fetch: fetche
     const grantOK = (one) => one.agent_id === state.agent_id && canonical(one.source) === canonical(source) && typeof one.enabled === "boolean"
       && typeof one.generation === "string" && one.generation.length > 0 && Number.isSafeInteger(one.sequence) && one.sequence >= -1;
     if (!grantOK(grant)) throw ctx.cli.fail(1, "The destination did not confirm this exact source's setup grant.");
-    if (!grant.enabled) return blocked(ctx, target, { state: "paused", blockers: [{ code: "sync_paused", message: "Source sync is paused in the console. Resume it there before deploying." }] }, state.agent_id, wire.scrub);
+    if (!grant.enabled) return blocked(ctx, target, { state: "paused", blockers: [{ code: "sync_paused", message: "Source sync is paused in the console. Resume it there before deploying." }] }, undefined, wire.scrub, { ...summary, agent_id: state.agent_id });
     // Pausing and resuming source sync creates a new grant generation. The confirmed grant above still owns this agent
     // and exact source, so replace the stale request atomically with the snapshot this command just captured and the
     // person confirmed. No request from the old grant is replayed.
@@ -403,6 +424,7 @@ async function finish(ctx, agentId, target, wire, { connectOnly = false, digest,
   if (!connectOnly && (status.moved !== true || status.current_snapshot !== selectedDigest || status.state !== "moved" || status.blockers?.length)) throw ctx.cli.fail(1, "The destination has not confirmed managed execution of this snapshot. Read this agent's source status before retrying.");
   const agent = await wire.call("GET", `/agents/${enc(agentId)}`);
   const result = { ...summary, scope: "setup", status: connectOnly ? "connected" : "deployed", target: target.base, agent_id: agentId,
+    exclusions: JSON.parse(wire.scrub.cut(JSON.stringify(status.exclusions ?? summary.exclusions ?? []))),
     snapshot: selectedDigest, ...(typeof agent.revision === "string" ? { revision_id: agent.revision } : {}),
     ...(typeof agent.console_url === "string" ? { console_url: wire.scrub.cut(agent.console_url) } : {}) };
   say(ctx.io, connectOnly ? "The setup is connected and copied into AgentRun Console. Deploy it to switch execution to AgentRun."
@@ -421,7 +443,8 @@ export async function deployConnected(ctx, agentId, target, { fetch: fetcher } =
     status = await bindConnections(ctx, agentId, target, wire, status);
   }
   if (!["ready", "moved"].includes(status.state) || status.blockers?.length) return blocked(ctx, target, status, agentId, wire.scrub);
-  if (ctx.values["dry-run"]) { print(ctx.io, { status: "preview", scope: status.scope, target: target.base, workspace_id: target.workspace ?? null, agent_id: agentId, state: status.state, snapshot: status.snapshot }); return 0; }
+  if (ctx.values["dry-run"]) { print(ctx.io, { status: "preview", scope: status.scope, target: target.base, workspace_id: target.workspace ?? null, agent_id: agentId, state: status.state, snapshot: status.snapshot,
+    exclusions: JSON.parse(wire.scrub.cut(JSON.stringify(status.exclusions ?? []))) }); return 0; }
   if (!connectionChoices(ctx).size && !await confirmation(ctx, `Deploy connected agent ${agentId} into AgentRun Console?`)) return 2;
   if (status.moved === true && status.current_snapshot !== status.snapshot) {
     const connection = status.connection;
@@ -441,7 +464,7 @@ export async function localSetup(ctx, { connectOnly = false, fetch: fetcher, cap
   connectionChoices(ctx);
   let target = targetOf(ctx);
   if (ctx.values.connected !== undefined) {
-    if (connectOnly || ctx.args.length || ["from", "source-agent", "profile", "force", "params", "pause-source", "agent", "name", "exclude-tool", "exclude-native"].some(key => ctx.values[key] !== undefined)) throw ctx.cli.fail(2, "--connected selects an existing console agent; do not combine it with a local source or package options.");
+    if (connectOnly || ctx.args.length || ["from", "source-agent", "profile", "force", "params", "pause-source", "agent", "name", "exclude-tool", "exclude-native", "exclude-skill"].some(key => ctx.values[key] !== undefined)) throw ctx.cli.fail(2, "--connected selects an existing console agent; do not combine it with a local source or package options.");
     target = await supported(ctx, target, undefined, fetcher);
     return deployConnected(ctx, ctx.values.connected, target, { fetch: fetcher });
   }
@@ -460,7 +483,7 @@ export async function localSetup(ctx, { connectOnly = false, fetch: fetcher, cap
 }
 
 export const SOURCE_OPTIONS = { workspace: { type: "string" }, from: { type: "string" }, "source-agent": { type: "string" }, profile: { type: "string" }, name: { type: "string" }, "dry-run": { type: "boolean" },
-  "exclude-tool": { type: "string", multiple: true }, "exclude-native": { type: "string", multiple: true }, "tool-connection": { type: "string", multiple: true } };
+  "exclude-tool": { type: "string", multiple: true }, "exclude-native": { type: "string", multiple: true }, "exclude-skill": { type: "string", multiple: true }, "tool-connection": { type: "string", multiple: true } };
 export const SOURCE_HELP = [
   ["--workspace ID", "require the authenticated destination to be this workspace; sign in there first"],
   ["--from HARNESS", "deploy agent settings and skills from claude-code, codex or pi; SOURCE selects its configuration folder, without uploading application code or Git history"],
@@ -468,6 +491,7 @@ export const SOURCE_HELP = [
   ["--name NAME", "the console agent's name when first connected"], ["--dry-run", "inspect a local setup or connected agent without uploading or deploying"],
   ["--exclude-tool NAME", "explicitly omit this MCP requirement and report it in the import review; repeatable"],
   ["--exclude-native NAME", `explicitly omit a Codex integration (${NATIVE_EXCLUSIONS.join(", ")}); repeatable`],
+  ["--exclude-skill ID", "explicitly omit one skill and its assets using its full ID from dry-run skill_selections; repeatable"],
   ["--tool-connection NAME=ID", "bind a source MCP to the reviewed destination connection; repeatable"],
 ];
 export const CONNECT = { command: ["connect"], pathParams: ["project"], argsOptional: true,

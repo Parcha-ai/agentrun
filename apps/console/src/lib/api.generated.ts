@@ -1787,6 +1787,14 @@ export interface operations {
       }[];
       snapshot?: string;
       scope?: "setup" | "project";
+      exclusions?: ({
+        kind: "native" | "tool";
+        name: string;
+      } | {
+        kind: "skill";
+        name: string;
+        source: string;
+      })[];
       current_snapshot?: string;
       current_project?: string;
       connection?: {
@@ -3957,6 +3965,14 @@ export interface operations {
       }[];
       snapshot?: string;
       scope?: "setup" | "project";
+      exclusions?: ({
+        kind: "native" | "tool";
+        name: string;
+      } | {
+        kind: "skill";
+        name: string;
+        source: string;
+      })[];
       current_snapshot?: string;
       current_project?: string;
       connection?: {
@@ -6234,6 +6250,14 @@ export interface operations {
         }[];
         snapshot?: string;
         scope?: "setup" | "project";
+        exclusions?: ({
+          kind: "native" | "tool";
+          name: string;
+        } | {
+          kind: "skill";
+          name: string;
+          source: string;
+        })[];
         current_snapshot?: string;
         current_project?: string;
         connection?: {
@@ -6917,6 +6941,14 @@ export interface operations {
         }[];
         snapshot?: string;
         scope?: "setup" | "project";
+        exclusions?: ({
+          kind: "native" | "tool";
+          name: string;
+        } | {
+          kind: "skill";
+          name: string;
+          source: string;
+        })[];
         current_snapshot?: string;
         current_project?: string;
         connection?: {
@@ -7066,6 +7098,14 @@ export interface operations {
       }[];
       snapshot?: string;
       scope?: "setup" | "project";
+      exclusions?: ({
+        kind: "native" | "tool";
+        name: string;
+      } | {
+        kind: "skill";
+        name: string;
+        source: string;
+      })[];
       current_snapshot?: string;
       current_project?: string;
       connection?: {
@@ -7593,6 +7633,14 @@ export interface operations {
       }[];
       snapshot?: string;
       scope?: "setup" | "project";
+      exclusions?: ({
+        kind: "native" | "tool";
+        name: string;
+      } | {
+        kind: "skill";
+        name: string;
+        source: string;
+      })[];
       current_snapshot?: string;
       current_project?: string;
       connection?: {

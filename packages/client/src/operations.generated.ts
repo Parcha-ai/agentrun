@@ -1580,6 +1580,14 @@ export type BindSourceToolResponse = {
   }>;
   snapshot?: string;
   scope?: "setup" | "project";
+  exclusions?: Array<{
+    kind: "native" | "tool";
+    name: string;
+  } | {
+    kind: "skill";
+    name: string;
+    source: string;
+  }>;
   current_snapshot?: string;
   current_project?: string;
   connection?: {
@@ -1873,6 +1881,14 @@ export type GetSourceSyncResponse = {
   }>;
   snapshot?: string;
   scope?: "setup" | "project";
+  exclusions?: Array<{
+    kind: "native" | "tool";
+    name: string;
+  } | {
+    kind: "skill";
+    name: string;
+    source: string;
+  }>;
   current_snapshot?: string;
   current_project?: string;
   connection?: {
@@ -2256,6 +2272,14 @@ export type MoveSourceAgentResponse = {
     }>;
     snapshot?: string;
     scope?: "setup" | "project";
+    exclusions?: Array<{
+      kind: "native" | "tool";
+      name: string;
+    } | {
+      kind: "skill";
+      name: string;
+      source: string;
+    }>;
     current_snapshot?: string;
     current_project?: string;
     connection?: {
@@ -2344,6 +2368,14 @@ export type ResolveSourceSyncResponse = {
     }>;
     snapshot?: string;
     scope?: "setup" | "project";
+    exclusions?: Array<{
+      kind: "native" | "tool";
+      name: string;
+    } | {
+      kind: "skill";
+      name: string;
+      source: string;
+    }>;
     current_snapshot?: string;
     current_project?: string;
     connection?: {
@@ -2413,6 +2445,14 @@ export type ReviewSourceProjectResponse = {
   }>;
   snapshot?: string;
   scope?: "setup" | "project";
+  exclusions?: Array<{
+    kind: "native" | "tool";
+    name: string;
+  } | {
+    kind: "skill";
+    name: string;
+    source: string;
+  }>;
   current_snapshot?: string;
   current_project?: string;
   connection?: {
@@ -2484,6 +2524,14 @@ export type SetSourceSyncResponse = {
   }>;
   snapshot?: string;
   scope?: "setup" | "project";
+  exclusions?: Array<{
+    kind: "native" | "tool";
+    name: string;
+  } | {
+    kind: "skill";
+    name: string;
+    source: string;
+  }>;
   current_snapshot?: string;
   current_project?: string;
   connection?: {

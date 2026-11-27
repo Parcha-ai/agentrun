@@ -1,7 +1,8 @@
 // Immutable source bundles and first-task seeding over Workspace. Authority/current pointers belong to the caller's
 // store transaction. This layer neither chooses a current snapshot nor proves project continuity between runs.
 import { createHash } from "node:crypto";
-import { isSourceRuntime, sourceRuntimeProtocol, sourceSkillKey } from "../native/source-snapshot-types.js";
+import { posix } from "node:path";
+import { isSourceRuntime, sourceRuntimeProtocol, sourceSkillId, sourceSkillKey } from "../native/source-snapshot-types.js";
 import { removeOwnedCaptureHooks } from "../native/source-capture-hooks.js";
 import { sourceMcpSelection } from "../native/source-mcp-selection.js";
 import { sourceAccountMetadataValid } from "../native/source-account.js";
@@ -31,6 +32,10 @@ function limits(given: Partial<SnapshotLimits> = {}): SnapshotLimits {
   return result;
 }
 function digest(value: unknown): asserts value is string { if (typeof value !== "string" || !digestPattern.test(value)) fail("A snapshot digest must be a SHA-256 hex value."); }
+function canonicalSourcePath(value: unknown): value is string {
+  return typeof value === "string" && Buffer.byteLength(value) <= 4096 && posix.isAbsolute(value) && posix.normalize(value) === value
+    && (value === "/" || !value.endsWith("/")) && !/[\\\x00-\x1f\x7f]/.test(value);
+}
 function path(value: unknown): asserts value is string {
   if (typeof value !== "string" || Buffer.byteLength(value) > 4096 || /[\x00-\x1f\x7f]/.test(value)) fail("A snapshot path is invalid.");
   try { if (relativeSegments(value).length === 0) fail("A snapshot entry must name a path below its root."); }
@@ -63,13 +68,20 @@ function validateManifest(value: unknown, cap: SnapshotLimits): Manifest {
   if (value.scope !== undefined && value.scope !== "setup" && value.scope !== "project") fail("The source snapshot scope is invalid.");
   digest(value.digest);
   if (value.complete !== (value.blockers.length === 0)) fail("Snapshot completeness must agree with its blockers.");
+  const excludedSkills = new Set<string>(), excludedSkillSources: string[] = [];
   if (value.exclusions !== undefined) {
     if (!Array.isArray(value.exclusions) || value.exclusions.length > 256) fail("Snapshot exclusions are invalid.");
     const selections = new Set<string>();
     for (const item of value.exclusions) {
-      if (!record(item) || Object.keys(item).some(key => !["kind", "name"].includes(key)) || !["native", "tool"].includes(item.kind)
+      if (!record(item) || !["native", "tool", "skill"].includes(item.kind)
         || typeof item.name !== "string" || !item.name || item.name.length > 160 || /[\x00-\x1f\x7f]/.test(item.name)
         || item.kind === "native" && !(SOURCE_NATIVE_EXCLUSIONS as readonly string[]).includes(item.name)) fail("Snapshot exclusion is invalid.");
+      if (item.kind === "skill") {
+        if (value.scope !== "setup" || Object.keys(item).some(key => !["kind", "name", "source"].includes(key))
+          || !canonicalSourcePath(item.source)
+          || sourceSkillId(item.source) !== item.name) fail("A skill exclusion must identify its canonical source directory.");
+        excludedSkills.add(item.name); excludedSkillSources.push(item.source);
+      } else if (Object.keys(item).some(key => !["kind", "name"].includes(key))) fail("Snapshot exclusion is invalid.");
       const key = `${item.kind}:${item.name}`;
       if (selections.has(key)) fail("Snapshot exclusions must be unique.");
       selections.add(key);
@@ -125,6 +137,9 @@ function validateManifest(value: unknown, cap: SnapshotLimits): Manifest {
   const skillNames = new Set<string>(), skillPaths: string[] = [];
   for (const skill of value.skills) {
     if (!record(skill) || typeof skill.source !== "string") fail("Snapshot skill identity is invalid.");
+    if (excludedSkills.size && !canonicalSourcePath(skill.source)) fail("A skill selection must identify its canonical source directory.");
+    if (excludedSkills.has(sourceSkillId(skill.source)) || excludedSkillSources.some(source => skill.source.startsWith(source.endsWith("/") ? source : `${source}/`)
+      || source.startsWith(skill.source.endsWith("/") ? skill.source : `${skill.source}/`))) fail("An excluded skill cannot overlap the selected skill closure.");
     path(skill.name); path(skill.path); if (skill.key !== undefined) path(skill.key);
     const key = sourceSkillKey(skill as SourceSnapshot["skills"][number]);
     if (skill.name.includes("/") || key.includes("/") || !skill.path.startsWith("skills/") || value.complete && (skillNames.has(key) || entries.get(`${skill.path}/SKILL.md`)?.type !== "file")) fail("A complete selected skill must have one unique destination key and captured SKILL.md.");

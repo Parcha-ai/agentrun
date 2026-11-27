@@ -49,6 +49,8 @@ __all__ = [
     "BindSourceToolResponse",
     "BindSourceToolResponseBlockersItem",
     "BindSourceToolResponseConnection",
+    "BindSourceToolResponseExclusionsItem1",
+    "BindSourceToolResponseExclusionsItem2",
     "BindSourceToolResponseProjectIssuesItem1",
     "BindSourceToolResponseProjectIssuesItem2",
     "BindSourceToolResponseToolConnectionsItem",
@@ -548,6 +550,8 @@ __all__ = [
     "GetSourceSyncResponse",
     "GetSourceSyncResponseBlockersItem",
     "GetSourceSyncResponseConnection",
+    "GetSourceSyncResponseExclusionsItem1",
+    "GetSourceSyncResponseExclusionsItem2",
     "GetSourceSyncResponseProjectIssuesItem1",
     "GetSourceSyncResponseProjectIssuesItem2",
     "GetSourceSyncResponseToolConnectionsItem",
@@ -931,6 +935,8 @@ __all__ = [
     "MoveSourceAgentResponseSource",
     "MoveSourceAgentResponseSourceBlockersItem",
     "MoveSourceAgentResponseSourceConnection",
+    "MoveSourceAgentResponseSourceExclusionsItem1",
+    "MoveSourceAgentResponseSourceExclusionsItem2",
     "MoveSourceAgentResponseSourceProjectIssuesItem1",
     "MoveSourceAgentResponseSourceProjectIssuesItem2",
     "MoveSourceAgentResponseSourceToolConnectionsItem",
@@ -1037,6 +1043,8 @@ __all__ = [
     "ResolveSourceSyncResponseSource",
     "ResolveSourceSyncResponseSourceBlockersItem",
     "ResolveSourceSyncResponseSourceConnection",
+    "ResolveSourceSyncResponseSourceExclusionsItem1",
+    "ResolveSourceSyncResponseSourceExclusionsItem2",
     "ResolveSourceSyncResponseSourceProjectIssuesItem1",
     "ResolveSourceSyncResponseSourceProjectIssuesItem2",
     "ResolveSourceSyncResponseSourceToolConnectionsItem",
@@ -1061,6 +1069,8 @@ __all__ = [
     "ReviewSourceProjectResponse",
     "ReviewSourceProjectResponseBlockersItem",
     "ReviewSourceProjectResponseConnection",
+    "ReviewSourceProjectResponseExclusionsItem1",
+    "ReviewSourceProjectResponseExclusionsItem2",
     "ReviewSourceProjectResponseProjectIssuesItem1",
     "ReviewSourceProjectResponseProjectIssuesItem2",
     "ReviewSourceProjectResponseToolConnectionsItem",
@@ -1240,6 +1250,8 @@ __all__ = [
     "SetSourceSyncResponse",
     "SetSourceSyncResponseBlockersItem",
     "SetSourceSyncResponseConnection",
+    "SetSourceSyncResponseExclusionsItem1",
+    "SetSourceSyncResponseExclusionsItem2",
     "SetSourceSyncResponseProjectIssuesItem1",
     "SetSourceSyncResponseProjectIssuesItem2",
     "SetSourceSyncResponseToolConnectionsItem",
@@ -1460,6 +1472,7 @@ class BindSourceToolResponse(_BindSourceToolResponseRequired, total=False):
     project_issues: list[BindSourceToolResponseProjectIssuesItem1 | BindSourceToolResponseProjectIssuesItem2]
     snapshot: str
     scope: Literal["setup", "project"]
+    exclusions: list[BindSourceToolResponseExclusionsItem1 | BindSourceToolResponseExclusionsItem2]
     current_snapshot: str
     current_project: str
     connection: BindSourceToolResponseConnection
@@ -1498,6 +1511,17 @@ class _BindSourceToolResponseBlockersItemRequired(TypedDict):
 
 class BindSourceToolResponseBlockersItem(_BindSourceToolResponseBlockersItemRequired, total=False):
     path: str
+
+
+class BindSourceToolResponseExclusionsItem1(TypedDict):
+    kind: Literal["native", "tool"]
+    name: str
+
+
+class BindSourceToolResponseExclusionsItem2(TypedDict):
+    kind: Literal["skill"]
+    name: str
+    source: str
 
 
 class BindSourceToolResponseConnection(TypedDict):
@@ -2788,6 +2812,7 @@ class GetSourceSyncResponse(_GetSourceSyncResponseRequired, total=False):
     project_issues: list[GetSourceSyncResponseProjectIssuesItem1 | GetSourceSyncResponseProjectIssuesItem2]
     snapshot: str
     scope: Literal["setup", "project"]
+    exclusions: list[GetSourceSyncResponseExclusionsItem1 | GetSourceSyncResponseExclusionsItem2]
     current_snapshot: str
     current_project: str
     connection: GetSourceSyncResponseConnection
@@ -2826,6 +2851,17 @@ class _GetSourceSyncResponseBlockersItemRequired(TypedDict):
 
 class GetSourceSyncResponseBlockersItem(_GetSourceSyncResponseBlockersItemRequired, total=False):
     path: str
+
+
+class GetSourceSyncResponseExclusionsItem1(TypedDict):
+    kind: Literal["native", "tool"]
+    name: str
+
+
+class GetSourceSyncResponseExclusionsItem2(TypedDict):
+    kind: Literal["skill"]
+    name: str
+    source: str
 
 
 class GetSourceSyncResponseConnection(TypedDict):
@@ -3330,6 +3366,7 @@ class MoveSourceAgentResponseSource(_MoveSourceAgentResponseSourceRequired, tota
     project_issues: list[MoveSourceAgentResponseSourceProjectIssuesItem1 | MoveSourceAgentResponseSourceProjectIssuesItem2]
     snapshot: str
     scope: Literal["setup", "project"]
+    exclusions: list[MoveSourceAgentResponseSourceExclusionsItem1 | MoveSourceAgentResponseSourceExclusionsItem2]
     current_snapshot: str
     current_project: str
     connection: MoveSourceAgentResponseSourceConnection
@@ -3368,6 +3405,17 @@ class _MoveSourceAgentResponseSourceBlockersItemRequired(TypedDict):
 
 class MoveSourceAgentResponseSourceBlockersItem(_MoveSourceAgentResponseSourceBlockersItemRequired, total=False):
     path: str
+
+
+class MoveSourceAgentResponseSourceExclusionsItem1(TypedDict):
+    kind: Literal["native", "tool"]
+    name: str
+
+
+class MoveSourceAgentResponseSourceExclusionsItem2(TypedDict):
+    kind: Literal["skill"]
+    name: str
+    source: str
 
 
 class MoveSourceAgentResponseSourceConnection(TypedDict):
@@ -3461,6 +3509,7 @@ class ResolveSourceSyncResponseSource(_ResolveSourceSyncResponseSourceRequired, 
     project_issues: list[ResolveSourceSyncResponseSourceProjectIssuesItem1 | ResolveSourceSyncResponseSourceProjectIssuesItem2]
     snapshot: str
     scope: Literal["setup", "project"]
+    exclusions: list[ResolveSourceSyncResponseSourceExclusionsItem1 | ResolveSourceSyncResponseSourceExclusionsItem2]
     current_snapshot: str
     current_project: str
     connection: ResolveSourceSyncResponseSourceConnection
@@ -3499,6 +3548,17 @@ class _ResolveSourceSyncResponseSourceBlockersItemRequired(TypedDict):
 
 class ResolveSourceSyncResponseSourceBlockersItem(_ResolveSourceSyncResponseSourceBlockersItemRequired, total=False):
     path: str
+
+
+class ResolveSourceSyncResponseSourceExclusionsItem1(TypedDict):
+    kind: Literal["native", "tool"]
+    name: str
+
+
+class ResolveSourceSyncResponseSourceExclusionsItem2(TypedDict):
+    kind: Literal["skill"]
+    name: str
+    source: str
 
 
 class ResolveSourceSyncResponseSourceConnection(TypedDict):
@@ -3567,6 +3627,7 @@ class ReviewSourceProjectResponse(_ReviewSourceProjectResponseRequired, total=Fa
     project_issues: list[ReviewSourceProjectResponseProjectIssuesItem1 | ReviewSourceProjectResponseProjectIssuesItem2]
     snapshot: str
     scope: Literal["setup", "project"]
+    exclusions: list[ReviewSourceProjectResponseExclusionsItem1 | ReviewSourceProjectResponseExclusionsItem2]
     current_snapshot: str
     current_project: str
     connection: ReviewSourceProjectResponseConnection
@@ -3605,6 +3666,17 @@ class _ReviewSourceProjectResponseBlockersItemRequired(TypedDict):
 
 class ReviewSourceProjectResponseBlockersItem(_ReviewSourceProjectResponseBlockersItemRequired, total=False):
     path: str
+
+
+class ReviewSourceProjectResponseExclusionsItem1(TypedDict):
+    kind: Literal["native", "tool"]
+    name: str
+
+
+class ReviewSourceProjectResponseExclusionsItem2(TypedDict):
+    kind: Literal["skill"]
+    name: str
+    source: str
 
 
 class ReviewSourceProjectResponseConnection(TypedDict):
@@ -4077,6 +4149,7 @@ class SetSourceSyncResponse(_SetSourceSyncResponseRequired, total=False):
     project_issues: list[SetSourceSyncResponseProjectIssuesItem1 | SetSourceSyncResponseProjectIssuesItem2]
     snapshot: str
     scope: Literal["setup", "project"]
+    exclusions: list[SetSourceSyncResponseExclusionsItem1 | SetSourceSyncResponseExclusionsItem2]
     current_snapshot: str
     current_project: str
     connection: SetSourceSyncResponseConnection
@@ -4115,6 +4188,17 @@ class _SetSourceSyncResponseBlockersItemRequired(TypedDict):
 
 class SetSourceSyncResponseBlockersItem(_SetSourceSyncResponseBlockersItemRequired, total=False):
     path: str
+
+
+class SetSourceSyncResponseExclusionsItem1(TypedDict):
+    kind: Literal["native", "tool"]
+    name: str
+
+
+class SetSourceSyncResponseExclusionsItem2(TypedDict):
+    kind: Literal["skill"]
+    name: str
+    source: str
 
 
 class SetSourceSyncResponseConnection(TypedDict):

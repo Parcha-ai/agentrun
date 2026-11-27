@@ -22,6 +22,7 @@ export interface SourceStatus {
   readonly blockers: readonly SourceSnapshotBlocker[];
   readonly snapshot?: string;
   readonly scope?: "setup" | "project";
+  readonly exclusions?: SourceSnapshot["exclusions"];
   readonly current_snapshot?: string;
   /** Current managed skills checkpoint, independently pinned from the imported source configuration. */
   readonly current_project?: string;
@@ -81,10 +82,10 @@ export function sourceService(store: Store, workspace: SourceWorkspaceOptions,
       const pendingConnection = sourceDeploymentOf(entry.revision.body) ?? nativeOf(entry.revision.body)?.remote;
       if (!record) return { enabled: false, moved: false, state: "needs_connection", ...(pendingConnection ? { connection: pendingConnection } : {}), blockers: [{ code: "source_consent", message: "Enable sync on this agent's source connection to bring its setup to AgentRun." }] };
       const moved = binding?.id === record.id;
-      let common: { enabled: boolean; moved: boolean; snapshot?: string; scope?: "setup" | "project"; current_project?: string; current_snapshot?: string; connection?: { connector_id: string; target_id: string } } = { enabled: record.enabled, moved, ...(record.snapshot ? { snapshot: record.snapshot } : {}),
+      let common: { enabled: boolean; moved: boolean; snapshot?: string; scope?: "setup" | "project"; exclusions?: SourceSnapshot["exclusions"]; current_project?: string; current_snapshot?: string; connection?: { connector_id: string; target_id: string } } = { enabled: record.enabled, moved, ...(record.snapshot ? { snapshot: record.snapshot } : {}),
         ...(binding ? { current_snapshot: binding.snapshot } : {}), ...(record.connection ? { connection: record.connection } : {}) };
       let snapshot: SourceSnapshot | undefined;
-      try { if (record.snapshot) { snapshot = await sync.options.read(agentId, record.snapshot); common = { ...common, scope: snapshot.scope ?? "project", ...(snapshot.scope === "setup" && binding ? { current_project: binding.project } : {}) }; } }
+      try { if (record.snapshot) { snapshot = await sync.options.read(agentId, record.snapshot); common = { ...common, scope: snapshot.scope ?? "project", ...(snapshot.exclusions ? { exclusions: snapshot.exclusions } : {}), ...(snapshot.scope === "setup" && binding ? { current_project: binding.project } : {}) }; } }
       catch (error) {
         if (error instanceof SnapshotError) return { ...common, state: "needs_attention", blockers: [{ code: `snapshot_${error.code}`, message: error.message }] };
         throw error;
