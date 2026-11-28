@@ -234,3 +234,48 @@ test("an apply's preview (dry_run) refuses the workflow its apply refuses: the s
   assert.equal(kai.status, 200, JSON.stringify(kai.body));
   assert.ok(kai.body.plan, "a name no other node has is planned as before");
 });
+
+/** A fake docker first on PATH and docker listed in AGENTRUN_BOXES (fixtures/fake-docker.mjs), as in
+ *  template-apply-update.test.mjs: this server offers the Docker box, so a fresh agentic apply that names no tools puts its
+ *  agent in it. */
+async function fakeDocker(t) {
+  const dir = await scratch(t);
+  const bin = join(dir, "bin");
+  const state = join(dir, "state");
+  mkdirSync(bin);
+  mkdirSync(state);
+  writeFileSync(join(bin, "docker"), `#!/bin/sh\nexport FAKE_DOCKER_STATE='${state}'\nexec '${process.execPath}' '${new URL("./fixtures/fake-docker.mjs", import.meta.url).pathname}' "$@"\n`, { mode: 0o755 });
+  withEnv(t, { PATH: `${bin}:${process.env.PATH}`, FAKE_DOCKER_STATE: state, AGENTRUN_BOXES: "docker" }, ["AGENTRUN_DOCKER_IMAGE", "AGENTRUN_BOX_ALLOW"]);
+}
+
+test("a package that becomes a workflow package updates the agent its agentic version put in the box: the workflow revision runs on the runner, carrying neither the box nor the harness, in its preview as in its apply", { timeout: 120_000 }, async (t) => {
+  await fakeDocker(t);
+  withEnv(t, { AGENTRUN_SEAL_KEY: randomBytes(32).toString("base64") });
+  const server = await serve(t);
+  const owner = asOwner(server);
+  const upload = (files) => owner("POST", "/templates/import", { files: Object.entries(files).map(([path, content]) => ({ path, encoding: "utf8", content })) });
+  const id = encodeURIComponent("upload:triage");
+  const agentic = "---\nname: triage\nversion: 0.1.0\ndescription: Answers each note that arrives.\nharness: [claude-agent]\nbudget: { per_run_usd: 0.5 }\napprovals: never\n---\nAnswer the note.\n";
+  const first = await upload({ "agent.md": agentic });
+  assert.equal(first.status, 201, JSON.stringify(first.body));
+  const made = await owner("POST", `/templates/${id}/apply`, {});
+  assert.equal(made.status, 201, JSON.stringify(made.body));
+  const before = (await server.api("GET", `/agents/${made.body.agent_id}`)).body.definition;
+  assert.deepEqual([before.place, before.harness], [{ mode: "sandbox", box: "docker" }, "claude-agent"], "the agentic version's agent is in the box, on its harness");
+  const stored = await upload({ "agent.md": MANIFEST().replace("version: 0.1.0", "version: 0.2.0"), "triage.workflow.json": JSON.stringify(FLOW) });
+  assert.equal(stored.status, 201, JSON.stringify(stored.body));
+  const plan = await owner("POST", `/templates/${id}/apply`, { agent_id: made.body.agent_id, dry_run: true });
+  assert.equal(plan.status, 200, JSON.stringify(plan.body));
+  assert.equal(plan.body.plan.action, "revise");
+  const updated = await owner("POST", `/templates/${id}/apply`, { agent_id: made.body.agent_id });
+  assert.equal(updated.status, 200, JSON.stringify(updated.body));
+  const after = (await server.api("GET", `/agents/${made.body.agent_id}`)).body.definition;
+  assert.equal(after.workflow.name, "triage", "the agent is the workflow now");
+  // What a fresh apply of the workflow package gives its agent, which the update matches.
+  const fresh = await owner("POST", `/templates/${id}/apply`, {});
+  assert.equal(fresh.status, 201, JSON.stringify(fresh.body));
+  const anew = (await server.api("GET", `/agents/${fresh.body.agent_id}`)).body.definition;
+  assert.deepEqual([after.place, after.computer, after.harness], [anew.place, anew.computer, anew.harness], "the update's place, computer and harness are a fresh apply's");
+  assert.equal(after.place?.mode ?? "runner", "runner", "a workflow runs on the runner");
+  assert.notEqual(after.harness, "claude-agent", "the agentic revision's harness is not carried");
+});
