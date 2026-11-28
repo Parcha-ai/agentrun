@@ -18,7 +18,7 @@ import { errLine, outLine } from "./line-out.js";
 import { type ApiToken, parseTokens } from "./api-token.js";
 import type { LearningMode } from "./learning.js";
 import type { Serve, ServeOptions } from "./server.js";
-import { API_ONLY_ENV, API_ONLY_MCP_ORIGINS_ENV, apiOnlyMcpOriginsFrom, NO_COST_WORDS_ENV, RUN_KEYS_ENV, SHARE_HOST_ENV, switchFrom, WEB_JEV_OFF_ENV, WORKSPACE_MCP_PUBLIC_HTTPS_ENV } from "./env-switch.js";
+import { API_ONLY_ENV, COMPOSIO_PER_RUN_BOOTSTRAP_ENV, API_ONLY_MCP_ORIGINS_ENV, apiOnlyMcpOriginsFrom, NO_COST_WORDS_ENV, RUN_KEYS_ENV, SHARE_HOST_ENV, switchFrom, WEB_JEV_OFF_ENV, WORKSPACE_MCP_PUBLIC_HTTPS_ENV } from "./env-switch.js";
 import { WORKSPACE_TOKENS_ENV, workspaceTokenIds } from "./workspace-scope.js";
 import { harnessModulesOf, harnessRecipesOf } from "./harness-table.js";
 import { hookOrigin, LAUNCH_HOOK_SECRET_ENV, LAUNCH_HOOK_URL_ENV, type LaunchHook, launchHookFrom } from "./trigger-launch-hook.js";
@@ -142,6 +142,8 @@ per_run MCP server at (README, API only). AGENTRUN_API_ONLY_WORKSPACE_MCP_PUBLIC
 per_run MCP server at any public https origin too (README, API only). AGENTRUN_WORKSPACE_TOKENS: the ids of the AGENTRUN_TOKENS tokens whose every
 request carries the AgentRun-Workspace header, which keeps each of the backend's workspaces to its own agents, runs,
 templates and files (README, API only).
+AGENTRUN_COMPOSIO_PER_RUN_BOOTSTRAP=1 lets the API token provision per-run Composio servers using only the existing
+COMPOSIO_API_KEY environment reference on the full server. Literal keys and owner-saved rows remain protected.
 
 AGENTRUN_LAUNCH_HOOK_URL with AGENTRUN_LAUNCH_HOOK_SECRET (a whsec_ secret): each trigger firing that would start a run
 is POSTed to that URL, signed as Standard Webhooks, and the host starts the run through the API; this server starts
@@ -610,6 +612,7 @@ if (process.argv[2] === "eval-template") {
   let noCostWords: boolean;
   // --share-host, or AGENTRUN_SHARE_HOST=1: shares under /r/ alone (share-host.ts), with no runner beside the server.
   let shareHost: boolean;
+  let composioPerRunBootstrap: boolean;
   let apiOnlyMcpOrigins: string[];
   // AGENTRUN_API_ONLY_WORKSPACE_MCP_PUBLIC_HTTPS=1: a workspace's per_run MCP server at any public https origin, read with
   // AGENTRUN_API_ONLY alone.
@@ -621,6 +624,7 @@ if (process.argv[2] === "eval-template") {
     runKeys = switchFrom(RUN_KEYS_ENV);
     noCostWords = switchFrom(NO_COST_WORDS_ENV);
     shareHost = values["share-host"] === true || switchFrom(SHARE_HOST_ENV);
+    composioPerRunBootstrap = switchFrom(COMPOSIO_PER_RUN_BOOTSTRAP_ENV);
     switchFrom(WEB_JEV_OFF_ENV);
     apiOnlyMcpOrigins = apiOnly ? apiOnlyMcpOriginsFrom(process.env[API_ONLY_MCP_ORIGINS_ENV]) : [];
     workspaceMcpPublicHttps = apiOnly && switchFrom(WORKSPACE_MCP_PUBLIC_HTTPS_ENV);
@@ -704,6 +708,7 @@ if (process.argv[2] === "eval-template") {
       ...(publicUrl && publicName ? { publicUrl, publicUrlFrom: publicName } : {}),
       ...(accounts ? { accounts, openSetup: !publicUrl, countSessions: true } : {}), ...(apiOnly ? { apiOnly } : {}), ...(shareHost ? { shareHost } : {}), ...(launchHook ? { launchHook } : {}), ...(runKeys ? { runKeys } : {}), ...(noCostWords ? { noCostWords } : {}),
       ...(apiOnlyMcpOrigins.length ? { apiOnlyMcpOrigins } : {}), ...(workspaceMcpPublicHttps ? { workspaceMcpPublicHttps } : {}),
+      ...(composioPerRunBootstrap ? { composioPerRunBootstrap } : {}),
       // The proxies whose X-Forwarded-For the sign-in limit reads (comma-separated); none unless set.
       ...(trustedProxies.length ? { trustedProxies } : {}),
       // A local install only as its operator says, never inferred: an MCP server on loopback is refused without it.

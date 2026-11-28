@@ -3,6 +3,8 @@
 
 /** The API-only profile (api-only.ts). */
 export const API_ONLY_ENV = "AGENTRUN_API_ONLY";
+/** Permit environment-backed per-run Composio provisioning by the API token on the full server. */
+export const COMPOSIO_PER_RUN_BOOTSTRAP_ENV = "AGENTRUN_COMPOSIO_PER_RUN_BOOTSTRAP";
 /** The run-keys setting (run-keys.ts). */
 export const RUN_KEYS_ENV = "AGENTRUN_RUN_KEYS";
 /** The share host (share-host.ts), as --share-host. */
@@ -18,6 +20,7 @@ export const WORKSPACE_MCP_PUBLIC_HTTPS_ENV = "AGENTRUN_API_ONLY_WORKSPACE_MCP_P
 /** What each setting means on, and off where off needs saying: the words a refused value answers. */
 const MEANS = {
   [API_ONLY_ENV]: ["serve the run API only", "the whole server"],
+  [COMPOSIO_PER_RUN_BOOTSTRAP_ENV]: ["allow environment-backed per-run Composio provisioning by the API token", "Composio provisioning requires the owner's session on the full server"],
   [RUN_KEYS_ENV]: ["each run brings the tool keys this server does not hold"],
   [SHARE_HOST_ENV]: ["serve shares under /r/ alone", "the whole server"],
   [WEB_JEV_OFF_ENV]: ["the web tools run without Jev", "Jev ranks web_search's results where the server holds a TypeSafe key"],

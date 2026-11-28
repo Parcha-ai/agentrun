@@ -12,8 +12,8 @@
 // token.
 // - In a workspace (API-only), a save or removal is judged on the workspace's own row alone (workspaceWriteRefused): its
 //   token writes its own server's credential, which no other workspace and no owner reaches.
-import { composioMadeKey, recordedMade } from "./composio-made.js";
-import { COMPOSIO_TOOLKIT } from "./composio-preset.js";
+import { COMPOSIO_KEY_ENV, composioMadeKey, recordedMade } from "./composio-made.js";
+import { COMPOSIO_PER_RUN, COMPOSIO_TOOLKIT } from "./composio-preset.js";
 import type { InputIssue } from "./errors.js";
 import { secretShapes } from "./learn/secrets.js";
 import { urlOf } from "./mcp-probe.js";
@@ -143,13 +143,17 @@ function composioSendsKey(body: unknown): boolean {
 export async function composioListingOwners(_body: unknown, request: SecretRequest): Promise<boolean> {
   return request.apiOnly !== true;
 }
-/** A Composio save that names its key by api_key_env (the server keeps the variable's name, never its value) writes no
- *  secret only on an API-only server, which has no owner to save the key from the console: its token's own save, over a
- *  new name or a server the token saved, by the one rule (tokenWriteOverRefused). What it stands on at Composio is the
- *  save's own check (McpServersOverStore.tokenStandsOn and tokenAccountOn). Anywhere else the owner saves keys from the
- *  console, so the token's is the one refusal as before. */
+/** The operator's full-profile exception names only the fixed environment key and per-run account mode. Static
+ *  accounts, literal credentials, addresses, headers and unknown fields stay owner-only. The preset validates the
+ *  toolkit, actions, price and auth-config reference; tokenStandsOn protects the owner's auth configs. */
+const bootstrapFields = new Set(["api_key_env", "toolkit", "tools", "user_id", "auth_config_id", "price_usd"]);
+const perRunBootstrap = (body: unknown): boolean => isObject(body) && body.api_key_env === COMPOSIO_KEY_ENV && body.user_id === COMPOSIO_PER_RUN && Object.keys(body).every((key) => bootstrapFields.has(key));
+
+/** A Composio save naming its environment key writes no secret on an API-only server, or for the full server's
+ *  explicit per-run bootstrap exception. Both preserve the same row ownership and credential CAS; what the save
+ *  stands on at Composio still passes tokenStandsOn and tokenAccountOn. */
 export async function composioSaveDropsSecret(body: unknown, request: SecretRequest): Promise<boolean> {
-  if (!request.apiOnly || !request.params[0]) return true;
+  if (!request.params[0] || (!request.apiOnly && !(request.composioPerRunBootstrap === true && perRunBootstrap(body)))) return true;
   return tokenWriteOverRefused(body, request);
 }
 // A Composio server's webhook subscription (composio-triggers.ts): a rotate seals its new secret, a delete drops it.

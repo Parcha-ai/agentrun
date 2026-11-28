@@ -44,11 +44,11 @@ const FAKE = { authConfigs: { gmail: [{ id: MANAGED, is_composio_managed: true, 
 const ORIGINS = ["http://127.0.0.1:4001"];
 
 /** A server (API-only unless `full`) beside a fake Composio whose key is KEY (`fake`: more of its options), and the log. */
-async function setup(t, { full = false, fake = {} } = {}) {
+async function setup(t, { full = false, bootstrap = false, fake = {} } = {}) {
   const composio = await startFakeComposio({ apiKey: KEY, toolkits: { gmail: { no_auth: false, tools: [ADD] } }, ...FAKE, ...fake });
   t.after(() => composio.close());
   const log = serverLog(t);
-  const server = await serve(t, { faux: FAUX_MCP, composioControl: { baseUrl: composio.baseUrl }, composioMcpOrigin: composio.mcpOrigin, ...(full ? {} : { apiOnly: true }) });
+  const server = await serve(t, { faux: FAUX_MCP, composioControl: { baseUrl: composio.baseUrl }, composioMcpOrigin: composio.mcpOrigin, ...(full ? {} : { apiOnly: true }), composioPerRunBootstrap: bootstrap });
   const token = (method, path, body) => server.api(method, path, body, { authorization: `Bearer ${server.token}` });
   return { composio, log, server, token };
 }
@@ -88,10 +88,10 @@ const REFUSED = [
 ];
 // Each refusal says which check refused it.
 const WHICH = { composio_user_id: /Composio user this server's owner calls as here.*never calls as the owner/, connected_account_id: /not listed under this run's composio_user_id.*Composio lists no such ACTIVE account/ };
-for (const [shape, binding, field, fake] of REFUSED) {
-  test(`API-only: a run bound to ${shape} is 422 not_allowed under mcp_auth.mail.${field}; no run is made and nothing reaches Composio's MCP endpoint`, async (t) => {
+for (const full of [false, true]) for (const [shape, binding, field, fake] of REFUSED) {
+  test(`${full ? "Full with per-run bootstrap" : "API-only"}: a run bound to ${shape} is 422 not_allowed under mcp_auth.mail.${field}; no run is made and nothing reaches Composio's MCP endpoint`, async (t) => {
     withEnv(t, { [KEY_ENV]: KEY });
-    const s = await setup(t, { fake });
+    const s = await setup(t, { fake, full, bootstrap: full });
     const saved = await s.token("PUT", "/settings/mcp-servers/mail/composio", SAVE);
     assert.equal(saved.status, 200, JSON.stringify(saved.body));
     const before = await runCount(s);
@@ -293,7 +293,7 @@ test("API-only: the token's save doesn't count an ACTIVE account Composio answer
 
 test("full profile: the owner's run of the owner's per-run Composio server is as before: bound to the owner's user and account, it starts (202) and calls as them, with no account lookup", async (t) => {
   withEnv(t, { [KEY_ENV]: KEY });
-  const s = await setup(t, { full: true });
+  const s = await setup(t, { full: true, bootstrap: true });
   const owner = asOwner(s.server);
   assert.equal((await owner("PUT", "/settings/mcp-servers/mail/composio", SAVE)).status, 200);
   const from = s.composio.calls.length;
@@ -301,6 +301,55 @@ test("full profile: the owner's run of the owner's per-run Composio server is as
   assert.equal(run.status, 202, JSON.stringify(run.body));
   assert.match(await answerOf(s, run.body.run_id), /The tool said: 5/);
   assert.deepEqual(lookups(s, from), [], "no lookup");
+});
+
+test("full profile per-run bootstrap is opt-in, keeps source deployment, and refuses secrets or account selection before Composio", async (t) => {
+  withEnv(t, { [KEY_ENV]: KEY });
+  const bootstrapSave = { ...SAVE, auth_config_id: MANAGED, price_usd: 0 };
+  const off = await setup(t, { full: true });
+  assert.equal((await off.token("PUT", "/settings/mcp-servers/mail/composio", bootstrapSave)).status, 403);
+  assert.deepEqual(off.composio.calls, []);
+  const s = await setup(t, { full: true, bootstrap: true });
+  for (const body of [
+    { ...SAVE, api_key: KEY }, { ...SAVE, api_key_env: "OTHER_KEY" },
+    { ...SAVE, user_id: undefined }, { ...SAVE, user_id: BARE },
+    { ...SAVE, connected_account_id: BARE_ACCOUNT },
+    { ...SAVE, headers: {} }, { ...SAVE, url: "https://example.invalid/mcp" }, { ...SAVE, other: true },
+  ]) {
+    const refused = await s.token("PUT", "/settings/mcp-servers/mail/composio", body);
+    assert.equal(refused.status, 403, JSON.stringify(refused.body));
+    assert.equal(JSON.stringify(refused.body).includes(KEY), false);
+  }
+  assert.deepEqual(s.composio.calls, [], "refused requests never reach the provider");
+  const saved = await s.token("PUT", "/settings/mcp-servers/mail/composio", bootstrapSave);
+  assert.equal(saved.status, 200, JSON.stringify(saved.body));
+  assert.equal((await s.server.store.mcp.server("mail")).sealed, null);
+  assert.equal((await s.token("GET", "/capabilities")).body.source_deployment.version, 1);
+  assert.equal((await s.token("GET", "/settings/mcp-servers/mail")).body.composio_per_run, true);
+  const from = s.composio.calls.length;
+  const run = await runAs(s.token, { composio_user_id: BARE, connected_account_id: BARE_ACCOUNT });
+  assert.equal(run.status, 202, JSON.stringify(run.body));
+  assert.match(await answerOf(s, run.body.run_id), /The tool said: 5/);
+  assert.ok(lookups(s, from).some((call) => call.query?.user_ids === BARE));
+  const calls = s.composio.mcpLog.filter((entry) => entry.method === "tools/call").length;
+  const refused = await s.token("POST", `/runs/${run.body.run_id}/messages`, { content: CALL, mcp_auth: { mail: { composio_user_id: BARE, connected_account_id: OWNERS_ACCOUNT } } });
+  assert.equal(refused.status, 422, JSON.stringify(refused.body));
+  assert.equal(s.composio.mcpLog.filter((entry) => entry.method === "tools/call").length, calls, "a follow-up cannot switch to another user's account");
+  assert.equal((await asOwner(s.server)("PUT", "/settings/mcp-servers/mail/composio", bootstrapSave)).status, 200);
+  assert.equal((await s.token("PUT", "/settings/mcp-servers/mail/composio", bootstrapSave)).status, 403, "an owner-reclaimed row cannot be bootstrapped over");
+  assert.equal((await s.token("PUT", "/settings/mcp-servers/other/composio", bootstrapSave)).status, 403, "a new row cannot reuse an auth config the owner holds");
+});
+
+test("full profile keeps ACTIVE-account checks for a token-owned per-run row when bootstrap is disabled", async (t) => {
+  withEnv(t, { [KEY_ENV]: KEY });
+  const s = await setup(t, { full: true });
+  assert.equal((await asOwner(s.server)("PUT", "/settings/mcp-servers/mail/composio", SAVE)).status, 200);
+  const row = await s.server.store.mcp.server("mail");
+  await s.server.store.settings.put(mcpSourceKey("mail"), storedSource({ source: "composio", toolkit: "gmail" }, row, false, true));
+  const run = await runAs(s.token, { composio_user_id: BARE, connected_account_id: OWNERS_ACCOUNT });
+  assert.equal(run.status, 422, JSON.stringify(run.body));
+  assert.equal(await runCount(s), 0);
+  nothingAsBound(s, { composio_user_id: BARE, connected_account_id: OWNERS_ACCOUNT });
 });
 
 /** A claim on an API-only store of a run granted mail's `add`, mail being a Composio server at the fake's MCP origin

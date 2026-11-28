@@ -196,7 +196,7 @@ import { COMPOSIO_PER_RUN, type ComposioControl, composioForget, composioNote, c
 import { ComposioTriggers, composioNoPublicUrl } from "./composio-triggers.js";
 import { type ComposioDropped, loopbackWords, mcpServersOverStore, type SaveGuard } from "./mcp-servers-store.js";
 import { MCP_ALLOW_LOOPBACK_ENV, startSwitches, WEBHOOK_PRIVATE_TARGETS_ENV } from "./start-switches.js";
-import type { SourceRecord } from "./mcp-sources.js";
+import { mcpSourceKey, savedByToken, type SourceRecord } from "./mcp-sources.js";
 import { getMcpServer, listMcpServers } from "./mcp-store.js";
 import { privateHostsRoute, saveServerOwn } from "./mcp-private-hosts.js";
 import { metaToolOf } from "./mcp-meta.js";
@@ -417,6 +417,8 @@ export type ServeOptions = {
   /** AGENTRUN_WORKSPACE_TOKENS (workspace-scope.ts): the ids of the tokens whose every request must carry the
    *  AgentRun-Workspace header; only with apiOnly. */
   workspaceTokens?: readonly string[];
+  /** AGENTRUN_COMPOSIO_PER_RUN_BOOTSTRAP: permit only env-backed per-run Composio saves by the token on the full server. */
+  composioPerRunBootstrap?: boolean;
   /** The launch hook (AGENTRUN_LAUNCH_HOOK_URL and _SECRET, trigger-launch-hook.ts): each trigger firing that would start
    *  a run is handed to the host instead, which starts it through the API. None, firings start their runs here. */
   launchHook?: LaunchHook;
@@ -4791,10 +4793,10 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
         // A per-run Composio server takes a binding (its key is its own); a per_run server takes headers; no other takes either.
         const perRunComposio = composioPerRun(row, await reading(() => mcpStore.settings.get(composioMadeKey(server))));
         if ("composio" in entry) {
-          // A token's binding never calls as a user the owner calls as here (composio-owners.ts), one refusal per profile: on
-          // API-only, where every caller is the token, McpServersOverStore.tokenBinding (which also checks a named account
-          // is listed under the user); on the full profile, the token's binding here. The owner's session binds any user.
-          const refused = perRunComposio && options.apiOnly ? await reading(() => mcpServers.tokenBinding(server, row, entry.composio, field, options.composioControl ?? {}, stopping.signal)) : undefined;
+          // Token-owned per-run rows retain exact ACTIVE-account checks even after the operator disables provisioning.
+          // Every full-profile token also refuses owner users; owner sessions bind as before.
+          const checkAccount = options.apiOnly || (by === "token" && (options.composioPerRunBootstrap === true || savedByToken(await store.settings.get(mcpSourceKey(server)), row.createdAt)));
+          const refused = perRunComposio && checkAccount ? await reading(() => mcpServers.tokenBinding(server, row, entry.composio, field, options.composioControl ?? {}, stopping.signal)) : undefined;
           if (!perRunComposio) issues.push({ field, reason: "not_an_option", message: `The MCP server ${server} is not a per-run Composio server: only one saved through the Composio preset with user_id "${COMPOSIO_PER_RUN}" takes a Composio account from a run.` });
           else if (refused) issues.push(refused);
           else if (!options.apiOnly && by === "token" && ownersUser((owners ??= await ownersComposioUsers(store)), entry.composio.user_id)) issues.push({ field: `${field}.composio_user_id`, reason: "not_allowed", message: "That composio_user_id is a Composio user the owner connects on this install: a run the API token starts or messages binds its own person's Composio user, never the owner's." });
@@ -5826,7 +5828,7 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
         }
       });
       // Read through the request's view: a scoped token's save or delete is judged on its workspace's row alone.
-      const checked: SecretRequest = { params, store: mcpStore, apiOnly: options.apiOnly === true, workspace: workspaceNow() };
+      const checked: SecretRequest = { params, store: mcpStore, apiOnly: options.apiOnly === true, workspace: workspaceNow(), composioPerRunBootstrap: options.composioPerRunBootstrap === true };
       if (await writesSecretFor(found.name, body, checked)) {
         authFailed(`/v2${path}`, "secret_without_session");
         // Where the person finishes it: the operation's console page, filled with what the request held that is no
