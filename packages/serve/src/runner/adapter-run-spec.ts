@@ -961,6 +961,9 @@ async function adapterSpec(launch: RunLaunch, run: AdapterRun, deps: AdapterSpec
   // cost holds it: the release that deletes them comes after the end.
   const settleComputers = computer.settle;
   if (settleComputers) life.register.beforeRelease(() => settleComputers());
+  // Each fal job a submit left running that no answer since said had ended booked at its hold, before the end or park is
+  // written, so the end's cost holds it (mcp-gateway.ts settleOpen); an answer in a later claim finds nothing open.
+  if (mcp) life.register.beforeRelease(() => mcp.settleOpen());
 
   // The ToolHost the non-hand tools (browser, web, MCP, decisions, monid) bind through (buildToolHost, the one the CLI
   // spec builds too), on the claim's keys and the run's one ledger and redactor.

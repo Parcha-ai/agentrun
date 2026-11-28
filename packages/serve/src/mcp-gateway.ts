@@ -29,7 +29,7 @@ import { type FalMeterName, type MediaReader, meterFor, meterNamed } from "./fal
 import { filedAnswer } from "./filed-answer.js";
 import { type ErrorFacts, type FileSetting, filedSummary, retryAfterHeader, UNREADABLE, unfiledSummary } from "./filed-tool.js";
 import { saveOnce } from "./save-once.js";
-import { paidLedger, paidStep } from "./paid-calls.js";
+import { LEFT_OPEN, paidLedger, paidStep, type PaidBooking } from "./paid-calls.js";
 import { metaToolOf } from "./mcp-meta.js";
 import { SIGN_IN_AGAIN } from "./mcp-oauth.js";
 import { MIN_SECRET, secretShapes, valueLeft } from "./learn/secrets.js";
@@ -60,7 +60,22 @@ export interface McpServerSource {
 /** A meter's price for one call: what to hold before it leaves and why (`basis`), why it can't be priced
  *  (`unpriceable`, in words; the hold then covers only what could be), and what it charged, by the server's reply
  *  (none: no reply came back). Null: unknown. */
-export type McpQuote = { holdUsd: number; basis: string; unpriceable?: string; chargeOf(reply: Record<string, unknown> | undefined): number | null };
+export type McpQuote = {
+  holdUsd: number;
+  basis: string;
+  unpriceable?: string;
+  chargeOf(reply: Record<string, unknown> | undefined): number | null;
+  /** The jobs its reply says the server accepted and left running (fal's submit_job and submit_jobs): none (undefined)
+   *  when none is, and the call is settled at chargeOf its reply. Else each of the call's jobs, in order: one that ended
+   *  in the reply with its `charge`, one left running by its `requestId`, `chargeOf` the entry that later says how it
+   *  ended (McpMeter.ended) and `atHoldUsd`, what it is booked at if none does (null: unknown). A call that leaves one
+   *  running is admitted pending and its step left open until each of its jobs has a charge. */
+  openOf?(reply: Record<string, unknown> | undefined): McpOpenJob[] | undefined;
+};
+/** One job of a call whose step is left open (McpQuote.openOf). */
+export type McpOpenJob = { charge: number | null } | { requestId: string; atHoldUsd: number | null; chargeOf(entry: Record<string, unknown>): number | null };
+/** A job a server's answer says has ended, by its request id, with the entry that says how (McpMeter.ended). */
+export type McpEnded = { requestId: string; entry: Record<string, unknown> };
 /** A server's keys scoped to the run (fal's submission keys, fal-price.ts falKeys): `refused`, why a call's keys can't
  *  be scoped (it is then refused unsent); `out`, a call's arguments as they leave; `back`, the text of its answer or error
  *  as the model reads it, each scoped key read as the agent's own. */
@@ -76,6 +91,9 @@ export interface McpMeter {
    *  each one's `name` (one the meter vouches for as a plain file name: fal's request_id, a UUID) and `value`, filed by
    *  the gateway at `<dir>/<name>.json` in the run's files, saved once (save-once.ts). */
   results?: McpResults;
+  /** The jobs an answer of `tool` says have ended (fal's wait_for_jobs and get_submission, fal-price.ts falEnded): each
+   *  settles the job a submit of this claim left open (McpQuote.openOf) at its entry's charge, once. */
+  ended?(tool: string, reply: Record<string, unknown>): McpEnded[];
   bills(tool: string): boolean;
   quote(tool: string, args: Record<string, unknown>, ask: (tool: string, args: Record<string, unknown>) => Promise<Record<string, unknown> | undefined>, signal: AbortSignal): Promise<McpQuote>;
 }
@@ -303,6 +321,9 @@ export type McpGateway = {
   call(server: string, tool: string, args: Record<string, unknown>, context: { signal: AbortSignal; callId?: string }): Promise<McpCallResult>;
   /** The credential values the calls in flight hold for their scrub, every call's together (none when idle). */
   heldValues(): string[];
+  /** Settles each step still open (a job its submit left running that no answer since said had ended) at its jobs'
+   *  holds, once: what the claim calls before it lets the run go, while its ledger still books. */
+  settleOpen(): Promise<void>;
 };
 
 export function mcpGateway(options: McpGatewayOptions): McpGateway {
@@ -637,6 +658,42 @@ export function mcpGateway(options: McpGatewayOptions): McpGateway {
     return undefined;
   };
 
+  /** The steps left open (McpQuote.openOf), each by its server and the request id of each of its jobs still running:
+   *  settled once every job has a charge (an answer that says it ended, or its hold at settleOpen). */
+  type OpenStep = { server: string; id: string; paid: PaidBooking; jobs: McpOpenJob[]; charges: (number | null | undefined)[]; settled: boolean };
+  const open = new Map<string, { step: OpenStep; at: number }>();
+  const openKey = (server: string, requestId: string) => `${server}\0${requestId}`;
+  /** Settles `step` once each of its jobs has a charge, at their sum (unknown when one's is), and only once. */
+  const settleStep = async (step: OpenStep) => {
+    if (step.settled || step.charges.some((charge) => charge === undefined)) return;
+    step.settled = true;
+    for (const job of step.jobs) if ("requestId" in job && open.get(openKey(step.server, job.requestId))?.step === step) open.delete(openKey(step.server, job.requestId));
+    const total = step.charges.some((charge) => charge === null) ? null : Math.round((step.charges as number[]).reduce((sum, charge) => sum + charge, 0) * 1e6) / 1e6;
+    await step.paid.settle(step.id, total).catch(() => undefined);
+  };
+  /** Each job `tool`'s answer `raw` says has ended that a step of `name` left open: charged at its entry, the step
+   *  settled once all its jobs are. An id no open step names, or one already settled, is passed over. */
+  const settleFrom = async (name: string, tool: string, raw: Record<string, unknown> | undefined) => {
+    const ended = raw ? meters.get(name)?.ended?.(tool, raw) : undefined;
+    if (!ended?.length) return;
+    const touched = new Set<OpenStep>();
+    for (const { requestId, entry } of ended) {
+      const held = open.get(openKey(name, requestId));
+      if (!held || held.step.settled) continue;
+      open.delete(openKey(name, requestId));
+      const job = held.step.jobs[held.at]!;
+      if ("requestId" in job) held.step.charges[held.at] = job.chargeOf(entry);
+      touched.add(held.step);
+    }
+    for (const step of touched) await settleStep(step);
+  };
+  /** A step `stepped` left open (paidStep's `open`), its jobs by `openOf` the reply: kept until its jobs end. */
+  const keepOpen = async (name: string, id: string, paid: PaidBooking, jobs: McpOpenJob[]) => {
+    const step: OpenStep = { server: name, id, paid, jobs, charges: jobs.map((job) => ("charge" in job ? job.charge : undefined)), settled: false };
+    for (const [at, job] of jobs.entries()) if ("requestId" in job) open.set(openKey(name, job.requestId), { step, at });
+    await settleStep(step);
+  };
+
   /** A call the gate let go: a priced one under the run's cap and booked, an unpriced one marked not metered. */
   const sent = async (server: string, tool: string, args: Record<string, unknown>, callId: string, signal: AbortSignal): Promise<McpCallResult> => {
     // The credential's custody checked first: one the claim drops now is refused below, unsent. A check that could not
@@ -681,6 +738,8 @@ export function mcpGateway(options: McpGatewayOptions): McpGateway {
     if (price === undefined && !meter) {
       const result = await call();
       if (commit && went) await record(commit, TOOL_UNMETERED, label).catch(() => undefined);
+      // An answer that says how a job a submit left running ended settles that job (fal's wait_for_jobs, get_submission).
+      await settleFrom(server, tool, raw);
       return result;
     }
     // On the runner's one ledger (paid-calls.ts Ledger.paid): held there at its price before it leaves and settled at its
@@ -699,14 +758,31 @@ export function mcpGateway(options: McpGatewayOptions): McpGateway {
     };
     const quote = await meter!.quote(tool, args, ask, signal);
     if (quote.unpriceable && (options.capped ?? true)) return said(`${name} was not sent: ${quote.unpriceable}, so a run with a spend cap can't send it. Nothing was sent.`, true);
-    // Settled by the server's reply; one that left and brought none back, at the meter's word for it (fal: its hold).
-    const stepped = await paidStep(onLedger, callId ?? name, { name, holdUsd: quote.holdUsd, basis: quote.basis, by: label.charged_by }, () => call(), () => (went ? quote.chargeOf(raw) : 0));
-    return "refused" in stepped ? said(stepped.refused, true) : stepped.result;
+    // Settled by the server's reply; one that left and brought none back, at the meter's word for it (fal: its hold). A
+    // reply that leaves a job running (fal's submit) is no charge yet: the step is left open, admitted pending, and
+    // settled by the answers that say how its jobs ended (settleFrom), or at their holds when the claim ends (settleOpen).
+    let jobs: McpOpenJob[] | undefined;
+    const stepped = await paidStep(onLedger, callId ?? name, { name, holdUsd: quote.holdUsd, basis: quote.basis, by: label.charged_by, ...(quote.openOf ? { pending: true as const } : {}) }, () => call(), () => {
+      if (!went) return 0;
+      jobs = quote.openOf?.(raw);
+      return jobs ? LEFT_OPEN : quote.chargeOf(raw);
+    });
+    if ("refused" in stepped) return said(stepped.refused, true);
+    if (stepped.open !== undefined && jobs) await keepOpen(server, stepped.open, onLedger, jobs);
+    return stepped.result;
   };
 
   const gateway: McpGateway = {
     servers: [...pins].map(([name, pinned]) => ({ name, tools: pinned.tools })),
     heldValues: () => [...new Set([...inFlight.values()].flatMap((calls) => [...calls].flatMap((values) => [...values])))],
+    async settleOpen() {
+      const steps = new Set([...open.values()].map((held) => held.step));
+      open.clear();
+      for (const step of steps) {
+        for (const [at, job] of step.jobs.entries()) if (step.charges[at] === undefined && "requestId" in job) step.charges[at] = job.atHoldUsd;
+        await settleStep(step);
+      }
+    },
     async call(server, tool, args, { signal, callId }) {
       // Only what no sign-in can change is refused here: the rest (a credential that did not open, a server since removed)
       // is read by sent() after beforeCall, which opens the row again, so a call after the owner signs in again goes.

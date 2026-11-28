@@ -733,6 +733,12 @@ async function cliSpec(launch: RunLaunch, run: AdapterRun, deps: CliSpecDeps, cl
     life = hostLifecycle();
     life.register.beforeRelease(() => settleComputers());
   }
+  // Each fal job a submit left running that no answer since said had ended booked at its hold, before the end or park is
+  // written, so the end's cost holds it (mcp-gateway.ts settleOpen); an answer in a later claim finds nothing open.
+  if (mcp) {
+    life ??= hostLifecycle();
+    life.register.beforeRelease(() => mcp.settleOpen());
+  }
   // The keys the claim hands the run (its web tools and its learned workflow's call nodes run on them): never learned
   // (learningEndOfRun).
   let handedKeys: string[] = [];
