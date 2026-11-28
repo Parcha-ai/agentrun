@@ -24,6 +24,7 @@ import { genAiTracing, type GenAiTracing, tracePosts } from "../otel/tracer.js";
 import { agentOfRun } from "../otel/genai.js";
 import { putLiveViewer, dropLiveViewer } from "../browser-live.js";
 import { ATTACH_CLIS, dropAgentAttach, putAgentAttach } from "../agent-attach.js";
+import { CODEX_CLI, CODEX_TUI_FLAG } from "../attach-clis.js";
 import { CALENDAR_EVENTS } from "../calendar/names.js";
 import { openCalendar } from "../calendar/address.js";
 import { openAccount } from "../email/account.js";
@@ -763,6 +764,95 @@ export function heldFor(deps: AdapterSpecDeps & { readonly sealKey: Buffer }, re
   let chosen: Promise<LearnedFirst> | undefined;
   /** What the claim's learned first choice queued for its run's end (a check on its own key), run by its end-of-run step. */
   const atEnd = atRunEnd(log);
+  /** The claim's computer as the run's process asks for it (Held.computer), made on this runner with the ask's callbacks. */
+  const makeComputer = async (ask: HeldComputerAsk): Promise<unknown> => {
+    const made = await archilOf();
+    const mode: 1 | 2 = made === undefined ? 1 : 2;
+    const noExec = noExecRegionOf(made);
+    const ws = made === undefined
+      ? await openRunWorkspace({ mode: 1, agentId: run.agentId, runId: claim.runId, data: deps.data, log })
+      : await openRunWorkspace({ mode: 2, agentId: run.agentId, runId: claim.runId, archil: made, log });
+    const say = typeof ask.say === "function" ? ask.say : undefined;
+    const got = await deps.computerForClaim(
+      { runId: claim.runId, epoch: claim.epoch, claim, agentId: run.agentId, revisionId: run.revisionId, place: launch.place, ...(reads.incarnation ? { holder: { runner: claim.runner, incarnation: reads.incarnation } } : {}) } as never,
+      store,
+      {
+        ...deps.computerDeps, mode, noExec, workspace: ws.workspace, sealKey,
+        recordings: { folder: recordingsFolder(deps.data, run.agentId, claim.runId), say: (words: string) => say?.(cut(words)) },
+        hadComputer: async () => (await ask.hadComputer()) === true,
+        ...(typeof ask.turnedOff === "string" ? { turnedOff: ask.turnedOff } : {}),
+        ...(ask.signal instanceof AbortSignal ? { signal: ask.signal } : {}),
+        ...(made ? { revokeMount: () => made.revoke(), inheritMount: () => made.inherit(), mountDisk: () => made.disk.id } : {}),
+        ...(typeof ask.onImageWait === "function" ? { onImageWait: ask.onImageWait } : {}),
+        ...(typeof ask.onStarting === "function" ? { onStarting: ask.onStarting } : {}),
+        ...(typeof ask.onConnected === "function" ? { onConnected: ask.onConnected } : {}),
+        ...(typeof ask.onComputerNote === "function" ? { onComputerNote: ask.onComputerNote } : {}),
+      } as never,
+    );
+    releases.push(() => ws.end());
+    // A Mode 2 computer that mounts the run's folder holds the disk's write delegation: what the claim's MCP files then
+    // goes through it, attached here as the run's process attaches it. A failed attach leaves the MCP on the disk's file
+    // API, which says in its answer that the file could not be saved. Not awaited: its read-back of the mount goes on
+    // beside the run's process's own attach, and the MCP's first filing waits for it (work()).
+    if (mode === 2) mountedFolder = attachedIn(ws.workspace, (got as { computer?: RunComputer } | undefined)?.computer).catch((error: unknown) => {
+      log(`the run's folder could not be attached for the MCP's files: ${(error as Error)?.message ?? String(error)}`);
+      return undefined;
+    });
+    // The computer let go by this runner at the claim's release too, before its folder: a process that crashed or broke
+    // its channel never calls its release. Idempotent with the process's own release and with its park (which keeps it).
+    const claimed = got as { release?: (why?: "ended") => Promise<void> } | undefined;
+    if (typeof claimed?.release === "function") releases.push(() => claimed.release!("ended"));
+    if (projectGate) {
+      projectComputer = got as ClaimComputer; projectWorkspace = ws.workspace; projectMode = mode; projectNoExec = noExec;
+      const { syncProject: _sync, ...exposed } = got as ClaimComputer;
+      return { ...exposed, ...(exposed.computer ? { computer: projectGate.capability(exposed.computer) } : {}),
+        release: (...args: Parameters<ClaimComputer["release"]>) => cleanProject(() => exposed.release(...args)),
+        ...(exposed.park ? { park: (...args: Parameters<NonNullable<ClaimComputer["park"]>>) => cleanProject(() => exposed.park!(...args)) } : {}),
+        // The park's keep written ahead of it lands the folder's delta first, so it waits for the project's work as the
+        // park does.
+        ...(exposed.keepRow ? { keepRow: () => cleanProject(() => exposed.keepRow!()) } : {}) };
+    }
+    return got;
+  };
+  /** EXPERIMENTAL (codex-attach.ts): a held Codex TUI's sandbox, started by this runner once the claim's inputs are placed
+   *  rather than when the run's process asks for it, seconds later (its spawn and imports): the TUI's thread waits on the
+   *  box. Only on a run's first claim, whose journal no earlier claim wrote, so it had no computer and none turned off;
+   *  with the runner's switch on, for a held Codex TUI its model may run, on a sandbox, and never for a moved project
+   *  (its gate owns each computer call). The process's first ask takes it (Held.computer). One it never asks for is let go
+   *  at the claim's release, as every computer this runner makes is. */
+  const earlyAllowed = !projectGate && claim.epoch === 1 && deps.env?.[CODEX_TUI_FLAG] === "1" && launch.hold?.tui === CODEX_CLI && launch.hold.refused === undefined && launch.place.mode === "sandbox";
+  let early: { take(ask: HeldComputerAsk): Promise<unknown> } | undefined;
+  let earlyStarted = false;
+  /** makeComputer over an ask of this runner's own: each phase the making says kept until the process's ask takes it, then
+   *  said to that ask in order, and each later one forwarded; the ask's stop stops the making too. */
+  const startEarly = (): NonNullable<typeof early> => {
+    const stop = new AbortController();
+    const kept: (() => void)[] = [];
+    let to: HeldComputerAsk | undefined;
+    type Phase = "say" | "onImageWait" | "onStarting" | "onConnected" | "onComputerNote";
+    const phase = <K extends Phase>(name: K) => (...args: Parameters<NonNullable<HeldComputerAsk[K]>>): void => {
+      const said = () => void (to?.[name] as ((...a: typeof args) => void) | undefined)?.(...args);
+      if (to) said();
+      else kept.push(said);
+    };
+    const got = makeComputer({
+      hadComputer: async () => false,
+      signal: reads.signal ? AbortSignal.any([reads.signal, stop.signal]) : stop.signal,
+      say: phase("say"), onImageWait: phase("onImageWait"), onStarting: phase("onStarting"), onConnected: phase("onConnected"), onComputerNote: phase("onComputerNote"),
+    });
+    // A making that fails is the ask's to hear; with no ask, nobody's.
+    got.catch(() => undefined);
+    return {
+      take: (ask) => {
+        to = ask;
+        for (const said of kept.splice(0)) said();
+        const signal = ask.signal instanceof AbortSignal ? ask.signal : undefined;
+        if (signal?.aborted) stop.abort(signal.reason);
+        else signal?.addEventListener("abort", () => stop.abort(signal.reason), { once: true });
+        return got;
+      },
+    };
+  };
   const held: Held = {
     projectCheckpoint: (...args: [AbortSignal?]) => {
       if (args.length > 1 || args[0] !== undefined && !(args[0] instanceof AbortSignal)) throw new ClaimRefused("A project checkpoint accepts only its cancellation signal.");
@@ -980,53 +1070,13 @@ export function heldFor(deps: AdapterSpecDeps & { readonly sealKey: Buffer }, re
       await shareInstall(installDirOf(deps.data, harness));
     },
     computer: (ask: HeldComputerAsk) => projectCall(async () => {
-      const made = await archilOf();
-      const mode: 1 | 2 = made === undefined ? 1 : 2;
-      const noExec = noExecRegionOf(made);
-      const ws = made === undefined
-        ? await openRunWorkspace({ mode: 1, agentId: run.agentId, runId: claim.runId, data: deps.data, log })
-        : await openRunWorkspace({ mode: 2, agentId: run.agentId, runId: claim.runId, archil: made, log });
-      const say = typeof ask.say === "function" ? ask.say : undefined;
-      const got = await deps.computerForClaim(
-        { runId: claim.runId, epoch: claim.epoch, claim, agentId: run.agentId, revisionId: run.revisionId, place: launch.place, ...(reads.incarnation ? { holder: { runner: claim.runner, incarnation: reads.incarnation } } : {}) } as never,
-        store,
-        {
-          ...deps.computerDeps, mode, noExec, workspace: ws.workspace, sealKey,
-          recordings: { folder: recordingsFolder(deps.data, run.agentId, claim.runId), say: (words: string) => say?.(cut(words)) },
-          hadComputer: async () => (await ask.hadComputer()) === true,
-          ...(typeof ask.turnedOff === "string" ? { turnedOff: ask.turnedOff } : {}),
-          ...(ask.signal instanceof AbortSignal ? { signal: ask.signal } : {}),
-          ...(made ? { revokeMount: () => made.revoke(), inheritMount: () => made.inherit(), mountDisk: () => made.disk.id } : {}),
-          ...(typeof ask.onImageWait === "function" ? { onImageWait: ask.onImageWait } : {}),
-          ...(typeof ask.onStarting === "function" ? { onStarting: ask.onStarting } : {}),
-          ...(typeof ask.onConnected === "function" ? { onConnected: ask.onConnected } : {}),
-          ...(typeof ask.onComputerNote === "function" ? { onComputerNote: ask.onComputerNote } : {}),
-        } as never,
-      );
-      releases.push(() => ws.end());
-      // A Mode 2 computer that mounts the run's folder holds the disk's write delegation: what the claim's MCP files then
-      // goes through it, attached here as the run's process attaches it. A failed attach leaves the MCP on the disk's file
-      // API, which says in its answer that the file could not be saved. Not awaited: its read-back of the mount goes on
-      // beside the run's process's own attach, and the MCP's first filing waits for it (work()).
-      if (mode === 2) mountedFolder = attachedIn(ws.workspace, (got as { computer?: RunComputer } | undefined)?.computer).catch((error: unknown) => {
-        log(`the run's folder could not be attached for the MCP's files: ${(error as Error)?.message ?? String(error)}`);
-        return undefined;
-      });
-      // The computer let go by this runner at the claim's release too, before its folder: a process that crashed or broke
-      // its channel never calls its release. Idempotent with the process's own release and with its park (which keeps it).
-      const claimed = got as { release?: (why?: "ended") => Promise<void> } | undefined;
-      if (typeof claimed?.release === "function") releases.push(() => claimed.release!("ended"));
-      if (projectGate) {
-        projectComputer = got as ClaimComputer; projectWorkspace = ws.workspace; projectMode = mode; projectNoExec = noExec;
-        const { syncProject: _sync, ...exposed } = got as ClaimComputer;
-        return { ...exposed, ...(exposed.computer ? { computer: projectGate.capability(exposed.computer) } : {}),
-          release: (...args: Parameters<ClaimComputer["release"]>) => cleanProject(() => exposed.release(...args)),
-          ...(exposed.park ? { park: (...args: Parameters<NonNullable<ClaimComputer["park"]>>) => cleanProject(() => exposed.park!(...args)) } : {}),
-          // The park's keep written ahead of it lands the folder's delta first, so it waits for the project's work as the
-          // park does.
-          ...(exposed.keepRow ? { keepRow: () => cleanProject(() => exposed.keepRow!()) } : {}) };
-      }
-      return got;
+      // The computer this runner started at the inputs (early) is the first ask's, unless the ask says an earlier claim
+      // turned it off, which a first claim's journal cannot: a computer made then for it releases the early one
+      // (computerForClaim lets an older one of the run go).
+      const started = early;
+      early = undefined;
+      if (started && ask.turnedOff === undefined) return started.take(ask);
+      return makeComputer(ask);
     }),
     archil: () => projectCall(async () => {
       const made = await archilOf();
@@ -1124,6 +1174,11 @@ export function heldFor(deps: AdapterSpecDeps & { readonly sealKey: Buffer }, re
         await placeRunInputs(deps.data, claim.runId, ws.workspace, filesToCopy(launch), messageText(launch.input));
       } finally {
         await ws.end();
+      }
+      // After the inputs, so the computer's mount of the run's folder finds them there.
+      if (earlyAllowed && !earlyStarted) {
+        earlyStarted = true;
+        early = startEarly();
       }
     }),
     release: () => projectRelease ??= (async () => {
