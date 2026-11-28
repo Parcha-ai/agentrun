@@ -60,8 +60,10 @@ const reply = (args, { status = "completed", result, replayed = false } = {}) =>
 /** A fake fal server, a gateway pinned to it and the run's ledger. `capUsd`: the run's cap (null: none). `entry`:
  *  what the pin holds of the server beside its URL and tools. `run`: what a job answers. `pricing`: what get_pricing
  *  answers (a function of its arguments), by default PRICES. `gate`: the fake's own (a transport failure). `ends`: what
- *  wait_for_jobs and get_submission answer (a function of their arguments and the tool), by default no job. */
-async function setup(t, { capUsd = 1, entry = { meter: "fal" }, run, pricing, gate, media, now = () => T0, url, ledger = true, ends } = {}) {
+ *  wait_for_jobs and get_submission answer (a function of their arguments and the tool), by default no job.
+ *  `settleRefusals`: how many of the first settles of each step the ledger refuses (its write failed), the later ones
+ *  booked. */
+async function setup(t, { capUsd = 1, entry = { meter: "fal" }, run, pricing, gate, media, now = () => T0, url, ledger = true, ends, settleRefusals = 0 } = {}) {
   const fake = await startFakeMcp({ token: TOKEN, ...(gate ? { gate } : {}) });
   t.after(() => fake.close());
   const asked = { pricing: [], jobs: [], media: [], reads: [] };
@@ -88,7 +90,19 @@ async function setup(t, { capUsd = 1, entry = { meter: "fal" }, run, pricing, ga
   const admits = [];
   // Each settle the gateway asks, by its step's id: a second for one step is never asked (the ledger refuses it anyway).
   const settles = [];
-  const paid = { admit: (request) => (admits.push(request), tools.admit(request)), settle: (id, usd, options) => (settles.push(id), tools.settle(id, usd, options)) };
+  const refused = new Map();
+  const paid = {
+    admit: (request) => (admits.push(request), tools.admit(request)),
+    settle: (id, usd, options) => {
+      settles.push(id);
+      const left = refused.get(id) ?? settleRefusals;
+      if (left > 0) {
+        refused.set(id, left - 1);
+        return Promise.reject(new Error("the ledger could not write the settle"));
+      }
+      return tools.settle(id, usd, options);
+    },
+  };
   const root = [];
   const pinned = url ?? fake.url;
   const gateway = mcpGateway({
@@ -737,6 +751,34 @@ test("an open submit's hold counts against the cap: a submit that does not fit b
   assert.match(textOf(over), /^spend_cap_reached: Not sent: this run has spent \$0 of its \$0\.20 cap, and the next step, mcp:fal\/submit_job, could cost up to \$0\.30/);
   assert.equal(small.received("submit_job"), 0, "never sent");
   assert.deepEqual(await small.records(), [], "nothing booked");
+});
+
+test("a submitted job whose settle on the wait the ledger refuses stays open, and is booked when the claim lets the run go at the charge the wait stated, once", async (t) => {
+  const run = await setup(t, { run: () => submittedReply("req-1"), ends: () => waitedReply(completedEntry("req-1", 1)), settleRefusals: 1 });
+  await run.call("submit_job", NANO_JOB);
+  await run.call("wait_for_jobs", { request_ids: ["req-1"] });
+  assert.deepEqual(await run.turns(), [], "the ledger refused the wait's settle: nothing booked yet");
+  await run.settleOpen();
+  // Booked at the 1 image the wait stated: the refusal was the ledger's, and fal had already said what the job made.
+  near((await run.cost()).usd, 0.15, "the run's cost holds the job at the charge the wait stated, never $0 and never unbooked");
+  assert.deepEqual(await run.turns(), [0.15], "booked when the claim lets the run go");
+  assert.deepEqual(run.settles, [run.admits[0].id, run.admits[0].id], "asked twice: the refused settle, then the one that landed");
+  await run.settleOpen();
+  await run.call("wait_for_jobs", { request_ids: ["req-1"] });
+  assert.deepEqual(await run.turns(), [0.15], "booked once");
+  assert.equal(run.settles.length, 2, "no settle asked after one landed");
+});
+
+test("a submitted job never waited on whose settle at the claim's release the ledger refuses once is booked at its hold, once", async (t) => {
+  const run = await setup(t, { run: () => submittedReply("req-1"), settleRefusals: 1 });
+  await run.call("submit_job", NANO_JOB);
+  await run.settleOpen();
+  near((await run.cost()).usd, 0.3, "the run's cost holds the job at its hold, never $0 and never unbooked");
+  assert.deepEqual(await run.turns(), [0.3], "at its hold");
+  assert.deepEqual(run.settles, [run.admits[0].id, run.admits[0].id], "asked twice: the refused settle, then the one that landed");
+  await run.settleOpen();
+  assert.deepEqual(await run.turns(), [0.3], "booked once");
+  assert.equal(run.settles.length, 2, "no settle asked after one landed");
 });
 
 test("a job's second answer that it ended books nothing more; an answer naming no open job, or one still running, books nothing", async (t) => {
