@@ -221,3 +221,37 @@ test("a scout saved from an older agent-scout package is brought to the one ship
   assert.equal(listed.repositories.find((r) => r.repo === REPO).scan.status, "completed");
   assert.equal((await api("GET", `/runs/${again.body.run_id}`)).body.cost?.cap_usd, 5, "the scan ran under the package's budget");
 });
+
+test("a saved scout a person edited keeps the edit when the shipped agent-scout package is another version, and the skipped update is logged", { timeout: 180_000 }, async (t) => {
+  const old = await scratch(t);
+  cpSync(BUNDLED_SCOUT, join(old, "agent-scout"), { recursive: true });
+  const md = join(old, "agent-scout", "agent.md");
+  writeFileSync(md, readFileSync(md, "utf8").replace(/^version: .*$/m, "version: 0.1.0").replace(/^budget: .*$/m, "budget: { per_run_usd: 3.00 }"));
+  const first = await serve(t, { faux: SCOUT, fauxGitHub: true, templates: old });
+  const made = await first.api("POST", "/suggestions/scans", { repo: REPO });
+  assert.equal(made.status, 202, JSON.stringify(made.body));
+  await scanned(first.api, REPO);
+  // A person edits the scout: its cap to $4.00 and its instructions, through PUT /agents/{id}/definition.
+  const saved = await first.api("GET", `/agents/${made.body.agent_id}`);
+  const { id: _id, version: _version, ...definition } = saved.body.definition;
+  const edited = await first.api("PUT", `/agents/${made.body.agent_id}/definition`, { definition: { ...definition, max_cost_usd: 4, instructions: `${definition.instructions ?? ""}\nOnly suggest agents for the billing code.` } });
+  assert.equal(edited.status, 200, JSON.stringify(edited.body));
+  await first.close();
+
+  // Started again on the package shipped now: the next scan runs on the edited scout as the person left it, and the log
+  // says the update was skipped.
+  const lines = [];
+  const { api } = await serve(t, { data: first.data, faux: SCOUT, fauxGitHub: true, log: (line) => lines.push(line) });
+  const again = await api("POST", "/suggestions/scans", { repo: REPO });
+  assert.equal(again.status, 202, JSON.stringify(again.body));
+  assert.equal(again.body.agent_id, made.body.agent_id);
+  const scout = await api("GET", `/agents/${again.body.agent_id}`);
+  assert.equal(scout.body.definition.max_cost_usd, 4, "the person's cap stands");
+  assert.match(scout.body.definition.instructions, /Only suggest agents for the billing code\.$/, "the person's instructions stand");
+  assert.equal(scout.body.template?.version, "0.1.0", "the shipped package was not applied");
+  const skipped = lines.filter((line) => line.includes("scout_update_skipped"));
+  assert.equal(skipped.length, 1, lines.join("\n"));
+  assert.ok(skipped[0].includes(made.body.agent_id) && skipped[0].includes("0.1.0") && skipped[0].includes("0.2.0"), skipped[0]);
+  await scanned(api, REPO);
+  assert.equal((await api("GET", `/runs/${again.body.run_id}`)).body.cost?.cap_usd, 4, "the scan ran under the person's cap");
+});
