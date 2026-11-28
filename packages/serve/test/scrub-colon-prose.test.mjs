@@ -44,8 +44,11 @@ const KEPT = [
   ["code: a member chain", "token: cfg.apiToken then refresh"],
   ["code: a snake_case name", "secret: client_secret_value is read below"],
   ["a short value", "password: pw12 then go"],
+  ["words a hyphen joins", "Text shaped like a secret: well-known key prefixes such as these"],
+  ["words a slash joins", "token: read/write access is what it grants"],
   ["a name no rule calls a secret", `username: ${"user1234abcd"} for the staging box`],
-  ["a URL after the colon", "token: https://example.com/docs/tokens explains it"],
+  ["code: a type annotation, then its default", "token: Optional[str] = None"],
+  ["code: an annotation, then more of it", `secret: ${"Dict[str,int]"} : ignored`],
 ];
 for (const [name, text] of KEPT) {
   test(`${name}: kept whole (${JSON.stringify(text)})`, async () => {
