@@ -1,0 +1,6 @@
+---
+packages: @parcha/agentrun-serve
+kind: fix
+---
+A secret-shaped value a person types into a run's message (a cloud secret key, a live API key, `password: <value>` in a sentence) no longer shows in clear on the run's reads; the export and the share already cut it. The timeline's message rows (`GET /v2/runs/{id}/timeline`, its live pages and the trace), the run's title on its view and in the run list, and a workflow's map item labels on its graph are cut by the same scrubber the export uses, after the run's held-value cut. The run's `input` is served only when the scrubber would cut nothing of it, and is `null` otherwise, so "Run again" never sends an altered task. The cut happens at read time: the model still gets the message as typed, nothing stored changes, and runs made before this release read cut too. Run lists built before it are built again once.
+The scrubber also cuts an unquoted value after `password:`, `token:` or another name it already treats as a secret's when prose follows on the same line (`password: <value> then log in`). The value must be at least 8 characters with a digit or a symbol in it; `password: required for login` and code such as `{password: x}` are left as they are.

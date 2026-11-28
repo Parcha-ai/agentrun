@@ -57,6 +57,22 @@ test("only a person's message rows are cut; every other row is served as it was,
   assert.equal(other, rows[1]);
 });
 
+test("a scrub that fails closed (a held value its cut can't take: split by a zero-width space) shows [redacted] in the text's place", async () => {
+  const held = `held${randomBytes(8).toString("hex")}`;
+  const split = `${held.slice(0, 10)}\u200b${held.slice(10)}`;
+  assert.equal(await personText(storeLike(), "run-1", `say ${split} now`, { held: [held] }, 0), "[redacted]");
+});
+
+test("the cut is a person's words' alone: a row of any other kind keeps the rules it was served by (a home path's user name stays), the same row", async () => {
+  const rows = [
+    { id: "m1", kind: "user_message", summary: "read /home/alice/notes.txt", text: "read /home/alice/notes.txt" },
+    { id: "a1", kind: "tool_call", summary: "read /home/alice/notes.txt", text: "read /home/alice/notes.txt" },
+  ];
+  const [own, other] = await personRows(storeLike(), "run-1", rows, [], 0);
+  assert.equal(own.text, "read /home/<user>/notes.txt", "a person's words are cut as the export cuts them");
+  assert.equal(other, rows[1]);
+});
+
 test("a map label not cut by the held values yet (heldFirst): the held value reads [redacted] first, then the scrubber cuts a key", async () => {
   const held = `held-${randomBytes(10).toString("hex")}`;
   const key = stripe();
