@@ -9,7 +9,10 @@
 //   - a keyed, capped run that asks, of an agent whose definition has no learning, learns: its launch keeps the settings,
 //     and its compile turn is asked at its first run (`compile_after: 1`), on the run's own key;
 //   - its settings beat its revision's: an agent at `compile_after: 20` asks no compile turn at a plain first run, and
-//     asks one at a first run that asks with `compile_after: 1`; a follow-up keeps its run's launch.
+//     asks one at a first run that asks with `compile_after: 1`; a follow-up keeps its run's launch;
+//   - it never reopens on the server's key: a follow-up without its own model_key is 400 learning_needs_cap, a grade's
+//     words open no round;
+//   - a trigger firing's run (trigger_firing) takes no learning object: 422 at learning, nothing stored.
 // The money side through the runner (replays split by keyedCapOf, the shadow on what the cap leaves) is
 // runner-run-learning.test.mjs's.
 import assert from "node:assert/strict";
@@ -17,6 +20,10 @@ import { test } from "node:test";
 import { startFauxGateway } from "./fixtures/faux-gateway.mjs";
 import { learner, made } from "./learn-support.mjs";
 import { agent, follow, serve, withEnv } from "./support.mjs";
+import { fakeClock, firings, hookServer, schedule } from "./trigger-support.mjs";
+
+const { mintSecret } = await import("../dist/standard-webhooks.js");
+const { agentRunLearningKey } = await import("../dist/agent-run-learning.js");
 
 const KEY = `not-a-secret-${"run-learning"}-7c2e19`;
 /** Every variable these tests set or clear: the server holds no model key of its own. */
@@ -129,4 +136,63 @@ test("a run's settings beat its revision's: at compile_after 20 a plain first ru
   assert.equal(sent.status, 202, JSON.stringify(sent.body));
   await until(async () => (await store.runs.launch(runId)).sealed === null && (await api("GET", `/runs/${runId}`)).body.status === "completed", "the follow-up's turn ends");
   assert.deepEqual((await store.runs.launch(runId)).body.learning?.settings, { compile_after: 1 }, "a follow-up keeps its run's launch, its settings with it");
+});
+
+const SERVER_KEY = `not-a-secret-${"server-own"}-4b1d07`;
+
+test("a run that asked to learn never reopens on the server's key: a follow-up without model_key is 400 learning_needs_cap naming it, nothing written; a grade with words is kept and opens no round; a follow-up with its own key is taken on that key", { timeout: 240_000 }, async (t) => {
+  // The server holds a key for the gateway (AGENT_MODEL_API_KEY): a plain run's follow-up may spend it, an asking run's never.
+  const gw = await startFauxGateway({ text: "Answered." });
+  t.after(() => gw.close());
+  withEnv(t, { ...keylessEnv(gw.url), AGENT_MODEL_API_KEY: SERVER_KEY }, NAMES);
+  const { api, store } = await serve(t, { learning: "on", faux: undefined });
+  await made(api, agent("plain"));
+  const res = await api("POST", "/agents/plain/runs", { input: { content: "Answer." }, model_key: KEY, max_cost_usd: 2, learning: { settings: { compile_after: 20 } } });
+  assert.equal(res.status, 202, JSON.stringify(res.body));
+  const runId = res.body.run_id;
+  await ended(api, runId);
+  await until(async () => (await store.runs.launch(runId)).sealed === null, "the run's end erased its key");
+  const commands = (await store.commands(runId, 0)).length;
+  const keys = () => [...new Set(posts(gw).map((request) => request.headers.authorization))];
+
+  const bare = await api("POST", `/runs/${runId}/messages`, { content: "And then?" });
+  assert.deepEqual([bare.status, bare.body.error?.code], [400, "learning_needs_cap"], JSON.stringify(bare.body));
+  assert.match(bare.body.error.message, /model_key/, JSON.stringify(bare.body.error));
+  assert.equal((await store.commands(runId, 0)).length, commands, "the refused follow-up wrote no command");
+
+  const graded = await api("PUT", `/runs/${runId}/grade`, { correct: false, label: "Answer in tables from now on." });
+  assert.equal(graded.status, 200, JSON.stringify(graded.body));
+  assert.equal(graded.body.feedback, null, `the grade is kept and opens no round on the server's key: ${JSON.stringify(graded.body)}`);
+  assert.equal((await store.commands(runId, 0)).length, commands, "the grade opened nothing");
+  await sleep(1_500);
+  assert.equal((await api("GET", `/runs/${runId}`)).body.status, "completed", "the run is not opened again");
+  assert.deepEqual(keys(), [`Bearer ${KEY}`], "every request so far on the run's own key, none on the server's");
+
+  const sent = await api("POST", `/runs/${runId}/messages`, { content: "And then?", model_key: KEY });
+  assert.equal(sent.status, 202, JSON.stringify(sent.body));
+  await until(async () => (await store.runs.launch(runId)).sealed === null && (await api("GET", `/runs/${runId}`)).body.status === "completed", "the follow-up's turn ends");
+  assert.deepEqual(keys(), [`Bearer ${KEY}`], "the follow-up's turn on the key it brought");
+});
+
+test("a trigger firing's run takes no learning object: the host's trigger_firing start with one is 422 at learning, keyed and capped or not, no run, no row naming one, the firing still sent in its window", { timeout: 120_000 }, async (t) => {
+  const gw = await startFauxGateway({ text: "Answered." });
+  t.after(() => gw.close());
+  withEnv(t, keylessEnv(gw.url), NAMES);
+  const clock = fakeClock("2026-06-01T00:00:00Z");
+  const hook = await hookServer(t, (res) => res.writeHead(200, { "content-type": "application/json" }).end("{}"));
+  const { api, store } = await serve(t, { learning: "on", faux: undefined, runner: false, triggerClock: clock, launchHook: { url: hook.url, secret: mintSecret() } });
+  await made(api, agent("nightly"));
+  const created = await api("POST", "/triggers", schedule("nightly", { every_s: 3600, start_at: "2026-06-01T00:10:00Z" }));
+  assert.equal(created.status, 201, JSON.stringify(created.body));
+  clock.to("2026-06-01T00:10:00Z");
+  const [handed] = await firings(api, created.body.id, 1);
+  assert.deepEqual([handed.status, handed.run_id], ["sent", null], JSON.stringify(handed));
+  clock.to("2026-06-01T00:15:00Z");
+  const res = await api("POST", "/agents/nightly/runs", { input: { content: "Late." }, model_key: KEY, max_cost_usd: 0.5, learning: { settings: { compile_after: 1 } }, trigger_firing: { trigger_id: created.body.id, firing_id: handed.key } });
+  assert.equal(res.status, 422, JSON.stringify(res.body));
+  assert.deepEqual(res.body.error.fields?.map((one) => [one.field, one.reason]), [["learning", "not_an_option"]], JSON.stringify(res.body.error));
+  assert.deepEqual(await store.runs.list({ agentId: "nightly" }), [], "no run for it");
+  assert.equal(await store.settings.get(agentRunLearningKey("nightly")), undefined, "no row names an asking run");
+  const [still] = (await api("GET", `/triggers/${created.body.id}/firings`)).body.firings;
+  assert.deepEqual([still.status, still.run_id, still.start_by], ["sent", null, handed.start_by], "the firing stays sent, its window as it was");
 });

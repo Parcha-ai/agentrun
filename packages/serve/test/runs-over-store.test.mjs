@@ -768,6 +768,68 @@ test("an asking retry under an origin key that already started a run gets that r
   assert.deepEqual(await askedLearningOf(store, "a1"), { compile_after: 1 });
 });
 
+test("of two overlapping asking starts, every interleaving of their names and their creates, each made or refused, leaves the agent reading the newest start that made its run, else the asking run before them", async (t) => {
+  // A start's name is written before its create (startRun); `n` names a start (its create then waits on its gate), `c`
+  // lets its create go on, made or refused. A took its time before B. X is an asking run made before both.
+  t.mock.timers.enable({ apis: ["Date"], now: 500_000 });
+  const orders = [["nA", "nB", "cA", "cB"], ["nA", "nB", "cB", "cA"], ["nA", "cA", "nB", "cB"], ["nB", "nA", "cA", "cB"], ["nB", "nA", "cB", "cA"], ["nB", "cB", "nA", "cA"]];
+  const settingsOf = { X: 3, A: 5, B: 7 };
+  for (const order of orders) {
+    for (const madeA of [true, false]) {
+      for (const madeB of [true, false]) {
+        const said = `${order.join(" ")}, A ${madeA ? "made" : "refused"}, B ${madeB ? "made" : "refused"}`;
+        const store = await freshStore();
+        t.mock.timers.setTime(500_000);
+        await startRun(store, learningDeps({ newRunId: () => "run-X" }), entryOf(), { ...ASKS, learning: { settings: { compile_after: settingsOf.X } } });
+        const gates = new Map();
+        const gated = new Proxy(store, { get: (target, key) => (key === "runs" ? new Proxy(target.runs, { get: (runs, k) => (k === "create" ? async (...args) => {
+          const gate = gates.get(args[0].id);
+          if (gate) {
+            gate.reach();
+            if (!(await gate.made)) throw new Error("create refused");
+          }
+          return runs.create(...args);
+        } : typeof runs[k] === "function" ? runs[k].bind(runs) : runs[k]) }) : Reflect.get(target, key)) });
+        const starts = { A: { at: 1_000_000, made: madeA }, B: { at: 2_000_000, made: madeB } };
+        const going = {};
+        for (const step of order) {
+          const who = step[1];
+          const one = starts[who];
+          if (step[0] === "n") {
+            let reach, open;
+            const reached = new Promise((resolve) => (reach = resolve));
+            gates.set(`run-${who}`, { reach, made: new Promise((resolve) => (open = resolve)) });
+            one.open = open;
+            t.mock.timers.setTime(one.at);
+            going[who] = startRun(gated, learningDeps({ newRunId: () => `run-${who}` }), entryOf(), { ...ASKS, learning: { settings: { compile_after: settingsOf[who] } } }).then(() => true, () => false);
+            await reached;
+          } else {
+            one.open(one.made);
+            assert.equal(await going[who], one.made, `${said}: ${who}'s start ${one.made ? "made its run" : "was refused"}`);
+          }
+        }
+        const newest = madeB ? "B" : madeA ? "A" : "X";
+        assert.deepEqual(await askedLearningOf(store, "a1"), { compile_after: settingsOf[newest] }, `${said}: the agent reads ${newest}'s settings`);
+      }
+    }
+  }
+});
+
+test("startRun refuses a learning object on a trigger's start and on a workflow revision, 422 at learning, before anything is stored: no run, no row naming one", async () => {
+  const store = await freshStore();
+  const refusedAt = async (start, said) => {
+    const error = await start.then(() => undefined, (thrown) => thrown);
+    assert.ok(error, `${said}: refused`);
+    assert.equal(error.status, 422, `${said}: ${error.message}`);
+    assert.deepEqual(error.extra?.fields?.map((one) => [one.field, one.reason]), [["learning", "not_an_option"]], `${said}: ${JSON.stringify(error)}`);
+  };
+  await refusedAt(startRun(store, learningDeps(), entryOf(), ASKS, { trigger: { id: "trg-1", firing_key: "fir-1" }, capped: true }), "a trigger's start");
+  const workflow = { id: "r1", agentId: "a1", kind: "workflow", body: { workflow: { v: 2, name: "w" } }, createdAt: 0 };
+  await refusedAt(startRun(store, learningDeps({ pinnedOf: async () => ({ revision: workflow, version: 1 }) }), entryOf(), ASKS), "a workflow revision's start");
+  assert.deepEqual((await store.runs.list({ agentId: "a1" })).map((run) => run.id), [], "no run made");
+  assert.equal(await store.settings.get(agentRunLearningKey("a1")), undefined, "no row names an asking run");
+});
+
 test("startRun records the server's learning off as no learning", async () => {
   const store = await freshStore();
   const run = await startRun(store, learningDeps({ learning: "off" }), entryOf(), { input: { content: "hi" } });
