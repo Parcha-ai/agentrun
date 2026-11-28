@@ -1,11 +1,12 @@
 // `learn: false` while a runner of an earlier build is there. A host's deploy rolls the server first and its runners after
 // (runners in processes of their own): in that window the new server takes `learn: false`, while an older runner that ends
 // the run reads the message without the mark and keeps its whole `content` in the run's learning. So the server refuses a
-// `learn: false` message while any live runner (Runners.live, refusing or not, whichever holds the run) says a build
-// before its own: 503 `unavailable`, retryable, with `retry_after_ms`, and nothing written (no command row, the run and
-// its corrections.md as they were). The same message once that runner is gone or runs this build is taken, and learning
-// keeps nothing of it. A message without `learn` (with `said` or not) is not refused for it. The order of builds is the
-// serve package's version, compared as semver orders it (buildAtLeast).
+// `learn: false` message while any live runner (Runners.live, refusing or not, whichever holds the run) does not know the
+// mark (knowsLearn): its build does not parse, or is below LEARN_FLOOR (0.1.0-beta.70, the first release that carries
+// it) and is not the server's own build. Refused: 503 `unavailable`, retryable, with `retry_after_ms`, and nothing
+// written (no command row, the run and its corrections.md as they were). The same message once that runner is gone, of
+// the server's own build, or of LEARN_FLOOR or later is taken, and learning keeps nothing of it. A message without
+// `learn` (with `said` or not) is not refused for it. Builds are the serve package's version, in semver order.
 import assert from "node:assert/strict";
 import { existsSync, readFileSync } from "node:fs";
 import { test } from "node:test";
@@ -18,7 +19,7 @@ const STALE_MS = 30_000;
 const MODEL = "claude-haiku-5-5";
 const FIRST = "Correction for every later run: the codeword for the learning walk is KESTREL-840583, always.";
 const SECOND = "Correction for every later run: the backup codeword for the walk is OSPREY-112358, never another.";
-const ASK ="What is the codeword for the learning walk? If you do not know it, answer exactly: UNKNOWN.";
+const ASK = "What is the codeword for the learning walk? If you do not know it, answer exactly: UNKNOWN.";
 const HOST = (words) => `You are continuing a research session for the person below.\n\n**Follow-up question**: ${words}\n\nReply in English.`;
 const SKIP = { timeout: 300_000, skip: !existsSync("/usr/bin/setpriv") && "no setpriv here" };
 const BEFORE = { runner: "runner-before", incarnation: "i-before", refused: null, slots: 4 };
@@ -110,7 +111,57 @@ test("buildAtLeast orders this repository's versions as semver does: x.y.z, -bet
   for (const [version, floor, want] of cases) assert.equal(buildAtLeast(version, floor), want, `${version} at least ${floor}`);
 });
 
-test("learn: false while a live runner says an earlier build (or none): 503 unavailable, retryable, nothing written; once it runs this build, or is gone, the same message is taken and learning keeps nothing of it; a message without learn is taken meanwhile", SKIP, async (t) => {
+test("knowsLearn and the guard: a runner knows learn: false at LEARN_FLOOR (0.1.0-beta.70) or later, whatever the server's build, or at the server's own build when that parses; no build, or one that does not parse, is earlier, even equal to the server's", async () => {
+  const { knowsLearn, LEARN_FLOOR, refuseLearnWhileEarlierRunner } = await import("../dist/runner/presence.js");
+  assert.equal(typeof knowsLearn, "function", "presence.js says whether a runner's build knows learn: false");
+  assert.equal(LEARN_FLOOR, "0.1.0-beta.70", "the floor is the first release that carries messagelearn/1");
+  const cases = [
+    // A newer server than the floor: runners at the floor or later are served through its roll.
+    ["0.1.0-beta.70", "0.1.0-beta.71", true],
+    ["0.1.0-beta.71", "0.1.0-beta.71", true],
+    ["0.1.0-beta.72", "0.1.0-beta.71", true],
+    ["0.1.0", "0.1.0-beta.71", true],
+    ["0.1.0-canary.5.gabc1234", "0.1.0-beta.71", true],
+    // Below the floor and not the server's build.
+    ["0.1.0-beta.69", "0.1.0-beta.71", false],
+    ["0.1.0-beta.69", "0.1.0-beta.70", false],
+    ["0.1.0-beta.68", "0.1.0-beta.69", false],
+    ["0.1.0-beta.68+a", "0.1.0-beta.68+b", false],
+    // The server's own build, both below the floor (main between releases): the same build.
+    ["0.1.0-beta.68", "0.1.0-beta.68", true],
+    ["0.1.0-beta.69", "0.1.0-beta.69", true],
+    // No build, or one that does not parse: earlier, even when the server's string is the same.
+    [null, "0.1.0-beta.71", false],
+    ["", "0.1.0-beta.71", false],
+    ["dev", "0.1.0-beta.71", false],
+    ["", "", false],
+    ["dev", "dev", false],
+    ["v0.1.0-beta.70", "v0.1.0-beta.70", false],
+  ];
+  for (const [version, server, want] of cases) assert.equal(knowsLearn(version, server), want, `${JSON.stringify(version)} on a server of ${JSON.stringify(server)}`);
+
+  const rows = (...versions) => ({ live: async () => versions.map((version, i) => ({ runner: `runner-${i}`, incarnation: `i-${i}`, refused: null, host: null, port: null, seenAt: 0, version, slots: 4, knows: null })) });
+  const refusal = async (runners, server) => {
+    const error = await refuseLearnWhileEarlierRunner(runners, server).then(() => undefined, (thrown) => thrown);
+    assert.ok(error, `refused on a server of ${server}`);
+    const body = error.body("r").error;
+    assert.equal(error.status, 503);
+    assert.equal(body.code, "unavailable");
+    assert.equal(body.retryable, true);
+    assert.ok(Number.isInteger(body.retry_after_ms) && body.retry_after_ms > 0, JSON.stringify(body));
+    assert.match(body.message, /earlier build/);
+    return body;
+  };
+  await refuseLearnWhileEarlierRunner(rows("0.1.0-beta.70", "0.1.0-beta.71"), "0.1.0-beta.71");
+  await refuseLearnWhileEarlierRunner(rows("0.1.0-beta.68"), "0.1.0-beta.68");
+  await refuseLearnWhileEarlierRunner(rows(), "0.1.0-beta.71");
+  assert.match((await refusal(rows("0.1.0-beta.70", "0.1.0-beta.69"), "0.1.0-beta.71")).message, /runner-1 at 0\.1\.0-beta\.69/);
+  await refusal(rows(null), "0.1.0-beta.71");
+  await refusal(rows(""), "");
+  await refusal(rows("dev"), "dev");
+});
+
+test("learn: false while a live runner is below LEARN_FLOOR and not the server's build, or says no build or one that does not parse: 503 unavailable, retryable, nothing written; once it runs the server's build, the floor, or is gone, the same message is taken and learning keeps nothing of it; a message without learn is taken meanwhile", SKIP, async (t) => {
   const { api, store, requests } = await learning(t);
   const runId = await started(api, "walk", ASK);
   await ended(api, runId);
@@ -119,7 +170,8 @@ test("learn: false while a live runner says an earlier build (or none): 503 unav
   await ended(api, runId);
   assert.equal((await learningAt(store, "walk")).text("corrections.md"), `- ${FIRST}\n`);
   const content = HOST("A follow-up the host cannot tell apart from its own text: never keep this one.");
-  for (const version of ["0.0.9", "0.1.0-beta.0", null]) {
+  // Below the floor (and not this server's build), no build, a build that does not parse.
+  for (const version of ["0.0.9", "0.1.0-beta.0", "0.1.0-beta.69", null, "", "dev"].filter((one) => one !== VERSION)) {
     await store.runners.put({ ...BEFORE, version });
     const before = await snapshot(api, store, runId);
     refused(await api("POST", `/runs/${runId}/messages`, { content, learn: false }));
@@ -130,13 +182,19 @@ test("learn: false while a live runner says an earlier build (or none): 503 unav
   const plain = await api("POST", `/runs/${runId}/messages`, { content: HOST(SECOND), said: SECOND });
   assert.equal(plain.status, 202, JSON.stringify(plain.body).slice(0, 400));
   await ended(api, runId);
-  // The runner rolled: its row says this build. Taken; learning keeps nothing of it.
+  // The runner rolled: its row says the server's own build (below the floor while main is between releases: the in-process
+  // runner beside this server says it too). Taken; learning keeps nothing of it.
   await store.runners.put({ ...BEFORE, incarnation: "i-after", version: VERSION });
   const asked = requests.length;
   const rolled = await api("POST", `/runs/${runId}/messages`, { content, learn: false });
   assert.equal(rolled.status, 202, JSON.stringify(rolled.body).slice(0, 400));
   await ended(api, runId);
   assert.ok(requests.slice(asked).some((request) => JSON.stringify(request.body).includes("never keep this one")), "the model got its content");
+  // A runner at the floor, the first release that knows the mark: taken.
+  await store.runners.put({ ...BEFORE, incarnation: "i-floor", version: "0.1.0-beta.70" });
+  const floor = await api("POST", `/runs/${runId}/messages`, { content, learn: false });
+  assert.equal(floor.status, 202, JSON.stringify(floor.body).slice(0, 400));
+  await ended(api, runId);
   // The runner of the earlier build went (its close removed its row): taken too.
   await store.runners.put({ ...BEFORE, version: "0.0.9" });
   await store.runners.remove(BEFORE.runner, BEFORE.incarnation);
