@@ -118,13 +118,17 @@ test("the same fan-out whose siblings then spend their whole hold: the run ends 
   const { start, ended, releaseAfter, data, lines } = await setup(t);
   // The siblings answer at their whole $0.20 hold. The reader's reads go through while there is room beside what they
   // could take; its 11th request (after 10 reads, $0.1005 left beside their holds, under its $0.1024 least) waits for
-  // them, and once they have spent it all it fits nowhere: the run parks for a raise, saying so.
+  // them, and once they have spent it all it fits nowhere: the run parks for a raise, saying so. (A 10th read judged
+  // after they booked is refused: by then the run has spent $0.71 of its cap.)
   const runId = await start("fullhold", delegate(["Hold [bound] h1", "Hold [bound] h2", "Hold [bound] h3", "Read 20 times notes.md"]), 0.8105);
   await releaseAfter(runId, 10);
   const view = await ended(runId);
   const entries = journalOf(data, runId);
   t.diagnostic(`booked in order (session, +hold or -booked): ${traceOf(entries)}`);
-  assert.deepEqual(kinds(entries, "agentrun.cap_refused").map((e) => e.data), [], "the reader's reads were not refused while the run had room");
+  // No read was refused while the siblings' requests were still out: a refusal comes only once they booked their whole hold.
+  const spentAll = entries.findLastIndex((e) => e.kind === "runner.turn" && Math.abs((e.data?.bookedUsd ?? e.data?.usd ?? 0) - HOLD) < 1e-9);
+  const refused = entries.flatMap((e, at) => (e.kind === "agentrun.cap_refused" ? [at] : []));
+  assert.ok(spentAll >= 0 && refused.every((at) => at > spentAll), `refused at entries ${refused}, the siblings booked by entry ${spentAll}: ${traceOf(entries)}`);
   assert.ok(lines().filter((line) => line.child && line.asked.startsWith("Read ")).length >= 10, "the reader read on beside its siblings' holds");
   // Not silent: never a plain completion with no answer; parked, its words naming the cap.
   assert.notEqual(view.status, "completed", JSON.stringify({ status: view.status, answer: view.result?.final_answer }));
