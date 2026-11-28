@@ -958,11 +958,15 @@ test("agentrun deploy whose lock names an agent gone from the target: --agent ID
   }
   assert.deepEqual(proxy.seen.slice(from).filter((one) => WRITES.test(one)), [], "nothing written");
 
-  // A gone: the deploy stops on B, the plan's twin, and its hint names --agent B, which now deploys onto B.
+  // A gone: the deploy stops with nothing written (a target answers another workspace's agent as it answers a deleted
+  // one), and --agent B deploys onto B.
   await gone(a);
+  from = proxy.seen.length;
   const stopped = await cli(env, ["deploy", pkg, "--yes"], key);
   assert.equal(stopped.code, 2, stopped.err);
-  assert.match(stopped.err, new RegExp(`--agent ${b} deploys onto it, --agent new makes another`));
+  assert.match(stopped.err, new RegExp(`The agent ${a} that .* names is not on .* for this sign-in: .* --agent ID deploys onto an agent here, or --agent new makes another`));
+  assert.deepEqual(proxy.seen.slice(from).filter((one) => WRITES.test(one) || one.includes("/templates/import")), [], "nothing written");
+  assert.equal(lockAgent(), a, "the lock is left alone");
   const missing = await cli(env, ["deploy", pkg, "--yes", "--agent", "agt_missing"], key);
   assert.equal(missing.code, 2, missing.err);
   assert.match(missing.err, /--agent agt_missing: .* has no such agent/);
@@ -977,6 +981,25 @@ test("agentrun deploy whose lock names an agent gone from the target: --agent ID
   const c = another.json().agent_id;
   assert.ok(![a, b].includes(c), c);
   assert.deepEqual([await agents(), lockAgent()], [[c], c]);
+});
+
+
+test("agentrun deploy whose locked agent answers 404 or 410 under this sign-in (another workspace's agent reads as a deleted one) makes no agent on its own, sends nothing that writes and leaves the lock alone", { timeout: 60_000 }, async (t) => {
+  const AGENT_ID = "agt_other_workspace";
+  // Hosted answers 404 for an agent of another workspace, in the same words as for a made-up id.
+  const target = await fakeTarget(t, { [`GET /agents/${AGENT_ID}`]: [404, { error: { code: "not_found", message: "This workspace has no run or agent with that id." } }] });
+  const { dir, env } = scratch();
+  const pkg = folder(dir);
+  const lockFile = join(pkg, ".agentrun", "deploy.json");
+  mkdirSync(join(pkg, ".agentrun"), { recursive: true });
+  const lock = `${JSON.stringify({ target: target.base, agent_id: AGENT_ID, revision_id: "rev_1", package_sha256: null, deployed_at: new Date().toISOString() })}\n`;
+  writeFileSync(lockFile, lock);
+  const result = await cli(env, ["deploy", pkg, "--to", target.base, "--yes"], { AGENTRUN_API_KEY: "not-a-secret" });
+  const made = target.seen.filter((key) => key.startsWith("POST /templates/import") || key.includes("/apply"));
+  assert.deepEqual(made, [], `a 404 for the locked agent went on to make one: ${result.err.split("\n")[0]}`);
+  assert.equal(readFileSync(lockFile, "utf8"), lock, "the lock is left alone");
+  assert.equal(result.code, 2, result.err);
+  assert.match(result.err, /is not on .* for this sign-in: it was deleted there, or it is another workspace's\. Nothing was written/);
 });
 
 /** The CLI signed in to `base` with `token` (its config file, 0600): how it reaches an install it does not run. */
