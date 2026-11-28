@@ -265,7 +265,10 @@ async function stepsOn(writer: SessionWriter, before: BeforeRequest, flush: (() 
     });
     // A step an earlier claim admitted and that never answered: booked cut, counted at its hold.
     await booking.bookCut();
-    const open = new Map<string, { ticket: ModelTicket; key: string; heldUsd: number }>();
+    // Each step admitted on this claim and not yet booked. One whose settle is asked counts in the booking's spend from
+    // then on (afterRequest counts it before it writes), so it holds nothing (`settled`). It leaves only once its
+    // runner.turn is written: one whose write failed stays, settled again on the same ticket (afterRequest books it once).
+    const open = new Map<string, { ticket: ModelTicket; key: string; heldUsd: number; settled?: true; settling?: Promise<number | null> }>();
     return {
       /** Books step `id`, asked as `asked` (its model key a decision's priced model, or a paid call's name). */
       async book(id: string, asked: ModelRequest): Promise<Admission> {
@@ -288,13 +291,20 @@ async function stepsOn(writer: SessionWriter, before: BeforeRequest, flush: (() 
       async settle(id: string, usd: number | null, options?: { readonly givenBack?: true }): Promise<number | null> {
         const step = open.get(id);
         if (!step) throw new Error(`no ${what} ${id} is under way on this claim`);
-        open.delete(id);
-        forget(step.key);
-        await booking.models.afterRequest({ input: 0, output: 0, cacheRead: 0, usd, ...(options?.givenBack ? { givenBack: true as const } : {}) }, step.ticket);
-        return usd ?? step.heldUsd;
+        // A settle asked while one is writing is that one: the step is booked once.
+        if (step.settling) return step.settling;
+        step.settled = true;
+        const settling = booking.models.afterRequest({ input: 0, output: 0, cacheRead: 0, usd, ...(options?.givenBack ? { givenBack: true as const } : {}) }, step.ticket).then(() => {
+          open.delete(id);
+          forget(step.key);
+          return usd ?? step.heldUsd;
+        });
+        step.settling = settling;
+        // A write that failed leaves the step open, and says so: the caller may settle it again.
+        return settling.finally(() => (step.settling = undefined));
       },
       spentUsd: () => booking.spentUsd(),
-      heldUsd: () => [...open.values()].reduce((sum, step) => sum + step.heldUsd, 0),
+      heldUsd: () => [...open.values()].reduce((sum, step) => sum + (step.settled ? 0 : step.heldUsd), 0),
     };
   }
 }

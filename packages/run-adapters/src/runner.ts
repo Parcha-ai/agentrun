@@ -453,6 +453,10 @@ function bookingFor(writer: SessionWriter, options: ModelPortOptions & { records
   const freeTurns = new Set<number>();
   /** The requests of this process billed to a plan (Admitted.plan): each booked $0 to the run however it ends. */
   const planTurns = new Set<number>();
+  /** Each request of this process whose runner.turn write failed, as its afterRequest read it as admitted, and the figure
+   *  it counted in `spentUsd`: an afterRequest asked again on the same ticket (a paid step's settle asked again) books it
+   *  as that one would have, its spend counted once, at the figure it is booked at. */
+  const unwritten = new Map<number, { flight: InFlight | undefined; stoppedUsd: ((streamedTokens: number) => number) | undefined; note: { [key: string]: JsonValue } | undefined; plan: boolean; free: boolean; counted: number | undefined }>();
   const answered = read.answered;
   let spentUsd: number | null = read.spentUsd;
   // The ids each request's response gave it, kept as its headers arrived: a request cut off after them reached the provider.
@@ -605,24 +609,27 @@ function bookingFor(writer: SessionWriter, options: ModelPortOptions & { records
       // The turn this request was admitted as (its ticket; without one, the earliest still in flight).
       const turn = ticket?.turn ?? open[0]?.turn ?? turns;
       const at = open.findIndex((f) => f.turn === turn);
+      // Asked again after its write failed: as the first ask read it, which took it from the maps below.
+      const again = unwritten.get(turn);
       // As it was admitted: the bound its hold was priced on (holdShortOf).
-      const flight = at >= 0 ? open[at] : undefined;
+      const flight = again ? again.flight : at >= 0 ? open[at] : undefined;
       if (at >= 0) open.splice(at, 1);
       // A cost that never came in (a response cut short): at what the host held for the request, else unknown. One its
       // client stopped part way at what the host counts it at by what streamed (one token a byte), never more than that.
       const hold = held.get(turn);
-      const stoppedUsd = stoppedAt.get(turn);
+      const stoppedUsd = again ? again.stoppedUsd : stoppedAt.get(turn);
       stoppedAt.delete(turn);
-      const note = notes.get(turn);
+      const note = again ? again.note : notes.get(turn);
       notes.delete(turn);
       // Billed to a plan: so booked however it ended (a cut or a stop reports no usage that says so), at $0 for the cap
       // as its hold is, and $0 to the run (turnCostOf).
-      const plan = planTurns.delete(turn);
+      const plan = again ? again.plan : planTurns.delete(turn);
       if (plan && usage.billing === undefined) usage = { ...usage, billing: "plan" };
       // On a free model nothing it was billed for costs anything: its own cost is a known $0, never unknown. A cost its
       // provider reported above $0 is a cost all the same: booked as it is, never free. A request billed to a plan is the
       // plan's, at no price here, whatever its listing says: never free.
-      const free = freeTurns.delete(turn) && usage.billing === undefined && (usage.usd === null || usage.usd === 0);
+      const freeAdmitted = again ? again.free : freeTurns.delete(turn);
+      const free = freeAdmitted && usage.billing === undefined && (usage.usd === null || usage.usd === 0);
       if (free) usage = { ...usage, usd: 0, free };
       // Its hidden reasoning counts beside all it sent, less the reasoning it sent: max(0, budget - reasoning bytes), so
       // reasoning that streamed is not counted twice and answer text never stands in for it.
@@ -635,7 +642,10 @@ function bookingFor(writer: SessionWriter, options: ModelPortOptions & { records
       // before, its own cost, else what streamed of a stop, else the hold.
       const booking = ended ? bookRequest(ended, { ...(hold === undefined ? (plan ? { hold: 0 } : {}) : { hold }), ...(stoppedUsd ? { stoppedPrice: stoppedUsd } : {}), ...(free ? { free } : {}) }) : undefined;
       const figure = booking ? booking.usd : usage.usd !== null ? usage.usd : stopped === undefined ? hold : Math.min(hold!, stopped);
-      spentUsd = spent(spentUsd, figure ?? undefined);
+      // Counted once: an ask again takes back the figure the failed one counted, unless it is the same. One that counted
+      // an unknown left the spend unknown, and it stays so.
+      if (!again) spentUsd = spent(spentUsd, figure ?? undefined);
+      else if (again.counted !== (figure ?? undefined)) spentUsd = again.counted === undefined ? null : spent(spentUsd === null ? null : spentUsd - again.counted, figure ?? undefined);
       const settle = settles.get(turn);
       const data: SessionRecord["data"] = { turn, usd: usage.usd, ...tokensOf(usage), ...(usage.givenBack ? { givenBack: true } : {}), ...(usage.estimated ? { estimated: true } : {}), ...(usage.tableUsd === undefined ? {} : { tableUsd: usage.tableUsd }), ...(usage.billing ? { billing: usage.billing } : {}), ...(usage.providerIds ? { providerIds: usage.providerIds } : {}), ...(stopped === undefined ? {} : { heldUsd: Math.min(hold!, stopped), stopped: true }), ...(booking ? { bookedUsd: booking.usd, rule: booking.rule } : {}), ...(ended?.end === "nothing" && ended.label === "refused" && ended.reason ? { refusal: ended.reason } : {}), ...(ended?.end === "answered" && ended.label === "error" && ended.reason ? { providerError: ended.reason } : {}), ...(note ? { note } : {}) };
       // Marked so, for a reader to say why it cost nothing (a run on free models: "$0 · free model").
@@ -649,7 +659,16 @@ function bookingFor(writer: SessionWriter, options: ModelPortOptions & { records
         const covers = (r: SessionRecord) => usage.providerIds !== undefined && (r.data as { turn?: number }).turn === turn;
         await write([{ kind: RUNNER_RECORDS.turn, data }], covers);
         settle?.();
+        // Written on an ask again: no booking is left to hand on.
+        if (again) {
+          unwritten.delete(turn);
+          if (scope !== undefined) {
+            handoffOf(scope).refused.delete(turn);
+            handoffDone(scope);
+          }
+        }
       } catch (error) {
+        unwritten.set(turn, { flight, stoppedUsd, note, plan, free: freeAdmitted, counted: figure ?? undefined });
         // Refused (its claim lost as it answered, say): the booking is handed to the session's next booking in this
         // process, which writes it at its bookCut, never cutting a request that answered (handoffs).
         if (scope !== undefined) handoffOf(scope).refused.set(turn, { data, usage, ...(ended ? { ended } : {}), ...(holdShort ? { holdShort } : {}) });
