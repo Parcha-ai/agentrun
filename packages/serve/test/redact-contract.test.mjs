@@ -1095,6 +1095,10 @@ const CASES = [
       ["holding a literal \\x41, in prose, is cut in place (control)", `${H}${B}x41${R}`, `x ${H}${B}x41${R} y`, "x [redacted] y"],
       ["holding a literal \\x41, a character after it written as a \\u escape in prose", `${H}${B}x41${R}`, `x ${H}${B}x41${B}u00${R.charCodeAt(0).toString(16)}${R.slice(1)} y`],
       ["holding a literal \\x41, a character before it written as a \\u escape in prose", `${H}${B}x41${R}`, `x ${B}u00${H.charCodeAt(0).toString(16)}${H.slice(1)}${B}x41${R} y`],
+      // No backslash of its own, but it starts inside a Python escape's tail ("1" after "\x4", or "x41" after "\"): the
+      // view of JSON's escapes alone reads the escape as itself, so it reads the value whole where another of its
+      // characters is a \u escape; the view through Python's reads "A" there.
+      ...[`1${R}`, `x41${R}`].map((value) => [`starting inside the tail of a \\x41 before it (${value.slice(0, value.length - R.length)}), a character in it written as a \\u escape in prose`, value, `x ${H}${B}x41${R.slice(0, 9)}${B}u00${R.charCodeAt(9).toString(16)}${R.slice(10)} y`]),
     ].map(([what, value, text, shown]) => ({ name: `one family's view: a held value ${what}${shown ? "" : " withholds the text"}`, text, values: [value], hides: [H.slice(0, 8), R.slice(0, 8)], exact: shown ? Object.fromEntries(Object.keys(ENTRIES).map((name) => [name, shown])) : all }));
   })(),
   // A held value that holds a "," or a ":", split there by JSON: a login written as a name and its value, two halves
