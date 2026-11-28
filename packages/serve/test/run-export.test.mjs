@@ -593,6 +593,21 @@ test("a dumped key's value repeated in two pieces after a later prompt in the du
   assert.equal(split, await textOf(token), "the split repeat is cut as the whole one is");
 });
 
+// A dump that also prints a value the run already holds: the held value names the listing's cut held (a held value
+// outranks a dump), but the listing is still a dump, so its other key's value is held too and cut where the answer
+// repeats it.
+test("a dump holding a value the run already holds still holds its other key's value: the answer repeating it is cut", async () => {
+  const held = `heldv${hex("dump-held", 24)}`;
+  const token = `tokv${hex("dump-unheld", 20)}`;
+  const answer = `Observed: ${token}`;
+  const reads = { ...dumpThenAnswer("env", `HOME=/root\nDB_PASSWORD=${held}\nAPP_TOKEN=${token}`, answer), cut: async () => ({ values: [held] }) };
+  const { doc, body } = await exported(reads);
+  assert.deepEqual(cutsAt(doc, "/rows/1/tool_result_preview").map((cut) => cut.kind), ["held"], JSON.stringify(doc.cuts));
+  assert.ok(!body.includes(held), "the held value is carried");
+  assert.ok(!body.includes(token), "the dumped token is carried");
+  assert.equal(valueAt(doc, "/rows/2/text"), "Observed: [redacted:held-value]");
+});
+
 test("LVI (11-26): a title made of a transcript is cut as one: its env command's output is an env-dump cut at /run/title", async () => {
   // A run's title is its first message flattened onto one line and clipped: the input's multi-line dump reads as
   // "$ printenv NAME=value NAME=value" there, and the title is cut with that context (flattened), its other fields without.
