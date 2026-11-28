@@ -101,3 +101,13 @@ test("the gateway's Claude default needs a gateway serve sends to: none without 
   assert.equal(await gatewayClaudeModel({ AGENT_MODEL: CLAUDE, AGENT_MODEL_BASE_URL: "https://api.particle.ai/v1" }), undefined);
   assert.deepEqual(await gatewayClaudeModel({ AGENT_MODEL: CLAUDE, AGENT_MODEL_BASE_URL: "https://gateway.example/v1" }), { provider: "agent-model", modelId: CLAUDE });
 });
+
+test("a refused key on the gateway's Claude default names the gateway's key, never Anthropic's", { timeout: 30_000 }, async () => {
+  const { runKeyOf } = await import("../dist/key-refusal.js");
+  const env = { AGENT_MODEL_BASE_URL: "https://gateway.example/v1", AGENT_MODEL: CLAUDE };
+  const gateway = { who: "The gateway at AGENT_MODEL_BASE_URL", field: "AGENT_MODEL_API_KEY", saved: false };
+  assert.deepEqual(runKeyOf(env, "claude-agent"), gateway, "the default: no model named");
+  assert.deepEqual(runKeyOf(env, "claude-agent", `agent-model/${CLAUDE}`), gateway, "the default, named");
+  // With an Anthropic key held, claude-agent's model is Anthropic's own, on that key, as before.
+  assert.equal(runKeyOf({ ...env, ANTHROPIC_API_KEY: KEY("anthropic") }, "claude-agent")?.field, "ANTHROPIC_API_KEY");
+});
