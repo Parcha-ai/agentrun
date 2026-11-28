@@ -180,8 +180,10 @@ async function filesOf(files: readonly ExportFile[], truncated: boolean, uncount
   return { carried, omitted };
 }
 
-/** A NAME=value a dump printed: its value quoted, or bare up to the next blank or quote. */
-const ASSIGNMENT = /(?<![A-Za-z0-9_$])([A-Za-z_][A-Za-z0-9_]{0,127})=("[^"\n]*"|'[^'\n]*'|[^\s"']+)/g;
+/** A NAME=value a dump printed: its value quoted, or bare to the end of its line (an env listing prints a value with
+ *  spaces as it is: APP_TOKEN=alpha beta gamma), its trailing blanks left out, or to the next blank and NAME= on the
+ *  line (a listing flattened onto one line, a run's title, prints them one after another). */
+const ASSIGNMENT = /(?<![A-Za-z0-9_$])([A-Za-z_][A-Za-z0-9_]{0,127})=("[^"\n]*"|'[^'\n]*'|[^\s"'](?:[^\n]*?\S)??(?=\s+[A-Za-z_][A-Za-z0-9_]{0,127}=|[^\S\n]*(?:\n|$)))/g;
 const QUOTED = /^(["'])([^]*)\1$/;
 
 /** What the dumps a pass cut held, to hold when the bundle is cut again: each assignment whole, as it was printed, and its
