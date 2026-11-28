@@ -1090,7 +1090,12 @@ const CASES = [
       ["holding a literal \\n, split by a percent-encoded space", `${H}${B}n${R}`, `x ${H.slice(0, 8)}%20${H.slice(8)}${B}n${R} y`],
       ["holding a literal %41 and a /, its / escaped as \\/", `${H}%41/${R}`, `{"k":"${H}%41${B}/${R}"}`],
       ["holding é and a quote, written with é as a \\u escape", `${H}é"${R}`, `{"k": "${H}${B}u00e9${B}"${R}"}`],
-    ].map(([what, value, text]) => ({ name: `one family's view: a held value ${what} withholds the text`, text, values: [value], hides: [H.slice(0, 8), R.slice(0, 8)], exact: all }));
+      // A literal "\x41" of the value's own: Python's escapes read it as "A", so only the view that reads JSON's
+      // escapes alone reads it as itself where another of the value's characters is written as a \u escape.
+      ["holding a literal \\x41, in prose, is cut in place (control)", `${H}${B}x41${R}`, `x ${H}${B}x41${R} y`, "x [redacted] y"],
+      ["holding a literal \\x41, a character after it written as a \\u escape in prose", `${H}${B}x41${R}`, `x ${H}${B}x41${B}u00${R.charCodeAt(0).toString(16)}${R.slice(1)} y`],
+      ["holding a literal \\x41, a character before it written as a \\u escape in prose", `${H}${B}x41${R}`, `x ${B}u00${H.charCodeAt(0).toString(16)}${H.slice(1)}${B}x41${R} y`],
+    ].map(([what, value, text, shown]) => ({ name: `one family's view: a held value ${what}${shown ? "" : " withholds the text"}`, text, values: [value], hides: [H.slice(0, 8), R.slice(0, 8)], exact: shown ? Object.fromEntries(Object.keys(ENTRIES).map((name) => [name, shown])) : all }));
   })(),
   // A held value that holds a "," or a ":", split there by JSON: a login written as a name and its value, two halves
   // written as an array's two strings. The join view drops the punctuation between strings, so it reads the held value
