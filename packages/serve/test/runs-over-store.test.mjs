@@ -14,7 +14,7 @@ const { sendCommand } = await import("../dist/runner/commands.js");
 const { momentOverStore } = await import("../dist/store-view.js");
 const { readLaunchBody, learningStartOf } = await import("../dist/run-launch.js");
 const { learnedSection } = await import("../dist/learning.js");
-const { agentRunLearningKey, askedLearningOf, noteRunLearning } = await import("../dist/agent-run-learning.js");
+const { agentRunLearningKey, askedLearningOf, noteRunLearning, runLearningNamesOf } = await import("../dist/agent-run-learning.js");
 
 const dirs = [];
 after(() => {
@@ -887,6 +887,19 @@ test("a name or a take-back written over a row another start changed after it wa
   await c.undo();
   assert.deepEqual(await names(), ["run-X"], "each takes back its own name alone");
   assert.deepEqual(await askedLearningOf(store, "a1"), { compile_after: 3 });
+});
+
+test("an asking start reads no other run, however many its agent has named: its cost does not grow with the agent's history", async () => {
+  const store = await freshStore();
+  const now = Date.now();
+  const seeded = Array.from({ length: 500 }, (_, i) => `seed-${String(i).padStart(3, "0")}`);
+  for (const [i, id] of seeded.entries()) await noteRunLearning(store, "a1", id, now - 1_000 - i);
+  // Every read of a run's row or launch the start makes, by run id.
+  const reads = [];
+  const spied = new Proxy(store, { get: (target, key) => (key === "runs" ? new Proxy(target.runs, { get: (runs, k) => (k === "get" || k === "launch" ? async (id, ...rest) => (reads.push(`${k} ${id}`), runs[k](id, ...rest)) : typeof runs[k] === "function" ? runs[k].bind(runs) : runs[k]) }) : Reflect.get(target, key)) });
+  const run = await startRun(spied, learningDeps(), entryOf(), ASKS);
+  assert.deepEqual(reads.filter((one) => !one.endsWith(` ${run.id}`)), [], "no other run read");
+  assert.deepEqual((await runLearningNamesOf(store.settings, "a1")).map((one) => one.run), [run.id, ...seeded], "the start is named newest, every name before it as it was");
 });
 
 test("startRun refuses a learning object on a trigger's start and on a workflow revision, 422 at learning, before anything is stored: no run, no row naming one", async () => {

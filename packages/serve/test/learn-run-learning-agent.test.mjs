@@ -13,6 +13,8 @@
 //   - an agent's purge takes the row naming its newest run that asked, another agent's row kept;
 //   - runs A, B and C ask in order and B and C are purged: the agent reads A's settings, each purge taking its run's
 //     name out of the row, the last one the row;
+//   - an agent holding 500 named asking runs takes 50 asking starts at once: all named, none refused, the newest read;
+//   - agents `a` and `a.b`: a's reads and a's purge never see or touch a.b's names;
 //   - on a server whose learning is off, a run that asks is 400 learning_off in words, nothing stored, and capabilities
 //     say the server takes no learning object (`features.run_learning` false).
 // The audit's hold on the asking run's numbers is learn-audit-ledger.test.mjs's.
@@ -26,7 +28,7 @@ import { agent, follow, serve, withEnv } from "./support.mjs";
 
 const { auditLoopOfAgent } = await import("../dist/runner/audit.js");
 const { auditLoopOf } = await import("../dist/learning-setting.js");
-const { agentRunLearningKey, askedLearningOf } = await import("../dist/agent-run-learning.js");
+const { agentRunLearningKey, askedLearningOf, noteRunLearning, runLearningNamesOf } = await import("../dist/agent-run-learning.js");
 
 const KEY = `not-a-secret-${"agent-learning"}-41d7a0`;
 /** Every variable these tests set or clear: the server holds no model key of its own. */
@@ -220,6 +222,46 @@ test("runs A, B and C ask to learn in that order and B and C are purged (DELETE 
   await purged("A");
   assert.equal(await store.settings.get(key), undefined, "the last asking run's purge takes the row");
   assert.equal((await api("GET", "/agents/plain")).body.learning, undefined, "no asking run is there: its revision's (none)");
+});
+
+test("one agent holding 500 named asking runs takes 50 asking starts at once: every one answers 202 and is named, none refused, and the agent reads the newest", { timeout: 600_000 }, async (t) => {
+  // One frozen clock for the server and its store: the 50 starts name themselves in the millisecond the agent was saved,
+  // so the newest is the greatest run id (the tie rule), and a tie with the save goes to the run.
+  const now = Date.UTC(2026, 10, 28, 12);
+  t.mock.timers.enable({ apis: ["Date"], now });
+  const { api, store } = await keyless(t, { runner: false });
+  await made(api, agent("busy"));
+  // 500 asking runs named before them, as their starts named them: plain names, no run made (a reader passes over them).
+  const seeded = Array.from({ length: 500 }, (_, i) => `seed-${String(i).padStart(3, "0")}`);
+  for (const [i, id] of seeded.entries()) await noteRunLearning(store, "busy", id, now - 1_000 - i);
+  const starts = await Promise.all(Array.from({ length: 50 }, (_, i) => api("POST", "/agents/busy/runs", { input: { content: "Go." }, model_key: KEY, max_cost_usd: 1, learning: { settings: { compile_after: i + 1 } } })));
+  const refused = starts.filter((res) => res.status !== 202);
+  assert.deepEqual(refused.map((res) => res.status), [], `none refused: ${JSON.stringify(refused[0]?.body)}`);
+  const ids = starts.map((res) => res.body.run_id);
+  assert.deepEqual((await runLearningNamesOf(store.settings, "busy")).map((one) => one.run).sort(), [...ids, ...seeded].sort(), "every start is named, and every name before them stays");
+  const newest = ids.reduce((a, b) => (a > b ? a : b));
+  assert.deepEqual(await askedLearningOf(store, "busy"), { compile_after: ids.indexOf(newest) + 1 }, "the agent reads the newest start's settings");
+});
+
+test("agents a and a.b (an id holding another's and a dot): a's reads and a's purge never see or touch a.b's asking run", { timeout: 60_000 }, async (t) => {
+  const { api, store } = await keyless(t, { runner: false });
+  const asked = {};
+  for (const [id, compile_after] of [["a", 2], ["a.b", 7]]) {
+    await made(api, agent(id));
+    const res = await api("POST", `/agents/${id}/runs`, { input: { content: "Go." }, model_key: KEY, max_cost_usd: 1, learning: { settings: { compile_after } } });
+    assert.equal(res.status, 202, JSON.stringify(res.body));
+    asked[id] = res.body.run_id;
+    // Ended as a runner ends it: a run of an agent being purged is final.
+    await store.runs.update(await store.claim(res.body.run_id, "runner-test", { leaseMs: 60_000 }), { state: "ended" });
+    await sleep(5);
+  }
+  assert.deepEqual(await askedLearningOf(store, "a"), { compile_after: 2 }, "a reads its own asking run's settings, never a.b's newer one");
+  assert.deepEqual(await askedLearningOf(store, "a.b"), { compile_after: 7 }, "a.b reads its own");
+  assert.equal((await api("POST", "/agents/a/archive")).status, 200);
+  const deleted = await api("DELETE", "/agents/a");
+  assert.equal(deleted.status, 204, JSON.stringify(deleted.body));
+  assert.deepEqual(await askedLearningOf(store, "a.b"), { compile_after: 7 }, "a's purge left a.b's name: a.b reads its asking run's settings still");
+  assert.equal(await askedLearningOf(store, "a"), undefined, "the purged agent reads no asking run");
 });
 
 test("on a server whose learning is off a run that asks to learn is 400 learning_off in words, nothing stored, and capabilities say the server takes no learning object", { timeout: 60_000 }, async (t) => {
