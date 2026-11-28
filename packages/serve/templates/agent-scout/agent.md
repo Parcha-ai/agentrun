@@ -1,7 +1,7 @@
 ---
 name: agent-scout
 display_name: Agent scout
-version: 0.1.0
+version: 0.2.0
 description: Reads a GitHub repository on a read-only checkout and finds the places in its app where an AI agent would do real work (triage, extraction, review, research, drafting), each with the lines of code that show it, the typed input the app already has there, the typed answer the app would use, and where the app would call it. Answers at most five suggestions as JSON, which the console's Suggested agents page shows to create (a pull request that adds the agent to the repository) or discard.
 license: Apache-2.0
 author: { name: Parcha Labs }

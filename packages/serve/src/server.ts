@@ -2973,10 +2973,13 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
       if (going) return going;
       going = (async () => {
         const mine = (await agents.list()).find((one) => one.template?.id === SCOUT_TEMPLATE && !one.agent.archivedAt);
-        if (mine) return mine.agent.id;
         const pkg = registry.get(SCOUT_TEMPLATE);
+        if (mine && (!pkg || mine.template?.version === pkg.version)) return mine.agent.id;
         if (!pkg) throw new ApiError("unavailable", `This server does not ship the ${SCOUT_TEMPLATE} template, which scans a repository.`);
-        return (await applyTemplate(pkg, { parameters: {} })).applied.agent_id;
+        // A scout made from another version of the package (on a server since upgraded) gets the version shipped here
+        // written onto it, as an apply with agent_id writes it: its id and runs stay, and what the package changed (its
+        // budget, its skill) holds from its next scan.
+        return (await applyTemplate(pkg, mine ? { parameters: {}, agent_id: mine.agent.id } : { parameters: {} })).applied.agent_id;
       })().finally(() => { scouting.delete(at); });
       scouting.set(at, going);
       return going;
