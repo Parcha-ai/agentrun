@@ -741,6 +741,9 @@ export function mcpGateway(options: McpGatewayOptions): McpGateway {
       raw = outcome.raw;
       return result;
     };
+    // An answer that says how a job a submit left running ended settles that job (fal's wait_for_jobs, get_submission),
+    // whatever prices the call itself (no price, a saved one, the meter): read once, for a call that left.
+    const readEndings = () => (went ? settleFrom(server, tool, raw) : Promise.resolve());
     const name = mcpToolName(server, tool);
     const label = { tool: name, charged_by: server, call: callId };
     const commit = options.commit?.();
@@ -749,8 +752,7 @@ export function mcpGateway(options: McpGatewayOptions): McpGateway {
     if (price === undefined && !meter) {
       const result = await call();
       if (commit && went) await record(commit, TOOL_UNMETERED, label).catch(() => undefined);
-      // An answer that says how a job a submit left running ended settles that job (fal's wait_for_jobs, get_submission).
-      await settleFrom(server, tool, raw);
+      await readEndings();
       return result;
     }
     // On the runner's one ledger (paid-calls.ts Ledger.paid): held there at its price before it leaves and settled at its
@@ -759,6 +761,7 @@ export function mcpGateway(options: McpGatewayOptions): McpGateway {
     if (!onLedger) return said(`${name} was not sent: this call has no run to book its price under.`, true);
     if (price !== undefined) {
       const stepped = await paidStep(onLedger, callId ?? name, { name, holdUsd: price, basis: `the price its owner set for ${name}`, by: label.charged_by }, () => call(), () => (went ? price : 0));
+      await readEndings();
       return "refused" in stepped ? said(stepped.refused, true) : stepped.result;
     }
     // The meter reads its prices from the server itself: the run's credential, no record, no booking.
@@ -779,6 +782,8 @@ export function mcpGateway(options: McpGatewayOptions): McpGateway {
       return jobs ? LEFT_OPEN : quote.chargeOf(raw);
     });
     if ("refused" in stepped) return said(stepped.refused, true);
+    // Read before this call's own step is kept open, so a submit's reply never settles the step it leaves open.
+    await readEndings();
     if (stepped.open !== undefined && jobs) await keepOpen(server, stepped.open, onLedger, jobs);
     return stepped.result;
   };
