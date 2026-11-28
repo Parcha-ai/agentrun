@@ -82,6 +82,16 @@ test("a Firecrawl that reports more than the hold is charged the hold, never pas
   near(run.paid.spentUsd(), credits(101), "charged the hold: the 101 pages asked");
 });
 
+test("an uncapped run sends the scrape as asked and charges the credits reported; a plain paid request is charged its price", async () => {
+  const run = await cappedRun(undefined, () => page({ creditsUsed: 3 }));
+  assert.equal((await run.fetch()).answer.ok, true);
+  assert.equal(pdfPagesOf(run.sent[0]), undefined, "no pages added on an uncapped run");
+  near(run.paid.spentUsd(), credits(3), "the 3 credits reported");
+  const fee = { name: "Parallel's search", by: "parallel", usd: 0.001, basis: "Parallel's list price" };
+  await bookedIn({ call: "c8", paid: run.paid }, () => paidRequest(fee, async () => new Response("{}", { status: 200 })));
+  near(run.paid.spentUsd(), credits(3) + 0.001, "charged its $0.001 price, never $0");
+});
+
 test("paidRequest settles a fee held below its price at no more than the hold, whatever `charged` says", async () => {
   const run = await cappedRun(0.5, () => page({ creditsUsed: 1 }));
   const fee = { name: "Firecrawl's scrape", by: "firecrawl", usd: 9.9, basis: "Firecrawl's most for a scrape", least: { usd: 0.00099, basis: "one page" } };

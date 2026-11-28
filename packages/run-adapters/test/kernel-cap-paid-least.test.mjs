@@ -1,5 +1,5 @@
 // A paid call with a `least` (the least it can be sent at: a scrape whose pages its caller caps to fit) is held at its
-// whole price when the cap holds that; else at what the cap has left when that holds the least, the admission's heldUsd
+// whole price when the cap holds that; else at what the cap has left when that holds the least, the admission's fitUsd
 // saying so; refused, in the cap's words for the least, only when what is left holds not even that. A call with no
 // least, or a least not under its price, is held whole or refused as before.
 import assert from "node:assert/strict";
@@ -17,14 +17,25 @@ async function toolsAt(capUsd) {
 
 test("a cap that holds the whole price holds it whole, least or not", async () => {
   const { tools } = await toolsAt(20);
-  near((await tools.admit({ ...SCRAPE, id: "c1#1" })).heldUsd, 9.9, "held whole");
+  const admitted = await tools.admit({ ...SCRAPE, id: "c1#1" });
+  near(admitted.heldUsd, 9.9, "held whole");
+  assert.equal(admitted.fitUsd, undefined, "held at its price: no fit");
   near(tools.heldUsd(), 9.9, "the run holds it");
+});
+
+test("a run with no cap holds nothing and says no fit: its call is sent whole", async () => {
+  const { tools } = await toolsAt(undefined);
+  const admitted = await tools.admit({ ...SCRAPE, id: "c1#1" });
+  assert.equal(admitted.fitUsd, undefined, `no fit on an uncapped run: ${JSON.stringify(admitted)}`);
+  const { least: _least, ...plain } = SCRAPE;
+  assert.equal((await tools.admit({ ...plain, id: "c2#2" })).fitUsd, undefined, "nor for a call with no least");
 });
 
 test("a cap with less than the price but at least the least left holds what is left, and settles within it", async () => {
   const { store, tools } = await toolsAt(5);
   const admitted = await tools.admit({ ...SCRAPE, id: "c1#1" });
   near(admitted.heldUsd, 5, "held at the $5 left");
+  near(admitted.fitUsd, 5, "the fit says it: $5, below the $9.90 price");
   near(tools.heldUsd(), 5, "the run holds $5, not $9.90");
   const [record] = (await store.read(cap.TOOL_SESSION)).filter((r) => r.kind === RUNNER_RECORDS.request).map((r) => r.data);
   near(record.heldUsd, 5, "its record's hold is the $5 held");

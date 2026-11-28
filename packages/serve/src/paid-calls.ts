@@ -56,7 +56,7 @@ export type PaidBooking = {
    *  whose requests in flight it is judged beside and never waits on. `reported`: it settles at the provider's own figure
    *  for the call, written on its runner.request (GET /runs/{run_id}/usage says a `tools` line's basis by it). `least`:
    *  the least it can be sent at (Fee.least): a cap that does not hold `holdUsd` but holds that holds what it has left,
-   *  and its answer's `heldUsd` says what it held. */
+   *  and its answer's `fitUsd` says what it held (Admission.fitUsd); absent, it was held at its price or not at all. */
   admit(request: { id: string; name: string; holdUsd: number; basis: string; call?: string; chargedBy?: string; tool?: string; tag?: string; owed?: true; hold?: true; ref?: string; under?: string; reported?: true; least?: { usd: number; basis: string } }): Promise<unknown>;
   /** `givenBack`: the hold let go unused, nothing sent (RunTools.settle). */
   settle(id: string, usd: number | null, options?: { readonly givenBack?: true }): Promise<unknown>;
@@ -179,9 +179,10 @@ export async function paidStep<T>(paid: PaidBooking, call: string | undefined, f
   }
   // Its ref booked already (by this claim or an earlier one): no step was opened, so nothing is settled.
   if ((admitted as { booked?: unknown } | undefined)?.booked === true) return { result: await run(fee.holdUsd) };
-  // What the cap held (the admission's heldUsd): the price, or less for a step with a `least`; never more than the price.
-  const said = (admitted as { heldUsd?: unknown } | undefined)?.heldUsd;
-  const heldUsd = typeof said === "number" && Number.isFinite(said) && said >= 0 ? Math.min(said, fee.holdUsd) : fee.holdUsd;
+  // What it may be sent for: the price, or what the cap held below it for a step with a `least` (the admission's fitUsd).
+  // A run with no cap holds nothing and says no fit: sent at its price.
+  const fit = (admitted as { fitUsd?: unknown } | undefined)?.fitUsd;
+  const heldUsd = typeof fit === "number" && Number.isFinite(fit) && fit >= 0 ? Math.min(fit, fee.holdUsd) : fee.holdUsd;
   let outcome: { result: T } | { thrown: unknown };
   try {
     outcome = { result: await run(heldUsd) };

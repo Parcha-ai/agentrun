@@ -96,7 +96,7 @@ export interface RunTools {
    *  requests in flight and never waits on them, since one of them may be the request that asked for it. `reported`: it is
    *  settled at the provider's own figure for the call (ModelRequest.paid.reported). `least`: the least it may be sent at
    *  and why (ModelRequest.paid.least): a price the cap does not hold is held at what is left when that holds the least;
-   *  the admission's `heldUsd` says what was held, and the caller sends no more than that buys. */
+   *  the admission's `fitUsd` says what was held, and the caller sends no more than that buys. */
   admit(request: { readonly id: string; readonly name: string; readonly holdUsd: number; readonly basis: string; readonly call?: string; readonly chargedBy?: string; readonly tool?: string; readonly tag?: string; readonly owed?: true; readonly hold?: true; readonly ref?: string; readonly under?: string; readonly reported?: true; readonly least?: { readonly usd: number; readonly basis: string } }): Promise<Admission & { readonly booked?: true }>;
   /** Settles it at what it charged (null: at its hold; 0: nothing was billed). `givenBack`: its hold let go unused,
    *  nothing sent (at 0), its record marked so (ModelUsage.givenBack): never read as a $0 charge or an unpriced one. */
@@ -283,7 +283,10 @@ async function stepsOn(writer: SessionWriter, before: BeforeRequest, flush: (() 
         const admitted = takeVerdict();
         const held = typeof admitted?.holdUsd === "number" ? admitted.holdUsd : 0;
         open.set(id, { ticket, key, heldUsd: held });
-        return { id, heldUsd: held, stoppedUsd: () => held };
+        // Held below its price (a paid call's least, what the cap had left): said, so its sender sends no more than that.
+        // A run with no cap holds nothing (no verdict): never a fit.
+        const fit = admitted !== undefined && typeof asked.feeUsd === "number" && held < asked.feeUsd;
+        return { id, heldUsd: held, ...(fit ? { fitUsd: held } : {}), stoppedUsd: () => held };
       },
       async settle(id: string, usd: number | null, options?: { readonly givenBack?: true }): Promise<number | null> {
         const step = open.get(id);
