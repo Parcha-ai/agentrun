@@ -608,10 +608,10 @@ export async function startRun(store: Store, deps: StartDeps, entry: AgentEntry,
   keyedOrRefused(deps, target, sealed);
   const runId = (deps.newRunId ?? uuidv7)();
   // A run that asks to learn is named among its agent's that did, whose newest that is there its agent-level reads take
-  // the settings of (agent-run-learning.ts), BEFORE it is made: the store writes no settings row in the run's own
-  // transaction, so a name that fails to write refuses the start (the error answers, nothing made), never a run its agent
-  // reads nothing of. A start that then makes no run of this id takes back its own name alone; a reader passes over a
-  // name whose run is not there.
+  // the settings of (agent-run-learning.ts), BEFORE it is made: its own settings key, no other start's read or written,
+  // so starts never contend. The store writes no settings row in the run's own transaction, so a name that fails to
+  // write refuses the start (the error answers, nothing made), never a run its agent reads nothing of. A start that then
+  // makes no run of this id removes its own key; a reader passes over a name whose run is not there.
   const named = launch.learning?.settings ? await noteRunLearning(store, entry.agent.id, runId, Date.now()) : undefined;
   try {
     const labels = labelsOf(body.labels);

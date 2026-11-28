@@ -10,9 +10,9 @@
 //     off, its hold and its promotions read's audit line on that revision's numbers); a run that asks after that save is
 //     on again with its settings;
 //   - a tie goes to the run: one that asks in the millisecond its agent's revision was saved is the newer;
-//   - an agent's purge takes the row naming its newest run that asked, another agent's row kept;
+//   - an agent's purge takes every key naming its runs that asked, another agent's kept;
 //   - runs A, B and C ask in order and B and C are purged: the agent reads A's settings, each purge taking its run's
-//     name out of the row, the last one the row;
+//     key, the last one leaving none;
 //   - an agent holding 500 named asking runs takes 50 asking starts at once: all named, none refused, the newest read;
 //   - agents `a` and `a.b`: a's reads and a's purge never see or touch a.b's names;
 //   - on a server whose learning is off, a run that asks is 400 learning_off in words, nothing stored, and capabilities
@@ -28,7 +28,7 @@ import { agent, follow, serve, withEnv } from "./support.mjs";
 
 const { auditLoopOfAgent } = await import("../dist/runner/audit.js");
 const { auditLoopOf } = await import("../dist/learning-setting.js");
-const { agentRunLearningKey, askedLearningOf, noteRunLearning, runLearningNamesOf } = await import("../dist/agent-run-learning.js");
+const { askedLearningOf, noteRunLearning, runLearningNamesOf } = await import("../dist/agent-run-learning.js");
 
 const KEY = `not-a-secret-${"agent-learning"}-41d7a0`;
 /** Every variable these tests set or clear: the server holds no model key of its own. */
@@ -165,37 +165,37 @@ test("a tie goes to the run: a run that asks to learn in the very millisecond it
   assert.equal((await api("GET", "/agents/plain")).body.learning, undefined, "no run asked yet");
   const res = await api("POST", "/agents/plain/runs", { input: { content: "Go." }, model_key: KEY, max_cost_usd: 1, learning: { settings: { compile_after: 2 } } });
   assert.equal(res.status, 202, JSON.stringify(res.body));
-  const named = await store.settings.get(agentRunLearningKey("plain"));
+  const named = await runLearningNamesOf(store.settings, "plain");
   const revision = await store.agents.revision((await store.agents.get("plain")).currentRevision);
-  assert.deepEqual(named, { runs: [{ run: res.body.run_id, at: revision.createdAt }] }, "the run was named in the millisecond the revision was saved");
+  assert.deepEqual(named, [{ run: res.body.run_id, at: revision.createdAt }], "the run was named in the millisecond the revision was saved");
   const view = (await api("GET", "/agents/plain")).body;
   assert.equal(typeof view.learning?.pending, "number", `a tie goes to the run: the agent learns (${JSON.stringify(view.learning)})`);
 });
 
-test("an agent's purge takes the row naming its newest run that asked to learn; another agent's row stays", { timeout: 60_000 }, async (t) => {
+test("an agent's purge takes every key naming a run of it that asked to learn; another agent's stay", { timeout: 60_000 }, async (t) => {
   const { api, store } = await keyless(t, { runner: false });
-  const asked = {};
-  for (const id of ["gone", "kept"]) {
-    await made(api, agent(id));
+  const asked = { gone: [], kept: [] };
+  for (const id of ["gone", "gone", "kept"]) {
+    if (!asked[id].length) await made(api, agent(id));
     const res = await api("POST", `/agents/${id}/runs`, { input: { content: "Go." }, model_key: KEY, max_cost_usd: 1, learning: { settings: { compile_after: 2 } } });
     assert.equal(res.status, 202, JSON.stringify(res.body));
-    asked[id] = res.body.run_id;
+    asked[id].unshift(res.body.run_id);
     // Ended as a runner ends it: a run of an agent being purged is final.
     await store.runs.update(await store.claim(res.body.run_id, "runner-test", { leaseMs: 60_000 }), { state: "ended" });
-    assert.deepEqual((await store.settings.get(agentRunLearningKey(id)))?.runs?.map((one) => one.run), [res.body.run_id], `${id}'s asking run is named`);
+    await sleep(5);
+    assert.deepEqual((await runLearningNamesOf(store.settings, id)).map((one) => one.run), asked[id], `${id}'s asking runs are named`);
   }
   assert.equal((await api("POST", "/agents/gone/archive")).status, 200);
   const deleted = await api("DELETE", "/agents/gone");
   assert.equal(deleted.status, 204, JSON.stringify(deleted.body));
-  assert.equal(await store.settings.get(agentRunLearningKey("gone")), undefined, "the purged agent's row is gone");
-  assert.deepEqual((await store.settings.get(agentRunLearningKey("kept")))?.runs?.map((one) => one.run), [asked.kept], "the other agent's row is as it was");
+  assert.deepEqual((await store.settings.all({ prefix: "agent.run_learning.gone." })).map((row) => row.key), [], "every key naming the purged agent's asking runs is gone");
+  assert.deepEqual((await runLearningNamesOf(store.settings, "kept")).map((one) => one.run), asked.kept, "the other agent's are as they were");
 });
 
-test("runs A, B and C ask to learn in that order and B and C are purged (DELETE /runs): the agent reads A's settings, never its revision's, and the row names only the asking runs that are there", { timeout: 60_000 }, async (t) => {
+test("runs A, B and C ask to learn in that order and B and C are purged (DELETE /runs): the agent reads A's settings, never its revision's, and its keys name only the asking runs that are there", { timeout: 60_000 }, async (t) => {
   const { api, store } = await keyless(t, { runner: false });
   await made(api, agent("plain"));
-  const key = agentRunLearningKey("plain");
-  const names = async () => (await store.settings.get(key))?.runs?.map((one) => one.run);
+  const names = async () => (await runLearningNamesOf(store.settings, "plain")).map((one) => one.run);
   const asked = {};
   for (const [who, compile_after] of [["A", 2], ["B", 3], ["C", 4]]) {
     const res = await api("POST", "/agents/plain/runs", { input: { content: "Go." }, model_key: KEY, max_cost_usd: 1, learning: { settings: { compile_after } } });
@@ -220,7 +220,7 @@ test("runs A, B and C ask to learn in that order and B and C are purged (DELETE 
   const view = (await api("GET", "/agents/plain")).body;
   assert.equal(typeof view.learning?.pending, "number", `its view says its learning on A's settings, its revision having none: ${JSON.stringify(view.learning)}`);
   await purged("A");
-  assert.equal(await store.settings.get(key), undefined, "the last asking run's purge takes the row");
+  assert.deepEqual(await names(), [], "the last asking run's purge takes its key: none left");
   assert.equal((await api("GET", "/agents/plain")).body.learning, undefined, "no asking run is there: its revision's (none)");
 });
 

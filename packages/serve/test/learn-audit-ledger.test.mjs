@@ -38,6 +38,7 @@ const { learningOf } = await import("../dist/learn/rows.js");
 const { workflowDigest } = await import("../dist/runner/workflow-first.js");
 const { askedForCompile } = await import("../dist/learn/compile.js");
 const { readAudits } = await import("../dist/learn/audit.js");
+const { noteRunLearning } = await import("../dist/agent-run-learning.js");
 const { agentCostOverStore, runAllInOverStore } = await import("../dist/store-reads/learning.js");
 const { runTimeline } = await import("../dist/store-reads/journal.js");
 const { viewOverStore } = await import("../dist/store-view.js");
@@ -341,8 +342,8 @@ test("(run learning) the hold takes the numbers of the agent's newest run that a
   const asked = async () => ({ learning: { ...startAt((await w.server.learning.seed("agent-1")).save.id), settings } });
   const first = await w.start(skipped, `Question for ${skipped}`, await asked());
   assert.equal(first.metrics?.path, "workflow");
-  // Named the agent's newest run that asked, in the row its start writes (agent-run-learning.ts noteRunLearning).
-  await w.server.settings.put("agent.run_learning.agent-1", { runs: [{ run: first.id, at: first.startedAt }] });
+  // Named the agent's newest run that asked, as its start names it (agent-run-learning.ts noteRunLearning).
+  await noteRunLearning(w.server, "agent-1", first.id, first.startedAt);
   for (const id of picked) assert.equal((await w.start(id, `Question for ${id}`, await asked())).metrics?.path, "workflow");
   assert.deepEqual((await w.shadows()).map(({ launch }) => launch.audit.of).sort(), [...picked].sort(), "drawn at the runs' audit_every 5");
   const next = await w.start("rl-next", "Question next", await asked());
@@ -673,7 +674,7 @@ test("(run learning) a run that asked with agree_on is audited on it: a served a
   const asked = async () => ({ learning: { ...startAt((await w.server.learning.seed("agent-1")).save.id), settings } });
   const served = await w.start("asked-1", "What is six times seven", await asked());
   assert.equal(served.metrics?.path, "workflow", JSON.stringify(served.metrics));
-  await w.server.settings.put("agent.run_learning.agent-1", { runs: [{ run: served.id, at: served.startedAt }] });
+  await noteRunLearning(w.server, "agent-1", served.id, served.startedAt);
   const shadow = await w.shadowOf("asked-1");
   assert.ok(shadow, "drawn at the run's audit_every 1");
   assert.deepEqual(shadow.launch.audit?.settings?.agree_on, ["answer", "sure"], "the shadow's launch carries the served run's settings");
@@ -693,7 +694,7 @@ test("(run learning) a revision saved after the asking run wins for a run served
   const served = await w.start("moved-1", "Question for moved-1", await asked());
   assert.equal(served.metrics?.path, "workflow", JSON.stringify(served.metrics));
   assert.ok(await w.shadowOf("moved-1"), "drawn at the run's audit_every 1");
-  await w.server.settings.put("agent.run_learning.agent-1", { runs: [{ run: served.id, at: served.startedAt }] });
+  await noteRunLearning(w.server, "agent-1", served.id, served.startedAt);
   // Saved after the asking run, current from here, at every default; the runs here stay on the revision before it.
   await w.server.agents.addRevision({ id: "rev-2", agentId: "agent-1", kind: "agentic", body: { instructions: "Answer.", tools: [], learning: true } });
   assert.ok((await w.server.agents.revision("rev-2")).createdAt > served.startedAt, "the revision was saved after the asking run");
