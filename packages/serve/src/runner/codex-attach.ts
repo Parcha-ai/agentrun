@@ -107,10 +107,15 @@ export const ATTACH_CODEX_INTEGRITY: Readonly<Record<string, string>> = {
   "@openai/codex-darwin-arm64": "sha512-B239wE7pGeOmjylfqLymDIwuL4QgQR7pQZc5phHpZ3t8UVkno9AS3dNPEprm7AzZHw3kf2I6Uf+uOFfjGegELQ==",
 };
 
-/** The pinned Codex's platform package, fetched once per machine (a box, or the runner) with npm into `root` and checked
- *  against the pinned integrity before it is unpacked: a tarball that is not the pinned one never runs. Prints the
- *  binary's path. */
-export function boxCodexScript(version: string, integrity: Readonly<Record<string, string>>, root = '"$HOME/.agentrun-codex"'): string {
+/** Where an image carries the pinned Codex ahead of time (an E2B template made for Codex sessions): the platform
+ *  package unpacked under `<BAKED_CODEX>/<version>/`, as the script below unpacks it under its root. */
+export const BAKED_CODEX = "/opt/agentrun-codex";
+
+/** The pinned Codex's platform package: the image's own copy under `baked` when it has this version, else fetched once
+ *  per machine (a box, or the runner) with npm into `root` and checked against the pinned integrity before it is
+ *  unpacked: a tarball that is not the pinned one never runs. Prints the binary's path. A baked copy is the image's,
+ *  checked when the image was built; in a box it can only do what any program there can. */
+export function boxCodexScript(version: string, integrity: Readonly<Record<string, string>>, root = '"$HOME/.agentrun-codex"', baked = JSON.stringify(BAKED_CODEX)): string {
   const pin = (p: string) => toml(integrity[`@openai/codex-${p}`] ?? "");
   return [
     "set -eu",
@@ -121,6 +126,8 @@ export function boxCodexScript(version: string, integrity: Readonly<Record<strin
     `  Darwin-arm64) T=aarch64-apple-darwin; P=darwin-arm64; I=${pin("darwin-arm64")};;`,
     '  *) echo "this machine runs no pinned Codex: $(uname -s) $(uname -m)" >&2; exit 3;;',
     "esac",
+    `O=${baked}/${version}/package/vendor/$T/bin/codex`,
+    'if [ -x "$O" ]; then printf %s "$O"; exit 0; fi',
     `D=${root}/${version}`,
     'B="$D/package/vendor/$T/bin/codex"',
     'if [ ! -x "$B" ]; then',
@@ -153,12 +160,13 @@ async function boxCodex(client: ComputerClient, version: string, integrity: Read
 
 /** One environment connection of Codex's = one exec-server in the box, its stdio relayed line by line to WebSocket
  *  frames (both sides speak newline-delimited JSON-RPC). The box's process is killed when the connection ends. */
-function bridgeConnection(ws: WebSocket, opts: CodexAttachOptions, codexInBox: string, live: Set<() => Promise<void>>): void {
+export function bridgeConnection(ws: WebSocket, opts: CodexAttachOptions, codexInBox: string, live: Set<() => Promise<void>>): void {
   const { client, log } = opts;
   let id: string | undefined;
   let closed = false;
-  let writes = Promise.resolve();
+  // The frames not yet written: those before the process's start, and those that came while a write was on its way.
   const queued: string[] = [];
+  let writing = false;
   opts.touch?.start();
   const end = async (why: string) => {
     if (closed) return;
@@ -171,13 +179,25 @@ function bridgeConnection(ws: WebSocket, opts: CodexAttachOptions, codexInBox: s
     opts.touch?.end(Date.now());
   };
   live.add(() => end("session stopped"));
-  const send = (frame: string) => {
-    writes = writes.then(() => call(client, "process.write", { id, data: b64(frame.endsWith("\n") ? frame : `${frame}\n`) })).then(() => undefined, (e: unknown) => void end(`write: ${(e as Error).message}`));
+  // One write at a time, in order, each with every frame queued since the last: a write is a round trip to the box (over
+  // E2B an HTTP request to envd), so the requests app-server sends at once go together rather than one round trip each.
+  const flush = async () => {
+    if (writing || !id) return;
+    writing = true;
+    try {
+      while (queued.length && !closed) {
+        const data = queued.splice(0).map((frame) => (frame.endsWith("\n") ? frame : `${frame}\n`)).join("");
+        await call(client, "process.write", { id, data: b64(data) });
+      }
+    } catch (e) {
+      await end(`write: ${(e as Error).message}`);
+    } finally {
+      writing = false;
+    }
   };
   ws.on("message", (data) => {
-    const frame = data.toString();
-    if (id) send(frame);
-    else queued.push(frame);
+    queued.push(data.toString());
+    void flush();
   });
   ws.on("close", () => void end("connection closed"));
   void (async () => {
@@ -185,7 +205,7 @@ function bridgeConnection(ws: WebSocket, opts: CodexAttachOptions, codexInBox: s
       ({ id } = await call<{ id: string }>(client, "process.start", { argv: [codexInBox, "exec-server", "--listen", "stdio"], cwd: BOX_CWD, stdin: true }));
       log?.(`codex-attach: the box's exec-server ${id} started`);
       if (closed) return void (await call(client, "process.signal", { id, signal: "KILL" }).catch(() => undefined));
-      for (const frame of queued.splice(0)) send(frame);
+      void flush();
       let offset = 0;
       let pending = "";
       while (!closed) {

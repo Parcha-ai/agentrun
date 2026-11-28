@@ -22,7 +22,10 @@ const REFUSED = 2;
 const ID = /^[A-Za-z0-9_-]{1,128}$/;
 /** How long the run's session may take to come up: its computer's start and Codex fetched into it, the first time. */
 const READY_MS = 10 * 60_000;
-const POLL_MS = 2_000;
+/** How often the session's handshake is tried while it comes up, and how often the run itself is read meanwhile (its
+ *  phase, and whether it ended first). */
+const PROBE_MS = 250;
+const READ_MS = 2_000;
 /** How often the run is read while the TUI is attached: its end ends the TUI, which would only try to reconnect. */
 const WATCH_MS = 5_000;
 const ENDED = new Set(["completed", "failed", "cancelled", "expired"]);
@@ -230,10 +233,16 @@ export const CODEX = {
     // Up when the server's route answers a handshake (the run's session handed over); over when the run ended first.
     const until = Date.now() + READY_MS;
     let said = "";
+    let readAt = 0;
     for (;;) {
       const status = await probe(base, path, target.token);
       if (status === 101) break;
       if (status === 401) throw cli.fail(1, "The server refused this CLI's token for the run's session.");
+      if (Date.now() - readAt < READ_MS) {
+        await new Promise((resolve) => setTimeout(resolve, PROBE_MS));
+        continue;
+      }
+      readAt = Date.now();
       const read = await call(cli, target, io, "GET", `/runs/${encodeURIComponent(runId)}`);
       if (read.refused) throw cli.fail(1, `GET /runs/${runId}: ${read.refused.code}: ${read.refused.message}`);
       const run = read.answer ?? {};
@@ -241,7 +250,7 @@ export const CODEX = {
       const phase = typeof run.phase === "string" ? run.phase : run.computer?.held?.state ?? run.status ?? "";
       if (phase && phase !== said) io.stderr.write(`agentrun codex: ${(said = phase)}\n`);
       if (Date.now() > until) throw cli.fail(1, `Run ${runId}'s Codex session did not come up in ${READY_MS / 60_000} minutes (is hold_tui on for this server and agent?).`);
-      await new Promise((resolve) => setTimeout(resolve, POLL_MS));
+      await new Promise((resolve) => setTimeout(resolve, PROBE_MS));
     }
 
     // Not under a temp folder: Codex refuses to set its helper commands up in a CODEX_HOME there, and says so on screen.

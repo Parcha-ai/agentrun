@@ -1386,6 +1386,18 @@ A Daytona computer mounts the run's folder only where `DAYTONA_ARCHIL_EGRESS` na
 egress relay (see Mode 2 above), and then it needs this snapshot. A changed recipe is a new name, so build again after
 an upgrade that changes `box/`. A Daytona [box](#sandbox) never reads it.
 
+**An E2B computer's template.** Unset, every E2B computer, sandbox or desktop, starts from the box template the release
+publishes (`agentrun-oss/agentrun-archil-<recipe hash>`). `AGENTRUN_E2B_TEMPLATE` names another template in its place,
+by the name or id E2B gives it. Build it from the box template, so it keeps Archil's client and the desktop. A blank value
+is unset. The one `agentrun codex` sessions want is built by the script below. It adds the pinned Codex under
+`/opt/agentrun-codex`, which a session's box then runs instead of fetching, and a service that reads that binary once in
+each new box while the server sets it up. Build it again after an upgrade that changes the Codex pin or `box/`: either
+change is a new name.
+
+```sh
+E2B_API_KEY=... node packages/serve/scripts/build-e2b-codex.mjs   # prints template=agentrun-codex-<version>-<12 hex>
+```
+
 **Before unsetting `DAYTONA_ARCHIL_EGRESS` on a server with open runs.** Each open run's folder moves from the Archil
 mount to a synced folder at its next claim. The synced claim reads the folder through Archil's file API, which lists a
 link an exec made (a venv, `node_modules/.bin`) as a file and won't read it. So it takes the folder's links from the

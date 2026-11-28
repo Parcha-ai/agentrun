@@ -12,7 +12,7 @@ import { raw } from "./store-target.mjs";
 import { dropAgentAttach, proxyAgentAttach, putAgentAttach, readAgentAttach } from "../dist/agent-attach.js";
 import { CODEX_TUI_FLAG } from "../dist/attach-clis.js";
 import { holdIssues, holdOf } from "../dist/computer-held.js";
-import { ATTACH_CODEX_INTEGRITY, ATTACH_CODEX_VERSION, attachPolicy, boxCodexScript, offeredToolNames, sessionConfig } from "../dist/runner/codex-attach.js";
+import { ATTACH_CODEX_INTEGRITY, ATTACH_CODEX_VERSION, attachPolicy, boxCodexScript, bridgeConnection, offeredToolNames, sessionConfig } from "../dist/runner/codex-attach.js";
 import { attachCodex } from "../dist/runner/adapter-run-spec.js";
 import { RECORD_CHARS, quoted, startCodexFront, userShellRecord } from "../dist/runner/codex-front.js";
 import { WebSocket, WebSocketServer } from "ws";
@@ -206,6 +206,42 @@ test("the attach Codex (runner and box) is the pinned release, checked against i
   assert.ok(check > 0 && check < script.indexOf("tar -xzf"), "the integrity is checked before tar");
 });
 
+test("a box whose image carries the pinned Codex under the baked folder runs that one and fetches nothing; without it, the script fetches", async (t) => {
+  const { mkdtempSync, mkdirSync, writeFileSync, existsSync, rmSync } = await import("node:fs");
+  const { join } = await import("node:path");
+  const { tmpdir } = await import("node:os");
+  const { spawnSync } = await import("node:child_process");
+  const triple = { "linux-x64": "x86_64-unknown-linux-musl", "linux-arm64": "aarch64-unknown-linux-musl", "darwin-x64": "x86_64-apple-darwin", "darwin-arm64": "aarch64-apple-darwin" }[`${process.platform}-${process.arch}`];
+  if (!triple) return t.skip("no pinned Codex for this machine");
+  const dir = mkdtempSync(join(tmpdir(), "baked-codex-"));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  // npm, when called, leaves a mark and fails: the baked case must never reach it.
+  mkdirSync(join(dir, "bin"));
+  writeFileSync(join(dir, "bin", "npm"), `#!/bin/sh\ntouch "${join(dir, "npm-called")}"\nexit 9\n`, { mode: 0o755 });
+  const baked = join(dir, "opt");
+  const binary = join(baked, "0.172.0", "package", "vendor", triple, "bin", "codex");
+  const run = () => spawnSync("bash", ["-c", boxCodexScript("0.172.0", ATTACH_CODEX_INTEGRITY, JSON.stringify(join(dir, "home")), JSON.stringify(baked))], { encoding: "utf8", env: { PATH: `${join(dir, "bin")}:/usr/bin:/bin` } });
+
+  const fetched = run();
+  assert.notEqual(fetched.status, 0, "no baked Codex: the script goes to npm (which fails here)");
+  assert.ok(existsSync(join(dir, "npm-called")), "and npm was called");
+  rmSync(join(dir, "npm-called"));
+  rmSync(join(dir, "home"), { recursive: true, force: true });
+
+  mkdirSync(join(binary, ".."), { recursive: true });
+  writeFileSync(binary, "#!/bin/sh\n", { mode: 0o755 });
+  const used = run();
+  assert.equal(used.status, 0, used.stderr);
+  assert.equal(used.stdout, binary, "the baked binary's path is printed");
+  assert.ok(!existsSync(join(dir, "npm-called")), "npm is never called");
+  assert.ok(!existsSync(join(dir, "home")), "nothing is written under the root");
+
+  const other = boxCodexScript("0.173.0", ATTACH_CODEX_INTEGRITY, JSON.stringify(join(dir, "home")), JSON.stringify(baked));
+  const wrongVersion = spawnSync("bash", ["-c", other], { encoding: "utf8", env: { PATH: `${join(dir, "bin")}:/usr/bin:/bin` } });
+  assert.notEqual(wrongVersion.status, 0, "a baked Codex of another version is not the pinned one: the script fetches");
+  assert.ok(existsSync(join(dir, "npm-called")));
+});
+
 /** A stand-in app-server: its capability token, a thread whose folder it names, and every message it got. */
 async function standInAppServer(t, sessionToken) {
   const got = [];
@@ -375,4 +411,32 @@ test("a person's command is quoted as Codex 0.172's app-server quotes one (each 
     ['grep -r "é" .', `'grep -r "é" .'`],
   ];
   for (const [command, codex] of seen) assert.equal(quoted(command), codex, command);
+});
+
+test("the bridge to the box's exec-server sends the frames that came while a write was on its way in one write, in their order", async () => {
+  // Each process.write is a round trip to the box (over E2B, an HTTP request to envd): app-server's requests sent at once
+  // must not wait out one round trip each. A stand-in WebSocket and computer client; each write takes 100 ms.
+  const ws = Object.assign(new (await import("node:events")).EventEmitter(), { readyState: 1, OPEN: 1, CONNECTING: 0, send() {}, close() {} });
+  const writes = [];
+  let stop;
+  const stopped = new Promise((resolve) => (stop = resolve));
+  const client = {
+    async call(method, params) {
+      if (method === "process.start") return { ok: true, value: { id: "p1" } };
+      if (method === "process.write") {
+        writes.push(Buffer.from(params.data, "base64").toString("utf8"));
+        await new Promise((resolve) => setTimeout(resolve, 100));
+        return { ok: true, value: {} };
+      }
+      if (method === "process.read") return stopped.then(() => ({ ok: true, value: { data: "", nextOffset: 0, exited: true } }));
+      return { ok: true, value: {} };
+    },
+  };
+  bridgeConnection(ws, { client, runId: "r" }, "/opt/codex", new Set());
+  await new Promise((resolve) => setTimeout(resolve, 20));
+  for (const frame of ["a1", "b2", "c3", "d4"]) ws.emit("message", Buffer.from(frame));
+  await new Promise((resolve) => setTimeout(resolve, 450));
+  stop();
+  assert.equal(writes.join(""), "a1\nb2\nc3\nd4\n", "every frame, once, in order");
+  assert.ok(writes.length <= 2, `${writes.length} writes for 4 frames sent at once: ${JSON.stringify(writes)}`);
 });

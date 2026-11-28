@@ -43,8 +43,8 @@ c.on("data", (d) => {
 });
 `;
 
-async function standIn(t, { readyAfter = 2, agent = "coder" } = {}) {
-  const seen = { creates: [], upgrades: [], releases: [], probes: 0 };
+async function standIn(t, { readyAfter = 2, readyAtMs, agent = "coder" } = {}) {
+  const seen = { creates: [], upgrades: [], releases: [], probes: 0, reads: 0, firstProbe: undefined, attachedAt: undefined };
   let status = "queued";
   const server = createServer(async (req, res) => {
     let body = "";
@@ -54,6 +54,7 @@ async function standIn(t, { readyAfter = 2, agent = "coder" } = {}) {
       seen.creates.push(JSON.parse(body));
       return res.writeHead(201, { "content-type": "application/json" }).end(JSON.stringify({ run_id: "run-7", status: "queued" }));
     }
+    if (req.method === "GET" && req.url === "/v2/runs/run-7") seen.reads += 1;
     if (req.method === "GET" && req.url === "/v2/runs/run-7") return res.writeHead(200, { "content-type": "application/json" }).end(JSON.stringify({ run_id: "run-7", status, computer: { held: { state: status === "queued" ? "waiting" : "released" } } }));
     if (req.method === "POST" && req.url === "/v2/runs/run-7/computer/release") {
       seen.releases.push(body);
@@ -64,8 +65,11 @@ async function standIn(t, { readyAfter = 2, agent = "coder" } = {}) {
   server.on("upgrade", (req, socket) => {
     seen.upgrades.push({ url: req.url, authorization: req.headers.authorization, origin: req.headers.origin });
     if (req.url !== "/v2/runs/run-7/attach/codex" || req.headers.authorization !== `Bearer ${TOKEN}`) return socket.end("HTTP/1.1 401 Unauthorized\r\n\r\n");
-    // Not up for the first probes: the session comes up later.
-    if (++seen.probes <= readyAfter) return socket.end("HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\n\r\n");
+    // Not up for the first probes (or until readyAtMs after the first): the session comes up later.
+    seen.firstProbe ??= Date.now();
+    const up = readyAtMs === undefined ? ++seen.probes > readyAfter : (++seen.probes, Date.now() - seen.firstProbe >= readyAtMs);
+    if (!up) return socket.end("HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\n\r\n");
+    seen.attachedAt ??= Date.now();
     socket.write("HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n\r\n");
     socket.pipe(socket);
   });
@@ -101,6 +105,19 @@ test("agentrun codex --agent: a held run asking for the Codex session, the TUI a
   assert.equal(seen.releases.length, 1, "released at the TUI's exit");
   assert.match(out.err, /run run-7 released/);
   assert.ok(!`${out.out}${out.err}`.includes(TOKEN), "the token is never printed");
+});
+
+test("agentrun codex attaches within a moment of the session coming up, and reads the run no more than every 2 s while it waits", { timeout: 60_000 }, async (t) => {
+  const { dir, env } = scratch("codex-soon");
+  const { seen, base } = await standIn(t, { readyAtMs: 2_300 });
+  const codex = join(dir, "codex");
+  writeFileSync(codex, FAKE_CODEX);
+  chmodSync(codex, 0o755);
+  const out = await cli({ ...env, AGENTRUN_API_KEY: TOKEN, SAW: join(dir, "saw.json") }, ["codex", "--agent", "coder", "--base-url", base, "--codex", codex]);
+  assert.equal(out.code, 0, out.err);
+  const late = seen.attachedAt - (seen.firstProbe + 2_300);
+  assert.ok(late < 1_000, `the session came up 2.3 s after the first probe and was attached ${late} ms later`);
+  assert.ok(seen.reads <= 3, `the run read ${seen.reads} times in 2.3 s`);
 });
 
 test("agentrun codex --run keeps the run at the TUI's exit unless --release; flags are checked before any request", { timeout: 60_000 }, async (t) => {
