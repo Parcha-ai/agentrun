@@ -14,6 +14,23 @@ const ID = /^[A-Za-z0-9_-]{1,160}$/;
 const DIGEST = /^[a-f0-9]{64}$/;
 const MAX_BODY = 128 * 1024 * 1024;
 const NATIVE_EXCLUSIONS = ["apps", "plugins", "image_generation", "cloud_skills", "goals", "web_search"];
+// Only these fixed exporter explanations may reach output; arbitrary exception text and codes stay private.
+const CAPTURE_DETAILS = new Map([
+  ["limit", new Set([
+    "The source snapshot exceeded its time limit.", "A source file exceeds the per-file byte limit.",
+    "Source reads exceed the total byte limit.", "The source snapshot contains too many paths.",
+    "A source directory exceeds the file limit.", "The skill closure contains too many links.",
+    "Source credential checks exceed the snapshot byte limit.",
+  ])],
+  ["source_changed", new Set([
+    "Source content changed during export; retry from fresh discovery.",
+    "Source paths changed during export; retry from fresh discovery.", "A source file changed while it was read.",
+    "A source path changed while it was read.", "Native policy changed during export.",
+    "Source account metadata changed during export.", "Source account metadata changed during policy inspection.",
+    "A selected skill link changed during capture.", "Configuration changed after discovery; discover the selected target again.",
+  ])],
+  ["source_unavailable", new Set()], ["unsupported_platform", new Set()],
+]);
 const within = (path, root) => path === root || path.startsWith(root + sep);
 const setupSnapshot = snapshot => snapshot?.scope === "setup" && snapshot.project?.git === null && Array.isArray(snapshot.entries)
   && snapshot.entries.every(entry => entry.role !== "project" && entry.path !== "project" && !entry.path?.startsWith("project/"));
@@ -478,7 +495,11 @@ export async function localSetup(ctx, { connectOnly = false, fetch: fetcher, cap
   }
   let captured;
   try { captured = await capture({ ...selection, environment: ctx.env, secretValues: [target.token] }); }
-  catch (error) { throw ctx.cli.fail(2, `The local setup could not be captured (${error?.code ?? error?.name ?? "source_unavailable"}). Nothing was uploaded.`); }
+  catch (error) {
+    const code = CAPTURE_DETAILS.has(error?.code) ? error.code : "source_unavailable";
+    const detail = CAPTURE_DETAILS.get(code).has(error?.message) ? ` ${error.message}` : "";
+    throw ctx.cli.fail(2, `The local setup could not be captured (${code}).${detail} Nothing was uploaded.`);
+  }
   return deployCapturedSetup(ctx, captured, target, { fetch: fetcher, connectOnly, now });
 }
 

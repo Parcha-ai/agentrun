@@ -17,7 +17,7 @@ export async function nativeMain(argv:string[],usage:string):Promise<number>{
  const operation=positionals[0];
  if(!values.project||!['discover','connect'].includes(operation??''))throw new Error(usage);
  if(values.runtime!==undefined&&!['claude-code','codex'].includes(values.runtime))throw new Error('runtime must be claude-code or codex');
- if(operation==='discover'){console.log(JSON.stringify(await discoverNative({project:values.project,runtime:values.runtime as 'claude-code'|'codex'|undefined,env:nativeEnvironment()}),null,2));return 0;}
+ if(operation==='discover'){const report=await discoverNative({project:values.project,runtime:values.runtime as 'claude-code'|'codex'|undefined,env:nativeEnvironment()});await new Promise<void>((resolve,reject)=>process.stdout.write(`${JSON.stringify(report,null,2)}\n`,error=>error?reject(error):resolve()));return 0;}
  if(!values.runtime)throw new Error('connect requires --runtime claude-code or codex');
  if(values.agent&&values.profile)throw new Error('Choose --agent or --profile, never both.');
  const data=values.data??defaultData();let recorded:string|undefined;

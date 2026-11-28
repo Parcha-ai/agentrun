@@ -874,7 +874,7 @@ test("the setup skill asks every choice with the host's question tool, recommend
   const skill = setupSkill();
   assert.ok(skill.split(/^## /m)[1].startsWith("How to ask\n"), "How to ask is the first section, before anything that could read as 'just tell them'");
   const how = skillSection(skill, "How to ask");
-  for (const tool of ["`AskUserQuestion`", "`request_user_input`", "`AskQuestion`", "`question`"]) assert.ok(how.includes(tool), tool);
+  for (const tool of ["`AskUserQuestion`", "`request_user_input_async`", "`request_user_input`", "`AskQuestion`", "`question`"]) assert.ok(how.includes(tool), tool);
   assert.match(how, /Call the tool; don't write the choices as chat text\./);
   assert.match(how, /Reply with a number\." Then stop\./, "a host with no tool gets a numbered fallback that stops the turn");
   assert.match(how, /Pass a confirmation flag only after they authorize that exact action/);
@@ -1252,13 +1252,18 @@ test("the server's own commands the bin passes on are exactly those the server's
   assert.deepEqual([...start.SERVER_COMMANDS].sort(), [...new Set(own)].sort());
 });
 
-test("the public launcher forwards native discovery without starting a server or asking for a model key", (t) => {
+test("the public launcher flushes large native discovery to a pipe without starting a server or asking for a model key", (t) => {
   const {env}=bare(t);
   const project=mkdtempSync(join(tmpdir(),'agentrun-native-launcher-'));removeAtEnd(project);
   writeFileSync(join(project,'AGENTS.md'),'Keep existing native project instructions.\n');
-  const result=spawnSync(process.execPath,[BIN,'native','discover','--project',project,'--runtime','codex'],{env,encoding:'utf8',timeout:30_000});
+  const profiles=Array.from({length:64},(_,index)=>`profile-${index}-${'x'.repeat(96)}`);
+  mkdirSync(join(env.HOME,'.codex'),{recursive:true});
+  for(const name of profiles)writeFileSync(join(env.HOME,'.codex',`${name}.config.toml`),'model = \"gpt-5.5\"\n');
+  const result=spawnSync(process.execPath,[BIN,'native','discover','--project',project,'--runtime','codex'],{env,encoding:'utf8',timeout:30_000,maxBuffer:4*1024*1024});
   assert.equal(result.status,0,result.stderr);
   const report=JSON.parse(result.stdout);assert.equal(report.targets[0].project,project);assert.equal(report.targets[0].runtime,'codex');
+  assert.ok(Buffer.byteLength(result.stdout)>65_536,'the complete discovery exceeds a pipe buffer');
+  assert.deepEqual(report.targets.filter(target=>target.selector.kind==='profile').map(target=>target.selector.name).sort(),profiles.sort());
   assert.doesNotMatch(result.stderr,/model key|API key|running at/);
 });
 

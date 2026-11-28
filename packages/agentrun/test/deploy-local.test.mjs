@@ -354,6 +354,27 @@ test("a missing or incompatible destination capability refuses before reading th
   }
 });
 
+test("capture failures explain fixed limits and policy changes without exposing arbitrary error text", async t => {
+  for (const [code, message, expected] of [
+    ["limit", "The source snapshot exceeded its time limit.", "time limit"],
+    ["limit", "A source file exceeds the per-file byte limit.", "per-file byte limit"],
+    ["source_changed", "Native policy changed during export.", "Native policy changed"],
+    ["limit", `private path and credential: ${OWNER}`, "could not be captured (limit)"],
+    [OWNER, `private path and credential: ${OWNER}`, "could not be captured (source_unavailable)"],
+  ]) await t.test(expected, async t => {
+    const local = setup(t), peer = destination();
+    local.ctx.values = { from: "codex", to: "cloud", "dry-run": true };
+    local.ctx.args = ["/projects/example"];
+    local.ctx.cli.targetOf = () => target; local.ctx.cli.baseOf = value => value;
+    await assert.rejects(localSetup(local.ctx, { fetch: peer.fetch, capture: () => { throw Object.assign(new Error(message), { code, name: OWNER }); } }), error => {
+      assert.equal(error.code, 2); assert.ok(error.message.includes(expected), error.message);
+      assert.ok(!error.message.includes(OWNER)); assert.match(error.message, /Nothing was uploaded/); return true;
+    });
+    assert.deepEqual(peer.seen.map(request => request.method), ["GET"]);
+    assert.equal(local.output().out, "");
+  });
+});
+
 test("explicit exclusions reach capture and remain visible in a dry-run without uploads", async t => {
   const local = setup(t), peer = destination();
   local.ctx.values = { from: 'codex', to: 'cloud', yes: true, 'dry-run': true, 'exclude-tool': ['local-server'], 'exclude-native': ['plugins'], 'exclude-skill': [excludedSkill.name] };

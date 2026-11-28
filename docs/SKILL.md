@@ -23,8 +23,8 @@ Ask every choice in this setup with your host's question tool. Call the tool; do
 Loading the tool and then asking in prose anyway is the mistake to avoid.
 
 - Claude Code: `AskUserQuestion`. If it is listed but not loaded yet, load it, then call it.
-- Codex: `request_user_input` (Plan mode). In Default mode it isn't available: ask one short plain question that
-  names the answer you recommend.
+- Codex: prefer `request_user_input_async` when available. Otherwise use `request_user_input` in Plan mode.
+  When neither tool is available, ask one short plain question that names the answer you recommend.
 - Cursor: `AskQuestion` ("Ask questions"). OpenCode: `question`.
 - pi: `question` or `questionnaire` if an extension added one. Otherwise use the fallback.
 - Any other host: its own ask tool (Gemini CLI and Copilot: `ask_user`; Hermes: `clarify`).
@@ -102,6 +102,9 @@ is never a choice. Never create a service on a provider the person did not name 
 only when they already named a place or an AgentRun server (then check its `/v2/health` and `/v2/capabilities`).
 
 ## 3. Start it where they chose
+
+Keep discovery and deployment on the computer that holds the selected local setup. Provisioning a remote server
+can happen in a separate session; return to the source computer for steps 4 and 5.
 
 On **Check**, run the step 4 scan now, while preparing the chosen destination; it looks at this computer wherever AgentRun runs. On
 **I'll tell you**, ask for the agent and its folder (free text, one plain message), and bring it in at step 5.
@@ -230,6 +233,20 @@ themselves. On Railway, the service's **Variables** tab holds `AGENTRUN_TOKEN`, 
 does. An expired code: they press **Get a new code**, or you send `curl -sS -X POST "$CONSOLE_ADDRESS/v2/setup/code"`
 (it never returns the code), read the newest line and open it. A server that answers that with 404 has no such button:
 restarting it prints a new code.
+
+### Authenticate the source computer to a self-hosted destination
+
+Before step 5, install only the CLI on the source computer if needed with
+`curl -fsSL https://agentrun.ai/install | sh -s -- --no-start`; this does not start another server. A local server's
+CLI can use its existing private server credential. For a server elsewhere, run
+`~/.agentrun/bin/agentrun login --to <destination>` and complete its browser sign-in when it offers one.
+If that server requires an API token instead, have its owner place that destination's token in a private file on
+this computer, readable only by that owner, using their existing secure transfer method. Then run
+`~/.agentrun/bin/agentrun login --base-url <destination> < <private-token-file>`.
+The CLI checks the token and saves it privately for that address. Never put the token in an argument, chat, terminal
+output or shell history. A browser setup session on the remote server does not authenticate this source CLI.
+Keep the selected destination URL on the preview and deployment commands; do not start a local server to bypass
+remote sign-in.
 
 ## 4. Look for the agents they already run
 
