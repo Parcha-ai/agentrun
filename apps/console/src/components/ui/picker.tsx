@@ -44,10 +44,16 @@ export function Picker({ value, onChange, options, label, id, className, disable
         {steady
           // Every option shares a grid cell with the selection, including its decorative icon.
           ? <span className="grid min-w-0">
-              {options.map((o) => <span key={o.value} data-picker-sizer="" aria-hidden className="invisible col-start-1 row-start-1 flex h-0 min-w-0 items-center gap-2">{o.icon && <span className="flex shrink-0">{o.icon}</span>}<span className="truncate">{o.label}</span></span>)}
-              <span className="col-start-1 row-start-1 flex min-w-0 items-center gap-2">{picked?.icon && <span className="flex shrink-0" aria-hidden>{picked.icon}</span>}<span className={cn("min-w-0 truncate", !picked && "text-muted-foreground")}>{picked?.label ?? placeholder ?? ""}</span></span>
+              {options.map((o) => o.icon
+                ? <span key={o.value} data-picker-sizer="" aria-hidden className="invisible col-start-1 row-start-1 flex h-0 min-w-0 items-center gap-2"><span className="flex shrink-0">{o.icon}</span><span className="truncate">{o.label}</span></span>
+                : <span key={o.value} data-picker-sizer="" aria-hidden className="invisible col-start-1 row-start-1 h-0 min-w-0 truncate">{o.label}</span>)}
+              {picked?.icon
+                ? <span className="col-start-1 row-start-1 flex min-w-0 items-center gap-2"><span className="flex shrink-0" aria-hidden>{picked.icon}</span><span className="min-w-0 truncate">{picked.label}</span></span>
+                : <span className={cn("col-start-1 row-start-1 min-w-0 truncate", !picked && "text-muted-foreground")}>{picked?.label ?? placeholder ?? ""}</span>}
             </span>
-          : <span className="flex min-w-0 items-center gap-2">{picked?.icon && <span className="flex shrink-0" aria-hidden>{picked.icon}</span>}<span className={cn("min-w-0 truncate", !picked && "text-muted-foreground")}>{picked?.label ?? placeholder ?? ""}</span></span>}
+          : picked?.icon
+            ? <span className="flex min-w-0 items-center gap-2"><span className="flex shrink-0" aria-hidden>{picked.icon}</span><span className="min-w-0 truncate">{picked.label}</span></span>
+            : <span className={cn("min-w-0 truncate", !picked && "text-muted-foreground")}>{picked?.label ?? placeholder ?? ""}</span>}
         <ChevronDown className="size-4 shrink-0 text-muted-foreground" aria-hidden />
       </ListboxButton>
       <ListboxOptions anchor="bottom start" data-picker-list=""
