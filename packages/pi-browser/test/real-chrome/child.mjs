@@ -1,5 +1,6 @@
 // CUT_BEFORE=<step>: the driver reaches Chrome through a TCP proxy whose live sockets are destroyed just before that
-// step, so the CDP socket dies under a session Chrome keeps running. CUT_CLOSES=1 closes the proxy too.
+// step, so the CDP socket dies under a session Chrome keeps running. CUT_CLOSES=1 closes the proxy too. SILENT_PEER=1: once
+// Chrome's side of a connection ends, the driver's side is left open and silent, as behind a path that never tells it.
 import fs from "node:fs";
 import net from "node:net";
 import { BACKGROUND_CONTEXT as ctx } from "@earendil-works/chord/context";
@@ -28,10 +29,11 @@ async function proxied() {
     if (!target) { client.destroy(); return; }
     const upstream = net.connect(target);
     for (const socket of [client, upstream]) { live.add(socket); socket.on("close", () => live.delete(socket)); socket.on("error", () => undefined); }
-    client.pipe(upstream); upstream.pipe(client);
+    client.pipe(upstream); upstream.pipe(client, { end: env.SILENT_PEER !== "1" });
     // Either side's close ends the other, as a TCP path does: pipe() passes on an orderly end only, so a Chrome that resets
     // its socket (killed at release) would otherwise leave the driver's side open, and the driver waiting out its bounds.
-    upstream.on("close", () => client.destroy()); client.on("close", () => upstream.destroy());
+    // SILENT_PEER=1 passes neither of Chrome's side's ends, orderly or reset, on to the driver's side.
+    upstream.on("close", () => { if (env.SILENT_PEER !== "1") client.destroy(); }); client.on("close", () => upstream.destroy());
   });
   await new Promise((resolve) => server.listen(0, "127.0.0.1", resolve));
   server.unref();

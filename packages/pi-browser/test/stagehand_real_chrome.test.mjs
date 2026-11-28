@@ -241,6 +241,22 @@ test("a form submitted by a run a SIGKILL cut reaches the server once: the repea
   assert.deepEqual(chromeOf(dir), [], "the release ended the local Chrome");
 });
 
+test("a Chrome the release ends while the driver's socket never says so: the driver's close is answered first, and the release runs out no disconnect bound", { skip: NO_CHROME, timeout: 120_000 }, async (t) => {
+  const { capable: ok, site, env, read } = await rig(t);
+  if (!ok) return;
+  const goto = ["run", { code: `await page.goto(${JSON.stringify(`${site.base}/a`)}); return await page.title();` }];
+  // The socket is cut before the second run, so the driver reconnects through the proxy. Behind it, once Chrome's side ends,
+  // the driver's side stays open and silent: a close sent after the release ended Chrome would wait out Stagehand's two
+  // 10 s disconnect bounds. Ended only after the driver's close is answered, Chrome leaves nothing to wait for.
+  const run = await child({ ...env, MODE: "second", SCRIPT: JSON.stringify([goto, ["run", { code: "return await page.title();" }], ["snapshot", {}]]), CUT_BEFORE: "1", SILENT_PEER: "1" });
+  assert.equal(run.code, 0, run.err.slice(-1500));
+  assert.match(run.out, /CUT [1-9]\d* sockets/, "the driver's socket was live when it was cut");
+  const results = read().results;
+  assert.equal(results[2].isError, false, `the snapshot reconnected and ran: ${results[2].text.slice(0, 500)}`);
+  t.diagnostic(`release ${releaseMs(run)} ms`);
+  assert.ok(releaseMs(run) < 5_000, `the release did not wait on a Chrome already gone (${releaseMs(run)} ms)`);
+});
+
 test("a CDP socket that dies under a live session: a read reconnects to the same session and runs; a run is not repeated and says how to go on", { skip: NO_CHROME, timeout: 240_000 }, async (t) => {
   const { capable: ok, site, env, read } = await rig(t);
   if (!ok) return;
