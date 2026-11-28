@@ -30,7 +30,7 @@ export function exportReadsOverStore(store: Store, runId: string, deps: ExportSt
     rows: () => servedTimelineRows(deps.timeline, store, runId, context, false, false),
     // The same rows with their calls' arguments, read for each call's context alone (share-context.ts): never carried.
     calls: () => servedTimelineRows(deps.timeline, store, runId, context, true, false),
-    graph: () => runGraphView(store, runId, deps.runReads),
+    graph: () => runGraphView(store, runId, deps.runReads, false),
     files: async () => {
       const listed = await listRunFiles(store, runId, deps.runReads);
       const workspace = listed.files.length ? await deps.runReads.runWorkspace(store, runId) : null;

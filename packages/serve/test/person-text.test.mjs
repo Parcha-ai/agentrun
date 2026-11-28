@@ -57,6 +57,13 @@ test("only a person's message rows are cut; every other row is served as it was,
   assert.equal(other, rows[1]);
 });
 
+test("a map label not cut by the held values yet (heldFirst): the held value reads [redacted] first, then the scrubber cuts a key", async () => {
+  const held = `held-${randomBytes(10).toString("hex")}`;
+  const key = stripe();
+  const shown = await personText(storeLike(), "run-1", `use ${held} and ${key}`, { held: [held], heldFirst: true }, 0);
+  assert.match(shown, /^use \[redacted\] and \[redacted:[a-z0-9-]+\]$/, shown);
+});
+
 test("a text is cut once per held set and reading: read again it is not scrubbed again; another held set, a purge's forget, or a read a purge overtook scrubs it again", async () => {
   const store = storeLike();
   const text = `pay with ${stripe()} now`;

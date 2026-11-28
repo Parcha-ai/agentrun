@@ -5,6 +5,7 @@
 // gets the message exactly as typed, the store keeps it so, and a run made before this cut reads cut too. It adds to the
 // run's held-value cut (key-refusal.ts, the run's one cut), which a caller makes first, and never takes its place.
 import { createHash } from "node:crypto";
+import { redactedAnswer } from "./key-refusal.js";
 import { REDACTED, SCRUB_RULES, scrub } from "./secret-cut.js";
 import { CAPS, type TimelineEvent } from "./timeline/index.js";
 import { servedSince } from "./store-reads/journal.js";
@@ -24,6 +25,9 @@ export type PersonCut = {
   /** A cap cut the text: the mark it ended it with (timeline/util.ts cut's "...", a title's "…"). The word the cap split
    *  is held back whole, its mark kept: it may be a key's head that no rule reads as one. */
   readonly capped?: string;
+  /** The text is not cut by the held values yet (a map item's label, graph-served.ts): cut by them first, by the rule the
+   *  graph cuts a string by (key-refusal.ts redactedAnswer). */
+  readonly heldFirst?: boolean;
 };
 
 const BLANK = /\s/;
@@ -41,7 +45,7 @@ const rowCapped = (text: string, chars: number): string | undefined => (text.len
 /** `text` as a person's words are shown: cut by the scrubber with the run's held values. A scrub that fails (it fails
  *  closed: `ok: false`) shows "[redacted]" in the text's place. */
 async function cutOnce(text: string, opts: PersonCut): Promise<string> {
-  const read = heldBack(text, opts.capped);
+  const read = heldBack(opts.heldFirst ? redactedAnswer(text, opts.held) : text, opts.capped);
   try {
     const result = await scrub(read, { mode: "cut", held: opts.held, ...(opts.flattened ? { flattened: true } : {}) });
     return result.ok ? result.text : REDACTED;
@@ -123,7 +127,7 @@ export const personScrubs = { count: 0 };
 /** `text`, a person's words of run `runId`, as every read shows them (cutOnce), made once per text, held set and reading.
  *  `since`: servedSince(store) taken before the read began. */
 export function personText(store: Store, runId: string, text: string, opts: PersonCut, since: number): Promise<string> {
-  const key = `text\0${heldKey(opts.held)}\0${opts.flattened ? 1 : 0}\0${opts.capped === undefined ? "-" : `+${opts.capped}`}\0${text}`;
+  const key = `text\0${heldKey(opts.held)}\0${opts.flattened ? 1 : 0}${opts.heldFirst ? 1 : 0}\0${opts.capped === undefined ? "-" : `+${opts.capped}`}\0${text}`;
   return once(store, runId, key, since, () => (personScrubs.count++, cutOnce(text, opts)));
 }
 

@@ -2,8 +2,8 @@
 // password typed in chat). The export and the share cut them with the scrubber (secret-cut.ts scrub); every other read
 // of the person's words cuts them by the same scrubber: the Timeline's row for the message (summary and text, while the
 // run is live and once it ended), the run's title on its view and in the run list, and its view's input, which is
-// served whole or not at all. The model still gets the message exactly as typed, and the store keeps it so. Every value
-// is synthetic, made fresh.
+// served whole or not at all, and a workflow's map item labels on its graph, read from its input. The model still gets
+// the message exactly as typed, and the store keeps it so. Every value is synthetic, made fresh.
 import assert from "node:assert/strict";
 import { randomBytes } from "node:crypto";
 import { readFile, writeFile } from "node:fs/promises";
@@ -11,7 +11,8 @@ import { join } from "node:path";
 import { test } from "node:test";
 import { readLaunchBody } from "../dist/run-launch.js";
 import { openSqliteStore } from "../dist/store/sqlite/store.js";
-import { agent, follow, scratch, serve } from "./support.mjs";
+import { server } from "./custody-support.mjs";
+import { agent, flowAgent, follow, scratch, serve } from "./support.mjs";
 
 const b64 = (n) => randomBytes(n).toString("base64").replace(/[+/=]/g, "A").slice(0, n);
 const planted = () => ({
@@ -100,4 +101,38 @@ test("a live run: its message's Timeline row is cut while it runs, and a follow-
   } finally {
     await store.close();
   }
+});
+
+/** A workflow mapping over its input's items, each a model call: each item is a node item whose label is the item. */
+const mapped = {
+  v: 2, name: "graph-mapped",
+  schemas: {
+    In: { type: "object", required: ["question", "items"], properties: { question: { type: "string" }, items: { type: "array", items: { type: "string" } } } },
+    Llm: { type: "object", required: ["text"], properties: { text: { type: "string" } } },
+  },
+  input: { schemaId: "In" },
+  output: { schemaId: "Llm", path: "answers" },
+  root: { node: "chain", steps: [{ node: "map", label: "each", itemsPath: "items", as: "answers", resultPath: "answer", maxConcurrency: 1, body: { node: "call", label: "answer", via: "tool", tool: "llm", args: { prompt: "Answer." }, out: "Llm", as: "answer", deadline_s: 60 } }] },
+};
+
+test("a workflow's map item labels, read from its input, hold none of a person's secret-shaped values on its graph; the export, which scrubs them itself, holds none either", { timeout: 120_000 }, async (t) => {
+  const p = planted();
+  const s = await server(t, { agentTools: false, env: { AGENT_MODEL: "openai/gpt-6.1-sol", OPENAI_API_KEY: `faux-${randomBytes(8).toString("hex")}` } });
+  assert.equal((await s.api("POST", "/agents", flowAgent("mapped", mapped, { tools: ["llm"] }))).status, 201);
+  const item = saying(p);
+  const started = await s.api("POST", "/agents/mapped/runs", { input: { question: "q", items: [item, "a plain item"] } });
+  assert.equal(started.status, 202, JSON.stringify(started.body));
+  const runId = started.body.run_id;
+  await follow(s.api, runId, ["completed", "failed"], { deadlineMs: 50_000 });
+  const graph = await s.api("GET", `/runs/${runId}/graph`);
+  assert.equal(graph.status, 200, JSON.stringify(graph.body).slice(0, 300));
+  const items = graph.body.nodes["/root/steps/0"].items;
+  assert.deepEqual(items.map((one) => kept(one.label, p)), [[], []], JSON.stringify(items));
+  assert.match(items[0].label, /^export AWS_SECRET_ACCESS_KEY=\[redacted:[a-z0-9-]+\] ; STRIPE_KEY=\[redacted:[a-z0-9-]+\] ; password: \[redacted:[a-z0-9-]+\] Hold on\.$/, items[0].label);
+  assert.equal(items[1].label, "a plain item");
+  assert.deepEqual(kept(JSON.stringify(graph.body.nodes), p), [], "no node holds one");
+  const exported = await s.api("GET", `/runs/${runId}/export`);
+  assert.equal(exported.status, 200, JSON.stringify(exported.body).slice(0, 300));
+  assert.deepEqual(kept(JSON.stringify(exported.body), p), [], "the export cuts every one");
+  assert.ok(exported.body.cuts.some((cut) => /^\/graph\/.*label/.test(cut.at)), JSON.stringify(exported.body.cuts.map((cut) => cut.at)));
 });
