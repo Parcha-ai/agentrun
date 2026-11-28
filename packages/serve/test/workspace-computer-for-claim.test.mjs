@@ -62,7 +62,7 @@ function fakeProvider(root, record, groups, machine = "linux") {
     async create(spec, context) {
       record.created.push(spec);
       (record.requests ??= []).push(context?.requestId);
-      return { ok: true, value: { id: "c1", name: "c1" } };
+      return { ok: true, value: { id: "c1", name: "c1", ...(record.createMount ? { mount: record.createMount } : {}) } };
     },
     async connect() {
       // A phone says its OS and the OS's release (an Android's getprop); a Linux computer names no version.
@@ -70,6 +70,7 @@ function fakeProvider(root, record, groups, machine = "linux") {
       return { ok: true, value: { client: computer.client, hello: { version: "0", ...os, kind: machine, arch: "amd64", groups }, close: async () => {} } };
     },
     async attach() {
+      record.attached = (record.attached ?? 0) + 1;
       const read = await computer.readBack();
       return { ok: true, value: { id: "c1", name: "c1", spec: { image: "i", user: "1000:1000", network: "none", ...(read.ok ? { mount: read.value } : {}) } } };
     },
@@ -105,12 +106,12 @@ function views(refusal) {
   return { open, opened, closed, holds, gones };
 }
 
-async function claim(setting, { mode = 1, keys = {}, groups = ["exec", "files", "processes"], existing, view, machine, unprepared = false, kinds = KINDS, onConnected, onStarting, hostWhy, hadComputer, epoch = 3, list, spec = SPEC, workspaceExec } = {}) {
+async function claim(setting, { mode = 1, keys = {}, groups = ["exec", "files", "processes"], existing, view, machine, unprepared = false, kinds = KINDS, onConnected, onStarting, hostWhy, hadComputer, epoch = 3, list, spec = SPEC, workspaceExec, createMount } = {}) {
   const root = scratch();
   const store = memoryStore();
   const sealKey = randomBytes(32);
   for (const [name, value] of Object.entries(keys)) await putSealedKey(store, sealKey, name, value);
-  const record = { created: [], released: [], options: [], ...(existing ? { existing } : {}) };
+  const record = { created: [], released: [], options: [], ...(existing ? { existing } : {}), ...(createMount ? { createMount } : {}) };
   const providers = Object.fromEntries(["docker", "e2b", "daytona", "modal", "agent37", "phone-harness"].map((id) => [id, (options, extras) => (record.options.push([id, options, typeof extras.ledger.put]), { ...fakeProvider(root, record, groups, machine), ...(unprepared ? { prepareImage: undefined } : {}), ...(list ? { list } : {}) })]));
   record.revoked = 0;
   const revokeMount = async () => void (record.revoked += 1);
@@ -214,6 +215,23 @@ test("a Mode 2 E2B sandbox and desktop start from the template its prepareImage(
     assert.notEqual(record.created[0].mount, undefined, `${kind}: the run's folder mounted`);
     await answer.release();
   }
+});
+
+test("a computer the claim made reads its mount back as its create read it from inside, with no second attach; without one, it attaches", async () => {
+  const spec = () => ({ lifetimeMs: 60_000, network: "none" });
+  const mount = { kind: "archil", disk: "dsk-1", region: "aws-us-east-1", folder: "agents/a1/runs/run-1/work", exclusive: true, epoch: 3 };
+  const said = await claim({ kind: "sandbox", provider: "e2b" }, { mode: 2, keys: { E2B_API_KEY: "fake-test-key" }, spec, createMount: mount });
+  const answer = await said.run();
+  const attachedAtStart = said.record.attached ?? 0;
+  assert.deepEqual(await answer.computer.computer.readBack(), { ok: true, value: mount });
+  assert.equal(said.record.attached ?? 0, attachedAtStart, "no attach for the read-back create already took");
+  await answer.release();
+  const unsaid = await claim({ kind: "sandbox", provider: "e2b" }, { mode: 2, keys: { E2B_API_KEY: "fake-test-key" }, spec });
+  const other = await unsaid.run();
+  const before = unsaid.record.attached ?? 0;
+  await other.computer.computer.readBack();
+  assert.equal(unsaid.record.attached, before + 1, "a create that says no mount: read back through attach");
+  await other.release();
 });
 
 test("an E2B sandbox and desktop start from the template the operator names (AGENTRUN_E2B_TEMPLATE, the spec's image), not the box template its prepareImage() answers, each with the run's folder mounted", async () => {

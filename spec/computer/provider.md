@@ -33,7 +33,7 @@ such as a refusal, a computer that is gone or a vendor that said no, is a result
 | `id`, `version` | The provider's id (its registry name) and its own version. A computer whose daemon reports another version is never handed out. |
 | `capabilities()` | What its computers are and can do, before any is made (below). |
 | `check(spec)` | Every way a spec is beyond what it declares, in words, field by field, with no vendor call. `create` refuses the same. |
-| `create(spec, { requestId })` | Makes one computer for `spec`, with a deadline, and answers its ref. A run's computer needs a lifetime: one with no deadline is refused. Once per request id ([below](#idempotent-create)). |
+| `create(spec, { requestId })` | Makes one computer for `spec`, with a deadline, and answers its ref. A run's computer needs a lifetime: one with no deadline is refused. Once per request id ([below](#idempotent-create)). A provider that read the mount back from inside while making it may answer that read-back as `mount`, the value `attach` would give as `spec.mount`; the caller that made the computer takes it for its read-back instead of attaching again. |
 | `attach(ref)` | Finds one computer this provider made, by id or by labels, with its spec read back from it. None or several is an error in words. |
 | `list(labels)` | Every computer this provider made that carries all of these labels: the janitor's view. |
 | `network(ref, policy?)` | Reads the network back; with a policy, sets it, or refuses in words. Never wider than asked. A remote computer's network is fixed at create: a change is refused `refused`, and asking for the network it has answers ok. |

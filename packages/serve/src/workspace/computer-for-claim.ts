@@ -573,7 +573,7 @@ type ProviderComputer = LaunchedComputer & { readonly client: ComputerClient; re
 
 /** The run's computer `ref` of `provider`, connected (`connection`), as the claim holds it (ProviderComputer). `ended`:
  *  told once its delete answered ok (its interval's end, computer-intervals.ts). */
-function providerComputer(provider: ComputerProvider, ref: { readonly id: string; readonly name: string }, connection: ComputerConnection, ended?: () => Promise<void>): ProviderComputer {
+function providerComputer(provider: ComputerProvider, ref: { readonly id: string; readonly name: string }, connection: ComputerConnection, ended?: () => Promise<void>, made?: MountReadBack): ProviderComputer {
   const { client, hello } = connection;
   const watch = watchOf(provider, ref);
   const close = async () => {
@@ -588,6 +588,8 @@ function providerComputer(provider: ComputerProvider, ref: { readonly id: string
     hello,
     client,
     async readBack(): Promise<Result<MountReadBack>> {
+      // The read-back create just took from inside, for the claim that made it (CreatedComputer.mount): no second attach.
+      if (made !== undefined) return { ok: true, value: made };
       const attached = await provider.attach({ id: ref.id });
       if (!attached.ok) return attached;
       return attached.value.spec.mount ? { ok: true, value: attached.value.spec.mount } : { ok: false, error: { code: "not_found", message: "nothing is mounted in this computer" } };
@@ -638,7 +640,7 @@ async function providerLaunch(
     if (released?.ok) await ended();
     throw new Error(connected.error.message);
   }
-  return { ...providerComputer(provider, ref, connected.value, ended), releasedOlder };
+  return { ...providerComputer(provider, ref, connected.value, ended, created.value.mount), releasedOlder };
 }
 
 /** The words a hosted provider's connection answers every call in once its vendor deleted the machine (the computer
@@ -1139,7 +1141,7 @@ export async function computerForClaim(
         if (released?.ok) await ended();
         throw new Error(connected.error.message);
       }
-      const again = providerComputer(provider, ref, connected.value, ended);
+      const again = providerComputer(provider, ref, connected.value, ended, created.value.mount);
       if (mount) {
         try {
           if (store && stored) folderHeld.folder = await holdSynced(store, own(again), stored, deps.signal);

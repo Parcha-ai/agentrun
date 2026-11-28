@@ -1729,6 +1729,15 @@ test("Archil: the mount's label records the folder's agent alone, since agentrun
 	noToken(attached.spec.mount, "the attached spec's mount");
 });
 
+test("Archil: create answers the mount it read back from inside, the one attach reads back, so its caller need not attach again", async () => {
+	const { provider } = setup({}, { box: { reached: [] } });
+	const ref = made(await create(provider, ARCHIL_SPEC));
+	assert.ok(ref.mount, "create says what it read back of the mount");
+	noToken(ref.mount, "the create's mount");
+	const attached = made(await provider.attach({ id: ref.id }));
+	assert.deepEqual(ref.mount, attached.spec.mount);
+});
+
 /** The adapter's own labels at their longest: a name of its making, and a deadline and its cap as ISO times. */
 const ownLongest = (image, more = {}) => ({ [COMPUTER]: "1", [NAME]: "computer-000000000000", [DEADLINE]: new Date(0).toISOString(), "agentrun.computer.image": image, [MAX]: new Date(0).toISOString(), ...more });
 const pairBytes = (labels) => Object.entries(labels).reduce((sum, [key, value]) => sum + Buffer.byteLength(key) + Buffer.byteLength(value), 0);
