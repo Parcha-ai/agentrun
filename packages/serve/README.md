@@ -505,6 +505,53 @@ serverless exec, for at most 295 s. A known limit: a command, once sent, cannot 
 once, but the command runs on to its own deadline, and the run's next command, or a write to its folder, waits until it
 has ended. A command not yet sent when the call is stopped is never sent.
 
+## Back up and restore
+
+A server is its data directory, its store and its seal key. Back up all three, together:
+
+- **The data directory** (`--data DIR`; `/data` in the image, on the `agentrun-data` volume). It holds the runs' folders
+  (`DIR/disk/`), the API token (`DIR/.token`), the password's hash (`DIR/owner.json`), the key that signs session cookies
+  (`DIR/.session-secret`), the remembered public address and, on SQLite, the store. Two things are not in it. Tokens
+  that `AGENTRUN_TOKEN` or `AGENTRUN_TOKENS` hand the server are in no file (a start with `AGENTRUN_TOKEN` removes `DIR/.token`):
+  keep them as you keep the seal key, and hand the same ones to the restored server. With Archil on (Mode 2,
+  `PUT /v2/workspace/archil`), runs' folders and uploads are on each agent's Archil disk, not in `DIR/disk/`:
+  the store keeps which disk is each agent's, and the files stay on Archil, so a copy of `DIR` does not hold them.
+- **The store**. On SQLite (the default) it is `DIR/store.sqlite`, in the data directory. With `AGENTRUN_STORE_URL` set to
+  a Postgres, it is the schema `AGENTRUN_STORE_SCHEMA` names (`agentrun` by default) in that database.
+- **The seal key**. Saved keys, MCP server credentials, webhook trigger secrets, the outbound webhook's secret and
+  sign-ins are sealed under it in the store ([Tool keys](#tool-keys)). With `AGENTRUN_SEAL_KEY` set, the key is
+  that value and is in no file: keep a copy of it where you keep your other secrets. Without it, the key is
+  `DIR/seal/seal.key` and a copy of the data directory carries it, so anyone who holds that copy can open every
+  sealed secret: keep the copy as you would the key.
+
+To back up, stop the server and every runner on its store, then copy. A copy taken while the server runs can catch
+the store between writes.
+
+```sh
+# SQLite: the whole data directory, modes kept
+cp -a DIR /backups/agentrun-data
+# Postgres: the store's schema (agentrun, or the one AGENTRUN_STORE_SCHEMA names), then the data directory
+pg_dump --format=custom --schema=agentrun --file=/backups/agentrun-store.dump "$AGENTRUN_STORE_URL"
+cp -a DIR /backups/agentrun-data
+```
+
+To restore, put the copy where `--data` points (on Postgres, `pg_restore --dbname="$AGENTRUN_STORE_URL"
+/backups/agentrun-store.dump` into a database that does not hold the schema yet), and start the server with the same
+`AGENTRUN_SEAL_KEY` and tokens when you set them. It comes back as it was: the same token, the same password, every agent, run and
+trigger, and each sealed secret opens. A store serves one server at a time: a restored copy started while the
+original still runs on the same Postgres schema is refused.
+
+**Losing the seal key loses every sealed secret.** Nothing opens them without it, and the server never makes a new key
+over them: a restore with the store and a missing or different key does not start. Missing, it says
+
+```
+agentrun-serve does not start: this store's secrets were sealed with another key; hand the server the original AGENTRUN_SEAL_KEY. There is no key in DIR/seal/seal.key: put the original there (mode 0600, in a 0700 directory), or hand it as AGENTRUN_SEAL_KEY.
+```
+
+and with another key it ends `The AGENTRUN_SEAL_KEY handed now is not it.` Put the original key back and start again.
+Without it, that store does not start: start over on a new data directory (and, on Postgres, a new schema), which
+holds no agents, runs or secrets, and enter the keys and secrets again.
+
 ## Upgrading from 0.1.0-beta.26
 
 0.1.0-beta.27 keeps every agent in one store, `DIR/store.sqlite`, with its revisions (and this version also keeps each run
@@ -614,6 +661,7 @@ AGENTRUN_WEBHOOK_PRIVATE_TARGETS=1 to allow it, only on a machine you alone use`
 | `AGENTRUN_PRIVATE_HOSTS` | Bounds the private-network hosts an owner may allow an MCP server or a calendar on (Settings → MCP servers): `none` allows none (and only an empty list can be saved), or a comma list of address ranges (`10.20.0.0/16,fd12:3456::/32`) every listed host's address must also fall in. Loopback, link-local (cloud metadata) and this machine's addresses stay refused whatever it says. A value that is neither reads as `none` | unset: the owner's list holds | On a server or runner many customers share, an owner's list would reach the operator's own private network: set `none` there, on the server and on each runner (each process holds to its own) |
 | `AGENTRUN_BOX_ALLOW` | The hosts a run's computer may reach: a comma list, or `none` ([A run in a Docker box](#a-run-in-a-docker-box)) | the package registries and GitHub | A run's network is the operator's policy, not a caller's |
 | `AGENTRUN_BOX_CPUS`, `AGENTRUN_BOX_MEMORY`, `AGENTRUN_BOX_PIDS` | A Docker computer's size ([Computers](#computers)) | 2 CPUs, 4 GiB, 1,024 processes | The machine's capacity is the operator's |
+| `AGENTRUN_BOX_MAX_TUNNELS` | How many connections a Docker computer's egress proxy holds open at once, from 1 to 256; past that a new one is answered 429 ([Computers](#computers)) | 64 | The machine's capacity is the operator's |
 
 On a server the installer runs as a service, `agentrun service install --env AGENTRUN_MCP_ALLOW_LOOPBACK=1 --env
 AGENTRUN_WEBHOOK_PRIVATE_TARGETS=1` saves the two yes-or-no switches in the service and restarts it; `--env KEY=` takes
@@ -624,7 +672,7 @@ one off.
 A sandbox agent's `bash` runs in a box, a machine apart from this server. Docker is the default box and the only one offered
 with no setup: a Docker container made for each run, which binds the run's `work/` and nothing else. Every other provider
 whose sandbox can hold the run's folder is a box too: `daytona`, `modal`, `e2b`, `agent37`, `morph`, `cloudflare`, `fly`,
-`boxd`, `groundbox`, `vercel` and `sprites`. Such a box runs on a sandbox computer from that provider, offered once `AGENTRUN_BOXES` lists it
+`boxd`, `groundbox`, `vercel`, `sprites`, `instabox` and `northflank`. Such a box runs on a sandbox computer from that provider, offered once `AGENTRUN_BOXES` lists it
 and the keys its computer provider needs are set (the environment, or Settings → Computers): `AGENTRUN_BOXES=docker,e2b`
 with `E2B_API_KEY` set offers both. A box is a provider that serves a sandbox, takes the run's folder (a bind, an Archil
 mount or a synced folder), starts with no image named and keeps to the allow-list or has no network; Orgo (desktops), the
@@ -1036,7 +1084,7 @@ Settings → Computers. The kind says what the agent is given, and the provider 
 | Kind | What the agent gets | Providers |
 |---|---|---|
 | `none` | The run's folder alone: no computer, and no provider (`{"kind": "none"}`) | |
-| `sandbox` | A Linux shell, with files and processes | `docker`, `daytona`, `modal`, `e2b`, `boxd`, `smolcloud`, `groundbox`, `vercel`, `sprites`, `cloudflare` (through a relay Worker you deploy) |
+| `sandbox` | A Linux shell, with files and processes | `docker`, `daytona`, `modal`, `e2b`, `boxd`, `smolcloud`, `groundbox`, `vercel`, `sprites`, `instabox`, `northflank`, `cloudflare` (through a relay Worker you deploy) |
 | `desktop` | The computer's tools (`computer_observe`, `computer_act`, `computer_screenshot`), the computer as `codemode`'s `computer`, and a shell where its provider mounts the run's folder | `docker` (with an image that has an X server), `e2b`, `orgo`, `boxd`, `groundbox`, or [a paired computer](#a-persons-own-computer) by its id |
 | `phone` | A rented Android, through the same computer tools | `phone-harness` |
 | `browser` | A hosted browser (the browser tools) | `browserbase`, `kernel` |
@@ -1106,14 +1154,16 @@ run's hold), newest first. The runs list carries no computer, so this is the one
 across runs and agents; the console's Settings → Computers shows it as Running now. An agent's own computer kept
 between runs is on the agent's read (`own_computer`), and a paired computer under `paired` in `GET /v2/computers`. The keys are
 `DAYTONA_API_KEY` (with `DAYTONA_API_URL` and `DAYTONA_TARGET` optional), `MODAL_TOKEN_ID` and `MODAL_TOKEN_SECRET`,
-`E2B_API_KEY`, `AGENT37_API_KEY` (with `AGENT37_SSH_KEY` optional: unset, the server makes its own SSH key on first use,
+`E2B_API_KEY` (with `AGENTRUN_E2B_DOMAIN`, `AGENTRUN_E2B_API_URL` and `AGENTRUN_E2B_TEMPLATE` optional, below),
+`AGENT37_API_KEY` (with `AGENT37_SSH_KEY` optional: unset, the server makes its own SSH key on first use,
 seals it in its store as every saved key under `AGENTRUN_SEAL_KEY`, and registers it on the workspace as
 `agentrun-<hash>`, one key per store even when claims or servers reach first use together; without a seal key, a new
 key each restart, the old one left on the workspace), `MORPH_API_KEY`, `ORGO_API_KEY`, `PHONE_HARNESS_API_KEY`,
 `BROWSERBASE_API_KEY` and `BROWSERBASE_PROJECT_ID`, `KERNEL_API_KEY`, `BOXD_API_KEY` (with `BOXD_ORG` and
 `BOXD_REGION` optional), `SMOLCLOUD_API_KEY`, `GROUNDBOX_API_KEY`, `CLOUDFLARE_RELAY_URL` and `CLOUDFLARE_RELAY_TOKEN` (the relay Worker's,
 `packages/computer/relays/cloudflare`), `FLY_API_TOKEN` and `FLY_APP`, `RENDER_API_KEY` and `RENDER_WORKSPACE_ID`, `VERCEL_TOKEN` with `VERCEL_TEAM_ID`
-and `VERCEL_PROJECT_ID`, and `SPRITES_TOKEN`; Docker takes none.
+and `VERCEL_PROJECT_ID`, `SPRITES_TOKEN`, `INSTABOX_API_KEY`, and `NORTHFLANK_API_TOKEN` with
+`NORTHFLANK_COMPUTER_PROJECT_ID` (and `NORTHFLANK_COMPUTER_TEAM_ID` for an organisation token); Docker takes none.
 `GET /v2/computers/running` lists every run still going (queued, working, paused or waiting on its person) whose agent
 has a computer, newest first, each as `GET /v2/runs/{run_id}` answers it: its `computer` says the kind and provider,
 `starting`, `ready` or `taken_over` while its owner drives it, and a held run's hold. The runs list carries no
@@ -1132,6 +1182,12 @@ and the Docker provider runs the container with them (`--cpu-quota`, `--memory` 
 They apply to Docker computers only: a vendor's computer (Daytona, Modal, E2B, Orgo, a phone, a hosted browser) is the
 size its provider makes it, and is never given them. A value the Docker provider refuses stops the server's start, in
 the provider's words.
+
+**A Docker computer's egress connections.** A Docker computer whose network is open or a list reaches it through its
+own egress proxy, which holds 64 connections open at once and answers a new one past that with 429.
+`AGENTRUN_BOX_MAX_TUNNELS` sets the cap, a whole number from 1 to 256 (the proxy's 1024 open files hold two per
+connection); the claim gives it to the Docker provider as `egress.maxTunnels`, which a running proxy keeps. Any other
+value stops the server's start, in words naming the setting.
 
 **What a sandbox needs.** A sandbox may list the programs its agent's work needs on the box's PATH:
 `"computer": {"kind": "sandbox", "provider": "docker", "needs": ["chrome", "ffmpeg", "ffprobe", "hyperframes"]}`, 1 to
@@ -1385,6 +1441,22 @@ DAYTONA_API_KEY=... python3 packages/computer/box/build-daytona.py   # prints sn
 A Daytona computer mounts the run's folder only where `DAYTONA_ARCHIL_EGRESS` names a self-hosted target's Archil
 egress relay (see Mode 2 above), and then it needs this snapshot. A changed recipe is a new name, so build again after
 an upgrade that changes `box/`. A Daytona [box](#sandbox) never reads it.
+
+**An E2B computer's cloud and template.** Three optional settings beside `E2B_API_KEY`, each set in the environment or
+saved in Settings → Computers as the keys are, and none a secret:
+
+- `AGENTRUN_E2B_DOMAIN`: the domain of a cloud that speaks E2B's API. Each sandbox is under it, and the API is
+  `https://api.<domain>`. Unset, `e2b.app`.
+- `AGENTRUN_E2B_API_URL`: the API's URL, for a cloud whose API is not `https://api.<domain>`. It must be https, with no
+  login, query or fragment, since the key goes to it; another is refused, naming the setting, before any call. Unset,
+  `https://api.<domain>`.
+- `AGENTRUN_E2B_TEMPLATE`: the template every E2B computer starts from, sandbox or desktop, in place of the box template,
+  as `AGENTRUN_DAYTONA_SNAPSHOT` names Daytona's snapshot. An agent's `computer.image` may name it. A Mode 2 folder is an
+  Archil mount in it, so it needs `box/Dockerfile`'s Archil client (`box/build-e2b.mjs` builds one).
+
+`E2B_API_KEY` holds the key of whichever cloud the domain names, and the proxy (`HTTPS_PROXY`, `NO_PROXY`) is decided for
+that domain and the API URL's host. The computer package's README lists the clouds that speak E2B's API and the settings
+each needs ([E2B: other clouds](../computer/README.md#other-clouds-and-the-operators-template)).
 
 **Before unsetting `DAYTONA_ARCHIL_EGRESS` on a server with open runs.** Each open run's folder moves from the Archil
 mount to a synced folder at its next claim. The synced claim reads the folder through Archil's file API, which lists a
@@ -1717,6 +1789,15 @@ which may spend. The skip's warning names the trigger and says how to turn it of
 is saved, before any run, so a template that grants them is still refused at its apply (409 at
 `secrets.MONID_API_KEY`) where the server has none. A run can still bring its own monid key to use in place of the
 server's.
+
+**Timeline rows without cost words: `AGENTRUN_NO_COST_WORDS=1`.** For a backend that prices runs its own way. Off, a
+run's Timeline says its cost in words, as before: "Cost: $0.0624 over 2 model requests and 1 paid tool call", "Tool
+cost: fal charged $0.0600 for mcp:fal/run_model", "Spent $0.06, $0.02 over the run's cap of $0.04". With `1`, the
+served Timeline (`GET /v2/runs/{id}/timeline`, its stream, and the run's export) says the same rows with no figure:
+"2 model requests and 1 paid tool call", "mcp:fal/run_model via fal", "Over the run's cap", and a reply the cap cut
+short "…: all that was left of the run's cap could buy.". A dollar cap's wrap-up note reads "Near this run's spend cap;
+the model was told to wrap up." (the model is told the note with its amount, as before). Each row's `usage` is
+unchanged either way, so a reader that shows a cost reads it there.
 
 ### Direct Particle-1
 
@@ -2914,7 +2995,10 @@ What can go wrong, told apart:
   owner's console saves, or saved over or deleted a server the token did not save (the owner's, sealing a credential or
   not), which only the owner's console changes or deletes. The link opens Settings → MCP servers with the form filled in
   (name, URL, kind of credential, toolkit; for a saved server, its Change form), never the credential. A URL that could
-  hold one is left out.
+  hold one is left out. An [API-only](#api-only) server has no owner's session and serves no console: its `403` has no
+  `details.console_url`, and a save over or delete of a server the token did not save says to use another name. A
+  credential's value from the token there says what it can send instead: a `per_run` server whose runs hand it in
+  `mcp_auth`, or a Composio key named by `api_key_env` (a Composio listing's `403` names `api_key_env` alone).
 - `412 precondition_failed`: the server changed while the save or delete ran (another save, a sign-in, a removal), so
   nothing was written over it: read it again and try again. An owner's save that lands while the token's save or delete
   of a server it saved is under way makes the server the owner's, and the token's is this `412`.
@@ -3647,9 +3731,11 @@ An agent whose definition says `checkout: pull_request` starts each run a GitHub
 checkout of it, made by the server at each claim before the first turn ([runner/pr-checkout.ts](src/runner/pr-checkout.ts)).
 It reads the repository, number, head and base from the server's own payload tag, only on a run a github trigger started
 (its launch's input origin) and never from anyone's words, and runs one
-command on the run's folder (a process here in Mode 1, Archil's exec in Mode 2): `git init repo`, a fetch of the head and
-the base 50 commits deep, deepened until their merge base is in (about 3,200 commits at most), then a detached checkout
-of the head, with refs `pr/head`, `pr/base` and `pr/merge-base`. The fetch takes an installation token minted for that
+command on the run's folder (a process here in Mode 1, Archil's exec in Mode 2): `git init` in a private folder of that
+machine's own `/tmp`, a fetch of the head and the base 50 commits deep, deepened until their merge base is in (about
+3,200 commits at most), then the repository moved into `repo/` and a detached checkout of the head, with refs `pr/head`,
+`pr/base` and `pr/merge-base`. The fetch never runs in the run's folder, so no `.git/config` there decides where it
+goes, and it always verifies TLS and goes through no proxy. The fetch takes an installation token minted for that
 one repository with `permissions: {contents: "read"}` alone, handed to the command on its stdin and turned there into an
 `Authorization` header in git's environment, scoped to GitHub's site; it is never in argv, `.git/config`, the remote's
 URL (`https://github.com/<owner>/<repo>.git`), the run's folder, the agent's environment or a log line, and it is revoked
@@ -3884,8 +3970,10 @@ failed, 2 when nothing ran. The runner, the graders and the report are in
 | `GET /usage` | The runs' costs, by meter, agent, key, day or region (`key` and `region` are one line, `local`). By meter, `tools` holds the runs' paid tool calls and the workflow decisions Parallel charged on its own API, as `cost.tools_usd` does. A run of unknown cost adds what it is known to have spent so far (its `so_far_usd`: each priced charge, browser time and paid tools included) and is counted in `unpriced_runs` (in the total and in each line it is unknown on), so no sum is ever null, it never passes as $0, and a total is never below a line of its own: with `unpriced_runs` above 0 the total is a lower bound. `basis` says how the costs were reached ([A run's cost](#a-runs-cost-its-tokens-and-its-basis)). |
 
 Quotes answer `501 unsupported_here` naming the feature. Home export and import (`GET` and `PUT /agents/{id}/home`) and
-`POST /runs/{id}/kill` are not served here: they answer `404`, and the served document leaves them out (its
-`info.x-agentrun-serve.not_served` lists them). Capabilities declare each of the four false. No run waits out `input_wait_s` here (`null`). `limits.max_cost_usd` is the highest cap a run may name: `null` here, as any cap
+`POST /runs/{id}/kill` are not served here either: they answer `501 unsupported_here` naming `home.export`,
+`home.import` or `runs.kill`, after the token and before any lookup, so an agent or run that is here and one that is not
+get the same answer. The served document leaves them out (its `info.x-agentrun-serve.not_served` lists them).
+Capabilities declare each of the four false. No run waits out `input_wait_s` here (`null`). `limits.max_cost_usd` is the highest cap a run may name: `null` here, as any cap
 above $0 is taken; it does not mean caps are unsupported ([spend cap](#spend-cap)).
 
 ### Unified token usage
@@ -4133,6 +4221,23 @@ serves these routes alone:
   session with API-only off; the start names the servers off the list in one log line (`api_only_mcp_off_list`), never
   their addresses. A server the owner's session saved is not governed by the list, and its runs' `mcp_auth` still
   goes there;
+- a workspace's `per_run` MCP server at any public https origin: `AGENTRUN_API_ONLY_WORKSPACE_MCP_PUBLIC_HTTPS=1`
+  (off by default; `1` or `true` on, `0`, `false` or unset off, any other value stops the start). With it, a
+  workspace's token (the `AgentRun-Workspace` header) saves and previews `"auth": {"type": "per_run"}` at an https
+  origin `AGENTRUN_API_ONLY_MCP_ORIGINS` does not list, and its runs use it. Plain http, or any other scheme, is the
+  refused route's `404`, and so are headers, a bearer token and a Composio server there: those stay at the listed
+  origins, and the token with no header still saves at the listed origins alone. Every request to such a server, at its
+  save, preview and refresh and at each request of a run's calls, resolves its name then and is sent only to a public
+  address it resolves to, the connection pinned to the address checked: never loopback, a private network (10/8,
+  172.16/12, 192.168/16, fc00::/7, CGNAT 100.64/10), link-local (169.254/16, fe80::/10, cloud metadata
+  169.254.169.254 and `fd00:ec2::254` among it), `0.0.0.0/8` or `::`, an IPv4-mapped IPv6 address of any of them, or a
+  literal address in the URL in any of them, whatever `AGENTRUN_MCP_ALLOW_LOOPBACK` or the owner's private hosts allow.
+  The metadata names (`metadata.google.internal`, `metadata.goog`, `metadata`, `instance-data`,
+  `instance-data.ec2.internal`) are refused by name. A name that resolves public at the save and inward later is
+  refused at that request, nothing sent. No redirect is followed: at a save or preview a `3xx` is `422` (reason
+  `redirect`), and in a run the call fails with nothing sent past it. A refused save is `422 not_allowed` at `url`; a
+  refused call says so to the model. The setting is held in the store with the list: a server saved under it whose
+  server later starts without it is refused at its runs, as one off the list is;
 - a run's desktop or phone, for a backend that shows its user the live view and lets them take over: see below.
 
 Here a run's computer routes take the server's token. `POST /runs/{id}/computer/viewer` mints a 5-minute link on
@@ -4158,17 +4263,22 @@ ids of the tokens whose every request must carry it (comma-separated): such a to
 backend that forgot the header is refused rather than handed every tenant's rows. A request with no header is served
 as before.
 
-A request in a workspace is served only: the runs' reads and lists (`GET /runs`, `/runs/{id}`, its timeline, files and
-export), a run's message, stop and cancel; the agents' list, read, create, revisions, definition and current revision,
-archive, unarchive and delete, a run started on one, and its Archil disk (`/agents/{id}/archil`, read and removed); the
-computers this server offers (`GET /computers`, never a paired computer of the operator's) and the runs of the
-workspace's own going on one (`GET /computers/running`); the templates' list, read, import, apply and delete (a bundled
-package stays `403`); the marketplace's list (`/marketplace/templates`, each entry's `here` naming only a package the
-workspace sees); the uploaded files' create, upload, list, read and delete (`/files`); the triggers' list, read,
-firings, create, edit, delete, run now and a webhook's new secret (`/triggers`); the MCP servers' list, names, read,
-preview, save, Composio save, refresh and delete (`/settings/mcp-servers`); and `/capabilities`, `/health` and
-`/openapi.json`. Every other route is `403 forbidden` with
-`details.reason: "not_scoped"`. In it, an agent, run, imported template package or file of another workspace (or of none)
+A request in a workspace is served only: the runs' reads and lists (`GET /runs`, `/runs/{id}`, its timeline, files,
+export, graph and trace), a run's message, stop, cancel, cap raise, pause, resume, archive, unarchive, grade, held start
+and purge (`DELETE /runs/{id}`); the agents' list, read, create, revisions, definition and current revision,
+archive, unarchive, delete and package, a revision's skills, its home's list, reads and removals (not a write: nothing
+bounds a home's size on a disk the workspaces share), a run started on one, and its Archil disk (`/agents/{id}/archil`,
+read and removed); the computers this server offers (`GET /computers`, never a paired computer of the operator's) and the
+runs of the workspace's own going on one (`GET /computers/running`); a workflow's check (`POST /workflows/validate`); the
+templates' list, read, import, apply and delete (a bundled package stays `403`); the marketplace's list
+(`/marketplace/templates`, each entry's `here` naming only a package the workspace sees); the uploaded files' create,
+upload, list, read and delete (`/files`); the triggers' list, read, firings, create, edit, delete, run now and a
+webhook's new secret (`/triggers`); the MCP servers' list, names, read, preview, save, Composio save, refresh and delete
+(`/settings/mcp-servers`); and `/capabilities`, `/health` and `/openapi.json`. Every other route is `403 forbidden` with
+`details.reason: "not_scoped"`, a sign-in's removal among them (removing a secret takes the owner's session). An agent's
+package in a workspace reads the workspace's own MCP servers alone: a shared one is not the workspace's to read, so a
+granted tool of one is blocked as a server saved nowhere. In it, an agent, run, imported template package or file of
+another workspace (or of none)
 answers the same `404` as an id no row has, and every list holds the workspace's rows alone, paged within them; bundled
 template packages are every workspace's. What it makes is the workspace's: an agent (made or applied), an imported
 package (its name is the workspace's own: another workspace imports the same name as its own package), a file. A run is its agent's workspace's,
@@ -4193,10 +4303,13 @@ shared server is not the workspace's to read, change or delete. `GET /settings/m
 names and the shared ones', what its agents may grant; with no header, the shared ones alone. An agent of the workspace
 reaches its own server of a name before the shared one, at its save and at each run's claim; one that reaches neither is
 refused as a server never saved. A save in a workspace is of an address at the operator's MCP origins
-(`AGENTRUN_API_ONLY_MCP_ORIGINS`): `per_run` (each run hands its own in `mcp_auth`), or `headers` or `bearer`, whose
+(`AGENTRUN_API_ONLY_MCP_ORIGINS`), or, with `AGENTRUN_API_ONLY_WORKSPACE_MCP_PUBLIC_HTTPS=1`, a `per_run` one at any
+public https origin (above): `per_run` (each run hands its own in `mcp_auth`), or `headers` or `bearer`, whose
 credential is sealed in the workspace's own row and sent by its own agents' runs alone (a re-save that sends none keeps
 it); or a per-run Composio save (`user_id: "per_run"`, no `auth_config_id`, else `422 not_allowed`) whose key the install
-names (`api_key_env`). Anything else is the refused route's `404`, before anything is sent. The token with no header still
+names (`api_key_env`). Anything else is the refused route's `404`, before anything is sent. A save or delete over a row
+of its name that its token did not save is `403`, in the words every token write over a saved server gets: they name the
+server and say the token did not save it. The token with no header still
 writes no credential. One of a workspace's sealed servers at an origin taken off the list can't be used, as a token's
 `per_run` one can't: a run already going when the list changes stops sending its credential at its next call, and its
 preview or refresh by name is the refused route's `404`, nothing sent. A run started on a workspace's agent, by its
@@ -4475,7 +4588,7 @@ device and inode), so a disk that takes another spelling for one name is refused
 segments: each its own NFC form, with no default-ignorable code point, or it is `400 invalid_file_path`. An archived agent's home is read and written as
 its definition is. A write is held to its directory through `/proc/self/fd`; where there is none (macOS),
 `capabilities.home.writes` is `false` and `PUT` and `DELETE` are `501 unsupported_here`, as Node has no `openat` to
-write safely by path, while the list and reads still work. `GET` and `PUT /agents/{id}/home`, the contract's packed home, are not served (`404`).
+write safely by path, while the list and reads still work. `GET` and `PUT /agents/{id}/home`, the contract's packed home, are not served (`501 unsupported_here`, naming `home.export` or `home.import`).
 
 ## For coding agents
 
@@ -6150,7 +6263,8 @@ carries no cost at all, as from a provider that does not price the model. The te
   package guidance asks). The drift test fails, naming the provider and the key, on a pi-ai that reads a key neither
   names. A pi-ai installed past that test that reads a key neither
   names would leave it in the server's environment and out of every run's, and a run on that provider would fail at
-  its start for want of the key.
+  its start for want of the key. `npx @parcha/agentrun` pins the pi-ai this package is tested with, so this is for a
+  host that installs the server beside another pi-ai.
 - The cut is by name alone. A variable named like no key whose value is one reaches a run's environment and is not cut
   from what an import or a harness's log keeps: a URL with a user and password in it (`DATABASE_URL`, `HTTPS_PROXY`),
   headers that carry a token (`OTEL_EXPORTER_OTLP_HEADERS`), or a held key's

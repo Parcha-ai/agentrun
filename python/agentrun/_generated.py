@@ -1648,7 +1648,7 @@ class DefinitionPlace1(TypedDict):
 
 class DefinitionPlace2(TypedDict):
     mode: Literal["sandbox"]
-    box: Literal["docker", "daytona", "modal", "e2b", "agent37", "morph", "cloudflare", "fly", "render", "boxd", "groundbox", "vercel", "sprites"]
+    box: Literal["docker", "daytona", "modal", "e2b", "agent37", "morph", "cloudflare", "fly", "render", "boxd", "groundbox", "vercel", "sprites", "instabox", "northflank"]
 
 
 class _DefinitionComputerRequired(TypedDict):
@@ -2157,7 +2157,7 @@ class DefinitionInputPlace1(TypedDict):
 
 class DefinitionInputPlace2(TypedDict):
     mode: Literal["sandbox"]
-    box: Literal["docker", "daytona", "modal", "e2b", "agent37", "morph", "cloudflare", "fly", "render", "boxd", "groundbox", "vercel", "sprites"]
+    box: Literal["docker", "daytona", "modal", "e2b", "agent37", "morph", "cloudflare", "fly", "render", "boxd", "groundbox", "vercel", "sprites", "instabox", "northflank"]
 
 
 class _DefinitionInputComputerRequired(TypedDict):
@@ -5985,6 +5985,7 @@ class Run(_RunRequired, total=False):
     recordings: list[RunRecordingsItem]
     input: dict[str, Any] | None
     file_ids: list[str]
+    warnings: list[InputIssue]
     claim: RunClaim | None
     computer: RunComputer
     learning: RunLearning | None
@@ -6163,7 +6164,7 @@ class RunPlace1(TypedDict):
 
 class RunPlace2(TypedDict):
     mode: Literal["sandbox"]
-    box: Literal["docker", "daytona", "modal", "e2b", "agent37", "morph", "cloudflare", "fly", "render", "boxd", "groundbox", "vercel", "sprites"]
+    box: Literal["docker", "daytona", "modal", "e2b", "agent37", "morph", "cloudflare", "fly", "render", "boxd", "groundbox", "vercel", "sprites", "instabox", "northflank"]
 
 
 class _RunComputerRequired(TypedDict):
@@ -9206,7 +9207,7 @@ class CapabilitiesPlaces(_CapabilitiesPlacesRequired, total=False):
 
 
 class _CapabilitiesPlacesBoxesItemRequired(TypedDict):
-    id: Literal["docker", "daytona", "modal", "e2b", "agent37", "morph", "cloudflare", "fly", "render", "boxd", "groundbox", "vercel", "sprites"]
+    id: Literal["docker", "daytona", "modal", "e2b", "agent37", "morph", "cloudflare", "fly", "render", "boxd", "groundbox", "vercel", "sprites", "instabox", "northflank"]
     available: bool
     state: Literal["ready", "unavailable"]
 
@@ -9224,7 +9225,7 @@ class CapabilitiesPlacesDefaultPlace1(TypedDict):
 
 class CapabilitiesPlacesDefaultPlace2(TypedDict):
     mode: Literal["sandbox"]
-    box: Literal["docker", "daytona", "modal", "e2b", "agent37", "morph", "cloudflare", "fly", "render", "boxd", "groundbox", "vercel", "sprites"]
+    box: Literal["docker", "daytona", "modal", "e2b", "agent37", "morph", "cloudflare", "fly", "render", "boxd", "groundbox", "vercel", "sprites", "instabox", "northflank"]
 
 
 class _CapabilitiesHarnessesItemRequired(TypedDict):
@@ -12328,6 +12329,8 @@ class GetWrappedResponse(TypedDict):
     tokens: GetWrappedResponseTokens
     cost_usd: float
     unpriced_requests: int
+    tokens_unknown_requests: int
+    time_unknown_requests: int
     days: list[GetWrappedResponseDaysItem]
     hours: list[int]
     weekdays: list[int]
@@ -12359,6 +12362,7 @@ class GetWrappedResponseHarnessesItem(TypedDict):
     sessions: int
     requests: int
     tokens: int
+    tokens_unknown_requests: int
     sources: list[str]
 
 
@@ -12368,6 +12372,7 @@ class GetWrappedResponseModelsItem(TypedDict):
     tokens: int
     cost_usd: float
     unpriced_requests: int
+    tokens_unknown_requests: int
 
 
 class GetWrappedResponseSourcesItem(TypedDict):
