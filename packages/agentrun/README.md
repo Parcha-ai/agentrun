@@ -194,7 +194,8 @@ The preview reports setup file, skill and tool counts and unsupported requiremen
 stay outside the upload; connect a repository separately only when its code is needed. Deployment uploads the complete supported
 setup and moves the same agent into managed execution; it returns `status: deployed` and a console link only after
 confirmation. If connections are missing, the uploaded setup remains an agent draft. Open the returned `setup_url`
-in that agent's normal setup, finish Connections, and choose Deploy there. `deploy --connected AGENT_ID` is an
+in that agent's regular Tools settings, resolve the missing-connection badges, and choose Finish setup. The same agent
+becomes Ready after activation; its uploaded setup is retained. `deploy --connected AGENT_ID` is an
 alternative for continuing in the CLI; no copied prompt or return to the terminal is required. `connect --from`
 without `--dry-run` stops after the upload. Retry an interrupted upload with the original `--from` command: its private journal retains
 the identity and exact pending bytes. Source credentials and session history stay private; configure destination

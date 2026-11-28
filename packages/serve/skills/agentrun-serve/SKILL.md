@@ -58,19 +58,20 @@ Application checkout is not automatic. Source credentials and session history st
 visible as blockers. `connected` means the setup was copied;
 `deployed` with a confirmed snapshot means AgentRun owns execution and can run while the source machine is offline.
 If connections are missing, the uploaded setup remains a draft of that same agent. Open its returned `setup_url`
-in the normal agent setup, finish Connections and choose Deploy there. Do not add a separate import wizard or require
+in the agent's regular Tools settings, resolve the missing-connection badges and choose Finish setup. The same agent
+becomes Ready after activation with its uploaded setup retained. Do not add a separate import wizard or require
 a copied prompt or return to the coding agent. The same-agent CLI resume remains available when the person prefers it.
 Show the confirmed console link and offer a first run only when requested. Browser import uses the same initial
 coding-agent handoff and CLI upload, without a separate file uploader.
 
 Repository access is optional. Check `source_deployment.repository.version` before offering it. The existing agent
-setup's Connections section selects the account and resolves the reviewed ref. A self-hosted API caller uses the existing GitHub Composio per-run server
+setup's Tools section selects the account and resolves the reviewed ref. A self-hosted API caller uses the existing GitHub Composio per-run server
 and sends `POST /agents/{id}/source/repository` with the current `snapshot`, `revision`, `server`, `owner`, `repo`, and
 40-character commit `ref`; the same snapshot/revision with `pending: true` or `remove: true` explicitly requests or
 removes this requirement. Use `agentrun api POST /agents/ID/source/repository --body @repository.json --base-url URL`
 from the authenticated CLI. Per-run account authentication uses the existing `mcp_auth` carrier, never the imported
-artifact. Source approval rules still apply. Read `repository.state` and deploy the same agent when it is ready,
-from its setup page or the optional CLI resume. Confirm source state `moved`, no blockers and the selected
+artifact. Source approval rules still apply. Read `repository.state` and finish setup for the same agent when it is ready,
+from Tools settings or the optional CLI resume. Confirm source state `moved`, no blockers and the selected
 `current_snapshot` after either path.
 
 

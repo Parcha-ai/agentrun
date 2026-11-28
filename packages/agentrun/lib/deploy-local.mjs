@@ -287,10 +287,10 @@ function blocked(ctx, target, status, agentId, scrub, summary = {}) {
   if (repository) say(ctx.io, `Optional GitHub repository: ${repository.state === "ready" ? "Ready" : "Needs setup"}.`);
   const setup = setupLink(status.setup_url);
   if (agentId && status.moved !== true && DIGEST.test(status.snapshot)) say(ctx.io, "Your uploaded setup is retained as an agent draft.");
-  if (setup) say(ctx.io, `Open this agent's setup: ${scrub.cut(setup)}`);
+  if (setup) say(ctx.io, `Open this agent's Tools settings: ${scrub.cut(setup)}`);
   if (agentId) say(ctx.io, status.moved === true
-    ? "Review the missing connections in this agent's setup. The CLI command below checks and resumes the same agent; your upload and selection are retained."
-    : "Finish the missing connections in this agent's setup, then choose Deploy there. You can also resume the same agent with the CLI command below; your upload and selection are retained.");
+    ? "Review the missing-connection badges in this agent's Tools settings. The CLI command below checks and resumes the same agent; your upload and selection are retained."
+    : "Resolve the missing-connection badges in this agent's Tools settings, then choose Finish setup. It becomes Ready after activation. You can also resume the same agent with the CLI command below; your upload and selection are retained.");
   const resume = agentId ? { command: "deploy", args: ["--connected", agentId, "--to", target.base,
     ...(target.workspace ? ["--workspace", target.workspace] : [])], ...(exclusions.length ? { exclusions } : {}) } : undefined;
   print(ctx.io, { ...summary, ...(status.scope ? { scope: status.scope } : {}), status: "needs_attention", target: target.base, ...(agentId ? { agent_id: agentId } : {}), state: status.state, blockers,
@@ -449,8 +449,8 @@ async function finish(ctx, agentId, target, wire, { connectOnly = false, digest,
     exclusions: JSON.parse(wire.scrub.cut(JSON.stringify(status.exclusions ?? summary.exclusions ?? []))),
     snapshot: selectedDigest, ...(status.repository ? { repository: JSON.parse(wire.scrub.cut(JSON.stringify(status.repository))) } : {}), ...(typeof agent.revision === "string" ? { revision_id: agent.revision } : {}),
     ...(typeof agent.console_url === "string" ? { console_url: wire.scrub.cut(agent.console_url) } : {}) };
-  say(ctx.io, connectOnly ? "The setup is connected and copied into AgentRun Console. Deploy it to switch execution to AgentRun."
-    : "The agent is deployed in AgentRun Console. New runs execute on AgentRun with the copied setup.");
+  say(ctx.io, connectOnly ? "The setup is saved as a draft in AgentRun Console. Open the agent's Tools settings and choose Finish setup when its requirements are ready."
+    : "The agent is Ready in AgentRun Console. New runs execute on AgentRun with the copied setup.");
   print(ctx.io, result);
   return 0;
 }
