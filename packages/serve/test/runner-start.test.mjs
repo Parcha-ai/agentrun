@@ -368,6 +368,31 @@ test("a stop signal again while the runner closes neither ends it nor closes it 
   assert.equal(process.listenerCount("SIGWINCH"), before, "and its handlers are gone once it closed");
 });
 
+// A platform's drain of the runner (a node drain, a redeploy) shows in its log: the first stop signal is said, by name,
+// before the close begins; a repeat is the "already stopping" line alone, and a stop by the floor says its own words.
+test("the runner's first stop signal is told by name before its close begins, once; a stop by the floor is not a signal", async () => {
+  const told = [];
+  const said = [];
+  let toldAtClose = -1;
+  let finish;
+  const running = main.runUntilSignalled({ close: () => ((toldAtClose = told.length), new Promise((resolve) => (finish = resolve))) }, ["SIGWINCH"], () => {}, () => {}, (line) => said.push(line), (signal) => told.push(signal));
+  process.emit("SIGWINCH");
+  await new Promise((resolve) => setImmediate(resolve));
+  process.emit("SIGWINCH");
+  assert.deepEqual(told, ["SIGWINCH"], "told once, by its name");
+  assert.equal(toldAtClose, 1, "before the close began");
+  assert.equal(said.length, 1, "the repeat says the already-stopping line alone");
+  finish();
+  await running;
+  const byFloor = [];
+  let floor;
+  const outdated = new Promise((resolve) => (floor = resolve));
+  const stopped = main.runUntilSignalled({ close: async () => {}, outdated }, ["SIGWINCH"], () => {}, () => {}, () => {}, (signal) => byFloor.push(signal));
+  floor("schema v9");
+  assert.equal(await stopped, "schema v9");
+  assert.deepEqual(byFloor, [], "the floor's stop has its own words");
+});
+
 test("the heartbeat check, on an injected clock and file times: younger than twice the renew interval passes, older fails in words", (t) => {
   const dir = scratch(t, "agentrun-runner-beat-");
   const check = (now) => main.checkRunner({ dataDir: dir, name: "runner-x", now: () => now });
