@@ -359,7 +359,7 @@ test("fails closed: a scrub that answers ok:false, or throws, fails the whole ex
 });
 
 test("fails closed on its read-back: a cut pass that leaves a known format or a held value in the document (a scrub that cut nothing) fails the export", async () => {
-  const blind = async (text) => ({ ok: true, text, cuts: [], counts: {} });
+  const blind = async (text) => ({ ok: true, text, cuts: [], counts: {}, dumps: [] });
   await assert.rejects(build({ scrub: blind }), ExportFailed);
 });
 

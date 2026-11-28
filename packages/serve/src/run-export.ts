@@ -215,9 +215,9 @@ export async function exportBundle(input: ExportInput): Promise<{ body: string; 
   // One pass cuts every string the bundle carries with the run's held values and `more`. A dump's cut (an env listing, a
   // .env file's text) drops its output whole by its command, so the values it held are known only once it fires: each
   // NAME=value it printed, and the bare value where the name is a key's (dumpedValues). Those values said again elsewhere
-  // (the answer that quotes them, the message that wrote them, a file) are cut only by holding them, so a pass that cut a
+  // (the answer that quotes them, the message that wrote them, a file) are cut only by holding them, so a pass that found a
   // dump is run again holding them too, from the start: what comes before the dump in the body is cut as what comes after
-  // it. A run with no dump is cut once. A string the first pass cut a dump in holds, the second time, only those of them it
+  // it. A run with no dump is cut once. A string the first pass found a dump in holds, the second time, only those of them it
   // says outside its dumps (`outside`, by pointer, found as the read-back finds them: saidOutside): a held value inside a
   // dump would name the dump's cut held (ruling C), and the dump is still cut whole by its command.
   // A call's command read once (commandFacts) for every string of its output: each row's or effect's context is one
@@ -269,15 +269,17 @@ export async function exportBundle(input: ExportInput): Promise<{ body: string; 
         throw new ExportFailed("a scrub threw");
       }
       if (!result.ok) throw new ExportFailed("a scrub failed");
-      const dumps = result.cuts.filter((cut) => cut.kind === "dump");
+      // The dumps the scrubber found, whatever kind names the cut each falls in: a held value printed in a listing names
+      // its cut held (ruling C), and its other assignments are still dumped values to hold.
+      const { dumps } = result;
       if (dumps.length) {
-        dumped.push(...dumps.map((cut) => text.slice(cut.start, cut.end)));
-        // The string's text between its dumps (its cuts are in order and apart), each piece on its own.
+        dumped.push(...dumps.map((span) => text.slice(span.start, span.end)));
+        // The string's text between its dumps (in order and apart), each piece on its own.
         const pieces: string[] = [];
         let from = 0;
-        for (const cut of dumps) {
-          pieces.push(text.slice(from, cut.start));
-          from = cut.end;
+        for (const span of dumps) {
+          pieces.push(text.slice(from, span.start));
+          from = span.end;
         }
         outsides.set(at, [...pieces, text.slice(from)]);
       }
