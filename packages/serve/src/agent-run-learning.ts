@@ -11,8 +11,14 @@
 // write that fails refuses the start, nothing made. A reader takes the newest named run that is there (its launch reads),
 // so a name whose run was never made, or was purged, is passed over for the one before it. Every start adds its own name
 // and a start that makes no run takes back only its own, each a compare-and-set of the row, so starts that overlap never
-// undo each other's (no name is ever put back from memory). A name older than a run that is there never reads again, so
-// a start drops those as it names itself, and a start older than such a run names nothing.
+// undo each other's (no name is ever put back from memory).
+//
+// The row names every asking run of the agent that is there, older ones too: once the newer ones are purged (DELETE
+// /v2/runs/{id}), the newest left is read again. A run's purge takes its name out (agent-delete.ts purgeRun, unnameRun),
+// and a start takes out any name whose run reads purged (that take-out failed). A start never takes out a name with no
+// run: that run may be a start's still to be made, and a start that makes none takes its own back. So the row grows with
+// the agent's asking runs that are there (plus a name a server stopped between a start's name and its create left), and
+// it has no cap: a cap would drop an older run that is there.
 import { type LearningLoop, runLearningOf } from "./learning-setting.js";
 import { readLaunchBody } from "./run-launch.js";
 import type { Settings, Store } from "./store/store.js";
@@ -38,33 +44,32 @@ const settingsOfRun = (store: { readonly runs: Pick<Store["runs"], "launch"> }, 
  *  id was made), whatever other starts named meanwhile. */
 export type RunLearningNamed = { readonly undo: () => Promise<void> };
 
+/** Whether run `runId` reads purged (its tombstone); false when it is there, has no row, or can't be read. */
+const purgedRun = (store: { readonly runs: Pick<Store["runs"], "get"> }, runId: string): Promise<boolean> =>
+  Promise.resolve().then(() => store.runs.get(runId)).then((row) => row !== undefined && row.purgedAt !== null, () => false);
+
 /** Names run `runId` (its start at `at`, ms) among agent `agentId`'s runs that asked to learn, before it is made: one
- *  compare-and-set of the row, retried while another start changes it. Names older than the newest named run that is
- *  there go with it (they never read again); a start older than that run names nothing. Throws when the row can't be
- *  written: its start is refused before anything is made. */
-export async function noteRunLearning(store: { readonly settings: Pick<Settings, "get" | "putIfAbsent" | "replaceIf" | "removeIf">; readonly runs: Pick<Store["runs"], "launch"> }, agentId: string, runId: string, at: number): Promise<RunLearningNamed> {
+ *  compare-and-set of the row, retried while another start changes it. Every other name stays but a purged run's, which
+ *  goes with it. Throws when the row can't be written: its start is refused before anything is made. */
+export async function noteRunLearning(store: { readonly settings: Pick<Settings, "get" | "putIfAbsent" | "replaceIf" | "removeIf">; readonly runs: Pick<Store["runs"], "get"> }, agentId: string, runId: string, at: number): Promise<RunLearningNamed> {
   const { settings } = store;
   const key = agentRunLearningKey(agentId);
   const me: Asked = { run: runId, at };
   for (let tries = 0; tries < 20; tries++) {
     const was = await settings.get(key);
     const kept: Asked[] = [];
-    let made: Asked | undefined;
-    for (const one of namedOf(was)) {
-      if (one.run === runId) continue;
-      kept.push(one);
-      if (await settingsOfRun(store, one.run)) {
-        made = one;
-        break;
-      }
-    }
-    if (made && newerFirst(me, made) > 0) return { undo: async () => {} };
+    for (const one of namedOf(was)) if (one.run !== runId && !(await purgedRun(store, one.run))) kept.push(one);
     const next = rowOf([...kept, me].sort(newerFirst));
     const written = was === undefined ? namedOf(await settings.putIfAbsent(key, next)).some((one) => one.run === runId) : await settings.replaceIf(key, was, next);
     if (written) return { undo: () => unname(settings, key, runId) };
   }
   throw new Error(`The run's learning settings could not be named for its agent ${agentId}: the row kept changing under 20 tries.`);
 }
+
+/** Takes run `runId`'s name out of agent `agentId`'s row, as its purge does once its rows are gone (agent-delete.ts
+ *  purgeRun): every other name left as it is now, the row gone with the last name. Throws when the row can't be read or
+ *  written. */
+export const unnameRun = (settings: Pick<Settings, "get" | "replaceIf" | "removeIf">, agentId: string, runId: string): Promise<void> => unname(settings, agentRunLearningKey(agentId), runId);
 
 /** Takes run `runId`'s name out of row `key`, every other name left as it is now; the row goes with the last name. A row
  *  that kept changing under 20 tries keeps it (a name whose run is not there never reads). */

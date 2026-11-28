@@ -3587,7 +3587,7 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
       // scratch folder, and the old learning settings keys (learn/legacy/scrub.ts), as the agent's purge took them before.
       await rm(agentFolder(data, agentId), { recursive: true, force: true });
       for (const key of [legacyGradesKey(agentId), legacyPromotionsKey(agentId)]) await store.settings.remove(key);
-      // The row naming its newest run that asked to learn (agent-run-learning.ts).
+      // The row naming its runs that asked to learn (agent-run-learning.ts).
       await store.settings.remove(agentRunLearningKey(agentId));
       await rm(join(data, "scratch", agentDirName(agentId)), { recursive: true, force: true });
       // Private source metadata is owned by this exact agent. Prefix siblings with dotted IDs are left alone.

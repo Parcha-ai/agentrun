@@ -100,7 +100,9 @@ and its current revision's definition (by its save): a revision saved later wins
 learning, until another run asks (agent-run-learning.ts learningOfAgentNow). Every asking run is named in its agent's
 settings row (a list, newest start first, written by compare-and-swap) before it is made; a failed write refuses the
 start with nothing made. Reads take the newest named run that exists, so a start that makes no run takes back only its
-own name and never hides an older one, whatever the order of overlapping starts. A follow-up to an asking run brings
+own name and never hides an older one, whatever the order of overlapping starts. The row names every asking run that is
+there, older ones included: a run's purge takes its name out (agent-delete.ts purgeRun), and the newest left reads
+again. A follow-up to an asking run brings
 its own `model_key` or is refused `400 learning_needs_cap` inside the write (server.ts messageSeal), and a grade opens no
 feedback round on it (runner/feedback-round.ts). The object on a trigger's start or a workflow revision's start is
 `422` at `learning`, before anything is stored.

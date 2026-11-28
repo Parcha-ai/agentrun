@@ -5186,7 +5186,8 @@ A run can also ask for it at its start (`POST /v2/agents/{id}/runs`, the field `
   revision saved after that run wins (one saying `learning: false` reads as not learning), and the next run that asks
   wins again. The ask is recorded for the agent before the run is made: if that write fails the start is refused with a
   5xx and nothing is made. Of starts that overlap, the agent reads the newest whose run was made; one that makes no run
-  never hides the one before it. An inline run (`POST /v2/runs`) takes `"use"` alone. The object on a start a trigger
+  never hides the one before it. A purged run (`DELETE /v2/runs/{run_id}`) no longer counts: the agent reads the newest
+  asking run still there. An inline run (`POST /v2/runs`) takes `"use"` alone. The object on a start a trigger
   makes (a launch hook host's `trigger_firing`) or on a workflow revision's is `422` at `learning`, nothing stored: a
   run a trigger starts keeps its revision's learning, and a workflow's run learns nothing.
 
