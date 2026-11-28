@@ -25,12 +25,16 @@ import { relativeSegments } from "./workspace/paths.js";
  *  request's body for a person's or a trigger's run, or an object a built-in run names. `model`, `plane`, `approvers`,
  *  `documents` and `boxAllow` are the per-run choices
  *  the old path recomputed; here they are pinned at start, and optional (a built-in run may name none). */
+/** The most characters a run's title keeps: one past it is cut, an ellipsis in its last place. */
+export const RUN_TITLE_CHARS = 80;
+
 export interface RunLaunch {
   readonly sdk?: SdkBinding & {instructions: string; model?: string; workflow_tools?: SdkWorkflowTool[]; workflow_adapters?: SdkWorkflowAdapter[]};
   readonly cli_learning?: {runtime: "codex-cli" | "claude-code-cli"; connection_id: string; connection_generation: string; session_id: string; turn_id: string; instructions: string; policy_complete: boolean; model?: string};
   readonly native?: NativeBinding;
   /** The start request's body, as the person or trigger gave it, or an object a built-in run names. */
   readonly input: unknown;
+  /** Its title: the starter's, else made of its input, on one line, cut at RUN_TITLE_CHARS (runs-over-store.ts). */
   readonly title: string;
   /** The GitHub repository (owner/name) a person's run reaches, from the start body's `repo` or its agent's one bound
    *  repository (run-repo.ts); a github trigger's run has none here, its event names it. */

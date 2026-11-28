@@ -596,8 +596,8 @@ test("a purged run's answer and input stay in no in-process cache of its store: 
   const read = async () => assert.equal((await viewOverStore(store, run, deps)).result.final_answer, `On ${content}: done.`);
   await read();
   const held = forgetServed(store, run);
-  assert.deepEqual(held.slice(0, 2), [`answer ${run}`, `input ${run}`], `a read keeps its answer and input: ${JSON.stringify(held)}`);
-  assert.equal(held.length, 3, `and its whole answer row: ${JSON.stringify(held)}`);
+  assert.deepEqual(held.slice(0, 3), [`answer ${run}`, `input ${run}`, `person ${run}`], `a read keeps its answer, its input and its person's words as cut (its title): ${JSON.stringify(held)}`);
+  assert.equal(held.length, 4, `and its whole answer row: ${JSON.stringify(held)}`);
   await read();
 
   const host = {

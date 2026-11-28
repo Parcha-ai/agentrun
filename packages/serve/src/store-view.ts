@@ -17,7 +17,8 @@ import { CONTENT_FILTER_WORDS, contentFiltered, MODERATED } from "./content-filt
 import { COMPUTER_UNAVAILABLE_CODE, lostEndMessage } from "./computer-lost.js";
 import { refusedEndMessage, RUNNER_REFUSED_CODE } from "./runner/presence.js";
 import { launchOf } from "./handed-values.js";
-import { learningStartOf, type RunLaunch, seedFailed } from "./run-launch.js";
+import { learningStartOf, RUN_TITLE_CHARS, type RunLaunch, seedFailed } from "./run-launch.js";
+import { forgetPersonText, PERSON_CUT, personClean, personText } from "./person-text.js";
 import {
   momentOf,
   type Pending,
@@ -107,6 +108,9 @@ export interface ViewDeps {
    *  the reads that answer a run as a whole pass it (a run's own read, its archive): absent, the view has no `recordings`,
    *  so a list, a poll or a status read opens no file. */
   readonly recordings?: (agentId: string, runId: string, endedAt: number | null) => Promise<RecordingView[]>;
+  /** False: a person's words (the run's title and input) as the held-value cut leaves them, uncut by the scrubber
+   *  (person-text.ts), for the export, which scrubs every string of a run itself and can restore what it cut. */
+  readonly personCut?: boolean;
 }
 
 /** A run that has ended reads one of these (the old RunRow state → the v2 status: an escalation is a completion with a
@@ -155,7 +159,8 @@ export function forgetServed(store: Store, runId: string): string[] {
   const served = servedByStore.get(store.origin);
   const dropped = [`answer ${runId}`, `input ${runId}`].filter((slot) => served?.has(slot));
   for (const slot of dropped) served!.delete(slot);
-  return [...dropped, ...forgetServedAnswers(store, runId)];
+  const person = forgetPersonText(store, runId) ? [`person ${runId}`] : [];
+  return [...dropped, ...person, ...forgetServedAnswers(store, runId)];
 }
 /** A run's answer as served: redactedAnswer's, once per answer and held value set. */
 const servedOnce = (store: Store, runId: string, input: string, values: readonly string[], since: number): string =>
@@ -165,6 +170,9 @@ const servedOnce = (store: Store, runId: string, input: string, values: readonly
  *  again" never sends an altered task. Read once per input and held value set. */
 const inputWhole = (store: Store, runId: string, input: Record<string, unknown>, values: readonly string[], since: number): boolean =>
   keptOnce(store, `input ${runId}`, JSON.stringify(input), values, since, () => isDeepStrictEqual(redactedOutputWhole(input, values), input));
+
+/** Whether a run's stored title was cut at its cap (runs-over-store.ts: clip, its last character an ellipsis). */
+const titleClipped = (title: string): boolean => title.length >= RUN_TITLE_CHARS - 1 && title.endsWith("…");
 
 /** A run's whole answer as answerOfRun read it from the rows: its newest final-answer row, never the learning turn's, and
  *  never an earlier turn's: a final answer row before the person's last message belongs to the turn that message
@@ -907,11 +915,14 @@ async function viewOfRun(store: Store, runId: string, deps: ViewDeps, run: Store
     state,
     // A withheld run's title is a short fixed line (WITHHELD_TITLE), never its stored title: the title can repeat the
     // sign-in this server can't read back to cut, so it is not served. The full withheld sentence is in error and review.
-    title: unshown ? WITHHELD_TITLE : shownWords(launch?.title ?? ""),
+    // Then cut as a person's words are (person-text.ts: the scrubber, as the export cuts it), as lines flattened onto one.
+    title: unshown ? WITHHELD_TITLE : deps.personCut === false ? shownWords(launch?.title ?? "") : await personText(store, runId, shownWords(launch?.title ?? ""), { held: values, flattened: true, ...(titleClipped(launch?.title ?? "") ? { capped: "…" } : {}) }, run.since),
     // The input the run was started with, as its launch keeps it, whole (never the first message the timeline caps): what
     // "Run again" sends again. Null when the cut a run's words get would change it (inputWhole: a held value, a long run
-    // with no whitespace), for a withheld run, and for one whose launch holds no input object.
-    input: !unshown && isObject(launch?.input) && inputWhole(store, runId, launch?.input, values, run.since) ? launch?.input : null,
+    // with no whitespace), or when the scrubber would cut any of it (personClean: what the export cuts; the export's own read
+    // skips this and scrubs it), for a withheld
+    // run, and for one whose launch holds no input object.
+    input: !unshown && isObject(launch?.input) && inputWhole(store, runId, launch?.input, values, run.since) && (deps.personCut === false || (await personClean(store, runId, launch?.input, values, run.since))) ? launch?.input : null,
     file_ids: [...(launch?.files ?? [])],
     place: launch?.place ?? { mode: "runner" },
     // The runner holding the run now, when one does (a running run with a live claim): its id, the claim's count (up one each
@@ -1050,8 +1061,9 @@ export function listedItem(listing: KeptListing, origin: string, archivedAt: num
 
 /** A set of secrets' digest, the same for the same set in any order: what a listing was cut of. Of the sorted values'
  *  JSON, which escapes a lone surrogate and a NUL as written, so no two sets share it: as UTF-8 every lone surrogate is
- *  the one replacement character, and values joined by a NUL read as one value that holds it. */
-const secretsDigest = (values: readonly string[]): string => createHash("sha256").update(JSON.stringify([...new Set(values)].sort())).digest("hex");
+ *  the one replacement character, and values joined by a NUL read as one value that holds it. Then what a person's words
+ *  are cut by (person-text.ts PERSON_CUT): a listing built under another cut (its title cut by none) is built again. */
+const secretsDigest = (values: readonly string[]): string => createHash("sha256").update(JSON.stringify([...new Set(values)].sort())).update(`\0${PERSON_CUT}`).digest("hex");
 
 /** A run's facts as its view states them, and none of its words: its kind, revision, agent, status and times, and whether
  *  its output is withheld (`unshown`). What a read that serves its own parts (the graph) needs of the run: read off the

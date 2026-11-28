@@ -40,6 +40,10 @@ test("a message holding secret-shaped values: its Timeline row, the run's title 
   const exported = await api("GET", `/runs/${runId}/export`);
   assert.equal(exported.status, 200, JSON.stringify(exported.body).slice(0, 300));
   assert.deepEqual(kept(JSON.stringify(exported.body), p), [], "the export cuts every one (control)");
+  // The export reads the run's words uncut by the person cut and cuts them itself: its cuts name the title's and the
+  // message row's, which a share can restore, never a value already "[redacted]" before it.
+  const cutAt = exported.body.cuts.map((cut) => cut.at);
+  assert.ok(cutAt.some((at) => /title/.test(at)) && cutAt.some((at) => /^\/rows\//.test(at)), JSON.stringify(cutAt));
 
   const rows = (await api("GET", `/runs/${runId}/timeline`)).body.rows;
   const own = ownRows(rows);
