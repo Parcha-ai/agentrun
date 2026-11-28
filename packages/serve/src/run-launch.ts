@@ -163,11 +163,16 @@ export interface LaunchDisk {
 const readDisk = (value: unknown): LaunchDisk | undefined =>
   isObject(value) && typeof value.disk_id === "string" && (value.kind === "launch" || value.kind === "agent") ? { diskId: value.disk_id, kind: value.kind } : undefined;
 
+/** Loop numbers a launch body keeps (a learning start's, an audit's), as read back: `{ settings }` kept only as a
+ *  definition's `learning` object would be, else `{}`. */
+const readSettings = (value: unknown): { settings?: LearningLoop } =>
+  isObject(value) && learningSettingIssue(value) === undefined ? { settings: learningSettingOf(value as LearningLoop) as LearningLoop } : {};
+
 /** The replay a launch body names, as read back, or undefined. */
 const readReplay = (value: unknown): Replay | undefined => {
   if (!(isObject(value) && typeof value.of === "string" && typeof value.workflow === "string" && typeof value.digest === "string")) return undefined;
   const deadline = typeof value.deadline_at === "string" ? Date.parse(value.deadline_at) : Number.NaN;
-  const settings = isObject(value.settings) && learningSettingIssue(value.settings) === undefined ? { settings: learningSettingOf(value.settings as LearningLoop) as LearningLoop } : {};
+  const settings = readSettings(value.settings);
   return { of: value.of, workflow: value.workflow, digest: value.digest, ...(typeof value.paid_by === "string" ? { paidBy: value.paid_by } : {}), ...(Number.isFinite(deadline) ? { deadlineAt: deadline } : {}), ...settings };
 };
 
@@ -250,7 +255,7 @@ export function launchBody(launch: RunLaunch): Json {
  *  body names none (a run that does not learn). */
 function readLearning(value: unknown): NonNullable<RunLaunch["learning"]> | undefined {
   if (!isObject(value)) return undefined;
-  const settings = isObject(value.settings) && learningSettingIssue(value.settings) === undefined ? { settings: learningSettingOf(value.settings as LearningLoop) as LearningLoop } : {};
+  const settings = readSettings(value.settings);
   const seed = typeof value.seed === "string" ? value.seed : null;
   const section = typeof value.section === "string" ? value.section : "";
   const workflows = Array.isArray(value.workflows) ? value.workflows.filter((name): name is string => typeof name === "string") : [];

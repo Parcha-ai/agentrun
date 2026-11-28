@@ -14,7 +14,7 @@ const { sendCommand } = await import("../dist/runner/commands.js");
 const { momentOverStore } = await import("../dist/store-view.js");
 const { readLaunchBody, learningStartOf } = await import("../dist/run-launch.js");
 const { learnedSection } = await import("../dist/learning.js");
-const { agentRunLearningKey, askedLearningOf } = await import("../dist/agent-run-learning.js");
+const { agentRunLearningKey, askedLearningOf, noteRunLearning } = await import("../dist/agent-run-learning.js");
 
 const dirs = [];
 after(() => {
@@ -816,6 +816,54 @@ test("of two overlapping asking starts, every interleaving of their names and th
       }
     }
   }
+});
+
+test("a name or a take-back written over a row another start changed after it was read is written again on the row as it is now: no start's name is ever lost", async () => {
+  const store = await freshStore();
+  await startRun(store, learningDeps({ newRunId: () => "run-X" }), entryOf(), { ...ASKS, learning: { settings: { compile_after: 3 } } });
+  const now = Date.now();
+  const key = agentRunLearningKey("a1");
+  // The next read of the agent's row, once read, waits until released: the write that follows it is on what it read.
+  let held;
+  const hold = () => {
+    let reach, release;
+    const reached = new Promise((resolve) => (reach = resolve));
+    const go = new Promise((resolve) => (release = resolve));
+    held = { reach, go };
+    return { reached, release };
+  };
+  const settings = new Proxy(store.settings, { get: (target, k) => (k === "get" ? async (asked) => {
+    const value = await target.get(asked);
+    if (asked === key && held) {
+      const one = held;
+      held = undefined;
+      one.reach();
+      await one.go;
+    }
+    return value;
+  } : typeof target[k] === "function" ? target[k].bind(target) : target[k]) });
+  const racing = { runs: store.runs, settings };
+  const names = async () => (await store.settings.get(key))?.runs.map((one) => one.run);
+  // A reads the row (X alone), B names itself, then A writes: B's name stays.
+  const first = hold();
+  const naming = noteRunLearning(racing, "a1", "run-A", now + 1_000);
+  await first.reached;
+  const b = await noteRunLearning(racing, "a1", "run-B", now + 2_000);
+  first.release();
+  const a = await naming;
+  assert.deepEqual(await names(), ["run-B", "run-A", "run-X"], "a name written on a row read before another start's name keeps that name");
+  // A takes its name back having read the row, C names itself, then A writes: C's name stays.
+  const second = hold();
+  const undoing = a.undo();
+  await second.reached;
+  const c = await noteRunLearning(racing, "a1", "run-C", now + 3_000);
+  second.release();
+  await undoing;
+  assert.deepEqual(await names(), ["run-C", "run-B", "run-X"], "a take-back written on a row read before another start's name keeps that name");
+  await b.undo();
+  await c.undo();
+  assert.deepEqual(await names(), ["run-X"], "each takes back its own name alone");
+  assert.deepEqual(await askedLearningOf(store, "a1"), { compile_after: 3 });
 });
 
 test("startRun refuses a learning object on a trigger's start and on a workflow revision, 422 at learning, before anything is stored: no run, no row naming one", async () => {
