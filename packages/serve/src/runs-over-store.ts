@@ -36,7 +36,7 @@ import { learningDiskOf } from "./learn/learning-of.js";
 import { keyTargetOf, type ModelKeyTarget, modelKeyRequired, serverKeyMissing } from "./run-model-key.js";
 import { type ApprovalDecision, raiseFollowUpId, type RunMoment } from "./run-view.js";
 import { sendCommand } from "./runner/commands.js";
-import { refuseWhileNoRunner } from "./runner/presence.js";
+import { refuseLearnWhileEarlierRunner, refuseWhileNoRunner } from "./runner/presence.js";
 import { RevisionMoved, AgentDeleting, AgentPurged, AgentArchived, AnswerTaken, ExternalBodyConflict, FiringMoved, type LaunchSealed, type NewRevision, type RevisionRow, RunFinal, type RunOrigin, type RunRow, type Store, StoreConstraint, StoreLaunchMissing } from "./store/index.js";
 import { canonical } from "./store/agent-body.js";
 import { sourceSyncOf } from "./source-sync/types.js";
@@ -188,7 +188,8 @@ export type MessageMode = "steer" | "answer" | "follow_up";
  *  `said`: the person's own words, when `content` is a host's text around them (POST /runs/{id}/messages `said`): kept on
  *  the row beside its text, for the run's learning alone (runner/learning-end.ts messagesOf); the run takes `content`.
  *  `learn: false` (POST /runs/{id}/messages `learn`): kept on the row in its place, so the run's learning keeps nothing of
- *  the message; the run takes `content` all the same. */
+ *  the message; the run takes `content` all the same. Refused, nothing written, while a runner of an earlier build is
+ *  there (runner/presence.ts refuseLearnWhileEarlierRunner): it would keep the message's content. */
 export async function message(
   store: RunsStore & Pick<Store, "agents" | "runners">,
   moment: RunMoment,
@@ -196,6 +197,8 @@ export async function message(
   { requestId, answers = true, origin, said, learn, queue, launchSealed, beforeSubmit }: { requestId?: string; answers?: boolean; origin?: unknown; said?: string; learn?: false; queue?: (command: SteerCommand) => Promise<{ skipped: string } | void>; launchSealed?: LaunchSealed; beforeSubmit?: (runId: string, content: string) => Promise<void> | void } = {},
 ): Promise<{ mode: MessageMode; messageId: string; skipped?: string }> {
   await refuseWhileNoRunner(store.runners);
+  // Before anything is written: a runner of an earlier build would keep what learn: false keeps nothing of.
+  if (learn === false) await refuseLearnWhileEarlierRunner(store.runners);
   if (moment.importedSource !== undefined) throw importedRefusal(moment);
   const launchBody = await controlLaunchBody(store, moment.id);
   if (isObject(launchBody) && launchBody.cli_learning) throw new ApiError("not_continuable", "Continue in the original CLI session.");

@@ -148,6 +148,56 @@ export async function refuseWhileNoRunner(runners: Pick<Runners, "live">): Promi
   if (refused !== undefined) throw new ApiError(RUNNER_REFUSED_CODE, refused);
 }
 
+/** A version as this repository's builds say it (the serve package's): x.y.z, x.y.z-beta.N, a canary's
+ *  x.y.z-canary.<run>.g<sha7> (scripts/canary.mjs); build metadata (+...) is read past. */
+const VERSION = /^(0|[1-9]\d*)\.(0|[1-9]\d*)\.(0|[1-9]\d*)(?:-([0-9A-Za-z-]+(?:\.[0-9A-Za-z-]+)*))?(?:\+[0-9A-Za-z.-]+)?$/;
+
+/** `a` against `b`, both matched by VERSION, in semver's precedence (2.0.0, 11): the core numerically, then a version
+ *  with no pre-release above one with, then each pre-release identifier in turn (numeric ones numerically and below any
+ *  other, the rest in ASCII order), more identifiers above fewer. */
+function compareVersions(a: RegExpExecArray, b: RegExpExecArray): number {
+  for (const i of [1, 2, 3]) if (a[i] !== b[i]) return Number(a[i]) - Number(b[i]);
+  if (a[4] === undefined || b[4] === undefined) return (a[4] === undefined ? 1 : 0) - (b[4] === undefined ? 1 : 0);
+  const x = a[4].split("."), y = b[4].split(".");
+  for (let i = 0; i < Math.min(x.length, y.length); i++) {
+    const p = x[i]!, q = y[i]!;
+    if (p === q) continue;
+    const pn = /^\d+$/.test(p), qn = /^\d+$/.test(q);
+    if (pn && qn) return Number(p) - Number(q);
+    if (pn !== qn) return pn ? -1 : 1;
+    return p < q ? -1 : 1;
+  }
+  return x.length - y.length;
+}
+
+/** Whether a runner's build (its row's `version`, RunnerRow.version) is `floor` or a later one. False for null (a row a
+ *  build before runners.version wrote) and for a string that is not a version: neither says it knows anything. */
+export function buildAtLeast(version: string | null, floor: string): boolean {
+  const a = version === null ? null : VERSION.exec(version);
+  const b = VERSION.exec(floor);
+  return a !== null && b !== null && compareVersions(a, b) >= 0;
+}
+
+/** Refuses a message sent with `learn: false` (runs-over-store.ts message, messagelearn/1) while a runner of a build
+ *  before `build` (this server's, RUNNER_VERSION) is there: such a runner reads the message without the mark and keeps
+ *  its whole content in the run's learning (runner/learning-end.ts), the one thing the field promises never happens. A
+ *  host's deploy that rolls the server before its runners (runners in processes of their own) opens that window.
+ *  Every live row counts (Runners.live, within RUNNER_STALE_MS), not the run's current claim alone: the learning end runs
+ *  on whichever runner ends the run, which may be a later claim than the one holding it now (a runner drained or
+ *  crashed, a lost lease, a follow-up's next claim), and a refusing runner claims again once its words clear. With no
+ *  runner there, nothing is refused, as refuseWhileNoRunner: the run queues for the runners a roll starts.
+ *  A runner's build is its row's version, the one word on the row that moves with each release (no schema change: the
+ *  row's `knows` moves only with a migration). A build between two releases says the last one's, so a runner built from
+ *  main before this check and a server built after it read as one build; releases and canaries (a run number each) are
+ *  told apart. The refusal is 503 `unavailable`, retryable: nothing is written, and once every runner runs this build
+ *  the same message is taken. */
+export async function refuseLearnWhileEarlierRunner(runners: Pick<Runners, "live">, build: string = RUNNER_VERSION): Promise<void> {
+  const earlier = (await runners.live(RUNNER_STALE_MS)).filter((row) => !buildAtLeast(row.version, build));
+  if (earlier.length === 0) return;
+  const which = earlier.map((row) => `${row.runner} at ${row.version ?? "no version"}`).join(", ");
+  throw new ApiError("unavailable", `A runner of an earlier build is there (${which}; this server is ${build}): it could apply this message and would keep its content in the run's learning, as it does not know learn: false. Send it again once every runner runs this build.`, { retry_after_ms: PRESENCE_RENEW_MS });
+}
+
 /** The code a run fails with when no runner here could take it (its error's code, and a launch's refusal's). */
 export const RUNNER_REFUSED_CODE = "runner_refused";
 const REFUSED_END = `${RUNNER_REFUSED_CODE}: `;
