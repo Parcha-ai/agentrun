@@ -3610,7 +3610,13 @@ export const COMMANDS = [
         "name": "said",
         "type": "string",
         "required": false,
-        "description": "The person's own words, when `content` is a host's text around them (a preamble, an earlier report, turn instructions): what the run's learning keeps of this message (the one line it appends to the agent's corrections.md, and the follow-up in its compile turn's traces), in place of `content`. The model gets `content` only, never `said`; `said` need not appear inside it. Absent, learning keeps `content`, as before. 422 `input_invalid` at `said`, nothing written: reason `wrong_type` when it is not a string, `empty` when it is empty after trimming, `too_long` past 4000 characters, counted in Unicode code points (an emoji is one). Text shaped like a secret is not refused here: the learning's checks refuse its line, as any correction's. Offered where `features.messages.said` is true."
+        "description": "The person's own words, when `content` is a host's text around them (a preamble, an earlier report, turn instructions): what the run's learning keeps of this message (the one line it appends to the agent's corrections.md, and the follow-up in its compile turn's traces), in place of `content`. The model gets `content` only, never `said`; `said` need not appear inside it. Absent, learning keeps `content`, as before, or nothing with `learn: false`. 422 `input_invalid` at `said`, nothing written: reason `wrong_type` when it is not a string, `empty` when it is empty after trimming, `too_long` past 4000 characters, counted in Unicode code points (an emoji is one). Text shaped like a secret is not refused here: the learning's checks refuse its line, as any correction's. Offered where `features.messages.said` is true."
+      },
+      {
+        "name": "learn",
+        "type": "boolean",
+        "required": false,
+        "description": "`false`: the run's learning keeps nothing of this message: no line in the agent's corrections.md, and no follow-up in its compile turn's traces. For a host whose `content` wraps the person's words in its own text (a preamble, an earlier report, turn instructions) and that cannot send them as `said` (past 4000 characters, or not told apart): without it, learning would keep the host's whole text as the person's correction. The model gets `content` as with any message; the run is otherwise the same. `true` or absent: learning keeps `said`, else `content`, as before. 422 `input_invalid` at `learn`, nothing written: reason `wrong_type` when it is not a boolean, `not_allowed` when `false` comes with `said` (`said` is what learning keeps; `false` keeps nothing: send one). Offered where `features.messages.learn` is true."
       },
       {
         "name": "model_key",

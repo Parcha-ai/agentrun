@@ -1001,6 +1001,7 @@ export type RunFile = {
 export type MessageCreate = {
   content: string;
   said?: string;
+  learn?: boolean;
   model_key?: string;
   mcp_auth?: Record<string, {
     headers: Record<string, string>;
@@ -1344,6 +1345,7 @@ export type Features = {
     follow_up: boolean;
     steer_workflow_runs: boolean;
     said?: boolean;
+    learn?: boolean;
   };
   timeline: {
     long_poll: boolean;
