@@ -660,19 +660,31 @@ export function mcpGateway(options: McpGatewayOptions): McpGateway {
 
   /** The steps left open (McpQuote.openOf), each by its server and the request id of each of its jobs still running:
    *  settled once every job has a charge (an answer that says it ended, or its hold at settleOpen). */
-  type OpenStep = { server: string; id: string; paid: PaidBooking; jobs: McpOpenJob[]; charges: (number | null | undefined)[]; settled: boolean };
+  type OpenStep = { server: string; id: string; paid: PaidBooking; jobs: McpOpenJob[]; charges: (number | null | undefined)[]; settled: boolean; settling?: Promise<boolean> };
   const open = new Map<string, { step: OpenStep; at: number }>();
   const openKey = (server: string, requestId: string) => `${server}\0${requestId}`;
-  /** Settles `step` once each of its jobs has a charge, at their sum (unknown when one's is), and only once. */
-  const settleStep = async (step: OpenStep) => {
-    if (step.settled || step.charges.some((charge) => charge === undefined)) return;
-    step.settled = true;
-    for (const job of step.jobs) if ("requestId" in job && open.get(openKey(step.server, job.requestId))?.step === step) open.delete(openKey(step.server, job.requestId));
+  /** Settles `step` once each of its jobs has a charge, at their sum (unknown when one's is), and only once: true once
+   *  it is settled. It is marked settled, and its jobs dropped from the open steps, only when the ledger's settle lands.
+   *  One the ledger refused stays open, its charges kept, for a later answer or the claim's release (settleOpen) to
+   *  settle again; one being settled is not asked twice. */
+  const settleStep = (step: OpenStep): Promise<boolean> => {
+    if (step.settled) return Promise.resolve(true);
+    if (step.settling) return step.settling;
+    if (step.charges.some((charge) => charge === undefined)) return Promise.resolve(false);
     const total = step.charges.some((charge) => charge === null) ? null : Math.round((step.charges as number[]).reduce((sum, charge) => sum + charge, 0) * 1e6) / 1e6;
-    await step.paid.settle(step.id, total).catch(() => undefined);
+    step.settling = step.paid.settle(step.id, total).then(() => true, () => false).then((landed) => {
+      step.settling = undefined;
+      if (landed) {
+        step.settled = true;
+        for (const job of step.jobs) if ("requestId" in job && open.get(openKey(step.server, job.requestId))?.step === step) open.delete(openKey(step.server, job.requestId));
+      }
+      return landed;
+    });
+    return step.settling;
   };
-  /** Each job `tool`'s answer `raw` says has ended that a step of `name` left open: charged at its entry, the step
-   *  settled once all its jobs are. An id no open step names, or one already settled, is passed over. */
+  /** Each job `tool`'s answer `raw` says has ended that a step of `name` left open: charged at its entry (the first
+   *  answer that says so; a later one changes nothing), the step settled once all its jobs are. An id no open step
+   *  names, or one already settled, is passed over. */
   const settleFrom = async (name: string, tool: string, raw: Record<string, unknown> | undefined) => {
     const ended = raw ? meters.get(name)?.ended?.(tool, raw) : undefined;
     if (!ended?.length) return;
@@ -680,9 +692,8 @@ export function mcpGateway(options: McpGatewayOptions): McpGateway {
     for (const { requestId, entry } of ended) {
       const held = open.get(openKey(name, requestId));
       if (!held || held.step.settled) continue;
-      open.delete(openKey(name, requestId));
       const job = held.step.jobs[held.at]!;
-      if ("requestId" in job) held.step.charges[held.at] = job.chargeOf(entry);
+      if ("requestId" in job && held.step.charges[held.at] === undefined) held.step.charges[held.at] = job.chargeOf(entry);
       touched.add(held.step);
     }
     for (const step of touched) await settleStep(step);
@@ -777,10 +788,12 @@ export function mcpGateway(options: McpGatewayOptions): McpGateway {
     heldValues: () => [...new Set([...inFlight.values()].flatMap((calls) => [...calls].flatMap((values) => [...values])))],
     async settleOpen() {
       const steps = new Set([...open.values()].map((held) => held.step));
-      open.clear();
       for (const step of steps) {
+        // A job no answer said ended at its hold; one an answer charged (its settle refused then) at that charge.
         for (const [at, job] of step.jobs.entries()) if (step.charges[at] === undefined && "requestId" in job) step.charges[at] = job.atHoldUsd;
-        await settleStep(step);
+        // A settle the ledger refuses is asked once more. One refused again stays open and unbooked here; a later claim
+        // of the run that opens its ledger books it at its hold (the kernel's cut, PENDING_AT_HOLD).
+        if (!(await settleStep(step))) await settleStep(step);
       }
     },
     async call(server, tool, args, { signal, callId }) {
