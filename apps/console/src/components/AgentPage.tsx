@@ -13,6 +13,7 @@ import { AnalyticsTab, FIRST_RANGE } from "@/components/AgentAnalytics";
 import type { UploadLimits } from "@/components/FilePicker";
 import { NotHere, ProblemCard } from "@/components/Problem";
 import { CodingAgentAction } from "@/components/CodingAgentAction";
+import { ProviderIcon, providerIdForModel, toolProviderId } from "@/components/ProviderIcon";
 import { editAgentPrompt, queryRunsPrompt, runAgentPrompt } from "@/lib/codingAgentPrompts";
 import { AgentSkeleton, ListSkeleton } from "@/components/Skeleton";
 import { StatusBadge } from "@/components/StatusBadge";
@@ -41,11 +42,12 @@ import { type Problem, problem } from "@/lib/problem";
 import { elapsed, metaOf } from "@/lib/runGraph";
 import { cn } from "@/lib/utils";
 import { rangeFrom, type Stats } from "@/lib/mission";
-import type { Run } from "@/lib/v2";
+import type { Computer, Run } from "@/lib/v2";
 import { drawnNodeCount, nodesWord } from "@/lib/wfGraph";
 import { pageToolbarClass } from "@/components/ui/toolbar";
 import { matchesFilter } from "@/lib/filter";
 import { ListFilter } from "@/components/ListFilter";
+import { computerProviderForTool } from "@/lib/computers";
 
 /** `stats`: the page's own read of the agent's stats over the Analytics tab's first range, which that tab starts from. */
 type TabProps = { agent: Agent; v2: Client; go: (hash: string) => void; stats?: Stats | null; history?: RunHistory };
@@ -169,6 +171,7 @@ function AgentDetail({ agent, onAgent, onSignInsAgent, reread, onChanged, poll, 
   // The model as a person reads it (the gateway's routing prefix off, the full id in a title): its own, else the default
   // the server names for this harness (capabilities' harnesses[].default_model), else none yet.
   const fallback = harnessDefault(d.harness ?? "pi", harnesses);
+  const shownModel = native?.model ?? d.model ?? fallback;
   const model = d.model ? modelLabel(d.model, routePrefix)
     : fallback ? (({ text, title }) => ({ text: `${text} (default)`, title }))(modelLabel(fallback, routePrefix))
     : { text: NO_MODEL_YET };
@@ -256,9 +259,13 @@ function AgentDetail({ agent, onAgent, onSignInsAgent, reread, onChanged, poll, 
           </button>
           <dl id="agent-facts" className={cn("grid grid-cols-2 gap-3", !factsOpen && "max-sm:hidden")} aria-label="Current revision">
             {overviewFacts.map(([k, v, title]) => (
-              <div key={k} className="min-w-0 border bg-card p-4"><dt className="mb-2 text-label text-muted-foreground">{k}</dt><dd className="break-words text-body font-semibold" title={title}>{v}</dd></div>
+              <div key={k} className="min-w-0 border bg-card p-4"><dt className="mb-2 text-label text-muted-foreground">{k}</dt><dd className="flex min-w-0 items-center gap-1.5 break-words text-body font-semibold" title={title}>
+                {k === "Model" && shownModel && <ProviderIcon id={providerIdForModel(shownModel, routePrefix) ?? shownModel} kind="model" />}
+                {k === "Runs" && <ProviderIcon id={d.computer?.provider ?? (where?.place?.mode === "sandbox" ? where.place.box : "runner")} kind="compute" />}
+                <span className="min-w-0">{v}</span>
+              </dd></div>
             ))}
-            {!workflow && !native && !sdk && !cli && <div className="col-span-2 border bg-card p-4"><dt className="mb-2 flex items-center justify-between gap-2 text-label text-muted-foreground"><span>Tools</span><Button size="xs" variant="ghost" aria-label="Edit tools" onClick={() => go(`${agentHash(agent.agent_id, "settings")}?section=tools`)}>Edit</Button></dt><dd className="break-words text-small">{!workflow && agent.tools ? (agent.tools.length ? <ul className="space-y-2" aria-label="Tools">{agent.tools.map((tool) => <li key={tool.name}><span title={tool.blurb}>{tool.name}</span>{tool.provider ? ` · ${providerLabel(tool.provider, tool.name)}` : ""}{tool.permission ? ` · ${tool.permission}` : ""}{resolution(tool.resolved, tool.name).unavailable && <span data-unavailable className="text-warning-text" title={tool.resolved}> · unavailable</span>}</li>)}</ul> : "none") : d.tools.join(", ") || "None configured"}</dd></div>}
+            {!workflow && !native && !sdk && !cli && <div className="col-span-2 border bg-card p-4"><dt className="mb-2 flex items-center justify-between gap-2 text-label text-muted-foreground"><span>Tools</span><Button size="xs" variant="ghost" aria-label="Edit tools" onClick={() => go(`${agentHash(agent.agent_id, "settings")}?section=tools`)}>Edit</Button></dt><dd className="break-words text-small">{!workflow && agent.tools ? (agent.tools.length ? <ul className="space-y-2" aria-label="Tools">{agent.tools.map((tool) => <li key={tool.name} className="flex items-center gap-2"><ProviderIcon id={computerProviderForTool(tool.name, d.computer) ?? (tool.provider ? toolProviderId(tool.provider, tool.name) : tool.name)} kind={computerProviderForTool(tool.name, d.computer) ? "compute" : "tool"} /><span title={tool.blurb}>{tool.name}{tool.provider ? ` · ${providerLabel(tool.provider, tool.name)}` : ""}{tool.permission ? ` · ${tool.permission}` : ""}{resolution(tool.resolved, tool.name).unavailable && <span data-unavailable className="text-warning-text" title={tool.resolved}> · unavailable</span>}</span></li>)}</ul> : "none") : d.tools.join(", ") || "None configured"}</dd></div>}
           </dl>
           {(native || cli || agent.source_sync) && <SourceSyncPanel agent={agent} v2={v2} onAgent={onAgent} />}
           {offText && <Banner tone="warning" aria-label="Harness not available">{offText}</Banner>}

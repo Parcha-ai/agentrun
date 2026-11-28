@@ -5,6 +5,7 @@ import { LearningField } from "@/components/LearningSwitch";
 import { MonidGrants, monidCards } from "@/components/MonidGrants";
 import { ComputerSetting } from "@/components/ComputerSetting";
 import { PlaceSetting } from "@/components/PlaceSetting";
+import { ProviderIcon } from "@/components/ProviderIcon";
 import { Button } from "@/components/ui/button";
 import { Field, Input, Textarea } from "@/components/ui/field";
 import { Chip } from "@/components/ui/chip";
@@ -489,7 +490,7 @@ export function AgentEditor({ agent, revisions = [], skillFiles, skillFilesError
           {step === "tools" && (
             <div className="space-y-6">
               <Field group label="Tools" note="On by default: the tools this agent's harness runs on this server. Untick one to take it away." error={fieldError("tools")} warning={fieldWarning("tools")}>
-                <ToolPicker offers={caps.tools} tools={f.tools ?? []} harness={f.harness ?? "pi"} place={f.place ?? placeOf(d?.place)} places={caps.places} runnerShell={runnerShellOf(f.computer ?? (d?.computer as AgentFields["computer"]), caps.computers)} workflow={workflow}
+                <ToolPicker offers={caps.tools} tools={f.tools ?? []} harness={f.harness ?? "pi"} place={f.place ?? placeOf(d?.place)} places={caps.places} computer={f.computer ?? d?.computer} runnerShell={runnerShellOf(f.computer ?? (d?.computer as AgentFields["computer"]), caps.computers)} workflow={workflow}
                   mcp={!!caps.mcp} servers={mcpServers} mcpHarnesses={caps.mcpHarnesses} choices={providerChoices} gates={permissionGates} granted={agent?.tools} settings={f.tool_settings ?? d?.tool_settings ?? {}}
                   onRetry={onRetryMcp} onChange={(tools) => { setToolsTouched(true); set({ tools }); }}
                   extra={workflow ? undefined : {
@@ -539,7 +540,7 @@ export function AgentEditor({ agent, revisions = [], skillFiles, skillFilesError
                     {!workflow && (
                       <Field label="Runtime" id="agent-runtime" note="Used for every run of this agent." error={fieldError("harness")} warning={fieldWarning("harness")}>
                         <Picker id="agent-runtime" name="harness" label="Runtime" className="w-full" value={f.harness ?? "pi"} onChange={pickHarness}
-                          options={choices.map((h) => ({ value: h.id, label: h.available ? h.label : `${h.label} · ${h.wantsKey ? "Needs a model key" : "Not available"}`, disabled: !h.available && !h.wantsKey && f.harness !== h.id, ...(!h.available ? { description: h.reason || "This server did not provide a reason." } : {}) }))} />
+                          options={choices.map((h) => ({ value: h.id, label: h.available ? h.label : `${h.label} · ${h.wantsKey ? "Needs a model key" : "Not available"}`, icon: <ProviderIcon id={h.id} kind="harness" />, disabled: !h.available && !h.wantsKey && f.harness !== h.id, ...(!h.available ? { description: h.reason || "This server did not provide a reason." } : {}) }))} />
                         {unavailable.some((h) => h.id === f.harness) && <p className="mt-2 text-small text-warning-text" role="status">This runtime is not available on this server. Your selection is preserved.</p>}
                         {unavailable.length > 0 && (
                           <details className="mt-3 text-small">

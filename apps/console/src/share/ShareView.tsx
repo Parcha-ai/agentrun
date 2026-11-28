@@ -5,6 +5,7 @@ import { RunGraphView } from "@/components/RunGraphView";
 import { RunResult } from "@/components/RunResult";
 import { StatusBadge } from "@/components/StatusBadge";
 import { Timeline } from "@/components/Timeline";
+import { ProviderIconPolicy } from "@/components/ProviderIcon";
 import { CopyButton } from "@/components/ui/copy-button";
 import { Tabs, tabPanelProps } from "@/components/ui/tabs";
 import { bytes, cost, runEnded, when } from "@/lib/format";
@@ -58,7 +59,7 @@ export function ShareView({ bundle, preview }: { bundle: ShareBundle; preview?: 
   // The header, the views and the footer share one column: wider in the preview, which has the cuts beside the views.
   const width = preview ? "max-w-6xl" : "max-w-4xl";
   return (
-    <div className="flex h-dvh flex-col">
+    <ProviderIconPolicy remote={false}><div className="flex h-dvh flex-col">
       <header className="shrink-0 border-b">
         <div className={cn("mx-auto px-5 py-4 md:px-8", width)}>
           <p className="caps text-label text-muted-foreground">{preview ? "AgentRun · share preview" : "AgentRun · shared run"}</p>
@@ -99,7 +100,7 @@ export function ShareView({ bundle, preview }: { bundle: ShareBundle; preview?: 
         </div>
       </main>
       {preview && <ShareFooter bundle={bundle} preview={preview} width={width} />}
-    </div>
+    </div></ProviderIconPolicy>
   );
 }
 

@@ -7,6 +7,7 @@ import { type Agent, harnessLabel } from "@/lib/agentForm";
 import { backendSdkOf } from "@/lib/backendSdk";
 import { cliLearningOf } from "@/lib/cliLearning";
 import { nativeReadinessOf } from "@/lib/native";
+import { ProviderBadge } from "@/components/ProviderIcon";
 
 /** The runtime an agent's icon shows, the same wherever the agent is drawn (its card on the list, its page's top bar): a
  *  workflow's own; else the CLI, backend SDK or native runtime it runs in; else its harness, pi when it names none. */
@@ -26,8 +27,9 @@ export function HarnessIcon({ harness, className, label }: { harness?: string; c
   const Icon = harness === "workflow" ? Workflow : harness === "pi" ? Pi : Bot;
   const drawn = src ? <img src={src} alt="" aria-hidden width={20} height={20} className={cn(classes, "object-contain")} />
     : <Icon className={cn(classes, "text-muted-foreground")} aria-hidden />;
-  if (!label) return drawn;
-  return <span role="img" aria-label={label} title={label} data-harness={harness} className="inline-flex shrink-0">{drawn}</span>;
+  const badge = <ProviderBadge className={className}>{drawn}</ProviderBadge>;
+  if (!label) return badge;
+  return <span role="img" aria-label={label} title={label} data-harness={harness} className="inline-flex shrink-0">{badge}</span>;
 }
 
 /** A harness or runtime named in a fact or a line: its icon, then its name ("Claude", "Codex SDK"). The icon is the

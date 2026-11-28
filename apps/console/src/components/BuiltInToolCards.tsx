@@ -1,14 +1,16 @@
 import { ToolCard } from "@/components/ToolCard";
+import { ProviderIcon, toolProviderId } from "@/components/ProviderIcon";
+import { computerProviderForTool } from "@/lib/computers";
 import { defaultPlaceOf, notOn, runsOn, sandboxReason, type ToolOffer } from "@/lib/agentForm";
 import type { Place, Places } from "@/lib/place";
 import { SERVER_DENY, serverDenies, type ToolChoice, type ToolGate } from "@/lib/toolSettings";
-import type { AgentTool, ToolSettings } from "@/lib/v2";
+import type { AgentTool, Computer, ToolSettings } from "@/lib/v2";
 
 /** The `<li>`s of a Tools step's grid: a ToolCard for each of the `shown` built-in tools. `place` is the agent's own, else none:
  *  with none, ticking a shell tool is what moves the agent to the box (defaultPlaceOf). `runnerShell`: the box-only tools
  *  the agent's run shell runs on a runner place, as its computer is (computers.ts runnerShellOf). */
-export function BuiltInToolCards({ shown, offers, tools, harness, place, places, runnerShell, workflow = false, mcpHarnesses, choices = [], gates = [], granted, settings = {}, onChange }: {
-  shown: ToolOffer[]; offers: ToolOffer[]; tools: readonly string[]; harness: string; place: Place | undefined; places: Places | null | undefined; runnerShell: ReadonlySet<string>;
+export function BuiltInToolCards({ shown, offers, tools, harness, place, places, computer, runnerShell, workflow = false, mcpHarnesses, choices = [], gates = [], granted, settings = {}, onChange }: {
+  shown: ToolOffer[]; offers: ToolOffer[]; tools: readonly string[]; harness: string; place: Place | undefined; places: Places | null | undefined; computer?: Computer | null; runnerShell: ReadonlySet<string>;
   workflow?: boolean; mcpHarnesses?: readonly string[]; choices?: readonly ToolChoice[]; gates?: readonly ToolGate[]; granted?: readonly AgentTool[];
   settings?: ToolSettings; onChange: (tools: string[]) => void;
 }) {
@@ -21,6 +23,8 @@ export function BuiltInToolCards({ shown, offers, tools, harness, place, places,
     // A tool the server's provider leaves unavailable runs here once this agent picks a provider of its own.
     const choice = choices.find((c) => c.name === t.name);
     const ownPick = settings[t.name]?.provider;
+    const computerProvider = computerProviderForTool(t.name, computer);
+    const toolProvider = ownPick ?? choice?.provider;
     const pickedOver = !!choice && ownPick !== undefined && ownPick !== choice.provider;
     // With no place, ticking a shell tool is what moves the agent to the box: read the place with it ticked.
     const sandbox = sandboxReason(t, place ?? defaultPlaceOf(workflow, [...tools, t.name], places), runnerShell);
@@ -33,7 +37,7 @@ export function BuiltInToolCards({ shown, offers, tools, harness, place, places,
     // to one line); the reason in full is its title, and in Details.
     const tag = !why ? undefined : t.call_only && !workflow ? "Workflow only" : sandbox && why === sandbox ? (t.sandbox_only ? "Sandbox-only" : "Server-only") : why;
     return (
-      <li key={t.name} className="min-w-0"><ToolCard value={t.name} name={t.name} blurb={t.blurb} description={t.summary} why={why} tag={tag} on={on} disabled={!!why && !on}
+      <li key={t.name} className="min-w-0"><ToolCard value={t.name} name={t.name} icon={<ProviderIcon id={computerProvider ?? (toolProvider ? toolProviderId(toolProvider, t.name) : t.name)} kind={computerProvider ? "compute" : "tool"} />} blurb={t.blurb} description={t.summary} why={why} tag={tag} on={on} disabled={!!why && !on}
         onToggle={() => onChange(on ? tools.filter((x) => x !== t.name) : [...tools, t.name])} /></li>
     );
   })}</>;

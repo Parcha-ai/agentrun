@@ -1,4 +1,5 @@
 import { Globe, Monitor, Smartphone, Terminal } from "lucide-react";
+import { BROWSER_TOOL_NAMES } from "@pi-browser/contract";
 import { type Place, shellToolsOf } from "./place";
 import type { Computer, ComputerHold, ComputerKindView, ComputerProvider, RunMachine } from "./v2";
 
@@ -15,6 +16,18 @@ export const wordsOf = (kind: string): { label: string; gives: string } => (KIND
 export const providerOf = (kinds: readonly ComputerKindView[], kind: string, id: string): ComputerProvider | undefined =>
   kinds.find((k) => k.kind === kind)?.providers.find((p) => p.id === id);
 export const KIND_ICONS = { browser: Globe, desktop: Monitor, phone: Smartphone, sandbox: Terminal } as const satisfies Record<RunMachine["kind"], unknown>;
+const BROWSER_TOOLS = new Set<string>(BROWSER_TOOL_NAMES);
+const SCREEN_TOOLS = new Set(["computer_observe", "computer_act", "computer_screenshot", "computer_op", "computer_request_handoff"]);
+const SANDBOX_TOOLS = new Set(["bash", "bash_background", "bash_output", "bash_input", "bash_signal", "bash_list"]);
+
+/** Only tools that execute on this computer inherit its provider. */
+export function computerProviderForTool(tool: string, computer?: { kind: string; provider?: string } | null): string | undefined {
+  if (!computer) return undefined;
+  const runs = computer.kind === "sandbox" ? SANDBOX_TOOLS.has(tool)
+    : computer.kind === "browser" ? BROWSER_TOOLS.has(tool)
+    : (computer.kind === "desktop" || computer.kind === "phone") && SCREEN_TOOLS.has(tool);
+  return runs ? computer.provider : undefined;
+}
 export const DRIVES: Record<ComputerHold, string> = { agent: "The agent drives", pending: "Yours after the agent's step", person: "You drive" };
 
 /** Whether a kind can be picked here: offered, and (but none, which needs no provider) a provider of it is ready. */
