@@ -423,7 +423,11 @@ async function messageAndWait(client, req, runId, timeout) {
   }
   if (sent.code !== undefined) return sent.code;
   const message = jsonOf(sent.bytes)?.value?.message_id;
-  return waitRun(client, runId, timeout === undefined ? undefined : Math.max(1, deadline - Date.now()), { message: messageIdOk(message) ? message : undefined, mark: mark.value });
+  // A retry under the same Idempotency-Key that the server answered with the first send's 202: that message went before
+  // this command read the timeline, so its row may be in the mark already. It is waited for as runs wait --message waits.
+  const replayed = sent.response.headers.get("idempotent-replayed") === "true";
+  if (replayed) client.io.stderr.write(`The server answered this --idempotency-key with the message sent before (Idempotent-Replayed): waiting for its turn as \`agentrun runs wait ${runId} --message\` does.\n`);
+  return waitRun(client, runId, timeout === undefined ? undefined : Math.max(1, deadline - Date.now()), { message: messageIdOk(message) ? message : undefined, mark: replayed ? undefined : mark.value });
 }
 
 const parse = (argv, options) => {

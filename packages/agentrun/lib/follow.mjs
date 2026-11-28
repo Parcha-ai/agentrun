@@ -35,7 +35,7 @@ export const FLAGS = {
   sendMessage: {
     options: { wait: { type: "boolean" }, timeout: { type: "string" } },
     help: [
-      ["--wait", "then wait for this message's turn to end or wait on a person, and print the run as runs wait does. The timeline is read before the message is sent, so the turn before it never counts, on a server that still answers the ended run for a while too"],
+      ["--wait", "then wait for this message's turn to end or wait on a person, and print the run as runs wait does. The timeline is read before the message is sent, so the turn before it never counts, on a server that still answers the ended run for a while too. A retry the server replays (Idempotent-Replayed) is waited for as runs wait --message waits"],
       ["--timeout SECONDS", "with --wait: stop waiting after this long, exit 1 (the run goes on)"],
     ],
   },
@@ -142,51 +142,56 @@ function settle(client, run, id) {
 
 /** A person's message row: a `user_message`, never a grade's words (an id ending `:feedback`), which no turn took. */
 const isMessage = (row) => row.kind === "user_message" && !row.id.endsWith(":feedback");
-/** A row's place on the timeline, the order a page sorts by. */
-const seqOf = (row) => (Number.isFinite(row.seq) ? row.seq : -Infinity);
-/** The last place among `rows`; -Infinity for none. */
-const lastSeq = (rows) => rows.reduce((most, row) => Math.max(most, seqOf(row)), -Infinity);
 
-/** The timeline before a message is sent (`runs message --wait`): `{ value: { after, seq } }`, the cursor to wait from
- *  and the last row's place, every page read; or `{ code }` once refused, `{ late: true }` once `deadline` passed. */
+/** `rows` (by id) as one more timeline page leaves them: emptied on a `reset`, its rows put, its `drop` taken out. */
+function applyPage(rows, page) {
+  if (page.reset) rows.clear();
+  for (const row of Array.isArray(page.rows) ? page.rows : []) if (isObject(row) && typeof row.id === "string") rows.set(row.id, row);
+  for (const id of Array.isArray(page.drop) ? page.drop : []) rows.delete(id);
+}
+
+/** The ids of the person's message rows among `rows`. */
+const messageIds = (rows) => [...rows.values()].filter(isMessage).map((row) => row.id);
+
+/** The timeline before a message is sent (`runs message --wait`): `{ value: { after, ids } }`, the cursor to wait from
+ *  and the ids of the person's message rows already there, every page read; or `{ code }` once refused, `{ late: true }`
+ *  once `deadline` passed. Ids, not places: a row keeps its id when the server restarts and numbers its places anew. */
 export async function timelineMark(client, runId, deadline) {
   const id = encodeURIComponent(runId);
   const reached = { yes: false };
+  const rows = new Map();
   let after = 0;
-  let seq = -Infinity;
   for (;;) {
     const got = await getJson(client, `/runs/${id}/timeline?after=${after}&wait_ms=0`, reached, deadline);
     if (got.late || got.code !== undefined) return got;
     const page = got.value;
     after = page.next_after;
-    seq = Math.max(seq, lastSeq((Array.isArray(page.rows) ? page.rows : []).filter(isObject)));
-    if (!page.has_more) return { value: { after, seq } };
+    applyPage(rows, page);
+    if (!page.has_more) return { value: { after, ids: messageIds(rows) } };
   }
 }
 
 /** Whether the turn of one message is on the timeline yet, read page by page (`seen(page, ended)`, `ended` whether
  *  that page's run ended or waits on a person). Its row is a person's message: the one whose id is `message` or ends
- *  `:<message>`; else the first after `mark` (timelineMark, read before the message was sent); with no mark, the first
- *  after the run's end as the first whole read finds it, or, when that read finds the run going on, the last one there,
- *  the message its turn took. Once found, it stays found. */
+ *  `:<message>`; else one whose id `mark` (timelineMark, read before the message was sent) does not hold; with no mark,
+ *  one the first whole read did not hold when that read finds the run ended, or, when it finds the run going on, the
+ *  last one there, the message its turn took. Once found, it stays found. */
 function turnOf({ message, mark }) {
   const rows = new Map();
-  let since = mark?.seq;
+  let before = mark === undefined ? undefined : new Set(mark.ids);
   let found = false;
   return (page, ended) => {
-    if (page.reset) rows.clear();
-    for (const row of Array.isArray(page.rows) ? page.rows : []) if (isObject(row) && typeof row.id === "string") rows.set(row.id, row);
-    for (const id of Array.isArray(page.drop) ? page.drop : []) rows.delete(id);
+    applyPage(rows, page);
     if (found) return true;
     const messages = [...rows.values()].filter(isMessage);
     if (message !== undefined && messages.some((row) => row.id === message || row.id.endsWith(`:${message}`))) return (found = true);
-    if (since === undefined) {
+    if (before === undefined) {
       if (page.has_more) return false;
       if (!ended && messages.length > 0) return (found = true);
-      since = lastSeq([...rows.values()]);
+      before = new Set(messages.map((row) => row.id));
       return false;
     }
-    return (found = messages.some((row) => seqOf(row) > since));
+    return (found = messages.some((row) => !before.has(row.id)));
   };
 }
 

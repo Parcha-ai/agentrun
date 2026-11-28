@@ -46,12 +46,17 @@ function asking() {
 /** A loopback server holding `views`: before a message it answers the first; after the message's 202, its first `stale`
  *  timeline reads still answer the first (the first of them all over again, `reset: true`, when `reset`), then each
  *  read the next view, the last one kept: a `stale` of 0 answers the second view at the first read, one below 0 a view
- *  further each. `requests` lists what was asked. */
-async function hosted(t, views, { stale = 3, reset = false } = {}) {
+ *  further each. `restart`: the server restarted after the 202, so its first read starts over and every place is numbered
+ *  anew, below the places it answered before (where its usage row had moved far down). `replayed`: the message went
+ *  before this command (an Idempotency-Key retried), so every read answers as after it, and the POST answers the first
+ *  202 with `idempotent-replayed: true`. `requests` lists what was asked. */
+async function hosted(t, views, { stale = 3, reset = false, restart = false, replayed = false } = {}) {
   const requests = [];
-  let sent = false;
+  let sent = replayed;
   let reads = 0;
-  const now = () => (sent ? views[Math.max(0, Math.min(reads - stale, views.length - 1))] : views[0]);
+  const now = () => (sent ? views[Math.max(replayed ? 1 : 0, Math.min(reads - stale, views.length - 1))] : views[0]);
+  // Before a restart, the places run far past the rows: the run's usage row moved to the end many times.
+  const placed = (r) => (restart && reads === 0 ? { ...r, seq: r.seq + 100 } : r);
   const json = (res, status, body) => res.writeHead(status, { "content-type": "application/json" }).end(JSON.stringify(body));
   const prefix = `/${randomBytes(8).toString("hex")}`;
   const server = createServer((req, res) => {
@@ -60,14 +65,14 @@ async function hosted(t, views, { stale = 3, reset = false } = {}) {
     requests.push(`${req.method} ${url.pathname}${url.search}`);
     if (req.method === "POST" && url.pathname === "/runs/r1/messages") {
       sent = true;
-      return void req.resume().on("end", () => json(res, 202, { run_id: "r1", message_id: MESSAGE_ID, mode: "follow_up", status: "completed", state: "idle", poll_after_ms: 1000 }));
+      return void req.resume().on("end", () => res.writeHead(202, { "content-type": "application/json", ...(replayed ? { "idempotent-replayed": "true" } : {}) }).end(JSON.stringify({ run_id: "r1", message_id: MESSAGE_ID, mode: "follow_up", status: "completed", state: "idle", poll_after_ms: 1000 })));
     }
     if (url.pathname === "/runs/r1/timeline") {
-      if (sent) reads += 1;
+      if (sent && (!replayed || requests.some((r) => r.startsWith("POST")))) reads += 1;
       const at = now();
       const after = Number(url.searchParams.get("after") ?? "0");
-      const all = after === 0 || after > at.cursor || (reset && sent && reads === 1);
-      const rows = at.rows.filter((r) => all || r.at > after).map(({ at: _, ...r }) => r);
+      const all = after === 0 || after > at.cursor || ((reset || restart) && sent && reads === 1);
+      const rows = at.rows.filter((r) => all || r.at > after).map(({ at: _, ...r }) => placed(r));
       return void json(res, 200, { run_id: "r1", status: at.status, state: at.state, reset: all, rows, drop: [], next_after: at.cursor, unchanged: !all && rows.length === 0, has_more: false, final: at.final, cost: { usd: null, basis: "unpriced" }, poll_after_ms: 10 });
     }
     if (url.pathname === "/runs/r1") {
@@ -185,4 +190,31 @@ test("the flags: runs message --help and runs wait --help name them; --timeout g
   assert.equal(missing.code, 1);
   assert.equal(JSON.parse(missing.err).error.code, "not_found");
   assert.deepEqual(server.requests, ["GET /runs/r2/timeline?after=0&wait_ms=0"], "the message is sent only once the timeline is read");
+});
+
+test("runs message --wait after a server restart: its places numbered anew below the mark, the message's row is told apart by its id", { timeout: 60_000 }, async (t) => {
+  const server = await hosted(t, answered("0:e9"), { restart: true });
+  const waited = await run(server.base, "runs", "message", "r1", "--content", "And again?", "--wait", "--timeout", "10");
+  assert.equal(waited.code, 0, waited.err);
+  assert.deepEqual([printed(waited).status, printed(waited).result.final_answer], ["completed", "New answer."]);
+  assert.equal(waited.err, "");
+});
+
+test("runs message --wait retried under its Idempotency-Key: the replayed message, already on the timeline, is waited for as runs wait --message waits", { timeout: 60_000 }, async (t) => {
+  // Its turn is going at the first read: the turn it is on is the message's, and its answer is printed.
+  const going = await hosted(t, answered("0:e9"), { replayed: true, stale: 0 });
+  const waited = await run(going.base, "runs", "message", "r1", "--content", "And again?", "--idempotency-key", "k-1", "--wait", "--timeout", "10");
+  assert.equal(waited.code, 0, waited.err);
+  assert.deepEqual([printed(waited).status, printed(waited).result.final_answer], ["completed", "New answer."]);
+  assert.match(waited.err, /^The server answered this --idempotency-key with the message sent before \(Idempotent-Replayed\): waiting for its turn as `agentrun runs wait r1 --message` does\.\n$/);
+  // Its turn already ended, on a server whose rows carry no message id: the gap runs wait --message has, ended by --timeout.
+  const ended = await hosted(t, answered("0:e9"), { replayed: true, stale: -5 });
+  const late = await run(ended.base, "runs", "message", "r1", "--content", "And again?", "--idempotency-key", "k-1", "--wait", "--timeout", "2");
+  assert.equal(late.code, 1, late.err);
+  assert.match(late.err, /wait again with `agentrun runs wait r1 --message cont_7f3a`/);
+  // A row that carries the id is found though its turn ended.
+  const carried = await hosted(t, answered(`0:${MESSAGE_ID}`), { replayed: true, stale: -5 });
+  const found = await run(carried.base, "runs", "message", "r1", "--content", "And again?", "--idempotency-key", "k-1", "--wait", "--timeout", "10");
+  assert.equal(found.code, 0, found.err);
+  assert.equal(printed(found).result.final_answer, "New answer.");
 });
