@@ -22,7 +22,7 @@ const sse = (n, item) => [
 ].map(event => `event: ${event.type}\ndata: ${JSON.stringify(event)}\n\n`).join('');
 
 test('a moved Codex run lists both same-name skills and reads both asset folders with the source offline', { skip, timeout: 120_000 }, async t => {
-  withEnv(t, { OPENAI_API_KEY: 'not-a-secret-test-model' }, ['AGENT_MODEL_BASE_URL', 'AGENT_MODEL_API_KEY', 'AGENT_MODEL_GATEWAY_IDS', 'AGENT_MODEL', 'OPENAI_BASE_URL']);
+  withEnv(t, { OPENAI_API_KEY: 'not-a-secret' }, ['AGENT_MODEL_BASE_URL', 'AGENT_MODEL_API_KEY', 'AGENT_MODEL_GATEWAY_IDS', 'AGENT_MODEL', 'OPENAI_BASE_URL']);
   const seen = [], state = { sessionsDir: join(await scratch(t), 'codex-sessions'), fetch: async (_url, init) => {
     const body = JSON.parse(init.body); seen.push(body);
     const item = seen.length === 1

@@ -12,6 +12,7 @@ import { LOOPBACK_HOST } from "./env-switch.js";
 import { ApiError } from "./errors.js";
 import { hostKey } from "./mcp-meta.js";
 import { localAddresses, PRIVATE_HOSTS_PAGE, privateAllowed } from "./mcp-private-hosts.js";
+import { pinnedMcpDispatcher } from "./mcp-pinned-transport.js";
 import type { SourceRecord } from "./mcp-sources.js";
 
 /** The authorization server sends the owner's browser back here; it holds no credential, so it takes none. */
@@ -71,10 +72,10 @@ export const systemNetwork: OAuthNetwork = {
   // Dialled at `address` whatever the name resolves to by then (pinnedLookup answers it for every name), and read
   // whole (at most MAX_ANSWER_BYTES) before the connection closes.
   async fetch(url, init, address) {
-    const [{ Agent, fetch: send }, { pinnedLookup }] = await Promise.all([import("undici"), import("@parcha/pi-browser")]);
-    const dispatcher = new Agent({ connect: { lookup: pinnedLookup(address) as never } });
+    const { fetch: send } = await import("undici");
+    const dispatcher = await pinnedMcpDispatcher(url, address, init.signal);
     try {
-      const res = await send(url, { ...(init as object), dispatcher } as never);
+      const res = await send(url, { ...(init as object), redirect: "manual", dispatcher } as never);
       const chunks: Uint8Array[] = [];
       let size = 0;
       for (const reader = res.body?.getReader(); reader; ) {
@@ -92,10 +93,10 @@ export const systemNetwork: OAuthNetwork = {
   // Dialled at `address` as fetch is, its answer handed on unread: the connection is let go once that answer has been
   // read or dropped (undici's close waits for the request in flight).
   async dial(url, init, address) {
-    const [{ Agent, fetch: send }, { pinnedLookup }] = await Promise.all([import("undici"), import("@parcha/pi-browser")]);
-    const dispatcher = new Agent({ connect: { lookup: pinnedLookup(address) as never } });
+    const { fetch: send } = await import("undici");
+    const dispatcher = await pinnedMcpDispatcher(url, address, init.signal);
     try {
-      const res = await send(url, { ...(init as object), dispatcher } as never);
+      const res = await send(url, { ...(init as object), redirect: "manual", dispatcher } as never);
       void dispatcher.close().catch(() => undefined);
       const empty = [101, 204, 205, 304].includes(res.status);
       return new Response(empty ? null : (res.body as ReadableStream<Uint8Array> | null), { status: res.status, statusText: res.statusText, headers: new Headers([...res.headers]) });

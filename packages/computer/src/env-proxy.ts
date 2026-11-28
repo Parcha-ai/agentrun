@@ -8,7 +8,7 @@
 // no_proxy or NO_PROXY lists the hosts that go direct (a host, host:port, .suffix, *.suffix, or * for all), and so
 // does this machine's loopback, always.
 import https from "node:https";
-import { connect as tcp, type Socket } from "node:net";
+import { connect as tcp, isIP, type Socket } from "node:net";
 import { connect as tls } from "node:tls";
 
 /** The proxy variables as the process installed them into Node. */
@@ -64,12 +64,18 @@ export function proxyForDomain(domain: string, env: ProxyEnv = installedProxy())
  * A socket to host:port through proxy's CONNECT tunnel: the socket at once (it is the proxy's), and opened, which
  * resolves once the proxy answered 200 and rejects with the proxy's words otherwise. Bytes after the proxy's answer stay
  * in the socket for its next reader. The proxy's own login, when its URL has one, goes as Proxy-Authorization.
+ * `logicalHost` adds X-AgentRun-Target-Host only to CONNECT for an IP target: a policy proxy verifies the allowlisted
+ * DNS name still resolves to that pin. TLS and the destination request are the caller's, never these proxy headers.
  */
-export function tunnelThrough(proxy: URL, host: string, port: number): { socket: Socket; opened: Promise<void> } {
+export function tunnelThrough(proxy: URL, host: string, port: number, options: { logicalHost?: string } = {}): { socket: Socket; opened: Promise<void> } {
+	const logical = options.logicalHost;
+	if (logical !== undefined && (!isIP(host) || isIP(logical) || logical.length > 253 || !logical.replace(/\.$/, "").split(".").every(label => /^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?$/i.test(label)))) throw new TypeError("a pinned proxy tunnel requires an IP target and a valid logical DNS hostname");
+	const authority = `${isIP(host) === 6 ? `[${host}]` : host}:${port}`;
+	const pinnedHost = logical === undefined ? "" : `X-AgentRun-Target-Host: ${logical}\r\n`;
 	const proxyHost = proxy.hostname.replace(/^\[|\]$/g, "");
 	const proxyPort = Number(proxy.port) || (proxy.protocol === "https:" ? 443 : 80);
-	const socket = proxy.protocol === "https:" ? tls({ host: proxyHost, port: proxyPort, servername: proxyHost }) : tcp(proxyPort, proxyHost);
 	const login = proxy.username ? `Proxy-Authorization: Basic ${Buffer.from(`${decodeURIComponent(proxy.username)}:${decodeURIComponent(proxy.password)}`).toString("base64")}\r\n` : "";
+	const socket = proxy.protocol === "https:" ? tls({ host: proxyHost, port: proxyPort, servername: proxyHost }) : tcp(proxyPort, proxyHost);
 	const opened = new Promise<void>((resolve, reject) => {
 		let head = Buffer.alloc(0);
 		const settle = (error?: Error) => {
@@ -92,7 +98,7 @@ export function tunnelThrough(proxy: URL, host: string, port: number): { socket:
 				return;
 			}
 		};
-		socket.once(proxy.protocol === "https:" ? "secureConnect" : "connect", () => socket.write(`CONNECT ${host}:${port} HTTP/1.1\r\nHost: ${host}:${port}\r\n${login}\r\n`));
+		socket.once(proxy.protocol === "https:" ? "secureConnect" : "connect", () => socket.write(`CONNECT ${authority} HTTP/1.1\r\nHost: ${authority}\r\n${pinnedHost}${login}\r\n`));
 		socket.on("readable", read).on("error", settle).on("end", ended);
 	});
 	return { socket, opened };

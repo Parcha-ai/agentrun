@@ -22,9 +22,11 @@ const PROXY_VARS = ["HTTPS_PROXY", "https_proxy", "HTTP_PROXY", "http_proxy", "N
  */
 async function connectProxy(t, forward = {}) {
 	const tunnels = [];
+	let connections = 0;
 	const server = createServer((req, res) => res.writeHead(502).end());
+	server.on("connection", () => connections++);
 	server.on("connect", (req, socket, head) => {
-		tunnels.push({ target: req.url, auth: req.headers["proxy-authorization"] });
+		tunnels.push({ target: req.url, auth: req.headers["proxy-authorization"], logicalHost: req.headers["x-agentrun-target-host"] });
 		const port = forward[req.url];
 		if (port === undefined) return socket.end("HTTP/1.1 502 Bad Gateway\r\n\r\n");
 		const upstream = connect(port, "127.0.0.1", () => {
@@ -41,7 +43,7 @@ async function connectProxy(t, forward = {}) {
 		server.closeAllConnections();
 		return new Promise((resolve) => server.close(resolve));
 	});
-	return { url: `http://127.0.0.1:${server.address().port}`, tunnels };
+	return { url: `http://127.0.0.1:${server.address().port}`, tunnels, get connections() { return connections; } };
 }
 
 /** The proxy values installed into Node for this process while fn runs, as serve installs them; none when values is undefined. */
@@ -114,6 +116,20 @@ test("a proxy whose answer to CONNECT runs past 16 KiB with no end of its header
 	const { socket, opened } = tunnelThrough(new URL(`http://127.0.0.1:${server.address().port}`), "ssh.morph.test", 22);
 	await assert.rejects(opened, /more than 16384 bytes and no end of its headers/);
 	assert.ok(socket.destroyed);
+});
+
+test("pinned CONNECT brackets IPv6 and carries only a validated logical DNS hostname", async (t) => {
+	const proxy = await connectProxy(t);
+	const malformed = new URL(proxy.url); malformed.username = "proxy-user"; malformed.password = "%ZZ";
+	assert.throws(() => tunnelThrough(malformed, "1.1.1.1", 443), URIError);
+	const opened = tunnelThrough(new URL(proxy.url), "2001:4860:4860::8888", 443, { logicalHost: "mcp.example.invalid" });
+	await assert.rejects(opened.opened, /answered 502/);
+	assert.deepEqual(proxy.tunnels, [{ target: "[2001:4860:4860::8888]:443", auth: undefined, logicalHost: "mcp.example.invalid" }]);
+	for (const logicalHost of ["", "example.invalid\r\nInjected: value", "user@example.invalid", "example.invalid:443", "a..invalid", "127.0.0.1", "[::1]"])
+		assert.throws(() => tunnelThrough(new URL(proxy.url), "1.1.1.1", 443, { logicalHost }), /valid logical DNS hostname/);
+	assert.throws(() => tunnelThrough(new URL(proxy.url), "unpinned.invalid", 443, { logicalHost: "mcp.example.invalid" }), /requires an IP target/);
+	assert.equal(proxy.tunnels.length, 1, "invalid logical names never open a proxy connection");
+	assert.equal(proxy.connections, 1, "malformed proxy credentials fail before opening an unmanaged socket");
 });
 
 test("E2B's real SDK sends its API call through HTTPS_PROXY's CONNECT tunnel; with NO_PROXY naming the domain, or no proxy, none", async (t) => {

@@ -323,6 +323,83 @@ test('a public CONNECT tunnels to the checked address, and the bytes pass both w
 	}
 });
 
+test('a pinned CONNECT checks its logical host and all DNS answers, then tunnels to the selected address without forwarding its proxy header', async () => {
+	const v6 = '2606:4700::1111';
+	for (const [address, authority, canonical] of [[PUBLIC, PUBLIC, PUBLIC], [v6, `[${v6}]`, '2606:4700:0:0:0:0:0:1111']]) {
+		let calls = 0;
+		const t = await proxy({ names: { 'origin.test': () => calls++ === 0 ? [PUBLIC_B, address] : [LOOPBACK] }, options: { allow: ['origin.test'] } });
+		try {
+			const { got, socket } = await talk(t.path, `CONNECT ${authority}:443 HTTP/1.1\r\nHost: ${authority}:443\r\nX-AgentRun-Target-Host: origin.test\r\n\r\n`, ended);
+			assert.equal(head(got).status, 200, head(got).line);
+			const answer = await new Promise((ok) => {
+				let text = '';
+				socket.on('data', (chunk) => { text += chunk; if (text.includes('origin /pinned')) ok(text); });
+				socket.write('GET /pinned HTTP/1.1\r\nHost: origin.test\r\nConnection: close\r\n\r\n');
+			});
+			assert.match(answer, /^HTTP\/1\.1 200/);
+			assert.deepEqual(t.lookups, ['origin.test'], 'no second resolution can change the pinned target');
+			assert.deepEqual(t.dials, [`${canonical}:443`], 'the selected answer, not the first answer, is dialled');
+			assert.equal(t.fake.heads[0]['x-agentrun-target-host'], undefined);
+			socket.destroy();
+		} finally {
+			await t.close();
+		}
+	}
+});
+
+test('a pinned CONNECT refuses a changed DNS answer, any private answer, local address, unlisted host or port before dialing', async () => {
+	const cases = [
+		['wrong address', 'origin.test', PUBLIC_B, 443, [PUBLIC], {}, 1],
+		['private pin', 'origin.test', PRIVATE, 443, [PRIVATE], {}, 1],
+		['mixed private answers', 'origin.test', PUBLIC, 443, [PUBLIC, PRIVATE], {}, 1],
+		['mixed local answers', 'origin.test', PUBLIC, 443, [PUBLIC, PUBLIC_B], { alsoLocal: () => [PUBLIC_B] }, 1],
+		['unlisted host', 'other.test', PUBLIC, 443, [PUBLIC], {}, 0],
+		['unlisted port', 'origin.test', PUBLIC, 444, [PUBLIC], {}, 0],
+		['invalid DNS answer', 'origin.test', PUBLIC, 443, [PUBLIC, 'not-an-address'], {}, 1, 502],
+	];
+	for (const [label, host, address, port, answers, options, lookups, status = 403] of cases) {
+		const t = await proxy({ names: { [host]: answers }, options: { allow: ['origin.test'], ...options } });
+		try {
+			const { got, socket } = await talk(t.path, `CONNECT ${address}:${port} HTTP/1.1\r\nHost: ${address}:${port}\r\nX-AgentRun-Target-Host: ${host}\r\n\r\n`, ended);
+			socket.destroy();
+			assert.equal(head(got).status, status, label);
+			assert.equal(t.lookups.length, lookups, label);
+			assert.deepEqual(t.dials, [], label);
+		} finally {
+			await t.close();
+		}
+	}
+});
+
+test('the pinned target header is a single DNS hostname on an IP CONNECT only, never a plain HTTP forwarding header', async () => {
+	const headers = [
+		'X-AgentRun-Target-Host: origin.test\r\nX-AgentRun-Target-Host: origin.test',
+		'X-AgentRun-Target-Host: origin.test,other.test',
+		'X-AgentRun-Target-Host: origin.test:443',
+		'X-AgentRun-Target-Host: https://origin.test',
+		'X-AgentRun-Target-Host: *.origin.test',
+		'X-AgentRun-Target-Host: origin..test',
+		'X-AgentRun-Target-Host: ',
+		`X-AgentRun-Target-Host: ${PUBLIC}`,
+	];
+	const requests = headers.map((header) => `CONNECT ${PUBLIC}:443 HTTP/1.1\r\nHost: ${PUBLIC}:443\r\n${header}\r\n\r\n`);
+	requests.push('CONNECT origin.test:443 HTTP/1.1\r\nHost: origin.test:443\r\nX-AgentRun-Target-Host: origin.test\r\n\r\n');
+	requests.push('GET http://origin.test/page HTTP/1.1\r\nHost: origin.test\r\nX-AgentRun-Target-Host: origin.test\r\nConnection: close\r\n\r\n');
+	const t = await proxy();
+	try {
+		for (const request of requests) {
+			const { got, socket } = await talk(t.path, request, ended);
+			socket.destroy();
+			assert.equal(head(got).status, 400, request);
+		}
+		assert.deepEqual(t.lookups, []);
+		assert.deepEqual(t.dials, []);
+		assert.deepEqual(t.fake.seen, []);
+	} finally {
+		await t.close();
+	}
+});
+
 test("plain HTTP goes to the URI's host; a Host header naming another host is refused (400) before any dial", async () => {
 	const t = await proxy();
 	try {

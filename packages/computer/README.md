@@ -723,6 +723,15 @@ doesn't reach, follow the one the process installed into Node (`--use-env-proxy`
 `http.setGlobalProxyFromEnv`, which serve calls at start), as `fetch` does: `src/env-proxy.ts` reads it from Node's
 `https.globalAgent`. A process that installed none has them go direct.
 
+`@parcha/agentrun-computer/env-proxy` exports `installedProxy`, `proxyFor`, `proxyForDomain` and `tunnelThrough` for
+clients with their own transport. `tunnelThrough(proxy, checkedIP, port, {logicalHost})` sends CONNECT to exactly that
+IP (IPv6 bracketed), with `X-AgentRun-Target-Host` naming the original DNS hostname on the proxy hop only.
+The egress proxy checks the hostname's allowlist and every current DNS answer, then requires the requested IP among
+those answers and dials only that IP. A changed or split DNS view that no longer contains the pin is refused; the
+proxy never substitutes another address. Duplicate or malformed logical-host headers, headers on plain HTTP forwarding,
+and private or local answers are refused. The caller retains the original TLS hostname and certificate verification,
+owns cancellation, and never forwards the proxy header or proxy credentials to the destination.
+
 `scripts/check-env.mjs` holds the library to this: it reads every file under `src/` outside `src/conformance/`, those
 in its directories (`src/docker/`) included, with TypeScript's parser and fails on any use of `process.env` (dotted,
 bracketed, destructured, aliased, through `globalThis` or an import of `node:process`) but these two, each by its
