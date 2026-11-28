@@ -19,8 +19,10 @@ computer: [shell, none]
 checkout: repository
 tools: [read, bash]
 tool_policy: { bash: read-only }
-# Each scan's cap: about 60 reads of a mid-sized app on the balanced model, with room for the answer's one retry.
-budget: { per_run_usd: 3.00 }
+# Each scan's cap: about 60 reads of a mid-sized app on the balanced model, with room for the answer's one retry. A cap,
+# not a price: a scan costs what it reads, and $5.00 is the least a medium run is admitted under where a host sets
+# per-effort floors.
+budget: { per_run_usd: 5.00 }
 learning: false
 # The scan writes nothing anywhere: its answer is read by the server, and a person decides what is made of it.
 approvals: never
