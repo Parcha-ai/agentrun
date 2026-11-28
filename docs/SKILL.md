@@ -331,17 +331,19 @@ explain the prerequisite and install it only within the person's setup authoriza
    They do not edit the local setup. Never silently remove requirements or widen permissions to make deployment pass.
 2. **Connect and deploy it.** After the person selects this setup and authorizes deployment, run
    `~/.agentrun/bin/agentrun deploy <folder> --from codex --to <destination> --yes` with the same selector and workspace.
-   This connects, uploads and moves the same agent into managed execution. A separate connect without `--dry-run`
+   This connects, uploads and, when its requirements are ready, moves the same agent into managed execution.
+   Missing connections leave that uploaded setup as a draft of the same agent. A separate connect without `--dry-run`
    stops after upload; use it only when they requested connection first. If they already selected a connected console agent,
    use `~/.agentrun/bin/agentrun deploy --connected <agent-id> --to <destination> --yes` to preserve its identity.
 3. **Connect required tools, and GitHub only when the task needs it.** Ask with the question tool about repository access only when the
-   intended task needs application code or the person requests GitHub. Otherwise leave it unselected. In the agent's
-   setup page choose their existing GitHub connection, repository and ref; review the immutable commit the destination
+   intended task needs application code or the person requests GitHub. Otherwise leave it unselected. In the draft's
+   normal agent setup, use Connections to choose their existing GitHub connection, repository and ref; review the immutable commit the destination
    resolves. This grants only read access to contents and directory listings in that repository at that commit.
    Writes, another repository and automatic checkout are not included. Keep this repository
    connection separate from the uploaded agent settings and skills. Review the returned `tool_connections` with the person: Ready, Needs sign-in,
-   Choose an account or Needs setup. Open the returned `setup_url` for this agent. That page keeps their imported
-   setup selected while they connect required accounts; do not send them to a generic integration catalog.
+   Choose an account or Needs setup. Open the returned `setup_url`, which leads to this draft's normal agent setup.
+   Its imported setup stays selected while they finish Connections and choose Deploy there. Do not introduce a
+   separate import wizard, generic integration catalog, copied prompt or required return to the coding agent.
    A connection must match the source MCP endpoint and preserve its selected tools and resources. A provider's
    catalog integration is not automatically equivalent to that provider's separate MCP server. Source OAuth tokens
    and secrets stay local; the person signs in or saves a key in the destination's form.
@@ -349,7 +351,8 @@ explain the prerequisite and install it only within the person's setup authoriza
    after reviewing the matching candidate; self-hosted destinations use the saved MCP server name for that ID.
    Never select a different account just because its display name matches. Local MCP processes and scripts need a
    separately hosted reachable endpoint or an explicit exclusion; this flow does not host their implementation.
-   Once connections are ready, retry the same command or use the returned `resume` arguments with this session's CLI.
+   If they prefer to continue in this session, retry the same command or use the returned `resume` arguments once
+   connections are ready. This is an alternative to the setup page's Deploy, not a required second step.
    The connected `resume` keeps the uploaded selection; `source_resume` captures the local source again with its
    workspace, selector and reviewed exclusion flags. Keep the private deployment journal after interrupted responses;
    it retains the identity and exact pending upload. Do not enroll another copy. A pending upload with different
@@ -357,8 +360,10 @@ explain the prerequisite and install it only within the person's setup authoriza
    upload with its reviewed exclusions before recapturing a changed selection. An older whole-project snapshot
    requires a reviewed agent-only replacement; never replay it as the selected setup. Unavailable repository, model,
    policy or tool equivalents remain visible prerequisites; report them instead of claiming success.
-4. **Verify deployment.** Only `status: deployed` and its confirmed snapshot establish managed execution. Show the
-   returned `console_url`; an upload or a connected status alone is incomplete. The source machine can be offline
+4. **Verify deployment.** After Deploy in the console, read that same agent's source status and confirm `moved: true`,
+   `state: moved`, no blockers and the selected snapshot as `current_snapshot`; do not require another upload or CLI Move.
+   The CLI's `status: deployed` with its confirmed snapshot establishes the same result. Show the agent's console link;
+   a draft, upload or connected status alone is incomplete. The source machine can be offline
    for subsequent managed runs. No conversation history is imported and no original source session is stopped.
 
 Question tool, header `First run`: "Run <agent> once in AgentRun now? It is a real run of that job: it may

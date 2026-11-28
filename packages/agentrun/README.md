@@ -190,10 +190,13 @@ Use `--from claude-code` or `--from pi` for those setups. `--source-agent NAME` 
 A console handoff's `--workspace ID` verifies the signed-in Cloud workspace. Capture works on Linux and on macOS
 with Python 3 installed. The CLI confirms the destination supports source deployment before reading the selected setup.
 
-The preview reports project/skill/tool counts and unsupported requirements. Deployment uploads the complete supported
+The preview reports setup file, skill and tool counts and unsupported requirements. Application files and Git history
+stay outside the upload; connect a repository separately only when its code is needed. Deployment uploads the complete supported
 setup and moves the same agent into managed execution; it returns `status: deployed` and a console link only after
-confirmation. `connect --from` without `--dry-run` stops after the upload, and `deploy --connected AGENT_ID` moves that
-already uploaded setup. Retry an interrupted upload with the original `--from` command: its private journal retains
+confirmation. If connections are missing, the uploaded setup remains an agent draft. Open the returned `setup_url`
+in that agent's normal setup, finish Connections, and choose Deploy there. `deploy --connected AGENT_ID` is an
+alternative for continuing in the CLI; no copied prompt or return to the terminal is required. `connect --from`
+without `--dry-run` stops after the upload. Retry an interrupted upload with the original `--from` command: its private journal retains
 the identity and exact pending bytes. Source credentials and session history stay private; configure destination
 model and tool accounts when the readiness check requests them. `deploy DIR` without `--from` retains its separate
 AgentRun package format.

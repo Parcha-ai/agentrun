@@ -286,8 +286,11 @@ function blocked(ctx, target, status, agentId, scrub, summary = {}) {
   const repository = status.repository ? JSON.parse(scrub.cut(JSON.stringify(status.repository))) : undefined;
   if (repository) say(ctx.io, `Optional GitHub repository: ${repository.state === "ready" ? "Ready" : "Needs setup"}.`);
   const setup = setupLink(status.setup_url);
-  if (setup) say(ctx.io, `Continue this agent's setup: ${scrub.cut(setup)}`);
-  if (agentId) say(ctx.io, "Complete the connections in setup, then retry this command or resume the connected agent below. Your upload and agent selection are retained.");
+  if (agentId && status.moved !== true && DIGEST.test(status.snapshot)) say(ctx.io, "Your uploaded setup is retained as an agent draft.");
+  if (setup) say(ctx.io, `Open this agent's setup: ${scrub.cut(setup)}`);
+  if (agentId) say(ctx.io, status.moved === true
+    ? "Review the missing connections in this agent's setup. The CLI command below checks and resumes the same agent; your upload and selection are retained."
+    : "Finish the missing connections in this agent's setup, then choose Deploy there. You can also resume the same agent with the CLI command below; your upload and selection are retained.");
   const resume = agentId ? { command: "deploy", args: ["--connected", agentId, "--to", target.base,
     ...(target.workspace ? ["--workspace", target.workspace] : [])], ...(exclusions.length ? { exclusions } : {}) } : undefined;
   print(ctx.io, { ...summary, ...(status.scope ? { scope: status.scope } : {}), status: "needs_attention", target: target.base, ...(agentId ? { agent_id: agentId } : {}), state: status.state, blockers,
