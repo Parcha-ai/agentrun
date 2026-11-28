@@ -183,15 +183,18 @@ test(`on a desktop with exec off, a script whose own output alone runs past the 
     // Python's print stops at the host's bound itself: under it here, past the small window's.
     "failed Python": await script(`${pyWrite}\nprint("x" * ${HOST_RESULT_MAX_CHARS - 10_000})\nraise ValueError("then it broke")`, "python"),
   };
+  // Each answer at each bound, so a miss names every case it drops in.
+  const dropped = [];
   for (const [what, answer] of Object.entries(answers)) {
     assert.equal(answer.isError, what.startsWith("failed") ? true : undefined, `${what}: ${answer.text.slice(-300)}`);
     assert.ok(answer.text.length > 2_000, `${what}: its output alone runs past the small window's bound`);
     for (const max of [HOST_RESULT_MAX_CHARS, 2_000]) {
       const { text } = boundTo(answer.text, max, { error: Boolean(answer.isError) });
       assert.ok(text.length <= max, `${what}, held to ${max}`);
-      assert.ok(text.includes(`${OWN_DISK} ${KEEP}`), `${what}, held to ${max}: the write's words survive the cut: ${text.slice(0, 300)} … ${text.slice(-300)}`);
+      if (!text.includes(`${OWN_DISK} ${KEEP}`)) dropped.push(`${what}, held to ${max}`);
     }
   }
+  assert.deepEqual(dropped, [], "the write's words survive every cut");
   await run.end();
 });
 
