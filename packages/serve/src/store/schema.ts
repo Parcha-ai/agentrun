@@ -371,6 +371,24 @@ export const LEARNING_ROWS: readonly string[] = [
  *  boundary to report a terminal attempt with no checkpoint, never to replay work or invent a capture. In STORE_DDL, and
  *  added at a server open to a store an earlier build of this version made, as COMPUTER_INTERVALS is: a claim made before
  *  it has no row. */
+/** A held run's live agent session a person's own agent CLI attaches to (EXPERIMENTAL, agent-attach.ts): one row per
+ *  run and CLI (`cli`: "codex"), where the session answers (`host`, a runner's live host, none for the server's own
+ *  machine, live-reach.ts; `port`) and its token sealed (sealedAt.agentAttach), written under the claim of `runner` at
+ *  `epoch`. Gone with the run's end, a take or reclaim at a newer epoch, the session's stop, and the run. A table no
+ *  earlier build reads: in STORE_DDL, and made at a server open on a store an earlier build of this version made, as
+ *  HAND_BACKS is; a runner that finds none hands over no session (the attach is refused, the run goes on). */
+export const AGENT_ATTACHES = `CREATE TABLE IF NOT EXISTS agent_attaches (
+    run_id TEXT NOT NULL REFERENCES runs ON DELETE CASCADE,
+    cli TEXT NOT NULL CHECK (cli IN ('codex')),
+    host TEXT,
+    port INTEGER NOT NULL,
+    sealed BLOB NOT NULL,
+    at INTEGER NOT NULL,
+    runner TEXT NOT NULL,
+    epoch INTEGER NOT NULL,
+    PRIMARY KEY (run_id, cli)
+  ) STRICT`;
+
 export const RUN_ATTEMPTS = `CREATE TABLE IF NOT EXISTS run_attempts (
     run_id TEXT NOT NULL,
     epoch INTEGER NOT NULL,
@@ -959,6 +977,7 @@ export const STORE_DDL: readonly string[] = [
   HAND_BACKS,
   HAND_BACKS_AT,
   HAND_BACKS_RUN,
+  AGENT_ATTACHES,
   COMPUTER_INTERVALS,
   COMPUTER_INTERVALS_RUN,
   RUN_ATTEMPTS,

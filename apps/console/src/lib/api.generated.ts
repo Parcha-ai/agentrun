@@ -1149,6 +1149,7 @@ export interface components {
     };
     hold?: boolean;
     hold_minutes?: number;
+    hold_tui?: "codex";
     trigger_firing?: {
       trigger_id: string;
       firing_id: string;
@@ -1178,6 +1179,7 @@ export interface components {
     };
     hold?: boolean;
     hold_minutes?: number;
+    hold_tui?: "codex";
   };
   RunError: {
     code: components["RunErrorCode"];

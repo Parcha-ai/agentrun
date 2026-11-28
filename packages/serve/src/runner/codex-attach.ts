@@ -1,0 +1,354 @@
+// EXPERIMENTAL (AGENTRUN_EXPERIMENTAL_CODEX_TUI=1, a run started with `hold: true, hold_tui: "codex"`): a held run's live
+// Codex session, for the person's own Codex TUI to attach to through the server (agent-attach.ts).
+//
+// Three places, as the run's own harness has them: the TUI on the person's machine is a client alone; the agent loop is
+// `codex app-server`, headless, in this run's process on the runner, the pinned Codex the codex harness runs (verified
+// against its pins); every tool call runs in the run's computer, never here. Codex's only execution environment is
+// `codex exec-server --listen stdio` started in the box through the run's computer client (process.start / write / read),
+// behind a loopback WebSocket that the session's environments.toml names (`include_local = false`).
+//
+// Its model requests go through a model proxy of the run's own (the kernel's startModelProxy, Codex's policy), admitted
+// and booked by the run's booking (`hooks`, the adapter loop's): on the run's ledger and under its cap, as its agent's
+// would be. The proxy holds the provider's credential; Codex holds only the proxy's key.
+//
+// The session answers on an ephemeral port behind a capability token minted here (32 random bytes): handed over sealed
+// under the run's claim (`hand`), never written to a file the run's folder or the box can read (the token file sits in
+// this process's private folder, 0600, gone with the session). It lives as long as the hold's wait: stopped when the
+// owner starts the agent, releases the computer, or the hold lapses. Each bridge connection keeps the hold from lapsing
+// while the box is in use (`touch`).
+import { randomBytes } from "node:crypto";
+import { spawn, type ChildProcess } from "node:child_process";
+import { mkdir, rm, writeFile } from "node:fs/promises";
+import type { AddressInfo } from "node:net";
+import { join } from "node:path";
+import { WebSocketServer, type WebSocket } from "ws";
+import type { ComputerClient } from "@parcha/agentrun-computer";
+import type { ModelProxyHooks, ProviderPolicy } from "@parcha/agentrun-kernel/host";
+import type { AttachHandover } from "../agent-attach.js";
+
+export { CODEX_TUI_FLAG } from "../agent-attach.js";
+
+/** Where the session's process works: the run's computer's folder, as the run's own tools see it. */
+export const BOX_CWD = "/workspace";
+
+/** The run's model route, as the codex harness would run on it (adapter-run-spec.ts route): the model's id, the provider
+ *  (origin and credential), its price, and whether it bills a ChatGPT plan. */
+export type CodexAttachModel = {
+  readonly model: string;
+  readonly origin: string;
+  readonly credential: () => string | Promise<string>;
+  readonly plan?: boolean;
+  readonly price?: (model: string, usage: { input: number; output: number; cacheRead: number; cacheWrite: number }) => number | null;
+  /** The route's own upstream, for a model it translates onto the wire; absent, the network. */
+  readonly fetch?: typeof fetch;
+  /** The host's headers on every request (a gateway's spend tags). */
+  readonly headers?: Readonly<Record<string, string>>;
+};
+
+export type CodexAttachOptions = {
+  readonly runId: string;
+  /** The run's computer (a sandbox), its protocol client. */
+  readonly client: ComputerClient;
+  /** A private folder of this claim's (the harness's scratch): CODEX_HOME, the token file. Removed at the stop. */
+  readonly dir: string;
+  readonly model: CodexAttachModel;
+  /** The run's booking of each model request (the adapter loop's session hooks). */
+  readonly hooks: ModelProxyHooks;
+  /** Where the session listens: the runner's live bind and host when it is on another host than its server
+   *  (live-reach.ts); loopback otherwise. */
+  readonly live?: { readonly host: string; readonly bind: string };
+  /** The session handed over under the run's claim, and taken back (agent-attach.ts; held.ts in a run's own process). */
+  readonly hand: { put(handover: AttachHandover): Promise<boolean>; drop(): Promise<void> };
+  /** The hold's count: a box connection keeps the hold from lapsing (held-run.ts callStarted / callEnded). */
+  readonly touch?: { start(): void; end(at: number): void };
+  /** The PATH Codex runs with. */
+  readonly path?: string;
+  /** The run's one redactor: a provider's own words in an error pass through it. */
+  readonly redact?: (text: string) => string;
+  readonly log?: (line: string) => void;
+  /** For tests: the Codex binary (else the pinned one, verified), and the box's (else fetched and checked in the box). */
+  readonly binary?: string;
+  readonly boxBinary?: string;
+  /** For tests: the policy maker (else Codex's own, from the codex harness's package). */
+  readonly policy?: (tools: readonly string[]) => ProviderPolicy;
+};
+
+export type CodexAttach = { stop(): Promise<void> };
+
+type CallResult<T> = { ok: true; value: T } | { ok: false; error?: unknown };
+async function call<T>(client: ComputerClient, method: string, params: unknown): Promise<T> {
+  const r = (await (client.call as (m: string, p: unknown) => Promise<CallResult<T>>)(method, params)) as CallResult<T>;
+  if (!r.ok) throw new Error(`computer ${method}: ${JSON.stringify((r as { error?: unknown }).error ?? null).slice(0, 300)}`);
+  return r.value;
+}
+
+const b64 = (s: string) => Buffer.from(s, "utf8").toString("base64");
+const unb64 = (s: string) => Buffer.from(s ?? "", "base64").toString("utf8");
+const toml = (s: string) => JSON.stringify(s);
+
+/** The pinned Codex's platform package in the box, fetched once per box with npm and checked against the codex harness's
+ *  pinned integrity (CODEX_NPM_INTEGRITY) before it is unpacked: a tarball that is not the pinned one never runs. */
+export function boxCodexScript(version: string, integrity: Readonly<Record<string, string>>): string {
+  const x64 = integrity["@openai/codex-linux-x64"] ?? "";
+  const arm = integrity["@openai/codex-linux-arm64"] ?? "";
+  return [
+    "set -eu",
+    `case "$(uname -m)" in x86_64) T=x86_64-unknown-linux-musl; P=linux-x64; I=${toml(x64)};; aarch64|arm64) T=aarch64-unknown-linux-musl; P=linux-arm64; I=${toml(arm)};; *) echo "this box's architecture runs no pinned Codex: $(uname -m)" >&2; exit 3;; esac`,
+    `D="$HOME/.agentrun-codex/${version}"`,
+    'B="$D/package/vendor/$T/bin/codex"',
+    'if [ ! -x "$B" ]; then',
+    '  mkdir -p "$D" && cd "$D"',
+    `  npm pack --silent --json "@openai/codex@${version}-$P" > pack.json`,
+    '  GOT=$(node -e \'process.stdout.write(JSON.parse(require("fs").readFileSync("pack.json","utf8"))[0].integrity)\')',
+    '  if [ "$GOT" != "$I" ]; then echo "the Codex package fetched in the box is not the pinned one ($GOT)" >&2; rm -f ./*.tgz pack.json; exit 4; fi',
+    '  tar -xzf ./*.tgz && rm -f ./*.tgz pack.json',
+    "fi",
+    'printf %s "$B"',
+  ].join("\n");
+}
+
+async function boxCodex(client: ComputerClient, version: string, integrity: Readonly<Record<string, string>>): Promise<string> {
+  const r = await call<{ exitCode: number | null; stdout: string; stderr: string; timedOut?: boolean }>(client, "exec.run", { argv: ["bash", "-lc", boxCodexScript(version, integrity)], timeoutMs: 300_000 });
+  if (r.exitCode !== 0) throw new Error(`Codex ${version} in the box: ${r.timedOut ? "timed out" : unb64(r.stderr).trim().slice(-400)}`);
+  return unb64(r.stdout).trim();
+}
+
+/** One environment connection of Codex's = one exec-server in the box, its stdio relayed line by line to WebSocket
+ *  frames (both sides speak newline-delimited JSON-RPC). The box's process is killed when the connection ends. */
+function bridgeConnection(ws: WebSocket, opts: CodexAttachOptions, codexInBox: string, live: Set<() => Promise<void>>): void {
+  const { client, log } = opts;
+  let id: string | undefined;
+  let closed = false;
+  let writes = Promise.resolve();
+  const queued: string[] = [];
+  opts.touch?.start();
+  const end = async (why: string) => {
+    if (closed) return;
+    closed = true;
+    live.delete(end as never);
+    log?.(`codex-attach: the box's exec-server ${id ?? "-"} ends (${why})`);
+    // exec-server ignores TERM in some boxes: KILL, at once (its state is Codex's to rebuild on a new connection).
+    if (id) await call(client, "process.signal", { id, signal: "KILL" }).catch(() => undefined);
+    if (ws.readyState === ws.OPEN || ws.readyState === ws.CONNECTING) ws.close();
+    opts.touch?.end(Date.now());
+  };
+  live.add(() => end("session stopped"));
+  const send = (frame: string) => {
+    writes = writes.then(() => call(client, "process.write", { id, data: b64(frame.endsWith("\n") ? frame : `${frame}\n`) })).then(() => undefined, (e: unknown) => void end(`write: ${(e as Error).message}`));
+  };
+  ws.on("message", (data) => {
+    const frame = data.toString();
+    if (id) send(frame);
+    else queued.push(frame);
+  });
+  ws.on("close", () => void end("connection closed"));
+  void (async () => {
+    try {
+      ({ id } = await call<{ id: string }>(client, "process.start", { argv: [codexInBox, "exec-server", "--listen", "stdio"], cwd: BOX_CWD, stdin: true }));
+      log?.(`codex-attach: the box's exec-server ${id} started`);
+      if (closed) return void (await call(client, "process.signal", { id, signal: "KILL" }).catch(() => undefined));
+      for (const frame of queued.splice(0)) send(frame);
+      let offset = 0;
+      let pending = "";
+      while (!closed) {
+        const r = await call<{ data: string; nextOffset: number; exited: boolean }>(client, "process.read", { id, stream: "stdout", offset, waitMs: 25_000 });
+        offset = r.nextOffset;
+        if (r.data) {
+          pending += unb64(r.data);
+          let at: number;
+          while ((at = pending.indexOf("\n")) >= 0) {
+            const line = pending.slice(0, at).replace(/\r$/, "");
+            pending = pending.slice(at + 1);
+            if (line.trim() && ws.readyState === ws.OPEN) ws.send(line);
+          }
+          // In use: the hold's last call is now.
+          opts.touch?.end(Date.now());
+          opts.touch?.start();
+        }
+        if (r.exited) return void (await end("exec-server exited"));
+      }
+    } catch (e) {
+      await end((e as Error).message);
+    }
+  })();
+}
+
+/** The function and custom tools a Responses request offers, by name, its built-in families' (a namespace's) among them:
+ *  the session's own tools are Codex's built-ins, every one run in the box, so each it offers is admitted. */
+export function offeredToolNames(body: unknown): string[] {
+  const names: string[] = [];
+  const walk = (tools: unknown) => {
+    if (!Array.isArray(tools)) return;
+    for (const tool of tools) {
+      if (typeof tool !== "object" || tool === null) continue;
+      const t = tool as { type?: unknown; name?: unknown; tools?: unknown };
+      if (t.type === "namespace") walk(t.tools);
+      else if ((t.type === "function" || t.type === "custom") && typeof t.name === "string") names.push(t.name);
+    }
+  };
+  walk((body as { tools?: unknown } | null)?.tools);
+  return names;
+}
+
+/** What the TUI's Codex sends that its harness's never does, dropped before Codex's policy reads the body: `service_tier`
+ *  (an interactive client's choice of a provider's tier, which prices a request apart from the run's price: the request
+ *  goes at the default tier its price is for). */
+const CLIENT_DROPPED = ["service_tier"];
+
+/** Codex's policy (the codex harness's), admitting the tools each request offers: one policy for the session's fixed
+ *  parts, one per request for its tools. The client's own fields (CLIENT_DROPPED) are dropped first. */
+export function attachPolicy(make: (tools: readonly string[]) => ProviderPolicy, refused?: (fields: string[], error: unknown) => void): ProviderPolicy {
+  const base = make([]);
+  return {
+    ...base,
+    apply: (body, route, context) => {
+      // A refusal is told the body's field names (never their values): what the TUI's Codex sent that the policy keeps out.
+      const told = (error: unknown) => {
+        refused?.(body !== null && typeof body === "object" ? Object.keys(body).sort() : [], error);
+        throw error;
+      };
+      try {
+        const sent = body !== null && typeof body === "object" && !Array.isArray(body) ? Object.fromEntries(Object.entries(body).filter(([key]) => !CLIENT_DROPPED.includes(key))) : body;
+        const out = make(offeredToolNames(sent)).apply(sent, route, context);
+        return out instanceof Promise ? out.catch(told) : out;
+      } catch (error) {
+        return told(error);
+      }
+    },
+  };
+}
+
+/** Starts the run's Codex session: Codex in the box, the bridge, the run's model proxy, app-server behind its token,
+ *  then the hand-over. A failure at any step leaves nothing running and throws. */
+export async function startCodexAttach(opts: CodexAttachOptions): Promise<CodexAttach> {
+  const { log } = opts;
+  const codex = await import("@parcha/agentrun-harness-codex");
+  const { startModelProxy } = await import("@parcha/agentrun-kernel/host");
+  const binary = opts.binary ?? (await codex.verifyCodexAsync()).path;
+  const version = codex.CODEX_VERSION;
+  const stops: (() => Promise<void>)[] = [];
+  const stopAll = async () => {
+    for (const stop of stops.splice(0).reverse()) await stop().catch(() => undefined);
+  };
+  try {
+    const codexInBox = opts.boxBinary ?? (await boxCodex(opts.client, version, codex.CODEX_NPM_INTEGRITY));
+    log?.(`codex-attach: Codex ${version} in the box at ${codexInBox}`);
+
+    // The box bridge: Codex's only environment, on loopback (app-server is this process's child).
+    const connections = new Set<() => Promise<void>>();
+    const bridge = new WebSocketServer({ host: "127.0.0.1", port: 0 });
+    await new Promise<void>((resolve, reject) => (bridge.once("listening", resolve), bridge.once("error", reject)));
+    stops.push(async () => {
+      for (const end of [...connections]) await end();
+      await new Promise<void>((resolve) => bridge.close(() => resolve()));
+    });
+    const bridgePort = (bridge.address() as AddressInfo).port;
+    bridge.on("connection", (ws) => bridgeConnection(ws, opts, codexInBox, connections));
+
+    // The run's model proxy: the run's booking admits and books each request.
+    const proxyKey = randomBytes(32).toString("base64url");
+    const make = opts.policy ?? ((tools: readonly string[]) => codex.codexPolicy({ model: opts.model.model, tools: [...tools], ...(opts.model.plan ? { plan: true } : {}) }));
+    const proxy = await startModelProxy(
+      {
+        policy: attachPolicy(make, (fields, error) => log?.(`codex-attach model: refused (${(error as Error).message}); the body's fields: ${fields.join(", ")}`)),
+        hooks: opts.hooks,
+        model: opts.model.model,
+        origin: opts.model.origin,
+        credential: async () => (await opts.model.credential()) ?? "",
+        ...(opts.model.price ? { price: opts.model.price as never } : {}),
+        ...(opts.model.fetch ? { fetch: opts.model.fetch } : {}),
+        ...(opts.model.headers ? { headers: opts.model.headers } : {}),
+        ...(opts.redact ? { redact: opts.redact } : {}),
+        ...(log ? { log: (message: string, detail?: Record<string, unknown>) => log(`codex-attach model: ${message}${detail ? ` ${JSON.stringify(detail).slice(0, 300)}` : ""}`) } : {}),
+      },
+      proxyKey,
+    );
+    stops.push(() => proxy.close());
+
+    const home = join(opts.dir, "codex-home");
+    await mkdir(home, { recursive: true, mode: 0o700 });
+    const keyEnv = "AGENTRUN_SESSION_MODEL_KEY";
+    await writeFile(
+      join(home, "config.toml"),
+      [
+        `model = ${toml(opts.model.model)}`,
+        'model_provider = "agentrun"',
+        // The box is the sandbox: Codex's own would only fight it, and no command runs here.
+        'approval_policy = "never"',
+        'sandbox_mode = "danger-full-access"',
+        'web_search = "disabled"',
+        "check_for_update_on_startup = false",
+        "",
+        "[analytics]",
+        "enabled = false",
+        "",
+        "[model_providers.agentrun]",
+        'name = "AgentRun model proxy"',
+        `base_url = ${toml(`${proxy.url}/v1`)}`,
+        `env_key = ${toml(keyEnv)}`,
+        'wire_api = "responses"',
+        "supports_websockets = false",
+        "",
+        `[projects.${toml(BOX_CWD)}]`,
+        'trust_level = "trusted"',
+        "",
+      ].join("\n"),
+      { mode: 0o600 },
+    );
+    await writeFile(
+      join(home, "environments.toml"),
+      ['default = "box"', "include_local = false", "", "[[environments]]", 'id = "box"', `url = ${toml(`ws://127.0.0.1:${bridgePort}`)}`, "initialize_timeout_sec = 120", ""].join("\n"),
+      { mode: 0o600 },
+    );
+    const token = randomBytes(32).toString("base64url");
+    const tokenFile = join(opts.dir, "attach-token");
+    await writeFile(tokenFile, token, { mode: 0o600 });
+    stops.push(() => rm(opts.dir, { recursive: true, force: true }));
+
+    // Port 0: app-server says the port it took ("listening on ws://<bind>:<port>").
+    const bind = opts.live?.bind ?? "127.0.0.1";
+    const app: ChildProcess = spawn(binary, ["app-server", "--listen", `ws://${bind}:0`, "--ws-auth", "capability-token", "--ws-token-file", tokenFile], {
+      cwd: opts.dir,
+      env: { PATH: opts.path ?? "/usr/bin:/bin", HOME: home, CODEX_HOME: home, [keyEnv]: proxyKey, NO_COLOR: "1", RUST_LOG: "warn" },
+      stdio: ["ignore", "pipe", "pipe"],
+    });
+    stops.push(async () => {
+      if (app.exitCode !== null || app.signalCode !== null) return;
+      const gone = new Promise<void>((resolve) => app.once("exit", () => resolve()));
+      app.kill("SIGTERM");
+      const late = setTimeout(() => app.kill("SIGKILL"), 3_000);
+      await gone;
+      clearTimeout(late);
+    });
+    let tail = "";
+    const port = await new Promise<number>((resolve, reject) => {
+      const onData = (d: Buffer) => {
+        tail = (tail + d.toString()).slice(-4000);
+        const m = /listening on:?\s*ws:\/\/[^\s:]+:(\d+)/.exec(tail);
+        if (m) resolve(Number(m[1]));
+      };
+      app.stdout!.on("data", onData);
+      app.stderr!.on("data", onData);
+      app.once("exit", (code) => reject(new Error(`codex app-server exited (${code}): ${tail.slice(-600)}`)));
+      setTimeout(() => reject(new Error(`codex app-server did not listen in 30 s: ${tail.slice(-600)}`)), 30_000).unref();
+    });
+    app.stdout!.resume();
+    app.stderr!.resume();
+
+    const handed = await opts.hand.put({ cli: "codex", port, token, ...(opts.live ? { host: opts.live.host } : {}) });
+    if (!handed) throw new Error("the run's claim is no longer this runner's: no session was handed over");
+    stops.push(() => opts.hand.drop());
+    log?.(`codex-attach: Codex session for run ${opts.runId} on port ${port}`);
+
+    let stopped: Promise<void> | undefined;
+    return {
+      stop: () => (stopped ??= (async () => {
+        await stopAll();
+        log?.("codex-attach: stopped");
+      })()),
+    };
+  } catch (error) {
+    await stopAll();
+    throw error;
+  }
+}

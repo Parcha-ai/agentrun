@@ -11,6 +11,7 @@ import { nativeOf } from "./native/binding.js";
 // the run's own trigger with owner === (the source is a schedule, whose words its owner wrote when they set it up), else
 // that trigger's own with owner false, so a forged or lost origin never reads as the person's or the owner's.
 import { HOLD_MINUTES } from "./computer-held.js";
+import { ATTACH_CLIS, type AttachCli } from "./attach-clis.js";
 import type { InputIssue } from "./errors.js";
 import { type MessageOrigin, originOf } from "./timeline/index.js";
 import type { Plane } from "./tool-plane.js";
@@ -102,7 +103,7 @@ export interface RunLaunch {
    *  after the agent's end until released, each wait for at most `minutes` with no call. `refused`: its model kept it from
    *  running when it was created (a key, the harness, a price), which a held run's create does not refuse: its computer is
    *  the owner's to call, and its agent never starts, every start and message refused in these words. */
-  readonly hold?: { readonly minutes: number; readonly refused?: HeldRefusal };
+  readonly hold?: { readonly minutes: number; readonly refused?: HeldRefusal; readonly tui?: AttachCli };
 }
 
 /** A held run's model refusal, as its create would have answered it (409 agent_not_runnable): its message, its fields and
@@ -233,7 +234,7 @@ export function launchBody(launch: RunLaunch): Json {
     ...(launch.inputOrigin ? { input_origin: launch.inputOrigin } : {}),
     ...(launch.followUp ? { follow_up: true } : {}),
     ...(launch.archilDisk ? { archil_disk: { disk_id: launch.archilDisk.diskId, kind: launch.archilDisk.kind } } : {}),
-    ...(launch.hold ? { hold: { minutes: launch.hold.minutes, ...(launch.hold.refused ? { refused: launch.hold.refused } : {}) } } : {}),
+    ...(launch.hold ? { hold: { minutes: launch.hold.minutes, ...(launch.hold.refused ? { refused: launch.hold.refused } : {}), ...(launch.hold.tui ? { tui: launch.hold.tui } : {}) } } : {}),
   };
 }
 
@@ -319,7 +320,9 @@ function readHold(value: unknown): RunLaunch["hold"] {
   if (value === undefined) return undefined;
   if (!isObject(value)) return { minutes: HOLD_MINUTES, refused: unreadable("hold") };
   const refused = readRefusal(value.refused);
-  return { minutes: typeof value.minutes === "number" ? value.minutes : HOLD_MINUTES, ...(refused ? { refused } : {}) };
+  // EXPERIMENTAL (agent-attach.ts): the CLI its owner attaches, kept only when it names one a run attaches.
+  const tui = ATTACH_CLIS.find((cli) => cli === value.tui);
+  return { minutes: typeof value.minutes === "number" ? value.minutes : HOLD_MINUTES, ...(refused ? { refused } : {}), ...(tui ? { tui } : {}) };
 }
 
 /** The refusal of a held run whose launch's `field` can't be read. */

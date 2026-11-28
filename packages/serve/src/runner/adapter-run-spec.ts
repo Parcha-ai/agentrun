@@ -13,11 +13,13 @@
 import { dirname, join } from "node:path";
 import type { Context } from "@earendil-works/chord/context";
 import { stopRunWith } from "../paid-calls.js";
+import { ATTACH_CLIS, CODEX_TUI_FLAG, dropAgentAttach, putAgentAttach, type AttachHandover } from "../agent-attach.js";
 import { BACKGROUND_CONTEXT } from "@earendil-works/chord/context";
 import { defineExtension, type Extension, ROOT_CONVERSATION_ID, type ToolExecutionApi, type ToolRegistration } from "@earendil-works/pi-durable";
 import { type CapModel, type CapRefused, checkRaise, followUpOf, freeRequestLimitOf, maxRequestsOf, parkOf, planCapModel } from "@parcha/agentrun-kernel/kernel/cap";
 import { inspectWorkflow, type Workflow } from "@parcha/agentrun-dsl";
-import type { AdapterFacts, BeforeRequest, HostTool, NestedCalls, Refusal, SessionSpec, Wire } from "@parcha/agentrun-kernel";
+import type { AdapterFacts, BeforeRequest, HostTool, ModelPort, NestedCalls, Refusal, SessionSpec, Wire } from "@parcha/agentrun-kernel";
+import type { ComputerClient } from "@parcha/agentrun-computer";
 import { factsOf } from "../harness-table.js";
 import { decisionProvidersIn } from "../decisions.js";
 import type { Approvals } from "../approvals.js";
@@ -1156,6 +1158,30 @@ async function adapterSpec(launch: RunLaunch, run: AdapterRun, deps: AdapterSpec
     // A run started with hold: true holds its computer for its owner (computer-held.ts): the loop waits for their start
     // and release, and runs their calls on it.
     ...(heldComputer ? { held: heldComputer } : {}),
+    // EXPERIMENTAL (codex-attach.ts): a held sandbox run started with `hold_tui: "codex"` runs a live Codex session of its
+    // own while it waits for its owner, for their Codex TUI to attach to: on the run's model route (a Responses one), its
+    // tools in the run's computer. Only where the runner opts in too (CODEX_TUI_FLAG).
+    ...(attachCodex(launch, heldComputer !== undefined && heldRefusal === undefined, loopComputer?.kind, route, deps.env)
+      ? {
+          attachSession: async ({ hooks, touch }: { hooks: ModelPort; touch: { start(): void; end(at: number): void } }) => {
+            const { startCodexAttach } = await import("./codex-attach.js");
+            const live = await claimLiveAt(deps, claim.runId);
+            return startCodexAttach({
+              runId: claim.runId,
+              client: (loopComputer as { client: ComputerClient }).client,
+              dir: join(harnesses, String(claim.epoch), "codex-attach"),
+              model: { model: route.model, origin: route.provider.origin, credential: route.provider.credential, ...(route.provider.plan ? { plan: true } : {}), ...(route.price ? { price: route.price } : {}), ...(route.fetch ? { fetch: route.fetch } : {}), ...(route.provider.headers ? { headers: route.provider.headers } : {}) },
+              hooks: hooks as never,
+              ...(live ? { live: { host: live.host, bind: live.bind } } : {}),
+              hand: agentAttachesOf(deps.store, deps.sealKey, claim, cut),
+              touch,
+              ...(process.env.PATH ? { path: process.env.PATH } : {}),
+              redact: cut,
+              log: (line) => console.error(`agentrun-serve runner: ${line}`),
+            });
+          },
+        }
+      : {}),
     // The pass's resources go once the loop writes nothing more through them: its tools' end (background processes ended,
     // scratch swept), its computer let go, then its Workspace's end (Mode 2 sweeps the exec spill).
     // The run's Archil mount credential is revoked at its end on every outcome, even with no computer (the computer's
@@ -1332,6 +1358,25 @@ export function liveViewersOf(store: LiveViewerStore, sealKey: Buffer | undefine
     },
     drop: (tag) => (sealKey ? dropLiveViewer(store, claim, tag) : heldOrThrow("a browser viewer's drop").liveViewerDrop(tag)),
   };
+}
+
+/** The run's agent-attach writers over the store (agent-attach.ts), as liveViewersOf's: the session's token, minted in the
+ *  run, held by `cut` before it is handed over sealed under the claim (by the runner, held.ts, in a run's own process). */
+export function agentAttachesOf(store: Pick<Store, "agentAttaches">, sealKey: Buffer | undefined, claim: Claim, cut: HeldRedact): { put(handover: AttachHandover): Promise<boolean>; drop(): Promise<void> } {
+  return {
+    put: (handover) => {
+      cut.hold([handover.token]);
+      return sealKey ? putAgentAttach(store, sealKey, claim, handover) : heldOrThrow("an attach session's hand-over").agentAttachPut(handover);
+    },
+    drop: () => (sealKey ? dropAgentAttach(store, claim, "codex") : heldOrThrow("an attach session's drop").agentAttachDrop("codex")),
+  };
+}
+
+/** Whether a run's claim starts its Codex attach session (launch `hold_tui: "codex"`): the launch asked, its computer is
+ *  held (and its model not refused), a sandbox's, its model on a Responses route sent with a bearer (Codex's wire), and the
+ *  runner opts in. */
+export function attachCodex(launch: Pick<RunLaunch, "hold">, held: boolean, computerKind: string | undefined, route: Pick<ModelRoute, "provider">, env: NodeJS.ProcessEnv | undefined): boolean {
+  return launch.hold?.tui === "codex" && ATTACH_CLIS.includes("codex") && held && computerKind === "sandbox" && route.provider.api === "openai-responses" && route.provider.auth !== "x-api-key" && env?.[CODEX_TUI_FLAG] === "1";
 }
 
 /** `tool` with its answer's text, and a throw's message, cut by `cut` (the run's one redactor). A web call's answer is cut

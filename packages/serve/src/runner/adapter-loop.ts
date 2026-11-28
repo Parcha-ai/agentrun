@@ -19,7 +19,7 @@ import { BACKGROUND_CONTEXT, withAbortSignal } from "@earendil-works/chord/conte
 import type { Models } from "@earendil-works/pi-ai";
 import { createModels } from "@earendil-works/pi-ai/models";
 import { type Conversation, type ConversationId, type ConversationRetryPolicy, type ConversationStreamOptions, createRegistry, defineDoc, type EntryId, Harness, LiveDoc, ROOT_CONVERSATION_ID, ToolTask, type Tx } from "@earendil-works/pi-durable";
-import { type AdapterFacts, type AdapterSession, type AgentAdapter, type BeforeRequest, type HostTool, type ModelBooking, modelPortFor, type NestedCalls, type NoteRequest, type OwnCalls, type Refusal, RUNNER_RECORDS, type SessionRecord, type SessionSpec, sessionSpendOf, turnCostOf } from "@parcha/agentrun-kernel";
+import { type AdapterFacts, type AdapterSession, type AgentAdapter, type BeforeRequest, type HostTool, type ModelBooking, type ModelPort, modelPortFor, type NestedCalls, type NoteRequest, type OwnCalls, type Refusal, RUNNER_RECORDS, type SessionRecord, type SessionSpec, sessionSpendOf, turnCostOf } from "@parcha/agentrun-kernel";
 import type { KernelHooks, ToolCall } from "./conformance/subject.js";
 import { type AnswerData, type ApprovalPrice, ASK_PERSON_WAITING, type AskData, type BudgetData, type CallEndData, type CallStartData, type CallStatus, capNowOf, endedAnswer, type EndData, type JobEndData, KINDS, MESSAGE_SENT_AGAIN, type MessageData, type RaiseData, type ToolCalls, toolCalls, withdrawnAnswers } from "./journal-kinds.js";
 import { turnEndedOnAsk } from "../store-reads/journal.js";
@@ -260,6 +260,11 @@ export interface AdapterRunSpec {
   /** The run's computer held for its owner (a run started with `hold: true`, computer-held.ts): the agent's first input
    *  waits for the owner's start, and the run's end waits for the owner's release (runner/held-run.ts). */
   readonly held?: HeldSpec;
+  /** EXPERIMENTAL (codex-attach.ts; a launch's `hold_tui: "codex"`): the run's live Codex session, started while its held
+   *  computer waits for its owner, for the owner's own Codex TUI to attach to through the server; stopped when the wait
+   *  ends. `hooks`: the session's booking (the loop's), so its model requests are the run's, on its ledger and cap;
+   *  `touch`: the hold's count, so a box in use keeps the hold. Absent unless the launch asked and the runner opts in. */
+  readonly attachSession?: (ctx: { hooks: ModelPort; touch: { start(): void; end(at: number): void } }) => Promise<{ stop(): Promise<void> }>;
   /** Lets this spec's resources go once the loop writes nothing more through them: called once, after its Session and
    *  Harness are closed, when its pass ends (a restart's included) and at the run's end. Never throws out: a failure is
    *  logged, and the end stands. `parked`: the pass ended in a park, for that cause, which keeps the run's computer
@@ -3090,7 +3095,16 @@ function adapterLoop(specOf: (claim: Claim, run: AdapterRun) => AdapterRunSpec |
         // stopped, and a lost claim leaves it for the next claim.
         if (heldNow && (heldNow.state() === "waiting" || (heldBeforeStart && heldNow.state() === "released"))) {
           const aborted = new Promise<void>((resolve) => (deps.signal.aborted ? resolve() : deps.signal.addEventListener("abort", () => resolve(), { once: true })));
-          const waited = await heldNow.untilStarted(Promise.race([stopping, aborted, harness.closed]));
+          const holdNow = heldNow;
+          // The run's live session for its owner's own CLI (hold_tui), while the hold waits: one that cannot start leaves the
+          // hold as it is, said in the run's phase, never ended for it.
+          const attached = spec.attachSession
+            ? await spec.attachSession({ hooks: counted, touch: { start: () => holdNow.callStarted(), end: (at) => holdNow.callEnded(at) } }).catch((e: unknown) => {
+                console.error(`agentrun-serve runner: the run's attach session did not start: ${(e as Error).message}`);
+                return undefined;
+              })
+            : undefined;
+          const waited = await heldNow.untilStarted(Promise.race([stopping, aborted, harness.closed])).finally(() => attached?.stop().catch(() => undefined));
           // Set by stop() during the wait: read past the narrowing TypeScript did before it.
           const cut = stopReason as StopReason | undefined;
           if (cut?.kind === "command") return await writeEnd(harness, root, gate, stopEnd(cut.cancel), [cut.commandId], await cutRows(claim, spec, "stopped"));
