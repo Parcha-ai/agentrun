@@ -1172,6 +1172,7 @@ async function adapterSpec(launch: RunLaunch, run: AdapterRun, deps: AdapterSpec
               dir: join(harnesses, String(claim.epoch), "codex-attach"),
               model: { model: route.model, origin: route.provider.origin, credential: route.provider.credential, ...(route.provider.plan ? { plan: true } : {}), ...(route.price ? { price: route.price } : {}), ...(route.fetch ? { fetch: route.fetch } : {}), ...(route.provider.headers ? { headers: route.provider.headers } : {}) },
               hooks: hooks as never,
+              ...(launch.effort !== undefined ? { effort: launch.effort } : {}),
               ...(live ? { live: { host: live.host, bind: live.bind } } : {}),
               hand: agentAttachesOf(deps.store, deps.sealKey, claim, cut),
               touch,

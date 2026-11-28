@@ -2,8 +2,8 @@
 // Codex session, for the person's own Codex TUI to attach to through the server (agent-attach.ts).
 //
 // Three places, as the run's own harness has them: the TUI on the person's machine is a client alone; the agent loop is
-// `codex app-server`, headless, in this run's process on the runner, the pinned Codex the codex harness runs (verified
-// against its pins); every tool call runs in the run's computer, never here. Codex's only execution environment is
+// `codex app-server`, headless, in this run's process on the runner, at the attach pin (ATTACH_CODEX_VERSION, checked
+// against its npm integrity); every tool call runs in the run's computer, never here. Codex's only execution environment is
 // `codex exec-server --listen stdio` started in the box through the run's computer client (process.start / write / read),
 // behind a loopback WebSocket that the session's environments.toml names (`include_local = false`).
 //
@@ -20,11 +20,13 @@ import { randomBytes } from "node:crypto";
 import { spawn, type ChildProcess } from "node:child_process";
 import { mkdir, rm, writeFile } from "node:fs/promises";
 import type { AddressInfo } from "node:net";
+import { homedir } from "node:os";
 import { join } from "node:path";
 import { WebSocketServer, type WebSocket } from "ws";
 import type { ComputerClient } from "@parcha/agentrun-computer";
 import type { ModelProxyHooks, ProviderPolicy } from "@parcha/agentrun-kernel/host";
 import type { AttachHandover } from "../agent-attach.js";
+import { startCodexFront } from "./codex-front.js";
 
 export { CODEX_TUI_FLAG } from "../agent-attach.js";
 
@@ -66,7 +68,11 @@ export type CodexAttachOptions = {
   /** The run's one redactor: a provider's own words in an error pass through it. */
   readonly redact?: (text: string) => string;
   readonly log?: (line: string) => void;
-  /** For tests: the Codex binary (else the pinned one, verified), and the box's (else fetched and checked in the box). */
+  /** The run's effort (low, medium, high): the session's reasoning effort, as the TUI shows it. */
+  readonly effort?: string;
+  /** Where the runner keeps the pinned Codex it fetched (ATTACH_CODEX_VERSION), across sessions; else ~/.cache/agentrun/codex. */
+  readonly cache?: string;
+  /** For tests: the Codex binary (else the pinned one, fetched and checked), and the box's (else fetched and checked in the box). */
   readonly binary?: string;
   readonly boxBinary?: string;
   /** For tests: the policy maker (else Codex's own, from the codex harness's package). */
@@ -74,6 +80,9 @@ export type CodexAttachOptions = {
 };
 
 export type CodexAttach = { stop(): Promise<void> };
+
+/** The most of app-server's own stderr lines a session puts in the run's log. */
+const LOGGED = 200;
 
 type CallResult<T> = { ok: true; value: T } | { ok: false; error?: unknown };
 async function call<T>(client: ComputerClient, method: string, params: unknown): Promise<T> {
@@ -86,25 +95,54 @@ const b64 = (s: string) => Buffer.from(s, "utf8").toString("base64");
 const unb64 = (s: string) => Buffer.from(s ?? "", "base64").toString("utf8");
 const toml = (s: string) => JSON.stringify(s);
 
-/** The pinned Codex's platform package in the box, fetched once per box with npm and checked against the codex harness's
- *  pinned integrity (CODEX_NPM_INTEGRITY) before it is unpacked: a tarball that is not the pinned one never runs. */
-export function boxCodexScript(version: string, integrity: Readonly<Record<string, string>>): string {
-  const x64 = integrity["@openai/codex-linux-x64"] ?? "";
-  const arm = integrity["@openai/codex-linux-arm64"] ?? "";
+/** The Codex an attach session runs, on the runner and in the box: the release people run their own TUI at, so the TUI
+ *  and its session speak one protocol (an older session makes the TUI warn, and a newer TUI's features go missing). Its
+ *  own pin, apart from the codex harness's (the headless agent, tested at its own version): each platform package's npm
+ *  integrity, checked before the tarball is unpacked. */
+export const ATTACH_CODEX_VERSION = "0.172.0";
+export const ATTACH_CODEX_INTEGRITY: Readonly<Record<string, string>> = {
+  "@openai/codex-linux-x64": "sha512-YJq6Wz3PFXV5LZ0OQc3/o+gpM3pLmQ/8n8uM2zF/m0O/8zED+uSPT8Ln1KGRrqR8Q6eon9YdWlhueAunVTZ+eg==",
+  "@openai/codex-linux-arm64": "sha512-qLH5VdeTkPlknWgKkU11IlGMyyxKXp9vcj65libT3Zp4P3Kt7gEbK4YDXlDBqWtA09+fGnIUpWERs6BaNo86DA==",
+  "@openai/codex-darwin-x64": "sha512-hrL9NQwH9E0WqK8Yofqe6fipE1XDSXx/C2fwSOagXdTRcjYXOrfQ9fSCKaKZXr/xm43ATdsRSjGGAn8IJhGmhA==",
+  "@openai/codex-darwin-arm64": "sha512-B239wE7pGeOmjylfqLymDIwuL4QgQR7pQZc5phHpZ3t8UVkno9AS3dNPEprm7AzZHw3kf2I6Uf+uOFfjGegELQ==",
+};
+
+/** The pinned Codex's platform package, fetched once per machine (a box, or the runner) with npm into `root` and checked
+ *  against the pinned integrity before it is unpacked: a tarball that is not the pinned one never runs. Prints the
+ *  binary's path. */
+export function boxCodexScript(version: string, integrity: Readonly<Record<string, string>>, root = '"$HOME/.agentrun-codex"'): string {
+  const pin = (p: string) => toml(integrity[`@openai/codex-${p}`] ?? "");
   return [
     "set -eu",
-    `case "$(uname -m)" in x86_64) T=x86_64-unknown-linux-musl; P=linux-x64; I=${toml(x64)};; aarch64|arm64) T=aarch64-unknown-linux-musl; P=linux-arm64; I=${toml(arm)};; *) echo "this box's architecture runs no pinned Codex: $(uname -m)" >&2; exit 3;; esac`,
-    `D="$HOME/.agentrun-codex/${version}"`,
+    'case "$(uname -s)-$(uname -m)" in',
+    `  Linux-x86_64) T=x86_64-unknown-linux-musl; P=linux-x64; I=${pin("linux-x64")};;`,
+    `  Linux-aarch64|Linux-arm64) T=aarch64-unknown-linux-musl; P=linux-arm64; I=${pin("linux-arm64")};;`,
+    `  Darwin-x86_64) T=x86_64-apple-darwin; P=darwin-x64; I=${pin("darwin-x64")};;`,
+    `  Darwin-arm64) T=aarch64-apple-darwin; P=darwin-arm64; I=${pin("darwin-arm64")};;`,
+    '  *) echo "this machine runs no pinned Codex: $(uname -s) $(uname -m)" >&2; exit 3;;',
+    "esac",
+    `D=${root}/${version}`,
     'B="$D/package/vendor/$T/bin/codex"',
     'if [ ! -x "$B" ]; then',
     '  mkdir -p "$D" && cd "$D"',
     `  npm pack --silent --json "@openai/codex@${version}-$P" > pack.json`,
     '  GOT=$(node -e \'process.stdout.write(JSON.parse(require("fs").readFileSync("pack.json","utf8"))[0].integrity)\')',
-    '  if [ "$GOT" != "$I" ]; then echo "the Codex package fetched in the box is not the pinned one ($GOT)" >&2; rm -f ./*.tgz pack.json; exit 4; fi',
+    '  if [ -z "$I" ] || [ "$GOT" != "$I" ]; then echo "the Codex package fetched is not the pinned one ($GOT)" >&2; rm -f ./*.tgz pack.json; exit 4; fi',
     '  tar -xzf ./*.tgz && rm -f ./*.tgz pack.json',
     "fi",
     'printf %s "$B"',
   ].join("\n");
+}
+
+/** The pinned Codex on the runner, fetched and checked as the box's is, kept under `cache` across sessions. */
+async function runnerCodex(cache: string): Promise<string> {
+  const { execFile } = await import("node:child_process");
+  return new Promise((resolve, reject) => {
+    execFile("bash", ["-c", boxCodexScript(ATTACH_CODEX_VERSION, ATTACH_CODEX_INTEGRITY, JSON.stringify(cache))], { timeout: 300_000, maxBuffer: 1 << 20 }, (error, stdout, stderr) => {
+      if (error) reject(new Error(`Codex ${ATTACH_CODEX_VERSION} on the runner: ${String(stderr).trim().slice(-400) || error.message}`));
+      else resolve(String(stdout).trim());
+    });
+  });
 }
 
 async function boxCodex(client: ComputerClient, version: string, integrity: Readonly<Record<string, string>>): Promise<string> {
@@ -173,6 +211,40 @@ function bridgeConnection(ws: WebSocket, opts: CodexAttachOptions, codexInBox: s
   })();
 }
 
+/** A model's own id, as Codex knows it: a gateway's `provider/model` route id without its provider. */
+const bareModel = (model: string) => model.slice(model.lastIndexOf("/") + 1);
+
+/** The session's config.toml: the run's model and effort, the run's model proxy as its one provider (its key in
+ *  `keyEnv`), and the box as its sandbox and trusted folder. */
+export function sessionConfig(opts: { readonly model: string; readonly effort?: string; readonly proxyUrl: string; readonly keyEnv: string }): string {
+  return [
+    // The model's own id, as Codex knows it (its family, its name on screen): a gateway's `provider/model` route id
+    // stays the proxy's, which sets each request's model to it.
+    `model = ${toml(bareModel(opts.model))}`,
+    ...(opts.effort ? [`model_reasoning_effort = ${toml(opts.effort)}`] : []),
+    'model_provider = "agentrun"',
+    // The box is the sandbox: Codex's own would only fight it, and no command runs here.
+    'approval_policy = "never"',
+    'sandbox_mode = "danger-full-access"',
+    'web_search = "disabled"',
+    "check_for_update_on_startup = false",
+    "",
+    "[analytics]",
+    "enabled = false",
+    "",
+    "[model_providers.agentrun]",
+    'name = "AgentRun model proxy"',
+    `base_url = ${toml(`${opts.proxyUrl}/v1`)}`,
+    `env_key = ${toml(opts.keyEnv)}`,
+    'wire_api = "responses"',
+    "supports_websockets = false",
+    "",
+    `[projects.${toml(BOX_CWD)}]`,
+    'trust_level = "trusted"',
+    "",
+  ].join("\n");
+}
+
 /** The function and custom tools a Responses request offers, by name, its built-in families' (a namespace's) among them:
  *  the session's own tools are Codex's built-ins, every one run in the box, so each it offers is admitted. */
 export function offeredToolNames(body: unknown): string[] {
@@ -224,14 +296,17 @@ export async function startCodexAttach(opts: CodexAttachOptions): Promise<CodexA
   const { log } = opts;
   const codex = await import("@parcha/agentrun-harness-codex");
   const { startModelProxy } = await import("@parcha/agentrun-kernel/host");
-  const binary = opts.binary ?? (await codex.verifyCodexAsync()).path;
-  const version = codex.CODEX_VERSION;
+  const version = ATTACH_CODEX_VERSION;
   const stops: (() => Promise<void>)[] = [];
   const stopAll = async () => {
     for (const stop of stops.splice(0).reverse()) await stop().catch(() => undefined);
   };
   try {
-    const codexInBox = opts.boxBinary ?? (await boxCodex(opts.client, version, codex.CODEX_NPM_INTEGRITY));
+    const [binary, codexInBox] = await Promise.all([
+      opts.binary ?? runnerCodex(opts.cache ?? join(homedir(), ".cache", "agentrun", "codex")),
+      opts.boxBinary ?? boxCodex(opts.client, version, ATTACH_CODEX_INTEGRITY),
+    ]);
+    log?.(`codex-attach: Codex ${version} on the runner at ${binary}`);
     log?.(`codex-attach: Codex ${version} in the box at ${codexInBox}`);
 
     // The box bridge: Codex's only environment, on loopback (app-server is this process's child).
@@ -268,33 +343,7 @@ export async function startCodexAttach(opts: CodexAttachOptions): Promise<CodexA
     const home = join(opts.dir, "codex-home");
     await mkdir(home, { recursive: true, mode: 0o700 });
     const keyEnv = "AGENTRUN_SESSION_MODEL_KEY";
-    await writeFile(
-      join(home, "config.toml"),
-      [
-        `model = ${toml(opts.model.model)}`,
-        'model_provider = "agentrun"',
-        // The box is the sandbox: Codex's own would only fight it, and no command runs here.
-        'approval_policy = "never"',
-        'sandbox_mode = "danger-full-access"',
-        'web_search = "disabled"',
-        "check_for_update_on_startup = false",
-        "",
-        "[analytics]",
-        "enabled = false",
-        "",
-        "[model_providers.agentrun]",
-        'name = "AgentRun model proxy"',
-        `base_url = ${toml(`${proxy.url}/v1`)}`,
-        `env_key = ${toml(keyEnv)}`,
-        'wire_api = "responses"',
-        "supports_websockets = false",
-        "",
-        `[projects.${toml(BOX_CWD)}]`,
-        'trust_level = "trusted"',
-        "",
-      ].join("\n"),
-      { mode: 0o600 },
-    );
+    await writeFile(join(home, "config.toml"), sessionConfig({ model: opts.model.model, ...(opts.effort ? { effort: opts.effort } : {}), proxyUrl: proxy.url, keyEnv }), { mode: 0o600 });
     await writeFile(
       join(home, "environments.toml"),
       ['default = "box"', "include_local = false", "", "[[environments]]", 'id = "box"', `url = ${toml(`ws://127.0.0.1:${bridgePort}`)}`, "initialize_timeout_sec = 120", ""].join("\n"),
@@ -305,9 +354,10 @@ export async function startCodexAttach(opts: CodexAttachOptions): Promise<CodexA
     await writeFile(tokenFile, token, { mode: 0o600 });
     stops.push(() => rm(opts.dir, { recursive: true, force: true }));
 
-    // Port 0: app-server says the port it took ("listening on ws://<bind>:<port>").
+    // Port 0: app-server says the port it took ("listening on ws://<bind>:<port>"). On loopback alone: the front
+    // (codex-front.ts) is what the server reaches.
     const bind = opts.live?.bind ?? "127.0.0.1";
-    const app: ChildProcess = spawn(binary, ["app-server", "--listen", `ws://${bind}:0`, "--ws-auth", "capability-token", "--ws-token-file", tokenFile], {
+    const app: ChildProcess = spawn(binary, ["app-server", "--listen", "ws://127.0.0.1:0", "--ws-auth", "capability-token", "--ws-token-file", tokenFile], {
       cwd: opts.dir,
       env: { PATH: opts.path ?? "/usr/bin:/bin", HOME: home, CODEX_HOME: home, [keyEnv]: proxyKey, NO_COLOR: "1", RUST_LOG: "warn" },
       stdio: ["ignore", "pipe", "pipe"],
@@ -333,12 +383,39 @@ export async function startCodexAttach(opts: CodexAttachOptions): Promise<CodexA
       setTimeout(() => reject(new Error(`codex app-server did not listen in 30 s: ${tail.slice(-600)}`)), 30_000).unref();
     });
     app.stdout!.resume();
-    app.stderr!.resume();
+    // Its warnings and errors (RUST_LOG=warn) in the run's log, redacted, at most LOGGED lines: a failure inside the
+    // session (a TUI request it refused) is otherwise said nowhere.
+    let logged = 0;
+    let partial = "";
+    app.stderr!.on("data", (d: Buffer) => {
+      const lines = (partial + d.toString()).split("\n");
+      partial = lines.pop() ?? "";
+      for (const line of lines) {
+        if (!line.trim() || logged >= LOGGED) continue;
+        logged += 1;
+        log?.(`codex-attach app-server: ${(opts.redact ?? ((t: string) => t))(line).slice(0, 600)}${logged === LOGGED ? " (no more of its lines are kept)" : ""}`);
+      }
+    });
 
-    const handed = await opts.hand.put({ cli: "codex", port, token, ...(opts.live ? { host: opts.live.host } : {}) });
+    // The front: every message passes through, but a person's `!command`, which it runs in the box.
+    const front = await startCodexFront({
+      upstream: port,
+      bind,
+      model: bareModel(opts.model.model),
+      cwd: BOX_CWD,
+      run: async ({ argv, cwd, timeoutMs, env, maxOutput }) => {
+        const r = await call<{ exitCode: number | null; stdout: string; stderr: string; timedOut?: boolean }>(opts.client, "exec.run", { argv: [...argv], cwd, timeoutMs, ...(env ? { env } : {}), ...(maxOutput ? { maxOutput } : {}) });
+        return { exitCode: r.exitCode, stdout: unb64(r.stdout), stderr: unb64(r.stderr), timedOut: r.timedOut === true };
+      },
+      ...(opts.touch ? { touch: opts.touch } : {}),
+      ...(log ? { log } : {}),
+    });
+    stops.push(() => front.close());
+
+    const handed = await opts.hand.put({ cli: "codex", port: front.port, token, ...(opts.live ? { host: opts.live.host } : {}) });
     if (!handed) throw new Error("the run's claim is no longer this runner's: no session was handed over");
     stops.push(() => opts.hand.drop());
-    log?.(`codex-attach: Codex session for run ${opts.runId} on port ${port}`);
+    log?.(`codex-attach: Codex session for run ${opts.runId} on port ${front.port} (app-server on ${port})`);
 
     let stopped: Promise<void> | undefined;
     return {
