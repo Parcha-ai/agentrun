@@ -56,12 +56,16 @@ test("scan, list, discard, rescan, create: the agent is made from the files its 
   const scout = await api("GET", `/agents/${started.body.agent_id}`);
   assert.equal(scout.body.template?.id, "agent-scout", "the scout is the bundled package's agent");
   assert.equal(scout.body.definition.checkout, "repository");
+  // The scan runs at medium under the package's $5.00 budget, the cap the Suggested page states.
+  assert.deepEqual([scout.body.definition.thinking, scout.body.definition.max_cost_usd], ["medium", 5]);
   const run = await api("GET", `/runs/${started.body.run_id}`);
   assert.match(JSON.stringify(run.body), /Scan https:\/\/github\.com\/faux-org\/demo for the places in its app/);
 
   const listed = await scanned(api, REPO);
   const repo = listed.repositories.find((r) => r.repo === REPO);
   assert.equal(repo.scan.status, "completed", JSON.stringify(repo.scan));
+  const ran = await api("GET", `/runs/${started.body.run_id}`);
+  assert.equal(ran.body.cost?.cap_usd, 5, "the scan ran under the package's budget");
   assert.equal(repo.scan.app, "A help desk and billing app for small shops.");
   // The scan read a checkout the server made of the fake's repository, on this machine: its commit is the answer's.
   assert.match(repo.scan.commit ?? "", /^[0-9a-f]{40}$/, "the run was checked out a commit");
