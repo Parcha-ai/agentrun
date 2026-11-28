@@ -167,3 +167,16 @@ test("on a desktop with exec off, a finished script's answer tells the file it w
   assert.ok(existsSync(join(desktopDisk, NAME)), "it is on the desktop's own disk");
   await run.end();
 });
+
+test("on a desktop with exec off, a script that fails after writing a file tells the file after its own output, ahead of its failure, in JavaScript and in Python", async () => {
+  const { run } = await execOff();
+  const script = codemodeOver(run, run.hostTools(run.kindTools, { writes: true }));
+  const js = await script(`console.log('writing');\nawait computer.files.write('/workspace/${NAME}', ${JSON.stringify(DATA)});\nthrow new Error('then it broke');`);
+  assert.equal(js.isError, true, js.text);
+  assert.equal(js.text, `writing\n${OWN_DISK} ${KEEP}\nThe script failed: then it broke`);
+  const py = await script(`${PY_SCRIPT.replace('\nreturn "saved"', "")}\nraise ValueError("then it broke")`, "python");
+  assert.equal(py.isError, true, py.text);
+  assert.ok(py.text.startsWith(`${OWN_DISK} ${KEEP}\nThe script failed: `), py.text);
+  assert.match(py.text, /ValueError: then it broke/, py.text);
+  await run.end();
+});
