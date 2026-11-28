@@ -13,13 +13,14 @@
 import { dirname, join } from "node:path";
 import type { Context } from "@earendil-works/chord/context";
 import { stopRunWith } from "../paid-calls.js";
-import { ATTACH_CLIS, CODEX_TUI_FLAG, dropAgentAttach, putAgentAttach, type AttachHandover } from "../agent-attach.js";
+import { CODEX_TUI_FLAG, dropAgentAttach, putAgentAttach, type AttachHandover } from "../agent-attach.js";
 import { BACKGROUND_CONTEXT } from "@earendil-works/chord/context";
 import { defineExtension, type Extension, ROOT_CONVERSATION_ID, type ToolExecutionApi, type ToolRegistration } from "@earendil-works/pi-durable";
 import { type CapModel, type CapRefused, checkRaise, followUpOf, freeRequestLimitOf, maxRequestsOf, parkOf, planCapModel } from "@parcha/agentrun-kernel/kernel/cap";
 import { inspectWorkflow, type Workflow } from "@parcha/agentrun-dsl";
 import type { AdapterFacts, BeforeRequest, HostTool, ModelPort, NestedCalls, Refusal, SessionSpec, Wire } from "@parcha/agentrun-kernel";
 import type { ComputerClient } from "@parcha/agentrun-computer";
+import { CODEX_CLI } from "../attach-clis.js";
 import { factsOf } from "../harness-table.js";
 import { decisionProvidersIn } from "../decisions.js";
 import type { Approvals } from "../approvals.js";
@@ -1369,7 +1370,7 @@ export function agentAttachesOf(store: Pick<Store, "agentAttaches">, sealKey: Bu
       cut.hold([handover.token]);
       return sealKey ? putAgentAttach(store, sealKey, claim, handover) : heldOrThrow("an attach session's hand-over").agentAttachPut(handover);
     },
-    drop: () => (sealKey ? dropAgentAttach(store, claim, "codex") : heldOrThrow("an attach session's drop").agentAttachDrop("codex")),
+    drop: () => (sealKey ? dropAgentAttach(store, claim, CODEX_CLI) : heldOrThrow("an attach session's drop").agentAttachDrop(CODEX_CLI)),
   };
 }
 
@@ -1377,7 +1378,7 @@ export function agentAttachesOf(store: Pick<Store, "agentAttaches">, sealKey: Bu
  *  held (and its model not refused), a sandbox's, its model on a Responses route sent with a bearer (Codex's wire), and the
  *  runner opts in. */
 export function attachCodex(launch: Pick<RunLaunch, "hold">, held: boolean, computerKind: string | undefined, route: Pick<ModelRoute, "provider">, env: NodeJS.ProcessEnv | undefined): boolean {
-  return launch.hold?.tui === "codex" && ATTACH_CLIS.includes("codex") && held && computerKind === "sandbox" && route.provider.api === "openai-responses" && route.provider.auth !== "x-api-key" && env?.[CODEX_TUI_FLAG] === "1";
+  return launch.hold?.tui === CODEX_CLI && held && computerKind === "sandbox" && route.provider.api === "openai-responses" && route.provider.auth !== "x-api-key" && env?.[CODEX_TUI_FLAG] === "1";
 }
 
 /** `tool` with its answer's text, and a throw's message, cut by `cut` (the run's one redactor). A web call's answer is cut

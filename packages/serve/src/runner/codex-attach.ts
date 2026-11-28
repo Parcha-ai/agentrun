@@ -26,6 +26,7 @@ import { WebSocketServer, type WebSocket } from "ws";
 import type { ComputerClient } from "@parcha/agentrun-computer";
 import type { ModelProxyHooks, ProviderPolicy } from "@parcha/agentrun-kernel/host";
 import type { AttachHandover } from "../agent-attach.js";
+import { CODEX_CLI } from "../attach-clis.js";
 import { startCodexFront } from "./codex-front.js";
 
 export { CODEX_TUI_FLAG } from "../agent-attach.js";
@@ -432,7 +433,7 @@ export async function startCodexAttach(opts: CodexAttachOptions): Promise<CodexA
     });
     stops.push(() => front.close());
 
-    const handed = await opts.hand.put({ cli: "codex", port: front.port, token, ...(opts.live ? { host: opts.live.host } : {}) });
+    const handed = await opts.hand.put({ cli: CODEX_CLI, port: front.port, token, ...(opts.live ? { host: opts.live.host } : {}) });
     if (!handed) throw new Error("the run's claim is no longer this runner's: no session was handed over");
     stops.push(() => opts.hand.drop());
     log?.(`codex-attach: Codex session for run ${opts.runId} on port ${front.port} (app-server on ${port})`);
