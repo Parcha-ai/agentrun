@@ -19,6 +19,8 @@ import { defineExtension, type Extension, ROOT_CONVERSATION_ID, type ToolExecuti
 import { type CapModel, type CapRefused, checkRaise, followUpOf, freeRequestLimitOf, maxRequestsOf, parkOf, planCapModel } from "@parcha/agentrun-kernel/kernel/cap";
 import { inspectWorkflow, type Workflow } from "@parcha/agentrun-dsl";
 import type { AdapterFacts, BeforeRequest, HostTool, ModelPort, NestedCalls, Refusal, SessionSpec, Wire } from "@parcha/agentrun-kernel";
+import type { ModelProxyHooks } from "@parcha/agentrun-kernel/host";
+import type { AttachTouch } from "./codex-attach.js";
 import type { ComputerClient } from "@parcha/agentrun-computer";
 import { CODEX_CLI } from "../attach-clis.js";
 import { factsOf } from "../harness-table.js";
@@ -708,57 +710,6 @@ async function adapterSpec(launch: RunLaunch, run: AdapterRun, deps: AdapterSpec
   // The claim's MCP goes to the loop, which lets it go; a build that throws lets it go itself.
   holds.hold({ passed: mcp });
 
-  // The run's computer, from the one shared claim-time function (the CLI spec takes the same): none for a runner place, a
-  // Docker container for a sandbox, under the claim's epoch (the one fence). It throws computer_unavailable (nothing made)
-  // when the computer cannot be had: the run fails in its words.
-  const claimSignal = run.stopped ?? run.signal;
-  // An earlier claim's deny turned the run's computer off for the run (computerTurnedOff): this claim starts none, and
-  // ends the one a park kept, its mount with it, before the run's tools touch its folder (turnedOff).
-  const offAlready = await computerTurnedOff(deps.journal(claim), context);
-  const computer = await deps.computerForClaim(
-    // The runner holding the claim (its name, its presence incarnation): a computer a park keeps that only it can reach
-    // again is pinned to it.
-    { runId: claim.runId, epoch: claim.epoch, claim, agentId: runRow.agentId, revisionId: runRow.revisionId, place: launch.place, ...(run.incarnation ? { holder: { runner: claim.runner, incarnation: run.incarnation } } : {}) },
-    deps.store,
-    // revokeMount removes the run's Archil mount credential when the computer is released (and if a start fails after a mint);
-    // the run's end revokes it too (below), so it goes on every outcome even when no computer is made. Idempotent. What
-    // became of the agent's own computer (a persistent setting) is said on the run's timeline.
-    // A person's stop ends the claim's waits at once: a first image pull or registration (Agent37's runs minutes) among them.
-    // Whether an earlier claim made the run a computer of its own is the run's journal's to say (hadComputer): a later
-    // claim's is a new one whatever ended the earlier claim (a lost runner, a server's stop, a park past its keep). The
-    // computer a park kept, attached again, brings its mount credential with it (inheritMount): none is minted. A park's
-    // row names the disk that credential is on (mountDisk), asked only at the park: a run's own process hands its claim to
-    // its runner, whose computerForClaim asks its own Archil claim. A recording of its screen (computer.record) goes in
-    // the run's recordings folder, beside its folder, said on its timeline.
-    { ...deps.computerDeps, mode, noExec, workspace: ws.workspace, sealKey: deps.sealKey, ...(offAlready ? { turnedOff: offAlready } : {}), recordings: { folder: recordingsFolder(deps.data, runRow.agentId, claim.runId), say: (words) => run.phase?.(words) }, hadComputer: () => hadComputer(deps.journal(claim), context), stopRun: stopRunWith((refusal) => run.ledger.pause(refusal)), ...(run.ledger ? { compute: { ledger: { paid: run.ledger.paid, pause: (refusal: Refusal) => run.ledger.pause(refusal), judges: () => run.ledger.judges?.() ?? true }, env: deps.env } } : {}), ...(claimSignal ? { signal: claimSignal } : {}), ...(archil ? { revokeMount: () => archil.revoke(), inheritMount: () => archil.inherit(), mountDisk: () => archil.disk.id } : {}), ...(run.phase ? { onImageWait: (making, image) => run.phase?.(imageWaitWords(making, image)), onStarting: (said) => run.phase?.(computerStartingWords(said)), onConnected: (said) => run.phase?.(computerReadyWords(said)), onComputerNote: (words) => run.phase?.(words) } : {}) },
-  );
-
-  // The run's shell is its computer's (600 s) where one mounts its folder; with none, Archil's serverless exec in Mode 2
-  // (295 s), and in Mode 1 none at all: no bash family, its folder being one of this server's own (run-tools.ts).
-  // A desktop's or a phone's hold (the person's take-over) wraps its ports: a call made while the person holds it waits,
-  // and the agent's hand-over (computer_request_handoff) asks the person through it.
-  holds.hold({ computer });
-  const loopComputer = loopComputerOf(computer.computer, computer.held, computer.made);
-  const heldComputer = heldSpecOf(launch, loopComputer);
-  // Under the agent's bash policy, its shell's environment is the policy's too (bash-read-only.ts policyEnv).
-  const bashPolicy = bashPolicyOf(body.toolSettings);
-  // The computer's tools are the run's own host tools, as on every harness: the host's codemode (meta-tools.ts) calls them
-  // as `tools.<name>`, each a nested call, gated and recorded as the model's own call is. A computer that replaced an
-  // earlier claim's holds its acts to what it showed.
-  const tools = await runTools(ws.workspace, computer.computer, { mode, noExec, context, ...(computer.hold ? { hold: computer.hold } : {}), ...(bashPolicy === undefined ? {} : { bashPolicy }), ...(computer.replaced ? { replaced: true } : {}) });
-  filedIn = tools.workspace;
-  // The ToolHost's tools (web_save, uploads) and monid write in the run's files where the MCP files, for the same reason.
-  const written = mode === 2 ? tools.workspace : ws.workspace;
-  let remoteProjectCapture = false;
-  holds.hold({ tools: { end: () => remoteProjectCapture ? Promise.resolve() : tools.end() } });
-  // On an Archil region with no serverless exec, the checkout now: in the computer that mounts the run's folder, through
-  // its own exec, writing through its mount, where this claim started it (ClaimComputer.fresh); with none, or one an
-  // earlier claim or another run had, the run is told why there is none (pr-checkout.ts).
-  if (body.checkout && noExec !== undefined) {
-    checkout = await checkoutWhereNoExec(deps, claim.runId, tools.shell === "computer" ? { workspace: tools.workspace, fresh: computer.fresh === true } : undefined, noExec, launch, cut, claimSignal, (part) => holds.hold({ checkout: part }), body.checkout, (words) => run.phase?.(words));
-    holds.hold({ checkout });
-  }
-
   // The run's model route: its model through routeOf (NEVER re-resolved — the launch's model, pinned at start), the catalog
   // price with tiers for the cap, and the proxy's price (pi-ai calculateCost, tiered).
   // pi speaks both of main's wires: an OpenAI-family model's route is OpenAI's Responses itself.
@@ -786,6 +737,107 @@ async function adapterSpec(launch: RunLaunch, run: AdapterRun, deps: AdapterSpec
   // takes no learning step (below).
   const route = heldRefusal !== undefined ? heldRefusedRoute(heldModelOf(body.model), heldRefusal) : await deps.routeOf(modelAskOf(launch.model, body.model), modelEnv, "default", PI_WIRES, undefined, cut);
   await planBeforeRun(modelEnv, route.provider.plan ? { provider: PLAN_PROVIDER } : undefined);
+  const startAttach = async (client: ComputerClient | Promise<ComputerClient>, hooks: ModelProxyHooks, touch: AttachTouch) => {
+    const { startCodexAttach } = await import("./codex-attach.js");
+    const live = await claimLiveAt(deps, claim.runId);
+    return startCodexAttach({
+      runId: claim.runId,
+      client,
+      dir: join(scratchFolder(deps.data, runRow.agentId, claim.runId), "harness", String(claim.epoch), "codex-attach"),
+      model: { model: route.model, origin: route.provider.origin, credential: route.provider.credential, ...(route.provider.plan ? { plan: true } : {}), ...(route.price ? { price: route.price } : {}), ...(route.fetch ? { fetch: route.fetch } : {}), ...(route.provider.headers ? { headers: route.provider.headers } : {}) },
+      hooks,
+      ...(launch.effort !== undefined ? { effort: launch.effort } : {}),
+      ...(live ? { live: { host: live.host, bind: live.bind } } : {}),
+      hand: agentAttachesOf(deps.store, deps.sealKey, claim, cut),
+      touch,
+      ...(process.env.PATH ? { path: process.env.PATH } : {}),
+      redact: cut,
+      log: (line) => console.error(`agentrun-serve runner: ${line}`),
+    });
+  };
+  // EXPERIMENTAL (codex-attach.ts): a held sandbox run's Codex session (hold_tui) starts here, before its computer is
+  // made: the TUI attaches while the box is made, and only its thread waits for the box. The session's booking and the
+  // hold's count are the loop's, bound when the loop takes the session (attachSession, lateBound); its box client is the
+  // computer's once made. A session the loop never takes is stopped at the spec's release; one whose computer is never
+  // made, or turns out no sandbox, stops then (a box that never comes).
+  const earlyCodexAttach = async () => {
+    const { lateBound } = await import("./codex-attach.js");
+    const bound = lateBound();
+    let boxed!: (client: ComputerClient) => void;
+    let noBox!: (error: unknown) => void;
+    const client = new Promise<ComputerClient>((resolve, reject) => ((boxed = resolve), (noBox = reject)));
+    client.catch(() => undefined);
+    const session = startAttach(client, bound.hooks, bound.touch);
+    // A start that fails is the loop's to say (attachSession), or nobody's when the loop never takes it.
+    session.catch(() => undefined);
+    return { bound, session, boxed, noBox };
+  };
+  const early = attachCodex(launch, launch.hold !== undefined && heldRefusal === undefined, launch.place.mode === "sandbox" ? "sandbox" : undefined, route, deps.env) ? await earlyCodexAttach() : undefined;
+  if (early) holds.hold({ attach: { stop: () => early.session.then((session) => session.stop(), () => undefined) } });
+  const guardedComputer = async <T,>(making: () => T | Promise<T>): Promise<T> => {
+    try {
+      return await making();
+    } catch (error) {
+      early?.noBox(error);
+      throw error;
+    }
+  };
+  // The run's computer, from the one shared claim-time function (the CLI spec takes the same): none for a runner place, a
+  // Docker container for a sandbox, under the claim's epoch (the one fence). It throws computer_unavailable (nothing made)
+  // when the computer cannot be had: the run fails in its words.
+  const claimSignal = run.stopped ?? run.signal;
+  // An earlier claim's deny turned the run's computer off for the run (computerTurnedOff): this claim starts none, and
+  // ends the one a park kept, its mount with it, before the run's tools touch its folder (turnedOff).
+  const offAlready = await computerTurnedOff(deps.journal(claim), context);
+  const computer = await guardedComputer(() => deps.computerForClaim(
+    // The runner holding the claim (its name, its presence incarnation): a computer a park keeps that only it can reach
+    // again is pinned to it.
+    { runId: claim.runId, epoch: claim.epoch, claim, agentId: runRow.agentId, revisionId: runRow.revisionId, place: launch.place, ...(run.incarnation ? { holder: { runner: claim.runner, incarnation: run.incarnation } } : {}) },
+    deps.store,
+    // revokeMount removes the run's Archil mount credential when the computer is released (and if a start fails after a mint);
+    // the run's end revokes it too (below), so it goes on every outcome even when no computer is made. Idempotent. What
+    // became of the agent's own computer (a persistent setting) is said on the run's timeline.
+    // A person's stop ends the claim's waits at once: a first image pull or registration (Agent37's runs minutes) among them.
+    // Whether an earlier claim made the run a computer of its own is the run's journal's to say (hadComputer): a later
+    // claim's is a new one whatever ended the earlier claim (a lost runner, a server's stop, a park past its keep). The
+    // computer a park kept, attached again, brings its mount credential with it (inheritMount): none is minted. A park's
+    // row names the disk that credential is on (mountDisk), asked only at the park: a run's own process hands its claim to
+    // its runner, whose computerForClaim asks its own Archil claim. A recording of its screen (computer.record) goes in
+    // the run's recordings folder, beside its folder, said on its timeline.
+    { ...deps.computerDeps, mode, noExec, workspace: ws.workspace, sealKey: deps.sealKey, ...(offAlready ? { turnedOff: offAlready } : {}), recordings: { folder: recordingsFolder(deps.data, runRow.agentId, claim.runId), say: (words) => run.phase?.(words) }, hadComputer: () => hadComputer(deps.journal(claim), context), stopRun: stopRunWith((refusal) => run.ledger.pause(refusal)), ...(run.ledger ? { compute: { ledger: { paid: run.ledger.paid, pause: (refusal: Refusal) => run.ledger.pause(refusal), judges: () => run.ledger.judges?.() ?? true }, env: deps.env } } : {}), ...(claimSignal ? { signal: claimSignal } : {}), ...(archil ? { revokeMount: () => archil.revoke(), inheritMount: () => archil.inherit(), mountDisk: () => archil.disk.id } : {}), ...(run.phase ? { onImageWait: (making, image) => run.phase?.(imageWaitWords(making, image)), onStarting: (said) => run.phase?.(computerStartingWords(said)), onConnected: (said) => run.phase?.(computerReadyWords(said)), onComputerNote: (words) => run.phase?.(words) } : {}) },
+  ));
+
+  // The run's shell is its computer's (600 s) where one mounts its folder; with none, Archil's serverless exec in Mode 2
+  // (295 s), and in Mode 1 none at all: no bash family, its folder being one of this server's own (run-tools.ts).
+  // A desktop's or a phone's hold (the person's take-over) wraps its ports: a call made while the person holds it waits,
+  // and the agent's hand-over (computer_request_handoff) asks the person through it.
+  holds.hold({ computer });
+  const loopComputer = loopComputerOf(computer.computer, computer.held, computer.made);
+  const heldComputer = heldSpecOf(launch, loopComputer);
+  const attaching = attachCodex(launch, heldComputer !== undefined && heldRefusal === undefined, loopComputer?.kind, route, deps.env);
+  if (early) {
+    if (attaching) early.boxed((loopComputer as { client: ComputerClient }).client);
+    else early.noBox(new Error("the run's computer is no sandbox"));
+  }
+  // Under the agent's bash policy, its shell's environment is the policy's too (bash-read-only.ts policyEnv).
+  const bashPolicy = bashPolicyOf(body.toolSettings);
+  // The computer's tools are the run's own host tools, as on every harness: the host's codemode (meta-tools.ts) calls them
+  // as `tools.<name>`, each a nested call, gated and recorded as the model's own call is. A computer that replaced an
+  // earlier claim's holds its acts to what it showed.
+  const tools = await runTools(ws.workspace, computer.computer, { mode, noExec, context, ...(computer.hold ? { hold: computer.hold } : {}), ...(bashPolicy === undefined ? {} : { bashPolicy }), ...(computer.replaced ? { replaced: true } : {}) });
+  filedIn = tools.workspace;
+  // The ToolHost's tools (web_save, uploads) and monid write in the run's files where the MCP files, for the same reason.
+  const written = mode === 2 ? tools.workspace : ws.workspace;
+  let remoteProjectCapture = false;
+  holds.hold({ tools: { end: () => remoteProjectCapture ? Promise.resolve() : tools.end() } });
+  // On an Archil region with no serverless exec, the checkout now: in the computer that mounts the run's folder, through
+  // its own exec, writing through its mount, where this claim started it (ClaimComputer.fresh); with none, or one an
+  // earlier claim or another run had, the run is told why there is none (pr-checkout.ts).
+  if (body.checkout && noExec !== undefined) {
+    checkout = await checkoutWhereNoExec(deps, claim.runId, tools.shell === "computer" ? { workspace: tools.workspace, fresh: computer.fresh === true } : undefined, noExec, launch, cut, claimSignal, (part) => holds.hold({ checkout: part }), body.checkout, (words) => run.phase?.(words));
+    holds.hold({ checkout });
+  }
+
   // The run's models of other tiers, for its learned workflows' nodes of a tier (learnedTierRoutes, filled once the seed's
   // lay chose the workflows, below): read when the session opens (pi.ts options.tiers), each on a proxy of its own.
   const tierRoutes = new Map<string, ModelRoute>();
@@ -1162,25 +1214,14 @@ async function adapterSpec(launch: RunLaunch, run: AdapterRun, deps: AdapterSpec
     // EXPERIMENTAL (codex-attach.ts): a held sandbox run started with `hold_tui: "codex"` runs a live Codex session of its
     // own while it waits for its owner, for their Codex TUI to attach to: on the run's model route (a Responses one), its
     // tools in the run's computer. Only where the runner opts in too (CODEX_TUI_FLAG).
-    ...(attachCodex(launch, heldComputer !== undefined && heldRefusal === undefined, loopComputer?.kind, route, deps.env)
+    ...(attaching
       ? {
-          attachSession: async ({ hooks, touch }: { hooks: ModelPort; touch: { start(): void; end(at: number): void } }) => {
-            const { startCodexAttach } = await import("./codex-attach.js");
-            const live = await claimLiveAt(deps, claim.runId);
-            return startCodexAttach({
-              runId: claim.runId,
-              client: (loopComputer as { client: ComputerClient }).client,
-              dir: join(harnesses, String(claim.epoch), "codex-attach"),
-              model: { model: route.model, origin: route.provider.origin, credential: route.provider.credential, ...(route.provider.plan ? { plan: true } : {}), ...(route.price ? { price: route.price } : {}), ...(route.fetch ? { fetch: route.fetch } : {}), ...(route.provider.headers ? { headers: route.provider.headers } : {}) },
-              hooks: hooks as never,
-              ...(launch.effort !== undefined ? { effort: launch.effort } : {}),
-              ...(live ? { live: { host: live.host, bind: live.bind } } : {}),
-              hand: agentAttachesOf(deps.store, deps.sealKey, claim, cut),
-              touch,
-              ...(process.env.PATH ? { path: process.env.PATH } : {}),
-              redact: cut,
-              log: (line) => console.error(`agentrun-serve runner: ${line}`),
-            });
+          attachSession: async ({ hooks, touch }: { hooks: ModelPort; touch: AttachTouch }) => {
+            if (early) {
+              early.bound.bind(hooks as never, touch);
+              return early.session;
+            }
+            return startAttach((loopComputer as { client: ComputerClient }).client, hooks as never, touch);
           },
         }
       : {}),

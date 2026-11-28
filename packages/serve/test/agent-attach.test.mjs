@@ -12,7 +12,8 @@ import { raw } from "./store-target.mjs";
 import { dropAgentAttach, proxyAgentAttach, putAgentAttach, readAgentAttach } from "../dist/agent-attach.js";
 import { CODEX_TUI_FLAG } from "../dist/attach-clis.js";
 import { holdIssues, holdOf } from "../dist/computer-held.js";
-import { ATTACH_CODEX_INTEGRITY, ATTACH_CODEX_VERSION, attachPolicy, boxCodexScript, bridgeConnection, offeredToolNames, sessionConfig } from "../dist/runner/codex-attach.js";
+import { ATTACH_CODEX_INTEGRITY, ATTACH_CODEX_VERSION, attachPolicy, boxCodexScript, bridgeConnection, lateBound, offeredToolNames, sessionConfig, startCodexAttach } from "../dist/runner/codex-attach.js";
+import { SpecHolds } from "../dist/runner/spec-holds.js";
 import { attachCodex } from "../dist/runner/adapter-run-spec.js";
 import { RECORD_CHARS, quoted, startCodexFront, userShellRecord } from "../dist/runner/codex-front.js";
 import { WebSocket, WebSocketServer } from "ws";
@@ -432,11 +433,122 @@ test("the bridge to the box's exec-server sends the frames that came while a wri
       return { ok: true, value: {} };
     },
   };
-  bridgeConnection(ws, { client, runId: "r" }, "/opt/codex", new Set());
+  bridgeConnection(ws, { client, runId: "r" }, Promise.resolve({ client, codex: "/opt/codex" }), new Set());
   await new Promise((resolve) => setTimeout(resolve, 20));
   for (const frame of ["a1", "b2", "c3", "d4"]) ws.emit("message", Buffer.from(frame));
   await new Promise((resolve) => setTimeout(resolve, 450));
   stop();
   assert.equal(writes.join(""), "a1\nb2\nc3\nd4\n", "every frame, once, in order");
   assert.ok(writes.length <= 2, `${writes.length} writes for 4 frames sent at once: ${JSON.stringify(writes)}`);
+});
+
+// A session started beside its box's make (adapter-run-spec.ts, the early start): its client is a promise. A stand-in
+// app-server (a script that says where it listens, as Codex's does, and stays up) and a stand-in computer client.
+async function earlySession(t, client, seen = {}) {
+  const { mkdtempSync, writeFileSync, readFileSync, chmodSync, rmSync } = await import("node:fs");
+  const { join } = await import("node:path");
+  const { tmpdir } = await import("node:os");
+  const dir = mkdtempSync(join(process.env.TMPDIR ?? tmpdir(), "agentrun-early-attach-"));
+  seen.pidFile = join(dir, "app.pid");
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  const app = join(dir, "app-server");
+  writeFileSync(app, `#!${process.execPath}\nrequire("node:fs").writeFileSync(${JSON.stringify(join(dir, "app.pid"))}, String(process.pid));\nconsole.error("listening on ws://127.0.0.1:1");\nsetInterval(() => {}, 1000);\n`);
+  chmodSync(app, 0o755);
+  const told = { put: [], drop: 0 };
+  const logged = [];
+  const policy = () => ({ id: "codex", routes: [], keyOf: () => "", authHeaders: () => ({}), usageOf: () => undefined, apply: (b) => b });
+  const session = await startCodexAttach({
+    runId: "r",
+    client,
+    dir: join(dir, "claim"),
+    model: { model: "gpt-x", origin: "http://127.0.0.1:9", credential: () => "k" },
+    hooks: { beforeRequest: async () => ({}), afterRequest: async () => {} },
+    hand: { put: async (handover) => (told.put.push(handover), true), drop: async () => void (told.drop += 1) },
+    binary: app,
+    boxBinary: "/opt/codex",
+    policy,
+    log: (line) => logged.push(line),
+  });
+  const bridge = /url = "(ws:\/\/[^"]+)"/.exec(readFileSync(join(dir, "claim", "codex-home", "environments.toml"), "utf8"))[1];
+  const appPid = Number(readFileSync(join(dir, "app.pid"), "utf8"));
+  return { session, told, logged, bridge, appPid };
+}
+const alive = (pid) => { try { process.kill(pid, 0); return true; } catch { return false; } };
+const until = async (what, ms = 3_000) => { for (const end = Date.now() + ms; Date.now() < end; await new Promise((r) => setTimeout(r, 10))) if (what()) return true; return what(); };
+
+test("a session whose box is still being made hands over at once; its environment's frames wait for the box, then go to its exec-server in order", { timeout: 30_000 }, async (t) => {
+  let boxed;
+  const calls = [];
+  const client = {
+    async call(method, params) {
+      calls.push(method === "process.write" ? `write ${Buffer.from(params.data, "base64").toString("utf8")}` : method === "process.start" ? `start ${params.argv[0]}` : method);
+      if (method === "process.start") return { ok: true, value: { id: "p1" } };
+      if (method === "process.read") return new Promise(() => {});
+      return { ok: true, value: {} };
+    },
+  };
+  const { session, told, bridge } = await earlySession(t, new Promise((resolve) => (boxed = resolve)));
+  t.after(() => session.stop());
+  assert.equal(told.put.length, 1, "the session was handed over before its box was made");
+  const ws = new WebSocket(bridge);
+  await once(ws, "open");
+  ws.send('{"id":1,"method":"initialize"}');
+  ws.send('{"method":"initialized"}');
+  await new Promise((resolve) => setTimeout(resolve, 100));
+  assert.deepEqual(calls, [], "nothing reaches a box that is not there");
+  boxed(client);
+  assert.ok(await until(() => calls.join("").includes("initialized")), JSON.stringify(calls));
+  assert.deepEqual(calls.filter((c) => c !== "process.read"), ["start /opt/codex", 'write {"id":1,"method":"initialize"}\n{"method":"initialized"}\n']);
+  ws.close();
+});
+
+test("a session whose box never comes stops: its app-server ends, its hand-over is dropped, and its environment's connection closes", { timeout: 30_000 }, async (t) => {
+  let fail;
+  const { told, logged, bridge, appPid } = await earlySession(t, new Promise((_, reject) => (fail = reject)));
+  const ws = new WebSocket(bridge);
+  await once(ws, "open");
+  const closed = once(ws, "close");
+  assert.ok(alive(appPid));
+  fail(new Error("computer_unavailable: no box"));
+  await closed;
+  assert.ok(await until(() => told.drop === 1 && !alive(appPid)), `drop ${told.drop}, app-server alive ${alive(appPid)}`);
+  assert.ok(logged.some((line) => /the session has no box \(computer_unavailable: no box\): it stops/.test(line)), logged.join("\n"));
+});
+
+test("a session whose box fails while it starts throws, and leaves nothing running", { timeout: 30_000 }, async (t) => {
+  const { readFileSync, existsSync } = await import("node:fs");
+  const seen = {};
+  await assert.rejects(earlySession(t, Promise.reject(new Error("no box")), seen), /the session has no box: it stopped/);
+  // Its app-server may have started before the stop (the stop then ends it), or never.
+  if (existsSync(seen.pidFile)) assert.ok(await until(() => !alive(Number(readFileSync(seen.pidFile, "utf8")))), "its app-server still runs");
+});
+
+test("lateBound: a model request waits for the loop's booking; the hold's count is kept until the bind and given in order", async () => {
+  const late = lateBound();
+  const seen = [];
+  late.touch.start();
+  late.touch.end(5);
+  late.touch.start();
+  assert.equal(late.hooks.note?.("m"), undefined, "no note before the loop has one");
+  let admitted = false;
+  const asked = late.hooks.beforeRequest({ model: "m" }).then((ticket) => ((admitted = true), ticket));
+  await new Promise((resolve) => setTimeout(resolve, 20));
+  assert.equal(admitted, false, "the request waits for the booking");
+  late.bind(
+    { beforeRequest: async (r) => (seen.push(`before ${r.model}`), "ticket"), afterRequest: async (u, ticket) => void seen.push(`after ${ticket}`), note: () => "wrap up" },
+    { start: () => seen.push("start"), end: (at) => seen.push(`end ${at}`) },
+  );
+  assert.equal(await asked, "ticket");
+  await late.hooks.afterRequest({}, "ticket");
+  late.touch.end(9);
+  assert.equal(late.hooks.note?.("m"), "wrap up");
+  assert.deepEqual(seen, ["start", "end 5", "start", "before m", "after ticket", "end 9"]);
+});
+
+test("a spec's release stops its early Codex session before it lets the computer go", async () => {
+  const order = [];
+  const holds = new SpecHolds();
+  holds.hold({ attach: { stop: async () => void order.push("attach") }, computer: { release: async () => void order.push("computer") } });
+  await holds.release();
+  assert.deepEqual(order, ["attach", "computer"]);
 });

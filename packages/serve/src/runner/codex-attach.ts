@@ -50,8 +50,10 @@ export type CodexAttachModel = {
 
 export type CodexAttachOptions = {
   readonly runId: string;
-  /** The run's computer (a sandbox), its protocol client. */
-  readonly client: ComputerClient;
+  /** The run's computer (a sandbox), its protocol client, or its promise while the computer is still being made: the
+   *  session starts without it (the TUI attaches and its thread waits for the box), and every call into the box waits for
+   *  it. One that never comes (its promise rejects) stops the session, said in the run's log. */
+  readonly client: ComputerClient | Promise<ComputerClient>;
   /** A private folder of this claim's (the harness's scratch): CODEX_HOME, the token file. Removed at the stop. */
   readonly dir: string;
   readonly model: CodexAttachModel;
@@ -63,7 +65,7 @@ export type CodexAttachOptions = {
   /** The session handed over under the run's claim, and taken back (agent-attach.ts; held.ts in a run's own process). */
   readonly hand: { put(handover: AttachHandover): Promise<boolean>; drop(): Promise<void> };
   /** The hold's count: a box connection keeps the hold from lapsing (held-run.ts callStarted / callEnded). */
-  readonly touch?: { start(): void; end(at: number): void };
+  readonly touch?: AttachTouch;
   /** The PATH Codex runs with. */
   readonly path?: string;
   /** The run's one redactor: a provider's own words in an error pass through it. */
@@ -161,8 +163,9 @@ async function boxCodex(client: ComputerClient, version: string, integrity: Read
 
 /** One environment connection of Codex's = one exec-server in the box, its stdio relayed line by line to WebSocket
  *  frames (both sides speak newline-delimited JSON-RPC). The box's process is killed when the connection ends. */
-export function bridgeConnection(ws: WebSocket, opts: CodexAttachOptions, codexInBox: string, live: Set<() => Promise<void>>): void {
-  const { client, log } = opts;
+export function bridgeConnection(ws: WebSocket, opts: CodexAttachOptions, box: Promise<{ client: ComputerClient; codex: string }>, live: Set<() => Promise<void>>): void {
+  const { log } = opts;
+  let client: ComputerClient | undefined;
   let id: string | undefined;
   let closed = false;
   // The frames not yet written: those before the process's start, and those that came while a write was on its way.
@@ -175,7 +178,7 @@ export function bridgeConnection(ws: WebSocket, opts: CodexAttachOptions, codexI
     live.delete(end as never);
     log?.(`codex-attach: the box's exec-server ${id ?? "-"} ends (${why})`);
     // exec-server ignores TERM in some boxes: KILL, at once (its state is Codex's to rebuild on a new connection).
-    if (id) await call(client, "process.signal", { id, signal: "KILL" }).catch(() => undefined);
+    if (id && client) await call(client, "process.signal", { id, signal: "KILL" }).catch(() => undefined);
     if (ws.readyState === ws.OPEN || ws.readyState === ws.CONNECTING) ws.close();
     opts.touch?.end(Date.now());
   };
@@ -183,7 +186,7 @@ export function bridgeConnection(ws: WebSocket, opts: CodexAttachOptions, codexI
   // One write at a time, in order, each with every frame queued since the last: a write is a round trip to the box (over
   // E2B an HTTP request to envd), so the requests app-server sends at once go together rather than one round trip each.
   const flush = async () => {
-    if (writing || !id) return;
+    if (writing || !id || !client) return;
     writing = true;
     try {
       while (queued.length && !closed) {
@@ -203,14 +206,18 @@ export function bridgeConnection(ws: WebSocket, opts: CodexAttachOptions, codexI
   ws.on("close", () => void end("connection closed"));
   void (async () => {
     try {
-      ({ id } = await call<{ id: string }>(client, "process.start", { argv: [codexInBox, "exec-server", "--listen", "stdio"], cwd: BOX_CWD, stdin: true }));
+      // The box, once it is made: frames come before it and wait in the queue.
+      const made = await box;
+      if (closed) return;
+      client = made.client;
+      ({ id } = await call<{ id: string }>(client, "process.start", { argv: [made.codex, "exec-server", "--listen", "stdio"], cwd: BOX_CWD, stdin: true }));
       log?.(`codex-attach: the box's exec-server ${id} started`);
-      if (closed) return void (await call(client, "process.signal", { id, signal: "KILL" }).catch(() => undefined));
+      if (closed) return void (await call(made.client, "process.signal", { id, signal: "KILL" }).catch(() => undefined));
       void flush();
       let offset = 0;
       let pending = "";
       while (!closed) {
-        const r = await call<{ data: string; nextOffset: number; exited: boolean }>(client, "process.read", { id, stream: "stdout", offset, waitMs: 25_000 });
+        const r = await call<{ data: string; nextOffset: number; exited: boolean }>(made.client, "process.read", { id, stream: "stdout", offset, waitMs: 25_000 });
         offset = r.nextOffset;
         if (r.data) {
           pending += unb64(r.data);
@@ -230,6 +237,41 @@ export function bridgeConnection(ws: WebSocket, opts: CodexAttachOptions, codexI
       await end((e as Error).message);
     }
   })();
+}
+
+/** The hold's count: a call into the box started, and one ended (at its time). */
+export type AttachTouch = { start(): void; end(at: number): void };
+
+/** The loop's booking (`hooks`) and the hold's count (`touch`) for a session started before the loop has them (a session
+ *  started beside its box's make): bound once, by `bind`. Until then a model request waits for the booking (its
+ *  `beforeRequest`), the host has no note for one, and the count's calls are kept and given to it in order at the bind. */
+export function lateBound(): { readonly hooks: ModelProxyHooks; readonly touch: AttachTouch; bind(hooks: ModelProxyHooks, touch?: AttachTouch): void } {
+  let bound: ModelProxyHooks | undefined;
+  let counted: AttachTouch | undefined;
+  let bindNow!: (hooks: ModelProxyHooks) => void;
+  const booking = new Promise<ModelProxyHooks>((resolve) => (bindNow = resolve));
+  const kept: (["start"] | ["end", number])[] = [];
+  return {
+    hooks: {
+      beforeRequest: async (request) => (await booking).beforeRequest(request),
+      afterRequest: async (usage, ticket, ended) => (await booking).afterRequest(usage, ticket, ended),
+      responded: async (ids, ticket) => (await booking).responded?.(ids, ticket),
+      note: (model, request) => bound?.note?.(model, request),
+      noteReturned: (note) => bound?.noteReturned?.(note),
+    },
+    touch: {
+      start: () => (counted ? counted.start() : void kept.push(["start"])),
+      end: (at) => (counted ? counted.end(at) : void kept.push(["end", at])),
+    },
+    bind(hooks, touch) {
+      if (bound) return;
+      bound = hooks;
+      bindNow(hooks);
+      if (!touch) return void kept.splice(0);
+      for (const [kind, at] of kept.splice(0)) kind === "start" ? touch.start() : touch.end(at);
+      counted = touch;
+    },
+  };
 }
 
 /** A model's own id, as Codex knows it: a gateway's `provider/model` route id without its provider. */
@@ -322,13 +364,27 @@ export async function startCodexAttach(opts: CodexAttachOptions): Promise<CodexA
   const stopAll = async () => {
     for (const stop of stops.splice(0).reverse()) await stop().catch(() => undefined);
   };
+  let stopped: Promise<void> | undefined;
+  const stopOnce = () => (stopped ??= (async () => {
+    await stopAll();
+    log?.("codex-attach: stopped");
+  })());
   try {
-    const [binary, codexInBox] = await Promise.all([
-      opts.binary ?? runnerCodex(opts.cache ?? join(homedir(), ".cache", "agentrun", "codex")),
-      opts.boxBinary ?? boxCodex(opts.client, version, ATTACH_CODEX_INTEGRITY),
-    ]);
+    // The box's Codex, found once the box is made, beside everything below: the session needs the box only for its
+    // thread, so the TUI attaches while the box is still being made.
+    const box = Promise.resolve(opts.client).then(async (client) => {
+      const codex = opts.boxBinary ?? (await boxCodex(client, version, ATTACH_CODEX_INTEGRITY));
+      log?.(`codex-attach: Codex ${version} in the box at ${codex}`);
+      return { client, codex };
+    });
+    // A box that never comes, or whose Codex cannot be had, stops the session (its TUI sees the connection end) rather
+    // than leaving its thread waiting.
+    box.catch((error: unknown) => {
+      log?.(`codex-attach: the session has no box (${(error as Error)?.message ?? String(error)}): it stops`);
+      void stopOnce();
+    });
+    const binary = opts.binary ?? (await runnerCodex(opts.cache ?? join(homedir(), ".cache", "agentrun", "codex")));
     log?.(`codex-attach: Codex ${version} on the runner at ${binary}`);
-    log?.(`codex-attach: Codex ${version} in the box at ${codexInBox}`);
 
     // The box bridge: Codex's only environment, on loopback (app-server is this process's child).
     const connections = new Set<() => Promise<void>>();
@@ -339,7 +395,7 @@ export async function startCodexAttach(opts: CodexAttachOptions): Promise<CodexA
       await new Promise<void>((resolve) => bridge.close(() => resolve()));
     });
     const bridgePort = (bridge.address() as AddressInfo).port;
-    bridge.on("connection", (ws) => bridgeConnection(ws, opts, codexInBox, connections));
+    bridge.on("connection", (ws) => bridgeConnection(ws, opts, box, connections));
 
     // The run's model proxy: the run's booking admits and books each request.
     const proxyKey = randomBytes(32).toString("base64url");
@@ -425,7 +481,7 @@ export async function startCodexAttach(opts: CodexAttachOptions): Promise<CodexA
       model: bareModel(opts.model.model),
       cwd: BOX_CWD,
       run: async ({ argv, cwd, timeoutMs, env, maxOutput }) => {
-        const r = await call<{ exitCode: number | null; stdout: string; stderr: string; timedOut?: boolean }>(opts.client, "exec.run", { argv: [...argv], cwd, timeoutMs, ...(env ? { env } : {}), ...(maxOutput ? { maxOutput } : {}) });
+        const r = await call<{ exitCode: number | null; stdout: string; stderr: string; timedOut?: boolean }>((await box).client, "exec.run", { argv: [...argv], cwd, timeoutMs, ...(env ? { env } : {}), ...(maxOutput ? { maxOutput } : {}) });
         return { exitCode: r.exitCode, stdout: unb64(r.stdout), stderr: unb64(r.stderr), timedOut: r.timedOut === true };
       },
       ...(opts.touch ? { touch: opts.touch } : {}),
@@ -438,13 +494,12 @@ export async function startCodexAttach(opts: CodexAttachOptions): Promise<CodexA
     stops.push(() => opts.hand.drop());
     log?.(`codex-attach: Codex session for run ${opts.runId} on port ${front.port} (app-server on ${port})`);
 
-    let stopped: Promise<void> | undefined;
-    return {
-      stop: () => (stopped ??= (async () => {
-        await stopAll();
-        log?.("codex-attach: stopped");
-      })()),
-    };
+    // Stopped while it started (its box never came): what started after that stop goes too (the catch below).
+    if (stopped) {
+      await stopped;
+      throw new Error("the session has no box: it stopped");
+    }
+    return { stop: stopOnce };
   } catch (error) {
     await stopAll();
     throw error;
