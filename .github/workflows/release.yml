@@ -21,7 +21,8 @@ concurrency:
 jobs:
   # The release's preconditions, checked once before anything else starts: the tag is a reviewed beta tag, the run was
   # dispatched at it, it is newer than what is out and is the version the manifests at it say, and the tagged commit passed
-  # every check main requires. Every other job needs it, so the jobs the npm-release approval holds (publish, pypi, box)
+  # every check main requires, and its tree is the one the release gate ran on (the release pull request's "Gated cut:"
+  # line). Every other job needs it, so the jobs the npm-release approval holds (publish, pypi, box)
   # all ask for it at the same moment and one approval covers them. Anyone with write access may dispatch the workflow;
   # the npm-release environment's required reviewers are the approval, and nothing here names a person.
   gate:
@@ -31,6 +32,7 @@ jobs:
     permissions:
       contents: read
       actions: read
+      pull-requests: read
     env:
       RELEASE_TAG: ${{ inputs.tag }}
     steps:
@@ -43,6 +45,8 @@ jobs:
         with:
           ref: ${{ inputs.tag }}
           persist-credentials: false
+          # The history under the tag, to name the commits the gated cut lacks.
+          fetch-depth: 0
       - name: Match the checkout to the provenance commit
         run: test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
       - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
@@ -59,6 +63,14 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
         run: node scripts/release-ci-gate.mjs
+      # The tag's tree is the tree of the commit the release gate passed on, the last "Gated cut: <sha>" line of the pull
+      # request merged as the tag's commit, or differs from it only in the release's own files. A refusal names the
+      # commits under the tag the gate never saw. Late changes/ fragments at the tag are named, not refused: the publish
+      # job's fold writes them into the release.
+      - name: The tag is the code the release gate ran on
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: node scripts/release-gated-cut.mjs --tag "$RELEASE_TAG"
 
   publish:
     needs: gate
@@ -139,11 +151,13 @@ jobs:
           # does not apply to a command substitution in a for-list, so a failed import there would run the loop zero times and pass.
           packages="$(node --input-type=module -e "import { releasePackages } from './scripts/release-preflight.mjs'; console.log(releasePackages.join(' '))")"
           [ -n "$packages" ] || { echo 'empty publish set' >&2; exit 1; }
-          # Every layer is published in dependency order (release-preflight.mjs's `releaseLayers`, one layer per line), back to
-          # back: npm accepts a package whose dependencies it does not show yet. Then every package published waits for the
-          # registry and is verified at once, so the release waits once, as long as its slowest package, not once per layer.
-          # A probe that is not an authoritative 404, or a failed publish, stops publishing there; what was published before it
-          # is still verified, so its receipts say what the registry holds, and the step fails.
+          # Every layer is published in dependency order (release-preflight.mjs's `releaseLayers`, one layer per line), and each
+          # package only once the registry lists every release package it pins: npm accepts a package whose dependencies it does
+          # not list yet, and lists a version minutes after it accepts it, a large archive later than a small one. In beta.67 and
+          # beta.68 the launcher, which pins serve exactly, was listed minutes before serve, and `npm i @parcha/agentrun` failed
+          # with ETARGET until serve was. Then every package published waits for the registry and is verified at once.
+          # A probe that is not an authoritative 404, pins the registry never lists, or a failed publish, stops publishing there;
+          # what was published before it is still verified, so its receipts say what the registry holds, and the step fails.
           published=()
           stopped=''
           layers="$(node --input-type=module -e "import { releaseLayers } from './scripts/release-preflight.mjs'; for (const layer of releaseLayers(process.argv[1].split(' '))) console.log(layer.join(' '))" "$packages")"
@@ -162,6 +176,11 @@ jobs:
               fi
               # Exit 3 means an authoritative registry 404. Unknown failures and
               # mismatched published bytes stop the release; they never publish.
+              if ! node scripts/verify-published.mjs --package "$package" --pins; then
+                status=1
+                stopped="the registry never listed the packages $package pins"
+                break 2
+              fi
               archive="$(node -p 'JSON.parse(require("node:fs").readFileSync(".release/release-plan.json", "utf8")).packages.find(entry => entry.directory === process.argv[1]).filename' "$package")"
               # Published as latest: npm's package page shows the README of the publish that carried the latest tag, and moving
               # latest later with dist-tag carries no README.

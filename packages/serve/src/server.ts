@@ -64,6 +64,7 @@ import { FAUX_EXA_ENV, FAUX_FIRECRAWL_ENV, FAUX_WEB_ENV, withHeld } from "./web-
 import { FAUX_MONID_ENV, MONID_KEY_ENV, monidReads, pinMonid, PRICED_BY_USAGE } from "./monid.js";
 import { FAUX_BROWSER_ENV, NODE_TOOLS, shellTools, toolingOf, toolOf, toolsView } from "./tools.js";
 import { ApiError, type InputIssue, invalid, sentence, unsupported } from "./errors.js";
+import { opensFiles, unreadFilesWarning } from "./run-manifest.js";
 import { deref, explain } from "./explain.js";
 import { HOME_HOST_OWNED } from "./files.js";
 import { DATA_ENV, syncDir, TOKEN_FILE, writeDurable } from "./server-fs.js";
@@ -267,7 +268,7 @@ import { agentComputerHoldKey } from "./workspace/agent-computer.js";
 import { sdkRunKey } from "./sdk/runs.js";
 import { waitEndedKey } from "./browser-wait-ended.js";
 import { browserHoldKey } from "./browser-hold.js";
-import { agentComputerOf, agentComputerView, agentDirName, agentFolder, agentHomeFolder, claimKinds, runFolder, scratchFolder, computerProviderFactories, computerProviderMakers, computerReadiness, dockerHostAddressesOf, isWorkspaceError, localWorkspace, reconcileAgentComputer, registryHere, runShellOf, serverRunWorkspace, type ShellPlace, storeLedger, type Workspace } from "./workspace/index.js";
+import { agentComputerOf, agentComputerView, agentDirName, agentFolder, agentHomeFolder, claimKinds, runFolder, scratchFolder, computerProviderFactories, computerProviderMakers, boxMaxTunnelsOf, computerReadiness, dockerHostAddressesOf, isWorkspaceError, localWorkspace, reconcileAgentComputer, registryHere, runShellOf, serverRunWorkspace, type ShellPlace, storeLedger, type Workspace } from "./workspace/index.js";
 import { keyReader } from "./key-meta.js";
 import { redacted } from "./key-refusal.js";
 
@@ -407,6 +408,9 @@ export type ServeOptions = {
   shareHost?: boolean;
   /** AGENTRUN_API_ONLY_MCP_ORIGINS, read as the environment's is (the serve README's API-only section); only with apiOnly. */
   apiOnlyMcpOrigins?: readonly string[];
+  /** AGENTRUN_API_ONLY_WORKSPACE_MCP_PUBLIC_HTTPS=1 (env-switch.ts WORKSPACE_MCP_PUBLIC_HTTPS_ENV): a workspace saves a
+   *  per_run MCP server at any public https origin, not only at apiOnlyMcpOrigins; only with apiOnly. Off by default. */
+  workspaceMcpPublicHttps?: boolean;
   /** AGENTRUN_WORKSPACE_TOKENS (workspace-scope.ts): the ids of the tokens whose every request must carry the
    *  AgentRun-Workspace header; only with apiOnly. */
   workspaceTokens?: readonly string[];
@@ -416,6 +420,9 @@ export type ServeOptions = {
   /** The run-keys setting (AGENTRUN_RUN_KEYS=1, run-keys.ts): a template's apply makes its agent though a tool key it
    *  declares is not set here, and a run of it that does not carry that key in `keys` is refused. */
   runKeys?: boolean;
+  /** The no-cost-words setting (AGENTRUN_NO_COST_WORDS=1): a served Timeline row's words say no cost, for a host that
+   *  prices runs its own way; each row's `usage` still carries it (TimelineOptions.costWords). */
+  noCostWords?: boolean;
   /** Another Archil control plane than the key's region's, and its fetch, and another maker of a disk's file API: a
    *  test's fakes, for the server's own Archil calls (a launch's disk read, the settings' test, an agent's disk removed,
    *  a deleted agent's run folder removed from a disk its launch named). */
@@ -679,6 +686,9 @@ export type Serve = { url: string; baseUrl: string; port: number; token: string;
   stopping(): { runs: number; boundMs: number };
   /** Resolves once every run's listing is current (run-listing.ts Lister.settled): for tests and benchmarks. */
   listingSettled(): Promise<void>;
+  /** The check a new revision of an agent in `workspace` (null: in none) gets before it is written (saveable), whatever
+   *  the request scope it is called in: for tests. */
+  saveable(revision: NewRevision, previous: RevisionRow | null, options: { workspace: string | null; toolsUnnamed?: boolean }): Promise<{ warnings: InputIssue[]; stamp: SaveStamp }>;
   /** Says in the store, until the stop, that the runner beside this server refused to claim any run, in `words` (its run
    *  isolation refused, cli.ts): while no runner that claims is there, a start is refused in them and the runs queued
    *  fail (runner/presence.ts). Once; a second call keeps the first. */
@@ -775,6 +785,11 @@ export const ROUTES: readonly Route[] = [
   { method: "GET", pattern: /^\/agents\/([^/]+)\/home\/files\/(.+)$/, name: "readHomeFile" },
   { method: "PUT", pattern: /^\/agents\/([^/]+)\/home\/files\/(.+)$/, name: "writeHomeFile" },
   { method: "DELETE", pattern: /^\/agents\/([^/]+)\/home\/files\/(.+)$/, name: "deleteHomeFile" },
+  // The contract's packed home and a run's kill: never served here (openapi.ts NOT_SERVED), so each answers 501 naming its
+  // capability (UNSUPPORTED), as quotes do, before any lookup.
+  { method: "GET", pattern: /^\/agents\/([^/]+)\/home$/, name: "exportHome", capability: "home.export" },
+  { method: "PUT", pattern: /^\/agents\/([^/]+)\/home$/, name: "importHome", capability: "home.import" },
+  { method: "POST", pattern: /^\/runs\/([^/]+)\/kill$/, name: "killRun", capability: "runs.kill" },
   { method: "GET", pattern: /^\/runs$/, name: "listAllRuns" },
   { method: "POST", pattern: /^\/runs$/, name: "createInlineRun" },
   { method: "GET", pattern: /^\/runs\/([^/]+)$/, name: "getRun" },
@@ -1113,7 +1128,7 @@ type Handed = { mcp?: RunMcpAuth; model?: string; keys?: RunKeys };
 
 /** The start-time switches a server takes as options (ServeOptions mcpLoopback, webhookPrivateTargets, and the API-only
  *  profile's MCP origins as the server holds them). */
-type SwitchedOn = { mcpLoopback: boolean; webhookPrivateTargets: boolean; apiOnlyMcpOrigins?: readonly string[] };
+type SwitchedOn = { mcpLoopback: boolean; webhookPrivateTargets: boolean; apiOnlyMcpOrigins?: readonly string[]; workspaceMcpPublicHttps?: boolean };
 /** Those switches as `env` sets them, the CLI's way, for a server whose options name neither. */
 const switchedOnBy = (env: NodeJS.ProcessEnv, options: { mcpLoopback?: boolean; webhookPrivateTargets?: boolean } = {}): SwitchedOn => ({
   mcpLoopback: options.mcpLoopback ?? env[MCP_ALLOW_LOOPBACK_ENV] === "1",
@@ -1396,6 +1411,8 @@ export async function startServe(options: ServeOptions): Promise<Serve> {
   dockerLimitsOf(process.env);
   // The Docker host's addresses an operator names (workspace/computer-deps.ts): a bad entry stops the start, in words.
   dockerHostAddressesOf(process.env);
+  // The cap on a Docker computer's egress proxy connections (workspace/computer-deps.ts): a bad value stops the start.
+  boxMaxTunnelsOf(process.env);
   // The Archil settings an operator sets (archil-settings.ts ARCHIL_SETTINGS_ENV): one set without the region, or a value
   // the PUT would refuse (no S3 URL for a region serve doesn't know), stops the start, in words naming each variable.
   archilSettingsFromEnv(process.env);
@@ -1636,7 +1653,10 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
   // The API-only profile's MCP origins, normalized as the environment's are (a list passed in code included), and held in
   // the store for every reader of a saved server there (mcp-api-only-origins.ts); removed when the profile is off.
   const apiOnlyMcpOrigins = options.apiOnly ? apiOnlyMcpOriginsFrom((options.apiOnlyMcpOrigins ?? []).join(",")) : [];
-  await holdApiOnlyMcpOrigins(store, options.apiOnly === true, apiOnlyMcpOrigins);
+  // And whether a workspace saves a per_run server at any public https origin (WORKSPACE_MCP_PUBLIC_HTTPS_ENV), held with
+  // the list, so each run's claim and every request to such a server reads it.
+  const workspaceMcpPublicHttps = options.apiOnly === true && options.workspaceMcpPublicHttps === true;
+  await holdApiOnlyMcpOrigins(store, options.apiOnly === true, apiOnlyMcpOrigins, workspaceMcpPublicHttps);
   // Said once at an API-only start: the per_run servers the token saved whose origin is off that list (with the setting
   // unset, every one, as on an upgrade whose operator has not listed them), whose runs are refused until it lists them.
   // Their names alone, never an address. Nothing is said when there are none.
@@ -1705,11 +1725,15 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
     if (workspace !== null && workspace !== undefined) for (const [key, meta] of mcpMeta) if (mcpRowWorkspace(key) === workspace) seen.set(key.slice(workspace.length + 1), meta);
     return new Map([...seen].sort(([a], [b]) => (a < b ? -1 : a > b ? 1 : 0)));
   };
+  /** The saved servers an agent's package reads: the operator's, the shared ones; a workspace's, its own alone (a shared
+   *  server is not the workspace's to read, so its package names it as one saved nowhere and carries nothing of it). */
+  const metaPackaged = (workspace: string | null | undefined = workspaceNow()): Map<string, McpMeta> =>
+    workspace === null || workspace === undefined ? metaSeen(workspace) : new Map([...metaSeen(workspace)].filter(([name]) => mcpMeta.has(mcpRowKey(name, workspace))));
   /** A server's listing to pin, from the row `server` means in `workspace` (the request's, unless an agent's is named):
    *  its workspace's own when it saved one, read there, else the shared one (read as the server's own work, which reaches
    *  the shared rows). */
-  const pinListingOf = (server: string, signal: AbortSignal, workspace: string | null | undefined = workspaceNow()) => {
-    const own = workspace !== null && workspace !== undefined && mcpMeta.has(mcpRowKey(server, workspace));
+  const pinListingOf = (server: string, signal: AbortSignal, workspace: string | null) => {
+    const own = workspace !== null && mcpMeta.has(mcpRowKey(server, workspace));
     return own ? inWorkspace(workspace, () => mcpServers.pinListing(server, signal)) : outsideWorkspace(() => mcpServers.pinListing(server, signal));
   };
   // Each saved server's tools in the harnesses' shape (the registry keeps input_schema; a bound tool takes inputSchema),
@@ -1805,7 +1829,7 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
   const isolation = await runIsolationOf(base, 1, () => {}).then(runIsolationName, () => "process" as const);
   // The start-time switches as this server was started: its options, else the CLI's variables. mcpLoopback is the
   // option alone, as everywhere it is read here (localInstall): the CLI sets it from AGENTRUN_MCP_ALLOW_LOOPBACK.
-  const switched: SwitchedOn = { mcpLoopback: options.mcpLoopback === true, webhookPrivateTargets: switchedOnBy(process.env, options).webhookPrivateTargets, apiOnlyMcpOrigins };
+  const switched: SwitchedOn = { mcpLoopback: options.mcpLoopback === true, webhookPrivateTargets: switchedOnBy(process.env, options).webhookPrivateTargets, apiOnlyMcpOrigins, workspaceMcpPublicHttps };
   const compose = (runner: RunnerShell = false) => askNeeds(capabilitiesWith(env, maxRuns, offers, learning, needs, settings.get(), boxOffers, toolKeys.refused(), runner, isolation, switched));
   const recompose = () => void (caps = compose());
   // What the offers held now were made from (offersInputs), and the latest probe: one a later probe overtook is dropped.
@@ -2555,7 +2579,7 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
   const localSources = new LocalSources(store, { secrets: () => [...serverSecrets(), sdkSecret, ...tokens.map(entry => entry.token)] });
   const sources = sourceService(store, sourceWorkspaces, async (entry, snapshot) => {
     const prepared = await prepareSource(snapshot, destinationPreparation(store, entry.agent.id, {
-      env: () => env, boxes: () => boxOffers, check: revision => saveable(revision),
+      env: () => env, boxes: () => boxOffers, check: async (revision) => saveable(revision, null, { workspace: (await store.agents.workspace(entry.agent.id)) ?? null }),
       // Readiness needs a successful probe, not capabilities' display fallback after a failed helper check.
       // A different runner repeats this prerequisite at claim, before its ownership helper changes any bytes/modes.
       projectExecution: async () => ({ isolation: runIsolationName(await runIsolationOf(base, 1, () => {})),
@@ -2724,7 +2748,7 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
   // The run timeline reader over the store (run-reads-over-store runTimelines): one change-numbered RowLog per run, synced
   // from its journal (store-reads) on each read, its view (viewOverStore) for status/state/cost and whether it is final.
   // The route frames the SSE around its `page`, which long-polls the journal, byte-identical to the old live run's page.
-  const servedTimelineDeps: ServedTimelineDeps = { serverSecrets, signIns, sealKey, keyEnv: () => withSavedGateway(own(withSecrets(process.env, "all", storedKeys)), savedGateway), statuses };
+  const servedTimelineDeps: ServedTimelineDeps = { serverSecrets, signIns, sealKey, keyEnv: () => withSavedGateway(own(withSecrets(process.env, "all", storedKeys)), savedGateway), statuses, ...(options.noCostWords ? { costWords: false } : {}) };
   const timelines = runTimelines({
     context: ctx,
     ...(options.timelinePollMs !== undefined ? { pollMs: options.timelinePollMs } : {}),
@@ -2952,10 +2976,19 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
       if (going) return going;
       going = (async () => {
         const mine = (await agents.list()).find((one) => one.template?.id === SCOUT_TEMPLATE && !one.agent.archivedAt);
-        if (mine) return mine.agent.id;
         const pkg = registry.get(SCOUT_TEMPLATE);
+        if (mine && (!pkg || mine.template?.version === pkg.version)) return mine.agent.id;
         if (!pkg) throw new ApiError("unavailable", `This server does not ship the ${SCOUT_TEMPLATE} template, which scans a repository.`);
-        return (await applyTemplate(pkg, { parameters: {} })).applied.agent_id;
+        // A scout whose current revision is an edit (PUT /agents/{id}/definition, the console's editor), not a package's,
+        // keeps the edit: the shipped package is not written over it, and the skipped update is said in the log.
+        if (mine && !mine.revision?.package) {
+          log?.(logLine("scout_update_skipped", { agent: mine.agent.id, version: mine.template?.version ?? "", shipped: pkg.version, why: "edited" }));
+          return mine.agent.id;
+        }
+        // A scout made from another version of the package (on a server since upgraded) gets the version shipped here
+        // written onto it, as an apply with agent_id writes it: its id and runs stay, and what the package changed (its
+        // budget, its skill) holds from its next scan.
+        return (await applyTemplate(pkg, mine ? { parameters: {}, agent_id: mine.agent.id } : { parameters: {} })).applied.agent_id;
       })().finally(() => { scouting.delete(at); });
       scouting.set(at, going);
       return going;
@@ -3818,8 +3851,8 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
    *  that cannot be listed keeps the agent's `previous` pin for it when every tool the save grants from it is already
    *  there (an edit that grants nothing new from it, its instructions say); else the save is refused (422) in words naming
    *  it: nothing is saved, and saving again once it answers pins it. Each server is the one `workspace` (the revision's
-   *  agent's; the request's unless named) means by its name (metaOf). */
-  async function mcpListingOf(revision: NewRevision, previous?: unknown, workspace: string | null | undefined = workspaceNow()): Promise<{ tools: (server: string) => ReturnType<typeof mcpTools>; pin: () => McpPin | undefined }> {
+   *  agent's, whoever asks) means by its name (metaOf). */
+  async function mcpListingOf(revision: NewRevision, previous: unknown, workspace: string | null): Promise<{ tools: (server: string) => ReturnType<typeof mcpTools>; pin: () => McpPin | undefined }> {
     const tools = revision.kind === "agentic" ? ((revision.body as { tools?: readonly string[] }).tools ?? []) : [];
     const granted = tools.filter((tool) => mcpToolOf(tool) !== undefined);
     const listings = new Map<string, NonNullable<Awaited<ReturnType<typeof mcpServers.pinListing>>>>();
@@ -3869,9 +3902,9 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
    *  pinned at this, its first run (mcp-pin-first.ts pinFirst, the claim's path too). One that can't be (a server that
    *  can't be listed, or no longer lists a granted tool) is left unpinned, and runnable refuses it (409) as before. Its
    *  servers are its agent's (`agent`) workspace's, as runnable and the run's claim read them, whoever starts it. */
-  async function pinFirst(revision: Revision, agent?: string): Promise<Revision> {
+  async function pinFirst(revision: Revision, agent: string): Promise<Revision> {
     if (((revision as { mcpPin?: unknown }).mcpPin ?? null) !== null) return revision;
-    const workspace = agent === undefined ? undefined : await store.agents.workspace(agent);
+    const workspace = (await store.agents.workspace(agent)) ?? null;
     const pin = await pinFirstOf(revision, { saved: (server) => metaOf(server, workspace) !== undefined, pinListing: (server) => pinListingOf(server, stopping.signal, workspace), pinOnce: (id, made) => store.agents.pinOnce(id, made) });
     return pin ? ({ ...revision, mcpPin: pin } as unknown as Revision) : revision;
   }
@@ -3892,14 +3925,15 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
   /** A definition being saved: refused (422 by field) when it can never run here; else what this host still lacks, and
    *  its pins (mcpListingOf, monidPinOf), each carrying from `previous` what its grants did not change. A revision that
    *  names no place is checked where it would run (fallbackPlace). `toolsUnnamed`: a create whose definition names no tools
-   *  (the store has given it its empty list by now), which would get a shell in the default box. `workspace`: the agent's,
-   *  whose MCP servers its runs call (the request's unless named). */
-  async function saveable(revision: NewRevision, previous?: RevisionRow | null, { toolsUnnamed = false, workspace = workspaceNow() }: { toolsUnnamed?: boolean; workspace?: string | null } = {}): Promise<{ warnings: InputIssue[]; stamp: SaveStamp }> {
+   *  (the store has given it its empty list by now), which would get a shell in the default box. `workspace`: the agent's
+   *  (null: in none), whoever asks: its MCP servers are the ones its runs call, and one in a workspace names no paired
+   *  computer. */
+  async function saveable(revision: NewRevision, previous: RevisionRow | null | undefined, { toolsUnnamed = false, workspace }: { toolsUnnamed?: boolean; workspace: string | null }): Promise<{ warnings: InputIssue[]; stamp: SaveStamp }> {
     // The store's NewRevision keeps the revision's fields under `body` (AgenticBody|WorkflowBody); build the flat shape the
     // host checks (runnable.ts RevisionShape) from it, as shapeOf does for a run's Revision.
     const body = revision.body as AgenticBody & Partial<WorkflowBody>;
     // An agent in a workspace never names a paired computer; its run's claim refuses one too (computer-for-claim.ts).
-    const setting = workspaceNow() === undefined ? undefined : settingOfDefinition(body)?.computer;
+    const setting = workspace === null ? undefined : settingOfDefinition(body)?.computer;
     if (setting && namesPaired(setting)) throw invalid([{ field: body.computer !== undefined ? "definition.computer" : "definition.place", reason: "not_an_option", message: scopedPairedWords(setting.provider) }]);
     if (nativeOf(body)) {
       const overrides = nativeModelOverrides(body);
@@ -4007,7 +4041,7 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
     const entry = await agents.create(definition, async (revision) => {
       // A template's apply says whether its package named its tools (applyWith): one that named none, and no computer
       // list, is the agent that would get Docker's box, whatever its grants compiled to, and is refused where there is none.
-      const saved = await saveable(revision, null, { toolsUnnamed: toolsUnnamed ?? definition.definition.tools === undefined });
+      const saved = await saveable(revision, null, { toolsUnnamed: toolsUnnamed ?? definition.definition.tools === undefined, workspace: workspaceNow() ?? null });
       warnings = saved.warnings;
       return saved.stamp;
     }, place.mode === "sandbox" && tools ? { place, tools } : undefined, template);
@@ -4288,7 +4322,11 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
     // The agent's approvals: the apply's override, else the package's own (a template whose job runs on triggers says
     // never), else ask. Deny and pins hold either way.
     const chosenApprovals = approvals ?? pkg.approvals;
-    const made = compiled(pkg, parameters, { ...(harness ? { harness } : {}), ...(model ? { model } : {}), ...(tiers.modelTiers ? { modelTiers: tiers.modelTiers } : {}), mcp: saved, defaultTools, grants, ...(chosenApprovals ? { approvals: chosenApprovals } : {}), ...(pick ? { computer: pick } : {}) }, templateDeps);
+    // Where no one can answer an ask (accounts off: the store's approvers row), an ask is refused at once, so under approvals
+    // ask a ticked tool would never run: the tick is the owner's one answer, written as the agent's allow. Not one this server
+    // denies (a later lift of that deny is the owner's own call), and not under never, which already runs a tick unasked.
+    const allowTicks = chosenApprovals !== "never" && !(await readApprovers(store.settings)) ? grants.filter((tool) => !denied.includes(tool)) : [];
+    const made = compiled(pkg, parameters, { ...(harness ? { harness } : {}), ...(model ? { model } : {}), ...(tiers.modelTiers ? { modelTiers: tiers.modelTiers } : {}), mcp: saved, defaultTools, grants, allowTicks, ...(chosenApprovals ? { approvals: chosenApprovals } : {}), ...(pick ? { computer: pick } : {}) }, templateDeps);
     // Every trigger is checked as POST /triggers checks it, its parameters filled, before anything is made: a schedule
     // from a parameter that does not read, or a date that has passed, refuses the apply (422 under triggers.<i>). "Passed"
     // by the triggers' own clock, the one POST /triggers checks by and they fire by (a template eval case's `now`).
@@ -4749,7 +4787,7 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
       if (first) {
         if (first.existing?.fingerprint !== origin.fingerprint) throw mismatch();
         const headers: Record<string, string> = { location: `/v2/runs/${first.runId}`, "idempotent-replayed": "true" };
-        return { status: 202, body: await viewOverStore(store, first.runId, viewDepsFor(linkOrigin(req))), headers };
+        return { status: 202, body: await withFileWarning(await viewOverStore(store, first.runId, viewDepsFor(linkOrigin(req))), first.runId, body.file_ids), headers };
       }
       const secrets = await handed(runIn);
       const seal = startSeal(secrets);
@@ -4757,7 +4795,7 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
       // idempotency fingerprint stays the body's as sent.
       const run = await startRunOf(entry, cutHanded(body, handedSecretValues(secrets)), { ...(origin ? { origin } : {}), ...(seal ? { sealed: seal } : {}), ...carriedOf(secrets) });
       // Its view from the store: the run and its launch were inserted in one transaction, so the view reads it whole.
-      return { status: 202, body: await viewOverStore(store, run.id, viewDepsFor(linkOrigin(req))), headers: { location: `/v2/runs/${run.id}` } };
+      return { status: 202, body: await withFileWarning(await viewOverStore(store, run.id, viewDepsFor(linkOrigin(req))), run.id, body.file_ids), headers: { location: `/v2/runs/${run.id}` } };
     });
   }
 
@@ -4792,7 +4830,7 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
     const mapped = await store.agents.byExternal(externalKey(ref));
     const stored = mapped ? await store.agents.externalRevision(mapped.id, String(ref.version)) : undefined;
     const current = !stored && mapped?.currentRevision ? await store.agents.revision(mapped.currentRevision) : undefined;
-    const revision = stored ? made : { ...made, ...(await saveable(made, current)).stamp };
+    const revision = stored ? made : { ...made, ...(await saveable(made, current, { workspace: mapped ? (await store.agents.workspace(mapped.id)) ?? null : null })).stamp };
     const inline = {
       external: { source: ref.source, kind: ref.kind, id: ref.id, version: String(ref.version) },
       name: checked.definition.name as string,
@@ -4806,15 +4844,30 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
       if (first) {
         if (first.existing?.fingerprint !== origin.fingerprint) throw mismatch();
         const headers: Record<string, string> = { location: `/v2/runs/${first.runId}`, "idempotent-replayed": "true" };
-        return { status: 202, body: await viewOverStore(store, first.runId, viewDepsFor(linkOrigin(req))), headers };
+        return { status: 202, body: await withFileWarning(await viewOverStore(store, first.runId, viewDepsFor(linkOrigin(req))), first.runId, run.file_ids), headers };
       }
       // An inline agent already stored is in its own workspace: its runs call that workspace's servers.
       const secrets = await handed(mapped ? ((await store.agents.workspace(mapped.id)) ?? null) : undefined);
       const seal = startSeal(secrets);
       // What the server writes of the start (its input, which the run's title is read from) is cut of what it hands.
       const started = await startInline(store, startDeps, inline, cutHanded(run, handedSecretValues(secrets)), { ...(origin ? { origin } : {}), ...(seal ? { sealed: seal } : {}), ...carriedOf(secrets) });
-      return { status: 202, body: await viewOverStore(store, started.id, viewDepsFor(linkOrigin(req))), headers: { location: `/v2/runs/${started.id}` } };
+      return { status: 202, body: await withFileWarning(await viewOverStore(store, started.id, viewDepsFor(linkOrigin(req))), started.id, run.file_ids), headers: { location: `/v2/runs/${started.id}` } };
     });
+  }
+
+  /** A run create's answer (`view`, the run as read): with what its start lacks in `warnings`, where `fileIds` (the body's
+   *  file_ids) names files and the run's revision grants no tool that reads them (run-manifest.ts opensFiles). The run
+   *  starts all the same, its model told the files' names only; a replay under the same key answers the same. */
+  async function withFileWarning(view: Record<string, unknown> | undefined, runId: string, fileIds: unknown): Promise<Record<string, unknown> | undefined> {
+    if (!view || !Array.isArray(fileIds) || fileIds.length === 0) return view;
+    const row = await store.runs.get(runId);
+    const revision = row ? await store.agents.revision(row.revisionId) : undefined;
+    const body = revision?.body as { tools?: readonly unknown[]; harness?: string; toolSettings?: Parameters<typeof permissionFrom>[2] } | undefined;
+    // A reader whose permission in force is deny (the agent's setting or this server's) reads nothing, as the run's gate refuses it.
+    const server = settings.get() as Parameters<typeof permissionFrom>[1];
+    const denied = (tool: string) => permissionFrom(tool, server, body?.toolSettings ?? {}).permission === "deny";
+    if (!revision || opensFiles(revision.kind, body?.tools, harnessOf(env, harnessOfBody(body ?? {}))?.promises?.tool_gate, denied)) return view;
+    return { ...view, warnings: [unreadFilesWarning()] };
   }
 
   /** An inline run's `external`, field by field: its source and kind (no colon, which the reference's key splits on), its
@@ -5594,8 +5647,9 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
       if (await writesSecretFor(found.name, body, checked)) {
         authFailed(`/v2${path}`, "secret_without_session");
         // Where the person finishes it: the operation's console page, filled with what the request held that is no
-        // secret (secretPageFor), at the address people open the console at.
-        const page = await secretPageFor(found.name, body, { params, store: mcpStore });
+        // secret (secretPageFor), at the address people open the console at. An API-only server serves no console
+        // (api-only.ts), so its refusal names no page.
+        const page = options.apiOnly === true ? undefined : await secretPageFor(found.name, body, { params, store: mcpStore });
         const link = page === undefined ? undefined : `${linkOrigin(req)}${page}`;
         throw new ApiError("forbidden", secretWriteRefusal(link, secretRefusalWords(found.name, checked)), link === undefined ? {} : { details: { console_url: link } });
       }
@@ -5954,7 +6008,7 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
           template: entry.template ? { id: entry.template.id, version: entry.template.version, ...(entry.template.secrets ? { secrets: entry.template.secrets } : {}) } : null,
           // The package of its template id in the agent's own workspace, whoever exports it.
           origin: entry.template ? registry.get(entry.template.id, (await store.agents.workspace(id)) ?? null) : undefined,
-          servers: metaSeen(),
+          servers: metaPackaged(),
           triggers: views,
           signIns: await store.signIns.list(id),
           now: options.triggerClock?.now() ?? Date.now(),
@@ -6706,7 +6760,7 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
         const body = await bodyOf(req);
         const scoped = workspaceNow() !== undefined;
         // Its own server by name, at an origin taken off the list since its save: refused as a new save there is.
-        if (options.apiOnly && scoped && (!apiOnlyMcpPreview(body, apiOnlyMcpOrigins) || (isObject(body) && (await scopedOffApiOnlyOrigins(body.name))))) throw new ApiError("not_found", apiOnlyRefusal(`/v2${path}`));
+        if (options.apiOnly && scoped && (!apiOnlyMcpPreview(body, apiOnlyMcpOrigins, workspaceMcpPublicHttps) || (isObject(body) && (await scopedOffApiOnlyOrigins(body.name))))) throw new ApiError("not_found", apiOnlyRefusal(`/v2${path}`));
         if (options.apiOnly && !scoped && !apiOnlyMcpSave(body, false, apiOnlyMcpOrigins)) throw new ApiError("not_found", apiOnlyRefusal(`/v2${path}`));
         return send(res, 200, await mcpServers.preview(body, stopping.signal, req.headers.authorization !== undefined && !mayHoldSecrets(req)));
       }
@@ -6718,7 +6772,7 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
         // bearer token, sealed in its own row. Anything else is the refused route's own 404, before anything reaches the
         // address. The secret-write gate has already refused a credential outside a workspace, and a save over a server
         // the token did not save or (outside a workspace) one that seals a credential (403).
-        if (options.apiOnly && !apiOnlyMcpSave(body, preset, apiOnlyMcpOrigins, workspaceNow() !== undefined)) throw new ApiError("not_found", apiOnlyRefusal(`/v2${path}`));
+        if (options.apiOnly && !apiOnlyMcpSave(body, preset, apiOnlyMcpOrigins, workspaceNow() !== undefined, workspaceMcpPublicHttps)) throw new ApiError("not_found", apiOnlyRefusal(`/v2${path}`));
         // A server that isn't a Composio preset's is saved at once, as ever: no save waits on another's listing.
         if (!preset) {
           const saved = await mcpServers.save(id, body, stopping.signal, secretSeen as McpCredentialMark | undefined, undefined, undefined, undefined, undefined, byToken);
@@ -7935,6 +7989,7 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
     // may be out, which the stop drains before its store closes: its bound holds it (PLAN_STOP_BOUND_MS).
     stopping: () => ({ runs: 0, boundMs: plan.state === "signed_in" ? PLAN_STOP_BOUND_MS : 0 }),
     listingSettled: () => lister.settled(),
+    saveable: (revision, previous, options) => saveable(revision, previous, options),
     refuseRuns: (words) => {
       if (refusedBeside || refusedStopped) return;
       refusedBeside = keepPresence(store.runners, `${hostname()}:${process.pid}:beside`, words, { warn: (line) => void process.stderr.write(`agentrun-serve: ${line}\n`) });
