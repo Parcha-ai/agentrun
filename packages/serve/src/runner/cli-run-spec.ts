@@ -35,7 +35,7 @@ import { layHarnessKeys, openHarnessKeys, RECIPE_SIGN_IN_PERSON_ONLY, RECIPE_TUR
 import { laidLearned, secretsShown } from "../learning.js";
 import { laidOf, layLearningSeed } from "./learning-seed.js";
 import { learningEndOfRun, spentBesideOf } from "./learning-end.js";
-import { type ModelRef, ollamaTagsOf, type PinnedModel, providerModels, runModels, type Tier } from "../model.js";
+import { type ModelRef, type PinnedModel, runModels, type Tier, wireModels } from "../model.js";
 import { OLLAMA_PROVIDER } from "../ollama-provider.js";
 import { firstMessage, inputMessage, messageText, opensFiles } from "../run-manifest.js";
 import { learningStartOf, personStarted, seedFailed, type RunLaunch } from "../run-launch.js";
@@ -112,10 +112,10 @@ type RevisionBody = Readonly<Partial<AgenticBody>>;
  *  gateway's), else as the run's usual models, a pin sent as pinned (modelAskOf). */
 async function modelsOf(entry: HarnessEntry, env: NodeJS.ProcessEnv, ref: string | PinnedModel | undefined): Promise<{ model: ModelRef; models: AdapterNeeds["models"]; unpriced: ReadonlySet<string> }> {
   if (entry.onWire(env)) {
-    const choice = await entry.model(env, typeof ref === "object" ? `${ref.pinned.provider}/${ref.pinned.modelId}` : ref, true);
-    if (!choice) throw new Error(`${entry.id} does not run here.`);
-    if ("why" in choice) throw new Error(choice.why);
-    return { model: choice.model, models: await providerModels(env, { ollama: ollamaTagsOf([choice.model]) }) as unknown as AdapterNeeds["models"], unpriced: new Set() };
+    // As main chooses it (wireModels): the gateway's Claude model, claude-agent's default behind it, priced as the gateway's.
+    const chosen = await wireModels(entry, env, typeof ref === "object" ? `${ref.pinned.provider}/${ref.pinned.modelId}` : ref);
+    if (!chosen.model) throw new Error(`${entry.id} has no model here.`);
+    return { model: chosen.model, models: chosen.models as unknown as AdapterNeeds["models"], unpriced: chosen.unpriced };
   }
   const chosen = await runModels(env, ref, ["default"], entry.id);
   if (!chosen.model) throw new Error(`${entry.id} has no model here.`);
