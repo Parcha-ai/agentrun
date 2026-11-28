@@ -723,7 +723,7 @@ doesn't reach, follow the one the process installed into Node (`--use-env-proxy`
 `http.setGlobalProxyFromEnv`, which serve calls at start), as `fetch` does: `src/env-proxy.ts` reads it from Node's
 `https.globalAgent`. A process that installed none has them go direct.
 
-`@parcha/agentrun-computer/env-proxy` exports `installedProxy`, `proxyFor`, `proxyForDomain` and `tunnelThrough` for
+`@parcha/agentrun-computer/env-proxy` exports `installedProxy`, `proxyFor`, `proxyForDomain`, `resolveThrough` and `tunnelThrough` for
 clients with their own transport. `tunnelThrough(proxy, checkedIP, port, {logicalHost})` sends CONNECT to exactly that
 IP (IPv6 bracketed), with `X-AgentRun-Target-Host` naming the original DNS hostname on the proxy hop only.
 The egress proxy checks the hostname's allowlist and every current DNS answer, then requires the requested IP among
@@ -731,6 +731,15 @@ those answers and dials only that IP. A changed or split DNS view that no longer
 proxy never substitutes another address. Duplicate or malformed logical-host headers, headers on plain HTTP forwarding,
 and private or local answers are refused. The caller retains the original TLS hostname and certificate verification,
 owns cancellation, and never forwards the proxy header or proxy credentials to the destination.
+
+`resolveThrough(proxy, targetURL, signal?)` asks a compatible proxy for the complete DNS answer without dialing the
+destination. It sends `OPTIONS *` to the proxy with `X-AgentRun-Resolve: 1` and
+`X-AgentRun-Resolve-Target: hostname:port`; the origin path, query and credentials are absent. The egress proxy checks
+the hostname and port against its allowlist before DNS, checks every answer against its address policy, and returns
+`{version:1,addresses:[...]}` with `X-AgentRun-Resolve: 1`. Replies hold at most 64 addresses, 16 KiB of headers and
+16 KiB of JSON. Missing protocol support, malformed or incomplete replies, cancellation and the 10-second deadline
+refuse resolution. The client still checks the whole answer before selecting a CONNECT pin; no address is silently
+filtered or substituted. DNS resolution consumes the proxy's bounded request budget and an in-flight slot.
 
 `scripts/check-env.mjs` holds the library to this: it reads every file under `src/` outside `src/conformance/`, those
 in its directories (`src/docker/`) included, with TypeScript's parser and fails on any use of `process.env` (dotted,

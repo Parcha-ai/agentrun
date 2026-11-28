@@ -400,6 +400,86 @@ test('the pinned target header is a single DNS hostname on an IP CONNECT only, n
 	}
 });
 
+const RESOLVE = (target, headers = 'X-AgentRun-Resolve: 1') => `OPTIONS * HTTP/1.1\r\nHost: proxy.invalid\r\n${headers}\r\nX-AgentRun-Resolve-Target: ${target}\r\nConnection: close\r\n\r\n`;
+
+test('proxy DNS returns every checked address without dialing, then a pinned CONNECT selects one of those answers', async () => {
+	const t = await proxy({ names: { 'origin.test': [PUBLIC, PUBLIC_B, '2606:4700::1111'] }, options: { allow: ['origin.test'], maxConnections: 2 } });
+	try {
+		const response = head((await talk(t.path, RESOLVE('origin.test:443'))).got);
+		assert.equal(response.status, 200, response.line);
+		assert.match(response.text, /\r\nx-agentrun-resolve: 1\r\n/i);
+		const body = response.text.split('\r\n\r\n')[1];
+		assert.deepEqual(JSON.parse(body), { version: 1, addresses: [PUBLIC, PUBLIC_B, '2606:4700:0:0:0:0:0:1111'] });
+		assert.match(response.text, new RegExp(`\\r\\ncontent-length: ${Buffer.byteLength(body)}\\r\\n`, 'i'));
+		assert.deepEqual(t.lookups, ['origin.test']);
+		assert.deepEqual(t.dials, [], 'resolution does not open a target connection');
+		assert.deepEqual(t.fake.seen, []);
+		const { got, socket } = await talk(t.path, `CONNECT ${PUBLIC_B}:443 HTTP/1.1\r\nHost: ${PUBLIC_B}:443\r\nX-AgentRun-Target-Host: origin.test\r\n\r\n`, ended);
+		assert.equal(head(got).status, 200);
+		assert.deepEqual(t.dials, [`${PUBLIC_B}:443`]);
+		socket.destroy();
+		assert.equal(head((await talk(t.path, RESOLVE('origin.test:443'))).got).status, 429, 'resolution shares the request budget');
+		assert.deepEqual(t.lookups, ['origin.test', 'origin.test'], 'budget refusal performs no lookup');
+	} finally { await t.close(); }
+});
+
+test('proxy DNS refuses unsupported framing or versions, unlisted targets, and any unsafe or oversized answer set without dialing', async () => {
+	const cases = [
+		['unlisted name', RESOLVE('other.test:443'), [PUBLIC], 403, 0],
+		['unlisted port', RESOLVE('origin.test:444'), [PUBLIC], 403, 0],
+		['literal target', RESOLVE(`${PUBLIC}:443`), [PUBLIC], 400, 0],
+		['invalid name', RESOLVE('origin..test:443'), [PUBLIC], 400, 0],
+		['wrong version', RESOLVE('origin.test:443', 'X-AgentRun-Resolve: 2'), [PUBLIC], 400, 0],
+		['duplicate version', RESOLVE('origin.test:443', 'X-AgentRun-Resolve: 1\r\nX-AgentRun-Resolve: 1'), [PUBLIC], 400, 0],
+		['duplicate target', RESOLVE('origin.test:443', 'X-AgentRun-Resolve: 1\r\nX-AgentRun-Resolve-Target: origin.test:443'), [PUBLIC], 400, 0],
+		['body', RESOLVE('origin.test:443', 'X-AgentRun-Resolve: 1\r\nContent-Length: 1') + 'x', [PUBLIC], 400, 0],
+		['transfer encoding', RESOLVE('origin.test:443', 'X-AgentRun-Resolve: 1\r\nTransfer-Encoding: chunked') + '0\r\n\r\n', [PUBLIC], 400, 0],
+		['mixed private', RESOLVE('origin.test:443'), [PUBLIC, PRIVATE], 403, 1],
+		['mixed local', RESOLVE('origin.test:443'), [PUBLIC, LOOPBACK], 403, 1],
+		['invalid answer', RESOLVE('origin.test:443'), [PUBLIC, 'invalid'], 502, 1],
+		['empty answers', RESOLVE('origin.test:443'), [], 502, 1],
+		['too many answers', RESOLVE('origin.test:443'), Array.from({ length: 65 }, (_, i) => `93.184.215.${i + 1}`), 502, 1],
+		['wrong method', RESOLVE('origin.test:443').replace('OPTIONS *', 'GET http://origin.test/'), [PUBLIC], 400, 0],
+		['CONNECT misuse', RESOLVE('origin.test:443').replace('OPTIONS *', 'CONNECT origin.test:443'), [PUBLIC], 400, 0],
+	];
+	for (const [label, request, answers, status, lookups] of cases) {
+		const t = await proxy({ names: { 'origin.test': answers }, options: { allow: ['origin.test'] } });
+		try {
+			const { got, socket } = await talk(t.path, request, ended);
+			socket.destroy();
+			assert.equal(head(got).status, status, label);
+			assert.equal(t.lookups.length, lookups, label);
+			assert.deepEqual(t.dials, [], label);
+		} finally { await t.close(); }
+	}
+});
+
+test('a disconnected proxy DNS client releases its slot before a stalled lookup finishes', async (context) => {
+	const started = Promise.withResolvers(), cancelled = Promise.withResolvers();
+	let delayed;
+	const t = await proxy({ options: {
+		allow: ['origin.test'], maxTunnels: 1,
+		lookup: (_host, _options, callback) => {
+			if (!delayed) { delayed = callback; started.resolve(); }
+			else callback(null, [{ address: PUBLIC, family: 4 }]);
+		},
+		log: (line) => { if (line.endsWith('class=resolution cancelled')) cancelled.resolve(); },
+	} });
+	context.after(() => t.close());
+	try {
+		const client = connect(t.path);
+		client.on('error', () => {});
+		client.write(RESOLVE('origin.test:443'));
+		await started.promise;
+		client.destroy();
+		await cancelled.promise;
+		const answer = head((await talk(t.path, RESOLVE('origin.test:443'))).got);
+		assert.equal(answer.status, 200, 'the next request acquires the released slot');
+		delayed(null, [{ address: PUBLIC, family: 4 }]);
+		assert.deepEqual(t.dials, [], 'neither resolution nor the late answer opens a target connection');
+	} finally { await t.close(); }
+});
+
 test("plain HTTP goes to the URI's host; a Host header naming another host is refused (400) before any dial", async () => {
 	const t = await proxy();
 	try {

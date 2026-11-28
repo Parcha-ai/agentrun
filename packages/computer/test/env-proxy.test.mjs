@@ -4,12 +4,13 @@
 // loopback, or with none installed (HTTPS_PROXY in the environment alone included), none does. Every other provider's calls (fetch, Node's WebSocket, gRPC) are serve's installer's,
 // tested in packages/serve/test/env-proxy.test.mjs.
 import assert from "node:assert/strict";
+import { once } from "node:events";
 import { createServer, setGlobalProxyFromEnv } from "node:http";
 import { connect, createServer as createNetServer } from "node:net";
 import test from "node:test";
 import { fakeMorph } from "./fake-morph.mjs";
 
-const { proxyFor, proxyForDomain, tunnelThrough } = await import("../dist/env-proxy.js");
+const { proxyFor, proxyForDomain, tunnelThrough, resolveThrough } = await import("../dist/env-proxy.js");
 const { connectionOptions } = await import("../dist/e2b.js");
 const { MorphProvider } = await import("../dist/morph.js");
 
@@ -130,6 +131,54 @@ test("pinned CONNECT brackets IPv6 and carries only a validated logical DNS host
 	assert.throws(() => tunnelThrough(new URL(proxy.url), "unpinned.invalid", 443, { logicalHost: "mcp.example.invalid" }), /requires an IP target/);
 	assert.equal(proxy.tunnels.length, 1, "invalid logical names never open a proxy connection");
 	assert.equal(proxy.connections, 1, "malformed proxy credentials fail before opening an unmanaged socket");
+});
+
+test("proxy DNS refuses unsupported, malformed and oversized replies as a whole and closes cancelled resolution sockets", async (t) => {
+	const sockets = new Set(), requests = [];
+	let reply;
+	const server = createNetServer(socket => {
+		sockets.add(socket);
+		socket.on("error", () => {});
+		socket.once("data", bytes => {
+			requests.push(bytes.toString("latin1"));
+			if (reply !== undefined) socket.end(reply);
+		});
+	});
+	await new Promise(resolve => server.listen(0, "127.0.0.1", resolve));
+	t.after(() => { for (const socket of sockets) socket.destroy(); return new Promise(resolve => server.close(resolve)); });
+	const proxy = new URL(`http://127.0.0.1:${server.address().port}`), target = new URL("https://mcp.example.invalid/private?origin=not-a-secret");
+	const body = JSON.stringify({ version: 1, addresses: ["1.1.1.1", "2606:4700:4700::1111"] });
+	const response = (value = body, headers = "X-AgentRun-Resolve: 1\r\n", length = Buffer.byteLength(value)) => `HTTP/1.1 200 OK\r\n${headers}Content-Type: application/json\r\nContent-Length: ${length}\r\n\r\n${value}`;
+	reply = response();
+	assert.deepEqual(await resolveThrough(proxy, target), ["1.1.1.1", "2606:4700:4700::1111"]);
+	for (const [name, raw] of [
+		["standard proxy without extension", response(body, "")],
+		["wrong protocol version", response(body, "X-AgentRun-Resolve: 2\r\n")],
+		["duplicate version", response(body, "X-AgentRun-Resolve: 1\r\nX-AgentRun-Resolve: 1\r\n")],
+		["ambiguous body framing", response(body, "X-AgentRun-Resolve: 1\r\nTransfer-Encoding: chunked\r\n")],
+		["oversized declared body", response(body, "X-AgentRun-Resolve: 1\r\n", 20_000)],
+		["oversized header", response(body, `X-Pad: ${"a".repeat(17_000)}\r\nX-AgentRun-Resolve: 1\r\n`)],
+		["incomplete body", response(body.slice(0, -1), "X-AgentRun-Resolve: 1\r\n", Buffer.byteLength(body))],
+		["invalid address among valid", response(JSON.stringify({ version: 1, addresses: ["1.1.1.1", "invalid"] }))],
+		["too many complete answers", response(JSON.stringify({ version: 1, addresses: Array(65).fill("1.1.1.1") }))],
+		["no answer", response(JSON.stringify({ version: 1, addresses: [] }))],
+		["wrong JSON version", response(JSON.stringify({ version: 2, addresses: ["1.1.1.1"] }))],
+	]) {
+		reply = raw;
+		await assert.rejects(resolveThrough(proxy, target), /invalid or unsupported DNS/, name);
+	}
+	assert.ok(requests.every(request => request.startsWith("OPTIONS * HTTP/1.1\r\n") && request.includes("X-AgentRun-Resolve-Target: mcp.example.invalid:443\r\n") && !request.includes("/private") && !request.includes("origin=")), "origin paths and query strings never reach the proxy resolver");
+	reply = undefined;
+	const controller = new AbortController(), connected = once(server, "connection");
+	const pending = resolveThrough(proxy, target, controller.signal), refused = assert.rejects(pending, /test stopped/);
+	const [socket] = await connected, ended = once(socket, "end");
+	socket.resume();
+	controller.abort(new Error("test stopped resolution"));
+	await refused;
+	await ended;
+	const before = requests.length;
+	await assert.rejects(resolveThrough(proxy, target, controller.signal), /test stopped/);
+	assert.equal(requests.length, before, "an already-aborted resolution never sends a proxy request");
 });
 
 test("E2B's real SDK sends its API call through HTTPS_PROXY's CONNECT tunnel; with NO_PROXY naming the domain, or no proxy, none", async (t) => {

@@ -7,6 +7,7 @@
 import { createHash, randomBytes, timingSafeEqual } from "node:crypto";
 import dns from "node:dns/promises";
 import net from "node:net";
+import { proxyFor, resolveThrough } from "@parcha/agentrun-computer/env-proxy";
 import type { OAuthClientMetadata, OAuthClientProvider, OAuthDiscoveryState, OAuthTokens, StoredOAuthClientInformation } from "@modelcontextprotocol/client";
 import { LOOPBACK_HOST } from "./env-switch.js";
 import { ApiError } from "./errors.js";
@@ -55,19 +56,28 @@ export interface PendingStore {
 const sdk = () => import("@modelcontextprotocol/client");
 /** How the authorization server of an MCP server off loopback, and an MCP server itself, is reached: every address a
  *  name resolves to, and a request dialled at the one address that was checked. Tests give their own; the default is the
- *  system resolver and undici dialled through pi-browser's pinnedLookup. `local`: this machine's own addresses, never
+ *  system resolver, a failed lookup's selected policy-proxy resolver, and a pinned undici connection. `lookup` gets
+ *  the endpoint and stop signal so proxy selection preserves its scheme, port and NO_PROXY. `local`: this machine's own addresses, never
  *  dialled even for a host the owner allows on a private network; omitted, this machine's network interfaces'
  *  (localAddresses). `dial`: a request to an MCP server at the address checked, its answer streamed as it comes (an MCP
  *  server's event stream may stay open); omitted, `fetch`. */
 export type OAuthNetwork = {
-  lookup(host: string): Promise<string[]>;
+  lookup(host: string, endpoint?: URL, signal?: AbortSignal): Promise<string[]>;
   fetch(url: string, init: RequestInit, address: string): Promise<Response>;
   local?(): readonly string[];
   dial?(url: string, init: RequestInit, address: string): Promise<Response>;
 };
 const MAX_ANSWER_BYTES = 2 ** 20;
 export const systemNetwork: OAuthNetwork = {
-  lookup: async (host) => (await dns.lookup(host, { all: true })).map((one) => one.address),
+  async lookup(host, endpoint, signal) {
+    try { return (await dns.lookup(host, { all: true })).map(one => one.address); }
+    catch (error) {
+      signal?.throwIfAborted();
+      const proxy = endpoint && endpoint.hostname === host ? proxyFor(endpoint) : undefined;
+      if (!proxy) throw error;
+      return resolveThrough(proxy, endpoint!, signal);
+    }
+  },
   local: localAddresses,
   // Dialled at `address` whatever the name resolves to by then (pinnedLookup answers it for every name), and read
   // whole (at most MAX_ANSWER_BYTES) before the connection closes.
@@ -242,7 +252,7 @@ async function checked(subject: string, url: string, signal: AbortSignal, networ
   else if (net.isIP(host)) addresses = [host];
   else {
     try {
-      addresses = await raced(network.lookup(host), signal);
+      addresses = await raced(network.lookup(host, at, signal), signal);
     } catch (error) {
       if (signal.aborted) throw error;
       return { refused: `couldn't resolve ${subject}; refused`, unresolved: true };

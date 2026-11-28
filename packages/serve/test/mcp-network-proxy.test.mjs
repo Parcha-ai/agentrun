@@ -1,5 +1,6 @@
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
+import dns from "node:dns/promises";
 import { once } from "node:events";
 import { readFileSync } from "node:fs";
 import { createServer, setGlobalProxyFromEnv } from "node:http";
@@ -8,7 +9,7 @@ import { connect, createServer as createTcpServer } from "node:net";
 import { join } from "node:path";
 import tls from "node:tls";
 import { test } from "node:test";
-import { mcpServerAt, systemNetwork } from "../dist/mcp-oauth.js";
+import { feedAt, mcpServerAt, systemNetwork } from "../dist/mcp-oauth.js";
 import { scratch } from "./support.mjs";
 
 async function listen(t, server) {
@@ -26,9 +27,14 @@ async function listen(t, server) {
   return server.address().port;
 }
 
-async function proxy(t, { forward, refuse = false, hold = false } = {}) {
+async function proxy(t, { forward, refuse = false, hold = false, resolve } = {}) {
   const tunnels = [];
-  const server = createServer((_req, res) => res.writeHead(502).end());
+  const resolutions = [];
+  const server = createServer((req, res) => {
+    resolutions.push({ method: req.method, path: req.url, host: req.headers.host, version: req.headers["x-agentrun-resolve"], target: req.headers["x-agentrun-resolve-target"], auth: req.headers["proxy-authorization"] });
+    if (!resolve) return res.writeHead(502).end();
+    resolve(req, res);
+  });
   server.on("connect", (req, socket, head) => {
     tunnels.push({ target: req.url, host: req.headers["x-agentrun-target-host"], auth: req.headers["proxy-authorization"] });
     if (hold) { socket.resume(); return; }
@@ -45,8 +51,42 @@ async function proxy(t, { forward, refuse = false, hold = false } = {}) {
   });
   const port = await listen(t, server);
   const url = new URL(`http://127.0.0.1:${port}`); url.username = "proxy-user"; url.password = "not-a-secret";
-  return { server, tunnels, url: url.href };
+  return { server, tunnels, resolutions, url: url.href };
 }
+
+test("failed local DNS uses only the URL's selected proxy resolver before checking every answer; working and private DNS never fall back", async t => {
+  let local = "unresolved", addresses = ["1.1.1.1", "2606:4700:4700::1111"];
+  t.mock.method(dns, "lookup", async () => {
+    if (local === "unresolved") throw Object.assign(new Error("test DNS unavailable"), { code: "EAI_AGAIN" });
+    return [{ address: local, family: 4 }];
+  });
+  const reply = (_req, res) => {
+    const body = JSON.stringify({ version: 1, addresses });
+    res.writeHead(200, { "X-AgentRun-Resolve": "1", "Content-Type": "application/json", "Content-Length": Buffer.byteLength(body) }).end(body);
+  };
+  const secure = await proxy(t, { resolve: reply }), plain = await proxy(t, { resolve: reply });
+  let restore = setGlobalProxyFromEnv({ HTTPS_PROXY: secure.url, HTTP_PROXY: plain.url });
+  const signal = new AbortController().signal;
+  try {
+    assert.deepEqual(await mcpServerAt(new URL("https://mcp.example.invalid"), signal, systemNetwork), { address: "1.1.1.1" });
+    assert.deepEqual(await feedAt(new URL("http://feed.example.invalid"), signal, systemNetwork), { address: "1.1.1.1" });
+    assert.deepEqual(secure.resolutions, [{ method: "OPTIONS", path: "*", host: new URL(secure.url).host, version: "1", target: "mcp.example.invalid:443", auth: `Basic ${Buffer.from("proxy-user:not-a-secret").toString("base64")}` }]);
+    assert.equal(plain.resolutions[0].target, "feed.example.invalid:80");
+    addresses = ["1.1.1.1", "127.0.0.1"];
+    assert.match((await mcpServerAt(new URL("https://mcp.example.invalid"), signal, systemNetwork)).refused, /private address/);
+    assert.equal(secure.tunnels.length + plain.tunnels.length, 0, "resolution and private refusal never dial the destination");
+    const before = secure.resolutions.length;
+    for (local of ["1.0.0.1", "127.0.0.1"]) {
+      const answer = await mcpServerAt(new URL("https://mcp.example.invalid"), signal, systemNetwork);
+      assert.equal("address" in answer, local === "1.0.0.1");
+    }
+    assert.equal(secure.resolutions.length, before, "resolved private addresses are refused, never retried through another DNS view");
+    local = "unresolved";
+    restore(); restore = setGlobalProxyFromEnv({ HTTPS_PROXY: secure.url, NO_PROXY: "mcp.example.invalid" });
+    assert.equal((await mcpServerAt(new URL("https://mcp.example.invalid"), signal, systemNetwork)).unresolved, true);
+    assert.equal(secure.resolutions.length, before, "NO_PROXY forbids resolver fallback too");
+  } finally { restore(); }
+});
 
 test("buffered OAuth and streamed MCP requests use the installed proxy with the checked IP and original TLS identity, without redirects or direct fallback", async t => {
   const directory = await scratch(t), key = join(directory, "key.pem"), cert = join(directory, "cert.pem");
@@ -61,19 +101,25 @@ test("buffered OAuth and streamed MCP requests use the installed proxy with the 
     res.end("checked endpoint");
   });
   const port = await listen(t, endpoint), target = `https://mcp.example.invalid:${port}`;
-  const through = await proxy(t, { forward: port });
+  const through = await proxy(t, { forward: port, resolve: (_req, res) => {
+    const body = JSON.stringify({ version: 1, addresses: ["1.1.1.1"] });
+    res.writeHead(200, { "X-AgentRun-Resolve": "1", "Content-Type": "application/json", "Content-Length": Buffer.byteLength(body) }).end(body);
+  } });
+  t.mock.method(dns, "lookup", async () => { throw Object.assign(new Error("test DNS unavailable"), { code: "EAI_AGAIN" }); });
   let restore = setGlobalProxyFromEnv({ HTTPS_PROXY: through.url });
   try {
+    const checked = await mcpServerAt(new URL(target), new AbortController().signal, systemNetwork);
+    assert.deepEqual(checked, { address: "1.1.1.1" });
     for (const method of ["fetch", "dial"]) {
-      const res = await systemNetwork[method](`${target}/body`, {}, "127.0.0.1");
+      const res = await systemNetwork[method](`${target}/body`, {}, checked.address);
       assert.equal(await res.text(), "checked endpoint");
       assert.equal(through.tunnels.length, method === "fetch" ? 1 : 3, "the request uses the configured proxy");
-      const redirect = await systemNetwork[method](`${target}/redirect`, {}, "127.0.0.1");
+      const redirect = await systemNetwork[method](`${target}/redirect`, {}, checked.address);
       assert.equal(redirect.status, 302);
       await redirect.text();
     }
     assert.equal(through.tunnels.length, 4, "both transports go through CONNECT rather than directly to the pinned endpoint");
-    assert.ok(through.tunnels.every(entry => entry.target === `127.0.0.1:${port}` && entry.host === "mcp.example.invalid"));
+    assert.ok(through.tunnels.every(entry => entry.target === `1.1.1.1:${port}` && entry.host === "mcp.example.invalid"));
     assert.ok(through.tunnels.every(entry => entry.auth === `Basic ${Buffer.from("proxy-user:not-a-secret").toString("base64")}`));
     assert.ok(heard.every(entry => entry.host === `mcp.example.invalid:${port}` && entry.sni === "mcp.example.invalid" && entry.proxyHost === undefined && entry.proxyAuth === undefined));
     await assert.rejects(systemNetwork.fetch(`https://wrong.example.invalid:${port}/body`, {}, "127.0.0.1"), error => error.cause?.code === "ERR_TLS_CERT_ALTNAME_INVALID");
