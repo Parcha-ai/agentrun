@@ -139,6 +139,10 @@ export interface ClaimMcp {
    *  message handed), then the claim confirmed: before a resumed loop's next model request. Answers the servers still
    *  handed no credential, as `unconnected` reads at the claim. */
   fresh(): Promise<readonly string[]>;
+  /** Settles each paid step a call left open (a fal job its submit left running, mcp-gateway.ts McpGateway.settleOpen)
+   *  at its hold: what the spec registers to run before the run's end or park is written (its beforeRelease), so the
+   *  end's cost holds it. */
+  settleOpen(): Promise<void>;
   /** Drops every credential held: the pass ended, the claim is lost, or its signal aborted. */
   release(): void;
 }
@@ -307,6 +311,7 @@ export async function mcpForClaim(options: McpForClaimOptions): Promise<ClaimMcp
       await step.fresh();
       return unconnectedNow();
     },
+    settleOpen: () => gateway.settleOpen(),
     release: () => held.abort(),
   };
 }
@@ -340,6 +345,7 @@ export function heldMcpOf(mcp: ClaimMcp, cut: (text: string) => string): HeldMcp
     }),
     unconnected: [...mcp.unconnected],
     fresh: () => mcp.fresh(),
+    settleOpen: () => mcp.settleOpen(),
     release: async () => mcp.release(),
   };
 }
@@ -365,6 +371,8 @@ export function claimMcpOfHeld(held: HeldMcp): ClaimMcp {
     priceOf: (name) => byCatalog.get(name)?.price,
     effectOf: (name) => byCatalog.get(name)?.effect,
     fresh: () => held.fresh(),
+    // A runner from before settleOpen holds none: nothing is left open there.
+    settleOpen: () => held.settleOpen?.() ?? Promise.resolve(),
     release: () => void held.release().catch(() => undefined),
   };
 }

@@ -201,6 +201,10 @@ export interface ModelRequest {
    *  release, the time a person used): held at `feeUsd` and booked, never asked of the cap's rule, so a run past its cap
    *  or of unknown spend still counts it (main keeps it so: keepHold). `hold`: a hold-only step: money reserved, not
    *  spent; given back on a lost claim, never booked as cut (its holder's charges book the money, each its own step).
+   *  `pending`: a step that may settle after its call returns (a fal job its submit left running, settled by a later
+   *  answer that names it): judged by the cap's rule like any paid step, held while open and never waited on (no request
+   *  waits for it: only a later call settles it), and one still open when an earlier process left it is booked at its
+   *  hold (runner.ts bookCut, PENDING_AT_HOLD), never at an unknown price.
    *  `ref`: the one booking it names (a browser charge's session and time): a second admit of the same ref is not booked.
    *  `under`: the key of the model session whose tool call it runs in (the CLI's session): a request of that session
    *  still in flight may be the one that asked for the call, unbooked until the call returns (Claude Code books its
@@ -208,7 +212,7 @@ export interface ModelRequest {
    *  Not written on its record. `reported`: what it is settled at is the provider's own figure for the call (its answer
    *  says what it charged), not a price this server set; written on its record, so a read of the booking can say how a
    *  charge's figure was reached. */
-  paid?: { name: string; basis: string; call?: string; charged_by?: string; tool?: string; tag?: string; owed?: true; hold?: true; ref?: string; under?: string; reported?: true };
+  paid?: { name: string; basis: string; call?: string; charged_by?: string; tool?: string; tag?: string; owed?: true; hold?: true; pending?: true; ref?: string; under?: string; reported?: true };
   /** A side call, never its turn's own: on another model than the session's (a client's title, a summary), or the
    *  host's own request beside the harness's (`host`). */
   side?: true;

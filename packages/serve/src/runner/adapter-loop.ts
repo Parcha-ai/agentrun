@@ -463,6 +463,13 @@ export type AdapterRun = PiRun & {
   /** The runner's presence incarnation (LoopDeps.incarnation): with the claim's runner, who keeps a computer a park pins
    *  to its runner (computer-for-claim.ts ClaimLaunch.holder). Absent where no loop gave one. */
   readonly incarnation?: string;
+  /** A cut for the run's end's computer calls (RunTools.end, its endCut), made as the end begins: aborted when the
+   *  runner's close cuts the tool hosts' release (LoopDeps.releaseBy: its window less its reserve), or, with no close,
+   *  at the release's own bound from then (releaseBoundMs). Absent where no loop gave one. */
+  readonly endCut?: () => AbortSignal;
+  /** The runner's fence on the claim (LoopDeps.stillHolds): the spec's holds sweep the run's scratch at its end only
+   *  while it says held (spec-holds.ts). Absent where no loop gave one: nothing is swept. */
+  readonly stillHolds?: () => boolean | Promise<boolean>;
   /** LoopDeps.handBack: a request the run needs refused because the runner is closing hands the run back to resume
    *  (claim-secrets.ts: the plan's renewal). Absent where no loop gave one. */
   readonly handBack?: () => Promise<void>;
@@ -557,7 +564,7 @@ const DELIVER_NOW_MS = 5_000;
 const WRAP_UP_OFFER_MS = 30_000;
 /** A server note a request may carry: the replaced computer's (no field), where the computer reaches (`reach`), where
  *  the run's files are (`files`), the cap's wrap-up (`cap`) or the free limit's (`freeLimit`). */
-type ServerNote = { words: string; reach?: true; files?: true; cap?: { leftUsd: number; capUsd: number }; freeLimit?: number };
+type ServerNote = { words: string; reach?: true; files?: true; cap?: { leftUsd: number; capUsd: number; nonePriced?: true }; freeLimit?: number };
 
 /** A note the model was told (it begins with SERVER_NOTE_LABEL) as the server's row for it says it: the words after the
  *  label, their first letter a capital, since the row is the server's already ("AgentRun: …", timeline.ts CAP_WRAPUP). */
@@ -1110,6 +1117,32 @@ function adapterLoop(specOf: (claim: Claim, run: AdapterRun) => AdapterRunSpec |
   /** While the tool hosts' release runs: sets its cut again by its bound and LoopDeps.releaseBy as they read now (a
    *  shutdown that comes while it runs, its close's window then known). */
   let releaseRearm: (() => void) | undefined;
+  /** Each end's cut not yet come (endCut), set again when the close's window becomes known. */
+  const endCuts = new Set<() => void>();
+  /** A cut for the run's end's computer calls (AdapterRun.endCut), from now: at the close's releaseBy (its window less
+   *  its reserve, the point the tool hosts' release is cut by), or with no close the release's bound from now
+   *  (releaseBoundMs). A shutdown or a close that comes while the end runs sets it again by the window (stop, closing), as it does
+   *  the release's (releaseRearm). So an end on a daemon that never answers (it died mid-run) stops there, and the
+   *  claim's release after it (its cut written, the run handed back, the computer let go) lands inside the window. */
+  const endCut = (): AbortSignal => {
+    const began = Date.now();
+    const cut = new AbortController();
+    const by = (): number => deps.releaseBy?.() ?? began + (deps.releaseBoundMs ?? releaseBoundMs());
+    let timer: NodeJS.Timeout | undefined;
+    const arm = (): void => {
+      clearTimeout(timer);
+      if (Date.now() < by()) {
+        timer = setTimeout(arm, by() - Date.now());
+        timer.unref();
+        return;
+      }
+      endCuts.delete(arm);
+      cut.abort(new Error(`the run's end did not finish within ${by() - began} ms`));
+    };
+    endCuts.add(arm);
+    arm();
+    return cut.signal;
+  };
   /** Ends the hold a shutdown's stop puts on the claim's journal (holdForRelease), while it stands. */
   let releaseHold: (() => void) | undefined;
   /** A tool host's beforeRelease, once per claim: before a park's seal and before the end's commit (the end is the
@@ -2064,7 +2097,7 @@ function adapterLoop(specOf: (claim: Claim, run: AdapterRun) => AdapterRunSpec |
           if (passGate.sealed) return;
           passGate.expect(writesEntry(kind, test), { run: { summary } }).catch(() => undefined);
         };
-        const runOf: AdapterRun = { harness, registry, setModels: (given) => (models = given), ledger, redact: deps.redact, signal: deps.signal, stopped: AbortSignal.any([deps.signal, stopAbort.signal]), phase, rowSummaryOn, ...(deps.incarnation ? { incarnation: deps.incarnation } : {}), ...(deps.handBack ? { handBack: deps.handBack } : {}) };
+        const runOf: AdapterRun = { harness, registry, setModels: (given) => (models = given), ledger, redact: deps.redact, signal: deps.signal, stopped: AbortSignal.any([deps.signal, stopAbort.signal]), phase, rowSummaryOn, ...(deps.incarnation ? { incarnation: deps.incarnation } : {}), ...(deps.handBack ? { handBack: deps.handBack } : {}), ...(deps.stillHolds ? { stillHolds: deps.stillHolds } : {}), endCut };
         // The spec, its MCP claim step among it (mcpForClaim, before the session opens). A refusal there ends the run in its
         // words with nothing sent; a claim lost during its refresh ends the loop with nothing more written. A claim the spec
         // refuses (ClaimRefused: a handed sign-in that won't read back) ends the run in its words too.
@@ -2427,10 +2460,10 @@ function adapterLoop(specOf: (claim: Claim, run: AdapterRun) => AdapterRunSpec |
             data = { words: rowWords(told.words), ...(told.files ? { files: true } : {}), ...(told.reach ? { reach: true } : {}) };
             what = told.files ? "the computer files note's row" : told.reach ? "the computer reach note's row" : "the replaced computer's note row";
           } else {
-            const { leftUsd, capUsd } = told.cap;
+            const { leftUsd, capUsd, nonePriced } = told.cap;
             if (toldAt(capUsd)) return undefined;
             toldCaps.push(capUsd);
-            data = { words: rowWords(told.words), leftUsd, capUsd };
+            data = { words: rowWords(told.words), leftUsd, capUsd, ...(nonePriced ? { nonePriced } : {}) };
             what = "the wrap-up's row";
           }
           return async () => {
@@ -2482,8 +2515,11 @@ function adapterLoop(specOf: (claim: Claim, run: AdapterRun) => AdapterRunSpec |
           // admission would count that request's own hold as taken after it answered.)
           const atLine = wrappingUp(capUsd, spentUsd + heldUsd, reserveOf(figuresOf(model, asked)));
           const leftUsd = capUsd - spentUsd - heldUsd;
-          const note = due ?? (atLine ? { words: wrapUpWords(leftUsd, capNote.costs.length === 0), leftUsd } : undefined);
-          return note ? { words: note.words, cap: { leftUsd: note.leftUsd, capUsd } } : freeNote();
+          // Before anything is priced the note tells the budget, not a finish (wrapUpWords nonePriced, the rule's words as
+          // its own): its row says so, and the run's wind-down (run-view.ts windDownOf) never counts it.
+          const nonePriced = capNote.costs.length === 0;
+          const note = due ?? (atLine ? { words: wrapUpWords(leftUsd, nonePriced), leftUsd } : undefined);
+          return note ? { words: note.words, cap: { leftUsd: note.leftUsd, capUsd, ...(nonePriced ? { nonePriced: true as const } : {}) } } : freeNote();
         };
         // The rule before a side effect for every paid model request, on the path every adapter's requests take: the
         // booking writes the request's record, then awaits request_start before the request leaves, so the flush here
@@ -4709,16 +4745,22 @@ function adapterLoop(specOf: (claim: Claim, run: AdapterRun) => AdapterRunSpec |
       stopReason ??= reason;
       if (reason.kind === "shutdown") holdForRelease();
       if (reason.kind !== "command") gate?.seal(new Interrupted(reason.kind));
-      // A release under way takes the close's window as its cut from now (releaseHost).
-      if (reason.kind === "shutdown") releaseRearm?.();
+      // A release under way takes the close's window as its cut from now (releaseHost), and so does an end under way
+      // (endCut).
+      if (reason.kind === "shutdown") {
+        releaseRearm?.();
+        for (const arm of endCuts) arm();
+      }
       stopped();
       stopAbort.abort(new Interrupted(reason.kind));
       wakeInbox();
       await finished?.catch(() => undefined);
     },
     closing() {
-      // A release under way takes the close's window as its cut from now, its stop left as it was (releaseHost).
+      // A release under way takes the close's window as its cut from now, its stop left as it was (releaseHost), and so
+      // does an end under way (endCut).
       releaseRearm?.();
+      for (const arm of endCuts) arm();
     },
   };
 }
