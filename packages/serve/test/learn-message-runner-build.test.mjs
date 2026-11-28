@@ -14,7 +14,7 @@ import assert from "node:assert/strict";
 import { existsSync, readFileSync } from "node:fs";
 import { test } from "node:test";
 import { fakeAnthropic } from "@parcha/agentrun-harness-claude/testing";
-import { ended, learner, learningAt, made, sleep, started } from "./learn-support.mjs";
+import { ended, learner, learningAt, made, runnerKnowsLearn, sleep, started } from "./learn-support.mjs";
 import { serve, withEnv } from "./support.mjs";
 
 const VERSION = JSON.parse(readFileSync(new URL("../package.json", import.meta.url), "utf8")).version;
@@ -28,7 +28,8 @@ const SKIP = { timeout: 300_000, skip: !existsSync("/usr/bin/setpriv") && "no se
 const BEFORE = { runner: "runner-before", incarnation: "i-before", refused: null, slots: 4 };
 
 /** An agent that learns on claude-agent behind a fake Anthropic (compile_after 3: each follow-up's round is a correction
- *  alone). `hold()` makes the model's next answers wait until the promise it returns is released. */
+ *  alone), the runner beside its server at LEARN_FLOOR (runnerKnowsLearn). `hold()` makes the model's next answers wait
+ *  until the promise it returns is released. */
 async function learning(t) {
   const requests = [];
   let held;
@@ -46,6 +47,7 @@ async function learning(t) {
   });
   withEnv(t, { ANTHROPIC_API_KEY: "fake-test-key", ANTHROPIC_BASE_URL: fake.url, AGENT_MODEL: `anthropic/${MODEL}` }, ["AGENT_MODEL_BASE_URL", "AGENT_MODEL_STRONG"]);
   const { api, store } = await serve(t, { learning: "on", faux: undefined });
+  await runnerKnowsLearn(store);
   await made(api, learner("walk", { harness: "claude-agent", model: `anthropic/${MODEL}`, learning: { compile_after: 3 } }));
   const hold = () => {
     let release;
@@ -236,7 +238,7 @@ test("learn: false while a live runner does not know it (a release below LEARN_F
   assert.equal((await learningAt(store, "walk")).text("corrections.md"), `- ${FIRST}\n- ${SECOND}\n`, "the said lines alone: nothing of the learn: false messages");
 });
 
-test("a run held by a runner of this build, while another live runner says an earlier build: learn: false is still refused (whichever runner ends the run applies it), nothing written", SKIP, async (t) => {
+test("a run held by a runner that knows learn: false, while another live runner says an earlier build: learn: false is still refused (whichever runner ends the run applies it), its words naming that runner alone, nothing written", SKIP, async (t) => {
   const { api, store, requests, hold } = await learning(t);
   const release = hold();
   const runId = await started(api, "walk", ASK);
@@ -246,12 +248,14 @@ test("a run held by a runner of this build, while another live runner says an ea
   }
   const holder = (await store.runs.get(runId)).runner;
   const live = await store.runners.live(STALE_MS);
-  assert.deepEqual(live.map((row) => [row.runner, row.version]), [[holder, VERSION]], "the run is held by the one runner there, of this build");
+  assert.deepEqual(live.map((row) => [row.runner, row.version]), [[holder, "0.1.0-beta.70"]], "the run is held by the one runner there, at the floor");
   await store.runners.put({ ...BEFORE, version: "0.0.9" });
   const before = await snapshot(api, store, runId);
-  refused(await api("POST", `/runs/${runId}/messages`, { content: HOST("Mid-turn words the host wrapped: never keep them."), learn: false }));
+  const sent = await api("POST", `/runs/${runId}/messages`, { content: HOST("Mid-turn words the host wrapped: never keep them."), learn: false });
+  refused(sent);
+  assert.match(sent.body.error.message, /\(runner-before at 0\.0\.9\)/, "the earlier runner alone");
   assert.deepEqual(await snapshot(api, store, runId), before, "nothing written");
-  assert.equal((await store.runs.get(runId)).runner, holder, "still held by the runner of this build");
+  assert.equal((await store.runs.get(runId)).runner, holder, "still held by the runner that knows the mark");
   release();
   await ended(api, runId);
 });

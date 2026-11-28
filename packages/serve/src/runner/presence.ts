@@ -178,24 +178,40 @@ export function buildAtLeast(version: string | null, floor: string): boolean {
   return a !== null && b !== null && compareVersions(a, b) >= 0;
 }
 
-/** The first build that knows `learn: false` on a message (messagelearn/1): the first release that carries it. A runner
- *  of this build or a later one keeps nothing of a marked message. Compared to this floor, never to the server's own
- *  build: a later server (beta.71) with runners of this floor or later (beta.70) still serves the mark through its roll.
+/** The first release that knows `learn: false` on a message (messagelearn/1): the first release that carries it. A
+ *  release runner (knowsLearn) of this version or a later one keeps nothing of a marked message. Compared to this floor,
+ *  never to the server's own build: a later server (beta.71) with runners of this floor or later (beta.70) still serves
+ *  the mark through its roll, and a release-form string equal to the server's says nothing of the mark (main between two
+ *  releases says the last release's version, as a runner of that release does).
  *  The release that carries this change sets it before it is tagged: if that is not 0.1.0-beta.70, the floor moves to
  *  the release that is. A floor set too low lets a runner that does not know the mark keep what it marks. */
 export const LEARN_FLOOR = "0.1.0-beta.70";
 
+/** A canary's pre-release (scripts/canary.mjs): canary.<workflow run>.g<the commit's sha7>. */
+const CANARY = /^canary\.\d+\.g[0-9a-f]{7}$/;
+/** A release's pre-release (a release is x.y.z, or x.y.z-beta.N). */
+const BETA = /^beta\.\d+$/;
+
 /** Whether a runner whose row says `version` (RunnerRow.version) keeps nothing of a `learn: false` message, on a server
- *  of build `server` (RUNNER_VERSION): its version parses and is LEARN_FLOOR or later, or is the server's own build. A
- *  row with no version (a build before runners.version) or one that does not parse counts as earlier: it says nothing of
- *  what it knows, and two equal strings that are not versions are not the same build. */
+ *  of build `server` (RUNNER_VERSION). Fails closed: only two kinds of build say they know the mark.
+ *  - A release (x.y.z, or x.y.z-beta.N) of LEARN_FLOOR or later. Never for being equal to the server's build: a dev
+ *    build between two releases says the last release's version (main's package.json until the release commit), the
+ *    same string a released runner of that version says, and that runner does not know the mark.
+ *  - A canary (x.y.z-canary.<run>.g<sha7>) that is exactly the server's build: its commit's sha makes it one build.
+ *    Never compared to the floor: semver orders `canary` above `beta` in ASCII, so every canary of a core sorts above
+ *    each of its betas, one built before the mark too.
+ *  Anything else is a runner that does not know the mark: no version (a build before runners.version), one that does not
+ *  parse, another pre-release tag (rc, alpha, dev, a tag this repository does not release), or build metadata (+...),
+ *  which no release or canary carries. A dev build's own runners refuse the mark with it until the release that carries
+ *  LEARN_FLOOR, whose package.json says the floor. */
 export function knowsLearn(version: string | null, server: string = RUNNER_VERSION): boolean {
-  if (version === null || VERSION.exec(version) === null) return false;
-  // The same build knows what the server knows. A build between two releases says the last release's version (main's
-  // package.json until the release commit), below the floor, so without this its own runners would refuse every mark.
-  // After the release that carries LEARN_FLOOR, main reports LEARN_FLOOR or later, so this only matters for dev builds
-  // between this change's merge and that release.
-  if (version === server) return true;
+  if (version === null) return false;
+  const parsed = VERSION.exec(version);
+  if (parsed === null) return false;
+  if (version.includes("+")) return false;
+  const pre = parsed[4];
+  if (pre !== undefined && CANARY.test(pre)) return version === server;
+  if (pre !== undefined && !BETA.test(pre)) return false;
   return buildAtLeast(version, LEARN_FLOOR);
 }
 
@@ -209,13 +225,15 @@ export function knowsLearn(version: string | null, server: string = RUNNER_VERSI
  *  crashed, a lost lease, a follow-up's next claim), and a refusing runner claims again once its words clear. With no
  *  runner there, nothing is refused, as refuseWhileNoRunner: the run queues for the runners a roll starts.
  *  A runner's build is its row's version, the one word on the row that moves with each release (no schema change: the
- *  row's `knows` moves only with a migration); releases and canaries (a run number each) are told apart. The refusal is
- *  503 `unavailable`, retryable: nothing is written, and once every runner knows the mark the same message is taken. */
+ *  row's `knows` moves only with a migration). Only a release of LEARN_FLOOR or later, or a canary of this server's own
+ *  build, counts (knowsLearn): a server built from main between two releases refuses the mark, its own runners beside it
+ *  included, until the release that carries the floor. The refusal is 503 `unavailable`, retryable: nothing is written,
+ *  and once every runner knows the mark the same message is taken. */
 export async function refuseLearnWhileEarlierRunner(runners: Pick<Runners, "live">, build: string = RUNNER_VERSION): Promise<void> {
   const earlier = (await runners.live(RUNNER_STALE_MS)).filter((row) => !knowsLearn(row.version, build));
   if (earlier.length === 0) return;
   const which = earlier.map((row) => `${row.runner} at ${row.version || "no version"}`).join(", ");
-  throw new ApiError("unavailable", `A runner of an earlier build is there (${which}): it could apply this message and would keep its content in the run's learning, as it does not know learn: false (${LEARN_FLOOR} or later, or this server's build ${build}, does). Send it again once every runner runs such a build.`, { retry_after_ms: PRESENCE_RENEW_MS });
+  throw new ApiError("unavailable", `A runner of an earlier build is there (${which}): it could apply this message and would keep its content in the run's learning, as it does not know learn: false (a release ${LEARN_FLOOR} or later knows it, as does a canary of this server's own build; this server is ${build}). Send it again once every runner runs such a build.`, { retry_after_ms: PRESENCE_RENEW_MS });
 }
 
 /** The code a run fails with when no runner here could take it (its error's code, and a launch's refusal's). */

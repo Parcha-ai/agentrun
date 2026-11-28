@@ -11,7 +11,7 @@ import assert from "node:assert/strict";
 import { existsSync } from "node:fs";
 import { test } from "node:test";
 import { fakeAnthropic } from "@parcha/agentrun-harness-claude/testing";
-import { ended, LEARN, learner, learningAt, made, started } from "./learn-support.mjs";
+import { ended, LEARN, learner, learningAt, made, runnerKnowsLearn, started } from "./learn-support.mjs";
 import { serve, withEnv } from "./support.mjs";
 
 const MODEL = "claude-haiku-5-5";
@@ -29,7 +29,8 @@ const userTexts = ({ body }) => (body.messages ?? []).filter((m) => m.role === "
 const SKIP = { timeout: 300_000, skip: !existsSync("/usr/bin/setpriv") && "no setpriv here" };
 
 /** An agent that learns on claude-agent behind a fake Anthropic (compile_after 3: no round here compiles, each
- *  follow-up's round is a correction alone), its first run ended. */
+ *  follow-up's round is a correction alone), the runner beside its server at LEARN_FLOOR (runnerKnowsLearn), its first
+ *  run ended. */
 async function learning(t) {
   const requests = [];
   const fake = await fakeAnthropic({
@@ -42,6 +43,7 @@ async function learning(t) {
   t.after(() => fake.close());
   withEnv(t, { ANTHROPIC_API_KEY: "fake-test-key", ANTHROPIC_BASE_URL: fake.url, AGENT_MODEL: `anthropic/${MODEL}` }, ["AGENT_MODEL_BASE_URL", "AGENT_MODEL_STRONG"]);
   const { api, store } = await serve(t, { learning: "on", faux: undefined });
+  await runnerKnowsLearn(store);
   await made(api, learner("walk", { harness: "claude-agent", model: `anthropic/${MODEL}`, learning: { compile_after: 3 } }));
   const runId = await started(api, "walk", ASK);
   await ended(api, runId);
@@ -177,6 +179,7 @@ test("a short follow-up sent with learn: false: nothing of it is kept, the model
 
 test("learn: false with said is refused, 422 input_invalid not_allowed at learn, nothing written; learn that is not a boolean is wrong_type; the server says it takes learn (features.messages.learn)", { timeout: 120_000 }, async (t) => {
   const { api, store } = await serve(t, { learning: "on", faux: LEARN });
+  await runnerKnowsLearn(store);
   const caps = (await api("GET", "/capabilities")).body;
   assert.equal(caps.features.messages.learn, true, JSON.stringify(caps.features.messages));
   await made(api, learner("marked"));
