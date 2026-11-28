@@ -16,11 +16,11 @@ import { createHash } from "node:crypto";
 import { packageSha256 } from "./agent-package.js";
 import { ApiError } from "./errors.js";
 import { type Cut, SCRUB_RULES, scrub, type ScrubOptions, type ScrubResult } from "./secret-cut.js";
+import { type CommandFacts, commandFacts, isPlaceholder } from "./secret-rules.js";
 import { type CallContext, callContexts, effectContext, rowOutput } from "./share-context.js";
 import { WITHHELD_SIGN_IN } from "./run-view.js";
 import { cutFileText } from "./run-file-cut.js";
 import { keyShaped } from "./secret-name.js";
-import { isPlaceholder } from "./secret-rules.js";
 import { stable } from "./validate.js";
 
 /** The run view's fields a share carries (share-design §1, the `run` allowlist, store-view.ts viewOfRun); every other
@@ -218,6 +218,14 @@ export async function exportBundle(input: ExportInput): Promise<{ body: string; 
   // it. A run with no dump is cut once. A string the first pass cut a dump in holds, the second time, only those of them it
   // says outside its dumps (`outside`, by pointer): a held value inside a dump would name the dump's cut held (ruling C),
   // and the dump is still cut whole by its command.
+  // A call's command read once (commandFacts) for every string of its output: each row's or effect's context is one
+  // object for all of its strings, and this export's alone, so its facts go when the export does (both passes share it).
+  const facts = new WeakMap<CutContext, CommandFacts>();
+  const factsOf = (context: CutContext, command: string): CommandFacts => {
+    let made = facts.get(context);
+    if (made === undefined) facts.set(context, (made = commandFacts(command)));
+    return made;
+  };
   const cutWith = async (more: readonly string[], outside?: ReadonlyMap<string, string>) => {
     const held = [...input.held, ...more];
     const dumped: string[] = [];
@@ -254,7 +262,7 @@ export async function exportBundle(input: ExportInput): Promise<{ body: string; 
       try {
         const said = outside?.get(at);
         const heldHere = said === undefined ? held : [...input.held, ...more.filter((value) => said.includes(value))];
-        result = await cutPass(text, { mode: "cut", held: heldHere, keep, ...(context?.path !== undefined ? { path: context.path } : {}), ...(context?.command !== undefined ? { command: context.command } : {}), ...(context?.flattened ? { flattened: true } : {}) });
+        result = await cutPass(text, { mode: "cut", held: heldHere, keep, ...(context?.path !== undefined ? { path: context.path } : {}), ...(context?.command !== undefined ? { command: context.command, commandFacts: factsOf(context, context.command) } : {}), ...(context?.flattened ? { flattened: true } : {}) });
       } catch {
         throw new ExportFailed("a scrub threw");
       }

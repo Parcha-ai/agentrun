@@ -168,7 +168,7 @@ export interface components {
     places: {
       modes: ("runner" | "sandbox")[];
       boxes: {
-        id: "docker" | "daytona" | "modal" | "e2b" | "agent37" | "morph" | "cloudflare" | "fly" | "render" | "boxd" | "groundbox";
+        id: "docker" | "daytona" | "modal" | "e2b" | "agent37" | "morph" | "cloudflare" | "fly" | "render" | "boxd" | "groundbox" | "vercel" | "sprites" | "instabox" | "northflank";
         available: boolean;
         state: "ready" | "unavailable";
         reason?: string;
@@ -180,7 +180,7 @@ export interface components {
         mode: "runner";
       } | {
         mode: "sandbox";
-        box: "docker" | "daytona" | "modal" | "e2b" | "agent37" | "morph" | "cloudflare" | "fly" | "render" | "boxd" | "groundbox";
+        box: "docker" | "daytona" | "modal" | "e2b" | "agent37" | "morph" | "cloudflare" | "fly" | "render" | "boxd" | "groundbox" | "vercel" | "sprites" | "instabox" | "northflank";
       } | null;
       default_reason?: string;
       allow: string[];
@@ -394,7 +394,7 @@ export interface components {
       mode: "runner";
     } | {
       mode: "sandbox";
-      box: "docker" | "daytona" | "modal" | "e2b" | "agent37" | "morph" | "cloudflare" | "fly" | "render" | "boxd" | "groundbox";
+      box: "docker" | "daytona" | "modal" | "e2b" | "agent37" | "morph" | "cloudflare" | "fly" | "render" | "boxd" | "groundbox" | "vercel" | "sprites" | "instabox" | "northflank";
     };
     computer?: {
       kind: "none" | "sandbox" | "desktop" | "phone" | "browser";
@@ -649,6 +649,7 @@ export interface components {
       auth: ("none" | "bearer" | "headers" | "oauth" | "github_app" | "per_run")[];
       at_rest: "sealed";
       harnesses: string[];
+      composio_key_envs?: string[];
       composio_per_run: boolean;
     };
     tool_permissions?: boolean;
@@ -1015,6 +1016,7 @@ export interface components {
     }[];
     input?: Record<string, unknown> | null;
     file_ids?: string[];
+    warnings?: components["InputIssue"][];
     claim?: {
       runner: string;
       epoch: number;
@@ -1024,7 +1026,7 @@ export interface components {
       mode: "runner";
     } | {
       mode: "sandbox";
-      box: "docker" | "daytona" | "modal" | "e2b" | "agent37" | "morph" | "cloudflare" | "fly" | "render" | "boxd" | "groundbox";
+      box: "docker" | "daytona" | "modal" | "e2b" | "agent37" | "morph" | "cloudflare" | "fly" | "render" | "boxd" | "groundbox" | "vercel" | "sprites" | "instabox" | "northflank";
     };
     computer?: {
       kind: "sandbox" | "desktop" | "phone" | "browser";
@@ -1059,6 +1061,7 @@ export interface components {
       kind: "question";
       question: string;
       asked_at: string;
+      expires_at?: string;
     } | {
       kind: "approval";
       id: string;
@@ -1098,7 +1101,7 @@ export interface components {
       kind: "stopped";
     } | null;
     imported_from?: {
-      source: "claude-code" | "codex" | "pi" | "opencode" | "copilot";
+      source: "claude-code" | "codex" | "pi" | "opencode" | "copilot" | "cursor";
       session: string;
     } | null;
     trigger?: {
@@ -1370,6 +1373,7 @@ export interface components {
       kind: "question";
       question: string;
       asked_at: string;
+      expires_at?: string;
     } | {
       kind: "approval";
       id: string;
@@ -1409,7 +1413,7 @@ export interface components {
       kind: "stopped";
     } | null;
     imported_from?: {
-      source: "claude-code" | "codex" | "pi" | "opencode" | "copilot";
+      source: "claude-code" | "codex" | "pi" | "opencode" | "copilot" | "cursor";
       session: string;
     } | null;
     trigger?: {
@@ -3228,7 +3232,7 @@ export interface operations {
       auth: {
         type: "none" | "bearer" | "headers" | "oauth" | "github_app" | "per_run";
         headers?: string[];
-        api_key_env?: "COMPOSIO_API_KEY";
+        api_key_env?: "COMPOSIO_API_KEY" | "AGENTRUN_COMPOSIO_API_KEY";
       };
       credential: "sealed" | "unreadable" | "expired" | null;
       oauth?: {
@@ -3979,7 +3983,7 @@ export interface operations {
           unknown_cost_runs: number;
         }[];
         by_source: {
-          source: "live" | "claude-code" | "codex" | "pi" | "opencode" | "copilot";
+          source: "live" | "claude-code" | "codex" | "pi" | "opencode" | "copilot" | "cursor";
           runs: number;
           completed: number;
           needs_review: number;
@@ -4461,6 +4465,8 @@ export interface operations {
       };
       cost_usd: number;
       unpriced_requests: number;
+      tokens_unknown_requests: number;
+      time_unknown_requests: number;
       days: {
         day: string;
         requests: number;
@@ -4474,6 +4480,7 @@ export interface operations {
         sessions: number;
         requests: number;
         tokens: number;
+        tokens_unknown_requests: number;
         sources: string[];
       }[];
       models: {
@@ -4482,6 +4489,7 @@ export interface operations {
         tokens: number;
         cost_usd: number;
         unpriced_requests: number;
+        tokens_unknown_requests: number;
       }[];
       sources: {
         source: string;
@@ -4835,7 +4843,8 @@ export interface operations {
   };
   listComposioToolkits: {
     body: {
-      api_key: string;
+      api_key?: string;
+      api_key_env?: "COMPOSIO_API_KEY" | "AGENTRUN_COMPOSIO_API_KEY";
     };
     answer: {
       toolkits: {
@@ -4846,8 +4855,9 @@ export interface operations {
   };
   listComposioTools: {
     body: {
-      api_key: string;
       toolkit: string;
+      api_key?: string;
+      api_key_env?: "COMPOSIO_API_KEY" | "AGENTRUN_COMPOSIO_API_KEY";
     };
     answer: {
       toolkit: string;
@@ -5152,6 +5162,7 @@ export interface operations {
               };
             };
             unjudged?: number;
+            unread?: number;
           }>;
           of?: string[];
           cost_usd?: number | null;
@@ -5182,6 +5193,8 @@ export interface operations {
               value?: string;
             }[];
           }[];
+          unread?: number;
+          undecided?: true;
           stopped?: true;
           released?: number;
           fresh_reads?: number;
@@ -5202,6 +5215,7 @@ export interface operations {
                 agent_right: number;
               };
               unjudged?: number;
+              unread?: number;
             }>;
             of: string[];
             outcomes: {
@@ -5226,6 +5240,7 @@ export interface operations {
               }[];
             }[];
             fresh_reads?: number;
+            unread?: number;
           };
         };
         runs?: string[];
@@ -5313,6 +5328,7 @@ export interface operations {
                 };
               };
               unjudged?: number;
+              unread?: number;
             }>;
             of?: string[];
             cost_usd?: number | null;
@@ -5343,6 +5359,8 @@ export interface operations {
                 value?: string;
               }[];
             }[];
+            unread?: number;
+            undecided?: true;
             stopped?: true;
             released?: number;
             fresh_reads?: number;
@@ -5363,6 +5381,7 @@ export interface operations {
                   agent_right: number;
                 };
                 unjudged?: number;
+                unread?: number;
               }>;
               of: string[];
               outcomes: {
@@ -5387,6 +5406,7 @@ export interface operations {
                 }[];
               }[];
               fresh_reads?: number;
+              unread?: number;
             };
           } | null;
         } | null;
@@ -5432,7 +5452,7 @@ export interface operations {
         auth: {
           type: "none" | "bearer" | "headers" | "oauth" | "github_app" | "per_run";
           headers?: string[];
-          api_key_env?: "COMPOSIO_API_KEY";
+          api_key_env?: "COMPOSIO_API_KEY" | "AGENTRUN_COMPOSIO_API_KEY";
         };
         credential: "sealed" | "unreadable" | "expired" | null;
         oauth?: {
@@ -6562,7 +6582,7 @@ export interface operations {
         auth: {
           type: "none" | "bearer" | "headers" | "oauth" | "github_app" | "per_run";
           headers?: string[];
-          api_key_env?: "COMPOSIO_API_KEY";
+          api_key_env?: "COMPOSIO_API_KEY" | "AGENTRUN_COMPOSIO_API_KEY";
         };
         credential: "sealed" | "unreadable" | "expired" | null;
         oauth?: {
@@ -6943,7 +6963,7 @@ export interface operations {
       auth_config_id?: string;
       price_usd?: number;
       api_key?: string;
-      api_key_env?: "COMPOSIO_API_KEY";
+      api_key_env?: "COMPOSIO_API_KEY" | "AGENTRUN_COMPOSIO_API_KEY";
     };
     answer: {
       server: {
@@ -6954,7 +6974,7 @@ export interface operations {
         auth: {
           type: "none" | "bearer" | "headers" | "oauth" | "github_app" | "per_run";
           headers?: string[];
-          api_key_env?: "COMPOSIO_API_KEY";
+          api_key_env?: "COMPOSIO_API_KEY" | "AGENTRUN_COMPOSIO_API_KEY";
         };
         credential: "sealed" | "unreadable" | "expired" | null;
         oauth?: {
@@ -7103,7 +7123,7 @@ export interface operations {
       auth: {
         type: "none" | "bearer" | "headers" | "oauth" | "github_app" | "per_run";
         headers?: string[];
-        api_key_env?: "COMPOSIO_API_KEY";
+        api_key_env?: "COMPOSIO_API_KEY" | "AGENTRUN_COMPOSIO_API_KEY";
       };
       credential: "sealed" | "unreadable" | "expired" | null;
       oauth?: {
@@ -7252,8 +7272,28 @@ export interface operations {
   scanForSuggestions: {
     body: {
       repo: string;
+      start?: "host";
+      run_id?: string;
+      scan?: string;
     };
     answer: {
+      repo: string;
+      run_id: string;
+      agent_id: string;
+      status: "running";
+      already_running: boolean;
+    } | {
+      repo: string;
+      agent_id: string;
+      input: {
+        content: string;
+      };
+      scan: string;
+      status: "starting";
+    } | {
+      repo: string;
+      status: "released";
+    } | {
       repo: string;
       run_id: string;
       agent_id: string;

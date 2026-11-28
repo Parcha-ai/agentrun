@@ -182,7 +182,7 @@ export type DefinitionInput = {
     mode: "runner";
   } | {
     mode: "sandbox";
-    box: "docker" | "daytona" | "modal" | "e2b" | "agent37" | "morph" | "cloudflare" | "fly" | "render" | "boxd" | "groundbox";
+    box: "docker" | "daytona" | "modal" | "e2b" | "agent37" | "morph" | "cloudflare" | "fly" | "render" | "boxd" | "groundbox" | "vercel" | "sprites" | "instabox" | "northflank";
   };
   computer?: {
     kind: "none" | "sandbox" | "desktop" | "phone" | "browser";
@@ -517,6 +517,7 @@ export type RunSummary = {
     kind: "question";
     question: string;
     asked_at: string;
+    expires_at?: string;
   } | {
     kind: "approval";
     id: string;
@@ -556,7 +557,7 @@ export type RunSummary = {
     kind: "stopped";
   } | null;
   imported_from?: {
-    source: "claude-code" | "codex" | "pi" | "opencode" | "copilot";
+    source: "claude-code" | "codex" | "pi" | "opencode" | "copilot" | "cursor";
     session: string;
   } | null;
   trigger?: {
@@ -815,6 +816,7 @@ export type Run = {
   }>;
   input?: Record<string, unknown> | null;
   file_ids?: Array<string>;
+  warnings?: Array<InputIssue>;
   claim?: {
     runner: string;
     epoch: number;
@@ -824,7 +826,7 @@ export type Run = {
     mode: "runner";
   } | {
     mode: "sandbox";
-    box: "docker" | "daytona" | "modal" | "e2b" | "agent37" | "morph" | "cloudflare" | "fly" | "render" | "boxd" | "groundbox";
+    box: "docker" | "daytona" | "modal" | "e2b" | "agent37" | "morph" | "cloudflare" | "fly" | "render" | "boxd" | "groundbox" | "vercel" | "sprites" | "instabox" | "northflank";
   };
   computer?: {
     kind: "sandbox" | "desktop" | "phone" | "browser";
@@ -859,6 +861,7 @@ export type Run = {
     kind: "question";
     question: string;
     asked_at: string;
+    expires_at?: string;
   } | {
     kind: "approval";
     id: string;
@@ -898,7 +901,7 @@ export type Run = {
     kind: "stopped";
   } | null;
   imported_from?: {
-    source: "claude-code" | "codex" | "pi" | "opencode" | "copilot";
+    source: "claude-code" | "codex" | "pi" | "opencode" | "copilot" | "cursor";
     session: string;
   } | null;
   trigger?: {
@@ -1193,7 +1196,7 @@ export type Capabilities = {
   places: {
     modes: Array<"runner" | "sandbox">;
     boxes: Array<{
-      id: "docker" | "daytona" | "modal" | "e2b" | "agent37" | "morph" | "cloudflare" | "fly" | "render" | "boxd" | "groundbox";
+      id: "docker" | "daytona" | "modal" | "e2b" | "agent37" | "morph" | "cloudflare" | "fly" | "render" | "boxd" | "groundbox" | "vercel" | "sprites" | "instabox" | "northflank";
       available: boolean;
       state: "ready" | "unavailable";
       reason?: string;
@@ -1205,7 +1208,7 @@ export type Capabilities = {
       mode: "runner";
     } | {
       mode: "sandbox";
-      box: "docker" | "daytona" | "modal" | "e2b" | "agent37" | "morph" | "cloudflare" | "fly" | "render" | "boxd" | "groundbox";
+      box: "docker" | "daytona" | "modal" | "e2b" | "agent37" | "morph" | "cloudflare" | "fly" | "render" | "boxd" | "groundbox" | "vercel" | "sprites" | "instabox" | "northflank";
     } | null;
     default_reason?: string;
     allow: Array<string>;
@@ -1395,6 +1398,7 @@ export type Features = {
     auth: Array<"none" | "bearer" | "headers" | "oauth" | "github_app" | "per_run">;
     at_rest: "sealed";
     harnesses: Array<string>;
+    composio_key_envs?: Array<string>;
     composio_per_run: boolean;
   };
   tool_permissions?: boolean;
@@ -1897,6 +1901,7 @@ export type ListLearningPromotionsResponse = {
           };
         };
         unjudged?: number;
+        unread?: number;
       }>;
       of?: Array<string>;
       cost_usd?: number | null;
@@ -1927,6 +1932,8 @@ export type ListLearningPromotionsResponse = {
           value?: string;
         }>;
       }>;
+      unread?: number;
+      undecided?: true;
       stopped?: true;
       released?: number;
       fresh_reads?: number;
@@ -1947,6 +1954,7 @@ export type ListLearningPromotionsResponse = {
             agent_right: number;
           };
           unjudged?: number;
+          unread?: number;
         }>;
         of: Array<string>;
         outcomes: {
@@ -1971,6 +1979,7 @@ export type ListLearningPromotionsResponse = {
           }>;
         }>;
         fresh_reads?: number;
+        unread?: number;
       };
     };
     runs?: Array<string>;
@@ -2058,6 +2067,7 @@ export type ListLearningPromotionsResponse = {
             };
           };
           unjudged?: number;
+          unread?: number;
         }>;
         of?: Array<string>;
         cost_usd?: number | null;
@@ -2088,6 +2098,8 @@ export type ListLearningPromotionsResponse = {
             value?: string;
           }>;
         }>;
+        unread?: number;
+        undecided?: true;
         stopped?: true;
         released?: number;
         fresh_reads?: number;
@@ -2108,6 +2120,7 @@ export type ListLearningPromotionsResponse = {
               agent_right: number;
             };
             unjudged?: number;
+            unread?: number;
           }>;
           of: Array<string>;
           outcomes: {
@@ -2132,6 +2145,7 @@ export type ListLearningPromotionsResponse = {
             }>;
           }>;
           fresh_reads?: number;
+          unread?: number;
         };
       } | null;
     } | null;
@@ -3734,7 +3748,8 @@ export type ListComposioEventsResponse = {
 
 /** List the toolkits Composio offers, for the console's toolkit picker; stores nothing (POST /settings/mcp-servers/composio/toolkits). Its body's string values are secrets: each copy is cut from the answer, and a refusal keeps only its code. */
 export type ListComposioToolkitsBody = {
-  api_key: string;
+  api_key?: string;
+  api_key_env?: "COMPOSIO_API_KEY" | "AGENTRUN_COMPOSIO_API_KEY";
 };
 export type ListComposioToolkitsResponse = {
   toolkits: Array<{
@@ -3745,8 +3760,9 @@ export type ListComposioToolkitsResponse = {
 
 /** List the actions of a Composio toolkit, for the console's picker; stores nothing (POST /settings/mcp-servers/composio/tools). Its body's string values are secrets: each copy is cut from the answer, and a refusal keeps only its code. */
 export type ListComposioToolsBody = {
-  api_key: string;
   toolkit: string;
+  api_key?: string;
+  api_key_env?: "COMPOSIO_API_KEY" | "AGENTRUN_COMPOSIO_API_KEY";
 };
 export type ListComposioToolsResponse = {
   toolkit: string;
@@ -4234,7 +4250,7 @@ export type SaveComposioServerBody = {
   auth_config_id?: string;
   price_usd?: number;
   api_key?: string;
-  api_key_env?: "COMPOSIO_API_KEY";
+  api_key_env?: "COMPOSIO_API_KEY" | "AGENTRUN_COMPOSIO_API_KEY";
 };
 export type SaveComposioServerResponse = {
   server: {
@@ -4245,7 +4261,7 @@ export type SaveComposioServerResponse = {
     auth: {
       type: "none" | "bearer" | "headers" | "oauth" | "github_app" | "per_run";
       headers?: Array<string>;
-      api_key_env?: "COMPOSIO_API_KEY";
+      api_key_env?: "COMPOSIO_API_KEY" | "AGENTRUN_COMPOSIO_API_KEY";
     };
     credential: "sealed" | "unreadable" | "expired" | null;
     oauth?: {
@@ -4407,8 +4423,28 @@ export type SaveModelGatewayResponse = {
 /** Scan a repository for places its app needs an agent (POST /suggestions/scans). */
 export type ScanForSuggestionsBody = {
   repo: string;
+  start?: "host";
+  run_id?: string;
+  scan?: string;
 };
 export type ScanForSuggestionsResponse = {
+  repo: string;
+  run_id: string;
+  agent_id: string;
+  status: "running";
+  already_running: boolean;
+} | {
+  repo: string;
+  agent_id: string;
+  input: {
+    content: string;
+  };
+  scan: string;
+  status: "starting";
+} | {
+  repo: string;
+  status: "released";
+} | {
   repo: string;
   run_id: string;
   agent_id: string;
@@ -4657,7 +4693,7 @@ export type GetMcpServerResponse = {
   auth: {
     type: "none" | "bearer" | "headers" | "oauth" | "github_app" | "per_run";
     headers?: Array<string>;
-    api_key_env?: "COMPOSIO_API_KEY";
+    api_key_env?: "COMPOSIO_API_KEY" | "AGENTRUN_COMPOSIO_API_KEY";
   };
   credential: "sealed" | "unreadable" | "expired" | null;
   oauth?: {
@@ -4709,7 +4745,7 @@ export type ListMcpServersResponse = {
     auth: {
       type: "none" | "bearer" | "headers" | "oauth" | "github_app" | "per_run";
       headers?: Array<string>;
-      api_key_env?: "COMPOSIO_API_KEY";
+      api_key_env?: "COMPOSIO_API_KEY" | "AGENTRUN_COMPOSIO_API_KEY";
     };
     credential: "sealed" | "unreadable" | "expired" | null;
     oauth?: {
@@ -4809,7 +4845,7 @@ export type RefreshMcpServerResponse = {
     auth: {
       type: "none" | "bearer" | "headers" | "oauth" | "github_app" | "per_run";
       headers?: Array<string>;
-      api_key_env?: "COMPOSIO_API_KEY";
+      api_key_env?: "COMPOSIO_API_KEY" | "AGENTRUN_COMPOSIO_API_KEY";
     };
     credential: "sealed" | "unreadable" | "expired" | null;
     oauth?: {
@@ -4871,7 +4907,7 @@ export type SaveMcpServerResponse = {
   auth: {
     type: "none" | "bearer" | "headers" | "oauth" | "github_app" | "per_run";
     headers?: Array<string>;
-    api_key_env?: "COMPOSIO_API_KEY";
+    api_key_env?: "COMPOSIO_API_KEY" | "AGENTRUN_COMPOSIO_API_KEY";
   };
   credential: "sealed" | "unreadable" | "expired" | null;
   oauth?: {
@@ -5899,7 +5935,7 @@ export type GetStatsResponse = {
       unknown_cost_runs: number;
     }>;
     by_source: Array<{
-      source: "live" | "claude-code" | "codex" | "pi" | "opencode" | "copilot";
+      source: "live" | "claude-code" | "codex" | "pi" | "opencode" | "copilot" | "cursor";
       runs: number;
       completed: number;
       needs_review: number;
@@ -7707,6 +7743,8 @@ export type GetWrappedResponse = {
   };
   cost_usd: number;
   unpriced_requests: number;
+  tokens_unknown_requests: number;
+  time_unknown_requests: number;
   days: Array<{
     day: string;
     requests: number;
@@ -7720,6 +7758,7 @@ export type GetWrappedResponse = {
     sessions: number;
     requests: number;
     tokens: number;
+    tokens_unknown_requests: number;
     sources: Array<string>;
   }>;
   models: Array<{
@@ -7728,6 +7767,7 @@ export type GetWrappedResponse = {
     tokens: number;
     cost_usd: number;
     unpriced_requests: number;
+    tokens_unknown_requests: number;
   }>;
   sources: Array<{
     source: string;

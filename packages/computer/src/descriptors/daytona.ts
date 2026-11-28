@@ -13,6 +13,13 @@ export const DAYTONA_ARCHIL_EGRESS = "DAYTONA_ARCHIL_EGRESS";
  */
 export const DAYTONA_ATTACH_EGRESS = "DAYTONA_ATTACH_EGRESS";
 
+/**
+ * The key that sends a Daytona computer's HTTPS tunnels through the operator's public egress, `<IPv4>:<port>`
+ * (publicEgress): for a self-hosted target whose sandboxes reach only the addresses its runners allow, with a gate there
+ * that admits by the TLS server name.
+ */
+export const DAYTONA_PUBLIC_EGRESS = "DAYTONA_PUBLIC_EGRESS";
+
 /** Why a Daytona computer made with no Archil egress takes no Archil mount: check() refuses one in these words. */
 export const DAYTONA_NO_ARCHIL = `Archil mounts don't work on Daytona's hosted cloud, where Archil's client hangs on its sandboxes; a self-hosted Daytona target takes one once its operator sets ${DAYTONA_ARCHIL_EGRESS}`;
 
@@ -99,6 +106,7 @@ export const DAYTONA = defineProvider({
 		{ name: "DAYTONA_TARGET", option: "target", required: false },
 		{ name: DAYTONA_ARCHIL_EGRESS, option: "archilEgress", required: false },
 		{ name: DAYTONA_ATTACH_EGRESS, option: "attachEgress", required: false },
+		{ name: DAYTONA_PUBLIC_EGRESS, option: "publicEgress", required: false },
 		// How long create waits for the label listing, in ms (DaytonaProviderOptions.listedMs): no secret, a tuning.
 		{ name: "DAYTONA_LISTED_MS", option: "listedMs", required: false },
 	],
@@ -107,6 +115,8 @@ export const DAYTONA = defineProvider({
 	settings: [{ name: "daytonaConnect", option: "connect" }],
 	connect: "either",
 	metered: true,
+	// Its create answers the size the vendor runs the computer at (resources), which its time is priced by.
+	sized: true,
 	// No mount by default: on Daytona's hosted cloud, Archil's client (0.10.1) mounts on its container sandboxes, but
 	// nothing reads its /dev/fuse after, so the first statx of the folder hangs, on every kernel and mount shape tried
 	// (live, 11-14). An Archil mount is refused in these words, before any request. A self-hosted Daytona target whose
