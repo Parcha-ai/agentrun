@@ -148,7 +148,7 @@ function mountedIn(computer: RunComputer | undefined): { readonly computer: Atta
  *  own (no exec or processes group where its exec is off: `exec` false then, which a script's reach for computer.shell
  *  is told), and the ops its declarations leave out, which the run's gate refuses whatever their arguments
  *  (`opsRefused`, set by the run's spec: RunGate.opsRefused). `apart`: the run's folder is not mounted in it (RunHands'
- *  apart), so a file a script writes there is on its own disk, which the script's answer tells after its own output
+ *  apart), so a file a script writes there is on its own disk, which the script's answer tells ahead of its own output
  *  (meta-tools.ts ownDiskLine): computer.files.write answers the script nothing. */
 export type ScriptComputer = { readonly card: Card; readonly exec?: false; readonly opsRefused?: readonly string[]; readonly apart?: true };
 

@@ -347,12 +347,13 @@ test("on a vendor's desktop, a script cut by the runner's end tells each call it
   const first = await desktop({ more: VENDOR });
   first.computer.overrides["exec.run"] = () => said;
   const { requests: live, server: liveServer } = await codemodeRun(t, [{ call: CODEMODE, args: { script: "const ran = await computer.shell.run('echo shell-ok-7731');\nawait computer.files.write('/workspace/notes.txt', 'Pears: 41');\nreturn ran;" } }, { say: "done" }], first.tools, () => "allow", undefined, { computer: first.run.computer });
-  // The script's value, then the write's words: no run folder is mounted in this desktop, so the file is on its own disk.
-  const [value, ...after] = lastResult(live).text.split("\n");
+  // The write's words, then the script's value: no run folder is mounted in this desktop, so the file is on its own disk.
+  const [ahead, value, ...rest] = lastResult(live).text.split("\n");
+  assert.deepEqual(rest, [], `the script's value is one line: ${lastResult(live).text}`);
   assert.match(value, /shell-ok-7731/, `the live value holds the command's output: ${value}`);
   const wrote = nestedRows(await runTimeline(liveServer, "run-1", ctx)).filter((row) => row.kind === "tool_result")[1]?.tool_result_preview;
   assert.equal(wrote, "wrote /workspace/notes.txt on the desktop's own disk: not in this run's files, so the user won't get it. Screenshots can't be saved to the run's files here (write isn't offered): put what you found in your answer.", "the write answered in words, live");
-  assert.deepEqual(after, [wrote], "the finished script tells the write after its value");
+  assert.equal(ahead, wrote, "the finished script tells the write ahead of its value");
   // Cut: the same command and write, then an app's open the first runner never sees answered; the rerun tells both from
   // their records.
   const { computer, run, tools } = await desktop({ more: VENDOR });
@@ -433,13 +434,13 @@ test("on a vendor's desktop whose agent's write is set to deny, a script's compu
  *  computer_screenshot: where it went, then computerFilesNote's words for such a run. */
 const OWN_DISK_NOTES = "wrote /workspace/notes.txt on the desktop's own disk: not in this run's files, so the user won't get it. Keep anything the user should get in the run's files, the folder your file tools work on; computer_screenshot with save_as saves the screen there as a PNG.";
 
-test("on a desktop with exec off (no run folder mounted), a finished script's computer.files.write is told to the model after the script's own output: the file is on the desktop's own disk, not in this run's files", async (t) => {
+test("on a desktop with exec off (no run folder mounted), a finished script's computer.files.write is told to the model ahead of the script's own output: the file is on the desktop's own disk, not in this run's files", async (t) => {
   const { computer, run, tools } = await desktop({ more: ["exec", "files"], exec: false, writes: true });
   const script = "await computer.files.write('/workspace/notes.txt', 'Pears: 41');\nreturn 'saved';";
   const { requests } = await codemodeRun(t, [{ call: CODEMODE, args: { script } }, { say: "done" }], tools, () => "allow", undefined, { computer: run.computer });
   const result = lastResult(requests);
   assert.equal(result.isError, false, result.text);
-  assert.equal(result.text, `saved\n${OWN_DISK_NOTES}`, "what the script returned, then where its file went");
+  assert.equal(result.text, `${OWN_DISK_NOTES}\nsaved`, "where its file went, then what the script returned");
   assert.equal(methodsOf(computer).filter((method) => method === "files.write").length, 1, "the file was written once");
 });
 

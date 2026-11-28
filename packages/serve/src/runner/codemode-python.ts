@@ -228,7 +228,7 @@ export async function runPython(script: string, tools: readonly HostTool[], nest
     // A script whose last line is no expression ends with None: it returned nothing.
     const value = snap instanceof lib.MontyComplete && snap.output !== null ? plain(snap.output) : undefined;
     const shown = shownOf(output, value);
-    // What it showed, then the files it wrote on a computer's own disk.
+    // The files it wrote on a computer's own disk, then what it showed.
     const text = withOwnDisk(shown.text, ownDisk);
     return { text: text || "(the script returned nothing and showed nothing)", ...(shown.images.length ? { images: shown.images } : {}), ...(value !== undefined ? { structured: withoutImageData(value) as JsonValue } : {}) };
   } catch (error) {

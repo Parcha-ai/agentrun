@@ -18,7 +18,7 @@
 // (computer_observe, computer_act, computer_screenshot, computer_op), so the gate holds a command it runs to bash's
 // setting and a file it touches to write's or read's (tool-gate.ts heldAs), and a rerun answers it from its record.
 // Where the run's folder is not mounted in that computer, a finished script's answer tells each file it wrote there
-// after its own output, in the write's own words (ownDiskLine): the script itself reads nothing of a write.
+// ahead of its own output, in the write's own words (ownDiskLine): the script itself reads nothing of a write.
 //
 // A script is JavaScript unless its call says `language: "python"`: then codemode-python.ts runs it in Monty, by the same
 // rules (its calls nested, gated, recorded and replayed, its answer worded the same), without `computer`.
@@ -203,7 +203,7 @@ export function metaTools(options: MetaToolsOptions): HostTool[] {
   return [...(options.discovery.search ? [search] : []), ...(options.discovery.call ? [call] : []), ...(options.codemode ? [codemode] : [])];
 }
 
-/** A nested call's answer a finished script tells after its own output, or undefined: on a desktop or a phone the run's
+/** A nested call's answer a finished script tells ahead of its own output, or undefined: on a desktop or a phone the run's
  *  folder is not mounted in (ScriptComputer.apart), a file the script wrote there (computer_op's files.write), in its
  *  answer's words, which say where the file went (run-tools.ts bindTools). The script reads nothing of it
  *  (computer.files.write answers none), so the model would read only what the script showed. A stopped script tells each
@@ -214,8 +214,9 @@ export function ownDiskLine(computer: ScriptComputer | undefined, name: string, 
   return result.text;
 }
 
-/** A finished script's `text` with ownDiskLine's `lines` after it, each once. */
-export const withOwnDisk = (text: string, lines: readonly string[]): string => [text, ...new Set(lines)].filter((line) => line !== "").join("\n");
+/** A finished script's `text` with ownDiskLine's `lines` ahead of it, each once: a result past its bound keeps its start
+ *  (boundTo), so a long output is what a cut drops, never where the files went. */
+export const withOwnDisk = (text: string, lines: readonly string[]): string => [...new Set(lines), text].filter((line) => line !== "").join("\n");
 
 /** One nested call's line in a script's stopped answer, as Codex's code mode words its recovered calls. A completed call's
  *  result is its value as the script read it (scriptValue): JSON as itself where it parsed, so it reads as the object it
@@ -372,7 +373,7 @@ async function runScript(script: string, tools: readonly HostTool[], nested: Nes
     if (signal.aborted) throw signal.reason ?? new Error(`${CODEMODE} was stopped`);
     if (ended) return ended;
     const shown = shownOf(result.output, result.ok ? result.value : undefined);
-    // What it showed, then the files it wrote on a computer's own disk.
+    // The files it wrote on a computer's own disk, then what it showed.
     const text = withOwnDisk(shown.text, ownDisk);
     if (!result.ok) {
       const why = result.error.kind === "timeout" ? `the script ran past ${CODEMODE_MS} ms: ${result.error.message}` : result.error.message;

@@ -2,7 +2,7 @@
 // off, so runTools takes exec and processes out of the agent's card (agentsOwn) and nothing mounts the folder there, while
 // the card keeps `files`. A file the computer writes then lands on the desktop's own disk, never in the run's files (what
 // the user gets), so its answer says so, in the words the model is told once in its run (computerFilesNote's): the
-// listed or nested computer_op's answer (bindTools), and a finished script's answer after its own output, since a
+// listed or nested computer_op's answer (bindTools), and a finished script's answer ahead of its own output, since a
 // script's computer.files.write answers nothing (codemode, JavaScript and Python). A desktop that mounts the folder (exec
 // on, its provider mounting it) answers as ever. Nothing is refused and no byte is moved: the file stays where it went.
 //
@@ -155,16 +155,16 @@ test("on a desktop with exec off, computer_op's files.read, files.list and files
   await run.end();
 });
 
-test("on a desktop with exec off, a finished script's answer tells the file it wrote after its own output, each path once, in JavaScript and in Python", async () => {
+test("on a desktop with exec off, a finished script's answer tells the file it wrote ahead of its own output, each path once, in JavaScript and in Python", async () => {
   const { run, runFolder, desktopDisk } = await execOff();
   const script = codemodeOver(run, run.hostTools(run.kindTools, { writes: true }));
   const write = `await computer.files.write('/workspace/${NAME}', ${JSON.stringify(DATA)});`;
   const js = await script(`${write}\n${write}\nreturn 'saved';`);
   assert.equal(js.isError, undefined, js.text);
-  assert.equal(js.text, `saved\n${OWN_DISK} ${KEEP}`, "the script's output, then the write's words, once for its one path");
+  assert.equal(js.text, `${OWN_DISK} ${KEEP}\nsaved`, "the write's words, once for its one path, then the script's output");
   const py = await script(PY_SCRIPT, "python");
   assert.equal(py.isError, undefined, py.text);
-  assert.equal(py.text, `saved\n${OWN_DISK} ${KEEP}`);
+  assert.equal(py.text, `${OWN_DISK} ${KEEP}\nsaved`);
   assert.equal(existsSync(join(runFolder, NAME)), false, "the run's files never get it");
   assert.ok(existsSync(join(desktopDisk, NAME)), "it is on the desktop's own disk");
   await run.end();
@@ -198,12 +198,12 @@ test(`on a desktop with exec off, a script whose own output alone runs past the 
   await run.end();
 });
 
-test("on a desktop with exec off, a script that fails after writing a file tells the file after its own output, ahead of its failure, in JavaScript and in Python", async () => {
+test("on a desktop with exec off, a script that fails after writing a file tells the file ahead of its own output and its failure, in JavaScript and in Python", async () => {
   const { run } = await execOff();
   const script = codemodeOver(run, run.hostTools(run.kindTools, { writes: true }));
   const js = await script(`console.log('writing');\nawait computer.files.write('/workspace/${NAME}', ${JSON.stringify(DATA)});\nthrow new Error('then it broke');`);
   assert.equal(js.isError, true, js.text);
-  assert.equal(js.text, `writing\n${OWN_DISK} ${KEEP}\nThe script failed: then it broke`);
+  assert.equal(js.text, `${OWN_DISK} ${KEEP}\nwriting\nThe script failed: then it broke`);
   const py = await script(`${PY_SCRIPT.replace('\nreturn "saved"', "")}\nraise ValueError("then it broke")`, "python");
   assert.equal(py.isError, true, py.text);
   assert.ok(py.text.startsWith(`${OWN_DISK} ${KEEP}\nThe script failed: `), py.text);
