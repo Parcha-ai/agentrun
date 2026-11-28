@@ -62,8 +62,9 @@ const reply = (args, { status = "completed", result, replayed = false } = {}) =>
  *  answers (a function of its arguments), by default PRICES. `gate`: the fake's own (a transport failure). `ends`: what
  *  wait_for_jobs and get_submission answer (a function of their arguments and the tool), by default no job.
  *  `settleRefusals`: how many of the first settles of each step the ledger refuses (its write failed), the later ones
- *  booked. */
-async function setup(t, { capUsd = 1, entry = { meter: "fal" }, run, pricing, gate, media, now = () => T0, url, ledger = true, ends, settleRefusals = 0 } = {}) {
+ *  booked. `turnWriteFailures`: how many of the ledger's first writes of a settled step (its runner.turn) its store
+ *  refuses, inside the run's own ledger, the later ones written. */
+async function setup(t, { capUsd = 1, entry = { meter: "fal" }, run, pricing, gate, media, now = () => T0, url, ledger = true, ends, settleRefusals = 0, turnWriteFailures = 0 } = {}) {
   const fake = await startFakeMcp({ token: TOKEN, ...(gate ? { gate } : {}) });
   t.after(() => fake.close());
   const asked = { pricing: [], jobs: [], media: [], reads: [] };
@@ -86,7 +87,16 @@ async function setup(t, { capUsd = 1, entry = { meter: "fal" }, run, pricing, ga
   const work = await mkdtemp(join(tmpdir(), "fal-meter-"));
   t.after(() => rm(work, { recursive: true, force: true }));
   const store = memorySessionStore();
-  const tools = await cap.runCap({ sessions: store, capUsd: () => capUsd ?? undefined, now: () => T0, modelOf: () => undefined }).tools(await store.open(cap.TOOL_SESSION));
+  const inner = await store.open(cap.TOOL_SESSION);
+  let turnWritesLeft = turnWriteFailures;
+  const writer = { key: inner.key, sync: () => inner.sync(), read: () => inner.read(), append: async (records) => {
+    if (turnWritesLeft > 0 && records.some((r) => r.kind === "runner.turn")) {
+      turnWritesLeft -= 1;
+      throw new Error("the store could not write the step's turn");
+    }
+    await inner.append(records);
+  } };
+  const tools = await cap.runCap({ sessions: store, capUsd: () => capUsd ?? undefined, now: () => T0, modelOf: () => undefined }).tools(writer);
   const admits = [];
   // Each settle the gateway asks, by its step's id: a second for one step is never asked (the ledger refuses it anyway).
   const settles = [];
@@ -807,6 +817,32 @@ test("a submitted job never waited on whose settle at the claim's release the le
   await run.settleOpen();
   assert.deepEqual(await run.turns(), [0.3], "booked once");
   assert.equal(run.settles.length, 2, "no settle asked after one landed");
+});
+
+test("a submitted job whose settle on the wait the ledger's store fails to write stays open, and is booked when the claim lets the run go at the charge the wait stated, once", async (t) => {
+  const run = await setup(t, { run: () => submittedReply("req-1"), ends: () => waitedReply(completedEntry("req-1", 1)), turnWriteFailures: 1 });
+  await run.call("submit_job", NANO_JOB);
+  await run.call("wait_for_jobs", { request_ids: ["req-1"] });
+  assert.deepEqual(await run.turns(), [], "the store refused the wait's settle: nothing booked yet");
+  await run.settleOpen();
+  near((await run.cost()).usd, 0.15, "the run's cost holds the job at the charge the wait stated, never unbooked");
+  assert.deepEqual(await run.turns(), [0.15], "booked when the claim lets the run go");
+  near(run.spent(), 0.15, "the run's spend counts it once");
+  await run.settleOpen();
+  await run.call("wait_for_jobs", { request_ids: ["req-1"] });
+  assert.deepEqual(await run.turns(), [0.15], "booked once");
+  near(run.spent(), 0.15, "still once");
+});
+
+test("a submitted job never waited on whose settle at the claim's release the ledger's store fails to write once is booked at its hold, once", async (t) => {
+  const run = await setup(t, { run: () => submittedReply("req-1"), turnWriteFailures: 1 });
+  await run.call("submit_job", NANO_JOB);
+  await run.settleOpen();
+  near((await run.cost()).usd, 0.3, "the run's cost holds the job at its hold, never unbooked");
+  assert.deepEqual(await run.turns(), [0.3], "at its hold");
+  near(run.spent(), 0.3, "the run's spend counts it once");
+  await run.settleOpen();
+  assert.deepEqual(await run.turns(), [0.3], "booked once");
 });
 
 test("a job's second answer that it ended books nothing more; an answer naming no open job, or one still running, books nothing", async (t) => {
