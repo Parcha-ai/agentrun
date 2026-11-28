@@ -45,7 +45,7 @@ after(async () => {
 /** A loopback desktop with the screen and raw input (and with `ui`, ui.observe and ui.act on one TextEdit window): its
  *  screen.shot answers a 1280-wide PNG; every call is recorded. Its client is the run's as the claim wraps it
  *  (recordedClient), and its tools are the run's as runTools binds them. */
-async function desktop({ ui = false, apps = false, surface, more = [], exec } = {}) {
+async function desktop({ ui = false, apps = false, surface, more = [], exec, writes = false } = {}) {
   const dir = mkdtempSync(join(process.env.TMPDIR ?? tmpdir(), "codemode-computer-"));
   dirs.push(dir);
   const computer = fakeComputer(dir);
@@ -66,8 +66,8 @@ async function desktop({ ui = false, apps = false, surface, more = [], exec } = 
   const groups = [...GROUPS, ...(ui ? ["ui"] : []), ...(apps ? ["apps"] : []), ...more];
   const run = await runTools(localWorkspace(dir), { kind: "desktop", computer: { client: recordedClient(computer.client) }, hello: { protocol: "0.2", version: "0", os: "linux", kind: "desktop", arch: "amd64", groups }, ...(surface ? { surface } : {}), ...(exec === false ? { exec } : {}) }, { mode: 1, context: ctx });
   // With a surface or more groups, every tool the computer brings as the run's spec binds them (RunTools.kindTools); else
-  // its step tools.
-  return { computer, run, tools: run.hostTools(surface || more.length ? run.kindTools : COMPUTER) };
+  // its step tools. With `writes`, the run's gate lets it write a file (bindTools' writes).
+  return { computer, run, tools: run.hostTools(surface || more.length ? run.kindTools : COMPUTER, writes ? { writes: true } : {}) };
 }
 
 /** The computer's protocol calls past its hello. */
@@ -424,6 +424,36 @@ test("on a vendor's desktop whose agent's write is set to deny, a script's compu
   assert.match(result.text, /1\. computer_op completed/, `the call before it ran: ${result.text}`);
   assert.doesNotMatch(result.text, /wrote"/);
   assert.deepEqual(methodsOf(computer).filter((method) => method === "files.write"), [], "nothing was written");
+});
+
+/** What a file written on a desktop the run's folder is not mounted in is told, in a run that may write a file and has
+ *  computer_screenshot: where it went, then computerFilesNote's words for such a run. */
+const OWN_DISK_NOTES = "wrote /workspace/notes.txt on the desktop's own disk: not in this run's files, so the user won't get it. Keep anything the user should get in the run's files, the folder your file tools work on; computer_screenshot with save_as saves the screen there as a PNG.";
+
+test("on a desktop with exec off (no run folder mounted), a finished script's computer.files.write is told to the model after the script's own output: the file is on the desktop's own disk, not in this run's files", async (t) => {
+  const { computer, run, tools } = await desktop({ more: ["exec", "files"], exec: false, writes: true });
+  const script = "await computer.files.write('/workspace/notes.txt', 'Pears: 41');\nreturn 'saved';";
+  const { requests } = await codemodeRun(t, [{ call: CODEMODE, args: { script } }, { say: "done" }], tools, () => "allow", undefined, { computer: run.computer });
+  const result = lastResult(requests);
+  assert.equal(result.isError, false, result.text);
+  assert.equal(result.text, `saved\n${OWN_DISK_NOTES}`, "what the script returned, then where its file went");
+  assert.equal(methodsOf(computer).filter((method) => method === "files.write").length, 1, "the file was written once");
+});
+
+test("on a vendor's desktop (no run folder mounted), a script stopped by a refusal after a file write tells the write's words once: in the stopped call's line, never again after it", async (t) => {
+  const { computer, run, tools } = await desktop({ more: VENDOR, writes: true });
+  const { runners } = await stores({ runners: 1 });
+  const folder = mkdtempSync(join(process.env.TMPDIR ?? tmpdir(), "codemode-computer-gate-"));
+  dirs.push(folder);
+  const gate = await adapterRunGate(runners[0], { runId: "run-1" }, { kind: "agentic", body: { approvals: "ask", tools: ["read", "write"], toolSettings: { bash: { permission: "deny" }, write: { permission: "allow" } } } }, folder, "none", { facts: undefined });
+  const script = "await computer.files.write('/workspace/notes.txt', 'Pears: 41');\nawait computer.shell.run('echo hi');\nreturn 'saved';";
+  const { requests } = await codemodeRun(t, [{ call: CODEMODE, args: { script } }, { say: "done" }], tools, gate, undefined, { computer: run.computer });
+  const result = lastResult(requests);
+  assert.equal(result.isError, true, result.text);
+  assert.match(result.text, /2\. computer_op was refused/, `the shell's call ended the script: ${result.text}`);
+  assert.equal(result.text.split(OWN_DISK_NOTES).length - 1, 1, `the write's words once, in its own line: ${result.text}`);
+  assert.match(result.text, /1\. computer_op completed: "wrote \/workspace\/notes\.txt on the desktop's own disk: not in this run's files/, result.text);
+  assert.equal(methodsOf(computer).filter((method) => method === "files.write").length, 1, "the file was written once");
 });
 
 test("codemode's description declares `computer` for the run's desktop, with only the namespaces its card offers; a script on an agent whose exec is off is told so when it reaches for computer.shell", async (t) => {
