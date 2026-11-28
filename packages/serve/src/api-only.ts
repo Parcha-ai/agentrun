@@ -238,7 +238,8 @@ export const apiOnlyRefusal = (raw: string): string => `this server serves the r
  *  reads are not in API_ONLY_ROUTES: an API-only server serves them to a scoped request alone (a new trigger under
  *  apiOnlyTriggerMade, a firing under apiOnlyTurnsOn, a webhook's new secret shown once to the backend, which decides who
  *  in the workspace sees it: trigger-secrets-shown.ts). Every run route here names its run first in its path, which the
- *  route's scope check reads as missing when it is another workspace's. answerApproval is not here: it takes the owner's
+ *  route's scope check reads as missing when it is another workspace's: its usage lines (getRunUsage) too, a read of
+ *  the workspace's own run alone, as its read is. answerApproval is not here: it takes the owner's
  *  session alone, never a token. Nor are the agent extras in API_ONLY_ROUTES; each names its agent first in its path, as
  *  the run routes name their run, and validateWorkflow names none. writeHomeFile is not here: nothing bounds a home's
  *  size on a disk the workspaces share. Nor is forgetSignIn: removing a secret takes the owner's console session, never a
@@ -251,7 +252,7 @@ export const apiOnlyRefusal = (raw: string): string => `this server serves the r
  *  servers' names and the shared ones'. A preview is of its own server by name, or of an address at the operator's MCP
  *  origins (apiOnlyMcpPreview). */
 export const WORKSPACE_ROUTES: ReadonlySet<string> = new Set([
-  "listAllRuns", "listRuns", "getRun", "getTimeline", "listRunFiles", "readRunFile", "getRunExport",
+  "listAllRuns", "listRuns", "getRun", "getRunUsage", "getTimeline", "listRunFiles", "readRunFile", "getRunExport",
   "listAgents", "getAgent", "listRevisions", "createAgent", "updateDefinition", "setCurrent",
   "archiveAgent", "unarchiveAgent", "deleteAgent",
   "getAgentArchil", "deleteAgentArchil", "listComputers", "listRunningComputers",
