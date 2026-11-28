@@ -1003,7 +1003,7 @@ export const DAEMON_METHODS = {
  * process. Callers and the conformance suite see one surface.
  */
 export interface ComputerClient {
-	call<M extends DaemonMethod>(method: M, params: DaemonMethods[M]["params"], options?: { signal?: AbortSignal }): Promise<Result<DaemonMethods[M]["result"]>>;
+	call<M extends DaemonMethod>(method: M, params: DaemonMethods[M]["params"], options?: { signal?: AbortSignal; sync?: "background" }): Promise<Result<DaemonMethods[M]["result"]>>;
 	/** Ends the connection: pending and later calls fail with `gone`. */
 	close(): void;
 }

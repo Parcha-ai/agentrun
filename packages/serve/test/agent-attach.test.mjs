@@ -442,6 +442,28 @@ test("the bridge to the box's exec-server sends the frames that came while a wri
   assert.ok(writes.length <= 2, `${writes.length} writes for 4 frames sent at once: ${JSON.stringify(writes)}`);
 });
 
+test("the bridge's calls into the box wait for no sync of the run's folder: its start, writes and reads each ask the client not to", async () => {
+  // Over an Archil computer each write would otherwise wait for a sync of the folder before the next frame could go
+  // (computer syncingClient), though a write only hands exec-server its input (CallOptions.sync).
+  const ws = Object.assign(new (await import("node:events")).EventEmitter(), { readyState: 1, OPEN: 1, CONNECTING: 0, send() {}, close() {} });
+  const asked = [];
+  let reads = 0;
+  const client = {
+    async call(method, _params, options) {
+      asked.push([method, options?.sync]);
+      if (method === "process.start") return { ok: true, value: { id: "p1" } };
+      if (method === "process.read") return reads++ === 0 ? { ok: true, value: { data: Buffer.from("{}\n").toString("base64"), nextOffset: 3, exited: false } } : { ok: true, value: { data: "", nextOffset: 3, exited: true } };
+      return { ok: true, value: {} };
+    },
+  };
+  bridgeConnection(ws, { client, runId: "r" }, Promise.resolve({ client, codex: "/opt/codex" }), new Set());
+  ws.emit("message", Buffer.from("a1"));
+  await new Promise((resolve) => setTimeout(resolve, 100));
+  const io = asked.filter(([method]) => method !== "process.signal");
+  assert.deepEqual([...new Set(io.map(([method]) => method))].sort(), ["process.read", "process.start", "process.write"]);
+  assert.deepEqual(io.filter(([, sync]) => sync !== "background"), [], "every start, write and read asks for a background sync");
+});
+
 // A session started beside its box's make (adapter-run-spec.ts, the early start): its client is a promise. A stand-in
 // app-server (a script that says where it listens, as Codex's does, and stays up) and a stand-in computer client.
 async function earlySession(t, client, seen = {}) {
@@ -465,7 +487,7 @@ async function earlySession(t, client, seen = {}) {
     hooks: { beforeRequest: async () => ({}), afterRequest: async () => {} },
     hand: { put: async (handover) => (told.put.push(handover), true), drop: async () => void (told.drop += 1) },
     binary: app,
-    boxBinary: "/opt/codex",
+    ...(seen.lookup ? {} : { boxBinary: "/opt/codex" }),
     policy,
     log: (line) => logged.push(line),
   });
@@ -551,4 +573,20 @@ test("a spec's release stops its early Codex session before it lets the computer
   holds.hold({ attach: { stop: async () => void order.push("attach") }, computer: { release: async () => void order.push("computer") } });
   await holds.release();
   assert.deepEqual(order, ["attach", "computer"]);
+});
+
+test("early session: the box's Codex is looked up without waiting for a sync of the run's folder", async (t) => {
+  const asked = [];
+  const client = {
+    async call(method, params, options) {
+      asked.push([method, options?.sync]);
+      if (method === "exec.run") return { ok: true, value: { exitCode: 0, stdout: Buffer.from("/opt/baked/codex").toString("base64"), stderr: "" } };
+      return { ok: true, value: {} };
+    },
+  };
+  const { session, logged } = await earlySession(t, client, { lookup: true });
+  t.after(() => session.stop());
+  for (const end = Date.now() + 5_000; !logged.some((line) => line.includes("in the box at")) && Date.now() < end;) await new Promise((resolve) => setTimeout(resolve, 10));
+  assert.ok(logged.some((line) => line.includes("in the box at /opt/baked/codex")), "the lookup's answer was taken");
+  assert.deepEqual(asked.filter(([method]) => method === "exec.run"), [["exec.run", "background"]]);
 });

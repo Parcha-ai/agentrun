@@ -14,6 +14,7 @@ import { unanswered } from "./client.js";
 import { WORK } from "./drift.js";
 import { EPOCH_LABEL, epochOf, RUN_LABEL, runProblem } from "./labels.js";
 import { type MountReadBack, type MountSpec, readBackOf, WORKSPACE } from "./mount.js";
+import type { CallOptions } from "./client.js";
 import type { ComputerClient, DaemonMethod, DaemonMethods } from "./protocol.js";
 import type { ComputerRef, ComputerSpec, Refusal } from "./provider.js";
 import { type ComputerErrorCode, fail, failAs, ok, type Result } from "./result.js";
@@ -379,12 +380,19 @@ export function syncingClient(client: ComputerClient, once: () => Promise<Result
 		return follower.promise;
 	};
 	return {
-		async call<M extends DaemonMethod>(method: M, params: DaemonMethods[M]["params"], options?: { signal?: AbortSignal }) {
+		async call<M extends DaemonMethod>(method: M, params: DaemonMethods[M]["params"], options?: CallOptions) {
 			const result = await client.call(method, params, options);
-			const ended = method === "process.read" && result.ok && (result.value as DaemonMethods["process.read"]["result"]).exited;
+			const read = method === "process.read" && result.ok ? (result.value as DaemonMethods["process.read"]["result"]) : undefined;
+			const ended = read?.exited === true;
 			// A push write that failed has ended the push (the daemon drops it once its extraction stops): no tar.push.end
 			// will come to sync what it wrote before.
 			const pushEnded = method === "tar.push.write" && !result.ok;
+			// The caller does not wait (CallOptions.sync): the sync it would have waited for is started, and so is one after a
+			// read that brought the process's output, its answer to what it was asked. Shared, coalesced, never refused here.
+			if (options?.sync === "background") {
+				if (MUTATING.has(method) || ended || pushEnded || (read !== undefined && read.data !== "")) void sync();
+				return result;
+			}
 			if (!MUTATING.has(method) && !ended && !pushEnded) return result;
 			// The sync is shared and goes on whatever this caller does; a caller whose signal fires stops waiting for it.
 			const shared = sync();

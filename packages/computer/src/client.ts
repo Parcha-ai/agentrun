@@ -25,8 +25,16 @@ export interface DaemonStream {
 	writable: Writable;
 }
 
+/**
+ * A call's options. `signal` stops the caller's wait. `sync: "background"`, for a client that makes a folder durable after
+ * each call that may change it (mount-archil.ts syncingClient), answers the call once the daemon does: the sync it would
+ * have waited for is started and goes on, shared, as do the ones a process.read that brought output starts. For a caller
+ * whose calls only carry a program's input and output (a bridge to a process's stdio): what that program does to the
+ * folder is done when its answer comes, not when its input lands. Any other client ignores it.
+ */
 export interface CallOptions {
 	signal?: AbortSignal;
+	sync?: "background";
 }
 
 type ReplyError = { code?: unknown; message?: unknown; data?: { kind?: unknown } };

@@ -23,7 +23,7 @@ import type { AddressInfo } from "node:net";
 import { homedir } from "node:os";
 import { join } from "node:path";
 import { WebSocketServer, type WebSocket } from "ws";
-import type { ComputerClient } from "@parcha/agentrun-computer";
+import type { CallOptions, ComputerClient } from "@parcha/agentrun-computer";
 import type { ModelProxyHooks, ProviderPolicy } from "@parcha/agentrun-kernel/host";
 import type { AttachHandover } from "../agent-attach.js";
 import { CODEX_CLI } from "../attach-clis.js";
@@ -88,12 +88,14 @@ export type CodexAttach = { stop(): Promise<void> };
 const LOGGED = 200;
 
 type CallResult<T> = { ok: true; value: T } | { ok: false; error?: unknown };
-async function call<T>(client: ComputerClient, method: string, params: unknown): Promise<T> {
-  const r = (await (client.call as (m: string, p: unknown) => Promise<CallResult<T>>)(method, params)) as CallResult<T>;
+async function call<T>(client: ComputerClient, method: string, params: unknown, options?: CallOptions): Promise<T> {
+  const r = (await (client.call as (m: string, p: unknown, o?: CallOptions) => Promise<CallResult<T>>)(method, params, options)) as CallResult<T>;
   if (!r.ok) throw new Error(`computer ${method}: ${JSON.stringify((r as { error?: unknown }).error ?? null).slice(0, 300)}`);
   return r.value;
 }
 
+/** The bridge's calls: none waits for the folder's sync (CallOptions.sync). */
+const BACKGROUND: CallOptions = { sync: "background" };
 const b64 = (s: string) => Buffer.from(s, "utf8").toString("base64");
 const unb64 = (s: string) => Buffer.from(s ?? "", "base64").toString("utf8");
 const toml = (s: string) => JSON.stringify(s);
@@ -156,7 +158,8 @@ async function runnerCodex(cache: string): Promise<string> {
 }
 
 async function boxCodex(client: ComputerClient, version: string, integrity: Readonly<Record<string, string>>): Promise<string> {
-  const r = await call<{ exitCode: number | null; stdout: string; stderr: string; timedOut?: boolean }>(client, "exec.run", { argv: ["bash", "-lc", boxCodexScript(version, integrity)], timeoutMs: 300_000 });
+  // Its sync goes on in the background (CallOptions.sync): what it may fetch is Codex's own, never the run's work.
+  const r = await call<{ exitCode: number | null; stdout: string; stderr: string; timedOut?: boolean }>(client, "exec.run", { argv: ["bash", "-lc", boxCodexScript(version, integrity)], timeoutMs: 300_000 }, BACKGROUND);
   if (r.exitCode !== 0) throw new Error(`Codex ${version} in the box: ${r.timedOut ? "timed out" : unb64(r.stderr).trim().slice(-400)}`);
   return unb64(r.stdout).trim();
 }
@@ -185,13 +188,16 @@ export function bridgeConnection(ws: WebSocket, opts: CodexAttachOptions, box: P
   live.add(() => end("session stopped"));
   // One write at a time, in order, each with every frame queued since the last: a write is a round trip to the box (over
   // E2B an HTTP request to envd), so the requests app-server sends at once go together rather than one round trip each.
+  // No call of the bridge's waits for the folder's sync (CallOptions.sync): a write only hands exec-server its input,
+  // and what that does to the folder is done when its answer comes back, which starts a sync of its own (the reads below).
+  // Waiting on each write's sync held every next frame behind it.
   const flush = async () => {
     if (writing || !id || !client) return;
     writing = true;
     try {
       while (queued.length && !closed) {
         const data = queued.splice(0).map((frame) => (frame.endsWith("\n") ? frame : `${frame}\n`)).join("");
-        await call(client, "process.write", { id, data: b64(data) });
+        await call(client, "process.write", { id, data: b64(data) }, BACKGROUND);
       }
     } catch (e) {
       await end(`write: ${(e as Error).message}`);
@@ -210,14 +216,14 @@ export function bridgeConnection(ws: WebSocket, opts: CodexAttachOptions, box: P
       const made = await box;
       if (closed) return;
       client = made.client;
-      ({ id } = await call<{ id: string }>(client, "process.start", { argv: [made.codex, "exec-server", "--listen", "stdio"], cwd: BOX_CWD, stdin: true }));
+      ({ id } = await call<{ id: string }>(client, "process.start", { argv: [made.codex, "exec-server", "--listen", "stdio"], cwd: BOX_CWD, stdin: true }, BACKGROUND));
       log?.(`codex-attach: the box's exec-server ${id} started`);
       if (closed) return void (await call(made.client, "process.signal", { id, signal: "KILL" }).catch(() => undefined));
       void flush();
       let offset = 0;
       let pending = "";
       while (!closed) {
-        const r = await call<{ data: string; nextOffset: number; exited: boolean }>(made.client, "process.read", { id, stream: "stdout", offset, waitMs: 25_000 });
+        const r = await call<{ data: string; nextOffset: number; exited: boolean }>(made.client, "process.read", { id, stream: "stdout", offset, waitMs: 25_000 }, BACKGROUND);
         offset = r.nextOffset;
         if (r.data) {
           pending += unb64(r.data);

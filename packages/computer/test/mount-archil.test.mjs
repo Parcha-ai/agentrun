@@ -295,8 +295,9 @@ test("archilMount: a failure's words hold the token in no form: not as written, 
 	}
 });
 
-/** A computerd client that answers every call, mount.sync with `syncs` in order (default exit 0), and records each. */
-function fakeClient({ syncs = [], answer = () => ok({}), syncDelay = 0 } = {}) {
+/** A computerd client that answers every call, mount.sync with `syncs` in order (default exit 0, once `syncHeld` settles
+ *  where one is given), and records each. */
+function fakeClient({ syncs = [], answer = () => ok({}), syncDelay = 0, syncHeld } = {}) {
 	const calls = [];
 	let at = 0;
 	return {
@@ -306,6 +307,7 @@ function fakeClient({ syncs = [], answer = () => ok({}), syncDelay = 0 } = {}) {
 			calls.push([method, params]);
 			if (method === "mount.sync") {
 				if (syncDelay) await new Promise((resolve) => setTimeout(resolve, syncDelay));
+				if (syncHeld) await syncHeld;
 				const next = syncs[at++] ?? ok({ exitCode: 0 });
 				return next;
 			}
@@ -353,6 +355,31 @@ test("syncingClient: every call that may change the folder syncs before it answe
 		await archilSyncing(client).call("process.read", { id: "p" });
 		assert.deepEqual(client.methods(), expected, `process.read, exited ${exited}`);
 	}
+});
+
+test("syncingClient: a call made with sync \"background\" answers without waiting for the folder's sync it starts; a read that brought output starts one too; the sync is still shared and still runs", async () => {
+	let finish;
+	const held = new Promise((resolve) => (finish = resolve));
+	const answer = (method) => (method === "process.read" ? ok({ data: "eyJpZCI6MX0K", nextOffset: 9, dropped: 0, exited: false, size: 9 }) : ok({}));
+	const inner = fakeClient({ answer, syncHeld: held });
+	const syncing = archilSyncing(inner);
+	const soon = (promise) => Promise.race([promise, new Promise((resolve) => setTimeout(resolve, 200, "still waiting"))]);
+	const wrote = await soon(syncing.call("process.write", { id: "p", data: "" }, { sync: "background" }));
+	assert.equal(wrote.ok, true, "the write answered while its sync was still going");
+	assert.deepEqual(inner.methods(), ["process.write", "mount.sync"], "and that sync was started");
+	const read = await soon(syncing.call("process.read", { id: "p", stream: "stdout", offset: 0 }, { sync: "background" }));
+	assert.equal(read.ok, true);
+	// One sync in flight: the read's joins as its follower, run once the first ends.
+	assert.deepEqual(inner.methods(), ["process.write", "mount.sync", "process.read"]);
+	const waited = syncing.call("process.write", { id: "p", data: "" });
+	assert.equal(await soon(waited), "still waiting", "a call without the option still waits for its sync");
+	finish();
+	assert.equal((await waited).ok, true);
+	assert.deepEqual(inner.methods(), ["process.write", "mount.sync", "process.read", "process.write", "mount.sync"], "the follower sync ran once for both");
+	// A read with no output, under the option, starts none.
+	const quiet = fakeClient({ answer: () => ok({ data: "", nextOffset: 0, dropped: 0, exited: false, size: 0 }) });
+	await archilSyncing(quiet).call("process.read", { id: "p", stream: "stdout", offset: 0 }, { sync: "background" });
+	assert.deepEqual(quiet.methods(), ["process.read"]);
 });
 
 test("syncingClient: tar.push.begin syncs the folders it made, so a push begun and never ended leaves none unsynced; a whole push syncs at its begin and its end, never at a write", async () => {
