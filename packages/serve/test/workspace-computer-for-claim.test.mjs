@@ -216,6 +216,34 @@ test("a Mode 2 E2B sandbox and desktop start from the template its prepareImage(
   }
 });
 
+test("an E2B sandbox and desktop start from the template the operator names (AGENTRUN_E2B_TEMPLATE, the spec's image), not the box template its prepareImage() answers, each with the run's folder mounted", async () => {
+  const spec = () => ({ image: "team/agentrun-codex-1", lifetimeMs: 60_000, network: "none" });
+  for (const [kind, groups] of [["sandbox", ["exec", "files", "processes"]], ["desktop", ["exec", "files", "processes", "screen", "input.pointer", "input.keys"]]]) {
+    const { record, run } = await claim({ kind, provider: "e2b" }, { mode: 2, keys: { E2B_API_KEY: "fake-test-key", AGENTRUN_E2B_TEMPLATE: "team/agentrun-codex-1" }, groups, spec });
+    const answer = await run();
+    assert.equal(record.created[0].image, "team/agentrun-codex-1", `${kind}: the operator's template`);
+    assert.notEqual(record.created[0].mount, undefined, `${kind}: the run's folder mounted`);
+    await answer.release();
+  }
+  // Blank is unset: the box template stands.
+  const { record, run } = await claim({ kind: "sandbox", provider: "e2b" }, { mode: 2, keys: { E2B_API_KEY: "fake-test-key", AGENTRUN_E2B_TEMPLATE: "  " }, spec });
+  const answer = await run();
+  assert.equal(record.created[0].image, "agentrun/computer:prepared", "blank: the prepared box template");
+  await answer.release();
+});
+
+test("an E2B sandbox's provider is made as kind linux (no X display started) and an E2B desktop's as kind desktop: E2B's own default is a desktop", async () => {
+  for (const [kind, groups, want] of [["sandbox", ["exec", "files", "processes"], "linux"], ["desktop", ["exec", "files", "processes", "screen", "input.pointer", "input.keys"], "desktop"]]) {
+    const spec = () => ({ lifetimeMs: 60_000, network: "none" });
+    const { record, run } = await claim({ kind, provider: "e2b" }, { mode: 2, keys: { E2B_API_KEY: "fake-test-key" }, groups, spec });
+    const answer = await run();
+    const made = record.options.filter(([id]) => id === "e2b");
+    assert.ok(made.length > 0, `${kind}: an E2B provider was made`);
+    for (const [, options] of made) assert.equal(options.kind, want, `${kind}: made as kind ${want}`);
+    await answer.release();
+  }
+});
+
 test("a desktop opens one proxied live view under the claim with its hold, and on release closes the view 'released' and ends the hold", async () => {
   const view = views();
   const { record, run } = await claim({ kind: "desktop", provider: "e2b" }, { keys: { E2B_API_KEY: "ek-test" }, groups: ["screen", "input.pointer", "input.keys"], view });
@@ -223,7 +251,7 @@ test("a desktop opens one proxied live view under the claim with its hold, and o
   assert.equal(answer.computer.kind, "desktop");
   assert.deepEqual(answer.computer.hello, { version: "0", os: "linux", kind: "linux", arch: "amd64", groups: ["screen", "input.pointer", "input.keys"] }, "the run's computer carries the hello it was connected with, for its ports");
   assert.equal(record.created[0].mount, undefined, "E2B mounts nothing in Mode 1");
-  assert.deepEqual(record.options[0].slice(0, 2), ["e2b", { apiKey: "ek-test" }], "made with its key, by the option it fills");
+  assert.deepEqual(record.options[0].slice(0, 2), ["e2b", { apiKey: "ek-test", kind: "desktop" }], "made with its key, by the option it fills, as the desktop its configuration names");
   assert.deepEqual(view.opened, [{ kind: "desktop", input: "desktop", tag: "c1", claim: { runId: "run-1", epoch: 3 }, sealKey: true, hold: "function", watched: true }], "one view, tagged with the computer's ref id, fed by the provider's watch");
   assert.deepEqual(record.watched, [["c1", "function", true]], "the provider's watch, on the computer's ref, with the viewer's handlers and signal");
   assert.equal(typeof answer.hold, "function", "the person's hold on its ports, for runTools");

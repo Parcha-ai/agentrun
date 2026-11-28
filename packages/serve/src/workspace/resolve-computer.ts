@@ -244,6 +244,10 @@ export async function registryHere<Registry extends { readonly PROVIDERS: readon
   return { ...registry, PROVIDERS: registry.PROVIDERS.map((entry) => entryHere(entry, (name) => set.has(name), optionsOf?.(entry.id))) };
 }
 
+/** Whether the operator names the image of every computer of `entry` here (imageNamed, entryHere): its descriptor's
+ *  imageEnv has a value, so that image is the spec's and its provider prepares none (computer-for-claim). */
+export const imageNamedHere = (entry: HereFields): boolean => entry.imageNamed === true;
+
 /** Whether a computer of `entry` that mounts the owner's Archil disk has Archil's image in the owner's vendor account:
  *  its provider prepares it (prepareImage), or the operator names it here (imageNamed, entryHere). */
 const archilImageHere = (entry: HereFields): boolean => entry.prepareImage === true || entry.imageNamed === true;

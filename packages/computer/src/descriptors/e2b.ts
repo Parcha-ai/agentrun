@@ -17,8 +17,14 @@ export const E2B = defineProvider({
 	// no internet access. Open and a list: the sandbox gets internet access, and its programs' one way out is init's egress
 	// proxy, which reaches the public internet alone, and with a list its hosts alone (hosted/network.ts).
 	network: ["none", "open", "allow"],
-	capabilities: [SANDBOX, LINUX_DESKTOP],
+	// Each configuration names the kind its create() options build: the provider's default is a desktop, so a sandbox
+	// without it would start the X display and be checked as one.
+	capabilities: [{ ...SANDBOX, options: { kind: "linux" } }, { ...LINUX_DESKTOP, options: { kind: "desktop" } }],
 	// No default image: every computer, sandbox or desktop, starts from the box template its prepareImage() answers.
 	prepareImage: true,
+	// The operator's own template for every E2B computer, named here, in place of the box template: one built from it, with
+	// Archil's client and the desktop it has (such as one with an agent CLI baked in, which a Codex session then never
+	// fetches). The box template stands while unset.
+	imageEnv: "AGENTRUN_E2B_TEMPLATE",
 	load: () => import("../e2b.js"),
 });
