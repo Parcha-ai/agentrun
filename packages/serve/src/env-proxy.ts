@@ -13,6 +13,9 @@ import * as http from "node:http";
 
 type SetGlobalProxyFromEnv = (env: Record<string, string>) => () => void;
 
+/** This machine's own names: always reached direct, never through the outbound proxy. */
+const LOOPBACK = ["localhost", "127.0.0.1", "::1", "[::1]"]; // key-gate: loopback-rule the loopback names of this machine, never proxied
+
 /** The proxy the environment names, as this process uses it: its https and http proxies and the hosts that go direct
  *  (no_proxy's, this machine's loopback and the server's own public address). Undefined when none is set, or when
  *  no_proxy is "*" (every host direct). installEnvProxy installs it; a dispatcher of serve's own (uncut-fetch.ts) takes the
@@ -24,7 +27,7 @@ export function envProxyOf(env: NodeJS.ProcessEnv = process.env): { https?: stri
   const given = (env.no_proxy || env.NO_PROXY || "").split(",").map((entry) => entry.trim()).filter(Boolean);
   if (given.includes("*")) return undefined;
   const own = [env.AGENTRUN_PUBLIC_URL, env.RENDER_EXTERNAL_URL].flatMap((url) => (url && URL.canParse(url) ? [new URL(url).hostname] : []));
-  return { ...(https ? { https } : {}), ...(plain ? { plain } : {}), direct: [...given, "localhost", "127.0.0.1", "::1", "[::1]", ...own] };
+  return { ...(https ? { https } : {}), ...(plain ? { plain } : {}), direct: [...given, ...LOOPBACK, ...own] };
 }
 
 /** Installs the proxy the environment names for this process's fetch, WebSocket, http(s) and gRPC; nothing when none. */
