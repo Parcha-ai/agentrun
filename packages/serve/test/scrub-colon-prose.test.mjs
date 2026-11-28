@@ -1,0 +1,55 @@
+// `password: <value>` (a colon, the value unquoted) with prose after it on the same line, as a person types it in chat:
+// the value is cut, as it is at its line's end, after `=` or quoted. The colon's bare value is read there only under a
+// name the rules already call a secret's, and only when it has a value's shape (8 characters or more, a digit or a
+// symbol in it, no code name) and ends at a blank or at sentence punctuation. Prose that names a password (`password:
+// required for login`) and code (`{password: x}`) stay uncut. Every value is synthetic, made fresh.
+import assert from "node:assert/strict";
+import { randomBytes } from "node:crypto";
+import { test } from "node:test";
+import { scrub } from "../dist/secret-cut.js";
+
+const fresh = () => `pw${randomBytes(6).toString("hex")}Zq`;
+
+const CUT = [
+  ["at its line's end", (v) => `password: ${v}`],
+  ["after = then prose", (v) => `password=${v} Hold on, then echo`],
+  ["quoted, then prose", (v) => `password: "${v}" Hold on`],
+  ["then a sentence", (v) => `password: ${v} Hold on, then echo.`],
+  ["then ; and more", (v) => `password: ${v} ; next step`],
+  ["then a period", (v) => `password: ${v}. Then log in`],
+  ["then a comma", (v) => `token: ${v}, then the next one`],
+  ["in a sentence, capitalized", (v) => `My Password: ${v} for the staging box`],
+  ["an api_key, then a question", (v) => `api_key: ${v}? is that right`],
+  ["after other words on the line", (v) => `user alice ; password: ${v} ; and then`],
+];
+for (const [name, make] of CUT) {
+  test(`a colon's bare value under a secret's name, ${name}: cut, and nothing else of the line`, async () => {
+    const value = fresh();
+    const text = make(value);
+    const r = await scrub(text, { mode: "cut" });
+    assert.equal(r.ok, true);
+    assert.ok(!r.text.includes(value), `kept in clear: ${make("<v>")} -> ${JSON.stringify(r.counts)}`);
+    // The cut is the value alone: the words around it, and the punctuation that ends the sentence, stay.
+    const [head, tail] = text.split(value);
+    assert.ok(r.text.startsWith(head) && r.text.endsWith(tail), JSON.stringify(r.text));
+    assert.match(r.text.slice(head.length, r.text.length - tail.length), /^\[redacted:[a-z0-9-]+\]$/);
+  });
+}
+
+const KEPT = [
+  ["prose naming a password", "password: required for login, then the next field"],
+  ["prose, a long word with no digit or symbol", "Password: mandatory before anything else happens"],
+  ["code: a flow map", "const body = {password: x, user: y}"],
+  ["code: a flow map, a value-shaped value", `call({password: ${"pw1234abcd"}, user: y})`],
+  ["code: a member chain", "token: cfg.apiToken then refresh"],
+  ["code: a snake_case name", "secret: client_secret_value is read below"],
+  ["a short value", "password: pw12 then go"],
+  ["a name no rule calls a secret", `username: ${"user1234abcd"} for the staging box`],
+  ["a URL after the colon", "token: https://example.com/docs/tokens explains it"],
+];
+for (const [name, text] of KEPT) {
+  test(`${name}: kept whole (${JSON.stringify(text)})`, async () => {
+    const r = await scrub(text, { mode: "count" });
+    assert.deepEqual(r.cuts, [], `${text} -> ${JSON.stringify(r.counts)}`);
+  });
+}
