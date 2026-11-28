@@ -619,6 +619,12 @@ test("served: hold on a run's create, the run read's computer.held, and the thre
     const none = await api("POST", `/runs/run-404/${path}`, body);
     assert.equal(none.status, 404, `${path} of no run`);
   }
+  // Their body is optional (the spec's requestBody.required is false): one sent with none, as `agentrun runs
+  // computer-release RUN_ID` sends it, reaches the route as `{}` does, and is never refused for its missing type.
+  for (const path of ["start", "computer/release"]) {
+    const bare = await api("POST", `/runs/${id}/${path}`);
+    assert.deepEqual([bare.status, bare.body.error?.code], [409, "computer_not_live"], `${path} with no body`);
+  }
   assert.deepEqual(fields(await api("POST", `/runs/${id}/computer/call`, { method: "screen.capture" })), [422, [["method", "not_an_option"]]]);
 
   const plain = await api("POST", "/agents/desk/runs", { input: { content: "Do the task." } });
