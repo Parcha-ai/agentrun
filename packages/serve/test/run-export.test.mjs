@@ -553,6 +553,28 @@ test("a dumped value whose name is no key's is not cut where it stands alone: an
   assert.deepEqual(doc.cuts.filter((cut) => cut.at !== "/rows/1/tool_result_preview" && cut.at !== "/rows/1/summary"), []);
 });
 
+// A dumped value with spaces in it: unquoted, it runs to the end of its line, so the whole value is held (bare, where
+// the name is a key's), not its first word; quoted, it is what the quotes hold.
+test("a dumped key's value with spaces in it is cut whole where the answer repeats it, unquoted or quoted: APP_TOKEN=alpha beta gamma", async () => {
+  for (const printed of ["alpha beta gamma", "alpha beta gamma  ", '"alpha beta gamma"', "'alpha beta gamma'"]) {
+    const answer = "Observed: alpha beta gamma";
+    const { doc, body } = await exported(dumpThenAnswer("env", `HOME=/root\nAPP_TOKEN=${printed}\nTERM=xterm`, answer));
+    assert.deepEqual(cutsAt(doc, "/rows/1/tool_result_preview").map((cut) => cut.kind), ["dump"], `${printed}: ${JSON.stringify(doc.cuts)}`);
+    assert.equal(valueAt(doc, "/rows/2/text"), "Observed: [redacted:held-value]", printed);
+    assert.ok(!body.includes("beta gamma"), `${printed}: the value is carried`);
+  }
+});
+
+// Over-cut control: a spaced value whose name is no key's is held only as its assignment, so the words alone elsewhere
+// are carried as they were.
+test("a dumped value with spaces whose name is no key's is not cut where it stands alone: GREETING=hello there (control)", async () => {
+  const answer = "The greeting says hello there to everyone.";
+  const { doc } = await exported(dumpThenAnswer("env", "HOME=/root\nGREETING=hello there\nTERM=xterm", answer));
+  assert.deepEqual(cutsAt(doc, "/rows/1/tool_result_preview").map((cut) => cut.kind), ["dump"], JSON.stringify(doc.cuts));
+  assert.equal(valueAt(doc, "/rows/2/text"), answer);
+  assert.deepEqual(doc.cuts.filter((cut) => cut.at !== "/rows/1/tool_result_preview" && cut.at !== "/rows/1/summary"), []);
+});
+
 test("LVI (11-26): a title made of a transcript is cut as one: its env command's output is an env-dump cut at /run/title", async () => {
   // A run's title is its first message flattened onto one line and clipped: the input's multi-line dump reads as
   // "$ printenv NAME=value NAME=value" there, and the title is cut with that context (flattened), its other fields without.
