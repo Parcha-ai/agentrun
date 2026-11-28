@@ -2,11 +2,14 @@
 // (runners in processes of their own): in that window the new server takes `learn: false`, while an older runner that ends
 // the run reads the message without the mark and keeps its whole `content` in the run's learning. So the server refuses a
 // `learn: false` message while any live runner (Runners.live, refusing or not, whichever holds the run) does not know the
-// mark (knowsLearn): its build does not parse, or is below LEARN_FLOOR (0.1.0-beta.70, the first release that carries
-// it) and is not the server's own build. Refused: 503 `unavailable`, retryable, with `retry_after_ms`, and nothing
-// written (no command row, the run and its corrections.md as they were). The same message once that runner is gone, of
-// the server's own build, or of LEARN_FLOOR or later is taken, and learning keeps nothing of it. A message without
-// `learn` (with `said` or not) is not refused for it. Builds are the serve package's version, in semver order.
+// mark (knowsLearn). A runner knows it when its build is a release (x.y.z or x.y.z-beta.N) of LEARN_FLOOR
+// (0.1.0-beta.70, the first release that carries it) or later, or a canary (x.y.z-canary.<run>.g<sha7>) that is exactly
+// the server's own build. Anything else does not: a release below the floor even when the server's build says the same
+// string (a dev build between releases says the last release's), any other canary (a canary sorts above every beta of
+// its core, one built before the mark too), another pre-release tag, build metadata, no build or one that does not
+// parse. Refused: 503 `unavailable`, retryable, with `retry_after_ms`, and nothing written (no command row, the run and
+// its corrections.md as they were). The same message once that runner is gone or runs LEARN_FLOOR or later is taken,
+// and learning keeps nothing of it. A message without `learn` (with `said` or not) is not refused for it.
 import assert from "node:assert/strict";
 import { existsSync, readFileSync } from "node:fs";
 import { test } from "node:test";
@@ -111,25 +114,44 @@ test("buildAtLeast orders this repository's versions as semver does: x.y.z, -bet
   for (const [version, floor, want] of cases) assert.equal(buildAtLeast(version, floor), want, `${version} at least ${floor}`);
 });
 
-test("knowsLearn and the guard: a runner knows learn: false at LEARN_FLOOR (0.1.0-beta.70) or later, whatever the server's build, or at the server's own build when that parses; no build, or one that does not parse, is earlier, even equal to the server's", async () => {
+test("knowsLearn and the guard: a release (x.y.z, x.y.z-beta.N) knows learn: false at LEARN_FLOOR (0.1.0-beta.70) or later, whatever the server's build, never for being equal to it; a canary only when it is the server's own canary build, never against the floor; any other pre-release, build metadata, no build or one that does not parse never", async () => {
   const { knowsLearn, LEARN_FLOOR, refuseLearnWhileEarlierRunner } = await import("../dist/runner/presence.js");
   assert.equal(typeof knowsLearn, "function", "presence.js says whether a runner's build knows learn: false");
   assert.equal(LEARN_FLOOR, "0.1.0-beta.70", "the floor is the first release that carries messagelearn/1");
   const cases = [
-    // A newer server than the floor: runners at the floor or later are served through its roll.
+    // A release at the floor or later: served, whatever the server's build (a later server through its roll, a dev build).
+    ["0.1.0-beta.70", "0.1.0-beta.68", true],
     ["0.1.0-beta.70", "0.1.0-beta.71", true],
+    ["0.1.0-beta.71", "0.1.0-beta.70", true],
     ["0.1.0-beta.71", "0.1.0-beta.71", true],
     ["0.1.0-beta.72", "0.1.0-beta.71", true],
     ["0.1.0", "0.1.0-beta.71", true],
-    ["0.1.0-canary.5.gabc1234", "0.1.0-beta.71", true],
-    // Below the floor and not the server's build.
+    ["0.1.0", "0.1.0-canary.7.gabc1234", true],
+    ["0.1.0", "dev", true],
+    ["0.2.0-beta.1", "0.1.0-beta.68", true],
+    // A release below the floor: refused, even when the server's build says the same string (main between two releases
+    // says the last release's version: a released runner of that version does not know the mark).
     ["0.1.0-beta.69", "0.1.0-beta.71", false],
     ["0.1.0-beta.69", "0.1.0-beta.70", false],
     ["0.1.0-beta.68", "0.1.0-beta.69", false],
-    ["0.1.0-beta.68+a", "0.1.0-beta.68+b", false],
-    // The server's own build, both below the floor (main between releases): the same build.
-    ["0.1.0-beta.68", "0.1.0-beta.68", true],
-    ["0.1.0-beta.69", "0.1.0-beta.69", true],
+    ["0.1.0-beta.68", "0.1.0-beta.68", false],
+    ["0.1.0-beta.69", "0.1.0-beta.69", false],
+    ["0.0.9", "0.0.9", false],
+    // A canary: the server's own canary build alone (its sha makes it one build), never compared to the floor: a canary
+    // sorts above every beta of its core, one built before the mark too.
+    ["0.1.0-canary.7.gabc1234", "0.1.0-canary.7.gabc1234", true],
+    ["0.1.0-canary.7.gabc1234", "0.1.0-canary.8.gdef5678", false],
+    ["0.1.0-canary.8.gdef5678", "0.1.0-canary.7.gabc1234", false],
+    ["0.1.0-canary.7.gabc1234", "0.1.0-canary.7.gdef5678", false],
+    ["0.1.0-canary.1.gdeadbee", "0.1.0-beta.70", false],
+    ["0.1.0-canary.1.gdeadbee", "0.1.0-beta.71", false],
+    ["0.1.0-canary.1.gdeadbee", "0.1.0", false],
+    ["0.2.0-canary.1.gdeadbee", "0.1.0-beta.70", false],
+    // Any other pre-release tag, or build metadata: refused, also when the server's build says the same string.
+    ...["0.1.0-rc.1", "0.1.0-dev", "0.1.0-beta.70+local", "0.2.0-alpha.1", "0.1.0-beta", "0.1.0-beta.70.1", "0.1.0+local", "0.1.0-canary.7", "0.1.0-canary.7.gABC1234", "0.1.0-canary.7.gabc1234+local"].flatMap((version) => [
+      [version, "0.1.0-beta.70", false],
+      [version, version, false],
+    ]),
     // No build, or one that does not parse: earlier, even when the server's string is the same.
     [null, "0.1.0-beta.71", false],
     ["", "0.1.0-beta.71", false],
@@ -150,18 +172,27 @@ test("knowsLearn and the guard: a runner knows learn: false at LEARN_FLOOR (0.1.
     assert.equal(body.retryable, true);
     assert.ok(Number.isInteger(body.retry_after_ms) && body.retry_after_ms > 0, JSON.stringify(body));
     assert.match(body.message, /earlier build/);
+    assert.match(body.message, /a release 0\.1\.0-beta\.70 or later/, "its words name the floor as a release");
+    assert.doesNotMatch(body.message, /or this server's build/, "a release is never served for being the server's build");
     return body;
   };
   await refuseLearnWhileEarlierRunner(rows("0.1.0-beta.70", "0.1.0-beta.71"), "0.1.0-beta.71");
-  await refuseLearnWhileEarlierRunner(rows("0.1.0-beta.68"), "0.1.0-beta.68");
+  await refuseLearnWhileEarlierRunner(rows("0.1.0-beta.70"), "0.1.0-beta.68");
+  await refuseLearnWhileEarlierRunner(rows("0.1.0-canary.7.gabc1234", "0.1.0-beta.70"), "0.1.0-canary.7.gabc1234");
   await refuseLearnWhileEarlierRunner(rows(), "0.1.0-beta.71");
   assert.match((await refusal(rows("0.1.0-beta.70", "0.1.0-beta.69"), "0.1.0-beta.71")).message, /runner-1 at 0\.1\.0-beta\.69/);
+  // A canary built before the mark, live beside a beta.70 server: it sorts above the floor, and is refused.
+  assert.match((await refusal(rows("0.1.0-canary.1.gdeadbee"), "0.1.0-beta.70")).message, /runner-0 at 0\.1\.0-canary\.1\.gdeadbee/);
+  assert.match((await refusal(rows("0.1.0-canary.7.gabc1234", "0.1.0-canary.8.gdef5678"), "0.1.0-canary.8.gdef5678")).message, /runner-0 at 0\.1\.0-canary\.7\.gabc1234/);
+  // A released beta.68 runner beside a dev server whose package.json says beta.68 too.
+  assert.match((await refusal(rows("0.1.0-beta.68"), "0.1.0-beta.68")).message, /runner-0 at 0\.1\.0-beta\.68/);
+  await refusal(rows("0.1.0-rc.1"), "0.1.0-rc.1");
   await refusal(rows(null), "0.1.0-beta.71");
   await refusal(rows(""), "");
   await refusal(rows("dev"), "dev");
 });
 
-test("learn: false while a live runner is below LEARN_FLOOR and not the server's build, or says no build or one that does not parse: 503 unavailable, retryable, nothing written; once it runs the server's build, the floor, or is gone, the same message is taken and learning keeps nothing of it; a message without learn is taken meanwhile", SKIP, async (t) => {
+test("learn: false while a live runner does not know it (a release below LEARN_FLOOR, the server's own string included; a canary that is not the server's own, one built before the mark included; another pre-release tag; build metadata; no build or one that does not parse): 503 unavailable, retryable, nothing written; once it runs a release of the floor or later, or is gone, the same message is taken and learning keeps nothing of it; a message without learn is taken meanwhile", SKIP, async (t) => {
   const { api, store, requests } = await learning(t);
   const runId = await started(api, "walk", ASK);
   await ended(api, runId);
@@ -170,8 +201,10 @@ test("learn: false while a live runner is below LEARN_FLOOR and not the server's
   await ended(api, runId);
   assert.equal((await learningAt(store, "walk")).text("corrections.md"), `- ${FIRST}\n`);
   const content = HOST("A follow-up the host cannot tell apart from its own text: never keep this one.");
-  // Below the floor (and not this server's build), no build, a build that does not parse.
-  for (const version of ["0.0.9", "0.1.0-beta.0", "0.1.0-beta.69", null, "", "dev"].filter((one) => one !== VERSION)) {
+  // A release below the floor (0.1.0-beta.68: what main says between releases, the string this server says as this is
+  // written), a canary that is not this server's build (one built before the mark sorts above the floor in semver),
+  // another pre-release tag, build metadata, no build, a build that does not parse.
+  for (const version of ["0.0.9", "0.1.0-beta.0", "0.1.0-beta.68", "0.1.0-beta.69", "0.1.0-canary.1.gdeadbee", "0.1.0-rc.1", "0.1.0-beta.70+local", null, "", "dev"]) {
     await store.runners.put({ ...BEFORE, version });
     const before = await snapshot(api, store, runId);
     refused(await api("POST", `/runs/${runId}/messages`, { content, learn: false }));
@@ -182,9 +215,8 @@ test("learn: false while a live runner is below LEARN_FLOOR and not the server's
   const plain = await api("POST", `/runs/${runId}/messages`, { content: HOST(SECOND), said: SECOND });
   assert.equal(plain.status, 202, JSON.stringify(plain.body).slice(0, 400));
   await ended(api, runId);
-  // The runner rolled: its row says the server's own build (below the floor while main is between releases: the in-process
-  // runner beside this server says it too). Taken; learning keeps nothing of it.
-  await store.runners.put({ ...BEFORE, incarnation: "i-after", version: VERSION });
+  // The runner rolled: its row says a release past the floor. Taken; learning keeps nothing of it.
+  await store.runners.put({ ...BEFORE, incarnation: "i-after", version: "0.1.0-beta.71" });
   const asked = requests.length;
   const rolled = await api("POST", `/runs/${runId}/messages`, { content, learn: false });
   assert.equal(rolled.status, 202, JSON.stringify(rolled.body).slice(0, 400));
