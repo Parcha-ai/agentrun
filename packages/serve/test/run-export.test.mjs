@@ -565,6 +565,30 @@ test("a dumped key's value with spaces in it is cut whole where the answer repea
   }
 });
 
+// A listing's line is one assignment: a value holding ` NAME=` runs on to the end of its line, so `abc def=ghi` is held
+// whole, not `abc` (under the shortest value held) and `def=ghi` beside it.
+test("a dumped key's value holding a blank and NAME= is cut whole where the answer repeats it: APP_TOKEN=abc def=ghi on its own line", async () => {
+  const answer = "Observed: abc def=ghi";
+  const { doc, body } = await exported(dumpThenAnswer("env", "HOME=/root\nAPP_TOKEN=abc def=ghi\nTERM=xterm", answer));
+  assert.deepEqual(cutsAt(doc, "/rows/1/tool_result_preview").map((cut) => cut.kind), ["dump"], JSON.stringify(doc.cuts));
+  assert.equal(valueAt(doc, "/rows/2/text"), "Observed: [redacted:held-value]");
+  assert.ok(!body.includes("def=ghi"), "the value is carried");
+});
+
+// A listing flattened onto one line (the run's title) prints its assignments one after another: there each value ends
+// before the next blank and NAME=, so a key's value is held alone and cut where a message says it.
+test("a key's value in a run's title made of a transcript is cut where a message says it: its value ends before the next NAME=", async () => {
+  const token = `tokv${hex("title-token", 20)}`;
+  const title = `Say: Here is what I ran. $ printenv HOME=/root APP_TOKEN=${token} SHELL=/bin/sh $ ls…`;
+  const said = `The token was ${token}.`;
+  const message = { id: "said", timestamp: AT, created_at: AT, kind: "message", summary: said, text: said, tool_name: null, tool_use_id: null, tool_status: null, tool_input_preview: null, tool_result_preview: null };
+  const base = readsOf({ rows: [message] });
+  const { doc, body } = await exported({ ...base, view: async () => ({ ...(await base.view()), title }) });
+  assert.deepEqual(doc.cuts.filter((cut) => cut.at === "/run/title").map((cut) => cut.kind), ["dump"], JSON.stringify(doc.cuts));
+  assert.ok(!body.includes(token), "the token is carried");
+  assert.equal(valueAt(doc, "/rows/0/text"), "The token was [redacted:held-value].");
+});
+
 // Over-cut control: a spaced value whose name is no key's is held only as its assignment, so the words alone elsewhere
 // are carried as they were.
 test("a dumped value with spaces whose name is no key's is not cut where it stands alone: GREETING=hello there (control)", async () => {
