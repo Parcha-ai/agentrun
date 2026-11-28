@@ -140,6 +140,41 @@ async function portsOf(computer: RunComputer | undefined, mounted: boolean, repl
 /** The run's scratch in its own folder: bash's TMPDIR. */
 export const TMP_DIR = ".agentrun/tmp";
 
+/** `workspace` whose calls that run a program (exec, a background start) wait for `made` first, and fail with its error:
+ *  the scratch folder their TMPDIR names. Every other call goes straight through. */
+export function afterScratch(workspace: Workspace, made: Promise<void>): Workspace {
+  const processes = workspace.process;
+  return {
+    read: (path, range) => workspace.read(path, range),
+    write: (path, data) => workspace.write(path, data),
+    ...(workspace.writeNew ? { writeNew: (path: string, data: Uint8Array | string) => workspace.writeNew!(path, data) } : {}),
+    append: (path, data) => workspace.append(path, data),
+    stat: (path) => workspace.stat(path),
+    list: (dir) => workspace.list(dir),
+    mkdir: (dir) => workspace.mkdir(dir),
+    grep: (pattern, options) => workspace.grep(pattern, options),
+    remove: (path, options) => workspace.remove(path, options),
+    exec: async (argv, options) => {
+      await made;
+      return workspace.exec(argv, options);
+    },
+    process: {
+      start: async (params) => {
+        await made;
+        return processes.start(params);
+      },
+      read: (params) => processes.read(params),
+      write: (params) => processes.write(params),
+      signal: (params) => processes.signal(params),
+      wait: (params) => processes.wait(params),
+      list: (params) => processes.list(params),
+    },
+    mountSpec: () => workspace.mountSpec(),
+    attach: (computer, check) => workspace.attach(computer, check),
+    ...(workspace.syncStore ? { syncStore: () => workspace.syncStore!() } : {}),
+  };
+}
+
 /** What runHands binds for a run. */
 export type RunHands = {
   /** The run's Workspace: attached to the computer when there is one. */
@@ -191,14 +226,19 @@ export async function runHands(workspace: Workspace, claimed: RunComputer | unde
   const cwd = mounted === undefined && here !== undefined ? here : COMPUTER_ROOT;
   const names = [cwd, ...(here !== undefined && here !== cwd ? [here] : []), ...(options.aliases ?? [])];
   const maxExecS = mounted === undefined && options.mode === 2 ? ARCHIL_MAX_EXEC_S : MAX_EXEC_S;
-  await attached.mkdir(TMP_DIR);
+  // The scratch TMPDIR names, made beside what follows rather than before it (in an Archil folder, the mkdir waits for a
+  // sync): a program run with that TMPDIR waits for it (afterScratch), and its failure is that program's, so a run that
+  // runs none (a Codex attach, whose tools are Codex's own) never waits for it.
+  const made = attached.mkdir(TMP_DIR);
+  made.catch(() => undefined);
+  const scratched = afterScratch(attached, made);
   // Under a bash policy (an agent's tool_settings.bash.policy), what the policy adds: git's config locked down.
   const env = { ...shellEnv({ tmpdir: `${cwd}/${TMP_DIR}`, ...(mounted === undefined ? { home: cwd } : {}) }), ...policyEnv(options.bashPolicy) };
   // And a prelude: git run only where it holds the whole lock-down (policyPrelude).
   const prelude = policyPrelude(options.bashPolicy);
   // And on Archil's serverless exec, no network for the shell's commands.
   const network = options.bashPolicy !== undefined && mounted === undefined && options.mode === 2 ? { network: "deny" as const } : {};
-  const fileEnv = piEnv(attached, { cwd, aliases: names.slice(1), env, defaultTimeoutS: maxExecS, ...(prelude ? { prelude } : {}), ...network });
+  const fileEnv = piEnv(scratched, { cwd, aliases: names.slice(1), env, defaultTimeoutS: maxExecS, ...(prelude ? { prelude } : {}), ...network });
   const tools = Object.fromEntries([...fileTools(), bashTool()].map((tool) => [tool.name, tool]));
   const read = mounted === undefined ? tools.read! : readAnywhereInComputer(tools.read!, attached, names, env);
   const executor = (tool: typeof read) => piExecutor(tool, fileEnv, options.context);
@@ -207,10 +247,10 @@ export async function runHands(workspace: Workspace, claimed: RunComputer | unde
   const own = await portsOf(computer, mounted !== undefined, options.replaced === true, { env: policyEnv(options.bashPolicy), prelude });
   const { ports, kinds, groups, script } = options.hold !== undefined && own.ports.computer ? { ...own, ports: options.hold(own.ports) } : own;
   return {
-    workspace: attached,
+    workspace: scratched,
     // The computer's processes, for the five background tools: the attached Workspace's own; none when the folder is not
     // attached. The kind's ports beside them.
-    hands: { ...handsOf(attached, { maxExecS, env, ...(prelude ? { prelude } : {}), ...network, ...(mounted === undefined ? {} : { processes: attached.process }) }), ...ports },
+    hands: { ...handsOf(scratched, { maxExecS, env, ...(prelude ? { prelude } : {}), ...network, ...(mounted === undefined ? {} : { processes: scratched.process }) }), ...ports },
     shell,
     kinds,
     groups,
@@ -226,6 +266,8 @@ export async function runHands(workspace: Workspace, claimed: RunComputer | unde
       // run's own Workspace is the disk's file API, which the mount's write delegation refuses until the computer's
       // release. A computer that no longer answers leaves a Mode 1 folder to the run's own Workspace (a folder of this
       // machine, which no delegation holds); a Mode 2 one keeps its scratch, said by the release's log.
+      // The scratch's mkdir settled first, so it can't make the folder again after the sweep.
+      await made.catch(() => undefined);
       for (const dir of [OUTPUT_DIR, TMP_DIR]) {
         try {
           await attached.remove(dir, { recursive: true, force: true });
