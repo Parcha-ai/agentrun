@@ -2976,6 +2976,12 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
         const pkg = registry.get(SCOUT_TEMPLATE);
         if (mine && (!pkg || mine.template?.version === pkg.version)) return mine.agent.id;
         if (!pkg) throw new ApiError("unavailable", `This server does not ship the ${SCOUT_TEMPLATE} template, which scans a repository.`);
+        // A scout whose current revision is an edit (PUT /agents/{id}/definition, the console's editor), not a package's,
+        // keeps the edit: the shipped package is not written over it, and the skipped update is said in the log.
+        if (mine && !mine.revision?.package) {
+          log?.(logLine("scout_update_skipped", { agent: mine.agent.id, version: mine.template?.version ?? "", shipped: pkg.version, why: "edited" }));
+          return mine.agent.id;
+        }
         // A scout made from another version of the package (on a server since upgraded) gets the version shipped here
         // written onto it, as an apply with agent_id writes it: its id and runs stay, and what the package changed (its
         // budget, its skill) holds from its next scan.
