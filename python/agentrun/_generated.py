@@ -1062,8 +1062,6 @@ __all__ = [
     "RunCreateInline",
     "RunCreateInlineArchilDisk",
     "RunCreateInlineMcpAuthValue",
-    "RunCreateLearning",
-    "RunCreateLearningSettings",
     "RunCreateMcpAuthValue",
     "RunCreateTriggerFiring",
     "RunError",
@@ -1079,7 +1077,6 @@ __all__ = [
     "RunImportedFrom",
     "RunLearning",
     "RunLearningWork",
-    "RunLearningWorkDroppedItem",
     "RunLearningWorkflowsItem",
     "RunList",
     "RunNative",
@@ -1649,7 +1646,7 @@ class DefinitionPlace1(TypedDict):
 
 class DefinitionPlace2(TypedDict):
     mode: Literal["sandbox"]
-    box: Literal["docker", "daytona", "modal", "e2b", "agent37", "morph", "cloudflare", "fly", "render", "boxd", "groundbox", "vercel", "sprites", "instabox"]
+    box: Literal["docker", "daytona", "modal", "e2b", "agent37", "morph", "cloudflare", "fly", "render", "boxd", "groundbox", "vercel", "sprites", "instabox", "northflank"]
 
 
 class _DefinitionComputerRequired(TypedDict):
@@ -2158,7 +2155,7 @@ class DefinitionInputPlace1(TypedDict):
 
 class DefinitionInputPlace2(TypedDict):
     mode: Literal["sandbox"]
-    box: Literal["docker", "daytona", "modal", "e2b", "agent37", "morph", "cloudflare", "fly", "render", "boxd", "groundbox", "vercel", "sprites", "instabox"]
+    box: Literal["docker", "daytona", "modal", "e2b", "agent37", "morph", "cloudflare", "fly", "render", "boxd", "groundbox", "vercel", "sprites", "instabox", "northflank"]
 
 
 class _DefinitionInputComputerRequired(TypedDict):
@@ -5986,6 +5983,7 @@ class Run(_RunRequired, total=False):
     recordings: list[RunRecordingsItem]
     input: dict[str, Any] | None
     file_ids: list[str]
+    warnings: list[InputIssue]
     claim: RunClaim | None
     computer: RunComputer
     learning: RunLearning | None
@@ -6164,7 +6162,7 @@ class RunPlace1(TypedDict):
 
 class RunPlace2(TypedDict):
     mode: Literal["sandbox"]
-    box: Literal["docker", "daytona", "modal", "e2b", "agent37", "morph", "cloudflare", "fly", "render", "boxd", "groundbox", "vercel", "sprites", "instabox"]
+    box: Literal["docker", "daytona", "modal", "e2b", "agent37", "morph", "cloudflare", "fly", "render", "boxd", "groundbox", "vercel", "sprites", "instabox", "northflank"]
 
 
 class _RunComputerRequired(TypedDict):
@@ -6288,22 +6286,11 @@ class RunTrigger(TypedDict):
     firing_key: str
 
 
-class _RunLearningWorkRequired(TypedDict):
+class RunLearningWork(TypedDict):
     state: Literal["none", "running", "ended"]
     runs: list[str]
     ended_at: str | None
     deadline_at: str | None
-
-
-class RunLearningWork(_RunLearningWorkRequired, total=False):
-    dropped: list[RunLearningWorkDroppedItem]
-
-
-class RunLearningWorkDroppedItem(TypedDict):
-    kind: Literal["replay", "shadow"]
-    reason: Literal["no_budget"]
-    at: str
-    detail: str
 
 
 class RunWorkflow(TypedDict):
@@ -8398,7 +8385,7 @@ class RunCreate(_RunCreateRequired, total=False):
     mcp_auth: dict[str, RunCreateMcpAuthValue | ComposioRunBinding]
     labels: dict[str, str]
     workflow_first: bool
-    learning: Literal["use"] | RunCreateLearning
+    learning: Literal["use"]
     repo: str
     archil_disk: RunCreateArchilDisk
     hold: bool
@@ -8408,25 +8395,6 @@ class RunCreate(_RunCreateRequired, total=False):
 
 class RunCreateMcpAuthValue(TypedDict):
     headers: dict[str, str]
-
-
-class RunCreateLearning(TypedDict, total=False):
-    settings: RunCreateLearningSettings
-
-
-class RunCreateLearningSettings(TypedDict, total=False):
-    compile_after: int
-    agree_min: float
-    alone_min: float
-    agree_on: list[str]
-    audit_every: int
-    audit_every_later: int
-    audit_later_after: int
-    hold_window: int
-    hold_disagree: int
-    stop_window: int
-    repick: bool
-    repick_max_chars: int
 
 
 class RunCreateArchilDisk(TypedDict):
@@ -9004,7 +8972,6 @@ class Features(_FeaturesRequired, total=False):
     archive: FeaturesArchive
     thinking: list[str]
     learning: Literal["on", "off"]
-    run_learning: bool
     browser_live: FeaturesBrowserLive
     computers: FeaturesComputers
     claude_login: bool
@@ -9238,7 +9205,7 @@ class CapabilitiesPlaces(_CapabilitiesPlacesRequired, total=False):
 
 
 class _CapabilitiesPlacesBoxesItemRequired(TypedDict):
-    id: Literal["docker", "daytona", "modal", "e2b", "agent37", "morph", "cloudflare", "fly", "render", "boxd", "groundbox", "vercel", "sprites", "instabox"]
+    id: Literal["docker", "daytona", "modal", "e2b", "agent37", "morph", "cloudflare", "fly", "render", "boxd", "groundbox", "vercel", "sprites", "instabox", "northflank"]
     available: bool
     state: Literal["ready", "unavailable"]
 
@@ -9256,7 +9223,7 @@ class CapabilitiesPlacesDefaultPlace1(TypedDict):
 
 class CapabilitiesPlacesDefaultPlace2(TypedDict):
     mode: Literal["sandbox"]
-    box: Literal["docker", "daytona", "modal", "e2b", "agent37", "morph", "cloudflare", "fly", "render", "boxd", "groundbox", "vercel", "sprites", "instabox"]
+    box: Literal["docker", "daytona", "modal", "e2b", "agent37", "morph", "cloudflare", "fly", "render", "boxd", "groundbox", "vercel", "sprites", "instabox", "northflank"]
 
 
 class _CapabilitiesHarnessesItemRequired(TypedDict):

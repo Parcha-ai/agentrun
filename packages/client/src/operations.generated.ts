@@ -182,7 +182,7 @@ export type DefinitionInput = {
     mode: "runner";
   } | {
     mode: "sandbox";
-    box: "docker" | "daytona" | "modal" | "e2b" | "agent37" | "morph" | "cloudflare" | "fly" | "render" | "boxd" | "groundbox" | "vercel" | "sprites" | "instabox";
+    box: "docker" | "daytona" | "modal" | "e2b" | "agent37" | "morph" | "cloudflare" | "fly" | "render" | "boxd" | "groundbox" | "vercel" | "sprites" | "instabox" | "northflank";
   };
   computer?: {
     kind: "none" | "sandbox" | "desktop" | "phone" | "browser";
@@ -816,6 +816,7 @@ export type Run = {
   }>;
   input?: Record<string, unknown> | null;
   file_ids?: Array<string>;
+  warnings?: Array<InputIssue>;
   claim?: {
     runner: string;
     epoch: number;
@@ -825,7 +826,7 @@ export type Run = {
     mode: "runner";
   } | {
     mode: "sandbox";
-    box: "docker" | "daytona" | "modal" | "e2b" | "agent37" | "morph" | "cloudflare" | "fly" | "render" | "boxd" | "groundbox" | "vercel" | "sprites" | "instabox";
+    box: "docker" | "daytona" | "modal" | "e2b" | "agent37" | "morph" | "cloudflare" | "fly" | "render" | "boxd" | "groundbox" | "vercel" | "sprites" | "instabox" | "northflank";
   };
   computer?: {
     kind: "sandbox" | "desktop" | "phone" | "browser";
@@ -913,12 +914,6 @@ export type Run = {
     runs: Array<string>;
     ended_at: string | null;
     deadline_at: string | null;
-    dropped?: Array<{
-      kind: "replay" | "shadow";
-      reason: "no_budget";
-      at: string;
-      detail: string;
-    }>;
   };
   path?: "agent" | "handed_back" | "workflow" | "replay" | "audit" | null;
   workflow?: {
@@ -1035,22 +1030,7 @@ export type RunCreate = {
   } | ComposioRunBinding>;
   labels?: Record<string, string>;
   workflow_first?: boolean;
-  learning?: "use" | {
-    settings?: {
-      compile_after?: number;
-      agree_min?: number;
-      alone_min?: number;
-      agree_on?: Array<string>;
-      audit_every?: number;
-      audit_every_later?: number;
-      audit_later_after?: number;
-      hold_window?: number;
-      hold_disagree?: number;
-      stop_window?: number;
-      repick?: boolean;
-      repick_max_chars?: number;
-    };
-  };
+  learning?: "use";
   repo?: string;
   archil_disk?: {
     disk_id: string;
@@ -1216,7 +1196,7 @@ export type Capabilities = {
   places: {
     modes: Array<"runner" | "sandbox">;
     boxes: Array<{
-      id: "docker" | "daytona" | "modal" | "e2b" | "agent37" | "morph" | "cloudflare" | "fly" | "render" | "boxd" | "groundbox" | "vercel" | "sprites" | "instabox";
+      id: "docker" | "daytona" | "modal" | "e2b" | "agent37" | "morph" | "cloudflare" | "fly" | "render" | "boxd" | "groundbox" | "vercel" | "sprites" | "instabox" | "northflank";
       available: boolean;
       state: "ready" | "unavailable";
       reason?: string;
@@ -1228,7 +1208,7 @@ export type Capabilities = {
       mode: "runner";
     } | {
       mode: "sandbox";
-      box: "docker" | "daytona" | "modal" | "e2b" | "agent37" | "morph" | "cloudflare" | "fly" | "render" | "boxd" | "groundbox" | "vercel" | "sprites" | "instabox";
+      box: "docker" | "daytona" | "modal" | "e2b" | "agent37" | "morph" | "cloudflare" | "fly" | "render" | "boxd" | "groundbox" | "vercel" | "sprites" | "instabox" | "northflank";
     } | null;
     default_reason?: string;
     allow: Array<string>;
@@ -1395,7 +1375,6 @@ export type Features = {
   };
   thinking?: Array<string>;
   learning?: "on" | "off";
-  run_learning?: boolean;
   browser_live?: {
     read_only: boolean;
     take_over: boolean;
