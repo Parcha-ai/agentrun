@@ -1110,33 +1110,47 @@ export class HostedProvider implements ComputerProvider {
 		}
 		const staging = commands.install[4] as string;
 		const bytes = new Uint8Array(daemon.buffer, daemon.byteOffset, daemon.byteLength);
-		// A template that carries this daemon (bakedDaemon) has it copied into staging in the machine: no upload.
-		const baked = this.bakedDaemon(spec) ? await runToExit(this.host, ref.id, stageBaked(BAKED_DAEMON_DIR, sha256, staging), { ms: execMs, ...(signal ? { signal } : {}), what: `staging the daemon ${ref.name} carries` }) : undefined;
-		if (baked !== undefined && !baked.ok && baked.error.code === "aborted") return baked;
-		const upload = this.host.upload?.bind(this.host);
-		const uploaded = baked?.ok && baked.value.exitCode === 0 && bakedStaged(baked.value.stdout)
-			? ok(undefined)
-			: upload
-			? await this.#call(`the daemon's upload into ${ref.name}`, (ctx) => upload(ref.id, staging, bytes, ctx), uploadMs, signal)
-			: await uploadThroughExec(this.host, ref.id, staging, bytes, uploadMs, signal);
-		if (!uploaded.ok) return this.#fail(uploaded.error.code, `the daemon's upload was refused: ${uploaded.error.message}`);
-		const install = await runToExit(this.host, ref.id, commands.install, { ms: execMs, ...(signal ? { signal } : {}), what: `the daemon's install in ${ref.name}` });
-		if (!install.ok) return install;
-		const printed = `${install.value.stdout} ${install.value.stderr}`.trim();
-		if (install.value.exitCode !== 0) return this.#fail("refused", `installing the daemon failed (exit ${install.value.exitCode}): ${printed.slice(0, 500)}`);
-		const read = /^sha256 ([0-9a-f]{64})$/m.exec(install.value.stdout)?.[1];
-		if (read !== sha256) return this.#fail("refused", `it did not match its spec: daemon: uploaded sha256 ${sha256}, the installed binary reads back ${show(read)}`);
-		// Who installed it, for the create's notes: root, or the image's user through passwordless sudo.
-		const installer = installerOf(install.value.stdout);
-		// The run's folder, after the daemon is in place (serve runs it) and before init starts: no tool program runs before
-		// it is mounted. A folder mounted for a computer create then gives up on is let go before the delete, never signalled.
-		const started = async () => {
+		// The daemon put in place: staged and installed, read back by its sha256. Who installed it, for the create's notes:
+		// root, or the image's user through passwordless sudo. An Archil folder's mount runs beside it (below).
+		const installing = (async (): Promise<Result<string | undefined>> => {
+			// A template that carries this daemon (bakedDaemon) has it copied into staging in the machine: no upload.
+			const baked = this.bakedDaemon(spec) ? await runToExit(this.host, ref.id, stageBaked(BAKED_DAEMON_DIR, sha256, staging), { ms: execMs, ...(signal ? { signal } : {}), what: `staging the daemon ${ref.name} carries` }) : undefined;
+			if (baked !== undefined && !baked.ok && baked.error.code === "aborted") return baked;
+			const upload = this.host.upload?.bind(this.host);
+			const uploaded = baked?.ok && baked.value.exitCode === 0 && bakedStaged(baked.value.stdout)
+				? ok(undefined)
+				: upload
+				? await this.#call(`the daemon's upload into ${ref.name}`, (ctx) => upload(ref.id, staging, bytes, ctx), uploadMs, signal)
+				: await uploadThroughExec(this.host, ref.id, staging, bytes, uploadMs, signal);
+			if (!uploaded.ok) return this.#fail(uploaded.error.code, `the daemon's upload was refused: ${uploaded.error.message}`);
+			const install = await runToExit(this.host, ref.id, commands.install, { ms: execMs, ...(signal ? { signal } : {}), what: `the daemon's install in ${ref.name}` });
+			if (!install.ok) return install;
+			const printed = `${install.value.stdout} ${install.value.stderr}`.trim();
+			if (install.value.exitCode !== 0) return this.#fail("refused", `installing the daemon failed (exit ${install.value.exitCode}): ${printed.slice(0, 500)}`);
+			const read = /^sha256 ([0-9a-f]{64})$/m.exec(install.value.stdout)?.[1];
+			if (read !== sha256) return this.#fail("refused", `it did not match its spec: daemon: uploaded sha256 ${sha256}, the installed binary reads back ${show(read)}`);
+			return ok(installerOf(install.value.stdout));
+		})();
+		const started = async (installer: string | undefined) => {
 			const done = await this.#start(spec, ref, commands, want, listed, signal);
 			return done.ok && installer !== undefined ? { ...done, ...ok([installer, ...done.value]) } : done;
 		};
-		if (spec.mount?.kind !== "archil" || archil === undefined) return started();
+		if (spec.mount?.kind !== "archil" || archil === undefined) {
+			const installed = await installing;
+			return installed.ok ? started(installed.value) : installed;
+		}
+		// The run's folder, beside the daemon's install and before init starts: no tool program runs before it is mounted.
+		// The mount's own steps need no daemon; the helper's that run it (the relay, serve) wait for the install, and its
+		// failure is the create's, as it was when the install came first. A folder mounted for a computer create then gives
+		// up on is let go before the delete, never signalled.
 		const root = rootOf(this.host, ref.id, ref.name);
-		const mounted = await this.#mountArchil(root, ref, { mount: spec.mount, ...archil, ...(older ? { older } : {}) }, signal);
+		const mounted = await this.#mountArchil(root, ref, { mount: spec.mount, ...archil, ...(older ? { older } : {}), installed: installing.then((installed) => (installed.ok ? ok(undefined) : installed)) }, signal);
+		const installed = await installing;
+		if (!installed.ok) {
+			// Whether the mount got as far as the folder or not: with nothing mounted, the release lets go of nothing.
+			await archilRelease({ root, client: undefined, timeoutMs: this.#timeouts.mountMs });
+			return installed;
+		}
 		if (!mounted.ok) return mounted;
 		if (this.host.facts.daemon === "pid1") {
 			// The entrypoint waits for this gate as well as the daemon: init starts once the folder is there.
@@ -1146,7 +1160,7 @@ export class HostedProvider implements ComputerProvider {
 				return gated.ok ? this.#fail("refused", `the Archil gate was not made (exit ${gated.value.exitCode}): ${gated.value.output.trim().slice(0, 300)}`) : gated;
 			}
 		}
-		const done = await started();
+		const done = await started(installed.value);
 		if (!done.ok || signal?.aborted) await archilRelease({ root, client: undefined, timeoutMs: this.#timeouts.mountMs });
 		return done;
 	}
@@ -1256,7 +1270,7 @@ export class HostedProvider implements ComputerProvider {
 	}
 
 	/** The shared Archil steps (archilMount) through root, with the takeover of this provider's lower epochs. */
-	#mountArchil(root: ArchilRoot, computer: ComputerRef, { mount, run, epoch, older }: { mount: ArchilMount; run: string; epoch: number; older?: Promise<Result<ReleasedOlder>> }, signal?: AbortSignal): Promise<Result<void>> {
+	#mountArchil(root: ArchilRoot, computer: ComputerRef, { mount, run, epoch, older, installed }: { mount: ArchilMount; run: string; epoch: number; older?: Promise<Result<ReleasedOlder>>; installed?: Promise<Result<void>> }, signal?: AbortSignal): Promise<Result<void>> {
 		// `older`: the release already started beside the create's steps, its first releaseOlder; every later one lists anew.
 		let first = older;
 		return archilMount({
@@ -1270,6 +1284,7 @@ export class HostedProvider implements ComputerProvider {
 			},
 			timeoutMs: this.#timeouts.mountMs,
 			...(this.#archilEgress ? { egress: this.#archilEgress } : {}),
+			...(installed ? { installed } : {}),
 			...(signal ? { signal } : {}),
 		});
 	}

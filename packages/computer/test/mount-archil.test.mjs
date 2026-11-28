@@ -134,6 +134,33 @@ test("archilMount with an egress gateway hands the helper's mount egress=<gatewa
 	assert.deepEqual(root.calls[2].argv, [ARCHIL_HELPER, "serve"]);
 });
 
+test("archilMount with computerd's install beside it: the mount goes on before the install ends, serve waits for it, and its failure stops serve; through an egress gateway the mount waits too", async () => {
+	let finish;
+	const installed = new Promise((resolve) => (finish = resolve));
+	const root = fakeRoot();
+	const done = archilMount({ root, mount: MOUNT, releaseOlder: released(), timeoutMs: 1000, installed });
+	await new Promise((resolve) => setTimeout(resolve, 20));
+	assert.deepEqual(root.verbs(), ["preflight", "mount"], "mounted while the install is still going; serve not yet");
+	finish(ok(undefined));
+	assert.deepEqual(await done, ok(undefined));
+	assert.deepEqual(root.verbs(), ["preflight", "mount", "serve"]);
+
+	const refused = fail("refused", "installing the daemon failed (exit 5)");
+	const failing = fakeRoot();
+	assert.deepEqual(await archilMount({ root: failing, mount: MOUNT, releaseOlder: released(), timeoutMs: 1000, installed: Promise.resolve(refused) }), refused);
+	assert.deepEqual(failing.verbs(), ["preflight", "mount"], "no serve without computerd");
+
+	let relayed;
+	const relayInstall = new Promise((resolve) => (relayed = resolve));
+	const egressRoot = fakeRoot();
+	const egressDone = archilMount({ root: egressRoot, mount: MOUNT, releaseOlder: released(), timeoutMs: 1000, egress: { gateway: "192.0.2.40", mountLane: 18100, dataLane: 42050 }, installed: relayInstall });
+	await new Promise((resolve) => setTimeout(resolve, 20));
+	assert.deepEqual(egressRoot.verbs(), ["preflight"], "the relay is computerd: no mount before it is in place");
+	relayed(ok(undefined));
+	assert.deepEqual(await egressDone, ok(undefined));
+	assert.deepEqual(egressRoot.verbs(), ["preflight", "mount", "serve"]);
+});
+
 test("archilEgressOf reads <IPv4 gateway>:<mount lane>:<data lane> as the helper does, and refuses every other shape in words", () => {
 	assert.deepEqual(archilEgressOf("192.0.2.40:18100:42050"), { gateway: "192.0.2.40", mountLane: 18100, dataLane: 42050 });
 	for (const text of ["", "192.0.2.40", "192.0.2.40:18100", "192.0.2.40:18100:18100", "192.0.2.40:8100:42050", "192.0.2.40:18100:32050", "192.0.2.40:0:42050", "192.0.2.40:65536:42050", "192.0.2.400:18100:42050", "proxy.internal:18100:42050", "192.0.2.40:18100:42050:1", "192.0.2.40:018100:42050", " 192.0.2.40:18100:42050"]) {

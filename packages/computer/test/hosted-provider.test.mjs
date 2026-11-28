@@ -1725,14 +1725,14 @@ const MOUNT = { kind: "archil", disk: "dsk-00000000000baf76", region: "aws-us-ea
 const ARCHIL_SPEC = { image: "agentrun-archil", lifetimeMs: 600_000, network: "none", labels: { "agentrun.run": "r1", "agentrun.epoch": "3" }, mount: MOUNT };
 const noToken = (value, what) => assert.ok(!JSON.stringify(value ?? null).includes(TOKEN), `${what} holds the token`);
 
-test("Archil: install, then preflight, mount with the token on stdin alone, and serve, as root, before init starts; the mount read back; list reports it", async () => {
+test("Archil: preflight and mount (the token on stdin alone) beside the install, then serve, as root, before init starts; the mount read back; list reports it", async () => {
 	const { provider, fake } = setup({}, { box: { reached: [] } });
 	const ref = made(await create(provider, ARCHIL_SPEC));
 	const m = only(fake);
 	assert.equal(m.request.egress, true, "egress: the vendor's network is root's, to reach Archil");
 	const runs = runsOf(fake, m.id);
 	const at = (what) => runs.indexOf(what);
-	assert.ok(at("run install") < at("run preflight") && at("run preflight") < at("run mount") && at("run mount") < at("run serve") && at("run serve") < at("run start"), runs.join(", "));
+	assert.ok(at("run install") < at("run serve") && at("run preflight") < at("run mount") && at("run mount") < at("run serve") && at("run serve") < at("run start"), runs.join(", "));
 	const mount = fake.rootRuns.find(({ verb }) => verb === "mount");
 	assert.equal(mount.stdin.trim(), TOKEN, "the token on stdin");
 	noToken(mount.argv, "the mount's argv");
@@ -1944,6 +1944,28 @@ test("Archil: a higher epoch fences the create: nothing mounted, init never star
 	const newest = [...fake.machines.values()].at(-1);
 	assert.equal(newest.init, undefined, "init never started");
 	assert.equal(newest.deleted, true);
+});
+
+test("Archil: the mount does not wait for the daemon's install; serve, which runs computerd, does, and an install that never ends fails the create, the folder let go, init never started", async () => {
+	const { provider, fake } = setup({}, { box: { reached: [] }, hang: "install", killHangs: true });
+	const failed = await create(provider, ARCHIL_SPEC);
+	assert.equal(failed.ok, false);
+	const verbs = fake.rootRuns.map(({ verb }) => verb);
+	assert.ok(verbs.includes("preflight") && verbs.includes("mount"), `the mount went on beside the install: ${verbs.join(", ")}`);
+	assert.ok(!verbs.includes("serve"), "serve waited for computerd, which never came");
+	assert.ok(verbs.indexOf("checkin") > verbs.indexOf("mount"), "the folder mounted for the create given up on is let go");
+	await nothingLeft(fake, "an install that never ended");
+	assert.equal([...fake.machines.values()][0].init, undefined);
+});
+
+test("Archil: through an egress gateway the mount waits for the daemon's install too, since the helper's relay is computerd", async () => {
+	const { provider, fake } = setup({ archilEgress: "192.0.2.40:18100:42050" }, { box: { reached: [] }, hang: "install", killHangs: true });
+	const failed = await create(provider, ARCHIL_SPEC);
+	assert.equal(failed.ok, false);
+	const verbs = fake.rootRuns.map(({ verb }) => verb);
+	assert.ok(verbs.includes("preflight"), `the preflight went on beside the install: ${verbs.join(", ")}`);
+	assert.ok(!verbs.includes("mount") && !verbs.includes("revoke"), `no mount before computerd is in place: ${verbs.join(", ")}`);
+	await nothingLeft(fake, "an egress mount whose install never ended");
 });
 
 test("Archil: a failed root step refuses in words that never hold the token, init never starts, and the machine is deleted", async () => {

@@ -233,12 +233,16 @@ export interface ArchilMountOptions {
 	timeoutMs: number;
 	/** The egress gateway the archil client reaches Archil through; none, and it reaches Archil as the computer's network allows. */
 	egress?: ArchilEgress;
+	/** computerd's install, when it runs beside these steps: the helper runs computerd for the relay (with `egress`) and
+	 *  for serve, so each waits for it, and its failure stops them. Unset: computerd is installed already. */
+	installed?: Promise<Result<void>>;
 	signal?: AbortSignal;
 }
 
 /**
- * The run's folder mounted at /workspace in a computer that exists and has computerd installed, before init starts: no
- * tool program runs before it. Each step runs as root through the provider's own exec, and each failure stops the next:
+ * The run's folder mounted at /workspace in a computer that exists, before init starts: no tool program runs before it.
+ * computerd is installed, or its install is `installed`, which the steps that run it wait for (the relay, serve). Each
+ * step runs as root through the provider's own exec, and each failure stops the next:
  *   1. preflight: the image is as the package's recipe makes it (root exec, the helper's sha256 and mode, archil's
  *      version, the tool user, no sudo);
  *   2. the takeover: every computer of the run with a lower epoch is released; one that could not be (or a higher epoch,
@@ -252,7 +256,9 @@ export interface ArchilMountOptions {
  * gateway, when one is given: the helper sets the relay and its redirect); the tools' network is init's own namespace,
  * loopback alone (computerd init --own-network), so there is no firewall to set here.
  */
-export async function archilMount({ root, mount, self: computer, releaseOlder, timeoutMs, egress, signal }: ArchilMountOptions): Promise<Result<void>> {
+export async function archilMount({ root, mount, self: computer, releaseOlder, timeoutMs, egress, installed, signal }: ArchilMountOptions): Promise<Result<void>> {
+	// computerd in place, for a step of the helper's that runs it: the relay, which only a mount through `egress` starts, and serve.
+	const daemon = async (): Promise<Result<void>> => (installed === undefined ? ok(undefined) : installed);
 	const step = async (argv: readonly string[], what: string, stdin?: string) => {
 		const ran = await root.run(argv, { timeoutMs, ...(stdin === undefined ? {} : { stdin }), ...(signal ? { signal } : {}) });
 		if (!ran.ok) return failAs(ran.error, `archil ${what} in the computer could not run: ${scrub(ran.error.message, mount.token)}`);
@@ -287,6 +293,10 @@ export async function archilMount({ root, mount, self: computer, releaseOlder, t
 		const checked = await beforeForce();
 		if (!checked.ok) return checked;
 	}
+	if (egress !== undefined) {
+		const relay = await daemon();
+		if (!relay.ok) return relay;
+	}
 	let verb: "mount" | "revoke" = force ? "revoke" : "mount";
 	let took = await step(helper(verb, mount, egress), verb, `${mount.token}\n`);
 	if (!took.ok) return took;
@@ -302,6 +312,8 @@ export async function archilMount({ root, mount, self: computer, releaseOlder, t
 	}
 	if (took.value.exitCode !== 0) return failed(verb, took.value);
 
+	const serving = await daemon();
+	if (!serving.ok) return serving;
 	const served = await step(helper("serve"), "serve");
 	if (!served.ok) return served;
 	if (served.value.exitCode !== 0) return failed("serve", served.value);
