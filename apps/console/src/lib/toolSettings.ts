@@ -188,10 +188,12 @@ export function issuesFor(fields: Record<string, string>, prefix: string, shown:
 
 type PinScalar = Exclude<ToolPin[string], object>;
 /** A keys pin (tool-gate.ts PinKeys): the keys an object argument may hold, any values. */
-type PinKeys = Exclude<ToolPin[string], PinScalar | unknown[]>;
-const isKeys = (value: ToolPin[string]): value is PinKeys => typeof value === "object" && value !== null && !Array.isArray(value);
+type PinKeys = Extract<Exclude<ToolPin[string], unknown[]>, { keys: unknown }>;
+type PinRelativePath = Extract<ToolPin[string], { relative_path: true }>;
+const isKeys = (value: ToolPin[string]): value is PinKeys => typeof value === "object" && value !== null && !Array.isArray(value) && "keys" in value;
+const isRelativePath = (value: ToolPin[string]): value is PinRelativePath => typeof value === "object" && value !== null && "relative_path" in value && value.relative_path === true;
 /** A one-of list in the gate's one form (tool-gate.ts canonicalChoices): each value once, null first, then by JSON text. */
-const choicesOf = (value: Exclude<ToolPin[string], PinKeys>): PinScalar[] => {
+const choicesOf = (value: Exclude<ToolPin[string], PinKeys | PinRelativePath>): PinScalar[] => {
   if (!Array.isArray(value)) return [value as PinScalar];
   const texts = [...new Set(value.filter((one) => one !== null).map((one) => JSON.stringify(one)))].sort();
   return [...(value.includes(null) ? [null] : []), ...texts.map((text) => JSON.parse(text) as PinScalar)];
@@ -205,6 +207,7 @@ const valueWords = (one: PinScalar): string => (typeof one === "string" ? one : 
 export function pinLine(pin: ToolPin): string {
   return Object.keys(pin).sort().map((arg) => {
     const value = pin[arg]!;
+    if (isRelativePath(value)) return `${arg} must be a safe relative path (empty for root)`;
     if (isKeys(value)) {
       const keys = [...new Set(value.keys)].sort();
       return keys.length === 1 ? `${arg} may hold only the key ${keys[0]} (any value)` : `${arg} may hold only the keys ${keys.join(", ")} (any values)`;

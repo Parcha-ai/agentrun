@@ -25,10 +25,15 @@ describe("editBody", () => {
   });
 
   it("is the current definition with the edited fields, as the next revision, keeping every field the form does not show", () => {
-    const body = editBody(a, { instructions: "Check it twice.", harness: "codex" }, "Twice");
-    expect(body.definition).toEqual({ ...agent.body.definition, instructions: "Check it twice.", harness: "codex", version: agent.body.revisions + 1 });
-    expect(body.note).toBe("Twice");
-    expect(body).not.toHaveProperty("skills");
+    const repository = { "mcp:github/GITHUB_GET_REPOSITORY_CONTENT": { permission: "ask", pin: { owner: "acme", repo: "widgets", ref: "a".repeat(40), path: { relative_path: true } } } };
+    for (const definition of [agent.body.definition, { ...agent.body.definition, tool_settings: repository }]) {
+      const saved = { ...agent.body, definition } as never;
+      const body = editBody(saved, { instructions: "Check it twice.", harness: "codex" }, "Twice");
+      expect(body.definition).toEqual({ ...definition, instructions: "Check it twice.", harness: "codex", version: agent.body.revisions + 1 });
+      expect(body.note).toBe("Twice");
+      expect(body).not.toHaveProperty("skills");
+      expect(editBody({ ...agent.body, definition: body.definition } as never, {}, "").definition).toEqual(body.definition);
+    }
   });
 
   it("never changes the name, which the agent store keeps from the agent's creation; a changed description is sent as the next revision", () => {
