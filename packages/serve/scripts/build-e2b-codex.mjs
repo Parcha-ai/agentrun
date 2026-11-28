@@ -4,7 +4,9 @@
 //
 //   E2B_API_KEY=... node packages/serve/scripts/build-e2b-codex.mjs      # after npm run build
 //
-// It is the box template (the computer package's boxE2bTemplate: Archil's client, the desktop) with two additions:
+// It is the box template (the computer package's boxE2bTemplate: Archil's client, the desktop) with three additions:
+// - This build's computerd as BAKED_DAEMON_DIR/computerd-<sha256>, root's, which create stages in place of uploading it
+//   (the hosted provider's bakedDaemon). Install holds it to the same sha256 as an upload; another build uploads its own.
 // - The pinned Codex (ATTACH_CODEX_VERSION, its linux-x64 package held to ATTACH_CODEX_INTEGRITY) unpacked under
 //   BAKED_CODEX/<version>/package, which a session's box script runs in place of fetching it (boxCodexScript).
 // - A service that reads that binary once in each box resumed from the template. E2B resumes a box from the template's
@@ -12,9 +14,15 @@
 //   binary would page it in during the session's first request (seconds). The service waits until envd writes a new
 //   sandbox id (a resumed box, never the build itself), then reads the binary at idle I/O priority while the server sets
 //   the box up.
-// The name is agentrun-codex-<version>-<the box recipe's hash>: a new Codex pin or box recipe is a new template.
+// The name is agentrun-codex-<version>-<the box recipe's hash>-<the daemon's sha256, 12 hex>: a new Codex pin, box
+// recipe or daemon is a new template.
 // A repository script: both packages built (npm run build), each read from its own dist.
+import { createHash } from "node:crypto";
+import { readFileSync } from "node:fs";
+import { basename, dirname } from "node:path";
 import { boxE2bTemplate, boxRecipeHash } from "../../computer/dist/box-image.js";
+import { hostedDaemonPath } from "../../computer/dist/hosted/provider.js";
+import { BAKED_DAEMON_DIR } from "../../computer/dist/hosted/scripts.js";
 import { ATTACH_CODEX_INTEGRITY, ATTACH_CODEX_VERSION, BAKED_CODEX } from "../dist/runner/codex-attach.js";
 
 if (!process.env.E2B_API_KEY) {
@@ -32,7 +40,10 @@ const version = ATTACH_CODEX_VERSION;
 const pin = ATTACH_CODEX_INTEGRITY["@openai/codex-linux-x64"];
 const folder = `${BAKED_CODEX}/${version}`;
 const binary = `${folder}/package/vendor/x86_64-unknown-linux-musl/bin/codex`;
-const name = `agentrun-codex-${version.replace(/\./g, "-")}-${boxRecipeHash()}`;
+const daemonPath = hostedDaemonPath("amd64");
+const daemonSha = createHash("sha256").update(readFileSync(daemonPath)).digest("hex");
+const baked = `${BAKED_DAEMON_DIR}/computerd-${daemonSha}`;
+const name = `agentrun-codex-${version.replace(/\./g, "-")}-${boxRecipeHash()}-${daemonSha.slice(0, 12)}`;
 
 // The package by its pinned integrity, or no template: npm pack's own record of what it fetched is checked first.
 const unpack = [
@@ -71,6 +82,14 @@ const service = [
 
 const base = boxE2bTemplate();
 console.error(`build-e2b-codex: template ${name} from ${base}`);
-const template = Template().fromTemplate(base).setUser("root").runCmd(`bash -c '${unpack.replace(/'/g, `'\\''`)}'`).runCmd(service);
+// The daemon root's alone, its folder too, and read back as the sha256 it was named by.
+const daemon = `chown -R 0:0 ${BAKED_DAEMON_DIR} && chmod 0755 ${BAKED_DAEMON_DIR} ${baked} && [ "$(sha256sum ${baked} | cut -c1-64)" = ${daemonSha} ]`;
+const template = Template({ fileContextPath: dirname(daemonPath) })
+	.fromTemplate(base)
+	.setUser("root")
+	.copy(basename(daemonPath), baked, { mode: 0o755 })
+	.runCmd(daemon)
+	.runCmd(`bash -c '${unpack.replace(/'/g, `'\\''`)}'`)
+	.runCmd(service);
 await Template.build(template, name, { cpuCount: 2, memoryMB: 4096, onBuildLogs: (entry) => console.error(String(entry?.message ?? entry)) });
 console.log(`template=${name}`);

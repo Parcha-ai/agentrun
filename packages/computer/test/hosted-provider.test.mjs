@@ -17,7 +17,7 @@ import { MAX_READ_BYTES } from "../dist/surface/index.js";
 import { DAEMON, DESKTOP_GROUPS, deferred, FAKE_DESCRIPTOR, fakeHost, gpuDescriptor, LINUX_GROUPS, NETWORK_DESCRIPTOR, NotFound, VERSION } from "./fake-host.mjs";
 
 const { HostedProvider } = await import("../dist/hosted/provider.js");
-const { AGENTRUN_DIAL, dialLaunch, hostedCommands, initFlags, quote } = await import("../dist/hosted/scripts.js");
+const { AGENTRUN_DIAL, BAKED_DAEMON_DIR, dialLaunch, hostedCommands, initFlags, quote } = await import("../dist/hosted/scripts.js");
 const VALUES = await import("../dist/hosted/values.js");
 
 const COMPUTER = "agentrun.computer";
@@ -189,6 +189,33 @@ test("create names the computer from its request id, makes the machine with the 
 	assert.ok(runs.includes("daemon process.start"), "the X server started through the daemon");
 	assert.ok(runs.includes("daemon exec.run"), "the probe ran");
 	assert.deepEqual(fake.uploads.map(({ through }) => through), ["upload"], "the daemon went in through the host's file API");
+});
+
+test("a computer whose image carries this daemon (bakedDaemon) has that copy staged and installed, with no upload; a copy that is not this daemon's, or none, is uploaded as ever", async () => {
+	class Baking extends HostedProvider {
+		bakedDaemon() {
+			return true;
+		}
+	}
+	const sha = createHash("sha256").update(DAEMON_BYTES).digest("hex");
+	const at = `${BAKED_DAEMON_DIR}/computerd-${sha}`;
+	for (const [what, baked, through] of [
+		["this daemon", { [at]: DAEMON_BYTES }, []],
+		["another's bytes under its name", { [at]: Buffer.from("not the daemon") }, ["upload"]],
+		["none", {}, ["upload"]],
+	]) {
+		const fake = fakeHost({ baked });
+		const provider = new Baking(fake.host, { daemonPath: DAEMON_PATH, timeouts: TIMEOUTS });
+		made(await create(provider));
+		const m = only(fake);
+		assert.deepEqual(m.daemon.bytes, DAEMON_BYTES, `${what}: the daemon installed is this one`);
+		assert.deepEqual(fake.uploads.map((one) => one.through), through, `${what}: uploads`);
+		const runs = runsOf(fake, m.id);
+		assert.ok(runs.indexOf("run stage-baked") < runs.indexOf("run install"), `${what}: staged before the install`);
+	}
+	const plain = setup();
+	made(await create(plain.provider));
+	assert.ok(!runsOf(plain.fake, only(plain.fake).id).includes("run stage-baked"), "a provider that bakes nothing never looks");
 });
 
 test("every child host's session buses in /tmp (D-Bus, /tmp/dbus-*) are closed to the computer's user before init starts, with no fact naming them, and said in the notes; one that will not close refuses the computer", async () => {

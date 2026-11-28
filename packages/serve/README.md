@@ -1390,9 +1390,10 @@ an upgrade that changes `box/`. A Daytona [box](#sandbox) never reads it.
 publishes (`agentrun-oss/agentrun-archil-<recipe hash>`). `AGENTRUN_E2B_TEMPLATE` names another template in its place,
 by the name or id E2B gives it. Build it from the box template, so it keeps Archil's client and the desktop. A blank value
 is unset. The one `agentrun codex` sessions want is built by the script below. It adds the pinned Codex under
-`/opt/agentrun-codex`, which a session's box then runs instead of fetching, and a service that reads that binary once in
-each new box while the server sets it up. Build it again after an upgrade that changes the Codex pin or `box/`: either
-change is a new name.
+`/opt/agentrun-codex`, which a session's box then runs instead of fetching, a service that reads that binary once in
+each new box while the server sets it up, and this build's computerd, which create copies into place instead of uploading
+it (about a second). Build it again after an upgrade that changes the Codex pin, `box/` or computerd: each is a new name.
+A template whose computerd is not the server's still works: create checks the copy's sha256 and uploads its own.
 
 ```sh
 E2B_API_KEY=... node packages/serve/scripts/build-e2b-codex.mjs   # prints template=agentrun-codex-<version>-<12 hex>

@@ -137,6 +137,27 @@ export const readStage = (uid: string, gid: string, path: string, copy: string):
 /** The read-unstage argv: copy removed. */
 export const readUnstage = (copy: string): string[] => argvOf(READ_UNSTAGE_SCRIPT, [copy]);
 
+/** Where a template made for AgentRun carries computerd, as computerd-<sha256> (serve/scripts/build-e2b-codex.mjs bakes it):
+ *  apart from the folder install puts the daemon in (drift.ts DAEMON_IN_COMPUTER), which install makes root's alone. */
+export const BAKED_DAEMON_DIR = "/opt/agentrun-baked";
+
+/** The daemon a template carries, copied to the upload's staging path when its bytes read back as the sha256 this create
+ *  installs; prints `staged` then. Otherwise it changes nothing and exits 0, and the daemon is uploaded as ever. Install
+ *  holds the copy to the same sha256 as an upload, so a stale or changed file is never run. */
+const STAGE_BAKED_SCRIPT = [
+	"# agentrun-computer: stage-baked",
+	'f="$1/computerd-$2"',
+	'[ -f "$f" ] && [ ! -L "$f" ] || exit 0',
+	'[ "$(sha256sum "$f" | cut -c1-64)" = "$2" ] || exit 0',
+	'cp "$f" "$3" && echo staged',
+].join("\n");
+
+/** The command that stages the daemon `dir` carries as computerd-`sha256` at `staging` (STAGE_BAKED_SCRIPT). */
+export const stageBaked = (dir: string, sha256: string, staging: string): string[] => argvOf(STAGE_BAKED_SCRIPT, [dir, sha256, staging]);
+
+/** Whether stageBaked's output says it staged the daemon. */
+export const bakedStaged = (stdout: string): boolean => /^staged$/m.test(stdout);
+
 /**
  * The session buses a vendor's own processes leave in /tmp (Daytona's D-Bus, /tmp/dbus-Y8OW6E3FDx), which no network
  * namespace cuts: every child host's create closes them to the computer's user before init starts. The window

@@ -75,7 +75,7 @@ import { bounded, CALL_SLACK_MS, hostCall, type Opened, openBridge, pause, rootO
 import { downloadingConnection } from "./download.js";
 import { isPackedKey, isWhole, PACKED_NAME, packLabels, unpackLabels } from "./values.js";
 import { EGRESS_POLICY, EGRESS_PROXY_USER, EGRESS_RELAY, HOSTED_ALLOW, NETWORK_LABEL, networkFormOf, networkOfForm, networkRefusal, throughProxy } from "./network.js";
-import { ARCHIL_GATE, closedSocketsOf, type DaemonExpected, daemonDrift, type HostedCommands, hostedCommands, initFlags, installerOf } from "./scripts.js";
+import { ARCHIL_GATE, BAKED_DAEMON_DIR, bakedStaged, closedSocketsOf, type DaemonExpected, daemonDrift, type HostedCommands, hostedCommands, initFlags, installerOf, stageBaked } from "./scripts.js";
 
 /** The longest each kind of call may take, and the pauses between polls. */
 export interface HostedTimeouts {
@@ -433,6 +433,12 @@ export class HostedProvider implements ComputerProvider {
 	}
 
 	/** The computer's facts, from the descriptor, the host's facts and the adapter's options alone. */
+	/** Whether a computer of `spec` may carry the daemon in its image (BAKED_DAEMON_DIR): then create stages that copy, held
+	 *  to the daemon's sha256, before it uploads one. None by default, so no vendor pays the look. */
+	protected bakedDaemon(_spec: ComputerSpec): boolean {
+		return false;
+	}
+
 	capabilities(): ComputerCapabilities {
 		const { facts, descriptor } = this.host;
 		const { gpu } = this.#configuration;
@@ -1104,8 +1110,13 @@ export class HostedProvider implements ComputerProvider {
 		}
 		const staging = commands.install[4] as string;
 		const bytes = new Uint8Array(daemon.buffer, daemon.byteOffset, daemon.byteLength);
+		// A template that carries this daemon (bakedDaemon) has it copied into staging in the machine: no upload.
+		const baked = this.bakedDaemon(spec) ? await runToExit(this.host, ref.id, stageBaked(BAKED_DAEMON_DIR, sha256, staging), { ms: execMs, ...(signal ? { signal } : {}), what: `staging the daemon ${ref.name} carries` }) : undefined;
+		if (baked !== undefined && !baked.ok && baked.error.code === "aborted") return baked;
 		const upload = this.host.upload?.bind(this.host);
-		const uploaded = upload
+		const uploaded = baked?.ok && baked.value.exitCode === 0 && bakedStaged(baked.value.stdout)
+			? ok(undefined)
+			: upload
 			? await this.#call(`the daemon's upload into ${ref.name}`, (ctx) => upload(ref.id, staging, bytes, ctx), uploadMs, signal)
 			: await uploadThroughExec(this.host, ref.id, staging, bytes, uploadMs, signal);
 		if (!uploaded.ok) return this.#fail(uploaded.error.code, `the daemon's upload was refused: ${uploaded.error.message}`);
