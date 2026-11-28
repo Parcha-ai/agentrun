@@ -456,12 +456,14 @@ test("missing connections keep the upload and give onboarding a workspace-bound 
     return new Response(JSON.stringify({ ...state, state: ready ? state.moved ? 'moved' : 'ready' : 'needs_attention',
       blockers: ready ? [] : [{ code: 'workspace_tool_connection', message: 'Connect the required tool.' }],
       setup_url: 'https://console.example/agents/cloud-id/setup',
+      repository: { provider: 'github', access: 'read', state: ready ? 'ready' : 'pending' },
       tool_connections: [{ name: 'docs', ready, reason: ready ? undefined : 'needs_connection', candidates: [] }] }));
   };
   const source = captured(); source.snapshot.exclusions = [{ kind: 'tool', name: 'local-server' }, excludedSkill];
   assert.equal(await deployCapturedSetup(local.ctx, source, { ...target, workspace }, { fetch }), 3);
   const pending = JSON.parse(local.output().out);
   assert.equal(pending.setup_url, 'https://console.example/agents/cloud-id/setup');
+  assert.equal(pending.repository.state, 'pending');
   assert.deepEqual(pending.exclusions, source.snapshot.exclusions);
   assert.deepEqual(pending.resume, { command: 'deploy', args: ['--connected', 'remote-existing', '--to', BASE, '--workspace', workspace], exclusions: source.snapshot.exclusions });
   assert.deepEqual(pending.source_resume, { command: 'deploy', args: ['/projects/example', '--from', 'codex', '--to', BASE, '--workspace', workspace,
@@ -471,6 +473,7 @@ test("missing connections keep the upload and give onboarding a workspace-bound 
   ready = true; local.clear();
   assert.equal(await deployConnected(local.ctx, pending.agent_id, { ...target, workspace }, { fetch }), 0);
   assert.equal(JSON.parse(local.output().out).agent_id, pending.agent_id);
+  assert.equal(JSON.parse(local.output().out).repository.state, 'ready');
   assert.deepEqual(JSON.parse(local.output().out).exclusions, source.snapshot.exclusions);
   assert.equal(peer.seen.filter(request => request.path.endsWith('/import')).length, 1);
   assert.equal(peer.seen.filter(request => request.path.endsWith('/sync')).length, 1);

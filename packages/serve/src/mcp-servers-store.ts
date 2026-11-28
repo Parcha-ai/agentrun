@@ -1006,6 +1006,7 @@ export class McpServersOverStore {
       secret: secretOf(row, keyEnv),
       // A Composio server's account as its last refresh read it: connected or not, and each connected one's label.
       ...(account ? { composio_account: account } : {}),
+      ...(made?.per_run && row.auth === "headers" ? { composio_per_run: true as const } : {}),
     };
   }
 

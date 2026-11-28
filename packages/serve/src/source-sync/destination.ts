@@ -16,6 +16,7 @@ import { isHostTool } from "../tool-list.js";
 import { wireOf } from "../wires.js";
 import { canonical, isObject } from "../store/agent-body.js";
 import type { McpServerRow, Store } from "../store/store.js";
+import { repositoryAddition } from "./repository.js";
 import type { SourcePreparationDeps } from "./prepare.js";
 
 const digest = (value: unknown): string => createHash("sha256").update(canonical(value)).digest("hex");
@@ -220,6 +221,7 @@ export function destinationPreparation(store: Store, agentId: string, options: {
       source.credentials.forEach(name => authenticated.add(name));
       return { source, tools: names, mcpGuards: [{ name: row.name, url: row.url, auth: row.auth, credentialChangedAt: row.credentialChangedAt, tools: row.tools, sealed: row.sealed }], guards: [{ key, fields: { requirement: binding.requirement, server: binding.server, stamp: binding.stamp, ...(binding.pending ? { pending: binding.pending } : {}) } }, ...(binding.owner ? [binding.owner] : [])] };
     },
+    additions: () => repositoryAddition(store, agentId),
     policy: async (snapshot, external) => {
       let execution: Awaited<ReturnType<typeof options.projectExecution>>;
       try { execution = await options.projectExecution(); }

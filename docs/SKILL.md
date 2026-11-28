@@ -334,9 +334,11 @@ explain the prerequisite and install it only within the person's setup authoriza
    This connects, uploads and moves the same agent into managed execution. A separate connect without `--dry-run`
    stops after upload; use it only when they requested connection first. If they already selected a connected console agent,
    use `~/.agentrun/bin/agentrun deploy --connected <agent-id> --to <destination> --yes` to preserve its identity.
-3. **Connect the application repository and tools during onboarding.** If the agent works on an application, select
-   its Git-provider tools with access to the intended repository. Review that access and identify the repository
-   and branch or ref for the task; application checkout is not automatic. Keep this repository
+3. **Connect required tools, and GitHub only when the task needs it.** Ask with the question tool about repository access only when the
+   intended task needs application code or the person requests GitHub. Otherwise leave it unselected. In the agent's
+   setup page choose their existing GitHub connection, repository and ref; review the immutable commit the destination
+   resolves. This grants only read access to contents and directory listings in that repository at that commit.
+   Writes, another repository and automatic checkout are not included. Keep this repository
    connection separate from the uploaded agent settings and skills. Review the returned `tool_connections` with the person: Ready, Needs sign-in,
    Choose an account or Needs setup. Open the returned `setup_url` for this agent. That page keeps their imported
    setup selected while they connect required accounts; do not send them to a generic integration catalog.

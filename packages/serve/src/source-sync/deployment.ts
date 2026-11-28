@@ -5,7 +5,7 @@ import type { SourceTarget } from "../native/source-snapshot-types.js";
 import { isSourceRuntime, SOURCE_RUNTIME_FACTS, SOURCE_RUNTIMES } from "../native/runtimes.js";
 import { sourceDeploymentOf } from "./types.js";
 
-export const SOURCE_DEPLOYMENT_CAPABILITY = { version: 1, runtimes: SOURCE_RUNTIMES, scopes: ["setup"] } as const;
+export const SOURCE_DEPLOYMENT_CAPABILITY = { version: 1, runtimes: SOURCE_RUNTIMES, scopes: ["setup"], repository: { version: 1, provider: "github", access: "read" } } as const;
 
 export function assertSourceDeployed(body: unknown): void {
   if (sourceDeploymentOf(body)) throw new ApiError("agent_not_runnable", "Complete this agent's upload and deploy it before starting runs or editing its setup.");
