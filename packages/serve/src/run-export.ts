@@ -218,8 +218,8 @@ export async function exportBundle(input: ExportInput): Promise<{ body: string; 
   // (the answer that quotes them, the message that wrote them, a file) are cut only by holding them, so a pass that cut a
   // dump is run again holding them too, from the start: what comes before the dump in the body is cut as what comes after
   // it. A run with no dump is cut once. A string the first pass cut a dump in holds, the second time, only those of them it
-  // says outside its dumps (`outside`, by pointer): a held value inside a dump would name the dump's cut held (ruling C),
-  // and the dump is still cut whole by its command.
+  // says outside its dumps (`outside`, by pointer, found as the read-back finds them: saidOutside): a held value inside a
+  // dump would name the dump's cut held (ruling C), and the dump is still cut whole by its command.
   // A call's command read once (commandFacts) for every string of its output: each row's or effect's context is one
   // object for all of its strings, and this export's alone, so its facts go when the export does (both passes share it).
   const facts = new WeakMap<CutContext, CommandFacts>();
@@ -228,10 +228,10 @@ export async function exportBundle(input: ExportInput): Promise<{ body: string; 
     if (made === undefined) facts.set(context, (made = commandFacts(command)));
     return made;
   };
-  const cutWith = async (more: readonly string[], outside?: ReadonlyMap<string, string>) => {
+  const cutWith = async (more: readonly string[], outside?: ReadonlyMap<string, readonly string[]>) => {
     const held = [...input.held, ...more];
     const dumped: string[] = [];
-    const outsides = new Map<string, string>();
+    const outsides = new Map<string, string[]>();
     // `source` is the path as the run wrote it, never written into the bundle: the scrubber reads a file's content knowing
     // it (a `.env.<held value>` file is still an env file, cut whole), and the bundle carries the cut path alone.
     const carried = listed.carried.map((file) => ({ path: cutFileText(file.path, held), source: file.path, content: cutFileText(file.content, held) }));
@@ -263,7 +263,7 @@ export async function exportBundle(input: ExportInput): Promise<{ body: string; 
       let result: ScrubResult;
       try {
         const said = outside?.get(at);
-        const heldHere = said === undefined ? held : [...input.held, ...more.filter((value) => said.includes(value))];
+        const heldHere = said === undefined ? held : [...input.held, ...(await saidOutside(said, more))];
         result = await cutPass(text, { mode: "cut", held: heldHere, keep, ...(context?.path !== undefined ? { path: context.path } : {}), ...(context?.command !== undefined ? { command: context.command, commandFacts: factsOf(context, context.command) } : {}), ...(context?.flattened ? { flattened: true } : {}) });
       } catch {
         throw new ExportFailed("a scrub threw");
@@ -279,7 +279,7 @@ export async function exportBundle(input: ExportInput): Promise<{ body: string; 
           pieces.push(text.slice(from, cut.start));
           from = cut.end;
         }
-        outsides.set(at, [...pieces, text.slice(from)].join("\u0000"));
+        outsides.set(at, [...pieces, text.slice(from)]);
       }
       const ordinals = new Map<string, number>();
       for (const cut of result.cuts) {
@@ -441,6 +441,19 @@ function maskedOf(doc: Record<string, unknown>, restored: readonly RestoredRecor
     parent[last] = masked;
   }
   return copy;
+}
+
+/** Which of `values` a string says in `pieces` (its text between its dumps, each read on its own), found as the
+ *  read-back finds a value: the scrubber's count holding it, so a value said split by a blank, or written in an escape,
+ *  is said. A piece that holds none of them is read once. */
+async function saidOutside(pieces: readonly string[], values: readonly string[]): Promise<string[]> {
+  const heldIn = async (text: string, held: readonly string[]) => (await scrub(text, { mode: "count", held })).cuts.some((cut) => cut.kind === "held");
+  const said = new Set<string>();
+  for (const piece of pieces) {
+    if (!(await heldIn(piece, values))) continue;
+    for (const value of values) if (!said.has(value) && (await heldIn(piece, [value]))) said.add(value);
+  }
+  return values.filter((value) => said.has(value));
 }
 
 /** The bundle read back as a host reads it: the scrubber's count over its whole text, each restored value masked again

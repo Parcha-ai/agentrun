@@ -576,16 +576,21 @@ test("a dumped value with spaces whose name is no key's is not cut where it stan
 });
 
 // A dumped value said again beside its dump, split by a space: the string holds it where the read-back would find it,
-// so the second pass cuts it and the export reads back clean.
-test("a dumped key's value repeated in two pieces after a later prompt in the dump's own string is cut, and the export succeeds", async () => {
+// so the second pass cuts it and the export reads back clean, as it does a repeat written whole. Holding it there names
+// the listing's cut held (a held value outranks a dump), so neither shows.
+test("a dumped key's value repeated in two pieces after a later prompt in the dump's own string is cut as a whole repeat is, and the export succeeds", async () => {
   const token = `tokv${hex("echo-token", 20)}`;
   const [head, rest] = [token.slice(0, 12), token.slice(12)];
-  const said = `Here is what I ran:\n$ env\nHOME=/root\nAPP_TOKEN=${token}\n$ echo again\n${head} ${rest}`;
-  const message = { id: "said", timestamp: AT, created_at: AT, kind: "message", summary: said, text: said, tool_name: null, tool_use_id: null, tool_status: null, tool_input_preview: null, tool_result_preview: null };
-  const { doc, body } = await exported(readsOf({ rows: [message] }));
-  assert.deepEqual(cutsAt(doc, "/rows/0/text").map((cut) => cut.kind), ["dump", "held"], JSON.stringify(doc.cuts));
-  assert.ok(!body.includes(head) && !body.includes(rest), "a piece of the token is carried");
-  assert.match(valueAt(doc, "/rows/0/text"), /\$ echo again\n\[redacted:held-value\]$/);
+  const textOf = async (repeat) => {
+    const said = `Here is what I ran:\n$ env\nHOME=/root\nAPP_TOKEN=${token}\n$ echo again\n${repeat}`;
+    const message = { id: "said", timestamp: AT, created_at: AT, kind: "message", summary: said, text: said, tool_name: null, tool_use_id: null, tool_status: null, tool_input_preview: null, tool_result_preview: null };
+    const { doc, body } = await exported(readsOf({ rows: [message] }));
+    assert.ok(!body.includes(head) && !body.includes(rest), `${repeat}: a piece of the token is carried`);
+    return valueAt(doc, "/rows/0/text");
+  };
+  const split = await textOf(`${head} ${rest}`);
+  assert.equal(split, "Here is what I ran:\n$ env\n[redacted:held-value]\n$ echo again\n[redacted:held-value]");
+  assert.equal(split, await textOf(token), "the split repeat is cut as the whole one is");
 });
 
 test("LVI (11-26): a title made of a transcript is cut as one: its env command's output is an env-dump cut at /run/title", async () => {
