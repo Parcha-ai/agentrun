@@ -338,13 +338,16 @@ export async function openBridge(
 			// Its words are what came before.
 		}
 	})();
+	// One write at a time, in order; the requests made while one is on its way go together in the next (writev): a write
+	// can be a vendor round trip (E2B's sendStdin is an HTTP request to envd), so calls made at once never wait one each.
+	const send = (bytes: Uint8Array, done: (error?: Error | null) => void) =>
+		proc.write(bytes).then(
+			() => done(),
+			(error: unknown) => done(error instanceof Error ? error : new Error(String(error))),
+		);
 	const writable = new Writable({
-		write(chunk: Buffer, _encoding, done) {
-			proc.write(new Uint8Array(chunk)).then(
-				() => done(),
-				(error: unknown) => done(error instanceof Error ? error : new Error(String(error))),
-			);
-		},
+		write: (chunk: Buffer, _encoding, done) => void send(new Uint8Array(chunk), done),
+		writev: (chunks, done) => void send(new Uint8Array(Buffer.concat(chunks.map(({ chunk }) => chunk as Buffer))), done),
 	});
 	const client = new DaemonClient({ readable, writable });
 	let closed: Promise<void> | undefined;

@@ -12,6 +12,7 @@ import { join } from "node:path";
 import test from "node:test";
 import { checkLifetime, computerNameFor as nameOf, readFile } from "../dist/index.js";
 import { HostError } from "../dist/host.js";
+import { openBridge } from "../dist/hosted/process.js";
 import { MAX_READ_BYTES } from "../dist/surface/index.js";
 import { DAEMON, DESKTOP_GROUPS, deferred, FAKE_DESCRIPTOR, fakeHost, gpuDescriptor, LINUX_GROUPS, NETWORK_DESCRIPTOR, NotFound, VERSION } from "./fake-host.mjs";
 
@@ -468,6 +469,22 @@ test("create's listing wait backs off from 150 ms to the host's pollMs: a vendor
 	assert.ok(lists <= 14,`the wait backed off to pollMs (${lists} listings in ${waited / 1000} s)`);
 });
 
+test("create's listing wait runs beside its steps inside the machine: a listing that shows the machine at once adds no stability window after them, only a listing that still shows it", async () => {
+	const fake = fakeHost();
+	// The daemon's install takes 1.5 s, as an upload, an Archil mount and the checks inside a real machine do.
+	const exec = fake.host.exec.bind(fake.host);
+	let slow = true;
+	const host = { ...fake.host, exec: async (...args) => { if (slow) { slow = false; await new Promise((done) => setTimeout(done, 1_500)); } return exec(...args); } };
+	let lists = 0;
+	const listed = { ...host, list: async (labels, ctx) => (++lists, fake.host.list(labels, ctx)) };
+	const provider = new HostedProvider(listed, { daemonPath: DAEMON_PATH, timeouts: { ...TIMEOUTS, pollMs: 200, listedMs: 15_000, listedStableMs: 1_000 } });
+	const began = Date.now();
+	made(await create(provider));
+	const took = Date.now() - began;
+	assert.ok(took < 2_200, `create took ${took} ms: the 1 s window passed during the 1.5 s inside the machine, not after it`);
+	assert.ok(lists >= 4, `the listing was polled during the steps and once after them (${lists})`);
+});
+
 // A vendor's listing may trail its create past listedMs: Daytona's GET /sandbox is eventually consistent (an index the
 // API never writes itself), and on a hosted deployment it left new sandboxes unlisted for 15 s, each started,
 // dialed and checked from inside, and each deleted for it ("the computer was not listed within 15 s of its creation").
@@ -521,8 +538,9 @@ test("a retry whose read of the computer create kept unlisted fails answers that
 test("a computer the listing never shows within listedMs, which a read by its id finds not running, fails create as a timeout naming the labels, the machine, the polls and the wait, and is deleted", async () => {
 	const fake = fakeHost();
 	let lists = 0;
-	// The name's listing and the convergence read come first; from the wait's own polls on, the vendor reads it stopped.
-	const host = { ...fake.host, list: async () => (++lists, []), get: async (id, ctx) => { const got = await fake.host.get(id, ctx); return lists > 2 && got ? { ...got, state: "stopped" } : got; } };
+	// Once its daemon has answered create's checks from inside (the steps done), the vendor reads it stopped.
+	const checked = (id) => fake.events.some((event) => event.machine === id && event.what.startsWith("daemon "));
+	const host = { ...fake.host, list: async () => (++lists, []), get: async (id, ctx) => { const got = await fake.host.get(id, ctx); return checked(id) && got ? { ...got, state: "stopped" } : got; } };
 	const provider = new HostedProvider(host, { daemonPath: DAEMON_PATH, timeouts: { ...TIMEOUTS, listedMs: 200 } });
 	const failed = await create(provider);
 	assert.equal(failed.ok, false);
@@ -2471,4 +2489,71 @@ test("facts.labels.packed.unpacked: a listing by name asked both ways keeps to o
 	assert.ok(took < ms + 150, `the listing took ${took} ms, past its bound of ${ms}`);
 	assert.equal(host.budgets[0], ms);
 	assert.ok(host.budgets[1] <= ms * 0.25 + 20, `the second ask was given ${host.budgets[1]} ms, more than what the first left of ${ms}`);
+});
+
+test("the stdio bridge sends the daemon the requests that came while a write was on its way in one write, in their order", async () => {
+  // A write is a vendor round trip (E2B: an HTTP request to envd per sendStdin): requests made at once must not wait out
+  // one each. A stand-in process that answers each JSON-RPC request and takes 100 ms per write.
+  const { PassThrough } = await import("node:stream");
+  const stdout = new PassThrough();
+  const writes = [];
+  const proc = {
+    stdout,
+    stderr: new PassThrough(),
+    async write(bytes) {
+      const text = Buffer.from(bytes).toString("utf8");
+      writes.push(text);
+      await new Promise((resolve) => setTimeout(resolve, 100));
+      for (const line of text.split("\n").filter(Boolean)) {
+        const { id, method } = JSON.parse(line);
+        if (id !== undefined) stdout.write(`${JSON.stringify({ jsonrpc: "2.0", id, result: method === "hello" ? { daemon: "computerd", version: "0" } : { method } })}\n`);
+      }
+    },
+    end: async () => {},
+    wait: () => new Promise(() => {}),
+    kill: async () => void stdout.end(),
+  };
+  const host = { descriptor: { id: "fake", label: "Fake" }, errorCode: () => "vendor", exec: async () => proc };
+  const opened = await openBridge(host, "m1", { argv: ["computerd", "stdio"], name: "m1", version: "0", requestMs: 5_000, helloMs: 5_000 });
+  assert.ok(opened.ok, JSON.stringify(opened.error));
+  const before = writes.length;
+  const answers = await Promise.all(["one", "two", "three", "four"].map((method) => opened.value.client.call(method, {})));
+  assert.deepEqual(answers.map((a) => a.ok && a.value.method), ["one", "two", "three", "four"]);
+  const sent = writes.slice(before);
+  assert.deepEqual(sent.join("").split("\n").filter(Boolean).map((line) => JSON.parse(line).method), ["one", "two", "three", "four"], "each request once, in order");
+  assert.ok(sent.length <= 2, `${sent.length} writes for 4 requests made at once`);
+  await opened.value.close();
+});
+
+test("Archil: create's release of the run's lower epochs, a vendor listing, runs beside its steps inside the machine, and the mount still waits for it", async () => {
+	// The listing by the run takes 1 s (a vendor's API, as E2B's) and the first step inside the machine 1 s: one after
+	// the other they take 2 s, side by side 1 s.
+	const fake = fakeHost({ box: { reached: [] } });
+	const exec = fake.host.exec.bind(fake.host);
+	let slow = true;
+	const order = [];
+	const host = {
+		...fake.host,
+		exec: async (...args) => {
+			if (slow) {
+				slow = false;
+				await new Promise((done) => setTimeout(done, 1_000));
+			}
+			return exec(...args);
+		},
+		list: async (labels, ctx) => {
+			if (!("agentrun.run" in labels)) return fake.host.list(labels, ctx);
+			await new Promise((done) => setTimeout(done, 1_000));
+			order.push("released older");
+			return fake.host.list(labels, ctx);
+		},
+	};
+	const provider = new HostedProvider(host, { daemonPath: DAEMON_PATH, timeouts: TIMEOUTS });
+	const began = Date.now();
+	const ref = made(await create(provider, ARCHIL_SPEC));
+	const took = Date.now() - began;
+	const runs = runsOf(fake, ref.id);
+	assert.ok(runs.includes("run mount"), runs.join(", "));
+	assert.ok(order.length >= 1, "the run's lower epochs were listed");
+	assert.ok(took < 1_800, `create took ${took} ms: the 1 s listing ran beside the 1 s step, not after it`);
 });

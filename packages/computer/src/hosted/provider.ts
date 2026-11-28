@@ -18,7 +18,7 @@ import { type DesktopOptions, desktopOf, startDisplay } from "../desktop.js";
 import { COMPUTER_LABEL, DAEMON_IN_COMPUTER, DEADLINE_LABEL, helloDrift, type ProbeReport, probeNetworkDrift, probeNotes, probeReportOf, show, WORK } from "../drift.js";
 import { BACKSTOP_MARGIN_MS, type HostCall, type HostFacts, type Machine, type MachineHost, type MachineRequest } from "../host.js";
 import { readOwnNetwork, TOOL_USER } from "../isolation.js";
-import { releaseOlder } from "../janitor.js";
+import { type ReleasedOlder, releaseOlder } from "../janitor.js";
 import type { KindCapabilities } from "../kinds.js";
 import { EPOCH_LABEL, epochOf, RUN_LABEL } from "../labels.js";
 import { checkMount, type MountKind, type MountReadBack, type Unmounted } from "../mount.js";
@@ -197,6 +197,8 @@ const DEFAULTS: HostedTimeouts = {
 	listedStableMs: 1_000,
 	mountMs: 120_000,
 };
+/** create's listing wait begun beside its steps inside the machine (#listedBeside). */
+type ListedBeside = { stop(): void; settle(): Promise<Result<string[]>> };
 /** The adapter's timeouts, the caller's over its defaults: what a host reads for its own requestMs or pollMs. */
 export const timeoutsOf = (timeouts: Partial<HostedTimeouts> = {}): HostedTimeouts => ({ ...DEFAULTS, ...timeouts });
 /** The user an Archil computer's tools run as: the image's agentrun-tool, with no sudo and no capability. */
@@ -1059,7 +1061,18 @@ export class HostedProvider implements ComputerProvider {
 	 * Everything between the vendor's answer and a computer that passed the read-back, whose value is what the read-back
 	 * recorded that does not refuse it (notes).
 	 */
-	async #prepare(spec: ComputerSpec, ref: ComputerRef, { labels, daemon, sha256, commands, user }: Made, signal?: AbortSignal): Promise<Result<string[]>> {
+	async #prepare(spec: ComputerSpec, ref: ComputerRef, made: Made, signal?: AbortSignal): Promise<Result<string[]>> {
+		// The listing's wait (#waitListed) begins now, beside the steps inside the machine, which take seconds: #start
+		// settles it once they are done. Whatever ends these steps ends it.
+		const listed = this.#listedBeside(ref, signal, nameAsk(this.host, spec));
+		try {
+			return await this.#prepareSteps(spec, ref, made, listed, signal);
+		} finally {
+			listed.stop();
+		}
+	}
+
+	async #prepareSteps(spec: ComputerSpec, ref: ComputerRef, { labels, daemon, sha256, commands, user }: Made, listed: ListedBeside, signal?: AbortSignal): Promise<Result<string[]>> {
 		const { uploadMs, execMs } = this.#timeouts;
 		const running = await this.#running(ref, signal);
 		if (!running.ok) return running;
@@ -1070,7 +1083,15 @@ export class HostedProvider implements ComputerProvider {
 		const want: Expected = { user, isolation: (gpu ? this.#configuration.gpu?.isolation : undefined) ?? this.host.facts.isolation, gpu };
 		// A dial machine's agentrun-dial fetched the daemon, held it to AGENTRUN_DAEMON_SHA256 (this create's daemon's) and
 		// started init itself: the drift check holds by that sha, so nothing is installed or read back here.
-		if (this.#dialing) return this.#start(spec, ref, commands, want, signal);
+		if (this.#dialing) return this.#start(spec, ref, commands, want, listed, signal);
+		// The mount's release of the run's lower epochs is a vendor listing (and their deletes), nothing in the machine: it
+		// starts now, beside the steps below, and the mount waits for it (its first releaseOlder). A twin it could not see
+		// yet is still found: the listing is read again right before any force (archilMount's beforeForce).
+		// The run and its claim epoch, which check() holds an Archil spec's labels to (claimEpoch throws on any other).
+		const archil = spec.mount?.kind === "archil" ? { run: spec.labels?.[RUN_LABEL] as string, epoch: claimEpoch(spec.labels) } : undefined;
+		const older = archil
+			? releaseOlder(this, archil.run, archil.epoch, signal ? { signal } : {}).catch((error: unknown) => this.#fail("vendor", `the release of the run's lower epochs failed: ${error instanceof Error ? error.message : String(error)}`))
+			: undefined;
 		// Before anything of this create's is in the machine: what root runs is root's alone (the Archil helper's sha256,
 		// read at the mount's preflight, is read after this).
 		if ((this.host.facts.rootOnly ?? []).length > 0) {
@@ -1096,12 +1117,12 @@ export class HostedProvider implements ComputerProvider {
 		// The run's folder, after the daemon is in place (serve runs it) and before init starts: no tool program runs before
 		// it is mounted. A folder mounted for a computer create then gives up on is let go before the delete, never signalled.
 		const started = async () => {
-			const done = await this.#start(spec, ref, commands, want, signal);
+			const done = await this.#start(spec, ref, commands, want, listed, signal);
 			return done.ok && installer !== undefined ? ok([installer, ...done.value]) : done;
 		};
-		if (spec.mount?.kind !== "archil") return started();
+		if (spec.mount?.kind !== "archil" || archil === undefined) return started();
 		const root = rootOf(this.host, ref.id, ref.name);
-		const mounted = await this.#mountArchil(root, ref, { mount: spec.mount, run: spec.labels?.[RUN_LABEL] as string, epoch: claimEpoch(spec.labels) }, signal);
+		const mounted = await this.#mountArchil(root, ref, { mount: spec.mount, ...archil, ...(older ? { older } : {}) }, signal);
 		if (!mounted.ok) return mounted;
 		if (this.host.facts.daemon === "pid1") {
 			// The entrypoint waits for this gate as well as the daemon: init starts once the folder is there.
@@ -1117,7 +1138,7 @@ export class HostedProvider implements ComputerProvider {
 	}
 
 	/** The rest of #prepare from the daemon's install on: init started, its first connection checked, the listing waited for. */
-	async #start(spec: ComputerSpec, ref: ComputerRef, commands: HostedCommands, want: Expected, signal?: AbortSignal): Promise<Result<string[]>> {
+	async #start(spec: ComputerSpec, ref: ComputerRef, commands: HostedCommands, want: Expected, listed: ListedBeside, signal?: AbortSignal): Promise<Result<string[]>> {
 		const closed: string[] = [];
 		if (this.host.facts.daemon === "child" && !this.#dialing) {
 			// The session buses in /tmp, closed to the computer's user before any program of its runs.
@@ -1147,8 +1168,8 @@ export class HostedProvider implements ComputerProvider {
 		} finally {
 			await opened.value.close();
 		}
-		const listed = await this.#waitListed(ref, signal, nameAsk(this.host, spec));
-		return listed.ok ? ok([...closed, ...dialNotes, ...notes, ...listed.value]) : listed;
+		const shown = await listed.settle();
+		return shown.ok ? ok([...closed, ...dialNotes, ...notes, ...shown.value]) : shown;
 	}
 
 	/** What init wrote to its log (child) or the vendor's words of the machine (pid1): the end of it, or nothing. */
@@ -1214,12 +1235,18 @@ export class HostedProvider implements ComputerProvider {
 	}
 
 	/** The shared Archil steps (archilMount) through root, with the takeover of this provider's lower epochs. */
-	#mountArchil(root: ArchilRoot, computer: ComputerRef, { mount, run, epoch }: { mount: ArchilMount; run: string; epoch: number }, signal?: AbortSignal): Promise<Result<void>> {
+	#mountArchil(root: ArchilRoot, computer: ComputerRef, { mount, run, epoch, older }: { mount: ArchilMount; run: string; epoch: number; older?: Promise<Result<ReleasedOlder>> }, signal?: AbortSignal): Promise<Result<void>> {
+		// `older`: the release already started beside the create's steps, its first releaseOlder; every later one lists anew.
+		let first = older;
 		return archilMount({
 			root,
 			mount,
 			self: computer,
-			releaseOlder: () => releaseOlder(this, run, epoch, signal ? { signal } : {}),
+			releaseOlder: () => {
+				const early = first;
+				first = undefined;
+				return early ?? releaseOlder(this, run, epoch, signal ? { signal } : {});
+			},
 			timeoutMs: this.#timeouts.mountMs,
 			...(this.#archilEgress ? { egress: this.#archilEgress } : {}),
 			...(signal ? { signal } : {}),
@@ -1439,7 +1466,7 @@ export class HostedProvider implements ComputerProvider {
 	 * The polls are 150 ms apart at first, the pause doubling up to pollMs, so a vendor slow to list costs a few calls.
 	 * A listing that has not settled by listedMs is no failure alone (#unlisted): the computer is read by its id.
 	 */
-	async #waitListed(ref: ComputerRef, signal?: AbortSignal, also?: Record<string, string>): Promise<Result<string[]>> {
+	async #waitListed(ref: ComputerRef, signal?: AbortSignal, also?: Record<string, string>, beside = false): Promise<Result<string[]>> {
 		const { listedMs, listMs, pollMs, listedStableMs } = this.#timeouts;
 		const began = Date.now();
 		const until = began + listedMs;
@@ -1455,10 +1482,33 @@ export class HostedProvider implements ComputerProvider {
 				since ??= Date.now();
 			} else [hits, since] = [0, undefined];
 			if (hits >= LISTED_ROUNDS && since !== undefined && Date.now() - since >= listedStableMs) return ok([]);
-			if (Date.now() >= until) return this.#unlisted(ref, { ...seen, ms: Date.now() - began }, signal);
+			if (Date.now() >= until) return beside ? this.#fail("timeout", "the listing did not settle beside the steps") : this.#unlisted(ref, { ...seen, ms: Date.now() - began }, signal);
 			await pause(Math.min(delay, until - Date.now()), signal);
 			if (signal?.aborted) return this.#fail("aborted", "create was aborted while it waited for the listing");
 		}
+	}
+
+	/**
+	 * #waitListed begun beside create's steps inside the machine (#prepare), so its stability window passes while they
+	 * run. settle(), once they are done: a wait that ended with the listing settled stands when one more listing still
+	 * shows the computer; any other end (the listing not settled by listedMs, a listing that failed, or not shown at the
+	 * last) is no answer, and the wait runs again from the start, as it would have without this. stop() ends its polls.
+	 */
+	#listedBeside(ref: ComputerRef, signal: AbortSignal | undefined, also: Record<string, string> | undefined): ListedBeside {
+		const stopped = new AbortController();
+		const early = this.#waitListed(ref, signal ? AbortSignal.any([signal, stopped.signal]) : stopped.signal, also, true);
+		return {
+			stop: () => stopped.abort(),
+			settle: async () => {
+				const first = await early;
+				if (signal?.aborted) return this.#fail("aborted", "create was aborted while it waited for the listing");
+				if (first.ok && first.value.length === 0) {
+					const last = await listedBy(this.host, "the listing by name", byName(ref.name), this.#timeouts.listMs, signal, also);
+					if (last.ok && last.value.some((machine) => machine.id === ref.id)) return first;
+				}
+				return this.#waitListed(ref, signal, also);
+			},
+		};
 	}
 
 	/**
