@@ -753,6 +753,34 @@ test("an open submit's hold counts against the cap: a submit that does not fit b
   assert.deepEqual(await small.records(), [], "nothing booked");
 });
 
+const ascending = (list) => [...list].sort((a, b) => a - b);
+
+for (const [tool, savedUsd, args] of [["wait_for_jobs", 0, { request_ids: ["req-1"] }], ["get_submission", 0.01, { request_id: "req-1" }]]) {
+  test(`a ${tool} answer settles a submitted job when the pin carries a saved price for ${tool}, booked at its own saved price beside it`, async (t) => {
+    const run = await setup(t, {
+      entry: { meter: "fal", prices: { [tool]: savedUsd } },
+      run: () => submittedReply("req-1"),
+      ends: (_args, asked) => (asked === "get_submission" ? asText(completedEntry("req-1", 1)) : waitedReply(completedEntry("req-1", 1))),
+    });
+    await run.call("submit_job", NANO_JOB);
+    near(run.admits[0].holdUsd, 0.3, "held at 2 images");
+    await run.call(tool, args);
+    await run.settleOpen();
+    // The submit's step at the 1 image the answer states, never its $0.30 hold; the answering call at its saved price.
+    assert.deepEqual(ascending(await run.turns()), ascending([savedUsd, 0.15]), `the job at $0.15 and ${tool} at its saved $${savedUsd}`);
+    near(run.spent(), savedUsd + 0.15, "the run's spend");
+  });
+}
+
+test("a submit's own reply never settles the step it leaves open, even one that names its job completed", async (t) => {
+  // A reply that, read as an ending, would say the job completed with 1 image.
+  const run = await setup(t, { run: () => asText({ status: "submitted", endpoint_id: NANO, request_id: "req-1", has_result: false, submission_replayed: false, jobs: [completedEntry("req-1", 1)] }) });
+  await run.call("submit_job", NANO_JOB);
+  assert.deepEqual(await run.turns(), [], "left open by its submit, not settled by its own reply");
+  await run.settleOpen();
+  assert.deepEqual(await run.turns(), [0.3], "no answer said it ended: at its hold");
+});
+
 test("a submitted job whose settle on the wait the ledger refuses stays open, and is booked when the claim lets the run go at the charge the wait stated, once", async (t) => {
   const run = await setup(t, { run: () => submittedReply("req-1"), ends: () => waitedReply(completedEntry("req-1", 1)), settleRefusals: 1 });
   await run.call("submit_job", NANO_JOB);
