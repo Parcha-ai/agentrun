@@ -87,7 +87,12 @@ async function setup(t) {
     await new Promise((resolve) => setTimeout(resolve, 1_000));
     writeFileSync(release, "go");
   };
-  return { ...server, lines, start, ended, releaseAfter };
+  /** Lets the held children answer once `n` of them hold a request open together. */
+  const releaseWhenHeld = async (n) => {
+    await until(() => lines().filter((line) => "held" in line).length >= n, `${n} children holding a request`);
+    writeFileSync(release, "go");
+  };
+  return { ...server, lines, start, ended, releaseAfter, releaseWhenHeld };
 }
 
 const delegate = (prompts) => `Delegate ${JSON.stringify(prompts.map((prompt) => ({ prompt, ...(prompt.startsWith("Read ") ? { tools: ["read"] } : {}) })))}`;
@@ -145,10 +150,12 @@ test("the same fan-out whose siblings then spend their whole hold: the run ends 
 });
 
 test("8 children all answering at their whole hold: what is booked reaches the cap and never passes it", { timeout: 240_000 }, async (t) => {
-  const { start, ended, data } = await setup(t);
-  // $0.75: the root's $0.01 and three children at $0.20, a fourth sent limited to what is left ($0.14); every one answers
-  // at the most it was sent with, so the cap is spent to the cent and the next child's request fits nowhere.
-  const runId = await start("ceiling", delegate(Array.from({ length: 8 }, (_, i) => `Say c${i} [bound]`)), 0.75);
+  const { start, ended, releaseWhenHeld, data } = await setup(t);
+  // $0.75: the root's $0.01 and three children at $0.20 out at once, a fourth sent beside them limited to what is left
+  // ($0.14); all four hold their requests open together, then every one answers at the most it was sent with, so the cap
+  // is spent to the cent and the next child's request fits nowhere.
+  const runId = await start("ceiling", delegate(Array.from({ length: 8 }, (_, i) => `Hold [bound] c${i}`)), 0.75);
+  await releaseWhenHeld(4);
   const view = await ended(runId);
   const entries = journalOf(data, runId);
   t.diagnostic(`booked in order (session, +hold or -booked): ${traceOf(entries)}`);
@@ -165,6 +172,8 @@ test("8 children all answering at their whole hold: what is booked reaches the c
   assert.ok(spent <= 0.75 + 1e-9, `booked ${spent}, never past the cap`);
   assert.ok(spent >= 0.75 - LEAST, `booked ${spent}: the run spent its cap at its requests' bounds`);
   assert.ok(requests.some((e) => (e.data?.heldUsd ?? 0) > 0 && e.data.heldUsd < HOLD - 1e-9), `one request limited to what was left: ${traceOf(entries)}`);
+  // The four were out together: the cap was held whole at one admission, and never past it.
+  assert.ok(Math.max(...peaks) >= 0.75 - 1e-9, `four requests out together: ${traceOf(entries)}`);
   assert.ok(Math.max(...peaks) <= 0.75 + 1e-9, `never past the cap: ${Math.max(...peaks)}`);
   assert.ok(view.cost.usd <= 0.75 + 1e-9, `cost ${view.cost.usd}, within the cap`);
 });
