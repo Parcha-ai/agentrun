@@ -178,24 +178,44 @@ export function buildAtLeast(version: string | null, floor: string): boolean {
   return a !== null && b !== null && compareVersions(a, b) >= 0;
 }
 
-/** Refuses a message sent with `learn: false` (runs-over-store.ts message, messagelearn/1) while a runner of a build
- *  before `build` (this server's, RUNNER_VERSION) is there: such a runner reads the message without the mark and keeps
- *  its whole content in the run's learning (runner/learning-end.ts), the one thing the field promises never happens. A
- *  host's deploy that rolls the server before its runners (runners in processes of their own) opens that window.
+/** The first build that knows `learn: false` on a message (messagelearn/1): the first release that carries it. A runner
+ *  of this build or a later one keeps nothing of a marked message. Compared to this floor, never to the server's own
+ *  build: a later server (beta.71) with runners of this floor or later (beta.70) still serves the mark through its roll.
+ *  The release that carries this change sets it before it is tagged: if that is not 0.1.0-beta.70, the floor moves to
+ *  the release that is. A floor set too low lets a runner that does not know the mark keep what it marks. */
+export const LEARN_FLOOR = "0.1.0-beta.70";
+
+/** Whether a runner whose row says `version` (RunnerRow.version) keeps nothing of a `learn: false` message, on a server
+ *  of build `server` (RUNNER_VERSION): its version parses and is LEARN_FLOOR or later, or is the server's own build. A
+ *  row with no version (a build before runners.version) or one that does not parse counts as earlier: it says nothing of
+ *  what it knows, and two equal strings that are not versions are not the same build. */
+export function knowsLearn(version: string | null, server: string = RUNNER_VERSION): boolean {
+  if (version === null || VERSION.exec(version) === null) return false;
+  // The same build knows what the server knows. A build between two releases says the last release's version (main's
+  // package.json until the release commit), below the floor, so without this its own runners would refuse every mark.
+  // After the release that carries LEARN_FLOOR, main reports LEARN_FLOOR or later, so this only matters for dev builds
+  // between this change's merge and that release.
+  if (version === server) return true;
+  return buildAtLeast(version, LEARN_FLOOR);
+}
+
+/** Refuses a message sent with `learn: false` (runs-over-store.ts message, messagelearn/1) while a runner that does not
+ *  know the mark (knowsLearn, against `build`, this server's RUNNER_VERSION) is there: such a runner reads the message
+ *  without the mark and keeps its whole content in the run's learning (runner/learning-end.ts), the one thing the field
+ *  promises never happens. A host's deploy that rolls the server before its runners (runners in processes of their own)
+ *  opens that window.
  *  Every live row counts (Runners.live, within RUNNER_STALE_MS), not the run's current claim alone: the learning end runs
  *  on whichever runner ends the run, which may be a later claim than the one holding it now (a runner drained or
  *  crashed, a lost lease, a follow-up's next claim), and a refusing runner claims again once its words clear. With no
  *  runner there, nothing is refused, as refuseWhileNoRunner: the run queues for the runners a roll starts.
  *  A runner's build is its row's version, the one word on the row that moves with each release (no schema change: the
- *  row's `knows` moves only with a migration). A build between two releases says the last one's, so a runner built from
- *  main before this check and a server built after it read as one build; releases and canaries (a run number each) are
- *  told apart. The refusal is 503 `unavailable`, retryable: nothing is written, and once every runner runs this build
- *  the same message is taken. */
+ *  row's `knows` moves only with a migration); releases and canaries (a run number each) are told apart. The refusal is
+ *  503 `unavailable`, retryable: nothing is written, and once every runner knows the mark the same message is taken. */
 export async function refuseLearnWhileEarlierRunner(runners: Pick<Runners, "live">, build: string = RUNNER_VERSION): Promise<void> {
-  const earlier = (await runners.live(RUNNER_STALE_MS)).filter((row) => !buildAtLeast(row.version, build));
+  const earlier = (await runners.live(RUNNER_STALE_MS)).filter((row) => !knowsLearn(row.version, build));
   if (earlier.length === 0) return;
-  const which = earlier.map((row) => `${row.runner} at ${row.version ?? "no version"}`).join(", ");
-  throw new ApiError("unavailable", `A runner of an earlier build is there (${which}; this server is ${build}): it could apply this message and would keep its content in the run's learning, as it does not know learn: false. Send it again once every runner runs this build.`, { retry_after_ms: PRESENCE_RENEW_MS });
+  const which = earlier.map((row) => `${row.runner} at ${row.version || "no version"}`).join(", ");
+  throw new ApiError("unavailable", `A runner of an earlier build is there (${which}): it could apply this message and would keep its content in the run's learning, as it does not know learn: false (${LEARN_FLOOR} or later, or this server's build ${build}, does). Send it again once every runner runs such a build.`, { retry_after_ms: PRESENCE_RENEW_MS });
 }
 
 /** The code a run fails with when no runner here could take it (its error's code, and a launch's refusal's). */
