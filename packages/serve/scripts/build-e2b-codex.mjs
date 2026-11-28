@@ -9,13 +9,14 @@
 //   (the hosted provider's bakedDaemon). Install holds it to the same sha256 as an upload; another build uploads its own.
 // - The pinned Codex (ATTACH_CODEX_VERSION, its linux-x64 package held to ATTACH_CODEX_INTEGRITY) unpacked under
 //   BAKED_CODEX/<version>/package, which a session's box script runs in place of fetching it (boxCodexScript).
-// - A service that reads that binary once in each box resumed from the template. E2B resumes a box from the template's
-//   memory snapshot with its page cache dropped, and loads the template's disk lazily, so the first exec of the 321 MB
-//   binary would page it in during the session's first request (seconds). The service waits until envd writes a new
-//   sandbox id (a resumed box, never the build itself), then reads the binary at idle I/O priority while the server sets
-//   the box up.
-// The name is agentrun-codex-<version>-<the box recipe's hash>-<the daemon's sha256, 12 hex>: a new Codex pin, box
-// recipe or daemon is a new template.
+// - A service that reads what the box runs first, once in each box resumed from the template. E2B resumes a box from the
+//   template's memory snapshot with its page cache dropped, and loads the template's disk lazily, so the first exec of a
+//   big binary pages it in then: Archil's 52 MB client cost the mount's preflight about a second, and the 321 MB Codex
+//   would cost the session's first request seconds. The service waits until envd writes a new sandbox id (a resumed box,
+//   never the build itself), then reads Archil's client, its helper, the baked computerd and the Codex binary, each as
+//   eight reads at once: in a new box one `cat` of Codex took about 4.2 s, eight reads of it beside Archil's about 0.7 s.
+// The name is agentrun-codex-<version>-<the box recipe's hash>-<the daemon's sha256, 12 hex>-<this script's additions'
+// hash, 8 hex>: a new Codex pin, box recipe, daemon or service is a new template.
 // A repository script: both packages built (npm run build), each read from its own dist.
 import { createHash } from "node:crypto";
 import { readFileSync } from "node:fs";
@@ -23,6 +24,7 @@ import { basename, dirname } from "node:path";
 import { boxE2bTemplate, boxRecipeHash } from "../../computer/dist/box-image.js";
 import { hostedDaemonPath } from "../../computer/dist/hosted/provider.js";
 import { BAKED_DAEMON_DIR } from "../../computer/dist/hosted/scripts.js";
+import { ARCHIL_HELPER } from "../../computer/dist/mount-archil.js";
 import { ATTACH_CODEX_INTEGRITY, ATTACH_CODEX_VERSION, BAKED_CODEX } from "../dist/runner/codex-attach.js";
 
 if (!process.env.E2B_API_KEY) {
@@ -43,7 +45,6 @@ const binary = `${folder}/package/vendor/x86_64-unknown-linux-musl/bin/codex`;
 const daemonPath = hostedDaemonPath("amd64");
 const daemonSha = createHash("sha256").update(readFileSync(daemonPath)).digest("hex");
 const baked = `${BAKED_DAEMON_DIR}/computerd-${daemonSha}`;
-const name = `agentrun-codex-${version.replace(/\./g, "-")}-${boxRecipeHash()}-${daemonSha.slice(0, 12)}`;
 
 // The package by its pinned integrity, or no template: npm pack's own record of what it fetched is checked first.
 const unpack = [
@@ -60,14 +61,15 @@ const warm = `#!/bin/sh
 f=/run/e2b/.E2B_SANDBOX_ID
 first=$(cat "$f" 2>/dev/null)
 while :; do now=$(cat "$f" 2>/dev/null); [ -n "$now" ] && [ "$now" != "$first" ] && break; sleep 0.2; done
-exec cat ${binary} > /dev/null
+# Each file as 8 reads at once: one reader of the lazily loaded disk gets about 90 MB/s, eight several times that.
+warm() { s=$(stat -c %s "$1") || return; c=$((s / 8 / 1048576 + 1)); for i in 0 1 2 3 4 5 6 7; do dd if="$1" of=/dev/null bs=1M skip=$((i * c)) count=$c status=none & done; }
+warm /usr/bin/archil; warm ${ARCHIL_HELPER}; warm ${baked}; warm ${binary}
+wait
 `;
 const unit = `[Unit]
-Description=Read the baked Codex once in each resumed box, so its first exec finds it in the page cache
+Description=Read Archil's client, computerd and the baked Codex once in each resumed box, so their first execs find them in the page cache
 [Service]
 Type=simple
-Nice=10
-IOSchedulingClass=idle
 ExecStart=/usr/local/bin/agentrun-codex-warm
 [Install]
 WantedBy=multi-user.target
@@ -80,6 +82,9 @@ const service = [
 	"ln -sf /etc/systemd/system/agentrun-codex-warm.service /etc/systemd/system/multi-user.target.wants/agentrun-codex-warm.service",
 ].join(" && ");
 
+// What this script adds past the Codex pin and the daemon (the unpack, the service), 8 hex: a changed one is a new name.
+const own = createHash("sha256").update([unpack, warm, unit].join("\0")).digest("hex").slice(0, 8);
+const name = `agentrun-codex-${version.replace(/\./g, "-")}-${boxRecipeHash()}-${daemonSha.slice(0, 12)}-${own}`;
 const base = boxE2bTemplate();
 console.error(`build-e2b-codex: template ${name} from ${base}`);
 // The daemon root's alone, its folder too, and read back as the sha256 it was named by.
