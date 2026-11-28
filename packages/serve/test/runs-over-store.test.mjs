@@ -14,6 +14,7 @@ const { sendCommand } = await import("../dist/runner/commands.js");
 const { momentOverStore } = await import("../dist/store-view.js");
 const { readLaunchBody, learningStartOf } = await import("../dist/run-launch.js");
 const { learnedSection } = await import("../dist/learning.js");
+const { agentRunLearningKey, askedLearningOf, noteRunLearning } = await import("../dist/agent-run-learning.js");
 
 const dirs = [];
 after(() => {
@@ -715,6 +716,192 @@ test("startRun records no learning for a non-learning run", async () => {
   // The same deps, but the revision does not learn.
   const run = await startRun(store, learningDeps({ pinnedOf: async () => ({ revision: revisionOf({ learning: false, tools: ["read"] }), version: 1 }) }), entryOf(), { input: { content: "hi" } });
   assert.equal(readLaunchBody((await store.runs.launch(run.id)).body).learning, undefined);
+});
+
+/** `store` with its settings writes (putIfAbsent, replaceIf) failing as a full disk would; its reads as they are. */
+const settingsWritesFail = (store) => {
+  const settings = new Proxy(store.settings, { get: (target, key) => (key === "putIfAbsent" || key === "replaceIf" ? async () => { throw new Error("disk full"); } : typeof target[key] === "function" ? target[key].bind(target) : target[key]) });
+  return new Proxy(store, { get: (target, key) => (key === "settings" ? settings : Reflect.get(target, key)) });
+};
+const ASKS = { input: { content: "hi" }, max_cost_usd: 1, learning: { settings: { compile_after: 1 } } };
+
+test("startRun of a run that asks to learn whose agent row can't be written refuses the start and makes no run", async () => {
+  const store = await freshStore();
+  await assert.rejects(startRun(settingsWritesFail(store), learningDeps(), entryOf(), ASKS), /disk full/, "the start is refused");
+  assert.deepEqual((await store.runs.list({ agentId: "a1" })).map((run) => run.id), [], "no run made");
+  assert.equal(await store.settings.get(agentRunLearningKey("a1")), undefined, "no row");
+});
+
+test("startRun of a run that asks to learn names it before it is made; a start that then makes no run takes its own name back, and a name whose run is not there is passed over for the one before it, else its revision's", async () => {
+  const store = await freshStore();
+  const first = await startRun(store, learningDeps(), entryOf(), ASKS);
+  const row = await store.settings.get(agentRunLearningKey("a1"));
+  assert.deepEqual(row?.runs?.map((one) => one.run), [first.id], "the asking run is named");
+  // A start whose run is never made (its create refused): its name goes, the first run's stays.
+  const refusing = new Proxy(store, { get: (target, key) => (key === "runs" ? new Proxy(target.runs, { get: (runs, k) => (k === "create" ? async () => { throw new Error("create refused"); } : typeof runs[k] === "function" ? runs[k].bind(runs) : runs[k]) }) : Reflect.get(target, key)) });
+  await assert.rejects(startRun(refusing, learningDeps(), entryOf(), { ...ASKS, learning: { settings: { compile_after: 7 } } }), /create refused/);
+  assert.deepEqual(await store.settings.get(agentRunLearningKey("a1")), row, "the row is as the first run left it");
+  // A newer name whose run does not exist: the agent reads the run named before it; with none before it, its revision.
+  const at = row.runs[0].at;
+  await store.settings.put(agentRunLearningKey("a1"), { runs: [{ run: "no-such-run", at: at + 1 }, ...row.runs] });
+  assert.deepEqual(await askedLearningOf(store, "a1"), { compile_after: 1 }, "the run named before the one that is not there");
+  await store.settings.put(agentRunLearningKey("a1"), { runs: [{ run: "no-such-run", at: at + 1 }] });
+  assert.equal(await askedLearningOf(store, "a1"), undefined, "no settings from a run that is not there");
+});
+
+/** Run `id` claimed, ended and purged from the store's rows (a tombstone kept), as a DELETE purges it, its name left in
+ *  its agent's row (the store's purge alone writes no setting). */
+async function purgedRun(store, id) {
+  await store.runs.update(await store.claim(id, "runner-a", { leaseMs: 30_000 }), { state: "ended" });
+  await store.runs.purge(id, { meters: null, spend: { usd: null }, learning: null });
+}
+
+test("of two asking starts, the one that took the later time is read though the earlier one writes last, and both are named: with the later one purged, its agent reads the earlier one's settings", async (t) => {
+  // One clock for the starts and the store: the later start takes its time and writes first, then the earlier one
+  // (its time taken before, on a slower server or a clock behind) writes its name after it.
+  t.mock.timers.enable({ apis: ["Date"], now: 2_000_000 });
+  const store = await freshStore();
+  const later = await startRun(store, learningDeps(), entryOf(), { ...ASKS, learning: { settings: { compile_after: 2 } } });
+  t.mock.timers.setTime(1_000_000);
+  const earlier = await startRun(store, learningDeps(), entryOf(), { ...ASKS, learning: { settings: { compile_after: 9 } } });
+  assert.notEqual(earlier.id, later.id, "both runs were made");
+  assert.deepEqual(await store.settings.get(agentRunLearningKey("a1")), { runs: [{ run: later.id, at: 2_000_000 }, { run: earlier.id, at: 1_000_000 }] }, "both asking runs that are there are named, newest first");
+  assert.deepEqual(await askedLearningOf(store, "a1"), { compile_after: 2 }, "the agent reads the later start's settings");
+  await purgedRun(store, later.id);
+  assert.deepEqual(await askedLearningOf(store, "a1"), { compile_after: 9 }, "the later run purged: the agent reads the earlier one's, never its revision's");
+});
+
+test("a start takes out a name whose run was purged and keeps every other: a run that is there, and a start's whose run is not made yet", async (t) => {
+  t.mock.timers.enable({ apis: ["Date"], now: 1_000_000 });
+  const store = await freshStore();
+  const kept = await startRun(store, learningDeps(), entryOf(), { ...ASKS, learning: { settings: { compile_after: 2 } } });
+  t.mock.timers.setTime(2_000_000);
+  const gone = await startRun(store, learningDeps(), entryOf(), { ...ASKS, learning: { settings: { compile_after: 3 } } });
+  await purgedRun(store, gone.id);
+  // A start that named itself and has not made its run yet (its create still to come).
+  await noteRunLearning(store, "a1", "run-going", 3_000_000);
+  t.mock.timers.setTime(4_000_000);
+  const next = await startRun(store, learningDeps(), entryOf(), { ...ASKS, learning: { settings: { compile_after: 4 } } });
+  assert.deepEqual((await store.settings.get(agentRunLearningKey("a1")))?.runs?.map((one) => one.run), [next.id, "run-going", kept.id], "the purged run's name went; the run that is there and the start still going stay");
+});
+
+test("an asking retry under an origin key that already started a run gets that run, and the row names that run still: its agent reads its settings", async () => {
+  const store = await freshStore();
+  const first = await startRun(store, learningDeps(), entryOf(), ASKS, { origin: { key: "firing-asks" } });
+  const again = await startRun(store, learningDeps(), entryOf(), { ...ASKS, learning: { settings: { compile_after: 7 } } }, { origin: { key: "firing-asks" } });
+  assert.equal(again.id, first.id, "the retry gets the run the key started");
+  assert.deepEqual((await store.settings.get(agentRunLearningKey("a1")))?.runs?.map((one) => one.run), [first.id], "the row names that run, never the retry's id no run has");
+  assert.deepEqual(await askedLearningOf(store, "a1"), { compile_after: 1 });
+});
+
+test("of two overlapping asking starts, every interleaving of their names and their creates, each made or refused, leaves the agent reading the newest start that made its run, else the asking run before them", async (t) => {
+  // A start's name is written before its create (startRun); `n` names a start (its create then waits on its gate), `c`
+  // lets its create go on, made or refused. A took its time before B. X is an asking run made before both.
+  t.mock.timers.enable({ apis: ["Date"], now: 500_000 });
+  const orders = [["nA", "nB", "cA", "cB"], ["nA", "nB", "cB", "cA"], ["nA", "cA", "nB", "cB"], ["nB", "nA", "cA", "cB"], ["nB", "nA", "cB", "cA"], ["nB", "cB", "nA", "cA"]];
+  const settingsOf = { X: 3, A: 5, B: 7 };
+  for (const order of orders) {
+    for (const madeA of [true, false]) {
+      for (const madeB of [true, false]) {
+        const said = `${order.join(" ")}, A ${madeA ? "made" : "refused"}, B ${madeB ? "made" : "refused"}`;
+        const store = await freshStore();
+        t.mock.timers.setTime(500_000);
+        await startRun(store, learningDeps({ newRunId: () => "run-X" }), entryOf(), { ...ASKS, learning: { settings: { compile_after: settingsOf.X } } });
+        const gates = new Map();
+        const gated = new Proxy(store, { get: (target, key) => (key === "runs" ? new Proxy(target.runs, { get: (runs, k) => (k === "create" ? async (...args) => {
+          const gate = gates.get(args[0].id);
+          if (gate) {
+            gate.reach();
+            if (!(await gate.made)) throw new Error("create refused");
+          }
+          return runs.create(...args);
+        } : typeof runs[k] === "function" ? runs[k].bind(runs) : runs[k]) }) : Reflect.get(target, key)) });
+        const starts = { A: { at: 1_000_000, made: madeA }, B: { at: 2_000_000, made: madeB } };
+        const going = {};
+        for (const step of order) {
+          const who = step[1];
+          const one = starts[who];
+          if (step[0] === "n") {
+            let reach, open;
+            const reached = new Promise((resolve) => (reach = resolve));
+            gates.set(`run-${who}`, { reach, made: new Promise((resolve) => (open = resolve)) });
+            one.open = open;
+            t.mock.timers.setTime(one.at);
+            going[who] = startRun(gated, learningDeps({ newRunId: () => `run-${who}` }), entryOf(), { ...ASKS, learning: { settings: { compile_after: settingsOf[who] } } }).then(() => true, () => false);
+            await reached;
+          } else {
+            one.open(one.made);
+            assert.equal(await going[who], one.made, `${said}: ${who}'s start ${one.made ? "made its run" : "was refused"}`);
+          }
+        }
+        const newest = madeB ? "B" : madeA ? "A" : "X";
+        assert.deepEqual(await askedLearningOf(store, "a1"), { compile_after: settingsOf[newest] }, `${said}: the agent reads ${newest}'s settings`);
+      }
+    }
+  }
+});
+
+test("a name or a take-back written over a row another start changed after it was read is written again on the row as it is now: no start's name is ever lost", async () => {
+  const store = await freshStore();
+  await startRun(store, learningDeps({ newRunId: () => "run-X" }), entryOf(), { ...ASKS, learning: { settings: { compile_after: 3 } } });
+  const now = Date.now();
+  const key = agentRunLearningKey("a1");
+  // The next read of the agent's row, once read, waits until released: the write that follows it is on what it read.
+  let held;
+  const hold = () => {
+    let reach, release;
+    const reached = new Promise((resolve) => (reach = resolve));
+    const go = new Promise((resolve) => (release = resolve));
+    held = { reach, go };
+    return { reached, release };
+  };
+  const settings = new Proxy(store.settings, { get: (target, k) => (k === "get" ? async (asked) => {
+    const value = await target.get(asked);
+    if (asked === key && held) {
+      const one = held;
+      held = undefined;
+      one.reach();
+      await one.go;
+    }
+    return value;
+  } : typeof target[k] === "function" ? target[k].bind(target) : target[k]) });
+  const racing = { runs: store.runs, settings };
+  const names = async () => (await store.settings.get(key))?.runs.map((one) => one.run);
+  // A reads the row (X alone), B names itself, then A writes: B's name stays.
+  const first = hold();
+  const naming = noteRunLearning(racing, "a1", "run-A", now + 1_000);
+  await first.reached;
+  const b = await noteRunLearning(racing, "a1", "run-B", now + 2_000);
+  first.release();
+  const a = await naming;
+  assert.deepEqual(await names(), ["run-B", "run-A", "run-X"], "a name written on a row read before another start's name keeps that name");
+  // A takes its name back having read the row, C names itself, then A writes: C's name stays.
+  const second = hold();
+  const undoing = a.undo();
+  await second.reached;
+  const c = await noteRunLearning(racing, "a1", "run-C", now + 3_000);
+  second.release();
+  await undoing;
+  assert.deepEqual(await names(), ["run-C", "run-B", "run-X"], "a take-back written on a row read before another start's name keeps that name");
+  await b.undo();
+  await c.undo();
+  assert.deepEqual(await names(), ["run-X"], "each takes back its own name alone");
+  assert.deepEqual(await askedLearningOf(store, "a1"), { compile_after: 3 });
+});
+
+test("startRun refuses a learning object on a trigger's start and on a workflow revision, 422 at learning, before anything is stored: no run, no row naming one", async () => {
+  const store = await freshStore();
+  const refusedAt = async (start, said) => {
+    const error = await start.then(() => undefined, (thrown) => thrown);
+    assert.ok(error, `${said}: refused`);
+    assert.equal(error.status, 422, `${said}: ${error.message}`);
+    assert.deepEqual(error.extra?.fields?.map((one) => [one.field, one.reason]), [["learning", "not_an_option"]], `${said}: ${JSON.stringify(error)}`);
+  };
+  await refusedAt(startRun(store, learningDeps(), entryOf(), ASKS, { trigger: { id: "trg-1", firing_key: "fir-1" }, capped: true }), "a trigger's start");
+  const workflow = { id: "r1", agentId: "a1", kind: "workflow", body: { workflow: { v: 2, name: "w" } }, createdAt: 0 };
+  await refusedAt(startRun(store, learningDeps({ pinnedOf: async () => ({ revision: workflow, version: 1 }) }), entryOf(), ASKS), "a workflow revision's start");
+  assert.deepEqual((await store.runs.list({ agentId: "a1" })).map((run) => run.id), [], "no run made");
+  assert.equal(await store.settings.get(agentRunLearningKey("a1")), undefined, "no row names an asking run");
 });
 
 test("startRun records the server's learning off as no learning", async () => {

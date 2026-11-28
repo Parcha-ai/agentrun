@@ -165,6 +165,51 @@ export function learningSettingIssue(value: unknown, at = "learning"): string | 
   return undefined;
 }
 
+/** What is wrong with a run start's `learning` object (RunCreate.learning `{settings?}`: the run learns for its agent
+ *  with these loop numbers, whatever its revision says), each issue at its field; none when it is right. `settings` takes
+ *  what a definition's `learning` object takes (learningSettingIssue), never true or false. */
+export function runLearningIssues(value: Record<string, unknown>): { field: string; reason: string; message: string }[] {
+  const issues = Object.keys(value).filter((key) => key !== "settings").map((key) => ({ field: `learning.${key}`, reason: "not_allowed", message: `learning is {settings?}: it keeps no ${key}` }));
+  const { settings } = value;
+  if (settings === undefined) return issues;
+  if (!isLoop(settings)) return [...issues, { field: "learning.settings", reason: "wrong_type", message: `learning.settings is an object of the loop's numbers ({${LOOP_KEYS.map((key) => `${key}?`).join(", ")}}), as an agent definition's learning takes them` }];
+  const why = learningSettingIssue(settings, "learning.settings");
+  if (why === undefined) return issues;
+  const field = /^(learning\.settings(?:\.[a-z_]+)?)/.exec(why)?.[1] ?? "learning.settings";
+  return [...issues, { field, reason: "wrong_type", message: why }];
+}
+
+/** learning_needs_cap's words: a run start's `learning` object with no model_key or no max_cost_usd of its own. */
+export const RUN_LEARNING_NEEDS_CAP = "A run that asks to learn (learning: {settings}) spends its own model_key inside its own max_cost_usd, its learning work with it: send both, or send learning \"use\" or none.";
+
+/** learning_needs_cap's words for a message to a run that asked to learn: it brings no model_key, and the run holds none
+ *  (its last turn's end erased it), so its turn and its learning work would spend the server's key. */
+export const RUN_LEARNING_FOLLOW_UP_NEEDS_KEY = "This run asked to learn (learning: {settings}): it spends its own key alone, and its last turn's end erased it. Send model_key with the message (the run's own max_cost_usd still caps it), or start a new run.";
+
+/** learning_off's words: a run start's `learning` object on a server whose learning is off. */
+export const RUN_LEARNING_OFF = "Learning is off on this server.";
+
+/** The issue at `learning` for a learning object on a start a trigger makes (a firing's, or a launch hook host's
+ *  `trigger_firing`): only the direct run create takes it; a trigger's run learns as its revision says. */
+export const triggerLearningIssue = (): { field: string; reason: string; message: string; fix: string } => ({
+  field: "learning", reason: "not_an_option", message: "A run a trigger starts learns as its agent's revision says: only a direct start (POST /agents/{agent_id}/runs, no trigger_firing) asks to learn with its own settings.", fix: "Send learning \"use\", or none.",
+});
+
+/** The issue at `learning` for a learning object on a start of a workflow revision: a workflow's run learns nothing. */
+export const workflowLearningIssue = (): { field: string; reason: string; message: string; fix: string } => ({
+  field: "learning", reason: "not_an_option", message: "A workflow's run learns nothing: only a run of an agent (an agentic revision) asks to learn with its own settings.", fix: "Send no learning object.",
+});
+
+/** The loop numbers a run start's valid `learning` object asks for, as a revision keeps them (learningSettingOf): `{}`,
+ *  every default, when it names none. */
+export const runLearningSettingsOf = (value: { readonly settings?: unknown }): LearningLoop => learningSettingOf((value.settings ?? {}) as LearningLoop) as LearningLoop;
+
+/** The `learning` a run's loop reads (compile_after, the check's bar, the audit's numbers, the re-pick): the settings its
+ *  start asked to learn with (its launch's `learning.settings`, RunCreate `learning: {settings}`) when it gave them, else
+ *  its revision's definition's `learning`. */
+export const runLearningOf = (launch: { readonly learning?: { readonly settings?: LearningLoop } } | undefined, revisionBody: unknown): unknown =>
+  launch?.learning?.settings ?? (revisionBody as { learning?: unknown } | null | undefined)?.learning;
+
 /** A valid `learning` as a revision keeps it: an object's keys in one order, so two definitions that say the same are
  *  one body (agree_on's list as its owner gave it: its order is theirs). */
 export function learningSettingOf(value: LearningSetting): LearningSetting {
