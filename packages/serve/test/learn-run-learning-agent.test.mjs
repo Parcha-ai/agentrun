@@ -11,6 +11,8 @@
 //     on again with its settings;
 //   - a tie goes to the run: one that asks in the millisecond its agent's revision was saved is the newer;
 //   - an agent's purge takes the row naming its newest run that asked, another agent's row kept;
+//   - runs A, B and C ask in order and B and C are purged: the agent reads A's settings, each purge taking its run's
+//     name out of the row, the last one the row;
 //   - on a server whose learning is off, a run that asks is 400 learning_off in words, nothing stored, and capabilities
 //     say the server takes no learning object (`features.run_learning` false).
 // The audit's hold on the asking run's numbers is learn-audit-ledger.test.mjs's.
@@ -24,7 +26,7 @@ import { agent, follow, serve, withEnv } from "./support.mjs";
 
 const { auditLoopOfAgent } = await import("../dist/runner/audit.js");
 const { auditLoopOf } = await import("../dist/learning-setting.js");
-const { agentRunLearningKey } = await import("../dist/agent-run-learning.js");
+const { agentRunLearningKey, askedLearningOf } = await import("../dist/agent-run-learning.js");
 
 const KEY = `not-a-secret-${"agent-learning"}-41d7a0`;
 /** Every variable these tests set or clear: the server holds no model key of its own. */
@@ -185,6 +187,39 @@ test("an agent's purge takes the row naming its newest run that asked to learn; 
   assert.equal(deleted.status, 204, JSON.stringify(deleted.body));
   assert.equal(await store.settings.get(agentRunLearningKey("gone")), undefined, "the purged agent's row is gone");
   assert.deepEqual((await store.settings.get(agentRunLearningKey("kept")))?.runs?.map((one) => one.run), [asked.kept], "the other agent's row is as it was");
+});
+
+test("runs A, B and C ask to learn in that order and B and C are purged (DELETE /runs): the agent reads A's settings, never its revision's, and the row names only the asking runs that are there", { timeout: 60_000 }, async (t) => {
+  const { api, store } = await keyless(t, { runner: false });
+  await made(api, agent("plain"));
+  const key = agentRunLearningKey("plain");
+  const names = async () => (await store.settings.get(key))?.runs?.map((one) => one.run);
+  const asked = {};
+  for (const [who, compile_after] of [["A", 2], ["B", 3], ["C", 4]]) {
+    const res = await api("POST", "/agents/plain/runs", { input: { content: "Go." }, model_key: KEY, max_cost_usd: 1, learning: { settings: { compile_after } } });
+    assert.equal(res.status, 202, JSON.stringify(res.body));
+    asked[who] = res.body.run_id;
+    // Ended as a runner ends it: only a final run is purged.
+    await store.runs.update(await store.claim(res.body.run_id, "runner-test", { leaseMs: 60_000 }), { state: "ended" });
+    await sleep(5);
+  }
+  assert.deepEqual(await names(), [asked.C, asked.B, asked.A], "each asking run that is there is named, newest first");
+  assert.deepEqual(await askedLearningOf(store, "plain"), { compile_after: 4 }, "the agent reads C's settings");
+  const purged = async (who) => {
+    const res = await api("DELETE", `/runs/${asked[who]}`);
+    assert.equal(res.status, 204, `${who}'s DELETE: ${JSON.stringify(res.body)}`);
+  };
+  await purged("C");
+  assert.deepEqual(await names(), [asked.B, asked.A], "C's purge takes its name out");
+  assert.deepEqual(await askedLearningOf(store, "plain"), { compile_after: 3 }, "the agent reads B's settings");
+  await purged("B");
+  assert.deepEqual(await names(), [asked.A], "B's purge takes its name out");
+  assert.deepEqual(await askedLearningOf(store, "plain"), { compile_after: 2 }, "the agent reads A's settings, not its revision's");
+  const view = (await api("GET", "/agents/plain")).body;
+  assert.equal(typeof view.learning?.pending, "number", `its view says its learning on A's settings, its revision having none: ${JSON.stringify(view.learning)}`);
+  await purged("A");
+  assert.equal(await store.settings.get(key), undefined, "the last asking run's purge takes the row");
+  assert.equal((await api("GET", "/agents/plain")).body.learning, undefined, "no asking run is there: its revision's (none)");
 });
 
 test("on a server whose learning is off a run that asks to learn is 400 learning_off in words, nothing stored, and capabilities say the server takes no learning object", { timeout: 60_000 }, async (t) => {

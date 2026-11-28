@@ -749,7 +749,14 @@ test("startRun of a run that asks to learn names it before it is made; a start t
   assert.equal(await askedLearningOf(store, "a1"), undefined, "no settings from a run that is not there");
 });
 
-test("of two asking starts, the one that took the later time stays named though the earlier one writes last: its agent reads the later one's settings", async (t) => {
+/** Run `id` claimed, ended and purged from the store's rows (a tombstone kept), as a DELETE purges it, its name left in
+ *  its agent's row (the store's purge alone writes no setting). */
+async function purgedRun(store, id) {
+  await store.runs.update(await store.claim(id, "runner-a", { leaseMs: 30_000 }), { state: "ended" });
+  await store.runs.purge(id, { meters: null, spend: { usd: null }, learning: null });
+}
+
+test("of two asking starts, the one that took the later time is read though the earlier one writes last, and both are named: with the later one purged, its agent reads the earlier one's settings", async (t) => {
   // One clock for the starts and the store: the later start takes its time and writes first, then the earlier one
   // (its time taken before, on a slower server or a clock behind) writes its name after it.
   t.mock.timers.enable({ apis: ["Date"], now: 2_000_000 });
@@ -758,8 +765,24 @@ test("of two asking starts, the one that took the later time stays named though 
   t.mock.timers.setTime(1_000_000);
   const earlier = await startRun(store, learningDeps(), entryOf(), { ...ASKS, learning: { settings: { compile_after: 9 } } });
   assert.notEqual(earlier.id, later.id, "both runs were made");
-  assert.deepEqual(await store.settings.get(agentRunLearningKey("a1")), { runs: [{ run: later.id, at: 2_000_000 }] }, "the later start stays named, the earlier one never named under a later run that is there");
+  assert.deepEqual(await store.settings.get(agentRunLearningKey("a1")), { runs: [{ run: later.id, at: 2_000_000 }, { run: earlier.id, at: 1_000_000 }] }, "both asking runs that are there are named, newest first");
   assert.deepEqual(await askedLearningOf(store, "a1"), { compile_after: 2 }, "the agent reads the later start's settings");
+  await purgedRun(store, later.id);
+  assert.deepEqual(await askedLearningOf(store, "a1"), { compile_after: 9 }, "the later run purged: the agent reads the earlier one's, never its revision's");
+});
+
+test("a start takes out a name whose run was purged and keeps every other: a run that is there, and a start's whose run is not made yet", async (t) => {
+  t.mock.timers.enable({ apis: ["Date"], now: 1_000_000 });
+  const store = await freshStore();
+  const kept = await startRun(store, learningDeps(), entryOf(), { ...ASKS, learning: { settings: { compile_after: 2 } } });
+  t.mock.timers.setTime(2_000_000);
+  const gone = await startRun(store, learningDeps(), entryOf(), { ...ASKS, learning: { settings: { compile_after: 3 } } });
+  await purgedRun(store, gone.id);
+  // A start that named itself and has not made its run yet (its create still to come).
+  await noteRunLearning(store, "a1", "run-going", 3_000_000);
+  t.mock.timers.setTime(4_000_000);
+  const next = await startRun(store, learningDeps(), entryOf(), { ...ASKS, learning: { settings: { compile_after: 4 } } });
+  assert.deepEqual((await store.settings.get(agentRunLearningKey("a1")))?.runs?.map((one) => one.run), [next.id, "run-going", kept.id], "the purged run's name went; the run that is there and the start still going stay");
 });
 
 test("an asking retry under an origin key that already started a run gets that run, and the row names that run still: its agent reads its settings", async () => {
