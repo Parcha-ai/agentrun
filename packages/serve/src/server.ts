@@ -140,7 +140,7 @@ import { agentDeleting, answerOf, logged, purgedAgent } from "./agents.js";
 import { keepGrade } from "./runner/feedback-round.js";
 import { gradeRow, notAuditableOf } from "./runner/audit.js";
 import { auditsOffWords, auditWriterOf, isShadowRun, readAudits, servingLinesOf, shadowRunId } from "./learn/audit.js";
-import { auditLoopOf, COMPILE_AFTER_MAX, holdsReservedKey, RESERVED_SEGMENT, RUN_LEARNING_NEEDS_CAP, RUN_LEARNING_OFF, runLearningIssues } from "./learning-setting.js";
+import { auditLoopOf, COMPILE_AFTER_MAX, holdsReservedKey, RESERVED_SEGMENT, RUN_LEARNING_FOLLOW_UP_NEEDS_KEY, RUN_LEARNING_NEEDS_CAP, RUN_LEARNING_OFF, runLearningIssues, triggerLearningIssue } from "./learning-setting.js";
 import { agentRunLearningKey, askedLearningOf, learningOfAgentNow } from "./agent-run-learning.js";
 import { FINAL_STATES, type ListedFilter, RUN_CHANGES_PAGE, type RunChange, type RunChangeCursor } from "./store/store.js";
 import { championOf, forgetRunCopies, type Grade, GRADE_SOURCES, GRADES_KEPT, type GradeSource, gradeView, LABEL_MAX, promotionsOf, promotionsShown, servingOf, servingStateOf, shownDeep } from "./learn/promote.js";
@@ -4076,7 +4076,8 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
     store, agentId: entry.agent.id, context: ctx, log: (line) => void log?.(line),
     shown: () => learningShown(entry.agent.id),
     launchOf: async (input) => {
-      const settings = await askedLearningOf(store, entry.agent.id, entry.revision?.createdAt);
+      // An agent's run alone asks to learn (prepareLaunch refuses the object on a workflow's).
+      const settings = entry.revision?.kind === "agentic" ? await askedLearningOf(store, entry.agent.id, entry.revision.createdAt) : undefined;
       const { launch, revision } = await prepareLaunch(startDeps, entry, { input, ...(settings ? { learning: { settings: settings as Json } } : {}) });
       return { launch, revisionId: revision.id };
     },
@@ -4692,7 +4693,11 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
     }
     const owed = options.runKeys && revision ? keysOwed(revision, env, []) : [];
     const needsKey = handed.model === undefined && serverKeyMissing(env, target);
-    if (handed.mcp === undefined && handed.model === undefined && handed.keys === undefined && !needsKey && !owed.length) return undefined;
+    // A run that asked to learn with its own settings spends its own key alone, its learning work with it: a message that
+    // brings none, to a run whose key its last turn's end erased, would reopen it on the server's. Refused from inside the
+    // write, whatever key the server holds: 400 learning_needs_cap, nothing written, no claim.
+    const ownKeyOnly = handed.model === undefined && launch?.learning?.settings !== undefined;
+    if (handed.mcp === undefined && handed.model === undefined && handed.keys === undefined && !needsKey && !ownKeyOnly && !owed.length) return undefined;
     const origin = runModelOrigin(env);
     return (current) => {
       const opened = openRunLaunch(sealKey, run.id, current);
@@ -4700,6 +4705,7 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
       const mcp = handed.mcp ?? held.mcp;
       const model = handed.model !== undefined && origin ? { key: handed.model, origin } : held.model;
       const keys = handed.keys ?? held.keys;
+      if (!model && ownKeyOnly) throw new ApiError("learning_needs_cap", RUN_LEARNING_FOLLOW_UP_NEEDS_KEY);
       if (!model && needsKey) throw modelKeyRequired(true, env);
       const unpaid = owed.length && revision ? keysOwed(revision, env, Object.keys(keys ?? {})) : [];
       if (unpaid.length) throw keysOwedRefusal(unpaid);
@@ -4730,6 +4736,9 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
       // It starts on its trigger's target as a firing here would: on the agent's current revision, holding no computer.
       const fixed = HANDED_FIXED.filter((field) => body[field] !== undefined);
       if (fixed.length) throw invalid(fixed.map((field) => ({ field, reason: "not_allowed", message: `A run for a trigger firing starts on its trigger's target, on the agent's current revision and holding no computer: send it without ${field}.` })));
+      // It learns as its trigger's run does (its revision's learning): refused before its firing's room is held, nothing
+      // stored (prepareLaunch refuses it for every trigger start too).
+      if (isObject(body.learning)) throw invalid([triggerLearningIssue()]);
       const { trigger_firing: given, ...rest } = body;
       // The firing's room is checked and held as drive's is while its run is written; the firing is started with the run.
       const run = await triggers.handedStart(given, agentId, async (firing) => {
@@ -6191,7 +6200,8 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
         // came in while a DELETE ran waits for it and finds the agent gone, so nothing is written after its learning went.
         const kept = await runWrite(row.agentId, row.id, async () => {
           // Kept with what it asks of the run's learning (runner/feedback-round.ts): nothing, or a look-back.
-          // Its feedback round is a turn with no caller's model key: on the server's key for the run's route, else not opened.
+          // Its feedback round is a turn with no caller's model key: on the server's key for the run's route, else not opened
+          // (never for a run that asked to learn: it spends its own key alone, feedback-round.ts openFeedbackRound).
           // A purge of the run from another process, past the check above: the grade's write refuses it in its own
           // transaction (Store.learning changeRecords), nothing written, and it answers as a purged run's grade does.
           const graded = gradeView(await keepGrade(store, row.agentId, grade, typeof body.label === "string" ? body.label : undefined, (launch) => !serverKeyMissing(env, { kind: "agentic", model: launch.model, native: Boolean(launch.native) })).catch(async (error) => {

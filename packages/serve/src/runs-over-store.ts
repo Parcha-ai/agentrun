@@ -33,7 +33,7 @@ import { githubTargetOf } from "./github.js";
 import { type RepoBinding, repoOf } from "./run-repo.js";
 import { type HeldRefusal, type LaunchDisk, launchBody, readLaunchBody, sourceProjectOf, type RunLaunch } from "./run-launch.js";
 import { learningDiskOf } from "./learn/learning-of.js";
-import { type LearningLoop, runLearningSettingsOf } from "./learning-setting.js";
+import { type LearningLoop, runLearningSettingsOf, triggerLearningIssue, workflowLearningIssue } from "./learning-setting.js";
 import { noteRunLearning } from "./agent-run-learning.js";
 import { keyTargetOf, type ModelKeyTarget, modelKeyRequired, serverKeyMissing } from "./run-model-key.js";
 import { type ApprovalDecision, raiseFollowUpId, type RunMoment } from "./run-view.js";
@@ -607,18 +607,19 @@ export async function startRun(store: Store, deps: StartDeps, entry: AgentEntry,
   const target = keyTargetOf(launch, revision);
   keyedOrRefused(deps, target, sealed);
   const runId = (deps.newRunId ?? uuidv7)();
-  // A run that asks to learn is named its agent's newest that did, which its agent-level reads take the settings of
-  // (agent-run-learning.ts), BEFORE it is made: the store writes no settings row in the run's own transaction, so a name
-  // that fails to write refuses the start (the error answers, nothing made), never a run its agent reads nothing of. A
-  // start that then makes no run of this id puts the row it replaced back; a reader ignores a row whose run is not there.
-  const named = launch.learning?.settings ? await noteRunLearning(store.settings, entry.agent.id, runId, Date.now()) : undefined;
+  // A run that asks to learn is named among its agent's that did, whose newest that is there its agent-level reads take
+  // the settings of (agent-run-learning.ts), BEFORE it is made: the store writes no settings row in the run's own
+  // transaction, so a name that fails to write refuses the start (the error answers, nothing made), never a run its agent
+  // reads nothing of. A start that then makes no run of this id takes back its own name alone; a reader passes over a
+  // name whose run is not there.
+  const named = launch.learning?.settings ? await noteRunLearning(store, entry.agent.id, runId, Date.now()) : undefined;
   try {
     const labels = labelsOf(body.labels);
     return await withHeldFiles(store, deps, runId, entry.agent.id, revision, launch, (launch) => store.runs.create({ id: runId, agentId: entry.agent.id, revisionId: revision.id, expectedCurrent: entry.agent.currentRevision, ...(origin ? { origin } : {}), ...(labels ? { labels } : {}), ...(firing ? { firing } : {}) }, { body: launchBody(launch), ...(sealed ? { sealed: sealed(runId, launch, target) } : {}) }));
   } catch (error) {
     // A used origin key never makes a second run: the store refuses it (StoreConstraint) and writes nothing, so an
-    // origin retry lands here too. Put back only when no run of this id was made (an answer lost after its commit keeps
-    // its name).
+    // origin retry lands here too. Its name is taken back only when no run of this id was made (an answer lost after its
+    // commit keeps its name).
     if (named && (await store.runs.get(runId).then((row) => row === undefined, () => false))) await named.undo().catch(() => undefined);
     if (error instanceof RevisionMoved) throw new ApiError("precondition_failed", "The agent changed while this run was prepared. Start again using its current setup.");
     // Only another writer of the store got here first under the same origin key: its run is the one asked for.
@@ -831,12 +832,16 @@ export async function prepareLaunch(deps: StartDeps, entry: AgentEntry, body: Js
     throw deps.told(invalid(on ? await deps.explainRun(issues, body, on.revision) : issues));
   }
   if (body.quote_id !== undefined) throw unsupported("quotes", "This server has no billing, so it takes no quotes.");
+  // A learning object (`learning: {settings}`) is the direct run create's alone: a trigger's run learns as its revision
+  // says, and a workflow's learns nothing. Refused at `learning` before anything is made, never dropped after a 202.
+  if (isObject(body.learning) && trigger) throw invalid([triggerLearningIssue()]);
   // Each a ready file, before anything starts: checked ready here, then named in the launch (in order) for the runner to
   // copy into the run's work/inputs/ at its claim.
   const fileIds = Array.isArray(body.file_ids) ? (body.file_ids as string[]) : [];
   const pinned = await pinnedOf();
   if (!pinned) throw invalid([{ field: "revision", reason: "not_an_option", message: typeof body.revision === "string" ? `${body.revision} is not a revision of the agent ${entry.agent.id}` : `the agent ${entry.agent.id} has no current revision` }]);
   const { revision } = pinned;
+  if (isObject(body.learning) && revision.kind !== "agentic") throw invalid([workflowLearningIssue()]);
   const native = nativeOf(revision.body);
   if (native && !nativeOf(entry.revision?.body)?.connected) throw new ApiError("agent_not_runnable", "This native connection is disconnected. Reconnect its source project before starting any revision.");
   if (native && nativeRunOverrides(body).length) throw new ApiError("input_invalid", NATIVE_RUN_OVERRIDES_UNSUPPORTED);

@@ -224,7 +224,7 @@ test("an owner's replay of an agent whose definition has no learning, after a ru
   const launch = (await store.runs.launch(runs[0])).body;
   const asking = randomUUID();
   await store.runs.create({ id: asking, agentId: "source", revisionId: (await store.agents.get("source")).currentRevision }, { body: { ...launch, input: { content: "What is 9 plus 42?" }, learning: { ...launch.learning, settings } } });
-  await store.settings.put(agentRunLearningKey("source"), { run: asking, at: Date.now() });
+  await store.settings.put(agentRunLearningKey("source"), { runs: [{ run: asking, at: Date.now() }] });
   await follow(api, asking, ["completed"], { deadlineMs: 60_000 });
 
   const started = await replay();

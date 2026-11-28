@@ -163,7 +163,7 @@ test("a tie goes to the run: a run that asks to learn in the very millisecond it
   assert.equal(res.status, 202, JSON.stringify(res.body));
   const named = await store.settings.get(agentRunLearningKey("plain"));
   const revision = await store.agents.revision((await store.agents.get("plain")).currentRevision);
-  assert.deepEqual([named?.run, named?.at], [res.body.run_id, revision.createdAt], "the run was named in the millisecond the revision was saved");
+  assert.deepEqual(named, { runs: [{ run: res.body.run_id, at: revision.createdAt }] }, "the run was named in the millisecond the revision was saved");
   const view = (await api("GET", "/agents/plain")).body;
   assert.equal(typeof view.learning?.pending, "number", `a tie goes to the run: the agent learns (${JSON.stringify(view.learning)})`);
 });
@@ -178,13 +178,13 @@ test("an agent's purge takes the row naming its newest run that asked to learn; 
     asked[id] = res.body.run_id;
     // Ended as a runner ends it: a run of an agent being purged is final.
     await store.runs.update(await store.claim(res.body.run_id, "runner-test", { leaseMs: 60_000 }), { state: "ended" });
-    assert.equal((await store.settings.get(agentRunLearningKey(id)))?.run, res.body.run_id, `${id}'s asking run is named`);
+    assert.deepEqual((await store.settings.get(agentRunLearningKey(id)))?.runs?.map((one) => one.run), [res.body.run_id], `${id}'s asking run is named`);
   }
   assert.equal((await api("POST", "/agents/gone/archive")).status, 200);
   const deleted = await api("DELETE", "/agents/gone");
   assert.equal(deleted.status, 204, JSON.stringify(deleted.body));
   assert.equal(await store.settings.get(agentRunLearningKey("gone")), undefined, "the purged agent's row is gone");
-  assert.equal((await store.settings.get(agentRunLearningKey("kept")))?.run, asked.kept, "the other agent's row is as it was");
+  assert.deepEqual((await store.settings.get(agentRunLearningKey("kept")))?.runs?.map((one) => one.run), [asked.kept], "the other agent's row is as it was");
 });
 
 test("on a server whose learning is off a run that asks to learn is 400 learning_off in words, nothing stored, and capabilities say the server takes no learning object", { timeout: 60_000 }, async (t) => {

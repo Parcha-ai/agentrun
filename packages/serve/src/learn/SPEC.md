@@ -97,9 +97,13 @@ learning is on. Such a run's loop numbers are its start's settings when it gave 
 whose learning is off, the start is refused (`400 learning_off`). The agent's own reads (its pending count, the loop and
 promotions reads, an owner's replay, an audit's hold) take the newer of its newest asking run's settings (by its start)
 and its current revision's definition (by its save): a revision saved later wins, one with no learning reading as not
-learning, until another run asks (agent-run-learning.ts learningOfAgentNow). The asking run is named in its agent's
-settings row before it is made; a failed write refuses the start with nothing made, and a row whose run does not exist
-is ignored.
+learning, until another run asks (agent-run-learning.ts learningOfAgentNow). Every asking run is named in its agent's
+settings row (a list, newest start first, written by compare-and-swap) before it is made; a failed write refuses the
+start with nothing made. Reads take the newest named run that exists, so a start that makes no run takes back only its
+own name and never hides an older one, whatever the order of overlapping starts. A follow-up to an asking run brings
+its own `model_key` or is refused `400 learning_needs_cap` inside the write (server.ts messageSeal), and a grade opens no
+feedback round on it (runner/feedback-round.ts). The object on a trigger's start or a workflow revision's start is
+`422` at `learning`, before anything is stored.
 
 The compile turn is one more turn of a run's session at its end. It asks for the first workflow once the agent has its
 definition's (or the run's own settings') `learning.compile_after` completed runs of its own (20 by default; a run its learned workflow answered

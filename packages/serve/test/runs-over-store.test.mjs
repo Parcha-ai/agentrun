@@ -732,17 +732,20 @@ test("startRun of a run that asks to learn whose agent row can't be written refu
   assert.equal(await store.settings.get(agentRunLearningKey("a1")), undefined, "no row");
 });
 
-test("startRun of a run that asks to learn names it before it is made; a start that then makes no run puts the row it replaced back, and a row naming a run that does not exist reads as its revision's", async () => {
+test("startRun of a run that asks to learn names it before it is made; a start that then makes no run takes its own name back, and a name whose run is not there is passed over for the one before it, else its revision's", async () => {
   const store = await freshStore();
   const first = await startRun(store, learningDeps(), entryOf(), ASKS);
   const row = await store.settings.get(agentRunLearningKey("a1"));
-  assert.equal(row?.run, first.id, "the asking run is named");
-  // A start whose run is never made (its create refused): the row names the first run again.
+  assert.deepEqual(row?.runs?.map((one) => one.run), [first.id], "the asking run is named");
+  // A start whose run is never made (its create refused): its name goes, the first run's stays.
   const refusing = new Proxy(store, { get: (target, key) => (key === "runs" ? new Proxy(target.runs, { get: (runs, k) => (k === "create" ? async () => { throw new Error("create refused"); } : typeof runs[k] === "function" ? runs[k].bind(runs) : runs[k]) }) : Reflect.get(target, key)) });
   await assert.rejects(startRun(refusing, learningDeps(), entryOf(), { ...ASKS, learning: { settings: { compile_after: 7 } } }), /create refused/);
-  assert.deepEqual(await store.settings.get(agentRunLearningKey("a1")), row, "the row it replaced is back");
-  // A row naming a run that does not exist: the agent reads as its revision says.
-  await store.settings.put(agentRunLearningKey("a1"), { run: "no-such-run", at: Date.now() });
+  assert.deepEqual(await store.settings.get(agentRunLearningKey("a1")), row, "the row is as the first run left it");
+  // A newer name whose run does not exist: the agent reads the run named before it; with none before it, its revision.
+  const at = row.runs[0].at;
+  await store.settings.put(agentRunLearningKey("a1"), { runs: [{ run: "no-such-run", at: at + 1 }, ...row.runs] });
+  assert.deepEqual(await askedLearningOf(store, "a1"), { compile_after: 1 }, "the run named before the one that is not there");
+  await store.settings.put(agentRunLearningKey("a1"), { runs: [{ run: "no-such-run", at: at + 1 }] });
   assert.equal(await askedLearningOf(store, "a1"), undefined, "no settings from a run that is not there");
 });
 
@@ -755,7 +758,7 @@ test("of two asking starts, the one that took the later time stays named though 
   t.mock.timers.setTime(1_000_000);
   const earlier = await startRun(store, learningDeps(), entryOf(), { ...ASKS, learning: { settings: { compile_after: 9 } } });
   assert.notEqual(earlier.id, later.id, "both runs were made");
-  assert.deepEqual(await store.settings.get(agentRunLearningKey("a1")), { run: later.id, at: 2_000_000 }, "the later start stays named");
+  assert.deepEqual(await store.settings.get(agentRunLearningKey("a1")), { runs: [{ run: later.id, at: 2_000_000 }] }, "the later start stays named, the earlier one never named under a later run that is there");
   assert.deepEqual(await askedLearningOf(store, "a1"), { compile_after: 2 }, "the agent reads the later start's settings");
 });
 
@@ -764,7 +767,7 @@ test("an asking retry under an origin key that already started a run gets that r
   const first = await startRun(store, learningDeps(), entryOf(), ASKS, { origin: { key: "firing-asks" } });
   const again = await startRun(store, learningDeps(), entryOf(), { ...ASKS, learning: { settings: { compile_after: 7 } } }, { origin: { key: "firing-asks" } });
   assert.equal(again.id, first.id, "the retry gets the run the key started");
-  assert.equal((await store.settings.get(agentRunLearningKey("a1")))?.run, first.id, "the row names that run, never the retry's id no run has");
+  assert.deepEqual((await store.settings.get(agentRunLearningKey("a1")))?.runs?.map((one) => one.run), [first.id], "the row names that run, never the retry's id no run has");
   assert.deepEqual(await askedLearningOf(store, "a1"), { compile_after: 1 });
 });
 

@@ -5100,20 +5100,25 @@ A run can also ask for it at its start (`POST /v2/agents/{id}/runs`, the field `
 - `{"settings": {...}}` (`capabilities.features.run_learning`): the run learns for its agent with those loop numbers,
   whatever its revision's `learning` says, one that says none included. `settings` takes what a definition's `learning`
   object takes (`compile_after`, `agree_min`, `audit_every`, ...), each left out at its default. The numbers stand for
-  that run: when its job compiles, the bar its check passes, how often its served answer is audited. A follow-up keeps
-  them. It must bring its own `model_key` and `max_cost_usd`, else `400 learning_needs_cap` and nothing starts or is
-  stored, since all of its learning work spends that key inside that cap: the compile turn inside its claim, a check's
-  replay runs on their share of what the cap leaves, and an audit's shadow on what is left after that. A replay or a
-  shadow that does not fit is dropped before it starts, nothing spent, and says so in words in the run's
-  `learning_work.dropped` and in a `learning` row of its timeline. On a server whose learning is off the object is
+  that run: when its job compiles, the bar its check passes, how often its served answer is audited. The start must
+  bring its own `model_key` and `max_cost_usd`, else `400 learning_needs_cap` and nothing starts or is stored, since all
+  of its learning work spends that key inside that cap: the compile turn inside its claim, a check's replay runs on
+  their share of what the cap leaves, and an audit's shadow on what is left after that. A replay or a shadow that does
+  not fit is dropped before it starts, nothing spent, and says so in words in the run's `learning_work.dropped` and in a
+  `learning` row of its timeline. A follow-up keeps the numbers and spends its own key alone: once the run's turn ended
+  (which erases its key), a message to it must bring `model_key` (the run's `max_cost_usd` still caps it), else
+  `400 learning_needs_cap` and nothing is written, whatever key the server holds; a grade's words open no feedback round
+  on it. On a server whose learning is off the object is
   `400 learning_off` ("Learning is off on this server."), nothing stored, and `features.run_learning` is `false`. Once
   a run asked, its agent's own learning reads take the newer of its newest run that asked (from its start) and its
   current revision (from its save): the agent's `learning.pending`, its learning loop and promotions reads, an owner's
   replay and an audit's hold. So an agent whose definition has no learning reads as learning while its runs learn, a
   revision saved after that run wins (one saying `learning: false` reads as not learning), and the next run that asks
   wins again. The ask is recorded for the agent before the run is made: if that write fails the start is refused with a
-  5xx and nothing is made. An inline run (`POST /v2/runs`) takes
-  `"use"` alone, and a run a trigger starts keeps its revision's learning.
+  5xx and nothing is made. Of starts that overlap, the agent reads the newest whose run was made; one that makes no run
+  never hides the one before it. An inline run (`POST /v2/runs`) takes `"use"` alone. The object on a start a trigger
+  makes (a launch hook host's `trigger_firing`) or on a workflow revision's is `422` at `learning`, nothing stored: a
+  run a trigger starts keeps its revision's learning, and a workflow's run learns nothing.
 
 An agent learns two things. Its owner's corrections: the words they give after a run (a grade's, or a message after
 the job's first) become one line of the agent's `corrections.md`, and every later run reads the file whole. And its
