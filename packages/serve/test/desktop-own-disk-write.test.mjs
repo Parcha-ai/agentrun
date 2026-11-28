@@ -16,6 +16,8 @@ import { join } from "node:path";
 import { after, test } from "node:test";
 import { BACKGROUND_CONTEXT as ctx } from "@earendil-works/chord/context";
 import { readBackOf } from "@parcha/agentrun-computer";
+import { HOST_RESULT_MAX_CHARS } from "@parcha/agentrun-kernel";
+import { boundTo } from "@parcha/agentrun-kernel/process";
 import { localWorkspace, runTools } from "../dist/workspace/index.js";
 import { fakeComputer } from "./workspace-fake-computer.mjs";
 
@@ -165,6 +167,31 @@ test("on a desktop with exec off, a finished script's answer tells the file it w
   assert.equal(py.text, `saved\n${OWN_DISK} ${KEEP}`);
   assert.equal(existsSync(join(runFolder, NAME)), false, "the run's files never get it");
   assert.ok(existsSync(join(desktopDisk, NAME)), "it is on the desktop's own disk");
+  await run.end();
+});
+
+test(`on a desktop with exec off, a script whose own output alone runs past the bound keeps the write's words through the cut, at ${HOST_RESULT_MAX_CHARS} characters and at a small window's bound, finished or failed, in JavaScript and in Python`, async () => {
+  const { run } = await execOff();
+  const script = codemodeOver(run, run.hostTools(run.kindTools, { writes: true }));
+  const write = `await computer.files.write('/workspace/${NAME}', ${JSON.stringify(DATA)});`;
+  const pyWrite = PY_SCRIPT.replace('\nreturn "saved"', "");
+  const LONG = HOST_RESULT_MAX_CHARS + 10_000;
+  const answers = {
+    "finished JavaScript": await script(`${write}\nreturn 'x'.repeat(${LONG});`),
+    "finished Python": await script(`${pyWrite}\nreturn "x" * ${LONG}`, "python"),
+    "failed JavaScript": await script(`${write}\nconsole.log('x'.repeat(${LONG}));\nthrow new Error('then it broke');`),
+    // Python's print stops at the host's bound itself: under it here, past the small window's.
+    "failed Python": await script(`${pyWrite}\nprint("x" * ${HOST_RESULT_MAX_CHARS - 10_000})\nraise ValueError("then it broke")`, "python"),
+  };
+  for (const [what, answer] of Object.entries(answers)) {
+    assert.equal(answer.isError, what.startsWith("failed") ? true : undefined, `${what}: ${answer.text.slice(-300)}`);
+    assert.ok(answer.text.length > 2_000, `${what}: its output alone runs past the small window's bound`);
+    for (const max of [HOST_RESULT_MAX_CHARS, 2_000]) {
+      const { text } = boundTo(answer.text, max, { error: Boolean(answer.isError) });
+      assert.ok(text.length <= max, `${what}, held to ${max}`);
+      assert.ok(text.includes(`${OWN_DISK} ${KEEP}`), `${what}, held to ${max}: the write's words survive the cut: ${text.slice(0, 300)} … ${text.slice(-300)}`);
+    }
+  }
   await run.end();
 });
 

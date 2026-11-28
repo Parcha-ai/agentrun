@@ -30,6 +30,7 @@ const { adapterRunGate } = await import("../dist/runner/adapter-run-spec.js");
 const { sendCommand } = await import("../dist/runner/commands.js");
 const { servedTimelineRows } = await import("../dist/run-timeline-served.js");
 const { INTERRUPTED_TEXT } = await import("@parcha/agentrun-kernel/kernel");
+const { HOST_RESULT_MAX_CHARS } = await import("@parcha/agentrun-kernel");
 const { DENIED_OPENING, REFUSAL_OPENINGS } = await import("../dist/refusal-words.js");
 const TIMING = { ...STEADY_LEASE, pollMs: 20, commandPollMs: 30 };
 const quiet = { beforeIntent: async () => {}, beforeResult: async () => {} };
@@ -440,6 +441,16 @@ test("on a desktop with exec off (no run folder mounted), a finished script's co
   assert.equal(result.isError, false, result.text);
   assert.equal(result.text, `saved\n${OWN_DISK_NOTES}`, "what the script returned, then where its file went");
   assert.equal(methodsOf(computer).filter((method) => method === "files.write").length, 1, "the file was written once");
+});
+
+test("on a desktop with exec off, a finished script whose own output alone runs past the host's bound reaches the model cut, with its file write's words kept", async (t) => {
+  const { run, tools } = await desktop({ more: ["exec", "files"], exec: false, writes: true });
+  const script = `await computer.files.write('/workspace/notes.txt', 'Pears: 41');\nreturn 'x'.repeat(${HOST_RESULT_MAX_CHARS + 10_000});`;
+  const { requests } = await codemodeRun(t, [{ call: CODEMODE, args: { script } }, { say: "done" }], tools, () => "allow", undefined, { computer: run.computer });
+  const result = lastResult(requests);
+  assert.equal(result.isError, false, result.text.slice(-300));
+  assert.match(result.text, /\[cut at \d+ of \d+ characters\]$/, `the answer was cut: ${result.text.slice(-300)}`);
+  assert.ok(result.text.includes(OWN_DISK_NOTES), `the write's words survive the cut: ${result.text.slice(0, 400)}`);
 });
 
 test("on a vendor's desktop (no run folder mounted), a script stopped by a refusal after a file write tells the write's words once: in the stopped call's line, never again after it", async (t) => {
