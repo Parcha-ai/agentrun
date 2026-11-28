@@ -1,8 +1,8 @@
 // `npx @parcha/agentrun agents list`: the server's API from the terminal. Every command is an operation of the server's
 // OpenAPI document, read from the generated table (commands.generated.mjs); nothing here is written per command. Waiting for
-// a run and following it live (runs start --wait, runs wait, runs timeline --follow) are follow.mjs's; the commands that
-// read a secret from stdin (login, logout) are login.mjs's, skill install is skill.mjs's, and template
-// validate and template eval, which check and run a package folder on this machine, are template.mjs's, harness install
+// a run and following it live (runs start --wait, runs message --wait, runs wait, runs timeline --follow) are
+// follow.mjs's; the commands that read a secret from stdin (login, logout) are login.mjs's, skill install is skill.mjs's,
+// and template validate and template eval, which check and run a package folder on this machine, are template.mjs's, harness install
 // (the harness its owner installs: goose) is harness.mjs's, and service
 // (AgentRun as a launchd or systemd user service) and stop (the AgentRun the installer started in the background) are
 // service.mjs's, doctor (how this AgentRun is set up, read-only) is doctor.mjs's, export (an agent written as a template
@@ -16,7 +16,7 @@ import { homedir, constants as osConstants } from "node:os";
 import { delimiter, isAbsolute, join, resolve, win32 } from "node:path";
 import { parseArgs } from "node:util";
 import { COMMANDS, SECRET_ROUTES } from "./commands.generated.mjs";
-import { ALL, FLAGS, MAX_PAGES, REQUEST_MS, WAIT, followTimeline, timerMs, waitRun } from "./follow.mjs";
+import { ALL, FLAGS, MAX_PAGES, REQUEST_MS, WAIT, followTimeline, timelineMark, timerMs, waitRun } from "./follow.mjs";
 import { guarded, refusalExit } from "./login.mjs";
 import { LOCAL } from "./local.mjs";
 import { apiBase, checkedBase } from "./target.mjs";
@@ -82,8 +82,9 @@ const HELP = () => {
     "Output: the response's JSON on stdout, a file's bytes as they are; an error's on stderr. Exit codes: 0 ok, 1 the",
     "server refused, 2 bad usage (a bad base URL among it), 3 the server cannot be reached, 4 no token, the token was",
     "refused, or the config file, the server's record or its token file was refused, 5 the server does not offer the",
-    "command here (501, unsupported_here; the error says why). runs wait and runs start --wait print the run once it",
-    "ends or waits on a person: 0 completed, 1 failed, cancelled or --timeout passed (it goes on),",
+    "command here (501, unsupported_here; the error says why). runs wait, runs start --wait and runs message --wait",
+    "print the run once it ends or waits on a person (runs message --wait and runs wait --message MESSAGE_ID once the",
+    "message's own turn does): 0 completed, 1 failed, cancelled or --timeout passed (it goes on),",
     "8 it waits on a person (a question, its spend cap, a stopped turn, a paused workflow). runs timeline --follow prints",
     "the timeline's pages as they come, one JSON object per line, until the run ends: 0 completed, 1 failed or cancelled.",
   ].join("\n");
@@ -390,15 +391,39 @@ function timeoutOf(value) {
 /** A run id goes whole into one path segment (encoded); one that fetch would read as no segment or a step up is none. */
 const runIdOk = (id) => typeof id === "string" && !["", ".", ".."].includes(id);
 
-/** `runs wait RUN_ID [--timeout SECONDS]`. */
+/** A message id as `runs wait --message` takes it and prints it back: visible ASCII, no space, at most 256 characters. */
+const messageIdOk = (id) => typeof id === "string" && /^[\x21-\x7e]{1,256}$/.test(id);
+
+/** `runs wait RUN_ID [--timeout SECONDS] [--message MESSAGE_ID]`. */
 async function wait(argv, env, io) {
-  const { values, positionals } = parse(argv, { ...GLOBAL, timeout: { type: "string" } });
+  const { values, positionals } = parse(argv, { ...GLOBAL, timeout: { type: "string" }, message: { type: "string" } });
   if (values.help) return io.stdout.write(`${helpOf(WAIT, WAIT.help)}\n`), 0;
   const args = positionals.slice(WAIT.command.length);
   if (args.length !== 1) throw usageError(`${helpOf(WAIT, WAIT.help)}\n\n${usageOf(WAIT)} takes 1 argument, given ${args.length}.`);
   if (!runIdOk(args[0])) throw usageError(`${usageOf(WAIT)}: RUN_ID may not be empty, . or ..`);
+  if (values.message !== undefined && !messageIdOk(values.message)) throw usageError(`${usageOf(WAIT)}: --message takes a message id, the message_id runs message answers.`);
   const timeout = timeoutOf(values.timeout);
-  return waitRun(clientOf(targetOf(values, env), io), args[0], timeout);
+  return waitRun(clientOf(targetOf(values, env), io), args[0], timeout, values.message === undefined ? undefined : { message: values.message });
+}
+
+/** `runs message RUN_ID ... --wait`: the timeline read to its end first (timelineMark), then the message sent, then its
+ *  turn waited for (waitRun with the message's id and that mark), all within --timeout when it is given, else each
+ *  request as one of the wait's is. The message's answer is not printed: the run is, as runs wait prints it. */
+async function messageAndWait(client, req, runId, timeout) {
+  const deadline = timeout === undefined ? Infinity : Date.now() + timeout;
+  const mark = await timelineMark(client, runId, deadline);
+  if (mark.code !== undefined) return mark.code;
+  if (mark.late) return client.io.stderr.write(`The run's timeline was not read within ${timeout / 1000} s; the message was not sent.\n`), 1;
+  const bound = timeout === undefined ? REQUEST_MS : Math.max(1, deadline - Date.now());
+  const sent = await request(client, { ...req, signal: AbortSignal.timeout(timerMs(bound)) });
+  if (sent.late) {
+    const said = `The server did not answer the message within ${bound / 1000} s; it may have taken it: look for it with \`agentrun runs timeline ${runId}\`.`;
+    if (timeout === undefined) throw new Exit(3, said);
+    return client.io.stderr.write(`${said}\n`), 1;
+  }
+  if (sent.code !== undefined) return sent.code;
+  const message = jsonOf(sent.bytes)?.value?.message_id;
+  return waitRun(client, runId, timeout === undefined ? undefined : Math.max(1, deadline - Date.now()), { message: messageIdOk(message) ? message : undefined, mark: mark.value });
 }
 
 const parse = (argv, options) => {
@@ -513,6 +538,7 @@ async function command(entry, argv, env, io) {
     if (code === 0 && notice) io.stderr.write(`${notice}\n`);
     return code;
   }
+  if (entry.operationId === "sendMessage") return messageAndWait(client, req, args[0], timeout);
   // The start is bounded as the wait is: by --timeout, which the wait then has what is left of, else as one of the
   // wait's requests is.
   const began = Date.now();
