@@ -13,6 +13,7 @@ import { agent, follow, runDir, scratch, serve, withEnv } from "./support.mjs";
 import { fauxTable } from "./fixtures/faux-table.mjs";
 
 const SYSTEM = new URL("./fixtures/faux-system.mjs", import.meta.url).pathname;
+const { learningOffWords } = await import("../dist/refusal-words.js");
 const CORRECTIONS = "- Answer in tables.\n- Quote the page each figure came from.\n";
 /** The learning as a run's merge would leave it: two of the owner's corrections. */
 const MAIN = { "corrections.md": CORRECTIONS };
@@ -135,10 +136,12 @@ test("learning is off unless the agent says so: an agent that leaves it out, or 
   }
 });
 
-test("the server's switch off: an agent that says learning: true learns nothing, as one that is off, and capabilities say off; a value that is not on or off refuses the start", { timeout: 120_000 }, async (t) => {
+test("the server's switch off: an agent that says learning: true saves with a warning that its runs learn nothing, learns nothing, as one that is off, and capabilities say off; a value that is not on or off refuses the start", { timeout: 120_000 }, async (t) => {
   const { api, data } = await serve(t, { faux: SYSTEM, learning: "off" });
   assert.equal((await api("GET", "/capabilities")).body.features.learning, "off");
-  assert.equal((await api("POST", "/agents", agent("muted", { learning: true, instructions: "Answer the question." }))).status, 201);
+  const made = await api("POST", "/agents", agent("muted", { learning: true, instructions: "Answer the question." }));
+  assert.equal(made.status, 201);
+  assert.deepEqual(made.body.warnings, [{ field: "definition.learning", reason: "not_allowed", message: learningOffWords }], JSON.stringify(made.body.warnings));
   const { runId, prompt } = await ran(api, "muted");
   await learnsNothing(api, data, "muted", runId, prompt);
   const dir = await scratch(t);
