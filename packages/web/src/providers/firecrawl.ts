@@ -2,7 +2,7 @@
 // each one paid request (fees.ts firecrawlFeeOf) through the run's Pay, on a bearer token. Its settings are typed, each
 // with a default (FIRECRAWL_DEFAULTS); a setting it does not take is refused when the Web is made. A 401 refuses the key
 // for the run; a 403 refuses one request only (Firecrawl answers it for a page, as for a prompt injection it found).
-import { firecrawlChargeOf, firecrawlFeeOf, type Pay } from "../fees.js";
+import { firecrawlChargeOf, firecrawlFeeOf, firecrawlFitOf, type Pay } from "../fees.js";
 import { clip, markdownRead, type Read, TITLE_CAP } from "../page.js";
 import { defineProvider, type ProviderRun, settingsOf } from "../provider.js";
 import { type Failed, failed, failure, type Hit, type Limit, retryAfterMs, type SearchAsk, type Searched, searchArgs, snippetOf, waitOf } from "../search.js";
@@ -20,7 +20,8 @@ export const FIRECRAWL_KEYED_MS = 60_000;
  *  - `country`: the country a search is made from, ISO 3166-1 alpha-2; unset, Firecrawl's own (US);
  *  - `highlights`: each result's description is its query-relevant highlight; unset, Firecrawl's own (true);
  *  - `pdfMaxPages`: the most pages of a PDF a web_fetch parses, and is held for (1 credit a page), 1 to 10,000; unset,
- *    no cap: a PDF is read whole, and a fetch is held at Firecrawl's most, 10,000 pages (fees.ts firecrawlFeeOf). */
+ *    no cap: a PDF is read whole, and a fetch is held at Firecrawl's most, 10,000 pages (fees.ts firecrawlFeeOf). A run
+ *    whose cap has less than that hold left holds what it has left and asks only the pages that buys (firecrawlFitOf). */
 export type FirecrawlSettings = {
   onlyMainContent?: boolean;
   maxAgeMs?: number;
@@ -51,7 +52,7 @@ export function firecrawlSettingsProblems(settings: unknown): string[] {
 }
 
 /** Firecrawl on `apiKey`, each request paid through `pay`. */
-export const firecrawlClient = (apiKey: string, send: typeof fetch = fetch, pay?: Pay, base: string = FIRECRAWL_API_URL): Keyed => keyedClient({ who: "Firecrawl", base, headers: { authorization: `Bearer ${apiKey}` }, feeOf: firecrawlFeeOf, chargeOf: firecrawlChargeOf, timeoutMs: FIRECRAWL_KEYED_MS, refuseOn: [401] }, send, pay);
+export const firecrawlClient = (apiKey: string, send: typeof fetch = fetch, pay?: Pay, base: string = FIRECRAWL_API_URL): Keyed => keyedClient({ who: "Firecrawl", base, headers: { authorization: `Bearer ${apiKey}` }, feeOf: firecrawlFeeOf, chargeOf: firecrawlChargeOf, fitOf: firecrawlFitOf, timeoutMs: FIRECRAWL_KEYED_MS, refuseOn: [401] }, send, pay);
 
 /** How many of a search's queries Firecrawl is sent: one request each, at once. */
 export const FIRECRAWL_QUERIES_MAX = 3;

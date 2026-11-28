@@ -92,6 +92,9 @@ export interface ToolCapRequest {
   readonly holdUsd: number;
   /** Why it is held at that: "its quote", "the allowance". */
   readonly basis: string;
+  /** The least it may be sent at (a scrape asking fewer pages), and why: with it, a call `holdUsd` does not fit is held
+   *  at what the cap has left, when that holds the least, and its sender asks no more than that buys. */
+  readonly least?: { readonly usd: number; readonly basis: string };
 }
 
 export type CapRequest = ModelCapRequest | ToolCapRequest | DecisionCapRequest;

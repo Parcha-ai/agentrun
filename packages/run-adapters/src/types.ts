@@ -207,8 +207,10 @@ export interface ModelRequest {
    *  cost after its calls, Codex starts a call with its response open), so the call never waits on it (runBooking).
    *  Not written on its record. `reported`: what it is settled at is the provider's own figure for the call (its answer
    *  says what it charged), not a price this server set; written on its record, so a read of the booking can say how a
-   *  charge's figure was reached. */
-  paid?: { name: string; basis: string; call?: string; charged_by?: string; tool?: string; tag?: string; owed?: true; hold?: true; ref?: string; under?: string; reported?: true };
+   *  charge's figure was reached. `least`: the least it may be sent at (a scrape asking fewer pages) and why: a fee
+   *  that does not fit is held at what the cap has left when that holds the least (its admission's hold says what was
+   *  held), and its sender asks no more than that buys. Not written on its record: the record's hold is the hold. */
+  paid?: { name: string; basis: string; call?: string; charged_by?: string; tool?: string; tag?: string; owed?: true; hold?: true; ref?: string; under?: string; reported?: true; least?: { usd: number; basis: string } };
   /** A side call, never its turn's own: on another model than the session's (a client's title, a summary), or the
    *  host's own request beside the harness's (`host`). */
   side?: true;
