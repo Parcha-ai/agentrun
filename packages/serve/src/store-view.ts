@@ -18,7 +18,7 @@ import { COMPUTER_UNAVAILABLE_CODE, lostEndMessage } from "./computer-lost.js";
 import { refusedEndMessage, RUNNER_REFUSED_CODE } from "./runner/presence.js";
 import { launchOf } from "./handed-values.js";
 import { learningStartOf, RUN_TITLE_CHARS, type RunLaunch, seedFailed } from "./run-launch.js";
-import { forgetPersonText, PERSON_CUT, personClean, personText } from "./person-text.js";
+import { forgetPersonText, PERSON_CUT, personClean, titleHeadHeld } from "./person-text.js";
 import {
   momentOf,
   type Pending,
@@ -108,9 +108,6 @@ export interface ViewDeps {
    *  the reads that answer a run as a whole pass it (a run's own read, its archive): absent, the view has no `recordings`,
    *  so a list, a poll or a status read opens no file. */
   readonly recordings?: (agentId: string, runId: string, endedAt: number | null) => Promise<RecordingView[]>;
-  /** False: a person's words (the run's title and input) as the held-value cut leaves them, uncut by the scrubber
-   *  (person-text.ts), for the export, which scrubs every string of a run itself and can restore what it cut. */
-  readonly personCut?: boolean;
 }
 
 /** A run that has ended reads one of these (the old RunRow state → the v2 status: an escalation is a completion with a
@@ -915,14 +912,14 @@ async function viewOfRun(store: Store, runId: string, deps: ViewDeps, run: Store
     state,
     // A withheld run's title is a short fixed line (WITHHELD_TITLE), never its stored title: the title can repeat the
     // sign-in this server can't read back to cut, so it is not served. The full withheld sentence is in error and review.
-    // Then cut as a person's words are (person-text.ts: the scrubber, as the export cuts it), as lines flattened onto one.
-    title: unshown ? WITHHELD_TITLE : deps.personCut === false ? shownWords(launch?.title ?? "") : await personText(store, runId, shownWords(launch?.title ?? ""), { held: values, flattened: true, ...(titleClipped(launch?.title ?? "") ? { capped: "…" } : {}) }, run.since),
+    // A title its cap cut holds back the head of a held value the cap split (person-text.ts titleHeadHeld): what a person
+    // said is held, and their first message is the title.
+    title: unshown ? WITHHELD_TITLE : shownWords(titleHeadHeld(launch?.title ?? "", titleClipped(launch?.title ?? ""), values)),
     // The input the run was started with, as its launch keeps it, whole (never the first message the timeline caps): what
     // "Run again" sends again. Null when the cut a run's words get would change it (inputWhole: a held value, a long run
-    // with no whitespace), or when the scrubber would cut any of it (personClean: what the export cuts; the export's own read
-    // skips this and scrubs it), for a withheld
-    // run, and for one whose launch holds no input object.
-    input: !unshown && isObject(launch?.input) && inputWhole(store, runId, launch?.input, values, run.since) && (deps.personCut === false || (await personClean(store, runId, launch?.input, values, run.since))) ? launch?.input : null,
+    // with no whitespace), or when the scrubber would cut any of it (personClean: a run whose message held a secret-shaped
+    // value offers no input back), for a withheld run, and for one whose launch holds no input object.
+    input: !unshown && isObject(launch?.input) && inputWhole(store, runId, launch?.input, values, run.since) && (await personClean(store, runId, launch?.input, run.since)) ? launch?.input : null,
     file_ids: [...(launch?.files ?? [])],
     place: launch?.place ?? { mode: "runner" },
     // The runner holding the run now, when one does (a running run with a live claim): its id, the claim's count (up one each

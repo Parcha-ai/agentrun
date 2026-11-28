@@ -10,7 +10,6 @@ import type { TimelineEvent } from "./timeline/index.js";
 import type { IncomingMessage, ServerResponse } from "node:http";
 import { ApiError } from "./errors.js";
 import { GRAPH_CACHE_BYTES, PartCache, servedGraphView } from "./graph-served.js";
-import { personText } from "./person-text.js";
 import { runGraph } from "./graph-view.js";
 import { checkedPath, decodedPath } from "./home-path.js";
 import { CUT_MS, cutInWorker, CutUnserved } from "./cut-pool.js";
@@ -23,7 +22,7 @@ import { cutsAsText, entryAt, listFiles, RUN_FILE_CUT_MAX, sendFile, type FileVi
 import { typeOf } from "./file-types.js";
 import { readLaunchBody } from "./run-launch.js";
 import { costIsBooked } from "./runner/metrics.js";
-import { runEntries, runTimeline, servedSince } from "./store-reads/journal.js";
+import { runEntries, runTimeline } from "./store-reads/journal.js";
 import type { RunStated } from "./store-view.js";
 import { StoreLaunchMissing, type Store } from "./store/index.js";
 import { isUnavailable, type Plane, recheckPlane, whyUnavailable } from "./tool-plane.js";
@@ -233,12 +232,10 @@ const graphParts = new PartCache(GRAPH_CACHE_BYTES);
 
 /** A workflow run's graph (getRunGraph): its nodes, decisions and calls, from its journal over the store (graph-view's
  *  runGraph, the store path). An agentic run has none (404, the route's words); a run whose output is withheld is refused
- *  (403 WITHHELD_SIGN_IN), as the route refused it, before anything of it is served. `personCut` false: its map labels
- *  uncut by the scrubber, for the export, which scrubs every string of it itself. */
-export async function runGraphView(store: Store, runId: string, deps: RunReadsDeps, personCut = true): Promise<Record<string, unknown>> {
+ *  (403 WITHHELD_SIGN_IN), as the route refused it, before anything of it is served. */
+export async function runGraphView(store: Store, runId: string, deps: RunReadsDeps): Promise<Record<string, unknown>> {
   // The run's facts, never its served view: the view serves the run's words (its output, its title), each a redaction
   // pass on every read, and the graph needs none of them. Its own parts are redacted once per held set (servedGraphView).
-  const since = servedSince(store);
   const facts = await deps.runFacts(store, runId);
   if (!facts) throw new ApiError("not_found", `There is no run ${runId}.`);
   if (facts.kind !== "workflow") throw new ApiError("not_found", `the run ${runId} is an agentic run; only a workflow run has a graph`);
@@ -258,7 +255,7 @@ export async function runGraphView(store: Store, runId: string, deps: RunReadsDe
   // servedPart, and every other field (its workflow, its structure, any added later) whole.
   const cut = await deps.cutValues(store, runId);
   if (cut === "unreadable") throw new ApiError("forbidden", WITHHELD_SIGN_IN);
-  const graph = await runGraph({
+  return servedGraphView(await runGraph({
     run: { id: runId, agent: facts.agentId, revision: facts.revision, status, paused: status === "paused", startedAt: facts.createdAt, endedAt: facts.endedAt },
     ended,
     workflow,
@@ -271,31 +268,7 @@ export async function runGraphView(store: Store, runId: string, deps: RunReadsDe
     llmRead: booked ? Number.MAX_SAFE_INTEGER : 0,
     store,
     context: deps.context,
-  });
-  // A map's item labels are read from the run's input, a person's words: each cut whole by the scrubber too (person-text.ts),
-  // after the held-value cut, before servedGraphView cuts it at LABEL_SHOWN. The export reads them uncut: it scrubs them.
-  const labelled = personCut ? { ...graph, nodes: await labelsCut(graph.nodes, (label) => personText(store, runId, label, { held: cut.values, heldFirst: true }, since)) } : graph;
-  return servedGraphView(labelled, cut.values, graphParts);
-}
-
-/** The graph's nodes with each map item's label as `cut` gives it; everything else as it is. */
-async function labelsCut(nodes: unknown, cut: (label: string) => Promise<string>): Promise<unknown> {
-  if (nodes === null || typeof nodes !== "object" || Array.isArray(nodes)) return nodes;
-  const out: Record<string, unknown> = {};
-  for (const [path, node] of Object.entries(nodes)) {
-    const items = (node as { items?: unknown } | null)?.items;
-    if (!Array.isArray(items)) {
-      out[path] = node;
-      continue;
-    }
-    const cutItems: unknown[] = [];
-    for (const item of items) {
-      const label = (item as { label?: unknown } | null)?.label;
-      cutItems.push(typeof label === "string" ? { ...(item as object), label: await cut(label) } : item);
-    }
-    out[path] = { ...(node as object), items: cutItems };
-  }
-  return out;
+  }), cut.values, graphParts);
 }
 
 const sleep = (ms: number): Promise<void> => new Promise((resolve) => { const t = setTimeout(resolve, Math.max(0, ms)); t.unref?.(); });

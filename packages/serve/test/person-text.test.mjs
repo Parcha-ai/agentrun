@@ -1,137 +1,150 @@
-// The one cut of a person's words on every read (person-text.ts): the scrubber's cut mode after the run's held-value cut.
-// A text a cap cut holds back the word the cap split, which may be a key's head no rule reads as one; each text is cut
-// once per held set and reading, and a purge or a purge's overtaken read keeps none of it; a run list built before this
-// cut is built again. Every value is synthetic, made fresh.
+// What the scrubber cuts of what a person said is held for the run's reads (person-text.ts): the person's texts are the
+// run's input (every string and name in it), its title and every message sent to it after; each value the scrubber cuts
+// of them is held, but a personal one (a home path's user name) and one too short to hold; a scrub that fails holds the
+// whole text. An imported session's later messages are read from its journal. They are scrubbed once per run and text
+// set, and a purge, or a purge a read overlapped, keeps none of them. A title its cap cut holds back the head of
+// a held value the cap split; a run list built before this cut is built again. Every value is synthetic, made fresh.
 import assert from "node:assert/strict";
 import { createHash, randomBytes } from "node:crypto";
 import { test } from "node:test";
 import { clip } from "@parcha/agentrun-web";
-import { forgetPersonText, PERSON_CUT, personClean, personRows, personScrubs, personText } from "../dist/person-text.js";
-import { CAPS } from "../dist/timeline/index.js";
+import { forgetPersonText, importedTexts, PERSON_CUT, personClean, personSaid, personScrubs, personTexts, saidOf, titleHeadHeld } from "../dist/person-text.js";
+import { forgetServedAnswers, servedSince } from "../dist/store-reads/journal.js";
+import { runCutValues } from "../dist/run-cut.js";
 import { builtOfNow, listingOverStore } from "../dist/store-view.js";
 import { storeOn } from "./store-helpers.mjs";
 
 const stripe = () => `sk_live_${randomBytes(12).toString("hex")}`;
-/** A store as the cut reads one: its origin alone (the memo's key, servedSince's). */
-const storeLike = () => ({ origin: {} });
-/** Whether `text` holds any 8 characters of `value` past its first `from`. */
-const holdsPiece = (text, value, from = 0) => {
-  for (let i = from; i + 8 <= value.length; i++) if (text.includes(value.slice(i, i + 8))) return true;
-  return false;
-};
+const password = () => `pw-${randomBytes(6).toString("hex")}-fake`;
+/** A store as the cut keys one: its origin and its runs. */
+const storeLike = () => ({ origin: {}, runs: {} });
+/** A home path a person may type, made at runtime: the scrubber cuts its user name, a personal cut. */
+const HOME_PATH = ["", "home", "someone-else", "notes.txt"].join("/");
 
-test("a title its cap cut inside a key: the split word is held back, its mark kept, the words before it stay", async () => {
+test("a person's texts: the input's strings and names, the title, and each later message's text, own words and declined call's reason; none too short to hold a value (a name like `content`)", () => {
+  const launch = { input: { content: "the first message here", files: ["a long file name.txt"], [`a long name of a field`]: 3 }, title: "the run's own title" };
+  const commands = [
+    { body: { text: "a follow-up message", said: "the person's own words" } },
+    { body: { approval: "call-1", note: "not on a weekday, please" } },
+    { body: { approval: "call-2" } },
+    { body: { text: "short" } },
+  ];
+  assert.deepEqual(personTexts(launch, commands), [
+    "the first message here", "a long file name.txt", "a long name of a field", "the run's own title",
+    "a follow-up message", "the person's own words", "not on a weekday, please",
+  ]);
+});
+
+test("what is held of a person's texts: each value the scrubber cuts, never a personal cut, and the same set again reads none again", async () => {
   const key = stripe();
-  // The cap (80, its last character the ellipsis) ends inside the key: "sk_live_" and some of its hex, too few for its rule.
+  const pw = password();
+  const store = storeLike();
+  const at = personScrubs.count;
+  const texts = [`STRIPE_KEY=${key} and then`, `password: ${pw} Hold on.`, `read ${HOME_PATH} now`, "connect with PGPASSWORD=ab12cd psql"];
+  const held = await personSaid(store, "run-1", texts, servedSince(store));
+  assert.deepEqual([...held].sort(), [key, pw].sort(), "a short value (ab12cd) the scrubber cuts is none held");
+  assert.equal(personScrubs.count, at + 4);
+  assert.deepEqual(await personSaid(store, "run-1", texts, servedSince(store)), held);
+  assert.equal(personScrubs.count, at + 4, "read again: kept");
+  await personSaid(store, "run-1", [...texts, `and the next: ${stripe()}`], servedSince(store));
+  assert.equal(personScrubs.count, at + 9, "another message: read again");
+  assert.equal(forgetPersonText(store, "run-1"), true);
+  assert.equal(forgetPersonText(store, "run-1"), false, "nothing kept once forgotten");
+  await personSaid(store, "run-1", texts, servedSince(store));
+  assert.equal(personScrubs.count, at + 13, "forgotten: read again");
+});
+
+test("an imported session's later messages are a person's words: each user entry's text, none of the model's, none too short", async () => {
+  const user = (content) => ({ kind: "pi.user", model: [{ role: "user", content }] });
+  const entries = [
+    user([{ type: "text", text: "the first prompt here" }]),
+    { kind: "pi.assistant", model: [{ role: "assistant", content: [{ type: "text", text: "the model's own answer" }] }] },
+    user("a later message, as a string"),
+    user([{ type: "text", text: "short" }, { type: "image", data: "" }, { type: "text", text: "and a second part here" }]),
+  ];
+  assert.deepEqual(importedTexts(entries), ["the first prompt here", "a later message, as a string", "and a second part here"]);
+  // Read once per run and text set: an import's journal is written once, so a kept set reads it no more.
+  const store = storeLike();
+  let reads = 0;
+  const key = stripe();
+  const imported = async () => (reads++, [`STRIPE_KEY=${key} and then`]);
+  assert.deepEqual(await personSaid(store, "imp-1", ["the first prompt here"], servedSince(store), imported), [key]);
+  assert.deepEqual(await personSaid(store, "imp-1", ["the first prompt here"], servedSince(store), imported), [key]);
+  assert.equal(reads, 1);
+});
+
+test("a scrub that throws, or whose cut would still hold a find, holds the whole text: it fails closed as the export does", async () => {
+  const text = `pay with ${stripe()} now`;
+  assert.deepEqual(await saidOf(text, async () => { throw new Error("over its time budget"); }), [text]);
+  assert.deepEqual(await saidOf(text, async () => ({ cuts: [], blocked: true })), [text]);
+  assert.deepEqual(await saidOf(text, async () => ({ cuts: [], blocked: false })), [], "nothing cut, nothing held");
+});
+
+test("a read a purge overlapped keeps nothing of what it held", async () => {
+  const store = storeLike();
+  const texts = [`STRIPE_KEY=${stripe()} and then`];
+  const at = personScrubs.count;
+  const pending = personSaid(store, "run-1", texts, servedSince(store));
+  forgetServedAnswers(store, "another-run");
+  assert.equal((await pending).length, 1);
+  await personSaid(store, "run-1", texts, servedSince(store));
+  assert.equal(personScrubs.count, at + 2, "the overlapped read kept nothing");
+  assert.equal(forgetPersonText(store, "run-1"), true, "the read after it keeps what it held");
+});
+
+test("an input is clean only when the scrubber cuts nothing of it, a personal cut and a property name among it; read once per input", async () => {
+  const store = storeLike();
+  assert.equal(await personClean(store, "run-1", { content: "plain words", n: 3, list: ["more words"] }, servedSince(store)), true);
+  assert.equal(await personClean(store, "run-2", { content: "plain", list: [`pay ${stripe()}`] }, servedSince(store)), false);
+  assert.equal(await personClean(store, "run-3", { [`STRIPE_KEY=${stripe()}`]: "x" }, servedSince(store)), false);
+  assert.equal(await personClean(store, "run-4", { content: `read ${HOME_PATH} now` }, servedSince(store)), false, "a cut the reads never hold");
+  const at = personScrubs.count;
+  assert.equal(await personClean(store, "run-1", { content: "plain words", n: 3, list: ["more words"] }, servedSince(store)), true);
+  assert.equal(personScrubs.count, at, "read again: kept");
+});
+
+test("a title its cap cut inside a held value holds back the value's head, its mark kept; an uncut title, or one whose end heads no held value, is as it is", () => {
+  const key = stripe();
   const words = "word ".repeat(12);
   const title = clip(`${words}${key} and more after it`, 80);
   assert.ok(title.endsWith("…") && title.includes(key.slice(0, 16)) && !title.includes(key), title);
-  const shown = await personText(storeLike(), "run-1", title, { held: [], flattened: true, capped: "…" }, 0);
-  assert.equal(shown, `${words}…`);
-  assert.ok(!holdsPiece(shown, key, 8), shown);
+  assert.equal(titleHeadHeld(title, true, [key]), `${words}…`);
+  assert.equal(titleHeadHeld(title, false, [key]), title, "not cut by the cap");
+  assert.equal(titleHeadHeld(title, true, [stripe()]), title, "no held value starts there");
+  assert.equal(titleHeadHeld(`${words}word-…`, true, ["word-of-a-key-0123"]), `${words}…`, "four characters or more of a head are held back");
+  assert.equal(titleHeadHeld(`${words}wo…`, true, ["word-of-a-key-0123"]), `${words}wo…`, "fewer are no value's");
 });
 
-test("a message row its cap cut inside a key: the row's text holds back the split word; an uncapped row's last word stays", async () => {
-  const key = stripe();
-  const head = `${"a ".repeat(989)} `;
-  const capped = `${head}${key.slice(0, 18)}...`;
-  assert.equal(capped.length, CAPS.text);
-  const rows = [
-    { id: "m1", kind: "user_message", summary: "short words", text: capped },
-    { id: "m2", kind: "user_message", summary: "ends with a word", text: "ends with a word" },
-  ];
-  const [cut, whole] = await personRows(storeLike(), "run-1", rows, [], 0);
-  assert.equal(cut.text, `${head}...`);
-  assert.equal(whole, rows[1], "a row the scrubber cuts nothing of is served as it was");
-});
-
-test("only a person's message rows are cut; every other row is served as it was, the same row", async () => {
-  const key = stripe();
-  const rows = [
-    { id: "m1", kind: "user_message", summary: `pay with ${key} now`, text: `pay with ${key} now` },
-    { id: "a1", kind: "tool_call", summary: "a call", text: "its words" },
-  ];
-  const [own, other] = await personRows(storeLike(), "run-1", rows, [], 0);
-  assert.ok(!own.text.includes(key) && !own.summary.includes(key), JSON.stringify(own));
-  assert.match(own.text, /^pay with \[redacted:[a-z0-9-]+\] now$/);
-  assert.equal(other, rows[1]);
-});
-
-test("a scrub that fails closed (a held value its cut can't take: split by a zero-width space) shows [redacted] in the text's place", async () => {
-  const held = `held${randomBytes(8).toString("hex")}`;
-  const split = `${held.slice(0, 10)}\u200b${held.slice(10)}`;
-  assert.equal(await personText(storeLike(), "run-1", `say ${split} now`, { held: [held] }, 0), "[redacted]");
-});
-
-test("the cut is a person's words' alone: a row of any other kind keeps the rules it was served by (a home path's user name stays), the same row", async () => {
-  const rows = [
-    { id: "m1", kind: "user_message", summary: "read /home/alice/notes.txt", text: "read /home/alice/notes.txt" },
-    { id: "a1", kind: "tool_call", summary: "read /home/alice/notes.txt", text: "read /home/alice/notes.txt" },
-  ];
-  const [own, other] = await personRows(storeLike(), "run-1", rows, [], 0);
-  assert.equal(own.text, "read /home/<user>/notes.txt", "a person's words are cut as the export cuts them");
-  assert.equal(other, rows[1]);
-});
-
-test("a map label not cut by the held values yet (heldFirst): the held value reads [redacted] first, then the scrubber cuts a key", async () => {
-  const held = `held-${randomBytes(10).toString("hex")}`;
-  const key = stripe();
-  const shown = await personText(storeLike(), "run-1", `use ${held} and ${key}`, { held: [held], heldFirst: true }, 0);
-  assert.match(shown, /^use \[redacted\] and \[redacted:[a-z0-9-]+\]$/, shown);
-});
-
-test("a text is cut once per held set and reading: read again it is not scrubbed again; another held set, a purge's forget, or a read a purge overtook scrubs it again", async () => {
-  const store = storeLike();
-  const text = `pay with ${stripe()} now`;
-  const at = personScrubs.count;
-  const first = await personText(store, "run-1", text, { held: [] }, 0);
-  assert.equal(personScrubs.count, at + 1);
-  assert.equal(await personText(store, "run-1", text, { held: [] }, 0), first);
-  assert.equal(personScrubs.count, at + 1, "read again: kept");
-  await personText(store, "run-1", text, { held: ["another-held-value-0123"] }, 0);
-  assert.equal(personScrubs.count, at + 2, "another held set: cut again");
-  await personText(store, "run-1", text, { held: [], flattened: true }, 0);
-  assert.equal(personScrubs.count, at + 3, "read as one line: cut again");
-  assert.equal(forgetPersonText(store, "run-1"), true);
-  assert.equal(forgetPersonText(store, "run-1"), false, "nothing kept once forgotten");
-  await personText(store, "run-1", text, { held: [] }, 0);
-  assert.equal(personScrubs.count, at + 4, "forgotten: cut again");
-  // A read begun before a purge (its `since` behind the store's count) keeps nothing.
-  const other = storeLike();
-  await personText(other, "run-2", text, { held: [] }, -1);
-  await personText(other, "run-2", text, { held: [] }, -1);
-  assert.equal(personScrubs.count, at + 6, "a read a purge overtook keeps nothing");
-  assert.equal(forgetPersonText(other, "run-2"), false);
-});
-
-test("an input is served only when the scrubber cuts nothing of it: a key in a value or in a property name is caught", async () => {
-  const key = stripe();
-  const store = storeLike();
-  assert.equal(await personClean(store, "run-1", { content: "plain words", n: 3, list: ["more words"] }, [], 0), true);
-  assert.equal(await personClean(store, "run-1", { content: "plain", list: [`pay ${key}`] }, [], 0), false);
-  assert.equal(await personClean(store, "run-1", { [`STRIPE_KEY=${key}`]: "x" }, [], 0), false);
-  const held = `held-${randomBytes(10).toString("hex")}`;
-  assert.equal(await personClean(store, "run-1", { content: `see ${held}` }, [held], 0), false, "a held value the run's cut missed");
-});
-
-test("a run list built under another cut (before a person's words were scrubbed) is built again; one built under this cut is current", async (t) => {
+test("a run list built before a person's words were held is built again; under this cut its title is cut, a head its cap split held back", async (t) => {
   const { store } = await storeOn(t);
   const key = stripe();
   const title = `pay with ${key} now`;
   await store.agents.create({ id: "agent-1", name: "Agent" }, { id: "rev-1", kind: "agentic", body: { instructions: "Say it." } });
   await store.runs.create({ id: "run-1", agentId: "agent-1", revisionId: "rev-1" }, { body: { input: { message: title }, title, place: { mode: "runner" } } });
-  const listing = await listingOverStore(store, "run-1", { origin: "http://127.0.0.1:7340", serverSecrets: () => [] });
-  assert.ok(!String(listing.item.title).includes(key), listing.item.title);
-  assert.match(String(listing.item.title), /^pay with \[redacted:[a-z0-9-]+\] now$/);
+  const deps = { origin: "http://127.0.0.1:7340", serverSecrets: () => [] };
+  const listing = await listingOverStore(store, "run-1", deps);
+  assert.equal(listing.item.title, "pay with [redacted] now");
   assert.equal(builtOfNow(listing, []), true);
-  // The digest a listing kept before this cut: the held set's alone.
+  // The digest a listing kept before this cut: the server's secrets' alone.
   const before = createHash("sha256").update(JSON.stringify([])).digest("hex");
   assert.equal(builtOfNow({ ...listing, cut: before }, []), false, "built before this cut: built again");
   assert.match(PERSON_CUT, /^[0-9a-f]{64}$/);
-  // A title its cap cut inside a key (runs-over-store.ts clip at RUN_TITLE_CHARS) holds back the split word.
   const words = "word ".repeat(12);
-  const clipped = clip(`${words}${key} and more after it`, 80);
-  await store.runs.create({ id: "run-2", agentId: "agent-1", revisionId: "rev-1" }, { body: { input: { message: "m" }, title: clipped, place: { mode: "runner" } } });
-  const capped = await listingOverStore(store, "run-2", { origin: "http://127.0.0.1:7340", serverSecrets: () => [] });
-  assert.equal(capped.item.title, `${words}…`);
+  const message = `${words}${key} and more after it`;
+  await store.runs.create({ id: "run-2", agentId: "agent-1", revisionId: "rev-1" }, { body: { input: { message }, title: clip(message, 80), place: { mode: "runner" } } });
+  assert.equal((await listingOverStore(store, "run-2", deps)).item.title, `${words}…`);
+});
+
+test("a run's cut read while a purge lands between reading the person's words and scrubbing them keeps nothing of what it held", async (t) => {
+  const { store } = await storeOn(t);
+  const key = stripe();
+  await store.agents.create({ id: "agent-1", name: "Agent" }, { id: "rev-1", kind: "agentic", body: { instructions: "Say it." } });
+  await store.runs.create({ id: "run-1", agentId: "agent-1", revisionId: "rev-1" }, { body: { input: { message: `pay with ${key} now` }, title: "Pay", place: { mode: "runner" } } });
+  // The same store, its messages read as another run is purged: the purge overtakes this read.
+  const overtaken = Object.create(store, { commands: { value: async (...args) => (forgetServedAnswers(store, "another-run"), store.commands(...args)) } });
+  const cut = await runCutValues({ serverSecrets: () => [], sealKey: undefined }, overtaken, "run-1");
+  assert.ok(cut.values.includes(key), "the read holds the person's value");
+  assert.equal(forgetPersonText(store, "run-1"), false, "and keeps none of it");
+  await runCutValues({ serverSecrets: () => [], sealKey: undefined }, store, "run-1");
+  assert.equal(forgetPersonText(store, "run-1"), true, "a read no purge overtook keeps it");
 });

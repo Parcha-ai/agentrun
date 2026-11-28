@@ -22,15 +22,13 @@ export interface ExportStoreDeps {
 /** Run `runId`'s export reads over `store`; `context` carries the journal reads (a request's, or the background's). */
 export function exportReadsOverStore(store: Store, runId: string, deps: ExportStoreDeps, context: Context): ExportReads {
   return {
-    // Each read as its route serves it but for the scrubber's cut of a person's words (person-text.ts, `personCut` false):
-    // the export scrubs every string it carries itself, and can restore what it cut.
-    view: () => viewOverStore(store, runId, { ...deps.view, personCut: false }),
+    view: () => viewOverStore(store, runId, deps.view),
     withheld: () => withheldOverStore(store, runId, deps.view),
     // The rows as GET /runs/{id}/timeline serves them, under the run's one cut; a workflow's graph as its route.
-    rows: () => servedTimelineRows(deps.timeline, store, runId, context, false, false),
+    rows: () => servedTimelineRows(deps.timeline, store, runId, context, false),
     // The same rows with their calls' arguments, read for each call's context alone (share-context.ts): never carried.
-    calls: () => servedTimelineRows(deps.timeline, store, runId, context, true, false),
-    graph: () => runGraphView(store, runId, deps.runReads, false),
+    calls: () => servedTimelineRows(deps.timeline, store, runId, context, true),
+    graph: () => runGraphView(store, runId, deps.runReads),
     files: async () => {
       const listed = await listRunFiles(store, runId, deps.runReads);
       const workspace = listed.files.length ? await deps.runReads.runWorkspace(store, runId) : null;

@@ -1,155 +1,185 @@
-// A person's own words as every read shows them: their messages' Timeline rows, a run's title made of its first message,
-// its input and a workflow's map items read from it. Each is cut by the scrubber (secret-cut.ts scrub, cut mode), the
-// rule the export and the share cut a run by, so a secret-shaped value a person typed (a cloud key, a live API key, a
-// password in a sentence) shows on no surface the export would not show it on. The cut is a read's: the model still
-// gets the message exactly as typed, the store keeps it so, and a run made before this cut reads cut too. It adds to the
-// run's held-value cut (key-refusal.ts, the run's one cut), which a caller makes first, and never takes its place.
+// What a person said to a run, held for its reads. A person's own words (the run's input, its title, every message sent
+// to it after, an imported session's later messages) can hold values no one handed the server: a cloud key, a live API
+// key, a password typed in a sentence. The scrubber (secret-cut.ts scrub), the rule the export and the share cut a run
+// by, finds them; each value it cuts becomes one of the run's held values (personSaid), folded into the run's one cut
+// (run-cut.ts runCutValues). So every read that cuts by that cut (the view, the run list, the Timeline and its live
+// pages, the trace, the graph, the export) cuts the person's words and every echo of them (an answer that quotes them, a
+// tool preview that prints them) by the one held cut. The scrubber's broad rules never run over anything else a run
+// says: only what the person said is read by them. The cut is a read's: the model still gets the message as typed, the
+// store keeps it so, and a run made before reads cut.
 import { createHash } from "node:crypto";
-import { redactedAnswer } from "./key-refusal.js";
-import { REDACTED, SCRUB_RULES, scrub } from "./secret-cut.js";
-import { CAPS, type TimelineEvent } from "./timeline/index.js";
+import { MIN_SECRET } from "./learn/secrets.js";
+import { SCRUB_RULES, scrub } from "./secret-cut.js";
 import { servedSince } from "./store-reads/journal.js";
-import type { Store } from "./store/store.js";
+import type { Command, Store } from "./store/store.js";
+import { type EntryLike, isUserEntry } from "./timeline/index.js";
 
-/** What a person's words are cut by, named: the scrubber's rule ids and this cut's own version (up one whenever what a
- *  person's words get cut by changes in a way the rule ids don't say). A run list's kept item names it (store-view.ts
+/** What a person's words are cut by, named: the scrubber's rule ids and this cut's own version (up one whenever what is
+ *  held of a person's words changes in a way the rule ids don't say). A run list's kept item names it (store-view.ts
  *  listingOverStore), so a list built under another is built again. */
 const PERSON_CUT_VERSION = 1;
 export const PERSON_CUT = createHash("sha256").update(`${PERSON_CUT_VERSION}\n${SCRUB_RULES.map((rule) => rule.id).join("\n")}`).digest("hex");
 
-export type PersonCut = {
-  /** The run's held values (its one cut): handed to the scrubber, whose final check fails on any it finds again. */
-  readonly held: readonly string[];
-  /** The text is lines flattened onto one (a run's title, ScrubOptions.flattened). */
-  readonly flattened?: boolean;
-  /** A cap cut the text: the mark it ended it with (timeline/util.ts cut's "...", a title's "…"). The word the cap split
-   *  is held back whole, its mark kept: it may be a key's head that no rule reads as one. */
-  readonly capped?: string;
-  /** The text is not cut by the held values yet (a map item's label, graph-served.ts): cut by them first, by the rule the
-   *  graph cuts a string by (key-refusal.ts redactedAnswer). */
-  readonly heldFirst?: boolean;
-};
+/** The scrubber's cuts that are not held of a person's words: a home path's user name, an email, a private address
+ *  (`personal`) is no secret, and held it would be cut from every row the run shows. */
+const NOT_HELD = new Set(["personal"]);
 
-const BLANK = /\s/;
-/** A text a cap cut, with the word the cap split held back (its mark kept); any other text as it is. */
-function heldBack(text: string, capped: string | undefined): string {
-  if (capped === undefined || !text.endsWith(capped)) return text;
-  let at = text.length - capped.length;
-  while (at > 0 && !BLANK.test(text.charAt(at - 1))) at--;
-  return `${text.slice(0, at)}${capped}`;
-}
-
-/** The mark the Timeline's cap put at the end of a row's words `text`, cut at `chars` (timeline/util.ts cut), or none. */
-const rowCapped = (text: string, chars: number): string | undefined => (text.length === chars && text.endsWith("...") ? "..." : undefined);
-
-/** `text` as a person's words are shown: cut by the scrubber with the run's held values. A scrub that fails (it fails
- *  closed: `ok: false`) shows "[redacted]" in the text's place. */
-async function cutOnce(text: string, opts: PersonCut): Promise<string> {
-  const read = heldBack(opts.heldFirst ? redactedAnswer(text, opts.held) : text, opts.capped);
-  try {
-    const result = await scrub(read, { mode: "cut", held: opts.held, ...(opts.flattened ? { flattened: true } : {}) });
-    return result.ok ? result.text : REDACTED;
-  } catch {
-    return REDACTED;
-  }
-}
-
-/** Whether no string of `value` (a run's input) holds anything the scrubber cuts with the run's held values. A scrub
- *  that throws reads as one that cuts. */
-async function cleanOnce(value: unknown, held: readonly string[]): Promise<boolean> {
-  if (typeof value === "string") {
-    try {
-      const counted = await scrub(value, { mode: "count", held });
-      return counted.cuts.length === 0 && !counted.blocked;
-    } catch {
-      return false;
+/** Every string of `value` and every property name in it, in order. */
+function stringsOf(value: unknown, out: string[] = []): string[] {
+  if (typeof value === "string") out.push(value);
+  else if (Array.isArray(value)) for (const item of value) stringsOf(item, out);
+  else if (value !== null && typeof value === "object") {
+    for (const [name, item] of Object.entries(value)) {
+      out.push(name);
+      stringsOf(item, out);
     }
   }
-  if (Array.isArray(value)) {
-    for (const item of value) if (!(await cleanOnce(item, held))) return false;
-    return true;
-  }
-  if (value !== null && typeof value === "object") {
-    for (const [name, item] of Object.entries(value)) if (!(await cleanOnce(name, held)) || !(await cleanOnce(item, held))) return false;
-    return true;
-  }
-  return true;
+  return out;
 }
 
-// ---------- once per text: a console polls a run's view and its Timeline, and the scrubber reads each text whole.
-
-/** What this process last made of each run's person texts, by store and run: the key (the held set's digest, how the
- *  text is read, the text) to what it gave. RUNS_KEPT runs a store, the newest; TEXTS_KEPT texts a run. A run's are
- *  dropped when it is purged or deleted (forgetPersonText), and a read a purge overtook keeps nothing (servedSince). */
-const madeByStore = new WeakMap<Store, Map<string, Map<string, unknown>>>();
-const RUNS_KEPT = 256;
-const TEXTS_KEPT = 1024;
-
-const heldKey = (held: readonly string[]): string => createHash("sha256").update(JSON.stringify([...new Set(held)].sort())).digest("hex");
-
-async function once<T>(store: Store, runId: string, key: string, since: number, make: () => Promise<T>): Promise<T> {
-  let runs = madeByStore.get(store.origin);
-  if (!runs) madeByStore.set(store.origin, (runs = new Map()));
-  const kept = runs.get(runId);
-  if (kept?.has(key)) {
-    const out = kept.get(key) as T;
-    // The newest last: a key read again is the most recent.
-    kept.delete(key);
-    kept.set(key, out);
-    return out;
+/** The person's words a run holds: its launch's input (every string and name in it) and title, and the words of each
+ *  message sent to it after (a command's `text`, `said` and `note`: a message, its person's own words, a declined call's
+ *  reason). */
+export function personTexts(launch: unknown, commands: readonly Pick<Command, "body">[]): string[] {
+  const body = launch !== null && typeof launch === "object" ? (launch as { input?: unknown; title?: unknown }) : {};
+  const texts = stringsOf(body.input);
+  if (typeof body.title === "string") texts.push(body.title);
+  for (const command of commands) {
+    const said = command.body !== null && typeof command.body === "object" ? (command.body as Record<string, unknown>) : {};
+    for (const field of ["text", "said", "note"]) if (typeof said[field] === "string") texts.push(said[field] as string);
   }
-  const out = await make();
-  if (servedSince(store) !== since) return out;
-  const texts = runs.get(runId) ?? new Map<string, unknown>();
+  return texts.filter((text) => text.replace(/\s/g, "").length >= MIN_SECRET);
+}
+
+/** How a person's text is counted: the scrubber's count mode (a test hands its own). */
+type Count = (text: string) => Promise<{ readonly cuts: readonly { readonly kind: string; readonly start: number; readonly end: number }[]; readonly blocked: boolean }>;
+const counted: Count = (text) => scrub(text, { mode: "count" });
+
+/** The person's words an imported session's journal holds past its first prompt (its launch's input): each user
+ *  entry's text. An import cuts keys of a known format and the server's own values (import.ts secretCut), never the
+ *  scrubber's broad rules, so a later message's `password: <value>` reaches the journal as typed. */
+export function importedTexts(entries: readonly { readonly kind: string; readonly model?: readonly unknown[] }[]): string[] {
+  const texts: string[] = [];
+  for (const entry of entries) {
+    if (!isUserEntry(entry as EntryLike)) continue;
+    for (const message of entry.model ?? []) {
+      const content = (message as { content?: unknown }).content;
+      if (typeof content === "string") texts.push(content);
+      else if (Array.isArray(content)) for (const part of content) if (typeof part?.text === "string") texts.push(part.text);
+    }
+  }
+  return texts.filter((text) => text.replace(/\s/g, "").length >= MIN_SECRET);
+}
+
+/** The values the scrubber cuts of `text` (count mode: each cut's span of the text), but those NOT_HELD and those too
+ *  short to hold (MIN_SECRET). A scrub that throws, or whose cut text would still hold a find (`blocked`: cut mode fails
+ *  closed on it), holds the whole text: it fails closed as the export does. */
+export async function saidOf(text: string, count: Count = counted): Promise<string[]> {
+  personScrubs.count++;
+  let found: Awaited<ReturnType<Count>>;
+  try {
+    found = await count(text);
+  } catch {
+    return [text];
+  }
+  if (found.blocked) return [text];
+  const values = found.cuts.filter((cut) => !NOT_HELD.has(cut.kind)).map((cut) => text.slice(cut.start, cut.end).trim());
+  return values.filter((value) => value.replace(/\s/g, "").length >= MIN_SECRET);
+}
+
+// ---------- once per run and message set: a console polls a run's view and its Timeline, and each reads the run's cut.
+
+/** What this process last held of each run's person words, by store and run: the digest of the texts it read (and
+ *  PERSON_CUT) and what it held of them. RUNS_KEPT runs a store, the newest. A run's are dropped when it is purged or
+ *  deleted (forgetPersonText), and a read a purge overtook keeps nothing (servedSince). */
+const heldByStore = new WeakMap<object, Map<string, { readonly key: string; readonly values: readonly string[] }>>();
+/** The same of each run's input: whether it is clean (personClean). */
+const cleanByStore = new WeakMap<object, Map<string, { readonly key: string; readonly clean: boolean }>>();
+const RUNS_KEPT = 1024;
+
+/** `entry` kept for run `runId` at `at`, the newest, RUNS_KEPT runs at most. */
+function keep<T>(byStore: WeakMap<object, Map<string, T>>, at: object, runId: string, entry: T): void {
+  let runs = byStore.get(at);
+  if (!runs) byStore.set(at, (runs = new Map()));
   runs.delete(runId);
-  runs.set(runId, texts);
-  texts.set(key, out);
-  for (const oldest of texts.keys()) {
-    if (texts.size <= TEXTS_KEPT) break;
-    texts.delete(oldest);
-  }
+  runs.set(runId, entry);
   for (const oldest of runs.keys()) {
     if (runs.size <= RUNS_KEPT) break;
     runs.delete(oldest);
   }
-  return out;
 }
 
-/** Run `runId`'s person texts dropped from what this process keeps of `store`'s (store-view.ts forgetServed): whether it
- *  kept any. */
-export function forgetPersonText(store: Store, runId: string): boolean {
-  return madeByStore.get(store.origin)?.delete(runId) ?? false;
-}
-
-/** How many scrubs the person cut has made in this process: for a test that a read again makes none. */
+/** How many texts (and inputs) the person cut has scrubbed in this process: for a test that a read again scrubs none. */
 export const personScrubs = { count: 0 };
 
-/** `text`, a person's words of run `runId`, as every read shows them (cutOnce), made once per text, held set and reading.
- *  `since`: servedSince(store) taken before the read began. */
-export function personText(store: Store, runId: string, text: string, opts: PersonCut, since: number): Promise<string> {
-  const key = `text\0${heldKey(opts.held)}\0${opts.flattened ? 1 : 0}${opts.heldFirst ? 1 : 0}\0${opts.capped === undefined ? "-" : `+${opts.capped}`}\0${text}`;
-  return once(store, runId, key, since, () => (personScrubs.count++, cutOnce(text, opts)));
+type Keyed = Pick<Store, "runs"> & { readonly origin?: object };
+/** The memo's key for a store: its origin (a snapshot's is its store's), else its runs. */
+const keyOf = (store: Keyed): object => store.origin ?? store.runs;
+
+/** Run `runId`'s person-said values (saidOf over each of `texts`, personTexts, and of what `imported` reads: an imported
+ *  run's journal, importedTexts), made once per run and text set; kept only while no run's text was forgotten since
+ *  `since` (servedSince, taken before the texts were read). An import's journal is written once, whole, and never again,
+ *  so a kept set read with it is read again only when `texts` move. */
+export async function personSaid(store: Keyed, runId: string, texts: readonly string[], since: number, imported?: () => Promise<readonly string[]>): Promise<readonly string[]> {
+  const key = createHash("sha256").update(PERSON_CUT).update(imported ? "imported\n" : "\n").update(JSON.stringify(texts)).digest("hex");
+  const at = keyOf(store);
+  const kept = heldByStore.get(at)?.get(runId);
+  if (kept?.key === key) return kept.values;
+  const values: string[] = [];
+  for (const text of [...texts, ...((await imported?.()) ?? [])]) values.push(...(await saidOf(text)));
+  const held = [...new Set(values)];
+  if (servedSince(store as Store) === since) keep(heldByStore, at, runId, { key, values: held });
+  return held;
 }
 
-/** Whether `value`, run `runId`'s input, is served: only when the scrubber cuts nothing of it (cleanOnce), so what "Run
- *  again" sends is never altered and never a value the export would cut. Made once per input and held set. */
-export function personClean(store: Store, runId: string, value: unknown, held: readonly string[], since: number): Promise<boolean> {
-  const key = `clean\0${heldKey(held)}\0${JSON.stringify(value)}`;
-  return once(store, runId, key, since, () => (personScrubs.count++, cleanOnce(value, held)));
+/** Run `runId`'s person-said values dropped from what this process keeps of `store`'s (store-view.ts forgetServed):
+ *  whether it kept any. */
+export function forgetPersonText(store: Keyed, runId: string): boolean {
+  const said = heldByStore.get(keyOf(store))?.delete(runId) ?? false;
+  const clean = cleanByStore.get(keyOf(store))?.delete(runId) ?? false;
+  return said || clean;
 }
 
-/** Timeline rows with each person's message row (`user_message`: its summary and its text) cut by personText; every other
- *  row as it is. The caps are the rows' own (CAPS): a row's words cut at its cap hold back the word it split. */
-export async function personRows(store: Store, runId: string, rows: readonly TimelineEvent[], held: readonly string[], since: number): Promise<TimelineEvent[]> {
-  const out: TimelineEvent[] = [];
-  for (const row of rows) {
-    if (row.kind !== "user_message") {
-      out.push(row);
-      continue;
+/** Whether the scrubber cuts nothing of any string of `input` (a run's input): the view serves the input whole only then,
+ *  never an altered copy ("Run again" sends it). A scrub that throws reads as one that cuts. */
+async function cleanOnce(input: unknown): Promise<boolean> {
+  personScrubs.count++;
+  for (const text of stringsOf(input)) {
+    try {
+      const counted = await scrub(text, { mode: "count" });
+      if (counted.cuts.length > 0 || counted.blocked) return false;
+    } catch {
+      return false;
     }
-    const summary = row.summary === null ? null : await personText(store, runId, row.summary, { held, capped: rowCapped(row.summary, CAPS.summary) }, since);
-    const text = row.text === null ? null : await personText(store, runId, row.text, { held, capped: rowCapped(row.text, CAPS.text) }, since);
-    out.push(summary === row.summary && text === row.text ? row : { ...row, summary, text });
   }
-  return out;
+  return true;
+}
+
+/** Whether run `runId`'s input is clean (cleanOnce), made once per run and input; kept only while no run's text was
+ *  forgotten since `since` (servedSince, taken before the read began). */
+export async function personClean(store: Keyed, runId: string, input: unknown, since: number): Promise<boolean> {
+  const key = createHash("sha256").update(PERSON_CUT).update(JSON.stringify(input) ?? "").digest("hex");
+  const at = keyOf(store);
+  const kept = cleanByStore.get(at)?.get(runId);
+  if (kept?.key === key) return kept.clean;
+  const clean = await cleanOnce(input);
+  if (servedSince(store as Store) === since) keep(cleanByStore, at, runId, { key, clean });
+  return clean;
+}
+
+/** A title its cap cut (`clipped`: its last character the cap's ellipsis) with the head of a held value the cap split held
+ *  back: the held cut finds a value whole, never the head a cap left of it. Any other title as it is. */
+export function titleHeadHeld(title: string, clipped: boolean, held: readonly string[]): string {
+  if (!clipped || !title.endsWith("…")) return title;
+  const body = title.slice(0, -1);
+  let longest = 0;
+  for (const value of held) {
+    for (let n = Math.min(value.length - 1, body.length); n > longest; n--) {
+      if (body.endsWith(value.slice(0, n))) {
+        longest = n;
+        break;
+      }
+    }
+  }
+  return longest >= 4 ? `${body.slice(0, body.length - longest)}…` : title;
 }

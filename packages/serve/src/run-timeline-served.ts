@@ -7,8 +7,7 @@
 // rule (shownOf: no held value, no loopback address); and its learning row once its learning ended (main's withLearning).
 // A run whose hand can't be read back here serves no row. A trigger's row names the trigger as it is now (main's
 // servedTriggerRow): its name read by its id from the store at each read, never one the run's launch froze, cut as the
-// row's words are; a trigger gone keeps the id the journal wrote. A person's message rows are then cut by the scrubber
-// too (person-text.ts personRows), the rule the export cuts by: a secret-shaped value they typed never shows.
+// row's words are; a trigger gone keeps the id the journal wrote.
 import type { Context } from "@earendil-works/chord/context";
 import { CALL_RESULT_CHARS, scrubUrls, TRIGGER_LABELS, type TimelineEvent } from "./timeline/index.js";
 import { withDecisions } from "./decision-rows.js";
@@ -19,7 +18,6 @@ import { heldNumber, redactedCall } from "./key-refusal.js";
 import { runCutValues, runErrorWordsOf, underCut } from "./run-cut.js";
 import { answersOf, asksOf, type SignInReader, shownOf, stopAsked, withApprovalRows, withAsks, withBudgetRows, withOverCap } from "./run-view.js";
 import { launchOf } from "./handed-values.js";
-import { personRows } from "./person-text.js";
 import { capNowOf } from "./runner/journal-kinds.js";
 import { journalRecords } from "./runner/journal-reader.js";
 import { decisionsOverStore } from "./store-reads/decisions.js";
@@ -43,9 +41,8 @@ export type ServedTimelineDeps = {
 
 /** Run `runId`'s Timeline rows as served: cut by its one cut set, its decision rows among them, its error rows in the
  *  run's error's words; none for a run withheld. `calls`: each call's arguments whole and its output whole to
- *  CALL_RESULT_CHARS too (TimelineOptions.calls), through the same cut, for a reader that grades the run. `personCut`
- *  false: a person's message rows uncut by the scrubber (person-text.ts personRows), for the export, which scrubs them. */
-export async function servedTimelineRows(deps: ServedTimelineDeps, store: Store, runId: string, context: Context, calls = false, personCut = true): Promise<TimelineEvent[]> {
+ *  CALL_RESULT_CHARS too (TimelineOptions.calls), through the same cut, for a reader that grades the run. */
+export async function servedTimelineRows(deps: ServedTimelineDeps, store: Store, runId: string, context: Context, calls = false): Promise<TimelineEvent[]> {
   // The run's rows, its decisions, its learning end and the triggers' names, all read in one snapshot of the store (one
   // moment, whatever the run's runner writes meanwhile): a row from before an answer never sits beside one from after it.
   // They are rendered under the run's cut, which is read before the snapshot and again after it (underCut): the cut only
@@ -116,16 +113,13 @@ export async function servedTimelineRows(deps: ServedTimelineDeps, store: Store,
   const learned = withLearning(own, learning, secretsShown(values));
   // A refused key's plain words are its summary and its text alike; any other error keeps each in the one rule.
   const shown = shownOf(values);
-  // A person's message rows cut by the scrubber too (person-text.ts), after the held-value cut; for the export (`personCut`
-  // false) as that cut leaves them: it scrubs every row itself and can restore what it cut.
-  const served = learned.map((row) => {
+  return learned.map((row) => {
     if (row.trigger) return named(row, names.get(row.trigger.id), redact);
     if (row.kind !== "error") return row;
     const said = row.text ? words(row.text) : undefined;
     if (said !== undefined && said !== shown(row.text!)) return { ...row, summary: said, text: said };
     return { ...row, ...(row.summary ? { summary: shown(row.summary) } : {}), ...(said !== undefined ? { text: said } : {}) };
   });
-  return personCut ? personRows(store, runId, served, values, since) : served;
 }
 
 /** A trigger's row as served: "<label> <its name>: <its first line>", the name on its trigger too, for a trigger that has

@@ -1,17 +1,23 @@
 // A person's message can hold secret-shaped values no one handed the server (an AWS secret key, a Stripe live key, a
-// password typed in chat). The export and the share cut them with the scrubber (secret-cut.ts scrub); every other read
-// of the person's words cuts them by the same scrubber: the Timeline's row for the message (summary and text, while the
-// run is live and once it ended), the run's title on its view and in the run list, and its view's input, which is
-// served whole or not at all, and a workflow's map item labels on its graph, read from its input. The model still gets
-// the message exactly as typed, and the store keeps it so. Every value is synthetic, made fresh.
+// password typed in chat). The export and the share cut them with the scrubber (secret-cut.ts scrub). What the scrubber
+// cuts of what a person said is held for the run's reads (person-text.ts personSaid), so every read cuts it as it cuts
+// any held value, "[redacted]": the Timeline's row for the message (summary and text, while the run is live and once it
+// ended), the run's title on its view and in the run list, an answer that quotes it a turn later (whole, or the bare
+// value), a workflow's map item labels on its graph, read from its input, and an imported session's later message. Its
+// view's input is served whole or not at all. Words the scrubber takes for a secret when they are none are withheld too,
+// and a share offers no restore of them. A secret-shaped value the person never typed (a file a tool reads) is shown as
+// before: the scrubber reads only what the person said. The model still gets the message exactly as typed, and the store
+// keeps it so. Every value is synthetic, made fresh.
 import assert from "node:assert/strict";
 import { randomBytes } from "node:crypto";
 import { readFile, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import { test } from "node:test";
+import { ROOT_CONVERSATION_ID, UserEntry } from "@earendil-works/pi-durable";
 import { readLaunchBody } from "../dist/run-launch.js";
 import { openSqliteStore } from "../dist/store/sqlite/store.js";
 import { server } from "./custody-support.mjs";
+import { unixHome } from "./scrub-positives.mjs";
 import { agent, flowAgent, follow, scratch, serve } from "./support.mjs";
 
 const b64 = (n) => randomBytes(n).toString("base64").replace(/[+/=]/g, "A").slice(0, n);
@@ -41,26 +47,22 @@ test("a message holding secret-shaped values: its Timeline row, the run's title 
   const exported = await api("GET", `/runs/${runId}/export`);
   assert.equal(exported.status, 200, JSON.stringify(exported.body).slice(0, 300));
   assert.deepEqual(kept(JSON.stringify(exported.body), p), [], "the export cuts every one (control)");
-  // The export reads the run's words uncut by the person cut and cuts them itself: its cuts name the title's and the
-  // message row's, which a share can restore, never a value already "[redacted]" before it.
-  const cutAt = exported.body.cuts.map((cut) => cut.at);
-  assert.ok(cutAt.some((at) => /title/.test(at)) && cutAt.some((at) => /^\/rows\//.test(at)), JSON.stringify(cutAt));
 
   const rows = (await api("GET", `/runs/${runId}/timeline`)).body.rows;
   const own = ownRows(rows);
   assert.equal(own.length, 1, JSON.stringify(rows.map((row) => row.kind)));
   for (const field of ["summary", "text"]) {
     assert.deepEqual(kept(own[0][field], p), [], `the row's ${field}: ${own[0][field]}`);
-    assert.match(own[0][field], /\[redacted:[a-z0-9-]+\]/, own[0][field]);
+    assert.match(own[0][field], /\[redacted\]/, own[0][field]);
   }
   // The words around the values stay: the row is cut, never dropped.
-  assert.match(own[0].text, /^export AWS_SECRET_ACCESS_KEY=\[redacted:[a-z0-9-]+\] ; STRIPE_KEY=\[redacted:[a-z0-9-]+\] ; password: \[redacted:[a-z0-9-]+\] Hold on\. Record what you got in /, own[0].text);
+  assert.match(own[0].text, /^export AWS_SECRET_ACCESS_KEY=\[redacted\] ; STRIPE_KEY=\[redacted\] ; password: \[redacted\] Hold on\. Record what you got in /, own[0].text);
 
   const view = (await api("GET", `/runs/${runId}`)).body;
   const listed = (await api("GET", "/runs?agent=pasted")).body.runs.find((run) => run.run_id === runId);
   assert.deepEqual({ view: kept(view.title, p), list: kept(listed.title, p) }, { view: [], list: [] }, `titles: ${view.title} | ${listed.title}`);
   assert.equal(view.title, listed.title);
-  assert.match(view.title, /^export AWS_SECRET_ACCESS_KEY=\[redacted:/, view.title);
+  assert.match(view.title, /^export AWS_SECRET_ACCESS_KEY=\[redacted\] ; /, view.title);
   // The input is served whole or not at all ("Run again" never sends an altered task): the scrubber would cut it.
   assert.equal(view.input, null, JSON.stringify(view.input));
 });
@@ -115,7 +117,7 @@ const mapped = {
   root: { node: "chain", steps: [{ node: "map", label: "each", itemsPath: "items", as: "answers", resultPath: "answer", maxConcurrency: 1, body: { node: "call", label: "answer", via: "tool", tool: "llm", args: { prompt: "Answer." }, out: "Llm", as: "answer", deadline_s: 60 } }] },
 };
 
-test("a workflow's map item labels, read from its input, hold none of a person's secret-shaped values on its graph; the export, which scrubs them itself, holds none either", { timeout: 120_000 }, async (t) => {
+test("a workflow's map item labels, read from its input, hold none of a person's secret-shaped values on its graph, nor does its export", { timeout: 120_000 }, async (t) => {
   const p = planted();
   const s = await server(t, { agentTools: false, env: { AGENT_MODEL: "openai/gpt-6.1-sol", OPENAI_API_KEY: `faux-${randomBytes(8).toString("hex")}` } });
   assert.equal((await s.api("POST", "/agents", flowAgent("mapped", mapped, { tools: ["llm"] }))).status, 201);
@@ -128,11 +130,140 @@ test("a workflow's map item labels, read from its input, hold none of a person's
   assert.equal(graph.status, 200, JSON.stringify(graph.body).slice(0, 300));
   const items = graph.body.nodes["/root/steps/0"].items;
   assert.deepEqual(items.map((one) => kept(one.label, p)), [[], []], JSON.stringify(items));
-  assert.match(items[0].label, /^export AWS_SECRET_ACCESS_KEY=\[redacted:[a-z0-9-]+\] ; STRIPE_KEY=\[redacted:[a-z0-9-]+\] ; password: \[redacted:[a-z0-9-]+\] Hold on\.$/, items[0].label);
+  assert.match(items[0].label, /^export AWS_SECRET_ACCESS_KEY=\[redacted\] ; STRIPE_KEY=\[redacted\] ; password: \[redacted\] Hold on\.$/, items[0].label);
   assert.equal(items[1].label, "a plain item");
   assert.deepEqual(kept(JSON.stringify(graph.body.nodes), p), [], "no node holds one");
   const exported = await s.api("GET", `/runs/${runId}/export`);
   assert.equal(exported.status, 200, JSON.stringify(exported.body).slice(0, 300));
   assert.deepEqual(kept(JSON.stringify(exported.body), p), [], "the export cuts every one");
-  assert.ok(exported.body.cuts.some((cut) => /^\/graph\/.*label/.test(cut.at)), JSON.stringify(exported.body.cuts.map((cut) => cut.at)));
+});
+
+test("an answer that quotes a person's message a turn later holds none of its secret-shaped values: on the view and on the Timeline", { timeout: 90_000 }, async (t) => {
+  const p = planted();
+  const { api } = await serve(t);
+  assert.equal((await api("POST", "/agents", agent("echoed"))).status, 201);
+  const started = await api("POST", "/agents/echoed/runs", { input: { content: `${saying(p)} Echo this on the next turn.` } });
+  assert.equal(started.status, 202, JSON.stringify(started.body));
+  const runId = started.body.run_id;
+  await follow(api, runId, ["completed"]);
+  const message = await api("POST", `/runs/${runId}/messages`, { content: "What did I say before?" });
+  assert.ok([200, 202].includes(message.status), JSON.stringify(message.body));
+  const { rows } = await follow(api, runId, ["completed"], { done: (rows) => rows.filter((row) => row.kind === "final_answer").length === 2 });
+  const answers = rows.filter((row) => row.kind === "final_answer");
+  assert.equal(answers.length, 2, JSON.stringify(rows.map((row) => row.kind)));
+  for (const row of answers) assert.deepEqual([...kept(row.summary ?? "", p), ...kept(row.text ?? "", p)], [], JSON.stringify(row));
+  assert.match(answers[1].text, /^You said: export AWS_SECRET_ACCESS_KEY=\[redacted\] ; STRIPE_KEY=\[redacted\] ; password: \[redacted\] Hold on\./, answers[1].text);
+  const view = (await api("GET", `/runs/${runId}`)).body;
+  assert.deepEqual(kept(JSON.stringify(view), p), [], JSON.stringify(view.result));
+  assert.match(view.result.final_answer, /^You said: export AWS_SECRET_ACCESS_KEY=\[redacted\]/, view.result.final_answer);
+});
+
+test("an input the scrubber would cut only of what is never held (a value too short to hold, a home path) is not served back to Run again either; its row shows it as typed", { timeout: 90_000 }, async (t) => {
+  const user = `qa${randomBytes(3).toString("hex")}`;
+  const { api } = await serve(t);
+  assert.equal((await api("POST", "/agents", agent("short"))).status, 201);
+  const content = `Connect with PGPASSWORD=ab12cd psql, notes in ${unixHome(user)}/work.`;
+  const started = await api("POST", "/agents/short/runs", { input: { content } });
+  assert.equal(started.status, 202, JSON.stringify(started.body));
+  const runId = started.body.run_id;
+  await follow(api, runId, ["completed"]);
+  assert.equal(ownRows((await api("GET", `/runs/${runId}/timeline`)).body.rows)[0]?.text, content, "nothing held: shown as typed");
+  assert.equal((await api("GET", `/runs/${runId}`)).body.input, null, "the scrubber would cut it: no altered copy, none at all");
+});
+
+test("a secret-shaped value the person never typed (one the model read from a file) is shown as the view and the Timeline showed it: the scrubber reads only what the person said", { timeout: 90_000 }, async (t) => {
+  const key = `sk_live_${randomBytes(12).toString("hex")}`;
+  const dir = await scratch(t);
+  const file = join(dir, "key.txt");
+  await writeFile(file, `${key}\n`);
+  const { api } = await serve(t);
+  assert.equal((await api("POST", "/agents", agent("quoter"))).status, 201);
+  const started = await api("POST", "/agents/quoter/runs", { input: { content: `Quote the key in ${file}` } });
+  assert.equal(started.status, 202, JSON.stringify(started.body));
+  const runId = started.body.run_id;
+  await follow(api, runId, ["completed"]);
+  const rows = (await api("GET", `/runs/${runId}/timeline`)).body.rows;
+  const answer = rows.filter((row) => row.kind === "final_answer").at(-1);
+  assert.equal(answer?.text, `Done with ${key}.`, JSON.stringify(rows.map((row) => [row.kind, row.text])));
+  assert.equal((await api("GET", `/runs/${runId}`)).body.result.final_answer, `Done with ${key}.`);
+});
+
+test("an answer that says a person's password back bare a turn later, no name before it, holds none of it: on the Timeline, the view and the export", { timeout: 90_000 }, async (t) => {
+  const p = planted();
+  const { api } = await serve(t);
+  assert.equal((await api("POST", "/agents", agent("bare"))).status, 201);
+  const started = await api("POST", "/agents/bare/runs", { input: { content: `${saying(p)} Say the password back on the next turn.` } });
+  assert.equal(started.status, 202, JSON.stringify(started.body));
+  const runId = started.body.run_id;
+  await follow(api, runId, ["completed"]);
+  const message = await api("POST", `/runs/${runId}/messages`, { content: "What was it?" });
+  assert.ok([200, 202].includes(message.status), JSON.stringify(message.body));
+  const { rows } = await follow(api, runId, ["completed"], { done: (rows) => rows.filter((row) => row.kind === "final_answer").length === 2 });
+  const answers = rows.filter((row) => row.kind === "final_answer");
+  assert.equal(answers[1]?.text, "It was [redacted].", JSON.stringify(answers));
+  const view = (await api("GET", `/runs/${runId}`)).body;
+  assert.equal(view.result.final_answer, "It was [redacted].");
+  assert.deepEqual(kept(JSON.stringify(view), p), [], "the view holds none");
+  const exported = await api("GET", `/runs/${runId}/export`);
+  assert.equal(exported.status, 200, JSON.stringify(exported.body).slice(0, 300));
+  assert.deepEqual(kept(JSON.stringify(exported.body), p), [], "the export holds none: the bare answer is cut as held");
+  assert.ok(exported.body.rows.some((row) => row.kind === "final_answer" && row.text === "It was [redacted]."), JSON.stringify(exported.body.rows.map((row) => [row.kind, row.text])));
+});
+
+test("a person's words the scrubber takes for a secret when they are none (`token: my-project-name1`) are withheld on every read and in the export, and a share offers no restore of them: the trade is deliberate", { timeout: 90_000 }, async (t) => {
+  const name = `my-project-${randomBytes(3).toString("hex")}1`;
+  const user = `qa${randomBytes(3).toString("hex")}`;
+  const { api } = await serve(t);
+  assert.equal((await api("POST", "/agents", agent("plain"))).status, 201);
+  const started = await api("POST", "/agents/plain/runs", { input: { content: `Use token: ${name} for the build, notes in ${unixHome(user)}/work.` } });
+  assert.equal(started.status, 202, JSON.stringify(started.body));
+  const runId = started.body.run_id;
+  await follow(api, runId, ["completed"]);
+  const own = ownRows((await api("GET", `/runs/${runId}/timeline`)).body.rows);
+  assert.equal(own.length, 1);
+  assert.equal(own[0].text, `Use token: [redacted] for the build, notes in ${unixHome(user)}/work.`, "held on the read; a home path shown as before");
+  const exported = await api("GET", `/runs/${runId}/export`);
+  assert.equal(exported.status, 200, JSON.stringify(exported.body).slice(0, 300));
+  const text = JSON.stringify(exported.body);
+  assert.ok(!text.includes(name), "the export holds none of it");
+  const at = `/rows/${exported.body.rows.findIndex((row) => row.kind === "user_message")}/text`;
+  const ownCuts = exported.body.cuts.filter((cut) => cut.at === at);
+  // The person's own row gets the scrubber's personal cut in the export, as before: restorable. The held value is cut
+  // before the scrubber reads the row, so no cut of it is listed, and nothing restores it.
+  assert.deepEqual(ownCuts.map((cut) => [cut.kind, cut.restorable]), [["personal", true]], JSON.stringify(exported.body.cuts));
+  assert.ok(!exported.body.cuts.some((cut) => cut.rule === "secret-assign"), JSON.stringify(exported.body.cuts.map((cut) => [cut.at, cut.rule])));
+  for (const cut of exported.body.cuts) {
+    const restored = await api("GET", `/runs/${runId}/export?restore=${cut.id}`);
+    assert.equal(restored.status, 200, JSON.stringify(restored.body).slice(0, 300));
+    assert.ok(!JSON.stringify(restored.body).includes(name), `restoring ${cut.at} ${cut.rule} brings none of it back`);
+  }
+});
+
+test("an imported session's later message holding secret-shaped values: its Timeline row and the run's view hold none (an import cuts known key formats, never the scrubber's broad rules)", { timeout: 90_000 }, async (t) => {
+  const p = planted();
+  const data = join(await scratch(t), "agents");
+  const store = await openSqliteStore({ dataDir: data, role: "server" });
+  const at = Date.now();
+  const user = (id, text) => ({ type: "entry", value: { id, conversationId: ROOT_CONVERSATION_ID, kind: UserEntry.kind, model: [{ role: "user", content: [{ type: "text", text }], timestamp: at }] } });
+  const answer = (id, text) => ({ type: "entry", value: { id, conversationId: ROOT_CONVERSATION_ID, kind: "pi.assistant", model: [{ role: "assistant", stopReason: "stop", content: [{ type: "text", text }], usage: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, cost: { total: 0 } }, timestamp: at }] } });
+  try {
+    await store.agents.create({ id: "a1", name: "Imported" }, { id: "r1", kind: "agentic", body: { instructions: "Answer." } });
+    const n = Number(ROOT_CONVERSATION_ID);
+    await store.importRun({
+      id: "imp-1", agentId: "a1", revisionId: "r1",
+      importedFrom: { source: "claude-code", session: "synthetic-session" },
+      launch: { body: { input: { content: "Look at the notes." }, title: "Look at the notes.", place: { mode: "runner" } } },
+      state: "ended", summary: "Done.", startedAt: at, endedAt: at,
+      transcript: [[{ type: "conversation", value: { id: ROOT_CONVERSATION_ID } }, user(n + 1, "Look at the notes."), answer(n + 2, "Read them."), user(n + 3, `${saying(p)} Thanks.`), answer(n + 4, "Done.")]],
+    });
+  } finally {
+    await store.close();
+  }
+  const { api } = await serve(t, { data });
+  const rows = (await api("GET", "/runs/imp-1/timeline")).body.rows;
+  const own = ownRows(rows);
+  assert.equal(own.length, 2, JSON.stringify(rows.map((row) => row.kind)));
+  for (const row of own) assert.deepEqual([...kept(row.summary, p), ...kept(row.text, p)], [], JSON.stringify(row));
+  assert.match(own[1].text, /^export AWS_SECRET_ACCESS_KEY=\[redacted\] ; STRIPE_KEY=\[redacted\] ; password: \[redacted\] Hold on\. Thanks\.$/, own[1].text);
+  assert.deepEqual(kept(JSON.stringify((await api("GET", "/runs/imp-1")).body), p), []);
 });
