@@ -128,6 +128,7 @@ const TABLE = {
   listRunFiles: { method: "GET", path: "/v2/runs/{run}/files", row: "run" },
   readRunFile: { method: "GET", path: "/v2/runs/{run}/files/out/report.md", row: "run" },
   getRunExport: { method: "GET", path: "/v2/runs/{run}/export", row: "run" },
+  getRunUsage: { method: "GET", path: "/v2/runs/{run}/usage", row: "run" },
   sendMessage: { method: "POST", path: "/v2/runs/{run}/messages", row: "run", body: { content: "More." } },
   stopRun: { method: "POST", path: "/v2/runs/{run}/stop", row: "run", body: {} },
   cancelRun: { method: "POST", path: "/v2/runs/{run}/cancel", row: "run", body: {} },
@@ -209,6 +210,7 @@ test("every operation of WORKSPACE_ROUTES is a route of the server, and the tabl
   for (const name of WORKSPACE_ROUTES) assert.ok(names.has(name), `${name} is in ROUTES`);
   assert.deepEqual([...WORKSPACE_ROUTES].sort(), Object.keys(TABLE).sort());
   assert.equal(servedScoped(ROUTES, "GET", "/v2/runs/r1"), "served");
+  assert.equal(servedScoped(ROUTES, "GET", "/v2/runs/r1/usage"), "served");
   assert.equal(servedScoped(ROUTES, "HEAD", "/v2/agents/a1"), "served");
   assert.equal(servedScoped(ROUTES, "DELETE", "/v2/agents/a1"), "served");
   assert.equal(servedScoped(ROUTES, "DELETE", "/v2/agents/a1/learning"), "not_scoped");
@@ -334,6 +336,27 @@ test("a scoped request acts on its own run with the run extras, and a run it pur
     const missing = await inW2(server, method, path.replace("{run}", missingLike(run)));
     assert.equal(shape(theirs, run), shape(missing, missingLike(run)), `${method}: W1's purged run reads to W2 as a missing one`);
   }
+});
+
+test("a scoped request reads its own run's usage, as the operator's unscoped read gives it; another workspace's run's usage is getRun's 404 for it", { timeout: 120_000 }, async (t) => {
+  // A runner beside the server, so W1's run ends and its usage has lines.
+  const server = await scopedServer(t, { runner: true });
+  const { run } = await seedW1(server);
+  await until(async () => (await inW1(server, "GET", `/v2/runs/${run}`)).body?.status === "completed", 60_000, "W1's run completes");
+  const mine = await inW1(server, "GET", `/v2/runs/${run}/usage`);
+  assert.equal(mine.status, 200, mine.text);
+  assert.deepEqual([mine.body.run_id, mine.body.currency, mine.body.reason], [run, "USD", null], mine.text);
+  assert.ok(Array.isArray(mine.body.lines), mine.text);
+  // The operator's read with no header is served as before, and is the same body.
+  const operator = await unscoped(server, "GET", `/v2/runs/${run}/usage`);
+  assert.equal(operator.status, 200, operator.text);
+  assert.deepEqual(mine.body, operator.body);
+  // W2 reads W1's run's usage as getRun answers W2 for that run, and as a run no row has.
+  const theirs = await inW2(server, "GET", `/v2/runs/${run}/usage`);
+  const theirRun = await inW2(server, "GET", `/v2/runs/${run}`);
+  assert.equal(theirs.status, 404, theirs.text);
+  assert.equal(shape(theirs, run), shape(theirRun, run), "the same refusal as getRun's");
+  assert.equal(shape(theirs, run), shape(await inW2(server, "GET", `/v2/runs/${missingLike(run)}/usage`), missingLike(run)), "as a missing run's");
 });
 
 test("a scoped request reads its own agent's package, a revision's skills and its home, and removes a home file; the install's saved MCP servers read to it as unsaved ones and its own as saved, and a sign-in's removal stays the owner's", { timeout: 120_000 }, async (t) => {
@@ -643,7 +666,7 @@ test("a listed token without the header is 403; the header off an API-only serve
     assert.deepEqual([answer.status, answer.body.error?.code], [400, "bad_request"], `${JSON.stringify(workspace)}: ${answer.text}`);
   }
   assert.equal((await send(server, "GET", "/v2/runs", { workspace: "x".repeat(128) })).status, 200, "128 characters is a name");
-  for (const [method, path] of [["DELETE", "/v2/agents/a1/learning"], ["GET", "/v2/usage"], ["GET", "/v2/runs/r1/usage"], ["POST", "/v2/runs/r1/approvals/ap1"], ["PUT", `${homeFiles("a1")}/notes.md`], ["GET", "/v2/agents/a1/home"], ["PUT", "/v2/agents/a1/home"], ["POST", "/v2/runs/r1/kill"], ["POST", "/v2/settings/webhook/secret"], ["POST", "/v2/runs"]]) {
+  for (const [method, path] of [["DELETE", "/v2/agents/a1/learning"], ["GET", "/v2/usage"], ["POST", "/v2/runs/r1/approvals/ap1"], ["PUT", `${homeFiles("a1")}/notes.md`], ["GET", "/v2/agents/a1/home"], ["PUT", "/v2/agents/a1/home"], ["POST", "/v2/runs/r1/kill"], ["POST", "/v2/settings/webhook/secret"], ["POST", "/v2/runs"]]) {
     const answer = await inW1(server, method, path, method === "GET" || method === "DELETE" ? {} : { body: {} });
     assert.deepEqual([answer.status, answer.body.error?.code, answer.body.error?.details?.reason], [403, "forbidden", "not_scoped"], `${method} ${path}: ${answer.text}`);
   }
