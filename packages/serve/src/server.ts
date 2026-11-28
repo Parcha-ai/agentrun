@@ -15,7 +15,7 @@ import type { SourceSnapshot } from "./native/source-snapshot-types.js";
 import type {RunLaunch} from "./run-launch.js";
 import { CliLearningConnections } from "./cli-learning/connections.js";
 import { ObservationLearning } from "./observation/learning.js";
-import { cliLearningOf } from "./store/agent-body.js";
+import { cliLearningOf, learningSettingForBody } from "./store/agent-body.js";
 import { maintainObservations, Observations } from './observation/observer.js';
 import { isObservationRoute, observationHttp } from './observation/http.js';
 import { forgetSdkCopies, SDK_MAX_OPEN_MS, SdkRuns, sdkOf, sdkRunSecret } from "./sdk/runs.js";
@@ -160,7 +160,7 @@ import { dockerDaemonCheck, type DockerDaemon } from "./docker-daemon.js";
 import { type HostRead, hostAddressesOnce, noHostAddresses, retryHostAddresses, unionOf, type Wait } from "./docker-host-addresses.js";
 import { DOCUMENTS_ENV } from "./pdf-pages.js";
 import { type Blocker, blockersOf, CODE_NODES_ENV, deniedComputer, issueOf, NOT_SET_UP, type RevisionShape } from "./runnable.js";
-import { computerDeniedWords } from "./refusal-words.js";
+import { computerDeniedWords, learningOffWords } from "./refusal-words.js";
 import { hostSecrets, SECRET_NAMES, secret, type StoredKeys, withSecrets } from "./secrets.js";
 import { isSecretWriteOperation, type SecretRequest, secretPageFor, secretRefusalWords, secretsWritableFields, secretWriteRefusal, secretWriterFacts, writesSecretFor, writesSecretsAllowed } from "./secret-writes.js";
 import { ChatGPTPlan, planOf, PlanSignInRefused, RENEWAL_DRAIN_MS, SIGN_OUT_UNCONFIRMED, stopRenewals, withPlan } from "./chatgpt-plan.js";
@@ -3912,11 +3912,14 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
    *  names no place is checked where it would run (fallbackPlace). `toolsUnnamed`: a create whose definition names no tools
    *  (the store has given it its empty list by now), which would get a shell in the default box. `workspace`: the agent's
    *  (null: in none), whoever asks: its MCP servers are the ones its runs call, and one in a workspace names no paired
-   *  computer. */
+   *  computer. A revision that asks to learn, on a server whose learning switch is off, saves with a warning that its runs
+   *  learn nothing (`unlearned`), whatever kind of agent it is: every run's learning start reads the same switch and the
+   *  same setting (runs-over-store.ts learningStartFor). */
   async function saveable(revision: NewRevision, previous: RevisionRow | null | undefined, { toolsUnnamed = false, workspace }: { toolsUnnamed?: boolean; workspace: string | null }): Promise<{ warnings: InputIssue[]; stamp: SaveStamp }> {
     // The store's NewRevision keeps the revision's fields under `body` (AgenticBody|WorkflowBody); build the flat shape the
     // host checks (runnable.ts RevisionShape) from it, as shapeOf does for a run's Revision.
     const body = revision.body as AgenticBody & Partial<WorkflowBody>;
+    const unlearned: InputIssue[] = learning === "off" && revision.kind === "agentic" && learnsOf(learningSettingForBody(body)) ? [{ field: "definition.learning", reason: "not_allowed", message: learningOffWords }] : [];
     // An agent in a workspace never names a paired computer; its run's claim refuses one too (computer-for-claim.ts).
     const setting = workspace === null ? undefined : settingOfDefinition(body)?.computer;
     if (setting && namesPaired(setting)) throw invalid([{ field: body.computer !== undefined ? "definition.computer" : "definition.place", reason: "not_an_option", message: scopedPairedWords(setting.provider) }]);
@@ -3925,9 +3928,9 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
       if (overrides.length) throw invalid(overrides.map(field => ({ field: `definition.${field}`, reason: "not_allowed", message: NATIVE_MODEL_SETTINGS_UNSUPPORTED })));
       const execution = nativeExecutionOverrides(body);
       if (execution.length) throw invalid(execution.map(field => ({ field: `definition.${field}`, reason: "not_allowed", message: NATIVE_EXECUTION_SETTINGS_UNSUPPORTED })));
-      return { warnings: [], stamp: {} };
+      return { warnings: unlearned, stamp: {} };
     }
-    if (cliLearningOf(body) || sdkOf(body)) return { warnings: [], stamp: {} };
+    if (cliLearningOf(body) || sdkOf(body)) return { warnings: unlearned, stamp: {} };
     const noPlace = await noPlaceOf(revision, toolsUnnamed);
     await loginNow();
     // A workflow's own issues, as POST /workflows/validate lists them (workflowIssues: the DSL's checks, the durable
@@ -3974,7 +3977,7 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
     // A computer every tool of which is set to deny, here or in the agent's own settings: its runs never start it.
     const denied = await deniedComputer(shape, settings.get(), shellOf);
     const off: InputIssue[] = denied ? [{ field: "definition.computer", reason: "not_allowed", message: computerDeniedWords(denied) }] : [];
-    return { warnings: [...blockers.map(issueOf), ...off, ...usage], stamp: { ...(mcpPin ? { mcpPin } : {}), ...(monid ? { monidPin: monid } : {}) } };
+    return { warnings: [...blockers.map(issueOf), ...off, ...unlearned, ...usage], stamp: { ...(mcpPin ? { mcpPin } : {}), ...(monid ? { monidPin: monid } : {}) } };
   }
 
   /** Why a new `revision` cannot be saved for want of a place, the one check a save (saveable) and an apply's plan

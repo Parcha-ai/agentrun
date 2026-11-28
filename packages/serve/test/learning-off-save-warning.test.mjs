@@ -4,7 +4,9 @@
 // nothing until the switch is on. No such warning with the switch on, nor for a definition that does not ask to learn.
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import { agent, serve } from "./support.mjs";
+import { mkdirSync, writeFileSync } from "node:fs";
+import { join } from "node:path";
+import { agent, scratch, serve } from "./support.mjs";
 
 const SYSTEM = new URL("./fixtures/faux-system.mjs", import.meta.url).pathname;
 const { learningOffWords } = await import("../dist/refusal-words.js");
@@ -67,4 +69,17 @@ test("under the server's learning off, an edit (a new revision) that turns learn
   const off = await api("PUT", "/agents/later/definition", { definition: { ...kept, learning: false } });
   assert.equal(off.status, 200, JSON.stringify(off.body));
   assert.deepEqual(learningWarnings(off.body), [], JSON.stringify(off.body.warnings));
+});
+
+test("under the server's learning off, a template whose package says learning: true is applied (201, then 200 for an update in place) with the warning in the apply's warnings", { timeout: 120_000 }, async (t) => {
+  const root = join(await scratch(t), "templates");
+  mkdirSync(join(root, "learner"), { recursive: true });
+  writeFileSync(join(root, "learner", "agent.md"), "---\nname: learner\nversion: 1.0.0\ndescription: Answers about a project.\ntools: []\nlearning: true\n---\nAnswer about the project.\n");
+  const { api } = await serve(t, { faux: SYSTEM, learning: "off", templates: root, runner: false });
+  const made = await api("POST", "/templates/learner/apply", { parameters: {} });
+  assert.equal(made.status, 201, JSON.stringify(made.body));
+  assert.deepEqual(learningWarnings(made.body), [WARNING], JSON.stringify(made.body.warnings));
+  const update = await api("POST", "/templates/learner/apply", { parameters: {}, agent_id: made.body.agent_id });
+  assert.equal(update.status, 200, JSON.stringify(update.body));
+  assert.deepEqual(learningWarnings(update.body), [WARNING], JSON.stringify(update.body.warnings));
 });
