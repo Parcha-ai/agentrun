@@ -5750,8 +5750,8 @@ after a restart alike. A run whose requests read the cache spends less than its 
 spent its whole cap; output is clamped to what is left after the input (below), so a run is parked only when what is
 left cannot pay its next request's whole input and a least answer.
 
-Near its cap, a run's model is told once to finish: when what is left (the cap less what was spent and what requests
-in flight are held at) is under three times the run's typical request, the next request of the run's own model carries
+Near its cap, a run's model is told once to finish: when what is left (the cap less what was spent and what is still out,
+counted as the wrap-up below counts it) is under three times the run's typical request, the next request of the run's own model carries
 "About $X left of this run's budget: finish now with your answer." at its end, and the Timeline shows it as the server's
 row ("AgentRun: About $X left …"). The typical request is the median of the run's own model's priced requests after the
 first (the first writes the cache), else that one, else, while nothing is priced, the next request at its input and a
@@ -5767,8 +5767,9 @@ back to answer), so the note tells the model what is left no later than its tool
 
 A capped run also stops calling tools before its cap stops it. It keeps back enough to answer: one typical step (its own
 answers' typical cost) and one final answer at its least, as the cap prices the main model's next request. Once what it
-has spent, plus what its requests and paid steps still out are held at (their worst case, as the cap counts them, a
-browser session's open reserve included), leaves less than that, the run's tool gate
+has spent, plus what is still out (each in-flight model request at the lesser of its hold and one typical step + the
+least answer; every other hold at worst case, a paid step's and a browser session's open reserve included), leaves less
+than that, the run's tool gate
 refuses every call a model makes, in every conversation of the run, on every harness, before any setting or approval
 is read, with one fixed text: "Budget nearly spent: stop calling tools and answer now from what you have." A call that
 would open a child conversation is refused the same way, so no new one starts. Nothing in flight is cut: a child still
@@ -5776,9 +5777,11 @@ working gets the same refusal on its next call and answers, a call a running too
 model requests are judged by the cap as before, so the run's final answer still lands. The cap stays the last line: a
 request that does not fit what is left is refused as above. The figure is read from the run's booking records at each
 call, never kept in memory, so a restart or a claim moved to another runner holds the same line, and a raise moves it.
-Several requests out at once hold far more than they cost, which is why a fan-out of children used to end a small cap
-with no answer at all: their holds count as taken, so the run stops calling tools while each of them, and the parent,
-still has room to answer. A simple run, with nothing else out, uses its cap up to its last step and answer. The run is
+Several requests out at once hold far more than they cost: a fan-out of children each streaming at once keeps room for
+each of them to take one more step and answer, never for the whole room the cap holds for each, so a child's reads
+beside its siblings' requests go on while the run has spent a fraction of its cap. The cap still holds each of those
+requests at its worst case: if they do spend it all, the next request that does not fit waits for them, then is refused
+as above, and the run pauses for a raise. A simple run, with nothing else out, uses its cap up to its last step and answer. The run is
 told what is left (its wrap-up note, above) no later than its first refused call. Its one known miss: a request that
 writes to its max output can still leave no room for the answer; then the run pauses for a raise rather than overspend.
 
