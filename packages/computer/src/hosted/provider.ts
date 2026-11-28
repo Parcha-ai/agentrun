@@ -738,9 +738,11 @@ export class HostedProvider implements ComputerProvider {
 		const { ref, made } = launched.value;
 		// From here the machine exists: every step takes the caller's signal, and a failure or an abort deletes it.
 		// Another provider instance's create of this request may have made one too (#converge): the oldest is kept.
+		// Its own read (#running) goes on beside that listing: both only read the vendor, and one kept elsewhere drops it.
+		const running = this.#running(ref, signal);
 		const first = await this.#converge(name, ref.id, signal);
 		if (first.ok && first.value !== undefined && first.value.id !== ref.id) return this.#again(spec, name, first.value, signal);
-		const prepared = await this.#prepare(spec, ref, made, signal);
+		const prepared = await this.#prepare(spec, ref, made, running, signal);
 		const given = this.#given.get(ref.id);
 		this.#given.delete(ref.id);
 		if (signal?.aborted) return this.#abandon(ref, { code: "aborted", message: "create was aborted" }, signal);
@@ -787,7 +789,12 @@ export class HostedProvider implements ComputerProvider {
 	 * must still see each other's machine, so one is kept and the other answered exists.
 	 */
 	async #converge(name: string, mine: string, signal?: AbortSignal): Promise<Result<Machine | undefined>> {
-		const listed = await foundBy(this.host, "the listing by the request's name", byName(name), this.#timeouts, signal);
+		const listing = await listedBy(this.host, "the listing by the request's name", byName(name), this.#timeouts.listMs, signal);
+		if (!listing.ok) return listing;
+		// The reads below only drop what the listing names, never add: a listing of this create's machine alone, or of
+		// none, has no other holder, so nothing is read.
+		if (listing.value.every((machine) => machine.id === mine)) return ok(undefined);
+		const listed = await readListed(this.host, listing.value, byName(name), this.#timeouts.requestMs, signal);
 		if (!listed.ok) return listed;
 		const holders = listed.value.filter((machine) => ours(machine.labels, name) && alive(machine.state));
 		if (!holders.some((machine) => machine.id !== mine)) return ok(undefined);
@@ -1070,20 +1077,20 @@ export class HostedProvider implements ComputerProvider {
 	 * Everything between the vendor's answer and a computer that passed the read-back, whose value is what the read-back
 	 * recorded that does not refuse it (notes), and `mount` what it read back of the mount from inside.
 	 */
-	async #prepare(spec: ComputerSpec, ref: ComputerRef, made: Made, signal?: AbortSignal): Promise<Prepared> {
+	async #prepare(spec: ComputerSpec, ref: ComputerRef, made: Made, running: Promise<Result<Machine>>, signal?: AbortSignal): Promise<Prepared> {
 		// The listing's wait (#waitListed) begins now, beside the steps inside the machine, which take seconds: #start
 		// settles it once they are done. Whatever ends these steps ends it.
 		const listed = this.#listedBeside(ref, signal, nameAsk(this.host, spec));
 		try {
-			return await this.#prepareSteps(spec, ref, made, listed, signal);
+			return await this.#prepareSteps(spec, ref, made, listed, running, signal);
 		} finally {
 			listed.stop();
 		}
 	}
 
-	async #prepareSteps(spec: ComputerSpec, ref: ComputerRef, { labels, daemon, sha256, commands, user }: Made, listed: ListedBeside, signal?: AbortSignal): Promise<Prepared> {
+	async #prepareSteps(spec: ComputerSpec, ref: ComputerRef, { labels, daemon, sha256, commands, user }: Made, listed: ListedBeside, read: Promise<Result<Machine>>, signal?: AbortSignal): Promise<Prepared> {
 		const { uploadMs, execMs } = this.#timeouts;
-		const running = await this.#running(ref, signal);
+		const running = await read;
 		if (!running.ok) return running;
 		if (running.value.resources !== undefined) this.#given.set(ref.id, running.value.resources);
 		const drift = this.#machineDrift(running.value, labels);
@@ -1961,7 +1968,12 @@ const carries = (machine: Machine, labels: Record<string, string>) => Object.ent
 export async function foundBy(host: MachineHost, what: string, labels: Record<string, string>, { listMs, requestMs }: Pick<HostedTimeouts, "listMs" | "requestMs">, signal?: AbortSignal, also?: Record<string, string>): Promise<Result<Machine[]>> {
 	const listed = await listedBy(host, what, labels, listMs, signal, also);
 	if (!listed.ok) return listed;
-	const reads = await Promise.all(listed.value.map(({ id }) => readMachine(host, id, requestMs, signal)));
+	return readListed(host, listed.value, labels, requestMs, signal);
+}
+
+/** The machines a listing named, each read now by readMachine, within requestMs, as foundBy reads them. */
+async function readListed(host: MachineHost, listed: readonly Machine[], labels: Record<string, string>, requestMs: number, signal?: AbortSignal): Promise<Result<Machine[]>> {
+	const reads = await Promise.all(listed.map(({ id }) => readMachine(host, id, requestMs, signal)));
 	const found: Machine[] = [];
 	for (const read of reads) {
 		if (!read.ok) return read;

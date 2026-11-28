@@ -964,6 +964,22 @@ test("a janitor host's extend moves its deadline label, and init takes the deadl
 	assert.equal(made(await provider.list({}))[0].deadline.toISOString(), moved.deadline.toISOString(), "list reads the label");
 });
 
+test("a create whose listing names its own machine alone reads that machine once (its start), beside the listing: a second holder is what the reads are for", async () => {
+	const order = [];
+	const { provider, fake } = setup({}, {
+		onStep: async (step) => {
+			if (step === "create" || step === "get") order.push(step);
+			if (step !== "list") return;
+			await new Promise((resolve) => setTimeout(resolve, 5));
+			order.push("listed");
+		},
+	});
+	const ref = made(await create(provider, SPEC, { requestId: "one-read" }));
+	assert.equal(fake.calls.filter(([name, id]) => name === "get" && id === ref.id).length, 1, `one read of the machine: ${fake.calls.map(([name]) => name).join(", ")}`);
+	const after = order.slice(order.indexOf("create"));
+	assert.ok(after.indexOf("get") < after.indexOf("listed"), `its read began before the listing after the vendor's answer was back: ${after.join(", ")}`);
+});
+
 test("the listing finds and get answers: a listing that keeps a deleted machine and shows create's end after an extend changes nothing list, release or a create answers", async () => {
 	const { provider, fake } = setup({}, { stale: true });
 	const ref = made(await create(provider, SPEC, { requestId: "stale" }));
