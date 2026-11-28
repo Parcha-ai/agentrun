@@ -259,7 +259,9 @@ export async function startAudit(deps: AuditDeps & { readonly runId: string; rea
       ...(launch.boxAllow !== undefined ? { boxAllow: launch.boxAllow } : {}),
       ...(launch.boxAllowSet ? { boxAllowSet: true as const } : {}),
       ...(launch.archilDisk ? { archilDisk: launch.archilDisk } : {}),
-      audit: { of: runId, workflow: serve.name, digest: serve.digest, deadlineAt: at + LEARNING_CHILD_MS },
+      // The served run's own loop numbers, when it asked to learn with them: its grade compares on their agree_on
+      // (runner/child-learning.ts), read from this launch, as its process reads no other run's.
+      audit: { of: runId, workflow: serve.name, digest: serve.digest, deadlineAt: at + LEARNING_CHILD_MS, ...(launch.learning?.settings ? { settings: launch.learning.settings } : {}) },
     };
     const started: AuditStarted = { source: "started", run: runId, shadow_run: id, workflow: serve.name, digest: serve.digest, promoted_at: promoted?.at ?? null, ...turn, at: iso((deps.now ?? Date.now)()) };
     // The ledger after (`all`, never `added`): a started line already there (a crash between it and its shadow) is in it,

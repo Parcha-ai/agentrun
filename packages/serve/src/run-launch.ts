@@ -141,13 +141,16 @@ export function sourceProjectOf(value: unknown): SourceProjectLaunch | undefined
 /** What a replay run replays: the graded run, and the learned workflow at the digest it decides. `paidBy`: a replay
  *  that spends on run `paidBy`'s own model key (a keyed check, runner/promotion.ts), whose learning its cost is
  *  (learn/ledger.ts record), never its revision's. `deadlineAt` (ms): a learning child's deadline, its start +
- *  learning-work.ts LEARNING_CHILD_MS; the runner holding it cancels it there (runner.ts). */
+ *  learning-work.ts LEARNING_CHILD_MS; the runner holding it cancels it there (runner.ts). `settings`: an audit's, the loop
+ *  numbers its served run asked to learn with (that run's launch `learning.settings`), which its grade compares on
+ *  (runner/child-learning.ts): a shadow runs with learning off, and its process reads no other run's launch. */
 export interface Replay {
   readonly of: string;
   readonly workflow: string;
   readonly digest: string;
   readonly paidBy?: string;
   readonly deadlineAt?: number;
+  readonly settings?: LearningLoop;
 }
 
 /** The disk a launch record names, and whose it is. */
@@ -164,11 +167,12 @@ const readDisk = (value: unknown): LaunchDisk | undefined =>
 const readReplay = (value: unknown): Replay | undefined => {
   if (!(isObject(value) && typeof value.of === "string" && typeof value.workflow === "string" && typeof value.digest === "string")) return undefined;
   const deadline = typeof value.deadline_at === "string" ? Date.parse(value.deadline_at) : Number.NaN;
-  return { of: value.of, workflow: value.workflow, digest: value.digest, ...(typeof value.paid_by === "string" ? { paidBy: value.paid_by } : {}), ...(Number.isFinite(deadline) ? { deadlineAt: deadline } : {}) };
+  const settings = isObject(value.settings) && learningSettingIssue(value.settings) === undefined ? { settings: learningSettingOf(value.settings as LearningLoop) as LearningLoop } : {};
+  return { of: value.of, workflow: value.workflow, digest: value.digest, ...(typeof value.paid_by === "string" ? { paidBy: value.paid_by } : {}), ...(Number.isFinite(deadline) ? { deadlineAt: deadline } : {}), ...settings };
 };
 
 /** A replay or an audit as a launch body keeps it. */
-const replayBody = (replay: Replay): Record<string, string> => ({ of: replay.of, workflow: replay.workflow, digest: replay.digest, ...(replay.paidBy ? { paid_by: replay.paidBy } : {}), ...(replay.deadlineAt !== undefined ? { deadline_at: new Date(replay.deadlineAt).toISOString() } : {}) });
+const replayBody = (replay: Replay): Json => ({ of: replay.of, workflow: replay.workflow, digest: replay.digest, ...(replay.paidBy ? { paid_by: replay.paidBy } : {}), ...(replay.deadlineAt !== undefined ? { deadline_at: new Date(replay.deadlineAt).toISOString() } : {}), ...(replay.settings ? { settings: { ...replay.settings } as unknown as Json } : {}) });
 
 /** The trigger a launch body names, as read back: `{ id, firing_key }` and its firing's `attrs` (each a string) when it
  *  kept them, or null (triggerOf of the old serve.json). */
@@ -231,7 +235,7 @@ export function launchBody(launch: RunLaunch): Json {
     ...(launch.learning ? { learning: { seed: launch.learning.seed, section: launch.learning.section, ...(launch.learning.workflows?.length ? { workflows: [...launch.learning.workflows] } : {}), ...(launch.learning.noWorkflows ? { noWorkflows: true } : {}), ...(launch.learning.model ? { model: launch.learning.model } : {}), ...(launch.learning.seedFailed ? { seedFailed: launch.learning.seedFailed } : {}), ...(launch.learning.use ? { use: true } : {}), ...(launch.learning.settings ? { settings: { ...launch.learning.settings } as unknown as Json } : {}), ...(launch.learning.seededAt !== undefined ? { seededAt: launch.learning.seededAt } : {}), ...(launch.learning.after?.length ? { after: [...launch.learning.after] } : {}), ...(launch.learning.waited ? { waited: launch.learning.waited } : {}) } } : {}),
     ...(launch.workflowFirst === false ? { workflow_first: false } : {}),
     ...(launch.replay ? { replay: replayBody(launch.replay) } : {}),
-    ...(launch.audit ? { audit: replayBody({ of: launch.audit.of, workflow: launch.audit.workflow, digest: launch.audit.digest, ...(launch.audit.deadlineAt !== undefined ? { deadlineAt: launch.audit.deadlineAt } : {}) }) } : {}),
+    ...(launch.audit ? { audit: replayBody({ of: launch.audit.of, workflow: launch.audit.workflow, digest: launch.audit.digest, ...(launch.audit.deadlineAt !== undefined ? { deadlineAt: launch.audit.deadlineAt } : {}), ...(launch.audit.settings ? { settings: launch.audit.settings } : {}) }) } : {}),
     ...(launch.trigger ? { trigger: launch.trigger } : {}),
     ...(launch.inputOrigin ? { input_origin: launch.inputOrigin } : {}),
     ...(launch.followUp ? { follow_up: true } : {}),
