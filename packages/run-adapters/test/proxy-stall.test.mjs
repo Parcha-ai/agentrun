@@ -281,6 +281,34 @@ test('a stream its provider holds is kept alive for its client: a comment each K
   assert.deepEqual(finals.map((final) => final.code), [MODEL_STALLED]);
 });
 
+test('a stream whose provider sent its headers and no event yet is kept alive from its start, until the bound stops it', async (t) => {
+  t.mock.timers.enable({ apis: ['setTimeout'] });
+  const LONG_MS = 30 * 60_000;
+  const { answers, booked, finals, send } = await drivenProxy(t, { onFinal: true, stallMs: LONG_MS });
+  const got = send();
+  await until(() => answers.length === 1, 'the request reached the provider');
+  answers[0].head();
+  // Nothing is written until the keepalive: it is what sends the client the headers. When the proxy starts its timer
+  // is not seen from here, so the clock moves a keepalive each turn until the first reaches the client.
+  await until(() => keepalivesOf(got.body) > 0 || void t.mock.timers.tick(KEEPALIVE_MS), 'keepalive 1, before any event');
+  assert.equal(got.status, 200);
+  assert.equal(got.type, 'text/event-stream');
+  for (let n = 1; n <= 3; n++) {
+    const before = keepalivesOf(got.body);
+    t.mock.timers.tick(KEEPALIVE_MS);
+    await until(() => keepalivesOf(got.body) > before, `another keepalive (${n}), still before any event`);
+  }
+  assert.equal(eventsOf(got.body).length, 0, 'no event: keepalives only');
+  assert.equal(answers[0].aborted, false, 'the provider\'s request goes on');
+  t.mock.timers.tick(LONG_MS);
+  await until(() => got.ended || got.failed, 'the client\'s answer ended');
+  assert.equal(answers[0].aborted, true);
+  assert.deepEqual(eventsOf(got.body).map((event) => event.name), ['error']);
+  assert.equal(eventsOf(got.body)[0].data.message, stalledWords(LONG_MS));
+  await until(() => booked.length === 1, 'the request was booked');
+  assert.deepEqual(finals.map((final) => final.code), [MODEL_STALLED]);
+});
+
 test('a client waiting on headers is written nothing: the keepalive is for an event stream begun', async (t) => {
   t.mock.timers.enable({ apis: ['setTimeout'] });
   const LONG_MS = 30 * 60_000;
