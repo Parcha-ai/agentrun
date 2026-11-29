@@ -575,6 +575,18 @@ test("a dumped key's value holding a blank and NAME= is cut whole where the answ
   assert.ok(!body.includes("def=ghi"), "the value is carried");
 });
 
+// A process listing (`ps eww`) prints a process's environment after its command, its assignments one after another on
+// one line: a key's value there is held alone too, ended before the next blank and NAME=, and cut where the answer says it.
+test("a key's value a process listing prints beside other assignments on one line is cut where the answer says it: ps eww", async () => {
+  const token = `tokv${hex("ps-token", 20)}`;
+  const answer = `Observed: ${token}`;
+  const output = `    PID TTY      STAT   TIME COMMAND\n      1 ?        Ss     0:00 node app.js APP_TOKEN=${token} SHELL=/bin/bash`;
+  const { doc, body } = await exported(dumpThenAnswer("ps eww", output, answer));
+  assert.deepEqual(cutsAt(doc, "/rows/1/tool_result_preview").map((cut) => cut.kind), ["dump"], JSON.stringify(doc.cuts));
+  assert.ok(!body.includes(token), "the token is carried");
+  assert.equal(valueAt(doc, "/rows/2/text"), "Observed: [redacted:held-value]");
+});
+
 // A listing flattened onto one line (the run's title) prints its assignments one after another: there each value ends
 // before the next blank and NAME=, so a key's value is held alone and cut where a message says it.
 test("a key's value in a run's title made of a transcript is cut where a message says it: its value ends before the next NAME=", async () => {
