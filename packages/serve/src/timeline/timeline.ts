@@ -930,7 +930,7 @@ function createProjector(options: TimelineOptions) {
    *  read's `tool_input` from `raw`, the arguments as the call came; `fields` is what differs between a stored call and
    *  a nested one. Arguments argsOf withholds whole preview as "[redacted]". */
   const useRow = (conv: number, rowId: string, callId: string, name: string, args: Obj, raw: Obj, fields: Partial<TimelineEvent>) =>
-    make("tool_use", conv, rowId, { summary: label(name, args), tool_name: name, tool_use_id: callId, tool_input_preview: withheldArgs.has(args) ? "[redacted]" : inputPreview(args, caps.preview), ...inputOf(args, raw), ...fields });
+    make("tool_use", conv, rowId, { summary: label(name, args), tool_name: name, tool_use_id: callId, tool_input_preview: withheldArgs.has(args) ? "[redacted]" : inputPreview(args, caps.preview, name), ...inputOf(args, raw), ...fields });
   /** A `calls` read's `tool_input` (inputShown), at most `calls.result` characters of names and values a row: the raw arguments
    *  through `calls.input`, else the arguments as the rows show them. None when the arguments themselves are withheld:
    *  argsOf reads `raw` whole through `holds`, so a value split across two of the raw strings withholds both. */
