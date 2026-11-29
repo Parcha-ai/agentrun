@@ -106,7 +106,8 @@ for (const harness of ["pi", "claude-agent", "codex"]) {
     assert.equal((await api("POST", "/agents", agent(id, { learning: true, harness, instructions: "Answer the question." }))).status, 201);
     const { runId, prompt } = await ran(api, id);
     assert.deepEqual(await pinOf({ data }, runId), { seed: (await newestOf(data, id)).id }, "a first run has a pin, with nothing learned");
-    assert.ok(prompt.includes(`Answer the question.\n\n# Learned\n\n${NOTHING_YET}`), prompt);
+    // Its instructions, then # Learned as its own section (a CLI harness's sections are lines of their own).
+    assert.ok(prompt.includes(`# Learned\n\n${NOTHING_YET}`) && prompt.indexOf("Answer the question.") < prompt.indexOf("# Learned"), prompt);
     assert.equal(prompt.split("# Learned").length, 2, "one section");
   });
 }
