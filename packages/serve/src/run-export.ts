@@ -180,27 +180,28 @@ async function filesOf(files: readonly ExportFile[], truncated: boolean, uncount
   return { carried, omitted };
 }
 
-/** A NAME=value a dump printed: its value quoted, or bare to the end of its line (an env listing prints a value with
- *  spaces as it is: APP_TOKEN=alpha beta gamma, APP_TOKEN=abc def=ghi), its trailing blanks left out. */
-const ASSIGNMENT = /(?<![A-Za-z0-9_$])([A-Za-z_][A-Za-z0-9_]{0,127})=("[^"\n]*"|'[^'\n]*'|[^\s"'](?:[^\n]*\S)?)/g;
-/** The same in a listing flattened onto one line (a run's title), which prints its assignments one after another: a bare
- *  value ends before the next blank and NAME=, or at the line's end. */
-const FLAT_ASSIGNMENT = /(?<![A-Za-z0-9_$])([A-Za-z_][A-Za-z0-9_]{0,127})=("[^"\n]*"|'[^'\n]*'|[^\s"'](?:[^\n]*?\S)??(?=\s+[A-Za-z_][A-Za-z0-9_]{0,127}=|[^\S\n]*(?:\n|$)))/g;
+/** A NAME=value a dump printed, its value quoted or bare, read two ways, and both held: bare to the end of its line, its
+ *  trailing blanks left out (an env listing prints a value with spaces as it is: APP_TOKEN=abc def=ghi), and bare to the
+ *  next blank and NAME= on the line (a process listing, `ps eww`, and a listing flattened onto one line, a run's title,
+ *  print their assignments one after another). Holding both only holds more. */
+const ASSIGNMENTS = [
+  /(?<![A-Za-z0-9_$])([A-Za-z_][A-Za-z0-9_]{0,127})=("[^"\n]*"|'[^'\n]*'|[^\s"'](?:[^\n]*\S)?)/g,
+  /(?<![A-Za-z0-9_$])([A-Za-z_][A-Za-z0-9_]{0,127})=("[^"\n]*"|'[^'\n]*'|[^\s"'](?:[^\n]*?\S)??(?=\s+[A-Za-z_][A-Za-z0-9_]{0,127}=|[^\S\n]*(?:\n|$)))/g,
+] as const;
 const QUOTED = /^(["'])([^]*)\1$/;
-
-/** A dump's text, and whether it was read as lines flattened onto one (CutContext). */
-type Dumped = { readonly text: string; readonly flattened: boolean };
 
 /** What the dumps a pass cut held, to hold when the bundle is cut again: each assignment whole, as it was printed, and its
  *  value alone where its name is a key's (secret-name.ts keyShaped) and the value is no placeholder (isPlaceholder, a
  *  value in no code). The scrubber drops a held value under MIN_SECRET, as it drops any. */
-function dumpedValues(dumped: readonly Dumped[]): string[] {
+function dumpedValues(dumped: readonly string[]): string[] {
   const values = new Set<string>();
-  for (const { text, flattened } of dumped) {
-    for (const [whole, name, printed] of text.matchAll(flattened ? FLAT_ASSIGNMENT : ASSIGNMENT)) {
-      values.add(whole);
-      const value = QUOTED.exec(printed!)?.[2] ?? printed!;
-      if (keyShaped(name!) && !isPlaceholder(value, { name: name!, code: false })) values.add(value);
+  for (const text of dumped) {
+    for (const assignment of ASSIGNMENTS) {
+      for (const [whole, name, printed] of text.matchAll(assignment)) {
+        values.add(whole);
+        const value = QUOTED.exec(printed!)?.[2] ?? printed!;
+        if (keyShaped(name!) && !isPlaceholder(value, { name: name!, code: false })) values.add(value);
+      }
     }
   }
   return [...values];
@@ -235,7 +236,7 @@ export async function exportBundle(input: ExportInput): Promise<{ body: string; 
   };
   const cutWith = async (more: readonly string[], outside?: ReadonlyMap<string, readonly string[]>) => {
     const held = [...input.held, ...more];
-    const dumped: Dumped[] = [];
+    const dumped: string[] = [];
     const outsides = new Map<string, string[]>();
     // `source` is the path as the run wrote it, never written into the bundle: the scrubber reads a file's content knowing
     // it (a `.env.<held value>` file is still an env file, cut whole), and the bundle carries the cut path alone.
@@ -278,7 +279,7 @@ export async function exportBundle(input: ExportInput): Promise<{ body: string; 
       // its cut held (ruling C), and its other assignments are still dumped values to hold.
       const { dumps } = result;
       if (dumps.length) {
-        dumped.push(...dumps.map((span) => ({ text: text.slice(span.start, span.end), flattened: context?.flattened === true })));
+        dumped.push(...dumps.map((span) => text.slice(span.start, span.end)));
         // The string's text between its dumps (in order and apart), each piece on its own.
         const pieces: string[] = [];
         let from = 0;
