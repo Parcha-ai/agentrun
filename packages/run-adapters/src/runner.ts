@@ -259,9 +259,10 @@ export async function modelPortFor(writer: SessionWriter, options: ModelPortOpti
  *  left, so a request a crash cut off (or one still in flight, read from another process or session) counts at the
  *  figure its host held for it, and leaves the spend unknown when there is none. `chargedUsd` is what the answered
  *  requests were charged alone (a crash's cut one at its hold among them), never one still in flight at its hold; null:
- *  one charged has no figure. */
-export function sessionSpendOf(records: readonly SessionRecord[]): { turns: number[]; held: Map<number, number>; hosts: Map<number, string>; answered: Set<number>; openHolds: Set<number>; spentUsd: number | null; chargedUsd: number | null; figures: { turn: number; usd: number | null }[]; cost: SessionCost } {
-  const requests = records.filter((r) => r.kind === RUNNER_RECORDS.request).map((r) => (r.data ?? {}) as { turn?: number; heldUsd?: unknown; host?: unknown; hold?: unknown });
+ *  one charged has no figure. `openHolds`: the hold-only steps still open; `pending`: the pending paid steps still open
+ *  (ModelRequest.paid.pending: their call returned, a later call settles them), each counted in `spentUsd` at its hold. */
+export function sessionSpendOf(records: readonly SessionRecord[]): { turns: number[]; held: Map<number, number>; hosts: Map<number, string>; answered: Set<number>; openHolds: Set<number>; pending: Set<number>; spentUsd: number | null; chargedUsd: number | null; figures: { turn: number; usd: number | null }[]; cost: SessionCost } {
+  const requests = records.filter((r) => r.kind === RUNNER_RECORDS.request).map((r) => (r.data ?? {}) as { turn?: number; heldUsd?: unknown; host?: unknown; hold?: unknown; pending?: unknown });
   const turns = requests.map((data, i) => data.turn ?? i + 1);
   // Hold-only steps (ModelRequest.paid.hold): money reserved, never spent. One still open is no spend here: the process
   // that holds it counts it in flight (runBooking), and a lost claim's is given back (bookCut), never booked as cut.
@@ -320,17 +321,21 @@ export function sessionSpendOf(records: readonly SessionRecord[]): { turns: numb
   // Every figure so far is an answered request's: what they were charged, before the open ones count at their holds.
   const chargedUsd = spentUsd;
   const openHolds = new Set<number>();
+  const pendingTurns = new Set<number>();
+  requests.forEach((data, i) => { if (data.pending === true && data.hold !== true) pendingTurns.add(turns[i]!); });
+  const pending = new Set<number>();
   for (const turn of turns) {
     if (answered.has(turn)) continue;
     if (holdOnly.has(turn)) {
       openHolds.add(turn);
       continue;
     }
+    if (pendingTurns.has(turn)) pending.add(turn);
     spentUsd = spent(spentUsd, worst(turn));
     figures.push({ turn, usd: worst(turn) ?? null });
     if (!onPlan.has(turn)) unpriced++;
   }
-  return { turns, held, hosts, answered, openHolds, spentUsd, chargedUsd, figures, cost: costOfParts([{ known, bounded, atMost, unpriced }]) };
+  return { turns, held, hosts, answered, openHolds, pending, spentUsd, chargedUsd, figures, cost: costOfParts([{ known, bounded, atMost, unpriced }]) };
 }
 
 /** A cost's parts, each charge counted by turnCostOf: `known`, the sum of the figures that are a charge's own; `bounded`,

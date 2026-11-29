@@ -26,6 +26,8 @@ const { journalRecords } = await import("../dist/runner/journal-reader.js");
 const { BACKGROUND_CONTEXT } = await import("@earendil-works/chord/context");
 /** The wrap-up's refusals run-1's journal keeps (CAP_REFUSED): each refused call and the cap it was refused under. */
 const refusalsKept = async (store) => (await journalRecords(store.readJournal("run-1"), BACKGROUND_CONTEXT)).entries.filter((entry) => entry.kind === "agentrun.cap_refused").map((entry) => entry.data);
+/** The wrap-up notes run-1's journal keeps (agentrun.cap_wrapup): each told to the model on a request. */
+const notesKept = async (store) => (await journalRecords(store.readJournal("run-1"), BACKGROUND_CONTEXT)).entries.filter((entry) => entry.kind === "agentrun.cap_wrapup").map((entry) => entry.data);
 const TIMING = { ...STEADY_LEASE, pollMs: 20, commandPollMs: 30 };
 const quiet = { beforeIntent: async () => {}, beforeResult: async () => {} };
 after(closeOpenSessions);
@@ -335,6 +337,79 @@ test("a hold-only reservation still open (a browser session's reserve) counts to
   assert.deepEqual(texts(requests), ["reserved", WRAP_UP_TEXT]);
   assert.equal(ran.read, 0);
   assert.equal(judged.filter((answer) => answer && "refuse" in answer).length, 0, "the cap refused no request");
+});
+
+/** A decision model whose hold is its input alone: $1 a million input tokens, its output free. */
+const DECIDER = { id: "decider", api: "openrouter", price: { input: 1, output: 0 }, outputCeiling: null };
+
+/** A run under a $1 cap, each model request held and billed at $0.01, whose first call opens a step in another session of
+ *  the run (`open`, given the run's ledger: a paid call's request or a decision, admitted and not yet answered), whose
+ *  second call is a read judged with that step still out, and whose third settles the step at $0.001 (`close`). The step
+ *  is held at `heldUsd`. A model told to wrap up answers at once. Its requests to the provider, the read's runs, and the
+ *  run's end. */
+async function besideOpenStep(t, { open, close, heldUsd }) {
+  let ledger;
+  const ran = { read: 0 };
+  const tools = {
+    open: { name: "open", replaySafe: false, run: async () => (await open(ledger, heldUsd), "opened") },
+    read: { name: "read", replaySafe: true, run: async () => (ran.read++, "read") },
+    close: { name: "close", replaySafe: false, run: async () => (await close(ledger), "closed") },
+  };
+  const requests = [];
+  const scripted = scriptedOrigin([{ call: "open" }, { call: "read" }, { call: "close" }, { say: "answered after the step settled" }], requests);
+  const told = scriptedOrigin(Array.from({ length: 6 }, () => ({ say: "answered from what it had" })), requests);
+  const fetch = (url, init) => (toldToWrapUp(JSON.parse(String(init.body))) ? told : scripted)(url, init);
+  const { row, judged, server } = await wrapRun(t, { capUsd: 1, hold: 0.01, billed: 0.01, fetch, tools, onLedger: (given) => void (ledger = given) });
+  return { row, judged, server, requests, ran };
+}
+
+// What the run keeps back (R): a typical step ($0.01) and the least answer of a $0.01 request ($0.0025). The step out is
+// held so that, after two requests ($0.02 spent), the step's whole hold leaves less than R: counted whole, the read is
+// refused. Counted as a request in flight it is min(hold, R), plus one R for the conversation waiting on it: the run has
+// taken $0.02 + 2R, so the read runs, and the next request still fits beside the step's whole hold, as admission holds it.
+const R = reserveAt(0.01, 0.01);
+const OUT = 1 - 0.02 - R + 0.001;
+
+test("a paid call's request still out in the run's tool session counts toward the wrap-up at the lesser of its hold and one step and answer, as the run's own requests do: the read beside it runs", async (t) => {
+  assert.equal(wrappingUp(1, 0.02 + OUT, R), true, "counted whole, the step out would wrap the run up");
+  const { row, requests, ran, server, judged } = await besideOpenStep(t, {
+    heldUsd: OUT,
+    open: (ledger, holdUsd) => ledger.paid.admit({ id: "search-1", name: "a paid search", holdUsd, basis: "its price" }),
+    close: (ledger) => ledger.paid.settle("search-1", 0.001),
+  });
+  assert.deepEqual([row.state, row.summary], ["ended", null], JSON.stringify(row));
+  assert.deepEqual(texts(requests), ["opened", "read", "closed"], "the read beside the paid request ran");
+  assert.equal(ran.read, 1);
+  assert.deepEqual(await refusalsKept(server), [], "no call was refused for the cap");
+  assert.deepEqual(await notesKept(server), [], "no wrap-up note was told: the note counts what is out as the gate does");
+  assert.equal(judged.filter((answer) => answer && "refuse" in answer).length, 0, "the cap refused no request");
+});
+
+test("a decision's request still out in the run's decision session counts toward the wrap-up at the lesser of its hold and one step and answer: the read beside it runs", async (t) => {
+  const { row, requests, ran, server, judged } = await besideOpenStep(t, {
+    heldUsd: OUT,
+    open: (ledger, holdUsd) => ledger.decisions.admit({ kind: "decision", id: "d1", model: DECIDER, inputTokens: Math.round(holdUsd * 1e6) }),
+    close: (ledger) => ledger.decisions.settle("d1", { end: "charged", usd: 0.001 }),
+  });
+  assert.deepEqual([row.state, row.summary], ["ended", null], JSON.stringify(row));
+  assert.deepEqual(texts(requests), ["opened", "read", "closed"], "the read beside the decision ran");
+  assert.equal(ran.read, 1);
+  assert.deepEqual(await refusalsKept(server), [], "no call was refused for the cap");
+  assert.deepEqual(await notesKept(server), [], "no wrap-up note was told: the note counts what is out as the gate does");
+  assert.equal(judged.filter((answer) => answer && "refuse" in answer).length, 0, "the cap refused no request");
+});
+
+test("a pending paid step (its call returned, settled by a later call) counts toward the wrap-up at its whole hold, as committed spend: the read beside it is refused", async (t) => {
+  const { row, requests, ran, server } = await besideOpenStep(t, {
+    heldUsd: OUT,
+    open: (ledger, holdUsd) => ledger.paid.admit({ id: "job-1", name: "a queued job", holdUsd, basis: "its quoted price", pending: true }),
+    close: (ledger) => ledger.paid.settle("job-1", 0.001),
+  });
+  assert.deepEqual([row.state, row.summary], ["ended", null], `it answered from what it had: ${JSON.stringify(row)}`);
+  assert.equal(ran.read, 0, "the read beside the pending step was refused");
+  assert.equal(texts(requests)[1], WRAP_UP_TEXT, `the read's result is the wrap-up's words: ${JSON.stringify(texts(requests))}`);
+  assert.ok((await refusalsKept(server)).length >= 1, "the refusal is kept on the run");
+  assert.ok((await notesKept(server)).length >= 1, "the note counts the pending step whole as the gate does: told no later than the refusal");
 });
 
 test("a single-agent run under a $0.30 cap spends past 75% and still works: its tools stop only when it can no longer afford a typical step and a final answer, and it answers under the cap", async (t) => {
