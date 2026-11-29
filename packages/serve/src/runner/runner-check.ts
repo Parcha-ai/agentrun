@@ -23,6 +23,7 @@ import { TOOL_KEY_ROWS } from "../key-words.js";
 import { PRIVATE_HOSTS_ENV } from "../mcp-private-hosts.js";
 import { HARNESS_MODULES_SETTING, HARNESS_RECIPES_SETTING } from "../harness-table.js";
 import { GATEWAY_IDS_ENV } from "../model-gateway.js";
+import { HARNESS_MODEL_ENV } from "../model.js";
 import { BOX_CPUS_ENV, BOX_MAX_TUNNELS_ENV, BOX_MEMORY_ENV, BOX_PIDS_ENV, MCP_ALLOW_LOOPBACK_ENV } from "../start-switches.js";
 import { DOCKER_IMAGE_ENV } from "../box-image.js";
 import { type Interfaces, RunnerLiveRefused, runnerLiveOf } from "../live-reach.js";
@@ -58,6 +59,8 @@ const FIXED: ReadonlySet<string> = new Set([
   "AGENT_MODEL",
   "AGENT_MODEL_FAST",
   "AGENT_MODEL_STRONG",
+  // And a harness's own default (model.ts HARNESS_MODEL_ENV: AGENT_MODEL_CODEX).
+  ...Object.values(HARNESS_MODEL_ENV),
   BOX_ALLOW_ENV,
   PRIVATE_HOSTS_ENV,
   // How a gateway is sent a model id (model-gateway.ts), and whether runs may reach an MCP server on loopback: each read

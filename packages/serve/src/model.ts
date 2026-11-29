@@ -60,6 +60,15 @@ const TIER_ENV: Record<Tier, string> = { fast: "AGENT_MODEL_FAST", default: "AGE
 /** The model `env` names for `tier` of its own (AGENT_MODEL_FAST, AGENT_MODEL_STRONG; AGENT_MODEL for the default), or
  *  undefined when it names none: a tier the host has no model of, whose request runs on the run's own model. */
 export const tierModelOf = (env: NodeJS.ProcessEnv, tier: Tier): string | undefined => env[TIER_ENV[tier]] || undefined;
+/** The variable that names a harness's own default, read like a tier's: before AGENT_MODEL for a revision of that harness
+ *  that names no model, so a host whose default is one the harness's own catalog does not list (a gateway's Claude model,
+ *  for codex) runs it on one it does. Its price is `<variable>_PRICE` (gatewayPrices). A fixed table: a variable named from
+ *  a harness id could read AGENT_MODEL_API_KEY as a model. */
+export const HARNESS_MODEL_ENV: Readonly<Record<string, string>> = { codex: "AGENT_MODEL_CODEX" };
+/** The default `env` names for `harness` of its own (HARNESS_MODEL_ENV), or undefined. */
+export const harnessModelOf = (env: NodeJS.ProcessEnv, harness: string): string | undefined => (Object.hasOwn(HARNESS_MODEL_ENV, harness) ? env[HARNESS_MODEL_ENV[harness]!] : undefined) || undefined;
+/** The model ids this host configures (each tier's and each harness's own), which go to a gateway as configured. */
+export const configuredModels = (env: NodeJS.ProcessEnv): string[] => [...Object.values(TIER_ENV), ...Object.values(HARNESS_MODEL_ENV)].map((name) => env[name]).filter((id): id is string => Boolean(id));
 /** The workflow node kinds that run on a model. */
 export const MODEL_NODES = ["agent", "decide", "extract", "report"] as const;
 
@@ -120,12 +129,12 @@ export const ADD_A_KEY = `add a model key in Settings → Model keys, or set ${[
 /** Whether a ChatGPT sign-in here would give `harness` its model, where it wants a key now: `signed_out` (none yet) or
  *  `expired` (sign in again). None where it would not: a harness that needs a key whatever the plan (PLAN_HARNESSES), a
  *  server that cannot sign in (a runner, a faux model), one behind serve's gateway (its model is the gateway's), one
- *  signed in, or one whose AGENT_MODEL names a key's model the harness runs (hostModel keeps it signed in or not). */
+ *  signed in, or one whose own default (harnessModelOf) or AGENT_MODEL names a key's model the harness runs (hostModel
+ *  keeps it signed in or not). */
 export function planWouldRun(env: NodeJS.ProcessEnv, harness: string): "signed_out" | "expired" | undefined {
   const plan = planOf(env);
   if (!plan || env[FAUX_ENV] || env.AGENT_MODEL_BASE_URL || !PLAN_HARNESSES.includes(harness) || plan.state === "signed_in") return undefined;
-  const named = env.AGENT_MODEL;
-  if (named && !named.startsWith(`${PLAN_PROVIDER}/`) && harnessRuns(env, named, harness)) return undefined;
+  if ([harnessModelOf(env, harness), env.AGENT_MODEL].some((named) => named && !named.startsWith(`${PLAN_PROVIDER}/`) && harnessRuns(env, named, harness))) return undefined;
   return plan.state;
 }
 
@@ -151,7 +160,8 @@ export const ollamaWouldRun = (env: NodeJS.ProcessEnv, harness: string): boolean
  *  wire's vendor's model (or that vendor's on OpenRouter), or behind serve's gateway, on the wire it serves, any id. */
 export const harnessRuns = (env: NodeJS.ProcessEnv, id: string, harness: string): boolean => harnessOf(env, harness)?.runs(env, id) ?? true;
 
-/** The model a revision that names none runs on with `harness`, for `tier`: the tier's own variable, else AGENT_MODEL,
+/** The model a revision that names none runs on with `harness`, for `tier`: the tier's own variable, else the harness's
+ *  own (harnessModelOf: AGENT_MODEL_CODEX), else AGENT_MODEL,
  *  each only when `harness` runs it (harnessRuns; one it can't is skipped, never an error), else that of the first of
  *  MODEL_KEYS whose key is here (a placeholder behind a base URL counts) and that `harness` runs on, else, in a run's
  *  process that holds none of those keys, the one the server's keys gave it (DEFAULT_MODEL_ENV), else, where `harness`
@@ -161,10 +171,10 @@ export function hostModel(env: NodeJS.ProcessEnv, tier: Tier = "default", harnes
   return settingsModel(env, tier, harness) ?? localDefault(env, harness);
 }
 
-/** hostModel's choice from this host's own settings (a tier variable, AGENT_MODEL, the plan, Claude Code's login, a key,
+/** hostModel's choice from this host's own settings (a tier variable, the harness's own, AGENT_MODEL, the plan, Claude Code's login, a key,
  *  the server's default): undefined where none names one, and only then is the Ollama here asked (localDefault). */
 function settingsModel(env: NodeJS.ProcessEnv, tier: Tier, harness: string): string | undefined {
-  for (const id of [env[TIER_ENV[tier]], env.AGENT_MODEL]) if (id && harnessRuns(env, id, harness)) return id;
+  for (const id of [tier === "default" ? undefined : env[TIER_ENV[tier]], harnessModelOf(env, harness), env.AGENT_MODEL]) if (id && harnessRuns(env, id, harness)) return id;
   // Signed in to a ChatGPT plan, codex and pi run on it by default: a key's model is then named (`openai/<id>`).
   if (PLAN_HARNESSES.includes(harness) && signedIn(env) && !env.AGENT_MODEL_BASE_URL) return `${PLAN_PROVIDER}/${planModel(env)}`;
   // On Claude Code's login on this machine, claude-agent runs Anthropic's model on it by default (provider.ts).
@@ -287,10 +297,10 @@ async function choose(env: NodeJS.ProcessEnv, ref: string | PinnedModel | undefi
     }
     if (!named) return { why: `${none}: name the gateway's model in AGENT_MODEL where AgentRun starts, or pick its models in Settings → Model keys → Use a model gateway.`, host: true, needs: "key" };
     // A revision's model, and a key's default (MODEL_KEYS: "provider/model"), go as the gateway takes its ids (bare: the
-    // part after the provider), that provider pricing them; the host's own AGENT_MODEL or tier id goes as configured.
+    // part after the provider), that provider pricing them; the host's own AGENT_MODEL, tier or harness id goes as configured.
     // A name equal to one of the host's configured ids (the picker lists them: model-form.ts pickerCandidates) is that
     // host id whoever names it, so a revision that picks it is sent what the host configured, never a cut of it.
-    const configured = [env.AGENT_MODEL, env.AGENT_MODEL_FAST, env.AGENT_MODEL_STRONG].includes(named);
+    const configured = configuredModels(env).includes(named);
     const id = ref ?? (configured ? undefined : named);
     const slash = id?.indexOf("/") ?? -1;
     const sent = id && !configured && env.AGENT_MODEL_GATEWAY_IDS === "bare" ? id.slice(slash + 1) : named;
@@ -601,8 +611,12 @@ export async function gatewayClaudeModel(env: NodeJS.ProcessEnv): Promise<ModelR
   return gatewayWire(await catalogPrices(), id, undefined) === "anthropic-messages" ? { provider: MODEL_PROVIDER, modelId: id } : undefined;
 }
 
+/** The price set for `id` as a harness's own model (`AGENT_MODEL_CODEX_PRICE` where AGENT_MODEL_CODEX is `id`), or undefined. */
+const harnessPrice = (env: NodeJS.ProcessEnv, id: string): string | undefined => Object.values(HARNESS_MODEL_ENV).map((name) => (env[name] === id ? env[`${name}_PRICE`] : undefined)).find(Boolean);
+
 /** The price of each gateway model of `byTier` (its tiers' models, `namedBy` the provider a ref named), in USD per million
- *  input, output, cache-read and cache-write tokens: a tier's own price (`AGENT_MODEL_FAST_PRICE`,
+ *  input, output, cache-read and cache-write tokens: a harness's own model takes its own price (`AGENT_MODEL_CODEX_PRICE`,
+ *  HARNESS_MODEL_ENV), a tier's own price (`AGENT_MODEL_FAST_PRICE`,
  *  `AGENT_MODEL_STRONG_PRICE`) goes with its model, else the default's (`AGENT_MODEL_PRICE`); a model two tiers share
  *  takes the default's. With none set, pi-ai's catalog prices it (catalogPrice), from a metered entry alone: a $0 one (a
  *  plan's, a free tier's) never prices it (#2339). An id with no price
@@ -613,7 +627,7 @@ async function gatewayPrices(env: NodeJS.ProcessEnv, byTier: ReadonlyMap<Tier, M
   const prices = new Map<string, { given: string | undefined; named: string | undefined }>();
   for (const tier of ["default", "fast", "strong"] as const) {
     const id = byTier.get(tier)?.modelId;
-    if (id !== undefined && !prices.has(id)) prices.set(id, { given: (tier !== "default" && env[`${TIER_ENV[tier]}_PRICE`]) || env.AGENT_MODEL_PRICE || undefined, named: namedBy.get(tier) });
+    if (id !== undefined && !prices.has(id)) prices.set(id, { given: harnessPrice(env, id) || (tier !== "default" && env[`${TIER_ENV[tier]}_PRICE`]) || env.AGENT_MODEL_PRICE || undefined, named: namedBy.get(tier) });
   }
   const catalog = listed ?? ([...prices.values()].some((price) => price.given === undefined) ? await catalogPrices() : new Map<string, Listed[]>());
   const out = new Map<string, ModelCost>();
