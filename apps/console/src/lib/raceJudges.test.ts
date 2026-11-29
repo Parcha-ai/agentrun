@@ -55,8 +55,8 @@ describe("a race's judges", () => {
   });
 
   it("the deep judge runs the judge document on the picked harness and model, over the lanes' records as files", () => {
-    const sent = deepJudgeStart("race-1", lanes, { harness: "claude-agent", model: "opus" }, ["f1", "f2", "f3", "f4"], 2);
-    expect(sent.agent).toMatchObject({ id: "race-race-1-judge-2", harness: "claude-agent", model: "opus", tools: ["read"] });
+    const sent = deepJudgeStart("race-1", lanes, { harness: "claude-agent", model: "opus" }, ["f1", "f2", "f3", "f4"], "k2");
+    expect(sent.agent).toMatchObject({ id: "race-race-1-judge-k2", harness: "claude-agent", model: "opus", tools: ["read"] });
     expect(sent.agent.output_schema).toMatchObject({ required: ["summary", "winner", "ranking", "entries"] });
     expect(sent.run.file_ids).toEqual(["f1", "f2", "f3", "f4"]);
     expect(sent.run.labels).toMatchObject({ race: "race-1", role: DEEP_JUDGE, harness: "claude-agent", model: "opus", "blind.A": expect.any(String) });

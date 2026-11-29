@@ -62,17 +62,26 @@ export function RaceJudges({ v2, label, lanes, judges, harnesses, now, onStarted
   const [choice, setChoice] = useState<LaneChoice | null>(() => judgePick(harnesses));
   useEffect(() => { if (!choice) setChoice(judgePick(harnesses)); }, [harnesses]); // eslint-disable-line react-hooks/exhaustive-deps
   const [deepState, setDeepState] = useState<{ busy: boolean; error: string | null }>({ busy: false, error: null });
-  const picks = useRef(0);
+  // A judgment asked for and not yet confirmed started: its agent, run and key, kept so the button asked again (after an
+  // answer lost on the way back) sends the same start, which the server answers with the run it already started, never
+  // a second paid one. A new harness or model is a new judgment; a confirmed start lets it go.
+  const asking = useRef<{ choice: LaneChoice; sent: ReturnType<typeof deepJudgeStart>; key: string } | null>(null);
   const startDeep = async () => {
     if (!choice || deepState.busy) return;
     setDeepState({ busy: true, error: null });
     try {
-      const full = await inFull(v2, lanes);
-      const blind = blinded(label, full);
-      const files = await Promise.all(blind.map(async (b) => (await upload(laneRecord(await v2.runExport(b.run.run_id), b.id))).file_id));
-      const sent = deepJudgeStart(label, full, choice, files, deep.length + ++picks.current);
+      const was = asking.current;
+      if (!was || was.choice.harness !== choice.harness || was.choice.model !== choice.model) {
+        const full = await inFull(v2, lanes);
+        const blind = blinded(label, full);
+        const files = await Promise.all(blind.map(async (b) => (await upload(laneRecord(await v2.runExport(b.run.run_id), b.id))).file_id));
+        const key = uuid();
+        asking.current = { choice, key, sent: deepJudgeStart(label, full, choice, files, key.replace(/-/g, "").slice(0, 12)) };
+      }
+      const { sent, key } = asking.current!;
       const revision = await firstRevision(v2, sent.agent);
-      await v2.startRun(sent.agent.id, { ...sent.run, revision }, uuid());
+      await v2.startRun(sent.agent.id, { ...sent.run, revision }, key);
+      asking.current = null;
       setDeepState({ busy: false, error: null });
       onStarted();
     } catch (e) {

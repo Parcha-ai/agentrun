@@ -79,13 +79,13 @@ export function laneRecord(bundle: unknown, id: string): File {
 }
 
 /** What the deep judge of race `label` sends, on `choice`, over the lanes' records already sent as `fileIds` (in the
- *  blind order). Its id names the race and `pick` (the page's count of judges asked for), so the same ask sent again
- *  after a lost answer finds the agent that answer made, and a new ask makes a new one. */
-export function deepJudgeStart(label: string, lanes: readonly Run[], choice: LaneChoice, fileIds: string[], pick: number, maxCostUsd = DEEP_JUDGE_CAP_USD): JudgeStart {
+ *  blind order). Its id names the race and `ask`, one id a judgment asked for (the page's): the same ask sent again after
+ *  a lost answer finds the agent that answer made, and a new ask, on whatever harness and model, makes a new one. */
+export function deepJudgeStart(label: string, lanes: readonly Run[], choice: LaneChoice, fileIds: string[], ask: string, maxCostUsd = DEEP_JUDGE_CAP_USD): JudgeStart {
   const blind = blinded(label, lanes);
   const doc = DEEP_JUDGE_DOC;
   return {
-    agent: { id: `race-${label}-judge-${pick}`, version: 1, name: `Race ${label}, judge ${pick}`, instructions: doc.instructions, tools: doc.tools, output_schema: doc.output_schema, harness: choice.harness, model: choice.model, skills: [] },
+    agent: { id: `race-${label}-judge-${ask}`, version: 1, name: `Race ${label}, judge ${ask}`, instructions: doc.instructions, tools: doc.tools, output_schema: doc.output_schema, harness: choice.harness, model: choice.model, skills: [] },
     run: {
       input: { content: `Judge the race. Every lane was given this task:\n\n${taskOf(lanes)}\n\nTheir records: ${blind.map((b) => `inputs/lane-${b.id}.json`).join(", ")}.` },
       file_ids: fileIds,

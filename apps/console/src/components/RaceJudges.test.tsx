@@ -83,4 +83,48 @@ describe("RaceJudges", () => {
     expect(started).toHaveLength(0);
     expect(host.querySelector("[data-quick-judge]")?.textContent).toContain("It starts when every lane has ended.");
   });
+
+  it("the deep judge asked again after a lost answer sends the same start, so the server finds its run; a new judgment is a new agent and key", async () => {
+    const { v2, started } = server(lanes);
+    const uploads: string[] = [];
+    let lose = true;
+    const startRun = v2.startRun;
+    const api = {
+      ...v2,
+      runExport: async (id: string) => ({ format: "agentrun.share/1", agent: { kind: "agentic", name: `lane of ${id}` }, rows: [] }),
+      startRun: async (agent: string, body: Record<string, unknown>, key: string) => {
+        const run = await startRun(agent, body, key);
+        if (lose) { lose = false; throw new Error("the connection closed before the answer"); }
+        return run;
+      },
+    };
+    const quick = listed(run("q", { race: "bench", role: QUICK_JUDGE }, { status: "completed" }));
+    const harnesses = [{ id: "claude-agent", available: true, default_model: "anthropic/claude-opus-5.5" }];
+    const host = document.body.appendChild(document.createElement("div"));
+    root = createRoot(host);
+    act(() => root!.render(createElement(RaceJudges, {
+      v2: api as never, label: "bench", lanes: lanes.map(listed), judges: [quick], harnesses, now: Date.now(), onStarted: () => {},
+      upload: async (file: File) => { uploads.push(file.name); return { file_id: `f${uploads.length}` }; },
+    })));
+    await settle();
+    const judge = () => [...host.querySelectorAll("[data-deep-judge] button")].find((b) => /Judge/.test(b.textContent ?? "")) as HTMLButtonElement;
+
+    act(() => judge().click());
+    await settle();
+    expect(host.querySelector("[data-deep-judge]")?.textContent).toContain("The judge did not start");
+    act(() => judge().click());
+    await settle();
+    expect(started).toHaveLength(2);
+    expect(started[1].agent).toBe(started[0].agent);
+    expect(started[1].key).toBe(started[0].key);
+    expect(uploads).toHaveLength(4);
+
+    act(() => judge().click());
+    await settle();
+    expect(started).toHaveLength(3);
+    expect(started[2].agent).not.toBe(started[0].agent);
+    expect(started[2].key).not.toBe(started[0].key);
+    expect(started[2].agent).toMatch(/^race-bench-judge-[0-9a-f]{12}$/);
+    expect(uploads).toHaveLength(8);
+  });
 });
