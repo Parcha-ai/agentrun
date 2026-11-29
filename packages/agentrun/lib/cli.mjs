@@ -331,24 +331,70 @@ function unsupported(bytes) {
   return { error: { ...error, code, status: 501, message } };
 }
 
+/** A server restarting (or a gateway in front of it) answers 503 with `details.reason` `server_unavailable` until it is
+ *  back, which can take a minute or more: a GET, or a request with an Idempotency-Key, is sent again for up to
+ *  RESTART_BUDGET_MS from the first such answer, each wait the backoff capped at RESTART_STEP_MS and never under the
+ *  server's own (its Retry-After, or its error's retry_after_ms). A write with no key is sent once. */
+const RESTART_BUDGET_MS = 120_000;
+const RESTART_STEP_MS = 5_000;
+
 /** One request: `{ response, bytes }`, `{ code }` once it was refused (its error on stderr), or `{ late: true }` once
- *  `signal`, when given, ended it first. With `retryable`, a refusal to send again (retryAfterOf) is
- *  `{ retryAfterMs, response, bytes }` instead, nothing printed: the caller sends it again or refuses it; and a request
- *  that got no answer (a connection refused or closed before it) is `{ dropped: error }`, not exit 3. */
+ *  `signal`, when given, ended it first. A server restarting is waited out as RESTART_BUDGET_MS says, nothing printed
+ *  until its last answer. With `retryable`, a refusal to send again (retryAfterOf) is
+ *  `{ retryAfterMs, response, bytes }` instead, nothing printed: the caller sends it again or refuses it (its own rule,
+ *  the restart's too); and a request that got no answer (a connection refused or closed before it) is
+ *  `{ dropped: error }`, not exit 3. */
 async function request(client, { method, path, headers, body, type, signal, retryable }) {
-  try {
-    const sent = new Headers(headers);
-    if (body !== undefined) sent.set("content-type", type);
-    const response = await client.fetch(path, { method, signal, headers: sent, body });
-    const bytes = Buffer.from(await response.arrayBuffer());
-    if (response.ok) return { response, bytes };
-    const again = retryable ? retryAfterOf(response, bytes) : undefined;
-    return again === undefined ? { code: client.refused(response, bytes) } : { retryAfterMs: again, response, bytes };
-  } catch (error) {
-    if (signal?.aborted) return { late: true };
-    if (retryable) return { dropped: error };
-    throw client.unreachable(error);
+  const sent = new Headers(headers);
+  if (body !== undefined) sent.set("content-type", type);
+  const restartable = !retryable && (method === "GET" || sent.has(IDEMPOTENCY_KEY));
+  for (let since, restarts = 0; ; ) {
+    try {
+      const response = await client.fetch(path, { method, signal, headers: sent, body });
+      const bytes = Buffer.from(await response.arrayBuffer());
+      if (response.ok) return { response, bytes };
+      if (restartable && response.status === 503 && jsonOf(bytes)?.value?.error?.details?.reason === "server_unavailable") {
+        since ??= Date.now();
+        const wait = Math.max(retryAfterHeader(response), namedWaitOf(bytes), Math.min(RESTART_STEP_MS, backoff(++restarts)));
+        if (Date.now() + wait - since <= RESTART_BUDGET_MS) {
+          await pauseOrAbort(wait, signal);
+          // A wait in a suspended process ends late: past the budget, this 503 is the answer.
+          if (Date.now() - since <= RESTART_BUDGET_MS) continue;
+        }
+      }
+      const again = retryable ? retryAfterOf(response, bytes) : undefined;
+      return again === undefined ? { code: client.refused(response, bytes) } : { retryAfterMs: again, response, bytes };
+    } catch (error) {
+      if (signal?.aborted) return { late: true };
+      if (retryable) return { dropped: error };
+      throw client.unreachable(error);
+    }
   }
+}
+
+/** A refusal's own `retry_after_ms`, 0 when it names none. */
+function namedWaitOf(bytes) {
+  const ms = jsonOf(bytes)?.value?.error?.retry_after_ms;
+  return typeof ms === "number" && Number.isFinite(ms) && ms > 0 ? ms : 0;
+}
+
+/** Retry-After in milliseconds (seconds or an HTTP date), 0 when there is none. */
+function retryAfterHeader(response) {
+  const value = response.headers.get("retry-after")?.trim();
+  if (!value) return 0;
+  const ms = /^\d+$/.test(value) ? Number(value) * 1000 : Date.parse(value) - Date.now();
+  return Number.isFinite(ms) ? Math.max(0, ms) : 0;
+}
+
+/** `pause(ms)`, ended early with the signal's reason once `signal` aborts. */
+function pauseOrAbort(ms, signal) {
+  if (!signal) return pause(ms);
+  signal.throwIfAborted();
+  return new Promise((resolve, reject) => {
+    const stop = () => (clearTimeout(timer), reject(signal.reason));
+    const timer = setTimeout(() => (signal.removeEventListener("abort", stop), resolve()), timerMs(ms));
+    signal.addEventListener("abort", stop, { once: true });
+  });
 }
 
 /** The fetch failure codes that mean a connection closed before its answer, so the server may have taken the request:

@@ -4,7 +4,7 @@
 // slashes), and one that would read as another route is refused before anything is sent. Only a GET, or a request that
 // carries an Idempotency-Key, is tried again. A secret body's values are cut from the answer to it.
 import { AgentRunAuthError, AgentRunError, AgentRunRefused, AgentRunUnreachable, AgentRunUnsupported, AgentRunUsage, said, type ServerError } from "./errors.js";
-import { BAD_HEADER, backoff, LATE, MAX_RETRY_AFTER_MS, pause, segmentOf, wholeMs, type Exchange } from "./http.js";
+import { BAD_HEADER, backoff, LATE, MAX_RETRY_AFTER_MS, pause, RESTART_BUDGET_MS, restartWait, restarting, segmentOf, wholeMs, type Exchange } from "./http.js";
 import { followRun, waitRun, type FollowOptions, type WaitOptions } from "./live.js";
 import { OPERATIONS, resources, type Resources, type Run, type TimelinePage } from "./operations.generated.js";
 import { scrubberOf, secretsOf } from "./scrub.js";
@@ -18,7 +18,9 @@ export interface ClientOptions {
   apiKey?: string;
   /** How long one try of a request may take, in milliseconds (default 60000). */
   timeoutMs?: number;
-  /** How many times a GET, or a request with an Idempotency-Key, is tried again after a 429, a 5xx or a dropped connection (default 4). */
+  /** How many times a GET, or a request with an Idempotency-Key, is tried again after a 429, a 5xx or a dropped connection
+   *  (default 4). A 503 whose error says `details.reason` `server_unavailable` (a server restarting, or a gateway in front
+   *  of it) is not counted: it is tried again for up to two minutes from the first, never sooner than its Retry-After. */
   maxRetries?: number;
   /** The fetch to send with (default: the global one). */
   fetch?: typeof fetch;
@@ -170,7 +172,10 @@ export class AgentRun {
    *  URL's origin, and any answer but a success thrown as its outcome. Resolves to the success's Response. */
   readonly #send = async (x: Exchange): Promise<Response> => {
     const deadline = x.deadline ?? Infinity;
-    for (let tries = 1; ; tries++) {
+    // `tries` counts the tries maxRetries bounds; a server restarting is waited out by time from `restartSince`, its
+    // tries counted apart (`restarts`).
+    let restartSince: number | undefined;
+    for (let tries = 1, restarts = 0; ; ) {
       const left = deadline - Date.now();
       if (left <= 0) throw LATE;
       const timeout = AbortSignal.timeout(wholeMs(Math.min(x.timeoutMs ?? this.timeoutMs, left)));
@@ -184,6 +189,15 @@ export class AgentRun {
         response = await this.#follow(x, signal);
         this.#reached = true;
         if (response.ok && !x.streamed) response = await whole(response);
+        // A 503 that may be tried again is read whole too: its error says whether the server is restarting. One whose
+        // body never comes is tried again as any 503 is, on its status and Retry-After.
+        else if (!response.ok && x.retryable && response.status === 503) {
+          const head = response;
+          response = await whole(head).catch((error: unknown) => {
+            if (x.signal?.aborted || late()) throw error;
+            return new Response(null, { status: head.status, statusText: head.statusText, headers: head.headers });
+          });
+        }
       } catch (error) {
         if (x.signal?.aborted) throw x.signal.reason;
         if (error instanceof AgentRunError) throw error;
@@ -195,12 +209,23 @@ export class AgentRun {
         const neverReached = !this.#reached && NOT_CONNECTED.has(cause);
         if (!x.retryable || neverReached || UNTRUSTED.test(cause) || cause === "timeout" || tries > this.maxRetries) throw new AgentRunUnreachable(this.baseUrl, cause);
         await pause(Math.min(backoff(tries), deadline - Date.now()), x.signal);
+        tries++;
         continue;
       }
-      if (x.retryable && RETRIABLE.has(response.status) && tries <= this.maxRetries && retryAfterOf(response) <= MAX_RETRY_AFTER_MS) {
+      if (x.retryable && response.status === 503 && restarting(await errorOf(response))) {
+        restartSince ??= Date.now();
+        const wait = restartWait(++restarts, retryAfterOf(response));
+        // Past the budget, the 503 is the call's outcome: before the wait, and after it too (a wait in a suspended
+        // process ends late).
+        if (Date.now() + wait - restartSince <= RESTART_BUDGET_MS) {
+          await pause(Math.min(wait, Math.max(1, deadline - Date.now())), x.signal);
+          if (Date.now() - restartSince <= RESTART_BUDGET_MS) continue;
+        }
+      } else if (x.retryable && RETRIABLE.has(response.status) && tries <= this.maxRetries && retryAfterOf(response) <= MAX_RETRY_AFTER_MS) {
         const floor = retryAfterOf(response);
         await response.body?.cancel().catch(() => undefined);
         await pause(Math.min(backoff(tries, floor), Math.max(1, deadline - Date.now())), x.signal);
+        tries++;
         continue;
       }
       if (response.ok) return response;
@@ -233,6 +258,15 @@ async function whole(response: Response): Promise<Response> {
   const bytes = await response.arrayBuffer();
   const empty = response.status === 204 || response.status === 205 || response.status === 304;
   return new Response(empty ? null : bytes, { status: response.status, statusText: response.statusText, headers: response.headers });
+}
+
+/** A refused answer's error object, read from a copy (the answer stays whole for its refusal), or undefined. */
+async function errorOf(response: Response): Promise<unknown> {
+  try {
+    return ((await response.clone().json()) as { error?: unknown } | null)?.error;
+  } catch {
+    return undefined;
+  }
 }
 
 /** The secret operation `method` on `url` reaches, its path normalized as fetch normalizes it: the route at the end of

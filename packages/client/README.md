@@ -192,7 +192,10 @@ body (a tool key, an MCP server's credentials) has each of its values cut from t
 it keeps only its code.
 
 A GET, or a request that carries an `Idempotency-Key`, is tried again after a 429, a 5xx or a dropped connection, with
-backoff and never sooner than the server's `Retry-After`. Any other request is sent once. A server no connection reaches
+backoff and never sooner than the server's `Retry-After`, at most `maxRetries` times. A server restarting (or a gateway in
+front of it) answers 503 with `details.reason` `server_unavailable`: that answer is tried again by time instead, for up
+to two minutes from the first, each wait at most 5 s unless the `Retry-After` asks more, and those tries are not counted
+against `maxRetries`; `runs.follow` reconnects through it the same way. Any other request is sent once. A server no connection reaches
 (refused, unknown name, unreachable host) and a certificate the client refuses are unreachable at once.
 
 The methods and types are generated from the server's OpenAPI document by `node scripts/generate-clients.mjs`, from the
