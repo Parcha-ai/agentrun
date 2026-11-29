@@ -1,11 +1,17 @@
 // `runs start --wait` against a server whose start answers a retryable error (503 unavailable, run_starting) while it
 // goes on starting the run: the start is sent again under the same Idempotency-Key and the same body, after the wait the
 // error asks for, until the run's 202 or the wait's budget; a refusal the server does not mark retryable ends it at once.
+// A connection closed mid-answer (closed, or reset) is sent again the same way; any other failure is not: before any
+// answer it is exit 3 at once (no server reached, a failed TLS handshake), and after one it gives up naming the key.
 import assert from "node:assert/strict";
+import { spawnSync } from "node:child_process";
 import { randomBytes } from "node:crypto";
+import { readFileSync } from "node:fs";
 import { createServer } from "node:http";
+import { createServer as createHttpsServer } from "node:https";
+import { join } from "node:path";
 import { test } from "node:test";
-import { cli, keptEnv } from "./support.mjs";
+import { cli, keptEnv, scratch } from "./support.mjs";
 
 const ENV = { ...keptEnv(), AGENTRUN_BOXES: "none", AGENTRUN_API_KEY: "fake-test-key" };
 const BODY = JSON.stringify({ input: { content: "What is the answer?" }, max_cost_usd: 1 });
@@ -13,8 +19,10 @@ const STARTING = (retryAfterMs) => ({
   error: { code: "unavailable", reason: "run_starting", message: "The run is still starting. Retry with the same Idempotency-Key.", retryable: true, retry_after_ms: retryAfterMs, request_id: "req_1" },
 });
 
-/** A loopback server whose POST /agents/a1/runs answers each start with `answers[i]` (`{status, body}`, or `{drop: true}`:
- *  the run is started, then the connection closed before any answer), the last kept, and whose run r1 has completed.
+/** A loopback server whose POST /agents/a1/runs answers each start with `answers[i]` (`{status, body}`, `{drop: true}`:
+ *  the run is started, then the connection closed before any answer, or `{reset: true}`: the same, closed with a reset),
+ *  the last kept, and whose run r1 has completed. An answer with `gone: true` is the server's last: it stops listening
+ *  once it has given it, so the next start reaches no server.
  *  A start's run is keyed as the server keys it: by its Idempotency-Key, or a trigger firing's start by its firing, which
  *  takes no key (422, as createRun refuses one); a key or firing seen before answers the run it started. `starts` lists
  *  each start: its Idempotency-Key, its body's bytes and when it came; `runs` every run started. */
@@ -38,10 +46,12 @@ async function hosted(t, answers) {
           return void json(res, 422, { error: { code: "input_invalid", message: "A run for a trigger firing is keyed by the firing, and a second start answers its run: send it without Idempotency-Key.", retryable: false, fields: [{ field: "trigger_firing", reason: "not_allowed" }] } });
         }
         const answer = answers[Math.min(starts.length - 1, answers.length - 1)];
+        if (answer.gone) res.on("close", () => (server.close(), server.closeAllConnections()));
         if (answer.status !== undefined && answer.status !== 202) return void json(res, answer.status, answer.body);
         const dedupe = firing !== undefined ? `firing:${firing.firing_id}` : key !== undefined ? `key:${key}` : `none:${starts.length}`;
         if (!runs.has(dedupe)) runs.set(dedupe, `r${runs.size + 1}`);
         if (answer.drop) return void req.socket.destroy();
+        if (answer.reset) return void req.socket.resetAndDestroy();
         json(res, 202, { ...answer.body, run_id: runs.get(dedupe) });
       });
     }
@@ -61,6 +71,7 @@ const start = (base, ...args) => cli(ENV, ["runs", "start", "a1", "--body", BODY
 const FIRING_BODY = JSON.stringify({ input: { content: "What is the answer?" }, trigger_firing: { trigger_id: "trg_1", firing_id: "fir_7" } });
 const startFiring = (base, ...args) => cli(ENV, ["runs", "start", "a1", "--body", FIRING_BODY, "--wait", ...args, "--base-url", base], { timeout: 45_000 });
 const DROPPED = { drop: true };
+const RESET = { reset: true };
 const ACCEPTED = { status: 202, body: { run_id: "r1", status: "queued", state: "working", poll_after_ms: 10 } };
 
 test("a start answered 503 run_starting is sent again under the same Idempotency-Key and body, after retry_after_ms, and the one run is waited for", { timeout: 60_000 }, async (t) => {
@@ -127,11 +138,12 @@ test("a trigger firing's start carries no Idempotency-Key, its firing being its 
   assert.match(refused.err, /send it without Idempotency-Key/);
 });
 
-test("a start whose connection closes before its answer is sent again under the same key, and the one run it started is waited for", { timeout: 60_000 }, async (t) => {
-  for (const given of [[], ["--idempotency-key", "k-given-3"]]) {
-    const server = await hosted(t, [DROPPED, ACCEPTED]);
+test("a start whose connection closes before its answer (closed, or reset) is sent again under the same key, and the one run it started is waited for", { timeout: 60_000 }, async (t) => {
+  for (const [closed, given] of [[DROPPED, []], [DROPPED, ["--idempotency-key", "k-given-3"]], [RESET, []]]) {
+    const server = await hosted(t, [closed, ACCEPTED]);
     const done = await start(server.base, ...given, "--timeout", "20");
     assert.equal(done.code, 0, `exit 0 once the start sent again is answered: ${done.err}`);
+    assert.match(done.err, closed.reset ? /\(ECONNRESET\)/ : /\(UND_ERR_SOCKET\)/, "the closed connection's cause, by its code");
     assert.equal(done.json().status, "completed");
     assert.equal(server.starts.length, 2, "the dropped start was sent again");
     assert.equal(server.starts[1].key, server.starts[0].key, "under the first start's Idempotency-Key");
@@ -176,4 +188,39 @@ test("a server never reached is exit 3 at once, as before: no start was taken", 
   const nowhere = await start(`http://127.0.0.1:${port}/v2`, "--timeout", "20");
   assert.equal(nowhere.code, 3, nowhere.err);
   assert.ok(Date.now() - began < 5_000, "it does not wait out --timeout");
+});
+
+test("a start whose TLS handshake fails (a self-signed certificate) is exit 3 at once, naming the cause by its code: no request was sent, so none is retried", { timeout: 60_000 }, async (t) => {
+  const dir = scratch("start-tls").dir;
+  const key = join(dir, "key.pem");
+  const cert = join(dir, "cert.pem");
+  const openssl = ["req", "-x509", "-newkey", "ec", "-pkeyopt", "ec_paramgen_curve:prime256v1", "-nodes", "-days", "1", "-subj", "/CN=127.0.0.1", "-keyout", key, "-out", cert];
+  if (spawnSync("openssl", openssl, { stdio: "ignore" }).status !== 0) return t.skip("openssl made no self-signed certificate here");
+  let handshakes = 0;
+  const server = createHttpsServer({ key: readFileSync(key), cert: readFileSync(cert) }, (_req, res) => res.writeHead(500).end());
+  server.on("connection", () => handshakes++);
+  await new Promise((resolve) => server.listen(0, "127.0.0.1", resolve));
+  t.after(() => (server.closeAllConnections(), server.close()));
+  const env = Object.fromEntries(Object.entries(ENV).filter(([name]) => name !== "NODE_TLS_REJECT_UNAUTHORIZED" && name !== "NODE_EXTRA_CA_CERTS"));
+  const began = Date.now();
+  const done = await cli(env, ["runs", "start", "a1", "--body", BODY, "--wait", "--timeout", "20", "--base-url", `https://127.0.0.1:${server.address().port}/v2`], { timeout: 45_000 });
+  assert.equal(done.code, 3, done.err);
+  assert.ok(Date.now() - began < 8_000, `at once, not waiting out --timeout: ${Date.now() - began} ms`);
+  assert.equal(handshakes, 1, "one attempt: a failed handshake is not sent again");
+  assert.match(done.err, /Cannot reach the server at .*\((?:DEPTH_ZERO_SELF_SIGNED_CERT|SELF_SIGNED_CERT_IN_CHAIN)\)/, done.err);
+  assert.doesNotMatch(done.err, /sending it again|may already be running/);
+});
+
+test("once a start reached the server, a later attempt that reaches none gives up at once, in words that name the key: the run may be running", { timeout: 60_000 }, async (t) => {
+  for (const first of [{ status: 503, body: STARTING(100), gone: true }, { drop: true, gone: true }]) {
+    const server = await hosted(t, [first]);
+    const began = Date.now();
+    const gave = await start(server.base, "--timeout", "20");
+    assert.equal(gave.code, 3, gave.err);
+    assert.ok(Date.now() - began < 8_000, `at once, not waiting out --timeout: ${Date.now() - began} ms`);
+    assert.equal(server.starts.length, 1, "the server saw the one start it was sent");
+    assert.match(gave.err, /\(ECONNREFUSED\)/, gave.err);
+    assert.ok(gave.err.includes(`--idempotency-key ${server.starts[0].key}`), `the words name the key: ${gave.err}`);
+    assert.match(gave.err, /may already be running/);
+  }
 });
