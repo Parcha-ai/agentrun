@@ -88,3 +88,26 @@ test("a run error's limit names which limit ended a spend_cap_reached run (capli
     assert.match(said, /its error `spend_cap_reached` with `limit` `requests`/, `${schema}.${field}`);
   }
 });
+
+// A list item an earlier server saved for a run a limit ended carries spend_cap_reached without `limit` (caplimit/1). A list
+// builds it again before it shows it, once, so the list says what the run's own read says.
+test("a run's list item saved before `limit`, its error spend_cap_reached without it, is built again before a list shows it", { timeout: 120_000 }, async (t) => {
+  withEnv(t, { [ENV]: "3" });
+  const { builtOfNow, listingOverStore } = await import("../dist/store-view.js");
+  const { api, store } = await serve(t, { faux: FREE_LOOP });
+  assert.equal((await api("POST", "/agents", { definition: { id: "kept", version: 1, name: "kept", instructions: "Look it up.", skills: [], tools: [] } })).status, 201);
+  const started = await api("POST", "/agents/kept/runs", { input: { content: "Loop 5" } });
+  assert.equal(started.status, 202, JSON.stringify(started.body));
+  const runId = started.body.run_id;
+  await follow(api, runId, ["completed", "failed", "input_required"], { deadlineMs: 120_000 });
+  const built = await listingOverStore(store, runId, { origin: "http://127.0.0.1:7340", serverSecrets: () => [] });
+  assert.equal(built.item.error.limit, "requests");
+  const { limit: _limit, ...older } = built.item.error;
+  const earlier = { ...built, item: { ...built.item, error: older } };
+  assert.equal(builtOfNow(built, []), true);
+  assert.equal(builtOfNow(earlier, []), false, "an item whose cap's end names no limit is built again");
+  const { listMark } = (await store.runs.listed({ archived: false, limit: 50 })).rows.find((row) => row.row.id === runId);
+  assert.equal(await store.runs.putListing(runId, listMark, earlier), true);
+  const item = (await api("GET", "/runs")).body.runs.find((run) => run.run_id === runId);
+  assert.deepEqual(item.error && { code: item.error.code, limit: item.error.limit }, { code: "spend_cap_reached", limit: "requests" }, "the list built it again");
+});

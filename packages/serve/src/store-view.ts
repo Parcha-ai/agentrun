@@ -1031,12 +1031,17 @@ export function keptFactory(listing: KeptListing, serverSecrets: readonly string
   return listing.cut === secretsDigest(serverSecrets) ? { activity, observed } : { activity: redactedOutput(activity, [...serverSecrets]) as KeptFactory["activity"], observed };
 }
 
-/** Whether `listing` is cut of the server's secrets as they are now. A list builds any other again before it shows it
- *  (server.ts runsPage): the run's view cuts a value whole where it holds a secret (a note's name reads [redacted]), which
- *  cutting the built item again could not do. */
+/** Whether `listing` is cut of the server's secrets as they are now, and built by a server that knew every field its
+ *  item carries now. A list builds any other again before it shows it (server.ts runsPage): the run's view cuts a value
+ *  whole where it holds a secret (a note's name reads [redacted]), which cutting the built item again could not do. */
 export function builtOfNow(listing: KeptListing, serverSecrets: readonly string[]): boolean {
-  return listing.cut === secretsDigest(serverSecrets) && LISTING_SINCE.every((field) => field in listing.item);
+  return listing.cut === secretsDigest(serverSecrets) && LISTING_SINCE.every((field) => field in listing.item) && !capEndUnnamed(listing.item);
 }
+
+/** Whether a list item is a run a limit ended, listed by an earlier server without the limit that ended it
+ *  (caplimit/1): every spend_cap_reached this server builds names one (errorOfRow). Such an item, of any kind of run, is
+ *  built again, once; a workflow's failure is not rebuilt when the server's keys move (LISTING_KEYED). */
+const capEndUnnamed = (item: Record<string, unknown>): boolean => isObject(item.error) && item.error.code === SPEND_CAP_REACHED && !("limit" in item.error);
 
 /** List item fields an earlier server's listing was built without: a listing that lacks one is built again, once, so
  *  every list item carries them (stoppedfor/1). */
