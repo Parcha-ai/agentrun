@@ -27,12 +27,15 @@ const cli = (env, args, extra = {}) => agentrun({ ...env, ...extra }, args);
  *  may send `GET /` to any new loopback listener: a fake neither counts nor parses it. */
 const ours = (req) => req.url.startsWith("/v2/");
 
-/** A loopback proxy in front of `to` that records each API request's method and path: what a deploy sent. */
-async function recorder(t, to) {
+/** A loopback proxy in front of `to` that records each API request's method and path: what a deploy sent. `answers`
+ *  maps a path to the `{status, body}` the proxy answers it with itself, as another backend would. */
+async function recorder(t, to, answers = {}) {
   const seen = [];
   const target = new URL(to);
   const proxy = createServer((req, res) => {
     if (ours(req)) seen.push(`${req.method} ${req.url}`);
+    const own = answers[req.url];
+    if (own) return res.writeHead(own.status, { "content-type": "application/json" }).end(JSON.stringify(own.body));
     const out = request({ host: target.hostname, port: target.port, path: req.url, method: req.method, headers: req.headers }, (answer) => {
       res.writeHead(answer.statusCode, answer.headers);
       answer.pipe(res);
@@ -1267,4 +1270,52 @@ test("agentrun deploy AGENT_ID from an install whose trigger list answers 200 wi
       if (pause.length) unpausedSaid(result.err, source.base);
     }
   }
+});
+
+// Which workspace a deploy goes to, as the target names it: a key can belong to any of a person's workspaces (a team, or
+// a personal one whose name may read like another's), so the plan, its question and the deployed line name the one the
+// target's GET /v2/caller says the key acts in, and the answer on stdout carries it and the agent's console page. A
+// target whose caller names no workspace (this machine's server, for its own token) gets no workspace words.
+test("a deploy names the workspace it goes to, from the target's GET /v2/caller, in the plan, the question and the deployed line; stdout carries it and the agent's console page", { timeout: 180_000 }, async (t) => {
+  const { dir, env } = scratch();
+  const a = await server(t, dir, env, "a");
+  const b = await server(t, dir, env, "b");
+  const workspace = { id: "T-walk-7", name: "Personal workspace" };
+  const proxy = await recorder(t, b.base, { "/v2/caller": { status: 200, body: { kind: "workspace_key", key: { id: "k-ci", name: "ci" }, workspace } } });
+  const pkg = folder(dir);
+  const deploy = (...args) => cli(env, ["deploy", ...args, "--data", a.data], { AGENTRUN_API_KEY: b.token });
+
+  const asked = await deploy(pkg, "--to", proxy.base);
+  assert.equal(asked.code, 2, asked.err);
+  assert.match(asked.err, /^Plan for \S+ in the workspace "Personal workspace" \(T-walk-7\) \(upload:pr-alert, sha256 [0-9a-f]{12}\):$/m);
+  assert.ok(proxy.seen.indexOf("GET /v2/caller") > proxy.seen.indexOf("POST /v2/templates/import"), `the caller is read after the upload: ${proxy.seen.join("\n")}`);
+
+  const first = await deploy(pkg, "--to", proxy.base, "--yes");
+  assert.equal(first.code, 0, first.err);
+  const done = first.json();
+  assert.deepEqual(done.workspace, workspace);
+  assert.match(first.err, /^Deployed pr-alert to \S+ in the workspace "Personal workspace" \(T-walk-7\): the agent /m);
+  assert.match(done.console_url, /^https?:\/\/[^\s]+$/);
+  assert.equal(done.console_url, (await (await fetch(`${proxy.base}/agents/${done.agent_id}`, { headers: { authorization: `Bearer ${b.token}` } })).json()).console_url);
+  assert.match(first.err, new RegExp(`^Open it: ${done.console_url.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")}$`, "m"));
+
+  // Straight to B with its own token: its caller names no workspace, so nothing is named and the answer says null.
+  const other = folder(join(dir, "other"), { name: "pr-digest" });
+  const plain = await cli(env, ["deploy", other, "--to", b.base, "--yes", "--data", a.data], { AGENTRUN_API_KEY: b.token });
+  assert.equal(plain.code, 0, plain.err);
+  assert.equal(plain.json().workspace, null);
+  assert.doesNotMatch(plain.err, /in the workspace/);
+});
+
+test("a caller read that fails never stops a deploy: the plan and the apply go on with no workspace named", { timeout: 180_000 }, async (t) => {
+  const { dir, env } = scratch();
+  const a = await server(t, dir, env, "a");
+  const b = await server(t, dir, env, "b");
+  const proxy = await recorder(t, b.base, { "/v2/caller": { status: 503, body: { error: { code: "unavailable", message: "Try again." } } } });
+  const pkg = folder(dir);
+  const done = await cli(env, ["deploy", pkg, "--to", proxy.base, "--yes", "--data", a.data], { AGENTRUN_API_KEY: b.token });
+  assert.equal(done.code, 0, done.err);
+  assert.equal(done.json().status, "deployed");
+  assert.equal(done.json().workspace, null);
+  assert.doesNotMatch(done.err, /in the workspace/);
 });

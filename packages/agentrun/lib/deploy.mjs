@@ -17,6 +17,7 @@ import { existsSync, lstatSync, mkdirSync, readFileSync, readdirSync, renameSync
 import { homedir, hostname } from "node:os";
 import { dirname, join, resolve } from "node:path";
 import { createInterface } from "node:readline/promises";
+import { callerIn, servesCaller } from "./login.mjs";
 import { toUrl } from "./target.mjs";
 
 /** What of a folder its package is, as the target reads it (its readPackage reads nothing else): agent.md, these trees,
@@ -422,7 +423,26 @@ const unmadeWhy = (base, trigger, said) => textOf(said.message) ?? `${base} did 
 
 /** The plan's lines, as the deploy prints them before it applies anything. A trigger the target says it sets up
  *  (setUpBy) is planned made where the install's plan skips it; one it says it does not is skipped in its words. */
-function planLines(base, template, sha, plan, grants, setUp = new Map()) {
+/** The workspace a deploy acts in, as the target names it: GET /caller's `workspace` (caller/1), where the target's
+ *  capabilities say it serves the route. Null where it does not, where it names none (this machine's server, for its own
+ *  token), or where the read fails in any way: the deploy goes on, naming no workspace. */
+async function workspaceOf(to) {
+  if (!(await servesCaller(to.base))) return null;
+  const { value } = await to.ask("GET", "/caller");
+  return callerIn(value)?.workspace ?? null;
+}
+
+/** ` in the workspace "NAME" (ID)` for a named workspace (its id once, where it is its name too), else nothing. */
+const inWorkspace = (workspace) => (workspace ? ` in the workspace "${workspace.name}"${workspace.id === workspace.name ? "" : ` (${workspace.id})`}` : "");
+
+/** The agent's console page as the target answers it (GET /agents/{id} `console_url`), else null: a read that fails
+ *  takes nothing back from a deploy already applied. */
+async function consoleUrlOf(to, agentId) {
+  const { value } = await to.ask("GET", `/agents/${enc(agentId)}`);
+  return typeof value?.console_url === "string" ? value.console_url : null;
+}
+
+function planLines(base, template, sha, plan, grants, setUp = new Map(), workspace = null) {
   const rows = [];
   rows.push([plan.action === "revise" ? "~" : "+", "agent", template.name, plan.action === "revise" ? `revise ${plan.agent_id}` : "new"]);
   for (const name of plan.missing_secrets) rows.push(["!", "key", name, "missing: add it on the target"]);
@@ -439,7 +459,7 @@ function planLines(base, template, sha, plan, grants, setUp = new Map()) {
   }
   if (plan.computer) rows.push([" ", "computer", plan.computer.kind, plan.computer.provider ?? ""]);
   const width = Math.max(...rows.map(([, , name]) => name.length));
-  return [`Plan for ${base} (${template.id}, sha256 ${sha.slice(0, 12)}):`, ...rows.map(([mark, kind, name, what]) => `  ${mark} ${kind.padEnd(8)} ${name.padEnd(width)}  ${what}`.trimEnd())];
+  return [`Plan for ${base}${inWorkspace(workspace)} (${template.id}, sha256 ${sha.slice(0, 12)}):`, ...rows.map(([mark, kind, name, what]) => `  ${mark} ${kind.padEnd(8)} ${name.padEnd(width)}  ${what}`.trimEnd())];
 }
 
 /** What the command deploys: a folder's files, or an install agent's export; its lock; and, for an install agent, the
@@ -613,7 +633,9 @@ async function deploy(ctx) {
     throw error;
   }
   const plan = planned.plan;
-  for (const line of planLines(to.base, template, sha, plan, grants, setUpBy(planned))) say(io, line);
+  // Read after the upload and its plan, so a deploy refused before them still sends nothing.
+  const workspace = await workspaceOf(to);
+  for (const line of planLines(to.base, template, sha, plan, grants, setUpBy(planned), workspace)) say(io, line);
   // An agent this package already made there with these parameters (the plan's twins), which no lock here names (it is
   // gone, or this CLI never wrote it): another would run beside it, its schedules firing twice. --agent says which.
   const twins = !onto && picked !== "new" && Array.isArray(plan.twins) ? plan.twins : [];
@@ -624,10 +646,10 @@ async function deploy(ctx) {
   if (plan.missing_secrets.length || plan.unmatched_mcp.some((need) => need.required)) {
     const setup = typeof planned.setup_url === "string" ? planned.setup_url : typeof plan.setup_url === "string" ? plan.setup_url : undefined;
     say(io, `Not runnable yet on ${to.base}: add what is marked ! there, then deploy again. Nothing was created.${setup ? ` Finish setup: ${setup}` : ""}`);
-    io.stdout.write(`${JSON.stringify({ status: "not_runnable", target: to.base, template: template.id, plan, ...(setup ? { setup_url: setup } : {}) })}\n`);
+    io.stdout.write(`${JSON.stringify({ status: "not_runnable", target: to.base, workspace, template: template.id, plan, ...(setup ? { setup_url: setup } : {}) })}\n`);
     return 3;
   }
-  if (!(await confirmed(io, values, `Apply this plan to ${to.base}?`, "Not applied: off a terminal, deploy applies only with --yes (read the plan above first)."))) {
+  if (!(await confirmed(io, values, `Apply this plan to ${to.base}${inWorkspace(workspace)}?`, "Not applied: off a terminal, deploy applies only with --yes (read the plan above first)."))) {
     if (io.stdin.isTTY) say(io, "Not applied.");
     return 2;
   }
@@ -670,9 +692,11 @@ async function deploy(ctx) {
   for (const warning of warnings) say(io, `Warning (${warning.field}): ${warning.message}`);
   for (const [name, said] of setUp) if (said.made && !there.has(name) && kindOf.has(name)) say(io, `Trigger ${name} (${kindOf.get(name)}) set up by ${to.base}${said.enabled === false ? ", off" : ""}.`);
   if (unmade.length) say(io, `Not made on ${to.base} yet: ${unmade.join(", ")}. Until they are, the lock names no package, so the next deploy applies again (keeping the revision when nothing else changed).`);
-  say(io, `Deployed ${template.name} to ${to.base}: the agent ${applied.agent_id}, revision ${applied.revision_version} (${applied.agent_change}). Lock: ${from.lock.file}.`);
+  say(io, `Deployed ${template.name} to ${to.base}${inWorkspace(workspace)}: the agent ${applied.agent_id}, revision ${applied.revision_version} (${applied.agent_change}). Lock: ${from.lock.file}.`);
+  const consoleUrl = await consoleUrlOf(to, applied.agent_id);
+  if (consoleUrl) say(io, `Open it: ${consoleUrl}`);
   const code = from.kind === "agent" ? await sourceSchedules(io, from, values) : 0;
-  io.stdout.write(`${JSON.stringify({ status: "deployed", ...written, revision_version: applied.revision_version, agent_change: applied.agent_change, template: template.id, warnings, ...(setUp.size ? { triggers_set_up: [...setUp.values()] } : {}) })}\n`);
+  io.stdout.write(`${JSON.stringify({ status: "deployed", ...written, workspace, console_url: consoleUrl, revision_version: applied.revision_version, agent_change: applied.agent_change, template: template.id, warnings, ...(setUp.size ? { triggers_set_up: [...setUp.values()] } : {}) })}\n`);
   return code;
 }
 

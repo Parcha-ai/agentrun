@@ -358,6 +358,11 @@ export function callerOf(bytes) {
   } catch {
     return undefined;
   }
+  return callerIn(body);
+}
+
+/** callerOf for a body already parsed. */
+export function callerIn(body) {
   if (body === null || typeof body !== "object" || Array.isArray(body) || !CALLER_KINDS.has(body.kind)) return undefined;
   const key = callerRefOf(body.key);
   const workspace = callerRefOf(body.workspace);
@@ -366,7 +371,7 @@ export function callerOf(bytes) {
 
 /** Whether the server says it serves GET /caller (`features.caller: true` in its capabilities, read with no key). A
  *  capabilities read that fails in any way says no: the key check that follows then reports the server as it finds it. */
-async function servesCaller(base) {
+export async function servesCaller(base) {
   try {
     return (await capabilitiesOf(base))?.features?.caller === true;
   } catch {
