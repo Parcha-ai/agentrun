@@ -185,10 +185,12 @@ test("an agent's purge takes every key naming a run of it that asked to learn; a
     await sleep(5);
     assert.deepEqual((await runLearningNamesOf(store.settings, id)).map((one) => one.run), asked[id], `${id}'s asking runs are named`);
   }
+  // A name no run has (a server stopped between a start's name and its create): no run's purge takes it, the agent's does.
+  await noteRunLearning(store, "gone", "never-made", Date.now());
   assert.equal((await api("POST", "/agents/gone/archive")).status, 200);
   const deleted = await api("DELETE", "/agents/gone");
   assert.equal(deleted.status, 204, JSON.stringify(deleted.body));
-  assert.deepEqual((await store.settings.all({ prefix: "agent.run_learning.gone." })).map((row) => row.key), [], "every key naming the purged agent's asking runs is gone");
+  assert.deepEqual((await store.settings.all({ prefix: "agent.run_learning.gone." })).map((row) => row.key), [], "every key naming the purged agent's asking runs is gone, the one no run has too");
   assert.deepEqual((await runLearningNamesOf(store.settings, "kept")).map((one) => one.run), asked.kept, "the other agent's are as they were");
 });
 
