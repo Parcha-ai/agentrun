@@ -1635,10 +1635,12 @@ it starts:
   "not_set_up_here", message}]`, empty when there is none): no key for the model's provider, no default model for a
   revision that names none, no model for a tier a workflow's nodes name, no key for the decision provider a workflow's
   typed questions name ([decision workflows](#decision-workflows)). A decision provider this server does not have
-  refuses the save.
+  refuses the save. A definition that asks to learn on a server whose learning is off (`--learning off`) saves too,
+  with a warning at `definition.learning` (reason `not_allowed`): its runs start and learn nothing
+  ([learning](#learning)).
 
 A run is refused before it starts, `409 agent_not_runnable`, saying which, for any of these: a warning the host has not
-fixed yet, or a revision saved before these checks. A run needs only the tiers it uses: an agentic one its model or the default, a workflow the tiers its nodes name, so a
+fixed yet (never the learning one: that run starts), or a revision saved before these checks. A run needs only the tiers it uses: an agentic one its model or the default, a workflow the tiers its nodes name, so a
 workflow of fast nodes runs with `AGENT_MODEL_FAST` and no `AGENT_MODEL`. A run thinks at its `effort` (`low`, `medium`,
 `high`), else at its agentic revision's `thinking` (`low` to `max`), else at the host's `AGENT_THINKING` (one of those
 levels exactly), else at its harness's own default; it is never off (pi never asks a model the catalog does not list,
@@ -5162,7 +5164,10 @@ A completed agentic run's `result` is `{output: null, final_answer}`; a complete
 Learning is off unless an agent's definition says `learning: true` (an agentic one: a workflow refuses the field). A
 definition that sets it keeps it on its revision, `false` included, and an edit that leaves it out keeps the agent's; one
 that never sets it stores nothing, so its revision id is the one it had before the switch. The server's `--learning off`
-turns learning off for every run it starts, whatever the agent says.
+turns learning off for every run it starts, whatever the agent says. A save there of a definition that asks to learn
+(`learning: true` or the loop's object, on any kind of agent) is not refused: it answers `201` (an edit `200`) with the
+learning kept as given and a warning in `warnings`, `{field: "definition.learning", reason: "not_allowed", message}`,
+saying the server's learning is off (`--learning`, `AGENTRUN_SERVE_LEARNING`) and its runs learn nothing until it is on.
 
 A run can also ask for it at its start (`POST /v2/agents/{id}/runs`, the field `learning`):
 
