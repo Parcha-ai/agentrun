@@ -99,7 +99,7 @@ for (const capUsd of [undefined, 100]) {
     const { row, view, sent } = await limitedRun(t, capUsd);
     assert.equal(row.state, "failed", `the run ends failed: ${JSON.stringify({ state: row.state, summary: row.summary, runner: row.runner })}`);
     assert.equal(row.summary, "spend_cap_reached: Not sent: this run reached its 1-request limit for free models.");
-    assert.deepEqual(view.error && { code: view.error.code, message: view.error.message }, { code: "spend_cap_reached", message: "Not sent: this run reached its 1-request limit for free models." });
+    assert.deepEqual(view.error && { code: view.error.code, message: view.error.message, limit: view.error.limit }, { code: "spend_cap_reached", message: "Not sent: this run reached its 1-request limit for free models.", limit: "requests" });
     assert.equal(sent.length, 1, "the first node's request was sent; the second node's was refused before it was");
   });
 
@@ -110,7 +110,7 @@ for (const capUsd of [undefined, 100]) {
     const { row, view, sent } = await limitedRun(t, capUsd, llmCalls);
     assert.equal(row.state, "failed", `the run ends failed: ${JSON.stringify({ state: row.state, summary: row.summary, runner: row.runner })}`);
     assert.equal(row.summary, "spend_cap_reached: Not sent: this run reached its 1-request limit for free models.");
-    assert.deepEqual(view.error && { code: view.error.code, message: view.error.message }, { code: "spend_cap_reached", message: "Not sent: this run reached its 1-request limit for free models." });
+    assert.deepEqual(view.error && { code: view.error.code, message: view.error.message, limit: view.error.limit }, { code: "spend_cap_reached", message: "Not sent: this run reached its 1-request limit for free models.", limit: "requests" });
     assert.equal(sent.length, 1, "the first call's request was sent; the second call's was refused before it was");
   });
 }

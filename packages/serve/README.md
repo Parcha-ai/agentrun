@@ -5996,8 +5996,8 @@ burns. So a run has a limit on those requests: 60, or `AGENTRUN_FREE_MODEL_REQUE
 else refuses the server's start and the runner's). ChatGPT-plan requests and [Ollama's](#on-this-machines-ollama) don't count. Capabilities'
 `limits.free_model_requests` says it, and the console says "free model: up to 60 requests" beside the cap of an agent
 on a free model. A run may make that many; the next is not sent, and the run ends `failed` as one its
-cap ends, its error `spend_cap_reached`: "Not sent: this run reached its 60-request limit for free models." (the number
-is the limit). No raise lifts it, and it holds capped or not, on every harness: pi, claude-agent, codex, opencode and a
+cap ends, its error `spend_cap_reached`, `limit` `requests` (a dollar cap's end says `limit` `usd`): "Not sent: this run
+reached its 60-request limit for free models." (the number is the limit). No raise lifts it, and it holds capped or not, on every harness: pi, claude-agent, codex, opencode and a
 workflow's agent nodes. Every such request of the run counts, its own model's, its subagents', its side calls' (a
 compaction, a title), and one a crash cut, which is booked at $0, a known cost; a paid request, a paid tool call and a
 workflow's decision never count, and are never refused by it. The count is read from the run's booking records at each
