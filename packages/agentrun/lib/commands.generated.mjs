@@ -4556,7 +4556,14 @@ export const COMMANDS = [
       "template"
     ],
     "multiSegment": [],
-    "query": [],
+    "query": [
+      {
+        "name": "sha",
+        "type": "string",
+        "required": false,
+        "description": "The sha256 of the package to remove (its import's `template.sha`): any other under the id is 412 and kept."
+      }
+    ],
     "headers": [],
     "bodyFlags": [],
     "hasBody": false,

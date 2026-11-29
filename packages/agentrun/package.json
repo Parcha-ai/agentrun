@@ -54,6 +54,7 @@
       "/runs/{run_id}/export",
       "/runs/{run_id}/timeline",
       "/templates/import",
+      "/templates/{template}",
       "/templates/{template}/apply",
       "/triggers",
       "/triggers/{trigger_id}"

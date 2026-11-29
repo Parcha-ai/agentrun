@@ -1541,6 +1541,8 @@ Remove an imported template package.
 
 Route: `DELETE /templates/{template}`.
 
+- `--sha STRING` (string): The sha256 of the package to remove (its import's `template.sha`): any other under the id is 412 and kept.
+
 ### `agentrun template eval DIR`
 
 Run a template package's eval cases as real runs of its agent and grade each run (real models cost money).

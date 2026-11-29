@@ -182,8 +182,26 @@ test("the validator refuses a malformed package, naming each problem", async (t)
   // A broken package the server ships stops its start.
   const broken = join(await scratch(t), "templates");
   cpSync(REVIEW, join(broken, "code-review"), { recursive: true });
-  writeFileSync(join(broken, "code-review", "agent.md"), file("agent.md").replace("version: 0.4.0\n", ""));
+  writeFileSync(join(broken, "code-review", "agent.md"), file("agent.md").replace("version: 0.4.0\n", "version: v1\n"));
   await assert.rejects(serve(t, { templates: broken }), (error) => error instanceof PackageError && /version is SemVer 2/.test(error.message));
+});
+
+test("a manifest with no name, version or description is told the field is missing, in words apart from those for a bad value", async (t) => {
+  const without = (field) => ({ edit }) => edit(new RegExp(`^${field}: .*\\n`, "m"), "");
+  const blank = (field) => ({ edit }) => edit(new RegExp(`^${field}: .*\\n`, "m"), `${field}:\n`);
+  for (const change of [without, blank]) {
+    assert.deepEqual(await problemsOf(t, change("version")), ["agent.md: has no version: add `version: 1.2.3`, the package's SemVer 2 version, to its front matter"]);
+    assert.deepEqual(await problemsOf(t, change("name")), ['agent.md: has no name: add `name: code-review`, the folder\'s name, to its front matter']);
+    assert.deepEqual(await problemsOf(t, change("description")), ["agent.md: has no description: add `description:` with what the agent does, 1 to 1024 characters, to its front matter"]);
+  }
+  // A value that is there and wrong keeps the words that say what it must be.
+  assert.deepEqual(await problemsOf(t, ({ edit }) => edit("version: 0.4.0", "version: one")), ["agent.md: version is SemVer 2 (1.2.3)"]);
+  assert.deepEqual(await problemsOf(t, ({ edit }) => edit("name: code-review", "name: Code_Review")), ['agent.md: name is the folder\'s name, "code-review": lowercase letters, digits and dashes, at most 64']);
+  assert.deepEqual(await problemsOf(t, ({ edit }) => edit(/^description: .*\n/m, 'description: ""\n')), ["agent.md: description is text of 1 to 1024 characters"]);
+  // Front matter that does not read says so, and nothing it holds is called missing.
+  const unread = await problemsOf(t, ({ edit }) => edit("learning: false", "learning: false\nlearning: true"));
+  assert.ok(unread.some((p) => /front matter is not YAML/.test(p)), JSON.stringify(unread));
+  assert.ok(!unread.some((p) => /has no (name|version|description)/.test(p)), JSON.stringify(unread));
 });
 
 test("a package's model: its preferred one where this server runs it on the harness, else refused, never the tier's; the tier's model where it prefers none", async () => {

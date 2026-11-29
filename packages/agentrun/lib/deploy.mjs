@@ -1,7 +1,8 @@
 // `agentrun deploy [AGENT|DIR] --to URL`: an agent's package sent to another AgentRun and made into its agent there. The
 // package is a folder (DIR, default the current one: its agent.md, skills/, rules/ and evals/ and the answer's schema,
 // nothing else of it) or an agent of this install (AGENT, read from its export, GET /agents/{id}/package). It is
-// uploaded (POST /templates/import {files}), its plan read (apply with dry_run) and printed, applied once confirmed (on
+// uploaded (POST /templates/import {files}; a plan the target refuses deletes the upload this deploy made, so nothing of
+// it is left there), its plan read (apply with dry_run) and printed, applied once confirmed (on
 // a terminal, or with --yes), and a lock written: DIR/.agentrun/deploy.json for a folder, a file of the CLI's config
 // (deploy.<hash>.json, by this install's address and the agent's id) for an install's agent. The lock names the target,
 // the agent and its revision, and the package's sha256: the next deploy of the same package is up to date and sends
@@ -23,17 +24,20 @@ import { toUrl } from "./target.mjs";
 const MANIFEST = "agent.md";
 const TREES = ["skills", "rules", "evals"];
 const LOCK_DIR = ".agentrun";
-/** What an upload takes (the server's import limits): refused here before anything is read past them. */
-const MAX_FILES = 256;
+/** What an upload's body takes, all its files together, evals/ among them (the server's import limit, its
+ *  IMPORT_LIMITS.packageBytes): refused here before anything is read past it. The limits every target's check holds a
+ *  package to (each file and the files together outside evals/, and how many files) are the server's own numbers,
+ *  read from its manifest module (serverReader). */
 const MAX_BYTES = 8 * 1024 * 1024;
 const LOCK_FIELDS = ["target", "agent_id", "revision_id", "package_sha256", "deployed_at"];
 /** A hold's folder left empty this long (tryHold): its maker ended before naming itself. */
 const HOLD_EMPTY_MS = 60_000;
 
-/** A request's refusal already said on stderr: the command ends with `code`. */
+/** A request's refusal already said on stderr: the command ends with `code`; `status` is the refusal's HTTP status. */
 class Stopped {
-  constructor(code) {
+  constructor(code, status) {
     this.code = code;
+    this.status = status;
   }
 }
 
@@ -44,13 +48,14 @@ export function packageSha256(files) {
   return hash.digest("hex");
 }
 
-/** The server's manifest reader (its `manifest` export; the server is this package's dependency), so agent.md is
- *  read here as the target reads it. Loaded for a folder's deploy alone. */
-async function serverManifest(fail) {
+/** The server's manifest module (its `manifest` export; the server is this package's dependency, at the release's own
+ *  version): its reader, so agent.md is read here as the target reads it, and a package's bounds, so a package over
+ *  them is refused here with nothing sent. Loaded for a folder's deploy alone. */
+async function serverReader(fail) {
   // Loaded here: start.mjs loads cli.mjs, which loads this module.
   const { SERVE_PACKAGE } = await import("./start.mjs");
   try {
-    return (await import(`${SERVE_PACKAGE}/manifest`)).manifestOf;
+    return await import(`${SERVE_PACKAGE}/manifest`);
   } catch {
     throw fail(2, `AgentRun's server (${SERVE_PACKAGE}) is not installed beside this command, and it is the server's reader that reads agent.md: nothing was sent.`);
   }
@@ -68,13 +73,28 @@ function rootSchemaOf(manifest, manifestOf) {
 /** A folder's package by path, each file its bytes: agent.md, the skills/, rules/ and evals/ trees, and the answer's
  *  schema file the manifest names at the root. Nothing else of the folder is sent (a .env, a key, a README, another
  *  folder), nor a hidden file or folder inside the trees: `hidden` names each one left out, at the top or in a tree (a
- *  hidden folder once, never what it holds; this CLI's own .agentrun/ is not named). No agent.md, a symbolic link, or
- *  anything that is neither a file nor a folder refuses the deploy with nothing sent. */
+ *  hidden folder once, never what it holds; this CLI's own .agentrun/ is not named). No agent.md, a symbolic link,
+ *  anything that is neither a file nor a folder, or a package over a size bound every target's check holds it to,
+ *  refuses the deploy with nothing sent. Only those bounds are checked here: the rest of a package is the target's to
+ *  check, so a newer target may take what this CLI's server would refuse. */
 async function readFolder(dir, fail) {
+  const { manifestOf, MAX_FILE_BYTES, MAX_PACKAGE_BYTES, MAX_PACKAGE_FILES } = await serverReader(fail);
   const files = new Map();
   const hidden = [];
   const leftOut = (rel, entry) => hidden.push(`${rel}${entry.isDirectory() ? "/" : ""}`);
   let bytes = 0;
+  // The files an agent is given, as the target's check counts them: every file but evals/'s, and the answer's schema
+  // the manifest names wherever it is. Each is held to MAX_FILE_BYTES and all of them to MAX_PACKAGE_BYTES together; a
+  // file under evals/ is held to the import's MAX_BYTES alone (the target gives each its own, larger bound).
+  let agentBytes = 0;
+  let answerSchema;
+  const agents = (rel) => !rel.startsWith("evals/") || rel === answerSchema;
+  /** Why `rel`, of `size` bytes, takes the package past a bound (the check's own words; the import's for its body). */
+  const over = (rel, size) => {
+    const check = agents(rel) && size > MAX_FILE_BYTES ? `${rel}: is over ${MAX_FILE_BYTES} bytes, a package file's limit` : agents(rel) && agentBytes + size > MAX_PACKAGE_BYTES ? `the package's files are over ${MAX_PACKAGE_BYTES} bytes together, POST /v2/agents' own limit` : undefined;
+    if (check) return `The package does not check, so nothing was sent: ${check}.`;
+    return bytes + size > MAX_BYTES ? `The package's files are over the ${MAX_BYTES} bytes an import keeps: nothing was sent.` : undefined;
+  };
   const entryOf = (rel) => {
     try {
       return lstatSync(join(dir, rel));
@@ -89,25 +109,33 @@ async function readFolder(dir, fail) {
       // A hidden file or folder (.env, .DS_Store) is never part of a package: the target leaves it out too.
       for (const one of readdirSync(join(dir, rel), { withFileTypes: true })) {
         if (one.name.startsWith(".")) leftOut(`${rel}/${one.name}`, one);
-        else take(`${rel}/${one.name}`, one);
+        // Its own lstat, for its size: a directory's entry has none, and the size is checked before the file is read.
+        else take(`${rel}/${one.name}`, lstatSync(join(dir, rel, one.name)));
       }
       return;
     }
     if (!entry.isFile()) throw fail(2, `${rel} is neither a file nor a folder: a package holds files and folders alone, so nothing was sent.`);
-    if (files.size >= MAX_FILES) throw fail(2, `The package holds over ${MAX_FILES} files: nothing was sent.`);
+    if (files.size >= MAX_PACKAGE_FILES) throw fail(2, `The package holds over ${MAX_PACKAGE_FILES} files: nothing was sent.`);
+    // Its size before it is read, and its bytes as read (a file that grew meanwhile).
+    const before = over(rel, entry.size);
+    if (before) throw fail(2, before);
     const data = readFileSync(join(dir, rel));
+    const read = over(rel, data.length);
+    if (read) throw fail(2, read);
     bytes += data.length;
-    if (bytes > MAX_BYTES) throw fail(2, `The package's files are over the ${MAX_BYTES} bytes an import keeps: nothing was sent.`);
+    if (agents(rel)) agentBytes += data.length;
     files.set(rel, data);
   };
   const manifest = entryOf(MANIFEST);
   if (!manifest || manifest.isDirectory()) throw fail(2, `${dir} has no agent.md: a package is a folder with agent.md (its manifest in the front matter, the agent's instructions in the body), so nothing was sent.`);
   take(MANIFEST, manifest);
+  const named = manifestOf(files.get(MANIFEST).toString("utf8"))?.output?.schema;
+  if (typeof named === "string") answerSchema = named;
   for (const tree of TREES) {
     const entry = entryOf(tree);
     if (entry && !entry.isFile()) take(tree, entry);
   }
-  const schema = rootSchemaOf(files.get(MANIFEST), await serverManifest(fail));
+  const schema = rootSchemaOf(files.get(MANIFEST), manifestOf);
   const entry = schema === undefined ? undefined : entryOf(schema);
   if (entry && !entry.isDirectory()) take(schema, entry);
   for (const one of readdirSync(dir, { withFileTypes: true })) if (one.name.startsWith(".") && one.name !== LOCK_DIR) leftOut(one.name, one);
@@ -339,7 +367,7 @@ function remote(cli, values, env, io, base) {
     if (unreached !== undefined) return { why: `not reached: ${unreached}` };
     // A 2xx with no JSON is no answer to read: an empty list read off it would be a guess.
     if (response.ok) return value === undefined && response.status !== 204 ? { why: `${response.status} with no JSON` } : { value };
-    return { why: `${response.status}${typeof value?.error?.message === "string" ? `: ${value.error.message}` : ""}` };
+    return { status: response.status, why: `${response.status}${typeof value?.error?.message === "string" ? `: ${value.error.message}` : ""}` };
   };
   const call = async (method, path, body, allow = []) => {
     const { response, bytes, value, unreached } = await send(method, path, body);
@@ -349,7 +377,7 @@ function remote(cli, values, env, io, base) {
       return { status: response.status, value };
     }
     const exit = client.refused(response, bytes);
-    throw new Stopped(exitOf(response.status, value?.error?.code) ?? exit);
+    throw new Stopped(exitOf(response.status, value?.error?.code) ?? exit, response.status);
   };
   return { base: target.base, call, ask };
 }
@@ -495,6 +523,20 @@ async function sourceSchedules(io, from, values) {
   return left ? unpaused() : 0;
 }
 
+/** After the target refused a deploy's plan (its refusal already said, with HTTP status `status`): the upload this
+ *  deploy made there, deleted, so a refused deploy leaves no template behind. Only one the import says it made
+ *  (`replaced: null`): one that replaced an earlier upload of the name, or whose answer does not say, is kept, as is one
+ *  another upload replaced since (a 412: the template under the id is that one's now). The delete names the upload's
+ *  sha, so a target that has stored another upload of the name since keeps it (412, said in nothing). A delete the
+ *  target refuses otherwise is said after the refusal, whose exit code stands. */
+async function dropUpload(io, to, imported, status) {
+  if (imported.replaced !== null || imported.stored === false || status === 412) return;
+  const { id, sha } = imported.template;
+  const path = `/templates/${enc(id)}${typeof sha === "string" ? `?sha=${enc(sha)}` : ""}`;
+  const { status: answered, why } = await to.ask("DELETE", path);
+  if (why && answered !== 412) say(io, `The upload ${id} this deploy made is still on ${to.base}: its delete was refused (${why}). DELETE ${path} there removes it.`);
+}
+
 async function deploy(ctx) {
   const { values, env, io, cli } = ctx;
   const fail = cli.fail;
@@ -563,7 +605,13 @@ async function deploy(ctx) {
   // The plan and the apply both name the package uploaded here (its sha): another upload of the same name in between
   // makes them 412, never applies a package this deploy did not plan.
   const body = { grants, sha: template.sha, ...(parameters ? { parameters } : {}), ...(onto ?? {}) };
-  const { value: planned } = await to.call("POST", `/templates/${enc(template.id)}/apply`, { ...body, dry_run: true });
+  let planned;
+  try {
+    ({ value: planned } = await to.call("POST", `/templates/${enc(template.id)}/apply`, { ...body, dry_run: true }));
+  } catch (error) {
+    if (error instanceof Stopped) await dropUpload(io, to, imported, error.status);
+    throw error;
+  }
   const plan = planned.plan;
   for (const line of planLines(to.base, template, sha, plan, grants, setUpBy(planned))) say(io, line);
   // An agent this package already made there with these parameters (the plan's twins), which no lock here names (it is
