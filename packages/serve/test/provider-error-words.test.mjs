@@ -1,10 +1,11 @@
 // A person sees serve's words, never a provider's raw text. A provider's error carrying a host path, a Docker engine's
 // JSON and a key-shaped string is driven through each site class at serve's own level (loopback fakes, no Docker, no
 // network): a run's failure words at its claim, a tool result that reports its computer's loss or its new one's failed
-// start, a run's end once its sandbox is lost past the claim's bound, and a read of the run's folder on its Archil disk
-// (what the agent's file tools and the console's file routes read through). None of the path, the JSON or the key reaches
-// those words; the class's one fixed sentence does; and the provider's words are on exactly one runner log line, with
-// the run's id and the site, the key cut from it.
+// start, a run's end once its sandbox is lost past the claim's bound, a read of the run's folder on its Archil disk
+// (what the agent's file tools and the console's file routes read through), and the mount of that folder that Archil's
+// control API refuses at a Mode 2 start. None of the path, the JSON or the key reaches those words; the class's one
+// fixed sentence does; and the provider's words are on exactly one runner log line, with the run's id and the site, the
+// key cut from it.
 import assert from "node:assert/strict";
 import { randomBytes } from "node:crypto";
 import { mkdirSync, mkdtempSync, realpathSync, rmSync } from "node:fs";
@@ -12,8 +13,11 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { after, test } from "node:test";
 import { readBackOf } from "@parcha/agentrun-computer";
-import { archilWorkspace, computerForClaim, localWorkspace, runKey } from "../dist/workspace/index.js";
+import { putSealedKey } from "../dist/server-keys.js";
+import { archilClaim, archilWorkspace, computerForClaim, localWorkspace, runKey } from "../dist/workspace/index.js";
 import { bookedIn } from "../dist/paid-calls.js";
+import { agentDiskStore, archilControlFake } from "./archil-control-fake.mjs";
+import { storeOn } from "./store-helpers.mjs";
 import { FakeArchilDisk, FakeDiskError } from "./fixtures/archil-fake.mjs";
 import { fakeComputer } from "./workspace-fake-computer.mjs";
 import { KINDS } from "./workspace-kinds-fixture.mjs";
@@ -287,3 +291,59 @@ test("serve's own refusal at the claim passes as it is, never as a provider's 'o
   assert.match(error.message, /This agent's computer needs a network: pick one in Settings → Computers\./);
   assert.deepEqual(record.lines, [], "nothing logged as a provider's failure");
 });
+
+const ARCHIL = { diskId: "dsk-00000000000fa4e0", region: "aws-us-east-1", s3Url: "https://s3.green.us-east-1.aws.prod.archil.com" };
+/** Archil's control API refusing the run's mount credential at a Mode 2 start: the mint, or the token-user listing that
+ *  goes before it (an earlier claim's credential is removed first). Each refusal's words carry a host path and a
+ *  key-shaped string (cut short to Archil's 300 characters, so both are kept whole). */
+const MOUNT_ROWS = [
+  { name: "a refused mint", cls: "key", status: 401, refuses: ({ method, path }) => method === "POST" && path === `/api/disks/${ARCHIL.diskId}/users` },
+  { name: "a refused token-user listing", cls: "down", status: 503, refuses: ({ method, path }) => method === "GET" && path === `/api/disks/${ARCHIL.diskId}` },
+];
+
+for (const [n, row] of MOUNT_ROWS.entries()) {
+  test(`a Mode 2 start whose run's folder mount Archil refuses (${row.name}) fails the run in serve's words, no path or key; Archil's words on one runner log line, the key cut`, async (t) => {
+    const lead = `mount-row${n}`;
+    let refusing = false;
+    const control = await archilControlFake({ answer: (request) => (refusing && row.refuses(request) ? { status: row.status, body: { error: `${lead}: no access for ${PATH}; auth ${KEY}` } } : undefined) });
+    t.after(() => control.close());
+    const { store } = await storeOn(t);
+    const sealKey = randomBytes(32);
+    await putSealedKey(store, sealKey, "archil.api_key", "fake-test-key-archil-account-0001");
+    await putSealedKey(store, sealKey, "E2B_API_KEY", "fake-test-key-e2b-0001");
+    const disk = new FakeArchilDisk();
+    const claimed = await archilClaim({
+      settings: ARCHIL, keys: store.sealedKeys, sealKey, signal: new AbortController().signal, makeDisk: () => disk,
+      run: { agentId: "a", launch: { diskId: ARCHIL.diskId, kind: "agent" }, store: agentDiskStore("a", ARCHIL.diskId) },
+      mount: { runId: "run-1", epoch: 3, ttlMs: 86_400_000 }, control: { baseUrl: control.baseUrl },
+    });
+    t.after(() => claimed.revoke());
+    // The claim read its disk at Archil; from here, the start's call is refused.
+    refusing = true;
+    const workspace = archilWorkspace(disk, "agents/a/runs/run-1/work", { region: ARCHIL.region, mountToken: () => claimed.token() });
+    const created = [];
+    const provider = {
+      id: "fake", version: "0", capabilities: () => ({ lifetime: "janitor", maxLifetimeMs: 86_400_000 }), check: () => [],
+      prepareImage: async () => ({ ok: true, value: "agentrun/computer:test" }),
+      list: async () => ({ ok: true, value: [] }),
+      create: async (spec) => (created.push(spec), { ok: true, value: { id: "c1", name: "c1" } }),
+      connect: async () => ({ ok: false, error: { code: "unreachable", message: "never connected" } }),
+      attach: async () => ({ ok: false, error: { code: "not_found", message: "never made" } }),
+      release: async () => ({ ok: true, value: undefined }),
+    };
+    const lines = [];
+    const claimStore = { agents: store.agents, sealedKeys: store.sealedKeys, computerLedger: store.computerLedger, settings: store.settings, runs: { get: async () => ({ epoch: 3, runner: "runner-3" }) } };
+    const error = await computerForClaim({ runId: "run-1", epoch: 3, computer: { kind: "sandbox", provider: "e2b" } }, claimStore, {
+      mode: 2, kinds: KINDS, sealKey, providers: { e2b: () => provider },
+      spec: () => ({ image: "agentrun/computer:test", lifetimeMs: 60_000, network: "none" }),
+      workspace, check: { readBackOf, epoch: 3 }, revokeMount: () => claimed.revoke(),
+      log: (line) => void lines.push(line),
+    }).then(() => undefined, (thrown) => thrown);
+    assert.ok(error, "the claim fails");
+    assert.deepEqual(created, [], "no computer was made without its mount");
+    assert.equal(error.code, "computer_unavailable", `the claim's own failure, not Archil's: ${error.message}`);
+    assert.ok(error.message.startsWith("E2B could not start a sandbox computer: the run's folder can't be mounted in it: "), error.message);
+    sayOnly(error.message, row.cls, "Archil", "disk", "the run's failure words");
+    loggedOnce(lines, lead, "run-1", "claim-disk", row.cls, "the mount");
+  });
+}
