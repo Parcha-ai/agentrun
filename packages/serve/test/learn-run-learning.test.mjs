@@ -23,7 +23,7 @@ import { agent, follow, serve, withEnv } from "./support.mjs";
 import { fakeClock, firings, hookServer, schedule } from "./trigger-support.mjs";
 
 const { mintSecret } = await import("../dist/standard-webhooks.js");
-const { agentRunLearningKey } = await import("../dist/agent-run-learning.js");
+const { runLearningNamesOf } = await import("../dist/agent-run-learning.js");
 
 const KEY = `not-a-secret-${"run-learning"}-7c2e19`;
 /** Every variable these tests set or clear: the server holds no model key of its own. */
@@ -192,7 +192,7 @@ test("a trigger firing's run takes no learning object: the host's trigger_firing
   assert.equal(res.status, 422, JSON.stringify(res.body));
   assert.deepEqual(res.body.error.fields?.map((one) => [one.field, one.reason]), [["learning", "not_an_option"]], JSON.stringify(res.body.error));
   assert.deepEqual(await store.runs.list({ agentId: "nightly" }), [], "no run for it");
-  assert.equal(await store.settings.get(agentRunLearningKey("nightly")), undefined, "no row names an asking run");
+  assert.deepEqual(await runLearningNamesOf(store.settings, "nightly"), [], "no asking run named");
   const [still] = (await api("GET", `/triggers/${created.body.id}/firings`)).body.firings;
   assert.deepEqual([still.status, still.run_id, still.start_by], ["sent", null, handed.start_by], "the firing stays sent, its window as it was");
 });
