@@ -11,9 +11,11 @@ import { existsSync, mkdirSync, readdirSync, readFileSync, rmSync, symlinkSync, 
 import { createServer, request } from "node:http";
 import { hostname } from "node:os";
 import { join } from "node:path";
+import { Readable } from "node:stream";
 import { test } from "node:test";
 import { startFakeComposio } from "../../serve/test/fixtures/fake-composio.mjs";
 import { serve, withEnv } from "../../serve/test/support.mjs";
+import { main } from "../lib/cli.mjs";
 import { packageFiles, packageSha256 } from "../lib/deploy.mjs";
 import { cli as agentrun, scratch as scratchOf, server as serverOf } from "./support.mjs";
 
@@ -28,13 +30,15 @@ const cli = (env, args, extra = {}) => agentrun({ ...env, ...extra }, args);
 const ours = (req) => req.url.startsWith("/v2/");
 
 /** A loopback proxy in front of `to` that records each API request's method and path: what a deploy sent. `answers`
- *  maps a path to the `{status, body}` the proxy answers it with itself, as another backend would. */
+ *  maps a path to the `{status, body}` the proxy answers it with itself, as another backend would; a path ending in `*`
+ *  answers every GET under it. */
 async function recorder(t, to, answers = {}) {
   const seen = [];
   const target = new URL(to);
+  const under = (req) => Object.entries(answers).find(([path]) => req.method === "GET" && path.endsWith("*") && req.url.startsWith(path.slice(0, -1)))?.[1];
   const proxy = createServer((req, res) => {
     if (ours(req)) seen.push(`${req.method} ${req.url}`);
-    const own = answers[req.url];
+    const own = answers[req.url] ?? under(req);
     if (own) return res.writeHead(own.status, { "content-type": "application/json" }).end(JSON.stringify(own.body));
     const out = request({ host: target.hostname, port: target.port, path: req.url, method: req.method, headers: req.headers }, (answer) => {
       res.writeHead(answer.statusCode, answer.headers);
@@ -1296,6 +1300,12 @@ test("a deploy names the workspace it goes to, from the target's GET /v2/caller,
   assert.equal(asked.code, 2, asked.err);
   assert.match(asked.err, /^Plan for \S+ in the workspace "Personal workspace" \(T-walk-7\) \(upload:pr-alert, sha256 [0-9a-f]{12}\):$/m);
   assert.ok(proxy.seen.indexOf("GET /v2/caller") > proxy.seen.indexOf("POST /v2/templates/import"), `the caller is read after the upload: ${proxy.seen.join("\n")}`);
+  // On a terminal the question names it too; "n" applies nothing.
+  let said = "";
+  const io = { stdin: Object.assign(Readable.from(["n\n"]), { isTTY: true }), stdout: { isTTY: false, write: () => true, on() {} }, stderr: { isTTY: false, write: (c) => ((said += c), true) } };
+  assert.equal(await main(["deploy", pkg, "--to", proxy.base, "--data", a.data], { ...env, AGENTRUN_API_KEY: b.token }, io), 2, said);
+  assert.match(said, /^Apply this plan to \S+ in the workspace "Personal workspace" \(T-walk-7\)\? \[y\/N\] Not applied\.$/m);
+  assert.deepEqual((await b.api("GET", "/agents")).body.agents, []);
 
   const first = await deploy(pkg, "--to", proxy.base, "--yes");
   assert.equal(first.code, 0, first.err);
@@ -1314,15 +1324,18 @@ test("a deploy names the workspace it goes to, from the target's GET /v2/caller,
   assert.doesNotMatch(plain.err, /in the workspace/);
 });
 
-test("a caller read that fails never stops a deploy: the plan and the apply go on with no workspace named", { timeout: 180_000 }, async (t) => {
+test("a caller or console read that fails never stops a deploy: the plan and the apply go on, naming no workspace and no console page", { timeout: 180_000 }, async (t) => {
   const { dir, env } = scratch();
   const a = await server(t, dir, env, "a");
   const b = await server(t, dir, env, "b");
-  const proxy = await recorder(t, b.base, { "/v2/caller": { status: 503, body: { error: { code: "unavailable", message: "Try again." } } } });
+  const down = { status: 503, body: { error: { code: "unavailable", message: "Try again." } } };
+  const proxy = await recorder(t, b.base, { "/v2/caller": down, "/v2/agents/*": down });
   const pkg = folder(dir);
   const done = await cli(env, ["deploy", pkg, "--to", proxy.base, "--yes", "--data", a.data], { AGENTRUN_API_KEY: b.token });
   assert.equal(done.code, 0, done.err);
-  assert.equal(done.json().status, "deployed");
-  assert.equal(done.json().workspace, null);
-  assert.doesNotMatch(done.err, /in the workspace/);
+  const answer = done.json();
+  assert.deepEqual([answer.status, answer.workspace, answer.console_url], ["deployed", null, null]);
+  assert.ok(proxy.seen.includes(`GET /v2/agents/${answer.agent_id}`), proxy.seen.join("\n"));
+  assert.doesNotMatch(done.err, /in the workspace|Open it:/);
+  assert.equal((await b.api("GET", `/agents/${answer.agent_id}`)).status, 200);
 });
