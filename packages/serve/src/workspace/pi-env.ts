@@ -23,6 +23,7 @@ import {
   type ShellExecOptions, type ShellExecResult, StreamDecoder,
 } from "@earendil-works/pi-durable/env";
 import { CodingTools } from "@earendil-works/pi-durable/tools";
+import { COMPUTER_CHUNK } from "./attach.js";
 import { portPath, relativePath } from "./paths.js";
 import { type FilePort, type Stat, type Workspace, WorkspaceError } from "./workspace.js";
 
@@ -131,17 +132,25 @@ export function piEnv(workspace: Workspace, options: PiEnvOptions): ExecutionEnv
     if (stat.kind !== "file") throw new FileError("permission_denied", `${abs}: refused: it is not a regular file`, abs);
     return stat;
   };
+  /** What is at `rel` (fileAt) and its bytes, `range` of them or all, asked together: one round trip to a computer, not
+   *  a stat and then a read. fileAt's refusal wins; the port refuses the same paths (a link, a folder, anything but a
+   *  file), so nothing is read through one. */
+  const fileWithBytes = async (rel: string, abs: string, port: FilePort, range?: { offset: number; length: number }): Promise<{ stat: Stat; bytes: Promise<Uint8Array> }> => {
+    const bytes = port.read(rel, range);
+    bytes.catch(() => {});
+    return { stat: await fileAt(rel, abs, port), bytes };
+  };
   const unoffered = (name: string) => async (): Promise<Result<never, FileError>> =>
     err(new FileError("not_supported", `${name} is not offered here: the run's file tools read, write and edit, and bash runs commands`));
 
-  /** A reader of the file at `rel`, `opened` its stat when opened. pi's read reads a file in several ranges (its image
-   *  check, its line scan, its head) and asks its info before and after, each a round trip when the port is a computer:
-   *  a file up to HOLD_MAX is read whole once, at the reader's first call, and every range and info answered from that
-   *  one version (pi's before-and-after check then always sees one). A larger one is read by range, its info asked each
+  /** A reader of the file at `rel`, `opened` its stat when opened and `first` its first COMPUTER_CHUNK bytes, asked with
+   *  it. pi's read reads a file in several ranges (its image check, its line scan, its head) and asks its info before and
+   *  after, each a round trip when the port is a computer: a file up to HOLD_MAX is read whole once (`first`, where it
+   *  came short of COMPUTER_CHUNK, is the whole file), and every range and info answered from that one version (pi's before-and-after check then always sees one). A larger one is read by range, its info asked each
    *  time. */
-  const reader = (rel: string, abs: string, port: FilePort, opened: Stat): BinaryReader => {
+  const reader = (rel: string, abs: string, port: FilePort, opened: Stat, first: Promise<Uint8Array>): BinaryReader => {
     let held: Promise<Uint8Array> | undefined;
-    const whole = opened.size <= HOLD_MAX ? () => (held ??= port.read(rel)) : undefined;
+    const whole = opened.size <= HOLD_MAX ? () => (held ??= first.then((bytes) => (bytes.length < COMPUTER_CHUNK ? bytes : port.read(rel)))) : undefined;
     const range = async (offset: number, length: number): Promise<Uint8Array> => (whole ? (await whole()).subarray(offset, offset + length) : port.read(rel, { offset, length }));
     return {
       info: async () => {
@@ -285,15 +294,12 @@ export function piEnv(workspace: Workspace, options: PiEnvOptions): ExecutionEnv
       if (stat === undefined) throw new FileError("not_found", `ENOENT: no such file or directory, open '${abs}'`, abs);
       return infoOf(stat, abs);
     }),
-    readTextFile: (path) => on(path, async (rel, abs, port) => {
-      await fileAt(rel, abs, port);
-      return Buffer.from(await port.read(rel)).toString("utf8");
+    readTextFile: (path) => on(path, async (rel, abs, port) => Buffer.from(await (await fileWithBytes(rel, abs, port)).bytes).toString("utf8")),
+    readBinaryFile: (path) => on(path, async (rel, abs, port) => (await fileWithBytes(rel, abs, port)).bytes),
+    openBinaryReader: (path) => on(path, async (rel, abs, port) => {
+      const { stat, bytes } = await fileWithBytes(rel, abs, port, { offset: 0, length: COMPUTER_CHUNK });
+      return reader(rel, abs, port, stat, bytes);
     }),
-    readBinaryFile: (path) => on(path, async (rel, abs, port) => {
-      await fileAt(rel, abs, port);
-      return port.read(rel);
-    }),
-    openBinaryReader: (path) => on(path, async (rel, abs, port) => reader(rel, abs, port, await fileAt(rel, abs, port))),
     openTextLineReader: unoffered("openTextLineReader"),
     readTextLines: unoffered("readTextLines"),
     writeFile: (path, content) => on(path, async (rel, abs, port) => {

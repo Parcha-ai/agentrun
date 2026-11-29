@@ -129,6 +129,43 @@ test("in a computer, pi's read asks it for the file's bytes once, however many r
   }
 });
 
+test("in a computer, pi's read of a file one computerd read holds is its own exists and then one round trip, what is there and its bytes asked together, in the run's folder and outside it; a link, a folder and a missing file are still refused as pi's", async () => {
+  const root = scratch();
+  const box = scratch();
+  mkdirSync(join(box, "app"));
+  writeFileSync(join(box, "app", "small.py"), "print(1)\n");
+  writeFileSync(join(root, "notes.md"), "one\ntwo\n");
+  symlinkSync("notes.md", join(root, "link.md"));
+  mkdirSync(join(root, "dir"));
+  const computer = fakeComputer(root, { box });
+  const attached = await localWorkspace(root).attach(computer, { readBackOf });
+  const env = piEnv(attached, { cwd: "/workspace", env: {}, defaultTimeoutS: 120, box: boxFiles(computer) });
+  const tools = hostToolsOf({ env: async () => env }, NAMES, ctx, new Map(), fileTools());
+  const inner = computer.client;
+  let open = 0;
+  let rounds = 0;
+  // Each call answers a little later, so a call asked after another's answer starts a round of its own.
+  computer.client = { ...inner, async call(method, params, options) {
+    if (open++ === 0) rounds++;
+    await new Promise((resolve) => setTimeout(resolve, 10));
+    try { return await inner.call(method, params, options); } finally { open--; }
+  } };
+  for (const [path, text] of [["/app/small.py", /print\(1\)/], ["notes.md", /two/]]) {
+    rounds = 0;
+    computer.clear();
+    const read = await call(tools, "read", { path });
+    assert.equal(read.isError, false, read.text);
+    assert.match(read.text, text);
+    // pi's read asks whether its path exists (one round trip), then opens it: the open is the second and last.
+    assert.equal(rounds, 2, `${path}: ${computer.methods().join(", ")}`);
+  }
+  for (const [path, words] of [["link.md", /a link/], ["dir", /EISDIR/], ["none.md", /ENOENT/]]) {
+    const read = await call(tools, "read", { path });
+    assert.equal(read.isError, true, path);
+    assert.match(read.text, words);
+  }
+});
+
 /** pi's bash on the Workspace, through a host tool: the answer a model reads. */
 function bashOn(root, options = {}) {
   const env = piEnv(localWorkspace(root), { cwd: options.cwd ?? "/workspace", env: options.env ?? { PATH: "/usr/local/bin:/usr/bin:/bin" }, defaultTimeoutS: 120 });
