@@ -1,7 +1,8 @@
 // saveOnce (serve/src/save-once.ts) and web_save with two saves of one path at once, as one turn's two tool calls are
 // made: exactly one is saved and the other answers held, on every backend, and the file left is the one that answered
-// saved. On a Workspace with no create that never replaces (an Archil run disk), both used to pass the check, both
-// wrote, and both answered saved while only the last write was left. Saves of different paths stay parallel.
+// saved. On a Workspace with no create that never replaces (an Archil run disk, before its conditional create), both
+// used to pass the check, both wrote, and both answered saved while only the last write was left. Saves of different
+// paths stay parallel.
 import assert from "node:assert/strict";
 import { mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
@@ -106,7 +107,8 @@ async function within(ready, turns = 500) {
   }
   return ready();
 }
-const putsOf = (disk, key) => disk.calls.filter((call) => call.op === "putObject" && call.key === `${ROOT}/${key}`).length;
+/** The puts and creates the fake disk was sent for `key`. */
+const putsOf = (disk, key) => disk.calls.filter((call) => (call.op === "putObject" || call.op === "createObject") && call.key === `${ROOT}/${key}`).length;
 
 test("archil: while one save's put is not yet acknowledged, a save of the same path waits for it and then answers held, and a save of another path is not held up by it", async () => {
   const { ws, disk, onDisk } = await BACKENDS.archil();
@@ -130,7 +132,7 @@ test("a save that throws lets the next save of that path go ahead, and a later o
   const { ws, onDisk } = await BACKENDS.archil();
   let fail = true;
   const failing = new Proxy(ws, { get: (target, key) => {
-    if (key === "write") return async (path, data) => { if (fail) { fail = false; throw new Error("the disk is full"); } return target.write(path, data); };
+    if (key === "write" || key === "writeNew") return async (path, data) => { if (fail) { fail = false; throw new Error("the disk is full"); } return target[key](path, data); };
     const value = Reflect.get(target, key);
     return typeof value === "function" ? value.bind(target) : value;
   } });
