@@ -19,7 +19,10 @@
 // included (servingNow): a digest's own promote record never serves it once another digest was promoted after it. A run
 // already executing (an earlier claim of it served a workflow first) keeps that revision (keptFor). A serving revision
 // this release's workflow DSL refuses (a key an older release took, say) is held at the claim that finds it, once per
-// digest, its reason the DSL's (holdRefused): the run hands back as before, and the hold asks the one recompile.
+// digest, its reason the DSL's (holdRefused): the run hands back as before, and the hold asks the one recompile. A
+// serving revision its owner corrected after its promotion (a correction merged since: learning-end.ts correctedSince) is
+// held the same way at the first claim of a run it would serve (holdCorrected): that run is the agent's, which reads the
+// correction under # Learned, and its end asks the hold's one revise; the revision serves once its own check passes.
 // One check at a time: a check at work finishes (a revision newer than it waits, and decides it first: settleAhead). The
 // check is reserved before any of its replay runs starts: its replaying record, naming the runs it will start, is kept
 // only while no other revision of the workflow replays (the rival check in the same guarded write), so two claims of two
@@ -56,14 +59,14 @@ import { uuidv7 } from "../ids.js";
 import { FINAL_STATES, RunFinal, RunPurged, type RunRow, type Store, StoreConstraint } from "../store/store.js";
 import { openRunLaunch, sealHandedLaunch } from "../store/seal.js";
 import { type AtRunEnd, LEARNING_CHILD_MS, learningChildrenOf, noteLearningChild, RUN_CAP_MIN_USD } from "../learning-work.js";
-import { roomAtEndOf } from "./learning-end.js";
+import { correctedSince, roomAtEndOf } from "./learning-end.js";
 import { isCliRecord, piShaped, runEntries, runTimeline } from "../store-reads/journal.js";
 import type { McpPin } from "../mcp-gateway.js";
 import { pinAnnotations, type Recorded, recordedCalls, type ReplayCalls, replayCalls, type Skipped, SKIPPED_WRITE, toolClassOf, toolWord, unmarkedWords } from "../learn/replay-calls.js";
 import { listed } from "../learning-words.js";
 import { isObject, type Json } from "../validate.js";
 import { agentRun, lastOwnRuns, newCompileAttempt, sinceReset, STOP_RESTARTS, stoppedRecord, stopsOf } from "../learn/compile.js";
-import { answerAt, answerValue, type CheckBar, type CheckDisagreement, type CheckKnown, type CheckRecord, type CheckTurns, checkShares, CHECK_TEXT_MAX, championOf, compareAnswers, type Compared, comparedGrade, comparedOf, correctionCounts, gradesOf, knownAnswerText, type PromotionRecord, promotionOf, promotionsOf, recordPromotion, type ReplayLaunch, type ReplayOutcomes, type ReplayScore, replayingOf, sameAnswer, type SkippedTool, skippedToolsOf, valueAtPath } from "../learn/promote.js";
+import { answerAt, answerValue, type CheckBar, type CheckDisagreement, type CheckKnown, type CheckRecord, type CheckTurns, checkShares, CHECK_TEXT_MAX, championOf, compareAnswers, type Compared, comparedGrade, comparedOf, correctionCounts, gradesOf, knownAnswerText, type PromotionRecord, promotionOf, promotionStartOf, promotionsOf, recordPromotion, type ReplayLaunch, type ReplayOutcomes, type ReplayScore, replayingOf, sameAnswer, type SkippedTool, skippedToolsOf, valueAtPath } from "../learn/promote.js";
 import { CORRECTIONS_CAP, correctionWords } from "../learn/corrections.js";
 import { check as checkFields, type CheckInput, type CheckTally, type FieldAnswers, jointSaid, KNOWN, READABLE_MIN, tallyOf, unreadWords } from "../learn/field-check.js";
 import { sendCommand } from "./commands.js";
@@ -238,7 +241,7 @@ export const promotionGate = (deps: PromotionDeps): Promoted => {
       const kept = await keptFor(deps, workflow, digest);
       if (kept) return { workflow: kept };
       await decide(deps, workflow, digest);
-      return await holdRefused(deps, await servingNow(deps, workflow, digest, true));
+      return await holdRefused(deps, await holdCorrected(deps, await servingNow(deps, workflow, digest, true)));
     } catch (error) {
       return failed(workflow, error);
     }
@@ -247,7 +250,7 @@ export const promotionGate = (deps: PromotionDeps): Promoted => {
   const champion = async (workflow: LearnedWorkflow, digest: string): Promise<Serving | undefined> => {
     try {
       const kept = await keptFor(deps, workflow, digest);
-      return kept ? { workflow: kept } : await holdRefused(deps, await servingNow(deps, workflow, digest, false));
+      return kept ? { workflow: kept } : await holdRefused(deps, await holdCorrected(deps, await servingNow(deps, workflow, digest, false)));
     } catch (error) {
       return failed(workflow, error);
     }
@@ -305,6 +308,36 @@ async function holdRefused(deps: PromotionDeps, serving: Serving | undefined): P
   return serving;
 }
 
+/** The words a hold of a serving revision its owner corrected after its promotion starts with (holdCorrected). */
+export const CORRECTED_HOLD = "a correction merged after it was promoted";
+
+/** `serving` as it serves this run, or none once a correction merged after its promotion holds it. Its promotion is the
+ *  start of its digest's newest run of promote records (learn/promote.ts promotionStartOf: an owner's replay that
+ *  promotes it again starts a new one); a correction merged at or before it was there when it was checked, and holds
+ *  nothing. A correction is a run's or a person's save that changed corrections.md (learning-end.ts correctedSince). The
+ *  hold is a promotion record of its digest, `hold` by its reason alone (CORRECTED_HOLD), written as holdRefused writes
+ *  its own: only while the digest's newest record is still the promotion this claim read, so of two claims at once one
+ *  writes it and a later claim finds it. Nothing serves this run: the agent takes it and reads the correction under
+ *  # Learned, its learned_workflow tool runs none of it (toolFlowsFor: no champion), and the run's end asks the hold's one
+ *  revise (learn/compile.ts heldNamesOf, runner/learning-end.ts compileAskOf) under the run's own cap; a run whose cap
+ *  can't cover the revise asks none, and the hold stays for the next. The revision is checked before it serves, as the
+ *  compile's second check (attemptOf). A correction is the only evidence this hold reads: it asks no person's OK. */
+async function holdCorrected(deps: PromotionDeps, serving: Serving | undefined): Promise<Serving | undefined> {
+  if (!serving) return serving;
+  const { name } = serving.workflow;
+  const digest = workflowDigest(serving.workflow);
+  const records = await promotionsOf(deps.store.learning, deps.agentId);
+  const current = promotionOf(records, name, digest);
+  const promoted = promotionStartOf(records, name, digest);
+  if (current?.decided !== "promote" || !promoted) return serving;
+  if (!(await correctedSince(deps.store, deps.agentId, Date.parse(promoted.at)))) return serving;
+  const reason = `${CORRECTED_HOLD}; change it so it follows every one of your owner's corrections under # Learned that applies to it`;
+  const record: PromotionRecord = { workflow: name, digest, at: iso((deps.now ?? Date.now)()), decided: "hold", reason, ...(current.commit ? { commit: current.commit } : {}) };
+  const kept = await recordPromotion(deps.store.learning, deps.agentId, record, (was) => was?.decided === "promote" && was.at === current.at);
+  deps.log(`workflow-first: ${name} at ${digest} ${kept.won ? "is held" : "was held by another claim"}: ${CORRECTED_HOLD}; the agent takes this run, and its end asks the revise`);
+  return undefined;
+}
+
 /** A run already executing keeps its revision: when an earlier claim of it served `workflow` first (its WORKFLOW_FIRST
  *  entry, answered or handed back: `deps.kept`), a re-claim serves the same digest, whoever the champion is now (the loop
  *  recovers that outcome as it is, never runs it again). The laid text at that digest, else its text at its record's
@@ -356,8 +389,9 @@ async function loopOfRevision(deps: Pick<PromotionDeps, "store" | "revisionId"> 
 }
 
 /** Which check of a compile a new revision's is: 2 when the workflow's newest record of another revision is a first
- *  check's hold, an audit's hold or a hold by its reason alone (holdRefused: the DSL refuses a serving revision), or a
- *  first compile's failed draft (this revision is its one recompile), else 1. A stop with nothing checked
+ *  check's hold, an audit's hold or a hold by its reason alone (holdRefused: the DSL refuses a serving revision;
+ *  holdCorrected: a correction merged after its promotion), or a first compile's failed draft (this revision is its one
+ *  recompile), else 1. A stop with nothing checked
  *  (stopUnchecked) is no first check's hold: it spends no recompile, and neither does a connected agent's hold on its
  *  give-backs (heldOnGiveBacks: the revision after it is the same attempt). A workflow's first revision after a first
  *  compile whose drafts failed under another name (learn/compile.ts newCompileAttempt) is that compile's recompile too. */

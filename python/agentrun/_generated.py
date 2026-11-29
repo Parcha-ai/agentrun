@@ -8242,6 +8242,7 @@ class _GetRunLearningResponseObjectRequired(TypedDict):
     workflows: list[GetRunLearningResponseObjectWorkflowsItem]
     corrections: int
     dropped_lines: int
+    correction_applies: Literal["now", "after_revise", "waits"] | None
     problems: list[GetRunLearningResponseObjectProblemsItem]
     compiled: GetRunLearningResponseObjectCompiled | None
     draft_errors: list[str]

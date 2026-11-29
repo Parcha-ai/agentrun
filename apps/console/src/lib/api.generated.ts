@@ -3660,6 +3660,7 @@ export interface operations {
       }[];
       corrections: number;
       dropped_lines: number;
+      correction_applies: "now" | "after_revise" | "waits" | null;
       problems: {
         rule: string;
         path?: string;

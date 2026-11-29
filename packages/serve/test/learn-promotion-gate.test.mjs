@@ -18,8 +18,8 @@ const { StoreConstraint } = await import("../dist/store/store.js");
 /** A launch's learning start as a run that learns is launched with (its seed commit "s"). */
 const LEARNING = { given: [], seed: "s", section: "" };
 
-/** The agent's learning records in memory, as Store.learning keeps them (records, changeRecords in one write each), and
- *  its workflow versions: each digest a promotion record names is a version of its workflow the agent still holds. */
+/** The agent's learning records in memory, as Store.learning keeps them (records, changeRecords in one write each), its
+ *  saves (none), and its workflow versions: each digest a promotion record names is a version of its workflow the agent still holds. */
 function learningRowsOf() {
   const kinds = new Map();
   let seq = 0;
@@ -32,6 +32,8 @@ function learningRowsOf() {
       return out.result;
     },
     versions: async (_agentId, _kind, name) => (kinds.get("promotion") ?? []).filter((one) => one.data?.workflow === name).map((one) => ({ digest: one.data.digest })),
+    // No save on its learning: no correction merged since any promotion (runner/promotion.ts holdCorrected).
+    saves: async () => ({ saves: [], more: false }),
   };
 }
 

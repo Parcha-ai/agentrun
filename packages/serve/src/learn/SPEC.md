@@ -215,7 +215,15 @@ person's save), or `compile_after` of the agent's own completed runs started aft
 restart is a first compile again: the stopped revision's revise (or, after a first compile's failed drafts, a new
 compile) is attempt 1, and its one recompile attempt 2, which stops again (`reviseAttemptOf`, `newCompileAttempt`).
 Evidence from before the newest stop restarts nothing, so each restart costs at most two compiles. A stop with nothing
-checked and a recompile's failed draft restart the same way. The record keeps `check`: the bar it was held to, `n`, `agreed`, `alone`, the runs it read, the tools that stopped
+checked and a recompile's failed draft restart the same way. A correction merged into `corrections.md` after a revision
+was promoted (a run's or a person's save, after the promote record that began its digest's newest run of them) holds it
+at the first claim of a run it would serve (`runner/promotion.ts` holdCorrected): a `hold` record of its digest, told
+apart by its reason (`a correction merged after it was promoted`), no check on it. That run is the agent's, which reads
+the correction under `# Learned`, and its end asks the hold's one revise under the run's own cap (a cap that can't cover
+it asks none, and the hold stays for the next run); the revision is checked before it serves, as every revision is. A
+correction merged before the promotion was there when it was checked, and holds nothing. The run whose merge kept the
+correction says when it applies (`correction_applies` on its learning, and its `detail`): `now`, `after_revise` or
+`waits` (`runner/learning-end.ts` correctionAppliesOf). The record keeps `check`: the bar it was held to, `n`, `agreed`, `alone`, the runs it read, the tools that stopped
 skipped inputs (`skipped_tools`), each field's verdict (`fields`) and, on a hold, the disagreements. A promotion by
 check is never moved by its served runs' grades. The
 inputs are the agent's last `compile_after` runs of its own picked first, however many runs its workflow served since.

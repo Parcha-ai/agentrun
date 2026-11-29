@@ -1,0 +1,5 @@
+---
+packages: @parcha/agentrun-serve
+kind: fix
+---
+A correction now reaches the job a promoted learned workflow answers. Before, the workflow kept answering every run it fit with no model turn, so a correction merged after its promotion (a follow-up's or a grade's words, or an owner's edit of `corrections.md`) never reached those answers, and nothing asked for a revision. Now the first run that workflow would serve after such a correction goes to the agent, which reads the correction under `# Learned`, and that run's end asks the workflow's one revise under the run's own cap. A run whose cap can't cover the revise asks none, and the next run tries again. The revision serves only once its replay check passes. The workflow's promotion records show a `hold` whose reason starts `a correction merged after it was promoted`. A correction merged before the promotion holds nothing. The run whose merge kept a correction says when it applies, in `correction_applies` on `GET /runs/{id}/learning` (`now`, `after_revise` or `waits`) and in its `detail`.

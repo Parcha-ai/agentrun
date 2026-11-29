@@ -5301,7 +5301,12 @@ round on the agent's learning, whatever its harness:
   promotion check judges a replay of the run against its recorded answer as the correction changes it, the agent's
   answer counted wrong: only the fast model's verdict, asked with the correction, says a draft agrees, never equal
   answers alone. With no such verdict (no fast model, or its request failed) that input is unjudged, since a message may
-  be a question or thanks rather than a correction.
+  be a question or thanks rather than a correction. A correction merged after a learned workflow was promoted holds it:
+  the next run it would serve goes to the agent, which reads the correction, and that run's end asks the workflow's one
+  revise under the run's own cap (none when the cap can't cover it; the next run tries again). The revision serves once
+  its replay check passes. The run that kept the correction says when it applies (`correction_applies`): `now`, from
+  the next run, when no learned workflow answers the job; `after_revise`; or `waits`, when the workflow's one revise was
+  asked already or a revision of it is still in its check.
 - Its job, when a compile is due: once the agent has its `learning.compile_after` completed runs (20 by default) and no
   learned workflow, or once per hold of one its promotion held, the server asks the same session one more turn, under
   the fixed request id `learn-reflect-<run id>` and the origin `reflect`, so a server that restarts mid-turn asks again

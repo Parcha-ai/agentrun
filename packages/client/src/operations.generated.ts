@@ -5341,6 +5341,7 @@ export type GetRunLearningResponse = {
   }>;
   corrections: number;
   dropped_lines: number;
+  correction_applies: "now" | "after_revise" | "waits" | null;
   problems: Array<{
     rule: string;
     path?: string;
