@@ -1,6 +1,6 @@
 import { describe, expect, it } from "vitest";
 import { lanesOf, readRace } from "./race";
-import { answerOf, blinded, DEEP_JUDGE, deepJudgeStart, judgePick, judgesOf, laneRecord, QUICK_JUDGE, quickJudgeStart, taskOf, unblind } from "./raceJudges";
+import { answerOf, blinded, judgeAgentId, DEEP_JUDGE, deepJudgeStart, judgePick, judgesOf, laneRecord, QUICK_JUDGE, quickJudgeStart, taskOf, unblind } from "./raceJudges";
 import type { Run } from "./v2";
 
 const TASK = "What is the highest point in Puerto Rico?";
@@ -86,5 +86,19 @@ describe("a race's judges", () => {
     expect(judgePick([pi, claude])).toEqual({ harness: "claude-agent", model: "anthropic/claude-opus-5.5" });
     expect(judgePick([{ ...claude, available: false }, pi])).toEqual({ harness: "pi", model: "anthropic/claude-sonnet-5.5" });
     expect(judgePick([{ id: "codex", available: true }])).toBeNull();
+  });
+
+  it("a judge's agent id fits the server's 128 characters for any race label, and stays the race's own", () => {
+    expect(judgeAgentId("race-1", "quick-judge")).toBe("race-race-1-quick-judge");
+    const long = "x".repeat(110), other = `${"x".repeat(109)}y`;
+    for (const rest of ["quick-judge", "judge-0123456789ab"]) {
+      const id = judgeAgentId(long, rest);
+      expect(id.length).toBeLessThanOrEqual(128);
+      expect(id).toMatch(/^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$/);
+      expect(id.endsWith(`-${rest}`)).toBe(true);
+      expect(judgeAgentId(other, rest)).not.toBe(id);
+    }
+    expect(deepJudgeStart("y".repeat(110), lanes, { harness: "pi", model: "m" }, [], "0123456789ab").agent.id.length).toBeLessThanOrEqual(128);
+    expect(quickJudgeStart("y".repeat(110), lanes).agent.id.length).toBeLessThanOrEqual(128);
   });
 });

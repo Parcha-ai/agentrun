@@ -39,6 +39,18 @@ function hash(text: string): number {
   return h;
 }
 
+/** The most characters an agent id takes (the server's ID). */
+const ID_MAX = 128;
+
+/** A judge's agent id: `race-<label>-<rest>`. A label too long to fit is cut, with its hash beside the cut, so the id
+ *  stays the race's own and under ID_MAX for any label a run carries. */
+export function judgeAgentId(label: string, rest: string): string {
+  const id = `race-${label}-${rest}`;
+  if (id.length <= ID_MAX) return id;
+  const tag = hash(label).toString(16).padStart(8, "0");
+  return `race-${label.slice(0, ID_MAX - rest.length - tag.length - 7)}-${tag}-${rest}`;
+}
+
 /** The race's lanes as a judge sees them: a letter each (A, B, ...), in an order drawn from the race's label and each
  *  lane's run id, so it says nothing of the lane's number, harness or model, and the same race always deals the same. */
 export function blinded(label: string, lanes: readonly Run[]): { id: string; run: Run }[] {
@@ -66,7 +78,7 @@ export const answerOf = (run: Run) => run.result?.final_answer?.trim() || `This 
 export function quickJudgeStart(label: string, lanes: readonly Run[]): JudgeStart {
   const blind = blinded(label, lanes);
   return {
-    agent: { id: `race-${label}-quick-judge`, version: 1, name: `Race ${label}, quick judge`, workflow: ANSWER_JUDGE, tools: [], skills: [] },
+    agent: { id: judgeAgentId(label, "quick-judge"), version: 1, name: `Race ${label}, quick judge`, workflow: ANSWER_JUDGE, tools: [], skills: [] },
     run: { input: { task: taskOf(lanes), answers: blind.map((b) => ({ id: b.id, answer: answerOf(b.run) })) }, labels: judgeLabels(label, QUICK_JUDGE, blind) },
   };
 }
@@ -85,7 +97,7 @@ export function deepJudgeStart(label: string, lanes: readonly Run[], choice: Lan
   const blind = blinded(label, lanes);
   const doc = DEEP_JUDGE_DOC;
   return {
-    agent: { id: `race-${label}-judge-${ask}`, version: 1, name: `Race ${label}, judge ${ask}`, instructions: doc.instructions, tools: doc.tools, output_schema: doc.output_schema, harness: choice.harness, model: choice.model, skills: [] },
+    agent: { id: judgeAgentId(label, `judge-${ask}`), version: 1, name: `Race ${label}, judge ${ask}`, instructions: doc.instructions, tools: doc.tools, output_schema: doc.output_schema, harness: choice.harness, model: choice.model, skills: [] },
     run: {
       input: { content: `Judge the race. Every lane was given this task:\n\n${taskOf(lanes)}\n\nTheir records: ${blind.map((b) => `inputs/lane-${b.id}.json`).join(", ")}.` },
       file_ids: fileIds,
