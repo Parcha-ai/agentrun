@@ -123,6 +123,7 @@ test("an input is clean only when the scrubber cuts nothing of it, a personal cu
   assert.equal(await personClean(store, "run-2", { content: "plain", list: [`pay ${stripe()}`] }, servedSince(store)), false);
   assert.equal(await personClean(store, "run-3", { [`STRIPE_KEY=${stripe()}`]: "x" }, servedSince(store)), false);
   assert.equal(await personClean(store, "run-4", { content: `read ${HOME_PATH} now` }, servedSince(store)), false, "a cut the reads never hold");
+  assert.equal(await personClean(store, "run-5", { password: "ab12cd" }, servedSince(store)), false, "a value under a secret's name, read whole");
   const at = personScrubs.count;
   assert.equal(await personClean(store, "run-1", { content: "plain words", n: 3, list: ["more words"] }, servedSince(store)), true);
   assert.equal(personScrubs.count, at, "read again: kept");
