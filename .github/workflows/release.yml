@@ -314,7 +314,27 @@ jobs:
             fi
             echo "$hold"
             archive="$(node -p 'JSON.parse(require("node:fs").readFileSync(".release/release-plan.json", "utf8")).packages.find(entry => entry.directory === process.argv[1]).filename' "$package")"
-            npm publish ".release/packages/$archive" --ignore-scripts --access public --tag latest --provenance --registry=https://registry.npmjs.org/
+            # This job can run long after its release: re-run once a newer release has published the package as latest, it would
+            # move latest back. scripts/publish-dist-tag.mjs prints the tag (latest, or superseded when npm's latest is newer) and
+            # its line goes to .release/, kept with this try's receipts. npm's dist-tags unreadable: it fails, nothing is published.
+            if ! tag="$(node scripts/publish-dist-tag.mjs --package "$package" 2> ".release/dist-tag-$package.txt")"; then
+              why="$(cat ".release/dist-tag-$package.txt")"
+              echo "::error::$why"
+              echo "$why" >&2
+              echo "- $why" >> "$GITHUB_STEP_SUMMARY"
+              exit 1
+            fi
+            line="$(cat ".release/dist-tag-$package.txt")"
+            echo "$line"
+            case "$tag" in
+              latest) ;;
+              superseded)
+                echo "::warning::$line"
+                echo "- $line" >> "$GITHUB_STEP_SUMMARY"
+                ;;
+              *) echo "scripts/publish-dist-tag.mjs named no tag it may name for $package: \"$tag\"" >&2; exit 1 ;;
+            esac
+            npm publish ".release/packages/$archive" --ignore-scripts --access public --tag "$tag" --provenance --registry=https://registry.npmjs.org/
             published+=("$package")
           done
           for package in "${published[@]}"; do node scripts/verify-published.mjs --package "$package"; done

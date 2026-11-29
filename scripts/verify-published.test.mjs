@@ -157,6 +157,9 @@ test('the fresh install of all but the excluded packages never asks the registry
     assert.ok(requested.includes(`${pkg.name}@${pkg.version}`), `${pkg.name} is installed`);
   }
   assert.ok(!requested.some(spec => spec.startsWith(`${launcher}@`)), 'it is not installed');
+  // Each by its exact version, never by a dist-tag: a package launcher-after-hosted published under `superseded`, because npm's
+  // latest was already newer, is checked and installed as one published under latest is.
+  assert.ok(requested.every(spec => /^@?[^@]+@\d+\.\d+\.\d+(-[0-9A-Za-z.-]+)?$/.test(spec)), requested.join(' '));
   const receipt = JSON.parse(await readFile(join(root, '.release/published-all.json'), 'utf8'));
   assert.deepEqual(receipt.except, ['agentrun'], 'the receipt says what was left out');
   await assert.rejects(verifyPublished(root, 'dsl', { except: ['agentrun'], fetchImpl, wait, install }), /--except/);
