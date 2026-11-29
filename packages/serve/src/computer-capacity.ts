@@ -6,6 +6,8 @@
 // retryable (store-view.ts errorOfRow), as a lost sandbox's end is served (computer-lost.ts).
 import type { ComputerError } from "@parcha/agentrun-computer";
 import { COMPUTER_UNAVAILABLE_CODE } from "./computer-lost.js";
+import { redactSecrets } from "./learn/secrets.js";
+import { asOwnWords, providerError } from "./workspace/provider-error-words.js";
 
 /** The server's words for a provider at capacity: what the run's error and its Timeline say. */
 export const CAPACITY_WORDS = "the computer provider is at capacity; try again shortly or choose another computer";
@@ -13,19 +15,22 @@ export const CAPACITY_WORDS = "the computer provider is at capacity; try again s
 /** The run's error's `details.reason` for a create refused for capacity: what a client matches, not the words. */
 export const CAPACITY_REASON = "capacity";
 
-/** A create its provider refused for capacity, in the server's words; the vendor's were logged where it was thrown. */
+/** A create its provider refused for capacity, in the server's words; the vendor's were logged where it was thrown. Marked
+ *  as serve's own words (provider-error-words.ts), so a site that says a provider's failure passes it as it is. */
 export class CapacityRefused extends Error {
   override name = "CapacityRefused";
   constructor() {
     super(CAPACITY_WORDS);
+    asOwnWords(this);
   }
 }
 
 /** What a claim throws for a create `provider` refused for run `runId`: CapacityRefused for code limit, once `log` has
- *  the vendor's words; else the provider's words. */
-export function createRefusal(error: ComputerError, runId: string, provider: string, log: (line: string) => void): Error {
-  if (error.code !== "limit") return new Error(error.message);
-  log(`run ${runId}: ${provider} refused its computer's create for capacity: ${error.message}`);
+ *  the vendor's words, cut of every secret shape and of `secrets` (the provider's keys, where the site holds them); else
+ *  the provider's failure, marked as the provider's (providerError), for its site to say in serve's words. */
+export function createRefusal(error: ComputerError, runId: string, provider: string, log: (line: string) => void, secrets: readonly string[] = []): Error {
+  if (error.code !== "limit") return providerError(error);
+  log(`run ${runId}: ${provider} refused its computer's create for capacity: ${redactSecrets(error.message, secrets, Number.POSITIVE_INFINITY)}`);
   return new CapacityRefused();
 }
 

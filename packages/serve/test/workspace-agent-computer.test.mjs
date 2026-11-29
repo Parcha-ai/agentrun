@@ -123,11 +123,11 @@ function keeperProvider(root, computers, calls) {
 
 const SPEC = () => ({ image: "linux", lifetimeMs: 60_000, network: "none" });
 
-async function setup(setting = PERSISTENT) {
+async function setup(setting = PERSISTENT, keys = KEYS) {
   const root = scratch();
   const store = memoryStore(setting);
   const sealKey = randomBytes(32);
-  for (const [name, value] of Object.entries(KEYS)) await putSealedKey(store, sealKey, name, value);
+  for (const [name, value] of Object.entries(keys)) await putSealedKey(store, sealKey, name, value);
   const computers = new Map();
   const calls = [];
   const notes = [];
@@ -252,7 +252,7 @@ test("a launch that fails lets go of the hold, so the agent's next run is not re
   const { store, provider, claim } = await setup();
   const create = provider.create;
   provider.create = async () => ({ ok: false, error: { code: "vendor", message: "Orgo answered 402" } });
-  await assert.rejects(claim("run-1"), /Orgo answered 402/);
+  await assert.rejects(claim("run-1"), /: Orgo says the account is out of quota or credit\. Check the Orgo account's plan and billing, then try again\.$/);
   assert.equal(store.rows.has("agent_computer_hold:agent-1"), false);
   provider.create = create;
   store.runs.set("run-1", "running");
@@ -411,7 +411,8 @@ test("a claim that loses its hold to a resume while it makes the computer delete
       if (spec.labels["agentrun.epoch"] === "1" && resumed === undefined) resumed = await claim("run-1", 2);
       return made;
     };
-    await assert.rejects(claim("run-1", 1), (error) => /computer-c-1, which this claim made, was not deleted \(fenced: /.test(error.message));
+    // The delete's refusal is the provider's (its fence): named, never quoted, beside serve's own words.
+    await assert.rejects(claim("run-1", 1), (error) => /computer-c-1, which this claim made, was not deleted: its provider failed$/.test(error.message) && !error.message.includes("carries run"));
     assert.deepEqual([[...computers.keys()], computers.get("c-1").state, computers.get("c-1").labels["agentrun.epoch"]], [["c-1"], "running", "2"]);
     assert.deepEqual([(await agentComputerOf(store, "agent-1")).id, (await agentComputerOf(store, "agent-1")).state], ["c-1", "held"]);
     await resumed.release();
@@ -440,6 +441,53 @@ test("a launch whose record cannot be saved lets go of exactly what it acquired:
   assert.equal(kept.state, "stopped", "detached, not left running");
   assert.equal((await agentComputerOf(store, "agent-1")).state, "detached");
   assert.equal(store.rows.has("agent_computer_hold:agent-1"), false);
+});
+
+// A launch that fails, whose letting go its provider fails too: the caller's words name the provider's failure, never
+// quote it, and the provider's reason goes to one runner log line, its keys cut from it.
+test("a failed launch whose delete (or detach) its provider also fails logs the provider's reason on one runner log line, its key cut; the caller's words stay as they were", async () => {
+  /** The provider's key: opaque, no secret's shape, so only the keys the claim was given cut it. */
+  const OPAQUE = "plain-orgo-key-for-tests-0001";
+  const { store, provider, claim } = await setup(PERSISTENT, { ...KEYS, ORGO_API_KEY: OPAQUE });
+  const lines = [];
+  const log = (line) => void lines.push(line);
+  const put = store.settings.put;
+  let fails = 1;
+  store.settings.put = async (key, value) => {
+    if (key === "agent_computer:agent-1" && value.state === "held" && fails-- > 0) throw new Error("the store is down");
+    return put(key, value);
+  };
+  const release = provider.release;
+  let refuses;
+  provider.release = async (ref, how, options) => (how === refuses ? { ok: false, error: { code: "vendor", message: `the desktop's disk is locked by a snapshot (${how}); account key ${OPAQUE}` } } : release(ref, how, options));
+
+  // A desktop this claim made, whose delete fails.
+  refuses = "delete";
+  const made = await claim("run-1", 1, { log }).then(() => undefined, (thrown) => thrown);
+  assert.ok(made, "the claim fails");
+  assert.match(made.message, /the store is down; computer-c-1, which this claim made, was not deleted: its provider failed$/);
+  for (const words of [made.message, ...lines]) assert.ok(!words.includes(OPAQUE), `no key in ${JSON.stringify(words)}`);
+  assert.ok(!made.message.includes("locked by a snapshot"), "the provider's reason is the log's");
+  const deleted = lines.filter((line) => line.includes("locked by a snapshot (delete)"));
+  assert.equal(deleted.length, 1, `one runner log line holds the delete's reason: ${JSON.stringify(lines)}`);
+  assert.ok(deleted[0].startsWith("run run-1 claim-delete: other: "), deleted[0]);
+
+  // A desktop this claim attached, whose detach fails.
+  refuses = undefined;
+  store.runs.set("run-1", "failed");
+  store.runs.set("run-2", "running");
+  await (await claim("run-2")).release();
+  refuses = "detach";
+  fails = 1;
+  lines.length = 0;
+  const attached = await claim("run-3", 1, { log }).then(() => undefined, (thrown) => thrown);
+  assert.ok(attached, "the claim fails");
+  assert.match(attached.message, /the store is down; and computer-c-\d+ could not be detached: its provider failed$/);
+  for (const words of [attached.message, ...lines]) assert.ok(!words.includes(OPAQUE), `no key in ${JSON.stringify(words)}`);
+  assert.ok(!attached.message.includes("locked by a snapshot"), "the provider's reason is the log's");
+  const detached = lines.filter((line) => line.includes("locked by a snapshot (detach)"));
+  assert.equal(detached.length, 1, `one runner log line holds the detach's reason: ${JSON.stringify(lines)}`);
+  assert.ok(detached[0].startsWith("run run-3 claim-detach: other: "), detached[0]);
 });
 
 test("an archive or an edit while a run holds the computer deletes nothing then, nor does the janitor; the run's end detaches it, then deletes it", async () => {
