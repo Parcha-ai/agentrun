@@ -5,23 +5,26 @@
 // empty session. Synthetic fixtures only.
 import assert from "node:assert/strict";
 import { readFile, rm, writeFile } from "node:fs/promises";
+import { join } from "node:path";
 import { test } from "node:test";
 import { zstdCompressSync } from "node:zlib";
 import { readSession } from "../dist/index.js";
-import { codexAnswer, codexContext, codexFile, codexMeta, codexTokens, codexUser, openaiUsage, parseHome, tempHome, wrappedHome, writeJsonl } from "./fixtures.mjs";
+import { codex } from "../dist/readers/codex.js";
+import { at, codexAnswer, codexContext, codexFile, codexMeta, codexTokens, codexUser, openaiUsage, parseHome, tempHome, wrappedHome, writeJsonl } from "./fixtures.mjs";
 
 // UUIDv7 thread ids dated 2026-01-01, as Codex names its rollouts.
 const THREAD = "019b76da-a800-7000-8000-0000000000d1";
 const OTHER = "019b76da-a800-7000-8000-0000000000d2";
 const CHILD = "019b76da-a800-7000-8000-0000000000d3";
+const FORK = "019b76da-a800-7000-8000-0000000000d4";
 const name = (id, t = "00-00-00") => `rollout-2026-01-01T${t}-${id}.jsonl`;
 const lines = (id, n = 2, parent) => [
   codexMeta(id, parent), codexContext(1),
   ...Array.from({ length: n }, (_, k) => [codexUser(`Question ${k}.`, 2 + k * 3), codexAnswer(`Answer ${k}.`, 3 + k * 3), codexTokens(openaiUsage(100 * (k + 1), 40, 10), openaiUsage(100 * (k + 1), 40, 10), 4 + k * 3)]).flat(),
 ];
 /** Writes `id`'s rollout plain, then (compressed) replaces it with its .jsonl.zst, Codex's way: the plain file goes. */
-async function rollout(home, id, { compressed = false, n, parent, t } = {}) {
-  const file = codexFile(home, name(id, t));
+async function rollout(home, id, { compressed = false, n, parent, t, day } = {}) {
+  const file = day ? join(home, ".codex", "sessions", ...day.split("/"), name(id, t)) : codexFile(home, name(id, t));
   await writeJsonl(file, lines(id, n, parent));
   if (!compressed) return file;
   await writeFile(`${file}.zst`, zstdCompressSync(await readFile(file)));
@@ -62,13 +65,57 @@ test("both files for one thread, as while Codex compresses it, count it once: th
   assert.deepEqual([wrapped.sessions, wrapped.requests], [2, 3]);
 });
 
-test("a subagent's parent found compressed: the child's requests count with it, one session", async (t) => {
+test("a subagent's parent found compressed, on its thread's date or (the sessions walked) elsewhere: the child's requests count with it, one session", async (t) => {
+  for (const day of [undefined, "2026/02/01"]) {
+    const home = await tempHome(t);
+    await rollout(home, THREAD, { n: 1, compressed: true, day });
+    await rollout(home, CHILD, { n: 2, parent: THREAD, t: "00-00-05" });
+    const sessions = await parseHome(home, { sources: ["codex"], catalog: false });
+    assert.equal(sessions.length, 1, `parent in ${day ?? "its date's directory"}: the child is the parent's`);
+    assert.deepEqual([sessions[0].calls, sessions[0].subagents], [3, 1]);
+  }
+});
+
+test("a fork whose parent Codex compressed, on its thread's date or elsewhere: the history it copied counts once, as with the parent plain", async (t) => {
+  const uses = [openaiUsage(100, 40, 10), openaiUsage(200, 150, 20), openaiUsage(300, 250, 30)];
+  const totals = [openaiUsage(100, 40, 10), openaiUsage(300, 190, 30), openaiUsage(600, 440, 60)];
+  const parent = [codexMeta(THREAD), ...uses.flatMap((use, k) => [codexContext(1 + k * 4), codexUser(`Question ${k}.`, 2 + k * 4), codexAnswer(`Answer ${k}.`, 3 + k * 4), codexTokens(use, totals[k], 4 + k * 4)])];
+  const fork = [
+    { type: "session_meta", timestamp: at(20), payload: { id: FORK, cwd: "/work/fixture", model_provider: "openai", forked_from_id: THREAD } },
+    ...parent.slice(1).map((line) => ({ ...line, timestamp: at(21) })),
+    codexContext(30), codexUser("Own question.", 31), codexAnswer("Own answer.", 32), codexTokens(openaiUsage(7, 0, 7), openaiUsage(607, 440, 67), 33),
+  ];
+  const home = async (compressed, day) => {
+    const dir = await tempHome(t);
+    const file = join(dir, ".codex", "sessions", ...day.split("/"), name(THREAD));
+    await writeJsonl(file, parent);
+    if (compressed) {
+      await writeFile(`${file}.zst`, zstdCompressSync(await readFile(file)));
+      await rm(file);
+    }
+    await writeJsonl(codexFile(dir, name(FORK, "00-00-20")), fork);
+    return dir;
+  };
+  for (const day of ["2026/01/01", "2026/02/01"]) {
+    const byId = (sessions) => sessions.map(plainOf).sort((a, b) => a.id.localeCompare(b.id));
+    const want = byId(await parseHome(await home(false, day), { sources: ["codex"], catalog: false }));
+    assert.deepEqual(want.map((s) => [s.id, s.calls]).sort(), [[THREAD, 3], [FORK, 1]].sort(), "the fork's own request alone, plain");
+    const got = byId(await parseHome(await home(true, day), { sources: ["codex"], catalog: false }));
+    assert.deepEqual(got, want, `parent compressed in ${day}: the same`);
+  }
+});
+
+test("a rollout whose session_meta names no thread takes its id from its name, the same compressed", async (t) => {
   const home = await tempHome(t);
-  await rollout(home, THREAD, { n: 1, compressed: true });
-  await rollout(home, CHILD, { n: 2, parent: THREAD, t: "00-00-05" });
-  const sessions = await parseHome(home, { sources: ["codex"], catalog: false });
-  assert.equal(sessions.length, 1, "the child is the parent's");
-  assert.deepEqual([sessions[0].calls, sessions[0].subagents], [3, 1]);
+  const file = await rollout(home, THREAD, { n: 1 });
+  const [meta, ...rest] = lines(THREAD, 1);
+  const { id: _id, ...payload } = meta.payload;
+  await writeJsonl(file, [{ ...meta, payload }, ...rest]);
+  await writeFile(`${file}.zst`, zstdCompressSync(await readFile(file)));
+  const plain = await readSession(file, "codex");
+  assert.equal(plain.id, name(THREAD).slice(0, -".jsonl".length));
+  assert.equal((await readSession(`${file}.zst`, "codex")).id, plain.id);
+  assert.equal(codex.idOf({ file: `${file}.zst` }), codex.idOf({ file }));
 });
 
 test("a compressed rollout that does not decompress (cut short, junk after its frame, not zstd) is unread, never an empty session; the rest is read", async (t) => {
