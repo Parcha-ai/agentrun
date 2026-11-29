@@ -7,7 +7,8 @@ import { test } from "node:test";
 import { createModels } from "@earendil-works/pi-ai/models";
 import { routeOf } from "../dist/runner/model-route.js";
 import { openTierProxies } from "../dist/runner/adapters/pi.js";
-import { sessionProvider } from "../dist/port-models.js";
+import { sessionModel, sessionProvider } from "../dist/port-models.js";
+import { fakeOllama } from "./fixtures/fake-ollama.mjs";
 
 const KEY = `not-a-secret-${"openrouter"}`;
 const REASONING = "I should read record-1 before I answer.";
@@ -83,4 +84,23 @@ test("a translated route's unsigned thinking goes back to it as thinking, never 
   assert.deepEqual(assistantTexts(replayed).filter((text) => text.includes(REASONING)), [], "the earlier reasoning is not sent as words the assistant said");
   assert.equal(JSON.stringify(replayed).includes("not-a-secret-signature"), false, "no signature is invented or carried");
   assert.equal(replayed.messages.filter((message) => message.role === "assistant").flatMap((message) => message.content).some((block) => block.type === "tool_use" && block.id === "toolu_1"), true, "the tool call itself is replayed");
+});
+
+test("every translated route whose model reasons takes its thinking back unsigned; a native Anthropic route, whose signatures are real, keeps pi-ai's own replay", async (t) => {
+  delete process.env.AGENTRUN_SERVE_FAUX_NO_OLLAMA;
+  const ollama = await fakeOllama(t);
+  const compat = (route) => sessionModel(route.provider.api, "http://127.0.0.1:1", route.model, { provider: "test-session", ...(route.like ? { like: route.like } : {}), reasoning: false }).compat ?? {};
+  const translated = {
+    openrouter: await routeOf("openrouter/anthropic/claude-sonnet-5.5", { OPENROUTER_API_KEY: KEY }),
+    ollama: await routeOf("ollama/synth-tools:2b", { OLLAMA_HOST: ollama.host }),
+    particle: await routeOf("particle/particle-1", { PARTICLE_API_KEY: `not-a-secret-${"particle"}` }),
+  };
+  for (const [name, route] of Object.entries(translated)) {
+    assert.equal(route.provider.api, "anthropic-messages", name);
+    assert.equal(route.like?.reasoning, true, `${name} reasons`);
+    assert.equal(compat(route).allowEmptySignature, true, `${name}'s session sends unsigned thinking back as thinking`);
+  }
+  const native = await routeOf("anthropic/claude-sonnet-5-5", { ANTHROPIC_API_KEY: `not-a-secret-${"anthropic"}` });
+  assert.equal(native.fetch, undefined, "Anthropic's own Messages, no translation");
+  assert.equal(compat(native).allowEmptySignature, undefined, "its thinking is signed: an unsigned block there is a cut stream's, which pi-ai handles itself");
 });
