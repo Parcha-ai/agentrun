@@ -628,31 +628,48 @@ async function reviseAskedOf(store: Pick<Store, "learning">, agentId: string, re
   return kept.some((one) => !(one.createdAt < since) && compiledOf(one)?.workflow === held.workflow && compiledOf(one)?.held === held.digest && draftFailedDigest(one.runId) !== failed?.digest);
 }
 
+/** The revision of main a revise is asked of for a run of this job (compileAskOf): of `active` (main's active workflows
+ *  a revise may be asked of, name and text as read), the one that takes the run's input (workflow-first.ts fits; a
+ *  connected agent's run, its task: sdkTakes, as its start reserves a check), with its digest. Undefined when none or
+ *  more than one does. A correction's words read the same one (correctionAppliesOf). */
+function revisedFor(active: readonly { readonly name: string; readonly workflow: string }[], job: { readonly input?: unknown; readonly sdkTask?: string }, resolve: Parameters<typeof fits>[2]): { name: string; workflow: string; digest: string } | undefined {
+  const fitting = active.filter((one) => (job.sdkTask !== undefined ? sdkTakes(one as never, job.sdkTask, resolve) : fits(one as never, job.input, resolve)));
+  const [one] = fitting;
+  return fitting.length === 1 && one ? { name: one.name, workflow: one.workflow, digest: workflowDigest(one) } : undefined;
+}
+
 /** When a correction merged now reaches the answers of a run of this job (`launch`'s input), as the person who made it
- *  is told (learning-words.ts said.correctionApplies). The revision it reaches is the one a claim of such a run would
- *  serve first, read alone (runner/promotion.ts servingChoiceOf: the claim's own selection, a champion held since
- *  standing as the champion), over the workflows at main as a claim lays them (`refuse` the secrets a lay cuts). `now`
- *  when none serves the job (none fits, or the agent takes it: more than one fits, the champion does not take the input),
- *  so the agent reads it under # Learned from the next run on; or when this round kept a draft (`compiled: "kept"`, a
- *  new workflow or a revision, its compile told the correction), and the agent answers until that draft's check passes.
- *  `after_revise` when the one that serves is promoted (runner/promotion.ts holdCorrected holds it at the next claim of a
- *  run it fits) or held with its one revise still to ask (compileAskOf). `waits` when it will not be revised for it on
- *  its own: its hold's one revise was asked since (reviseAskedOf), or this round asked it and kept none (`compiled:
- *  "revise_unkept"`), or the one that fits is not checked yet (`not_promoted`), so its promotion comes after the
- *  correction and holds nothing. Undefined when main or the records can't be read. */
+ *  is told (learning-words.ts said.correctionApplies). It reads what a claim of such a run would serve first, read alone
+ *  (runner/promotion.ts servingChoiceOf: the claim's own selection, a champion held since standing as the champion,
+ *  over the workflows at main as a claim lays them, `refuse` the secrets a lay cuts), and main's revision that takes
+ *  the input (revisedFor, the one compileAskOf revises). `now` when this round kept a draft (`compiled: "kept"`, a new
+ *  workflow or a revision, its compile told the correction), and the agent answers until that draft's check passes; or
+ *  when the agent answers the job from the next run on and no revise comes: none serves it (none fits, more than one
+ *  fits, the champion does not take the input), or only a champion serves it in place of main's revision that does not
+ *  take the input (the next claim holds it, runner/promotion.ts holdCorrected, but a revise rewrites main's revision
+ *  alone). `after_revise` when main's revision is the promoted one that serves (holdCorrected holds it at the next claim
+ *  of a run it fits, and that run's end asks its revise), or is held with its one revise still to ask, promoted before
+ *  or never (held at its first check). `waits` when it will not be revised for it on its own: this round asked its
+ *  revise and kept none (`compiled: "revise_unkept"`), its hold's one revise was asked since (reviseAskedOf), or it is
+ *  not checked yet or still in its check, so its promotion comes after the correction and holds nothing. Undefined when
+ *  main or the records can't be read. */
 export async function correctionAppliesOf(deps: Pick<LearningEndDeps, "store">, input: { agentId: string; launch: RunLaunch; refuse: readonly string[]; compiled?: "kept" | "revise_unkept" }): Promise<CorrectionApplies | undefined> {
   if (input.compiled === "kept") return "now";
   if (input.compiled === "revise_unkept") return "waits";
   try {
     const records = await promotionsOf(deps.store.learning, input.agentId);
     const shown = secretsShown(input.refuse);
-    const choice = await servingChoiceOf({ store: deps.store, agentId: input.agentId, shown: async () => shown }, records, input.launch);
-    if (!choice.serve) return choice.reason === "not_promoted" ? "waits" : "now";
-    const { name, digest } = choice.serve;
-    const record = promotionOf(records, name, digest);
-    if (record?.decided === "promote") return "after_revise";
+    const { choice, laid } = await servingChoiceOf({ store: deps.store, agentId: input.agentId, shown: async () => shown }, records, input.launch);
+    if (!choice.serve && choice.reason !== "not_promoted") return "now";
+    const { resolveSchemaForWorkflow } = await import("@parcha/agentrun-dsl");
+    const revised = revisedFor(laid, { input: input.launch.input }, resolveSchemaForWorkflow as never);
+    if (!revised) return "now";
+    const served = choice.serve ? promotionOf(records, choice.serve.name, choice.serve.digest) : undefined;
+    if (served?.decided === "promote" && served.workflow === revised.name && served.digest === revised.digest) return "after_revise";
+    const record = promotionOf(records, revised.name, revised.digest);
     if (record?.decided !== "hold") return "waits";
-    const asked = await reviseAskedOf(deps.store, input.agentId, records, record, stopsOf(records).get(name)?.at ?? record.at);
+    // A stop restarts on a correction merged after it (compileAskOf restartsAfter), this one: its revise counts from it.
+    const asked = await reviseAskedOf(deps.store, input.agentId, records, record, stopsOf(records).get(revised.name)?.at ?? record.at);
     return asked === undefined ? undefined : asked ? "waits" : "after_revise";
   } catch {
     return undefined;
@@ -749,14 +766,13 @@ export async function compileAskOf(deps: LearningEndDeps, input: { runId: string
       let current: string | undefined;
       let held: PromotionRecord | undefined;
       if (heldNames.size) {
-        // The one active workflow that fits the run's input (the one workflow-first would serve; an SDK run's, the one its
-        // task fits as its start reserves a check), held at main's digest.
+        // The one held active workflow that fits the run's input (revisedFor: the one workflow-first would serve; an SDK
+        // run's, the one its task fits as its start reserves a check), held at main's digest.
         const active: { name: string; workflow: string }[] = [];
         for (const one of workflows) if (one.status === "active" && heldNames.has(one.name)) { const text = await textOf(one.name); if (text !== undefined) active.push({ name: one.name, workflow: text }); }
-        const resolve = dsl.resolveSchemaForWorkflow as never;
-        const fitting = active.filter((one) => input.sdkTask !== undefined ? sdkTakes(one as never, input.sdkTask, resolve) : fits(one as never, input.input, resolve));
-        const record = fitting.length === 1 ? promotionOf(records, fitting[0]!.name, workflowDigest(fitting[0]!)) : undefined;
-        if (record?.decided === "hold" && (!stoppedRecord(record) || restarting(fitting[0]!.name, record))) [held, current] = [record, fitting[0]!.workflow];
+        const fitting = revisedFor(active, input, dsl.resolveSchemaForWorkflow as never);
+        const record = fitting ? promotionOf(records, fitting.name, fitting.digest) : undefined;
+        if (fitting && record?.decided === "hold" && (!stoppedRecord(record) || restarting(fitting.name, record))) [held, current] = [record, fitting.workflow];
       }
       return { workflows: workflows.length, ...(current !== undefined ? { current } : {}), ...(held ? { held } : {}), ...(view?.main ? { main: view.main } : {}) };
     };

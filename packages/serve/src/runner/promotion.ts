@@ -293,8 +293,9 @@ async function servingOf(records: readonly PromotionRecord[], workflow: LearnedW
  *  active workflows at main as a claim lays them (learning-seed.ts workflowsAt, over `read.shown`), each verdict and
  *  champion as servingOf answers it over `records`, and nothing settled, started or held, no money rule asked. A champion
  *  its own newest record held since stands as the champion (learn/promote.ts servedLastOf): it served until that hold,
- *  and the hold's revise is what serves next. What a correction's words read (learning-end.ts correctionAppliesOf). */
-export async function servingChoiceOf(read: { readonly store: Store; readonly agentId: string; readonly shown: () => Promise<Shown> }, records: readonly PromotionRecord[], launch: RunLaunch): Promise<FirstChoice> {
+ *  and the hold's revise is what serves next. What a correction's words read (learning-end.ts correctionAppliesOf), with
+ *  the workflows it laid (`laid`: main's, which a revise rewrites). */
+export async function servingChoiceOf(read: { readonly store: Store; readonly agentId: string; readonly shown: () => Promise<Shown> }, records: readonly PromotionRecord[], launch: RunLaunch): Promise<{ choice: FirstChoice; laid: readonly LearnedWorkflow[] }> {
   const main = (await readView(learningOf(read.store, read.agentId)))?.main;
   const laid = main ? await workflowsAt(read, main) : [];
   const deps = { champion: async (name: string, commit: string) => (await workflowsAt(read, commit)).find((one) => one.name === name), log: () => undefined };
@@ -302,7 +303,8 @@ export async function servingChoiceOf(read: { readonly store: Store; readonly ag
     champion: async (workflow: LearnedWorkflow, digest: string) => (await servingOf(records, workflow, digest, false, deps, servedLastOf)).serving,
   });
   const { replay: _replay, audit: _audit, workflowFirst: _off, ...asked } = launch;
-  return workflowFirstOf("agentic", laid, { ...asked, learning: { seed: main ?? null, section: "" } }, undefined, undefined, promoted);
+  const choice = await workflowFirstOf("agentic", laid, { ...asked, learning: { seed: main ?? null, section: "" } }, undefined, undefined, promoted);
+  return { choice, laid };
 }
 
 /** The words a hold of a serving revision this release's workflow DSL refuses starts with (holdRefused). */
