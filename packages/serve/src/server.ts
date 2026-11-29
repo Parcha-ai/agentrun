@@ -101,7 +101,7 @@ import { readKept } from "./workspace/computer-kept.js";
 import { dialHost, liveReachOf, reachForRun } from "./live-reach.js";
 import { screenWaitEnded } from "./browser-wait-ended.js";
 import { durationMs, logLine } from "./print.js";
-import { type RunMoment, type State, type Status } from "./run-view.js";
+import { type RunMoment, type State, type Status, WITHHELD_TITLE } from "./run-view.js";
 import { keepPresence, type Presence, refusedEnd, runnersRefused } from "./runner/presence.js";
 import { openRoundsOf } from "./learning-rounds.js";
 import { approve, archiveRun, cancel, message, pause as pauseRunOverStore, prepareLaunch, raiseCap, resume as resumeRunOverStore, type StartDeps, startInline, type StartOptions, startRun, stop as stopRunOverStore } from "./runs-over-store.js";
@@ -117,7 +117,7 @@ import { type ServedTimelineDeps, servedTimelineRows } from "./run-timeline-serv
 import { servedRunTrace } from "./run-trace.js";
 import { servedRunUsage } from "./run-usage.js";
 import { servedRunDiff, servedRunLearning } from "./run-learning-served.js";
-import { agentPointers, cutHanded, handedSecretValues, launchValuesOf, RETIRED_MAX, retiredValues, WITHHELD_LEARNING, WITHHELD_MESSAGE } from "./handed-values.js";
+import { agentPointers, cutHanded, handedSecretValues, launchOf, launchValuesOf, RETIRED_MAX, retiredValues, WITHHELD_LEARNING, WITHHELD_MESSAGE } from "./handed-values.js";
 import { runCutValues } from "./run-cut.js";
 import { type HeldRefusal, readLaunchBody } from "./run-launch.js";
 import { modelKeyMisfit, modelKeyOf, modelKeyRequired, noServerKeyFor, runModelOrigin, serverKeyMissing } from "./run-model-key.js";
@@ -4746,7 +4746,7 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
       if (first) {
         if (first.existing?.fingerprint !== origin.fingerprint) throw mismatch();
         const headers: Record<string, string> = { location: `/v2/runs/${first.runId}`, "idempotent-replayed": "true" };
-        return { status: 202, body: await withFileWarning(await viewOverStore(store, first.runId, viewDepsFor(linkOrigin(req))), first.runId, body.file_ids), headers };
+        return { status: 202, body: await inputAsSent(await withFileWarning(await viewOverStore(store, first.runId, viewDepsFor(linkOrigin(req))), first.runId, body.file_ids), first.runId, body.input), headers };
       }
       const secrets = await handed(runIn);
       const seal = startSeal(secrets);
@@ -4754,7 +4754,7 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
       // idempotency fingerprint stays the body's as sent.
       const run = await startRunOf(entry, cutHanded(body, handedSecretValues(secrets)), { ...(origin ? { origin } : {}), ...(seal ? { sealed: seal } : {}), ...carriedOf(secrets) });
       // Its view from the store: the run and its launch were inserted in one transaction, so the view reads it whole.
-      return { status: 202, body: await withFileWarning(await viewOverStore(store, run.id, viewDepsFor(linkOrigin(req))), run.id, body.file_ids), headers: { location: `/v2/runs/${run.id}` } };
+      return { status: 202, body: await inputAsSent(await withFileWarning(await viewOverStore(store, run.id, viewDepsFor(linkOrigin(req))), run.id, body.file_ids), run.id, body.input), headers: { location: `/v2/runs/${run.id}` } };
     });
   }
 
@@ -4803,15 +4803,27 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
       if (first) {
         if (first.existing?.fingerprint !== origin.fingerprint) throw mismatch();
         const headers: Record<string, string> = { location: `/v2/runs/${first.runId}`, "idempotent-replayed": "true" };
-        return { status: 202, body: await withFileWarning(await viewOverStore(store, first.runId, viewDepsFor(linkOrigin(req))), first.runId, run.file_ids), headers };
+        return { status: 202, body: await inputAsSent(await withFileWarning(await viewOverStore(store, first.runId, viewDepsFor(linkOrigin(req))), first.runId, run.file_ids), first.runId, run.input), headers };
       }
       // An inline agent already stored is in its own workspace: its runs call that workspace's servers.
       const secrets = await handed(mapped ? ((await store.agents.workspace(mapped.id)) ?? null) : undefined);
       const seal = startSeal(secrets);
       // What the server writes of the start (its input, which the run's title is read from) is cut of what it hands.
       const started = await startInline(store, startDeps, inline, cutHanded(run, handedSecretValues(secrets)), { ...(origin ? { origin } : {}), ...(seal ? { sealed: seal } : {}), ...carriedOf(secrets) });
-      return { status: 202, body: await withFileWarning(await viewOverStore(store, started.id, viewDepsFor(linkOrigin(req))), started.id, run.file_ids), headers: { location: `/v2/runs/${started.id}` } };
+      return { status: 202, body: await inputAsSent(await withFileWarning(await viewOverStore(store, started.id, viewDepsFor(linkOrigin(req))), started.id, run.file_ids), started.id, run.input), headers: { location: `/v2/runs/${started.id}` } };
     });
+  }
+
+  /** A run create's answer goes back to the caller who sent its body, and an Idempotency-Key replay of it only to a caller
+   *  holding that same body: its input is the one sent (`sent`), whole, when what the server wrote of it (the run's launch,
+   *  cut of the values the server hands) is that input unchanged, and null otherwise, so no value the server hands goes
+   *  back. A withheld run's (its title WITHHELD_TITLE) stays null, as its view's. The run's reads, which other readers and
+   *  later sessions see (its view, Run again), serve its input whole or not at all by their own rule (store-view.ts
+   *  viewOfRun). */
+  async function inputAsSent(view: Record<string, unknown> | undefined, runId: string, sent: unknown): Promise<Record<string, unknown> | undefined> {
+    if (!view || !("input" in view) || view.title === WITHHELD_TITLE) return view;
+    const launch = await launchOf(store, runId);
+    return { ...view, input: isObject(sent) && isDeepStrictEqual(launch?.input, sent) ? sent : null };
   }
 
   /** A run create's answer (`view`, the run as read): with what its start lacks in `warnings`, where `fileIds` (the body's
