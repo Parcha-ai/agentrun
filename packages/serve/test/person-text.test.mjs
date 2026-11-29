@@ -8,7 +8,7 @@ import assert from "node:assert/strict";
 import { createHash, randomBytes } from "node:crypto";
 import { test } from "node:test";
 import { clip } from "@parcha/agentrun-web";
-import { forgetPersonText, importedTexts, PERSON_CUT, personClean, personSaid, personScrubs, personTexts, saidOf, titleHeadHeld } from "../dist/person-text.js";
+import { forgetPersonText, importedTexts, PERSON_CUT, personClean, personHeldBudget, personKept, personSaid, personScrubs, personTexts, saidOf, titleHeadHeld } from "../dist/person-text.js";
 import { forgetServedAnswers, servedSince } from "../dist/store-reads/journal.js";
 import { runCutValues } from "../dist/run-cut.js";
 import { builtOfNow, listingOverStore } from "../dist/store-view.js";
@@ -103,6 +103,37 @@ test("a run's messages are scrubbed once each: n messages, read after each, are 
     await personSaid(store, "run-1", [...texts], servedSince(store));
   }
   assert.equal(personScrubs.count, at + 6);
+});
+
+test("a run with a large input keeps no copy of its text: each text is kept by its SHA-256, and what is kept costs the held values, not the text", async () => {
+  const store = storeLike();
+  const key = stripe();
+  const large = `${"plain words about the task, nothing secret in them. ".repeat(4096)}STRIPE_KEY=${key} and done.`;
+  const small = "a short follow-up with nothing secret";
+  const held = await personSaid(store, "run-1", [large, small], servedSince(store));
+  assert.ok(held.includes(key), JSON.stringify(held));
+  const kept = personKept(store, "run-1");
+  const digests = [...kept.byText.keys()];
+  assert.deepEqual(digests.sort(), [large, small].map((text) => createHash("sha256").update(text).digest("hex")).sort(), "keyed by each text's SHA-256");
+  assert.ok(!digests.includes(large) && !digests.includes(small), "no text is a key");
+  assert.ok(kept.bytes < large.length / 100, `kept ${kept.bytes} bytes of a ${large.length}-character text`);
+});
+
+test("past the byte budget a store keeps the newest runs: the oldest is dropped first, and its next read scrubs again", async (t) => {
+  t.after(() => personHeldBudget());
+  const store = storeLike();
+  const textOf = () => `STRIPE_KEY=${stripe()} and STRIPE_KEY=${stripe()} today`;
+  const first = [textOf()];
+  await personSaid(store, "run-1", first, servedSince(store));
+  const one = personKept(store, "run-1").bytes;
+  personHeldBudget(one + one / 2);
+  await personSaid(store, "run-2", [textOf()], servedSince(store));
+  assert.equal(personKept(store, "run-1"), undefined, "the oldest run is dropped past the budget");
+  assert.ok(personKept(store, "run-2"), "the newest is kept");
+  const at = personScrubs.count;
+  await personSaid(store, "run-1", first, servedSince(store));
+  assert.equal(personScrubs.count, at + 1, "the dropped run's text is scrubbed again");
+  assert.equal(personKept(store, "run-2"), undefined, "and keeping it again drops the next oldest");
 });
 
 test("a read a purge overlapped keeps nothing of what it held", async () => {
