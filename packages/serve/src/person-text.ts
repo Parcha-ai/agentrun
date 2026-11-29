@@ -77,7 +77,7 @@ export function importedTexts(entries: readonly { readonly kind: string; readonl
 }
 
 /** A cut value as typed and as the scrubber's views read it, JSON's escapes decoded once, twice, up to VIEW_DEPTH times
- *  (secret-rules.ts viewsOf): a value typed with an escape (`"Copper9\\"Lumen"`) is said back decoded. */
+ *  (secret-rules.ts viewsOf): a value typed with an escape (`"Copper9\"Lumen"`) is said back decoded. */
 function spellingsOf(value: string): string[] {
   const spellings = new Set([value]);
   for (let times = 1; times <= VIEW_DEPTH; times++) spellings.add(decodedTimes(value, times).trim());
@@ -103,9 +103,11 @@ export async function saidOf(text: string, count: Count = counted): Promise<stri
 // ---------- once per run and message set: a console polls a run's view and its Timeline, and each reads the run's cut.
 
 /** What this process last held of each run's person words, by store and run: the digest of the texts it read (and
- *  PERSON_CUT) and what it held of them. RUNS_KEPT runs a store, the newest. A run's are dropped when it is purged or
+ *  PERSON_CUT), what it held of them, and what it held of each text (`byText`: a new message is the one text scrubbed,
+ *  never the run's every word again). RUNS_KEPT runs a store, the newest. A run's are dropped when it is purged or
  *  deleted (forgetPersonText), and a read a purge overtook keeps nothing (servedSince). */
-const heldByStore = new WeakMap<object, Map<string, { readonly key: string; readonly values: readonly string[] }>>();
+type Held = { readonly key: string; readonly values: readonly string[]; readonly byText: ReadonlyMap<string, readonly string[]> };
+const heldByStore = new WeakMap<object, Map<string, Held>>();
 /** The same of each run's input: whether it is clean (personClean). */
 const cleanByStore = new WeakMap<object, Map<string, { readonly key: string; readonly clean: boolean }>>();
 const RUNS_KEPT = 1024;
@@ -130,18 +132,18 @@ type Keyed = Pick<Store, "runs"> & { readonly origin?: object };
 const keyOf = (store: Keyed): object => store.origin ?? store.runs;
 
 /** Run `runId`'s person-said values (saidOf over each of `texts`, personTexts, and of what `imported` reads: an imported
- *  run's journal, importedTexts), made once per run and text set; kept only while no run's text was forgotten since
- *  `since` (servedSince, taken before the texts were read). An import's journal is written once, whole, and never again,
- *  so a kept set read with it is read again only when `texts` move. */
+ *  run's journal, importedTexts), made once per run and text set, each text scrubbed once (byText); kept only while no
+ *  run's text was forgotten since `since` (servedSince, taken before the texts were read). An import's journal is
+ *  written once, whole, and never again, so a kept set read with it is read again only when `texts` move. */
 export async function personSaid(store: Keyed, runId: string, texts: readonly string[], since: number, imported?: () => Promise<readonly string[]>): Promise<readonly string[]> {
   const key = createHash("sha256").update(PERSON_CUT).update(imported ? "imported\n" : "\n").update(JSON.stringify(texts)).digest("hex");
   const at = keyOf(store);
   const kept = heldByStore.get(at)?.get(runId);
   if (kept?.key === key) return kept.values;
-  const values: string[] = [];
-  for (const text of [...texts, ...((await imported?.()) ?? [])]) values.push(...(await saidOf(text)));
-  const held = [...new Set(values)];
-  if (servedSince(store as Store) === since) keep(heldByStore, at, runId, { key, values: held });
+  const byText = new Map<string, readonly string[]>();
+  for (const text of [...texts, ...((await imported?.()) ?? [])]) if (!byText.has(text)) byText.set(text, kept?.byText.get(text) ?? (await saidOf(text)));
+  const held = [...new Set([...byText.values()].flat())];
+  if (servedSince(store as Store) === since) keep(heldByStore, at, runId, { key, values: held, byText });
   return held;
 }
 

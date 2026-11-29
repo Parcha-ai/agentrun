@@ -47,11 +47,11 @@ test("what is held of a person's texts: each value the scrubber cuts, never a pe
   assert.deepEqual(await personSaid(store, "run-1", texts, servedSince(store)), held);
   assert.equal(personScrubs.count, at + 4, "read again: kept");
   await personSaid(store, "run-1", [...texts, `and the next: ${stripe()}`], servedSince(store));
-  assert.equal(personScrubs.count, at + 9, "another message: read again");
+  assert.equal(personScrubs.count, at + 5, "another message: that one read");
   assert.equal(forgetPersonText(store, "run-1"), true);
   assert.equal(forgetPersonText(store, "run-1"), false, "nothing kept once forgotten");
   await personSaid(store, "run-1", texts, servedSince(store));
-  assert.equal(personScrubs.count, at + 13, "forgotten: read again");
+  assert.equal(personScrubs.count, at + 9, "forgotten: read again");
 });
 
 test("an imported session's later messages are a person's words: each user entry's text, none of the model's, none too short", async () => {
