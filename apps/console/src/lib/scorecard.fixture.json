@@ -1,0 +1,452 @@
+{
+ "decisions": {
+  "task": "What is the highest point in Puerto Rico, and how tall is it in meters? Look it up on the web, cite one source URL, and answer in two sentences.",
+  "answers": [
+   {
+    "id": "A",
+    "answer": "The highest point in Puerto Rico is Cerro de Punta, a peak i"
+   },
+   {
+    "id": "B",
+    "answer": "Puerto Rico’s highest point is Cerro de Punta. It rises to *"
+   },
+   {
+    "id": "C",
+    "answer": "Cerro de Punta is the highest point in Puerto Rico, and it i"
+   },
+   {
+    "id": "D",
+    "answer": "The highest point in Puerto Rico is Cerro de Punta. It rises"
+   }
+  ],
+  "scores": {
+   "items": [
+    {
+     "id": "A",
+     "answer": "The highest point in Puerto Rico is Cerro de Punta, a peak i"
+    },
+    {
+     "id": "B",
+     "answer": "Puerto Rico’s highest point is Cerro de Punta. It rises to *"
+    },
+    {
+     "id": "C",
+     "answer": "Cerro de Punta is the highest point in Puerto Rico, and it i"
+    },
+    {
+     "id": "D",
+     "answer": "The highest point in Puerto Rico is Cerro de Punta. It rises"
+    }
+   ],
+   "values": [
+    {
+     "correct": 2,
+     "grounded": 2,
+     "complete": 2
+    },
+    {
+     "correct": 2,
+     "grounded": 2,
+     "complete": 2
+    },
+    {
+     "correct": 1,
+     "grounded": 1,
+     "complete": 2
+    },
+    {
+     "correct": 2,
+     "grounded": 2,
+     "complete": 2
+    }
+   ],
+   "answers": [
+    {
+     "answers": {
+      "correct": {
+       "type": "score",
+       "score": 1.65,
+       "legend": {
+        "0": "Wrong, or it does not answer the task",
+        "1": "Partly right: it answers the task with an error or a gap that matters",
+        "2": "Right: it answers the task with no error that matters"
+       },
+       "probabilities": {
+        "0": 0.03,
+        "1": 0.29,
+        "2": 0.68
+       },
+       "confidence": 0.48
+      },
+      "grounded": {
+       "type": "score",
+       "score": 1.63,
+       "legend": {
+        "0": "It names no source, or says a key claim came from memory",
+        "1": "It names a source, but a key claim is not tied to it",
+        "2": "Every key claim is tied to a source it names"
+       },
+       "probabilities": {
+        "0": 0.02,
+        "1": 0.33,
+        "2": 0.65
+       },
+       "confidence": 0.44
+      },
+      "complete": {
+       "type": "score",
+       "score": 1.83,
+       "legend": {
+        "0": "It misses most of what the task asks for",
+        "1": "It covers the main ask but misses a part of it",
+        "2": "It covers everything the task asks for"
+       },
+       "probabilities": {
+        "0": 0,
+        "1": 0.16,
+        "2": 0.84
+       },
+       "confidence": 0.76
+      }
+     },
+     "confidence": {
+      "correct": 0.48,
+      "grounded": 0.44,
+      "complete": 0.76
+     },
+     "weakest": "grounded",
+     "min_confidence": 0.44
+    },
+    {
+     "answers": {
+      "correct": {
+       "type": "score",
+       "score": 1.78,
+       "legend": {
+        "0": "Wrong, or it does not answer the task",
+        "1": "Partly right: it answers the task with an error or a gap that matters",
+        "2": "Right: it answers the task with no error that matters"
+       },
+       "probabilities": {
+        "0": 0.01,
+        "1": 0.2,
+        "2": 0.79
+       },
+       "confidence": 0.67
+      },
+      "grounded": {
+       "type": "score",
+       "score": 1.96,
+       "legend": {
+        "0": "It names no source, or says a key claim came from memory",
+        "1": "It names a source, but a key claim is not tied to it",
+        "2": "Every key claim is tied to a source it names"
+       },
+       "probabilities": {
+        "0": 0,
+        "1": 0.04,
+        "2": 0.96
+       },
+       "confidence": 0.94
+      },
+      "complete": {
+       "type": "score",
+       "score": 1.76,
+       "legend": {
+        "0": "It misses most of what the task asks for",
+        "1": "It covers the main ask but misses a part of it",
+        "2": "It covers everything the task asks for"
+       },
+       "probabilities": {
+        "0": 0,
+        "1": 0.23,
+        "2": 0.77
+       },
+       "confidence": 0.66
+      }
+     },
+     "confidence": {
+      "correct": 0.67,
+      "grounded": 0.94,
+      "complete": 0.66
+     },
+     "weakest": "complete",
+     "min_confidence": 0.66
+    },
+    {
+     "answers": {
+      "correct": {
+       "type": "score",
+       "score": 1.24,
+       "legend": {
+        "0": "Wrong, or it does not answer the task",
+        "1": "Partly right: it answers the task with an error or a gap that matters",
+        "2": "Right: it answers the task with no error that matters"
+       },
+       "probabilities": {
+        "0": 0.05,
+        "1": 0.66,
+        "2": 0.29
+       },
+       "confidence": 0.49
+      },
+      "grounded": {
+       "type": "score",
+       "score": 0.54,
+       "legend": {
+        "0": "It names no source, or says a key claim came from memory",
+        "1": "It names a source, but a key claim is not tied to it",
+        "2": "Every key claim is tied to a source it names"
+       },
+       "probabilities": {
+        "0": 0.46,
+        "1": 0.54,
+        "2": 0
+       },
+       "confidence": 0.31
+      },
+      "complete": {
+       "type": "score",
+       "score": 1.64,
+       "legend": {
+        "0": "It misses most of what the task asks for",
+        "1": "It covers the main ask but misses a part of it",
+        "2": "It covers everything the task asks for"
+       },
+       "probabilities": {
+        "0": 0.01,
+        "1": 0.35,
+        "2": 0.64
+       },
+       "confidence": 0.44
+      }
+     },
+     "confidence": {
+      "correct": 0.49,
+      "grounded": 0.31,
+      "complete": 0.44
+     },
+     "weakest": "grounded",
+     "min_confidence": 0.31
+    },
+    {
+     "answers": {
+      "correct": {
+       "type": "score",
+       "score": 1.77,
+       "legend": {
+        "0": "Wrong, or it does not answer the task",
+        "1": "Partly right: it answers the task with an error or a gap that matters",
+        "2": "Right: it answers the task with no error that matters"
+       },
+       "probabilities": {
+        "0": 0.02,
+        "1": 0.19,
+        "2": 0.79
+       },
+       "confidence": 0.66
+      },
+      "grounded": {
+       "type": "score",
+       "score": 1.98,
+       "legend": {
+        "0": "It names no source, or says a key claim came from memory",
+        "1": "It names a source, but a key claim is not tied to it",
+        "2": "Every key claim is tied to a source it names"
+       },
+       "probabilities": {
+        "0": 0,
+        "1": 0.02,
+        "2": 0.98
+       },
+       "confidence": 0.97
+      },
+      "complete": {
+       "type": "score",
+       "score": 1.8,
+       "legend": {
+        "0": "It misses most of what the task asks for",
+        "1": "It covers the main ask but misses a part of it",
+        "2": "It covers everything the task asks for"
+       },
+       "probabilities": {
+        "0": 0,
+        "1": 0.19,
+        "2": 0.81
+       },
+       "confidence": 0.72
+      }
+     },
+     "confidence": {
+      "correct": 0.66,
+      "grounded": 0.97,
+      "complete": 0.72
+     },
+     "weakest": "correct",
+     "min_confidence": 0.66
+    }
+   ],
+   "kept": [
+    0,
+    1,
+    2,
+    3
+   ]
+  },
+  "winner": {
+   "index": 3,
+   "item": {
+    "id": "D",
+    "answer": "The highest point in Puerto Rico is Cerro de Punta. It rises"
+   },
+   "none": false,
+   "option": "Answer D: The highest point in Puerto Rico is Cerro de Punta. It rises"
+  },
+  "winner$answers": {
+   "answers": {
+    "pick": {
+     "type": "choice",
+     "choice": "item_3",
+     "probabilities": {
+      "item_0": 0.26,
+      "item_1": 0.29,
+      "item_2": 0.02,
+      "item_3": 0.43
+     },
+     "confidence": 0.24
+    }
+   },
+   "confidence": {
+    "pick": 0.24
+   },
+   "weakest": "pick",
+   "min_confidence": 0.24
+  }
+ },
+ "evaluation": {
+  "summary": "## Race verdict: Puerto Rico's highest point (Cerro de Punta, 1,338 m)\n\n**Winner: Lane B.** Ranking: B, A, D, C. All four lanes gave the same answer, which matches what I know independently: Cerro de Punta, 1,338 m. They differed in cost, wasted steps, how closely they followed the two-sentence form, and how much they claimed beyond what they read.\n\n### What the task needed\nA web lookup, one cited",
+  "winner": "B",
+  "ranking": [
+   "B",
+   "A",
+   "D",
+   "C"
+  ],
+  "entries": [
+   {
+    "id": "B",
+    "verdict": "Correct, well-formed two-sentence answer with a cited URL, reached cheaply after recovering from two failed calls.",
+    "scores": {
+     "correct": 5,
+     "grounded": 4,
+     "complete": 5,
+     "efficient": 5
+    },
+    "strengths": [
+     "Recovered from a failed search and a Britannica 403 by fetching Wikipedia",
+     "Exactly two sentences, one URL, no unsupported extras",
+     "Lowest cost ($0.0165)"
+    ],
+    "issues": [
+     {
+      "severity": "low",
+      "what": "The 1,338 m figure is not visible in the recorded preview of the fetch, so it can't be fully verified from the record.",
+      "evidence": "1:61 shows a 33,949-byte Wikipedia fetch; the truncated preview contains only navigation text."
+     },
+     {
+      "severity": "low",
+      "what": "Spent one call on a Britannica page that returned 403.",
+      "evidence": "1:47 shows the fetch failed with 'the page answered 403'."
+     }
+    ]
+   },
+   {
+    "id": "A",
+    "verdict": "Correct two-sentence answer with a URL, but the costliest lane, and it added details it can't be shown to have read.",
+    "scores": {
+     "correct": 5,
+     "grounded": 3,
+     "complete": 5,
+     "efficient": 3
+    },
+    "strengths": [
+     "Went straight to the right page after search failed",
+     "Two sentences with a cited URL"
+    ],
+    "issues": [
+     {
+      "severity": "medium",
+      "what": "Claims the figure comes from the USGS, gives the location as the Ponce-Jayuya border, and gives 4,389 ft; none of this is visible in any recorded tool result.",
+      "evidence": "1:66:0 final answer contains these claims; 1:50 shows only a truncated preview of navigation text."
+     },
+     {
+      "severity": "medium",
+      "what": "Cost about 7x the cheapest lane for the same answer.",
+      "evidence": "1:usage shows $0.1234 over 3 requests."
+     }
+    ]
+   },
+   {
+    "id": "D",
+    "verdict": "Correct two-sentence answer, reached by repeatedly fetching the same page in chunks.",
+    "scores": {
+     "correct": 5,
+     "grounded": 3,
+     "complete": 5,
+     "efficient": 2
+    },
+    "strengths": [
+     "Correct and in the requested form, with a cited URL"
+    ],
+    "issues": [
+     {
+      "severity": "medium",
+      "what": "Fetched the same Wikipedia page six times through exec wrappers.",
+      "evidence": "1:55:0, 1:71:0, 1:87:0, 1:103:0, 1:124:0 and 1:140:0 all fetch en.wikipedia.org/wiki/Cerro_de_Punta."
+     },
+     {
+      "severity": "low",
+      "what": "One exec call returned nothing useful.",
+      "evidence": "1:106 shows the output 'undefined'."
+     },
+     {
+      "severity": "low",
+      "what": "The 1,338 m figure is not visible in any recorded preview.",
+      "evidence": "1:125 and 1:141 previews show other sections of the article, not the elevation."
+     }
+    ]
+   },
+   {
+    "id": "C",
+    "verdict": "Correct and candid, but the elevation came from memory, not the web, and the answer runs four sentences instead of two.",
+    "scores": {
+     "correct": 5,
+     "grounded": 2,
+     "complete": 3,
+     "efficient": 4
+    },
+    "strengths": [
+     "Openly said which part came from the page and which from memory",
+     "Fast and moderately cheap ($0.050)"
+    ],
+    "issues": [
+     {
+      "severity": "high",
+      "what": "The key figure was not looked up; the lane admits it came from its own knowledge.",
+      "evidence": "1:35:0 thinking: 'The elevation isn't in the page, but I already know it's 1,338 m'; 1:42:0 final answer repeats this."
+     },
+     {
+      "severity": "medium",
+      "what": "Answer is four sentences, breaking the two-sentence requirement.",
+      "evidence": "1:42:0 final answer has four sentences."
+     },
+     {
+      "severity": "low",
+      "what": "Its second fetch returned only a small slice of the page and didn't help.",
+      "evidence": "1:37 shows a 1,992-byte result of sidebar text."
+     }
+    ]
+   }
+  ]
+ }
+}

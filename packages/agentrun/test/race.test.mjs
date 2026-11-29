@@ -97,7 +97,7 @@ test("race show names a label no run carries", { timeout: 120_000 }, async (t) =
   const { agentrun } = await started(t);
   const out = await agentrun(["race", "show", "never-raced"]);
   assert.equal(out.code, 2, out.err);
-  assert.match(out.err, /No run carries the label race:never-raced/);
+  assert.match(out.err, /No lane carries the label race:never-raced/);
 });
 
 test("a lane's tools are a new agent's here: its harness's available tools, no call-only or host (meta) one, the browser only on the runner, bash on the runner only where its shell runs it", () => {
@@ -349,6 +349,19 @@ test("race show LABEL --wait reads the race's runs once, follows each to its end
   assert.match(out.out, /^1 +pi\/a +completed .* one$/m);
   assert.match(out.out, /^2 +codex\/b +completed .* two$/m);
   assert.equal(seen.filter((r) => r.path.startsWith("/runs?")).length, 1);
+});
+
+test("race show leaves out a race's judges: a run with a role is on the race, not one of its lanes", { timeout: 60_000 }, async (t) => {
+  const runs = { "run-1": runOf("run-1", 1, "pi", "a", "completed", { result: { final_answer: "one" } }), "run-2": runOf("run-2", 2, "codex", "b", "completed", { result: { final_answer: "two" } }) };
+  const judge = { run_id: "judge-1", status: "completed", labels: { race: "w", role: "quick-judge", "blind.A": "1", "blind.B": "2" }, created_at: "2026-11-28T04:01:00.000Z" };
+  const wait = waited(runs);
+  const { agentrun } = await fake(t, async (method, path) => (path.startsWith("/runs?") ? { status: 200, body: { runs: [judge, runs["run-2"], runs["run-1"]] } } : (wait(method, path) ?? { status: 404, body: {} })));
+  const out = await agentrun(["race", "show", "w"]);
+  assert.equal(out.code, 0, out.err);
+  assert.deepEqual(JSON.parse(out.out).lanes.map((l) => l.run_id), ["run-1", "run-2"]);
+  const waitedOut = await agentrun(["race", "show", "w", "--wait"]);
+  assert.equal(waitedOut.code, 0, waitedOut.err);
+  assert.doesNotMatch(waitedOut.out, /judge-1|quick-judge/);
 });
 
 test("race start --wait: a lane completed whose timeline is not final yet (end-of-run work going on) at --timeout is not done: exit 1, named on stderr", { timeout: 60_000 }, async (t) => {

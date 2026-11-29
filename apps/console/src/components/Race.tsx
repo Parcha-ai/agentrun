@@ -1,6 +1,8 @@
 import { useEffect, useRef, useState } from "react";
 import { ApprovalCard } from "@/components/ApprovalCard";
 import { ProblemCard } from "@/components/Problem";
+import { RaceJudges } from "@/components/RaceJudges";
+import type { JudgeHarness } from "@/lib/raceJudges";
 import { RunSkeleton } from "@/components/Skeleton";
 import { StatusBadge } from "@/components/StatusBadge";
 import { Timeline, Working } from "@/components/Timeline";
@@ -8,7 +10,7 @@ import { Button, buttonVariants } from "@/components/ui/button";
 import { pageBodyClass, pageClass, pageTitleClass, pageToolbarClass } from "@/components/ui/toolbar";
 import { APPROVAL_ROW, approvalOf, approvalRefusal } from "@/lib/approval";
 import { type Client, follow } from "@/lib/client";
-import { costOfCap, runEnded, runTitle } from "@/lib/format";
+import { costOfCap, markdown, runEnded, runTitle } from "@/lib/format";
 import { problem } from "@/lib/problem";
 import { LANE_KEY, LANE_WAIT_MS, laneStats, raceFilter, readRace } from "@/lib/race";
 import { compareHref, MIN_COMPARED } from "@/lib/traceCompare";
@@ -32,7 +34,7 @@ export const RACE_REREAD_MS = 15_000;
  *  timeline. Read-only: a lane links to its run's own page for anything more. The lanes are read again every
  *  `rereadMs` (RACE_REREAD_MS; a test's shorter), also after a first read that failed; a lane already shown keeps its
  *  place and its timeline. */
-export function Race({ v2, label, rereadMs = RACE_REREAD_MS }: { v2: Client; label: string; rereadMs?: number }) {
+export function Race({ v2, label, harnesses = [], rereadMs = RACE_REREAD_MS }: { v2: Client; label: string; harnesses?: JudgeHarness[]; rereadMs?: number }) {
   const [read, setRead] = useState<Awaited<ReturnType<typeof readRace>> | null>(null);
   const [error, setError] = useState<unknown>(null);
   const [reads, setReads] = useState(0);
@@ -85,6 +87,7 @@ export function Race({ v2, label, rereadMs = RACE_REREAD_MS }: { v2: Client; lab
           {read.lanes.map((run) => <RaceLane key={run.run_id} v2={v2} first={run} now={now} />)}
         </div>
       )}
+      {read.lanes.length > 0 && <RaceJudges v2={v2} label={label} lanes={read.lanes} judges={read.judges} harnesses={harnesses} now={now} onStarted={() => setReads((n) => n + 1)} />}
       {read.more > 0 && (
         <p className="px-5 pb-6 text-small text-muted-foreground md:px-8">
           {read.atLeast ? "At least " : ""}{read.more} more {read.more === 1 ? "run carries" : "runs carry"} this label; the first four by lane are shown.
@@ -99,8 +102,9 @@ export function Race({ v2, label, rereadMs = RACE_REREAD_MS }: { v2: Client; lab
  *  timeline is followed with a short wait (LANE_WAIT_MS), and the run is read again when a page says its state moved. A
  *  lane whose call waits on the owner's approval offers the run page's card, compact, answered in place, and says it
  *  waits rather than showing the agent at work. */
-function RaceLane({ v2, first, now }: { v2: Client; first: Run; now: number }) {
-  const [run, setRun] = useState(first);
+export function RaceLane({ v2, first, now, answer: pinAnswer = true, onRun }: { v2: Client; first: Run; now: number; answer?: boolean; onRun?: (run: Run) => void }) {
+  const [run, setRunState] = useState(first);
+  const setRun = (r: Run) => { setRunState(r); onRun?.(r); };
   const [rows, setRows] = useState<TimelineRow[]>([]);
   const [pageCost, setPageCost] = useState<Run["cost"] | null>(null);
   const [failed, setFailed] = useState<unknown>(null);
@@ -193,6 +197,12 @@ function RaceLane({ v2, first, now }: { v2: Client; first: Run; now: number }) {
       {pending && (
         <div className="border-b p-2">
           <ApprovalCard key={pending.id} compact pending={pending} onAnswer={(decision, note, confirmed) => answer(pending.id, decision, note, confirmed)} />
+        </div>
+      )}
+      {pinAnswer && ended && run.result?.final_answer?.trim() && (
+        <div data-lane-answer className="border-b px-4 py-3">
+          <p className="caps mb-1 text-label text-muted-foreground">Final answer</p>
+          <article className="report max-w-none text-prose" dangerouslySetInnerHTML={{ __html: markdown(run.result.final_answer) }} />
         </div>
       )}
       <div className="min-w-0 px-2 py-2">
