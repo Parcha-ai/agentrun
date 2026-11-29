@@ -196,6 +196,9 @@ test("agentrun deploy exits 3 when the target lacks a key the package needs, wit
   assert.equal(result.code, 3, result.err);
   const answer = result.json();
   assert.deepEqual([answer.status, answer.plan.missing_secrets], ["not_runnable", ["PARALLEL_API_KEY"]]);
+  // This machine's server names no workspace for its own token; the field is there, null.
+  assert.ok(Object.hasOwn(answer, "workspace"), result.out);
+  assert.equal(answer.workspace, null);
   assert.match(result.err, /! key\s+PARALLEL_API_KEY\s+missing/);
   assert.match(result.err, /Not runnable yet/);
   assert.deepEqual((await b.api("GET", "/agents")).body.agents, []);

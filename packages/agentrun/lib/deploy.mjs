@@ -421,8 +421,6 @@ const textOf = (value) => (typeof value === "string" && value.trim() ? value.tri
 /** Why the target says it did not make `trigger` (setUpBy): its message, else its reason in a sentence of the CLI's. */
 const unmadeWhy = (base, trigger, said) => textOf(said.message) ?? `${base} did not set up the trigger ${trigger.name} (${trigger.kind})${textOf(said.reason) ? `: ${textOf(said.reason)}` : ""}.`;
 
-/** The plan's lines, as the deploy prints them before it applies anything. A trigger the target says it sets up
- *  (setUpBy) is planned made where the install's plan skips it; one it says it does not is skipped in its words. */
 /** The workspace a deploy acts in, as the target names it: GET /caller's `workspace` (caller/1), where the target's
  *  capabilities say it serves the route. Null where it does not, where it names none (this machine's server, for its own
  *  token), or where the read fails in any way: the deploy goes on, naming no workspace. */
@@ -442,6 +440,8 @@ async function consoleUrlOf(to, agentId) {
   return typeof value?.console_url === "string" ? value.console_url : null;
 }
 
+/** The plan's lines, as the deploy prints them before it applies anything. A trigger the target says it sets up
+ *  (setUpBy) is planned made where the install's plan skips it; one it says it does not is skipped in its words. */
 function planLines(base, template, sha, plan, grants, setUp = new Map(), workspace = null) {
   const rows = [];
   rows.push([plan.action === "revise" ? "~" : "+", "agent", template.name, plan.action === "revise" ? `revise ${plan.agent_id}` : "new"]);
