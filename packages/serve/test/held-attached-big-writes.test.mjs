@@ -40,6 +40,7 @@ const ROOT = runKey(AGENT, RUN);
 const DISK = { diskId: "dsk-0000000000000001", region: "aws-us-east-1", s3Url: "https://s3.green.us-east-1.aws.prod.archil.com" };
 /** The run's channel's frame here: 1 MiB, the runner's pieces a quarter of it. */
 const FRAME = 1024 * 1024;
+const PIECE = FRAME / 4;
 const EPOCH = 1;
 
 /** A CSV of exactly `size` bytes. */
@@ -75,7 +76,12 @@ async function heldRun(t) {
   const control = archilControlFetch();
   const deps = { store, sealKey: SEAL, env: {}, data: "/nonexistent-data", makeArchilDisk: () => disk, mountControl: { baseUrl: control.baseUrl, fetch: control.fetch } };
   const reads = { claim: { runId: RUN, epoch: EPOCH }, run: { agentId: AGENT, revisionId: "rev-own", signInHanded: null }, launch: { input: { content: "Hello." } }, revision: { kind: "agentic", body: {} }, claimed: {} };
-  const bigs = runBigWrites({ gate: saveSlots(4), piece: FRAME / 4 });
+  // The runner's gate for pieced writes, its takes counted: a write the runner pulls in pieces takes it once, a write
+  // that crosses as one call never.
+  const slots = saveSlots(4);
+  let pieced = 0;
+  const gate = { get size() { return slots.size; }, get busy() { return slots.busy; }, get waiting() { return slots.waiting; }, take: (signal) => { pieced += 1; return slots.take(signal); } };
+  const bigs = runBigWrites({ gate, piece: PIECE });
   const side = host.heldFor(deps, reads, heldRedactor((text) => text), () => {}, bigs);
   const [runnerEnd, childEnd] = duplexPair();
   const runner = host.runChannel(runnerEnd, () => {}, saveSlots(4), { bigs, maxFrame: FRAME });
@@ -89,6 +95,8 @@ async function heldRun(t) {
   const computer = fakeComputer(scratch);
   return {
     disk, ws, computer, scratch,
+    /** How many writes the runner has pulled in pieces. */
+    pieced: () => pieced,
     async attach() {
       const attachable = { id: "c1", client: computer.client, readBack: async () => ({ ok: true, value: readBackOf(await ws.mountSpec(), EPOCH) }) };
       const attached = await ws.attach(attachable, { readBackOf: (spec, epoch) => readBackOf(spec, epoch), epoch: EPOCH });
@@ -140,6 +148,26 @@ test("in a run's own process, a write and a create past the frame through the at
   // Each file moved into place once, never in parts.
   const moves = run.computer.calls.filter(([method, params]) => method === "files.move" && /media\/[ab]\.bin$/.test(params.to)).map(([, params]) => params.to);
   assert.deepEqual(moves, ["/workspace/media/a.bin", "/workspace/media/b.bin"]);
+  assert.deepEqual(run.disk.refusedByDelegation, []);
+});
+
+test("in a run's own process, a write or a create through the attached Workspace of one piece crosses as one call, and of one byte more is pulled in pieces", { timeout: 60_000 }, async (t) => {
+  const run = await heldRun(t);
+  const attached = await run.attach();
+  const cases = [
+    ["write of one piece", () => attached.write("media/w1.bin", randomBytes(PIECE)), 0],
+    ["create of one piece", () => attached.writeNew("media/n1.bin", randomBytes(PIECE)), 0],
+    ["string write of one piece", () => attached.write("media/s1.txt", "é".repeat(PIECE / 2)), 0],
+    ["write of a piece and a byte", () => attached.write("media/w2.bin", randomBytes(PIECE + 1)), 1],
+    ["create of a piece and a byte", () => attached.writeNew("media/n2.bin", randomBytes(PIECE + 1)), 1],
+    ["string write of a piece and a byte", () => attached.write("media/s2.txt", `${"é".repeat(PIECE / 2)}a`), 1],
+  ];
+  for (const [what, call, pulled] of cases) {
+    const before = run.pieced();
+    await call();
+    assert.equal(run.pieced() - before, pulled, `${what}: ${pulled ? "pulled in pieces" : "one call"}`);
+  }
+  assert.deepEqual(readdirSync(join(run.scratch, "media")).sort(), ["n1.bin", "n2.bin", "s1.txt", "s2.txt", "w1.bin", "w2.bin"]);
   assert.deepEqual(run.disk.refusedByDelegation, []);
 });
 
