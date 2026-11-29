@@ -98,12 +98,11 @@ const secretWriteForbidden = () => " A secret is saved, replaced or removed only
 /** Login's check of a token refused 403: the server knows the token but does not allow it the check. Where the refusal
  *  names the scopes the check needs (`details.required_scope`, as a hosted install names them: one, or several joined by
  *  " or " or commas), they are named, each only when it is plain (letters, digits and `_.:*-`, at most 64) and holds no
- *  6 characters of the token in any form it was sent in; else none is. */
+ *  6 characters of the token (an escaped or encoded form of it holds `%` or `\`, which no scope does); else none is. */
 function checkForbidden(error, secrets) {
   const wanted = error?.details?.required_scope;
   const scopes = typeof wanted === "string" ? wanted.trim().split(/\s+or\s+|\s*,\s*/) : [];
-  const forms = secrets.filter(Boolean).flatMap(formsOf);
-  const quotes = (scope) => [...Array(Math.max(scope.length - 5, 0)).keys()].some((i) => forms.some((form) => form.includes(scope.slice(i, i + 6))));
+  const quotes = (scope) => [...Array(Math.max(scope.length - 5, 0)).keys()].some((i) => secrets.some((secret) => secret?.includes(scope.slice(i, i + 6))));
   const plain = scopes.length > 0 && scopes.length <= 8 && scopes.every((scope) => /^[A-Za-z0-9_.:*-]{1,64}$/.test(scope) && !quotes(scope));
   if (!plain) return " The token is not allowed this check, and the server named no scope that can be shown.";
   const named = scopes.length === 1 ? `the scope ${scopes[0]}` : `one of the scopes ${scopes.join(", ")}`;
