@@ -112,8 +112,8 @@ for (const harness of ["pi", "claude-agent", "codex"]) {
   });
 }
 
-// The contract says "end with exactly one json block"; laid before it, an owner's "end your answer with X" read as
-// overruled, and a run applied it to its chat answer alone, never to the report it wrote.
+// The contract says "end with exactly one json block"; # Learned comes after it on every harness, so an owner's "end
+// your answer with X" is read as covering everything the run hands back, the report it writes included.
 for (const harness of ["pi", "claude-agent", "codex"]) {
   test(`a ${harness} run with an output schema reads # Learned after its output contract, told its corrections cover everything it hands back`, { timeout: 120_000 }, async (t) => {
     const { api, data } = await serve(t, { faux: SYSTEM, harnessTable: fauxTable(SYSTEM) });
