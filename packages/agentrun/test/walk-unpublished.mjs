@@ -1,8 +1,9 @@
 // The install walk's server between a release pull request and its npm publish (install-walk.yml's pack job). The
 // launcher pins its server at the release version, and the server pins our other packages at it too; until the publish
 // npm has none of them, and an install of this checkout's launcher fails (`No matching version found`). Then the walk
-// installs this checkout's own packed packages for exactly the ones npm lacks, and the walk's row says so: never a PASS
-// that reads as npm's packages walked.
+// installs this checkout's own packed packages for the ones npm lacks, with each @parcha package they pin at this
+// checkout's version (npm's copy of a version is the release's tree, which this checkout's may have moved past), and the
+// walk's row says so: never a PASS that reads as npm's packages walked.
 //   node walk-unpublished.mjs plan <launcher.tgz>
 //       the @parcha packages the launcher needs, at their pinned versions, that npm does not have: their names, one
 //       line, space separated (nothing when npm has them all). Each must be a workspace here at that version.
@@ -45,32 +46,48 @@ export async function onNpm(name, version, registry = "https://registry.npmjs.or
   return true;
 }
 
-/** The @parcha packages a manifest needs, through each that npm lacks, that npm lacks: [{ name, version, dir, manifest }]
- *  in the order found. `has(name, version)` says whether npm has it; a package npm has brings its own from npm. */
+/** The @parcha packages a manifest needs that npm lacks, and each @parcha package a packed one pins at this checkout's
+ *  version: [{ name, version, dir, manifest }] in the order found. `has(name, version)` says whether npm has it; a
+ *  package npm has brings its own from npm. A package packed from this checkout brings what it pins at this checkout's
+ *  version from this checkout too, even where npm has that version: npm's is the release's tree, and this checkout's
+ *  package may import what only this checkout's exports (a merge after the cut, or a publish half done). */
 export async function unpublished(manifest, local, has) {
   const need = [];
-  const seen = new Set();
-  const visit = async (deps) => {
+  const packed = new Set();
+  const fromNpm = new Set();
+  const visit = async (deps, byPacked) => {
     for (const [name, version] of Object.entries(deps ?? {})) {
-      if (!name.startsWith(SCOPE) || seen.has(`${name}@${version}`)) continue;
-      seen.add(`${name}@${version}`);
-      if (await has(name, version)) continue;
+      const key = `${name}@${version}`;
+      if (!name.startsWith(SCOPE) || packed.has(key)) continue;
       const workspace = local[name];
-      if (!workspace) throw new Error(`npm has no ${name}@${version}, and no workspace here is ${name}`);
-      if (workspace.manifest.version !== version) throw new Error(`npm has no ${name}@${version}, and the workspace here is ${name}@${workspace.manifest.version}`);
+      const here = workspace?.manifest.version === version;
+      if (!(byPacked && here)) {
+        if (fromNpm.has(key)) continue;
+        if (await has(name, version)) {
+          fromNpm.add(key);
+          continue;
+        }
+        if (!workspace) throw new Error(`npm has no ${name}@${version}, and no workspace here is ${name}`);
+        if (!here) throw new Error(`npm has no ${name}@${version}, and the workspace here is ${name}@${workspace.manifest.version}`);
+      }
+      packed.add(key);
       need.push({ name, version, ...workspace });
-      await visit({ ...workspace.manifest.dependencies, ...workspace.manifest.optionalDependencies });
+      await visit({ ...workspace.manifest.dependencies, ...workspace.manifest.optionalDependencies }, true);
     }
   };
-  await visit({ ...manifest.dependencies, ...manifest.optionalDependencies });
+  await visit({ ...manifest.dependencies, ...manifest.optionalDependencies }, false);
   return need;
 }
 
-/** A manifest with each dependency on a packed package pointed at its tarball: `packed` maps a name to its spec. */
+/** A manifest with each dependency on a packed package pointed at its tarball: `packed` maps `name@version` to its
+ *  spec. A pin at another version than the one packed keeps its version, for npm to serve. */
 export function pointAt(manifest, packed) {
   const out = structuredClone(manifest);
   for (const field of ["dependencies", "optionalDependencies"]) {
-    for (const name of Object.keys(out[field] ?? {})) if (packed[name]) out[field][name] = packed[name];
+    for (const [name, version] of Object.entries(out[field] ?? {})) {
+      const spec = packed[`${name}@${version}`];
+      if (spec) out[field][name] = spec;
+    }
   }
   return out;
 }
@@ -120,7 +137,7 @@ async function main([command, launcher, dir, walkDir]) {
   for (const p of need) {
     const file = execFileSync("npm", ["pack", p.dir, "--pack-destination", dir, "--ignore-scripts", "--silent"], { encoding: "utf8" }).trim().split("\n").pop();
     files[p.name] = join(dir, file);
-    packed[p.name] = `file:${walkDir}/${basename(file)}`;
+    packed[`${p.name}@${p.version}`] = `file:${walkDir}/${basename(file)}`;
   }
   const server = files[`${SCOPE}agentrun-serve`];
   const problem = server && consoleProblem(server);
