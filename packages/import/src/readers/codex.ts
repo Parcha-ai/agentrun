@@ -3,7 +3,7 @@ import { stat } from "node:fs/promises";
 import { basename, dirname, join } from "node:path";
 import { addRequest, setUsage } from "../counts.js";
 import { type FileCursor, type LineSource, LineTooLong, lineReader, type ReadContext, resumes } from "../lines.js";
-import { entries, type Locator, type Reader, rememberUser } from "../reader.js";
+import { entries, type Locator, type LocatorSize, type Reader, rememberUser } from "../reader.js";
 import type { Shape } from "../scan.js";
 import { COMPRESSED, isCompressed, openSession, plainName, sessionSize } from "../session-file.js";
 import { argsOf, effortOf, isObject, str, textOf, timeOf } from "../text.js";
@@ -671,6 +671,18 @@ async function parentOf({ file }: Locator): Promise<string | undefined> {
   }
 }
 
+/** A rollout's size as its readers read it, and its last write: a compressed one's decompressed length, so a caller's
+ *  size caps (the import's) go by what a read takes. One whose length cannot be had (it does not decompress) keeps its
+ *  file's size: its read fails, and it counts as unread, not gone. */
+async function sizeOf({ file }: Locator): Promise<LocatorSize | null> {
+  const stats = await stat(file).catch((error: unknown) => {
+    if ((error as NodeJS.ErrnoException).code === "ENOENT" || (error as NodeJS.ErrnoException).code === "ENOTDIR") return null;
+    throw error;
+  });
+  if (!stats) return null;
+  return { bytes: isCompressed(file) ? await sessionSize(file).catch(() => stats.size) : stats.size, mtimeMs: stats.mtimeMs };
+}
+
 /** Codex's reader over `source` (spec, or a test's variant of it): a read from a rollout's start first finds the parent's
  *  history a fork copied in (forkReplay); a read going on from a cursor has it in the cursor's state. Whether a read goes
  *  on is decided before reading, so each read reads the file once: a rollout the line reader would start over (rewritten
@@ -681,6 +693,7 @@ export function codexReader(source: LineSource<"codex", Own>): Reader<"codex", F
   return {
     ...lines,
     parentOf,
+    stat: sizeOf,
     async read(locator, cursor, options) {
       const fresh = async () => {
         const { replay, looked } = await forkReplay(locator.file, options?.lookups, options?.maxLine);

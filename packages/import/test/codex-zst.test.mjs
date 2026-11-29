@@ -4,7 +4,7 @@
 // that does not decompress (cut short, junk after its frame, not zstd at all) is a file that could not be read, never an
 // empty session. Synthetic fixtures only.
 import assert from "node:assert/strict";
-import { readFile, rm, writeFile } from "node:fs/promises";
+import { readFile, rm, stat, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import { test } from "node:test";
 import { zstdCompressSync } from "node:zlib";
@@ -151,6 +151,19 @@ test("a compressed file's read at any position gives the bytes the plain file ha
   } finally {
     await handle.close();
   }
+});
+
+test("a compressed rollout's size, as the import's size caps read it, is what it decompresses to; one that does not decompress keeps its file's", async (t) => {
+  const home = await tempHome(t);
+  const plain = await rollout(home, THREAD, { n: 3 });
+  const bytes = await readFile(plain);
+  await writeFile(`${plain}.zst`, zstdCompressSync(bytes));
+  const { mtimeMs } = await stat(`${plain}.zst`);
+  assert.deepEqual(await codex.stat({ file: `${plain}.zst` }), { bytes: bytes.length, mtimeMs });
+  assert.deepEqual(await codex.stat({ file: plain }), { bytes: bytes.length, mtimeMs: (await stat(plain)).mtimeMs });
+  await writeFile(`${plain}.zst`, Buffer.from("not zstd"));
+  assert.equal((await codex.stat({ file: `${plain}.zst` })).bytes, 8);
+  assert.equal(await codex.stat({ file: `${plain}.gone.zst` }), null);
 });
 
 test("a compressed rollout that decompresses past its cap (a file built to inflate) is unread, on this thread and the read pool's; the rest is read", async (t) => {
