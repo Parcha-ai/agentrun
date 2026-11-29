@@ -1224,7 +1224,7 @@ Route: `POST /agents/{agent_id}/runs`.
 - `--hold-minutes INTEGER` (integer): With `hold: true`: how long the held computer waits with no call from its owner, before the start and after the agent's end. Absent: 30. Above 120, or without hold, is 422.
 - `--body JSON|@FILE|-` (application/json, required): The whole body: inline, from a file or from stdin. The flags above win over a JSON body's fields.
 - `--body-type TYPE` (string): The body's type, one of application/json; any other than JSON is sent as given.
-- `--wait` (boolean, this CLI's own): then wait until the run ends or waits on a person, and print it as runs wait does
+- `--wait` (boolean, this CLI's own): then wait until the run ends or waits on a person, and print it as runs wait does. A start the server answers as retryable (a run still starting), or whose connection closes before its answer, is sent again with the same body and Idempotency-Key (--idempotency-key, else one made for this command; none for a trigger_firing body, the firing being its key), after the wait it asks for, until --timeout (else 70 s)
 - `--timeout SECONDS` (number, this CLI's own): with --wait: stop waiting after this long, exit 1 (the run goes on)
 
 ### `agentrun runs start-held RUN_ID`
