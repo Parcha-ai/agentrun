@@ -1,15 +1,18 @@
 // The serve backend against a fake serve that keeps serve's held-computer contract (README.md, "What serve needs"): a run
 // created with hold: true, its computer reached through /computer/call, its agent started by /start, its steps and
 // answer read from its Timeline, the computer kept after the agent's end for the checks, and let go by /computer/release.
-// The fake serve's computers are fake worlds and its agents the fake agents. Last, the preflight against this
-// repository's own serve, which has every route the bench needs.
+// The fake serve's computers are fake worlds and its agents the fake agents. Last, this repository's own serve: the
+// preflight, which finds every route the bench needs, and a code-mode run on its CLI start, whose steps the bench counts.
 import assert from "node:assert/strict";
-import { existsSync } from "node:fs";
-import { join } from "node:path";
+import { spawn } from "node:child_process";
+import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
+import { dirname, join } from "node:path";
 import { createServer } from "node:http";
+import { createInterface } from "node:readline";
 import test from "node:test";
+import { fileURLToPath } from "node:url";
 import { FAKE_AGENTS, FakeWorld, helper, SETTINGS_APP } from "../dist/fake-world.js";
-import { ENTRY, MissingRoute, resolveTask, runBench, serveBackend, Store, verifySuite } from "../dist/index.js";
+import { buildReport, ENTRY, loadSuite, MissingRoute, reportMarkdown, resolveTask, runBench, serveBackend, Store, verifySuite } from "../dist/index.js";
 import { arm, fakeTasks, recordOf, store, tmp, withSpec } from "./support.mjs";
 
 const TOKEN = "t0ken";
@@ -31,7 +34,9 @@ function callRecordOf(method, params, answer, ms) {
  *  SERVE_CONTRACT names them) 404 "no route" or 405, an agent or run it doesn't have 404 not_found, and, once it has the
  *  agent, a runs body field it keeps none of (`keepsNo`) 422 not_allowed. Its OpenAPI document has RunCreate.hold unless
  *  it keeps no hold, and Run.computer.held unless `noHeld`, which leaves held out of its run reads too. */
-async function fakeServe({ holdPolls = 1, endAs, cost = 0.01, refuseRuns = 0, lacks = [], lackStatus = 404, keepsNo = [], noHeld = false, agents: extraAgents = {}, words = false, maxCalls = 200, lateRows = false } = {}) {
+async function fakeServe({ holdPolls = 1, endAs, cost = 0.01, refuseRuns = 0, lacks = [], lackStatus = 404, keepsNo = [], noHeld = false, agents: extraAgents = {}, words = false, maxCalls = 200, lateRows = false, replay, skewMs = 0 } = {}) {
+	/** The fake serve's own clock, `skewMs` off the bench's: every time it writes is on it. */
+	const serveNow = (at = Date.now()) => new Date(at + skewMs).toISOString();
 	const agents = new Map();
 	const runs = new Map();
 	const requests = [];
@@ -114,31 +119,51 @@ async function fakeServe({ holdPolls = 1, endAs, cost = 0.01, refuseRuns = 0, la
 		if (req.method === "POST" && rest === "start") {
 			if (run.held !== "waiting") return send(409, { error: { code: "computer_not_live", message: "not waiting" } });
 			run.held = "started";
+			const row = (fields) => run.timeline.push({ id: `r${run.timeline.length + 1}`, seq: run.timeline.length + 1, timestamp: serveNow(), conversation_id: 0, tool_name: null, tool_use_id: null, tool_status: null, tool_input_preview: null, tool_result_preview: null, text: null, ...fields });
+			// replay: a Timeline's rows as serve wrote them (a fixture), shown at once, and the run's agent done.
+			if (replay) {
+				for (const one of replay) row(one);
+				run.cost = cost;
+				run.held = "ended";
+				return send(200, { held: { state: "started" } });
+			}
 			const agent = { ...FAKE_AGENTS, ...extraAgents }[run.definition.harness];
-			const row = (fields) => run.timeline.push({ id: `r${run.timeline.length + 1}`, seq: run.timeline.length + 1, timestamp: new Date().toISOString(), tool_name: null, tool_use_id: null, tool_status: null, tool_input_preview: null, tool_result_preview: null, text: null, ...fields });
+			// The turn's start, as serve's loop writes the run's input when its agent starts.
+			row({ kind: "user_message", text: "the task" });
 			// The agent's surface as serve gives it (its definition's computer.surface): "tools", one computer method per tool
 			// call; "code", one script per tool call and no per-step tool; absent, both. computer.exec false: no shell. Each
 			// tool call is a tool_use row and its tool_result row, which carries the computer calls it made, as serve's does.
+			// A script's own rows carry none: each computer call it makes is a nested call of its own, under the script's call
+			// in the same conversation, whose tool_result row carries that call (serve's codemode-computer.test.mjs).
 			const { surface, exec } = run.definition.computer ?? {};
 			let uses = 0;
-			const toolCall = async (name, input, work, extra = {}) => {
-				const use = `call-${(uses += 1)}`;
-				row({ kind: "tool_use", tool_name: name, tool_use_id: use, tool_input_preview: input });
+			const toolCall = async (name, input, work, extra = {}, { use = `call-${(uses += 1)}`, parent } = {}) => {
+				const under = parent ? { parent_tool_use_id: parent } : {};
+				row({ kind: "tool_use", tool_name: name, tool_use_id: use, tool_input_preview: input, ...under });
 				const calls = [];
 				const answer = await work(calls);
 				const ok = answer?.ok !== false;
-				row({ kind: "tool_result", tool_name: name, tool_use_id: use, tool_status: ok ? "success" : "failed", tool_result_preview: ok ? "ok" : (answer.error?.message ?? ""), ...(calls.length > 0 ? { computer_calls: calls.slice(0, maxCalls) } : {}), ...(calls.length > maxCalls ? { computer_calls_dropped: calls.length - maxCalls } : {}), ...extra });
+				row({ kind: "tool_result", tool_name: name, tool_use_id: use, tool_status: ok ? "success" : "failed", tool_result_preview: ok ? "ok" : (answer.error?.message ?? ""), ...(calls.length > 0 ? { computer_calls: calls.slice(0, maxCalls) } : {}), ...(calls.length > maxCalls ? { computer_calls_dropped: calls.length - maxCalls } : {}), ...under, ...extra });
 				return answer;
 			};
 			const computerCall = async (calls, method, params) => {
 				const t = Date.now();
 				const answer = exec === false && (method === "exec.run" || method.startsWith("process.")) ? { ok: false, error: { code: "denied", message: "this agent's computer has no shell" } } : await run.world.call(method, params);
-				calls.push({ ...callRecordOf(method, params, answer, Date.now() - t), ...(words ? { words: `${method} said ${answer.ok ? "ok" : answer.error.code}`, at: new Date(t).toISOString() } : {}) });
+				calls.push({ ...callRecordOf(method, params, answer, Date.now() - t), started_at: serveNow(t), ...(words ? { words: `${method} said ${answer.ok ? "ok" : answer.error.code}` } : {}) });
 				return answer;
 			};
+			const tool = (method) => `computer_${method.replace(".", "_")}`;
+			const script = async (fn) => {
+				let nested = 0;
+				const parent = `call-${(uses += 1)}`;
+				return toolCall("codemode", null, () => fn({ call: (method, params) => toolCall(tool(method), null, (calls) => computerCall(calls, method, params), {}, { use: `${parent}/${(nested += 1)}`, parent }) }), {}, { use: parent });
+			};
 			const given = {
-				call: (method, params) => (surface === "code" ? Promise.resolve({ ok: false, error: { code: "denied", message: "code mode: no per-step tool" } }) : toolCall(`computer_${method.replace(".", "_")}`, JSON.stringify(params), (calls) => computerCall(calls, method, params))),
-				...(surface === "tools" ? {} : { script: (fn) => toolCall("codemode", "a script", (calls) => fn({ call: (method, params) => computerCall(calls, method, params) })) }),
+				call: (method, params) => (surface === "code" ? Promise.resolve({ ok: false, error: { code: "denied", message: "code mode: no per-step tool" } }) : toolCall(tool(method), JSON.stringify(params), (calls) => computerCall(calls, method, params))),
+				// One tool call whose computer calls are all on its own row, as serve's computer_act that names an app is (its
+				// apps.launch and its input).
+				batch: (fn) => toolCall("computer_act", null, (calls) => fn({ call: (method, params) => computerCall(calls, method, params) })),
+				...(surface === "tools" ? {} : { script }),
 				// A non-computer tool call: answered, failed ("failed"), or refused before it ran ("refused", serve's row
 				// then says refused: true).
 				tool: (name, how) => toolCall(name, "{}", async () => (how ? { ok: false, error: { message: `${name} ${how}` } } : { ok: true, value: {} }), how === "refused" ? { refused: true } : {}),
@@ -236,17 +261,23 @@ test("serve: a held run is set up, driven, checked before release, and released,
 
 /** A code-mode agent: a search first (a tool call that makes no computer call), then one script of six computer calls
  *  that turns the dark theme on, sets the volume and the device name. */
+const sixCalls = async (computer) => {
+	const h = helper(computer);
+	await h.observe(SETTINGS_APP);
+	await h.act([{ press: h.find("Dark theme") }]);
+	await h.observe(SETTINGS_APP);
+	await h.act([{ set: h.find("Volume"), value: "6" }]);
+	await h.observe(SETTINGS_APP);
+	await h.act([{ set: h.find("Device name"), value: "Bench" }]);
+};
 const six = async (given) => {
 	await given.tool("web_search");
-	await given.script(async (computer) => {
-		const h = helper(computer);
-		await h.observe(SETTINGS_APP);
-		await h.act([{ press: h.find("Dark theme") }]);
-		await h.observe(SETTINGS_APP);
-		await h.act([{ set: h.find("Volume"), value: "6" }]);
-		await h.observe(SETTINGS_APP);
-		await h.act([{ set: h.find("Device name"), value: "Bench" }]);
-	});
+	await given.script(sixCalls);
+	return { outcome: "done" };
+};
+/** The same six calls made by one tool call that keeps them all on its own row. */
+const sixOnOneRow = async (given) => {
+	await given.batch(sixCalls);
 	return { outcome: "done" };
 };
 
@@ -287,6 +318,83 @@ test("serve: steps are computer calls: one script of six calls is six steps and 
 	}
 });
 
+test("serve: a step's time is on serve's clock at both ends, so a serve clock an hour off the bench's shifts no step", async () => {
+	for (const skewMs of [3_600_000, -3_600_000]) {
+		const serve = await fakeServe({ agents: { six }, words: true, skewMs });
+		try {
+			const s = store();
+			const backend = withTask(serveBackend({ baseUrl: serve.baseUrl, token: TOKEN, pollMs: 5 }), serve);
+			const [result] = await runBench({ tasks: fakeTasks("fake.settings.dark-theme"), arms: [arm("six", "six", "code")], seeds: [1], backend, store: s, grade: "never" });
+			assert.equal(result.outcome, "pass", result.why);
+			const steps = recordOf(s, result.run).filter((entry) => entry.kind === ENTRY.step && (entry.data.phase === "tool" || entry.data.phase === "agent")).map((entry) => entry.data);
+			assert.equal(steps.length, 8, "the search, the script's six calls, and the script's own row");
+			// The fake agent runs in milliseconds: every step falls within a minute of its start, whichever way the clock is off.
+			assert.ok(steps.every((step) => step.t_ms < 60_000), `skew ${skewMs}: ${steps.map((step) => step.t_ms).join(", ")}`);
+			// The script's computer calls in the order it made them. Its own row is reported at its end and timed at its start,
+			// so it is left out of the order.
+			const calls = steps.filter((step) => step.phase === "agent");
+			for (let i = 1; i < calls.length; i += 1) assert.ok(calls[i].t_ms >= calls[i - 1].t_ms, `skew ${skewMs}: calls in order`);
+		} finally {
+			await serve.close();
+		}
+	}
+});
+
+test("serve: the agent's steps are timed from the run's start, as the bench's own are: after setup, before the checks", async () => {
+	// Twenty polls before the hold is ready: setup starts well after the run's start, so a step timed from the agent's
+	// start instead would land before it.
+	const serve = await fakeServe({ agents: { six }, holdPolls: 20 });
+	try {
+		const s = store();
+		const backend = withTask(serveBackend({ baseUrl: serve.baseUrl, token: TOKEN, pollMs: 5 }), serve);
+		const [result] = await runBench({ tasks: fakeTasks("fake.settings.dark-theme"), arms: [arm("six", "six", "code")], seeds: [1], backend, store: s, grade: "never" });
+		const steps = recordOf(s, result.run).filter((entry) => entry.kind === ENTRY.step).map((entry) => entry.data);
+		const setup = steps.filter((step) => step.phase === "setup");
+		const agent = steps.filter((step) => step.phase === "agent" || step.phase === "tool");
+		const checks = steps.filter((step) => step.phase === "check");
+		// The search, the script's six calls, and the script's own row.
+		assert.ok(setup.length > 0 && agent.length === 8 && checks.length > 0,JSON.stringify(steps.map((step) => step.phase)));
+		const setupEnd = Math.max(...setup.map((step) => step.t_ms + step.ms));
+		for (const step of agent) {
+			assert.ok(step.t_ms >= setupEnd, `${step.phase} ${step.method} at ${step.t_ms} ms, before setup ended at ${setupEnd} ms`);
+			assert.ok(step.t_ms <= Math.min(...checks.map((check) => check.t_ms)), `${step.phase} ${step.method} at ${step.t_ms} ms, after the checks began`);
+		}
+	} finally {
+		await serve.close();
+	}
+});
+
+test("serve: a code-mode agent's computer calls, each on its own row under its script as serve writes them, are its steps, and the report's median says so", async () => {
+	const fixture = JSON.parse(readFileSync(join(import.meta.dirname, "fixtures", "serve-codemode-timeline.json"), "utf8"));
+	const serve = await fakeServe({ replay: fixture.rows });
+	try {
+		const s = store();
+		const backend = withTask(serveBackend({ baseUrl: serve.baseUrl, token: TOKEN, pollMs: 5 }), serve);
+		const results = await runBench({ tasks: fakeTasks("fake.settings.dark-theme"), arms: [arm("replay", "replay", "code")], seeds: [1, 2, 3], backend, store: s, grade: "never" });
+		for (const result of results) {
+			assert.equal(result.steps, fixture.steps, "the scripts' computer calls; the subagent's screenshot is not the agent's");
+			assert.equal(result.tool_calls, fixture.tool_calls, "the model's own tool calls: a script's nested calls are no turns of their own");
+		}
+		const steps = recordOf(s, results[0].run).filter((entry) => entry.kind === ENTRY.step && entry.data.phase === "agent").map((entry) => entry.data);
+		assert.deepEqual(
+			steps.map((step) => [step.method, step.tool, step.turn]),
+			[
+				["screen.shot", "codemode", 1],
+				["apps.launch", "codemode", 1],
+				["input.actions", "codemode", 1],
+				["input.actions", "codemode", 2],
+				["screen.shot", "codemode", 2],
+			],
+		);
+		const [row] = buildReport(results).arms;
+		assert.equal(row.steps_median, fixture.steps);
+		assert.equal(row.tool_calls_median, fixture.tool_calls);
+		assert.match(reportMarkdown(buildReport(results)), new RegExp(`\\| replay \\| 0 / 3 \\|.*\\| ${fixture.steps} \\| ${fixture.tool_calls} \\|`));
+	} finally {
+		await serve.close();
+	}
+});
+
 test("serve: the step budget is computer calls: a script past it stops the run though it is one tool call; calls past serve's record bound count", async () => {
 	const serve = await fakeServe({ agents: { six } });
 	try {
@@ -301,11 +409,11 @@ test("serve: the step budget is computer calls: a script past it stops the run t
 	} finally {
 		await serve.close();
 	}
-	const bounded = await fakeServe({ agents: { six }, maxCalls: 4 });
+	const bounded = await fakeServe({ agents: { sixOnOneRow }, maxCalls: 4 });
 	try {
 		const backend = withTask(serveBackend({ baseUrl: bounded.baseUrl, token: TOKEN, pollMs: 5 }), bounded);
 		const s = store();
-		const [result] = await runBench({ tasks: fakeTasks("fake.settings.dark-theme"), arms: [arm("six", "six", "code")], seeds: [1], backend, store: s, grade: "never" });
+		const [result] = await runBench({ tasks: fakeTasks("fake.settings.dark-theme"), arms: [arm("sixOnOneRow")], seeds: [1], backend, store: s, grade: "never" });
 		assert.equal(result.outcome, "pass", result.why);
 		assert.equal(result.steps, 6, "four recorded calls and two past serve's bound");
 		const unrecorded = recordOf(s, result.run).filter((entry) => entry.kind === ENTRY.step && entry.data.phase === "agent" && entry.data.method === "unrecorded");
@@ -554,7 +662,7 @@ test("this repository's serve has every route the bench needs: the preflight fin
 	await serveBackend({ baseUrl: server.baseUrl, token: server.token }).preflight(AbortSignal.timeout(30_000));
 });
 
-test("this repository's serve saves an arm's agent: its effort is the definition's thinking", async (t) => {
+test("this repository's serve saves an arm's agent: its effort is the definition's thinking, and it is given read and write, which the computer's file ops need", async (t) => {
 	const { startServe } = await import("@parcha/agentrun-serve");
 	const server = await startServe({ data: join(tmp("cb-serve-"), "agents"), port: 0, drainTimeout: "5s" });
 	t.after(() => server.close());
@@ -569,4 +677,43 @@ test("this repository's serve saves an arm's agent: its effort is the definition
 	const agent = await saved.json();
 	assert.equal((agent.definition ?? agent).thinking, "high");
 	assert.equal((agent.definition ?? agent).computer.surface, "tools", "serve keeps the arm's surface");
+	// A computer's file ops need read and write among the agent's tools: without them serve offers none of the files group.
+	assert.deepEqual([...(agent.definition ?? agent).tools].sort(), ["read", "write"], "the agent is given the computer's file ops");
+});
+
+test("this repository's serve, started as its CLI starts it (each run a process of its own): a code-mode script's computer calls are its steps, its input an act by the input route", { timeout: 180_000 }, async (t) => {
+	// serve's CLI with --faux: the faux model (fixtures/serve-faux-codemode-model.mjs) and --faux's faux-desktop.
+	const cli = join(dirname(fileURLToPath(import.meta.resolve("@parcha/agentrun-serve/package.json"))), "dist", "cli.js");
+	const data = join(tmp("cb-serve-cli-"), "agents");
+	const model = join(import.meta.dirname, "fixtures", "serve-faux-codemode-model.mjs");
+	const child = spawn(process.execPath, [cli, "--data", data, "--listen", "127.0.0.1", "--port", "0", "--faux", model, "--drain-timeout", "5s"], { env: { ...process.env, AGENTRUN_TELEMETRY: "0" }, stdio: ["ignore", "pipe", "inherit"] });
+	const exited = new Promise((resolve) => child.once("exit", resolve));
+	t.after(async () => {
+		child.kill("SIGTERM");
+		await exited;
+	});
+	let baseUrl;
+	for await (const line of createInterface({ input: child.stdout })) {
+		baseUrl = /^AGENTRUN_BASE_URL=(\S+)$/.exec(line)?.[1];
+		if (baseUrl) break;
+	}
+	assert.ok(baseUrl, "serve said where it listens");
+	child.stdout.resume();
+	const suite = tmp("cb-suite-");
+	mkdirSync(join(suite, "look-and-act"));
+	writeFileSync(join(suite, "look-and-act", "task.json"), JSON.stringify({
+		id: "serve.look-and-act", version: 1, title: "Look, act, say done", split: "dev", tags: [],
+		needs: { os: "linux", kind: "desktop" }, instruction: "Look at the screen, click once, then say Done.",
+		budget: { steps: 6, usd: 0.1, wall_s: 120 },
+		checks: [{ id: "said-done", kind: "answer", why: "The faux model's answer is Done.", text: { equals: "Done." } }],
+	}));
+	const backend = serveBackend({ baseUrl, token: readFileSync(join(data, ".token"), "utf8").trim(), pollMs: 200 });
+	// Any pi model: --faux answers every model request.
+	const faux = { id: "faux", harness: "pi", surface: "code", model: "anthropic/claude-sonnet-5-5", options: { provider: "faux-desktop" } };
+	const s = store();
+	const [result] = await runBench({ tasks: loadSuite(suite), arms: [faux], seeds: [1], backend, store: s, grade: "never" });
+	assert.equal(result.outcome, "pass", JSON.stringify(result));
+	assert.deepEqual([result.steps, result.acts, result.routes, result.tool_calls], [2, 1, { input: 1 }, 1], JSON.stringify(result));
+	const steps = recordOf(s, result.run).filter((entry) => entry.kind === ENTRY.step && entry.data.phase === "agent").map((entry) => entry.data);
+	assert.deepEqual(steps.map((step) => [step.method, step.tool, step.turn, step.ok]), [["screen.shot", "codemode", 1, true], ["input.actions", "codemode", 1, true]]);
 });

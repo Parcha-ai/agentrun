@@ -5,7 +5,7 @@
 import { factsOf } from "./harness-table.js";
 import { FAUX_ENV, MODEL_KEYS } from "./model.js";
 import { openRouterName } from "./provider.js";
-import { wireOf } from "./wires.js";
+import { routed, wireOf } from "./wires.js";
 import { PLAN_PROVIDER, planOf, signedIn } from "./chatgpt-plan.js";
 import { PLAN_HARNESSES } from "./harness.js";
 // The default a harness billed to its own plan is named by (Cursor's, the one such harness: `cursor/default`). Already in
@@ -61,22 +61,39 @@ export function pickerCandidates(env: NodeJS.ProcessEnv, harness: string): strin
 export type FreeModel = { id: string; context_window: number };
 
 /** The free models offered for `harness` on this server, besides pickerCandidates' (harness.ts harnessOffers drops those
- *  it does not run): OpenRouter's chat models whose catalog price is all zeros (pi-ai's own and serve's ADDED_MODELS), on
- *  pi with OpenRouter's key, by id. None for an adapter harness (each runs its own wire's vendor), behind a gateway (its
- *  ids are its own) or with the faux model. */
+ *  it does not run): the models of the Ollama here (ollama-provider.ts, `ollama/<tag>`, each at $0 on this machine, in
+ *  Ollama's order) on pi and on every harness whose wire the route translates them onto (wires.ts routed: Anthropic's
+ *  Messages), then, on pi, with OpenRouter's key, OpenRouter's chat models whose catalog price is all zeros (pi-ai's own
+ *  and serve's ADDED_MODELS), by id. None for a harness on any other wire (it runs its own wire's vendor), behind a gateway
+ *  (its ids are its own) or with the faux model. */
 export async function freeCandidates(env: NodeJS.ProcessEnv, harness: string): Promise<FreeModel[]> {
-  if (env[FAUX_ENV] || env.AGENT_MODEL_BASE_URL || !env.OPENROUTER_API_KEY || factsOf(env, harness)) return [];
-  const [{ builtinModels }, { withLocalModels, isFree }] = await Promise.all([import("@earendil-works/pi-ai/providers/all"), import("./local-models.js")]);
-  return withLocalModels(builtinModels()).getModels("openrouter").filter(isFree)
+  const facts = factsOf(env, harness);
+  if (env[FAUX_ENV] || env.AGENT_MODEL_BASE_URL) return [];
+  const [{ builtinModels }, { withLocalModels, isFree }, { contextOf, OLLAMA_PROVIDER, ollamaModels }] = await Promise.all([import("@earendil-works/pi-ai/providers/all"), import("./local-models.js"), import("./ollama-provider.js")]);
+  if (facts && !routed(facts.wire, { provider: OLLAMA_PROVIDER })) return [];
+  const local = (await ollamaModels(env)).filter((model) => model.capabilities.includes("completion")).map((model) => ({ id: `${OLLAMA_PROVIDER}/${model.name}`, context_window: contextOf(model, env) }));
+  if (facts || !env.OPENROUTER_API_KEY) return local;
+  return [...local, ...withLocalModels(builtinModels()).getModels("openrouter").filter(isFree)
     .map((model) => ({ id: `openrouter/${model.id}`, context_window: model.contextWindow }))
-    .sort((a, b) => a.id.localeCompare(b.id));
+    .sort((a, b) => a.id.localeCompare(b.id))];
 }
 
 /** A model id with its spelling taken out (case, spaces, dots, dashes), and the provider's segments off. */
 const spelled = (given: string): string => (given.split("/").pop() ?? "").toLowerCase().replace(/[^a-z0-9]+/g, "-").replace(/^-|-$/g, "");
 
+/** Whether `a` becomes `b` by one edit: a letter added, dropped or changed, or two side by side swapped. */
+function oneEditApart(a: string, b: string): boolean {
+  if (a === b || Math.abs(a.length - b.length) > 1) return false;
+  let i = 0;
+  while (i < a.length && i < b.length && a[i] === b[i]) i++;
+  const rest = (skipA: number, skipB: number): boolean => a.slice(i + skipA) === b.slice(i + skipB);
+  if (a.length !== b.length) return a.length > b.length ? rest(1, 0) : rest(0, 1);
+  return rest(1, 1) || (a[i] === b[i + 1] && a[i + 1] === b[i] && rest(2, 2));
+}
+
 /** The model `given` most likely means, in the form this harness takes, or undefined when none is obvious: the same id
- *  with a dot for a dash or the other way, a missing provider, or a name without its `claude-` ("Sonnet 5.5"). */
+ *  with a dot for a dash or the other way, a missing provider, or a name without its `claude-` ("Sonnet 5.5"); failing
+ *  those, the one id a single typo away ("gpt-6.1-sool", "claude-opsu-5-5"), named only when no other id is as near. */
 export function likelyModel(env: NodeJS.ProcessEnv, harness: string, given: string): string | undefined {
   const wanted = spelled(given);
   if (!wanted) return undefined;
@@ -86,7 +103,9 @@ export function likelyModel(env: NodeJS.ProcessEnv, harness: string, given: stri
     const id = ids.find((each) => spelled(each) === wanted || spelled(each).endsWith(`-${wanted}`));
     if (id) return formOf(env, vendor, id);
   }
-  return undefined;
+  const near = PICKABLE.filter(({ vendor }) => vendors.includes(vendor)).flatMap(({ vendor, ids }) =>
+    ids.filter((each) => [spelled(each), spelled(each).replace(/^claude-/, "")].some((form) => oneEditApart(form, wanted))).map((id) => formOf(env, vendor, id)));
+  return near.length === 1 ? near[0] : undefined;
 }
 
 /** What a refusal says of a model named in a form `harness` does not take: the form it takes, with examples this server

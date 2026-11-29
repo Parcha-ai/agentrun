@@ -5,13 +5,14 @@
 // pull request; an installation without contents write is refused first, with what is missing, and nothing is written.
 // The anonymous counts (the server's onUsage) hear each scan, discard and create once, by name alone.
 import assert from "node:assert/strict";
-import { readFileSync } from "node:fs";
+import { cpSync, readFileSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { test } from "node:test";
-import { serve } from "./support.mjs";
+import { scratch, serve } from "./support.mjs";
 
 const SCOUT = new URL("./fixtures/faux-scout.mjs", import.meta.url).pathname;
 const REPO = "faux-org/demo";
+const BUNDLED_SCOUT = new URL("../templates/agent-scout", import.meta.url).pathname;
 
 /** The fake GitHub's own reads and settings (github-faux.ts /_faux). */
 async function faux(server) {
@@ -56,12 +57,16 @@ test("scan, list, discard, rescan, create: the agent is made from the files its 
   const scout = await api("GET", `/agents/${started.body.agent_id}`);
   assert.equal(scout.body.template?.id, "agent-scout", "the scout is the bundled package's agent");
   assert.equal(scout.body.definition.checkout, "repository");
+  // The scan runs at medium under the package's $5.00 budget, the cap the Suggested page states.
+  assert.deepEqual([scout.body.definition.thinking, scout.body.definition.max_cost_usd], ["medium", 5]);
   const run = await api("GET", `/runs/${started.body.run_id}`);
   assert.match(JSON.stringify(run.body), /Scan https:\/\/github\.com\/faux-org\/demo for the places in its app/);
 
   const listed = await scanned(api, REPO);
   const repo = listed.repositories.find((r) => r.repo === REPO);
   assert.equal(repo.scan.status, "completed", JSON.stringify(repo.scan));
+  const ran = await api("GET", `/runs/${started.body.run_id}`);
+  assert.equal(ran.body.cost?.cap_usd, 5, "the scan ran under the package's budget");
   assert.equal(repo.scan.app, "A help desk and billing app for small shops.");
   // The scan read a checkout the server made of the fake's repository, on this machine: its commit is the answer's.
   assert.match(repo.scan.commit ?? "", /^[0-9a-f]{40}$/, "the run was checked out a commit");
@@ -136,7 +141,7 @@ test("scan, list, discard, rescan, create: the agent is made from the files its 
   assert.equal(opened.title, "Add the Triage support tickets agent");
   assert.deepEqual([opened.head, opened.base], [branch, "main"]);
   assert.match(opened.body, new RegExp(`\\| \`AGENTRUN_AGENT_TICKET_TRIAGE\` \\| \`${agentId}\` \\|`), "the pull request names the agent's id");
-  assert.match(opened.body, /\| `AGENTRUN_URL` \| `https:\/\/agents\.example\.test` \|/);
+  assert.match(opened.body, /\| `AGENTRUN_BASE_URL` \| `https:\/\/agents\.example\.test\/v2` \|/, "the address as the server's banner gives it, with /v2");
 
   // The agent here is the package's, applied as an imported template at the pushed commit.
   const agent = await api("GET", `/agents/${agentId}`);
@@ -188,4 +193,65 @@ test("with no GitHub App, the list says so, the repositories are 409, and a crea
   const repos = await api("GET", "/integrations/github/repositories");
   assert.equal(repos.status, 409);
   assert.equal(repos.body.error.code, "github_not_connected");
+});
+
+test("a scout saved from an older agent-scout package is brought to the one shipped here: its next scan runs under the $5.00 budget", { timeout: 180_000 }, async (t) => {
+  // The first server ships agent-scout as every server did before the raise (0.1.0, $3.00), and a scan makes its scout.
+  const old = await scratch(t);
+  cpSync(BUNDLED_SCOUT, join(old, "agent-scout"), { recursive: true });
+  const md = join(old, "agent-scout", "agent.md");
+  writeFileSync(md, readFileSync(md, "utf8").replace(/^version: .*$/m, "version: 0.1.0").replace(/^budget: .*$/m, "budget: { per_run_usd: 3.00 }"));
+  const first = await serve(t, { faux: SCOUT, fauxGitHub: true, templates: old });
+  const made = await first.api("POST", "/suggestions/scans", { repo: REPO });
+  assert.equal(made.status, 202, JSON.stringify(made.body));
+  const saved = await first.api("GET", `/agents/${made.body.agent_id}`);
+  assert.deepEqual([saved.body.template?.version, saved.body.definition.max_cost_usd], ["0.1.0", 3]);
+  await scanned(first.api, REPO);
+  await first.close();
+
+  // Started again on the package shipped now: the next scan writes the package onto that scout (its id stays) and runs
+  // under the package's budget, not the $3.00 it was saved with.
+  const { api } = await serve(t, { data: first.data, faux: SCOUT, fauxGitHub: true });
+  const again = await api("POST", "/suggestions/scans", { repo: REPO });
+  assert.equal(again.status, 202, JSON.stringify(again.body));
+  assert.equal(again.body.agent_id, made.body.agent_id, "the saved scout is updated, not replaced");
+  const scout = await api("GET", `/agents/${again.body.agent_id}`);
+  assert.deepEqual([scout.body.definition.thinking, scout.body.definition.max_cost_usd], ["medium", 5]);
+  const listed = await scanned(api, REPO);
+  assert.equal(listed.repositories.find((r) => r.repo === REPO).scan.status, "completed");
+  assert.equal((await api("GET", `/runs/${again.body.run_id}`)).body.cost?.cap_usd, 5, "the scan ran under the package's budget");
+});
+
+test("a saved scout a person edited keeps the edit when the shipped agent-scout package is another version, and the skipped update is logged", { timeout: 180_000 }, async (t) => {
+  const old = await scratch(t);
+  cpSync(BUNDLED_SCOUT, join(old, "agent-scout"), { recursive: true });
+  const md = join(old, "agent-scout", "agent.md");
+  writeFileSync(md, readFileSync(md, "utf8").replace(/^version: .*$/m, "version: 0.1.0").replace(/^budget: .*$/m, "budget: { per_run_usd: 3.00 }"));
+  const first = await serve(t, { faux: SCOUT, fauxGitHub: true, templates: old });
+  const made = await first.api("POST", "/suggestions/scans", { repo: REPO });
+  assert.equal(made.status, 202, JSON.stringify(made.body));
+  await scanned(first.api, REPO);
+  // A person edits the scout: its cap to $4.00 and its instructions, through PUT /agents/{id}/definition.
+  const saved = await first.api("GET", `/agents/${made.body.agent_id}`);
+  const { id: _id, version: _version, ...definition } = saved.body.definition;
+  const edited = await first.api("PUT", `/agents/${made.body.agent_id}/definition`, { definition: { ...definition, max_cost_usd: 4, instructions: `${definition.instructions ?? ""}\nOnly suggest agents for the billing code.` } });
+  assert.equal(edited.status, 200, JSON.stringify(edited.body));
+  await first.close();
+
+  // Started again on the package shipped now: the next scan runs on the edited scout as the person left it, and the log
+  // says the update was skipped.
+  const lines = [];
+  const { api } = await serve(t, { data: first.data, faux: SCOUT, fauxGitHub: true, log: (line) => lines.push(line) });
+  const again = await api("POST", "/suggestions/scans", { repo: REPO });
+  assert.equal(again.status, 202, JSON.stringify(again.body));
+  assert.equal(again.body.agent_id, made.body.agent_id);
+  const scout = await api("GET", `/agents/${again.body.agent_id}`);
+  assert.equal(scout.body.definition.max_cost_usd, 4, "the person's cap stands");
+  assert.match(scout.body.definition.instructions, /Only suggest agents for the billing code\.$/, "the person's instructions stand");
+  assert.equal(scout.body.template?.version, "0.1.0", "the shipped package was not applied");
+  const skipped = lines.filter((line) => line.includes("scout_update_skipped"));
+  assert.equal(skipped.length, 1, lines.join("\n"));
+  assert.ok(skipped[0].includes(made.body.agent_id) && skipped[0].includes("0.1.0") && skipped[0].includes("0.2.0"), skipped[0]);
+  await scanned(api, REPO);
+  assert.equal((await api("GET", `/runs/${again.body.run_id}`)).body.cost?.cap_usd, 4, "the scan ran under the person's cap");
 });

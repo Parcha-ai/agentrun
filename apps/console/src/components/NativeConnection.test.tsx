@@ -3,6 +3,7 @@ import { createRoot, type Root } from "react-dom/client";
 import { afterEach, expect, it } from "vitest";
 import { createClient } from "@/lib/client";
 import { NativeConnections } from "./NativeConnections";
+import { pageTitleClass } from "@/components/ui/toolbar";
 
 (globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
 let root: Root;
@@ -20,7 +21,7 @@ it("discovers on the server host without running, connects the selected native t
     throw new Error(path);
   }) as typeof fetch });
   const host = document.body.appendChild(document.createElement("div")); root = createRoot(host);
-  await act(async () => root.render(createElement(NativeConnections, { v2, go: () => {} })));
+  await act(async () => root.render(createElement(NativeConnections, { v2 })));
   expect(calls).toEqual([]);
   expect(host.textContent).toContain("cannot scan your laptop");
   expect(host.textContent).toContain("import selected history");
@@ -48,7 +49,7 @@ it("offers remote connection without scanning the server's project files or clai
     throw new Error(path);
   }) as typeof fetch });
   const host = document.body.appendChild(document.createElement("div")); root = createRoot(host);
-  await act(async () => root.render(createElement(NativeConnections, { v2, go: () => {} })));
+  await act(async () => root.render(createElement(NativeConnections, { v2 })));
   const source = host.querySelector<HTMLInputElement>('input[type="radio"][value="remote"]');
   expect(source).not.toBeNull();
   await act(async () => source!.click());
@@ -59,4 +60,51 @@ it("offers remote connection without scanning the server's project files or clai
   expect(host.textContent).toContain("Past conversations are not shared");
   expect(host.querySelector<HTMLInputElement>('input[name="remote-connection-intent"][value="live"]')?.checked).toBe(true);
   expect(host.textContent).not.toContain("run AgentRun locally there and open its console");
+});
+
+it("leaves the connection method's tabs alone on their line, with this server's hand-off in its section's heading row", async () => {
+  const v2 = createClient({ fetch: (async (url) => {
+    if (new URL(String(url), "https://console.example.test").pathname === "/v2/connectors") return json({ connectors: [] });
+    throw new Error(String(url));
+  }) as typeof fetch });
+  const host = document.body.appendChild(document.createElement("div")); root = createRoot(host);
+  await act(async () => root.render(createElement(NativeConnections, { v2 })));
+  // On this server the hand-off heads the section it belongs to, in its title's row, which wraps: as Another machine's does.
+  const title = [...host.querySelectorAll('section[aria-label="Discover native setups"] h2')].find((h) => h.textContent === "Discover on this server")!;
+  const row = title.parentElement!;
+  expect(row.querySelector(':scope > [role="group"][aria-label$=" options"]')).not.toBeNull();
+  expect(row.className.split(" ")).toEqual(expect.arrayContaining(["flex", "flex-wrap", "items-center", "gap-3"]));
+  expect(host.querySelectorAll('[role="group"][aria-label$=" options"]')).toHaveLength(1);
+  // The tabs and a button are both inline boxes. Side by side with no row around them they share one line: they touch,
+  // and the shorter one sits on the text's baseline instead of an edge. So no tab puts an inline control beside the tabs.
+  const inline = (el: Element | null) => !!el && el.className.split(" ").includes("inline-flex");
+  for (const source of ["server", "remote", "observe"]) {
+    await act(async () => host.querySelector<HTMLInputElement>(`input[type="radio"][value="${source}"]`)!.click());
+    const tabs = host.querySelector('[role="radiogroup"][aria-label="Connection method"]')!;
+    expect(inline(tabs.previousElementSibling), `${source}: an inline control before the tabs`).toBe(false);
+    expect(inline(tabs.nextElementSibling), `${source}: an inline control after the tabs`).toBe(false);
+  }
+});
+
+it("heads the page with the shared top bar, a back arrow and its name, and scrolls its body under it", async () => {
+  location.hash = "#/agents/connect";
+  const v2 = createClient({ fetch: (async (url) => { throw new Error(String(url)); }) as typeof fetch });
+  const host = document.body.appendChild(document.createElement("div")); root = createRoot(host);
+  await act(async () => root.render(createElement(NativeConnections, { v2 })));
+  const page = host.querySelector('section[aria-label="Connect agent"]')!;
+  // The bar comes first, as on every page under Agents, and holds the page's one h1 in the section-name type.
+  const bar = page.firstElementChild!;
+  expect(bar.tagName).toBe("HEADER");
+  const title = bar.querySelector("h1")!;
+  expect(title.textContent).toBe("Connect agent");
+  expect(title.className.split(" ")).toEqual(expect.arrayContaining(pageTitleClass.split(" ")));
+  expect(host.querySelectorAll("h1")).toHaveLength(1);
+  // The body is the one box that scrolls, and the connection methods are in it, not in the bar.
+  const body = bar.nextElementSibling!;
+  expect(body.hasAttribute("data-page-body")).toBe(true);
+  expect(body.querySelector('[role="radiogroup"][aria-label="Connection method"]')).not.toBeNull();
+  expect([...host.querySelectorAll("button")].some((b) => b.textContent === "Back to agents")).toBe(false);
+  // Back is the arrow every page's bar has: opened from elsewhere, it goes to Agents.
+  await act(async () => bar.querySelector<HTMLButtonElement>('button[aria-label="Back"]')!.click());
+  expect(location.hash).toBe("#/agents");
 });

@@ -4,7 +4,9 @@
 // the bytes were made (web_save's download, up to SAVE_MAX_BYTES). So a write of more than one piece does not cross as one
 // call: the runner, handed the length, pulls the bytes from the run's process a piece at a time, each piece of exactly
 // the length it asked for, into one buffer allocated at that length, and makes the one atomic write itself, on the same
-// Workspace the run's process would have written through. A piece that is not the length asked, a length past
+// Workspace the run's process would have written through. A create (writeNew: web_save's download) is pieced the same
+// way, and so is either one into the run's folder attached to its computer: the runner makes the attach and hands back
+// the attached Workspace with its own pieced calls (pieced.ts). A piece that is not the length asked, a length past
 // BIG_WRITE_MAX, the run's signal, a piece not answered in PIECE_MS, or the run's channel ending writes nothing.
 //
 // The runner holds each assembled file in memory until its write returns, so it bounds them: at most BIG_WRITES at once
@@ -14,11 +16,12 @@
 // runner only copies bytes and calls the Workspace: it reads nothing of them and dials nothing.
 import { ClaimRefused } from "./loop-contract.js";
 import { ChannelClosed } from "./run-channel.js";
+import { until } from "../until.js";
 import { saveSlots, SAVE_MAX_BYTES, type SaveSlots } from "../web-save.js";
-import type { Pieces, WritePieces } from "../workspace/pieced.js";
+import type { Pieces, PullPiece } from "../workspace/pieced.js";
 import { type Workspace, WorkspaceError } from "../workspace/workspace.js";
 
-export type { Pieces, PullPiece, WritePieces } from "../workspace/pieced.js";
+export type { CreatePieces, Pieces, PullPiece, WritePieces } from "../workspace/pieced.js";
 export { piecedWorkspace } from "../workspace/pieced.js";
 
 const MIB = 1024 * 1024;
@@ -52,16 +55,6 @@ export interface RunBigWrites {
   close(): void;
 }
 
-/** `work`'s answer, or `signal`'s reason as soon as it aborts. */
-function until<T>(work: Promise<T>, signal: AbortSignal): Promise<T> {
-  if (signal.aborted) return Promise.reject(signal.reason);
-  return new Promise<T>((resolve, reject) => {
-    const abort = () => reject(signal.reason);
-    signal.addEventListener("abort", abort, { once: true });
-    work.then(resolve, reject).finally(() => signal.removeEventListener("abort", abort));
-  });
-}
-
 export function runBigWrites(options: BigWritesOptions = {}): RunBigWrites {
   const gate = options.gate ?? BIG_WRITE_SLOTS;
   const piece = options.piece ?? PIECE_BYTES;
@@ -69,7 +62,9 @@ export function runBigWrites(options: BigWritesOptions = {}): RunBigWrites {
   /** Each write of the run, waiting or held: aborted when the run's channel ends. */
   const live = new Set<AbortController>();
   let closed = false;
-  const writeOn = (ws: Workspace): WritePieces => async (path, size, pull, signal) => {
+  /** A pieced call: the run's `size` bytes pulled a piece at a time into one buffer, under the gate, then `land` makes
+   *  the one call with them. A pieced write and a pieced create differ only in that call. */
+  const pieced = <T>(land: (path: string, bytes: Uint8Array) => Promise<T>) => async (path: string, size: number, pull: PullPiece, signal?: AbortSignal): Promise<T> => {
     if (closed) throw new ChannelClosed("the run's channel ended");
     if (typeof path !== "string") throw new TypeError("a pieced write names its path");
     if (!Number.isSafeInteger(size) || size < 0) throw new TypeError("a pieced write's size is a whole number of bytes");
@@ -96,7 +91,7 @@ export function runBigWrites(options: BigWritesOptions = {}): RunBigWrites {
         }
         // The run's end while the last piece came: nothing is written for it.
         under.throwIfAborted();
-        await ws.write(path, bytes);
+        return await land(path, bytes);
       } finally {
         release();
       }
@@ -104,8 +99,23 @@ export function runBigWrites(options: BigWritesOptions = {}): RunBigWrites {
       live.delete(left);
     }
   };
+  /** What is handed beside `ws`: its pieced write, its pieced create when it has writeNew, and its attach, which hands
+   *  back the attached Workspace with the pieced calls on it, so a big write into a folder a computer mounts is pieced
+   *  too. */
+  const piecesOf = (ws: Workspace): Pieces => {
+    const writeNew = ws.writeNew?.bind(ws);
+    return {
+      write: pieced((path, bytes) => ws.write(path, bytes)),
+      ...(writeNew ? { writeNew: pieced(writeNew) } : {}),
+      attach: async (computer, check) => {
+        const workspace = await ws.attach(computer, check);
+        return { workspace, pieces: piecesOf(workspace) };
+      },
+      piece,
+    };
+  };
   return {
-    pieces: (ws) => ({ write: writeOn(ws), piece }),
+    pieces: piecesOf,
     close() {
       if (closed) return;
       closed = true;

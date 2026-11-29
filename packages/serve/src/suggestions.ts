@@ -18,6 +18,7 @@
 // server's, made when a person presses Create, and its token is never the run's. Decisions are kept in the store's
 // settings (suggestions.item.<id>, suggestions.scan.<repo>), so every server on one store sees the same list.
 import { createHash, randomUUID } from "node:crypto";
+import { API_KEYS_PAGE } from "./api-keys.js";
 import { ApiError, type InputIssue, invalid } from "./errors.js";
 import type { GitHubConnectionView, RepoInstallation } from "./github-connection.js";
 import { githubCall } from "./github.js";
@@ -103,8 +104,11 @@ export type Scan = {
   agent_id: string;
   started_at: number;
   read?: { status: "completed" | "failed" | "cancelled"; at: number; app?: string; commit?: string; found: number; dropped: string[]; skipped: number; error?: string };
-  /** A new scan of the repository being started, on any server sharing the store; the row is that scan's once it has. */
-  starting?: Claim;
+  /** A new scan of the repository being started, on any server sharing the store; the row is that scan's once it has.
+   *  `agent_id` is set when the host starts its run (`start: "host"`): the scout whose run the claim binds. */
+  starting?: Claim & { agent_id?: string };
+  /** The claim a host-started scan's run was bound under: the same bind sent again answers this scan. */
+  bound?: string;
   /** A reader writing this scan's suggestions, on any server sharing the store; taken off when it marks the scan read. */
   settling?: Claim;
 };
@@ -121,7 +125,8 @@ export type SuggestionsDeps = {
     tokenWith(id: number, repo: string, permissions: Record<string, "read" | "write">, signal?: AbortSignal): Promise<{ token: string; expiresAt: number } | { unusable: string }>;
     revokeToken(token: string): Promise<void>;
   };
-  /** The scout agent's id: one agent-scout made here and not archived, else a new one applied from the bundled package. */
+  /** The scout agent's id: one agent-scout made here and not archived (brought to the bundled package's version first,
+   *  unless a person edited it since its package was applied), else a new one applied from the bundled package. */
   scoutAgent(): Promise<string>;
   /** A run of the scout agent started with `content`: its id. */
   startScan(agentId: string, content: string): Promise<string>;
@@ -129,12 +134,17 @@ export type SuggestionsDeps = {
   readRun(runId: string): Promise<ScanRun | undefined>;
   /** A scan's run cancelled: one that started but whose scan could not be kept, so nothing would ever read it. */
   cancelScan(runId: string): Promise<void>;
+  /** Whether the host starts this request's runs, under its own key and billing: a scan is then reserved here
+   *  (`start: "host"`) and its run bound once the host started it, and a scan that would start one here is refused. */
+  readonly hostStarts?: () => boolean;
+  /** Whether `runId` is a run of `agentId` that this request may see. */
+  scoutRun(runId: string, agentId: string): Promise<boolean>;
   /** The package (its files, under the id and origin given) made into an agent here: applied, then kept beside the other
    *  imported templates. Throws what the apply refuses (a missing model key, say), with nothing made. */
   makeAgent(id: string, origin: { source: string; sha: string; publisher: string }, files: ReadonlyMap<string, Buffer>): Promise<{ agentId: string; warnings: InputIssue[] }>;
   /** The agent made here from the imported template `id` at commit `sha`, not archived; undefined when there is none. */
   agentFrom(id: string, sha: string): Promise<string | undefined>;
-  /** This server's public URL, which the pull request names as AGENTRUN_URL. */
+  /** This server's public URL: the pull request gives it, with /v2, as AGENTRUN_BASE_URL (the banner's line, print.ts). */
   readonly publicUrl?: string;
   /** Told each time a scan starts, a suggestion is discarded and a suggested agent's pull request opens: the anonymous
    *  counts' `used` (telemetry.ts), which hears the event's name and nothing else. It never fails the request. */
@@ -342,7 +352,7 @@ function header(s: Suggestion, repo: string, commit: string, mark: string): stri
     `wire it in at ${oneLine(s.integration.call_site.path)}:${s.integration.call_site.line}. ${oneLine(s.integration.call_site.note)}`,
     "",
     "Configure in the app's environment (never commit the key):",
-    ...[["AGENTRUN_URL", "the AgentRun server, like https://agentrun.example.com"], ["AGENTRUN_API_KEY", "an API key of that server"], [agentVariable(s.key), "the agent's id there (the pull request that added this file names it)"]].map(([name, what], _, all) => `  ${name!.padEnd(Math.max(...all.map(([n]) => n!.length)) + 2)}${what}`),
+    ...[["AGENTRUN_BASE_URL", "the AgentRun server's API, like https://agentrun.example.com/v2 (the /v2 may be left out)"],["AGENTRUN_API_KEY", "an API key of that server (make one in its console: Settings > AgentRun API keys)"], [agentVariable(s.key), "the agent's id there (the pull request that added this file names it)"]].map(([name, what], _, all) => `  ${name!.padEnd(Math.max(...all.map(([n]) => n!.length)) + 2)}${what}`),
   ];
   return lines.map((line) => (line ? `${mark} ${line}` : mark)).join("\n");
 }
@@ -377,19 +387,36 @@ const ENDED = ["completed", "failed", "cancelled", "input_required", "paused"];
 ${ts ? "" : `\n/**\n * @param {${input}} input\n * @param {{ signal?: AbortSignal, timeoutMs?: number }} [options]\n * @returns {Promise<${answer}>}\n */`}
 ${cjs ? "async function" : "export async function"} ${fn}(input${t(`: ${input}`)}, options${t(": { signal?: AbortSignal; timeoutMs?: number }")} = {})${t(`: Promise<${answer}>`)} {
   const env = (globalThis${t(" as { process?: { env: Record<string, string | undefined> } }")}).process?.env ?? {};
-  const base = (env.AGENTRUN_URL ?? "").replace(/\\/+$/, "");
+  const address = (env.AGENTRUN_BASE_URL ?? "").replace(/\\/+$/, "");
   const key = env.AGENTRUN_API_KEY;
   const agent = env.${env};
-  if (!base || !key || !agent) throw new Error("Set AGENTRUN_URL, AGENTRUN_API_KEY and ${env} to run the ${s.key} agent.");
+  if (!address || !key || !agent) throw new Error("Set AGENTRUN_BASE_URL, AGENTRUN_API_KEY and ${env} to run the ${s.key} agent.");
+  // The address with or without /v2, as AgentRun's own clients and CLI take AGENTRUN_BASE_URL.
+  const url = (() => { try { return new URL(address); } catch { return undefined; } })();
+  if (!url || !/^https?:$/.test(url.protocol)) throw new Error("AGENTRUN_BASE_URL must be an http or https URL, like https://agentrun.example.com/v2.");
+  // A user, a password or a query may be a key, and fetch's errors print the whole URL: AgentRun's SDK takes none of them,
+  // nor a fragment, and neither does this, naming the origin alone.
+  if (url.username || url.password || /[?#]/.test(address)) throw new Error(\`AGENTRUN_BASE_URL takes no user, password, query or fragment, like https://agentrun.example.com/v2: \${url.origin}\`);
+  const base = url.pathname.split("/").includes("v2") ? address : \`\${address}/v2\`;
   const headers = { authorization: \`Bearer \${key}\`, "content-type": "application/json" };
-  const started = await fetch(\`\${base}/v2/agents/\${encodeURIComponent(agent)}/runs\`, { method: "POST", headers, body: JSON.stringify({ input }), signal: options.signal });
+  // No redirect is followed, as AgentRun's SDK follows none that leaves the base: a fetch other than Node's may carry the
+  // key's header to wherever one points. Its body is let go of first, so an unread one never holds the connection open.
+  const started = await fetch(\`\${base}/agents/\${encodeURIComponent(agent)}/runs\`, { method: "POST", headers, body: JSON.stringify({ input }), signal: options.signal, redirect: "manual" });
+  if (started.status >= 300 && started.status < 400) {
+    await started.body?.cancel().catch(() => undefined);
+    throw new Error(\`AgentRun answered POST with a redirect (HTTP \${started.status}); not followed, so the API key stays with AGENTRUN_BASE_URL.\`);
+  }
   if (!started.ok) throw new Error(\`AgentRun did not start the ${s.key} agent (HTTP \${started.status}): \${await started.text()}\`);
   let run = (await started.json())${t(" as Run")};
   const until = Date.now() + (options.timeoutMs ?? 300_000);
   while (!ENDED.includes(run.status)) {
     if (Date.now() > until) throw new Error(\`The ${s.key} agent's run \${run.run_id} did not end in time.\`);
     await new Promise((resolve) => setTimeout(resolve, 1_500));
-    const read = await fetch(\`\${base}/v2/runs/\${encodeURIComponent(run.run_id)}\`, { headers, signal: options.signal });
+    const read = await fetch(\`\${base}/runs/\${encodeURIComponent(run.run_id)}\`, { headers, signal: options.signal, redirect: "manual" });
+    if (read.status >= 300 && read.status < 400) {
+      await read.body?.cancel().catch(() => undefined);
+      throw new Error(\`AgentRun answered GET with a redirect (HTTP \${read.status}); not followed, so the API key stays with AGENTRUN_BASE_URL.\`);
+    }
     if (!read.ok) throw new Error(\`AgentRun did not read the run \${run.run_id} (HTTP \${read.status}).\`);
     run = (await read.json())${t(" as Run")};
   }
@@ -420,6 +447,8 @@ ${s.agent.output.map((f) => `#   ${f.name}: ${oneLine(f.description)}`).join("\n
 import json
 import os
 import time
+import urllib.error
+import urllib.parse
 import urllib.request
 from typing import Any, Dict, Optional, TypedDict
 
@@ -429,10 +458,20 @@ _REQUIRED = (${required.join(", ")}${required.length === 1 ? "," : ""})
 _ENDED = {"completed", "failed", "cancelled", "input_required", "paused"}
 
 
+# urllib copies the authorization header onto a redirect to any host, http included: no redirect is followed, so the key
+# goes to AGENTRUN_BASE_URL alone, as AgentRun's SDK sends it.
+class _NoRedirect(urllib.request.HTTPRedirectHandler):
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        raise urllib.error.HTTPError(req.full_url, code, f"AgentRun answered {req.get_method()} with a redirect (HTTP {code}); not followed, so the API key stays with AGENTRUN_BASE_URL", headers, fp)
+
+
+_OPENER = urllib.request.build_opener(_NoRedirect)
+
+
 def _call(method: str, url: str, key: str, body: Optional[Dict[str, Any]] = None) -> Dict[str, Any]:
     data = json.dumps(body).encode("utf-8") if body is not None else None
     request = urllib.request.Request(url, data=data, method=method, headers={"authorization": f"Bearer {key}", "content-type": "application/json"})
-    with urllib.request.urlopen(request, timeout=60) as response:
+    with _OPENER.open(request, timeout=60) as response:
         return json.loads(response.read().decode("utf-8"))
 
 
@@ -441,18 +480,31 @@ def run_${py}(inputs: ${input}, timeout_s: float = 300.0) -> Dict[str, Any]:
     missing = [name for name in _REQUIRED if name not in fields]
     if missing:
         raise ValueError(f"run_${py} needs {', '.join(missing)}.")
-    base = os.environ.get("AGENTRUN_URL", "").rstrip("/")
+    address = os.environ.get("AGENTRUN_BASE_URL", "").rstrip("/")
     key = os.environ.get("AGENTRUN_API_KEY")
     agent = os.environ.get("${env}")
-    if not base or not key or not agent:
-        raise RuntimeError("Set AGENTRUN_URL, AGENTRUN_API_KEY and ${env} to run the ${s.key} agent.")
-    run = _call("POST", f"{base}/v2/agents/{agent}/runs", key, {"input": fields})
+    if not address or not key or not agent:
+        raise RuntimeError("Set AGENTRUN_BASE_URL, AGENTRUN_API_KEY and ${env} to run the ${s.key} agent.")
+    # The address with or without /v2, as AgentRun's own clients and CLI take AGENTRUN_BASE_URL.
+    try:
+        url = urllib.parse.urlsplit(address)
+    except ValueError:
+        url = None
+    if url is None or url.scheme not in ("http", "https") or not url.netloc:
+        raise RuntimeError("AGENTRUN_BASE_URL must be an http or https URL, like https://agentrun.example.com/v2.")
+    # A user, a password or a query may be a key, and an error may print the whole URL: AgentRun's SDK takes none of them,
+    # nor a fragment, and neither does this, naming the origin alone.
+    if "@" in url.netloc or "?" in address or "#" in address:
+        host = url.netloc.rpartition("@")[2].lower()
+        raise RuntimeError(f"AGENTRUN_BASE_URL takes no user, password, query or fragment, like https://agentrun.example.com/v2: {url.scheme}://{host}")
+    base = address if "v2" in url.path.split("/") else f"{address}/v2"
+    run = _call("POST", f"{base}/agents/{agent}/runs", key, {"input": fields})
     until = time.monotonic() + timeout_s
     while run.get("status") not in _ENDED:
         if time.monotonic() > until:
             raise TimeoutError(f"The ${s.key} agent's run {run.get('run_id')} did not end in time.")
         time.sleep(1.5)
-        run = _call("GET", f"{base}/v2/runs/{run['run_id']}", key)
+        run = _call("GET", f"{base}/runs/{run['run_id']}", key)
     output = (run.get("result") or {}).get("output")
     if run.get("status") != "completed" or not output:
         raise RuntimeError(f"The ${s.key} agent's run {run.get('run_id')} ended {run.get('status')}.")
@@ -471,11 +523,14 @@ Added by AgentRun's agent scout from a scan of ${repo}${commit ? ` at ${commit.s
 
 Start a run, then read it until its \`status\` is \`completed\`; the answer is its \`result.output\`.
 
+\`AGENTRUN_BASE_URL\` is the AgentRun server's API, ending in \`/v2\`, like \`https://agentrun.example.com/v2\`: the value
+the pull request that added this file gives, and the one the server prints when it starts.
+
 \`\`\`sh
-curl -sS -X POST "$AGENTRUN_URL/v2/agents/$${env}/runs" \\
+curl -sS -X POST "$AGENTRUN_BASE_URL/agents/$${env}/runs" \\
   -H "authorization: Bearer $AGENTRUN_API_KEY" -H "content-type: application/json" \\
   -d '${JSON.stringify({ input: example }).replace(/'/g, "'\\''")}'
-curl -sS "$AGENTRUN_URL/v2/runs/<run_id>" -H "authorization: Bearer $AGENTRUN_API_KEY"
+curl -sS "$AGENTRUN_BASE_URL/runs/<run_id>" -H "authorization: Bearer $AGENTRUN_API_KEY"
 \`\`\`
 
 | Answer field | Type | What it holds |
@@ -516,8 +571,8 @@ The app's own code is not changed: nothing calls the agent until you wire it in.
 
 | Variable | Value |
 | --- | --- |
-| \`AGENTRUN_URL\` | ${at.publicUrl ? `\`${at.publicUrl}\`` : "your AgentRun server's address"} |
-| \`AGENTRUN_API_KEY\` | an API key of that server: keep it in your secrets, never in the repository |
+| \`AGENTRUN_BASE_URL\` | ${at.publicUrl ? `\`${at.publicUrl.replace(/\/+$/, "")}/v2\`` : "your AgentRun server's address, ending in `/v2`"} |
+| \`AGENTRUN_API_KEY\` | an API key of that server, made in its console under ${at.publicUrl ? `[Settings → AgentRun API keys](${at.publicUrl.replace(/\/+$/, "")}${API_KEYS_PAGE})` : "Settings → AgentRun API keys"} and shown once: keep it in your secrets, never in the repository |
 | \`${agentVariable(s.key)}\` | \`${at.agentId}\` |
 
 The agent is already made on the AgentRun server as \`${at.agentId}\`, from these same files: try it there before you merge.
@@ -709,11 +764,25 @@ export class Suggestions {
     };
   }
 
-  /** POST /v2/suggestions/scans: a scan of `repo` started (or the one still running answered). */
+  /** POST /v2/suggestions/scans: a scan of `repo` started (or the one still running answered). With `start: "host"` the
+   *  row is reserved and the scout and its run's input answered, with nothing started: the host starts that run and
+   *  binds it, sending `run_id` with the reservation's `scan`, or releases it, sending the `scan` alone. */
   async scan(body: Json): Promise<{ status: 200 | 202; body: Json }> {
-    const issues = unknownFields(body, ["repo"]);
+    const issues = unknownFields(body, ["repo", "start", "run_id", "scan"]);
     if (issues.length) throw invalid(issues);
     const repo = repoOf(body.repo);
+    const host = body.start !== undefined;
+    if (host && body.start !== "host") throw invalid([{ field: "start", reason: "not_an_option", message: 'start is "host": the host starts the scan\'s run, then binds it' }]);
+    if (host || body.run_id !== undefined || body.scan !== undefined) {
+      const runId = text(body.run_id, 1, 200);
+      const token = text(body.scan, 1, 200);
+      if (host ? body.run_id !== undefined || body.scan !== undefined : !token || (body.run_id !== undefined && !runId)) {
+        throw invalid([{ field: host ? "start" : token ? "run_id" : "scan", reason: "invalid", message: 'a scan is reserved (start: "host"), then bound (run_id with the reservation\'s scan) or released (its scan alone)' }]);
+      }
+      if (!host) return runId ? this.bind(repo, runId, token!) : this.releaseScan(repo, token!);
+    } else if (this.deps.hostStarts?.()) {
+      throw new ApiError("agent_not_runnable", `This server's host starts a workspace's runs: reserve the scan of ${repo} with start: "host", start its run, then bind it.`);
+    }
     const key = scanKey(repo);
     // The repository's row is reserved (`starting`) before anything is started, in the store every server shares: two
     // scans sent at once start one run, and the other is told it is starting or answered with the one running.
@@ -740,6 +809,12 @@ export class Suggestions {
             ? ["", "Already decided on this repository: never suggest these again, nor the same idea under another key or title.", ...decided.map((item) => `- ${item.key}: ${item.suggestion.title} (${item.status})`)]
             : []),
         ].join("\n");
+        if (host) {
+          // The claim names its scout, which the bind checks the run against; an unbound claim lapses as any other.
+          const hosted = { ...claim, starting: { ...claim.starting, agent_id: agentId } };
+          if (!(await this.deps.settings.replaceIf(key, claim, hosted))) throw new ApiError("home_busy", `The scan of ${repo} kept changing while it started: send it again.`);
+          return { status: 200, body: { repo, agent_id: agentId, input: { content }, scan: claim.starting.by, status: "starting" } };
+        }
         const runId = await this.deps.startScan(agentId, content);
         scan = { repo, run_id: runId, agent_id: agentId, started_at: this.now() };
       } catch (error) {
@@ -764,7 +839,45 @@ export class Suggestions {
     throw new ApiError("home_busy", `The scan of ${repo} kept changing while it started: send it again.`);
   }
 
-  /** GET /v2/suggestions/{id}: the suggestion whole, the files a create would add (rendered now), and whether this
+  /** A host-started run bound to the scan reserved under `token`: one run of the claim's scout, while the claim is held.
+   *  Any other bind is the one 404, whose words name only what was sent, so a run of another workspace reads as none. */
+  private async bind(repo: string, runId: string, token: string): Promise<{ status: 202; body: Json }> {
+    const key = scanKey(repo);
+    const missing = () => new ApiError("not_found", `No reserved scan of ${repo} takes run ${runId}.`);
+    const answer = (scan: Partial<Scan>) => ({ status: 202 as const, body: { repo: scan.repo ?? repo, run_id: runId, agent_id: scan.agent_id ?? null, status: "running", already_running: false } });
+    const was = (await this.deps.settings.get(key)) as Partial<Scan> | undefined;
+    if (!isObject(was)) throw missing();
+    if (was.run_id === runId && was.bound === token) return answer(was);
+    const claim = was.starting;
+    if (!isObject(claim) || claim.by !== token || typeof claim.agent_id !== "string" || !this.held(claim, SCAN_CLAIM_MS)) throw missing();
+    if (!(await this.deps.scoutRun(runId, claim.agent_id))) throw missing();
+    const scan: Scan = { repo: was.repo ?? repo, run_id: runId, agent_id: claim.agent_id, started_at: this.now(), bound: token };
+    if (!(await this.deps.settings.replaceIf(key, was, scan))) {
+      // Another bind of this claim won: the same one answers alike, any other is refused.
+      const now = (await this.deps.settings.get(key)) as Partial<Scan> | undefined;
+      if (isObject(now) && now.run_id === runId && now.bound === token) return answer(now);
+      throw missing();
+    }
+    this.used("suggestions_scanned");
+    return answer(scan);
+  }
+
+  /** The reservation held under `token` given up before its run was bound, so the next scan of `repo` reserves at once
+   *  instead of waiting out the claim: the row goes back as it was before the reservation. Another token, a lapsed claim
+   *  or a bound one is the one 404, which names only the repository. */
+  private async releaseScan(repo: string, token: string): Promise<{ status: 200; body: Json }> {
+    const key = scanKey(repo);
+    const missing = () => new ApiError("not_found", `No reserved scan of ${repo} is held under that scan.`);
+    const was = (await this.deps.settings.get(key)) as (Partial<Scan> & { repo?: string }) | undefined;
+    const claim = isObject(was) ? was.starting : undefined;
+    if (!isObject(was) || !isObject(claim) || claim.by !== token || !this.held(claim, SCAN_CLAIM_MS)) throw missing();
+    const { starting: _claim, ...before } = was;
+    const released = typeof before.run_id === "string" ? await this.deps.settings.replaceIf(key, was, before) : await this.deps.settings.removeIf(key, was);
+    if (!released) throw missing();
+    return { status: 200, body: { repo: was.repo ?? repo, status: "released" } };
+  }
+
+  /** GET /v2/suggestions/{id}:the suggestion whole, the files a create would add (rendered now), and whether this
    *  server's GitHub App can open its pull request (read from GitHub now), with what to do when it can't. */
   async get(id: string, signal?: AbortSignal, name?: string): Promise<Json> {
     if (name !== undefined && !(name.trim().length >= 3 && name.trim().length <= 60)) throw invalid([{ field: "name", reason: "invalid", message: "name is the agent's name: 3 to 60 characters" }]);

@@ -4,7 +4,9 @@
 // Concurrent callers in one process share one build; a failure is never kept, so the next call tries again. The words
 // say what happened and the next step, and hold none of Docker's output.
 import assert from "node:assert/strict";
+import { ChildProcess } from "node:child_process";
 import { createHash } from "node:crypto";
+import { readFileSync } from "node:fs";
 import { test } from "node:test";
 import * as index from "../dist/index.js";
 import * as image from "../dist/docker/image.js";
@@ -12,7 +14,7 @@ import { create, DockerProvider } from "../dist/docker.js";
 import { createProvider, DOCKER_ENV, settingsFromEnv } from "../dist/conformance/docker.js";
 import { alive, fakeImageDocker, until } from "./fake-image-docker.mjs";
 
-const { DEFAULT_DOCKER_IMAGE, DOCKER_RECIPE, DOCKER_RECIPE_HAS, ensureImage, IMAGE_REPOSITORY, IMAGE_TIMEOUT_MS, RECIPE_LABEL, recipeHash, recipeTag } = index;
+const { DEFAULT_DOCKER_IMAGE, DOCKER_NODE_SHA256, DOCKER_NODE_VERSION, DOCKER_RECIPE, DOCKER_RECIPE_HAS, ensureImage, IMAGE_REPOSITORY, IMAGE_TIMEOUT_MS, RECIPE_LABEL, recipeHash, recipeTag } = index;
 
 const RECIPE = "FROM alpine:3.20\nRUN echo one > /one\n";
 const HASH = createHash("sha256").update(RECIPE).digest("hex");
@@ -43,13 +45,32 @@ test("the names: the repository, the label and the bound; no env setting of its 
 	assert.equal(recipeTag(RECIPE), TAG);
 });
 
-test("the default recipe is serve's box recipe, moved: python:3.12-slim pinned by its digest, one FROM, git, curl, nodejs, npm, ripgrep and socat from apt; its tag is DEFAULT_DOCKER_IMAGE", () => {
+test("the default recipe is serve's box recipe, moved: python:3.12-slim pinned by its digest, one FROM, git, curl, ripgrep and socat from apt, Node from nodejs.org; its tag is DEFAULT_DOCKER_IMAGE", () => {
 	assert.match(DOCKER_RECIPE, /^FROM python:3\.12-slim@sha256:[0-9a-f]{64}\n/, "the base pinned by its digest");
 	assert.equal([...DOCKER_RECIPE.matchAll(/^FROM /gm)].length, 1, "one FROM");
-	assert.match(DOCKER_RECIPE, /apt-get install -y --no-install-recommends git curl ca-certificates nodejs npm ripgrep socat \\\n && rm -rf \/var\/lib\/apt\/lists\/\*\n$/);
+	assert.match(DOCKER_RECIPE, /\nRUN apt-get update \\\n && DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends git curl ca-certificates xz-utils ripgrep socat \\\n && rm -rf \/var\/lib\/apt\/lists\/\*\nRUN /);
 	assert.equal(DOCKER_RECIPE_HAS, "python, git, curl, node, npm, rg", "serve's words for it, unchanged");
 	assert.equal(DEFAULT_DOCKER_IMAGE, recipeTag(DOCKER_RECIPE));
 	assert.match(DEFAULT_DOCKER_IMAGE, /^agentrun-computer:[0-9a-f]{12}$/);
+});
+
+test("the default recipe's Node is the server image's release, checked against its sha256 for each architecture before it is unpacked, the same as the box image's and the media image's", () => {
+	const serve = readFileSync(new URL("../../serve/docker/Dockerfile", import.meta.url), "utf8");
+	assert.equal(DOCKER_NODE_VERSION, serve.match(/^ARG NODE_VERSION=(\S+)$/m)?.[1], "the server image's Node");
+	for (const sum of Object.values(DOCKER_NODE_SHA256)) assert.match(sum, /^[0-9a-f]{64}$/);
+	assert.ok(DOCKER_RECIPE.includes(`amd64) arch=x64; sum=${DOCKER_NODE_SHA256.amd64} ;;`), "x64's tarball on amd64");
+	assert.ok(DOCKER_RECIPE.includes(`arm64) arch=arm64; sum=${DOCKER_NODE_SHA256.arm64} ;;`), "arm64's on arm64");
+	assert.ok(DOCKER_RECIPE.includes(`curl -fsSLo "/tmp/$file" "https://nodejs.org/dist/v${DOCKER_NODE_VERSION}/$file"`));
+	const summed = DOCKER_RECIPE.indexOf('echo "$sum  /tmp/$file" | sha256sum -c -;');
+	const unpacked = DOCKER_RECIPE.indexOf('tar -xJf "/tmp/$file" -C /usr/local --strip-components=1 --no-same-owner;');
+	assert.ok(summed > 0 && summed < unpacked, "checked before unpacked");
+	assert.match(DOCKER_RECIPE, /node --version; npm --version\n$/, "the build fails without node and npm");
+	const box = readFileSync(new URL("../box/install.sh", import.meta.url), "utf8");
+	assert.match(box, new RegExp(`^NODE_VERSION=${DOCKER_NODE_VERSION.replace(/\./g, "\\.")}$`, "m"));
+	assert.match(box, new RegExp(`^NODE_SHA256_AMD64=${DOCKER_NODE_SHA256.amd64}$`, "m"));
+	assert.match(box, new RegExp(`^NODE_SHA256_ARM64=${DOCKER_NODE_SHA256.arm64}$`, "m"));
+	const media = readFileSync(new URL("../media/Dockerfile", import.meta.url), "utf8");
+	assert.ok(media.includes(`amd64) arch=x64; sum=${DOCKER_NODE_SHA256.amd64} ;;`) && media.includes(`https://nodejs.org/dist/v${DOCKER_NODE_VERSION}/`));
 });
 
 test("a recipe is built on first use, once, on stdin with no context, tagged with its hash and labelled with it; found again with that hash, it is ready with no build", async () => {
@@ -232,12 +253,27 @@ test("an onWait that aborts its own caller's signal settles that caller as abort
 	const other = "FROM alpine:3.20\nRUN echo seven > /seven\n";
 	fake.mark("build-hold");
 	const alone = new AbortController();
-	const stopped = ensureImage({ recipe: other }, { docker: fake.docker, signal: alone.signal, onWait: () => alone.abort() });
-	assert.deepEqual(await within(stopped), { ok: false, error: { code: "aborted", message: `the wait for ${recipeTag(other)} was aborted, and the build, which no other caller waited on, was stopped` } });
-	await new Promise((resolve) => setTimeout(resolve, 300));
-	assert.equal(fake.calls().filter(([command]) => command === "build").length, 1, "no docker build was started for it");
-	fake.clear("build-hold");
-	assert.deepEqual(await ensureImage({ recipe: other }, { docker: fake.docker }), { ok: true, value: recipeTag(other) }, "the next call builds it");
+	// Each docker this process starts, recorded as it is started: a build started and killed at once may never get to
+	// write its line to the fake's log, so the log alone cannot say that none was. The record runs until the flight is
+	// provably over: the next call of this recipe, with the build let go, starts a flight of its own and must start
+	// exactly one build, so a build recorded beyond that one, even one started after the stopped caller settled, is the
+	// stopped flight's.
+	const asked = [];
+	const spawn = ChildProcess.prototype.spawn;
+	ChildProcess.prototype.spawn = function (options) {
+		if (options.file === fake.docker) asked.push(options.args.slice(1));
+		return spawn.call(this, options);
+	};
+	try {
+		const stopped = ensureImage({ recipe: other }, { docker: fake.docker, signal: alone.signal, onWait: () => alone.abort() });
+		assert.deepEqual(await within(stopped), { ok: false, error: { code: "aborted", message: `the wait for ${recipeTag(other)} was aborted, and the build, which no other caller waited on, was stopped` } });
+		fake.clear("build-hold");
+		assert.deepEqual(await ensureImage({ recipe: other }, { docker: fake.docker }), { ok: true, value: recipeTag(other) }, "the next call builds it");
+	} finally {
+		ChildProcess.prototype.spawn = spawn;
+	}
+	const inspect = [...INSPECT, recipeTag(other)];
+	assert.deepEqual(asked, [inspect, inspect, BUILD(recipeTag(other), recipeHash(other))], "the stopped flight started its inspect alone; the next call, its inspect and its one build");
 });
 
 test("onWait is told once, before a caller waits on a build or pull, its own or one it joined; never when Docker has the image; a throw from it changes nothing", async () => {
@@ -316,6 +352,8 @@ test("a pull that fails, or passes its bound, says why and the next step, with n
 		message: "the pull of nosuch/box:1 did not finish within 1 s, so it was stopped: run docker pull nosuch/box:1 on this machine, or call again",
 	});
 	assert.ok(Date.now() - started < 10_000);
+	// The stopped pull was recorded as it started, and its docker ends: waited on as such, before its line is counted.
+	await until(() => fake.pulls().length === 5 && !alive(fake.pulls()[4].pid), "the stopped pull's docker to end", 10_000);
 	assert.equal(fake.pulls().length, 5, "a pull past its bound is not tried again within the call");
 });
 

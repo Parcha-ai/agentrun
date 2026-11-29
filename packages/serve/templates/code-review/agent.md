@@ -20,7 +20,7 @@ model:
       harness: pi
       secrets: [OPENROUTER_API_KEY]
       note: "The model this template was tuned and measured on: about 18 cents a review on our own pull requests."
-effort: medium
+effort: low
 # A computer with a shell first, else none. With a shell, bash runs from the run's work folder, where AgentRun has
 # checked out the pull request in repo/ before the first turn (`checkout: pull_request`: its head at ref pr/head, with
 # pr/base and pr/merge-base beside it, fetched read-only by the platform, never by the agent). With none, the agent has

@@ -1,4 +1,4 @@
-// The boxd host: boxd machines (KVM microVMs, Ubuntu 24.04) as a MachineHost, through the host's own @boxd-sh/sdk, of
+// The boxd host: boxd machines (KVM microVMs, Ubuntu 24.04) as a MachineHost, through @boxd-sh/sdk (an optional dependency), of
 // which this file names only the slice it calls (every fact from 0.3.1's dist/*.d.ts) and imports nothing at load.
 // boxd's agent runs every command in a machine, so computerd is a child. The daemon, the bridge, the probe, idempotent
 // create, extend and delete-then-wait-gone are the shared adapter's (./hosted/provider.ts). A desktop starts from a
@@ -7,12 +7,14 @@ import { createHash, randomBytes } from "node:crypto";
 import { BOXD, BOXD_DEFAULT_IMAGE } from "./descriptors/boxd.js";
 import { DEADLINE_LABEL, show } from "./drift.js";
 import { type HostCall, HostError, type HostFacts, type Machine, type MachineHost, type MachineProcess, type MachineRequest } from "./host.js";
-import { CALL_SLACK_MS, codeOfError, orThrow, race, runChecked, until } from "./hosted/process.js";
+import { CALL_SLACK_MS, codeOfError, orThrow, pause, race, runChecked, until } from "./hosted/process.js";
 import { HostedProvider, type HostedOptions, mayHaveMade } from "./hosted/provider.js";
+import { httpsBase } from "./hosted/rest.js";
 import { shellLine } from "./hosted/scripts.js";
 import { dateOf } from "./hosted/values.js";
 import type { CallContext, ComputerSpec, Refusal } from "./provider.js";
 import { type ComputerErrorCode, failFor, ok, type Result } from "./result.js";
+import { vendorSdk } from "./vendor-sdk.js";
 
 /** A machine as the SDK reports it (Machine, models.d.ts), as far as this host reads it. */
 export interface BoxdMachine {
@@ -76,7 +78,7 @@ export interface BoxdProviderOptions extends HostedOptions {
 	org?: string;
 	/** "fra", "nyc", ... Unset: the API's home region. */
 	region?: string;
-	/** Default https://boxd.sh:9443, the SDK's own. */
+	/** https alone; default https://boxd.sh:9443, the SDK's own. */
 	baseUrl?: string;
 	/** A boxd size, both or neither: 1 and 4G, 2 and 8G, 4 and 16G, 8 and 32G. Unset: the org's default. */
 	vcpu?: number;
@@ -85,14 +87,11 @@ export interface BoxdProviderOptions extends HostedOptions {
 
 export type BoxdOptions = Omit<BoxdProviderOptions, "Boxd"> & { Boxd?: BoxdClientClass };
 
-/** Not a literal, so no type checker or bundler resolves the SDK from this package. */
-const BOXD_PACKAGE: string = "@boxd-sh/sdk";
-
 /** A BoxdProvider from its options alone; throws in words when the key is missing, never echoing one. */
 export async function create(options: BoxdOptions): Promise<BoxdProvider> {
 	const { apiKey, Boxd: given, ...rest } = options ?? ({} as BoxdOptions);
 	if (typeof apiKey !== "string" || apiKey === "") throw new Error("options.apiKey, the boxd API key, is required: the provider reads no environment, so the caller passes it");
-	const Boxd = given ?? ((await import(BOXD_PACKAGE)) as { Boxd: BoxdClientClass }).Boxd;
+	const Boxd = given ?? (await vendorSdk<{ Boxd: BoxdClientClass }>(BOXD.label, "@boxd-sh/sdk")).Boxd;
 	return new BoxdProvider({ ...rest, apiKey, Boxd });
 }
 
@@ -119,17 +118,34 @@ const STATES: Readonly<Record<string, Machine["state"]>> = {
 	...{ hibernated: "stopped", stopped: "stopped", failed: "gone", destroyed: "gone" },
 };
 
+/** Mozilla's APT signing key (fingerprint 35BAA0B33E9EB396F59CA838C0BA5CE6DC6315A3), where the recipe keeps it, and its sha256. */
+const MOZILLA_KEY = "/etc/apt/keyrings/packages.mozilla.org.asc";
+const MOZILLA_KEY_SHA256 = "3ecc63922b7795eb23fdc449ff9396f9114cb3cf186d6f5b53ad4cc3ebfbb11f";
+
 /**
- * What a desktop needs that boxd's own image lacks: a stock app, Xfce's text editor (mousepad, from Ubuntu's universe),
- * its desktop file checked, run as root on a build machine of boxd's own image. Xvfb is the image's already. The
- * snapshot's name carries this line's hash, so a new line is a new snapshot.
+ * What a desktop needs that boxd's own image lacks (Xvfb, xdotool and Thunar are the image's already): Xfce's text
+ * editor and terminal (mousepad and xfce4-terminal, from Ubuntu's universe) and Firefox ESR, from Mozilla's APT
+ * repository, since Ubuntu 24.04's firefox is a snap and a microVM runs no snapd. Mozilla's key is held to its sha256
+ * before apt reads anything it signs. That origin is pinned before its source is written, so apt never reads it
+ * unpinned: firefox-esr and its own firefox-esr-* packages at 500, every other package from it at -1 (never installed),
+ * so it can never replace or downgrade a distro package. Each program and desktop file is checked. Run as root on a
+ * build machine of boxd's own image, with no single quote in it (it goes in one pair). The snapshot's name carries this
+ * recipe's hash, so a new recipe is a new snapshot.
  */
 const DESKTOP_RECIPE = [
 	"set -e",
 	"export DEBIAN_FRONTEND=noninteractive",
 	"apt-get update -qq",
-	"apt-get install -y -qq --no-install-recommends mousepad >/dev/null",
-	'test -f /usr/share/applications/org.xfce.mousepad.desktop || { echo "mousepad brought no org.xfce.mousepad.desktop" >&2; exit 1; }',
+	"apt-get install -y -qq --no-install-recommends ca-certificates curl >/dev/null",
+	"install -d -m 0755 /etc/apt/keyrings",
+	`curl -fsSL https://packages.mozilla.org/apt/repo-signing-key.gpg -o ${MOZILLA_KEY}`,
+	`echo "${MOZILLA_KEY_SHA256}  ${MOZILLA_KEY}" | sha256sum -c --quiet - || { echo "the APT signing key from packages.mozilla.org is not the one this recipe pins" >&2; exit 1; }`,
+	'printf "Package: firefox-esr*\\nPin: origin packages.mozilla.org\\nPin-Priority: 500\\n\\nPackage: *\\nPin: origin packages.mozilla.org\\nPin-Priority: -1\\n" > /etc/apt/preferences.d/mozilla',
+	`echo "deb [signed-by=${MOZILLA_KEY}] https://packages.mozilla.org/apt mozilla main" > /etc/apt/sources.list.d/mozilla.list`,
+	"apt-get update -qq",
+	"apt-get install -y -qq --no-install-recommends mousepad xfce4-terminal firefox-esr >/dev/null",
+	'for x in mousepad xfce4-terminal firefox-esr; do command -v "$x" >/dev/null || { echo "the desktop has no $x" >&2; exit 1; }; done',
+	'for app in org.xfce.mousepad xfce4-terminal firefox-esr; do test -f "/usr/share/applications/$app.desktop" || { echo "the desktop has no desktop file $app.desktop" >&2; exit 1; }; done',
 	"rm -rf /var/lib/apt/lists/*",
 ].join("\n");
 
@@ -143,6 +159,8 @@ const BUILD_TTL_S = 2 * 60 * 60;
 const BUILD_POLL_MS = 2_000;
 /** The most a build machine's cleanup waits for it to read gone. */
 const GONE_MS = 120_000;
+/** The pause before a wait for a machine boxd read not found just after its create, as the SDK's own wait polls. */
+const NOT_YET_MS = 500;
 
 /** The error with words added to its message (one that cannot be written stays as it was): the error is what the caller gets. */
 function withWords(error: unknown, words: string): unknown {
@@ -197,7 +215,8 @@ class BoxdHost implements MachineHost {
 	/**
 	 * An isolated machine (on none of the org's networks) with no standby, which would freeze a quiet computer. Once it is
 	 * ready: nothing out (the allowlist ["none"]) and no hibernation, since boxd's idle timers watch traffic and a computer
-	 * may have none. A step after the machine exists that throws an error the adapter reads as a create that may have made
+	 * may have none. A not found while boxd comes to read the new machine is waited past (#ready). A step after the
+	 * machine exists that throws an error the adapter reads as a create that may have made
 	 * one (mayHaveMade: vendor, timeout) is the adapter's to clean up: it sweeps the request's name, finds this machine and
 	 * deletes it (a timeout's once this call settles). Deleted here first, the sweep would find none and keep listing, and
 	 * delete a second create's machine of the same request instead. A refusal (limit, denied, ...) the adapter reads as a
@@ -218,7 +237,7 @@ class BoxdHost implements MachineHost {
 			deleteAfter: Math.ceil((Date.parse(req.backstopAt) - Date.now()) / 1000),
 		});
 		try {
-			await this.machines.waitUntilReady(made.id, { timeout: ctx.timeoutMs });
+			await this.#ready(made.id, ctx.timeoutMs, ctx.signal);
 			await this.machines.setEgressAllow(made.id, ["none"]);
 			await this.machines.setAutoHibernateTimeout(made.id, 0);
 		} catch (error) {
@@ -226,6 +245,34 @@ class BoxdHost implements MachineHost {
 			throw await this.#unmade(made.id, error);
 		}
 		return { id: made.id };
+	}
+
+	/**
+	 * waitUntilReady on a machine create just answered with, within ms, through boxd's not found: boxd can read such a
+	 * machine as not found for a moment (live creates read "VM not found" about a second in, and a delete by id right
+	 * after read not found too while the machine was there), so a not found is waited past, NOT_YET_MS apart. One still
+	 * not found when ms run out is a timeout: the adapter's sweep by name settles it, where a delete by id would read not
+	 * found and leave it. The first wait takes ms whole, each one after it what is left. A cancel is read before each wait
+	 * (pause ends early on one, it doesn't throw), so none starts after it: an aborted build's wait would otherwise run on
+	 * while its machine is deleted.
+	 */
+	async #ready(id: string, ms: number, signal?: AbortSignal): Promise<void> {
+		const end = Date.now() + ms;
+		let timeout = ms;
+		for (;;) {
+			if (signal?.aborted) throw new HostError("aborted", `the wait for the machine ${id} was aborted`);
+			try {
+				await this.machines.waitUntilReady(id, { timeout });
+				return;
+			} catch (error) {
+				if (codeOf(error) !== "not_found") throw error;
+				if (Date.now() + NOT_YET_MS >= end) {
+					throw new HostError("timeout", `boxd made the machine ${id}, then read it not found until the wait for it ended (${error instanceof Error ? error.message : String(error)})`);
+				}
+				await pause(NOT_YET_MS, signal);
+				timeout = Math.max(1, end - Date.now());
+			}
+		}
 	}
 
 	/** The machine a failed create made, deleted by its id; the step's own error comes back, the delete's outcome in its message. */
@@ -332,7 +379,7 @@ class BoxdHost implements MachineHost {
 		});
 		ids.add(made.id);
 		const ms = Math.max(1, end - Date.now());
-		orThrow(await race(this, this.machines.waitUntilReady(made.id, { timeout: ms }), `the build machine ${made.id}'s start`, ms + CALL_SLACK_MS, signal));
+		orThrow(await race(this, this.#ready(made.id, ms, signal), `the build machine ${made.id}'s start`, ms + CALL_SLACK_MS, signal));
 		const what = `the desktop recipe (mousepad) on the build machine ${made.id}`;
 		await runChecked(this, made.id, ["sudo", "-n", "sh", "-c", DESKTOP_RECIPE], { ms: Math.max(1, end - Date.now()), signal, what });
 		await this.snapshots.create(made.id, name);
@@ -463,7 +510,7 @@ export class BoxdProvider extends HostedProvider {
 		if (Number(rest.daemonUser?.split(":")[0]) === IMAGE_UID) throw new Error(`the daemon user ${rest.daemonUser} is the uid of the machine's own user, whose processes init refuses to run beside; choose another, such as 2510:2510`);
 		const kind = rest.kind === "desktop" ? "desktop" : "linux";
 		if (kind === "desktop" && vcpu !== undefined) throw new Error("a boxd desktop starts from a snapshot, which keeps the size it was captured at: name no vcpu or memory for kind desktop");
-		const client = { apiKey, baseURL: baseUrl, region };
+		const client = { apiKey, baseURL: httpsBase(baseUrl, "the boxd API URL"), region };
 		const { machines, snapshots } = new Boxd({ ...client, timeout: rest.timeouts?.requestMs ?? REQUEST_MS });
 		const creator = new Boxd({ ...client, timeout: rest.timeouts?.createMs ?? CREATE_MS, maxRetries: 0 }).machines;
 		const size = vcpu === undefined ? undefined : { vcpu, memory: memory as string };

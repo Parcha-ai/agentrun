@@ -2,7 +2,8 @@
 // milliseconds (its process group, and the npx command passing it on), as a process manager's stop can (systemd signals
 // every process of the unit), so a repeat within `repeatMs` is that same stop. A later one is a person who wants out
 // now: it stops at once. So does a stop that runs past its deadline, its runs' drain bound and a margin, so a stop
-// never hangs. Either way the cut runs resume on the next start, and the line says so.
+// never hangs. Either way the cut runs resume on the next start, and the line says so. The first signal says one line
+// (stopLine), so a platform's drain or eviction shows in the log even when the stop ends cleanly.
 
 /** What the stop needs: the server's close, what it waits on, the exit (with its code) and where a line goes. The clock
  *  and the timer default to the process's. */
@@ -20,10 +21,16 @@ export const REPEAT_MS = 1_000;
 /** How long past its runs' drain bound a stop may take before it stops at once. */
 export const DEADLINE_MARGIN_MS = 15_000;
 
-/** The handler for SIGINT and SIGTERM. It exits once: 0 when the close ends, 130 when it stops at once. `askedAt`: when
- *  the stop was asked, when earlier than this call (a signal during the start, cli.ts), so a second signal is timed from
- *  the first. */
-export function stopOnSignals(deps: StopDeps, { repeatMs = REPEAT_MS, marginMs = DEADLINE_MARGIN_MS } = {}): (askedAt?: number) => void {
+/** The line a stop's first signal says: its name, the runs it drains and its bound in whole seconds. */
+export function stopLine(signal: NodeJS.Signals, runs: number, boundMs: number): string {
+  if (runs === 0) return `${signal}: stopping, no runs to drain`;
+  return `${signal}: stopping, draining ${runs} ${runs === 1 ? "run" : "runs"} for up to ${Math.ceil(boundMs / 1000)} s`;
+}
+
+/** The handler for SIGINT and SIGTERM, given the signal's name. It exits once: 0 when the close ends, 130 when it stops at
+ *  once. `askedAt`: when the stop was asked, when earlier than this call (a signal during the start, cli.ts), so a second
+ *  signal is timed from the first. */
+export function stopOnSignals(deps: StopDeps, { repeatMs = REPEAT_MS, marginMs = DEADLINE_MARGIN_MS } = {}): (signal: NodeJS.Signals, askedAt?: number) => void {
   const now = deps.now ?? Date.now;
   const setTimer = deps.setTimer ?? ((run: () => void, ms: number) => void setTimeout(run, ms).unref());
   let stopAt: number | undefined;
@@ -38,13 +45,15 @@ export function stopOnSignals(deps: StopDeps, { repeatMs = REPEAT_MS, marginMs =
     const { runs } = deps.stopping();
     end(130, `${why}; runs resume on the next start${runs > 0 ? ` (${runs} ${runs === 1 ? "was" : "were"} running)` : ""}`);
   };
-  return (askedAt?: number) => {
+  return (signal: NodeJS.Signals, askedAt?: number) => {
     if (stopAt !== undefined) {
       if (now() - stopAt >= repeatMs) stopNow("stopping now");
       return;
     }
     stopAt = askedAt ?? now();
-    setTimer(() => stopNow("the stop passed its deadline, stopping now"), deps.stopping().boundMs + marginMs);
+    const { runs, boundMs } = deps.stopping();
+    deps.say(stopLine(signal, runs, boundMs));
+    setTimer(() => stopNow("the stop passed its deadline, stopping now"), boundMs + marginMs);
     void deps.close().then(() => end(0));
   };
 }

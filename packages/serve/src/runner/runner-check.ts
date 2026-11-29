@@ -23,13 +23,13 @@ import { TOOL_KEY_ROWS } from "../key-words.js";
 import { PRIVATE_HOSTS_ENV } from "../mcp-private-hosts.js";
 import { HARNESS_MODULES_SETTING, HARNESS_RECIPES_SETTING } from "../harness-table.js";
 import { GATEWAY_IDS_ENV } from "../model-gateway.js";
-import { BOX_CPUS_ENV, BOX_MEMORY_ENV, BOX_PIDS_ENV, MCP_ALLOW_LOOPBACK_ENV } from "../start-switches.js";
+import { BOX_CPUS_ENV, BOX_MAX_TUNNELS_ENV, BOX_MEMORY_ENV, BOX_PIDS_ENV, MCP_ALLOW_LOOPBACK_ENV } from "../start-switches.js";
 import { DOCKER_IMAGE_ENV } from "../box-image.js";
 import { type Interfaces, RunnerLiveRefused, runnerLiveOf } from "../live-reach.js";
 import { bootSealKey } from "../seal-key.js";
 import { SECRET_NAMES } from "../secrets.js";
 import type { Settings, Store } from "../store/store.js";
-import { SEAL_KEY_ENV } from "../tool-keys.js";
+import { notASealKey, SEAL_KEY_ENV, sealKeyOf } from "../tool-keys.js";
 import { LAUNCH_HOOK_SECRET_ENV } from "../trigger-launch-hook.js";
 
 /** The store.settings key a server keeps the names of its run-facing environment under at each start: `{ v: 1, names }`. */
@@ -69,12 +69,13 @@ const FIXED: ReadonlySet<string> = new Set([
   HARNESS_MODULES_SETTING,
   // And the harness recipes it runs (harness-table.ts), for the same reason.
   HARNESS_RECIPES_SETTING,
-  // A Docker computer's image and size (box-image.ts, workspace/computer-deps.ts dockerLimitsOf): read where the run's
-  // computer starts, the runner.
+  // A Docker computer's image, size and egress proxy cap (box-image.ts, workspace/computer-deps.ts dockerLimitsOf and
+  // boxMaxTunnelsOf): read where the run's computer starts, the runner.
   DOCKER_IMAGE_ENV,
   BOX_CPUS_ENV,
   BOX_MEMORY_ENV,
   BOX_PIDS_ENV,
+  BOX_MAX_TUNNELS_ENV,
 ].filter((name) => !NOT_RUN_FACING.has(name)));
 
 /** Whether `name` is one a run's claim reads from its runner's environment (FIXED, or an upstream's address). */
@@ -193,6 +194,9 @@ export async function checkRunnerEnv(options: RunnerEnvCheckOptions): Promise<Ch
       } catch (error) {
         rows.push({ state: given ? "bad" : "missing", name: SEAL_KEY_ENV, why: (error as Error)?.message ?? String(error) });
       }
+    } else if (given && !sealKeyOf(given)) {
+      // A key's shape needs no store: one that is not a key is bad here as the start refuses it, by length, never its value.
+      rows.push({ state: "bad", name: SEAL_KEY_ENV, why: `set, but ${notASealKey(given)}` });
     } else rows.push(given ? { state: "skipped", name: SEAL_KEY_ENV, why: "set, and not checked against the store, which did not open" } : { state: "missing", name: SEAL_KEY_ENV, why: "the seal key the store's secrets are sealed under: unset" });
 
     const names = store ? await serverRunEnv(store) : undefined;

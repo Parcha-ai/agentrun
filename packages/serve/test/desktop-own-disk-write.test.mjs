@@ -1,0 +1,212 @@
+// A desktop the run's folder is not mounted in (RunTools.apart): a hosted console run's desktop is launched with exec
+// off, so runTools takes exec and processes out of the agent's card (agentsOwn) and nothing mounts the folder there, while
+// the card keeps `files`. A file the computer writes then lands on the desktop's own disk, never in the run's files (what
+// the user gets), so its answer says so, in the words the model is told once in its run (computerFilesNote's): the
+// listed or nested computer_op's answer (bindTools), and a finished script's answer ahead of its own output, since a
+// script's computer.files.write answers nothing (codemode, JavaScript and Python). A desktop that mounts the folder (exec
+// on, its provider mounting it) answers as ever. Nothing is refused and no byte is moved: the file stays where it went.
+//
+// The computer's files group has one op that makes or changes a file (the surface's files.write); files.read,
+// files.list and files.stat change nothing. The computer is a loopback fake whose /workspace is a host folder: nothing
+// leaves this process.
+import assert from "node:assert/strict";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { after, test } from "node:test";
+import { BACKGROUND_CONTEXT as ctx } from "@earendil-works/chord/context";
+import { readBackOf } from "@parcha/agentrun-computer";
+import { HOST_RESULT_MAX_CHARS } from "@parcha/agentrun-kernel";
+import { boundTo } from "@parcha/agentrun-kernel/process";
+import { localWorkspace, runTools } from "../dist/workspace/index.js";
+import { fakeComputer } from "./workspace-fake-computer.mjs";
+
+const { metaTools } = await import("../dist/runner/meta-tools.js");
+
+const dirs = [];
+after(() => {
+  for (const dir of dirs) rmSync(dir, { recursive: true, force: true });
+});
+function scratch(label) {
+  const dir = realpathSync(mkdtempSync(join(process.env.TMPDIR ?? tmpdir(), `own-disk-${label}-`)));
+  dirs.push(dir);
+  const root = join(dir, "work");
+  mkdirSync(root);
+  return root;
+}
+const call = (tools, name, args) => tools.find((tool) => tool.name === name).call(args, { callId: `c-${name}-${Math.random()}`, signal: new AbortController().signal });
+const op = (tools, name, args = {}) => call(tools, "computer_op", { op: name, args });
+// A Linux desktop's groups as its hello gives them; exec off takes exec and processes out of the agent's card.
+const DESKTOP_GROUPS = ["exec", "files", "processes", "screen", "input.pointer", "input.keys", "apps"];
+const hello = { protocol: "0.2", version: "0", os: "linux", kind: "desktop", arch: "amd64", groups: DESKTOP_GROUPS };
+const PNG = Buffer.from("iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNk+M9QDwADhgGAWjR9awAAAABJRU5ErkJggg==", "base64");
+/** A loopback desktop whose /workspace is the host folder `disk`, with a screen. */
+function desktop(disk) {
+  const computer = fakeComputer(disk);
+  computer.overrides["screen.shot"] = () => ({ id: "s1", size: PNG.length, data: PNG.toString("base64"), eof: true, width: 1280, height: 800, scale: 1 });
+  computer.overrides["apps.list"] = () => ({ apps: [], foreground: null });
+  return computer;
+}
+const NAME = "report-desktop.txt";
+const DATA = "marker report-desktop ok\n";
+const PLAIN = `wrote /workspace/${NAME}`;
+/** What a write on the desktop's own disk is told, ahead of what the run is told to do instead. */
+const OWN_DISK = `${PLAIN} on the desktop's own disk: not in this run's files, so the user won't get it.`;
+/** computerFilesNote's words for a run that may write a file and has computer_screenshot. */
+const KEEP = "Keep anything the user should get in the run's files, the folder your file tools work on; computer_screenshot with save_as saves the screen there as a PNG.";
+/** computerFilesNote's words for a run with no write. */
+const NO_WRITE = "Screenshots can't be saved to the run's files here (write isn't offered): put what you found in your answer.";
+/** Any of the words that say a file is not in the run's files. */
+const NOT_RUN_FILES = /own disk|not in this run's files|won't get it|not this run's files/;
+
+/** The run on a desktop that mounts its folder (exec on, its provider mounting it: the desktop's /workspace is the run's
+ *  folder), and the run on a desktop with exec off, whose own disk is a folder of its own. */
+async function mounted() {
+  const runFolder = scratch("mounted-run");
+  const run = await runTools(localWorkspace(runFolder), { kind: "desktop", computer: desktop(runFolder), hello, check: { readBackOf } }, { mode: 1, context: ctx });
+  assert.equal(run.apart, undefined, "the folder is mounted in the desktop");
+  return { run, runFolder };
+}
+async function execOff() {
+  const runFolder = scratch("exec-off-run");
+  const desktopDisk = scratch("exec-off-desktop-disk");
+  const run = await runTools(localWorkspace(runFolder), { kind: "desktop", computer: desktop(desktopDisk), hello, check: { readBackOf }, exec: false }, { mode: 1, context: ctx });
+  assert.equal(run.apart?.kind, "desktop", "exec off: the run's folder is not mounted in the desktop");
+  assert.ok(run.hands.computer.groups.includes("files"), "the agent's card still offers files, on the desktop's own disk");
+  return { run, runFolder, desktopDisk };
+}
+
+/** The run's codemode over `tools`, with the run's computer as a script gets it bound, each nested call the run's own
+ *  host tool called as a session calls it. */
+function codemodeOver(run, tools) {
+  const codemode = metaTools({ tools: () => tools, granted: async () => true, codemode: true, discovery: { search: false, call: false }, computer: run.computer }).find((tool) => tool.name === "codemode");
+  const nested = {
+    call: async (name, args, key) => ({ fresh: true, ...(await tools.find((tool) => tool.name === name).call(args, { callId: key, signal: new AbortController().signal })) }),
+    memo: async (_key, value) => value,
+  };
+  return (script, language = "javascript") => codemode.call({ script, language }, { signal: new AbortController().signal, nested });
+}
+const JS_SCRIPT = `await computer.files.write('/workspace/${NAME}', ${JSON.stringify(DATA)});\nreturn 'saved';`;
+const PY_SCRIPT = `await tools.computer_op(op="files.write", args={"path": "/workspace/${NAME}", "data": ${JSON.stringify(DATA)}})\nreturn "saved"`;
+
+test("on a desktop that mounts the run's folder, computer_op's files.write lands in the run's files and answers as ever, byte for byte, with none of the not-run-files words", async () => {
+  const { run, runFolder } = await mounted();
+  const tools = run.hostTools(run.kindTools, { writes: true });
+  const wrote = await op(tools, "files.write", { path: `/workspace/${NAME}`, data: DATA });
+  assert.equal(wrote.isError, false, wrote.text);
+  assert.equal(wrote.text, PLAIN);
+  assert.doesNotMatch(wrote.text, NOT_RUN_FILES);
+  assert.equal(readFileSync(join(runFolder, NAME), "utf8"), DATA, "the run's files hold it");
+  await run.end();
+});
+
+test("on a desktop that mounts the run's folder, a finished script that writes a file answers what it showed, byte for byte, in JavaScript and in Python", async () => {
+  const { run, runFolder } = await mounted();
+  const script = codemodeOver(run, run.hostTools(run.kindTools, { writes: true }));
+  const js = await script(JS_SCRIPT);
+  assert.equal(js.isError, undefined, js.text);
+  assert.equal(js.text, "saved");
+  rmSync(join(runFolder, NAME));
+  const py = await script(PY_SCRIPT, "python");
+  assert.equal(py.isError, undefined, py.text);
+  assert.equal(py.text, "saved");
+  assert.equal(readFileSync(join(runFolder, NAME), "utf8"), DATA, "the run's files hold it");
+  await run.end();
+});
+
+test("on a desktop with exec off, computer_screenshot's save_as lands in the run's files", async () => {
+  const { run, runFolder } = await execOff();
+  const shot = await call(run.hostTools(run.kindTools, { writes: true }), "computer_screenshot", { save_as: "report-desktop.png" });
+  assert.equal(shot.isError, false, shot.text);
+  assert.ok(existsSync(join(runFolder, "report-desktop.png")), "the png is in the run's files");
+  await run.end();
+});
+
+test("on a desktop with exec off, computer_op's files.write lands on the desktop's own disk and says so: not in this run's files, and where the user's files go", async () => {
+  const { run, runFolder, desktopDisk } = await execOff();
+  const wrote = await op(run.hostTools(run.kindTools, { writes: true }), "files.write", { path: `/workspace/${NAME}`, data: DATA });
+  assert.equal(wrote.isError, false, wrote.text);
+  assert.equal(existsSync(join(runFolder, NAME)), false, "the run's files never get it");
+  assert.equal(readFileSync(join(desktopDisk, NAME), "utf8"), DATA, "it is on the desktop's own disk, as written");
+  assert.equal(wrote.text, `${OWN_DISK} ${KEEP}`);
+  await run.end();
+});
+
+test("on a desktop with exec off, in a run that may not write a file, computer_op's files.write says it is not in this run's files, in computerFilesNote's words for a run with no write", async () => {
+  const { run, desktopDisk } = await execOff();
+  const wrote = await op(run.hostTools(run.kindTools), "files.write", { path: `/workspace/${NAME}`, data: DATA });
+  assert.equal(wrote.isError, false, wrote.text);
+  assert.ok(existsSync(join(desktopDisk, NAME)), "it is on the desktop's own disk");
+  assert.equal(wrote.text, `${OWN_DISK} ${NO_WRITE}`);
+  await run.end();
+});
+
+test("on a desktop with exec off, computer_op's files.read, files.list and files.stat answer as ever: they change no file", async () => {
+  const { run } = await execOff();
+  const tools = run.hostTools(run.kindTools, { writes: true });
+  await op(tools, "files.write", { path: `/workspace/${NAME}`, data: DATA });
+  const read = await op(tools, "files.read", { path: `/workspace/${NAME}` });
+  assert.equal(read.text, DATA);
+  for (const [name, path] of [["files.list", "/workspace"], ["files.stat", `/workspace/${NAME}`]]) {
+    const answer = await op(tools, name, { path });
+    assert.equal(answer.isError, false, answer.text);
+    assert.doesNotMatch(answer.text, NOT_RUN_FILES, `${name} answers as ever`);
+  }
+  await run.end();
+});
+
+test("on a desktop with exec off, a finished script's answer tells the file it wrote ahead of its own output, each path once, in JavaScript and in Python", async () => {
+  const { run, runFolder, desktopDisk } = await execOff();
+  const script = codemodeOver(run, run.hostTools(run.kindTools, { writes: true }));
+  const write = `await computer.files.write('/workspace/${NAME}', ${JSON.stringify(DATA)});`;
+  const js = await script(`${write}\n${write}\nreturn 'saved';`);
+  assert.equal(js.isError, undefined, js.text);
+  assert.equal(js.text, `${OWN_DISK} ${KEEP}\nsaved`, "the write's words, once for its one path, then the script's output");
+  const py = await script(PY_SCRIPT, "python");
+  assert.equal(py.isError, undefined, py.text);
+  assert.equal(py.text, `${OWN_DISK} ${KEEP}\nsaved`);
+  assert.equal(existsSync(join(runFolder, NAME)), false, "the run's files never get it");
+  assert.ok(existsSync(join(desktopDisk, NAME)), "it is on the desktop's own disk");
+  await run.end();
+});
+
+test(`on a desktop with exec off, a script whose own output alone runs past the bound keeps the write's words through the cut, at ${HOST_RESULT_MAX_CHARS} characters and at a small window's bound, finished or failed, in JavaScript and in Python`, async () => {
+  const { run } = await execOff();
+  const script = codemodeOver(run, run.hostTools(run.kindTools, { writes: true }));
+  const write = `await computer.files.write('/workspace/${NAME}', ${JSON.stringify(DATA)});`;
+  const pyWrite = PY_SCRIPT.replace('\nreturn "saved"', "");
+  const LONG = HOST_RESULT_MAX_CHARS + 10_000;
+  const answers = {
+    "finished JavaScript": await script(`${write}\nreturn 'x'.repeat(${LONG});`),
+    "finished Python": await script(`${pyWrite}\nreturn "x" * ${LONG}`, "python"),
+    "failed JavaScript": await script(`${write}\nconsole.log('x'.repeat(${LONG}));\nthrow new Error('then it broke');`),
+    // Python's print stops at the host's bound itself: under it here, past the small window's.
+    "failed Python": await script(`${pyWrite}\nprint("x" * ${HOST_RESULT_MAX_CHARS - 10_000})\nraise ValueError("then it broke")`, "python"),
+  };
+  // Each answer at each bound, so a miss names every case it drops in.
+  const dropped = [];
+  for (const [what, answer] of Object.entries(answers)) {
+    assert.equal(answer.isError, what.startsWith("failed") ? true : undefined, `${what}: ${answer.text.slice(-300)}`);
+    assert.ok(answer.text.length > 2_000, `${what}: its output alone runs past the small window's bound`);
+    for (const max of [HOST_RESULT_MAX_CHARS, 2_000]) {
+      const { text } = boundTo(answer.text, max, { error: Boolean(answer.isError) });
+      assert.ok(text.length <= max, `${what}, held to ${max}`);
+      if (!text.includes(`${OWN_DISK} ${KEEP}`)) dropped.push(`${what}, held to ${max}`);
+    }
+  }
+  assert.deepEqual(dropped, [], "the write's words survive every cut");
+  await run.end();
+});
+
+test("on a desktop with exec off, a script that fails after writing a file tells the file ahead of its own output and its failure, in JavaScript and in Python", async () => {
+  const { run } = await execOff();
+  const script = codemodeOver(run, run.hostTools(run.kindTools, { writes: true }));
+  const js = await script(`console.log('writing');\nawait computer.files.write('/workspace/${NAME}', ${JSON.stringify(DATA)});\nthrow new Error('then it broke');`);
+  assert.equal(js.isError, true, js.text);
+  assert.equal(js.text, `${OWN_DISK} ${KEEP}\nwriting\nThe script failed: then it broke`);
+  const py = await script(`${PY_SCRIPT.replace('\nreturn "saved"', "")}\nraise ValueError("then it broke")`, "python");
+  assert.equal(py.isError, true, py.text);
+  assert.ok(py.text.startsWith(`${OWN_DISK} ${KEEP}\nThe script failed: `), py.text);
+  assert.match(py.text, /ValueError: then it broke/, py.text);
+  await run.end();
+});

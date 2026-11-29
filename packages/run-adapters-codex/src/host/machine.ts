@@ -77,6 +77,8 @@ export interface LocalMachineOptions {
    *  from the harness. */
   proxy: {
     hooks: ModelProxyHooks;
+    /** The session's turn budget (ResultBudget.turn), which the proxy opens with each answer's facts. */
+    turn?: ModelProxyOptions["turn"];
     tools: readonly string[];
     price?: ModelProxyOptions["price"];
     maxOutputTokens?: number;
@@ -85,6 +87,8 @@ export interface LocalMachineOptions {
     credentialRefused?: ModelProxyOptions["credentialRefused"];
     log?: ModelProxyOptions["log"];
     fetch?: typeof fetch;
+    /** How long the provider may send nothing on a request before the proxy stops it (ModelProxyOptions.stallMs). */
+    stallMs?: number;
   };
   /** For tests: the process environment the allowlist reads. Default `process.env`. */
   env?: Readonly<Record<string, string | undefined>>;
@@ -285,6 +289,7 @@ export function localMachine(options: LocalMachineOptions): AcquireMachine {
         },
       }),
       hooks: options.proxy.hooks,
+      ...(options.proxy.turn ? { turn: options.proxy.turn } : {}),
       model: route.models.model,
       origin: route.target,
       credential: async () => (await route.credential()) ?? "",
@@ -292,9 +297,11 @@ export function localMachine(options: LocalMachineOptions): AcquireMachine {
       ...(price ? { price } : {}),
       ...(options.proxy.log ? { log: options.proxy.log } : {}),
       ...(options.proxy.fetch ? { fetch: options.proxy.fetch } : {}),
+      ...(options.proxy.stallMs !== undefined ? { stallMs: options.proxy.stallMs } : {}),
       // The provider stopped the turn's answer on its content filter: no retry of it can pass, so the turn ends at once.
       onFiltered: (message) => ctx.halt?.(new Error(message)),
-      // The provider's error answer ends the run (a ChatGPT plan's limit reached): no retry or other key can pass it.
+      // The provider's error answer ends the run (a ChatGPT plan's limit reached), or the proxy stopped a request the
+      // provider sent nothing on for its stall bound: no retry or other key can pass it.
       onFinal: (message) => ctx.halt?.(new Error(message)),
       // The provider cut the turn's answer at its output limit: Codex would ask for it again (it retries an incomplete
       // stream), so the harness ends the turn there, its answer cut.

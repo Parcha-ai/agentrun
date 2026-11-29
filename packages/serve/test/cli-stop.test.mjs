@@ -48,6 +48,7 @@ test("one Ctrl-C that reaches the server twice in a moment drains as one stop: i
   const end = await exited;
   assert.deepEqual(end, { code: 0, signal: null }, said());
   assert.match(said(), /^agentrun-serve: stopping: waiting up to \d+ s for 1 run to finish its turn$/m);
+  assert.equal(said().match(/^SIGINT: stopping, draining 1 run for up to \d+ s$/gm)?.length, 1, `the first press said once, by name: ${said()}`);
   assert.doesNotMatch(said(), /stopping now/);
   assert.equal(existsSync(join(data, ".server.json")), false, "the record is removed");
 });
@@ -101,6 +102,7 @@ async function signalledAt(t, at, signal = "SIGTERM") {
 test("a SIGTERM the moment the banner shows is the server's own stop: exit 0, its record removed, never the end by signal", { timeout: 120_000 }, async (t) => {
   const { end, data, said } = await signalledAt(t, /^Open /m);
   assert.deepEqual(end, { code: 0, signal: null }, said);
+  assert.equal(said.match(/^SIGTERM: stopping, no runs to drain$/gm)?.length, 1, `the drain shows in the log: ${said}`);
   assert.equal(existsSync(join(data, ".server.json")), false, "the record is removed");
 });
 
@@ -108,5 +110,6 @@ test("a SIGTERM while the server still starts is kept and runs once the start is
   // The seal key's line is said as the store opens, before the server listens.
   const { end, data, said } = await signalledAt(t, /made a new seal key/);
   assert.deepEqual(end, { code: 0, signal: null }, said);
+  assert.equal(said.match(/^SIGTERM: stopping, no runs to drain$/gm)?.length, 1, `the kept signal said once: ${said}`);
   assert.equal(existsSync(join(data, ".server.json")), false, "the record is removed");
 });

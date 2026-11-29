@@ -170,7 +170,10 @@ instead. It runs AgentRun in Docker, gives its agents a shell, keeps it private 
 
 - **Railway:** they open https://railway.com/deploy/agentrun-1 and deploy it from their own Railway account with one
   click. The template sets up the image, a volume at `/data` and a public domain, and makes the API token and the seal
-  key for them. Never create the service yourself with a Railway CLI.
+  key for them. Never create the service yourself with a Railway CLI. The published template is being republished:
+  once the deploy is active, they set `RAILWAY_DEPLOYMENT_DRAINING_SECONDS` to `45` in the service's Variables tab and
+  redeploy. That gives a redeploy time to stop the server cleanly: it hands unfinished runs back to resume, and a
+  ChatGPT sign-in that is renewing finishes saving.
 - **Render:** they open https://render.com/deploy?repo=https://github.com/Parcha-ai/agentrun and confirm the plan
   Render shows; it reads the repository's `render.yaml` (the published image, 1 CPU / 2 GB, a 10 GB disk).
 - **AgentRun Cloud:** hosted for you, by request. They request access at https://console.agentrun.ai/ and follow its
@@ -306,19 +309,25 @@ On **Model gateway**, they open `<console address>/#/settings/keys` (Settings â†
 gateway**, enter its address and key there (never in this chat), press **Test**, pick the default model from the list
 it shows, and save; it works without a restart. Every model then goes to the gateway, not to a provider's key.
 
-On **Local model**, only on this computer, give the service the model; it restarts with it and keeps it:
+On **Local model**, only on this computer, Ollama must be running (`ollama serve`, or its app). AgentRun lists its
+models itself, with no key, no gateway and no restart: with no model key saved, the first pulled model with tool calling
+is the default, and each pulled model is in the console's model list as local (Ollama). A model without tool calling
+takes its tools as text. Ollama models run on the pi harness alone, at $0, with no free-model request limit. The model
+to suggest pulling is `inkling-2-mini` (it needs Ollama 0.40.17 or later); they pull it themselves. AgentRun looks
+at Ollama's default address (port 11434 on the same computer) by itself only on one person's own server on their own machine (the installer's local start). A server
+with a public address (`--tailscale`, `--public-url`), or more than one API token, lists Ollama only where `OLLAMA_HOST`
+names it, the default address too. There, or where Ollama listens off its default address, the service takes its address as the ollama CLI does, and
+restarts with it:
 
 ```sh
-~/.agentrun/bin/agentrun service install --env AGENT_MODEL_BASE_URL=http://localhost:11434/v1 --env AGENT_MODEL_GATEWAY_IDS=bare --env AGENT_MODEL=<tag> --env AGENT_MODEL_PRICE=0,0,0 --env AGENT_MODEL_API_KEY=none
+~/.agentrun/bin/agentrun service install --env OLLAMA_HOST=<host:port>
 ```
 
-`AGENT_MODEL_API_KEY=none` is the key Ollama ignores: without one the server refuses each run (`model_key_required`).
-Where AgentRun runs in the background, run `~/.agentrun/bin/agentrun stop`, then the installer with the same five in
-front of `sh`: `curl -fsSL https://agentrun.ai/install | AGENT_MODEL_API_KEY=none AGENT_MODEL_BASE_URL=http://localhost:11434/v1
-AGENT_MODEL_GATEWAY_IDS=bare AGENT_MODEL=<tag> AGENT_MODEL_PRICE=0,0,0 sh`. A background start keeps only what that
+Where AgentRun runs in the background, run `~/.agentrun/bin/agentrun stop`, then the installer with it in front of
+`sh`: `curl -fsSL https://agentrun.ai/install | OLLAMA_HOST=<host:port> sh`. A background start keeps only what that
 line sets, so on **Yes, only me** (step 3) put `AGENTRUN_MCP_ALLOW_LOOPBACK=1 AGENTRUN_WEBHOOK_PRIVATE_TARGETS=1` in
-front of `sh` too. Then confirm `models.ready` in the capabilities, and on **Yes, only me** both switches `on: true`
-under `switches`.
+front of `sh` too. Then confirm `models.ready` in the capabilities (an Ollama started after AgentRun shows within half
+a minute), and on **Yes, only me** both switches `on: true` under `switches`.
 
 Claude Code through a gateway they already run (LiteLLM, say): restart the server with `ANTHROPIC_BASE_URL=<gateway>
 ANTHROPIC_API_KEY=<its key, or any placeholder when it adds its own>`; the gateway must take Anthropic Messages at `/v1/messages`.

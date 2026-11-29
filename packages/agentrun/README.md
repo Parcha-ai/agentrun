@@ -11,8 +11,10 @@ npx @parcha/agentrun
 It starts [AgentRun Server](https://github.com/Parcha-ai/agentrun/tree/main/packages/serve) on the first free port from
 7340 on this machine's loopback, keeps its data in `~/.agentrun`, prints the address the server says to open and opens
 it in your browser (`--no-open`, a CI run or a machine with no display skips that). The server,
-`@parcha/agentrun-serve`, is this package's one dependency, at its exact version, so `npx` installs the two together and
-each version of this command runs the server it was released with. Node.js 24.22.3 or newer, on macOS or Linux; an older
+`@parcha/agentrun-serve`, is this package's dependency at its exact version, so `npx` installs the two together and
+each version of this command runs the server it was released with. Beside it, this package pins `@earendil-works/pi-ai`,
+which the server takes as a peer, at the version the server is tested with, so `npx` installs one pi-ai and not the
+newest one beside a copy of the tested one under each pi package. Node.js 24.22.3 or newer, on macOS or Linux; an older
 Node gets one line naming that floor and the installer's command.
 
 No Node.js on the machine, or an older one? The installer brings its own and keeps AgentRun running after the terminal
@@ -26,11 +28,13 @@ It downloads a Node.js from nodejs.org: the newest release on the major line of 
 later security releases come with the next install. It checks the download against that release's `SHASUMS256.txt`
 and installs it and AgentRun under `~/.agentrun` (`node/`, `lib/`, `bin/agentrun`). Any other Node, nvm or Homebrew is
 left alone, and nothing needs sudo. When no line in your shell's startup file puts `~/.agentrun/bin` on `PATH`, it adds
-one and says so. Then it starts AgentRun as a service of your user, a LaunchAgent on macOS or a systemd user unit on
-Linux, which starts again at login and after a crash and logs to `~/.agentrun/logs/agentrun.log`. Where there is no
-service manager (a container, say), it starts AgentRun in the background, logging to the same file. It runs until the
-machine or container stops, and `agentrun stop` stops it (a SIGTERM, then a SIGKILL to the launcher and its server
-after 45 seconds). Either way the installer returns once AgentRun answers, and prints its address. `sh -s -- --no-start`
+one and says so. Then it starts AgentRun. On a terminal it first asks whether to make it a service of your user, a
+LaunchAgent on macOS or a systemd user unit on Linux, which starts again at login and after a crash and logs to
+`~/.agentrun/logs/agentrun.log`. The answer is No unless you say yes, and then AgentRun runs in the background, logging
+to the same file. With no terminal to ask on, or its output captured (CI, a script, an agent's shell), it installs the
+service without asking; `--service` and `--no-service` choose without the question. Where there is no service manager (a
+container, say), it starts AgentRun in the background. In the background it runs until the machine or container stops, and `agentrun stop` stops it (a SIGTERM, then a SIGKILL to the launcher and its server
+after 60 seconds). Either way the installer returns once AgentRun answers, and prints its address. `sh -s -- --no-start`
 installs only, `--version V` installs another version, `--node-version V` installs that Node.js (at least the floor),
 and `--service` fails where there is no service manager. Running it again upgrades, or installs an older version, and
 first stops the AgentRun it started in the background itself, whatever version that is. An older version does not start on
@@ -44,10 +48,14 @@ one when the last has run out) until the password is set, the console after. It 
 
 `agentrun service status` prints the console's address and its health. `start`, `stop`, `restart`, `logs [--follow]`,
 `upgrade [--version V]` (the installer again, then a restart) and `uninstall` (the data stays) do what they say, and
-`agentrun service install [--port N] [--data DIR] [--public-url URL]` installs the service after a `--no-start`. For a local model, such
-as Ollama's, `agentrun service install --env AGENT_MODEL_BASE_URL=<its /v1 address> --env AGENT_MODEL_GATEWAY_IDS=bare --env
-AGENT_MODEL=<tag> --env AGENT_MODEL_PRICE=0,0,0 --env AGENT_MODEL_API_KEY=none` writes those variables into the
-service and restarts it (`none` alone: without a key the server refuses each run, `model_key_required`). They stay through restarts, upgrades and later installs, and `--env KEY=` removes one. On a machine
+`agentrun service install [--port N] [--data DIR] [--public-url URL]` installs the service after a `--no-start`. A local
+model needs nothing here: the server lists the models of the Ollama on this machine itself, at its default address
+(port 11434), when it is your own server on your own machine. A server with a public address (`--public-url`,
+`--tailscale`), or more than one API token, lists Ollama only where `OLLAMA_HOST` names it, the default address too. For
+that, or an Ollama off its default address, `agentrun service install --env OLLAMA_HOST=<host:port>` writes it into the
+service and restarts it, and `--env OLLAMA_CONTEXT_LENGTH=<tokens>` does the same for a lower context than
+65,536; a model gateway's variables (`AGENT_MODEL_BASE_URL`, `AGENT_MODEL_GATEWAY_IDS`, `AGENT_MODEL`, `AGENT_MODEL_PRICE`) go in
+the same way, its key in the console. They stay through restarts, upgrades and later installs, and `--env KEY=` removes one. A service that reached Ollama through a model gateway (`AGENT_MODEL_BASE_URL` with `AGENT_MODEL_API_KEY=none`) takes the gateway off with `agentrun service install --env AGENT_MODEL_BASE_URL= --env AGENT_MODEL_GATEWAY_IDS= --env AGENT_MODEL= --env AGENT_MODEL_PRICE=` and picks the model as `ollama/<tag>`; `--env` takes no `AGENT_MODEL_API_KEY`. On a machine
 you alone use, `--env AGENTRUN_MCP_ALLOW_LOOPBACK=1 --env AGENTRUN_WEBHOOK_PRIVATE_TARGETS=1` turns on the two start-time
 switches the same way (a switch takes `1` alone). `--env` takes the names `agentrun service install --help` lists, and
 no others: model keys go in the console, never in a service file. The service never sees the shell that installed it, so
@@ -135,10 +143,20 @@ any address, and stopped; `AGENTRUN_START_TIMEOUT_MS` sets that wait, in millise
 overwrites that log; it is private to you, as the server's first lines name its API token. A log the disk could not hold
 all of is named with the error that cut it short.
 
-Where Docker answers on this machine, a new agent runs in a Docker box of its own with a shell, and a line on stderr,
-after the address, says so: `Boxes: docker (on by default; set AGENTRUN_BOXES to change).` Where it does not, that line says why
-and that new agents run on the runner. A Docker box's image is built on its first run, which shows that on its
-timeline. `AGENTRUN_BOXES=none` turns boxes off.
+Where a new agent that names no place goes, by mode:
+
+- Where Docker answers on this machine, it runs in a Docker box of its own with a shell, and a line on stderr, after the
+  address, says so: `Boxes: docker (on by default; set AGENTRUN_BOXES to change).`
+- Where it does not, and the runner has no shell (Mode 1), its create is refused, `name a box`: it names a box, or the
+  runner (`"place": {"mode": "runner"}`) to run without a shell. That line says why, and `capabilities.places.default_place`
+  is `null`. So is `agentrun deploy` of a package that names no `tools` and no `computer` list, at its preview: name its tools
+  (`tools: []` keeps the runner) or its computer list.
+- In Mode 2, where the runner's shell is Archil's serverless exec, it is not refused: it runs on the runner, as before.
+- In Mode 2 on an Archil region with no serverless exec (`gcp-us-central1`), bash needs a box. A new agent with a shell
+  tool and no computer is refused at its create and at `agentrun deploy`: "bash needs a box (a sandbox computer): …".
+  Give it a sandbox computer, or leave `bash` out of its tools.
+
+A Docker box's image is built on its first run, which shows that on its timeline. `AGENTRUN_BOXES=none` turns boxes off.
 
 pi runs every agent out of the box. The Claude Code and Codex harnesses need their own packages beside the server; when
 one is missing, AgentRun says so with the one command to paste: `npx` with this package, the server and that harness's
@@ -186,9 +204,15 @@ which would read the arguments again.
 a run and does the same. Its exit code says how it stopped: 0 completed, 1 failed or cancelled, 8 it waits on a person
 (a question, its spend cap, a stopped turn, a paused workflow run), with a line on stderr saying what to do next, such as
 `runs message RUN_ID --content "..."` to answer. `--timeout SECONDS` stops waiting after that long and exits 1; the run
-goes on. `runs timeline RUN_ID --follow` prints the timeline as it changes, one page per line (NDJSON): upsert its
-`rows` by `id`, delete its `drop` ids, and drop everything first on a page with `reset: true`. It resumes a dropped
-connection where it left off and ends when the run ends, 0 completed, 1 failed or cancelled.
+goes on. `runs message RUN_ID --content "..." --wait` sends a message and waits for that message's own turn the same
+way: it reads the timeline before it sends, so the turn before the message never counts, even on a server that goes on
+answering the ended run for a few seconds after it takes a message. `runs wait RUN_ID --message MESSAGE_ID` waits for
+the turn of a message already sent (the `message_id` `runs message` answered): run right after the message, it skips
+the run's end as it finds it and waits for the message's row and the end after it. `runs timeline RUN_ID --follow` prints the timeline as it changes. On a terminal it prints one line per row
+(its time, kind and what it says, the run's text without control characters) and the run's status as it changes. Piped,
+it prints one page per line (NDJSON): upsert its `rows` by `id`, delete its `drop` ids, and drop everything first on a
+page with `reset: true`. It resumes a dropped connection where it left off and ends when the run ends, 0 completed, 1
+failed or cancelled.
 
 The TypeScript client for this server is `@parcha/agentrun-client` (packages/client), and the Python client is
 `parcha-agentrun` (python/).

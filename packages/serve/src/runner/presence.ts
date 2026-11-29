@@ -4,7 +4,8 @@
 // or in a process of its own (runner/main.ts), so a server in another process, or on another host over one Postgres, reads
 // it. A runner in a process of its own with a relay (dial-relay.ts) says on the same row where its relay answers, under the
 // same incarnation (runner/main.ts makes one per process), so the server relays a dial only to a runner this row says is
-// there. Each row is renewed every PRESENCE_RENEW_MS and read as gone once it is PRESENCE_STALE_MS old: a runner that died
+// there. Each row is renewed every PRESENCE_RENEW_MS and read as gone once it is the store's RUNNER_STALE_MS old (three
+// renewals missed, the age the claim rule reads for a kept computer's pin too): a runner that died
 // without its close stops counting within that. While every runner still there refused, and one at least is, the server
 // refuses a launch in their words (runs-over-store.ts prepareLaunch), says so in capabilities and health, and fails the
 // runs still queued (server.ts). With no runner there at all (a server with --no-runner and its runner not started yet),
@@ -12,12 +13,21 @@
 import { randomUUID } from "node:crypto";
 import { readFileSync } from "node:fs";
 import { ApiError } from "../errors.js";
-import type { Runners } from "../store/store.js";
+import { RUNNER_STALE_MS, type RunnerRow, type Runners } from "../store/store.js";
 
 /** How often a runner says again that it is there. */
 export const PRESENCE_RENEW_MS = 10_000;
-/** How old a runner's word can be and still count: three renewals missed. */
-export const PRESENCE_STALE_MS = 3 * PRESENCE_RENEW_MS;
+
+/** A runner's row that says where its relay answers. */
+export type RelayRow = RunnerRow & { readonly host: string; readonly port: number };
+
+/** The runners whose relay takes dials now: their rows seen within RUNNER_STALE_MS on the store's clock (Runners.live,
+ *  the database's on Postgres), never one process's, that say where their relay answers. The server relays a dial only
+ *  to one of these (computer-attach.ts), says a dial provider is served while one answers at a host it dials (server.ts
+ *  relayed), and a paired computer's route to a runner not among them is stale (workspace/paired-route.ts). */
+export async function liveRelays(runners: Pick<Runners, "live">): Promise<RelayRow[]> {
+  return (await runners.live(RUNNER_STALE_MS)).filter((row): row is RelayRow => row.host !== null && row.port !== null);
+}
 
 /** This build's version (the serve package's), which every runner says on its row (runners.version) for the server's
  *  capacity read (GET /v2/capacity). */
@@ -47,7 +57,9 @@ export interface Presence {
 }
 
 /** Keeps `runner`'s row in `runners` (refused: its words, or null for a runner that claims), with this build's version
- *  (RUNNER_VERSION) and `slots`, the most runs it holds at once (none for a refusing runner), renewed every `renewMs`; put
+ *  (RUNNER_VERSION), the store's schema version this build knows (Runners.knows: what the runner's open checked the store
+ *  against, so the server tells a runner of an earlier build by it, run-patch.ts backfillLedger) and `slots`, the most
+ *  runs it holds at once (none for a refusing runner), renewed every `renewMs`; put
  *  again when it went (a row pruned, a store restored), never over a later process's of the same name while that one is
  *  live; its relay's place is written on its own row only. A write that
  *  fails is tried again at the next renewal: it never stops the runner, and `warn` hears it once. `incarnation` is the
@@ -61,12 +73,12 @@ export function keepPresence(runners: Runners, runner: string, refused: string |
   };
   let at: RelayAt | null = null;
   let said = refused;
-  const row = () => ({ runner, incarnation, refused: said, host: at?.host ?? null, port: at?.port ?? null, version: RUNNER_VERSION, slots });
+  const row = () => ({ runner, incarnation, refused: said, host: at?.host ?? null, port: at?.port ?? null, version: RUNNER_VERSION, slots, knows: runners.knows ?? null });
   // Its first put takes the name over from an earlier process's row. Every write after it (a renewal, the relay's place:
   // one Runners.renew, with the place it holds now) touches its own row only, or puts one where no other process of the
   // name is live (Runners.put unlessLiveMs): an older process overlapping a restart never takes the later one's row back,
   // nor clears its relay.
-  const again = () => runners.put(row(), { unlessLiveMs: PRESENCE_STALE_MS });
+  const again = () => runners.put(row(), { unlessLiveMs: RUNNER_STALE_MS });
   // A refusal changed (refuse) and not yet on the row: a renewal only marks the row seen, so until a put of the row lands
   // each renewal is that put. A put that fails leaves it unsaid, for the next renewal.
   let unsaid = false;
@@ -122,7 +134,7 @@ export function keepPresence(runners: Runners, runner: string, refused: string |
 
 /** Why no runner here can take a run, in the runners' own words, or undefined while one can (or none is there): the rows
  *  seen within `staleMs` on the store's clock (Runners.live), when there is one at least and every one refused. */
-export async function runnersRefused(runners: Pick<Runners, "live">, staleMs = PRESENCE_STALE_MS): Promise<string | undefined> {
+export async function runnersRefused(runners: Pick<Runners, "live">, staleMs = RUNNER_STALE_MS): Promise<string | undefined> {
   const live = await runners.live(staleMs);
   if (live.length === 0 || live.some((row) => row.refused === null)) return undefined;
   const reasons = [...new Set(live.map((row) => row.refused as string))];
@@ -134,6 +146,94 @@ export async function runnersRefused(runners: Pick<Runners, "live">, staleMs = P
 export async function refuseWhileNoRunner(runners: Pick<Runners, "live">): Promise<void> {
   const refused = await runnersRefused(runners);
   if (refused !== undefined) throw new ApiError(RUNNER_REFUSED_CODE, refused);
+}
+
+/** A version as this repository's builds say it (the serve package's): x.y.z, x.y.z-beta.N, a canary's
+ *  x.y.z-canary.<run>.g<sha7> (scripts/canary.mjs); build metadata (+...) is read past. */
+const VERSION = /^(0|[1-9]\d*)\.(0|[1-9]\d*)\.(0|[1-9]\d*)(?:-([0-9A-Za-z-]+(?:\.[0-9A-Za-z-]+)*))?(?:\+[0-9A-Za-z.-]+)?$/;
+
+/** `a` against `b`, both matched by VERSION, in semver's precedence (2.0.0, 11): the core numerically, then a version
+ *  with no pre-release above one with, then each pre-release identifier in turn (numeric ones numerically and below any
+ *  other, the rest in ASCII order), more identifiers above fewer. */
+function compareVersions(a: RegExpExecArray, b: RegExpExecArray): number {
+  for (const i of [1, 2, 3]) if (a[i] !== b[i]) return Number(a[i]) - Number(b[i]);
+  if (a[4] === undefined || b[4] === undefined) return (a[4] === undefined ? 1 : 0) - (b[4] === undefined ? 1 : 0);
+  const x = a[4].split("."), y = b[4].split(".");
+  for (let i = 0; i < Math.min(x.length, y.length); i++) {
+    const p = x[i]!, q = y[i]!;
+    if (p === q) continue;
+    const pn = /^\d+$/.test(p), qn = /^\d+$/.test(q);
+    if (pn && qn) return Number(p) - Number(q);
+    if (pn !== qn) return pn ? -1 : 1;
+    return p < q ? -1 : 1;
+  }
+  return x.length - y.length;
+}
+
+/** Whether a runner's build (its row's `version`, RunnerRow.version) is `floor` or a later one. False for null (a row a
+ *  build before runners.version wrote) and for a string that is not a version: neither says it knows anything. */
+export function buildAtLeast(version: string | null, floor: string): boolean {
+  const a = version === null ? null : VERSION.exec(version);
+  const b = VERSION.exec(floor);
+  return a !== null && b !== null && compareVersions(a, b) >= 0;
+}
+
+/** The first release that knows `learn: false` on a message (messagelearn/1): the first release that carries it. A
+ *  release runner (knowsLearn) of this version or a later one keeps nothing of a marked message. Compared to this floor,
+ *  never to the server's own build: a later server (beta.71) with runners of this floor or later (beta.70) still serves
+ *  the mark through its roll, and a release-form string equal to the server's says nothing of the mark (main between two
+ *  releases says the last release's version, as a runner of that release does).
+ *  The release that carries this change sets it before it is tagged: if that is not 0.1.0-beta.70, the floor moves to
+ *  the release that is. A floor set too low lets a runner that does not know the mark keep what it marks. */
+export const LEARN_FLOOR = "0.1.0-beta.70";
+
+/** A canary's pre-release (scripts/canary.mjs): canary.<workflow run>.g<the commit's sha7>. */
+const CANARY = /^canary\.\d+\.g[0-9a-f]{7}$/;
+/** A release's pre-release (a release is x.y.z, or x.y.z-beta.N). */
+const BETA = /^beta\.\d+$/;
+
+/** Whether a runner whose row says `version` (RunnerRow.version) keeps nothing of a `learn: false` message, on a server
+ *  of build `server` (RUNNER_VERSION). Fails closed: only two kinds of build say they know the mark.
+ *  - A release (x.y.z, or x.y.z-beta.N) of LEARN_FLOOR or later. Never for being equal to the server's build: a dev
+ *    build between two releases says the last release's version (main's package.json until the release commit), the
+ *    same string a released runner of that version says, and that runner does not know the mark.
+ *  - A canary (x.y.z-canary.<run>.g<sha7>) that is exactly the server's build: its commit's sha makes it one build.
+ *    Never compared to the floor: semver orders `canary` above `beta` in ASCII, so every canary of a core sorts above
+ *    each of its betas, one built before the mark too.
+ *  Anything else is a runner that does not know the mark: no version (a build before runners.version), one that does not
+ *  parse, another pre-release tag (rc, alpha, dev, a tag this repository does not release), or build metadata (+...),
+ *  which no release or canary carries. A dev build's own runners refuse the mark with it until the release that carries
+ *  LEARN_FLOOR, whose package.json says the floor. */
+export function knowsLearn(version: string | null, server: string = RUNNER_VERSION): boolean {
+  if (version === null) return false;
+  const parsed = VERSION.exec(version);
+  if (parsed === null) return false;
+  if (version.includes("+")) return false;
+  const pre = parsed[4];
+  if (pre !== undefined && CANARY.test(pre)) return version === server;
+  if (pre !== undefined && !BETA.test(pre)) return false;
+  return buildAtLeast(version, LEARN_FLOOR);
+}
+
+/** Refuses a message sent with `learn: false` (runs-over-store.ts message, messagelearn/1) while a runner that does not
+ *  know the mark (knowsLearn, against `build`, this server's RUNNER_VERSION) is there: such a runner reads the message
+ *  without the mark and keeps its whole content in the run's learning (runner/learning-end.ts), the one thing the field
+ *  promises never happens. A host's deploy that rolls the server before its runners (runners in processes of their own)
+ *  opens that window.
+ *  Every live row counts (Runners.live, within RUNNER_STALE_MS), not the run's current claim alone: the learning end runs
+ *  on whichever runner ends the run, which may be a later claim than the one holding it now (a runner drained or
+ *  crashed, a lost lease, a follow-up's next claim), and a refusing runner claims again once its words clear. With no
+ *  runner there, nothing is refused, as refuseWhileNoRunner: the run queues for the runners a roll starts.
+ *  A runner's build is its row's version, the one word on the row that moves with each release (no schema change: the
+ *  row's `knows` moves only with a migration). Only a release of LEARN_FLOOR or later, or a canary of this server's own
+ *  build, counts (knowsLearn): a server built from main between two releases refuses the mark, its own runners beside it
+ *  included, until the release that carries the floor. The refusal is 503 `unavailable`, retryable: nothing is written,
+ *  and once every runner knows the mark the same message is taken. */
+export async function refuseLearnWhileEarlierRunner(runners: Pick<Runners, "live">, build: string = RUNNER_VERSION): Promise<void> {
+  const earlier = (await runners.live(RUNNER_STALE_MS)).filter((row) => !knowsLearn(row.version, build));
+  if (earlier.length === 0) return;
+  const which = earlier.map((row) => `${row.runner} at ${row.version || "no version"}`).join(", ");
+  throw new ApiError("unavailable", `A runner of an earlier build is there (${which}): it could apply this message and would keep its content in the run's learning, as it does not know learn: false (a release ${LEARN_FLOOR} or later knows it, as does a canary of this server's own build; this server is ${build}). Send it again once every runner runs such a build.`, { retry_after_ms: PRESENCE_RENEW_MS });
 }
 
 /** The code a run fails with when no runner here could take it (its error's code, and a launch's refusal's). */
