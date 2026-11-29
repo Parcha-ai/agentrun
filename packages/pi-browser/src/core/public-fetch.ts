@@ -178,7 +178,7 @@ async function hopAddresses(target: URL, lookup: Lookup, signal: AbortSignal | u
  *  redirect's target. The refusal never quotes the URL. */
 function hopUrl(target: URL, [scheme, schemeName]: readonly [RegExp, string], redirected: boolean): void {
   if (!scheme.test(target.protocol)) throw refusedError(redirected ? `refused: a redirect left ${schemeName}` : `refused: ${target.protocol} is not ${schemeName}`);
-  if (target.username || target.password) throw refusedError(redirected ? "refused: a redirect to a URL holding a user name or password" : "refused: the URL holds a user name or password");
+  if (target.username || target.password) throw refusedError(`refused: ${redirected ? "a redirect to a URL holding" : "the URL holds"} a user name or password`);
 }
 
 /** Whether publicFetch's first hop would be dialled for `url`: hopUrl's and hopAddresses' checks, http(s), with nothing

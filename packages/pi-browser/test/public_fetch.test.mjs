@@ -86,8 +86,10 @@ test("a redirect to file:, data: or ftp: is refused, never followed", async () =
   }
 });
 
+/** `url` holding `username` and `password`: built in code, as a URL sets them. */
+const withUserinfo = (url, username, password) => Object.assign(new URL(url), { username, password }).href;
 /** URLs holding a user name, a password or both, on the same host and on another. */
-const WITH_USERINFO = ["http://alice:s3cr3t-pw@public.example/next", "https://alice@public.example/next", "http://:s3cr3t-pw@public.example/next", "//alice:s3cr3t-pw@other.example/next"];
+const WITH_USERINFO = [withUserinfo("http://public.example/next", "alice", "s3cr3t-pw"), "https://alice@public.example/next", "http://:s3cr3t-pw@public.example/next", "//alice:s3cr3t-pw@other.example/next"];
 /** `pattern`'s refusal, which names neither the user name nor the password, in its message or its failure. */
 const refusedClean = (pattern) => (error) => refused(pattern)(error) && !/alice|s3cr3t/.test(`${error.message} ${JSON.stringify(error.failure)}`);
 
