@@ -74,6 +74,7 @@ export {
   PARALLEL_SEARCH_RESULT_USD,
   PARALLEL_SEARCH_USD,
   PaidRefused,
+  parallelChargeOf,
   parallelExtractFee,
   parallelFeeOf,
   parallelSearchFee,

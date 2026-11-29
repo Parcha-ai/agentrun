@@ -188,7 +188,8 @@ The pieces `createWeb` is built from are exported too: `searchInTurn` and `break
 providers (`exaSearch`, `firecrawlFetch`, `firecrawlScrape`, `firecrawlSearch`, `parallelExtract`, `parallelSearched`)
 and Parallel's prices and fees (`PARALLEL_EXTRACT_USD`, `PARALLEL_SEARCH_USD`, `PARALLEL_SEARCH_INCLUDED`,
 `PARALLEL_SEARCH_MODE_USD`, `PARALLEL_SEARCH_RESULT_USD`, `parallelExtractFee`, `parallelSearchFee`, `parallelFeeOf`,
-`PaidRefused` and `unmetered`). The package's entry names each export; nothing else in it is API.
+`parallelChargeOf` (an extract charged the URLs Parallel's `usage` says it billed: none for a URL it lists in `errors`,
+the hold when its answer says nothing certain), `PaidRefused` and `unmetered`). The package's entry names each export; nothing else in it is API.
 `@parcha/agentrun-web/text-urls` holds the link finder alone, for code that only finds the URLs in a text (the
 console's timeline compiles it from source).
 
