@@ -6,6 +6,7 @@
 // retryable (store-view.ts errorOfRow), as a lost sandbox's end is served (computer-lost.ts).
 import type { ComputerError } from "@parcha/agentrun-computer";
 import { COMPUTER_UNAVAILABLE_CODE } from "./computer-lost.js";
+import { redactSecrets } from "./learn/secrets.js";
 import { asOwnWords, providerError } from "./workspace/provider-error-words.js";
 
 /** The server's words for a provider at capacity: what the run's error and its Timeline say. */
@@ -25,11 +26,11 @@ export class CapacityRefused extends Error {
 }
 
 /** What a claim throws for a create `provider` refused for run `runId`: CapacityRefused for code limit, once `log` has
- *  the vendor's words; else the provider's failure, marked as the provider's (providerError), for its site to say in
- *  serve's words. */
-export function createRefusal(error: ComputerError, runId: string, provider: string, log: (line: string) => void): Error {
+ *  the vendor's words, cut of every secret shape and of `secrets` (the provider's keys, where the site holds them); else
+ *  the provider's failure, marked as the provider's (providerError), for its site to say in serve's words. */
+export function createRefusal(error: ComputerError, runId: string, provider: string, log: (line: string) => void, secrets: readonly string[] = []): Error {
   if (error.code !== "limit") return providerError(error);
-  log(`run ${runId}: ${provider} refused its computer's create for capacity: ${error.message}`);
+  log(`run ${runId}: ${provider} refused its computer's create for capacity: ${redactSecrets(error.message, secrets, Number.POSITIVE_INFINITY)}`);
   return new CapacityRefused();
 }
 

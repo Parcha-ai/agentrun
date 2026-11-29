@@ -58,6 +58,25 @@ function sayOnly(words, cls, provider, kind, where) {
   assert.ok(words.includes(sentence), `${where}: ${JSON.stringify(sentence)} in ${JSON.stringify(words)}`);
 }
 
+/** At a create, code limit is the provider at capacity (computer-capacity.ts): the run reads serve's capacity words. */
+const CAPACITY = "the computer provider is at capacity; try again shortly or choose another computer";
+const atCapacity = (row) => row.error("").code === "limit";
+
+/** No word of the provider's in `words`, and serve's capacity words there. */
+function capacityOnly(words, where) {
+  for (const leak of LEAKS) assert.ok(!words.includes(leak), `${where}: no ${JSON.stringify(leak)} in ${JSON.stringify(words)}`);
+  assert.ok(words.includes(CAPACITY), `${where}: ${JSON.stringify(CAPACITY)} in ${JSON.stringify(words)}`);
+}
+
+/** A create refused for capacity: the provider's words `lead` on exactly one log line naming the run, the key cut. */
+function capacityLogged(lines, lead, runId, where) {
+  const found = lines.filter((line) => line.includes(lead));
+  assert.equal(found.length, 1, `${where}: one runner log line holds the provider's words, of ${JSON.stringify(lines)}`);
+  assert.ok(found[0].startsWith(`run ${runId}: docker refused its computer's create for capacity: `), `${where}: ${JSON.stringify(found[0])} names the run`);
+  assert.ok(found[0].includes(PATH), `${where}: the provider's own words are on the log line`);
+  assert.ok(!found[0].includes(KEY), `${where}: the key-shaped string is cut from the log line`);
+}
+
 /** The provider's words `lead` on exactly one log line, `run <id> <site>: <class>: ...`, the key cut from it. */
 function loggedOnce(lines, lead, runId, site, cls, where) {
   const found = lines.filter((line) => line.includes(lead));
@@ -141,13 +160,19 @@ const inCall = (client, method, params) => bookedIn({ call: "toolu_1", pause: as
 // Each error's own words begin with a marker that names the row by its number, never its class, so no row's text tells
 // the classifier its class.
 for (const [n, row] of ROWS.entries()) {
-  test(`a claim whose provider fails (${row.name}) fails the run in serve's words: the ${row.cls} sentence, no path, JSON or key; the provider's words on one runner log line`, async () => {
+  test(`a claim whose provider fails (${row.name}) fails the run in serve's words: the ${atCapacity(row) ? "capacity" : row.cls} sentence, no path, JSON or key; the provider's words on one runner log line`, async () => {
     const { record, run } = await claim();
     const lead = `claim-row${n}`;
     record.createFails = row.error(lead);
     const error = await run().then(() => undefined, (thrown) => thrown);
     assert.ok(error, "the claim fails");
     assert.equal(error.code, "computer_unavailable");
+    if (atCapacity(row)) {
+      assert.equal(error.message, `computer_unavailable: Docker could not start a sandbox computer: ${CAPACITY}.`);
+      capacityOnly(error.message, "the run's failure words");
+      capacityLogged(record.lines, lead, "run-1", "the claim");
+      return;
+    }
     assert.ok(error.message.startsWith("Docker could not start a sandbox computer: "), error.message);
     sayOnly(error.message, row.cls, "Docker", "sandbox", "the run's failure words");
     loggedOnce(record.lines, lead, "run-1", "claim", row.cls, "the claim");
@@ -169,8 +194,13 @@ for (const [n, row] of ROWS.entries()) {
     record.createFails = row.error(lead);
     const refused = await inCall(client, ...STAT);
     assert.equal(refused.ok, false);
-    sayOnly(refused.error.message, row.cls, "Docker", "sandbox", "the failed start's tool result");
-    loggedOnce(record.lines, lead, "run-1", "lost-start", row.cls, "the new one's start");
+    if (atCapacity(row)) {
+      capacityOnly(refused.error.message, "the failed start's tool result");
+      capacityLogged(record.lines, lead, "run-1", "the new one's start");
+    } else {
+      sayOnly(refused.error.message, row.cls, "Docker", "sandbox", "the failed start's tool result");
+      loggedOnce(record.lines, lead, "run-1", "lost-start", row.cls, "the new one's start");
+    }
     loggedOnce(record.lines, why, "run-1", "lost", "machine", "the loss, said once");
     await answer.release();
   });

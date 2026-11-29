@@ -1,7 +1,8 @@
 // A run whose computer's create its provider refuses for capacity (code limit: a vendor's quota, tier or concurrency
 // refusal, as Daytona's 400 "Total memory limit exceeded ... upgrade your organization's Tier" maps to): the run fails
 // computer_unavailable, retryable, in the server's own words, on its read and its Timeline; the vendor's words go to the
-// server's log alone. Any other create failure keeps the provider's words and is not retryable. Through the runner, its
+// server's log alone. Any other create failure is said in serve's words for its class (provider-error-words.ts), the
+// provider's on the server's log, and is not retryable. Through the runner, its
 // store and the spec builder pi really uses (adapter-run-spec.ts); the provider is a stand-in whose create answers the
 // refusal, and the model a script.
 import assert from "node:assert/strict";
@@ -111,9 +112,12 @@ test("a create the provider refuses for capacity fails the run computer_unavaila
   assert.ok(line, `the server's log keeps the vendor's words with the run: ${JSON.stringify(run.logged)}`);
 });
 
-test("a create that fails for any other reason keeps the provider's words and is not retryable", { timeout: 120_000 }, async (t) => {
+test("a create that fails for any other reason is said in serve's words for its class, the provider's on the server's log, and is not retryable", { timeout: 120_000 }, async (t) => {
   const run = await failedRun(t, { code: "vendor", vendor: "docker", message: "Docker answered 500: the daemon is restarting" });
   assert.equal(run.served.error.code, "run_failed", JSON.stringify(run.served.error));
   assert.equal(run.served.error.retryable, false);
-  assert.match(run.served.error.message, /^Docker could not start a sandbox computer: Docker answered 500: the daemon is restarting$/);
+  assert.match(run.served.error.message, /^Docker could not start a sandbox computer: Docker couldn't be reached\. Try again, or pick another place in Settings\.$/);
+  assert.doesNotMatch(JSON.stringify(run.served), /daemon is restarting/, "nothing of the provider's words is served");
+  const line = run.logged.find((one) => one.includes(RUN) && one.includes("the daemon is restarting"));
+  assert.ok(line, `the server's log keeps the provider's words with the run: ${JSON.stringify(run.logged)}`);
 });
