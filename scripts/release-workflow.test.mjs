@@ -53,8 +53,51 @@ const upstream = (name, seen = new Set()) => { for (const dep of needs(name)) if
 test('every other job starts after the gate, and the jobs npm-release holds all wait for it at the same moment, so one approval covers them', () => {
   for (const name of Object.keys(jobs).filter(name => name !== 'gate')) assert.ok(upstream(name).has('gate'), `${name} runs after the gate`);
   const held = Object.keys(jobs).filter(name => jobs[name].environment === 'npm-release').sort();
-  assert.deepEqual(held, ['box', 'publish', 'pypi'], 'the jobs that publish or read the release environment\'s secret');
-  for (const name of held) assert.deepEqual(needs(name), ['gate'], `${name} waits for nothing but the gate, so it asks for approval with the others`);
+  assert.deepEqual(held, ['box', 'launcher-after-hosted', 'publish', 'pypi'], 'the jobs that publish or read the release environment\'s secret');
+  // launcher-after-hosted runs only when publish held a package, after it, and asks for its own approval then (the next test).
+  for (const name of held.filter(name => name !== 'launcher-after-hosted')) assert.deepEqual(needs(name), ['gate'], `${name} waits for nothing but the gate, so it asks for approval with the others`);
+});
+
+// The publish step holds a package whose hosted serve floor hosted is below (release-publish-step.test.mjs runs both steps), and
+// passes with it in its `held` output; launcher-after-hosted publishes it once hosted serves the floor. Nothing waits for that
+// job, so the image is tagged and the release finishes while the launcher waits.
+test('launcher-after-hosted runs after publish only when publish held a package, approved and guarded as publish is, from publish\'s retained archives, and no job waits for it', () => {
+  const { publish, 'launcher-after-hosted': job } = jobs;
+  assert.ok(job, 'release.yml has a launcher-after-hosted job');
+  assert.deepEqual(needs('launcher-after-hosted'), ['publish']);
+  assert.equal(job.if, `${publish.if} && needs.publish.outputs.held != ''`, 'where publish runs, and only when it held something');
+  assert.equal(job.environment, 'npm-release');
+  assert.deepEqual(job.permissions, { contents: 'read', 'id-token': 'write' }, 'the OIDC token npm\'s trusted publishing and provenance need, and nothing to write');
+  assert.equal(job.env.RELEASE_TAG, '${{ inputs.tag }}');
+  assert.equal(job.env.HELD, '${{ needs.publish.outputs.held }}');
+  for (const name of Object.keys(jobs)) assert.ok(!needs(name).includes('launcher-after-hosted'), `${name} does not wait for the launcher`);
+
+  const step = name => publish.steps.find(step => step.name === name);
+  const holds = step('Publish exact verified archives in dependency order');
+  assert.equal(publish.outputs?.held, `\${{ steps.${holds.id}.outputs.held }}`, 'publish hands on what its publish step held');
+  const fresh = step('Verify a fresh installation from the registry');
+  assert.equal(fresh.run, 'node scripts/verify-published.mjs --package all --except "$HELD"', 'the fresh install leaves out what was held');
+  assert.equal(fresh.env.HELD, `\${{ steps.${holds.id}.outputs.held }}`);
+  const kept = step('Retain exact release archives and evidence');
+  assert.equal(kept.if, 'always()');
+  assert.equal(kept.with.path, '.release/', 'every archive, the held one among them');
+
+  pinned(job.steps);
+  const at = pattern => job.steps.findIndex(step => pattern.test(step.run ?? step.uses ?? ''));
+  assert.equal(job.steps[0].run, publish.steps[0].run, 'first, the tag is a beta tag and the run was dispatched at it');
+  const checkout = job.steps[at(/^actions\/checkout@/)];
+  assert.deepEqual(checkout.with, publish.steps.find(step => /^actions\/checkout@/.test(step.uses ?? '')).with, 'the tag, as publish checks it out');
+  assert.ok(at(/^test "\$\(git rev-parse HEAD\)" = "\$GITHUB_SHA"$/) > at(/^actions\/checkout@/), 'the provenance commit');
+  assert.equal(job.steps[at(/^actions\/setup-node@/)].with['node-version'], publish.steps.find(step => /^actions\/setup-node@/.test(step.uses ?? '')).with['node-version']);
+  assert.ok(at(/^npm install --global npm@11\.21\.0 --ignore-scripts$/) > 0, 'the OIDC-capable npm publish installs');
+  const download = job.steps[at(/^actions\/download-artifact@/)];
+  assert.deepEqual(download.with, { name: kept.with.name, path: '.release' }, 'the archives publish retained, where publish left them');
+  for (const built of [/\bnpm (ci|run|pack)\b/, /release-preflight/, /changes\.mjs --fold/]) assert.equal(at(built), -1, `never rebuilt: ${built}`);
+  const publishes = at(/scripts\/hosted-serve-floor\.mjs/);
+  assert.ok(at(/^actions\/download-artifact@/) < publishes && publishes < at(/^node scripts\/verify-published\.mjs --package all$/), 'archives, then publish, then the fresh install with the launcher in it');
+  const evidence = job.steps.find(step => /^actions\/upload-artifact@/.test(step.uses ?? ''));
+  assert.equal(evidence.if, 'always()');
+  assert.equal(evidence.with.name, 'launcher-after-hosted-${{ github.run_id }}-${{ github.run_attempt }}', 'its own evidence, once per try, beside publish\'s');
 });
 
 test('the server image is built natively per architecture from the start, pushed by digest alone, and tagged only after the approved publish passes', () => {

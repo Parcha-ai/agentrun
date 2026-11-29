@@ -107,17 +107,61 @@ test('a canary plan is verified only under canary, every package on one canary s
 }));
 test('the command\'s arguments: --canary and --allow-absent after --package, alone or both in either order, each reach its mode; --pins alone', () => {
   const args = list => commandArgs(['node', 'scripts/verify-published.mjs', ...list]);
-  assert.deepEqual(args(['--package', 'dsl']), { selected: 'dsl', allowAbsent: false, canary: false, pins: false });
-  assert.deepEqual(args(['--package', 'all', '--canary']), { selected: 'all', allowAbsent: false, canary: true, pins: false });
-  assert.deepEqual(args(['--package', 'dsl', '--allow-absent']), { selected: 'dsl', allowAbsent: true, canary: false, pins: false });
-  assert.deepEqual(args(['--package', 'dsl', '--allow-absent', '--canary']), { selected: 'dsl', allowAbsent: true, canary: true, pins: false });
-  assert.deepEqual(args(['--package', 'dsl', '--canary', '--allow-absent']), { selected: 'dsl', allowAbsent: true, canary: true, pins: false });
-  assert.deepEqual(args(['--package', 'agentrun', '--pins']), { selected: 'agentrun', allowAbsent: false, canary: false, pins: true });
+  assert.deepEqual(args(['--package', 'dsl']), { selected: 'dsl', allowAbsent: false, canary: false, pins: false, except: [] });
+  assert.deepEqual(args(['--package', 'all', '--canary']), { selected: 'all', allowAbsent: false, canary: true, pins: false, except: [] });
+  assert.deepEqual(args(['--package', 'dsl', '--allow-absent']), { selected: 'dsl', allowAbsent: true, canary: false, pins: false, except: [] });
+  assert.deepEqual(args(['--package', 'dsl', '--allow-absent', '--canary']), { selected: 'dsl', allowAbsent: true, canary: true, pins: false, except: [] });
+  assert.deepEqual(args(['--package', 'dsl', '--canary', '--allow-absent']), { selected: 'dsl', allowAbsent: true, canary: true, pins: false, except: [] });
+  assert.deepEqual(args(['--package', 'agentrun', '--pins']), { selected: 'agentrun', allowAbsent: false, canary: false, pins: true, except: [] });
   for (const bad of [['--package', 'dsl', '--canary', '--bogus'], ['--package', 'dsl', '--bogus'], ['--canary', '--package', 'dsl'], ['--package', 'dsl', '--canary', '--canary'], ['--package'],
     ['--package', 'all', '--pins'], ['--package', 'serve', '--pins', '--allow-absent'], ['--package', 'serve', '--canary', '--pins'], ['--package', 'serve', '--pins', '--pins']]) {
     assert.throws(() => args(bad), /Usage: node scripts\/verify-published\.mjs/, bad.join(' '));
   }
 });
+// The publish job's fresh install leaves out what its publish step held (the step's `held` output: space-separated directories,
+// empty when nothing was held), since those are not on the registry yet.
+test('--except, after --package all only, names the packages the fresh install leaves out; an empty list leaves out none', () => {
+  const args = list => commandArgs(['node', 'scripts/verify-published.mjs', ...list]);
+  assert.deepEqual(args(['--package', 'all', '--except', 'agentrun']), { selected: 'all', allowAbsent: false, canary: false, pins: false, except: ['agentrun'] });
+  assert.deepEqual(args(['--package', 'all', '--except', 'agentrun pi-browser']).except, ['agentrun', 'pi-browser']);
+  assert.deepEqual(args(['--package', 'all', '--except', '']).except, [], 'nothing held');
+  assert.deepEqual(args(['--package', 'all', '--canary', '--except', 'agentrun']), { selected: 'all', allowAbsent: false, canary: true, pins: false, except: ['agentrun'] });
+  for (const bad of [['--package', 'dsl', '--except', 'agentrun'], ['--package', 'all', '--except'], ['--package', 'all', '--except', 'nope'],
+    ['--package', 'all', '--except', 'agentrun', '--except', 'serve'], ['--package', 'agentrun', '--pins', '--except', '']]) {
+    assert.throws(() => args(bad), /Usage: node scripts\/verify-published\.mjs/, bad.join(' '));
+  }
+});
+
+test('the fresh install of all but the excluded packages never asks the registry for them, installs the rest, and says what it left out', () => fixture(async root => {
+  const asked = [];
+  let requested;
+  const stop = new Error('install reached');
+  const base = name => `${registry}${encodeURIComponent(name)}`;
+  const fetchImpl = async url => {
+    asked.push(String(url));
+    if (String(url).endsWith('.tgz')) return new Response(bytes);
+    const pkg = packages.find(pkg => [base(pkg.name), `${base(pkg.name)}/${pkg.version}`].includes(String(url)));
+    if (String(url) === base(pkg.name)) return packument(pkg, true);
+    return Response.json({ name: pkg.name, version: pkg.version, dist: { integrity: pkg.integrity, tarball: 'https://registry.npmjs.org/example.tgz' } });
+  };
+  const install = async (consumer, options) => { requested = options.requested; throw stop; };
+  // The consumer supplies serve's Pi peers at the lockfile's versions.
+  const peers = ['@earendil-works/pi-coding-agent', '@earendil-works/pi-agent-core', '@earendil-works/pi-tui', '@earendil-works/pi-ai', '@earendil-works/pi-durable', '@earendil-works/chord', 'typebox'];
+  await writeFile(join(root, 'package-lock.json'), JSON.stringify({ packages: Object.fromEntries(peers.map(name => [`node_modules/${name}`, { version: '1.0.0' }])) }));
+  await assert.rejects(verifyPublished(root, 'all', { except: ['agentrun'], fetchImpl, wait, install }), stop);
+  const launcher = releasePackageNames.agentrun;
+  assert.ok(!asked.some(url => url === base(launcher) || url.startsWith(`${base(launcher)}/`)), 'neither its bytes nor its packuments are read');
+  for (const pkg of packages.filter(pkg => pkg.directory !== 'agentrun')) {
+    assert.ok(asked.includes(`${base(pkg.name)}/${pkg.version}`), `${pkg.name}'s bytes are checked`);
+    assert.ok(asked.includes(base(pkg.name)), `${pkg.name}'s packuments are waited for`);
+    assert.ok(requested.includes(`${pkg.name}@${pkg.version}`), `${pkg.name} is installed`);
+  }
+  assert.ok(!requested.some(spec => spec.startsWith(`${launcher}@`)), 'it is not installed');
+  const receipt = JSON.parse(await readFile(join(root, '.release/published-all.json'), 'utf8'));
+  assert.deepEqual(receipt.except, ['agentrun'], 'the receipt says what was left out');
+  await assert.rejects(verifyPublished(root, 'dsl', { except: ['agentrun'], fetchImpl, wait, install }), /--except/);
+}));
+
 test('the command refuses bad arguments at its usage line, before any registry read', async () => {
   const run = args => exec(process.execPath, ['scripts/verify-published.mjs', ...args], { cwd: new URL('..', import.meta.url) }).then(() => '', error => String(error.stderr));
   for (const bad of [['--package', 'dsl', '--canary', '--bogus'], ['--canary', '--package', 'dsl']]) {
