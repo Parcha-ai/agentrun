@@ -339,8 +339,10 @@ async function request(client, { method, path, headers, body, type, signal, retr
   }
 }
 
-/** A fetch failure's code that means no connection was made, so no request reached the server. */
-const NOT_CONNECTED = new Set(["ECONNREFUSED", "ENOTFOUND", "EAI_AGAIN", "EHOSTUNREACH", "ENETUNREACH"]);
+/** The fetch failure codes that mean a connection closed before its answer, so the server may have taken the request:
+ *  closed by the other side (undici's SocketError), or reset. Only these are sent again; any other failure (none
+ *  reached, a failed TLS handshake, one unknown) never is. */
+const CLOSED_MID_ANSWER = new Set(["UND_ERR_SOCKET", "ECONNRESET"]);
 
 /** A refusal's `retry_after_ms` when its error envelope says `retryable: true` (0 when it names no wait), else undefined. */
 function retryAfterOf(bytes) {
@@ -569,8 +571,9 @@ const IDEMPOTENCY_KEY = "Idempotency-Key";
  *  by --timeout, which the wait then has what is left of, else as one of the wait's requests is. A start the server
  *  refuses with `retryable: true` (a run still starting, a busy store) is sent again with the same body and the same
  *  Idempotency-Key, after its retry_after_ms or else a capped backoff, until that bound: the server answers a retry
- *  with the run it started, never a second one. A start whose connection closed before its answer (the server may have
- *  taken it) is sent again the same way, after the backoff; one that reached no server is exit 3 at once. The key is
+ *  with the run it started, never a second one. A start whose connection closed before its answer (CLOSED_MID_ANSWER:
+ *  the server may have taken it) is sent again the same way, after the backoff. Any other failure is not: before any
+ *  answer (no server reached, a failed TLS handshake) it is exit 3 at once; after one, it gives up naming the key. The key is
  *  --idempotency-key's, else one made once for this command; a trigger firing's start (`trigger_firing` in the body)
  *  gets none made, the firing being its key (createRun refuses one with it, 422, and a key given is sent as given). */
 async function startAndWait(client, req, agentId, timeout) {
@@ -596,7 +599,12 @@ async function startAndWait(client, req, agentId, timeout) {
     if (started.dropped) {
       // Only the cause's code: a fetch error's message can quote a header, the token's among them.
       const cause = started.dropped?.cause?.code ?? started.dropped?.name;
-      if (!reached && NOT_CONNECTED.has(cause)) throw client.unreachable(started.dropped);
+      if (!CLOSED_MID_ANSWER.has(cause)) {
+        if (!reached) throw client.unreachable(started.dropped);
+        throw new Exit(3, `The start could not be sent again (${cause}), ${tries} tries in ${Math.round((Date.now() - began) / 1000)} s; the run may already be running: ${again}`);
+      }
+      // A connection closed mid-answer was made: the server may hold the start, so a later failure names the key.
+      reached = true;
       const wait = backoff(tries);
       if (Date.now() + wait < deadline) {
         io.stderr.write(`The connection closed before the server answered the start (${cause}); sending it again in ${wait / 1000} s with the same ${same}.\n`);
