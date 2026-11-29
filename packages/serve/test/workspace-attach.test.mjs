@@ -7,7 +7,7 @@ import { chmodSync, lstatSync, mkdirSync, mkdtempSync, readdirSync, readFileSync
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { after, test } from "node:test";
-import { readBackOf } from "@parcha/agentrun-computer";
+import { readBackOf, syncingClient } from "@parcha/agentrun-computer";
 import { attachedWorkspace, checkReadBack, COMPUTER_CHUNK, localWorkspace, NO_COMPUTER } from "../dist/workspace/index.js";
 import { fakeComputer } from "./workspace-fake-computer.mjs";
 import { realProcesses } from "./workspace-fake-processes.mjs";
@@ -190,6 +190,26 @@ test("attached: exec is the computer's process.start in /workspace/<cwd>, read a
   const unread = await workspace.exec(["sh", "-c", "exit 4"], { env: { PATH: "/usr/bin:/bin" }, timeoutMs: 5000, stdin: Buffer.from("never read\n") });
   assert.equal(unread.code, 4);
   await refused(workspace.exec(["no-such-program-here"], { env: {}, timeoutMs: 1000 }), "NOT_FOUND");
+});
+
+test("attached, on a client that syncs the folder after each call that may change it: exec waits for one sync, at the process's end, and answers only once it lands", async () => {
+  const { computer, workspace } = await attached();
+  // Every sync is held until the test lets it go: a call that waits on one stops there.
+  const held = [];
+  computer.client = syncingClient(computer.client, () => new Promise((resolve) => held.push(() => resolve({ ok: true, value: undefined }))));
+  let answered = false;
+  const running = workspace.exec(["true"], { env: {}, timeoutMs: 5000 }).then((result) => { answered = true; return result; });
+  for (let i = 0; i < 100 && !computer.methods().includes("process.wait"); i++) await new Promise((resolve) => setTimeout(resolve, 5));
+  // The start and the reads went on with their syncs in flight: the command reached its end with none landed.
+  assert.ok(computer.methods().includes("process.wait"), `exec stopped before the process's end, waiting on a sync: ${computer.methods().join(", ")}`);
+  await new Promise((resolve) => setTimeout(resolve, 20));
+  assert.equal(answered, false, "exec answered before the folder's sync landed");
+  // Let every sync go, those started while others ran included, until exec answers.
+  for (let i = 0; i < 100 && !answered; i++) {
+    for (const release of held.splice(0)) release();
+    await new Promise((resolve) => setTimeout(resolve, 5));
+  }
+  assert.equal((await running).code, 0);
 });
 
 test("attached: exec's stdin, a write computerd refuses: a program that closed its input (invalid) answers as it ended; any other failure (a write it did not read in time) fails the call at once, naming the cause, and kills the process", async () => {

@@ -66,7 +66,7 @@
 // if neither can, the call fails in words. exec's own writes are not covered, the same as with no computer.
 import { randomBytes } from "node:crypto";
 import type {
-  ComputerClient, DaemonMethod, DaemonMethods, Empty, FileStat, MountReadBack, MountSpec, ProcessExit, ProcessListParams, ProcessListResult,
+  CallOptions, ComputerClient, DaemonMethod, DaemonMethods, Empty, FileStat, MountReadBack, MountSpec, ProcessExit, ProcessListParams, ProcessListResult,
   ProcessReadParams, ProcessReadResult, ProcessSignalParams, ProcessSignalResult, ProcessStartParams, ProcessStartResult, ProcessWaitParams,
   ProcessWriteParams, Result, WORKSPACE,
 } from "@parcha/agentrun-computer";
@@ -78,6 +78,9 @@ import {
 
 /** Where every computer mounts a run's folder: D's WORKSPACE, checked against its type, so a change there fails here. */
 const MOUNT_AT: typeof WORKSPACE = "/workspace";
+
+/** A call that starts the folder's sync and does not wait for it (CallOptions.sync). */
+const BACKGROUND: CallOptions = { sync: "background" };
 
 /** What attach runs of D, passed in (the cutover passes D's own): the read-back a mount made as `spec` asks gives, and
  *  the claim's epoch it is read back under (D reads an Archil mount back with the computer's claim epoch; a bind takes
@@ -156,7 +159,7 @@ const chunks = (bytes: Uint8Array): Uint8Array[] => {
  * whose change cannot be made durable either way fails in words, never silently.
  */
 export function attachedWorkspace(base: Workspace, computer: AttachableComputer, options: { readonly synced?: (path: string, only?: "file") => Promise<boolean> } = {}): Workspace {
-  const call = <M extends DaemonMethod>(method: M, params: DaemonMethods[M]["params"]): Promise<Result<DaemonMethods[M]["result"]>> => computer.client.call(method, params);
+  const call = <M extends DaemonMethod>(method: M, params: DaemonMethods[M]["params"], options?: CallOptions): Promise<Result<DaemonMethods[M]["result"]>> => computer.client.call(method, params, options);
   const synced = async (rel: string, only?: "file"): Promise<void> => {
     if (options.synced === undefined || (await options.synced(rel, only))) return;
     const ran = await call("exec.run", { argv: ["sync", `${MOUNT_AT}/${rel}`], timeoutMs: SYNC_TIMEOUT_MS });
@@ -402,7 +405,10 @@ export function attachedWorkspace(base: Workspace, computer: AttachableComputer,
       if (signal?.aborted) throw abortError(signal);
       const { abs, rel } = at(options.cwd ?? "");
       const { stdin } = options;
-      const { id } = await value(call("process.start", { argv: [...argv], cwd: abs, env: { ...options.env }, ...(stdin !== undefined ? { stdin: true } : {}) }), rel);
+      // One sync is waited for, at the process's end (process.wait, below): the start and each read leave theirs in the
+      // background (CallOptions.sync), since nothing the process does is the caller's to see before its answer. Waiting on
+      // each held a command behind three syncs, each a round trip to the box and an Archil flush.
+      const { id } = await value(call("process.start", { argv: [...argv], cwd: abs, env: { ...options.env }, ...(stdin !== undefined ? { stdin: true } : {}) }, BACKGROUND), rel);
       const feed = async (bytes: Uint8Array): Promise<void> => {
         const parts = chunks(bytes);
         for (const [i, part] of parts.entries()) {
@@ -434,7 +440,7 @@ export function attachedWorkspace(base: Workspace, computer: AttachableComputer,
       const readAll = async (stream: "stdout" | "stderr"): Promise<void> => {
         let have = 0;
         for (let offset = 0; ;) {
-          const page = await value(call("process.read", { id, stream, offset, waitMs: EXEC_READ_WAIT_MS }), rel);
+          const page = await value(call("process.read", { id, stream, offset, waitMs: EXEC_READ_WAIT_MS }, BACKGROUND), rel);
           const data = Buffer.from(page.data, "base64");
           if (page.dropped > 0) truncated = true;
           if (data.length > 0) {
