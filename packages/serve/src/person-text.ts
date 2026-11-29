@@ -103,26 +103,49 @@ export async function saidOf(text: string, count: Count = counted): Promise<stri
 // ---------- once per run and message set: a console polls a run's view and its Timeline, and each reads the run's cut.
 
 /** What this process last held of each run's person words, by store and run: the digest of the texts it read (and
- *  PERSON_CUT), what it held of them, and what it held of each text (`byText`: a new message is the one text scrubbed,
- *  never the run's every word again). RUNS_KEPT runs a store, the newest. A run's are dropped when it is purged or
- *  deleted (forgetPersonText), and a read a purge overtook keeps nothing (servedSince). */
-type Held = { readonly key: string; readonly values: readonly string[]; readonly byText: ReadonlyMap<string, readonly string[]> };
+ *  PERSON_CUT), what it held of them, and what it held of each text by the text's SHA-256 (`byText`: a new message is the
+ *  one text scrubbed, never the run's every word again; no text is kept, only its digest). The newest runs a store, at
+ *  most RUNS_KEPT and at most heldBudget bytes of what is held, the oldest dropped first. A run's are dropped when it is
+ *  purged or deleted (forgetPersonText), and a read a purge overtook keeps nothing (servedSince). */
+type Held = { readonly key: string; readonly values: readonly string[]; readonly byText: ReadonlyMap<string, readonly string[]>; readonly bytes: number };
 const heldByStore = new WeakMap<object, Map<string, Held>>();
 /** The same of each run's input: whether it is clean (personClean). */
-const cleanByStore = new WeakMap<object, Map<string, { readonly key: string; readonly clean: boolean }>>();
+const cleanByStore = new WeakMap<object, Map<string, { readonly key: string; readonly clean: boolean; readonly bytes: number }>>();
 const RUNS_KEPT = 1024;
+const HELD_BYTES = 8 * 1024 * 1024;
+let heldBudget = HELD_BYTES;
+/** The bytes a store's kept runs may hold (HELD_BYTES; a test sets fewer), or HELD_BYTES again with none given. */
+export function personHeldBudget(bytes = HELD_BYTES): void {
+  heldBudget = bytes;
+}
 
-/** `entry` kept for run `runId` at `at`, the newest, RUNS_KEPT runs at most. */
-function keep<T>(byStore: WeakMap<object, Map<string, T>>, at: object, runId: string, entry: T): void {
+/** A text's key in `byText`: its SHA-256, hex. */
+const digestOf = (text: string): string => createHash("sha256").update(text).digest("hex");
+/** What strings cost to keep, in bytes: two a UTF-16 code unit, as a string is held. */
+const bytesOf = (strings: Iterable<string>): number => {
+  let units = 0;
+  for (const text of strings) units += text.length;
+  return 2 * units;
+};
+
+/** `entry` kept for run `runId` at `at`, the newest; then the oldest dropped until RUNS_KEPT runs and heldBudget bytes at
+ *  most are kept (an entry past the budget alone is not kept). */
+function keep<T extends { readonly bytes: number }>(byStore: WeakMap<object, Map<string, T>>, at: object, runId: string, entry: T): void {
   let runs = byStore.get(at);
   if (!runs) byStore.set(at, (runs = new Map()));
   runs.delete(runId);
   runs.set(runId, entry);
-  for (const oldest of runs.keys()) {
-    if (runs.size <= RUNS_KEPT) break;
+  let bytes = 0;
+  for (const kept of runs.values()) bytes += kept.bytes;
+  for (const [oldest, kept] of runs) {
+    if (runs.size <= RUNS_KEPT && bytes <= heldBudget) break;
     runs.delete(oldest);
+    bytes -= kept.bytes;
   }
 }
+
+/** What this process keeps of run `runId`'s person words in `store` (personSaid), for a test: its key, values, byText. */
+export const personKept = (store: Keyed, runId: string): Held | undefined => heldByStore.get(keyOf(store))?.get(runId);
 
 /** How many texts (and inputs) the person cut has scrubbed in this process: for a test that a read again scrubs none. */
 export const personScrubs = { count: 0 };
@@ -141,9 +164,13 @@ export async function personSaid(store: Keyed, runId: string, texts: readonly st
   const kept = heldByStore.get(at)?.get(runId);
   if (kept?.key === key) return kept.values;
   const byText = new Map<string, readonly string[]>();
-  for (const text of [...texts, ...((await imported?.()) ?? [])]) if (!byText.has(text)) byText.set(text, kept?.byText.get(text) ?? (await saidOf(text)));
+  for (const text of [...texts, ...((await imported?.()) ?? [])]) {
+    const digest = digestOf(text);
+    if (!byText.has(digest)) byText.set(digest, kept?.byText.get(digest) ?? (await saidOf(text)));
+  }
   const held = [...new Set([...byText.values()].flat())];
-  if (servedSince(store as Store) === since) keep(heldByStore, at, runId, { key, values: held, byText });
+  const bytes = bytesOf([key, ...held, ...byText.keys(), ...[...byText.values()].flat()]);
+  if (servedSince(store as Store) === since) keep(heldByStore, at, runId, { key, values: held, byText, bytes });
   return held;
 }
 
@@ -178,7 +205,7 @@ export async function personClean(store: Keyed, runId: string, input: unknown, s
   const kept = cleanByStore.get(at)?.get(runId);
   if (kept?.key === key) return kept.clean;
   const clean = await cleanOnce(input);
-  if (servedSince(store as Store) === since) keep(cleanByStore, at, runId, { key, clean });
+  if (servedSince(store as Store) === since) keep(cleanByStore, at, runId, { key, clean, bytes: bytesOf([key]) });
   return clean;
 }
 
