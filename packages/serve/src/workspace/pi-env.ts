@@ -33,6 +33,8 @@ export const OUTPUT_DIR = ".agentrun/output";
 const SPILL_FLUSH_BYTES = 1024 * 1024;
 /** How much one step of a line scan reads. */
 const SCAN_CHUNK = 1024 * 1024;
+/** The largest file a reader holds whole (reader). */
+const HOLD_MAX = 8 * 1024 * 1024;
 
 /** The refusal of a path outside the run's folder: pi's FileError, its message naming no path (fileTools names it by
  *  the path the call gave). */
@@ -133,38 +135,48 @@ export function piEnv(workspace: Workspace, options: PiEnvOptions): ExecutionEnv
   const unoffered = (name: string) => async (): Promise<Result<never, FileError>> =>
     err(new FileError("not_supported", `${name} is not offered here: the run's file tools read, write and edit, and bash runs commands`));
 
-  const reader = (rel: string, abs: string, port: FilePort): BinaryReader => ({
-    info: async () => {
-      try {
-        return ok(infoOf(await fileAt(rel, abs, port), abs));
-      } catch (error) {
-        return err(failure(error, abs));
-      }
-    },
-    read: async (offset, length) => {
-      try {
-        return ok(await port.read(rel, { offset, length }));
-      } catch (error) {
-        return err(failure(error, abs));
-      }
-    },
-    scanLines: async ({ startLine, endLine }) => {
-      try {
-        const scanner = new LineScanner(startLine, endLine);
-        for (let offset = 0; ;) {
-          const chunk = await port.read(rel, { offset, length: SCAN_CHUNK });
-          if (chunk.length === 0) break;
-          scanner.push(chunk);
-          offset += chunk.length;
-          if (chunk.length < SCAN_CHUNK) break;
+  /** A reader of the file at `rel`, `opened` its stat when opened. pi's read reads a file in several ranges (its image
+   *  check, its line scan, its head) and asks its info before and after, each a round trip when the port is a computer:
+   *  a file up to HOLD_MAX is read whole once, at the reader's first call, and every range and info answered from that
+   *  one version (pi's before-and-after check then always sees one). A larger one is read by range, its info asked each
+   *  time. */
+  const reader = (rel: string, abs: string, port: FilePort, opened: Stat): BinaryReader => {
+    let held: Promise<Uint8Array> | undefined;
+    const whole = opened.size <= HOLD_MAX ? () => (held ??= port.read(rel)) : undefined;
+    const range = async (offset: number, length: number): Promise<Uint8Array> => (whole ? (await whole()).subarray(offset, offset + length) : port.read(rel, { offset, length }));
+    return {
+      info: async () => {
+        try {
+          return ok(infoOf(whole ? { ...opened, size: (await whole()).length } : await fileAt(rel, abs, port), abs));
+        } catch (error) {
+          return err(failure(error, abs));
         }
-        return ok(scanner.finish());
-      } catch (error) {
-        return err(failure(error, abs));
-      }
-    },
-    close: async () => undefined,
-  });
+      },
+      read: async (offset, length) => {
+        try {
+          return ok(await range(offset, length));
+        } catch (error) {
+          return err(failure(error, abs));
+        }
+      },
+      scanLines: async ({ startLine, endLine }) => {
+        try {
+          const scanner = new LineScanner(startLine, endLine);
+          for (let offset = 0; ;) {
+            const chunk = await range(offset, SCAN_CHUNK);
+            if (chunk.length === 0) break;
+            scanner.push(chunk);
+            offset += chunk.length;
+            if (chunk.length < SCAN_CHUNK) break;
+          }
+          return ok(scanner.finish());
+        } catch (error) {
+          return err(failure(error, abs));
+        }
+      },
+      close: async () => undefined,
+    };
+  };
 
   async function exec(command: string | readonly string[], given: ShellExecOptions | undefined, context: Context): Promise<Result<ShellExecResult, ExecutionError>> {
     const where = relative(given?.cwd ?? cwd);
@@ -282,10 +294,7 @@ export function piEnv(workspace: Workspace, options: PiEnvOptions): ExecutionEnv
       await fileAt(rel, abs, port);
       return port.read(rel);
     }),
-    openBinaryReader: (path) => on(path, async (rel, abs, port) => {
-      await fileAt(rel, abs, port);
-      return reader(rel, abs, port);
-    }),
+    openBinaryReader: (path) => on(path, async (rel, abs, port) => reader(rel, abs, port, await fileAt(rel, abs, port))),
     openTextLineReader: unoffered("openTextLineReader"),
     readTextLines: unoffered("readTextLines"),
     writeFile: (path, content) => on(path, async (rel, abs, port) => {

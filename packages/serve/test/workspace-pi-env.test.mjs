@@ -116,6 +116,25 @@ test("in a computer, read, write and edit reach the computer's own files outside
   assert.deepEqual(await call(none, "read", { path: "/app/main.py" }), { text: "/app/main.py: outside the workspace", isError: true }, "with no computer, a path outside is this machine's, and refused");
 });
 
+test("in a computer, pi's read asks it for the file's bytes once, however many ranges it reads (its image check, its line scan, its head) and however often it asks the size: in the run's folder and outside it", async () => {
+  const root = scratch();
+  const box = scratch();
+  mkdirSync(join(box, "app"));
+  writeFileSync(join(box, "app", "data.ttl"), Array.from({ length: 300 }, (_, i) => `<s${i}> <p> "o${i}" .`).join("\n"));
+  writeFileSync(join(root, "notes.md"), "# notes\none\ntwo\n");
+  const computer = fakeComputer(root, { box });
+  const attached = await localWorkspace(root).attach(computer, { readBackOf });
+  const env = piEnv(attached, { cwd: "/workspace", env: {}, defaultTimeoutS: 120, box: boxFiles(computer) });
+  const tools = hostToolsOf({ env: async () => env }, NAMES, ctx, new Map(), fileTools());
+  for (const [path, text] of [["/app/data.ttl", /<s299> <p> "o299"/], ["notes.md", /two/]]) {
+    computer.clear();
+    const read = await call(tools, "read", { path });
+    assert.equal(read.isError, false, read.text);
+    assert.match(read.text, text);
+    assert.equal(computer.methods().filter((method) => method === "files.read").length, 1, `${path}: ${computer.methods().join(", ")}`);
+  }
+});
+
 /** pi's bash on the Workspace, through a host tool: the answer a model reads. */
 function bashOn(root, options = {}) {
   const env = piEnv(localWorkspace(root), { cwd: options.cwd ?? "/workspace", env: options.env ?? { PATH: "/usr/local/bin:/usr/bin:/bin" }, defaultTimeoutS: 120 });
