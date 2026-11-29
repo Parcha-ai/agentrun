@@ -135,6 +135,51 @@ test("archil-disk createObject: above 16 MiB a multipart upload whose complete c
   assert.equal(uploads.size, 0, "no upload left staged");
 });
 
+/** A fault for the complete of an upload (not its create): S3 answers it 200 and puts its error in the body, after
+ *  whitespace it sent to keep the connection open. `stored`, when given, is what the store holds at the key by then. */
+const completeAnswers200WithError = (code, stored) => (request, body, response, objects) => {
+  const url = new URL(request.url, "http://loopback");
+  if (!url.searchParams.has("uploadId")) return false;
+  if (stored !== undefined) objects.set(url.pathname.split("/").slice(2).map(decodeURIComponent).join("/"), stored);
+  response.writeHead(200, { "content-type": "application/xml" });
+  response.end(`<?xml version="1.0" encoding="UTF-8"?>\n   \n<Error><Code>${code}</Code><Message>The complete failed.</Message></Error>`);
+  return true;
+};
+
+test("archil-disk createObject: a complete that answers 200 with an <Error> body is not taken as made: read back, made only when the object is these bytes, and a PreconditionFailed body is held", async (t) => {
+  const { disk, objects, seen, faults } = await s3(t);
+  const big = Buffer.alloc(16 * MiB + 1, 0x61);
+  const completes = (key) => seen.filter((r) => r.key === key && r.method === "POST" && r.query.uploadId !== undefined).length;
+  const aborts = (key) => seen.filter((r) => r.key === key && r.method === "DELETE" && r.query.uploadId !== undefined).length;
+  const reads = (key) => seen.filter((r) => r.key === key && r.method === "GET").map((r) => r.range);
+
+  const failed = `${ROOT}/media/failed.bin`;
+  faults.set(`POST ${failed}`, completeAnswers200WithError("InternalError"));
+  await assert.rejects(disk.createObject(failed, big), /CompleteMultipartUpload.*InternalError/, "nothing stored: not made");
+  assert.equal(objects.has(failed), false, "nothing at the key");
+  assert.deepEqual(reads(failed), [`bytes=0-${big.length}`], "the key read back once");
+  assert.equal(completes(failed), 1, "the complete tried once");
+  assert.equal(aborts(failed), 1, "the upload aborted");
+
+  const held = `${ROOT}/media/held.bin`;
+  faults.set(`POST ${held}`, completeAnswers200WithError("PreconditionFailed", Buffer.from("their file")));
+  assert.equal(await disk.createObject(held, big), false, "a PreconditionFailed body is held");
+  assert.equal(text(objects.get(held)), "their file", "the object there kept");
+  assert.deepEqual(reads(held), [], "held without reading back");
+  assert.equal(aborts(held), 1, "the upload aborted");
+
+  const landed = `${ROOT}/media/landed.bin`;
+  faults.set(`POST ${landed}`, completeAnswers200WithError("InternalError", big));
+  assert.equal(await disk.createObject(landed, big), true, "the object is these bytes: made");
+  assert.equal(aborts(landed), 0, "a made upload is not aborted");
+
+  const other = `${ROOT}/media/other.bin`;
+  faults.set(`POST ${other}`, completeAnswers200WithError("InternalError", Buffer.alloc(16 * MiB + 1, 0x62)));
+  await assert.rejects(disk.createObject(other, big), /InternalError/, "another writer's object there: not made");
+  assert.equal(objects.get(other)[0], 0x62, "and kept");
+  assert.equal(aborts(other), 1, "the upload aborted");
+});
+
 test("archil-disk createObject: a try whose answer was lost and a retry that answers 412 reads the object back: its own bytes there is made, another writer's is held", async (t) => {
   const { disk, objects, faults, seen } = await s3(t);
   const mine = `${ROOT}/c/lost.txt`;
