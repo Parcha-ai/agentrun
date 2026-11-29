@@ -10,6 +10,7 @@
 import { createHash } from "node:crypto";
 import { MIN_SECRET } from "./learn/secrets.js";
 import { SCRUB_RULES, scrub } from "./secret-cut.js";
+import { decodedTimes, VIEW_DEPTH } from "./secret-rules.js";
 import { servedSince } from "./store-reads/journal.js";
 import type { Command, Store } from "./store/store.js";
 import { type EntryLike, isUserEntry } from "./timeline/index.js";
@@ -75,9 +76,17 @@ export function importedTexts(entries: readonly { readonly kind: string; readonl
   return texts.filter((text) => text.replace(/\s/g, "").length >= MIN_SECRET);
 }
 
-/** The values the scrubber cuts of `text` (count mode: each cut's span of the text), but those NOT_HELD and those too
- *  short to hold (MIN_SECRET). A scrub that throws, or whose cut text would still hold a find (`blocked`: cut mode fails
- *  closed on it), holds the whole text: it fails closed as the export does. */
+/** A cut value as typed and as the scrubber's views read it, JSON's escapes decoded once, twice, up to VIEW_DEPTH times
+ *  (secret-rules.ts viewsOf): a value typed with an escape (`"Copper9\\"Lumen"`) is said back decoded. */
+function spellingsOf(value: string): string[] {
+  const spellings = new Set([value]);
+  for (let times = 1; times <= VIEW_DEPTH; times++) spellings.add(decodedTimes(value, times).trim());
+  return [...spellings];
+}
+
+/** The values the scrubber cuts of `text` (count mode: each cut's span of the text, in each spelling, spellingsOf), but
+ *  those NOT_HELD and those too short to hold (MIN_SECRET). A scrub that throws, or whose cut text would still hold a
+ *  find (`blocked`: cut mode fails closed on it), holds the whole text: it fails closed as the export does. */
 export async function saidOf(text: string, count: Count = counted): Promise<string[]> {
   personScrubs.count++;
   let found: Awaited<ReturnType<Count>>;
@@ -87,8 +96,8 @@ export async function saidOf(text: string, count: Count = counted): Promise<stri
     return [text];
   }
   if (found.blocked) return [text];
-  const values = found.cuts.filter((cut) => !NOT_HELD.has(cut.kind)).map((cut) => text.slice(cut.start, cut.end).trim());
-  return values.filter((value) => value.replace(/\s/g, "").length >= MIN_SECRET);
+  const values = found.cuts.filter((cut) => !NOT_HELD.has(cut.kind)).flatMap((cut) => spellingsOf(text.slice(cut.start, cut.end).trim()));
+  return [...new Set(values)].filter((value) => value.replace(/\s/g, "").length >= MIN_SECRET);
 }
 
 // ---------- once per run and message set: a console polls a run's view and its Timeline, and each reads the run's cut.
