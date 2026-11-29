@@ -192,6 +192,27 @@ test("attached: exec is the computer's process.start in /workspace/<cwd>, read a
   await refused(workspace.exec(["no-such-program-here"], { env: {}, timeoutMs: 1000 }), "NOT_FOUND");
 });
 
+test("attached: a write asks what is at every folder on its way and at its path at once, one round trip to the computer and not one a folder; each answer is still read in order", async () => {
+  const { root, computer, workspace } = await attached();
+  mkdirSync(join(root, "a", "b", "c"), { recursive: true });
+  const inner = computer.client;
+  let open = 0;
+  let most = 0;
+  // Each stat answers a little later, so stats asked one after another are never open together.
+  computer.client = { ...inner, async call(method, params, options) {
+    if (method !== "files.stat") return inner.call(method, params, options);
+    most = Math.max(most, ++open);
+    await new Promise((resolve) => setTimeout(resolve, 10));
+    try { return await inner.call(method, params, options); } finally { open--; }
+  } };
+  await workspace.write("a/b/c/d.txt", "x");
+  assert.equal(readFileSync(join(root, "a", "b", "c", "d.txt"), "utf8"), "x");
+  assert.equal(most, 4, "a, a/b and a/b/c, and the path itself, asked together");
+  // A link on the way still refuses before anything changes, whatever comes back past it.
+  computer.plant.link("/workspace/a/l");
+  await refused(workspace.write("a/l/c/e.txt", "x"), "ESCAPE", /"a\/l" is a symbolic link/);
+});
+
 test("attached, on a client that syncs the folder after each call that may change it (Archil): exec and a write answer with their syncs still in flight; grep, which reads the folder where it is kept, waits for one", async () => {
   const root = scratch();
   const local = localWorkspace(root);

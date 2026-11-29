@@ -201,14 +201,20 @@ export function attachedWorkspace(base: Workspace, computer: AttachableComputer,
    *  that changes the folder is refused before it changes anything, as a bind's host sync would refuse it after. A
    *  folder not there yet ends the walk (the call makes it). Reads follow links inside the computer, its mount the
    *  boundary. */
-  const noLinkOnTheWay = async (segments: readonly string[], count: number, rel: string): Promise<void> => {
-    for (let i = 1; i <= count; i++) {
-      const part = segments.slice(0, i).join("/");
-      const stat = await statOf(`${MOUNT_AT}/${part}`, rel);
-      if (stat === undefined) return;
-      if (stat.type === "symlink") throw new WorkspaceError("ESCAPE", `${JSON.stringify(part)} is a symbolic link, and a workspace follows none`, { path: rel });
-      if (stat.type !== "dir") return;
+  const noLinkOnTheWay = async (segments: readonly string[], count: number, rel: string, target = false): Promise<FileStat | undefined> => {
+    // Every stat is asked at once, one round trip to the computer rather than one a folder, and read in order as a walk
+    // reads them: an answer past where the walk ends (a folder not there, a file on the way) changes nothing, nor does
+    // its error. With `target`, what is at the path itself (statOf's answer) is asked with them and answered.
+    const stats = await Promise.all(Array.from({ length: count + (target ? 1 : 0) }, (_, i) => statOf(`${MOUNT_AT}/${segments.slice(0, i + 1).join("/")}`, rel).then((stat) => ({ stat }), (error: unknown) => ({ error }))));
+    for (const [i, entry] of stats.slice(0, count).entries()) {
+      if ("error" in entry) throw entry.error;
+      if (entry.stat === undefined) break;
+      if (entry.stat.type === "symlink") throw new WorkspaceError("ESCAPE", `${JSON.stringify(segments.slice(0, i + 1).join("/"))} is a symbolic link, and a workspace follows none`, { path: rel });
+      if (entry.stat.type !== "dir") break;
     }
+    const last = target ? stats[count] : undefined;
+    if (last !== undefined && "error" in last) throw last.error;
+    return last?.stat;
   };
 
   /** `bytes` in a temporary file beside the file at `segments`, durable, its path in the computer; removed on a
@@ -296,8 +302,7 @@ export function attachedWorkspace(base: Workspace, computer: AttachableComputer,
     async write(path, data) {
       const { rel, abs, segments } = below(path, "a file");
       const bytes = bytesOf(data);
-      await noLinkOnTheWay(segments, segments.length - 1, rel);
-      const existing = await statOf(abs, rel);
+      const existing = await noLinkOnTheWay(segments, segments.length - 1, rel, true);
       noLink(existing, rel);
       if (existing !== undefined && existing.type !== "file") throw new WorkspaceError("REFUSED", `${JSON.stringify(rel)} is not a file`, { path: rel });
       const temp = await tempOf(segments, rel, bytes, existing === undefined ? undefined : existing.mode & 0o777);
@@ -313,9 +318,8 @@ export function attachedWorkspace(base: Workspace, computer: AttachableComputer,
     async writeNew(path, data) {
       const { rel, abs, segments } = below(path, "a file");
       const bytes = bytesOf(data);
-      await noLinkOnTheWay(segments, segments.length - 1, rel);
       // Whatever is at the path (a file, a folder, a link) is kept, and a link there is never followed.
-      if ((await statOf(abs, rel)) !== undefined) return false;
+      if ((await noLinkOnTheWay(segments, segments.length - 1, rel, true)) !== undefined) return false;
       const temp = await tempOf(segments, rel, bytes, undefined);
       // A move without overwrite never replaces (computerd renames with RENAME_NOREPLACE, or links a file where it
       // cannot): a file that lands at the path after the check answers "exists", and is kept.
@@ -334,8 +338,7 @@ export function attachedWorkspace(base: Workspace, computer: AttachableComputer,
 
     async append(path, data) {
       const { rel, abs, segments } = below(path, "a file");
-      await noLinkOnTheWay(segments, segments.length - 1, rel);
-      noLink(await statOf(abs, rel), rel);
+      noLink(await noLinkOnTheWay(segments, segments.length - 1, rel, true), rel);
       for (const part of chunks(bytesOf(data))) await value(call("files.write", { path: abs, data: base64(part), append: true, parents: true }), rel);
       await synced(rel);
     },
@@ -388,8 +391,7 @@ export function attachedWorkspace(base: Workspace, computer: AttachableComputer,
     async remove(path, options = {}) {
       const where = at(path);
       if (where.segments.length === 0) throw new WorkspaceError("REFUSED", "the workspace's root is never removed", { path: "" });
-      await noLinkOnTheWay(where.segments, where.segments.length - 1, where.rel);
-      const existing = await statOf(where.abs, where.rel);
+      const existing = await noLinkOnTheWay(where.segments, where.segments.length - 1, where.rel, true);
       if (existing === undefined) {
         if (options.force) return;
         throw new WorkspaceError("NOT_FOUND", `${JSON.stringify(where.rel)} is not there`, { path: where.rel });
