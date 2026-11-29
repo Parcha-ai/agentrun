@@ -17,6 +17,7 @@ import { after, before, describe, it, test } from "node:test";
 import { fileURLToPath } from "node:url";
 import { DaemonClient, readBackOf, SYNC_MAX_BYTES, SYNC_MAX_ENTRIES } from "@parcha/agentrun-computer";
 import { archilWorkspace, resolveComputer, runKey } from "../dist/workspace/index.js";
+import { recordMeta, recordWords } from "../dist/workspace/synced-folder.js";
 import { computerdListening } from "../../computer/test/computerd-listening.mjs";
 import { FakeArchilDisk, FakeDiskError } from "./fixtures/archil-fake.mjs";
 import { fakeComputer } from "./workspace-fake-computer.mjs";
@@ -188,6 +189,49 @@ test("release: a final delta lands what a background program wrote since the las
   failing.putObject = async () => { throw new FakeDiskError(503, "ServiceUnavailable", "the disk is away"); };
   await assert.rejects(second.run.release(), /^Error: the run's folder was not let go cleanly: the final sync failed \(1 of the folder's changes did not land, and are sent again at the next sync: late\.log: .*\), so writes since the last sync may be lost$/);
   assert.deepEqual(second.side.released, [other.id]);
+});
+
+// An Archil mount's park and release record its modes and links in sync.json (recordMeta). Archil's account limit on
+// that write (402, 429) is a failed save, in serve's words, so the park keeps nothing that claims the folder was saved;
+// only a folder over a synced folder's own cap records nothing and is no failure.
+test("recordMeta: Archil's 402 or 429 on the sync.json write fails the save in serve's words; a folder over a cap records nothing and is no failure", async () => {
+  const QUOTA = "Archil says the account is out of quota or credit. Check the Archil account's plan and billing, then try again.";
+  for (const [status, code] of [[402, "PaymentRequired"], [429, "SlowDown"]]) {
+    const root = scratch();
+    writeFileSync(join(root, "run.sh"), "#!/bin/sh\n");
+    chmodSync(join(root, "run.sh"), 0o755);
+    const disk = new FakeArchilDisk();
+    const lines = [];
+    const workspace = archilWorkspace(disk, ROOT, { tell: { runId: "r1", log: (line) => void lines.push(line) } });
+    const put = disk.putObject.bind(disk);
+    disk.putObject = async (key, body) => {
+      if (key === META) throw new FakeDiskError(status, code, `account acme-0123 is over its plan writing ${META}`);
+      return put(key, body);
+    };
+    const recorded = await recordMeta(workspace.syncStore(), fakeComputer(root).client);
+    assert.equal(recorded.ok, false, `${status}: the save failed, never taken for a folder over a cap`);
+    assert.ok(recorded.error.message.includes(QUOTA), `${status}: ${recorded.error.message}`);
+    assert.doesNotMatch(recorded.error.message, /acme-0123|over its plan/, `${status}: Archil's own words are the log's`);
+    assert.match(recordWords(recorded.error.message), /^the run's folder's modes and links were not recorded in its sync\.json /, `${status}`);
+    assert.equal(lines.filter((line) => line.includes("over its plan")).length, 1, `${status}: one log line: ${JSON.stringify(lines)}`);
+    assert.equal(disk.files.has(META), false, `${status}: nothing was written`);
+  }
+  // A folder over the cap (its listing stands for more bytes than a synced folder holds): nothing written, no failure.
+  const root = scratch();
+  writeFileSync(join(root, "big.bin"), "b");
+  const disk = new FakeArchilDisk();
+  const { client } = fakeComputer(root);
+  const big = {
+    async call(method, params, options) {
+      const got = await client.call(method, params, options);
+      if (method !== "files.list" || !got.ok) return got;
+      return { ok: true, value: { ...got.value, entries: got.value.entries.map((entry) => (entry.type === "file" ? { ...entry, size: SYNC_MAX_BYTES + 1 } : entry)) } };
+    },
+    close() {},
+  };
+  const recorded = await recordMeta(archilWorkspace(disk, ROOT).syncStore(), big);
+  assert.deepEqual(recorded, { ok: true, value: undefined }, JSON.stringify(recorded));
+  assert.equal(disk.files.has(META), false, "a folder over the cap records nothing");
 });
 
 const ARCH = { x64: "amd64", arm64: "arm64" }[process.arch];
