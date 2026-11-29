@@ -3118,7 +3118,7 @@ export const COMMANDS = [
         "name": "max_cost_usd",
         "type": "number",
         "required": false,
-        "description": "This run's cap, for every turn of it. Default the definition's `max_cost_usd`, else the effort default."
+        "description": "This run's cap, for every turn of it. Default the definition's `max_cost_usd`, else none. A hosted install may apply its own default cap, and the run read names it in `cost.cap_usd`."
       },
       {
         "name": "quote_id",
@@ -3794,7 +3794,7 @@ export const COMMANDS = [
         "name": "max_cost_usd",
         "type": "number",
         "required": false,
-        "description": "This run's cap, for every turn of it. Default the definition's `max_cost_usd`, else the effort default."
+        "description": "This run's cap, for every turn of it. Default the definition's `max_cost_usd`, else none. A hosted install may apply its own default cap, and the run read names it in `cost.cap_usd`."
       },
       {
         "name": "quote_id",
