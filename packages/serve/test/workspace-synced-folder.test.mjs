@@ -234,6 +234,35 @@ test("recordMeta: Archil's 402 or 429 on the sync.json write fails the save in s
   assert.equal(disk.files.has(META), false, "a folder over the cap records nothing");
 });
 
+// A claim on an Archil mount empties the folder's sync.json first (emptyMeta). The disk's store already said a failed
+// write in serve's words, and logged Archil's on one line; the claim's failure passes those words on and logs nothing more.
+test("a claim on an Archil mount whose sync.json can't be emptied fails in serve's words, Archil's on exactly one runner log line", async () => {
+  const DOWN = "Archil couldn't be reached. Try again, or pick another place in Settings.";
+  const disk = new FakeArchilDisk();
+  disk.files.set(META, Buffer.from(JSON.stringify({ modes: { "bin/run": 0o755 }, links: {} })));
+  const put = disk.putObject.bind(disk);
+  disk.putObject = async (key, body) => {
+    if (key === META) throw new FakeDiskError(503, "ServiceUnavailable", `the disk behind ${META} is away`);
+    return put(key, body);
+  };
+  const lines = [];
+  const tell = { runId: "r1", log: (line) => void lines.push(line) };
+  const workspace = archilWorkspace(disk, ROOT, { tell });
+  const launched = [];
+  const side = { keysOf: async () => ({ MODAL_TOKEN_ID: "fake-test-id", MODAL_TOKEN_SECRET: "fake-test-secret" }), launch: async (entry, spec) => { launched.push(spec); throw new Error("never launched"); } };
+  const resolved = await resolveComputer({ kind: "sandbox", provider: "modal" }, 2, KINDS, side);
+  assert.equal(resolved.folder, "archil");
+  const error = await resolved.start({ workspace, check: CHECK, store: workspace.syncStore(), held: {}, tell }).then(() => undefined, (thrown) => thrown);
+  assert.ok(error, "the claim fails");
+  assert.equal(error.code, "computer_unavailable");
+  assert.deepEqual(launched, [], "nothing rented");
+  assert.equal(lines.length, 1, `one runner log line for the one failure: ${JSON.stringify(lines)}`);
+  assert.ok(lines[0].startsWith("run r1 files: down: ") && lines[0].includes("is away"), lines[0]);
+  assert.ok(error.message.startsWith("Modal could not start a sandbox computer: the run's folder's sync.json could not be emptied: "), error.message);
+  assert.ok(error.message.includes(DOWN), error.message);
+  assert.doesNotMatch(error.message, /is away/, "Archil's own words are the log's");
+});
+
 const ARCH = { x64: "amd64", arm64: "arm64" }[process.arch];
 const DAEMON = fileURLToPath(new URL(`../../computer/dist/computerd-linux-${ARCH}`, import.meta.url));
 const userns = spawnSync("unshare", ["-Ur", "unshare", "-n", "true"]).status === 0;
