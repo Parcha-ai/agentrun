@@ -101,7 +101,7 @@ import { readKept } from "./workspace/computer-kept.js";
 import { dialHost, liveReachOf, reachForRun } from "./live-reach.js";
 import { screenWaitEnded } from "./browser-wait-ended.js";
 import { durationMs, logLine } from "./print.js";
-import { type RunMoment, type State, type Status, WITHHELD_TITLE } from "./run-view.js";
+import { type RunMoment, type State, type Status } from "./run-view.js";
 import { keepPresence, type Presence, refusedEnd, runnersRefused } from "./runner/presence.js";
 import { openRoundsOf } from "./learning-rounds.js";
 import { approve, archiveRun, cancel, message, pause as pauseRunOverStore, prepareLaunch, raiseCap, resume as resumeRunOverStore, type StartDeps, startInline, type StartOptions, startRun, stop as stopRunOverStore } from "./runs-over-store.js";
@@ -4817,11 +4817,10 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
   /** A run create's answer goes back to the caller who sent its body, and an Idempotency-Key replay of it only to a caller
    *  holding that same body: its input is the one sent (`sent`), whole, when what the server wrote of it (the run's launch,
    *  cut of the values the server hands) is that input unchanged, and null otherwise, so no value the server hands goes
-   *  back. A withheld run's (its title WITHHELD_TITLE) stays null, as its view's. The run's reads, which other readers and
-   *  later sessions see (its view, Run again), serve its input whole or not at all by their own rule (store-view.ts
-   *  viewOfRun). */
+   *  back: it holds nothing the caller did not send. The run's reads, which other readers and later sessions see (its
+   *  view, Run again), serve its input whole or not at all by their own rule (store-view.ts viewOfRun). */
   async function inputAsSent(view: Record<string, unknown> | undefined, runId: string, sent: unknown): Promise<Record<string, unknown> | undefined> {
-    if (!view || !("input" in view) || view.title === WITHHELD_TITLE) return view;
+    if (!view) return view;
     const launch = await launchOf(store, runId);
     return { ...view, input: isObject(sent) && isDeepStrictEqual(launch?.input, sent) ? sent : null };
   }
