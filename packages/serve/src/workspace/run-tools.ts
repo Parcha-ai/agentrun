@@ -46,7 +46,7 @@ import type { HostTool } from "@parcha/agentrun-kernel";
 import { type CapabilityKind, COMPUTER_OP_TOOL, COMPUTER_TOOLS, createRegistry, endBackground, HANDOFF_TOOL, type Registry, unsavedScreenshot, withoutOps } from "@parcha/agentrun-kernel/kernel";
 import type { ComputerClient, HelloResult } from "@parcha/agentrun-computer";
 import { type Card, createSurface } from "@parcha/agentrun-computer/surface";
-import type { AttachableComputer, MountCheck } from "./attach.js";
+import { type AttachableComputer, boxFiles, type MountCheck } from "./attach.js";
 import { portOf, type ShellPolicy } from "./computer-ports.js";
 import { answerText, type PiAnswer, piExecutor, type PiExecutor } from "./executors.js";
 import { ARCHIL_MAX_EXEC_S, type Hands, handsOf, MAX_EXEC_S, shellEnv } from "./hands.js";
@@ -238,7 +238,10 @@ export async function runHands(workspace: Workspace, claimed: RunComputer | unde
   const prelude = policyPrelude(options.bashPolicy);
   // And on Archil's serverless exec, no network for the shell's commands.
   const network = options.bashPolicy !== undefined && mounted === undefined && options.mode === 2 ? { network: "deny" as const } : {};
-  const fileEnv = piEnv(scratched, { cwd, aliases: names.slice(1), env, defaultTimeoutS: maxExecS, ...(prelude ? { prelude } : {}), ...network });
+  // In a computer that mounts the folder, read, write and edit reach the computer's own files too (boxFiles), as its
+  // shell does; with none, a path outside the folder is this machine's, and stays refused.
+  const box = mounted === undefined ? {} : { box: boxFiles(mounted.computer) };
+  const fileEnv = piEnv(scratched, { cwd, aliases: names.slice(1), env, defaultTimeoutS: maxExecS, ...(prelude ? { prelude } : {}), ...network, ...box });
   const tools = Object.fromEntries([...fileTools(), bashTool()].map((tool) => [tool.name, tool]));
   const read = mounted === undefined ? tools.read! : readAnywhereInComputer(tools.read!, attached, names, env);
   const executor = (tool: typeof read) => piExecutor(tool, fileEnv, options.context);

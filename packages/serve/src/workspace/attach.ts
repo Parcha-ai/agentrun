@@ -79,7 +79,7 @@ import type {
 } from "@parcha/agentrun-computer";
 import { relativeSegments } from "./paths.js";
 import {
-  abortError, type Entry, EXEC_OUTPUT_MAX, type ExecOptions, type ExecResult, type GrepOptions, type GrepResult, READ_MAX, type Stat,
+  abortError, type Entry, EXEC_OUTPUT_MAX, type ExecOptions, type ExecResult, type FilePort, type GrepOptions, type GrepResult, READ_MAX, type Stat,
   type Workspace, WorkspaceError, type WorkspaceErrorCode,
 } from "./workspace.js";
 
@@ -502,6 +502,67 @@ export function attachedWorkspace(base: Workspace, computer: AttachableComputer,
 }
 
 /** An Archil read-back's hold and epoch, where D gives them (its Archil mount change adds both). */
+/**
+ * The computer's own files, at their absolute paths: where pi's file tools reach a path outside the run's folder in a
+ * computer (pi-env.ts). The computer is the agent's machine, as native pi's is, and the run's shell already reaches all
+ * of it, so read, write and edit do too, as the computer's programs do (computerd's files calls): a link is followed, a
+ * write replaces the file in place and keeps its mode, a missing parent folder is made. None of it is the run's folder,
+ * so no call waits for the folder's sync.
+ */
+export function boxFiles(computer: Pick<AttachableComputer, "client">): FilePort {
+  const call = <M extends DaemonMethod>(method: M, params: DaemonMethods[M]["params"]): Promise<Result<DaemonMethods[M]["result"]>> => computer.client.call(method, params, BACKGROUND);
+  const absolute = (path: string): string => {
+    if (!path.startsWith("/") || path.includes("\0")) throw new WorkspaceError("REFUSED", `${JSON.stringify(path)} is not an absolute path in the computer`, { path });
+    return path;
+  };
+  const writeAll = async (path: string, data: Uint8Array | string, append: boolean): Promise<void> => {
+    for (const [i, part] of chunks(bytesOf(data)).entries()) await value(call("files.write", { path, data: base64(part), parents: true, ...(append || i > 0 ? { append: true } : {}) }), path);
+  };
+  return {
+    async stat(path) {
+      const result = await call("files.stat", { path: absolute(path), follow: true });
+      if (!result.ok) return result.error.code === "not_found" || result.error.code === "not_dir" ? undefined : value(Promise.resolve(result), path);
+      const { type, size, mtimeMs } = result.value;
+      return { kind: type === "dir" ? "dir" : type === "file" ? "file" : "other", size: type === "dir" ? 0 : size, mtimeMs };
+    },
+    async read(path, range) {
+      const offset = range?.offset ?? 0;
+      const parts: Uint8Array[] = [];
+      for (let got = 0; ;) {
+        const want = Math.min(COMPUTER_CHUNK, (range?.length ?? READ_MAX) - got);
+        if (want <= 0) break;
+        const chunk = await value(call("files.read", { path: absolute(path), offset: offset + got, length: want }), path);
+        if (range?.length === undefined && chunk.size - offset > READ_MAX) throw new WorkspaceError("TOO_LARGE", `${JSON.stringify(path)} is ${chunk.size} bytes; a read returns at most ${READ_MAX} (read it in ranges)`, { path });
+        const data = Buffer.from(chunk.data, "base64");
+        parts.push(data);
+        got += data.length;
+        if (chunk.eof || data.length === 0) break;
+      }
+      return Buffer.concat(parts);
+    },
+    write: (path, data) => writeAll(absolute(path), data, false),
+    append: (path, data) => writeAll(absolute(path), data, true),
+    async list(dir) {
+      const entries: Entry[] = [];
+      for (let offset = 0; ;) {
+        const page = await value(call("files.list", { path: absolute(dir), depth: 1, offset }), dir);
+        for (const entry of page.entries) {
+          const name = entry.path.slice(entry.path.lastIndexOf("/") + 1);
+          if (entry.type === "file" || entry.type === "dir") entries.push({ name, kind: entry.type, size: entry.type === "dir" ? 0 : entry.size, mtimeMs: entry.mtimeMs });
+        }
+        if (!page.truncated || page.entries.length === 0) break;
+        offset += page.entries.length;
+      }
+      return entries.sort((a, b) => (a.name < b.name ? -1 : a.name > b.name ? 1 : 0));
+    },
+    mkdir: async (dir) => { await value(call("files.mkdir", { path: absolute(dir), parents: true }), dir); },
+    remove: async (path, options = {}) => {
+      const removed = await call("files.remove", { path: absolute(path), ...(options.recursive ? { recursive: true } : {}) });
+      if (!removed.ok && !(options.force && removed.error.code === "not_found")) await value(Promise.resolve(removed), path);
+    },
+  };
+}
+
 const held = (back: MountReadBack): { exclusive?: unknown; epoch?: unknown } => back as { exclusive?: unknown; epoch?: unknown };
 /** A read-back in words, never with the token (D's read-backs hold none). */
 const shown = (back: MountReadBack): string => {

@@ -3,7 +3,7 @@
 // to .agentrun/output/ in the run's folder (read can open it), a signal is 128 + n, the environment is only what it is
 // given, and a timeout, an abort and a cwd outside are said as pi's own environment says them.
 import assert from "node:assert/strict";
-import { mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import { chmodSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, statSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { after, test } from "node:test";
@@ -11,6 +11,7 @@ import { BACKGROUND_CONTEXT as ctx } from "@earendil-works/chord/context";
 import { hostToolsOf } from "./host-tools-of.mjs";
 import { localWorkspace } from "../dist/workspace/index.js";
 import { bashTool, fileTools, OUTPUT_DIR, piEnv, readAnywhereInComputer } from "../dist/workspace/pi-env.js";
+import { boxFiles } from "../dist/workspace/attach.js";
 import { readBackOf } from "@parcha/agentrun-computer";
 import { fakeComputer } from "./workspace-fake-computer.mjs";
 import { realProcesses } from "./workspace-fake-processes.mjs";
@@ -86,6 +87,33 @@ test("in a computer read opens an image at any path there (a render in /tmp), re
   assert.deepEqual(await call([tool], "read", { path: join(elsewhere, "notes.txt") }), { text: `${join(elsewhere, "notes.txt")}: outside the workspace`, isError: true });
   const none = onWorkspace(root);
   assert.deepEqual(await call(none, "read", { path: join(elsewhere, "render.png") }), { text: `${join(elsewhere, "render.png")}: outside the workspace`, isError: true }, "with no computer, read never opens a path outside");
+});
+
+test("in a computer, read, write and edit reach the computer's own files outside the run's folder, as native pi's reach its machine's: a file there is read, edited and written in place (its mode kept, a link followed, a new folder made), a `..` path from /workspace too; `~` stays refused, and with no computer a path outside is refused", async () => {
+  const root = scratch();
+  const box = scratch();
+  mkdirSync(join(box, "app"));
+  writeFileSync(join(box, "app", "main.py"), "print(1)\n");
+  chmodSync(join(box, "app", "main.py"), 0o755);
+  symlinkSync(join(box, "app", "main.py"), join(box, "app", "linked.py"));
+  const computer = fakeComputer(root, { box });
+  const attached = await localWorkspace(root).attach(computer, { readBackOf });
+  const env = piEnv(attached, { cwd: "/workspace", env: {}, defaultTimeoutS: 120, box: boxFiles(computer) });
+  const tools = hostToolsOf({ env: async () => env }, NAMES, ctx, new Map(), fileTools());
+  const read = await call(tools, "read", { path: "/app/main.py" });
+  assert.equal(read.isError, false, read.text);
+  assert.match(read.text, /print\(1\)/);
+  const edited = await call(tools, "edit", { path: "/app/main.py", edits: [{ oldText: "print(1)", newText: "print(2)" }] });
+  assert.equal(edited.isError, false, edited.text);
+  assert.equal(readFileSync(join(box, "app", "main.py"), "utf8"), "print(2)\n");
+  assert.equal(statSync(join(box, "app", "main.py")).mode & 0o777, 0o755, "the file keeps its mode");
+  assert.match((await call(tools, "read", { path: "/app/linked.py" })).text, /print\(2\)/, "a link in the computer is followed, as its programs follow it");
+  assert.match((await call(tools, "read", { path: "../app/main.py" })).text, /print\(2\)/, "a path that leaves /workspace by .. is the computer's file");
+  assert.equal((await call(tools, "write", { path: "/app/out/result.txt", content: "done" })).isError, false);
+  assert.equal(readFileSync(join(box, "app", "out", "result.txt"), "utf8"), "done");
+  assert.deepEqual(await call(tools, "read", { path: "~/notes.txt" }), { text: "~/notes.txt: outside the workspace", isError: true });
+  const none = onWorkspace(root);
+  assert.deepEqual(await call(none, "read", { path: "/app/main.py" }), { text: "/app/main.py: outside the workspace", isError: true }, "with no computer, a path outside is this machine's, and refused");
 });
 
 /** pi's bash on the Workspace, through a host tool: the answer a model reads. */
