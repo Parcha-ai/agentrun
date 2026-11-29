@@ -850,15 +850,18 @@ export async function catalogPrices(): Promise<Map<string, Listed[]>> {
   return out;
 }
 
-/** The providers pi-ai's `catalog` (catalogPrices') lists `id` under (its own id, the last segment, in either version
- *  form) when none of them is `harness`'s catalog vendor or one of its providers (HARNESS_CATALOG_VENDOR: openai, and
+/** The providers pi-ai's `catalog` (catalogPrices') lists `id` under (each tail of it, the whole id to its last segment,
+ *  in either version form) when none of them is `harness`'s catalog vendor or one of its providers (HARNESS_CATALOG_VENDOR: openai, and
  *  openai-codex): a model the harness's own catalog has no metadata for. Empty for a harness with no catalog vendor, a
  *  model listed under its vendor, and an id the catalog does not list (a gateway's own alias, which may be anything). */
 export function catalogMissOf(catalog: ReadonlyMap<string, readonly Listed[]>, harness: string, id: string): string[] {
   const vendor = Object.hasOwn(HARNESS_CATALOG_VENDOR, harness) ? HARNESS_CATALOG_VENDOR[harness]! : undefined;
   if (vendor === undefined) return [];
-  const own = id.split("/").at(-1)!;
-  const providers = [...new Set([own, ...flippedForms(own)].flatMap((form) => catalog.get(form) ?? []).map((entry) => entry.provider))];
+  // pi-ai keys some entries by a vendor-prefixed id (google/gemma-3-27b-it): each tail of the id is looked up, the whole
+  // id, a gateway's longer one around it, and the last segment.
+  const segments = id.split("/");
+  const tails = segments.map((_, at) => segments.slice(at).join("/"));
+  const providers = [...new Set(tails.flatMap((tail) => [tail, ...flippedForms(tail)]).flatMap((form) => catalog.get(form) ?? []).map((entry) => entry.provider))];
   return providers.some((provider) => provider === vendor || provider.startsWith(`${vendor}-`)) ? [] : providers;
 }
 
