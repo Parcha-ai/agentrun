@@ -367,6 +367,15 @@ test("a name Daytona already holds (409) is exists, and makes and deletes nothin
 	assert.equal(rec.requests.filter((r) => r.method === "DELETE").length, 0);
 });
 
+test("a create Daytona refuses for its organization's memory limit (400) is limit, sent once, and makes and deletes nothing", async () => {
+	const body = { statusCode: 400, message: "Total memory limit exceeded. Maximum allowed: 10GiB. To increase concurrency limits, upgrade your organization's Tier by visiting https://app.daytona.io/dashboard/limits.", error: "Bad Request" };
+	const { rec, provider } = setup({ "GET /api/sandbox": { body: { items: [] } }, "POST /api/sandbox": { status: 400, body } });
+	const made = await provider.create(SPEC, { requestId: "r-capacity" });
+	assert.equal(made.error?.code, "limit", JSON.stringify(made));
+	assert.equal(rec.requests.filter((r) => r.method === "POST").length, 1);
+	assert.equal(rec.requests.filter((r) => r.method === "DELETE").length, 0);
+});
+
 test("the read-back: Daytona's states as the adapter's, its end, its GPUs and its words for a failure; a destroyed sandbox is none", async () => {
 	const read = async (fields) => {
 		const sb = sandbox(fields);
