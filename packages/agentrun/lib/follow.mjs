@@ -28,7 +28,7 @@ export const FLAGS = {
   createRun: {
     options: { wait: { type: "boolean" }, timeout: { type: "string" } },
     help: [
-      ["--wait", "then wait until the run ends or waits on a person, and print it as runs wait does"],
+      ["--wait", `then wait until the run ends or waits on a person, and print it as runs wait does. A start the server answers as retryable (a run still starting), or whose connection closes before its answer, is sent again with the same body and Idempotency-Key (--idempotency-key, else one made for this command; none for a trigger_firing body, the firing being its key), after the wait it asks for, until --timeout (else ${REQUEST_MS / 1000} s)`],
       ["--timeout SECONDS", "with --wait: stop waiting after this long, exit 1 (the run goes on)"],
     ],
   },
@@ -83,7 +83,7 @@ const jsonOf = (text) => {
     return undefined;
   }
 };
-const pause = (ms) => new Promise((resolve) => setTimeout(resolve, timerMs(ms)));
+export const pause = (ms) => new Promise((resolve) => setTimeout(resolve, timerMs(ms)));
 /** The wait before try `tries + 1`: the client's own delay, doubling up to its cap, and never under the server's `retry`
  *  (`floor`), which may be above that cap. */
 export const backoff = (tries, floor = 0) => Math.max(floor, Math.min(MAX_BACKOFF_MS, BACKOFF_MS * 2 ** (tries - 1)));

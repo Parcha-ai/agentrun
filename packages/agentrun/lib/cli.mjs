@@ -11,12 +11,13 @@
 // delete) is deploy.mjs's, and race start and race show (one task on 2 to 4 harness and model lanes, as the console's
 // New race form starts one) are race.mjs's. Any other word runs agentrun-WORD from PATH, as git runs git-WORD (externalOf, below).
 import { spawn } from "node:child_process";
+import { randomUUID } from "node:crypto";
 import { accessSync, closeSync, constants, fstatSync, openSync, readFileSync, statSync } from "node:fs";
 import { homedir, constants as osConstants } from "node:os";
 import { delimiter, isAbsolute, join, resolve, win32 } from "node:path";
 import { parseArgs } from "node:util";
 import { COMMANDS, SECRET_ROUTES } from "./commands.generated.mjs";
-import { ALL, FLAGS, MAX_PAGES, REQUEST_MS, WAIT, followTimeline, timelineMark, timerMs, waitRun } from "./follow.mjs";
+import { ALL, FLAGS, MAX_PAGES, REQUEST_MS, WAIT, backoff, followTimeline, pause, timelineMark, timerMs, waitRun } from "./follow.mjs";
 import { guarded, refusalExit } from "./login.mjs";
 import { LOCAL } from "./local.mjs";
 import { apiBase, checkedBase } from "./target.mjs";
@@ -319,18 +320,36 @@ function unsupported(bytes) {
 }
 
 /** One request: `{ response, bytes }`, `{ code }` once it was refused (its error on stderr), or `{ late: true }` once
- *  `signal`, when given, ended it first. */
-async function request(client, { method, path, headers, body, type, signal }) {
+ *  `signal`, when given, ended it first. With `retryable`, a refusal whose error says `retryable: true` is
+ *  `{ retryAfterMs, response, bytes }` instead, nothing printed: the caller sends it again or refuses it; and a request
+ *  that got no answer (a connection refused or closed before it) is `{ dropped: error }`, not exit 3. */
+async function request(client, { method, path, headers, body, type, signal, retryable }) {
   try {
     const sent = new Headers(headers);
     if (body !== undefined) sent.set("content-type", type);
     const response = await client.fetch(path, { method, signal, headers: sent, body });
     const bytes = Buffer.from(await response.arrayBuffer());
-    return response.ok ? { response, bytes } : { code: client.refused(response, bytes) };
+    if (response.ok) return { response, bytes };
+    const again = retryable ? retryAfterOf(bytes) : undefined;
+    return again === undefined ? { code: client.refused(response, bytes) } : { retryAfterMs: again, response, bytes };
   } catch (error) {
     if (signal?.aborted) return { late: true };
+    if (retryable) return { dropped: error };
     throw client.unreachable(error);
   }
+}
+
+/** The fetch failure codes that mean a connection closed before its answer, so the server may have taken the request:
+ *  closed by the other side (undici's SocketError), or reset. Only these are sent again; any other failure (none
+ *  reached, a failed TLS handshake, one unknown) never is. */
+const CLOSED_MID_ANSWER = new Set(["UND_ERR_SOCKET", "ECONNRESET"]);
+
+/** A refusal's `retry_after_ms` when its error envelope says `retryable: true` (0 when it names no wait), else undefined. */
+function retryAfterOf(bytes) {
+  const error = jsonOf(bytes)?.value?.error;
+  if (error?.retryable !== true) return undefined;
+  const ms = error.retry_after_ms;
+  return typeof ms === "number" && Number.isFinite(ms) && ms > 0 ? ms : 0;
 }
 
 /** One request, its answer on stdout; the exit code. */
@@ -543,20 +562,74 @@ async function command(entry, argv, env, io) {
     return code;
   }
   if (entry.operationId === "sendMessage") return messageAndWait(client, req, args[0], timeout);
-  // The start is bounded as the wait is: by --timeout, which the wait then has what is left of, else as one of the
-  // wait's requests is.
+  return startAndWait(client, req, args[0], timeout);
+}
+
+const IDEMPOTENCY_KEY = "Idempotency-Key";
+
+/** `runs start AGENT_ID ... --wait`: the start, then the run waited for (waitRun). The start is bounded as the wait is:
+ *  by --timeout, which the wait then has what is left of, else as one of the wait's requests is. A start the server
+ *  refuses with `retryable: true` (a run still starting, a busy store) is sent again with the same body and the same
+ *  Idempotency-Key, after its retry_after_ms or else a capped backoff, until that bound: the server answers a retry
+ *  with the run it started, never a second one. A start whose connection closed before its answer (CLOSED_MID_ANSWER:
+ *  the server may have taken it) is sent again the same way, after the backoff. Any other failure is not: before any
+ *  answer (no server reached, a failed TLS handshake) it is exit 3 at once; after one, it gives up naming the key. The key is
+ *  --idempotency-key's, else one made once for this command; a trigger firing's start (`trigger_firing` in the body)
+ *  gets none made, the firing being its key (createRun refuses one with it, 422, and a key given is sent as given). */
+async function startAndWait(client, req, agentId, timeout) {
+  const { io } = client;
   const began = Date.now();
   const bound = timeout ?? REQUEST_MS;
-  const started = await request(client, { ...req, signal: AbortSignal.timeout(timerMs(bound)) });
-  if (started.late) {
-    const said = `The server did not answer the start within ${bound / 1000} s; it may have started the run: look for it with \`agentrun runs list --agent ${args[0]}\`.`;
-    if (timeout === undefined) throw new Exit(3, said);
-    return io.stderr.write(`${said}\n`), 1;
+  const deadline = began + bound;
+  const firing = req.body === undefined ? undefined : jsonOf(req.body)?.value?.trigger_firing;
+  const key = req.headers[IDEMPOTENCY_KEY] ?? (firing === undefined ? randomUUID() : undefined);
+  const headers = key === undefined ? req.headers : { ...req.headers, [IDEMPOTENCY_KEY]: key };
+  const firingId = typeof firing?.firing_id === "string" && /^[\x21-\x7e]{1,256}$/.test(firing.firing_id) ? firing.firing_id : undefined;
+  const same = key !== undefined ? "Idempotency-Key" : "trigger firing";
+  const again = `look for it with \`agentrun runs list --agent ${agentId}\`, or start it again ${key !== undefined ? `with --idempotency-key ${key}` : `with the same trigger_firing${firingId ? ` (firing ${firingId})` : ""}`} to get that run rather than a second one.`;
+  let reached = false;
+  for (let tries = 1; ; tries++) {
+    const left = Math.max(1, deadline - Date.now());
+    const started = await request(client, { ...req, headers, retryable: true, signal: AbortSignal.timeout(timerMs(left)) });
+    if (started.late) {
+      const said = `The server did not answer the start within ${bound / 1000} s; it may have started the run: ${again}`;
+      if (timeout === undefined) throw new Exit(3, said);
+      return io.stderr.write(`${said}\n`), 1;
+    }
+    if (started.dropped) {
+      // Only the cause's code: a fetch error's message can quote a header, the token's among them.
+      const cause = started.dropped?.cause?.code ?? started.dropped?.name;
+      if (!CLOSED_MID_ANSWER.has(cause)) {
+        if (!reached) throw client.unreachable(started.dropped);
+        throw new Exit(3, `The start could not be sent again (${cause}), ${tries} tries in ${Math.round((Date.now() - began) / 1000)} s; the run may already be running: ${again}`);
+      }
+      // A connection closed mid-answer was made: the server may hold the start, so a later failure names the key.
+      reached = true;
+      const wait = backoff(tries);
+      if (Date.now() + wait < deadline) {
+        io.stderr.write(`The connection closed before the server answered the start (${cause}); sending it again in ${wait / 1000} s with the same ${same}.\n`);
+        await pause(wait);
+        continue;
+      }
+      throw new Exit(3, `The connection closed before the server answered the start (${cause}), ${tries} tries in ${Math.round((Date.now() - began) / 1000)} s; the run may already be running: ${again}`);
+    }
+    reached = true;
+    if (started.retryAfterMs !== undefined) {
+      const wait = backoff(tries, started.retryAfterMs);
+      if (Date.now() + wait < deadline) {
+        io.stderr.write(`The server has not started the run yet (${started.response.status}, retryable); sending the start again in ${wait / 1000} s with the same ${same}.\n`);
+        await pause(wait);
+        continue;
+      }
+      const code = client.refused(started.response, started.bytes);
+      io.stderr.write(`The server still answered the start as retryable after ${Math.round((Date.now() - began) / 1000)} s (${tries} tries); the run may already be running: ${again}\n`);
+      return code;
+    }
+    if (started.code !== undefined) return started.code;
+    const run = jsonOf(started.bytes)?.value;
+    if (!runIdOk(run?.run_id)) return io.stderr.write("The server's answer to the start names no usable run_id.\n"), 1;
+    return waitRun(client, run.run_id, timeout === undefined ? undefined : Math.max(1, timeout - (Date.now() - began)));
   }
-  if (started.code !== undefined) return started.code;
-  const run = jsonOf(started.bytes)?.value;
-  if (!runIdOk(run?.run_id)) return io.stderr.write("The server's answer to the start names no usable run_id.\n"), 1;
-  return waitRun(client, run.run_id, timeout === undefined ? undefined : Math.max(1, timeout - (Date.now() - began)));
 }
 
 /** A hand-written command of LOCAL: its flags and arguments checked, then its `run`, with this module's custody of the

@@ -809,7 +809,7 @@ async function runnerCheck(args: ReturnType<typeof runnerArgs>, env: NodeJS.Proc
   const flagged = "harnessModules" in args && args.harnessModules?.length ? args.harnessModules.join(",") : undefined;
   const recipesFlagged = "harnessRecipes" in args && args.harnessRecipes?.length ? args.harnessRecipes.join(",") : undefined;
   const read = (one: string) => (one === HARNESS_MODULES_SETTING && flagged !== undefined ? flagged : one === HARNESS_RECIPES_SETTING && recipesFlagged !== undefined ? recipesFlagged : (secret(one) ?? env[one]));
-  const rows: CheckRow[] = args.heartbeatOnly ? [] : await checkRunnerEnv({ ...(args.dataDir ? { dataDir: args.dataDir } : {}), env, read });
+  const rows: CheckRow[] = args.heartbeatOnly ? [] : await checkRunnerEnv({ ...(args.dataDir ? { dataDir: args.dataDir } : {}), env, read, waitForServer: args.envOnly === true, say: (line) => console.error(`agentrun-serve runner: ${line}`) });
   // What the runner's start refuses before it claims (runnerMain): its run slots, drain and free-model requests, the
   // Archil settings it is given, and its runs' isolation (the user each run runs as, and the image's helper that switches
   // to it), checked the same way, so a runner whose start would stop or claim nothing never passes this check.

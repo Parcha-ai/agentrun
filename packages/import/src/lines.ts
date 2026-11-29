@@ -2,11 +2,11 @@
 // into a Session, a line that is not JSON, or not a record its source knows, passed over. A read goes on from a cursor:
 // the file's identity (device, inode), the byte after the last whole line read, and the read's state, so a later read
 // takes only the bytes written since.
-import { type FileHandle, open } from "node:fs/promises";
 import { addRequest, type Counts, counts, trimmed } from "./counts.js";
 import { DROPS_CURSOR, type InternalReadOptions, NO_READ_AHEAD } from "./internal.js";
 import { type Env, type Locator, type Reader, type ReadOptions, type ReadResult, rememberUser } from "./reader.js";
 import { type Fields, fieldsOf, type Shape, scan } from "./scan.js";
+import { openSession, type SessionHandle } from "./session-file.js";
 import { isObject, mostEffortOf, timeOf } from "./text.js";
 import { ACTIVE_GAP_MS, type Answer, type ChainRecord, type SessionOf, type Turn } from "./types.js";
 
@@ -120,7 +120,7 @@ export type FileCursor = {
 };
 
 /** The up to 64 bytes before `offset` in the open file, base64. */
-async function markOf(handle: FileHandle, offset: number): Promise<string> {
+async function markOf(handle: SessionHandle, offset: number): Promise<string> {
   const n = Math.min(64, offset);
   if (n === 0) return "";
   const bytes = Buffer.alloc(n);
@@ -138,7 +138,7 @@ const ahead = <T>(read: Promise<T>): Promise<T> => {
 /** Whether a read from `cursor` of the open file goes on from it: the same source, kind of read (turns, totals, chain)
  *  and state shape (LineSource.stateVersion), the same file (device and inode), no shorter, and the bytes before its
  *  offset as they were. Else it reads the file from its start. */
-async function goesOn<S extends string, O>(spec: LineSource<S, O>, keep: boolean, totals: boolean, chained: boolean, cursor: FileCursor, handle: FileHandle, stats: { dev: number; ino: number; size: number }): Promise<boolean> {
+async function goesOn<S extends string, O>(spec: LineSource<S, O>, keep: boolean, totals: boolean, chained: boolean, cursor: FileCursor, handle: SessionHandle, stats: { dev: number; ino: number; size: number }): Promise<boolean> {
   return cursor.source === spec.source && cursor.keep === keep && (cursor.totals ?? false) === totals && (cursor.chain ?? false) === chained && cursor.stateVersion === spec.stateVersion && cursor.dev === stats.dev && cursor.ino === stats.ino && stats.size >= cursor.offset && (await markOf(handle, cursor.offset)) === cursor.mark;
 }
 
@@ -149,7 +149,7 @@ const totalsRead = <S extends string, O>(spec: LineSource<S, O>, keep: boolean, 
  *  reads: so a reader built on it can choose how to read before reading. A file it cannot open is no place to go on. */
 export async function resumes<S extends string, O>(spec: LineSource<S, O>, file: string, cursor: FileCursor | undefined, { turns: keep = true, totals: asked = false, chain = false }: ReadOptions = {}): Promise<boolean> {
   if (cursor === undefined) return false;
-  const handle = await open(file, "r").catch(() => undefined);
+  const handle = await openSession(file).catch(() => undefined);
   if (!handle) return false;
   try {
     return await goesOn(spec, keep, totalsRead(spec, keep, asked), chain && keep, cursor, handle, await handle.stat());
@@ -169,7 +169,7 @@ async function readLines<S extends string, O>(spec: LineSource<S, O>, shape: Fie
   const { source } = spec;
   const totals = totalsRead(spec, keep, asked);
   const fields = totals ? shape : undefined;
-  const handle = await open(file, "r");
+  const handle = await openSession(file);
   try {
     const stats = await handle.stat();
     // A chain is kept with the turns alone.

@@ -3755,6 +3755,7 @@ class _RunErrorRequired(TypedDict):
 class RunError(_RunErrorRequired, total=False):
     next_action: NextAction
     details: RunErrorDetails
+    limit: Literal["usd", "requests"]
 
 
 RunErrorCode: TypeAlias = "Literal[\"run_failed\", \"moderated\", \"agent_not_runnable\", \"needs_connection\", \"needs_reconnect\", \"connection_revoked\", \"output_invalid\", \"spend_cap_reached\", \"wall_clock_timeout\", \"input_expired\", \"internal\", \"computer_unavailable\", \"runner_refused\"]"

@@ -439,6 +439,29 @@ test("a call or an answer past the channel's cap fails as FrameTooLarge on the c
   child.close();
 });
 
+test("a call past the channel's cap names what it called, even when the call has no method name", async () => {
+  registerRunErrors();
+  const [a, b] = duplexPair();
+  const runner = new Channel(a, { maxFrame: 4096 });
+  const child = new Channel(b, { maxFrame: 4096 });
+  child.expose("echo", (_method, args) => args[0]);
+  child.expose("tools", () => ({ save: (value) => value.length }));
+  const big = "x".repeat(8192);
+  const says = (what) => (error) => error instanceof FrameTooLarge && error.message.startsWith(`${what} is ${error.bytes} bytes, past the channel's 4096`);
+  // A function handed across is called with no method name; a stand-in called at its root, likewise.
+  const handed = await runner.call("tools", "", []);
+  await assert.rejects(handed.save(big), says("a call of a handed function"), "a handed function");
+  await assert.rejects(runner.remote("echo")(big), says("a call of echo"), "a stand-in called at its root");
+  await assert.rejects(runner.remote("echo").put(big), says("a call of put"), "a method");
+  // A value V8 cannot clone (a detached buffer) names its call the same way.
+  const detached = new ArrayBuffer(8);
+  detached.transfer();
+  await assert.rejects(handed.save(detached), (error) => error instanceof TypeError && error.message.startsWith("a value of a handed function cannot cross to the other process: "), "a value that cannot cross");
+  assert.equal(await handed.save("small"), 5);
+  runner.close();
+  child.close();
+});
+
 // ---------------------------------------------------------------------------------------------------------------------
 // The whole server: a run whose process breaks its channel fails, and the store's files are the server's alone.
 

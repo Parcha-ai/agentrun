@@ -25,10 +25,10 @@ export type RequestFigures = { readonly leastUsd: number; readonly step0Usd: num
 export const reserveFor = (figures: RequestFigures | undefined, typical: (step0Usd: number) => number): number | undefined =>
   figures === undefined ? undefined : typical(figures.step0Usd) + figures.leastUsd;
 
-/** Whether a run under `capUsd` that has taken `takenUsd` wraps up. `takenUsd` (wrapUpTaken): its spend, each in-flight
- *  model request at the lesser of its hold and one typical step + the least answer, plus, while any is out, one typical
- *  step + the least answer for the conversation waiting on it, never more than every hold at worst case; every other
- *  hold at worst case (null: unknown). It wraps up once what it keeps back to answer (`reserveUsd`, reserveFor) no longer
+/** Whether a run under `capUsd` that has taken `takenUsd` wraps up. `takenUsd` (wrapUpTaken): its spend, each request in
+ *  flight in any of its sessions at the lesser of its hold and one typical step + the least answer, plus, while any is
+ *  out, one typical step + the least answer for the conversation waiting on it, never more than their holds at worst
+ *  case; a step that stays held (hold-only or pending) at its hold (null: unknown). It wraps up once what it keeps back to answer (`reserveUsd`, reserveFor) no longer
  *  fits on top: a fan-out keeps room for each conversation still streaming to take one more step and answer and for the
  *  one waiting on them to answer after, never for the whole room admission lent it, and a simple run uses its cap up to
  *  its last step and answer. No cap, a figure no one knows (the cap refuses the next request for that), or no reserve yet
@@ -36,7 +36,7 @@ export const reserveFor = (figures: RequestFigures | undefined, typical: (step0U
 export const wrappingUp = (capUsd: number | undefined, takenUsd: number | null, reserveUsd: number | undefined): boolean =>
   capUsd !== undefined && takenUsd !== null && reserveUsd !== undefined && Number.isFinite(takenUsd) && Number.isFinite(reserveUsd) && takenUsd + reserveUsd > capUsd;
 
-/** What the model requests in flight (`holdsUsd`, their holds) count at together for the wrap-up: each at the lesser of
+/** What the requests in flight (`holdsUsd`, their holds) count at together for the wrap-up: each at the lesser of
  *  its hold and the run's reserve (reserveFor), plus, while any is out, one reserve for the conversation waiting on it,
  *  never more than their holds' sum (what the cap itself holds for them); their holds' sum when there is no reserve yet. */
 export function inFlightAt(holdsUsd: readonly number[], reserveUsd: number | undefined): number {
@@ -46,38 +46,36 @@ export function inFlightAt(holdsUsd: readonly number[], reserveUsd: number | und
   return Math.min(whole, each + reserveUsd);
 }
 
-/** One session's booking records as the wrap-up reads them (the kernel's sessionSpendOf), and whether it is the run's
- *  model session on this claim (`own`), whose unanswered requests are its model requests in flight. */
+/** One session's booking records as the wrap-up reads them (the kernel's sessionSpendOf). */
 export type WrapUpRead = {
-  readonly read: { readonly turns: readonly number[]; readonly held: ReadonlyMap<number, number>; readonly answered: ReadonlySet<number>; readonly openHolds: ReadonlySet<number>; readonly spentUsd: number | null; readonly chargedUsd: number | null };
-  readonly own: boolean;
+  readonly read: { readonly turns: readonly number[]; readonly held: ReadonlyMap<number, number>; readonly answered: ReadonlySet<number>; readonly openHolds: ReadonlySet<number>; readonly pending: ReadonlySet<number>; readonly chargedUsd: number | null };
 };
 
-/** What the run has taken for its wrap-up (wrappingUp's `takenUsd`): what was spent beside it (`besideUsd`), and each
- *  session's: the model session's charged spend with its model requests in flight at inFlightAt; every other hold at
- *  worst case (a hold-only step still open, another session's request or paid step still out). Null when a figure is
- *  unknown (one in flight with no hold among them). */
+/** What the run has taken for its wrap-up (wrappingUp's `takenUsd`): what was spent beside it (`besideUsd`), each
+ *  session's charged spend, and the requests in flight in all of them as one pool at inFlightAt (the run's model requests,
+ *  a paid call's or a decision's still out); a step that stays held counts at its hold beside the pool (a hold-only step
+ *  still open, a browser session's reserve; a pending paid step, whose call returned: committed spend). Null when a
+ *  figure is unknown (one in flight with no hold among them). */
 export function wrapUpTaken(sessions: readonly WrapUpRead[], besideUsd: number | null, reserveUsd: number | undefined): number | null {
+  if (besideUsd === null) return null;
   let taken = besideUsd;
-  for (const { read, own } of sessions) {
-    if (taken === null) return null;
-    const holdOnly = [...read.openHolds].reduce((sum, turn) => sum + (read.held.get(turn) ?? 0), 0);
-    if (!own) {
-      if (read.spentUsd === null) return null;
-      taken += read.spentUsd + holdOnly;
-      continue;
-    }
+  const flying: number[] = [];
+  for (const { read } of sessions) {
     if (read.chargedUsd === null) return null;
-    const flying: number[] = [];
+    taken += read.chargedUsd;
     for (const turn of read.turns) {
-      if (read.answered.has(turn) || read.openHolds.has(turn)) continue;
+      if (read.answered.has(turn)) continue;
+      if (read.openHolds.has(turn)) {
+        taken += read.held.get(turn) ?? 0;
+        continue;
+      }
       const hold = read.held.get(turn);
       if (hold === undefined) return null;
-      flying.push(hold);
+      if (read.pending.has(turn)) taken += hold;
+      else flying.push(hold);
     }
-    taken += read.chargedUsd + inFlightAt(flying, reserveUsd) + holdOnly;
   }
-  return taken;
+  return taken + inFlightAt(flying, reserveUsd);
 }
 
 /** What the run's model needs of a cap for one more step and an answer, by the wrap-up's own rule: a step in flight at

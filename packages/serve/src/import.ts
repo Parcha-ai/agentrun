@@ -6,7 +6,7 @@
 // key values cut out, and every file written is the owner's only. Read again, it imports only the sessions it has not.
 import { createHash, randomUUID } from "node:crypto";
 import { existsSync, type Stats } from "node:fs";
-import { lstat, open, readFile, realpath, stat } from "node:fs/promises";
+import { lstat, readFile, realpath, stat } from "node:fs/promises";
 import { availableParallelism, homedir, tmpdir } from "node:os";
 import { basename, dirname, join, sep } from "node:path";
 import { parseArgs } from "node:util";
@@ -14,7 +14,7 @@ import { BACKGROUND_CONTEXT as ctx } from "@earendil-works/chord/context";
 import { AssistantEntry, ROOT_CONVERSATION_ID, type StorageWrite, ToolResultEntry, UserEntry } from "@earendil-works/pi-durable";
 import { type EntryLike, REQUEST_COST, type RunMetrics, runMetricsOf } from "./timeline/index.js";
 import { defaultData } from "./files.js";
-import { type Answer, CACHE_SOURCES, cacheTotals, childrenOf, conversationOf, cursorSessionId, fileCache, HARNESS_OF, inOrder, type JoinedFile, type Locator, locatorKey, locatorOf, locatorParent, type LocatorSize, locatorSize, mirroredIn, mostEffortOf, ownRequests, priceRequests, READERS, readSession, type Session, SOURCE_NAMES, SOURCES, type Source, sessionKey, sessionLocators, type Turn, sessionBreaks, withSubagentCosts } from "@parcha/agentrun-import";
+import { type Answer, CACHE_SOURCES, isCompressed, openSession, cacheTotals, childrenOf, conversationOf, cursorSessionId, fileCache, HARNESS_OF, inOrder, type JoinedFile, type Locator, locatorKey, locatorOf, locatorParent, type LocatorSize, locatorSize, mirroredIn, mostEffortOf, ownRequests, priceRequests, READERS, readSession, type Session, SOURCE_NAMES, SOURCES, type Source, sessionKey, sessionLocators, type Turn, sessionBreaks, withSubagentCosts } from "@parcha/agentrun-import";
 import { type Found, hoursOf, type OpenAt, summaryLines } from "./import-summary.js";
 import { stopOnce } from "./stop-signals.js";
 import { catalogPrices, type Listed, providerModels } from "./model.js";
@@ -57,16 +57,19 @@ export async function exportRemoteHistory(
   const project=await realpath(target.project), selected:Pick<Session,'source'|'id'|'file'|'within'>[]=[], skipped=new Map<string,number>(),stamps=new Map<string,string>();
   const sourceEnv=options.env??process.env, lookups=new Map<string,unknown>();
   const skip=(reason:string)=>skipped.set(reason,(skipped.get(reason)??0)+1);
-  for(const {locator,stats:listed} of await inOrder(await sessionLocators(options.home??homedir(),target.runtime,{env:sourceEnv}),target.runtime)){
+  for(const {locator,stats:listed,size} of await inOrder(await sessionLocators(options.home??homedir(),target.runtime,{env:sourceEnv}),target.runtime)){
     const file=locator.file,stats=await fileStats(file,listed);
-    if(stats.size>MAX_SESSION_BYTES){skip('Source session project could not be checked: file exceeds the metadata limit.');continue;}
+    // A compressed rollout's limits go by what it decompresses to (its reader's stat, as listed); one that does not
+    // decompress fails its metadata read.
+    const bytes=isCompressed(file)?size.bytes:stats.size;
+    if(bytes>MAX_SESSION_BYTES){skip('Source session project could not be checked: file exceeds the metadata limit.');continue;}
     // Stop once a complete metadata record names its project. An opening prompt may itself be over 128 KiB;
     // the probe is bounded by the same byte limit as a remotely importable session, without scanning its secrets.
     const header=await remoteHistoryMetadata(file,target.runtime).catch(()=>undefined);
     if(!header){skip('Source session project could not be checked: unreadable metadata or metadata size limit exceeded.');continue;}
     if((await realpath(header.cwd).catch(()=>header.cwd))!==project)continue;
     // Metadata identifies the project without parsing a transcript that cannot fit in any export page.
-    if(stats.size>REMOTE_HISTORY_SOURCE_BYTES){skip('Source session file exceeds the remote import size limit.');continue;}
+    if(bytes>REMOTE_HISTORY_SOURCE_BYTES){skip('Source session file exceeds the remote import size limit.');continue;}
     if(header.child){skip('Subagent history is not a separate session.');continue;}
     if(now-stats.mtimeMs<LIVE_MS){skip('Still being written or modified within ten minutes.');continue;}
     selected.push({source:target.runtime,id:header.id,file,...(locator.id===undefined?{}:{within:locator.id})});stamps.set(locatorKey(locator),remoteHistoryStamp(stats));
@@ -120,7 +123,8 @@ const REMOTE_HISTORY_SOURCE_BYTES = 8_000_000;
  * Keep at most one bounded JSONL record and never read past the remote source limit, even if a file grows. */
 async function remoteHistoryMetadata(file: string, source: Source): Promise<{id:string;cwd:string;child:boolean}|undefined> {
   if(source==='cursor')return cursorMetadata(file);
-  const handle = await open(file, 'r');
+  // A compressed rollout (Codex's .jsonl.zst) is probed as the bytes it decompresses to.
+  const handle = await openSession(file);
   // The id the reader gives a session no record names: Claude Code's always (its file's name), the others' when no
   // record named one, which is known only at EOF.
   const named=READERS[source].idOf({file});
