@@ -253,6 +253,20 @@ test("a file moved twice around a sync (a to b, listed, then b to c before its r
 	assert.deepEqual(sink.calls, [["put", "c", "A"], ["remove", "a", "file"]]);
 });
 
+test("a delete the sink refuses holds the meta too: a file still on the sink keeps the mode it was recorded with until its delete lands", async () => {
+	const state = { entries: [{ ...file("a"), mode: 0o600 }] };
+	const refusing = new Set(["remove a"]);
+	const sink = refusingSink(refusing);
+	const sync = new FolderSync(scripted(state), sink);
+	assert.deepEqual(await sync.baseline(), { ok: true, value: undefined });
+	state.entries = [];
+	assert.deepEqual(await sync.sync(), { ok: false, error: { code: "unreachable", message: "1 of the folder's changes did not land, and are sent again at the next sync: a: the store is down" } });
+	assert.deepEqual(sink.calls, []);
+	refusing.clear();
+	assert.deepEqual(await sync.sync(), { ok: true, value: { put: 0, mkdir: 0, removed: 1, meta: true } });
+	assert.deepEqual(sink.calls, [["remove", "a", "file"], ["meta", { modes: {}, links: {} }]]);
+});
+
 test("a new directory's tar that stops past a header (tar.pull.read not_found) gives back what that header took: the files read on their own after it fit the sync's bytes", async () => {
 	let listed = [];
 	const client = {
