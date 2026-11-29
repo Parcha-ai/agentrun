@@ -1,7 +1,7 @@
 // `agentrun share RUN --dry-run`: what sharing a run would send, shown and sent nowhere. The run's share bundle (GET
 // /runs/{run_id}/export: one agentrun.share/1 document, every string of it cut by the server's scrubber) is fetched from
 // the server this CLI talks to, checked against the sha256 it names, summed up (its cuts by kind, how many a preview may
-// restore, its sha256 and size, what it left out), and the server's preview page, <origin>/share/RUN, is opened in this
+// restore, the values its text held already cut where the run was stored, its sha256 and size, what it left out), and the server's preview page, <origin>/share/RUN, is opened in this
 // machine's browser as `agentrun open` opens the console (or its link printed where none opens). On the server
 // `agentrun start` started with no accounts, the opener alone gets the start's launch code with it, so the browser has the
 // console session the page asks for. Nothing of the run's words is printed, nor the code: counts, kinds and the paths
@@ -97,8 +97,25 @@ function masked(text, at, restored) {
   return out;
 }
 
-/** The summary of a bundle: counts and kinds, the paths it left out (already cut, and any restored value in one cut
- *  again), never a word of the run. */
+/** The parts of a bundle that carry the run (every part but its record of the export: source, cuts, restored, sha256). */
+const RUN_PARTS = ["run", "agent", "rows", "graph", "files", "omitted"];
+
+/** How many `[redacted]` marks the run's own parts of `bundle` hold: values cut where the run was stored or served
+ *  (known key formats, held values, keys an import took out), before the export's cuts, which it writes as
+ *  `[redacted:<rule>]` and counts in `cuts`. Counted as serve's `scrub --count` counts them (`already_redacted`). */
+function alreadyRedacted(bundle) {
+  let already = 0;
+  const walk = (value) => {
+    if (typeof value === "string") already += value.split("[redacted]").length - 1;
+    else if (Array.isArray(value)) for (const item of value) walk(item);
+    else if (value !== null && typeof value === "object") for (const item of Object.values(value)) walk(item);
+  };
+  for (const part of RUN_PARTS) walk(bundle[part]);
+  return already;
+}
+
+/** The summary of a bundle: counts and kinds, the marks its text held before the export cut it, the paths it left out
+ *  (already cut, and any restored value in one cut again), never a word of the run. */
 function summaryOf(run, bundle, bytes) {
   const cuts = Array.isArray(bundle.cuts) ? bundle.cuts : [];
   const restored = Array.isArray(bundle.restored) ? bundle.restored : [];
@@ -110,16 +127,20 @@ function summaryOf(run, bundle, bytes) {
     sha256: bundle.sha256,
     bytes: bytes.length,
     cuts: { total: cuts.length, restorable: cuts.filter((cut) => cut?.restorable === true).length, by_kind: Object.fromEntries([...counts].sort(([a], [b]) => (a < b ? -1 : 1))) },
+    already_redacted: alreadyRedacted(bundle),
     restored: restored.length,
     omitted: (Array.isArray(bundle.omitted) ? bundle.omitted : []).map((entry, index) => ({ what: entry?.what, ...(typeof entry?.path === "string" ? { path: masked(entry.path, `/omitted/${index}/path`, restored) } : {}), why: entry?.why })),
   };
 }
 
 /** The lines a person reads on stderr. */
-function linesOf({ cuts, restored, omitted, sha256, bytes }) {
+function linesOf({ cuts, already_redacted: already, restored, omitted, sha256, bytes }) {
   const rank = (kind) => (KINDS.includes(kind) ? KINDS.indexOf(kind) : KINDS.length);
   const byKind = Object.keys(cuts.by_kind).sort((a, b) => rank(a) - rank(b) || (a < b ? -1 : 1)).map((kind) => `${cuts.by_kind[kind]} ${kind}`).join(", ");
-  const lines = [`${cuts.total} cut${cuts.total === 1 ? "" : "s"}${cuts.total ? `: ${byKind}` : ""}; ${cuts.restorable} restorable, ${restored} restored.`];
+  // Values cut before the export are named first: "0 cuts" alone would read as nothing sensitive found.
+  const before = already ? `${already} already redacted where the run was stored; ` : "";
+  const made = `${cuts.total}${already ? " new" : ""} cut${cuts.total === 1 ? "" : "s"}`;
+  const lines = [`${before}${made}${cuts.total ? `: ${byKind}` : ""}; ${cuts.restorable} restorable, ${restored} restored.`];
   if (omitted.length) lines.push(`Omitted: ${omitted.map((entry) => `${entry.path ?? entry.what} (${entry.why})`).join(", ")}.`);
   lines.push(`Bundle: sha256 ${sha256}, ${bytes} bytes.`);
   return lines;

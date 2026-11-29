@@ -35,19 +35,19 @@ const cutId = (n) => `c_${sha256Of(`cut-${n}`).slice(0, 16)}`;
 
 /** A synthetic agentrun.share/1 bundle of run `run`. `planted` stands in for a run's words: the CLI prints none of the
  *  bundle's text, so it must show up in no output. Its body as served and its sha256. */
-function bundleOf(run, planted, { tamper = false, restored = [], omitted = [{ what: "file", path: "out/shot.png", why: "binary" }, { what: "recordings", why: "never" }] } = {}) {
+function bundleOf(run, planted, { tamper = false, restored = [], omitted = [{ what: "file", path: "out/shot.png", why: "binary" }, { what: "recordings", why: "never" }], rows, cuts, output } = {}) {
   const content = `# Report\n\n${planted}\n`;
   const cut = (n, kind, rule, restorable) => ({ id: cutId(n), at: "/rows/0/text", start: 4 * n, end: 4 * n + 3, rule, kind, restorable, shape: `${planted}[3]` });
   const doc = {
     format: "agentrun.share/1",
     source: { agentrun: "0.0.0-test", scrubber: { version: 1, rules: "0".repeat(64) } },
     agent: { name: `Agent ${planted}`, kind: "agentic" },
-    run: { status: "completed", kind: "agentic", output: `Done: ${planted}` },
-    rows: [{ kind: "message", text: `The report says ${planted}.` }],
+    run: { status: "completed", kind: "agentic", output: output ?? `Done: ${planted}` },
+    rows: rows ?? [{ kind: "message", text: `The report says ${planted}.` }],
     graph: null,
     files: [{ path: "out/report.md", bytes: Buffer.byteLength(content), sha256: sha256Of(content), encoding: "utf8", content }],
     omitted,
-    cuts: [cut(1, "label", "pg-password", true), cut(2, "label", "pg-password", true), cut(3, "personal", "home-path", true), cut(4, "format", "anthropic-key", false), cut(5, "held", "held-value", false)],
+    cuts: cuts ?? [cut(1, "label", "pg-password", true), cut(2, "label", "pg-password", true), cut(3, "personal", "home-path", true), cut(4, "format", "anthropic-key", false), cut(5, "held", "held-value", false)],
     restored,
   };
   const sha256 = sha256Of(stable(doc));
@@ -128,6 +128,7 @@ test("share --dry-run fetches the run's export, prints its summary (and no word 
   assert.equal(summary.sha256, sha256);
   assert.equal(summary.bytes, Buffer.byteLength(body));
   assert.deepEqual(summary.cuts, { total: 5, restorable: 3, by_kind: { format: 1, held: 1, label: 2, personal: 1 } });
+  assert.equal(summary.already_redacted, 0);
   assert.equal(summary.restored, 0);
   assert.deepEqual(summary.omitted, [{ what: "file", path: "out/shot.png", why: "binary" }, { what: "recordings", why: "never" }]);
   assert.equal(summary.page, fake.page);
@@ -139,6 +140,30 @@ test("share --dry-run fetches the run's export, prints its summary (and no word 
   assert.match(result.err, /Omitted: out\/shot\.png \(binary\), recordings \(never\)/);
   assert.match(result.err, /Nothing was sent anywhere/);
   assert.ok(result.err.includes(fake.page), "the link is printed for when no browser opens");
+  silent(result, planted);
+});
+
+test("share names the values its run's text held already redacted, so a bundle the export cut nothing more of never reads as nothing found", async (t) => {
+  const run = `run_share_${nonce()}`;
+  const planted = `planted-share-value-${nonce()}`;
+  // Cut where the run was stored: nine [redacted] marks across rows, the run's output, a file and an omitted path. The
+  // export's own [redacted:<rule>] form is not one of them.
+  const rows = [
+    { kind: "user_message", text: `export AWS_SECRET_ACCESS_KEY=[redacted]\nSTRIPE_KEY=[redacted]\npassword: [redacted] ${planted}` },
+    { kind: "message", text: "password=[redacted]; again [redacted] and [redacted]:pg-password, not [redacted:pg-password]" },
+  ];
+  const omitted = [{ what: "file", path: "keys/[redacted].txt", why: "binary" }];
+  const { body } = bundleOf(run, planted, { cuts: [], rows, omitted, output: "Done: [redacted] [redacted]" });
+  const fake = await fakeServer(t, run, sendBundle(body));
+
+  const result = await share([run, "--dry-run", "--no-open"], { data: fake.data });
+
+  assert.equal(result.code, 0, result.err);
+  const summary = JSON.parse(result.out);
+  assert.equal(summary.already_redacted, 9);
+  assert.deepEqual(summary.cuts, { total: 0, restorable: 0, by_kind: {} });
+  assert.match(result.err, /^9 already redacted where the run was stored; 0 new cuts; 0 restorable, 0 restored\.$/m);
+  assert.doesNotMatch(result.err, /^0 cuts/m);
   silent(result, planted);
 });
 
