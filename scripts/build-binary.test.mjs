@@ -3,12 +3,13 @@
 // each runner); without one, the tests that run it skip.
 import assert from 'node:assert/strict';
 import { spawnSync } from 'node:child_process';
-import { mkdirSync, mkdtempSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { after, test } from 'node:test';
 import { createHash } from 'node:crypto';
+import { zstdCompressSync } from 'node:zlib';
 import { DEFAULT_ENTRY, hostTarget, missingImports } from './build-binary.mjs';
 
 const BINARY = process.env.AGENTRUN_BINARY;
@@ -82,7 +83,14 @@ const key = (path) => createHash('sha256').update(path).digest('hex');
 const run = (args, options = {}) => spawnSync(BINARY, args, { encoding: 'utf8', cwd: scratch, env: { PATH: process.env.PATH ?? '' }, ...options });
 /** The import CLI as Node runs it: the build in packages/import/dist (npm run build -w packages/import). */
 const NODE_CLI = fileURLToPath(new URL('../packages/import/dist/cli.js', import.meta.url));
-const USAGE = /usage: agentrun-import <home> \[--sources claude-code,codex,pi\] --known-answer/;
+/** The CLI's usage line, whatever its sources and options are now: the binary's output is checked against Node's. */
+const USAGE = /^(.*\n)?usage: agentrun-import <home> /;
+/** Node running the same CLI with `args`, as `run` runs the binary. */
+const node = (args) => spawnSync(process.execPath, [NODE_CLI, ...args], { encoding: 'utf8', cwd: scratch, env: { PATH: process.env.PATH ?? '' } });
+const same = (result, args) => {
+  const want = node(args);
+  assert.deepEqual([result.status, result.stdout, result.stderr], [want.status, want.stdout, want.stderr], `${args.join(' ')}: as Node prints it (npm run build -w packages/import builds ${NODE_CLI})`);
+};
 const tokens = (input, output, cacheRead, cacheWrite) => ({ input, output, cacheRead, cacheWrite, cacheWrite1h: 0 });
 // What the home holds, a line per session sorted by key: the resumed copy counts once, in the file that held it first,
 // its subagent's requests join the parent's, the cut pi request counts as a call and not as tokens, and the file too
@@ -128,6 +136,7 @@ test('the binary prints its usage to stdout and exits 0 for --help, alone or aft
     assert.equal(result.status, 0, `${args.join(' ')}: ${result.stderr}`);
     assert.match(result.stdout, USAGE);
     assert.equal(result.stderr, '');
+    same(result, args);
   }
 });
 
@@ -138,7 +147,25 @@ test('the binary exits 2 with its usage on stderr on no home, no --known-answer,
     assert.equal(result.status, 2, `${args.join(' ')}: ${result.stderr}`);
     assert.match(result.stderr, USAGE);
     assert.equal(result.stdout, '');
+    same(result, args);
   }
+});
+
+test('the binary reads a Codex rollout Codex compressed (.jsonl.zst) as Node does', { skip }, () => {
+  const dir = mkdtempSync(join(scratch, 'zst-'));
+  const file = join(dir, '.codex', 'sessions', '2026', '01', '02', 'rollout-2026-01-02T00-00-00-019b76da-a800-7000-8000-0000000000d1.jsonl');
+  lines(file, [
+    { type: 'session_meta', payload: { id: '019b76da-a800-7000-8000-0000000000d1', cwd: '/fixture/project', model_provider: 'fixture' } },
+    { type: 'turn_context', payload: { model: 'fixture-model' } },
+    { type: 'response_item', payload: { type: 'message', role: 'user', content: [{ type: 'input_text', text: 'First question.' }] } },
+    { type: 'event_msg', payload: { type: 'token_count', info: { last_token_usage: { input_tokens: 100, cached_input_tokens: 40, output_tokens: 10 }, total_token_usage: { input_tokens: 100, cached_input_tokens: 40, output_tokens: 10 } } } },
+  ].map((record, i) => ({ ...record, timestamp: at(i) })));
+  writeFileSync(`${file}.zst`, zstdCompressSync(readFileSync(file)));
+  rmSync(file);
+  const result = run([dir, '--known-answer']);
+  assert.equal(result.status, 0, result.stderr);
+  assert.deepEqual(result.stdout.trim().split('\n').map((line) => JSON.parse(line)).map(({ source, calls, tokens }) => [source, calls, tokens.input]), [['codex', 1, 60]]);
+  same(result, [dir, '--known-answer']);
 });
 
 test('the binary reads no bunfig.toml from the directory it runs in', { skip }, () => {
