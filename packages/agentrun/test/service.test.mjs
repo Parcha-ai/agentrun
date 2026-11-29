@@ -55,6 +55,9 @@ test("the LaunchAgent: its label, arguments, PATH and log, started at login and 
   assert.match(text, /<key>PATH<\/key>\s*<string>\/opt\/homebrew\/bin:\/usr\/bin<\/string>/);
   assert.match(text, /&amp; &lt;more&gt; &quot;quoted&quot;/);
   assert.deepEqual(plistArgs(text), ["/u/mac/.agentrun/bin/agentrun", "--no-open", ...ODD]);
+  // A stop (`service restart`, `stop`, `remove`, a re-install) gets 60 s before launchd's SIGKILL, not its default 20 s:
+  // the runner beside the server closes in up to 55 s with its 30 s drain (packages/serve's runnerCloseBoundMs).
+  assert.match(text, /<key>ExitTimeOut<\/key>\s*<integer>60<\/integer>/);
 });
 
 test("the systemd user unit: its command quoted as systemd reads it, restarted on failure, its output appended to the log", () => {
@@ -469,6 +472,17 @@ test("service install --env AGENTRUN_MARKETPLACE: off, or another site's address
   assert.deepEqual(unitEnv(readFileSync(file, "utf8")), { PATH: "/usr/bin" });
 });
 
+test("service install --env AGENT_MODEL_CODEX and AGENT_MODEL_CODEX_PRICE: codex's own default model behind a gateway, and its price, go into the unit, and KEY= removes them", async () => {
+  const { home, exec, get } = linuxHome();
+  const { io } = ioOf();
+  const service = serviceOf({ platform: "linux", home, uid: 1000, user: "a", env: { PATH: "/usr/bin" }, exec, io, fail, get, waitMs: 5_000 });
+  const file = join(home, ".config", "systemd", "user", UNIT);
+  assert.equal(await service.install({ env: ["AGENT_MODEL_CODEX=openai/gpt-6.1-sol", "AGENT_MODEL_CODEX_PRICE=2,10"] }), 0);
+  assert.deepEqual(unitEnv(readFileSync(file, "utf8")), { PATH: "/usr/bin", AGENT_MODEL_CODEX: "openai/gpt-6.1-sol", AGENT_MODEL_CODEX_PRICE: "2,10" });
+  assert.equal(await service.install({ env: ["AGENT_MODEL_CODEX=", "AGENT_MODEL_CODEX_PRICE="] }), 0);
+  assert.deepEqual(unitEnv(readFileSync(file, "utf8")), { PATH: "/usr/bin" });
+});
+
 test("service install --env OLLAMA_HOST: where an Ollama off its default address listens goes into the unit, and KEY= removes it", async () => {
   const { home, exec, get } = linuxHome();
   const { io } = ioOf();
@@ -496,7 +510,7 @@ test("service install --env refuses any other variable by name, and a pair with 
   const { io } = ioOf();
   const service = serviceOf({ platform: "linux", home, uid: 1000, user: "a", env: {}, exec, io, fail, get, waitMs: 5_000 });
   for (const [pair, said] of [
-    ["OPENROUTER_API_KEY=sk-or-x", /--env takes AGENT_MODEL_BASE_URL, AGENT_MODEL_GATEWAY_IDS, AGENT_MODEL, AGENT_MODEL_PRICE, OLLAMA_HOST, OLLAMA_CONTEXT_LENGTH, AGENTRUN_MCP_ALLOW_LOOPBACK, AGENTRUN_WEBHOOK_PRIVATE_TARGETS, AGENTRUN_MARKETPLACE, AGENTRUN_TELEMETRY or DO_NOT_TRACK, not OPENROUTER_API_KEY: a key goes in the console/],
+    ["OPENROUTER_API_KEY=sk-or-x", /--env takes AGENT_MODEL_BASE_URL, AGENT_MODEL_GATEWAY_IDS, AGENT_MODEL, AGENT_MODEL_PRICE, AGENT_MODEL_CODEX, AGENT_MODEL_CODEX_PRICE, OLLAMA_HOST, OLLAMA_CONTEXT_LENGTH, AGENTRUN_MCP_ALLOW_LOOPBACK, AGENTRUN_WEBHOOK_PRIVATE_TARGETS, AGENTRUN_MARKETPLACE, AGENTRUN_TELEMETRY or DO_NOT_TRACK, not OPENROUTER_API_KEY: a key goes in the console/],
     ["PATH=/x", /not PATH/],
     // Ollama takes no key, so a service is never given one, `none` included: its own refusal, which names the move.
     ["AGENT_MODEL_API_KEY=none", /^--env takes no AGENT_MODEL_API_KEY\. AgentRun takes no model key in a service file: a key goes in the console \(Settings → Model keys\), and Ollama takes none\.$/],

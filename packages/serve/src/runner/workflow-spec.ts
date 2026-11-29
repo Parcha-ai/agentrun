@@ -17,7 +17,7 @@ import type { Revision } from "../agent-rows.js";
 import { chargedCost, type DecisionProvider, DecisionProviderError, EffectFailure, inspectWorkflow, type LoadImage, type Workflow, type WorkflowDeps } from "@parcha/agentrun-dsl";
 import type { DecisionModelPrice } from "@parcha/agentrun-decisions";
 import { type BeforeRequest, modelPortFor, type Refusal, type RunSessions, type SessionWriter, type Wire } from "@parcha/agentrun-kernel";
-import { type ModelProxy, type ProviderPolicy, type ProxyUsage, startModelProxy } from "@parcha/agentrun-kernel/host";
+import { LOCAL_MODEL_STALL_MS, type ModelProxy, type ProviderPolicy, type ProxyUsage, startModelProxy } from "@parcha/agentrun-kernel/host";
 import { type CapModel, CapRefused, checkRaise, DecisionPriceUnreadable, DECISION_SESSION, type DecisionCapRequest, followUpOf, freeCeilingMessage, freeRequestLimitOf, maxRequestsOf, parkOf, type RaiseState, runCap, type RunDecisions } from "@parcha/agentrun-kernel/kernel/cap";
 import { completer } from "../llm.js";
 // The decision providers' list prices, the catalog's read and the replay check (decision-cap.ts), with holdOf, which the
@@ -25,7 +25,7 @@ import { completer } from "../llm.js";
 import { askedBefore, catalogPrice, JEV_INPUT_USD, PARALLEL_DECISION_USD } from "../decision-cap.js";
 import { decisionProvidersIn } from "../decisions.js";
 import { imageLoader } from "../pdf-pages.js";
-import type { RunLaunch } from "../run-launch.js";
+import { readLaunchBody, type RunLaunch } from "../run-launch.js";
 import { llmTiers, nodeTiers, type Tier, workflowNodes } from "../model.js";
 import { answersCutInside, CALL_TOOLS, type EffectRun, type ToolBinding, type ToolHost, toolOf, workflowTools } from "../tools.js";
 import { forModel } from "../result.js";
@@ -95,6 +95,9 @@ export interface WorkflowProvider {
   readonly fetch?: typeof fetch;
   /** A ChatGPT plan's route: its policy keeps the plan's rules (pi.ts policyFor). */
   readonly plan?: boolean;
+  /** A model on the host's own machine (the route's `local`: an Ollama model), which says nothing while it loads: its
+   *  proxy waits LOCAL_MODEL_STALL_MS, and pi-ai's client of it as long, as a pi session's on one does. */
+  readonly local?: boolean;
   /** Told the credential an upstream 401 refused, so the next one is renewed (a ChatGPT plan's route). */
   readonly refused?: (credential: string) => Promise<void>;
 }
@@ -127,6 +130,7 @@ export async function providerFromRoute(route: ModelRoute): Promise<WorkflowProv
     capModel: capModelOf(route),
     ...(route.fetch ? { fetch: route.fetch } : {}),
     ...(route.provider.plan ? { plan: true } : {}),
+    ...(route.local ? { local: true } : {}),
     ...(route.provider.refused ? { refused: route.provider.refused } : {}),
   };
 }
@@ -174,6 +178,10 @@ interface Claimed {
   readonly workRoot: string;
   /** The launch's tool plane (which web tools resolve to Parallel), for scoping the run's decision keys. */
   readonly plane: RunLaunch["plane"];
+  /** The launch's hold, which with a --faux runner says whether the run's model nodes send a model key at all
+   *  (claim-secrets.ts sendsNoModelKey): a held run, its model kept from running, is laid none. Its pinned model is not
+   *  read: the nodes route by tier as the runner's (routeProviderOf), whatever model the launch pins. */
+  readonly hold: RunLaunch["hold"];
 }
 
 /** The newest raise's cap on the run's root, else none: the effective cap after takeRaises wrote this claim's raise, read
@@ -245,7 +253,7 @@ export function workflowSpecOf(deps: WorkflowSpecDeps): (claim: { runId: string;
     // models, its decisions, its call nodes' effects and its model nodes' tools all run on these, never on another run's
     // keys or on this process's whole environment.
     // Held by the runner's one redactor before anything can echo one (holding: run.redact), as the decision keys were.
-    const claimedEnv = await holding(claimSecrets({ store: deps.store, sealKey: deps.sealKey, ...(deps.env ? { env: deps.env } : {}), redact }, claimed.revision, { plane: claimed.plane }, claim.runId));
+    const claimedEnv = await holding(claimSecrets({ store: deps.store, sealKey: deps.sealKey, ...(deps.env ? { env: deps.env } : {}), redact, handBack: run?.handBack, signal: run?.signal }, claimed.revision, { plane: claimed.plane, hold: claimed.hold }, claim.runId));
     // The run's models resolve the one way the runner resolves any (routeProviderOf over routeOf), unless a test gives its
     // own: each tier's key from the runner's environment, else the one the claim opened (a key saved in
     // Settings → Model keys runs the next run with no restart).
@@ -292,10 +300,11 @@ export function workflowSpecOf(deps: WorkflowSpecDeps): (claim: { runId: string;
         ...(provider.headers ? { headers: provider.headers } : {}),
         ...(provider.fetch ? { fetch: provider.fetch } : {}),
         ...(provider.refused ? { credentialRefused: provider.refused } : {}),
+        ...(provider.local ? { stallMs: LOCAL_MODEL_STALL_MS } : {}),
       }, randomBytes(32).toString("base64url"));
       proxies.push(proxy);
       // pi-ai's client of the provider's wire at its proxy (port-models.ts sessionProvider), as pi's session reaches its own.
-      models.setProvider(sessionProvider(provider.api, proxy, provider.modelId, { provider: providerId(tier), keyName: "AGENTRUN_SESSION_KEY", ...(provider.like ? { like: provider.like } : {}), reasoning: false }));
+      models.setProvider(sessionProvider(provider.api, proxy, provider.modelId, { provider: providerId(tier), keyName: "AGENTRUN_SESSION_KEY", ...(provider.like ? { like: provider.like } : {}), reasoning: false, ...(provider.local ? { wait: LOCAL_MODEL_STALL_MS } : {}) }));
     }
 
     const modelOf = (tier: string | undefined): { provider: string; modelId: string; named?: string } => {
@@ -1143,7 +1152,9 @@ async function readClaim(deps: WorkflowSpecDeps, runId: string): Promise<Claimed
   const input = launch && typeof launch.input === "object" && launch.input !== null ? (launch.input as Record<string, unknown>) : {};
   const capUsd = typeof launch?.max_cost_usd === "number" ? launch.max_cost_usd : undefined;
   const workRoot = typeof launch?.documents === "string" ? launch.documents : "/tmp";
-  return { agentId: run.agentId, revisionId: run.revisionId, revision: revision as unknown as Revision, workflow: (revision.body as { workflow: Workflow }).workflow, input, capUsd, workRoot, plane: deps.plane ?? (launch?.plane as RunLaunch["plane"]) };
+  // The hold as every reader of a launch reads it (a hold whose refusal does not read is still a refusal).
+  const read = readLaunchBody(launchRow.body);
+  return { agentId: run.agentId, revisionId: run.revisionId, revision: revision as unknown as Revision, workflow: (revision.body as { workflow: Workflow }).workflow, input, capUsd, workRoot, plane: deps.plane ?? (launch?.plane as RunLaunch["plane"]), hold: read?.hold };
 }
 
 export { BACKGROUND_CONTEXT };

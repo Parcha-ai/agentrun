@@ -11,8 +11,10 @@ npx @parcha/agentrun
 It starts [AgentRun Server](https://github.com/Parcha-ai/agentrun/tree/main/packages/serve) on the first free port from
 7340 on this machine's loopback, keeps its data in `~/.agentrun`, prints the address the server says to open and opens
 it in your browser (`--no-open`, a CI run or a machine with no display skips that). The server,
-`@parcha/agentrun-serve`, is this package's one dependency, at its exact version, so `npx` installs the two together and
-each version of this command runs the server it was released with. Node.js 24.22.3 or newer, on macOS or Linux; an older
+`@parcha/agentrun-serve`, is this package's dependency at its exact version, so `npx` installs the two together and
+each version of this command runs the server it was released with. Beside it, this package pins `@earendil-works/pi-ai`,
+which the server takes as a peer, at the version the server is tested with, so `npx` installs one pi-ai and not the
+newest one beside a copy of the tested one under each pi package. Node.js 24.22.3 or newer, on macOS or Linux; an older
 Node gets one line naming that floor and the installer's command.
 
 No Node.js on the machine, or an older one? The installer brings its own and keeps AgentRun running after the terminal
@@ -32,7 +34,7 @@ LaunchAgent on macOS or a systemd user unit on Linux, which starts again at logi
 to the same file. With no terminal to ask on, or its output captured (CI, a script, an agent's shell), it installs the
 service without asking; `--service` and `--no-service` choose without the question. Where there is no service manager (a
 container, say), it starts AgentRun in the background. In the background it runs until the machine or container stops, and `agentrun stop` stops it (a SIGTERM, then a SIGKILL to the launcher and its server
-after 45 seconds). Either way the installer returns once AgentRun answers, and prints its address. `sh -s -- --no-start`
+after 60 seconds). Either way the installer returns once AgentRun answers, and prints its address. `sh -s -- --no-start`
 installs only, `--version V` installs another version, `--node-version V` installs that Node.js (at least the floor),
 and `--service` fails where there is no service manager. Running it again upgrades, or installs an older version, and
 first stops the AgentRun it started in the background itself, whatever version that is. An older version does not start on
@@ -150,6 +152,9 @@ Where a new agent that names no place goes, by mode:
   is `null`. So is `agentrun deploy` of a package that names no `tools` and no `computer` list, at its preview: name its tools
   (`tools: []` keeps the runner) or its computer list.
 - In Mode 2, where the runner's shell is Archil's serverless exec, it is not refused: it runs on the runner, as before.
+- In Mode 2 on an Archil region with no serverless exec (`gcp-us-central1`), bash needs a box. A new agent with a shell
+  tool and no computer is refused at its create and at `agentrun deploy`: "bash needs a box (a sandbox computer): …".
+  Give it a sandbox computer, or leave `bash` out of its tools.
 
 A Docker box's image is built on its first run, which shows that on its timeline. `AGENTRUN_BOXES=none` turns boxes off.
 
@@ -199,9 +204,15 @@ which would read the arguments again.
 a run and does the same. Its exit code says how it stopped: 0 completed, 1 failed or cancelled, 8 it waits on a person
 (a question, its spend cap, a stopped turn, a paused workflow run), with a line on stderr saying what to do next, such as
 `runs message RUN_ID --content "..."` to answer. `--timeout SECONDS` stops waiting after that long and exits 1; the run
-goes on. `runs timeline RUN_ID --follow` prints the timeline as it changes, one page per line (NDJSON): upsert its
-`rows` by `id`, delete its `drop` ids, and drop everything first on a page with `reset: true`. It resumes a dropped
-connection where it left off and ends when the run ends, 0 completed, 1 failed or cancelled.
+goes on. `runs message RUN_ID --content "..." --wait` sends a message and waits for that message's own turn the same
+way: it reads the timeline before it sends, so the turn before the message never counts, even on a server that goes on
+answering the ended run for a few seconds after it takes a message. `runs wait RUN_ID --message MESSAGE_ID` waits for
+the turn of a message already sent (the `message_id` `runs message` answered): run right after the message, it skips
+the run's end as it finds it and waits for the message's row and the end after it. `runs timeline RUN_ID --follow` prints the timeline as it changes. On a terminal it prints one line per row
+(its time, kind and what it says, the run's text without control characters) and the run's status as it changes. Piped,
+it prints one page per line (NDJSON): upsert its `rows` by `id`, delete its `drop` ids, and drop everything first on a
+page with `reset: true`. It resumes a dropped connection where it left off and ends when the run ends, 0 completed, 1
+failed or cancelled.
 
 The TypeScript client for this server is `@parcha/agentrun-client` (packages/client), and the Python client is
 `parcha-agentrun` (python/).

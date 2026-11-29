@@ -133,6 +133,11 @@ export const KINDS = {
    *  `inClaim: true` with `at` (ms): the run waits for the answer in its claim instead (adapter-loop waitInClaim), from
    *  `at`, its commit carrying the row's ASK_PERSON_WAITING summary; `answered: true` clears that summary. */
   personAsked: "agentrun.person.asked",
+  /** A claim's tool hosts did not finish letting the run go (their beforeRelease) within its bound (loop-contract.ts
+   *  releaseBoundMs), on the root: `bound_ms`, `after_ms`, how many hooks there were and how many finished. What they had
+   *  booked by then stands; what they had not is left to the next claim (a browser session's reserve stays held, and its
+   *  reopen books it). Neither a call nor a message, so the reader passes over it. */
+  releaseCut: "agentrun.release.cut",
 } as const;
 
 /** The run row's summary while it waits on the person's answer to its question (ask_person), parked or in its claim: the
@@ -251,10 +256,25 @@ export function endedAnswer(tool: string, end: { status: CallStatus; output?: un
 
 export type MessageRole = "person" | "steer" | "model";
 
-/** What a CLI turn's end (KINDS.turnEnd) says: how the adapter ended it, and its error when it failed with one. */
+/** Why a CLI turn stopped with no answer of its model's: the host refused the model's request. `kind` is the refusal's
+ *  code (a spend cap's `spend_cap_reached`; `refused` for one with none), with the cap's figures when it gave them:
+ *  fields only, never words. The sentence a person reads is the host's (a pause's, the run's end), and what the harness
+ *  wrote after the refusal (Claude Code's "API Error: 400 …") is no model's, so it is on no row. */
+export interface TurnStop {
+  readonly kind: string;
+  readonly spentUsd?: number;
+  readonly heldUsd?: number;
+  readonly needsUsd?: number;
+  readonly leastCapUsd?: number;
+}
+
+/** What a CLI turn's end (KINDS.turnEnd) says: how the adapter ended it, and its error when it failed with one. A turn the
+ *  host stopped by refusing its model's request carries `stop` in place of an error: the harness's error is its own words
+ *  for that refusal. */
 export interface TurnRecordData {
   readonly status: "completed" | "failed" | "interrupted";
   readonly error?: string;
+  readonly stop?: TurnStop;
 }
 
 export interface MessageData {

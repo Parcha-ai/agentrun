@@ -8,7 +8,8 @@
 // run_not_final and nothing purged. The runs made from a run are purged before it: one a claim made after the DELETE read
 // them is found by the store's purge under the run's row lock (RunsMadeFromLeft, 409 naming it), and one made once the run
 // is purged is refused at its create (RunPurged). A run's purge deletes its agent's learning rows that hold its text (the
-// store's purge, Store.learning purgeRun) and blanks what its agent's records copied from it (forgetCopies).
+// store's purge, Store.learning purgeRun), blanks what its agent's records copied from it (forgetCopies) and takes its
+// key naming it among its agent's runs that asked to learn away (agent-run-learning.ts unnameRun).
 //
 // Another system's agent is first marked refusing new runs (its archive time, set with its triggers off in one commit, read
 // by every path that would start a run), then its runs are cancelled and waited for, then its learning goes, then its
@@ -16,6 +17,7 @@
 // its vendor, its own computer, its Archil disk, a run's folder on a disk its launch named) is left with no record here
 // naming it: each record goes only once its thing is deleted there, and until then the DELETE is 503 unavailable, the
 // agent kept and refusing runs. A trigger that reached it anyway keeps its row (store TriggersLeft): the same 503.
+import { unnameRun } from "./agent-run-learning.js";
 import { ApiError } from "./errors.js";
 import { LearningInFlight } from "./learn/delete.js";
 import { learningChildrenOf } from "./learning-work.js";
@@ -201,12 +203,15 @@ export const purgingKey = (agentId: string): string => `agent.purging.${agentId}
 
 /** Purges run `runId` with every run made from it, as the header says. 404 not_found when it is not there; 409
  *  run_not_final, nothing purged, while it or a run made from it is live. Its learning work still going is ended first
- *  (endLearningWork). A purged run's only work is forgetCopies again, which finds nothing left once a purge finished it;
- *  its store scrub was marked before the purge changed a row (sqlite/store.ts #purging). */
+ *  (endLearningWork). A purged run's only work is its name's take-out and forgetCopies again, which find nothing left
+ *  once a purge finished it; its store scrub was marked before the purge changed a row (sqlite/store.ts #purging). */
 export async function purgeRun(host: AgentDeleteHost, runId: string): Promise<void> {
   const run = await host.store.runs.get(runId);
   if (!run) throw new ApiError("not_found", `no run ${runId}`);
-  if (run.purgedAt !== null) return host.forgetCopies(run.agentId, runId);
+  if (run.purgedAt !== null) {
+    await unnameRun(host.store.settings, run.agentId, runId);
+    return host.forgetCopies(run.agentId, runId);
+  }
   const made = await madeFromAll(host, runId);
   const live = await liveOf(host, [run, ...made]);
   if (live.length) throw notFinal(runId, live);
@@ -221,7 +226,11 @@ export async function purgeRun(host: AgentDeleteHost, runId: string): Promise<vo
 }
 
 /** The one per-run step of both purges: the figures its spend's readers read from its journal, its things outside its
- *  rows, then its rows (a tombstone). Its store's refusal of a run gone live again since it was read (a follow-up opened
+ *  rows, then its rows (a tombstone), then the key naming it among its agent's asking runs (unnameRun: the store's purge
+ *  writes no setting in its transaction). That take-out goes only after the purge committed: one before would leave a run
+ *  that is there, its purge refused, unnamed. A take-out that fails answers the DELETE's error and the next DELETE does it
+ *  again (purgeRun); until then a reader passes over the name of a run that is not there (agent-run-learning.ts). Its
+ *  store's refusal of a run gone live again since it was read (a follow-up opened
  *  it) is 409 run_not_final, as a run read live is (`purged`: the run or agent the DELETE names; `alone`: its agent's disk
  *  stays, AgentDeleteHost.forgetRun). */
 async function purgeOneOrRefuse(host: AgentDeleteHost, agentId: string, runId: string, purged: string, alone: boolean): Promise<void> {
@@ -241,6 +250,7 @@ async function purgeOneOrRefuse(host: AgentDeleteHost, agentId: string, runId: s
   }
   // Its answer and input as this process last served them: every route of it is 410 from here, so none is read again.
   forgetServed(host.store, runId);
+  await unnameRun(host.store.settings, agentId, runId);
 }
 
 /** Every run made from run `runId` that is there and not purged, each one's own before it (deepest first), never `runId`. */

@@ -112,8 +112,9 @@ export function providerErrorWords(error: unknown, at: Pick<ProviderAt, "provide
 }
 
 /** The one runner log line a provider's failure leaves: `run <id> <site>: <class>: <provider's words>`, the words cut of
- *  every secret shape and of `secrets` (the provider's keys, where the site holds them). */
-export function providerErrorLine(runId: string, site: string, sorted: ProviderErrorClass, error: unknown, secrets: readonly string[] = []): string {
+ *  every secret shape and of `secrets` (the provider's keys, where the site holds them). `held`: a folder another client
+ *  held past the wait, said in serve's own words (archil.ts FolderHeld), not one of the five classes. */
+export function providerErrorLine(runId: string, site: string, sorted: ProviderErrorClass | "held", error: unknown, secrets: readonly string[] = []): string {
   return `run ${runId} ${site}: ${sorted}: ${redactSecrets(providerText(error), secrets, Number.POSITIVE_INFINITY)}`;
 }
 

@@ -34,6 +34,18 @@ const BACKOFF_MS = 500;
 export const MAX_RETRY_AFTER_MS = 60_000;
 const MAX_BACKOFF_MS = 30_000;
 
+/** A server restarting (or a gateway in front of it) answers 503 with `details.reason` `server_unavailable` until it is
+ *  back, which can take a minute or more. A call that may be tried again rides that out by time, not by count: for up
+ *  to RESTART_BUDGET_MS from the first such answer, each wait restartWait's, and none of those tries counted against
+ *  maxRetries. */
+export const RESTART_BUDGET_MS = 120_000;
+const RESTART_STEP_MS = 5_000;
+/** The wait before restart try `tries + 1`: the backoff capped at RESTART_STEP_MS, and never under the server's
+ *  Retry-After (`retryAfterMs`). */
+export const restartWait = (tries: number, retryAfterMs: number) => Math.max(retryAfterMs, Math.min(RESTART_STEP_MS, backoff(tries)));
+/** Whether a refusal's error object says the server is restarting. */
+export const restarting = (error: unknown): boolean => (error as { details?: { reason?: unknown } } | undefined)?.details?.reason === "server_unavailable";
+
 /** A count of milliseconds as timers take it: a whole number, at least 1 (AbortSignal.timeout throws on a fraction). */
 export const wholeMs = (ms: number) => Math.max(1, Math.ceil(ms));
 /** The wait before try `tries + 1`: doubling up to its cap, and never under the server's own (`floor`). */

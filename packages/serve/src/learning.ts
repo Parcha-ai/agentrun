@@ -10,7 +10,7 @@ import { CORRECTIONS_FILE, decodedStrings, frontMatter, learnedSecretShapes, typ
 import { type AgentLearning, type LearningRead, readAt, readOf } from "./learn/rows.js";
 import { agentFolderOf, serialBy } from "./files.js";
 import { withoutLoopbackAddresses } from "./key-refusal.js";
-import { DETAIL_MAX, LIST_DETAIL, said, short, wordsOf } from "./learning-words.js";
+import { type CorrectionApplies, DETAIL_MAX, LIST_DETAIL, said, short, wordsOf } from "./learning-words.js";
 
 export { learnsOf } from "./learning-setting.js";
 
@@ -55,6 +55,10 @@ export type Learning = {
   workflows?: LearnedFile[];
   /** How many lines of its owner's words a merge added to corrections.md. */
   corrections?: number;
+  /** How many of corrections.md's oldest lines the added correction pushed out to keep the file within its cap. */
+  dropped_lines?: number;
+  /** When the added correction reaches the answers of the run's job (runner/learning-end.ts correctionAppliesOf). */
+  correction_applies?: CorrectionApplies;
   /** The compile turn's record, when the run's end-of-run turn wrote the agent's job as a learned workflow
    *  (learn/compile.ts): the workflow, and each attempt with what the checks refused. */
   compiled?: LearningCompiled;
@@ -131,6 +135,9 @@ export function shortOf<T extends { state: LearningState; reason: LearningReason
 }
 /** The label of the end-of-run turn's timeline rows, and the kind and label of a run's learning row. */
 export const LEARNING_LABEL = "learning";
+/** The most characters a message's `said` holds (POST /runs/{id}/messages): the person's own words beside a host's
+ *  `content`, which the run's learning keeps as one line of corrections.md. */
+export const SAID_MAX = 4_000;
 
 /** A message a trigger sent the run that its owner did not write (a webhook body, a Slack or GitHub event), by its
  *  source: never what the user said. */

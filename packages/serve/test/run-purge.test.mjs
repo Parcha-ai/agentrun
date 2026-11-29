@@ -254,8 +254,9 @@ function hostOver(rows, turnOver, { waitMs = 5_000, flips = {} } = {}) {
     get origin() {
       return this;
     },
-    // No run here started learning work (learning-work.ts learningChildrenOf): the purge has none to end first.
-    settings: { get: async () => undefined },
+    // No run here started learning work (learning-work.ts learningChildrenOf): the purge has none to end first. A purged
+    // run's key among its agent's asking runs goes (agent-run-learning.ts unnameRun): none is there.
+    settings: { get: async () => undefined, remove: async () => {} },
     runs: {
       get: async (id) => {
         reads[id] = (reads[id] ?? 0) + 1;
@@ -596,8 +597,8 @@ test("a purged run's answer and input stay in no in-process cache of its store: 
   const read = async () => assert.equal((await viewOverStore(store, run, deps)).result.final_answer, `On ${content}: done.`);
   await read();
   const held = forgetServed(store, run);
-  assert.deepEqual(held.slice(0, 2), [`answer ${run}`, `input ${run}`], `a read keeps its answer and input: ${JSON.stringify(held)}`);
-  assert.equal(held.length, 3, `and its whole answer row: ${JSON.stringify(held)}`);
+  assert.deepEqual(held.slice(0, 3), [`answer ${run}`, `input ${run}`, `person ${run}`], `a read keeps its answer, its input and its person's words as cut (its title): ${JSON.stringify(held)}`);
+  assert.equal(held.length, 4, `and its whole answer row: ${JSON.stringify(held)}`);
   await read();
 
   const host = {

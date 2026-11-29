@@ -44,9 +44,10 @@ export type ScrubContext = {
   readonly source: string;
   readonly homes: readonly string[];
   readonly path?: string;
-  /** The shell command whose output the text is, when the caller knows it (ruling LVI): an env command's output is a
-   *  dump though the command stands in no line of the text. */
-  readonly command?: string;
+  /** What the rules read of the shell command whose output the text is, when the caller knows it (ruling LVI: an env
+   *  command's output is a dump though the command stands in no line of the text), made once (commandFacts). The rules
+   *  read the command only through these. */
+  readonly facts?: CommandFacts;
   /** The text is lines flattened onto one (a run's title): a prompt mid-line opens a command (flatDumps). */
   readonly flattened?: boolean;
   readonly lint: () => Promise<readonly LintFind[]>;
@@ -1903,6 +1904,38 @@ const emptyByContext = (text: string, at: number, end: number, lines: LineBounds
   const from = lines.start(at);
   return (at - from <= 320 && ASSIGNMENT_BEFORE.test(text.slice(from, at))) || commandEnv(text, at, end, lines) !== undefined;
 };
+/** Sentence punctuation a colon's bare value may end with in prose (`password: v. Then`), never cut with it. */
+const SENTENCE_MARKS = /[.,:!?]{1,3}$/;
+/** A prose value's shape: this long at least, and a digit or a symbol in it. Letters a `-` or a `/` joins are words
+ *  (`well-known`, `read/write`), no value. */
+const PROSE_VALUE_MIN = 8;
+const PROSE_WORDS = /^[A-Za-z]{1,64}(?:[-/][A-Za-z]{1,64}){0,8}$/;
+/** Letters alone, a capital first and a hump in them, a lower-case letter right before a capital (`CopperLumen`): no
+ *  dictionary word's casing (`required`, `Expired`, `FORGOTTEN` have none), nor a variable's (`apiToken` starts
+ *  lower-case). With one sentence mark and prose after it (`password: CopperLumen! then`) the letters are read as the
+ *  colon's value, not a word or a code name. The trade, both ways: a password like `Copperlumen!` or `copperLumen!`
+ *  reads as `required!` or `apiToken.` does, and is kept; a product's name in that slot (`api_key: OpenRouter, then`)
+ *  reads as `CopperLumen!` does, and is cut. With no mark after it (`api_key: OpenRouter gives you one`) it stays. */
+const HUMPED_LETTERS = /^[A-Z][A-Za-z]{0,62}[a-z][A-Z][A-Za-z]{0,63}$/;
+/** The one sentence mark a humped value may end with. */
+const ONE_MARK = /^[!?.,]$/;
+/** What follows a prose value on its line: its sentence's punctuation (`;` among it) or none, then the line's end or
+ *  blanks before a word, never before an `=` or a `:` (`token: Optional[str] = None`: code goes on there). */
+const PROSE_AFTER = /^[.,;:!?]{0,3}(?:$|[ \t\r]{1,8}(?![ \t\r=:]))/;
+/** The end of a colon's bare value that prose follows on its line, `value` ending at `end` (`password: v Hold on`, `My
+ *  Password: v for the staging box`), or undefined. Only a name labelsSecret calls a secret's reaches it. The value ends
+ *  at a blank or at sentence punctuation (left out of the cut), and has a value's shape: PROSE_VALUE_MIN characters or
+ *  more, a digit or a symbol in it (PROSE_WORDS), and no code name (codeName: a member chain, or letters and `_` alone);
+ *  or letters alone with a hump that one sentence mark ends (HUMPED_LETTERS: `password: CopperLumen! then`). Words are
+ *  no value: `password: required for login` and `password: required! Please` stay. Every other bare slot keeps the
+ *  line-end rule. */
+const colonProseEnd = (text: string, value: string, end: number, lines: LineBounds): number | undefined => {
+  const shown = value.replace(SENTENCE_MARKS, "");
+  const at = end - (value.length - shown.length);
+  const marked = ONE_MARK.test(value.slice(shown.length)) && HUMPED_LETTERS.test(shown);
+  if (shown.length < PROSE_VALUE_MIN || (!marked && (PROSE_WORDS.test(shown) || codeName(shown)))) return undefined;
+  return PROSE_AFTER.test(text.slice(at, Math.min(lines.end(at), at + 16))) ? at : undefined;
+};
 const configAssign = (text: string, nameGroup: number, lines: LineBounds, source?: string) => (m: RegExpExecArray): Hit | undefined => {
   const name = m[nameGroup]!;
   const value = escapeQuoted(source, m, nameGroup + 4) ? undefined : m[nameGroup + 4];
@@ -1915,8 +1948,11 @@ const configAssign = (text: string, nameGroup: number, lines: LineBounds, source
   if (!labelsSecret(name, value)) return undefined;
   const hit = valueHit(m, nameGroup + 1, 3, name);
   if (!hit || value === undefined) return hit;
-  // A bare value is its line's whole value (a flow map, `{password: x}`, is beta 2's backlog: it reads as code's).
-  if (!lineEndAt(text, hit.end, lines)) return undefined;
+  // A bare value is its line's whole value (a flow map, `{password: x}`, is beta 2's backlog: it reads as code's), or a
+  // colon's value-shaped one that prose follows on its line (colonProseEnd), cut up to its sentence's punctuation.
+  const whole = lineEndAt(text, hit.end, lines);
+  const prose = !whole && nameGroup === 2 ? colonProseEnd(text, value, hit.end, lines) : undefined;
+  if (!whole && prose === undefined) return undefined;
   if (nameGroup === 1 && (codeName(value) || referenceStart(text, value, hit.end)) && memberWrite(text, m.indices![1]![0], hit.end, lines)) return undefined; // rulings LIII, LIX, LX
   // The slot is config's unless code's evidence stands (ruling XXVII: what can't be decided is config's, cut); a
   // section's lines are config's whatever their value's shape (ruling XXX). A YAML key's slot (the name unquoted)
@@ -1926,6 +1962,8 @@ const configAssign = (text: string, nameGroup: number, lines: LineBounds, source
   const before = nameStart - from <= 320 ? text.slice(from, nameStart) : "";
   const spaced = nameGroup === 1;
   const lineFrom = text.lastIndexOf("\n", nameStart - 1) + 1;
+  // Prose's value is a config slot's or none: code's evidence (an open `{` or `(`, a declaration, an entry's `,`) leaves it.
+  if (prose !== undefined) return codeEvidence(before, name, value.slice(0, value.length - (hit.end - prose)), spaced) ? undefined : { ...hit, end: prose, code: false, ...(m[1] === "" ? { typed: true } : {}) };
   if (codeEvidence(before, name, value, spaced) && !(spaced && lineStartAt(text, nameStart, lines) && !CODE_KEYWORD.test(before) && iniSection(text, lineFrom))) return hit;
   return { ...hit, code: false, ...(nameGroup === 2 && m[1] === "" ? { typed: true } : {}) };
 };
@@ -2271,7 +2309,7 @@ const DOCKER_AUTHS_BEFORE = 65_536;
 /** Each `"auths"` in the text and whether the call read a config.json are found once a text (ruling LXXIII), never
  *  once a match: a text of many `"auth"` keys is read in linear time. */
 const dockerAuth = (text: string, ctx: ScrubContext): ((m: RegExpExecArray) => Hit | undefined) => {
-  const read = (ctx.path !== undefined && dockerConfigPath(ctx.path)) || commandNames(ctx.command, dockerConfigPath);
+  const read = (ctx.path !== undefined && dockerConfigPath(ctx.path)) || commandNames(ctx.facts, dockerConfigPath);
   const auths: number[] = [];
   if (!read) for (let at = text.indexOf(DOCKER_AUTHS); at >= 0; at = text.indexOf(DOCKER_AUTHS, at + 1)) auths.push(at);
   return (m) => {
@@ -2546,22 +2584,18 @@ function envDumps(text: string): Hit[] {
 const READ_COMMAND = /^\s{0,8}(?:[$#%>❯]\s{0,3})?(?:sudo\s{1,3})?(?:cat|less|more|head|tail|bat|batcat|nl|type|Get-Content|gc)(?:\s{1,3}-{1,2}[A-Za-z0-9=-]{1,24}(?:\s{1,3}\d{1,6})?){0,4}\s{1,3}(["']?)([^\s"']{1,512})\1\s{0,8}$/;
 const READ_TOOL = /^\s{0,8}(?:⏺\s{0,2})?Read\(([^()\s]{1,512})\)\s{0,8}$/;
 const readPath = (body: string): string | undefined => READ_COMMAND.exec(body)?.[2] ?? READ_TOOL.exec(body)?.[1];
-/** The file a command prints whole, when it is one read alone (`cat ~/.pgpass`): its output is that file's content
- *  (ruling LVI). */
-export const commandReadPath = (command: string | undefined): string | undefined => (command === undefined ? undefined : factsOf(command).readPath);
-
-/** What the rules read of a call's command, read once for a run of reads with it: every string of a call's output is
- *  scrubbed with its command (run-export.ts, share-host.ts screenShare), so reading the command again for each would cost
- *  strings × command. The last command's alone is kept: a caller reads a call's strings together and hands each the same
- *  string, so a hit compares one reference, and a miss is a new run's first read. (No map: V8 hashes a long string by its
- *  length, so long commands of one length would be compared whole on each lookup.) */
-type CommandFacts = { readonly readPath: string | undefined; readonly paths: readonly string[]; readonly dumps: boolean; readonly names: Map<(path: string) => boolean, boolean> };
-let lastCommand: { readonly command: string; readonly facts: CommandFacts } | undefined;
-function factsOf(command: string): CommandFacts {
-  if (lastCommand?.command === command) return lastCommand.facts;
-  const facts: CommandFacts = { readPath: readPath(command), paths: pathWords(command), dumps: command.trim() !== "" && printsEnvironment(command), names: new Map() };
-  lastCommand = { command, facts };
-  return facts;
+/** What the rules read of a call's command (ruling LVI): the file it prints whole when it is one read alone (`cat
+ *  ~/.pgpass`: its output is that file's content), its path words, whether it prints the environment, and each path
+ *  test's answer over those words, asked once. Made once for a call (commandFacts) and handed to every scrub of its
+ *  output (ScrubOptions `commandFacts`: run-export.ts, share-host.ts screenShare), so a call's output read string by
+ *  string never reads its command again; a scrub given the command alone makes them once for all its views. Nothing is
+ *  kept between scrubs. */
+export type CommandFacts = { readonly command: string; readonly readPath: string | undefined; readonly paths: readonly string[]; readonly dumps: boolean; readonly names: Map<(path: string) => boolean, boolean> };
+/** How many times a command was read into its facts: a test's count that a call's command is read once. */
+export const commandFactsMade = { count: 0 };
+export function commandFacts(command: string): CommandFacts {
+  commandFactsMade.count += 1;
+  return { command, readPath: readPath(command), paths: pathWords(command), dumps: command.trim() !== "" && printsEnvironment(command), names: new Map() };
 }
 
 /** Quote and escape characters, dropped before a command line is read: a quoted script's words are the line's own
@@ -2585,8 +2619,9 @@ const ENV_TOKEN_BREAK = /[^a-z0-9_-]{1,4096}/;
  *  `:`, its whole name up to where a path ends: a file, which env-file reads, not the environment. `process.env`,
  *  `process?.env`, `Bun.env` keep the character before their dot and are read. A glob or a brace (`.env*`, `.env.*`,
  *  `.env.{local,production}`) names no one file env-file can test: it is no path end, so its env token stays (11-26).
- *  Its case is env-file's (ENV_FILE_NAME): `.ENV` or `.Env.local` is no file env-file cuts, so its env token stays too. */
-const DOT_ENV_FILE = /(^|[ \t/=<>,:])\.env(?:\.[A-Za-z0-9_-]{1,64}){0,8}(?=$|[\s/;|&<>),:])/g;
+ *  Its case and its length are env-file's (ENV_FILE_NAME, `.env.` and up to 64 characters): `.ENV`, `.Env.local` or a
+ *  longer name is no file env-file cuts, so its env token stays too. */
+const DOT_ENV_FILE = /(^|[ \t/=<>,:])\.env(?:rc|\.[A-Za-z0-9_.-]{1,64})?(?=$|[\s/;|&<>),:])/g;
 /** A line break before a member access's dot (`process` then `  .env` on the next line, a chained call's formatting):
  *  dropped, so the member reads joined to what it is a member of. */
 const MEMBER_BREAK = /[ \t]{0,64}\r?\n\s{0,64}(?=\.[A-Za-z_$])/g;
@@ -2679,14 +2714,23 @@ function wholeDump(text: string): Hit[] {
 /** A prompt inside a line flattened from many (a run's title): one PROMPT_HEAD opens, after a blank or at the start. */
 const FLAT_PROMPT = /(?<=^|\s)(?:\([^()\n]{1,64}\)[ \t]{1,3})?(?:[$%❯]|(?:[A-Za-z0-9_.-]{1,64}@[A-Za-z0-9_.-]{1,128}:[^\s]{0,256}|\[[^\]@\n]{1,64}@[^\]\n]{1,192}\])[$#])[ \t]{1,3}(?=\S)/g;
 const FLAT_WORD = /\S{1,4096}/g;
-/** The most words a flattened command is read for before its output's first NAME=value. */
+/** The most words a flattened command is read for before its output. */
 const FLAT_COMMAND_WORDS = 16;
+/** Whether a flattened command prints the environment (printsEnvironment) or reads one .env file whole (`cat .env`,
+ *  which env-file cuts on a line of its own). */
+const flatPrints = (command: string): boolean => {
+  const path = readPath(command);
+  return (path !== undefined && envFilePath(path)) || printsEnvironment(command);
+};
 /** A transcript flattened onto one line (11-26: a run's title is its first message with every run of blanks one
- *  space, so `$ printenv\nAPP_SEED=v\n...` reads `$ printenv APP_SEED=v ...`): after each prompt, the fewest words that
- *  print the environment (printsEnvironment) followed by a NAME=value word (ENV_LINE) are the command, and from that word
- *  to the next prompt or the text's end is its output, cut. Where a flattened command ends can't be told from its
- *  output's first word, so `$ env NAME=value command` is cut there too: an over-cut, fails closed, and only for a text
- *  its caller says was flattened. */
+ *  space, so `$ printenv\nAPP_SEED=v\n...` reads `$ printenv APP_SEED=v ...`): after each prompt, the command is the
+ *  fewest words that print the environment or read one .env file (flatPrints), and every word after them to the next
+ *  prompt or the text's end is its output, cut. Where a flattened command ends can't be told from its output, so an
+ *  argument is cut with the output (`$ printenv NAME`'s NAME, `$ env | sort`'s `| sort`) and so is
+ *  `$ env NAME=value command`: over-cuts, fail closed, and only for a text its caller says was flattened. The cut starts
+ *  at the fewest words, never at a later NAME=value word, so no output before that word is kept (11-28). A segment
+ *  whose words after the command are one cut marker is the export's own cut and no new hit (the share host reads an
+ *  exported title again); any other word there, before a marker or not, is output and cut. */
 function flatDumps(text: string): Hit[] {
   const prompts = [...text.matchAll(FLAT_PROMPT)];
   const out: Hit[] = [];
@@ -2694,19 +2738,18 @@ function flatDumps(text: string): Hit[] {
     const from = prompt.index + prompt[0].length;
     const segment = text.slice(from, at + 1 < prompts.length ? prompts[at + 1]!.index : text.length).trimEnd();
     const words = [...segment.matchAll(FLAT_WORD)];
-    for (let next = 1; next < words.length && next <= FLAT_COMMAND_WORDS; next++) {
-      const head = words[next]!.index;
-      if (!ENV_LINE.test(segment.slice(head)) || !printsEnvironment(segment.slice(0, head).trimEnd())) continue;
-      out.push({ start: from + head, end: from + segment.length });
-      break;
-    }
+    const last = Math.min(words.length - 1, FLAT_COMMAND_WORDS);
+    const before = (next: number): string => segment.slice(0, words[next]!.index).trimEnd();
+    let head: number | undefined;
+    for (let next = 1; next <= last && head === undefined; next++) if (flatPrints(before(next))) head = words[next]!.index;
+    if (head !== undefined && !DUMP_MARKER_LINE.test(segment.slice(head))) out.push({ start: from + head, end: from + segment.length });
   }
   return out;
 }
 /** A command's output, given apart from its command (ruling LVI): all of it is a dump when the command prints the
  *  environment or a variable's value, alone on its line or among others. An approval outcome's head line is cut with
  *  it (ruled so: never split on run-view's words). */
-const commandDumps = (text: string, given: string | undefined): Hit[] => (given !== undefined && factsOf(given).dumps ? wholeDump(text) : []);
+const commandDumps = (text: string, given: CommandFacts | undefined): Hit[] => (given?.dumps ? wholeDump(text) : []);
 
 const PATH_SEPARATOR = /[\\/]/;
 const ENV_FILE_NAME = /^(?:\.env(?:rc)?|\.env\.[A-Za-z0-9_.-]{1,64}|[A-Za-z0-9_.-]{1,64}\.env)$/;
@@ -2757,13 +2800,12 @@ const COMMAND_WORD_SPLIT = /[\s|;&<>()]{1,64}/;
 const OPTION_NAME = /^-{1,2}[A-Za-z0-9-]{1,64}=/;
 const WORD_QUOTES = /["']/g;
 const COMMAND_MAX = 65_536;
-/** Whether a command names, anywhere in its words, a path `fits` takes: asked once a command and predicate (factsOf),
+/** Whether a command names, anywhere in its words, a path `fits` takes: asked once a call and predicate (its facts),
  *  so a call's output read string by string never walks its command's words again. `fits` is a module-level function. */
-function commandNames(command: string | undefined, fits: (path: string) => boolean): boolean {
-  if (command === undefined) return false;
-  const { paths, names } = factsOf(command);
-  let named = names.get(fits);
-  if (named === undefined) names.set(fits, (named = paths.some(fits)));
+function commandNames(facts: CommandFacts | undefined, fits: (path: string) => boolean): boolean {
+  if (facts === undefined) return false;
+  let named = facts.names.get(fits);
+  if (named === undefined) facts.names.set(fits, (named = facts.paths.some(fits)));
   return named;
 }
 const dockerConfigPath = (path: string): boolean => DOCKER_CONFIG.test(path);
@@ -2772,7 +2814,7 @@ const pathWords = (command: string): string[] => command.slice(0, COMMAND_MAX).s
  *  read that file (`ctx.path`), or its command names one anywhere (ruling LXII d: `grep app ~/.pgpass`, `jq . ~/.docker/
  *  config.json`, `grep -v ^# .env`; an over-cut, `ls ~/.ssh/known_hosts`'s, fails closed). */
 const wholeText = (text: string, ctx: ScrubContext, fits: (path: string) => boolean): Hit[] => {
-  if (!((ctx.path !== undefined && fits(ctx.path)) || commandNames(ctx.command, fits)) || DUMP_MARKER_LINE.test(text)) return [];
+  if (!((ctx.path !== undefined && fits(ctx.path)) || commandNames(ctx.facts, fits)) || DUMP_MARKER_LINE.test(text)) return [];
   const end = text.trimEnd().length;
   return end > 0 ? [{ start: 0, end }] : [];
 };
@@ -2944,7 +2986,7 @@ export const SCRUB_RULES: readonly ScrubRule[] = Object.freeze([
   rule("base64-pem", "format", (text, ctx) => base64Pems(nestedBlanked(text, ctx?.source), linesOfContext(text, ctx))),
   SECRETLINT,
   HELD,
-  rule("env-dump", "dump", (text, ctx) => [...envDumps(text), ...commandDumps(text, ctx.command), ...(ctx.flattened ? flatDumps(text) : [])]),
+  rule("env-dump", "dump", (text, ctx) => [...envDumps(text), ...commandDumps(text, ctx.facts), ...(ctx.flattened ? flatDumps(text) : [])]),
   rule("env-file", "dump", (text, ctx) => [...wholeText(text, ctx, envFilePath), ...fileReads(text, envFilePath, (body) => ENV_FILE_LINE.test(body))]),
   rule("credential-file", "dump", (text, ctx) => [...wholeText(text, ctx, credentialFilePath), ...fileReads(text, credentialFilePath, (body) => notPrompt(body) && notMarker(body))]),
   // A key file read (authorized_keys, known_hosts, a key) or a config read is a dump; key lines printed with no read
@@ -2998,5 +3040,5 @@ export const RULE_PATTERNS: Readonly<Record<string, RegExp>> = Object.freeze({
   TRAILING_SLASHES, HOME_USER, CLAUDE_SLUG, CLAUDE_PROJECTS_BEFORE, SLUG_OFF_CHARS, SLUG_USER, BOT_TRAILER, DUMP_MARKER_LINE, EMAIL, EXAMPLE_DOMAIN, NO_REPLY_LOCAL, NO_REPLY_DOMAIN, FORGE_NO_REPLY, USER_ONLY_BEFORE, PORT_PASSWORD, HOST_SHAPED, IPV4, VERSION_BEFORE, PRE_RELEASE_AFTER,
   BUILD_AFTER, RANGE_AFTER, IPV6, IPV6_GROUPS, ENV_PREFIX_BEFORE, ENV_PREFIX_AFTER, ENV_PREFIX_CHAIN, ENV_PREFIX_STATEMENT, ENV_FLAG, HELM_LIST_FLAG, HELM_SET, HELM_NAME, RESOURCE_NAME, SECRET_OBJECT_NAME, CONNECTION_PASSWORD, ADO_PAIR, CONNECTION_KEY_PAIR, BLANKS, LIBPQ_PAIR_AFTER, FORMAT_FIELD, PWD_PATH, QUERY_VALUE_STOP, QUERY_PASSWORD, ARGUMENT_TAIL, NEXT_ASSIGNMENT, ASSIGNMENT_BEFORE,
   BASE64_PEM, BASE64_STD_BEFORE, BASE64_STD_AFTER, BASE64_WRAP_BREAK, BASE64_WRAP_INDENT, BASE64_WRAP_RUN, BASE64_PEM_SPAN, BASE64_BREAK_BEFORE, K8S_SECRET_KIND, YAML_DOC_START, K8S_DATA, K8S_ENTRY, BLOCK_SCALAR, QUOTED_WHOLE, K8S_SECRET_JSON, K8S_DATA_JSON, K8S_ENTRY_JSON, DIFF_EVIDENCE, DIFF_MARKER, DIFF_FILE_HEADER,
-  KUBE_KEY_DATA, DOCKER_AUTH, DOCKER_CONFIG, COMMAND_WORD_SPLIT, OPTION_NAME, WORD_QUOTES,
+  KUBE_KEY_DATA, DOCKER_AUTH, DOCKER_CONFIG, COMMAND_WORD_SPLIT, OPTION_NAME, WORD_QUOTES, SENTENCE_MARKS, PROSE_WORDS, HUMPED_LETTERS, ONE_MARK, PROSE_AFTER,
 });

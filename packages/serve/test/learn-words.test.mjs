@@ -32,17 +32,30 @@ test("the words: what a run started from counted as a person counts it, what it 
   assert.equal(said.checker([{ rule: "a_rule_added_later" }]), "Not kept: it didn't pass the checks (a_rule_added_later).");
   // What the checks refused beside what was kept.
   assert.equal(said.merged([], 1, [{ rule: "secret_shape" }]), "Kept your correction. Not kept: it held something that must not be stored (text that looks like a key or a password).");
-  // A correction left out because corrections.md is full is said in the cap's words, never as a workflow over its cap;
-  // the draft's own problems are said beside it. A read says it again from the stored parts the same way.
-  const full = { rule: "too_large", path: "corrections.md", detail: "corrections.md would hold 2090 bytes; the cap is 2048 bytes" };
-  assert.equal(said.merged([{ name: "answer" }], 0, [full]), "Learned the workflow answer. Not kept: corrections.md would hold 2090 bytes; the cap is 2048 bytes.");
-  assert.equal(said.merged([{ name: "answer" }], 0, [full, { rule: "workflow" }]), "Learned the workflow answer. Not kept: corrections.md would hold 2090 bytes; the cap is 2048 bytes. Not kept: it didn't pass the checks (a workflow that can't run here).");
-  assert.equal(wordsOf({ state: "merged", detail: "x", workflows: [{ file: "workflows/answer/workflow.json", name: "answer" }], problems: [full] }, (text) => text), "Learned the workflow answer. Not kept: corrections.md would hold 2090 bytes; the cap is 2048 bytes.");
+  // A correction left out because its line alone passes corrections.md's cap is said in the cap's words, never as a
+  // workflow over its cap; the draft's own problems are said beside it. A read says it again from the stored parts the
+  // same way.
+  const full = { rule: "too_large", path: "corrections.md", detail: "corrections.md would hold 8290 bytes for this correction alone; the cap is 8192 bytes" };
+  assert.equal(said.merged([{ name: "answer" }], 0, [full]), "Learned the workflow answer. Not kept: corrections.md would hold 8290 bytes for this correction alone; the cap is 8192 bytes.");
+  assert.equal(said.merged([{ name: "answer" }], 0, [full, { rule: "workflow" }]), "Learned the workflow answer. Not kept: corrections.md would hold 8290 bytes for this correction alone; the cap is 8192 bytes. Not kept: it didn't pass the checks (a workflow that can't run here).");
+  assert.equal(wordsOf({ state: "merged", detail: "x", workflows: [{ file: "workflows/answer/workflow.json", name: "answer" }], problems: [full] }, (text) => text), "Learned the workflow answer. Not kept: corrections.md would hold 8290 bytes for this correction alone; the cap is 8192 bytes.");
+  // A kept correction that pushed corrections.md's oldest lines out says how many, and a read says it again.
+  assert.equal(said.merged([], 1, [], 1), "Kept your correction. Dropped the oldest line of corrections.md to make room.");
+  assert.equal(said.merged([{ name: "answer" }], 1, [], 3), "Learned the workflow answer. Kept your correction. Dropped the 3 oldest lines of corrections.md to make room.");
+  assert.equal(said.merged([], 0, [], 2), "", "no correction kept, no line dropped said");
+  assert.equal(wordsOf({ state: "merged", detail: "x", corrections: 1, dropped_lines: 2 }, (text) => text), "Kept your correction. Dropped the 2 oldest lines of corrections.md to make room.");
+  // A kept correction says when it applies, after what was kept and before what waits for the OK; a read says it again
+  // from the stored part, and a merge that kept no correction says none.
+  assert.equal(said.merged([], 1, [], 0, "after_revise"), `Kept your correction. ${said.correctionApplies.after_revise}`);
+  assert.equal(said.merged([{ name: "a" }, { name: "b", pending: true }], 1, [], 1, "now"), `Learned the workflow a. Kept your correction. Dropped the oldest line of corrections.md to make room. ${said.correctionApplies.now} Waiting for your OK: workflow b.`);
+  assert.equal(said.merged([{ name: "a" }], 0, [], 0, "waits"), "Learned the workflow a.");
+  assert.equal(wordsOf({ state: "merged", detail: "x", corrections: 1, correction_applies: "waits" }, (text) => text), `Kept your correction. ${said.correctionApplies.waits}`);
+  assert.equal(wordsOf({ state: "merged", detail: "x", corrections: 1, correction_applies: "soon" }, (text) => text), "Kept your correction.", "a value not one of the three is unsaid");
   const all = [
     said.seeded(0), said.seeded(2, 1), said.reflecting, said.asked, said.askedCompile, said.askedCompileAgain, said.merged([{ name: "a" }]), said.merged([{ name: "a" }, { name: "b", pending: true }], 1), said.merged([{ name: "b", pending: true }]),
     said.empty, said.onlyWorkflow, said.use, said.retiredSince,
     ...["secret_value", "secret_shape", "invisible_unicode", "outside", "file_name", "file_mode", "encoding", "deleted", "too_large", "workflow", "no_tool_list", "executable_node", "front_matter", "kept"].map((rule) => said.checker([{ rule }])),
-    said.noBudget, said.unknownCost, ...Object.values(STOPPED).map(said.stopped),
+    said.noBudget, said.unknownCost, ...Object.values(STOPPED).map(said.stopped), ...Object.values(said.correctionApplies),
   ];
   // A read says a name again from its parts, each cut first: a value inside them is found whole.
   const cut = (text) => text.replaceAll("secret-value", "[redacted]");
@@ -88,7 +101,7 @@ test("each run's learning in words, from its start to its end, its learning row 
   // Its owner's correction is kept; the next run is seeded with it, held at its answer.
   await made(api, learner("corrector"));
   const corrected = await fedBack(api, "corrector");
-  assert.equal(corrected.view.learning.detail, "Kept your correction.", JSON.stringify(corrected.view.learning));
+  assert.equal(corrected.view.learning.detail, `Kept your correction. ${said.correctionApplies.now}`, JSON.stringify(corrected.view.learning));
   const { id: _, version: __, ...next } = learner("corrector", { instructions: `Answer once ${gate("two")} exists.` }).definition;
   assert.equal((await api("PUT", "/agents/corrector/definition", { definition: next })).status, 200);
   const two = await started(api, "corrector");

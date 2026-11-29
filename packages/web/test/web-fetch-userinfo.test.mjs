@@ -99,12 +99,15 @@ test("a provider's page whose url, after a redirect, holds a user name, a passwo
   assert.deepEqual(urls, rows.map(([name]) => [name, `${PUBLIC}landed`]), "the url of each page, without them");
 });
 
-// undici's fetch builds a Request for each hop, and Request refuses a URL holding a user name or password with an error
-// that quotes the URL whole. The transport here builds one too (Node's Request is undici's), so the words are undici's.
+// The guard refuses a redirect to a URL holding a user name or password before that hop reaches the transport. The
+// transport here builds a Request for each hop it is given, as undici's fetch does, and Request refuses such a URL with
+// words quoting it whole: a hop that got this far would fail in those words.
 test("the root's own reads quote no user name or password from an error: fetchPage and readDirect redirected to one, Firecrawl's scrape and Parallel's extract failing with one past their cut", async () => {
   const moved = `${PUBLIC}moved`;
   const net = network();
+  const given = [];
   const fetchImpl = async (url, init) => {
+    given.push(String(url));
     new Request(url);
     if (String(url) === moved) return new Response(null, { status: 302, headers: { location: credentialed() } });
     return net.fetchImpl(url, init);
@@ -124,7 +127,8 @@ test("the root's own reads quote no user name or password from an error: fetchPa
   assert.match(said.parallelExtract, /^failed: x{180}/, "the extract failed");
   const leaks = leaking(said);
   assert.deepEqual(leaks, [], `no part of them in: ${leaks.join("; ")}`);
-  for (const name of ["fetchPage", "readDirect"]) assert.match(said[name].error ?? "", /includes credentials: http:\/\/public\.example\/$/, `${name}: the refusal of undici, its URL without them`);
+  for (const name of ["fetchPage", "readDirect"]) assert.equal(said[name].refused, "refused: a redirect to a URL holding a user name or password", `${name}: the guard's refusal`);
+  assert.deepEqual(given, [moved, moved], "the redirect's URL never reached the transport");
 });
 
 // A client web_fetch is given is the caller's: what it says is scrubbed whole in web_fetch, then cut.

@@ -213,7 +213,7 @@ async function heldSecretsOf(store: Store, dir: string, env: NodeJS.ProcessEnv, 
 /** The values the error path cuts with (couldNotCount): the run's cut (run-cut.ts runCutValues), the server's secrets
  *  among them, read before the count, so an error the count throws (a workspace read naming a path) is cut by what the
  *  run was handed too. A cut that can't be read here leaves the server's secrets. */
-export async function errorHeld(store: Pick<Store, "runs">, runId: string, deps: { serverSecrets: () => string[]; signIns?: SignInReader; sealKey: Buffer | undefined }): Promise<string[]> {
+export async function errorHeld(store: Pick<Store, "runs" | "commands" | "readJournal">, runId: string, deps: { serverSecrets: () => string[]; signIns?: SignInReader; sealKey: Buffer | undefined }): Promise<string[]> {
   const cut = await runCutValues(deps, store, runId).catch(() => "unreadable" as const);
   return cut === "unreadable" ? deps.serverSecrets() : [...new Set(cut.values)];
 }

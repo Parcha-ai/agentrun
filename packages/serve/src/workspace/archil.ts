@@ -15,7 +15,8 @@
 // the refusal, so its later execs are sent without the policy and say the same.
 //
 // Durability. Archil commits a put, an append or a delete before it answers 200, so each call returns once the API
-// has answered. A write is one put. The API has no rename, so there is no temporary key; that a reader sees the old
+// has answered. A write is one put; a create (writeNew) is one conditional put, which never replaces (archil-disk.ts
+// createObject). The API has no rename, so there is no temporary key; that a reader sees the old
 // file or the new one, never a mix, rests on Archil's S3 gateway publishing an object when its put completes (a
 // multipart one, above 16 MiB, when it is assembled). It was observed live (no read during a put over an 8 MiB file
 // saw a mix) but Archil's docs do not promise it: a known limit. An append is cut into calls of at most 1 MiB, made in
@@ -56,7 +57,7 @@ import { type AttachableComputer, attachedWorkspace, checkReadBack, type MountCh
 import { globRegex } from "./glob.js";
 import { stderrLog } from "./computer-intervals.js";
 import { relativeSegments } from "./paths.js";
-import { asOwnWords, CLASS_CODE, type ProviderErrorClass, providerFailed, type ProviderTell } from "./provider-error-words.js";
+import { asOwnWords, CLASS_CODE, type ProviderErrorClass, providerErrorLine, providerFailed, type ProviderTell } from "./provider-error-words.js";
 import type { FolderStore, StoredEntry } from "./synced-folder.js";
 import {
   abortError, EXEC_OUTPUT_MAX, type Entry, type ExecOptions, type ExecResult, GREP_FILE_MAX, GREP_LINE_MAX, GREP_MAX, GREP_TIME_MS,
@@ -118,15 +119,39 @@ const NO_TELL: ProviderTell = { runId: "(unknown)", log: stderrLog };
 /** The class each disk failure was sorted as, so a store's Result says it again by its code (syncStore). */
 const sortedAs = new WeakMap<WorkspaceError, ProviderErrorClass>();
 
+/** What a write or an append to a link an exec made fails with, naming no path. */
+const LINK_IN_THE_WAY = "a symbolic link an exec made is in the way: Archil's file API neither writes one nor writes through it";
+
+/** A call Archil refused 409 for the whole of the workspace's wait (queueMs): another client held the folder, a
+ *  computer's mount of it (Archil's write delegation) or an exec (its checkout). `words` name no path: Archil's own
+ *  message names the disk key, so only its status and code are kept there; Archil's own message goes to the runner log
+ *  (failed). */
+class FolderHeld extends Error {
+  readonly status = 409;
+  readonly words: string;
+  constructor(waitedMs: number, cause: unknown) {
+    super(describe(cause), { cause });
+    const code = (cause as { code?: unknown } | null)?.code;
+    const waited = waitedMs >= 1000 ? `${Math.round(waitedMs / 100) / 10} s` : `${waitedMs} ms`;
+    this.words = `the folder is held by another client (a computer's mount of it, or a command running in it) and was not let go in ${waited} (Archil: 409${typeof code === "string" && /^\w{1,40}$/.test(code) ? ` ${code}` : ""})`;
+  }
+}
+
 /** A disk API failure as a WorkspaceError. A file or folder the disk says is not there (404) is NOT_FOUND, its words
- *  about the agent's own path, and one too big for a call (413) TOO_LARGE. Any other failure, a disk that is not there at
- *  Archil (UNAVAILABLE, never a file or folder that is not there, so no caller takes it for an empty folder) among them,
- *  is Archil's: said in serve's words (providerFailed), its own on one runner log line through `tell`. */
+ *  about the agent's own path, and one too big for a call (413) TOO_LARGE. A folder another client held past the wait
+ *  (FolderHeld) says so in serve's words, Archil's status and code in them, and Archil's own message goes to the runner
+ *  log. Any other failure, a disk that is not there at Archil (UNAVAILABLE, never a file or folder that is not there, so
+ *  no caller takes it for an empty folder) among them, is Archil's: said in serve's words (providerFailed), its own on
+ *  one runner log line through `tell`. */
 function failed(error: unknown, path: string, what: string, tell: ProviderTell): WorkspaceError {
   if (error instanceof WorkspaceError) return error;
   if (error instanceof FolderNotMade) return error.why;
   const status = statusOf(error);
   const at = { path, cause: error };
+  if (error instanceof FolderHeld) {
+    tell.log(providerErrorLine(tell.runId, DISK_AT.site, "held", error.cause, tell.secrets));
+    return asOwnWords(new WorkspaceError("UNAVAILABLE", `${what} ${show(path)}: ${error.words}`, { ...at, words: error.words }));
+  }
   // Serve's words alone: Archil's own for a 404 add nothing the agent acts on, and name the disk's keys.
   if (status === 404 && !(error instanceof ArchilDiskMissing)) return new WorkspaceError("NOT_FOUND", `${show(path)} is not there (${what})`, at);
   if (status === 413 || (error as { code?: unknown })?.code === "EntityTooLarge") return new WorkspaceError("TOO_LARGE", `${what} ${show(path)}: more than the disk takes in one call`, at);
@@ -210,25 +235,27 @@ class ArchilWorkspace implements Workspace {
     return segments;
   }
 
-  /** `call`, again while another client holds the path checked out (409), for up to queueMs. A 409 because a file is
-   *  on the way to `rel` is not waited on. */
-  async #settle<T>(rel: string, call: () => Promise<T>): Promise<T> {
+  /** `call`, again while another client holds the path checked out (409), for up to queueMs; a hold that outlasts it
+   *  fails FolderHeld. A 409 because a file is on the way to `rel` is no hold, and neither is one for a put (`put`) to a
+   *  link an exec made at `rel`: each is thrown at once. A delete of a link is allowed, so its 409 is a hold. */
+  async #settle<T>(rel: string, call: () => Promise<T>, put = false): Promise<T> {
     const deadline = Date.now() + this.#queueMs;
     for (let first = true; ; first = false) {
       try {
         return await call();
       } catch (error) {
-        if (statusOf(error) !== 409 || Date.now() >= deadline) throw error;
-        if (first && (await this.#fileOnTheWay(rel).catch(() => undefined)) !== undefined) throw error;
+        if (statusOf(error) !== 409) throw error;
+        if (first && ((await this.#fileOnTheWay(rel).catch(() => undefined)) !== undefined || (put && (await this.#isLink(rel))))) throw error;
+        if (Date.now() >= deadline) throw new FolderHeld(this.#queueMs, error);
         await pause(200);
       }
     }
   }
 
   /** A mutating call made after this workspace's execs are done. */
-  async #write<T>(rel: string, call: () => Promise<T>): Promise<T> {
+  async #write<T>(rel: string, call: () => Promise<T>, put = false): Promise<T> {
     await this.#execs;
-    return this.#settle(rel, call);
+    return this.#settle(rel, call, put);
   }
 
   /** Relative path of disk key `key` under the root ("" for the root, or for a folder above or beside it). */
@@ -249,7 +276,7 @@ class ArchilWorkspace implements Workspace {
    *  expert run's `.agents/skills/` on a fresh run folder), so on a 404 each folder above `key` that is not there is
    *  made, from the highest down, and `put` is made once more. A folder already there is left as it is. */
   async #put<T>(key: string, put: () => Promise<T>, inExec = false): Promise<T> {
-    const call = <U>(rel: string, fn: () => Promise<U>): Promise<U> => (inExec ? this.#settle(rel, fn) : this.#write(rel, fn));
+    const call = <U>(rel: string, fn: () => Promise<U>): Promise<U> => (inExec ? this.#settle(rel, fn, true) : this.#write(rel, fn, true));
     try {
       return await call(this.#relOf(key), put);
     } catch (error) {
@@ -305,6 +332,12 @@ class ArchilWorkspace implements Workspace {
     return undefined;
   }
 
+  /** Whether `rel` is a link an exec made: the file API lists one as a file and answers a read of it 501. */
+  async #isLink(rel: string): Promise<boolean> {
+    if (rel === "") return false;
+    return this.#disk.getRange(this.#key(rel), "bytes=0-0").then(() => false, (error: unknown) => statusOf(error) === 501);
+  }
+
   /** Why a write, an append or a mkdir of `rel` failed, in the port's words: the disk's code for it is not documented,
    *  so on a refusal what is there is looked at. */
   async #writeFailed(error: unknown, rel: string, making: "file" | "dir", what: string): Promise<WorkspaceError> {
@@ -316,6 +349,10 @@ class ArchilWorkspace implements Workspace {
       const kind = await this.#kind(rel).catch(() => undefined);
       if (kind === "file" && making === "dir") return new WorkspaceError("EXISTS", `${show(rel)} is a file, in the way`, { path: rel, cause: error });
       if (kind === "dir" && making === "file") return new WorkspaceError("REFUSED", `${show(rel)} is a directory`, { path: rel, cause: error });
+      if (kind === "file" && making === "file" && (await this.#isLink(rel))) {
+        // Serve's words alone, as for a 404: Archil's own add nothing the agent acts on, and name the disk's keys.
+        return new WorkspaceError("EXISTS", `${show(rel)} is a symbolic link (an exec made it), in the way: Archil's file API does not write one`, { path: rel, cause: error, words: LINK_IN_THE_WAY });
+      }
     }
     return this.#failed(error, rel, what);
   }
@@ -369,6 +406,24 @@ class ArchilWorkspace implements Workspace {
     }
   }
 
+  /** `data` made at `path` only where nothing is, by the disk's create that never replaces (a conditional PUT,
+   *  archil-disk.ts createObject): false, and kept, whatever is there, a file, a link an exec made (the file API lists
+   *  one as a file), or a folder. A folder is looked for before the create, since Archil was not seen to refuse a
+   *  conditional PUT over one; one made after the look is kept too. */
+  async writeNew(path: string, data: Uint8Array | string): Promise<boolean> {
+    const bytes = bytesOf(data);
+    const rel = ArchilWorkspace.#below(path, "a file").join("/");
+    const key = this.#key(rel);
+    try {
+      if ((await this.#kind(rel)) !== undefined) return false;
+      return await this.#put(key, () => this.#disk.createObject(key, bytes));
+    } catch (error) {
+      const status = statusOf(error);
+      if (status !== undefined && status >= 400 && status < 500 && status !== 401 && status !== 403 && status !== 413 && (await this.#kind(rel).catch(() => undefined)) !== undefined) return false;
+      throw await this.#writeFailed(error, rel, "file", "write");
+    }
+  }
+
   async append(path: string, data: Uint8Array | string): Promise<void> {
     const bytes = bytesOf(data);
     const rel = ArchilWorkspace.#below(path, "a file").join("/");
@@ -395,7 +450,7 @@ class ArchilWorkspace implements Workspace {
       if (chunks === 1) {
         // A refusal (4xx) applied nothing; any other failure may have come after the bytes were committed.
         if (refused) throw why;
-        throw new WorkspaceError(why.code, `the append to ${show(rel)} may also have landed: unknown, re-read the file before retrying: ${why.message}`, { path: rel, cause: error });
+        throw new WorkspaceError(why.code, `the append to ${show(rel)} may also have landed: unknown, re-read the file before retrying: ${why.message}`, { path: rel, cause: error, words: why.words });
       }
       // Part of it may be on the disk. Only what is known is said: the size read back, or else what was acknowledged, with
       // the failed chunk's outcome unknown unless it was refused (as one chunk's refusal applied nothing). A chunk may
@@ -406,7 +461,7 @@ class ArchilWorkspace implements Workspace {
         : refused
           ? `${landed} of ${bytes.length} bytes were appended (the chunk that failed was refused, so none of it landed)`
           : `at least ${landed} of ${bytes.length} bytes were appended; the failed chunk may also have landed: unknown, re-read the file before retrying`;
-      throw new WorkspaceError(why.code, `${known} to ${show(rel)} before it failed: ${why.message}`, { path: rel, cause: error });
+      throw new WorkspaceError(why.code, `${known} to ${show(rel)} before it failed: ${why.message}`, { path: rel, cause: error, words: why.words });
     }
   }
 
@@ -629,10 +684,15 @@ class ArchilWorkspace implements Workspace {
       }
       if (files.length > 0) {
         const errors = await this.#settle(rel, () => this.#disk.deleteObjects(files));
-        if (errors.length > 0) {
-          // Archil's words for the first file it kept go to the runner log; the agent reads how many, and serve's words.
-          const said = providerFailed({ message: `${errors[0]!.key}: ${errors[0]!.code ?? ""} ${errors[0]!.message ?? ""}` }, DISK_AT, this.#tell);
-          throw asOwnWords(new WorkspaceError("UNAVAILABLE", `${errors.length} of ${files.length} files under ${show(rel)} were not removed: ${said.words}`, { path: rel }));
+        // The bulk answer lists a key's refusal with no status, so each refused key is deleted again alone, where a hold
+        // answers 409 and is waited on as any other (FolderHeld past the wait).
+        for (const refused of errors) {
+          await this.#settle(rel, () => this.#disk.deleteObject(refused.key)).catch((error: unknown) => {
+            if (error instanceof FolderHeld) throw error;
+            // Archil's words for the file it kept go to the runner log; the agent reads how many, and serve's words.
+            const said = providerFailed(error, DISK_AT, this.#tell);
+            throw asOwnWords(new WorkspaceError("UNAVAILABLE", `${errors.length} of ${files.length} files under ${show(rel)} were not removed: ${said.words}`, { path: rel, cause: error }));
+          });
         }
       }
       // Folders in the reverse of the order they were found (every folder after its parent), so each is empty when it goes.

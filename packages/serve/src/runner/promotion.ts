@@ -19,7 +19,10 @@
 // included (servingNow): a digest's own promote record never serves it once another digest was promoted after it. A run
 // already executing (an earlier claim of it served a workflow first) keeps that revision (keptFor). A serving revision
 // this release's workflow DSL refuses (a key an older release took, say) is held at the claim that finds it, once per
-// digest, its reason the DSL's (holdRefused): the run hands back as before, and the hold asks the one recompile.
+// digest, its reason the DSL's (holdRefused): the run hands back as before, and the hold asks the one recompile. A
+// serving revision its owner corrected after its promotion (a correction merged since: learning-end.ts correctedSince) is
+// held the same way at the first claim of a run it would serve (holdCorrected): that run is the agent's, which reads the
+// correction under # Learned, and its end asks the hold's one revise; the revision serves once its own check passes.
 // One check at a time: a check at work finishes (a revision newer than it waits, and decides it first: settleAhead). The
 // check is reserved before any of its replay runs starts: its replaying record, naming the runs it will start, is kept
 // only while no other revision of the workflow replays (the rival check in the same guarded write), so two claims of two
@@ -48,26 +51,28 @@ import type { AuxiliaryAdmitter } from "../source-sync/auxiliary.js";
 import type { Context } from "@earendil-works/chord/context";
 import type { LearnedWorkflow } from "../learning.js";
 import { LEARNING_LABEL } from "../learning.js";
-import { loopOf } from "../learning-setting.js";
+import { loopOf, runLearningOf } from "../learning-setting.js";
+import { learningOfAgentNow } from "../agent-run-learning.js";
 import { LEARNED_WORKFLOW_TOOL } from "../learned-workflow.js";
 import { launchBody, readLaunchBody, type RunLaunch } from "../run-launch.js";
 import { uuidv7 } from "../ids.js";
 import { FINAL_STATES, RunFinal, RunPurged, type RunRow, type Store, StoreConstraint } from "../store/store.js";
 import { openRunLaunch, sealHandedLaunch } from "../store/seal.js";
 import { type AtRunEnd, LEARNING_CHILD_MS, learningChildrenOf, noteLearningChild, RUN_CAP_MIN_USD } from "../learning-work.js";
-import { roomAtEndOf } from "./learning-end.js";
+import { correctedSince, roomAtEndOf } from "./learning-end.js";
 import { isCliRecord, piShaped, runEntries, runTimeline } from "../store-reads/journal.js";
 import type { McpPin } from "../mcp-gateway.js";
 import { pinAnnotations, type Recorded, recordedCalls, type ReplayCalls, replayCalls, type Skipped, SKIPPED_WRITE, toolClassOf, toolWord, unmarkedWords } from "../learn/replay-calls.js";
 import { listed } from "../learning-words.js";
 import { isObject, type Json } from "../validate.js";
-import { agentRun, lastOwnRuns, newCompileAttempt, sinceReset } from "../learn/compile.js";
-import { answerAt, answerValue, type CheckBar, type CheckDisagreement, type CheckKnown, type CheckRecord, type CheckTurns, checkShares, CHECK_TEXT_MAX, championOf, compareAnswers, type Compared, comparedGrade, comparedOf, gradesOf, knownAnswerText, type PromotionRecord, promotionOf, promotionsOf, recordPromotion, type ReplayLaunch, type ReplayOutcomes, type ReplayScore, replayingOf, sameAnswer, type SkippedTool, skippedToolsOf, valueAtPath } from "../learn/promote.js";
-import { check as checkFields, type CheckInput, type CheckTally, type FieldAnswers, jointSaid, KNOWN, tallyOf } from "../learn/field-check.js";
+import { agentRun, lastOwnRuns, newCompileAttempt, sinceReset, STOP_RESTARTS, stoppedRecord, stopsOf } from "../learn/compile.js";
+import { answerAt, answerValue, type CheckBar, type CheckDisagreement, type CheckKnown, type CheckRecord, type CheckTurns, checkShares, CHECK_TEXT_MAX, championOf, compareAnswers, type Compared, comparedGrade, comparedOf, correctionCounts, gradesOf, knownAnswerText, type PromotionRecord, promotionOf, promotionStartOf, promotionsOf, recordPromotion, servedLastOf, type ReplayLaunch, type ReplayOutcomes, type ReplayScore, replayingOf, sameAnswer, type SkippedTool, skippedToolsOf, valueAtPath } from "../learn/promote.js";
+import { CORRECTIONS_CAP, correctionWords } from "../learn/corrections.js";
+import { check as checkFields, type CheckInput, type CheckTally, type FieldAnswers, jointSaid, KNOWN, READABLE_MIN, tallyOf, unreadWords } from "../learn/field-check.js";
 import { sendCommand } from "./commands.js";
 import { ClaimRefused } from "./loop-contract.js";
 import { readView, learningOf } from "../learn/rows.js";
-import { type FirstChoice, fits, laidFor, type Promoted, type ReplayOutcome, servedOf, type Serving, workflowDigest } from "./workflow-first.js";
+import { type FirstChoice, fits, laidFor, type Promoted, type ReplayOutcome, servedOf, type Serving, workflowDigest, workflowFirstOf } from "./workflow-first.js";
 import { excerptShown } from "../learn/secrets.js";
 import { dslRefusalOf } from "../learn/workflow-draft.js";
 import type { Shown } from "../learning.js";
@@ -205,9 +210,10 @@ export async function toolFlowsFor(deps: Pick<PromotionDeps, "store" | "agentId"
 /** `flow`'s champion (championOf) and the text it serves from: `flow` itself when it is the champion, else the
  *  champion's text read at its record's commit (`read`), kept only when its digest is the champion's. No text: none is
  *  promoted, or its text cannot be read (a purged run's text went with its rows). The one champion lookup a
- *  claim's gate (servingNow), the learned_workflow tool (toolFlowsFor) and a connected agent's start (sdk/runs.ts) share. */
-export async function championTextOf(records: readonly PromotionRecord[], flow: LearnedWorkflow, read?: (name: string, commit: string) => Promise<LearnedWorkflow | undefined>): Promise<{ champion?: PromotionRecord; text?: LearnedWorkflow }> {
-  const champion = championOf(records, flow.name);
+ *  claim's gate (servingNow), the learned_workflow tool (toolFlowsFor) and a connected agent's start (sdk/runs.ts) share.
+ *  `pick`: who the champion is, championOf but for a correction's words (servingChoiceOf). */
+export async function championTextOf(records: readonly PromotionRecord[], flow: LearnedWorkflow, read?: (name: string, commit: string) => Promise<LearnedWorkflow | undefined>, pick: (records: readonly PromotionRecord[], workflow: string) => PromotionRecord | undefined = championOf): Promise<{ champion?: PromotionRecord; text?: LearnedWorkflow }> {
+  const champion = pick(records, flow.name);
   if (!champion) return {};
   if (champion.digest === workflowDigest(flow)) return { champion, text: flow };
   const text = champion.commit && read ? await read(flow.name, champion.commit).catch(() => undefined) : undefined;
@@ -236,7 +242,7 @@ export const promotionGate = (deps: PromotionDeps): Promoted => {
       const kept = await keptFor(deps, workflow, digest);
       if (kept) return { workflow: kept };
       await decide(deps, workflow, digest);
-      return await holdRefused(deps, await servingNow(deps, workflow, digest, true));
+      return await holdRefused(deps, await holdCorrected(deps, await servingNow(deps, workflow, digest, true)));
     } catch (error) {
       return failed(workflow, error);
     }
@@ -245,7 +251,7 @@ export const promotionGate = (deps: PromotionDeps): Promoted => {
   const champion = async (workflow: LearnedWorkflow, digest: string): Promise<Serving | undefined> => {
     try {
       const kept = await keptFor(deps, workflow, digest);
-      return kept ? { workflow: kept } : await holdRefused(deps, await servingNow(deps, workflow, digest, false));
+      return kept ? { workflow: kept } : await holdRefused(deps, await holdCorrected(deps, await servingNow(deps, workflow, digest, false)));
     } catch (error) {
       return failed(workflow, error);
     }
@@ -253,27 +259,52 @@ export const promotionGate = (deps: PromotionDeps): Promoted => {
   return Object.assign(gate, { champion });
 };
 
-/** Who serves `workflow` now, the one answer every serving path asks: its champion (championOf, read fresh from the
- *  records), never a digest's own record, so a revision promoted before another was (or before the champion was held)
- *  never serves again. The laid revision at `digest` when it is the champion; `laid` false: it is not asked (the laid text
- *  does not take the input). Another champion: its text at its record's commit (its digest checked). Undefined when none
- *  serves: none promoted, the champion held, or its text cannot be read (the agent takes the run). */
-async function servingNow(deps: PromotionDeps, workflow: LearnedWorkflow, digest: string, laid: boolean): Promise<Serving | undefined> {
-  const records = await promotionsOf(deps.store.learning, deps.agentId);
-  const { champion, text } = await championTextOf(records, workflow, deps.champion);
+/** What serves `workflow` (servingOf), and the champion's record it was read from. */
+type ServingRead = { readonly serving?: Serving; readonly champion?: PromotionRecord };
+
+/** Who serves `workflow` now, the one answer every serving path asks: servingOf over the records read fresh. */
+async function servingNow(deps: PromotionDeps, workflow: LearnedWorkflow, digest: string, laid: boolean): Promise<ServingRead> {
+  return servingOf(await promotionsOf(deps.store.learning, deps.agentId), workflow, digest, laid, deps);
+}
+
+/** Who serves `workflow` over `records`: its champion (championOf), never a digest's own record, so a revision promoted
+ *  before another was (or before the champion was held) never serves again. The laid revision at `digest` when it is the
+ *  champion; `laid` false: it is not asked (the laid text does not take the input). Another champion: its text at its
+ *  record's commit (its digest checked). No `serving` when none serves: none promoted, the champion held, or its text
+ *  cannot be read (the agent takes the run). `champion`: the record it serves on. `pick`: as championTextOf's. */
+async function servingOf(records: readonly PromotionRecord[], workflow: LearnedWorkflow, digest: string, laid: boolean, deps: Pick<PromotionDeps, "champion" | "log">, pick?: (records: readonly PromotionRecord[], workflow: string) => PromotionRecord | undefined): Promise<ServingRead> {
+  const { champion, text } = await championTextOf(records, workflow, deps.champion, pick);
   const own = promotionOf(records, workflow.name, digest);
   if (!champion) {
     if (own?.decided === "promote") deps.log(`workflow-first: ${workflow.name} at ${digest} was promoted, but the revision promoted after it is held; no revision serves, the agent takes this run`);
-    return undefined;
+    return {};
   }
-  if (champion.digest === digest) return laid ? { workflow } : undefined;
-  if (!deps.champion) return undefined;
+  if (champion.digest === digest) return laid ? { serving: { workflow }, champion } : {};
+  if (!deps.champion) return {};
   if (!text) {
     deps.log(`workflow-first: ${workflow.name}'s champion at ${champion.digest} could not be read from its learning commit; the agent takes this run`);
-    return undefined;
+    return {};
   }
   deps.log(`workflow-first: ${workflow.name}'s champion at ${champion.digest} serves this run while ${digest} ${own?.decided === "promote" ? "is a revision promoted before it" : "is not promoted"}`);
-  return { workflow: text };
+  return { serving: { workflow: text }, champion };
+}
+
+/** The first choice a claim of a run of `launch` would make now (workflow-first.ts workflowFirstOf), read alone: the
+ *  active workflows at main as a claim lays them (learning-seed.ts workflowsAt, over `read.shown`), each verdict and
+ *  champion as servingOf answers it over `records`, and nothing settled, started or held, no money rule asked. A champion
+ *  its own newest record held since stands as the champion (learn/promote.ts servedLastOf): it served until that hold,
+ *  and the hold's revise is what serves next. What a correction's words read (learning-end.ts correctionAppliesOf), with
+ *  the workflows it laid (`laid`: main's, which a revise rewrites). */
+export async function servingChoiceOf(read: { readonly store: Store; readonly agentId: string; readonly shown: () => Promise<Shown> }, records: readonly PromotionRecord[], launch: RunLaunch): Promise<{ choice: FirstChoice; laid: readonly LearnedWorkflow[] }> {
+  const main = (await readView(learningOf(read.store, read.agentId)))?.main;
+  const laid = main ? await workflowsAt(read, main) : [];
+  const deps = { champion: async (name: string, commit: string) => (await workflowsAt(read, commit)).find((one) => one.name === name), log: () => undefined };
+  const promoted: Promoted = Object.assign(async (workflow: LearnedWorkflow, digest: string) => (await servingOf(records, workflow, digest, true, deps, servedLastOf)).serving, {
+    champion: async (workflow: LearnedWorkflow, digest: string) => (await servingOf(records, workflow, digest, false, deps, servedLastOf)).serving,
+  });
+  const { replay: _replay, audit: _audit, workflowFirst: _off, ...asked } = launch;
+  const choice = await workflowFirstOf("agentic", laid, { ...asked, learning: { seed: main ?? null, section: "" } }, undefined, undefined, promoted);
+  return { choice, laid };
 }
 
 /** The words a hold of a serving revision this release's workflow DSL refuses starts with (holdRefused). */
@@ -301,6 +332,43 @@ async function holdRefused(deps: PromotionDeps, serving: Serving | undefined): P
   const kept = await recordPromotion(deps.store.learning, deps.agentId, record, (was) => was?.decided === "promote" && was.at === current.at);
   if (kept.won) deps.log(`workflow-first: ${name} at ${digest} is held: ${reason}; the agent's next run recompiles it once`);
   return serving;
+}
+
+/** The words a hold of a serving revision its owner corrected after its promotion starts with (holdCorrected). */
+export const CORRECTED_HOLD = "a correction merged after it was promoted";
+
+/** What `read` serves this run (servingNow), or none once a correction merged after its promotion holds it. The
+ *  promotion read first is read again: when the digest's newest record is no longer the one servingNow read (another
+ *  claim held it meanwhile, this hold included), nothing serves this run either. Its promotion is the
+ *  start of its digest's newest run of promote records (learn/promote.ts promotionStartOf: an owner's replay that
+ *  promotes it again starts a new one); a correction merged at or before it was there when it was checked, and holds
+ *  nothing. A correction is a run's or a person's save that changed corrections.md (learning-end.ts correctedSince). The
+ *  hold is a promotion record of its digest, `hold` by its reason alone (CORRECTED_HOLD), written as holdRefused writes
+ *  its own: only while the digest's newest record is still the promotion this claim read, so of two claims at once one
+ *  writes it and a later claim finds it. Nothing serves this run: the agent takes it and reads the correction under
+ *  # Learned, its learned_workflow tool runs none of it (toolFlowsFor: no champion), and the run's end asks the hold's one
+ *  revise (learn/compile.ts heldNamesOf, runner/learning-end.ts compileAskOf) under the run's own cap; a run whose cap
+ *  can't cover the revise asks none, and the hold stays for the next. The revision is checked before it serves, as the
+ *  compile's second check (attemptOf). A correction is the only evidence this hold reads: it asks no person's OK. */
+async function holdCorrected(deps: PromotionDeps, read: ServingRead): Promise<Serving | undefined> {
+  const { serving, champion } = read;
+  if (!serving || !champion) return serving;
+  const { name } = serving.workflow;
+  const digest = workflowDigest(serving.workflow);
+  const records = await promotionsOf(deps.store.learning, deps.agentId);
+  const current = promotionOf(records, name, digest);
+  if (current?.decided !== "promote" || current.at !== champion.at) {
+    deps.log(`workflow-first: ${name} at ${digest} moved on after this claim read it promoted (its newest record ${current ? `says ${current.decided}` : "is gone"}); nothing serves this run, the agent takes it`);
+    return undefined;
+  }
+  const promoted = promotionStartOf(records, name, digest);
+  if (!promoted) return serving;
+  if (!(await correctedSince(deps.store, deps.agentId, Date.parse(promoted.at)))) return serving;
+  const reason = `${CORRECTED_HOLD}; change it so it follows every one of your owner's corrections under # Learned that applies to it`;
+  const record: PromotionRecord = { workflow: name, digest, at: iso((deps.now ?? Date.now)()), decided: "hold", reason, ...(current.commit ? { commit: current.commit } : {}) };
+  const kept = await recordPromotion(deps.store.learning, deps.agentId, record, (was) => was?.decided === "promote" && was.at === current.at);
+  deps.log(`workflow-first: ${name} at ${digest} ${kept.won ? "is held" : "was held by another claim"}: ${CORRECTED_HOLD}; the agent takes this run, and its end asks the revise`);
+  return undefined;
 }
 
 /** A run already executing keeps its revision: when an earlier claim of it served `workflow` first (its WORKFLOW_FIRST
@@ -342,18 +410,21 @@ async function decide(deps: PromotionDeps, workflow: LearnedWorkflow, digest: st
   return startCheck(deps, workflow, digest);
 }
 
-/** The loop's numbers (learning-setting.ts) of the revision the claim runs: its definition's `learning`, each one it
- *  leaves out at its default, and the answer paths its check compares on (its agree_on; none, the whole answer). A read
+/** The loop's numbers (learning-setting.ts) of the run the claim runs: the settings its start asked to learn with (its
+ *  launch's `learning.settings`, learning-setting.ts runLearningOf), else its revision's definition's `learning`, each one
+ *  left out at its default, and the answer paths its check compares on (its agree_on; none, the whole answer). A read
  *  that fails throws: no check is saved on defaults (a bar with no agree_on would compare the whole answer for the
  *  check's life); the claim's gate leaves the run to its agent and the next claim reads it again (#3182 review). */
-async function loopOfRevision(deps: Pick<PromotionDeps, "store" | "revisionId">) {
+async function loopOfRevision(deps: Pick<PromotionDeps, "store" | "revisionId"> & Partial<Pick<PromotionDeps, "launch">>) {
+  if (deps.launch?.learning?.settings) return loopOf(runLearningOf(deps.launch, undefined));
   const revision = await deps.store.agents.revision(deps.revisionId);
-  return loopOf((revision?.body as { learning?: unknown } | undefined)?.learning);
+  return loopOf(runLearningOf(deps.launch, revision?.body));
 }
 
 /** Which check of a compile a new revision's is: 2 when the workflow's newest record of another revision is a first
- *  check's hold, an audit's hold or a hold by its reason alone (holdRefused: the DSL refuses a serving revision), or a
- *  first compile's failed draft (this revision is its one recompile), else 1. A stop with nothing checked
+ *  check's hold, an audit's hold or a hold by its reason alone (holdRefused: the DSL refuses a serving revision;
+ *  holdCorrected: a correction merged after its promotion), or a first compile's failed draft (this revision is its one
+ *  recompile), else 1. A stop with nothing checked
  *  (stopUnchecked) is no first check's hold: it spends no recompile, and neither does a connected agent's hold on its
  *  give-backs (heldOnGiveBacks: the revision after it is the same attempt). A workflow's first revision after a first
  *  compile whose drafts failed under another name (learn/compile.ts newCompileAttempt) is that compile's recompile too. */
@@ -482,14 +553,20 @@ async function startCheck(deps: PromotionDeps, workflow: LearnedWorkflow, digest
 /** The words a stopped check's record starts with when it had nothing to check its draft on. */
 export const NOTHING_TO_CHECK = "nothing to check it on";
 /** What a held check compared on the whole answer says when it answered some inputs alone and agreed on none: only a
- *  check no grader compared (no agree_on, and no fast model to read the answers). */
-export const NEVER_WORD_FOR_WORD = "its answers never matched the agent's word for word, and no fast model compared their decisions (a learning agent with no agree_on wants one: AGENT_MODEL_FAST, or its model_tiers.fast); name the fields that carry the decision (learning.agree_on)";
+ *  check no grader compared (no agree_on, and no model's verdict was kept: its route could not be made, or its run kept
+ *  none). */
+export const NEVER_WORD_FOR_WORD = "its answers never matched the agent's word for word, and no model compared their decisions (the replays kept no grader's verdict); name the fields that carry the decision (learning.agree_on)";
+export { unreadWords };
+/** Why a check with an unread comparison decided nothing: `readable` of the `alone` inputs it answered alone could be
+ *  compared, under READABLE_MIN, `unread` of them unread (learn/field-check.ts CheckVerdict.undecided). */
+export const notDecidedWords = (readable: number, alone: number, unread: number): string =>
+  `not decided: ${readable} of ${alone} answered alone could be compared, and a check decides on ${READABLE_MIN} at least (${unreadWords(unread)})`;
 /** What a held check the grader compared says of the inputs it disagreed on: k of n, with one of the decisions. */
 export const differentDecisionWords = (k: number, n: number, example: string | undefined): string => `its answers reached a different decision from the agent's on ${k} of ${n}${example ? ` (for example: ${example})` : ""}`;
 
 /** The one writer of a hold with nothing checked (n 0): `name` at `digest` held for `reason`, never promoted, its check
- *  the bar it was held at (`check`: what else the record keeps of it), `stopped` when nothing compiles again until a hold
- *  or its owner acts, and `extra` on the record (a connected agent's check: what its reservation carries). Kept only while
+ *  the bar it was held at (`check`: what else the record keeps of it), `stopped` when nothing compiles again until it
+ *  restarts (STOP_RESTARTS), and `extra` on the record (a connected agent's check: what its reservation carries). Kept only while
  *  `still` holds of the digest's record (the one write), and logged. */
 async function holdUnchecked(deps: DecideDeps, name: string, digest: string, bar: CheckBar, reason: string, still: Parameters<typeof recordPromotion>[3], { stopped = false, check = {}, extra = {} }: { stopped?: boolean; check?: Partial<CheckRecord>; extra?: Partial<PromotionRecord> } = {}) {
   const decided = await recordPromotion(deps.store.learning, deps.agentId, { workflow: name, digest, at: iso((deps.now ?? Date.now)()), decided: "hold", reason, check: { ...bar, n: 0, agreed: 0, alone: 0, agent_agreed: 0, of: [], ...check, ...(stopped ? { stopped: true } : {}) }, ...seedOf(deps), ...extra }, still);
@@ -498,20 +575,22 @@ async function holdUnchecked(deps: DecideDeps, name: string, digest: string, bar
 }
 
 /** Stops a draft its check had nothing to run on (`why`: no input of the agent's it takes, or every input skipped at a
- *  write): held, never promoted unchecked, its record `stopped` (nothing compiles again until a hold or its owner acts)
+ *  write): held, never promoted unchecked, its record `stopped` (nothing compiles again until it restarts: STOP_RESTARTS)
  *  and naming the cause, which the compile's draft errors show (store-reads/loop.ts). It asks no recompile: a revision
  *  would have nothing to be checked on either, and a stop with nothing checked never counts as a compile's first check
  *  (attemptOf). */
 const stopUnchecked = (deps: DecideDeps, name: string, digest: string, bar: CheckBar, why: string, still: Parameters<typeof recordPromotion>[3], check: Partial<CheckRecord> = {}, extra: Partial<PromotionRecord> = {}) =>
-  holdUnchecked(deps, name, digest, bar, `${NOTHING_TO_CHECK}: ${why}. It is not promoted, and it stops: nothing compiles again until a hold or its owner acts`, still, { stopped: true, check, extra });
+  holdUnchecked(deps, name, digest, bar, `${NOTHING_TO_CHECK}: ${why}. It is not promoted, and it stops: ${STOP_RESTARTS}`, still, { stopped: true, check, extra });
 
 /** One input a check ran its draft on: the agent's run (`of`) and its input, the agent's recorded answer, and what the
  *  draft did: its answer when it answered alone, why it handed the input back, or failed (or skipped a write). A
  *  reserved input whose replay run was never created, or never ended, by the check's deadline failed (`unstarted` for
  *  the first). `expected` and `correct`: the agent run's newest grade (learn/promote.ts Grade), when it has one: its
  *  expected answer is the known answer (written over the agent's, or at each agree_on path it holds); and whether
- *  the agent's answer was right. */
-export type CheckRow = { readonly of: string; readonly input: string; readonly agent: string | null; readonly outcome: ReplayOutcome; readonly answer: string | null; readonly escalated?: string; readonly skipped?: Skipped; readonly unstarted?: true; readonly compared?: Compared; readonly expected?: Readonly<Record<string, unknown>>; readonly correct?: boolean };
+ *  the agent's answer was right. `corrected`: the owner's correction that run took by message (correctionOf), in their
+ *  words, when no grade's expected answer stands (learn/promote.ts correctionCounts): the known answer is the agent's
+ *  as the correction changes it, the agent's own known wrong. */
+export type CheckRow = { readonly of: string; readonly input: string; readonly agent: string | null; readonly outcome: ReplayOutcome; readonly answer: string | null; readonly escalated?: string; readonly skipped?: Skipped; readonly unstarted?: true; readonly compared?: Compared; readonly expected?: Readonly<Record<string, unknown>>; readonly correct?: boolean; readonly corrected?: string };
 
 /** The field a check judges a whole answer as, with no agree_on. */
 export const WHOLE_ANSWER = "answer";
@@ -521,11 +600,17 @@ export const WHOLE_ANSWER = "answer";
  *  that does not resolve on a side is never right), else one field, the whole answer (`answer`), right as compareAnswers
  *  says (`compared`, answered with it: equal, or the same decision by the grader's verdict its run kept) against its
  *  best known answer: a grade's expected answer written over the agent's (learn/promote.ts knownAnswerText), the grade
- *  saying whether the agent's was right; else the agent's answer, known wrong when a grade with no expected answer said
- *  so. The field's `grade` is the grade's own expected answer, the part its owner gave, which a disagreement shows the
- *  recompile (and a purge blanks). Field names are never taken from a grade: its keys are a person's data, which a
- *  run's purge must leave nowhere. Under agree_on a grade that said the answer was wrong, with no expected answer, names
- *  no field, so it changes nothing there. */
+ *  saying whether the agent's was right; else, when its owner corrected the run by message (`corrected`), the agent's
+ *  answer as that correction changes it: the agent's known wrong, and the draft right only as a grader's verdict asked
+ *  with the correction says (only that verdict counts, equal answers or not). With no such verdict kept (no fast model, a
+ *  request that failed) the input is unjudged, neither right nor wrong: a message's words are not known to correct
+ *  anything (an owner's question or thanks is taken as one too) until a model reads them beside the answer, so its
+ *  disagreement names the correction unjudged (FieldAnswers.unasked), never a grade; else the agent's
+ *  answer, known wrong when a grade with no expected answer said so. The field's `grade` is the grade's own expected
+ *  answer, the part its owner gave, and its `correction` the owner's words, which a disagreement shows the recompile
+ *  (and a purge blanks). Field names are never taken from a grade: its keys are a person's data, which a run's purge
+ *  must leave nowhere. Under agree_on a grade that said the answer was wrong, with no expected answer, names no field,
+ *  so it changes nothing there, nor does a correction, whose words name no field either. */
 function checkInputOf(row: CheckRow, on: readonly string[] | undefined): { readonly input: CheckInput; readonly compared?: Compared } {
   const outcome = row.outcome === "skipped_write" ? "skipped" : row.outcome;
   if (outcome !== "answered") return { input: { input_id: row.of, outcome } };
@@ -538,10 +623,12 @@ function checkInputOf(row: CheckRow, on: readonly string[] | undefined): { reado
   // A grade that marked the agent's answer wrong, yet whose expected answer written over it is that answer, contradicts
   // itself: no known answer there, neither right nor wrong (unjudged).
   const contradicts = row.correct === false && row.expected !== undefined && row.agent !== null && sameAnswer(knownAnswerText(row.agent, row.expected), row.agent);
-  const graded = contradicts ? { no_known: true as const } : row.expected ? { grade: row.expected, ...(row.correct !== undefined ? { agent_correct: row.correct } : {}) } : row.correct === false ? { agent_correct: false } : {};
-  const compared = compareAnswers(row.answer, row.expected ? knownAnswerText(row.agent, row.expected) : row.agent, row.compared);
-  // The answers as sameAnswer reads them, so a draft that says the agent's answer in another dress repeats it.
-  return { input: { input_id: row.of, outcome, fields: { [WHOLE_ANSWER]: { workflow: answerValue(row.answer), agent: answerValue(row.agent), agrees: compared.same, ...graded } } }, compared };
+  const corrected = row.expected === undefined ? row.corrected : undefined;
+  const graded = contradicts ? { no_known: true as const } : row.expected ? { grade: row.expected, ...(row.correct !== undefined ? { agent_correct: row.correct } : {}) } : corrected !== undefined ? (row.compared?.corrected !== undefined ? { correction: corrected, agent_correct: false } : { correction: corrected, agent_correct: false, unasked: true as const }) : row.correct === false ? { agent_correct: false } : {};
+  const compared = compareAnswers(row.answer, row.expected ? knownAnswerText(row.agent, row.expected) : row.agent, row.compared, corrected !== undefined);
+  // The answers as sameAnswer reads them, so a draft that says the agent's answer in another dress repeats it. A verdict
+  // that could not be read counts neither way (FieldAnswers.unread).
+  return { input: { input_id: row.of, outcome, fields: { [WHOLE_ANSWER]: { workflow: answerValue(row.answer), agent: answerValue(row.agent), agrees: compared.same, ...graded, ...(compared.unread ? { unread: true as const } : {}) } } }, compared };
 }
 
 /** One answer judged as the check judges an input it answered alone (checkInputOf, learn/field-check.ts): `answer`
@@ -573,7 +660,8 @@ async function settleAhead(deps: PromotionDeps, name: string, ahead: PromotionRe
  *  never created by then (`unstarted`: the server stopped after reserving it, say), its input read from the agent's run
  *  the record names for it. With what its runs cost, the rows' outcomes (one per row, the never created failed), and how
  *  many were never created by the deadline. Each row carries its agent run's newest grade's expected answer (when not
- *  empty) and whether it was right (CheckRow.expected, correct). */
+ *  empty) and whether it was right (CheckRow.expected, correct), and the owner's correction it took by message
+ *  (CheckRow.corrected). */
 async function checkRows(deps: Pick<PromotionDeps, "store" | "agentId" | "context" | "now">, record: PromotionRecord): Promise<{ rows: CheckRow[]; cost: number | null; outcomes: ReplayOutcomes; unstarted: number } | undefined> {
   const { store, context } = deps;
   const runs = await Promise.all((record.runs ?? []).map((id) => store.runs.get(id)));
@@ -581,9 +669,16 @@ async function checkRows(deps: Pick<PromotionDeps, "store" | "agentId" | "contex
   if (!late && runs.some((row) => !row || !FINAL_STATES.includes(row.state))) return undefined;
   // The newest grade of each run (gradesOf keeps them oldest first): a re-grade replaces what an earlier one said.
   const grades = new Map((await gradesOf(store.learning, deps.agentId)).map((grade) => [grade.run, grade] as const));
-  // An input whose grader was asked is judged on the grade it was asked against (Compared.graded): a grade given after
-  // that is not the pair's, so it counts from the next check, never makes this verdict stale.
-  const graded = (of: string, compared: Compared | undefined) => (compared?.graded !== undefined ? compared.graded : comparedGrade(grades.get(of))) ?? {};
+  // An input whose grader was asked is judged on the grade and the correction it was asked against (Compared.graded,
+  // corrected): one given after that is not the verdict's, so it counts from the next check, never makes this verdict
+  // stale. With no verdict kept, on the run's newest grade and the correction it took (correctionOf), when that grade
+  // leaves room for one (correctionCounts): an answered input's alone, which is all the check judges on them.
+  const graded = async (of: string, compared: Compared | undefined, answered: boolean): Promise<Pick<CheckRow, "expected" | "correct" | "corrected">> => {
+    if (compared?.graded !== undefined) return { ...(compared.graded ?? {}), ...(compared.corrected !== undefined ? { corrected: compared.corrected } : {}) };
+    const grade = comparedGrade(grades.get(of));
+    const corrected = answered && correctionCounts(grade) ? await correctionOf(store, of) : undefined;
+    return { ...(grade ?? {}), ...(corrected !== undefined ? { corrected } : {}) };
+  };
   const rows: CheckRow[] = [];
   for (const [i, run] of runs.entries()) {
     const reservedOf = record.inputs?.[i];
@@ -606,7 +701,7 @@ async function checkRows(deps: Pick<PromotionDeps, "store" | "agentId" | "contex
       answer: outcome === "answered" ? await answerOf(store, run.id, context) : null,
       ...(outcome === "handed_back" ? { escalated: (await handedBackOf(store, run.id, context)) ?? "" } : {}),
       ...(stoppedAt ? { skipped: stoppedAt } : {}),
-      ...graded(replayed, compared),
+      ...(await graded(replayed, compared, outcome === "answered")),
     });
   }
   // The outcomes are the rows', so they add up to its n: a reserved run never created is a failed input there too.
@@ -645,28 +740,30 @@ async function settleCheck(deps: PromotionDeps, workflow: LearnedWorkflow, diges
 /** A check's rows judged field by field (learn/field-check.ts check) on its bar, added to `before` (a connected agent's
  *  turns checked so far): each field of agree_on, else the whole answer (checkInputOf), against its best known answer;
  *  the inputs it did not agree on (not answered alone, or a field wrong), each naming the fields it had wrong, each text
- *  cut of the host's secrets whole, then shortened (learn/secrets.ts excerptShown); and the fast model that compared,
- *  when it read any input's answers. */
+ *  cut of the host's secrets whole, then shortened (learn/secrets.ts excerptShown); and the model that compared, when it
+ *  read any input's answers: the fast model, else the agent's own (`own`). */
 async function judgeRows(deps: Pick<DecideDeps, "shown">, bar: CheckBar, rows: readonly CheckRow[], before: CheckTurns | undefined) {
   const ran = rows.filter((row) => row.outcome !== "skipped_write");
   // With no agree_on, the draft's answer is compared whole with its known answer: equal, else the grader's verdict on
-  // that pair, which its replay run asked (with no grader, no fast model, they differ). Under agree_on, fields and
+  // that pair, which its replay run asked (with no verdict, they differ). Under agree_on, fields and
   // grades are compared as values (checkInputOf).
   const on = bar.agree_on?.length ? bar.agree_on : undefined;
   const judged = new Map(rows.map((row) => [row, checkInputOf(row, on)]));
   const verdict = checkFields([...judged.values()].map((one) => one.input), bar, before);
   const missed = new Map<string, string[]>();
   for (const miss of verdict.misses) missed.set(miss.input_id, [...(missed.get(miss.input_id) ?? []), miss.field]);
-  const grader = [...judged.values()].find((one) => one.compared?.grader !== undefined)?.compared?.grader;
+  const by = [...judged.values()].find((one) => one.compared?.grader !== undefined)?.compared;
+  const grader = by?.grader;
+  const own = by?.own === true;
   const shown = await deps.shown();
   const cut = (text: string) => excerptShown(text, shown, CHECK_TEXT_MAX);
-  // The known answers (a grade's) each input's draft missed, for the recompile: never the agent's own (shown);
-  // where a grade marked the agent's answer wrong without the right one ("unknown") or contradicts itself
-  // ("contradicts"), that it did, no value made up.
+  // The known answers (a grade's, or the owner's correction in their words) each input's draft missed, for the
+  // recompile: never the agent's own (shown); where a grade marked the agent's answer wrong without the right one
+  // ("unknown") or contradicts itself ("contradicts"), that it did, no value made up.
   const known = new Map<string, CheckKnown[]>();
   for (const miss of verdict.misses) {
     if (miss.known === "agent") continue;
-    const value = miss.known !== "grade" ? undefined : cut(typeof miss.expected === "string" ? miss.expected : JSON.stringify(miss.expected) ?? "");
+    const value = miss.known !== "grade" && miss.known !== "correction" ? undefined : cut(typeof miss.expected === "string" ? miss.expected : JSON.stringify(miss.expected) ?? "");
     known.set(miss.input_id, [...(known.get(miss.input_id) ?? []), { field: miss.field, known: miss.known, ...(value !== undefined ? { value } : {}) }]);
   }
   const disagreements: CheckDisagreement[] = [...(before?.disagreements ?? []), ...ran.filter((row) => row.outcome !== "answered" || missed.has(row.of)).map((row) => {
@@ -681,7 +778,7 @@ async function judgeRows(deps: Pick<DecideDeps, "shown">, bar: CheckBar, rows: r
       ...(expected ? { expected } : {}),
     };
   })];
-  return { verdict, disagreements, grader };
+  return { verdict, disagreements, grader, own };
 }
 
 /** Two outcome counts added. */
@@ -697,8 +794,9 @@ const outcomesAdded = (a: ReplayOutcomes, b: ReplayOutcomes | undefined): Replay
 export async function decideCheck(deps: DecideDeps, name: string, digest: string, bar: CheckBar, read: { rows: readonly CheckRow[]; cost: number | null; outcomes: ReplayOutcomes; unstarted: number; exactMismatchReason?: string; fresh_reads?: number; before?: CheckTurns }, still: Parameters<typeof recordPromotion>[3], extra: Partial<PromotionRecord>) {
   const now = deps.now ?? Date.now;
   const { before } = read;
-  const { verdict, disagreements, grader } = await judgeRows(deps, bar, read.rows, before);
-  const { tally, fields, failing, joint } = verdict;
+  const { verdict, disagreements, grader, own } = await judgeRows(deps, bar, read.rows, before);
+  const { tally, fields, failing, joint, undecided } = verdict;
+  const unread = tally.unread ?? 0;
   const score = { n: tally.n, agreed: tally.agreed, alone: tally.alone };
   const fieldCount = Object.keys(fields).length;
   const saysJoint = jointSaid(Object.values(fields).map((one) => one.pass), joint.pass);
@@ -727,17 +825,18 @@ export async function decideCheck(deps: DecideDeps, name: string, digest: string
   // and the words say none ran.
   const said = read.unstarted === score.n
     ? `none of its ${plural(score.n, "check run")} started by the check's deadline (its launch was interrupted: the server stopped after reserving it, say): nothing was checked`
-    : `checked on ${score.n} of the agent's inputs: answered ${score.alone} alone (${pct(shares.alone)}, the bar ${pct(bar.alone_min)})${Object.keys(fields).length ? `; ${Object.values(fields).map((one) => one.reason).join("; ")}` : ""}${saysJoint ? `; right on every field at once: ${joint.agreed} of ${joint.alone} (${pct(shares.agreement)}, the bar ${pct(bar.agree_min)})` : ""}${grader ? `; compared by the fast model (${grader})` : ""}${aside ? ` (${aside})` : ""}`;
+    : `checked on ${score.n} of the agent's inputs: answered ${score.alone} alone (${pct(shares.alone)}, the bar ${pct(bar.alone_min)})${Object.keys(fields).length ? `; ${Object.values(fields).map((one) => one.reason).join("; ")}` : ""}${saysJoint ? `; right on every field at once: ${joint.agreed} of ${joint.alone} (${pct(joint.alone ? joint.agreed / joint.alone : 0)}, the bar ${pct(bar.agree_min)})` : ""}${grader ? (own ? `; compared by the agent's own model (${grader}; no fast model is set)` : `; compared by the fast model (${grader})`) : ""}${aside ? ` (${aside})` : ""}`;
   // The whole answer compared with the agent's: with the grader, how many answered alone reached another decision, with
   // one it named; never once the same and no grader: free text two runs never repeat, most likely, so the owner is told
   // what to set.
   const whole = bar.agree_on?.length ? undefined : fields[WHOLE_ANSWER]?.by.agent;
   const differed = whole ? whole.n - whole.workflow_right : 0;
   const example = disagreements.find((one) => one.differs_on !== undefined)?.differs_on;
-  const verbatim = ok || !whole ? "" : grader ? (differed > 0 ? `; ${differentDecisionWords(differed, whole.n, example)}` : "") : whole.workflow_right === 0 ? `; ${read.exactMismatchReason ?? NEVER_WORD_FOR_WORD}` : "";
+  // Too few comparisons read to decide: the hold says that, never that the workflow decided otherwise.
+  const verbatim = ok ? "" : undecided ? `; ${notDecidedWords(joint.alone, tally.alone, unread)}` : !whole ? "" : grader ? (differed > 0 ? `; ${differentDecisionWords(differed, whole.n, example)}` : "") : whole.workflow_right === 0 ? `; ${read.exactMismatchReason ?? NEVER_WORD_FOR_WORD}` : "";
   const heldOn = `held${failing.length ? ` on ${listed(failing)}` : !joint.pass && fieldCount ? " on its fields together" : ""}${verbatim}`;
-  const reason = ok ? `${said}: promoted` : stopped ? `${said}: ${heldOn}, and this was the recompile's check, so it stops: nothing compiles again until a hold or its owner acts` : `${said}: ${heldOn}; the agent's next run recompiles it once with the inputs it did not agree on`;
-  const check: CheckRecord = { ...bar, ...score, agent_agreed: tally.agent_agreed, joint: joint.pass, ...(fieldCount ? { fields } : {}), ...numbers, ...(disagreements.length ? { disagreements } : {}), ...(stopped ? { stopped: true as const } : {}), ...(grader ? { grader } : {}) };
+  const reason = ok ? `${said}: promoted` : stopped ? `${said}: ${heldOn}, and this was the recompile's check, so it stops: ${STOP_RESTARTS}` : `${said}: ${heldOn}; the agent's next run recompiles it once with the inputs it did not agree on`;
+  const check: CheckRecord = { ...bar, ...score, agent_agreed: tally.agent_agreed, joint: joint.pass, ...(fieldCount ? { fields } : {}), ...numbers, ...(disagreements.length ? { disagreements } : {}), ...(unread ? { unread } : {}), ...(undecided ? { undecided: true as const } : {}), ...(stopped ? { stopped: true as const } : {}), ...(grader ? { grader } : {}) };
   const record: PromotionRecord = { workflow: name, digest, at: iso(now()), decided: ok ? "promote" : "hold", reason, check, ...seedOf(deps), ...extra };
   // A check that outlives its revision's run: the run's purge never stops it (it replays other runs' inputs), and the
   // purge deletes the revision's rows and records. No version of the workflow holds the digest then: nothing is written
@@ -792,8 +891,13 @@ export const heldOnGiveBacks = (check: CheckRecord | undefined): boolean => (che
 
 /** Which attempt a revision compile of `held` is when its draft fails its checks (runner/learning-end.ts
  *  recordDraftFailed): 2, the recompile, for any hold but a connected agent's on give-backs, which spends none: its
- *  check's own attempt, until a revise of it has failed once already (the workflow's newest record that failed draft). */
-export function reviseAttemptOf(records: readonly PromotionRecord[], held: { readonly workflow: string; readonly check?: CheckRecord }): 1 | 2 {
+ *  check's own attempt, until a revise of it has failed once already (the workflow's newest record that failed draft).
+ *  A stopped workflow is revised only on its restart (learning-end.ts compileAskOf), a first compile again: 1, until a
+ *  revise of that restart has failed once already, then 2 (it stops again). Stopped by `held` itself (a recompile's
+ *  check), or by the workflow's newest record (learn/compile.ts stopsOf): a recompile's failed draft stops it under that
+ *  run's own digest, `held` still the attempt-1 hold it revised. */
+export function reviseAttemptOf(records: readonly PromotionRecord[], held: { readonly workflow: string; readonly decided?: string; readonly check?: CheckRecord; readonly audit?: { readonly stopped?: true } }): 1 | 2 {
+  if (stoppedRecord({ decided: "hold", ...held } as PromotionRecord) || stopsOf(records).has(held.workflow)) return newCompileAttempt(records.filter((one) => one.workflow === held.workflow)) === 2 ? 2 : 1;
   if (!held.check || !heldOnGiveBacks(held.check)) return 2;
   return newCompileAttempt(records.filter((one) => one.workflow === held.workflow)) === 2 ? 2 : held.check.attempt;
 }
@@ -885,7 +989,7 @@ export async function sdkCheckTurn(deps: DecideDeps, record: PromotionRecord & {
   }
   const { verdict: { tally }, disagreements } = await judgeRows(deps, bar, [row], before);
   const fresh = (before?.fresh_reads ?? 0) + (read.fresh_reads ?? 0);
-  const turns: CheckTurns = { n: tally.n, agreed: tally.agreed, alone: tally.alone, agent_agreed: tally.agent_agreed, fields: tally.fields, of: [row.of, ...(before?.of ?? [])], outcomes: outcomesAdded(outcomes, before?.outcomes), ...(disagreements.length ? { disagreements } : {}), ...(fresh ? { fresh_reads: fresh } : {}) };
+  const turns: CheckTurns = { n: tally.n, agreed: tally.agreed, alone: tally.alone, agent_agreed: tally.agent_agreed, fields: tally.fields, of: [row.of, ...(before?.of ?? [])], outcomes: outcomesAdded(outcomes, before?.outcomes), ...(disagreements.length ? { disagreements } : {}), ...(fresh ? { fresh_reads: fresh } : {}), ...(tally.unread ? { unread: tally.unread } : {}) };
   const check = { ...bar, turns };
   const kept = await waitAgain(deps, record, check, `Waiting for the next native turn of the connected agent that it takes: ${sdkTurnsWords(check)}. Nothing was promoted.`, still);
   if (kept.won) deps.log(`workflow-first: ${record.workflow} at ${record.digest}: ${sdkTurnsWords(check)}`);
@@ -1104,6 +1208,33 @@ export async function answerRowOf(store: PromotionDeps["store"], runId: string, 
 /** A run's final answer, whole (answerRowOf's text; `turn`: that row's), or null. */
 export const answerOf = async (store: PromotionDeps["store"], runId: string, context: Context, turn?: string): Promise<string | null> => (await answerRowOf(store, runId, context, turn))?.text ?? null;
 
+/** The owner's correction run `runId` took by message: what each round's end-of-run step took (runner/reflect-hook.ts
+ *  `taken`: past the refuse list and the checks, merged into corrections.md, cut of what the run must never learn), as
+ *  its kept row holds it (merged, with `corrections` and the words in `correction`), oldest round first, one line each,
+ *  its whitespace folded as corrections.md's line holds it (correctionWords),
+ *  the oldest dropped past CORRECTIONS_CAP bytes all told (corrections.md's own cap). Undefined when it took none: a correction refused or dropped is none, and a purged run's rows keep no words. */
+export async function correctionOf(store: Pick<Store, "learning">, runId: string): Promise<string | undefined> {
+  const newest = await store.learning.proposal(runId);
+  if (!newest) return undefined;
+  const rounds = [];
+  for (let round = 1; round < newest.round; round++) rounds.push(await store.learning.proposal(runId, round));
+  rounds.push(newest);
+  const words = rounds.flatMap((kept) => {
+    const row = (kept?.proposal ?? null) as { state?: unknown; corrections?: unknown; correction?: unknown } | null;
+    return row?.state === "merged" && typeof row.corrections === "number" && row.corrections >= 1 && typeof row.correction === "string" && correctionWords(row.correction) ? [correctionWords(row.correction)] : [];
+  });
+  // Within corrections.md's own cap all told, the newest kept first: one round's alone always fits, folded as its merge
+  // measured it (correctionLine).
+  const kept: string[] = [];
+  let bytes = 0;
+  for (const line of words.reverse()) {
+    bytes += Buffer.byteLength(line, "utf8") + (kept.length ? 1 : 0);
+    if (bytes > CORRECTIONS_CAP) break;
+    kept.unshift(line);
+  }
+  return kept.length ? kept.join("\n") : undefined;
+}
+
 const metricsOf = (row: RunRow | undefined) => (isObject(row?.metrics as Json) ? (row!.metrics as { replay?: { outcome?: unknown; skipped?: Skipped; compared?: unknown }; path?: unknown; workflow?: unknown; workflow_digest?: unknown }) : {});
 
 /** What a replay run did, read from its row alone: answered, handed back or skipped at a write once it ended as such; any
@@ -1211,10 +1342,11 @@ export async function askReplay(ask: ReplayAsk, name: string, digest: string, in
   const rival = replayingOf(records, name, digest)[0];
   if (rival) throw new ReplayRefused("conflict", `${name} at ${rival.digest} is replaying: one revision of a workflow is checked at a time, and a running check finishes. Ask again once it ends.`);
   const last = inputs === "held" ? heldInputsOf(records, name, digest) : undefined;
-  // The agent's own numbers (its current revision's definition, the one its replay runs launch on): with no earlier
-  // check, its last compile_after completed runs, as the claim's check picks them (startCheck), never the default's.
+  // The agent's own numbers as its agent-level readers take them (agent-run-learning.ts: the newer of its newest run that
+  // asked to learn's settings, the ones its replay runs launch with, and its current revision's definition's): with no
+  // earlier check, its last compile_after completed runs, as the claim's check picks them (startCheck), never the default's.
   const current = (await ask.store.agents.get(ask.agentId).catch(() => undefined))?.currentRevision;
-  const loop = current ? await loopOfRevision({ store: ask.store, revisionId: current }) : loopOf(undefined);
+  const loop = loopOf(await learningOfAgentNow(ask.store, ask.agentId, current ? await ask.store.agents.revision(current) : undefined));
   const { inputs: picked } = await checkInputs({ store: ask.store, agentId: ask.agentId }, found.workflow, { of: last ?? [], n: typeof inputs === "number" ? inputs : last ? 0 : loop.compile_after });
   if (!picked.length) throw new ReplayRefused("conflict", `${name} at ${digest} has no input to replay on: none of ${typeof inputs === "number" ? `the agent's newest ${plural(inputs, "completed run")}` : last ? "the runs it was last checked on" : "the agent's last completed runs"} has an input it fits. Nothing was started.`);
   const { launch, revisionId } = await ask.launchOf(picked[0]!.launch.input as Json);
@@ -1246,6 +1378,20 @@ type ReplayView = {
 
 const NO_SCORE: ReplayScore = { n: 0, agree: 0, agent_acc: 0, wf_acc: 0, delta: 0, handed_back: 0 };
 
+/** A decided check's score as its replay's read answers it (checkView): on the inputs it was decided on, `n` less those
+ *  whose grader's verdict could not be read (CheckRecord.unread, counted on neither side), the workflow's accuracy (its
+ *  `agreed` plus its hand-backs) and the agent's (its misses counted where the workflow's are, on the inputs it answered
+ *  alone that could be compared: `agent_agreed`). */
+export function checkScoreOf(check: CheckRecord): ReplayScore {
+  const unread = check.unread ?? 0;
+  const n = (check.n ?? 0) - unread;
+  const handedBack = check.outcomes?.handed_back ?? 0;
+  const wf = n ? Math.round(((check.agreed ?? 0) + handedBack) / n * 1e4) / 1e4 : 0;
+  const alone = (check.alone ?? 0) - unread;
+  const agent = n ? Math.round((n - (alone - (check.agent_agreed ?? 0))) / n * 1e4) / 1e4 : 0;
+  return { n, agree: check.agreed ?? 0, agent_acc: agent, wf_acc: wf, delta: n ? Math.round((wf - agent) * 1e4) / 1e4 : 0, handed_back: handedBack };
+}
+
 /** A check's replay as its read answers it (replayView): decided, its record's numbers (CheckRecord), else its runs ended
  *  so far. */
 async function checkView(ask: ReplayAsk, record: PromotionRecord, id: string, name: string, digest: string): Promise<ReplayView> {
@@ -1253,14 +1399,8 @@ async function checkView(ask: ReplayAsk, record: PromotionRecord, id: string, na
   const decided = record.decided === "promote" || record.decided === "hold" ? record.decided : undefined;
   const check = record.check;
   if (decided && check?.outcomes) {
-    const n = check.n ?? 0;
-    const handedBack = check.outcomes.handed_back;
-    const wf = n ? Math.round(((check.agreed ?? 0) + handedBack) / n * 1e4) / 1e4 : 0;
-    // The agent's misses are counted where the workflow's are, on the inputs it answered alone (agent_agreed).
-    const alone = check.alone ?? 0;
-    const agent = n ? Math.round((n - (alone - (check.agent_agreed ?? 0))) / n * 1e4) / 1e4 : 0;
     const neverStarted = inputs > 0 && check.unstarted === inputs;
-    return { replay: id, workflow: name, digest, status: neverStarted ? "failed" : "done", inputs, outcomes: check.outcomes, score: { n, agree: check.agreed ?? 0, agent_acc: agent, wf_acc: wf, delta: n ? Math.round((wf - agent) * 1e4) / 1e4 : 0, handed_back: handedBack }, cost_usd: check.cost_usd ?? null, decided, reason: record.reason };
+    return { replay: id, workflow: name, digest, status: neverStarted ? "failed" : "done", inputs, outcomes: check.outcomes, score: checkScoreOf(check), cost_usd: check.cost_usd ?? null, decided, reason: record.reason };
   }
   const runs = await Promise.all((record.runs ?? []).map((run) => ask.store.runs.get(run)));
   return { replay: id, workflow: name, digest, status: decided ? "done" : "running", inputs, outcomes: outcomesOf(runs, false), score: NO_SCORE, cost_usd: replayCost(runs, false), ...(decided ? { decided, reason: record.reason } : {}) };

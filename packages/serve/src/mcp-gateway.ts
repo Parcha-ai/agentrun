@@ -19,6 +19,7 @@
 //    booked the same way, at the meter's quote. A call it cannot price is refused unsent under a spend cap, and with
 //    none runs booked as an unknown charge. A meter's keys (McpMeter.keys; fal's submission keys on fal's own host) are
 //    scoped to the run on every call of its server as it leaves, and read back as the agent's own in what the model reads.
+import { AsyncLocalStorage } from "node:async_hooks";
 import { randomUUID } from "node:crypto";
 import { ROOT_CONVERSATION_ID } from "@earendil-works/pi-durable";
 import type { McpCallResult, McpTool } from "@parcha/agentrun-kernel";
@@ -26,9 +27,9 @@ import { TOOL_UNMETERED } from "./timeline/index.js";
 import { until } from "./until.js";
 import { type FalMeterName, type MediaReader, meterFor, meterNamed } from "./fal-price.js";
 import { filedAnswer } from "./filed-answer.js";
-import { type FileSetting, filedSummary, UNREADABLE, unfiledSummary } from "./filed-tool.js";
+import { type ErrorFacts, type FileSetting, filedSummary, retryAfterHeader, UNREADABLE, unfiledSummary } from "./filed-tool.js";
 import { saveOnce } from "./save-once.js";
-import { paidLedger, paidStep } from "./paid-calls.js";
+import { LEFT_OPEN, paidLedger, paidStep, type PaidBooking } from "./paid-calls.js";
 import { metaToolOf } from "./mcp-meta.js";
 import { SIGN_IN_AGAIN } from "./mcp-oauth.js";
 import { MIN_SECRET, secretShapes, valueLeft } from "./learn/secrets.js";
@@ -59,7 +60,22 @@ export interface McpServerSource {
 /** A meter's price for one call: what to hold before it leaves and why (`basis`), why it can't be priced
  *  (`unpriceable`, in words; the hold then covers only what could be), and what it charged, by the server's reply
  *  (none: no reply came back). Null: unknown. */
-export type McpQuote = { holdUsd: number; basis: string; unpriceable?: string; chargeOf(reply: Record<string, unknown> | undefined): number | null };
+export type McpQuote = {
+  holdUsd: number;
+  basis: string;
+  unpriceable?: string;
+  chargeOf(reply: Record<string, unknown> | undefined): number | null;
+  /** The jobs its reply says the server accepted and left running (fal's submit_job and submit_jobs): none (undefined)
+   *  when none is, and the call is settled at chargeOf its reply. Else each of the call's jobs, in order: one that ended
+   *  in the reply with its `charge`, one left running by its `requestId`, `chargeOf` the entry that later says how it
+   *  ended (McpMeter.ended) and `atHoldUsd`, what it is booked at if none does (null: unknown). A call that leaves one
+   *  running is admitted pending and its step left open until each of its jobs has a charge. */
+  openOf?(reply: Record<string, unknown> | undefined): McpOpenJob[] | undefined;
+};
+/** One job of a call whose step is left open (McpQuote.openOf). */
+export type McpOpenJob = { charge: number | null } | { requestId: string; atHoldUsd: number | null; chargeOf(entry: Record<string, unknown>): number | null };
+/** A job a server's answer says has ended, by its request id, with the entry that says how (McpMeter.ended). */
+export type McpEnded = { requestId: string; entry: Record<string, unknown> };
 /** A server's keys scoped to the run (fal's submission keys, fal-price.ts falKeys): `refused`, why a call's keys can't
  *  be scoped (it is then refused unsent); `out`, a call's arguments as they leave; `back`, the text of its answer or error
  *  as the model reads it, each scoped key read as the agent's own. */
@@ -75,6 +91,9 @@ export interface McpMeter {
    *  each one's `name` (one the meter vouches for as a plain file name: fal's request_id, a UUID) and `value`, filed by
    *  the gateway at `<dir>/<name>.json` in the run's files, saved once (save-once.ts). */
   results?: McpResults;
+  /** The jobs an answer of `tool` says have ended (fal's wait_for_jobs and get_submission, fal-price.ts falEnded): each
+   *  settles the job a submit of this claim left open (McpQuote.openOf) at its entry's charge, once. */
+  ended?(tool: string, reply: Record<string, unknown>): McpEnded[];
   bills(tool: string): boolean;
   quote(tool: string, args: Record<string, unknown>, ask: (tool: string, args: Record<string, unknown>) => Promise<Record<string, unknown> | undefined>, signal: AbortSignal): Promise<McpQuote>;
 }
@@ -166,6 +185,9 @@ export function mcpPinOf(names: readonly string[], source: McpServerSource): Mcp
   return pin;
 }
 
+/** An HTTP answer's facts a call's error reads: its status, and the wait its Retry-After names (filed-tool.ts errorLine). */
+type Answered = { last?: number; retryAfter?: number };
+
 /** A request's address refused by the guarded fetch below, before anything left: thrown only there, and told apart by
  *  its class, never by its words. A server's error answer can carry the same words after it ran the call (the SDK puts
  *  the body of a failed POST in its error's message), and reading them as this refusal would say a call that may have
@@ -222,9 +244,10 @@ export interface McpGatewayOptions {
   commit?: () => McpCommit | undefined;
   /** Where each request to a server may go, asked before anything is sent to it: the runner's MCP claim passes the
    *  address rule (mcp-oauth.ts mcpServerAt) with the owner's private-network hosts read now, and a fetch dialled at the
-   *  address it checked (`send`; none, `fetch` as it is). A refusal is said to the model, nothing sent. None: every
+   *  address it checked (`send`; none, `fetch` as it is), for the server named (`server`). A refusal is said to the model,
+   *  nothing sent. None: every
    *  request goes as `fetch` sends it. */
-  reach?: (url: string, signal: AbortSignal) => Promise<{ refused: string } | { send?: typeof fetch }>;
+  reach?: (url: string, signal: AbortSignal, server: string) => Promise<{ refused: string } | { send?: typeof fetch }>;
   /** The claim's per-call check of a server's credential (its custody stamp): awaited before each call is checked for
    *  sending, it may drop the credential (`credentials[server].unopened`), which the call then refuses unsent; one that
    *  throws (a store read failed, the call was stopped) refuses the call unsent too, in words, and the run goes on. Only
@@ -298,6 +321,9 @@ export type McpGateway = {
   call(server: string, tool: string, args: Record<string, unknown>, context: { signal: AbortSignal; callId?: string }): Promise<McpCallResult>;
   /** The credential values the calls in flight hold for their scrub, every call's together (none when idle). */
   heldValues(): string[];
+  /** Settles each step still open (a job its submit left running that no answer since said had ended) at its jobs'
+   *  holds, once: what the claim calls before it lets the run go, while its ledger still books. */
+  settleOpen(): Promise<void>;
 };
 
 export function mcpGateway(options: McpGatewayOptions): McpGateway {
@@ -310,9 +336,13 @@ export function mcpGateway(options: McpGatewayOptions): McpGateway {
   const pins = new Map(Object.entries(options.pin));
   const meters = new Map([...pins].map(([server, pinned]) => [server, meterFor(pinned, { media: options.media, now: options.now, run: options.run })] as const));
   const credentials: Pick<Map<string, McpCredentials[string]>, "get"> = { get: (server) => (Object.hasOwn(options.credentials, server) ? options.credentials[server] : undefined) };
-  /** Each server's last HTTP status, which tells a refused credential from another failure. (An address refusal is never
-   *  kept here: it is read from each call's own error, since calls to one server run at once.) */
-  const statuses = new Map<string, { last?: number }>();
+  /** Each server's last HTTP status, which tells a refused credential from another failure: what a call reads that failed
+   *  before it sent its own request (its connect). (An address refusal is never kept here: it is read from each call's
+   *  own error, since calls to one server run at once.) */
+  const statuses = new Map<string, Answered>();
+  /** A call's own request's status and wait, kept with the call that sent it (forward), never on the server's connection:
+   *  calls to one server run at once, so another call's answer never stands for this one's. */
+  const answeredBy = new AsyncLocalStorage<Answered>();
   const send = options.fetch ?? fetch;
   /** The credential values each call in flight took or its server's requests sent while it was out, one set per call, by
    *  server: a refresh can swap a token between a call taking its headers and a request leaving, so
@@ -345,7 +375,7 @@ export function mcpGateway(options: McpGatewayOptions): McpGateway {
     scrub(text, [...Object.values(headers), ...values, ...Object.values(credentials.get(server)?.headers ?? {}), ...Object.values(queryOf(server))]);
 
   /** The fetch one server's client sends with: its credential added, no redirect followed, at most MAX_RESPONSE read. */
-  const guarded = (server: string, headers: Record<string, string> | (() => Record<string, string>), status: { last?: number }, query: Record<string, string> = {}) => async (input: string | URL | Request, init: RequestInit = {}) => {
+  const guarded = (server: string, headers: Record<string, string> | (() => Record<string, string>), status: Answered, query: Record<string, string> = {}) => async (input: string | URL | Request, init: RequestInit = {}) => {
     // The account its client was connected as, set over whatever the request's address says, and held for the scrub.
     if (Object.keys(query).length) {
       hold(server, query);
@@ -357,7 +387,7 @@ export function mcpGateway(options: McpGatewayOptions): McpGateway {
     // (its credential among it) leaves, and the request is dialled at the address checked.
     let through = send;
     if (options.reach) {
-      const at = await options.reach(input instanceof Request ? input.url : String(input), init.signal ?? AbortSignal.timeout(options.bounds?.connectMs ?? CONNECT_MS));
+      const at = await options.reach(input instanceof Request ? input.url : String(input), init.signal ?? AbortSignal.timeout(options.bounds?.connectMs ?? CONNECT_MS), server);
       if ("refused" in at) {
         throw new AddressRefused(at.refused);
       }
@@ -368,6 +398,11 @@ export function mcpGateway(options: McpGatewayOptions): McpGateway {
     for (const [name, value] of Object.entries(hold(server, typeof headers === "function" ? headers() : headers))) sent.set(name, value);
     const response = await through(input, { ...init, headers: sent, redirect: "manual" });
     status.last = response.status;
+    // Its wait, when it names one: a filed tool's error line says it (filed-tool.ts errorLine), never the body.
+    status.retryAfter = retryAfterHeader(response.headers.get("retry-after"));
+    // And the call's own, when a call sent it (answeredBy).
+    const own = answeredBy.getStore();
+    if (own) Object.assign(own, { last: status.last, retryAfter: status.retryAfter });
     if (response.status >= 300 && response.status < 400) throw new Error(`it answered a redirect (HTTP ${response.status}), which is never followed`);
     return capped(response);
   };
@@ -377,7 +412,7 @@ export function mcpGateway(options: McpGatewayOptions): McpGateway {
     const key = JSON.stringify(query);
     const held = clients.get(server);
     if (held && held.query === key) return held.upstream;
-    const status: { last?: number } = {};
+    const status: Answered = {};
     statuses.set(server, status);
     const upstream = (async () => {
       const { client, transport } = mcpClient(await import("@modelcontextprotocol/client"), { name: "agentrun", version: "1.0.0", url: new URL(url), fetch: guarded(server, () => credentials.get(server)?.headers ?? {}, status, query) as never });
@@ -471,9 +506,7 @@ export function mcpGateway(options: McpGatewayOptions): McpGateway {
    *  error, so the model can still react through a shown field. An answer with blocks that are not text is filed as the
    *  whole result's JSON. A write that fails (or a Workspace that cannot open) answers an error in the Workspace's words,
    *  none of the answer shown. */
-  const filedOf = async (setting: FileSetting, tool: string, result: Record<string, unknown>, clean: (text: string) => string, filedAs: (result: Record<string, unknown>) => string): Promise<McpCallResult> => {
-    const { text: answer, other } = answerOf(result, clean);
-    const text = other === 0 ? answer : filedAs(result);
+  const filedOf = async (setting: FileSetting, tool: string, text: string, error?: ErrorFacts): Promise<McpCallResult> => {
     const path = `${setting.folder}/${tool.replace(/[^A-Za-z0-9_.-]/g, "_")}-${new Date().toISOString().replace(/[:.]/g, "-")}-${randomUUID().slice(0, 8)}.json`;
     try {
       await workspaceAt(await options.work()).write(path, text);
@@ -481,7 +514,7 @@ export function mcpGateway(options: McpGatewayOptions): McpGateway {
       // The Workspace's code and the port's line for it, never the error's message, which names paths.
       return said(unfiledSummary(tool, text, setting.folder, workspaceErrorWords(error) ?? (typeof (error as { code?: unknown })?.code === "string" ? (error as { code: string }).code : "write failed")), true);
     }
-    return said(filedSummary(tool, text, path, setting.show), result.isError === true);
+    return said(filedSummary(tool, text, path, setting.show, error), error !== undefined);
   };
 
   /** The results `result` carries that `server`'s meter keeps (McpMeter.results), each filed at its `<dir>/<name>.json`
@@ -532,6 +565,8 @@ export function mcpGateway(options: McpGatewayOptions): McpGateway {
     const clean = (text: string) => runCut(own(text));
     const filedAs = (whole: Record<string, unknown>) => filedJson(whole, clean, own, runCut.heldValues?.());
     hold(server, queryOf(server));
+    // What this call's own request was answered with (answeredBy): read by its error, never another call's.
+    const answered: Answered = {};
     try {
       const upstream = await until(connect(server, url, headers), boundedSignal);
       connected = true;
@@ -541,9 +576,9 @@ export function mcpGateway(options: McpGatewayOptions): McpGateway {
       }
       // The pinned definition, so the SDK mirrors its x-mcp-header parameters into Mcp-Param-* headers on a 2026-07-28
       // server, as its own listing would have it do.
-      const result = operation
+      const result = await answeredBy.run(answered, async () => operation
         ? await resourceResult(upstream, operation, args, boundedSignal, options.bounds?.callMs ?? CALL_MS, scrubbed)
-        : (await upstream.callTool({ name: tool.name, arguments: args }, { signal, timeout: options.bounds?.callMs ?? CALL_MS, toolDefinition: { name: tool.name, inputSchema: tool.inputSchema } })) as Record<string, unknown>;
+        : (await upstream.callTool({ name: tool.name, arguments: args }, { signal, timeout: options.bounds?.callMs ?? CALL_MS, toolDefinition: { name: tool.name, inputSchema: tool.inputSchema } })) as Record<string, unknown>);
       outcome.raw = result;
       // A meter's own read (`quiet`): its raw result is all that is wanted, nothing filed for a model to read.
       if (outcome.quiet) return said("", result.isError === true);
@@ -552,7 +587,12 @@ export function mcpGateway(options: McpGatewayOptions): McpGateway {
       const filing = options.filed?.(server, tool.name);
       // UNREADABLE never gets here (unsendable refuses it unsent); never answered unfiled either way.
       if (filing === UNREADABLE) return said(unreadableFile(server, tool.name), true);
-      if (filing) return await filedOf(filing, tool.name, result, clean, filedAs);
+      if (filing) {
+        const { text: answer, other } = answerOf(result, clean);
+        // An error answer's status is the transport's (200), so it names none; its wait is its own response's Retry-After
+        // (answeredBy), when that names one, else one of its own fields (errorLine).
+        return await filedOf(filing, tool.name, other === 0 ? answer : filedAs(result), result.isError === true ? (answered.retryAfter !== undefined ? { retryAfterS: answered.retryAfter } : {}) : undefined);
+      }
       return said(await textOf(server, tool.name, result, clean, filedAs), result.isError === true);
     } catch (error) {
       if (signal.aborted) return said(`The call to the MCP server ${server} was stopped.`, true);
@@ -568,11 +608,24 @@ export function mcpGateway(options: McpGatewayOptions): McpGateway {
         outcome.unsent = true;
         return said(`The MCP server ${server}'s address is refused here: ${refused}. Nothing was sent.`, true);
       }
-      const status = statuses.get(server)?.last;
+      // Its own request's status and wait once it was connected; before that, its connect's (the server's connection).
+      const seen = connected ? answered : (statuses.get(server) ?? {});
+      const status = seen.last;
       // An OAuth token that expired mid-run is not refreshed here (no channel to serve for it): the next launch does.
       if (status === 401 || status === 403) return said(`The MCP server ${server} refused its credential (its sign-in expired or was revoked, or its key changed): ${SIGN_IN_AGAIN}, or update its credential there.`, true);
       // It never answered at all: its connection failed before any HTTP status, so nothing reached it.
       if (!connected && status === undefined) return said(`The MCP server ${server} could not be reached at ${URL.parse(url)?.origin ?? "its address"} (${clean(unreachable(error))}); nothing was sent.`, true);
+      // A filed tool's protocol error (a JSON-RPC error, an HTTP error answer) is the server's words as an answer is: filed
+      // whole and answered with its summary and what its structure says, none of its words shown.
+      const filing = outcome.quiet ? undefined : options.filed?.(server, tool.name);
+      if (filing && filing !== UNREADABLE) {
+        const { ProtocolError } = await import("@modelcontextprotocol/client");
+        const thrown = error as { code?: unknown; message?: unknown; data?: unknown };
+        const code = ProtocolError.isInstance(error) && Number.isInteger(thrown.code) ? (thrown.code as number) : undefined;
+        const body = { error: { ...(code !== undefined ? { code } : {}), message: String(thrown?.message ?? error), ...(thrown?.data !== undefined ? { data: thrown.data } : {}) } };
+        const retryAfterS = seen.retryAfter;
+        return await filedOf(filing, tool.name, filedAs(body), { ...(status !== undefined ? { status } : {}), ...(code !== undefined ? { code } : {}), ...(retryAfterS !== undefined ? { retryAfterS } : {}) });
+      }
       const why = clean(String((error as Error)?.message ?? error)).slice(0, 300);
       return said(`The MCP server ${server} failed${status && status >= 400 ? ` (HTTP ${status})` : ""}: ${why}`, true);
     } finally {
@@ -603,6 +656,53 @@ export function mcpGateway(options: McpGatewayOptions): McpGateway {
     // A token minted for this run's launch is not renewed while it runs: past its end, said, never sent to be refused.
     if (now.expires_at !== undefined && Date.now() >= now.expires_at) return `The GitHub token for this run expired: it is minted again when the run resumes. Nothing was sent to the MCP server ${server}.`;
     return undefined;
+  };
+
+  /** The steps left open (McpQuote.openOf), each by its server and the request id of each of its jobs still running:
+   *  settled once every job has a charge (an answer that says it ended, or its hold at settleOpen). */
+  type OpenStep = { server: string; id: string; paid: PaidBooking; jobs: McpOpenJob[]; charges: (number | null | undefined)[]; settled: boolean; settling?: Promise<boolean> };
+  const open = new Map<string, { step: OpenStep; at: number }>();
+  const openKey = (server: string, requestId: string) => `${server}\0${requestId}`;
+  /** Settles `step` once each of its jobs has a charge, at their sum (unknown when one's is), and only once: true once
+   *  it is settled. It is marked settled, and its jobs dropped from the open steps, only when the ledger's settle lands.
+   *  One the ledger refused stays open, its charges kept, for a later answer or the claim's release (settleOpen) to
+   *  settle again; one being settled is not asked twice. */
+  const settleStep = (step: OpenStep): Promise<boolean> => {
+    if (step.settled) return Promise.resolve(true);
+    if (step.settling) return step.settling;
+    if (step.charges.some((charge) => charge === undefined)) return Promise.resolve(false);
+    const total = step.charges.some((charge) => charge === null) ? null : Math.round((step.charges as number[]).reduce((sum, charge) => sum + charge, 0) * 1e6) / 1e6;
+    step.settling = step.paid.settle(step.id, total).then(() => true, () => false).then((landed) => {
+      step.settling = undefined;
+      if (landed) {
+        step.settled = true;
+        for (const job of step.jobs) if ("requestId" in job && open.get(openKey(step.server, job.requestId))?.step === step) open.delete(openKey(step.server, job.requestId));
+      }
+      return landed;
+    });
+    return step.settling;
+  };
+  /** Each job `tool`'s answer `raw` says has ended that a step of `name` left open: charged at its entry (the first
+   *  answer that says so; a later one changes nothing), the step settled once all its jobs are. An id no open step
+   *  names, or one already settled, is passed over. */
+  const settleFrom = async (name: string, tool: string, raw: Record<string, unknown> | undefined) => {
+    const ended = raw ? meters.get(name)?.ended?.(tool, raw) : undefined;
+    if (!ended?.length) return;
+    const touched = new Set<OpenStep>();
+    for (const { requestId, entry } of ended) {
+      const held = open.get(openKey(name, requestId));
+      if (!held || held.step.settled) continue;
+      const job = held.step.jobs[held.at]!;
+      if ("requestId" in job && held.step.charges[held.at] === undefined) held.step.charges[held.at] = job.chargeOf(entry);
+      touched.add(held.step);
+    }
+    for (const step of touched) await settleStep(step);
+  };
+  /** A step `stepped` left open (paidStep's `open`), its jobs by `openOf` the reply: kept until its jobs end. */
+  const keepOpen = async (name: string, id: string, paid: PaidBooking, jobs: McpOpenJob[]) => {
+    const step: OpenStep = { server: name, id, paid, jobs, charges: jobs.map((job) => ("charge" in job ? job.charge : undefined)), settled: false };
+    for (const [at, job] of jobs.entries()) if ("requestId" in job) open.set(openKey(name, job.requestId), { step, at });
+    await settleStep(step);
   };
 
   /** A call the gate let go: a priced one under the run's cap and booked, an unpriced one marked not metered. */
@@ -641,6 +741,9 @@ export function mcpGateway(options: McpGatewayOptions): McpGateway {
       raw = outcome.raw;
       return result;
     };
+    // An answer that says how a job a submit left running ended settles that job (fal's wait_for_jobs, get_submission),
+    // whatever prices the call itself (no price, a saved one, the meter): read once, for a call that left.
+    const readEndings = () => (went ? settleFrom(server, tool, raw) : Promise.resolve());
     const name = mcpToolName(server, tool);
     const label = { tool: name, charged_by: server, call: callId };
     const commit = options.commit?.();
@@ -649,6 +752,7 @@ export function mcpGateway(options: McpGatewayOptions): McpGateway {
     if (price === undefined && !meter) {
       const result = await call();
       if (commit && went) await record(commit, TOOL_UNMETERED, label).catch(() => undefined);
+      await readEndings();
       return result;
     }
     // On the runner's one ledger (paid-calls.ts Ledger.paid): held there at its price before it leaves and settled at its
@@ -657,6 +761,7 @@ export function mcpGateway(options: McpGatewayOptions): McpGateway {
     if (!onLedger) return said(`${name} was not sent: this call has no run to book its price under.`, true);
     if (price !== undefined) {
       const stepped = await paidStep(onLedger, callId ?? name, { name, holdUsd: price, basis: `the price its owner set for ${name}`, by: label.charged_by }, () => call(), () => (went ? price : 0));
+      await readEndings();
       return "refused" in stepped ? said(stepped.refused, true) : stepped.result;
     }
     // The meter reads its prices from the server itself: the run's credential, no record, no booking.
@@ -667,14 +772,35 @@ export function mcpGateway(options: McpGatewayOptions): McpGateway {
     };
     const quote = await meter!.quote(tool, args, ask, signal);
     if (quote.unpriceable && (options.capped ?? true)) return said(`${name} was not sent: ${quote.unpriceable}, so a run with a spend cap can't send it. Nothing was sent.`, true);
-    // Settled by the server's reply; one that left and brought none back, at the meter's word for it (fal: its hold).
-    const stepped = await paidStep(onLedger, callId ?? name, { name, holdUsd: quote.holdUsd, basis: quote.basis, by: label.charged_by }, () => call(), () => (went ? quote.chargeOf(raw) : 0));
-    return "refused" in stepped ? said(stepped.refused, true) : stepped.result;
+    // Settled by the server's reply; one that left and brought none back, at the meter's word for it (fal: its hold). A
+    // reply that leaves a job running (fal's submit) is no charge yet: the step is left open, admitted pending, and
+    // settled by the answers that say how its jobs ended (settleFrom), or at their holds when the claim ends (settleOpen).
+    let jobs: McpOpenJob[] | undefined;
+    const stepped = await paidStep(onLedger, callId ?? name, { name, holdUsd: quote.holdUsd, basis: quote.basis, by: label.charged_by, ...(quote.openOf ? { pending: true as const } : {}) }, () => call(), () => {
+      if (!went) return 0;
+      jobs = quote.openOf?.(raw);
+      return jobs ? LEFT_OPEN : quote.chargeOf(raw);
+    });
+    if ("refused" in stepped) return said(stepped.refused, true);
+    // Read before this call's own step is kept open, so a submit's reply never settles the step it leaves open.
+    await readEndings();
+    if (stepped.open !== undefined && jobs) await keepOpen(server, stepped.open, onLedger, jobs);
+    return stepped.result;
   };
 
   const gateway: McpGateway = {
     servers: [...pins].map(([name, pinned]) => ({ name, tools: pinned.tools })),
     heldValues: () => [...new Set([...inFlight.values()].flatMap((calls) => [...calls].flatMap((values) => [...values])))],
+    async settleOpen() {
+      const steps = new Set([...open.values()].map((held) => held.step));
+      for (const step of steps) {
+        // A job no answer said ended at its hold; one an answer charged (its settle refused then) at that charge.
+        for (const [at, job] of step.jobs.entries()) if (step.charges[at] === undefined && "requestId" in job) step.charges[at] = job.atHoldUsd;
+        // A settle the ledger refuses is asked once more. One refused again stays open and unbooked here; a later claim
+        // of the run that opens its ledger books it at its hold (the kernel's cut, PENDING_AT_HOLD).
+        if (!(await settleStep(step))) await settleStep(step);
+      }
+    },
     async call(server, tool, args, { signal, callId }) {
       // Only what no sign-in can change is refused here: the rest (a credential that did not open, a server since removed)
       // is read by sent() after beforeCall, which opens the row again, so a call after the owner signs in again goes.

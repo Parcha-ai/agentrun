@@ -7,7 +7,7 @@
 // runs, and B, where it deploys.
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
-import { existsSync, mkdirSync, readdirSync, readFileSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, readdirSync, readFileSync, rmSync, symlinkSync, truncateSync, writeFileSync } from "node:fs";
 import { createServer, request } from "node:http";
 import { hostname } from "node:os";
 import { join } from "node:path";
@@ -627,7 +627,7 @@ test("agentrun deploy DIR to an API-only install with its token: the upload, pla
   assert.deepEqual([made.body.revision, made.body.template.id], [done.revision_id, "upload:pr-alert"]);
   // Neither trigger is made there, and the plan says each, with the server's reason.
   assert.match(first.err, /! trigger\s+daily\s+schedule skipped: The pr-alert template's trigger daily \(schedule\) was not made: this server serves the run API only \(AGENTRUN_API_ONLY=1\) and has no launch hook/);
-  assert.match(first.err, /! trigger\s+inbound\s+webhook skipped: The pr-alert template's trigger inbound \(webhook\) was not made: this server serves the run API only \(AGENTRUN_API_ONLY=1\), which serves no route or setting a webhook trigger needs/);
+  assert.match(first.err, /! trigger\s+inbound\s+webhook skipped: The pr-alert template's trigger inbound \(webhook\) was not made: on this server \(AGENTRUN_API_ONLY=1\) a webhook trigger is made with POST \/v2\/triggers in a workspace \(AgentRun-Workspace\) alone, whose first answer shows its signing secret once; an apply's answer shows none/);
   assert.deepEqual(await hosted.store.triggers.list(done.agent_id), [], "no trigger made there");
   // And stdout's answer says the same: each skipped trigger is a warning with its reason.
   const skipped = done.warnings.filter((one) => one.field.startsWith("triggers.")).map((one) => [one.field, one.reason, one.message.match(/trigger (\w+) \((\w+)\) was not made/)?.slice(1)]);
@@ -671,7 +671,7 @@ test("agentrun deploy DIR to an API-only install of a package whose one trigger 
 
   const first = await cli(env, ["deploy", pkg, "--to", proxy.base, "--yes"], key);
   assert.equal(first.code, 0, first.err);
-  assert.match(first.err, /! trigger\s+inbound\s+webhook skipped: .*serves no route or setting a webhook trigger needs/);
+  assert.match(first.err, /! trigger\s+inbound\s+webhook skipped: .*a webhook trigger is made with POST \/v2\/triggers in a workspace \(AgentRun-Workspace\) alone/);
   assert.doesNotMatch(first.err, /Not made on/, "a trigger this install never makes is not one it makes later");
   assert.match(first.json().package_sha256 ?? "", /^[0-9a-f]{64}$/, "the lock names the package");
 
@@ -915,6 +915,133 @@ test("agentrun deploy of that package stops at its preview: the target's dry_run
   assert.equal(existsSync(join(bare, ".agentrun", "deploy.json")), false, "no lock written");
 });
 
+test("a deploy whose plan the target refuses deletes the upload it made there: the refusal and its exit code stand, and the target lists no template of it after", { timeout: 120_000 }, async (t) => {
+  const { dir, env } = scratch();
+  const target = await serve(t, { runner: false });
+  const proxy = await recorder(t, target.baseUrl);
+  const ids = async () => (await target.api("GET", "/templates")).body.templates.map((one) => one.id).filter((id) => id.startsWith("upload:"));
+  assert.deepEqual(await ids(), []);
+  const bare = folder(dir, { name: "bare", bare: true });
+  const refused = await cli(env, ["deploy", bare, "--to", proxy.base, "--yes"], { AGENTRUN_API_KEY: target.token });
+  assert.equal(refused.code, 2, refused.err);
+  assert.match(refused.err, /name a box: this server has no Docker box for a new agent/, refused.err);
+  assert.deepEqual(proxy.seen.slice(0, 2), ["POST /v2/templates/import", "POST /v2/templates/upload%3Abare/apply"]);
+  assert.match(proxy.seen[2] ?? "", /^DELETE \/v2\/templates\/upload%3Abare\?sha=[0-9a-f]{64}$/, "the delete names the upload's sha");
+  assert.equal(proxy.seen.length, 3, proxy.seen.join("\n"));
+  assert.deepEqual(await ids(), [], "no upload left behind");
+  assert.deepEqual((await target.api("GET", "/agents")).body.agents, [], "nothing made");
+});
+
+/** A target whose import of pkg-1 answers `replaced` (with `unsaid`, no replaced at all), whose plan answers `plan` and whose
+ *  delete of pkg-1 at its sha answers `deleted`. */
+const UPLOADED = "f".repeat(64);
+const DROP = `DELETE /templates/pkg-1?sha=${UPLOADED}`;
+const refusingPlan = ({ replaced = null, unsaid = false, plan = [422, { error: { code: "input_invalid", message: "refused by the fake target" } }], deleted = [204, undefined] } = {}) => ({
+  "POST /templates/import": [201, { template: { id: "pkg-1", name: "pr-alert", sha: UPLOADED, mcp: [] }, stored: true, ...(unsaid ? {} : { replaced }) }],
+  "POST /templates/pkg-1/apply": plan,
+  [DROP]: deleted,
+});
+
+test("a refused plan deletes only an upload this deploy made: never one that replaced an earlier upload of its name, one the target does not say it made, or one another upload replaced since; a delete the target refuses is said after the refusal, whose exit code stands", { timeout: 120_000 }, async (t) => {
+  const { dir, env } = scratch();
+  const key = { AGENTRUN_API_KEY: "not-a-secret" };
+  const deploy = async (name, answers) => {
+    const fake = await fakeTarget(t, answers);
+    const result = await cli(env, ["deploy", folder(dir, { name }), "--to", fake.base, "--yes"], key);
+    assert.equal(result.code, 2, `${name}: ${result.err}`);
+    assert.match(result.err, name === "stale" ? /another upload/ : /refused by the fake target/, `${name}: the refusal said: ${result.err}`);
+    return { ...result, seen: fake.seen };
+  };
+  const PLANNED = ["POST /templates/import", "POST /templates/pkg-1/apply"];
+  assert.deepEqual((await deploy("made", refusingPlan())).seen, [...PLANNED, DROP], "an upload this deploy made, deleted at its sha");
+  assert.deepEqual((await deploy("replaced", refusingPlan({ replaced: "a".repeat(64) }))).seen, PLANNED, "an upload that replaced an earlier one of its name is kept");
+  assert.deepEqual((await deploy("unsaid", refusingPlan({ unsaid: true }))).seen, PLANNED, "a target that does not say whether it replaced one: kept");
+  const stale = refusingPlan({ plan: [412, { error: { code: "precondition_failed", message: "another upload of the name was stored since" } }] });
+  assert.deepEqual((await deploy("stale", stale)).seen, PLANNED, "a 412: the template under the id is another upload's now, kept");
+
+  // Another upload of the name stored between the plan and the delete: the target keeps it (412), and that is no failure.
+  const newer = await deploy("newer", refusingPlan({ deleted: [412, { error: { code: "precondition_failed", message: "another was stored since" } }] }));
+  assert.deepEqual(newer.seen, [...PLANNED, DROP]);
+  assert.doesNotMatch(newer.err, /still on|another was stored since/, newer.err);
+
+  const failed = await deploy("failed", refusingPlan({ deleted: [500, { error: { code: "internal", message: "the store is down" } }] }));
+  assert.deepEqual(failed.seen, [...PLANNED, DROP]);
+  assert.match(failed.err, /The upload pkg-1 this deploy made is still on http:\/\/127\.0\.0\.1:\d+\/v2: its delete was refused \(500: the store is down\)\. DELETE \/templates\/pkg-1\?sha=f{64} there removes it\./, failed.err);
+  assert.ok(failed.err.indexOf("refused by the fake target") < failed.err.indexOf("the store is down"), `the refusal first: ${failed.err}`);
+});
+
+test("a deploy refuses a package over the limits every target's check holds it to, 262144 bytes a file and 1048576 together outside evals/, in the check's words and with nothing sent; evals/ is not counted in them, save the answer's schema", { timeout: 120_000 }, async (t) => {
+  const { dir, env } = scratch();
+  const key = { AGENTRUN_API_KEY: "not-a-secret" };
+  const fake = await fakeTarget(t, ACCEPTS);
+  const deploy = async (name, files, extra = []) => {
+    const at = folder(dir, { name, extra });
+    for (const [path, data] of Object.entries(files)) {
+      mkdirSync(join(at, path, ".."), { recursive: true });
+      writeFileSync(join(at, path), data);
+    }
+    fake.seen.length = 0;
+    return cli(env, ["deploy", at, "--to", fake.base, "--yes"], key);
+  };
+  // Ten files of 200 KB: each under a file's limit, together over the package's, and far under the import's 8 MiB.
+  const parts = Object.fromEntries(Array.from({ length: 10 }, (_, i) => [`skills/check/part-${i}.txt`, "x".repeat(200 * 1024)]));
+  const together = await deploy("together", parts);
+  assert.equal(together.code, 2, together.err);
+  assert.deepEqual(fake.seen, [], "nothing sent");
+  assert.match(together.err, /The package does not check, so nothing was sent: the package's files are over 1048576 bytes together, POST \/v2\/agents' own limit\./, together.err);
+
+  // One file of 9 MB: refused by the file's limit, the one that binds, never in the import's words.
+  const huge = await deploy("huge", { "skills/check/data.txt": "x".repeat(9 << 20) });
+  assert.equal(huge.code, 2, huge.err);
+  assert.deepEqual(fake.seen, [], "nothing sent");
+  assert.match(huge.err, /The package does not check, so nothing was sent: skills\/check\/data\.txt: is over 262144 bytes, a package file's limit\./, huge.err);
+  assert.doesNotMatch(huge.err, /8388608/, huge.err);
+
+  // A file in a nested folder is refused by its size before it is read: a 3 GiB one (sparse) is never read, which
+  // would fail in other words (over what one read can take).
+  const nested = folder(dir, { name: "nested" });
+  mkdirSync(join(nested, "skills", "check", "data"), { recursive: true });
+  writeFileSync(join(nested, "skills", "check", "data", "big.bin"), "");
+  truncateSync(join(nested, "skills", "check", "data", "big.bin"), 3 * 2 ** 30);
+  fake.seen.length = 0;
+  const deep = await cli(env, ["deploy", nested, "--to", fake.base, "--yes"], key);
+  assert.equal(deep.code, 2, deep.err);
+  assert.deepEqual(fake.seen, [], "nothing sent");
+  assert.match(deep.err, /The package does not check, so nothing was sent: skills\/check\/data\/big\.bin: is over 262144 bytes, a package file's limit\./, deep.err);
+
+  // The answer's schema is given to the agent, so under evals/ too it keeps a file's limit.
+  const schema = await deploy("schema", { "evals/one/answer.json": `{"description":"${"x".repeat(300 * 1024)}"}` }, ["output: { schema: evals/one/answer.json }"]);
+  assert.equal(schema.code, 2, schema.err);
+  assert.deepEqual(fake.seen, [], "nothing sent");
+  assert.match(schema.err, /evals\/one\/answer\.json: is over 262144 bytes, a package file's limit/, schema.err);
+
+  // Two eval fixtures of 1 MB each: no agent is given them, so they count toward neither limit, and the deploy goes on.
+  const evals = await deploy("evals", { "evals/one/fixtures/a.json": "x".repeat(1 << 20), "evals/one/fixtures/b.json": "x".repeat(1 << 20) });
+  assert.equal(evals.code, 0, evals.err);
+  assert.deepEqual(fake.seen, ["POST /templates/import", "POST /templates/pkg-1/apply", "POST /templates/pkg-1/apply"]);
+});
+
+test("a deploy the target's check refuses says what the check says: a package with no version is told it has none, apart from a bad version's words, and front matter that does not read names its line", { timeout: 120_000 }, async (t) => {
+  const { dir, env } = scratch();
+  const target = await serve(t, { runner: false });
+  const deploy = async (name, from, to) => {
+    const at = folder(dir, { name });
+    const manifest = join(at, "agent.md");
+    writeFileSync(manifest, readFileSync(manifest, "utf8").replace(from, to));
+    const result = await cli(env, ["deploy", at, "--to", target.baseUrl, "--yes"], { AGENTRUN_API_KEY: target.token });
+    assert.equal(result.code, 2, `${name}: ${result.err}`);
+    return result.err;
+  };
+  const missing = await deploy("nover", "version: 0.1.0\n", "");
+  assert.match(missing, /agent\.md: has no version: add `version: 1\.2\.3`/, missing);
+  assert.doesNotMatch(missing, /version is SemVer 2/, missing);
+  const bad = await deploy("badver", "version: 0.1.0\n", "version: one\n");
+  assert.match(bad, /agent\.md: version is SemVer 2 \(1\.2\.3\)/, bad);
+  assert.doesNotMatch(bad, /has no version/, bad);
+  const broken = await deploy("badyaml", "version: 0.1.0\n", "tags: [a, b\nversion: 0.1.0\n");
+  assert.match(broken, /front matter[^\n]*line \d+/, broken);
+});
+
 test("packageFiles reads a folder holding hidden files and leaves them out", async () => {
   const { dir } = scratch();
   const pkg = folder(dir);
@@ -958,11 +1085,15 @@ test("agentrun deploy whose lock names an agent gone from the target: --agent ID
   }
   assert.deepEqual(proxy.seen.slice(from).filter((one) => WRITES.test(one)), [], "nothing written");
 
-  // A gone: the deploy stops on B, the plan's twin, and its hint names --agent B, which now deploys onto B.
+  // A gone: the deploy stops with nothing written (a target answers another workspace's agent as it answers a deleted
+  // one), and --agent B deploys onto B.
   await gone(a);
+  from = proxy.seen.length;
   const stopped = await cli(env, ["deploy", pkg, "--yes"], key);
   assert.equal(stopped.code, 2, stopped.err);
-  assert.match(stopped.err, new RegExp(`--agent ${b} deploys onto it, --agent new makes another`));
+  assert.match(stopped.err, new RegExp(`The agent ${a} that .* names is not on .* for this sign-in: .* --agent ID deploys onto an agent here, or --agent new makes another`));
+  assert.deepEqual(proxy.seen.slice(from).filter((one) => WRITES.test(one) || one.includes("/templates/import")), [], "nothing written");
+  assert.equal(lockAgent(), a, "the lock is left alone");
   const missing = await cli(env, ["deploy", pkg, "--yes", "--agent", "agt_missing"], key);
   assert.equal(missing.code, 2, missing.err);
   assert.match(missing.err, /--agent agt_missing: .* has no such agent/);
@@ -977,6 +1108,50 @@ test("agentrun deploy whose lock names an agent gone from the target: --agent ID
   const c = another.json().agent_id;
   assert.ok(![a, b].includes(c), c);
   assert.deepEqual([await agents(), lockAgent()], [[c], c]);
+});
+
+
+test("agentrun deploy whose locked agent answers 404 or 410 under this sign-in (another workspace's agent reads as a deleted one) makes no agent on its own, sends nothing that writes and leaves the lock alone", { timeout: 60_000 }, async (t) => {
+  const AGENT_ID = "agt_other_workspace";
+  // Hosted answers 404 for an agent of another workspace, in the same words as for a made-up id.
+  const target = await fakeTarget(t, { [`GET /agents/${AGENT_ID}`]: [404, { error: { code: "not_found", message: "This workspace has no run or agent with that id." } }] });
+  const { dir, env } = scratch();
+  const pkg = folder(dir);
+  const lockFile = join(pkg, ".agentrun", "deploy.json");
+  mkdirSync(join(pkg, ".agentrun"), { recursive: true });
+  const lock = `${JSON.stringify({ target: target.base, agent_id: AGENT_ID, revision_id: "rev_1", package_sha256: null, deployed_at: new Date().toISOString() })}\n`;
+  writeFileSync(lockFile, lock);
+  const result = await cli(env, ["deploy", pkg, "--to", target.base, "--yes"], { AGENTRUN_API_KEY: "not-a-secret" });
+  const made = target.seen.filter((key) => key.startsWith("POST /templates/import") || key.includes("/apply"));
+  assert.deepEqual(made, [], `a 404 for the locked agent went on to make one: ${result.err.split("\n")[0]}`);
+  assert.equal(readFileSync(lockFile, "utf8"), lock, "the lock is left alone");
+  assert.equal(result.code, 2, result.err);
+  assert.match(result.err, /is not on .* for this sign-in: it was deleted there, or it is another workspace's\. Nothing was written/);
+});
+
+test("agentrun deploy --agent new or --agent ID whose locked agent answers 403, 404 or 410 under this sign-in never calls that agent gone: it is not on the target for this sign-in (deleted there, or another workspace's), and the deploy goes on with the agent --agent names", { timeout: 120_000 }, async (t) => {
+  const AGENT_ID = "agt_other_workspace";
+  const PICKED = "agt_picked_here";
+  for (const status of [403, 404, 410]) {
+    for (const picked of ["new", PICKED]) {
+      // Hosted answers another workspace's agent as it answers a made-up id. The upload is refused (501), so the
+      // deploy stops right after it has said what it makes of the lock's agent, with nothing made.
+      const target = await fakeTarget(t, {
+        [`GET /agents/${AGENT_ID}`]: [status, { error: { code: status === 403 ? "forbidden" : "not_found", message: "This workspace has no run or agent with that id." } }],
+        [`GET /agents/${PICKED}`]: [200, { agent_id: PICKED, revision: "rev_9" }],
+        "POST /templates/import": [501, { error: { message: "Uploads are off here.", capability: "template_uploads" } }],
+      });
+      const { dir, env } = scratch();
+      const pkg = folder(dir);
+      mkdirSync(join(pkg, ".agentrun"), { recursive: true });
+      writeFileSync(join(pkg, ".agentrun", "deploy.json"), `${JSON.stringify({ target: target.base, agent_id: AGENT_ID, revision_id: "rev_1", package_sha256: null, deployed_at: new Date().toISOString() })}\n`);
+      const result = await cli(env, ["deploy", pkg, "--to", target.base, "--yes", "--agent", picked], { AGENTRUN_API_KEY: "not-a-secret" });
+      const said = `${status} --agent ${picked}: ${result.err}`;
+      assert.doesNotMatch(result.err, /\bgone\b/, said);
+      assert.match(result.err, new RegExp(`The agent ${AGENT_ID} that .* names is not on .* for this sign-in: it was deleted there, or it is another workspace's\\. --agent ${picked} picks the agent this deploy is for, and the lock names it after\\.`), said);
+      assert.ok(target.seen.includes("POST /templates/import"), `the deploy went on to the upload: ${said}`);
+    }
+  }
 });
 
 /** The CLI signed in to `base` with `token` (its config file, 0600): how it reaches an install it does not run. */
