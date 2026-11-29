@@ -34,6 +34,15 @@ const onFolder = (root, ws) => ({ ws, onDisk: (path) => { try { return readFileS
 /** An Archil disk's backend. */
 const onDisk = (disk, ws) => ({ ws, disk, onDisk: (path) => disk.files.get(`${ROOT}/${path}`) });
 
+/** `ws` as a run's process holds its runner's Workspace by handle: a plain object of its calls, as the channel decodes it
+ *  (what piecedWorkspace wraps). */
+const byHandle = (ws) => {
+  const names = new Set();
+  for (let at = ws; at && at !== Object.prototype; at = Object.getPrototypeOf(at)) for (const name of Object.getOwnPropertyNames(at)) names.add(name);
+  names.delete("constructor");
+  return Object.fromEntries([...names].map((name) => [name, typeof ws[name] === "function" ? ws[name].bind(ws) : ws[name]]));
+};
+
 /** Each backend web_save can write a run's files to: a fresh one per call. */
 const BACKENDS = {
   local: async () => {
@@ -52,12 +61,12 @@ const BACKENDS = {
   "local, pieced": async () => {
     const root = scratch();
     const ws = localWorkspace(root);
-    return onFolder(root, piecedWorkspace(ws, runBigWrites({ piece: PIECE }).pieces(ws)));
+    return onFolder(root, piecedWorkspace(byHandle(ws), runBigWrites({ piece: PIECE }).pieces(ws)));
   },
   "archil, pieced": async () => {
     const disk = new FakeArchilDisk();
     const ws = archilWorkspace(disk, ROOT);
-    return onDisk(disk, piecedWorkspace(ws, runBigWrites({ piece: PIECE }).pieces(ws)));
+    return onDisk(disk, piecedWorkspace(byHandle(ws), runBigWrites({ piece: PIECE }).pieces(ws)));
   },
 };
 
