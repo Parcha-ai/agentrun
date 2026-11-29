@@ -5,7 +5,7 @@
 // its frame, not zstd), or that decompresses to more than MAX_RATIO times its own size, throws: a file that could not be
 // read, never an empty session. node:zlib's zstd is marked experimental in Node 24 and prints no warning; it needs no
 // dependency.
-import { type FileHandle, open } from "node:fs/promises";
+import { open } from "node:fs/promises";
 import { pipeline } from "node:stream";
 import { createZstdDecompress, type ZstdOptions } from "node:zlib";
 
@@ -35,10 +35,20 @@ export type SessionHandle = {
 
 type Stats = { dev: number; ino: number; size: number; mtimeMs: number };
 
-/** The open file's bytes decompressed, chunk by chunk from its start, failing past `cap` bytes. */
-function inflate(handle: FileHandle, cap: number): AsyncIterator<Buffer> {
+/** `file`'s bytes decompressed, chunk by chunk from its start, failing past `cap` bytes. Each pass opens the file itself
+ *  (the one `stats` describe, or it fails), so ending one early, as a read before its position does, closes that pass's
+ *  file alone. */
+async function inflate(file: string, stats: Stats, cap: number): Promise<AsyncIterator<Buffer>> {
+  const handle = await open(file, "r");
+  try {
+    const now = await handle.stat();
+    if (now.dev !== stats.dev || now.ino !== stats.ino) throw new Error("the file was replaced while it was read");
+  } catch (error) {
+    await handle.close();
+    throw error;
+  }
   const out = createZstdDecompress(STRICT);
-  pipeline(handle.createReadStream({ start: 0, autoClose: false }), out, () => {});
+  pipeline(handle.createReadStream({ start: 0 }), out, () => {});
   const chunks = out[Symbol.asyncIterator]() as AsyncIterator<Buffer>;
   let total = 0;
   return {
@@ -63,14 +73,14 @@ function inflate(handle: FileHandle, cap: number): AsyncIterator<Buffer> {
 /** The decompressed lengths of the last files measured, by path, with the file's identity when measured: a read opens
  *  one several times (the check whether to go on from a cursor, a fork's first line, the read itself). */
 const lengths = new Map<string, { mark: string; size: number }>();
-const KEPT = 64;
+const KEPT = 16_384;
 
-async function lengthOf(handle: FileHandle, file: string, stats: Stats, cap: number): Promise<number> {
+async function lengthOf(file: string, stats: Stats, cap: number): Promise<number> {
   const mark = `${stats.dev}:${stats.ino}:${stats.size}:${stats.mtimeMs}`;
   const kept = lengths.get(file);
   if (kept?.mark === mark) return kept.size;
   let size = 0;
-  const chunks = inflate(handle, cap);
+  const chunks = await inflate(file, stats, cap);
   for (let step = await chunks.next(); !step.done; step = await chunks.next()) size += step.value.length;
   lengths.delete(file);
   lengths.set(file, { mark, size });
@@ -83,56 +93,56 @@ async function lengthOf(handle: FileHandle, file: string, stats: Stats, cap: num
 export async function openSession(file: string): Promise<SessionHandle> {
   const handle = await open(file, "r");
   if (!isCompressed(file)) return handle;
+  let stats: Stats;
   try {
-    const stats = await handle.stat();
-    const cap = Math.max(MIN_CAP, stats.size * MAX_RATIO);
-    const size = await lengthOf(handle, file, stats, cap);
-    // Reads go forward, so one pass serves them: `at` is where `chunk` starts in the decompressed bytes. A read before
-    // it starts the pass over. One read at a time, in the order asked.
-    let chunks: AsyncIterator<Buffer> | undefined;
-    let chunk: Buffer = Buffer.alloc(0);
-    let at = 0;
-    let queue: Promise<unknown> = Promise.resolve();
-    const readAt = async (buffer: Buffer, offset: number, length: number, position: number): Promise<{ bytesRead: number }> => {
-      if (!chunks || position < at) {
-        await chunks?.return?.();
-        chunks = inflate(handle, cap);
-        chunk = Buffer.alloc(0);
-        at = 0;
-      }
-      // As a file's read: the bytes asked for, fewer only at the end.
-      let bytesRead = 0;
-      while (bytesRead < length) {
-        const want = position + bytesRead;
-        if (want >= at + chunk.length) {
-          const step = await chunks.next();
-          if (step.done) break;
-          at += chunk.length;
-          chunk = step.value;
-          continue;
-        }
-        const from = want - at;
-        bytesRead += chunk.copy(buffer, offset + bytesRead, from, Math.min(chunk.length, from + length - bytesRead));
-      }
-      return { bytesRead };
-    };
-    return {
-      read(buffer, offset, length, position) {
-        const result = queue.then(() => readAt(buffer, offset, length, position));
-        queue = result.catch(() => {});
-        return result;
-      },
-      stat: async () => ({ dev: stats.dev, ino: stats.ino, size, mtimeMs: stats.mtimeMs }),
-      close: async () => {
-        await queue;
-        await chunks?.return?.();
-        await handle.close();
-      },
-    };
-  } catch (error) {
+    stats = await handle.stat();
+  } finally {
     await handle.close();
-    throw error;
   }
+  const cap = Math.max(MIN_CAP, stats.size * MAX_RATIO);
+  const size = await lengthOf(file, stats, cap);
+  // Reads go forward, so one pass serves them: `at` is where `chunk` starts in the decompressed bytes. A read before it
+  // starts the pass over. One read at a time, in the order asked.
+  let chunks: AsyncIterator<Buffer> | undefined;
+  let chunk: Buffer = Buffer.alloc(0);
+  let at = 0;
+  let queue: Promise<unknown> = Promise.resolve();
+  const readAt = async (buffer: Buffer, offset: number, length: number, position: number): Promise<{ bytesRead: number }> => {
+    if (!chunks || position < at) {
+      await chunks?.return?.();
+      chunks = undefined;
+      chunks = await inflate(file, stats, cap);
+      chunk = Buffer.alloc(0);
+      at = 0;
+    }
+    // As a file's read: the bytes asked for, fewer only at the end.
+    let bytesRead = 0;
+    while (bytesRead < length) {
+      const want = position + bytesRead;
+      if (want >= at + chunk.length) {
+        const step = await chunks.next();
+        if (step.done) break;
+        at += chunk.length;
+        chunk = step.value;
+        continue;
+      }
+      const from = want - at;
+      bytesRead += chunk.copy(buffer, offset + bytesRead, from, Math.min(chunk.length, from + length - bytesRead));
+    }
+    return { bytesRead };
+  };
+  return {
+    read(buffer, offset, length, position) {
+      const result = queue.then(() => readAt(buffer, offset, length, position));
+      queue = result.catch(() => {});
+      return result;
+    },
+    stat: async () => ({ dev: stats.dev, ino: stats.ino, size, mtimeMs: stats.mtimeMs }),
+    close: async () => {
+      await queue;
+      await chunks?.return?.();
+    },
+  };
 }
 
 /** A session file's length as its readers read it: a compressed one's decompressed. */

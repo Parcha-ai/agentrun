@@ -5,6 +5,7 @@
 // empty session. Synthetic fixtures only.
 import assert from "node:assert/strict";
 import { readFile, rm, stat, writeFile } from "node:fs/promises";
+import { randomBytes } from "node:crypto";
 import { join } from "node:path";
 import { test } from "node:test";
 import { zstdCompressSync } from "node:zlib";
@@ -134,16 +135,17 @@ test("a rollout longer than one decompressed chunk reads the same compressed: re
   assert.deepEqual([read.id, read.users], [THREAD, 3]);
 });
 
-test("a compressed file's read at any position gives the bytes the plain file has there, across decompressed chunks and back", async (t) => {
+test("a compressed file's read at any position gives the bytes the plain file has there, across decompressed chunks and back, the file mid-read", async (t) => {
   const home = await tempHome(t);
   const plain = join(home, "bytes.jsonl");
-  const bytes = Buffer.from(Array.from({ length: 700_000 }, (_, k) => k % 251));
+  // Incompressible, so the compressed file is still being read when a read goes back and the pass starts over.
+  const bytes = randomBytes(8 * 2 ** 20);
   await writeFile(plain, bytes);
   await writeFile(`${plain}.zst`, zstdCompressSync(bytes));
   const handle = await openSession(`${plain}.zst`);
   try {
     assert.equal((await handle.stat()).size, bytes.length);
-    for (const [position, length] of [[256 * 1024 - 500, 1000], [0, 64], [600_000, 200_000], [100, 300_000], [699_990, 64]]) {
+    for (const [position, length] of [[256 * 1024 - 500, 1000], [0, 64], [3 * 2 ** 20, 200_000], [100, 300_000], [5 * 2 ** 20, 1000], [10, 64], [bytes.length - 10, 64], [0, 64]]) {
       const buffer = Buffer.alloc(length);
       const { bytesRead } = await handle.read(buffer, 0, length, position);
       assert.deepEqual(buffer.subarray(0, bytesRead), bytes.subarray(position, position + length), `${length} at ${position}`);

@@ -14,7 +14,7 @@ import { BACKGROUND_CONTEXT as ctx } from "@earendil-works/chord/context";
 import { AssistantEntry, ROOT_CONVERSATION_ID, type StorageWrite, ToolResultEntry, UserEntry } from "@earendil-works/pi-durable";
 import { type EntryLike, REQUEST_COST, type RunMetrics, runMetricsOf } from "./timeline/index.js";
 import { defaultData } from "./files.js";
-import { type Answer, CACHE_SOURCES, isCompressed, openSession, sessionSize, cacheTotals, childrenOf, conversationOf, cursorSessionId, fileCache, HARNESS_OF, inOrder, type JoinedFile, type Locator, locatorKey, locatorOf, locatorParent, type LocatorSize, locatorSize, mirroredIn, mostEffortOf, ownRequests, priceRequests, READERS, readSession, type Session, SOURCE_NAMES, SOURCES, type Source, sessionKey, sessionLocators, type Turn, sessionBreaks, withSubagentCosts } from "@parcha/agentrun-import";
+import { type Answer, CACHE_SOURCES, isCompressed, openSession, cacheTotals, childrenOf, conversationOf, cursorSessionId, fileCache, HARNESS_OF, inOrder, type JoinedFile, type Locator, locatorKey, locatorOf, locatorParent, type LocatorSize, locatorSize, mirroredIn, mostEffortOf, ownRequests, priceRequests, READERS, readSession, type Session, SOURCE_NAMES, SOURCES, type Source, sessionKey, sessionLocators, type Turn, sessionBreaks, withSubagentCosts } from "@parcha/agentrun-import";
 import { type Found, hoursOf, type OpenAt, summaryLines } from "./import-summary.js";
 import { stopOnce } from "./stop-signals.js";
 import { catalogPrices, type Listed, providerModels } from "./model.js";
@@ -57,10 +57,11 @@ export async function exportRemoteHistory(
   const project=await realpath(target.project), selected:Pick<Session,'source'|'id'|'file'|'within'>[]=[], skipped=new Map<string,number>(),stamps=new Map<string,string>();
   const sourceEnv=options.env??process.env, lookups=new Map<string,unknown>();
   const skip=(reason:string)=>skipped.set(reason,(skipped.get(reason)??0)+1);
-  for(const {locator,stats:listed} of await inOrder(await sessionLocators(options.home??homedir(),target.runtime,{env:sourceEnv}),target.runtime)){
+  for(const {locator,stats:listed,size} of await inOrder(await sessionLocators(options.home??homedir(),target.runtime,{env:sourceEnv}),target.runtime)){
     const file=locator.file,stats=await fileStats(file,listed);
-    // A compressed rollout's limits go by what it decompresses to; one that does not decompress fails its metadata read.
-    const bytes=isCompressed(file)?await sessionSize(file).catch(()=>stats.size):stats.size;
+    // A compressed rollout's limits go by what it decompresses to (its reader's stat, as listed); one that does not
+    // decompress fails its metadata read.
+    const bytes=isCompressed(file)?size.bytes:stats.size;
     if(bytes>MAX_SESSION_BYTES){skip('Source session project could not be checked: file exceeds the metadata limit.');continue;}
     // Stop once a complete metadata record names its project. An opening prompt may itself be over 128 KiB;
     // the probe is bounded by the same byte limit as a remotely importable session, without scanning its secrets.
