@@ -28,7 +28,7 @@ export const FLAGS = {
   createRun: {
     options: { wait: { type: "boolean" }, timeout: { type: "string" } },
     help: [
-      ["--wait", `then wait until the run ends or waits on a person, and print it as runs wait does. A start the server answers as retryable (a run still starting) is sent again with the same body and Idempotency-Key (--idempotency-key, else one made for this command), after the wait it asks for, until --timeout (else ${REQUEST_MS / 1000} s)`],
+      ["--wait", `then wait until the run ends or waits on a person, and print it as runs wait does. A start the server answers as retryable (a run still starting), or whose connection closes before its answer, is sent again with the same body and Idempotency-Key (--idempotency-key, else one made for this command; none for a trigger_firing body, the firing being its key), after the wait it asks for, until --timeout (else ${REQUEST_MS / 1000} s)`],
       ["--timeout SECONDS", "with --wait: stop waiting after this long, exit 1 (the run goes on)"],
     ],
   },

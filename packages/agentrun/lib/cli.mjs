@@ -321,7 +321,8 @@ function unsupported(bytes) {
 
 /** One request: `{ response, bytes }`, `{ code }` once it was refused (its error on stderr), or `{ late: true }` once
  *  `signal`, when given, ended it first. With `retryable`, a refusal whose error says `retryable: true` is
- *  `{ retryAfterMs, response, bytes }` instead, nothing printed: the caller sends it again or refuses it. */
+ *  `{ retryAfterMs, response, bytes }` instead, nothing printed: the caller sends it again or refuses it; and a request
+ *  that got no answer (a connection refused or closed before it) is `{ dropped: error }`, not exit 3. */
 async function request(client, { method, path, headers, body, type, signal, retryable }) {
   try {
     const sent = new Headers(headers);
@@ -333,9 +334,13 @@ async function request(client, { method, path, headers, body, type, signal, retr
     return again === undefined ? { code: client.refused(response, bytes) } : { retryAfterMs: again, response, bytes };
   } catch (error) {
     if (signal?.aborted) return { late: true };
+    if (retryable) return { dropped: error };
     throw client.unreachable(error);
   }
 }
+
+/** A fetch failure's code that means no connection was made, so no request reached the server. */
+const NOT_CONNECTED = new Set(["ECONNREFUSED", "ENOTFOUND", "EAI_AGAIN", "EHOSTUNREACH", "ENETUNREACH"]);
 
 /** A refusal's `retry_after_ms` when its error envelope says `retryable: true` (0 when it names no wait), else undefined. */
 function retryAfterOf(bytes) {
@@ -564,15 +569,22 @@ const IDEMPOTENCY_KEY = "Idempotency-Key";
  *  by --timeout, which the wait then has what is left of, else as one of the wait's requests is. A start the server
  *  refuses with `retryable: true` (a run still starting, a busy store) is sent again with the same body and the same
  *  Idempotency-Key, after its retry_after_ms or else a capped backoff, until that bound: the server answers a retry
- *  with the run it started, never a second one. The key is --idempotency-key's, else one made once for this command. */
+ *  with the run it started, never a second one. A start whose connection closed before its answer (the server may have
+ *  taken it) is sent again the same way, after the backoff; one that reached no server is exit 3 at once. The key is
+ *  --idempotency-key's, else one made once for this command; a trigger firing's start (`trigger_firing` in the body)
+ *  gets none made, the firing being its key (createRun refuses one with it, 422, and a key given is sent as given). */
 async function startAndWait(client, req, agentId, timeout) {
   const { io } = client;
   const began = Date.now();
   const bound = timeout ?? REQUEST_MS;
   const deadline = began + bound;
-  const key = req.headers[IDEMPOTENCY_KEY] ?? randomUUID();
-  const headers = { ...req.headers, [IDEMPOTENCY_KEY]: key };
-  const again = `look for it with \`agentrun runs list --agent ${agentId}\`, or start it again with --idempotency-key ${key} to get that run rather than a second one.`;
+  const firing = req.body === undefined ? undefined : jsonOf(req.body)?.value?.trigger_firing;
+  const key = req.headers[IDEMPOTENCY_KEY] ?? (firing === undefined ? randomUUID() : undefined);
+  const headers = key === undefined ? req.headers : { ...req.headers, [IDEMPOTENCY_KEY]: key };
+  const firingId = typeof firing?.firing_id === "string" && /^[\x21-\x7e]{1,256}$/.test(firing.firing_id) ? firing.firing_id : undefined;
+  const same = key !== undefined ? "Idempotency-Key" : "trigger firing";
+  const again = `look for it with \`agentrun runs list --agent ${agentId}\`, or start it again ${key !== undefined ? `with --idempotency-key ${key}` : `with the same trigger_firing${firingId ? ` (firing ${firingId})` : ""}`} to get that run rather than a second one.`;
+  let reached = false;
   for (let tries = 1; ; tries++) {
     const left = Math.max(1, deadline - Date.now());
     const started = await request(client, { ...req, headers, retryable: true, signal: AbortSignal.timeout(timerMs(left)) });
@@ -581,10 +593,23 @@ async function startAndWait(client, req, agentId, timeout) {
       if (timeout === undefined) throw new Exit(3, said);
       return io.stderr.write(`${said}\n`), 1;
     }
+    if (started.dropped) {
+      // Only the cause's code: a fetch error's message can quote a header, the token's among them.
+      const cause = started.dropped?.cause?.code ?? started.dropped?.name;
+      if (!reached && NOT_CONNECTED.has(cause)) throw client.unreachable(started.dropped);
+      const wait = backoff(tries);
+      if (Date.now() + wait < deadline) {
+        io.stderr.write(`The connection closed before the server answered the start (${cause}); sending it again in ${wait / 1000} s with the same ${same}.\n`);
+        await pause(wait);
+        continue;
+      }
+      throw new Exit(3, `The connection closed before the server answered the start (${cause}), ${tries} tries in ${Math.round((Date.now() - began) / 1000)} s; the run may already be running: ${again}`);
+    }
+    reached = true;
     if (started.retryAfterMs !== undefined) {
       const wait = backoff(tries, started.retryAfterMs);
       if (Date.now() + wait < deadline) {
-        io.stderr.write(`The server has not started the run yet (${started.response.status}, retryable); sending the start again in ${wait / 1000} s with the same Idempotency-Key.\n`);
+        io.stderr.write(`The server has not started the run yet (${started.response.status}, retryable); sending the start again in ${wait / 1000} s with the same ${same}.\n`);
         await pause(wait);
         continue;
       }
