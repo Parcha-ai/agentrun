@@ -22,8 +22,9 @@
 //   on a later try is not taken as held: a try that committed and lost its answer also answers 412 then, so the object
 //   is read back, and it is this create's when it is these bytes. Above 16 MiB the SDK's multipart upload stages the
 //   parts and this module's own conditional complete, tried once (the SDK does not retry a complete either: a complete
-//   that landed is not there to complete again), finishes it; a complete whose answer was lost is read back the same
-//   way. An upload that made nothing is aborted. Whether a folder at the key fails a conditional PUT was not probed:
+//   that landed is not there to complete again), finishes it; a complete whose answer was lost, or that answered 200
+//   with an <Error> body (S3 sends the status before the complete is done), is read back the same way, and one whose
+//   body is PreconditionFailed is held. An upload that made nothing is aborted. Whether a folder at the key fails a conditional PUT was not probed:
 //   the Workspace looks for one first (archil.ts writeNew).
 // - A ranged read is the S3 Range header, which the SDK has no option for: it is a plain GET of
 //   <S3 endpoint>/<disk>/<key> with the same Bearer key and a Range header, tried again on a 429, a 5xx or a failed
@@ -426,7 +427,8 @@ class SdkArchilDisk implements ArchilDisk {
   }
 
   /** CompleteMultipartUpload with If-None-Match: *, tried once: a complete that landed is not there to complete again. One
-   *  whose answer was lost (a failed connection, a 5xx) is read back: made when the object is these bytes. */
+   *  whose answer was lost (a failed connection, a 5xx) is read back: made when the object is these bytes. S3 can answer
+   *  a complete 200 with its error in the body: a PreconditionFailed body is held, any other is read back like a 5xx. */
   async #completeNew(key: string, uploadId: string, parts: readonly { readonly partNumber: number; readonly etag: string }[], body: Uint8Array): Promise<boolean> {
     const xml = `<?xml version="1.0" encoding="UTF-8"?><CompleteMultipartUpload>${parts.map(({ partNumber, etag }) => `<Part><PartNumber>${partNumber}</PartNumber><ETag>${escapeXml(etag)}</ETag></Part>`).join("")}</CompleteMultipartUpload>`;
     let response: Response;
@@ -436,11 +438,13 @@ class SdkArchilDisk implements ArchilDisk {
       if (!(error instanceof RedirectRefused) && (await this.#holds(key, body).catch(() => false))) return true;
       throw error;
     }
-    const words = await response.text().catch(() => "");
-    if (response.ok) return true;
-    if (response.status === 412) return false;
-    if (transient(response.status) && (await this.#holds(key, body).catch(() => false))) return true;
-    return this.#after(new S3CallError("CompleteMultipartUpload (If-None-Match: *)", response.status, response.statusText, words));
+    // A 200 whose body was cut off is a lost answer too: S3 sends the status before it knows how the complete went.
+    const words = await response.text().catch(() => undefined);
+    const failedIn200 = response.ok && (words === undefined || /<Error[\s>]/.test(words));
+    if (response.ok && !failedIn200) return true;
+    if (response.status === 412 || (failedIn200 && /<Code>PreconditionFailed<\/Code>/.test(words ?? ""))) return false;
+    if ((failedIn200 || transient(response.status)) && (await this.#holds(key, body).catch(() => false))) return true;
+    return this.#after(new S3CallError("CompleteMultipartUpload (If-None-Match: *)", response.status, response.statusText, words ?? ""));
   }
 
   /** Whether the object at `key` is `body`, byte for byte: one byte past its length is asked for, so a longer object is
