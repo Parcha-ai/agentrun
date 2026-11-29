@@ -186,6 +186,15 @@ export const answerOf = (timeline: readonly TimelineEvent[]): string | null => {
   return row && rows.lastIndexOf(row) > asked ? row.text ?? null : null;
 };
 
+/** The row holding the answer a cut run's last turn wrote: the newest answer row after the last message the run took (as
+ *  answerOf bounds a completed run's), else (a response cut at its length) the newest text that turn said. A run opened
+ *  again whose follow-up was cut serves that follow-up's text, never the answer an earlier turn finished. */
+const cutTurnRowOf = (timeline: readonly TimelineEvent[]): TimelineEvent | undefined => {
+  const rows = withoutFeedbackRounds(timeline);
+  const turn = rows.slice(rows.findLastIndex((r) => isMessageRow(r) && r.agent_label === null && r.text !== null) + 1);
+  return turn.findLast((r) => r.kind === "final_answer" && r.agent_label !== LEARNING_LABEL) ?? turn.findLast((r) => r.kind === "text_block" && r.agent_label !== LEARNING_LABEL);
+};
+
 /** A failed run's error from its row (its own words are the summary; the store keeps no code or detail apart). A run
  *  its cap ended once its cost passed it (the kernel's overCapEnd) is code spend_cap_reached, its message the words after
  *  the code, as main served it, `limit` `usd`; one that reached its limit of requests on free models (freeCeilingEnd) is
@@ -866,11 +875,10 @@ async function viewOfRun(store: Store, runId: string, deps: ViewDeps, run: Store
   // response that crossed the cap was answered and billed, so its text is the run's answer, cut as it came. So does a run
   // whose answer was cut at the model's output limit, or at the output its cap left (loop-contract's cutAnswerEnd): the
   // model wrote it and never finished, and the run still reads failed in the cut's words, so it is never taken for done.
-  // Its answer is the newest answer row, else (a response cut at its length) the newest text it said; never the row's
-  // summary, which holds the cap's or the cut's words.
+  // Its answer is its last turn's (cutTurnRowOf), never the row's summary, which holds the cap's or the cut's words.
   const keepsCut = status === "failed" && (overCapMessage(row.summary ?? null) !== undefined || cutAnswerEnd(row.summary));
   // A text the timeline cut at its cap is read whole from the journal and served as an answer row is (wholeAnswerFor).
-  const capRow = keepsCut && !unshown ? (run.rows.findLast((r) => r.kind === "final_answer" && r.agent_label !== LEARNING_LABEL) ?? run.rows.findLast((r) => r.kind === "text_block" && r.agent_label !== LEARNING_LABEL)) : undefined;
+  const capRow = keepsCut && !unshown ? cutTurnRowOf(run.rows) : undefined;
   let capAnswer = capRow?.text ?? null;
   if (capRow?.kind === "text_block" && capAnswer !== null && (capAnswer.length >= CAPS.text || capAnswer.endsWith("...") || capAnswer === "[redacted]")) {
     const whole = (await runTimeline(store, runId, BACKGROUND_CONTEXT, { settled: true, caps: { text: Number.POSITIVE_INFINITY } })).find((r) => r.id === capRow.id)?.text;
