@@ -279,6 +279,8 @@ test("two runners on one store claim under their own names; SIGTERM hands the he
   const ofA = Object.keys(held).find((id) => held[id] === "runner-a");
   a.child.kill("SIGTERM");
   assert.deepEqual(await a.exited, { code: 0, signal: null }, "runner-a closed on SIGTERM");
+  // Its stop says the signal, the one run it drains and its --drain-timeout, once, as the server's stop does.
+  assert.deepEqual(a.err.filter((line) => line.includes(": stopping")), ["agentrun-serve runner: SIGTERM: stopping, draining 1 run for up to 0 s"], JSON.stringify(a.err));
   assert.equal((await read())[ofA], null, "its run was handed back as it closed, not left to its lease");
   const c = runnerChild(t, ["--data", dir, "--loops", "1"], { ...model, AGENTRUN_RUNNER_NAME: "runner-c" });
   await c.line(READY);
@@ -304,7 +306,7 @@ test("a SIGTERM during the runner's start (it already claims runs) is its own st
   const script = [
     `const { runnerMain } = await import(${JSON.stringify(new URL("../dist/runner/main.js", import.meta.url).href)});`,
     `const held = async (process) => { for (let i = 0; i < 1000 && process.runner.held().length === 0; i++) await new Promise((r) => setTimeout(r, 10)); console.log("held " + process.runner.held().map((c) => c.runId).join(",")); };`,
-    `const code = await runnerMain(["--data", ${JSON.stringify(dir)}, "--name", "runner-early"], process.env, { started: async (started) => { await held(started); process.kill(process.pid, "SIGTERM"); await new Promise((r) => setTimeout(r, 500)); } });`,
+    `const code = await runnerMain(["--data", ${JSON.stringify(dir)}, "--name", "runner-early", "--drain-timeout", "2s"], process.env, { started: async (started) => { await held(started); process.kill(process.pid, "SIGTERM"); await new Promise((r) => setTimeout(r, 500)); } });`,
     `console.log("exit " + code);`,
     `process.exit(code);`,
   ].join("\n");
@@ -314,12 +316,16 @@ test("a SIGTERM during the runner's start (it already claims runs) is its own st
   // A child a regression keeps alive is ended with the test, its pipes closed.
   endsWithTest(t, child, exiting);
   const out = [];
+  const err = [];
   createInterface({ input: child.stdout }).on("line", (line) => out.push(line));
+  createInterface({ input: child.stderr }).on("line", (line) => err.push(line));
   const exited = await exiting;
   assert.deepEqual(exited, { code: 0, signal: null }, `closed by its own stop, not ended by the signal: ${JSON.stringify(out)}`);
   assert.ok(out.includes("held run-held"), `it held the run when the stop came: ${JSON.stringify(out)}`);
   assert.ok(out.includes("Runner runner-early stopping: a stop came during its start"), JSON.stringify(out));
   assert.ok(!out.some((line) => READY.test(line)), "never said ready: it was stopping");
+  // The kept signal is said once, by name, with the run it held and its bound, as a stop after the start says it.
+  assert.deepEqual(err.filter((line) => line.includes(": stopping")), ["agentrun-serve runner: SIGTERM: stopping, draining 1 run for up to 2 s"], JSON.stringify(err));
   // Its close handed the run back: no runner holds it.
   const store = await openSqliteStore({ dataDir: dir, role: "server" });
   try {
