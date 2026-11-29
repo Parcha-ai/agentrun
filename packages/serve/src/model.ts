@@ -10,7 +10,7 @@ import { pathToFileURL } from "node:url";
 import type { ModelCost, Provider, ProviderStreams } from "@earendil-works/pi-ai";
 import type { Wire } from "@parcha/agentrun-kernel";
 import type { ThinkingLevelMap } from "./port-models.js";
-import { DEFAULT_HARNESS, PLAN_HARNESSES } from "./harness.js";
+import { DEFAULT_HARNESS, HARNESS_MODEL_ENV, PLAN_HARNESSES } from "./harness.js";
 import { builtinHarness, factsOf, HARNESS_MODULES_ENV, HARNESS_RECIPES_ENV, HARNESS_TABLE_ENV, type HarnessEntry, harnessIds, harnessOf } from "./harness-table.js";
 import type { Revision } from "./agent-rows.js";
 import { gatewayBase, modelGatewayBase } from "./provider.js";
@@ -60,11 +60,6 @@ const TIER_ENV: Record<Tier, string> = { fast: "AGENT_MODEL_FAST", default: "AGE
 /** The model `env` names for `tier` of its own (AGENT_MODEL_FAST, AGENT_MODEL_STRONG; AGENT_MODEL for the default), or
  *  undefined when it names none: a tier the host has no model of, whose request runs on the run's own model. */
 export const tierModelOf = (env: NodeJS.ProcessEnv, tier: Tier): string | undefined => env[TIER_ENV[tier]] || undefined;
-/** The variable that names a harness's own default, read like a tier's: before AGENT_MODEL for a revision of that harness
- *  that names no model, so a host whose default is one the harness's own catalog does not list (a gateway's Claude model,
- *  for codex) runs it on one it does. Its price is `<variable>_PRICE` (gatewayPrices). A fixed table: a variable named from
- *  a harness id could read AGENT_MODEL_API_KEY as a model. */
-export const HARNESS_MODEL_ENV: Readonly<Record<string, string>> = { codex: "AGENT_MODEL_CODEX" };
 /** The default `env` names for `harness` of its own (HARNESS_MODEL_ENV), or undefined. */
 export const harnessModelOf = (env: NodeJS.ProcessEnv, harness: string): string | undefined => (Object.hasOwn(HARNESS_MODEL_ENV, harness) ? env[HARNESS_MODEL_ENV[harness]!] : undefined) || undefined;
 /** The model ids this host configures (each tier's and each harness's own), which go to a gateway as configured. */
