@@ -370,3 +370,36 @@ test("race show LABEL --wait with more runs than one page under the label never 
   const json = await agentrun(["race", "show", "w", "--wait", "--json"]);
   assert.equal(JSON.parse(json.out).more, true);
 });
+
+/** A hosted server's refusal of run-create fields it does not carry (its 422 field_not_carried, by field). */
+const NOT_CARRIED = { status: 422, body: { error: { code: "input_invalid", message: "This field is not carried here.", details: { reason: "field_not_carried" }, fields: [{ field: "labels", reason: "not_set_up_here", message: "This field is not carried here." }] } } };
+
+test("race start asks each lane's run on its agent's current revision, naming none: the agent was just made, and a server that carries no revision field still starts it", { timeout: 60_000 }, async (t) => {
+  const { seen, agentrun } = await fake(t, async (method, path, body) => {
+    const read = served(method, path);
+    if (read) return read;
+    if (method === "POST" && path === "/agents") return { status: 201, body: { agent_id: body.definition.id, revision: "rv" } };
+    if (method === "POST" && path.endsWith("/runs")) return "revision" in body ? { status: 422, body: { error: { code: "input_invalid", message: "This field is not carried here.", fields: [{ field: "revision", reason: "not_allowed" }] } } } : { status: 201, body: { run_id: `run-${path}`, status: "queued" } };
+    return { status: 404, body: {} };
+  });
+  const out = await agentrun(["race", "start", "--lane", "pi/a", "--lane", "pi/b", "--task", "x", "--label", "fake-rev"]);
+  assert.equal(out.code, 0, out.err);
+  const runs = seen.filter((r) => r.method === "POST" && r.path.endsWith("/runs"));
+  assert.equal(runs.length, 2);
+  for (const run of runs) assert.ok(!("revision" in run.body), JSON.stringify(run.body));
+});
+
+test("a lane's refusal names the fields the server refused, by name and reason, in the printed lane and on stderr", { timeout: 60_000 }, async (t) => {
+  const { agentrun } = await fake(t, async (method, path, body) => {
+    const read = served(method, path);
+    if (read) return read;
+    if (method === "POST" && path === "/agents") return { status: 201, body: { agent_id: body.definition.id, revision: "rv" } };
+    if (method === "POST" && path.endsWith("/runs")) return NOT_CARRIED;
+    return { status: 200, body: {} };
+  });
+  const out = await agentrun(["race", "start", "--lane", "pi/a", "--lane", "pi/b", "--task", "x", "--label", "fake-fields"]);
+  assert.equal(out.code, 1, out.err);
+  const printed = JSON.parse(out.out);
+  assert.equal(printed.lanes[0].error, "input_invalid: This field is not carried here. (labels: not_set_up_here)");
+  assert.match(out.err, /^Lane 1 \(pi\/a\) did not start: input_invalid: This field is not carried here\. \(labels: not_set_up_here\)$/m);
+});
