@@ -1215,6 +1215,7 @@ export interface components {
     details?: {
       reason: "server_lost_at_launch" | "server_lost_at_setup";
     };
+    limit?: "usd" | "requests";
   };
   RunErrorCode: "run_failed" | "moderated" | "agent_not_runnable" | "needs_connection" | "needs_reconnect" | "connection_revoked" | "output_invalid" | "spend_cap_reached" | "wall_clock_timeout" | "input_expired" | "internal" | "computer_unavailable" | "runner_refused";
   RunFile: {
@@ -3665,6 +3666,7 @@ export interface operations {
       }[];
       corrections: number;
       dropped_lines: number;
+      correction_applies: "now" | "after_revise" | "waits" | null;
       problems: {
         rule: string;
         path?: string;

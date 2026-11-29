@@ -5322,7 +5322,15 @@ round on the agent's learning, whatever its harness:
   promotion check judges a replay of the run against its recorded answer as the correction changes it, the agent's
   answer counted wrong: only the fast model's verdict, asked with the correction, says a draft agrees, never equal
   answers alone. With no such verdict (no fast model, or its request failed) that input is unjudged, since a message may
-  be a question or thanks rather than a correction.
+  be a question or thanks rather than a correction. A correction merged after a learned workflow was promoted holds it:
+  the next run it would serve goes to the agent, which reads the correction, and that run's end asks the workflow's one
+  revise under the run's own cap (none when the cap can't cover it; the next run tries again). The revision serves once
+  its replay check passes. Once one claim holds it, no claim serves it, two claims at once included. A run launched
+  before a correction merged and not started yet reads the agent's learning again at its first claim, so its
+  `# Learned` and the revise it asks carry the correction. The run that kept the correction says when it applies
+  (`correction_applies`), about the revision a run of its job would be served: `now`, from the next run, when no learned
+  workflow answers the job; `after_revise`; or `waits`, when the workflow's one revise was asked already or a revision of
+  it is still in its check.
 - Its job, when a compile is due: once the agent has its `learning.compile_after` completed runs (20 by default) and no
   learned workflow, or once per hold of one its promotion held, the server asks the same session one more turn, under
   the fixed request id `learn-reflect-<run id>` and the origin `reflect`, so a server that restarts mid-turn asks again
@@ -5817,10 +5825,11 @@ back to answer), so the note tells the model what is left no later than its tool
 
 A capped run also stops calling tools before its cap stops it. It keeps back enough to answer: one typical step (its own
 answers' typical cost) and one final answer at its least, as the cap prices the main model's next request. Once what it
-has spent, plus what is still out (each in-flight model request at the lesser of its hold and one typical step + the
-least answer, plus, while any is out, one typical step + the least answer for the conversation waiting on it, never
-more than every hold at worst case; every other hold at worst case, a paid step's and a browser session's open reserve
-included), leaves less than that, the run's tool gate
+has spent, plus what is still out (each request in flight in any of the run's sessions, its own model's, a paid tool
+call's or a decision's, at the lesser of its hold and one typical step + the least answer, plus, while any is out, one
+typical step + the least answer for the conversation waiting on it, never more than their holds at worst case; a step
+that stays held at its hold: a browser session's open reserve, and a pending paid step, such as a queued job whose call
+has returned and whose quoted hold is close to what it bills), leaves less than that, the run's tool gate
 refuses every call a model makes, in every conversation of the run, on every harness, before any setting or approval
 is read, with one fixed text: "Budget nearly spent: stop calling tools and answer now from what you have." A call that
 would open a child conversation is refused the same way, so no new one starts. Nothing in flight is cut: a child still
@@ -6017,8 +6026,8 @@ burns. So a run has a limit on those requests: 60, or `AGENTRUN_FREE_MODEL_REQUE
 else refuses the server's start and the runner's). ChatGPT-plan requests and [Ollama's](#on-this-machines-ollama) don't count. Capabilities'
 `limits.free_model_requests` says it, and the console says "free model: up to 60 requests" beside the cap of an agent
 on a free model. A run may make that many; the next is not sent, and the run ends `failed` as one its
-cap ends, its error `spend_cap_reached`: "Not sent: this run reached its 60-request limit for free models." (the number
-is the limit). No raise lifts it, and it holds capped or not, on every harness: pi, claude-agent, codex, opencode and a
+cap ends, its error `spend_cap_reached`, `limit` `requests` (a dollar cap's end says `limit` `usd`): "Not sent: this run
+reached its 60-request limit for free models." (the number is the limit). No raise lifts it, and it holds capped or not, on every harness: pi, claude-agent, codex, opencode and a
 workflow's agent nodes. Every such request of the run counts, its own model's, its subagents', its side calls' (a
 compaction, a title), and one a crash cut, which is booked at $0, a known cost; a paid request, a paid tool call and a
 workflow's decision never count, and are never refused by it. The count is read from the run's booking records at each

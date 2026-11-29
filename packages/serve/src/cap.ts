@@ -5,6 +5,10 @@ import { compactionAnswers, type EntryLike, REQUEST_COST, REQUEST_COST_LATE, REQ
 
 /** How a request the cap refused begins its error, which the server ends the run with. */
 export const SPEND_CAP_REACHED = "spend_cap_reached";
+/** Which limit ended a run its error names spend_cap_reached (a failed run's `error.limit`): its dollar cap (`usd`), or its
+ *  limit of requests on free models (`requests`: the server's free_model_requests, or the agent's max_requests). */
+export const CAP_LIMITS = ["usd", "requests"] as const;
+export type CapLimit = (typeof CAP_LIMITS)[number];
 /** How near two dollar figures are the same figure: a sum a float puts a hair past the cap (0.0028 + 0.3072 is
  *  0.31000000000000005) is the cap, and fits it. A raise must be above a run's cap by more (runs.ts). */
 export const CAP_TOLERANCE = 1e-9;

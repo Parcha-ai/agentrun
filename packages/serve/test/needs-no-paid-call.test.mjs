@@ -101,6 +101,7 @@ test("a box that lacks a program the agent needs: the run fails with no model re
   assert.deepEqual(usage.lines.filter((line) => line.meter === "model" || line.meter === "tools"), [], "/usage: no model or tool line");
   assert.equal(view.status, "failed", JSON.stringify(view.error));
   assert.equal(view.error.code, "run_failed", JSON.stringify(view.error));
+  assert.equal("limit" in view.error, false, "only a spend_cap_reached end names a limit");
   assert.match(view.error.message, /lacks hyperframes, which the agent needs \(computer\.needs\), so nothing ran\./);
   assert.deepEqual(box.execs.map(checked), [["hyperframes"]], "the box was asked, once");
   assert.deepEqual(box.released, ["c1"], "the box was let go");

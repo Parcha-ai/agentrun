@@ -142,3 +142,22 @@ test('a pi session whose session record names no id is exported under the id its
  assert.deepEqual(exported.skipped,[]);
  assert.deepEqual(exported.sessions.map(s=>s.id),[sessionId(7)]);
 });
+
+test('a Codex rollout Codex compressed (.jsonl.zst) is checked and exported as its plain one; one that does not decompress is reported',async t=>{
+ const { zstdCompressSync }=await import('node:zlib');
+ const exported=async (compress)=>{
+  const f=await fixture(t),target={...f.target,runtime:'codex'};
+  const file=codexSession(f.home,f.project,1,{prompt:'Compressed rollout request.'});
+  if(compress){const old=statSync(file).mtime;writeFileSync(`${file}.zst`,compress(readFileSync(file)));utimesSync(`${file}.zst`,old,old);await fs.rm(file);}
+  const preview=await exportRemoteHistory(target,{...f.options,preview:true});
+  return {preview,sessions:preview.total?(await exportRemoteHistory(target,{...f.options,inventory:preview.inventory})).sessions:[]};
+ };
+ const plain=await exported(undefined);
+ assert.equal(plain.preview.total,1);assert.equal(plain.sessions[0].turns[0].text,'Compressed rollout request.');
+ const packed=await exported((bytes)=>zstdCompressSync(bytes));
+ assert.deepEqual(packed.preview.skipped,[]);assert.equal(packed.preview.total,1,'the compressed rollout is a candidate');
+ assert.deepEqual(packed.sessions,plain.sessions,'and exports as its plain rollout');
+ const cut=await exported((bytes)=>{const z=zstdCompressSync(bytes);return z.subarray(0,z.length>>1);});
+ assert.equal(cut.preview.total,0);
+ assert.match(cut.preview.skipped.map(s=>s.reason).join('\n'),/project could not be checked: unreadable metadata/i);
+});
