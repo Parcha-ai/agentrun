@@ -53,7 +53,7 @@ export function parallelExtractBilled(json: unknown): number | undefined {
   let urls = 0;
   for (const item of usage as unknown[]) {
     const { name, count } = (item ?? {}) as { name?: unknown; count?: unknown };
-    if (typeof name !== "string" || !name.startsWith("sku_extract") || typeof count !== "number" || !Number.isInteger(count) || count < 0) return undefined;
+    if (typeof name !== "string" || !name.startsWith("sku_extract_") || typeof count !== "number" || !Number.isInteger(count) || count < 0) return undefined;
     urls += count;
   }
   return urls;

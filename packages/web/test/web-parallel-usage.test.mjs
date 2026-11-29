@@ -78,6 +78,7 @@ test("a page read is charged the URL Parallel's usage bills; a usage this server
   assert.equal(await charged([{ name: "sku_extract_excerpts", count: 3 }]), LIST, "more than the hold: the hold");
   assert.equal(await charged([{ name: "sku_search", count: 1 }]), LIST, "a SKU other than an extract's: the hold");
   assert.equal(await charged([{ name: "sku_extract_excerpts", count: 0 }, { name: "sku_new_thing", count: 0 }]), LIST, "a SKU this server doesn't know, even at 0: the hold, never $0");
+  for (const name of ["sku_extraction", "sku_extract"]) assert.equal(await charged([{ name, count: 0 }]), LIST, `${name}, outside the sku_extract_ family, at 0: the hold`);
   assert.equal(await charged([{ name: "sku_extract_excerpts", count: 0.5 }]), LIST, "a count that is not whole: the hold");
   assert.equal(await charged([{ name: "sku_extract_excerpts" }]), LIST, "no count: the hold");
   assert.equal(await charged([null]), LIST, "an item that is no SKU: the hold");
