@@ -13,10 +13,14 @@ const STARTING = (retryAfterMs) => ({
   error: { code: "unavailable", reason: "run_starting", message: "The run is still starting. Retry with the same Idempotency-Key.", retryable: true, retry_after_ms: retryAfterMs, request_id: "req_1" },
 });
 
-/** A loopback server whose POST /agents/a1/runs answers each start with `answers[i]` (`{status, body}`), the last kept,
- *  and whose run r1 has completed. `starts` lists each start: its Idempotency-Key, its body's bytes and when it came. */
+/** A loopback server whose POST /agents/a1/runs answers each start with `answers[i]` (`{status, body}`, or `{drop: true}`:
+ *  the run is started, then the connection closed before any answer), the last kept, and whose run r1 has completed.
+ *  A start's run is keyed as the server keys it: by its Idempotency-Key, or a trigger firing's start by its firing, which
+ *  takes no key (422, as createRun refuses one); a key or firing seen before answers the run it started. `starts` lists
+ *  each start: its Idempotency-Key, its body's bytes and when it came; `runs` every run started. */
 async function hosted(t, answers) {
   const starts = [];
+  const runs = new Map();
   const json = (res, status, body) => res.writeHead(status, { "content-type": "application/json" }).end(JSON.stringify(body));
   const prefix = `/${randomBytes(8).toString("hex")}`;
   const server = createServer((req, res) => {
@@ -26,9 +30,19 @@ async function hosted(t, answers) {
       const chunks = [];
       req.on("data", (chunk) => chunks.push(chunk));
       return void req.on("end", () => {
-        starts.push({ key: req.headers["idempotency-key"], body: Buffer.concat(chunks), at: Date.now() });
-        const { status, body } = answers[Math.min(starts.length - 1, answers.length - 1)];
-        json(res, status, body);
+        const key = req.headers["idempotency-key"];
+        const body = Buffer.concat(chunks);
+        starts.push({ key, body, at: Date.now() });
+        const firing = JSON.parse(body.toString("utf8")).trigger_firing;
+        if (firing !== undefined && key !== undefined) {
+          return void json(res, 422, { error: { code: "input_invalid", message: "A run for a trigger firing is keyed by the firing, and a second start answers its run: send it without Idempotency-Key.", retryable: false, fields: [{ field: "trigger_firing", reason: "not_allowed" }] } });
+        }
+        const answer = answers[Math.min(starts.length - 1, answers.length - 1)];
+        if (answer.status !== undefined && answer.status !== 202) return void json(res, answer.status, answer.body);
+        const dedupe = firing !== undefined ? `firing:${firing.firing_id}` : key !== undefined ? `key:${key}` : `none:${starts.length}`;
+        if (!runs.has(dedupe)) runs.set(dedupe, `r${runs.size + 1}`);
+        if (answer.drop) return void req.socket.destroy();
+        json(res, 202, { ...answer.body, run_id: runs.get(dedupe) });
       });
     }
     if (url.pathname === "/runs/r1/timeline") {
@@ -40,10 +54,13 @@ async function hosted(t, answers) {
   });
   await new Promise((resolve) => server.listen(0, "127.0.0.1", resolve));
   t.after(() => (server.closeAllConnections(), server.close()));
-  return { base: `http://127.0.0.1:${server.address().port}${prefix}/v2`, starts };
+  return { base: `http://127.0.0.1:${server.address().port}${prefix}/v2`, starts, runs };
 }
 
 const start = (base, ...args) => cli(ENV, ["runs", "start", "a1", "--body", BODY, "--wait", ...args, "--base-url", base], { timeout: 45_000 });
+const FIRING_BODY = JSON.stringify({ input: { content: "What is the answer?" }, trigger_firing: { trigger_id: "trg_1", firing_id: "fir_7" } });
+const startFiring = (base, ...args) => cli(ENV, ["runs", "start", "a1", "--body", FIRING_BODY, "--wait", ...args, "--base-url", base], { timeout: 45_000 });
+const DROPPED = { drop: true };
 const ACCEPTED = { status: 202, body: { run_id: "r1", status: "queued", state: "working", poll_after_ms: 10 } };
 
 test("a start answered 503 run_starting is sent again under the same Idempotency-Key and body, after retry_after_ms, and the one run is waited for", { timeout: 60_000 }, async (t) => {
@@ -91,4 +108,72 @@ test("a refusal the server does not mark retryable fails at once: one attempt", 
     assert.ok(Date.now() - began < 5_000, "it fails at once");
     assert.match(failed.err, new RegExp(refusal.body.error.message), "the server's error is on stderr");
   }
+});
+
+test("a trigger firing's start carries no Idempotency-Key, its firing being its key, and a retryable 503 is retried with none", { timeout: 60_000 }, async (t) => {
+  const server = await hosted(t, [{ status: 503, body: STARTING(300) }, ACCEPTED]);
+  const done = await startFiring(server.base, "--timeout", "20");
+  assert.equal(done.code, 0, `exit 0 once the retried firing start is accepted: ${done.err}`);
+  assert.equal(server.starts.length, 2, "the retryable 503 was retried");
+  assert.deepEqual(server.starts.map((s) => s.key), [undefined, undefined], "no attempt carries an Idempotency-Key");
+  assert.ok(server.starts[1].body.equals(server.starts[0].body), "the retry's body is byte-equal to the first start's");
+  assert.equal(server.runs.size, 1, "one run, for the firing");
+
+  // A key given with a firing goes to the server as given, which refuses it (422, not retryable): one attempt.
+  const keyed = await hosted(t, [ACCEPTED]);
+  const refused = await startFiring(keyed.base, "--idempotency-key", "k-given-2", "--timeout", "20");
+  assert.equal(refused.code, 1, `the server's 422 stands: ${refused.err}`);
+  assert.deepEqual(keyed.starts.map((s) => s.key), ["k-given-2"], "the given key is sent, once");
+  assert.match(refused.err, /send it without Idempotency-Key/);
+});
+
+test("a start whose connection closes before its answer is sent again under the same key, and the one run it started is waited for", { timeout: 60_000 }, async (t) => {
+  for (const given of [[], ["--idempotency-key", "k-given-3"]]) {
+    const server = await hosted(t, [DROPPED, ACCEPTED]);
+    const done = await start(server.base, ...given, "--timeout", "20");
+    assert.equal(done.code, 0, `exit 0 once the start sent again is answered: ${done.err}`);
+    assert.equal(done.json().status, "completed");
+    assert.equal(server.starts.length, 2, "the dropped start was sent again");
+    assert.equal(server.starts[1].key, server.starts[0].key, "under the first start's Idempotency-Key");
+    if (given.length) assert.equal(server.starts[0].key, "k-given-3");
+    assert.ok(server.starts[1].body.equals(server.starts[0].body), "with a byte-equal body");
+    assert.equal(server.runs.size, 1, "one run: the second start answered the run the first one started");
+  }
+  const firing = await hosted(t, [DROPPED, ACCEPTED]);
+  const fired = await startFiring(firing.base, "--timeout", "20");
+  assert.equal(fired.code, 0, `a firing's dropped start is sent again too: ${fired.err}`);
+  assert.deepEqual(firing.starts.map((s) => s.key), [undefined, undefined]);
+  assert.equal(firing.runs.size, 1);
+});
+
+test("a start whose connection always closes before its answer exits non-zero once the budget is spent, naming the key or the firing", { timeout: 60_000 }, async (t) => {
+  const server = await hosted(t, [DROPPED]);
+  const gave = await start(server.base, "--timeout", "3");
+  assert.notEqual(gave.code, 0, "no answer within --timeout: non-zero");
+  assert.ok(server.starts.length >= 2, `the start was sent again, ${server.starts.length} sent`);
+  const keys = new Set(server.starts.map((s) => s.key));
+  assert.equal(keys.size, 1, "every attempt carries the same Idempotency-Key");
+  const [key] = keys;
+  assert.ok(gave.err.includes(`--idempotency-key ${key}`), `the words name the key: ${gave.err}`);
+  assert.match(gave.err, /may already be running/);
+  assert.equal(gave.out, "");
+
+  const firing = await hosted(t, [DROPPED]);
+  const fired = await startFiring(firing.base, "--timeout", "3");
+  assert.notEqual(fired.code, 0);
+  assert.ok(firing.starts.every((s) => s.key === undefined), "a firing's attempts carry no key");
+  assert.match(fired.err, /fir_7/, `the words name the firing: ${fired.err}`);
+  assert.doesNotMatch(fired.err, /--idempotency-key/, "and no key to start it with");
+  assert.match(fired.err, /may already be running/);
+});
+
+test("a server never reached is exit 3 at once, as before: no start was taken", { timeout: 60_000 }, async () => {
+  const closed = createServer();
+  await new Promise((resolve) => closed.listen(0, "127.0.0.1", resolve));
+  const { port } = closed.address();
+  await new Promise((resolve) => closed.close(resolve));
+  const began = Date.now();
+  const nowhere = await start(`http://127.0.0.1:${port}/v2`, "--timeout", "20");
+  assert.equal(nowhere.code, 3, nowhere.err);
+  assert.ok(Date.now() - began < 5_000, "it does not wait out --timeout");
 });
