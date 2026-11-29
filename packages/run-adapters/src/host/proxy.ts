@@ -706,6 +706,39 @@ export const MODEL_STALL_MS = 240_000;
 export const LOCAL_MODEL_STALL_MS = 30 * 60_000;
 /** The code of the proxy's answer to a request it stopped because the provider sent nothing for its stall bound. */
 export const MODEL_STALLED = "model_stalled";
+/** The model id a body forwarded to the provider names (its `model`), or "" when it names none or does not parse. */
+const forwardedModelOf = (sent: string): string => {
+  try {
+    const model = (JSON.parse(sent) as { model?: unknown }).model;
+    return typeof model === "string" ? model : "";
+  } catch {
+    return "";
+  }
+};
+/** The code of the proxy's answer to a request whose provider refused its model (modelRefusalOf). */
+export const MODEL_REFUSED = "model_refused";
+/** The words of that answer: the model and the provider's status, never the provider's body (a gateway's JSON, its user
+ *  id), so the run's events, its error and its log carry this server's words alone. */
+export const modelRefusedWords = (model: string, status: number): string => `the model provider does not serve ${model} (HTTP ${status}): name a model it serves`;
+/** Whether a provider's error answer refuses the request's model: a 400 or 404 whose JSON `error` (or the body itself)
+ *  names `model` as the parameter it refuses, has the code model_not_found, or whose message names one of `models` (the
+ *  ids this request asked for and sent, never another's), as OpenRouter's "<id> is not a valid model ID" does. Read by
+ *  its fields first; its message only for an id the request itself carried. */
+export function modelRefusalOf(status: number, body: string, models: readonly string[]): boolean {
+  if (status !== 400 && status !== 404) return false;
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(body);
+  } catch {
+    return false;
+  }
+  if (!parsed || typeof parsed !== "object") return false;
+  const top = parsed as Record<string, unknown>;
+  const error = (top.error && typeof top.error === "object" ? top.error : top) as Record<string, unknown>;
+  if (error.param === "model" || error.code === "model_not_found" || error.type === "model_not_found") return true;
+  const message = typeof error.message === "string" ? error.message : "";
+  return models.some((model) => model.length > 0 && message.includes(model));
+}
 /** How long the client of an event stream goes with nothing written before this proxy writes it a keepalive comment
  *  (KEEPALIVE): a client's own transport may drop a stream that sends nothing for 5 minutes (Claude Code's does, whatever
  *  its own idle wait) and ask again, so on a stall bound longer than that (a local model's) each request would be new and
@@ -1778,14 +1811,17 @@ export async function startModelProxy(options: ModelProxyOptions, key: string): 
       // An error no retry mends (ProviderPolicy.finalError, a plan's limit reached): its client is answered the policy's
       // words at refusedStatus, a status it never asks again on, in place of the provider's. It was not paid: booked as
       // the provider's error answer is, at nothing.
-      if (!upstream.ok && policy.finalError) {
+      // A refusal of the request's model is one too, whatever the policy (modelRefusalOf): its client is answered this
+      // proxy's words naming the model, so the provider's body (a gateway's JSON, its user id) never reaches the run.
+      if (!upstream.ok && (policy.finalError || upstream.status === 400 || upstream.status === 404)) {
         const text = await upstream.text();
         let final: { message: string; code: string } | undefined;
         try {
-          final = policy.finalError(upstream.status, text);
+          final = policy.finalError?.(upstream.status, text);
         } catch (error) {
           say(`model proxy (${policy.id}): whether an error answer is final could not be read`, { error: String((error as Error)?.message ?? error).slice(0, 200) });
         }
+        if (!final && modelRefusalOf(upstream.status, text, [asked, forwardedModelOf(sent)])) final = { message: modelRefusedWords(asked, upstream.status), code: MODEL_REFUSED };
         if (final) say(`model proxy (${policy.id}): the provider's error answer ends the run`, { status: upstream.status, code: final.code });
         // The body read is decoded: passed on, it carries no encoding or length of the provider's.
         const headers = new Headers(upstream.headers);

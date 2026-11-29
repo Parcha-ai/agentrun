@@ -161,6 +161,9 @@ const PLAN_LIMIT_CODE = "plan_limit_reached";
 /** The code of the model proxy's answer to a request it stopped because the provider sent nothing for its stall bound (the
  *  kernel's MODEL_STALLED): its words are the run's error as they are. */
 const MODEL_STALLED_CODE = "model_stalled";
+/** The code of the model proxy's answer to a request whose provider refused its model (the kernel's MODEL_REFUSED): its
+ *  words, which name the model and never carry the provider's body, are the run's error as they are. */
+const MODEL_REFUSED_CODE = "model_refused";
 
 /** The model proxy's own answer in pi's error for a request (`type` "agentrun_proxy"), its code and words, read by its
  *  fields after the HTTP status pi-ai puts first (proxyCapRefusal says the two forms), or as the whole error when it came
@@ -1075,10 +1078,10 @@ function createProjector(options: TimelineOptions) {
       const round = metered === "continued" && answers.has(conv) ? answers.get(conv) : entry.id;
       if (metered !== "continued") answers.set(conv, entry.id);
       if (message.stopReason === "error") {
-        // A ChatGPT plan's limit reached, or a request stopped for its provider's silence (the model proxy's own answer, by
-        // its code), reads in its own words alone.
+        // A ChatGPT plan's limit reached, a request stopped for its provider's silence, or one whose model its provider
+        // refused (the model proxy's own answer, by its code), reads in its own words alone.
         const proxied = proxyAnswerOf(message.errorMessage);
-        const own = proxied?.code === PLAN_LIMIT_CODE || proxied?.code === MODEL_STALLED_CODE ? proxied.message : undefined;
+        const own = proxied?.code === PLAN_LIMIT_CODE || proxied?.code === MODEL_STALLED_CODE || proxied?.code === MODEL_REFUSED_CODE ? proxied.message : undefined;
         const why = redactedWhy(own || (str(message.errorMessage) ?? "unknown error"));
         // One with no price of its own (a provider's refusal sends none) is a cost unknown, never $0: the provider may
         // still bill it (run-adapters answeredUnpriced). Its row says so, as the usage row counts it "not priced".
