@@ -263,6 +263,57 @@ test("a claim on an Archil mount whose sync.json can't be emptied fails in serve
   assert.doesNotMatch(error.message, /is away/, "Archil's own words are the log's");
 });
 
+// A kept computer attached again pulls its folder whole from the disk (pullFolder), which lists it first. A listing
+// Archil fails is the disk's: said on the disk's side in Archil's sentence, Archil's own words on one runner log line,
+// and the claim passes those words on, never the computer provider's.
+test("a kept computer whose folder's listing Archil fails (401, 503) fails the claim in Archil's sentence, never its computer provider's; Archil's words on one runner log line, the key cut", async () => {
+  const KEY = ["ghp_", "z".repeat(36)].join("");
+  for (const [status, code, cls, sentence] of [
+    [401, "Unauthorized", "key", "Archil refused its key. Check the Archil key in Settings."],
+    [503, "ServiceUnavailable", "down", "Archil couldn't be reached. Try again, or pick another place in Settings."],
+  ]) {
+    const disk = new FakeArchilDisk();
+    disk.files.set(`${ROOT}/notes.md`, Buffer.from("kept"));
+    disk.listPage = async () => { throw new FakeDiskError(status, code, `listing ${ROOT} refused for this account; auth ${KEY}`); };
+    const lines = [];
+    const tell = { runId: "r1", log: (line) => void lines.push(line) };
+    const workspace = archilWorkspace(disk, ROOT, { tell });
+    const computer = loopback(scratch());
+    const released = [];
+    const hello = { protocol: "0.2", version: "0", os: "linux", kind: "linux", arch: "amd64", groups: DAYTONA_SANDBOX.groups };
+    const kept = claim(() => assert.fail("a kept computer is attached, not launched"), async () => ({ id: computer.id, client: computer.client, readBack: computer.readBack, groups: DAYTONA_SANDBOX.groups, hello, release: async () => void released.push(computer.id), epoch: EPOCH }));
+    const resolved = await resolveComputer(DAYTONA, 2, KINDS, kept);
+    const error = await resolved.start({ ...startOf(workspace), tell }).then(() => undefined, (thrown) => thrown);
+    assert.ok(error, `${status}: the claim fails`);
+    assert.equal(error.code, "computer_unavailable", `${status}: ${error.message}`);
+    assert.ok(error.message.startsWith("Daytona could not start a sandbox computer: the run's folder could not be kept on its disk: "), `${status}: the disk's failure, not the computer's: ${error.message}`);
+    assert.ok(error.message.includes(sentence), `${status}: Archil's sentence in ${JSON.stringify(error.message)}`);
+    assert.doesNotMatch(error.message, /Daytona (?:refused|couldn't|says|answered)|Daytona key/, `${status}: never the computer provider's sentence`);
+    for (const leak of [KEY, "for this account", ROOT]) assert.ok(!error.message.includes(leak), `${status}: no ${JSON.stringify(leak)} in ${JSON.stringify(error.message)}`);
+    assert.equal(lines.length, 1, `${status}: one runner log line for the one failure: ${JSON.stringify(lines)}`);
+    assert.ok(lines[0].startsWith(`run r1 files: ${cls}: `) && lines[0].includes("refused for this account"), `${status}: ${lines[0]}`);
+    assert.ok(!lines[0].includes(KEY), `${status}: the key-shaped string is cut from the log line: ${lines[0]}`);
+    assert.deepEqual(released, [computer.id], `${status}: the kept computer is let go`);
+  }
+});
+
+// A key on the disk no synced folder takes (one that is no relative path) is serve's own refusal, naming its fix: at a
+// new computer's claim, where the folder is listed before anything is rented, it is said as it is, never as Archil's.
+test("a key on the disk that no synced folder takes refuses a new computer's claim in serve's own words, naming the fix; nothing is logged as Archil's", async () => {
+  const disk = new FakeArchilDisk();
+  disk.files.set(`${ROOT}/a\\b`, Buffer.from("x"));
+  const lines = [];
+  const tell = { runId: "r1", log: (line) => void lines.push(line) };
+  const side = claim(() => loopback(scratch()));
+  const resolved = await resolveComputer(DAYTONA, 2, KINDS, side);
+  const error = await resolved.start({ ...startOf(archilWorkspace(disk, ROOT, { tell })), tell }).then(() => undefined, (thrown) => thrown);
+  assert.ok(error, "the claim fails");
+  assert.equal(error.code, "computer_unavailable");
+  assert.equal(error.message, `A Daytona sandbox can't hold this run's folder: the run's folder on the disk holds ${JSON.stringify("a\\b")}, which holds a backslash, so it can't be synced: rename or remove it.`);
+  assert.deepEqual(side.launched, [], "nothing rented");
+  assert.deepEqual(lines, [], "nothing logged as a provider's failure");
+});
+
 const ARCH = { x64: "amd64", arm64: "arm64" }[process.arch];
 const DAEMON = fileURLToPath(new URL(`../../computer/dist/computerd-linux-${ARCH}`, import.meta.url));
 const userns = spawnSync("unshare", ["-Ur", "unshare", "-n", "true"]).status === 0;
