@@ -36,7 +36,7 @@ export const FLAGS = {
     options: { wait: { type: "boolean" }, timeout: { type: "string" } },
     help: [
       ["--wait", `then wait until the run ends or waits on a person, and print it as runs wait does. A start the server answers as retryable (a run still starting, a busy store, a server restarting) or as 409 idempotency_in_progress, or whose connection closes before its answer, is sent again with the same body and Idempotency-Key (--idempotency-key, else one made for this command; none for a trigger_firing body, the firing being its key), after the wait it asks for (retry_after_ms, else Retry-After, else 2 s), until --timeout (else ${START_MS / 1000} s); past that it exits 1, naming the key, and the run when the server named one`],
-      ["--timeout SECONDS", `with --wait: stop waiting after this long, exit 1 (the run goes on). No start is sent past it, but the answer to one already sent is waited for up to ${START_ANSWER_MS / 1000} s, so the run it made is named`],
+      ["--timeout SECONDS", `with --wait: stop waiting after this long, exit 1 (the run goes on). No start is sent past it, but the answer to one already sent is waited for until ${START_ANSWER_MS / 1000} s after the command began when --timeout is shorter, so the run it made is named`],
     ],
   },
   sendMessage: {
@@ -215,8 +215,18 @@ function turnOf({ message, mark }) {
  *  prints the run as it is (read once more, briefly; else as last read, if it was) and exits 1, the run going on.
  *  With `turn` (`{ message, mark }`, turnOf), only an end or a wait on a person that comes with or after that message's
  *  row counts: a server that took a message may go on answering the ended run, its last answer final, until the
- *  message's turn starts. */
-export async function waitRun(client, runId, timeoutMs, turn) {
+ *  message's turn starts. With `unnamed` (a function), the caller holds a run it has not named (a start's): it is
+ *  called before a read the server refuses, or one that reaches no server, ends the wait, so the run is named. */
+export async function waitRun(client, runId, timeoutMs, turn, unnamed) {
+  try {
+    return await waitFor(client, runId, timeoutMs, turn, (code) => (unnamed?.(), code));
+  } catch (error) {
+    unnamed?.();
+    throw error;
+  }
+}
+
+async function waitFor(client, runId, timeoutMs, turn, failed) {
   const id = encodeURIComponent(runId);
   const deadline = timeoutMs === undefined ? Infinity : Date.now() + Math.ceil(timeoutMs);
   const reached = { yes: false };
@@ -225,7 +235,7 @@ export async function waitRun(client, runId, timeoutMs, turn) {
   let last;
   const late = async () => {
     const run = await getJson(client, `/runs/${id}`, reached, Date.now() + LAST_READ_MS);
-    if (run.code !== undefined) return run.code;
+    if (run.code !== undefined) return failed(run.code);
     const seen = run.value ?? last;
     if (seen !== undefined) client.print(seen);
     const again = `agentrun runs wait ${runId}${turn?.message === undefined ? "" : ` --message ${turn.message}`}`;
@@ -238,14 +248,14 @@ export async function waitRun(client, runId, timeoutMs, turn) {
     const waitMs = first ? 0 : Math.min(MAX_WAIT_MS, Math.ceil(left));
     const got = await getJson(client, `/runs/${id}/timeline?after=${after}&wait_ms=${waitMs}`, reached, deadline);
     if (got.late) return late();
-    if (got.code !== undefined) return got.code;
+    if (got.code !== undefined) return failed(got.code);
     const page = got.value;
     after = page.next_after;
     const ended = (status) => (TERMINAL.has(status) && page.final) || PERSON.has(status);
     if (ours(page, ended(page.status)) && ended(page.status)) {
       const run = await getJson(client, `/runs/${id}`, reached, deadline);
       if (run.late) return late();
-      if (run.code !== undefined) return run.code;
+      if (run.code !== undefined) return failed(run.code);
       last = run.value;
       // A message can reopen the run between the two reads: then it is waited for again.
       if (ended(run.value.status)) return settle(client, run.value, runId);
