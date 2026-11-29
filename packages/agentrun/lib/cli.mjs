@@ -200,13 +200,18 @@ function targetOf(values, env) {
   }
   const stale = record && `The server recorded in ${recordFile} (pid ${record.pid}) is not running; start it with \`npx @parcha/agentrun\` or set AGENTRUN_BASE_URL.`;
   const local = baseOf(record?.base_url ?? DEFAULT_BASE_URL, `base_url in ${recordFile}`);
-  const base = values["base-url"] !== undefined ? baseOf(values["base-url"], "--base-url")
-    : env.AGENTRUN_BASE_URL !== undefined ? baseOf(env.AGENTRUN_BASE_URL, "AGENTRUN_BASE_URL")
-    : config.base_url !== undefined ? baseOf(config.base_url, `base_url in ${configFile}`)
-    : local;
+  // The setting that names the address, and how to name another with it: what a refusal points at.
+  const named = values["base-url"] !== undefined ? { setting: "--base-url", fix: "pass --base-url the server's address" }
+    : env.AGENTRUN_BASE_URL !== undefined ? { setting: "AGENTRUN_BASE_URL", fix: "set AGENTRUN_BASE_URL to the server's address" }
+    : config.base_url !== undefined ? { setting: `base_url in ${configFile}`, fix: "sign in to the right server with `agentrun login --to URL`" }
+    : undefined;
+  const base = named ? baseOf(values["base-url"] ?? env.AGENTRUN_BASE_URL ?? config.base_url, named.setting) : local;
   // The config's token goes only to the API base its address names, by the same rule: kept with or without /v2, the
   // same server. apiBase changes no origin, so a token never reaches another one.
   let token = env.AGENTRUN_API_KEY || (config.base_url && base === apiBase(config.base_url) ? config.api_key : undefined);
+  // Where the key came from, for what a 401 tells the caller to do: a new key set in AGENTRUN_API_KEY, or a new sign-in
+  // (the config's). The local server's own token is neither.
+  const keyFrom = env.AGENTRUN_API_KEY ? "env" : token ? "config" : undefined;
   const isLocal = base === local;
   if (isLocal && record && !alive(record.pid)) throw new Exit(3, stale);
   // Only here, on the local server's own address, is AGENTRUN_TOKEN sent; another address takes AGENTRUN_API_KEY or the
@@ -215,11 +220,19 @@ function targetOf(values, env) {
   if (!token) {
     throw new Exit(4, isLocal
       ? `No token: AGENTRUN_API_KEY is not set and ${join(data, ".token")} does not exist; ${START}.`
-      : `No token for ${base}: set AGENTRUN_API_KEY.`);
+      : `No token for ${base}: sign in to it with \`agentrun login --to ${base}\`, or set AGENTRUN_API_KEY to an API key for it.`);
   }
   if (BAD_HEADER.test(token)) throw new Exit(4, "The API key is not a valid header value (it holds a line break, a control character or a character outside Latin-1).");
-  return { base, token, unreachable: isLocal && record ? stale : undefined };
+  // A server that isn't this machine's, not reached: its address and the setting that named it, never advice to start
+  // one here.
+  const far = !isLocal && named ? (code) => `Cannot reach the server at ${base} (${code}), the address ${named.setting} names. Check this machine's network, or ${named.fix}.` : undefined;
+  return { base, token, keyFrom, far, unreachable: isLocal && record ? stale : undefined };
 }
+
+/** What the CLI adds to a 401 for a key the caller gave (keyFrom: AGENTRUN_API_KEY or the config's): the key was refused,
+ *  why it may be, and how to get one that works. Never the key. */
+const keyRefused = (target) =>
+  `The server at ${target.base} refused the API key (401): it is not a valid key there, or it was revoked or has expired. ${target.keyFrom === "env" ? "Make a new key and set AGENTRUN_API_KEY to it." : `Make a new key and sign in again: agentrun login --to ${target.base}`}`;
 
 async function readBody(value, stdin) {
   if (value === "-") {
@@ -301,13 +314,18 @@ function clientOf(target, io) {
       return fetch(`${target.base}${path}`, { method, signal, headers: sent, ...(body !== undefined ? { body } : {}) });
     },
     // Only the cause's code: a fetch error's message can quote a header, the token's among them.
-    unreachable: (error) => new Exit(3, target.unreachable ?? `Cannot reach the server at ${target.base} (${error?.cause?.code ?? error?.name}); ${START}.`),
+    unreachable: (error) => {
+      const code = error?.cause?.code ?? error?.name;
+      return new Exit(3, target.unreachable ?? target.far?.(code) ?? `Cannot reach the server at ${target.base} (${code}); ${START}.`);
+    },
     refused(response, bytes) {
       // A 501 is no refusal: the server does not offer the operation here. Its error's JSON says so, with the capability
       // that is off when it names one; exit 5.
       if (response.status === 501) return io.stderr.write(`${JSON.stringify(unsupported(bytes))}\n`), refusalExit(501);
       io.stderr.write(bytes.length ? bytes : `${response.status} ${response.statusText}`);
       if (!bytes.length || bytes.at(-1) !== 10) io.stderr.write("\n");
+      // The server's answer stays first and whole; the CLI's own line follows it.
+      if (response.status === 401 && target.keyFrom) io.stderr.write(`${keyRefused(target)}\n`);
       return refusalExit(response.status);
     },
     print: (value) => io.stdout.write(`${io.stdout.isTTY ? JSON.stringify(value, null, 2) : JSON.stringify(value)}\n`),
