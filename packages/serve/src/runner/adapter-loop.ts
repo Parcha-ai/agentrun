@@ -21,7 +21,7 @@ import { createModels } from "@earendil-works/pi-ai/models";
 import { type Conversation, type ConversationId, type ConversationRetryPolicy, type ConversationStreamOptions, createRegistry, defineDoc, type EntryId, Harness, LiveDoc, ROOT_CONVERSATION_ID, ToolTask, type Tx } from "@earendil-works/pi-durable";
 import { type AdapterFacts, type AdapterSession, type AgentAdapter, type BeforeRequest, type HostTool, type ModelBooking, modelPortFor, type NestedCalls, type NoteRequest, type OwnCalls, type Refusal, RUNNER_RECORDS, type SessionRecord, type SessionSpec, sessionSpendOf, turnCostOf } from "@parcha/agentrun-kernel";
 import type { KernelHooks, ToolCall } from "./conformance/subject.js";
-import { type AnswerData, type ApprovalPrice, ASK_PERSON_WAITING, type AskData, type BudgetData, type CallEndData, type CallStartData, type CallStatus, capNowOf, endedAnswer, type EndData, type JobEndData, KINDS, MESSAGE_SENT_AGAIN, type MessageData, type RaiseData, type ToolCalls, toolCalls, withdrawnAnswers } from "./journal-kinds.js";
+import { type AnswerData, type ApprovalPrice, ASK_PERSON_WAITING, type AskData, type BudgetData, type CallEndData, type CallStartData, type CallStatus, capNowOf, endedAnswer, type EndData, type JobEndData, KINDS, MESSAGE_SENT_AGAIN, type MessageData, type RaiseData, type ToolCalls, type TurnStop, toolCalls, withdrawnAnswers } from "./journal-kinds.js";
 import { turnEndedOnAsk } from "../store-reads/journal.js";
 import { CAP_REFUSED, CAP_WRAPUP, COMPUTER_NOTE, endsTurn, HOST_PHASE, MESSAGE_ORIGIN, type MessageOrigin, originOf, REQUEST_ENDED, REQUEST_STARTED, RUN_RESUMED } from "../timeline/index.js";
 import { raiseFollowUpId } from "../run-view.js";
@@ -73,7 +73,7 @@ import type { ParkCause } from "../workspace/computer-kept.js";
 import type { ScriptComputer } from "../workspace/run-tools.js";
 import { COMPUTER_HANDOVER_KIND, COMPUTER_HOLD_KIND } from "../computer-commands.js";
 import { journalSessions } from "./sessions.js";
-import { DECISION_SESSION, FIT_TOLERANCE, freeLimitNearest, freeRequestsIn, freeWrapUpDue, freeWrapUpWords, localRequestsIn, noteFor, overCapEnd, overCapOf, paidRefusal, type PricedRequest, requestFigures, runCap, SERVER_NOTE_LABEL, typicalCost, wrapUpWords, type RunCap, type RunCapOptions, type RunDecisions, type RunTools, TOOL_SESSION } from "@parcha/agentrun-kernel/kernel/cap";
+import { DECISION_SESSION, FIT_TOLERANCE, freeLimitNearest, freeRequestsIn, freeWrapUpDue, freeWrapUpWords, localRequestsIn, noteFor, overCapEnd, overCapOf, paidRefusal, type PricedRequest, requestFigures, runCap, SERVER_NOTE_LABEL, SPEND_CAP_REACHED, typicalCost, wrapUpWords, type RunCap, type RunCapOptions, type RunDecisions, type RunTools, TOOL_SESSION } from "@parcha/agentrun-kernel/kernel/cap";
 import { PORT_PROVIDER, portModels, type PortModels, tierProvider } from "../port-models.js";
 
 /** The run's cap's config, as its spec gives it: the kernel runCap's options but its sessions (the loop's own), and
@@ -647,6 +647,16 @@ export function bookingOfAnswer(records: readonly SessionRecord[], given: Readon
 
 /** How often a park's wait for the calls beside it (siblingsSettled) reads whether they ended. */
 const SIBLINGS_POLL_MS = 50;
+/** A host's refusal of a model request as the turn's stop (CliRecord.refusedRequest): its code (`kind` when the caller
+ *  knows it better), else `refused`, and the cap's figures as numbers. The step's name and basis are words: left out. */
+function turnStopOf(refusal: Refusal, kind?: string): TurnStop {
+  const figures = refusal.figures;
+  return {
+    kind: kind ?? refusal.code ?? "refused",
+    ...(figures ? { spentUsd: figures.spentUsd, ...(figures.heldUsd === undefined ? {} : { heldUsd: figures.heldUsd }), needsUsd: figures.needsUsd, leastCapUsd: figures.leastCapUsd } : {}),
+  };
+}
+
 /** A host check's refusal as the cap's rule reads it (AdapterRunSpec.cap.park). */
 const refusalOf = (refusal: Refusal) => ({ message: refusal.refuse, forGood: refusal.forGood ?? true, ...(refusal.figures ? { figures: refusal.figures } : {}) });
 
@@ -668,6 +678,10 @@ interface CliRecord {
   input(text: string, origin: MessageOrigin, opens?: boolean): Promise<void>;
   /** The turn in flight is over (KINDS.turnEnd): written once its last text is on the record. */
   turnEnded(status: "completed" | "failed" | "interrupted", error?: string): Promise<void>;
+  /** The host refused the model's request (the loop's beforeRequest), before the harness hears of it: what the model said
+   *  before it is written now, and what the harness says from here to the turn's end is no model's
+   *  (Claude Code writes the proxy's 400 as an assistant message), so it is never written. The turn's end carries `stop`. */
+  refusedRequest(stop: TurnStop): Promise<void>;
   /** Whether a turn the record opened has not ended: the run's end closes it in its own commit (writeEnd). */
   openTurn(): boolean;
   /** A message that opened a finished run again (a reopen's follow-up, request id `requestId`): its own person entry, or
@@ -809,6 +823,9 @@ async function openCliRecord(harness: Harness, journal: Gate["journal"], context
     ends.set(callId, { status: "interrupted" });
   }
   let text = "";
+  /** The host refused a request of the model's in this turn (refusedRequest): the turn's stop. A refusal parks the run or
+   *  ends it, so none of the turn's requests is admitted after it. */
+  let stopped: TurnStop | undefined;
   /** A model message was written at a request's start (flushSaid) and no other flush has come since. */
   let flushedAtRequest = false;
   /** The end-of-run turn's answer while that turn runs (answering), else undefined: its last message, as pi's answer is,
@@ -839,7 +856,9 @@ async function openCliRecord(harness: Harness, journal: Gate["journal"], context
   return {
     onEvent(event) {
       if (event.type === "text") {
-        if (answer === undefined) text += event.delta;
+        if (answer === undefined) {
+          if (stopped === undefined) text += event.delta;
+        }
         else {
           if (answerCut) answer = "";
           answerCut = false;
@@ -860,6 +879,12 @@ async function openCliRecord(harness: Harness, journal: Gate["journal"], context
     },
     flushText,
     flushSaid: () => (answer === undefined && text.trim() !== "" ? flushText(undefined, true) : Promise.resolve()),
+    refusedRequest: (stop) => {
+      // What was said is taken now (flushText reads it at once), so the harness's words after this are never in it.
+      const said = flushText();
+      stopped = stop;
+      return said.catch(() => undefined);
+    },
     person: (input, opens = true) =>
       inTurn(async () => {
         if (personWritten) return;
@@ -901,12 +926,17 @@ async function openCliRecord(harness: Harness, journal: Gate["journal"], context
         if (origin) await startsTurn({ entry: { kind: KINDS.input, data: { origin } as unknown as JsonValue, model: [{ role: "user", content: input, timestamp: now() }] } });
         else await startsTurn({ kind: KINDS.message, data: { role: "person", text: input } });
       }),
-    turnEnded: (status, error) =>
-      inTurn(async () => {
+    turnEnded: (status, error) => {
+      // Taken now, as the turn ends: a request admitted after this is the next turn's.
+      const stop = stopped;
+      stopped = undefined;
+      return inTurn(async () => {
         if (turnsOpen === 0) return;
-        await harness.commit((tx) => tx.appendEntry(root.id, { kind: KINDS.turnEnd, data: { status, ...(error === undefined ? {} : { error }) } as unknown as JsonValue }), context);
+        const why = stop ? { stop } : error === undefined ? {} : { error };
+        await harness.commit((tx) => tx.appendEntry(root.id, { kind: KINDS.turnEnd, data: { status, ...why } as unknown as JsonValue }), context);
         turnsOpen -= 1;
-      }),
+      });
+    },
     openTurn: () => turnsOpen > 0,
     async sending(commandId) {
       let again = false;
@@ -2274,6 +2304,11 @@ function adapterLoop(specOf: (claim: Claim, run: AdapterRun) => AdapterRunSpec |
           if (answer && "refuse" in answer && reflecting) learningRefused ??= answer;
           else if (answer && "refuse" in answer) {
             refused = answer;
+            // A request of the session's own answers refused: no model answers it, so what its harness writes of the refusal
+            // from here is never the model's message. Marked now, before the harness reads the refusal, and what the model said before
+            // it is on the record before the pause. One over the cap
+            // (overCap) is the cap's too.
+            if (!request.side && !request.unanswered && request.host === undefined) await cliRecord?.refusedRequest(turnStopOf(answer, over ? SPEND_CAP_REACHED : undefined));
             await pauseAt(answer);
           }
           return answer;
