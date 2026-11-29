@@ -226,7 +226,12 @@ function targetOf(values, env) {
   // A server that isn't this machine's, not reached: its address and the setting that named it, never advice to start
   // one here.
   const far = !isLocal && named ? (code) => `Cannot reach the server at ${base} (${code}), the address ${named.setting} names. Check this machine's network, or ${named.fix}.` : undefined;
-  return { base, token, keyFrom, far, unreachable: isLocal && record ? stale : undefined };
+  // The key's source by name, and the file that holds it when one does (`agentrun whoami`): never the key.
+  const source = keyFrom === "env" ? { key: "AGENTRUN_API_KEY", file: null }
+    : keyFrom === "config" ? { key: "agentrun login", file: configFile }
+    : record && !record.token_file ? { key: "AGENTRUN_TOKEN", file: null }
+    : { key: "this machine's server token", file: join(data, ".token") };
+  return { base, token, keyFrom, source, far, unreachable: isLocal && record ? stale : undefined };
 }
 
 /** What the CLI adds to a 401 for a key the caller gave (keyFrom: AGENTRUN_API_KEY or the config's): the key was refused,

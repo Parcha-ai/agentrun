@@ -1745,6 +1745,14 @@ Send a `webhook.test` message now, once, and say how it went.
 
 Route: `POST /settings/webhook/test`.
 
+## whoami
+
+### `agentrun whoami`
+
+Say which server the CLI talks to and where its key comes from, once that server takes the key.
+
+Route: `GET /agents?limit=1, to check the key`.
+
 ## workflows
 
 ### `agentrun workflows validate`
