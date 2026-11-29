@@ -1002,6 +1002,31 @@ test("agentrun deploy whose locked agent answers 404 or 410 under this sign-in (
   assert.match(result.err, /is not on .* for this sign-in: it was deleted there, or it is another workspace's\. Nothing was written/);
 });
 
+test("agentrun deploy --agent new or --agent ID whose locked agent answers 403, 404 or 410 under this sign-in never calls that agent gone: it is not on the target for this sign-in (deleted there, or another workspace's), and the deploy goes on with the agent --agent names", { timeout: 120_000 }, async (t) => {
+  const AGENT_ID = "agt_other_workspace";
+  const PICKED = "agt_picked_here";
+  for (const status of [403, 404, 410]) {
+    for (const picked of ["new", PICKED]) {
+      // Hosted answers another workspace's agent as it answers a made-up id. The upload is refused (501), so the
+      // deploy stops right after it has said what it makes of the lock's agent, with nothing made.
+      const target = await fakeTarget(t, {
+        [`GET /agents/${AGENT_ID}`]: [status, { error: { code: status === 403 ? "forbidden" : "not_found", message: "This workspace has no run or agent with that id." } }],
+        [`GET /agents/${PICKED}`]: [200, { agent_id: PICKED, revision: "rev_9" }],
+        "POST /templates/import": [501, { error: { message: "Uploads are off here.", capability: "template_uploads" } }],
+      });
+      const { dir, env } = scratch();
+      const pkg = folder(dir);
+      mkdirSync(join(pkg, ".agentrun"), { recursive: true });
+      writeFileSync(join(pkg, ".agentrun", "deploy.json"), `${JSON.stringify({ target: target.base, agent_id: AGENT_ID, revision_id: "rev_1", package_sha256: null, deployed_at: new Date().toISOString() })}\n`);
+      const result = await cli(env, ["deploy", pkg, "--to", target.base, "--yes", "--agent", picked], { AGENTRUN_API_KEY: "not-a-secret" });
+      const said = `${status} --agent ${picked}: ${result.err}`;
+      assert.doesNotMatch(result.err, /\bgone\b/, said);
+      assert.match(result.err, new RegExp(`The agent ${AGENT_ID} that .* names is not on .* for this sign-in: it was deleted there, or it is another workspace's\\. --agent ${picked} picks the agent this deploy is for, and the lock names it after\\.`), said);
+      assert.ok(target.seen.includes("POST /templates/import"), `the deploy went on to the upload: ${said}`);
+    }
+  }
+});
+
 /** The CLI signed in to `base` with `token` (its config file, 0600): how it reaches an install it does not run. */
 /** --pause-source's last word when a schedule there was left running: after the deploy's own line, naming the install. */
 function unpausedSaid(err, base) {
