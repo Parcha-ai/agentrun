@@ -124,12 +124,14 @@ export const ADD_A_KEY = `add a model key in Settings → Model keys, or set ${[
 /** Whether a ChatGPT sign-in here would give `harness` its model, where it wants a key now: `signed_out` (none yet) or
  *  `expired` (sign in again). None where it would not: a harness that needs a key whatever the plan (PLAN_HARNESSES), a
  *  server that cannot sign in (a runner, a faux model), one behind serve's gateway (its model is the gateway's), one
- *  signed in, or one whose own default (harnessModelOf) or AGENT_MODEL names a key's model the harness runs (hostModel
- *  keeps it signed in or not). */
+ *  signed in, or one whose first default the harness runs (its own, harnessModelOf, else AGENT_MODEL: settingsModel's
+ *  order) is a key's model (hostModel keeps it signed in or not). */
 export function planWouldRun(env: NodeJS.ProcessEnv, harness: string): "signed_out" | "expired" | undefined {
   const plan = planOf(env);
   if (!plan || env[FAUX_ENV] || env.AGENT_MODEL_BASE_URL || !PLAN_HARNESSES.includes(harness) || plan.state === "signed_in") return undefined;
-  if ([harnessModelOf(env, harness), env.AGENT_MODEL].some((named) => named && !named.startsWith(`${PLAN_PROVIDER}/`) && harnessRuns(env, named, harness))) return undefined;
+  // The default the harness takes, in settingsModel's order: a ChatGPT model named first keeps the sign-in's offer.
+  const first = [harnessModelOf(env, harness), env.AGENT_MODEL].find((named) => named && harnessRuns(env, named, harness));
+  if (first && !first.startsWith(`${PLAN_PROVIDER}/`)) return undefined;
   return plan.state;
 }
 
