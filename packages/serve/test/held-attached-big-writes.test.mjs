@@ -177,8 +177,8 @@ test("in a run's own process with no computer, web_save of a file past the frame
   const url = "https://lists.example.org/uk-sanctions.csv";
   const saved = await webSave({ url, path: "lists/uk.csv" }, run.ws, netOf({ [url]: () => new Response(bytes, { status: 200, headers: { "content-type": "text/csv" } }) }));
   assert.equal(saved.ok, true, JSON.stringify(saved));
-  const puts = run.disk.calls.filter((call) => call.op === "putObject" && call.key === `${ROOT}/lists/uk.csv`);
-  assert.deepEqual(puts.map((call) => call.size), [bytes.length], "put once, whole, on the disk");
+  const made = run.disk.calls.filter((call) => (call.op === "putObject" || call.op === "createObject") && call.key === `${ROOT}/lists/uk.csv`);
+  assert.deepEqual(made.map((call) => [call.op, call.size]), [["createObject", bytes.length]], "made once, whole, on the disk, by its create that never replaces");
   assert.deepEqual(run.computer.calls, [], "no computer was asked anything");
 });
 
