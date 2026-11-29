@@ -237,7 +237,9 @@ function snapshotStore(run, { entries = [], submissions = [], launch, rounds = 0
     computerIntervals: { forRun: async () => (reads.push("intervals"), intervals) },
   };
   const outside = new Proxy({}, { get: (_, key) => { throw new Error(`read outside the snapshot: ${String(key)}`); } });
-  const store = new Proxy(outside, { get: (target, key) => (key === "snapshot" ? (read) => read(inside) : target[key]) });
+  // `origin` is the store's identity, no read of it (store.ts Store.origin): what a reader keeps per store (a run's held
+  // values, store-reads/journal.ts servedSince) is keyed by it, outside any snapshot.
+  const store = new Proxy(outside, { get: (target, key) => (key === "snapshot" ? (read) => read(inside) : key === "origin" ? store : target[key]) });
   return { store, reads };
 }
 const ENDED = Date.UTC(2026, 10, 19, 10, 0, 0);
@@ -316,8 +318,9 @@ test("served, a name on a line is cut of the server's secrets, as the run's trac
   const { servedRunUsage } = await import("../dist/run-usage.js");
   const secret = "sk-planted-0123456789abcdef";
   const { store } = snapshotStore(ended(), { entries: [...keys(), ...reported(7, 1, `acme/${secret}`, 0.01, usage(10, 1))] });
-  // The cut reads the run's row outside the snapshot, as the trace's does.
-  const served = new Proxy(store, { get: (target, key) => (key === "runs" ? { get: async () => ended(), launch: async () => { throw new StoreLaunchMissing("run_1"); } } : target[key]) });
+  // The cut reads the run's row outside the snapshot, as the trace's does, and the messages sent to it (run-cut.ts: what
+  // a person said to it is held): none here.
+  const served = new Proxy(store, { get: (target, key) => (key === "runs" ? { get: async () => ended(), launch: async () => { throw new StoreLaunchMissing("run_1"); } } : key === "commands" ? async () => [] : target[key]) });
   const read = await servedRunUsage({ serverSecrets: () => [secret] }, served, "run_1");
   assert.equal(read.lines.length, 1);
   assert.ok(!JSON.stringify(read).includes(secret), "the secret is not served");
@@ -337,7 +340,7 @@ test("served, a browser session's words are cut of the server's secrets too: its
   const secret = "sk-planted-session-0123456789";
   const ending = e(0, "agentrun.browser_session_ended", { tag: "t1", provider: "browserbase", provider_session_id: `sess-${secret}`, started_at: "2026-11-19T10:00:00.000Z", ended_at: "2026-11-19T10:01:00.000Z", release_reason: `closed ${secret}`, provider_record: { started_at: secret, ended_at: null, proxy_bytes: 12 }, provider_record_status: "read" });
   const { store } = snapshotStore(ended(), { entries: [...keys(), ...reported(7, 1, "m", 0.01, usage(10, 1)), ending] });
-  const served = new Proxy(store, { get: (target, key) => (key === "runs" ? { get: async () => ended(), launch: async () => { throw new StoreLaunchMissing("run_1"); } } : target[key]) });
+  const served = new Proxy(store, { get: (target, key) => (key === "runs" ? { get: async () => ended(), launch: async () => { throw new StoreLaunchMissing("run_1"); } } : key === "commands" ? async () => [] : target[key]) });
   const read = await servedRunUsage({ serverSecrets: () => [secret] }, served, "run_1");
   assert.equal(read.browser_sessions.length, 1);
   assert.ok(!JSON.stringify(read).includes(secret), "the secret is not served");
@@ -424,7 +427,7 @@ test("served, a computer's words are cut of the server's secrets: a secret plant
   const secret = "sk-planted-computer-0123456789";
   const intervals = [interval(`sbx-${secret}`, { gpuType: `gpu-${secret}`, gpuCount: 2, kind: `k-${secret}` })];
   const { store } = snapshotStore(ended(), { entries: [...keys(), ...reported(7, 1, "m", 0.01, usage(10, 1))], intervals });
-  const served = new Proxy(store, { get: (target, key) => (key === "runs" ? { get: async () => ended(), launch: async () => { throw new StoreLaunchMissing("run_1"); } } : target[key]) });
+  const served = new Proxy(store, { get: (target, key) => (key === "runs" ? { get: async () => ended(), launch: async () => { throw new StoreLaunchMissing("run_1"); } } : key === "commands" ? async () => [] : target[key]) });
   const read = await servedRunUsage({ serverSecrets: () => [secret] }, served, "run_1");
   assert.equal(read.computer_intervals.length, 1);
   assert.ok(!JSON.stringify(read).includes(secret), "the secret is not served");

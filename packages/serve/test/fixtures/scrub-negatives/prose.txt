@@ -70,3 +70,10 @@ The key insight: the cache key is the request's path plus its query. Press any k
 The model used 12,840 input tokens and 911 output tokens. The tokenizer splits "unbelievable" into three tokens.
 ### commit-revert-mention
 This reverts the change that logged the bearer token's length; the length alone was not useful.
+### colon-word-then-mark
+password: required! Please try again with the one from the vault.
+token: forgotten? then reset it from the settings page.
+password: expired. Please reset it before the next sign-in.
+Password: Required! Please fill it in.
+token: FORGOTTEN? then ask an admin.
+token: apiToken. Then refresh it.
