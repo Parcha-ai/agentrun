@@ -14,6 +14,7 @@ test("a 400 or 404 refusing the model by its fields, or naming the request's own
   assert.equal(modelRefusalOf(404, json({ error: { message: 'The model does not exist', code: 'model_not_found' } }), ['gpt-x']), true, 'code model_not_found (OpenAI)');
   assert.equal(modelRefusalOf(400, json({ error: { message: 'team/gpt-x is not a valid model ID', code: 400 }, user_id: 'user_1' }), ['agent-model/team/gpt-x', 'team/gpt-x']), true, "OpenRouter's words naming the id sent");
   assert.equal(modelRefusalOf(400, json({ message: 'no such model: gpt-x', param: 'model' }), ['gpt-x']), true, 'fields at the top');
+  assert.equal(modelRefusalOf(400, json({ error: { message: 'team/gpt-x is not a valid model ID', code: '400' } }), ['team/gpt-x']), true, 'a status code given as text (LiteLLM) is no other problem');
 });
 
 test("any other answer is not: another parameter, another model's id, another status, a body that is no JSON", () => {
@@ -28,6 +29,7 @@ test("any other answer is not: another parameter, another model's id, another st
   assert.equal(modelRefusalOf(400, json({ error: { message: effort, code: 'unsupported_value' } }), ['gpt-x']), false, 'a code naming another problem');
   assert.equal(modelRefusalOf(400, json({ error: { message: effort } }), ['gpt-x']), false, 'words naming the model without refusing it');
   assert.equal(modelRefusalOf(400, json({ error: { message: 'gpt-x is not a valid model ID', param: 'input' } }), ['gpt-x']), false, 'a parameter other than model, whatever the words');
+  assert.equal(modelRefusalOf(400, json({ error: { message: "tool 'lookup' not found for gpt-x", code: 'tool_not_found' } }), ['gpt-x']), false, 'a word code naming another problem, whatever the words');
   for (const status of [401, 403, 429, 500]) assert.equal(modelRefusalOf(status, json({ error: { param: 'model', code: 'model_not_found' } }), ['gpt-x']), false, String(status));
   assert.equal(modelRefusalOf(400, 'gpt-x is not a valid model ID', ['gpt-x']), false, 'not JSON');
   assert.equal(modelRefusalOf(400, 'null', ['gpt-x']), false);
