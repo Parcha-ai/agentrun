@@ -924,19 +924,29 @@ class ArchilWorkspace implements Workspace {
     };
   }
 
-  /** Every file and directory under the root, each once, a directory before what is in it: a key the relative-path
-   *  rule refuses throws in words. */
+  /** Every file and directory under the root, each once, a directory before what is in it. A key the relative-path rule
+   *  refuses throws in serve's own words, naming the fix; a listing Archil fails, in serve's words for its class, Archil's
+   *  own on one runner log line (failed), so the claim that reads it never takes it for its computer provider's. */
   async *#syncEntries(): AsyncGenerator<StoredEntry> {
     const prefix = `${this.#root}/`;
     const seen = new Set<string>();
-    for await (const page of this.#pages(prefix, true)) {
+    const pages = this.#pages(prefix, true);
+    for (;;) {
+      let next: IteratorResult<ArchilListPage>;
+      try {
+        next = await pages.next();
+      } catch (error) {
+        throw this.#failed(error, "", "list");
+      }
+      if (next.done) return;
+      const page = next.value;
       for (const [key, size] of [...page.objects.map((object) => [object.key, object.size] as const), ...page.commonPrefixes.map((common) => [common, 0] as const)]) {
         if (!key.startsWith(prefix)) continue;
         const dir = key.endsWith("/");
         const path = key.slice(prefix.length, dir ? -1 : undefined);
         if (path === "") continue;
         const problem = folderPathProblem(path);
-        if (problem !== undefined) throw new WorkspaceError("REFUSED", `the run's folder on the disk holds ${JSON.stringify(path)}, which ${problem}, so it can't be synced: rename or remove it`, { path });
+        if (problem !== undefined) throw asOwnWords(new WorkspaceError("REFUSED", `the run's folder on the disk holds ${JSON.stringify(path)}, which ${problem}, so it can't be synced: rename or remove it`, { path }));
         const parts = path.split("/");
         for (let cut = 1; cut < parts.length; cut++) {
           const up = parts.slice(0, cut).join("/");

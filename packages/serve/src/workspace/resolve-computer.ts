@@ -603,7 +603,9 @@ export async function resolveComputer(given: ComputerSetting | undefined, mode: 
         try {
           stored = await storedFolder(store);
         } catch (error) {
-          // A folder over a cap is serve's own words (synced-folder.ts storedFolder); the disk's listing failing, Archil's.
+          // A folder over a cap is serve's own words (synced-folder.ts storedFolder), as is a key no synced folder takes;
+          // the disk's listing or sync.json read failing is said on the disk's side already (archil.ts syncStore), and
+          // passes too. Anything else is Archil's.
           throw isOwnWords(error) ? unavailable(`${aLabel(entry.label, true)} ${kind} can't hold this run's folder: ${error.message.replace(/\.$/, "")}.`) : failure(error, `${aLabel(entry.label, true)} ${kind} can't hold this run's folder`, "claim-disk", "Archil", "disk");
         }
       }
@@ -635,7 +637,8 @@ export async function resolveComputer(given: ComputerSetting | undefined, mode: 
       let sync: (() => Promise<Result<void>>) | undefined;
       const own = launched.own ?? launched.client;
       if (store && own) {
-        // A failure on the disk's side is said already, in serve's words (notingStore); the computer's is sorted here.
+        // A failure on the disk's side (a write, a read, the listing a kept computer's pull starts with) is said already,
+        // in serve's words (notingStore); the computer's is sorted here.
         let diskSaid: string | undefined;
         const noted = notingStore(store, (words) => { diskSaid ??= words; });
         try {

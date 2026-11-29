@@ -89,19 +89,27 @@ export async function storedFolder(store: FolderStore): Promise<StoredFolder> {
 
 /** `store` as is, with `note` told the words of each of its failures, first to last: a store's failure is the disk's, said
  *  in serve's words already (archil.ts syncStore), so a claim whose push or pull failed on the disk says those, never the
- *  computer's sentence. */
+ *  computer's sentence. A listing's failure is one: a kept computer's pull lists the folder first (pullFolder). */
 export function notingStore(store: FolderStore, note: (words: string) => void): FolderStore {
   const seen = async (answer: Promise<Result<void>>): Promise<Result<void>> => {
     const got = await answer;
     if (!got.ok) note(got.error.message);
     return got;
   };
+  async function* listed(): AsyncGenerator<StoredEntry> {
+    try {
+      yield* store.entries();
+    } catch (error) {
+      note(message(error));
+      throw error;
+    }
+  }
   return {
     put: (path, body) => seen(store.put(path, body)),
     mkdir: (path) => seen(store.mkdir(path)),
     remove: (path, type) => seen(store.remove(path, type)),
     meta: (meta) => seen(store.meta(meta)),
-    entries: () => store.entries(),
+    entries: listed,
     read: (path, size) => store.read(path, size).catch((error: unknown) => {
       note(message(error));
       throw error;
