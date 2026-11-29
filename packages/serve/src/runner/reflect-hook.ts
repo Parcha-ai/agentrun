@@ -58,10 +58,11 @@ export interface ReflectDeps {
    *  knows. Absent, or a read that throws: no compile turn. */
   readonly compileFacts?: (input: { runId: string; agentId: string; outcome: "completed" | "failed"; refuse: readonly string[]; round: number; correction?: string }) => Promise<CompileAsk | undefined>;
   /** When the correction a merge kept reaches the answers of a run of its job (learning-end.ts correctionAppliesOf), as
-   *  its learning says it to the person who made it: `compiled`, what the round's own compile turn did (`kept` a draft,
-   *  told the correction; `revise_unkept`, asked a revise and kept none). Absent, or a read that throws or says nothing:
+   *  its learning says it to the person who made it: `refuse`, what the run must never learn (the workflows it reads are
+   *  cut as a claim's lay cuts them); `compiled`, what the round's own compile turn did (`kept` a draft, told the
+   *  correction; `revise_unkept`, asked a revise and kept none). Absent, or a read that throws or says nothing:
    *  unsaid. */
-  readonly correctionApplies?: (input: { runId: string; agentId: string; compiled?: "kept" | "revise_unkept" }) => Promise<CorrectionApplies | undefined>;
+  readonly correctionApplies?: (input: { runId: string; agentId: string; refuse: readonly string[]; compiled?: "kept" | "revise_unkept" }) => Promise<CorrectionApplies | undefined>;
   /** Compile once: a compile turn whose drafts all failed their checks (one answered, none passed) is the compile's
    *  attempt, kept on a promotion record (learning-end.ts recordDraftFailed) that compileFacts reads. Its `workflow` and
    *  `errors` come cut of `refuse`. Absent: none kept. */
@@ -215,7 +216,7 @@ export function createReflectHook(deps: ReflectDeps): EndOfRunTurn {
         // What this round's compile turn did: kept a draft, or asked a revise under the run's cap and kept none (one the cap
         // refused keeps no record: never asked).
         const turned = draft ? "kept" as const : compile?.mode === "revise" && compiled ? "revise_unkept" as const : undefined;
-        const applies = corrections && deps.correctionApplies ? await deps.correctionApplies({ runId: input.runId, agentId: input.agentId, ...(turned ? { compiled: turned } : {}) }).catch(() => undefined) : undefined;
+        const applies = corrections && deps.correctionApplies ? await deps.correctionApplies({ runId: input.runId, agentId: input.agentId, refuse, ...(turned ? { compiled: turned } : {}) }).catch(() => undefined) : undefined;
         return close(keptRow({ state: "merged", reason: null, merged: done.commit, ...(workflows.length ? { workflows } : {}), ...(corrections ? { corrections, correction: taken } : {}), ...(dropped ? { dropped_lines: dropped } : {}), ...(applies ? { correction_applies: applies } : {}), ...(problems.length ? { problems } : {}), ...compiledFields, detail: said.merged(workflows, corrections, problems, dropped, applies) }));
       }
       if (done.reason === "unavailable") return close(dropped("reflect_failed", said.stopped(STOPPED.failed), compiledFields));

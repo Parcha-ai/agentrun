@@ -221,9 +221,15 @@ at the first claim of a run it would serve (`runner/promotion.ts` holdCorrected)
 apart by its reason (`a correction merged after it was promoted`), no check on it. That run is the agent's, which reads
 the correction under `# Learned`, and its end asks the hold's one revise under the run's own cap (a cap that can't cover
 it asks none, and the hold stays for the next run); the revision is checked before it serves, as every revision is. A
-correction merged before the promotion was there when it was checked, and holds nothing. The run whose merge kept the
-correction says when it applies (`correction_applies` on its learning, and its `detail`): `now`, `after_revise` or
-`waits` (`runner/learning-end.ts` correctionAppliesOf). The record keeps `check`: the bar it was held to, `n`, `agreed`, `alone`, the runs it read, the tools that stopped
+correction merged before the promotion was there when it was checked, and holds nothing. The claim reads the
+promotion again before it holds: a claim that read the revision promoted and then finds any newer record of its digest
+(another claim's hold, say) serves nothing. A run launched before the correction reads the agent's seed again at its
+first claim, before any turn (`runner/learning-reseed.ts`: a correction merged after the save its start names), so the
+agent turn the hold sends it to, and the revise asked in that session, read the correction under `# Learned`; a replay
+or a shadow keeps its start. The run whose merge kept the correction says when it applies (`correction_applies` on its
+learning, and its `detail`): `now`, `after_revise` or `waits`, about the revision a claim of a run of its job would
+serve, read as the claim's first choice reads it, a champion held since still named (`runner/learning-end.ts`
+correctionAppliesOf, `runner/promotion.ts` servingChoiceOf). The record keeps `check`: the bar it was held to, `n`, `agreed`, `alone`, the runs it read, the tools that stopped
 skipped inputs (`skipped_tools`), each field's verdict (`fields`) and, on a hold, the disagreements. A promotion by
 check is never moved by its served runs' grades. The
 inputs are the agent's last `compile_after` runs of its own picked first, however many runs its workflow served since.

@@ -31,7 +31,7 @@ import { repickSiteOf } from "../learn/check.js";
 import { repickLabelOf, repickRewrite } from "../learn/repick.js";
 import { holdsSave, learningOf, type LearningRead, readAt, readLearning, readOf, runMergeOf } from "../learn/rows.js";
 import { completedRun, type CompileAsk, compileStoppedOf, CORRECTED_SAVES, lastOwnRuns, STOP_RESTARTS, stoppedRecord, stopsOf, sinceReset, type CompileTrace, compileDue, compilePrompt, compileReference, COMPILE_TRACES, DRAFT_FAILED, draftFailedOf, type DraftChecked, type HeldAsk, heldNamesOf, newCompileAttempt } from "../learn/compile.js";
-import { heldOnGiveBacks, reviseAttemptOf, sdkInputText } from "./promotion.js";
+import { heldOnGiveBacks, reviseAttemptOf, sdkInputText, servingChoiceOf } from "./promotion.js";
 import { loopOf, repickOf, runLearningOf } from "../learning-setting.js";
 import { CORRECTIONS_FILE } from "../learn/corrections.js";
 import { CHECK_TEXT_MAX, type PromotionRecord, promotionOf, promotionsOf, recordPromotion, resetAtOf } from "../learn/promote.js";
@@ -139,7 +139,7 @@ export function learningEndOfRun(launch: RunLaunch, deps: LearningEndDeps): EndO
       compileFacts: (input: { runId: string; agentId: string; outcome: "completed" | "failed"; refuse: readonly string[]; round: number; correction?: string }) => compileAskOf(deps, { ...input, input: launch.input, ...(launch.sdk ? { sdkTask: sdkInputText(launch) } : {}), seedWorkflows: start.workflows?.length ?? 0, corrections: start.section }),
       compileFailed: (input: { runId: string; agentId: string; compile: CompileAsk; workflow: string; errors: readonly string[] }) => recordDraftFailed(deps, input),
       // A connected agent's run is offered its workflows at its start (sdk/runs.ts), which no correction holds: unsaid.
-      ...(launch.sdk ? {} : { correctionApplies: ({ agentId, compiled }: { runId: string; agentId: string; compiled?: "kept" | "revise_unkept" }) => correctionAppliesOf(deps, { agentId, input: launch.input, ...(compiled ? { compiled } : {}) }) }),
+      ...(launch.sdk ? {} : { correctionApplies: ({ agentId, refuse, compiled }: { runId: string; agentId: string; refuse: readonly string[]; compiled?: "kept" | "revise_unkept" }) => correctionAppliesOf(deps, { agentId, launch, refuse, ...(compiled ? { compiled } : {}) }) }),
       compileStarts: ({ runId, until }: { runId: string; until: number }) => noteLearningDeadline(deps.store.settings, runId, until),
     }),
     // The run's secrets, what the claim handed it, every secret the server keeps sealed, and the sign-in pointers it was
@@ -595,13 +595,15 @@ export function traceFrom(timeline: readonly TimelineEvent[], refuse: readonly s
   return { input: first ? cut(first.text ?? first.summary) : "", calls, answer: cut(answer), feedback: messages.slice(1).filter((row) => row.kind === "user_message").map((row) => cut(words.get(row))) };
 }
 
-/** Whether a correction merged into agent `agentId`'s learning after `since` (ms): a run's or a person's save that changed
- *  corrections.md, read newest first, a page of CORRECTED_SAVES at a time, until a save at or before `since`. */
-export async function correctedSince(store: Pick<Store, "learning">, agentId: string, since: number): Promise<boolean> {
+/** Whether a correction merged into agent `agentId`'s learning after `since`: a time (ms), or a save (`seed`, a run's
+ *  start: null, the empty seed before any save). A correction is a run's or a person's save that changed corrections.md,
+ *  read newest first, a page of CORRECTED_SAVES at a time, until a save at or before `since` (that save itself). */
+export async function correctedSince(store: Pick<Store, "learning">, agentId: string, since: number | { readonly seed: string | null }): Promise<boolean> {
+  const reached = (save: { readonly at: number; readonly id: string }) => (typeof since === "number" ? save.at <= since : save.id === since.seed);
   for (let before: number | undefined; ;) {
     const { saves, more } = await store.learning.saves(agentId, { limit: CORRECTED_SAVES, ...(before !== undefined ? { before } : {}) });
     for (const save of saves) {
-      if (save.at <= since) return false;
+      if (reached(save)) return false;
       if (!("host" in save.by) && save.files.includes(CORRECTIONS_FILE)) return true;
     }
     if (!more || !saves.length) return false;
@@ -626,41 +628,31 @@ async function reviseAskedOf(store: Pick<Store, "learning">, agentId: string, re
   return kept.some((one) => !(one.createdAt < since) && compiledOf(one)?.workflow === held.workflow && compiledOf(one)?.held === held.digest && draftFailedDigest(one.runId) !== failed?.digest);
 }
 
-/** When a correction merged now reaches the answers of a run of this job (`input`, its fields), as the person who made
- *  it is told (learning-words.ts said.correctionApplies). `now` when no learned workflow answers the job first (none on
- *  main fits it), so the agent reads it under # Learned from the next run on; or when this round kept a draft
- *  (`compiled: "kept"`, a new workflow or a revision, its compile told the correction), and the agent answers until that
- *  draft's check passes. `after_revise` when the one that fits serves (its digest's newest record a promotion:
- *  runner/promotion.ts holdCorrected holds it at the next claim of a run it fits) or is held with its one revise still
- *  to ask (compileAskOf). `waits` when it will not be revised for it on its own: its hold's one revise was asked since
- *  (reviseAskedOf), or this round asked it and kept none (`compiled: "revise_unkept"`), or it is not checked yet (no
- *  record, or its check replaying), so its promotion comes after the correction and holds nothing. Undefined when main
- *  or the records can't be read. */
-export async function correctionAppliesOf(deps: Pick<LearningEndDeps, "store">, input: { agentId: string; input?: unknown; compiled?: "kept" | "revise_unkept" }): Promise<CorrectionApplies | undefined> {
+/** When a correction merged now reaches the answers of a run of this job (`launch`'s input), as the person who made it
+ *  is told (learning-words.ts said.correctionApplies). The revision it reaches is the one a claim of such a run would
+ *  serve first, read alone (runner/promotion.ts servingChoiceOf: the claim's own selection, a champion held since
+ *  standing as the champion), over the workflows at main as a claim lays them (`refuse` the secrets a lay cuts). `now`
+ *  when none serves the job (none fits, or the agent takes it: more than one fits, the champion does not take the input),
+ *  so the agent reads it under # Learned from the next run on; or when this round kept a draft (`compiled: "kept"`, a
+ *  new workflow or a revision, its compile told the correction), and the agent answers until that draft's check passes.
+ *  `after_revise` when the one that serves is promoted (runner/promotion.ts holdCorrected holds it at the next claim of a
+ *  run it fits) or held with its one revise still to ask (compileAskOf). `waits` when it will not be revised for it on
+ *  its own: its hold's one revise was asked since (reviseAskedOf), or this round asked it and kept none (`compiled:
+ *  "revise_unkept"`), or the one that fits is not checked yet (`not_promoted`), so its promotion comes after the
+ *  correction and holds nothing. Undefined when main or the records can't be read. */
+export async function correctionAppliesOf(deps: Pick<LearningEndDeps, "store">, input: { agentId: string; launch: RunLaunch; refuse: readonly string[]; compiled?: "kept" | "revise_unkept" }): Promise<CorrectionApplies | undefined> {
   if (input.compiled === "kept") return "now";
   if (input.compiled === "revise_unkept") return "waits";
   try {
     const records = await promotionsOf(deps.store.learning, input.agentId);
-    const dsl = await import("@parcha/agentrun-dsl");
-    const resolve = dsl.resolveSchemaForWorkflow as never;
-    const fitting = await readLearning(learningOf(deps.store, input.agentId), ({ view, text }: LearningRead) => {
-      const found: { name: string; workflow: string }[] = [];
-      for (const one of view?.workflows ?? []) {
-        if (one.status !== "active") continue;
-        const file = one.files.find(({ path }) => path.endsWith("/workflow.json"));
-        const workflow = file ? text(file.path) : undefined;
-        if (workflow === undefined) continue;
-        const flow = { name: one.name, workflow };
-        if (fits(flow as never, input.input, resolve)) found.push(flow);
-      }
-      return found;
-    });
-    if (fitting.length !== 1) return "now";
-    const [one] = fitting as [{ name: string; workflow: string }];
-    const record = promotionOf(records, one.name, workflowDigest(one as never));
+    const shown = secretsShown(input.refuse);
+    const choice = await servingChoiceOf({ store: deps.store, agentId: input.agentId, shown: async () => shown }, records, input.launch);
+    if (!choice.serve) return choice.reason === "not_promoted" ? "waits" : "now";
+    const { name, digest } = choice.serve;
+    const record = promotionOf(records, name, digest);
     if (record?.decided === "promote") return "after_revise";
     if (record?.decided !== "hold") return "waits";
-    const asked = await reviseAskedOf(deps.store, input.agentId, records, record, stopsOf(records).get(one.name)?.at ?? record.at);
+    const asked = await reviseAskedOf(deps.store, input.agentId, records, record, stopsOf(records).get(name)?.at ?? record.at);
     return asked === undefined ? undefined : asked ? "waits" : "after_revise";
   } catch {
     return undefined;

@@ -66,13 +66,13 @@ import { pinAnnotations, type Recorded, recordedCalls, type ReplayCalls, replayC
 import { listed } from "../learning-words.js";
 import { isObject, type Json } from "../validate.js";
 import { agentRun, lastOwnRuns, newCompileAttempt, sinceReset, STOP_RESTARTS, stoppedRecord, stopsOf } from "../learn/compile.js";
-import { answerAt, answerValue, type CheckBar, type CheckDisagreement, type CheckKnown, type CheckRecord, type CheckTurns, checkShares, CHECK_TEXT_MAX, championOf, compareAnswers, type Compared, comparedGrade, comparedOf, correctionCounts, gradesOf, knownAnswerText, type PromotionRecord, promotionOf, promotionStartOf, promotionsOf, recordPromotion, type ReplayLaunch, type ReplayOutcomes, type ReplayScore, replayingOf, sameAnswer, type SkippedTool, skippedToolsOf, valueAtPath } from "../learn/promote.js";
+import { answerAt, answerValue, type CheckBar, type CheckDisagreement, type CheckKnown, type CheckRecord, type CheckTurns, checkShares, CHECK_TEXT_MAX, championOf, compareAnswers, type Compared, comparedGrade, comparedOf, correctionCounts, gradesOf, knownAnswerText, type PromotionRecord, promotionOf, promotionStartOf, promotionsOf, recordPromotion, servedLastOf, type ReplayLaunch, type ReplayOutcomes, type ReplayScore, replayingOf, sameAnswer, type SkippedTool, skippedToolsOf, valueAtPath } from "../learn/promote.js";
 import { CORRECTIONS_CAP, correctionWords } from "../learn/corrections.js";
 import { check as checkFields, type CheckInput, type CheckTally, type FieldAnswers, jointSaid, KNOWN, READABLE_MIN, tallyOf, unreadWords } from "../learn/field-check.js";
 import { sendCommand } from "./commands.js";
 import { ClaimRefused } from "./loop-contract.js";
 import { readView, learningOf } from "../learn/rows.js";
-import { type FirstChoice, fits, laidFor, type Promoted, type ReplayOutcome, servedOf, type Serving, workflowDigest } from "./workflow-first.js";
+import { type FirstChoice, fits, laidFor, type Promoted, type ReplayOutcome, servedOf, type Serving, workflowDigest, workflowFirstOf } from "./workflow-first.js";
 import { excerptShown } from "../learn/secrets.js";
 import { dslRefusalOf } from "../learn/workflow-draft.js";
 import type { Shown } from "../learning.js";
@@ -210,9 +210,10 @@ export async function toolFlowsFor(deps: Pick<PromotionDeps, "store" | "agentId"
 /** `flow`'s champion (championOf) and the text it serves from: `flow` itself when it is the champion, else the
  *  champion's text read at its record's commit (`read`), kept only when its digest is the champion's. No text: none is
  *  promoted, or its text cannot be read (a purged run's text went with its rows). The one champion lookup a
- *  claim's gate (servingNow), the learned_workflow tool (toolFlowsFor) and a connected agent's start (sdk/runs.ts) share. */
-export async function championTextOf(records: readonly PromotionRecord[], flow: LearnedWorkflow, read?: (name: string, commit: string) => Promise<LearnedWorkflow | undefined>): Promise<{ champion?: PromotionRecord; text?: LearnedWorkflow }> {
-  const champion = championOf(records, flow.name);
+ *  claim's gate (servingNow), the learned_workflow tool (toolFlowsFor) and a connected agent's start (sdk/runs.ts) share.
+ *  `pick`: who the champion is, championOf but for a correction's words (servingChoiceOf). */
+export async function championTextOf(records: readonly PromotionRecord[], flow: LearnedWorkflow, read?: (name: string, commit: string) => Promise<LearnedWorkflow | undefined>, pick: (records: readonly PromotionRecord[], workflow: string) => PromotionRecord | undefined = championOf): Promise<{ champion?: PromotionRecord; text?: LearnedWorkflow }> {
+  const champion = pick(records, flow.name);
   if (!champion) return {};
   if (champion.digest === workflowDigest(flow)) return { champion, text: flow };
   const text = champion.commit && read ? await read(flow.name, champion.commit).catch(() => undefined) : undefined;
@@ -258,27 +259,50 @@ export const promotionGate = (deps: PromotionDeps): Promoted => {
   return Object.assign(gate, { champion });
 };
 
-/** Who serves `workflow` now, the one answer every serving path asks: its champion (championOf, read fresh from the
- *  records), never a digest's own record, so a revision promoted before another was (or before the champion was held)
- *  never serves again. The laid revision at `digest` when it is the champion; `laid` false: it is not asked (the laid text
- *  does not take the input). Another champion: its text at its record's commit (its digest checked). Undefined when none
- *  serves: none promoted, the champion held, or its text cannot be read (the agent takes the run). */
-async function servingNow(deps: PromotionDeps, workflow: LearnedWorkflow, digest: string, laid: boolean): Promise<Serving | undefined> {
-  const records = await promotionsOf(deps.store.learning, deps.agentId);
-  const { champion, text } = await championTextOf(records, workflow, deps.champion);
+/** What serves `workflow` (servingOf), and the champion's record it was read from. */
+type ServingRead = { readonly serving?: Serving; readonly champion?: PromotionRecord };
+
+/** Who serves `workflow` now, the one answer every serving path asks: servingOf over the records read fresh. */
+async function servingNow(deps: PromotionDeps, workflow: LearnedWorkflow, digest: string, laid: boolean): Promise<ServingRead> {
+  return servingOf(await promotionsOf(deps.store.learning, deps.agentId), workflow, digest, laid, deps);
+}
+
+/** Who serves `workflow` over `records`: its champion (championOf), never a digest's own record, so a revision promoted
+ *  before another was (or before the champion was held) never serves again. The laid revision at `digest` when it is the
+ *  champion; `laid` false: it is not asked (the laid text does not take the input). Another champion: its text at its
+ *  record's commit (its digest checked). No `serving` when none serves: none promoted, the champion held, or its text
+ *  cannot be read (the agent takes the run). `champion`: the record it serves on. `pick`: as championTextOf's. */
+async function servingOf(records: readonly PromotionRecord[], workflow: LearnedWorkflow, digest: string, laid: boolean, deps: Pick<PromotionDeps, "champion" | "log">, pick?: (records: readonly PromotionRecord[], workflow: string) => PromotionRecord | undefined): Promise<ServingRead> {
+  const { champion, text } = await championTextOf(records, workflow, deps.champion, pick);
   const own = promotionOf(records, workflow.name, digest);
   if (!champion) {
     if (own?.decided === "promote") deps.log(`workflow-first: ${workflow.name} at ${digest} was promoted, but the revision promoted after it is held; no revision serves, the agent takes this run`);
-    return undefined;
+    return {};
   }
-  if (champion.digest === digest) return laid ? { workflow } : undefined;
-  if (!deps.champion) return undefined;
+  if (champion.digest === digest) return laid ? { serving: { workflow }, champion } : {};
+  if (!deps.champion) return {};
   if (!text) {
     deps.log(`workflow-first: ${workflow.name}'s champion at ${champion.digest} could not be read from its learning commit; the agent takes this run`);
-    return undefined;
+    return {};
   }
   deps.log(`workflow-first: ${workflow.name}'s champion at ${champion.digest} serves this run while ${digest} ${own?.decided === "promote" ? "is a revision promoted before it" : "is not promoted"}`);
-  return { workflow: text };
+  return { serving: { workflow: text }, champion };
+}
+
+/** The first choice a claim of a run of `launch` would make now (workflow-first.ts workflowFirstOf), read alone: the
+ *  active workflows at main as a claim lays them (learning-seed.ts workflowsAt, over `read.shown`), each verdict and
+ *  champion as servingOf answers it over `records`, and nothing settled, started or held, no money rule asked. A champion
+ *  its own newest record held since stands as the champion (learn/promote.ts servedLastOf): it served until that hold,
+ *  and the hold's revise is what serves next. What a correction's words read (learning-end.ts correctionAppliesOf). */
+export async function servingChoiceOf(read: { readonly store: Store; readonly agentId: string; readonly shown: () => Promise<Shown> }, records: readonly PromotionRecord[], launch: RunLaunch): Promise<FirstChoice> {
+  const main = (await readView(learningOf(read.store, read.agentId)))?.main;
+  const laid = main ? await workflowsAt(read, main) : [];
+  const deps = { champion: async (name: string, commit: string) => (await workflowsAt(read, commit)).find((one) => one.name === name), log: () => undefined };
+  const promoted: Promoted = Object.assign(async (workflow: LearnedWorkflow, digest: string) => (await servingOf(records, workflow, digest, true, deps, servedLastOf)).serving, {
+    champion: async (workflow: LearnedWorkflow, digest: string) => (await servingOf(records, workflow, digest, false, deps, servedLastOf)).serving,
+  });
+  const { replay: _replay, audit: _audit, workflowFirst: _off, ...asked } = launch;
+  return workflowFirstOf("agentic", laid, { ...asked, learning: { seed: main ?? null, section: "" } }, undefined, undefined, promoted);
 }
 
 /** The words a hold of a serving revision this release's workflow DSL refuses starts with (holdRefused). */
@@ -311,7 +335,9 @@ async function holdRefused(deps: PromotionDeps, serving: Serving | undefined): P
 /** The words a hold of a serving revision its owner corrected after its promotion starts with (holdCorrected). */
 export const CORRECTED_HOLD = "a correction merged after it was promoted";
 
-/** `serving` as it serves this run, or none once a correction merged after its promotion holds it. Its promotion is the
+/** What `read` serves this run (servingNow), or none once a correction merged after its promotion holds it. The
+ *  promotion read first is read again: when the digest's newest record is no longer the one servingNow read (another
+ *  claim held it meanwhile, this hold included), nothing serves this run either. Its promotion is the
  *  start of its digest's newest run of promote records (learn/promote.ts promotionStartOf: an owner's replay that
  *  promotes it again starts a new one); a correction merged at or before it was there when it was checked, and holds
  *  nothing. A correction is a run's or a person's save that changed corrections.md (learning-end.ts correctedSince). The
@@ -322,14 +348,19 @@ export const CORRECTED_HOLD = "a correction merged after it was promoted";
  *  revise (learn/compile.ts heldNamesOf, runner/learning-end.ts compileAskOf) under the run's own cap; a run whose cap
  *  can't cover the revise asks none, and the hold stays for the next. The revision is checked before it serves, as the
  *  compile's second check (attemptOf). A correction is the only evidence this hold reads: it asks no person's OK. */
-async function holdCorrected(deps: PromotionDeps, serving: Serving | undefined): Promise<Serving | undefined> {
-  if (!serving) return serving;
+async function holdCorrected(deps: PromotionDeps, read: ServingRead): Promise<Serving | undefined> {
+  const { serving, champion } = read;
+  if (!serving || !champion) return serving;
   const { name } = serving.workflow;
   const digest = workflowDigest(serving.workflow);
   const records = await promotionsOf(deps.store.learning, deps.agentId);
   const current = promotionOf(records, name, digest);
+  if (current?.decided !== "promote" || current.at !== champion.at) {
+    deps.log(`workflow-first: ${name} at ${digest} moved on after this claim read it promoted (its newest record ${current ? `says ${current.decided}` : "is gone"}); nothing serves this run, the agent takes it`);
+    return undefined;
+  }
   const promoted = promotionStartOf(records, name, digest);
-  if (current?.decided !== "promote" || !promoted) return serving;
+  if (!promoted) return serving;
   if (!(await correctedSince(deps.store, deps.agentId, Date.parse(promoted.at)))) return serving;
   const reason = `${CORRECTED_HOLD}; change it so it follows every one of your owner's corrections under # Learned that applies to it`;
   const record: PromotionRecord = { workflow: name, digest, at: iso((deps.now ?? Date.now)()), decided: "hold", reason, ...(current.commit ? { commit: current.commit } : {}) };
