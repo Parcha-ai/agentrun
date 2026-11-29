@@ -1152,8 +1152,10 @@ export async function computerForClaim(
    *  this claim's labels and its own request (the claim's, then which new one), so a retry of it under this epoch finds
    *  the one it made. Where it holds the run's folder (`folder`), the new one holds it too, read back before it serves a
    *  call: a mount's credential of the lost one removed (Mode 2) and a new one asked for; a synced folder pushed in again
-   *  from the disk and held (synced-folder.ts holdSynced), so the claim's sync goes on from the new one's manifest. */
-  const renewalOf = (provider: ComputerProvider, entry: ProviderEntry, specNow: () => Promise<ComputerSpec>, folder: MountKind | undefined): Renewal => ({
+   *  from the disk and held (synced-folder.ts holdSynced), so the claim's sync goes on from the new one's manifest. The
+   *  provider's own words its loss leaves on the runner log are cut of its `keys` (the ones it was made with), as the
+   *  claim's start cuts them (resolve-computer.ts). */
+  const renewalOf = (provider: ComputerProvider, entry: ProviderEntry, keys: Readonly<Record<string, string>>, specNow: () => Promise<ComputerSpec>, folder: MountKind | undefined): Renewal => ({
     provider,
     max: deps.recreates ?? LOST_RECREATES,
     async remake(times, own) {
@@ -1174,7 +1176,7 @@ export async function computerForClaim(
       const created = await provider.create({ ...spec, ...(mount ? { mount } : {}) }, { requestId: lostRequestId(launch, times), ...call });
       if (!created.ok) {
         void ahead?.drop();
-        throw createRefusal(created.error, launch.runId, entry.id, deps.log ?? stderrLog);
+        throw createRefusal(created.error, launch.runId, entry.id, deps.log ?? stderrLog, Object.values(keys));
       }
       const ref = { id: created.value.id, name: created.value.name };
       const figures = figuresOf(spec, created.value.resources);
@@ -1211,7 +1213,7 @@ export async function computerForClaim(
     },
     stop: (words) => (deps.stopRun ?? stopRun)(words),
     may: () => inToolCall() && deps.signal?.aborted !== true,
-    said: (error, site) => providerFailed(error, { provider: entry.label, kind: "sandbox", site }, tell).words,
+    said: (error, site) => providerFailed(error, { provider: entry.label, kind: "sandbox", site }, { ...tell, secrets: [...(tell.secrets ?? []), ...Object.values(keys)] }).words,
     words: (error) => providerErrorWords(error, { provider: entry.label, kind: "sandbox" }).words,
   });
   const side: ClaimSide = {
@@ -1310,7 +1312,7 @@ export async function computerForClaim(
         deps.inheritMount?.();
         // A sandbox taken back is started again when it is lost as one this claim made (lostAware): the new one is this
         // claim's, made from this claim's spec, its folder mounted.
-        const again = record.kind === "sandbox" ? lostAware(taken, renewalOf(provider, entry, () => specOf(entry, provider, kind, configuration, deps.signal, gpu), folder)) : taken;
+        const again = record.kind === "sandbox" ? lostAware(taken, renewalOf(provider, entry, keys, () => specOf(entry, provider, kind, configuration, deps.signal, gpu), folder)) : taken;
         keepable = { provider, entry: entry.id, kind: record.kind, computer: again, pinned: pinnedHere(entry, configuration), epoch: record.epoch, disk: record.disk };
         ownKind = record.kind;
         // Made under this launch by the claim that parked it, so with the network this claim's spec asks.
@@ -1404,7 +1406,7 @@ export async function computerForClaim(
         // A sandbox the claim made is started again when its provider loses it mid-run (lostAware): never a paired
         // computer, nor a desktop or a phone (a person may hold or watch it), nor the agent's own (persistent, above).
         const { releasedOlder } = fresh;
-        const held = kind === "sandbox" && !pairedRow ? lostAware(fresh, renewalOf(provider, entry, async () => spec, mount?.kind)) : fresh;
+        const held = kind === "sandbox" && !pairedRow ? lostAware(fresh, renewalOf(provider, entry, keys, async () => spec, mount?.kind)) : fresh;
         launched = held;
         startedHere = !pairedRow;
         if (!pairedRow) ownKind = kind as MadeKind;
