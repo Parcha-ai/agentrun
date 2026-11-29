@@ -27,8 +27,30 @@ test("a package npm has is not packed, and its own dependencies come from npm wi
   const has = async (name, version) => (asked.push(`${name}@${version}`), name === "@parcha/agentrun-serve");
   assert.deepEqual(await unpublished(LAUNCHER, LOCAL, has), []);
   assert.deepEqual(asked, ["@parcha/agentrun-serve@0.1.0-beta.68"], "only @parcha packages are asked about, and nothing below one npm has");
-  const dslPublished = async (name) => name !== "@parcha/agentrun-serve";
-  assert.deepEqual((await unpublished(LAUNCHER, LOCAL, dslPublished)).map((p) => p.name), ["@parcha/agentrun-serve"]);
+});
+
+test("a packed package brings each @parcha package it pins at this checkout's version from this checkout too, even one npm has", async () => {
+  // Mid-publish, or after a merge past the release: npm has the dsl and kernel at the version, but from the release's
+  // tree, and this checkout's server may import what only this checkout's dsl exports. Packed together, or not at all.
+  const serveMissing = async (name) => name !== "@parcha/agentrun-serve";
+  assert.deepEqual(
+    (await unpublished(LAUNCHER, LOCAL, serveMissing)).map((p) => p.name),
+    ["@parcha/agentrun-serve", "@parcha/agentrun-dsl", "@parcha/agentrun-kernel"],
+  );
+  // A pin at another version than the workspace's is npm's to serve, as before.
+  const pinsOlderKernel = { ...LOCAL, "@parcha/agentrun-dsl": ws("@parcha/agentrun-dsl", "0.1.0-beta.68", { "@parcha/agentrun-kernel": "0.1.0-beta.67" }) };
+  const kernelOnly = { ...pinsOlderKernel, "@parcha/agentrun-serve": ws("@parcha/agentrun-serve", "0.1.0-beta.68", { "@parcha/agentrun-dsl": "0.1.0-beta.68" }) };
+  assert.deepEqual((await unpublished(LAUNCHER, kernelOnly, serveMissing)).map((p) => `${p.name}@${p.version}`), ["@parcha/agentrun-serve@0.1.0-beta.68", "@parcha/agentrun-dsl@0.1.0-beta.68"]);
+});
+
+test("a package first taken from npm is packed after all when a packed package pins it at this checkout's version", async () => {
+  // The launcher pins the kernel directly (npm has it) and the server (npm lacks it), whose kernel must match it.
+  const launcher = { ...LAUNCHER, dependencies: { "@parcha/agentrun-kernel": "0.1.0-beta.68", "@parcha/agentrun-serve": "0.1.0-beta.68" } };
+  const serveMissing = async (name) => name !== "@parcha/agentrun-serve";
+  assert.deepEqual(
+    (await unpublished(launcher, LOCAL, serveMissing)).map((p) => p.name),
+    ["@parcha/agentrun-serve", "@parcha/agentrun-dsl", "@parcha/agentrun-kernel"],
+  );
 });
 
 test("npm lacking a package this checkout has at another version, or not at all, stops the plan in words", async () => {
