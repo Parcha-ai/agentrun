@@ -3,8 +3,9 @@
 // asked, billing them even when this client has hung up; with one, a PDF whose pages need more than the time left at
 // 150 ms a page is refused at once (500 SCRAPE_PDF_INSUFFICIENT_TIME_ERROR), and a scrape that runs out answers 408
 // SCRAPE_TIMEOUT, neither billed. Its times are the ones measured on an 841-page federal PDF: about 46 s to fetch and
-// detect it, then about 0.22 s a page. No clock runs: the fake works out when it would answer, and answers, or throws
-// the TimeoutError this client's own bound (FIRECRAWL_KEYED_MS) would have thrown first. The key is a canary.
+// detect it, then about 0.22 s a page. No clock runs: AbortSignal.timeout hands out signals on a virtual clock, the fake
+// works out when it would answer and runs that clock to then, and a request whose own signal (the bound the client
+// really set) has ended by then throws as the client would have. The key is a canary.
 import assert from "node:assert/strict";
 import { test } from "node:test";
 import { publicCheck, publicFetch, readPage } from "@parcha/pi-browser";
@@ -33,10 +34,25 @@ function firecrawlAnswer(body) {
   return { at: needed, billed: pages, response: () => json(200, { success: true, data: { markdown, metadata: { title: "Inventory", sourceURL: PDF, url: PDF, statusCode: 200, creditsUsed: pages, numPages: pages, totalPages: TOTAL_PAGES } } }) };
 }
 
+/** A virtual clock for the test `t`: every AbortSignal.timeout(ms) made in it ends, with a TimeoutError, once the clock
+ *  is run to `ms`. */
+function virtualClock(t) {
+  const timers = [];
+  t.mock.method(AbortSignal, "timeout", (ms) => {
+    const controller = new AbortController();
+    timers.push({ ms, controller });
+    return controller.signal;
+  });
+  return (at) => {
+    for (const { ms, controller } of timers) if (ms <= at && !controller.signal.aborted) controller.abort(new DOMException("The operation was aborted due to timeout", "TimeoutError"));
+  };
+}
+
 /** A Web on the fake Firecrawl, behind a cap that holds what it has left (`leftUsd`, Infinity for none) and books as
  *  serve's paidRequest does: a 2xx, a 408 or a 5xx at what `charged` says, never above the hold; another 4xx at $0; a
  *  send that throws at its hold. `billed` is what Firecrawl billed the key, `booked` what the run was charged. */
-function slowWeb(leftUsd, settings) {
+function slowWeb(t, leftUsd, settings) {
+  const runTo = virtualClock(t);
   const sent = [];
   const booked = [];
   const billed = [];
@@ -62,19 +78,20 @@ function slowWeb(leftUsd, settings) {
     sent.push(body);
     const answer = firecrawlAnswer(body);
     billed.push(answer.billed);
-    // This client's bound runs out before Firecrawl answers: it hangs up, and Firecrawl's work goes on and is billed.
-    if (answer.at > firecrawl.FIRECRAWL_KEYED_MS) throw new DOMException("The operation was aborted due to timeout", "TimeoutError");
+    // The request's own signal ends before Firecrawl answers: the client hangs up, and Firecrawl's work goes on, billed.
+    runTo(answer.at);
+    if (init.signal.aborted) throw init.signal.reason;
     return answer.response();
   };
   const w = web.createWeb({ order: { search: ["firecrawl"], fetch: ["firecrawl"] }, keys: { firecrawl: "fc-key-canary-77d0" }, send: { firecrawl: send }, guard, pay, ...(settings ? { settings: { firecrawl: settings } } : {}) });
   return { w, sent, booked, billed };
 }
 
-test("a big PDF on a run with $0.50 left comes back read in part, with the pages read named, charged the pages Firecrawl billed", async () => {
-  const { w, sent, booked, billed } = slowWeb(0.5);
+test("a big PDF on a run with $0.50 left comes back read in part, with the pages read named, charged the pages Firecrawl billed", async (t) => {
+  const { w, sent, booked, billed } = slowWeb(t, 0.5);
   const { answer, receipt } = await w.fetch(PDF);
   assert.equal(sent.length, 1);
-  assert.ok(typeof sent[0].timeout === "number" && sent[0].timeout < firecrawl.FIRECRAWL_KEYED_MS, `Firecrawl is sent its own timeout, below this client's bound: ${JSON.stringify({ timeout: sent[0].timeout, bound: firecrawl.FIRECRAWL_KEYED_MS })}`);
+  assert.equal(typeof sent[0].timeout, "number", "Firecrawl is sent its own timeout");
   assert.equal(answer.ok, true, `the page came back: ${JSON.stringify(answer).slice(0, 200)}`);
   const pages = pdfPagesOf(sent[0]);
   assert.match(answer.text, new RegExp(`^\\[PDF: pages 1-${pages} of ${TOTAL_PAGES} were read; pages ${pages + 1}-${TOTAL_PAGES} are not in this text\\]`));
@@ -83,8 +100,8 @@ test("a big PDF on a run with $0.50 left comes back read in part, with the pages
   assert.match(receipt.cost.lines[0].basis, new RegExp(`Firecrawl reported ${pages} credits`));
 });
 
-test("an uncapped run's big PDF is asked the pages Firecrawl's timeout reads, and held at those pages, never 10,000", async () => {
-  const { w, sent, booked, billed } = slowWeb(Infinity);
+test("an uncapped run's big PDF is asked the pages Firecrawl's timeout reads, and held at those pages, never 10,000", async (t) => {
+  const { w, sent, booked, billed } = slowWeb(t, Infinity);
   const { answer } = await w.fetch(PDF);
   const pages = pdfPagesOf(sent[0]);
   assert.equal(pages, firecrawl.FIRECRAWL_PDF_PAGES_IN_TIME);
@@ -96,8 +113,8 @@ test("an uncapped run's big PDF is asked the pages Firecrawl's timeout reads, an
   assert.equal(web.firecrawlFeeOf("/v2/scrape", firecrawl.firecrawlScrapeBody(PDF)).usd, credits(pages), "held at those pages");
 });
 
-test("a pdfMaxPages set past what the timeout reads is sent as set; Firecrawl's refusal is charged nothing", async () => {
-  const { w, sent, booked, billed } = slowWeb(Infinity, { pdfMaxPages: 800 });
+test("a pdfMaxPages set past what the timeout reads is sent as set; Firecrawl's refusal is charged nothing", async (t) => {
+  const { w, sent, booked, billed } = slowWeb(t, Infinity, { pdfMaxPages: 800 });
   const { answer, receipt } = await w.fetch(PDF);
   assert.equal(pdfPagesOf(sent[0]), 800, "the operator's setting is sent as set");
   assert.equal(typeof sent[0].timeout, "number", "with Firecrawl's timeout");
@@ -107,9 +124,9 @@ test("a pdfMaxPages set past what the timeout reads is sent as set; Firecrawl's 
   assert.equal(receipt.cost.usd, 0);
 });
 
-test("whatever a scrape asks, the run is never charged more than Firecrawl billed it, and pays only for text that came back", async () => {
+test("whatever a scrape asks, the run is never charged more than Firecrawl billed it, and pays only for text that came back", async (t) => {
   for (const [left, settings] of [[0.5, undefined], [5, undefined], [Infinity, undefined], [Infinity, { pdfMaxPages: 300 }], [Infinity, { pdfMaxPages: 800 }], [0.05, undefined]]) {
-    const { w, booked, billed } = slowWeb(left, settings);
+    const { w, booked, billed } = slowWeb(t, left, settings);
     const { answer } = await w.fetch(PDF);
     const charged = booked.reduce((sum, usd) => sum + usd, 0);
     const said = `left ${left}, settings ${JSON.stringify(settings)}: billed ${JSON.stringify(billed)}, charged ${charged}`;
