@@ -13,6 +13,7 @@
 // A write never fails or holds up the run: each is caught and said on the log, and the claim goes on.
 import type { ComputerProvider, ComputerResources, ComputerSpec } from "@parcha/agentrun-computer";
 import type { ComputeFigures } from "../compute-cost.js";
+import { errLine } from "../line-out.js";
 import type { ComputerIntervals } from "../store/index.js";
 
 /** The store as these writes need it: its intervals, where it keeps them (a test's store or an older caller's may not). */
@@ -30,8 +31,8 @@ export interface IntervalWrites {
   booked(provider: string, providerId: string, ms: number): Promise<void>;
 }
 
-/** The default log: the runner's stderr, as its other lines. */
-export const stderrLog = (line: string): void => void process.stderr.write(`agentrun-serve runner: ${line}\n`);
+/** The default log: the runner's stderr, as its other lines (line-out.ts errLine: off the event loop to a file). */
+export const stderrLog = (line: string): void => errLine(`agentrun-serve runner: ${line}`);
 
 const count = (value: unknown): number | null => (typeof value === "number" && Number.isFinite(value) ? value : null);
 
