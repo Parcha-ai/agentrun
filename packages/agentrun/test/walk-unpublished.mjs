@@ -79,11 +79,15 @@ export async function unpublished(manifest, local, has) {
   return need;
 }
 
-/** A manifest with each dependency on a packed package pointed at its tarball: `packed` maps a name to its spec. */
+/** A manifest with each dependency on a packed package pointed at its tarball: `packed` maps `name@version` to its
+ *  spec. A pin at another version than the one packed keeps its version, for npm to serve. */
 export function pointAt(manifest, packed) {
   const out = structuredClone(manifest);
   for (const field of ["dependencies", "optionalDependencies"]) {
-    for (const name of Object.keys(out[field] ?? {})) if (packed[name]) out[field][name] = packed[name];
+    for (const [name, version] of Object.entries(out[field] ?? {})) {
+      const spec = packed[`${name}@${version}`];
+      if (spec) out[field][name] = spec;
+    }
   }
   return out;
 }
@@ -133,7 +137,7 @@ async function main([command, launcher, dir, walkDir]) {
   for (const p of need) {
     const file = execFileSync("npm", ["pack", p.dir, "--pack-destination", dir, "--ignore-scripts", "--silent"], { encoding: "utf8" }).trim().split("\n").pop();
     files[p.name] = join(dir, file);
-    packed[p.name] = `file:${walkDir}/${basename(file)}`;
+    packed[`${p.name}@${p.version}`] = `file:${walkDir}/${basename(file)}`;
   }
   const server = files[`${SCOPE}agentrun-serve`];
   const problem = server && consoleProblem(server);

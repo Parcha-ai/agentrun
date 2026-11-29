@@ -60,11 +60,29 @@ test("npm lacking a package this checkout has at another version, or not at all,
 });
 
 test("pointAt moves only the packed packages' dependencies to their tarballs, and leaves the manifest it was given", () => {
-  const packed = { "@parcha/agentrun-serve": "file:/tmp/launcher/parcha-agentrun-serve-0.1.0-beta.68.tgz" };
+  const tarball = "file:/tmp/launcher/parcha-agentrun-serve-0.1.0-beta.68.tgz";
+  const packed = { "@parcha/agentrun-serve@0.1.0-beta.68": tarball };
   const pointed = pointAt(LAUNCHER, packed);
-  assert.deepEqual(pointed.dependencies, { "@earendil-works/pi-ai": "1.5.2", "@parcha/agentrun-serve": packed["@parcha/agentrun-serve"] });
+  assert.deepEqual(pointed.dependencies, { "@earendil-works/pi-ai": "1.5.2", "@parcha/agentrun-serve": tarball });
   assert.equal(LAUNCHER.dependencies["@parcha/agentrun-serve"], "0.1.0-beta.68");
-  assert.deepEqual(pointAt({ name: "x", optionalDependencies: { "@parcha/agentrun-serve": "0.1.0-beta.68" } }, packed).optionalDependencies, packed);
+  assert.deepEqual(pointAt({ name: "x", optionalDependencies: { "@parcha/agentrun-serve": "0.1.0-beta.68" } }, packed).optionalDependencies, { "@parcha/agentrun-serve": tarball });
+});
+
+test("pointAt keeps a pin at another version than the one packed, so a mixed-version plan walks what each package asked for", async () => {
+  // The server pins the kernel at beta.68 (packed with it); the dsl pins it at beta.67, which npm serves.
+  const local = {
+    ...LOCAL,
+    "@parcha/agentrun-dsl": ws("@parcha/agentrun-dsl", "0.1.0-beta.68", { "@parcha/agentrun-kernel": "0.1.0-beta.67" }),
+  };
+  const need = await unpublished(LAUNCHER, local, async (name) => name !== "@parcha/agentrun-serve");
+  assert.deepEqual(need.map((p) => `${p.name}@${p.version}`), ["@parcha/agentrun-serve@0.1.0-beta.68", "@parcha/agentrun-dsl@0.1.0-beta.68", "@parcha/agentrun-kernel@0.1.0-beta.68"]);
+  const packed = Object.fromEntries(need.map((p) => [`${p.name}@${p.version}`, `file:/tmp/launcher/${p.name.split("/")[1]}.tgz`]));
+  assert.deepEqual(pointAt(local["@parcha/agentrun-dsl"].manifest, packed).dependencies, { "@parcha/agentrun-kernel": "0.1.0-beta.67" });
+  assert.deepEqual(pointAt(local["@parcha/agentrun-serve"].manifest, packed).dependencies, {
+    "@parcha/agentrun-dsl": "file:/tmp/launcher/agentrun-dsl.tgz",
+    "@parcha/agentrun-kernel": "file:/tmp/launcher/agentrun-kernel.tgz",
+    "hono": "4.0.0",
+  });
 });
 
 test("the row's words name what npm lacks and every package walked from this checkout", async () => {
@@ -81,7 +99,7 @@ test("repack writes a tarball again with the new package.json and every other fi
   const tgz = join(dir, "launcher.tgz");
   execFileSync("tar", ["-czf", tgz, "-C", dir, "package"]);
   assert.deepEqual(manifestOf(tgz), LAUNCHER);
-  repack(tgz, pointAt(LAUNCHER, { "@parcha/agentrun-serve": "file:/tmp/launcher/serve.tgz" }));
+  repack(tgz, pointAt(LAUNCHER, { "@parcha/agentrun-serve@0.1.0-beta.68": "file:/tmp/launcher/serve.tgz" }));
   assert.equal(manifestOf(tgz).dependencies["@parcha/agentrun-serve"], "file:/tmp/launcher/serve.tgz");
   assert.equal(execFileSync("tar", ["-xzOf", tgz, "package/bin/agentrun.mjs"], { encoding: "utf8" }), "#!/usr/bin/env node\n");
 });
