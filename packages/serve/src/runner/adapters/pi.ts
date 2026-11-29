@@ -27,6 +27,7 @@ import { sessionProvider, type SessionLike, type SessionModelPort, tierProvider 
 import { type CallStatus, KINDS } from "../journal-kinds.js";
 import { CALL_REFUSED } from "../../timeline/index.js";
 import { type ComputerCallRecord, recordingCalls } from "../../computer-calls.js";
+import { TOOL_VALUE } from "../../result.js";
 import { type HeldRedact, mustHold } from "../redact.js";
 
 /** What the adapter loop lends pi for one claim: the run's Harness, its registry, and where pi's models go. */
@@ -164,9 +165,6 @@ const PROVIDER = "agentrun-session";
  *  it (cap-short.ts). */
 export const PI_BASE_INPUT_TOKENS = 340;
 
-/** A host tool's value (HostTool's `structured`) in its pi result's details, which the model never reads: what a call
- *  nested in tools_call or a script reads (piNested). */
-const HOST_VALUE = "agentrun.value";
 const INPUT_REQUEST = "agentrun:input";
 
 /** pi as an AgentAdapter for one claim's run. */
@@ -689,7 +687,7 @@ function piNested(api: ToolExecutionApi, context: Context, touched: ReadonlySet<
       const said = typeof value === "string" ? value : parts.map((part) => (part && typeof part === "object" && "text" in part ? String(part.text) : "")).join("");
       const images: ToolImage[] = parts.flatMap((part) => (part?.type === "image" && typeof part.data === "string" && typeof part.mimeType === "string" ? [{ data: part.data, mimeType: part.mimeType }] : []));
       // A host tool's value rides its result's details (piTool), recorded with it: a script's call is answered it.
-      const structured = (result.details as { [HOST_VALUE]?: JsonValue } | undefined)?.[HOST_VALUE];
+      const structured = (result.details as { [TOOL_VALUE]?: JsonValue } | undefined)?.[TOOL_VALUE];
       // A refusal in the gate's words (this session's), or, answered from an earlier session's record, said so.
       const words = refused ? (refusals.get(callId) ?? `${name} was refused (the run's tool settings or a person's answer), and it did not run.`) : undefined;
       // A call a crash cut off reads in the kernel's words for an outcome not known (INTERRUPTED_TEXT), as a CLI's call cut
@@ -868,7 +866,7 @@ export function piTool(tool: HostTool, io: PiSessionIO, attemptOf: (callId: stri
       // with it: what tools_call or a script reads (piNested). A call the model made itself keeps its result as it was.
       // A nesting tool that ended at a refused nested call (a script stopped there) carries the refusal mark, as the
       // nested call's result does (refusalWords): its rows read refused, never as a call that ran and failed.
-      const details = { ...(answer.structured !== undefined && api.callId.includes("/") ? { [HOST_VALUE]: answer.structured } : {}), ...(answer.refused && answer.isError ? { [CALL_REFUSED]: true } : {}) };
+      const details = { ...(answer.structured !== undefined && api.callId.includes("/") ? { [TOOL_VALUE]: answer.structured } : {}), ...(answer.refused && answer.isError ? { [CALL_REFUSED]: true } : {}) };
       return { output: [{ type: "text" as const, text }, ...images], ...(answer.isError ? { isError: true } : {}), ...(Object.keys(details).length ? { details } : {}) } as never;
     },
   });

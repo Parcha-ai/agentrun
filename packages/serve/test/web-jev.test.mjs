@@ -15,6 +15,7 @@ import { test } from "node:test";
 import { CANARY as JEV_KEY } from "./fixtures/faux-jev-web.mjs";
 import { CANARY as PARALLEL_KEY } from "./fixtures/faux-parallel.mjs";
 import { agent, paidBookings, serve, toolLedger } from "./support.mjs";
+import { TOOL_VALUE } from "../dist/result.js";
 
 const { searchFor, webSearchTool } = await import("../dist/web-search.js");
 const { webFetchTool } = await import("../dist/web-fetch.js");
@@ -207,7 +208,7 @@ test("a failing Jev leaves the results unsifted, as without it; a fetch with no 
 
   processEnv(t, "AGENTRUN_TEST_FAUX_JEV_STATUS", undefined);
   const before = calls().length;
-  const read = async (env) => (await onLedger(async () => (await webFetchTool(env).execute({ url: "http://public.example/notes.txt" }, {}, {})).details)).got;
+  const read = async (env) => (await onLedger(async () => (await webFetchTool(env).execute({ url: "http://public.example/notes.txt" }, {}, {})).details[TOOL_VALUE])).got;
   const plain = await read(claimEnv());
   const judged = await read(claimEnv({ TYPESAFE_API_KEY: JEV_KEY }));
   assert.equal(plain.ok, true, `the page was read: ${JSON.stringify(plain)}`);
@@ -367,7 +368,7 @@ for (const [status, code] of [["401", "auth"], ["402", "payment_required"]]) {
     assert.deepEqual(second.rows.filter((row) => row.charged_by === "jev"), [], "nothing held or booked for Jev");
     assert.equal(second.got.receipt.classifier.requests, 0, "the record says no request was sent");
 
-    const read = await onLedger(async () => (await webFetchTool(env).execute({ url: "http://public.example/notes.txt", objective: "where widgets are incorporated" }, {}, {})).details);
+    const read = await onLedger(async () => (await webFetchTool(env).execute({ url: "http://public.example/notes.txt", objective: "where widgets are incorporated" }, {}, {})).details[TOOL_VALUE]);
     assert.equal(calls().length, asked, "nor does its next fetch with an objective");
     assert.ok(read.got.sift?.startsWith("objective not applied (held)"), `the fetch's sift says Jev is held, in a fetch's words: ${read.got.sift}`);
     assert.deepEqual(read.rows.filter((row) => row.charged_by === "jev"), [], "nothing held or booked for Jev");

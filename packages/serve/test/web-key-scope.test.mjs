@@ -9,6 +9,7 @@ import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
+import { TOOL_VALUE } from "../dist/result.js";
 
 const { searchFor } = await import("../dist/web-search.js");
 const { webFetchTool } = await import("../dist/web-fetch.js");
@@ -68,7 +69,7 @@ test("the pages a run fetched serve that run alone: another claim's fetch of the
   const withWeb = (key) => ({ ...claimEnv(key), AGENTRUN_SERVE_FAUX_WEB: FAUX_WEB });
   const [toolA, toolB] = [webFetchTool(withWeb(a)), webFetchTool(withWeb(b))];
   const url = "http://public.example/notes.txt";
-  const read = async (tool) => (await tool.execute({ url }, {}, {})).details;
+  const read = async (tool) => (await tool.execute({ url }, {}, {})).details[TOOL_VALUE];
   const first = await read(toolA);
   assert.equal(first.ok, true, `run A read the page: ${JSON.stringify(first)}`);
   const second = await read(toolB);

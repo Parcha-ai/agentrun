@@ -5,7 +5,7 @@ import type { TSchema } from "typebox";
 import type { JsonValue } from "@earendil-works/chord/json";
 import { defineTool, type ToolRegistration } from "@earendil-works/pi-durable";
 import { type Breaker, breakers, fitSearch, type Search, type SearchBounds, type SearchProvider, searchArgs, searchText, serves, WEB_SEARCH_DESCRIPTION, WEB_SEARCH_PARAMETERS } from "@parcha/agentrun-web";
-import { forModel } from "./result.js";
+import { forModel, valueDetails } from "./result.js";
 import { planeOf, searchChainOf, whyUnavailable } from "./tool-plane.js";
 import { WEB_FETCH_TOOL } from "./web-fetch.js";
 import { logReceipt, ordersOf, type SearchOn, searchingOn, webOf } from "./web-run.js";
@@ -51,7 +51,8 @@ export function webSearchTool(env: NodeJS.ProcessEnv, models?: SearchOn, fake?: 
     replay: "safe",
     execute: async (args, _api, context) => {
       const answer = fake ? fitSearch(fake(args as Record<string, unknown>, named)) : await searched(env, args as Record<string, unknown>, breakerOf, context?.abortSignal, models, "web", bounds);
-      return forModel(searchText(answer), { details: answer });
+      // The model reads the text; a script's nested call reads the Search itself (TOOL_VALUE, hostToolOf).
+      return forModel(searchText(answer), { details: valueDetails(answer) });
     },
   });
 }
