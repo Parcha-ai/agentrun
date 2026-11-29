@@ -9,8 +9,10 @@ import { agent, follow } from "./support.mjs";
 
 /** The faux model and faux harness learning's tests run on (fixtures/faux-learn.mjs). */
 export const LEARN = new URL("./fixtures/faux-learn.mjs", import.meta.url).pathname;
-/** What every run whose owner corrected it is told first under `# Learned` (learning.ts laidLearned). */
+/** What every run whose owner corrected it is told first under `# Learned` (learning.ts learnedBlock). */
 export const CORRECTIONS_INTRO = "Your owner's standing corrections from earlier runs, one per line. Follow each one that applies.";
+/** What it is told after its corrections: they cover its whole answer, and an ending goes before the json block. */
+export const CORRECTIONS_REACH = "These corrections cover everything you hand back, files you write as your report included, and come before any output format above: where one asks for something at the end of your answer and your answer ends with a ```json block, put it just before that block.";
 /** What `# Learned` says when the owner corrected nothing yet. */
 export const NOTHING_YET = "Nothing learned yet.";
 export const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
