@@ -15,14 +15,16 @@ export function releaseEmbed({ tag, url, notes }) {
   const [intro, upgrade] = notes.replace(/<!--[^]*?-->/g, '').trim()
     .split(/^\*\*Upgrading and going back:\*\*\s*$/m);
   const summary = intro.split(/\n\s*\n/, 1)[0].replace(/\s+/g, ' ').trim();
-  const upgradeLine = upgrade?.match(/^- (.+)$/m)?.[1];
+  const upgradeSection = upgrade?.trimStart().split(/^(?:#{1,6} +|\*\*[^*\n]+:\*\*[ \t]*$)/m, 1)[0];
+  const upgradeNote = upgradeSection?.split(/\n(?:[ \t]*\n|(?=[-*] ))/, 1)[0]
+    .replace(/^[-*] /, '').replace(/\s+/g, ' ').trim();
   return {
     title: `AgentRun ${tag}`,
     url,
     color: 0x5865f2,
     description: [summary.length <= 1200 ? summary : '', `[Read the full release notes and install instructions](${url})`]
       .filter(Boolean).join('\n\n'),
-    fields: upgradeLine?.length <= 1024 ? [{ name: 'Before you upgrade', value: upgradeLine }] : [],
+    fields: upgradeNote && upgradeNote.length <= 1024 ? [{ name: 'Before you upgrade', value: upgradeNote }] : [],
     footer: { text: tag.includes('-') ? 'GitHub prerelease' : 'GitHub release' },
   };
 }

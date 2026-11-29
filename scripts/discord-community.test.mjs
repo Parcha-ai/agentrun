@@ -20,6 +20,32 @@ test('release card includes the source summary and first upgrade note with the f
   assert.throws(() => releaseEmbed({ tag, notes, url: '' }), /does not match/);
 });
 
+test('release card takes the first prose upgrade warning before later migration bullets', () => {
+  const notes = [
+    'New runner controls.',
+    '',
+    '**Upgrading and going back:**',
+    '',
+    'Drain old Postgres runners before deploying.',
+    'Start the new server before restarting the runners.',
+    '',
+    '- The earlier migration is additive.',
+    '',
+    '**Known issues:**',
+    '',
+    '- Another note.',
+  ].join('\n');
+  assert.deepEqual(releaseEmbed({ tag, url: releaseUrl, notes }).fields, [{
+    name: 'Before you upgrade',
+    value: 'Drain old Postgres runners before deploying. Start the new server before restarting the runners.',
+  }]);
+});
+
+test('an empty upgrade section cannot pick up a note from the next section', () => {
+  const notes = 'Summary.\n\n**Upgrading and going back:**\n\n**Known issues:**\n\n- Another note.';
+  assert.deepEqual(releaseEmbed({ tag, url: releaseUrl, notes }).fields, []);
+});
+
 test('Discord sends an embed without pings and keeps the URL out of transport errors', async () => {
   const embed = { title: 'Release', description: '@everyone' };
   const receipt = await discordRequest(webhookUrl, embed, async (url, request) => {
