@@ -1,5 +1,5 @@
 // A keyed Firecrawl web_fetch on a capped run's one ledger (paid-calls.ts paidRequest, the kernel cap's paidCalls): held
-// at Firecrawl's most for the scrape (10,000 PDF pages, or the pdfMaxPages setting) when that fits what the cap has left,
+// at the scrape's pages (the 200 Firecrawl's timeout reads, or the pdfMaxPages setting) when that fits what the cap has left,
 // else at what is left, and then sent with its PDF pages capped to what that hold buys, so Firecrawl never parses (or
 // bills) past the hold. Refused, nothing sent, only when what is left buys not even one page. Settled at the creditsUsed
 // Firecrawl reports, never above the hold. Firecrawl is a fake send; the key is a canary; the network is a table.
@@ -8,6 +8,7 @@ import { test } from "node:test";
 import { memorySessionStore } from "@parcha/agentrun-kernel/testing";
 import { publicCheck, publicFetch, readPage } from "@parcha/pi-browser";
 import { createWeb } from "@parcha/agentrun-web";
+import { FIRECRAWL_PDF_PAGES_IN_TIME } from "../../web/dist/providers/firecrawl.js";
 import { bookedIn, paidRequest } from "../dist/paid-calls.js";
 import { network } from "../../web/test/fixtures/fake-network.mjs";
 
@@ -37,8 +38,8 @@ async function cappedRun(capUsd, answer, settings) {
 }
 const pdfPagesOf = (body) => body.parsers?.find((parser) => parser.type === "pdf")?.maxPages;
 
-test("a run capped at $5 fetches an HTML page on keyed Firecrawl: admitted at what the cap has left, its PDF pages capped to that, charged the 1 credit reported", async () => {
-  const run = await cappedRun(5, () => page({ creditsUsed: 1 }));
+test("a run capped at $5 fetches an HTML page on keyed Firecrawl asked 10,000 PDF pages (pdfMaxPages): admitted at what the cap has left, its PDF pages capped to that, charged the 1 credit reported", async () => {
+  const run = await cappedRun(5, () => page({ creditsUsed: 1 }), { pdfMaxPages: 10_000 });
   const { answer } = await run.fetch();
   assert.equal(answer.ok, true, `the fetch was admitted: ${JSON.stringify(answer).slice(0, 300)}`);
   assert.equal(answer.text, "Page text.");
@@ -66,10 +67,10 @@ test("what is left buys not one page: refused in the cap's words, nothing sent, 
   near(run.paid.spentUsd(), 0, "nothing booked");
 });
 
-test("a cap that holds Firecrawl's whole most sends the body as it is: no PDF cap added; a pdfMaxPages under what is left stays as set", async () => {
+test("a cap that holds the scrape's whole hold sends the body as it is: the 200 pages Firecrawl's timeout reads; a pdfMaxPages under what is left stays as set", async () => {
   const whole = await cappedRun(20, () => page({ creditsUsed: 1 }));
   assert.equal((await whole.fetch()).answer.ok, true);
-  assert.equal(pdfPagesOf(whole.sent[0]), undefined, "no parsers added when the whole hold fits");
+  assert.equal(pdfPagesOf(whole.sent[0]), FIRECRAWL_PDF_PAGES_IN_TIME, "the pages asked, unchanged, when the whole hold fits");
   const set = await cappedRun(5, () => page({ creditsUsed: 1 }), { pdfMaxPages: 100 });
   assert.equal((await set.fetch()).answer.ok, true);
   assert.equal(pdfPagesOf(set.sent[0]), 100, "the setting's 100 pages, under the 5,050 the cap has left");
@@ -85,7 +86,7 @@ test("a Firecrawl that reports more than the hold is charged the hold, never pas
 test("an uncapped run sends the scrape as asked and charges the credits reported; a plain paid request is charged its price", async () => {
   const run = await cappedRun(undefined, () => page({ creditsUsed: 3 }));
   assert.equal((await run.fetch()).answer.ok, true);
-  assert.equal(pdfPagesOf(run.sent[0]), undefined, "no pages added on an uncapped run");
+  assert.equal(pdfPagesOf(run.sent[0]), FIRECRAWL_PDF_PAGES_IN_TIME, "the pages asked, unchanged, on an uncapped run");
   near(run.paid.spentUsd(), credits(3), "the 3 credits reported");
   const fee = { name: "Parallel's search", by: "parallel", usd: 0.001, basis: "Parallel's list price" };
   await bookedIn({ call: "c8", paid: run.paid }, () => paidRequest(fee, async () => new Response("{}", { status: 200 })));
