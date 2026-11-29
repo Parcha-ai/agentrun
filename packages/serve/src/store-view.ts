@@ -18,6 +18,7 @@ import { CAPACITY_REASON, capacityEndMessage } from "./computer-capacity.js";
 import { COMPUTER_UNAVAILABLE_CODE, lostEndMessage } from "./computer-lost.js";
 import type { CapLimit } from "./cap.js";
 import { refusedEndMessage, RUNNER_REFUSED_CODE } from "./runner/presence.js";
+import { cutAnswerEnd } from "./runner/loop-contract.js";
 import { launchOf } from "./handed-values.js";
 import { learningStartOf, RUN_TITLE_CHARS, type RunLaunch, seedFailed } from "./run-launch.js";
 import { forgetPersonText, PERSON_CUT, personClean, titleHeadHeld } from "./person-text.js";
@@ -862,12 +863,14 @@ async function viewOfRun(store: Store, runId: string, deps: ViewDeps, run: Store
   const ownOutput = row.kind === "workflow" ? output : status === "completed" && structured && "value" in structured ? structured.value : null;
   const servedOutput = !unshown && ownOutput !== null && ownOutput !== undefined ? redactedOutputWhole(ownOutput, values) : null;
   // A run its cap ended once its cost passed it (spend_cap_reached) keeps the answer it paid for, as main kept it: the
-  // response that crossed the cap was answered and billed, so its text is the run's answer, cut as it came.
+  // response that crossed the cap was answered and billed, so its text is the run's answer, cut as it came. So does a run
+  // whose answer was cut at the model's output limit, or at the output its cap left (loop-contract's cutAnswerEnd): the
+  // model wrote it and never finished, and the run still reads failed in the cut's words, so it is never taken for done.
   // Its answer is the newest answer row, else (a response cut at its length) the newest text it said; never the row's
-  // summary, which holds the cap's words.
-  const overCap = status === "failed" && overCapMessage(row.summary ?? null) !== undefined;
+  // summary, which holds the cap's or the cut's words.
+  const keepsCut = status === "failed" && (overCapMessage(row.summary ?? null) !== undefined || cutAnswerEnd(row.summary));
   // A text the timeline cut at its cap is read whole from the journal and served as an answer row is (wholeAnswerFor).
-  const capRow = overCap && !unshown ? (run.rows.findLast((r) => r.kind === "final_answer" && r.agent_label !== LEARNING_LABEL) ?? run.rows.findLast((r) => r.kind === "text_block" && r.agent_label !== LEARNING_LABEL)) : undefined;
+  const capRow = keepsCut && !unshown ? (run.rows.findLast((r) => r.kind === "final_answer" && r.agent_label !== LEARNING_LABEL) ?? run.rows.findLast((r) => r.kind === "text_block" && r.agent_label !== LEARNING_LABEL)) : undefined;
   let capAnswer = capRow?.text ?? null;
   if (capRow?.kind === "text_block" && capAnswer !== null && (capAnswer.length >= CAPS.text || capAnswer.endsWith("...") || capAnswer === "[redacted]")) {
     const whole = (await runTimeline(store, runId, BACKGROUND_CONTEXT, { settled: true, caps: { text: Number.POSITIVE_INFINITY } })).find((r) => r.id === capRow.id)?.text;
@@ -876,7 +879,7 @@ async function viewOfRun(store: Store, runId: string, deps: ViewDeps, run: Store
   // Why a completed agentic run with an output schema has no output (its answer still missed the schema after the runner's
   // one retry), in shown words: a JSON parse error can quote the answer.
   const outputError = row.kind === "agentic" && !unshown && structured && "why" in structured ? { output_error: shownWords(structured.why) } : {};
-  const result = status === "completed" ? { output: servedOutput, final_answer: servedAnswer(finalAnswer), ...outputError } : overCap ? { output: null, final_answer: servedAnswer(capAnswer) } : null;
+  const result = status === "completed" ? { output: servedOutput, final_answer: servedAnswer(finalAnswer), ...outputError } : keepsCut ? { output: null, final_answer: servedAnswer(capAnswer) } : null;
   // A failed run's reason in the model's own words when the store holds them: the last model-error row's text (a provider's
   // refusal, rendered from its pi.assistant error entry), else the run row's summary (the runner's generic "gave no answer").
   // It reads as the run's Timeline error row does (run-cut.ts runErrorWordsOf, main's errorWords): a refused key in plain
