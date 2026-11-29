@@ -17,7 +17,7 @@ import { homedir, constants as osConstants } from "node:os";
 import { delimiter, isAbsolute, join, resolve, win32 } from "node:path";
 import { parseArgs } from "node:util";
 import { COMMANDS, SECRET_ROUTES } from "./commands.generated.mjs";
-import { ALL, FLAGS, MAX_PAGES, REQUEST_MS, START_MS, WAIT, backoff, followTimeline, pause, timelineMark, timerMs, waitRun } from "./follow.mjs";
+import { ALL, FLAGS, MAX_PAGES, REQUEST_MS, START_ANSWER_MS, START_MS, WAIT, backoff, followTimeline, pause, timelineMark, timerMs, waitRun } from "./follow.mjs";
 import { guarded, refusalExit } from "./login.mjs";
 import { LOCAL } from "./local.mjs";
 import { apiBase, checkedBase } from "./target.mjs";
@@ -673,8 +673,10 @@ async function command(entry, argv, env, io) {
 
 const IDEMPOTENCY_KEY = "Idempotency-Key";
 
-/** `runs start AGENT_ID ... --wait`: the start, then the run waited for (waitRun). The start is bounded by --timeout,
- *  which the wait then has what is left of, else by START_MS. A start the server refuses as one to send again
+/** `runs start AGENT_ID ... --wait`: the start, then the run waited for (waitRun). Sending starts is bounded by
+ *  --timeout, which the wait then has what is left of, else by START_MS. The answer to a start already sent is waited
+ *  for up to START_ANSWER_MS from the command's start when --timeout is shorter: the server may have made the run
+ *  before answering, and a start given up on names no run. A start the server refuses as one to send again
  *  (retryAfterOf: `retryable: true`, such as a run still starting, a busy store or an install restarting, or a 409
  *  `idempotency_in_progress`) is sent again with the same body and the same Idempotency-Key, after the wait it names
  *  (else 2 s), backing off, until that bound: the server answers a retry with the run it started, never a second one.
@@ -688,6 +690,7 @@ async function startAndWait(client, req, agentId, timeout) {
   const began = Date.now();
   const bound = timeout ?? START_MS;
   const deadline = began + bound;
+  const answered = began + Math.max(bound, START_ANSWER_MS);
   const firing = req.body === undefined ? undefined : jsonOf(req.body)?.value?.trigger_firing;
   const key = req.headers[IDEMPOTENCY_KEY] ?? (firing === undefined ? randomUUID() : undefined);
   const headers = key === undefined ? req.headers : { ...req.headers, [IDEMPOTENCY_KEY]: key };
@@ -696,10 +699,10 @@ async function startAndWait(client, req, agentId, timeout) {
   const again = `look for it with \`agentrun runs list --agent ${agentId}\`, or start it again ${key !== undefined ? `with --idempotency-key ${key}` : `with the same trigger_firing${firingId ? ` (firing ${firingId})` : ""}`} to get that run rather than a second one.`;
   let reached = false;
   for (let tries = 1; ; tries++) {
-    const left = Math.max(1, deadline - Date.now());
+    const left = Math.max(1, answered - Date.now());
     const started = await request(client, { ...req, headers, retryable: true, signal: AbortSignal.timeout(timerMs(left)) });
     if (started.late) {
-      const said = `The server did not answer the start within ${bound / 1000} s; it may have started the run: ${again}`;
+      const said = `The server did not answer the start within ${(answered - began) / 1000} s; it may have started the run: ${again}`;
       if (timeout === undefined) throw new Exit(3, said);
       return io.stderr.write(`${said}\n`), 1;
     }
@@ -737,7 +740,8 @@ async function startAndWait(client, req, agentId, timeout) {
     if (started.code !== undefined) return started.code;
     const run = jsonOf(started.bytes)?.value;
     if (!runIdOk(run?.run_id)) return io.stderr.write("The server's answer to the start names no usable run_id.\n"), 1;
-    return waitRun(client, run.run_id, timeout === undefined ? undefined : Math.max(1, timeout - (Date.now() - began)));
+    const named = () => io.stderr.write(`Run ${run.run_id} was started and goes on: wait for it with \`agentrun runs wait ${run.run_id}\`.\n`);
+    return waitRun(client, run.run_id, timeout === undefined ? undefined : Math.max(1, timeout - (Date.now() - began)), undefined, named);
   }
 }
 
