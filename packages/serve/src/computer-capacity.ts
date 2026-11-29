@@ -10,6 +10,9 @@ import { COMPUTER_UNAVAILABLE_CODE } from "./computer-lost.js";
 /** The server's words for a provider at capacity: what the run's error and its Timeline say. */
 export const CAPACITY_WORDS = "the computer provider is at capacity; try again shortly or choose another computer";
 
+/** The run's error's `details.reason` for a create refused for capacity: what a client matches, not the words. */
+export const CAPACITY_REASON = "capacity";
+
 /** A create its provider refused for capacity, in the server's words; the vendor's were logged where it was thrown. */
 export class CapacityRefused extends Error {
   override name = "CapacityRefused";

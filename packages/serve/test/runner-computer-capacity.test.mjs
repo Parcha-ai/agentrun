@@ -100,7 +100,7 @@ test("a create the provider refuses for capacity fails the run computer_unavaila
   const run = await failedRun(t, { code: "limit", message: VENDOR });
   assert.deepEqual(run.creates, [`${RUN}#1`], "one create, never sent again by the claim");
   assert.equal(run.requests.length, 0, "no model request: the run ended before its first turn");
-  assert.deepEqual(run.served.error, { code: "computer_unavailable", message: OURS, retryable: true }, JSON.stringify(run.served.error));
+  assert.deepEqual(run.served.error, { code: "computer_unavailable", message: OURS, retryable: true, details: { reason: "capacity" } }, JSON.stringify(run.served.error));
   assert.equal(run.served.status, "failed");
   const rows = run.timeline.filter((row) => [row.summary, row.text].some((text) => typeof text === "string" && text.includes(OURS)));
   assert.ok(rows.length > 0, `a Timeline row says why in the server's words: ${JSON.stringify(run.timeline.map((row) => [row.kind, row.summary, row.text]))}`);
