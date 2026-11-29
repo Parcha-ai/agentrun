@@ -3120,7 +3120,7 @@ class SqliteStore implements Store {
     return { ...claim, until };
   }
 
-  async renewMany(claims: readonly Claim[], { leaseMs = DEFAULT_LEASE_MS }: { leaseMs?: number } = {}): Promise<(Claim | Fenced)[]> {
+  async renewMany(claims: readonly Claim[], { leaseMs = DEFAULT_LEASE_MS, revive = false }: { leaseMs?: number; revive?: boolean } = {}): Promise<(Claim | Fenced)[]> {
     if (claims.length === 0) return [];
     // One transaction for every claim, in a few statements whatever their count: the rows held in one, then one update
     // for each RENEW_CHUNK claims, each claim under its own fence. A runner's 300 claims are never 300 round trips with
@@ -3135,7 +3135,8 @@ class SqliteStore implements Store {
         const chunk = claims.slice(at, at + RENEW_CHUNK);
         // The deadlines' clock (the database's on Postgres) judges each lease and stamps the next one.
         const now = this.#clock();
-        const fences = chunk.map((claim) => claimFence(claim, now));
+        // `revive`: a lease that ran out is renewed too, while the claim's epoch and runner still hold the run (fence.ts).
+        const fences = chunk.map((claim) => claimFence(claim, now, revive ? "revive" : "held"));
         const rows = await tx.all<{ id: string; epoch: number; runner: string; claimed_until: number }>(
           `UPDATE runs SET claimed_until = ${now.sql} + ? WHERE ${fences.map((fence) => `(${fence.where} AND runner = ?)`).join(" OR ")} RETURNING id, epoch, runner, claimed_until`,
           ...now.params, leaseMs, ...fences.flatMap((fence, i) => [...fence.params, chunk[i]!.runner]),

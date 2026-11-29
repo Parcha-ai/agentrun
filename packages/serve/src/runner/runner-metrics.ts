@@ -1,11 +1,14 @@
 // A runner's metrics as log lines, in the server's one log format (print.ts logLine: `at=<ISO> event=<name> key=value`),
 // so a log-based metric counts them or reads a figure from them with no metrics server. Runner names, run ids, epochs,
-// causes and numbers only: never a prompt, a key, a path or a customer's word. Six lines:
+// causes and numbers only: never a prompt, a key, a path or a customer's word. Seven lines:
 //
 // - `runner_claimed runner run epoch from`, one per claim; `took_over=1` when it took the run over from a runner whose
 //   lease ran out (`lost_runner`, that runner): the run's earlier runner died or lost its claim.
 // - `runner_hand_back runner run epoch cause`, one per run the runner gave back still running (runner.ts HandBackCause:
-//   drain, interrupted, end_retry, give_back), and `cause=claim_lost` with `why` (fenced, not_renewed) for a claim it lost.
+//   drain, interrupted, end_retry, give_back), and `cause=claim_lost` with `why` (fenced, not_renewed) for a claim it lost,
+//   with `late_ms` for not_renewed: how late its loss deadline fired (a held event loop fires it late).
+// - `runner_claim_revived runner run epoch late_ms`, one per claim whose loss deadline fired late and that the one renew
+//   after it kept (runner.ts revive).
 // - `runner_drained runner ms held left`, once per close that held a run: how long the drain took, how many runs it began
 //   with and how many it handed back at its end.
 // - `runner_gauge runner active slots rss_mib loop_delay_ms`, every RUNNER_GAUGE_EVERY_MS while the runner runs: the runs
@@ -34,7 +37,9 @@ export function metricLine(runner: string, event: RunnerEvent): string | undefin
     case "handed-back":
       return logLine("runner_hand_back", { runner, run: event.runId, epoch: event.epoch, cause: event.cause });
     case "claim-lost":
-      return logLine("runner_hand_back", { runner, run: event.runId, epoch: event.epoch, cause: "claim_lost", why: event.why === "not-renewed" ? "not_renewed" : event.why });
+      return logLine("runner_hand_back", { runner, run: event.runId, epoch: event.epoch, cause: "claim_lost", why: event.why === "not-renewed" ? "not_renewed" : event.why, ...(event.lateMs === undefined ? {} : { late_ms: Math.round(event.lateMs) }) });
+    case "claim-revived":
+      return logLine("runner_claim_revived", { runner, run: event.runId, epoch: event.epoch, late_ms: Math.round(event.lateMs) });
     case "drained":
       return logLine("runner_drained", { runner, ms: event.ms, held: event.held, left: event.left });
     case "census-failed":
