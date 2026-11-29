@@ -36,6 +36,7 @@ __all__ = [
     "ApplyTemplateResponseObject12",
     "ApplyTemplateResponseObject12Plan",
     "ApplyTemplateResponseObject12PlanComputer",
+    "ApplyTemplateResponseObject12PlanMcpToolsItem",
     "ApplyTemplateResponseObject12PlanTriggersItem",
     "ApplyTemplateResponseObject12PlanUnmatchedMcpItem",
     "ApplyTemplateResponseObject2",
@@ -1982,7 +1983,7 @@ class AgentRunBlockers(TypedDict):
 
 class _InputIssueRequired(TypedDict):
     field: str
-    reason: Literal["missing", "wrong_type", "not_allowed", "not_an_option", "too_short", "too_long", "too_few", "too_many", "bad_format", "duplicate", "invalid", "not_set_up_here", "redirect", "not_https", "too_many_tools", "tools_too_large", "reserved", "expired", "registration_unavailable", "priced_by_usage", "fallback_metadata"]
+    reason: Literal["missing", "wrong_type", "not_allowed", "not_an_option", "too_short", "too_long", "too_few", "too_many", "bad_format", "duplicate", "invalid", "not_set_up_here", "redirect", "not_https", "too_many_tools", "tools_too_large", "reserved", "expired", "registration_unavailable", "priced_by_usage", "not_granted", "fallback_metadata"]
     message: str
 
 
@@ -9741,7 +9742,7 @@ class ApplyTemplateResponseObject12(TypedDict):
     plan: ApplyTemplateResponseObject12Plan
 
 
-class ApplyTemplateResponseObject12Plan(TypedDict):
+class _ApplyTemplateResponseObject12PlanRequired(TypedDict):
     action: Literal["create", "revise"]
     agent_id: str | None
     current_revision_id: str | None
@@ -9750,6 +9751,11 @@ class ApplyTemplateResponseObject12Plan(TypedDict):
     unmatched_mcp: list[ApplyTemplateResponseObject12PlanUnmatchedMcpItem]
     triggers: list[ApplyTemplateResponseObject12PlanTriggersItem]
     computer: ApplyTemplateResponseObject12PlanComputer | None
+
+
+class ApplyTemplateResponseObject12Plan(_ApplyTemplateResponseObject12PlanRequired, total=False):
+    mcp_tools: list[ApplyTemplateResponseObject12PlanMcpToolsItem]
+    warnings: list[InputIssue]
 
 
 class ApplyTemplateResponseObject12PlanUnmatchedMcpItem(TypedDict):
@@ -9772,6 +9778,13 @@ class ApplyTemplateResponseObject12PlanTriggersItem(_ApplyTemplateResponseObject
 class ApplyTemplateResponseObject12PlanComputer(TypedDict):
     kind: str
     provider: str | None
+
+
+class ApplyTemplateResponseObject12PlanMcpToolsItem(TypedDict):
+    tool: str
+    toolkit: str
+    required: bool
+    granted: bool
 
 
 class _ApplyTemplateResponseObject2Required(TypedDict):

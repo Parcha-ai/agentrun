@@ -39,6 +39,13 @@ export const FLAGS = {
       ["--timeout SECONDS", "with --wait: stop waiting after this long, exit 1 (the run goes on)"],
     ],
   },
+  applyTemplate: {
+    options: { grant: { type: "string", multiple: true }, "grant-all": { type: "boolean" } },
+    help: [
+      ["--grant mcp:<toolkit>/<tool>", "grant one MCP tool the package lists (template get: mcp[].tools[].tool); repeat it for each. Added to a --body's grants. A tool not granted is not the agent's: the dry run's plan lists each under mcp_tools, granted or not, and warns of a required one left out"],
+      ["--grant-all", "grant every MCP tool the package lists, read first with GET /templates/{template}"],
+    ],
+  },
   getTimeline: {
     options: { follow: { type: "boolean" } },
     help: [["--follow", "the timeline as it changes, until the run ends; resumes a dropped connection. On a terminal one line per row, piped one page per line (NDJSON)"]],

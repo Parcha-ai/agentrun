@@ -1532,6 +1532,8 @@ Route: `POST /templates/{template}/apply`.
 - `--sha STRING` (string): The package's sha as you read it (GET /templates `sha`, or an import's answer): the apply, or its plan, is 412 precondition_failed when the package stored under this id is another (an upload of the same name replaced it), nothing changed.
 - `--body JSON|@FILE|-` (application/json, required): The whole body: inline, from a file or from stdin. The flags above win over a JSON body's fields.
 - `--body-type TYPE` (string): The body's type, one of application/json; any other than JSON is sent as given.
+- `--grant mcp:<toolkit>/<tool>` (string, this CLI's own): grant one MCP tool the package lists (template get: mcp[].tools[].tool); repeat it for each. Added to a --body's grants. A tool not granted is not the agent's: the dry run's plan lists each under mcp_tools, granted or not, and warns of a required one left out
+- `--grant-all` (boolean, this CLI's own): grant every MCP tool the package lists, read first with GET /templates/{template}
 
 ### `agentrun template delete TEMPLATE`
 

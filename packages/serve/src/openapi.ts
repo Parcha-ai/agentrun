@@ -65,7 +65,7 @@ import { HOOK_BODY_MS } from "./push-handler.js";
 import { CATCHUP_WINDOW_S, DUE_KEPT, MAX_ACTIVE_RUNS, SEEN_KEPT, FAILURES_TO_PAUSE, FIRING_STATUSES, HISTORY_KEPT, MAX_EVERY_S, RELEASE_WORDS_MAX, SOURCE_KINDS, TARGET_KINDS } from "./triggers.js";
 import { DEFINITION_FIELDS, EXTERNAL_NAME, MODEL_REF, RUN_ID_AHEAD_MS } from "./validate.js";
 import { UUIDV7 } from "./ids.js";
-import { CATEGORIES, COMPUTER_ENTRIES, GRADER_TYPES, MODEL_TIERS } from "./templates.js";
+import { CATEGORIES, COMPUTER_ENTRIES, GRADER_TYPES, MODEL_TIERS, NOT_GRANTED } from "./templates.js";
 import { MARKETPLACE_ENV, MARKETPLACE_LIMITS, MARKETPLACE_RETRY_MS, MARKETPLACE_TTL_MS, MARKETPLACE_URL } from "./marketplace.js";
 import { EXPORT_NOTE_KINDS } from "./agent-package.js";
 import { MCP_SOURCES } from "./mcp-sources.js";
@@ -1795,7 +1795,7 @@ const TEMPLATE_APPLY = {
 };
 /** POST /templates/{template}/apply with dry_run's answer: what the apply would do, nothing written. */
 const TEMPLATE_PLAN = closed({
-  plan: closed({
+  plan: closedWith({
     action: { enum: ["create", "revise"], description: "`create`: the apply makes a new agent; `revise`: it writes a new revision of the agent `agent_id` names." },
     agent_id: { ...NULLABLE_STRING, description: "The agent a revise writes onto; null for a create." },
     current_revision_id: { ...NULLABLE_STRING, description: "That agent's current revision as the plan read it; null for a create." },
@@ -1815,6 +1815,24 @@ const TEMPLATE_PLAN = closed({
       }),
     },
     computer: { anyOf: [closed({ kind: { type: "string" }, provider: NULLABLE_STRING }), { type: "null" }], description: "The computer the apply picks from the package's list; null when the package names none." },
+  }, {
+    mcp_tools: {
+      type: "array",
+      items: closed({
+        tool: { type: "string", description: "Its name in the package, `mcp:<toolkit>/<tool>`: what `grants` names." },
+        toolkit: { type: "string" },
+        required: { type: "boolean", description: "Its need's: true, the package can't do its job without that toolkit." },
+        granted: { type: "boolean", description: "True: the apply grants it, named in `grants` and of a need a saved server here serves. False: the agent is made without it, and its runs can't call it." },
+      }),
+      description: "Every MCP tool the package lists, in its order, granted or not. Only the tools `grants` names are the agent's.",
+      "x-agentrun-serve": "template-plan/2",
+    },
+    warnings: {
+      type: "array",
+      items: ref("schemas/InputIssue"),
+      description: "The apply's warning about its grants, the same the apply answers: `grants` (reason `not_granted`) when it leaves a tool of a required need ungranted, or grants none of the package's MCP tools a saved server here serves, each named. Empty when there is none.",
+      "x-agentrun-serve": "template-plan/2",
+    },
   }),
 });
 const TEMPLATE_APPLIED = closedWith({
@@ -5434,6 +5452,11 @@ export function openapiDocument(capabilityOf: (operationId: string) => string | 
   if (Array.isArray(issueReason.enum) && !issueReason.enum.includes(PRICED_BY_USAGE)) {
     issueReason.enum = [...issueReason.enum, PRICED_BY_USAGE];
     fields.push(`InputIssue.reason.${PRICED_BY_USAGE}`);
+  }
+  // template-plan/2: an apply's warning, and its plan's, for MCP tools of its package it leaves ungranted (server.ts prepareApply).
+  if (Array.isArray(issueReason.enum) && !issueReason.enum.includes(NOT_GRANTED)) {
+    issueReason.enum = [...issueReason.enum, NOT_GRANTED];
+    fields.push(`InputIssue.reason.${NOT_GRANTED}`);
   }
   // A save's warning for a model a harness's own catalog has no metadata for (model.ts catalogMissWarning).
   if (Array.isArray(issueReason.enum) && !issueReason.enum.includes(FALLBACK_METADATA)) {

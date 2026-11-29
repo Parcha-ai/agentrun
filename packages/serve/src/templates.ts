@@ -1277,6 +1277,8 @@ export type ShellHere = { computer: PickedSetting; tools: readonly string[]; wor
 export type ComputerPick = { entry: ComputerEntry; computer: PickedSetting; shell: string | null; dropped: string[]; defaults: string[]; note: string | null };
 
 /** What to do where a package's computer list has no shell to take: in the apply's refusal and its fallback warning. */
+/** An apply's warning reason for MCP tools of its package that it leaves ungranted (server.ts prepareApply). */
+export const NOT_GRANTED = "not_granted";
 export const COMPUTER_FIX = "Turn on Archil in Settings → Workspace, or run AgentRun where Docker answers, then apply again to give it a shell.";
 /** What to do where a package that needs programs (`needs`) has no sandbox to take: a Docker box whose image has them. */
 export const NEEDS_FIX = `Run AgentRun where Docker answers, with Archil off in Settings → Workspace. ${DOCKER_IMAGE_FIX} Then apply again.`;

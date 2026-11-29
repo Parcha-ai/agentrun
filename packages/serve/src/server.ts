@@ -225,7 +225,7 @@ import { mcpNameOf as mcpToolOf, mcpToolName } from "./tool-names.js";
 import { CATCHUP_WINDOW_S, FAILURES_TO_PAUSE, HISTORY_KEPT, MIN_EVERY_S, RELEASE_WORDS_MAX, SOURCE_KINDS, TARGET_KINDS, type TriggerClock, Triggers } from "./triggers.js";
 import type { LaunchHook } from "./trigger-launch-hook.js";
 import { PAYLOAD_KEPT_BYTES } from "./trigger-adapter.js";
-import { applyBodyOf, choiceUnrunnable, COMPOSIO_TRIGGER_FIX, composioTriggerSkipped, COMPUTER_FIX, compiled, feedLeftEmpty, feedTriggerEmpty, githubTriggerUnconnected, githubTriggerWords, madeTriggerIssues, mcpNeedName, mcpSetUp, type McpServed, onServerName, onServers, type Package, packageDetail, packageModel, packageTiers, packageView, pickComputer, readPackages, notSetUpYet, serversFor, type ShellHere, TemplateRegistry, type TemplatesDeps } from "./templates.js";
+import { applyBodyOf, NOT_GRANTED, choiceUnrunnable, COMPOSIO_TRIGGER_FIX, composioTriggerSkipped, COMPUTER_FIX, compiled, feedLeftEmpty, feedTriggerEmpty, githubTriggerUnconnected, githubTriggerWords, madeTriggerIssues, mcpNeedName, mcpSetUp, type McpServed, onServerName, onServers, type Package, packageDetail, packageModel, packageTiers, packageView, pickComputer, readPackages, notSetUpYet, serversFor, type ShellHere, TemplateRegistry, type TemplatesDeps } from "./templates.js";
 import { applyImported, deleteTemplate, dropRemovedUploads, importTemplate, loadImported, type TemplateImportDeps, UPLOAD_PREFIX } from "./template-import.js";
 import { hereOf, Marketplace, marketplaceUrlOf } from "./marketplace.js";
 import { templateInstallLink, templateLink, templatesLink } from "./console-links.js";
@@ -4238,8 +4238,10 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
         twins: await twinsOf(p.onto, p.pkg.id, p.digest),
         missing_secrets: missing,
         unmatched_mcp: p.unsaved.map((need) => ({ source: need.source, toolkit: need.toolkit, required: need.required })),
+        mcp_tools: p.mcpTools,
         triggers: planned,
         computer: computer ? { kind: computer.kind, provider: computer.provider ?? null } : null,
+        warnings: p.grantWarnings,
       },
     };
   }
@@ -4287,6 +4289,25 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
     // A grant of a need with no server here grants nothing: dropped before the names move, so it never reads as a tool
     // of a saved server that happens to be named as its toolkit.
     const grants = asked.filter((tool) => Object.hasOwn(servers, mcpToolOf(tool)?.server ?? "")).map((tool) => onServerName(tool, servers));
+    // Each MCP tool the package lists, by its name in the package, and whether this apply grants it: named in grants, of a
+    // need a saved server here serves. Of the served ones, a required need's tool left ungranted, or none granted at all,
+    // is warned (the plan's and the apply's alike): the agent is made without the tools its package was written around.
+    // A need with no server here is unmatched_mcp's, and the skip's warning, to say.
+    const mcpTools = template.mcp.flatMap((need) => need.tools.map((tool) => {
+      const name = mcpToolName(need.toolkit, tool);
+      return { tool: name, toolkit: need.toolkit, required: need.required, granted: Object.hasOwn(servers, need.toolkit) && asked.includes(name) };
+    }));
+    const served = mcpTools.filter((one) => Object.hasOwn(servers, one.toolkit));
+    const ungranted = served.filter((one) => !one.granted);
+    const none = served.length > 0 && ungranted.length === served.length;
+    const grantWarnings: InputIssue[] = none || ungranted.some((one) => one.required)
+      ? [{
+          field: "grants",
+          reason: NOT_GRANTED,
+          message: `${none ? `This apply grants none of the ${template.name} template's MCP tools` : `This apply leaves ${ungranted.length} of the ${template.name} template's MCP tools ungranted, a required one among them`}: ${ungranted.map((one) => one.tool).join(", ")}. A tool not granted is not the agent's: its runs can't call it.`,
+          fix: "Apply again with grants naming each tool the agent should have (the CLI's template apply --grant mcp:<toolkit>/<tool>, or --grant-all).",
+        }]
+      : [];
     const needed = unsaved.filter((need) => need.required);
     if (!plan && (missing.length || needed.length)) {
       const fix = "Add it in Settings → API Keys, or set it where AgentRun starts, then apply the template again.";
@@ -4419,7 +4440,7 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
     // A package that names no tools and no computer list makes the agent a create that names no tools makes (createAgentOf),
     // whatever its grants compiled to: it would get Docker's box, and is refused where there is none (noPlaceOf).
     const toolsUnnamed = pkg.tools === undefined && !pick;
-    return { pkg, onto, workspace, missing, unsaved, saved, mapped, grants, pick, toolsUnnamed, made, emptyFeeds, hostless, unmade, hadByName, remade, resent, removing, digest, origin, warned: [...keyWarnings, ...skipped, ...kept, ...modelWarnings, ...computerWarnings] };
+    return { pkg, onto, workspace, missing, unsaved, saved, mapped, grants, pick, toolsUnnamed, made, emptyFeeds, hostless, unmade, hadByName, remade, resent, removing, digest, origin, mcpTools, grantWarnings, warned: [...keyWarnings, ...skipped, ...grantWarnings, ...kept, ...modelWarnings, ...computerWarnings] };
   }
 
   /** applyTemplate's work, in its turn on the agent where it has agent_id: prepareApply's reads and checks, then its
