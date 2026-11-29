@@ -1,5 +1,6 @@
-// `runs start --wait`, `runs wait` and `runs timeline --follow`: wait for a run and follow it live. Hand-written on top of
-// the generated table (cli.mjs), from the timeline route's two forms: the long-polled JSON page and the event stream.
+// `runs start --wait`, `runs message --wait`, `runs wait` and `runs timeline --follow`: wait for a run and follow it
+// live. Hand-written on top of the generated table (cli.mjs), from the timeline route's two forms: the long-polled JSON
+// page and the event stream.
 // `client` is cli.mjs's: `fetch(path, init)` with the token, `refused(response, bytes)` (the error on stderr, its exit
 // code), `unreachable(error)` (exit 3, naming only the error's cause code, never its message) and `print(value)`.
 
@@ -31,6 +32,13 @@ export const FLAGS = {
       ["--timeout SECONDS", "with --wait: stop waiting after this long, exit 1 (the run goes on)"],
     ],
   },
+  sendMessage: {
+    options: { wait: { type: "boolean" }, timeout: { type: "string" } },
+    help: [
+      ["--wait", "then wait for this message's turn to end or wait on a person, and print the run as runs wait does. The timeline is read before the message is sent, so the turn before it never counts, on a server that still answers the ended run for a while too. A retry the server replays (Idempotent-Replayed) is waited for as runs wait --message waits"],
+      ["--timeout SECONDS", "with --wait: stop waiting after this long, exit 1 (the run goes on)"],
+    ],
+  },
   getTimeline: {
     options: { follow: { type: "boolean" } },
     help: [["--follow", "the timeline as it changes, until the run ends; resumes a dropped connection. On a terminal one line per row, piped one page per line (NDJSON)"]],
@@ -51,7 +59,10 @@ export const WAIT = {
   pathParams: ["run_id"],
   summary: "Wait until the run ends or waits on a person, and print it",
   route: "GET /runs/{run_id}/timeline, long-polled, then GET /runs/{run_id}",
-  help: [["--timeout SECONDS", "stop waiting after this long, exit 1 (the run goes on)"]],
+  help: [
+    ["--timeout SECONDS", "stop waiting after this long, exit 1 (the run goes on)"],
+    ["--message MESSAGE_ID", "wait for that message's turn (the message_id runs message answers): its row on the timeline, then the run's end or wait on a person after it. A person's message row whose id is MESSAGE_ID or ends :MESSAGE_ID is its row; with none, the first one after the run's end as the wait first reads it, or on a run already working, the one its turn took. So a turn that ended before the wait started counts only on a server whose rows carry the id: runs message --wait has no such gap"],
+  ],
 };
 
 /** An error for `client.unreachable` that names what happened by its code alone. */
@@ -129,22 +140,82 @@ function settle(client, run, id) {
   return EXIT.person;
 }
 
+/** A person's message row: a `user_message`, never a grade's words (an id ending `:feedback`), which no turn took. */
+const isMessage = (row) => row.kind === "user_message" && !row.id.endsWith(":feedback");
+
+/** `rows` (by id) as one more timeline page leaves them: emptied on a `reset`, its rows put, its `drop` taken out. */
+function applyPage(rows, page) {
+  if (page.reset) rows.clear();
+  for (const row of Array.isArray(page.rows) ? page.rows : []) if (isObject(row) && typeof row.id === "string") rows.set(row.id, row);
+  for (const id of Array.isArray(page.drop) ? page.drop : []) rows.delete(id);
+}
+
+/** The ids of the person's message rows among `rows`. */
+const messageIds = (rows) => [...rows.values()].filter(isMessage).map((row) => row.id);
+
+/** The timeline before a message is sent (`runs message --wait`): `{ value: { after, ids } }`, the cursor to wait from
+ *  and the ids of the person's message rows already there, every page read; or `{ code }` once refused, `{ late: true }`
+ *  once `deadline` passed. Ids, not places: a row keeps its id when the server restarts and numbers its places anew. */
+export async function timelineMark(client, runId, deadline) {
+  const id = encodeURIComponent(runId);
+  const reached = { yes: false };
+  const rows = new Map();
+  let after = 0;
+  for (;;) {
+    const got = await getJson(client, `/runs/${id}/timeline?after=${after}&wait_ms=0`, reached, deadline);
+    if (got.late || got.code !== undefined) return got;
+    const page = got.value;
+    after = page.next_after;
+    applyPage(rows, page);
+    if (!page.has_more) return { value: { after, ids: messageIds(rows) } };
+  }
+}
+
+/** Whether the turn of one message is on the timeline yet, read page by page (`seen(page, ended)`, `ended` whether
+ *  that page's run ended or waits on a person). Its row is a person's message: the one whose id is `message` or ends
+ *  `:<message>`; else one whose id `mark` (timelineMark, read before the message was sent) does not hold; with no mark,
+ *  one the first whole read did not hold when that read finds the run ended, or, when it finds the run going on, the
+ *  last one there, the message its turn took. Once found, it stays found. */
+function turnOf({ message, mark }) {
+  const rows = new Map();
+  let before = mark === undefined ? undefined : new Set(mark.ids);
+  let found = false;
+  return (page, ended) => {
+    applyPage(rows, page);
+    if (found) return true;
+    const messages = [...rows.values()].filter(isMessage);
+    if (message !== undefined && messages.some((row) => row.id === message || row.id.endsWith(`:${message}`))) return (found = true);
+    if (before === undefined) {
+      if (page.has_more) return false;
+      if (!ended && messages.length > 0) return (found = true);
+      before = new Set(messages.map((row) => row.id));
+      return false;
+    }
+    return (found = messages.some((row) => !before.has(row.id)));
+  };
+}
+
 /** Waits until the run ends (completed, failed or cancelled, with every row in) or waits on a person, and prints it: exit
  *  0 completed, 1 failed or cancelled, 8 waits on a person. It long-polls the timeline from change to change and reads
  *  the run when the page says it is there. `timeoutMs` bounds every request and every wait between them; past it, it
- *  prints the run as it is (read once more, briefly; else as last read, if it was) and exits 1, the run going on. */
-export async function waitRun(client, runId, timeoutMs) {
+ *  prints the run as it is (read once more, briefly; else as last read, if it was) and exits 1, the run going on.
+ *  With `turn` (`{ message, mark }`, turnOf), only an end or a wait on a person that comes with or after that message's
+ *  row counts: a server that took a message may go on answering the ended run, its last answer final, until the
+ *  message's turn starts. */
+export async function waitRun(client, runId, timeoutMs, turn) {
   const id = encodeURIComponent(runId);
   const deadline = timeoutMs === undefined ? Infinity : Date.now() + Math.ceil(timeoutMs);
   const reached = { yes: false };
-  let after = 0;
+  const ours = turn === undefined ? () => true : turnOf(turn);
+  let after = turn?.mark?.after ?? 0;
   let last;
   const late = async () => {
     const run = await getJson(client, `/runs/${id}`, reached, Date.now() + LAST_READ_MS);
     if (run.code !== undefined) return run.code;
     const seen = run.value ?? last;
     if (seen !== undefined) client.print(seen);
-    client.io.stderr.write(`Run ${runId} is still ${seen?.status ?? "going"} after ${Math.ceil(timeoutMs) / 1000} s; it goes on: wait again with \`agentrun runs wait ${runId}\`.\n`);
+    const again = `agentrun runs wait ${runId}${turn?.message === undefined ? "" : ` --message ${turn.message}`}`;
+    client.io.stderr.write(`Run ${runId} is still ${seen?.status ?? "going"} after ${Math.ceil(timeoutMs) / 1000} s; it goes on: wait again with \`${again}\`.\n`);
     return 1;
   };
   for (let first = true; ; first = false) {
@@ -157,7 +228,7 @@ export async function waitRun(client, runId, timeoutMs) {
     const page = got.value;
     after = page.next_after;
     const ended = (status) => (TERMINAL.has(status) && page.final) || PERSON.has(status);
-    if (ended(page.status)) {
+    if (ours(page, ended(page.status)) && ended(page.status)) {
       const run = await getJson(client, `/runs/${id}`, reached, deadline);
       if (run.late) return late();
       if (run.code !== undefined) return run.code;

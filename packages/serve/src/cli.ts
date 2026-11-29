@@ -586,15 +586,16 @@ if (process.argv[2] === "eval-template") {
   // moment the banner shows) is kept, never the default end by signal that cuts what the start began. Once the start has
   // what a stop closes, the stop below takes over (stopOnSignals), and a stop asked meanwhile runs it, through the same
   // drain. A second signal a while after the first, still during the start, is a person who wants out now: exit 130.
-  let stopping: (() => void) | undefined;
-  let askedAt: number | undefined;
-  const signalled = () => {
-    if (stopping) return stopping();
-    if (askedAt === undefined) askedAt = Date.now();
-    else if (Date.now() - askedAt >= REPEAT_MS) process.exit(130);
+  // The signal is kept by name with its time: the stop's line names it once the stop begins.
+  let stopping: ((signal: NodeJS.Signals) => void) | undefined;
+  let kept: { signal: NodeJS.Signals; at: number } | undefined;
+  const signalled = (signal: NodeJS.Signals) => {
+    if (stopping) return stopping(signal);
+    if (kept === undefined) kept = { signal, at: Date.now() };
+    else if (Date.now() - kept.at >= REPEAT_MS) process.exit(130);
   };
-  process.on("SIGINT", signalled);
-  process.on("SIGTERM", signalled);
+  process.on("SIGINT", () => signalled("SIGINT"));
+  process.on("SIGTERM", () => signalled("SIGTERM"));
   // AGENTRUN_API_ONLY=1: the run routes alone (api-only.ts), and no owner; a value that is neither on nor off stops here.
   // AGENTRUN_RUN_KEYS=1: each run brings the tool keys this server does not hold (run-keys.ts), read the same way.
   // AGENTRUN_NO_COST_WORDS=1: a served Timeline row's words say no cost; its usage alone carries it (timeline.ts costWords).
@@ -725,7 +726,7 @@ if (process.argv[2] === "eval-template") {
   used = telemetry.used;
   const { loops, loopsTold, drainMs } = besideRunnerOptions(serveOptions, process.env);
   // A stop asked during the server's start starts no runner: nothing is claimed for the stop to cut.
-  if (!noRunner && askedAt === undefined) {
+  if (!noRunner && kept === undefined) {
     try {
       // The beside-runner sees the server's test switches (server.ts fauxEnvOf: --faux and its modules), which the CLI hands
       // the server as options, never through this process's environment: without them a --faux start's runner looks its faux
@@ -796,5 +797,5 @@ if (process.argv[2] === "eval-template") {
   writeDurableSync(record, `${JSON.stringify({ base_url: serve.baseUrl, pid: process.pid, ...(serve.tokenFile ? { token_file: serve.tokenFile } : {}) })}\n`);
   chmodSync(record, 0o600);
   // A stop asked during the start runs now, as one asked from here on would.
-  if (askedAt !== undefined) stop(askedAt);
+  if (kept !== undefined) stop(kept.signal, kept.at);
 }
