@@ -223,19 +223,20 @@ test("archil-disk createObject: a try whose answer was lost and a retry that ans
 });
 
 /** A fault answering a key's PUTs in turn from `steps`, one per try, the last for every later try: "drop" drops the
- *  connection before any answer, "store+drop" lets the bytes land first, "redirect" answers 307 elsewhere, a number
- *  answers that status. */
+ *  connection before any answer, "store+drop" lets the bytes land first, "store+503" lets them land and answers 503,
+ *  "redirect" answers 307 elsewhere, a number answers that status. */
 const putTries = (steps) => {
   let tries = 0;
   return (request, body, response, objects) => {
     const step = steps[Math.min(tries++, steps.length - 1)];
-    if (step === "store+drop") objects.set(new URL(request.url, "http://loopback").pathname.split("/").slice(2).map(decodeURIComponent).join("/"), body);
+    if (step === "store+drop" || step === "store+503") objects.set(new URL(request.url, "http://loopback").pathname.split("/").slice(2).map(decodeURIComponent).join("/"), body);
     if (step === "redirect") {
       response.writeHead(307, { location: "http://127.0.0.1:9/elsewhere" });
       response.end();
-    } else if (typeof step === "number") {
-      response.writeHead(step, { "content-type": "application/xml" });
-      response.end(`<Error><Code>${step === 429 ? "SlowDown" : "ServiceUnavailable"}</Code></Error>`);
+    } else if (typeof step === "number" || step === "store+503") {
+      const status = typeof step === "number" ? step : 503;
+      response.writeHead(status, { "content-type": "application/xml" });
+      response.end(`<Error><Code>${status === 429 ? "SlowDown" : "ServiceUnavailable"}</Code></Error>`);
     } else response.socket.destroy();
     return true;
   };
@@ -254,6 +255,11 @@ test("archil-disk createObject: a PUT whose last try fails (a lost connection, a
   faults.set(`PUT ${late}`, putTries([503, 503, "store+drop"]));
   assert.equal(await disk.createObject(late, Buffer.from("mine")), true, "503 twice, then a try that landed and lost its answer: made");
   assert.equal(text(objects.get(late)), "mine");
+
+  const landed503 = `${ROOT}/c/landed-503.txt`;
+  faults.set(`PUT ${landed503}`, putTries([429, "drop", "store+503"]));
+  assert.equal(await disk.createObject(landed503, Buffer.from("mine")), true, "a 429, a lost try, then a 503 from a try that landed: made");
+  assert.deepEqual(triesAt(landed503), ["PUT", "PUT", "PUT", "GET"], "three tries, then one read back");
 
   const lost = `${ROOT}/c/lost-nothing.txt`;
   faults.set(`PUT ${lost}`, putTries(["drop"]));
