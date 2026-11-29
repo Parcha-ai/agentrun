@@ -1,17 +1,23 @@
 // A session file opened to read. A plain file reads as it is. A file its source compressed reads as the bytes it holds:
 // Codex compresses its older rollouts to rollout-*.jsonl.zst (Codex 0.172), and the readers read those bytes through the
-// same handle, offsets and all. A compressed file is final (its source writes no more to it), so it is decompressed
-// whole, once per change of the file. One that does not decompress (cut short, junk after its frame, not zstd) throws:
-// a file that could not be read, never an empty session. node:zlib's zstd is marked experimental in Node 24 and prints
-// no warning; it needs no dependency.
+// same handle, offsets and all. They are decompressed as they are read, never held whole (a real rollout holds over a
+// GiB), so a read takes the same memory whatever the file's size. One that does not decompress (cut short, junk after
+// its frame, not zstd), or that decompresses to more than MAX_RATIO times its own size, throws: a file that could not be
+// read, never an empty session. node:zlib's zstd is marked experimental in Node 24 and prints no warning; it needs no
+// dependency.
 import { type FileHandle, open } from "node:fs/promises";
-import { promisify } from "node:util";
-import { type ZstdOptions, zstdDecompress } from "node:zlib";
+import { pipeline } from "node:stream";
+import { createZstdDecompress, type ZstdOptions } from "node:zlib";
 
-const decompress = promisify(zstdDecompress);
 /** Junk after the frame is a file cut or written wrong, not one to read the start of: Node 24.19 added the option (the
  *  engine floor has it), after the @types/node this builds with. */
-const STRICT: ZstdOptions & { rejectGarbageAfterEnd: boolean } = { rejectGarbageAfterEnd: true };
+const STRICT: ZstdOptions & { rejectGarbageAfterEnd: boolean } = { rejectGarbageAfterEnd: true, chunkSize: 256 * 1024 };
+
+/** The most a compressed file may decompress to, as a multiple of its own size (and never less than MIN_CAP): Codex's
+ *  rollouts decompress to some 4 times their size (28 at most, on 2,900 of them). Past it, the file is one built to
+ *  inflate, and it is not read. */
+export const MAX_RATIO = 1024;
+const MIN_CAP = 64 * 2 ** 20;
 
 /** A compressed session file's suffix after the plain one's (rollout-*.jsonl.zst). */
 export const COMPRESSED = ".zst";
@@ -27,40 +33,105 @@ export type SessionHandle = {
   close(): Promise<void>;
 };
 
-/** The last few files decompressed, by path, with the file's identity when read: a read opens one several times (the
- *  check whether to go on from a cursor, a fork's first line, the read itself), and decompresses it once. */
-const decompressed = new Map<string, { mark: string; bytes: Buffer }>();
-const KEPT = 2;
+type Stats = { dev: number; ino: number; size: number; mtimeMs: number };
 
-async function bytesOf(handle: FileHandle, file: string, stats: { dev: number; ino: number; size: number; mtimeMs: number }): Promise<Buffer> {
+/** The open file's bytes decompressed, chunk by chunk from its start, failing past `cap` bytes. */
+function inflate(handle: FileHandle, cap: number): AsyncIterator<Buffer> {
+  const out = createZstdDecompress(STRICT);
+  pipeline(handle.createReadStream({ start: 0, autoClose: false }), out, () => {});
+  const chunks = out[Symbol.asyncIterator]() as AsyncIterator<Buffer>;
+  let total = 0;
+  return {
+    async next() {
+      const step = await chunks.next();
+      if (!step.done) {
+        total += step.value.length;
+        if (total > cap) {
+          out.destroy();
+          throw new RangeError(`decompresses to more than ${cap} bytes (${MAX_RATIO} times its size)`);
+        }
+      }
+      return step;
+    },
+    async return() {
+      out.destroy();
+      return { done: true, value: undefined };
+    },
+  };
+}
+
+/** The decompressed lengths of the last files measured, by path, with the file's identity when measured: a read opens
+ *  one several times (the check whether to go on from a cursor, a fork's first line, the read itself). */
+const lengths = new Map<string, { mark: string; size: number }>();
+const KEPT = 64;
+
+async function lengthOf(handle: FileHandle, file: string, stats: Stats, cap: number): Promise<number> {
   const mark = `${stats.dev}:${stats.ino}:${stats.size}:${stats.mtimeMs}`;
-  const kept = decompressed.get(file);
-  if (kept?.mark === mark) return kept.bytes;
-  const bytes = await decompress(await handle.readFile(), STRICT);
-  decompressed.delete(file);
-  decompressed.set(file, { mark, bytes });
-  if (decompressed.size > KEPT) decompressed.delete(decompressed.keys().next().value!);
-  return bytes;
+  const kept = lengths.get(file);
+  if (kept?.mark === mark) return kept.size;
+  let size = 0;
+  const chunks = inflate(handle, cap);
+  for (let step = await chunks.next(); !step.done; step = await chunks.next()) size += step.value.length;
+  lengths.delete(file);
+  lengths.set(file, { mark, size });
+  if (lengths.size > KEPT) lengths.delete(lengths.keys().next().value!);
+  return size;
 }
 
 /** Opens `file` to read: as itself, or, compressed, as the bytes it decompresses to. Rejects as open does, and for a
- *  compressed file that does not decompress. */
+ *  compressed file that does not decompress or decompresses past its cap. */
 export async function openSession(file: string): Promise<SessionHandle> {
   const handle = await open(file, "r");
   if (!isCompressed(file)) return handle;
   try {
     const stats = await handle.stat();
-    const bytes = await bytesOf(handle, file, stats);
-    return {
-      async read(buffer, offset, length, position) {
-        const end = Math.min(bytes.length, position + length);
-        return { bytesRead: position < end ? bytes.copy(buffer, offset, position, end) : 0 };
-      },
-      stat: async () => ({ dev: stats.dev, ino: stats.ino, size: bytes.length, mtimeMs: stats.mtimeMs }),
-      close: async () => {},
+    const cap = Math.max(MIN_CAP, stats.size * MAX_RATIO);
+    const size = await lengthOf(handle, file, stats, cap);
+    // Reads go forward, so one pass serves them: `at` is where `chunk` starts in the decompressed bytes. A read before
+    // it starts the pass over. One read at a time, in the order asked.
+    let chunks: AsyncIterator<Buffer> | undefined;
+    let chunk: Buffer = Buffer.alloc(0);
+    let at = 0;
+    let queue: Promise<unknown> = Promise.resolve();
+    const readAt = async (buffer: Buffer, offset: number, length: number, position: number): Promise<{ bytesRead: number }> => {
+      if (!chunks || position < at) {
+        await chunks?.return?.();
+        chunks = inflate(handle, cap);
+        chunk = Buffer.alloc(0);
+        at = 0;
+      }
+      // As a file's read: the bytes asked for, fewer only at the end.
+      let bytesRead = 0;
+      while (bytesRead < length) {
+        const want = position + bytesRead;
+        if (want >= at + chunk.length) {
+          const step = await chunks.next();
+          if (step.done) break;
+          at += chunk.length;
+          chunk = step.value;
+          continue;
+        }
+        const from = want - at;
+        bytesRead += chunk.copy(buffer, offset + bytesRead, from, Math.min(chunk.length, from + length - bytesRead));
+      }
+      return { bytesRead };
     };
-  } finally {
+    return {
+      read(buffer, offset, length, position) {
+        const result = queue.then(() => readAt(buffer, offset, length, position));
+        queue = result.catch(() => {});
+        return result;
+      },
+      stat: async () => ({ dev: stats.dev, ino: stats.ino, size, mtimeMs: stats.mtimeMs }),
+      close: async () => {
+        await queue;
+        await chunks?.return?.();
+        await handle.close();
+      },
+    };
+  } catch (error) {
     await handle.close();
+    throw error;
   }
 }
 

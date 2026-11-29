@@ -10,6 +10,7 @@ import { test } from "node:test";
 import { zstdCompressSync } from "node:zlib";
 import { readSession } from "../dist/index.js";
 import { codex } from "../dist/readers/codex.js";
+import { openSession } from "../dist/session-file.js";
 import { at, codexAnswer, codexContext, codexFile, codexMeta, codexTokens, codexUser, openaiUsage, parseHome, tempHome, wrappedHome, writeJsonl } from "./fixtures.mjs";
 
 // UUIDv7 thread ids dated 2026-01-01, as Codex names its rollouts.
@@ -116,6 +117,56 @@ test("a rollout whose session_meta names no thread takes its id from its name, t
   assert.equal(plain.id, name(THREAD).slice(0, -".jsonl".length));
   assert.equal((await readSession(`${file}.zst`, "codex")).id, plain.id);
   assert.equal(codex.idOf({ file: `${file}.zst` }), codex.idOf({ file }));
+});
+
+test("a rollout longer than one decompressed chunk reads the same compressed: reads that cross chunks, a fork's first line among them", async (t) => {
+  const plain = await tempHome(t);
+  const packed = await tempHome(t);
+  const long = (id) => [codexMeta(id), codexContext(1), ...Array.from({ length: 3 }, (_, k) => [codexUser(`Question ${k} ${"x".repeat(300_000)}`, 2 + k * 3), codexAnswer(`Answer ${k}.`, 3 + k * 3), codexTokens(openaiUsage(100 * (k + 1), 40, 10), openaiUsage(100 * (k + 1), 40, 10), 4 + k * 3)]).flat()];
+  for (const home of [plain, packed]) await writeJsonl(codexFile(home, name(THREAD)), long(THREAD));
+  const file = codexFile(packed, name(THREAD));
+  await writeFile(`${file}.zst`, zstdCompressSync(await readFile(file)));
+  await rm(file);
+  const want = (await parseHome(plain, { sources: ["codex"], catalog: false })).map(plainOf);
+  assert.deepEqual(want.map((s) => s.calls), [3]);
+  for (const threads of [1, 2]) assert.deepEqual((await parseHome(packed, { sources: ["codex"], catalog: false, threads })).map(plainOf), want, `threads ${threads}`);
+  const read = await readSession(`${file}.zst`, "codex");
+  assert.deepEqual([read.id, read.users], [THREAD, 3]);
+});
+
+test("a compressed file's read at any position gives the bytes the plain file has there, across decompressed chunks and back", async (t) => {
+  const home = await tempHome(t);
+  const plain = join(home, "bytes.jsonl");
+  const bytes = Buffer.from(Array.from({ length: 700_000 }, (_, k) => k % 251));
+  await writeFile(plain, bytes);
+  await writeFile(`${plain}.zst`, zstdCompressSync(bytes));
+  const handle = await openSession(`${plain}.zst`);
+  try {
+    assert.equal((await handle.stat()).size, bytes.length);
+    for (const [position, length] of [[256 * 1024 - 500, 1000], [0, 64], [600_000, 200_000], [100, 300_000], [699_990, 64]]) {
+      const buffer = Buffer.alloc(length);
+      const { bytesRead } = await handle.read(buffer, 0, length, position);
+      assert.deepEqual(buffer.subarray(0, bytesRead), bytes.subarray(position, position + length), `${length} at ${position}`);
+    }
+  } finally {
+    await handle.close();
+  }
+});
+
+test("a compressed rollout that decompresses past its cap (a file built to inflate) is unread, on this thread and the read pool's; the rest is read", async (t) => {
+  for (const threads of [1, 2]) {
+    const home = await tempHome(t);
+    await rollout(home, THREAD, { n: 2 });
+    const bad = `${codexFile(home, name(OTHER, "00-00-01"))}.zst`;
+    // 70 MiB of a session's first line and empty lines, a few KB compressed: past the cap's 64 MiB floor.
+    const bytes = Buffer.alloc(70 * 2 ** 20, 10);
+    Buffer.from(`${JSON.stringify(codexMeta(OTHER))}\n`).copy(bytes);
+    await writeFile(bad, zstdCompressSync(bytes));
+    const failures = [];
+    const sessions = await parseHome(home, { sources: ["codex"], catalog: false, threads, failures });
+    assert.deepEqual(failures.map(({ file, source }) => [file, source]), [[bad, "codex"]], `threads ${threads}: one file unread`);
+    assert.deepEqual(sessions.map((s) => s.calls), [2], `threads ${threads}: the other rollout read`);
+  }
 });
 
 test("a compressed rollout that does not decompress (cut short, junk after its frame, not zstd) is unread, never an empty session; the rest is read", async (t) => {
