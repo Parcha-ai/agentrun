@@ -167,6 +167,11 @@ jobs:
           # step passes; its line (the floor, hosted's answer, the `npm dist-tag add` an npm owner runs once hosted serves the
           # floor) is a warning and in the step summary. This workflow can't move latest later: a trusted publisher can't run
           # `npm dist-tag`.
+          # A dist-tag only moves forward: right before each publish, scripts/publish-dist-tag.mjs reads npm's dist-tags for the
+          # package. When npm's value for the tag picked above is a newer version (a re-run of an older release's publish after a
+          # newer release went out), the package goes out under the `superseded` tag instead, and that tag stays where it is; its
+          # line is a warning and in the step summary, in place of the hosted line. Dist-tags it can't read stop publishing there,
+          # as an unknown registry failure does: that package is not published.
           published=()
           held_lines=()
           stopped=''
@@ -204,16 +209,39 @@ jobs:
                 tag=next
               fi
               echo "$hosted"
+              # It prints the tag to publish under (the one asked, or superseded) and, on stderr, one line saying why, kept in
+              # .release/ with this try's receipts. Any exit but 0, or any other tag, stops the release before this package.
+              if picked="$(node scripts/publish-dist-tag.mjs --package "$package" --tag "$tag" 2> ".release/dist-tag-$package.txt")"; then
+                line="$(cat ".release/dist-tag-$package.txt")"
+              else
+                status=$?
+                line="$(cat ".release/dist-tag-$package.txt")"
+                stopped="the dist-tag check of $package stopped the release (exit $status)${line:+: ${line%.}}"
+                break 2
+              fi
+              echo "$line"
+              case "$picked" in
+                "$tag") note="$hosted" ;;
+                superseded) note="$line"; tag=superseded ;;
+                *)
+                  status=1
+                  stopped="the dist-tag check of $package named \"$picked\", not $tag or superseded"
+                  break 2
+                  ;;
+              esac
               archive="$(node -p 'JSON.parse(require("node:fs").readFileSync(".release/release-plan.json", "utf8")).packages.find(entry => entry.directory === process.argv[1]).filename' "$package")"
               # Published as latest: npm's package page shows the README of the publish that carried the latest tag, and moving
-              # latest later with dist-tag carries no README. A held launcher alone goes out at next (above).
+              # latest later with dist-tag carries no README. A held launcher goes out at next, and a package whose tag npm
+              # already holds at a newer version under superseded (above).
               if ! npm publish ".release/packages/$archive" --ignore-scripts --access public --tag "$tag" --provenance --registry=https://registry.npmjs.org/; then
                 status=1
                 stopped="publishing $package failed"
                 break 2
               fi
               published+=("$package")
-              [ "$tag" = latest ] || held_lines+=("$hosted")
+              # The hosted line for a launcher at next; for a package under superseded, the dist-tag line instead (a held
+              # launcher's hosted line names an `npm dist-tag add` that would move latest back).
+              [ "$tag" = latest ] || held_lines+=("$note")
             done
           done <<< "$layers"
           # Each verification writes its own receipt (.release/published-<package>.json), so they run side by side.
