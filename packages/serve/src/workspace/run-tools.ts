@@ -58,6 +58,7 @@ import { portOf, type ShellPolicy } from "./computer-ports.js";
 import { answerText, type PiAnswer, piExecutor, type PiExecutor } from "./executors.js";
 import { ARCHIL_MAX_EXEC_S, type Hands, handsOf, MAX_EXEC_S, shellEnv } from "./hands.js";
 import { policyEnv, policyPrelude } from "../bash-read-only.js";
+import { ownDiskWords } from "./own-disk.js";
 import { COMPUTER_ROOT, realOf, workspaceRelative } from "./paths.js";
 import { bashTool, fileTools, OUTPUT_DIR, piEnv, readAnywhereInComputer } from "./pi-env.js";
 import { type ClaimBrowser, noPrograms, type ShellPlace, shellPlaceOf } from "./resolve-computer.js";
@@ -152,8 +153,10 @@ function mountedIn(computer: RunComputer | undefined): { readonly computer: Atta
 /** A desktop's or a phone's computer as a codemode script gets it bound (runner/meta-tools.ts): its card, the agent's
  *  own (no exec or processes group where its exec is off: `exec` false then, which a script's reach for computer.shell
  *  is told), and the ops its declarations leave out, which the run's gate refuses whatever their arguments
- *  (`opsRefused`, set by the run's spec: RunGate.opsRefused). */
-export type ScriptComputer = { readonly card: Card; readonly exec?: false; readonly opsRefused?: readonly string[] };
+ *  (`opsRefused`, set by the run's spec: RunGate.opsRefused). `apart`: the run's folder is not mounted in it (RunHands'
+ *  apart), so a file a script writes there is on its own disk, which the script's answer tells ahead of its own output
+ *  (meta-tools.ts ownDiskLine): computer.files.write answers the script nothing. */
+export type ScriptComputer = { readonly card: Card; readonly exec?: false; readonly opsRefused?: readonly string[]; readonly apart?: true };
 
 /** A desktop's or a phone's port, over its surface, the kind whose tools the run gets, its groups, and its computer as a
  *  script gets it bound; none for any other computer. Its shell gets the run's bash policy (`shell`). */
@@ -163,7 +166,7 @@ async function portsOf(computer: RunComputer | undefined, mounted: boolean, repl
   const surface = createSurface(computer.computer.client, computer.hello, mounted ? { cwd: COMPUTER_ROOT } : {});
   const programs = noPrograms(computer) ? ({ programs: false } as const) : {};
   // One that replaced an earlier claim's: its acts held to what it showed (computer-ports.ts replacedGuard).
-  return { ports: { computer: portOf(surface, { replaced, shell, ...programs }) }, kinds: [computer.kind], groups: surface.card.groups, script: { card: surface.card, ...(noPrograms(computer) ? { exec: false as const } : {}) } };
+  return { ports: { computer: portOf(surface, { replaced, shell, ...programs }) }, kinds: [computer.kind], groups: surface.card.groups, script: { card: surface.card, ...(noPrograms(computer) ? { exec: false as const } : {}), ...(mounted ? {} : { apart: true as const }) } };
 }
 
 /** The run's scratch in its own folder: bash's TMPDIR. */
@@ -295,6 +298,10 @@ export type ToolResults = Map<string, { text: string; isError: boolean }>;
 /** The tools whose answer is pi's own words about a path (`Successfully wrote to <path>`), never a file's text. */
 const SAYS_PATH: ReadonlySet<string> = new Set(["write", "edit"]);
 
+/** Whether a call of tool `name` with `args` writes a file on the computer: computer_op's files.write, the one op of the
+ *  surface's files group that makes or changes a file (files.read, files.list and files.stat change none). */
+const writesOnComputer = (name: string, args: unknown): boolean => name === COMPUTER_OP_TOOL && (args as { readonly op?: unknown } | null | undefined)?.op === "files.write";
+
 /**
  * `registry`'s tools that `names` names, in that order, bound to `run`: each as the kernel's HostTool, which an adapter's
  * session takes. The run's gate decided the call before its intent (the adapter loop's). The registry runs it on the
@@ -305,7 +312,9 @@ const SAYS_PATH: ReadonlySet<string> = new Set(["write", "edit"]);
  * (codemode's `computer` and `tools.<name>`), never listed to the model (scriptsOnly). Unless `writes` (the run's gate
  * lets it write a file: RunGate.writeBar, read by the spec), computer_screenshot offers no save_as, which the gate would
  * refuse; computer_op offers none of the ops in `opsRefused` (the gate refuses them whatever their arguments:
- * RunGate.opsRefused).
+ * RunGate.opsRefused). On a desktop or a phone the run's folder is not mounted in (`apart`), computer_op's files.write
+ * answers that the file is on the computer's own disk, not in the run's files, and what the run should do instead,
+ * by `writes` (own-disk.ts ownDiskWords): the file stays where it went.
  */
 export function bindTools(run: RunHands, registry: RunRegistry, names: readonly string[], options: { readonly results?: ToolResults; readonly writes?: boolean; readonly opsRefused?: readonly string[] } = {}): HostTool[] {
   const defs = new Map(registry.list().map((def) => [def.name, def] as const));
@@ -333,7 +342,10 @@ export function bindTools(run: RunHands, registry: RunRegistry, names: readonly 
         const said = answerText(given);
         // A failure is an answer with its words in `error` (the kernel's answerOf sets no isError): an error either way.
         const isError = given.isError === true || given.error !== undefined;
-        const answer = { text: isError || SAYS_PATH.has(name) ? workspaceRelative(said, works) : said, isError };
+        const text = isError || SAYS_PATH.has(name) ? workspaceRelative(said, works) : said;
+        // A file written on a desktop or a phone the run's folder is not mounted in is on its own disk: its answer says
+        // so, and what the run should do instead (own-disk.ts), as the run's files note does.
+        const answer = { text: run.apart && !isError && writesOnComputer(name, args) ? ownDiskWords({ kind: run.apart, said: text, screenshot: defs.has("computer_screenshot"), writes: options.writes === true }) : text, isError };
         options.results?.set(callId, answer);
         // A computer tool's value beside its words: what a script's nested call reads (Codex's code mode), and an MCP
         // client's structuredContent.

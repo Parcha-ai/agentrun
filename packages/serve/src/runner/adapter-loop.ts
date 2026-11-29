@@ -89,7 +89,7 @@ import { metaTools } from "./meta-tools.js";
 import { Fenced } from "../store/index.js";
 import { answerAsServed } from "../answer-json.js";
 import type { ClaimMcp } from "./mcp-run.js";
-import { type RequestFigures, reserveFor, stepAndAnswerFor, wrappingUp, wrapUpText } from "../wrap-up.js";
+import { inFlightAt, type RequestFigures, reserveFor, stepAndAnswerFor, type WrapUpRead, wrappingUp, wrapUpTaken, wrapUpText } from "../wrap-up.js";
 import { LEARNED_CARD_FIELDS, LEARNED_CLIP, LEARNED_WORKFLOW_TOOL, learnedApprovedTools } from "../learned-workflow.js";
 import { failedRecord, LEARNED_ALLOWED, LEARNED_NODES, learnedCallRan, refusedRecord } from "../learned-nodes.js";
 import { warnHoldShort } from "../print.js";
@@ -2486,10 +2486,14 @@ function adapterLoop(specOf: (claim: Claim, run: AdapterRun) => AdapterRunSpec |
           const decided = ledger.decisions.spentUsd();
           const paidSpent = ledger.paid.spentUsd();
           const rest = capNote.restUsd;
-          // The model session's requests in flight, at what is held for each (as the cap reads a flight); unknown gives none.
-          const inFlight = bookingNow?.heldUsd();
           const capUsd = capNow();
           if (!config || !capModel) return undefined;
+          // What the run keeps back to answer, priced on this request (wrap-up.ts reserveFor).
+          const reserveUsd = reserveOf(figuresOf(model, asked));
+          // The model session's requests in flight as the tools' gate counts them (wrap-up.ts inFlightAt, wrapUpTaken): each
+          // at the lesser of its hold and that reserve, plus one reserve for the conversation waiting while any is out, never
+          // more than their holds; unknown gives none.
+          const inFlight = bookingNow?.heldUsd((holdsUsd) => inFlightAt(holdsUsd, reserveUsd));
           // The free-model limit's wrap-up (free.ts): the same note and offer, one per run and limit, on a request of a free
           // model. The dollar cap's note, when it is due on this request, goes first: one note per request, and it is told
           // once, so the free one waits for the next request (or never comes, the run having answered).
@@ -2503,8 +2507,8 @@ function adapterLoop(specOf: (claim: Claim, run: AdapterRun) => AdapterRunSpec |
           };
           if (capUsd === undefined || toldAt(capUsd) || sessionSpent == null || decided === null || paidSpent === null || rest === null || inFlight == null) return freeNote();
           const spentUsd = sessionSpent + decided + paidSpent + rest;
-          // The tools' gate counts a request in flight at its hold (sessionSpendOf), so the note counts it the same: it never
-          // comes later than the gate's first refusal.
+          // The note counts what is out as the tools' gate does (wrapUpTaken), so it never comes later than the gate's first
+          // refusal: the decisions' and paid steps' holds at worst case.
           const heldUsd = inFlight + ledger.decisions.heldUsd() + ledger.paid.heldUsd();
           const due = noteFor(pricedOf(model, asked), { capUsd, spentUsd, heldUsd, costs: capNote.costs, told: false });
           // The two wrap-ups read as one story: the note tells the model what is left; once what the run keeps back to
@@ -2513,7 +2517,7 @@ function adapterLoop(specOf: (claim: Claim, run: AdapterRun) => AdapterRunSpec |
           // first refusal. The rule's figure here is the run's spend and holds as they stand at this take, and this request's
           // own reserve. (The gate's reader, wrapUp, reads the records at each call and is async; a reading kept from an
           // admission would count that request's own hold as taken after it answered.)
-          const atLine = wrappingUp(capUsd, spentUsd + heldUsd, reserveOf(figuresOf(model, asked)));
+          const atLine = wrappingUp(capUsd, spentUsd + heldUsd, reserveUsd);
           const leftUsd = capUsd - spentUsd - heldUsd;
           // Before anything is priced the note tells the budget, not a finish (wrapUpWords nonePriced, the rule's words as
           // its own): its row says so, and the run's wind-down (run-view.ts windDownOf) never counts it.
@@ -2588,28 +2592,26 @@ function adapterLoop(specOf: (claim: Claim, run: AdapterRun) => AdapterRunSpec |
         // of this claim, and a replay the gate refuses makes none, so it is opened here for the cut alone, never read as free.
         const toolsAtOpen = sessionSpendOf(await sessions.read(TOOL_SESSION));
         if (spec.runCap && toolsAtOpen.turns.some((turn) => !toolsAtOpen.answered.has(turn))) await paidOf();
-        // The cap's wrap-up (wrap-up.ts wrappingUp): what every session of the run has taken as the cap counts it, its
-        // spend and each request or paid step still out at its hold and bound, read from the run's records at each call. A
-        // hold-only step still open (a browser session's reserve) is no spend in its records, but the cap holds it in
-        // flight: it counts at its hold too. One a lost claim left open was given back at this claim's open (bookCut).
-        // Its answer is the words a call reads once the run wraps up (wrap-up.ts wrapUpText), with the cap it was judged
-        // under (read once, before the spend reads it awaits: a raise landing meanwhile is the next call's), undefined while
-        // it does not.
+        // The cap's wrap-up (wrap-up.ts wrappingUp): what every session of the run has taken (wrapUpTaken), read from the
+        // run's records at each call: its spend, each of the model session's requests in flight at the lesser of its hold
+        // and the reserve, every other hold at worst case (a hold-only step still open, a browser session's reserve, is no
+        // spend in its records, but the cap holds it). One a lost claim left open was given back at this claim's open
+        // (bookCut). Its answer is the words a call reads once the run wraps up (wrap-up.ts wrapUpText), with the cap it was
+        // judged under (read once, before the spend reads it awaits: a raise landing meanwhile is the next call's),
+        // undefined while it does not.
         const wrapUpAt = async (): Promise<{ words: string; capUsd: number } | undefined> => {
           // A run whose spec gives no cap (no runCap) has none to wrap up at, as overCap reads it.
           if (!spec.runCap) return undefined;
           const capUsd = capNow();
           if (capUsd === undefined) return undefined;
-          // What was spent beside the run on its behalf counts as taken, as its sessions' spend does.
-          let taken: number | null = await besideNow();
-          for (const key of await sessions.keys()) {
-            const read = sessionSpendOf(await sessions.read(key));
-            const reserved = [...read.openHolds].reduce((sum, turn) => sum + (read.held.get(turn) ?? 0), 0);
-            taken = taken === null || read.spentUsd === null ? null : taken + read.spentUsd + reserved;
-          }
           // What the run keeps back to answer, priced on the main model's last request admitted on this claim (its next one
           // is priced at least as high): none yet, no wrap-up, as no tool call comes before a request.
-          if (!wrappingUp(capUsd, taken, reserveOf(capNote.lastFigures))) return undefined;
+          const reserveUsd = reserveOf(capNote.lastFigures);
+          // What was spent beside the run on its behalf counts as taken, as its sessions' spend does.
+          const beside = await besideNow();
+          const reads: WrapUpRead[] = [];
+          for (const key of await sessions.keys()) reads.push({ read: sessionSpendOf(await sessions.read(key)), own: key === spec.session.key });
+          if (!wrappingUp(capUsd, wrapUpTaken(reads, beside, reserveUsd), reserveUsd)) return undefined;
           // A cap below what the model needs for one more step and an answer is named in the words, by the same rule.
           return { words: wrapUpText(capUsd, capNote.lastModel, stepAndAnswerFor(capNote.lastFigures, (step0Usd) => typicalCost(capNote.costs, step0Usd)), capNote.lastEffort), capUsd };
         };

@@ -3,8 +3,9 @@
 // once at the run's start. A spec builder gives the adapter loop `endOfRun: learningEndOfRun(launch, deps)`. Each of the
 // hook's reads is the server's own rule, over the store in place of the run's directory:
 //   - its cap and its spend so far, read as its gates read them;
-//   - its owner's words (ownerWords): a grade's, and each message they sent after the job's first, one line of
-//     corrections.md, its own refusals checked first (learn/commit.ts correctionRefused);
+//   - its owner's words (ownerWords): a grade's, and each message they sent after the job's first (its `said` when sent,
+//     none when marked `learn: false`), one line of corrections.md, its own refusals checked first (learn/commit.ts
+//     correctionRefused);
 //   - the compile turn's facts (compileAskOf, learn/compile.ts): whether the job is due to be compiled (its completed
 //     runs, no learned workflow yet), or a workflow its promotion holds wants a revision (once per hold); its last runs'
 //     traces, the tools a workflow may name (draftTools) and the DSL's own language for writing one;
@@ -279,38 +280,42 @@ const committedOf = (done: LearningCommitResult): Committed =>
   done.ok ? { ok: true, commit: done.commit, ...(done.refusedCorrection ? { refusedCorrection: done.refusedCorrection } : {}), ...(done.droppedLines ? { droppedLines: done.droppedLines } : {}) } : done.reason === "unavailable" ? { ok: false, reason: "unavailable", problems: [] } : { ok: false, reason: done.reason, problems: done.problems };
 
 /** A message a person sent that the run took: its whole text, as the run's commands keep it, and their own words beside
- *  it when they sent some (POST /runs/{id}/messages `said`), which its learning keeps in place of that text. */
-export type TakenMessage = { readonly text: string; readonly said?: string };
+ *  it when they sent some (POST /runs/{id}/messages `said`), which its learning keeps in place of that text; `learn`
+ *  false when they marked it so (POST /runs/{id}/messages `learn: false`), and its learning keeps nothing of it. */
+export type TakenMessage = { readonly text: string; readonly said?: string; readonly learn?: false };
 
 /** The messages a person sent of a run's command rows `commands`, in the order they were written, each whole with its
- *  `said` when sent with one: a steer's text, or the note of a deny (a message makes one of an approval it found
- *  waiting, runs-over-store.ts message). A refused row took no turn, and a trigger's or the server's steer (`origin`)
- *  and a grade's feedback round's (`feedback`) are no person's message of the job's: all are left out. The one place a message's whole text and its `said` are read back for learning. */
+ *  `said` when sent with one, or its `learn: false`: a steer's text, or the note of a deny (a message makes one of an
+ *  approval it found waiting, runs-over-store.ts message). A refused row took no turn, and a trigger's or the server's
+ *  steer (`origin`) and a grade's feedback round's (`feedback`) are no person's message of the job's: all are left out.
+ *  The one place a message's whole text, its `said` and its `learn` are read back for learning. A marked message stays in
+ *  the list, so its row still pairs with it (personWords), never with a later message of the same text. */
 export function messagesOf(commands: readonly Command[]): TakenMessage[] {
   return commands.flatMap((command) => {
-    const body = (command.body ?? {}) as { text?: unknown; note?: unknown; said?: unknown; origin?: unknown; feedback?: unknown };
+    const body = (command.body ?? {}) as { text?: unknown; note?: unknown; said?: unknown; learn?: unknown; origin?: unknown; feedback?: unknown };
     const text = command.kind === "steer" ? body.text : command.kind === "deny" ? body.note : undefined;
     // A grade's feedback round (its steer's `feedback`, written by the server alone: feedback-round.ts openFeedbackRound)
     // is no message of the job's: its rows are left out (withoutFeedbackRounds), so its command is too, or a later message
     // with its text would pair with it and keep the grade's words in place of its own.
     if (command.refused !== null || typeof text !== "string" || !text.trim() || body.origin !== undefined || body.feedback !== undefined) return [];
-    return [{ text: text.trim(), ...(typeof body.said === "string" ? { said: body.said } : {}) }];
+    return [{ text: text.trim(), ...(typeof body.said === "string" ? { said: body.said } : {}), ...(body.learn === false ? { learn: false as const } : {}) }];
   });
 }
 
 /** A person's words of each of `rows` (their messages after the job's first, in order). A `user_message` row is paired
  *  with the first message of `taken` not yet paired whose text, as the row shows it (timeline.ts shownMessage: cut at
  *  CAPS.text), is the row's, so a long message's cut row still finds its own and the same text sent twice keeps each its
- *  own. A paired row's words are the message's `said` when sent with one, else its whole text, never the cut row; a row
- *  no message pairs (the job's first input, a sign-in) keeps the row's text. */
-function personWords(rows: readonly TimelineEvent[], taken: readonly TakenMessage[]): Map<TimelineEvent, string> {
+ *  own. A paired row's words are the message's `said` when sent with one, else its whole text, never the cut row; null
+ *  when it was sent with `learn: false` (nothing of it is kept); a row no message pairs (the job's first input, a
+ *  sign-in) keeps the row's text. */
+function personWords(rows: readonly TimelineEvent[], taken: readonly TakenMessage[]): Map<TimelineEvent, string | null> {
   const left = [...taken];
   return new Map(rows.map((row) => {
     const text = String(row.text ?? row.summary ?? "");
     const at = row.kind === "user_message" && row.text !== null ? left.findIndex((one) => shownMessage(one.text) === row.text) : -1;
     if (at < 0) return [row, text];
     const [message] = left.splice(at, 1);
-    return [row, message!.said ?? message!.text];
+    return [row, message!.learn === false ? null : message!.said ?? message!.text];
   }));
 }
 
@@ -320,7 +325,8 @@ function personWords(rows: readonly TimelineEvent[], taken: readonly TakenMessag
  *  opened it again). A grade's round's rows, the end-of-run turn's and a subagent's (a child conversation's rows carry
  *  its spawning call, parent_tool_use_id: its task prompt is the job's, not the owner's) are left out. Each message is
  *  read whole from the run's commands (`taken`, messagesOf), never as its row cuts it: one sent with `said` is the
- *  person's own words, its text the host's, so `said` is kept; one without keeps its whole text. */
+ *  person's own words, its text the host's, so `said` is kept; one without keeps its whole text; one sent with
+ *  `learn: false` keeps nothing, no line. */
 export function ownerWords(entries: readonly EntryLike[], rows: readonly TimelineEvent[], taken: readonly TakenMessage[] = []): string[] {
   const graded = pendingFeedbackOf(entries)?.text;
   const ended = entries.findLast((entry) => entry.kind === KINDS.end)?.id;
@@ -328,7 +334,8 @@ export function ownerWords(entries: readonly EntryLike[], rows: readonly Timelin
   // Read over every round's messages, so an earlier round's row pairs with its own message first.
   const words = personWords(messages.slice(1), taken);
   const said = ended === undefined ? messages.slice(1) : messages.filter((row) => Number(row.id.split(":")[1]) > ended);
-  return [...(graded ? [graded] : []), ...said.filter((row) => row.kind === "user_message").map((row) => words.get(row) ?? String(row.text ?? row.summary ?? ""))];
+  const kept = said.filter((row) => row.kind === "user_message").map((row) => (words.has(row) ? words.get(row)! : String(row.text ?? row.summary ?? "")));
+  return [...(graded ? [graded] : []), ...kept.filter((line): line is string => line !== null)];
 }
 
 /** learned_workflow by every name a harness calls it: its own, and claude-agent's host-tool alias (`mcp__hands__<name>`).
@@ -580,7 +587,7 @@ export async function traceOf(store: Store, runId: string, refuse: readonly stri
  *  approval's resume, which can carry a call's result, a raised cap's follow-up, a hand-back), a trigger's or a grade's
  *  (its feedback round is no turn of the job's: withoutFeedbackRounds); every text cut of `refuse` and every secret's
  *  shape. A person's message is read as ownerWords reads it (`taken`, messagesOf over the run's commands): its `said`
- *  when sent with one, else its whole text. */
+ *  when sent with one, else its whole text; one sent with `learn: false` is left out. */
 export function traceFrom(timeline: readonly TimelineEvent[], refuse: readonly string[], taken: readonly TakenMessage[] = []): CompileTrace {
   const rows = withoutFeedbackRounds(timeline).filter((row) => row.agent_label !== LEARNING_LABEL);
   const shown = { text: (text: string) => redactSecrets(text, refuse, Number.POSITIVE_INFINITY).replace(/\s+/g, " ").trim() };
@@ -592,7 +599,7 @@ export function traceFrom(timeline: readonly TimelineEvent[], refuse: readonly s
   const answer = rows.findLast((row) => row.kind === "final_answer")?.text;
   const first = messages[0];
   const words = personWords(messages.slice(1), taken);
-  return { input: first ? cut(first.text ?? first.summary) : "", calls, answer: cut(answer), feedback: messages.slice(1).filter((row) => row.kind === "user_message").map((row) => cut(words.get(row))) };
+  return { input: first ? cut(first.text ?? first.summary) : "", calls, answer: cut(answer), feedback: messages.slice(1).filter((row) => row.kind === "user_message" && words.get(row) !== null).map((row) => cut(words.get(row))) };
 }
 
 /** Whether a correction merged into agent `agentId`'s learning after `since`: a time (ms), or a save (`seed`, a run's

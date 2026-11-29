@@ -17,6 +17,8 @@
 // its declarations in codemode's description): each of its calls is a nested call of the run's computer tools
 // (computer_observe, computer_act, computer_screenshot, computer_op), so the gate holds a command it runs to bash's
 // setting and a file it touches to write's or read's (tool-gate.ts heldAs), and a rerun answers it from its record.
+// Where the run's folder is not mounted in that computer, a finished script's answer tells each file it wrote there
+// ahead of its own output, in the write's own words (ownDiskLine): the script itself reads nothing of a write.
 //
 // A script is JavaScript unless its call says `language: "python"`: then codemode-python.ts runs it in Monty, by the same
 // rules (its calls nested, gated, recorded and replayed, its answer worded the same), without `computer`.
@@ -194,12 +196,27 @@ export function metaTools(options: MetaToolsOptions): HostTool[] {
       if (language !== undefined && !CODEMODE_LANGUAGES.includes(language as (typeof CODEMODE_LANGUAGES)[number])) return { text: `${CODEMODE}'s language is javascript (the default) or python. Nothing was run.`, isError: true };
       if (typeof script !== "string" || script.trim() === "") return { text: `${CODEMODE} needs a script: ${language === "python" ? "Python" : "the body of an async function"}.`, isError: true };
       if (!context.nested) return { text: NO_NESTED(CODEMODE), isError: true };
-      if (language === "python") return (await import("./codemode-python.js")).runPython(script, own(), context.nested, context.signal);
+      if (language === "python") return (await import("./codemode-python.js")).runPython(script, own(), context.nested, context.signal, { ...(options.computer ? { computer: options.computer } : {}) });
       return runScript(script, own(), context.nested, context.signal, options.hostName, options.computer);
     },
   };
   return [...(options.discovery.search ? [search] : []), ...(options.discovery.call ? [call] : []), ...(options.codemode ? [codemode] : [])];
 }
+
+/** A nested call's answer a finished script tells ahead of its own output, or undefined: on a desktop or a phone the run's
+ *  folder is not mounted in (ScriptComputer.apart), a file the script wrote there (computer_op's files.write), in its
+ *  answer's words, which say where the file went (run-tools.ts bindTools). The script reads nothing of it
+ *  (computer.files.write answers none), so the model would read only what the script showed. A stopped script tells each
+ *  call's answer already (lineOf), so only a finished one adds these. */
+export function ownDiskLine(computer: ScriptComputer | undefined, name: string, args: Readonly<Record<string, unknown>>, result: NestedResult): string | undefined {
+  if (computer?.apart !== true || name !== COMPUTER_OP_TOOL || args.op !== "files.write") return undefined;
+  if (result.isError || result.refused || result.interrupted) return undefined;
+  return result.text;
+}
+
+/** A finished script's `text` with ownDiskLine's `lines` ahead of it, each once: a result past its bound keeps its start
+ *  (boundTo), so a long output is what a cut drops, never where the files went. */
+export const withOwnDisk = (text: string, lines: readonly string[]): string => [...new Set(lines), text].filter((line) => line !== "").join("\n");
 
 /** One nested call's line in a script's stopped answer, as Codex's code mode words its recovered calls. A completed call's
  *  result is its value as the script read it (scriptValue): JSON as itself where it parsed, so it reads as the object it
@@ -299,6 +316,8 @@ async function runScript(script: string, tools: readonly HostTool[], nested: Nes
   const sandbox = new CodemodeSandbox({ memoryLimitBytes: CODEMODE_MEMORY_BYTES });
   const calls: CodemodeHostCall[] = [];
   const told: { name: string; result: NestedResult }[] = [];
+  // The files it wrote on a computer the run's folder is not mounted in, told once it finishes (ownDiskLine).
+  const ownDisk: string[] = [];
   let ended: { text: string; isError: boolean; images?: readonly ToolImage[] } | undefined;
   let failed: unknown;
   let wake: () => void = () => {};
@@ -331,6 +350,8 @@ async function runScript(script: string, tools: readonly HostTool[], nested: Nes
         const args = call.args && typeof call.args === "object" && !Array.isArray(call.args) ? (call.args as Record<string, unknown>) : {};
         const result: NestedResult = refused || !tool ? { text: refused ?? `${call.name} is no tool of this run.`, isError: true, refused: true, fresh: true } : await nested.call(tool.name, args, `s${call.id}`);
         told.push({ name: tool?.name ?? call.name, result });
+        const line = ownDiskLine(computer, tool?.name ?? call.name, args, result);
+        if (line !== undefined) ownDisk.push(line);
         // A refusal, a call cut by a crash, or (in a rerun) the first call that ran now: the script ends with it.
         if (result.refused || result.interrupted || (rerun && result.fresh)) {
           ended = endedWith(told, result, rerun && result.fresh && !result.refused);
@@ -352,11 +373,13 @@ async function runScript(script: string, tools: readonly HostTool[], nested: Nes
     if (signal.aborted) throw signal.reason ?? new Error(`${CODEMODE} was stopped`);
     if (ended) return ended;
     const shown = shownOf(result.output, result.ok ? result.value : undefined);
+    // The files it wrote on a computer's own disk, then what it showed.
+    const text = withOwnDisk(shown.text, ownDisk);
     if (!result.ok) {
       const why = result.error.kind === "timeout" ? `the script ran past ${CODEMODE_MS} ms: ${result.error.message}` : result.error.message;
-      return { text: [shown.text, `The script failed: ${why}`].filter(Boolean).join("\n"), isError: true, ...(shown.images.length ? { images: shown.images } : {}) };
+      return { text: [text, `The script failed: ${why}`].filter(Boolean).join("\n"), isError: true, ...(shown.images.length ? { images: shown.images } : {}) };
     }
-    return { text: shown.text || "(the script returned nothing and showed nothing)", ...(shown.images.length ? { images: shown.images } : {}), ...(result.value !== undefined ? { structured: withoutImageData(result.value) as JsonValue } : {}) };
+    return { text: text || "(the script returned nothing and showed nothing)", ...(shown.images.length ? { images: shown.images } : {}), ...(result.value !== undefined ? { structured: withoutImageData(result.value) as JsonValue } : {}) };
   } finally {
     await sandbox.close();
   }

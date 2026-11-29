@@ -3,8 +3,10 @@
 // an answer after 5 minutes as "terminated", which every client retries: a run on a provider that went silent stayed
 // working with no words, a request at a time. Stopped by the proxy, the client is told in words it does not ask again on,
 // the request is booked once, a host that ends turns (onFinal) is told, and the turn's next answer request is refused
-// until the host opens its next turn. The bound runs on mocked timers: the test moves the clock, never waits on it. No
-// network: the provider is a fetch that answers what the test tells it to.
+// until the host opens its next turn. While the bound runs, the client of a stream begun is written a keepalive comment
+// each KEEPALIVE_MS with nothing written, between events only: a client's transport that drops a stream silent for 5
+// minutes would otherwise ask again before a bound longer than that ends it. The bound runs on mocked timers: the test
+// moves the clock, never waits on it. No network: the provider is a fetch that answers what the test tells it to.
 import assert from 'node:assert/strict';
 import { request } from 'node:http';
 import { test } from 'node:test';
@@ -113,8 +115,13 @@ async function drivenProxy(t, { onFinal, stallMs } = {}) {
   return { answers, booked, finals, send, sendPaused, proxy: p };
 }
 
-/** The data of the stream's events, parsed. */
-const eventsOf = (body) => body.split('\n\n').filter(Boolean).map((event) => ({ name: /^event: (.*)$/m.exec(event)?.[1], data: JSON.parse(/^data: (.*)$/m.exec(event)[1]) }));
+/** The blocks of a stream that are comments alone (a keepalive), which no client reads as an event. */
+const isComment = (block) => block.split('\n').every((line) => line.startsWith(':'));
+/** The data of the stream's events, parsed, as a client reads them: comments read past. */
+const eventsOf = (body) => body.split('\n\n').filter(Boolean).filter((block) => !isComment(block)).map((event) => ({ name: /^event: (.*)$/m.exec(event)?.[1], data: JSON.parse(/^data: (.*)$/m.exec(event)[1]) }));
+/** How many keepalive comments the stream holds, each a block of its own (between two events, never inside one). */
+const keepalivesOf = (body) => body.split('\n\n').filter((block) => block === ': keepalive').length;
+const { KEEPALIVE_MS } = host;
 
 test('the stall bound is 4 minutes, under the 5 minutes Node fetch waits, and its words say none of what a client asks again on', () => {
   assert.equal(host.MODEL_STALL_MS, MODEL_STALL_MS);
@@ -231,6 +238,92 @@ test('the default bound applies when the host sets none', async (t) => {
   t.mock.timers.tick(1);
   await until(() => got.ended || got.failed, 'the client\'s answer ended');
   assert.equal(JSON.parse(got.body).error.message, stalledWords(MODEL_STALL_MS));
+});
+
+test('a stream its provider holds is kept alive for its client: a comment each KEEPALIVE_MS with nothing written, only between two events, until the bound stops it', async (t) => {
+  assert.equal(KEEPALIVE_MS, 60_000);
+  assert.ok(KEEPALIVE_MS * 5 <= 300_000, 'well inside the 5 minutes a client\'s transport waits on a silent stream');
+  t.mock.timers.enable({ apis: ['setTimeout'] });
+  // A local model's bound: far past the 5 minutes, so the client must be kept from dropping the stream before it.
+  const LONG_MS = 30 * 60_000;
+  const { answers, booked, finals, send } = await drivenProxy(t, { onFinal: true, stallMs: LONG_MS });
+  const got = send();
+  await until(() => answers.length === 1, 'the request reached the provider');
+  answers[0].head();
+  answers[0].piece(FIRST_EVENT);
+  await until(() => got.body.includes('message_start'), 'the client has the first event');
+  for (let n = 1; n <= 5; n++) {
+    t.mock.timers.tick(KEEPALIVE_MS);
+    await until(() => keepalivesOf(got.body) === n, `keepalive ${n}`);
+  }
+  assert.equal(answers[0].aborted, false, 'the provider\'s request goes on: the keepalive is no answer of its');
+  // An event not yet ended (its data line whole, which the client is sent, and no blank line after), then nothing: the
+  // client is never written a comment inside an event.
+  answers[0].piece('event: content_block_delta\ndata: {"type":"content_block_delta","delta":{"type":"text_delta","text":"hi"}}\n');
+  await until(() => got.body.includes('content_block_delta'), 'the client has the event begun');
+  t.mock.timers.tick(KEEPALIVE_MS);
+  await until(() => true, 'a turn');
+  t.mock.timers.tick(KEEPALIVE_MS);
+  await until(() => true, 'a turn');
+  assert.equal(keepalivesOf(got.body), 5, 'none inside an event');
+  answers[0].piece('\n');
+  await until(() => got.body.endsWith('}}\n\n'), 'the client has the event\'s end');
+  t.mock.timers.tick(KEEPALIVE_MS);
+  await until(() => keepalivesOf(got.body) === 6, 'keepalive 6, after the event ended');
+  // The bound still counts the provider's silence alone: the stream ends in the stall's error event.
+  t.mock.timers.tick(LONG_MS);
+  await until(() => got.ended || got.failed, 'the client\'s answer ended');
+  assert.equal(answers[0].aborted, true);
+  assert.deepEqual(eventsOf(got.body).map((event) => event.name), ['message_start', 'content_block_delta', 'error']);
+  assert.equal(eventsOf(got.body)[2].data.message, stalledWords(LONG_MS));
+  assert.ok(got.body.split('\n\n').filter(Boolean).every((block) => !block.startsWith(':') || block === ': keepalive'), got.body);
+  await until(() => booked.length === 1, 'the request was booked');
+  assert.deepEqual(finals.map((final) => final.code), [MODEL_STALLED]);
+});
+
+test('a stream whose provider sent its headers and no event yet is kept alive from its start, until the bound stops it', async (t) => {
+  t.mock.timers.enable({ apis: ['setTimeout'] });
+  const LONG_MS = 30 * 60_000;
+  const { answers, booked, finals, send } = await drivenProxy(t, { onFinal: true, stallMs: LONG_MS });
+  const got = send();
+  await until(() => answers.length === 1, 'the request reached the provider');
+  answers[0].head();
+  // Nothing is written until the keepalive: it is what sends the client the headers. When the proxy starts its timer
+  // is not seen from here, so the clock moves a keepalive each turn until the first reaches the client.
+  await until(() => keepalivesOf(got.body) > 0 || void t.mock.timers.tick(KEEPALIVE_MS), 'keepalive 1, before any event');
+  assert.equal(got.status, 200);
+  assert.equal(got.type, 'text/event-stream');
+  for (let n = 1; n <= 3; n++) {
+    const before = keepalivesOf(got.body);
+    t.mock.timers.tick(KEEPALIVE_MS);
+    await until(() => keepalivesOf(got.body) > before, `another keepalive (${n}), still before any event`);
+  }
+  assert.equal(eventsOf(got.body).length, 0, 'no event: keepalives only');
+  assert.equal(answers[0].aborted, false, 'the provider\'s request goes on');
+  t.mock.timers.tick(LONG_MS);
+  await until(() => got.ended || got.failed, 'the client\'s answer ended');
+  assert.equal(answers[0].aborted, true);
+  assert.deepEqual(eventsOf(got.body).map((event) => event.name), ['error']);
+  assert.equal(eventsOf(got.body)[0].data.message, stalledWords(LONG_MS));
+  await until(() => booked.length === 1, 'the request was booked');
+  assert.deepEqual(finals.map((final) => final.code), [MODEL_STALLED]);
+});
+
+test('a client waiting on headers is written nothing: the keepalive is for an event stream begun', async (t) => {
+  t.mock.timers.enable({ apis: ['setTimeout'] });
+  const LONG_MS = 30 * 60_000;
+  const { answers, send } = await drivenProxy(t, { stallMs: LONG_MS });
+  const got = send();
+  await until(() => answers.length === 1, 'the request reached the provider');
+  t.mock.timers.tick(KEEPALIVE_MS * 3);
+  await until(() => true, 'a turn');
+  assert.equal(got.status, undefined, 'no headers');
+  assert.equal(got.body, '');
+  answers[0].head();
+  answers[0].piece(FIRST_EVENT);
+  answers[0].end();
+  await until(() => got.ended, 'the answer ended');
+  assert.equal(keepalivesOf(got.body), 0, 'none: the answer came whole within a keepalive');
 });
 
 test('a route that holds back what its provider sends (a thinking block sent whole) and tells the proxy so is never stopped: each word starts the bound again', async (t) => {

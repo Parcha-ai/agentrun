@@ -528,7 +528,7 @@ async function deploy(ctx) {
     lock = undefined;
   }
 
-  // The lock's agent as the target has it now: gone (deployed anew), edited since (refused unless --force), or the same
+  // The lock's agent as the target has it now: not there (refused), edited since (refused unless --force), or the same
   // revision with the same package (up to date: nothing sent that writes, unless --params asks for parameters the lock
   // can't vouch for; the apply then keeps the revision when they are the same). With no lock, the agent --agent names,
   // onto its current revision.
@@ -539,7 +539,9 @@ async function deploy(ctx) {
     onto = { agent_id: picked, revision: agent.revision };
   } else if (lock) {
     const { status, value: agent } = await to.call("GET", `/agents/${enc(lock.agent_id)}`, undefined, [404, 410]);
-    if (status !== 200) say(io, `The agent ${lock.agent_id} is gone from ${to.base}: deploying it anew.`);
+    // A target answers another workspace's agent as it answers a deleted one (404, no existence leak), and this CLI
+    // cannot tell which login wrote the lock: a deploy never makes another agent on its own. --agent says which.
+    if (status !== 200) throw fail(2, `The agent ${lock.agent_id} that ${from.lock.file} names is not on ${to.base} for this sign-in: it was deleted there, or it is another workspace's. Nothing was written: sign in to the workspace that has it, --agent ID deploys onto an agent here, or --agent new makes another (the lock then names it).`);
     else {
       if (agent.revision !== lock.revision_id && !values.force) throw fail(2, `The agent ${lock.agent_id} was edited on ${to.base} since this lock was written; --force to replace it with this package (its current revision is not the one ${from.lock.file} names).`);
       if (agent.revision === lock.revision_id && lock.package_sha256 === sha && parameters === undefined) {
@@ -731,7 +733,7 @@ export const DEPLOY = {
     ["--pause-source", "an install agent: turn its schedules off on this install once deployed (else they fire in both places); exits 1, once deployed, when it could not turn every one off"],
     ["--agent ID|new", "with no lock for the target: deploy onto its agent ID, or make another agent (new), where it has one this package made with these parameters; with a lock, only the lock's agent while it is there (one gone from the target, any)"],
     ["", TOKEN],
-    ["", "Exit codes: 0 deployed or up to date, 2 refused (bad input, edited on the target, an agent there this package made that no lock names, not confirmed), 3 not runnable yet there (nothing made), 1 the target refused or was not reached, or deployed but --pause-source left a schedule on."],
+    ["", "Exit codes: 0 deployed or up to date, 2 refused (bad input, edited on the target, the lock's agent not on the target for this sign-in, an agent there this package made that no lock names, not confirmed), 3 not runnable yet there (nothing made), 1 the target refused or was not reached, or deployed but --pause-source left a schedule on."],
   ],
   options: { to: { type: "string" }, yes: { type: "boolean" }, force: { type: "boolean" }, params: { type: "string" }, "pause-source": { type: "boolean" }, agent: { type: "string" } },
   run: ending(deploy),
