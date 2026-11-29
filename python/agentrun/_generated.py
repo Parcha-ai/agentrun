@@ -7955,6 +7955,7 @@ class RunCreateInline(_RunCreateInlineRequired, total=False):
     archil_disk: RunCreateInlineArchilDisk
     hold: bool
     hold_minutes: int
+    run_id: str
 
 
 class ExternalRef(TypedDict):
@@ -8407,6 +8408,7 @@ class RunCreate(_RunCreateRequired, total=False):
     archil_disk: RunCreateArchilDisk
     hold: bool
     hold_minutes: int
+    run_id: str
     trigger_firing: RunCreateTriggerFiring
 
 
@@ -9008,6 +9010,7 @@ class Features(_FeaturesRequired, total=False):
     archive: FeaturesArchive
     thinking: list[str]
     learning: Literal["on", "off"]
+    caller_run_id: bool
     run_learning: bool
     browser_live: FeaturesBrowserLive
     computers: FeaturesComputers

@@ -14,7 +14,7 @@ import { launchNative } from "./native/connection.js";
 // A run's live moment — whether it is working, waiting on a person, paused at its cap, which tool call waits for approval —
 // is the run view's to read from the journal (the server's view layer, run-view.ts). These writers take it as `RunMoment`
 // and never recompute it; the coarse facts a row already holds (its state, its launch cap) they read from the store.
-import { randomBytes } from "node:crypto";
+import { randomBytes, randomUUID } from "node:crypto";
 import type { Revision } from "./agent-rows.js";
 import type { MessageOrigin } from "./timeline/index.js";
 import { type AgentEntry, type ExternalRef, externalKey, getAgent, ownedElsewhere } from "./agents-store.js";
@@ -432,6 +432,9 @@ type StartBody = { readonly maxCostUsd?: number; readonly place?: unknown; reado
 export interface StartDeps {
   /** A new run id; defaults to a UUIDv7. */
   readonly newRunId?: () => string;
+  /** newRunId names an id the caller chose (a create's `run_id`), which another start may be asking for at once: the start
+   *  reserves it in the store (reserveRunId) before it prepares anything under it. Absent for an id the start mints. */
+  readonly callerRunId?: boolean;
   /** Why no runner here can take a run, in their words, while every runner there refused to claim (runner/presence.ts
    *  runnersRefused); undefined while one can, or none is there yet. prepareLaunch, which holds no store, refuses a start
    *  with it (runner_refused); a reader that holds the store calls refuseWhileNoRunner on its runners instead. */
@@ -586,6 +589,92 @@ export function startOfSeed(seed: Seed, shown: Shown, own: Pick<NonNullable<RunL
   return { seed: seed.sha, section: learnedSection(seed, shown), ...(workflows.length ? { workflows } : {}), ...(seed.at !== undefined ? { seededAt: seed.at } : {}), ...own };
 }
 
+/** 409 idempotency_mismatch: an Idempotency-Key used with another body (server.ts answers it in the same words). */
+export const idempotencyMismatch = (): ApiError => new ApiError("idempotency_mismatch", "this Idempotency-Key was used with another body");
+
+/** 409 run_exists: a create whose `run_id` names a run already made, under another Idempotency-Key or none. */
+export const runExists = (runId: string): ApiError =>
+  new ApiError("run_exists", `There is already a run ${runId}: a run id names one run. Mint another for a new run, or send no run_id and the server makes one.`);
+
+/** A start whose run the store refused (StoreConstraint), told from what is there now. Under `origin`, a key that already
+ *  started a run gets that run when it was asked with the same fingerprint (another writer of the store started it first:
+ *  a replay), and 409 idempotency_mismatch when with another, never a run made for a different body. Else a run already
+ *  under `runId` (a caller's id another start took) is 409 run_exists. Undefined when neither explains the refusal. */
+async function refusedStart(store: Pick<Store, "runs" | "runOfOrigin">, runId: string, origin: RunOrigin | undefined): Promise<RunRow | undefined> {
+  if (origin) {
+    const existing = await store.runOfOrigin(origin.key);
+    if (existing) {
+      if (existing.fingerprint !== (origin.fingerprint ?? null)) throw idempotencyMismatch();
+      const row = await store.runs.get(existing.runId);
+      if (row) return row;
+    }
+  }
+  if (await store.runs.get(runId)) throw runExists(runId);
+  return undefined;
+}
+
+/** The settings key that reserves a caller's run id (reserveRunId) while one start prepares its run. */
+const RUN_ID_RESERVED = "run.id_reserved.";
+/** A reservation older than this was left by a start that never finished (its process went down mid-start): another start
+ *  takes it over. Longer than any start's preparation: a Mode 2 copy of the run's files is cut at 45 s (uploads-archil.ts
+ *  PLACE_TIMEOUT_MS). */
+export const RUN_ID_RESERVATION_STALE_MS = 10 * 60_000;
+
+interface RunIdReservation {
+  readonly token: string;
+  readonly at: number;
+  /** The origin key and fingerprint of the start that holds it, to tell a retry of that start from another. */
+  readonly origin: string | null;
+  readonly fingerprint: string | null;
+}
+
+const isReservation = (value: unknown): value is RunIdReservation =>
+  typeof value === "object" && value !== null && typeof (value as RunIdReservation).token === "string" && typeof (value as RunIdReservation).at === "number";
+
+/**
+ * Reserves a caller's run id for one start before it prepares anything under the id: the run's held files (uploads.ts
+ * hold), its Mode 2 folder (uploads-archil.ts place), its learning name. Each is keyed by the run id, and each start's undo
+ * removes all of it, so two starts preparing one id at once would remove each other's. The reservation is one settings row
+ * written only when absent (Settings.putIfAbsent, one row across store handles), so one start holds it:
+ *   - another start under the same origin key and fingerprint is 409 idempotency_in_progress (retryable), as a second
+ *     request under an Idempotency-Key in flight is; under that key with another fingerprint, 409 idempotency_mismatch;
+ *     any other, 409 run_exists. None of them prepares anything.
+ *   - the holder then reads the run under the id: one made before (its reservation since let go) answers as refusedStart
+ *     does (the first create's replay, idempotency_mismatch or run_exists), the reservation let go.
+ * A reservation older than RUN_ID_RESERVATION_STALE_MS is taken over (compare-and-set), so a start that died holding one
+ * does not keep the id. Answers `{ row }` for a replay, else `release`, which the start calls once it ends.
+ */
+async function reserveRunId(store: Pick<Store, "settings" | "runs" | "runOfOrigin">, runId: string, origin: RunOrigin | undefined): Promise<{ readonly row: RunRow } | { release(): Promise<void> }> {
+  const key = RUN_ID_RESERVED + runId;
+  const mine: RunIdReservation = { token: randomUUID(), at: Date.now(), origin: origin?.key ?? null, fingerprint: origin?.fingerprint ?? null };
+  const saved = await store.settings.putIfAbsent(key, mine);
+  const held = isReservation(saved) && saved.token === mine.token;
+  if (!held && !(isReservation(saved) && Date.now() - saved.at > RUN_ID_RESERVATION_STALE_MS && (await store.settings.replaceIf(key, saved, mine)))) {
+    const row = await refusedStart(store, runId, origin);
+    if (row) return { row };
+    if (origin && isReservation(saved) && saved.origin === origin.key) {
+      if (saved.fingerprint !== (origin.fingerprint ?? null)) throw idempotencyMismatch();
+      throw new ApiError("idempotency_in_progress", "the first request with this Idempotency-Key is still in flight", { retry_after_ms: 500 });
+    }
+    throw runExists(runId);
+  }
+  const letGo = async (): Promise<void> => void (await store.settings.removeIf(key, mine).catch(() => false));
+  try {
+    const row = await refusedStart(store, runId, origin);
+    if (row) { await letGo(); return { row }; }
+  } catch (error) {
+    await letGo();
+    throw error;
+  }
+  return {
+    // Let go once the start ends with its run made, or with none made; kept (until it is stale) while that is unknown, so
+    // no other start prepares under an id whose run may yet be there.
+    release: async () => {
+      if (await store.runs.get(runId).then(() => true, () => false)) await letGo();
+    },
+  };
+}
+
 /** Starts a run of `entry`'s agent from a create body, as POST /agents/{id}/runs starts it: every check the old start made
  *  before a run started (prepareLaunch), then an INSERT — a queued run and its launch body in one transaction
  *  (store.runs.create), which a runner reads at its claim. No process, no door, no setup file: where the run runs is the
@@ -612,12 +701,21 @@ export async function startRun(store: Store, deps: StartDeps, entry: AgentEntry,
   const target = keyTargetOf(launch, revision);
   keyedOrRefused(deps, target, sealed);
   const runId = (deps.newRunId ?? uuidv7)();
+  const reserved = deps.callerRunId ? await reserveRunId(store, runId, origin) : undefined;
+  if (reserved && "row" in reserved) return reserved.row;
   // A run that asks to learn is named among its agent's that did, whose newest that is there its agent-level reads take
   // the settings of (agent-run-learning.ts), BEFORE it is made: its own settings key, no other start's read or written,
   // so starts never contend. The store writes no settings row in the run's own transaction, so a name that fails to
   // write refuses the start (the error answers, nothing made), never a run its agent reads nothing of. A start that then
   // makes no run of this id removes its own key; a reader passes over a name whose run is not there.
-  const named = launch.learning?.settings ? await noteRunLearning(store, entry.agent.id, runId, Date.now()) : undefined;
+  let named: Awaited<ReturnType<typeof noteRunLearning>> | undefined;
+  try {
+    named = launch.learning?.settings ? await noteRunLearning(store, entry.agent.id, runId, Date.now()) : undefined;
+  } catch (error) {
+    // Nothing of the run is written: its id's reservation goes with the refusal.
+    await reserved?.release();
+    throw error;
+  }
   try {
     const labels = labelsOf(body.labels);
     return await withHeldFiles(store, deps, runId, entry.agent.id, revision, launch, (launch) => store.runs.create({ id: runId, agentId: entry.agent.id, revisionId: revision.id, expectedCurrent: entry.agent.currentRevision, ...(origin ? { origin } : {}), ...(labels ? { labels } : {}), ...(firing ? { firing } : {}) }, { body: launchBody(launch), ...(sealed ? { sealed: sealed(runId, launch, target) } : {}) }));
@@ -627,13 +725,15 @@ export async function startRun(store: Store, deps: StartDeps, entry: AgentEntry,
     // commit keeps its name).
     if (named && (await store.runs.get(runId).then((row) => row === undefined, () => false))) await named.undo().catch(() => undefined);
     if (error instanceof RevisionMoved) throw new ApiError("precondition_failed", "The agent changed while this run was prepared. Start again using its current setup.");
-    // Only another writer of the store got here first under the same origin key: its run is the one asked for.
-    if (origin && error instanceof StoreConstraint) {
-      const existing = await store.runOfOrigin(origin.key);
-      const row = existing && (await store.runs.get(existing.runId));
+    // Another writer of the store got here first: under the same origin key and body its run is the one asked for, under
+    // another body or with this run's id, the start is refused (refusedStart).
+    if (error instanceof StoreConstraint) {
+      const row = await refusedStart(store, runId, origin);
       if (row) return row;
     }
     throw error;
+  } finally {
+    await reserved?.release();
   }
 }
 
@@ -750,7 +850,7 @@ const bodyConflict = ({ source, kind, id, version }: InlineAgent["external"]): A
  *  agent already mapped to the reference is the run's (its id, its learning), so a run of a later version learns from the
  *  earlier ones. A different definition under a version already run is 409 external_body_conflict, nothing written; under
  *  `origin`, a key that already started a run gets that run, as startRun's. */
-export async function startInline(store: Pick<Store, "runs" | "runOfOrigin" | "agents">, deps: StartDeps, inline: InlineAgent, body: Json, options: Pick<StartOptions, "origin" | "sealed" | "keys"> = {}): Promise<RunRow> {
+export async function startInline(store: Pick<Store, "runs" | "runOfOrigin" | "agents" | "settings">, deps: StartDeps, inline: InlineAgent, body: Json, options: Pick<StartOptions, "origin" | "sealed" | "keys"> = {}): Promise<RunRow> {
   const ref = externalKey(inline.external);
   // A reference's first starts that overlap in this server share one agent id: each prepares its launch, and in Mode 2
   // places its files (uploads-archil.ts place), under the id the agent is written with, whichever start's transaction
@@ -776,7 +876,7 @@ export async function startInline(store: Pick<Store, "runs" | "runOfOrigin" | "a
 /** The agent id each reference's first starts in progress share, and a failed first start's kept (startInline). */
 const tentativeAgents = new Map<string, { readonly id: string; starts: number }>();
 
-async function startInlineOnce(store: Pick<Store, "runs" | "runOfOrigin" | "agents">, deps: StartDeps, inline: InlineAgent, body: Json, { origin, sealed, keys }: Pick<StartOptions, "origin" | "sealed" | "keys">, newAgentId: string): Promise<RunRow> {
+async function startInlineOnce(store: Pick<Store, "runs" | "runOfOrigin" | "agents" | "settings">, deps: StartDeps, inline: InlineAgent, body: Json, { origin, sealed, keys }: Pick<StartOptions, "origin" | "sealed" | "keys">, newAgentId: string): Promise<RunRow> {
   const { external, revision, stored: storedRevision } = inline;
   const ref = externalKey(external);
   // A version's body never changes here: a different one is refused before anything else is read or written.
@@ -802,6 +902,8 @@ async function startInlineOnce(store: Pick<Store, "runs" | "runOfOrigin" | "agen
   const target = keyTargetOf(launch, storedRevision ?? revision);
   keyedOrRefused(deps, target, sealed);
   const runId = (deps.newRunId ?? uuidv7)();
+  const reserved = deps.callerRunId ? await reserveRunId(store, runId, origin) : undefined;
+  if (reserved && "row" in reserved) return reserved.row;
   const labels = labelsOf(body.labels);
   try {
     return await withHeldFiles(store, deps, runId, entry.agent.id, revision, launch, (launch) => store.runs.createInline({
@@ -812,12 +914,13 @@ async function startInlineOnce(store: Pick<Store, "runs" | "runOfOrigin" | "agen
     }));
   } catch (error) {
     if (error instanceof ExternalBodyConflict) throw bodyConflict(external);
-    if (origin && error instanceof StoreConstraint) {
-      const existing = await store.runOfOrigin(origin.key);
-      const row = existing && (await store.runs.get(existing.runId));
+    if (error instanceof StoreConstraint) {
+      const row = await refusedStart(store, runId, origin);
       if (row) return row;
     }
     throw error;
+  } finally {
+    await reserved?.release();
   }
 }
 
