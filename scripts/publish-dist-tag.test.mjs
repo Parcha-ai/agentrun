@@ -1,13 +1,14 @@
-// The dist-tag the publish step publishes a package under: npm's dist-tags read from a stub fetch, never from the network, so a
-// re-run of an older release's publish never moves `latest` (or `next`) back.
+// The dist-tag the publish step publishes a package under: npm's dist-tags read from a stub fetch or a local server, never
+// from the network, so a re-run of an older release's publish never moves `latest` (or `next`) back.
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
 import { execFile } from 'node:child_process';
+import { createServer } from 'node:http';
 import { promisify } from 'node:util';
 import { mkdir, mkdtemp, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { DIST_TAGS_ATTEMPTS, DIST_TAGS_RETRY_MS, SUPERSEDED, distTagVerdict, main } from './publish-dist-tag.mjs';
+import { DIST_TAGS_ATTEMPTS, DIST_TAGS_RETRY_MS, SUPERSEDED, distTagVerdict, main, readDistTags } from './publish-dist-tag.mjs';
 
 const exec = promisify(execFile);
 const root = new URL('..', import.meta.url);
@@ -175,4 +176,28 @@ test('the command prints nothing on stdout when it fails, so the step never read
   assert.equal(failed.status, 1);
   assert.equal(failed.stdout, '');
   assert.match(failed.stderr, /^no-such-package was not published/);
+});
+
+test('a registry that stalls is cut off at each request\'s deadline, retried, and names no tag', async () => {
+  // One server that never answers, and one that sends its headers and then never finishes the body: both are bounded by the
+  // request's own deadline (timeoutMs), not by a TimeoutError a stub throws.
+  const server = createServer((request, response) => {
+    if (request.url.includes('half')) { response.writeHead(200, { 'content-type': 'application/json' }); response.write('{"latest":'); }
+  });
+  await new Promise(done => server.listen(0, '127.0.0.1', done));
+  const { port } = server.address();
+  try {
+    for (const prefix of ['silent', 'half']) {
+      const waits = [];
+      const started = Date.now();
+      const read = await readDistTags(NAME, 'latest', { registry: `http://127.0.0.1:${port}/${prefix}/`, wait: async ms => { waits.push(ms); }, attempts: 2, timeoutMs: 200 });
+      assert.equal(read.tags, undefined, `${prefix}: never a guess`);
+      assert.equal(read.why, 'no answer in 0.2 s, after 2 tries', prefix);
+      assert.deepEqual(waits, DIST_TAGS_RETRY_MS.slice(0, 1), `${prefix}: retried once`);
+      assert.ok(Date.now() - started < 5_000, `${prefix}: each try ends at its deadline`);
+    }
+  } finally {
+    server.closeAllConnections();
+    await new Promise(done => server.close(done));
+  }
 });
