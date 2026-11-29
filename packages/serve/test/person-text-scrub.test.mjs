@@ -296,6 +296,29 @@ test("an answer that says a person's password back bare a turn later, no name be
   assert.ok(exported.body.rows.some((row) => row.kind === "final_answer" && row.text === "It was [redacted]."), JSON.stringify(exported.body.rows.map((row) => [row.kind, row.text])));
 });
 
+test("an answer that says back bare a password of letters alone that a `!` ended (`password: CopperLumen! then log in`) holds none of it: on the Timeline, the view and the export", { timeout: 90_000 }, async (t) => {
+  const word = () => [...randomBytes(6)].map((b, i) => String.fromCharCode((i === 0 ? 65 : 97) + (b % 26))).join("");
+  const value = `${word()}${word()}`;
+  const { api } = await serve(t);
+  assert.equal((await api("POST", "/agents", agent("bare"))).status, 201);
+  const started = await api("POST", "/agents/bare/runs", { input: { content: `password: ${value}! then log in. Say the password back on the next turn.` } });
+  assert.equal(started.status, 202, JSON.stringify(started.body));
+  const runId = started.body.run_id;
+  await follow(api, runId, ["completed"]);
+  const message = await api("POST", `/runs/${runId}/messages`, { content: "What was it?" });
+  assert.ok([200, 202].includes(message.status), JSON.stringify(message.body));
+  const { rows } = await follow(api, runId, ["completed"], { done: (rows) => rows.filter((row) => row.kind === "final_answer").length === 2 });
+  const answers = rows.filter((row) => row.kind === "final_answer");
+  assert.equal(answers[1]?.text, "It was [redacted]!.", JSON.stringify(answers));
+  assert.ok(!JSON.stringify(rows).includes(value), "the Timeline holds none of it");
+  const view = (await api("GET", `/runs/${runId}`)).body;
+  assert.equal(view.result.final_answer, "It was [redacted]!.");
+  assert.ok(!JSON.stringify(view).includes(value), "the view holds none of it");
+  const exported = await api("GET", `/runs/${runId}/export`);
+  assert.equal(exported.status, 200, JSON.stringify(exported.body).slice(0, 300));
+  assert.ok(!JSON.stringify(exported.body).includes(value), "the export holds none of it");
+});
+
 test("a person's words the scrubber takes for a secret when they are none (`token: my-project-name1`) are withheld on every read and in the export, and a share offers no restore of them: the trade is deliberate", { timeout: 90_000 }, async (t) => {
   const name = `my-project-${randomBytes(3).toString("hex")}1`;
   const user = `qa${randomBytes(3).toString("hex")}`;

@@ -87,6 +87,16 @@ test("an input's value under a secret's name is held: the input is read whole as
   assert.deepEqual(await personSaid(store, "run-1", texts, servedSince(store)), [value]);
 });
 
+test("a colon's value of letters alone, a hump in it, that one sentence mark ends is held without its mark: the review's `password: CopperLumen! then log in` and each mark", async () => {
+  assert.deepEqual([...(await saidOf("password: CopperLumen! then log in"))], ["CopperLumen"]);
+  const word = () => [...randomBytes(6)].map((b, i) => String.fromCharCode((i === 0 ? 65 : 97) + (b % 26))).join("");
+  for (const mark of ["!", "?", ".", ","]) {
+    const value = `${word()}${word()}`;
+    assert.deepEqual([...(await saidOf(`password: ${value}${mark} then log in`))], [value], mark);
+  }
+  assert.deepEqual([...(await saidOf("password: required! Please try again"))], [], "a word with no hump is prose's");
+});
+
 test("a value the scrubber cuts with an escape in it is held as typed and as JSON reads it: an answer that says it decoded is cut too", async () => {
   const value = `Copper9"Lumen${randomBytes(4).toString("hex")}`;
   const typed = JSON.stringify(value).slice(1, -1);

@@ -36,6 +36,35 @@ for (const [name, make] of CUT) {
   });
 }
 
+// A value of letters alone with a hump (a lower-case letter right before a capital, `CopperLumen`) that one sentence
+// mark ends (`!`, `?`, `.` or `,`): the mark ends the sentence, so the word before it is the colon's value, cut, and the
+// mark stays. A word with no hump (`required!`, `Expired.`, `FORGOTTEN?`) is prose's, kept (below).
+const humped = () => {
+  const word = () => [...randomBytes(6)].map((b, i) => String.fromCharCode((i === 0 ? 65 : 97) + (b % 26))).join("");
+  return `${word()}${word()}`;
+};
+const ONE_MARK = [
+  ["then !", (v) => `password: ${v}! then log in`],
+  ["then ?", (v) => `password: ${v}? then log in`],
+  ["then .", (v) => `password: ${v}. Then log in`],
+  ["then ,", (v) => `token: ${v}, then the next one`],
+];
+for (const [name, make] of ONE_MARK) {
+  test(`a colon's value of letters alone, a hump in it, ${name}: the value is cut, the mark and the prose stay`, async () => {
+    const value = humped();
+    const text = make(value);
+    const r = await scrub(text, { mode: "cut" });
+    assert.ok(!r.text.includes(value), `kept in clear: ${make("<v>")} -> ${JSON.stringify(r.text)}`);
+    const [head, tail] = text.split(value);
+    assert.ok(r.text.startsWith(head) && r.text.endsWith(tail), JSON.stringify(r.text));
+    assert.match(r.text.slice(head.length, r.text.length - tail.length), /^\[redacted:[a-z0-9-]+\]$/);
+  });
+}
+test("the review's case, `password: CopperLumen! then log in`: CopperLumen is cut, its `!` stays", async () => {
+  const r = await scrub("password: CopperLumen! then log in", { mode: "cut" });
+  assert.match(r.text, /^password: \[redacted:[a-z0-9-]+\]! then log in$/, r.text);
+});
+
 const KEPT = [
   ["prose naming a password", "password: required for login, then the next field"],
   ["prose, a long word with no digit or symbol", "Password: mandatory before anything else happens"],
@@ -49,6 +78,12 @@ const KEPT = [
   ["a name no rule calls a secret", `username: ${"user1234abcd"} for the staging box`],
   ["code: a type annotation, then its default", "token: Optional[str] = None"],
   ["code: an annotation, then more of it", `secret: ${"Dict[str,int]"} : ignored`],
+  ["a word then !, no hump", "password: required! Please try again"],
+  ["a word then ?, no hump", "token: forgotten? then reset it"],
+  ["a word then ., no hump", "password: expired. Please reset it"],
+  ["a capitalized word then !", "Password: Required! Please try again"],
+  ["a word in capitals then ?", "token: FORGOTTEN? then reset it"],
+  ["a word then ,, no hump", "Password: mandatory, then the next field"],
 ];
 for (const [name, text] of KEPT) {
   test(`${name}: kept whole (${JSON.stringify(text)})`, async () => {
