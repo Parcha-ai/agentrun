@@ -469,6 +469,8 @@ export function attachedWorkspace(base: Workspace, computer: AttachableComputer,
       // A computer whose start waits answers a short program whole (ended): no read or wait follows. Not with stdin, which
       // the program waits for and only a write after the start can give.
       const waits = stdin === undefined && computer.hello?.features?.["process.startWait"] === true;
+      // The deadline counts from here, so a start that waited is inside it.
+      const deadline = Date.now() + timeoutMs;
       const { id, ended } = await value(call("process.start", { argv: [...argv], cwd: abs, env: { ...options.env }, ...(stdin !== undefined ? { stdin: true } : {}), ...(waits ? { waitMs: Math.min(EXEC_START_WAIT_MS, Math.ceil(timeoutMs)) } : {}) }), rel);
       const feed = async (bytes: Uint8Array): Promise<void> => {
         const parts = chunks(bytes);
@@ -494,7 +496,7 @@ export function attachedWorkspace(base: Workspace, computer: AttachableComputer,
       let aborted = false;
       let truncated = false;
       const kill = (): void => void call("process.signal", { id, signal: "KILL" }).catch(() => undefined);
-      const timer = setTimeout(() => { timedOut = true; kill(); }, timeoutMs);
+      const timer = setTimeout(() => { timedOut = true; kill(); }, Math.max(0, deadline - Date.now()));
       const onAbort = (): void => { aborted = true; kill(); };
       signal?.addEventListener("abort", onAbort, { once: true });
       const kept = { stdout: [] as Buffer[], stderr: [] as Buffer[] };

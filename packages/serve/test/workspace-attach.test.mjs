@@ -210,6 +210,12 @@ test("attached to a computer whose start waits (process.startWait): a short prog
   await workspace.exec(["true"], { env: {}, timeoutMs: 120 });
   assert.equal(computer.calls[0][1].waitMs, 120, "never past the call's own deadline");
   computer.clear();
+  // The deadline counts from the call, the start's wait in it: a program that outlives it is killed at it, not a wait later.
+  const begun = Date.now();
+  const late = await workspace.exec(["sh", "-c", "sleep 5"], { env: { PATH: "/usr/bin:/bin" }, timeoutMs: 600 });
+  assert.equal(late.timedOut, true);
+  assert.ok(Date.now() - begun < 1000, `killed ${Date.now() - begun} ms after the call, its deadline 600 ms and the start's wait 500 ms`);
+  computer.clear();
   const fed = await workspace.exec(["sh", "-c", "cat"], { env: { PATH: "/usr/bin:/bin" }, timeoutMs: 5000, stdin: Buffer.from("in") });
   assert.equal(Buffer.from(fed.stdout).toString(), "in");
   assert.equal(computer.calls[0][1].waitMs, undefined);
