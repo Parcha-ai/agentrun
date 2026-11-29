@@ -44,6 +44,36 @@ export function parallelFeeOf(url: string, body: unknown): Fee | undefined {
   return undefined;
 }
 
+/** The URLs a 2xx extract's `usage` says Parallel billed: the sum of its extract SKUs' counts (`sku_extract_*`, one a
+ *  URL it read), so an empty `usage` is none. Undefined when it says nothing this server can be sure of: no `usage`
+ *  array, an item that is not a SKU with a whole count, or a SKU other than an extract's. */
+export function parallelExtractBilled(json: unknown): number | undefined {
+  const usage = (json as { usage?: unknown } | null | undefined)?.usage;
+  if (!Array.isArray(usage)) return undefined;
+  let urls = 0;
+  for (const item of usage as unknown[]) {
+    const { name, count } = (item ?? {}) as { name?: unknown; count?: unknown };
+    if (typeof name !== "string" || !name.startsWith("sku_extract_") || typeof count !== "number" || !Number.isInteger(count) || count < 0) return undefined;
+    urls += count;
+  }
+  return urls;
+}
+
+/** What an answer of `status` to Parallel's `path` held at `fee` is charged, and the receipt's line for it. A 2xx extract
+ *  is charged the URLs Parallel's `usage` says it billed (parallelExtractBilled), at its list price: Parallel bills no URL
+ *  it lists in `errors` (its usage is empty for one), so a page it could not read costs nothing. An extract whose usage
+ *  says nothing certain, or none at all, is charged its fee, as is every other answer: an unknown is never free. */
+export function parallelChargeOf(fee: Fee, path: string, json: unknown, status: number): { usd: number; basis: string } {
+  const billed = path === "/v1/extract" && status >= 200 && status < 300 ? parallelExtractBilled(json) : undefined;
+  if (billed === undefined) return { usd: fee.usd, basis: fee.basis };
+  const urls = (n: number) => `${n} URL${n === 1 ? "" : "s"}`;
+  const charged = usd(PARALLEL_EXTRACT_USD * billed);
+  // Usage that bills what was held (one URL read, as asked) leaves the receipt's line as it was.
+  if (charged === fee.usd) return { usd: fee.usd, basis: fee.basis };
+  if (charged > fee.usd) return { usd: fee.usd, basis: `the hold, ${fee.basis}; Parallel's usage said ${urls(billed)}` };
+  return { usd: charged, basis: billed === 0 ? "Parallel's usage billed no URL: it listed each in errors" : `Parallel's usage billed ${urls(billed)}, at its list price` };
+}
+
 /** Exa's search types priced here (https://exa.ai/pricing, read 2026-11-24): per request, 10 results included. A search
  *  in a type with no price here is never sent. */
 export type ExaSearchType = "lite" | "instant" | "auto" | "fast" | "deep-lite" | "deep" | "deep-reasoning";
