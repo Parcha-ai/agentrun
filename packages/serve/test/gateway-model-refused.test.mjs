@@ -61,6 +61,7 @@ test("a run whose model the gateway refuses fails in serve's words naming the mo
 
   const timeline = JSON.stringify(rows);
   assert.match(timeline, /does not serve \S*gpt-6\.1-sol/, "the timeline's error row says it in the same words");
+  assert.ok(!timeline.includes("agentrun_proxy") && !timeline.includes("model_refused"), `the timeline reads the words alone, not the proxy's answer around them: ${timeline.slice(0, 2000)}`);
   for (const [where, text] of [["the run's error", JSON.stringify(error)], ["its timeline", timeline], ["the store and its files", await everyFile(data)], ["the server's log", log.text()]]) {
     assert.ok(!text.includes(USER_ID), `${where} carries no gateway user id`);
     assert.ok(!text.includes("is not a valid model ID"), `${where} carries none of the gateway's words`);
