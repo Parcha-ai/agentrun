@@ -721,8 +721,9 @@ export const MODEL_REFUSED = "model_refused";
  *  id), so the run's events, its error and its log carry this server's words alone. */
 export const modelRefusedWords = (model: string, status: number): string => `the model provider does not serve ${model} (HTTP ${status}): name a model it serves`;
 /** Whether a provider's error answer refuses the request's model: a 400 or 404 whose JSON `error` (or the body itself)
- *  names `model` as the parameter it refuses, has the code model_not_found, or whose message names one of `models` (the
- *  ids this request asked for and sent, never another's), as OpenRouter's "<id> is not a valid model ID" does. Read by
+ *  names `model` as the parameter it refuses, has the code model_not_found, or whose message names one of `models` as a
+ *  whole id (namesId: the ids this request asked for and sent, never another's, nor one inside a longer word), as
+ *  OpenRouter's "<id> is not a valid model ID" does. Read by
  *  its fields first; its message only for an id the request itself carried. */
 export function modelRefusalOf(status: number, body: string, models: readonly string[]): boolean {
   if (status !== 400 && status !== 404) return false;
@@ -737,7 +738,20 @@ export function modelRefusalOf(status: number, body: string, models: readonly st
   const error = (top.error && typeof top.error === "object" ? top.error : top) as Record<string, unknown>;
   if (error.param === "model" || error.code === "model_not_found" || error.type === "model_not_found") return true;
   const message = typeof error.message === "string" ? error.message : "";
-  return models.some((model) => model.length > 0 && message.includes(model));
+  return models.some((model) => namesId(message, model));
+}
+/** The characters a model id is made of: an id named in words stands between characters outside them (a space, a quote). */
+const ID_CHAR = /[A-Za-z0-9._:/@+-]/;
+/** Whether `text` names `id` as a whole id, not inside a longer word or id ("m" is not named by "dummy", nor "gpt-x" by
+ *  "gpt-x-2"). */
+function namesId(text: string, id: string): boolean {
+  if (!id) return false;
+  for (let at = text.indexOf(id); at !== -1; at = text.indexOf(id, at + 1)) {
+    const before = at === 0 ? "" : text[at - 1]!;
+    const after = text[at + id.length] ?? "";
+    if (!ID_CHAR.test(before) && !ID_CHAR.test(after)) return true;
+  }
+  return false;
 }
 /** How long the client of an event stream goes with nothing written before this proxy writes it a keepalive comment
  *  (KEEPALIVE): a client's own transport may drop a stream that sends nothing for 5 minutes (Claude Code's does, whatever

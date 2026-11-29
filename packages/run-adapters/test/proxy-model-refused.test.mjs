@@ -20,6 +20,9 @@ test("any other answer is not: another parameter, another model's id, another st
   assert.equal(modelRefusalOf(400, json({ error: { message: 'longer than the context window', code: 'context_length_exceeded', param: 'input' } }), ['gpt-x']), false);
   assert.equal(modelRefusalOf(400, json({ error: { message: 'other-model is not a valid model ID' } }), ['gpt-x']), false, "an id this request did not carry");
   assert.equal(modelRefusalOf(400, json({ error: { message: 'gpt-x is not a valid model ID' } }), ['']), false, 'an empty id names nothing');
+  assert.equal(modelRefusalOf(400, json({ error: { message: 'unknown tag dummy-tag' } }), ['m']), false, "an id inside a longer word is not named");
+  assert.equal(modelRefusalOf(400, json({ error: { message: 'gpt-x-2 is not a valid model ID' } }), ['gpt-x']), false, 'nor one inside a longer id');
+  assert.equal(modelRefusalOf(400, json({ error: { message: 'The model `gpt-x` does not exist' } }), ['gpt-x']), true, 'an id between quotes is named');
   for (const status of [401, 403, 429, 500]) assert.equal(modelRefusalOf(status, json({ error: { param: 'model', code: 'model_not_found' } }), ['gpt-x']), false, String(status));
   assert.equal(modelRefusalOf(400, 'gpt-x is not a valid model ID', ['gpt-x']), false, 'not JSON');
   assert.equal(modelRefusalOf(400, 'null', ['gpt-x']), false);
