@@ -486,6 +486,12 @@ const COMPUTER_INTERVAL = {
     ...ATTEMPT_FIELDS,
   },
 };
+/** credits/1: what a run billed in credits holds, on a host that bills that way (its dollar figures are null). Optional,
+ *  and never set by this server, which bills in dollars. */
+const CREDIT_FIELDS = {
+  credits_charged: { type: "integer", minimum: 0, description: "Set only on a run billed in credits, by a host that bills that way, whose dollar figures are then null: the credits the run's own charges count, a held charge at its hold, a settled one at what it settled, a released one at 0. Absent on this server, which bills in dollars.", "x-agentrun-serve": "credits/1" },
+  credits_held: { type: "integer", minimum: 0, description: "Set only beside `credits_charged`: the part of it still held, which may settle lower. 0 once nothing is held. Absent on this server.", "x-agentrun-serve": "credits/1" },
+};
 const RUN_USAGE = {
   type: "object", additionalProperties: false, required: ["run_id", "ended_at", "currency", "total", "lines", "browser_sessions", "computer_intervals", "infra_usd", "reason"],
   properties: {
@@ -500,7 +506,9 @@ const RUN_USAGE = {
     browser_sessions: { type: ["array", "null"], items: BROWSER_SESSION, description: "One record per browser session the run opened, in the order it opened them, for matching `browser_time` to the provider's own records and invoice by its session id. Empty for a run that opened none. Null exactly when `lines` is. Its words are cut of this server's secrets and the run's sign-ins, as the lines' names are.", "x-agentrun-serve": "runusage/2" },
     computer_intervals: { type: ["array", "null"], items: COMPUTER_INTERVAL, description: "One record per computer the run made through its provider (a sandbox, a desktop, a phone), by when each was made: how long each lived for the run, one left running after it (`ended_at` null), and the provider's own id to match its invoice by. Not the agent's own persistent computer, a paired computer, or a browser's sessions (those are `browser_sessions`). Their time is on the `compute_time` lines. Empty for a run that made none (or one made before this server kept them). Null exactly when `lines` is. Its words are cut of this server's secrets and the run's sign-ins, as the lines' names are.", "x-agentrun-serve": "runusage/3" },
     infra_usd: { type: ["number", "null"], minimum: 0, description: "What the infrastructure's own redo and absorbed time cost: the sum of the lines that are not `billable` (requests a cut attempt never finished and a later attempt sent again, after a deploy's drain, a crash, a lost lease or a retry; and `absorbed` lines). 0 for a run with none. A request cut in flight has no known cost, so a run that has one reads null here: never a guess. Inside `total` and `cost.usd`, never beside them: the run's cost record is whole, and a bill for its task leaves this out. Null exactly when `lines` is, and when one such line's cost is unknown.", "x-agentrun-serve": "runusage/5" },
-    reason: { enum: ["running", "not_booked", null], description: "Why `lines` is null: `running`, the run is at work and its booking still moves; `not_booked`, its figure is not its booking's (an imported run's, a native or SDK run's harness figure, a CLI run whose model requests went past its model proxy). Null with lines. A learning run a follow-up opened again has lines since `runusage/6`: its job's and every follow-up turn's up to its latest end, each round's end-of-run turn left out; before, it read `reopened` with no lines.", "x-agentrun-serve": "runusage/6" },
+    reason: { enum: ["running", "not_booked", "credits", null], description: "Why `lines` is null: `running`, the run is at work and its booking still moves; `not_booked`, its figure is not its booking's (an imported run's, a native or SDK run's harness figure, a CLI run whose model requests went past its model proxy); `credits` (`credits/1`), a host that bills in credits billed the run in credits, so it has no dollar figure, and `credits_charged`, `credits_held` and `charge_state` say what its charges hold. This server never answers `credits`. Null with lines. A learning run a follow-up opened again has lines since `runusage/6`: its job's and every follow-up turn's up to its latest end, each round's end-of-run turn left out; before, it read `reopened` with no lines.", "x-agentrun-serve": "runusage/6" },
+    ...CREDIT_FIELDS,
+    charge_state: { type: ["string", "null"], enum: ["held", "settled", "released", null], description: "Set only beside `credits_charged`: the run's charges' state together, `held` while any is held, else `settled` when any settled, else `released`. Absent on this server.", "x-agentrun-serve": "credits/1" },
   },
 };
 /** GET /runs/{run_id}/trace's answer (run-trace.ts). */
@@ -4273,6 +4281,7 @@ const FIELD_EXTENSIONS: Record<string, Record<string, Json>> = {
   },
   Cost: {
     ...SO_FAR,
+    ...CREDIT_FIELDS,
     // costunknown/1: why an ended run's cost is unknown when no charge it counts says so.
     unknown: { type: "string", enum: ["booking_unread"], description: "Set only on a run that has ended, beside a null `usd` that neither `unpriced` nor `upper_bound` explains: why its cost is unknown. `booking_unread`: its end could not read the run's booking within its bound and stored the cost unknown, and this read found no booked request to read it from. A reader that bills holds the run, as on any null. Absent whenever the booking reads: an end that stored its cost unknown while the booking is priced reads the booking's figure (and `unpriced` with `so_far_usd` beside a null for a charge of no known cost).", "x-agentrun-serve": "costunknown/1" },
     // costbasis/1: a run's tokens beside its cost.

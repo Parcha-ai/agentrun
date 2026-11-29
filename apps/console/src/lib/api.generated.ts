@@ -302,6 +302,8 @@ export interface components {
     so_far_usd?: number;
     unpriced?: number;
     upper_bound?: true;
+    credits_charged?: number;
+    credits_held?: number;
     unknown?: "booking_unread";
     tokens?: {
       input: number;
@@ -3827,7 +3829,10 @@ export interface operations {
         billable: boolean;
       }[] | null;
       infra_usd: number | null;
-      reason: "running" | "not_booked" | null;
+      reason: "running" | "not_booked" | "credits" | null;
+      credits_charged?: number;
+      credits_held?: number;
+      charge_state?: "held" | "settled" | "released" | null;
     };
   };
   getSdkRun: {

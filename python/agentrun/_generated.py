@@ -3555,6 +3555,8 @@ class Cost(_CostRequired, total=False):
     so_far_usd: float
     unpriced: int
     upper_bound: Literal[True]
+    credits_charged: int
+    credits_held: int
     unknown: Literal["booking_unread"]
     tokens: CostTokens
     learning_usd: float | None
@@ -8670,7 +8672,7 @@ class GetRunTraceResponseSpansItemTokens(_GetRunTraceResponseSpansItemTokensRequ
 UnarchiveRunResponse: TypeAlias = "dict[str, Any]"
 
 
-class GetRunUsageResponse(TypedDict):
+class _GetRunUsageResponseRequired(TypedDict):
     run_id: Id
     ended_at: str | None
     currency: Literal["USD"]
@@ -8679,7 +8681,13 @@ class GetRunUsageResponse(TypedDict):
     browser_sessions: list[GetRunUsageResponseBrowserSessionsItem] | None
     computer_intervals: list[GetRunUsageResponseComputerIntervalsItem] | None
     infra_usd: float | None
-    reason: Literal["running", "not_booked"] | None
+    reason: Literal["running", "not_booked", "credits"] | None
+
+
+class GetRunUsageResponse(_GetRunUsageResponseRequired, total=False):
+    credits_charged: int
+    credits_held: int
+    charge_state: Literal["held", "settled", "released"] | None
 
 
 class _GetRunUsageResponseTotalRequired(TypedDict):
