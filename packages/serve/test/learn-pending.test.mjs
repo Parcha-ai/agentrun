@@ -35,14 +35,14 @@ async function learnedPending(t, options = {}) {
 test("a pending draft waits until a person acts on it: a retire takes it out of the waiting list, as it retires an active one, and capabilities say a draft waits", { timeout: 150_000 }, async (t) => {
   const { api, store, readme } = await learnedPending(t);
   assert.deepEqual((await api("GET", "/capabilities")).body.learning, { pending: true, approve: false, approve_needs: "password" });
-  assert.deepEqual((await api("GET", "/agents/buyer")).body.learning, { pending: 1 });
+  assert.deepEqual((await api("GET", "/agents/buyer")).body.learning, { on: true, pending: 1 });
   const etag = (await api("GET", FILE)).headers.get("etag");
   const retired = await api("POST", `${FILE}/retire`, undefined, { "if-match": etag });
   assert.equal(retired.status, 200, JSON.stringify(retired.body));
   assert.match(await readme(), /\nstatus: retired\nretired_from: pending\n---\n$/);
   const [top] = await savesOf(store, "buyer");
   assert.deepEqual([top.by, top.reason, top.files], [{ person: "retired", file: README }, `retired by a person: ${README}`, [README]]);
-  assert.deepEqual((await api("GET", "/agents/buyer")).body.learning, { pending: 0 });
+  assert.deepEqual((await api("GET", "/agents/buyer")).body.learning, { on: true, pending: 0 });
 });
 
 test("a run's whole learning reads no status unless its merge held something for the owner's OK", { timeout: 150_000 }, async (t) => {
