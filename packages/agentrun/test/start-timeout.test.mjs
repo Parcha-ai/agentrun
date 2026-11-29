@@ -13,9 +13,10 @@ const BODY = JSON.stringify({ input: { content: "hi" }, max_cost_usd: 0.5 });
 const STARTING = { error: { code: "unavailable", reason: "run_starting", message: "The run is still starting. Retry with the same Idempotency-Key.", retryable: true, retry_after_ms: 100, request_id: "req_1" } };
 
 /** A loopback /v2 whose start answers after `startMs`, with `answer` (status and body, else 202 and run r1 queued; or
- *  `{drop: true}`: the connection closed with no answer). Run r1 stays working, or has completed with `done`. `starts`
+ *  `{drop: true}`: the connection closed with no answer). Run r1 stays working, or has completed with `done`; every
+ *  read of it answers `reads` (a status other than 200: a refusal; 0: the connection closed). `starts`
  *  lists each start's Idempotency-Key. */
-async function slowStart(t, startMs, answer = { status: 202, body: { run_id: "r1", status: "queued" } }, { done = false } = {}) {
+async function slowStart(t, startMs, answer = { status: 202, body: { run_id: "r1", status: "queued" } }, { done = false, reads = 200 } = {}) {
   const starts = [];
   const prefix = `/${randomBytes(8).toString("hex")}`;
   const json = (res, status, body) => res.writeHead(status, { "content-type": "application/json" }).end(JSON.stringify(body));
@@ -26,6 +27,8 @@ async function slowStart(t, startMs, answer = { status: 202, body: { run_id: "r1
         starts.push(req.headers["idempotency-key"]);
         return void setTimeout(() => (answer.drop ? req.socket.destroy() : json(res, answer.status, answer.body)), startMs);
       }
+      if (reads === 0) return void req.socket.destroy();
+      if (reads !== 200) return json(res, reads, { error: { code: "internal", message: "The store failed.", retryable: false, request_id: "req_9" } });
       const status = done ? "completed" : "working";
       if (url.startsWith("/v2/runs/r1/timeline")) return json(res, 200, { run_id: "r1", status, final: done, rows: [], drop: [], next_after: 0, has_more: false, unchanged: !done });
       return json(res, 200, { run_id: "r1", status, ...(done ? { result: { final_answer: "42." } } : {}) });
@@ -82,4 +85,14 @@ test("a --timeout longer than 45 s keeps its whole length for the start's answer
   assert.equal(server.starts.length, 1, "one start sent");
   assert.equal(got.code, 0, got.err);
   assert.equal(JSON.parse(got.out).run_id, "r1");
+});
+
+test("a read of the started run that the server refuses, or that reaches no server, still names the run: answered at once, or after --timeout", { timeout: 60_000 }, async (t) => {
+  for (const [startMs, seconds, reads] of [[0, "30", 500], [1_500, "1", 500], [0, "30", 0], [1_500, "1", 0]]) {
+    const server = await slowStart(t, startMs, undefined, { reads });
+    const got = await start(server.base, seconds);
+    assert.equal(server.starts.length, 1, "one start sent");
+    assert.notEqual(got.code, 0, got.err);
+    assert.match(got.err, /Run r1 was started and goes on: wait for it with `agentrun runs wait r1`/, `start answered at ${startMs} ms, reads ${reads}: ${got.err}`);
+  }
 });
