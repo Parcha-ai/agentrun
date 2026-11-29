@@ -155,6 +155,74 @@ const chunks = (bytes: Uint8Array): Uint8Array[] => {
   return out.length === 0 ? [bytes] : out;
 };
 
+/** A computerd call, as a Workspace in the computer makes it: its folder's sync left in the background (BACKGROUND). */
+type FileCall = <M extends DaemonMethod>(method: M, params: DaemonMethods[M]["params"]) => Promise<Result<DaemonMethods[M]["result"]>>;
+
+/** `stat`, the file at `shown` to read: a link (ESCAPE: a Workspace follows none), nothing (NOT_FOUND) and anything
+ *  but a file (REFUSED) are refused. */
+function fileToRead(stat: FileStat | undefined, shown: string): FileStat {
+  if (stat?.type === "symlink") throw new WorkspaceError("ESCAPE", `${JSON.stringify(shown)} is a symbolic link, and a workspace follows none`, { path: shown });
+  if (stat === undefined) throw new WorkspaceError("NOT_FOUND", `${JSON.stringify(shown)} is not there`, { path: shown });
+  if (stat.type !== "file") throw new WorkspaceError("REFUSED", `${JSON.stringify(shown)} is ${stat.type === "dir" ? "a directory" : "not a file"}`, { path: shown });
+  return stat;
+}
+
+/**
+ * The bytes of the computer's file at `abs` in `range` (all of it with none, READ_MAX at most), by computerd's
+ * files.read in COMPUTER_CHUNK pieces. `opened` answers the file there now (fileToRead), and is asked before any piece,
+ * so a read of no bytes still says a missing path or a folder. `shown`: the path as an error names it.
+ *
+ * One computerd read is one version of the file. A read of more pieces than one checks the file's size and time before
+ * and after, and starts again when a write replaced it in between, so it never joins two versions. The limit:
+ * computerd's stat has no inode or ctime, so a replacement of the same size within the same millisecond of mtime goes
+ * unseen.
+ */
+async function readFileOf(call: FileCall, abs: string, shown: string, range: Parameters<Workspace["read"]>[1], opened: () => Promise<FileStat>): Promise<Uint8Array> {
+  const offset = range?.offset ?? 0;
+  const length = range?.length;
+  if (!Number.isSafeInteger(offset) || offset < 0 || (length !== undefined && (!Number.isSafeInteger(length) || length < 0))) {
+    throw new WorkspaceError("REFUSED", "a read's offset and length are whole numbers, 0 or more", { path: shown });
+  }
+  if (length !== undefined && length > READ_MAX) throw new WorkspaceError("TOO_LARGE", `a read returns at most ${READ_MAX} bytes`, { path: shown });
+  for (let attempt = 1; ; attempt++) {
+    const before = await opened();
+    const parts: Uint8Array[] = [];
+    let got = 0;
+    let calls = 0;
+    for (let next = offset; ;) {
+      const want = length === undefined ? COMPUTER_CHUNK : Math.min(COMPUTER_CHUNK, length - got);
+      if (want === 0) break;
+      const chunk = await value(call("files.read", { path: abs, offset: next, length: want }), shown);
+      calls++;
+      if (length === undefined && chunk.size - offset > READ_MAX) throw new WorkspaceError("TOO_LARGE", `${JSON.stringify(shown)} is ${chunk.size} bytes; a read returns at most ${READ_MAX} (read it in ranges)`, { path: shown });
+      const data = Buffer.from(chunk.data, "base64");
+      parts.push(data);
+      got += data.length;
+      next += data.length;
+      if (chunk.eof || data.length === 0) break;
+    }
+    if (calls <= 1) return Buffer.concat(parts);
+    const after = await opened();
+    if (after.size === before.size && after.mtimeMs === before.mtimeMs) return Buffer.concat(parts);
+    if (attempt === READ_ATTEMPTS) throw new WorkspaceError("UNAVAILABLE", `${JSON.stringify(shown)} kept changing while it was read (${READ_ATTEMPTS} tries)`, { path: shown });
+  }
+}
+
+/** The files and folders in the computer's folder `abs`, by name, by computerd's files.list page by page. */
+async function listOf(call: FileCall, abs: string, shown: string): Promise<Entry[]> {
+  const entries: Entry[] = [];
+  for (let offset = 0; ;) {
+    const page = await value(call("files.list", { path: abs, depth: 1, offset }), shown);
+    for (const entry of page.entries) {
+      const name = entry.path.slice(entry.path.lastIndexOf("/") + 1);
+      if (entry.type === "file" || entry.type === "dir") entries.push({ name, kind: entry.type, size: entry.type === "dir" ? 0 : entry.size, mtimeMs: entry.mtimeMs });
+    }
+    if (!page.truncated || page.entries.length === 0) break;
+    offset += page.entries.length;
+  }
+  return entries.sort((a, b) => (a.name < b.name ? -1 : a.name > b.name ? 1 : 0));
+}
+
 /**
  * The attached Workspace: `base` (the run's folder, as the computer mounts it) reached inside `computer`. File calls
  * and exec go to its computerd client at /workspace/<path>; grep goes to `base`; `process` is the computer's.
@@ -261,42 +329,7 @@ export function attachedWorkspace(base: Workspace, computer: AttachableComputer,
 
     async read(path, range) {
       const { rel, abs } = below(path, "a file");
-      const offset = range?.offset ?? 0;
-      const length = range?.length;
-      if (!Number.isSafeInteger(offset) || offset < 0 || (length !== undefined && (!Number.isSafeInteger(length) || length < 0))) {
-        throw new WorkspaceError("REFUSED", "a read's offset and length are whole numbers, 0 or more", { path: rel });
-      }
-      if (length !== undefined && length > READ_MAX) throw new WorkspaceError("TOO_LARGE", `a read returns at most ${READ_MAX} bytes`, { path: rel });
-      // One computerd read is one version of the file. A read of more chunks than one checks the file's size and time
-      // before and after, and starts again when a write replaced it in between, so it never joins two versions. The
-      // limit: computerd's stat has no inode or ctime, so a replacement of the same size within the same millisecond
-      // of mtime goes unseen.
-      for (let attempt = 1; ; attempt++) {
-        const before = await statOf(abs, rel);
-        noLink(before, rel);
-        // What is there is checked before any chunk, so a read of no bytes still says a missing path or a folder.
-        if (before === undefined) throw new WorkspaceError("NOT_FOUND", `${JSON.stringify(rel)} is not there`, { path: rel });
-        if (before.type !== "file") throw new WorkspaceError("REFUSED", `${JSON.stringify(rel)} is ${before.type === "dir" ? "a directory" : "not a file"}`, { path: rel });
-        const parts: Uint8Array[] = [];
-        let got = 0;
-        let calls = 0;
-        for (let next = offset; ;) {
-          const want = length === undefined ? COMPUTER_CHUNK : Math.min(COMPUTER_CHUNK, length - got);
-          if (want === 0) break;
-          const chunk = await value(call("files.read", { path: abs, offset: next, length: want }), rel);
-          calls++;
-          if (length === undefined && chunk.size - offset > READ_MAX) throw new WorkspaceError("TOO_LARGE", `${JSON.stringify(rel)} is ${chunk.size} bytes; a read returns at most ${READ_MAX} (read it in ranges)`, { path: rel });
-          const data = Buffer.from(chunk.data, "base64");
-          parts.push(data);
-          got += data.length;
-          next += data.length;
-          if (chunk.eof || data.length === 0) break;
-        }
-        if (calls <= 1) return Buffer.concat(parts);
-        const after = await statOf(abs, rel);
-        if (after !== undefined && before !== undefined && after.size === before.size && after.mtimeMs === before.mtimeMs) return Buffer.concat(parts);
-        if (attempt === READ_ATTEMPTS) throw new WorkspaceError("UNAVAILABLE", `${JSON.stringify(rel)} kept changing while it was read (${READ_ATTEMPTS} tries)`, { path: rel });
-      }
+      return readFileOf(call, abs, rel, range, async () => fileToRead(await statOf(abs, rel), rel));
     },
 
     async write(path, data) {
@@ -359,18 +392,7 @@ export function attachedWorkspace(base: Workspace, computer: AttachableComputer,
 
     async list(dir) {
       const { rel, abs } = at(dir);
-      const entries: Entry[] = [];
-      for (let offset = 0; ;) {
-        const page = await value(call("files.list", { path: abs, depth: 1, offset }), rel);
-        for (const entry of page.entries) {
-          const name = entry.path.slice(entry.path.lastIndexOf("/") + 1);
-          if (entry.type === "file") entries.push({ name, kind: "file", size: entry.size, mtimeMs: entry.mtimeMs });
-          else if (entry.type === "dir") entries.push({ name, kind: "dir", size: 0, mtimeMs: entry.mtimeMs });
-        }
-        if (!page.truncated || page.entries.length === 0) break;
-        offset += page.entries.length;
-      }
-      return entries.sort((a, b) => (a.name < b.name ? -1 : a.name > b.name ? 1 : 0));
+      return listOf(call, abs, rel);
     },
 
     async mkdir(dir) {
@@ -501,68 +523,42 @@ export function attachedWorkspace(base: Workspace, computer: AttachableComputer,
   };
 }
 
-/** An Archil read-back's hold and epoch, where D gives them (its Archil mount change adds both). */
-/**
- * The computer's own files, at their absolute paths: where pi's file tools reach a path outside the run's folder in a
- * computer (pi-env.ts). The computer is the agent's machine, as native pi's is, and the run's shell already reaches all
- * of it, so read, write and edit do too, as the computer's programs do (computerd's files calls): a link is followed, a
- * write replaces the file in place and keeps its mode, a missing parent folder is made. None of it is the run's folder,
- * so no call waits for the folder's sync.
- */
+/** The computer's own files, every path relative to its root ("/"), as a FilePort's is to its own: what pi's file tools
+ *  reach a path outside the run's folder by in a computer (pi-env.ts box), as native pi's reach any file of their
+ *  machine. A link is followed, as the computer's programs follow it; a write keeps the file's mode and makes its
+ *  folders. Its calls leave the folder's sync in the background, as the attached Workspace's do. */
 export function boxFiles(computer: Pick<AttachableComputer, "client">): FilePort {
-  const call = <M extends DaemonMethod>(method: M, params: DaemonMethods[M]["params"]): Promise<Result<DaemonMethods[M]["result"]>> => computer.client.call(method, params, BACKGROUND);
-  const absolute = (path: string): string => {
-    if (!path.startsWith("/") || path.includes("\0")) throw new WorkspaceError("REFUSED", `${JSON.stringify(path)} is not an absolute path in the computer`, { path });
-    return path;
+  const call: FileCall = (method, params) => computer.client.call(method, params, BACKGROUND);
+  const abs = (path: string): string => `/${relativeSegments(path).join("/")}`;
+  const statOf = async (at: string): Promise<FileStat | undefined> => {
+    const result = await call("files.stat", { path: at, follow: true });
+    if (result.ok) return result.value;
+    return result.error.code === "not_found" || result.error.code === "not_dir" ? undefined : value(Promise.resolve(result), at);
   };
-  const writeAll = async (path: string, data: Uint8Array | string, append: boolean): Promise<void> => {
-    for (const [i, part] of chunks(bytesOf(data)).entries()) await value(call("files.write", { path, data: base64(part), parents: true, ...(append || i > 0 ? { append: true } : {}) }), path);
+  const writeAll = async (at: string, data: Uint8Array | string, append: boolean): Promise<void> => {
+    for (const [i, part] of chunks(bytesOf(data)).entries()) await value(call("files.write", { path: at, data: base64(part), parents: true, ...(append || i > 0 ? { append: true } : {}) }), at);
   };
   return {
     async stat(path) {
-      const result = await call("files.stat", { path: absolute(path), follow: true });
-      if (!result.ok) return result.error.code === "not_found" || result.error.code === "not_dir" ? undefined : value(Promise.resolve(result), path);
-      const { type, size, mtimeMs } = result.value;
-      return { kind: type === "dir" ? "dir" : type === "file" ? "file" : "other", size: type === "dir" ? 0 : size, mtimeMs };
+      const found = await statOf(abs(path));
+      return found === undefined ? undefined : { kind: found.type === "dir" ? "dir" : found.type === "file" ? "file" : "other", size: found.type === "dir" ? 0 : found.size, mtimeMs: found.mtimeMs };
     },
-    async read(path, range) {
-      const offset = range?.offset ?? 0;
-      const parts: Uint8Array[] = [];
-      for (let got = 0; ;) {
-        const want = Math.min(COMPUTER_CHUNK, (range?.length ?? READ_MAX) - got);
-        if (want <= 0) break;
-        const chunk = await value(call("files.read", { path: absolute(path), offset: offset + got, length: want }), path);
-        if (range?.length === undefined && chunk.size - offset > READ_MAX) throw new WorkspaceError("TOO_LARGE", `${JSON.stringify(path)} is ${chunk.size} bytes; a read returns at most ${READ_MAX} (read it in ranges)`, { path });
-        const data = Buffer.from(chunk.data, "base64");
-        parts.push(data);
-        got += data.length;
-        if (chunk.eof || data.length === 0) break;
-      }
-      return Buffer.concat(parts);
+    read: (path, range) => {
+      const at = abs(path);
+      return readFileOf(call, at, at, range, async () => fileToRead(await statOf(at), at));
     },
-    write: (path, data) => writeAll(absolute(path), data, false),
-    append: (path, data) => writeAll(absolute(path), data, true),
-    async list(dir) {
-      const entries: Entry[] = [];
-      for (let offset = 0; ;) {
-        const page = await value(call("files.list", { path: absolute(dir), depth: 1, offset }), dir);
-        for (const entry of page.entries) {
-          const name = entry.path.slice(entry.path.lastIndexOf("/") + 1);
-          if (entry.type === "file" || entry.type === "dir") entries.push({ name, kind: entry.type, size: entry.type === "dir" ? 0 : entry.size, mtimeMs: entry.mtimeMs });
-        }
-        if (!page.truncated || page.entries.length === 0) break;
-        offset += page.entries.length;
-      }
-      return entries.sort((a, b) => (a.name < b.name ? -1 : a.name > b.name ? 1 : 0));
-    },
-    mkdir: async (dir) => { await value(call("files.mkdir", { path: absolute(dir), parents: true }), dir); },
+    write: (path, data) => writeAll(abs(path), data, false),
+    append: (path, data) => writeAll(abs(path), data, true),
+    list: (dir) => listOf(call, abs(dir), abs(dir)),
+    mkdir: async (dir) => { await value(call("files.mkdir", { path: abs(dir), parents: true }), abs(dir)); },
     remove: async (path, options = {}) => {
-      const removed = await call("files.remove", { path: absolute(path), ...(options.recursive ? { recursive: true } : {}) });
-      if (!removed.ok && !(options.force && removed.error.code === "not_found")) await value(Promise.resolve(removed), path);
+      const removed = await call("files.remove", { path: abs(path), ...(options.recursive ? { recursive: true } : {}) });
+      if (!removed.ok && !(options.force && removed.error.code === "not_found")) await value(Promise.resolve(removed), abs(path));
     },
   };
 }
 
+/** An Archil read-back's hold and epoch, where D gives them (its Archil mount change adds both). */
 const held = (back: MountReadBack): { exclusive?: unknown; epoch?: unknown } => back as { exclusive?: unknown; epoch?: unknown };
 /** A read-back in words, never with the token (D's read-backs hold none). */
 const shown = (back: MountReadBack): string => {

@@ -1,5 +1,6 @@
 import { modelsInFlight } from "./in-flight.js";
-import { CODEX_TUI_FLAG, proxyAgentAttach, readAgentAttach } from "./agent-attach.js";
+import { proxyAgentAttach, readAgentAttach } from "./agent-attach.js";
+import { CODEX_TUI_FLAG } from "./attach-clis.js";
 import { CALLS_PAGE_ROWS } from "./timeline/index.js";
 import { prepareProjectSkillEdit } from "./source-sync/skill-edits.js";
 import { sourceSyncOf } from "./source-sync/types.js";

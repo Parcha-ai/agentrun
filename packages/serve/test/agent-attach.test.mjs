@@ -9,7 +9,7 @@ import { createServer as createTcp, connect } from "node:net";
 import { once } from "node:events";
 import { test } from "node:test";
 import { raw } from "./store-target.mjs";
-import { dropAgentAttach, proxyAgentAttach, putAgentAttach, readAgentAttach } from "../dist/agent-attach.js";
+import { proxyAgentAttach, putAgentAttach, readAgentAttach } from "../dist/agent-attach.js";
 import { CODEX_TUI_FLAG } from "../dist/attach-clis.js";
 import { holdIssues, holdOf } from "../dist/computer-held.js";
 import { ATTACH_CODEX_INTEGRITY, ATTACH_CODEX_VERSION, attachPolicy, boxCodexScript, bridgeConnection, lateBound, offeredToolNames, sessionConfig, startCodexAttach } from "../dist/runner/codex-attach.js";
@@ -50,7 +50,7 @@ test("the hand-over on the real store: put and read round trip sealed; a stale c
   assert.equal((await rawRows(file, "run-1")).length, 1);
   assert.equal((await readAgentAttach(store, KEY, "run-1", "codex")).host, "10.0.0.7");
 
-  await dropAgentAttach(store, first, "codex");
+  await store.agentAttaches.drop(first, "codex");
   assert.equal(await readAgentAttach(store, KEY, "run-1", "codex"), undefined);
 
   // Released and claimed again: the first claim's put is fenced, and a row of the older epoch is gone with the claim.

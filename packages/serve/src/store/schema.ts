@@ -363,14 +363,6 @@ export const LEARNING_ROWS: readonly string[] = [
   "CREATE INDEX IF NOT EXISTS learning_records_run ON learning_records (run_id)",
 ];
 
-/** Each claim of a run (store.runAttempts, RunAttemptRow): the turn it works and its attempt at it, why the attempt before
- *  was cut (`cause`: drain, crash, lease_lapse, retry; null on a turn's first), why this one let the run go unfinished
- *  (`cut`), its runner, the run's state it took the run from, the first journal entry id it could write
- *  (`journal_from`) and when it claimed. Written in the claim's own transaction, its cut in its release's. Data only:
- *  the usage read (run-usage.ts) splits a run's cost by it; source-project recovery uses the actual claim and journal
- *  boundary to report a terminal attempt with no checkpoint, never to replay work or invent a capture. In STORE_DDL, and
- *  added at a server open to a store an earlier build of this version made, as COMPUTER_INTERVALS is: a claim made before
- *  it has no row. */
 /** A held run's live agent session a person's own agent CLI attaches to (EXPERIMENTAL, agent-attach.ts): one row per
  *  run and CLI (`cli`: "codex"), where the session answers (`host`, a runner's live host, none for the server's own
  *  machine, live-reach.ts; `port`) and its token sealed (sealedAt.agentAttach), written under the claim of `runner` at
@@ -389,6 +381,14 @@ export const AGENT_ATTACHES = `CREATE TABLE IF NOT EXISTS agent_attaches (
     PRIMARY KEY (run_id, cli)
   ) STRICT`;
 
+/** Each claim of a run (store.runAttempts, RunAttemptRow): the turn it works and its attempt at it, why the attempt before
+ *  was cut (`cause`: drain, crash, lease_lapse, retry; null on a turn's first), why this one let the run go unfinished
+ *  (`cut`), its runner, the run's state it took the run from, the first journal entry id it could write
+ *  (`journal_from`) and when it claimed. Written in the claim's own transaction, its cut in its release's. Data only:
+ *  the usage read (run-usage.ts) splits a run's cost by it; source-project recovery uses the actual claim and journal
+ *  boundary to report a terminal attempt with no checkpoint, never to replay work or invent a capture. In STORE_DDL, and
+ *  added at a server open to a store an earlier build of this version made, as COMPUTER_INTERVALS is: a claim made before
+ *  it has no row. */
 export const RUN_ATTEMPTS = `CREATE TABLE IF NOT EXISTS run_attempts (
     run_id TEXT NOT NULL,
     epoch INTEGER NOT NULL,

@@ -38,7 +38,7 @@ const DEFAULT_AGENT = "codex";
 const OWN_KEYS = new Set(["model_reasoning_effort", "model_reasoning_summary", "model_verbosity", "plan_mode_reasoning_effort", "personality", "hide_agent_reasoning", "show_raw_agent_reasoning", "file_opener", "disable_paste_burst"]);
 const OWN_TABLES = /^\[\s*(tui|features|notice)(\s*\]|\.)/;
 /** The session's own settings, last in the TUI's config so none of the person's replaces them: no sandbox or approval of
- *  Codex's own (the box is the sandbox, and no command runs here), no update check, no analytics of its own. */
+ *  Codex's own (the box is the sandbox, and no command runs here), and no update check. */
 const SESSION_CONFIG = 'approval_policy = "never"\nsandbox_mode = "danger-full-access"\ncheck_for_update_on_startup = false\n';
 
 /** The TUI's config.toml: the kept lines of the person's (`own`, their config.toml's text, or undefined), then the
@@ -55,7 +55,7 @@ export function tuiConfig(own) {
     }
     const header = /^\s*\[/.test(line) && !/^\s*\[\s*[^\]]*=/.test(line);
     if (header) {
-      table = OWN_TABLES.test(line) && !/^\s*\[\s*(analytics)\b/.test(line);
+      table = OWN_TABLES.test(line);
       if (table) kept.push("", line.trim());
       continue;
     }

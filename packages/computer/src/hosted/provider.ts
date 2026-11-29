@@ -432,13 +432,13 @@ export class HostedProvider implements ComputerProvider {
 		if (host.extend) this.extend = (ref, ttlMs, context) => this.#extendSerial(ref, ttlMs, context?.signal);
 	}
 
-	/** The computer's facts, from the descriptor, the host's facts and the adapter's options alone. */
 	/** Whether a computer of `spec` may carry the daemon in its image (BAKED_DAEMON_DIR): then create stages that copy, held
 	 *  to the daemon's sha256, before it uploads one. None by default, so no vendor pays the look. */
 	protected bakedDaemon(_spec: ComputerSpec): boolean {
 		return false;
 	}
 
+	/** The computer's facts, from the descriptor, the host's facts and the adapter's options alone. */
 	capabilities(): ComputerCapabilities {
 		const { facts, descriptor } = this.host;
 		const { gpu } = this.#configuration;

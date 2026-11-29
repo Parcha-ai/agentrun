@@ -17,7 +17,7 @@
 // owner starts the agent, releases the computer, or the hold lapses. Each bridge connection keeps the hold from lapsing
 // while the box is in use (`touch`).
 import { randomBytes } from "node:crypto";
-import { spawn, type ChildProcess } from "node:child_process";
+import { execFile, spawn, type ChildProcess } from "node:child_process";
 import { mkdir, rm, writeFile } from "node:fs/promises";
 import type { AddressInfo } from "node:net";
 import { homedir } from "node:os";
@@ -28,8 +28,6 @@ import type { ModelProxyHooks, ProviderPolicy } from "@parcha/agentrun-kernel/ho
 import type { AttachHandover } from "../agent-attach.js";
 import { CODEX_CLI } from "../attach-clis.js";
 import { startCodexFront } from "./codex-front.js";
-
-export { CODEX_TUI_FLAG } from "../agent-attach.js";
 
 /** Where the session's process works: the run's computer's folder, as the run's own tools see it. */
 export const BOX_CWD = "/workspace";
@@ -73,8 +71,6 @@ export type CodexAttachOptions = {
   readonly log?: (line: string) => void;
   /** The run's effort (low, medium, high): the session's reasoning effort, as the TUI shows it. */
   readonly effort?: string;
-  /** Where the runner keeps the pinned Codex it fetched (ATTACH_CODEX_VERSION), across sessions; else ~/.cache/agentrun/codex. */
-  readonly cache?: string;
   /** For tests: the Codex binary (else the pinned one, fetched and checked), and the box's (else fetched and checked in the box). */
   readonly binary?: string;
   readonly boxBinary?: string;
@@ -148,7 +144,6 @@ export function boxCodexScript(version: string, integrity: Readonly<Record<strin
 
 /** The pinned Codex on the runner, fetched and checked as the box's is, kept under `cache` across sessions. */
 async function runnerCodex(cache: string): Promise<string> {
-  const { execFile } = await import("node:child_process");
   return new Promise((resolve, reject) => {
     execFile("bash", ["-c", boxCodexScript(ATTACH_CODEX_VERSION, ATTACH_CODEX_INTEGRITY, JSON.stringify(cache))], { timeout: 300_000, maxBuffer: 1 << 20 }, (error, stdout, stderr) => {
       if (error) reject(new Error(`Codex ${ATTACH_CODEX_VERSION} on the runner: ${String(stderr).trim().slice(-400) || error.message}`));
@@ -396,7 +391,7 @@ export async function startCodexAttach(opts: CodexAttachOptions): Promise<CodexA
       log?.(`codex-attach: the session has no box (${(error as Error)?.message ?? String(error)}): it stops`);
       void stopOnce();
     });
-    const binary = opts.binary ?? (await runnerCodex(opts.cache ?? join(homedir(), ".cache", "agentrun", "codex")));
+    const binary = opts.binary ?? (await runnerCodex(join(homedir(), ".cache", "agentrun", "codex")));
     log?.(`codex-attach: Codex ${version} on the runner at ${binary}`);
 
     // The box bridge: Codex's only environment, on loopback (app-server is this process's child).

@@ -539,7 +539,7 @@ export class RunGate {
    *  pinned revision's (definition.approvals): "never" runs the agent unattended, an ask allowed (permissionFrom). */
   /** `where.effectOf`: an MCP tool's effect as the run's pin marks it (ClaimMcp.effectOf), what "allow reads" reads;
    *  never a live listing, so a server can't widen a run's access mid-run. */
-  constructor(private readonly where: { root: string; work: string; /** This gate decides a script's computer op (onComputer), held to its own rule there (keptRefusal), never the agent's own file tools. */ script?: true; /** Every name of the run's folder its file tools take (RunTools.names: cwd, its path here, each alias, a CLI's scratch folder among them), held with `work` and the computer's root for a filed folder (filedRefusal). */ names?: readonly string[]; runId: string; harness?: string; computer?: boolean; /** The run's computer kind (its revision's setting): the key a computer tool's refusal and ask name on a tie (kindSetting). */ kind?: string; /** The tools the agent is given (its revision's `tools`): a screenshot's save_as is refused unless write is among them, and a script's file op unless its tool is (OP_GRANTS); none given, none. */ tools?: readonly string[]; effectOf?: (name: string) => ToolEffect | undefined; /** The arguments each MCP tool's listing in the run's pin declares (ClaimMcp.argumentsOf), for a pinned tool's closure (pinRefusal). */ argumentsOf?: ArgumentsOf; /** The harness's adapter facts on the owner's table (its native tools' names, nameMapOf); undefined for one with none. */ facts: AdapterFacts | undefined }, private readonly readServerSettings: () => ToolSettingsRead, private readonly overrides: PermissionSettings = {}, private readonly approvers = true, private readonly approvals: Approvals = "ask") {}
+  constructor(private readonly where: { root: string; work: string; /** Every name of the run's folder its file tools take (RunTools.names: cwd, its path here, each alias, a CLI's scratch folder among them), held with `work` and the computer's root for a filed folder (filedRefusal). */ names?: readonly string[]; runId: string; harness?: string; computer?: boolean; /** The run's computer kind (its revision's setting): the key a computer tool's refusal and ask name on a tie (kindSetting). */ kind?: string; /** The tools the agent is given (its revision's `tools`): a screenshot's save_as is refused unless write is among them, and a script's file op unless its tool is (OP_GRANTS); none given, none. */ tools?: readonly string[]; effectOf?: (name: string) => ToolEffect | undefined; /** The arguments each MCP tool's listing in the run's pin declares (ClaimMcp.argumentsOf), for a pinned tool's closure (pinRefusal). */ argumentsOf?: ArgumentsOf; /** The harness's adapter facts on the owner's table (its native tools' names, nameMapOf); undefined for one with none. */ facts: AdapterFacts | undefined }, private readonly readServerSettings: () => ToolSettingsRead, private readonly overrides: PermissionSettings = {}, private readonly approvers = true, private readonly approvals: Approvals = "ask") {}
   private names?: NameMap;
 
   /** A tool's permission now (permissionOf): the revision's own over the server's setting, read at each call, so a change
@@ -717,7 +717,7 @@ export class RunGate {
   private computerGate?: RunGate;
   /** This gate as on a computer: where a script's computer op runs (heldAs), whatever the run's own shell is. */
   private onComputer(): RunGate {
-    return (this.computerGate ??= new RunGate({ ...this.where, computer: true, script: true }, this.readServerSettings, this.overrides, this.approvers, this.approvals));
+    return (this.computerGate ??= new RunGate({ ...this.where, computer: true }, this.readServerSettings, this.overrides, this.approvers, this.approvals));
   }
   /** Where the permission `policy` gives `tool` was set: the agent's own tool settings, the server's, or the default; or
    *  "unattended", an ask the agent's approvals allowed. */
@@ -783,8 +783,8 @@ export class RunGate {
    *  folder by every name of it (`work`, the computer's root and the names its file tools take: RunTools.names, a CLI's
    *  scratch folder among them; `..` and ./ resolved), as given and as pi's file tools take it (a leading `@` dropped), or,
    *  for a tool with a rule of its own (pdf_pages, a screenshot's save_as), as that rule opens it, each segment folded as a disk that folds names
-   *  takes it. An ancestor, a sibling and a path outside the run's folder are not refused, but on a computer that mounts
-   *  the folder a file tool's path outside it is; bash is not gated by path. */
+   *  takes it. An ancestor, a sibling and a path outside the run's folder are not refused; bash is not gated
+   *  by path. */
   private filedRefusal(key: string, name: string, args: unknown, ran: "no" | "unknown"): string | undefined {
     const named = runFilePaths(key, name, args);
     if (!named?.paths.length) return undefined;
@@ -795,13 +795,6 @@ export class RunGate {
       const rels = named.opens ? named.opens(given) : inRunFolder(names, given);
       const hit = folders.find(({ folder }) => rels.some((rel) => inFolder(rel, folder)));
       if (hit) return `${named.tool}${CANT_BE_CALLED}${given} is in ${hit.folder}/, the folder this agent's setting for ${hit.key} files that tool's answers in (its file setting), so the agent's own file tools are refused there. ${ran === "no" ? NOT_RUN : RAN_UNKNOWN}`;
-      // On a computer that mounts the run's folder, read, write and edit reach the computer's own files outside it too
-      // (pi-env.ts box), where a proc or fd link, or any link the computer holds, leads back into the filed folder: while
-      // one is filed they are kept in the run's folder there, as a script's file ops are (keptRefusal).
-      if (this.where.computer === true && this.where.script !== true && FILE_KEYS.has(named.tool) && named.opens === undefined && rels.length === 0) {
-        const [first] = folders;
-        return `${named.tool}${CANT_BE_CALLED}${given} is outside the run's folder, and while this agent's setting for ${first!.key} files that tool's answers in ${first!.folder}/ (its file setting), the agent's own file tools are kept in the run's folder on the computer. ${ran === "no" ? NOT_RUN : RAN_UNKNOWN}`;
-      }
     }
     return undefined;
   }

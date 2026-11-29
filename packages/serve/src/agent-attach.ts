@@ -5,7 +5,7 @@
 // run's computer. The session listens on an ephemeral port of the runner (loopback, or the runner's live host when it is
 // on another host than its server, live-reach.ts) behind a capability token minted in the run's process. The runner
 // hands the port and the token over in the store under the run's claim (store.agentAttaches, the token sealed), as a
-// live viewer is handed over (browser-live.ts). The server reads the row for GET /v2/runs/{id}/attach, a WebSocket on
+// live viewer is handed over (browser-live.ts). The server reads the row for GET /v2/runs/{id}/attach/codex, a WebSocket on
 // the owner's bearer, and proxies the person's socket to the session with the session's token in place of the bearer:
 // the person's CLI never holds the session's token, and the session never sees the person's key.
 //
@@ -20,7 +20,6 @@ import type { AttachCli, Claim, Store } from "./store/store.js";
 
 import { ATTACH_CLIS } from "./attach-clis.js";
 
-export { ATTACH_CLIS, CODEX_TUI_FLAG } from "./attach-clis.js";
 
 /** A session's token: 32 random bytes, base64url. */
 const TOKEN = /^[A-Za-z0-9_-]{43}$/;
@@ -40,9 +39,6 @@ export async function putAgentAttach(store: AgentAttachStore, sealKey: Buffer, c
   const sealed = sealColumn(sealKey, sealedAt.agentAttach(claim.runId, handover.cli), handover.token);
   return store.agentAttaches.put(claim, { cli: handover.cli, port: handover.port, sealed, ...(handover.host !== undefined ? { host: handover.host } : {}) });
 }
-
-/** `cli`'s hand-over goes (every one of the run's with none). */
-export const dropAgentAttach = (store: AgentAttachStore, claim: Claim, cli?: AttachCli): Promise<void> => store.agentAttaches.drop(claim, cli);
 
 /** Run `runId`'s live session for `cli`, its token opened, or undefined (none, or a row that does not read: never a throw). */
 export async function readAgentAttach(store: AgentAttachStore, sealKey: Buffer, runId: string, cli: AttachCli): Promise<AttachHandover | undefined> {

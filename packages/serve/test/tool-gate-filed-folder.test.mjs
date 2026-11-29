@@ -185,20 +185,6 @@ test("on a computer that mounts the run's folder, while a folder is filed, a scr
   }
 });
 
-test("on a computer that mounts the run's folder, while a folder is filed, read, write and edit outside the run's folder are refused in words (they reach the computer's own files, where a proc or fd link leads back into it); inside it they run; with nothing filed, or no such computer, they run", async () => {
-  const kept = (tool, given) => `${tool} can't be called: ${given} is outside the run's folder, and while this agent's setting for ${KEY} files that tool's answers in stripe/pages/ (its file setting), the agent's own file tools are kept in the run's folder on the computer. ${NOT_RUN}`;
-  const gate = mountedGate(true);
-  for (const given of [...LINKS, DOWNLOADS, "/app/main.py", "../app/main.py"]) {
-    assert.equal(await verdictOf(gate, "read", { path: given }), kept("read", given), `read ${given}`);
-  }
-  assert.equal(await verdictOf(gate, "write", { path: "/app/x", content: "x" }), kept("write", "/app/x"));
-  assert.equal(await verdictOf(gate, "edit", { path: "/app/x", edits: [] }), kept("edit", "/app/x"));
-  for (const given of ["notes.md", "/workspace/notes.md", "stripe/other.json"]) assert.equal(await verdictOf(gate, "read", { path: given }), "allow", `read ${given}`);
-  for (const [label, other] of [["mounted, nothing filed", mountedGate(true, {})], ["not mounted, filed", mountedGate(false)]]) {
-    assert.equal(await verdictOf(other, "read", { path: "/app/main.py" }), "allow", label);
-  }
-});
-
 test("a `..` or `//` spelling that starts at /workspace and leaves it is refused: the path is held as the computer cleans it", async () => {
   const gate = mountedGate(true);
   for (const [op, extra] of Object.entries(OPS)) {

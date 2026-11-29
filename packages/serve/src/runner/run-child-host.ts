@@ -23,8 +23,8 @@ import { encode, SECRET_NAMES, SECRETS_FD_ENV, SECRETS_LEN_ENV, withoutSecrets }
 import { genAiTracing, type GenAiTracing, tracePosts } from "../otel/tracer.js";
 import { agentOfRun } from "../otel/genai.js";
 import { putLiveViewer, dropLiveViewer } from "../browser-live.js";
-import { ATTACH_CLIS, dropAgentAttach, putAgentAttach } from "../agent-attach.js";
-import { CODEX_CLI, CODEX_TUI_FLAG } from "../attach-clis.js";
+import { putAgentAttach } from "../agent-attach.js";
+import { ATTACH_CLIS, CODEX_CLI, CODEX_TUI_FLAG } from "../attach-clis.js";
 import { CALENDAR_EVENTS } from "../calendar/names.js";
 import { openCalendar } from "../calendar/address.js";
 import { openAccount } from "../email/account.js";
@@ -1045,7 +1045,7 @@ export function heldFor(deps: AdapterSpecDeps & { readonly sealKey: Buffer }, re
     liveViewerDrop: (tag) => dropLiveViewer(store, claim, tag),
     // The claim's own run's, under its claim: the CLI is checked here, the rest by putAgentAttach.
     agentAttachPut: (handover) => putAgentAttach(store, sealKey, claim, handover),
-    agentAttachDrop: async (cli) => (ATTACH_CLIS.includes(cli) ? dropAgentAttach(store, claim, cli) : undefined),
+    agentAttachDrop: async (cli) => (ATTACH_CLIS.includes(cli) ? store.agentAttaches.drop(claim, cli) : undefined),
     // The claim's own run, whatever the process names: its view on this runner hears the change.
     computerHold: async (change) => heardComputerHold(claim.runId, change, cut),
     handOn: async (from, id, keyed) => {

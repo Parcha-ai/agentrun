@@ -42,6 +42,7 @@
 // the computer's own calls sync to the disk before they answer. It runs before the run's end commit, never after: a
 // follow-up the commit reopens may be claimed at once, and its scratch is the same folder's.
 import type { Context } from "@earendil-works/chord/context";
+import type { ToolRegistration } from "@earendil-works/pi-durable";
 import type { HostTool } from "@parcha/agentrun-kernel";
 import { type CapabilityKind, COMPUTER_OP_TOOL, COMPUTER_TOOLS, createRegistry, endBackground, HANDOFF_TOOL, type Registry, unsavedScreenshot, withoutOps } from "@parcha/agentrun-kernel/kernel";
 import type { ComputerClient, HelloResult } from "@parcha/agentrun-computer";
@@ -50,9 +51,10 @@ import { type AttachableComputer, boxFiles, type MountCheck } from "./attach.js"
 import { portOf, type ShellPolicy } from "./computer-ports.js";
 import { answerText, type PiAnswer, piExecutor, type PiExecutor } from "./executors.js";
 import { ARCHIL_MAX_EXEC_S, type Hands, handsOf, MAX_EXEC_S, shellEnv } from "./hands.js";
-import { policyEnv, policyPrelude } from "../bash-read-only.js";
+import { bashPolicyOf, policyEnv, policyPrelude } from "../bash-read-only.js";
+import { filedFolders } from "../filed-tool.js";
 import { COMPUTER_ROOT, realOf, workspaceRelative } from "./paths.js";
-import { bashTool, fileTools, OUTPUT_DIR, piEnv, readAnywhereInComputer } from "./pi-env.js";
+import { bashTool, fileTools, OUTPUT_DIR, piEnv } from "./pi-env.js";
 import { type ClaimBrowser, noPrograms, type ShellPlace, shellPlaceOf } from "./resolve-computer.js";
 import type { Workspace } from "./workspace.js";
 
@@ -211,7 +213,7 @@ export type RunHands = {
  *  phone's ports and answering them wrapped, so a call made while the person holds it waits, and an action then is
  *  refused; never the shell's, the files' or a browser's (its take-over is pi-browser's own). `replaced`: the computer
  *  replaced an earlier claim's (ClaimComputer.replaced), so a desktop's or a phone's act is held to what it showed. */
-export async function runHands(workspace: Workspace, claimed: RunComputer | undefined, options: { readonly mode: 1 | 2; readonly noExec: string | undefined; readonly context: Context; readonly aliases?: readonly string[]; readonly hold?: RunHold; readonly bashPolicy?: string; readonly replaced?: boolean }): Promise<RunHands> {
+export async function runHands(workspace: Workspace, claimed: RunComputer | undefined, options: { readonly mode: 1 | 2; readonly noExec: string | undefined; readonly context: Context; readonly aliases?: readonly string[]; readonly hold?: RunHold; readonly toolSettings?: unknown; readonly replaced?: boolean }): Promise<RunHands> {
   // The folder's own path on this machine, Mode 1's bind. A Mode 2 folder (Archil) has none, and asking its mount would
   // mint the run's mount credential: only a computer that mounts the folder asks it (attach, below).
   const spec = options.mode === 1 ? await workspace.mountSpec() : undefined;
@@ -233,21 +235,23 @@ export async function runHands(workspace: Workspace, claimed: RunComputer | unde
   made.catch(() => undefined);
   const scratched = afterScratch(attached, made);
   // Under a bash policy (an agent's tool_settings.bash.policy), what the policy adds: git's config locked down.
-  const env = { ...shellEnv({ tmpdir: `${cwd}/${TMP_DIR}`, ...(mounted === undefined ? { home: cwd } : {}) }), ...policyEnv(options.bashPolicy) };
+  const bashPolicy = bashPolicyOf(options.toolSettings);
+  const env = { ...shellEnv({ tmpdir: `${cwd}/${TMP_DIR}`, ...(mounted === undefined ? { home: cwd } : {}) }), ...policyEnv(bashPolicy) };
   // And a prelude: git run only where it holds the whole lock-down (policyPrelude).
-  const prelude = policyPrelude(options.bashPolicy);
+  const prelude = policyPrelude(bashPolicy);
   // And on Archil's serverless exec, no network for the shell's commands.
-  const network = options.bashPolicy !== undefined && mounted === undefined && options.mode === 2 ? { network: "deny" as const } : {};
-  // In a computer that mounts the folder, read, write and edit reach the computer's own files too (boxFiles), as its
-  // shell does; with none, a path outside the folder is this machine's, and stays refused.
-  const box = mounted === undefined ? {} : { box: boxFiles(mounted.computer) };
+  const network = bashPolicy !== undefined && mounted === undefined && options.mode === 2 ? { network: "deny" as const } : {};
+  // In a computer that mounts the folder, read, write and edit reach the computer's own files too, as its shell does. Not
+  // while a folder is filed (filedFolders): a proc or fd link, or any link on the computer, leads back into it, so the
+  // file tools stay in the run's folder, as a script's file ops do (tool-gate.ts keptRefusal). With no computer, a path
+  // outside the folder is this machine's, and stays refused.
+  const box = mounted === undefined || filedFolders(options.toolSettings).length > 0 ? {} : { box: boxFiles(mounted.computer) };
   const fileEnv = piEnv(scratched, { cwd, aliases: names.slice(1), env, defaultTimeoutS: maxExecS, ...(prelude ? { prelude } : {}), ...network, ...box });
   const tools = Object.fromEntries([...fileTools(), bashTool()].map((tool) => [tool.name, tool]));
-  const read = mounted === undefined ? tools.read! : readAnywhereInComputer(tools.read!, attached, names, env);
-  const executor = (tool: typeof read) => piExecutor(tool, fileEnv, options.context);
+  const executor = (tool: ToolRegistration) => piExecutor(tool, fileEnv, options.context);
   // The computer's own shell (a script's computer.shell and computer.processes) gets the policy's environment and prelude
   // too.
-  const own = await portsOf(computer, mounted !== undefined, options.replaced === true, { env: policyEnv(options.bashPolicy), prelude });
+  const own = await portsOf(computer, mounted !== undefined, options.replaced === true, { env: policyEnv(bashPolicy), prelude });
   const { ports, kinds, groups, script } = options.hold !== undefined && own.ports.computer ? { ...own, ports: options.hold(own.ports) } : own;
   return {
     workspace: scratched,
@@ -260,7 +264,7 @@ export async function runHands(workspace: Workspace, claimed: RunComputer | unde
     maxExecS,
     cwd,
     names,
-    executors: { read: executor(read), write: executor(tools.write!), edit: executor(tools.edit!), ...(shell === "none" ? {} : { bash: executor(tools.bash!) }) },
+    executors: { read: executor(tools.read!), write: executor(tools.write!), edit: executor(tools.edit!), ...(shell === "none" ? {} : { bash: executor(tools.bash!) }) },
     ...((computer?.kind === "desktop" || computer?.kind === "phone") && computer.surface ? { surface: computer.surface } : {}),
     ...(script ? { computer: script } : {}),
     ...((computer?.kind === "desktop" || computer?.kind === "phone") && mounted === undefined ? { apart: computer.kind } : {}),
@@ -389,7 +393,7 @@ export type RunTools = {
  * their executors to the run. A browser computer brings none of the registry's: the run's browser tool (tools.ts,
  * pi-browser's durable extension) drives it.
  */
-export async function runTools(workspace: Workspace, computer: RunComputer | undefined, options: { readonly mode: 1 | 2; readonly noExec: string | undefined; readonly context: Context; readonly aliases?: readonly string[]; readonly hold?: RunHold; readonly bashPolicy?: string; /** The computer replaced an earlier claim's (runHands). */ readonly replaced?: boolean }): Promise<RunTools> {
+export async function runTools(workspace: Workspace, computer: RunComputer | undefined, options: { readonly mode: 1 | 2; readonly noExec: string | undefined; readonly context: Context; readonly aliases?: readonly string[]; readonly hold?: RunHold; /** The revision's tool settings (runHands). */ readonly toolSettings?: unknown; /** The computer replaced an earlier claim's (runHands). */ readonly replaced?: boolean }): Promise<RunTools> {
   const run = await runHands(workspace, computer, options);
   const registry = createRegistry({ maxExecS: run.maxExecS, shell: run.shell, kinds: run.kinds, groups: run.groups, executors: run.executors });
   const brought: ReadonlySet<string> = new Set(COMPUTER_TOOLS);

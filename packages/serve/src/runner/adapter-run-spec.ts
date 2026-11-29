@@ -13,7 +13,7 @@
 import { dirname, join } from "node:path";
 import type { Context } from "@earendil-works/chord/context";
 import { stopRunWith } from "../paid-calls.js";
-import { CODEX_TUI_FLAG, dropAgentAttach, putAgentAttach, type AttachHandover } from "../agent-attach.js";
+import { putAgentAttach, type AttachHandover } from "../agent-attach.js";
 import { BACKGROUND_CONTEXT } from "@earendil-works/chord/context";
 import { defineExtension, type Extension, ROOT_CONVERSATION_ID, type ToolExecutionApi, type ToolRegistration } from "@earendil-works/pi-durable";
 import { type CapModel, type CapRefused, checkRaise, followUpOf, freeRequestLimitOf, maxRequestsOf, parkOf, planCapModel } from "@parcha/agentrun-kernel/kernel/cap";
@@ -22,7 +22,7 @@ import type { AdapterFacts, BeforeRequest, HostTool, ModelPort, NestedCalls, Ref
 import type { ModelProxyHooks } from "@parcha/agentrun-kernel/host";
 import type { AttachTouch } from "./codex-attach.js";
 import type { ComputerClient } from "@parcha/agentrun-computer";
-import { CODEX_CLI } from "../attach-clis.js";
+import { CODEX_CLI, CODEX_TUI_FLAG } from "../attach-clis.js";
 import { factsOf } from "../harness-table.js";
 import { decisionProvidersIn } from "../decisions.js";
 import type { Approvals } from "../approvals.js";
@@ -103,7 +103,6 @@ import { githubAppAccess } from "./github-app.js";
 import { type Checkout, checkoutWhereNoExec, prCheckoutForClaim } from "./pr-checkout.js";
 import type { AgenticBody } from "../store/agent-body.js";
 import { holdStored, storeSecrets } from "./store-secrets.js";
-import { bashPolicyOf } from "../bash-read-only.js";
 import { monidForClaim, type MonidFake, withMonid } from "./monid-run.js";
 import { verifyPlacedProject, movedSkillFiles } from "../source-sync/claim.js";
 import { projectCheckpointForRun } from "./project-checkpoint.js";
@@ -819,12 +818,10 @@ async function adapterSpec(launch: RunLaunch, run: AdapterRun, deps: AdapterSpec
     if (attaching) early.boxed((loopComputer as { client: ComputerClient }).client);
     else early.noBox(new Error("the run's computer is no sandbox"));
   }
-  // Under the agent's bash policy, its shell's environment is the policy's too (bash-read-only.ts policyEnv).
-  const bashPolicy = bashPolicyOf(body.toolSettings);
   // The computer's tools are the run's own host tools, as on every harness: the host's codemode (meta-tools.ts) calls them
   // as `tools.<name>`, each a nested call, gated and recorded as the model's own call is. A computer that replaced an
   // earlier claim's holds its acts to what it showed.
-  const tools = await runTools(ws.workspace, computer.computer, { mode, noExec, context, ...(computer.hold ? { hold: computer.hold } : {}), ...(bashPolicy === undefined ? {} : { bashPolicy }), ...(computer.replaced ? { replaced: true } : {}) });
+  const tools = await runTools(ws.workspace, computer.computer, { mode, noExec, context, ...(computer.hold ? { hold: computer.hold } : {}), toolSettings: body.toolSettings, ...(computer.replaced ? { replaced: true } : {}) });
   filedIn = tools.workspace;
   // The ToolHost's tools (web_save, uploads) and monid write in the run's files where the MCP files, for the same reason.
   const written = mode === 2 ? tools.workspace : ws.workspace;
@@ -1411,7 +1408,7 @@ export function agentAttachesOf(store: Pick<Store, "agentAttaches">, sealKey: Bu
       cut.hold([handover.token]);
       return sealKey ? putAgentAttach(store, sealKey, claim, handover) : heldOrThrow("an attach session's hand-over").agentAttachPut(handover);
     },
-    drop: () => (sealKey ? dropAgentAttach(store, claim, CODEX_CLI) : heldOrThrow("an attach session's drop").agentAttachDrop(CODEX_CLI)),
+    drop: () => (sealKey ? store.agentAttaches.drop(claim, CODEX_CLI) : heldOrThrow("an attach session's drop").agentAttachDrop(CODEX_CLI)),
   };
 }
 
