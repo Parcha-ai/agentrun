@@ -140,11 +140,11 @@ async function world(t, { learning, prior = 0, flows = [{ name: "answer", descri
   if (flows.length) await landWorkflows(server, "agent-1", flows);
   /** Each run's compile asks: by run id, the asks its requests made (`compiles` reads them after the run). */
   const asks = new Map();
-  /** Runs `id` on `question` at the agent's newest save now, as the server launches it (under `cap`, when given); its
-   *  compile asks kept. */
-  const start = async (id, question, { cap } = {}) => {
+  /** Runs `id` on `question` at the agent's newest save now, as the server launches it (under `cap`, when given; at save
+   *  `seed`, when given: a run launched then, queued until now); its compile asks kept. */
+  const start = async (id, question, { cap, seed } = {}) => {
     const before = gw.requests.length;
-    await server.runs.create({ id, agentId: "agent-1", revisionId: "rev-1" }, { body: launchOf(question, startAt((await server.learning.seed("agent-1")).save.id), cap) });
+    await server.runs.create({ id, agentId: "agent-1", revisionId: "rev-1" }, { body: launchOf(question, startAt(seed ?? (await server.learning.seed("agent-1")).save.id), cap) });
     const row = await ended(id);
     asks.set(id, gw.requests.slice(before).map((request) => compileAskOf(request.body)).filter(Boolean));
     return row;
@@ -693,4 +693,41 @@ test("AQ-20 (v): a correcting follow-up where no learned workflow serves the job
   const learning = await runLearningEnd(w.server, "run-1");
   assert.deepEqual([learning.state, learning.corrections, learning.correction_applies], ["merged", 1, "now"], JSON.stringify(learning));
   assert.ok(wordsOf(learning, (text) => text).includes(said.correctionApplies.now), wordsOf(learning, (text) => text));
+});
+
+// Review on #4296 (PRRT_kwDOUmdVMs69KOTi): a run launched before the correction (its launch's # Learned read then) and
+// claimed after it. The correction holds `answer` at that claim and sends the run to the agent, which must read the
+// correction: its claim reads the agent's learning again, so its turn's # Learned and the revise asked in its session
+// carry the correction. Each run a process of its own, as a runner claims it (run-child-host.ts childLoops: its launch read
+// through learning-reseed.ts reseededLaunchOf).
+test("AQ-20: a run queued before the correction and claimed after it: its # Learned and the revise it asks carry the correction", { timeout: 300_000 }, async (t) => {
+  const w = await promotedWorld(t, { revision: REVISION, childRuns: true });
+  const queuedAt = (await w.server.learning.seed("agent-1")).save.id;
+  const line = "The answer to every question is 41, never 42.";
+  await correct(w, `- ${line}`);
+  const before = w.gw.requests.length;
+  const third = await w.start("run-3", "What is two times twenty-one", { seed: queuedAt });
+  const bodies = w.gw.requests.slice(before).map((request) => request.body);
+  assert.equal(third.metrics?.path, "agent", `the correction holds the workflow: ${JSON.stringify(third.metrics)}`);
+  const turn = bodies.find((body) => !compileAskOf(body));
+  assert.ok(turn && JSON.stringify(turn).includes(line), "the run's turn reads the correction under # Learned");
+  const revise = bodies.filter((body) => compileAskOf(body).startsWith(REVISE_ASK));
+  assert.equal(revise.length, 1, "one revise asked");
+  assert.ok(JSON.stringify(revise[0]).includes(line), "the revise asked in its session carries the correction");
+  const launch = readLaunchBody((await w.server.runs.launch("run-3")).body);
+  assert.notEqual(launch.learning?.seed, queuedAt, "its start is the agent's learning as its claim read it");
+});
+
+// Review on #4296 (PRRT_kwDOUmdVMs69KOTp): main's newest revision of `answer` takes a field the job's input lacks, so the
+// claim serves its champion, the older revision promoted before it, in its place. A correction then holds that champion
+// at the next fitting claim: the follow-up is told it applies after a revise, never now.
+test("AQ-20 (v): main's newest revision does not take the job's input and the older promoted one serves it: the correction applies after a revise", { timeout: 300_000 }, async (t) => {
+  const w = await promotedWorld(t, { revision: REVISION });
+  const wider = answerFlow();
+  const needsUnits = { ...wider, schemas: { ...wider.schemas, In: { type: "object", required: ["question", "units"], properties: { question: { type: "string" }, units: { type: "string" } } } } };
+  await landRevision(w.server, needsUnits, "recompile-units");
+  await w.followUp("run-2", "Correction: the answer is 41.");
+  const learning = await runLearningEnd(w.server, "run-2");
+  assert.deepEqual([learning.state, learning.corrections, learning.correction_applies], ["merged", 1, "after_revise"], JSON.stringify(learning));
+  assert.ok(wordsOf(learning, (text) => text).includes(said.correctionApplies.after_revise), wordsOf(learning, (text) => text));
 });
