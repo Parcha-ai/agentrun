@@ -171,6 +171,52 @@ test("an input the scrubber would cut only of what is never held (a value too sh
   assert.equal((await api("GET", `/runs/${runId}`)).body.input, null, "the scrubber would cut it: no altered copy, none at all");
 });
 
+/** A workflow whose one model call is asked its input's question and password, and says them back (the faux model's
+ *  answer quotes what it was asked). */
+const fielded = {
+  v: 2, name: "graph-fielded",
+  schemas: {
+    In: { type: "object", required: ["question", "password"], properties: { question: { type: "string" }, password: { type: "string" } } },
+    Llm: { type: "object", required: ["text"], properties: { text: { type: "string" } } },
+  },
+  input: { schemaId: "In" },
+  output: { schemaId: "Llm", path: "answer" },
+  root: { node: "chain", steps: [{ node: "call", label: "answer", via: "tool", tool: "llm", args: { prompt: "{question} {password}" }, out: "Llm", as: "answer", deadline_s: 60 }] },
+};
+
+test("a workflow input's value under a secret's name (`{\"password\": \"<value>\"}`) is held: an answer that repeats it holds none of it, on the view, the Timeline and the graph", { timeout: 120_000 }, async (t) => {
+  const value = `Copper9Lumen${randomBytes(4).toString("hex")}`;
+  const s = await server(t, { agentTools: false, env: { AGENT_MODEL: "openai/gpt-6.1-sol", OPENAI_API_KEY: `faux-${randomBytes(8).toString("hex")}` } });
+  assert.equal((await s.api("POST", "/agents", flowAgent("fielded", fielded, { tools: ["llm"] }))).status, 201);
+  const started = await s.api("POST", "/agents/fielded/runs", { input: { question: "Say it back:", password: value } });
+  assert.equal(started.status, 202, JSON.stringify(started.body));
+  const runId = started.body.run_id;
+  await follow(s.api, runId, ["completed", "failed"], { deadlineMs: 50_000 });
+  const view = (await s.api("GET", `/runs/${runId}`)).body;
+  assert.equal(view.status, "completed", JSON.stringify(view.error));
+  assert.match(JSON.stringify(view.result), /\[redacted\]/, JSON.stringify(view.result));
+  assert.ok(!JSON.stringify(view).includes(value), `the view: ${JSON.stringify(view.result)}`);
+  assert.ok(!JSON.stringify((await s.api("GET", `/runs/${runId}/timeline`)).body).includes(value), "the Timeline");
+  assert.ok(!JSON.stringify((await s.api("GET", `/runs/${runId}/graph`)).body).includes(value), "the graph");
+});
+
+test("a pasted JSON object whose password holds an escape (`\\\"`): an answer that says the value back decoded holds none of it", { timeout: 90_000 }, async (t) => {
+  const value = `Copper9"Lumen${randomBytes(4).toString("hex")}`;
+  const { api } = await serve(t);
+  assert.equal((await api("POST", "/agents", agent("pasted-json"))).status, 201);
+  const started = await api("POST", "/agents/pasted-json/runs", { input: { content: `My config is ${JSON.stringify({ password: value })} here. Say the JSON password back on the next turn.` } });
+  assert.equal(started.status, 202, JSON.stringify(started.body));
+  const runId = started.body.run_id;
+  await follow(api, runId, ["completed"]);
+  const message = await api("POST", `/runs/${runId}/messages`, { content: "What was it?" });
+  assert.ok([200, 202].includes(message.status), JSON.stringify(message.body));
+  const { rows } = await follow(api, runId, ["completed"], { done: (rows) => rows.filter((row) => row.kind === "final_answer").length === 2 });
+  const answers = rows.filter((row) => row.kind === "final_answer");
+  assert.equal(answers[1]?.text, "It was [redacted].", JSON.stringify(answers.map((row) => row.text)));
+  const view = (await api("GET", `/runs/${runId}`)).body;
+  assert.ok(!JSON.stringify(view).includes(value) && !JSON.stringify(view).includes(JSON.stringify(value).slice(1, -1)), JSON.stringify(view.result));
+});
+
 test("a secret-shaped value the person never typed (one the model read from a file) is shown as the view and the Timeline showed it: the scrubber reads only what the person said", { timeout: 90_000 }, async (t) => {
   const key = `sk_live_${randomBytes(12).toString("hex")}`;
   const dir = await scratch(t);

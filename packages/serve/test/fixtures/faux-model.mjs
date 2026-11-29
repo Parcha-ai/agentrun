@@ -319,6 +319,9 @@ function replyTo(context, faux) {
     if (users.length === 2) return untilExists(twice[2]).then(() => faux.message("Answer 2."));
     return faux.message("Answer 3.");
   }
+  // "Say the JSON password back on the next turn.": the same, but the value is the `password` of the first message's JSON
+  // object, read as JSON reads it (its escapes decoded), as a model that reads the object would say it.
+  if (first.endsWith("Say the JSON password back on the next turn.")) return faux.message(users.length > 1 ? `It was ${JSON.parse(/\{.*?\}/.exec(first)?.[0] ?? "{}").password}.` : "Noted.");
   // "Say the password back on the next turn.": the first turn answers "Noted."; a later turn says the bare value after the
   // first message's `password:`, never its name, as an answer that quotes a value alone would (person-text-scrub.test.mjs).
   if (first.endsWith("Say the password back on the next turn.")) return faux.message(users.length > 1 ? `It was ${/password: (\S+)/.exec(first)?.[1]}.` : "Noted.");

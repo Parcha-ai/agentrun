@@ -80,6 +80,31 @@ test("a scrub that throws, or whose cut would still hold a find, holds the whole
   assert.deepEqual(await saidOf(text, async () => ({ cuts: [], blocked: false })), [], "nothing cut, nothing held");
 });
 
+test("an input's value under a secret's name is held: the input is read whole as JSON too, names beside values", async () => {
+  const value = `Copper9Lumen${randomBytes(4).toString("hex")}`;
+  const store = storeLike();
+  const texts = personTexts({ input: { question: "Say it back:", password: value } }, []);
+  assert.deepEqual(await personSaid(store, "run-1", texts, servedSince(store)), [value]);
+});
+
+test("a value the scrubber cuts with an escape in it is held as typed and as JSON reads it: an answer that says it decoded is cut too", async () => {
+  const value = `Copper9"Lumen${randomBytes(4).toString("hex")}`;
+  const typed = JSON.stringify(value).slice(1, -1);
+  const held = await saidOf(`My config is ${JSON.stringify({ password: value })} here.`);
+  assert.deepEqual([...held].sort(), [typed, value].sort());
+});
+
+test("a run's messages are scrubbed once each: n messages, read after each, are n scrubs, never one per message per read", async () => {
+  const store = storeLike();
+  const at = personScrubs.count;
+  const texts = [];
+  for (let n = 1; n <= 6; n++) {
+    texts.push(`message ${n}: STRIPE_KEY=${stripe()} now`);
+    await personSaid(store, "run-1", [...texts], servedSince(store));
+  }
+  assert.equal(personScrubs.count, at + 6);
+});
+
 test("a read a purge overlapped keeps nothing of what it held", async () => {
   const store = storeLike();
   const texts = [`STRIPE_KEY=${stripe()} and then`];
