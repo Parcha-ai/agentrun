@@ -86,3 +86,23 @@ test("runs.follow reconnects through a server restarting for 90 s, then streams 
   assert.ok(gaps(server.at).every((gap) => gap >= 5_000), `each reconnect waited the server's 5 s: ${gaps(server.at)}`);
   assert.ok(server.at.at(-1) - server.at[0] >= 90_000);
 });
+
+test("a restart wait that ends past the two minutes (the process was suspended) sends nothing more: the server's 503 is the outcome", async (t) => {
+  t.after(fastClock(SPEED, { suspendMs: 200_000 }));
+  const server = await restarting(t, 600_000, () => json(200, { agents: [], next_cursor: null }));
+  const client = new AgentRun({ baseUrl: server.base, apiKey: KEY, maxRetries: 1 });
+  const failed = await thrown(client.agents.list());
+  assert.deepEqual([failed.status, failed.error?.details], [503, { reason: "server_unavailable" }]);
+  assert.equal(server.requests.length, 1, "no try was sent after the window ended");
+});
+
+test("a 503 whose body never comes is still tried again, on its status and Retry-After", async (t) => {
+  const server = await listener(t, (req, res) => {
+    if (server.requests.length > 1) return json(200, { agents: [], next_cursor: null });
+    res.writeHead(503, { ...JSON_HEADERS, "retry-after": "1" });
+    res.write('{"error":');
+  });
+  const client = new AgentRun({ baseUrl: server.base, apiKey: KEY, maxRetries: 1, timeoutMs: 500 });
+  assert.deepEqual(await client.agents.list(), { agents: [], next_cursor: null });
+  assert.equal(server.requests.length, 2);
+});

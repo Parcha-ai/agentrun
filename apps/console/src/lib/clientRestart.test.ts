@@ -78,4 +78,16 @@ describe("a server restarting", () => {
     expect(got.error).toMatchObject({ status: 503 });
     expect(server.asked.length).toBe(1);
   });
+
+  it("a wait that ends past the two minutes (the tab was suspended) sends nothing more: the server's 503 is the outcome", async () => {
+    const server = restarting(600_000, () => json(200, RUN));
+    const fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
+      // The tab sleeps through the first wait: the clock is 200 s on when the wait ends.
+      if (server.asked.length === 0) setTimeout(() => vi.setSystemTime(Date.now() + 200_000), 1);
+      return server.fetch(input, init);
+    }) as typeof globalThis.fetch;
+    const got = await settled(createClient({ fetch }).getRun("r1"));
+    expect(got.error).toMatchObject({ status: 503, details: { reason: "server_unavailable" } });
+    expect(server.asked.length).toBe(1);
+  });
 });

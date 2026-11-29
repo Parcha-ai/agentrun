@@ -3,12 +3,22 @@
 // reads one reads the other, as the client's pauses and budgets do, so the client sees the time it would see. Installed
 // in the test's own process (`fastClock(speed)` returns its undo), or in a child's with `--import` of
 // fast-clock-preload.mjs.
-export function fastClock(speed) {
+//
+// `suspendMs`: the first wait of a second or more ends `suspendMs` late, as a wait in a process or tab the system
+// suspended does: when it fires, the clock jumps that far ahead.
+export function fastClock(speed, { suspendMs = 0 } = {}) {
   const now = Date.now;
   const set = globalThis.setTimeout;
   const start = now();
-  Date.now = () => Math.floor(start + (now() - start) * speed);
-  globalThis.setTimeout = (fn, ms, ...args) => set(fn, Math.max(0, Number(ms) || 0) / speed, ...args);
+  let late = 0;
+  let suspended = !suspendMs;
+  Date.now = () => Math.floor(start + (now() - start) * speed) + late;
+  globalThis.setTimeout = (fn, ms, ...args) => {
+    const wait = Math.max(0, Number(ms) || 0);
+    if (suspended || wait < 1_000) return set(fn, wait / speed, ...args);
+    suspended = true;
+    return set((...given) => ((late += suspendMs), fn(...given)), wait / speed, ...args);
+  };
   return () => {
     Date.now = now;
     globalThis.setTimeout = set;

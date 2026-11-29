@@ -42,8 +42,8 @@ async function restarting(t, downMs, answer, down = RESTARTING) {
 
 /** The CLI in a child process on the fast clock: `{ code, out, err }`. Killed after 30 s of the wall (node:timers' own
  *  setTimeout, which the fast clock leaves alone), a guard. */
-const cli = (args) => new Promise((resolve) => {
-  const child = spawn(process.execPath, ["--import", PRELOAD, BIN, ...args], { env: ENV, stdio: ["ignore", "pipe", "pipe"] });
+const cli = (args, env = {}) => new Promise((resolve) => {
+  const child = spawn(process.execPath, ["--import", PRELOAD, BIN, ...args], { env: { ...ENV, ...env }, stdio: ["ignore", "pipe", "pipe"] });
   const timer = wallTimeout(() => child.kill("SIGKILL"), 30_000);
   let out = "";
   let err = "";
@@ -99,4 +99,34 @@ test("any other 503 is still answered at once: agents list sends it once", { tim
   const done = await cli(["agents", "list", "--base-url", server.base]);
   assert.notEqual(done.code, 0);
   assert.equal(server.requests.length, 1);
+});
+
+test("a restart wait that ends past the two minutes (the process was suspended) sends nothing more: agents list fails with the 503", { timeout: 60_000 }, async (t) => {
+  t.after(fastClock(SPEED));
+  const server = await restarting(t, 600_000, () => [200, LIST]);
+  const done = await cli(["agents", "list", "--base-url", server.base], { FAST_CLOCK_SUSPEND_MS: "200000" });
+  assert.notEqual(done.code, 0);
+  assert.match(done.err, /server_unavailable/);
+  assert.equal(server.requests.length, 1, "no try was sent after the window ended");
+});
+
+test("start --wait keeps one two-minute bound through a restart that never ends: exit 1 about 120 s in, naming the key and the run, every try under one key", { timeout: 60_000 }, async (t) => {
+  // runs start --wait retries a refused start itself (to START_MS), so its request is not also retried by the restart
+  // rule: a restart past the bound ends the command at about 120 s, not 120 s of restart per try.
+  t.after(fastClock(SPEED));
+  const down = { error: { ...RESTARTING.error, details: { reason: "server_unavailable", run_id: "01a2b3c4-run" } } };
+  const server = await restarting(t, 600_000, () => [500, {}], down);
+  const started = Date.now();
+  const done = await cli(["runs", "start", "a1", "--body", BODY, "--wait", "--idempotency-key", "k-restart-1", "--base-url", server.base]);
+  const exited = Date.now() - started;
+  assert.equal(done.code, 1, done.err);
+  assert.match(done.err, /k-restart-1/, "the words name the key");
+  assert.match(done.err, /agentrun runs wait 01a2b3c4-run/, `the words name the run to wait for: ${done.err}`);
+  assert.ok(server.requests.length >= 2, "the start was sent again before the bound");
+  assert.ok(server.requests.every((r) => r.method === "POST" && r.path === "/agents/a1/runs" && r.key === "k-restart-1"), `every try is the one start, under its one key: ${JSON.stringify(server.requests.map((r) => [r.method, r.path, r.key]))}`);
+  assert.ok(exited >= 115_000 && exited < 135_000, `the command exited about two minutes after it started: ${exited} ms`);
+  const last = server.requests.at(-1).at - server.requests[0].at;
+  assert.ok(last <= 120_000, `every try came inside the one bound: the last ${last} ms in`);
+  // A try that rode out a restart of its own would sit up to 120 s; start --wait backs off to at most 30 s.
+  assert.ok(gaps(server.requests).every((gap) => gap < 60_000), `no try sat out a restart of its own: ${gaps(server.requests)}`);
 });
