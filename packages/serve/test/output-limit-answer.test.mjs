@@ -41,3 +41,13 @@ test("a cut answer past the timeline's 2,000-character row is served whole, neve
   assert.deepEqual([run.status, run.error?.code], ["failed", "run_failed"], JSON.stringify(run.error));
   assert.equal(run.result?.final_answer, long, `the whole cut answer: ${run.result?.final_answer?.length} of ${long.length} characters`);
 });
+
+test("the cut words' reader knows every cut the runner writes, and no other failure", async () => {
+  const { cutAnswerEnd, cutByCap } = await import("../dist/runner/loop-contract.js");
+  for (const words of [cutAtLimit(), cutAtLimit(32_000), cutByCap({ capUsd: 5, raiseToUsd: 7.1 }), cutByCap({ capUsd: 0.5, raiseToUsd: 1.83 }, 7), cutByCap({ capUsd: 0.005, raiseToUsd: 0.01 }, 1)]) {
+    assert.equal(cutAnswerEnd(words), true, words);
+  }
+  for (const words of [null, "", "the run gave no answer", `subagent: its answer is unfinished: ${cutAtLimit(7)}`, `${cutAtLimit(7)}.`]) {
+    assert.equal(cutAnswerEnd(words), false, String(words));
+  }
+});
