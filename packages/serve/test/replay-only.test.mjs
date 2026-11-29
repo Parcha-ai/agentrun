@@ -25,6 +25,9 @@ async function made(api) {
 /** The marks of creates at work under keys, as the store holds them (server.ts keyAtWork). */
 const marks = async (store) => (await store.settings.all({ prefix: "idempotency.at_work." })).map((row) => row.key);
 
+/** The prefix of the marks keyAtWork writes for an unscoped POST /runs under `key`: its origin, the slot hashed. */
+const markPrefix = (key) => `idempotency.at_work.idk_${createHash("sha256").update(`/runs\n${key}`).digest("hex").slice(0, 32)}`;
+
 /** A gate for the server's beforeKeep seam: `reached` once a create under `path` has its answer, held until `release`. */
 function holdAt(path) {
   const hold = { armed: true };
@@ -95,41 +98,39 @@ test("a read under a key whose answer was lost to a restart answers the run the 
   assert.deepEqual((await made(api)).runs, [created.body.run_id], "one run");
 });
 
-test("a read while the key's create is at work is 409 idempotency_in_progress, on its own server and on another on the store; once it answers, the read replays it", { timeout: 120_000 }, async (t) => {
-  const data = join(await scratch(t), "agents");
+test("a read while the key's create is at work is 409 idempotency_in_progress, the create marked at work in the store meanwhile; once it answers, the read replays it and the mark is gone", { timeout: 120_000 }, async (t) => {
   const hold = holdAt("/runs");
-  const busy = await serve(t, { data, runner: false, beforeKeep: hold.beforeKeep });
-  const other = await serve(t, { data, runner: false });
-  const otherApi = client(other.baseUrl, other.token);
+  const { api, store } = await serve(t, { runner: false, beforeKeep: hold.beforeKeep });
   const key = { "idempotency-key": "at-work" };
-  const posting = busy.api("POST", "/runs", inline(), key);
+  const posting = api("POST", "/runs", inline(), key);
   const answer = await hold.reached;
-  for (const [where, api] of [["its own server", busy.api], ["another server on the store", otherApi]]) {
-    const read = await api("POST", "/runs", {}, { ...key, ...READ });
-    assert.deepEqual([read.status, read.body.error?.code, read.body.error?.retryable], [409, "idempotency_in_progress", true], `${where}: ${JSON.stringify(read.body)}`);
-  }
+  const read = await api("POST", "/runs", {}, { ...key, ...READ });
+  assert.deepEqual([read.status, read.body.error?.code, read.body.error?.retryable], [409, "idempotency_in_progress", true], JSON.stringify(read.body));
+  // What another server on the store reads of it (the next test): one mark, under the key's origin.
+  const held = await marks(store);
+  assert.equal(held.length, 1, JSON.stringify(held));
+  assert.ok(held[0].startsWith(`${markPrefix("at-work")}.`), held[0]);
   hold.release();
   const created = await posting;
   assert.deepEqual([created.status, created.body.run_id], [202, answer.run_id], JSON.stringify(created.body));
-  for (const [where, api] of [["its own server", busy.api], ["another server on the store", otherApi]]) {
-    const read = await api("POST", "/runs", {}, { ...key, ...READ });
-    assert.deepEqual([read.status, read.body.run_id], [202, answer.run_id], `${where}: ${JSON.stringify(read.body)}`);
-  }
-  assert.deepEqual(await marks(busy.store), []);
+  const after = await api("POST", "/runs", {}, { ...key, ...READ });
+  assert.deepEqual([after.status, after.body.run_id], [202, answer.run_id], JSON.stringify(after.body));
+  assert.deepEqual(await marks(store), [], "the mark goes when the create answers");
 });
 
-test("a create's mark left by a server that went down mid-create holds nothing once stale: the read is 404 and removes it; a fresh one is 409", { timeout: 120_000 }, async (t) => {
+test("another server's create at work, as its mark in the store: a fresh mark is 409 though this server holds nothing under the key; one older than 10 minutes, left by a server that went down mid-create, holds nothing: 404, and the read removes it", { timeout: 120_000 }, async (t) => {
   const { api, store } = await serve(t, { runner: false });
-  // The mark keyAtWork writes for an unscoped POST /runs under `key`: its origin (the slot hashed) and the request.
-  const markOf = (key) => `idempotency.at_work.idk_${createHash("sha256").update(`/runs\n${key}`).digest("hex").slice(0, 32)}.${randomBytes(8).toString("hex")}`;
-  const stale = markOf("crashed");
+  const markOf = (key) => `${markPrefix(key)}.${randomBytes(8).toString("hex")}`;
+  const fresh = markOf("elsewhere");
+  await store.settings.put(fresh, { at: Date.now() });
+  const busy = await api("POST", "/runs", {}, { "idempotency-key": "elsewhere", ...READ });
+  assert.deepEqual([busy.status, busy.body.error?.code], [409, "idempotency_in_progress"], JSON.stringify(busy.body));
+  await store.settings.remove(fresh);
+  const stale = markOf("elsewhere");
   await store.settings.put(stale, { at: Date.now() - 11 * 60_000 });
-  const read = await api("POST", "/runs", {}, { "idempotency-key": "crashed", ...READ });
+  const read = await api("POST", "/runs", {}, { "idempotency-key": "elsewhere", ...READ });
   assert.deepEqual([read.status, read.body.error?.code], [404, "not_found"], JSON.stringify(read.body));
   assert.equal(await store.settings.get(stale), undefined, "the stale mark is removed");
-  await store.settings.put(markOf("crashed"), { at: Date.now() });
-  const busy = await api("POST", "/runs", {}, { "idempotency-key": "crashed", ...READ });
-  assert.deepEqual([busy.status, busy.body.error?.code], [409, "idempotency_in_progress"], JSON.stringify(busy.body));
 });
 
 test("a read is 400 without an Idempotency-Key or with a value other than true, and starts nothing", { timeout: 120_000 }, async (t) => {
