@@ -564,6 +564,7 @@ test("AQ-20: a correction merged while a promoted workflow serves: the next run 
 const { CORRECTED_HOLD } = await import("../dist/runner/promotion.js");
 const { runLearningEnd } = await import("../dist/store-reads/learning.js");
 const { wordsOf, said } = await import("../dist/learning-words.js");
+const { correctionAppliesOf } = await import("../dist/runner/learning-end.js");
 const REVISE_ASK = "One more turn: revise your learned workflow `answer`";
 /** The revision the faux model drafts when a revise is asked: its node told to answer exactly, on the agent's model (an
  *  answering node on the fast tier is refused by the draft checks). */
@@ -720,14 +721,79 @@ test("AQ-20: a run queued before the correction and claimed after it: its # Lear
 
 // Review on #4296 (PRRT_kwDOUmdVMs69KOTp): main's newest revision of `answer` takes a field the job's input lacks, so the
 // claim serves its champion, the older revision promoted before it, in its place. A correction then holds that champion
-// at the next fitting claim: the follow-up is told it applies after a revise, never now.
-test("AQ-20 (v): main's newest revision does not take the job's input and the older promoted one serves it: the correction applies after a revise", { timeout: 300_000 }, async (t) => {
+// at the next fitting claim, but a revise is asked only of main's revision that takes the run's input
+// (runner/learning-end.ts compileAskOf), and main's does not: no revise comes for the older one, and the agent answers
+// the job from the next run on. The follow-up is told it applies now; the next fitting run is the agent's, no revise asked.
+test("AQ-20 (v, r3): main's newest revision does not take the job's input and the older promoted one serves it: the correction applies now, and the next fitting run is the agent's with no revise asked", { timeout: 300_000 }, async (t) => {
   const w = await promotedWorld(t, { revision: REVISION });
   const wider = answerFlow();
   const needsUnits = { ...wider, schemas: { ...wider.schemas, In: { type: "object", required: ["question", "units"], properties: { question: { type: "string" }, units: { type: "string" } } } } };
   await landRevision(w.server, needsUnits, "recompile-units");
   await w.followUp("run-2", "Correction: the answer is 41.");
   const learning = await runLearningEnd(w.server, "run-2");
-  assert.deepEqual([learning.state, learning.corrections, learning.correction_applies], ["merged", 1, "after_revise"], JSON.stringify(learning));
-  assert.ok(wordsOf(learning, (text) => text).includes(said.correctionApplies.after_revise), wordsOf(learning, (text) => text));
+  assert.deepEqual([learning.state, learning.corrections, learning.correction_applies], ["merged", 1, "now"], JSON.stringify(learning));
+  assert.ok(wordsOf(learning, (text) => text).includes(said.correctionApplies.now), wordsOf(learning, (text) => text));
+  const third = await w.start("run-3", "What is two times twenty-one");
+  assert.equal(third.metrics?.path, "agent", `the correction holds the older revision: ${JSON.stringify(third.metrics)}`);
+  const held = await recordAt(w, DIGEST);
+  assert.ok(held.decided === "hold" && held.reason.startsWith(CORRECTED_HOLD), JSON.stringify(held));
+  assert.deepEqual(w.asks.get("run-3"), [], "no revise is asked of the older revision, nor any compile");
+});
+
+// Review on #4296 (its thread ending K3uJ): a workflow held at its FIRST check (never promoted, so nothing serves the job
+// and the claim's first choice says not_promoted) is still revised: the next fitting run whose cap covers it asks the
+// hold's one revise (compileAskOf). run-2 settles the check (held) under a cap that can't cover the revise: none asked yet.
+const heldAtFirstCheck = async (t) => {
+  const w = await world(t, { learning: { compile_after: 5 }, prior: 5, submit: twice(true), landsRevision: true });
+  await w.start("run-1", "Question 10");
+  await w.replaysEnded(5);
+  const second = await w.start("run-2", "Question 11", { cap: CAP_NO_REVISE });
+  assert.deepEqual([second.state, second.metrics?.path], ["ended", "agent"], JSON.stringify(second));
+  assert.deepEqual(w.asks.get("run-2"), [], "the cap left the revise out");
+  assert.deepEqual(await decisions(w.server), [[DIGEST, "replaying"], [DIGEST, "hold"]], "held at its first check, never promoted");
+  return w;
+};
+
+// A round that merges a correction and asks no revise is one whose cap left the revise out; a follow-up's turn does not
+// fit under such a cap either (it parks for a raise), so the person's correction is merged by a save, and the words its
+// merge would carry are read as the reflect hook reads them (correctionAppliesOf), for a run of the job.
+test("AQ-20 (r1): a workflow held at its first check with its revise not asked yet: a correction applies after a revise, and the next fitting run asks it", { timeout: 300_000 }, async (t) => {
+  const w = await heldAtFirstCheck(t);
+  await correct(w);
+  const launch = readLaunchBody((await w.server.runs.launch("run-2")).body);
+  assert.equal(await correctionAppliesOf({ store: w.server }, { agentId: "agent-1", launch, refuse: [] }), "after_revise");
+  const third = await w.start("run-3", "Question 12", { cap: 5 });
+  assert.equal(third.metrics?.path, "agent", JSON.stringify(third.metrics));
+  assert.equal(revisesIn(w, "run-3").length, 1, `the hold's one revise is asked: ${JSON.stringify(w.asks.get("run-3").map((ask) => ask.slice(0, 120)))}`);
+});
+
+test("AQ-20 (r2): a workflow held at its first check whose one revise was asked: a correction waits, and the next fitting run asks none", { timeout: 300_000 }, async (t) => {
+  const w = await heldAtFirstCheck(t);
+  await w.start("run-3", "Question 12", { cap: 5 });
+  assert.equal(revisesIn(w, "run-3").length, 1, "the hold's one revise is asked (the model refuses it: nothing lands)");
+  await w.followUp("run-3", "Correction: the answer is 41.");
+  const learning = await runLearningEnd(w.server, "run-3");
+  assert.deepEqual([learning.state, learning.corrections, learning.correction_applies], ["merged", 1, "waits"], JSON.stringify(learning));
+  assert.ok(wordsOf(learning, (text) => text).includes(said.correctionApplies.waits), wordsOf(learning, (text) => text));
+  const fourth = await w.start("run-4", "Question 13", { cap: 5 });
+  assert.equal(fourth.metrics?.path, "agent", JSON.stringify(fourth.metrics));
+  assert.deepEqual(w.asks.get("run-4"), [], "the revise is spent: none asked");
+});
+
+// Main's newest revision takes the job's input but is still in its check, so the older promoted one serves in its place.
+// A revise rewrites main's revision only once it is held, and its check's promotion comes after the correction and holds
+// nothing: the correction waits, and the newer revision serves once its check passes, with no revise asked.
+test("AQ-20 (r4): main's newest revision takes the input but is still in its check while the older promoted one serves: a correction waits, and the newer one serves once its check passes", { timeout: 300_000 }, async (t) => {
+  const w = await promotedWorld(t, { revision: REVISION });
+  await landRevision(w.server, REVISION, "recompile-exactly");
+  const revised = workflowDigest({ workflow: JSON.stringify(REVISION) });
+  const third = await w.start("run-3", "What is two times twenty-one");
+  assert.deepEqual([third.metrics?.path, third.metrics?.workflow_digest], ["workflow", DIGEST], `the champion serves while the newer one is checked: ${JSON.stringify(third.metrics)}`);
+  await w.followUp("run-3", "Correction: the answer is 41.");
+  const learning = await runLearningEnd(w.server, "run-3");
+  assert.deepEqual([learning.state, learning.corrections, learning.correction_applies], ["merged", 1, "waits"], JSON.stringify(learning));
+  await w.replaysEnded(10);
+  const fourth = await w.start("run-4", "What is three times fourteen");
+  assert.deepEqual([fourth.metrics?.path, fourth.metrics?.workflow_digest], ["workflow", revised], `the newer revision serves once its check passed: ${JSON.stringify(fourth.metrics)}`);
+  assert.deepEqual(w.asks.get("run-4"), [], "no revise asked");
 });

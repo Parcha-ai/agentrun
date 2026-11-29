@@ -5331,9 +5331,11 @@ round on the agent's learning, whatever its harness:
   its replay check passes. Once one claim holds it, no claim serves it, two claims at once included. A run launched
   before a correction merged and not started yet reads the agent's learning again at its first claim, so its
   `# Learned` and the revise it asks carry the correction. The run that kept the correction says when it applies
-  (`correction_applies`), about the revision a run of its job would be served: `now`, from the next run, when no learned
-  workflow answers the job; `after_revise`; or `waits`, when the workflow's one revise was asked already or a revision of
-  it is still in its check.
+  (`correction_applies`), about the revision a run of its job would be served and the one a revise would rewrite (the
+  workflow's newest revision that takes the run's input): `now`, from the next run, when no learned workflow answers the
+  job, or only an older revision does in place of a newest one that does not take the input, which no revise reaches;
+  `after_revise`, when the newest revision is the one serving, or is held at its check with its revise not asked yet;
+  or `waits`, when the workflow's one revise was asked already or a revision of it is still in its check.
 - Its job, when a compile is due: once the agent has its `learning.compile_after` completed runs (20 by default) and no
   learned workflow, or once per hold of one its promotion held, the server asks the same session one more turn, under
   the fixed request id `learn-reflect-<run id>` and the origin `reflect`, so a server that restarts mid-turn asks again

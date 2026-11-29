@@ -231,7 +231,13 @@ agent turn the hold sends it to, and the revise asked in that session, read the 
 or a shadow keeps its start. The run whose merge kept the correction says when it applies (`correction_applies` on its
 learning, and its `detail`): `now`, `after_revise` or `waits`, about the revision a claim of a run of its job would
 serve, read as the claim's first choice reads it, a champion held since still named (`runner/learning-end.ts`
-correctionAppliesOf, `runner/promotion.ts` servingChoiceOf). The record keeps `check`: the bar it was held to, `n`, `agreed`, `alone`, the runs it read, the tools that stopped
+correctionAppliesOf, `runner/promotion.ts` servingChoiceOf), and about main's revision that takes the run's input, the
+one a revise rewrites (revisedFor, which compileAskOf picks its revision with). `now` when the agent answers the job from
+the next run and no revise comes: none serves it, or only a champion does in place of main's revision that does not take
+the input (the next claim holds the champion, but no revise is ever asked of it). `after_revise` when main's revision is
+the promoted one serving, or is held, at its first check or after a promotion, with its one revise not asked yet.
+`waits` when that revise was asked, or main's revision is unchecked or still in its check (its promotion comes after the
+correction and holds nothing). The record keeps `check`: the bar it was held to, `n`, `agreed`, `alone`, the runs it read, the tools that stopped
 skipped inputs (`skipped_tools`), each field's verdict (`fields`) and, on a hold, the disagreements. A promotion by
 check is never moved by its served runs' grades. The
 inputs are the agent's last `compile_after` runs of its own picked first, however many runs its workflow served since.

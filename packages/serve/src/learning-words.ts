@@ -10,9 +10,10 @@
 import { CAPS, CORRECTIONS_FILE, type Problem } from "./learn/index.js";
 import type { LearnedFile, Learning } from "./learning.js";
 
-/** When a correction a run's merge added reaches the answers of a run of its job: `now`, from the next run (no learned
- *  workflow answers the job first); `after_revise`, once the learned workflow that answers it is revised to follow it and
- *  that revision passes its check; `waits`, not until a new revision of that workflow lands by other means. */
+/** When a correction a run's merge added reaches the answers of a run of its job: `now`, from the next run (the agent
+ *  answers the job, no learned workflow first, and no revise comes); `after_revise`, once the job's learned workflow is
+ *  revised to follow it and that revision passes its check, the agent answering meanwhile; `waits`, not until a new
+ *  revision of that workflow lands by other means. */
 export const CORRECTION_APPLIES = ["now", "after_revise", "waits"] as const;
 export type CorrectionApplies = (typeof CORRECTION_APPLIES)[number];
 
@@ -114,7 +115,7 @@ export const said = {
   /** When the correction a merge kept reaches the answers of a run of its job (Learning.correction_applies). */
   correctionApplies: {
     now: "It applies from the next run of this job.",
-    after_revise: "It applies after a revise: the learned workflow for this job stops serving, the next run whose cap covers the revise rewrites it, and the rewrite serves once its check passes.",
+    after_revise: "It applies after a revise: the agent answers this job until the next run whose cap covers the revise rewrites its learned workflow, and the rewrite serves once its check passes.",
     waits: "It waits: the learned workflow for this job is not rewritten for it until a new revision of it lands (its one revise was asked, or a revision of it is still in its check).",
   } satisfies Record<CorrectionApplies, string>,
   empty: "Nothing new to keep from this run.",
