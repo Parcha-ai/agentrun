@@ -142,7 +142,7 @@ import { keepGrade } from "./runner/feedback-round.js";
 import { gradeRow, notAuditableOf } from "./runner/audit.js";
 import { auditsOffWords, auditWriterOf, isShadowRun, readAudits, servingLinesOf, shadowRunId } from "./learn/audit.js";
 import { auditLoopOf, COMPILE_AFTER_MAX, holdsReservedKey, RESERVED_SEGMENT, RUN_LEARNING_FOLLOW_UP_NEEDS_KEY, RUN_LEARNING_NEEDS_CAP, RUN_LEARNING_OFF, runLearningIssues, triggerLearningIssue } from "./learning-setting.js";
-import { agentRunLearningKey, askedLearningOf, learningOfAgentNow } from "./agent-run-learning.js";
+import { askedLearningOf, forgetRunLearning, learningOfAgentNow } from "./agent-run-learning.js";
 import { FINAL_STATES, type ListedFilter, RUN_CHANGES_PAGE, type RunChange, type RunChangeCursor } from "./store/store.js";
 import { championOf, forgetRunCopies, type Grade, GRADE_SOURCES, GRADES_KEPT, type GradeSource, gradeView, LABEL_MAX, promotionsOf, promotionsShown, servingOf, servingStateOf, shownDeep } from "./learn/promote.js";
 import { workflowNodesOf } from "./learn/workflow-nodes.js";
@@ -3596,8 +3596,8 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
       // scratch folder, and the old learning settings keys (learn/legacy/scrub.ts), as the agent's purge took them before.
       await rm(agentFolder(data, agentId), { recursive: true, force: true });
       for (const key of [legacyGradesKey(agentId), legacyPromotionsKey(agentId)]) await store.settings.remove(key);
-      // The row naming its runs that asked to learn (agent-run-learning.ts).
-      await store.settings.remove(agentRunLearningKey(agentId));
+      // The keys naming its runs that asked to learn, its own alone: a dotted id's (`a.b` of `a`) left (agent-run-learning.ts).
+      await forgetRunLearning(store.settings, agentId);
       await rm(join(data, "scratch", agentDirName(agentId)), { recursive: true, force: true });
       // Private source metadata is owned by this exact agent. Prefix siblings with dotted IDs are left alone.
       for (const key of [`source-sync.agent.${agentId}`, `source-sync.local.${agentId}`]) await store.settings.remove(key);

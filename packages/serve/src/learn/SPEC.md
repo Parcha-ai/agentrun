@@ -97,12 +97,14 @@ learning is on. Such a run's loop numbers are its start's settings when it gave 
 whose learning is off, the start is refused (`400 learning_off`). The agent's own reads (its pending count, the loop and
 promotions reads, an owner's replay, an audit's hold) take the newer of its newest asking run's settings (by its start)
 and its current revision's definition (by its save): a revision saved later wins, one with no learning reading as not
-learning, until another run asks (agent-run-learning.ts learningOfAgentNow). Every asking run is named in its agent's
-settings row (a list, newest start first, written by compare-and-swap) before it is made; a failed write refuses the
-start with nothing made. Reads take the newest named run that exists, so a start that makes no run takes back only its
-own name and never hides an older one, whatever the order of overlapping starts. The row names every asking run that is
-there, older ones included: a run's purge takes its name out (agent-delete.ts purgeRun), and the newest left reads
-again. A follow-up to an asking run brings
+learning, until another run asks (agent-run-learning.ts learningOfAgentNow). Every asking run is named in a settings key
+of its own (`agent.run_learning.<agent>.<run>`, its start's time) before it is made; a failed write refuses the start
+with nothing made. A start writes its own key and reads no other, so starts never contend, however many asking runs the
+agent has or starts at once. Reads list the agent's keys and take the newest named run that exists, so a start that
+makes no run removes only its own key and never hides an older one, whatever the order of overlapping starts. Every
+asking run that is there stays named, older ones included: a run's purge removes its key (agent-delete.ts purgeRun),
+and the newest left reads again; an agent's purge removes its keys alone (a dotted id's, `a.b` of `a`, are left). A
+follow-up to an asking run brings
 its own `model_key` or is refused `400 learning_needs_cap` inside the write (server.ts messageSeal), and a grade opens no
 feedback round on it (runner/feedback-round.ts). The object on a trigger's start or a workflow revision's start is
 `422` at `learning`, before anything is stored.

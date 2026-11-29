@@ -9,7 +9,7 @@
 // them is found by the store's purge under the run's row lock (RunsMadeFromLeft, 409 naming it), and one made once the run
 // is purged is refused at its create (RunPurged). A run's purge deletes its agent's learning rows that hold its text (the
 // store's purge, Store.learning purgeRun), blanks what its agent's records copied from it (forgetCopies) and takes its
-// name out of its agent's row of runs that asked to learn (agent-run-learning.ts unnameRun).
+// key naming it among its agent's runs that asked to learn away (agent-run-learning.ts unnameRun).
 //
 // Another system's agent is first marked refusing new runs (its archive time, set with its triggers off in one commit, read
 // by every path that would start a run), then its runs are cancelled and waited for, then its learning goes, then its
@@ -226,11 +226,11 @@ export async function purgeRun(host: AgentDeleteHost, runId: string): Promise<vo
 }
 
 /** The one per-run step of both purges: the figures its spend's readers read from its journal, its things outside its
- *  rows, then its rows (a tombstone), then its name in its agent's row of asking runs (unnameRun: the store's purge writes
- *  no setting in its transaction). That take-out goes only after the purge committed: one before would leave a run that
- *  is there, its purge refused, unnamed. A take-out that fails answers the DELETE's error and the next DELETE does it
- *  again (purgeRun); until then a reader passes over the name of a run that is not there and a start takes it out
- *  (agent-run-learning.ts). Its store's refusal of a run gone live again since it was read (a follow-up opened
+ *  rows, then its rows (a tombstone), then the key naming it among its agent's asking runs (unnameRun: the store's purge
+ *  writes no setting in its transaction). That take-out goes only after the purge committed: one before would leave a run
+ *  that is there, its purge refused, unnamed. A take-out that fails answers the DELETE's error and the next DELETE does it
+ *  again (purgeRun); until then a reader passes over the name of a run that is not there (agent-run-learning.ts). Its
+ *  store's refusal of a run gone live again since it was read (a follow-up opened
  *  it) is 409 run_not_final, as a run read live is (`purged`: the run or agent the DELETE names; `alone`: its agent's disk
  *  stays, AgentDeleteHost.forgetRun). */
 async function purgeOneOrRefuse(host: AgentDeleteHost, agentId: string, runId: string, purged: string, alone: boolean): Promise<void> {
