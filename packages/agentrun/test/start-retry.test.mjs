@@ -19,7 +19,8 @@ const STARTING = (retryAfterMs) => ({
   error: { code: "unavailable", reason: "run_starting", message: "The run is still starting. Retry with the same Idempotency-Key.", retryable: true, retry_after_ms: retryAfterMs, request_id: "req_1" },
 });
 
-/** A loopback server whose POST /agents/a1/runs answers each start with `answers[i]` (`{status, body}`, `{drop: true}`:
+/** A loopback server whose POST /agents/a1/runs answers each start with `answers[i]` (`{status, body, headers}`, a
+ *  refusal with `starts: true` starting the run all the same, as a server still starting it does; `{drop: true}`:
  *  the run is started, then the connection closed before any answer, or `{reset: true}`: the same, closed with a reset),
  *  the last kept, and whose run r1 has completed. An answer with `gone: true` is the server's last: it stops listening
  *  once it has given it, so the next start reaches no server.
@@ -29,7 +30,7 @@ const STARTING = (retryAfterMs) => ({
 async function hosted(t, answers) {
   const starts = [];
   const runs = new Map();
-  const json = (res, status, body) => res.writeHead(status, { "content-type": "application/json" }).end(JSON.stringify(body));
+  const json = (res, status, body, headers = {}) => res.writeHead(status, { "content-type": "application/json", ...headers }).end(JSON.stringify(body));
   const prefix = `/${randomBytes(8).toString("hex")}`;
   const server = createServer((req, res) => {
     if (!req.url.startsWith(`${prefix}/v2/`)) return void res.writeHead(404).end();
@@ -47,12 +48,13 @@ async function hosted(t, answers) {
         }
         const answer = answers[Math.min(starts.length - 1, answers.length - 1)];
         if (answer.gone) res.on("close", () => (server.close(), server.closeAllConnections()));
-        if (answer.status !== undefined && answer.status !== 202) return void json(res, answer.status, answer.body);
         const dedupe = firing !== undefined ? `firing:${firing.firing_id}` : key !== undefined ? `key:${key}` : `none:${starts.length}`;
-        if (!runs.has(dedupe)) runs.set(dedupe, `r${runs.size + 1}`);
+        const accepted = answer.status === undefined || (answer.status >= 200 && answer.status < 300);
+        if ((accepted || answer.starts) && !runs.has(dedupe)) runs.set(dedupe, `r${runs.size + 1}`);
+        if (!accepted) return void json(res, answer.status, answer.body, answer.headers);
         if (answer.drop) return void req.socket.destroy();
         if (answer.reset) return void req.socket.resetAndDestroy();
-        json(res, 202, { ...answer.body, run_id: runs.get(dedupe) });
+        json(res, answer.status ?? 202, { ...answer.body, run_id: runs.get(dedupe) });
       });
     }
     if (url.pathname === "/runs/r1/timeline") {
@@ -223,4 +225,87 @@ test("once a start reached the server, a later attempt that reaches none gives u
     assert.ok(gave.err.includes(`--idempotency-key ${server.starts[0].key}`), `the words name the key: ${gave.err}`);
     assert.match(gave.err, /may already be running/);
   }
+});
+
+// The hosted server's refusals (Grep's /v2): a 503 `unavailable` whose `details.reason` is run_starting (the launch wait
+// elapsed), busy (a store busy) or server_unavailable (the install restarting), its wait in `retry_after_ms` and in the
+// Retry-After header; and a keyed start's 409s, `idempotency_in_progress` while the first attempt under the key is still
+// being made, `idempotency_mismatch` for a key used with another body. Neither 409 is marked retryable.
+const UNAVAILABLE = (reason, retryAfterMs, { header = true, ms = true, runId } = {}) => ({
+  status: 503,
+  headers: header && retryAfterMs ? { "retry-after": String(Math.ceil(retryAfterMs / 1000)) } : {},
+  body: { error: { code: "unavailable", message: `Not now (${reason}). Retry with the same Idempotency-Key.`, retryable: true, request_id: "req_9", ...(ms && retryAfterMs ? { retry_after_ms: retryAfterMs } : {}), details: { reason, ...(runId ? { run_id: runId } : {}) } } },
+});
+const IN_PROGRESS = { status: 409, body: { error: { code: "idempotency_in_progress", message: "A start with this Idempotency-Key is still being made.", retryable: false, request_id: "req_10" } } };
+const MISMATCH = { status: 409, body: { error: { code: "idempotency_mismatch", message: "This Idempotency-Key was sent before with another body.", retryable: false, request_id: "req_11" } } };
+const CREATED = { status: 201, body: { status: "queued", state: "working", poll_after_ms: 10 } };
+
+test("two retryable 503s then the run's 201 start one run, every attempt under one Idempotency-Key", { timeout: 60_000 }, async (t) => {
+  for (const [first, second] of [["run_starting", "server_unavailable"], ["busy", "run_starting"]]) {
+    const server = await hosted(t, [{ ...UNAVAILABLE(first, 300), starts: true }, UNAVAILABLE(second, 300), CREATED]);
+    const done = await start(server.base, "--timeout", "20");
+    assert.equal(done.code, 0, `exit 0 once the start is answered 201: ${done.err}`);
+    assert.equal(done.json().status, "completed");
+    assert.equal(server.starts.length, 3, `${first}, ${second}, then the run`);
+    assert.equal(new Set(server.starts.map((s) => s.key)).size, 1, "every attempt carries the same Idempotency-Key");
+    assert.ok(typeof server.starts[0].key === "string" && server.starts[0].key.length > 0, "a key is made when none is given");
+    assert.equal(server.runs.size, 1, "one run: the server answers a retry under the key with the run it started");
+  }
+});
+
+test("a retryable 503 that names no retry_after_ms waits its Retry-After, and one that names neither waits 2 s", { timeout: 60_000 }, async (t) => {
+  for (const [refusal, least] of [[UNAVAILABLE("server_unavailable", 3000, { ms: false }), 3000], [UNAVAILABLE("server_unavailable", 0), 2000]]) {
+    const server = await hosted(t, [refusal, CREATED]);
+    const done = await start(server.base, "--timeout", "20");
+    assert.equal(done.code, 0, `exit 0 once the start is answered: ${done.err}`);
+    const [first, second] = server.starts;
+    assert.ok(second.at - first.at >= least, `the retry waits ${least} ms at least, not ${second.at - first.at} ms`);
+  }
+});
+
+test("409 idempotency_in_progress is waited out under the same key, 2 s, and the one run is waited for", { timeout: 60_000 }, async (t) => {
+  const server = await hosted(t, [{ ...IN_PROGRESS, starts: true }, CREATED]);
+  const done = await start(server.base, "--idempotency-key", "k-given-9", "--timeout", "20");
+  assert.equal(done.code, 0, `exit 0 once the start in progress is answered: ${done.err}`);
+  assert.equal(done.json().status, "completed");
+  assert.deepEqual(server.starts.map((s) => s.key), ["k-given-9", "k-given-9"], "sent again under the same key");
+  assert.ok(server.starts[1].at - server.starts[0].at >= 2000, "after 2 s");
+  assert.equal(server.runs.size, 1, "one run");
+});
+
+test("409 idempotency_mismatch fails at once: one attempt, exit 1", { timeout: 60_000 }, async (t) => {
+  const server = await hosted(t, [MISMATCH, CREATED]);
+  const began = Date.now();
+  const failed = await start(server.base, "--idempotency-key", "k-given-10", "--timeout", "20");
+  assert.equal(failed.code, 1, `refused: exit 1, ${failed.err}`);
+  assert.equal(server.starts.length, 1, "sent once");
+  assert.ok(Date.now() - began < 5_000, "it fails at once");
+  assert.match(failed.err, /another body/, "the server's error is on stderr");
+});
+
+test("once the bound is spent the start exits 1, naming the key and the run the server named", { timeout: 60_000 }, async (t) => {
+  const named = await hosted(t, [{ ...UNAVAILABLE("run_starting", 300, { runId: "01a2b3c4-run" }), starts: true }]);
+  const gave = await start(named.base, "--idempotency-key", "k-given-11", "--timeout", "3");
+  assert.equal(gave.code, 1, `exit 1 once the bound is spent: ${gave.err}`);
+  assert.ok(named.starts.length >= 2, "the start was retried before the bound");
+  assert.match(gave.err, /k-given-11/, "the words name the key");
+  assert.match(gave.err, /agentrun runs wait 01a2b3c4-run/, `the words name the run to wait for: ${gave.err}`);
+  assert.equal(named.runs.size, 1, "one run");
+
+  // A wait past the bound is not waited: the start gives up at once, naming the key.
+  const far = await hosted(t, [UNAVAILABLE("server_unavailable", 125_000)]);
+  const began = Date.now();
+  const once = await start(far.base);
+  assert.equal(once.code, 1, `exit 1: ${once.err}`);
+  assert.equal(far.starts.length, 1, "no second attempt past the bound");
+  assert.ok(Date.now() - began < 10_000, "at once");
+  assert.match(once.err, /may already be running/);
+});
+
+test("with no --timeout the start is retried for up to 120 s, past the wait's 70 s", { timeout: 150_000 }, async (t) => {
+  const server = await hosted(t, [{ ...UNAVAILABLE("server_unavailable", 71_000), starts: true }, CREATED]);
+  const done = await cli(ENV, ["runs", "start", "a1", "--body", BODY, "--wait", "--base-url", server.base], { timeout: 140_000 });
+  assert.equal(done.code, 0, `exit 0 once the restart is over: ${done.err}`);
+  assert.equal(server.starts.length, 2);
+  assert.equal(server.runs.size, 1);
 });
