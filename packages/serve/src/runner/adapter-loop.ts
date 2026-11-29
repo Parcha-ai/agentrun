@@ -2490,9 +2490,10 @@ function adapterLoop(specOf: (claim: Claim, run: AdapterRun) => AdapterRunSpec |
           if (!config || !capModel) return undefined;
           // What the run keeps back to answer, priced on this request (wrap-up.ts reserveFor).
           const reserveUsd = reserveOf(figuresOf(model, asked));
-          // The model session's requests in flight, each at the lesser of its hold and that reserve (wrap-up.ts inFlightAt),
-          // as the tools' gate counts them (wrapUpTaken); unknown gives none.
-          const inFlight = bookingNow?.heldUsd((holdUsd) => inFlightAt(holdUsd, reserveUsd));
+          // The model session's requests in flight as the tools' gate counts them (wrap-up.ts inFlightAt, wrapUpTaken): each
+          // at the lesser of its hold and that reserve, plus one reserve for the conversation waiting while any is out, never
+          // more than their holds; unknown gives none.
+          const inFlight = bookingNow?.heldUsd((holdsUsd) => inFlightAt(holdsUsd, reserveUsd));
           // The free-model limit's wrap-up (free.ts): the same note and offer, one per run and limit, on a request of a free
           // model. The dollar cap's note, when it is due on this request, goes first: one note per request, and it is told
           // once, so the free one waits for the next request (or never comes, the run having answered).

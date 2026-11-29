@@ -5768,8 +5768,9 @@ back to answer), so the note tells the model what is left no later than its tool
 A capped run also stops calling tools before its cap stops it. It keeps back enough to answer: one typical step (its own
 answers' typical cost) and one final answer at its least, as the cap prices the main model's next request. Once what it
 has spent, plus what is still out (each in-flight model request at the lesser of its hold and one typical step + the
-least answer; every other hold at worst case, a paid step's and a browser session's open reserve included), leaves less
-than that, the run's tool gate
+least answer, plus, while any is out, one typical step + the least answer for the conversation waiting on it, never
+more than every hold at worst case; every other hold at worst case, a paid step's and a browser session's open reserve
+included), leaves less than that, the run's tool gate
 refuses every call a model makes, in every conversation of the run, on every harness, before any setting or approval
 is read, with one fixed text: "Budget nearly spent: stop calling tools and answer now from what you have." A call that
 would open a child conversation is refused the same way, so no new one starts. Nothing in flight is cut: a child still
@@ -5778,7 +5779,8 @@ model requests are judged by the cap as before, so the run's final answer still 
 request that does not fit what is left is refused as above. The figure is read from the run's booking records at each
 call, never kept in memory, so a restart or a claim moved to another runner holds the same line, and a raise moves it.
 Several requests out at once hold far more than they cost: a fan-out of children each streaming at once keeps room for
-each of them to take one more step and answer, never for the whole room the cap holds for each, so a child's reads
+each of them to take one more step and answer, and for the conversation waiting on them to answer after, never for the
+whole room the cap holds for each, so a child's reads
 beside its siblings' requests go on while the run has spent a fraction of its cap. The cap still holds each of those
 requests at its worst case: if they do spend it all, the next request that does not fit waits for them, then is refused
 as above, and the run pauses for a raise. A simple run, with nothing else out, uses its cap up to its last step and answer. The run is

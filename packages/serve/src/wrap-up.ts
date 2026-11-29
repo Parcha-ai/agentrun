@@ -1,10 +1,11 @@
 // The cap's wrap-up: a run with a cap whose spend, plus what is still out (each in-flight model request at the lesser of
-// its hold and one typical step + the least answer; every other hold at worst case), leaves too little to keep back one
-// typical step and one final answer (reserveFor) has every model-issued tool call refused before its intent, in
-// WRAP_UP_TEXT (wrapUpText), on every harness and in every conversation of the run (a `subagent` spawn is a call too).
-// Nothing in flight is cut, and model requests are not touched: each conversation answers from what it has, under the
-// cap, which stays the last line: the cap's admission holds every request at its worst case, so what the wrap-up lets
-// through never spends past it. The figure is read from the run's committed booking records at each call (a request a
+// its hold and one typical step + the least answer, plus, while any is out, one typical step + the least answer for the
+// conversation waiting on it, never more than every hold at worst case; every other hold at worst case), leaves too
+// little to keep back one typical step and one final answer (reserveFor) has every model-issued tool call refused before
+// its intent, in WRAP_UP_TEXT (wrapUpText), on every harness and in every conversation of the run (a `subagent` spawn
+// is a call too). Nothing in flight is cut, and model requests are not touched: each conversation answers from what it
+// has, under the cap, which stays the last line: the cap's admission holds every request at its worst case, so what the
+// wrap-up lets through never spends past it. The figure is read from the run's committed booking records at each call (a request a
 // lost claim cut counts at its hold), so a restart or a moved claim reads the same figure, and a raise of the cap ends
 // the wrap-up from its next call.
 
@@ -25,18 +26,25 @@ export const reserveFor = (figures: RequestFigures | undefined, typical: (step0U
   figures === undefined ? undefined : typical(figures.step0Usd) + figures.leastUsd;
 
 /** Whether a run under `capUsd` that has taken `takenUsd` wraps up. `takenUsd` (wrapUpTaken): its spend, each in-flight
- *  model request at the lesser of its hold and one typical step + the least answer; every other hold at worst case (null:
- *  unknown). It wraps up once what it keeps back to answer (`reserveUsd`, reserveFor) no longer fits on top: a fan-out
- *  keeps room for each conversation still streaming to take one more step and answer, never for the whole room admission
- *  lent it, and a simple run uses its cap up to its last step and answer. No cap, a figure no one knows (the cap refuses
- *  the next request for that), or no reserve yet (no main-model request priced on this claim) is no. */
+ *  model request at the lesser of its hold and one typical step + the least answer, plus, while any is out, one typical
+ *  step + the least answer for the conversation waiting on it, never more than every hold at worst case; every other
+ *  hold at worst case (null: unknown). It wraps up once what it keeps back to answer (`reserveUsd`, reserveFor) no longer
+ *  fits on top: a fan-out keeps room for each conversation still streaming to take one more step and answer and for the
+ *  one waiting on them to answer after, never for the whole room admission lent it, and a simple run uses its cap up to
+ *  its last step and answer. No cap, a figure no one knows (the cap refuses the next request for that), or no reserve yet
+ *  (no main-model request priced on this claim) is no. */
 export const wrappingUp = (capUsd: number | undefined, takenUsd: number | null, reserveUsd: number | undefined): boolean =>
   capUsd !== undefined && takenUsd !== null && reserveUsd !== undefined && Number.isFinite(takenUsd) && Number.isFinite(reserveUsd) && takenUsd + reserveUsd > capUsd;
 
-/** What an in-flight model request counts at for the wrap-up: the lesser of its hold and the run's reserve (reserveFor);
- *  its hold when there is no reserve yet. */
-export const inFlightAt = (holdUsd: number, reserveUsd: number | undefined): number =>
-  reserveUsd === undefined || !Number.isFinite(reserveUsd) ? holdUsd : Math.min(holdUsd, reserveUsd);
+/** What the model requests in flight (`holdsUsd`, their holds) count at together for the wrap-up: each at the lesser of
+ *  its hold and the run's reserve (reserveFor), plus, while any is out, one reserve for the conversation waiting on it,
+ *  never more than their holds' sum (what the cap itself holds for them); their holds' sum when there is no reserve yet. */
+export function inFlightAt(holdsUsd: readonly number[], reserveUsd: number | undefined): number {
+  const whole = holdsUsd.reduce((sum, hold) => sum + hold, 0);
+  if (holdsUsd.length === 0 || reserveUsd === undefined || !Number.isFinite(reserveUsd)) return whole;
+  const each = holdsUsd.reduce((sum, hold) => sum + Math.min(hold, reserveUsd), 0);
+  return Math.min(whole, each + reserveUsd);
+}
 
 /** One session's booking records as the wrap-up reads them (the kernel's sessionSpendOf), and whether it is the run's
  *  model session on this claim (`own`), whose unanswered requests are its model requests in flight. */
@@ -46,7 +54,7 @@ export type WrapUpRead = {
 };
 
 /** What the run has taken for its wrap-up (wrappingUp's `takenUsd`): what was spent beside it (`besideUsd`), and each
- *  session's: the model session's charged spend with each in-flight model request at inFlightAt; every other hold at
+ *  session's: the model session's charged spend with its model requests in flight at inFlightAt; every other hold at
  *  worst case (a hold-only step still open, another session's request or paid step still out). Null when a figure is
  *  unknown (one in flight with no hold among them). */
 export function wrapUpTaken(sessions: readonly WrapUpRead[], besideUsd: number | null, reserveUsd: number | undefined): number | null {
@@ -60,14 +68,14 @@ export function wrapUpTaken(sessions: readonly WrapUpRead[], besideUsd: number |
       continue;
     }
     if (read.chargedUsd === null) return null;
-    let flying = 0;
+    const flying: number[] = [];
     for (const turn of read.turns) {
       if (read.answered.has(turn) || read.openHolds.has(turn)) continue;
       const hold = read.held.get(turn);
       if (hold === undefined) return null;
-      flying += inFlightAt(hold, reserveUsd);
+      flying.push(hold);
     }
-    taken += read.chargedUsd + flying + holdOnly;
+    taken += read.chargedUsd + inFlightAt(flying, reserveUsd) + holdOnly;
   }
   return taken;
 }
