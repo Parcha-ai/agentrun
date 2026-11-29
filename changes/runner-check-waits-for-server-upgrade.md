@@ -1,0 +1,5 @@
+---
+packages: @parcha/agentrun-serve
+kind: fix
+---
+`agentrun-serve runner --check --env` now waits for a store that its server has yet to upgrade, so it no longer reports a gap there. Before, a runner checked while its server migrated the store read a schema behind its own build. The check then reported `Runner environment: 1 gap: AGENTRUN_STORE_URL` and exited 1, so a supervisor that gates the runner's start on the check refused to start it, even though the variable was set. Now the check tries such a store again every 2 s, for up to `AGENTRUN_CHECK_STORE_WAIT` (a duration, default `90s`). It says once on stderr that it is waiting, and passes once the store opens. A store still behind at the end of the wait is a gap whose words say how long the check waited. Every other store that does not open is still a gap at once: an unset URL with no `--data`, a store past the runner's floor, and a URL that does not connect. A supervisor that bounds the check needs the wait, plus a few seconds, inside that bound.

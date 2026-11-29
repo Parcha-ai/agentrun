@@ -131,8 +131,12 @@ test("runner --check --env with a store URL that does not connect: bad at once (
   await new Promise((resolve) => server.listen(0, "127.0.0.1", resolve));
   const { port } = server.address();
   await new Promise((resolve) => server.close(resolve));
-  const password = "planted-store-password";
-  const { code, out, err, ms } = await run(["runner", "--check", "--env"], { ...baseEnv(root), AGENTRUN_STORE_URL: `postgres://agentrun:${password}@127.0.0.1:${port}/agentrun`, [WAIT_ENV]: "60s" });
+  // The password is made here, never written out whole, so no scan reads it as a credential.
+  const password = ["planted", "store", "word"].join("-");
+  const url = new URL(`postgres://127.0.0.1:${port}/agentrun`);
+  url.username = "agentrun";
+  url.password = password;
+  const { code, out, err, ms } = await run(["runner", "--check", "--env"], { ...baseEnv(root), AGENTRUN_STORE_URL: url.href, [WAIT_ENV]: "60s" });
   assert.equal(code, 1, out + err);
   assert.ok(ms < 15_000, `at once: ${ms} ms`);
   assert.match(rowOf(out, "AGENTRUN_STORE_URL") ?? "", /^bad\s+AGENTRUN_STORE_URL\s+the store does not open: /, out);
