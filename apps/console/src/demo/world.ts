@@ -261,7 +261,7 @@ export function createWorld({ opened = Date.now(), clock = () => Date.now() }: {
       agent_id: a.id, definition: definitionOf(a), kind: a.kind, mcp_pin: null, revision: revisionOf(a), revisions: a.notes.length, source: null, template: null,
       skills: Object.entries(skillFiles.get(revisionOf(a)) ?? {}).map(([path, text]) => ({ path, sha256: hex(text, 64), size_bytes: new TextEncoder().encode(text).length })), sign_ins: [],
       runs: { count: runs.length, live: runs.filter((h) => !viewOf(h, now).ended_at).length }, own_computer: null, region: "local", home_etag: `"${revisionOf(a)}"`, archived_at: a.archivedAt ? iso(a.archivedAt) : null,
-      ...(a.learning ? { learning: { pending: a.id === FULL_STORY && !pendingApproved ? 1 : 0 } } : {}),
+      ...(a.learning ? { learning: { on: true, pending: a.id === FULL_STORY && !pendingApproved ? 1 : 0 } } : {}),
       ...(a.native ? { native_status: nativeOf(a) } : {}),
       created_at: iso(made), updated_at: iso(made + (a.notes.length - 1) * 6 * DAY),
       tools: a.tools.map((name) => {

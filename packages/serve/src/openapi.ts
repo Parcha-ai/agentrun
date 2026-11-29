@@ -4649,10 +4649,13 @@ const FIELD_EXTENSIONS: Record<string, Record<string, Json>> = {
     revisions: { type: "integer", minimum: 0, description: "How many revisions the agent has.", "x-agentrun-serve": "serve/1" },
     archived_at: { type: ["string", "null"], description: "When the agent was archived, while it is; else null.", "x-agentrun-serve": "serve/1" },
     learning: {
-      type: "object", additionalProperties: false, required: ["pending"],
-      description: "For an agent that learns (its current revision `learning: true`, on a server whose learning is on): what waits on it. Absent for any other agent.",
+      type: "object", additionalProperties: false, required: ["on"],
+      description: "For an agentic agent that asks to learn (the newer of its newest run that asked to learn and its current revision says so): whether it learns on this server, and what waits on it. `definition.learning` stays as saved either way. Absent for any other agent.",
       properties: {
-        pending: { type: "integer", minimum: 0, description: "How many of its learned workflow drafts wait for its owner's OK: held with `status: pending` on its newest learning save (approve them on GET /agents/{agent_id}/learning)." },
+        on: { type: "boolean", description: "Whether its runs learn here: true when this server's learning is on, false when it is off (--learning, AGENTRUN_SERVE_LEARNING; `capabilities.features.learning`), when `reason` and `message` say why." },
+        pending: { type: "integer", minimum: 0, description: "With `on` true: how many of its learned workflow drafts wait for its owner's OK, held with `status: pending` on its newest learning save (approve them on GET /agents/{agent_id}/learning). Left out when the count can't be read." },
+        reason: { enum: ["learning_off"], description: "With `on` false, why it isn't learning: `learning_off`, this server's learning is off." },
+        message: { type: "string", description: "With `on` false, the same in words: the words of the save's `definition.learning` warning." },
       },
       "x-agentrun-serve": "serve/1",
     },

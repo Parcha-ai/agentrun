@@ -57,7 +57,7 @@ import type { Revision, RunOrigin } from "./agent-rows.js";
 import { pinFirst as pinFirstOf } from "./mcp-pin-first.js";
 import { agentPackage } from "./agent-package.js";
 import { uuidv7 } from "./ids.js";
-import { type AgentEntry, type InTurn, agentRevision, agentRevisions, agentView, commitAgent, createAgent, definitionOf, editOn, etagOf, externalKey, getAgent, listAgents, makeRevision, ownedElsewhere, refuseExternal, revisionView, type SaveCheck, type SavePrepare, type SaveStamp, setAgentArchived, setCurrentRevision } from "./agents-store.js";
+import { type AgentEntry, type AgentLearningView, type InTurn, agentRevision, agentRevisions, agentView, commitAgent, createAgent, definitionOf, editOn, etagOf, externalKey, getAgent, listAgents, makeRevision, ownedElsewhere, refuseExternal, revisionView, type SaveCheck, type SavePrepare, type SaveStamp, setAgentArchived, setCurrentRevision } from "./agents-store.js";
 import { WORKFLOW_ADAPTERS } from "./runner/workflow-adapters.js";
 import { DECISION_ADAPTER, decisionsOf, FAUX_JEV_ENV, FAUX_OPENROUTER_ENV, FAUX_PARALLEL_ENV, fauxFetch } from "./decisions.js";
 import { FAUX_EXA_ENV, FAUX_FIRECRAWL_ENV, FAUX_WEB_ENV, withHeld } from "./web-run.js";
@@ -1470,14 +1470,16 @@ async function whileReplaced<T>(take: () => Promise<T> | T, held: (error: unknow
 
 async function startHolding(options: ServeOptions, data: string, checked: { maxRuns: number; minFreeBytes: number; learning: LearningMode; boxAllow: readonly string[] | "none"; templates: Package[]; ollamaHost: string | undefined; notOwn: readonly string[] }, stops: Array<() => Promise<void>>): Promise<Serve> {
   const { maxRuns, minFreeBytes, learning, boxAllow, templates, ollamaHost, notOwn } = checked;
-  /** What an agent's view says of its learning: how many learned items wait for its owner's OK, for an agent that learns
-   *  on this server (learning on, and its learning on as agent-run-learning.ts reads it: the newer of its newest run
-   *  that asked to learn and its current revision); none for another, or when the count cannot be read (the view never
-   *  fails for it). */
-  const learningOfAgent = async (entry: { agent: { id: string }; revision?: { kind: string; body: unknown; createdAt: number } | null }): Promise<{ pending: number } | undefined> => {
-    if (learning === "off" || entry.revision?.kind !== "agentic" || !learnsOf(await learningOfAgentNow(store, entry.agent.id, entry.revision))) return undefined;
+  /** What an agent's view says of its learning, for an agentic agent that asks to learn (its learning on as
+   *  agent-run-learning.ts reads it: the newer of its newest run that asked to learn and its current revision): with this
+   *  server's learning on, `on` and how many learned items wait for its owner's OK (left out when the count cannot be
+   *  read: the view never fails for it); with it off, that it isn't learning, in the save warning's words. None for
+   *  another agent. */
+  const learningOfAgent = async (entry: { agent: { id: string }; revision?: { kind: string; body: unknown; createdAt: number } | null }): Promise<AgentLearningView | undefined> => {
+    if (entry.revision?.kind !== "agentic" || !learnsOf(await learningOfAgentNow(store, entry.agent.id, entry.revision))) return undefined;
+    if (learning === "off") return { on: false, reason: "learning_off", message: learningOffWords };
     const pending = await pendingCount(store, entry.agent.id);
-    return pending === undefined ? undefined : { pending };
+    return pending === undefined ? { on: true } : { on: true, pending };
   };
   const log = options.log;
   const quiet = process.env.AGENTRUN_LOG === "quiet";
@@ -3436,7 +3438,7 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
   /** An agent view's extra fields (agents-store agentView): its saved sign-ins, its learning count, and its run counts.
    *  The run counts read the store's runs (store-reads/runs.ts listRuns): `count` is every run the agent has, `live` those
    *  still running (runReadState 'running': queued, running or parked), the same numbers the file-backed view showed. */
-  const agentExtra = async (entry: AgentEntry): Promise<{ nativeStatus?: import("./native/types.js").NativeBinding; signIns: object[]; learning?: { pending: number }; runs: { count: number; live: number }; ownComputer: Record<string, unknown> | null }> => {
+  const agentExtra = async (entry: AgentEntry): Promise<{ nativeStatus?: import("./native/types.js").NativeBinding; signIns: object[]; learning?: AgentLearningView; runs: { count: number; live: number }; ownComputer: Record<string, unknown> | null }> => {
     const learning = await learningOfAgent(entry);
     const native = nativeOf(entry.revision?.body);
     const nativeStatus = native?.remote ? await new RemoteConnectors(store).status(native) : undefined;
