@@ -1636,10 +1636,11 @@ it starts:
   revision that names none, no model for a tier a workflow's nodes name, no key for the decision provider a workflow's
   typed questions name ([decision workflows](#decision-workflows)). A decision provider this server does not have
   refuses the save. A definition that asks to learn on a server whose learning is off (`--learning off`) saves too,
-  with a warning at `definition.learning` (reason `not_allowed`): its runs learn nothing ([learning](#learning)).
+  with a warning at `definition.learning` (reason `not_allowed`): its runs start and learn nothing
+  ([learning](#learning)).
 
 A run is refused before it starts, `409 agent_not_runnable`, saying which, for any of these: a warning the host has not
-fixed yet, or a revision saved before these checks. A run needs only the tiers it uses: an agentic one its model or the default, a workflow the tiers its nodes name, so a
+fixed yet (never the learning one: that run starts), or a revision saved before these checks. A run needs only the tiers it uses: an agentic one its model or the default, a workflow the tiers its nodes name, so a
 workflow of fast nodes runs with `AGENT_MODEL_FAST` and no `AGENT_MODEL`. A run thinks at its `effort` (`low`, `medium`,
 `high`), else at its agentic revision's `thinking` (`low` to `max`), else at the host's `AGENT_THINKING` (one of those
 levels exactly), else at its harness's own default; it is never off (pi never asks a model the catalog does not list,
