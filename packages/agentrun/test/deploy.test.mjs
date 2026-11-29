@@ -861,6 +861,10 @@ const ACCEPTS = {
   "POST /templates/pkg-1/apply": [200, { plan: { action: "create", missing_secrets: [], unmatched_mcp: [], triggers: [], twins: [] }, agent_id: "agt_1", revision_id: "rev_1", revision_version: 1, agent_change: "made", triggers: [] }],
 };
 
+/** What a deploy sends to such a target: the upload, its plan, the capabilities read (with no key) that asks whether
+ *  it names its caller's workspace (this fake does not), the apply, and the agent's read for its console page. */
+const DEPLOYED = ["POST /templates/import", "POST /templates/pkg-1/apply", "GET /capabilities", "POST /templates/pkg-1/apply", "GET /agents/agt_1"];
+
 test("a deploy is checked by the target's import alone: a package the server beside this CLI would refuse goes to a target that takes it", { timeout: 120_000 }, async (t) => {
   const { dir, env } = scratch();
   const fake = await fakeTarget(t, ACCEPTS);
@@ -868,7 +872,7 @@ test("a deploy is checked by the target's import alone: a package the server bes
   const pkg = folder(dir, { extra: ["category: productivity"] });
   const result = await cli(env, ["deploy", pkg, "--to", fake.base, "--yes"], { AGENTRUN_API_KEY: "not-a-secret" });
   assert.equal(result.code, 0, `a package the target accepts is deployed, whatever this CLI's server would say of it: ${result.err}`);
-  assert.deepEqual(fake.seen, ["POST /templates/import", "POST /templates/pkg-1/apply", "POST /templates/pkg-1/apply"]);
+  assert.deepEqual(fake.seen, DEPLOYED);
   assert.equal(JSON.parse(readFileSync(join(pkg, ".agentrun", "deploy.json"), "utf8")).agent_id, "agt_1");
 });
 
@@ -1021,7 +1025,7 @@ test("a deploy refuses a package over the limits every target's check holds it t
   // Two eval fixtures of 1 MB each: no agent is given them, so they count toward neither limit, and the deploy goes on.
   const evals = await deploy("evals", { "evals/one/fixtures/a.json": "x".repeat(1 << 20), "evals/one/fixtures/b.json": "x".repeat(1 << 20) });
   assert.equal(evals.code, 0, evals.err);
-  assert.deepEqual(fake.seen, ["POST /templates/import", "POST /templates/pkg-1/apply", "POST /templates/pkg-1/apply"]);
+  assert.deepEqual(fake.seen, DEPLOYED);
 });
 
 test("a deploy the target's check refuses says what the check says: a package with no version is told it has none, apart from a bad version's words, and front matter that does not read names its line", { timeout: 120_000 }, async (t) => {
