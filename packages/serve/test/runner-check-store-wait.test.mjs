@@ -1,7 +1,8 @@
-// `agentrun-serve runner --check --env` on a store its server is still upgrading (StoreAwaitsServer): a runner started
-// beside a server of its own release, while that server migrates, checks before the store is at its schema. The check
-// waits for that server, bounded (AGENTRUN_CHECK_STORE_WAIT, 90 s by default), and passes once the store opens; a store
-// still behind at the bound is a gap that says it waited. Everything else fails at once, never waited on:
+// `agentrun-serve runner --check --env` on a store its server has yet to set up or upgrade (what the runner's start
+// treats as the server's to do: StoreAwaitsServer, and SchemaVersionUnknown with no schema found): a runner started beside
+// a server of its own release, while that server migrates, checks before the store is at its schema. The check waits for
+// that server, bounded (AGENTRUN_CHECK_STORE_WAIT, 90 s by default), and passes once the store opens; a store still not
+// open at the bound is a gap that says it waited. Everything else fails at once, never waited on:
 //   - a store URL that is unset, with no --data (missing);
 //   - a store whose schema is past this runner's floor (RunnerBelowFloor);
 //   - a store URL that does not connect (a wrong host fails fast).
@@ -91,15 +92,31 @@ test("runner --check --env on a store its server is still upgrading: it waits fo
   assert.equal(err.match(/the store waits for its server/g)?.length, 1, `said once, not at each try: ${err}`);
 });
 
-test("runner --check --env on a store its server never upgrades: a gap once the wait is over, in words that say it waited, and no sooner", { timeout: 60_000 }, async (t) => {
-  const dir = await serverMade(t);
-  behind(dir);
-  const { code, out, err, ms } = await run(["runner", "--check", "--env", "--data", dir], { ...baseEnv(dir), [WAIT_ENV]: "6s" });
-  assert.equal(code, 1, out + err);
-  assert.ok(ms >= 6_000, `it waited the 6 s it was given: ${ms} ms`);
-  assert.ok(ms < 30_000, `and stopped there: ${ms} ms`);
-  assert.match(rowOf(out, "AGENTRUN_STORE_URL") ?? "", /waited 6 s for its server to upgrade it: .*is behind this runner: start the server first/, out);
-  assert.match(out, /^Runner environment: \d+ gaps?: .*AGENTRUN_STORE_URL/m);
+test("runner --check --env on a data directory whose server has not set up its store yet: it waits for that server, and passes once the server has", { timeout: 60_000 }, async (t) => {
+  const dir = await scratch(t);
+  const check = started(["runner", "--check", "--env", "--data", dir], { ...baseEnv(dir), [WAIT_ENV]: "40s" });
+  const waiting = await check.saw(/AGENTRUN_STORE_URL: the store waits for its server/);
+  // The server's start sets the store up while the check waits.
+  if (waiting) await serverUpgrades(dir);
+  const { code, out, err } = await check.done;
+  assert.ok(waiting, `the check says it waits for the server: ${out}${err}`);
+  assert.equal(code, 0, out + err);
+  assert.equal(stateOf(out, "AGENTRUN_STORE_URL"), "ok", out);
+});
+
+test("runner --check --env on a store its server never sets up or upgrades: a gap once the wait is over, in words that say it waited, and no sooner", { timeout: 60_000 }, async (t) => {
+  const upgraded = await serverMade(t);
+  behind(upgraded);
+  const empty = await scratch(t);
+  for (const [dir, words] of [[upgraded, /is behind this runner: start the server first/], [empty, /is not set up yet: start the server on this data directory first/]]) {
+    const { code, out, err, ms } = await run(["runner", "--check", "--env", "--data", dir], { ...baseEnv(dir), [WAIT_ENV]: "6s" });
+    assert.equal(code, 1, out + err);
+    assert.ok(ms >= 6_000, `it waited the 6 s it was given: ${ms} ms`);
+    assert.ok(ms < 30_000, `and stopped there: ${ms} ms`);
+    assert.match(rowOf(out, "AGENTRUN_STORE_URL") ?? "", /this check waited 6 s for its server: /, out);
+    assert.match(rowOf(out, "AGENTRUN_STORE_URL") ?? "", words, out);
+    assert.match(out, /^Runner environment: \d+ gaps?: .*AGENTRUN_STORE_URL/m);
+  }
 });
 
 test("runner --check --env with no store URL and no --data: missing at once, with the gap's words, never waited on", { timeout: 30_000 }, async (t) => {
