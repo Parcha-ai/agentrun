@@ -1,7 +1,7 @@
 // A translated route's thinking reaches pi without a signature (model-route.ts: the run's redactor may have cut its text).
 // Pi's session must send that thinking back as thinking, which the translation drops, never as the assistant's own
-// text: replayed as text, a model reads its earlier reasoning as words it said, and on OpenRouter's Anthropic models
-// the provider refused runs that did. Pi's real Messages proxy and session provider; the upstream is scripted.
+// text: replayed as text, a model reads its earlier reasoning as words it said. Pi's real Messages proxy and session
+// provider; the upstream is scripted.
 import assert from "node:assert/strict";
 import { test } from "node:test";
 import { createModels } from "@earendil-works/pi-ai/models";

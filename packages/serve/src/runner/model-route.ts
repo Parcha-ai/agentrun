@@ -657,7 +657,7 @@ const LEVELS_BY_NAME = { reasoning: true, adaptiveThinking: true, thinkingLevelM
  *  taken back without a signature. The translation streams thinking with none (its text went through the run's redactor,
  *  which a signature would not survive), so pi's session sends that thinking back as thinking, which the translation
  *  drops (contextOf), never as the assistant's text: replayed as text, the model reads its earlier reasoning as words it
- *  said, and an Anthropic model on OpenRouter refused runs that did. */
+ *  said. */
 const TRANSLATED_THINKING = { ...LEVELS_BY_NAME, unsignedThinking: true } as const;
 /** The thinking level a Messages request from pi's session asks (LEVELS_BY_NAME), else undefined: none asked, or off. */
 function levelOf(body: MessagesRequest): (typeof NAMED_LEVELS)[number] | undefined {
