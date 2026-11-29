@@ -1585,10 +1585,9 @@ workflow of fast nodes runs with `AGENT_MODEL_FAST` and no `AGENT_MODEL`. A run 
 levels exactly), else at its harness's own default; it is never off (pi never asks a model the catalog does not list,
 such as a local one, to stop reasoning: it thinks at its lowest level, its reasoning kept out of the answer), and a model node that names its own thinking level
 keeps it. The level is fixed in the run's launch when it starts, and its metrics name the level its harness ran at: one
-above the harness's highest runs at that highest (Codex and OpenCode stop at `xhigh`). An agentic run whose level is
-`low`, `medium` or `high` also gets a short note on how to work, right after its instructions, on every harness
-(`src/effort-guidance.ts`): `low` answers directly, `medium` plans briefly and checks once, `high` plans each part, fills
-the gaps and reviews. A run with no level, or one above `high`, gets no note.
+above the harness's highest runs at that highest (Codex and OpenCode stop at `xhigh`). The level is all an effort sets:
+it adds nothing to the agent's prompt, so how an agent works (plan first, cite sources, review the result) is its
+instructions' to say.
 
 ### Per-run model keys (LiteLLM virtual keys)
 

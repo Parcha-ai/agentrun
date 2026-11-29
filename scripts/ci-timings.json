@@ -745,7 +745,7 @@
   "packages/serve/test/durable-task-ladder.test.mjs": 0.6,
   "packages/serve/test/durable-task.test.mjs": 1.5,
   "packages/serve/test/dwf.test.mjs": 6.5,
-  "packages/serve/test/effort-guidance.test.mjs": 29.1,
+  "packages/serve/test/effort-prompt.test.mjs": 29.1,
   "packages/serve/test/email-faux-reach.test.mjs": 1.3,
   "packages/serve/test/email-faux.test.mjs": 3.1,
   "packages/serve/test/email-file.test.mjs": 14.3,
