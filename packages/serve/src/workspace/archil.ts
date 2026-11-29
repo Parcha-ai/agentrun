@@ -57,7 +57,7 @@ import { type AttachableComputer, attachedWorkspace, checkReadBack, type MountCh
 import { globRegex } from "./glob.js";
 import { stderrLog } from "./computer-intervals.js";
 import { relativeSegments } from "./paths.js";
-import { asOwnWords, CLASS_CODE, type ProviderErrorClass, providerErrorLine, providerFailed, type ProviderTell } from "./provider-error-words.js";
+import { asOwnWords, CLASS_CODE, isOwnWords, type ProviderErrorClass, providerErrorLine, providerFailed, type ProviderTell } from "./provider-error-words.js";
 import type { FolderStore, StoredEntry } from "./synced-folder.js";
 import {
   abortError, EXEC_OUTPUT_MAX, type Entry, type ExecOptions, type ExecResult, GREP_FILE_MAX, GREP_LINE_MAX, GREP_MAX, GREP_TIME_MS,
@@ -882,10 +882,12 @@ class ArchilWorkspace implements Workspace {
         return refusedAs(this.#failed(error, path, what));
       }
     };
-    // A failure Archil's said in serve's words, its code the class it was sorted as, so a later site sorts it the same.
+    // A failure Archil's said in serve's words, its code the class it was sorted as, so a later site sorts it the same,
+    // and the mark that it was said and logged kept, so a later site neither sorts nor logs it again.
     const refusedAs = (why: WorkspaceError): Result<void> => {
       const sorted = sortedAs.get(why);
-      return { ok: false, error: { code: why.code === "TOO_LARGE" ? "limit" : sorted ? CLASS_CODE[sorted] : "refused", message: why.message } };
+      const error = { code: why.code === "TOO_LARGE" ? "limit" as const : sorted ? CLASS_CODE[sorted] : "refused" as const, message: why.message };
+      return { ok: false, error: isOwnWords(why) ? asOwnWords(error) : error };
     };
     return {
       put: (path, body) => wrote(path, "put", (key) => this.#disk.putObject(key, body)),

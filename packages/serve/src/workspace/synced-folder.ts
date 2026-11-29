@@ -24,7 +24,7 @@
 // - Every write of a claim's goes through fencedStore: once a later claim has taken the run (the run's epoch and runner
 //   say so, held or not), it is refused, never sent.
 import { type ComputerClient, fail, type FolderMeta, folderPathProblem, FolderSync, ok, type Result, SYNC_MAX_BYTES, SYNC_MAX_ENTRIES, type SyncSink, type TarEntry, WORKSPACE } from "@parcha/agentrun-computer";
-import { ownWords } from "./provider-error-words.js";
+import { asOwnWords, ownWords, saidAlready } from "./provider-error-words.js";
 
 /** A file or a directory of the folder as the store holds it, by its path relative to the folder. */
 export type StoredEntry = { readonly path: string; readonly type: "file" | "dir"; readonly size: number };
@@ -50,9 +50,14 @@ const FILE_MODE = 0o644;
 const DIR_MODE = 0o755;
 
 const tooMany = `the run's folder holds more than ${SYNC_MAX_ENTRIES} entries (files, directories and links), the most a synced folder holds`;
-/** A failure of the computer's or the disk's, `words` serve's lead and the provider's own words, its code kept: the claim
- *  sorts it by that code and says it in serve's words (provider-error-words.ts), never these. */
-const failedWith = (words: string, code: string): Error => Object.assign(new Error(words), { code });
+/** A failure of the computer's or the disk's (`answer`, a Result's error), `words` serve's lead and its words, its code
+ *  kept: the claim sorts it by that code and says it in serve's words (provider-error-words.ts), never these. One the
+ *  disk's store said already, in serve's words and on its log line (archil.ts syncStore), keeps that mark, so the claim
+ *  passes these words on and logs nothing more. */
+const failedWith = (words: string, answer: { readonly code: string }): Error => {
+  const thrown = Object.assign(new Error(words), { code: answer.code });
+  return saidAlready(answer) ? asOwnWords(thrown) : thrown;
+};
 const byPath = (a: { readonly path: string }, b: { readonly path: string }): number => (a.path < b.path ? -1 : a.path > b.path ? 1 : 0);
 const message = (error: unknown): string => (error instanceof Error ? error.message : String(error));
 
@@ -153,10 +158,10 @@ export async function holdSynced(store: FolderStore, client: ComputerClient, sto
   const options = signal ? { signal } : {};
   // An empty folder is an empty tar, as conformance pushes it.
   const held = await folder.push(tarEntries(store, stored), options);
-  if (!held.ok) throw failedWith(`the run's folder ${held.error.message}`, held.error.code);
+  if (!held.ok) throw failedWith(`the run's folder ${held.error.message}`, held.error);
   for (const path of stored.linkObjects) {
     const removed = await store.remove(path, "file");
-    if (!removed.ok) throw failedWith(`the link ${JSON.stringify(path)} an exec made on the run's disk could not be removed from it: ${removed.error.message}`, removed.error.code);
+    if (!removed.ok) throw failedWith(`the link ${JSON.stringify(path)} an exec made on the run's disk could not be removed from it: ${removed.error.message}`, removed.error);
   }
   return folder;
 }
@@ -174,7 +179,7 @@ export async function pullFolder(store: FolderStore, client: ComputerClient, sig
   const folder = new FolderSync(client, store);
   folder.adopt(held);
   const pulled = await folder.sync(signal ? { signal } : {});
-  if (!pulled.ok) throw failedWith(`the run's folder in the kept computer could not be made durable: ${pulled.error.message}`, pulled.error.code);
+  if (!pulled.ok) throw failedWith(`the run's folder in the kept computer could not be made durable: ${pulled.error.message}`, pulled.error);
   return folder;
 }
 
@@ -187,7 +192,7 @@ export async function emptyMeta(store: FolderStore): Promise<void> {
   const meta = await store.readMeta();
   if (meta === undefined || (Object.keys(meta.modes).length === 0 && Object.keys(meta.links).length === 0)) return;
   const emptied = await store.meta({ modes: {}, links: {} });
-  if (!emptied.ok) throw failedWith(`the run's folder's sync.json could not be emptied: ${emptied.error.message}`, emptied.error.code);
+  if (!emptied.ok) throw failedWith(`the run's folder's sync.json could not be emptied: ${emptied.error.message}`, emptied.error);
 }
 
 /**

@@ -142,11 +142,15 @@ export function ownWords(words: string): Error {
 }
 
 /** `error`, marked as in serve's own words: one whose message a site already made of the mapper's sentence, so a later
- *  site passes it as it is, neither sorting nor logging it again. */
-export function asOwnWords<E extends Error>(error: E): E {
+ *  site passes it as it is, neither sorting nor logging it again. A Result's error (a store's answer) takes the mark
+ *  too, so a site that throws its words again keeps it (saidAlready). */
+export function asOwnWords<E extends object>(error: E): E {
   Object.defineProperty(error, OWN, { value: true });
   return error;
 }
+
+/** Whether `answer`, an error or a Result's error, carries the mark that its words are serve's own (asOwnWords). */
+export const saidAlready = (answer: unknown): boolean => typeof answer === "object" && answer !== null && (answer as Record<symbol, unknown>)[OWN] === true;
 
 /** The computer package's code that says each class again (a Result a store answers, the class sorted already), so a
  *  later site sorts it the same. */
