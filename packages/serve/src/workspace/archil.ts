@@ -15,7 +15,8 @@
 // the refusal, so its later execs are sent without the policy and say the same.
 //
 // Durability. Archil commits a put, an append or a delete before it answers 200, so each call returns once the API
-// has answered. A write is one put. The API has no rename, so there is no temporary key; that a reader sees the old
+// has answered. A write is one put; a create (writeNew) is one conditional put, which never replaces (archil-disk.ts
+// createObject). The API has no rename, so there is no temporary key; that a reader sees the old
 // file or the new one, never a mix, rests on Archil's S3 gateway publishing an object when its put completes (a
 // multipart one, above 16 MiB, when it is assembled). It was observed live (no read during a put over an 8 MiB file
 // saw a mix) but Archil's docs do not promise it: a known limit. An append is cut into calls of at most 1 MiB, made in
@@ -370,6 +371,24 @@ class ArchilWorkspace implements Workspace {
     try {
       await this.#put(this.#key(rel), () => this.#disk.putObject(this.#key(rel), bytes));
     } catch (error) {
+      throw await this.#writeFailed(error, rel, "file", "write");
+    }
+  }
+
+  /** `data` made at `path` only where nothing is, by the disk's create that never replaces (a conditional PUT,
+   *  archil-disk.ts createObject): false, and kept, whatever is there, a file, a link an exec made (the file API lists
+   *  one as a file), or a folder. A folder is looked for before the create, since Archil was not seen to refuse a
+   *  conditional PUT over one; one made after the look is kept too. */
+  async writeNew(path: string, data: Uint8Array | string): Promise<boolean> {
+    const bytes = bytesOf(data);
+    const rel = ArchilWorkspace.#below(path, "a file").join("/");
+    const key = this.#key(rel);
+    try {
+      if ((await this.#kind(rel)) !== undefined) return false;
+      return await this.#put(key, () => this.#disk.createObject(key, bytes));
+    } catch (error) {
+      const status = statusOf(error);
+      if (status !== undefined && status >= 400 && status < 500 && status !== 401 && status !== 403 && status !== 413 && (await this.#kind(rel).catch(() => undefined)) !== undefined) return false;
       throw await this.#writeFailed(error, rel, "file", "write");
     }
   }
