@@ -1,5 +1,0 @@
----
-packages: repo
-kind: ci
----
-The publish workflow publishes a package only once npm lists every release package it pins, so `npm i @parcha/agentrun` no longer fails with ETARGET partway through a release. npm accepts a package whose dependencies it does not list yet, and lists a version minutes after it accepts it, a large archive later than a small one. In beta.67 and beta.68 the launcher, which pins `@parcha/agentrun-serve` exactly, was listed four or five minutes before serve (beta.68: 17:12:08Z, serve 17:16:07Z). Each package now waits for its pins, in both packuments, before its `npm publish`. That is `node scripts/verify-published.mjs --package <directory> --pins`, with the 20-minute registry budget, and a package that pins no release package asks nothing. Pins still unlisted at the end of the budget stop the release as a failed publish does: nothing after it goes out, and what went out before it is verified. A release takes about as long as its chain of pins takes to be listed (beta.68's: a few minutes more), not once per layer.

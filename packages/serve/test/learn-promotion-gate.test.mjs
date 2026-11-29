@@ -18,8 +18,8 @@ const { StoreConstraint } = await import("../dist/store/store.js");
 /** A launch's learning start as a run that learns is launched with (its seed commit "s"). */
 const LEARNING = { given: [], seed: "s", section: "" };
 
-/** The agent's learning records in memory, as Store.learning keeps them (records, changeRecords in one write each), and
- *  its workflow versions: each digest a promotion record names is a version of its workflow the agent still holds. */
+/** The agent's learning records in memory, as Store.learning keeps them (records, changeRecords in one write each), its
+ *  saves (none), and its workflow versions: each digest a promotion record names is a version of its workflow the agent still holds. */
 function learningRowsOf() {
   const kinds = new Map();
   let seq = 0;
@@ -32,6 +32,8 @@ function learningRowsOf() {
       return out.result;
     },
     versions: async (_agentId, _kind, name) => (kinds.get("promotion") ?? []).filter((one) => one.data?.workflow === name).map((one) => ({ digest: one.data.digest })),
+    // No save on its learning: no correction merged since any promotion (runner/promotion.ts holdCorrected).
+    saves: async () => ({ saves: [], more: false }),
   };
 }
 
@@ -449,4 +451,31 @@ test("a moved project's replay check refuses before reservation or auxiliary adm
   assert.equal(await f.gateOf()({ name: "answer", workflow: text }, digest), undefined);
   assert.deepEqual(f.created, []); assert.deepEqual(await promotionsOf(f.learning, "a"), []);
   assert.match(f.logs.join("\n"), /project placement/i);
+});
+
+// Review on #4296 (PRRT_kwDOUmdVMs69KOTl): two claims at once. Claim B reads `answer` promoted (servingNow), claim A then
+// writes the correction hold, then B's correction read finds that hold. B serves nothing: the digest's newest record is no
+// longer the promotion B read, so the run is the agent's. Driven deterministically: the promotions read that follows
+// servingNow's (the gate's third: decide, servingNow, then the correction's) first lands A's hold.
+test("a correction hold another claim writes between this claim's champion read and its correction read: this run is not served", async () => {
+  const { CORRECTED_HOLD } = await import("../dist/runner/promotion.js");
+  const learning = learningRowsOf();
+  const flow = { name: "answer", workflow: flowOf() };
+  const digest = workflowDigest(flow);
+  const at = (n) => new Date(n * 1000).toISOString();
+  await recordPromotion(learning, "a", { workflow: "answer", digest, at: at(1), decided: "promote", reason: "promoted", commit: "commit-a" }, () => true);
+  // A correction merged after the promotion: the one A's claim held it for.
+  learning.saves = async () => ({ saves: [{ version: 2, id: "save-2", at: 2_000, by: { person: "correction", file: "corrections.md" }, reason: "the owner's correction", files: ["corrections.md"], mergeKey: null }], more: false });
+  const records = learning.records;
+  let reads = 0;
+  learning.records = async (agentId, kind) => {
+    if (kind === "promotion" && ++reads === 3) await recordPromotion(learning, "a", { workflow: "answer", digest, at: at(3), decided: "hold", reason: `${CORRECTED_HOLD}; claim A's`, commit: "commit-a" }, () => true);
+    return records(agentId, kind);
+  };
+  const logs = [];
+  const gate = promotionGate({ store: { learning, settings: { get: async () => undefined }, runs: { get: async () => undefined } }, shown: async () => secretsShown([]), agentId: "a", runId: "claim-b", revisionId: "rev", launch: { input: { question: "Q" }, title: "", place: { mode: "runner" }, learning: LEARNING }, context: ctx, log: (line) => logs.push(line) });
+  const got = await gate(flow, digest);
+  assert.ok(reads >= 3, `the gate read the promotions ${reads} times: ${logs.join("\n")}`);
+  assert.equal(got, undefined, `claim B is not served once A's hold landed after B read the promotion: ${logs.join("\n")}`);
+  assert.deepEqual((await promotionsOf(learning, "a")).map(({ decided }) => decided), ["promote", "hold"], "B writes no second record");
 });

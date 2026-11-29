@@ -33,6 +33,7 @@ const { createAdapterLoop } = await import("../dist/runner/adapter-loop.js");
 const { adapterRunSpecFromLaunch } = await import("../dist/runner/adapter-run-spec.js");
 const { readLaunchBody } = await import("../dist/run-launch.js");
 const { promotionsOf } = await import("../dist/learn/promote.js");
+const { CORRECTED_HOLD } = await import("../dist/runner/promotion.js");
 const { learningCommit } = await import("../dist/learn/commit.js");
 const { learningOf } = await import("../dist/learn/rows.js");
 const { workflowDigest } = await import("../dist/runner/workflow-first.js");
@@ -823,7 +824,10 @@ test("(r5) a follow-up asks something else and the run answers it: no false disa
   const next = await w.start("other-next", "Question 99");
   const row = (await w.audits()).find((one) => one.run === "other-1");
   assert.deepEqual([row?.agreed, row?.turn], [true, first.id], JSON.stringify(row));
-  assert.equal(next.metrics?.path, "workflow", `not held: ${JSON.stringify(next.metrics)}`);
+  // The follow-up's words merged into corrections.md after the promotion: that holds the workflow (a correction-hold,
+  // runner/promotion.ts holdCorrected), never the audit, whose row agreed.
+  const held = (await promotionsOf(w.server.learning, "agent-1")).at(-1);
+  assert.deepEqual([next.metrics?.path, held.decided, held.reason.startsWith(CORRECTED_HOLD), held.audit], ["agent", "hold", true, undefined], `${JSON.stringify(next.metrics)} ${JSON.stringify(held)}`);
 });
 
 test("(r4) a drawn run whose cap leaves under a run's smallest cap (or a spend not known) starts no shadow: its row says skipped \"no allowance\", no verdict", async (t) => {

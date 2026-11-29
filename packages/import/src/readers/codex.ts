@@ -1,10 +1,11 @@
-// Codex: ~/.codex/sessions/YYYY/MM/DD/rollout-*.jsonl. A subagent's thread names its parent in its session_meta.
-import { open, stat } from "node:fs/promises";
+// Codex: ~/.codex/sessions/YYYY/MM/DD/rollout-*.jsonl, or rollout-*.jsonl.zst where Codex compressed an older one. A subagent's thread names its parent in its session_meta.
+import { stat } from "node:fs/promises";
 import { basename, dirname, join } from "node:path";
 import { addRequest, setUsage } from "../counts.js";
 import { type FileCursor, type LineSource, LineTooLong, lineReader, type ReadContext, resumes } from "../lines.js";
-import { entries, type Locator, type Reader, rememberUser } from "../reader.js";
+import { entries, type Locator, type LocatorSize, type Reader, rememberUser } from "../reader.js";
 import type { Shape } from "../scan.js";
+import { COMPRESSED, isCompressed, openSession, plainName, sessionSize } from "../session-file.js";
 import { argsOf, effortOf, isObject, str, textOf, timeOf } from "../text.js";
 import type { Turn, Usage } from "../types.js";
 import { normalizeUsage } from "../usage.js";
@@ -311,7 +312,7 @@ function copiedLength(parent: string[], child: string[]): number {
  *  LineTooLong before it is decoded, as the line reader's does (a read pool's worker bounds its heap so). Its file is
  *  closed however the reading stops. */
 async function* recordsOf(file: string, maxLine = Number.POSITIVE_INFINITY): AsyncGenerator<Record<string, unknown>> {
-  const handle = await open(file, "r");
+  const handle = await openSession(file);
   const parsed = (bytes: Buffer): Record<string, unknown> | undefined => {
     try {
       const value: unknown = JSON.parse(bytes.toString("utf8"));
@@ -358,7 +359,7 @@ async function* recordsOf(file: string, maxLine = Number.POSITIVE_INFINITY): Asy
 /** A rollout's first line as a JSON object, read alone (up to 16 MiB), so a rollout that is no fork is not streamed for
  *  it. Longer than `maxLine` bytes, it ends the read with LineTooLong before it is decoded. */
 async function firstRecord(file: string, maxLine = Number.POSITIVE_INFINITY): Promise<Record<string, unknown> | undefined> {
-  const handle = await open(file, "r");
+  const handle = await openSession(file);
   try {
     const chunks: Buffer[] = [];
     let bytes = 0;
@@ -406,6 +407,9 @@ async function usagesOf(file: string, maxLine?: number): Promise<{ uses: string[
   return out;
 }
 
+/** A rollout's thread id, from its name: rollout-<time>-<id>.jsonl, or .jsonl.zst compressed. */
+const ROLLOUT_ID = /-([0-9a-f-]{36})\.jsonl(?:\.zst)?$/i;
+
 /** Every rollout under a sessions directory by the thread id its name ends with, in the order a walk of its
  *  year/month/day directories meets them. */
 async function rolloutsUnder(sessions: string): Promise<Map<string, string[]>> {
@@ -418,12 +422,14 @@ async function rolloutsUnder(sessions: string): Promise<Map<string, string[]>> {
         if (!day.isDirectory()) continue;
         const dir = join(sessions, year.name, month.name, day.name);
         for (const entry of await entries(dir)) {
-          const id = entry.isFile() && entry.name.startsWith("rollout-") ? /-([0-9a-f-]{36})\.jsonl$/i.exec(entry.name)?.[1] : undefined;
+          const id = entry.isFile() && entry.name.startsWith("rollout-") ? ROLLOUT_ID.exec(entry.name)?.[1] : undefined;
           if (id) (out.get(id) ?? out.set(id, []).get(id)!).push(join(dir, entry.name));
         }
       }
     }
   }
+  // The plain rollout first where Codex left both (compressing it): the one it writes, as the listing reads it.
+  for (const paths of out.values()) paths.sort((a, b) => Number(isCompressed(a)) - Number(isCompressed(b)));
   return out;
 }
 
@@ -437,7 +443,8 @@ async function parentFile(file: string, parent: string, lookups?: Map<string, un
   if (Number.isFinite(ms)) {
     for (const shift of [0, -1, 1]) {
       const dir = join(sessions, ...new Date(ms + shift * 86_400_000).toISOString().slice(0, 10).split("-"));
-      const name = (await entries(dir)).find((entry) => entry.isFile() && entry.name.startsWith("rollout-") && entry.name.endsWith(`-${parent}.jsonl`) && join(dir, entry.name) !== file)?.name;
+      const names = (await entries(dir)).filter((entry) => entry.isFile() && entry.name.startsWith("rollout-") && join(dir, entry.name) !== file).map((entry) => entry.name);
+      const name = names.find((n) => n.endsWith(`-${parent}.jsonl`)) ?? names.find((n) => n.endsWith(`-${parent}.jsonl${COMPRESSED}`));
       if (name) return join(dir, name);
     }
   }
@@ -472,7 +479,7 @@ async function forkReplay(file: string, lookups?: Map<string, unknown>, maxLine?
   // A rollout that names its history's base reads it by reference, copying none; one named <thread>_<rollout> whose
   // id is the thread goes on with that thread, as no fork.
   if (!parent || payload.history_base !== undefined) return { replay: null };
-  const named = /-([0-9a-f-]{36})_([0-9a-f-]{36})\.jsonl$/i.exec(basename(file));
+  const named = /-([0-9a-f-]{36})_([0-9a-f-]{36})\.jsonl$/i.exec(basename(plainName(file)));
   if (named && named[1] !== named[2] && own === named[1]) return { replay: null };
   const records = recordsOf(file, maxLine);
   let looked: Looked | undefined;
@@ -587,12 +594,14 @@ const spec: LineSource<"codex", Own> = {
     const walk = async (dir: string, depth: number): Promise<void> => {
       for (const entry of await entries(dir)) {
         if (entry.isDirectory() && depth < 3) await walk(join(dir, entry.name), depth + 1);
-        else if (entry.isFile() && depth === 3 && /^rollout-.*\.jsonl$/.test(entry.name)) out.push(join(dir, entry.name));
+        else if (entry.isFile() && depth === 3 && /^rollout-.*\.jsonl(\.zst)?$/.test(entry.name)) out.push(join(dir, entry.name));
       }
     };
     // CODEX_HOME where the environment names it, else ~/.codex.
     await walk(join(env?.CODEX_HOME || join(home, ".codex"), "sessions"), 0);
-    return out;
+    // A rollout once: where Codex left it both plain and compressed (compressing it), the plain one, which it writes.
+    const plain = new Set(out.filter((file) => !isCompressed(file)));
+    return out.filter((file) => !isCompressed(file) || !plain.has(plainName(file)));
   },
   start: () => ({ events: false, held: [], records: false, responses: new Set(), items: new Map(), results: new Map() }),
   record,
@@ -621,7 +630,7 @@ const spec: LineSource<"codex", Own> = {
     while (next < turns.length) ordered.push(turns[next++]!);
     return ordered;
   },
-  idOf: (file) => basename(file, ".jsonl"),
+  idOf: (file) => basename(plainName(file), ".jsonl"),
   // A turns: false cursor keeps each held prompt for its count alone: a read resumed from it gives no first prompt.
   forget: (own) => ({ ...own, held: own.held.map(({ index, turn }) => ({ index, turn: { ...turn, text: "" } as Turn })) }),
 };
@@ -641,7 +650,7 @@ const CHUNK_BYTES = 256 * 1024;
  *  FIRST_LINE_BYTES: what ties a file no one reads whole (over a caller's cap) to its parent, so the parent's run waits
  *  for it. None when that line does not end within it. */
 async function parentOf({ file }: Locator): Promise<string | undefined> {
-  const handle = await open(file, "r");
+  const handle = await openSession(file);
   try {
     const line: Buffer[] = [];
     for (let at = 0; ; ) {
@@ -662,6 +671,18 @@ async function parentOf({ file }: Locator): Promise<string | undefined> {
   }
 }
 
+/** A rollout's size as its readers read it, and its last write: a compressed one's decompressed length, so a caller's
+ *  size caps (the import's) go by what a read takes. One whose length cannot be had (it does not decompress) keeps its
+ *  file's size: its read fails, and it counts as unread, not gone. */
+async function sizeOf({ file }: Locator): Promise<LocatorSize | null> {
+  const stats = await stat(file).catch((error: unknown) => {
+    if ((error as NodeJS.ErrnoException).code === "ENOENT" || (error as NodeJS.ErrnoException).code === "ENOTDIR") return null;
+    throw error;
+  });
+  if (!stats) return null;
+  return { bytes: isCompressed(file) ? await sessionSize(file).catch(() => stats.size) : stats.size, mtimeMs: stats.mtimeMs };
+}
+
 /** Codex's reader over `source` (spec, or a test's variant of it): a read from a rollout's start first finds the parent's
  *  history a fork copied in (forkReplay); a read going on from a cursor has it in the cursor's state. Whether a read goes
  *  on is decided before reading, so each read reads the file once: a rollout the line reader would start over (rewritten
@@ -672,6 +693,7 @@ export function codexReader(source: LineSource<"codex", Own>): Reader<"codex", F
   return {
     ...lines,
     parentOf,
+    stat: sizeOf,
     async read(locator, cursor, options) {
       const fresh = async () => {
         const { replay, looked } = await forkReplay(locator.file, options?.lookups, options?.maxLine);
@@ -679,7 +701,7 @@ export function codexReader(source: LineSource<"codex", Own>): Reader<"codex", F
       };
       if (!cursor || !(await resumes(source, locator.file, cursor, options))) return fresh();
       const own = (cursor.state as { own?: Own }).own;
-      if (own?.replay?.open === true && (await stat(locator.file)).size > cursor.offset) return fresh();
+      if (own?.replay?.open === true && (await sessionSize(locator.file)) > cursor.offset) return fresh();
       // The parent its last read looked for come or gone since (restored from an archive, archived): what the fork copied
       // counts in one place again, as a read from its start would have it.
       if (own?.looked && (await parentNow(locator.file, own.looked.parent, options?.lookups)) !== own.looked.path) return fresh();
