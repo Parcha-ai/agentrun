@@ -167,3 +167,13 @@ test("runner --check --env with a wait that is not a duration: bad, by name, and
   assert.equal(code, 1, out + err);
   assert.match(rowOf(out, WAIT_ENV) ?? "", new RegExp(`^bad\\s+${WAIT_ENV}\\s+not a duration`), out);
 });
+
+test("runner --check --name (a readiness check, run again on its own) on a store its server has yet to upgrade: a gap at once, never waited on", { timeout: 30_000 }, async (t) => {
+  const dir = await serverMade(t);
+  behind(dir);
+  const { code, out, err, ms } = await run(["runner", "--check", "--data", dir, "--name", "runner-1"], { ...baseEnv(dir), [WAIT_ENV]: "60s" });
+  assert.equal(code, 1, out + err);
+  assert.ok(ms < 10_000, `at once: ${ms} ms`);
+  assert.match(rowOf(out, "AGENTRUN_STORE_URL") ?? "", /is behind this runner: start the server first/, out);
+  assert.doesNotMatch(err, /waits for its server/);
+});
