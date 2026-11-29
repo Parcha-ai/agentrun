@@ -24,7 +24,7 @@ import { CURSOR_DEFAULT_MODEL, CURSOR_KEY, cursorCardOf, cursorHidden, cursorLim
 import type { AdapterNeeds } from "./adapters.js";
 import { DEFAULT_HARNESS, HARNESS_ID_PATTERN, type HarnessId, PLAN_HARNESSES, RESERVED_HARNESS_IDS } from "./harness.js";
 import { HARNESS_INSTALLS, type HarnessInstallEntry, type HarnessPins } from "./harness-install.js";
-import { chooseModel, hostModel } from "./model.js";
+import { chooseModel, gatewayClaudeModel, hostModel } from "./model.js";
 import { HarnessUnavailable, type ModelChoice, modelOn, openRouterOnly, priceModelFor, providerFor } from "./provider.js";
 import { modelWire, routedId, wireOf, WIRES } from "./wires.js";
 import type { SkillCheck } from "./skills.js";
@@ -248,8 +248,11 @@ function adapterEntry(facts: AdapterFacts, make: (env: NodeJS.ProcessEnv, needs:
       const { harnessInstalled, startReason } = await import("./adapters.js");
       // Signed in to a ChatGPT plan, a harness that runs on it is asked of the plan's route, which needs no key. One whose
       // default here is a model the route translates onto its wire (the Ollama here, no key held) is asked of that one.
+      // Behind serve's gateway with no key naming one, claude-agent's default is the gateway's Claude model (model.ts
+      // gatewayClaudeModel), and it is asked of that one.
       const local = given ? undefined : hostModel(env, "default", id);
-      const probe = local && routedId(wire, local) ? { provider: local.slice(0, local.indexOf("/")), modelId: local.slice(local.indexOf("/") + 1) } : { provider: onPlan && signedIn(env) ? PLAN_PROVIDER : vendor, modelId: "default" };
+      const gatewayDefault = given || local !== undefined || wire !== "anthropic-messages" ? undefined : await gatewayClaudeModel(env);
+      const probe = local && routedId(wire, local) ? { provider: local.slice(0, local.indexOf("/")), modelId: local.slice(local.indexOf("/") + 1) } : (gatewayDefault ?? { provider: onPlan && signedIn(env) ? PLAN_PROVIDER : vendor, modelId: "default" });
       const needs = given ?? { model: probe, models: { getModel: () => undefined } };
       try {
         // Not installed yet installs on first use (harness-install.ts): until then the provider decides, as it would for

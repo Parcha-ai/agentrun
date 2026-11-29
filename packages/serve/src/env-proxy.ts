@@ -13,25 +13,39 @@ import * as http from "node:http";
 
 type SetGlobalProxyFromEnv = (env: Record<string, string>) => () => void;
 
-/** Installs the proxy the environment names for this process's fetch, WebSocket, http(s) and gRPC; nothing when none. */
-export function installEnvProxy(env: NodeJS.ProcessEnv = process.env): void {
+/** This machine's own names: always reached direct, never through the outbound proxy. */
+const LOOPBACK = ["localhost", "127.0.0.1", "::1", "[::1]"]; // key-gate: loopback-rule the loopback names of this machine, never proxied
+
+/** The proxy the environment names, as this process uses it: its https and http proxies and the hosts that go direct
+ *  (no_proxy's, this machine's loopback and the server's own public address). Undefined when none is set, or when
+ *  no_proxy is "*" (every host direct). installEnvProxy installs it; a dispatcher of serve's own (uncut-fetch.ts) takes the
+ *  same, so a local model on loopback is never sent to the outbound proxy. */
+export function envProxyOf(env: NodeJS.ProcessEnv = process.env): { https?: string; plain?: string; direct: string[] } | undefined {
   const https = env.https_proxy || env.HTTPS_PROXY;
   const plain = env.http_proxy || env.HTTP_PROXY;
-  if (!https && !plain) return;
+  if (!https && !plain) return undefined;
   const given = (env.no_proxy || env.NO_PROXY || "").split(",").map((entry) => entry.trim()).filter(Boolean);
-  // grpc-js reads grpc_proxy (else a lowercase https_proxy or http_proxy) and no_grpc_proxy (else no_proxy) when it opens
-  // a channel, each no_grpc_proxy entry a suffix of the host, with no "*". Set in process.env, they reach this process's
-  // children too. A name already set is left as it is.
-  if (given.includes("*")) {
+  if (given.includes("*")) return undefined;
+  const own = [env.AGENTRUN_PUBLIC_URL, env.RENDER_EXTERNAL_URL].flatMap((url) => (url && URL.canParse(url) ? [new URL(url).hostname] : []));
+  return { ...(https ? { https } : {}), ...(plain ? { plain } : {}), direct: [...given, ...LOOPBACK, ...own] };
+}
+
+/** Installs the proxy the environment names for this process's fetch, WebSocket, http(s) and gRPC; nothing when none. */
+export function installEnvProxy(env: NodeJS.ProcessEnv = process.env): void {
+  const given = (env.no_proxy || env.NO_PROXY || "").split(",").map((entry) => entry.trim()).filter(Boolean);
+  if ((env.https_proxy || env.HTTPS_PROXY || env.http_proxy || env.HTTP_PROXY) && given.includes("*")) {
     // Every host direct: nothing to install (undici takes "*" only as the whole list). gRPC gets an empty entry, which
     // is a suffix of every host, so a lowercase https_proxy it reads by itself is not used either.
     env.no_grpc_proxy ||= ",";
     return;
   }
-  const own = [env.AGENTRUN_PUBLIC_URL, env.RENDER_EXTERNAL_URL].flatMap((url) => (url && URL.canParse(url) ? [new URL(url).hostname] : []));
-  const direct = [...given, "localhost", "127.0.0.1", "::1", "[::1]", ...own];
+  const proxy = envProxyOf(env);
+  if (!proxy) return;
+  // grpc-js reads grpc_proxy (else a lowercase https_proxy or http_proxy) and no_grpc_proxy (else no_proxy) when it opens
+  // a channel, each no_grpc_proxy entry a suffix of the host, with no "*". Set in process.env, they reach this process's
+  // children too. A name already set is left as it is.
   const setGlobalProxyFromEnv = (http as unknown as { setGlobalProxyFromEnv: SetGlobalProxyFromEnv }).setGlobalProxyFromEnv;
-  setGlobalProxyFromEnv({ ...(https ? { HTTPS_PROXY: https } : {}), ...(plain ? { HTTP_PROXY: plain } : {}), NO_PROXY: direct.join(",") });
-  env.grpc_proxy ||= https || plain;
-  env.no_grpc_proxy ||= direct.map((entry) => entry.replace(/^\*\./, ".")).join(",");
+  setGlobalProxyFromEnv({ ...(proxy.https ? { HTTPS_PROXY: proxy.https } : {}), ...(proxy.plain ? { HTTP_PROXY: proxy.plain } : {}), NO_PROXY: proxy.direct.join(",") });
+  env.grpc_proxy ||= proxy.https || proxy.plain;
+  env.no_grpc_proxy ||= proxy.direct.map((entry) => entry.replace(/^\*\./, ".")).join(",");
 }

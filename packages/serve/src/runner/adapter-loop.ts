@@ -467,6 +467,9 @@ export type AdapterRun = PiRun & {
    *  runner's close cuts the tool hosts' release (LoopDeps.releaseBy: its window less its reserve), or, with no close,
    *  at the release's own bound from then (releaseBoundMs). Absent where no loop gave one. */
   readonly endCut?: () => AbortSignal;
+  /** The runner's fence on the claim (LoopDeps.stillHolds): the spec's holds sweep the run's scratch at its end only
+   *  while it says held (spec-holds.ts). Absent where no loop gave one: nothing is swept. */
+  readonly stillHolds?: () => boolean | Promise<boolean>;
   /** LoopDeps.handBack: a request the run needs refused because the runner is closing hands the run back to resume
    *  (claim-secrets.ts: the plan's renewal). Absent where no loop gave one. */
   readonly handBack?: () => Promise<void>;
@@ -561,7 +564,7 @@ const DELIVER_NOW_MS = 5_000;
 const WRAP_UP_OFFER_MS = 30_000;
 /** A server note a request may carry: the replaced computer's (no field), where the computer reaches (`reach`), where
  *  the run's files are (`files`), the cap's wrap-up (`cap`) or the free limit's (`freeLimit`). */
-type ServerNote = { words: string; reach?: true; files?: true; cap?: { leftUsd: number; capUsd: number }; freeLimit?: number };
+type ServerNote = { words: string; reach?: true; files?: true; cap?: { leftUsd: number; capUsd: number; nonePriced?: true }; freeLimit?: number };
 
 /** A note the model was told (it begins with SERVER_NOTE_LABEL) as the server's row for it says it: the words after the
  *  label, their first letter a capital, since the row is the server's already ("AgentRun: …", timeline.ts CAP_WRAPUP). */
@@ -2094,7 +2097,7 @@ function adapterLoop(specOf: (claim: Claim, run: AdapterRun) => AdapterRunSpec |
           if (passGate.sealed) return;
           passGate.expect(writesEntry(kind, test), { run: { summary } }).catch(() => undefined);
         };
-        const runOf: AdapterRun = { harness, registry, setModels: (given) => (models = given), ledger, redact: deps.redact, signal: deps.signal, stopped: AbortSignal.any([deps.signal, stopAbort.signal]), phase, rowSummaryOn, ...(deps.incarnation ? { incarnation: deps.incarnation } : {}), ...(deps.handBack ? { handBack: deps.handBack } : {}), endCut };
+        const runOf: AdapterRun = { harness, registry, setModels: (given) => (models = given), ledger, redact: deps.redact, signal: deps.signal, stopped: AbortSignal.any([deps.signal, stopAbort.signal]), phase, rowSummaryOn, ...(deps.incarnation ? { incarnation: deps.incarnation } : {}), ...(deps.handBack ? { handBack: deps.handBack } : {}), ...(deps.stillHolds ? { stillHolds: deps.stillHolds } : {}), endCut };
         // The spec, its MCP claim step among it (mcpForClaim, before the session opens). A refusal there ends the run in its
         // words with nothing sent; a claim lost during its refresh ends the loop with nothing more written. A claim the spec
         // refuses (ClaimRefused: a handed sign-in that won't read back) ends the run in its words too.
@@ -2457,10 +2460,10 @@ function adapterLoop(specOf: (claim: Claim, run: AdapterRun) => AdapterRunSpec |
             data = { words: rowWords(told.words), ...(told.files ? { files: true } : {}), ...(told.reach ? { reach: true } : {}) };
             what = told.files ? "the computer files note's row" : told.reach ? "the computer reach note's row" : "the replaced computer's note row";
           } else {
-            const { leftUsd, capUsd } = told.cap;
+            const { leftUsd, capUsd, nonePriced } = told.cap;
             if (toldAt(capUsd)) return undefined;
             toldCaps.push(capUsd);
-            data = { words: rowWords(told.words), leftUsd, capUsd };
+            data = { words: rowWords(told.words), leftUsd, capUsd, ...(nonePriced ? { nonePriced } : {}) };
             what = "the wrap-up's row";
           }
           return async () => {
@@ -2512,8 +2515,11 @@ function adapterLoop(specOf: (claim: Claim, run: AdapterRun) => AdapterRunSpec |
           // admission would count that request's own hold as taken after it answered.)
           const atLine = wrappingUp(capUsd, spentUsd + heldUsd, reserveOf(figuresOf(model, asked)));
           const leftUsd = capUsd - spentUsd - heldUsd;
-          const note = due ?? (atLine ? { words: wrapUpWords(leftUsd, capNote.costs.length === 0), leftUsd } : undefined);
-          return note ? { words: note.words, cap: { leftUsd: note.leftUsd, capUsd } } : freeNote();
+          // Before anything is priced the note tells the budget, not a finish (wrapUpWords nonePriced, the rule's words as
+          // its own): its row says so, and the run's wind-down (run-view.ts windDownOf) never counts it.
+          const nonePriced = capNote.costs.length === 0;
+          const note = due ?? (atLine ? { words: wrapUpWords(leftUsd, nonePriced), leftUsd } : undefined);
+          return note ? { words: note.words, cap: { leftUsd: note.leftUsd, capUsd, ...(nonePriced ? { nonePriced: true as const } : {}) } } : freeNote();
         };
         // The rule before a side effect for every paid model request, on the path every adapter's requests take: the
         // booking writes the request's record, then awaits request_start before the request leaves, so the flush here

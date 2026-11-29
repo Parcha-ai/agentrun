@@ -90,8 +90,25 @@ refuses the whole answer.
 
 ## Compile once
 
+What starts learning: a run of an agentic revision whose definition says `learning` (true or an object), or a run whose
+start asks for it with `learning: {settings}` (RunCreate; its own model key and cap required), on a server whose
+learning is on. Such a run's loop numbers are its start's settings when it gave them, else its definition's
+(learning-setting.ts runLearningOf), and every piece of its learning work spends inside its own cap. Asked on a server
+whose learning is off, the start is refused (`400 learning_off`). The agent's own reads (its pending count, the loop and
+promotions reads, an owner's replay, an audit's hold) take the newer of its newest asking run's settings (by its start)
+and its current revision's definition (by its save): a revision saved later wins, one with no learning reading as not
+learning, until another run asks (agent-run-learning.ts learningOfAgentNow). Every asking run is named in its agent's
+settings row (a list, newest start first, written by compare-and-swap) before it is made; a failed write refuses the
+start with nothing made. Reads take the newest named run that exists, so a start that makes no run takes back only its
+own name and never hides an older one, whatever the order of overlapping starts. The row names every asking run that is
+there, older ones included: a run's purge takes its name out (agent-delete.ts purgeRun), and the newest left reads
+again. A follow-up to an asking run brings
+its own `model_key` or is refused `400 learning_needs_cap` inside the write (server.ts messageSeal), and a grade opens no
+feedback round on it (runner/feedback-round.ts). The object on a trigger's start or a workflow revision's start is
+`422` at `learning`, before anything is stored.
+
 The compile turn is one more turn of a run's session at its end. It asks for the first workflow once the agent has its
-definition's `learning.compile_after` completed runs of its own (20 by default; a run its learned workflow answered
+definition's (or the run's own settings') `learning.compile_after` completed runs of its own (20 by default; a run its learned workflow answered
 alone and a check's replay run are not counted), and for a revision of one only when its promotion record holds it,
 once per hold. A hand-back, a stop by the money rule and a wrong grade of a served run ask for none: each is one
 sample, and the hold reads it among the workflow's others. The turn reads the agent's last runs (each run's input, tool

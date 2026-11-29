@@ -585,6 +585,22 @@ export function gatewayWire(catalog: ReadonlyMap<string, readonly Listed[]>, id:
   return anthropic ? "anthropic-messages" : "openai-responses";
 }
 
+/** The gateway's own model (AGENT_MODEL) where it is a Claude model the gateway takes on Anthropic's Messages API
+ *  (gatewayWire): claude-agent's default behind serve's gateway when no key of its own names one (provider.ts modelOn),
+ *  sent as configured and spent on the gateway's key (a run's own, where the server holds none: run-model-key.ts), as
+ *  pi's and codex's are. Undefined with no gateway, a gateway its key may not go to (gatewayBase), the faux model, no
+ *  AGENT_MODEL, or one that is not Claude's. */
+export async function gatewayClaudeModel(env: NodeJS.ProcessEnv): Promise<ModelRef | undefined> {
+  const id = env.AGENT_MODEL;
+  if (!env.AGENT_MODEL_BASE_URL || !id || env[FAUX_ENV]) return undefined;
+  try {
+    modelGatewayBase(env.AGENT_MODEL_BASE_URL);
+  } catch {
+    return undefined;
+  }
+  return gatewayWire(await catalogPrices(), id, undefined) === "anthropic-messages" ? { provider: MODEL_PROVIDER, modelId: id } : undefined;
+}
+
 /** The price of each gateway model of `byTier` (its tiers' models, `namedBy` the provider a ref named), in USD per million
  *  input, output, cache-read and cache-write tokens: a tier's own price (`AGENT_MODEL_FAST_PRICE`,
  *  `AGENT_MODEL_STRONG_PRICE`) goes with its model, else the default's (`AGENT_MODEL_PRICE`); a model two tiers share
@@ -614,13 +630,16 @@ async function gatewayPrices(env: NodeJS.ProcessEnv, byTier: ReadonlyMap<Tier, M
 }
 
 /** The run's model and pi-ai's catalog that prices it, where its harness's model is chosen on its wire's own settings (its
- *  entry's onWire: claude-agent's, never the gateway's; an OpenAI model reached through OpenRouter alone, which needs no
+ *  entry's onWire: claude-agent's, the gateway's only as its Claude default (gatewayClaudeModel); an OpenAI model reached through OpenRouter alone, which needs no
  *  OpenAI key: provider.ts modelOn). Anywhere else, the run's usual models (runModels). Shared by the per-run process
  *  (app.ts) and the store's launch resolution (runModelRef), so there is one copy. */
 export async function wireModels(entry: HarnessEntry, env: NodeJS.ProcessEnv, ref: string | undefined) {
   const choice = await entry.model(env, ref, true);
   if (!choice) throw new Error(`${entry.id} does not run here.`);
   if ("why" in choice) throw new Error(choice.why);
+  // The gateway's Claude model (claude-agent's default behind it: gatewayClaudeModel) is priced and keyed as runModels
+  // prices the gateway's models, pinned to the id chosen here.
+  if (choice.model.provider === MODEL_PROVIDER) return runModels(env, { pinned: choice.model as ModelRef }, ["default"], entry.id);
   return { models: await providerModels(env, { ollama: ollamaTagsOf([choice.model as ModelRef]) }), model: choice.model as ModelRef | undefined, byTier: new Map([["default", choice.model]]), unpriced: routersOf([choice.model as ModelRef]) };
 }
 
