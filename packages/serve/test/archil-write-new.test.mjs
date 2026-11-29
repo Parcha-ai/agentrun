@@ -180,6 +180,32 @@ test("archil-disk createObject: a complete that answers 200 with an <Error> body
   assert.equal(aborts(other), 1, "the upload aborted");
 });
 
+/** A fault for the complete of an upload: 200 and the start of its body, then the connection drops, so how the complete
+ *  went is never said. `stored`, when given, is what the store holds at the key by then. */
+const completeCutOffAfter200 = (stored) => (request, body, response, objects) => {
+  const url = new URL(request.url, "http://loopback");
+  if (!url.searchParams.has("uploadId")) return false;
+  if (stored !== undefined) objects.set(url.pathname.split("/").slice(2).map(decodeURIComponent).join("/"), stored);
+  response.writeHead(200, { "content-type": "application/xml", "content-length": "4096" });
+  response.write(`<?xml version="1.0" encoding="UTF-8"?>\n   \n`, () => response.socket.destroy());
+  return true;
+};
+
+test("archil-disk createObject: a complete whose 200 body is cut off is read back: made only when the object is these bytes", async (t) => {
+  const { disk, objects, seen, faults } = await s3(t);
+  const big = Buffer.alloc(16 * MiB + 1, 0x61);
+  const aborts = (key) => seen.filter((r) => r.key === key && r.method === "DELETE" && r.query.uploadId !== undefined).length;
+  const cut = `${ROOT}/media/cut.bin`;
+  faults.set(`POST ${cut}`, completeCutOffAfter200());
+  await assert.rejects(disk.createObject(cut, big), /CompleteMultipartUpload/, "nothing stored: not made");
+  assert.equal(objects.has(cut), false);
+  assert.equal(aborts(cut), 1, "the upload aborted");
+  const landed = `${ROOT}/media/cut-landed.bin`;
+  faults.set(`POST ${landed}`, completeCutOffAfter200(big));
+  assert.equal(await disk.createObject(landed, big), true, "the object is these bytes: made");
+  assert.equal(aborts(landed), 0);
+});
+
 test("archil-disk createObject: a try whose answer was lost and a retry that answers 412 reads the object back: its own bytes there is made, another writer's is held", async (t) => {
   const { disk, objects, faults, seen } = await s3(t);
   const mine = `${ROOT}/c/lost.txt`;
