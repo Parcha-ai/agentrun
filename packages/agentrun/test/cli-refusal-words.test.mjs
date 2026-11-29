@@ -13,13 +13,13 @@ import { join } from "node:path";
 import { test } from "node:test";
 
 const BIN = new URL("../bin/agentrun.mjs", import.meta.url).pathname;
-/** A loopback address nothing answers: a port this process held and let go. */
+/** A loopback API base nothing answers: on a port this process held and let go. */
 async function closed() {
   const server = createServer();
   await new Promise((resolve) => server.listen(0, "127.0.0.1", resolve));
-  const { port } = server.address();
+  const address = `http://127.0.0.1:${server.address().port}/v2`; // key-gate: loopback-rule this test's own server, closed again
   await new Promise((resolve) => server.close(resolve));
-  return `http://127.0.0.1:${port}`; // key-gate: loopback-rule a port this test let go
+  return address;
 }
 
 /** A scratch HOME and config folder, and the environment the CLI runs with: no AGENTRUN_* of the caller's. */
@@ -101,7 +101,7 @@ test("a server that isn't this machine's, not reached: names its address and the
   const address = await closed();
   const flagged = await cli({ ...env, AGENTRUN_API_KEY: keyOf() }, ["agents", "list", "--base-url", address]);
   assert.equal(flagged.code, 3, flagged.err);
-  assert.match(flagged.err, new RegExp(`Cannot reach the server at ${address.replace(/[.]/g, "\\.")}/v2 \\(ECONNREFUSED\\)`), flagged.err);
+  assert.match(flagged.err, new RegExp(`Cannot reach the server at ${address.replace(/[.]/g, "\\.")} \\(ECONNREFUSED\\)`), flagged.err);
   assert.match(flagged.err, /--base-url/, flagged.err);
   assert.doesNotMatch(flagged.err, /npx @parcha\/agentrun/, flagged.err);
 
