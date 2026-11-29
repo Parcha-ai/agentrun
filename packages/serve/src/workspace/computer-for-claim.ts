@@ -69,7 +69,7 @@ import { loadToolSettings } from "../tool-plane.js";
 import { computerDeniedWords, computerStillOffWords } from "../refusal-words.js";
 import type { RunComputer, RunHold } from "./run-tools.js";
 import { claimHolds, fencedStore, type FolderStore, type HeldFolder, holdSynced, storedFolder } from "./synced-folder.js";
-import { asOwnWords, isOwnWords, isProviderError, ownWords, providerError, providerErrorWords, providerFailed, type ProviderTell, reworded } from "./provider-error-words.js";
+import { asOwnWords, isOwnWords, isProviderError, ownWords, providerError, type ProviderAt, providerErrorWords, providerFailed, type ProviderTell, reworded } from "./provider-error-words.js";
 import type { Workspace } from "./workspace.js";
 
 /** What the claim knows of the run: its id, the claim's epoch, and where its computer setting is (the launch's own, else
@@ -866,8 +866,11 @@ type OwnedContext = {
   readonly provider: string;
   readonly image: string | undefined;
   readonly note: (words: string) => void;
-  /** Where a create refused for capacity is said (createRefusal). */
-  readonly log: (line: string) => void;
+  /** Where the provider's own words go, the keys it was made with cut from them: a create refused for capacity
+   *  (createRefusal), and a failed launch's cleanup its provider failed too (ownedStart's abandon). */
+  readonly tell: ProviderTell;
+  /** The provider and the kind of computer as a person reads them ("Orgo", "desktop"). */
+  readonly said: Pick<ProviderAt, "provider" | "kind">;
 };
 
 /**
@@ -944,7 +947,7 @@ async function ownedStart(
     note(`Attached this agent's computer ${ref.name}, kept from its last run.`);
   } else {
     const created = await provider.create(spec, { ...call, requestId: claimRequestId(claim) });
-    if (!created.ok) throw createRefusal(created.error, claim.runId, context.provider, context.log);
+    if (!created.ok) throw createRefusal(created.error, claim.runId, context.provider, context.tell.log, context.tell.secrets);
     ref = { id: created.value.id, name: created.value.name };
     made = true;
     note(record
@@ -968,17 +971,22 @@ async function ownedStart(
   // resume whose owner's listing found it) is left to that claim, and the record goes where it names it; one it attached
   // is detached as at the run's end, where the hold is still this claim's. Throws `error`, with what was let go.
   // What failed is the provider's (marked, and said in serve's words at the claim) or serve's own (the record's save,
-  // the hold), kept in its words; a provider's failure to let go is named, never quoted, beside serve's own.
+  // the hold), kept in its words; a provider's failure to let go is named, never quoted, beside serve's own, and its own
+  // words go to one runner log line (`claim-delete`, `claim-detach`), its keys cut.
   const abandon = async (error: unknown): Promise<never> => {
     const words = error instanceof Error ? error.message : String(error);
-    const whyOf = (failed: unknown): string => (isProviderError(failed) ? "its provider failed" : failed instanceof Error ? failed.message : String(failed));
+    const whyOf = (site: string) => (failed: unknown): string => {
+      if (!isProviderError(failed)) return failed instanceof Error ? failed.message : String(failed);
+      providerFailed(failed, { ...context.said, site }, context.tell);
+      return "its provider failed";
+    };
     if (!made) {
-      const undone = await detach().then(() => undefined, whyOf);
+      const undone = await detach().then(() => undefined, whyOf("claim-detach"));
       throw reworded(error, undone === undefined ? words : `${words}; and ${ref.name} could not be detached: ${undone}`, true);
     }
     const deleted = await provider.release(ref, "delete", { claim: { run: claim.runId, epoch: claim.epoch } });
     if (deleted.ok) await forgetAgentComputer(store, agentId, ref.id).catch(() => undefined);
-    throw reworded(error, `${words}; ${ref.name}, which this claim made, ${deleted.ok ? "was deleted" : "was not deleted: its provider failed"}`, true);
+    throw reworded(error, `${words}; ${ref.name}, which this claim made, ${deleted.ok ? "was deleted" : `was not deleted: ${whyOf("claim-delete")(failed(deleted.error))}`}`, true);
   };
   let connected: ComputerConnection;
   try {
@@ -1385,7 +1393,8 @@ export async function computerForClaim(
           provider: entry.id,
           image: configuration.image,
           note: deps.onComputerNote ?? (() => {}),
-          log: deps.log ?? stderrLog,
+          tell: { ...tell, secrets: [...(tell.secrets ?? []), ...Object.values(keys)] },
+          said: { provider: entry.label, kind },
         }, signal);
       } else {
         deps.onStarting?.({ provider: entry.label, kind: kind as Exclude<ComputerSettingKind, "none"> });
