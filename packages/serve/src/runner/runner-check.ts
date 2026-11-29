@@ -3,12 +3,14 @@
 // launcher dropped is a run that fails at its claim, or a model request that goes to the wrong place. The check says
 // each gap before that, and fails closed: any gap exits 1. What it reads:
 //
-// - the store: AGENTRUN_STORE_URL opens, at a schema this runner knows (else a SQLite store in --data, the server's own);
+// - the store: AGENTRUN_STORE_URL opens, at a schema this runner knows (else a SQLite store in --data, the server's own).
+//   A store its server has yet to set up, or to upgrade to this runner's schema (a runner checked while its server
+//   migrates), is waited for, up to AGENTRUN_CHECK_STORE_WAIT; any other store that does not open is a gap at once;
 // - the seal key: AGENTRUN_SEAL_KEY (else the key file in --data) is the one the store's secrets are sealed under;
 // - the server's run-facing names: every one the server held at its last start (it keeps their names, never their values,
 //   in the store: RUN_ENV_KEY), the runner holds too. These are what a run's claim reads from its runner's environment:
 //   model, tool and box keys, the Archil settings, each box provider's settings, the tiers' models (AGENT_MODEL,
-//   AGENT_MODEL_FAST, AGENT_MODEL_STRONG), AGENTRUN_BOX_ALLOW and the upstreams a model or a tool is sent to
+//   AGENT_MODEL_FAST, AGENT_MODEL_STRONG, AGENT_MODEL_CODEX) and each one's *_PRICE, AGENTRUN_BOX_ALLOW and the upstreams a model or a tool is sent to
 //   (*_BASE_URL, *_API_URL). A server older than this release says none: then that part is skipped, said, and fails
 //   nothing;
 // - forwarder targets: each upstream the runner holds that names this machine's loopback (a forwarder beside the runner,
@@ -16,6 +18,7 @@
 //
 // A runner that holds the server's own secrets (its API tokens and key) is warned: a runner never needs them.
 import { connect } from "node:net";
+import { setTimeout as sleep } from "node:timers/promises";
 import { PROVIDERS } from "@parcha/agentrun-computer";
 import { ARCHIL_SETTINGS_ENV } from "../archil-settings.js";
 import { BOX_ALLOW_ENV } from "../box-settings.js";
@@ -23,12 +26,14 @@ import { TOOL_KEY_ROWS } from "../key-words.js";
 import { PRIVATE_HOSTS_ENV } from "../mcp-private-hosts.js";
 import { HARNESS_MODULES_SETTING, HARNESS_RECIPES_SETTING } from "../harness-table.js";
 import { GATEWAY_IDS_ENV } from "../model-gateway.js";
+import { HARNESS_MODEL_ENV } from "../harness.js";
 import { BOX_CPUS_ENV, BOX_MAX_TUNNELS_ENV, BOX_MEMORY_ENV, BOX_PIDS_ENV, MCP_ALLOW_LOOPBACK_ENV } from "../start-switches.js";
 import { DOCKER_IMAGE_ENV } from "../box-image.js";
 import { type Interfaces, RunnerLiveRefused, runnerLiveOf } from "../live-reach.js";
 import { bootSealKey } from "../seal-key.js";
 import { SECRET_NAMES } from "../secrets.js";
-import type { Settings, Store } from "../store/store.js";
+import { durationMs } from "../print.js";
+import { SchemaVersionUnknown, type Settings, type Store, StoreAwaitsServer } from "../store/store.js";
 import { notASealKey, SEAL_KEY_ENV, sealKeyOf } from "../tool-keys.js";
 import { LAUNCH_HOOK_SECRET_ENV } from "../trigger-launch-hook.js";
 
@@ -58,6 +63,11 @@ const FIXED: ReadonlySet<string> = new Set([
   "AGENT_MODEL",
   "AGENT_MODEL_FAST",
   "AGENT_MODEL_STRONG",
+  // And a harness's own default (harness.ts HARNESS_MODEL_ENV: AGENT_MODEL_CODEX).
+  ...Object.values(HARNESS_MODEL_ENV),
+  // And each one's price (model.ts gatewayPrices): a runner prices its runs from its own environment, so one without the
+  // server's price would bill and cap them at another.
+  ...["AGENT_MODEL", "AGENT_MODEL_FAST", "AGENT_MODEL_STRONG", ...Object.values(HARNESS_MODEL_ENV)].map((name) => `${name}_PRICE`),
   BOX_ALLOW_ENV,
   PRIVATE_HOSTS_ENV,
   // How a gateway is sent a model id (model-gateway.ts), and whether runs may reach an MCP server on loopback: each read
@@ -115,6 +125,71 @@ export interface RunnerEnvCheckOptions {
   readonly answers?: (host: string, port: number, ms: number) => Promise<boolean>;
   /** This machine's network interfaces (a test's stand-in), for AGENTRUN_RUNNER_LIVE_HOST given as an IPv4 block. */
   readonly interfaces?: Interfaces;
+  /** Whether a store its server has yet to set up or upgrade is waited for, up to STORE_WAIT_ENV: the start's gate
+ *  (`--check --env`, run once before the runner starts). Else it is a gap at once: a readiness check is run again. */
+  readonly waitForServer?: boolean;
+  /** A line said while the check waits (the store waiting for its server), before its rows. */
+  readonly say?: (line: string) => void;
+}
+
+/** How long the check waits for a store its server has yet to set up or upgrade, as a duration ("90s", "2m"). */
+export const STORE_WAIT_ENV = "AGENTRUN_CHECK_STORE_WAIT";
+/** The wait when STORE_WAIT_ENV does not say: a server's migration lands within it, and the check (its first open, the
+ *  wait, its other rows) still ends inside the 120 s a supervisor may give it. */
+export const STORE_WAIT_DEFAULT = "90s";
+/** How often the check tries such a store again; a wait shorter than twice this tries again halfway through it. */
+export const STORE_RETRY_MS = 2_000;
+
+/** The store waited for and still not open at the wait's end: its last refusal is the cause. */
+class StoreWaitOver extends Error {
+  constructor(waitMs: number, last: unknown) {
+    super(`this check waited ${waitMs / 1000} s for its server: ${(last as Error)?.message ?? String(last)}`, { cause: last });
+  }
+}
+
+/** Whether the runner's refusal is the server's to clear, as its start reads it (main.ts runnerMain, exit 3): a store its
+ *  server has yet to upgrade (StoreAwaitsServer), or to set up (SchemaVersionUnknown with no schema found). */
+const serverPending = (error: unknown): boolean => {
+  const cause = (error as Error)?.cause;
+  return cause instanceof StoreAwaitsServer || (cause instanceof SchemaVersionUnknown && cause.found === null);
+};
+
+/** What `open` opens, tried again every STORE_RETRY_MS (or half the wait, when that is shorter, so any wait tries again
+ *  inside it) while its refusal is the server's to clear (serverPending), for up to `waitMs` from that first refusal;
+ *  StoreWaitOver past it. Each try is bounded by what is left of the wait: one still
+ *  going at its end is let go, and the store it opens later closed. Any other refusal (a connection error among them) is
+ *  thrown at once. */
+export async function openOnceUpgraded(open: () => Promise<{ store: Store; kind: string; schema: number }>, waitMs: number, say: (line: string) => void): Promise<{ store: Store; kind: string; schema: number }> {
+  let last: unknown;
+  try {
+    return await open();
+  } catch (error) {
+    if (!serverPending(error) || waitMs <= 0) throw error;
+    last = error;
+  }
+  const every = Math.min(STORE_RETRY_MS, waitMs / 2);
+  say(`${STORE_URL_ENV}: the store waits for its server to set it up or upgrade it: tried again every ${every / 1000} s for up to ${waitMs / 1000} s (${STORE_WAIT_ENV})`);
+  const deadline = Date.now() + waitMs;
+  for (;;) {
+    await sleep(Math.min(every, Math.max(0, deadline - Date.now())));
+    const left = deadline - Date.now();
+    if (left <= 0) break;
+    const attempt = open();
+    let timer: NodeJS.Timeout | undefined;
+    const over = new Promise<"over">((resolve) => (timer = setTimeout(() => resolve("over"), left)));
+    try {
+      const opened = await Promise.race([attempt, over]);
+      if (opened !== "over") return opened;
+      void attempt.then(({ store }) => store.close()).catch(() => undefined);
+      break;
+    } catch (error) {
+      if (!serverPending(error)) throw error;
+      last = error;
+    } finally {
+      clearTimeout(timer);
+    }
+  }
+  throw new StoreWaitOver(waitMs, last);
 }
 
 /** How long a forwarder has to answer the check's connect. */
@@ -162,6 +237,8 @@ export async function checkRunnerEnv(options: RunnerEnvCheckOptions): Promise<Ch
   const url = read(STORE_URL_ENV)?.trim() || undefined;
   const dataDir = options.dataDir ?? process.cwd();
   let store: Store | undefined;
+  const waitMs = durationMs(env[STORE_WAIT_ENV]?.trim() || STORE_WAIT_DEFAULT);
+  if (waitMs === undefined) rows.push({ state: "bad", name: STORE_WAIT_ENV, why: `not a duration ("90s", "500ms", "2m"): how long this check waits for a store its server has yet to upgrade` });
   if (!url && options.dataDir === undefined) {
     rows.push({ state: "missing", name: STORE_URL_ENV, why: "the store's URL: unset, and no --data to find a SQLite store in" });
   } else {
@@ -176,7 +253,7 @@ export async function checkRunnerEnv(options: RunnerEnvCheckOptions): Promise<Ch
     try {
       // Read when the check runs: the server imports this module for its names alone, never the runner's start.
       const { openRunnerStore } = await import("./main.js");
-      const opened = await openRunnerStore(dataDir, { ...env, [POOL_SIZE_ENV]: "1" }, () => {}, url);
+      const opened = await openOnceUpgraded(() => openRunnerStore(dataDir, { ...env, [POOL_SIZE_ENV]: "1" }, () => {}, url), options.waitForServer ? (waitMs ?? 0) : 0, options.say ?? (() => {}));
       store = opened.store;
       rows.push({ state: "ok", name: STORE_URL_ENV, why: url ? `the store opens: ${opened.kind}, schema v${opened.schema}` : "unset: the store is SQLite in the data directory, which is the server's" });
     } catch (error) {

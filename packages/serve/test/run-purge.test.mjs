@@ -254,8 +254,9 @@ function hostOver(rows, turnOver, { waitMs = 5_000, flips = {} } = {}) {
     get origin() {
       return this;
     },
-    // No run here started learning work (learning-work.ts learningChildrenOf): the purge has none to end first.
-    settings: { get: async () => undefined },
+    // No run here started learning work (learning-work.ts learningChildrenOf): the purge has none to end first. A purged
+    // run's key among its agent's asking runs goes (agent-run-learning.ts unnameRun): none is there.
+    settings: { get: async () => undefined, remove: async () => {} },
     runs: {
       get: async (id) => {
         reads[id] = (reads[id] ?? 0) + 1;

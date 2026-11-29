@@ -10,7 +10,8 @@ import { pathToFileURL } from "node:url";
 import type { ModelCost, Provider, ProviderStreams } from "@earendil-works/pi-ai";
 import type { Wire } from "@parcha/agentrun-kernel";
 import type { ThinkingLevelMap } from "./port-models.js";
-import { DEFAULT_HARNESS, PLAN_HARNESSES } from "./harness.js";
+import type { InputIssue } from "./errors.js";
+import { DEFAULT_HARNESS, HARNESS_CATALOG_VENDOR, HARNESS_MODEL_ENV, PLAN_HARNESSES } from "./harness.js";
 import { builtinHarness, factsOf, HARNESS_MODULES_ENV, HARNESS_RECIPES_ENV, HARNESS_TABLE_ENV, type HarnessEntry, harnessIds, harnessOf } from "./harness-table.js";
 import type { Revision } from "./agent-rows.js";
 import { gatewayBase, modelGatewayBase } from "./provider.js";
@@ -60,6 +61,10 @@ const TIER_ENV: Record<Tier, string> = { fast: "AGENT_MODEL_FAST", default: "AGE
 /** The model `env` names for `tier` of its own (AGENT_MODEL_FAST, AGENT_MODEL_STRONG; AGENT_MODEL for the default), or
  *  undefined when it names none: a tier the host has no model of, whose request runs on the run's own model. */
 export const tierModelOf = (env: NodeJS.ProcessEnv, tier: Tier): string | undefined => env[TIER_ENV[tier]] || undefined;
+/** The default `env` names for `harness` of its own (HARNESS_MODEL_ENV), or undefined. */
+export const harnessModelOf = (env: NodeJS.ProcessEnv, harness: string): string | undefined => (Object.hasOwn(HARNESS_MODEL_ENV, harness) ? env[HARNESS_MODEL_ENV[harness]!] : undefined) || undefined;
+/** The model ids this host configures (each tier's and each harness's own), which go to a gateway as configured. */
+export const configuredModels = (env: NodeJS.ProcessEnv): string[] => [...Object.values(TIER_ENV), ...Object.values(HARNESS_MODEL_ENV)].map((name) => env[name]).filter((id): id is string => Boolean(id));
 /** The workflow node kinds that run on a model. */
 export const MODEL_NODES = ["agent", "decide", "extract", "report"] as const;
 
@@ -120,12 +125,14 @@ export const ADD_A_KEY = `add a model key in Settings → Model keys, or set ${[
 /** Whether a ChatGPT sign-in here would give `harness` its model, where it wants a key now: `signed_out` (none yet) or
  *  `expired` (sign in again). None where it would not: a harness that needs a key whatever the plan (PLAN_HARNESSES), a
  *  server that cannot sign in (a runner, a faux model), one behind serve's gateway (its model is the gateway's), one
- *  signed in, or one whose AGENT_MODEL names a key's model the harness runs (hostModel keeps it signed in or not). */
+ *  signed in, or one whose first default the harness runs (its own, harnessModelOf, else AGENT_MODEL: settingsModel's
+ *  order) is a key's model (hostModel keeps it signed in or not). */
 export function planWouldRun(env: NodeJS.ProcessEnv, harness: string): "signed_out" | "expired" | undefined {
   const plan = planOf(env);
   if (!plan || env[FAUX_ENV] || env.AGENT_MODEL_BASE_URL || !PLAN_HARNESSES.includes(harness) || plan.state === "signed_in") return undefined;
-  const named = env.AGENT_MODEL;
-  if (named && !named.startsWith(`${PLAN_PROVIDER}/`) && harnessRuns(env, named, harness)) return undefined;
+  // The default the harness takes, in settingsModel's order: a ChatGPT model named first keeps the sign-in's offer.
+  const first = [harnessModelOf(env, harness), env.AGENT_MODEL].find((named) => named && harnessRuns(env, named, harness));
+  if (first && !first.startsWith(`${PLAN_PROVIDER}/`)) return undefined;
   return plan.state;
 }
 
@@ -151,7 +158,8 @@ export const ollamaWouldRun = (env: NodeJS.ProcessEnv, harness: string): boolean
  *  wire's vendor's model (or that vendor's on OpenRouter), or behind serve's gateway, on the wire it serves, any id. */
 export const harnessRuns = (env: NodeJS.ProcessEnv, id: string, harness: string): boolean => harnessOf(env, harness)?.runs(env, id) ?? true;
 
-/** The model a revision that names none runs on with `harness`, for `tier`: the tier's own variable, else AGENT_MODEL,
+/** The model a revision that names none runs on with `harness`, for `tier`: the tier's own variable, else the harness's
+ *  own (harnessModelOf: AGENT_MODEL_CODEX), else AGENT_MODEL,
  *  each only when `harness` runs it (harnessRuns; one it can't is skipped, never an error), else that of the first of
  *  MODEL_KEYS whose key is here (a placeholder behind a base URL counts) and that `harness` runs on, else, in a run's
  *  process that holds none of those keys, the one the server's keys gave it (DEFAULT_MODEL_ENV), else, where `harness`
@@ -161,10 +169,10 @@ export function hostModel(env: NodeJS.ProcessEnv, tier: Tier = "default", harnes
   return settingsModel(env, tier, harness) ?? localDefault(env, harness);
 }
 
-/** hostModel's choice from this host's own settings (a tier variable, AGENT_MODEL, the plan, Claude Code's login, a key,
+/** hostModel's choice from this host's own settings (a tier variable, the harness's own, AGENT_MODEL, the plan, Claude Code's login, a key,
  *  the server's default): undefined where none names one, and only then is the Ollama here asked (localDefault). */
 function settingsModel(env: NodeJS.ProcessEnv, tier: Tier, harness: string): string | undefined {
-  for (const id of [env[TIER_ENV[tier]], env.AGENT_MODEL]) if (id && harnessRuns(env, id, harness)) return id;
+  for (const id of [tier === "default" ? undefined : env[TIER_ENV[tier]], harnessModelOf(env, harness), env.AGENT_MODEL]) if (id && harnessRuns(env, id, harness)) return id;
   // Signed in to a ChatGPT plan, codex and pi run on it by default: a key's model is then named (`openai/<id>`).
   if (PLAN_HARNESSES.includes(harness) && signedIn(env) && !env.AGENT_MODEL_BASE_URL) return `${PLAN_PROVIDER}/${planModel(env)}`;
   // On Claude Code's login on this machine, claude-agent runs Anthropic's model on it by default (provider.ts).
@@ -287,10 +295,10 @@ async function choose(env: NodeJS.ProcessEnv, ref: string | PinnedModel | undefi
     }
     if (!named) return { why: `${none}: name the gateway's model in AGENT_MODEL where AgentRun starts, or pick its models in Settings → Model keys → Use a model gateway.`, host: true, needs: "key" };
     // A revision's model, and a key's default (MODEL_KEYS: "provider/model"), go as the gateway takes its ids (bare: the
-    // part after the provider), that provider pricing them; the host's own AGENT_MODEL or tier id goes as configured.
+    // part after the provider), that provider pricing them; the host's own AGENT_MODEL, tier or harness id goes as configured.
     // A name equal to one of the host's configured ids (the picker lists them: model-form.ts pickerCandidates) is that
     // host id whoever names it, so a revision that picks it is sent what the host configured, never a cut of it.
-    const configured = [env.AGENT_MODEL, env.AGENT_MODEL_FAST, env.AGENT_MODEL_STRONG].includes(named);
+    const configured = configuredModels(env).includes(named);
     const id = ref ?? (configured ? undefined : named);
     const slash = id?.indexOf("/") ?? -1;
     const sent = id && !configured && env.AGENT_MODEL_GATEWAY_IDS === "bare" ? id.slice(slash + 1) : named;
@@ -470,7 +478,7 @@ export async function runModels(env: NodeJS.ProcessEnv, ref: string | PinnedMode
   if (!ids.length) return { models, model, byTier, unpriced };
   if (faux) {
     type Tokens = { input: number; output: number; cacheRead: number; cacheWrite: number };
-    const mod = (await import(pathToFileURL(faux).href)) as { default?: unknown; cost?: Tokens | "unknown"; contextWindow?: number; maxTokens?: number; usage?: (context: unknown, usage: Tokens) => Tokens };
+    const mod = (await import(pathToFileURL(faux).href)) as { default?: unknown; cost?: Tokens | "unknown"; contextWindow?: number; maxTokens?: number; usage?: (context: unknown, usage: Tokens, options?: { maxTokens?: number }) => Tokens };
     const price = typeof mod.cost === "object" ? mod.cost : undefined;
     if (typeof mod.default !== "function") throw new Error(`the faux module ${faux} has no default export function`);
     // A faux model with no price ("unknown"), as a provider that does not price it: unpriced, so the runner's route books
@@ -496,9 +504,10 @@ export async function runModels(env: NodeJS.ProcessEnv, ref: string | PinnedMode
           const message = event.type === "done" ? event.message : event.type === "error" ? event.error : undefined;
           if (message) {
             // `usage` (a faux module's own) reports the reply's tokens as a provider would, a cache's reads and writes among
-            // them, in place of the faux core's estimate, so a test can price a run that reads the cache.
+            // them, in place of the faux core's estimate, so a test can price a run that reads the cache; given the request's
+            // stream options, so a reply can spend the whole output limit its request was sent with.
             if (typeof mod.usage === "function") {
-              const tokens = mod.usage(context, message.usage);
+              const tokens = mod.usage(context, message.usage, options);
               message.usage = { ...message.usage, ...tokens, totalTokens: tokens.input + tokens.output + tokens.cacheRead + tokens.cacheWrite };
             }
             if (price) message.usage.cost = ai.calculateCost(model, message.usage);
@@ -585,8 +594,28 @@ export function gatewayWire(catalog: ReadonlyMap<string, readonly Listed[]>, id:
   return anthropic ? "anthropic-messages" : "openai-responses";
 }
 
+/** The gateway's own model (AGENT_MODEL) where it is a Claude model the gateway takes on Anthropic's Messages API
+ *  (gatewayWire): claude-agent's default behind serve's gateway when no key of its own names one (provider.ts modelOn),
+ *  sent as configured and spent on the gateway's key (a run's own, where the server holds none: run-model-key.ts), as
+ *  pi's and codex's are. Undefined with no gateway, a gateway its key may not go to (gatewayBase), the faux model, no
+ *  AGENT_MODEL, or one that is not Claude's. */
+export async function gatewayClaudeModel(env: NodeJS.ProcessEnv): Promise<ModelRef | undefined> {
+  const id = env.AGENT_MODEL;
+  if (!env.AGENT_MODEL_BASE_URL || !id || env[FAUX_ENV]) return undefined;
+  try {
+    modelGatewayBase(env.AGENT_MODEL_BASE_URL);
+  } catch {
+    return undefined;
+  }
+  return gatewayWire(await catalogPrices(), id, undefined) === "anthropic-messages" ? { provider: MODEL_PROVIDER, modelId: id } : undefined;
+}
+
+/** The price set for `id` as a harness's own model (`AGENT_MODEL_CODEX_PRICE` where AGENT_MODEL_CODEX is `id`), or undefined. */
+const harnessPrice = (env: NodeJS.ProcessEnv, id: string): string | undefined => Object.values(HARNESS_MODEL_ENV).map((name) => (env[name] === id ? env[`${name}_PRICE`] : undefined)).find(Boolean);
+
 /** The price of each gateway model of `byTier` (its tiers' models, `namedBy` the provider a ref named), in USD per million
- *  input, output, cache-read and cache-write tokens: a tier's own price (`AGENT_MODEL_FAST_PRICE`,
+ *  input, output, cache-read and cache-write tokens: a harness's own model takes its own price (`AGENT_MODEL_CODEX_PRICE`,
+ *  HARNESS_MODEL_ENV), a tier's own price (`AGENT_MODEL_FAST_PRICE`,
  *  `AGENT_MODEL_STRONG_PRICE`) goes with its model, else the default's (`AGENT_MODEL_PRICE`); a model two tiers share
  *  takes the default's. With none set, pi-ai's catalog prices it (catalogPrice), from a metered entry alone: a $0 one (a
  *  plan's, a free tier's) never prices it (#2339). An id with no price
@@ -597,7 +626,7 @@ async function gatewayPrices(env: NodeJS.ProcessEnv, byTier: ReadonlyMap<Tier, M
   const prices = new Map<string, { given: string | undefined; named: string | undefined }>();
   for (const tier of ["default", "fast", "strong"] as const) {
     const id = byTier.get(tier)?.modelId;
-    if (id !== undefined && !prices.has(id)) prices.set(id, { given: (tier !== "default" && env[`${TIER_ENV[tier]}_PRICE`]) || env.AGENT_MODEL_PRICE || undefined, named: namedBy.get(tier) });
+    if (id !== undefined && !prices.has(id)) prices.set(id, { given: harnessPrice(env, id) || (tier !== "default" && env[`${TIER_ENV[tier]}_PRICE`]) || env.AGENT_MODEL_PRICE || undefined, named: namedBy.get(tier) });
   }
   const catalog = listed ?? ([...prices.values()].some((price) => price.given === undefined) ? await catalogPrices() : new Map<string, Listed[]>());
   const out = new Map<string, ModelCost>();
@@ -614,13 +643,16 @@ async function gatewayPrices(env: NodeJS.ProcessEnv, byTier: ReadonlyMap<Tier, M
 }
 
 /** The run's model and pi-ai's catalog that prices it, where its harness's model is chosen on its wire's own settings (its
- *  entry's onWire: claude-agent's, never the gateway's; an OpenAI model reached through OpenRouter alone, which needs no
+ *  entry's onWire: claude-agent's, the gateway's only as its Claude default (gatewayClaudeModel); an OpenAI model reached through OpenRouter alone, which needs no
  *  OpenAI key: provider.ts modelOn). Anywhere else, the run's usual models (runModels). Shared by the per-run process
  *  (app.ts) and the store's launch resolution (runModelRef), so there is one copy. */
 export async function wireModels(entry: HarnessEntry, env: NodeJS.ProcessEnv, ref: string | undefined) {
   const choice = await entry.model(env, ref, true);
   if (!choice) throw new Error(`${entry.id} does not run here.`);
   if ("why" in choice) throw new Error(choice.why);
+  // The gateway's Claude model (claude-agent's default behind it: gatewayClaudeModel) is priced and keyed as runModels
+  // prices the gateway's models, pinned to the id chosen here.
+  if (choice.model.provider === MODEL_PROVIDER) return runModels(env, { pinned: choice.model as ModelRef }, ["default"], entry.id);
   return { models: await providerModels(env, { ollama: ollamaTagsOf([choice.model as ModelRef]) }), model: choice.model as ModelRef | undefined, byTier: new Map([["default", choice.model]]), unpriced: routersOf([choice.model as ModelRef]) };
 }
 
@@ -816,6 +848,47 @@ export async function catalogPrices(): Promise<Map<string, Listed[]>> {
     listed.push({ provider: model.provider, cost: { input, output, cacheRead, cacheWrite, ...(tiers ? { tiers } : {}) }, ...(model.thinkingLevelMap ? { thinkingLevelMap: model.thinkingLevelMap } : {}) });
   }
   return out;
+}
+
+/** The providers pi-ai's `catalog` (catalogPrices') lists `id` under (each tail of it, the whole id to its last segment,
+ *  in either version form) when none of them is `harness`'s catalog vendor or one of its providers (HARNESS_CATALOG_VENDOR: openai, and
+ *  openai-codex): a model the harness's own catalog has no metadata for. Empty for a harness with no catalog vendor, a
+ *  model listed under its vendor, and an id the catalog does not list (a gateway's own alias, which may be anything). */
+export function catalogMissOf(catalog: ReadonlyMap<string, readonly Listed[]>, harness: string, id: string): string[] {
+  const vendor = Object.hasOwn(HARNESS_CATALOG_VENDOR, harness) ? HARNESS_CATALOG_VENDOR[harness]! : undefined;
+  if (vendor === undefined) return [];
+  // pi-ai keys some entries by a vendor-prefixed id (google/gemma-3-27b-it): each tail of the id is looked up, the whole
+  // id, a gateway's longer one around it, and the last segment.
+  const segments = id.split("/");
+  const tails = segments.map((_, at) => segments.slice(at).join("/"));
+  const providers = [...new Set(tails.flatMap((tail) => [tail, ...flippedForms(tail)]).flatMap((form) => catalog.get(form) ?? []).map((entry) => entry.provider))];
+  return providers.some((provider) => provider === vendor || provider.startsWith(`${vendor}-`)) ? [] : providers;
+}
+
+/** A save's warning reason for a model a harness's own catalog has no metadata for (catalogMissWarning). */
+export const FALLBACK_METADATA = "fallback_metadata";
+
+/** A save's warning for an agentic revision on `harness` whose model (`ref`, else the one its run takes here: hostModel)
+ *  the harness's own catalog has no metadata for (catalogMissOf). Its runs start, on the harness's fallback metadata, as
+ *  codex itself says ("Defaulting to fallback metadata; this can degrade performance and cause issues"), so this warns and
+ *  never refuses. Undefined for any other model, harness, or no model at all. */
+export async function catalogMissWarning(env: NodeJS.ProcessEnv, harness: string, ref: string | undefined): Promise<InputIssue | undefined> {
+  if (!Object.hasOwn(HARNESS_CATALOG_VENDOR, harness)) return undefined;
+  const id = ref ?? hostModel(env, "default", harness);
+  if (!id) return undefined;
+  if (!catalogMissOf(await catalogPrices(), harness, id).length) return undefined;
+  const label = harnessOf(env, harness)?.label ?? harness;
+  const vendor = HARNESS_CATALOG_VENDOR[harness]!;
+  const own = Object.hasOwn(HARNESS_MODEL_ENV, harness) ? HARNESS_MODEL_ENV[harness] : undefined;
+  const fix = ref === undefined && own
+    ? `Set ${own} where AgentRun starts to a model pi-ai lists under ${vendor}, or name one in definition.model.`
+    : `Name a model pi-ai lists under ${vendor} in definition.model.`;
+  return {
+    field: ref === undefined ? "definition.harness" : "definition.model",
+    reason: FALLBACK_METADATA,
+    message: `${label}'s own model catalog has no metadata for ${id}, a model pi-ai lists under other vendors than ${vendor}: ${label} runs it on fallback metadata, which can degrade performance and cause issues.`,
+    fix,
+  };
 }
 
 /** A gateway model's thinking levels in `catalog` (catalogPrices'), by its own id (the last segment of `id`) in either

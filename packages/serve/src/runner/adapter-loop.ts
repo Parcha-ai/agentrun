@@ -89,7 +89,7 @@ import { metaTools } from "./meta-tools.js";
 import { Fenced } from "../store/index.js";
 import { answerAsServed } from "../answer-json.js";
 import type { ClaimMcp } from "./mcp-run.js";
-import { type RequestFigures, reserveFor, stepAndAnswerFor, wrappingUp, wrapUpText } from "../wrap-up.js";
+import { inFlightAt, type RequestFigures, reserveFor, stepAndAnswerFor, type WrapUpRead, wrappingUp, wrapUpTaken, wrapUpText } from "../wrap-up.js";
 import { LEARNED_CARD_FIELDS, LEARNED_CLIP, LEARNED_WORKFLOW_TOOL, learnedApprovedTools } from "../learned-workflow.js";
 import { failedRecord, LEARNED_ALLOWED, LEARNED_NODES, learnedCallRan, refusedRecord } from "../learned-nodes.js";
 import { warnHoldShort } from "../print.js";
@@ -467,6 +467,9 @@ export type AdapterRun = PiRun & {
    *  runner's close cuts the tool hosts' release (LoopDeps.releaseBy: its window less its reserve), or, with no close,
    *  at the release's own bound from then (releaseBoundMs). Absent where no loop gave one. */
   readonly endCut?: () => AbortSignal;
+  /** The runner's fence on the claim (LoopDeps.stillHolds): the spec's holds sweep the run's scratch at its end only
+   *  while it says held (spec-holds.ts). Absent where no loop gave one: nothing is swept. */
+  readonly stillHolds?: () => boolean | Promise<boolean>;
   /** LoopDeps.handBack: a request the run needs refused because the runner is closing hands the run back to resume
    *  (claim-secrets.ts: the plan's renewal). Absent where no loop gave one. */
   readonly handBack?: () => Promise<void>;
@@ -561,7 +564,7 @@ const DELIVER_NOW_MS = 5_000;
 const WRAP_UP_OFFER_MS = 30_000;
 /** A server note a request may carry: the replaced computer's (no field), where the computer reaches (`reach`), where
  *  the run's files are (`files`), the cap's wrap-up (`cap`) or the free limit's (`freeLimit`). */
-type ServerNote = { words: string; reach?: true; files?: true; cap?: { leftUsd: number; capUsd: number }; freeLimit?: number };
+type ServerNote = { words: string; reach?: true; files?: true; cap?: { leftUsd: number; capUsd: number; nonePriced?: true }; freeLimit?: number };
 
 /** A note the model was told (it begins with SERVER_NOTE_LABEL) as the server's row for it says it: the words after the
  *  label, their first letter a capital, since the row is the server's already ("AgentRun: …", timeline.ts CAP_WRAPUP). */
@@ -1970,6 +1973,9 @@ function adapterLoop(specOf: (claim: Claim, run: AdapterRun) => AdapterRunSpec |
         let specKnown = false;
         /** The root a phase is making, awaited before the owed writes are read. */
         let rootMaking: Promise<unknown> | undefined;
+        /** The phases still being written: a spec that fails waits for them, so its end lands after them, on the root the
+         *  first made (a computer that could not start says why on a phase the moment before). */
+        const phaseWrites = new Set<Promise<void>>();
         harness = await Harness.open(gate.journal, {
           models: () => unsentWhile(models, leftForNextClaim), registry, settings: () => ({ restartLimit, retry: { ...retry, ...specNow?.retry }, stream }), onReport: () => {},
           // A tool host's onConversation, in each agent conversation's creating commit (the spec's, once it is known: the
@@ -2046,13 +2052,13 @@ function adapterLoop(specOf: (claim: Claim, run: AdapterRun) => AdapterRunSpec |
             admit: async (request) => (await decisionsOf()).admit(request),
             settle: async (id, settled) => (await decisionsOf()).settle(id, settled),
             spentUsd: () => (decisionsReady ? decisionsReady.spentUsd() : earlierDecisions),
-            heldUsd: () => decisionsReady?.heldUsd() ?? 0,
+            heldUsd: (flying) => decisionsReady?.heldUsd(flying) ?? 0,
           },
           paid: {
             admit: async (request) => (await paidOf()).admit(request),
             settle: async (id, usd, options) => (await paidOf()).settle(id, usd, options),
             spentUsd: () => (paidReady ? paidReady.spentUsd() : earlierPaid),
-            heldUsd: () => paidReady?.heldUsd() ?? 0,
+            heldUsd: (flying) => paidReady?.heldUsd(flying) ?? 0,
           },
           // Lazy, as main's process takes them (portModels(() => sessionPort?.(...))): a spec takes them at its build, and
           // each request reads the session's port then, there once the session is open.
@@ -2071,7 +2077,7 @@ function adapterLoop(specOf: (claim: Claim, run: AdapterRun) => AdapterRunSpec |
         const phasing = harness;
         const phase = (summary: string): void => {
           const data = { summary, at: Date.now() };
-          void (async () => {
+          const write = (async () => {
             if (!rootMade && !(await phasing.conversation(ROOT_CONVERSATION_ID, context)) && !rootMade) {
               phasesBeforeRoot.push(data);
               rootMaking = phasing.root(context);
@@ -2086,6 +2092,8 @@ function adapterLoop(specOf: (claim: Claim, run: AdapterRun) => AdapterRunSpec |
             }
             await phasing.commit((tx) => tx.appendEntry(ROOT_CONVERSATION_ID, { kind: HOST_PHASE, data }), context);
           })().catch((error: unknown) => console.warn(`[runner] a phase row was not written: ${said(error)}`));
+          phaseWrites.add(write);
+          void write.finally(() => phaseWrites.delete(write));
         };
         phaseNow = phase;
         leftForNextTurn = false;
@@ -2094,7 +2102,7 @@ function adapterLoop(specOf: (claim: Claim, run: AdapterRun) => AdapterRunSpec |
           if (passGate.sealed) return;
           passGate.expect(writesEntry(kind, test), { run: { summary } }).catch(() => undefined);
         };
-        const runOf: AdapterRun = { harness, registry, setModels: (given) => (models = given), ledger, redact: deps.redact, signal: deps.signal, stopped: AbortSignal.any([deps.signal, stopAbort.signal]), phase, rowSummaryOn, ...(deps.incarnation ? { incarnation: deps.incarnation } : {}), ...(deps.handBack ? { handBack: deps.handBack } : {}), endCut };
+        const runOf: AdapterRun = { harness, registry, setModels: (given) => (models = given), ledger, redact: deps.redact, signal: deps.signal, stopped: AbortSignal.any([deps.signal, stopAbort.signal]), phase, rowSummaryOn, ...(deps.incarnation ? { incarnation: deps.incarnation } : {}), ...(deps.handBack ? { handBack: deps.handBack } : {}), ...(deps.stillHolds ? { stillHolds: deps.stillHolds } : {}), endCut };
         // The spec, its MCP claim step among it (mcpForClaim, before the session opens). A refusal there ends the run in its
         // words with nothing sent; a claim lost during its refresh ends the loop with nothing more written. A claim the spec
         // refuses (ClaimRefused: a handed sign-in that won't read back) ends the run in its words too.
@@ -2112,7 +2120,9 @@ function adapterLoop(specOf: (claim: Claim, run: AdapterRun) => AdapterRunSpec |
           if (stopReason?.kind === "command") return await writeEnd(harness, await harness.root(context), gate, stopEnd(stopReason.cancel), [stopReason.commandId]);
           // A spec that failed after a phase made the run's root (its computer's image build failed): the end goes on that
           // root with why (said: cut of every secret the runner holds), as run()'s catch writes it once the session's root
-          // is known, so the timeline keeps the phase row and reads the failure after it.
+          // is known, so the timeline keeps the phase row and reads the failure after it. Every phase said before the
+          // failure is written first, the root it makes with it (each one's own catch keeps a failed write from throwing).
+          await Promise.all([...phaseWrites]);
           await rootMaking?.catch(() => undefined);
           if (rootMade && claim.from !== "parked" && !gate.sealed && !deps.signal.aborted) {
             const ended = await writeEnd(harness, await harness.root(context), gate, { state: "failed", summary: said(error) }, []).catch(() => undefined);
@@ -2457,10 +2467,10 @@ function adapterLoop(specOf: (claim: Claim, run: AdapterRun) => AdapterRunSpec |
             data = { words: rowWords(told.words), ...(told.files ? { files: true } : {}), ...(told.reach ? { reach: true } : {}) };
             what = told.files ? "the computer files note's row" : told.reach ? "the computer reach note's row" : "the replaced computer's note row";
           } else {
-            const { leftUsd, capUsd } = told.cap;
+            const { leftUsd, capUsd, nonePriced } = told.cap;
             if (toldAt(capUsd)) return undefined;
             toldCaps.push(capUsd);
-            data = { words: rowWords(told.words), leftUsd, capUsd };
+            data = { words: rowWords(told.words), leftUsd, capUsd, ...(nonePriced ? { nonePriced } : {}) };
             what = "the wrap-up's row";
           }
           return async () => {
@@ -2483,10 +2493,18 @@ function adapterLoop(specOf: (claim: Claim, run: AdapterRun) => AdapterRunSpec |
           const decided = ledger.decisions.spentUsd();
           const paidSpent = ledger.paid.spentUsd();
           const rest = capNote.restUsd;
-          // The model session's requests in flight, at what is held for each (as the cap reads a flight); unknown gives none.
-          const inFlight = bookingNow?.heldUsd();
           const capUsd = capNow();
           if (!config || !capModel) return undefined;
+          // What the run keeps back to answer, priced on this request (wrap-up.ts reserveFor).
+          const reserveUsd = reserveOf(figuresOf(model, asked));
+          // What is out as the tools' gate counts it (wrap-up.ts inFlightAt, wrapUpTaken): the model session's requests in
+          // flight and the decisions' and paid calls' still out, one pool, each at the lesser of its hold and that reserve,
+          // plus one reserve for the conversation waiting while any is out, never more than their holds; a step that stays
+          // held (hold-only or pending) at its hold. Unknown gives none.
+          const pool: number[] = [];
+          const into = (holdsUsd: readonly number[]): number => (pool.push(...holdsUsd), 0);
+          const stays = bookingNow?.heldUsd(into);
+          const inFlight = stays == null ? stays : stays + ledger.decisions.heldUsd(into) + ledger.paid.heldUsd(into) + inFlightAt(pool, reserveUsd);
           // The free-model limit's wrap-up (free.ts): the same note and offer, one per run and limit, on a request of a free
           // model. The dollar cap's note, when it is due on this request, goes first: one note per request, and it is told
           // once, so the free one waits for the next request (or never comes, the run having answered).
@@ -2500,9 +2518,9 @@ function adapterLoop(specOf: (claim: Claim, run: AdapterRun) => AdapterRunSpec |
           };
           if (capUsd === undefined || toldAt(capUsd) || sessionSpent == null || decided === null || paidSpent === null || rest === null || inFlight == null) return freeNote();
           const spentUsd = sessionSpent + decided + paidSpent + rest;
-          // The tools' gate counts a request in flight at its hold (sessionSpendOf), so the note counts it the same: it never
-          // comes later than the gate's first refusal.
-          const heldUsd = inFlight + ledger.decisions.heldUsd() + ledger.paid.heldUsd();
+          // The note counts what is out as the tools' gate does (wrapUpTaken), so it never comes later than the gate's first
+          // refusal.
+          const heldUsd = inFlight;
           const due = noteFor(pricedOf(model, asked), { capUsd, spentUsd, heldUsd, costs: capNote.costs, told: false });
           // The two wrap-ups read as one story: the note tells the model what is left; once what the run keeps back to
           // answer (wrap-up.ts reserveFor) no longer fits, its tools stop. So the note comes due on that same rule too, if
@@ -2510,10 +2528,13 @@ function adapterLoop(specOf: (claim: Claim, run: AdapterRun) => AdapterRunSpec |
           // first refusal. The rule's figure here is the run's spend and holds as they stand at this take, and this request's
           // own reserve. (The gate's reader, wrapUp, reads the records at each call and is async; a reading kept from an
           // admission would count that request's own hold as taken after it answered.)
-          const atLine = wrappingUp(capUsd, spentUsd + heldUsd, reserveOf(figuresOf(model, asked)));
+          const atLine = wrappingUp(capUsd, spentUsd + heldUsd, reserveUsd);
           const leftUsd = capUsd - spentUsd - heldUsd;
-          const note = due ?? (atLine ? { words: wrapUpWords(leftUsd, capNote.costs.length === 0), leftUsd } : undefined);
-          return note ? { words: note.words, cap: { leftUsd: note.leftUsd, capUsd } } : freeNote();
+          // Before anything is priced the note tells the budget, not a finish (wrapUpWords nonePriced, the rule's words as
+          // its own): its row says so, and the run's wind-down (run-view.ts windDownOf) never counts it.
+          const nonePriced = capNote.costs.length === 0;
+          const note = due ?? (atLine ? { words: wrapUpWords(leftUsd, nonePriced), leftUsd } : undefined);
+          return note ? { words: note.words, cap: { leftUsd: note.leftUsd, capUsd, ...(nonePriced ? { nonePriced: true as const } : {}) } } : freeNote();
         };
         // The rule before a side effect for every paid model request, on the path every adapter's requests take: the
         // booking writes the request's record, then awaits request_start before the request leaves, so the flush here
@@ -2582,28 +2603,31 @@ function adapterLoop(specOf: (claim: Claim, run: AdapterRun) => AdapterRunSpec |
         // of this claim, and a replay the gate refuses makes none, so it is opened here for the cut alone, never read as free.
         const toolsAtOpen = sessionSpendOf(await sessions.read(TOOL_SESSION));
         if (spec.runCap && toolsAtOpen.turns.some((turn) => !toolsAtOpen.answered.has(turn))) await paidOf();
-        // The cap's wrap-up (wrap-up.ts wrappingUp): what every session of the run has taken as the cap counts it, its
-        // spend and each request or paid step still out at its hold and bound, read from the run's records at each call. A
-        // hold-only step still open (a browser session's reserve) is no spend in its records, but the cap holds it in
-        // flight: it counts at its hold too. One a lost claim left open was given back at this claim's open (bookCut).
-        // Its answer is the words a call reads once the run wraps up (wrap-up.ts wrapUpText), with the cap it was judged
-        // under (read once, before the spend reads it awaits: a raise landing meanwhile is the next call's), undefined while
-        // it does not.
+        // A decision an earlier claim admitted and never saw answered is booked the same way, cut at its hold, before the
+        // wrap-up reads it: its session too opens only for a decision of this claim, and a learned workflow the lost claim
+        // was in may hand the run back to the model with none, which would leave it read as a request still in flight.
+        const decisionsAtOpen = sessionSpendOf(await sessions.read(DECISION_SESSION));
+        if (spec.runCap && decisionsAtOpen.turns.some((turn) => !decisionsAtOpen.answered.has(turn))) await decisionsOf();
+        // The cap's wrap-up (wrap-up.ts wrappingUp): what every session of the run has taken (wrapUpTaken), read from the
+        // run's records at each call: its spend, each request in flight in any of its sessions at the lesser of its hold and
+        // the reserve, a step that stays held at its hold (a hold-only step still open, a browser session's reserve, is no
+        // spend in its records, but the cap holds it; a pending paid step). One a lost claim left open was given back or
+        // booked cut at this claim's open (bookCut, the paid and decision cuts above). Its answer is the words a call reads once the run wraps up (wrap-up.ts wrapUpText), with the cap it was
+        // judged under (read once, before the spend reads it awaits: a raise landing meanwhile is the next call's),
+        // undefined while it does not.
         const wrapUpAt = async (): Promise<{ words: string; capUsd: number } | undefined> => {
           // A run whose spec gives no cap (no runCap) has none to wrap up at, as overCap reads it.
           if (!spec.runCap) return undefined;
           const capUsd = capNow();
           if (capUsd === undefined) return undefined;
-          // What was spent beside the run on its behalf counts as taken, as its sessions' spend does.
-          let taken: number | null = await besideNow();
-          for (const key of await sessions.keys()) {
-            const read = sessionSpendOf(await sessions.read(key));
-            const reserved = [...read.openHolds].reduce((sum, turn) => sum + (read.held.get(turn) ?? 0), 0);
-            taken = taken === null || read.spentUsd === null ? null : taken + read.spentUsd + reserved;
-          }
           // What the run keeps back to answer, priced on the main model's last request admitted on this claim (its next one
           // is priced at least as high): none yet, no wrap-up, as no tool call comes before a request.
-          if (!wrappingUp(capUsd, taken, reserveOf(capNote.lastFigures))) return undefined;
+          const reserveUsd = reserveOf(capNote.lastFigures);
+          // What was spent beside the run on its behalf counts as taken, as its sessions' spend does.
+          const beside = await besideNow();
+          const reads: WrapUpRead[] = [];
+          for (const key of await sessions.keys()) reads.push({ read: sessionSpendOf(await sessions.read(key)) });
+          if (!wrappingUp(capUsd, wrapUpTaken(reads, beside, reserveUsd), reserveUsd)) return undefined;
           // A cap below what the model needs for one more step and an answer is named in the words, by the same rule.
           return { words: wrapUpText(capUsd, capNote.lastModel, stepAndAnswerFor(capNote.lastFigures, (step0Usd) => typicalCost(capNote.costs, step0Usd)), capNote.lastEffort), capUsd };
         };

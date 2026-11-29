@@ -100,7 +100,7 @@ test("padding of every encoding of a terminal sequence's parts that the matcher 
     const kr10 = !redactedAnswer(run, [value]).includes(tail) && !redactedCall(run, [value], 100_000).includes(tail);
     if (!kr9 || !kr10) failed.push(`${shape.id}:${kr9 ? "" : " kr-9"}${kr10 ? "" : " kr-10"}`);
   }
-  assert.equal(read, every ? 8486 : SAMPLE);
+  assert.equal(read, every ? 12483 : SAMPLE);
   assert.deepEqual(failed, []);
 });
 

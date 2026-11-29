@@ -295,13 +295,18 @@ function ownPart(read: Compact, mirrored: (request: { mirrors?: Mirror }) => boo
   return unpriced || !pricer.ready ? own : counted(own.session, own.counts, pricer, new Float64Array(USAGE_FIELDS));
 }
 
+/** Running under Bun (the compiled agentrun-import binary, scripts/build-binary.mjs): the read pool's workers are separate
+ *  files a compiled binary does not hold, and Bun 1.3 can crash as it ends workers, so a read there takes no pool and
+ *  reads on its own thread, with the same totals. */
+const IN_BUN = process.versions.bun !== undefined;
+
 /** Every session of `sources` under `home`, as totals, sorted by key. */
 export async function parseHome(home: string, { sources = SOURCES, readers = READERS, state, catalog, calculateCost, env, failures, requests, threads: asked, readAhead = readAheadBytes(), workerOldMb = OLD_MB }: ParseOptions = {}): Promise<SessionTotals[]> {
   if (asked !== undefined && (!Number.isSafeInteger(asked) || asked < 1 || asked > MOST_THREADS)) throw new RangeError(`threads: a whole number from 1 to ${MOST_THREADS}, not ${asked}`);
   if (!(readAhead >= 0)) throw new RangeError(`readAhead: a number of bytes, 0 or more, not ${readAhead}`);
   if (!Number.isSafeInteger(workerOldMb) || workerOldMb < MIN_OLD_MB) throw new RangeError(`workerOldMb: a whole number of MB, at least ${MIN_OLD_MB}, not ${workerOldMb}`);
   const threads = asked ?? defaultThreads(undefined, undefined, readAhead, workerOldMb);
-  const pool = !state && readers === READERS && threads > 1 ? new ReadPool(threads, readAhead, workerOldMb) : undefined;
+  const pool = !state && readers === READERS && threads > 1 && !IN_BUN ? new ReadPool(threads, readAhead, workerOldMb) : undefined;
   try {
   let prices: Promise<Catalog | undefined> | undefined;
   const priceWith = () => (catalog === false ? Promise.resolve(undefined) : catalog ? Promise.resolve(catalog) : (prices ??= builtinCatalog()));

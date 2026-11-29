@@ -359,7 +359,7 @@ test("fails closed: a scrub that answers ok:false, or throws, fails the whole ex
 });
 
 test("fails closed on its read-back: a cut pass that leaves a known format or a held value in the document (a scrub that cut nothing) fails the export", async () => {
-  const blind = async (text) => ({ ok: true, text, cuts: [], counts: {} });
+  const blind = async (text) => ({ ok: true, text, cuts: [], counts: {}, dumps: [] });
   await assert.rejects(build({ scrub: blind }), ExportFailed);
 });
 
@@ -494,6 +494,154 @@ test("LVI: a read of an unrelated file, or a command that is no read or dump, is
     assert.deepEqual(cutsAt(doc, "/rows/1/tool_result_preview"), [], `${name}: ${JSON.stringify(doc.cuts)}`);
     assert.equal(doc.rows[1].tool_result_preview, output, name);
   }
+});
+
+// A dump's values said again elsewhere in the run: the model's final answer quoting the call's output, and the person's
+// own message that wrote the file (its row, the run's title, inputs/message.md). The dump's cut drops the call's output
+// whole, by its command; the same values anywhere else in the bundle are carried no more than the dump is.
+test("values a dump cut drops are carried nowhere in the bundle: not in the answer that repeats them, nor in the message that wrote them", async () => {
+  const [one, two] = [`dumA${hex("echo-one", 14)}`, `dumB${hex("echo-two", 14)}`];
+  const output = `APP_SEED_A=${one}\nAPP_SEED_B=${two}`;
+  const message = `Run printf 'APP_SEED_A=${one}\\nAPP_SEED_B=${two}\\n' > .env.local, then cat .env*`;
+  const answer = `The tool said: APP_SEED_A=${one} APP_SEED_B=${two}`;
+  const { rows, calls } = callRows("Bash", { command: "cat .env*" }, output);
+  const row = (id, kind, text) => ({ ...rows[0], id, kind, summary: text, text, tool_name: null, tool_use_id: null, tool_input_preview: null });
+  const [said, answered] = [row("said", "message", message), row("answered", "final_answer", answer)];
+  const base = readsOf({ rows: [said, ...rows, answered], calls: [said, ...calls, answered] });
+  const reads = {
+    ...base,
+    view: async () => ({ ...(await base.view()), title: message, result: { output: null, final_answer: answer } }),
+    files: async () => ({ files: [textFile("inputs/message.md", message)], truncated: false }),
+  };
+  const { doc, body } = await exported(reads);
+  assert.deepEqual(cutsAt(doc, "/rows/2/tool_result_preview").map((cut) => cut.kind), ["dump"], JSON.stringify(doc.cuts));
+  const carried = ["/run/title", "/run/result/final_answer", "/rows/0/text", "/rows/3/text", "/files/0/content"].filter((at) => {
+    const value = valueAt(doc, at);
+    return typeof value === "string" && (value.includes(one) || value.includes(two));
+  });
+  assert.deepEqual(carried, []);
+  assert.ok(!body.includes(one) && !body.includes(two));
+});
+
+/** The reads of a run whose call ran `command` and printed `output`, then answered `answer`. */
+const dumpThenAnswer = (command, output, answer) => {
+  const { rows, calls } = callRows("Bash", { command }, output);
+  const answered = { ...rows[0], id: "answered", kind: "final_answer", summary: answer, text: answer, tool_name: null, tool_use_id: null, tool_input_preview: null };
+  const base = readsOf({ rows: [...rows, answered], calls: [...calls, answered] });
+  return { ...base, view: async () => ({ ...(await base.view()), result: { output: null, final_answer: answer } }) };
+};
+
+// A dumped value whose name is a key's (secret-name.ts keyShaped) is held bare too: an answer that names it in other
+// words than its assignment does not carry it.
+test("a dumped value whose name is a key's is cut where the answer says it bare: \"the token is <v>\"", async () => {
+  const token = `tokv${hex("echo-token", 20)}`;
+  const answer = `Found it: the token is ${token}.`;
+  const { doc, body } = await exported(dumpThenAnswer("env", `HOME=/root\nAPP_TOKEN=${token}`, answer));
+  assert.deepEqual(cutsAt(doc, "/rows/1/tool_result_preview").map((cut) => cut.kind), ["dump"], JSON.stringify(doc.cuts));
+  assert.ok(!body.includes(token), "the token is carried");
+  assert.equal(valueAt(doc, "/rows/2/text"), "Found it: the token is [redacted:held-value].");
+});
+
+// Over-cut control: a dumped value whose name is no key's is held only as its assignment, so the same text alone
+// elsewhere ("/bin/bash", a working folder) is carried as it was.
+test("a dumped value whose name is no key's is not cut where it stands alone: an answer saying /bin/bash keeps it (control)", async () => {
+  const answer = "It runs /bin/bash in /workspace/project.";
+  const { doc } = await exported(dumpThenAnswer("env", "PWD=/workspace/project\nSHELL=/bin/bash\nTERM=xterm-256color", answer));
+  assert.deepEqual(cutsAt(doc, "/rows/1/tool_result_preview").map((cut) => cut.kind), ["dump"], JSON.stringify(doc.cuts));
+  assert.equal(valueAt(doc, "/rows/2/text"), answer);
+  assert.equal(valueAt(doc, "/run/result/final_answer"), answer);
+  assert.deepEqual(doc.cuts.filter((cut) => cut.at !== "/rows/1/tool_result_preview" && cut.at !== "/rows/1/summary"), []);
+});
+
+// A dumped value with spaces in it: unquoted, it runs to the end of its line, so the whole value is held (bare, where
+// the name is a key's), not its first word; quoted, it is what the quotes hold.
+test("a dumped key's value with spaces in it is cut whole where the answer repeats it, unquoted or quoted: APP_TOKEN=alpha beta gamma", async () => {
+  for (const printed of ["alpha beta gamma", "alpha beta gamma  ", '"alpha beta gamma"', "'alpha beta gamma'"]) {
+    const answer = "Observed: alpha beta gamma";
+    const { doc, body } = await exported(dumpThenAnswer("env", `HOME=/root\nAPP_TOKEN=${printed}\nTERM=xterm`, answer));
+    assert.deepEqual(cutsAt(doc, "/rows/1/tool_result_preview").map((cut) => cut.kind), ["dump"], `${printed}: ${JSON.stringify(doc.cuts)}`);
+    assert.equal(valueAt(doc, "/rows/2/text"), "Observed: [redacted:held-value]", printed);
+    assert.ok(!body.includes("beta gamma"), `${printed}: the value is carried`);
+  }
+});
+
+// A listing's line is one assignment: a value holding ` NAME=` runs on to the end of its line, so `abc def=ghi` is held
+// whole, not `abc` (under the shortest value held) and `def=ghi` beside it.
+test("a dumped key's value holding a blank and NAME= is cut whole where the answer repeats it: APP_TOKEN=abc def=ghi on its own line", async () => {
+  const answer = "Observed: abc def=ghi";
+  const { doc, body } = await exported(dumpThenAnswer("env", "HOME=/root\nAPP_TOKEN=abc def=ghi\nTERM=xterm", answer));
+  assert.deepEqual(cutsAt(doc, "/rows/1/tool_result_preview").map((cut) => cut.kind), ["dump"], JSON.stringify(doc.cuts));
+  assert.equal(valueAt(doc, "/rows/2/text"), "Observed: [redacted:held-value]");
+  assert.ok(!body.includes("def=ghi"), "the value is carried");
+});
+
+// A process listing (`ps eww`) prints a process's environment after its command, its assignments one after another on
+// one line: a key's value there is held alone too, ended before the next blank and NAME=, and cut where the answer says it.
+test("a key's value a process listing prints beside other assignments on one line is cut where the answer says it: ps eww", async () => {
+  const token = `tokv${hex("ps-token", 20)}`;
+  const answer = `Observed: ${token}`;
+  const output = `    PID TTY      STAT   TIME COMMAND\n      1 ?        Ss     0:00 node app.js APP_TOKEN=${token} SHELL=/bin/bash`;
+  const { doc, body } = await exported(dumpThenAnswer("ps eww", output, answer));
+  assert.deepEqual(cutsAt(doc, "/rows/1/tool_result_preview").map((cut) => cut.kind), ["dump"], JSON.stringify(doc.cuts));
+  assert.ok(!body.includes(token), "the token is carried");
+  assert.equal(valueAt(doc, "/rows/2/text"), "Observed: [redacted:held-value]");
+});
+
+// A listing flattened onto one line (the run's title) prints its assignments one after another: there each value ends
+// before the next blank and NAME=, so a key's value is held alone and cut where a message says it.
+test("a key's value in a run's title made of a transcript is cut where a message says it: its value ends before the next NAME=", async () => {
+  const token = `tokv${hex("title-token", 20)}`;
+  const title = `Say: Here is what I ran. $ printenv HOME=/root APP_TOKEN=${token} SHELL=/bin/sh $ ls…`;
+  const said = `The token was ${token}.`;
+  const message = { id: "said", timestamp: AT, created_at: AT, kind: "message", summary: said, text: said, tool_name: null, tool_use_id: null, tool_status: null, tool_input_preview: null, tool_result_preview: null };
+  const base = readsOf({ rows: [message] });
+  const { doc, body } = await exported({ ...base, view: async () => ({ ...(await base.view()), title }) });
+  assert.deepEqual(doc.cuts.filter((cut) => cut.at === "/run/title").map((cut) => cut.kind), ["dump"], JSON.stringify(doc.cuts));
+  assert.ok(!body.includes(token), "the token is carried");
+  assert.equal(valueAt(doc, "/rows/0/text"), "The token was [redacted:held-value].");
+});
+
+// Over-cut control: a spaced value whose name is no key's is held only as its assignment, so the words alone elsewhere
+// are carried as they were.
+test("a dumped value with spaces whose name is no key's is not cut where it stands alone: GREETING=hello there (control)", async () => {
+  const answer = "The greeting says hello there to everyone.";
+  const { doc } = await exported(dumpThenAnswer("env", "HOME=/root\nGREETING=hello there\nTERM=xterm", answer));
+  assert.deepEqual(cutsAt(doc, "/rows/1/tool_result_preview").map((cut) => cut.kind), ["dump"], JSON.stringify(doc.cuts));
+  assert.equal(valueAt(doc, "/rows/2/text"), answer);
+  assert.deepEqual(doc.cuts.filter((cut) => cut.at !== "/rows/1/tool_result_preview" && cut.at !== "/rows/1/summary"), []);
+});
+
+// A dumped value said again beside its dump, split by a space: the string holds it where the read-back would find it,
+// so the second pass cuts it and the export reads back clean, as it does a repeat written whole. Holding it there names
+// the listing's cut held (a held value outranks a dump), so neither shows.
+test("a dumped key's value repeated in two pieces after a later prompt in the dump's own string is cut as a whole repeat is, and the export succeeds", async () => {
+  const token = `tokv${hex("echo-token", 20)}`;
+  const [head, rest] = [token.slice(0, 12), token.slice(12)];
+  const textOf = async (repeat) => {
+    const said = `Here is what I ran:\n$ env\nHOME=/root\nAPP_TOKEN=${token}\n$ echo again\n${repeat}`;
+    const message = { id: "said", timestamp: AT, created_at: AT, kind: "message", summary: said, text: said, tool_name: null, tool_use_id: null, tool_status: null, tool_input_preview: null, tool_result_preview: null };
+    const { doc, body } = await exported(readsOf({ rows: [message] }));
+    assert.ok(!body.includes(head) && !body.includes(rest), `${repeat}: a piece of the token is carried`);
+    return valueAt(doc, "/rows/0/text");
+  };
+  const split = await textOf(`${head} ${rest}`);
+  assert.equal(split, "Here is what I ran:\n$ env\n[redacted:held-value]\n$ echo again\n[redacted:held-value]");
+  assert.equal(split, await textOf(token), "the split repeat is cut as the whole one is");
+});
+
+// A dump that also prints a value the run already holds: the held value names the listing's cut held (a held value
+// outranks a dump), but the listing is still a dump, so its other key's value is held too and cut where the answer
+// repeats it.
+test("a dump holding a value the run already holds still holds its other key's value: the answer repeating it is cut", async () => {
+  const held = `heldv${hex("dump-held", 24)}`;
+  const token = `tokv${hex("dump-unheld", 20)}`;
+  const answer = `Observed: ${token}`;
+  const reads = { ...dumpThenAnswer("env", `HOME=/root\nDB_PASSWORD=${held}\nAPP_TOKEN=${token}`, answer), cut: async () => ({ values: [held] }) };
+  const { doc, body } = await exported(reads);
+  assert.deepEqual(cutsAt(doc, "/rows/1/tool_result_preview").map((cut) => cut.kind), ["held"], JSON.stringify(doc.cuts));
+  assert.ok(!body.includes(held), "the held value is carried");
+  assert.ok(!body.includes(token), "the dumped token is carried");
+  assert.equal(valueAt(doc, "/rows/2/text"), "Observed: [redacted:held-value]");
 });
 
 test("LVI (11-26): a title made of a transcript is cut as one: its env command's output is an env-dump cut at /run/title", async () => {

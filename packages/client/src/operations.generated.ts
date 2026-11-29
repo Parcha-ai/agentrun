@@ -76,7 +76,10 @@ export type Agent = {
   revisions: number;
   archived_at: string | null;
   learning?: {
-    pending: number;
+    on: boolean;
+    pending?: number;
+    reason?: "learning_off";
+    message?: string;
   };
   mcp_pin?: Record<string, {
     tools: Array<{
@@ -333,7 +336,7 @@ export type SecretMeta = {
 
 export type InputIssue = {
   field: string;
-  reason: "missing" | "wrong_type" | "not_allowed" | "not_an_option" | "too_short" | "too_long" | "too_few" | "too_many" | "bad_format" | "duplicate" | "invalid" | "not_set_up_here" | "redirect" | "not_https" | "too_many_tools" | "tools_too_large" | "reserved" | "expired" | "registration_unavailable" | "priced_by_usage";
+  reason: "missing" | "wrong_type" | "not_allowed" | "not_an_option" | "too_short" | "too_long" | "too_few" | "too_many" | "bad_format" | "duplicate" | "invalid" | "not_set_up_here" | "redirect" | "not_https" | "too_many_tools" | "tools_too_large" | "reserved" | "expired" | "registration_unavailable" | "priced_by_usage" | "not_granted" | "fallback_metadata";
   expected?: string;
   message: string;
   fix?: string;
@@ -628,6 +631,7 @@ export type RunError = {
   details?: {
     reason: "server_lost_at_launch" | "server_lost_at_setup";
   };
+  limit?: "usd" | "requests";
 };
 
 export type RunErrorCode = "run_failed" | "moderated" | "agent_not_runnable" | "needs_connection" | "needs_reconnect" | "connection_revoked" | "output_invalid" | "spend_cap_reached" | "wall_clock_timeout" | "input_expired" | "internal" | "computer_unavailable" | "runner_refused";
@@ -914,6 +918,12 @@ export type Run = {
     runs: Array<string>;
     ended_at: string | null;
     deadline_at: string | null;
+    dropped?: Array<{
+      kind: "replay" | "shadow";
+      reason: "no_budget";
+      at: string;
+      detail: string;
+    }>;
   };
   path?: "agent" | "handed_back" | "workflow" | "replay" | "audit" | null;
   workflow?: {
@@ -968,6 +978,7 @@ export type RunCreateInline = {
   };
   hold?: boolean;
   hold_minutes?: number;
+  run_id?: string;
 };
 
 export type ExternalRef = {
@@ -1001,6 +1012,7 @@ export type RunFile = {
 export type MessageCreate = {
   content: string;
   said?: string;
+  learn?: boolean;
   model_key?: string;
   mcp_auth?: Record<string, {
     headers: Record<string, string>;
@@ -1030,13 +1042,29 @@ export type RunCreate = {
   } | ComposioRunBinding>;
   labels?: Record<string, string>;
   workflow_first?: boolean;
-  learning?: "use";
+  learning?: "use" | {
+    settings?: {
+      compile_after?: number;
+      agree_min?: number;
+      alone_min?: number;
+      agree_on?: Array<string>;
+      audit_every?: number;
+      audit_every_later?: number;
+      audit_later_after?: number;
+      hold_window?: number;
+      hold_disagree?: number;
+      stop_window?: number;
+      repick?: boolean;
+      repick_max_chars?: number;
+    };
+  };
   repo?: string;
   archil_disk?: {
     disk_id: string;
   };
   hold?: boolean;
   hold_minutes?: number;
+  run_id?: string;
   trigger_firing?: {
     trigger_id: string;
     firing_id: string;
@@ -1344,6 +1372,7 @@ export type Features = {
     follow_up: boolean;
     steer_workflow_runs: boolean;
     said?: boolean;
+    learn?: boolean;
   };
   timeline: {
     long_poll: boolean;
@@ -1375,6 +1404,8 @@ export type Features = {
   };
   thinking?: Array<string>;
   learning?: "on" | "off";
+  caller_run_id?: boolean;
+  run_learning?: boolean;
   browser_live?: {
     read_only: boolean;
     take_over: boolean;
@@ -5319,6 +5350,7 @@ export type GetRunLearningResponse = {
   }>;
   corrections: number;
   dropped_lines: number;
+  correction_applies: "now" | "after_revise" | "waits" | null;
   problems: Array<{
     rule: string;
     path?: string;
@@ -6024,6 +6056,13 @@ export type ApplyTemplateResponse = {
       kind: string;
       provider: string | null;
     } | null;
+    mcp_tools?: Array<{
+      tool: string;
+      toolkit: string;
+      required: boolean;
+      granted: boolean;
+    }>;
+    warnings?: Array<InputIssue>;
   };
 } | {
   template: string;

@@ -14,7 +14,9 @@ import { isObject } from "./validate.js";
 import { currentLearning, holdsForOk, type ItemStatus, type Learning, learningView, LEARNING_LABEL, secretsShown, shortOf, type Shown } from "./learning.js";
 import { said } from "./learning-words.js";
 import { CONTENT_FILTER_WORDS, contentFiltered, MODERATED } from "./content-filter.js";
+import { CAPACITY_REASON, capacityEndMessage } from "./computer-capacity.js";
 import { COMPUTER_UNAVAILABLE_CODE, lostEndMessage } from "./computer-lost.js";
+import type { CapLimit } from "./cap.js";
 import { refusedEndMessage, RUNNER_REFUSED_CODE } from "./runner/presence.js";
 import { launchOf } from "./handed-values.js";
 import { learningStartOf, RUN_TITLE_CHARS, type RunLaunch, seedFailed } from "./run-launch.js";
@@ -185,14 +187,18 @@ export const answerOf = (timeline: readonly TimelineEvent[]): string | null => {
 
 /** A failed run's error from its row (its own words are the summary; the store keeps no code or detail apart). A run
  *  its cap ended once its cost passed it (the kernel's overCapEnd) is code spend_cap_reached, its message the words after
- *  the code, as main served it; a provider's content-filter stop is `moderated`, in words a person can act on
+ *  the code, as main served it, `limit` `usd`; one that reached its limit of requests on free models (freeCeilingEnd) is
+ *  the same code, `limit` `requests`; a provider's content-filter stop is `moderated`, in words a person can act on
  *  (content-filter.ts); a run whose sandbox was lost more times than its claim starts new ones (computer-lost.ts lostEnd)
- *  is computer_unavailable, its message the words after the code; every other failure is run_failed. */
-const errorOfRow = (summary: string | null): { code: string; message: string; retryable: false; details?: unknown } => {
-  // A run that reached its limit of requests on free models (the kernel cap's freeCeilingEnd) ends as its cap ends one: code
-  // spend_cap_reached, its message the words after the code.
-  const over = overCapMessage(summary) ?? freeCeilingMessage(summary);
-  if (over !== undefined) return { code: SPEND_CAP_REACHED, message: over, retryable: false };
+ *  is computer_unavailable, its message the words after the code, as is one whose computer's create its provider refused
+ *  for capacity (computer-capacity.ts capacityEnd), the one retryable failure, `details.reason` `capacity`; every other failure is run_failed. */
+const errorOfRow = (summary: string | null): { code: string; message: string; retryable: boolean; details?: unknown; limit?: CapLimit } => {
+  const over = overCapMessage(summary);
+  if (over !== undefined) return { code: SPEND_CAP_REACHED, message: over, retryable: false, limit: "usd" };
+  const free = freeCeilingMessage(summary);
+  if (free !== undefined) return { code: SPEND_CAP_REACHED, message: free, retryable: false, limit: "requests" };
+  const capacity = capacityEndMessage(summary);
+  if (capacity !== undefined) return { code: COMPUTER_UNAVAILABLE_CODE, message: capacity, retryable: true, details: { reason: CAPACITY_REASON } };
   const lost = lostEndMessage(summary);
   if (lost !== undefined) return { code: COMPUTER_UNAVAILABLE_CODE, message: lost, retryable: false };
   // A run still queued when every runner here refused to claim (runner/presence.ts refusedEnd): runner_refused.
@@ -1037,12 +1043,17 @@ export function keptFactory(listing: KeptListing, serverSecrets: readonly string
   return listing.cut === secretsDigest(serverSecrets) ? { activity, observed } : { activity: redactedOutput(activity, [...serverSecrets]) as KeptFactory["activity"], observed };
 }
 
-/** Whether `listing` is cut of the server's secrets as they are now. A list builds any other again before it shows it
- *  (server.ts runsPage): the run's view cuts a value whole where it holds a secret (a note's name reads [redacted]), which
- *  cutting the built item again could not do. */
+/** Whether `listing` is cut of the server's secrets as they are now, and built by a server that knew every field its
+ *  item carries now. A list builds any other again before it shows it (server.ts runsPage): the run's view cuts a value
+ *  whole where it holds a secret (a note's name reads [redacted]), which cutting the built item again could not do. */
 export function builtOfNow(listing: KeptListing, serverSecrets: readonly string[]): boolean {
-  return listing.cut === secretsDigest(serverSecrets) && LISTING_SINCE.every((field) => field in listing.item);
+  return listing.cut === secretsDigest(serverSecrets) && LISTING_SINCE.every((field) => field in listing.item) && !capEndUnnamed(listing.item);
 }
+
+/** Whether a list item is a run a limit ended, listed by an earlier server without the limit that ended it
+ *  (caplimit/1): every spend_cap_reached this server builds names one (errorOfRow). Such an item, of any kind of run, is
+ *  built again, once; a workflow's failure is not rebuilt when the server's keys move (LISTING_KEYED). */
+const capEndUnnamed = (item: Record<string, unknown>): boolean => isObject(item.error) && item.error.code === SPEND_CAP_REACHED && !("limit" in item.error);
 
 /** List item fields an earlier server's listing was built without: a listing that lacks one is built again, once, so
  *  every list item carries them (stoppedfor/1). */

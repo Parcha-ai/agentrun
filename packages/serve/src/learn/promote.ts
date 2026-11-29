@@ -397,6 +397,15 @@ export function championOf(records: readonly PromotionRecord[], workflow: string
   return now?.decided === "promote" ? now : undefined;
 }
 
+/** The champion of `workflow` (championOf), or the revision that was its champion until its own newest record held it:
+ *  the newest record of the digest promoted last, while it says promote or hold. The revision a correction's words name
+ *  as the one it reaches (runner/learning-end.ts correctionAppliesOf), a hold already written included. Undefined: none. */
+export function servedLastOf(records: readonly PromotionRecord[], workflow: string): PromotionRecord | undefined {
+  const last = lastPromotedOf(records, workflow);
+  const now = last === undefined ? undefined : promotionOf(records, workflow, last);
+  return now?.decided === "promote" || now?.decided === "hold" ? now : undefined;
+}
+
 /** The newest promotion of `workflow` at `digest`: the promote record that began its newest run of promote records (its
  *  first, or the first after a record of that digest that was not promote: an owner's replay that promoted a held
  *  revision), or undefined when none was ever promoted. Its `at` names that promotion: an audit row keeps the one serving

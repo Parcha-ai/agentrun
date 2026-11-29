@@ -36,6 +36,7 @@ __all__ = [
     "ApplyTemplateResponseObject12",
     "ApplyTemplateResponseObject12Plan",
     "ApplyTemplateResponseObject12PlanComputer",
+    "ApplyTemplateResponseObject12PlanMcpToolsItem",
     "ApplyTemplateResponseObject12PlanTriggersItem",
     "ApplyTemplateResponseObject12PlanUnmatchedMcpItem",
     "ApplyTemplateResponseObject2",
@@ -1062,6 +1063,8 @@ __all__ = [
     "RunCreateInline",
     "RunCreateInlineArchilDisk",
     "RunCreateInlineMcpAuthValue",
+    "RunCreateLearning",
+    "RunCreateLearningSettings",
     "RunCreateMcpAuthValue",
     "RunCreateTriggerFiring",
     "RunError",
@@ -1077,6 +1080,7 @@ __all__ = [
     "RunImportedFrom",
     "RunLearning",
     "RunLearningWork",
+    "RunLearningWorkDroppedItem",
     "RunLearningWorkflowsItem",
     "RunList",
     "RunNative",
@@ -1928,8 +1932,14 @@ class AgentToolsItem(_AgentToolsItemRequired, total=False):
     ceiling: str
 
 
-class AgentLearning(TypedDict):
+class _AgentLearningRequired(TypedDict):
+    on: bool
+
+
+class AgentLearning(_AgentLearningRequired, total=False):
     pending: int
+    reason: Literal["learning_off"]
+    message: str
 
 
 class _AgentMcpPinValueRequired(TypedDict):
@@ -1979,7 +1989,7 @@ class AgentRunBlockers(TypedDict):
 
 class _InputIssueRequired(TypedDict):
     field: str
-    reason: Literal["missing", "wrong_type", "not_allowed", "not_an_option", "too_short", "too_long", "too_few", "too_many", "bad_format", "duplicate", "invalid", "not_set_up_here", "redirect", "not_https", "too_many_tools", "tools_too_large", "reserved", "expired", "registration_unavailable", "priced_by_usage"]
+    reason: Literal["missing", "wrong_type", "not_allowed", "not_an_option", "too_short", "too_long", "too_few", "too_many", "bad_format", "duplicate", "invalid", "not_set_up_here", "redirect", "not_https", "too_many_tools", "tools_too_large", "reserved", "expired", "registration_unavailable", "priced_by_usage", "not_granted", "fallback_metadata"]
     message: str
 
 
@@ -2568,8 +2578,14 @@ class GetAgentResponseToolsItem(_GetAgentResponseToolsItemRequired, total=False)
     ceiling: str
 
 
-class GetAgentResponseLearning(TypedDict):
+class _GetAgentResponseLearningRequired(TypedDict):
+    on: bool
+
+
+class GetAgentResponseLearning(_GetAgentResponseLearningRequired, total=False):
     pending: int
+    reason: Literal["learning_off"]
+    message: str
 
 
 class _GetAgentResponseMcpPinValueRequired(TypedDict):
@@ -3752,6 +3768,7 @@ class _RunErrorRequired(TypedDict):
 class RunError(_RunErrorRequired, total=False):
     next_action: NextAction
     details: RunErrorDetails
+    limit: Literal["usd", "requests"]
 
 
 RunErrorCode: TypeAlias = "Literal[\"run_failed\", \"moderated\", \"agent_not_runnable\", \"needs_connection\", \"needs_reconnect\", \"connection_revoked\", \"output_invalid\", \"spend_cap_reached\", \"wall_clock_timeout\", \"input_expired\", \"internal\", \"computer_unavailable\", \"runner_refused\"]"
@@ -6286,11 +6303,22 @@ class RunTrigger(TypedDict):
     firing_key: str
 
 
-class RunLearningWork(TypedDict):
+class _RunLearningWorkRequired(TypedDict):
     state: Literal["none", "running", "ended"]
     runs: list[str]
     ended_at: str | None
     deadline_at: str | None
+
+
+class RunLearningWork(_RunLearningWorkRequired, total=False):
+    dropped: list[RunLearningWorkDroppedItem]
+
+
+class RunLearningWorkDroppedItem(TypedDict):
+    kind: Literal["replay", "shadow"]
+    reason: Literal["no_budget"]
+    at: str
+    detail: str
 
 
 class RunWorkflow(TypedDict):
@@ -7940,6 +7968,7 @@ class RunCreateInline(_RunCreateInlineRequired, total=False):
     archil_disk: RunCreateInlineArchilDisk
     hold: bool
     hold_minutes: int
+    run_id: str
 
 
 class ExternalRef(TypedDict):
@@ -8228,6 +8257,7 @@ class _GetRunLearningResponseObjectRequired(TypedDict):
     workflows: list[GetRunLearningResponseObjectWorkflowsItem]
     corrections: int
     dropped_lines: int
+    correction_applies: Literal["now", "after_revise", "waits"] | None
     problems: list[GetRunLearningResponseObjectProblemsItem]
     compiled: GetRunLearningResponseObjectCompiled | None
     draft_errors: list[str]
@@ -8318,6 +8348,7 @@ class _MessageCreateRequired(TypedDict):
 
 class MessageCreate(_MessageCreateRequired, total=False):
     said: str
+    learn: bool
     model_key: str
     mcp_auth: dict[str, MessageCreateMcpAuthValue | ComposioRunBinding]
     keys: dict[str, str]
@@ -8385,16 +8416,36 @@ class RunCreate(_RunCreateRequired, total=False):
     mcp_auth: dict[str, RunCreateMcpAuthValue | ComposioRunBinding]
     labels: dict[str, str]
     workflow_first: bool
-    learning: Literal["use"]
+    learning: Literal["use"] | RunCreateLearning
     repo: str
     archil_disk: RunCreateArchilDisk
     hold: bool
     hold_minutes: int
+    run_id: str
     trigger_firing: RunCreateTriggerFiring
 
 
 class RunCreateMcpAuthValue(TypedDict):
     headers: dict[str, str]
+
+
+class RunCreateLearning(TypedDict, total=False):
+    settings: RunCreateLearningSettings
+
+
+class RunCreateLearningSettings(TypedDict, total=False):
+    compile_after: int
+    agree_min: float
+    alone_min: float
+    agree_on: list[str]
+    audit_every: int
+    audit_every_later: int
+    audit_later_after: int
+    hold_window: int
+    hold_disagree: int
+    stop_window: int
+    repick: bool
+    repick_max_chars: int
 
 
 class RunCreateArchilDisk(TypedDict):
@@ -8972,6 +9023,8 @@ class Features(_FeaturesRequired, total=False):
     archive: FeaturesArchive
     thinking: list[str]
     learning: Literal["on", "off"]
+    caller_run_id: bool
+    run_learning: bool
     browser_live: FeaturesBrowserLive
     computers: FeaturesComputers
     claude_login: bool
@@ -9015,6 +9068,7 @@ class _FeaturesMessagesRequired(TypedDict):
 
 class FeaturesMessages(_FeaturesMessagesRequired, total=False):
     said: bool
+    learn: bool
 
 
 class _FeaturesTimelineRequired(TypedDict):
@@ -9700,7 +9754,7 @@ class ApplyTemplateResponseObject12(TypedDict):
     plan: ApplyTemplateResponseObject12Plan
 
 
-class ApplyTemplateResponseObject12Plan(TypedDict):
+class _ApplyTemplateResponseObject12PlanRequired(TypedDict):
     action: Literal["create", "revise"]
     agent_id: str | None
     current_revision_id: str | None
@@ -9709,6 +9763,11 @@ class ApplyTemplateResponseObject12Plan(TypedDict):
     unmatched_mcp: list[ApplyTemplateResponseObject12PlanUnmatchedMcpItem]
     triggers: list[ApplyTemplateResponseObject12PlanTriggersItem]
     computer: ApplyTemplateResponseObject12PlanComputer | None
+
+
+class ApplyTemplateResponseObject12Plan(_ApplyTemplateResponseObject12PlanRequired, total=False):
+    mcp_tools: list[ApplyTemplateResponseObject12PlanMcpToolsItem]
+    warnings: list[InputIssue]
 
 
 class ApplyTemplateResponseObject12PlanUnmatchedMcpItem(TypedDict):
@@ -9731,6 +9790,13 @@ class ApplyTemplateResponseObject12PlanTriggersItem(_ApplyTemplateResponseObject
 class ApplyTemplateResponseObject12PlanComputer(TypedDict):
     kind: str
     provider: str | None
+
+
+class ApplyTemplateResponseObject12PlanMcpToolsItem(TypedDict):
+    tool: str
+    toolkit: str
+    required: bool
+    granted: bool
 
 
 class _ApplyTemplateResponseObject2Required(TypedDict):

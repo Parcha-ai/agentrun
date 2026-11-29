@@ -270,7 +270,10 @@ export function createClient({ fetch: f = globalThis.fetch.bind(globalThis), bas
     listFiles: (id: string) => call<RunFiles>("GET", `${run(id)}/files`),
     /** Deletes an upload (`DELETE /v2/files/{id}`): one the person removed before a run named it. */
     deleteUpload: (fileId: string) => call<string>("DELETE", `/files/${encodeURIComponent(fileId)}`),
-    readFile: (id: string, path: string) => call<string>("GET", `${run(id)}/files/${path.split("/").map(encodeURIComponent).join("/")}`, { text: true }),
+    /** A run's file as text, under the run's own cut (`?cut=run`): each held value and secret shape cut, the text withheld
+     *  whole where a value still shows in another form (a split literal, one piece a line). The share export and a grader
+     *  read a run's file the same way. The raw bytes are the file's own route (fileUrl), a download alone. */
+    readFile: (id: string, path: string) => call<string>("GET", `${run(id)}/files/${path.split("/").map(encodeURIComponent).join("/")}?cut=run`, { text: true }),
     /** One send, one key: a retry of the same send reuses its key, so the server keeps the first request's identity. */
     sendMessage: (id: string, content: string, idempotencyKey: string) =>
       call<{ mode: string; message_id: string }>("POST", `${run(id)}/messages`, { body: { content }, headers: { "idempotency-key": idempotencyKey } }),

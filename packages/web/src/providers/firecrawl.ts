@@ -2,15 +2,29 @@
 // each one paid request (fees.ts firecrawlFeeOf) through the run's Pay, on a bearer token. Its settings are typed, each
 // with a default (FIRECRAWL_DEFAULTS); a setting it does not take is refused when the Web is made. A 401 refuses the key
 // for the run; a 403 refuses one request only (Firecrawl answers it for a page, as for a prompt injection it found).
-import { firecrawlChargeOf, firecrawlFeeOf, type Pay } from "../fees.js";
+import { firecrawlChargeOf, firecrawlFeeOf, firecrawlFitOf, type Pay } from "../fees.js";
 import { clip, markdownRead, type Read, TITLE_CAP } from "../page.js";
 import { defineProvider, type ProviderRun, settingsOf } from "../provider.js";
 import { type Failed, failed, failure, type Hit, type Limit, retryAfterMs, type SearchAsk, type Searched, searchArgs, snippetOf, waitOf } from "../search.js";
 import { type Check, domains, type Keyed, keyedCall, keyedClient, type KeyedFailed, matching, settingsProblems, wholeIn, yesNo } from "./keyed.js";
 
 export const FIRECRAWL_API_URL = "https://api.firecrawl.dev";
-/** Firecrawl's bound on one request: its own default timeout for a scrape. */
-export const FIRECRAWL_KEYED_MS = 60_000;
+/** This client's bound on one request: past it, it hangs up. A scrape tells Firecrawl to stop well before it
+ *  (FIRECRAWL_SCRAPE_TIMEOUT_MS), so Firecrawl answers first. */
+export const FIRECRAWL_KEYED_MS = 120_000;
+/** The time a scrape gives Firecrawl (its body's `timeout`): below this client's bound by the time its answer, up to
+ *  KEYED_MAX_BYTES, takes to come back. A scrape sent with no timeout has no limit at Firecrawl: a PDF is parsed to its
+ *  last page asked, and billed, after this client has hung up. With one, a PDF Firecrawl reckons it cannot parse in
+ *  time (150 ms a page, out of the time left once it has the file) is refused at once, and a scrape that runs out
+ *  answers 408; Firecrawl bills neither (fees.ts firecrawlChargeOf charges them 0 credits). */
+export const FIRECRAWL_SCRAPE_TIMEOUT_MS = 100_000;
+/** How long Firecrawl may take to fetch a PDF before it parses a page: an 841-page federal PDF took 46 s. */
+const PDF_FETCH_ALLOWANCE_MS = 50_000;
+/** How long Firecrawl takes to parse a PDF page: that PDF's pages took 0.22 s each. */
+const PDF_PAGE_MS = 250;
+/** The most PDF pages a scrape asks unless pdfMaxPages says otherwise: what Firecrawl reads within its timeout once it
+ *  has the file, 200. Past it a PDF comes back cut, and its text says which pages it holds (firecrawlPageOf). */
+export const FIRECRAWL_PDF_PAGES_IN_TIME = Math.floor((FIRECRAWL_SCRAPE_TIMEOUT_MS - PDF_FETCH_ALLOWANCE_MS) / PDF_PAGE_MS);
 
 /** How Firecrawl searches and reads, each setting optional (FIRECRAWL_DEFAULTS):
  *  - `onlyMainContent`: a scrape leaves out a page's headers, navigation and footers, default true;
@@ -20,7 +34,9 @@ export const FIRECRAWL_KEYED_MS = 60_000;
  *  - `country`: the country a search is made from, ISO 3166-1 alpha-2; unset, Firecrawl's own (US);
  *  - `highlights`: each result's description is its query-relevant highlight; unset, Firecrawl's own (true);
  *  - `pdfMaxPages`: the most pages of a PDF a web_fetch parses, and is held for (1 credit a page), 1 to 10,000; unset,
- *    no cap: a PDF is read whole, and a fetch is held at Firecrawl's most, 10,000 pages (fees.ts firecrawlFeeOf). */
+ *    the pages Firecrawl reads within its timeout, FIRECRAWL_PDF_PAGES_IN_TIME (200). Set past that, a long PDF may be
+ *    one Firecrawl refuses or runs out of time on, at no charge. A run whose cap has less than the hold left holds what
+ *    it has left and asks only the pages that buys (firecrawlFitOf). */
 export type FirecrawlSettings = {
   onlyMainContent?: boolean;
   maxAgeMs?: number;
@@ -51,16 +67,16 @@ export function firecrawlSettingsProblems(settings: unknown): string[] {
 }
 
 /** Firecrawl on `apiKey`, each request paid through `pay`. */
-export const firecrawlClient = (apiKey: string, send: typeof fetch = fetch, pay?: Pay, base: string = FIRECRAWL_API_URL): Keyed => keyedClient({ who: "Firecrawl", base, headers: { authorization: `Bearer ${apiKey}` }, feeOf: firecrawlFeeOf, chargeOf: firecrawlChargeOf, timeoutMs: FIRECRAWL_KEYED_MS, refuseOn: [401] }, send, pay);
+export const firecrawlClient = (apiKey: string, send: typeof fetch = fetch, pay?: Pay, base: string = FIRECRAWL_API_URL): Keyed => keyedClient({ who: "Firecrawl", base, headers: { authorization: `Bearer ${apiKey}` }, feeOf: firecrawlFeeOf, chargeOf: firecrawlChargeOf, fitOf: firecrawlFitOf, timeoutMs: FIRECRAWL_KEYED_MS, refuseOn: [401] }, send, pay);
 
 /** How many of a search's queries Firecrawl is sent: one request each, at once. */
 export const FIRECRAWL_QUERIES_MAX = 3;
 /** The scrape keyless Firecrawl's search asks of each result, as Firecrawl's guidance for agents asks: its page as
  *  markdown, its main content alone unless `settings` say otherwise. A keyed search asks none (firecrawlSearchBody). */
 export const firecrawlScrapeOptions = (settings: FirecrawlSettings = {}) => ({ formats: ["markdown"], onlyMainContent: settings.onlyMainContent ?? FIRECRAWL_DEFAULTS.onlyMainContent });
-/** How a keyed web_fetch has Firecrawl read a page: on its basic proxy (the one priced here), a PDF to `pages` at most
- *  when a cap is set (pdfMaxPages), else whole. */
-const keyedRead = (pages: number | undefined) => ({ proxy: "basic", ...(pages === undefined ? {} : { parsers: [{ type: "pdf", maxPages: pages }] }) });
+/** How a keyed web_fetch has Firecrawl read a page: on its basic proxy (the one priced here), within its timeout
+ *  (FIRECRAWL_SCRAPE_TIMEOUT_MS), a PDF to `pages` at most (pdfMaxPages), else to what that timeout reads. */
+const keyedRead = (pages: number | undefined) => ({ proxy: "basic", timeout: FIRECRAWL_SCRAPE_TIMEOUT_MS, parsers: [{ type: "pdf", maxPages: pages ?? FIRECRAWL_PDF_PAGES_IN_TIME }] });
 
 /** Firecrawl's search rows, an answer's `data` or its `data.web`, as hits: each row whose url parses, its snippet its
  *  page's markdown, else its description; undefined where the answer holds no rows this server reads. */
@@ -143,7 +159,8 @@ export async function firecrawlSearched(args: Record<string, unknown>, client: K
   return firecrawlMerged("firecrawl", ask, each);
 }
 
-/** The /v2/scrape request for `url` under `settings`: markdown alone, on the basic proxy, a PDF to pdfMaxPages when set. */
+/** The /v2/scrape request for `url` under `settings`: markdown alone, on the basic proxy, within Firecrawl's timeout, a
+ *  PDF to pdfMaxPages, else to the pages that timeout reads. */
 export function firecrawlScrapeBody(url: string, settings: FirecrawlSettings = {}): Record<string, unknown> {
   return { url, formats: ["markdown"], onlyMainContent: settings.onlyMainContent ?? FIRECRAWL_DEFAULTS.onlyMainContent, ...(settings.maxAgeMs === undefined ? {} : { maxAge: settings.maxAgeMs }), ...keyedRead(settings.pdfMaxPages) };
 }
