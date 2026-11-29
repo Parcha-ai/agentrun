@@ -194,11 +194,15 @@ export async function emptyMeta(store: FolderStore): Promise<void> {
  * An Archil computer's folder's modes and links, read through `client` (its computerd sees the mount), written to the
  * store's sync.json (FolderSync.recordMeta), which the mount never reads: so a later claim that holds the folder as a
  * synced folder has them (storedFolder). A folder over a cap records nothing and is no failure: no synced folder holds it.
+ * A write of sync.json that failed is a failure whatever its code: kind limit there is the disk's account out of quota
+ * (archil.ts syncStore), never the folder's cap, which the listing finds before anything is written.
  */
 export async function recordMeta(store: FolderStore, client: ComputerClient): Promise<Result<void>> {
   try {
-    const recorded = await new FolderSync(client, store).recordMeta({ signal: AbortSignal.timeout(RECORD_MS) });
-    return recorded.ok || recorded.error.code !== "limit" ? recorded : ok(undefined);
+    let wroteFailed = false;
+    const writing = notingStore(store, () => { wroteFailed = true; });
+    const recorded = await new FolderSync(client, writing).recordMeta({ signal: AbortSignal.timeout(RECORD_MS) });
+    return recorded.ok || recorded.error.code !== "limit" || wroteFailed ? recorded : ok(undefined);
   } catch (error) {
     return fail("refused", message(error));
   }
