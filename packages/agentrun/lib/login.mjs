@@ -343,23 +343,68 @@ export const LOGOUT = {
 
 export const SECRETS = [LOGIN, LOGOUT];
 
+/** The kinds GET /caller answers (caller/1). */
+const CALLER_KINDS = new Set(["workspace_key", "personal_key", "session", "server_token", "oauth_grant"]);
+
+/** A caller's `key` or `workspace` as caller/1 gives it: `{id, name}` (strings, nothing else kept), null, else undefined. */
+const callerRefOf = (value) => (value === null ? null : typeof value?.id === "string" && typeof value?.name === "string" ? { id: value.id, name: value.name } : undefined);
+
+/** GET /caller's answer (caller/1) as `{kind, key, workspace}`, only the fields the contract names; undefined for any
+ *  other body, which checked no key. */
+export function callerOf(bytes) {
+  let body;
+  try {
+    body = JSON.parse(bytes.toString("utf8"));
+  } catch {
+    return undefined;
+  }
+  if (body === null || typeof body !== "object" || Array.isArray(body) || !CALLER_KINDS.has(body.kind)) return undefined;
+  const key = callerRefOf(body.key);
+  const workspace = callerRefOf(body.workspace);
+  return key === undefined || workspace === undefined ? undefined : { kind: body.kind, key, workspace };
+}
+
+/** Whether the server says it serves GET /caller (`features.caller: true` in its capabilities, read with no key). A
+ *  capabilities read that fails in any way says no: the key check that follows then reports the server as it finds it. */
+async function servesCaller(base) {
+  try {
+    return (await capabilitiesOf(base))?.features?.caller === true;
+  } catch {
+    return false;
+  }
+}
+
 // `agentrun whoami`: the server every command here talks to, and where the key it sends comes from, once that server has
-// taken the key. The check is GET /agents?limit=1, the read `agentrun login` checks a token with: capabilities answers
-// anyone, with no key or a revoked one, so a 200 there proves nothing about the key. The key is named by its source
-// alone (AGENTRUN_API_KEY, the config `agentrun login` wrote, AGENTRUN_TOKEN, or this machine's server token) and the
-// file that holds it, never by any part of it. The address and the key are chosen as every command chooses them
-// (cli.mjs targetOf), so this machine's server token goes only to this machine's server. A refused key, a server not
-// reached and no key end as every command's do: 4, 3 and 4.
+// taken the key. Where the server's capabilities say it serves GET /caller (features.caller), that is the check, and its
+// answer, the credential's kind, its key's id and name and the workspace the request acts in (caller/1), is printed as
+// `caller`. Else the check is GET /agents?limit=1, the read `agentrun login` checks a token with, and `caller` is null.
+// Capabilities answers anyone, with no key or a revoked one, so a 200 there proves nothing about the key; it is read with
+// no key. The key is named by its source alone (AGENTRUN_API_KEY, the config `agentrun login` wrote, AGENTRUN_TOKEN, or
+// this machine's server token) and the file that holds it, never by any part of it. The address and the key are chosen
+// as every command chooses them (cli.mjs targetOf), so this machine's server token goes only to this machine's server.
+// A refused key, a server not reached and no key end as every command's do: 4, 3 and 4.
 export const WHOAMI = {
   command: ["whoami"],
   pathParams: [],
-  summary: "Say which server the CLI talks to and where its key comes from, once that server takes the key",
-  route: "GET /agents?limit=1, to check the key",
+  summary: "Say which server the CLI talks to, where its key comes from and, where the server says, who that key is, once the server takes it",
+  route: "GET /caller where capabilities.features.caller says the server serves it, else GET /agents?limit=1, to check the key",
   help: [],
   options: {},
   async run({ values, env, io, cli }) {
     const target = cli.targetOf(values, env);
     const client = cli.clientOf(target, io);
+    const named = { base_url: target.base, key: target.source.key, key_file: target.source.file, accepted: true };
+    if (await servesCaller(target.base)) {
+      const asked = await cli.request(client, { method: "GET", path: "/caller", headers: {} });
+      if (asked.code !== undefined) return asked.code;
+      const caller = callerOf(asked.bytes);
+      if (caller === undefined) {
+        io.stderr.write(`The server at ${target.base} answered GET /v2/caller with ${asked.response.status}, not a caller: its capabilities say it serves the route, but its answer is not one.\n`);
+        return 1;
+      }
+      client.print({ ...named, caller });
+      return 0;
+    }
     const read = await cli.request(client, { method: "GET", path: "/agents?limit=1", headers: {} });
     if (read.code !== undefined) return read.code;
     // Only the agents list counts: a 200 from another route or another kind of server checked no key.
@@ -367,7 +412,7 @@ export const WHOAMI = {
       io.stderr.write(`The server at ${target.base} answered the key check with ${read.response.status}, not an agents list; it is not an AgentRun API, or not at that address.\n`);
       return 1;
     }
-    client.print({ base_url: target.base, key: target.source.key, key_file: target.source.file, accepted: true });
+    client.print({ ...named, caller: null });
     return 0;
   },
 };

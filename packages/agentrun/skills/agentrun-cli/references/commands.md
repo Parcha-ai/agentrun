@@ -1749,9 +1749,9 @@ Route: `POST /settings/webhook/test`.
 
 ### `agentrun whoami`
 
-Say which server the CLI talks to and where its key comes from, once that server takes the key.
+Say which server the CLI talks to, where its key comes from and, where the server says, who that key is, once the server takes it.
 
-Route: `GET /agents?limit=1, to check the key`.
+Route: `GET /caller where capabilities.features.caller says the server serves it, else GET /agents?limit=1, to check the key`.
 
 ## workflows
 
