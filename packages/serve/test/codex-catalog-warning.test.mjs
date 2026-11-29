@@ -66,6 +66,14 @@ test("a codex agent on a model pi-ai lists only under other vendors than OpenAI 
   assert.equal(named.status, 201);
   assert.deepEqual(fallbackOf(named.body).map(({ field, fix }) => ({ field, fix })), [{ field: "definition.model", fix: "Name a model pi-ai lists under openai in definition.model." }]);
 
+  // pi-ai keys some entries by a vendor-prefixed id (google/gemma-3-27b-it, under huggingface and openrouter): the whole id,
+  // and a gateway's longer one around it, are looked up as well as the last segment.
+  for (const model of ["google/gemma-3-27b-it", "openrouter/google/gemma-3-27b-it"]) {
+    const prefixed = await api("POST", "/agents", agent(`prefixed-${model.split("/").length}`, { harness: "codex", model }));
+    assert.equal(prefixed.status, 201, model);
+    assert.deepEqual(fallbackOf(prefixed.body).map(({ field }) => field), ["definition.model"], model);
+  }
+
   for (const [id, extra] of [["openai-model", { harness: "codex", model: "openai/gpt-6.1-sol" }], ["alias", { harness: "codex", model: "team/house-alias" }], ["pi", {}]]) {
     const saved = await api("POST", "/agents", agent(id, extra));
     assert.equal(saved.status, 201, id);
