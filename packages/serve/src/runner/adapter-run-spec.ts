@@ -42,8 +42,8 @@ import { WEB_FETCH_TOOL } from "../web-fetch.js";
 import { WEB_SEARCH_TOOL } from "../web-search.js";
 import { environmentLine, runZone } from "../environment.js";
 import { effortGuidance } from "../effort-guidance.js";
-import { outputContract } from "../answer-json.js";
-import { laidLearned, type LearnedWorkflow, secretsShown } from "../learning.js";
+import { type LearnedWorkflow, secretsShown } from "../learning.js";
+import { systemPrompt } from "./system-prompt.js";
 import { laidOf, layLearningSeed } from "./learning-seed.js";
 import { learningEndOfRun, spentBesideOf } from "./learning-end.js";
 import { type LearnedAction, learnedAskShown, LEARNED_WORKFLOW_TOOL, learnedMcpCalls, learnedWorkflowTool } from "../learned-workflow.js";
@@ -991,17 +991,17 @@ async function adapterSpec(launch: RunLaunch, run: AdapterRun, deps: AdapterSpec
   const nonHandTools = (await bindNonHandTools(host, revision.kind, granted, run, context, results, root, launch.plane, workflows, native, gate.permissions, tiers, catalog, () => route.model, replay)).map((tool) => answersCut(tool, cut));
   const sessionTools = [...handTools, ...nonHandTools];
 
-  // The run's system prompt, as main's per-run process builds it (app.ts): the environment line first (environment.ts, as
-  // pi installs it before every other section), then the revision's instructions with what the agent learned laid in
-  // (learning.ts laidLearned, from the launch's learning start — the # Learned section decided once at launch, so the runner
-  // reads no learning rows), its own skills through skills.ts promptOf, the output schema it answers in (answer-json.ts
-  // outputContract, the CLI spec's too), then the effort guidance (the launch's effort, never this process's environment).
-  // The one path for every harness.
+  // The run's system prompt, as main's per-run process builds it (app.ts), in system-prompt.ts systemPrompt's order: the
+  // environment line first (environment.ts, as pi installs it before every other section), then the revision's
+  // instructions with its own skills through skills.ts promptOf, the output schema it answers in (answer-json.ts
+  // outputContract), what the agent learned (learning.ts learnedBlock, from the launch's learning start — the # Learned
+  // section decided once at launch, so the runner reads no learning rows), then the effort guidance (the launch's effort,
+  // never this process's environment). The one path for every harness.
   // A start whose seed failed tells the run nothing: it is never asked what to keep (learning-end.ts drops it).
-  const laid = start && !seedFailed(start) ? laidLearned(body.instructions ?? "", start.section) : (body.instructions ?? "");
+  const seeded = start && !seedFailed(start) ? { section: start.section } : undefined;
   // A computer the claim did not start (every tool of it set to deny: ClaimComputer.off) has its kind's skill named to no one.
   const skills = computer.off ? withoutKindSkill(currentSkills, body.skills ?? {}, settingOfDefinition(body)?.computer.kind) : currentSkills;
-  const instructions = await promptOf(laid, skills, ws.workspace, { onDemand: movedProject || readsFiles(granted) });
+  const instructions = await promptOf((body.instructions ?? "").trim(), skills, ws.workspace, { onDemand: movedProject || readsFiles(granted) });
   const guidance = effortGuidance(launch.effort);
   // The run's clock: a template eval case's (EvalFakes.now), else the real one.
   const now = fakes?.now;
@@ -1011,7 +1011,7 @@ async function adapterSpec(launch: RunLaunch, run: AdapterRun, deps: AdapterSpec
   // The folder is named by its absolute name in a computer (/workspace), whose shell's home is the computer's own: a local
   // folder's shell has the folder as its home, and its path, one per run, would split the prompt's cache across runs.
   const folder = tools.cwd === COMPUTER_ROOT ? COMPUTER_ROOT : undefined;
-  const system = [environmentLine(now, zone, folder), checkout?.note, instructions, outputContract(body.outputSchema), guidance].filter((line): line is string => Boolean(line));
+  const system = systemPrompt({ environment: environmentLine(now, zone, folder), note: checkout?.note, instructions, outputSchema: body.outputSchema, learned: seeded, guidance });
 
   // The subagent tool, one of the session's own tools (no extension of its own): a child's tools are a subset of the
   // revision's grants (each by its session name: an MCP tool's wire name, the browser's registrations), its model the

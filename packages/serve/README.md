@@ -5275,10 +5275,12 @@ Each run of an agent that learns starts from the agent's newest save when the ru
 
 - The run's launch record pins that save's id (`learning.seed`). It is written once: a resume or a follow-up reads the
   same save, however the agent's learning moves on.
-- The agent's corrections go into the run's instructions after the agent's, under `# Learned`, so a run reads them
-  whatever its tools: `corrections.md` whole, after one line that says they are its owner's standing corrections, to
-  follow each one that applies. Nothing picks, ranks or summarizes them: the file's cap keeps it whole. A run with no
-  corrections yet reads "Nothing learned yet." there; a run that does not learn gets no `# Learned`. The text is cut of the server's secrets as they are when the run is made, as a person's reads are. That is
+- The agent's corrections go into the run's system prompt after the agent's instructions and its output contract (the
+  schema its answer ends with), under `# Learned`, so a run reads them whatever its tools: `corrections.md` whole, after
+  one line that says they are its owner's standing corrections, to follow each one that applies, and before one that
+  says they cover everything the run hands back, files it writes as its report included, with an ending a correction
+  asks for going just before the answer's closing json block. Nothing picks, ranks or summarizes them: the file's cap
+  keeps it whole. A run with no corrections yet reads "Nothing learned yet." there; a run that does not learn gets no `# Learned`. The text is cut of the server's secrets as they are when the run is made, as a person's reads are. That is
   pi's system prompt and claude-agent's and codex's instructions: the same channel `CLAUDE.md` and `AGENTS.md` travel
   in. No file is written into the run's work. The pin keeps the section the run reads (`section`), so a resume or a
   follow-up reads the same.
