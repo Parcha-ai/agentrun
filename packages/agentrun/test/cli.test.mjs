@@ -843,7 +843,7 @@ test("login --base-url takes the address without /v2 too: it checks the token at
 test("template apply --grant names each MCP tool to grant, added to a --body's grants; --grant-all grants every tool the package lists, read from GET /templates/{template}", async (t) => {
   const { env } = scratch(t);
   const pkg = { id: "github:acme/agents/quick", mcp: [{ source: "url", toolkit: "fal", required: false, tools: [{ name: "run_model", tool: "mcp:fal/run_model" }, { name: "get_pricing", tool: "mcp:fal/get_pricing" }] }, { source: "composio", toolkit: "gmail", required: true, tools: [{ name: "GMAIL_SEND_EMAIL", tool: "mcp:gmail/GMAIL_SEND_EMAIL" }] }] };
-  const server = await listener(t, (request) => (request.method === "GET" ? [200, "application/json", JSON.stringify(pkg)] : [200, "application/json", "{}"]));
+  const server = await listener(t, (request) => (request.method === "GET" ? [200, "application/json", JSON.stringify({ template: pkg, instructions: "Do the job.", skill_files: {} })] : [200, "application/json", "{}"]));
   const extra = { AGENTRUN_API_KEY: "fake-test-key" };
   const at = ["--base-url", server.base];
   const id = encodeURIComponent(pkg.id);
@@ -866,9 +866,10 @@ test("template apply --grant names each MCP tool to grant, added to a --body's g
   assert.deepEqual(server.requests.slice(before).map((one) => `${one.method} ${one.url}`), [`GET /v2/templates/${id}`, `POST /v2/templates/${id}/apply`]);
   assert.deepEqual(sent(), { grants: ["mcp:fal/run_model", "mcp:fal/get_pricing", "mcp:gmail/GMAIL_SEND_EMAIL"] });
 
-  // A grant that is not an MCP tool's name, or --grant with a body that is not JSON, is a usage error; nothing is sent.
+  // A grant that is not one MCP tool's name by the server's rules (a wildcard, a nested path, an upper-case toolkit), or
+  // --grant with a body that is not JSON, is a usage error; nothing is sent.
   const quiet = server.requests.length;
-  assert.equal((await run(env, ["template", "apply", pkg.id, "--grant", "bash", ...at], { extra })).code, 2);
+  for (const bad of ["bash", "mcp:fal/*", "mcp:fal/a/b", "mcp:Fal/run_model", "mcp:/run_model"]) assert.equal((await run(env, ["template", "apply", pkg.id, "--grant", bad, ...at], { extra })).code, 2, bad);
   assert.equal((await run(env, ["template", "apply", pkg.id, "--grant", "mcp:fal/run_model", "--body", "{", ...at], { extra })).code, 2);
   assert.equal(server.requests.length, quiet, "nothing was sent");
 

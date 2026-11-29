@@ -246,8 +246,9 @@ function jsonOf(bytes) {
   }
 }
 
-/** An MCP tool's name as a template apply's `grants` take it: `mcp:<toolkit>/<tool>`. */
-const MCP_TOOL = /^mcp:[^/\s]+\/\S+$/;
+/** One MCP tool's name as a template apply's `grants` take it, `mcp:<toolkit>/<tool>`, by the server's rules for each part
+ *  (serve tool-names.ts SERVER and TOOL): never a wildcard or a nested path. */
+const MCP_TOOL = /^mcp:[a-z][a-z0-9-]{0,31}\/[A-Za-z0-9_-]{1,64}$/;
 
 /** The JSON body `bytes` (none: `{}`) with `names` added to its grants, each once, its own grants first. */
 function withGrants(bytes, names) {
@@ -556,7 +557,7 @@ async function command(entry, argv, env, io) {
   }
   // template apply's --grant and --grant-all (follow.mjs FLAGS): MCP tool names added to the body's grants.
   if (values.grant !== undefined || values["grant-all"] === true) {
-    for (const name of values.grant ?? []) if (!MCP_TOOL.test(name)) throw usageError(`--grant takes an MCP tool's name, mcp:<toolkit>/<tool> (template get: mcp[].tools[].tool), not ${name}.`);
+    for (const name of values.grant ?? []) if (!MCP_TOOL.test(name)) throw usageError(`--grant takes an MCP tool's name, mcp:<toolkit>/<tool> (template get: template.mcp[].tools[].tool), not ${name}.`);
     if (!JSON_TYPE.test(type)) throw usageError(`--grant is a field of the JSON body, and this body is ${type}.`);
     body = withGrants(body, values.grant ?? []);
   }
@@ -569,10 +570,11 @@ async function command(entry, argv, env, io) {
   if (landed) refuseLanded(landed, values.body);
   const client = entry.secretBody || landed ? guarded(clientOf, target, io, body, (entry.secretBody ? entry : landed).publicFields) : clientOf(target, io);
   if (values["grant-all"]) {
-    // The package as the server holds it: every tool each of its MCP needs lists, by the name grants take.
+    // The package as the server holds it (GET /templates/{template}: `{template, instructions, skill_files, ...}`):
+    // every tool each of its MCP needs lists, by the name grants take.
     const read = await request(client, { method: "GET", path: path.replace(/\/apply$/, ""), headers: {} });
     if (read.code !== undefined) return read.code;
-    const mcp = jsonOf(read.bytes)?.value?.mcp;
+    const mcp = jsonOf(read.bytes)?.value?.template?.mcp;
     const listed = (Array.isArray(mcp) ? mcp : []).flatMap((need) => (Array.isArray(need?.tools) ? need.tools : []).map((tool) => (typeof tool === "string" ? `mcp:${need.toolkit}/${tool}` : tool?.tool)).filter((name) => typeof name === "string" && MCP_TOOL.test(name)));
     if (!listed.length) io.stderr.write("--grant-all: the package lists no MCP tools, so none is granted.\n");
     body = withGrants(body, listed);

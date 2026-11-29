@@ -42,7 +42,7 @@ export const FLAGS = {
   applyTemplate: {
     options: { grant: { type: "string", multiple: true }, "grant-all": { type: "boolean" } },
     help: [
-      ["--grant mcp:<toolkit>/<tool>", "grant one MCP tool the package lists (template get: mcp[].tools[].tool); repeat it for each. Added to a --body's grants. A tool not granted is not the agent's: the dry run's plan lists each under mcp_tools, granted or not, and warns of a required one left out"],
+      ["--grant mcp:<toolkit>/<tool>", "grant one MCP tool the package lists (template get: template.mcp[].tools[].tool); repeat it for each. Added to a --body's grants. A tool not granted is not the agent's: the dry run's plan lists each under mcp_tools, granted or not, and warns of a required one left out"],
       ["--grant-all", "grant every MCP tool the package lists, read first with GET /templates/{template}"],
     ],
   },
