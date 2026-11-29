@@ -1913,8 +1913,9 @@ const PROSE_WORDS = /^[A-Za-z]{1,64}(?:[-/][A-Za-z]{1,64}){0,8}$/;
 /** Letters alone, a capital first and a hump in them, a lower-case letter right before a capital (`CopperLumen`): no
  *  dictionary word's casing (`required`, `Expired`, `FORGOTTEN` have none), nor a variable's (`apiToken` starts
  *  lower-case). With one sentence mark and prose after it (`password: CopperLumen! then`) the letters are read as the
- *  colon's value, not a word or a code name. Others stay words: a password like `Copperlumen!` or `copperLumen!` reads
- *  as `required!` or `apiToken.` does, and is kept (the trade). */
+ *  colon's value, not a word or a code name. The trade, both ways: a password like `Copperlumen!` or `copperLumen!`
+ *  reads as `required!` or `apiToken.` does, and is kept; a product's name in that slot (`api_key: OpenRouter, then`)
+ *  reads as `CopperLumen!` does, and is cut. With no mark after it (`api_key: OpenRouter gives you one`) it stays. */
 const HUMPED_LETTERS = /^[A-Z][A-Za-z]{0,62}[a-z][A-Z][A-Za-z]{0,63}$/;
 /** The one sentence mark a humped value may end with. */
 const ONE_MARK = /^[!?.,]$/;

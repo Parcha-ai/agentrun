@@ -87,7 +87,7 @@ const KEPT = [
   ["a word in capitals then ?", "token: FORGOTTEN? then reset it"],
   ["a word then ,, no hump", "Password: mandatory, then the next field"],
   ["code: a variable's name in prose, then .", "token: apiToken. Then refresh it"],
-  ["code: a type's name in prose, no mark after it", "api_key: SecretStr is what pydantic gives it"],
+  ["a product's name in prose, no mark after it", "api_key: OpenRouter gives you one on its site"],
 ];
 for (const [name, text] of KEPT) {
   test(`${name}: kept whole (${JSON.stringify(text)})`, async () => {
