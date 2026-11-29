@@ -378,6 +378,10 @@ test("the session's config names the model by its own id (a gateway's provider/m
   assert.match(sessionConfig({ model: "gpt-6-luna", proxyUrl: "http://x", keyEnv: "K" }), /^model = "gpt-6-luna"\nmodel_provider = "agentrun"$/m, "no effort: the model's own default, none written");
 });
 
+test("the session's config turns Codex's sub-agents off, so a V2 model is never told it can spawn agents the policy never offers", () => {
+  assert.match(sessionConfig({ model: "openai/gpt-6.1-sol", proxyUrl: "http://x", keyEnv: "K" }), /^\[agents\]\nenabled = false\nmax_depth = 0$/m);
+});
+
 
 test("the session's front answers /model's list with the session's model alone, no upgrade offered: the run's proxy would send any other on the run's model", { timeout: 30_000 }, async (t) => {
   const sessionToken = token();

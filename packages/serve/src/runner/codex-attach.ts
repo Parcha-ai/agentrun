@@ -301,6 +301,13 @@ export function sessionConfig(opts: { readonly model: string; readonly effort?: 
     "[analytics]",
     "enabled = false",
     "",
+    // No sub-agents: the policy offers none of the collaboration tools (attachPolicy), and Codex sends a model its catalog
+    // marks V2 (luna, sol) a developer message saying it can spawn them unless agents are off. As the headless harness's
+    // config (run-adapters-codex config.ts) sets it.
+    "[agents]",
+    "enabled = false",
+    "max_depth = 0",
+    "",
     "[model_providers.agentrun]",
     'name = "AgentRun model proxy"',
     `base_url = ${toml(`${opts.proxyUrl}/v1`)}`,
