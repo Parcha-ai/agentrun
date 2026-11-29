@@ -74,12 +74,13 @@ function syncedComputer() {
 /**
  * A Mode 2 claim (epoch 3) of a Modal sandbox. Its provider deletes a computer at the call `record.lose(id, method)`
  * picks; `record.attachOf(ref)`, when set, answers the provider's read of a machine in place of its own; `record.refuse`
- * refuses that many creates first. `kept`: the run parked at epoch 2 keeping sandbox c0, which this claim takes back.
- * `synced`: a fake disk; the sandbox is then Daytona's with no DAYTONA_ARCHIL_EGRESS, each one holding the run's folder
- * synced from that disk (syncedComputer). `archil`: a fake disk whose sync.json the Archil mount's park and release
- * record the folder's modes and links in (syncStore), the sandbox Modal's as without it.
+ * refuses that many creates first, each with `record.refusal`. `kept`: the run parked at epoch 2 keeping sandbox c0,
+ * which this claim takes back. `synced`: a fake disk; the sandbox is then Daytona's with no DAYTONA_ARCHIL_EGRESS, each
+ * one holding the run's folder synced from that disk (syncedComputer). `archil`: a fake disk whose sync.json the Archil
+ * mount's park and release record the folder's modes and links in (syncStore), the sandbox Modal's as without it.
+ * `keys`: the provider's saved keys (dummies), in place of the default ones. The runner log lines are `record.lines`.
  */
-async function claim({ recreates, kept = false, synced, archil } = {}) {
+async function claim({ recreates, kept = false, synced, archil, keys: saved } = {}) {
   const dir = realpathSync(mkdtempSync(join(process.env.TMPDIR ?? tmpdir(), "agentrun-lost-computer-")));
   dirs.push(dir);
   const root = join(dir, "work");
@@ -94,8 +95,8 @@ async function claim({ recreates, kept = false, synced, archil } = {}) {
   };
   const sealKey = randomBytes(32);
   const vendor = synced ? "daytona" : "modal";
-  for (const [name, value] of Object.entries(synced ? { DAYTONA_API_KEY: "fake-test-key" } : { MODAL_TOKEN_ID: "mi", MODAL_TOKEN_SECRET: "ms" })) await putSealedKey(store, sealKey, name, value);
-  const record = { created: [], requests: [], released: [], revoked: 0, minted: 0, inherited: 0, notes: [], lose: () => false, attachOf: undefined, refuse: 0, lostAnswer: GONE };
+  for (const [name, value] of Object.entries(saved ?? (synced ? { DAYTONA_API_KEY: "fake-test-key" } : { MODAL_TOKEN_ID: "mi", MODAL_TOKEN_SECRET: "ms" }))) await putSealedKey(store, sealKey, name, value);
+  const record = { created: [], requests: [], released: [], revoked: 0, minted: 0, inherited: 0, notes: [], lines: [], lose: () => false, attachOf: undefined, refuse: 0, refusal: { code: "vendor", vendor: "modal", message: "Modal answered 503" }, lostAnswer: GONE };
   const held = new Map();
   if (kept) {
     held.set("c0", fakeComputer(root));
@@ -112,7 +113,7 @@ async function claim({ recreates, kept = false, synced, archil } = {}) {
       record.requests.push(context.requestId);
       if (record.refuse > 0) {
         record.refuse -= 1;
-        return { ok: false, error: { code: "vendor", vendor: "modal", message: "Modal answered 503" } };
+        return { ok: false, error: record.refusal };
       }
       record.created.push(spec);
       const id = `c${record.created.length}`;
@@ -170,6 +171,7 @@ async function claim({ recreates, kept = false, synced, archil } = {}) {
     revokeMount: async () => void (record.revoked += 1),
     inheritMount: () => void (record.inherited += 1),
     onComputerNote: (words) => void record.notes.push(words),
+    log: (line) => void record.lines.push(line),
     ...(recreates === undefined ? {} : { recreates }),
   });
   const answer = await at(3);
@@ -328,6 +330,29 @@ test("a start that fails answers its words and counts for nothing: the next call
   assert.deepEqual(record.requests, ["run-1#3", "run-1#3#lost-1", "run-1#3#lost-1", "run-1#3#lost-1"], "each try under the same request");
   assert.deepEqual(record.released, [["c1", "delete"]], "the lost one let go once");
   assert.deepEqual(paused, []);
+  await answer.release();
+});
+
+test("a loss and a failed replacement start whose words carry the provider's own key (opaque, no secret's shape): the runner log lines have the words, never the key", async () => {
+  // Dummy keys, neither of a secret's shape: only the provider's keys, passed to the loss's log line, cut them.
+  const TOKEN = "plain-modal-token-for-tests";
+  const SECRET = "plain-modal-secret-for-tests";
+  const { record, inCall, answer } = await claim({ keys: { MODAL_TOKEN_ID: TOKEN, MODAL_TOKEN_SECRET: SECRET } });
+  record.lose = (id) => id === "c1";
+  record.lostAnswer = (id) => ({ ok: false, error: { code: "gone", message: `the connection to ${id} ended for ${TOKEN}` } });
+  const cut = await inCall(...STAT);
+  assert.equal(cut.ok, false);
+  record.refuse = 1;
+  record.refusal = { code: "vendor", vendor: "modal", message: `Modal answered 503 to ${TOKEN}:${SECRET}` };
+  const refused = await inCall(...STAT);
+  assert.equal(refused.ok, false);
+  for (const words of [cut.error.message, refused.error.message]) assert.ok(!words.includes(TOKEN) && !words.includes(SECRET), words);
+  for (const [site, mark] of [["lost", "the connection to c1 ended"], ["lost-start", "Modal answered 503"]]) {
+    const lines = record.lines.filter((line) => line.includes(mark));
+    assert.equal(lines.length, 1, `${site}: one runner log line: ${JSON.stringify(record.lines)}`);
+    assert.ok(lines[0].startsWith(`run run-1 ${site}: `), lines[0]);
+    assert.ok(!lines[0].includes(TOKEN) && !lines[0].includes(SECRET), `${site}: the provider's keys are cut from the log line: ${lines[0]}`);
+  }
   await answer.release();
 });
 
