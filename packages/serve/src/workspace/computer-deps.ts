@@ -36,6 +36,7 @@ import { type ClaimComputer, type ClaimLaunch, computerForClaim, type ComputerFo
 import { computerHeldWords, computerLapsedWords, computerLostWords, computerRefusedWords, KEEP_WORDS } from "./computer-kept.js";
 import { storeLedger } from "./computer-ledger.js";
 import { computerProviderFactories, computerProviderMakers, type ProviderLoad, providerSecretsOf } from "./computer-providers.js";
+import { filesKeepWords } from "./own-disk.js";
 import { aLabel, type ComputerSettingKind, type KindRegistry, needsNetwork, noNetworkRefusal, type ProviderEntry, vendorNetworkOnly } from "./resolve-computer.js";
 
 type ComputerKindOf = Exclude<ComputerSettingKind, "none">;
@@ -331,13 +332,10 @@ export const computerReplacedNote = ({ kind, folderKept }: Replaced): string => 
  *  told a screenshot can't be saved to its files, and no save_as
  *  or file tool is promised (bash may still be offered, so nothing more is claimed). `outlives`: the computer is a
  *  person's paired one or the agent's own (ClaimComputer.outlives), never deleted when the run ends, so what is saved on
- *  it stays there. */
-export const computerFilesNote = ({ kind, screenshot, writes, outlives }: { readonly kind: "desktop" | "phone"; readonly screenshot: boolean; readonly writes: boolean; readonly outlives?: boolean }): string => {
-  const keep = writes
-    ? `Keep anything the user should get in the run's files, the folder your file tools work on${screenshot ? "; computer_screenshot with save_as saves the screen there as a PNG" : ""}.`
-    : "Screenshots can't be saved to the run's files here (write isn't offered): put what you found in your answer.";
-  return `${SERVER_NOTE_LABEL}this ${kind}'s own disk is not this run's files: nothing saved on the ${kind} reaches the user, and ${outlives ? `it stays on the ${kind} after the run ends` : "it is deleted when the run ends"}. ${keep}`;
-};
+ *  it stays there. What it should do instead is filesKeepWords', which each file its computer writes there is told too
+ *  (own-disk.ts). */
+export const computerFilesNote = ({ kind, screenshot, writes, outlives }: { readonly kind: "desktop" | "phone"; readonly screenshot: boolean; readonly writes: boolean; readonly outlives?: boolean }): string =>
+  `${SERVER_NOTE_LABEL}this ${kind}'s own disk is not this run's files: nothing saved on the ${kind} reaches the user, and ${outlives ? `it stays on the ${kind} after the run ends` : "it is deleted when the run ends"}. ${filesKeepWords({ screenshot, writes })}`;
 
 /** What the run's model is told, once in its run, when its computer reaches less than the internet (ClaimComputer.reach),
  *  labelled as the server's (SERVER_NOTE_LABEL), so it never spends its steps retrying what is refused there: with

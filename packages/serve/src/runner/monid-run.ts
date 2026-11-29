@@ -186,6 +186,7 @@ export function withMonid(mcp: ClaimMcp | undefined, monid: ClaimMonid | undefin
     effectOf: (name) => mcp?.effectOf(name),
     priceOf: (name) => mcp?.priceOf(name) ?? monid.priceOf(name),
     fresh: async () => (await mcp?.fresh()) ?? [],
+    settleOpen: async () => mcp?.settleOpen(),
     release: () => mcp?.release(),
   };
 }

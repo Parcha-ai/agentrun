@@ -7,7 +7,8 @@
 //   request this booking admitted and still in flight is no spend: it is held (below), never read as spent;
 // - `inFlight`: the requests this booking admitted that no record shows answered yet, each at what it was held at, so two
 //   sessions asking at once never both take room only one of them fits. A hold-only step is marked `stays` (no request
-//   waits on it), and so is one admitted RECORD_WAIT_MS ago that no record shows at all (its write refused: a phantom);
+//   waits on it), as is a pending step (paid.pending: settled only by a later call, which may be the one waiting), and
+//   so is one admitted RECORD_WAIT_MS ago that no record shows at all (its write refused: a phantom);
 // - what was spent beside its sessions on the run's behalf (`sessions.beside`: a run's learning, graded by runs of its
 //   own), read with them at each admission and added to `spentUsd`, so a run and what it pays for elsewhere never pass
 //   its cap together. Unknown (null) makes the run's spend unknown.
@@ -168,9 +169,10 @@ export function runBooking(sessions: RunSessions, before: BeforeRequest, options
           ...(request.route === undefined ? {} : { route: request.route }),
           ...(freeRequest ? { freeRequest: true as const } : {}),
           ...(localRequest ? { localRequest: true as const } : {}),
-          // A hold-only step, or money already owed (a browser session's reserve or release, settled when its session
-          // ends, not when a call answers): never waited on.
-          ...(request.paid?.hold || request.paid?.owed ? { stays: true as const } : {}),
+          // A hold-only step, money already owed (a browser session's reserve or release, settled when its session
+          // ends, not when a call answers), or a pending step (a fal job its submit left running, settled only by a later
+          // call that may itself be waiting here): never waited on.
+          ...(request.paid?.hold || request.paid?.owed || request.paid?.pending ? { stays: true as const } : {}),
         });
       }
       return { verdict, settling };

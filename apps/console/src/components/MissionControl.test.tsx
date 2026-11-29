@@ -47,9 +47,11 @@ describe("MissionControl", () => {
     const html = renderToStaticMarkup(createElement(MissionControl, { view }));
     expect(html).toContain(`<h1 class="${pageTitleClass}">`);
   });
-  it("offers Your year, except where the answer is sample data (demo mode has no /wrapped)", () => {
-    expect(renderToStaticMarkup(createElement(MissionControl, { view }))).toContain('href="#/wrapped"');
-    expect(renderToStaticMarkup(createElement(MissionControl, { view, yearLink: false }))).not.toContain("#/wrapped");
+  it("keeps Your year out of its top bar, loaded or still reading", () => {
+    for (const html of [renderToStaticMarkup(createElement(MissionControl, { view })), renderToStaticMarkup(createElement(MissionControl, { view: null }))]) {
+      expect(html).not.toContain("#/wrapped");
+      expect(html).not.toContain("Your year");
+    }
   });
   it("links each recent run to its page, and each agent to its page's Runs tab", () => {
     const html = renderToStaticMarkup(createElement(MissionControl, { view }));

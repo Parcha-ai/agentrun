@@ -1635,10 +1635,12 @@ it starts:
   "not_set_up_here", message}]`, empty when there is none): no key for the model's provider, no default model for a
   revision that names none, no model for a tier a workflow's nodes name, no key for the decision provider a workflow's
   typed questions name ([decision workflows](#decision-workflows)). A decision provider this server does not have
-  refuses the save.
+  refuses the save. A definition that asks to learn on a server whose learning is off (`--learning off`) saves too,
+  with a warning at `definition.learning` (reason `not_allowed`): its runs start and learn nothing
+  ([learning](#learning)).
 
 A run is refused before it starts, `409 agent_not_runnable`, saying which, for any of these: a warning the host has not
-fixed yet, or a revision saved before these checks. A run needs only the tiers it uses: an agentic one its model or the default, a workflow the tiers its nodes name, so a
+fixed yet (never the learning one: that run starts), or a revision saved before these checks. A run needs only the tiers it uses: an agentic one its model or the default, a workflow the tiers its nodes name, so a
 workflow of fast nodes runs with `AGENT_MODEL_FAST` and no `AGENT_MODEL`. A run thinks at its `effort` (`low`, `medium`,
 `high`), else at its agentic revision's `thinking` (`low` to `max`), else at the host's `AGENT_THINKING` (one of those
 levels exactly), else at its harness's own default; it is never off (pi never asks a model the catalog does not list,
@@ -1720,6 +1722,8 @@ with too little left they are dropped and spend nothing. GET `/v2/runs/{run_id}`
   child counts as ended.
 - Revoke the key once the run is terminal and `learning_work.state` is not `running`. No request of the run or its
   children answers 401 for it then.
+- `dropped`, when any piece dropped before it started: each one's `kind` (`replay` or `shadow`), `reason`
+  (`no_budget`), `at` and `detail` in words. The run's timeline has a `learning` row for each, saying the same.
 - `deadline_at`, while `running`: the latest instant that work may still spend on the key. It is the later of the
   compile turn's start plus its 10 minute timeout and each child's start plus 30 minutes, and it only moves later. The
   server cancels a child still at work at its 30 minutes, as a person's cancel is, and it then counts as ended. Set
@@ -5160,7 +5164,37 @@ A completed agentic run's `result` is `{output: null, final_answer}`; a complete
 Learning is off unless an agent's definition says `learning: true` (an agentic one: a workflow refuses the field). A
 definition that sets it keeps it on its revision, `false` included, and an edit that leaves it out keeps the agent's; one
 that never sets it stores nothing, so its revision id is the one it had before the switch. The server's `--learning off`
-turns learning off for every run it starts, whatever the agent says.
+turns learning off for every run it starts, whatever the agent says. A save there of a definition that asks to learn
+(`learning: true` or the loop's object, on any kind of agent) is not refused: it answers `201` (an edit `200`) with the
+learning kept as given and a warning in `warnings`, `{field: "definition.learning", reason: "not_allowed", message}`,
+saying the server's learning is off (`--learning`, `AGENTRUN_SERVE_LEARNING`) and its runs learn nothing until it is on.
+
+A run can also ask for it at its start (`POST /v2/agents/{id}/runs`, the field `learning`):
+
+- `"use"`: the run starts from what its agent learned and keeps nothing (a held-out evaluation).
+- `{"settings": {...}}` (`capabilities.features.run_learning`): the run learns for its agent with those loop numbers,
+  whatever its revision's `learning` says, one that says none included. `settings` takes what a definition's `learning`
+  object takes (`compile_after`, `agree_min`, `audit_every`, ...), each left out at its default. The numbers stand for
+  that run: when its job compiles, the bar its check passes, how often its served answer is audited. The start must
+  bring its own `model_key` and `max_cost_usd`, else `400 learning_needs_cap` and nothing starts or is stored, since all
+  of its learning work spends that key inside that cap: the compile turn inside its claim, a check's replay runs on
+  their share of what the cap leaves, and an audit's shadow on what is left after that. A replay or a shadow that does
+  not fit is dropped before it starts, nothing spent, and says so in words in the run's `learning_work.dropped` and in a
+  `learning` row of its timeline. A follow-up keeps the numbers and spends its own key alone: once the run's turn ended
+  (which erases its key), a message to it must bring `model_key` (the run's `max_cost_usd` still caps it), else
+  `400 learning_needs_cap` and nothing is written, whatever key the server holds; a grade's words open no feedback round
+  on it. On a server whose learning is off the object is
+  `400 learning_off` ("Learning is off on this server."), nothing stored, and `features.run_learning` is `false`. Once
+  a run asked, its agent's own learning reads take the newer of its newest run that asked (from its start) and its
+  current revision (from its save): the agent's `learning.pending`, its learning loop and promotions reads, an owner's
+  replay and an audit's hold. So an agent whose definition has no learning reads as learning while its runs learn, a
+  revision saved after that run wins (one saying `learning: false` reads as not learning), and the next run that asks
+  wins again. The ask is recorded for the agent before the run is made: if that write fails the start is refused with a
+  5xx and nothing is made. Of starts that overlap, the agent reads the newest whose run was made; one that makes no run
+  never hides the one before it. A purged run (`DELETE /v2/runs/{run_id}`) no longer counts: the agent reads the newest
+  asking run still there. An inline run (`POST /v2/runs`) takes `"use"` alone. The object on a start a trigger
+  makes (a launch hook host's `trigger_firing`) or on a workflow revision's is `422` at `learning`, nothing stored: a
+  run a trigger starts keeps its revision's learning, and a workflow's run learns nothing.
 
 An agent learns two things. Its owner's corrections: the words they give after a run (a grade's, or a message after
 the job's first) become one line of the agent's `corrections.md`, and every later run reads the file whole. And its
