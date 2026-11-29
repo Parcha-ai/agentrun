@@ -84,6 +84,8 @@ test("a CLI error that quotes a held secret is served without it: the run's view
     assert.ok(!message.includes(held), `${what} never serves the held value: ${JSON.stringify(served?.error)}`);
     assert.ok(message.includes("MCP server 'door' refused the token"), `${what} keeps the CLI's other words: ${JSON.stringify(served?.error)}`);
   }
+  // A failure that is no cut serves no answer: only a run cut at its output limit, or ended by its cap, keeps one.
+  assert.equal((await viewOverStore(opened.server, "run-1", deps))?.result, null);
 });
 
 test("a CLI error cut at its bound never splits a character: an emoji straddling the cut leaves no lone surrogate", async (t) => {

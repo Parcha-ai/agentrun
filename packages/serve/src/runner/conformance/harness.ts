@@ -23,6 +23,7 @@ import { sendCommand } from "../commands.js";
 import { callsOf, journalRecords, messagesOf, type CallRecord, type MessageRecord } from "../journal-reader.js";
 import { type AnswerData, KINDS, MESSAGE_SENT_AGAIN } from "../journal-kinds.js";
 import type { EndOfRunAnswer, EndOfRunTurn, LoopFactory } from "../loop-contract.js";
+import { CUT_AT_LIMIT } from "../loop-contract.js";
 import { timelineReducer, type TimelineEvent } from "../../timeline/index.js";
 import { emptyState, translate } from "../../live/translate.js";
 import { servedTimelineRows } from "../../run-timeline-served.js";
@@ -1329,8 +1330,6 @@ const OWN_CODEMODE = (id: string) => `${id} runs the model's scripts in its own 
 /** The cases of the host's tools over a session's tools (runner/meta-tools.ts), which only the adapter loop gives. */
 const META_CASES: ReadonlySet<ConformanceCase> = new Set(["meta-search", "meta-call-park", "meta-call-deny", "meta-codemode-park", "meta-codemode-stop", "meta-codemode-crash"]);
 
-/** What a run whose answer was cut at the model's output limit says (loop-contract.ts cutAtLimit). */
-const CUT_AT_LIMIT = /^the model stopped at its output limit( \(\d+ tokens\))? before finishing its answer$/;
 
 /** The run once it is released in a final state, whichever: a case reads which. */
 async function settledRun(w: { run(): Promise<RunRow> }): Promise<RunRow> {
