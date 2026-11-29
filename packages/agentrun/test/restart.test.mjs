@@ -1,0 +1,102 @@
+// A server restarting (or a gateway in front of it) answers 503 with `details.reason` `server_unavailable` and a
+// Retry-After until it is back, which takes a minute or more. The CLI's plain requests ride that out when they may be
+// sent again (a GET, or a request with --idempotency-key): by time, up to about two minutes from the first such answer,
+// never under the server's wait. A write with no key is sent once. The CLI runs in a child process on a clock 100 times
+// the wall's (the client's fast-clock-preload.mjs), as does this file, so a 90 s restart takes under a second.
+import assert from "node:assert/strict";
+import { spawn } from "node:child_process";
+import { randomBytes } from "node:crypto";
+import { createServer } from "node:http";
+import { test } from "node:test";
+import { setTimeout as wallTimeout } from "node:timers";
+import { fastClock } from "../../client/test/fast-clock.mjs";
+import { keptEnv } from "./support.mjs";
+
+const SPEED = 100;
+const BIN = new URL("../bin/agentrun.mjs", import.meta.url).pathname;
+const PRELOAD = new URL("../../client/test/fast-clock-preload.mjs", import.meta.url).href;
+const ENV = { ...keptEnv(), AGENTRUN_BOXES: "none", AGENTRUN_API_KEY: "fake-test-key", FAST_CLOCK_SPEED: String(SPEED) };
+const RESTARTING = { error: { code: "unavailable", message: "The server cannot answer right now. Try again shortly.", retryable: true, details: { reason: "server_unavailable" } } };
+const LIST = { agents: [], next_cursor: null };
+const BODY = JSON.stringify({ input: { content: "What is the answer?" } });
+
+/** A loopback server, under a random path prefix, that answers every request 503 `server_unavailable` with Retry-After
+ *  5 for `downMs` from its first request, then with `answer(req)` ([status, body]). `requests` lists each one: its
+ *  method, path, Idempotency-Key and when it came, on this file's clock. */
+async function restarting(t, downMs, answer, down = RESTARTING) {
+  const requests = [];
+  const prefix = `/${randomBytes(8).toString("hex")}`;
+  const server = createServer((req, res) => {
+    if (!req.url.startsWith(`${prefix}/v2/`)) return void res.writeHead(404).end();
+    req.resume();
+    req.on("end", () => {
+      requests.push({ method: req.method, path: req.url.slice(prefix.length + 3), key: req.headers["idempotency-key"], at: Date.now() });
+      const [status, body, headers] = Date.now() - requests[0].at < downMs ? [503, down, { "retry-after": "5" }] : answer(req);
+      res.writeHead(status, { "content-type": "application/json", ...headers }).end(JSON.stringify(body));
+    });
+  });
+  await new Promise((resolve) => server.listen(0, "127.0.0.1", resolve));
+  t.after(() => new Promise((resolve) => (server.closeAllConnections(), server.close(resolve))));
+  return { base: `http://127.0.0.1:${server.address().port}${prefix}/v2`, requests };
+}
+
+/** The CLI in a child process on the fast clock: `{ code, out, err }`. Killed after 30 s of the wall (node:timers' own
+ *  setTimeout, which the fast clock leaves alone), a guard. */
+const cli = (args) => new Promise((resolve) => {
+  const child = spawn(process.execPath, ["--import", PRELOAD, BIN, ...args], { env: ENV, stdio: ["ignore", "pipe", "pipe"] });
+  const timer = wallTimeout(() => child.kill("SIGKILL"), 30_000);
+  let out = "";
+  let err = "";
+  child.stdout.on("data", (chunk) => (out += chunk));
+  child.stderr.on("data", (chunk) => (err += chunk));
+  child.once("close", (code) => (clearTimeout(timer), resolve({ code, out, err })));
+});
+
+const gaps = (requests) => requests.slice(1).map((r, i) => r.at - requests[i].at);
+// Each process's clock runs 100 times the wall's from its own start, so a wait in the CLI reads here within a timer's
+// slack of a millisecond of the wall: 100 ms on this clock.
+const SLACK = 100;
+
+test("agents list rides out a server restarting for 90 s: sent again by time, never under its Retry-After", { timeout: 60_000 }, async (t) => {
+  t.after(fastClock(SPEED));
+  const server = await restarting(t, 90_000, () => [200, LIST]);
+  const done = await cli(["agents", "list", "--base-url", server.base]);
+  assert.equal(done.code, 0, done.err);
+  assert.deepEqual(JSON.parse(done.out), LIST);
+  assert.ok(server.requests.at(-1).at - server.requests[0].at >= 90_000, "sent again until the server was back");
+  assert.ok(gaps(server.requests).every((gap) => gap >= 5_000 - SLACK), `each try waited the server's 5 s: ${gaps(server.requests)}`);
+});
+
+test("a start with --idempotency-key rides out a restart under its key; one without is sent once and fails", { timeout: 60_000 }, async (t) => {
+  t.after(fastClock(SPEED));
+  const accepted = () => [202, { run_id: "r1", status: "queued" }];
+  const unkeyed = await restarting(t, 90_000, accepted);
+  const once = await cli(["runs", "start", "a1", "--body", BODY, "--base-url", unkeyed.base]);
+  assert.notEqual(once.code, 0);
+  assert.match(once.err, /server_unavailable/);
+  assert.equal(unkeyed.requests.length, 1, "a start with no key is sent once");
+  const server = await restarting(t, 90_000, accepted);
+  const keyed = await cli(["runs", "start", "a1", "--body", BODY, "--idempotency-key", "k1", "--base-url", server.base]);
+  assert.equal(keyed.code, 0, keyed.err);
+  assert.equal(JSON.parse(keyed.out).run_id, "r1");
+  assert.ok(server.requests.every((r) => r.method === "POST" && r.key === "k1"), "every try carried the key");
+  assert.ok(server.requests.at(-1).at - server.requests[0].at >= 90_000, "the keyed start was sent again until the server was back");
+});
+
+test("a restart longer than two minutes fails agents list with the server's 503, about two minutes in", { timeout: 60_000 }, async (t) => {
+  t.after(fastClock(SPEED));
+  const server = await restarting(t, 600_000, () => [200, LIST]);
+  const done = await cli(["agents", "list", "--base-url", server.base]);
+  assert.notEqual(done.code, 0);
+  assert.match(done.err, /server_unavailable/);
+  const took = server.requests.at(-1).at - server.requests[0].at;
+  assert.ok(took >= 110_000 && took <= 130_000, `it gave up about two minutes in: ${took} ms`);
+});
+
+test("any other 503 is still answered at once: agents list sends it once", { timeout: 60_000 }, async (t) => {
+  t.after(fastClock(SPEED));
+  const server = await restarting(t, 90_000, () => [200, LIST], { error: { code: "unavailable", message: "Busy.", retryable: true } });
+  const done = await cli(["agents", "list", "--base-url", server.base]);
+  assert.notEqual(done.code, 0);
+  assert.equal(server.requests.length, 1);
+});
