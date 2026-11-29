@@ -103,10 +103,10 @@ const CALLER: Json = {
   properties: {
     kind: {
       type: "string", enum: ["workspace_key", "personal_key", "session", "server_token", "oauth_grant"],
-      description: "`workspace_key`: a key made for a workspace (on this server, a key made in its console). `personal_key`: a person's own key (hosted; its `workspace` is null). `session`: a signed-in console page. `server_token`: a token the server was started with. `oauth_grant`: an OAuth access token a person granted (hosted; `key` null, `workspace` the grant's).",
+      description: "`workspace_key`: a key made for a workspace (on this server, a key made in its console). `personal_key`: a person's own key (hosted; its `workspace` is that person's own, never null). `session`: a signed-in console page. `server_token`: a token the server was started with. `oauth_grant`: an OAuth access token a person granted (hosted; `key` null, `workspace` the grant's).",
     },
     key: { oneOf: [CALLER_REF, { type: "null" }], description: "The key's or token's id and name as its owner configured them, never anything of its secret; null for a session, a grant, or a credential with no such id." },
-    workspace: { oneOf: [CALLER_REF, { type: "null" }], description: "The workspace the request acts in, as the backend took it; null when it acts in none." },
+    workspace: { oneOf: [CALLER_REF, { type: "null" }], description: "The workspace the request acts in, as the backend took it; null when it acts in none. Never null for a `personal_key`: it acts in its person's own workspace." },
   },
   "x-agentrun-serve": "caller/1",
 };
