@@ -868,10 +868,12 @@ test("a name or a take-back held mid-write while another start names itself lose
   } : typeof target[k] === "function" ? target[k].bind(target) : target[k]) });
   const racing = { runs: store.runs, settings };
   const names = async () => (await runLearningNamesOf(store.settings, "a1")).map((one) => one.run);
-  // A's name waits, B names itself, then A writes: B's name stays.
+  // A's name waits, B names itself, then A writes: B's name stays. (One that writes nothing ends without waiting: the hold
+  // is let go, so the next write isn't held in its place.)
   const first = hold();
   const naming = noteRunLearning(racing, "a1", "run-A", now + 1_000);
-  await first.reached;
+  await Promise.race([first.reached, naming]);
+  held = undefined;
   const b = await noteRunLearning(racing, "a1", "run-B", now + 2_000);
   first.release();
   const a = await naming;
@@ -879,7 +881,8 @@ test("a name or a take-back held mid-write while another start names itself lose
   // A's take-back waits, C names itself, then A's goes: C's name stays.
   const second = hold();
   const undoing = a.undo();
-  await second.reached;
+  await Promise.race([second.reached, undoing]);
+  held = undefined;
   const c = await noteRunLearning(racing, "a1", "run-C", now + 3_000);
   second.release();
   await undoing;
