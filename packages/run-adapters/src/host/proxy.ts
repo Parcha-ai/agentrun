@@ -723,8 +723,9 @@ export const modelRefusedWords = (model: string, status: number): string => `the
 /** Whether a provider's error answer refuses the request's model: a 400 or 404 whose JSON `error` (or the body itself)
  *  names `model` as the parameter it refuses, has the code model_not_found, or whose message names one of `models` as a
  *  whole id (namesId: the ids this request asked for and sent, never another's, nor one inside a longer word), as
- *  OpenRouter's "<id> is not a valid model ID" does. Read by
- *  its fields first; its message only for an id the request itself carried. */
+ *  OpenRouter's "<id> is not a valid model ID" does. Read by its fields first: a `param` other than model, or a word
+ *  code (unsupported_value), refuses something else. Its message counts only when it refuses a model in words
+ *  (MODEL_REFUSAL_WORDS) and names an id the request itself carried. */
 export function modelRefusalOf(status: number, body: string, models: readonly string[]): boolean {
   if (status !== 400 && status !== 404) return false;
   let parsed: unknown;
@@ -737,9 +738,16 @@ export function modelRefusalOf(status: number, body: string, models: readonly st
   const top = parsed as Record<string, unknown>;
   const error = (top.error && typeof top.error === "object" ? top.error : top) as Record<string, unknown>;
   if (error.param === "model" || error.code === "model_not_found" || error.type === "model_not_found") return true;
+  // A refusal of another parameter (OpenAI's "'none' is not supported with the '<id>' model", param reasoning.effort) or
+  // another problem by its code names the model too, and is the provider's own answer to keep.
+  if (typeof error.param === "string" && error.param) return false;
+  if (typeof error.code === "string" && !/^\d+$/.test(error.code)) return false;
   const message = typeof error.message === "string" ? error.message : "";
-  return models.some((model) => namesId(message, model));
+  return MODEL_REFUSAL_WORDS.test(message) && models.some((model) => namesId(message, model));
 }
+/** Words that refuse a model itself, for an answer that says so only in its message (OpenRouter's "<id> is not a valid
+ *  model ID"); words that only name the model ("not supported with the <id> model") are not among them. */
+const MODEL_REFUSAL_WORDS = /not a valid model|invalid model|unknown model|no such model|does not exist|not found|no endpoints found|is not available|not served/i;
 /** The characters a model id is made of: an id named in words stands between characters outside them (a space, a quote). */
 const ID_CHAR = /[A-Za-z0-9._:/@+-]/;
 /** Whether `text` names `id` as a whole id, not inside a longer word or id ("m" is not named by "dummy", nor "gpt-x" by
