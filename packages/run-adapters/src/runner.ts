@@ -64,7 +64,7 @@ export type BeforeRequest = (request: {
    *  `hold`: a hold-only step, given back on a lost claim; `pending`: a step that may settle after its call returns, held
    *  and never waited on, booked at its hold when cut (PENDING_AT_HOLD); `ref`: the one booking it names; `under`: the model session
    *  whose tool call it runs in, whose requests in flight it never waits on (ModelRequest.paid). */
-  paid?: { name: string; basis: string; call?: string; charged_by?: string; tool?: string; tag?: string; owed?: true; hold?: true; pending?: true; ref?: string; under?: string };
+  paid?: { name: string; basis: string; call?: string; charged_by?: string; tool?: string; tag?: string; owed?: true; hold?: true; pending?: true; ref?: string; under?: string; least?: { usd: number; basis: string } };
   /** A side call (ModelRequest.side): on another model than the session's (a client's), or the host's own (`host`). */
   side?: true;
   /** A request on the session's model that is no answer of the turn (ModelRequest.unanswered: a title, a summary, a

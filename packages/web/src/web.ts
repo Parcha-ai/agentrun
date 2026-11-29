@@ -230,20 +230,24 @@ export function createWeb(config: WebConfig): Web {
     let at = -1;
     let unsent: string | undefined;
     let booked = true;
-    const answer = await (config.pay ?? unmetered)(fee, async () => {
-      if (lines) at = lines.push(fee) - 1;
-      const response = await send();
+    // Its line: the fee, or, when the cap held less of it (Fee.least), what the cap held. Never the fee's least.
+    const { least: _least, ...priced } = fee;
+    let line: Fee = priced;
+    const answer = await (config.pay ?? unmetered)(fee, async (heldUsd) => {
+      if (heldUsd !== undefined && heldUsd < fee.usd) line = { ...priced, usd: heldUsd, basis: `${fee.basis}, held at the $${heldUsd} the cap had left` };
+      if (lines) at = lines.push(line) - 1;
+      const response = await send(heldUsd);
       unsent = unsentOf(response);
       return response;
     }, charged, (landed) => {
       booked = landed;
       settled?.(landed);
     });
-    if (lines && at >= 0 && unsent !== undefined) lines[at] = booked ? { ...fee, usd: 0, basis: `not billed (not sent: ${unsent})` } : { ...fee, basis: `${fee.basis}; its settle failed, so the hold stands, not $0 (not sent: ${unsent})` };
+    if (lines && at >= 0 && unsent !== undefined) lines[at] = booked ? { ...line, usd: 0, basis: `not billed (not sent: ${unsent})` } : { ...line, basis: `${line.basis}; its settle failed, so the hold stands, not $0 (not sent: ${unsent})` };
     // A provider that reports what an answer cost (keyed.ts chargeOf): the line is that charge, in its words, once the
     // cap's settle is written; a settle that failed leaves it at the hold.
     const said = unsent === undefined ? chargedSaid(charged) : undefined;
-    if (lines && at >= 0 && said !== undefined && charged) lines[at] = booked ? { ...fee, usd: Math.min(charged(), fee.usd), basis: said } : { ...fee, basis: `${fee.basis}; its settle failed, so the hold stands (${said})` };
+    if (lines && at >= 0 && said !== undefined && charged) lines[at] = booked ? { ...line, usd: Math.min(charged(), line.usd), basis: said } : { ...line, basis: `${line.basis}; its settle failed, so the hold stands (${said})` };
     return answer;
   };
 
