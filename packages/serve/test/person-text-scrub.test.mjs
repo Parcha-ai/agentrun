@@ -171,6 +171,24 @@ test("an input the scrubber would cut only of what is never held (a value too sh
   assert.equal((await api("GET", `/runs/${runId}`)).body.input, null, "the scrubber would cut it: no altered copy, none at all");
 });
 
+test("a run create's answer and its Idempotency-Key replay give the caller back the input as sent, secret-shaped words and all; the run's reads (its view, Run again) serve none of it", { timeout: 90_000 }, async (t) => {
+  const p = planted();
+  const { api } = await serve(t);
+  assert.equal((await api("POST", "/agents", agent("sent"))).status, 201);
+  const input = { content: `${saying(p)} Then say done.`, item: { password: p.password } };
+  const key = `create-${randomBytes(4).toString("hex")}`;
+  const started = await api("POST", "/agents/sent/runs", { input }, { "idempotency-key": key });
+  assert.equal(started.status, 202, JSON.stringify(started.body));
+  assert.deepEqual(started.body.input, input, "the create's answer: the input as its caller sent it");
+  const replay = await api("POST", "/agents/sent/runs", { input }, { "idempotency-key": key });
+  assert.equal(replay.headers.get("idempotent-replayed"), "true");
+  assert.deepEqual(replay.body.input, input, "its replay: the same");
+  await follow(api, started.body.run_id, ["completed"]);
+  const view = (await api("GET", `/runs/${started.body.run_id}`)).body;
+  assert.equal(view.input, null, `a read of the run serves it whole or not at all: ${JSON.stringify(view.input)}`);
+  assert.deepEqual(kept(view.title, p), [], view.title);
+});
+
 /** A workflow whose one model call is asked its input's question and password, and says them back (the faux model's
  *  answer quotes what it was asked). */
 const fielded = {
