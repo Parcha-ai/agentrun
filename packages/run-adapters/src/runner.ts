@@ -235,8 +235,10 @@ export interface ModelBooking {
   spentUsd(): number | null;
   /** What its host holds for the requests still in flight (admitted, not yet answered): `spentUsd` counts answered ones
    *  only, so a reader of the run's spend that a request overlapping another must see adds this. Null while one in flight
-   *  has no hold (never under a cap, which refuses a request it cannot price): unknown, never read as 0. */
-  heldUsd(): number | null;
+   *  has no hold (never under a cap, which refuses a request it cannot price): unknown, never read as 0. `flying`: the
+   *  figure the requests in flight count at together, given their holds (default: their sum); a step that stays held (a
+   *  hold-only or pending paid step) counts at its hold whatever `flying` says. */
+  heldUsd(flying?: (holdsUsd: readonly number[]) => number): number | null;
   /** Books, once, each paid request a crash cut off (a `runner.request` with no `runner.turn`): a `runner.turn` marked
    *  `cut`, at its hold as the most it can have cost (CUT_AT_HOLD) or, with none, at an unknown price (one billed to a
    *  plan, its runner.request's `plan`: at $0, `billing: "plan"`), and a `request_end` saying so. A booked request is answered, so this is idempotent.
@@ -851,7 +853,12 @@ function bookingFor(writer: SessionWriter, options: ModelPortOptions & { records
     models,
     turns: () => turns,
     spentUsd: () => spentUsd,
-    heldUsd: () => open.reduce<number | null>((sum, flight) => (sum === null || flight.holdUsd === undefined ? null : sum + flight.holdUsd), 0),
+    heldUsd: (flying) => {
+      if (open.some((flight) => flight.holdUsd === undefined)) return null;
+      const stays = open.filter((flight) => flight.stays).reduce((sum, flight) => sum + flight.holdUsd!, 0);
+      const holds = open.filter((flight) => !flight.stays).map((flight) => flight.holdUsd!);
+      return stays + (flying ? flying(holds) : holds.reduce((sum, hold) => sum + hold, 0));
+    },
     bookCut() {
       cutting ??= bookCut().catch((error) => {
         cutting = undefined;
