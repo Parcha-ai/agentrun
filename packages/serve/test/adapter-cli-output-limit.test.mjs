@@ -11,6 +11,7 @@ const { startRunner } = await import("../dist/runner/runner.js");
 const { createAdapterLoop } = await import("../dist/runner/adapter-loop.js");
 const { journalRecords } = await import("../dist/runner/journal-reader.js");
 const { cutAtLimit } = await import("../dist/runner/loop-contract.js");
+const { viewOverStore } = await import("../dist/store-view.js");
 // One claim per case: a lease no stall of a loaded machine outlasts, so a stall never hands the run to a second claim
 // whose turn the case would then read.
 const TIMING = { ...STEADY_LEASE, pollMs: 20, commandPollMs: 30 };
@@ -66,28 +67,35 @@ async function runOnce(t, text, end) {
     const now = await opened.server.runs.get("run-1");
     return ["ended", "failed"].includes(now.state) && now.runner === null && now;
   }, "the run settled and released", 5_000);
+  // The run as GET /runs/{id} serves it.
+  const view = await viewOverStore(opened.server, "run-1", { origin: "https://run.test", serverSecrets: () => [] });
   const records = await journalRecords(opened.server.journal({ runId: "run-1", runner: "reader", epoch: row.epoch, until: 0, from: row.state }), BACKGROUND_CONTEXT);
   // Each message is stamped when it was written (`at`, the loop's clock): checked here, then left out of what is compared.
   const said = records.entries.filter((entry) => entry.kind === "agentrun.message" && entry.data?.role === "model").map((entry) => entry.data);
   for (const message of said) assert.equal(typeof message.at, "number", `the record's message is stamped: ${JSON.stringify(message)}`);
-  return { row, said: said.map(({ at: _at, ...rest }) => rest) };
+  return { row, view, said: said.map(({ at: _at, ...rest }) => rest) };
 }
 
 test("a CLI turn whose final answer the output limit cut ends the run failed, saying so, its cut answer kept", async (t) => {
-  const { row, said } = await runOnce(t, "The answer is", { stopReason: "length", outputTokens: 7 });
+  const { row, view, said } = await runOnce(t, "The answer is", { stopReason: "length", outputTokens: 7 });
   assert.deepEqual([row.state, row.summary], ["failed", cutAtLimit(7)]);
   assert.deepEqual(said, [{ role: "model", text: "The answer is", stopReason: "length", outputTokens: 7 }]);
+  assert.deepEqual([view.status, view.error?.code, view.error?.message], ["failed", "run_failed", cutAtLimit(7)]);
+  assert.deepEqual(view.result, { output: null, final_answer: "The answer is" }, "the run's read serves the cut answer");
 });
 
 test("a CLI turn whose final answer the run's cap cut (its output limited to what the cap left) ends the run failed, naming the cap and the least cap that lets it finish", async (t) => {
-  const { row, said } = await runOnce(t, "Dear Dana,", { stopReason: "length", outputTokens: 7, capCut: { capUsd: 0.5, raiseToUsd: 1.83 } });
+  const { row, view, said } = await runOnce(t, "Dear Dana,", { stopReason: "length", outputTokens: 7, capCut: { capUsd: 0.5, raiseToUsd: 1.83 } });
   assert.deepEqual([row.state, row.summary], ["failed", "the run's $0.50 cap stopped the model at 7 tokens before it finished its answer: raise the cap to at least $1.83 to let it finish"]);
   assert.deepEqual(said, [{ role: "model", text: "Dear Dana,", stopReason: "length", outputTokens: 7, capCut: { capUsd: 0.5, raiseToUsd: 1.83 } }], "the record keeps that the cap cut it");
+  assert.deepEqual([view.status, view.error?.code], ["failed", "run_failed"]);
+  assert.deepEqual(view.result, { output: null, final_answer: "Dear Dana," }, "the run's read serves what the cap let the model write");
 });
 
 test("a CLI that resumes a cut answer inside its turn marks the boundary (text_end): two messages, and the run ends as its last says", async (t) => {
-  const { row, said } = await runOnce(t, ["Part of it", "done"], {});
+  const { row, view, said } = await runOnce(t, ["Part of it", "done"], {});
   assert.deepEqual([row.state, row.summary], ["ended", null]);
+  assert.equal(view.result?.final_answer, "done", "a cut the run went on from changes nothing: the answer is its last");
   assert.deepEqual(said, [{ role: "model", text: "Part of it" }, { role: "model", text: "done" }]);
 });
 
