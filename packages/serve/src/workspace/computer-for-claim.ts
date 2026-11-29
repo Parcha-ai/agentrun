@@ -49,6 +49,7 @@ import { epochOf, isBrowserProvider, ownerFilter, releaseOlder, releaseUnheld, R
 import { type RecordInput, type Recording, type RecordWatch, startRecording } from "../computer-record.js";
 import { computerOfPlace, type ComputerSetting as RevisionComputer, type PlaceView } from "../computer-setting.js";
 import { KEY_TABLE, type KeyTable, type ProviderSettings, providerOptions, settingOptions } from "../computer-keys.js";
+import { capacityEndMessage, createRefusal } from "../computer-capacity.js";
 import { LOST_RECREATES, lostEnd, lostInCallWords, lostRecreatedWords } from "../computer-lost.js";
 import { missingNeeds, needsNoSandboxWords, needsWords } from "../computer-needs.js";
 import { inToolCall, stopRun } from "../paid-calls.js";
@@ -625,13 +626,14 @@ function providerComputer(provider: ComputerProvider, ref: { readonly id: string
  *  (releaseOlderClaims; none at a run's first claim; `releasedOlder`, whether it deleted one), then made with the run's
  *  labels (and the run's folder, when it mounts), connected (providerComputer); its release deletes it. Its interval
  *  (computer-intervals.ts) is opened under `entry` (the provider's registry id) once the create answers, of `kind`, and
- *  ended by each delete that answers ok. */
+ *  ended by each delete that answers ok. A create refused for capacity is said on `log` (createRefusal). */
 async function providerLaunch(
   provider: ComputerProvider,
   claim: { readonly runId: string; readonly epoch: number },
   spec: ComputerSpec,
   signal: AbortSignal | undefined,
   interval: { readonly writes: IntervalWrites; readonly entry: string; readonly kind: string; readonly meter?: ComputeMeter; readonly keptGone?: KeptGone },
+  log: (line: string) => void,
 ): Promise<ProviderComputer & { releasedOlder: boolean }> {
   const { writes, entry, keptGone } = interval;
   const releasedOlder = (await releaseOlderClaims(provider, claim, signal, { entry, writes, ...(keptGone ? { keptGone } : {}) })).length > 0;
@@ -641,7 +643,7 @@ async function providerLaunch(
   const created = await provider.create(spec, { requestId: claimRequestId(claim), ...(signal ? { signal } : {}) });
   if (!created.ok) {
     void ahead?.drop();
-    throw new Error(created.error.message);
+    throw createRefusal(created.error, claim.runId, entry, log);
   }
   const ref = { id: created.value.id, name: created.value.name };
   // What it was made with: its provider's figures where it said them, else what was asked. Metered from here.
@@ -851,6 +853,8 @@ type OwnedContext = {
   readonly provider: string;
   readonly image: string | undefined;
   readonly note: (words: string) => void;
+  /** Where a create refused for capacity is said (createRefusal). */
+  readonly log: (line: string) => void;
 };
 
 /**
@@ -927,7 +931,7 @@ async function ownedStart(
     note(`Attached this agent's computer ${ref.name}, kept from its last run.`);
   } else {
     const created = await provider.create(spec, { ...call, requestId: claimRequestId(claim) });
-    if (!created.ok) throw new Error(created.error.message);
+    if (!created.ok) throw createRefusal(created.error, claim.runId, context.provider, context.log);
     ref = { id: created.value.id, name: created.value.name };
     made = true;
     note(record
@@ -1154,7 +1158,7 @@ export async function computerForClaim(
       const created = await provider.create({ ...spec, ...(mount ? { mount } : {}) }, { requestId: lostRequestId(launch, times), ...call });
       if (!created.ok) {
         void ahead?.drop();
-        throw new Error(created.error.message);
+        throw createRefusal(created.error, launch.runId, entry.id, deps.log ?? stderrLog);
       }
       const ref = { id: created.value.id, name: created.value.name };
       const figures = figuresOf(spec, created.value.resources);
@@ -1358,6 +1362,7 @@ export async function computerForClaim(
           provider: entry.id,
           image: configuration.image,
           note: deps.onComputerNote ?? (() => {}),
+          log: deps.log ?? stderrLog,
         }, signal);
       } else {
         deps.onStarting?.({ provider: entry.label, kind: kind as Exclude<ComputerSettingKind, "none"> });
@@ -1371,7 +1376,7 @@ export async function computerForClaim(
         // janitor's pass is left to wait for, and the run's end removes the row (forgetEnded).
         const ended = givenBack;
         const keptGone = !pairedRow && ended && store.settings ? { id: ended.id, gone: async () => void (await finishedKept(store.settings!, launch.runId, ended)) } : undefined;
-        const fresh = await providerLaunch(provider, launch, spec, signal, pairedRow ? { writes: intervalWrites(undefined), entry: entry.id, kind } : { writes, entry: entry.id, kind, ...(meter ? { meter } : {}), ...(keptGone ? { keptGone } : {}) });
+        const fresh = await providerLaunch(provider, launch, spec, signal, pairedRow ? { writes: intervalWrites(undefined), entry: entry.id, kind } : { writes, entry: entry.id, kind, ...(meter ? { meter } : {}), ...(keptGone ? { keptGone } : {}) }, deps.log ?? stderrLog);
         // A sandbox the claim made is started again when its provider loses it mid-run (lostAware): never a paired
         // computer, nor a desktop or a phone (a person may hold or watch it), nor the agent's own (persistent, above).
         const { releasedOlder } = fresh;
@@ -1462,6 +1467,9 @@ export async function computerForClaim(
     // A computer made before the start failed is the claim's no more: its time booked up to now.
     await meter?.stopAll().catch(() => undefined);
     await revoke().catch(() => undefined);
+    // A create refused for capacity is said on the run's timeline in the run's error's words.
+    const capacity = capacityEndMessage((error as Error | null)?.message);
+    if (capacity !== undefined) deps.onComputerNote?.(capacity);
     throw error;
   }
   const computer = started.computer;
