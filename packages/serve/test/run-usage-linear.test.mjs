@@ -97,3 +97,20 @@ test("a claim is found by the documented rule however the claims' first entries 
   assert.deepEqual(redo.redoneAt(50), { attempt: 2, billable: true }, "no claim redid turn 7 after epoch 4");
   assert.deepEqual(redo.redoneAt(90), { attempt: 1, billable: true }, "turn 8 was never worked again");
 });
+
+test("a browser charge outside the read whose ref two bookings name (a charge booked twice) counts its seconds once", () => {
+  let id = 0;
+  const e = (conversationId, kind, data) => ({ id: String(++id), conversationId, kind, data });
+  const charge = { tool: "browser", charged_by: "browserbase", seconds: 600, tag: "s1", at: "2026-11-19T09:55:00.000Z", final: true };
+  const booking = (turn) => [
+    e(9, "runner.request", { turn, model: "paid:browser", paid: true, tool: "browser", charged_by: "browserbase", tag: "s1", ref: "browser:s1@2026-11-19T09:55:00.000Z/final" }),
+    e(9, "runner.turn", { turn, usd: 0.01, bookedUsd: 0.01, rule: "answered" }),
+  ];
+  const keys = [e(1, "agentrun.session.key", { key: "harness", conversation: 7 }), e(1, "agentrun.session.key", { key: "paid-tools", conversation: 9 })];
+  // The charge's record sits in a range the read leaves out; both bookings are in it.
+  const left = [e(1, "agentrun.browser_charged", charge)];
+  const job = [...keys, ...booking(1), ...booking(2)];
+  const { lines } = usageLinesOf(job, undefined, new Map(), { rows: [], at: 0 }, [], [...keys, ...left, ...job.slice(2)]);
+  const browser = lines.filter((one) => one.meter === "browser_time");
+  assert.deepEqual(browser.map((one) => one.quantity), [600], JSON.stringify(browser));
+});
