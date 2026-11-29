@@ -191,3 +191,20 @@ test("a run id's reservation is let go once its run is made; one a start left be
   assert.equal((await startRun(a, startDeps(stale), entryOf(), BODY)).id, stale, "a stale reservation is taken over");
   assert.equal(await a.settings.get(`run.id_reserved.${stale}`), undefined);
 });
+
+test("a start that fails after reserving its run id, before any write of its run (its learning name), lets the id go: the next start makes the run", async (t) => {
+  const [a] = await twoWriters(t);
+  const id = uuidv7();
+  // The store's settings refuse a run's learning name (agent-run-learning.ts noteRunLearning) and nothing else.
+  const settings = Object.fromEntries(["get", "putIfAbsent", "replaceIf", "removeIf", "remove", "all"].map((name) => [name, a.settings[name].bind(a.settings)]));
+  settings.put = async (key, value) => {
+    if (key.startsWith("agent.run_learning.")) throw new Error("the settings write failed");
+    return a.settings.put(key, value);
+  };
+  const failing = new Proxy(a, { get: (target, prop) => (prop === "settings" ? settings : typeof target[prop] === "function" ? target[prop].bind(target) : target[prop]) });
+  const learning = { ...startDeps(id), learning: "on", seedFor: async () => ({}) };
+  await assert.rejects(startRun(failing, learning, entryOf(), { ...BODY, learning: { settings: { compile_after: 1 } } }, { origin: { key: "idk_learn", fingerprint: "f1" } }), /the settings write failed/);
+  assert.equal(await a.runs.get(id), undefined, "nothing made");
+  assert.equal(await a.settings.get(`run.id_reserved.${id}`), undefined, "the reservation is let go");
+  assert.equal((await startRun(a, startDeps(id), entryOf(), BODY, { origin: { key: "idk_learn", fingerprint: "f1" } })).id, id, "a retry under the key makes the run");
+});

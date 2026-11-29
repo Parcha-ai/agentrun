@@ -708,7 +708,14 @@ export async function startRun(store: Store, deps: StartDeps, entry: AgentEntry,
   // so starts never contend. The store writes no settings row in the run's own transaction, so a name that fails to
   // write refuses the start (the error answers, nothing made), never a run its agent reads nothing of. A start that then
   // makes no run of this id removes its own key; a reader passes over a name whose run is not there.
-  const named = launch.learning?.settings ? await noteRunLearning(store, entry.agent.id, runId, Date.now()) : undefined;
+  let named: Awaited<ReturnType<typeof noteRunLearning>> | undefined;
+  try {
+    named = launch.learning?.settings ? await noteRunLearning(store, entry.agent.id, runId, Date.now()) : undefined;
+  } catch (error) {
+    // Nothing of the run is written: its id's reservation goes with the refusal.
+    await reserved?.release();
+    throw error;
+  }
   try {
     const labels = labelsOf(body.labels);
     return await withHeldFiles(store, deps, runId, entry.agent.id, revision, launch, (launch) => store.runs.create({ id: runId, agentId: entry.agent.id, revisionId: revision.id, expectedCurrent: entry.agent.currentRevision, ...(origin ? { origin } : {}), ...(labels ? { labels } : {}), ...(firing ? { firing } : {}) }, { body: launchBody(launch), ...(sealed ? { sealed: sealed(runId, launch, target) } : {}) }));
