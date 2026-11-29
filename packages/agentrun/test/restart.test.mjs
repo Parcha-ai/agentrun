@@ -114,12 +114,14 @@ test("start --wait keeps one two-minute bound through a restart that never ends:
   // runs start --wait retries a refused start itself (to START_MS), so its request is not also retried by the restart
   // rule: a restart past the bound ends the command inside the one 120 s, not 120 s of restart per try. The start loop
   // stops once its next wait (at most 30 s) would cross the bound, so it exits within 30 s of it: here its waits are
-  // 5, 5, 5, 5, 8, 16, 30, 30 s (104 s), and the next 30 s would cross.
-  t.after(fastClock(SPEED));
+  // 5, 5, 5, 5, 8, 16, 30, 30 s (104 s), and the next 30 s would cross. The last try has what is left of the bound
+  // to be answered, so this test runs at 20 times the wall, not 100: a few ms of a loaded machine are not seconds.
+  const speed = 20;
+  t.after(fastClock(speed));
   const down = { error: { ...RESTARTING.error, details: { reason: "server_unavailable", run_id: "01a2b3c4-run" } } };
   const server = await restarting(t, 600_000, () => [500, {}], down);
   const started = Date.now();
-  const done = await cli(["runs", "start", "a1", "--body", BODY, "--wait", "--idempotency-key", "k-restart-1", "--base-url", server.base]);
+  const done = await cli(["runs", "start", "a1", "--body", BODY, "--wait", "--idempotency-key", "k-restart-1", "--base-url", server.base], { FAST_CLOCK_SPEED: String(speed) });
   const exited = Date.now() - started;
   assert.equal(done.code, 1, done.err);
   assert.match(done.err, /k-restart-1/, "the words name the key");
