@@ -860,6 +860,8 @@ export const ROUTES: readonly Route[] = [
   { method: "POST", pattern: /^\/quotes$/, name: "createQuote", capability: "quotes" },
   { method: "GET", pattern: /^\/usage$/, name: "getUsage" },
   { method: "GET", pattern: /^\/stats$/, name: "getStats" },
+  // Who opened this request (caller/1): read from its credential each time, never kept.
+  { method: "GET", pattern: /^\/caller$/, name: "getCaller" },
   // The runs waiting and held, the live runners and their free slots, and the recent hand-backs (capacity.ts).
   { method: "GET", pattern: /^\/capacity$/, name: "getCapacity" },
   // A year of the work under this machine's home (wrapped.ts), on a server on the person's own machine alone.
@@ -1262,6 +1264,8 @@ function capabilitiesWith(env: NodeJS.ProcessEnv, maxRuns: number, harnesses: Ha
       /** POST /agents/{agent_id}/runs and POST /runs take `run_id`: the run is made under the caller's UUIDv7 (validate.ts
        *  runIdIssues), so a host that queues runs can name the id before the launch. */
       caller_run_id: true,
+      /** GET /caller (caller/1): who opened the request, its kind, key and workspace, read on each request. */
+      caller: true,
       /** /settings/webhook: one URL POSTed, signed by the Standard Webhooks spec, when a run needs its person and when it
        *  ends (webhooks.ts); its secret kept sealed under the same seal key. */
       // Always sealed: the server starts with its seal key (seal-key.ts bootSealKey), so nothing is kept in the clear.
@@ -6663,6 +6667,24 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
         if (!read) throw new ApiError("unavailable", `This machine's session history for ${year} is still being read: ask again in a few seconds.`, { retry_after_ms: 5_000 });
         const analytics = await analyticsOverStore(store, { from: new Date(year, 0, 1).toISOString(), to: new Date(year + 1, 0, 1).toISOString() });
         return send(res, 200, wrappedView(read.wrapped, analytics.bySource.filter((g) => g.source !== "live").map((g) => ({ source: g.source, runs: g.runs })), read.unread, analytics.cache, analytics.secrets));
+      }
+      case "getCaller": {
+        // caller/1: who opened this request, from the credential the gate above took, on every request and kept nowhere.
+        // A page session first (page.ts put the server's token on its request); then a key made in the console; then a
+        // server token, by the id its configuration gave it (AGENTRUN_TOKENS, else `default`), never anything of its
+        // bytes. The workspace is the one the request acts in, which the gate took from its header (workspace-scope.ts):
+        // never the raw header, which the gate refused already when it is no workspace's.
+        const scoped = workspaceNow();
+        const workspace = scoped === undefined ? null : { id: scoped, name: scoped };
+        const fresh = { "cache-control": "no-store" };
+        if (byOwnerSession(req) || byConsoleSession(req)) return send(res, 200, { kind: "session", key: null, workspace }, fresh);
+        const keyId = keyUsed.get(req);
+        if (keyId !== undefined) {
+          const name = apiKeys.list().keys.find((held) => held.id === keyId)?.name;
+          return send(res, 200, { kind: "workspace_key", key: name === undefined ? null : { id: keyId, name }, workspace }, fresh);
+        }
+        const tokenId = tokenUsed.get(req);
+        return send(res, 200, { kind: "server_token", key: tokenId === undefined ? null : { id: tokenId, name: tokenId }, workspace }, fresh);
       }
       case "getStats": {
         const filter = analyticsFilter(url);

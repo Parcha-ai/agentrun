@@ -11,6 +11,8 @@ import { test } from "node:test";
 import { call, cookieOf, launchFor, serve, withEnv } from "./support.mjs";
 import { meetsDocument } from "./webhook-support.mjs";
 
+const { API_KEY_PREFIX } = await import("../dist/api-keys.js");
+
 const SEAL = { AGENTRUN_SEAL_KEY: randomBytes(32).toString("base64") };
 /** A test password, no real one: one of the source export's declared fakes, and 12 characters, the owner's minimum. */
 const PASSWORD = "not-a-secret";
@@ -19,6 +21,9 @@ const W2 = "org:other-2";
 
 /** Every 4-character piece of `secret` that `text` holds. */
 const pieces = (text, secret) => [...Array(secret.length - 3).keys()].map((i) => secret.slice(i, i + 4)).filter((piece) => text.includes(piece));
+/** A server token of 40 capital letters and digits: no answer here holds four of those in a row, so a piece of it found
+ *  in an answer is the token's, never chance. */
+const tokenOf = () => [...randomBytes(40)].map((byte) => "ABCDEFGHJKLMNPQRSTUVWXYZ23456789"[byte % 32]).join("");
 
 /** GET `path` on `server` with `headers`: its status, body text and parsed body. */
 async function get(server, path, headers = {}) {
@@ -35,7 +40,7 @@ const bearer = (token) => ({ authorization: `Bearer ${token}` });
 
 test("a server token is a server_token under its configured id; a console key is a workspace_key with its id and name; the owner's page is a session; none holds a piece of its secret", async (t) => {
   withEnv(t, SEAL);
-  const server = await serve(t, { accounts: true, openSetup: true, runner: false });
+  const server = await serve(t, { accounts: true, openSetup: true, runner: false, token: tokenOf() });
   const origin = `http://127.0.0.1:${server.port}`;
   const set = await call(server.port, { method: "POST", path: "/v2/setup", headers: { "content-type": "application/json", origin }, body: { password: PASSWORD } });
   assert.equal(set.status, 201, set.text);
@@ -47,12 +52,22 @@ test("a server token is a server_token under its configured id; a console key is
   assert.deepEqual(pieces(token.text, server.token), [], "no piece of the token");
   await meetsDocument(server.api, "/caller", "get", "200", token.body);
 
-  const made = await call(server.port, { method: "POST", path: "/v2/settings/api-keys", headers: { cookie, origin, "content-type": "application/json" }, body: { name: "billing app" } });
-  assert.equal(made.status, 201, made.text);
+  // A key is its public prefix (ar_key_, which the kind's own word shares a piece of) and its random part, the secret.
+  // A random part that happens to share a 4-character piece with the right answer is made again, so a piece found in
+  // the answer is the secret's, never chance.
+  let made;
+  for (let tries = 0; ; tries++) {
+    made = await call(server.port, { method: "POST", path: "/v2/settings/api-keys", headers: { cookie, origin, "content-type": "application/json" }, body: { name: "billing app" } });
+    assert.equal(made.status, 201, made.text);
+    const right = JSON.stringify({ kind: "workspace_key", key: { id: made.json.id, name: "billing app" }, workspace: null });
+    if (!pieces(right, made.json.api_key.slice(API_KEY_PREFIX.length)).length) break;
+    assert.ok(tries < 20, "twenty keys each shared a piece with the answer");
+    await call(server.port, { method: "DELETE", path: `/v2/settings/api-keys/${made.json.id}`, headers: { cookie, origin, "content-type": "application/json" } });
+  }
   const key = await get(server, "/caller", bearer(made.json.api_key));
   assert.equal(key.status, 200, key.text);
   assert.deepEqual(key.body, { kind: "workspace_key", key: { id: made.json.id, name: "billing app" }, workspace: null });
-  assert.deepEqual(pieces(key.text, made.json.api_key), [], "no piece of the key");
+  assert.deepEqual(pieces(key.text, made.json.api_key.slice(API_KEY_PREFIX.length)), [], "no piece of the key");
   await meetsDocument(server.api, "/caller", "get", "200", key.body);
 
   const page = await get(server, "/caller", { cookie });
@@ -62,7 +77,7 @@ test("a server token is a server_token under its configured id; a console key is
   await meetsDocument(server.api, "/caller", "get", "200", page.body);
 
   // Revoked, the key opens nothing: the same 401 as a key never made.
-  const revoked = await call(server.port, { method: "DELETE", path: `/v2/settings/api-keys/${made.json.id}`, headers: { cookie, origin } });
+  const revoked = await call(server.port, { method: "DELETE", path: `/v2/settings/api-keys/${made.json.id}`, headers: { cookie, origin, "content-type": "application/json" } });
   assert.equal(revoked.status, 204, revoked.text);
   const after = await get(server, "/caller", bearer(made.json.api_key));
   assert.equal(after.status, 401, after.text);
@@ -90,8 +105,8 @@ test("no credential, or one this server does not take, is 401: never a caller of
 });
 
 test("on an API-only server each token is its configured id, and the workspace is the one the request acts in, read anew on every request", async (t) => {
-  const SCOPED = randomBytes(24).toString("hex");
-  const OPERATOR = randomBytes(24).toString("hex");
+  const SCOPED = tokenOf();
+  const OPERATOR = tokenOf();
   const server = await serve(t, { runner: false, apiOnly: true, tokens: [{ id: "v2", token: SCOPED }, { id: "ops", token: OPERATOR }], workspaceTokens: ["v2"] });
 
   // Back to back, two workspaces, then the first again, then the operator's token with no workspace: each its own.

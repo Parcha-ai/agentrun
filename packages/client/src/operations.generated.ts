@@ -1406,6 +1406,7 @@ export type Features = {
   };
   thinking?: Array<string>;
   learning?: "on" | "off";
+  caller?: boolean;
   caller_run_id?: boolean;
   run_learning?: boolean;
   browser_live?: {

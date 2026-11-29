@@ -9031,6 +9031,7 @@ class Features(_FeaturesRequired, total=False):
     archive: FeaturesArchive
     thinking: list[str]
     learning: Literal["on", "off"]
+    caller: bool
     caller_run_id: bool
     run_learning: bool
     browser_live: FeaturesBrowserLive
