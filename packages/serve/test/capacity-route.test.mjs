@@ -157,7 +157,9 @@ test("the runner's metric lines: claims, hand-backs by cause, a lost claim, the 
   for (const cause of ["drain", "interrupted", "end_retry", "give_back"]) {
     assert.deepEqual(fieldsOf(metricLine("r1", { type: "handed-back", runId: "run-1", epoch: 3, cause })), { event: "runner_hand_back", runner: "r1", run: "run-1", epoch: "3", cause });
   }
-  assert.deepEqual(fieldsOf(metricLine("r1", { type: "claim-lost", runId: "run-1", epoch: 3, why: "not-renewed" })), { event: "runner_hand_back", runner: "r1", run: "run-1", epoch: "3", cause: "claim_lost", why: "not_renewed" });
+  assert.deepEqual(fieldsOf(metricLine("r1", { type: "claim-lost", runId: "run-1", epoch: 3, why: "not-renewed", lateMs: 31_000 })), { event: "runner_hand_back", runner: "r1", run: "run-1", epoch: "3", cause: "claim_lost", why: "not_renewed", late_ms: "31000" });
+  assert.deepEqual(fieldsOf(metricLine("r1", { type: "claim-lost", runId: "run-1", epoch: 3, why: "fenced" })), { event: "runner_hand_back", runner: "r1", run: "run-1", epoch: "3", cause: "claim_lost", why: "fenced" }, "a fenced claim had no deadline fire");
+  assert.deepEqual(fieldsOf(metricLine("r1", { type: "claim-revived", runId: "run-1", epoch: 3, lateMs: 58_000 })), { event: "runner_claim_revived", runner: "r1", run: "run-1", epoch: "3", late_ms: "58000" });
   assert.deepEqual(fieldsOf(metricLine("r1", { type: "drained", ms: 1200, held: 2, left: 1 })), { event: "runner_drained", runner: "r1", ms: "1200", held: "2", left: "1" });
   for (const event of [{ type: "started", runId: "run-1", agent: "a", kind: "agentic" }, { type: "released", runId: "run-1", epoch: 3, end: "ended" }, { type: "error", step: "poll", message: "x" }]) {
     assert.equal(metricLine("r1", event), undefined, `${event.type} has no metric line`);
