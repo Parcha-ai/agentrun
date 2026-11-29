@@ -192,6 +192,58 @@ test("attached: exec is the computer's process.start in /workspace/<cwd>, read a
   await refused(workspace.exec(["no-such-program-here"], { env: {}, timeoutMs: 1000 }), "NOT_FOUND");
 });
 
+test("attached to a computer whose start waits (process.startWait): a short program is its start alone; a longer one is read on after the start's answer; with stdin the start never waits", async () => {
+  const { root, computer, workspace } = await attached();
+  realProcesses(computer, root);
+  computer.hello = { features: { "process.startWait": true } };
+  const chunks = [];
+  const short = await workspace.exec(["sh", "-c", "echo out; echo err >&2; exit 3"], { env: { PATH: "/usr/bin:/bin" }, timeoutMs: 5000, onOutput: (chunk) => chunks.push([chunk.stream, Buffer.from(chunk.data).toString()]) });
+  assert.deepEqual(computer.methods(), ["process.start"], "one round trip: no read and no wait after the start");
+  assert.equal(computer.calls[0][1].waitMs, 500);
+  assert.deepEqual([Buffer.from(short.stdout).toString(), short.stderr, short.code, short.signal, short.timedOut], ["out\n", "err\n", 3, null, false]);
+  assert.deepEqual(chunks.sort(), [["stderr", "err\n"], ["stdout", "out\n"]]);
+  computer.clear();
+  const long = await workspace.exec(["sh", "-c", "echo a; sleep 0.8; echo b"], { env: { PATH: "/usr/bin:/bin" }, timeoutMs: 5000 });
+  assert.equal(Buffer.from(long.stdout).toString(), "a\nb\n");
+  assert.ok(computer.methods().includes("process.read") && computer.methods().includes("process.wait"), String(computer.methods()));
+  computer.clear();
+  await workspace.exec(["true"], { env: {}, timeoutMs: 120 });
+  assert.equal(computer.calls[0][1].waitMs, 120, "never past the call's own deadline");
+  computer.clear();
+  const fed = await workspace.exec(["sh", "-c", "cat"], { env: { PATH: "/usr/bin:/bin" }, timeoutMs: 5000, stdin: Buffer.from("in") });
+  assert.equal(Buffer.from(fed.stdout).toString(), "in");
+  assert.equal(computer.calls[0][1].waitMs, undefined);
+});
+
+test("attached: a read of a file one computerd read holds is one round trip, its stat and its read asked together; a bigger one still checks its version around its pieces; a link still refuses", async () => {
+  const { root, computer, workspace } = await attached();
+  writeFileSync(join(root, "small.txt"), "hello");
+  writeFileSync(join(root, "big.bin"), Buffer.alloc(COMPUTER_CHUNK + 10, 7));
+  const inner = computer.client;
+  let open = 0;
+  let most = 0;
+  // Each call answers a little later, so calls asked one after another are never open together.
+  computer.client = { ...inner, async call(method, params, options) {
+    most = Math.max(most, ++open);
+    await new Promise((resolve) => setTimeout(resolve, 10));
+    try { return await inner.call(method, params, options); } finally { open--; }
+  } };
+  assert.equal(Buffer.from(await workspace.read("small.txt")).toString(), "hello");
+  assert.deepEqual([computer.methods(), most], [["files.stat", "files.read"], 2]);
+  computer.clear();
+  most = 0;
+  assert.equal((await workspace.read("big.bin")).length, COMPUTER_CHUNK + 10);
+  assert.deepEqual(computer.methods(), ["files.stat", "files.read", "files.stat", "files.read", "files.read", "files.stat"], "a piece read with the stat is never joined to pieces read after it");
+  computer.clear();
+  symlinkSync("small.txt", join(root, "link.txt"));
+  await refused(workspace.read("link.txt"), "ESCAPE");
+  await refused(workspace.read("none.txt"), "NOT_FOUND");
+  mkdirSync(join(root, "dir"));
+  await refused(workspace.read("dir"), "REFUSED");
+  assert.equal((await workspace.read("small.txt", { offset: 1, length: 0 })).length, 0);
+  assert.equal(Buffer.from(await workspace.read("small.txt", { offset: 1, length: 3 })).toString(), "ell");
+});
+
 test("attached: a write asks what is at every folder on its way and at its path at once, one round trip to the computer and not one a folder; each answer is still read in order", async () => {
   const { root, computer, workspace } = await attached();
   mkdirSync(join(root, "a", "b", "c"), { recursive: true });

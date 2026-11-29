@@ -73,7 +73,7 @@
 // if neither can, the call fails in words. exec's own writes are not covered, the same as with no computer.
 import { randomBytes } from "node:crypto";
 import type {
-  CallOptions, ComputerClient, DaemonMethod, DaemonMethods, Empty, FileStat, MountReadBack, MountSpec, ProcessExit, ProcessListParams, ProcessListResult,
+  CallOptions, ComputerClient, DaemonMethod, DaemonMethods, Empty, FileStat, HelloResult, MountReadBack, MountSpec, ProcessExit, ProcessListParams, ProcessListResult,
   ProcessReadParams, ProcessReadResult, ProcessSignalParams, ProcessSignalResult, ProcessStartParams, ProcessStartResult, ProcessWaitParams,
   ProcessWriteParams, Result, WORKSPACE,
 } from "@parcha/agentrun-computer";
@@ -96,10 +96,12 @@ const BACKGROUND: CallOptions = { sync: "background" };
  *  the runner's Workspace across the run channel, where a function is a handle whose call is answered later. */
 export type MountCheck = { readonly readBackOf: (spec: MountSpec, epoch?: number) => MountReadBack | Promise<MountReadBack>; readonly epoch?: number; readonly sync?: true };
 
-/** A computer as attach takes it: its ref, its computerd client, and D's read-back of what it mounts at /workspace. */
+/** A computer as attach takes it: its ref, its computerd client, what its hello said it can do (features), and D's
+ *  read-back of what it mounts at /workspace. */
 export interface AttachableComputer {
   readonly id: string;
   readonly client: ComputerClient;
+  readonly hello?: Pick<HelloResult, "features">;
   readBack(): Promise<Result<MountReadBack>>;
 }
 
@@ -134,6 +136,9 @@ const SYNC_TIMEOUT_MS = 60_000;
 const EXEC_READ_WAIT_MS = 10_000;
 /** How long exec waits for the process's exit once both its streams have ended. */
 const EXEC_EXIT_WAIT_MS = 10_000;
+/** How long exec's start waits for a short program's end (process.startWait), so its answer is one round trip. A longer
+ *  one's output and its kill wait this long for the start's answer, so it stays short. */
+const EXEC_START_WAIT_MS = 500;
 
 const CODES: Record<string, WorkspaceErrorCode> = {
   not_found: "NOT_FOUND", exists: "EXISTS", limit: "TOO_LARGE", timeout: "TIMEOUT",
@@ -169,11 +174,14 @@ function fileToRead(stat: FileStat | undefined, shown: string): FileStat {
 
 /**
  * The bytes of the computer's file at `abs` in `range` (all of it with none, READ_MAX at most), by computerd's
- * files.read in COMPUTER_CHUNK pieces. `opened` answers the file there now (fileToRead), and is asked before any piece,
- * so a read of no bytes still says a missing path or a folder. `shown`: the path as an error names it.
+ * files.read in COMPUTER_CHUNK pieces. `opened` answers the file there now (fileToRead), and its refusal wins over any
+ * piece's, so a read of no bytes still says a missing path or a folder. `shown`: the path as an error names it.
  *
- * One computerd read is one version of the file. A read of more pieces than one checks the file's size and time before
- * and after, and starts again when a write replaced it in between, so it never joins two versions. The limit:
+ * One computerd read is one version of the file, so the first piece is asked with `opened`, in the same round trip, and a
+ * file it reads whole is answered from it. A read of more pieces than one starts again with `opened` first: it checks
+ * the file's size and time before and after, and starts again when a write replaced it in between, so it never joins
+ * two versions. (files.read opens a FIFO or a device without waiting and refuses it, so asking before `opened` answers
+ * reads nothing it would not.) The limit:
  * computerd's stat has no inode or ctime, so a replacement of the same size within the same millisecond of mtime goes
  * unseen.
  */
@@ -184,6 +192,23 @@ async function readFileOf(call: FileCall, abs: string, shown: string, range: Par
     throw new WorkspaceError("REFUSED", "a read's offset and length are whole numbers, 0 or more", { path: shown });
   }
   if (length !== undefined && length > READ_MAX) throw new WorkspaceError("TOO_LARGE", `a read returns at most ${READ_MAX} bytes`, { path: shown });
+  const tooLarge = (size: number): void => {
+    if (length === undefined && size - offset > READ_MAX) throw new WorkspaceError("TOO_LARGE", `${JSON.stringify(shown)} is ${size} bytes; a read returns at most ${READ_MAX} (read it in ranges)`, { path: shown });
+  };
+  const firstWant = length === undefined ? COMPUTER_CHUNK : Math.min(COMPUTER_CHUNK, length);
+  const checked = opened();
+  const first = firstWant === 0 ? undefined : call("files.read", { path: abs, offset, length: firstWant });
+  try {
+    await checked;
+  } catch (error) {
+    first?.catch(() => undefined);
+    throw error;
+  }
+  if (first === undefined) return new Uint8Array();
+  const chunk = await value(first, shown);
+  tooLarge(chunk.size);
+  const data = Buffer.from(chunk.data, "base64");
+  if (chunk.eof || data.length === 0 || data.length === length) return data;
   for (let attempt = 1; ; attempt++) {
     const before = await opened();
     const parts: Uint8Array[] = [];
@@ -194,7 +219,7 @@ async function readFileOf(call: FileCall, abs: string, shown: string, range: Par
       if (want === 0) break;
       const chunk = await value(call("files.read", { path: abs, offset: next, length: want }), shown);
       calls++;
-      if (length === undefined && chunk.size - offset > READ_MAX) throw new WorkspaceError("TOO_LARGE", `${JSON.stringify(shown)} is ${chunk.size} bytes; a read returns at most ${READ_MAX} (read it in ranges)`, { path: shown });
+      tooLarge(chunk.size);
       const data = Buffer.from(chunk.data, "base64");
       parts.push(data);
       got += data.length;
@@ -441,7 +466,10 @@ export function attachedWorkspace(base: Workspace, computer: AttachableComputer,
       if (signal?.aborted) throw abortError(signal);
       const { abs, rel } = at(options.cwd ?? "");
       const { stdin } = options;
-      const { id } = await value(call("process.start", { argv: [...argv], cwd: abs, env: { ...options.env }, ...(stdin !== undefined ? { stdin: true } : {}) }), rel);
+      // A computer whose start waits answers a short program whole (ended): no read or wait follows. Not with stdin, which
+      // the program waits for and only a write after the start can give.
+      const waits = stdin === undefined && computer.hello?.features?.["process.startWait"] === true;
+      const { id, ended } = await value(call("process.start", { argv: [...argv], cwd: abs, env: { ...options.env }, ...(stdin !== undefined ? { stdin: true } : {}), ...(waits ? { waitMs: Math.min(EXEC_START_WAIT_MS, Math.ceil(timeoutMs)) } : {}) }), rel);
       const feed = async (bytes: Uint8Array): Promise<void> => {
         const parts = chunks(bytes);
         for (const [i, part] of parts.entries()) {
@@ -470,33 +498,36 @@ export function attachedWorkspace(base: Workspace, computer: AttachableComputer,
       const onAbort = (): void => { aborted = true; kill(); };
       signal?.addEventListener("abort", onAbort, { once: true });
       const kept = { stdout: [] as Buffer[], stderr: [] as Buffer[] };
+      const have = { stdout: 0, stderr: 0 };
+      const take = (stream: "stdout" | "stderr", page: ProcessReadResult): void => {
+        const data = Buffer.from(page.data, "base64");
+        if (page.dropped > 0) truncated = true;
+        if (data.length === 0) return;
+        if (options.onOutput) {
+          try { options.onOutput({ stream, data }); } catch { /* the caller's callback; its error is not the call's */ }
+        }
+        const room = cap - have[stream];
+        if (data.length > room) truncated = true;
+        if (room > 0) {
+          const part = data.length > room ? data.subarray(0, room) : data;
+          kept[stream].push(part);
+          have[stream] += part.length;
+        }
+      };
+      // Each stream from the start's own page when it answered one (ended), else from its first byte.
       const readAll = async (stream: "stdout" | "stderr"): Promise<void> => {
-        let have = 0;
-        for (let offset = 0; ;) {
-          const page = await value(call("process.read", { id, stream, offset, waitMs: EXEC_READ_WAIT_MS }), rel);
-          const data = Buffer.from(page.data, "base64");
-          if (page.dropped > 0) truncated = true;
-          if (data.length > 0) {
-            if (options.onOutput) {
-              try { options.onOutput({ stream, data }); } catch { /* the caller's callback; its error is not the call's */ }
-            }
-            const room = cap - have;
-            if (data.length > room) truncated = true;
-            if (room > 0) {
-              const part = data.length > room ? data.subarray(0, room) : data;
-              kept[stream].push(part);
-              have += part.length;
-            }
-          }
-          offset = page.nextOffset;
-          if (page.exited) return;
+        let page = ended?.output[stream];
+        if (page !== undefined) take(stream, page);
+        for (let offset = page?.nextOffset ?? 0; page?.exited !== true; offset = page.nextOffset) {
+          page = await value(call("process.read", { id, stream, offset, waitMs: EXEC_READ_WAIT_MS }), rel);
+          take(stream, page);
         }
       };
       let exit: ProcessExit;
       try {
         // The wait goes with the reads, not after them, so a short command's answer is two round trips: its start, then
         // its output and its end together. A wait that ran out while the process still ran is asked again once it ended.
-        const waited = call("process.wait", { id, timeoutMs: EXEC_EXIT_WAIT_MS });
+        const waited = ended ? Promise.resolve({ ok: true as const, value: ended.exit }) : call("process.wait", { id, timeoutMs: EXEC_EXIT_WAIT_MS });
         await Promise.all([readAll("stdout"), readAll("stderr"), ...(stdin !== undefined ? [feed(stdin)] : [])]);
         exit = await value(waited, rel);
         if (exit.running) exit = await value(call("process.wait", { id, timeoutMs: EXEC_EXIT_WAIT_MS }), rel);

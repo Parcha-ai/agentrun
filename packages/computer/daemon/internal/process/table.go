@@ -149,6 +149,40 @@ func (p *proc) hasEnded() bool {
 }
 
 func (t *Table) Start(ctx context.Context, params StartParams) (StartResult, error) {
+	if params.WaitMs < 0 || params.WaitMs > MaxWaitMs {
+		return StartResult{}, rpc.Errorf(rpc.KindInvalid, "waitMs is from 0 to %d", MaxWaitMs)
+	}
+	res, err := t.start(ctx, params)
+	if err != nil || params.WaitMs == 0 {
+		return res, err
+	}
+	// The process runs whatever comes of the wait: a wait cut short, or a read that fails, answers the start alone.
+	wait := int64(params.WaitMs)
+	exit, err := t.Wait(ctx, WaitParams{ID: res.ID, TimeoutMs: &wait})
+	if err != nil || exit.Running {
+		return res, nil
+	}
+	p, err := t.get(res.ID)
+	if err != nil {
+		return res, nil
+	}
+	ended := &Ended{Exit: exit, Output: map[string]ReadResult{}}
+	for name := range p.streams {
+		page, err := t.Read(ctx, ReadParams{ID: res.ID, Stream: name, Offset: new(int64), WaitMs: endedReadMs})
+		if err != nil {
+			return res, nil
+		}
+		ended.Output[name] = page
+	}
+	res.Ended = ended
+	return res, nil
+}
+
+// endedReadMs bounds how long a start that saw its program end waits for each stream's end: a program's own output
+// ends with it, but a process it left running may hold the stream open, and that one is read on.
+const endedReadMs = 100
+
+func (t *Table) start(ctx context.Context, params StartParams) (StartResult, error) {
 	if params.Pty != nil {
 		if err := checkSize(*params.Pty); err != nil {
 			return StartResult{}, err

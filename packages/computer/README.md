@@ -283,7 +283,7 @@ Its whole tree ends when the program ends or is signalled to its end. Ids are `p
 
 | Method | Params | Result |
 | --- | --- | --- |
-| `process.start` | `argv, cwd?, env?, user?, pty?: {cols, rows}, stdin?, log?, waitGroup?, orphans?: "keep"` | `{id, pid}`: `pid` is the program's. `cwd`, `env` and `user` are as for `exec.run`. Without `stdin` (and without a pty) stdin is /dev/null. `log`, `waitGroup` and `orphans` are below |
+| `process.start` | `argv, cwd?, env?, user?, pty?: {cols, rows}, stdin?, log?, waitGroup?, orphans?: "keep", waitMs?` | `{id, pid, ended?}`: `pid` is the program's. `cwd`, `env` and `user` are as for `exec.run`. Without `stdin` (and without a pty) stdin is /dev/null. `log`, `waitGroup`, `orphans` and `waitMs` are below |
 | `process.read` | `id, stream, offset, maxBytes?, waitMs?` | `{data, nextOffset, dropped, exited, size, capped?, logError?}`: `stream` is `stdout` or `stderr`, or `pty`, or `log`; at most 512 KiB a call (more is `limit`); `size` is the stream's bytes so far, kept or dropped |
 | `process.write` | `id, data?, close?` | `{}`: to stdin, or the terminal; `close` closes stdin after the data |
 | `process.signal` | `id, signal` | `{}`: `TERM`, `INT`, `KILL` or `HUP`, to the program's process group, except `INT` with a pty (below); to a process that has ended it does nothing |
@@ -298,6 +298,12 @@ Its whole tree ends when the program ends or is signalled to its end. Ids are `p
   ends, or the time is up. So a client follows a process with one call in flight and no busy loop. Bytes that came
   while the process still runs are held up to 20 ms for its end (not when they fill `maxBytes`), so a short command's
   output and `exited` come in one read, one round trip for a caller far from the computer.
+- `waitMs` on `process.start` (at most 30 000, on a computer whose hello lists `process.startWait`) makes the start's
+  answer wait for the program's end: one that ends in time is answered with `ended`, its exit (as `process.wait`
+  answers it) and each stream's first page from offset 0 (as `process.read` answers it, keyed by stream), so a short
+  program is one call. A page that does not say `exited` is read on from its `nextOffset`. One still running is
+  answered at the wait's end with its id alone, as a start that does not wait is. The caller has no id to signal the
+  process by until the answer, so it keeps the wait short.
 - A process whose guard was killed reports the guard's end; one whose guard init's shutdown reaped first reports `KILL`.
 - A listing holds at most 64 KiB of each argv, in JSON. A longer one is listed by its first arguments that fit, with
   `argvClipped` set; the caller that started it has the whole of it.

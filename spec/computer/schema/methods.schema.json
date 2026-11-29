@@ -2313,6 +2313,44 @@
         }
       }
     },
+    "ProcessStartEnded": {
+      "description": "A program that ended within its start's wait: its exit, and each of its streams' first page from offset 0 (stdout and\nstderr, or pty), as process.read gives it. A page that does not say `exited` is read on from its `nextOffset`: a\nprocess the program left running holds the stream open.",
+      "title": "ProcessStartEnded",
+      "type": "object",
+      "properties": {
+        "exit": {
+          "$ref": "#/definitions/ProcessExit",
+          "title": "exit"
+        },
+        "output": {
+          "$ref": "#/definitions/ProcessStartOutput",
+          "title": "output"
+        }
+      },
+      "required": [
+        "exit",
+        "output"
+      ]
+    },
+    "ProcessStartOutput": {
+      "description": "A started program's first pages, by stream: stdout and stderr, or pty for one started with a pty.",
+      "title": "ProcessStartOutput",
+      "type": "object",
+      "properties": {
+        "stdout": {
+          "$ref": "#/definitions/ProcessReadResult",
+          "title": "stdout"
+        },
+        "stderr": {
+          "$ref": "#/definitions/ProcessReadResult",
+          "title": "stderr"
+        },
+        "pty": {
+          "$ref": "#/definitions/ProcessReadResult",
+          "title": "pty"
+        }
+      }
+    },
     "ProcessStartParams": {
       "title": "ProcessStartParams",
       "type": "object",
@@ -2363,6 +2401,11 @@
           "const": "keep",
           "type": "string",
           "title": "orphans"
+        },
+        "waitMs": {
+          "description": "On a computer whose hello lists process.startWait: the answer waits up to this long (at most MAX_READ_WAIT_MS, as a read's)\nfor the program's end, and one that ended in it is answered whole (`ended`), so a short program is one call. Until\nthe answer the caller has no id to signal the process by.",
+          "type": "integer",
+          "title": "waitMs"
         }
       },
       "required": [
@@ -2383,6 +2426,11 @@
           "description": "The program's pid in the computer.",
           "type": "number",
           "title": "pid"
+        },
+        "ended": {
+          "description": "The program ended within the start's waitMs. Absent: it still runs, or the start did not wait.",
+          "$ref": "#/definitions/ProcessStartEnded",
+          "title": "ended"
         }
       },
       "required": [

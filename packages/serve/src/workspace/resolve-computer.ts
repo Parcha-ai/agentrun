@@ -658,7 +658,7 @@ function runComputerOf(kind: Exclude<ComputerSettingKind, "none">, launched: Lau
   if (kind === "phone") return hello ? { kind, computer: { client }, hello, ...agent } : "it gave no hello";
   if (check && !launched.readBack) return "it gave no read-back of its mount";
   const readBack = launched.readBack ? () => launched.readBack!() : async (): Promise<Result<MountReadBack>> => ({ ok: false, error: { code: "unsupported", message: "nothing is mounted in this computer" } });
-  const computer = { id: launched.id, client, readBack };
+  const computer = { id: launched.id, client, readBack, ...(hello ? { hello } : {}) };
   if (kind === "sandbox") return check ? { kind, computer, check } : "a sandbox mounts the run's folder";
   return hello ? { kind, computer, hello, ...(check ? { check } : {}), ...agent } : "it gave no hello";
 }

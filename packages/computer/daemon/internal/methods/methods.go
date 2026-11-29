@@ -100,7 +100,8 @@ type HelloResult struct {
 	// ended with why; absent when init starts none, and a client then starts one itself where its host's desktops run one.
 	WindowManager *windowmanager.Fact `json:"windowManager,omitempty"`
 	// Features is what this computer's groups can do here past each group's methods, by the names in protocol.ts's
-	// FEATURES: a desktop's screen.watch takes an ask ahead (screen.ahead).
+	// FEATURES: process.start takes waitMs (process.startWait), and a desktop's screen.watch takes an ask ahead
+	// (screen.ahead).
 	Features map[string]bool `json:"features,omitempty"`
 }
 
@@ -128,10 +129,10 @@ func Handlers(version string, table *process.Table, options Options) map[string]
 	handlers := map[string]rpc.Handler{
 		"hello": func(context.Context, json.RawMessage) (any, error) {
 			kind, groups, name := Kind, slices.Clone(Groups), ""
-			var features map[string]bool
+			features := map[string]bool{"process.startWait": true}
 			if extra := display.Groups(); len(extra) > 0 {
 				kind, groups, name = "desktop", append(groups, extra...), display.Name()
-				features = map[string]bool{"screen.ahead": true}
+				features["screen.ahead"] = true
 			}
 			return HelloResult{Protocol: ProtocolVersion, Version: version, OS: runtime.GOOS, Kind: kind, Arch: runtime.GOARCH, Groups: groups, Display: name, Fence: options.Fence, WindowManager: options.WindowManager.Fact(), Features: features}, nil
 		},

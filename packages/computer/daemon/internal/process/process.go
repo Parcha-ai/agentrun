@@ -49,11 +49,23 @@ type StartParams struct {
 	WaitGroup bool `json:"waitGroup,omitempty"`
 	// Orphans "keep": what the process started outside it runs on when it ends, to the computer's end.
 	Orphans string `json:"orphans,omitempty"`
+	// WaitMs: the answer waits up to this long for the program's end (at most MaxWaitMs). One that ended in it is
+	// answered whole (Ended), so a short program is one call.
+	WaitMs int `json:"waitMs,omitempty"`
 }
 
 type StartResult struct {
 	ID  string `json:"id"`
 	Pid int    `json:"pid"`
+	// Ended: the program ended within the start's WaitMs. Absent, it still runs, or the start did not wait.
+	Ended *Ended `json:"ended,omitempty"`
+}
+
+// Ended is a program that ended within its start's wait: its exit, and each stream's first page from offset 0, as a
+// read gives it. A page that does not say exited is read on from its nextOffset.
+type Ended struct {
+	Exit   WaitResult            `json:"exit"`
+	Output map[string]ReadResult `json:"output"`
 }
 
 type ReadParams struct {
