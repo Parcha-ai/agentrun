@@ -5110,8 +5110,12 @@ left out: 2 sessions still being written: they come in next time
    It is lowercase hex, version 7, variant `10`, its time any time in the past and at most 5 minutes ahead of the
    server's clock; anything else is `422 input_invalid` at `run_id`, and nothing is made. An id a run already has is
    `409 run_exists`, unless the same `Idempotency-Key` and body ask again, which answers the first create; the same key
-   with another `run_id` is `409 idempotency_mismatch`. Two servers on one store racing one id or one key answer the same
-   way, from the store's own refusal. `GET /capabilities` says the server takes the field (`features.caller_run_id`).
+   with another `run_id` is `409 idempotency_mismatch`. The id is reserved in the store before anything is prepared
+   under it (its held files, its Mode 2 folder), so a second create asking for it while the first is still being made,
+   on this server or another on the store, is refused before it prepares anything: `409 idempotency_in_progress`
+   (retryable) under the first's key and body, `idempotency_mismatch` under its key with another body, `run_exists`
+   otherwise. A reservation a server left when it went down mid-create is taken over after 10 minutes.
+   `GET /capabilities` says the server takes the field (`features.caller_run_id`).
 2. A runner (by default the one beside the server) claims the `queued` run for 30 s and renews the claim every 10 s. At
    the claim it opens the run's folder (`DIR/disk/agents/<agent>/runs/<id>/work`), reads the launch record and picks
    the run's loop: a workflow revision runs on the workflow loop, a learning run on the learning loop, and every

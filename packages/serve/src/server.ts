@@ -4907,15 +4907,16 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
   }
 
   /** The start's deps for a create body: one that names its run's id (RunCreate `run_id`, checked by runBodyIssues) makes
-   *  its run under it (StartDeps.newRunId); any other, under an id the start mints. */
+   *  its run under it (StartDeps.newRunId), reserved before anything is prepared under it (StartDeps.callerRunId); any
+   *  other, under an id the start mints. */
   function startDepsFor(body: Json): StartDeps {
     const given = body.run_id;
-    return typeof given === "string" ? { ...startDeps, newRunId: () => given } : startDeps;
+    return typeof given === "string" ? { ...startDeps, newRunId: () => given, callerRunId: true } : startDeps;
   }
 
-  /** 409 run_exists before anything is prepared for a create whose `run_id` names a run already made (a replay under the
-   *  same Idempotency-Key is answered before this). A start that races another to the id is refused by the store and
-   *  answered the same (runs-over-store.ts refusedStart). */
+  /** 409 run_exists before the launch is checked, for a create whose `run_id` names a run already made (a replay under the
+   *  same Idempotency-Key is answered before this). A start that races another to the id is answered the same from the
+   *  id's reservation or the store's refusal (runs-over-store.ts reserveRunId, refusedStart). */
   async function refuseTakenRunId(body: Json): Promise<void> {
     if (typeof body.run_id === "string" && (await store.runs.get(body.run_id))) throw runExists(body.run_id);
   }
