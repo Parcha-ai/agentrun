@@ -23,6 +23,11 @@ test("any other answer is not: another parameter, another model's id, another st
   assert.equal(modelRefusalOf(400, json({ error: { message: 'unknown tag dummy-tag' } }), ['m']), false, "an id inside a longer word is not named");
   assert.equal(modelRefusalOf(400, json({ error: { message: 'gpt-x-2 is not a valid model ID' } }), ['gpt-x']), false, 'nor one inside a longer id');
   assert.equal(modelRefusalOf(400, json({ error: { message: 'The model `gpt-x` does not exist' } }), ['gpt-x']), true, 'an id between quotes is named');
+  const effort = "Unsupported value: 'none' is not supported with the 'gpt-x' model. Supported values are: 'low', 'medium', 'high'.";
+  assert.equal(modelRefusalOf(400, json({ error: { message: effort, type: 'invalid_request_error', param: 'reasoning.effort', code: 'unsupported_value' } }), ['gpt-x']), false, "OpenAI's refusal of another parameter that names the model");
+  assert.equal(modelRefusalOf(400, json({ error: { message: effort, code: 'unsupported_value' } }), ['gpt-x']), false, 'a code naming another problem');
+  assert.equal(modelRefusalOf(400, json({ error: { message: effort } }), ['gpt-x']), false, 'words naming the model without refusing it');
+  assert.equal(modelRefusalOf(400, json({ error: { message: 'gpt-x is not a valid model ID', param: 'input' } }), ['gpt-x']), false, 'a parameter other than model, whatever the words');
   for (const status of [401, 403, 429, 500]) assert.equal(modelRefusalOf(status, json({ error: { param: 'model', code: 'model_not_found' } }), ['gpt-x']), false, String(status));
   assert.equal(modelRefusalOf(400, 'gpt-x is not a valid model ID', ['gpt-x']), false, 'not JSON');
   assert.equal(modelRefusalOf(400, 'null', ['gpt-x']), false);
