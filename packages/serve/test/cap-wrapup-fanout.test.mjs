@@ -1,12 +1,14 @@
 // The cap's wrap-up in a fan-out (wrap-up.ts wrapUpTaken): a subagent's reads beside its siblings' requests in flight are
 // judged on what the run has spent, each sibling's request at the lesser of its hold and one typical step and the least
-// answer, and the caller's own step and answer; never on the whole room admission lent those requests. Admission alone
+// answer, one more step and answer for the conversation waiting on them, and the caller's own step and answer; never on
+// more than every hold whole, the room admission lent those requests. Admission alone
 // keeps the cap a ceiling. Through the API with faux models (fixtures/faux-cap-fanout.mjs), no key, no network:
 // - 3 children hold requests open while a 4th reads 9 times: no read is refused, no wrap-up note is told, the run completes;
 // - the same fan-out with the siblings answering at their whole hold: the run ends at or under its cap, parked in words
 //   that name the cap, never a plain completion;
 // - 8 children all answering at their whole hold: what is booked reaches the cap and never passes it;
-// - the wrap-up's figure itself, at its boundary (wrapUpTaken over a session's records).
+// - the wrap-up's figure itself, at its boundary, and never stricter than every hold whole (wrapUpTaken over a session's
+//   records).
 import assert from "node:assert/strict";
 import { randomBytes } from "node:crypto";
 import { readFileSync, writeFileSync } from "node:fs";
@@ -178,29 +180,48 @@ test("8 children all answering at their whole hold: what is booked reaches the c
   assert.ok(view.cost.usd <= 0.75 + 1e-9, `cost ${view.cost.usd}, within the cap`);
 });
 
-test("the wrap-up's figure: each in-flight model request at the lesser of its hold and the reserve; every other hold whole", () => {
-  const request = (turn, heldUsd, extra = {}) => ({ kind: "runner.request", data: { turn, model: "m", heldUsd, ...extra } });
-  const answered = (turn, usd) => ({ kind: "runner.turn", data: { turn, usd, bookedUsd: usd } });
+const request = (turn, heldUsd, extra = {}) => ({ kind: "runner.request", data: { turn, model: "m", heldUsd, ...extra } });
+const answered = (turn, usd) => ({ kind: "runner.turn", data: { turn, usd, bookedUsd: usd } });
+
+test("the wrap-up's figure: each in-flight model request at the lesser of its hold and the reserve, one more reserve for the conversation waiting while any is out; every other hold whole", () => {
   const R = 0.25;
-  // The run's model session: one answer at $0.125 and three requests in flight, each held at $0.50.
+  // The run's model session: one answer at $0.125 and three requests in flight, each held at $0.50: each at the reserve,
+  // and one reserve more for the conversation waiting on them, under the $1.625 every hold whole comes to.
   const own = sessionSpendOf([request(1, 0.5), answered(1, 0.125), request(2, 0.5), request(3, 0.5), request(4, 0.5)]);
   const taken = wrapUpTaken([{ read: own, own: true }], 0, R);
-  assert.equal(taken, 0.125 + 3 * R);
+  assert.equal(taken, 0.125 + 3 * R + R);
   // At its boundary: the caller's own step and answer on top fit a cap of exactly that, and not a hair under it.
-  assert.equal(wrappingUp(1.125, taken, R), false);
-  assert.equal(wrappingUp(1.125 - 1e-6, taken, R), true);
+  assert.equal(wrappingUp(1.375, taken, R), false);
+  assert.equal(wrappingUp(1.375 - 1e-6, taken, R), true);
   // A request held below the reserve counts at its hold.
   const small = sessionSpendOf([request(1, 0.5), answered(1, 0.125), request(2, 0.5), request(3, 0.5), request(4, 0.5), request(5, 0.0625)]);
-  assert.equal(wrapUpTaken([{ read: small, own: true }], 0, R), 0.125 + 3 * R + 0.0625);
+  assert.equal(wrapUpTaken([{ read: small, own: true }], 0, R), 0.125 + 3 * R + 0.0625 + R);
+  // With nothing out, no conversation waits on one: the session's spend alone.
+  const settled = sessionSpendOf([request(1, 0.5), answered(1, 0.125)]);
+  assert.equal(wrapUpTaken([{ read: settled, own: true }], 0, R), 0.125);
   // A hold-only step of the model session, a paid call in flight, an earlier session's unanswered request and what was
-  // spent beside the run count whole.
+  // spent beside the run count whole; a hold-only step is no model request out.
   const holdOnly = sessionSpendOf([request(1, 0.5, { hold: true })]);
   assert.equal(wrapUpTaken([{ read: holdOnly, own: true }], 0, R), 0.5);
   const paid = sessionSpendOf([request(1, 0.5, { paid: true })]);
   const earlier = sessionSpendOf([request(1, 0.5)]);
-  assert.equal(wrapUpTaken([{ read: own, own: true }, { read: paid, own: false }, { read: earlier, own: false }], 0.0625, R), 0.125 + 3 * R + 0.5 + 0.5 + 0.0625);
+  assert.equal(wrapUpTaken([{ read: own, own: true }, { read: paid, own: false }, { read: earlier, own: false }], 0.0625, R), 0.125 + 4 * R + 0.5 + 0.5 + 0.0625);
   // With no reserve priced yet, a request in flight counts at its hold; an unknown figure leaves it unknown.
   assert.equal(wrapUpTaken([{ read: own, own: true }], 0, undefined), 0.125 + 1.5);
   assert.equal(wrapUpTaken([{ read: own, own: true }], null, R), null);
   assert.equal(wrapUpTaken([{ read: sessionSpendOf([{ kind: "runner.request", data: { turn: 1, model: "m" } }]), own: true }], 0, R), null);
+});
+
+test("the wrap-up's figure is never stricter than every hold at worst case: where those come to less, it is theirs", () => {
+  const R = 0.25;
+  // Two requests out at $0.0625 each: every hold whole comes to $0.25 with the answer, under the $0.50 the reserve's
+  // reading would make it; the figure is the $0.25, so the wrap-up comes no sooner than with every hold whole.
+  const low = sessionSpendOf([request(1, 0.5), answered(1, 0.125), request(2, 0.0625), request(3, 0.0625)]);
+  assert.equal(low.spentUsd, 0.25);
+  assert.equal(wrapUpTaken([{ read: low, own: true }], 0, R), low.spentUsd);
+  assert.equal(wrappingUp(0.5, wrapUpTaken([{ read: low, own: true }], 0, R), R), false);
+  // One request out held between one reserve and two: $0.375 whole, $0.50 by the reserve's reading.
+  const one = sessionSpendOf([request(1, 0.5), answered(1, 0.125), request(2, 0.375)]);
+  assert.equal(wrapUpTaken([{ read: one, own: true }], 0, R), 0.125 + 0.375);
+  assert.equal(wrappingUp(0.75, wrapUpTaken([{ read: one, own: true }], 0, R), R), false);
 });
