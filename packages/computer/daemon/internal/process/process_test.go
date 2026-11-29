@@ -446,6 +446,37 @@ func TestAStartThatWaitsAnswersALongProgramAtItsWaitsEnd(t *testing.T) {
 	}
 }
 
+// A start's wait holds no other start back: the start slot is let go once the program runs, so a short program started
+// while another start still waits is answered whole before that one.
+func TestAStartThatWaitsHoldsNoOtherStartBack(t *testing.T) {
+	tbl := table(t, process.Options{})
+	long := make(chan struct{})
+	go func() {
+		defer close(long)
+		_, _ = tbl.Start(context.Background(), process.StartParams{Argv: []string{"sleep", "3"}, WaitMs: 10_000})
+	}()
+	deadline := time.Now().Add(5 * time.Second)
+	for {
+		list, err := tbl.List(process.ListParams{})
+		if err == nil && len(list.Processes) > 0 {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("the long program never started: %+v %v", list, err)
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+	p := start(t, tbl, process.StartParams{Argv: []string{"true"}, WaitMs: 10_000})
+	if p.Ended == nil {
+		t.Fatalf("the short program's start answered no end: %+v", p)
+	}
+	select {
+	case <-long:
+		t.Fatal("the short program's start was answered only after the long one's")
+	default:
+	}
+}
+
 func TestAStartsWaitIsBounded(t *testing.T) {
 	tbl := table(t, process.Options{})
 	for _, wait := range []int{-1, process.MaxWaitMs + 1} {
