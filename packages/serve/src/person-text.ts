@@ -37,12 +37,16 @@ function stringsOf(value: unknown, out: string[] = []): string[] {
   return out;
 }
 
-/** The person's words a run holds: its launch's input (every string and name in it) and title, and the words of each
- *  message sent to it after (a command's `text`, `said` and `note`: a message, its person's own words, a declined call's
- *  reason). */
+/** An input read whole, as JSON: its names beside its values, so a value under a secret's name (`{"password": "<v>"}`)
+ *  meets the rule that reads a name and its value. Its strings are read apart too (stringsOf). */
+const wholeOf = (input: unknown): string[] => (input !== null && typeof input === "object" ? [JSON.stringify(input)] : []);
+
+/** The person's words a run holds: its launch's input (every string and name in it, and the input whole, wholeOf) and
+ *  title, and the words of each message sent to it after (a command's `text`, `said` and `note`: a message, its
+ *  person's own words, a declined call's reason). */
 export function personTexts(launch: unknown, commands: readonly Pick<Command, "body">[]): string[] {
   const body = launch !== null && typeof launch === "object" ? (launch as { input?: unknown; title?: unknown }) : {};
-  const texts = stringsOf(body.input);
+  const texts = [...stringsOf(body.input), ...wholeOf(body.input)];
   if (typeof body.title === "string") texts.push(body.title);
   for (const command of commands) {
     const said = command.body !== null && typeof command.body === "object" ? (command.body as Record<string, unknown>) : {};
@@ -144,7 +148,7 @@ export function forgetPersonText(store: Keyed, runId: string): boolean {
  *  never an altered copy ("Run again" sends it). A scrub that throws reads as one that cuts. */
 async function cleanOnce(input: unknown): Promise<boolean> {
   personScrubs.count++;
-  for (const text of stringsOf(input)) {
+  for (const text of [...stringsOf(input), ...wholeOf(input)]) {
     try {
       const counted = await scrub(text, { mode: "count" });
       if (counted.cuts.length > 0 || counted.blocked) return false;

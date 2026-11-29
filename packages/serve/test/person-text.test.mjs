@@ -21,7 +21,7 @@ const storeLike = () => ({ origin: {}, runs: {} });
 /** A home path a person may type, made at runtime: the scrubber cuts its user name, a personal cut. */
 const HOME_PATH = ["", "home", "someone-else", "notes.txt"].join("/");
 
-test("a person's texts: the input's strings and names, the title, and each later message's text, own words and declined call's reason; none too short to hold a value (a name like `content`)", () => {
+test("a person's texts: the input's strings and names, the input whole as JSON, the title, and each later message's text, own words and declined call's reason; none too short to hold a value (a name like `content`)", () => {
   const launch = { input: { content: "the first message here", files: ["a long file name.txt"], [`a long name of a field`]: 3 }, title: "the run's own title" };
   const commands = [
     { body: { text: "a follow-up message", said: "the person's own words" } },
@@ -30,7 +30,7 @@ test("a person's texts: the input's strings and names, the title, and each later
     { body: { text: "short" } },
   ];
   assert.deepEqual(personTexts(launch, commands), [
-    "the first message here", "a long file name.txt", "a long name of a field", "the run's own title",
+    "the first message here", "a long file name.txt", "a long name of a field", JSON.stringify(launch.input), "the run's own title",
     "a follow-up message", "the person's own words", "not on a weekday, please",
   ]);
 });
