@@ -14,7 +14,9 @@
 // The folder changes while a sync reads it: another call's write moves its temporary file into place, a program removes
 // what it made. A file or directory listed and gone by the time it is read is no failure: nothing is written for it, and
 // the call that moved or removed it syncs after it, from a listing of its own. Before, one such move failed every call
-// sharing the sync, not_found, while their own writes were fine.
+// sharing the sync, not_found, while their own writes were fine. A sync that found a listed file gone deletes nothing
+// (nor writes the meta): the file may be on the sink only under a path the listing no longer has, until a sync lists it
+// where it went and puts it there.
 import { createHash } from "node:crypto";
 import { pullTarStream, pushTar } from "./files.js";
 import { WORKSPACE } from "./mount.js";
@@ -298,6 +300,14 @@ export class FolderSync {
 			left -= bytes;
 			return true;
 		};
+		/** Bytes taken for a body never held after all (a tar that stopped before it), given back before a retry. */
+		const giveBack = (bytes: number): void => {
+			left += bytes;
+		};
+		// The listed files found gone when read: each wrote nothing, and while any did this sync deletes nothing, since a
+		// file that went from where it was listed may be where the manifest still has it on the sink and nowhere else yet
+		// (moved a to b, listed at b, moved b to c): the next sync, listing it where it is, puts it, then deletes.
+		const went: string[] = [];
 		// The puts, IN_FLIGHT pulls at once and IN_FLIGHT puts at once; each advances its entry once it answered.
 		const pulls = new Slots(IN_FLIGHT);
 		const puts = new Slots(IN_FLIGHT);
@@ -320,11 +330,11 @@ export class FolderSync {
 		const tasks: Promise<void>[] = [];
 		for (const dir of trees) {
 			const wanted = new Map(files.filter(([path]) => under(path, dir)));
-			tasks.push(pulls.run(() => this.#pullTree(dir, wanted, puts, put, failed, take, signal)));
+			tasks.push(pulls.run(() => this.#pullTree(dir, wanted, puts, put, failed, (path) => void went.push(path), take, giveBack, signal)));
 		}
 		for (const [path, entry] of files) {
 			if (inTree(path)) continue;
-			tasks.push(pulls.run(() => this.#pullFile(path, entry, put, failed, take, signal)));
+			tasks.push(pulls.run(() => this.#pullFile(path, entry, put, failed, (gone) => void went.push(gone), take, signal)));
 		}
 		await Promise.all(tasks);
 
@@ -358,8 +368,10 @@ export class FolderSync {
 			}
 		}
 
-		// Deletes, once every put landed: a moved file is never missing from both places.
-		if (failures.length === 0) {
+		// Deletes, once every put landed and no listed file went before its read: a moved file is never missing from both
+		// places.
+		const settledListing = failures.length === 0 && went.length === 0;
+		if (settledListing) {
 			for (const path of removed) {
 				const known = manifest.get(path) as Known;
 				if (known.type === "symlink") manifest.delete(path);
@@ -370,7 +382,7 @@ export class FolderSync {
 		// The modes and links last, once everything else landed, where they differ from the last written.
 		const meta = metaOf(listing);
 		const json = JSON.stringify(meta);
-		if (failures.length === 0 && json !== this.#meta) {
+		if (settledListing && json !== this.#meta) {
 			const wrote = await this.#sink.meta(meta).catch((error: unknown) => fail("refused", error instanceof Error ? error.message : String(error)));
 			if (wrote.ok) {
 				this.#meta = json;
@@ -438,6 +450,7 @@ export class FolderSync {
 		entry: FileEntry,
 		put: (path: string, body: Uint8Array, entry: FileEntry) => Promise<void>,
 		failed: (code: ComputerErrorCode, words: string) => void,
+		went: (path: string) => void,
 		take: (bytes: number) => boolean,
 		signal?: AbortSignal,
 	): Promise<void> {
@@ -445,7 +458,7 @@ export class FolderSync {
 		const over = `${path}: it grew since the listing past what is left of the ${SYNC_MAX_BYTES} bytes a sync reads`;
 		if (entry.size <= MAX_CHUNK_BYTES) {
 			const read = await this.#client.call("files.read", { path: at, offset: 0, length: MAX_CHUNK_BYTES }, signal ? { signal } : {});
-			if (!read.ok) return read.error.code === "not_found" && (await this.#gone(at, signal)) ? undefined : void failed(read.error.code, `${path}: ${read.error.message}`);
+			if (!read.ok) return read.error.code === "not_found" && (await this.#gone(at, signal)) ? went(path) : void failed(read.error.code, `${path}: ${read.error.message}`);
 			const body = Buffer.from(read.value.data, "base64");
 			// One that grew past a chunk since the listing is read as a tar, below.
 			if (read.value.eof || body.length === 0) return take(body.length) ? put(path, body, entry) : void failed("limit", over);
@@ -459,7 +472,7 @@ export class FolderSync {
 		} catch (error) {
 			const done = await pulled.done;
 			if (refused) return void failed("limit", over);
-			if (!done.ok && done.error.code === "not_found" && (await this.#gone(at, signal))) return;
+			if (!done.ok && done.error.code === "not_found" && (await this.#gone(at, signal))) return went(path);
 			return void failed(done.ok ? "refused" : done.error.code, `${path}: ${error instanceof Error ? error.message : String(error)}`);
 		}
 		if (body === undefined) return void failed("refused", `${path}: its tar held no file`);
@@ -469,6 +482,7 @@ export class FolderSync {
 	/**
 	 * A new directory's tree as one tar.pull: each file of it the listing has (`wanted`) put as it comes. Each entry takes
 	 * its bytes (`take`) at its header, before they are held; one past what is left of the sync's bytes fails it, kind limit.
+	 * A listed file the tar does not hold went since the listing (`went`).
 	 */
 	async #pullTree(
 		dir: string,
@@ -476,15 +490,24 @@ export class FolderSync {
 		puts: Slots,
 		put: (path: string, body: Uint8Array, entry: FileEntry) => Promise<void>,
 		failed: (code: ComputerErrorCode, words: string) => void,
+		went: (path: string) => void,
 		take: (bytes: number) => boolean,
+		giveBack: (bytes: number) => void,
 		signal?: AbortSignal,
 	): Promise<void> {
 		const pulled = pullTarStream(this.#client, `${this.#root}/${dir}`, signal ? { signal } : {});
 		const writing: Promise<void>[] = [];
 		/** The listed files the tar reached, each handed to a put. */
 		const taken = new Set<string>();
+		/** The bytes this tar's headers took, and those of the bodies handed to a put. */
+		let charged = 0;
+		let kept = 0;
 		let refused = false;
-		const taking = (bytes: number) => take(bytes) || ((refused = true), false);
+		const taking = (bytes: number) => {
+			if (!take(bytes)) return ((refused = true), false);
+			charged += bytes;
+			return true;
+		};
 		try {
 			for await (const one of untarStream(pulled.chunks, { take: taking })) {
 				const name = one.name.replace(/^(?:\.\/)+/, "").replace(/\/+$/, "");
@@ -494,23 +517,29 @@ export class FolderSync {
 				// Only a file the listing has, of a confined path: one made since is the next sync's.
 				if (entry === undefined || folderPathProblem(path) !== undefined) continue;
 				taken.add(path);
+				const body = one.body ?? new Uint8Array();
+				kept += body.length;
 				const release = await puts.acquire();
-				writing.push(put(path, one.body ?? new Uint8Array(), entry).finally(release));
+				writing.push(put(path, body, entry).finally(release));
 			}
 		} catch (error) {
 			await Promise.all(writing);
 			const done = await pulled.done;
 			if (refused) return void failed("limit", `${dir}/: its files grew since the listing past what is left of the ${SYNC_MAX_BYTES} bytes a sync reads`);
 			// Something under the directory, or the directory itself, went since the listing (computerd's walk stops at a
-			// file that goes while it is walked, as a temporary file moved into place does), so the tar ended there: each
-			// listed file it did not reach is read on its own, where one gone since writes nothing either.
+			// file that goes while it is walked, as a temporary file moved into place does; tar.pull.begin or a
+			// tar.pull.read answers not_found), so the tar ended there: the bytes its headers took for bodies never handed
+			// to a put are given back, and each listed file it did not reach is read on its own, where one gone since
+			// writes nothing either.
 			if (!done.ok && done.error.code === "not_found") {
-				for (const [path, entry] of wanted) if (!taken.has(path)) await this.#pullFile(path, entry, put, failed, take, signal);
+				giveBack(charged - kept);
+				for (const [path, entry] of wanted) if (!taken.has(path)) await this.#pullFile(path, entry, put, failed, went, take, signal);
 				return;
 			}
 			return void failed(done.ok ? "refused" : done.error.code, `${dir}/: ${error instanceof Error ? error.message : String(error)}`);
 		}
 		// A file listed but not in the tar was removed or replaced since: the next sync sees what it is now.
+		for (const path of wanted.keys()) if (!taken.has(path)) went(path);
 		await Promise.all(writing);
 	}
 
