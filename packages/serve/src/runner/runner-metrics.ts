@@ -8,11 +8,13 @@
 //   drain, interrupted, end_retry, give_back), and `cause=claim_lost` with `why` (fenced, not_renewed) for a claim it lost.
 // - `runner_drained runner ms held left`, once per close that held a run: how long the drain took, how many runs it began
 //   with and how many it handed back at its end.
-// - `runner_gauge runner active slots rss_mib`, every RUNNER_GAUGE_EVERY_MS while the runner runs: the runs it holds, the
-//   most it holds at once, and its process's resident memory.
+// - `runner_gauge runner active slots rss_mib loop_delay_ms`, every RUNNER_GAUGE_EVERY_MS while the runner runs: the runs
+//   it holds, the most it holds at once, its process's resident memory, and the longest its event loop was held over the
+//   interval (its renews wait as long).
 // - `runner_census_failed runner run cause`, one per end that made no census (runner.ts census-failed: the error's code
 //   or name, or "timeout"): that end writes "unscanned" and the run's files are withheld after it. Any of these is worth
 //   an alert: a runner that can't count a run's files (its Archil key, its disk) fails every end the same way.
+import { monitorEventLoopDelay } from "node:perf_hooks";
 import { logLine } from "../print.js";
 import type { RunnerEvent } from "./runner.js";
 
@@ -42,18 +44,37 @@ export function metricLine(runner: string, event: RunnerEvent): string | undefin
   }
 }
 
-/** The gauge line: `active` runs held of `slots`, and `rssBytes` as MiB. */
-export const gaugeLine = (runner: string, active: number, slots: number, rssBytes: number): string => logLine("runner_gauge", { runner, active, slots, rss_mib: Math.round(rssBytes / MIB) });
+/** The gauge line: `active` runs held of `slots`, `rssBytes` as MiB, and the event loop's longest delay over the
+ *  gauge's interval in whole ms (`loop_delay_ms`): a loop held that long held its runner's renews as long. */
+export const gaugeLine = (runner: string, active: number, slots: number, rssBytes: number, loopDelayMs: number): string => logLine("runner_gauge", { runner, active, slots, rss_mib: Math.round(rssBytes / MIB), loop_delay_ms: Math.round(loopDelayMs) });
 
-/** Says runner `runner`'s gauge line through `write` every `everyMs` (its timer never holds the process up) until stop(). */
-export function startRunnerGauge({ runner, held, slots, write, everyMs = RUNNER_GAUGE_EVERY_MS, rssBytes = () => process.memoryUsage.rss() }: { runner: string; held: () => number; slots: number; write: (line: string) => void; everyMs?: number; rssBytes?: () => number }): { stop(): void } {
+/** How finely the gauge's monitor samples the event loop's delay (perf_hooks monitorEventLoopDelay), in ms. */
+const LOOP_DELAY_RESOLUTION_MS = 20;
+
+/** Says runner `runner`'s gauge line through `write` every `everyMs` (its timer never holds the process up) until stop().
+ *  `loopDelayMs`: the event loop's longest delay since the line before (a test's); by default a perf_hooks monitor's
+ *  max over the interval, reset at each line. */
+export function startRunnerGauge({ runner, held, slots, write, everyMs = RUNNER_GAUGE_EVERY_MS, rssBytes = () => process.memoryUsage.rss(), loopDelayMs }: { runner: string; held: () => number; slots: number; write: (line: string) => void; everyMs?: number; rssBytes?: () => number; loopDelayMs?: () => number }): { stop(): void } {
+  const monitor = loopDelayMs ? undefined : monitorEventLoopDelay({ resolution: LOOP_DELAY_RESOLUTION_MS });
+  monitor?.enable();
+  // The histogram counts in ns, and its max is 0 until it has a sample.
+  const delayMs = loopDelayMs ?? (() => {
+    const max = monitor!.max / 1e6;
+    monitor!.reset();
+    return max;
+  });
   const timer = setInterval(() => {
     try {
-      write(gaugeLine(runner, held(), slots, rssBytes()));
+      write(gaugeLine(runner, held(), slots, rssBytes(), delayMs()));
     } catch {
       // A gauge it could not read or write never stops the runner.
     }
   }, everyMs);
   timer.unref();
-  return { stop: () => clearInterval(timer) };
+  return {
+    stop: () => {
+      clearInterval(timer);
+      monitor?.disable();
+    },
+  };
 }
