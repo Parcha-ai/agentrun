@@ -177,19 +177,30 @@ test("a sandbox its provider deletes mid-call: that call fails, the next starts 
   assert.equal((await run.served()).error, null);
 });
 
-test("a new sandbox its provider refuses for capacity: the call that needed it fails in the server's words, and the vendor's words reach the server's log alone", { timeout: 120_000 }, async (t) => {
+test("a new sandbox its provider refuses for capacity: the call that needed it fails in the server's words, the vendor's words reach the server's log alone, and the next call starts it under the same request, so the run goes on and completes", { timeout: 120_000 }, async (t) => {
   const logged = [];
   const run = await opened(t, undefined, { log: (line) => logged.push(line) });
   const vendor = "Daytona's create failed: POST /api/sandbox: 400 {\"statusCode\":400,\"message\":\"Total memory limit exceeded. upgrade your organization's Tier by visiting https://app.daytona.io/dashboard/limits.\"}";
   run.docker.lose = (one, method) => one.ref.id === "c1" && method === "files.read";
-  run.docker.createAnswer = (made) => (made >= 1 ? { ok: false, error: { code: "limit", message: vendor } } : undefined);
+  // The provider is at capacity through the model's third turn (the read that needs the new sandbox), then has room: a
+  // squeeze that passes while the run goes on.
   const requests = [];
-  await run.start(scriptedOrigin([WRITE, READ, READ, { say: "done" }], requests));
-  await run.settled(["ended", "failed"]);
+  run.docker.createAnswer = (made) => (made >= 1 && requests.length <= 3 ? { ok: false, error: { code: "limit", message: vendor } } : undefined);
+  await run.start(scriptedOrigin([WRITE, READ, READ, READ, { say: "done" }], requests));
+  const row = await run.settled(["ended"]);
+  assert.equal(row.state, "ended", "a capacity refusal mid-run fails that call alone: the run goes on");
   const results = toolResults(requests);
-  assert.deepEqual(results.map((one) => one.error), [false, true, true], "the read the loss cut, and the read whose new sandbox was refused");
+  assert.deepEqual(results.map((one) => one.error), [false, true, true, false], "the read the loss cut, the read whose new sandbox was refused, the read on the new sandbox");
   assert.match(results[2].text, /the computer provider is at capacity; try again shortly or choose another computer/, results[2].text);
-  for (const said of [JSON.stringify(results), JSON.stringify(await run.summaries()), JSON.stringify(await run.served())]) assert.doesNotMatch(said, /Total memory|daytona\.io|organization/, "nothing of the vendor's body reaches the model, the Timeline or the run read");
+  assert.match(results[3].text, /kept across sandboxes/, "the next call started the new sandbox, which mounts the run's folder");
+  assert.equal(run.docker.requests[0], `${RUN}#1`);
+  assert.ok(run.docker.requests.length >= 3, JSON.stringify(run.docker.requests));
+  assert.deepEqual(new Set(run.docker.requests.slice(1)), new Set([`${RUN}#1#lost-1`]), "a refused create counts for nothing: the next one is sent again under the same request");
+  assert.deepEqual(run.docker.made, ["c1", "c2"]);
+  const served = await run.served();
+  assert.equal(served.status, "completed");
+  assert.equal(served.error, null);
+  for (const said of [JSON.stringify(results), JSON.stringify(await run.summaries()), JSON.stringify(served)]) assert.doesNotMatch(said, /Total memory|daytona\.io|organization/, "nothing of the vendor's body reaches the model, the Timeline or the run read");
   assert.ok(logged.some((line) => line.includes(RUN) && line.includes(vendor)), `the server's log keeps the vendor's words with the run: ${JSON.stringify(logged)}`);
 });
 
