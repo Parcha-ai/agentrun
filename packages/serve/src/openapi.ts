@@ -4000,6 +4000,7 @@ const EXTENSIONS: Record<string, Record<string, Json>> = {
         { name: "sha", in: "query", required: false, schema: { type: "string" }, description: "The sha256 of the package to remove (its import's `template.sha`): any other under the id is 412 and kept." },
       ],
       responses: { "204": { description: "Removed." }, ...errors(401, 403, 404, 412, 429, 500) },
+      "x-agentrun-options-second": "It shipped as (template, options) before it took `sha`: a call written that way still passes its options.",
       ...TEMPLATE_MARK,
     },
   },

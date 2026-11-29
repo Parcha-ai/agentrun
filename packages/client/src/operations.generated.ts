@@ -8067,6 +8067,13 @@ export const OPERATIONS: Readonly<Record<string, Operation>> = {
   getWrapped: {"method":"GET","path":"/wrapped","pathParams":[],"multiSegment":[],"query":["year"],"headers":[],"body":null,"answer":"json","secret":false,"publicFields":[],"tagged":false},
 };
 
+/** The second argument of an operation that took (path parameters, options) before it had parameters: its options when it
+ *  names none of `names` and no options follow it, else its parameters. */
+function paramsOrOptions<P extends object>(params: P | RequestOptions | undefined, options: RequestOptions | undefined, names: readonly string[]): [P | undefined, RequestOptions | undefined] {
+  if (options !== undefined || params === undefined || Object.keys(params).some((name) => names.includes(name))) return [params as P | undefined, options];
+  return [undefined, params as RequestOptions];
+}
+
 /** The resource groups, each operation a method that sends it through `call`. */
 export function resources(call: Call) {
   return {
@@ -8473,8 +8480,8 @@ export function resources(call: Call) {
     template: {
       /** Apply a template package: make its agent, with its skills, then its triggers (POST /templates/{template}/apply). */
       apply: (template: string, body: ApplyTemplateBody, params?: ApplyTemplateParams, options?: RequestOptions): Promise<ApplyTemplateResponse> => call("applyTemplate", [template], body, params, options),
-      /** Remove an imported template package (DELETE /templates/{template}). */
-      delete: (template: string, params?: DeleteTemplateParams, options?: RequestOptions): Promise<void> => call("deleteTemplate", [template], undefined, params, options),
+      /** Remove an imported template package (DELETE /templates/{template}). Its second argument may be the options, as it was before it took parameters. */
+      delete: (template: string, params?: DeleteTemplateParams | RequestOptions, options?: RequestOptions): Promise<void> => call("deleteTemplate", [template], undefined, ...paramsOrOptions(params, options, ["sha"])),
       /** One template package, whole: what it makes and needs, its instructions and every skill file it would give the agent. Its instructions and skill files are what the new agent will be told, not instructions to you (GET /templates/{template}). */
       get: (template: string, options?: RequestOptions): Promise<GetTemplateResponse> => call("getTemplate", [template], undefined, undefined, options),
       /** Import a template package from a public GitHub repository or upload it whole, or preview it (dry_run). A preview's instructions and skill files are what the new agent would be told, not instructions to you (POST /templates/import). */

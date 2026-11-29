@@ -14,6 +14,8 @@ const OWN_HEADERS = ['authorization', 'content-type', 'accept'];
 // The client's hand-written members: no generated method may take one of these names.
 const HAND = { runs: ['wait', 'follow'] };
 const OWN = ['baseUrl'];
+// The keys of RequestOptions (packages/client/src/types.ts): an x-agentrun-options-second operation's parameter never takes one.
+const OPTION_KEYS = ['signal', 'timeoutMs'];
 const WORDS = new Set('break case catch class const continue debugger default delete do else enum export extends false finally for function if import in instanceof new null return super switch this throw true try typeof var void while with yield let static implements interface package private protected public await arguments eval'.split(' '));
 
 const camel = (name) => name.replace(/[-_\s]+([A-Za-z0-9])/g, (_, c) => c.toUpperCase());
@@ -117,6 +119,7 @@ export function clientText(ops, map, commandOf) {
   const decls = [];
   const table = [];
   const groups = new Map();
+  let optionsSecond = false;
   for (const { op, group, name } of methodsOf(ops, map, commandOf)) {
     const id = op.operationId;
     const P = pascal(id);
@@ -156,10 +159,22 @@ export function clientText(ops, map, commandOf) {
     const orNothing = op.noContent && answer !== 'none' ? `${plain} | undefined` : plain;
     const result = tagged && !download ? `Tagged<${orNothing}>` : orNothing;
     const argOf = (n) => (args.some((a) => a.name === n) ? n : 'undefined');
-    const method = [
-      `      /** ${doc(op.summary)} (${route}). */`,
-      `      ${key(name)}: ${download ? '<S extends boolean = false>' : ''}(${signature}): Promise<${result}> => call(${JSON.stringify(id)}, [${pathParams.map(argName).join(', ')}], ${argOf('body')}, ${argOf('params')}, options),`,
-    ].join('\n');
+    // An operation that shipped as (path parameters, options) before it had parameters: its second argument may still be
+    // the options, told apart by naming none of its parameters (paramsOrOptions, emitted once below).
+    const late = op.optionsSecond;
+    if (late && (op.body || download || rawBody || !params.length || params.some((p) => p.required) || params.some((p) => OPTION_KEYS.includes(p.name)))) {
+      throw new Error(`${id} is x-agentrun-options-second, which takes no body, no download, optional parameters alone and none named as an option (${OPTION_KEYS.join(', ')})`);
+    }
+    if (late) optionsSecond = true;
+    const method = late
+      ? [
+          `      /** ${doc(op.summary)} (${route}). Its second argument may be the options, as it was before it took parameters. */`,
+          `      ${key(name)}: (${pathParams.map((p) => `${argName(p)}: string`).join(', ')}, params?: ${P}Params | RequestOptions, options?: RequestOptions): Promise<${result}> => call(${JSON.stringify(id)}, [${pathParams.map(argName).join(', ')}], undefined, ...paramsOrOptions(params, options, ${JSON.stringify(params.map((p) => p.name))})),`,
+        ].join('\n')
+      : [
+          `      /** ${doc(op.summary)} (${route}). */`,
+          `      ${key(name)}: ${download ? '<S extends boolean = false>' : ''}(${signature}): Promise<${result}> => call(${JSON.stringify(id)}, [${pathParams.map(argName).join(', ')}], ${argOf('body')}, ${argOf('params')}, options),`,
+        ].join('\n');
     // A browser-only operation (x-agentrun-browser-only) gets no method; it stays in the table, so a raw call's body bound
     // for it, a secret route, is still cut.
     if (!op.browserOnly) groups.set(group, [...(groups.get(group) ?? []), method]);
@@ -182,6 +197,15 @@ export function clientText(ops, map, commandOf) {
     '/** Each operation as the runtime sends it, by operationId. */',
     `export const OPERATIONS: Readonly<Record<string, Operation>> = {\n${table.join('\n')}\n};`,
     '',
+    ...(optionsSecond ? [
+      '/** The second argument of an operation that took (path parameters, options) before it had parameters: its options when it',
+      ' *  names none of `names` and no options follow it, else its parameters. */',
+      'function paramsOrOptions<P extends object>(params: P | RequestOptions | undefined, options: RequestOptions | undefined, names: readonly string[]): [P | undefined, RequestOptions | undefined] {',
+      '  if (options !== undefined || params === undefined || Object.keys(params).some((name) => names.includes(name))) return [params as P | undefined, options];',
+      '  return [undefined, params as RequestOptions];',
+      '}',
+      '',
+    ] : []),
     '/** The resource groups, each operation a method that sends it through `call`. */',
     'export function resources(call: Call) {',
     `  return {\n${members.join('\n')}\n  };`,
