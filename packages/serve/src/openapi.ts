@@ -26,6 +26,7 @@ import { LAUNCH_LOST, SETUP_LOST } from "./files.js";
 import { HARNESS_ID_PATTERN, HARNESSES } from "./harness.js";
 import { HARNESS_KEY_REENTER } from "./server-keys.js";
 import { LEARNING_LABEL, LEARNING_MODES, LEARNING_REASONS, LEARNING_STATES, RUN_LEARNING_USE, SAID_MAX } from "./learning.js";
+import { CORRECTION_APPLIES } from "./learning-words.js";
 import { AUDIT_DEFAULTS, AUDIT_MAX, REPICK_MAX_CHARS_DEFAULT, REPICK_MAX_CHARS_MAX } from "./learning-setting.js";
 import { AFTER_STATES, CHEAPER_AFTER_RUNS, COST_CSV_COLUMNS, COST_WINDOW, COST_RUNS_DEFAULT, COST_RUNS_MAX, RUN_PATHS, WORKFLOW_CALL_OUTCOMES, WORKFLOW_CALLERS } from "./learning-cost.js";
 import { FEEDBACK_ROUNDS, FEEDBACK_STATUSES } from "./runner/feedback-round.js";
@@ -1870,6 +1871,7 @@ const RUN_LEARNING = {
       workflows: { type: "array", items: MERGED_WORKFLOW, description: "The workflow draft its merge wrote, `pending` while it waits for the owner's OK; empty when none." },
       corrections: { ...COUNT, description: "How many lines of its owner's words its merge added to corrections.md: 1 when a correction was kept, else 0." },
       dropped_lines: { ...COUNT, description: `How many of corrections.md's oldest lines the kept correction pushed out to keep the file within its ${CORRECTIONS_CAP}-byte cap (the newest correction wins); 0 when none. \`detail\` says it too.` },
+      correction_applies: { enum: [...CORRECTION_APPLIES, null], description: "When the correction its merge kept reaches the answers of a run of the same job: `now`, from the next run (no learned workflow answers the job first, so the agent reads it under # Learned); `after_revise`, the learned workflow that answers the job stops serving, the next run whose cap covers the revise asks it to follow the correction, and the revision serves once its replay check passes; `waits`, that workflow is not revised for it on its own (its hold's one revise was asked, or a revision of it is still in its check). null when the merge kept no correction, and on a connected agent's run (its workflows are offered at its start, which no correction holds). `detail` says it too." },
       problems: { type: "array", items: PROBLEM, description: "The checker's, when the reason is `checker`; on a merge, what the checks refused of a part that was not kept (an owner's correction whose line alone is past the cap, say) while the rest merged." },
       compiled: { oneOf: [closed({
         workflow: { type: "string", description: "The learned workflow the compile turn wrote: the agent's whole job, or a revision of the one it has." },

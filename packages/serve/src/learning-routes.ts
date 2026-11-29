@@ -388,6 +388,8 @@ export function runLearningBody(input: { readonly id: string; readonly learning:
     corrections: learning.corrections ?? 0,
     // How many of corrections.md's oldest lines that correction pushed out to keep the file within its cap.
     dropped_lines: learning.dropped_lines ?? 0,
+    // When that correction reaches the answers of a run of its job (learning-words.ts CORRECTION_APPLIES).
+    correction_applies: learning.correction_applies ?? null,
     seed: input.seed,
     // Why it started with nothing learned (run-launch.ts SeedFailed), and how long its # Learned text was: what a read of a
     // run that seemed to start from nothing tells apart (no seed, an empty section, or one that held its corrections).

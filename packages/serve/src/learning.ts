@@ -10,7 +10,7 @@ import { CORRECTIONS_FILE, decodedStrings, frontMatter, learnedSecretShapes, typ
 import { type AgentLearning, type LearningRead, readAt, readOf } from "./learn/rows.js";
 import { agentFolderOf, serialBy } from "./files.js";
 import { withoutLoopbackAddresses } from "./key-refusal.js";
-import { DETAIL_MAX, LIST_DETAIL, said, short, wordsOf } from "./learning-words.js";
+import { type CorrectionApplies, DETAIL_MAX, LIST_DETAIL, said, short, wordsOf } from "./learning-words.js";
 
 export { learnsOf } from "./learning-setting.js";
 
@@ -57,6 +57,8 @@ export type Learning = {
   corrections?: number;
   /** How many of corrections.md's oldest lines the added correction pushed out to keep the file within its cap. */
   dropped_lines?: number;
+  /** When the added correction reaches the answers of the run's job (runner/learning-end.ts correctionAppliesOf). */
+  correction_applies?: CorrectionApplies;
   /** The compile turn's record, when the run's end-of-run turn wrote the agent's job as a learned workflow
    *  (learn/compile.ts): the workflow, and each attempt with what the checks refused. */
   compiled?: LearningCompiled;
