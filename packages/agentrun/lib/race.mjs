@@ -88,13 +88,18 @@ async function call(cli, target, io, method, path, value, headers = {}) {
     ...cli.clientOf(target, io),
     refused: (response, bytes) => {
       const answer = parsed(bytes);
-      said = { status: response.status, code: answer?.error?.code ?? answer?.code ?? `http_${response.status}`, message: answer?.error?.message ?? answer?.message ?? `HTTP ${response.status}`, reason: answer?.error?.details?.reason };
+      const fields = Array.isArray(answer?.error?.fields) ? answer.error.fields.filter((one) => typeof one?.field === "string").map((one) => `${one.field}: ${one.reason ?? "refused"}`) : [];
+      said = { status: response.status, code: answer?.error?.code ?? answer?.code ?? `http_${response.status}`, message: answer?.error?.message ?? answer?.message ?? `HTTP ${response.status}`, reason: answer?.error?.details?.reason, fields };
       return 1;
     },
   };
   const { bytes, code } = await cli.request(client, { method, path, headers, ...(value === undefined ? {} : jsonBody(value)) });
   return code !== undefined ? { refused: said } : { answer: parsed(bytes) };
 }
+
+/** A refusal in words: its code and message, then each field it refused with its reason (a hosted server's
+ *  field_not_carried names them only there). */
+const refusedWords = (refused) => `${refused.code}: ${refused.message}${refused.fields?.length ? ` (${refused.fields.join(", ")})` : ""}`;
 
 /** What went wrong with a request that threw, in its own words (an Exit's message names the server not reached). */
 const wordsOf = (error) => (error instanceof Error ? error.message : String(error));
@@ -274,8 +279,10 @@ export const RACE_START = {
         // No answer: the agent may have been made, but no run of it was asked for.
         return { ...said, error: `its agent was not confirmed made: ${wordsOf(error)}` };
       }
-      if (made.refused) return { ...said, error: `${made.refused.code}: ${made.refused.message}` };
-      const body = { input: { content: task }, revision: made.answer?.revision, max_cost_usd: cap, labels: { [RACE_KEY]: label, [LANE_KEY]: String(n), harness: lane.harness, model: lane.model }, ...(files.length ? { file_ids: files } : {}) };
+      if (made.refused) return { ...said, error: refusedWords(made.refused) };
+      // No revision: the agent was just made, so a run starts on its one revision, and a server that carries no revision
+      // field (a hosted one) still starts it.
+      const body = { input: { content: task }, max_cost_usd: cap, labels: { [RACE_KEY]: label, [LANE_KEY]: String(n), harness: lane.harness, model: lane.model }, ...(files.length ? { file_ids: files } : {}) };
       try {
         run = await call(cli, target, io, "POST", `${agentPath}/runs`, body, { "idempotency-key": `race-${label}-${n}` });
       } catch (error) {
@@ -283,12 +290,12 @@ export const RACE_START = {
         return { ...said, agent_id: definition.id, unsure: wordsOf(error) };
       }
       if (run.refused) {
-        const refusal = { ...said, agent_id: definition.id, error: `${run.refused.code}: ${run.refused.message}` };
+        const refusal = { ...said, agent_id: definition.id, error: refusedWords(run.refused) };
         // A lane's agent is the race's own: one whose run never started is archived, as the console lets one go. An
         // archive that fails is said beside the refusal, never in its place.
         try {
           const archived = await call(cli, target, io, "POST", `${agentPath}/archive`);
-          return archived.refused ? { ...refusal, archive: `${archived.refused.code}: ${archived.refused.message}` } : refusal;
+          return archived.refused ? { ...refusal, archive: refusedWords(archived.refused) } : refusal;
         } catch (error) {
           return { ...refusal, archive: wordsOf(error) };
         }
