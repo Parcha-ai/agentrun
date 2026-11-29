@@ -10,6 +10,11 @@
 // listing is pulled again at the first sync at least 1 s later. Bytes read that are the ones last put there (that
 // re-read, a touch) are not put again. While a directory the computer's user can't read hides what the sink holds under
 // it (files.list lists one without what it holds), a sync writes nothing and fails in words.
+//
+// The folder changes while a sync reads it: another call's write moves its temporary file into place, a program removes
+// what it made. A file or directory listed and gone by the time it is read is no failure: nothing is written for it, and
+// the call that moved or removed it syncs after it, from a listing of its own. Before, one such move failed every call
+// sharing the sync, not_found, while their own writes were fine.
 import { createHash } from "node:crypto";
 import { pullTarStream, pushTar } from "./files.js";
 import { WORKSPACE } from "./mount.js";
@@ -397,14 +402,15 @@ export class FolderSync {
 		this.#manifest.delete(path);
 	}
 
-	/** Of `dirs`, the ones a files.list of their own refuses: unreadable, so what the listing left out of them is unknown. */
+	/** Of `dirs`, the ones a files.list of their own refuses: unreadable, so what the listing left out of them is unknown.
+	 *  One gone since the listing (not_found) holds nothing, and is not one. */
 	async #unreadable(dirs: readonly string[], signal?: AbortSignal): Promise<string[]> {
 		const slots = new Slots(IN_FLIGHT);
 		const listed = await Promise.all(
 			dirs.map((dir) =>
 				slots.run(() =>
 					this.#client.call("files.list", { path: `${this.#root}/${dir}`, depth: 1, offset: 0 }, signal ? { signal } : {}).then(
-						(page) => page.ok,
+						(page) => page.ok || page.error.code === "not_found",
 						() => false,
 					),
 				),
@@ -413,10 +419,19 @@ export class FolderSync {
 		return dirs.filter((_, index) => !listed[index]);
 	}
 
+	/** Whether nothing is at `at` now, never following a link: what a read answered not_found for went since the listing. */
+	async #gone(at: string, signal?: AbortSignal): Promise<boolean> {
+		const stat = await this.#client.call("files.stat", { path: at, follow: false }, signal ? { signal } : {}).catch(() => undefined);
+		return stat !== undefined && !stat.ok && (stat.error.code === "not_found" || stat.error.code === "not_dir");
+	}
+
 	/**
 	 * One changed file: one files.read where it was listed at MAX_CHUNK_BYTES or less and reads whole in it, else a
 	 * tar.pull of it, whose header gives its size before its bytes come. Each body takes its bytes (`take`) before it is
-	 * kept; one that would pass what is left of the sync's bytes fails, kind limit.
+	 * kept; one that would pass what is left of the sync's bytes fails, kind limit. A file gone when it is read (moved or
+	 * removed since the listing, as a write's temporary file is once it is moved into place) is no failure and writes
+	 * nothing: the manifest keeps what it knew, and the call that moved it syncs after it, from a listing of its own. A
+	 * not_found for a file files.stat still finds fails as any read does.
 	 */
 	async #pullFile(
 		path: string,
@@ -430,7 +445,7 @@ export class FolderSync {
 		const over = `${path}: it grew since the listing past what is left of the ${SYNC_MAX_BYTES} bytes a sync reads`;
 		if (entry.size <= MAX_CHUNK_BYTES) {
 			const read = await this.#client.call("files.read", { path: at, offset: 0, length: MAX_CHUNK_BYTES }, signal ? { signal } : {});
-			if (!read.ok) return void failed(read.error.code, `${path}: ${read.error.message}`);
+			if (!read.ok) return read.error.code === "not_found" && (await this.#gone(at, signal)) ? undefined : void failed(read.error.code, `${path}: ${read.error.message}`);
 			const body = Buffer.from(read.value.data, "base64");
 			// One that grew past a chunk since the listing is read as a tar, below.
 			if (read.value.eof || body.length === 0) return take(body.length) ? put(path, body, entry) : void failed("limit", over);
@@ -444,6 +459,7 @@ export class FolderSync {
 		} catch (error) {
 			const done = await pulled.done;
 			if (refused) return void failed("limit", over);
+			if (!done.ok && done.error.code === "not_found" && (await this.#gone(at, signal))) return;
 			return void failed(done.ok ? "refused" : done.error.code, `${path}: ${error instanceof Error ? error.message : String(error)}`);
 		}
 		if (body === undefined) return void failed("refused", `${path}: its tar held no file`);
@@ -465,6 +481,8 @@ export class FolderSync {
 	): Promise<void> {
 		const pulled = pullTarStream(this.#client, `${this.#root}/${dir}`, signal ? { signal } : {});
 		const writing: Promise<void>[] = [];
+		/** The listed files the tar reached, each handed to a put. */
+		const taken = new Set<string>();
 		let refused = false;
 		const taking = (bytes: number) => take(bytes) || ((refused = true), false);
 		try {
@@ -475,6 +493,7 @@ export class FolderSync {
 				const entry = wanted.get(path);
 				// Only a file the listing has, of a confined path: one made since is the next sync's.
 				if (entry === undefined || folderPathProblem(path) !== undefined) continue;
+				taken.add(path);
 				const release = await puts.acquire();
 				writing.push(put(path, one.body ?? new Uint8Array(), entry).finally(release));
 			}
@@ -482,6 +501,13 @@ export class FolderSync {
 			await Promise.all(writing);
 			const done = await pulled.done;
 			if (refused) return void failed("limit", `${dir}/: its files grew since the listing past what is left of the ${SYNC_MAX_BYTES} bytes a sync reads`);
+			// Something under the directory, or the directory itself, went since the listing (computerd's walk stops at a
+			// file that goes while it is walked, as a temporary file moved into place does), so the tar ended there: each
+			// listed file it did not reach is read on its own, where one gone since writes nothing either.
+			if (!done.ok && done.error.code === "not_found") {
+				for (const [path, entry] of wanted) if (!taken.has(path)) await this.#pullFile(path, entry, put, failed, take, signal);
+				return;
+			}
 			return void failed(done.ok ? "refused" : done.error.code, `${dir}/: ${error instanceof Error ? error.message : String(error)}`);
 		}
 		// A file listed but not in the tar was removed or replaced since: the next sync sees what it is now.
