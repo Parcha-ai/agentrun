@@ -176,6 +176,7 @@ test("whoami where capabilities says features.caller: GET /v2/caller is the chec
     assert.equal(r.code, 0, r.err);
     assert.deepEqual(JSON.parse(r.out), { base_url: server.base, key: "AGENTRUN_API_KEY", key_file: null, accepted: true, caller });
     assert.deepEqual(server.requests.map((one) => `${one.method} ${one.url}`), ["GET /v2/capabilities", "GET /v2/caller"]);
+    assert.deepEqual(server.requests.map((one) => one.authorization), [undefined, `Bearer ${key}`], "capabilities is read with no key");
     assert.deepEqual(pieces(r.out + r.err, key), [], "no piece of the key");
   }
 });
