@@ -4,8 +4,9 @@
 // restore, the values its text held already cut where the run was stored, its sha256 and size, what it left out), and the server's preview page, <origin>/share/RUN, is opened in this
 // machine's browser as `agentrun open` opens the console (or its link printed where none opens). On the server
 // `agentrun start` started with no accounts, the opener alone gets the start's launch code with it, so the browser has the
-// console session the page asks for. Nothing of the run's words is printed, nor the code: counts, kinds and the paths
-// the bundle already cut, no more.
+// console session the page asks for. A server that serves no preview page (a hosted API) gets none named or opened: the
+// summary is the review there, and --out's `page` is null. Nothing of the run's words is printed, nor the code: counts,
+// kinds and the paths the bundle already cut, no more.
 // `--out FILE` writes the bundle's bytes as the server sent them (0600, never over a file); `--restore` asks the server to
 // keep restorable cuts in place (a stateless re-export); `--expect SHA` refuses a bundle whose sha256 is another, the
 // guard the page's publish command carries.
@@ -68,6 +69,19 @@ const REFUSALS = {
 };
 
 const SIGN_IN_HINT = "Open the console's link from `agentrun start` first if the page asks you to sign in.";
+
+/** Whether the server at `origin` serves `run`'s share preview: its page answers 200, or 401 to a browser without the
+ *  server's session (serve's page.ts). A hosted API serves no pages, so a run there has none: the CLI names no page
+ *  rather than a dead link. Asked with no token, as a browser asks it; nothing of the run is sent. */
+async function servesPreview(origin, run) {
+  try {
+    const response = await fetch(`${origin}/share/${encodeURIComponent(run)}`, { redirect: "manual", signal: AbortSignal.timeout(5000) });
+    await response.body?.cancel();
+    return response.status === 200 || response.status === 401;
+  } catch {
+    return false;
+  }
+}
 
 /** The launch code of the console's link `agentrun start` saved for the server in `data` (its start log, START_LOG: the
  *  server's output up to its "Open " line, `Open <origin>/?launch=<code>` on a server with no accounts), when that link is
@@ -405,8 +419,9 @@ export function shareOf({ launch = launchOpener, platform = process.platform, fi
       const summary = summaryOf(run, bundle, bytes);
       if (publish) return publishTo(cli, io, { host, target: hostTarget, bytes, bundle, summary });
       const origin = new URL(target.base).origin;
-      // The page opens with the same restores, so its first read is this bundle.
-      const page = `${origin}/share/${encodeURIComponent(run)}${query}`;
+      // The page opens with the same restores, so its first read is this bundle. A server that serves no preview (a
+      // hosted API) has no page to name.
+      const page = (await servesPreview(origin, run)) ? `${origin}/share/${encodeURIComponent(run)}${query}` : null;
       if (out !== undefined) {
         try {
           writeNew(out, bytes, files);
@@ -418,7 +433,9 @@ export function shareOf({ launch = launchOpener, platform = process.platform, fi
       const lines = linesOf(summary);
       if (out !== undefined) lines.push(`Wrote ${out}.`);
       let opened = false;
-      if (values["dry-run"]) {
+      if (values["dry-run"] && page === null) {
+        lines.push(`The share preview is local-only: ${origin} serves no preview page (a hosted API serves none), so the summary above is this run's review here. Nothing was sent anywhere.`);
+      } else if (values["dry-run"]) {
         // On the server `agentrun start` started with no accounts, the browser opens the page with the start's launch
         // code, which signs it in to the console as the start's link does; the link printed never carries it.
         const code = launchCodeOf(cli, resolve(values.data ?? join(homedir(), ".agentrun")), origin);
