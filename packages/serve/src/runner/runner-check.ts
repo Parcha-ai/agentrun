@@ -4,8 +4,8 @@
 // each gap before that, and fails closed: any gap exits 1. What it reads:
 //
 // - the store: AGENTRUN_STORE_URL opens, at a schema this runner knows (else a SQLite store in --data, the server's own).
-//   A store its server has yet to upgrade to this runner's schema (a runner checked while its server migrates) is waited
-//   for, up to AGENTRUN_CHECK_STORE_WAIT; any other store that does not open is a gap at once;
+//   A store its server has yet to set up, or to upgrade to this runner's schema (a runner checked while its server
+//   migrates), is waited for, up to AGENTRUN_CHECK_STORE_WAIT; any other store that does not open is a gap at once;
 // - the seal key: AGENTRUN_SEAL_KEY (else the key file in --data) is the one the store's secrets are sealed under;
 // - the server's run-facing names: every one the server held at its last start (it keeps their names, never their values,
 //   in the store: RUN_ENV_KEY), the runner holds too. These are what a run's claim reads from its runner's environment:
@@ -32,7 +32,7 @@ import { type Interfaces, RunnerLiveRefused, runnerLiveOf } from "../live-reach.
 import { bootSealKey } from "../seal-key.js";
 import { SECRET_NAMES } from "../secrets.js";
 import { durationMs } from "../print.js";
-import { type Settings, type Store, StoreAwaitsServer } from "../store/store.js";
+import { SchemaVersionUnknown, type Settings, type Store, StoreAwaitsServer } from "../store/store.js";
 import { notASealKey, SEAL_KEY_ENV, sealKeyOf } from "../tool-keys.js";
 import { LAUNCH_HOOK_SECRET_ENV } from "../trigger-launch-hook.js";
 
@@ -119,39 +119,48 @@ export interface RunnerEnvCheckOptions {
   readonly answers?: (host: string, port: number, ms: number) => Promise<boolean>;
   /** This machine's network interfaces (a test's stand-in), for AGENTRUN_RUNNER_LIVE_HOST given as an IPv4 block. */
   readonly interfaces?: Interfaces;
+  /** Whether a store its server has yet to set up or upgrade is waited for, up to STORE_WAIT_ENV: the start's gate
+ *  (`--check --env`, run once before the runner starts). Else it is a gap at once: a readiness check is run again. */
+  readonly waitForServer?: boolean;
   /** A line said while the check waits (the store waiting for its server), before its rows. */
   readonly say?: (line: string) => void;
 }
 
-/** How long the check waits for a store its server has yet to upgrade (StoreAwaitsServer), as a duration ("90s", "2m"). */
+/** How long the check waits for a store its server has yet to set up or upgrade, as a duration ("90s", "2m"). */
 export const STORE_WAIT_ENV = "AGENTRUN_CHECK_STORE_WAIT";
-/** The wait when STORE_WAIT_ENV does not say: a server's migration lands within it, and the check still ends well inside
- *  the 120 s a supervisor may give it. */
+/** The wait when STORE_WAIT_ENV does not say: a server's migration lands within it, and the check (its first open, the
+ *  wait, its other rows) still ends inside the 120 s a supervisor may give it. */
 export const STORE_WAIT_DEFAULT = "90s";
 /** How often the check tries such a store again. */
 export const STORE_RETRY_MS = 2_000;
 
-/** The store waited for and still behind its runner at the wait's end: its last refusal is the cause. */
+/** The store waited for and still not open at the wait's end: its last refusal is the cause. */
 class StoreWaitOver extends Error {
   constructor(waitMs: number, last: unknown) {
-    super(`this check waited ${waitMs / 1000} s for its server to upgrade it: ${(last as Error)?.message ?? String(last)}`, { cause: last });
+    super(`this check waited ${waitMs / 1000} s for its server: ${(last as Error)?.message ?? String(last)}`, { cause: last });
   }
 }
 
-/** What `open` opens, tried again every STORE_RETRY_MS while the store's server has yet to upgrade it (the runner's refusal
- *  caused by StoreAwaitsServer), for up to `waitMs` from that first refusal; StoreWaitOver past it. Each try is bounded by
- *  what is left of the wait: one still going at its end is let go, and the store it opens later closed. Any other
- *  refusal is thrown at once. */
+/** Whether the runner's refusal is the server's to clear, as its start reads it (main.ts runnerMain, exit 3): a store its
+ *  server has yet to upgrade (StoreAwaitsServer), or to set up (SchemaVersionUnknown with no schema found). */
+const serverPending = (error: unknown): boolean => {
+  const cause = (error as Error)?.cause;
+  return cause instanceof StoreAwaitsServer || (cause instanceof SchemaVersionUnknown && cause.found === null);
+};
+
+/** What `open` opens, tried again every STORE_RETRY_MS while its refusal is the server's to clear (serverPending), for up
+ *  to `waitMs` from that first refusal; StoreWaitOver past it. Each try is bounded by what is left of the wait: one still
+ *  going at its end is let go, and the store it opens later closed. Any other refusal (a connection error among them) is
+ *  thrown at once. */
 async function openOnceUpgraded(open: () => Promise<{ store: Store; kind: string; schema: number }>, waitMs: number, say: (line: string) => void): Promise<{ store: Store; kind: string; schema: number }> {
-  const awaits = (error: unknown) => (error as Error)?.cause instanceof StoreAwaitsServer;
   let last: unknown;
   try {
     return await open();
   } catch (error) {
-    if (!awaits(error) || waitMs <= 0) throw error;
+    if (!serverPending(error) || waitMs <= 0) throw error;
     last = error;
   }
-  say(`${STORE_URL_ENV}: the store waits for its server to upgrade it: tried again every ${STORE_RETRY_MS / 1000} s for up to ${waitMs / 1000} s (${STORE_WAIT_ENV})`);
+  say(`${STORE_URL_ENV}: the store waits for its server to set it up or upgrade it: tried again every ${STORE_RETRY_MS / 1000} s for up to ${waitMs / 1000} s (${STORE_WAIT_ENV})`);
   const deadline = Date.now() + waitMs;
   for (;;) {
     await sleep(Math.min(STORE_RETRY_MS, Math.max(0, deadline - Date.now())));
@@ -166,7 +175,7 @@ async function openOnceUpgraded(open: () => Promise<{ store: Store; kind: string
       void attempt.then(({ store }) => store.close()).catch(() => undefined);
       break;
     } catch (error) {
-      if (!awaits(error)) throw error;
+      if (!serverPending(error)) throw error;
       last = error;
     } finally {
       clearTimeout(timer);
@@ -236,7 +245,7 @@ export async function checkRunnerEnv(options: RunnerEnvCheckOptions): Promise<Ch
     try {
       // Read when the check runs: the server imports this module for its names alone, never the runner's start.
       const { openRunnerStore } = await import("./main.js");
-      const opened = await openOnceUpgraded(() => openRunnerStore(dataDir, { ...env, [POOL_SIZE_ENV]: "1" }, () => {}, url), waitMs ?? 0, options.say ?? (() => {}));
+      const opened = await openOnceUpgraded(() => openRunnerStore(dataDir, { ...env, [POOL_SIZE_ENV]: "1" }, () => {}, url), options.waitForServer ? (waitMs ?? 0) : 0, options.say ?? (() => {}));
       store = opened.store;
       rows.push({ state: "ok", name: STORE_URL_ENV, why: url ? `the store opens: ${opened.kind}, schema v${opened.schema}` : "unset: the store is SQLite in the data directory, which is the server's" });
     } catch (error) {
