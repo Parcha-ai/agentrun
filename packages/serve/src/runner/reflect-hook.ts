@@ -16,7 +16,7 @@ import { cutStrings } from "../key-refusal.js";
 import { type Problem, redactSecrets } from "../learn/index.js";
 import { type CompileAsk, type CompiledRecord, COMPILE_TIMEOUT_MS, compileTurn, type DraftChecked } from "../learn/compile.js";
 import type { LearnedFile } from "../learning.js";
-import { correctionsCapOf, said, STOPPED } from "../learning-words.js";
+import { type CorrectionApplies, correctionsCapOf, said, STOPPED } from "../learning-words.js";
 import type { AlsoRow, EndOfRunKept, EndOfRunTurn } from "./loop-contract.js";
 
 /** A turn the spend cap refused (the cap's refusal words, cap.ts CAP_REFUSAL_PREFIX). */
@@ -57,6 +57,12 @@ export interface ReflectDeps {
    *  line of corrections.md (checked already: a refused one is never given), told the compile beside the corrections it
    *  knows. Absent, or a read that throws: no compile turn. */
   readonly compileFacts?: (input: { runId: string; agentId: string; outcome: "completed" | "failed"; refuse: readonly string[]; round: number; correction?: string }) => Promise<CompileAsk | undefined>;
+  /** When the correction a merge kept reaches the answers of a run of its job (learning-end.ts correctionAppliesOf), as
+   *  its learning says it to the person who made it: `refuse`, what the run must never learn (the workflows it reads are
+   *  cut as a claim's lay cuts them); `compiled`, what the round's own compile turn did (`kept` a draft, told the
+   *  correction; `revise_unkept`, asked a revise and kept none). Absent, or a read that throws or says nothing:
+   *  unsaid. */
+  readonly correctionApplies?: (input: { runId: string; agentId: string; refuse: readonly string[]; compiled?: "kept" | "revise_unkept" }) => Promise<CorrectionApplies | undefined>;
   /** Compile once: a compile turn whose drafts all failed their checks (one answered, none passed) is the compile's
    *  attempt, kept on a promotion record (learning-end.ts recordDraftFailed) that compileFacts reads. Its `workflow` and
    *  `errors` come cut of `refuse`. Absent: none kept. */
@@ -207,7 +213,11 @@ export function createReflectHook(deps: ReflectDeps): EndOfRunTurn {
         // How many of corrections.md's oldest lines the kept correction pushed out to fit the cap.
         const dropped = corrections && done.droppedLines ? done.droppedLines : 0;
         const problems = [...refusedCorrection, ...(left ?? []), ...draftProblems];
-        return close(keptRow({ state: "merged", reason: null, merged: done.commit, ...(workflows.length ? { workflows } : {}), ...(corrections ? { corrections, correction: taken } : {}), ...(dropped ? { dropped_lines: dropped } : {}), ...(problems.length ? { problems } : {}), ...compiledFields, detail: said.merged(workflows, corrections, problems, dropped) }));
+        // What this round's compile turn did: kept a draft, or asked a revise under the run's cap and kept none (one the cap
+        // refused keeps no record: never asked).
+        const turned = draft ? "kept" as const : compile?.mode === "revise" && compiled ? "revise_unkept" as const : undefined;
+        const applies = corrections && deps.correctionApplies ? await deps.correctionApplies({ runId: input.runId, agentId: input.agentId, refuse, ...(turned ? { compiled: turned } : {}) }).catch(() => undefined) : undefined;
+        return close(keptRow({ state: "merged", reason: null, merged: done.commit, ...(workflows.length ? { workflows } : {}), ...(corrections ? { corrections, correction: taken } : {}), ...(dropped ? { dropped_lines: dropped } : {}), ...(applies ? { correction_applies: applies } : {}), ...(problems.length ? { problems } : {}), ...compiledFields, detail: said.merged(workflows, corrections, problems, dropped, applies) }));
       }
       if (done.reason === "unavailable") return close(dropped("reflect_failed", said.stopped(STOPPED.failed), compiledFields));
       // A run's purge came after this run's seed: nothing of its merge was written (learn/commit.ts `purged`).

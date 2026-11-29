@@ -37,7 +37,9 @@ function run(args, env) {
   });
 }
 
-const baseEnv = (root) => ({ PATH: `${dirname(process.execPath)}:/usr/bin:/bin`, HOME: root, TMPDIR: process.env.TMPDIR ?? root });
+// No wait for a store its server has yet to set up: these checks read an empty --data for its other rows
+// (runner-check-store-wait.test.mjs pins the wait).
+const baseEnv = (root) => ({ PATH: `${dirname(process.execPath)}:/usr/bin:/bin`, HOME: root, TMPDIR: process.env.TMPDIR ?? root, AGENTRUN_CHECK_STORE_WAIT: "0s" });
 
 /** A TCP listener on loopback (a forwarder's stand-in): its port, and its close. */
 async function listener(t) {

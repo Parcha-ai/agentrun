@@ -3755,6 +3755,7 @@ class _RunErrorRequired(TypedDict):
 class RunError(_RunErrorRequired, total=False):
     next_action: NextAction
     details: RunErrorDetails
+    limit: Literal["usd", "requests"]
 
 
 RunErrorCode: TypeAlias = "Literal[\"run_failed\", \"moderated\", \"agent_not_runnable\", \"needs_connection\", \"needs_reconnect\", \"connection_revoked\", \"output_invalid\", \"spend_cap_reached\", \"wall_clock_timeout\", \"input_expired\", \"internal\", \"computer_unavailable\", \"runner_refused\"]"
@@ -8242,6 +8243,7 @@ class _GetRunLearningResponseObjectRequired(TypedDict):
     workflows: list[GetRunLearningResponseObjectWorkflowsItem]
     corrections: int
     dropped_lines: int
+    correction_applies: Literal["now", "after_revise", "waits"] | None
     problems: list[GetRunLearningResponseObjectProblemsItem]
     compiled: GetRunLearningResponseObjectCompiled | None
     draft_errors: list[str]
@@ -8332,6 +8334,7 @@ class _MessageCreateRequired(TypedDict):
 
 class MessageCreate(_MessageCreateRequired, total=False):
     said: str
+    learn: bool
     model_key: str
     mcp_auth: dict[str, MessageCreateMcpAuthValue | ComposioRunBinding]
     keys: dict[str, str]
@@ -9049,6 +9052,7 @@ class _FeaturesMessagesRequired(TypedDict):
 
 class FeaturesMessages(_FeaturesMessagesRequired, total=False):
     said: bool
+    learn: bool
 
 
 class _FeaturesTimelineRequired(TypedDict):

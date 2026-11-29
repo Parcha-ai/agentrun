@@ -706,6 +706,14 @@ export const MODEL_STALL_MS = 240_000;
 export const LOCAL_MODEL_STALL_MS = 30 * 60_000;
 /** The code of the proxy's answer to a request it stopped because the provider sent nothing for its stall bound. */
 export const MODEL_STALLED = "model_stalled";
+/** How long the client of an event stream goes with nothing written before this proxy writes it a keepalive comment
+ *  (KEEPALIVE): a client's own transport may drop a stream that sends nothing for 5 minutes (Claude Code's does, whatever
+ *  its own idle wait) and ask again, so on a stall bound longer than that (a local model's) each request would be new and
+ *  the bound would never end one. The comment is no event: every SSE client reads past it, and the stall bound still
+ *  counts the provider's silence alone. */
+export const KEEPALIVE_MS = 60_000;
+/** The keepalive: an SSE comment line, which no client reads as an event. */
+const KEEPALIVE = ": keepalive\n\n";
 /** The words of that answer: none of the words a client takes as worth asking again (a status, "timeout", "terminated"),
  *  so the client ends the turn in them, where a transport's cut would have it ask again. */
 export const stalledWords = (ms: number): string => `the model sent nothing for ${Math.round(ms / 1000)} s, so the request was stopped`;
@@ -1578,6 +1586,21 @@ export async function startModelProxy(options: ModelProxyOptions, key: string): 
     let stallTimer: NodeJS.Timeout | undefined;
     /** Set once the client was sent the provider's event stream (a 200 one): a stall after is told as its last event. */
     let eventStream = false;
+    /** The keepalive's timer (keepAlive), and whether a write is waiting on the client. */
+    let keepaliveTimer: NodeJS.Timeout | undefined;
+    let writing = false;
+    /** Starts the keepalive again: after KEEPALIVE_MS with nothing written to the client of an event stream, it is
+     *  written a keepalive comment, only between two events (eventClose: nothing to close) and never during a write, and
+     *  again each KEEPALIVE_MS on. */
+    const keepAlive = (): void => {
+      clearTimeout(keepaliveTimer);
+      if (!eventStream) return;
+      keepaliveTimer = setTimeout(() => {
+        if (res.destroyed || res.writableEnded || stalled) return;
+        if (!writing && eventClose(sentEnd) === "") res.write(KEEPALIVE);
+        keepAlive();
+      }, KEEPALIVE_MS);
+    };
     /** Whether the bound runs: from the request's leaving to its answer's end, but for each wait on its client. */
     let stallRuns = false;
     /** Starts the stall bound again: as the request leaves, as its answer's headers come, and after each piece of the
@@ -1825,13 +1848,16 @@ export async function startModelProxy(options: ModelProxyOptions, key: string): 
         sentEnd = (sentEnd + out).slice(-4);
         // A client that reads slowly holds the provider back: nothing more is read until what was written drains.
         if (!res.write(bytes)) {
+          writing = true;
           // One wait, and nothing left behind: whichever comes first takes both listeners off.
           await new Promise<void>((resolve) => {
             const done = () => { res.off("drain", done); res.off("close", done); resolve(); };
             res.on("drain", done);
             res.on("close", done);
           });
+          writing = false;
         }
+        keepAlive();
       };
       let watcher: { chunk(text: string): void; failed?(): void; end?(): void } | undefined;
       try {
@@ -1842,6 +1868,7 @@ export async function startModelProxy(options: ModelProxyOptions, key: string): 
         say(`model proxy (${policy.id}): the response watcher could not start`, { error: String((error as Error)?.message ?? error).slice(0, 200) });
         try { policy.unwatched?.(); } catch {}
       }
+      keepAlive();
       if (upstream.body) {
         for await (const chunk of upstream.body as unknown as AsyncIterable<Uint8Array>) {
           // A route's own fetch may end its answer on the stall's abort with an event of its own ("aborted"): never
@@ -1906,6 +1933,7 @@ export async function startModelProxy(options: ModelProxyOptions, key: string): 
         await write(rest);
         sentOf.push(rest);
       }
+      clearTimeout(keepaliveTimer);
       res.end();
       answered = { ok: upstream.ok };
       // An upstream that ends its answer on this proxy's abort without throwing (a route's own fetch: pi-ai's stream ends
@@ -1921,6 +1949,7 @@ export async function startModelProxy(options: ModelProxyOptions, key: string): 
       // an error is no stop, nor is one whose error event was read before the abort (errorReadAborted false).
       stoppedByClient = clientLeft && (began === undefined || began.ok) && controller.signal.aborted && errorReadAborted !== false;
       if (!began) failedCode = rejectionCode(error);
+      clearTimeout(keepaliveTimer);
       say(`model proxy (${policy.id}): the request did not complete`, { error: String((error as Error)?.message ?? error).slice(0, 200) });
       if (stalled && !clientLeft) {
         // The provider sent nothing for the stall bound: the client is told in words it does not ask again on, at
@@ -1942,6 +1971,7 @@ export async function startModelProxy(options: ModelProxyOptions, key: string): 
       else res.destroy();
     } finally {
       holdStall();
+      clearTimeout(keepaliveTimer);
       inflight.delete(controller);
       try { watchEnd?.(); } catch {}
     }

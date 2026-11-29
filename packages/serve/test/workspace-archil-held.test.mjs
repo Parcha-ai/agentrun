@@ -61,7 +61,10 @@ test("once the hold is let go within the wait, the write lands", async () => {
   assert.equal(new TextDecoder().decode(await workspace.read("b.txt")), "after");
 });
 
-test("web_save into a held folder answers the hold's words, not a full or read-only disk", async () => {
+// A run never hands web_save this Workspace while its computer mounts the folder: it writes through the computer then
+// (runner-mode2-host-writes-mount.test.mjs). This pins the words a write gets if it ever reaches the disk's file API
+// under a mount's hold all the same.
+test("web_save that reaches the disk's file API while a mount holds the folder answers the hold's words, not a full or read-only disk", async () => {
   const { workspace } = await held();
   const net = {
     lookup: async () => ["93.184.216.34"],

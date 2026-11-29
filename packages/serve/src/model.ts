@@ -478,7 +478,7 @@ export async function runModels(env: NodeJS.ProcessEnv, ref: string | PinnedMode
   if (!ids.length) return { models, model, byTier, unpriced };
   if (faux) {
     type Tokens = { input: number; output: number; cacheRead: number; cacheWrite: number };
-    const mod = (await import(pathToFileURL(faux).href)) as { default?: unknown; cost?: Tokens | "unknown"; contextWindow?: number; maxTokens?: number; usage?: (context: unknown, usage: Tokens) => Tokens };
+    const mod = (await import(pathToFileURL(faux).href)) as { default?: unknown; cost?: Tokens | "unknown"; contextWindow?: number; maxTokens?: number; usage?: (context: unknown, usage: Tokens, options?: { maxTokens?: number }) => Tokens };
     const price = typeof mod.cost === "object" ? mod.cost : undefined;
     if (typeof mod.default !== "function") throw new Error(`the faux module ${faux} has no default export function`);
     // A faux model with no price ("unknown"), as a provider that does not price it: unpriced, so the runner's route books
@@ -504,9 +504,10 @@ export async function runModels(env: NodeJS.ProcessEnv, ref: string | PinnedMode
           const message = event.type === "done" ? event.message : event.type === "error" ? event.error : undefined;
           if (message) {
             // `usage` (a faux module's own) reports the reply's tokens as a provider would, a cache's reads and writes among
-            // them, in place of the faux core's estimate, so a test can price a run that reads the cache.
+            // them, in place of the faux core's estimate, so a test can price a run that reads the cache; given the request's
+            // stream options, so a reply can spend the whole output limit its request was sent with.
             if (typeof mod.usage === "function") {
-              const tokens = mod.usage(context, message.usage);
+              const tokens = mod.usage(context, message.usage, options);
               message.usage = { ...message.usage, ...tokens, totalTokens: tokens.input + tokens.output + tokens.cacheRead + tokens.cacheWrite };
             }
             if (price) message.usage.cost = ai.calculateCost(model, message.usage);

@@ -28,7 +28,7 @@ async function runOf(api, data, id, input) {
 
 const failedAt = (view, n) => {
   assert.equal(view.status, "failed", JSON.stringify(view));
-  assert.deepEqual(view.error && { code: view.error.code, message: view.error.message }, { code: "spend_cap_reached", message: words(n) });
+  assert.deepEqual(view.error && { code: view.error.code, message: view.error.message, limit: view.error.limit }, { code: "spend_cap_reached", message: words(n), limit: "requests" });
 };
 
 test("an agent's max_requests stops its run on a free model at that many requests, failed in the server limit's words naming it", { timeout: 120_000 }, async (t) => {

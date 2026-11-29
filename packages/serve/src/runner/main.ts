@@ -53,6 +53,7 @@ import { startJanitor } from "../workspace/computer-janitor.js";
 import { projectRunEnded } from "../source-sync/checkpoints.js";
 import { runEndComputers } from "../workspace/run-end-computers.js";
 import { sayLoginRunner } from "../claude-login-token.js";
+import { stopLine } from "../stop-signals.js";
 import { createDispatchLoop } from "./dispatch.js";
 import { resolveRunnerLoop } from "./harness-loops.js";
 import type { LoopFactory } from "./loop-contract.js";
@@ -583,18 +584,24 @@ export function runnerArgs(argv: readonly string[]): { dataDir: string; loops?: 
  *  a pipe, written at once) may bring a SIGTERM back before the next statement runs, and one that came before the
  *  handlers would end the process unclosed. `outdated`: told the floor's words before the close begins. The handlers stay
  *  until the close is over: a signal again meanwhile (a second docker stop, a double Ctrl-C) is said once through
- *  `again` and changes nothing, where Node's default would end the process mid-close, a ChatGPT renewal's save cut. */
-export async function runUntilSignalled(process: Pick<RunnerProcess, "close"> & Partial<Pick<RunnerProcess, "outdated">>, signals: readonly NodeJS.Signals[] = ["SIGTERM", "SIGINT"], ready: () => void = () => {}, outdated: (why: string) => void = () => {}, again: (line: string) => void = (line) => console.error(line)): Promise<string | undefined> {
+ *  `again` and changes nothing, where Node's default would end the process mid-close, a ChatGPT renewal's save cut.
+ *  `signalled`: told the first stop signal's name before the close begins, so a drain shows in the log. */
+export async function runUntilSignalled(process: Pick<RunnerProcess, "close"> & Partial<Pick<RunnerProcess, "outdated">>, signals: readonly NodeJS.Signals[] = ["SIGTERM", "SIGINT"], ready: () => void = () => {}, outdated: (why: string) => void = () => {}, again: (line: string) => void = (line) => console.error(line), signalled: (signal: NodeJS.Signals) => void = () => {}): Promise<string | undefined> {
   let stopping = false;
   let said = false;
   let stop: (value: string | undefined) => void = () => {};
-  const onSignal = () => {
-    if (!stopping) return stop(undefined);
+  const onSignal = (signal: NodeJS.Signals) => {
+    if (!stopping) {
+      signalled(signal);
+      return stop(undefined);
+    }
     if (said) return;
     said = true;
     again("agentrun-serve runner: already stopping: it exits once its runs are handed back and its store is closed.");
   };
-  for (const signal of signals) globalThis.process.on(signal, onSignal);
+  // Each by its own name: a signal emitted in this process, as a test emits it, comes with none.
+  const handlers = signals.map((signal) => [signal, () => onSignal(signal)] as const);
+  for (const [signal, handler] of handlers) globalThis.process.on(signal, handler);
   try {
     const why = await new Promise<string | undefined>((resolve) => {
       stop = (value) => {
@@ -609,7 +616,7 @@ export async function runUntilSignalled(process: Pick<RunnerProcess, "close"> & 
     await process.close();
     return why;
   } finally {
-    for (const signal of signals) globalThis.process.off(signal, onSignal);
+    for (const [signal, handler] of handlers) globalThis.process.off(signal, handler);
   }
 }
 
@@ -726,11 +733,11 @@ export async function runnerMain(argv: readonly string[], given: NodeJS.ProcessE
   // runs before it returns, so a SIGTERM or SIGINT during it (a platform's redeploy) would otherwise end the process by the
   // signal itself, its claims held and a paid request in flight cut. A stop asked then is kept, and the runner closes as
   // soon as its start is done, through the same close as a stop after it: its runs handed back, its store closed.
-  let asked = false;
-  const early = () => void (asked = true);
-  for (const signal of RUNNER_SIGNALS) process.on(signal, early);
+  let asked: NodeJS.Signals | undefined;
+  const early = RUNNER_SIGNALS.map((signal) => [signal, () => void (asked ??= signal)] as const);
+  for (const [signal, handler] of early) process.on(signal, handler);
   const unlisten = () => {
-    for (const signal of RUNNER_SIGNALS) process.off(signal, early);
+    for (const [signal, handler] of early) process.off(signal, handler);
   };
   try {
     started = await startRunnerProcess({
@@ -763,8 +770,11 @@ export async function runnerMain(argv: readonly string[], given: NodeJS.ProcessE
   await hooks.started?.(started);
   // From here the handlers below take the stop, with nothing awaited between: no signal falls in a gap.
   unlisten();
+  // Each stop says its signal, the runs it drains and its bound (stop-signals.ts stopLine), as the server's does.
+  const sayStop = (signal: NodeJS.Signals) => console.error(`agentrun-serve runner: ${stopLine(signal, started.runner.held().length, holds.drainMs)}`);
   if (asked) {
     console.log(`Runner ${started.runner.name} stopping: a stop came during its start`);
+    sayStop(asked);
     await started.close();
     return 0;
   }
@@ -777,7 +787,7 @@ export async function runnerMain(argv: readonly string[], given: NodeJS.ProcessE
     const outdated = await runUntilSignalled(started, RUNNER_SIGNALS, () => {
       console.log(`Runner ${started.runner.name} ready: store ${started.store.kind} schema v${started.store.schema}, ${holds.loops} loops`);
       console.log(`Runner ${started.runner.name} memory: ${started.memoryMib} MiB for runs, each weighed by its harness`);
-    }, (why) => console.error(`agentrun-serve runner: Runner ${started.runner.name} stops claiming and hands its runs back: ${why}. Run a runner of the server's release.`));
+    }, (why) => console.error(`agentrun-serve runner: Runner ${started.runner.name} stops claiming and hands its runs back: ${why}. Run a runner of the server's release.`), undefined, sayStop);
     // Past the floor: non-zero, so its platform starts a runner of the new release in its place.
     return outdated === undefined ? 0 : 3;
   } finally {
@@ -799,7 +809,7 @@ async function runnerCheck(args: ReturnType<typeof runnerArgs>, env: NodeJS.Proc
   const flagged = "harnessModules" in args && args.harnessModules?.length ? args.harnessModules.join(",") : undefined;
   const recipesFlagged = "harnessRecipes" in args && args.harnessRecipes?.length ? args.harnessRecipes.join(",") : undefined;
   const read = (one: string) => (one === HARNESS_MODULES_SETTING && flagged !== undefined ? flagged : one === HARNESS_RECIPES_SETTING && recipesFlagged !== undefined ? recipesFlagged : (secret(one) ?? env[one]));
-  const rows: CheckRow[] = args.heartbeatOnly ? [] : await checkRunnerEnv({ ...(args.dataDir ? { dataDir: args.dataDir } : {}), env, read });
+  const rows: CheckRow[] = args.heartbeatOnly ? [] : await checkRunnerEnv({ ...(args.dataDir ? { dataDir: args.dataDir } : {}), env, read, waitForServer: args.envOnly === true, say: (line) => console.error(`agentrun-serve runner: ${line}`) });
   // What the runner's start refuses before it claims (runnerMain): its run slots, drain and free-model requests, the
   // Archil settings it is given, and its runs' isolation (the user each run runs as, and the image's helper that switches
   // to it), checked the same way, so a runner whose start would stop or claim nothing never passes this check.

@@ -15,6 +15,26 @@ export const CORRECTIONS_INTRO = "Your owner's standing corrections from earlier
 export const NOTHING_YET = "Nothing learned yet.";
 export const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
 
+/** The runner beside a test's server (support.mjs serve) says LEARN_FLOOR on its presence row, so the server takes
+ *  `learn: false` (presence.ts knowsLearn) whatever this checkout's package.json says: between two releases main says the
+ *  last release's version, below the floor, and the server refuses the mark while that runner is there. Waits for the
+ *  row's first put (the runner's start), then writes it over in the test's own store, as a test writes an earlier
+ *  runner's row; the runner's renewals only mark it seen. Its name. */
+export async function runnerKnowsLearn(store) {
+  const { LEARN_FLOOR } = await import("../dist/runner/presence.js");
+  for (let i = 0; ; i++) {
+    const live = await store.runners.live(30_000);
+    if (live.length) {
+      assert.equal(live.length, 1, `the one runner beside the server: ${JSON.stringify(live)}`);
+      const { seenAt: _seen, ...row } = live[0];
+      await store.runners.put({ ...row, version: LEARN_FLOOR });
+      return row.runner;
+    }
+    assert.ok(i < 600, "the runner beside the server says it is there");
+    await sleep(50);
+  }
+}
+
 /** An agent with learning on (`learning`, true unless given) and no tool. */
 export const learner = (id, { instructions = "Answer the question.", learning = true, ...extra } = {}) => agent(id, { learning, instructions, ...extra });
 
