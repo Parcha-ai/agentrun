@@ -5801,10 +5801,11 @@ back to answer), so the note tells the model what is left no later than its tool
 
 A capped run also stops calling tools before its cap stops it. It keeps back enough to answer: one typical step (its own
 answers' typical cost) and one final answer at its least, as the cap prices the main model's next request. Once what it
-has spent, plus what is still out (each in-flight model request at the lesser of its hold and one typical step + the
-least answer, plus, while any is out, one typical step + the least answer for the conversation waiting on it, never
-more than every hold at worst case; every other hold at worst case, a paid step's and a browser session's open reserve
-included), leaves less than that, the run's tool gate
+has spent, plus what is still out (each request in flight in any of the run's sessions, its own model's, a paid tool
+call's or a decision's, at the lesser of its hold and one typical step + the least answer, plus, while any is out, one
+typical step + the least answer for the conversation waiting on it, never more than their holds at worst case; a step
+that stays held at its hold: a browser session's open reserve, and a pending paid step, such as a queued job whose call
+has returned and whose quoted hold is close to what it bills), leaves less than that, the run's tool gate
 refuses every call a model makes, in every conversation of the run, on every harness, before any setting or approval
 is read, with one fixed text: "Budget nearly spent: stop calling tools and answer now from what you have." A call that
 would open a child conversation is refused the same way, so no new one starts. Nothing in flight is cut: a child still

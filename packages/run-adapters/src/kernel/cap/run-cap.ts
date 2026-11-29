@@ -64,8 +64,9 @@ export interface RunDecisions {
   settle(id: string, settled: Settled): Promise<number | null>;
   /** What the run's decisions cost, this claim's and every earlier claim's (null: unknown). */
   spentUsd(): number | null;
-  /** What its decisions under way hold. */
-  heldUsd(): number;
+  /** What its decisions under way hold. `flying`: the figure they count at together, given their holds (default: their
+   *  sum), as ModelBooking.heldUsd takes it. */
+  heldUsd(flying?: (holdsUsd: readonly number[]) => number): number;
 }
 
 export interface RunCap {
@@ -102,7 +103,10 @@ export interface RunTools {
    *  nothing sent (at 0), its record marked so (ModelUsage.givenBack): never read as a $0 charge or an unpriced one. */
   settle(id: string, usd: number | null, options?: { readonly givenBack?: true }): Promise<number | null>;
   spentUsd(): number | null;
-  heldUsd(): number;
+  /** What its steps under way hold. `flying`: the figure the requests still in flight count at together, given their
+   *  holds (default: their sum), as ModelBooking.heldUsd takes it; a step that stays held (a hold-only or pending step)
+   *  counts at its hold whatever `flying` says. */
+  heldUsd(flying?: (holdsUsd: readonly number[]) => number): number;
 }
 
 /** The session a run's paid tool calls book under. */
@@ -268,7 +272,7 @@ async function stepsOn(writer: SessionWriter, before: BeforeRequest, flush: (() 
     // Each step admitted on this claim and not yet booked. One whose settle is asked counts in the booking's spend from
     // then on (afterRequest counts it before it writes), so it holds nothing (`settled`). It leaves only once its
     // runner.turn is written: one whose write failed stays, settled again on the same ticket (afterRequest books it once).
-    const open = new Map<string, { ticket: ModelTicket; key: string; heldUsd: number; settled?: true; settling?: Promise<number | null> }>();
+    const open = new Map<string, { ticket: ModelTicket; key: string; heldUsd: number; stays?: true; settled?: true; settling?: Promise<number | null> }>();
     return {
       /** Books step `id`, asked as `asked` (its model key a decision's priced model, or a paid call's name). */
       async book(id: string, asked: ModelRequest): Promise<Admission> {
@@ -285,7 +289,7 @@ async function stepsOn(writer: SessionWriter, before: BeforeRequest, flush: (() 
         if (!ticket) throw new Error(`${what} ${id}: its booking gave it no ticket`);
         const admitted = takeVerdict();
         const held = typeof admitted?.holdUsd === "number" ? admitted.holdUsd : 0;
-        open.set(id, { ticket, key, heldUsd: held });
+        open.set(id, { ticket, key, heldUsd: held, ...(asked.paid?.hold || asked.paid?.pending ? { stays: true as const } : {}) });
         return { id, heldUsd: held, stoppedUsd: () => held };
       },
       async settle(id: string, usd: number | null, options?: { readonly givenBack?: true }): Promise<number | null> {
@@ -304,7 +308,12 @@ async function stepsOn(writer: SessionWriter, before: BeforeRequest, flush: (() 
         return settling.finally(() => (step.settling = undefined));
       },
       spentUsd: () => booking.spentUsd(),
-      heldUsd: () => [...open.values()].reduce((sum, step) => sum + (step.settled ? 0 : step.heldUsd), 0),
+      heldUsd: (flying?: (holdsUsd: readonly number[]) => number) => {
+        const under = [...open.values()].filter((step) => !step.settled);
+        const stays = under.filter((step) => step.stays).reduce((sum, step) => sum + step.heldUsd, 0);
+        const holds = under.filter((step) => !step.stays).map((step) => step.heldUsd);
+        return stays + (flying ? flying(holds) : holds.reduce((sum, hold) => sum + hold, 0));
+      },
     };
   }
 }
