@@ -18,6 +18,9 @@ const RETRIABLE = new Set([502, 503, 504]);
 const IDLE_MS = 45_000; // three of the stream's 15 s keepalives missed: the connection is gone
 /** The longest one request of a wait may take: a long poll's wait and the silence that means its connection is gone. */
 export const REQUEST_MS = MAX_WAIT_MS + IDLE_MS;
+/** How long `runs start --wait` keeps sending a refused start again when --timeout bounds nothing: past an install
+ *  restart (about 83 s), which the server refuses as a retryable 503 the while. */
+export const START_MS = 120_000;
 
 /** The flags these add to a generated command (by its operationId), and their help lines; `notice`, a line printed on
  *  stderr after the command's answer, on a pipe too: for an answer that holds someone else's text, whose it is. */
@@ -28,7 +31,7 @@ export const FLAGS = {
   createRun: {
     options: { wait: { type: "boolean" }, timeout: { type: "string" } },
     help: [
-      ["--wait", `then wait until the run ends or waits on a person, and print it as runs wait does. A start the server answers as retryable (a run still starting), or whose connection closes before its answer, is sent again with the same body and Idempotency-Key (--idempotency-key, else one made for this command; none for a trigger_firing body, the firing being its key), after the wait it asks for, until --timeout (else ${REQUEST_MS / 1000} s)`],
+      ["--wait", `then wait until the run ends or waits on a person, and print it as runs wait does. A start the server answers as retryable (a run still starting, a busy store, a server restarting) or as 409 idempotency_in_progress, or whose connection closes before its answer, is sent again with the same body and Idempotency-Key (--idempotency-key, else one made for this command; none for a trigger_firing body, the firing being its key), after the wait it asks for (retry_after_ms, else Retry-After, else 2 s), until --timeout (else ${START_MS / 1000} s); past that it exits 1, naming the key, and the run when the server named one`],
       ["--timeout SECONDS", "with --wait: stop waiting after this long, exit 1 (the run goes on)"],
     ],
   },
