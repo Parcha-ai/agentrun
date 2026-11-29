@@ -159,6 +159,12 @@ const TABLE = {
   archiveAgent: { method: "POST", path: "/v2/agents/{agent}/archive", row: "agent" },
   unarchiveAgent: { method: "POST", path: "/v2/agents/{agent}/unarchive", row: "agent" },
   deleteAgent: { method: "DELETE", path: "/v2/agents/{agent}", row: "agent" },
+  // An agent's learning reads and a run's: what they serve, after a reset or a purge, and a file's name kept inside its
+  // agent, in learn-workspace-reads.test.mjs.
+  getAgentLearning: { method: "GET", path: "/v2/agents/{agent}/learning", row: "agent" },
+  listLearningLog: { method: "GET", path: "/v2/agents/{agent}/learning/log", row: "agent" },
+  readLearningFile: { method: "GET", path: "/v2/agents/{agent}/learning/files/workflows%2Fanswer%2FREADME.md", row: "agent" },
+  getRunLearning: { method: "GET", path: "/v2/runs/{run}/learning", row: "run" },
   getTemplate: { method: "GET", path: "/v2/templates/{template}", row: "template" },
   applyTemplate: { method: "POST", path: "/v2/templates/{template}/apply", row: "template", body: { parameters: {} } },
   deleteTemplate: { method: "DELETE", path: "/v2/templates/{template}", row: "template" },

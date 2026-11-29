@@ -193,20 +193,24 @@ const NO_ATTEMPT: AttemptTag = { attempt: null, billable: true };
 export function attemptTags(rows: readonly RunAttemptRow[]): { atEntry(id: unknown): AttemptTag; redoneAt(id: unknown): AttemptTag; atTime(ms: number): AttemptTag; spans(from: number, to: number): { at: AttemptTag; ms: number }[] } {
   const sorted = [...rows].sort((a, b) => a.epoch - b.epoch);
   const tagOf = (row: RunAttemptRow | undefined): AttemptTag => (row === undefined ? NO_ATTEMPT : { attempt: row.attempt, billable: true });
+  // The latest epoch that worked each turn at each attempt: a row is redone when its turn's next attempt came after it.
+  const latest = new Map<string, number>();
+  for (const row of sorted) latest.set(`${row.turn}:${row.attempt}`, row.epoch);
   const redoneOf = (row: RunAttemptRow | undefined): AttemptTag =>
-    row === undefined ? NO_ATTEMPT : { attempt: row.attempt, billable: !sorted.some((later) => later.epoch > row.epoch && later.turn === row.turn && later.attempt === row.attempt + 1) };
-  const last = (fits: (row: RunAttemptRow) => boolean): RunAttemptRow | undefined => sorted.filter(fits).at(-1);
+    row === undefined ? NO_ATTEMPT : { attempt: row.attempt, billable: !((latest.get(`${row.turn}:${row.attempt + 1}`) ?? Number.NEGATIVE_INFINITY) > row.epoch) };
+  const last = lastAtOrBelow(sorted, (row) => row.journalFrom);
+  const lastClaimed = lastAtOrBelow(sorted, (row) => row.claimedAt);
   const before = sorted[0]?.from === "queued" ? sorted[0] : undefined;
   const entryRow = (id: unknown): RunAttemptRow | undefined => {
     const n = Number(id);
-    return Number.isFinite(n) ? last((row) => row.journalFrom <= n) ?? before : sorted.at(-1);
+    return Number.isFinite(n) ? last(n) ?? before : sorted.at(-1);
   };
   return {
     atEntry: (id) => tagOf(entryRow(id)),
     redoneAt: (id) => redoneOf(entryRow(id)),
-    atTime: (ms) => tagOf(last((row) => row.claimedAt <= ms) ?? before),
+    atTime: (ms) => tagOf(lastClaimed(ms) ?? before),
     spans: (from, to) => {
-      if (!(to > from)) return [{ at: tagOf(last((row) => row.claimedAt <= from) ?? before), ms: 0 }];
+      if (!(to > from)) return [{ at: tagOf(lastClaimed(from) ?? before), ms: 0 }];
       const out: { at: AttemptTag; ms: number }[] = [];
       // The edges of each claim's window, the first one's reaching back to `from` when it is the run's first claim.
       const edges = sorted.map((row, i) => ({ row, start: i === 0 && before ? Number.NEGATIVE_INFINITY : row.claimedAt, end: sorted[i + 1]?.claimedAt ?? Number.POSITIVE_INFINITY }));
@@ -222,17 +226,35 @@ export function attemptTags(rows: readonly RunAttemptRow[]): { atEntry(id: unkno
 }
 const attemptKey = (at: AttemptTag) => `${at.attempt ?? ""}:${at.billable ? 1 : 0}`;
 
+/** Over `rows` (in their order), the last row whose `value` is at or below `n`, as `rows.filter((row) => value(row) <= n).at(-1)`
+ *  finds it, in log time: a run read once per entry would otherwise read every claim for each. `low[i]` is the least value
+ *  at or after row i (NaN where none is a number), which only grows with i, so the rows it finds at or below `n` are a
+ *  prefix, and the last of them is the row whose own value it is. */
+function lastAtOrBelow<T>(rows: readonly T[], value: (row: T) => number): (n: number) => T | undefined {
+  const low = new Array<number>(rows.length);
+  let least = Number.NaN;
+  for (let i = rows.length - 1; i >= 0; i--) {
+    const own = value(rows[i]!);
+    if (!Number.isNaN(own) && !(least <= own)) least = own;
+    low[i] = least;
+  }
+  return (n) => {
+    let lo = 0;
+    let hi = rows.length;
+    while (lo < hi) {
+      const mid = (lo + hi) >>> 1;
+      if (low[mid]! <= n) lo = mid + 1;
+      else hi = mid;
+    }
+    return lo === 0 ? undefined : rows[lo - 1];
+  };
+}
+
 type Group = { meter: UsageMeter; name: string | null; provider?: string | null; tag?: string | null; at: AttemptTag; absorbed?: Absorbed };
 
 /** A workflow decision's receipt as the lines read it (store-reads/decisions.ts): by its `decision_id`, which its
  *  request's booking names (`decision:<id>`), the model and provider that answered it, and how its cost was reached. */
 export type DecisionReceiptLike = { model?: unknown; provider?: unknown; cost_basis?: unknown; usage?: unknown };
-
-/** `entries` with the run's booked requests (runner.request and runner.turn) left in only where `keep` says so of its
- *  turn; every other entry (each session's key among them) kept, so bookedSpend reads that part alone. */
-function onlyRequests(entries: readonly EntryLike[], turnOf: (e: EntryLike) => string, keep: (turn: string) => boolean): EntryLike[] {
-  return entries.filter((e) => !(e.kind === RUNNER_RECORDS.request || e.kind === RUNNER_RECORDS.turn) || keep(turnOf(e)));
-}
 
 /** Two bookings as one: their requests, tokens and figures summed; their cost parts kept for the join. */
 function joined(parts: readonly BookedSpend[]): { parts: BookedSpend[]; requests: number; unmetered: number; tokens: BookedSpend["tokens"]; priced: BookedSpend["priced"] } {
@@ -364,10 +386,11 @@ export function usageLinesOf(entries: readonly EntryLike[], launch?: Pick<RunLau
   const seconds = new Map<string, number>();
   const inEntries = new Set(entries.map((e) => String(e.id)));
   const outside: EntryLike[] = [];
+  const outsideSeen = new Set<EntryLike>();
   for (const e of entries) {
     const ref = (e.data as { ref?: unknown } | undefined)?.ref;
     const charge = e.kind === RUNNER_RECORDS.request && typeof ref === "string" ? chargeOf.get(ref) : undefined;
-    if (charge && !inEntries.has(String(charge.id)) && !outside.includes(charge)) outside.push(charge);
+    if (charge && !inEntries.has(String(charge.id)) && !outsideSeen.has(charge)) (outsideSeen.add(charge), outside.push(charge));
   }
   // Tool calls with no price, run outside the run's cost (an MCP tool its owner set none for, TOOL_UNMETERED), by who
   // would charge for them, as GET /usage's `not_metered_calls` counts them.
@@ -385,12 +408,33 @@ export function usageLinesOf(entries: readonly EntryLike[], launch?: Pick<RunLau
     seconds.set(keyOf(group), (seconds.get(keyOf(group)) ?? 0) + d.seconds);
     if (!found.has(keyOf(group))) found.set(keyOf(group), group);
   }
+  // Each line's part of the booking, split in one pass: the run's session keys (which bookedSpend reads to tell the
+  // sessions apart) and that line's own requests (runner.request and runner.turn), in log order. bookedSpend reads no
+  // other entry. A run claimed many times has a line per attempt for each model and charger, so reading the whole journal
+  // again for each line held the server's one thread for tens of seconds on a long run.
+  const sessionKeys = entries.filter((e) => e.kind === KINDS.sessionKey);
+  const booking = new Map<string, EntryLike[]>();
+  for (const e of entries) {
+    if (e.kind !== RUNNER_RECORDS.request && e.kind !== RUNNER_RECORDS.turn) continue;
+    const key = turnKeys.get(turnOf(e))!;
+    const own = booking.get(key);
+    if (own) own.push(e);
+    else booking.set(key, [e]);
+  }
+  // Each line's turns that were used (not given back nor unsent), in the order they were first booked.
+  const turnsOf = new Map<string, string[]>();
+  for (const [turn, key] of turnKeys) {
+    if (unused.has(turn)) continue;
+    const own = turnsOf.get(key);
+    if (own) own.push(turn);
+    else turnsOf.set(key, [turn]);
+  }
   const lines: RunUsageLine[] = [];
   /** What the ledger booked for each computer provider and resource (computeLinesOf), by its line's key. */
   const computeBooked = new Map<string, { booked: ReturnType<typeof joined>; at: AttemptTag }>();
   for (const group of found.values()) {
     const key = keyOf(group);
-    const part = onlyRequests(entries, turnOf, (turn) => turnKeys.get(turn) === key);
+    const part = [...sessionKeys, ...(booking.get(key) ?? [])];
     // A `tools` line's part holds its charger's paid calls and, on Parallel's, the decisions Parallel charged.
     const booked = joined(group.meter === "tokens" ? [bookedSpend(part, "model"), bookedSpend(part, "decisions")] : group.meter === "tools" ? [bookedSpend(part, "paid"), bookedSpend(part, "decisions")] : [bookedSpend(part, "paid")]);
     if (group.meter === "compute_time") {
@@ -402,7 +446,7 @@ export function usageLinesOf(entries: readonly EntryLike[], launch?: Pick<RunLau
     // A part whose every request was given back (never sent) used nothing: no line, unless calls ran on it unpriced.
     if (booked.requests === 0 && group.meter !== "browser_time" && !notMetered) continue;
     const priced = booked.requests - booked.parts.reduce((sum, p) => sum + p.unpriced, 0);
-    const turns = [...turnKeys].filter(([turn, k]) => k === key && !unused.has(turn)).map(([turn]) => turn);
+    const turns = turnsOf.get(key) ?? [];
     if (group.meter === "tokens") {
       // A decision's tokens from its receipt, where it says them; the request then reported usage, so it is not unmetered.
       const told = turns.filter((turn) => decisionTokens.has(turn));

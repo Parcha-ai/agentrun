@@ -4252,14 +4252,17 @@ export, usage, graph and trace), a run's message, stop, cancel, cap raise, pause
 and purge (`DELETE /runs/{id}`); the agents' list, read, create, revisions, definition and current revision,
 archive, unarchive, delete and package, a revision's skills, its home's list, reads and removals (not a write: nothing
 bounds a home's size on a disk the workspaces share), a run started on one, and its Archil disk (`/agents/{id}/archil`,
-read and removed); the computers this server offers (`GET /computers`, never a paired computer of the operator's) and the
+read and removed); what an agent learned (`GET /agents/{id}/learning`, its log `/learning/log` and a workflow draft's
+file `/learning/files/{file}`) and a run's learning (`GET /runs/{id}/learning`), each answered as a server that is not
+API-only answers them (with no header, an API-only server serves only the run's learning of the four); the computers this server offers (`GET /computers`, never a paired computer of the operator's) and the
 runs of the workspace's own going on one (`GET /computers/running`); a workflow's check (`POST /workflows/validate`); the
 templates' list, read, import, apply and delete (a bundled package stays `403`); the marketplace's list
 (`/marketplace/templates`, each entry's `here` naming only a package the workspace sees); the uploaded files' create,
 upload, list, read and delete (`/files`); the triggers' list, read, firings, create, edit, delete, run now and a
 webhook's new secret (`/triggers`); the MCP servers' list, names, read, preview, save, Composio save, refresh and delete
 (`/settings/mcp-servers`); and `/capabilities`, `/health` and `/openapi.json`. Every other route is `403 forbidden` with
-`details.reason: "not_scoped"`, a sign-in's removal among them (removing a secret takes the owner's session). An agent's
+`details.reason: "not_scoped"`, a sign-in's removal among them (removing a secret takes the owner's session), and so is
+every other learning route: its writes (the reset `DELETE /agents/{id}/learning` among them) and its other reads. An agent's
 package in a workspace reads the workspace's own MCP servers alone: a shared one is not the workspace's to read, so a
 granted tool of one is blocked as a server saved nowhere. In it, an agent, run, imported template package or file of
 another workspace (or of none)
@@ -5620,6 +5623,8 @@ were reached. Nothing is priced here, and nothing is rounded to a billing increm
   fires at each end. A later read with another `ended_at`, or null, means the run moved since.
 - `lines` and `total` are null, with `reason`, while the run is at work (`running`), for a run whose figure is not its
   booking's (`not_booked`: an imported, native or SDK run, or a CLI run whose model requests went past its proxy). A
+  host that bills in credits answers `credits` (`credits/1`) for a run it billed that way, with `credits_charged`,
+  `credits_held` and `charge_state` beside it, as on the run's `cost`; this server bills in dollars and never does. A
   learning run a follow-up opened again has lines (`runusage/6`; before, `reopened` and none): its job's and every
   follow-up turn's up to its latest end, each round's end-of-run turn left out. Each end's lines hold the last end's and
   what the follow-up added, so a reader that bills each end bills the difference.
