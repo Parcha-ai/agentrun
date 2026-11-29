@@ -357,6 +357,28 @@ test("syncingClient: every call that may change the folder syncs before it answe
 	}
 });
 
+test("syncingClient: mount.sync is the shared sync (a synced folder's delta, not computerd's): with one in flight it waits for it, then for one more that sees every change before it", async () => {
+	const client = fakeClient();
+	const held = [];
+	const syncing = syncingClient(client, () => new Promise((resolve) => held.push(() => resolve(ok(undefined)))));
+	await syncing.call("files.write", { path: "/workspace/a", data: "" }, { sync: "background" });
+	assert.equal(held.length, 1, "the write's sync is in flight");
+	let synced;
+	const barrier = syncing.call("mount.sync", {}).then((result) => { synced = result; });
+	await new Promise((resolve) => setTimeout(resolve, 5));
+	held.shift()();
+	await new Promise((resolve) => setTimeout(resolve, 5));
+	assert.equal(synced, undefined, "the sync in flight may have begun before the write it was asked for: one more is waited for");
+	assert.equal(held.length, 1);
+	held.shift()();
+	await barrier;
+	assert.deepEqual(synced, ok({ exitCode: 0 }));
+	assert.deepEqual(client.methods(), ["files.write"], "mount.sync never reached the client beneath");
+	const failing = syncingClient(fakeClient(), async () => fail("refused", "archil sync exited 1"));
+	const refused = await failing.call("mount.sync", {});
+	assert.deepEqual([refused.ok, refused.error?.message], [false, "archil sync exited 1"]);
+});
+
 test("syncingClient: a call made with sync \"background\" answers without waiting for the folder's sync it starts; a read that brought output starts one too; the sync is still shared and still runs", async () => {
 	let finish;
 	const held = new Promise((resolve) => (finish = resolve));

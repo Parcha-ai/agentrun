@@ -57,7 +57,14 @@
 // "..", no empty segment), and a read may follow a link inside /workspace, as the computer's own programs do; a call that
 // changes the folder refuses a link on its way (ESCAPE) before it changes anything, as the local backend does. grep is
 // not a computerd call: it runs through the Workspace the computer mounts (its folder, or the disk's own search),
-// which is current because D syncs after every call that changes the folder.
+// which is made current first: grep waits for one sync of every change so far.
+//
+// Durable at checkpoints, with Archil or a synced folder: a call that changes the folder starts its sync (shared,
+// coalesced: CallOptions.sync "background") and answers without waiting for it. Inside the computer every change is
+// there at once; the sync only makes it durable where the folder is kept. Waiting at each call held every command and
+// file write behind a round trip and an Archil flush (about 260 ms measured); the next model call takes seconds, so the
+// sync lands long before the agent's next step. A sync is waited for where it is read: grep, and the release's final
+// sync. A computer lost between a change and its sync loses that change, as a release whose final sync fails says.
 //
 // Durable on return, with a bind (lead, 11-08): a bind mount syncs nothing in the computer, so after each delegated
 // file call that changes the folder (write, append, mkdir, remove) the local backend fsyncs the target and every
@@ -159,7 +166,9 @@ const chunks = (bytes: Uint8Array): Uint8Array[] => {
  * whose change cannot be made durable either way fails in words, never silently.
  */
 export function attachedWorkspace(base: Workspace, computer: AttachableComputer, options: { readonly synced?: (path: string, only?: "file") => Promise<boolean> } = {}): Workspace {
-  const call = <M extends DaemonMethod>(method: M, params: DaemonMethods[M]["params"], options?: CallOptions): Promise<Result<DaemonMethods[M]["result"]>> => computer.client.call(method, params, options);
+  // Every call leaves the folder's sync in the background (BACKGROUND): see "Durable at checkpoints" above. A call that
+  // needs the folder durable where it is kept asks for it (mount.sync, grep's).
+  const call = <M extends DaemonMethod>(method: M, params: DaemonMethods[M]["params"], options?: CallOptions): Promise<Result<DaemonMethods[M]["result"]>> => computer.client.call(method, params, options ?? BACKGROUND);
   const synced = async (rel: string, only?: "file"): Promise<void> => {
     if (options.synced === undefined || (await options.synced(rel, only))) return;
     const ran = await call("exec.run", { argv: ["sync", `${MOUNT_AT}/${rel}`], timeoutMs: SYNC_TIMEOUT_MS });
@@ -369,7 +378,10 @@ export function attachedWorkspace(base: Workspace, computer: AttachableComputer,
       await synced(rel);
     },
 
-    grep(pattern: string, options?: GrepOptions): Promise<GrepResult> {
+    async grep(pattern: string, options?: GrepOptions): Promise<GrepResult> {
+      // grep reads the folder where it is kept (the disk's own search, or the host's copy), not through the computer:
+      // every change so far is made durable there first. A bind is the host's own folder, with nothing to wait for.
+      if ((await base.mountSpec()).kind !== "bind") await value(call("mount.sync", {}), "");
       return base.grep(pattern, options);
     },
 
@@ -405,10 +417,7 @@ export function attachedWorkspace(base: Workspace, computer: AttachableComputer,
       if (signal?.aborted) throw abortError(signal);
       const { abs, rel } = at(options.cwd ?? "");
       const { stdin } = options;
-      // One sync is waited for, at the process's end (process.wait, below): the start and each read leave theirs in the
-      // background (CallOptions.sync), since nothing the process does is the caller's to see before its answer. Waiting on
-      // each held a command behind three syncs, each a round trip to the box and an Archil flush.
-      const { id } = await value(call("process.start", { argv: [...argv], cwd: abs, env: { ...options.env }, ...(stdin !== undefined ? { stdin: true } : {}) }, BACKGROUND), rel);
+      const { id } = await value(call("process.start", { argv: [...argv], cwd: abs, env: { ...options.env }, ...(stdin !== undefined ? { stdin: true } : {}) }), rel);
       const feed = async (bytes: Uint8Array): Promise<void> => {
         const parts = chunks(bytes);
         for (const [i, part] of parts.entries()) {
@@ -440,7 +449,7 @@ export function attachedWorkspace(base: Workspace, computer: AttachableComputer,
       const readAll = async (stream: "stdout" | "stderr"): Promise<void> => {
         let have = 0;
         for (let offset = 0; ;) {
-          const page = await value(call("process.read", { id, stream, offset, waitMs: EXEC_READ_WAIT_MS }, BACKGROUND), rel);
+          const page = await value(call("process.read", { id, stream, offset, waitMs: EXEC_READ_WAIT_MS }), rel);
           const data = Buffer.from(page.data, "base64");
           if (page.dropped > 0) truncated = true;
           if (data.length > 0) {
@@ -461,8 +470,12 @@ export function attachedWorkspace(base: Workspace, computer: AttachableComputer,
       };
       let exit: ProcessExit;
       try {
+        // The wait goes with the reads, not after them, so a short command's answer is two round trips: its start, then
+        // its output and its end together. A wait that ran out while the process still ran is asked again once it ended.
+        const waited = call("process.wait", { id, timeoutMs: EXEC_EXIT_WAIT_MS });
         await Promise.all([readAll("stdout"), readAll("stderr"), ...(stdin !== undefined ? [feed(stdin)] : [])]);
-        exit = await value(call("process.wait", { id, timeoutMs: EXEC_EXIT_WAIT_MS }), rel);
+        exit = await value(waited, rel);
+        if (exit.running) exit = await value(call("process.wait", { id, timeoutMs: EXEC_EXIT_WAIT_MS }), rel);
       } catch (error) {
         kill();
         throw error;

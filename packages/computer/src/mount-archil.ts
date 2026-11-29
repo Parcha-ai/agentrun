@@ -381,6 +381,12 @@ export function syncingClient(client: ComputerClient, once: () => Promise<Result
 	};
 	return {
 		async call<M extends DaemonMethod>(method: M, params: DaemonMethods[M]["params"], options?: CallOptions) {
+			// mount.sync asks for the folder durable now: the shared sync (one in flight is waited for, then one more), as a
+			// call that changes the folder waits for, through `sync`, which for a synced folder is its delta, not computerd's.
+			if (method === "mount.sync") {
+				const synced = await sync();
+				return (synced.ok ? ok({ exitCode: 0 }) : synced) as Result<DaemonMethods[M]["result"]>;
+			}
 			const result = await client.call(method, params, options);
 			const read = method === "process.read" && result.ok ? (result.value as DaemonMethods["process.read"]["result"]) : undefined;
 			const ended = read?.exited === true;

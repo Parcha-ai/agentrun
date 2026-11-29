@@ -192,24 +192,30 @@ test("attached: exec is the computer's process.start in /workspace/<cwd>, read a
   await refused(workspace.exec(["no-such-program-here"], { env: {}, timeoutMs: 1000 }), "NOT_FOUND");
 });
 
-test("attached, on a client that syncs the folder after each call that may change it: exec waits for one sync, at the process's end, and answers only once it lands", async () => {
-  const { computer, workspace } = await attached();
+test("attached, on a client that syncs the folder after each call that may change it (Archil): exec and a write answer with their syncs still in flight; grep, which reads the folder where it is kept, waits for one", async () => {
+  const root = scratch();
+  const local = localWorkspace(root);
+  // The Archil Workspace's own shape: its folder kept elsewhere (an Archil mount), its grep that folder's.
+  const base = { ...local, mountSpec: async () => ({ kind: "archil", disk: "dsk-1", region: "aws-us-east-1", folder: "f", token: "" }), grep: (pattern, options) => local.grep(pattern, options) };
+  const computer = fakeComputer(root);
   // Every sync is held until the test lets it go: a call that waits on one stops there.
   const held = [];
   computer.client = syncingClient(computer.client, () => new Promise((resolve) => held.push(() => resolve({ ok: true, value: undefined }))));
-  let answered = false;
-  const running = workspace.exec(["true"], { env: {}, timeoutMs: 5000 }).then((result) => { answered = true; return result; });
-  for (let i = 0; i < 100 && !computer.methods().includes("process.wait"); i++) await new Promise((resolve) => setTimeout(resolve, 5));
-  // The start and the reads went on with their syncs in flight: the command reached its end with none landed.
-  assert.ok(computer.methods().includes("process.wait"), `exec stopped before the process's end, waiting on a sync: ${computer.methods().join(", ")}`);
+  const workspace = attachedWorkspace(base, computer);
+  const exec = await workspace.exec(["true"], { env: {}, timeoutMs: 5000 });
+  assert.equal(exec.code, 0);
+  await workspace.write("a.txt", "needle\n");
+  assert.ok(held.length > 0, "the changes' syncs were started");
+  let found;
+  const grep = workspace.grep("needle").then((result) => { found = result; });
   await new Promise((resolve) => setTimeout(resolve, 20));
-  assert.equal(answered, false, "exec answered before the folder's sync landed");
-  // Let every sync go, those started while others ran included, until exec answers.
-  for (let i = 0; i < 100 && !answered; i++) {
+  assert.equal(found, undefined, "grep answered before the folder's sync landed");
+  for (let i = 0; i < 100 && found === undefined; i++) {
     for (const release of held.splice(0)) release();
     await new Promise((resolve) => setTimeout(resolve, 5));
   }
-  assert.equal((await running).code, 0);
+  await grep;
+  assert.match(JSON.stringify(found), /a\.txt/);
 });
 
 test("attached: exec's stdin, a write computerd refuses: a program that closed its input (invalid) answers as it ended; any other failure (a write it did not read in time) fails the call at once, naming the cause, and kills the process", async () => {
