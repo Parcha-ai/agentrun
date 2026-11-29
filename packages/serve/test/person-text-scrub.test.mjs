@@ -20,6 +20,8 @@ import { server } from "./custody-support.mjs";
 import { unixHome } from "./scrub-positives.mjs";
 import { agent, flowAgent, follow, scratch, serve } from "./support.mjs";
 
+const { uuidv7 } = await import("../dist/ids.js");
+
 const b64 = (n) => randomBytes(n).toString("base64").replace(/[+/=]/g, "A").slice(0, n);
 const planted = () => ({
   aws: b64(40),
@@ -187,6 +189,26 @@ test("a run create's answer and its Idempotency-Key replay give the caller back 
   const view = (await api("GET", `/runs/${started.body.run_id}`)).body;
   assert.equal(view.input, null, `a read of the run serves it whole or not at all: ${JSON.stringify(view.input)}`);
   assert.deepEqual(kept(view.title, p), [], view.title);
+});
+
+test("the same of a create that names its own run_id, and of an inline run's create (POST /runs): each answer and its replay give back the input as sent; each run's view serves none of it", { timeout: 90_000 }, async (t) => {
+  const p = planted();
+  const { api } = await serve(t);
+  assert.equal((await api("POST", "/agents", agent("named"))).status, 201);
+  const input = { content: `${saying(p)} Then say done.` };
+  const inline = { external: { source: "host", kind: "expert", id: `sent-${randomBytes(3).toString("hex")}`, version: 1 }, definition: { name: "Sent", instructions: "Answer." }, input };
+  for (const [path, body] of [["/agents/named/runs", { input, run_id: uuidv7() }], ["/runs", inline]]) {
+    const key = `create-${randomBytes(4).toString("hex")}`;
+    const started = await api("POST", path, body, { "idempotency-key": key });
+    assert.equal(started.status, 202, `${path}: ${JSON.stringify(started.body)}`);
+    if (body.run_id) assert.equal(started.body.run_id, body.run_id, "the run is made under the id its caller named");
+    assert.deepEqual(started.body.input, input, `${path}: the create's answer gives back the input as sent`);
+    const replay = await api("POST", path, body, { "idempotency-key": key });
+    assert.equal(replay.headers.get("idempotent-replayed"), "true");
+    assert.deepEqual(replay.body.input, input, `${path}: its replay the same`);
+    await follow(api, started.body.run_id, ["completed"]);
+    assert.equal((await api("GET", `/runs/${started.body.run_id}`)).body.input, null, `${path}: a read of the run serves none of it`);
+  }
 });
 
 /** A workflow whose one model call is asked its input's question and password, and says them back (the faux model's
