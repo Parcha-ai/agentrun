@@ -131,7 +131,7 @@ export const STORE_WAIT_ENV = "AGENTRUN_CHECK_STORE_WAIT";
 /** The wait when STORE_WAIT_ENV does not say: a server's migration lands within it, and the check (its first open, the
  *  wait, its other rows) still ends inside the 120 s a supervisor may give it. */
 export const STORE_WAIT_DEFAULT = "90s";
-/** How often the check tries such a store again. */
+/** How often the check tries such a store again; a wait shorter than twice this tries again halfway through it. */
 export const STORE_RETRY_MS = 2_000;
 
 /** The store waited for and still not open at the wait's end: its last refusal is the cause. */
@@ -148,8 +148,9 @@ const serverPending = (error: unknown): boolean => {
   return cause instanceof StoreAwaitsServer || (cause instanceof SchemaVersionUnknown && cause.found === null);
 };
 
-/** What `open` opens, tried again every STORE_RETRY_MS while its refusal is the server's to clear (serverPending), for up
- *  to `waitMs` from that first refusal; StoreWaitOver past it. Each try is bounded by what is left of the wait: one still
+/** What `open` opens, tried again every STORE_RETRY_MS (or half the wait, when that is shorter, so any wait tries again
+ *  inside it) while its refusal is the server's to clear (serverPending), for up to `waitMs` from that first refusal;
+ *  StoreWaitOver past it. Each try is bounded by what is left of the wait: one still
  *  going at its end is let go, and the store it opens later closed. Any other refusal (a connection error among them) is
  *  thrown at once. */
 export async function openOnceUpgraded(open: () => Promise<{ store: Store; kind: string; schema: number }>, waitMs: number, say: (line: string) => void): Promise<{ store: Store; kind: string; schema: number }> {
@@ -160,10 +161,11 @@ export async function openOnceUpgraded(open: () => Promise<{ store: Store; kind:
     if (!serverPending(error) || waitMs <= 0) throw error;
     last = error;
   }
-  say(`${STORE_URL_ENV}: the store waits for its server to set it up or upgrade it: tried again every ${STORE_RETRY_MS / 1000} s for up to ${waitMs / 1000} s (${STORE_WAIT_ENV})`);
+  const every = Math.min(STORE_RETRY_MS, waitMs / 2);
+  say(`${STORE_URL_ENV}: the store waits for its server to set it up or upgrade it: tried again every ${every / 1000} s for up to ${waitMs / 1000} s (${STORE_WAIT_ENV})`);
   const deadline = Date.now() + waitMs;
   for (;;) {
-    await sleep(Math.min(STORE_RETRY_MS, Math.max(0, deadline - Date.now())));
+    await sleep(Math.min(every, Math.max(0, deadline - Date.now())));
     const left = deadline - Date.now();
     if (left <= 0) break;
     const attempt = open();
