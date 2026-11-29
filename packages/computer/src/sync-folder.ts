@@ -379,10 +379,11 @@ export class FolderSync {
 			}
 		}
 
-		// The modes and links last, once everything else landed, where they differ from the last written.
+		// The modes and links last, once everything else landed (the deletes too, read again here), where they differ from
+		// the last written.
 		const meta = metaOf(listing);
 		const json = JSON.stringify(meta);
-		if (settledListing && json !== this.#meta) {
+		if (settledListing && failures.length === 0 && json !== this.#meta) {
 			const wrote = await this.#sink.meta(meta).catch((error: unknown) => fail("refused", error instanceof Error ? error.message : String(error)));
 			if (wrote.ok) {
 				this.#meta = json;
