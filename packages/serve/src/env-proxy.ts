@@ -10,6 +10,7 @@
 // global agent through @parcha/agentrun-computer's env-proxy.ts, which reads no environment. This machine's loopback and the server's own public address
 // (AGENTRUN_PUBLIC_URL, RENDER_EXTERNAL_URL: where dialing computers reach the attach hub) always go direct.
 import * as http from "node:http";
+import { EnvHttpProxyAgent, setGlobalDispatcher } from "undici";
 
 type SetGlobalProxyFromEnv = (env: Record<string, string>) => () => void;
 
@@ -32,6 +33,9 @@ export function installEnvProxy(env: NodeJS.ProcessEnv = process.env): void {
   const direct = [...given, "localhost", "127.0.0.1", "::1", "[::1]", ...own];
   const setGlobalProxyFromEnv = (http as unknown as { setGlobalProxyFromEnv: SetGlobalProxyFromEnv }).setGlobalProxyFromEnv;
   setGlobalProxyFromEnv({ ...(https ? { HTTPS_PROXY: https } : {}), ...(plain ? { HTTP_PROXY: plain } : {}), NO_PROXY: direct.join(",") });
+  // That put Node's bundled undici back under fetch and WebSocket: undici 8's proxy agent takes its place, with the same
+  // proxies and direct hosts, so a paused answer's closed connection never ends the process (undici-dispatcher.ts).
+  setGlobalDispatcher(new EnvHttpProxyAgent({ allowH2: false, ...(https ? { httpsProxy: https } : {}), ...(plain ? { httpProxy: plain } : {}), noProxy: direct.join(",") }));
   env.grpc_proxy ||= https || plain;
   env.no_grpc_proxy ||= direct.map((entry) => entry.replace(/^\*\./, ".")).join(",");
 }
