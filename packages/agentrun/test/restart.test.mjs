@@ -110,9 +110,11 @@ test("a restart wait that ends past the two minutes (the process was suspended) 
   assert.equal(server.requests.length, 1, "no try was sent after the window ended");
 });
 
-test("start --wait keeps one two-minute bound through a restart that never ends: exit 1 about 120 s in, naming the key and the run, every try under one key", { timeout: 60_000 }, async (t) => {
+test("start --wait keeps one two-minute bound through a restart that never ends: exit 1 inside it, naming the key and the run, every try under one key", { timeout: 60_000 }, async (t) => {
   // runs start --wait retries a refused start itself (to START_MS), so its request is not also retried by the restart
-  // rule: a restart past the bound ends the command at about 120 s, not 120 s of restart per try.
+  // rule: a restart past the bound ends the command inside the one 120 s, not 120 s of restart per try. The start loop
+  // stops once its next wait (at most 30 s) would cross the bound, so it exits within 30 s of it: here its waits are
+  // 5, 5, 5, 5, 8, 16, 30, 30 s (104 s), and the next 30 s would cross.
   t.after(fastClock(SPEED));
   const down = { error: { ...RESTARTING.error, details: { reason: "server_unavailable", run_id: "01a2b3c4-run" } } };
   const server = await restarting(t, 600_000, () => [500, {}], down);
@@ -124,7 +126,7 @@ test("start --wait keeps one two-minute bound through a restart that never ends:
   assert.match(done.err, /agentrun runs wait 01a2b3c4-run/, `the words name the run to wait for: ${done.err}`);
   assert.ok(server.requests.length >= 2, "the start was sent again before the bound");
   assert.ok(server.requests.every((r) => r.method === "POST" && r.path === "/agents/a1/runs" && r.key === "k-restart-1"), `every try is the one start, under its one key: ${JSON.stringify(server.requests.map((r) => [r.method, r.path, r.key]))}`);
-  assert.ok(exited >= 115_000 && exited < 135_000, `the command exited about two minutes after it started: ${exited} ms`);
+  assert.ok(exited >= 90_000 && exited < 135_000, `the command exited within one wait of the two minutes: ${exited} ms`);
   const last = server.requests.at(-1).at - server.requests[0].at;
   assert.ok(last <= 120_000, `every try came inside the one bound: the last ${last} ms in`);
   // A try that rode out a restart of its own would sit up to 120 s; start --wait backs off to at most 30 s.
