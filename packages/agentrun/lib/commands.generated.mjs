@@ -3164,6 +3164,12 @@ export const COMMANDS = [
         "type": "integer",
         "required": false,
         "description": "With `hold: true`: how long the held computer waits with no call from its owner, before the start and after the agent's end. Absent: 30. Above 120, or without hold, is 422."
+      },
+      {
+        "name": "run_id",
+        "type": "string",
+        "required": false,
+        "description": "The id the run is made under, the caller's own: a UUIDv7 in lowercase hex, so a host that queues runs names the id before the launch and reads the run by it after. Its time may be any time in the past and at most 5 minutes after this server's clock; anything else is 422 `input_invalid` at `run_id`, nothing made. An id a run already has is 409 `run_exists`, nothing made, unless the same `Idempotency-Key` and body ask again, which replays the first create; the same key with another `run_id` is 409 `idempotency_mismatch`. Run ids are the server's, not a workspace's: `run_exists` tells a tenant that some workspace has the id. Never on a run for a trigger firing (`trigger_firing`). Absent: the server mints one. `capabilities.features.caller_run_id` says a server takes it."
       }
     ],
     "hasBody": true,
@@ -3840,6 +3846,12 @@ export const COMMANDS = [
         "type": "integer",
         "required": false,
         "description": "With `hold: true`: how long the held computer waits with no call from its owner, before the start and after the agent's end. Absent: 30. Above 120, or without hold, is 422."
+      },
+      {
+        "name": "run_id",
+        "type": "string",
+        "required": false,
+        "description": "The id the run is made under, the caller's own: a UUIDv7 in lowercase hex, so a host that queues runs names the id before the launch and reads the run by it after. Its time may be any time in the past and at most 5 minutes after this server's clock; anything else is 422 `input_invalid` at `run_id`, nothing made. An id a run already has is 409 `run_exists`, nothing made, unless the same `Idempotency-Key` and body ask again, which replays the first create; the same key with another `run_id` is 409 `idempotency_mismatch`. Run ids are the server's, not a workspace's: `run_exists` tells a tenant that some workspace has the id. Never on a run for a trigger firing (`trigger_firing`). Absent: the server mints one. `capabilities.features.caller_run_id` says a server takes it."
       }
     ],
     "hasBody": true,

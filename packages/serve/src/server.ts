@@ -104,7 +104,7 @@ import { durationMs, logLine } from "./print.js";
 import { type RunMoment, type State, type Status } from "./run-view.js";
 import { keepPresence, type Presence, refusedEnd, runnersRefused } from "./runner/presence.js";
 import { openRoundsOf } from "./learning-rounds.js";
-import { approve, archiveRun, cancel, message, pause as pauseRunOverStore, prepareLaunch, raiseCap, resume as resumeRunOverStore, type StartDeps, startInline, type StartOptions, startRun, stop as stopRunOverStore } from "./runs-over-store.js";
+import { approve, archiveRun, cancel, idempotencyMismatch, message, pause as pauseRunOverStore, prepareLaunch, raiseCap, resume as resumeRunOverStore, runExists, type StartDeps, startInline, type StartOptions, startRun, stop as stopRunOverStore } from "./runs-over-store.js";
 import { builtOfNow, factsOverStore, keptFactory, listedItem, liveOf, lookingBackEnd, momentOverStore, billableUsdOf, runCostOverStore, runViewOverStore, summaryOverStore, timelineOverStore, type ViewDeps, viewOverStore, withheldOverStore } from "./store-view.js";
 import { healEndedCosts } from "./cost-heal.js";
 import { reconcileProjectCheckpoints } from "./source-sync/checkpoints.js";
@@ -230,7 +230,7 @@ import { applyImported, deleteTemplate, dropRemovedUploads, importTemplate, load
 import { hereOf, Marketplace, marketplaceUrlOf } from "./marketplace.js";
 import { templateInstallLink, templateLink, templatesLink } from "./console-links.js";
 import { GITHUB_HOSTS, IMPORT_LIMITS } from "./template-source.js";
-import { checkDefinitionBody, DEFAULT_INPUT_SCHEMA, type DefinitionBody, definitionBodyIssues, EXTERNAL_NAME, ID, IDEMPOTENCY_TTL_S, inputIssues, inputSchemaOf, isObject, type Json, stable, unknownFields } from "./validate.js";
+import { checkDefinitionBody, DEFAULT_INPUT_SCHEMA, type DefinitionBody, definitionBodyIssues, EXTERNAL_NAME, ID, IDEMPOTENCY_TTL_S, inputIssues, inputSchemaOf, isObject, type Json, runIdIssues, stable, unknownFields } from "./validate.js";
 import { agentTools, BROWSER_VENDOR_IDS, browserKeyRow, DEFAULT_BROWSER_VENDOR, isUnavailable, keptVendor, loadToolSettings, type Plane, recheckPlane, settingsIssues, type ToolSettingsMap, whyUnavailable, withDefaults } from "./tool-plane.js";
 import { wakeAnsweredBySetting } from "./settings-wake.js";
 import { toolSettingsOverStore } from "./tool-settings-store.js";
@@ -296,8 +296,8 @@ const MAX_WAIT_MS = 25_000;
 /** The file records a scoped file list reads at once while it fills a page from every workspace's newest-first ids. */
 const FILE_LIST_BATCH = 64;
 /** A run body's fields that a launch hook's host can't set on a firing's run (RunCreate `trigger_firing`): its trigger's
- *  target fixes them. */
-const HANDED_FIXED = ["revision", "hold", "hold_minutes"] as const;
+ *  target fixes them, and the server makes the run's id (a trigger keeps its last run by the newest id). */
+const HANDED_FIXED = ["revision", "hold", "hold_minutes", "run_id"] as const;
 /** How often the server fails the runs still queued while no runner here can take them (runner/presence.ts). */
 const REFUSED_SWEEP_MS = 2_000;
 /** How long the server's stop waits for a ChatGPT sign-in it cancelled to end (ChatGPTPlan.close): one past its code's
@@ -1259,6 +1259,9 @@ function capabilitiesWith(env: NodeJS.ProcessEnv, maxRuns: number, harnesses: Ha
        *  whatever its revision says, on its own model_key inside its own max_cost_usd (else 400 learning_needs_cap). Only
        *  while this server's learning is on: off, the object is 400 learning_off. */
       run_learning: learning !== "off",
+      /** POST /agents/{agent_id}/runs and POST /runs take `run_id`: the run is made under the caller's UUIDv7 (validate.ts
+       *  runIdIssues), so a host that queues runs can name the id before the launch. */
+      caller_run_id: true,
       /** /settings/webhook: one URL POSTed, signed by the Standard Webhooks spec, when a run needs its person and when it
        *  ends (webhooks.ts); its secret kept sealed under the same seal key. */
       // Always sealed: the server starts with its seal key (seal-key.ts bootSealKey), so nothing is kept in the clear.
@@ -3661,7 +3664,7 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
     return { status: (v?.status as Status) ?? "queued", state: (v?.state as State) ?? "idle" };
   };
 
-  const mismatch = () => new ApiError("idempotency_mismatch", "this Idempotency-Key was used with another body");
+  const mismatch = idempotencyMismatch;
   /** Replays the first answer to a create with the same key and body; another body is a mismatch. `work` gets the key's
    *  origin (its slot and the body, hashed) for a create the agent store records with the run it starts. */
   /** A kept answer, replayed to `req`: its console page (a run's or an agent's console_url) at the address this request
@@ -4763,7 +4766,7 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
       if (req.headers["idempotency-key"] !== undefined) throw invalid([{ field: "trigger_firing", reason: "not_allowed", message: "A run for a trigger firing is keyed by the firing, and a second start answers its run: send it without Idempotency-Key." }]);
       // It starts on its trigger's target as a firing here would: on the agent's current revision, holding no computer.
       const fixed = HANDED_FIXED.filter((field) => body[field] !== undefined);
-      if (fixed.length) throw invalid(fixed.map((field) => ({ field, reason: "not_allowed", message: `A run for a trigger firing starts on its trigger's target, on the agent's current revision and holding no computer: send it without ${field}.` })));
+      if (fixed.length) throw invalid(fixed.map((field) => ({ field, reason: "not_allowed", message: `A run for a trigger firing starts on its trigger's target, on the agent's current revision, holding no computer and under a run id the server makes: send it without ${field}.` })));
       // It learns as its trigger's run does (its revision's learning): refused before its firing's room is held, nothing
       // stored (prepareLaunch refuses it for every trigger start too).
       if (isObject(body.learning)) throw invalid([triggerLearningIssue()]);
@@ -4786,6 +4789,7 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
         const headers: Record<string, string> = { location: `/v2/runs/${first.runId}`, "idempotent-replayed": "true" };
         return { status: 202, body: await withFileWarning(await viewOverStore(store, first.runId, viewDepsFor(linkOrigin(req))), first.runId, body.file_ids), headers };
       }
+      await refuseTakenRunId(body);
       const secrets = await handed(runIn);
       const seal = startSeal(secrets);
       // What the server writes of the start (its input, which the run's title is read from) is cut of what it hands; the
@@ -4844,11 +4848,12 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
         const headers: Record<string, string> = { location: `/v2/runs/${first.runId}`, "idempotent-replayed": "true" };
         return { status: 202, body: await withFileWarning(await viewOverStore(store, first.runId, viewDepsFor(linkOrigin(req))), first.runId, run.file_ids), headers };
       }
+      await refuseTakenRunId(run);
       // An inline agent already stored is in its own workspace: its runs call that workspace's servers.
       const secrets = await handed(mapped ? ((await store.agents.workspace(mapped.id)) ?? null) : undefined);
       const seal = startSeal(secrets);
       // What the server writes of the start (its input, which the run's title is read from) is cut of what it hands.
-      const started = await startInline(store, startDeps, inline, cutHanded(run, handedSecretValues(secrets)), { ...(origin ? { origin } : {}), ...(seal ? { sealed: seal } : {}), ...carriedOf(secrets) });
+      const started = await startInline(store, startDepsFor(run), inline, cutHanded(run, handedSecretValues(secrets)), { ...(origin ? { origin } : {}), ...(seal ? { sealed: seal } : {}), ...carriedOf(secrets) });
       return { status: 202, body: await withFileWarning(await viewOverStore(store, started.id, viewDepsFor(linkOrigin(req))), started.id, run.file_ids), headers: { location: `/v2/runs/${started.id}` } };
     });
   }
@@ -4898,7 +4903,21 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
     // over StartDeps): the body's fields, the revision it pins, the input against its schema, the cap rules, the plane this
     // host resolves, whether the revision can run here — then an INSERT of a queued run and its launch in one transaction,
     // which a runner reads at its claim. No process, no door, no setup file.
-    return startRun(store, startDeps, entry, body, options);
+    return startRun(store, startDepsFor(body), entry, body, options);
+  }
+
+  /** The start's deps for a create body: one that names its run's id (RunCreate `run_id`, checked by runBodyIssues) makes
+   *  its run under it (StartDeps.newRunId); any other, under an id the start mints. */
+  function startDepsFor(body: Json): StartDeps {
+    const given = body.run_id;
+    return typeof given === "string" ? { ...startDeps, newRunId: () => given } : startDeps;
+  }
+
+  /** 409 run_exists before anything is prepared for a create whose `run_id` names a run already made (a replay under the
+   *  same Idempotency-Key is answered before this). A start that races another to the id is refused by the store and
+   *  answered the same (runs-over-store.ts refusedStart). */
+  async function refuseTakenRunId(body: Json): Promise<void> {
+    if (typeof body.run_id === "string" && (await store.runs.get(body.run_id))) throw runExists(body.run_id);
   }
 
   /** The revision a run of `entry` starts on: the one `body.revision` pins, else the agent's current; undefined when the
@@ -4912,8 +4931,9 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
 
   /** A run create's body as POST /agents/{id}/runs checks it before it reads the agent: each field issue. */
   function runBodyIssues(body: Json): InputIssue[] {
-    const issues = unknownFields(body, ["input", "revision", "file_ids", "effort", "max_cost_usd", "quote_id", "learning", "archil_disk", "repo", "workflow_first", "hold", "hold_minutes", "labels"]);
+    const issues = unknownFields(body, ["input", "revision", "file_ids", "effort", "max_cost_usd", "quote_id", "learning", "archil_disk", "repo", "workflow_first", "hold", "hold_minutes", "labels", "run_id"]);
     issues.push(...holdIssues(body));
+    issues.push(...runIdIssues(body.run_id, Date.now()));
     if (body.repo !== undefined && !(typeof body.repo === "string" && REPO_NAME.test(body.repo))) issues.push({ field: "repo", reason: "wrong_type", message: "repo is a GitHub repository as owner/name, one the agent is bound to" });
     if (body.archil_disk !== undefined) {
       const disk = body.archil_disk;

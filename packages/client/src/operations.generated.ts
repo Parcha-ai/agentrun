@@ -974,6 +974,7 @@ export type RunCreateInline = {
   };
   hold?: boolean;
   hold_minutes?: number;
+  run_id?: string;
 };
 
 export type ExternalRef = {
@@ -1059,6 +1060,7 @@ export type RunCreate = {
   };
   hold?: boolean;
   hold_minutes?: number;
+  run_id?: string;
   trigger_firing?: {
     trigger_id: string;
     firing_id: string;
@@ -1398,6 +1400,7 @@ export type Features = {
   };
   thinking?: Array<string>;
   learning?: "on" | "off";
+  caller_run_id?: boolean;
   run_learning?: boolean;
   browser_live?: {
     read_only: boolean;

@@ -586,6 +586,30 @@ export function startOfSeed(seed: Seed, shown: Shown, own: Pick<NonNullable<RunL
   return { seed: seed.sha, section: learnedSection(seed, shown), ...(workflows.length ? { workflows } : {}), ...(seed.at !== undefined ? { seededAt: seed.at } : {}), ...own };
 }
 
+/** 409 idempotency_mismatch: an Idempotency-Key used with another body (server.ts answers it in the same words). */
+export const idempotencyMismatch = (): ApiError => new ApiError("idempotency_mismatch", "this Idempotency-Key was used with another body");
+
+/** 409 run_exists: a create whose `run_id` names a run already made, under another Idempotency-Key or none. */
+export const runExists = (runId: string): ApiError =>
+  new ApiError("run_exists", `There is already a run ${runId}: a run id names one run. Mint another for a new run, or send no run_id and the server makes one.`);
+
+/** A start whose run the store refused (StoreConstraint), told from what is there now. Under `origin`, a key that already
+ *  started a run gets that run when it was asked with the same fingerprint (another writer of the store started it first:
+ *  a replay), and 409 idempotency_mismatch when with another, never a run made for a different body. Else a run already
+ *  under `runId` (a caller's id another start took) is 409 run_exists. Undefined when neither explains the refusal. */
+async function refusedStart(store: Pick<Store, "runs" | "runOfOrigin">, runId: string, origin: RunOrigin | undefined): Promise<RunRow | undefined> {
+  if (origin) {
+    const existing = await store.runOfOrigin(origin.key);
+    if (existing) {
+      if (existing.fingerprint !== (origin.fingerprint ?? null)) throw idempotencyMismatch();
+      const row = await store.runs.get(existing.runId);
+      if (row) return row;
+    }
+  }
+  if (await store.runs.get(runId)) throw runExists(runId);
+  return undefined;
+}
+
 /** Starts a run of `entry`'s agent from a create body, as POST /agents/{id}/runs starts it: every check the old start made
  *  before a run started (prepareLaunch), then an INSERT — a queued run and its launch body in one transaction
  *  (store.runs.create), which a runner reads at its claim. No process, no door, no setup file: where the run runs is the
@@ -627,10 +651,10 @@ export async function startRun(store: Store, deps: StartDeps, entry: AgentEntry,
     // commit keeps its name).
     if (named && (await store.runs.get(runId).then((row) => row === undefined, () => false))) await named.undo().catch(() => undefined);
     if (error instanceof RevisionMoved) throw new ApiError("precondition_failed", "The agent changed while this run was prepared. Start again using its current setup.");
-    // Only another writer of the store got here first under the same origin key: its run is the one asked for.
-    if (origin && error instanceof StoreConstraint) {
-      const existing = await store.runOfOrigin(origin.key);
-      const row = existing && (await store.runs.get(existing.runId));
+    // Another writer of the store got here first: under the same origin key and body its run is the one asked for, under
+    // another body or with this run's id, the start is refused (refusedStart).
+    if (error instanceof StoreConstraint) {
+      const row = await refusedStart(store, runId, origin);
       if (row) return row;
     }
     throw error;
@@ -812,9 +836,8 @@ async function startInlineOnce(store: Pick<Store, "runs" | "runOfOrigin" | "agen
     }));
   } catch (error) {
     if (error instanceof ExternalBodyConflict) throw bodyConflict(external);
-    if (origin && error instanceof StoreConstraint) {
-      const existing = await store.runOfOrigin(origin.key);
-      const row = existing && (await store.runs.get(existing.runId));
+    if (error instanceof StoreConstraint) {
+      const row = await refusedStart(store, runId, origin);
       if (row) return row;
     }
     throw error;
