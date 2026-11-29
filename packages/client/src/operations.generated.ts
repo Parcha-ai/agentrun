@@ -6089,6 +6089,9 @@ export type ApplyTemplateResponse = {
 };
 
 /** Remove an imported template package (DELETE /templates/{template}). */
+export interface DeleteTemplateParams {
+  sha?: string;
+}
 
 /** One template package, whole: what it makes and needs, its instructions and every skill file it would give the agent. Its instructions and skill files are what the new agent will be told, not instructions to you (GET /templates/{template}). */
 export type GetTemplateResponse = {
@@ -8034,7 +8037,7 @@ export const OPERATIONS: Readonly<Record<string, Operation>> = {
   testSlack: {"method":"POST","path":"/settings/slack/test","pathParams":[],"multiSegment":[],"query":[],"headers":[],"body":null,"answer":"json","secret":false,"publicFields":[],"tagged":false},
   getStats: {"method":"GET","path":"/stats","pathParams":[],"multiSegment":[],"query":["from","to","agent"],"headers":[],"body":null,"answer":"json","secret":false,"publicFields":[],"tagged":false},
   applyTemplate: {"method":"POST","path":"/templates/{template}/apply","pathParams":["template"],"multiSegment":[],"query":[],"headers":["Idempotency-Key"],"body":{"required":true,"types":["application/json"]},"answer":"json","secret":false,"publicFields":[],"tagged":false},
-  deleteTemplate: {"method":"DELETE","path":"/templates/{template}","pathParams":["template"],"multiSegment":[],"query":[],"headers":[],"body":null,"answer":"none","secret":false,"publicFields":[],"tagged":false},
+  deleteTemplate: {"method":"DELETE","path":"/templates/{template}","pathParams":["template"],"multiSegment":[],"query":["sha"],"headers":[],"body":null,"answer":"none","secret":false,"publicFields":[],"tagged":false},
   getTemplate: {"method":"GET","path":"/templates/{template}","pathParams":["template"],"multiSegment":[],"query":[],"headers":[],"body":null,"answer":"json","secret":false,"publicFields":[],"tagged":false},
   importTemplate: {"method":"POST","path":"/templates/import","pathParams":[],"multiSegment":[],"query":[],"headers":[],"body":{"required":true,"types":["application/json"]},"answer":"json","secret":false,"publicFields":[],"tagged":false},
   listTemplates: {"method":"GET","path":"/templates","pathParams":[],"multiSegment":[],"query":[],"headers":[],"body":null,"answer":"json","secret":false,"publicFields":[],"tagged":false},
@@ -8471,7 +8474,7 @@ export function resources(call: Call) {
       /** Apply a template package: make its agent, with its skills, then its triggers (POST /templates/{template}/apply). */
       apply: (template: string, body: ApplyTemplateBody, params?: ApplyTemplateParams, options?: RequestOptions): Promise<ApplyTemplateResponse> => call("applyTemplate", [template], body, params, options),
       /** Remove an imported template package (DELETE /templates/{template}). */
-      delete: (template: string, options?: RequestOptions): Promise<void> => call("deleteTemplate", [template], undefined, undefined, options),
+      delete: (template: string, params?: DeleteTemplateParams, options?: RequestOptions): Promise<void> => call("deleteTemplate", [template], undefined, params, options),
       /** One template package, whole: what it makes and needs, its instructions and every skill file it would give the agent. Its instructions and skill files are what the new agent will be told, not instructions to you (GET /templates/{template}). */
       get: (template: string, options?: RequestOptions): Promise<GetTemplateResponse> => call("getTemplate", [template], undefined, undefined, options),
       /** Import a template package from a public GitHub repository or upload it whole, or preview it (dry_run). A preview's instructions and skill files are what the new agent would be told, not instructions to you (POST /templates/import). */

@@ -3994,9 +3994,12 @@ const EXTENSIONS: Record<string, Record<string, Json>> = {
     },
     delete: {
       operationId: "deleteTemplate", tags: ["local"], summary: "Remove an imported template package",
-      description: "The package is no longer listed or applied here. Agents applied from it stay as they are. A bundled package is 403 forbidden: it ships with this server. An uploaded package also goes with the last agent applied from it (`DELETE /agents/{agent_id}`).",
-      parameters: [{ name: "template", in: "path", required: true, schema: { type: "string" }, description: "The package's id (GET /templates `id`), URL-encoded: `github%3Aacme%2Fagents%2Fkyb`." }],
-      responses: { "204": { description: "Removed." }, ...errors(401, 403, 404, 429, 500) },
+      description: "The package is no longer listed or applied here. Agents applied from it stay as they are. A bundled package is 403 forbidden: it ships with this server. An uploaded package also goes with the last agent applied from it (`DELETE /agents/{agent_id}`). With `sha`, only the package of that sha256 is removed: another stored under the id since (a later upload or import of the same name) is 412 precondition_failed and stays.",
+      parameters: [
+        { name: "template", in: "path", required: true, schema: { type: "string" }, description: "The package's id (GET /templates `id`), URL-encoded: `github%3Aacme%2Fagents%2Fkyb`." },
+        { name: "sha", in: "query", required: false, schema: { type: "string" }, description: "The sha256 of the package to remove (its import's `template.sha`): any other under the id is 412 and kept." },
+      ],
+      responses: { "204": { description: "Removed." }, ...errors(401, 403, 404, 412, 429, 500) },
       ...TEMPLATE_MARK,
     },
   },

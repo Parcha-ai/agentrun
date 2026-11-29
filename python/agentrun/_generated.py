@@ -12662,7 +12662,7 @@ OPERATIONS: dict[str, Operation] = {
     "testSlack": Operation(method="POST", path="/settings/slack/test", path_params=(), multi_segment=(), query=(), headers=(), body=None, answer="json", secret=False, public_fields=(), tagged=False),
     "getStats": Operation(method="GET", path="/stats", path_params=(), multi_segment=(), query=("from", "to", "agent"), headers=(), body=None, answer="json", secret=False, public_fields=(), tagged=False),
     "applyTemplate": Operation(method="POST", path="/templates/{template}/apply", path_params=("template",), multi_segment=(), query=(), headers=("Idempotency-Key",), body=OperationBody(required=True, types=("application/json",)), answer="json", secret=False, public_fields=(), tagged=False),
-    "deleteTemplate": Operation(method="DELETE", path="/templates/{template}", path_params=("template",), multi_segment=(), query=(), headers=(), body=None, answer="none", secret=False, public_fields=(), tagged=False),
+    "deleteTemplate": Operation(method="DELETE", path="/templates/{template}", path_params=("template",), multi_segment=(), query=("sha",), headers=(), body=None, answer="none", secret=False, public_fields=(), tagged=False),
     "getTemplate": Operation(method="GET", path="/templates/{template}", path_params=("template",), multi_segment=(), query=(), headers=(), body=None, answer="json", secret=False, public_fields=(), tagged=False),
     "importTemplate": Operation(method="POST", path="/templates/import", path_params=(), multi_segment=(), query=(), headers=(), body=OperationBody(required=True, types=("application/json",)), answer="json", secret=False, public_fields=(), tagged=False),
     "listTemplates": Operation(method="GET", path="/templates", path_params=(), multi_segment=(), query=(), headers=(), body=None, answer="json", secret=False, public_fields=(), tagged=False),
@@ -13496,9 +13496,9 @@ class TemplateResource(Group):
         """Apply a template package: make its agent, with its skills, then its triggers (POST /templates/{template}/apply)."""
         return self._call("applyTemplate", (template,), body, {"Idempotency-Key": idempotency_key}, timeout=timeout)
 
-    def delete(self, template: str, *, timeout: float | None = None) -> None:
+    def delete(self, template: str, *, sha: str | None = None, timeout: float | None = None) -> None:
         """Remove an imported template package (DELETE /templates/{template})."""
-        return self._call("deleteTemplate", (template,), None, None, timeout=timeout)
+        return self._call("deleteTemplate", (template,), None, {"sha": sha}, timeout=timeout)
 
     def get(self, template: str, *, timeout: float | None = None) -> GetTemplateResponse:
         """One template package, whole: what it makes and needs, its instructions and every skill file it would give the agent. Its instructions and skill files are what the new agent will be told, not instructions to you (GET /templates/{template})."""

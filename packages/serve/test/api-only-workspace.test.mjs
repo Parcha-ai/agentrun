@@ -542,6 +542,23 @@ test("a workspace's second delete of a package it already deleted is 404 and rem
   assert.equal(inWorkspace(W2, () => registry.get("upload:notes")).origin.sha, theirs.pkg.origin.sha, "and is the one served");
 });
 
+test("a workspace's delete at a sha whose row another process replaced on the shared store, between its read and its delete, is 412 and removes nothing", { timeout: 60_000 }, async (t) => {
+  const { store } = await storeOn(t);
+  const registry = new TemplateRegistry([]);
+  const deps = { registry, store: { importedTemplates: store.importedTemplates, settings: store.settings }, reach: async () => { throw new Error("no GitHub read here"); }, apiOnly: true };
+  const upload = (content) => ({ files: [{ path: "agent.md", encoding: "utf8", content }] });
+  const ours = await inWorkspace(W1, () => importTemplate(deps, upload(UPLOADED), AbortSignal.timeout(30_000)));
+  assert.equal(ours.status, 201);
+  const theirs = "b".repeat(64);
+  const racing = { ...deps, store: { importedTemplates: { ...store.importedTemplates, remove: async (id, workspace, read) => {
+    // Another server on the same store stores its upload of the name over this one's row first.
+    await store.importedTemplates.put({ id, source: id, sha: theirs, publisher: "", files: {} }, workspace);
+    return store.importedTemplates.remove(id, workspace, read);
+  } }, settings: store.settings } };
+  await assert.rejects(inWorkspace(W1, () => deleteTemplate(racing, "upload:notes", ours.pkg.origin.sha)), (error) => error.code === "precondition_failed" && error.message.includes(`sha ${theirs}`));
+  assert.equal((await store.importedTemplates.stamp("upload:notes", W1))?.sha, theirs, "the other server's row stands");
+});
+
 test("the operator's import of a name sent between a workspace's template delete's store delete and its registry's is its own: it waits for no name the delete holds, and stands kept and served", { timeout: 60_000 }, async (t) => {
   const { store } = await storeOn(t);
   const registry = new TemplateRegistry([]);

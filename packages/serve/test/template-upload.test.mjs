@@ -94,6 +94,25 @@ test("an upload is checked and stored as an import is, under upload:<name> with 
   assert.equal((await restarted.api("DELETE", `/templates/${enc("upload:pr-alert")}`)).status, 204);
 });
 
+test("DELETE /templates/{id}?sha= removes the package of that sha256 alone: another stored under the id is 412, named, and stays listed", { timeout: 120_000 }, async (t) => {
+  const { api } = await serve(t, { runner: false });
+  const first = pkg();
+  const second = pkg(agentMd({ version: "0.2.0", extra: DAILY }));
+  assert.equal((await api("POST", "/templates/import", { files: filesOf(first) })).status, 201);
+  assert.equal((await api("POST", "/templates/import", { files: filesOf(second) })).status, 201, "a later upload of the name replaces the first");
+  const listed = async () => (await api("GET", "/templates")).body.templates.filter((one) => !one.bundled).map((one) => [one.id, one.sha]);
+
+  const stale = await api("DELETE", `/templates/${enc("upload:pr-alert")}?sha=${sha256Of(first)}`);
+  assert.equal(stale.status, 412, JSON.stringify(stale.body));
+  assert.equal(stale.body.error.code, "precondition_failed");
+  assert.match(stale.body.error.message, new RegExp(`not the package of sha ${sha256Of(first)} \\(another was stored since, sha ${sha256Of(second)}\\): nothing was removed`));
+  assert.deepEqual(await listed(), [["upload:pr-alert", sha256Of(second)]], "the later upload stays");
+
+  assert.equal((await api("DELETE", `/templates/${enc("upload:pr-alert")}?sha=${sha256Of(second)}`)).status, 204);
+  assert.deepEqual(await listed(), [], "its own sha removes it");
+  assert.equal((await api("DELETE", `/templates/${enc("upload:pr-alert")}?sha=${sha256Of(second)}`)).status, 404, "gone, it is 404 as before");
+});
+
 test("a package holds no hidden file: one inside skills/, rules/ or evals/ (an upload sent before the CLI left it out, a GitHub import, a folder) is never part of the agent", async () => {
   const files = pkg(undefined, { "skills/check/.env": "PARALLEL_API_KEY=not-a-secret\n", "skills/check/.DS_Store": Buffer.from([0, 0, 0, 1]), "skills/check/.cache/token": "not-a-secret\n" });
   const read = readPackage(memoryFiles("pr-alert", "the upload pr-alert", files));

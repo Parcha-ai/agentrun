@@ -109,7 +109,8 @@ async function readFolder(dir, fail) {
       // A hidden file or folder (.env, .DS_Store) is never part of a package: the target leaves it out too.
       for (const one of readdirSync(join(dir, rel), { withFileTypes: true })) {
         if (one.name.startsWith(".")) leftOut(`${rel}/${one.name}`, one);
-        else take(`${rel}/${one.name}`, one);
+        // Its own lstat, for its size: a directory's entry has none, and the size is checked before the file is read.
+        else take(`${rel}/${one.name}`, lstatSync(join(dir, rel, one.name)));
       }
       return;
     }
@@ -366,7 +367,7 @@ function remote(cli, values, env, io, base) {
     if (unreached !== undefined) return { why: `not reached: ${unreached}` };
     // A 2xx with no JSON is no answer to read: an empty list read off it would be a guess.
     if (response.ok) return value === undefined && response.status !== 204 ? { why: `${response.status} with no JSON` } : { value };
-    return { why: `${response.status}${typeof value?.error?.message === "string" ? `: ${value.error.message}` : ""}` };
+    return { status: response.status, why: `${response.status}${typeof value?.error?.message === "string" ? `: ${value.error.message}` : ""}` };
   };
   const call = async (method, path, body, allow = []) => {
     const { response, bytes, value, unreached } = await send(method, path, body);
@@ -525,13 +526,15 @@ async function sourceSchedules(io, from, values) {
 /** After the target refused a deploy's plan (its refusal already said, with HTTP status `status`): the upload this
  *  deploy made there, deleted, so a refused deploy leaves no template behind. Only one the import says it made
  *  (`replaced: null`): one that replaced an earlier upload of the name, or whose answer does not say, is kept, as is one
- *  another upload replaced since (a 412: the template under the id is that one's now). A delete the target refuses is
- *  said after the refusal, whose exit code stands. */
+ *  another upload replaced since (a 412: the template under the id is that one's now). The delete names the upload's
+ *  sha, so a target that has stored another upload of the name since keeps it (412, said in nothing). A delete the
+ *  target refuses otherwise is said after the refusal, whose exit code stands. */
 async function dropUpload(io, to, imported, status) {
   if (imported.replaced !== null || imported.stored === false || status === 412) return;
-  const id = imported.template.id;
-  const { why } = await to.ask("DELETE", `/templates/${enc(id)}`);
-  if (why) say(io, `The upload ${id} this deploy made is still on ${to.base}: its delete was refused (${why}). DELETE /templates/${enc(id)} there removes it.`);
+  const { id, sha } = imported.template;
+  const path = `/templates/${enc(id)}${typeof sha === "string" ? `?sha=${enc(sha)}` : ""}`;
+  const { status: answered, why } = await to.ask("DELETE", path);
+  if (why && answered !== 412) say(io, `The upload ${id} this deploy made is still on ${to.base}: its delete was refused (${why}). DELETE ${path} there removes it.`);
 }
 
 async function deploy(ctx) {

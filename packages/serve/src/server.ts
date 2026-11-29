@@ -7315,8 +7315,9 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
         return send(res, 200, { ...packageDetail(pkg, await computerHere([pkg]), await tiersHere([pkg])), console_url: templateLink(linkOrigin(req), pkg.id) });
       }
       case "deleteTemplate":
-        // A request deletes its own workspace's package alone (deleteTemplate): another's reads as a missing one.
-        await deleteTemplate(importDeps, id);
+        // A request deletes its own workspace's package alone (deleteTemplate): another's reads as a missing one. With
+        // ?sha=, only the package of that sha256: another stored under the id since is 412 and stays.
+        await deleteTemplate(importDeps, id, url.searchParams.get("sha") ?? undefined);
         return void res.writeHead(204, { "cache-control": "no-store" }).end();
       case "applyTemplate": {
         const pkg = registry.get(id);

@@ -7,7 +7,7 @@
 // runs, and B, where it deploys.
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
-import { existsSync, mkdirSync, readdirSync, readFileSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, readdirSync, readFileSync, rmSync, symlinkSync, truncateSync, writeFileSync } from "node:fs";
 import { createServer, request } from "node:http";
 import { hostname } from "node:os";
 import { join } from "node:path";
@@ -925,17 +925,21 @@ test("a deploy whose plan the target refuses deletes the upload it made there: t
   const refused = await cli(env, ["deploy", bare, "--to", proxy.base, "--yes"], { AGENTRUN_API_KEY: target.token });
   assert.equal(refused.code, 2, refused.err);
   assert.match(refused.err, /name a box: this server has no Docker box for a new agent/, refused.err);
-  assert.deepEqual(proxy.seen, ["POST /v2/templates/import", "POST /v2/templates/upload%3Abare/apply", "DELETE /v2/templates/upload%3Abare"]);
+  assert.deepEqual(proxy.seen.slice(0, 2), ["POST /v2/templates/import", "POST /v2/templates/upload%3Abare/apply"]);
+  assert.match(proxy.seen[2] ?? "", /^DELETE \/v2\/templates\/upload%3Abare\?sha=[0-9a-f]{64}$/, "the delete names the upload's sha");
+  assert.equal(proxy.seen.length, 3, proxy.seen.join("\n"));
   assert.deepEqual(await ids(), [], "no upload left behind");
   assert.deepEqual((await target.api("GET", "/agents")).body.agents, [], "nothing made");
 });
 
 /** A target whose import of pkg-1 answers `replaced` (with `unsaid`, no replaced at all), whose plan answers `plan` and whose
- *  delete of pkg-1 answers `deleted`. */
+ *  delete of pkg-1 at its sha answers `deleted`. */
+const UPLOADED = "f".repeat(64);
+const DROP = `DELETE /templates/pkg-1?sha=${UPLOADED}`;
 const refusingPlan = ({ replaced = null, unsaid = false, plan = [422, { error: { code: "input_invalid", message: "refused by the fake target" } }], deleted = [204, undefined] } = {}) => ({
-  "POST /templates/import": [201, { template: { id: "pkg-1", name: "pr-alert", sha: "f".repeat(64), mcp: [] }, stored: true, ...(unsaid ? {} : { replaced }) }],
+  "POST /templates/import": [201, { template: { id: "pkg-1", name: "pr-alert", sha: UPLOADED, mcp: [] }, stored: true, ...(unsaid ? {} : { replaced }) }],
   "POST /templates/pkg-1/apply": plan,
-  "DELETE /templates/pkg-1": deleted,
+  [DROP]: deleted,
 });
 
 test("a refused plan deletes only an upload this deploy made: never one that replaced an earlier upload of its name, one the target does not say it made, or one another upload replaced since; a delete the target refuses is said after the refusal, whose exit code stands", { timeout: 120_000 }, async (t) => {
@@ -949,15 +953,20 @@ test("a refused plan deletes only an upload this deploy made: never one that rep
     return { ...result, seen: fake.seen };
   };
   const PLANNED = ["POST /templates/import", "POST /templates/pkg-1/apply"];
-  assert.deepEqual((await deploy("made", refusingPlan())).seen, [...PLANNED, "DELETE /templates/pkg-1"], "an upload this deploy made");
+  assert.deepEqual((await deploy("made", refusingPlan())).seen, [...PLANNED, DROP], "an upload this deploy made, deleted at its sha");
   assert.deepEqual((await deploy("replaced", refusingPlan({ replaced: "a".repeat(64) }))).seen, PLANNED, "an upload that replaced an earlier one of its name is kept");
   assert.deepEqual((await deploy("unsaid", refusingPlan({ unsaid: true }))).seen, PLANNED, "a target that does not say whether it replaced one: kept");
   const stale = refusingPlan({ plan: [412, { error: { code: "precondition_failed", message: "another upload of the name was stored since" } }] });
   assert.deepEqual((await deploy("stale", stale)).seen, PLANNED, "a 412: the template under the id is another upload's now, kept");
 
+  // Another upload of the name stored between the plan and the delete: the target keeps it (412), and that is no failure.
+  const newer = await deploy("newer", refusingPlan({ deleted: [412, { error: { code: "precondition_failed", message: "another was stored since" } }] }));
+  assert.deepEqual(newer.seen, [...PLANNED, DROP]);
+  assert.doesNotMatch(newer.err, /still on|another was stored since/, newer.err);
+
   const failed = await deploy("failed", refusingPlan({ deleted: [500, { error: { code: "internal", message: "the store is down" } }] }));
-  assert.deepEqual(failed.seen, [...PLANNED, "DELETE /templates/pkg-1"]);
-  assert.match(failed.err, /The upload pkg-1 this deploy made is still on http:\/\/127\.0\.0\.1:\d+\/v2: its delete was refused \(500: the store is down\)/, failed.err);
+  assert.deepEqual(failed.seen, [...PLANNED, DROP]);
+  assert.match(failed.err, /The upload pkg-1 this deploy made is still on http:\/\/127\.0\.0\.1:\d+\/v2: its delete was refused \(500: the store is down\)\. DELETE \/templates\/pkg-1\?sha=f{64} there removes it\./, failed.err);
   assert.ok(failed.err.indexOf("refused by the fake target") < failed.err.indexOf("the store is down"), `the refusal first: ${failed.err}`);
 });
 
@@ -987,6 +996,18 @@ test("a deploy refuses a package over the limits every target's check holds it t
   assert.deepEqual(fake.seen, [], "nothing sent");
   assert.match(huge.err, /The package does not check, so nothing was sent: skills\/check\/data\.txt: is over 262144 bytes, a package file's limit\./, huge.err);
   assert.doesNotMatch(huge.err, /8388608/, huge.err);
+
+  // A file in a nested folder is refused by its size before it is read: a 3 GiB one (sparse) is never read, which
+  // would fail in other words (over what one read can take).
+  const nested = folder(dir, { name: "nested" });
+  mkdirSync(join(nested, "skills", "check", "data"), { recursive: true });
+  writeFileSync(join(nested, "skills", "check", "data", "big.bin"), "");
+  truncateSync(join(nested, "skills", "check", "data", "big.bin"), 3 * 2 ** 30);
+  fake.seen.length = 0;
+  const deep = await cli(env, ["deploy", nested, "--to", fake.base, "--yes"], key);
+  assert.equal(deep.code, 2, deep.err);
+  assert.deepEqual(fake.seen, [], "nothing sent");
+  assert.match(deep.err, /The package does not check, so nothing was sent: skills\/check\/data\/big\.bin: is over 262144 bytes, a package file's limit\./, deep.err);
 
   // The answer's schema is given to the agent, so under evals/ too it keeps a file's limit.
   const schema = await deploy("schema", { "evals/one/answer.json": `{"description":"${"x".repeat(300 * 1024)}"}` }, ["output: { schema: evals/one/answer.json }"]);
