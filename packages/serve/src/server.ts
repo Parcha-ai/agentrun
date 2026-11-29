@@ -104,7 +104,7 @@ import { durationMs, logLine } from "./print.js";
 import { type RunMoment, type State, type Status } from "./run-view.js";
 import { keepPresence, type Presence, refusedEnd, runnersRefused } from "./runner/presence.js";
 import { openRoundsOf } from "./learning-rounds.js";
-import { approve, archiveRun, cancel, idempotencyMismatch, message, pause as pauseRunOverStore, prepareLaunch, raiseCap, resume as resumeRunOverStore, runExists, type StartDeps, startInline, type StartOptions, startRun, stop as stopRunOverStore } from "./runs-over-store.js";
+import { approve, archiveRun, cancel, idempotencyMismatch, message, pause as pauseRunOverStore, prepareLaunch, raiseCap, resume as resumeRunOverStore, RUN_ID_RESERVATION_STALE_MS, runExists, type StartDeps, startInline, type StartOptions, startRun, stop as stopRunOverStore } from "./runs-over-store.js";
 import { builtOfNow, factsOverStore, keptFactory, listedItem, liveOf, lookingBackEnd, momentOverStore, billableUsdOf, runCostOverStore, runViewOverStore, summaryOverStore, timelineOverStore, type ViewDeps, viewOverStore, withheldOverStore } from "./store-view.js";
 import { healEndedCosts } from "./cost-heal.js";
 import { reconcileProjectCheckpoints } from "./source-sync/checkpoints.js";
@@ -712,6 +712,12 @@ async function tokenIn(file: string): Promise<{ token: string; made: boolean }> 
 
 
 const sha256Hex = (text: string) => createHash("sha256").update(text).digest("hex");
+/** The header that makes a run create a read of what its Idempotency-Key holds (replayonly/1), as its words name it, and
+ *  lower case, as Node keeps request headers. */
+const REPLAY_ONLY_NAME = "AgentRun-Replay-Only";
+const REPLAY_ONLY_HEADER = "agentrun-replay-only";
+/** The settings rows that mark a run create at work under a key (keyAtWork): `<prefix><origin>.<request>`. */
+const KEY_AT_WORK = "idempotency.at_work.";
 const SESSION_S = SESSION_MS / 1000;
 
 /** A route: `name` is its operationId in the OpenAPI document (openapi.ts); `capability`, when this server turns it off;
@@ -1266,6 +1272,9 @@ function capabilitiesWith(env: NodeJS.ProcessEnv, maxRuns: number, harnesses: Ha
       caller_run_id: true,
       /** GET /caller (caller/1): who opened the request, its kind, key and workspace, read on each request. */
       caller: true,
+      /** POST /agents/{agent_id}/runs and POST /runs take `AgentRun-Replay-Only: true` (replayonly/1): a read of the answer
+       *  their Idempotency-Key holds, which starts nothing (replayOnly). */
+      replay_only: true,
       /** /settings/webhook: one URL POSTed, signed by the Standard Webhooks spec, when a run needs its person and when it
        *  ends (webhooks.ts); its secret kept sealed under the same seal key. */
       // Always sealed: the server starts with its seal key (seal-key.ts bootSealKey), so nothing is kept in the clear.
@@ -3680,17 +3689,27 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
     const at = body.console_url.indexOf("/#/");
     return at < 0 ? body : { ...body, console_url: `${linkOrigin(req)}${body.console_url.slice(at)}` };
   };
-  async function idempotent(req: IncomingMessage, path: string, body: Json, work: (origin?: RunOrigin) => Promise<{ status: number; body: unknown; headers?: Record<string, string> }>) {
+  /** The kept answers and forgotten names older than IDEMPOTENCY_TTL_S, dropped. */
+  const sweepKept = (now: number): void => {
+    for (const [k, v] of idempotency) if (now - v.at > IDEMPOTENCY_TTL_S * 1000) idempotency.delete(k);
+    for (const [k, at] of forgotten) if (now - at > IDEMPOTENCY_TTL_S * 1000) forgotten.delete(k);
+  };
+  /** A request's Idempotency-Key, undefined when it sends none; one that is not 1 to 255 characters is 400. */
+  const keyOf = (req: IncomingMessage): string | undefined => {
     const key = req.headers["idempotency-key"];
-    if (key === undefined) return work();
+    if (key === undefined) return undefined;
     if (typeof key !== "string" || key.length < 1 || key.length > 255) throw new ApiError("bad_request", "Idempotency-Key is 1 to 255 characters");
+    return key;
+  };
+  async function idempotent(req: IncomingMessage, path: string, body: Json, work: (origin?: RunOrigin) => Promise<{ status: number; body: unknown; headers?: Record<string, string> }>) {
+    const key = keyOf(req);
+    if (key === undefined) return work();
     // A scoped request's keys are its workspace's alone (workspace-scope.ts): another's key never replays here.
     const slot = scopedSlot(`${path}\n${key}`);
     const text = stable(body);
     const fingerprint = fingerprintOf(text);
     const now = Date.now();
-    for (const [k, v] of idempotency) if (now - v.at > IDEMPOTENCY_TTL_S * 1000) idempotency.delete(k);
-    for (const [k, at] of forgotten) if (now - at > IDEMPOTENCY_TTL_S * 1000) forgotten.delete(k);
+    sweepKept(now);
     const known = idempotency.get(slot);
     if (known) {
       if (known.fingerprint !== fingerprint) throw mismatch();
@@ -3701,7 +3720,7 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
     let answer: { status: number; body: unknown; headers?: Record<string, string> };
     try {
       // The run's origin keeps the SHA-256 it always has: a run the store made under a key before this start compares to it.
-      answer = await work({ key: `idk_${sha256Hex(slot).slice(0, 32)}`, fingerprint: sha256Hex(text) });
+      answer = await work({ key: originOf(slot), fingerprint: sha256Hex(text) });
     } catch (error) {
       idempotency.delete(slot);
       throw error;
@@ -3720,6 +3739,63 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
     idempotency.set(slot, { fingerprint, at: now, answer: { status: answer.status, body: replayed(path, answer.body), headers: answer.headers ?? {} } });
     await keep().catch((error: Error) => void process.stderr.write(`agentrun-serve: idempotency save: ${error.message}\n`));
     return answer;
+  }
+
+  /** A run create's key as the store records it with the run it starts (its origin): the key's slot, hashed. */
+  const originOf = (slot: string): string => `idk_${sha256Hex(slot).slice(0, 32)}`;
+  /** `work`, a run create (POST /runs, POST /agents/{agent_id}/runs) sent under an Idempotency-Key, marked as at work in the
+   *  store from before its body is read until it answers: one settings row per request, under its key's origin. A
+   *  replay-only read (replayOnly) on any server on the store answers 409 idempotency_in_progress while one is there,
+   *  through the version's save and the run's insert, which a create does before the key's kept answer exists. A request
+   *  with no key, or a key idempotent() refuses, is not marked. */
+  async function keyAtWork<T>(req: IncomingMessage, path: string, work: () => Promise<T>): Promise<T> {
+    let key: string | undefined;
+    try {
+      key = keyOf(req);
+    } catch {
+      return work();
+    }
+    if (key === undefined) return work();
+    const mark = `${KEY_AT_WORK}${originOf(scopedSlot(`${path}\n${key}`))}.${randomUUID()}`;
+    const at = { at: Date.now() };
+    await store.settings.put(mark, at);
+    try {
+      return await work();
+    } finally {
+      await store.settings.removeIf(mark, at).catch(() => false);
+    }
+  }
+  /** A run create sent with `AgentRun-Replay-Only: true` (replayonly/1): the answer its Idempotency-Key holds at `path`,
+   *  read, never made. Its body is not read, and nothing is checked, saved, held or started: no agent, revision, run,
+   *  computer or folder. It answers what a retry under the key with the first body would get, as the key holds it now:
+   *   - the kept answer, marked replayed, with `input` null (the read holds no body to give it back to, inputAsSent);
+   *   - else, while a create under the key is at work on any server on the store (keyAtWork) or in this one's map,
+   *     409 idempotency_in_progress, retryable;
+   *   - else the run the store started under the key (its origin), as it reads now, 202 and marked replayed, `input` null;
+   *   - else 404 not_found: no run was started under the key.
+   *  The key's slot is the create's own (the route's path, the request's workspace), so a key sent in another workspace or
+   *  to the other create route holds nothing here. A mark older than RUN_ID_RESERVATION_STALE_MS is one a server left
+   *  when it went down mid-create: it holds nothing, and the read removes it. */
+  async function replayOnly(req: IncomingMessage, path: string): Promise<{ status: number; body: unknown; headers: Record<string, string> }> {
+    if (req.headers[REPLAY_ONLY_HEADER] !== "true") throw new ApiError("bad_request", `${REPLAY_ONLY_NAME} is "true" or absent`);
+    const key = keyOf(req);
+    if (key === undefined) throw new ApiError("bad_request", `${REPLAY_ONLY_NAME} reads the answer kept under an Idempotency-Key: send the create's key`);
+    const slot = scopedSlot(`${path}\n${key}`);
+    const now = Date.now();
+    sweepKept(now);
+    const known = idempotency.get(slot);
+    const read = (body: unknown): unknown => (isObject(body) ? { ...body, input: null } : body);
+    if (known?.answer) return { status: known.answer.status, body: read(pageFor(req, known.answer.body)), headers: { ...known.answer.headers, "idempotent-replayed": "true" } };
+    const origin = originOf(slot);
+    // Read before the run: a create that ends between the two reads has its run in the store by then.
+    const marks = await store.settings.all({ prefix: `${KEY_AT_WORK}${origin}.` });
+    const stale = marks.filter((row) => !(isObject(row.value) && typeof row.value.at === "number" && now - row.value.at <= RUN_ID_RESERVATION_STALE_MS));
+    await Promise.all(stale.map((row) => store.settings.removeIf(row.key, row.value).catch(() => false)));
+    if (known || marks.length > stale.length) throw new ApiError("idempotency_in_progress", "the first request with this Idempotency-Key is still in flight", { retry_after_ms: 500 });
+    const first = await agents.request(() => agents.store.runOfOrigin(origin));
+    const view = first && (await viewOverStore(store, first.runId, viewDepsFor(linkOrigin(req))));
+    if (!first || !view) throw new ApiError("not_found", "no run was started under this Idempotency-Key");
+    return { status: 202, body: read(view), headers: { location: `/v2/runs/${first.runId}`, "idempotent-replayed": "true" } };
   }
 
   // ---- runs -----------------------------------------------------------------------------------------------------------
@@ -4776,7 +4852,14 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
     };
   }
 
+  /** POST /agents/{agent_id}/runs: with `AgentRun-Replay-Only` a read of what its Idempotency-Key holds (replayOnly), else
+   *  the run's start, marked at work under its key while it runs (keyAtWork). */
   async function createRun(req: IncomingMessage, agentId: string) {
+    if (req.headers[REPLAY_ONLY_HEADER] !== undefined) return replayOnly(req, `/agents/${agentId}/runs`);
+    return keyAtWork(req, `/agents/${agentId}/runs`, () => startCreatedRun(req, agentId));
+  }
+
+  async function startCreatedRun(req: IncomingMessage, agentId: string) {
     const entry = await needRunnableAgent(agentId);
     const raw = await bodyOf(req);
     // A run that asks to learn with its own settings spends its own key inside its own cap, all its learning work with it:
@@ -4833,8 +4916,15 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
    *  `revision` (the run's revision is its external version's), with the agent's reference in its source (`external`) and
    *  the agent as POST /agents takes one (`definition`, `skills`, `note`), checked as that route checks it, in its words.
    *  Its first run makes the agent, a version's first run its revision; a later run of the version reuses both
-   *  (runs-over-store startInline). The answer is POST /agents/{agent_id}/runs' own: 202 and the run. */
+   *  (runs-over-store startInline). The answer is POST /agents/{agent_id}/runs' own: 202 and the run. With
+   *  `AgentRun-Replay-Only` it is a read of what its Idempotency-Key holds (replayOnly), and the start is marked at work
+   *  under its key while it runs (keyAtWork), as createRun's is. */
   async function createInlineRun(req: IncomingMessage) {
+    if (req.headers[REPLAY_ONLY_HEADER] !== undefined) return replayOnly(req, "/runs");
+    return keyAtWork(req, "/runs", () => startInlineRun(req));
+  }
+
+  async function startInlineRun(req: IncomingMessage) {
     const { body, handed } = handedLaunchSecrets(await bodyOf(req), handedBy(req));
     if (isObject(body.definition) && body.definition.cli_learning !== undefined) throw new ApiError("input_invalid", "CLI learning references are registered only through /cli-learning/connections on the source machine.");
     if (isObject(body.definition) && body.definition.native !== undefined) throw new ApiError("input_invalid", "Native references are registered only through /native/connect on the source machine; an inline definition cannot create one.");
