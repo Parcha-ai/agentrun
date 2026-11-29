@@ -20,7 +20,8 @@
 //   there answers 412 and keeps it. So up to 16 MiB it is one plain PUT of this module's own, to the same URL as the
 //   ranged read below, with the same Bearer key and no redirect followed, tried again as the SDK tries its puts. A 412
 //   on a later try is not taken as held: a try that committed and lost its answer also answers 412 then, so the object
-//   is read back, and it is this create's when it is these bytes. Above 16 MiB the SDK's multipart upload stages the
+//   is read back, and it is this create's when it is these bytes; so is it when the last try fails (a lost connection,
+//   a 429 or a 5xx), since that try may have landed too. Above 16 MiB the SDK's multipart upload stages the
 //   parts and this module's own conditional complete, tried once (the SDK does not retry a complete either: a complete
 //   that landed is not there to complete again), finishes it; a complete whose answer was lost, or that answered 200
 //   with an <Error> body (S3 sends the status before the complete is done), is read back the same way, and one whose
@@ -382,7 +383,9 @@ class SdkArchilDisk implements ArchilDisk {
   }
 
   /** One conditional PUT, tried again on a failed connection, a 429 or a 5xx. A 412 on the first try is held; on a later
-   *  one the object is read back (#holds), since a try that committed and lost its answer answers 412 too. */
+   *  one the object is read back (#holds), since a try that committed and lost its answer answers 412 too. So is the
+   *  object when the last try fails that way: made when it is these bytes, else that try's failure. A redirect is never
+   *  tried again or read back. */
   async #putNew(key: string, body: Uint8Array): Promise<boolean> {
     const url = this.#url(key);
     // A copy fetch takes as a body (at most ONE_PUT_MAX): the bytes handed in may be a view of any buffer.
@@ -392,7 +395,11 @@ class SdkArchilDisk implements ArchilDisk {
       try {
         response = await this.#conditional(url, "PUT", sent, "application/octet-stream");
       } catch (error) {
-        if (error instanceof RedirectRefused || attempt >= PUT_TRIES) throw error;
+        if (error instanceof RedirectRefused) throw error;
+        if (attempt >= PUT_TRIES) {
+          if (await this.#holds(key, body).catch(() => false)) return true;
+          throw error;
+        }
         await pause(100 * 2 ** attempt);
         continue;
       }
@@ -403,6 +410,7 @@ class SdkArchilDisk implements ArchilDisk {
         await pause(100 * 2 ** attempt);
         continue;
       }
+      if (transient(response.status) && (await this.#holds(key, body).catch(() => false))) return true;
       return this.#after(new S3CallError("PutObject (If-None-Match: *)", response.status, response.statusText, words));
     }
   }
