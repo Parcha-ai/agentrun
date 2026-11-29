@@ -8,7 +8,8 @@
 // The tools' end sweeps the run's scratch only while the claim still holds (`stillHolds`, the runner's fence on the claim:
 // LoopDeps.stillHolds), asked by the end at its sweep, after its background processes are ended: a lost claim's run
 // folder may be a later claim's by then, its scratch at the same paths. A fence not given, or one that throws, sweeps
-// nothing: unknown is never taken for held. Background processes are ended either way.
+// nothing: unknown is never taken for held. Background processes are ended either way, but where the computer they run
+// on is kept at a park, or left at a lost claim for the runner's next claim of the run.
 import type { ParkCause } from "../workspace/computer-kept.js";
 
 /** One part a spec holds, by how it is let go. */
@@ -21,8 +22,11 @@ type Held = {
   /** The run's checkout of its pull request (pr-checkout.ts), removed from its folder while the Workspace still answers. */
   readonly checkout?: { end(): Promise<void> } | undefined;
   /** `park`: its release at the run's park, for its cause, true when it kept the computer (computer-for-claim.ts
-   *  ClaimComputer.park). */
-  readonly computer?: { release(): Promise<void>; park?(cause: ParkCause): Promise<boolean>; readonly keeps?: string };
+   *  ClaimComputer.park). `leave`: its release at a claim lost while the runner goes on, true when it left the computer
+   *  running for the runner's next claim (ClaimComputer.leave). */
+  readonly computer?: { release(): Promise<void>; park?(cause: ParkCause): Promise<boolean>; leave?(): Promise<boolean>; readonly keeps?: string };
+  /** The runner's word that it lost the claim while it goes on claiming (LoopDeps.claimLost), read at the release. */
+  readonly lost?: () => boolean;
   /** Whether this claim's gate turned the run's computer off for the rest of the run (RunGate.computerOff): a park lets
    *  it go instead of keeping it, since no later claim of the run attaches it. */
   readonly computerOff?: () => boolean;
@@ -65,7 +69,9 @@ export class SpecHolds {
    *  waits for the first and does nothing more. At a park (`parked`, its cause), a computer that keeps (a desktop, a
    *  phone or a sandbox) is kept for the resume first: the tools' end is left out (the processes they started and their
    *  output live on it) and so is the revoke (its mount writes on); a keep that fails lets it go as above, as does a park
-   *  of a computer this claim's gate turned off (computerOff). */
+   *  of a computer this claim's gate turned off (computerOff). A claim the runner lost while it goes on claiming (`lost`)
+   *  leaves such a computer running for the runner's next claim of the run instead, the same way (ClaimComputer.leave):
+   *  that claim may take it back with what runs on it. */
   release(how?: { readonly parked?: ParkCause }): Promise<void> {
     return (this.#released ??= this.#releaseAll(how?.parked));
   }
@@ -92,6 +98,15 @@ export class SpecHolds {
     }
   }
 
+  /** Whether the runner lost the claim while it goes on claiming: false where it gave no word, or its word throws. */
+  #lost(): boolean {
+    try {
+      return this.#held.lost?.() === true;
+    } catch {
+      return false;
+    }
+  }
+
   /** The pull request's checkout removed: the run's end calls it before it commits, so a run never reads final while
    *  its folder still holds the pull request's code. The run's commands are stopped first (a background command still
    *  writing under repo/ would race the removal). The release finds it done and waits for it. A removal that fails is
@@ -110,13 +125,22 @@ export class SpecHolds {
   async #releaseAll(parked: ParkCause | undefined): Promise<void> {
     const { computer, archil, ws, scratch, keys } = this.#held;
     const log = this.#log;
-    const kept = parked !== undefined && computer?.keeps !== undefined && computer.park && this.#held.computerOff?.() !== true
+    const keepable = computer?.keeps !== undefined && this.#held.computerOff?.() !== true;
+    const parkedHere = parked !== undefined && keepable && computer?.park
       ? await computer.park(parked).catch((error: unknown) => {
           log(`the run's computer could not be kept: ${words(error)}`);
           return false;
         })
       : false;
-    // A park that keeps the computer leaves the tools' end out (and its checkout is removed here, with no tools' end).
+    const left = parked === undefined && keepable && computer?.leave && this.#lost()
+      ? await computer.leave().catch((error: unknown) => {
+          log(`the run's computer could not be left for the runner's next claim: ${words(error)}`);
+          return false;
+        })
+      : false;
+    const kept = parkedHere || left;
+    // A park that keeps the computer, or a lost claim that leaves it, leaves the tools' end out (and its checkout is
+    // removed here, with no tools' end).
     if (kept) await (this.#checkoutEnded ?? this.#held.checkout?.end())?.catch((error: unknown) => log(words(error)));
     else await this.endCheckout();
     await computer?.release().catch((error: unknown) => log(`the run's computer could not be let go: ${words(error)}`));

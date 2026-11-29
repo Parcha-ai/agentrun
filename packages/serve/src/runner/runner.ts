@@ -1171,6 +1171,8 @@ export function startRunner(options: RunnerOptions): Runner {
       // The claim's own fence (loseClaim), read at the run's end: a shutdown's abort leaves it held while its claim is
       // renewed, and a loss after it still says lost.
       stillHolds: () => !fence.lost && !killed,
+      // Lost while this runner goes on claiming: its next poll may take the run back, and its computer with it.
+      claimLost: () => fence.lost && !closed,
       ...(pastDeadline ? { pastDeadline: pastDeadline.signal } : {}),
       delivered,
       // A delivery under way first (its rows are the loop's already), then one more read of the run's new rows.
