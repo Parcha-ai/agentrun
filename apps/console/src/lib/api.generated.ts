@@ -632,6 +632,7 @@ export interface components {
     };
     thinking?: string[];
     learning?: "on" | "off";
+    caller?: boolean;
     caller_run_id?: boolean;
     run_learning?: boolean;
     browser_live?: {
@@ -2910,6 +2911,20 @@ export interface operations {
       host: string | null;
       name: string | null;
       time_zone: string | null;
+    };
+  };
+  getCaller: {
+    body: never;
+    answer: {
+      kind: "workspace_key" | "personal_key" | "session" | "server_token" | "oauth_grant";
+      key: {
+        id: string;
+        name: string;
+      } | null;
+      workspace: {
+        id: string;
+        name: string;
+      } | null;
     };
   };
   getCapabilities: {

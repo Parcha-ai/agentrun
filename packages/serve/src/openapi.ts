@@ -93,6 +93,24 @@ import { DAEMON_FETCHES_PER_MINUTE, PAIR_TRIES_PER_MINUTE, PAIRED_NAME_MAX } fro
 
 type Json = Record<string, unknown>;
 
+/** caller/1: who opened a request (GET /caller). One shape for both backends; each answers only the kinds it makes. */
+const CALLER_REF: Json = {
+  type: "object", additionalProperties: false, required: ["id", "name"],
+  properties: { id: { type: "string", minLength: 1 }, name: { type: "string", minLength: 1 } },
+};
+const CALLER: Json = {
+  type: "object", additionalProperties: false, required: ["kind", "key", "workspace"],
+  properties: {
+    kind: {
+      type: "string", enum: ["workspace_key", "personal_key", "session", "server_token", "oauth_grant"],
+      description: "`workspace_key`: a key made for a workspace (on this server, a key made in its console). `personal_key`: a person's own key (hosted; its `workspace` is null). `session`: a signed-in console page. `server_token`: a token the server was started with. `oauth_grant`: an OAuth access token a person granted (hosted; `key` null, `workspace` the grant's).",
+    },
+    key: { oneOf: [CALLER_REF, { type: "null" }], description: "The key's or token's id and name as its owner configured them, never anything of its secret; null for a session, a grant, or a credential with no such id." },
+    workspace: { oneOf: [CALLER_REF, { type: "null" }], description: "The workspace the request acts in, as the backend took it; null when it acts in none." },
+  },
+  "x-agentrun-serve": "caller/1",
+};
+
 /** runlabels/1: a run's labels, given at its start and served on every read of it (run-labels.ts). */
 const RUN_LABELS: Json = {
   type: "object",
@@ -2662,6 +2680,14 @@ const EXTENSIONS: Record<string, Record<string, Json>> = {
       "x-agentrun-serve": "stats/1",
     },
   },
+  "/caller": {
+    get: {
+      operationId: "getCaller", tags: ["capabilities"], summary: "Who opened this request: its kind, its key and its workspace",
+      description: "Read from the credential this request carries, on every request: nothing of it is kept between requests, and no part of a secret is answered (no prefix, suffix or hash of a key or token). `kind` names the credential; a backend answers only the kinds it makes (this server: `session`, `workspace_key`, `server_token`). `key` is a key's or token's id and name as its owner configured them, else null; `workspace` is the workspace the request acts in once the backend has taken it, else null. A request with no credential, or one the backend does not take, is 401, never a caller of null; a workspace header the backend refuses on any route is refused here the same way. `capabilities.features.caller` says a backend serves this route.",
+      responses: { "200": json(CALLER, "Who opened this request."), ...errors(400, 401, 403, 429, 500) },
+      "x-agentrun-serve": "caller/1",
+    },
+  },
   "/capacity": {
     get: {
       operationId: "getCapacity", tags: ["capabilities"], summary: "The runs waiting and held, the live runners and the recent hand-backs",
@@ -4903,6 +4929,7 @@ const FIELD_EXTENSIONS: Record<string, Record<string, Json>> = {
     },
     thinking: { type: "array", items: { type: "string" }, description: "The thinking levels an agentic revision may name.", "x-agentrun-serve": "serve/1" },
     learning: { enum: [...LEARNING_MODES], description: "This server's learning switch (`--learning`): `on`, a run of an agent whose definition says `learning: true` starts from what its agent learned and adds to it; `off`, no run this server starts does, whatever its agent says, and its `learning` is null.", "x-agentrun-serve": "learning/1" },
+    caller: { type: "boolean", description: "Whether GET /caller answers who opened a request (caller/1). Absent on an earlier server, which has no such route.", "x-agentrun-serve": "caller/1" },
     caller_run_id: { type: "boolean", description: "Whether POST /agents/{agent_id}/runs and POST /runs take `run_id` (RunCreate `run_id`): the run is made under the caller's UUIDv7, so a host that queues runs names the id before the launch. Absent on an earlier server, which refuses the field (422).", "x-agentrun-serve": "runid/1" },
     run_learning: { type: "boolean", description: "Whether POST /agents/{agent_id}/runs takes `learning: {settings?}`: the run learns for its agent with those loop numbers whatever its revision says, all its learning work on its own `model_key` inside its own `max_cost_usd` (else `400 learning_needs_cap`). True only while this server's learning is on; off, the object is `400 learning_off`.", "x-agentrun-serve": "runlearning/1" },
     browser_live: {
