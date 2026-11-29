@@ -2,6 +2,11 @@
 
 ## Unreleased
 
+## 0.1.0-beta.72 (2026-11-29)
+
+- The `/v2` contract can describe a run billed in credits (`credits/1`), for a host that bills that way. Additive only: no field is required and none is removed or changed, and this server never sets them, so every answer it gives reads as before. `Cost` lists `credits_charged` (the credits the run's own charges count: a held charge at its hold, a settled one at what it settled, a released one at 0) and `credits_held` (the part still held). `GET /runs/{run_id}/usage` lists the same two with `charge_state`, and its `reason` takes `credits`: the run has no dollar figure, so `lines` and `total` are null. A client that reads either answer keeps working as it is; one that bills a credit host reads the new fields where they are present. <!-- changes/credit-billed-run-fields.md -->
+- `agentrun runs start --wait` now waits out a hosted server's refusals before it gives up. A 409 `idempotency_in_progress` (the first start under the key is still being made) is sent again under the same key after 2 s; it used to exit 1 while the server went on starting the run. A retryable refusal that names no `retry_after_ms` waits its `Retry-After`, else 2 s, instead of 0.5 s. With no `--timeout`, the start keeps trying for 120 s (it was 70 s), long enough to outlast a server restart. A 409 `idempotency_mismatch`, or any other refusal not marked retryable, still exits 1 at once. When the start gives up, it exits 1 and names the key, plus the run when the server named one, so starting again under that key gets the same run, not a second one. <!-- changes/cli-start-wait-in-progress-and-restart.md -->
+
 ## 0.1.0-beta.71 (2026-11-29)
 
 - A run create (`POST /agents/{agent_id}/runs` and `POST /runs`) takes an optional `run_id`, and the run is made under it, so a host that queues runs can reserve the id before the launch. It is a lowercase UUIDv7 whose time is any time in the past and at most 5 minutes ahead of the server's clock; anything else is `422 input_invalid` at `run_id`. Without it the server makes the id, as before. <!-- changes/caller-run-id.md -->
