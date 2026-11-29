@@ -1,0 +1,31 @@
+// A provider's error answer refuses the request's model (modelRefusalOf) when its JSON says so by its fields (the
+// parameter it refuses is `model`, or the code is model_not_found), or its message names an id the request itself carried
+// (OpenRouter's "<id> is not a valid model ID"). The proxy then answers in its own words (modelRefusedWords), which name
+// the model and the status and never the provider's body. No network.
+import assert from 'node:assert/strict';
+import { test } from 'node:test';
+import * as host from '@parcha/agentrun-kernel/host';
+
+const { MODEL_REFUSED, modelRefusalOf, modelRefusedWords } = host;
+const json = (value) => JSON.stringify(value);
+
+test("a 400 or 404 refusing the model by its fields, or naming the request's own id, is a model refusal", () => {
+  assert.equal(modelRefusalOf(400, json({ error: { message: 'Invalid model name passed', type: 'invalid_request_error', param: 'model', code: '400' } }), ['gpt-x']), true, 'param model (LiteLLM)');
+  assert.equal(modelRefusalOf(404, json({ error: { message: 'The model does not exist', code: 'model_not_found' } }), ['gpt-x']), true, 'code model_not_found (OpenAI)');
+  assert.equal(modelRefusalOf(400, json({ error: { message: 'team/gpt-x is not a valid model ID', code: 400 }, user_id: 'user_1' }), ['agent-model/team/gpt-x', 'team/gpt-x']), true, "OpenRouter's words naming the id sent");
+  assert.equal(modelRefusalOf(400, json({ message: 'no such model: gpt-x', param: 'model' }), ['gpt-x']), true, 'fields at the top');
+});
+
+test("any other answer is not: another parameter, another model's id, another status, a body that is no JSON", () => {
+  assert.equal(modelRefusalOf(400, json({ error: { message: 'longer than the context window', code: 'context_length_exceeded', param: 'input' } }), ['gpt-x']), false);
+  assert.equal(modelRefusalOf(400, json({ error: { message: 'other-model is not a valid model ID' } }), ['gpt-x']), false, "an id this request did not carry");
+  assert.equal(modelRefusalOf(400, json({ error: { message: 'gpt-x is not a valid model ID' } }), ['']), false, 'an empty id names nothing');
+  for (const status of [401, 403, 429, 500]) assert.equal(modelRefusalOf(status, json({ error: { param: 'model', code: 'model_not_found' } }), ['gpt-x']), false, String(status));
+  assert.equal(modelRefusalOf(400, 'gpt-x is not a valid model ID', ['gpt-x']), false, 'not JSON');
+  assert.equal(modelRefusalOf(400, 'null', ['gpt-x']), false);
+});
+
+test("the proxy's words name the model and the status, and its code is model_refused", () => {
+  assert.equal(MODEL_REFUSED, 'model_refused');
+  assert.equal(modelRefusedWords('team/gpt-x', 400), 'the model provider does not serve team/gpt-x (HTTP 400): name a model it serves');
+});
