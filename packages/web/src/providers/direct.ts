@@ -49,7 +49,7 @@ async function readTyped(url: unknown, guard: Guard | undefined, options: GuardO
       ...linksWithin(page.links),
     };
   } catch (error) {
-    // Never a URL's user name or password: undici's refusal of a redirect to a URL holding them quotes it whole.
+    // Never a URL's user name or password: an error may quote a URL whole (undici's refusal of one does).
     const message = withoutUserinfo((error as Error)?.message ?? String(error));
     if (isRefused(error)) return failed("refused", "GUARD", { refused: message });
     // Typed as every provider types a thrown failure (thrownFailure); the page says what the error said, whole.

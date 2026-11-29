@@ -173,28 +173,36 @@ async function hopAddresses(target: URL, lookup: Lookup, signal: AbortSignal | u
   return addresses;
 }
 
-/** Whether publicFetch's first hop would be dialled for `url`: http(s), and hopAddresses' checks, with nothing sent.
- *  Resolves when it passes; throws publicFetch's own refusal when it does not. */
+/** One hop's URL checks, before its name is resolved: its scheme matches `scheme`, and it holds no user name or password
+ *  (no credentials go out, and undici's own refusal of such a URL quotes it whole). `redirected` when the hop is a
+ *  redirect's target. The refusal never quotes the URL. */
+function hopUrl(target: URL, [scheme, schemeName]: readonly [RegExp, string], redirected: boolean): void {
+  if (!scheme.test(target.protocol)) throw refusedError(redirected ? `refused: a redirect left ${schemeName}` : `refused: ${target.protocol} is not ${schemeName}`);
+  if (target.username || target.password) throw refusedError(`refused: ${redirected ? "a redirect to a URL holding" : "the URL holds"} a user name or password`);
+}
+
+/** Whether publicFetch's first hop would be dialled for `url`: hopUrl's and hopAddresses' checks, http(s), with nothing
+ *  sent. Resolves when it passes; throws publicFetch's own refusal when it does not. */
 export async function publicCheck(url: string, options: { lookup?: Lookup; signal?: AbortSignal } = {}): Promise<void> {
   const target = new URL(url);
-  if (!/^https?:$/.test(target.protocol)) throw refusedError(`refused: ${target.protocol} is not http(s)`);
+  hopUrl(target, [/^https?:$/, "http(s)"], false);
   await hopAddresses(target, options.lookup ?? systemLookup, options.signal);
 }
 
 /**
- * The hop loop both answers share: `url` fetched from a public host, following at most 5 redirects, each hop resolved,
- * checked and dialled at the address checked, asking for `accept`. The answer that ends the redirects goes to `answer`,
- * which reads what it needs of it; whatever it leaves unread is cancelled, and the hop's connection closed, once it
- * returns or throws.
+ * The hop loop both answers share: `url` fetched from a public host, following at most 5 redirects, each hop, the first
+ * and every redirect's alike, checked (hopUrl, then hopAddresses) and dialled at the address checked, asking for
+ * `accept`. The answer that ends the redirects goes to `answer`, which reads what it needs of it; whatever it leaves
+ * unread is cancelled, and the hop's connection closed, once it returns or throws.
  */
 async function publicHops<T>(url: string, options: PublicFetchOptions, accept: string, answer: (res: Response, target: URL) => Promise<T>): Promise<T> {
   const lookup = options.lookup ?? systemLookup;
   const request = options.fetchImpl ?? ((target, init) => undiciFetch(target, init as never) as unknown as Promise<Response>);
-  const [scheme, schemeName] = options.httpsOnly ? ([/^https:$/, "https"] as const) : ([/^https?:$/, "http(s)"] as const);
+  const scheme = options.httpsOnly ? ([/^https:$/, "https"] as const) : ([/^https?:$/, "http(s)"] as const);
   const most = options.maxRedirects ?? MAX_REDIRECTS;
   let target = new URL(url);
-  if (!scheme.test(target.protocol)) throw refusedError(`refused: ${target.protocol} is not ${schemeName}`);
   for (let hop = 0; ; hop += 1) {
+    hopUrl(target, scheme, hop > 0);
     const addresses = await hopAddresses(target, lookup, options.signal);
     const dispatcher = new Agent({ connect: { lookup: pinnedLookup(addresses[0]!) } });
     let res: Response | undefined;
@@ -203,7 +211,6 @@ async function publicHops<T>(url: string, options: PublicFetchOptions, accept: s
       if (res.status >= 300 && res.status < 400 && res.headers.get("location")) {
         if (hop >= most) throw refusedError(most === 0 ? "refused: a redirect, and this download follows none" : "refused: too many redirects");
         target = new URL(res.headers.get("location")!, target);
-        if (!scheme.test(target.protocol)) throw refusedError(`refused: a redirect left ${schemeName}`);
         continue;
       }
       return await answer(res, target);
@@ -269,7 +276,8 @@ function statedLength(headers: Headers): number | undefined {
  * address checked. A 2xx answer of a text type is read whole, up to `maxBytes`, and
  * decoded by the charset it declares (pageText); another status comes back without its
  * body. Refused (`BrowserFailureError` `refused`), on the first hop or a redirect: a scheme other than http(s) (other
- * than https, with `httpsOnly`); a host that is local by name or resolves to any private address; a port other than 80
+ * than https, with `httpsOnly`); a URL holding a user name or password; a host that is local by name or resolves to any
+ * private address; a port other than 80
  * or 443; too many redirects (any, with `maxRedirects` 0); a 2xx body that is not text or is over the cap. `signal` ends the fetch at any point, a
  * hop's name lookup included (it rejects with the signal's reason), and an aborted hop is never dialled.
  */
@@ -287,7 +295,7 @@ export async function publicFetch(url: string, options: PublicFetchOptions = {})
 }
 
 /**
- * Downloads `url` from a public host: publicFetch's hops and refusals (scheme, local or private host, port, redirects,
+ * Downloads `url` from a public host: publicFetch's hops and refusals (scheme, user name or password, local or private host, port, redirects,
  * the signal), with any content type accepted and the body kept as bytes, up to `maxBytes` (default 5 MiB). A 2xx answer
  * is read whole; another status comes back with `bytes` null. A body over the cap is refused (`refused: the file is over
  * <cap>`): before a byte is read when its content-length says so, else as soon as it passes it. A body whose length its
