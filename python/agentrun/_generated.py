@@ -8332,6 +8332,7 @@ class _MessageCreateRequired(TypedDict):
 
 class MessageCreate(_MessageCreateRequired, total=False):
     said: str
+    learn: bool
     model_key: str
     mcp_auth: dict[str, MessageCreateMcpAuthValue | ComposioRunBinding]
     keys: dict[str, str]
@@ -9049,6 +9050,7 @@ class _FeaturesMessagesRequired(TypedDict):
 
 class FeaturesMessages(_FeaturesMessagesRequired, total=False):
     said: bool
+    learn: bool
 
 
 class _FeaturesTimelineRequired(TypedDict):
