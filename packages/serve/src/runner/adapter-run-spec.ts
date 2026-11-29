@@ -17,7 +17,7 @@ import { BACKGROUND_CONTEXT } from "@earendil-works/chord/context";
 import { defineExtension, type Extension, ROOT_CONVERSATION_ID, type ToolExecutionApi, type ToolRegistration } from "@earendil-works/pi-durable";
 import { type CapModel, type CapRefused, checkRaise, followUpOf, freeRequestLimitOf, maxRequestsOf, parkOf, planCapModel } from "@parcha/agentrun-kernel/kernel/cap";
 import { inspectWorkflow, type Workflow } from "@parcha/agentrun-dsl";
-import type { AdapterFacts, BeforeRequest, HostTool, NestedCalls, Refusal, SessionSpec, Wire } from "@parcha/agentrun-kernel";
+import type { AdapterFacts, BeforeRequest, HostTool, JsonValue, NestedCalls, Refusal, SessionSpec, Wire } from "@parcha/agentrun-kernel";
 import { factsOf } from "../harness-table.js";
 import { decisionProvidersIn } from "../decisions.js";
 import type { Approvals } from "../approvals.js";
@@ -34,7 +34,7 @@ import { isWebHostTool } from "../tool-list.js";
 import { type ArgumentsOf, deniedText, noApproverText, type Permission, type RunFiles, runGate, type SettingFrom, type ToolEffect } from "../tool-gate.js";
 import { DECISION_PROVIDER_KEYS, loadToolSettings, recheckPlane, TOOL_PLANE_ENV } from "../tool-plane.js";
 import { readApprovers } from "../server-approvers.js";
-import { ASK_TOOL, askPerson, type EmailFake, type ToolEntry, type ToolHost, toolOf, webAnswerCut } from "../tools.js";
+import { ASK_TOOL, askPerson, cutAnswer, type EmailFake, type ToolEntry, type ToolHost, toolOf, webAnswerCut } from "../tools.js";
 import type { SaveSlots } from "../web-save.js";
 import type { WebFake } from "../web-fake.js";
 import { type HostToolCtx, hostToolOf, RUNS_ONCE } from "../host-tools.js";
@@ -1348,17 +1348,21 @@ export function liveViewersOf(store: LiveViewerStore, sealKey: Buffer | undefine
   };
 }
 
-/** `tool` with its answer's text, and a throw's message, cut by `cut` (the run's one redactor). A web call's answer is cut
- *  string by string inside its JSON (tools.ts webAnswerCut), so what the harness stores still parses and keeps its links
- *  whole for a grader's link check; one whose strings, read joined, hold a held value split across two of them is
- *  "[redacted]". */
+/** `tool` with its answer's text, its value for programs (`structured`: valueCut), and a throw's message, cut by `cut` (the
+ *  run's one redactor). A web call's answer is cut string by string inside its JSON (tools.ts webAnswerCut), so what the
+ *  harness stores still parses and keeps its links whole for a grader's link check; one whose strings, read joined, hold
+ *  a held value split across two of them is "[redacted]". */
 export function answersCut(tool: HostTool, cut: Redact): HostTool {
   return {
     ...tool,
     call: async (args, context) => {
       try {
         const answer = await tool.call(args, context);
-        return { ...answer, text: webAnswerCut(cut)(tool.name, answer.text) ?? cut(answer.text) };
+        const text = webAnswerCut(cut)(tool.name, answer.text) ?? cut(answer.text);
+        if (answer.structured === undefined) return { ...answer, text };
+        const { structured: _whole, ...rest } = answer;
+        const value = valueCut(tool.name, answer.structured, cut);
+        return { ...rest, text, ...(value !== undefined ? { structured: value } : {}) };
       } catch (error) {
         if (error instanceof Error) {
           error.message = cut(error.message);
@@ -1369,6 +1373,25 @@ export function answersCut(tool: HostTool, cut: Redact): HostTool {
       }
     },
   };
+}
+
+/** A tool's value for programs (`structured`, what a script's nested call reads) as `cut` serves it: a web call's (web_search's
+ *  Search, web_fetch's page) cut as its text's JSON is (webAnswerCut: each string in place, so a script still reads the
+ *  value), and none when that withholds it whole (a held value split across its strings); any other tool's whole when the
+ *  cut takes nothing from it, its strings or its JSON read whole, and none otherwise. With none, a script reads the
+ *  answer's cut text. */
+export function valueCut(tool: string, value: JsonValue, cut: Redact): JsonValue | undefined {
+  const json = JSON.stringify(value);
+  const web = webAnswerCut(cut)(tool, json);
+  if (web !== undefined) {
+    if (web === json) return value;
+    try {
+      return JSON.parse(web) as JsonValue;
+    } catch {
+      return undefined;
+    }
+  }
+  return cut(json) === json && JSON.stringify(cutAnswer(value, cut)) === json ? value : undefined;
 }
 
 /** The ToolHost a run's non-hand tools bind through, the one both the pi spec and the CLI spec build: the run's folder and

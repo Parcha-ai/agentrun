@@ -15,7 +15,9 @@ import { fitSearch, searchText, webFetchText } from "@parcha/agentrun-web";
 import { webSearchTool } from "../dist/web-search.js";
 import { webFetchTool } from "../dist/web-fetch.js";
 import { forModel, TOOL_VALUE } from "../dist/result.js";
-import { timelineOf } from "../dist/timeline/index.js";
+import { timelineOf, timelineReducer } from "../dist/timeline/index.js";
+import { answersCut } from "../dist/runner/adapter-run-spec.js";
+import { secretRedactor } from "../dist/runner/redact.js";
 import { hostToolsOf } from "./host-tools-of.mjs";
 import { assistant, call } from "./timeline-lib-support.mjs";
 import { toolBridge as codexBridge } from "../../run-adapters-codex/dist/host/process.js";
@@ -147,15 +149,57 @@ test("a tool whose result sets no value keeps the text parse: JSON whole reads a
   assert.deepEqual(ran.structured, { saved: "media/a.png", fetched: "string" }, ran.text);
 });
 
-test("a codemode call's row names the tools its script calls, never the script's strings", () => {
-  const rows = (script) => timelineOf([assistant([call("c", "codemode", { script })])]).filter((each) => each.kind === "tool_use");
-  const [js] = rows("const r = await tools.web_search({ objective: 'type hunter2 into the login' });\nconst f = await tools['web_fetch']({ url: r.results[0].url });\nawait tools.web_search({ objective: 'again' });\nreturn f;");
-  assert.equal(js.tool_input_preview, "tools.web_search, tools.web_fetch", "each tool once, in the order the script first calls it");
-  const [py] = rows("r = await tools.web_fetch(url='https://example.test/a?token=abc')\nprint(r)");
-  assert.equal(py.tool_input_preview, "tools.web_fetch");
-  const [none] = rows("return 'hunter2';");
-  assert.equal(none.tool_input_preview, null, "a script that calls no tool previews nothing");
-  // Any other tool's preview is as it was.
-  const [fetched] = timelineOf([assistant([call("d", "web_fetch", { url: "https://example.test/a" })])]).filter((each) => each.kind === "tool_use");
+test("a codemode call's row names the tools its script called, read from its nested calls, never from the script's text", () => {
+  // The script's strings name a tool that was never called and hold what an act could type: neither reaches the row.
+  const script = "const r = await tools.web_search({ objective: 'type hunter2 into the login' });\nconst note = { type: 'tools.privatePassword123' };\nconst f = await tools['web_fetch']({ url: r.results[0].url });\nawait tools.web_search({ objective: 'again' });\nreturn f;";
+  const nestedCall = (id, name, args) => ({ ...assistant([call(id, name, args)]), recordedCall: true });
+  const stored = timelineOf([
+    assistant([call("c", "codemode", { script })]),
+    nestedCall("c/s1", "web_search", { objective: "type hunter2 into the login" }),
+    nestedCall("c/s2", "web_fetch", { url: "https://example.test/porto" }),
+    nestedCall("c/s3", "web_search", { objective: "again" }),
+  ]).filter((each) => each.kind === "tool_use");
+  const outer = stored.find((row) => row.tool_use_id === "c");
+  assert.equal(outer.tool_input_preview, "tools.web_search, tools.web_fetch", "each tool it called once, in first-call order");
+  assert.deepEqual(stored.filter((row) => row.parent_tool_use_id === "c").map((row) => row.tool_name), ["web_search", "web_fetch", "web_search"]);
+  for (const row of stored) assert.ok(!JSON.stringify(row.tool_input_preview).includes("privatePassword123"), `no script string in a preview: ${row.tool_input_preview}`);
+  // A script that called nothing previews nothing, whatever its text names.
+  const [idle] = timelineOf([assistant([call("d", "codemode", { script: "return 'await tools.web_search(hunter2)';" })])]).filter((each) => each.kind === "tool_use");
+  assert.equal(idle.tool_input_preview, null, "a script that called no tool previews nothing");
+  // Live, each nested call's start re-sends the script's row with its preview grown.
+  const reducer = timelineReducer({ conversationId: 1, now: () => 0 });
+  reducer.apply([{ type: "snapshot", entries: [assistant([call("e", "codemode", { script })])], agent: {} }]);
+  const live = (id, toolName) => reducer.apply([{ type: "tool_execution_start", toolCallId: id, parentToolCallId: "e", toolName, args: {} }]).rows.find((row) => row.tool_use_id === "e")?.tool_input_preview;
+  assert.equal(live("e/s1", "web_search"), "tools.web_search");
+  assert.equal(live("e/s2", "web_fetch"), "tools.web_search, tools.web_fetch");
+  // A call nested under any other tool leaves that tool's preview as it was (Codex's exec shows no script).
+  const [exec] = timelineOf([assistant([call("x", "exec", { code: "tools.web_search({})" })]), { ...nestedCall("x/1", "web_search", {}), parentCall: "x" }]).filter((each) => each.tool_use_id === "x");
+  assert.equal(exec.tool_input_preview, "tools.web_search({})", "exec's preview is its own input, as before");
+  const [fetched] = timelineOf([assistant([call("f", "web_fetch", { url: "https://example.test/a" })])]).filter((each) => each.kind === "tool_use");
   assert.equal(fetched.tool_input_preview, "https://example.test/a");
+});
+
+test("the run's redactor cuts a web tool's value for scripts as it cuts its text: a held value in it is cut, one split across its strings drops it", async () => {
+  // A held value, made at runtime: no credential-shaped literal for the source export.
+  const held = ["not-a-secret", "held", "4242"].join("-");
+  const cut = secretRedactor([held]);
+  const context = { callId: "c/s1", signal: new AbortController().signal };
+  const tool = (name, value, text) => ({ name, description: "", inputSchema: {}, replay: "safe", call: async () => ({ text, structured: value }) });
+  const page = { ok: true, url: "https://example.test/a", status: 200, title: "A", text: `the key is ${held} here`, chars: 0, links: ["https://example.test/b"], via: "direct" };
+  const fetched = await answersCut(tool("web_fetch", page, webFetchText(page)), cut).call({ url: page.url }, context);
+  assert.ok(!JSON.stringify(fetched).includes(held), "the held value is in neither the text nor the value");
+  assert.equal(fetched.structured.text, "the key is [redacted] here", "cut in place: the script still reads the page");
+  assert.deepEqual(fetched.structured.links, page.links);
+  // Split across two strings, no cut in place takes it: the value goes, and the script reads the text, withheld whole.
+  const [head, tail] = [held.slice(0, 9), held.slice(9)];
+  const split = { ...page, title: `x ${head}`, text: `${tail} y` };
+  const withheld = await answersCut(tool("web_fetch", split, webFetchText(split)), cut).call({ url: page.url }, context);
+  assert.equal(withheld.structured, undefined, "no value for the script");
+  assert.equal(withheld.text, "[redacted]", "the text withheld whole, as before");
+  // Any other tool's value: kept whole when the cut takes nothing from it, dropped when it would.
+  const clean = await answersCut(tool("computer_observe", { app: "a", n: 1 }, "{}"), cut).call({}, context);
+  assert.deepEqual(clean.structured, { app: "a", n: 1 });
+  const dirty = await answersCut(tool("computer_observe", { typed: held }, "{}"), cut).call({}, context);
+  assert.equal(dirty.structured, undefined);
+  assert.ok(!JSON.stringify(dirty).includes(held));
 });

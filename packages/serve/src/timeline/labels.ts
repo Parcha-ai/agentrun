@@ -94,20 +94,9 @@ export function foldLabel(tool: string, calls: readonly { input: string | null; 
   return subjects.length ? `${head}: ${list(subjects)}` : head;
 }
 
-/** The tools a codemode script calls, as it names them (`tools.<name>`, `tools["<name>"]`), each once in the order it
- *  first names it: never any other part of the script, whose strings can hold what a computer act types. */
-const scriptTools = (script: string): string[] =>
-  [...new Set([...script.matchAll(/\btools\s*(?:\.\s*([A-Za-z_$][\w$]*)|\[\s*(["'])([\w.:-]{1,64})\2\s*\])/g)].map((match) => match[1] ?? match[3]!))];
-
 /** The input worth showing: the base keys first, then the browser and file ones, and last the app a computer's look or act
- *  names (never what an act types: its steps), then a search's objective. A codemode script (`tool` codemode) shows the
- *  tools it calls (scriptTools), never its text, which can hold what an act types. */
-export function inputPreview(args: Obj, max: number, tool?: string): string | null {
-  const script = tool === "codemode" ? str(args.script) : undefined;
-  if (script !== undefined) {
-    const called = scriptTools(script);
-    return called.length ? cut(called.map((name) => `tools.${name}`).join(", "), max) : null;
-  }
+ *  names (never what an act types: its steps; nor a codemode script, which can hold it), then a search's objective. */
+export function inputPreview(args: Obj, max: number): string | null {
   for (const key of ["description", "command", "query", "file_path", "url", "path", "code", "app", "objective"]) {
     const value = str(args[key]);
     if (value) return cut(scrubUrls(value), max);
