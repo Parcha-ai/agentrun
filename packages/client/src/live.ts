@@ -1,6 +1,6 @@
 // `runs.wait` and `runs.follow`: a run until it ends or waits on a person, and its timeline as it changes. Hand-written
 // over the timeline route's two forms, the long-polled JSON page and the event stream, as the CLI's follow.mjs is.
-import { backoff, LATE, MAX_RETRY_AFTER_MS, pause, segmentOf, wholeMs, type Exchange } from "./http.js";
+import { backoff, LATE, MAX_RETRY_AFTER_MS, pause, RESTART_BUDGET_MS, restartWait, restarting, segmentOf, wholeMs, type Exchange } from "./http.js";
 import { AgentRunError, AgentRunRefused, AgentRunTimeout, AgentRunUnreachable, AgentRunUsage } from "./errors.js";
 import type { Run, TimelinePage } from "./operations.generated.js";
 
@@ -146,7 +146,9 @@ const objectOf = (data: string, what: string): Record<string, unknown> => {
 /** The timeline's event stream, each `rows` event's page as the server sent it (its rows, its drops, `reset` when the
  *  rows held go first). A dropped connection, an `end` with `reason: reconnect`, or a stream silent past three
  *  keepalives reconnects with Last-Event-ID; tries that get no event back off, never under the server's `retry`, and
- *  give up after a few in a row (AgentRunUnreachable). It ends at the server's `end` with `reason: terminal`. */
+ *  give up after a few in a row (AgentRunUnreachable). A server restarting (a 503 whose error says `details.reason`
+ *  `server_unavailable`) is tried again by time instead, as #send does, those tries not counted; past the two minutes
+ *  its 503 is thrown. It ends at the server's `end` with `reason: terminal`. */
 export async function* followRun(send: Send, baseUrl: string, runId: string, options: FollowOptions = {}): AsyncGenerator<TimelinePage, void, undefined> {
   const id = segmentOf(runId, "runId", false);
   const { after, signal } = options;
@@ -158,12 +160,17 @@ export async function* followRun(send: Send, baseUrl: string, runId: string, opt
   let last = options.lastEventId;
   let retryMs = 0;
   let reached = false;
+  // A server restarting is waited out by time from the first 503 that says so, its tries counted apart from RETRIES.
+  let restartSince: number | undefined;
+  let restarts = 0;
   for (let tries = 0; ; ) {
     let progress = false;
     let reconnect = false;
     let cause = "stream_closed";
     // A gateway's Retry-After: the least wait before the next try, capped as a GET's retry is.
     let floor = 0;
+    // The wait before the next try while the server restarts.
+    let restartMs: number | undefined;
     const silent = new AbortController();
     let timer: ReturnType<typeof setTimeout> | undefined;
     const heard = () => {
@@ -177,10 +184,18 @@ export async function* followRun(send: Send, baseUrl: string, runId: string, opt
         // No try timeout of its own: the idle timer bounds it.
         response = await send({ method: "GET", path, route: TIMELINE, retryable: false, streamed: true, signal: signal ? AbortSignal.any([signal, silent.signal]) : silent.signal, timeoutMs: 2 ** 31 - 1, headers: { accept: "text/event-stream", ...(last !== undefined ? { "last-event-id": last } : {}) } });
         reached = true;
+        restartSince = undefined;
+        restarts = 0;
       } catch (error) {
         // A server that never answered is unreachable now; once it has, a dropped connection, silence or a gateway's
         // 502, 503 or 504 reconnects. Every other refusal is the call's outcome.
         if (signal?.aborted) throw signal.reason;
+        if (error instanceof AgentRunRefused && error.status === 503 && restarting(error.error)) {
+          // A server restarting: tried again by time; past the budget, its 503 is the call's outcome.
+          restartSince ??= Date.now();
+          restartMs = Math.max(retryMs, restartWait(++restarts, error.retryAfterMs ?? 0));
+          if (Date.now() + restartMs - restartSince > RESTART_BUDGET_MS) throw error;
+        }
         const gateway = error instanceof AgentRunRefused && [502, 503, 504].includes(error.status);
         if (!gateway && !(error instanceof AgentRunUnreachable && reached) && !silent.signal.aborted) throw error;
         reached = true;
@@ -218,6 +233,10 @@ export async function* followRun(send: Send, baseUrl: string, runId: string, opt
     } finally {
       clearTimeout(timer);
       silent.abort();
+    }
+    if (restartMs !== undefined) {
+      await pause(restartMs, signal);
+      continue;
     }
     if (reconnect) {
       tries = 0;
