@@ -34,7 +34,7 @@ import { FEEDBACK_ROUNDS, FEEDBACK_STATUSES } from "./runner/feedback-round.js";
 import { COMPILE_AFTER_MAX } from "./learning-setting.js";
 import { LOOP_COMPILES_MAX } from "./store-reads/loop.js";
 import { GRADE_SOURCES, GRADES_KEPT, LABEL_MAX } from "./learn/promote.js";
-import { MODEL_SOURCES, THINKING_LEVELS } from "./model.js";
+import { FALLBACK_METADATA, MODEL_SOURCES, THINKING_LEVELS } from "./model.js";
 // Also registers its operations as the owner's alone (secret-writes.ts).
 import { INKLING, INKLING_OLLAMA, LOCAL_MODEL_TAGS, QWEN3_DEFAULT } from "./local-model.js";
 import { MAX_MODEL_KEY_CHARS } from "./run-model-key.js";
@@ -5434,6 +5434,11 @@ export function openapiDocument(capabilityOf: (operationId: string) => string | 
   if (Array.isArray(issueReason.enum) && !issueReason.enum.includes(PRICED_BY_USAGE)) {
     issueReason.enum = [...issueReason.enum, PRICED_BY_USAGE];
     fields.push(`InputIssue.reason.${PRICED_BY_USAGE}`);
+  }
+  // A save's warning for a model a harness's own catalog has no metadata for (model.ts catalogMissWarning).
+  if (Array.isArray(issueReason.enum) && !issueReason.enum.includes(FALLBACK_METADATA)) {
+    issueReason.enum = [...issueReason.enum, FALLBACK_METADATA];
+    fields.push(`InputIssue.reason.${FALLBACK_METADATA}`);
   }
   // A paid tool's charges (monid's) are a meter of their own on /usage, beside the model's tokens.
   const meter = schemas.Meter as Json & { enum?: string[] };

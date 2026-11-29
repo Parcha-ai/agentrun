@@ -31,6 +31,10 @@ export const PLAN_HARNESSES: readonly string[] = Object.freeze(["pi", "codex"] s
  *  (a gateway's Claude model, for codex) runs it on one it does. Its price is `<variable>_PRICE` (gatewayPrices). A fixed
  *  table: a variable named from a harness id could read AGENT_MODEL_API_KEY as a model. */
 export const HARNESS_MODEL_ENV: Readonly<Record<string, string>> = Object.freeze({ codex: "AGENT_MODEL_CODEX" } satisfies Partial<Record<HarnessId, string>>);
+/** The vendor whose models a harness's own model catalog describes (codex's binary carries OpenAI's): a model pi-ai's
+ *  catalog lists only under other vendors runs there on the harness's fallback metadata, which a save warns of
+ *  (model.ts catalogMissOf). */
+export const HARNESS_CATALOG_VENDOR: Readonly<Record<string, string>> = Object.freeze({ codex: "openai" } satisfies Partial<Record<HarnessId, string>>);
 
 /** One harness as capabilities lists it: whether this server runs it, and when not, why; and whether it takes a message
  *  mid-turn (`steer`), or queues it for the turn's end. */

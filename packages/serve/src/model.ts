@@ -10,7 +10,8 @@ import { pathToFileURL } from "node:url";
 import type { ModelCost, Provider, ProviderStreams } from "@earendil-works/pi-ai";
 import type { Wire } from "@parcha/agentrun-kernel";
 import type { ThinkingLevelMap } from "./port-models.js";
-import { DEFAULT_HARNESS, HARNESS_MODEL_ENV, PLAN_HARNESSES } from "./harness.js";
+import type { InputIssue } from "./errors.js";
+import { DEFAULT_HARNESS, HARNESS_CATALOG_VENDOR, HARNESS_MODEL_ENV, PLAN_HARNESSES } from "./harness.js";
 import { builtinHarness, factsOf, HARNESS_MODULES_ENV, HARNESS_RECIPES_ENV, HARNESS_TABLE_ENV, type HarnessEntry, harnessIds, harnessOf } from "./harness-table.js";
 import type { Revision } from "./agent-rows.js";
 import { gatewayBase, modelGatewayBase } from "./provider.js";
@@ -847,6 +848,47 @@ export async function catalogPrices(): Promise<Map<string, Listed[]>> {
     listed.push({ provider: model.provider, cost: { input, output, cacheRead, cacheWrite, ...(tiers ? { tiers } : {}) }, ...(model.thinkingLevelMap ? { thinkingLevelMap: model.thinkingLevelMap } : {}) });
   }
   return out;
+}
+
+/** The providers pi-ai's `catalog` (catalogPrices') lists `id` under (each tail of it, the whole id to its last segment,
+ *  in either version form) when none of them is `harness`'s catalog vendor or one of its providers (HARNESS_CATALOG_VENDOR: openai, and
+ *  openai-codex): a model the harness's own catalog has no metadata for. Empty for a harness with no catalog vendor, a
+ *  model listed under its vendor, and an id the catalog does not list (a gateway's own alias, which may be anything). */
+export function catalogMissOf(catalog: ReadonlyMap<string, readonly Listed[]>, harness: string, id: string): string[] {
+  const vendor = Object.hasOwn(HARNESS_CATALOG_VENDOR, harness) ? HARNESS_CATALOG_VENDOR[harness]! : undefined;
+  if (vendor === undefined) return [];
+  // pi-ai keys some entries by a vendor-prefixed id (google/gemma-3-27b-it): each tail of the id is looked up, the whole
+  // id, a gateway's longer one around it, and the last segment.
+  const segments = id.split("/");
+  const tails = segments.map((_, at) => segments.slice(at).join("/"));
+  const providers = [...new Set(tails.flatMap((tail) => [tail, ...flippedForms(tail)]).flatMap((form) => catalog.get(form) ?? []).map((entry) => entry.provider))];
+  return providers.some((provider) => provider === vendor || provider.startsWith(`${vendor}-`)) ? [] : providers;
+}
+
+/** A save's warning reason for a model a harness's own catalog has no metadata for (catalogMissWarning). */
+export const FALLBACK_METADATA = "fallback_metadata";
+
+/** A save's warning for an agentic revision on `harness` whose model (`ref`, else the one its run takes here: hostModel)
+ *  the harness's own catalog has no metadata for (catalogMissOf). Its runs start, on the harness's fallback metadata, as
+ *  codex itself says ("Defaulting to fallback metadata; this can degrade performance and cause issues"), so this warns and
+ *  never refuses. Undefined for any other model, harness, or no model at all. */
+export async function catalogMissWarning(env: NodeJS.ProcessEnv, harness: string, ref: string | undefined): Promise<InputIssue | undefined> {
+  if (!Object.hasOwn(HARNESS_CATALOG_VENDOR, harness)) return undefined;
+  const id = ref ?? hostModel(env, "default", harness);
+  if (!id) return undefined;
+  if (!catalogMissOf(await catalogPrices(), harness, id).length) return undefined;
+  const label = harnessOf(env, harness)?.label ?? harness;
+  const vendor = HARNESS_CATALOG_VENDOR[harness]!;
+  const own = Object.hasOwn(HARNESS_MODEL_ENV, harness) ? HARNESS_MODEL_ENV[harness] : undefined;
+  const fix = ref === undefined && own
+    ? `Set ${own} where AgentRun starts to a model pi-ai lists under ${vendor}, or name one in definition.model.`
+    : `Name a model pi-ai lists under ${vendor} in definition.model.`;
+  return {
+    field: ref === undefined ? "definition.harness" : "definition.model",
+    reason: FALLBACK_METADATA,
+    message: `${label}'s own model catalog has no metadata for ${id}, a model pi-ai lists under other vendors than ${vendor}: ${label} runs it on fallback metadata, which can degrade performance and cause issues.`,
+    fix,
+  };
 }
 
 /** A gateway model's thinking levels in `catalog` (catalogPrices'), by its own id (the last segment of `id`) in either
