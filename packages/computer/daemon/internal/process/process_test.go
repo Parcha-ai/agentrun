@@ -385,6 +385,35 @@ func TestALongPollReturnsWhenBytesCome(t *testing.T) {
 	}
 }
 
+// A program that prints and ends at once answers its output and its end in one read, so a short command is one long
+// poll after its start rather than two: the read holds output that came while the program still ran a moment for its end.
+func TestAShortProgramsOutputAndEndComeInOneRead(t *testing.T) {
+	tbl := table(t, process.Options{})
+	for i := range 20 {
+		p := start(t, tbl, process.StartParams{Argv: []string{"sh", "-c", "printf hi"}})
+		res, err := tbl.Read(context.Background(), process.ReadParams{ID: p.ID, Stream: "stdout", Offset: off(0), WaitMs: process.MaxWaitMs})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if string(res.Data) != "hi" || !res.Exited {
+			t.Fatalf("run %d: one read answered %q, exited %v", i, res.Data, res.Exited)
+		}
+	}
+}
+
+// A program that prints and keeps running still has its output answered while it runs, not at its end.
+func TestOutputOfAProgramStillRunningIsAnsweredWhileItRuns(t *testing.T) {
+	tbl := table(t, process.Options{})
+	p := start(t, tbl, process.StartParams{Argv: []string{"sh", "-c", "printf hi; exec sleep 30"}})
+	res, err := tbl.Read(context.Background(), process.ReadParams{ID: p.ID, Stream: "stdout", Offset: off(0), WaitMs: process.MaxWaitMs})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if string(res.Data) != "hi" || res.Exited {
+		t.Fatalf("read %+v", res)
+	}
+}
+
 func TestEachSignalReachesTheProgramsGroup(t *testing.T) {
 	tbl := table(t, process.Options{})
 	for _, c := range []struct {

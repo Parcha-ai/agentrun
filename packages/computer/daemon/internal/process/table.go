@@ -517,6 +517,10 @@ func (t *Table) get(id string) (*proc, error) {
 	return nil, rpc.Errorf(rpc.KindNotFound, "no process %q: it never started, or ended and was dropped from the table", id)
 }
 
+// SettleWait is how long a waiting read holds output that came while the program still ran, for the program's end: a
+// caller far from the computer pays a round trip per read, and a short command's output and end then come in one.
+const SettleWait = 20 * time.Millisecond
+
 func (t *Table) Read(ctx context.Context, params ReadParams) (ReadResult, error) {
 	p, err := t.get(params.ID)
 	if err != nil {
@@ -555,6 +559,8 @@ func (t *Table) Read(ctx context.Context, params ReadParams) (ReadResult, error)
 	if s == nil {
 		return p.readLog(ctx, offset, max, waiting, timer)
 	}
+	var settle <-chan time.Time
+	settled := false
 	for {
 		p.mu.Lock()
 		if offset > s.total {
@@ -563,7 +569,8 @@ func (t *Table) Read(ctx context.Context, params ReadParams) (ReadResult, error)
 			return ReadResult{}, rpc.Errorf(rpc.KindInvalid, "offset %d is past the end of %s's %s, %d bytes so far", offset, p.id, params.Stream, total)
 		}
 		done := s.eof && p.hasEnded()
-		if !waiting || offset < s.total || done {
+		ready := offset < s.total
+		if !waiting || done || (ready && (settled || s.total-offset >= int64(max))) {
 			data, next, dropped := s.read(offset, max)
 			res := ReadResult{Data: data, NextOffset: next, Dropped: dropped, Exited: done && next == s.total, Size: s.total}
 			p.mu.Unlock()
@@ -571,8 +578,15 @@ func (t *Table) Read(ctx context.Context, params ReadParams) (ReadResult, error)
 		}
 		changed := p.changed
 		p.mu.Unlock()
+		if ready && settle == nil {
+			hold := time.NewTimer(SettleWait)
+			defer hold.Stop()
+			settle = hold.C
+		}
 		select {
 		case <-changed:
+		case <-settle:
+			settled = true
 		case <-timer.C:
 			waiting = false
 		case <-ctx.Done():

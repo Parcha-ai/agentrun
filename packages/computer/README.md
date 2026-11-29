@@ -295,7 +295,9 @@ Its whole tree ends when the program ends or is signalled to its end. Ids are `p
   next read starts. A read below the ring's start begins at its start, and `dropped` says how many bytes were lost; an
   offset past the end is `invalid`. `exited` is true once the process has ended and nothing is left past `nextOffset`.
 - `waitMs` (at most 30 000) makes a read wait, when nothing past `offset` has come yet, until bytes come, the process
-  ends, or the time is up. So a client follows a process with one call in flight and no busy loop.
+  ends, or the time is up. So a client follows a process with one call in flight and no busy loop. Bytes that came
+  while the process still runs are held up to 20 ms for its end (not when they fill `maxBytes`), so a short command's
+  output and `exited` come in one read, one round trip for a caller far from the computer.
 - A process whose guard was killed reports the guard's end; one whose guard init's shutdown reaped first reports `KILL`.
 - A listing holds at most 64 KiB of each argv, in JSON. A longer one is listed by its first arguments that fit, with
   `argvClipped` set; the caller that started it has the whole of it.
