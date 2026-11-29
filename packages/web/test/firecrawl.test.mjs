@@ -6,6 +6,7 @@ import assert from "node:assert/strict";
 import { test } from "node:test";
 import { publicCheck, publicFetch, readPage } from "@parcha/pi-browser";
 import * as web from "../dist/index.js";
+import { FIRECRAWL_PDF_PAGES_IN_TIME, FIRECRAWL_SCRAPE_TIMEOUT_MS } from "../dist/providers/firecrawl.js";
 import { SEARCH_UNAVAILABLE } from "../dist/search.js";
 import { FIRECRAWL_CANARY, FIRECRAWL_HITS, firecrawlPage, firecrawlResults, keyedServer, ok, refused } from "./fixtures/fake-keyed.mjs";
 import { network } from "./fixtures/fake-network.mjs";
@@ -58,15 +59,15 @@ test("settings Firecrawl does not take are refused when the Web is made, never s
   }
 });
 
-test("a fetch is one paid request to Firecrawl's /v2/scrape: markdown, main content only, on the basic proxy, a PDF read whole; held at Firecrawl's most, 10,000 pages; read once a run", async (t) => {
+test("a fetch is one paid request to Firecrawl's /v2/scrape: markdown, main content only, on the basic proxy, within Firecrawl's timeout, a PDF to the 200 pages that timeout reads; held at those pages; read once a run", async (t) => {
   const markdown = "# Read by Firecrawl\n\nThe answer is forty-two. See [the registry](https://registry.example/1).";
   const { fc, w, fees } = await firecrawlWeb(t, (path, body) => (path === "/v2/scrape" ? firecrawlPage(body.url, markdown) : undefined));
   const first = await w.fetch(PUBLIC);
   assert.equal(fc.got[0].headers.authorization, `Bearer ${FIRECRAWL_CANARY}`);
-  assert.deepEqual(fc.got[0].body, { url: PUBLIC, formats: ["markdown"], onlyMainContent: true, proxy: "basic" });
+  assert.deepEqual(fc.got[0].body, { url: PUBLIC, formats: ["markdown"], onlyMainContent: true, proxy: "basic", timeout: FIRECRAWL_SCRAPE_TIMEOUT_MS, parsers: [{ type: "pdf", maxPages: FIRECRAWL_PDF_PAGES_IN_TIME }] });
   assert.deepEqual([first.answer.ok, first.answer.via, first.answer.title, first.answer.text, first.answer.links], [true, "firecrawl", "Read by Firecrawl", markdown, []], "the link its text writes is not listed again");
   assert.deepEqual([first.receipt.provider, first.receipt.tries.map((one) => [one.provider, one.outcome])], ["firecrawl", [["firecrawl", "ok"]]]);
-  assert.deepEqual(fees.map((fee) => [fee.name, fee.usd]), [["Firecrawl's scrape", Math.round(10_000 * CREDIT * 1e6) / 1e6]]);
+  assert.deepEqual(fees.map((fee) => [fee.name, fee.usd]), [["Firecrawl's scrape", Math.round(FIRECRAWL_PDF_PAGES_IN_TIME * CREDIT * 1e6) / 1e6]]);
   await w.fetch(PUBLIC, { offset: 5 });
   assert.equal(fc.got.length, 1);
 });
@@ -74,7 +75,7 @@ test("a fetch is one paid request to Firecrawl's /v2/scrape: markdown, main cont
 test("Firecrawl's scrape settings: the whole page, and the cache age it may answer from", async (t) => {
   const { fc, w } = await firecrawlWeb(t, (_path, body) => firecrawlPage(body.url, "Fresh."), { settings: { onlyMainContent: false, maxAgeMs: 0 } });
   await w.fetch(PUBLIC);
-  assert.deepEqual(fc.got[0].body, { url: PUBLIC, formats: ["markdown"], onlyMainContent: false, maxAge: 0, proxy: "basic" });
+  assert.deepEqual(fc.got[0].body, { url: PUBLIC, formats: ["markdown"], onlyMainContent: false, maxAge: 0, proxy: "basic", timeout: FIRECRAWL_SCRAPE_TIMEOUT_MS, parsers: [{ type: "pdf", maxPages: FIRECRAWL_PDF_PAGES_IN_TIME }] });
 });
 
 test("a page that answered Firecrawl 404 is a failed turn, the direct fetch behind it reads; a 403 on one page (Firecrawl's prompt-injection refusal) leaves Firecrawl asked for the next", async (t) => {

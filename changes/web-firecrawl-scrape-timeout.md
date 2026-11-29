@@ -1,0 +1,5 @@
+---
+packages: @parcha/agentrun-web
+kind: fix
+---
+A keyed Firecrawl web_fetch no longer pays for a big PDF it never gets. A scrape sent no `timeout`, so Firecrawl had no limit: on a long PDF it parsed every page asked, past this client's 60 s bound, and billed them after the client had hung up, while the run was charged the whole hold and got no text (an 841-page federal PDF at a $0.50 cap: 505 pages billed, $0.50 charged, nothing read). A scrape now gives Firecrawl a 100 s `timeout` (`FIRECRAWL_SCRAPE_TIMEOUT_MS`), under a client bound raised to 120 s (`FIRECRAWL_KEYED_MS`). Unless `pdfMaxPages` is set, it asks a PDF's first 200 pages (`FIRECRAWL_PDF_PAGES_IN_TIME`), what Firecrawl reads in that time, and is held at those pages, no longer at 10,000. A longer PDF comes back cut, its text headed "[PDF: pages 1-200 of 841 were read; ...]", and charged the pages Firecrawl reports. A `pdfMaxPages` set past 200 is sent as set; a PDF Firecrawl cannot parse in its timeout is then refused by Firecrawl, or runs out (408), and is charged 0 credits, as Firecrawl bills neither.
