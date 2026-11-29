@@ -222,6 +222,56 @@ test("archil-disk createObject: a try whose answer was lost and a retry that ans
   assert.equal(await disk.createObject(longer, Buffer.from("mine")), false, "an object that starts with these bytes but is longer is not this one");
 });
 
+/** A fault answering a key's PUTs in turn from `steps`, one per try, the last for every later try: "drop" drops the
+ *  connection before any answer, "store+drop" lets the bytes land first, "redirect" answers 307 elsewhere, a number
+ *  answers that status. */
+const putTries = (steps) => {
+  let tries = 0;
+  return (request, body, response, objects) => {
+    const step = steps[Math.min(tries++, steps.length - 1)];
+    if (step === "store+drop") objects.set(new URL(request.url, "http://loopback").pathname.split("/").slice(2).map(decodeURIComponent).join("/"), body);
+    if (step === "redirect") {
+      response.writeHead(307, { location: "http://127.0.0.1:9/elsewhere" });
+      response.end();
+    } else if (typeof step === "number") {
+      response.writeHead(step, { "content-type": "application/xml" });
+      response.end(`<Error><Code>${step === 429 ? "SlowDown" : "ServiceUnavailable"}</Code></Error>`);
+    } else response.socket.destroy();
+    return true;
+  };
+};
+
+test("archil-disk createObject: a PUT whose last try fails (a lost connection, a 429 or a 5xx) reads the object back: made when it is these bytes, else the failure", async (t) => {
+  const { disk, objects, faults, seen } = await s3(t);
+  const triesAt = (key) => seen.filter((r) => r.key === key).map((r) => r.method);
+
+  const landed = `${ROOT}/c/landed.txt`;
+  faults.set(`PUT ${landed}`, putTries(["store+drop"]));
+  assert.equal(await disk.createObject(landed, Buffer.from("mine")), true, "every try landed and lost its answer: made");
+  assert.deepEqual(triesAt(landed), ["PUT", "PUT", "PUT", "GET"], "three tries, then one read back");
+
+  const late = `${ROOT}/c/late.txt`;
+  faults.set(`PUT ${late}`, putTries([503, 503, "store+drop"]));
+  assert.equal(await disk.createObject(late, Buffer.from("mine")), true, "503 twice, then a try that landed and lost its answer: made");
+  assert.equal(text(objects.get(late)), "mine");
+
+  const lost = `${ROOT}/c/lost-nothing.txt`;
+  faults.set(`PUT ${lost}`, putTries(["drop"]));
+  await assert.rejects(disk.createObject(lost, Buffer.from("mine")), (error) => !/S3CallError/.test(error.name), "nothing landed: the lost connection's failure");
+  assert.equal(objects.has(lost), false);
+  assert.deepEqual(triesAt(lost), ["PUT", "PUT", "PUT", "GET"], "three tries, then one read back");
+
+  const busy = `${ROOT}/c/busy.txt`;
+  faults.set(`PUT ${busy}`, putTries([503]));
+  await assert.rejects(disk.createObject(busy, Buffer.from("mine")), /PutObject.*503/, "nothing landed: the 503");
+  assert.deepEqual(triesAt(busy), ["PUT", "PUT", "PUT", "GET"], "three tries, then one read back");
+
+  const moved = `${ROOT}/c/moved.txt`;
+  faults.set(`PUT ${moved}`, putTries(["redirect"]));
+  await assert.rejects(disk.createObject(moved, Buffer.from("mine")), /redirect, which is not followed/);
+  assert.deepEqual(triesAt(moved), ["PUT"], "a redirect: one try, never tried again or read back");
+});
+
 /** The fake disk's calls of `op` at the workspace's `path`. */
 const callsAt = (disk, op, path) => disk.calls.filter((call) => call.op === op && call.key === `${ROOT}/${path}`).length;
 
