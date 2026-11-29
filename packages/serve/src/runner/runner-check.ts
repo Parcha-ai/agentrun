@@ -152,7 +152,7 @@ const serverPending = (error: unknown): boolean => {
  *  to `waitMs` from that first refusal; StoreWaitOver past it. Each try is bounded by what is left of the wait: one still
  *  going at its end is let go, and the store it opens later closed. Any other refusal (a connection error among them) is
  *  thrown at once. */
-async function openOnceUpgraded(open: () => Promise<{ store: Store; kind: string; schema: number }>, waitMs: number, say: (line: string) => void): Promise<{ store: Store; kind: string; schema: number }> {
+export async function openOnceUpgraded(open: () => Promise<{ store: Store; kind: string; schema: number }>, waitMs: number, say: (line: string) => void): Promise<{ store: Store; kind: string; schema: number }> {
   let last: unknown;
   try {
     return await open();

@@ -17,6 +17,8 @@ import { scratch } from "./support.mjs";
 const { openSqliteStore } = await import("../dist/store/index.js");
 const { STORE_FILE } = await import("../dist/store/sqlite/store.js");
 const { SCHEMA_VERSION } = await import("../dist/store/schema.js");
+const { StoreAwaitsServer } = await import("../dist/store/store.js");
+const { openOnceUpgraded } = await import("../dist/runner/runner-check.js");
 
 const CLI = new URL("../dist/cli.js", import.meta.url).pathname;
 const SEAL = Buffer.alloc(32, 11).toString("base64");
@@ -117,6 +119,38 @@ test("runner --check --env on a store its server never sets up or upgrades: a ga
     assert.match(rowOf(out, "AGENTRUN_STORE_URL") ?? "", words, out);
     assert.match(out, /^Runner environment: \d+ gaps?: .*AGENTRUN_STORE_URL/m);
   }
+});
+
+/** An open the server clears at `readyAfterMs` from its first refusal (never, when null), as the runner's open refuses
+ *  (StoreAwaitsServer as the cause), counting its tries. */
+function pendingOpen(readyAfterMs) {
+  const opens = { tries: 0, readyAt: undefined };
+  opens.open = async () => {
+    opens.tries += 1;
+    opens.readyAt ??= readyAfterMs === null ? Infinity : Date.now() + readyAfterMs;
+    if (Date.now() < opens.readyAt) throw new Error("the runner was refused", { cause: new StoreAwaitsServer("upgrade the store") });
+    return { store: { close: async () => {} }, kind: "SQLite", schema: SCHEMA_VERSION };
+  };
+  return opens;
+}
+
+test("a wait under the retry interval still tries again inside it: a 500 ms wait opens a store its server upgrades 200 ms after the first refusal", { timeout: 10_000 }, async () => {
+  const opens = pendingOpen(200);
+  const said = [];
+  const opened = await openOnceUpgraded(opens.open, 500, (line) => said.push(line));
+  assert.equal(opened.schema, SCHEMA_VERSION);
+  assert.equal(opens.tries, 2, "the first refusal, then one try inside the wait");
+  assert.equal(said.length, 1, said.join("\n"));
+});
+
+test("a 500 ms wait on a store never upgraded: tried again inside the wait, and a gap near 500 ms, not at the 2 s interval", { timeout: 10_000 }, async () => {
+  const opens = pendingOpen(null);
+  const at = Date.now();
+  await assert.rejects(openOnceUpgraded(opens.open, 500, () => {}), /this check waited 0\.5 s for its server: the runner was refused/);
+  const ms = Date.now() - at;
+  assert.ok(opens.tries >= 2, `tried again inside the wait: ${opens.tries} tries`);
+  assert.ok(ms >= 500, `it waited the 500 ms it was given: ${ms} ms`);
+  assert.ok(ms < 1_500, `and stopped near there: ${ms} ms`);
 });
 
 test("runner --check --env with no store URL and no --data: missing at once, with the gap's words, never waited on", { timeout: 30_000 }, async (t) => {
