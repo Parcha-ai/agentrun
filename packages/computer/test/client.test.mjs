@@ -1,6 +1,6 @@
 // DaemonClient's framing against an in-memory pair of streams: no daemon, no Docker.
 import assert from "node:assert/strict";
-import { PassThrough } from "node:stream";
+import { PassThrough, Writable } from "node:stream";
 import test from "node:test";
 import { CANCEL_METHOD, DaemonClient, MAX_LINE_BYTES } from "../dist/index.js";
 
@@ -191,4 +191,30 @@ test("close() fails pending calls with gone", async () => {
 	const result = await pending;
 	assert.equal(result.ok, false);
 	assert.equal(result.error.code, "gone");
+});
+
+test("the requests made in one turn of the event loop reach the stream in one write, and a later turn's in its own: over a transport whose each write is a round trip (E2B's sendStdin), a command's reads and wait cost one", async () => {
+	const writes = [];
+	// Each write takes a while to land, as a request to the vendor does; what comes while one is on its way waits.
+	const toDaemon = new Writable({
+		write(chunk, _encoding, done) {
+			writes.push(chunk.toString("utf8").trim().split("\n").map((line) => JSON.parse(line).method));
+			setTimeout(done, 5);
+		},
+		writev(chunks, done) {
+			writes.push(chunks.flatMap(({ chunk }) => chunk.toString("utf8").trim().split("\n").map((line) => JSON.parse(line).method)));
+			setTimeout(done, 5);
+		},
+	});
+	const client = new DaemonClient({ readable: new PassThrough(), writable: toDaemon });
+	void client.call("process.read", { id: "p", stream: "stdout", offset: 0 });
+	void client.call("process.read", { id: "p", stream: "stderr", offset: 0 });
+	void client.call("process.wait", { id: "p" });
+	await tick();
+	await new Promise((resolve) => setTimeout(resolve, 20));
+	void client.call("files.stat", { path: "/workspace" });
+	await tick();
+	await new Promise((resolve) => setTimeout(resolve, 20));
+	assert.deepEqual(writes, [["process.read", "process.read", "process.wait"], ["files.stat"]]);
+	client.close();
 });
