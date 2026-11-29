@@ -961,18 +961,20 @@ const ENTITY: Decoder = {
  *  byte, one of JSON's escapes, an escaped quote (at either level, or as its "\u" escape), an HTML character reference's
  *  start (a numeric one's "&#", or a named one of NAMED whole), a "+", a quote, an apostrophe, an escaped backslash (or
  *  its "\u" escape: where a second level of JSON's escapes can start), one of Python's own escapes ("\'" or "\x" and
- *  two hex digits). */
-type Families = { percent: boolean; escape: boolean; quoteEscape: boolean; entity: boolean; plus: boolean; quote: boolean; apostrophe: boolean; deep: boolean; python: boolean };
+ *  two hex digits); and whether a held value read holds a backslash in a form it is read as (`ownBackslash`: so it can
+ *  hold an escape's text of its own; true where no held value is given). */
+type Families = { percent: boolean; escape: boolean; quoteEscape: boolean; entity: boolean; plus: boolean; quote: boolean; apostrophe: boolean; deep: boolean; python: boolean; ownBackslash: boolean };
 const PERCENT_BYTE = /%[0-9a-fA-F]{2}/;
 const JSON_ESCAPED = /\\(?:u[0-9a-fA-F]{4}|["\\/bfnrt])/;
 const QUOTE_ESCAPED = /\\"|\\u00[2]2/;
 const BACKSLASH_ESCAPED = /\\\\|\\u005[cC]/;
 const PYTHON_ESCAPED = /\\(?:'|x[0-9a-fA-F]{2})/;
 const ENTITY_START = /&(?:#|(?:amp|lt|gt|quot|apos|nbsp|AMP|LT|GT|QUOT);)/;
-function familiesOf(text: string): Families {
+function familiesOf(text: string, needles?: Needles): Families {
   // Nine reads of the text, each to its first find at most.
   scanned.chars += 9 * text.length;
-  return { percent: PERCENT_BYTE.test(text), escape: JSON_ESCAPED.test(text), quoteEscape: QUOTE_ESCAPED.test(text), entity: ENTITY_START.test(text), plus: text.includes("+"), quote: text.includes('"'), apostrophe: text.includes("'"), deep: BACKSLASH_ESCAPED.test(text), python: PYTHON_ESCAPED.test(text) };
+  const ownBackslash = needles === undefined || [...needles.plain, ...(needles.joined ?? [])].some((needle) => needle.includes("\\"));
+  return { percent: PERCENT_BYTE.test(text), escape: JSON_ESCAPED.test(text), quoteEscape: QUOTE_ESCAPED.test(text), entity: ENTITY_START.test(text), plus: text.includes("+"), quote: text.includes('"'), apostrophe: text.includes("'"), deep: BACKSLASH_ESCAPED.test(text), python: PYTHON_ESCAPED.test(text), ownBackslash };
 }
 
 /** Which join of a JSON text's strings a view reads (joinOf): `nested`, each string's contents, a value's read again for
@@ -995,10 +997,16 @@ const viewSpec = (when: (has: Families) => boolean, decoders: readonly Decoder[]
 /** The views of a text read for each held value, in order:
  *  - squeezed;
  *  - the views of one family each, as they were before the stacked ones: percent-decoded; percent-decoded with "+" as a
- *    space; JSON's escapes decoded twice, an escaped quote a quote; and decoded once, where the text holds an escape that
- *    decodes to a backslash (elsewhere the two levels read as one does). Each reads a held value that holds another
- *    family's text of its own (a literal "\n", a literal "%41", "&#65;") as itself, which a stacked view decodes, so
- *    keeping them keeps every find they made;
+ *    space; JSON's escapes decoded twice, an escaped quote a quote; the same with Python's escapes at both levels too,
+ *    where the text holds one of them (a held value split by "\x1b[31m" in prose with no quote, or by "\\x1b[31m" in a
+ *    JSON string, reads whole: the views below read Python's escapes only in a string an apostrophe opens); and JSON's
+ *    escapes decoded once, where the text holds an escape that decodes to a backslash (elsewhere the two levels read as
+ *    one does). Each reads a held value that holds another family's text of its own (a literal "\n", a literal "%41",
+ *    "&#65;") as itself, which a stacked view decodes, so keeping them keeps every find they made. Where the text holds
+ *    one of Python's escapes, the view of JSON's escapes alone reads otherwise than the one through Python's only at
+ *    those escapes, read as themselves: it is read there only for a held value with a backslash of its own (a literal
+ *    "\x41", read as itself where another of its characters is a "\u" escape), so a text dense in every family costs
+ *    no read more for a held value with none;
  *  - stacked: its percent-encoded bytes, JSON's escapes (twice, an escaped quote as nothing) and HTML's character
  *    references (entityAt) each decoded where it stands, so a value split by an encoded space of one family and an escaped one of
  *    another, or written half in each, or split by an escaped quote, reads whole; and the same with "+" as a space. Each
@@ -1029,7 +1037,8 @@ const VIEWS: readonly ViewSpec[] = [
   viewSpec(() => true, []),
   viewSpec((has) => has.percent, [PERCENT]),
   viewSpec((has) => has.plus, [PERCENT, PLUS]),
-  viewSpec((has) => has.escape, [JSON_ESCAPE_QUOTED]),
+  viewSpec((has) => has.escape && (!has.python || has.ownBackslash), [JSON_ESCAPE_QUOTED]),
+  viewSpec((has) => has.python, [PYTHON_ESCAPE_TWICE]),
   viewSpec((has) => has.deep, [JSON_ESCAPE_ONCE]),
   viewSpec((has) => has.entity || has.quoteEscape || (has.percent && has.escape), [PERCENT, JSON_ESCAPE, ENTITY]),
   viewSpec((has) => has.plus && (has.entity || has.escape), [PERCENT, PLUS, JSON_ESCAPE, ENTITY]),
@@ -2190,7 +2199,7 @@ function holdsIn(view: string, covered: readonly Span[] | undefined, needles: re
 export function holds(text: string, needles: Needles, { fold = true, cuts, separated = false }: { fold?: boolean; cuts?: readonly Span[]; separated?: boolean } = {}): boolean {
   const folds = fold ? needles.folds : [];
   if (!needles.plain.length && !needles.hexes.length && !folds.length) return false;
-  const has = familiesOf(text);
+  const has = familiesOf(text, needles);
   // What the joins read: the text with each U+FFFF it brought read as a NUL (SEPARATOR), so the only one in a join is
   // the one joinOf puts after each pass; with `separated`, the text as it is. Read once, on the first join.
   let source: string | undefined;
