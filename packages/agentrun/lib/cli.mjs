@@ -246,6 +246,18 @@ function jsonOf(bytes) {
   }
 }
 
+/** One MCP tool's name as a template apply's `grants` take it, `mcp:<toolkit>/<tool>`, by the server's rules for each part
+ *  (serve tool-names.ts SERVER and TOOL): never a wildcard or a nested path. */
+const MCP_TOOL = /^mcp:[a-z][a-z0-9-]{0,31}\/[A-Za-z0-9_-]{1,64}$/;
+
+/** The JSON body `bytes` (none: `{}`) with `names` added to its grants, each once, its own grants first. */
+function withGrants(bytes, names) {
+  const object = bytes === undefined ? {} : jsonOf(bytes)?.value;
+  if (object === null || typeof object !== "object" || Array.isArray(object)) throw usageError("--body is not a JSON object, so it cannot take --grant.");
+  if (object.grants !== undefined && !Array.isArray(object.grants)) throw usageError("--body's grants is not a list, so --grant cannot add to it.");
+  return JSON.stringify({ ...object, grants: [...new Set([...(object.grants ?? []), ...names])] });
+}
+
 function coerce(f, value) {
   if (f.type === "boolean") return value;
   if (f.type === "number" || f.type === "integer") {
@@ -543,6 +555,12 @@ async function command(entry, argv, env, io) {
     if (object === null || typeof object !== "object" || Array.isArray(object)) throw usageError("--body is not a JSON object, so it cannot take the flags' fields.");
     body = JSON.stringify({ ...object, ...Object.fromEntries(fields) });
   }
+  // template apply's --grant and --grant-all (follow.mjs FLAGS): MCP tool names added to the body's grants.
+  if (values.grant !== undefined || values["grant-all"] === true) {
+    for (const name of values.grant ?? []) if (!MCP_TOOL.test(name)) throw usageError(`--grant takes an MCP tool's name, mcp:<toolkit>/<tool> (template get: template.mcp[].tools[].tool), not ${name}.`);
+    if (!JSON_TYPE.test(type)) throw usageError(`--grant is a field of the JSON body, and this body is ${type}.`);
+    body = withGrants(body, values.grant ?? []);
+  }
   if (entry.bodyRequired && body === undefined) throw usageError(`${usageOf(entry)} needs a body: ${BODY}.`);
   if (values.timeout !== undefined && !values.wait) throw usageError("--timeout goes with --wait.");
   const timeout = timeoutOf(values.timeout);
@@ -551,6 +569,16 @@ async function command(entry, argv, env, io) {
   const landed = !entry.secretBody && secretAt(entry.method, `${target.base}${path}`);
   if (landed) refuseLanded(landed, values.body);
   const client = entry.secretBody || landed ? guarded(clientOf, target, io, body, (entry.secretBody ? entry : landed).publicFields) : clientOf(target, io);
+  if (values["grant-all"]) {
+    // The package as the server holds it (GET /templates/{template}: `{template, instructions, skill_files, ...}`):
+    // every tool each of its MCP needs lists, by the name grants take.
+    const read = await request(client, { method: "GET", path: path.replace(/\/apply$/, ""), headers: {} });
+    if (read.code !== undefined) return read.code;
+    const mcp = jsonOf(read.bytes)?.value?.template?.mcp;
+    const listed = (Array.isArray(mcp) ? mcp : []).flatMap((need) => (Array.isArray(need?.tools) ? need.tools : []).map((tool) => (typeof tool === "string" ? `mcp:${need.toolkit}/${tool}` : tool?.tool)).filter((name) => typeof name === "string" && MCP_TOOL.test(name)));
+    if (!listed.length) io.stderr.write("--grant-all: the package lists no MCP tools, so none is granted.\n");
+    body = withGrants(body, listed);
+  }
   const req = { method: entry.method, path: `${path}${search}`, headers, body, type, raw: entry.raw };
   if (values.follow) return followTimeline(client, req.path, headers);
   if (values.all) return listAll(client, req, entry);
