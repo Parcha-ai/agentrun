@@ -317,7 +317,8 @@ for (const [n, row] of MOUNT_ROWS.entries()) {
       run: { agentId: "a", launch: { diskId: ARCHIL.diskId, kind: "agent" }, store: agentDiskStore("a", ARCHIL.diskId) },
       mount: { runId: "run-1", epoch: 3, ttlMs: 86_400_000 }, control: { baseUrl: control.baseUrl },
     });
-    t.after(() => claimed.revoke());
+    // Its removal at the test's end may meet the same refusal, or the closed fake: what it answers is not this test's.
+    t.after(() => claimed.revoke().catch(() => undefined));
     // The claim read its disk at Archil; from here, the start's call is refused.
     refusing = true;
     const workspace = archilWorkspace(disk, "agents/a/runs/run-1/work", { region: ARCHIL.region, mountToken: () => claimed.token() });

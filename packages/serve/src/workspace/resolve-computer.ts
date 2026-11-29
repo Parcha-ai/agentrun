@@ -31,7 +31,8 @@ import type { Recording, RecordWatch } from "../computer-record.js";
 import type { MountCheck } from "./attach.js";
 import type { AgentComputer, RunComputer } from "./run-tools.js";
 import { emptyMeta, finalSyncWords, type FolderStore, type HeldFolder, holdSynced, notingStore, pullFolder, recordMeta, recordWords, type StoredFolder, storedFolder, syncOf } from "./synced-folder.js";
-import type { Workspace } from "./workspace.js";
+import { type Workspace, WorkspaceError } from "./workspace.js";
+import { ArchilClaimRefused } from "./archil-claim.js";
 import { restartWith } from "../start-switches.js";
 import { stderrLog } from "./computer-intervals.js";
 import { isOwnWords, providerFailed, type ProviderTell } from "./provider-error-words.js";
@@ -606,7 +607,17 @@ export async function resolveComputer(given: ComputerSetting | undefined, mode: 
           throw isOwnWords(error) ? unavailable(`${aLabel(entry.label, true)} ${kind} can't hold this run's folder: ${error.message.replace(/\.$/, "")}.`) : failure(error, `${aLabel(entry.label, true)} ${kind} can't hold this run's folder`, "claim-disk", "Archil", "disk");
         }
       }
-      const mount: MountSpec | undefined = !mounts || again ? undefined : folder === "sync" ? { kind: "sync" } : await workspace.mountSpec();
+      let mount: MountSpec | undefined;
+      try {
+        mount = !mounts || again ? undefined : folder === "sync" ? { kind: "sync" } : await workspace.mountSpec();
+      } catch (error) {
+        // The run's mount credential, minted at Archil's control API (archil-claim.ts): a refused mint or token-user
+        // listing is Archil's, carried as the claim's refusal's cause; the claim's own refusal, and a workspace that
+        // can't be mounted, are serve's words.
+        const lead = `${entry.label} could not start a ${kind} computer: the run's folder can't be mounted in it`;
+        if (error instanceof ArchilClaimRefused && error.cause !== undefined) throw failure(error.cause, lead, "claim-disk", "Archil", "disk");
+        throw error instanceof ArchilClaimRefused || error instanceof WorkspaceError ? unavailable(`${lead}: ${error.message}`) : failure(error, lead, "claim-disk", "Archil", "disk");
+      }
       let launched: LaunchedComputer;
       try {
         launched = again ?? await side.launch(entry, { kind, keys, configuration, ...(mount ? { mount } : {}), ...(gpu ? { gpu: { type: gpu.type, count: gpu.count } } : {}), ...(persistent ? { persistent: true as const } : {}), ...(signal ? { signal } : {}) });
