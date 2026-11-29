@@ -119,6 +119,34 @@ test("a late deadline's renew is refused when another runner claimed the run in 
   assert.equal(run.epoch, 2);
 });
 
+test("a late deadline's renew slow to answer: the runner's own poll leaves the run alone meanwhile, and the renew keeps the claim", async (t) => {
+  const clock = fakeClock();
+  const opened = await stores({ runners: 1, time: clock.now });
+  const record = recorder();
+  const renews = [];
+  const held = gate();
+  const store = runnerStore(opened.runners[0], record, renews, async (options) => {
+    if (options?.revive) await held.pass();
+  });
+  const { events, claimedUntil } = await claimed(t, store, opened, record, clock);
+
+  clock.advance(claimedUntil - MARGIN_MS + LATE_MS - clock.now());
+  await held.entered;
+  // The run's lease ran out on the store's clock, so a poll now could claim it, at the next epoch, as a run this runner
+  // still holds (and give it back): the renew at epoch 1 would then be refused. Polls on both clocks while it waits.
+  for (let n = 0; n < 5; n += 1) {
+    clock.advance(TIMING.pollMs);
+    await new Promise((resolve) => setTimeout(resolve, TIMING.pollMs * 3));
+  }
+  const errors = events.filter((event) => event.type === "error");
+  assert.deepEqual(errors, [], "no poll claimed the run while its renew was on its way");
+  assert.equal((await opened.server.runs.get("run-1")).epoch, 1, "the run is still at the claim's epoch");
+  held.open();
+  await until(() => lost(events).length + revived(events).length > 0, "the renew is answered", WAIT_MS);
+  assert.deepEqual(lost(events), [], "the claim is kept");
+  assert.equal(revived(events)[0]?.epoch, 1);
+});
+
 test("a late deadline whose renew fails (a busy store) loses the claim as before", async (t) => {
   const clock = fakeClock();
   const opened = await stores({ runners: 1, time: clock.now });
