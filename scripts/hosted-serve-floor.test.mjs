@@ -83,28 +83,31 @@ test('each request is bounded by a timeout signal', async () => {
   assert.ok(signal instanceof AbortSignal, 'the request carries a signal');
 });
 
-test('the verdict: at or above the floor publishes; below it, or unreadable, holds with one line naming the floor, hosted\'s answer and the re-run', () => {
+test('the verdict: at or above the floor publishes as latest; below it, or unreadable, holds it off latest with one line naming the floor, hosted\'s answer, next and the dist-tag command', () => {
   const base = { name: '@parcha/agentrun', version: '0.4.38', directory: 'agentrun', floor: '0.1.0-beta.68', url: URL_ };
+  const after = 'latest stays on the previous @parcha/agentrun. Once hosted serves 0.1.0-beta.68 or newer, an npm owner runs: npm dist-tag add @parcha/agentrun@0.4.38 latest';
   for (const version of ['0.1.0-beta.68', '0.1.0-beta.69', '0.1.0', '0.2.0-beta.1']) {
     const verdict = holdVerdict({ ...base, hosted: { version } });
     assert.equal(verdict.code, 0, version);
     assert.match(verdict.line, new RegExp(`hosted serves ${version.replace(/\./g, '\\.')}`));
+    assert.doesNotMatch(verdict.line, /next|dist-tag/);
   }
   for (const version of ['0.1.0-beta.67', '0.1.0-beta.9', '0.0.9']) {
     const { code, line } = holdVerdict({ ...base, hosted: { version } });
     assert.equal(code, 1, version);
     assert.ok(!line.includes('\n'), 'one line');
-    assert.match(line, /^@parcha\/agentrun 0\.4\.38 was not published: /);
-    assert.ok(line.includes(`hosted serves ${version} (${URL_})`) && line.includes('0.1.0-beta.68'), line);
+    assert.match(line, /^@parcha\/agentrun 0\.4\.38 is published at the next tag, not latest: /);
+    assert.ok(line.includes(`hosted serves ${version} (${URL_}), older than 0.1.0-beta.68`), line);
     assert.match(line, /agentrun\.hostedServeFloor in packages\/agentrun\/package\.json/);
-    assert.match(line, /Once hosted serves 0\.1\.0-beta\.68 or newer, use "Re-run failed jobs" on this run: it re-runs launcher-after-hosted, which publishes @parcha\/agentrun\.$/);
+    assert.ok(line.endsWith(after), line);
+    assert.doesNotMatch(line, /Re-run/);
   }
-  const { code, line } = holdVerdict({ ...base, hosted: { why: 'HTTP 503, after 4 tries' } });
+  const { code, line } = holdVerdict({ ...base, hosted: { why: 'HTTP 404, after 4 tries' } });
   assert.equal(code, 1);
   assert.ok(!line.includes('\n'));
-  assert.ok(line.includes(`hosted's serve version could not be read from ${URL_} (HTTP 503, after 4 tries)`), line);
-  assert.match(line, /0\.1\.0-beta\.68/);
-  assert.match(line, /"Re-run failed jobs" on this run: it re-runs launcher-after-hosted/);
+  assert.match(line, /^@parcha\/agentrun 0\.4\.38 is published at the next tag, not latest: /);
+  assert.ok(line.includes(`hosted's serve version could not be read from ${URL_} (HTTP 404, after 4 tries), so it can't be checked against 0.1.0-beta.68`), line);
+  assert.ok(line.endsWith(after), line);
 });
 
 // The command, against a local server standing in for hosted. The real launcher manifest names the floor; dsl names none. It
@@ -128,7 +131,8 @@ test('the command holds the launcher below its floor and passes it at the floor,
   const held = await command(['--package', 'agentrun', '--hosted', url]);
   assert.equal(held.status, 1, held.stderr);
   assert.equal(held.stdout.trim().split('\n').length, 1);
-  assert.match(held.stdout, new RegExp(`^@parcha/agentrun ${launcher.version.replace(/\./g, '\\.')} was not published: hosted serves 0\\.1\\.0-beta\\.67`));
+  assert.match(held.stdout, new RegExp(`^@parcha/agentrun ${launcher.version.replace(/\./g, '\\.')} is published at the next tag, not latest: hosted serves 0\\.1\\.0-beta\\.67`));
+  assert.ok(held.stdout.trim().endsWith(`npm dist-tag add @parcha/agentrun@${launcher.version} latest`), held.stdout);
   assert.deepEqual(asked, ['GET /v2/capabilities'], 'one request, with no token');
 }));
 
@@ -154,8 +158,19 @@ test('the command has no default URL and refuses to run without one', async () =
   assert.ok(!readFileSync(new URL('scripts/hosted-serve-floor.mjs', root), 'utf8').includes('api.agentrun.ai'), 'the URL lives in the workflow, not here');
 });
 
-test('main holds a package whose manifest cannot be read, saying why', async () => {
+// Exit 1 sends the package out at next; a check that can't run at all is not that verdict, and the release stops on it, as on a
+// registry answer it can't read.
+test('main can\'t check a package whose manifest cannot be read: exit 2, saying why, not a hold', async () => {
   const { code, line } = await main(['node', 'x', '--package', 'no-such-package', '--hosted', URL_], { root: new URL('.', import.meta.url).pathname, fetchImpl: async () => assert.fail('no request') });
+  assert.equal(code, 2);
+  assert.match(line, /^no-such-package: its hosted serve floor could not be checked/);
+});
+
+test('main bounds each request by the timeout it is given', async () => {
+  let calls = 0;
+  const { code, line } = await main(['node', 'x', '--package', 'agentrun', '--hosted', URL_], { root: new URL('..', import.meta.url).pathname, wait: noWait, timeoutMs: 250,
+    fetchImpl: async () => { calls += 1; throw new DOMException('timed out', 'TimeoutError'); } });
   assert.equal(code, 1);
-  assert.match(line, /^no-such-package was not published: its hosted serve floor could not be checked/);
+  assert.equal(calls, HOSTED_ATTEMPTS);
+  assert.match(line, /no answer in 0\.25 s, after 4 tries/);
 });

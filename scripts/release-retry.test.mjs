@@ -129,13 +129,8 @@ const stuck = (minutes = 20) => job('pypi', 'queued', null, { created_at: ago(mi
 const npmJob = (status, conclusion = null, startedMinutesAgo = 19) => job('publish', status, conclusion, { created_at: ago(20), started_at: ago(startedMinutesAgo) });
 const published = (startedMinutesAgo = 19) => npmJob('completed', 'success', startedMinutesAgo);
 const IMAGE_ARM = 'image (linux/arm64, arm64, ubuntu-24.04-arm)';
-// launcher-after-hosted, the other job that writes to npm, is skipped when publish held nothing, the usual case; a skipped job is
-// listed as completed, and created and started when publish passed.
-const LAUNCHER = 'launcher-after-hosted';
-const launcherJob = (status, conclusion = null) => job(LAUNCHER, status, conclusion, { created_at: ago(1), started_at: ago(1) });
-const rest = () => [...['gate', 'box', 'image (linux/amd64, amd64, ubuntu-24.04)', IMAGE_ARM, 'image-release', 'chart', 'chart-public']
-  .map(name => job(name, 'completed', 'success')), launcherJob('completed', 'skipped')];
-const withLauncher = launcher => [stuck(), published(), ...rest().filter(j => j.name !== LAUNCHER), launcher];
+const rest = () => ['gate', 'box', 'image (linux/amd64, amd64, ubuntu-24.04)', IMAGE_ARM, 'image-release', 'chart', 'chart-public']
+  .map(name => job(name, 'completed', 'success'));
 const writesNpm = () => Object.entries(release.jobs).filter(([, j]) => (j.steps ?? []).some(step => /\bnpm (publish|dist-tag|deprecate|unpublish)\b/.test(step.run ?? ''))).map(([name]) => name);
 
 test('a pypi job still queued 15 minutes on cancels the run only once every npm job has published; the watchdog holds nothing back', () => {
@@ -168,14 +163,7 @@ test('a pypi job still queued 15 minutes on cancels the run only once every npm 
     'npm was cancelled': [stuck(), npmJob('completed', 'cancelled'), ...rest()],
     'npm is not listed': [stuck(), ...rest()],
     'pypi waits for the approval': [job('pypi', 'waiting'), published(), ...rest()],
-    'the held launcher waits for the approval': withLauncher(launcherJob('waiting')),
-    'the held launcher is publishing': withLauncher(launcherJob('in_progress')),
-    'the held launcher failed: hosted is below its floor': withLauncher(launcherJob('completed', 'failure')),
-    'the launcher job is not listed': withLauncher(job('chart-public', 'completed', 'success')),
   };
-  assert.equal(runDog(withLauncher(job(LAUNCHER, 'completed', 'success', { created_at: ago(18), started_at: ago(16) }))).cancelled, '42', 'the held launcher published: npm is done');
-  assert.equal(runDog(withLauncher(job(LAUNCHER, 'completed', 'success', { created_at: ago(18), started_at: ago(5) }))).cancelled, null, 'pypi\'s time in the queue counts from the launcher\'s approval too');
-  assert.equal(runDog([stuck(20), published(16), ...rest()]).cancelled, '42', 'a skipped launcher job, started when publish passed, does not restart pypi\'s time in the queue');
   for (const [what, jobs] of Object.entries(keeps)) {
     const out = runDog(jobs);
     assert.equal(out.cancelled, null, `no cancel when ${what}`);

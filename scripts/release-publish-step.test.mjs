@@ -1,9 +1,7 @@
 // The release workflow's publish step, run whole in a scratch directory: a stub npm that records each publish, a stub
 // verify-published that answers as the registry would, and a publish set of three packages in two layers (c depends on a and b).
-// c is the launcher: its manifest names the oldest hosted serve it needs, and the real hold (scripts/hosted-serve-floor.mjs)
-// reads hosted's version from a local server standing in for hosted's GET /v2/capabilities. The launcher-after-hosted job's
-// publish step runs the same way and in the same directory, so it finds the .release/ the publish step left, as the job finds
-// it in the publish job's retained artifact. Its other steps (the artifact, the fresh install) are in release-workflow.test.mjs.
+// c is the launcher: its manifest names the oldest hosted serve it needs, and the real check (scripts/hosted-serve-floor.mjs)
+// reads hosted's version from a local server standing in for hosted's GET /v2/capabilities.
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
 import { execFile } from 'node:child_process';
@@ -17,17 +15,13 @@ import { join } from 'node:path';
 
 const exec = promisify(execFile);
 const workflow = readFileSync(new URL('../.github/workflows/release.yml', import.meta.url), 'utf8');
-// A step's run block, by its name, in the job named, and where the step starts.
-const runOf = (job, name) => {
-  const jobAt = workflow.indexOf(`\n  ${job}:\n`);
-  const at = workflow.indexOf(`- name: ${name}\n`, jobAt);
-  const start = workflow.indexOf('run: |\n', at) + 'run: |\n'.length;
+const stepAt = workflow.indexOf('- name: Publish exact verified archives in dependency order');
+const step = (() => {
+  const start = workflow.indexOf('run: |\n', stepAt) + 'run: |\n'.length;
   const end = workflow.indexOf('\n      - name:', start);
-  assert.ok(jobAt > 0 && at > jobAt && start > at && end > start, `release.yml's ${job} job has the step "${name}"`);
-  return { at, run: workflow.slice(start, end).split('\n').map(line => line.replace(/^ {10}/, '')).join('\n') };
-};
-const { at: stepAt, run: step } = runOf('publish', 'Publish exact verified archives in dependency order');
-const launcher = () => runOf('launcher-after-hosted', 'Publish the held packages once hosted serves their floor');
+  assert.ok(stepAt > 0 && start > stepAt && end > start, 'release.yml has the publish step');
+  return workflow.slice(start, end).split('\n').map(line => line.replace(/^ {10}/, '')).join('\n');
+})();
 
 // Stub verify-published: --allow-absent exits 3 (absent), 0 (EXISTING, or published by an earlier run: the same bytes are there)
 // or 1 (MISMATCH: other bytes); --pins passes once the stub registry holds every package this one pins (c pins a and b: each
@@ -58,49 +52,36 @@ setTimeout(() => {
 const preflight = `export const releasePackages = ['a', 'b', 'c'];
 export const releaseLayers = directories => [directories.filter(d => d !== 'c'), ['c']];
 `;
-// The real hold, run from the scratch directory as its root; the retries' waits are skipped.
+// The real check, run from the scratch directory as its root; the retries' waits are skipped, and each request is bounded by
+// HOSTED_TIMEOUT_MS (milliseconds) when the run sets it, so a hosted that never answers is seen in a second, not in 40.
 const hold = `import { main } from ${JSON.stringify(new URL('./hosted-serve-floor.mjs', import.meta.url).href)};
-const { code, line } = await main(process.argv, { root: process.cwd(), wait: async () => {} });
+const timeoutMs = process.env.HOSTED_TIMEOUT_MS ? Number(process.env.HOSTED_TIMEOUT_MS) : undefined;
+const { code, line } = await main(process.argv, { root: process.cwd(), wait: async () => {}, timeoutMs });
 console.log(line);
-process.exitCode = code;
-`;
-// The real dist-tag pick, run from the scratch directory as its root against the stub registry's dist-tags; waits skipped.
-const distTag = registry => `import { main } from ${JSON.stringify(new URL('./publish-dist-tag.mjs', import.meta.url).href)};
-const { code, tag, line } = await main(process.argv, { root: process.cwd(), registry: ${JSON.stringify(registry)}, wait: async () => {} });
-if (tag) console.log(tag);
-console.error(line);
 process.exitCode = code;
 `;
 const FLOOR = '0.1.0-beta.68';
 const manifests = { a: { name: '@scope/a', version: '0.1.0-beta.99' }, b: { name: '@scope/b', version: '0.1.0-beta.99' }, c: { name: '@scope/launcher', version: '0.4.38', agentrun: { hostedServeFloor: FLOOR } } };
+const REGISTRY = '--registry=https://registry.npmjs.org/';
+const published = (pkg, tag) => `publish .release/packages/${pkg}.tgz --ignore-scripts --access public --tag ${tag} --provenance ${REGISTRY}`;
 
-
-// Each run of `runs` is a step again in the same directory, as "Re-run failed jobs" runs it against the same registry: its env;
-// `hosted`, what hosted's capabilities answer (a serve version, or a status with no version); and `job`: 'publish' (the default)
-// or 'launcher', the launcher-after-hosted job's step, whose HELD is the last publish run's `held` output unless the run names
-// one; `latest`, npm's latest for the launcher on the stub registry (a version, the default 0.4.37, older than c's; null for a
-// package npm does not have, a 404; or a status). Every result's events are its own, and so are its outputs (GITHUB_OUTPUT, as
-// name => value), its step summary, its npm command lines and its dist-tags reads.
+// Each run of `runs` is the step again in the same directory, as "Re-run failed jobs" runs it against the same registry: its env,
+// `hosted`, what hosted's capabilities answer (a serve version; a status with no version; or 'hang', no answer at all); and
+// `floor`, the launcher manifest's hostedServeFloor for this run (FLOOR when not named).
+// Every result's events are its own, and so are its outputs (GITHUB_OUTPUT, as name => value), its step summary and its npm
+// command lines.
 async function publishRuns(runs) {
   const dir = await mkdtemp(join(tmpdir(), 'agentrun-publish-run-'));
   let current;
   const asked = [];
-  const registryAsked = [];
   // The fake hosted answers under a path of its own, so another process probing local ports is neither answered nor counted, and
-  // each answer closes its connection, so one request is one try. npm's dist-tags answer under the same path, as /-/package/....
+  // each answer closes its connection, so one request is one try.
   const prefix = `/${randomUUID()}`;
   const server = createServer((request, response) => {
     if (!request.url.startsWith(`${prefix}/`)) { response.writeHead(404, { connection: 'close' }); response.end(); return; }
-    if (request.url.startsWith(`${prefix}/-/package/`)) {
-      registryAsked.push(request.url.slice(prefix.length));
-      const { latest = '0.4.37' } = current;
-      if (latest === null || typeof latest === 'number') { response.writeHead(latest ?? 404, { connection: 'close' }); response.end(); return; }
-      response.writeHead(200, { 'content-type': 'application/json', connection: 'close' });
-      response.end(JSON.stringify({ latest }));
-      return;
-    }
     asked.push(request.url.slice(prefix.length));
     const { hosted = FLOOR } = current;
+    if (hosted === 'hang') return;
     if (typeof hosted === 'number') { response.writeHead(hosted, { connection: 'close' }); response.end(); return; }
     response.writeHead(200, { 'content-type': 'application/json', connection: 'close' });
     response.end(JSON.stringify({ contract: 'agentrun.v2/0', server: { name: '@parcha/agentrun-serve', version: hosted } }));
@@ -117,7 +98,6 @@ async function publishRuns(runs) {
     await writeFile(join(dir, 'scripts/release-preflight.mjs'), preflight);
     await writeFile(join(dir, 'scripts/verify-published.mjs'), verifier);
     await writeFile(join(dir, 'scripts/hosted-serve-floor.mjs'), hold);
-    await writeFile(join(dir, 'scripts/publish-dist-tag.mjs'), distTag(`http://127.0.0.1:${server.address().port}${prefix}/`));
     await writeFile(join(dir, '.release/release-plan.json'), JSON.stringify({ packages: ['a', 'b', 'c'].map(directory => ({ directory, filename: `${directory}.tgz` })) }));
     // Stub npm: records every command line and each publish; a package named in PUBLISH_FAILS is refused, as npm refuses a publish
     // it cannot complete.
@@ -128,33 +108,30 @@ async function publishRuns(runs) {
     const results = [];
     let seen = 0;
     let seenNpm = 0;
-    let held = '';
     for (const run of runs) {
       current = run;
       asked.length = 0;
-      registryAsked.length = 0;
-      const { hosted, latest, job = 'publish', ...env } = run;
+      const { hosted, floor = FLOOR, ...env } = run;
+      await writeFile(join(dir, 'packages/c/package.json'), JSON.stringify({ ...manifests.c, agentrun: { hostedServeFloor: floor } }));
       const output = join(dir, 'github-output');
       const summary = join(dir, 'step-summary');
       await writeFile(output, '');
       await writeFile(summary, '');
-      const script = job === 'launcher' ? launcher().run : step;
-      const result = await exec('bash', ['-e', '-c', script], { cwd: dir, env: { ...process.env, PATH: `${join(dir, 'bin')}:${process.env.PATH}`, RELEASE_TAG: 'v0.1.0-beta.99',
-        HOSTED_CAPABILITIES_URL: `http://127.0.0.1:${server.address().port}${prefix}/v2/capabilities`, AGENTRUN_TELEMETRY: '0', GITHUB_OUTPUT: output, GITHUB_STEP_SUMMARY: summary,
-        ...(job === 'launcher' ? { HELD: held } : {}), ...env } })
+      const result = await exec('bash', ['-e', '-c', step], { cwd: dir, env: { ...process.env, PATH: `${join(dir, 'bin')}:${process.env.PATH}`, RELEASE_TAG: 'v0.1.0-beta.99',
+        HOSTED_CAPABILITIES_URL: `http://127.0.0.1:${server.address().port}${prefix}/v2/capabilities`, AGENTRUN_TELEMETRY: '0', GITHUB_OUTPUT: output, GITHUB_STEP_SUMMARY: summary, ...env } })
         .then(out => ({ status: 0, ...out }), error => ({ status: error.code, stdout: error.stdout ?? '', stderr: error.stderr ?? '' }));
       const receipt = async directory => { try { return JSON.parse(await readFile(join(dir, `.release/published-${directory}.json`), 'utf8')).status; } catch { return undefined; } };
       const events = (await readFile(join(dir, 'events.log'), 'utf8')).trim().split('\n').filter(Boolean);
       const npm = (await readFile(join(dir, 'npm.log'), 'utf8')).trim().split('\n').filter(Boolean);
       const outputs = Object.fromEntries((await readFile(output, 'utf8')).split('\n').filter(Boolean).map(line => line.split(/=(.*)/s).slice(0, 2)));
-      if (job === 'publish') held = outputs.held ?? '';
-      results.push({ ...result, events: events.slice(seen), asked: [...asked], registryAsked: [...registryAsked], npm: npm.slice(seenNpm), outputs, summary: await readFile(summary, 'utf8'),
+      results.push({ ...result, events: events.slice(seen), asked: [...asked], npm: npm.slice(seenNpm), outputs, summary: await readFile(summary, 'utf8'),
         receipts: { a: await receipt('a'), b: await receipt('b'), c: await receipt('c') } });
       seen = events.length;
       seenNpm = npm.length;
     }
     return results;
   } finally {
+    server.closeAllConnections();
     await new Promise(done => server.close(done));
     await rm(dir, { recursive: true, force: true });
   }
@@ -228,202 +205,138 @@ test('a publish that fails partway still verifies what was published, then stops
 });
 
 
-// The launcher (c) calls hosted routes that a serve older than its floor answers 404. While hosted runs such a serve the publish
-// step holds it: every other package goes out, the step passes and names the held package in its `held` output, so the release
-// finishes and only the launcher waits, for the launcher-after-hosted job, and `latest` never names a CLI hosted can't serve.
-const HOLD_LINE = /^@scope\/launcher 0\.4\.38 was not published: hosted serves 0\.1\.0-beta\.67 \(http:\/\/127\.0\.0\.1:\d+\/[0-9a-f-]+\/v2\/capabilities\), older than 0\.1\.0-beta\.68/;
+// The launcher (c) calls hosted routes that a serve older than its floor answers 404. While hosted runs such a serve, or its
+// version can't be read, the publish step still publishes the launcher, from the same archive with the same flags, but at the
+// `next` dist-tag: `latest` never names a CLI hosted can't serve, and staging can install the exact version. The workflow publishes
+// as a trusted publisher, which can't run `npm dist-tag`, so an npm owner moves `latest` once hosted serves the floor; the line
+// says how.
 const warnings = stdout => stdout.split('\n').filter(line => line.startsWith('::warning::')).map(line => line.slice('::warning::'.length));
+const DIST_TAG = 'npm dist-tag add @scope/launcher@0.4.38 latest';
 
-test('both steps read hosted\'s capabilities from the URL the workflow names, api.agentrun.ai by default', () => {
-  for (const [at, run] of [[stepAt, step], [launcher().at, launcher().run]]) {
-    const block = workflow.slice(at, workflow.indexOf('run: |\n', at));
-    assert.match(block, /\n {8}env:\n {10}HOSTED_CAPABILITIES_URL: https:\/\/api\.agentrun\.ai\/v2\/capabilities\n/);
-    assert.match(run, /node scripts\/hosted-serve-floor\.mjs --package "\$package" --hosted "\$HOSTED_CAPABILITIES_URL"/);
-  }
+test('the step reads hosted\'s capabilities from the URL the workflow names, api.agentrun.ai', () => {
+  const block = workflow.slice(stepAt, workflow.indexOf('run: |\n', stepAt));
+  assert.match(block, /\n {8}env:\n {10}HOSTED_CAPABILITIES_URL: https:\/\/api\.agentrun\.ai\/v2\/capabilities\n/);
+  assert.match(step, /node scripts\/hosted-serve-floor\.mjs --package "\$package" --hosted "\$HOSTED_CAPABILITIES_URL"/);
 });
 
-test('hosted below the launcher\'s floor: every other package is published and verified, the launcher is held, and the step passes with it in `held` and a warning', async () => {
-  const { status, stdout, stderr, events, receipts, asked, outputs, summary } = await publish({ hosted: '0.1.0-beta.67' });
-  assert.equal(status, 0, stderr);
-  assert.deepEqual(publishes(events), ['publish a', 'publish b'], 'the launcher never goes out');
-  assert.deepEqual(receipts, { a: 'passed', b: 'passed', c: undefined });
-  assert.deepEqual(asked, ['/v2/capabilities'], 'hosted is asked once, for the launcher alone');
-  assert.deepEqual(outputs, { held: 'c' }, 'the held package\'s directory, for the job that publishes it');
-  const [line, ...more] = warnings(stdout);
-  assert.deepEqual(more, [], stdout);
-  assert.match(line, HOLD_LINE);
-  assert.match(line, /Once hosted serves 0\.1\.0-beta\.68 or newer, use "Re-run failed jobs" on this run: it re-runs launcher-after-hosted, which publishes @scope\/launcher\./);
-  assert.ok(summary.includes(line), 'and in the step summary');
-  assert.doesNotMatch(stderr, /was not published/, 'a hold is not a failure');
-});
-
-test('hosted at or above the floor: the launcher is published after its pins, and nothing is held', async () => {
-  for (const hosted of [FLOOR, '0.1.0-beta.69', '0.1.0']) {
-    const { status, stderr, stdout, events, receipts, outputs, summary } = await publish({ hosted });
-    assert.equal(status, 0, stderr);
-    assert.deepEqual(publishes(events), ['publish a', 'publish b', 'publish c'], hosted);
-    assert.ok(events.indexOf('pins c') < events.indexOf('publish c'));
-    assert.deepEqual(receipts, { a: 'passed', b: 'passed', c: 'passed' });
-    assert.ok(stdout.includes(`hosted serves ${hosted}`), stdout);
-    assert.deepEqual(outputs, { held: '' }, 'the job that waits for hosted is skipped');
-    assert.deepEqual(warnings(stdout), []);
-    assert.equal(summary, '');
-  }
-});
-
-test('hosted unreadable: the launcher is held, and the warning says why', async () => {
-  const { status, stdout, events, receipts, asked, outputs } = await publish({ hosted: 503 });
-  assert.equal(status, 0);
-  assert.deepEqual(publishes(events), ['publish a', 'publish b']);
-  assert.deepEqual(receipts, { a: 'passed', b: 'passed', c: undefined });
-  assert.equal(asked.length, 4, 'a few bounded tries');
-  assert.deepEqual(outputs, { held: 'c' });
-  const [line, ...more] = warnings(stdout);
-  assert.deepEqual(more, []);
-  assert.match(line, /^@scope\/launcher 0\.4\.38 was not published: hosted's serve version could not be read from \S+ \(HTTP 503, after 4 tries\)/);
-  assert.match(line, /0\.1\.0-beta\.68/);
-});
-
-test('hosted unreachable: the launcher is held', async () => {
+const unreachable = async () => {
   // A port nothing listens on: one a server just let go.
   const spare = createServer();
   await new Promise(done => spare.listen(0, '127.0.0.1', done));
   const { port } = spare.address();
   await new Promise(done => spare.close(done));
-  const { status, stdout, events, outputs } = await publish({ HOSTED_CAPABILITIES_URL: `http://127.0.0.1:${port}/v2/capabilities` });
+  return `http://127.0.0.1:${port}/v2/capabilities`;
+};
+
+// Each way hosted can fail the floor: what hosted answers, how many requests that takes, and how the line says it.
+const below = {
+  'hosted answers 404, as prod does before it serves capabilities': [{ hosted: 404 }, 4, /hosted's serve version could not be read from http:\/\/127\.0\.0\.1:\d+\/[0-9a-f-]+\/v2\/capabilities \(HTTP 404, after 4 tries\)/],
+  'hosted serves a version below the floor': [{ hosted: '0.1.0-beta.67' }, 1, /hosted serves 0\.1\.0-beta\.67 \(http:\/\/127\.0\.0\.1:\d+\/[0-9a-f-]+\/v2\/capabilities\), older than 0\.1\.0-beta\.68/],
+  'hosted answers 503': [{ hosted: 503 }, 4, /could not be read from \S+ \(HTTP 503, after 4 tries\)/],
+  'hosted never answers': [{ hosted: 'hang', HOSTED_TIMEOUT_MS: '200' }, 4, /could not be read from \S+ \(no answer in 0\.2 s, after 4 tries\)/],
+};
+for (const [what, [run, tries, answer]] of Object.entries(below)) {
+  test(`${what}: the launcher is published at next, never latest, the rest as latest, and the step passes with one warning that names the dist-tag command`, async () => {
+    const { status, stdout, stderr, events, receipts, asked, npm, outputs, summary } = await publish(run);
+    assert.equal(status, 0, stderr);
+    assert.deepEqual(npm, [published('a', 'latest'), published('b', 'latest'), published('c', 'next')], 'the launcher\'s archive with the same flags, at next');
+    assert.ok(!npm.some(line => line.includes('c.tgz') && line.includes('--tag latest')), 'latest is never given the launcher');
+    assert.ok(!npm.some(line => /\bdist-tag\b/.test(line)), 'and no dist-tag command, which trusted publishing can\'t run');
+    assert.ok(events.indexOf('pins c') < events.indexOf('publish c'), 'after its pins');
+    assert.deepEqual(receipts, { a: 'passed', b: 'passed', c: 'passed' }, 'verified on npm as any package is');
+    assert.equal(asked.length, tries);
+    assert.ok(asked.every(path => path === '/v2/capabilities'));
+    assert.deepEqual(outputs, {}, 'nothing for a later job: the launcher is on npm');
+    const [line, ...more] = warnings(stdout);
+    assert.deepEqual(more, [], stdout);
+    assert.ok(line, stdout);
+    assert.match(line, /^@scope\/launcher 0\.4\.38 is published at the next tag, not latest: /);
+    assert.match(line, answer, 'hosted\'s answer, or why it could not be read');
+    assert.match(line, /the oldest serve its hosted routes need \(agentrun\.hostedServeFloor in packages\/c\/package\.json\)/);
+    assert.match(line, /latest stays on the previous @scope\/launcher\./);
+    assert.ok(line.endsWith(`Once hosted serves ${FLOOR} or newer, an npm owner runs: ${DIST_TAG}`), line);
+    assert.ok(!line.includes('\n'));
+    assert.ok(summary.split('\n').includes(`- ${line}`), 'and in the step summary');
+    assert.doesNotMatch(stderr, /stopped|failed/, 'not a failure');
+  });
+}
+
+test('hosted unreachable: the launcher is published at next, and the warning says why', async () => {
+  const url = await unreachable();
+  const { status, stdout, npm, summary } = await publish({ HOSTED_CAPABILITIES_URL: url });
   assert.equal(status, 0);
-  assert.deepEqual(publishes(events), ['publish a', 'publish b']);
-  assert.deepEqual(outputs, { held: 'c' });
-  assert.ok(stdout.includes(`could not be read from http://127.0.0.1:${port}/v2/capabilities (the request failed: ECONNREFUSED, after 4 tries)`), stdout);
+  assert.deepEqual(npm.at(-1), published('c', 'next'));
+  const [line] = warnings(stdout);
+  assert.ok(line.includes(`could not be read from ${url} (the request failed: ECONNREFUSED, after 4 tries)`), stdout);
+  assert.ok(line.endsWith(DIST_TAG));
+  assert.ok(summary.includes(line));
 });
 
-test('a failed verification still fails the step when the launcher is held as well', async () => {
-  const { status, stderr, stdout, outputs } = await publish({ hosted: '0.1.0-beta.67', BAD: 'b' });
-  assert.equal(status, 1);
-  assert.match(stderr, /a published package failed verification against the registry: b/);
-  assert.equal(warnings(stdout).length, 1, 'the hold is still said');
-  assert.deepEqual(outputs, { held: 'c' });
+test('hosted at or above the floor: the launcher is published as latest after its pins, with no warning', async () => {
+  for (const hosted of [FLOOR, '0.1.0-beta.69', '0.1.0']) {
+    const { status, stderr, stdout, events, receipts, npm, outputs, summary } = await publish({ hosted });
+    assert.equal(status, 0, stderr);
+    assert.deepEqual(npm, ['a', 'b', 'c'].map(pkg => published(pkg, 'latest')), hosted);
+    assert.ok(events.indexOf('pins c') < events.indexOf('publish c'));
+    assert.deepEqual(receipts, { a: 'passed', b: 'passed', c: 'passed' });
+    assert.ok(stdout.includes(`hosted serves ${hosted}`), stdout);
+    assert.deepEqual(outputs, {});
+    assert.deepEqual(warnings(stdout), []);
+    assert.equal(summary, '');
+  }
 });
 
-test('a stop before the launcher is reported as before, and hosted is not asked', async () => {
-  const { status, stderr, stdout, asked, outputs } = await publish({ PUBLISH_FAILS: 'b', hosted: '0.1.0-beta.67' });
+test('a failed verification still fails the step when the launcher went out at next, and the warning is still said', async () => {
+  for (const bad of ['b', 'c']) {
+    const { status, stderr, stdout, npm, summary } = await publish({ hosted: 404, BAD: bad });
+    assert.equal(status, 1, bad);
+    assert.match(stderr, new RegExp(`a published package failed verification against the registry: ${bad}`));
+    assert.deepEqual(npm.at(-1), published('c', 'next'));
+    assert.equal(warnings(stdout).length, 1, 'the launcher is on npm at next: that is still said');
+    assert.ok(summary.includes(DIST_TAG));
+  }
+});
+
+test('a stop before the launcher is reported as before: hosted is not asked and nothing is warned', async () => {
+  const { status, stderr, stdout, asked, npm, summary } = await publish({ PUBLISH_FAILS: 'b', hosted: 404 });
   assert.notEqual(status, 0);
   assert.deepEqual(asked, []);
   assert.match(stderr, /publishing b failed; the packages published before it were verified, nothing after it was published/);
+  assert.ok(!npm.some(line => line.includes('c.tgz')));
   assert.deepEqual(warnings(stdout), []);
-  assert.deepEqual(outputs, { held: '' });
+  assert.equal(summary, '');
 });
 
-// launcher-after-hosted: publish passed with the launcher held. The job asks hosted again with the same bounds and URL and
-// publishes the held archive the publish job retained, with publish's flags; below the floor it fails with the same line, and
-// "Re-run failed jobs" re-runs it alone.
-test('launcher-after-hosted, hosted still below the floor: nothing is published and the job fails in one line that names the re-run', async () => {
-  const [, run] = await publishRuns([{ hosted: '0.1.0-beta.67' }, { job: 'launcher', hosted: '0.1.0-beta.67' }]);
-  assert.equal(run.status, 1);
-  assert.deepEqual(publishes(run.events), []);
-  assert.deepEqual(run.asked, ['/v2/capabilities']);
-  const lines = run.stderr.trim().split('\n');
-  assert.equal(lines.length, 1, run.stderr);
-  assert.match(lines[0], HOLD_LINE);
-  assert.match(lines[0], /use "Re-run failed jobs" on this run: it re-runs launcher-after-hosted/);
-  assert.ok(run.stdout.includes(`::error::${lines[0]}`), 'an annotation on the run');
-  assert.ok(run.summary.includes(lines[0]));
+test('a launcher publish at next that npm refuses fails the step, and nothing says it went out', async () => {
+  const { status, stderr, stdout, events, summary } = await publish({ PUBLISH_FAILS: 'c', hosted: 404 });
+  assert.notEqual(status, 0);
+  assert.match(stderr, /publishing c failed; the packages published before it were verified, nothing after it was published/);
+  assert.deepEqual(publishes(events), ['publish a', 'publish b', 'publish-failed c']);
+  assert.deepEqual(warnings(stdout), []);
+  assert.equal(summary, '');
 });
 
-test('launcher-after-hosted, hosted unreadable: the job fails and says why', async () => {
-  const [, run] = await publishRuns([{ hosted: '0.1.0-beta.67' }, { job: 'launcher', hosted: 503 }]);
-  assert.equal(run.status, 1);
-  assert.deepEqual(publishes(run.events), []);
-  assert.equal(run.asked.length, 4);
-  assert.match(run.stderr.trim(), /^@scope\/launcher 0\.4\.38 was not published: hosted's serve version could not be read from \S+ \(HTTP 503, after 4 tries\)/);
+test('a hosted check that can\'t run at all stops the release there and publishes nothing for it: a floor that is not a version, or no URL it accepts', async () => {
+  const { status, stderr, npm, asked, receipts, summary } = await publish({ floor: 'beta.68', hosted: 404 });
+  assert.equal(status, 2);
+  assert.match(stderr, /the hosted serve check of c stopped the release \(exit 2\): c: its hosted serve floor could not be checked \(agentrun\.hostedServeFloor is "beta\.68"/);
+  assert.match(stderr, /the packages published before it were verified, nothing after it was published/);
+  assert.deepEqual(npm, [published('a', 'latest'), published('b', 'latest')]);
+  assert.deepEqual(receipts, { a: 'passed', b: 'passed', c: undefined });
+  assert.deepEqual(asked, []);
+  assert.equal(summary, '');
+  const noUrl = await publish({ HOSTED_CAPABILITIES_URL: 'api.agentrun.test' });
+  assert.equal(noUrl.status, 2);
+  assert.match(noUrl.stderr, /the hosted serve check of a stopped the release \(exit 2\): Usage: node scripts\/hosted-serve-floor\.mjs/);
+  assert.deepEqual(noUrl.npm, []);
 });
 
-test('launcher-after-hosted, hosted at the floor: only the held archive is published, from the retained .release/, after its pins, then verified', async () => {
-  const [, run] = await publishRuns([{ hosted: '0.1.0-beta.67' }, { job: 'launcher', hosted: FLOOR }]);
-  assert.equal(run.status, 0, run.stderr);
-  assert.deepEqual(publishes(run.events), ['publish c'], 'the launcher alone');
-  assert.ok(!run.events.some(event => / [ab]$/.test(event)), 'a and b, published by the publish job, are not asked about');
-  assert.ok(run.events.indexOf('pins c') < run.events.indexOf('publish c'));
-  assert.deepEqual(run.events.filter(event => /^(wait|verified) /.test(event)), ['wait c', 'verified c']);
-  assert.equal(run.receipts.c, 'passed');
-  assert.ok(run.stdout.includes(`hosted serves ${FLOOR}`));
-  assert.match(launcher().run, /npm publish "\.release\/packages\/\$archive" --ignore-scripts --access public --tag "\$tag" --provenance --registry=https:\/\/registry\.npmjs\.org\//, 'publish\'s flags, with the tag npm\'s dist-tags allow');
-});
-
-// npm's latest only moves forward. The launcher's latest is older than the held version here (the stub registry's default), or
-// npm has no launcher at all: the held archive goes out as latest, as publish would have published it, and nothing is warned.
-test('launcher-after-hosted, npm\'s latest older than the held version, or none: published under latest, with no warning', async () => {
-  for (const latest of [undefined, '0.4.37', '0.4.38-beta.1', null]) {
-    const [, run] = await publishRuns([{ hosted: '0.1.0-beta.67' }, { job: 'launcher', hosted: FLOOR, latest }]);
-    assert.equal(run.status, 0, run.stderr);
-    assert.deepEqual(run.npm, ['publish .release/packages/c.tgz --ignore-scripts --access public --tag latest --provenance --registry=https://registry.npmjs.org/'], String(latest));
-    assert.deepEqual(run.registryAsked, ['/-/package/@scope%2flauncher/dist-tags'], 'npm\'s dist-tags for the launcher, read once');
-    assert.deepEqual(warnings(run.stdout), []);
-    assert.equal(run.summary, '');
-    assert.equal(run.receipts.c, 'passed');
-  }
-});
-
-// beta.N held the launcher and its job failed; beta.N+1 then published its launcher as latest; a re-run of beta.N's job would
-// have published the older launcher with --tag latest and moved latest back, so a fresh `npx @parcha/agentrun` got the older CLI.
-test('launcher-after-hosted, npm\'s latest already newer (a re-run after a newer release): published under superseded with a warning, latest left alone', async () => {
-  for (const latest of ['0.4.40', '0.5.0']) {
-    const [, run] = await publishRuns([{ hosted: '0.1.0-beta.67' }, { job: 'launcher', hosted: FLOOR, latest }]);
-    assert.equal(run.status, 0, run.stderr);
-    assert.deepEqual(run.npm, ['publish .release/packages/c.tgz --ignore-scripts --access public --tag superseded --provenance --registry=https://registry.npmjs.org/'], 'one publish, under superseded, and no dist-tag command');
-    assert.deepEqual(publishes(run.events), ['publish c']);
-    assert.deepEqual(run.events.filter(event => /^(wait|verified) /.test(event)), ['wait c', 'verified c'], 'verified on the registry as any publish is');
-    assert.equal(run.receipts.c, 'passed');
-    const line = `npm's latest @scope/launcher is ${latest}, newer than 0.4.38; 0.4.38 is published under the superseded tag so latest stays on ${latest}.`;
-    assert.deepEqual(warnings(run.stdout), [line]);
-    assert.ok(run.summary.includes(`- ${line}`), 'and in the step summary');
-  }
-});
-
-test('launcher-after-hosted, npm\'s dist-tags unreadable: nothing is published and the job fails saying why', async () => {
-  const [, run] = await publishRuns([{ hosted: '0.1.0-beta.67' }, { job: 'launcher', hosted: FLOOR, latest: 503 }]);
-  assert.equal(run.status, 1);
-  assert.deepEqual(run.npm, [], 'npm is never asked to publish');
-  assert.deepEqual(publishes(run.events), []);
-  assert.equal(run.registryAsked.length, 4, 'a few bounded tries');
-  const why = /^npm's dist-tags for @scope\/launcher could not be read \(HTTP 503, after 4 tries\), so 0\.4\.38 was not published: without them it can't tell whether latest is newer\.$/m;
-  assert.match(run.stderr, why);
-  assert.ok(run.stdout.split('\n').some(line => line.startsWith('::error::') && why.test(line.slice('::error::'.length))), run.stdout);
-  assert.match(run.summary, /could not be read \(HTTP 503, after 4 tries\)/);
-});
-
-test('the publish step itself is unchanged: every package goes out as latest, and npm\'s dist-tags are not read', async () => {
-  const { status, stderr, npm, registryAsked } = await publish({ latest: '0.5.0' });
-  assert.equal(status, 0, stderr);
-  assert.deepEqual(npm, ['a', 'b', 'c'].map(pkg => `publish .release/packages/${pkg}.tgz --ignore-scripts --access public --tag latest --provenance --registry=https://registry.npmjs.org/`));
-  assert.deepEqual(registryAsked, []);
-});
-
-test('launcher-after-hosted, already published (a re-run after it passed once): skipped, without asking hosted', async () => {
-  const [, first, again] = await publishRuns([{ hosted: '0.1.0-beta.67' }, { job: 'launcher', hosted: FLOOR }, { job: 'launcher', hosted: '0.1.0-beta.67' }]);
+test('a re-run after the launcher went out at next skips it as published, without asking hosted', async () => {
+  const [first, again] = await publishRuns([{ hosted: 404 }, { hosted: FLOOR }]);
   assert.equal(first.status, 0, first.stderr);
   assert.equal(again.status, 0, again.stderr);
-  assert.deepEqual(publishes(again.events), [], 'not published twice');
-  assert.deepEqual(again.events, ['exists c'], 'the registry already holds its bytes (--allow-absent)');
+  assert.deepEqual(again.npm, [], 'a version is never published twice; an npm owner moves latest');
   assert.deepEqual(again.asked, []);
   assert.ok(again.stdout.includes('Verified existing c'));
-});
-
-test('launcher-after-hosted, re-run after hosted repins: the second try publishes the launcher alone', async () => {
-  const [publishRun, below, repinned] = await publishRuns([{ hosted: '0.1.0-beta.67' }, { job: 'launcher', hosted: '0.1.0-beta.67' }, { job: 'launcher', hosted: '0.1.0-beta.68' }]);
-  assert.equal(publishRun.status, 0);
-  assert.equal(below.status, 1);
-  assert.equal(repinned.status, 0, repinned.stderr);
-  assert.deepEqual(publishes(repinned.events), ['publish c']);
-  assert.equal(repinned.receipts.c, 'passed');
-});
-
-test('launcher-after-hosted publishes nothing it is not handed, and stops on other bytes under the held version', async () => {
-  const none = await publish({ job: 'launcher', HELD: '' });
-  assert.equal(none.status, 1);
-  assert.deepEqual(publishes(none.events), []);
-  const [, mismatch] = await publishRuns([{ hosted: '0.1.0-beta.67' }, { job: 'launcher', MISMATCH: 'c' }]);
-  assert.equal(mismatch.status, 1);
-  assert.deepEqual(publishes(mismatch.events), []);
-  assert.match(mismatch.stderr, /the registry check of c stopped it \(exit 1\)/);
+  assert.deepEqual(warnings(again.stdout), []);
 });

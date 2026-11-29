@@ -113,17 +113,12 @@ export async function installRegistryConsumer(consumer, { requested, root, regis
 // A canary from main, published under npm's `canary` dist-tag: <core>-canary.<run>.g<sha7>, one suffix on every package of the plan.
 const CANARY = /^\d+\.\d+\.\d+(-canary\.\d+\.g[0-9a-f]{7,40})$/;
 
-/** Verifies the registry holds the plan's exact bytes for `selected` (a release package's directory, or `all`); `all` then waits
- *  for both packuments of each and installs them in a clean consumer. `except` (with `all` only) names packages it leaves out of
- *  all of that, the ones the publish step held; the receipt says which. */
-export async function verifyPublished(root, selected, { allowAbsent = false, canary = false, except = [], fetchImpl = fetch, wait, now, install = installRegistryConsumer } = {}) {
+export async function verifyPublished(root, selected, { allowAbsent = false, canary = false, fetchImpl = fetch, wait, now } = {}) {
   assert.ok([...releasePackages, 'all'].includes(selected));
   assert.ok(!allowAbsent || selected !== 'all', 'Absence probes select exactly one package');
-  assert.ok(selected === 'all' || except.length === 0, '--except leaves packages out of --package all only');
-  assert.ok(except.every(directory => releasePackages.includes(directory)), `--except names release packages, not ${except.join(', ')}`);
   const receiptPath = join(root, `.release/published-${selected}.json`);
   await mkdir(join(root, '.release'), { recursive: true });
-  const receipt = { status: 'running', startedAt: new Date().toISOString(), packages: [], cleanRegistryInstall: false, ...(except.length ? { except } : {}) };
+  const receipt = { status: 'running', startedAt: new Date().toISOString(), packages: [], cleanRegistryInstall: false };
   await writeFile(receiptPath, JSON.stringify(receipt, null, 2) + '\n');
   try {
     const plan = JSON.parse(await readFile(join(root, '.release/release-plan.json'), 'utf8'));
@@ -145,8 +140,7 @@ export async function verifyPublished(root, selected, { allowAbsent = false, can
     }
     assert.ok(suffixes.size <= 1, `a canary plan has one canary suffix on every package, not ${[...suffixes].join(', ')}`);
     const results = [];
-    const installed = plan.packages.filter(pkg => !except.includes(pkg.directory));
-    for (const pkg of selected === 'all' ? installed : plan.packages.filter(pkg => selected === pkg.directory)) {
+    for (const pkg of plan.packages.filter(pkg => selected === 'all' || selected === pkg.directory)) {
       const metadataResponse = await registryResponse(`${plan.registry}${encodeURIComponent(pkg.name)}/${pkg.version}`, { fetchImpl, wait, now, retryNotFound: !allowAbsent });
       if (allowAbsent && metadataResponse.status === 404) {
         receipt.status = 'absent';
@@ -168,15 +162,15 @@ export async function verifyPublished(root, selected, { allowAbsent = false, can
       results.push({ name: pkg.name, version: pkg.version, sha256: pkg.sha256, status: 'matched' });
     }
     if (selected === 'all') {
-      receipt.registryVisible = await waitForRegistryVersions(plan.registry, installed, { fetchImpl, wait, now });
+      receipt.registryVisible = await waitForRegistryVersions(plan.registry, plan.packages, { fetchImpl, wait, now });
       const consumer = await mkdtemp(join(tmpdir(), 'agentrun-registry-consumer-'));
       try {
         // The Pi packages are peers of @parcha/agentrun-serve (pi-ai, pi-durable, chord) and of pi-browser: a host supplies
         // them, so the consumer does, at the versions the repository's lockfile holds.
         const rootLock = JSON.parse(await readFile(join(root, 'package-lock.json'), 'utf8'));
         const peers = ['@earendil-works/pi-coding-agent', '@earendil-works/pi-agent-core', '@earendil-works/pi-tui', '@earendil-works/pi-ai', '@earendil-works/pi-durable', '@earendil-works/chord', 'typebox'].map(name => { const version = rootLock.packages?.[`node_modules/${name}`]?.version; assert.ok(version, `the lockfile holds no ${name}`); return `${name}@${version}`; });
-        const lock = await install(consumer, { requested: [...installed.map(pkg => `${pkg.name}@${pkg.version}`), ...peers], root, registry: plan.registry });
-        for (const pkg of installed) assert.equal(lock.packages[`node_modules/${pkg.name}`].integrity, pkg.integrity, 'Installed archive integrity mismatch');
+        const lock = await installRegistryConsumer(consumer, { requested: [...plan.packages.map(pkg => `${pkg.name}@${pkg.version}`), ...peers], root, registry: plan.registry });
+        for (const pkg of plan.packages) assert.equal(lock.packages[`node_modules/${pkg.name}`].integrity, pkg.integrity, 'Installed archive integrity mismatch');
         await writeFile(join(consumer, 'deny-network.mjs'), `import net from 'node:net'; import http from 'node:http'; import https from 'node:https'; import {syncBuiltinESMExports} from 'node:module';
     const deny=()=>{throw new Error('Networking prohibited in registry smoke tests');};
     globalThis.fetch=deny;net.Socket.prototype.connect=deny;http.request=deny;http.get=deny;https.request=deny;https.get=deny;syncBuiltinESMExports();\n`);
@@ -202,26 +196,17 @@ export async function verifyPublished(root, selected, { allowAbsent = false, can
 
 /** The command's arguments (`argv` as process.argv): `--package <directory|all>`, then `--allow-absent` and `--canary` in any
  *  order, each at most once (--canary: the plan is a canary from main, not a release), or `--pins` alone (wait for the release
- *  packages one package pins; see waitForPins). With `all`, `--except "<directories>"` (space- or comma-separated, empty for
- *  none) leaves those packages out. Anything else throws the usage line. */
+ *  packages one package pins; see waitForPins). Anything else throws the usage line. */
 export function commandArgs(argv) {
-  const usage = 'Usage: node scripts/verify-published.mjs --package dsl|jev|pi-browser|serve|all [--allow-absent] [--canary] [--except "<directories>"] | --package <one> --pins';
-  let flags = argv.slice(4);
-  let except = [];
-  const exceptAt = flags.indexOf('--except');
-  if (exceptAt !== -1) {
-    assert.ok(argv[3] === 'all' && exceptAt + 1 < flags.length, usage);
-    except = flags[exceptAt + 1].split(/[\s,]+/).filter(Boolean);
-    assert.ok(except.every(directory => releasePackages.includes(directory)), usage);
-    flags = flags.toSpliced(exceptAt, 2);
-  }
+  const usage = 'Usage: node scripts/verify-published.mjs --package dsl|jev|pi-browser|serve|all [--allow-absent] [--canary] | --package <one> --pins';
+  const flags = argv.slice(4);
   const pins = flags.length === 1 && flags[0] === '--pins' && argv[3] !== 'all';
   assert.ok(argv[2] === '--package' && argv.length >= 4 && (pins || (flags.every(flag => ['--allow-absent', '--canary'].includes(flag)) && new Set(flags).size === flags.length)), usage);
-  return { selected: argv[3], allowAbsent: flags.includes('--allow-absent'), canary: flags.includes('--canary'), pins, except };
+  return { selected: argv[3], allowAbsent: flags.includes('--allow-absent'), canary: flags.includes('--canary'), pins };
 }
 
 if (isMain(import.meta)) {
-  const { selected, allowAbsent, canary, pins, except } = commandArgs(process.argv);
+  const { selected, allowAbsent, canary, pins } = commandArgs(process.argv);
   const root = resolve(dirname(fileURLToPath(import.meta.url)), '..');
   if (pins) {
     try {
@@ -232,11 +217,11 @@ if (isMain(import.meta)) {
       process.exitCode = 1;
     }
   } else try {
-    const result = await verifyPublished(root, selected, { allowAbsent, canary, except });
+    const result = await verifyPublished(root, selected, { allowAbsent, canary });
     if (result.status === 'absent') {
       console.log(`Registry confirms ${selected} is absent at the release version.`);
       process.exitCode = 3;
-    } else console.log(`Published ${selected}: exact verified bytes${selected === 'all' ? ' and clean registry installation' : ''} passed${except.length ? `, without ${except.join(', ')}` : ''}.`);
+    } else console.log(`Published ${selected}: exact verified bytes${selected === 'all' ? ' and clean registry installation' : ''} passed.`);
   } catch (error) {
     console.error(error instanceof Error ? error.message : 'Registry verification failed');
     process.exitCode = 1;
