@@ -903,6 +903,18 @@ test("an asking start reads no other run, however many its agent has named: its 
   assert.deepEqual((await runLearningNamesOf(store.settings, "a1")).map((one) => one.run), [run.id, ...seeded], "the start is named newest, every name before it as it was");
 });
 
+test("50 asking starts at once on a store whose every settings call takes a round trip (a networked store's): every one is named, none refused", async () => {
+  const store = await freshStore();
+  // Each settings call waits 2 ms before it reaches the store, so the starts' reads and writes overlap as they do over a
+  // network: starts that read one row and then write it would each read it before any wrote it.
+  const settings = new Proxy(store.settings, { get: (target, k) => (typeof target[k] === "function" ? async (...args) => (await new Promise((resolve) => setTimeout(resolve, 2)), target[k](...args)) : target[k]) });
+  const slow = new Proxy(store, { get: (target, key) => (key === "settings" ? settings : Reflect.get(target, key)) });
+  const ids = Array.from({ length: 50 }, (_, i) => `run-${String(i).padStart(2, "0")}`);
+  const starts = await Promise.all(ids.map((id, i) => startRun(slow, learningDeps({ newRunId: () => id }), entryOf(), { ...ASKS, learning: { settings: { compile_after: i + 1 } } }).then(() => "made", (error) => `refused: ${error.message}`)));
+  assert.deepEqual(starts.filter((one) => one !== "made"), [], "none refused");
+  assert.deepEqual((await runLearningNamesOf(store.settings, "a1")).map((one) => one.run).sort(), ids, "every start is named");
+});
+
 test("startRun refuses a learning object on a trigger's start and on a workflow revision, 422 at learning, before anything is stored: no run, no name of one", async () => {
   const store = await freshStore();
   const refusedAt = async (start, said) => {
