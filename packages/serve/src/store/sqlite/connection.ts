@@ -18,6 +18,10 @@ export type { Params, Statement, StatementResult } from "./worker.js";
 export const DEFAULT_TRANSACTION_DEADLINE_MS = 10_000;
 /** How long a connection waits for another process's lock on the store file by default (its open's busyTimeoutMs). */
 export const DEFAULT_BUSY_TIMEOUT_MS = 10_000;
+/** A lease transaction's whole bound from its call (TransactionOptions.lease): the wait for the write lock, its statements
+ *  and its commit. As Postgres's LEASE_DEADLINE_MS: a renew that cannot land in it has failed before the runner's next
+ *  tick, with the lease's margin still ahead. */
+export const SQLITE_LEASE_DEADLINE_MS = 8_000;
 /** The interactive transactions open in this process, on any of its connections: each with where it was opened and when
  *  it began. A transaction's StoreDeadline, and a begin's StoreBusy, name them in their stack (never their message, which
  *  an answer may carry), so a log says who held the store: the deadline's own transaction, or another of this process's
@@ -86,8 +90,11 @@ export interface TransactionOptions {
   /** A claim's renew: on Postgres it runs on the store's own lease connection, never waiting for a client behind the pool's
    *  other work (a runner's loops' commits), so a busy runner still renews within its lease, and all of it, connect to
    *  commit, within 8 s of its call (LEASE_DEADLINE_MS, from the call whatever `fromCall` says), so a renew on a
-   *  connection gone silent has failed before the runner's next tick, which renews on a fresh one. SQLite's one
-   *  connection has no pool and never goes silent: there it changes nothing. */
+   *  connection gone silent has failed before the runner's next tick, which renews on a fresh one. On SQLite it runs on a
+   *  second connection to the same file (Connection's lease connection), never behind this connection's queue: it waits
+   *  only for the write that holds the database's lock when it is asked, not for a read, and the calls queued here wait
+   *  for it; all of it within SQLITE_LEASE_DEADLINE_MS of its call. An in-memory database has one connection: there it
+   *  takes its turn. */
   readonly lease?: boolean;
 }
 
@@ -203,6 +210,16 @@ export class Connection implements SqliteDatabase, StoreConnection {
   #lost: StoreWorkerLost | undefined;
   /** The connection's own wait for another process's write lock (its open's busyTimeoutMs). */
   #busyTimeoutMs = 0;
+  /** The file it opened, which its lease connection opens too. */
+  #file = "";
+  /** Its lease connection (TransactionOptions.lease), opened at the first lease transaction; undefined when none is open
+   *  (an open that failed is tried again at the next). */
+  #lease: Promise<Connection | undefined> | undefined;
+  /** This is a lease connection: its own lease transactions run on it. */
+  #isLease = false;
+  /** The lease transactions under way on the lease connection: the next call of this connection's queue waits for them,
+   *  so the lease connection takes the write lock as soon as the one holding it lets go. */
+  readonly #leasing = new Set<Promise<unknown>>();
 
   private constructor(worker: Worker) {
     this.#worker = worker;
@@ -242,6 +259,7 @@ export class Connection implements SqliteDatabase, StoreConnection {
     try {
       await connection.#send({ op: "open", file, busyTimeoutMs, owner });
       connection.#busyTimeoutMs = busyTimeoutMs;
+      connection.#file = file;
       // Opened, the file exists: its real path names it.
       connection.#where = whereOf(file);
     } catch (error) {
@@ -262,13 +280,63 @@ export class Connection implements SqliteDatabase, StoreConnection {
     });
   }
 
-  /** Runs `work` when every call queued before it has answered. */
+  /** Runs `work` when every call queued before it has answered, and no lease transaction is under way (#leasing). */
   #queued<T>(work: () => Promise<T>): Promise<T> {
     if (this.#lost) return Promise.reject(this.#lost);
     if (this.#closed) return Promise.reject(new StoreClosed());
-    const run = this.#tail.then(work, work);
+    const turn = async () => {
+      while (this.#leasing.size > 0) await Promise.allSettled([...this.#leasing]);
+      return work();
+    };
+    const run = this.#tail.then(turn, turn);
     this.#tail = run.catch(() => undefined);
     return run;
+  }
+
+  /** The lease connection: a second connection to this one's file, with its busy wait, opened once. Undefined when it
+   *  cannot open (the lease transaction then takes its turn here). */
+  #leaseConnection(): Promise<Connection | undefined> {
+    this.#lease ??= Connection.open(this.#file, { busyTimeoutMs: this.#busyTimeoutMs }).then(
+      (lease) => {
+        lease.#isLease = true;
+        return lease;
+      },
+      () => {
+        this.#lease = undefined;
+        return undefined;
+      },
+    );
+    return this.#lease.then((lease) => {
+      // A lease connection whose worker was lost is let go, and a fresh one opened.
+      if (lease === undefined || lease.#lost === undefined) return lease;
+      this.#lease = undefined;
+      return this.#leaseConnection();
+    });
+  }
+
+  /** A lease transaction (TransactionOptions.lease) on the lease connection, within SQLITE_LEASE_DEADLINE_MS of its call. */
+  async #onLease<T>(callback: (transaction: Tx) => Promise<T>, options: TransactionOptions): Promise<T> {
+    if (this.#lost) throw this.#lost;
+    if (this.#closed) throw new StoreClosed();
+    // This connection's queue waits from the call, the lease connection's first open included: a claim queued here after
+    // the renew never takes the lock first.
+    let settle!: () => void;
+    const leasing = new Promise<void>((resolve) => (settle = resolve));
+    this.#leasing.add(leasing);
+    const done = () => {
+      this.#leasing.delete(leasing);
+      settle();
+    };
+    try {
+      const lease = await this.#leaseConnection();
+      if (!lease || this.#closed) {
+        done();
+        return await this.transaction(callback, { ...options, lease: false });
+      }
+      return await lease.transaction(callback, { ...options, lease: false, fromCall: true, deadlineMs: Math.min(options.deadlineMs ?? SQLITE_LEASE_DEADLINE_MS, SQLITE_LEASE_DEADLINE_MS) });
+    } finally {
+      done();
+    }
   }
 
   #stmt(sql: string, params: readonly SqliteValue[], mode: Mode, busyMs?: number): Promise<unknown> {
@@ -366,7 +434,10 @@ export class Connection implements SqliteDatabase, StoreConnection {
    *  waits for it, so the callback awaits nothing but its own statements (no model or tool call inside), and a transaction
    *  still open `deadlineMs` after it began is rolled back and rejects with StoreDeadline: a later statement of its callback
    *  is refused, and the calls behind it go on. */
-  transaction<T>(callback: (transaction: Tx) => Promise<T>, { full = false, read = false, deadlineMs = DEFAULT_TRANSACTION_DEADLINE_MS, fromCall = false }: TransactionOptions = {}): Promise<T> {
+  transaction<T>(callback: (transaction: Tx) => Promise<T>, options: TransactionOptions = {}): Promise<T> {
+    // A renew's (`lease`): on the lease connection, never behind this one's queue; an in-memory database has no second.
+    if (options.lease && !this.#isLease && !inMemory(this.#file)) return this.#onLease(callback, options);
+    const { full = false, read = false, deadlineMs = DEFAULT_TRANSACTION_DEADLINE_MS, fromCall = false } = options;
     // `fromCall`: the deadline's end, counted from now (the queue's wait inside it); else counted from the begin.
     const until = fromCall ? Date.now() + deadlineMs : undefined;
     // Where it was asked for: a deadline or a busy begin names it (holderNamed).
@@ -459,21 +530,27 @@ export class Connection implements SqliteDatabase, StoreConnection {
     return Promise.race([run, queuedPast]).finally(() => clearTimeout(waitTimer));
   }
 
-  /** Waits for every call queued before it, closes the connection (and the owner lock) and ends the worker. */
+  /** Waits for every call queued before it, closes the connection (and the owner lock) and ends the worker, and its lease
+   *  connection's. */
   async close(): Promise<void> {
     if (this.#closed) return;
-    // A worker already lost has nothing left to close.
-    if (this.#lost) {
-      this.#closed = true;
-      return;
-    }
-    const last = this.#queued(async () => this.#send({ op: "close" }));
-    this.#closed = true;
+    const lease = this.#lease;
     try {
-      await last;
+      // A worker already lost has nothing left to close.
+      if (this.#lost) {
+        this.#closed = true;
+        return;
+      }
+      const last = this.#queued(async () => this.#send({ op: "close" }));
+      this.#closed = true;
+      try {
+        await last;
+      } finally {
+        this.#closing = true;
+        await this.#worker.terminate();
+      }
     } finally {
-      this.#closing = true;
-      await this.#worker.terminate();
+      await (await lease)?.close();
     }
   }
 }

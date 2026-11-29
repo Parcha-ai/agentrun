@@ -1336,6 +1336,9 @@ export function startRunner(options: RunnerOptions): Runner {
     try {
       const free = loops - runs.size - replaced.size;
       if (free <= 0) return;
+      // A late deadline's renew on its way (revive): its run's lease ran out, so this poll could claim it (and give it back
+      // as a run this runner holds, moving its epoch past the renew's). The next poll, after the answer, claims.
+      if ([...runs.values()].some((held) => held.fence.reviving)) return;
       if (!(await gateOpen(false))) return;
       // By count alone, one store call claims the batch, each run at its own epoch + 1 (store.runs.claimMany): filling 300
       // loops, or taking a dead runner's runs over, is one transaction, not 300. By memory, each run that fits is claimed
