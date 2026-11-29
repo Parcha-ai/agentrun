@@ -1,8 +1,9 @@
 // `password: <value>` (a colon, the value unquoted) with prose after it on the same line, as a person types it in chat:
 // the value is cut, as it is at its line's end, after `=` or quoted. The colon's bare value is read there only under a
 // name the rules already call a secret's, and only when it has a value's shape (8 characters or more, a digit or a
-// symbol in it, no code name) and ends at a blank or at sentence punctuation. Prose that names a password (`password:
-// required for login`) and code (`{password: x}`) stay uncut. Every value is synthetic, made fresh.
+// symbol in it, no code name; or letters alone, a capital first and a hump in them, that one sentence mark ends) and
+// ends at a blank or at sentence punctuation. Prose that names a password (`password: required for login`, `password:
+// required! Please`) and code (`{password: x}`) stay uncut. Every value is synthetic, made fresh.
 import assert from "node:assert/strict";
 import { randomBytes } from "node:crypto";
 import { test } from "node:test";
@@ -36,9 +37,10 @@ for (const [name, make] of CUT) {
   });
 }
 
-// A value of letters alone with a hump (a lower-case letter right before a capital, `CopperLumen`) that one sentence
-// mark ends (`!`, `?`, `.` or `,`): the mark ends the sentence, so the word before it is the colon's value, cut, and the
-// mark stays. A word with no hump (`required!`, `Expired.`, `FORGOTTEN?`) is prose's, kept (below).
+// A value of letters alone, a capital first and a hump in it (a lower-case letter right before a capital, `CopperLumen`),
+// that one sentence mark ends (`!`, `?`, `.` or `,`): the word before the mark is the colon's value, cut, and the mark
+// stays. A word with no hump (`required!`, `Expired.`, `FORGOTTEN?`) is prose's, and a variable's name (`apiToken.`)
+// code's: kept (below).
 const humped = () => {
   const word = () => [...randomBytes(6)].map((b, i) => String.fromCharCode((i === 0 ? 65 : 97) + (b % 26))).join("");
   return `${word()}${word()}`;
@@ -84,6 +86,7 @@ const KEPT = [
   ["a capitalized word then !", "Password: Required! Please try again"],
   ["a word in capitals then ?", "token: FORGOTTEN? then reset it"],
   ["a word then ,, no hump", "Password: mandatory, then the next field"],
+  ["code: a variable's name in prose, then .", "token: apiToken. Then refresh it"],
 ];
 for (const [name, text] of KEPT) {
   test(`${name}: kept whole (${JSON.stringify(text)})`, async () => {
