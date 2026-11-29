@@ -113,6 +113,8 @@ export function createClient({ fetch: f = globalThis.fetch.bind(globalThis), bas
       const wait = restartWait(++restarts, res, e.retry_after_ms);
       if (Date.now() + wait - since > RESTART_BUDGET_MS) break;
       await sleep(wait, signal);
+      // A wait in a suspended tab ends late: past the budget, this 503 is the answer.
+      if (Date.now() - since > RESTART_BUDGET_MS) break;
     }
     if (!res.ok) {
       if (res.status === 401 && !SIGNING_IN.has(path)) onSignedOut?.();

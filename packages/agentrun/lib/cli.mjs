@@ -358,7 +358,8 @@ async function request(client, { method, path, headers, body, type, signal, retr
         const wait = Math.max(retryAfterHeader(response), namedWaitOf(bytes), Math.min(RESTART_STEP_MS, backoff(++restarts)));
         if (Date.now() + wait - since <= RESTART_BUDGET_MS) {
           await pauseOrAbort(wait, signal);
-          continue;
+          // A wait in a suspended process ends late: past the budget, this 503 is the answer.
+          if (Date.now() - since <= RESTART_BUDGET_MS) continue;
         }
       }
       const again = retryable ? retryAfterOf(response, bytes) : undefined;

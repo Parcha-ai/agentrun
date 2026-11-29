@@ -188,8 +188,16 @@ export class AgentRun {
       try {
         response = await this.#follow(x, signal);
         this.#reached = true;
-        // A 503 that may be tried again is read whole too: its error says whether the server is restarting.
-        if (response.ok ? !x.streamed : x.retryable && response.status === 503) response = await whole(response);
+        if (response.ok && !x.streamed) response = await whole(response);
+        // A 503 that may be tried again is read whole too: its error says whether the server is restarting. One whose
+        // body never comes is tried again as any 503 is, on its status and Retry-After.
+        else if (!response.ok && x.retryable && response.status === 503) {
+          const head = response;
+          response = await whole(head).catch((error: unknown) => {
+            if (x.signal?.aborted || late()) throw error;
+            return new Response(null, { status: head.status, statusText: head.statusText, headers: head.headers });
+          });
+        }
       } catch (error) {
         if (x.signal?.aborted) throw x.signal.reason;
         if (error instanceof AgentRunError) throw error;
@@ -207,10 +215,11 @@ export class AgentRun {
       if (x.retryable && response.status === 503 && restarting(await errorOf(response))) {
         restartSince ??= Date.now();
         const wait = restartWait(++restarts, retryAfterOf(response));
-        // Past the budget, the 503 is the call's outcome.
+        // Past the budget, the 503 is the call's outcome: before the wait, and after it too (a wait in a suspended
+        // process ends late).
         if (Date.now() + wait - restartSince <= RESTART_BUDGET_MS) {
           await pause(Math.min(wait, Math.max(1, deadline - Date.now())), x.signal);
-          continue;
+          if (Date.now() - restartSince <= RESTART_BUDGET_MS) continue;
         }
       } else if (x.retryable && RETRIABLE.has(response.status) && tries <= this.maxRetries && retryAfterOf(response) <= MAX_RETRY_AFTER_MS) {
         const floor = retryAfterOf(response);
