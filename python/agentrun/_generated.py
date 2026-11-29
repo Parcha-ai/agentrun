@@ -1931,8 +1931,14 @@ class AgentToolsItem(_AgentToolsItemRequired, total=False):
     ceiling: str
 
 
-class AgentLearning(TypedDict):
+class _AgentLearningRequired(TypedDict):
+    on: bool
+
+
+class AgentLearning(_AgentLearningRequired, total=False):
     pending: int
+    reason: Literal["learning_off"]
+    message: str
 
 
 class _AgentMcpPinValueRequired(TypedDict):
@@ -2571,8 +2577,14 @@ class GetAgentResponseToolsItem(_GetAgentResponseToolsItemRequired, total=False)
     ceiling: str
 
 
-class GetAgentResponseLearning(TypedDict):
+class _GetAgentResponseLearningRequired(TypedDict):
+    on: bool
+
+
+class GetAgentResponseLearning(_GetAgentResponseLearningRequired, total=False):
     pending: int
+    reason: Literal["learning_off"]
+    message: str
 
 
 class _GetAgentResponseMcpPinValueRequired(TypedDict):

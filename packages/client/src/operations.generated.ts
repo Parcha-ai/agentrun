@@ -76,7 +76,10 @@ export type Agent = {
   revisions: number;
   archived_at: string | null;
   learning?: {
-    pending: number;
+    on: boolean;
+    pending?: number;
+    reason?: "learning_off";
+    message?: string;
   };
   mcp_pin?: Record<string, {
     tools: Array<{

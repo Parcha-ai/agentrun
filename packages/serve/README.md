@@ -5187,6 +5187,11 @@ turns learning off for every run it starts, whatever the agent says. A save ther
 learning kept as given and a warning in `warnings`, `{field: "definition.learning", reason: "not_allowed", message}`,
 saying the server's learning is off (`--learning`, `AGENTRUN_SERVE_LEARNING`) and its runs learn nothing until it is on.
 
+An agentic agent that asks to learn says so on its view (`GET /v2/agents`, `GET /v2/agents/{id}`), in `learning`, while
+`definition.learning` stays as saved: with the server's learning on, `{on: true, pending}`, `pending` how many of its
+learned workflow drafts wait for its owner's OK (left out when the count can't be read); off, `{on: false, reason:
+"learning_off", message}`, the message the save's warning words. An agent that doesn't ask to learn has no `learning`.
+
 A run can also ask for it at its start (`POST /v2/agents/{id}/runs`, the field `learning`):
 
 - `"use"`: the run starts from what its agent learned and keeps nothing (a held-out evaluation).
