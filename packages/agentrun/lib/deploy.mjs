@@ -338,16 +338,17 @@ const exitOf = (status, code) => (status === 409 && code === "agent_not_runnable
 /** Requests to one AgentRun (`base`, else the one every command finds), with its token (the CLI's custody: targetOf,
  *  clientOf): `call(method, path, body?, allow?)` answers `{status, value}`, or prints the refusal as every command does
  *  (clientOf's refused) and stops with its exit code. A server not reached is exit 1 here: 3 is a package not
- *  runnable. `ask(method, path, body?)` is for a request the command carries on past: `{value}`, or `{why}` it got
- *  none (the status and the error's message, or the server not reached), nothing printed. */
+ *  runnable. `ask(method, path, body?, {ms}?)` is for a request the command carries on past: `{value}`, or `{why}` it
+ *  got none (the status and the error's message, or the server not reached, or no answer within `ms`, its body too),
+ *  nothing printed. */
 function remote(cli, values, env, io, base) {
   const target = cli.targetOf(base === undefined ? values : { ...values, "base-url": base }, env);
   const client = cli.clientOf(target, io);
-  const send = async (method, path, body) => {
+  const send = async (method, path, body, signal) => {
     let response;
     let bytes;
     try {
-      response = await client.fetch(path, { method, ...(body === undefined ? {} : { headers: { "content-type": "application/json" }, body: JSON.stringify(body) }) });
+      response = await client.fetch(path, { method, signal, ...(body === undefined ? {} : { headers: { "content-type": "application/json" }, body: JSON.stringify(body) }) });
       // The body's read too: an answer whose connection closes after its headers is a server not reached, as one that
       // never answered is.
       bytes = Buffer.from(await response.arrayBuffer());
@@ -363,8 +364,8 @@ function remote(cli, values, env, io, base) {
     }
     return { response, bytes, value };
   };
-  const ask = async (method, path, body) => {
-    const { response, value, unreached } = await send(method, path, body);
+  const ask = async (method, path, body, { ms } = {}) => {
+    const { response, value, unreached } = await send(method, path, body, ms === undefined ? undefined : AbortSignal.timeout(ms));
     if (unreached !== undefined) return { why: `not reached: ${unreached}` };
     // A 2xx with no JSON is no answer to read: an empty list read off it would be a guess.
     if (response.ok) return value === undefined && response.status !== 204 ? { why: `${response.status} with no JSON` } : { value };
@@ -426,17 +427,21 @@ const unmadeWhy = (base, trigger, said) => textOf(said.message) ?? `${base} did 
  *  token), or where the read fails in any way: the deploy goes on, naming no workspace. */
 async function workspaceOf(to) {
   if (!(await servesCaller(to.base))) return null;
-  const { value } = await to.ask("GET", "/caller");
+  const { value } = await to.ask("GET", "/caller", undefined, { ms: OPTIONAL_READ_MS });
   return callerIn(value)?.workspace ?? null;
 }
 
 /** ` in the workspace "NAME" (ID)` for a named workspace (its id once, where it is its name too), else nothing. */
 const inWorkspace = (workspace) => (workspace ? ` in the workspace "${workspace.name}"${workspace.id === workspace.name ? "" : ` (${workspace.id})`}` : "");
 
+/** How long a read the deploy can do without (the caller's workspace, the console page) may take, its answer's body
+ *  too: past it the deploy goes on without it. */
+const OPTIONAL_READ_MS = 5_000;
+
 /** The agent's console page as the target answers it (GET /agents/{id} `console_url`), else null: a read that fails
  *  takes nothing back from a deploy already applied. */
 async function consoleUrlOf(to, agentId) {
-  const { value } = await to.ask("GET", `/agents/${enc(agentId)}`);
+  const { value } = await to.ask("GET", `/agents/${enc(agentId)}`, undefined, { ms: OPTIONAL_READ_MS });
   return typeof value?.console_url === "string" ? value.console_url : null;
 }
 
@@ -693,9 +698,10 @@ async function deploy(ctx) {
   for (const [name, said] of setUp) if (said.made && !there.has(name) && kindOf.has(name)) say(io, `Trigger ${name} (${kindOf.get(name)}) set up by ${to.base}${said.enabled === false ? ", off" : ""}.`);
   if (unmade.length) say(io, `Not made on ${to.base} yet: ${unmade.join(", ")}. Until they are, the lock names no package, so the next deploy applies again (keeping the revision when nothing else changed).`);
   say(io, `Deployed ${template.name} to ${to.base}${inWorkspace(workspace)}: the agent ${applied.agent_id}, revision ${applied.revision_version} (${applied.agent_change}). Lock: ${from.lock.file}.`);
+  // The source's schedules first: a slow console read must not keep them firing beside the new agent's.
+  const code = from.kind === "agent" ? await sourceSchedules(io, from, values) : 0;
   const consoleUrl = await consoleUrlOf(to, applied.agent_id);
   if (consoleUrl) say(io, `Open it: ${consoleUrl}`);
-  const code = from.kind === "agent" ? await sourceSchedules(io, from, values) : 0;
   io.stdout.write(`${JSON.stringify({ status: "deployed", ...written, workspace, console_url: consoleUrl, revision_version: applied.revision_version, agent_change: applied.agent_change, template: template.id, warnings, ...(setUp.size ? { triggers_set_up: [...setUp.values()] } : {}) })}\n`);
   return code;
 }

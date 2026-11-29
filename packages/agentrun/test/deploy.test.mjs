@@ -31,7 +31,8 @@ const ours = (req) => req.url.startsWith("/v2/");
 
 /** A loopback proxy in front of `to` that records each API request's method and path: what a deploy sent. `answers`
  *  maps a path to the `{status, body}` the proxy answers it with itself, as another backend would; a path ending in `*`
- *  answers every GET under it. */
+ *  answers every GET under it. One with `hold` never answers: `hold(req)` is called, and the request waits until the
+ *  proxy closes. */
 async function recorder(t, to, answers = {}) {
   const seen = [];
   const target = new URL(to);
@@ -39,6 +40,7 @@ async function recorder(t, to, answers = {}) {
   const proxy = createServer((req, res) => {
     if (ours(req)) seen.push(`${req.method} ${req.url}`);
     const own = answers[req.url] ?? under(req);
+    if (own?.hold) return void own.hold(req);
     if (own) return res.writeHead(own.status, { "content-type": "application/json" }).end(JSON.stringify(own.body));
     const out = request({ host: target.hostname, port: target.port, path: req.url, method: req.method, headers: req.headers }, (answer) => {
       res.writeHead(answer.statusCode, answer.headers);
@@ -1338,4 +1340,34 @@ test("a caller or console read that fails never stops a deploy: the plan and the
   assert.ok(proxy.seen.includes(`GET /v2/agents/${answer.agent_id}`), proxy.seen.join("\n"));
   assert.doesNotMatch(done.err, /in the workspace|Open it:/);
   assert.equal((await b.api("GET", `/agents/${answer.agent_id}`)).status, 200);
+});
+
+test("a caller or console read that never answers holds a deploy a few seconds at most: --pause-source pauses the agent's schedules on its install before the console read, and the deploy ends with its answer, naming no workspace and no console page", { timeout: 180_000 }, async (t) => {
+  const { dir, env } = scratch();
+  const a = await server(t, dir, env, "a");
+  const b = await server(t, dir, env, "b");
+  const files = [["agent.md", AGENT({})], ["skills/check/SKILL.md", SKILL()]].map(([path, content]) => ({ path, encoding: "utf8", content }));
+  const imported = await a.api("POST", "/templates/import", { files });
+  assert.equal(imported.status, 201, JSON.stringify(imported.body));
+  const made = await a.api("POST", `/templates/${encodeURIComponent(imported.body.template.id)}/apply`, { parameters: {} });
+  assert.equal(made.status, 201, JSON.stringify(made.body));
+  const agentId = made.body.agent_id;
+  const daily = async () => (await a.api("GET", "/triggers")).body.triggers.find((one) => one.name === "daily" && (one.agent_id ?? one.target?.agent_id) === agentId);
+  assert.equal((await daily()).enabled, true);
+  // The schedule on A as the console read reaches the target: paused already.
+  let atConsoleRead;
+  const held = { hold: (req) => void (req.url.startsWith("/v2/agents/") && (atConsoleRead ??= daily().then((one) => one.enabled))) };
+  const proxy = await recorder(t, b.base, { "/v2/caller": held, "/v2/agents/*": held });
+  const started = Date.now();
+  const done = await cli(env, ["deploy", agentId, "--to", proxy.base, "--yes", "--pause-source", "--data", a.data], { AGENTRUN_API_KEY: b.token });
+  const took = Date.now() - started;
+  assert.equal(done.code, 0, done.err);
+  const answer = done.json();
+  assert.deepEqual([answer.status, answer.workspace, answer.console_url], ["deployed", null, null]);
+  assert.ok(proxy.seen.includes("GET /v2/caller") && proxy.seen.includes(`GET /v2/agents/${answer.agent_id}`), proxy.seen.join("\n"));
+  assert.match(done.err, /Paused daily/);
+  assert.equal(await atConsoleRead, false, "the schedule was paused before the console read");
+  assert.equal((await daily()).enabled, false);
+  assert.doesNotMatch(done.err, /in the workspace|Open it:/);
+  assert.ok(took < 60_000, `the deploy took ${took} ms`);
 });
