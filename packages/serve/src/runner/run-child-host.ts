@@ -26,8 +26,11 @@ import { putLiveViewer, dropLiveViewer } from "../browser-live.js";
 import { CALENDAR_EVENTS } from "../calendar/names.js";
 import { openCalendar } from "../calendar/address.js";
 import { openAccount } from "../email/account.js";
-import { harnessOf, planRecipeOf, recipeHarness } from "../harness-table.js";
+import { harnessOf, planRecipeOf, recipeHarness, HARNESS_MODULES_ENV, HARNESS_RECIPES_ENV, HARNESS_TABLE_ENV } from "../harness-table.js";
+import { materializeKeyOnlyRecipeInstall, NATIVE_HARNESS_INSTALL_ENV } from "../harness-recipe-public.js";
+import { nativeCredentialInstallation } from "../harness-credential-install.js";
 import { openHarnessKeys } from "../harness-keys.js";
+import { claimNativeCredential, nativeCredentialCurrent, verifyNativeCredentialClaim } from "./harness-credential.js";
 import { installDirOf, installForClaim, shareInstall } from "../harness-install.js";
 import { loadArchilSettings, noExecRegionOf } from "../archil-settings.js";
 import { handingBack, type PlanReader, planOf } from "../chatgpt-plan.js";
@@ -92,14 +95,16 @@ import { type SaveSlots, SERVER_SLOTS } from "../web-save.js";
 import { holdsEnv, noteHold } from "../web-holds.js";
 import { launchOnItsDisk, readLaunchBody, type RunLaunch } from "../run-launch.js";
 import { routedSubagentTiers, SUBAGENT_TOOL } from "./subagent.js";
-import type { AlsoRow, JournalReads, Store } from "../store/store.js";
+import type { AlsoRow, JournalReads, RunRow, Store } from "../store/store.js";
 import type { Tier } from "../model.js";
 import { sourceSyncOf } from "../source-sync/types.js";
+import { verifyPlacedProject } from "../source-sync/claim.js";
 import { sourceAuxiliaryAdmitter } from "../source-sync/auxiliary.js";
 import { beginSourceIO, type SourceIOReceipt } from "../source-sync/io.js";
 import type { ProjectCheckpoint, ProjectUncertain } from "../source-sync/checkpoints.js";
 import type { ClaimComputer } from "../workspace/computer-for-claim.js";
 import { attachedIn, type RunComputer, runTools, type RunTools } from "../workspace/run-tools.js";
+import { materializeSourceProject, sourceMaterializationPending } from "./source-materialization.js";
 import { ProjectHostGate } from "./project-host.js";
 import { runProjectCheckpoint } from "./project-checkpoint.js";
 import { reseededLaunchOf, roundWaitMsOf, runnerShown } from "./learning-reseed.js";
@@ -685,7 +690,7 @@ export function heldFor(deps: AdapterSpecDeps & { readonly sealKey: Buffer }, re
   const sealKey = deps.sealKey;
   const store = deps.store;
   const granted = ((revision.body as { tools?: unknown }).tools as readonly string[] | undefined) ?? [];
-  const admitAuxiliary = sourceAuxiliaryAdmitter(store, { data: deps.data, sealKey, env: deps.env, control: { ...deps.mountControl, ...(deps.makeArchilDisk ? { makeDisk: deps.makeArchilDisk } : {}) } });
+  const admitAuxiliary = sourceAuxiliaryAdmitter(store, { data: deps.data, sealKey, env: deps.env, kinds: deps.computerDeps?.kinds, keyTable: deps.computerDeps?.keyTable, control: { ...deps.mountControl, ...(deps.makeArchilDisk ? { makeDisk: deps.makeArchilDisk } : {}) } });
   // No hand-back on these readers: a plan they give the run's process is wrapped as it crosses (handed, below).
   const keys = { store, sealKey, env: deps.env, handBack: undefined, signal: undefined };
   const releases: (() => Promise<void> | void)[] = [() => bigs.close()];
@@ -699,7 +704,7 @@ export function heldFor(deps: AdapterSpecDeps & { readonly sealKey: Buffer }, re
   let projectFailed = false, projectReleased = false, projectClosing = false, projectCaptureDone = false;
   let projectRelease: Promise<void> | undefined;
   let projectCleanup: Promise<unknown> | undefined;
-  const projectOwns = async (settlingAudit = false): Promise<void> => {
+  const projectOwns = async (settlingAudit = false): Promise<RunRow> => {
     projectSignal.throwIfAborted();
     const row = await store.runs.get(claim.runId);
     // A never-waiting audit journals its Ask/cap as parked before terminalizing under this same claim. Only its
@@ -707,6 +712,7 @@ export function heldFor(deps: AdapterSpecDeps & { readonly sealKey: Buffer }, re
     const settlingParkedAudit = settlingAudit && launch.audit !== undefined && row?.state === "parked";
     if (!row || row.agentId !== run.agentId || row.revisionId !== run.revisionId || row.epoch !== claim.epoch || row.runner !== claim.runner || row.state !== "running" && !settlingParkedAudit)
       throw new ClaimRefused("This project checkpoint no longer holds its original run claim.");
+    return row;
   };
   const ownProject = async (settlingAudit = false): Promise<void> => {
     if (!projectGate) return;
@@ -767,6 +773,26 @@ export function heldFor(deps: AdapterSpecDeps & { readonly sealKey: Buffer }, re
   /** What the claim's learned first choice queued for its run's end (a check on its own key), run by its end-of-run step. */
   const atEnd = atRunEnd(log);
   const held: Held = {
+    verifyPlacedProject: (...args: unknown[]) => {
+      if (args.length) throw new ClaimRefused("A placement check accepts no arguments.");
+      if (projectReleased || projectClosing) throw new ClaimRefused("This claim's project resources are closing or released.");
+      const verify = async (): Promise<boolean> => {
+        const owns = async (): Promise<RunRow> => {
+          const row = await projectOwns();
+          if (await store.runs.heldAt(claim.runId) !== claim.epoch) throw new ClaimRefused("This placement check no longer holds its original run lease.");
+          return row;
+        };
+        const row = await owns(), selected = await store.agents.revision(run.revisionId);
+        if (!selected) throw new ClaimRefused("This claim's revision is unavailable.");
+        const moved = await verifyPlacedProject(store, row, selected, launch, {
+          data: deps.data, sealKey, env: deps.env, signal: projectSignal,
+          control: { ...deps.mountControl, ...(deps.makeArchilDisk ? { makeDisk: deps.makeArchilDisk } : {}) },
+        });
+        await owns();
+        return moved;
+      };
+      return projectGate ? projectGate.run(verify, false) : verify();
+    },
     projectCheckpoint: (...args: [AbortSignal?]) => {
       if (args.length > 1 || args[0] !== undefined && !(args[0] instanceof AbortSignal)) throw new ClaimRefused("A project checkpoint accepts only its cancellation signal.");
       if (!projectGate || !placed || !source) throw new ClaimRefused("This claim has no matching placed source project.");
@@ -957,9 +983,22 @@ export function heldFor(deps: AdapterSpecDeps & { readonly sealKey: Buffer }, re
     // vendor's under the same id since then runs its own binary, and a key bound to the first file never opens for it.
     // None for a held run its model kept from running: its agent never starts.
     harnessKeys: async (digest) => {
+      if (launch.harnessCredential) throw new ClaimRefused("This run accepts only its agent-scoped native credential.");
       const harness = launch.harness ?? (revision.body as { harness?: string }).harness;
       const recipe = harness === undefined || modelRefused ? undefined : planRecipeOf(deps.env, harness);
       return recipe?.keys.length && typeof digest === "string" ? openHarnessKeys(store, sealKey, { ...recipe, digest }) : {};
+    },
+    nativeHarnessCredential: async (...args: unknown[]) => {
+      if (args.length) throw new ClaimRefused("A native credential read accepts no arguments.");
+      if (projectReleased || projectClosing) throw new ClaimRefused("This run's resources are closing or released.");
+      if (!cut.carry) throw new ClaimRefused("This runner cannot redact its native provider credential.");
+      const read = async () => {
+        const opened = await claimNativeCredential(store, claim, launch, { data: deps.data, env: deps.env, sealKey });
+        cut.carry!(claim.runId, Object.values(opened));
+        if (projectReleased || projectClosing) throw new ClaimRefused("This run's resources are closing or released.");
+        return opened;
+      };
+      return projectGate ? projectGate.run(read, false) : read();
     },
     liveViewerPut: (handover) => putLiveViewer(store, sealKey, claim, handover),
     liveViewerDrop: (tag) => dropLiveViewer(store, claim, tag),
@@ -995,11 +1034,12 @@ export function heldFor(deps: AdapterSpecDeps & { readonly sealKey: Buffer }, re
         : await openRunWorkspace({ mode: 2, agentId: run.agentId, runId: claim.runId, archil: made, log });
       const say = typeof ask.say === "function" ? ask.say : undefined;
       const computeLedger = heldComputeLedger(ask.compute);
+      await sourceMaterializationPending(store, claim, launch);
       const got = await deps.computerForClaim(
         { runId: claim.runId, epoch: claim.epoch, claim, agentId: run.agentId, revisionId: run.revisionId, place: launch.place, ...(reads.incarnation ? { holder: { runner: claim.runner, incarnation: reads.incarnation } } : {}) } as never,
         store,
         {
-          ...deps.computerDeps, mode, noExec, workspace: ws.workspace, sealKey,
+          ...deps.computerDeps, mode, noExec, workspace: ws.workspace, sealKey, ...(launch.sourceProject?.materialization === "sync" ? { requiredFolder: "sync" as const } : {}),
           recordings: { folder: recordingsFolder(deps.data, run.agentId, claim.runId), say: (words: string) => say?.(cut(words)) },
           hadComputer: async () => (await ask.hadComputer()) === true,
           // The run's ledger, in its process: the claim's computers' time metered on it, priced by this runner's settings.
@@ -1015,6 +1055,14 @@ export function heldFor(deps: AdapterSpecDeps & { readonly sealKey: Buffer }, re
         } as never,
       );
       releases.push(() => ws.end());
+      // The computer let go by this runner at the claim's release too, before its folder: a process that crashed or broke
+      // its channel never calls its release. Idempotent with the process's own release and with its park (which keeps it).
+      const claimed = got as { release?: (why?: "ended") => Promise<void> } | undefined;
+      if (typeof claimed?.release === "function") releases.push(() => claimed.release!("ended"));
+      await materializeSourceProject(store, claim, launch, ws.workspace, got as ClaimComputer, {
+        data: deps.data, sealKey, env: deps.env, signal: projectSignal,
+        control: { ...deps.mountControl, ...(deps.makeArchilDisk ? { makeDisk: deps.makeArchilDisk } : {}) },
+      });
       // A Mode 2 computer that mounts the run's folder holds the disk's write delegation: what the claim's MCP files then
       // goes through it, attached here as the run's process attaches it. A failed attach leaves the MCP on the disk's file
       // API, which says in its answer that the file could not be saved.
@@ -1022,10 +1070,6 @@ export function heldFor(deps: AdapterSpecDeps & { readonly sealKey: Buffer }, re
         log(`the run's folder could not be attached for the MCP's files: ${(error as Error)?.message ?? String(error)}`);
         return undefined;
       });
-      // The computer let go by this runner at the claim's release too, before its folder: a process that crashed or broke
-      // its channel never calls its release. Idempotent with the process's own release and with its park (which keeps it).
-      const claimed = got as { release?: (why?: "ended") => Promise<void> } | undefined;
-      if (typeof claimed?.release === "function") releases.push(() => claimed.release!("ended"));
       if (projectGate) {
         projectComputer = got as ClaimComputer; projectWorkspace = ws.workspace; projectMode = mode; projectNoExec = noExec;
         const { syncProject: _sync, ...exposed } = got as ClaimComputer;
@@ -1213,7 +1257,14 @@ export async function staysInRunner(deps: Pick<AdapterSpecDeps, "store" | "data"
   // opened to a slot's user (the sign-in least of all), so where each run is a user of its own it is refused here. And a
   // plan-billed one's run that no person started (a schedule's, a trigger's) never runs on its owner's sign-in: only on
   // keys saved for its harness.
-  if (isolation.kind === "uid" && recipeHarness(deps.env ?? {}, harness)) throw new ClaimRefused(RECIPE_NEEDS_SERVER_USER);
+  if (isolation.kind === "uid" && recipeHarness(deps.env ?? {}, harness)) {
+    if (harness !== "antigravity" || launch.harnessCredential?.runtime !== "antigravity" || !deps.sealKey)
+      throw new ClaimRefused(RECIPE_NEEDS_SERVER_USER);
+    const row = await deps.store.runs.get(runId);
+    if (!row?.runner) throw new ClaimRefused(RECIPE_NEEDS_SERVER_USER);
+    await verifyNativeCredentialClaim(deps.store, { runId, runner: row.runner, epoch: row.epoch }, launch,
+      { data: deps.data, env: deps.env ?? {}, sealKey: deps.sealKey });
+  }
   await refuseRecipeTriggerRun(deps, harness, launch);
   if (runsInRunner(harness, launch)) return STAYS;
   if (launch.documents !== undefined) {
@@ -1398,7 +1449,7 @@ export function childLoop(options: ChildLoopsOptions, slots: Slots | undefined, 
         // run in this process reads it from its environment by name; none to a run that brings its own key, and none to a
         // run whose model sends no key (sendsNoModelKey: a held run its model kept from running, any run on a --faux runner,
         // a faux-pinned one).
-        const gatewayKey = savedGateway && !sendsNoModelKey(launch, claimEnv) ? (keyed ? {} : await savedModelKeys({ store: deps.store, sealKey: deps.sealKey, env: claimEnv }))[GATEWAY_KEY_ENV] || undefined : undefined;
+        const gatewayKey = savedGateway && !launch.harnessCredential && !sendsNoModelKey(launch, claimEnv) ? (keyed ? {} : await savedModelKeys({ store: deps.store, sealKey: deps.sealKey, env: claimEnv }))[GATEWAY_KEY_ENV] || undefined : undefined;
         const handed = (name: string): string | undefined => (name === GATEWAY_KEY_ENV && savedGateway ? gatewayKey : toProcess[name] || undefined);
         const keys = encode(SECRET_NAMES.flatMap((name) => {
           const value = handed(name);
@@ -1430,6 +1481,8 @@ export function childLoop(options: ChildLoopsOptions, slots: Slots | undefined, 
         // its exit nor this claim's release waits on a collector. Made inside the claim's cleanup, so nothing it waits on
         // can keep the slot.
         let traced: ReturnType<typeof tracePosts> | undefined;
+        let credentialTimer: NodeJS.Timeout | undefined, credentialReading: Promise<void> | undefined;
+        let credentialStopped = false;
         try {
           const tracing = await (options.tracing ?? genAiTracing()).catch(() => undefined);
           // Its agent is the one this runner reads from the store, never one the process posts; a read that fails is the
@@ -1454,6 +1507,19 @@ export function childLoop(options: ChildLoopsOptions, slots: Slots | undefined, 
           // The saved gateway's address and models go as plain variables (childEnv), and its mark says they are the saved one.
           // The server's keyless holds now (web-holds.ts), so the run's Web starts with them: hold data alone.
           const env = childEnv(claimEnv, keys, { ...extra, ...holdsEnv(), ...(savedGateway ? { [SAVED_GATEWAY_ENV]: "1" } : {}) });
+          if (launch.harnessCredential?.runtime === "antigravity") {
+            if (!deps.sealKey) throw new ClaimRefused("The native provider authorization is unavailable.");
+            const checked = await verifyNativeCredentialClaim(deps.store, claim, launch,
+              { data: deps.data, env: claimEnv, sealKey: deps.sealKey });
+            const installation = await nativeCredentialInstallation("antigravity", deps.data, claimEnv);
+            if (!("recipe" in installation) || !installation.recipe || installation.fingerprint !== checked.grant.fingerprint)
+              throw new ClaimRefused("The native harness installation changed.");
+            const descriptor = await materializeKeyOnlyRecipeInstall(deps.data, installation.recipe, loopDeps.signal);
+            await checked.fence();
+            await nativeCredentialCurrent(deps.store, launch);
+            for (const name of [HARNESS_MODULES_ENV, HARNESS_RECIPES_ENV, HARNESS_TABLE_ENV]) delete env[name];
+            env[NATIVE_HARNESS_INSTALL_ENV] = JSON.stringify(descriptor);
+          }
           const [program, ...rest] = argv;
           child = spawn(program!, rest, { stdio: ["ignore", "inherit", "inherit", "pipe", "pipe"], env, detached: true });
           exited = new Promise((resolve) => {
@@ -1523,13 +1589,27 @@ export function childLoop(options: ChildLoopsOptions, slots: Slots | undefined, 
             ...(loopDeps.releaseMarginMs === undefined ? {} : { releaseMarginMs: loopDeps.releaseMarginMs }),
           };
           const ended = channel.call("loop", "start", [init]) as Promise<LoopEnd>;
+          // Revocation never waits for the native model to volunteer another tool call or permission request.
+          let credentialReject: ((error: Error) => void) | undefined;
+          const revoked = new Promise<never>((_resolve, reject) => { credentialReject = reject; });
+          if (launch.harnessCredential) {
+            const check = () => {
+              if (credentialStopped || credentialReading) return;
+              credentialReading = nativeCredentialCurrent(deps.store, launch).catch(async () => {
+                credentialStopped = true;
+                await kill();
+                credentialReject?.(new ClaimRefused("This run's native provider credential was changed or revoked."));
+              }).finally(() => { credentialReading = undefined; });
+            };
+            credentialTimer = setInterval(check, 1_000); credentialTimer.unref(); check();
+          }
           // From here a command or a stop goes to the run's process, after its start on the channel.
           ready();
           const died = exited.then((how) => {
             throw Object.assign(new ChannelClosed(`the run's process exited (${how.signal ?? `code ${how.code}`}) before its loop ended`), { died: true });
           });
           try {
-            return (await Promise.race([ended, died])) as LoopEnd;
+            return (await Promise.race([ended, died, revoked])) as LoopEnd;
           } catch (error) {
             if (stopping?.kind === "claim-lost" || stopping?.kind === "shutdown") return { state: "interrupted" };
             // The run's process is gone with no end of its own written: thrown, so the runner writes the run's end, failed
@@ -1538,6 +1618,9 @@ export function childLoop(options: ChildLoopsOptions, slots: Slots | undefined, 
             throw error;
           }
         } finally {
+          credentialStopped = true;
+          clearInterval(credentialTimer);
+          await credentialReading;
           ready();
           // A process gone before it ended its trace: its spans end with the claim (after its own end, a no-op).
           await traced?.end("run-error");

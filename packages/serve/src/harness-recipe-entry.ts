@@ -11,6 +11,7 @@ import { HARNESS_KEYS_PAGE, harnessKeysSavedHere, keysLaid } from "./harness-key
 import { checkedOf, installHolds, loadRecipe, type Recipe, type RecipeArchive, recipeBinaryOf, recipeCheckLine, recipeInstall, recipeSignInLine, releaseFor, signedIn, signInHomeOf } from "./harness-recipe.js";
 import { acpEntryOf, type AcpEntryHost, type HarnessEntry } from "./harness-table.js";
 import { HarnessUnavailable } from "./provider.js";
+import { publicRecipeDefinition, publicRecipeInstallOf, verifyPublicRecipeInstall, type PublicRecipeInstall } from "./harness-recipe-public.js";
 
 /** A recipe with a sign-in on a server started with --harness-sign-in, whose owner has not signed its agent in on this
  *  data directory. */
@@ -215,5 +216,41 @@ export function recipeServerEntry(loaded: ReturnType<typeof loadRecipe>, data: s
       return undefined;
     },
     hidden: (env) => why(env),
+  });
+}
+
+
+/** A delegated child's keys-only entry. Its host authenticated the grant and verification before handing the public
+ *  descriptor over IPC. Neither an owner sign-in nor globally saved keys is a fallback for a missing delegated key. */
+export function recipeKeyOnlyEntry(given: PublicRecipeInstall): HarnessEntry {
+  const descriptor = publicRecipeInstallOf(given);
+  const { loaded, install } = publicRecipeDefinition(descriptor), { recipe } = loaded;
+  const hosts = recipe.model.billing === "plan" ? recipe.model.hosts ?? [] : [];
+  let egress: Promise<EgressProxy> | undefined;
+  let egressUrl: string | undefined;
+  return recipeEntryOf({
+    recipe, binary: install.binary, release: install.release,
+    route: (env) => {
+      if (!keysLaid(env, recipe.keys)) throw new HarnessUnavailable("The delegated harness credential is missing.");
+      return { on: "keys" };
+    },
+    vars: () => {
+      if (!egressUrl) throw new HarnessUnavailable("The delegated harness egress proxy is unavailable.");
+      return egressVars(egressUrl);
+    },
+    beforeStart: async (command) => {
+      if (command !== install.binary) throw new HarnessUnavailable("The delegated harness command changed.");
+      await verifyPublicRecipeInstall(descriptor);
+    },
+    missing: async (env, launch) => {
+      await verifyPublicRecipeInstall(descriptor);
+      if (!launch?.held && !keysLaid(env, recipe.keys)) return "The delegated harness credential is missing.";
+      egress ??= egressProxy(hosts, { record: false, unref: true }).catch((error: unknown) => {
+        egress = undefined;
+        throw error;
+      });
+      egressUrl ??= (await egress).url;
+      return undefined;
+    },
   });
 }

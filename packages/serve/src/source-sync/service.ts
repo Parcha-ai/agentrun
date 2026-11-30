@@ -15,8 +15,11 @@ import { sourceSnapshotReader, sourceWorkspace, type SourceWorkspaceOptions } fr
 import { unresolvedProjects, type ProjectIssue } from "./checkpoint-gate.js";
 import { withSourceIO } from "./io.js";
 
+import type { HarnessCredentialStatus } from "../harness-credential.js";
+
 export const SOURCE_BODY_BYTES = 128 * 1024 * 1024;
 export interface SourceStatus {
+  readonly harness_credential?: HarnessCredentialStatus;
   readonly enabled: boolean;
   readonly moved: boolean;
   readonly state: "needs_connection" | "paused" | "syncing" | "needs_attention" | "ready" | "moved" | "conflict";

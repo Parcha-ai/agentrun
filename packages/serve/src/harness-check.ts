@@ -13,7 +13,8 @@
 //     picks the session up from the records.
 // It prints the three facts a harness row carries: resume (load | restart), tool_gate (permission | config: whether the
 // agent asks before a tool call) and billing (proxy | plan).
-// The check spends: four short turns on the run's model, under a cap (default $0.25).
+// The check makes short model turns. Proxy billing has a USD cap (default $0.25); native provider accounts have turn
+// and tool-call limits, and their separate model bill is unknown here.
 import { spawnSync } from "node:child_process";
 import { randomBytes } from "node:crypto";
 import { readFileSync } from "node:fs";
@@ -49,7 +50,7 @@ export interface HarnessCheckOptions {
   model?: string;
   /** The process's environment with its secrets (withSecrets): the provider's key, the recipe's own keys. */
   env: NodeJS.ProcessEnv;
-  /** The most the check may spend, USD. */
+  /** The most a proxy-billed check may spend, USD; no dollar limit is asserted for a native provider account. */
   capUsd?: number;
   platform?: string;
   /** For tests: the network the model proxy forwards to, under the check's recorder. A model the route translates goes
@@ -58,6 +59,8 @@ export interface HarnessCheckOptions {
   /** Each step as it happens, a line of words. */
   say?: (line: string) => void;
   turnMs?: number;
+  /** Stop verification and drain its sessions before returning a result. */
+  signal?: AbortSignal;
 }
 
 type Check = { ok: boolean | null; [field: string]: unknown };
@@ -206,6 +209,7 @@ async function checkRun(options: HarnessCheckOptions, held: string[]): Promise<H
   held.push(...recipe.keys.map((name) => options.env[name]).filter((value): value is string => typeof value === "string"));
   const head = { recipe: { id: recipe.id, label: recipe.label, file: loaded.file, sha256: loaded.sha256 }, checkedAt } as const;
   const refuse = (code: string, message: string): HarnessCheckReport => ({ ok: false, ...head, refused: { code, message: `${code}: ${message}` }, failures: [`${code}: ${message}`] });
+  if (options.signal?.aborted) return refuse("HARNESS_CHECK_CANCELLED", "the check was cancelled");
   say(recipeSaid(recipe.label, loaded.file, loaded.bundled));
   say(`${recipe.label}: the recipe holds the five rules (${loaded.file})`);
   // What the agent runs on: the recipe's keys, read from this shell, alone (a proxy-billed one's: none, the model proxy's).
@@ -227,6 +231,14 @@ async function checkRun(options: HarnessCheckOptions, held: string[]): Promise<H
   // entry's (below), as a server's are.
   const env = options.env;
   let needs: AdapterNeeds | undefined;
+  let planModel: string | undefined = recipe.model.billing === "plan" ? recipe.model.id : undefined;
+  if (recipe.model.billing === "plan" && options.model !== undefined) {
+    const ref = modelRef(options.model);
+    if (!ref || ref.provider !== recipe.id || ref.modelId === "default") {
+      return refuse("HARNESS_CHECK_MODEL", `${recipe.label}: name an exact model as ${recipe.id}/model-id`);
+    }
+    planModel = ref.modelId;
+  }
   if (recipe.model.billing === "proxy") {
     const ref = options.model ? modelRef(options.model) : undefined;
     if (!ref) return refuse("HARNESS_CHECK_USAGE", `${recipe.label} is billed through the proxy: name the run's model with --model provider/model-id (openrouter/anthropic/claude-haiku-4.5, anthropic/claude-haiku-4-5)`);
@@ -298,13 +310,14 @@ async function checkRun(options: HarnessCheckOptions, held: string[]): Promise<H
   // The run's model id reaches a proxy-billed agent under the variable its recipe names.
   const modelVar = recipe.model.billing === "proxy" ? recipe.model.env : undefined;
   // The plan's model, where the recipe names one: chosen among those the agent lists (session/set_model).
-  const planModel = recipe.model.billing === "plan" ? recipe.model.id : undefined;
   // Each start of the agent's process checks the pin again (installHolds): a binary or a file beside it swapped after the
   // check began never runs. `starts`: the starts that held.
   let starts = 0;
   const beforeStart = async (command: string) => {
+    options.signal?.throwIfAborted();
     const off = await installHolds(install);
     if (off) throw new Error(`${off.code}: ${command} or a file beside it changed after the check began: ${off.message}`);
+    options.signal?.throwIfAborted();
     starts += 1;
   };
   // The recipe's entry as a server builds it (harness-recipe-entry.ts), on this check's route, log, variables (its egress
@@ -336,8 +349,11 @@ async function checkRun(options: HarnessCheckOptions, held: string[]): Promise<H
   const store = checkStore();
   const refusedRequests: { reason: string; code?: string; message?: string }[] = [];
   let lastBooking: Awaited<ReturnType<typeof modelPortFor>> | undefined;
+  const sessions = new Set<Awaited<ReturnType<AgentAdapter["open"]>>>();
+  const controllers = new Set<AbortController>();
   // A runner's session, in its own directory (the one a server lends, io.dir), on its own adapter.
   const sessionOn = async (dir: string) => {
+    options.signal?.throwIfAborted();
     const adapter = firstAdapter ?? (await adapterFor());
     firstAdapter = undefined;
     const writer = await store.open("check");
@@ -348,12 +364,25 @@ async function checkRun(options: HarnessCheckOptions, held: string[]): Promise<H
     });
     lastBooking = booking;
     const controller = new AbortController();
-    const session = await adapter.open({ key: "check", label: "root", system: [], tools, context: "fresh" }, { writer, models: booking.models, signal: controller.signal, onEvent: () => {}, gate, dir } as never);
+    controllers.add(controller);
+    const signal = options.signal ? AbortSignal.any([controller.signal, options.signal]) : controller.signal;
+    const openTimer = setTimeout(() => controller.abort(new Error("opening the check session took too long")), options.turnMs ?? TURN_MS);
+    let session: Awaited<ReturnType<AgentAdapter["open"]>>;
+    try {
+      session = await adapter.open({ key: "check", label: "root", system: [], tools, context: "fresh" }, { writer, models: booking.models, signal, onEvent: () => {}, gate, dir } as never);
+      sessions.add(session);
+      signal.throwIfAborted();
+    } finally {
+      clearTimeout(openTimer);
+    }
     const turn = async (text: string) => {
+      signal.throwIfAborted();
       const timer = setTimeout(() => controller.abort(new Error("the turn took too long")), options.turnMs ?? TURN_MS);
       try {
         await session.send(text);
-        return await session.turnEnd();
+        const ended = await session.turnEnd();
+        signal.throwIfAborted();
+        return ended;
       } finally {
         clearTimeout(timer);
       }
@@ -462,6 +491,9 @@ async function checkRun(options: HarnessCheckOptions, held: string[]): Promise<H
   } catch (error) {
     failures.push(`the check stopped: ${(error as Error).message}`);
   } finally {
+    for (const controller of controllers) controller.abort(new Error("the check ended"));
+    const drained = await Promise.allSettled([...sessions].map((session) => session.close()));
+    if (drained.some((result) => result.status === "rejected")) failures.push("the check could not close every session");
     await egress.close();
     await rm(work, { recursive: true, force: true }).catch(() => {});
   }
@@ -473,6 +505,7 @@ async function checkRun(options: HarnessCheckOptions, held: string[]): Promise<H
   for (const name of ["mcp_tool", "resume", "denied_call", "other_runner"]) if (!(name in stage3) && !failures.some((f) => f.startsWith("the check stopped"))) failures.push(`stage3.${name} did not run`);
   // A pass is noted on the data directory, by digest, for a server that names the recipe (harness-recipe-entry.ts
   // recipeServerEntry): it runs this recipe and this install's tree, and no other.
+  if (options.signal?.aborted && failures.length === 0) failures.push("the check was cancelled");
   if (failures.length === 0) writeChecked(options.data, recipe.id, { recipe: loaded.sha256, tree: install.tree.sha256, platform });
   return {
     ok: failures.length === 0,
@@ -488,7 +521,7 @@ async function checkRun(options: HarnessCheckOptions, held: string[]): Promise<H
       permissionsAsked: asked().map((l) => ({ toolCallId: l.toolCallId ?? null, kind: l.kind ?? null })),
       asked: gateAsked,
     },
-    spendUsd: lastBooking ? lastBooking.spentUsd() : 0,
+    spendUsd: recipe.model.billing === "plan" ? null : lastBooking ? lastBooking.spentUsd() : 0,
     failures,
   };
 }

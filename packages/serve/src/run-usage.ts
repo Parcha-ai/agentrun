@@ -39,10 +39,11 @@ import { TOOL_SESSION } from "@parcha/agentrun-kernel/kernel/cap";
 import { type BrowserSessionLine, browserSessionsOf } from "./browser-sessions.js";
 import { BROWSER_CHARGED, browserChargeRef, unheldBrowserTag } from "./cap.js";
 import { launchOf } from "./handed-values.js";
+import { hasExternalModelPayment } from "./harness-credential.js";
 import { inReflect, reflectRanges } from "./runner/end-of-run.js";
 import { journalRecords } from "./runner/journal-reader.js";
 import { KINDS } from "./runner/journal-kinds.js";
-import { type BookedSpend, bookedSpend, type CostBasis, costBasisOf, costWordsOf, type CostWords } from "./runner/metrics.js";
+import { type BookedSpend, bookedSpend, type CostBasis, costBasisOf, costWordsOf, type CostWords, usageParts } from "./runner/metrics.js";
 import { unbookedCli } from "./store-reads/cap.js";
 import { booksDecisions, chargedByParallel, decisionsOverStore, PARALLEL_CHARGER, receiptIdOf } from "./store-reads/decisions.js";
 import { MODEL_PROVIDER } from "./model.js";
@@ -108,7 +109,31 @@ export type Absorbed = "create_race";
  *  A learning run a follow-up opened again has lines: its job's and its follow-ups' together, up to its latest end. */
 export type UsageReason = "running" | "not_booked";
 
-export type RunUsage = {
+export type ExternalPlatformCost = {
+  readonly model_payment: "external_provider";
+  readonly platform_usd: number | null;
+  readonly platform_billable_usd: number | null;
+  readonly platform_unpriced: number;
+  readonly platform_so_far_usd: number;
+};
+
+/** Platform measurements never supply a price for the customer's native model account. A held or unknown platform
+ *  charge is not an exact figure, even when other lines are known; infrastructure redo is not customer-billable. */
+export function externalPlatformCost(lines: readonly RunUsageLine[] | null): ExternalPlatformCost {
+  const unknown = { known: 0, bounded: 0, atMost: 0, unpriced: 1 };
+  const words = (rows: readonly RunUsageLine[]) => costWordsOf(rows.map(line => usageParts(line) ?? unknown));
+  const total = lines === null ? undefined : words(lines);
+  const billable = lines === null ? undefined : words(lines.filter(line => line.billable));
+  return {
+    model_payment: "external_provider",
+    platform_usd: total && !total.upper_bound ? total.usd : null,
+    platform_billable_usd: billable && !billable.upper_bound ? billable.usd : null,
+    platform_unpriced: total?.unpriced ?? (total ? 0 : 1),
+    platform_so_far_usd: total?.so_far_usd ?? total?.usd ?? 0,
+  };
+}
+
+export type RunUsage = Partial<ExternalPlatformCost> & {
   run_id: string;
   /** When the run ended: the moment its lines cover. Null while it is at work. A follow-up opens an ended run again
    *  (store/sqlite/run-patch.ts REOPEN_SET clears it), and its next end is a later one: a reader that keeps it beside the
@@ -645,7 +670,8 @@ export async function runUsageOverStore(store: Store, runId: string): Promise<Ru
     const launch = await launchOf(snapshot, runId);
     if (run.importedFrom || launch?.native || launch?.sdk) return none("not_booked");
     const records = await journalRecords(snapshot.readJournal(runId), BACKGROUND_CONTEXT);
-    if (unbookedCli(records.entries as never)) return none("not_booked");
+    const externalModel = hasExternalModelPayment(launch);
+    if (!externalModel && unbookedCli(records.entries as never)) return none("not_booked");
     const turns = reflectRanges(records.submissions ?? [], records.entries);
     const entries = records.entries.filter((entry) => !inReflect(turns, Number(entry.id))) as EntryLike[];
     // A workflow's decision receipts, read only when it made a decision: the model and provider each was answered on.
@@ -657,7 +683,7 @@ export async function runUsageOverStore(store: Store, runId: string): Promise<Ru
     const attempts = snapshot.runAttempts ? await snapshot.runAttempts.forRun(runId) : [];
     const { lines, total } = usageLinesOf(entries, launch, receipts, { rows, at: Date.now() }, attempts, records.entries as unknown as readonly EntryLike[]);
     const computers = computerIntervalsOf(rows, attempts);
-    return { run_id: runId, ended_at: ended, currency: "USD", total, lines, browser_sessions: jobSessions(entries, records.entries as unknown as readonly EntryLike[], attempts), computer_intervals: computers, infra_usd: infraUsdOf(lines), reason: null };
+    return { run_id: runId, ended_at: ended, currency: "USD", total, lines, browser_sessions: jobSessions(entries, records.entries as unknown as readonly EntryLike[], attempts), computer_intervals: computers, infra_usd: infraUsdOf(lines), reason: null, ...(externalModel ? externalPlatformCost(lines) : {}) };
   });
 }
 

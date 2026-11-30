@@ -2,6 +2,8 @@ import {CLI_LEARNING_BINDING,CLI_LEARNING_RUN,CLI_LEARNING_PATHS} from "./cli-le
 import { OBSERVATION_PATHS } from './observation/schema.js';
 import { SDK_BINDING, SDK_PATHS, SDK_RUN } from "./sdk/schema.js";
 import { NATIVE_BINDING, NATIVE_RUN, NATIVE_PATHS } from "./native/schema.js";
+import { SOURCE_RUNTIMES } from "./native/runtimes.js";
+import { SOURCE_NATIVE_EXCLUSIONS } from "./native/source-snapshot-types.js";
 // The OpenAPI document this server serves at GET /v2/openapi.json: the agentrun.v2/0 contract as vendored in
 // src/openapi/agentrun-v2.openapi.json (its source is in its info), with this server's marks. The contract's operations are
 // not changed: an operation answered 501 here carries `x-agentrun-serve-unsupported` with the reason, one this server does
@@ -520,15 +522,24 @@ const CREDIT_FIELDS = {
   credits_charged: { type: "integer", minimum: 0, description: "Set only on a run billed in credits, by a host that bills that way, whose dollar figures are then null: the credits the run's own charges count, a held charge at its hold, a settled one at what it settled, a released one at 0. Absent on this server, which bills in dollars.", "x-agentrun-serve": "credits/1" },
   credits_held: { type: "integer", minimum: 0, description: "Set only beside `credits_charged`: the part of it still held, which may settle lower. 0 once nothing is held. Absent on this server.", "x-agentrun-serve": "credits/1" },
 };
+
+const EXTERNAL_PLATFORM_COST_FIELDS = {
+  model_payment: { const: "external_provider", description: "The run's admitted private native credential grant assigns the native model bill to the customer's provider account. The model bill is outside these platform figures and this run's dollar cap.", "x-agentrun-serve": "externalmodel/1" },
+  platform_usd: { type: ["number", "null"], minimum: 0, description: "Platform usage measured in this read, excluding the native provider bill. Null when a platform charge is unknown or only bounded; never an estimate of provider model spend.", "x-agentrun-serve": "externalmodel/1" },
+  platform_billable_usd: { type: ["number", "null"], minimum: 0, description: "The platform lines marked billable, with infrastructure redo left out. Null when a billable platform charge is unknown or only bounded.", "x-agentrun-serve": "externalmodel/1" },
+  platform_unpriced: { type: "integer", minimum: 0, description: "Platform charges with no exact price, including those known only as a bound. No native provider-model charge is counted here.", "x-agentrun-serve": "externalmodel/1" },
+  platform_so_far_usd: { type: "number", minimum: 0, description: "The exact known part of platform usage; a held amount is excluded. This is not a known total when platform_usd is null.", "x-agentrun-serve": "externalmodel/1" },
+};
 const RUN_USAGE = {
   type: "object", additionalProperties: false, required: ["run_id", "ended_at", "currency", "total", "lines", "browser_sessions", "computer_intervals", "infra_usd", "reason"],
   properties: {
+    ...EXTERNAL_PLATFORM_COST_FIELDS,
     run_id: ref("schemas/Id"),
     ended_at: { type: ["string", "null"], format: "date-time", description: "When the run ended: the moment the lines cover. Null while it is at work. The lines change only while the run works, and a follow-up can open an ended run again (a trigger's often does); its next end is a later one. Keep `ended_at` beside the lines: a later read with another `ended_at`, or null, means the run moved since. `run.ended` fires at each end." },
     currency: { const: "USD" },
     total: {
       type: ["object", "null"], additionalProperties: false, required: ["usd"], description: "The run's cost, joined from its lines. Null with no lines.",
-      properties: { usd: { type: ["number", "null"], minimum: 0, description: "The run's booking joined by the rule `cost.usd` is: the run's `cost.usd` on GET /runs/{run_id}, always. Null when a charge of it is unknown. A `compute_time` line that is `unpriced`, and any line's `unheld_quantity`, ran outside the run's booking and are not in it." }, ...COST_WORDS },
+      properties: { usd: { type: ["number", "null"], minimum: 0, description: "The run's booking joined by the rule `cost.usd` uses. A run with `model_payment: external_provider` exposes platform booking here even while its provider model bill makes the aggregate `cost.usd` unknown. Null when a charge of it is unknown. A `compute_time` line that is `unpriced`, and any line's `unheld_quantity`, ran outside the run's booking and are not in it." }, ...COST_WORDS },
     },
     lines: { type: ["array", "null"], items: RUN_USAGE_LINE, description: "`tokens` lines first, then `tools`, then `browser_time`, then `compute_time`, each by its model, charger or provider (`compute_time` then by resource). A meter the run used nothing of has no line. Null when the server can't split the run (`reason`)." },
     browser_sessions: { type: ["array", "null"], items: BROWSER_SESSION, description: "One record per browser session the run opened, in the order it opened them, for matching `browser_time` to the provider's own records and invoice by its session id. Empty for a run that opened none. Null exactly when `lines` is. Its words are cut of this server's secrets and the run's sign-ins, as the lines' names are.", "x-agentrun-serve": "runusage/2" },
@@ -806,9 +817,10 @@ const MCP_TOOLKIT_BODY = {
 const MCP_KEY_ENV_SHOWN = { enum: COMPOSIO_KEY_ENVS, description: "For a Composio server saved with `api_key_env`: the variable of this server's environment its key is read from at each use. The name alone; the server keeps no copy of the value." };
 const MCP_SECRET_SHOWN = { $ref: "#/components/schemas/SecretMeta", description: "Its credential as every secret is read (SecretMeta), never a value: named mcp:<server>; source `console` for a pasted bearer token or headers, `sign-in` for an OAuth sign-in, `env` for a Composio key read from the server's environment (`auth.api_key_env`: `set` is whether the variable is set now, changed_at null), null with none; changed_at moves when a new credential is saved or signed in, never on a save that keeps it, a refresh of the tools or a token refresh." };
 const MCP_SERVER_VIEW = {
-  type: "object", additionalProperties: false, required: ["name", "url", "source", "toolkit", "auth", "credential", "protocol", "server_info", "tools", "listed_at", "updated_at"],
+  type: "object", additionalProperties: false, required: ["name", "url", "endpoint_fingerprint", "source", "toolkit", "auth", "credential", "protocol", "server_info", "tools", "listed_at", "updated_at"],
   properties: {
     name: { type: "string" }, url: { type: "string", format: "uri" },
+    endpoint_fingerprint: { type: "string", pattern: "^[A-Za-z0-9_-]{43}$", description: "Opaque keyed commitment to this saved server's name and full canonical URL. Stable on refresh; changes with the name, endpoint or server seal key. A source equivalent binding carries this exact value so a changed endpoint is refused. The URL's path and query remain private." },
     source: { ...MCP_SOURCE, description: "Where its tools come from, recorded when it was saved from what made it, which a template's MCP needs are matched on at apply: `composio` from the Composio preset, `github` on the GitHub App's tokens, else `url`." },
     toolkit: { type: ["string", "null"], description: "The toolkit its tools are, as a template names them (`mcp:<toolkit>/<tool>`): the Composio preset's toolkit, `github` on the GitHub App's tokens, else what a PUT's (or a sign-in's) `toolkit` said; null: none, and no template's need maps to it." },
     auth: { type: "object", additionalProperties: false, required: ["type"], properties: { type: { enum: [...MCP_AUTH_TYPES] }, headers: { type: "array", items: { type: "string" }, description: "For `headers`: the names of the headers kept (lowercase), never a value." }, api_key_env: MCP_KEY_ENV_SHOWN } },
@@ -3749,7 +3761,7 @@ const EXTENSIONS: Record<string, Record<string, Json>> = {
   "/runs/{run_id}/approvals/{approval_id}": {
     post: {
       operationId: "answerApproval", tags: ["runs"], summary: "Answer a tool call that waits for the owner's approval",
-      description: "A tool set to ask parks its run at each call: status input_required, state waiting, and its view's and its summary's pending (kind approval) naming the call; a timeline row of kind tool_approval_requested follows the call's own rows (its call's, and its result's once it ran), then a row with what came of the answer. allow runs the call once, and the session goes on with its result: a read the runner lost mid-call may run again on its next claim, a call with a side effect never does; deny answers the call with the refusal, the note as its reason. The first answer wins: the same answer again is 204, another 409 not_continuable with details {reason: already_answered, decision}. A cancel of the run marks the call canceled, and a stop withdraws it. A person's message while it waits declines it, with the message as the reason: the run goes on in one turn with the refusal and their words, its row reads `Declined by your message`, their words show as their own message row between the approval row and the outcome, and a later answer is 409 with details.decision deny. Only the owner's password session answers, on the page's own origin with a JSON body: a bearer token is 403 forbidden, since a run's process, an agent's MCP client or a script may hold one.",
+      description: "A tool set to ask parks its run at each call: status input_required, state waiting, and its view's and its summary's pending (kind approval) naming the call; a timeline row of kind tool_approval_requested follows the call's own rows (its call's, and its result's once it ran), then a row with what came of the answer. allow runs the call once, and the session goes on with its result: a read the runner lost mid-call may run again on its next claim, a call with a side effect never does; deny answers the call with the refusal, the note as its reason. The first answer wins: the same answer again is 204, another 409 not_continuable with details {reason: already_answered, decision}. A cancel of the run marks the call canceled, and a stop withdraws it. A person's message while it waits declines it, with the message as the reason: the run goes on in one turn with the refusal and their words, its row reads `Declined by your message`, their words show as their own message row between the approval row and the outcome, and a later answer is 409 with details.decision deny. The owner's password session answers on the page's own origin with a JSON body. With accounts off and AGENTRUN_HOST_APPROVALS explicitly enabled, the trusted backend's configured operator token may answer after its own user, workspace and run authorization. Console cookies, API keys and run credentials never receive this delegated authority. Every other bearer is 403 forbidden.",
       parameters: [ref("parameters/RunId"), { name: "approval_id", in: "path", required: true, description: "The run's pending.id.", schema: { type: "string" } }],
       requestBody: { required: true, content: { "application/json": { schema: { type: "object", additionalProperties: false, required: ["decision"], properties: { decision: { enum: ["allow", "deny"] }, note: { type: "string", maxLength: 2000, description: "Why: with deny, the refusal's reason the model is told. Cut of the keys the run holds before it is written; a run whose launch's sealed part doesn't open here refuses a note (409 not_continuable, details.reason withheld)." }, confirm_destructive: { const: true, description: "The second confirm an allow of a destructive call needs (its pending's `destructive`): without it that allow is 422 on `confirm_destructive`, reason `missing`, and the call still waits. A deny needs none.", "x-agentrun-serve": "allowreads/1" } } } } } },
       responses: { "204": { description: "Answered: the run goes on." }, ...errors(400, 401, 403, 404, 409, 415, 422, 429, 500) },
@@ -4341,6 +4353,7 @@ const FIELD_EXTENSIONS: Record<string, Record<string, Json>> = {
   Cost: {
     ...SO_FAR,
     ...CREDIT_FIELDS,
+    ...EXTERNAL_PLATFORM_COST_FIELDS,
     // costunknown/1: why an ended run's cost is unknown when no charge it counts says so.
     unknown: { type: "string", enum: ["booking_unread"], description: "Set only on a run that has ended, beside a null `usd` that neither `unpriced` nor `upper_bound` explains: why its cost is unknown. `booking_unread`: its end could not read the run's booking within its bound and stored the cost unknown, and this read found no booked request to read it from. A reader that bills holds the run, as on any null. Absent whenever the booking reads: an end that stored its cost unknown while the booking is priced reads the booking's figure (and `unpriced` with `so_far_usd` beside a null for a charge of no known cost).", "x-agentrun-serve": "costunknown/1" },
     // costbasis/1: a run's tokens beside its cost.
@@ -4774,6 +4787,11 @@ const FIELD_EXTENSIONS: Record<string, Record<string, Json>> = {
     warnings: { type: "array", items: ref("schemas/InputIssue"), description: "What this host still lacks for the agent to run, as a create (POST /agents) or a commit (PUT .../definition) answers it, the same shape apply's warnings take. Absent from every other answer (GET and list never send it).", "x-agentrun-serve": "warnings/1" },
   },
   Capabilities: {
+    approvals: {
+      type: "object", additionalProperties: false, required: ["delegated"],
+      properties: { delegated: { type: "boolean", description: "True only when AGENTRUN_HOST_APPROVALS explicitly delegates one-time tool approval decisions to the trusted backend's configured operator token, with accounts off. Console cookies, API keys and run credentials cannot answer." } },
+      "x-agentrun-serve": "hostapprovals/1",
+    },
     learning_model: { ...LEARNING_MODEL, "x-agentrun-serve": "learningmodel/1" },
     store_schema: {
       type: "object", additionalProperties: false, required: ["version", "runner_floor", "known"],
@@ -4873,7 +4891,7 @@ const FIELD_EXTENSIONS: Record<string, Record<string, Json>> = {
     },
     source_deployment: {
       oneOf: [{ const: false }, { type: "object", additionalProperties: false, required: ["version", "runtimes", "scopes"],
-        properties: { version: { const: 1 }, runtimes: { type: "array", items: { enum: ["claude-code", "codex", "pi"] } }, scopes: { type: "array", items: { const: "setup" } }, repository: { type: "object", additionalProperties: false, required: ["version", "provider", "access"], properties: { version: { const: 1 }, provider: { const: "github" }, access: { const: "read" } } } } }],
+        properties: { version: { const: 1 }, harness_credentials: { const: 1, description: "Delegated host agent-scoped native credential custody." }, harness_accounts: { const: 1, description: "Delegated host workspace provider accounts with explicit agent grants and pinned shared generations." }, project_review: { const: 1, description: "Atomic acknowledgment of exact settled receipts under the reviewed saved setup and revision, with readable confirmation." }, tool_selection: { const: 1, description: "Revision-checked destination tool choices that preserve native permissions and immutable setup bytes." }, setup_restore: { const: 1, description: "Owner/operator restoration of the exact accepted setup cache, without changing source or managed project state." }, runtimes: { type: "array", items: { enum: [...SOURCE_RUNTIMES] } }, scopes: { type: "array", items: { const: "setup" } }, native_exclusions: { type: "array", items: { enum: [...SOURCE_NATIVE_EXCLUSIONS] } }, repository: { type: "object", additionalProperties: false, required: ["version", "provider", "access"], properties: { version: { const: 1 }, provider: { const: "github" }, access: { const: "read" } } } } }],
       description: "Setup upload and deployment support, or false when this profile does not serve source routes. Setup captures instructions and skills without application files or Git history; Move enables managed execution after a complete validated upload.",
       "x-agentrun-serve": "sourcedeployment/1",
     },

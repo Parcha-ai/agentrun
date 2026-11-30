@@ -18,8 +18,9 @@ import { errLine, outLine } from "./line-out.js";
 import { type ApiToken, parseTokens } from "./api-token.js";
 import type { LearningMode } from "./learning.js";
 import type { Serve, ServeOptions } from "./server.js";
-import { API_ONLY_ENV, COMPOSIO_PER_RUN_BOOTSTRAP_ENV, API_ONLY_MCP_ORIGINS_ENV, apiOnlyMcpOriginsFrom, NO_COST_WORDS_ENV, RUN_KEYS_ENV, SHARE_HOST_ENV, switchFrom, WEB_JEV_OFF_ENV, WORKSPACE_MCP_PUBLIC_HTTPS_ENV } from "./env-switch.js";
+import { API_ONLY_ENV, HOST_APPROVALS_ENV, COMPOSIO_PER_RUN_BOOTSTRAP_ENV, API_ONLY_MCP_ORIGINS_ENV, apiOnlyMcpOriginsFrom, NO_COST_WORDS_ENV, RUN_KEYS_ENV, SHARE_HOST_ENV, switchFrom, WEB_JEV_OFF_ENV, WORKSPACE_MCP_PUBLIC_HTTPS_ENV } from "./env-switch.js";
 import { WORKSPACE_TOKENS_ENV, workspaceTokenIds } from "./workspace-scope.js";
+import { HOST_HARNESS_CREDENTIALS_ENV } from "./harness-credential.js";
 import { harnessModulesOf, harnessRecipesOf } from "./harness-table.js";
 import { hookOrigin, LAUNCH_HOOK_SECRET_ENV, LAUNCH_HOOK_URL_ENV, type LaunchHook, launchHookFrom } from "./trigger-launch-hook.js";
 import { surviveClosedPipes } from "./closed-pipes.js";
@@ -54,7 +55,8 @@ const USAGE = `usage: agentrun-serve [--data DIR] [--listen ADDR] [--port N] [--
        agentrun-serve store-schema --build
        agentrun-serve scrub RUN [--data DIR] [--json]
        agentrun-serve workspace-backfill FILE [--data DIR] [--apply]
-       agentrun-serve native discover|connect --project PATH [--runtime claude-code|codex] [--agent NAME|--profile NAME] [--url URL] [--data DIR] [--no-sync]
+       agentrun-serve native discover --project PATH [--runtime claude-code|codex|pi]
+       agentrun-serve native connect --project PATH --runtime claude-code|codex [--agent NAME|--profile NAME] [--url URL] [--data DIR] [--no-sync]
 
   --data DIR        the agent store and its runs (default ~/.local/share/agentrun/agents); the token is DIR/.token, mode 0600
   --listen ADDR     the address to listen on (default 127.0.0.1); on any other, every Host name is served and the token
@@ -148,6 +150,10 @@ COMPOSIO_API_KEY environment reference on the full server. Literal keys and owne
 AGENTRUN_LAUNCH_HOOK_URL with AGENTRUN_LAUNCH_HOOK_SECRET (a whsec_ secret): each trigger firing that would start a run
 is POSTed to that URL, signed as Standard Webhooks, and the host starts the run through the API; this server starts
 none for it. A 2xx answer marks the firing sent; any other, or none in 10 s, skipped. Set both, or neither.
+
+AGENTRUN_HOST_APPROVALS=1 lets a trusted backend answer individual tool approvals with its configured operator token;
+requires accounts off (AGENTRUN_ACCOUNTS=0 or API-only). The backend authenticates the person and authorizes the exact
+workspace, run and pending call. API keys, console cookies and run credentials cannot answer. Off by default.
 
 The page is for one person, who signs in with a password (AGENTRUN_ACCOUNTS=0 turns this off; the token works for
 scripts and the CLI either way). With no AGENTRUN_PUBLIC_URL, listening on loopback, the first visit to the page sets the
@@ -608,6 +614,8 @@ if (process.argv[2] === "eval-template") {
   // only checked here.
   // AGENTRUN_API_ONLY_MCP_ORIGINS: the MCP origins its token may save a per_run server at (api-only.ts), read with it alone.
   let apiOnly: boolean;
+  let hostApprovals: boolean;
+  let hostHarnessCredentials: boolean;
   let runKeys: boolean;
   let noCostWords: boolean;
   // --share-host, or AGENTRUN_SHARE_HOST=1: shares under /r/ alone (share-host.ts), with no runner beside the server.
@@ -621,6 +629,10 @@ if (process.argv[2] === "eval-template") {
   const workspaceTokens = workspaceTokenIds(process.env[WORKSPACE_TOKENS_ENV]);
   try {
     apiOnly = switchFrom(API_ONLY_ENV);
+    hostApprovals = switchFrom(HOST_APPROVALS_ENV);
+    hostHarnessCredentials = switchFrom(HOST_HARNESS_CREDENTIALS_ENV);
+    if (hostHarnessCredentials && process.env.AGENTRUN_ACCOUNTS !== "0") throw new TypeError(`${HOST_HARNESS_CREDENTIALS_ENV} requires AGENTRUN_ACCOUNTS=0.`);
+    if (hostApprovals && !apiOnly && process.env.AGENTRUN_ACCOUNTS !== "0") throw new TypeError(`${HOST_APPROVALS_ENV} requires AGENTRUN_ACCOUNTS=0 or ${API_ONLY_ENV}=1.`);
     runKeys = switchFrom(RUN_KEYS_ENV);
     noCostWords = switchFrom(NO_COST_WORDS_ENV);
     shareHost = values["share-host"] === true || switchFrom(SHARE_HOST_ENV);
@@ -708,6 +720,8 @@ if (process.argv[2] === "eval-template") {
       ...(publicUrl && publicName ? { publicUrl, publicUrlFrom: publicName } : {}),
       ...(accounts ? { accounts, openSetup: !publicUrl, countSessions: true } : {}), ...(apiOnly ? { apiOnly } : {}), ...(shareHost ? { shareHost } : {}), ...(launchHook ? { launchHook } : {}), ...(runKeys ? { runKeys } : {}), ...(noCostWords ? { noCostWords } : {}),
       ...(apiOnlyMcpOrigins.length ? { apiOnlyMcpOrigins } : {}), ...(workspaceMcpPublicHttps ? { workspaceMcpPublicHttps } : {}),
+      ...(hostApprovals ? { hostApprovals } : {}),
+      ...(hostHarnessCredentials ? { hostHarnessCredentials } : {}),
       ...(composioPerRunBootstrap ? { composioPerRunBootstrap } : {}),
       // The proxies whose X-Forwarded-For the sign-in limit reads (comma-separated); none unless set.
       ...(trustedProxies.length ? { trustedProxies } : {}),

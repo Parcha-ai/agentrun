@@ -3,6 +3,7 @@ import type { SdkWorkflowTool, SdkWorkflowAdapter } from "./sdk/workflows.js";
 import type { NativeBinding } from "./native/types.js";
 import { nativeOf } from "./native/binding.js";
 import { learningSettingIssue, learningSettingOf, type LearningLoop } from "./learning-setting.js";
+import { harnessCredentialGrant, type HarnessCredentialGrant } from "./harness-credential.js";
 // A run's launch record: the one JSON body the server writes when it starts a run (start = INSERT run, design 2.1), and
 // the runner reads at its claim to build the run's spec. It replaces the per-run `serve.json` the old per-run process read
 // (app.ts meta.input, place, effort, cap): no process, no door, no marker file, one body written once. What a person sees
@@ -68,6 +69,8 @@ export interface RunLaunch {
   /** A moved project's completed, private pre-admission placement. Claims verify this receipt; they never seed again.
    *  The control marker is outside the run's tool workspace. No source path or credential is kept in this record. */
   readonly sourceProject?: SourceProjectLaunch;
+  /** Host-authorized native billing and credential identity; the same grant is sealed for this run. */
+  readonly harnessCredential?: HarnessCredentialGrant;
   /** The run's learning start, when its agent learns and the server's learning is on, decided once here so the runner reads
    *  no learning rows: `seed`, the learning save's id (or null when the seed could not be read); `section`,
    *  the exact # Learned text to lay into the prompt (its owner's corrections, learning.ts learnedSection); `workflows`,
@@ -122,14 +125,17 @@ export interface SourceProjectLaunch {
   readonly sourceId: string;
   readonly baselineRevision: string;
   readonly digest: string;
-  /** SHA-256 of the private complete marker's exact bytes. */
+  /** SHA-256 of the private preparation marker's exact bytes. */
   readonly receipt: string;
+  /** Bytes and mode metadata are staged; the first attached synced computer must verify materialization. */
+  readonly materialization?: "sync";
   /** Exact preplaced upload paths, pinned in the private marker; never a whole inputs/ exclusion. */
   readonly inputs?: readonly string[];
 }
 
 export function sourceProjectOf(value: unknown): SourceProjectLaunch | undefined {
-  if (!isObject(value) || value.version !== 1 || Object.keys(value).length !== (value.inputs === undefined ? 5 : 6)
+  if (!isObject(value) || value.version !== 1 || Object.keys(value).length !== 5 + (value.inputs === undefined ? 0 : 1) + (value.materialization === undefined ? 0 : 1)
+    || value.materialization !== undefined && value.materialization !== "sync"
     || typeof value.baselineRevision !== "string" || !ID.test(value.baselineRevision)) return undefined;
   for (const key of ["sourceId", "digest", "receipt"]) if (typeof value[key] !== "string" || !/^[a-f0-9]{64}$/.test(value[key])) return undefined;
   if (value.inputs !== undefined) {
@@ -241,6 +247,7 @@ export function launchBody(launch: RunLaunch): Json {
     ...(launch.files?.length ? { files: launch.files } : {}),
     ...(launch.filesPlaced ? { files_placed: true } : {}),
     ...(launch.sourceProject ? { source_project: launch.sourceProject } : {}),
+    ...(launch.harnessCredential ? { harness_credential: launch.harnessCredential } : {}),
     ...(launch.learning ? { learning: { seed: launch.learning.seed, section: launch.learning.section, ...(launch.learning.workflows?.length ? { workflows: [...launch.learning.workflows] } : {}), ...(launch.learning.noWorkflows ? { noWorkflows: true } : {}), ...(launch.learning.model ? { model: launch.learning.model } : {}), ...(launch.learning.seedFailed ? { seedFailed: launch.learning.seedFailed } : {}), ...(launch.learning.use ? { use: true } : {}), ...(launch.learning.settings ? { settings: { ...launch.learning.settings } as unknown as Json } : {}), ...(launch.learning.seededAt !== undefined ? { seededAt: launch.learning.seededAt } : {}), ...(launch.learning.after?.length ? { after: [...launch.learning.after] } : {}), ...(launch.learning.waited ? { waited: launch.learning.waited } : {}) } } : {}),
     ...(launch.workflowFirst === false ? { workflow_first: false } : {}),
     ...(launch.replay ? { replay: replayBody(launch.replay) } : {}),
@@ -290,6 +297,8 @@ export function readLaunchBody(stored: unknown): RunLaunch | undefined {
   if (!isObject(stored)) return undefined;
   const sourceProject = sourceProjectOf(stored.source_project);
   if (stored.source_project !== undefined && !sourceProject) return undefined;
+  const harnessCredential = harnessCredentialGrant(stored.harness_credential);
+  if (stored.harness_credential !== undefined && !harnessCredential) return undefined;
   const place = readPlace(stored.place);
   if (!place) return undefined;
   const trigger = readTrigger(stored.trigger);
@@ -318,6 +327,7 @@ export function readLaunchBody(stored: unknown): RunLaunch | undefined {
     ...(Array.isArray(stored.files) && stored.files.every((id) => typeof id === "string") ? { files: stored.files as string[] } : {}),
     ...(stored.files_placed === true ? { filesPlaced: true as const } : {}),
     ...(sourceProject ? { sourceProject } : {}),
+    ...(harnessCredential ? { harnessCredential } : {}),
     ...(stored.learning !== undefined ? { learning: readLearning(stored.learning) ?? { seed: null, section: "" } } : {}),
     ...(stored.workflow_first === false ? { workflowFirst: false as const } : {}),
     ...(readReplay(stored.replay) ? { replay: readReplay(stored.replay)! } : {}),

@@ -9,6 +9,7 @@
 // column by someone who can write the store but has no key), it is refused as damaged, so a credential is never sent to a
 // host it was not saved for.
 import { seal, unseal } from "../sealing.js";
+import { harnessCredentialGrant, type HarnessCredentialGrant } from "../harness-credential.js";
 
 /** Where a sealed value lives: its table, its row's key and its column. */
 export interface SealedAt {
@@ -114,15 +115,17 @@ export type RunToolKeys = Readonly<Record<string, string>>;
  *  host that hands a fresh key with each message), kept only to be cut (the runner's cut, a served read's, its end's
  *  census) and never used, erased with the rest at the run's end. `lost`: a message sealed over bytes that did not open
  *  here, so what they held is not known: every cut of the run is unreadable until its end, which writes no census. */
-export type RunLaunchSecrets = { readonly mcp?: RunMcpAuth; readonly model?: RunModelKey; readonly keys?: RunToolKeys; readonly retired?: readonly string[]; readonly lost?: true };
+export type RunLaunchSecrets = { readonly mcp?: RunMcpAuth; readonly model?: RunModelKey; readonly keys?: RunToolKeys; readonly harness?: HarnessCredentialGrant; readonly retired?: readonly string[]; readonly lost?: true };
 
 /** Seals a run's launch secrets as its launch's sealed column (AAD run_launch|<run_id>|sealed); null when it holds none. */
 export function sealRunLaunch(key: Buffer, runId: string, secrets: RunLaunchSecrets): Uint8Array | null {
   const mcp = secrets.mcp && Object.keys(secrets.mcp).length ? secrets.mcp : undefined;
   const keys = secrets.keys && Object.keys(secrets.keys).length ? secrets.keys : undefined;
   const retired = secrets.retired?.length ? secrets.retired : undefined;
-  if (!mcp && !secrets.model && !keys && !retired && !secrets.lost) return null;
-  return sealColumn(key, sealedAt.runLaunch(runId), JSON.stringify({ ...(mcp ? { mcp } : {}), ...(secrets.model ? { model: secrets.model } : {}), ...(keys ? { keys } : {}), ...(retired ? { retired } : {}), ...(secrets.lost ? { lost: true } : {}) }));
+  const harness = secrets.harness && harnessCredentialGrant(secrets.harness);
+  if (secrets.harness && (!harness || harness.runId !== runId)) throw new Error("A native credential grant belongs to its exact run.");
+  if (!mcp && !secrets.model && !keys && !harness && !retired && !secrets.lost) return null;
+  return sealColumn(key, sealedAt.runLaunch(runId), JSON.stringify({ ...(mcp ? { mcp } : {}), ...(secrets.model ? { model: secrets.model } : {}), ...(keys ? { keys } : {}), ...(harness ? { harness } : {}), ...(retired ? { retired } : {}), ...(secrets.lost ? { lost: true } : {}) }));
 }
 
 /** The tool keys of an opened launch: each name with text for its value, none else. */
@@ -137,11 +140,13 @@ const toolKeysOf = (keys: unknown): RunToolKeys | undefined => {
 export function openRunLaunch(key: Buffer, runId: string, sealed: Uint8Array | null): RunLaunchSecrets | undefined {
   if (sealed === null) return {};
   try {
-    const opened = JSON.parse(unsealColumn(key, sealedAt.runLaunch(runId), sealed).toString("utf8")) as { mcp?: RunMcpAuth; model?: { key?: unknown; origin?: unknown }; keys?: unknown; retired?: unknown; lost?: unknown };
+    const opened = JSON.parse(unsealColumn(key, sealedAt.runLaunch(runId), sealed).toString("utf8")) as { mcp?: RunMcpAuth; model?: { key?: unknown; origin?: unknown }; keys?: unknown; harness?: unknown; retired?: unknown; lost?: unknown };
+    const harness = harnessCredentialGrant(opened.harness);
+    if (opened.harness !== undefined && (!harness || harness.runId !== runId)) return undefined;
     const model = typeof opened.model?.key === "string" && typeof opened.model.origin === "string" ? { key: opened.model.key, origin: opened.model.origin } : undefined;
     const keys = toolKeysOf(opened.keys);
     const retired = Array.isArray(opened.retired) ? opened.retired.filter((value): value is string => typeof value === "string") : [];
-    return { ...(opened.mcp ? { mcp: opened.mcp } : {}), ...(model ? { model } : {}), ...(keys ? { keys } : {}), ...(retired.length ? { retired } : {}), ...(opened.lost === true ? { lost: true as const } : {}) };
+    return { ...(opened.mcp ? { mcp: opened.mcp } : {}), ...(model ? { model } : {}), ...(keys ? { keys } : {}), ...(harness ? { harness } : {}), ...(retired.length ? { retired } : {}), ...(opened.lost === true ? { lost: true as const } : {}) };
   } catch {
     return undefined;
   }

@@ -29,6 +29,12 @@ test("the ACP package ships Google Antigravity's recipe by name: each bundled na
     assert.equal(recipe.id, name, "a bundled name is its recipe's id");
     assert.equal(bundled, true);
     assert.equal(table.BUILTIN_HARNESS_IDS.includes(name), false, `${name} is a built-in harness's id`);
+    if (name === "antigravity") {
+      assert.deepEqual(Object.keys(recipe.files ?? {}), [".gemini/antigravity-cli/settings.json"]);
+      assert.deepEqual(JSON.parse(recipe.files[".gemini/antigravity-cli/settings.json"]), {
+        agentMode: "", toolPermission: "strict", enableTerminalSandbox: false, allowNonWorkspaceAccess: false,
+      }, "fresh private homes must not inherit account-dependent auto approval; native permission enforcement still needs its destination proof");
+    }
   }
   assert.equal(acp.bundledRecipePath("goose"), undefined, "a built-in harness is no bundled recipe");
   assert.equal(acp.bundledRecipePath("../antigravity"), undefined);
