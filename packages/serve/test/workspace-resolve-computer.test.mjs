@@ -168,6 +168,16 @@ test("start: a desktop whose agent has exec off still holds the run's folder whe
   }
 });
 
+test("a computer kept between runs never holds a run's folder, exec off or on: where a desktop's provider both keeps one and mounts the folder, persistent is refused, so a later run never finds an earlier run's folder in it", async () => {
+  // Docker's desktop as if it kept a computer for its agent: it mounts each run's folder too.
+  const KEEPING = { ...KINDS, PROVIDERS: KINDS.PROVIDERS.map((one) => (one.id === "docker" ? { ...one, capabilities: one.capabilities.map((c) => (c.kind === "desktop" ? { ...c, persistence: { keepsState: true, resume: true } } : c)) } : one)) };
+  for (const exec of [undefined, false]) {
+    const setting = { kind: "desktop", provider: "docker", persistent: true, ...(exec === false ? { exec } : {}) };
+    assert.deepEqual(await resolve(setting, 1, scratch(), SAVED, KEEPING), { refused: "A Docker desktop mounts each run's folder, so it can't be kept between runs: turn persistent off for this agent's computer in Settings → Computers." }, `exec ${exec === false ? "off" : "on"}`);
+  }
+  assert.equal("refused" in (await resolve({ kind: "desktop", provider: "docker", exec: false }, 1, scratch(), SAVED, KEEPING)), false, "not persistent: it runs, mounted");
+});
+
 test("a sandbox's GPUs: held to its provider's declared GPUs with the mode's folder as their mount, in checkGpu's words, and handed to the launch", async () => {
   const pick = "Change the GPUs or the provider for this agent's computer in Settings → Computers.";
   assert.deepEqual(await resolve({ kind: "sandbox", provider: "modal", gpu: { type: "V100", count: 1 } }, 2, scratch(), SAVED, GPU_ARCHIL_KINDS), {

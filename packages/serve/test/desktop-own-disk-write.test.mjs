@@ -13,17 +13,19 @@
 // files.list and files.stat change nothing. The computer is a loopback fake whose /workspace is a host folder: nothing
 // leaves this process.
 import assert from "node:assert/strict";
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, symlinkSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { dirname, join } from "node:path";
 import { after, test } from "node:test";
 import { BACKGROUND_CONTEXT as ctx } from "@earendil-works/chord/context";
 import { readBackOf } from "@parcha/agentrun-computer";
 import { HOST_RESULT_MAX_CHARS } from "@parcha/agentrun-kernel";
 import { boundTo } from "@parcha/agentrun-kernel/process";
-import { localWorkspace, runTools } from "../dist/workspace/index.js";
+import { localWorkspace, resolveComputer, runTools } from "../dist/workspace/index.js";
+import { computerFilesNote } from "../dist/workspace/computer-deps.js";
 import { attachedIn } from "../dist/workspace/run-tools.js";
 import { fakeComputer } from "./workspace-fake-computer.mjs";
+import { KINDS } from "./workspace-kinds-fixture.mjs";
 
 const { metaTools } = await import("../dist/runner/meta-tools.js");
 
@@ -293,4 +295,125 @@ test("on a desktop the run's folder is not mounted in, a script that fails after
   assert.ok(py.text.startsWith(`${OWN_DISK} ${KEEP}\nThe script failed: `), py.text);
   assert.match(py.text, /ValueError: then it broke/, py.text);
   await run.end();
+});
+
+// Through the claim (resolve-computer.ts resolveComputer, then runTools on the computer it started), against the kind
+// registry: what decides the mount is the provider's (its configuration, its mount, the hello its machine says), never
+// the agent's setting.
+
+/** The claim's side: every provider's keys saved, and a launch that starts a loopback desktop or phone whose /workspace
+ *  is the host folder `disk`, its hello the configuration's groups (`groups` in their place where given: the machine
+ *  says less than its provider declares), or a browser. `launched`: each launch's spec; `computers`: each one started. */
+function claimSide(disk, { groups } = {}) {
+  const launched = [];
+  const computers = [];
+  return {
+    launched,
+    computers,
+    keysOf: async () => ({ ORGO_API_KEY: "fake-test-key", PHONE_HARNESS_API_KEY: "fake-test-key", BROWSERBASE_API_KEY: "fake-test-key", BROWSERBASE_PROJECT_ID: "not-a-secret" }),
+    launch: async (_entry, spec) => {
+      launched.push(spec);
+      if (spec.kind === "browser") return { id: "b1", groups: ["cdp"], browser: { provider: "browserbase", maxLifetimeS: 600, open: async () => "b1", find: async () => [], url: async () => "wss://connect.browserbase.test/b1", close: async () => {} }, release: async () => {} };
+      const computer = desktop(disk);
+      computers.push(computer);
+      const kind = spec.kind === "phone" ? "android" : "desktop";
+      const said = { protocol: "0.2", version: "0", os: kind === "android" ? "android" : "linux", kind, arch: "amd64", groups: groups ?? spec.configuration.groups };
+      return { id: computer.id, client: computer.client, readBack: () => computer.readBack(), groups: said.groups, hello: said, release: async () => {} };
+    },
+  };
+}
+/** A run of computer `setting` in `mode` as the claim starts it: its folder `runFolder` (a fresh one by default), the
+ *  machine's own disk `disk` (a folder of its own by default; the run's folder for a machine that binds it). */
+async function claimed(setting, mode, { groups, runFolder = scratch("claimed-run"), disk = scratch("claimed-disk") } = {}) {
+  const side = claimSide(disk, { groups });
+  const resolved = await resolveComputer(setting, mode, KINDS, side);
+  assert.equal("refused" in resolved, false, resolved.refused);
+  const workspace = localWorkspace(runFolder);
+  const started = await resolved.start({ workspace, check: { readBackOf } });
+  const run = await runTools(workspace, started.computer, { mode, context: ctx });
+  return { run, started, side, workspace, runFolder, disk, computer: side.computers[0] };
+}
+/** computer_op's files.write of NAME at /workspace on `run`, in a run that may write a file. */
+const writeOn = (run) => op(run.hostTools(run.kindTools, { writes: true }), "files.write", { path: `/workspace/${NAME}`, data: DATA });
+
+test("the mount trusts the machine's own hello alone: a desktop given as running programs (exec: true) whose own hello has no exec stays apart, never read back, its write told as on its own disk; through the claim too, its setting saying exec on", async () => {
+  const runFolder = scratch("says-exec-run");
+  const computer = desktop(scratch("says-exec-disk"));
+  const run = await runTools(localWorkspace(runFolder), { kind: "desktop", computer, hello: noExecHello, check: { readBackOf }, exec: true }, { mode: 1, context: ctx });
+  assert.equal(run.apart?.kind, "desktop", "given straight to runTools: apart");
+  assert.ok(!computer.methods().includes("readBack"), "never read back");
+  assert.equal((await writeOn(run)).text, `${OWN_DISK} ${KEEP}`);
+  assert.equal(existsSync(join(runFolder, NAME)), false);
+  await run.end();
+  const claim = await claimed({ kind: "desktop", provider: "docker", exec: true }, 1, { groups: noExecHello.groups });
+  assert.ok(claim.started.computer.check, "its provider mounts: the claim gives the mount check");
+  assert.equal(claim.run.apart?.kind, "desktop", "through the claim: apart");
+  assert.ok(!claim.computer.methods().includes("readBack"), "never read back");
+  assert.equal((await writeOn(claim.run)).text, `${OWN_DISK} ${KEEP}`);
+  assert.equal(readFileSync(join(claim.disk, NAME), "utf8"), DATA, "on the machine's own disk");
+  assert.equal(existsSync(join(claim.runFolder, NAME)), false, "not in the run's files");
+  await claim.run.end();
+  await claim.started.release();
+});
+
+test("the mount is the run's own folder alone, at /workspace: an exec-off desktop is launched with a bind of the run's folder as its realpath resolves it (a symbolic link and a .. on the way in), read back at /workspace against it, and a desktop that holds another run's folder at /workspace is refused", async () => {
+  const runFolder = scratch("source-run");
+  const alias = join(dirname(runFolder), "alias");
+  symlinkSync(runFolder, alias);
+  mkdirSync(join(runFolder, "sub"));
+  const claim = await claimed({ kind: "desktop", provider: "docker", exec: false }, 1, { runFolder: `${alias}/sub/..`, disk: runFolder });
+  assert.deepEqual(claim.side.launched[0].mount, { kind: "bind", path: realpathSync(runFolder) }, "the bind's source is the run's folder, resolved");
+  assert.equal(realpathSync(claim.side.launched[0].mount.path), realpathSync(runFolder));
+  assert.ok(claim.computer.methods().includes("readBack"), "read back at /workspace");
+  assert.equal(claim.run.apart, undefined);
+  assert.equal(claim.run.cwd, "/workspace", "the run's folder is /workspace in the desktop");
+  assert.equal((await writeOn(claim.run)).text, PLAIN);
+  assert.equal(readFileSync(join(runFolder, NAME), "utf8"), DATA, "in the run's files");
+  await claim.run.end();
+  await claim.started.release();
+  const elsewhere = desktop(scratch("source-other-run"));
+  await assert.rejects(runTools(localWorkspace(scratch("source-own-run")), { kind: "desktop", computer: elsewhere, hello, check: { readBackOf }, exec: false }, { mode: 1, context: ctx }), /does not hold this run's folder at \/workspace/);
+});
+
+test("Orgo's desktop with exec off (its provider mounts none: no mount check) stays apart: never read back, the run's note and its write in the own-disk words", async () => {
+  const claim = await claimed({ kind: "desktop", provider: "orgo", exec: false }, 2);
+  assert.equal(claim.started.computer.check, undefined, "no mount check");
+  assert.equal(claim.run.apart?.kind, "desktop");
+  assert.ok(!claim.computer.methods().includes("readBack"));
+  assert.ok(computerFilesNote({ ...claim.run.apart, writes: true }).includes("this desktop's own disk is not this run's files"));
+  assert.equal((await writeOn(claim.run)).text, `${OWN_DISK} ${KEEP}`);
+  assert.equal(existsSync(join(claim.runFolder, NAME)), false);
+  await claim.run.end();
+  await claim.started.release();
+});
+
+test("a phone with exec off stays apart: never read back, the run's note in the own-disk words (it has no files group, so no file op to answer)", async () => {
+  const claim = await claimed({ kind: "phone", provider: "phone-harness", exec: false }, 2);
+  assert.equal(claim.run.apart?.kind, "phone");
+  assert.ok(!claim.computer.methods().includes("readBack"));
+  assert.ok(computerFilesNote({ ...claim.run.apart, writes: true }).includes("this phone's own disk is not this run's files"));
+  assert.ok(!claim.run.hands.computer.groups.includes("files"));
+  await claim.run.end();
+  await claim.started.release();
+});
+
+test("a browser is never attached: no computer tools, no note, the run's folder its own Workspace", async () => {
+  const claim = await claimed({ kind: "browser", provider: "browserbase" }, 2);
+  assert.equal(claim.run.apart, undefined);
+  assert.deepEqual(claim.run.kindTools, []);
+  assert.equal(claim.run.workspace, claim.workspace, "not attached to anything");
+  await claim.run.end();
+  await claim.started.release();
+});
+
+test("a desktop with exec off whose provider mounts but whose own hello has no exec stays apart: never read back, the run's note and its write in the own-disk words", async () => {
+  const claim = await claimed({ kind: "desktop", provider: "docker", exec: false }, 1, { groups: noExecHello.groups });
+  assert.ok(claim.started.computer.check, "its provider mounts: the claim gives the mount check");
+  assert.equal(claim.run.apart?.kind, "desktop");
+  assert.ok(!claim.computer.methods().includes("readBack"));
+  assert.ok(computerFilesNote({ ...claim.run.apart, writes: true }).includes("this desktop's own disk is not this run's files"));
+  assert.equal((await writeOn(claim.run)).text, `${OWN_DISK} ${KEEP}`);
+  assert.equal(existsSync(join(claim.runFolder, NAME)), false);
+  await claim.run.end();
+  await claim.started.release();
 });
