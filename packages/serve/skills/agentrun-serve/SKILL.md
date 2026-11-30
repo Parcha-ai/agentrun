@@ -1,6 +1,6 @@
 ---
 name: agentrun-serve
-description: Onboard to AgentRun by starting a new agent, observing agents already running in a backend or terminal, or connecting an existing Claude Code or Codex setup for future jobs. Import selected history and inspect results with optional checked learning. Use the intended instance and its matching CLI.
+description: Onboard to AgentRun by starting a new agent, observing agents already running in a backend or terminal, or deploying an existing local Claude Code, Codex or Pi setup, or connecting it for source-native jobs. Import selected history and inspect results with optional checked learning. Use the intended instance and its matching CLI.
 ---
 
 # AgentRun Server
@@ -27,14 +27,53 @@ forbidden`. A key the owner hands you is sent as the token is, as `Authorization
 ## Choose the onboarding path
 
 For general setup, establish whether the user wants to **start a new agent** or **bring an existing agent**.
-Ask only when the intent is missing: a Build an agent handoff already chose new, and a Connect agent handoff
-already chose existing. Reuse the named server and their existing inputs. For a new agent, clarify the job and
+Ask only when the intent is missing: a Build an agent handoff already chose new, an Import agents or Deploy handoff
+already chose managed deployment, and a Connect agent handoff already chose existing. Reuse the named server and their existing inputs. For a new agent, clarify the job and
 expected result, offer a suitable template or a custom build, then follow Check the server and Create an agent.
-Inspect configured models before asking for a key. For an existing setup, follow Connect agent below; connection
+Inspect configured models before asking for a key. For a deployment, follow Deploy a local setup below. For a source-native setup, follow Connect agent below; connection
 and history import need no destination model key. Live jobs use the source runtime's existing sign-in.
 
 Finish with the first requested run's result and console link, or imported history and counts. Offer optional
 self-improvement separately, and verify owner corrections in a fresh later run when requested.
+
+## Deploy a local setup
+
+Run from the machine holding the user's configured Claude Code agent, Codex profile or Pi project. Use the same
+AgentRun CLI for this instance and Cloud; the destination changes, the upload/Move process does not. Read the
+installed `agentrun-cli` skill and use its **Deploy an existing local setup** recipe. Select only the projects and
+agents the person wants. Linux is supported directly; macOS requires Python 3 for safe descriptor-based capture.
+
+Preview with `agentrun connect /absolute/project --from codex --to <destination> --dry-run`, replacing the runtime
+with `claude-code` or `pi` and selecting `--source-agent NAME` or `--profile NAME` when needed. Then use
+`agentrun deploy /absolute/project --from codex --to <destination> --yes` once deployment is authorized. An existing
+connected console agent uses `agentrun deploy --connected AGENT_ID --to <destination> --yes`. A Cloud handoff's
+`--workspace WORKSPACE_ID` must match the signed-in workspace. Never create a second identity to bypass a blocker.
+
+The CLI checks that `source_deployment` supports setup scope before capture, uploads agent instructions, settings and
+complete authored skill assets, and checks destination model, tool and policy requirements before Move. The selected
+folder supplies configuration context; application files and Git history are not uploaded. For tasks needing application
+code, offer the separate optional GitHub connection only when needed: choose the existing account, repository and ref,
+then review its resolved immutable commit. It grants read-only contents and directory listings for that repository.
+Application checkout is not automatic. Source credentials and session history stay local. Unsupported configuration stays
+visible as blockers. `connected` means the setup was copied;
+`deployed` with a confirmed snapshot means AgentRun owns execution and can run while the source machine is offline.
+If connections are missing, the uploaded setup remains a draft of that same agent. Open its returned `setup_url`
+in the agent's regular Tools settings, resolve the missing-connection badges and choose Finish setup. The same agent
+becomes Ready after activation with its uploaded setup retained. Do not add a separate import wizard or require
+a copied prompt or return to the coding agent. The same-agent CLI resume remains available when the person prefers it.
+Show the confirmed console link and offer a first run only when requested. Browser import uses the same initial
+coding-agent handoff and CLI upload, without a separate file uploader.
+
+Repository access is optional. Check `source_deployment.repository.version` before offering it. The existing agent
+setup's Tools section selects the account and resolves the reviewed ref. A self-hosted API caller uses the existing GitHub Composio per-run server
+and sends `POST /agents/{id}/source/repository` with the current `snapshot`, `revision`, `server`, `owner`, `repo`, and
+40-character commit `ref`; the same snapshot/revision with `pending: true` or `remove: true` explicitly requests or
+removes this requirement. Use `agentrun api POST /agents/ID/source/repository --body @repository.json --base-url URL`
+from the authenticated CLI. Per-run account authentication uses the existing `mcp_auth` carrier, never the imported
+artifact. Source approval rules still apply. Read `repository.state` and finish setup for the same agent when it is ready,
+from Tools settings or the optional CLI resume. Confirm source state `moved`, no blockers and the selected
+`current_snapshot` after either path.
+
 
 ## Connect agent
 

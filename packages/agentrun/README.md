@@ -202,6 +202,9 @@ the identity and exact pending bytes. Source credentials and session history sta
 model and tool accounts when the readiness check requests them. `deploy DIR` without `--from` retains its separate
 AgentRun package format.
 
+Install the matching CLI skill with `agentrun skill install --claude`, `--codex`, or `--pi`; `--dir .agents/skills`
+installs it in the selected project. Website setup and the console's Import agents handoff use this same recipe.
+
 Every other command is the server's API, from a second terminal: `npx @parcha/agentrun agents list`,
 `agents create --body @agent.json`, `runs start AGENT_ID --max-cost-usd 2 --body '{"input":{"content":"..."}}'`,
 `runs get RUN_ID`, `runs message RUN_ID --content "..."`, and one command for each route the server serves

@@ -1561,12 +1561,13 @@ Route: `DELETE <host>/r/v2/shares/{id}, on the share host the URL is on`.
 
 ### `agentrun skill install`
 
-Install this CLI's skill (agentrun-cli) for Claude Code and Codex, or into a skills directory.
+Install this CLI's skill (agentrun-cli) for Claude Code, Codex or Pi, or into a project's skills directory.
 
 Route: none, it runs on this machine.
 
 - `--claude` (boolean, this CLI's own): into Claude Code's skills: ~/.claude/skills/agentrun-cli
 - `--codex` (boolean, this CLI's own): into ~/.agents/skills/agentrun-cli, the shared skills folder Codex reads (Cursor too)
+- `--pi` (boolean, this CLI's own): into Pi's skills: ~/.pi/agent/skills/agentrun-cli (PI_CODING_AGENT_DIR overrides its agent directory)
 - `--dir DIR` (string, this CLI's own): into DIR/agentrun-cli (a project's .claude/skills or .agents/skills, say)
 
 ## slack

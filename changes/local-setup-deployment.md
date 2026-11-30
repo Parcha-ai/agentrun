@@ -2,6 +2,10 @@
 packages: @parcha/agentrun, @parcha/agentrun-client, @parcha/agentrun-computer, @parcha/agentrun-harness-codex, @parcha/agentrun-kernel, @parcha/agentrun-serve, repo
 kind: breaking
 ---
+Offer AgentRun Cloud first in setup, followed by Deploy locally and Self Host. Group personal servers and hosting
+providers under Self Host, keep destination labels consistent across the setup skill and getting-started guides,
+and describe temporary local sessions without changing the destination order.
+
 Codex setup capture accepts a model-catalog freshness renewal during export when only its validated `fetched_at` timestamp advances within the capture window. Both reads must remain stable with the same file identity, size and permissions; every other catalog byte, account-policy check and source setting remains unchanged.
 
 Operators can enable environment-backed per-run Composio provisioning on the full server while retaining source deployment. The API token can save only the fixed environment-key reference and per-run mode, with existing toolkit, action, price and auth-config validation. Owner-owned rows and secrets remain protected. Token-owned per-run connectors verify each supplied account belongs to its user and is active before runs or follow-ups, including after provisioning is disabled.
@@ -23,7 +27,8 @@ Destinations advertise agent-only setup support in the versioned source-deployme
 snapshots and journals require an explicit migration and cannot be replayed by the agent-only CLI. Pending imports cannot run or be edited until
 Move succeeds. Missing model or tool accounts, unsupported source extensions or policies, and incomplete snapshots
 remain explicit blockers; source credentials and conversation history are not uploaded. macOS capture requires
-Python 3 for descriptor-relative reads; Linux retains its native reader.
+Python 3 for descriptor-relative reads; Linux retains its native reader. Pi skill installation is available through
+`agentrun skill install --pi`.
 
 Incomplete local captures report the affected paths and captured file, skill and tool counts without exposing held
 credentials. An in-place Codex model-cache refresh is accepted only when stable reads retain identical content,
@@ -62,7 +67,7 @@ keep their existing request shape.
 
 MCP and OAuth requests honor the installed outbound proxy while retaining their checked destination IP, original TLS hostname and private-network guards. CONNECT carries a proxy-only logical hostname that AgentRun's egress proxy validates against its allowlist and complete DNS answer before dialing the exact requested IP. A failed local DNS lookup can request a bounded complete answer from the selected proxy without opening a destination connection; both sides check every address before pinned CONNECT. Proxy refusal, changed DNS, malformed replies and cancellation fail closed without redirects, direct fallback or credential forwarding.
 
-Native setup discovery drains its JSON output before exiting, including when a coding agent reads a large inventory through a pipe. Local deployment reports known fixed capture-limit and source-change explanations while withholding arbitrary exception details.
+Native setup discovery drains its JSON output before exiting, including when a coding agent reads a large inventory through a pipe. Local deployment reports known fixed capture-limit and source-change explanations while withholding arbitrary exception details. The setup skill uses Codex's asynchronous question tool when available and keeps self-hosted deployment on the source computer, authenticating through the destination's device sign-in or a private token file on stdin.
 
 Proxy resolution records one decision for each success, refusal or cancellation, including checked addresses when available. Logs omit request paths, headers and malformed target text.
 
@@ -87,6 +92,8 @@ Isolated run processes ask their trusted runner to verify the private placement 
 Staged setup verification completes before repository checkout, which uses only a fresh synced computer. Read-only preparation refusals release their placement ownership before destination writes begin; uncertain dispatched writes remain held. Archil SDK transport deadlines cover response bodies, honor the caller's cancellation, and never repeat an uncertain execution request.
 
 Moved setups recheck the current managed computer and storage prerequisites without regenerating their configuration. A confirmed unsupported storage preparation is a non-retryable admission refusal; uncertain execution outcomes retain their existing recovery evidence.
+
+Local setup uploads with missing connections remain drafts of the same agent. CLI and setup skills direct users to its regular Tools settings, where badges identify missing connections and Finish setup activates the retained upload. The agent becomes Ready afterward. Optional same-agent CLI resume remains available. Application repositories remain separate from the uploaded settings and skills.
 
 Saved setup recovery can acknowledge exact failed-run receipts under an atomic source, revision and idle-run guard. The confirmed acknowledgment is readable after a lost response. Recovery retains failed files and history without publishing a checkpoint or changing the saved setup. The reviewed source snapshot and saved project checkpoint are checked independently, and pausing future source sync does not prevent exact managed-run recovery.
 
