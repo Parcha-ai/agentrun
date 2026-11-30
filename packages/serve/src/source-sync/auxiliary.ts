@@ -71,11 +71,9 @@ export function sourceAuxiliaryAdmitter(store: Store, options: SourceWorkspaceOp
   const project = projectPlacement({
     hold: ({ agentId }) => beginSourceIO(store, agentId, "placement"),
     snapshots: agentId => sourceSnapshotReader(store, agentId, options),
-    destination: async target => {
-      const materialization = await sourcePreparationMaterialization(store, target.revision, target.snapshot, target.launch,
-        { env: options.env ?? {}, sealKey: options.sealKey, kinds: options.kinds ?? claimKinds({}), ...(options.keyTable ? { keyTable: options.keyTable } : {}) });
-      return openRunPlacement(store, { ...target, ...(materialization ? { materialization } : {}) }, options);
-    },
+    prepare: target => sourcePreparationMaterialization(store, target.revision, target.snapshot, target.launch,
+      { env: options.env ?? {}, sealKey: options.sealKey, kinds: options.kinds ?? claimKinds({}), ...(options.keyTable ? { keyTable: options.keyTable } : {}) }),
+    destination: target => openRunPlacement(store, target, options),
   });
   return auxiliaryAdmitter(store, { data: options.data, project: { ...project,
     place: given => checkedSourcePreparation(() => project.place(given)) } });

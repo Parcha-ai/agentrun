@@ -902,12 +902,12 @@ export async function exportSourceSnapshot(options: SourceSnapshotOptions): Prom
   result.configuration.native_tools = native.tools;
   for (const reason of native.blockers) block(reason.code, reason.message, reason.path);
   }
-  const skillNames = new Set<string>(), skillSources = new Set<string>(), excludedSkillNames = new Set<string>(), matchedSkillExclusions = new Set<string>();
+  const skillNames = new Set<string>(), skillDirectories = new Set<string>(), skillSources = new Set<string>(), excludedSkillNames = new Set<string>(), matchedSkillExclusions = new Set<string>();
   for (const file of target.configuration.filter(file => basename(file.path) === "SKILL.md")) {
     const source = await skillSource(dirname(file.path)); if (!source) continue;
     const definition = await read(join(source, "SKILL.md"), "skills");
     if (definition?.bytes && hash(definition.bytes) !== file.sha256) throw new SourceSnapshotError("source_changed", "An authored skill changed after discovery.");
-    if (definition?.bytes) skillSources.add(source);
+    if (definition?.bytes) { skillSources.add(source); skillDirectories.add(basename(dirname(file.path))); }
   }
   const skillRoots = sourceRuntimeProtocol(target.runtime) === "pi-settings" ? piSkillRoots : sourceRuntimeProtocol(target.runtime) === "codex-json"
     ? [join(options.codexHome ?? join(options.home, ".codex"), "skills"), join(options.home, ".agents", "skills"), ...ancestors.flatMap(dir => [join(dir, ".agents", "skills"), join(dir, ".codex", "skills")])]
@@ -988,7 +988,7 @@ export async function exportSourceSnapshot(options: SourceSnapshotOptions): Prom
       }
     }
     if (skillNames.has(name) && sourceRuntimeProtocol(target.runtime) !== "codex-json") block("skill_precedence", "Multiple authored skills have the same name; choose an explicit managed precedence.", `skills/${name}`);
-    skillNames.add(name); result.skills.push({ name, path, source }); await tree(source, path, "skill");
+    skillDirectories.add(basename(source)); skillNames.add(name); result.skills.push({ name, path, source }); await tree(source, path, "skill");
   }
   const usedSkillKeys = new Set(result.skills.map(skill => skill.name));
   for (const skill of result.skills) if (result.skills.filter(other => other.name === skill.name).length > 1) {
@@ -1019,7 +1019,7 @@ export async function exportSourceSnapshot(options: SourceSnapshotOptions): Prom
         || !skillAssets.get(source)?.has(destination)) block("skill_dependency", "A skill links to a missing asset or a relative path that changes after deployment. Include the referenced skill with compatible paths, bundle the asset inside this skill, or connect its repository separately.", entry.path);
     }
   }
-  for (const name of target.skills) if (!skillNames.has(name) && !excludedSkillNames.has(name)) block("skill_missing", "A discovered authored skill is missing from the complete source closure.", `skills/${name}`);
+  for (const name of target.skills) if (!skillNames.has(name) && !skillDirectories.has(name) && !excludedSkillNames.has(name)) block("skill_missing", "A discovered authored skill is missing from the complete source closure.", `skills/${name}`);
   for (const name of target.mcp_servers) if (!handledTools.has(name)) block("tool_missing", "A discovered tool was not captured by the supported configuration resolver.", `tools/${name}`);
   for (const name of excludedTools) if (!handledTools.has(name)) block("excluded_tool_missing", "The excluded tool is not present in the selected source configuration.", `tools/${name}`);
   for (const name of excludedSkills) if (!matchedSkillExclusions.has(name)) block("excluded_skill_missing", "The excluded skill is not present under that canonical source identity. Review the current skill selections before continuing.", `skills/${name}`);

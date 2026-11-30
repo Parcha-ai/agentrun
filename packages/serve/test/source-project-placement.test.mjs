@@ -14,7 +14,7 @@ import { toolSelectionDigest, toolSelectionKey } from "../dist/source-sync/tool-
 const receipt = { version: 1, sourceId: "c".repeat(64), baselineRevision: "revision-1", digest: "a".repeat(64), receipt: "b".repeat(64) };
 const revision = { id: "revision-1", agentId: "agent-1", kind: "agentic", body: { instructions: "Answer.", tools: [], skills: {}, sourceSync: { id: "c".repeat(64), snapshot: "a".repeat(64), project: "a".repeat(64), configuration: "d".repeat(64) } }, createdAt: 0 };
 const entry = { agent: { id: "agent-1", name: "Agent", description: null, currentRevision: revision.id, createdAt: 0, archivedAt: null }, revision, version: 1, revisions: 1, sizes: new Map() };
-const deps = over => ({ newRunId: () => "run-1", runBodyIssues: () => [], pinnedOf: async () => ({ revision, version: 1 }), inputIssuesOf: async () => [], explainRun: async issues => issues,
+const deps = over => ({ sourceSnapshot: async (_id, digest) => ({ digest, configuration: { tools: [] } }), newRunId: () => "run-1", runBodyIssues: () => [], pinnedOf: async () => ({ revision, version: 1 }), inputIssuesOf: async () => [], explainRun: async issues => issues,
   told: error => error, runnable: async () => {}, readyFiles: async () => [], fallbackPlace: () => ({ mode: "runner" }), workflowTitle: name => name,
   serverSecrets: () => [], toolSettings: () => ({}), planeEnv: () => ({}), modelOf: () => ({ provider: "anthropic", modelId: "claude" }), ...over });
 const body = { input: { content: "Continue the project." } };
