@@ -2,7 +2,8 @@
 import assert from "node:assert/strict";
 import { spawn, spawnSync } from "node:child_process";
 import { createHash, randomBytes, randomUUID } from "node:crypto";
-import { chmodSync, existsSync, mkdirSync, readdirSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
+import fs, { chmodSync, existsSync, mkdirSync, readdirSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
+import { syncBuiltinESMExports } from "node:module";
 import { request as httpRequest } from "node:http";
 import { join } from "node:path";
 import { test } from "node:test";
@@ -2101,8 +2102,19 @@ test("public recipe materialization copies only the verified vendor tree and ref
   await chmod(copiedBinary, 0o777);
   await assert.rejects(verifyPublicRecipeInstall(one), /invalid|changed/, "shared writable modes are not hidden by a byte-only tree digest");
   await chmod(copiedBinary, 0o755);
-  writeFileSync(copiedBinary, "#!/bin/sh\nexit 2\n");
-  await assert.rejects(materializeKeyOnlyRecipeInstall(data, source), /changed/, "a corrupt public cache is refused, never replaced under another claim");
+  await verifyPublicRecipeInstall(one);
+  const originalStat = fs.statSync, unchangedIdentity = originalStat(copiedBinary, { bigint: true });
+  // A same-size write can share both filesystem timestamps with the previous check.
+  const stat = t.mock.method(fs, "statSync", (path, options) => path === copiedBinary && options?.bigint
+    ? unchangedIdentity : originalStat(path, options));
+  syncBuiltinESMExports();
+  try {
+    writeFileSync(copiedBinary, "#!/bin/sh\nexit 2\n");
+    await assert.rejects(materializeKeyOnlyRecipeInstall(data, source), /changed/, "a corrupt public cache is refused, never replaced under another claim");
+  } finally {
+    stat.mock.restore();
+    syncBuiltinESMExports();
+  }
   const otherData = await scratch(t);
   await symlink(join(privateData, "antigravity.sign-in", "token"), join(sourceDir, "outside"));
   const linked = { ...source, install: { ...install, tree: { ...install.tree, sha256: await treeDigest(sourceDir) } } };
