@@ -65,7 +65,7 @@ export async function captureAntigravitySetup(input: PortableSetupInput): Promis
     && !["AGY_CLI_DISABLE_AUTO_UPDATE", "AGY_ACP_FORCE_FILE_STORAGE", "GEMINI_API_KEY", "ANTIGRAVITY_GEMINI_API_KEY"].includes(key))
     block("antigravity_environment", "An Antigravity process override needs an explicit portable equivalent.", `configuration/${key}`);
   for (const name of ["antigravity-oauth-token", "mcp_oauth_tokens.json", "cache/acp-auth-state.json", "plugin-secrets.json"])
-    await input.privateMetadata(join(configHome, name));
+    await input.privateMetadata(join(configHome, name), name === "antigravity-oauth-token" ? "token" : "json");
   const projectCache = await config(join(configHome, "cache", "projects.json"));
   if (Object.keys(projectCache).length)
     block("antigravity_project_policy", "Saved Antigravity project overrides require a verified project-policy resolver before this setup can be deployed.", "configuration/project");

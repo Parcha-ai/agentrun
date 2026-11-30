@@ -75,7 +75,7 @@ export type PortableSetupInput = {
   tools(value: unknown, label: string): Promise<void>;
   context(path: string): Promise<boolean>;
   policyPresent(path: string): Promise<boolean>;
-  privateMetadata(path: string): Promise<void>;
+  privateMetadata(path: string, format?: "json" | "token"): Promise<void>;
   /** A fixed boolean classification from the private reader; no account identifiers or values leave it. */
   remoteConfiguration?(path: string): Promise<boolean>;
   selectableAgent?(name: string): void;

@@ -120,6 +120,7 @@ class Reader {
   private readonly skillLinks = new Map<string, { target: string; stamp: string }>();
   readonly policyStamps = new Map<string, string | null>();
   private readonly accountStamps = new Map<string, string>();
+  private readonly accountFormats = new Map<string, "json" | "token">();
   readonly remoteConfiguration = new Map<string, boolean>();
   private readonly checkedContents = new Map<string, string>();
   private checkedContentBytes = 0;
@@ -253,7 +254,7 @@ class Reader {
   async verify(metadata?: string) {
     await this.verifyRoots();
     for (const path of this.policyStamps.keys()) await this.policyPresent(path, true);
-    for (const path of this.accountStamps.keys()) await this.accountMetadata(path, true, metadata);
+    for (const path of this.accountStamps.keys()) await this.accountMetadata(path, true, metadata, this.accountFormats.get(path));
     for (const [path, stamp] of this.objectStamps) {
       this.check();
       let handle: SourceHandle | undefined;
@@ -280,9 +281,11 @@ class Reader {
   }
   /** A separate private read: never puts credentials in records, blobs, provenance or diagnostics.
    * The descriptor, bytes fingerprint and classification are checked again before publication. */
-  async accountMetadata(path: string, fresh = false, metadata?: string) {
+  async accountMetadata(path: string, fresh = false, metadata?: string, format: "json" | "token" = "json") {
     this.check();
     if (!this.granted(path)) throw new SourceSnapshotError("source_unavailable", "Source account metadata is outside the source grant.");
+    if (this.accountFormats.has(path) && this.accountFormats.get(path) !== format) throw new SourceSnapshotError("source_unavailable", "Source account metadata has conflicting formats.");
+    this.accountFormats.set(path, format);
     let handle: SourceHandle | undefined, bytes: Buffer | undefined, stamp = "missing", projection = sourceAccountMetadata(null);
     try {
       handle = await this.open(path);
@@ -299,7 +302,7 @@ class Reader {
           catch { this.remoteConfiguration.set(path, true); }
         }
         if (fresh && this.accountStamps.get(path) !== stamp + ":" + canonical(projection)) throw new SourceSnapshotError("source_changed", "Source account metadata changed during export.");
-        if (fresh && sourceAccountContainsSecret(bytes.subarray(0, offset), function* (contents: Iterable<string>) { if (metadata) yield metadata; yield* contents; }(this.checkedContents.values()), this.options.target.runtime))
+        if (fresh && sourceAccountContainsSecret(bytes.subarray(0, offset), function* (contents: Iterable<string>) { if (metadata) yield metadata; yield* contents; }(this.checkedContents.values()), this.options.target.runtime, format))
           throw new SourceSnapshotError("source_unavailable", "Source content contains a native credential and cannot be exported.");
         await inspectCodexPolicyAccount(this.options, bytes.subarray(0, offset), fresh);
         if (signature(await handle.stat()) !== signature(before)) throw new SourceSnapshotError("source_changed", "Source account metadata changed during policy inspection.");
@@ -731,7 +734,7 @@ export async function exportSourceSnapshot(options: SourceSnapshotOptions): Prom
     const input: PortableSetupInput = { target, home: options.home, configHome: options[SOURCE_RUNTIME_FACTS[target.runtime].homeOption] ?? sourceConfigHome(target.runtime, options.home, options.environment ?? {}), environment: options.environment ?? {}, excludeNative: options.excludeNative, result,
       read: portableRead, config: async path => reader.granted(path) ? config(path) : (await portableContext(path), {}), instruction, tools, context: portableContext, block,
       directories: async path => { const value = await portableRead(path, "configuration"); const names: string[] = []; for (const name of value?.names ?? []) if (await reader.isDirectory(join(path, name))) names.push(name); return names; },
-      policyPresent: path => reader.policyPresent(path), privateMetadata: async path => { await reader.accountMetadata(path); },
+      policyPresent: path => reader.policyPresent(path), privateMetadata: async (path, format) => { await reader.accountMetadata(path, false, undefined, format); },
       remoteConfiguration: async path => { await reader.accountMetadata(path); return reader.remoteConfiguration.get(path) ?? false; } };
     piSkillRoots = await (sourceRuntimeProtocol(target.runtime) === "opencode-settings" ? captureOpenCodeSetup : sourceRuntimeProtocol(target.runtime) === "goose-settings" ? captureGooseSetup : sourceRuntimeProtocol(target.runtime) === "cursor-settings" ? captureCursorSetup : captureAntigravitySetup)(input);
   } else if (sourceRuntimeProtocol(target.runtime) === "codex-json") {
@@ -999,6 +1002,7 @@ export async function exportSourceSnapshot(options: SourceSnapshotOptions): Prom
   else {
     const selected = new Map<string, string>();
     for (const source of orderedSkills) {
+      if (sourceRuntimeProtocol(target.runtime) === "goose-settings" && excludedSkills.has(sourceSkillId(source))) continue;
       const body = (await read(join(source, "SKILL.md"), "skills"))?.bytes?.toString("utf8"), front = body?.match(/^---\r?\n([\s\S]*?)\r?\n---(?:\r?\n|$)/)?.[1];
       let name = basename(source);
       try { const declared = front && object(parseDocument(front).toJS({ maxAliasCount: 0 })).name; if (sourceRuntimeProtocol(target.runtime) !== "cursor-settings" && typeof declared === "string") name = declared; } catch { /* captured validation below */ }
@@ -1009,7 +1013,7 @@ export async function exportSourceSnapshot(options: SourceSnapshotOptions): Prom
         block("skill_precedence", "Distinct same-name OpenCode skills load concurrently; explicitly select one authored skill before deploying.", source);
       if (sourceRuntimeProtocol(target.runtime) === "opencode-settings" || !selected.has(name)) selected.set(name, source);
     }
-    if (sourceRuntimeProtocol(target.runtime) !== "opencode-settings") orderedSkills = orderedSkills.filter(source => [...selected.values()].includes(source));
+    if (sourceRuntimeProtocol(target.runtime) !== "opencode-settings") orderedSkills = orderedSkills.filter(source => sourceRuntimeProtocol(target.runtime) === "goose-settings" && excludedSkills.has(sourceSkillId(source)) || [...selected.values()].includes(source));
   }
   const excludedSkillSources = orderedSkills.filter(source => excludedSkills.has(sourceSkillId(source)));
   for (const source of orderedSkills) {

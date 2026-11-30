@@ -1,5 +1,6 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
+import { createHash } from 'node:crypto';
 import { mkdtemp, mkdir, writeFile, rm, symlink } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
@@ -91,6 +92,38 @@ for (const runtime of ['pi', 'opencode', 'goose', 'cursor', 'antigravity']) test
     await put(join(project, 'opencode.json'), JSON.stringify({ model: 'openai/gpt-5.5', instructions: {}, skills: { paths: 1 }, mcp: { docs: { type: 'remote', url: 'https://tools.example.com/mcp', environment: { MODE: 'required' } } } }));
     const malformed = await deploymentSource({ project, runtime, environment });
     for (const code of ['instruction_import', 'opencode_skills', 'tool_configuration']) assert.ok(malformed.snapshot.blockers.some(item => item.code === code), code);
+  }
+  if (runtime === 'goose') {
+    const duplicate = join(project, '.agents/skills/other');
+    await put(join(duplicate, 'SKILL.md'), '---\nname: fixture\ndescription: Another authored skill.\n---\nUse only this skill.\n');
+    const ambiguous = await deploymentSource({ project, runtime, environment });
+    assert.ok(ambiguous.snapshot.blockers.some(item => item.code === 'skill_precedence'));
+    for (const excluded of [skill, duplicate]) await t.test(`explicitly omit ${excluded === skill ? 'first' : 'second'} same-name skill`, async () => {
+      const selection = createHash('sha256').update(excluded).digest('hex');
+      const retained = excluded === skill ? duplicate : skill;
+      const chosen = await deploymentSource({ project, runtime, environment, excludeSkills: [selection] });
+      assert.equal(chosen.snapshot.complete, true, JSON.stringify(chosen.snapshot.blockers));
+      assert.deepEqual(chosen.snapshot.skills.map(item => item.source), [retained]);
+      assert.ok(chosen.snapshot.exclusions.some(item => item.kind === 'skill' && item.name === selection));
+    });
+  }
+  if (runtime === 'antigravity') {
+    await t.test('raw OAuth metadata stays private while copied token bytes still refuse export', async t => {
+      t.after(async () => {
+        await put(join(skill, 'assets/reference.txt'), 'captured skill asset');
+        await rm(join(dirs.antigravity, 'antigravity-oauth-token'), { force: true });
+      });
+      const token = 'fake-antigravity-token';
+      await put(join(dirs.antigravity, 'antigravity-oauth-token'), token + '\n', 0o600);
+      const captured = await deploymentSource({ project, runtime, environment, excludeNative });
+      assert.equal(captured.snapshot.complete, true, JSON.stringify(captured.snapshot.blockers));
+      assert.ok(!JSON.stringify(captured.snapshot).includes(token));
+      assert.ok(Object.values(captured.snapshot.blobs).every(value => !Buffer.from(value, 'base64').toString().includes(token)));
+      for (const value of [token, Buffer.from(token).toString('base64')]) {
+        await put(join(skill, 'assets/reference.txt'), value);
+        await assert.rejects(deploymentSource({ project, runtime, environment, excludeNative }), error => error.code === 'source_unavailable' && !error.message.includes(token));
+      }
+    });
   }
   if (runtime === 'cursor') {
     const skillsRoot = join(dirs.cursor, 'skills');
