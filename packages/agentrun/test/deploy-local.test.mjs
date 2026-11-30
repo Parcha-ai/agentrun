@@ -699,6 +699,9 @@ test("the public CLI uploads each named source setup and retries its same pendin
     assert.equal(pending.status, 200, JSON.stringify(pending.body));
     status = (await destination.api("GET", path)).body;
     assert.equal(status.repository.state, "pending");
+    const pendingRevision = (await destination.api("GET", `/agents/${id}`)).body.revision;
+    assert.notEqual(pendingRevision, revision, "an explicit repository choice advances its CAS token");
+    assert.equal((await destination.api("POST", `${path}/repository`, { snapshot: status.snapshot, revision, remove: true })).status, 412, "an older tab cannot overwrite the pending choice");
     assert.ok(status.blockers.some(blocker => blocker.code === "repository_connection"));
     assert.equal((await destination.api("POST", `${path}/move`, { snapshot: status.snapshot })).status, 409);
     const connected = await cli(env, ["deploy", "--connected", id, "--to", destination.base, "--yes"]);
@@ -710,8 +713,8 @@ test("the public CLI uploads each named source setup and retries its same pendin
     assert.equal(retry.code, 3, retry.err + retry.out);
     assert.equal(retry.json().agent_id, id);
     assert.equal(retry.json().snapshot, preview.json().snapshot);
-    assert.equal((await destination.api("GET", `/agents/${id}`)).body.revision, revision, "a blocked retry cannot activate or create a second revision");
-    const removed = await destination.api("POST", `${path}/repository`, { snapshot: status.snapshot, revision, remove: true });
+    assert.equal((await destination.api("GET", `/agents/${id}`)).body.revision, pendingRevision, "a blocked retry cannot activate or create a second revision");
+    const removed = await destination.api("POST", `${path}/repository`, { snapshot: status.snapshot, revision: pendingRevision, remove: true });
     assert.equal(removed.status, 200, JSON.stringify(removed.body));
     assert.equal(removed.body.repository, undefined);
     assert.equal(removed.body.snapshot, preview.json().snapshot);
