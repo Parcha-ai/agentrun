@@ -64,7 +64,7 @@ test("a start with the same secrets and key environment as the last one rebuilds
 test("a start whose environment moved only where no error word reads (each pod's own HOSTNAME, a deploy's own variables) rebuilds no failed run's listing", { timeout: 120_000 }, async (t) => {
   const { store } = await storeOn(t);
   await seed(store, { failed: 6, ended: 3 });
-  const pod = (name, deploy) => ({ PATH: "/usr/bin", HOSTNAME: name, KUBERNETES_SERVICE_HOST: "10.0.0.1", AGENTRUN_TEST_DEPLOY: deploy });
+  const pod = (name, deploy) => ({ PATH: "/usr/bin", HOSTNAME: name, KUBERNETES_SERVICE_PORT: "443", AGENTRUN_TEST_DEPLOY: deploy });
   assert.equal(await start(t, store, deps(pod("agentrun-7d9f8c6b5-x2k4q", "one"))), 9);
   assert.equal(await start(t, store, deps(pod("agentrun-5c4b7f9d8-m8z1w", "two"))), 0, "a new pod, a new deploy: the words read the same keys, none rebuilt");
 });
