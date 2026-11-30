@@ -1,6 +1,6 @@
 {
   "name": "@parcha/agentrun-computer",
-  "version": "0.1.0-beta.75",
+  "version": "0.1.0-beta.76",
   "description": "The open platform's computer protocol: a daemon in every computer, and one provisioner per vendor, starting with Docker.",
   "keywords": [
     "agentrun",
@@ -15,6 +15,7 @@
     "sprites",
     "instabox",
     "northflank",
+    "maritime",
     "freestyle"
   ],
   "type": "module",
@@ -101,6 +102,10 @@
     "./freestyle": {
       "types": "./dist/freestyle.d.ts",
       "default": "./dist/freestyle.js"
+    },
+    "./maritime": {
+      "types": "./dist/maritime.d.ts",
+      "default": "./dist/maritime.js"
     },
     "./northflank": {
       "types": "./dist/northflank.d.ts",
