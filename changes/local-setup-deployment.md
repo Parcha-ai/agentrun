@@ -9,6 +9,8 @@ Operators can enable environment-backed per-run Composio provisioning on the ful
 Accounts-off servers can explicitly delegate individual tool approval decisions to a trusted backend with `AGENTRUN_HOST_APPROVALS=1`; configured operator tokens can answer each parked call once, while console cookies, API keys and run credentials retain no approval authority.
 
 Deploy selected local Claude Code, Codex and Pi setups with `agentrun deploy PROJECT --from RUNTIME --to DESTINATION`.
+The hosted compatibility manifest names every route used during upload, including connector import and source sync.
+
 The CLI previews and uploads agent instructions, complete authored skill assets and supported configuration,
 then moves the same agent into managed execution. Application files and Git history stay in a separate Git-provider
 connection; the selected source folder supplies configuration context. `connect --from` stops after upload; `deploy --connected` preserves
