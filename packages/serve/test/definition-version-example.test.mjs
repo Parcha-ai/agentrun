@@ -3,6 +3,9 @@
 // agent at revision 1, sent with the version its GET read back, was told "definition.version is 2 here ..., e.g. 1".
 import assert from "node:assert/strict";
 import { test } from "node:test";
+import { commitAgent, createAgent } from "../dist/agents-store.js";
+import { checkDefinitionBody } from "../dist/validate.js";
+import { storeOn } from "./store-helpers.mjs";
 import { agent, serve } from "./support.mjs";
 
 const versionIssue = (answer) => {
@@ -64,4 +67,18 @@ test("a create names revision 1: a create sent with another version is told 1, w
   assert.deepEqual(issue, { field: "definition.version", reason: "not_an_option", message: "definition.version is 1 here: the number of the revision this definition leaves current", fix: "Send 1, or leave definition.version out.", example: 1 });
   const fixed = await api("POST", "/agents", { ...sent, definition: { ...sent.definition, version: issue.example } });
   assert.equal(fixed.status, 201, JSON.stringify(fixed.body));
+});
+
+// The commit checks the contract's version again on the agent it reads in its own turn (a request's fast check read it
+// earlier, so another edit may have landed between): that refusal gives a version past the current one too.
+test("the commit's own check of a contract version gives a version past the current one", async (t) => {
+  const { store } = await storeOn(t);
+  const read = await createAgent(store, checkDefinitionBody(agent("committed")));
+  const edit = checkDefinitionBody({ definition: { id: "committed", version: 1, name: "committed", instructions: "Answer briefly.", skills: [], tools: [] } }, { creating: false });
+  await assert.rejects(commitAgent(store, read, edit, { contract: true }), (error) => {
+    assert.deepEqual(error.extra?.fields, [{ field: "definition.version", reason: "not_an_option", message: "definition.version is past 1 here: the current revision's number", fix: "Send a version past 1, such as 2.", example: 2 }]);
+    return true;
+  });
+  const landed = await commitAgent(store, read, { ...edit, definition: { ...edit.definition, version: 2 } }, { contract: true });
+  assert.equal(landed.version, 2);
 });
