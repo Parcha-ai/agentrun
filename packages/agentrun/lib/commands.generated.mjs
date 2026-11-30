@@ -3689,8 +3689,8 @@ export const COMMANDS = [
       {
         "name": "max_cost_usd",
         "type": "number",
-        "required": true,
-        "description": "The new cap, above the run's current cap."
+        "required": false,
+        "description": "The new cap, above the run's current cap. Required without `limits`; beside them, their new sum (422 `invalid` otherwise). A run started with budgets takes no cap alone (422 `not_allowed`: send `limits`)."
       }
     ],
     "hasBody": true,

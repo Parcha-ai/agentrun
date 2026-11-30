@@ -151,6 +151,9 @@ export interface components {
     features: components["Features"];
     regions: components["Region"][];
     limits: components["Limits"];
+    budgets: {
+      limits: boolean;
+    };
     learning_model: {
       location: "server" | "native";
       ready: boolean;
@@ -307,6 +310,14 @@ export interface components {
     upper_bound?: true;
     credits_charged?: number;
     credits_held?: number;
+    limits?: {
+      time_usd: number;
+      other_usd: number;
+      allowances?: {
+        provider: string;
+        usd: number;
+      }[];
+    };
     unknown?: "booking_unread";
     tokens?: {
       input: number;
@@ -1153,6 +1164,14 @@ export interface components {
     effort?: components["Effort"];
     max_cost_usd?: number;
     quote_id?: string;
+    limits?: {
+      time_usd: number;
+      other_usd: number;
+      allowances?: {
+        provider: string;
+        usd: number;
+      }[];
+    };
     model_key?: string;
     keys?: Record<string, string>;
     mcp_auth?: Record<string, {
@@ -1198,6 +1217,14 @@ export interface components {
     effort?: components["Effort"];
     max_cost_usd?: number;
     quote_id?: string;
+    limits?: {
+      time_usd: number;
+      other_usd: number;
+      allowances?: {
+        provider: string;
+        usd: number;
+      }[];
+    };
     model_key?: string;
     keys?: Record<string, string>;
     mcp_auth?: Record<string, {
@@ -2222,6 +2249,14 @@ export interface operations {
         kind: "start_run";
         agent_id: string;
         input: Record<string, unknown>;
+        limits?: {
+          time_usd: number;
+          other_usd: number;
+          allowances?: {
+            provider: string;
+            usd: number;
+          }[];
+        };
         effort?: components["Effort"];
         max_cost_usd?: number;
       } | {
@@ -2351,6 +2386,14 @@ export interface operations {
         kind: "start_run";
         agent_id: string;
         input: Record<string, unknown>;
+        limits?: {
+          time_usd: number;
+          other_usd: number;
+          allowances?: {
+            provider: string;
+            usd: number;
+          }[];
+        };
         effort?: components["Effort"];
         max_cost_usd?: number;
       } | {
@@ -4407,6 +4450,14 @@ export interface operations {
         kind: "start_run";
         agent_id: string;
         input: Record<string, unknown>;
+        limits?: {
+          time_usd: number;
+          other_usd: number;
+          allowances?: {
+            provider: string;
+            usd: number;
+          }[];
+        };
         effort?: components["Effort"];
         max_cost_usd?: number;
       } | {
@@ -6004,6 +6055,14 @@ export interface operations {
           kind: "start_run";
           agent_id: string;
           input: Record<string, unknown>;
+          limits?: {
+            time_usd: number;
+            other_usd: number;
+            allowances?: {
+              provider: string;
+              usd: number;
+            }[];
+          };
           effort?: components["Effort"];
           max_cost_usd?: number;
         } | {
@@ -6440,11 +6499,27 @@ export interface operations {
   };
   raiseRunCap: {
     body: {
-      max_cost_usd: number;
+      max_cost_usd?: number;
+      limits?: {
+        time_usd?: number;
+        other_usd?: number;
+        allowances?: {
+          provider: string;
+          usd: number;
+        }[];
+      };
     };
     answer: {
       run_id: string;
       max_cost_usd: number;
+      limits?: {
+        time_usd: number;
+        other_usd: number;
+        allowances?: {
+          provider: string;
+          usd: number;
+        }[];
+      };
       resumed: boolean;
       message_id?: string;
       note?: string;
@@ -7964,6 +8039,14 @@ export interface operations {
         kind: "start_run";
         agent_id: string;
         input: Record<string, unknown>;
+        limits?: {
+          time_usd: number;
+          other_usd: number;
+          allowances?: {
+            provider: string;
+            usd: number;
+          }[];
+        };
         effort?: components["Effort"];
         max_cost_usd?: number;
       } | {
@@ -8093,6 +8176,14 @@ export interface operations {
         kind: "start_run";
         agent_id: string;
         input: Record<string, unknown>;
+        limits?: {
+          time_usd: number;
+          other_usd: number;
+          allowances?: {
+            provider: string;
+            usd: number;
+          }[];
+        };
         effort?: components["Effort"];
         max_cost_usd?: number;
       } | {
