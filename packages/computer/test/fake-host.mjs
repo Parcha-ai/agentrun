@@ -491,7 +491,7 @@ export function fakeHost({
 				if (text.length < length || stored) return;
 				stored = true;
 				m.files.set(argv[4], Buffer.from(text.slice(0, length), "base64"));
-				fake.uploads.push({ machine: m.id, path: argv[4], through: "exec" });
+				fake.uploads.push({ machine: m.id, path: argv[4], through: "exec", ...(m.rootOnly ? { rootOnly: [...m.rootOnly] } : {}) });
 				proc.exit(0);
 			};
 			proc.onWrite = done;
