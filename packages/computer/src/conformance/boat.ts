@@ -1,4 +1,4 @@
-// boat for the conformance CLI: `npm run conformance -w @parcha/agentrun-computer -- --provider boat`. It makes real
+// boat for the conformance CLI: `pnpm --filter @parcha/agentrun-computer run conformance --provider boat`. It makes real
 // sandboxes, which bill while they run, so it runs only with AGENTRUN_COMPUTER_LIVE_BOAT=1 and your own key, under
 // COMPUTER_BOAT_API_KEY (never BOAT_API_KEY, which may hold another account's). Every computer of a run has a deadline
 // of at most 30 minutes, which boat's ttlSeconds and the janitor keep. A trial account starts 5 sandboxes a minute
