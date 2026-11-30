@@ -85,7 +85,7 @@ import type { DraftDecisions } from "./learn/workflow-draft.js";
 import { purgedRun } from "./purged-workflow.js";
 import { answerLlms, MCP_PATH, mcpEndpoint } from "./mcp.js";
 import { openapiDocument, servedOpenapi, UNSUPPORTED } from "./openapi.js";
-import { boxAvailability, boxesLine, defaultPlaceOf, NEW_AGENT_TOOLS, newAgentPlace, noBoxReason, noBoxRefusal, type Place, placesOf, resolvePlace, type RunnerShell } from "./place.js";
+import { boxAvailability, boxesLine, defaultPlaceOf, NEW_AGENT_TOOLS, newAgentPlace, noBoxReason, noBoxRefusal, type NoExecAsker, type Place, placesOf, resolvePlace, type RunnerShell } from "./place.js";
 import { boxAllowOf, boxAllowSetIn } from "./box-settings.js";
 import { dockerLimitsOf } from "./workspace/computer-deps.js";
 import { Owner, passwordProblem, SESSION_MS } from "./owner.js";
@@ -4028,8 +4028,9 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
    *  (null: in none), whoever asks: its MCP servers are the ones its runs call, and one in a workspace names no paired
    *  computer. A revision that asks to learn, on a server whose learning switch is off, saves with a warning that its runs
    *  learn nothing (`unlearned`), whatever kind of agent it is: every run's learning start reads the same switch and the
-   *  same setting (runs-over-store.ts learningStartFor). */
-  async function saveable(revision: NewRevision, previous: RevisionRow | null | undefined, { toolsUnnamed = false, workspace }: { toolsUnnamed?: boolean; workspace: string | null }): Promise<{ warnings: InputIssue[]; stamp: SaveStamp }> {
+   *  same setting (runs-over-store.ts learningStartFor). `asker`: "package" for a template package's apply, whose
+   *  refusal for want of a shell names agent.md's `computer` (place.ts noExecIssue), not a definition's. */
+  async function saveable(revision: NewRevision, previous: RevisionRow | null | undefined, { toolsUnnamed = false, workspace, asker = "definition" }: { toolsUnnamed?: boolean; workspace: string | null; asker?: NoExecAsker }): Promise<{ warnings: InputIssue[]; stamp: SaveStamp }> {
     // The store's NewRevision keeps the revision's fields under `body` (AgenticBody|WorkflowBody); build the flat shape the
     // host checks (runnable.ts RevisionShape) from it, as shapeOf does for a run's Revision.
     const body = revision.body as AgenticBody & Partial<WorkflowBody>;
@@ -4045,7 +4046,7 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
       return { warnings: unlearned, stamp: {} };
     }
     if (cliLearningOf(body) || sdkOf(body)) return { warnings: unlearned, stamp: {} };
-    const noPlace = await noPlaceOf(revision, toolsUnnamed);
+    const noPlace = await noPlaceOf(revision, toolsUnnamed, asker);
     await loginNow();
     // A workflow's own issues, as POST /workflows/validate lists them (workflowIssues: the DSL's checks, the durable
     // runner's refusal), refuse its save before anything is written, each at its path under definition.workflow. Asked
@@ -4067,14 +4068,14 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
     const listing = await mcpListingOf(revision, previous?.mcpPin, workspace);
     const mcp = listing.tools;
     const { monid, warnings: usage = [] } = (await monidPinOf(revision, previous)) ?? {};
-    const blockers = await blockersOf(envAtPlace(env, shape.place), shape, settings.get(), { boxes: boxOffers, computerReady, shellOf, noExec: await noExecNow(), offers, mcp, monid });
+    const blockers = await blockersOf(envAtPlace(env, shape.place), shape, settings.get(), { boxes: boxOffers, computerReady, shellOf, noExec: await noExecNow(), asker, offers, mcp, monid });
     // An agent's default cap caps each run started without one of its own, and a web tool resolves by the cap: what a cap
     // alone keeps from running under the definition's own picks, whatever this host's settings, would keep every such run
     // from running, so the save is refused, not each run (claude-agent's or codex's own search, picked, under a cap).
     if ((body.maxCostUsd ?? 0) > 0) {
       const key = (b: Blocker) => `${b.field}\n${b.message}`;
-      const plain = new Set((await blockersOf(env, shape, {}, { boxes: boxOffers, computerReady, shellOf, noExec: await noExecNow(), offers, mcp, monid })).map(key));
-      const capped = await blockersOf(env, shape, {}, { capped: true, capUsd: body.maxCostUsd, boxes: boxOffers, computerReady, shellOf, noExec: await noExecNow(), offers, mcp, monid, decisionPrice });
+      const plain = new Set((await blockersOf(env, shape, {}, { boxes: boxOffers, computerReady, shellOf, noExec: await noExecNow(), asker, offers, mcp, monid })).map(key));
+      const capped = await blockersOf(env, shape, {}, { capped: true, capUsd: body.maxCostUsd, boxes: boxOffers, computerReady, shellOf, noExec: await noExecNow(), asker, offers, mcp, monid, decisionPrice });
       // A model with no price (`unpriced`) is a setting this host fixes (AGENT_MODEL_PRICE): a warning, as it is; the
       // agent saves and updates, and only a run under the cap is refused (409). So is a cap below what the model needs for
       // one more step and an answer (`short`): the agent saves, and its runs wrap up at their first tool call. A tool's
@@ -4102,13 +4103,13 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
    *  runner has no shell (Mode 1), is refused, naming a box or the runner, never given another box (place.ts
    *  noBoxRefusal). On Mode 2 it saves for the runner, as it always did, except on an Archil region with no serverless
    *  exec, where one that names a shell tool is refused, naming a sandbox computer, Docker answering or not
-   *  (runnerShellNow); one that names no tools saves on the runner with none (defaultToolsAt). Native,
-   *  CLI-learning and SDK agents run elsewhere. */
-  async function noPlaceOf(revision: NewRevision, toolsUnnamed: boolean): Promise<InputIssue | undefined> {
+   *  (runnerShellNow), in `asker`'s shape (a package's names agent.md's `computer`); one that names no tools saves on the
+   *  runner with none (defaultToolsAt). Native, CLI-learning and SDK agents run elsewhere. */
+  async function noPlaceOf(revision: NewRevision, toolsUnnamed: boolean, asker: NoExecAsker): Promise<InputIssue | undefined> {
     const body = revision.body as AgenticBody;
     if (revision.kind !== "agentic" || nativeOf(body) || cliLearningOf(body) || sdkOf(body)) return undefined;
     if (body.place !== undefined || body.computer !== undefined) return undefined;
-    return noBoxRefusal(toolsUnnamed ? undefined : body.tools ?? [], boxOffers, toolOf, await runnerShellNow());
+    return noBoxRefusal(toolsUnnamed ? undefined : body.tools ?? [], boxOffers, toolOf, await runnerShellNow(), asker);
   }
 
   /** An agentic `revision`'s monid pin (monid.ts pinMonid) and a warning per endpoint priced by usage; a grant that
@@ -4153,7 +4154,8 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
     const entry = await agents.create(definition, async (revision) => {
       // A template's apply says whether its package named its tools (applyWith): one that named none, and no computer
       // list, is the agent that would get Docker's box, whatever its grants compiled to, and is refused where there is none.
-      const saved = await saveable(revision, null, { toolsUnnamed: toolsUnnamed ?? definition.definition.tools === undefined, workspace: workspaceNow() ?? null });
+      // Its refusals name agent.md's fields, which its author edits, not the definition it compiled to.
+      const saved = await saveable(revision, null, { toolsUnnamed: toolsUnnamed ?? definition.definition.tools === undefined, workspace: workspaceNow() ?? null, asker: template ? "package" : "definition" });
       warnings = saved.warnings;
       return saved.stamp;
     }, place.mode === "sandbox" && tools ? { place, tools } : undefined, template);
@@ -4169,8 +4171,9 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
     let warnings: InputIssue[] = [];
     const workspace = (await store.agents.workspace(entry.agent.id)) ?? null;
     const check = async (revision: NewRevision, on: RevisionRow | null) => {
-      // The pins of the revision this try builds on (commitAgent's read, a retry's newer one) carry what it kept.
-      const saved = await saveable(revision, on, { workspace });
+      // The pins of the revision this try builds on (commitAgent's read, a retry's newer one) carry what it kept. An apply
+      // with agent_id is refused in its package's words, as its fresh apply is (createAgentOf).
+      const saved = await saveable(revision, on, { workspace, asker: options.template ? "package" : "definition" });
       warnings = saved.warnings;
       return saved.stamp;
     };
@@ -4299,7 +4302,7 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
         const { definition: made, skills } = checkDefinitionBody(p.made.agent, { harnesses });
         revision = makeRevision(made, skills ?? {}, undefined);
       }
-      const refused = await noPlaceOf(revision, p.onto ? false : p.toolsUnnamed);
+      const refused = await noPlaceOf(revision, p.onto ? false : p.toolsUnnamed, "package");
       if (refused) throw invalid([refused]);
     }
     // A skip's `code` is the apply's warning's for it: not_set_up_here for one this server makes once it is set up (a
