@@ -16,6 +16,7 @@ import type { InputIssue } from "./errors.js";
 import { type MessageOrigin, originOf } from "./timeline/index.js";
 import type { Plane } from "./tool-plane.js";
 import type { RunTrigger } from "./triggers.js";
+import { limitsBody, runLimitsOf, type RunLimits } from "./run-limits.js";
 import { ID, isObject, type Json } from "./validate.js";
 import type { Place } from "./workspace/place.js";
 import { relativeSegments } from "./workspace/paths.js";
@@ -47,6 +48,9 @@ export interface RunLaunch {
   readonly model?: { readonly provider: string; readonly modelId: string };
   readonly effort?: string;
   readonly maxCostUsd?: number;
+  /** The run's budgets as its start named them (run-limits.ts), which add up to `maxCostUsd`; absent for a run started
+   *  without them. A raise's are on its command row (limitsNowOf). */
+  readonly limits?: RunLimits;
   /** The tool plane as the server resolved it at start (tool-plane.ts). */
   readonly plane?: Plane;
   /** Whether a person can answer a tool call's approval for this run. */
@@ -233,6 +237,7 @@ export function launchBody(launch: RunLaunch): Json {
     ...(launch.model ? { model: launch.model } : {}),
     ...(launch.effort !== undefined ? { effort: launch.effort } : {}),
     ...(launch.maxCostUsd !== undefined ? { max_cost_usd: launch.maxCostUsd } : {}),
+    ...(launch.limits ? { limits: limitsBody(launch.limits) } : {}),
     ...(launch.plane ? { plane: launch.plane } : {}),
     ...(launch.approvers !== undefined ? { approvers: launch.approvers } : {}),
     ...(launch.documents !== undefined ? { documents: launch.documents } : {}),
@@ -298,6 +303,7 @@ export function readLaunchBody(stored: unknown): RunLaunch | undefined {
   const boxAllow = readBoxAllow(stored.box_allow);
   const archilDisk = readDisk(stored.archil_disk);
   const hold = readHold(stored.hold);
+  const limits = runLimitsOf(stored.limits);
   return {
     input: stored.input,
     ...(isObject(stored.sdk) && sdkBindingOf(stored.sdk) && typeof stored.sdk.instructions === "string" ? {sdk: stored.sdk as unknown as NonNullable<RunLaunch["sdk"]>} : {}),
@@ -310,6 +316,7 @@ export function readLaunchBody(stored: unknown): RunLaunch | undefined {
     ...(model ? { model } : {}),
     ...(typeof stored.effort === "string" ? { effort: stored.effort } : {}),
     ...(typeof stored.max_cost_usd === "number" ? { maxCostUsd: stored.max_cost_usd } : {}),
+    ...(limits ? { limits } : {}),
     ...(isObject(stored.plane) ? { plane: stored.plane as Plane } : {}),
     ...(typeof stored.approvers === "boolean" ? { approvers: stored.approvers } : {}),
     ...(typeof stored.documents === "string" ? { documents: stored.documents } : {}),

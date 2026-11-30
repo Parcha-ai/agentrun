@@ -104,7 +104,8 @@ import { durationMs, logLine } from "./print.js";
 import { type RunMoment, type State, type Status } from "./run-view.js";
 import { keepPresence, type Presence, refusedEnd, runnersRefused } from "./runner/presence.js";
 import { openRoundsOf } from "./learning-rounds.js";
-import { approve, archiveRun, cancel, idempotencyMismatch, message, pause as pauseRunOverStore, prepareLaunch, raiseCap, resume as resumeRunOverStore, RUN_ID_RESERVATION_STALE_MS, runExists, type StartDeps, startInline, type StartOptions, startRun, stop as stopRunOverStore } from "./runs-over-store.js";
+import { approve, archiveRun, cancel, idempotencyMismatch, message, pause as pauseRunOverStore, prepareLaunch, raiseBudgets, raiseCap, resume as resumeRunOverStore, RUN_ID_RESERVATION_STALE_MS, runExists, type StartDeps, startInline, type StartOptions, startRun, stop as stopRunOverStore } from "./runs-over-store.js";
+import { capOfBody, limitsBody, limitsIssues } from "./run-limits.js";
 import { builtOfNow, factsOverStore, keptFactory, listedItem, liveOf, lookingBackEnd, momentOverStore, billableUsdOf, runCostOverStore, runViewOverStore, summaryOverStore, timelineOverStore, type ViewDeps, viewOverStore, withheldOverStore } from "./store-view.js";
 import { healEndedCosts } from "./cost-heal.js";
 import { reconcileProjectCheckpoints } from "./source-sync/checkpoints.js";
@@ -1294,6 +1295,9 @@ function capabilitiesWith(env: NodeJS.ProcessEnv, maxRuns: number, harnesses: Ha
       sdk_runs: { started_at: true, title: true, labels: true, max_open_s: SDK_MAX_OPEN_MS / 1000 },
       triggers: { routes: true, sources: [...SOURCE_KINDS], targets: [...TARGET_KINDS], min_every_s: MIN_EVERY_S, history_kept: HISTORY_KEPT, catchup_window_s: CATCHUP_WINDOW_S, failures_to_pause: FAILURES_TO_PAUSE, webhook: { signing: "standard-webhooks/v1", signatures: [...SCHEME_NAMES], tolerance_s: HOOK_TOLERANCE_S, max_body_bytes: webhook.push!.maxBodyBytes, payload_kept_bytes: PAYLOAD_KEPT_BYTES, at_rest: "sealed" } },
     },
+    /** A run's budgets (run-limits.ts): kept, shown and raised, never enforced yet; `limits` turns true once the server
+     *  enforces each budget, and a caller sends them only then. */
+    budgets: { limits: false },
     regions: [{ id: "local", jurisdiction: null, state: "live" }],
     /** This server's own: where its OpenAPI document is, beside this one. */
     links: { openapi: "/v2/openapi.json" },
@@ -4892,7 +4896,7 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
     // asked with no model_key or no max_cost_usd of its own, nothing starts and nothing is stored. On a server whose
     // learning is off it could learn nothing: refused in words, never started given nothing.
     if (isObject(raw) && isObject(raw.learning) && learning === "off") throw new ApiError("learning_off", RUN_LEARNING_OFF);
-    if (isObject(raw) && isObject(raw.learning) && (raw.model_key === undefined || raw.max_cost_usd === undefined)) throw new ApiError("learning_needs_cap", RUN_LEARNING_NEEDS_CAP);
+    if (isObject(raw) && isObject(raw.learning) && (raw.model_key === undefined || capOfBody(raw) === undefined)) throw new ApiError("learning_needs_cap", RUN_LEARNING_NEEDS_CAP);
     const { body, handed } = handedLaunchSecrets(raw, handedBy(req));
     // Its mcp_auth checked against the servers its agent's runs call: the agent's workspace's, whoever starts it.
     const runIn = (await store.agents.workspace(agentId)) ?? null;
@@ -5088,7 +5092,7 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
 
   /** A run create's body as POST /agents/{id}/runs checks it before it reads the agent: each field issue. */
   function runBodyIssues(body: Json): InputIssue[] {
-    const issues = unknownFields(body, ["input", "revision", "file_ids", "effort", "max_cost_usd", "quote_id", "learning", "archil_disk", "repo", "workflow_first", "hold", "hold_minutes", "labels", "run_id"]);
+    const issues = unknownFields(body, ["input", "revision", "file_ids", "effort", "max_cost_usd", "limits", "quote_id", "learning", "archil_disk", "repo", "workflow_first", "hold", "hold_minutes", "labels", "run_id"]);
     issues.push(...holdIssues(body));
     issues.push(...runIdIssues(body.run_id, Date.now()));
     if (body.repo !== undefined && !(typeof body.repo === "string" && REPO_NAME.test(body.repo))) issues.push({ field: "repo", reason: "wrong_type", message: "repo is a GitHub repository as owner/name, one the agent is bound to" });
@@ -5102,6 +5106,7 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
     if (body.revision !== undefined && (typeof body.revision !== "string" || !ID.test(body.revision))) issues.push({ field: "revision", reason: "wrong_type", message: "revision is a revision id of this agent" });
     if (body.effort !== undefined && !(EFFORTS as readonly unknown[]).includes(body.effort)) issues.push({ field: "effort", reason: "not_an_option", message: `effort is one of ${EFFORTS.join(", ")}` });
     if (body.max_cost_usd !== undefined && !(typeof body.max_cost_usd === "number" && body.max_cost_usd > 0 && Number.isFinite(body.max_cost_usd))) issues.push({ field: "max_cost_usd", reason: "wrong_type", message: "max_cost_usd is a number above 0" });
+    issues.push(...limitsIssues(body));
     if (body.file_ids !== undefined && !Array.isArray(body.file_ids)) issues.push({ field: "file_ids", reason: "wrong_type", message: "file_ids is a list of file ids" });
     if (body.workflow_first !== undefined && typeof body.workflow_first !== "boolean") issues.push({ field: "workflow_first", reason: "wrong_type", message: "workflow_first is true or false" });
     if (isObject(body.learning)) issues.push(...runLearningIssues(body.learning));
@@ -6349,8 +6354,15 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
         // while this body was on its way.
         if (!ID.test(id) || !(await store.runs.get(id))) throw new ApiError("not_found", `no run ${id}`);
         const body = await bodyOf(req);
-        const extra = unknownFields(body, ["max_cost_usd"]);
+        const extra = unknownFields(body, ["max_cost_usd", "limits"]);
         if (extra.length) throw invalid(extra);
+        // A run started with budgets is raised by them (run-limits.ts raisedLimits): its cap is their new sum.
+        if (body.limits !== undefined) {
+          const run = await needRun(id);
+          const { capUsd, limits, resumed, messageId, note } = await raiseBudgets(store, run, body);
+          const { status, state } = await runStatusState(run.id);
+          return send(res, 200, { run_id: run.id, max_cost_usd: capUsd, limits: limitsBody(limits), resumed, ...(messageId ? { message_id: messageId } : {}), ...(note ? { note } : {}), status, state });
+        }
         const cap = body.max_cost_usd;
         if (!(typeof cap === "number" && Number.isFinite(cap) && cap > 0)) throw invalid([{ field: "max_cost_usd", reason: cap === undefined ? "missing" : "wrong_type", message: "max_cost_usd is a number above 0" }]);
         const run = await needRun(id);

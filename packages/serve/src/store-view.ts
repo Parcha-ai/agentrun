@@ -20,6 +20,7 @@ import type { CapLimit } from "./cap.js";
 import { refusedEndMessage, RUNNER_REFUSED_CODE } from "./runner/presence.js";
 import { cutAnswerEnd, OUTPUT_LIMIT } from "./runner/loop-contract.js";
 import { launchOf } from "./handed-values.js";
+import { limitsBody, limitsNowOf } from "./run-limits.js";
 import { learningStartOf, RUN_TITLE_CHARS, type RunLaunch, seedFailed } from "./run-launch.js";
 import { forgetPersonText, PERSON_CUT, personClean, titleHeadHeld } from "./person-text.js";
 import {
@@ -533,8 +534,11 @@ async function storeRunIn(store: Store, runId: string, deps: ViewDeps, cut: Awai
   // The run's cap as it stands, through the one reader the runner's gate reads too (capNowOf): a raise taken shows in the
   // run's cost.cap_usd and its budget card, never the old cap.
   const capUsd = capNowOf(launch?.maxCostUsd, records.entries);
+  // The budgets that cap is split into, as its newest raise its runner took left them (read only for a run that has them).
+  const limits = launch?.limits ? limitsNowOf(launch.limits, await commandsNow()) : undefined;
   const meta: RunViewMeta = {
     ...(capUsd !== undefined ? { max_cost_usd: capUsd } : {}),
+    ...(limits ? { limits } : {}),
     ...(Object.keys(answers).length ? { approvals: answers } : {}),
     ...(stoppedByPerson(runRow, row.kind) || asked ? { stopped_after: usersOf(rows) } : {}),
   };
@@ -700,7 +704,9 @@ function costOfView(run: StoreRun): Record<string, unknown> {
   // The run's cap as it stands (its view's meta: the newest raise's, else the launch's).
   const cap = run.view.meta.max_cost_usd;
   const tokens = tokensOfView(run);
-  return { usd, basis: basisOfView(run, words), charge_state: null, cap_usd: cap ?? null, ...(soFar ?? {}), ...(upper ?? {}), ...(unread ?? {}),...(plan ? { plan: { requests: plan.requests, tokens: plan.tokens, on } } : {}), ...(tokens ? { tokens } : {}) };
+  // The budgets the cap is split into, as given (run-limits.ts): none on a run started without them.
+  const limits = run.view.meta.limits;
+  return { usd, basis: basisOfView(run, words), charge_state: null, cap_usd: cap ?? null, ...(limits ? { limits: limitsBody(limits) } : {}), ...(soFar ?? {}), ...(upper ?? {}), ...(unread ?? {}),...(plan ? { plan: { requests: plan.requests, tokens: plan.tokens, on } } : {}), ...(tokens ? { tokens } : {}) };
 }
 
 /** What run `runId`'s paid tool calls cost, the run read's `cost.tools_usd` (server.ts allInViewOf): the charges its
