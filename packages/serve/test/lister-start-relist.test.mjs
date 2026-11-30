@@ -11,6 +11,7 @@ import { commitWrites } from "@earendil-works/pi-durable/testing";
 import { agentWithRevision, storeOn } from "./store-helpers.mjs";
 
 const { createLister, KEYS_SETTING } = await import("../dist/run-listing.js");
+const { withSecrets } = await import("../dist/secrets.js");
 
 /** `failed` failed runs and `ended` ended ones, each with a short journal, none of their listings built. */
 async function seed(store, { failed, ended }) {
@@ -88,4 +89,23 @@ test("a server with no seal key rebuilds each failed run's listing at every star
   assert.equal(await start(t, store, { ...deps(env, []), sealKey: undefined }), 4);
   assert.equal(await start(t, store, { ...deps(env, []), sealKey: undefined }), 3);
   assert.equal(await store.settings.get(KEYS_SETTING), undefined);
+});
+
+test("a key moved to another name, or from the server's own to a saved one, its value the same, rebuilds each failed run's listing: the server's keys do not enumerate (withSecrets), and the name decides which key a refusal names", { timeout: 120_000 }, async (t) => {
+  const { store } = await storeOn(t);
+  await seed(store, { failed: 3, ended: 1 });
+  const [first, second] = ["OPENAI_API_KEY", "OPENROUTER_API_KEY"];
+  for (const name of [first, second]) {
+    const was = process.env[name];
+    delete process.env[name];
+    t.after(() => (was === undefined ? delete process.env[name] : (process.env[name] = was)));
+  }
+  const value = "Zq8VbN3xLmT6pR2wYk9HsD4fQ";
+  const savedUnder = (name) => withSecrets({ PATH: "/usr/bin" }, "all", (asked) => (asked === name ? value : undefined));
+  assert.deepEqual(Object.keys(savedUnder(first)), ["PATH"], "the saved key does not enumerate");
+  assert.equal(await start(t, store, deps(savedUnder(first), [value])), 4);
+  assert.equal(await start(t, store, deps(savedUnder(first), [value])), 0, "the same key saved under the same name: none");
+  assert.equal(await start(t, store, deps(savedUnder(second), [value])), 3, "the same value saved under another name: each failed run's");
+  process.env[second] = value;
+  assert.equal(await start(t, store, deps(withSecrets({ PATH: "/usr/bin" }, "all", () => undefined), [value])), 3, "the same value under the same name, now the server's own: each failed run's");
 });
