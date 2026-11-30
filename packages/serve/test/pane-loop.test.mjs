@@ -19,7 +19,7 @@ const { startRunner } = await import("../dist/runner/runner.js");
 const { createDispatchLoop } = await import("../dist/runner/dispatch.js");
 const { CONFORMANCE_TIMING } = await import("../dist/runner/conformance/harness.js");
 const { sendCommand } = await import("../dist/runner/commands.js");
-const { createPaneLoop, mirrorThreads, restoreThreads, ROLLOUT } = await import("../dist/runner/pane-loop.js");
+const { createPaneLoop, mirrorThreads, paneModel, restoreThreads, ROLLOUT } = await import("../dist/runner/pane-loop.js");
 const { bridgeConnection, sharedBox } = await import("../dist/runner/codex-attach.js");
 const { CODEX_TUI_FLAG, paneIssues, paneOf } = await import("../dist/attach-clis.js");
 const { paneAttach, readAgentAttach } = await import("../dist/agent-attach.js");
@@ -57,6 +57,19 @@ test("pane: on only with the server's flag, a CLI a pane runs, no hold, and an a
   assert.equal(paneOf({ pane: "codex" }, "sandbox"), "codex");
   assert.equal(paneOf({ pane: "codex" }, "desktop").field, "pane");
   assert.equal(paneOf({}, "sandbox"), undefined);
+});
+
+test("a pane's model goes where a Codex run's goes: on OpenRouter's key alone, OpenRouter's own Responses API, priced by its catalog entry", async () => {
+  const asked = [];
+  const price = () => 0.5;
+  const model = await paneModel({ provider: "openrouter", modelId: "openai/gpt-6.1-sol" }, undefined, { OPENROUTER_API_KEY: "or-test" }, async (named) => (asked.push(named), price));
+  assert.equal(new URL(model.origin).hostname, "openrouter.ai", "sent to OpenRouter itself, never through a translation");
+  assert.equal(model.model, "openai/gpt-6.1-sol");
+  assert.equal(await model.credential(), "or-test");
+  assert.equal(model.fetch, undefined, "no route translation in between");
+  assert.deepEqual(asked, ["openrouter/openai/gpt-6.1-sol"]);
+  assert.equal(model.price, price);
+  await assert.rejects(paneModel({ provider: "anthropic", modelId: "claude-sonnet-5-5" }, undefined, { OPENROUTER_API_KEY: "or-test" }, async () => price), /OpenAI models/, "a model Codex does not run is refused in providerFor's words");
 });
 
 test("threads: what was mirrored is restored as it was; a partial last line waits for its end; a path that leaves sessions/ is never read or written", async (t) => {
@@ -233,7 +246,8 @@ async function paneRun(t, { idleMs = 60_000 } = {}) {
   const sandbox = localSandbox();
   const logged = [];
   const host = {
-    env: { PATH: process.env.PATH },
+    // The model's gateway: Codex's wire sends the run's model there (paneModel), priced by the route (routeOf).
+    env: { PATH: process.env.PATH, AGENT_MODEL_BASE_URL: origin },
     data: dir,
     journal: (claim) => store.journal(claim),
     store,

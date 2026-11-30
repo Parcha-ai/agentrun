@@ -13,6 +13,9 @@ export const CODEX_TUI_FLAG = "AGENTRUN_EXPERIMENTAL_CODEX_TUI";
 /** Codex's attach CLI: its harness's id, read from its facts as the harness table's are (never its name as a literal). */
 export const CODEX_CLI = codexFacts.id as AttachCli;
 
+/** The wire Codex speaks to its model (its facts'): a Codex pane's model is chosen and sent on it, as a Codex run's is. */
+export const CODEX_WIRE = codexFacts.wire;
+
 /** The CLIs a pane runs. */
 export const ATTACH_CLIS: readonly AttachCli[] = [CODEX_CLI];
 

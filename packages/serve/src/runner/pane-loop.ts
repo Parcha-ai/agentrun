@@ -17,16 +17,18 @@ import { ROOT_CONVERSATION_ID, type StorageWrite } from "@earendil-works/pi-dura
 import type { ModelProxyHooks } from "@parcha/agentrun-kernel/host";
 import { putAgentAttach } from "../agent-attach.js";
 import { loadArchilSettings, noExecRegionOf } from "../archil-settings.js";
-import { CODEX_CLI } from "../attach-clis.js";
+import { CODEX_CLI, CODEX_WIRE } from "../attach-clis.js";
 import { planBeforeRun, PLAN_PROVIDER } from "../chatgpt-plan.js";
+import type { ModelRef } from "../model.js";
+import { modelOn, providerFor } from "../provider.js";
 import type { RunLaunch } from "../run-launch.js";
 import type { RunPatch } from "../store/store.js";
 import { archilWhereHeld, MOUNT_TTL_MS } from "../workspace/archil-claim.js";
 import { scratchFolder } from "../workspace/paths.js";
 import { openRunWorkspace } from "../workspace/run-workspace.js";
-import { claimLiveAt, modelAskOf, PI_WIRES, type AdapterSpecDeps } from "./adapter-run-spec.js";
+import { claimLiveAt, PI_WIRES, type AdapterSpecDeps } from "./adapter-run-spec.js";
 import { claimModelEnv, claimModelKey, claimSecrets, holdRunKey, keyedAtClaim, withoutModelKeys } from "./claim-secrets.js";
-import type { CodexBox } from "./codex-attach.js";
+import type { CodexAttachModel, CodexBox } from "./codex-attach.js";
 import { journalEntries } from "./journal-reader.js";
 import { KINDS } from "./journal-kinds.js";
 import { endedBy, stopEnd, type Claim, type LoopFactory, type StopReason } from "./loop-contract.js";
@@ -38,6 +40,20 @@ const ROOT = ROOT_CONVERSATION_ID;
 const MARK = "agentrun.pane";
 /** A piece of one of Codex's thread files, as it grew: its path under the home's sessions/, and the text appended. */
 export const ROLLOUT = `${MARK}.rollout`;
+/** The pane's model, sent as a Codex run's is (adapters.ts codexOf), since its session is Codex: on Codex's wire, the run's
+ *  pinned model (else the one that wire chooses for the revision's `ref`) where providerFor sends it there (OpenAI's or
+ *  OpenRouter's Responses API, serve's gateway, the ChatGPT plan, or the route's own translation for a model it translates
+ *  onto the wire), priced by the catalog entry of whoever bills it (`priceOf`, by its `provider/model-id`); a plan's never.
+ *  Throws, in providerFor's words, for a model Codex does not run here. */
+export async function paneModel(pinned: ModelRef | undefined, ref: string | undefined, env: NodeJS.ProcessEnv, priceOf: (named: string) => Promise<CodexAttachModel["price"]>): Promise<CodexAttachModel> {
+  const chosen = pinned ? { model: pinned } : await modelOn(CODEX_WIRE, env, ref, CODEX_CLI);
+  if ("why" in chosen) throw new Error(chosen.why);
+  const provider = providerFor(CODEX_WIRE, env, chosen.model, CODEX_CLI);
+  const plan = provider.billing === "plan";
+  const price = plan ? undefined : await priceOf(`${provider.priceModel.provider}/${provider.priceModel.modelId}`);
+  return { model: provider.modelId, origin: provider.origin, credential: provider.credential, ...(plan ? { plan } : {}), ...(price ? { price } : {}), ...(provider.fetch ? { fetch: provider.fetch } : {}), ...(provider.headers ? { headers: provider.headers } : {}) };
+}
+
 /** A pane's end on a person's stop or a cancel: over for good either way (outcome 'cancelled'), since a pane takes no
  *  message that could reopen it; its words still say which. */
 const paneEnd = (cancel: boolean | undefined) => ({ ...stopEnd(true), summary: endedBy(cancel) });
@@ -126,9 +142,8 @@ export function createPaneLoop(launch: RunLaunch, host: AdapterSpecDeps & { read
             holdClaimed(deps.redact, toolEnv);
             const modelEnv = claimModelEnv(host.env, [toolEnv], runKey, claim);
             const body = revision.body as { model?: string };
-            const route = await host.routeOf(modelAskOf(launch.model, body.model), modelEnv, "default", PI_WIRES, undefined, redact);
-            await planBeforeRun(modelEnv, route.provider.plan ? { provider: PLAN_PROVIDER } : undefined);
-            if (route.provider.api !== "openai-responses" || route.provider.auth === "x-api-key") throw new Error(`A Codex pane runs on a Responses model; ${route.model} is not on one.`);
+            const model = await paneModel(launch.model, body.model, modelEnv, async (named) => (await host.routeOf(named, modelEnv, "default", PI_WIRES, undefined, redact)).price);
+            await planBeforeRun(modelEnv, model.plan ? { provider: PLAN_PROVIDER } : undefined);
 
             // The run's folder: on its Archil disk where the server keeps one (Mode 2), else on this machine.
             const archilSettings = await loadArchilSettings(host.store, host.env);
@@ -187,7 +202,7 @@ export function createPaneLoop(launch: RunLaunch, host: AdapterSpecDeps & { read
                 touch.start();
                 turn += 1;
                 const ticket = { turn };
-                await book("runner.request", { turn, model: (request as { model?: string }).model ?? route.model, aggregate: true }).catch((error: unknown) => {
+                await book("runner.request", { turn, model: (request as { model?: string }).model ?? model.model, aggregate: true }).catch((error: unknown) => {
                   touch.end(Date.now());
                   throw error;
                 });
@@ -209,7 +224,7 @@ export function createPaneLoop(launch: RunLaunch, host: AdapterSpecDeps & { read
               makeBox,
               home: codexHome,
               dir: join(home, "private"),
-              model: { model: route.model, origin: route.provider.origin, credential: route.provider.credential, ...(route.provider.plan ? { plan: true } : {}), ...(route.price ? { price: route.price } : {}), ...(route.fetch ? { fetch: route.fetch } : {}), ...(route.provider.headers ? { headers: route.provider.headers } : {}) },
+              model,
               hooks,
               ...(launch.effort !== undefined ? { effort: launch.effort } : {}),
               ...(live ? { live: { host: live.host, bind: live.bind } } : {}),
