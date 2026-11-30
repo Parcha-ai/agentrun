@@ -40,9 +40,15 @@ test('additional catalogue tools cannot evade a broad source MCP deny', async ()
     ['claude-code', { disallowedTools: ['mcp__*'] }],
     ['claude-code', { disallowedTools: 'Bash, mcp__*' }],
   ]) {
-    const snapshot = { source: { runtime }, configuration: { tools: [], permissions } };
-    await assert.rejects(validateSourceToolSelection(f.store, 'source-agent', snapshot, { source_tools: [], added_tools: ['mcp:destination/read'] }), error => error.code === 'input_invalid');
+    const source = snapshot(runtime);
+    Object.assign(source.configuration.permissions, permissions);
+    await assert.rejects(validateSourceToolSelection(f.store, 'source-agent', source, { source_tools: [], added_tools: ['mcp:destination/read'] }), error => error.code === 'input_invalid');
+    assert.equal(sourcePolicy(source, boxes, ['mcp:github/GITHUB_GET_REPOSITORY_CONTENT']).blockers?.[0].code, 'tool_selection');
   }
+  const source = snapshot('claude-code');
+  source.configuration.permissions.disallowedTools = ['mcp__github__GITHUB_GET_REPOSITORY_CONTENT'];
+  assert.equal(sourcePolicy(source, boxes, ['mcp:github/GITHUB_GET_REPOSITORY_CONTENT']).blockers?.[0].code, 'tool_selection');
+  assert.equal(sourcePolicy(source, boxes, ['mcp:docs/read']).blockers, undefined);
 });
 
 test('MCP selection: empty allowlist cannot widen to every tool and resource-only binding works', async () => {
