@@ -1,0 +1,152 @@
+// A run's budgets (`limits`) through the API: a run create (an agent's, and an inline one) and a trigger's target take
+// them, the run's launch keeps them beside its cap, the run read shows them as given, and PATCH /runs/{run_id} raises
+// them, never lowers them. This server enforces only the cap they add up to, and its capabilities say so.
+import assert from "node:assert/strict";
+import { test } from "node:test";
+import { launchOf } from "../dist/handed-values.js";
+import { agent, follow, serve } from "./support.mjs";
+import { fakeClock, firings, made, schedule } from "./trigger-support.mjs";
+
+/** The tests' faux model priced on output only, $100 a million: a request's least (1,024 tokens) is $0.1024. */
+const OUTPUT_PRICED = new URL("./fixtures/faux-output-priced.mjs", import.meta.url).pathname;
+const SETTLED = ["input_required", "completed", "failed", "cancelled"];
+const fields = (answer) => (answer.body.error?.fields ?? []).map((f) => [f.field, f.reason]);
+const LIMITS = { time_usd: 0.5, other_usd: 1, allowances: [{ provider: "daytona", usd: 0.25 }, { provider: "anthropic", usd: 0.25 }] };
+const INLINE = (extra = {}, id = "limits-1") => ({ external: { source: "backend", kind: "expert", id, version: 1 }, definition: { name: "Expert", instructions: "Answer.", skills: [], tools: [], harness: "pi" }, input: { content: "What is six times seven?" }, ...extra });
+
+test("a run created with limits is started (202), and its launch and its read keep them as given, beside the cap they add up to", { timeout: 120_000 }, async (t) => {
+  const { api, store } = await serve(t);
+  await made(api, "budgets");
+  const created = await api("POST", "/agents/budgets/runs", { input: { content: "Answer soon." }, max_cost_usd: 2, limits: LIMITS });
+  assert.equal(created.status, 202, JSON.stringify(created.body));
+  assert.deepEqual([created.body.cost.cap_usd, created.body.cost.limits], [2, LIMITS]);
+  assert.deepEqual((await launchOf(store, created.body.run_id)).limits, { timeUsd: 0.5, otherUsd: 1, allowances: [{ provider: "daytona", usd: 0.25 }, { provider: "anthropic", usd: 0.25 }] });
+  assert.equal((await launchOf(store, created.body.run_id)).maxCostUsd, 2);
+  await follow(api, created.body.run_id, ["completed"]);
+  const read = (await api("GET", `/runs/${created.body.run_id}`)).body;
+  assert.deepEqual([read.status, read.cost.cap_usd, read.cost.limits], ["completed", 2, LIMITS], JSON.stringify(read.cost));
+  // Without max_cost_usd, the cap is their sum; without allowances, they read as none.
+  const summed = await api("POST", "/agents/budgets/runs", { input: { content: "Answer soon." }, limits: { time_usd: 0.25, other_usd: 0.5 } });
+  assert.equal(summed.status, 202, JSON.stringify(summed.body));
+  assert.deepEqual([summed.body.cost.cap_usd, summed.body.cost.limits], [0.75, { time_usd: 0.25, other_usd: 0.5, allowances: [] }]);
+  assert.equal((await launchOf(store, summed.body.run_id)).maxCostUsd, 0.75);
+  await follow(api, summed.body.run_id, ["completed"]);
+});
+
+test("an inline run (POST /runs) takes limits as an agent's run does", { timeout: 120_000 }, async (t) => {
+  const { api, store } = await serve(t);
+  const created = await api("POST", "/runs", INLINE({ limits: LIMITS }));
+  assert.equal(created.status, 202, JSON.stringify(created.body));
+  assert.deepEqual([created.body.cost.cap_usd, created.body.cost.limits], [2, LIMITS], "no max_cost_usd: the sum");
+  assert.equal((await launchOf(store, created.body.run_id)).limits.allowances.length, 2);
+  await follow(api, created.body.run_id, ["completed"]);
+  const refused = await api("POST", "/runs", INLINE({ limits: LIMITS, max_cost_usd: 3 }, "limits-2"));
+  assert.deepEqual([refused.status, ...fields(refused)], [422, ["limits", "invalid"]], JSON.stringify(refused.body));
+});
+
+test("a run body's limits are refused, nothing started, when they do not split its cap or are not budgets", { timeout: 120_000 }, async (t) => {
+  const { api } = await serve(t);
+  await made(api, "refused");
+  const cases = [
+    [{ limits: LIMITS, max_cost_usd: 2.5 }, [["limits", "invalid"]]],
+    [{ limits: { ...LIMITS, cash_usd: 1 } }, [["limits.cash_usd", "not_allowed"]]],
+    [{ limits: { ...LIMITS, allowances: [{ provider: "daytona", usd: 1 }, { provider: "daytona", usd: 1 }] } }, [["limits.allowances[1].provider", "duplicate"]]],
+    [{ limits: { ...LIMITS, allowances: [{ provider: "", usd: 1 }] } }, [["limits.allowances[0].provider", "invalid"]]],
+    [{ limits: { ...LIMITS, allowances: [{ provider: "daytona", usd: 0 }] } }, [["limits.allowances[0].usd", "invalid"]]],
+    [{ limits: { ...LIMITS, time_usd: -1 } }, [["limits.time_usd", "invalid"]]],
+  ];
+  for (const [extra, expected] of cases) {
+    const answer = await api("POST", "/agents/refused/runs", { input: { content: "hi" }, ...extra });
+    assert.deepEqual([answer.status, ...fields(answer)], [422, ...expected], JSON.stringify([extra, answer.body]));
+  }
+  assert.equal((await api("GET", "/agents/refused/runs")).body.runs.length, 0, "nothing started");
+});
+
+test("a run without limits is as before: its read and its launch name none", { timeout: 120_000 }, async (t) => {
+  const { api, store } = await serve(t);
+  await made(api, "plain");
+  const created = await api("POST", "/agents/plain/runs", { input: { content: "Answer soon." }, max_cost_usd: 2 });
+  assert.equal(created.status, 202, JSON.stringify(created.body));
+  assert.equal(created.body.cost.cap_usd, 2);
+  assert.ok(!("limits" in created.body.cost), JSON.stringify(created.body.cost));
+  assert.equal((await launchOf(store, created.body.run_id)).limits, undefined);
+  await follow(api, created.body.run_id, ["completed"]);
+  assert.ok(!("limits" in (await api("GET", `/runs/${created.body.run_id}`)).body.cost));
+});
+
+test("a trigger's target takes limits: its runs start with them, capped at their sum; refused like a run's", { timeout: 180_000 }, async (t) => {
+  const clock = fakeClock("2026-06-01T00:00:00Z");
+  const { api, store } = await serve(t, { triggerClock: clock });
+  await made(api, "nightly");
+  const { max_cost_usd: _, ...target } = schedule("nightly", { every_s: 600, start_at: "2026-06-01T00:10:00Z" }).target;
+  const bad = await api("POST", "/triggers", { ...schedule("nightly", { every_s: 600 }), target: { ...target, limits: { ...LIMITS, cash_usd: 1 } } });
+  assert.deepEqual([bad.status, ...fields(bad)], [422, ["target.limits.cash_usd", "not_allowed"]], JSON.stringify(bad.body));
+  const off = await api("POST", "/triggers", { ...schedule("nightly", { every_s: 600 }), target: { ...target, limits: LIMITS, max_cost_usd: 1 } });
+  assert.deepEqual([off.status, ...fields(off)], [422, ["target.limits", "invalid"]], JSON.stringify(off.body));
+  const created = await api("POST", "/triggers", { ...schedule("nightly", { every_s: 600, start_at: "2026-06-01T00:10:00Z" }), target: { ...target, limits: LIMITS } });
+  assert.equal(created.status, 201, JSON.stringify(created.body));
+  assert.deepEqual([created.body.target.limits, created.body.target.max_cost_usd], [LIMITS, 2], "the target's cap is their sum");
+  clock.to("2026-06-01T00:10:00Z");
+  const [first] = await firings(api, created.body.id, 1);
+  assert.ok(first.run_id, JSON.stringify(first));
+  const run = (await api("GET", `/runs/${first.run_id}`)).body;
+  assert.deepEqual([run.cost.cap_usd, run.cost.limits], [2, LIMITS], JSON.stringify(run.cost));
+  assert.deepEqual((await launchOf(store, first.run_id)).limits?.timeUsd, 0.5);
+  await follow(api, first.run_id, ["completed"]);
+});
+
+test("capabilities say this server keeps a run's budgets and enforces none of them yet", async (t) => {
+  const { api } = await serve(t, { runner: false });
+  const caps = (await api("GET", "/capabilities")).body;
+  assert.deepEqual(caps.budgets, { limits: false });
+});
+
+/** A run of `id` under budgets of $0.05 in all, paused at that cap: its first request (least $0.1024) is refused. */
+async function pausedWith(api, id, limits = { time_usd: 0.01, other_usd: 0.04 }) {
+  assert.equal((await api("POST", "/agents", agent(id))).status, 201);
+  const created = await api("POST", `/agents/${id}/runs`, { input: { content: "Write one.md" }, limits });
+  assert.equal(created.status, 202, JSON.stringify(created.body));
+  await follow(api, created.body.run_id, SETTLED);
+  assert.equal((await api("GET", `/runs/${created.body.run_id}`)).body.pending?.kind, "budget");
+  return created.body.run_id;
+}
+
+test("PATCH raises a run's budgets: a figure left out keeps its own, a new provider is added, the cap is the new sum, and a paused run goes on", { timeout: 120_000 }, async (t) => {
+  const { api } = await serve(t, { faux: OUTPUT_PRICED });
+  const runId = await pausedWith(api, "raised", { time_usd: 0.01, other_usd: 0.03, allowances: [{ provider: "daytona", usd: 0.01 }] });
+  const raised = await api("PATCH", `/runs/${runId}`, { limits: { other_usd: 1, allowances: [{ provider: "e2b", usd: 0.5 }] } });
+  const expected = { time_usd: 0.01, other_usd: 1, allowances: [{ provider: "daytona", usd: 0.01 }, { provider: "e2b", usd: 0.5 }] };
+  assert.deepEqual([raised.status, raised.body.max_cost_usd, raised.body.limits, raised.body.resumed], [200, 1.52, expected, true], JSON.stringify(raised.body));
+  await follow(api, runId, ["completed", "failed", "cancelled"], { deadlineMs: 60_000 });
+  const run = (await api("GET", `/runs/${runId}`)).body;
+  assert.deepEqual([run.status, run.cost.cap_usd, run.cost.limits], ["completed", 1.52, expected], JSON.stringify(run));
+});
+
+test("PATCH refuses a raise that lowers a budget, a cap beside budgets that is not their sum, a cap alone for a run with budgets, and budgets for a run without", { timeout: 120_000 }, async (t) => {
+  const { api } = await serve(t, { faux: OUTPUT_PRICED });
+  const runId = await pausedWith(api, "lowered", { time_usd: 0.01, other_usd: 0.03, allowances: [{ provider: "daytona", usd: 0.01 }] });
+  const cases = [
+    [{ limits: { time_usd: 0.005, other_usd: 1 } }, [["limits.time_usd", "invalid"]]],
+    [{ limits: { allowances: [{ provider: "daytona", usd: 0.001 }] } }, [["limits.allowances[0].usd", "invalid"]]],
+    [{ limits: { other_usd: 1 }, max_cost_usd: 2 }, [["max_cost_usd", "invalid"]]],
+    [{ limits: { other_usd: 1, cash_usd: 1 } }, [["limits.cash_usd", "not_allowed"]]],
+    [{ limits: { allowances: [{ provider: "e2b", usd: 1 }, { provider: "e2b", usd: 2 }] } }, [["limits.allowances[1].provider", "duplicate"]]],
+    [{ max_cost_usd: 2 }, [["max_cost_usd", "not_allowed"]]],
+    [{ limits: {} }, [["limits", "invalid"]]],
+  ];
+  for (const [body, expected] of cases) {
+    const answer = await api("PATCH", `/runs/${runId}`, body);
+    assert.deepEqual([answer.status, ...fields(answer)], [422, ...expected], JSON.stringify([body, answer.body]));
+  }
+  const alone = await api("PATCH", `/runs/${runId}`, { max_cost_usd: 2 });
+  assert.match(alone.body.error.fields[0].fix, /limits/);
+  const run = (await api("GET", `/runs/${runId}`)).body;
+  assert.deepEqual([run.pending?.kind, run.cost.cap_usd], ["budget", 0.05], "a refused raise changes nothing");
+  // A run started without budgets gains none by a raise; its cap alone is raised as before.
+  const plain = await api("POST", "/agents/lowered/runs", { input: { content: "Write one.md" }, max_cost_usd: 0.05 });
+  await follow(api, plain.body.run_id, SETTLED);
+  const gained = await api("PATCH", `/runs/${plain.body.run_id}`, { limits: { time_usd: 1, other_usd: 1 } });
+  assert.deepEqual([gained.status, ...fields(gained)], [422, ["limits", "not_allowed"]], JSON.stringify(gained.body));
+  const capOnly = await api("PATCH", `/runs/${plain.body.run_id}`, { max_cost_usd: 1 });
+  assert.deepEqual([capOnly.status, capOnly.body.max_cost_usd, "limits" in capOnly.body], [200, 1, false], JSON.stringify(capOnly.body));
+});
