@@ -1332,6 +1332,9 @@ export function startRunner(options: RunnerOptions): Runner {
     }
   };
 
+  /** A hold of a run whose claim this runner still has: not lost, its end not landed. A claim of its run by this runner's
+   *  own poll can only be given back. */
+  const liveHold = (held: Held | undefined): boolean => held !== undefined && !held.fence.lost && !held.landed;
   const claimMore = async () => {
     if (polling || closed || killed) return;
     polling = true;
@@ -1345,11 +1348,15 @@ export function startRunner(options: RunnerOptions): Runner {
       // By count alone, one store call claims the batch, each run at its own epoch + 1 (store.runs.claimMany): filling 300
       // loops, or taking a dead runner's runs over, is one transaction, not 300. By memory, each run that fits is claimed
       // on its own (claimByMemory).
+      // Neither ever claims a run this runner still holds, read at the claim's send: a poll that passed the look above
+      // and waited (on the gate, a read, the store's lock) while this process was held may find such a run's lease run out
+      // with its late deadline's renew still to go out or on its way, and a claim would move the epoch past that renew's.
       const sentAt = clock.now();
       const weights = new Map<string, number>();
       let claims: Claim[];
       try {
-        claims = memory ? await claimByMemory(memory, free, weights) : await store.runs.claimMany(name, free, { leaseMs });
+        const except = memory ? [] : [...runs.values()].filter(liveHold).map((held) => held.claim.runId);
+        claims = memory ? await claimByMemory(memory, free, weights) : await store.runs.claimMany(name, free, { leaseMs, ...(except.length > 0 ? { except } : {}) });
       } catch (error) {
         if (error instanceof Unanswered) await giveBackUnknown([]);
         throw error;
@@ -1420,7 +1427,7 @@ export function startRunner(options: RunnerOptions): Runner {
         }
         const before = runs.get(claim.runId);
         // A hold whose end landed holds nothing: that end commit released the run, and a message may have reopened it since.
-        const holding = before !== undefined && !before.fence.lost && !before.landed;
+        const holding = liveHold(before);
         if (closed || killed || holding) {
           // Closed while the batch was claimed (or a run this runner still holds, which a claim cannot be): given back.
           if (holding) emit({ type: "error", runId: claim.runId, step: "claim", message: "claimed a run this runner still holds" });
@@ -1463,6 +1470,8 @@ export function startRunner(options: RunnerOptions): Runner {
     const claims: Claim[] = [];
     for (const runId of waiting) {
       const mib = weighed.get(runId) ?? 0;
+      // A run this runner still holds, its lease run out while this process was held (claimMore): never claimed here.
+      if (liveHold(runs.get(runId))) continue;
       if (holding > 0 && heldMib + mib > budget.budgetMib) break;
       if (closed || killed) break;
       // Another runner may have taken it since the read: then it is not this one's, and the next is tried. A claim that
