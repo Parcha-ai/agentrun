@@ -6,6 +6,8 @@ import { NativeProviderAccounts } from '../dist/native-provider-accounts.js';
 import { NativeHarnessCredentials } from '../dist/harness-credential.js';
 import { NativeProviderVerifications, nativeAccountVerified } from '../dist/native-provider-verification.js';
 import { nativeCredentialVerified } from '../dist/harness-credential-verification.js';
+import { getAgent } from '../dist/agents-store.js';
+import { sourceCredentialModel } from '../dist/source-sync/harness-credential.js';
 
 const SEAL = randomBytes(32), KEY = 'shared-provider-example-0123456789';
 const scope = 'team:example', runtime = 'cursor';
@@ -106,6 +108,21 @@ test('a paid shared verification is reusable only for its exact account generati
     assert.equal(await nativeCredentialVerified(store, at, saved, identity.model), true, 'an explicit agent binding can reuse exactly the checked account/model tuple');
     assert.equal(await nativeCredentialVerified(store, at, saved, 'antigravity/other'), false);
   }
+  const sourceSync = { id: 'a'.repeat(64), snapshot: request.snapshot, project: request.snapshot, configuration: 'd'.repeat(64) };
+  const source = { digest: request.snapshot, source: { runtime: 'antigravity' }, configuration: { model: 'native-model' } };
+  const definition = { instructions: 'Read the reference.', harness: 'antigravity', model: identity.model, sourceSync };
+  await store.agents.create({ id: 'one', name: 'Editable native model' }, { id: 'revision', kind: 'agentic', body: definition });
+  await store.agents.addRevision({ agentId: 'one', id: 'model-edited', kind: 'agentic', body: { ...definition, model: 'antigravity/other' }, ifCurrent: 'revision' });
+  const edited = await getAgent(store, 'one'), editedTarget = { ...target('one'), runtime: 'antigravity', revision: 'model-edited' };
+  const currentBinding = await keys.status(editedTarget);
+  assert.equal(await nativeCredentialVerified(store, editedTarget, currentBinding, sourceCredentialModel(edited, source, 'antigravity')), false,
+    'a model edit cannot use the imported model verification during admission');
+  assert.equal(sourceCredentialModel(edited, source, 'antigravity'), 'antigravity/other', 'explicit account verification targets the model this revision runs');
+  assert.equal(sourceCredentialModel(edited, source, 'antigravity', true), identity.model, 'source preparation checks the incoming source model');
+  assert.equal(sourceCredentialModel(edited, { ...source, digest: 'e'.repeat(64), configuration: { model: 'updated-source-model' } }, 'antigravity'), 'antigravity/updated-source-model',
+    'a newly uploaded snapshot is verified for preparation before replacing the managed revision');
+  await store.agents.addRevision({ agentId: 'one', id: 'model-omitted', kind: 'agentic', body: { ...definition, model: undefined }, ifCurrent: 'model-edited' });
+  assert.equal(sourceCredentialModel(await getAgent(store, 'one'), source, 'antigravity'), null, 'a managed revision with no explicit model cannot inherit an old verification');
   assert.equal(await nativeCredentialVerified(store, { ...target('never-authorized'), runtime: 'antigravity' },
     { binding_id: request.expected_binding_id, generation: 1, account_id: account.account_id, account_generation: 1 }, identity.model), false);
   for (const change of [{ account_id: randomUUID() }, { workspace_id: 'team:other' }, { generation: 2 }, { installation_fingerprint: 'd'.repeat(64) }, { model: 'antigravity/other' }])

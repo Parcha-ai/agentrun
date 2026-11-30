@@ -9,7 +9,7 @@ import { HOST_HARNESS_CREDENTIALS_ENV, NativeHarnessCredentials, harnessCredenti
 import { NativeProviderAccounts, nativeAccountMutation, nativeScope, nativeAccountConflict } from "./native-provider-accounts.js";
 import { NativeProviderVerifications, nativeAccountVerificationMutation } from "./native-provider-verification.js";
 import { nativeCredentialInstallation } from "./harness-credential-install.js";
-import { sourceCredentialContext } from "./source-sync/harness-credential.js";
+import { sourceCredentialContext, sourceCredentialModel } from "./source-sync/harness-credential.js";
 import { NativeCredentialVerifications, NativeCredentialWorkers, harnessVerificationMutation, nativeCredentialVerified, runNativeCredentialVerification } from "./harness-credential-verification.js";
 import { harnessCheck } from "./harness-check.js";
 import { validateSourceToolSelection } from "./source-sync/destination.js";
@@ -2649,7 +2649,7 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
   const sourceWorkspaces = { data, sealKey, env: withSecrets(process.env, "own"), ...(options.archilControl ? { control: options.archilControl } : {}) };
   const localSources = new LocalSources(store, { secrets: () => [...serverSecrets(), sdkSecret, ...tokens.map(entry => entry.token)] });
   const sourceCore = sourceService(store, sourceWorkspaces, async (entry, snapshot) => {
-    const credential = await credentialContext(entry, snapshot);
+    const credential = await credentialContext(entry, snapshot, true);
     const scoped = credential ? await credential.open(credential.status as HarnessCredentialReference) : undefined;
     const prepared = await prepareSource(snapshot, destinationPreparation(store, entry.agent.id, {
       env: () => scoped?.env ?? env, boxes: () => boxOffers, check: async (revision) => saveable(revision, null, { workspace: (await store.agents.workspace(entry.agent.id)) ?? null, ...(scoped ? { nativeEnv: scoped.env } : {}) }),
@@ -2691,7 +2691,6 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
     const credential = await credentialContext(entry, snapshot);
     if (credential) await credential.open(credential.status as HarnessCredentialReference);
   });
-  const credentialOptions = { data, env, sealKey, enabled: options.hostHarnessCredentials === true };
   const credentialKeys = new NativeHarnessCredentials(store, sealKey);
   const credentialChecks = new NativeCredentialVerifications(store, credentialKeys, uuidv7());
   const checkingCredentials = new NativeCredentialWorkers();
@@ -2700,12 +2699,11 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
   const checkingAccounts = new NativeCredentialWorkers();
   stops.unshift(() => checkingCredentials.close());
   stops.unshift(() => checkingAccounts.close());
-  async function credentialContext(entry: AgentEntry, snapshot: SourceSnapshot) {
+  async function credentialContext(entry: AgentEntry, snapshot: SourceSnapshot, preparing = false) {
     if (!options.hostHarnessCredentials) return undefined;
-    const context = await sourceCredentialContext(store, sourceCore.sync, entry, snapshot, credentialOptions);
+    const context = await sourceCredentialContext(store, sourceCore.sync, entry, snapshot, { data, env, sealKey, enabled: options.hostHarnessCredentials === true });
     if (!context) return undefined;
-    const nativeModel = snapshot.configuration.model;
-    const model = nativeModel && context.target.runtime === "antigravity" && !nativeModel.includes("/") ? `antigravity/${nativeModel}` : nativeModel;
+    const model = sourceCredentialModel(entry, snapshot, context.target.runtime, preparing);
     let status = await credentialChecks.status(context.target, context.status);
     if (status.account_id && status.account_generation && status.workspace_id) {
       const views = await accountChecks.views(status.account_id, status.workspace_id, status.account_generation);
@@ -2803,7 +2801,9 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
         },
         modelOf: (_entry, chosen) => runModelRef(scoped.env, chosen),
         bind: async (runId, launch) => {
-          if (!launch.model || launch.harness !== credential.target.runtime) throw new ApiError("agent_not_runnable", "The native grant does not match this run's harness and model.");
+          if (!launch.model || launch.harness !== credential.target.runtime
+            || credential.target.runtime === "antigravity" && `${launch.model.provider}/${launch.model.modelId}` !== credential.model)
+            throw new ApiError("agent_not_runnable", "The native grant does not match this run's harness and model.");
           const fresh = await credential.open(reference);
           const grant = { ...credential.target, ...reference, ...(reference.account_id ? { workspace_id: credential.status.workspace_id! } : {}), version: 1 as const, runId,
             model: `${launch.model.provider}/${launch.model.modelId}`, model_payment: "external_provider" as const };

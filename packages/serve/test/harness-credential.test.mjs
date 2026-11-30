@@ -7,6 +7,9 @@ import { openRunLaunch, sealRunLaunch } from "../dist/store/seal.js";
 import { launchBody, readLaunchBody } from "../dist/run-launch.js";
 import { NativeCredentialVerifications, NativeCredentialWorkers, runNativeCredentialVerification } from "../dist/harness-credential-verification.js";
 import { storeSecrets } from "../dist/runner/store-secrets.js";
+import { nativeCredentialEnvironment } from "../dist/source-sync/harness-credential.js";
+import { savedIn, withSecrets } from "../dist/secrets.js";
+import { withEnv } from "./support.mjs";
 
 const SEAL = randomBytes(32), VALUE = "native-provider-example-0123456789";
 const target = (agentId = "agent-one", runtime = "cursor") => ({ agentId, runtime, sourceId: "a".repeat(64),
@@ -17,6 +20,26 @@ const mutation = (at, prior, key = VALUE) => ({ snapshot: at.snapshot, revision:
 const fence = async () => {};
 const conflict = error => error?.code === "precondition_failed";
 const refused = error => error?.code === "agent_not_runnable";
+
+test("native credential scoping preserves saved tool keys and symbols without enumerating secrets or retaining another native key", t => {
+  const names = ["PARALLEL_API_KEY", "CURSOR_API_KEY", "ANTIGRAVITY_GEMINI_API_KEY", "GEMINI_API_KEY"];
+  withEnv(t, {}, names);
+  const toolKey = "saved-tool-example-0123456789", mark = Symbol("host-environment");
+  const env = withSecrets({ PATH: "/usr/bin" }, "all", name => names.includes(name) ? name === "PARALLEL_API_KEY" ? toolKey : VALUE + "-host" : undefined);
+  Object.defineProperty(env, mark, { value: "retained", enumerable: false });
+  const scoped = nativeCredentialEnvironment(env, "cursor", VALUE);
+  assert.equal(scoped.PARALLEL_API_KEY, toolKey, "selected tools still read the host's saved tool key");
+  assert.ok(savedIn(scoped).has("PARALLEL_API_KEY"));
+  assert.equal(scoped[mark], "retained");
+  assert.equal(scoped.PATH, env.PATH);
+  assert.equal(scoped.CURSOR_API_KEY, VALUE);
+  for (const name of ["ANTIGRAVITY_GEMINI_API_KEY", "GEMINI_API_KEY"]) assert.equal(scoped[name], undefined);
+  assert.ok(!JSON.stringify(scoped).includes(toolKey));
+  assert.ok(!JSON.stringify(scoped).includes(VALUE));
+  assert.equal(({ ...scoped }).PARALLEL_API_KEY, undefined);
+  assert.equal(env.CURSOR_API_KEY, VALUE + "-host", "scoping leaves the host environment unchanged");
+  assert.deepEqual(Object.getOwnPropertyDescriptor(scoped, "PARALLEL_API_KEY"), Object.getOwnPropertyDescriptor(env, "PARALLEL_API_KEY"));
+});
 
 test("external model payment requires exact host launch provenance and the sealed grant cannot move between runs", () => {
   const grant = { ...target(), version: 1, runId: "native-run", model: "cursor/auto", model_payment: "external_provider", binding_id: randomUUID(), generation: 1 };
