@@ -301,11 +301,12 @@ test("a failed read of the run's own row while it waits is tried at the next rea
   assert.deepEqual(written.map((one) => one.learning), [{ seed: "save-1", section: "" }], "the round ended: it read again and wrote");
 });
 
-/** A store with one run (`run-2`) at `epoch`, whose launch names `after`, its journal `journal`; its seed read throws.
- *  `reread`: what a read of its launch after the write answers (the store read back). */
-function claimStore({ epoch, journal, after = ["run-1"], reread }) {
+/** A store with one run (`run-2`) at `epoch`, whose launch names `after` (and `own`: the rest of its learning start), its
+ *  journal `journal`; its seed read throws, unless `seed` reads it. `reread`: what a read of its launch after the write
+ *  answers (the store read back). */
+function claimStore({ epoch, journal, after = ["run-1"], reread, own = {}, seed = SEED_UNREAD }) {
   const written = [];
-  const launch = { runId: "run-2", body: launchBody({ input: {}, title: "t", place: { mode: "runner" }, learning: { seed: "save-1", section: "", after } }), sealed: null, census: null, createdAt: 0 };
+  const launch = { runId: "run-2", body: launchBody({ input: {}, title: "t", place: { mode: "runner" }, learning: { seed: "save-1", section: "", after, ...own } }), sealed: null, census: null, createdAt: 0 };
   const store = {
     runs: {
       // As the store writes it (sqlite/run-launch.ts writeLaunchLearning): the body's learning member replaced.
@@ -315,10 +316,25 @@ function claimStore({ epoch, journal, after = ["run-1"], reread }) {
     },
     readJournal: () => journal,
     commands: async () => [],
-    learning: { seed: SEED_UNREAD, proposal: async () => undefined },
+    learning: { seed, proposal: async () => undefined },
   };
   return { store, written };
 }
+
+test("a run that asked to learn, its seed read again at its first claim, keeps its start's own: the loop numbers it asked with, its compile model, use", async (t) => {
+  const data = await tmpData(t);
+  const own = { settings: { compile_after: 1, audit_every: 2 }, model: "m-1", use: true };
+  // Its agent has nothing learned yet: the seed read again is the empty one (no save), read without a failure.
+  const { store, written } = claimStore({ epoch: 1, journal: EMPTY_JOURNAL, own, seed: async () => undefined });
+  const lines = [];
+  const row = await reseededLaunchOf({ store, data, shown: SHOWN, log: (line) => lines.push(line), waitMs: 60_000 })("run-2", 1);
+  assert.equal(lines.some((line) => line.includes("could not be read again")), false, `the seed was read again: ${lines.join("\n")}`);
+  assert.equal(written.length, 1);
+  assert.equal(written[0].seed, null, "the seed as read again: no save yet");
+  assert.equal("after" in written[0], false);
+  assert.deepEqual([written[0].settings, written[0].model, written[0].use], [own.settings, own.model, own.use], "its start's own kept in what it wrote");
+  assert.deepEqual(readLaunchBody(row.body).learning.settings, own.settings, "the launch the run runs keeps the settings it asked to learn with");
+});
 
 test("a re-claimed run that already took a turn keeps the seed it started from: no wait, no read, no write", async (t) => {
   const data = await tmpData(t);
@@ -420,4 +436,42 @@ test("the store's reseed write is fenced by the claim (fence.ts claimFence): a l
   assert.equal(await store.runs.reseedLearning("run-r", learning, again.epoch), true);
   const written = (await store.runs.launch("run-r")).body;
   assert.deepEqual([written.learning, written.place, written.input], [learning, body.place, body.input]);
+});
+
+// Review on #4296 (PRRT_kwDOUmdVMs69KOTi): a run launched from save-1 (naming no open round) and claimed after a
+// correction merged (save-2, a person's save of corrections.md) reads its agent's seed again at its first claim, with no
+// wait. Never for a save that changed no correction, a replay run, or a run that took a turn already.
+const PERSON_CORRECTION = { version: 2, id: "save-2", at: 2_000, by: { person: "correction", file: "corrections.md" }, reason: "the owner's correction", files: ["corrections.md"], mergeKey: null };
+const WORKFLOW_SAVE = { ...PERSON_CORRECTION, by: { run: "run-0" }, reason: "a revision", files: ["workflows/answer/workflow.json"] };
+const FIRST_SAVE = { version: 1, id: "save-1", at: 1_000, by: { host: "init" }, reason: "", files: [], mergeKey: null };
+/** A claim store whose run `run-2` (at epoch 1) was launched from save-1 (`extra`: more of its launch), its journal
+ *  `journal`, its agent's saves newest first `saves`; each read of its seed counted (and failed, so nothing is written). */
+function correctedStore({ saves, journal = EMPTY_JOURNAL, extra = {} }) {
+  const reads = { seed: 0 };
+  const launch = { runId: "run-2", body: launchBody({ input: {}, title: "t", place: { mode: "runner" }, learning: { seed: "save-1", section: "" }, ...extra }), sealed: null, census: null, createdAt: 0 };
+  const store = {
+    runs: { launch: async () => launch, get: async (id) => ({ id, agentId: "agent-1", state: "running", epoch: 1 }), reseedLearning: refused("a write") },
+    readJournal: () => journal,
+    learning: { seed: async () => (reads.seed++, SEED_UNREAD()), saves: async () => ({ saves, more: false, total: saves.length }) },
+  };
+  return { store, reads };
+}
+
+test("a run launched before a correction merged and claimed after it reads its agent's seed again at once; a save that changed no correction, a replay run or a run that took a turn does not", async (t) => {
+  const data = await tmpData(t);
+  const claim = (store, lines = []) => reseededLaunchOf({ store, data, shown: SHOWN, log: (line) => lines.push(line), waitMs: 12_000, sleep: refused("a pause") })("run-2", 1);
+  const corrected = correctedStore({ saves: [PERSON_CORRECTION, FIRST_SAVE] });
+  const lines = [];
+  const row = await claim(corrected.store, lines);
+  assert.equal(corrected.reads.seed, 1, "the seed is read again");
+  assert.ok(lines.some((line) => line.includes("a correction merged after the learning it was launched with")), lines.join("\n"));
+  assert.deepEqual(row.body.learning, { seed: "save-1", section: "" }, "a read that failed keeps the start it had");
+  for (const [what, store] of [
+    ["a save that changed no correction", correctedStore({ saves: [WORKFLOW_SAVE, FIRST_SAVE] })],
+    ["a replay run", correctedStore({ saves: [PERSON_CORRECTION, FIRST_SAVE], extra: { replay: { of: "run-1", workflow: "answer", digest: "0123456789abcdef" } } })],
+    ["a run that took a turn", correctedStore({ saves: [PERSON_CORRECTION, FIRST_SAVE], journal: TURNED_JOURNAL })],
+  ]) {
+    await claim(store.store);
+    assert.equal(store.reads.seed, 0, `${what}: its start stands`);
+  }
 });

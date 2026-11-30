@@ -5,7 +5,7 @@ import type { JsonValue } from "@earendil-works/chord/json";
 import type { Usage } from "@earendil-works/pi-ai";
 import type { TSchema } from "typebox";
 import { browserSection, browserToolsFor, listedFor } from "./core/contract.js";
-import { BrowserFailureError, closeDriver, currentRecord, loadedNoPage, custodyTools, FIXED_SESSION_RELAUNCH, fenced, HANDED_BACK, newSessionRecord, notices, NAVIGATION_CAP, NOTHING_TO_HOLD, navigationRefusal, profileRefusal, relaunchRefusal, SESSION_REPLACED, sessionSpec, waitingForHuman, type AttachedSession, type CustodyPort, type DriverFactory, type FenceMark, type Overrides, type ToolOutput, NO_HANDOFF } from "./core/custody.js";
+import { BrowserFailureError, closeDriver, DRIVER_ACK_BEFORE_KILL_MS, settledWithin, currentRecord, loadedNoPage, custodyTools, FIXED_SESSION_RELAUNCH, fenced, HANDED_BACK, newSessionRecord, notices, NAVIGATION_CAP, NOTHING_TO_HOLD, navigationRefusal, profileRefusal, relaunchRefusal, SESSION_REPLACED, sessionSpec, waitingForHuman, type AttachedSession, type CustodyPort, type DriverFactory, type FenceMark, type Overrides, type ToolOutput, NO_HANDOFF } from "./core/custody.js";
 import { forModel } from "./durable/result.js";
 import type { Decisions } from "./core/decisions.js";
 import type { EvidenceSink } from "./core/evidence.js";
@@ -746,10 +746,9 @@ async function releasePlane<D extends PageDriver>(c: Custody<D>, conversation: P
     const mine = () => c.held.tags().filter((tag) => c.owned.get(tag)?.cid === conversation.id);
     // Kept before anything closes: the browser is still there, and a release that is cancelled (a call since) only made one capture more.
     await Promise.all(leasesOf(c, conversation.id).map((tag) => captureSession(c, tag)));
-    // Closing a driver needs nothing from the store, so a release other than idle's starts closing the conversation's
-    // drivers first and never waits for the commit to do it; the commit runs alongside, so the release task starts as
-    // early as before. An idle release leaves it to the commit, which can find a call since or a person on the live view.
+    // Ack-then-kill, "close" only (a new reason gets the wait by decision, not by default): its drivers' close gets DRIVER_ACK_BEFORE_KILL_MS to answer before the commit that ends the session.
     const closing = reason === "idle" ? Promise.resolve() : Promise.all(mine().map((tag) => c.held.detach(tag)));
+    if (reason === "close") await settledWithin(closing, DRIVER_ACK_BEFORE_KILL_MS);
     const tags = await conversation.commit(async (tx) => {
       const state = await tx.doc(c.Sessions, conversation.id);
       const record = still() ? currentRecord(state, PLANE) : null;

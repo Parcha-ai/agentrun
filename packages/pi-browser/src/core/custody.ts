@@ -10,11 +10,19 @@ export type BrowserDriver = { close(): Promise<void> };
  *  for the detach): a shorter wait could return while the client is still attached, and the next attach to the browser is
  *  refused until it has let go. */
 export const DRIVER_CLOSE_MS = 25_000;
+/** How long a "close" release lets its drivers' close run before it ends the session: a live browser
+ *  answers Stagehand's close and detach in well under a second, and one ended first leaves them nothing to answer. A
+ *  close that has not come back by then is not waited for, so ending the session is never held up past this. */
+export const DRIVER_ACK_BEFORE_KILL_MS = 2_000;
+/** Resolves once `work` settles, either way, or after `ms`, whichever is first; its timer goes with it. */
+export async function settledWithin(work: Promise<unknown>, ms: number): Promise<void> {
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  try { await Promise.race([work.then(() => undefined, () => undefined), new Promise<void>((resolve) => { timer = setTimeout(resolve, ms); })]); }
+  finally { clearTimeout(timer); }
+}
 /** A close that fails is not the caller's: the session goes on or is released either way. */
 export async function closeDriver(driver: BrowserDriver): Promise<void> {
-  let timer: ReturnType<typeof setTimeout> | undefined;
-  await Promise.race([driver.close().catch(() => undefined), new Promise<void>((resolve) => { timer = setTimeout(resolve, DRIVER_CLOSE_MS); })]);
-  clearTimeout(timer);
+  await settledWithin(driver.close(), DRIVER_CLOSE_MS);
 }
 export type DriverOptions = { batchTimeoutMs: number };
 export type DriverFactory<D extends BrowserDriver = BrowserDriver> = (target: AttachTarget, signal?: AbortSignal, options?: DriverOptions) => Promise<D>;

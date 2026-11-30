@@ -53,7 +53,7 @@ export function scoringProvider(scores = SCORES) {
 export const pagesOf = (content) => async (url, init) => {
   if (new URL(String(url)).pathname !== "/v1/extract") return fakeParallel(url, init);
   const { urls } = JSON.parse(init.body);
-  return new Response(JSON.stringify({ extract_id: "x", results: urls.map((u) => ({ url: u, title: "Long", publish_date: null, excerpts: [], full_content: content })), errors: [], warnings: null, usage: [], session_id: "s" }), { status: 200, headers: { "content-type": "application/json" } });
+  return new Response(JSON.stringify({ extract_id: "x", results: urls.map((u) => ({ url: u, title: "Long", publish_date: null, excerpts: [], full_content: content })), errors: [], warnings: null, usage: [{ name: "sku_extract_excerpts", count: urls.length }], session_id: "s" }), { status: 200, headers: { "content-type": "application/json" } });
 };
 
 /** A web on the fakes with the scoring decider and the long page, `extra` laid over (a policy). */

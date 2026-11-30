@@ -157,3 +157,90 @@ test("a price read that failed while its call was live is not asked again by the
   assert.equal(asked.length, 2, "one read and its one retry for the three");
   for (const quote of quotes) assert.match(quote.unpriceable ?? "", /answered an error/);
 });
+
+test("a job's ending is booked by its own entry: a content policy refusal at the job's price, $0 for another refusal of its input, its hold for any other failure, its units when completed", async () => {
+  const { falMeter } = await load();
+  const meter = falMeter();
+  const { ask } = pricing(0.15, { unit: "images" });
+  const job = { endpoint_id: "fal-ai/nano-banana-pro", input: { prompt: "a poster", num_images: 2 } };
+  const quote = await meter.quote("submit_job", job, ask, signal);
+  near(quote.holdUsd, 0.3, "held at 2 images");
+  const submitted = { structuredContent: { status: "submitted", request_id: "req-1", has_result: false, submission_replayed: false } };
+  const open = quote.openOf(submitted);
+  assert.equal(open.length, 1, "its one job");
+  assert.equal(open[0].requestId, "req-1", "left open by its request_id");
+  near(open[0].atHoldUsd, 0.3, "booked at its hold if no answer ends it");
+  const base = { request_id: "req-1", terminal: true, job_outcome: "failed", status: "failed" };
+  const entries = {
+    "content policy, by its rejection": { ...base, rejection: "content_policy", http_status: 422, error: "No output was produced." },
+    "content policy, by its field error": { ...base, http_status: 422, field_errors: [{ path: ["body", "prompt"], type: "content_policy_violation" }] },
+    "content policy, by a field error in its error": { ...base, error: { type: "validation_error", field_errors: [{ type: "content_policy_violation" }] } },
+    "a validation refusal": { ...base, http_status: 422, field_errors: [{ path: ["body", "aspect_ratio"], type: "literal_error" }] },
+    "a validation error": { ...base, error: { type: "validation_error", message: "Input validation failed" } },
+    "a rejection": { ...base, status: "rejected" },
+    "a failure after it ran": { ...base, http_status: 500, error: "Internal server error." },
+    "a cancellation": { ...base, status: "cancelled", job_outcome: "cancelled" },
+    "completed with 1 image": { request_id: "req-1", status: "completed", terminal: true, result: { images: [{ url: "https://v3.fal.media/1.png" }] } },
+    "completed, stating nothing": { request_id: "req-1", status: "completed", terminal: true },
+  };
+  const booked = Object.fromEntries(Object.entries(entries).map(([what, entry]) => [what, open[0].chargeOf(entry)]));
+  assert.deepEqual(booked, {
+    // A content policy refusal is billed at the job's price: its unit price times the 2 images it was priced at (it
+    // states no units after), never $0 as a validation refusal is.
+    "content policy, by its rejection": 0.3,
+    "content policy, by its field error": 0.3,
+    "content policy, by a field error in its error": 0.3,
+    "a validation refusal": 0,
+    "a validation error": 0,
+    "a rejection": 0,
+    "a failure after it ran": 0.3,
+    "a cancellation": 0.3,
+    "completed with 1 image": 0.15,
+    "completed, stating nothing": 0.3,
+  });
+  // Read as the submit's own reply too (chargeOf), the same entries book the same.
+  for (const [what, entry] of Object.entries(entries)) assert.equal(quote.chargeOf({ structuredContent: entry }), booked[what], what);
+});
+
+test("a content policy refusal is billed at the job's price, its settings' rate times the units it was priced at, as a completed job of that request is", async () => {
+  const { falMeter } = await load();
+  const { ask } = pricing(0.15, { unit: "images" });
+  // 4K images at twice the 1K rate (fal's model page): 2 of them priced at $0.30 each.
+  const job = { endpoint_id: "fal-ai/nano-banana-pro", input: { prompt: "a poster", num_images: 2, resolution: "4K" } };
+  const quote = await falMeter().quote("submit_job", job, ask, signal);
+  const refused = { request_id: "req-1", status: "failed", terminal: true, job_outcome: "failed", rejection: "content_policy", http_status: 422, field_errors: [{ path: ["body", "prompt"], type: "content_policy_violation" }] };
+  const completed = (images) => ({ request_id: "req-1", status: "completed", terminal: true, result: { images: Array.from({ length: images }, (_, i) => ({ url: `https://v3.fal.media/${i}.png` })) } });
+  const [open] = quote.openOf({ structuredContent: { status: "submitted", request_id: "req-1", has_result: false } });
+  near(open.chargeOf(refused), 0.6, "the job's price: $0.30 a 4K image times the 2 it was priced at");
+  near(open.chargeOf(completed(2)), open.chargeOf(refused), "the price a completed job of that request, at the units it was priced at, is billed at");
+  near(open.chargeOf(completed(1)), 0.3, "a completed job at the units it states");
+  near(quote.chargeOf({ structuredContent: refused }), 0.6, "read as the submit's own reply, the same");
+  // A job with no price has no price to bill it at: unknown, never $0.
+  const unpriced = await falMeter().quote("submit_job", { input: { prompt: "a poster" } }, ask, signal);
+  assert.ok(unpriced.unpriceable, "no endpoint_id: no price");
+  assert.equal(unpriced.chargeOf({ structuredContent: refused }), null, "unknown");
+});
+
+test("only a submit leaves a job open, and only a job fal accepted and has not ended; wait_for_jobs and get_submission say which ended", async () => {
+  const { falMeter } = await load();
+  const meter = falMeter();
+  const { ask } = pricing(0.15, { unit: "images" });
+  const job = { endpoint_id: "fal-ai/nano-banana-pro", input: { prompt: "a poster" } };
+  const run = await meter.quote("run_model", job, ask, signal);
+  assert.equal(run.openOf, undefined, "run_model answers a job ended: nothing is left open");
+  const submit = await meter.quote("submit_job", job, ask, signal);
+  for (const [what, body] of Object.entries({
+    replayed: { status: "submitted", request_id: "req-1", submission_replayed: true },
+    completed: { status: "completed", request_id: "req-1", result: { images: [{ url: "https://v3.fal.media/1.png" }] } },
+    "refused with no job": { status: "error", error: { type: "validation_error" } },
+    "failed, naming the job": { status: "failed", request_id: "req-1", terminal: true },
+  })) assert.equal(submit.openOf({ structuredContent: body }), undefined, what);
+  for (const status of ["submitted", "queued", "in_progress"]) assert.equal(submit.openOf({ structuredContent: { status, request_id: "req-1" } })?.[0].requestId, "req-1", status);
+  assert.equal(submit.openOf(undefined), undefined, "a reply lost is settled at its hold, never left open");
+  assert.equal(meter.bills("wait_for_jobs"), false, "wait_for_jobs is not billed");
+  assert.equal(meter.bills("get_submission"), false, "get_submission is not billed");
+  const waited = { structuredContent: { status: "resolved", all_terminal: false, jobs: [{ request_id: "a", status: "completed", terminal: true }, { request_id: "b", status: "in_progress", terminal: false }, { request_id: "c", status: "failed" }, { request_id: "a", status: "failed", terminal: true }, { status: "failed", terminal: true }] } };
+  assert.deepEqual(meter.ended("wait_for_jobs", waited).map((one) => [one.requestId, one.entry.status]), [["a", "completed"], ["c", "failed"]], "each ended job once, by its first entry; one still running, and one naming no job, left out");
+  assert.deepEqual(meter.ended("get_submission", { structuredContent: { request_id: "a", status: "completed", terminal: true } }).map((one) => one.requestId), ["a"]);
+  assert.deepEqual(meter.ended("run_model", waited), [], "no other tool's answer ends a job");
+});

@@ -16,7 +16,7 @@ import { checkMount, readBackOf, WORKSPACE, type MountSpec } from "@parcha/agent
 
 The package root holds the protocol, the registry and the descriptors, and loads no provider: a provider loads by its
 id (`providerFor(id, options)`, which imports that one provider's file), or from its subpath (`/docker`, `/daytona`,
-`/modal`, `/e2b`, `/orgo`, `/orgo-desktop`, `/phone-harness`, `/browserbase`, `/kernel`, `/local-chrome`, `/boxd`, `/smolcloud`, `/groundbox`, `/vercel`, `/sprites`, `/instabox`, `/maritime`). A provider's
+`/modal`, `/e2b`, `/orgo`, `/orgo-desktop`, `/phone-harness`, `/browserbase`, `/kernel`, `/local-chrome`, `/boxd`, `/smolcloud`, `/groundbox`, `/vercel`, `/sprites`, `/instabox`, `/northflank`, `/maritime`). A provider's
 option types (`DockerProviderOptions`, `ModalProviderOptions` and the like) come from its subpath too, not the root.
 
 The package carries the daemon for Linux amd64 and arm64 in `dist/`, so a provider runs it with no Go on the host. A
@@ -127,7 +127,14 @@ extension](#the-protocol-extension-kind-daemon-modes-screen-input-apps-lifetime)
   Unix socket root's and the tool user's group's alone (`/opt/agentrun/egress/egress.sock`), to the public internet
   only (Docker's egress table, plus the machine's own addresses), and with a list to its hosts alone, refused before
   any lookup. Init relays its loopback port 3128 to that socket and gives its programs the proxy env; their namespace
-  stays their loopback alone. The code is `daemon/internal/isolate`; `test/docker/loopback-block.docker.test.mjs` runs each
+  stays their loopback alone. With `--network` it also takes `--public-egress <IPv4>:<port>` (the adapter's
+  `publicEgress`): the proxy then opens each tunnel to port 443 (HTTP CONNECT or SOCKS5 CONNECT) that passed every
+  check to that address instead of the checked one, carrying the program's bytes unchanged, so a gate there admits by
+  the TLS ClientHello's server name. The proxy reads that ClientHello first and carries the tunnel only when its server
+  name is the host the checks passed (so a listed host's tunnel never carries an off-list name to the gate); a tunnel
+  to an IP literal, or whose first bytes name no host or another, is closed with nothing sent. Plain HTTP and every
+  other port dial the checked address. Unset, nothing changes;
+  a malformed value, or one without `--network`, and init refuses to start. The code is `daemon/internal/isolate`; `test/docker/loopback-block.docker.test.mjs` runs each
   provider's start in a root container beside a stand-in agent on 2280 and 49983.
 - **Where root may not make the network namespace, init makes it inside a user namespace.** Root holds no
   CAP_SYS_ADMIN on gVisor (Modal's GPU runtime), so `unshare(CLONE_NEWNET)` is EPERM. It may make a user namespace with
@@ -454,7 +461,7 @@ in the kernel's tool registry, keyed by these groups.
   | id | label | kinds | keys (required unless marked) | mounts | metered |
   | --- | --- | --- | --- | --- | --- |
   | docker | Docker | sandbox, desktop | none | bind | no |
-  | daytona | Daytona | sandbox | `DAYTONA_API_KEY`; `DAYTONA_API_URL`, `DAYTONA_TARGET`, `DAYTONA_ARCHIL_EGRESS`, `DAYTONA_ATTACH_EGRESS`, `DAYTONA_LISTED_MS` (optional) | none (`unmounted`: archil); archil with `DAYTONA_ARCHIL_EGRESS` (`mountsWith`) | yes |
+  | daytona | Daytona | sandbox | `DAYTONA_API_KEY`; `DAYTONA_API_URL`, `DAYTONA_TARGET`, `DAYTONA_ARCHIL_EGRESS`, `DAYTONA_ATTACH_EGRESS`, `DAYTONA_PUBLIC_EGRESS`, `DAYTONA_LISTED_MS` (optional) | none (`unmounted`: archil); archil with `DAYTONA_ARCHIL_EGRESS` (`mountsWith`) | yes |
   | modal | Modal | sandbox | `MODAL_TOKEN_ID`, `MODAL_TOKEN_SECRET` | archil | yes |
   | e2b | E2B | sandbox, desktop | `E2B_API_KEY`; `AGENTRUN_E2B_DOMAIN`, `AGENTRUN_E2B_API_URL`, `AGENTRUN_E2B_TEMPLATE` (optional) | archil | yes |
   | orgo | Orgo | desktop (Linux; Windows and macOS with `os`) | `ORGO_API_KEY` | none | yes |
@@ -691,6 +698,7 @@ live under:
   | `VERCEL_TOKEN`, `VERCEL_TEAM_ID`, `VERCEL_PROJECT_ID` | Vercel Sandbox's `token`, `teamId` and `projectId`, all required |
   | `SPRITES_TOKEN` | Fly Sprites' `token`: the name Fly's own CLI reads |
   | `INSTABOX_API_KEY` | InstaBox's `apiKey`: the name InstaBox's own CLI and SDK read |
+  | `NORTHFLANK_API_TOKEN`, `NORTHFLANK_COMPUTER_PROJECT_ID`, `NORTHFLANK_COMPUTER_TEAM_ID` | Northflank's `token` (the name Northflank's own client reads), `projectId` (required, no default) and `teamId` (an organisation token's alone) |
   | `MARITIME_API_KEY` | Maritime's `apiKey`: the name Maritime's own SDK reads |
 
 - **the conformance CLI and the live harness** (`src/conformance/`: the CLI, each provider's conformance module and the
@@ -1298,7 +1306,7 @@ import { ModalProvider } from "@parcha/agentrun-computer/modal";
 const modal = new ModalProvider({
 	sdk: new ModalClient(),
 	app: "computers",
-	// daemonPath: the daemon to upload; default this package's dist/computerd-linux-amd64 (npm run build:daemon)
+	// daemonPath: the daemon to upload; default this package's dist/computerd-linux-amd64 (pnpm run build:daemon)
 });
 const made = await modal.create({ image: "debian:bookworm-slim", lifetimeMs: 600_000, network: "none" }, { requestId: "r1#3" });
 ```
@@ -1463,12 +1471,12 @@ A live run is wrapped in the one sweep, with the same settings (it needs no live
 ```sh
 before="$(mktemp -d)/before.json"   # each run its own: --before refuses a file that is already there
 node packages/computer/dist/conformance/sweep.js --provider modal --before "$before"
-AGENTRUN_COMPUTER_LIVE_MODAL=1 npm run conformance -w @parcha/agentrun-computer -- --provider modal --run "$(node -p 'require(process.argv[1]).run' "$before")"
+AGENTRUN_COMPUTER_LIVE_MODAL=1 pnpm --filter @parcha/agentrun-computer run conformance --provider modal --run "$(node -p 'require(process.argv[1]).run' "$before")"
 node packages/computer/dist/conformance/sweep.js --provider modal --after "$before"
 ```
 
 `--after` deletes only the computers of the run the before file minted, the one `--run` names ([PROVIDERS.md](PROVIDERS.md),
-"The live sweep"). `npm run test:modal` runs the suite under its own run id, so it is no run this sweep wraps: its
+"The live sweep"). `pnpm run test:modal` runs the suite under its own run id, so it is no run this sweep wraps: its
 runner and its after hook delete what it made. Its output is `{"swept":n,"gone":m,"stillThere":[ids],"leftAlone":k}`, as for every provider on the adapter. The before
 file records where it listed, the app and the server (`sweepScope`), and `--after` refuses, exit 2, before it lists
 anything, a file of another app or server, or one that names none: every computer there would read as new.
@@ -1747,7 +1755,7 @@ expects its refusal. Full `provider.janitor`, which needs a stopped computer kep
 image from it when `--image` names none, and prints the note above the verdict (`notes` in `--json`).
 
 ```sh
-npm run conformance -w @parcha/agentrun-computer -- --provider daytona [--image <snapshot>]
+pnpm --filter @parcha/agentrun-computer run conformance --provider daytona [--image <snapshot>]
 ```
 
 ### The sweep around a live run
@@ -1759,7 +1767,7 @@ The live sweep is the shared one, `dist/conformance/sweep.js --provider daytona 
 ```sh
 before="$(mktemp -d)/before.json"   # each run its own: --before refuses a file that is already there
 node packages/computer/dist/conformance/sweep.js --provider daytona --before "$before"   # before the run
-npm run conformance -w @parcha/agentrun-computer -- --provider daytona --run "$(node -p 'require(process.argv[1]).run' "$before")"
+pnpm --filter @parcha/agentrun-computer run conformance --provider daytona --run "$(node -p 'require(process.argv[1]).run' "$before")"
 node packages/computer/dist/conformance/sweep.js --provider daytona --after "$before"    # after it
 ```
 
@@ -1800,8 +1808,10 @@ What each part of a dial sandbox rests on:
 - **A snapshot, never an image.** A create names a snapshot; a snapshot is made from "any publicly accessible image"
   whose tag is not `latest`, `lts` or `stable` ([docs: create snapshots](https://www.daytona.io/docs/en/snapshots.md#create-snapshots)).
   The one that holds `agentrun-dial` is the box image's, `agentrun-box-<recipe hash>`: `box/build-daytona.py`
-  builds it from `box/Dockerfile`, or `POST /snapshots` makes it from the published
-  `ghcr.io/parcha-ai/agentrun-box:<recipe hash>`, with or without the same `entrypoint`. The conformance module's run image on
+  makes it from the published `ghcr.io/parcha-ai/agentrun-box:<recipe hash>` by its linux/amd64 digest, as a deploy
+  that registers it does, and refuses when that image is not published; `--from-dockerfile` builds it from
+  `box/Dockerfile` instead. A deploy reuses a snapshot of that name only when it holds the published image, so one
+  built from the Dockerfile stops it. The conformance module's run image on
   dial is that name. A snapshot carries its own resources: a create that names one sends none (400 "Cannot specify
   Sandbox resources when using a snapshot", live 11-11).
 - **The boot env reaches `agentrun-dial`.** The runner puts `env` in the container's env
@@ -1847,6 +1857,16 @@ What each part of a dial sandbox rests on:
   certificate checked and `Host` stay the public host's and TLS is end to end. Unset, nothing changes. A relay that
   closes a connection during TLS (curl exit 35) or resets it (56) costs a retry: the fetch is tried again after 1, 2, 4
   then 8 s, for at most 45 s, on any failed connection or HTTP 5xx, and never on a 4xx (exit 7).
+- **A computer's HTTPS through the operator's gate: `publicEgress`.** On such a target a computer whose network is
+  `open` or a list reaches the internet only through an address on the allow list. Give the operator's gate there as
+  `publicEgress` (`DAYTONA_PUBLIC_EGRESS` in Settings), `<IPv4>:<port>`, checked at construction: init is given
+  `--public-egress`, and the computer's egress proxy opens each tunnel to port 443 (HTTP CONNECT or SOCKS5 CONNECT)
+  that passed its checks (the list, the resolve, the egress table) to the gate in place of the checked address, with
+  the program's bytes unchanged, so the gate admits by the ClientHello's server name and TLS stays end to end. That
+  name must be the host the checks passed, or the tunnel is closed with nothing sent to the gate, so a tunnel to a
+  listed host can't carry another; an IP literal on port 443 has no such name and is closed too. Plain
+  HTTP and every other port dial the checked address, as before. Unset, nothing changes; a computer with network
+  `none` has no proxy and is given none. It rides exec and dial alike (a dial machine's `AGENTRUN_INIT_ARGS`).
 - **No GPU on dial**, refused in words: `daytona-gpu` holds no `agentrun-dial`, and Daytona runs a GPU sandbox
   unprivileged (`Privileged: gpuIndex == nil`,
   [runner container_configs.go:205](https://github.com/daytonaio/daytona/blob/b5a5d9e7/apps/runner/pkg/docker/container_configs.go#L205)),
@@ -2203,7 +2223,7 @@ words, whatever its value, and every sandbox is made with public traffic off.
 ### Conformance on E2B
 
 ```sh
-AGENTRUN_COMPUTER_LIVE_E2B=1 COMPUTER_E2B_API_KEY=... npm run conformance -w @parcha/agentrun-computer -- --provider e2b
+AGENTRUN_COMPUTER_LIVE_E2B=1 COMPUTER_E2B_API_KEY=... pnpm --filter @parcha/agentrun-computer run conformance --provider e2b
 ```
 
 The conformance module, `dist/conformance/e2b.js`, checks `AGENTRUN_COMPUTER_LIVE_E2B=1` before it reads anything
@@ -2400,7 +2420,7 @@ read back.
 
 ```sh
 AGENTRUN_COMPUTER_LIVE_AGENT37=1 COMPUTER_AGENT37_API_KEY=... \
-  npm run conformance -w @parcha/agentrun-computer -- --provider agent37
+  pnpm --filter @parcha/agentrun-computer run conformance --provider agent37
 ```
 
 The conformance module, `dist/conformance/agent37.js`, checks `AGENTRUN_COMPUTER_LIVE_AGENT37=1` first, then reads
@@ -2516,7 +2536,7 @@ guest's RNG state and machine id.
 
 ```sh
 AGENTRUN_COMPUTER_LIVE_MORPH=1 COMPUTER_MORPH_API_KEY=... \
-  npm run conformance -w @parcha/agentrun-computer -- --provider morph
+  pnpm --filter @parcha/agentrun-computer run conformance --provider morph
 ```
 
 The conformance module, `dist/conformance/morph.js`, checks `AGENTRUN_COMPUTER_LIVE_MORPH=1` first, then reads
@@ -2774,9 +2794,9 @@ session.
 
 ```sh
 AGENTRUN_COMPUTER_LIVE_BROWSERBASE=1 COMPUTER_BROWSERBASE_API_KEY=... COMPUTER_BROWSERBASE_PROJECT_ID=... \
-  npm run conformance -w @parcha/agentrun-computer -- --provider browserbase
+  pnpm --filter @parcha/agentrun-computer run conformance --provider browserbase
 AGENTRUN_COMPUTER_LIVE_KERNEL=1 COMPUTER_KERNEL_API_KEY=... \
-  npm run conformance -w @parcha/agentrun-computer -- --provider kernel
+  pnpm --filter @parcha/agentrun-computer run conformance --provider kernel
 ```
 
 ## A local browser: this machine's Chrome, no keys
@@ -2868,7 +2888,7 @@ The conformance module starts a real Chrome, so it waits for its switch:
 
 ```sh
 AGENTRUN_COMPUTER_LIVE_LOCAL_CHROME=1 [COMPUTER_LOCAL_CHROME_PATH=/usr/bin/chromium] \
-  npm run conformance -w @parcha/agentrun-computer -- --provider local-chrome --kind browser
+  pnpm --filter @parcha/agentrun-computer run conformance --provider local-chrome --kind browser
 ```
 
 ## Phone harness (the phone kind)
@@ -2890,7 +2910,7 @@ the API's control URL) is a later change: `platform: "ios"` is refused in words.
   rented, and `connect()`.
 - **phoned, the phone's driver.** `connect()` asks the phone harness for the session's adb link, connects to it,
   unlocks the phone with the session's code (never in a result or an error) and probes it. Then it starts phoned
-  (`daemon-android/`, one dex jar built by `npm run build:phoned` into `dist/phoned.jar`) and speaks the protocol to it:
+  (`daemon-android/`, one dex jar built by `pnpm run build:phoned` into `dist/phoned.jar`) and speaks the protocol to it:
   - The jar goes to `/data/local/tmp/phoned-<sha256 prefix>.jar` only when the phone lacks it: pushed beside that name,
     moved there and its sha256 checked, so a jar of that name is always whole.
   - phoned runs as the shell user through `app_process`, scrcpy's way in, on adb's `exec:` service, whose socket
@@ -3025,8 +3045,9 @@ key's org has none, it builds it once, telling `onWait` "build" first:
    (a restore carries a snapshot's labels over to every machine made from it) and boxd's delete timer at 2 hours;
 2. the recipe as root through the image user's passwordless sudo: `mousepad` and `xfce4-terminal` from Ubuntu's
    universe, and `firefox-esr` from Mozilla's APT repository (Ubuntu 24.04's `firefox` is a snap, and a microVM runs no
-   snapd), its signing key held to a pinned sha256 before apt reads anything it signs; each program and its desktop
-   file (`org.xfce.mousepad`, `xfce4-terminal`, `firefox-esr`) checked;
+   snapd), its signing key held to a pinned sha256 before apt reads anything it signs, and that origin pinned before
+   its source is written: `firefox-esr*` at 500, every other package from it at -1, so it never replaces a distro
+   package; each program and its desktop file (`org.xfce.mousepad`, `xfce4-terminal`, `firefox-esr`) checked;
 3. `snapshots.create` under the name, read until boxd says `ready`;
 4. the build machine deleted and read gone, pass, fail or cancel: the id create answered, read through `get` (a
    lagging list can't hide it), and any machine of its name in the org's list, so a create whose reply was lost is
@@ -3111,9 +3132,9 @@ alone (see [Init, the socket and the bridge](#init-the-socket-and-the-bridge)): 
 export COMPUTER_BOXD_API_KEY=...
 before="$(mktemp -d)/before.json"   # each run its own: --before refuses a file that is already there
 node packages/computer/dist/conformance/sweep.js --provider boxd --before "$before"
-AGENTRUN_COMPUTER_LIVE_BOXD=1 npm run conformance -w @parcha/agentrun-computer -- --provider boxd --run "$(node -p 'require(process.argv[1]).run' "$before")"
+AGENTRUN_COMPUTER_LIVE_BOXD=1 pnpm --filter @parcha/agentrun-computer run conformance --provider boxd --run "$(node -p 'require(process.argv[1]).run' "$before")"
 node packages/computer/dist/conformance/sweep.js --provider boxd --after "$before"
-AGENTRUN_COMPUTER_LIVE_BOXD=1 npm run test:boxd -w @parcha/agentrun-computer   # its own run id: it deletes what it made
+AGENTRUN_COMPUTER_LIVE_BOXD=1 pnpm --filter @parcha/agentrun-computer run test:boxd   # its own run id: it deletes what it made
 ```
 
 The conformance module, `dist/conformance/boxd.js`, checks `AGENTRUN_COMPUTER_LIVE_BOXD=1` before it reads anything
@@ -3183,7 +3204,7 @@ What smol cloud refuses or this host works around:
 export COMPUTER_SMOLCLOUD_API_KEY=...
 before="$(mktemp -d)/before.json"   # each run its own: --before refuses a file that is already there
 node packages/computer/dist/conformance/sweep.js --provider smolcloud --before "$before"
-AGENTRUN_COMPUTER_LIVE_SMOLCLOUD=1 npm run conformance -w @parcha/agentrun-computer -- --provider smolcloud --long --concurrency 4 \
+AGENTRUN_COMPUTER_LIVE_SMOLCLOUD=1 pnpm --filter @parcha/agentrun-computer run conformance --provider smolcloud --long --concurrency 4 \
   --run "$(node -p 'require(process.argv[1]).run' "$before")"
 node packages/computer/dist/conformance/sweep.js --provider smolcloud --after "$before"
 ```
@@ -3289,9 +3310,9 @@ before="$(mktemp -d)/before.json"   # each run its own: --before refuses a file 
 node packages/computer/dist/conformance/sweep.js --provider groundbox --before "$before"
 run="$(node -p 'require(process.argv[1]).run' "$before")"
 AGENTRUN_COMPUTER_LIVE_GROUNDBOX=1 \
-  npm run conformance -w @parcha/agentrun-computer -- --provider groundbox --long --run "$run"
+  pnpm --filter @parcha/agentrun-computer run conformance --provider groundbox --long --run "$run"
 AGENTRUN_COMPUTER_LIVE_GROUNDBOX=1 COMPUTER_GROUNDBOX_KIND=desktop \
-  npm run conformance -w @parcha/agentrun-computer -- --provider groundbox --kind desktop --long --fixture <computerd-fixture for linux/amd64> --run "$run"
+  pnpm --filter @parcha/agentrun-computer run conformance --provider groundbox --kind desktop --long --fixture <computerd-fixture for linux/amd64> --run "$run"
 node packages/computer/dist/conformance/sweep.js --provider groundbox --after "$before"
 ```
 
@@ -3302,7 +3323,7 @@ The conformance module, `dist/conformance/groundbox.js`, checks `AGENTRUN_COMPUT
 `COMPUTER_GROUNDBOX_API_KEY` (`apiKey`, required), `COMPUTER_GROUNDBOX_API_URL` (`apiUrl`), `COMPUTER_GROUNDBOX_IMAGE`
 (the run's image, default the box image), `COMPUTER_GROUNDBOX_DAEMON` (`daemonPath`), `COMPUTER_GROUNDBOX_USER`
 (`daemonUser`) and `COMPUTER_GROUNDBOX_KIND` (`kind`: `linux` by default, or `desktop`), never `GROUNDBOX_API_KEY`. Every computer of a run lives at most 30 minutes. The live sweep is the
-shared one; its scope is the key's team. `test/groundbox/conformance.groundbox.test.mjs` (`npm run test:groundbox`) runs
+shared one; its scope is the key's team. `test/groundbox/conformance.groundbox.test.mjs` (`pnpm run test:groundbox`) runs
 the suite one test per case (building the fixture with Go), and skips unless the switch and the key are both set.
 
 ### Live runs
@@ -3376,7 +3397,7 @@ listens on TCP in the VM.
 export COMPUTER_VERCEL_TOKEN=... COMPUTER_VERCEL_TEAM_ID=team_... COMPUTER_VERCEL_PROJECT_ID=prj_...
 before="$(mktemp -d)/before.json"   # each run its own: --before refuses a file that is already there
 node packages/computer/dist/conformance/sweep.js --provider vercel --before "$before"
-AGENTRUN_COMPUTER_LIVE_VERCEL=1 npm run conformance -w @parcha/agentrun-computer -- --provider vercel --long \
+AGENTRUN_COMPUTER_LIVE_VERCEL=1 pnpm --filter @parcha/agentrun-computer run conformance --provider vercel --long \
   --run "$(node -p 'require(process.argv[1]).run' "$before")"
 node packages/computer/dist/conformance/sweep.js --provider vercel --after "$before"
 ```
@@ -3500,6 +3521,52 @@ dotted label names with room for all of them; whether a VM from an OCI image run
 name reused once its VM ended making a new VM; `DELETE` taking the id alone; and the box image's first pull fitting the
 10-minute create.
 
+## Northflank
+
+```ts
+import { providerFor } from "@parcha/agentrun-computer";
+
+// The token and the project are the caller's to pass (serve's NORTHFLANK_API_TOKEN and NORTHFLANK_COMPUTER_PROJECT_ID).
+const northflank = await providerFor("northflank", { token, projectId });
+const image = await northflank.prepareImage();
+const made = await northflank.create({ image: image.value, lifetimeMs: 600_000, network: "none" }, { requestId: "r1#3" });
+```
+
+A Northflank computer is a [Northflank sandbox](https://northflank.com/docs/v1/application/sandboxes): a service in your
+own project, on Northflank's cloud a Kata microVM, from the box image's public tag (`prepareImage()`, no call) or the
+spec's image, its command `sleep infinity`. The project is required and has no default; `teamId` is for an organisation
+token alone. It is a sandbox alone for now: no desktop and no Archil mount. Northflank runs on the shared machine-host
+adapter ([PROVIDERS.md](PROVIDERS.md)): `src/northflank.ts` is its `MachineHost`, over the Northflank API
+(`https://api.northflank.com/v1`, `Authorization: Bearer <token>`) with `fetch`, the shared REST client and Node's
+`WebSocket` (no SDK).
+
+| MachineHost | Northflank |
+| --- | --- |
+| `create` | `POST .../projects/{project}/services/deployment` with the request's name, the plan of its size, the image as `external.imagePath` under `/bin/sh -c 'exec sleep infinity'`, one instance, the packed labels as the workload's annotations and `createOptions.expiryTime` at the backstop (300 s to 7 days); then `POST .../services/{name}/scale` to one instance; the name is the id. A scale that fails deletes the service before create answers, and where that delete fails too create answers `vendor`, so the adapter sweeps the name |
+| `get` | `GET .../services/{id}`: `PENDING` and `IN_PROGRESS` are starting, `COMPLETED` running; `FAILED`, one past its expiry (`expiredAt`) or one in a status it doesn't know is stopped, with the reason, so it stays listed and the janitor deletes it; a 404 is none |
+| `list` | `GET .../services`, every page, the `computer-` services kept (and the asked name alone when one is asked), each read by `get` for its annotations, which the listing lacks. That read answers the adapter's own read of each listed computer once, within 2 s, so a sweep reads each computer once; a create or delete drops it |
+| `delete` | `DELETE .../services/{id}`, a 404 done |
+| `exec` | the command-exec WebSocket (`wss://api.northflank.com/v1/command-exec/projects/{project}/services/{id}`) through `framedExec`: an `init` message with the token and argv (no shell, root, `latin1`, no tty), stdin as `payload` messages and its end as `stdInEnd`, `stdOut` and `stdErr` bytes as latin1 strings, the exit from `completion` once the socket closes or 30 s after the last output; `kill` is the shared pid wrapper's, Northflank having none |
+
+An organisation token's paths start `/v1/teams/{team}/projects/...`. No `upload` and no `extend` (the janitor moves the
+deadline label, 7 days at most; past the backstop Northflank pauses the service and schedules its deletion). `check()`
+takes a registry image reference and the plans' sizes: 1 vCPU with 2048 MB, 2 with 4096, 4 with 8192, 8 with 16384, one
+alone taking the other's match. The adapter reads status every 2 s, since a token has 1000 requests an hour. A 409 on
+create is `exists`; a 429 a `limit`.
+
+The conformance module, `dist/conformance/northflank.js`, checks `AGENTRUN_COMPUTER_LIVE_NORTHFLANK=1` first, then reads
+`COMPUTER_NORTHFLANK_TOKEN` (`token`) and `COMPUTER_NORTHFLANK_PROJECT_ID` (`projectId`), both required, and
+`COMPUTER_NORTHFLANK_TEAM_ID`, `COMPUTER_NORTHFLANK_API_URL`, `COMPUTER_NORTHFLANK_DAEMON` and
+`COMPUTER_NORTHFLANK_IMAGE` (the run's image, default the box image), never `NORTHFLANK_API_TOKEN`, `NF_API_TOKEN`,
+`NF_PROJECT_ID` (which Northflank injects into its own services) or `NORTHFLANK_PROJECT_ID`. Every computer of a run
+lives at most 30 minutes.
+
+Unverified until the live run: latin1 carrying every byte both ways; the exec socket holding 75 s of silence with no
+ping; output trailing the `completion` message, and the socket closing after it; the exec user root being root; a taken
+name answering 409; a service's id being its name; the annotations read back on `get` as given; the quickstart's scale
+call after create being needed or harmless; a deleted service answering 404; amd64, with no vendor agent on TCP; and
+root making a network namespace.
+
 ## Conformance
 
 A provider for another vendor passes the same suite as Docker's, with one command. The suite is data: each case in
@@ -3508,8 +3575,8 @@ A provider for another vendor passes the same suite as Docker's, with one comman
 `ComputerClient` and the suite's assertion helpers, so the same cases run against a provider with daemon `none`.
 
 ```sh
-npm run conformance -w @parcha/agentrun-computer -- --provider docker            # or modal, daytona: any registry id
-npm run conformance -w @parcha/agentrun-computer -- --provider ./my-provider.js [--image debian:bookworm-slim] [--only exec,files] [--fixture <path>] [--long] [--concurrency <n>] [--run <id>] [--json]
+pnpm --filter @parcha/agentrun-computer run conformance --provider docker            # or modal, daytona: any registry id
+pnpm --filter @parcha/agentrun-computer run conformance --provider ./my-provider.js [--image debian:bookworm-slim] [--only exec,files] [--fixture <path>] [--long] [--concurrency <n>] [--run <id>] [--json]
 ```
 
 `--run <id>` (`run` in `runConformance`'s options) is the run's id, which every computer it makes carries as
@@ -3604,6 +3671,10 @@ provider, or a conformance module's:
   folder on the host for a bind, the disk's file API for Archil. `undefined` for a kind it cannot make. The runner
   closes each folder when its case ends. `--provider docker` gives a bind of a new folder under the temp directory,
   owned by the provider's user. Without this export the mount cases skip in words.
+- `export const conformanceClock`, for a host whose timers run on a clock of its own (a fake host's): `{ now(), sleep(ms) }`,
+  the run's clock, which the deadline case reads and waits on, so a 45 s lifetime is waited out on it rather than in
+  real time. It reads no earlier than the clock the provider stamps a deadline with. A vendor's module exports none:
+  its run waits on the wall clock. `packages/serve/scripts/dial-conformance.mjs` takes it the same way.
 
 Core and Full follow the Kubernetes agent-sandbox conformance levels (KEP-539.2):
 
@@ -3732,7 +3803,7 @@ it with nothing more: the module's settings and keys by name, its image, the run
 the list that shows nothing is left.
 
 ```sh
-npm run conformance -w @parcha/agentrun-computer -- --provider daytona --tti 100 --burst 100 [--image <image>] [--json]
+pnpm --filter @parcha/agentrun-computer run conformance --provider daytona --tti 100 --burst 100 [--image <image>] [--json]
 ```
 
 ```text
@@ -3880,15 +3951,15 @@ provider file to its registry line and its line to this shape, checks that the C
 `scripts/check-env.mjs` on `src/`. Run the suite on the new computer, by path before its line exists and by id after:
 
 ```sh
-npm run conformance -w @parcha/agentrun-computer -- --provider ./packages/computer/dist/fly.js
-npm run conformance -w @parcha/agentrun-computer -- --provider fly
+pnpm --filter @parcha/agentrun-computer run conformance --provider ./packages/computer/dist/fly.js
+pnpm --filter @parcha/agentrun-computer run conformance --provider fly
 ```
 
 ## Build
 
 ```sh
-npm run build -w @parcha/agentrun-computer          # the TypeScript, into dist/
-npm run build:daemon -w @parcha/agentrun-computer   # dist/computerd-linux-amd64 and -arm64, and dist/computerd.json
+pnpm --filter @parcha/agentrun-computer run build          # the TypeScript, into dist/
+pnpm --filter @parcha/agentrun-computer run build:daemon   # dist/computerd-linux-amd64 and -arm64, and dist/computerd.json
 ```
 
 `build:daemon` builds the daemon with Go 1.24 or newer when Go is on PATH, and records the daemon source it came from in
@@ -3900,17 +3971,17 @@ its daemon changes.
 ## Tests
 
 ```sh
-npm test -w @parcha/agentrun-computer               # unit tests: no Go, no Docker
+pnpm --filter @parcha/agentrun-computer test               # unit tests: no Go, no Docker
 cd packages/computer/daemon && go vet ./... && go test ./...
-AGENTRUN_COMPUTER_LIVE_DOCKER=1 npm run test:docker -w @parcha/agentrun-computer
-AGENTRUN_COMPUTER_LIVE_DAYTONA=1 COMPUTER_DAYTONA_API_KEY=... [COMPUTER_DAYTONA_SNAPSHOT=<snapshot>] npm run test:daytona -w @parcha/agentrun-computer
-AGENTRUN_COMPUTER_LIVE_MODAL=1 npm run test:modal -w @parcha/agentrun-computer   # also needs COMPUTER_MODAL_TOKEN_ID/SECRET, for an account you can bill
-AGENTRUN_COMPUTER_LIVE_E2B=1 npm run test:e2b -w @parcha/agentrun-computer       # also needs COMPUTER_E2B_API_KEY, for an account you can bill, and the e2b package
-AGENTRUN_COMPUTER_LIVE_BOXD=1 npm run test:boxd -w @parcha/agentrun-computer     # also needs COMPUTER_BOXD_API_KEY, for an account you can bill, and the @boxd-sh/sdk package
-AGENTRUN_COMPUTER_LIVE_GROUNDBOX=1 npm run test:groundbox -w @parcha/agentrun-computer   # also needs COMPUTER_GROUNDBOX_API_KEY, for a team you can bill
+AGENTRUN_COMPUTER_LIVE_DOCKER=1 pnpm --filter @parcha/agentrun-computer run test:docker
+AGENTRUN_COMPUTER_LIVE_DAYTONA=1 COMPUTER_DAYTONA_API_KEY=... [COMPUTER_DAYTONA_SNAPSHOT=<snapshot>] pnpm --filter @parcha/agentrun-computer run test:daytona
+AGENTRUN_COMPUTER_LIVE_MODAL=1 pnpm --filter @parcha/agentrun-computer run test:modal   # also needs COMPUTER_MODAL_TOKEN_ID/SECRET, for an account you can bill
+AGENTRUN_COMPUTER_LIVE_E2B=1 pnpm --filter @parcha/agentrun-computer run test:e2b # also needs COMPUTER_E2B_API_KEY, for an account you can bill, and the e2b package
+AGENTRUN_COMPUTER_LIVE_BOXD=1 pnpm --filter @parcha/agentrun-computer run test:boxd     # also needs COMPUTER_BOXD_API_KEY, for an account you can bill, and the @boxd-sh/sdk package
+AGENTRUN_COMPUTER_LIVE_GROUNDBOX=1 pnpm --filter @parcha/agentrun-computer run test:groundbox   # also needs COMPUTER_GROUNDBOX_API_KEY, for a team you can bill
 ```
 
-`npm test` also runs `test/local-chrome-live.test.mjs` on a real Chrome where one is on PATH (or `CHROME_PATH` names
+`pnpm test` also runs `test/local-chrome-live.test.mjs` on a real Chrome where one is on PATH (or `CHROME_PATH` names
 one) and starts here with its sandbox on: it creates a local browser, drives it over CDP, checks that a service on this
 machine's loopback is out of its reach, and releases it. Elsewhere it skips with the reason.
 

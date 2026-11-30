@@ -19,7 +19,7 @@ model:
       harness: pi
       secrets: [OPENROUTER_API_KEY]
       note: "The model code-review was tuned and measured on: about 18 cents a review on our own pull requests."
-effort: medium
+effort: low
 # No computer and no checkout: the agent and its reviewers read the change through the GitHub tools alone. read opens
 # the skill's own files; subagent starts the eight reviewers, each on the agent's own model with a subset of its tools.
 computer: [none]

@@ -125,7 +125,8 @@ export type SuggestionsDeps = {
     tokenWith(id: number, repo: string, permissions: Record<string, "read" | "write">, signal?: AbortSignal): Promise<{ token: string; expiresAt: number } | { unusable: string }>;
     revokeToken(token: string): Promise<void>;
   };
-  /** The scout agent's id: one agent-scout made here and not archived, else a new one applied from the bundled package. */
+  /** The scout agent's id: one agent-scout made here and not archived (brought to the bundled package's version first,
+   *  unless a person edited it since its package was applied), else a new one applied from the bundled package. */
   scoutAgent(): Promise<string>;
   /** A run of the scout agent started with `content`: its id. */
   startScan(agentId: string, content: string): Promise<string>;

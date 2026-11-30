@@ -21,7 +21,8 @@ import { withoutImageData } from "@parcha/agentrun-computer/surface";
 import type { FunctionSnapshot, FutureResolution, MontySession, Snapshot } from "@pydantic/monty";
 
 import { CODEMODE } from "../meta-tool-names.js";
-import { CODEMODE_MEMORY_BYTES, CODEMODE_MS, endedWith, imagesIn, type ScriptAnswer, scriptStart, scriptValue, shownOf } from "./meta-tools.js";
+import type { ScriptComputer } from "../workspace/run-tools.js";
+import { CODEMODE_MEMORY_BYTES, CODEMODE_MS, endedWith, imagesIn, ownDiskLine, type ScriptAnswer, scriptStart, scriptValue, shownOf, withOwnDisk } from "./meta-tools.js";
 
 /** The package that runs a Python script, and its version: an optional peer of the server, which npm installs only when
  *  asked (Python is opt-in). The version is the server's pinned one (package.json's peerDependencies). */
@@ -85,8 +86,9 @@ function notInstalled(error: unknown): boolean {
 }
 
 /** Run `script` in Monty over `tools`, each call a nested call answered in the order the script made them, for at most
- *  `ms` (CODEMODE_MS; a test's shorter one). */
-export async function runPython(script: string, tools: readonly HostTool[], nested: NestedCalls, signal: AbortSignal, ms = CODEMODE_MS): Promise<ScriptAnswer> {
+ *  `ms` (CODEMODE_MS; a test's shorter one). `computer`: the run's desktop or phone as a script gets it bound, whose
+ *  `apart` makes a script that ends tell each file it wrote there (ownDiskLine), as a JavaScript script does. */
+export async function runPython(script: string, tools: readonly HostTool[], nested: NestedCalls, signal: AbortSignal, { ms = CODEMODE_MS, computer }: { readonly ms?: number; readonly computer?: ScriptComputer } = {}): Promise<ScriptAnswer> {
   let lib: Monty;
   try {
     lib = await monty();
@@ -127,10 +129,12 @@ export async function runPython(script: string, tools: readonly HostTool[], nest
   const overPrint = () => failed(`it printed more than ${HOST_RESULT_MAX_CHARS} characters, the most one script may: its output up to there is above, and nothing after it ran.`);
   const pastDeadline = () => failed(`the script ran past ${ms} ms.`);
   const told: { name: string; result: NestedResult }[] = [];
+  // The files it wrote on a computer the run's folder is not mounted in, told once it ends (ownDiskLine).
+  const ownDisk: string[] = [];
   const failed = (why: string): ScriptAnswer => {
     flush();
     const shown = shownOf(output, undefined);
-    return { text: [shown.text, `The script failed: ${why}`].filter(Boolean).join("\n"), isError: true, ...(shown.images.length ? { images: shown.images } : {}) };
+    return { text: [withOwnDisk(shown.text, ownDisk), `The script failed: ${why}`].filter(Boolean).join("\n"), isError: true, ...(shown.images.length ? { images: shown.images } : {}) };
   };
   try {
     const { start, rerun, kept: offered } = await scriptStart(tools, nested);
@@ -209,6 +213,8 @@ export async function runPython(script: string, tools: readonly HostTool[], nest
       // The call runs on the script's stop as well as the run's: past the deadline the host's work is cut too.
       const result = await nested.call(tool.name, args, `s${snap.callId}`, stop);
       told.push({ name: tool.name, result });
+      const line = ownDiskLine(computer, tool.name, args, result);
+      if (line !== undefined) ownDisk.push(line);
       // A refusal, a call cut by a crash, or (in a rerun) the first call that ran now: the script ends with it.
       if (result.refused || result.interrupted || (rerun && result.fresh)) return endedWith(told, result, rerun && result.fresh && !result.refused);
       if (stop.aborted) break;
@@ -222,7 +228,9 @@ export async function runPython(script: string, tools: readonly HostTool[], nest
     // A script whose last line is no expression ends with None: it returned nothing.
     const value = snap instanceof lib.MontyComplete && snap.output !== null ? plain(snap.output) : undefined;
     const shown = shownOf(output, value);
-    return { text: shown.text || "(the script returned nothing and showed nothing)", ...(shown.images.length ? { images: shown.images } : {}), ...(value !== undefined ? { structured: withoutImageData(value) as JsonValue } : {}) };
+    // The files it wrote on a computer's own disk, then what it showed.
+    const text = withOwnDisk(shown.text, ownDisk);
+    return { text: text || "(the script returned nothing and showed nothing)", ...(shown.images.length ? { images: shown.images } : {}), ...(value !== undefined ? { structured: withoutImageData(value) as JsonValue } : {}) };
   } catch (error) {
     if (signal.aborted) throw signal.reason ?? new Error(`${CODEMODE} was stopped`);
     if (deadline.aborted) return pastDeadline();

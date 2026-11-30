@@ -29,8 +29,11 @@ after(() => { for (const dir of dirs) rmSync(dir, { recursive: true, force: true
 
 const HELLO = { version: "0", os: "linux", kind: "linux", arch: "amd64", groups: ["exec", "files", "processes"] };
 const GONE = (id) => ({ ok: false, error: { code: "gone", message: `the connection to ${id} ended` } });
-/** The answer of the call a loss cut: gone, never not_found, saying it was lost and not run again, the provider's words kept. */
-const LOST = (id) => ({ ok: false, error: { code: "gone", message: `the computer ${id} was lost while this call ran, and it was not run again: the connection to ${id} ended. A new computer starts at the next call.` } });
+/** Serve's sentence for a machine its provider refused or no longer has (provider-error-words.ts). */
+const MACHINE = (provider) => `${provider} refused the sandbox, or no longer has it. Try again, and a new one starts.`;
+/** The answer of the call a loss cut: gone, never not_found, saying it was lost and not run again, in serve's words (the
+ *  provider's own are the runner log's). */
+const LOST = (id, provider = "Modal") => ({ ok: false, error: { code: "gone", message: `the computer ${id} was lost while this call ran, and it was not run again: ${MACHINE(provider)}` } });
 
 /** The server's settings in memory, as the store keeps them: a compare-and-set on the JSON text, a prefix read. */
 function memorySettings() {
@@ -71,12 +74,13 @@ function syncedComputer() {
 /**
  * A Mode 2 claim (epoch 3) of a Modal sandbox. Its provider deletes a computer at the call `record.lose(id, method)`
  * picks; `record.attachOf(ref)`, when set, answers the provider's read of a machine in place of its own; `record.refuse`
- * refuses that many creates first. `kept`: the run parked at epoch 2 keeping sandbox c0, which this claim takes back.
- * `synced`: a fake disk; the sandbox is then Daytona's with no DAYTONA_ARCHIL_EGRESS, each one holding the run's folder
- * synced from that disk (syncedComputer). `archil`: a fake disk whose sync.json the Archil mount's park and release
- * record the folder's modes and links in (syncStore), the sandbox Modal's as without it.
+ * refuses that many creates first, each with `record.refusal`. `kept`: the run parked at epoch 2 keeping sandbox c0,
+ * which this claim takes back. `synced`: a fake disk; the sandbox is then Daytona's with no DAYTONA_ARCHIL_EGRESS, each
+ * one holding the run's folder synced from that disk (syncedComputer). `archil`: a fake disk whose sync.json the Archil
+ * mount's park and release record the folder's modes and links in (syncStore), the sandbox Modal's as without it.
+ * `keys`: the provider's saved keys (dummies), in place of the default ones. The runner log lines are `record.lines`.
  */
-async function claim({ recreates, kept = false, synced, archil } = {}) {
+async function claim({ recreates, kept = false, synced, archil, keys: saved } = {}) {
   const dir = realpathSync(mkdtempSync(join(process.env.TMPDIR ?? tmpdir(), "agentrun-lost-computer-")));
   dirs.push(dir);
   const root = join(dir, "work");
@@ -91,8 +95,8 @@ async function claim({ recreates, kept = false, synced, archil } = {}) {
   };
   const sealKey = randomBytes(32);
   const vendor = synced ? "daytona" : "modal";
-  for (const [name, value] of Object.entries(synced ? { DAYTONA_API_KEY: "fake-test-key" } : { MODAL_TOKEN_ID: "mi", MODAL_TOKEN_SECRET: "ms" })) await putSealedKey(store, sealKey, name, value);
-  const record = { created: [], requests: [], released: [], revoked: 0, minted: 0, inherited: 0, notes: [], lose: () => false, attachOf: undefined, refuse: 0, lostAnswer: GONE };
+  for (const [name, value] of Object.entries(saved ?? (synced ? { DAYTONA_API_KEY: "fake-test-key" } : { MODAL_TOKEN_ID: "mi", MODAL_TOKEN_SECRET: "ms" }))) await putSealedKey(store, sealKey, name, value);
+  const record = { created: [], requests: [], released: [], revoked: 0, minted: 0, inherited: 0, notes: [], lines: [], lose: () => false, attachOf: undefined, refuse: 0, refusal: { code: "vendor", vendor: "modal", message: "Modal answered 503" }, lostAnswer: GONE };
   const held = new Map();
   if (kept) {
     held.set("c0", fakeComputer(root));
@@ -109,7 +113,7 @@ async function claim({ recreates, kept = false, synced, archil } = {}) {
       record.requests.push(context.requestId);
       if (record.refuse > 0) {
         record.refuse -= 1;
-        return { ok: false, error: { code: "vendor", vendor: "modal", message: "Modal answered 503" } };
+        return { ok: false, error: record.refusal };
       }
       record.created.push(spec);
       const id = `c${record.created.length}`;
@@ -167,6 +171,7 @@ async function claim({ recreates, kept = false, synced, archil } = {}) {
     revokeMount: async () => void (record.revoked += 1),
     inheritMount: () => void (record.inherited += 1),
     onComputerNote: (words) => void record.notes.push(words),
+    log: (line) => void record.lines.push(line),
     ...(recreates === undefined ? {} : { recreates }),
   });
   const answer = await at(3);
@@ -223,7 +228,7 @@ test("a lost synced sandbox: the new one is pushed the disk's folder and the cla
   for (const name of ["a.txt", "b.txt", "c.txt"]) disk.files.set(`${SYNCED}/${name}`, Buffer.from(name));
   const { record, answer, inCall } = await claim({ synced: disk });
   record.lose = (id, method) => id === "c1" && method === "files.stat";
-  assert.deepEqual(await inCall(...STAT), LOST("c1"));
+  assert.deepEqual(await inCall(...STAT), LOST("c1", "Daytona"));
   const before = disk.calls.length;
   const ran = await inCall("exec.run", { argv: ["sh", "-c", "echo made by the exec > out.txt"], cwd: "/workspace", timeoutMs: 10_000 });
   assert.equal(ran.ok, true, JSON.stringify(ran));
@@ -240,7 +245,7 @@ test("a lost synced sandbox found by an exec, which syncs after it: that sync st
   record.lose = (id, method) => id === "c1" && method === "exec.run";
   const before = disk.calls.length;
   const exec = ["exec.run", { argv: ["sh", "-c", "echo made by the exec > out.txt"], cwd: "/workspace", timeoutMs: 10_000 }];
-  assert.deepEqual(await inCall(...exec), LOST("c1"));
+  assert.deepEqual(await inCall(...exec), LOST("c1", "Daytona"));
   const ran = await inCall(...exec);
   assert.equal(ran.ok, true, JSON.stringify(ran));
   assert.equal(record.created.length, 2, "a new sandbox, c2, ran it");
@@ -275,7 +280,7 @@ test("two calls in flight when a hosted provider's vendor deletes the sandbox (i
   record.lostAnswer = (id) => ({ ok: false, error: { code: "not_found", message: deleted(id) } });
   record.lose = (id) => id === "c1";
   const both = await Promise.all([inCall(...STAT), inCall(...STAT)]);
-  const words = `the computer c1 was lost while this call ran, and it was not run again: ${deleted("c1")}. A new computer starts at the next call.`;
+  const words = `the computer c1 was lost while this call ran, and it was not run again: ${MACHINE("Modal")}`;
   assert.deepEqual(both, [{ ok: false, error: { code: "gone", message: words } }, { ok: false, error: { code: "gone", message: words } }], "a not_found would read as a file or program not there, and a shell's fallback would send its command again");
   assert.equal(record.created.length, 1, "nothing made while they ran");
   assert.equal((await inCall(...STAT)).ok, true, "the next call ran on the new sandbox");
@@ -286,8 +291,9 @@ test("two calls in flight when a hosted provider's vendor deletes the sandbox (i
 test("a call outside the run's tool calls (the run's end, the owner's channel) gets the loss's answer and starts nothing", async () => {
   const { record, client, answer } = await claim();
   record.lose = (id) => id === "c1";
-  assert.deepEqual(await client.call(...STAT), GONE("c1"), "the call that found the loss answers in the provider's own words");
-  assert.deepEqual(await client.call(...STAT), GONE("c1"), "and so does the next one");
+  const gone = { ok: false, error: { code: "gone", message: MACHINE("Modal") } };
+  assert.deepEqual(await client.call(...STAT), gone, "the call that found the loss answers in serve's words");
+  assert.deepEqual(await client.call(...STAT), gone, "and so does the next one");
   assert.equal(record.created.length, 1);
   await answer.release();
 });
@@ -297,7 +303,7 @@ test("the loss once `recreates` new sandboxes were started stops the run at once
   record.lose = () => true;
   assert.deepEqual(await inCall(...STAT), LOST("c1"), "the first loss: a new one may still be started");
   assert.deepEqual(paused, []);
-  const words = "computer_unavailable: the run's sandbox was lost 2 times, and a run starts at most 1 new one in place of a lost one: the connection to c2 ended.";
+  const words = `computer_unavailable: the run's sandbox was lost 2 times, and a run starts at most 1 new one in place of a lost one: ${MACHINE("Modal")}`;
   const stopped = await inCall(...STAT);
   assert.deepEqual(stopped, { ok: false, error: { code: "not_found", message: words } }, "the call that lost the one new sandbox ends the run");
   assert.equal(record.created.length, 2, "one new one, which is lost too");
@@ -316,13 +322,37 @@ test("a start that fails answers its words and counts for nothing: the next call
   for (let i = 0; i < 2; i++) {
     const refused = await inCall(...STAT);
     assert.equal(refused.ok, false);
-    assert.equal(refused.error.message, "the connection to c1 ended; a new sandbox could not be started: Modal answered 503");
+    // "Modal answered 503", by the one text table: down; Modal's own words are the runner log's.
+    assert.equal(refused.error.message, "the computer c1 was lost, and a new one could not be started: Modal couldn't be reached. Try again, or pick another place in Settings.");
   }
   const next = await inCall(...STAT);
   assert.equal(next.ok, true, "the third try started one, though the bound is 1");
   assert.deepEqual(record.requests, ["run-1#3", "run-1#3#lost-1", "run-1#3#lost-1", "run-1#3#lost-1"], "each try under the same request");
   assert.deepEqual(record.released, [["c1", "delete"]], "the lost one let go once");
   assert.deepEqual(paused, []);
+  await answer.release();
+});
+
+test("a loss and a failed replacement start whose words carry the provider's own key (opaque, no secret's shape): the runner log lines have the words, never the key", async () => {
+  // Dummy keys, neither of a secret's shape: only the provider's keys, passed to the loss's log line, cut them.
+  const TOKEN = "plain-modal-token-for-tests";
+  const SECRET = "plain-modal-secret-for-tests";
+  const { record, inCall, answer } = await claim({ keys: { MODAL_TOKEN_ID: TOKEN, MODAL_TOKEN_SECRET: SECRET } });
+  record.lose = (id) => id === "c1";
+  record.lostAnswer = (id) => ({ ok: false, error: { code: "gone", message: `the connection to ${id} ended for ${TOKEN}` } });
+  const cut = await inCall(...STAT);
+  assert.equal(cut.ok, false);
+  record.refuse = 1;
+  record.refusal = { code: "vendor", vendor: "modal", message: `Modal answered 503 to ${TOKEN}:${SECRET}` };
+  const refused = await inCall(...STAT);
+  assert.equal(refused.ok, false);
+  for (const words of [cut.error.message, refused.error.message]) assert.ok(!words.includes(TOKEN) && !words.includes(SECRET), words);
+  for (const [site, mark] of [["lost", "the connection to c1 ended"], ["lost-start", "Modal answered 503"]]) {
+    const lines = record.lines.filter((line) => line.includes(mark));
+    assert.equal(lines.length, 1, `${site}: one runner log line: ${JSON.stringify(record.lines)}`);
+    assert.ok(lines[0].startsWith(`run run-1 ${site}: `), lines[0]);
+    assert.ok(!lines[0].includes(TOKEN) && !lines[0].includes(SECRET), `${site}: the provider's keys are cut from the log line: ${lines[0]}`);
+  }
   await answer.release();
 });
 

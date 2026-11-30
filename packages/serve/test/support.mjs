@@ -21,7 +21,7 @@ import { fauxEnvOf } from "../dist/server.js";
 import { FAUX_VENDOR_API_ENV } from "../dist/tools.js";
 import { resolve } from "node:path";
 import { openSqliteStore, openStore } from "../dist/store/index.js";
-import { startRunner } from "../dist/runner/runner.js";
+import { END_RETRY_BACKOFF_MS, END_RETRY_CAP_MS, INTERRUPT_BACKOFF_MS, RESUME_BACKOFF_MS, RUNNER_POLL_MS, startRunner } from "../dist/runner/runner.js";
 import { runCensus } from "../dist/run-census.js";
 import { maxRunsOf } from "../dist/host.js";
 import { claimInstallsStopped } from "../dist/harness-install.js";
@@ -886,10 +886,25 @@ export async function whenFree(send) {
  *  never its red. A test that means to read home_busy itself calls `api`, never this. */
 export const retried = (api) => (...args) => whenFree(() => api(...args));
 
+/** The runner's poll and the waits it puts between two claims of one run, as startRunner defaults them (runner.ts): a run
+ *  whose loop closed itself is claimed again after interruptBackoffMs, one whose parked resume threw after resumeBackoffMs,
+ *  one whose stopped end was refused after endRetryBackoffMs (each doubling, the last up to endRetryCapMs). Each is read
+ *  from the constant startRunner defaults it to, so a default changed there moves FAST_BEATS with it. */
+export const RUNNER_BEAT_DEFAULTS = Object.freeze({ pollMs: RUNNER_POLL_MS, interruptBackoffMs: INTERRUPT_BACKOFF_MS, resumeBackoffMs: RESUME_BACKOFF_MS, endRetryBackoffMs: END_RETRY_BACKOFF_MS, endRetryCapMs: END_RETRY_CAP_MS });
+
+/** `runnerTiming` for a case that counts the runner's beats (runnerBeats, claimsAfterRow) to show a run is not claimed, or
+ *  claimed once and never again: those defaults, every one a tenth (a 100 ms poll). The rule is that they scale together.
+ *  A count of N beats spans N polls, so it spans a backoff at the faster poll only if that backoff is as much shorter: a
+ *  100 ms poll beside the default 5 s resumeBackoffMs would end ten beats inside one backoff, and a claim loop behind it
+ *  would pass the case unseen. Scaled together, N beats cover the same backoffs they cover at the defaults, in a tenth of
+ *  the time. A case that adds its own timing spreads this first and keeps any poll or backoff it sets to the same rule. */
+export const FAST_BEATS = Object.freeze(Object.fromEntries(Object.entries(RUNNER_BEAT_DEFAULTS).map(([key, ms]) => [key, ms / 10])));
+
 /** What run `runId`'s claims did with its command row `rowId`, written once the run had `before` claims: waits until the
  *  row is answered and the run let go, or the run was claimed 3 times since (a claim loop), then for `polls` more of the
  *  runner's polls (`beats`, its poll and renewal count) with the same stop. Counted in claims and polls, never by the
- *  clock: the claims since, the row, and the run as it then reads. */
+ *  clock: the claims since, the row, and the run as it then reads. Its runner's timing is FAST_BEATS (or the defaults), so
+ *  the polls span every backoff a second claim could wait out. */
 export async function claimsAfterRow(store, runId, rowId, before, beats, polls = 10) {
   const since = async () => (await store.runAttempts.forRun(runId)).length - before;
   const rowNow = async () => (await store.commands(runId, rowId - 1)).find((row) => row.id === rowId);
@@ -930,7 +945,7 @@ export async function follow(api, runId, until, { after = 0, deadlineMs = 30_000
  *  `asked` lists every request's method and path, `bodies` each POST's JSON body, `models` the model each asked for,
  *  `authorizations` each POST's authorization header.
  *  `incomplete`: each answer stops at its length instead (response.incomplete, max_output_tokens: pi's stopReason "length"). */
-export async function responsesEndpoint(t, text, tokens, { incomplete = false } = {}) {
+export async function responsesEndpoint(t, text, tokens, { incomplete = false, replies = [] } = {}) {
   const asked = [];
   const bodies = [];
   const models = [];
@@ -944,16 +959,18 @@ export async function responsesEndpoint(t, text, tokens, { incomplete = false } 
     req.on("end", () => {
       if (req.method === "POST") bodies.push(JSON.parse(Buffer.concat(chunks).toString("utf8") || "null"));
       if (req.method === "POST") models.push(bodies.at(-1)?.model);
-      const item = { type: "message", id: "msg_1", role: "assistant", status: incomplete ? "incomplete" : "completed", content: [{ type: "output_text", text, annotations: [] }] };
+      // `replies` answers the requests in turn ({ text, incomplete } each); past them, `text` and `incomplete` answer.
+      const { text: said = text, incomplete: cut = incomplete } = replies[bodies.length - 1] ?? {};
+      const item = { type: "message", id: "msg_1", role: "assistant", status: cut ? "incomplete" : "completed", content: [{ type: "output_text", text: said, annotations: [] }] };
       const usage = { input_tokens: tokens, output_tokens: tokens, total_tokens: 2 * tokens };
-      const end = incomplete
+      const end = cut
         ? { type: "response.incomplete", response: { id: "resp_1", status: "incomplete", incomplete_details: { reason: "max_output_tokens" }, output: [item], usage } }
         : { type: "response.completed", response: { id: "resp_1", status: "completed", output: [item], usage } };
       res.writeHead(200, { "content-type": "text/event-stream" });
       for (const event of [
         { type: "response.created", response: { id: "resp_1", status: "in_progress", output: [] } },
         { type: "response.output_item.added", output_index: 0, item: { ...item, content: [] } },
-        { type: "response.output_text.delta", output_index: 0, content_index: 0, delta: text },
+        { type: "response.output_text.delta", output_index: 0, content_index: 0, delta: said },
         { type: "response.output_item.done", output_index: 0, item },
         end,
       ]) res.write(`data: ${JSON.stringify(event)}\n\n`);

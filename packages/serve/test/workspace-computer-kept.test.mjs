@@ -1780,7 +1780,8 @@ test("a synced folder's park whose delta does not land keeps nothing: the comput
   const first = await one.claim(3);
   one.account.computer.plant.file("/workspace/late.log", "x");
   one.disk.putObject = async () => { throw new FakeDiskError(503, "ServiceUnavailable", "the disk is away"); };
-  await assert.rejects(first.park("approval"), /^Error: the run's folder was not let go cleanly: the final sync failed \(.*late\.log: .*the disk is away\), so writes since the last sync may be lost$/, "not kept; the runner logs why");
+  // Archil's failure in serve's words (its own, "the disk is away", on the runner log line).
+  await assert.rejects(first.park("approval"), /^Error: the run's folder was not let go cleanly: the final sync failed \(.*late\.log: put "late\.log": Archil couldn't be reached\. Try again, or pick another place in Settings\.\), so writes since the last sync may be lost$/, "not kept; the runner logs why");
   assert.deepEqual(deletes(one.account), ["c1"]);
   assert.equal(await readKept(one.store.settings, "run-1"), undefined);
   assert.equal(one.mounts.revoked, 1);
@@ -1958,7 +1959,7 @@ test("an earlier claim's computer deleted before another one's delete failed kee
   const release = one.account.provider.release.bind(one.account.provider);
   one.account.provider.release = async (ref, how) => (ref.id === "x9" ? { ok: false, error: { code: "unavailable", message: "the vendor did not answer" } } : release(ref, how));
   one.clock.now = T0 + 60_000;
-  await assert.rejects(one.claim(5), /the vendor did not answer/);
+  await assert.rejects(one.claim(5), (error) => /E2B answered with an error\. The server log has the details\.$/.test(error.message) && !error.message.includes("the vendor did not answer"));
   assert.deepEqual((await intervalsOf(one)).map((row) => [row.providerId, row.endedAt]), [["c1", T0 + 60_000]], "c1's delete answered ok: its end is kept");
 });
 
@@ -2060,6 +2061,56 @@ test("a cap with no room for a computer's next stretch pauses the run once, and 
   assert.equal(pauses[0].forGood, false, "a raise lets it go on");
   assert.deepEqual(bookings(admits), [["vcpu", 0.006], ["memory", 0.0024], ["vcpu", 0.006], ["memory", 0.0024]], "both stretches booked");
   await held.release();
+});
+
+/** A ledger whose cap judges only once the run's spec is built (RunLedger.judges): each step waits for the build
+ *  (`built()`), and fails with it (`failed()`). */
+function buildingLedger() {
+  const { admits, ledger } = ledgerOf();
+  let judges = false;
+  let built;
+  let failed;
+  const spec = new Promise((resolve, reject) => ((built = resolve), (failed = reject)));
+  spec.catch(() => undefined);
+  const paid = {
+    admit: async (request) => (await spec, ledger.paid.admit(request)),
+    settle: async (id, usd, options) => (await spec, ledger.paid.settle(id, usd, options)),
+  };
+  return { admits, ledger: { paid, pause: ledger.pause, judges: () => judges }, built: () => ((judges = true), built()), failed: () => failed(new Error("the run's spec failed")) };
+}
+/** Its interval's booked time, once the writes after a booking have landed (real time, bounded). */
+async function bookedMsOf(one, want) {
+  for (let i = 0; i < 200 && (await intervalsOf(one))[0]?.bookedMs !== want; i++) await new Promise((resolve) => setTimeout(resolve, 10));
+  return (await intervalsOf(one))[0]?.bookedMs;
+}
+
+test("a computer let go while the run's spec is built has its time booked once the cap judges, never waited for at its delete and never dropped", async () => {
+  const one = await server();
+  const building = buildingLedger();
+  const held = await one.claim(3, { spec: SIZED, compute: { ledger: building.ledger, env: PRICES, every: ticker().every } });
+  one.clock.now = T0 + 60_000;
+  // Its delete answers while the spec is still built: the stop does not wait on a cap that can't judge yet.
+  await held.release();
+  assert.deepEqual(bookings(building.admits), [], "nothing booked while the cap can't judge");
+  building.built();
+  await until(() => bookings(building.admits).length === 2, "its time booked once the cap judges");
+  // 60 s of 2 vCPUs at $0.00001: $0.0012; of 4 GiB at $0.000002: $0.00048.
+  assert.deepEqual(bookings(building.admits), [["vcpu", 0.0012], ["memory", 0.00048]]);
+  assert.equal(await bookedMsOf(one, 60_000), 60_000, "its interval says how much was booked");
+});
+
+test("a computer let go because the run's spec failed books nothing, and says so on the log: its time is the run's unheld time", async () => {
+  const one = await server();
+  const building = buildingLedger();
+  const said = [];
+  const held = await one.claim(3, { spec: SIZED, compute: { ledger: building.ledger, env: PRICES, every: ticker().every }, log: (line) => void said.push(line) });
+  one.clock.now = T0 + 60_000;
+  await held.release();
+  building.failed();
+  await until(() => said.filter((line) => line.includes("compute_spend_unbooked")).length === 2, "each resource's unbooked time said");
+  assert.ok(said.some((line) => /60 s of e2b c1's vcpu time was not booked on the run's ledger \(.*the run's spec failed/.test(line)), said.join("\n"));
+  assert.deepEqual(bookings(building.admits), []);
+  assert.equal(await bookedMsOf(one, 0), 0, "none of it booked");
 });
 
 test("a computer with no price set is never refused and never held: it runs as before, its time on the usage read alone", async () => {
@@ -2188,4 +2239,93 @@ test("a follow-up whose take-back a stopped run's end beat (the end marked the k
   assert.deepEqual(resumed.replaced, { kind: "sandbox", folderKept: false }, `replaced, not lapsed: ${JSON.stringify(resumed.replaced)}`);
   assert.equal(computerReadyWords(said[0]), "The sandbox is ready: Linux (amd64), from Docker. It's a new sandbox: the one before is gone, with what was on it.");
   await resumed.release();
+});
+
+// A claim this runner lost while the runner goes on (its process held past the claim's lease, say), and the run's next
+// claim. The lost claim's loop lets its spec go as a loss does: SpecHolds' release, the runner's fence saying the claim
+// was lost (`lost`). A computer left so waits one minute for the same runner's next claim.
+const LEFT_MS = 60_000;
+
+/** Claim `epoch` of run-1 by `holder`, then its loss: the spec's release with the claim lost, its tools' end recorded. */
+async function lostClaim(one, epoch, holder) {
+  const claimed = await one.claim(epoch, {}, { holder });
+  one.account.computers.get("c1").outside = "/tmp/render-in-progress";
+  const ended = [];
+  const holds = new SpecHolds();
+  holds.hold({ computer: claimed, tools: { end: async () => void ended.push("tools") }, stillHolds: () => false, lost: () => true });
+  await holds.release();
+  return { claimed, ended };
+}
+
+/** `check` once it holds, turning the event loop (setImmediate: a test's mocked setTimeout does not stop it). */
+async function settled(check, what) {
+  for (let turn = 0; turn < 200; turn += 1) {
+    if (await check()) return;
+    await new Promise((resolve) => setImmediate(resolve));
+  }
+  assert.fail(`never: ${what}`);
+}
+
+const intervalOf = async (one, id) => (await one.store.computerIntervals.forRun("run-1")).find((row) => row.providerId === id);
+
+test("a sandbox whose claim this runner lost is the same sandbox at the same runner's next claim: nothing deleted, its background processes not ended, never called a new one", async () => {
+  const one = await server(SANDBOX);
+  const { ended } = await lostClaim(one, 1, RUNNER_A);
+  assert.deepEqual(deletes(one.account), [], "the lost claim's release deletes nothing");
+  assert.deepEqual(ended, [], "the run's background processes are not ended: they run on in the sandbox");
+  assert.equal(one.mounts.revoked, 0, "its mount credential is left in place");
+
+  const said = [];
+  const again = await one.claim(2, { hadComputer: async () => true, onConnected: (words) => void said.push(words) }, { holder: RUNNER_A });
+  assert.deepEqual(creates(one.account), ["c1"], "no create");
+  assert.deepEqual(deletes(one.account), [], "nothing deleted at the next claim");
+  assert.equal(again.computer.kind, "sandbox");
+  assert.deepEqual([again.replaced, again.keeps], [undefined, "sandbox"], "not replaced (no replaced line, no note); kept at a later park");
+  assert.equal(again.fresh, undefined, "not one this claim started: what the lost claim left in it may still run");
+  assert.equal(one.account.computers.get("c1").outside, "/tmp/render-in-progress", "what ran in it is still there");
+  assert.equal(said.length, 1);
+  assert.equal(computerReadyWords(said[0]), "The sandbox is ready: Linux (amd64), from Docker.");
+  assert.equal(one.mounts.inherited, 1, "the lost claim's mount credential is this claim's");
+  assert.equal((await intervalOf(one, "c1"))?.endedAt, null, "its interval goes on");
+  await again.release();
+  assert.deepEqual(deletes(one.account), ["c1"], "the run's end lets it go");
+});
+
+test("a sandbox whose claim this runner lost, claimed next by another runner or by this runner's name in a new process: a new sandbox, the lost one deleted", async () => {
+  for (const [who, holder] of [["another runner", RUNNER_B], ["a new process of the runner", { ...RUNNER_A, incarnation: "inc-a-2" }]]) {
+    const one = await server(SANDBOX);
+    await lostClaim(one, 1, RUNNER_A);
+    const said = [];
+    const again = await one.claim(2, { hadComputer: async () => true, onConnected: (words) => void said.push(words) }, { holder });
+    assert.deepEqual(creates(one.account), ["c1", "c2"], `${who}: a new sandbox`);
+    assert.deepEqual(deletes(one.account), ["c1"], `${who}: the lost one deleted before it`);
+    assert.deepEqual(again.replaced, { kind: "sandbox", folderKept: false }, who);
+    assert.equal(computerReadyWords(said[0]), "The sandbox is ready: Linux (amd64), from Docker. It's a new sandbox: the one before is gone, with what was on it.", who);
+    assert.notEqual((await intervalOf(one, "c1"))?.endedAt, null, `${who}: the lost one's interval ended`);
+    await again.release();
+  }
+});
+
+test("a sandbox whose claim this runner lost, never claimed again by this runner: deleted after LEFT_MS, its interval ended and its mount credential revoked", async (t) => {
+  const one = await server(SANDBOX);
+  t.mock.timers.enable({ apis: ["setTimeout"] });
+  await lostClaim(one, 1, RUNNER_A);
+  assert.deepEqual(deletes(one.account), [], "left running at the loss");
+  t.mock.timers.tick(LEFT_MS - 1);
+  assert.deepEqual(deletes(one.account), [], "still left just before LEFT_MS");
+  t.mock.timers.tick(1);
+  await settled(async () => deletes(one.account).length > 0 && (await intervalOf(one, "c1"))?.endedAt != null && one.mounts.revoked === 1, "the left sandbox deleted, its interval ended, its mount credential revoked");
+  assert.deepEqual(deletes(one.account), ["c1"], "deleted at LEFT_MS");
+});
+
+test("a claim not lost, or lost with no fence to say so, lets its sandbox go at the release as before", async () => {
+  for (const lost of [undefined, () => false]) {
+    const one = await server(SANDBOX);
+    const claimed = await one.claim(1, {}, { holder: RUNNER_A });
+    const ended = [];
+    const holds = new SpecHolds();
+    holds.hold({ computer: claimed, tools: { end: async () => void ended.push("tools") }, stillHolds: () => true, ...(lost ? { lost } : {}) });
+    await holds.release();
+    assert.deepEqual([deletes(one.account), ended], [["c1"], ["tools"]], "deleted, its processes ended");
+  }
 });

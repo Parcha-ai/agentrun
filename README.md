@@ -447,8 +447,8 @@ has Docker, and no computer otherwise. Remote computers bill through your own ac
   through a vendor link. Take the controls, then hand them back. The agent can also stop and ask you to take over, for
   a login or a captcha.
 - **Proof.** Each provider has a conformance suite for its kind. Run it against the vendor yourself, from a checkout
-  after `npm ci && npm run build`:
-  `npm run conformance -w @parcha/agentrun-computer -- --provider docker --kind sandbox`.
+  after `pnpm install --frozen-lockfile && pnpm run build`:
+  `pnpm --filter @parcha/agentrun-computer run conformance --provider docker --kind sandbox`.
 
 [`@parcha/agentrun-computer`](packages/computer/README.md) is the protocol underneath: one small daemon in every
 computer and one provider per vendor. To add your vendor, see [How to contribute a provider](packages/computer/PROVIDERS.md#how-to-contribute-a-provider).
@@ -495,8 +495,7 @@ npx @parcha/agentrun runs start notes --max-cost-usd 1 --wait \
 
 # 3. Answer, wait for it to finish, and read what it wrote.
 run=$(node -p 'require("./out.json").run_id')
-npx @parcha/agentrun runs message "$run" --content "Europe"
-npx @parcha/agentrun runs wait "$run" > out.json
+npx @parcha/agentrun runs message "$run" --content "Europe" --wait > out.json
 npx @parcha/agentrun runs read-file "$run" region.md
 ```
 
@@ -546,17 +545,13 @@ into the console.
 
 **Self-host on Railway.**
 
-[![Deploy on Railway](https://railway.com/button.svg)](https://railway.com/deploy/agentrun-1)
+[![Deploy on Railway](https://railway.com/button.svg)](https://railway.com/deploy/agentrun-2)
 
 The button deploys the published template: the image, a volume at `/data`, a domain, and the token and seal key made
 for you. About $5 a month on Railway's Hobby plan, which includes $5 of usage; agents get no shell. When it's live, open
 its domain and paste `AGENTRUN_TOKEN` from the service's Variables tab as the setup code. Then Continue with ChatGPT or
 add a model key, and run your first agent. Walked from click to a finished first run in 46 seconds. Details:
 [deploy/README.md](deploy/README.md).
-
-The published template is being republished: today it deploys without one variable. Once the service is live, open its
-Variables tab, set `RAILWAY_DEPLOYMENT_DRAINING_SECONDS` to `45`, and redeploy. Without it, a redeploy stops the server
-at once, which cuts short the end of a run and can lose a ChatGPT sign-in that is renewing.
 
 **Self-host on Render.**
 

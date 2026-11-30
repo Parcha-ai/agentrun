@@ -243,22 +243,34 @@ export function heldStateOf(value: unknown): HeldState | undefined {
   return { tools, ...(text ? { partial: { text } } : {}) };
 }
 
-/** Why the run fails, when the answer it would end on (the root's last pi.assistant, or a CLI record's last model message)
- *  was cut at the model's output limit
- *  (stopReason "length"): unfinished, so never ended. A cut answer the run went on from (a later turn answered after it)
- *  is not its last, and changes nothing. */
-export function cutLast(entries: readonly EntryRecord[]): string | undefined {
+/** How the answer the run would end on (the root's last pi.assistant, or a CLI record's last model message) was cut,
+ *  read from its stop (stopReason "length"), never its words: at the model's output limit (`limit`), or at the output
+ *  the run's cap left it (`cap`, a CLI's turn_end capCut). Unfinished, so the run never reads ended. A cut answer the run
+ *  went on from (a later turn answered after it) is not its last, and changes nothing. */
+export type AnswerCut = { readonly by: "limit"; readonly outputTokens?: number } | { readonly by: "cap"; readonly outputTokens?: number; readonly capCut: { readonly capUsd: number; readonly raiseToUsd: number } };
+export function cutOf(entries: readonly EntryRecord[]): AnswerCut | undefined {
   // The newest model answer: pi's assistant entry, or a CLI record's model message (its turn_end's stop reason).
   const last = [...entries].reverse().find((entry) => entry.kind === "pi.assistant" || (entry.kind === KINDS.message && (entry.data as { role?: unknown } | undefined)?.role === "model"));
   if (last?.kind === KINDS.message) {
     const said = last.data as { stopReason?: string; outputTokens?: number; capCut?: { capUsd?: unknown; raiseToUsd?: unknown } };
     if (said.stopReason !== "length") return undefined;
+    const tokens = said.outputTokens !== undefined ? { outputTokens: said.outputTokens } : {};
     // Cut at the output the run's cap limited it to: the cap's cut, named with the cap that lets it finish.
     const { capUsd, raiseToUsd } = said.capCut ?? {};
-    return typeof capUsd === "number" && Number.isFinite(capUsd) && typeof raiseToUsd === "number" && Number.isFinite(raiseToUsd) ? cutByCap({ capUsd, raiseToUsd }, said.outputTokens) : cutAtLimit(said.outputTokens);
+    return typeof capUsd === "number" && Number.isFinite(capUsd) && typeof raiseToUsd === "number" && Number.isFinite(raiseToUsd) ? { by: "cap", capCut: { capUsd, raiseToUsd }, ...tokens } : { by: "limit", ...tokens };
   }
   const message = (last as { model?: { stopReason?: string; usage?: { output?: number } }[] } | undefined)?.model?.[0];
-  return message?.stopReason === PI_STOP.length ? cutAtLimit(message.usage?.output) : undefined;
+  if (message?.stopReason !== PI_STOP.length) return undefined;
+  return { by: "limit", ...(message.usage?.output !== undefined ? { outputTokens: message.usage.output } : {}) };
+}
+
+/** The words a run cut so (cutOf) fails in: loop-contract's cutAtLimit, or cutByCap with the cap that lets it finish. */
+export const cutWords = (cut: AnswerCut): string => (cut.by === "cap" ? cutByCap(cut.capCut, cut.outputTokens) : cutAtLimit(cut.outputTokens));
+
+/** Why the run fails, when the answer it would end on was cut (cutOf): its words (cutWords), else undefined. */
+export function cutLast(entries: readonly EntryRecord[]): string | undefined {
+  const cut = cutOf(entries);
+  return cut && cutWords(cut);
 }
 
 /** The text of the answer the run would end on (cutLast's newest model answer: the root's last pi.assistant, its text

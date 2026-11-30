@@ -74,7 +74,7 @@ import { waitUntil } from "../wait.js";
 import { bounded, CALL_SLACK_MS, hostCall, type Opened, openBridge, pause, rootOf, runToExit, seconds, untilAborted, uploadThroughExec, words } from "./process.js";
 import { downloadingConnection } from "./download.js";
 import { isPackedKey, isWhole, PACKED_NAME, packLabels, unpackLabels } from "./values.js";
-import { EGRESS_POLICY, EGRESS_PROXY_USER, EGRESS_RELAY, HOSTED_ALLOW, NETWORK_LABEL, networkFormOf, networkOfForm, networkRefusal, throughProxy } from "./network.js";
+import { EGRESS_POLICY, EGRESS_PROXY_USER, EGRESS_RELAY, HOSTED_ALLOW, NETWORK_LABEL, networkFormOf, networkOfForm, networkRefusal, publicEgressOf, throughProxy } from "./network.js";
 import { ARCHIL_GATE, closedSocketsOf, type DaemonExpected, daemonDrift, type HostedCommands, hostedCommands, initFlags, installerOf } from "./scripts.js";
 
 /** The longest each kind of call may take, and the pauses between polls. */
@@ -150,6 +150,16 @@ export interface HostedOptions {
 	 * the public host through it. Unset or empty, they go to the public host; a host whose machines don't dial ignores it.
 	 */
 	attachEgress?: string;
+	/**
+	 * The operator's public egress, `<IPv4>:<port>` such as 192.0.2.40:8443 (publicEgressOf): for a vendor whose machines
+	 * reach only addresses the operator allows. A computer with a network (open, or a list) has its egress proxy send each
+	 * tunnel to port 443 (HTTP or SOCKS5 CONNECT) there once every check has passed, in place of the checked public
+	 * address, with the program's bytes unchanged, so the operator's gate admits by the ClientHello's server name, which
+	 * the proxy holds to the host its checks passed (another name, none, or an IP literal, and the tunnel is closed with
+	 * nothing sent); init takes it as --public-egress. Plain HTTP and every other port dial the checked address. Unset or empty, nothing
+	 * changes; a computer with no network has no proxy and ignores it.
+	 */
+	publicEgress?: string;
 	/** What a host whose facts.connect is "dial" needs: create refuses without it, before any call to the vendor, in words
 	 *  that name serve's one-process start (a runner apart from the server has none). */
 	dial?: HostedDial;
@@ -348,6 +358,7 @@ export class HostedProvider implements ComputerProvider {
 	readonly #onNote: ProviderNote | undefined;
 	readonly #archilEgress: ArchilEgress | undefined;
 	readonly #attachEgress: string | undefined;
+	readonly #publicEgress: string;
 	/** Each create in flight, and the names of the computers this provider ended (create-requests.ts). In memory alone:
 	 *  past it, and past this process, the vendor's listing is what holds. */
 	readonly #requests = new CreateRequests();
@@ -380,6 +391,7 @@ export class HostedProvider implements ComputerProvider {
 			onNote,
 			archilEgress,
 			attachEgress,
+			publicEgress,
 		} = options;
 		const { id, label, capabilities } = host.descriptor;
 		if (kind !== "desktop" && kind !== "linux") throw new Error(`kind is desktop or linux, not ${String(kind)}`);
@@ -393,6 +405,7 @@ export class HostedProvider implements ComputerProvider {
 		this.#onNote = onNote;
 		this.#archilEgress = archilEgress === undefined || archilEgress === "" ? undefined : archilEgressOf(archilEgress);
 		this.#attachEgress = attachEgress === undefined || attachEgress === "" ? undefined : attachEgressOf(attachEgress);
+		this.#publicEgress = publicEgress === undefined || publicEgress === "" ? "" : publicEgressOf(publicEgress);
 		if (!isWhole(maxLifetimeMs) || maxLifetimeMs <= 0 || maxLifetimeMs > host.facts.maxLifetimeMs) {
 			throw new Error(`maxLifetimeMs must be a whole number of ms above 0 and at most ${host.facts.maxLifetimeMs} ms, the longest ${label} keeps a computer`);
 		}
@@ -666,8 +679,12 @@ export class HostedProvider implements ComputerProvider {
 	/**
 	 * A dial create of one request after any other of it on this server, whichever provider instance makes it. A
 	 * machine's token and socket go by the request's name, so two machines of one request must never dial at once: the
-	 * second create finds the first's computer instead (#createOnce). One server process is what dial asks for. A caller
-	 * that aborts while it waits stops waiting; the turn after it still waits for the create before it.
+	 * second create finds the first's computer instead (#createOnce). The turns hold within one process alone: a dial
+	 * request must be created by one process. Two processes sharing one MachineTokens that create one request's name
+	 * cut each other's machine: the second mint replaces the first's token, and a converge delete revokes the name's
+	 * token and drops the name's socket, which may be the kept machine's (#converge). Serve never does: its request
+	 * carries the run's claim epoch, and each epoch is one claim's. A caller that aborts while it waits stops waiting;
+	 * the turn after it still waits for the create before it.
 	 */
 	async #inTurn(hub: object, name: string, signal: AbortSignal | undefined, make: () => Promise<Result<CreatedComputer>>): Promise<Result<CreatedComputer>> {
 		const turns = DIAL_TURNS.get(hub) ?? new Map<string, Promise<void>>();
@@ -778,6 +795,9 @@ export class HostedProvider implements ComputerProvider {
 	 * The listing that settles a create (after a failed prepare, and the last) is by the name alone, never narrowed
 	 * (nameAsk): two creates of one request that ask another run or epoch must still see each other's machine, so one is
 	 * kept and the other answered exists. `also` narrows the first look after the vendor's answer alone (#createOnce).
+	 * Across processes this settles the vendor's machines alone. A dial machine's token and hub socket go by the name,
+	 * not the machine, so a delete here revokes the name's token and drops the name's socket in this process's hub, and
+	 * either can be the kept machine's own. So a dial request must be created by one process (#inTurn).
 	 */
 	async #converge(name: string, mine: string, signal?: AbortSignal, also?: Record<string, string>): Promise<Result<Machine | undefined>> {
 		const listed = await foundBy(this.host, "the listing by the request's name", byName(name), this.#timeouts, signal, also);
@@ -866,7 +886,7 @@ export class HostedProvider implements ComputerProvider {
 		try {
 			daemon = readFileSync(this.#daemonPath);
 		} catch {
-			return this.#fail("not_found", `no daemon binary at ${this.#daemonPath}: run npm run build:daemon -w @parcha/agentrun-computer`);
+			return this.#fail("not_found", `no daemon binary at ${this.#daemonPath}: run pnpm --filter @parcha/agentrun-computer run build:daemon`);
 		}
 		const sha256 = createHash("sha256").update(daemon).digest("hex");
 		if (signal?.aborted) return this.#fail("aborted", `create was aborted before ${this.#label} was called`);
@@ -896,13 +916,14 @@ export class HostedProvider implements ComputerProvider {
 			...(archil && this.host.facts.daemon === "pid1" ? { gate: ARCHIL_GATE } : {}),
 			rootOnly: this.host.facts.rootOnly ?? [],
 			network: formOf(spec.network),
+			publicEgress: this.#publicEgress,
 			// A synced folder's /workspace, the computer's user's, made by install before init.
 			workspace: spec.mount?.kind === "sync",
 			windowManager,
 		});
 		const backstopAt = new Date(now + this.#maxLifetimeMs + BACKSTOP_MARGIN_MS).toISOString();
 		const run = spec.labels?.[RUN_LABEL];
-		const boot = this.#dialing ? await this.#boot(name, backstopAt, { deadline, user, maxDeadline, network: formOf(spec.network), windowManager }, sha256, typeof run === "string" ? run : undefined) : undefined;
+		const boot = this.#dialing ? await this.#boot(name, backstopAt, { deadline, user, maxDeadline, network: formOf(spec.network), windowManager, publicEgress: this.#publicEgress }, sha256, typeof run === "string" ? run : undefined) : undefined;
 		if (boot !== undefined && !boot.ok) return boot;
 		const request: MachineRequest = {
 			name,
@@ -1038,8 +1059,8 @@ export class HostedProvider implements ComputerProvider {
 			const read = await readMachine(this.host, ref.id, this.#timeouts.requestMs, signal);
 			if (!read.ok) return read;
 			const machine = read.value;
-			// A machine the vendor failed is gone in its words: the create stops in them, not at createMs.
-			if (machine?.why !== undefined && machine.state === "gone") return this.#fail("vendor", `${this.#label} could not start ${ref.name}: ${machine.why}`);
+			// A machine the vendor failed, gone or stopped in its words: the create stops in them, not at createMs.
+			if (machine?.why !== undefined && (machine.state === "gone" || machine.state === "stopped")) return this.#fail("vendor", `${this.#label} could not start ${ref.name}: ${machine.why}`);
 			if (machine === undefined || machine.state === "gone") return this.#fail("gone", `${ref.name} was gone before it ran`);
 			if (machine.state !== "starting") return ok(machine);
 			if (Date.now() + this.#startPollMs() >= until) return this.#fail("timeout", `${ref.name} did not start within ${seconds(this.#timeouts.createMs)}`);

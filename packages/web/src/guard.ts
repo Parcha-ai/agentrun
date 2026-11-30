@@ -8,10 +8,12 @@ export type GuardOptions = {
   fetchImpl?: (url: URL, init: Record<string, unknown>) => Promise<Response>;
   signal?: AbortSignal;
 };
-/** The answer that ended the redirects: its URL, status and type, and its body when it is a 2xx text answer. */
-export type PublicAnswer = { url: string; status: number; contentType: string; body: string | null };
-/** The guarded fetch: `maxBytes` its byte cap (the guard's default when not given). */
-export type PublicFetch = (url: string, options: GuardOptions & { maxBytes?: number }) => Promise<PublicAnswer>;
+/** The answer that ended the redirects: its URL, status and type, and its body when it is a 2xx text answer; `cut` when
+ *  the body is only its first bytes, up to the cap (asked with `cut`), the rest not read. */
+export type PublicAnswer = { url: string; status: number; contentType: string; body: string | null; cut?: true };
+/** The guarded fetch: `maxBytes` its byte cap (the guard's default when not given); `cut`, a body over it answered as its
+ *  first bytes (`cut` on the answer) where the guard would refuse it. A guard that reads no `cut` refuses it as before. */
+export type PublicFetch = (url: string, options: GuardOptions & { maxBytes?: number; cut?: boolean }) => Promise<PublicAnswer>;
 /** An HTML page read as text: its title, its text (markdown), its links; `truncated` with `html_chars` (the page's whole
  *  length) when its HTML was cut before it was read (HTML_READ_CHARS), `converted: "text"` when its conversion to
  *  markdown ran out of time and the text is the page's plain text. */

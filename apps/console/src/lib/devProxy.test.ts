@@ -1,10 +1,10 @@
 import { describe, expect, it } from "vitest";
 import { devProxy, devServerOf, ownRequest } from "./devProxy";
 
-// `npm run dev` works against a server on this machine with no setting at all, and against any other by
+// `pnpm run dev` works against a server on this machine with no setting at all, and against any other by
 // AGENTRUN_BASE_URL, the name AgentRun's client and CLI read. Its key: AGENTRUN_API_KEY to the server that is named,
 // AGENTRUN_TOKEN to a server on this machine and no other.
-const LOCAL = "http://127.0.0.1:7340"; // key-gate: loopback-rule serve on this machine at its default port, the npm run dev default only
+const LOCAL = "http://127.0.0.1:7340"; // key-gate: loopback-rule serve on this machine at its default port, the pnpm run dev default only
 const OTHER = "https://agentrun.example.test";
 const TOKEN = "fake-test-local-token";
 const KEY = "fake-test-api-key";

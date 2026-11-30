@@ -85,11 +85,20 @@ function judgeTool(request: ToolCapRequest, { capUsd, spentUsd: spent, heldUsd: 
   // negative one would free room): refused for good.
   if (typeof request.holdUsd !== "number" || !Number.isFinite(request.holdUsd) || request.holdUsd < 0) throw new CapRefused(noToolPrice(capUsd, request.name), { forGood: true, spentUsd: spent });
   // Written so that a figure that is not a number refuses.
-  if (!(spent + held + request.holdUsd <= capUsd + FIT_TOLERANCE)) {
-    const { text, figures } = paidRefusal(capUsd, spent, held, request.name, request.holdUsd, request.basis);
-    throw new CapRefused(text, { forGood: false, spentUsd: spent, figures });
+  if (spent + held + request.holdUsd <= capUsd + FIT_TOLERANCE) return { heldUsd: request.holdUsd, stoppedUsd: () => request.holdUsd };
+  // A call that may be sent for less (`least`: a scrape with fewer pages asked) is held at what is left, when that holds
+  // its least: its sender then asks no more than that buys. Never above its price, never below its least.
+  const least = request.least;
+  const fits = least !== undefined && isFigure(least.usd) && least.usd < request.holdUsd;
+  const left = capUsd - spent - held;
+  if (fits && least.usd <= left + FIT_TOLERANCE) {
+    const heldUsd = Math.min(request.holdUsd, Math.max(least.usd, left));
+    return { heldUsd, stoppedUsd: () => heldUsd };
   }
-  return { heldUsd: request.holdUsd, stoppedUsd: () => request.holdUsd };
+  // Refused: in the words of what it needs at the least, so the cap its words name sends it.
+  const [needs, basis] = fits ? [least.usd, least.basis] : [request.holdUsd, request.basis];
+  const { text, figures } = paidRefusal(capUsd, spent, held, request.name, needs, basis);
+  throw new CapRefused(text, { forGood: false, spentUsd: spent, figures });
 }
 
 /** The one rule: admits `request` under `state`, or throws CapRefused. */

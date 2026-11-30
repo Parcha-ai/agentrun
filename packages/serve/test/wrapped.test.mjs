@@ -11,8 +11,10 @@ import { once } from "node:events";
 import { keptReads, loggedReads, within, wrappedView } from "../dist/wrapped.js";
 import { randomBytes } from "node:crypto";
 import { pathToFileURL } from "node:url";
+import { zstdCompressSync } from "node:zlib";
 import { Worker } from "node:worker_threads";
 import { agent, call, cookieOf, follow, serve, withEnv } from "./support.mjs";
+import { cursorChat } from "./fixtures/import-sessions.mjs";
 
 const WORDS = "Fixture prompt, never reported.";
 const stamp = (iso) => ({ timestamp: iso, sessionId: "00000000-0000-4000-8000-000000000001", cwd: "/work/wrapped-fixture", isSidechain: false });
@@ -61,6 +63,33 @@ test("GET /wrapped reads the year under the home: tokens, days, hours, models, h
   assert.deepEqual([was.sessions, was.turns, was.requests], [1, 1, 1]);
   const text = JSON.stringify(body) + JSON.stringify(was);
   for (const leak of [WORDS, "/work/wrapped-fixture", "wrapped-fixture", home, "00000000-0000-4000"]) assert.equal(text.includes(leak), false, leak);
+});
+
+test("GET /wrapped says a Cursor-only year's tokens are unknown, not zero: tokens_unknown_requests on the year, its harness and its model", { timeout: 120_000 }, async (t) => {
+  const home = await mkdtemp(join(process.env.TMPDIR ?? tmpdir(), "agentrun-wrapped-cursor-"));
+  t.after(() => rm(home, { recursive: true, force: true }));
+  cursorChat(home, "/work/cursor-fixture", 1);
+  const { api } = await serve(t, { sessionsHome: { home } });
+  const year = (await api("GET", "/wrapped")).body.year;
+  const { status, body } = await api("GET", `/wrapped?year=${year}`);
+  assert.equal(status, 200, JSON.stringify(body));
+  assert.ok(body.requests > 0, JSON.stringify(body));
+  assert.equal(body.tokens_unknown_requests, body.requests, "every request's tokens unknown");
+  assert.deepEqual(body.harnesses.map((h) => [h.harness, h.requests, h.tokens_unknown_requests]), [["cursor", body.requests, body.requests]]);
+  assert.deepEqual(body.models.map((m) => [m.requests, m.tokens_unknown_requests]), [[body.requests, body.requests]]);
+});
+
+test("GET /wrapped says a Cursor-only year's time is unknown, not zero: time_unknown_requests on the year", { timeout: 120_000 }, async (t) => {
+  const home = await mkdtemp(join(process.env.TMPDIR ?? tmpdir(), "agentrun-wrapped-cursor-time-"));
+  t.after(() => rm(home, { recursive: true, force: true }));
+  cursorChat(home, "/work/cursor-fixture", 1);
+  const { api } = await serve(t, { sessionsHome: { home } });
+  const year = (await api("GET", "/wrapped")).body.year;
+  const { status, body } = await api("GET", `/wrapped?year=${year}`);
+  assert.equal(status, 200, JSON.stringify(body));
+  assert.ok(body.requests > 0, JSON.stringify(body));
+  assert.equal(body.time_unknown_requests, body.requests, "every request's time unknown");
+  assert.equal(body.active_ms, 0);
 });
 
 test("GET /wrapped sums the cache the import kept on the year's runs: hit rate, breaks and extra cost by cause; null with none", { timeout: 120_000 }, async (t) => {
@@ -170,6 +199,30 @@ test("a session file that cannot be read is counted, as a number and no path, no
   assert.equal(body.unread_files, 1);
   assert.equal(body.requests, 2, "the rest of the year is read");
   assert.equal(JSON.stringify(body).includes("00000000-0000-4000-8000-000000000002"), false, "no path or id");
+});
+
+test("a Codex rollout Codex compressed (rollout-*.jsonl.zst) counts in the year; one that does not decompress counts in unread_files, never as no session", { timeout: 120_000 }, async (t) => {
+  const home = await homeWith(t);
+  const day = join(home, ".codex", "sessions", "2026", "03", "02");
+  await mkdir(day, { recursive: true });
+  const codexRollout = (id) => [
+    { type: "session_meta", timestamp: "2026-03-02T10:00:00.000Z", payload: { id, cwd: "/work/wrapped-fixture", model_provider: "openai" } },
+    { type: "turn_context", timestamp: "2026-03-02T10:00:01.000Z", payload: { model: "gpt-fixture", cwd: "/work/wrapped-fixture" } },
+    { type: "response_item", timestamp: "2026-03-02T10:00:02.000Z", payload: { type: "message", role: "user", content: [{ type: "input_text", text: WORDS }] } },
+    { type: "event_msg", timestamp: "2026-03-02T10:00:03.000Z", payload: { type: "token_count", info: { last_token_usage: { input_tokens: 70, cached_input_tokens: 0, output_tokens: 7, reasoning_output_tokens: 0, total_tokens: 77 }, total_token_usage: { input_tokens: 70, cached_input_tokens: 0, output_tokens: 7, reasoning_output_tokens: 0, total_tokens: 77 } } } },
+  ].map((r) => `${JSON.stringify(r)}\n`).join("");
+  const read = "019cad00-0000-7000-8000-0000000000e1";
+  const spoilt = "019cad00-0000-7000-8000-0000000000e2";
+  await writeFile(join(day, `rollout-2026-03-02T10-00-00-${read}.jsonl.zst`), zstdCompressSync(codexRollout(read)));
+  const whole = zstdCompressSync(codexRollout(spoilt));
+  await writeFile(join(day, `rollout-2026-03-02T11-00-00-${spoilt}.jsonl.zst`), whole.subarray(0, Math.floor(whole.length / 2)));
+  const { api } = await serve(t, { sessionsHome: { home } });
+  const { status, body } = await api("GET", "/wrapped?year=2026");
+  assert.equal(status, 200, JSON.stringify(body));
+  assert.deepEqual(body.sources.map((s) => [s.source, s.sessions, s.requests]).sort(), [["claude-code", 0, 2], ["codex", 1, 1]], "the compressed rollout read");
+  assert.equal(body.tokens.input, 300 + 70);
+  assert.equal(body.unread_files, 1, "the one cut short: counted, not taken for no session");
+  assert.equal(JSON.stringify(body).includes(spoilt), false, "no path or id");
 });
 
 test("the import worker's Wrapped read names its threads and read-ahead: the cores less one, at most 8, and a quarter of the import heap", { timeout: 120_000 }, async (t) => {

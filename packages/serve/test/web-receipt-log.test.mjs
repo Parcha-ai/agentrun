@@ -9,6 +9,7 @@ import { test } from "node:test";
 import { CANARY as JEV_KEY } from "./fixtures/faux-jev-web.mjs";
 import { CANARY as PARALLEL_KEY } from "./fixtures/faux-parallel.mjs";
 import { toolLedger } from "./support.mjs";
+import { TOOL_VALUE } from "../dist/result.js";
 
 const { searchFor } = await import("../dist/web-search.js");
 const { webFetchTool } = await import("../dist/web-fetch.js");
@@ -74,7 +75,7 @@ test("a search ranked by Jev writes one web_receipt line: op, provider, its trie
 });
 
 test("a fetch writes one web_receipt line, the classifier off with no TypeSafe key, ran on an objective with one; never the URL, its credentials or the page's text", async (t) => {
-  const plain = await receipts(t, async () => (await webFetchTool(claimEnv()).execute({ url: "http://public.example/notes.txt" }, {}, {})).details);
+  const plain = await receipts(t, async () => (await webFetchTool(claimEnv()).execute({ url: "http://public.example/notes.txt" }, {}, {})).details[TOOL_VALUE]);
   assert.equal(plain.got.ok, true, JSON.stringify(plain.got).slice(0, 300));
   assert.equal(plain.lines.length, 1, plain.lines.join("\n"));
   const read = fieldsOf(plain.lines[0]);
@@ -83,7 +84,7 @@ test("a fetch writes one web_receipt line, the classifier off with no TypeSafe k
   clean(plain.lines[0]);
 
   const objective = "where widgets are incorporated";
-  const judged = await receipts(t, async () => (await webFetchTool(claimEnv({ TYPESAFE_API_KEY: JEV_KEY })).execute({ url: "http://public.example/notes.txt", objective }, {}, {})).details);
+  const judged = await receipts(t, async () => (await webFetchTool(claimEnv({ TYPESAFE_API_KEY: JEV_KEY })).execute({ url: "http://public.example/notes.txt", objective }, {}, {})).details[TOOL_VALUE]);
   assert.equal(judged.lines.length, 1, judged.lines.join("\n"));
   const found = fieldsOf(judged.lines[0]);
   assert.deepEqual([found.op, found.classifier, found.classifier_model], ["fetch", "ran", "jev-1.14.0"], judged.lines[0]);
@@ -91,7 +92,7 @@ test("a fetch writes one web_receipt line, the classifier off with no TypeSafe k
   clean(judged.lines[0], objective);
 
   const secret = "hunter2-secret";
-  const credentialed = await receipts(t, async () => (await webFetchTool(claimEnv()).execute({ url: Object.assign(new URL("http://public.example/notes.txt"), { username: "reader", password: secret }).href }, {}, {})).details);
+  const credentialed = await receipts(t, async () => (await webFetchTool(claimEnv()).execute({ url: Object.assign(new URL("http://public.example/notes.txt"), { username: "reader", password: secret }).href }, {}, {})).details[TOOL_VALUE]);
   assert.equal(credentialed.lines.length, 1, credentialed.lines.join("\n"));
   assert.equal(fieldsOf(credentialed.lines[0]).op, "fetch");
   clean(credentialed.lines[0], secret, "reader:");

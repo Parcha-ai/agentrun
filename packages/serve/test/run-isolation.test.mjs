@@ -430,11 +430,34 @@ test("a call or an answer past the channel's cap fails as FrameTooLarge on the c
   const child = new Channel(b, { maxFrame: 4096 });
   child.expose("big", () => "y".repeat(8192));
   child.expose("echo", (_method, args) => args[0]);
-  const named = (error) => error instanceof FrameTooLarge && error.limit === 4096 && error.bytes > 8192 && error.message.includes(String(error.bytes)) && error.message.includes("4096");
+  const named = (error) => error instanceof FrameTooLarge && Number(/(\d+) bytes/.exec(error.message)?.[1]) > 8192 && error.message.includes("past the channel's 4096");
   // The answer is refused on the child's side and crosses back as an error: still a FrameTooLarge here.
   await assert.rejects(runner.call("big", "it", []), named, "an answer");
   await assert.rejects(runner.call("echo", "it", ["x".repeat(8192)]), named, "a call");
   assert.equal(runner.closed, false);
+  runner.close();
+  child.close();
+});
+
+test("a call past the channel's cap names what it called, even when the call has no method name", async () => {
+  registerRunErrors();
+  const [a, b] = duplexPair();
+  const runner = new Channel(a, { maxFrame: 4096 });
+  const child = new Channel(b, { maxFrame: 4096 });
+  child.expose("echo", (_method, args) => args[0]);
+  child.expose("tools", () => ({ save: (value) => value.length }));
+  const big = "x".repeat(8192);
+  const says = (what) => (error) => error instanceof FrameTooLarge && new RegExp(`^${what} is \\d+ bytes, past the channel's 4096`).test(error.message);
+  // A function handed across is called with no method name; a stand-in called at its root, likewise.
+  const handed = await runner.call("tools", "", []);
+  await assert.rejects(handed.save(big), says("a call of a handed function"), "a handed function");
+  await assert.rejects(runner.remote("echo")(big), says("a call of echo"), "a stand-in called at its root");
+  await assert.rejects(runner.remote("echo").put(big), says("a call of put"), "a method");
+  // A value V8 cannot clone (a detached buffer) names its call the same way.
+  const detached = new ArrayBuffer(8);
+  detached.transfer();
+  await assert.rejects(handed.save(detached), (error) => error instanceof TypeError && error.message.startsWith("a value of a handed function cannot cross to the other process: "), "a value that cannot cross");
+  assert.equal(await handed.save("small"), 5);
   runner.close();
   child.close();
 });

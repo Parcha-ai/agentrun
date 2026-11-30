@@ -310,6 +310,14 @@ export function script(spec, session = {}) {
   if (endpoint) return [{ call: `monid__faux__${endpoint.replaceAll("/", "__")}`, args: { body: { name: "Ada" } }, usd: 0.001 }, { say: "Ran.", usd: 0.001 }];
   if (/Say your thinking\./.test(text)) return [{ say: `Thinking ${spec.thinking}.`, usd: 0.001 }];
   if (/Price unknown\./.test(text)) return [{ say: "Priced unknown.", usd: null }];
+  // One request its host refuses, answered as Claude Code answers one: the proxy's 400 written as the CLI's own assistant
+  // message (the words after the colon), the turn ended failed in them. No model said them.
+  const cliWords = /Answer a refusal as the CLI does: (.+)$/m.exec(text)?.[1];
+  if (cliWords) return [{ say: "Not sent.", usd: 0.001, onRefused: { say: cliWords } }];
+  // The same after a first request answered at $0.10 with the words the line quotes and no call: the model's text, then
+  // a request a cap under $0.21 refuses.
+  const saidFirst = /Say "(.+?)", then answer a refusal as the CLI does: (.+)$/m.exec(text);
+  if (saidFirst) return [{ say: saidFirst[1], usd: 0.1 }, { say: "Not sent.", usd: 0.001, onRefused: { say: saidFirst[2] } }];
   // A first request that costs the amount the line names, then an answer: a cap that leaves too little after the first
   // refuses the second.
   const spend = /Spend (\d+\.\d+) on the first request\./.exec(text)?.[1];

@@ -15,10 +15,10 @@ Conformance comes first: each step ends on a command that tells you whether it's
    on one machine until it prints `exec PASS`. Make that machine the way your vendor makes them: by hand in its console;
    through the relay you ship, once it is deployed to your own account; or, on a cloud, in the cluster, group or project
    you made first. `--machine` takes whatever your `exec` takes, the id `create` answers and `get` reads (a name is fine):
-   `npm run conformance -w @parcha/agentrun-computer -- --provider ./packages/computer/dist/<vendor>.js --exec-stream --machine <machine id>`
+   `pnpm --filter @parcha/agentrun-computer run conformance --provider ./packages/computer/dist/<vendor>.js --exec-stream --machine <machine id>`
 3. Copy `e2b.ts` into [the four files](#what-you-write) and fill in [the eleven members](#the-eleven-members).
 4. Run the [whole suite between two sweeps](#prove-it) until its last line reads `core PASS`:
-   `npm run conformance -w @parcha/agentrun-computer -- --provider <vendor>`
+   `pnpm --filter @parcha/agentrun-computer run conformance --provider <vendor>`
 5. [Open the pull request](#send-it) with the report and the sweep's last line.
 
 To see a pass before you write anything, point the pre-check at a stub. It takes seconds and needs no key. Make a module
@@ -61,6 +61,7 @@ it by them alone:
 | Split calls: one starts a process, one streams its output as text, one call per stdin write; maybe no end of stdin or kill | the three calls, handed to `framedExec`, which queues the writes, decodes the output and kills by pid ([below](#a-text-exec-in-split-calls)) | Daytona, [`src/daytona.ts`](src/daytona.ts): a session command, its log WebSocket, and its input call, which takes whole lines; the tests' REST-shaped vendor, [`test/fake-text-host.mjs`](test/fake-text-host.mjs) |
 | The same, with the output as server-sent events (`text/event-stream`) | the same calls, with `sse` reading the events ([below](#output-as-server-sent-events)) | none yet; Hyperbrowser's shape, the same fake |
 | A WebSocket per process whose binary frames carry stdin, stdout, stderr and the exit, with its kill a call apart | the socket's frames as `framedExec`'s pieces, the kill by the session id the socket names | Fly Sprites, [`src/sprites.ts`](src/sprites.ts): its exec socket, its session's kill call, and its `max_run_after_disconnect` set short, since a process whose socket is gone has no reader left |
+| A WebSocket per process whose JSON text messages carry stdin, stdout, stderr and the exit, with no kill | the messages as `framedExec`'s pieces, bytes as latin1 strings, and the shared pid wrapper for `kill` | Northflank, [`src/northflank.ts`](src/northflank.ts): its command-exec socket, the token in the first message, never the URL. Output may trail the exit message (unverified until the live run), so the exit is read once the socket closes, or 30 s after the last output |
 | SSH to an sshd in the machine | opens one SSH channel per process, as the user and with the auth your vendor gives | Agent37, [`src/hosted/ssh-exec.ts`](src/hosted/ssh-exec.ts): root with a private key (the caller's, else one the provider makes, keeps in the store its descriptor's `secrets` names, and registers on the workspace before its first machine; a login refused while the vendor is still handing the key out is tried again, `deniedUntil`), over a WebSocket tunnel to the instance's sshd, and the shared pid wrapper for `kill`. Morph, [`src/morph.ts`](src/morph.ts): the same SshExec over plain TCP to the vendor's gateway, as the instance id with the instance's own key, read over REST; never an account key in the username, since an unpinned gateway would read it. InstaBox, [`src/instabox.ts`](src/instabox.ts): the same over plain TCP to the vendor's gateway, as a per-machine token its REST API mints (the username, no key), with the gateway's host key pinned by the sha256 the token's answer names (`SshLogin.hostKey`), and the pin required (`SshExecOptions.pinned`: a login with none opens no connection): a login that carries a credential pins the host it goes to |
 | An exec only inside its SDK | calls the SDK, loaded lazily and pinned exactly ([Wire it up](#wire-it-up)) | Modal's `sandbox.exec(argv, { mode: "binary" })`, [`src/modal.ts`](src/modal.ts). Modal has no kill for an exec, so its `kill` kills by the pid the shared wrapper reports |
 | Any binary two-way stream into the machine (a WebSocket, an open port) | runs a relay of yours in the image that starts the process and carries its three streams and its kill | none yet |
@@ -153,9 +154,9 @@ with `conformance`, as `e2b.ts` does. E2B's `createHost` in `src/conformance/e2b
 (in your console, through your relay, or in your cloud project), then run, from the repository root:
 
 ```sh
-npm ci --ignore-scripts && npm run build
+pnpm install --frozen-lockfile && pnpm run build
 export COMPUTER_<VENDOR>_API_KEY=<your key>
-npm run conformance -w @parcha/agentrun-computer -- --provider ./packages/computer/dist/<vendor>.js --exec-stream --machine <machine id>
+pnpm --filter @parcha/agentrun-computer run conformance --provider ./packages/computer/dist/<vendor>.js --exec-stream --machine <machine id>
 ```
 
 It calls `exec` and nothing else, and checks the five rules: text of every kind of code point with `\r`, `\r\n` and a
@@ -253,7 +254,9 @@ finds machines by them. Where your API keeps fewer or shorter labels than AgentR
 a machine's labels are stored as `agentrun` (its name) and `agentrun-0`, `agentrun-1` and on, and a caller's label
 under one of those names is refused at `check()`. Where your API keeps labels as a list of strings (Fly Sprites), store
 each as `name=value` (a packed value never holds `=`) and read the list back as a map, in any order; `valueBytes` is
-then the string's room less the longest name and the `=`. Where your API takes `req.name` and refuses a name it already holds (a 409), throw
+then the string's room less the longest name and the `=`. Where your listing answers no labels (Northflank's service
+list has no annotations), `list` reads each machine it keeps by `get`, a few at a time, and leaves out one gone between
+the two; filter the listing by the packed name first, so a lookup by name costs one read. Where your API takes `req.name` and refuses a name it already holds (a 409), throw
 `HostError("exists", …)`: AgentRun lists that name and adopts the machine, as a retry of the request does. `req.egress` is `false` for a computer whose network is `none`, except with an Archil storage
 mount. There AgentRun asks `true` so its root can reach Archil, and the agent's programs still have no network. It is
 `true` under `open` or a list: the egress proxy init starts goes out through the machine's network, and the agent's
@@ -392,7 +395,10 @@ without it, AgentRun streams its daemon through `exec`'s stdin as base64 text, s
 (InstaBox's) is no `upload`, so leave it out, or write to a temporary path and move the file as root through `exec`. `download(id, path, ctx)` hands back a file's bytes, read as root;
 give it when your exec's output is slow (Daytona's is a log read at about 0.3 MB/s). A `files.read` past one chunk then
 takes its first chunk from the daemon and the rest from a copy AgentRun makes as the daemon's user (`setpriv`,
-util-linux) and downloads, so the read shows nothing that user can't read. `extend(id, endsAt, ctx)` moves a machine's end when
+util-linux) and downloads, so the read shows nothing that user can't read. A `tar.pull` (a synced folder's new
+directory, or a file past one chunk) is begun by the daemon, then made as a tar by that user (`find` and GNU `tar` in
+the image; one pull's at a time, and at most 256 MiB for the tars a connection holds at once) and downloaded; where a step fails, the daemon's pull is read as
+before. `extend(id, endsAt, ctx)` moves a machine's end when
 an agent extends its deadline: your timer with `lifetime: "vendor"`, AgentRun's deadline label with `"janitor"`. Never
 move it past its `agentrun.computer.max-deadline` label, which AgentRun writes only on a host with `extend`. When no end your API takes lands there, throw
 `HostError("limit", <why>)` and move nothing. AgentRun reads the end back through `get`, from the deadline label: if
@@ -401,6 +407,14 @@ extended: leave it out when what it moves (your timer, or with `"janitor"` your 
 `check(spec)` adds your own rules for a spec, such as image names; the spec it gets is an object whose fields aren't
 checked yet. Leave out what you don't need. Settings' test of your keys is one `list` by AgentRun's label, so a
 `list` must never create anything.
+
+**A vendor limit: boxd's reads.** On boxd, reads (`files.read`, and a process's output through `exec`) run near
+0.3 MB/s at boxd's exec round trip of about 95 ms, while uploads run near 3 MB/s (sandbox bench probes, 2026-11-24 and
+2026-11-28). A `download` hook wouldn't help: every boxd call goes through the grpc-js client of `@boxd-sh/sdk` 0.3.1,
+which it builds without `grpc-node.flow_control_window`, so the HTTP/2 receive window stays at 64 KiB and a read moves
+about that much a round trip. The provider can't set it: `BoxdOptions` takes no channel options. A local grpc-js
+stream of 10 MiB across a 100 ms round trip read at 0.32 MB/s with the SDK's options, and at 52.8 MB/s with a 16 MiB
+window.
 
 ### Machines that dial in
 
@@ -434,6 +448,10 @@ new HostedProvider(host, { daemonPath, dial: { url: process.env.AGENTRUN_PUBLIC_
   host through it, unchanged.
 - **The token sits in the machine's env**, scoped to that machine (its kind, os and arch) until delete or its
   `backstopAt`, whichever comes first. A machine that never dials within `createMs` is deleted.
+- **Gap: one process creates a request.** Two `HostedProvider`s sharing one `MachineTokens` must not create the same
+  request name: a token goes by the machine's name, so the second mint replaces the first's token, and the delete that
+  settles the two machines revokes by name, which can cut the machine that is kept. Serve's requests carry the claim's
+  epoch, so two of its processes never share one.
 - **No Archil mount.** A spec with one is refused in words (`mountsOf` drops it on dial).
 - **A desktop over dial** works as on exec: create adds `DISPLAY` (`:0`) to the boot env, `agentrun-dial` gives it
   to init, and once the machine dials, its X server starts through computerd's `process.start` over that socket, as
@@ -463,7 +481,9 @@ new HostedProvider(host, { daemonPath, dial: { url: process.env.AGENTRUN_PUBLIC_
     network namespace. On `connect: "exec"` the constructor refuses a desktop in kindRefusal's words, because a
     desktop's sandbox boots from the snapshot and dials, and none has run through the toolbox's session commands. The
     descriptor's desktop configuration selects dial itself. A self-hosted target whose runners let sandboxes reach
-    listed addresses alone needs `DAYTONA_ATTACH_EGRESS`, the operator's relay on that list (above).
+    listed addresses alone needs `DAYTONA_ATTACH_EGRESS`, the operator's relay on that list (above), and for its
+    computers' HTTPS under network `open` or a list, `DAYTONA_PUBLIC_EGRESS`, the operator's gate on that list, which
+    each tunnel to port 443 goes to once the egress proxy's checks pass (`publicEgress`, init's `--public-egress`).
 
   Xvfb and the window manager over the dial were verified live (dial desktop runs 11-18/19: E2B, Fly, Cloudflare,
   Modal), with the client starting the manager. computerd's own start of it ran live on Daytona over dial (11-20):
@@ -597,7 +617,8 @@ with no call; Agent37 registers the published image as a template (`agentrun-box
 
 If your vendor builds images in your account (a snapshot, a blueprint, a template), build the box image there.
 `box/install.sh` is every step of its build, as POSIX shell. Boot your vendor's base (`python:3.12-slim`, the box
-Dockerfile's `FROM`), put `install.sh` and `agentrun-archil` in one folder, run `install.sh` as root, and snapshot the
+Dockerfile's `FROM`, or an Ubuntu 24.04 base, where the desktop step takes `firefox-esr` from Mozilla's APT repository,
+key-checked and pinned: `box/README.md`), put `install.sh` and `agentrun-archil` in one folder, run `install.sh` as root, and snapshot the
 machine under a name that carries the recipe's hash. The provider in `test/conformance-image.test.mjs` runs this on the
 fake host, with an in-memory vendor:
 
@@ -736,12 +757,12 @@ needs Go on your PATH, because it compiles a second copy of the daemon that repo
 the suite with your own key between two sweeps, from the repository root:
 
 ```sh
-npm ci --ignore-scripts && npm run build
-npm run build:daemon -w @parcha/agentrun-computer
+pnpm install --frozen-lockfile && pnpm run build
+pnpm --filter @parcha/agentrun-computer run build:daemon
 export AGENTRUN_COMPUTER_LIVE_<VENDOR>=1 COMPUTER_<VENDOR>_API_KEY=<your key>
 before="$(mktemp -d)/before.json"
 node packages/computer/dist/conformance/sweep.js --provider <vendor> --before "$before"
-npm run conformance -w @parcha/agentrun-computer -- --provider <vendor> --run "$(node -p 'require(process.argv[1]).run' "$before")"
+pnpm --filter @parcha/agentrun-computer run conformance --provider <vendor> --run "$(node -p 'require(process.argv[1]).run' "$before")"
 node packages/computer/dist/conformance/sweep.js --provider <vendor> --after "$before"
 ```
 

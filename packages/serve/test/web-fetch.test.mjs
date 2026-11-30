@@ -15,6 +15,7 @@ import { CANARY } from "./fixtures/faux-parallel.mjs";
 import { network } from "./fixtures/fake-network.mjs";
 import { TOOLS } from "../dist/tools.js";
 import { follow, paidBookings, scratch, serve, toolLedger, withEnv } from "./support.mjs";
+import { TOOL_VALUE } from "../dist/result.js";
 
 const pages = { ...(await import("@parcha/agentrun-web")), ...(await import("../dist/web-run.js")) };
 const web = { ...(await import("@parcha/agentrun-web")), ...(await import("../dist/web-fetch.js")) };
@@ -130,7 +131,7 @@ test("in a run, web_fetch's agent tool and a call node's web_fetch share what th
   const first = await tool.execute({ url }, {}, {});
   const later = await tool.execute({ url, offset: 6 }, {}, {});
   const node = await TOOLS.web_fetch.effect({ url, offset: 3 }, { signal: AbortSignal.timeout(10_000), env, work: dir });
-  assert.deepEqual([first.details.text, later.details.text, node.text], ["Plain notes.", "notes.", "in notes."]);
+  assert.deepEqual([first.details[TOOL_VALUE].text, later.details[TOOL_VALUE].text, node.text], ["Plain notes.", "notes.", "in notes."]);
   assert.deepEqual((await readFile(log, "utf8")).split("\n").filter(Boolean), [url], "one fetch, for the run");
 });
 

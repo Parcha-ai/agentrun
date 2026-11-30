@@ -2,7 +2,7 @@
 // by side (#/races/<label>). The label is the race's only record: no table, no server change. A lane's own label
 // (`lane:<n>`) orders the lanes, never their start times, so the order says nothing about who started first.
 import { type Definition, defaultTools, type ToolOffer } from "./agentForm";
-import type { Client } from "./client";
+import { type Client, ClientError } from "./client";
 import { runnerShellOf } from "./computers";
 import { tokensWords } from "./format";
 import { uuid } from "./idempotency";
@@ -10,9 +10,11 @@ import { newAgentPlace, type Places } from "./place";
 import { steps } from "./timeline";
 import type { ComputerKindView, Run, TimelineRow } from "./v2";
 
-/** The label key that names a race, and the one that numbers its lanes. */
+/** The label key that names a race, the one that numbers its lanes, and the one that marks a run that works on the race
+ *  without being a lane (a judge: raceJudges.ts). */
 export const RACE_KEY = "race";
 export const LANE_KEY = "lane";
+export const ROLE_KEY = "role";
 /** At most this many lanes are watched at once. */
 export const MAX_LANES = 4;
 /** How long each lane's timeline read waits for news. The server speaks HTTP/1.1 and a browser keeps 6 connections per
@@ -33,6 +35,8 @@ const laneOrder = new Intl.Collator(undefined, { numeric: true });
  *  with no lane label (one started by hand with the race's label alone) comes after every numbered lane. */
 export function lanesOf(runs: readonly Run[]): Run[] {
   const lane = (r: Run) => r.labels?.[LANE_KEY];
+  // A run with a role (raceJudges.ts ROLE_KEY: a judge) works on the race; it is never a lane.
+  runs = runs.filter((r) => r.labels?.[ROLE_KEY] === undefined);
   const unnumbered = (r: Run) => (lane(r) === undefined ? 1 : 0);
   return [...runs].sort((a, b) => unnumbered(a) - unnumbered(b) || laneOrder.compare(lane(a) ?? "", lane(b) ?? "") || (a.run_id < b.run_id ? -1 : a.run_id > b.run_id ? 1 : 0)).slice(0, MAX_LANES);
 }
@@ -41,7 +45,7 @@ export function lanesOf(runs: readonly Run[]): Run[] {
  *  every page is read (up to RACE_PAGES) before the lanes are chosen: an older run with a lower lane still makes the
  *  first four. `atLeast` when pages were left unread, so there may be more than it counted. Archived runs are not read
  *  (the runs list's default), so not counted. */
-export async function readRace(v2: Pick<Client, "listRuns">, label: string): Promise<{ lanes: Run[]; more: number; atLeast: boolean }> {
+export async function readRace(v2: Pick<Client, "listRuns">, label: string): Promise<{ lanes: Run[]; judges: Run[]; more: number; atLeast: boolean }> {
   // By run id: GET /runs pages by offset, so a run started between two page reads shifts the next page onto a run
   // already read, which counts once.
   const runs = new Map<string, Run>();
@@ -52,7 +56,9 @@ export async function readRace(v2: Pick<Client, "listRuns">, label: string): Pro
     cursor = read.next_cursor;
     if (!cursor) break;
   }
-  return { lanes: lanesOf([...runs.values()]), more: Math.max(0, runs.size - MAX_LANES), atLeast: cursor !== null };
+  const all = [...runs.values()];
+  const judges = all.filter((r) => r.labels?.[ROLE_KEY] !== undefined);
+  return { lanes: lanesOf(all), judges, more: Math.max(0, all.length - judges.length - MAX_LANES), atLeast: cursor !== null };
 }
 
 /** A race starts with at least this many lanes. */
@@ -112,4 +118,23 @@ export function laneStats(run: Run, rows: readonly TimelineRow[], pageCost: Run[
     failed: tools.filter((s) => s.row.tool_status === "failed" && s.row.refused !== true).length,
     seconds: Math.max(0, Math.round((until - Date.parse(run.created_at)) / 1000)),
   };
+}
+
+/** Makes an agent, or finds it made, and answers its first revision, the one a run of it runs. Its id is already taken
+ *  only when an earlier send of this same definition made it (a lane's or a judge's id names its pick), so its version
+ *  1 is that send's definition, whatever an edit in the Agents list made current since. */
+export async function firstRevision(v2: Pick<Client, "createAgent" | "listRevisions">, agent: Definition & { id: string }): Promise<string> {
+  try {
+    return (await v2.createAgent({ definition: agent })).revision;
+  } catch (e) {
+    if (!(e instanceof ClientError && e.code === "agent_exists")) throw e;
+  }
+  let cursor: string | null = null;
+  do {
+    const page: Awaited<ReturnType<Client["listRevisions"]>> = await v2.listRevisions(agent.id, cursor);
+    const first = page.revisions.find((r) => r.version === 1);
+    if (first) return first.revision;
+    cursor = page.next_cursor;
+  } while (cursor);
+  throw new Error(`${agent.id} lists no first revision`);
 }
