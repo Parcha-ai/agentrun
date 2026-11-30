@@ -8,7 +8,9 @@ import { request } from "node:http";
 import { join } from "node:path";
 import { mock, test } from "node:test";
 import { ROUTES, takesBytes } from "../dist/server.js";
-import { MAX_FILES_PER_RUN, MAX_UPLOAD_BYTES, pathProblem, suffixed, Uploads, uploadTestHooks } from "../dist/uploads.js";
+import { cutFileText } from "../dist/run-file-cut.js";
+import { MAX_FILES_PER_RUN, MAX_UPLOAD_BYTES, pathProblem, placeRunInputs, suffixed, Uploads, uploadTestHooks } from "../dist/uploads.js";
+import { workspaceAt } from "../dist/workspace/index.js";
 import { schemaProblems } from "./schema-support.mjs";
 import { agent, call, cookieOf, follow, runDir, runIds, scratch, serve, storeRun } from "./support.mjs";
 
@@ -398,4 +400,19 @@ test("the console's session sends a file's bytes: a PUT to a route marked raw ta
   assert.deepEqual(ROUTES.filter((r) => r.raw).map((r) => `${r.method} ${r.name}`), ["POST createFile", "PUT uploadFile"]);
   assert.ok(ROUTES.filter((r) => r.raw).every((r) => r.method === "PUT" || r.method === "POST"), "only a PUT or a POST carries the mark");
   assert.deepEqual([takesBytes("PUT", "/files/x"), takesBytes("POST", "/files/x"), takesBytes("POST", "/files"), takesBytes("GET", "/files"), takesBytes("DELETE", "/files/x"), takesBytes("PUT", "/agents/x/home"), takesBytes("PUT", "/agents/x/definition"), takesBytes("POST", "/agents")], [true, false, true, false, false, false, false, false]);
+});
+
+// A run's message with a lone surrogate inside a held value: the matcher reads a lone surrogate as nothing, so the value
+// reads whole in the message, and the run view, its timeline and its stream withhold it. UTF-8 has no bytes for one:
+// written as it was, the file held a U+FFFD there, which shows, so the file's cut read and a share's export showed both
+// halves around a character the person never wrote. Left out, the file holds the value whole and its cut cuts it; a
+// surrogate pair is a character and stays.
+test("a lone surrogate in a run's message is left out of inputs/message.md, so a held value split by one is cut there as in the message", async (t) => {
+  const dir = await scratch(t);
+  const [head, rest] = ["Qm7XcV2nLp9T", "wR4kB8yHs3Df"];
+  await placeRunInputs(dir, "run-message-surrogate", workspaceAt(dir), [], `Say: ${head}\ud800${rest}, and \udfff alone, and a pair \ud83d\ude00 stays`);
+  const text = await readFile(join(dir, "inputs", "message.md"), "utf8");
+  const cut = cutFileText(text, [`${head}${rest}`]);
+  assert.equal(cut.includes(head) || cut.includes(rest), false, cut);
+  assert.equal(text, `Say: ${head}${rest}, and  alone, and a pair \ud83d\ude00 stays`);
 });

@@ -30,16 +30,26 @@ import { type InputIssue, sentence } from "./errors.js";
  *  run with no computer has no shell and Docker's box can't mount Archil. */
 export type RunnerShell = boolean | { readonly noExec: string };
 
-/** What a new agent with a shell tool and no computer sets on a Mode 2 server whose Archil region has no exec. */
-const NO_EXEC_FIX = "Give the agent a sandbox computer (a box): set computer to {kind: sandbox, provider: <a sandbox provider in Settings → Computers>}; or leave bash out of its tools.";
+/** What a new agent with a shell tool and no computer sets on a Mode 2 server whose Archil region has no exec: a
+ *  definition sets its `computer` to a sandbox; a template package (agent.md), whose `computer` takes only `default` or a
+ *  list of `shell` and `none` (templates.ts), adds `computer: [shell]`, which its apply makes a sandbox computer
+ *  (pickComputer). */
+const NO_EXEC_FIX = {
+  definition: "Give the agent a sandbox computer (a box): set computer to {kind: sandbox, provider: <a sandbox provider in Settings → Computers>}; or leave bash out of its tools.",
+  package: "Add computer: [shell] to agent.md, and its apply gives the agent a sandbox computer (a box) that mounts Archil, from a sandbox provider in Settings → Computers; or leave bash out of its tools.",
+} as const;
+
+/** Who is refused: a definition (POST /agents, a definition edit, a deploy), or a template package's apply or plan. */
+export type NoExecAsker = keyof typeof NO_EXEC_FIX;
 
 /** The refusal of a new agent with a shell tool and no computer, at its save or deploy, on a Mode 2 server whose Archil
- *  region `region` has no serverless exec (RunnerShell `noExec`): it names a sandbox computer, never Docker's box. */
-export const noExecIssue = (region: string): InputIssue => ({
-  field: "definition.computer",
+ *  region `region` has no serverless exec (RunnerShell `noExec`): it names a sandbox computer, never Docker's box, in the
+ *  shape `asker` writes one, at the field it writes it in (a package's is agent.md's `computer`). */
+export const noExecIssue = (region: string, asker: NoExecAsker = "definition"): InputIssue => ({
+  field: asker === "package" ? "computer" : "definition.computer",
   reason: "missing",
-  message: `bash needs a box (a sandbox computer): ${noExecWords(region)}, so a run with no computer has no shell, and the docker box can't mount Archil. ${NO_EXEC_FIX}`,
-  fix: NO_EXEC_FIX,
+  message: `bash needs a box (a sandbox computer): ${noExecWords(region)}, so a run with no computer has no shell, and the docker box can't mount Archil. ${NO_EXEC_FIX[asker]}`,
+  fix: NO_EXEC_FIX[asker],
 });
 
 export const PLACE_MODES = ["runner", "sandbox"] as const;
@@ -111,12 +121,12 @@ const wantsBox = (tools: readonly unknown[], flags: ToolFlags): boolean => {
  *  tool that runs only in a box) and this server does not have Docker's box, and where the runner has no shell
  *  (`runnerShell` false: Mode 1). On Mode 2 the runner's exec is a shell, and such a definition saves for the runner as
  *  it always did, its tools checked there (runnable.ts); on a Mode 2 region with no exec (`noExec`) there is no shell
- *  for a shell tool it names, Docker answering or not: it names a sandbox computer (noExecIssue). One that names no tools
- *  is saved on Mode 2's runner with none (server.ts defaultToolsAt), so it has no shell tool to refuse. Undefined for one
- *  that saves. */
-export function noBoxRefusal(tools: readonly unknown[] | undefined, registry: readonly BoxOffer[], flags: ToolFlags, runnerShell: RunnerShell): InputIssue | undefined {
+ *  for a shell tool it names, Docker answering or not: it names a sandbox computer (noExecIssue), in `asker`'s shape. One
+ *  that names no tools is saved on Mode 2's runner with none (server.ts defaultToolsAt), so it has no shell tool to
+ *  refuse. Undefined for one that saves. */
+export function noBoxRefusal(tools: readonly unknown[] | undefined, registry: readonly BoxOffer[], flags: ToolFlags, runnerShell: RunnerShell, asker: NoExecAsker = "definition"): InputIssue | undefined {
   if (runnerShell === true || !wantsBox(tools ?? (runnerShell === false ? NEW_AGENT_TOOLS : []), flags)) return undefined;
-  if (runnerShell !== false) return noExecIssue(runnerShell.noExec);
+  if (runnerShell !== false) return noExecIssue(runnerShell.noExec, asker);
   const fresh = newAgentPlace(registry);
   return "reason" in fresh ? noPlaceIssue(registry) : undefined;
 }

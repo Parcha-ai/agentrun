@@ -4,12 +4,17 @@
 // the tool and model keys it keeps, trigger and source secrets), every sign-in pointer the run was handed, live or
 // forgotten, read back by the hashes its row keeps, and what its caller handed it (its MCP credentials, its own model key
 // and tool keys) while its launch holds them sealed (handed-values.ts launchValuesOf). Its end erases those, so from then
-// its files are cut by its census instead (`census`, run-census.ts), which says where in each file they sat. Read anew at
-// each call: a key rotated or a seal key restored is honoured at once.
+// its files are cut by its census instead (`census`, run-census.ts), which says where in each file they sat. And what
+// the scrubber cuts of what a person said to the run (person-text.ts personSaid: its input, its title, every message
+// after and an imported session's later ones), which no end erases. Read anew at each call: a key rotated or a seal key restored is honoured at once.
+import { BACKGROUND_CONTEXT } from "@earendil-works/chord/context";
 import { handedValuesOf, launchRowOf, launchValuesOf } from "./handed-values.js";
 import { keyRefusal, runKeyOf } from "./key-refusal.js";
 import { MIN_SECRET } from "./learn/secrets.js";
 import { censusDigest } from "./run-census.js";
+import { importedTexts, personSaid, personTexts } from "./person-text.js";
+import { journalEntries } from "./runner/journal-reader.js";
+import { servedSince } from "./store-reads/journal.js";
 import { type RunLaunch, readLaunchBody } from "./run-launch.js";
 import { type SignInReader, shownOf } from "./run-view.js";
 import { type RunRow, type Store } from "./store/store.js";
@@ -21,7 +26,9 @@ import { type RunRow, type Store } from "./store/store.js";
  *  can't be read back here (a sign-in's pointer, handed-values.ts handedValuesOf; its launch's sealed part, which
  *  doesn't open under `sealKey`, launchValuesOf; a launch row that can't be read), so it is withheld. `known`: its row
  *  and launch, when the caller has read them. */
-export async function runCutValues(deps: { serverSecrets: () => string[]; signIns?: SignInReader; sealKey: Buffer | undefined }, store: Pick<Store, "runs">, runId: string, known?: { readonly runRow: RunRow; readonly launch: RunLaunch | undefined }): Promise<RunCut> {
+export async function runCutValues(deps: { serverSecrets: () => string[]; signIns?: SignInReader; sealKey: Buffer | undefined }, store: Pick<Store, "runs" | "commands" | "readJournal">, runId: string, known?: { readonly runRow: RunRow; readonly launch: RunLaunch | undefined }): Promise<RunCut> {
+  // Taken before the person's words are read: a purge after it keeps nothing of what they held (person-text.ts).
+  const since = servedSince(store as Store);
   const row = await launchRowOf(store, runId);
   if (row === "unreadable") return "unreadable";
   const runRow = known ? known.runRow : await store.runs.get(runId).catch(() => undefined);
@@ -34,7 +41,12 @@ export async function runCutValues(deps: { serverSecrets: () => string[]; signIn
   // census does, live or ended: an earlier turn's, which says where what that turn's caller handed sat; or a marker, or
   // text this build doesn't read, which says nothing, so the files are withheld (censusCut).
   const census = row.census ?? undefined;
-  return { values: [...deps.serverSecrets(), ...handed.refs.filter((ref) => ref.length >= MIN_SECRET), ...launch], ...(census !== undefined ? { censusDigest: censusDigest(census) } : {}) };
+  // What the person said to the run that the scrubber cuts (person-text.ts personSaid): held as any value is, so their
+  // words and every echo of them are cut on every read.
+  // An imported run's later messages are in its journal alone (person-text.ts importedTexts).
+  const imported = runRow.importedFrom ? async () => importedTexts(await journalEntries(store.readJournal(runId), BACKGROUND_CONTEXT)) : undefined;
+  const said = await personSaid(store, runId, personTexts(row.body, await store.commands(runId, 0)), since, imported);
+  return { values: [...deps.serverSecrets(), ...handed.refs.filter((ref) => ref.length >= MIN_SECRET), ...launch, ...said], ...(census !== undefined ? { censusDigest: censusDigest(census) } : {}) };
 }
 
 /** A run's cut (runCutValues): `censusDigest` names the census its files are cut by (run-census.ts censusDigest). */
@@ -67,7 +79,7 @@ export async function underCut<T>(read: () => Promise<RunCut>, build: (cut: RunC
  *  turned to a key's (`workflow`). `keyEnv`: the environment the run's key is read from, with the keys a person saved. */
 export async function runErrorWordsOf(
   deps: { serverSecrets: () => string[]; signIns?: SignInReader; sealKey: Buffer | undefined; keyEnv: () => NodeJS.ProcessEnv },
-  store: Pick<Store, "runs">,
+  store: Pick<Store, "runs" | "commands" | "readJournal">,
   runId: string,
   { workflow }: { workflow: boolean },
 ): Promise<((text: string) => string) | "unreadable"> {

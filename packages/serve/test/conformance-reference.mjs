@@ -7,7 +7,7 @@ import { commitWrites } from "@earendil-works/pi-durable/testing";
 
 const { callsOf, journalEntries, messagesOf } = await import("../dist/runner/journal-reader.js");
 const { KINDS } = await import("../dist/runner/journal-kinds.js");
-const { cutAtLimit, deniedText, noteOf, stopEnd } = await import("../dist/runner/loop-contract.js");
+const { cutAtLimit, deniedText, noteOf, OUTPUT_LIMIT, stopEnd } = await import("../dist/runner/loop-contract.js");
 const { MAX_RESTARTS } = await import("../dist/runner/conformance/harness.js");
 const { RUN_RESUMED } = await import("../dist/timeline/index.js");
 
@@ -198,9 +198,13 @@ function referenceLoop({ script, tools, hooks }, deps) {
           const last = step === script.length - 1;
           // The run's last answer cut at the model's output limit is unfinished: the run ends failed, saying so (a mutant
           // ends it as ever). One the run goes on from is a message like any other.
+          // The answer keeps its stop, and the loop's end commit (KINDS.end) keeps why, typed, read from that stop and never
+          // the words: the run's error names it (a mutant, length-no-stop, keeps none).
           if (last && next.cut && MUTANT !== "length-ended") {
             const summary = cutAtLimit();
-            await append(KINDS.message, { role: "model", text }, { run: { state: "failed", summary } });
+            await append(KINDS.message, { role: "model", text, stopReason: "length" });
+            const run = { state: "failed", summary };
+            await append(KINDS.end, { ...run, ...(MUTANT === "length-no-stop" ? {} : { stop: OUTPUT_LIMIT }) }, { run });
             return { state: "failed", error: { code: "length", message: summary } };
           }
           await append(KINDS.message, { role: "model", text }, last ? { run: { state: "ended" } } : undefined);

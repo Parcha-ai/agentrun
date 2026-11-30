@@ -17,11 +17,12 @@ import { randomUUID } from "node:crypto";
 import { calculateCost } from "@earendil-works/pi-ai";
 import type { ThinkingLevelMap } from "../port-models.js";
 import type { Wire } from "@parcha/agentrun-kernel";
-import { onOpenRouter, openRouterAttribution, ROUTE_ORIGIN, streamErrorOf } from "@parcha/agentrun-kernel/host";
+import { LOCAL_MODEL_STALL_MS, onOpenRouter, openRouterAttribution, type ProviderHeard, ROUTE_ORIGIN, streamErrorOf } from "@parcha/agentrun-kernel/host";
 import type { ToolsAs } from "../local-models.js";
 import { chooseModel, FAUX_PROVIDER, MODEL_PROVIDER, type PinnedModel, runModels, type Tier } from "../model.js";
 import { OLLAMA_PROVIDER, type OllamaAsks } from "../ollama-provider.js";
 import { gatewayHeadersAt, providerFor } from "../provider.js";
+import { HEADERS_GRACE_MS, uncutFetch } from "../uncut-fetch.js";
 import { keepText, type Redact, runnerSecrets, secretRedactor } from "./redact.js";
 import { type EdgeAsks, responsesFetch } from "./responses-fetch.js";
 import { callsOfText, type PiContext, toolsAsText } from "./text-tools.js";
@@ -55,9 +56,10 @@ export interface ModelRoute {
    *  wire that carries its reasoning (Responses), also whether it reasons, its window, its output ceiling, and the effort
    *  each thinking level asks for (`thinkingLevelMap`: a level mapped to null sends no effort, so pi's thinking off asks
    *  a model that takes no "none" for none, gpt-6.1-sol's case). On the route's own translation, a model that reasons
-   *  asks its level by name (LEVELS_BY_NAME: `adaptiveThinking`), so the run's effort reaches it; Particle's also keeps
-   *  its window and ceiling, and marks its Messages hop as carrying Chat Completions (`translatedChatCompletions`). */
-  readonly like?: { readonly reasoning?: boolean; readonly contextWindow?: number; readonly maxTokens?: number; readonly input?: readonly string[]; readonly inputLimits?: unknown; readonly developerRole?: boolean; readonly adaptiveThinking?: boolean; readonly thinkingLevelMap?: ThinkingLevelMap; readonly translatedChatCompletions?: boolean };
+   *  asks its level by name (LEVELS_BY_NAME: `adaptiveThinking`), so the run's effort reaches it, and takes its thinking
+   *  back unsigned (`unsignedThinking`: the translation streams none with a signature); Particle's also keeps its window
+   *  and ceiling, and marks its Messages hop as carrying Chat Completions (`translatedChatCompletions`). */
+  readonly like?: { readonly reasoning?: boolean; readonly contextWindow?: number; readonly maxTokens?: number; readonly input?: readonly string[]; readonly inputLimits?: unknown; readonly developerRole?: boolean; readonly adaptiveThinking?: boolean; readonly thinkingLevelMap?: ThinkingLevelMap; readonly translatedChatCompletions?: boolean; readonly unsignedThinking?: boolean };
   /** The model's context window in tokens, from the catalog entry (an Ollama model's, its num_ctx), on every wire: the
    *  session's window (SessionSpec.contextWindow), which each tool result is held to its share of. Absent when the
    *  catalog names none. */
@@ -150,7 +152,7 @@ export async function routeOf(model: string | PinnedModel | undefined, env: Node
   // An Ollama model's session also takes its window, the context every request asks Ollama for (num_ctx), so pi compacts
   // before Ollama would cut the prompt.
   const local = target.provider === OLLAMA_PROVIDER;
-  const like = target.provider === "particle" ? { ...settings, ...LEVELS_BY_NAME, translatedChatCompletions: true } : local ? { ...settings, ...(target.reasoning ? LEVELS_BY_NAME : {}) } : target.reasoning ? { ...sees, ...LEVELS_BY_NAME } : undefined;
+  const like = target.provider === "particle" ? { ...settings, ...TRANSLATED_THINKING, translatedChatCompletions: true } : local ? { ...settings, ...(target.reasoning ? TRANSLATED_THINKING : {}) } : target.reasoning ? { ...sees, ...TRANSLATED_THINKING } : undefined;
   // Where pi-ai sends the translated requests (its model's baseUrl), for the run's trace: none under the faux model.
   const upstreamOrigin = target.provider !== FAUX_PROVIDER && target.baseUrl ? { upstreamOrigin: target.baseUrl } : {};
   return { ...route, ...(like ? { like } : {}), ...(local ? { local: true } : {}), ...upstreamOrigin, provider: { api: "anthropic-messages", origin: ROUTE_ORIGIN, credential: () => "model-route" }, fetch: messagesFetch(models as unknown as PiModels, target, redact ?? secretRedactor(runnerSecrets(env)), upstream, env) };
@@ -184,6 +186,14 @@ function tapped(upstream: typeof fetch | undefined): { fetch: typeof fetch; kept
   return { fetch: fetcher, kept: () => kept };
 }
 
+/** The network for a model on the host's own machine, which says nothing while it loads or reads a long prompt: without
+ *  the transport's own bounds (uncut-fetch.ts), so the session's model proxy's stall bound (LOCAL_MODEL_STALL_MS) ends a
+ *  silent one, in words. The environment's proxy settings hold, as for Node's own fetch. One connection pool for every
+ *  such route. */
+const localNetwork = uncutFetch(true);
+/** How long pi-ai's client waits for a local model's headers: past the proxy's stall bound, so the bound ends it. */
+const LOCAL_HEADERS_MS = LOCAL_MODEL_STALL_MS + HEADERS_GRACE_MS;
+
 /** A fetch that answers Anthropic Messages requests on `target`, through pi-ai's `models`. A provider's error text, which
  *  pi records, goes through `redact` (the runner's one redactor): a provider that echoes its key leaves none there.
  *  `upstream`: the route's own fetch, for a model that does not speak Messages (absent: the network). A request pi-ai
@@ -202,7 +212,7 @@ export function messagesFetch(models: PiModels, target: PiModel, redact: Redact 
     providerIds.set(safe, id);
     return safe;
   };
-  return (async (_url: unknown, init: { body?: unknown; signal?: AbortSignal; edgeAsks?: EdgeAsks } = {}) => {
+  return (async (_url: unknown, init: { body?: unknown; signal?: AbortSignal; edgeAsks?: EdgeAsks; heard?: ProviderHeard } = {}) => {
     const body = JSON.parse(String(init.body ?? "{}")) as MessagesRequest;
     const built = contextOf(body, target, (id) => providerIds.get(id) ?? id) as PiContext;
     // A model that takes its tools as text (its catalog entry's toolsAs): its tools in its system prompt, every call and
@@ -210,13 +220,14 @@ export function messagesFetch(models: PiModels, target: PiModel, redact: Redact 
     const asText = target.toolsAs === "text" && (built.tools?.length ?? 0) > 0;
     const context = asText ? toolsAsText(built) : built;
     // Keep each OpenRouter or Particle answer's end for structured failures inside a successful HTTP stream.
-    const tap = piOnOpenRouter(target) || particle ? tapped(upstream) : undefined;
-    const sendWith = tap?.fetch ?? upstream;
+    const network = upstream ?? (ollama ? localNetwork : undefined);
+    const tap = piOnOpenRouter(target) || particle ? tapped(network) : undefined;
+    const sendWith = tap?.fetch ?? network;
     const level = levelOf(body);
     // Particle's cache affinity: the session's id (the Messages hop's metadata.user_id), else this route's own; an
     // empty id is a caller that asked for no cache hint.
     const affinity = !particle ? {} : body.metadata?.user_id === "" ? { cacheRetention: "none" } : { sessionId: body.metadata?.user_id || cacheSession };
-    const streamOptions = { ...affinity, ...(body.max_tokens ? { maxTokens: body.max_tokens } : {}), ...(level ? { reasoning: level } : {}), ...(ollama && init.edgeAsks ? ollamaAsks(init.edgeAsks) : {}), ...(init.signal ? { signal: init.signal } : {}), ...(sendWith ? { fetch: sendWith } : {}), ...(Object.keys(attribution).length ? { headers: attribution } : {}) };
+    const streamOptions = { ...affinity, ...(body.max_tokens ? { maxTokens: body.max_tokens } : {}), ...(level ? { reasoning: level } : {}), ...(ollama && init.edgeAsks ? ollamaAsks(init.edgeAsks) : {}), ...(ollama ? { timeoutMs: LOCAL_HEADERS_MS } : {}), ...(init.signal ? { signal: init.signal } : {}), ...(sendWith ? { fetch: sendWith } : {}), ...(Object.keys(attribution).length ? { headers: attribution } : {}) };
     const events = models.streamSimple(target as never, context as never, streamOptions as never);
     const encoder = new TextEncoder();
     const stream = new ReadableStream<Uint8Array>({
@@ -249,7 +260,9 @@ export function messagesFetch(models: PiModels, target: PiModel, redact: Redact 
           }
           send({ type: "error", message: words, error: { type: failed.rateLimit ? "rate_limit_error" : "api_error", message: words } });
         };
-        send({ type: "message_start", message: { id: `msg_${Date.now().toString(36)}`, type: "message", role: "assistant", model: body.model ?? target.id, content: [], stop_reason: null, stop_sequence: null, usage: { input_tokens: 0, output_tokens: 0 } } });
+        // Its own id, never the clock's: two answers started in the same millisecond (a stalled stream and the whole one asked
+        // again, or two requests side by side) are two messages, and the claude-agent transcript tells them apart by it.
+        send({ type: "message_start", message: { id: `msg_${randomUUID().replaceAll("-", "")}`, type: "message", role: "assistant", model: body.model ?? target.id, content: [], stop_reason: null, stop_sequence: null, usage: { input_tokens: 0, output_tokens: 0 } } });
         // Messages blocks are numbered as sent. A thinking block is sent too, so the model's reasoning reaches the run's
         // record as a Timeline row; its text goes through the run's one redactor, so a held key the model quoted in its
         // thinking is cut before pi's session journals it, not only at read. It carries no signature here. Particle
@@ -305,7 +318,11 @@ export function messagesFetch(models: PiModels, target: PiModel, redact: Redact 
               thinking = "";
               thinkingAt = open(at);
               send({ type: "content_block_start", index: thinkingAt, content_block: { type: "thinking", thinking: "", signature: "" } });
-            } else if (event.type === "thinking_delta") thinking += event.delta ?? "";
+            } else if (event.type === "thinking_delta") {
+              // Held to the block's end: the model proxy is told the provider is not silent (its stall bound).
+              thinking += event.delta ?? "";
+              init.heard?.();
+            }
             else if (event.type === "thinking_end") {
               // The whole thinking at its end, through the run's one redactor, in one delta: a held key the model quoted is
               // cut before pi's session journals it even where it spans two deltas (a cut per delta could miss a key split
@@ -366,7 +383,11 @@ export function messagesFetch(models: PiModels, target: PiModel, redact: Redact 
               let began = false;
               for await (const event of replies) {
                 if (event.type !== "done" && event.type !== "error") {
-                  if (event.type !== "start") began = true;
+                  // Read whole at its end: the model proxy is told the provider is not silent (its stall bound).
+                  if (event.type !== "start") {
+                    began = true;
+                    init.heard?.();
+                  }
                   continue;
                 }
                 const message = (event.type === "done" ? event.message : event.error) ?? {};
@@ -496,6 +517,19 @@ function forcedChoice(choice: unknown): string | undefined {
   return `tool_choice ${JSON.stringify(type ?? "(no type)")} is not taken on this model's route: "auto" and "none" only`;
 }
 
+/** An answer's text, read whole, the model proxy told of each piece as it comes (`heard`, its stall bound): the proxy
+ *  sees nothing of an answer asked whole until its end. */
+async function heardText(answer: Response, heard: ProviderHeard | undefined): Promise<string> {
+  if (!heard || !answer.body) return answer.text();
+  const decoder = new TextDecoder();
+  let text = "";
+  for await (const chunk of answer.body as unknown as AsyncIterable<Uint8Array>) {
+    text += decoder.decode(chunk, { stream: true });
+    heard();
+  }
+  return text + decoder.decode();
+}
+
 /** `route` (a translated route's fetch, which streams every answer, as pi-ai asks) for any Messages client on the wire it
  *  translates onto, which asks things pi-ai never does. It takes POST /v1/messages and POST /v1/messages/count_tokens
  *  alone; anything else is a 404, never run as a chat. Its token count (free, asked beside its turns) is answered here
@@ -525,7 +559,7 @@ export function forMessagesClients(route: typeof fetch): typeof fetch {
     // The schema rides the in-process call (messagesFetch reads edgeAsks on an Ollama model), never the body.
     const asked: RequestInit & { edgeAsks?: EdgeAsks } = output.schema ? { ...init, edgeAsks: { format: output.schema } } : init;
     const answer = await route(url, asked);
-    return streamed || answer.status !== 200 ? answer : wholeOf(await answer.text());
+    return streamed || answer.status !== 200 ? answer : wholeOf(await heardText(answer, (init as { heard?: ProviderHeard }).heard));
   }) as typeof fetch;
 }
 
@@ -619,6 +653,12 @@ const NAMED_LEVELS = ["minimal", "low", "medium", "high", "xhigh", "max"] as con
  *  as it is, `output_config.effort`, and no budget the translation would have to read a level back from. Off maps to
  *  nothing: a session at off sends thinking disabled, and no level reaches the model. */
 const LEVELS_BY_NAME = { reasoning: true, adaptiveThinking: true, thinkingLevelMap: Object.fromEntries(NAMED_LEVELS.map((level) => [level, level])) as ThinkingLevelMap } as const;
+/** A reasoning model's session settings on the translation: its level asked by name (LEVELS_BY_NAME), and its thinking
+ *  taken back without a signature. The translation streams thinking with none (its text went through the run's redactor,
+ *  which a signature would not survive), so pi's session sends that thinking back as thinking, which the translation
+ *  drops (contextOf), never as the assistant's text: replayed as text, the model reads its earlier reasoning as words it
+ *  said. */
+const TRANSLATED_THINKING = { ...LEVELS_BY_NAME, unsignedThinking: true } as const;
 /** The thinking level a Messages request from pi's session asks (LEVELS_BY_NAME), else undefined: none asked, or off. */
 function levelOf(body: MessagesRequest): (typeof NAMED_LEVELS)[number] | undefined {
   const effort = body.output_config?.effort;

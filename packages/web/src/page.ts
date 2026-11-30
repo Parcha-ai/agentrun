@@ -9,8 +9,10 @@ import { linksOf } from "./text-urls.js";
  *  first part, how many of the page's links its caps left out. `html_chars`, on every part of a page whose HTML readPage
  *  cut before it was read: the page's whole length in characters. Its text, all its parts together, is then the start of
  *  the page's, so no part gives original_chars, and the last part (no truncated: no part follows) still says the page was
- *  cut. `converted: "text"` when the text is the page's plain text, its conversion to markdown having run out of time. */
-export type Page = { ok: boolean; url: string; status: number; title: string; text: string; chars?: number; truncated?: true; original_chars?: number; beyond_read?: true; offset?: number; next_offset?: number; html_chars?: number; converted?: "text"; links: string[]; links_omitted?: number; refused?: string; error?: string };
+ *  cut. `cut_bytes`, on every part of a page whose body ran past PAGE_MAX_BYTES: the bytes of it that were read, its
+ *  first; its text, all its parts together, is the start of the page's, and the last part says the rest was not read.
+ *  `converted: "text"` when the text is the page's plain text, its conversion to markdown having run out of time. */
+export type Page = { ok: boolean; url: string; status: number; title: string; text: string; chars?: number; truncated?: true; original_chars?: number; beyond_read?: true; offset?: number; next_offset?: number; html_chars?: number; cut_bytes?: number; converted?: "text"; links: string[]; links_omitted?: number; refused?: string; error?: string };
 
 /** The most of a page's text one answer holds (max_chars at most), what it holds when max_chars is not given, and the
  *  least max_chars a tool's call may ask for (a smaller one is refused, saying so). */
@@ -33,7 +35,8 @@ export const TIMEOUT_MS = 30_000;
  *  without loading a reader where nothing is fetched (web-fetch-direct-cut.test holds the two equal). */
 export const HTML_READ_CHARS = 1_000_000;
 /** The most bytes of a page any path reads: the guarded direct fetch's bound (pi-browser's PUBLIC_MAX_BYTES, 5 MiB,
- *  held equal by web-fetch-direct-cut.test), and keyless Firecrawl's scrape's too. */
+ *  held equal by web-fetch-direct-cut.test), and keyless Firecrawl's scrape's too. The direct fetch reads a longer
+ *  page's first PAGE_MAX_BYTES (cut_bytes) and none of the rest. */
 export const PAGE_MAX_BYTES = 5 * 1024 * 1024;
 
 /** `text`'s first `max` UTF-16 units, one fewer where the cut would split a surrogate pair: the one pair-safe cut. */
@@ -153,10 +156,11 @@ export function linksWithin(links: Iterable<string>): Pick<Page, "links" | "link
 }
 
 /** A page read once, before any part of it is taken: its final url, status and title, its Text, the links its first part
- *  holds (linksWithin), and readPage's `html_chars` and `converted` where it gave them. `written`, where its text writes
+ *  holds (linksWithin), readPage's `html_chars` and `converted` where it gave them, and `cut_bytes` where the direct
+ *  fetch read only the body's first bytes. `written`, where its text writes
  *  every link it holds (a reading service's markdown, writtenRead): each link the service's whole answer writes, before
  *  any cap or cut, from which its first part lists only those its own text does not write (unwrittenLinks). */
-export type Read = { ok: true; url: string; status: number; title: string; links: string[]; links_omitted?: number; html_chars?: number; converted?: "text"; written?: readonly string[] } & Text;
+export type Read = { ok: true; url: string; status: number; title: string; links: string[]; links_omitted?: number; html_chars?: number; cut_bytes?: number; converted?: "text"; written?: readonly string[] } & Text;
 /** A Page that was not read, saying why. */
 export type Unread = Page & { ok: false };
 

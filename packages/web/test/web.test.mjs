@@ -156,7 +156,7 @@ test("keyless Exa past its daily count, a 429 naming a wait of 65,796 s (Exa's a
   const f = await fakes(t);
   process.env.AGENTRUN_TEST_FAUX_EXA = "429:65796,ok";
   const w = web.createWeb({ ...f.config, order: { search: ["exa-keyless"], fetch: [] } });
-  const unavailable = (answer) => assert.deepEqual(answer, { error: SEARCH_UNAVAILABLE });
+  const unavailable = (answer) => assert.deepEqual(answer, { error: "search is unavailable: exa-keyless is rate-limited until 2026-11-25T06:16:36Z; answer from what you have" });
   await run(f, w, [
     { query: "widgets", at: 0, asks: ["exa-keyless"], tries: [["exa-keyless", "error"]], by: null, check: unavailable },
     { query: "gadgets", at: 16 * 60_000, asks: [], tries: [["exa-keyless", "held"]], by: null, check: unavailable },
@@ -394,16 +394,18 @@ test("Parallel passed over for a URL it may not be sent says the real reason, in
   }
 });
 
-// undici's fetch builds a Request for each hop, and Request refuses a URL holding a user name or password with an error
-// that quotes the URL whole. The transport here builds one too (Node's Request is undici's), so the refusal and its
-// words are undici's own.
-test("a public page redirecting to a URL that holds a user name and password: neither the receipt's turns nor the page the model reads quote them", async (t) => {
+// The guard refuses a redirect to a URL holding a user name or password before that hop reaches the transport. The
+// transport here builds a Request for each hop it is given, as undici's fetch does, and Request refuses such a URL with
+// words quoting it whole: a hop that got this far would fail in those words.
+test("a public page redirecting to a URL that holds a user name and password: the guard refuses it, and neither the receipt's turns nor the page the model reads quote them", async (t) => {
   const f = await fakes(t);
   const moved = "http://public.example/moved";
   const target = new URL(PUBLIC);
   target.username = "web-user";
   target.password = "not-a-secret";
+  const given = [];
   const fetchImpl = async (url, init) => {
+    given.push(String(url));
     new Request(url);
     if (String(url) === moved) return new Response(null, { status: 302, headers: { location: target.href } });
     return f.net.fetchImpl(url, init);
@@ -411,7 +413,8 @@ test("a public page redirecting to a URL that holds a user name and password: ne
   const w = web.createWeb({ ...f.config, order: { search: [], fetch: ["direct"] } });
   const { answer, receipt } = await w.fetch(moved, { fetchImpl });
   const text = web.webFetchText(answer);
-  assert.match(text, /includes credentials/, "the page says undici refused the redirect's URL");
+  assert.equal(answer.refused, "refused: a redirect to a URL holding a user name or password", "the guard's refusal, in its words");
+  assert.deepEqual(given, [moved], "the redirect's URL never reached the transport");
   assert.deepEqual(receipt.tries.map((one) => [one.provider, one.outcome]), [["direct", "error"]]);
   for (const one of receipt.tries) assert.doesNotMatch(one.error ?? "", /web-user|not-a-secret/, "the receipt's turn quotes no user name or password");
   assert.doesNotMatch(text, /web-user|not-a-secret/, "the page the model reads quotes no user name or password");

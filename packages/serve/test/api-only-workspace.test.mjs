@@ -7,16 +7,17 @@
 // no header is served as before.
 import assert from "node:assert/strict";
 import { AsyncResource } from "node:async_hooks";
-import { randomBytes } from "node:crypto";
+import { createHash, randomBytes } from "node:crypto";
 import { mkdirSync, writeFileSync } from "node:fs";
 import { createServer } from "node:http";
 import { DatabaseSync } from "node:sqlite";
 import { join } from "node:path";
 import { test } from "node:test";
-import { atTestEnd, client, dropSchema, freshSchema, onPostgres, PG_URL, postgresOnly, sqliteOnly } from "./store-target.mjs";
+import { atTestEnd, client, dropSchema, freshSchema, onPostgres, PG_URL, postgresOnly, raw, sqliteOnly } from "./store-target.mjs";
 import { storeOn } from "./store-helpers.mjs";
 import { schemaProblems } from "./schema-support.mjs";
-import { scratch, serve, withEnv } from "./support.mjs";
+import { answerFlow, scratch, serve, withEnv } from "./support.mjs";
+import { startFakeMcp } from "./fixtures/fake-mcp-server.mjs";
 import { archilControlFetch } from "./archil-control-fake.mjs";
 import { fakeClock, until } from "./trigger-support.mjs";
 
@@ -25,13 +26,18 @@ const { ROUTES } = await import("../dist/server.js");
 const { migrate, openPostgresStore, openSqliteStore, migrationsIn, runnerOn, StoreAwaitsServer } = await import("../dist/store/index.js");
 const { SCHEMA_VERSION } = await import("../dist/store/schema.js");
 const { workspaceTokensFrom } = await import("../dist/workspace-scope.js");
+/** An agent's home files route (`/agents/{id}/home/files`); a file in it is this plus `/<name>`. */
+const homeFiles = (agent) => `/v2/agents/${agent}/home/files`;
 const { backfillMapOf, backfillWorkspaces, workspaceBackfillMain } = await import("../dist/workspace-backfill.js");
 const { deleteTemplate, importTemplate, templateNames } = await import("../dist/template-import.js");
 const { TemplateRegistry } = await import("../dist/templates.js");
 const { inWorkspace, outsideWorkspace, workspaceNow } = await import("../dist/workspace-scope.js");
 const { Triggers } = await import("../dist/triggers.js");
 const { saveArchilSettings, storeAgentDisk } = await import("../dist/archil-settings.js");
+const { agentHomeFolder } = await import("../dist/workspace/index.js");
 const { scopedPairedWords } = await import("../dist/workspace/attached-computers.js");
+const { makeRevision } = await import("../dist/agents-store.js");
+const { saveSignIn } = await import("../dist/sign-ins-store.js");
 const { PROTOCOL_VERSION } = await import("@parcha/agentrun-computer");
 
 const SCOPED = randomBytes(24).toString("hex");
@@ -126,17 +132,39 @@ const TABLE = {
   sendMessage: { method: "POST", path: "/v2/runs/{run}/messages", row: "run", body: { content: "More." } },
   stopRun: { method: "POST", path: "/v2/runs/{run}/stop", row: "run", body: {} },
   cancelRun: { method: "POST", path: "/v2/runs/{run}/cancel", row: "run", body: {} },
+  deleteRun: { method: "DELETE", path: "/v2/runs/{run}", row: "run" },
+  raiseRunCap: { method: "PATCH", path: "/v2/runs/{run}", row: "run", body: { max_cost_usd: 5 } },
+  getRunGraph: { method: "GET", path: "/v2/runs/{run}/graph", row: "run" },
+  getRunTrace: { method: "GET", path: "/v2/runs/{run}/trace", row: "run" },
+  getRunUsage: { method: "GET", path: "/v2/runs/{run}/usage", row: "run" },
+  pauseRun: { method: "POST", path: "/v2/runs/{run}/pause", row: "run", body: {} },
+  resumeRun: { method: "POST", path: "/v2/runs/{run}/resume", row: "run", body: {} },
+  archiveRun: { method: "POST", path: "/v2/runs/{run}/archive", row: "run", body: {} },
+  unarchiveRun: { method: "POST", path: "/v2/runs/{run}/unarchive", row: "run", body: {} },
+  gradeRun: { method: "PUT", path: "/v2/runs/{run}/grade", row: "run", body: { correct: true } },
+  startRun: { method: "POST", path: "/v2/runs/{run}/start", row: "run", body: {} },
   getAgent: { method: "GET", path: "/v2/agents/{agent}", row: "agent" },
   listRevisions: { method: "GET", path: "/v2/agents/{agent}/revisions", row: "agent" },
   listRuns: { method: "GET", path: "/v2/agents/{agent}/runs", row: "agent" },
   createRun: { method: "POST", path: "/v2/agents/{agent}/runs", row: "agent", body: { input: { content: "Hello." } } },
   updateDefinition: { method: "PUT", path: "/v2/agents/{agent}/definition", row: "agent", body: { definition: { version: 1, name: "W2 edit", instructions: "Answer.", skills: [], tools: [] } } },
   setCurrent: { method: "POST", path: "/v2/agents/{agent}/current", row: "agent", body: { revision_id: "rev_none" } },
+  getAgentPackage: { method: "GET", path: "/v2/agents/{agent}/package", row: "agent" },
+  getRevisionSkills: { method: "GET", path: "/v2/agents/{agent}/revisions/rev_none/skills", row: "agent" },
+  listHomeFiles: { method: "GET", path: "/v2/agents/{agent}/home/files", row: "agent" },
+  readHomeFile: { method: "GET", path: "/v2/agents/{agent}/home/files/notes.md", row: "agent" },
+  deleteHomeFile: { method: "DELETE", path: "/v2/agents/{agent}/home/files/notes.md", row: "agent" },
   getAgentArchil: { method: "GET", path: "/v2/agents/{agent}/archil", row: "agent" },
   deleteAgentArchil: { method: "DELETE", path: "/v2/agents/{agent}/archil", row: "agent" },
   archiveAgent: { method: "POST", path: "/v2/agents/{agent}/archive", row: "agent" },
   unarchiveAgent: { method: "POST", path: "/v2/agents/{agent}/unarchive", row: "agent" },
   deleteAgent: { method: "DELETE", path: "/v2/agents/{agent}", row: "agent" },
+  // An agent's learning reads and a run's: what they serve, after a reset or a purge, and a file's name kept inside its
+  // agent, in learn-workspace-reads.test.mjs.
+  getAgentLearning: { method: "GET", path: "/v2/agents/{agent}/learning", row: "agent" },
+  listLearningLog: { method: "GET", path: "/v2/agents/{agent}/learning/log", row: "agent" },
+  readLearningFile: { method: "GET", path: "/v2/agents/{agent}/learning/files/workflows%2Fanswer%2FREADME.md", row: "agent" },
+  getRunLearning: { method: "GET", path: "/v2/runs/{run}/learning", row: "run" },
   getTemplate: { method: "GET", path: "/v2/templates/{template}", row: "template" },
   applyTemplate: { method: "POST", path: "/v2/templates/{template}/apply", row: "template", body: { parameters: {} } },
   deleteTemplate: { method: "DELETE", path: "/v2/templates/{template}", row: "template" },
@@ -166,9 +194,12 @@ const TABLE = {
   updateTrigger: { triggers: true },
   deleteTrigger: { triggers: true },
   fireTrigger: { triggers: true },
+  rotateTriggerSecret: { triggers: true },
   getCapabilities: { method: "GET", path: "/v2/capabilities", served: true },
+  getCaller: { method: "GET", path: "/v2/caller", served: true },
   getHealth: { method: "GET", path: "/v2/health", served: true },
   getOpenapi: { method: "GET", path: "/v2/openapi.json", served: true },
+  validateWorkflow: { method: "POST", path: "/v2/workflows/validate", served: true, body: { workflow: { v: 2, name: "nothing" } } },
   listMarketplaceTemplates: { method: "GET", path: "/v2/marketplace/templates", served: true },
   // The computers this server offers, never the operator's paired ones (computers.test.mjs); the runs a workspace's
   // computers are up for, its own alone (computers-running.test.mjs).
@@ -187,11 +218,16 @@ test("every operation of WORKSPACE_ROUTES is a route of the server, and the tabl
   for (const name of WORKSPACE_ROUTES) assert.ok(names.has(name), `${name} is in ROUTES`);
   assert.deepEqual([...WORKSPACE_ROUTES].sort(), Object.keys(TABLE).sort());
   assert.equal(servedScoped(ROUTES, "GET", "/v2/runs/r1"), "served");
+  // A run's usage is its own, as its trace is: a hosted caller reads it through its workspace (needRun's scope).
+  assert.equal(servedScoped(ROUTES, "GET", "/v2/runs/r1/usage"), "served");
   assert.equal(servedScoped(ROUTES, "HEAD", "/v2/agents/a1"), "served");
   assert.equal(servedScoped(ROUTES, "DELETE", "/v2/agents/a1"), "served");
   assert.equal(servedScoped(ROUTES, "DELETE", "/v2/agents/a1/learning"), "not_scoped");
   assert.equal(servedScoped(ROUTES, "GET", "/v2/usage"), "not_scoped");
   assert.equal(servedScoped(ROUTES, "GET", "/v2/runs/r1/computer/live/v/x"), "not_scoped");
+  // The contract's packed home and a run's kill, which this server answers 501 (api.test.mjs), are routes, and refused to
+  // a scoped request as quotes are.
+  for (const [method, path] of [["GET", "/v2/agents/a1/home"], ["PUT", "/v2/agents/a1/home"], ["POST", "/v2/runs/r1/kill"], ["POST", "/v2/quotes"]]) assert.equal(servedScoped(ROUTES, method, path), "not_scoped", `${method} ${path}`);
   assert.equal(servedScoped(ROUTES, "GET", "/v2/nothing-here"), "none");
   assert.equal(servedScoped(ROUTES, "GET", "/"), "none");
 });
@@ -216,7 +252,8 @@ test("a scoped request reads another workspace's row as a missing one, the same 
       assert.ok(op.list(mine.body).includes(w1[op.of]), `${name}: W1's list holds its ${op.of}`);
       assert.ok(!op.list(theirs.body).includes(w1[op.of]), `${name}: W2's list holds none of W1's`);
     } else if (op.served) {
-      assert.equal((await inW2(server, op.method, op.path)).status, 200, name);
+      const answer = await inW2(server, op.method, op.path, op.body === undefined ? {} : { body: op.body });
+      assert.equal(answer.status, 200, `${name}: ${answer.text}`);
     }
   }
   // listTemplates still shows W2 the bundled package; a W2 import of the name W1 holds is W2's own, never replacing W1's.
@@ -240,6 +277,160 @@ test("a scoped request reads another workspace's row as a missing one, the same 
   // The operator's unscoped token reads every row, as before.
   assert.equal((await unscoped(server, "GET", `/v2/runs/${w1.run}`)).status, 200);
   assert.equal((await unscoped(server, "GET", `/v2/runs/${run.body.run_id}`)).status, 200);
+});
+
+test("a scoped request is refused its own withheld run's usage (403), as its trace is, and another workspace reads that run as a missing one", { ...sqliteOnly("the SQLite store's run row"), timeout: 120_000 }, async (t) => {
+  const server = await scopedServer(t);
+  const { agent, run } = await seedW1(server);
+  // W1's run handed a browser sign-in this server can't open (sealed under another key): its cut is unreadable, the run
+  // withheld (planted-run-reads.test.mjs makes its withheld run so).
+  const pointer = `bb-ctx-${randomBytes(12).toString("hex")}`;
+  await saveSignIn(server.store, randomBytes(32), { agentId: agent, provider: "browserbase", pointer });
+  const db = await raw(join(server.data, "store.sqlite"), { timeout: 15_000 });
+  try {
+    await db.exec("BEGIN IMMEDIATE");
+    await db.run("UPDATE runs SET sign_in_handed = ? WHERE id = ?", JSON.stringify([createHash("sha256").update(pointer).digest("hex")]), run);
+    const launch = await db.get("SELECT body FROM run_launch WHERE run_id = ?", run);
+    assert.ok(launch, `run ${run} has a launch row`);
+    const body = JSON.parse(launch.body);
+    await db.run("UPDATE run_launch SET body = ? WHERE run_id = ?", JSON.stringify({ ...body, plane: { ...(body.plane ?? {}), browser: "browserbase" } }), run);
+    await db.exec("COMMIT");
+  } finally {
+    await db.close();
+  }
+  assert.equal(servedScoped(ROUTES, "GET", `/v2/runs/${run}/usage`), "served");
+  for (const name of ["getRunUsage", "getRunTrace"]) {
+    const path = TABLE[name].path.replace("{run}", run);
+    const refused = await inW1(server, "GET", path);
+    assert.deepEqual([refused.status, refused.body.error?.code], [403, "forbidden"], `${name}: ${refused.text}`);
+    assert.ok(!refused.text.includes(pointer), `${name}: the refusal names none of the run's sign-in`);
+    // To W2 the withheld run is a missing one, to the byte: the scope check comes before the run's own refusal.
+    const theirs = await inW2(server, "GET", path);
+    const missing = await inW2(server, "GET", TABLE[name].path.replace("{run}", missingLike(run)));
+    assert.equal(theirs.status, 404, `${name}: ${theirs.text}`);
+    assert.equal(shape(theirs, run), shape(missing, missingLike(run)), `${name}: W1's withheld run reads to W2 as a missing one`);
+  }
+});
+
+test("a scoped request acts on its own run with the run extras, and a run it purged reads to another workspace as a missing one", { timeout: 120_000 }, async (t) => {
+  // A runner beside the server, so W1's run ends and may be graded and purged.
+  const server = await scopedServer(t, { runner: true });
+  const { agent, run } = await seedW1(server);
+  // W1's run with a cap, so a raise reaches the ended run's own refusal (a run with none is refused for having none).
+  const capped = await inW1(server, "POST", `/v2/agents/${agent}/runs`, { body: { input: { content: "Hello." }, max_cost_usd: 1 } });
+  assert.equal(capped.status, 202, capped.text);
+  for (const id of [run, capped.body.run_id]) await until(async () => (await inW1(server, "GET", `/v2/runs/${id}`)).body?.status === "completed", 60_000, "W1's run completes");
+  // Each extra's own answer on W1's ended agentic run, as its handler gives it: a refusal is the run's (its words name why
+  // this run is refused), never the 404 of a run W1 cannot see, and never a 500.
+  const on = (name, id) => inW1(server, TABLE[name].method, TABLE[name].path.replace("{run}", id), TABLE[name].body === undefined ? {} : { body: TABLE[name].body });
+  const raised = await on("raiseRunCap", capped.body.run_id);
+  assert.deepEqual([raised.status, raised.body.error?.code], [409, "not_continuable"], raised.text);
+  assert.match(raised.body.error.message, /^This run is finished\./);
+  const graph = await on("getRunGraph", run);
+  assert.deepEqual([graph.status, graph.body.error?.code], [404, "not_found"], graph.text);
+  assert.match(graph.body.error.message, /is an agentic run; only a workflow run has a graph/);
+  const trace = await on("getRunTrace", run);
+  assert.equal(trace.status, 200, trace.text);
+  assert.equal(trace.body.run_id, run);
+  assert.ok(trace.body.spans.length > 0 && trace.body.spans.every((span) => typeof span.id === "string" && typeof span.kind === "string"), trace.text);
+  const usage = await on("getRunUsage", run);
+  assert.deepEqual([usage.status, usage.body.run_id, usage.body.currency], [200, run, "USD"], usage.text);
+  for (const name of ["pauseRun", "resumeRun"]) {
+    const refused = await on(name, run);
+    assert.deepEqual([refused.status, refused.body.error?.code, refused.body.error?.capability], [501, "unsupported_here", "runs.pause"], `${name}: ${refused.text}`);
+  }
+  const graded = await on("gradeRun", run);
+  assert.equal(graded.status, 200, graded.text);
+  assert.deepEqual([graded.body.run_id, graded.body.correct], [run, true]);
+  const notHeld = await on("startRun", run);
+  assert.deepEqual([notHeld.status, notHeld.body.error?.code], [404, "not_found"], notHeld.text);
+  assert.match(notHeld.body.error.message, /holds no computer: a run started with hold: true holds one/);
+  // A live workflow run of W1's: W1 pauses it (its first node held on a file the test makes after the pause, so the
+  // second never starts before the pause lands), reads its graph paused, and resumes it to its end.
+  const wait = `Answer once ${join(server.data, "w1-paused")} exists.`;
+  const twoSteps = answerFlow(wait);
+  twoSteps.root.steps.push({ ...twoSteps.root.steps[0], label: "again", instructions: "Answer the question.", as: "again" });
+  const flow = await inW1(server, "POST", "/v2/agents", { body: { definition: { name: "W1 flow", workflow: twoSteps } } });
+  assert.equal(flow.status, 201, flow.text);
+  const live = await inW1(server, "POST", `/v2/agents/${flow.body.agent_id}/runs`, { body: { input: { question: wait } } });
+  assert.equal(live.status, 202, live.text);
+  const liveId = live.body.run_id;
+  await until(async () => (await inW1(server, "GET", `/v2/runs/${liveId}`)).body?.status === "working", 60_000, "W1's workflow is at work");
+  const paused = await on("pauseRun", liveId);
+  assert.deepEqual([paused.status, paused.body.run_id, paused.body.paused], [200, liveId, true], paused.text);
+  writeFileSync(join(server.data, "w1-paused"), "");
+  await until(async () => (await inW1(server, "GET", `/v2/runs/${liveId}`)).body?.status === "paused", 30_000, "W1's workflow reads paused");
+  const pausedGraph = await on("getRunGraph", liveId);
+  assert.equal(pausedGraph.status, 200, pausedGraph.text);
+  assert.deepEqual([pausedGraph.body.run.status, Object.keys(pausedGraph.body.nodes).includes("/root/steps/0")], ["paused", true], pausedGraph.text);
+  const resumed = await on("resumeRun", liveId);
+  assert.deepEqual([resumed.status, resumed.body.run_id, resumed.body.paused], [200, liveId, false], resumed.text);
+  await until(async () => (await inW1(server, "GET", `/v2/runs/${liveId}`)).body?.status === "completed", 60_000, "W1's workflow ends once resumed");
+  const archived = await inW1(server, "POST", `/v2/runs/${run}/archive`, { body: {} });
+  assert.equal(archived.status, 200, archived.text);
+  assert.ok(archived.body.archived_at, "the run reads archived");
+  const unarchived = await inW1(server, "POST", `/v2/runs/${run}/unarchive`, { body: {} });
+  assert.deepEqual([unarchived.status, unarchived.body.archived_at ?? null], [200, null], unarchived.text);
+  const purged = await inW1(server, "DELETE", `/v2/runs/${run}`);
+  assert.equal(purged.status, 204, purged.text);
+  const mine = await inW1(server, "GET", `/v2/runs/${run}`);
+  assert.deepEqual([mine.status, mine.body.error?.code], [410, "purged"], mine.text);
+  for (const [method, path] of [["GET", "/v2/runs/{run}"], ["DELETE", "/v2/runs/{run}"]]) {
+    const theirs = await inW2(server, method, path.replace("{run}", run));
+    const missing = await inW2(server, method, path.replace("{run}", missingLike(run)));
+    assert.equal(shape(theirs, run), shape(missing, missingLike(run)), `${method}: W1's purged run reads to W2 as a missing one`);
+  }
+});
+
+test("a scoped request reads its own agent's package, a revision's skills and its home, and removes a home file; the install's saved MCP servers read to it as unsaved ones and its own as saved, and a sign-in's removal stays the owner's", { timeout: 120_000 }, async (t) => {
+  const mcp = await startFakeMcp({ token: () => true });
+  t.after(() => mcp.close());
+  const server = await scopedServer(t, { apiOnlyMcpOrigins: [new URL(mcp.url).origin] });
+  // The operator's server: a per_run one at its own origin, saved unscoped, as the install's only MCP server.
+  const saved = await unscoped(server, "PUT", "/v2/settings/mcp-servers/opsonly", { body: { url: mcp.url, auth: { type: "per_run", headers: { authorization: "Bearer not-a-secret-list-token" } } } });
+  assert.ok(saved.status < 300, saved.text);
+  assert.deepEqual((await unscoped(server, "GET", "/v2/settings/mcp-server-names")).body.names, ["opsonly"], "the operator's server is saved");
+  // W1's own server (mcp-workspace.ts): a package in W1 carries it, and none of the operator's.
+  const own = await inW1(server, "PUT", "/v2/settings/mcp-servers/w1own", { body: { url: mcp.url, auth: { type: "per_run", headers: { authorization: "Bearer not-a-secret-list-token" } } } });
+  assert.ok(own.status < 300, own.text);
+  const made = await inW1(server, "POST", "/v2/agents", { body: { definition: { version: 1, name: "W1 agent", instructions: "Answer.", skills: [], tools: ["mcp:opsonly/add", "mcp:w1own/add"] } } });
+  assert.equal(made.status, 201, made.text);
+  const agent = made.body.agent_id;
+
+  const blockedOf = (answer, name) => answer.body.report.blocked.find((one) => one.kind === "mcp_server" && one.name === name);
+  const mine = await inW1(server, "GET", `/v2/agents/${agent}/package`);
+  assert.equal(mine.status, 200, mine.text);
+  assert.match(blockedOf(mine, "opsonly")?.reason ?? "", /not a saved MCP server here/, "in a workspace, the operator's server is one saved nowhere");
+  // Its own server is one saved here: blocked for what it is (on this machine, as the fake is), never as one saved nowhere.
+  assert.match(blockedOf(mine, "w1own")?.reason ?? "", /^It is on this machine/, mine.text);
+  assert.ok(!mine.text.includes(new URL(mcp.url).host), "and nothing of its address reaches the workspace");
+
+  const [revision] = (await inW1(server, "GET", `/v2/agents/${agent}/revisions`)).body.revisions;
+  const skills = await inW1(server, "GET", `/v2/agents/${agent}/revisions/${revision.revision}/skills`);
+  assert.deepEqual([skills.status, skills.body.skills], [200, {}], skills.text);
+
+  const home = agentHomeFolder(server.data, agent);
+  mkdirSync(home, { recursive: true });
+  writeFileSync(join(home, "notes.md"), "kept");
+  const listed = await inW1(server, "GET", `/v2/agents/${agent}/home/files`);
+  assert.deepEqual([listed.status, listed.body.files.map((one) => one.path)], [200, ["notes.md"]], listed.text);
+  const read = await inW1(server, "GET", `${homeFiles(agent)}/notes.md`);
+  assert.deepEqual([read.status, read.text], [200, "kept"]);
+  const owned = await inW1(server, "GET", `${homeFiles(agent)}/learning/notes.md`);
+  assert.deepEqual([owned.status, owned.body.error?.code], [403, "system_file_forbidden"], "a host-owned path stays the server's");
+  const removed = await inW1(server, "DELETE", `${homeFiles(agent)}/notes.md`);
+  assert.equal(removed.status, 204, removed.text);
+  assert.deepEqual((await inW1(server, "GET", `/v2/agents/${agent}/home/files`)).body.files, []);
+  const forgot = await inW1(server, "DELETE", `/v2/agents/${agent}/sign-ins/google`);
+  assert.deepEqual([forgot.status, forgot.body.error?.details?.reason], [403, "not_scoped"], forgot.text);
+
+  // validateWorkflow: a workflow binds no MCP tool here, so a tool of the operator's server reads as one of a server saved
+  // nowhere, whatever the check reads of the saved servers.
+  const check = (tool) => inW1(server, "POST", "/v2/workflows/validate", { body: { workflow: answerFlow(), tools: [tool] } });
+  const named = await check("mcp:opsonly/add");
+  const unsaved = await check("mcp:nowhere/add");
+  assert.equal(named.status, 200, named.text);
+  assert.equal(named.text.replaceAll("opsonly", "<server>"), unsaved.text.replaceAll("nowhere", "<server>"));
 });
 
 test("a scoped request reads the marketplace's list with the package here only where its workspace sees one: a bundled package for every workspace, an import for its own alone", { timeout: 120_000 }, async (t) => {
@@ -356,6 +547,23 @@ test("a workspace's second delete of a package it already deleted is 404 and rem
   await assert.rejects(inWorkspace(W1, () => deleteTemplate(deps, "upload:notes")), (error) => error.code === "not_found");
   assert.deepEqual(await store.importedTemplates.keys(), [{ id: "upload:notes", workspace: W2 }], "W2's row stands");
   assert.equal(inWorkspace(W2, () => registry.get("upload:notes")).origin.sha, theirs.pkg.origin.sha, "and is the one served");
+});
+
+test("a workspace's delete at a sha whose row another process replaced on the shared store, between its read and its delete, is 412 and removes nothing", { timeout: 60_000 }, async (t) => {
+  const { store } = await storeOn(t);
+  const registry = new TemplateRegistry([]);
+  const deps = { registry, store: { importedTemplates: store.importedTemplates, settings: store.settings }, reach: async () => { throw new Error("no GitHub read here"); }, apiOnly: true };
+  const upload = (content) => ({ files: [{ path: "agent.md", encoding: "utf8", content }] });
+  const ours = await inWorkspace(W1, () => importTemplate(deps, upload(UPLOADED), AbortSignal.timeout(30_000)));
+  assert.equal(ours.status, 201);
+  const theirs = "b".repeat(64);
+  const racing = { ...deps, store: { importedTemplates: { ...store.importedTemplates, remove: async (id, workspace, read) => {
+    // Another server on the same store stores its upload of the name over this one's row first.
+    await store.importedTemplates.put({ id, source: id, sha: theirs, publisher: "", files: {} }, workspace);
+    return store.importedTemplates.remove(id, workspace, read);
+  } }, settings: store.settings } };
+  await assert.rejects(inWorkspace(W1, () => deleteTemplate(racing, "upload:notes", ours.pkg.origin.sha)), (error) => error.code === "precondition_failed" && error.message.includes(`sha ${theirs}`));
+  assert.equal((await store.importedTemplates.stamp("upload:notes", W1))?.sha, theirs, "the other server's row stands");
 });
 
 test("the operator's import of a name sent between a workspace's template delete's store delete and its registry's is its own: it waits for no name the delete holds, and stands kept and served", { timeout: 60_000 }, async (t) => {
@@ -498,7 +706,7 @@ test("a listed token without the header is 403; the header off an API-only serve
     assert.deepEqual([answer.status, answer.body.error?.code], [400, "bad_request"], `${JSON.stringify(workspace)}: ${answer.text}`);
   }
   assert.equal((await send(server, "GET", "/v2/runs", { workspace: "x".repeat(128) })).status, 200, "128 characters is a name");
-  for (const [method, path] of [["DELETE", "/v2/agents/a1/learning"], ["GET", "/v2/usage"], ["DELETE", "/v2/runs/r1"], ["POST", "/v2/triggers/t1/secret"], ["POST", "/v2/runs"]]) {
+  for (const [method, path] of [["DELETE", "/v2/agents/a1/learning"], ["GET", "/v2/usage"], ["POST", "/v2/runs/r1/approvals/ap1"], ["PUT", `${homeFiles("a1")}/notes.md`], ["GET", "/v2/agents/a1/home"], ["PUT", "/v2/agents/a1/home"], ["POST", "/v2/runs/r1/kill"], ["POST", "/v2/settings/webhook/secret"], ["POST", "/v2/runs"]]) {
     const answer = await inW1(server, method, path, method === "GET" || method === "DELETE" ? {} : { body: {} });
     assert.deepEqual([answer.status, answer.body.error?.code, answer.body.error?.details?.reason], [403, "forbidden", "not_scoped"], `${method} ${path}: ${answer.text}`);
   }
@@ -1013,6 +1221,21 @@ test("a scoped run is its agent's workspace's through its agent alone: its row k
   assert.equal(await server.store.agents.workspace(agent), W1);
 });
 
+test("a scoped request starts its own held run: W1's run started with hold: true waits on its computer until W1's start, which answers started, and its agent then runs to its end", { timeout: 120_000 }, async (t) => {
+  // --faux's desktop (made at the claim), its model the held fixture's, which never waits unless a test asks it to.
+  const server = await scopedServer(t, { runner: true, faux: new URL("./fixtures/faux-desktop-held.mjs", import.meta.url).pathname });
+  const desk = await inW1(server, "POST", "/v2/agents", { body: { definition: { version: 1, name: "W1 desk", instructions: "Look at the desktop.", skills: [], tools: [], computer: { kind: "desktop", provider: "faux-desktop" } } } });
+  assert.equal(desk.status, 201, desk.text);
+  const held = await inW1(server, "POST", `/v2/agents/${desk.body.agent_id}/runs`, { body: { input: { content: "Look at the desktop." }, hold: true, hold_minutes: 5 } });
+  assert.equal(held.status, 202, held.text);
+  const id = held.body.run_id;
+  await until(async () => (await inW1(server, "GET", `/v2/runs/${id}`)).body?.computer?.held?.state === "waiting", 60_000, "W1's held run waits on its computer");
+  const started = await inW1(server, TABLE.startRun.method, TABLE.startRun.path.replace("{run}", id), { body: TABLE.startRun.body });
+  assert.deepEqual([started.status, started.body], [200, { held: { state: "started" } }], started.text);
+  // The agent runs to its end; the run keeps its computer (held: ended) until a release or the hold's lapse.
+  await until(async () => (await inW1(server, "GET", `/v2/runs/${id}`)).body?.computer?.held?.state === "ended", 60_000, "W1's started agent runs to its end");
+});
+
 /** A phone paired with `server` (not attached): the operator's own machine, one more provider of the phone kind. */
 async function pairPhone(server, id) {
   const hello = { protocol: PROTOCOL_VERSION, version: "0", os: "android", kind: "android", arch: "arm64", groups: ["screen", "input.touch", "apps"] };
@@ -1042,6 +1265,40 @@ test("an agent in a workspace never names a paired computer: a scoped create or 
   await pairPhone(whole, "cmp-pixel");
   const owner = await whole.api("POST", "/agents", definition("Owner phone", phone));
   assert.equal(owner.status, 201, JSON.stringify(owner.body));
+});
+
+test("the save check of a revision is its agent's workspace's, whoever asks: called with no request scope, W1's agent's revision naming a paired computer is refused at definition.computer; an agent in no workspace's takes it", { timeout: 120_000 }, async (t) => {
+  const server = await scopedServer(t);
+  await pairPhone(server, "cmp-pixel");
+  const revision = makeRevision({ version: 1, name: "W1 phone", instructions: "Answer.", skills: [], tools: [], computer: { kind: "phone", provider: "cmp-pixel" } }, {}, undefined);
+  assert.equal(workspaceNow(), undefined, "no request scope");
+  await assert.rejects(server.saveable(revision, null, { workspace: W1 }), (error) => {
+    assert.equal(error.code, "input_invalid");
+    assert.deepEqual(error.extra.fields.map(({ field, reason }) => ({ field, reason })), [{ field: "definition.computer", reason: "not_an_option" }]);
+    assert.ok(error.extra.fields[0].message.startsWith(scopedPairedWords("cmp-pixel")), error.message);
+    return true;
+  }, "W1's agent never names the operator's phone");
+  await server.saveable(revision, null, { workspace: null });
+  await assert.rejects(inWorkspace(W2, () => server.saveable(revision, null, { workspace: W1 })), /paired with this server/, "a W2 scope does not stand in for W1's either");
+  await inWorkspace(W1, () => server.saveable(revision, null, { workspace: null }));
+});
+
+test("an inline run's new version is checked in its agent's workspace: an external agent a backfill put in W1, run unscoped at a version naming a paired computer, is refused at definition.computer with no version written; its version naming none runs", { timeout: 120_000 }, async (t) => {
+  const server = await scopedServer(t);
+  await pairPhone(server, "cmp-pixel");
+  const inline = (version, computer) => ({ external: { source: "grep", kind: "expert", id: "w1-expert", version }, definition: { name: "W1 expert", instructions: "Answer.", skills: [], tools: [], ...(computer ? { computer } : {}) }, input: { content: "What is six times seven?" } });
+  const first = await unscoped(server, "POST", "/v2/runs", { body: inline("1") });
+  assert.equal(first.status, 202, first.text);
+  const agent = first.body.agent_id;
+  assert.deepEqual((await backfillWorkspaces(server.store, { [agent]: W1 }, true)).map((one) => one.outcome), ["set"]);
+  const refused = await unscoped(server, "POST", "/v2/runs", { body: inline("2", { kind: "phone", provider: "cmp-pixel" }) });
+  assert.equal(refused.status, 422, refused.text);
+  assert.deepEqual(refused.body.error.fields.map(({ field, reason }) => ({ field, reason })), [{ field: "definition.computer", reason: "not_an_option" }]);
+  assert.ok(refused.body.error.fields[0].message.startsWith(scopedPairedWords("cmp-pixel")), refused.text);
+  assert.equal(await server.store.agents.hasExternalVersion(agent, "2"), false, "no version written");
+  const next = await unscoped(server, "POST", "/v2/runs", { body: inline("3") });
+  assert.equal(next.status, 202, next.text);
+  assert.equal(next.body.agent_id, agent);
 });
 
 test("a scoped request's capabilities count no paired computer's kind; the operator's count it", { timeout: 120_000 }, async (t) => {

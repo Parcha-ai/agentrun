@@ -9,6 +9,7 @@ import { settingsIssues } from "./tool-plane.js";
 import { APPROVALS } from "./approvals.js";
 import { carriedProblem, schemaCheck, X_CARRIED } from "./answer-json.js";
 import { learningSettingIssue } from "./learning-setting.js";
+import { UUIDV7, uuidv7Ms } from "./ids.js";
 
 export const ID = /^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$/;
 /** An inline agent's source or kind in its external reference (POST /runs): no colon, which the reference's key splits on. */
@@ -23,6 +24,20 @@ export const isObject = (value: unknown): value is Json => typeof value === "obj
 export const IDEMPOTENCY_TTL_S = 86_400;
 export const stable = (value: unknown): string =>
   Array.isArray(value) ? `[${value.map(stable).join(",")}]` : isObject(value) ? `{${Object.keys(value).sort().map((k) => `${JSON.stringify(k)}:${stable(value[k])}`).join(",")}}` : JSON.stringify(value);
+
+/** How far ahead of this server's clock a caller's run id may be (RunCreate `run_id`): a host's clock a little ahead of
+ *  this one's still reserves ids, and an id far ahead never sorts after every run started later. */
+export const RUN_ID_AHEAD_MS = 5 * 60_000;
+
+/** A run create's `run_id` (POST /agents/{agent_id}/runs, POST /runs): absent, or a lowercase UUIDv7 whose time is any
+ *  time before `now` or at most RUN_ID_AHEAD_MS after it. No lower bound: a run reserved long before its launch (one that
+ *  waited on its owner's spend cap) still takes its id. */
+export function runIdIssues(value: unknown, now: number): InputIssue[] {
+  if (value === undefined) return [];
+  if (typeof value !== "string" || !UUIDV7.test(value)) return [{ field: "run_id", reason: "wrong_type", message: "run_id is a UUIDv7 in lowercase hex (8-4-4-4-12, version 7, variant 10), the id the run is made under" }];
+  if (uuidv7Ms(value) > now + RUN_ID_AHEAD_MS) return [{ field: "run_id", reason: "invalid", message: `run_id's time is ${new Date(uuidv7Ms(value)).toISOString()}, more than ${RUN_ID_AHEAD_MS / 60_000} minutes after this server's clock: mint it when the run is asked for` }];
+  return [];
+}
 
 export const DEFINITION_FIELDS = ["id", "version", "name", "description", "instructions", "workflow", "model", "model_tiers", "thinking", "harness", "place", "computer", "learning", "skills", "tools", "tool_settings", "approvals", "max_cost_usd", "max_requests", "input_schema", "output_schema", "checkout", "native", "sdk", "cli_learning"];
 /** What an agentic definition may ask the server to check out in each run's folder before its first turn

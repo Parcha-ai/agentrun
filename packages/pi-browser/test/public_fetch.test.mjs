@@ -5,7 +5,7 @@ import { randomUUID } from "node:crypto";
 import http from "node:http";
 import test from "node:test";
 import { fetch as undiciFetch } from "undici";
-import { BrowserFailureError, isPrivateAddress, pinnedLookup, publicCheck, publicFetch, readPage } from "../dist/index.js";
+import { BrowserFailureError, isPrivateAddress, pinnedLookup, publicCheck, publicDownload, publicFetch, readPage } from "../dist/index.js";
 
 const PUBLIC = "93.184.216.34";
 const PAGE = '<html><head><title>Public</title></head><body><p>Hello.</p><a href="/next">Next</a></body></html>';
@@ -83,6 +83,47 @@ test("a redirect to file:, data: or ftp: is refused, never followed", async () =
     const net = network({ answers: { "http://public.example/go": () => new Response(null, { status: 302, headers: { location } }) } });
     await assert.rejects(publicFetch("http://public.example/go", net), refused(/^refused: a redirect left http\(s\)$/), location);
     assert.deepEqual([net.looked, net.dialled], [["public.example"], ["http://public.example/go"]], location);
+  }
+});
+
+/** `url` holding `username` and `password`: built in code, as a URL sets them. */
+const withUserinfo = (url, username, password) => Object.assign(new URL(url), { username, password }).href;
+/** URLs holding a user name, a password or both, on the same host and on another. */
+const WITH_USERINFO = [withUserinfo("http://public.example/next", "alice", "s3cr3t-pw"), "https://alice@public.example/next", "http://:s3cr3t-pw@public.example/next", "//alice:s3cr3t-pw@other.example/next"];
+/** `pattern`'s refusal, which names neither the user name nor the password, in its message or its failure. */
+const refusedClean = (pattern) => (error) => refused(pattern)(error) && !/alice|s3cr3t/.test(`${error.message} ${JSON.stringify(error.failure)}`);
+
+test("a redirect to a URL holding a user name or password is refused by the guard itself, before that hop is resolved or dialled, and never names them", async () => {
+  // The network's fetch is the table's, not undici's: undici's own refusal of such a URL never runs here.
+  for (const location of WITH_USERINFO) {
+    for (const [name, call] of [["publicFetch", publicFetch], ["publicDownload", publicDownload]]) {
+      const net = network({ answers: { "http://public.example/go": () => new Response(null, { status: 302, headers: { location } }) } });
+      await assert.rejects(call("http://public.example/go", net), refusedClean(/^refused: a redirect to a URL holding a user name or password$/), `${name} ${location}`);
+      assert.deepEqual([net.looked, net.dialled], [["public.example"], ["http://public.example/go"]], `${name} ${location}`);
+    }
+  }
+  // At any hop of a chain: the third redirect's.
+  const deep = network({ answers: { ...chain(2), "http://public.example/2": () => new Response(null, { status: 302, headers: { location: WITH_USERINFO[0] } }) } });
+  await assert.rejects(publicFetch("http://public.example/0", deep), refusedClean(/^refused: a redirect to a URL holding a user name or password$/));
+  assert.deepEqual(deep.dialled, [0, 1, 2].map((i) => `http://public.example/${i}`));
+});
+
+test("a first URL holding a user name or password is refused the same way, with nothing resolved or dialled", async () => {
+  for (const url of WITH_USERINFO.map((u) => (u.startsWith("//") ? `https:${u}` : u))) {
+    for (const [name, call] of [["publicFetch", publicFetch], ["publicDownload", publicDownload], ["publicCheck", publicCheck]]) {
+      const net = network();
+      await assert.rejects(call(url, net), refusedClean(/^refused: the URL holds a user name or password$/), `${name} ${url}`);
+      assert.deepEqual([net.looked, net.dialled], [[], []], `${name} ${url}`);
+    }
+  }
+});
+
+test("a redirect with no user name or password is still followed, an @ in its path or query included", async () => {
+  for (const location of ["https://other.example/next", "/users/@alice?to=a@b.example", "http://other.example/@s3cr3t"]) {
+    const net = network({ answers: { "http://public.example/go": () => new Response(null, { status: 302, headers: { location } }) } });
+    const answer = await publicFetch("http://public.example/go", net);
+    const landed = new URL(location, "http://public.example/go").href;
+    assert.deepEqual([answer.url, answer.status, net.dialled], [landed, 200, ["http://public.example/go", landed]], location);
   }
 });
 
@@ -244,6 +285,33 @@ test("a page larger than the limit is cut off while it is read, not after", asyn
   assert.ok(pulled <= 8, `only a few MiB were read before the refusal (${pulled})`);
 });
 
+test("with cut, a page larger than the limit answers its first bytes, says cut, and the rest is never read", async () => {
+  let pulled = 0;
+  const mib = new TextEncoder().encode("x".repeat(1024 * 1024));
+  const body = new ReadableStream({ pull(controller) { pulled += 1; controller.enqueue(mib); }, cancel() {} });
+  const answer = await publicFetch("http://big.example/", { lookup: async () => [PUBLIC], fetchImpl: async () => new Response(body, { status: 200, headers: { "content-type": "text/plain" } }), cut: true });
+  assert.equal(answer.status, 200);
+  assert.equal(answer.cut, true);
+  assert.equal(answer.body, "x".repeat(5 * 1024 * 1024));
+  assert.ok(pulled <= 7, `the body was read to the cap and stopped (${pulled} MiB pulled)`);
+});
+
+test("with cut, a page at or under the limit is read whole and says no cut; a split character at the cut is dropped", async () => {
+  const net = network({ answers: { "http://public.example/euro": () => new Response("ab€€", { status: 200, headers: { "content-type": "text/plain; charset=utf-8" } }) } });
+  const whole = await publicFetch("http://public.example/euro", { ...net, maxBytes: 8, cut: true });
+  assert.deepEqual([whole.body, whole.cut], ["ab€€", undefined]);
+  // Two bytes and the first two of the second euro's three: the split character is not the page's.
+  const split = await publicFetch("http://public.example/euro", { ...net, maxBytes: 7, cut: true });
+  assert.deepEqual([split.body, split.cut], ["ab€", true]);
+  // Without cut the same page is refused, as before.
+  await assert.rejects(publicFetch("http://public.example/euro", { ...net, maxBytes: 7 }), refused(/^refused: the page is over 7 bytes$/));
+});
+
+test("cut is publicFetch's alone: publicDownload still refuses a file over its cap", async () => {
+  const net = network({ answers: { "http://public.example/file.txt": () => new Response("x".repeat(64), { status: 200, headers: { "content-type": "text/plain" } }) } });
+  await assert.rejects(publicDownload("http://public.example/file.txt", { ...net, maxBytes: 32, cut: true }), refused(/^refused: the file is over 32 bytes$/));
+});
+
 test("a reply the fetch does not read (not text, an error status, a redirect) never leaves the call waiting on its connection", async (t) => {
   // The guard refuses loopback, so the request is sent to the fixture server through the very dispatcher the fetch built.
   const replies = { "/doc.pdf": [200, { "content-type": "application/pdf" }], "/gone": [404, { "content-type": "text/plain" }], "/moved": [302, { location: "/doc.pdf" }] };
@@ -325,4 +393,23 @@ test("publicCheck refuses exactly the first hops publicFetch refuses, in the sam
   const stopped = network();
   await assert.rejects(publicCheck("http://public.example/", { lookup: stopped.lookup, signal: AbortSignal.abort() }), { name: "AbortError" });
   assert.deepEqual(stopped.looked, []);
+});
+
+test("with cut, a whole U+FFFD the page holds at the cut is kept: only a character the cut splits is left out", async () => {
+  // a, b, U+FFFD (three bytes), z: five bytes end on the whole U+FFFD.
+  const net = network({ answers: { "http://public.example/fffd": () => new Response("ab\uFFFDz", { status: 200, headers: { "content-type": "text/plain; charset=utf-8" } }) } });
+  const answer = await publicFetch("http://public.example/fffd", { ...net, maxBytes: 5, cut: true });
+  assert.deepEqual([answer.body, answer.cut], ["ab\uFFFD", true]);
+});
+
+test("a body refused for its size is never joined: nothing read is copied before the refusal", async (t) => {
+  const concat = Buffer.concat;
+  let joined = 0;
+  t.after(() => { Buffer.concat = concat; });
+  Buffer.concat = (...args) => { joined += 1; return concat(...args); };
+  const body = () => new ReadableStream({ pull(controller) { controller.enqueue(new Uint8Array(1024)); } });
+  const net = network({ answers: { "http://public.example/big.txt": () => new Response(body(), { status: 200, headers: { "content-type": "text/plain" } }) } });
+  await assert.rejects(publicDownload("http://public.example/big.txt", { ...net, maxBytes: 4096 }), refused(/^refused: the file is over 4096 bytes$/));
+  await assert.rejects(publicFetch("http://public.example/big.txt", { ...net, maxBytes: 4096 }), refused(/^refused: the page is over 4096 bytes$/));
+  assert.equal(joined, 0);
 });

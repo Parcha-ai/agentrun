@@ -7,7 +7,7 @@ import { guardPage, type InjectionVerdict, type PageGuard, type WallVerdict } fr
 import { decisionPay, type DecisionRecord, heldOnRefusal, type Sift, type StepOptions } from "./decide/record.js";
 import { type DecidePolicy, policyOf, siftSearch } from "./decide/search.js";
 import { missesOf, pageKey, type Pages, type Readers, sharedRead, type WebLog, type WebRead, webFetchText, webPart, webRead } from "./fetch.js";
-import { type Fee, type Pay, unmetered, unsentOf } from "./fees.js";
+import { chargedSaid, type Fee, type Pay, unmetered, unsentOf } from "./fees.js";
 import type { Guard, GuardOptions } from "./guard.js";
 import { askedUrl, type Page, type Part, partProblem } from "./page.js";
 import { holdingWords, type NativeSearch, type ProviderRun, readerOf, type WebClient } from "./provider.js";
@@ -230,16 +230,24 @@ export function createWeb(config: WebConfig): Web {
     let at = -1;
     let unsent: string | undefined;
     let booked = true;
-    const answer = await (config.pay ?? unmetered)(fee, async () => {
-      if (lines) at = lines.push(fee) - 1;
-      const response = await send();
+    // Its line: the fee, or, when the cap held less of it (Fee.least), what the cap held. Never the fee's least.
+    const { least: _least, ...priced } = fee;
+    let line: Fee = priced;
+    const answer = await (config.pay ?? unmetered)(fee, async (heldUsd) => {
+      if (heldUsd !== undefined && heldUsd < fee.usd) line = { ...priced, usd: heldUsd, basis: `${fee.basis}, held at the $${heldUsd} the cap had left` };
+      if (lines) at = lines.push(line) - 1;
+      const response = await send(heldUsd);
       unsent = unsentOf(response);
       return response;
     }, charged, (landed) => {
       booked = landed;
       settled?.(landed);
     });
-    if (lines && at >= 0 && unsent !== undefined) lines[at] = booked ? { ...fee, usd: 0, basis: `not billed (not sent: ${unsent})` } : { ...fee, basis: `${fee.basis}; its settle failed, so the hold stands, not $0 (not sent: ${unsent})` };
+    if (lines && at >= 0 && unsent !== undefined) lines[at] = booked ? { ...line, usd: 0, basis: `not billed (not sent: ${unsent})` } : { ...line, basis: `${line.basis}; its settle failed, so the hold stands, not $0 (not sent: ${unsent})` };
+    // A provider that reports what an answer cost (keyed.ts chargeOf): the line is that charge, in its words, once the
+    // cap's settle is written; a settle that failed leaves it at the hold.
+    const said = unsent === undefined ? chargedSaid(charged) : undefined;
+    if (lines && at >= 0 && said !== undefined && charged) lines[at] = booked ? { ...line, usd: Math.min(charged(), line.usd), basis: said } : { ...line, basis: `${line.basis}; its settle failed, so the hold stands (${said})` };
     return answer;
   };
 
@@ -304,8 +312,9 @@ export function createWeb(config: WebConfig): Web {
       const said = [asked.objective, asked.query].find((one): one is string => typeof one === "string") ?? "";
       // A copy: a sift this call stopped waiting for may still pay, and its fee is not on this receipt.
       const spent = [...lines];
-      // An empty search's receipt keeps the words it was given.
-      const receipt: Receipt = { op: "search", asked: ask.objective || said, queries: ask.queries, provider: "error" in answer ? null : answer.provider, tries, classifier, ...unjudged, out: outOf(searchText(answer)), cost: { usd: usd(spent), lines: spent }, ...unsifted(() => searchText(fitSearch(found))) };
+      // An empty search's receipt keeps the words it was given. One whose provider found nothing while another was held
+      // answers an error (searchInTurn), and its receipt still names the provider asked.
+      const receipt: Receipt = { op: "search", asked: ask.objective || said, queries: ask.queries, provider: "error" in answer ? ((tries.find(({ outcome }) => outcome === "empty")?.provider as Receipt["provider"] | undefined) ?? null) : answer.provider, tries, classifier, ...unjudged, out: outOf(searchText(answer)), cost: { usd: usd(spent), lines: spent }, ...unsifted(() => searchText(fitSearch(found))) };
       return { answer, receipt };
     },
     // Only the call's part, resolver, transport, signal, task, objective and session are read: the guard, its bound, the order

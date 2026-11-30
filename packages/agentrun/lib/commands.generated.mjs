@@ -3101,6 +3101,15 @@ export const COMMANDS = [
         "type": "string",
         "required": false,
         "description": "Makes a create safe to retry. The same key and body within `limits.idempotency_ttl_s` replays the first answer with `Idempotent-Replayed: true`; another body is `409 idempotency_mismatch`; a retry while the first is in flight is `409 idempotency_in_progress`. Keys are scoped to the credential's account and the route."
+      },
+      {
+        "name": "AgentRun-Replay-Only",
+        "type": "string",
+        "enum": [
+          "true"
+        ],
+        "required": false,
+        "description": "`true`: read the answer this route's `Idempotency-Key` holds, and start nothing. The body is not read (send `{}`) and nothing is checked, saved, held or started: no agent, revision, run, computer or folder. The answer is the one a retry under the key with the first body would get, as the key holds it now: its kept answer, or the run the store started under the key as it reads now, `202` with `Idempotent-Replayed: true` and `input` null; with no run in the store under the key, `409 idempotency_in_progress` (retryable) while a create under the key is at work on any server on the store, from before its body is read until it answers, else `404 not_found`. The body is the run's read (`GET /runs/{run_id}`): it holds none of the launch secrets the create was handed (`mcp_auth`, `model_key`, `keys`). The key is the route's and the workspace's (`AgentRun-Workspace`), as the create's: a key sent to the other create route, or in another workspace, holds nothing here. A create that reaches the server after the read is not seen by it. `Idempotency-Key` is required with it (400 without), and any value but `true` is 400. A server without `capabilities.features.replay_only` ignores the header and creates."
       }
     ],
     "bodyFlags": [
@@ -3125,7 +3134,7 @@ export const COMMANDS = [
         "name": "max_cost_usd",
         "type": "number",
         "required": false,
-        "description": "This run's cap, for every turn of it. Default the definition's `max_cost_usd`, else the effort default."
+        "description": "This run's cap, for every turn of it. Default the definition's `max_cost_usd`, else none. A hosted install may apply its own default cap, and the run read names it in `cost.cap_usd`."
       },
       {
         "name": "quote_id",
@@ -3171,6 +3180,12 @@ export const COMMANDS = [
         "type": "integer",
         "required": false,
         "description": "With `hold: true`: how long the held computer waits with no call from its owner, before the start and after the agent's end. Absent: 30. Above 120, or without hold, is 422."
+      },
+      {
+        "name": "run_id",
+        "type": "string",
+        "required": false,
+        "description": "The id the run is made under, the caller's own: a UUIDv7 in lowercase hex, so a host that queues runs names the id before the launch and reads the run by it after. Its time may be any time in the past and at most 5 minutes after this server's clock; anything else is 422 `input_invalid` at `run_id`, nothing made. An id a run already has is 409 `run_exists`, nothing made, unless the same `Idempotency-Key` and body ask again, which replays the first create; the same key with another `run_id` is 409 `idempotency_mismatch`. The id is reserved before anything is prepared under it: a create asking for it while another is still making its run is 409 `idempotency_in_progress` (retryable) under that create's key and body, else as above. Run ids are the server's, not a workspace's: `run_exists` tells a tenant that some workspace has the id. Never on a run for a trigger firing (`trigger_firing`). Absent: the server mints one. `capabilities.features.caller_run_id` says a server takes it."
       }
     ],
     "hasBody": true,
@@ -3617,13 +3632,19 @@ export const COMMANDS = [
         "name": "said",
         "type": "string",
         "required": false,
-        "description": "The person's own words, when `content` is a host's text around them (a preamble, an earlier report, turn instructions): what the run's learning keeps of this message (the one line it appends to the agent's corrections.md, and the follow-up in its compile turn's traces), in place of `content`. The model gets `content` only, never `said`; `said` need not appear inside it. Absent, learning keeps `content`, as before. 422 `input_invalid` at `said`, nothing written: reason `wrong_type` when it is not a string, `empty` when it is empty after trimming, `too_long` past 4000 characters, counted in Unicode code points (an emoji is one). Text shaped like a secret is not refused here: the learning's checks refuse its line, as any correction's. Offered where `features.messages.said` is true."
+        "description": "The person's own words, when `content` is a host's text around them (a preamble, an earlier report, turn instructions): what the run's learning keeps of this message (the one line it appends to the agent's corrections.md, and the follow-up in its compile turn's traces), in place of `content`. The model gets `content` only, never `said`; `said` need not appear inside it. Absent, learning keeps `content`, as before, or nothing with `learn: false`. 422 `input_invalid` at `said`, nothing written: reason `wrong_type` when it is not a string, `empty` when it is empty after trimming, `too_long` past 4000 characters, counted in Unicode code points (an emoji is one). Text shaped like a secret is not refused here: the learning's checks refuse its line, as any correction's. Offered where `features.messages.said` is true."
+      },
+      {
+        "name": "learn",
+        "type": "boolean",
+        "required": false,
+        "description": "`false`: the run's learning keeps nothing of this message: no line in the agent's corrections.md, and no follow-up in its compile turn's traces. For a host whose `content` wraps the person's words in its own text (a preamble, an earlier report, turn instructions) and that cannot send them as `said` (past 4000 characters, or not told apart): without it, learning would keep the host's whole text as the person's correction. The model gets `content` as with any message; the run is otherwise the same. `true` or absent: learning keeps `said`, else `content`, as before. 422 `input_invalid` at `learn`, nothing written: reason `wrong_type` when it is not a boolean, `not_allowed` when `false` comes with `said` (`said` is what learning keeps; `false` keeps nothing: send one). 503 `unavailable`, retryable, with `retry_after_ms`, nothing written, while a runner that does not know `learn` is there (a deploy that rolls the server before its runners): any runner but a release of 0.1.0-beta.70 or later or a canary of this server's own build (a release before it even when its version is this server's, a canary of another build, another pre-release tag, build metadata, no build). A server built between two releases refuses it, its own runners included, until the release of 0.1.0-beta.70. That runner could apply the message and end its run, and would keep its content in the run's learning. Send it again once every runner runs such a build. Offered where `features.messages.learn` is true."
       },
       {
         "name": "model_key",
         "type": "string",
         "required": false,
-        "description": "The run's own model key: a key for the model gateway at AGENT_MODEL_BASE_URL, such as a LiteLLM virtual key minted for this run, which every model request tied to the run carries in place of the server's own key (its turns, its subagents, its learned workflows' nodes, a workflow's model nodes, its end-of-run compile turn, and the learning work it starts: a learned workflow's check replay runs and an audit's shadow run). AgentRun never mints, lists or revokes it. Sealed into the run's launch bound to the gateway's origin, read at each claim (a reclaim after a crash among them), erased from the store by the write that ends the run's turn. A replay or shadow run the run starts while its claim holds the key takes a copy sealed for that run alone, erased by the write that ends that run (or its purge): such a run starts at the run's end, capped at its share of what the run's cap leaves then (none left: it is dropped, nothing spent), and it is listed in the run's `learning_work` until it ends; revoke the key once the run is terminal and `learning_work.state` is not `running`. Never in its saved body, its timeline, its view, a log or an Idempotency-Key's fingerprint (a retry with a new key answers the first request's run, its first key kept). The harness, its tools and its sandbox never see it. 422 `invalid` at `model_key` for a key under 8 characters (no cut could hold it) or one with a character that is not visible ASCII (a space, a control character, anything past ASCII); 422 at `model_key` when the run's model never goes to that gateway (no AGENT_MODEL_BASE_URL here, a native run, or a model routed elsewhere). Absent, the run spends on the server's key for its route; where the server holds none (no AGENT_MODEL_API_KEY, none saved in Settings), a start without it is 422 `model_key_required`, never a failure at its first model call. On a message it replaces the run's key from the run's next model request on, a turn still going included, and it is the first key of a run that started on the server's (mint one per turn); a message without one keeps the key the run holds, which is none once its last turn ended: then, where the server holds no key for the run's model, the message is 422 `model_key_required` and nothing is written."
+        "description": "The run's own model key: a key for the model gateway at AGENT_MODEL_BASE_URL, such as a LiteLLM virtual key minted for this run, which every model request tied to the run carries in place of the server's own key (its turns, its subagents, its learned workflows' nodes, a workflow's model nodes, its end-of-run compile turn, and the learning work it starts: a learned workflow's check replay runs and an audit's shadow run). AgentRun never mints, lists or revokes it. Sealed into the run's launch bound to the gateway's origin, read at each claim (a reclaim after a crash among them), erased from the store by the write that ends the run's turn. A replay or shadow run the run starts while its claim holds the key takes a copy sealed for that run alone, erased by the write that ends that run (or its purge): such a run starts at the run's end, capped at its share of what the run's cap leaves then (none left: it is dropped, nothing spent), and it is listed in the run's `learning_work` until it ends; revoke the key once the run is terminal and `learning_work.state` is not `running`. Never in its saved body, its timeline, its view, a log or an Idempotency-Key's fingerprint (a retry with a new key answers the first request's run, its first key kept). The harness, its tools and its sandbox never see it. 422 `invalid` at `model_key` for a key under 8 characters (no cut could hold it) or one with a character that is not visible ASCII (a space, a control character, anything past ASCII); 422 at `model_key` when the run's model never goes to that gateway (no AGENT_MODEL_BASE_URL here, a native run, or a model routed elsewhere). Absent, the run spends on the server's key for its route; where the server holds none (no AGENT_MODEL_API_KEY, none saved in Settings), a start without it is 422 `model_key_required`, never a failure at its first model call. On a message it replaces the run's key from the run's next model request on, a turn still going included, and it is the first key of a run that started on the server's (mint one per turn); a message without one keeps the key the run holds, which is none once its last turn ended: then, where the server holds no key for the run's model, the message is 422 `model_key_required` and nothing is written. A run that asked to learn (RunCreate `learning: {settings}`) never spends the server's key: a message to it that brings none once its last turn ended is `400 learning_needs_cap`, nothing written."
       }
     ],
     "hasBody": true,
@@ -3777,6 +3798,15 @@ export const COMMANDS = [
         "type": "string",
         "required": false,
         "description": "Makes a create safe to retry. The same key and body within `limits.idempotency_ttl_s` replays the first answer with `Idempotent-Replayed: true`; another body is `409 idempotency_mismatch`; a retry while the first is in flight is `409 idempotency_in_progress`. Keys are scoped to the credential's account and the route."
+      },
+      {
+        "name": "AgentRun-Replay-Only",
+        "type": "string",
+        "enum": [
+          "true"
+        ],
+        "required": false,
+        "description": "`true`: read the answer this route's `Idempotency-Key` holds, and start nothing. The body is not read (send `{}`) and nothing is checked, saved, held or started: no agent, revision, run, computer or folder. The answer is the one a retry under the key with the first body would get, as the key holds it now: its kept answer, or the run the store started under the key as it reads now, `202` with `Idempotent-Replayed: true` and `input` null; with no run in the store under the key, `409 idempotency_in_progress` (retryable) while a create under the key is at work on any server on the store, from before its body is read until it answers, else `404 not_found`. The body is the run's read (`GET /runs/{run_id}`): it holds none of the launch secrets the create was handed (`mcp_auth`, `model_key`, `keys`). The key is the route's and the workspace's (`AgentRun-Workspace`), as the create's: a key sent to the other create route, or in another workspace, holds nothing here. A create that reaches the server after the read is not seen by it. `Idempotency-Key` is required with it (400 without), and any value but `true` is 400. A server without `capabilities.features.replay_only` ignores the header and creates."
       }
     ],
     "bodyFlags": [
@@ -3795,7 +3825,7 @@ export const COMMANDS = [
         "name": "max_cost_usd",
         "type": "number",
         "required": false,
-        "description": "This run's cap, for every turn of it. Default the definition's `max_cost_usd`, else the effort default."
+        "description": "This run's cap, for every turn of it. Default the definition's `max_cost_usd`, else none. A hosted install may apply its own default cap, and the run read names it in `cost.cap_usd`."
       },
       {
         "name": "quote_id",
@@ -3822,7 +3852,7 @@ export const COMMANDS = [
           "use"
         ],
         "required": false,
-        "description": "`use`: the run starts from what its agent learned (its corrections and learned workflows, as a run that learns is given them), whatever its agent's `learning` says, and keeps nothing: no compile turn, no correction and no merge, at its end or after a follow-up. Its `learning` reads `seeded` while it runs, then `dropped` with reason `use`. So many runs of one agent read one learned state, frozen (a held-out evaluation). On a server whose learning is off it is given nothing, as every run there. Absent: the agent's own (`learning: true` learns). 422 not_an_option for anything else."
+        "description": "`use`: the run starts from what its agent learned (its corrections and learned workflows, as a run that learns is given them), whatever its agent's `learning` says, and keeps nothing: no compile turn, no correction and no merge, at its end or after a follow-up. Its `learning` reads `seeded` while it runs, then `dropped` with reason `use`. So many runs of one agent read one learned state, frozen (a held-out evaluation). On a server whose learning is off it is given nothing, as every run there. Absent: the agent's own (`learning: true` learns). An object `{settings?}` (`capabilities.features.run_learning`): the run learns for its agent with those loop numbers, whatever its revision's `learning` says (one that says none included), its corrections and learned workflows its agent's as for any run that learns. All of its learning work spends the run's own `model_key` inside its own `max_cost_usd`: its compile turn inside its claim, a check's replay runs each on its share of what the cap leaves (one that does not fit is dropped, nothing spent, `learning_work.dropped` says so), an audit's shadow on what is left after. Without both `model_key` and `max_cost_usd` it is `400 learning_needs_cap` and nothing starts or is stored; settings a definition's `learning` would refuse are 422 at `learning.settings.<field>`. On a server whose learning is off it is `400 learning_off` (\"Learning is off on this server.\") and nothing starts or is stored. The agent's own learning reads (its view's `learning.pending`, its learning loop and promotions, an owner's replay, an audit's hold) take the newer of its newest run that asked (from its start) and its current revision (from its save): a revision saved after that run wins, one that says no learning reading as not learning, until another run asks. A start whose ask can't be recorded for its agent is refused (5xx) and nothing is made. Its follow-ups spend its own key alone: a message (POST /runs/{run_id}/messages) to it once its turn's end erased its key must bring `model_key` (its `max_cost_usd` still caps it), else `400 learning_needs_cap` and nothing is written, whatever key the server holds; a grade's words open no feedback round on it. The object on a start a trigger makes (`trigger_firing`) or on a workflow revision's is 422 not_an_option at `learning`, nothing stored: a run a trigger starts keeps its revision's learning, and a workflow's run learns nothing. 422 not_an_option for anything else."
       },
       {
         "name": "repo",
@@ -3841,6 +3871,12 @@ export const COMMANDS = [
         "type": "integer",
         "required": false,
         "description": "With `hold: true`: how long the held computer waits with no call from its owner, before the start and after the agent's end. Absent: 30. Above 120, or without hold, is 422."
+      },
+      {
+        "name": "run_id",
+        "type": "string",
+        "required": false,
+        "description": "The id the run is made under, the caller's own: a UUIDv7 in lowercase hex, so a host that queues runs names the id before the launch and reads the run by it after. Its time may be any time in the past and at most 5 minutes after this server's clock; anything else is 422 `input_invalid` at `run_id`, nothing made. An id a run already has is 409 `run_exists`, nothing made, unless the same `Idempotency-Key` and body ask again, which replays the first create; the same key with another `run_id` is 409 `idempotency_mismatch`. The id is reserved before anything is prepared under it: a create asking for it while another is still making its run is 409 `idempotency_in_progress` (retryable) under that create's key and body, else as above. Run ids are the server's, not a workspace's: `run_exists` tells a tenant that some workspace has the id. Never on a run for a trigger firing (`trigger_firing`). Absent: the server mints one. `capabilities.features.caller_run_id` says a server takes it."
       }
     ],
     "hasBody": true,
@@ -4545,7 +4581,14 @@ export const COMMANDS = [
       "template"
     ],
     "multiSegment": [],
-    "query": [],
+    "query": [
+      {
+        "name": "sha",
+        "type": "string",
+        "required": false,
+        "description": "The sha256 of the package to remove (its import's `template.sha`): any other under the id is 412 and kept."
+      }
+    ],
     "headers": [],
     "bodyFlags": [],
     "hasBody": false,

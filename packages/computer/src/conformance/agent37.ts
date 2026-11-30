@@ -1,4 +1,4 @@
-// Agent37 for the conformance CLI: `npm run conformance -w @parcha/agentrun-computer -- --provider agent37`.
+// Agent37 for the conformance CLI: `pnpm --filter @parcha/agentrun-computer run conformance --provider agent37`.
 // It makes real instances, which bill per minute until deleted, so it runs only with AGENTRUN_COMPUTER_LIVE_AGENT37=1
 // and a key for an account you can bill, under COMPUTER_AGENT37_API_KEY (never AGENT37_API_KEY, which may hold another
 // team's key). Agent37 never ends an instance on its own: every computer of a run lives at most 30 minutes, by init's

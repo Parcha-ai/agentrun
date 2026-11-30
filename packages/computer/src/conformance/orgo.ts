@@ -1,4 +1,4 @@
-// Orgo for the conformance CLI: `npm run conformance -w @parcha/agentrun-computer -- --provider orgo [--image <template>]`.
+// Orgo for the conformance CLI: `pnpm --filter @parcha/agentrun-computer run conformance --provider orgo [--image <template>]`.
 // It makes real Orgo desktops, under COMPUTER_ORGO_API_KEY (never ORGO_API_KEY). COMPUTER_ORGO_OS picks the desktop:
 // linux (the default), windows or macos; on Windows and macOS no daemon runs, and the provider answers over Orgo's API:
 // the run's image is "windows" or "macos", and `--kind desktop` runs the desktop's cases, with the Windows fixture this

@@ -1,7 +1,17 @@
 // A package file's YAML front matter, read one way wherever it is read: the package reader (templates.ts), its eval
 // cases (template-eval.ts) and `agentrun deploy`, which imports this module (`@parcha/agentrun-serve/manifest`) to find
-// the files a folder's package holds before it sends them. It loads nothing but the YAML parser.
+// the files a folder's package holds before it sends them, and the package's size bounds, so the deploy refuses a package
+// over them before it sends anything. It loads nothing but the YAML parser.
 import { parseDocument } from "yaml";
+
+/** A package's bounds, which the package reader (templates.ts) holds every package to: each file and all the files
+ *  together outside evals/ (POST /agents' own body limit), and how many files it holds, evals/ among them. */
+export const MAX_FILE_BYTES = 256 << 10;
+export const MAX_PACKAGE_BYTES = 1 << 20;
+export const MAX_PACKAGE_FILES = 256;
+/** A file of a package's evals/ (a case's fake MCP server fixture, say), which no agent is given: its own bound, apart
+ *  from the agent's files' limits above. The answer's schema is given to the agent, so under evals/ too it keeps those. */
+export const MAX_EVAL_FILE_BYTES = 32 << 20;
 
 /** The front matter: the text between a `---` line at the file's top and the next `---` line. */
 const FRONT = /^---\r?\n([\s\S]*?)\r?\n---[ \t]*(?:\r?\n|$)/;

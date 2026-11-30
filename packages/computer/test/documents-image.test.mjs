@@ -25,7 +25,10 @@ const aptOf = (text) => [...text.replace(/\\\n/g, " ").matchAll(/apt-get install
 test("it starts from the default recipe's base, pinned by the same digest, is one stage, and has every program the default recipe installs", () => {
   assert.deepEqual(INSTRUCTIONS.filter((line) => line.startsWith("FROM ")), [`FROM ${DOCKER_BASE}`]);
   const ours = aptOf(RUNS);
-  for (const name of aptOf(DOCKER_RECIPE)) assert.ok(ours.includes(name), `${name} is installed`);
+  // xz-utils is the default recipe's to unpack Node's tarball; this image's node and npm are Debian's, which its npm
+  // install at the header's instant was pinned with.
+  for (const name of aptOf(DOCKER_RECIPE)) if (name !== "xz-utils") assert.ok(ours.includes(name), `${name} is installed`);
+  assert.ok(ours.includes("nodejs") && ours.includes("npm"), "node and npm, as the default image has");
 });
 
 test("its Debian packages come from snapshot.debian.org over https at one instant, never from the live mirror", () => {
@@ -168,9 +171,9 @@ test("build-daytona.py refuses --documents with --gpu, in words, and makes nothi
   assert.equal(existsSync(out), false, "no snapshot made");
 });
 
-test("build-daytona.py with no flag still makes agentrun-box-<the box recipe's hash> from box/Dockerfile alone", (t) => {
+test("build-daytona.py --from-dockerfile still makes agentrun-box-<the box recipe's hash> from box/Dockerfile alone (with no flag it is made from the published image: box-daytona-build.test.mjs)", (t) => {
   const digest = createHash("sha256").update(Buffer.concat(["Dockerfile", "install.sh", "agentrun-archil"].map(boxFile))).digest("hex").slice(0, 12);
-  const { printed, made } = buildDaytona(t, []);
+  const { printed, made } = buildDaytona(t, ["--from-dockerfile"]);
   assert.equal(printed, `snapshot=agentrun-box-${digest}\n`);
   assert.equal(made.image.length, 1, "nothing on top");
 });

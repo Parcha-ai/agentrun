@@ -212,7 +212,8 @@ test("feedback that would take corrections.md past its cap is kept: the file's o
   const kept = await w.server.learning.proposal("run-1");
   assert.equal(kept?.proposal?.state, "merged", JSON.stringify(kept?.proposal));
   assert.deepEqual([kept.proposal.corrections, kept.proposal.dropped_lines, kept.proposal.problems], [1, 1, undefined], JSON.stringify(kept.proposal));
-  assert.equal(kept.proposal.detail, "Kept your correction. Dropped the oldest line of corrections.md to make room.");
+  assert.equal(kept.proposal.detail, `Kept your correction. Dropped the oldest line of corrections.md to make room. ${said.correctionApplies.now}`);
+  assert.equal(kept.proposal.correction_applies, "now", "no learned workflow answers the job: it applies from the next run");
 });
 
 test("corrections.md filled during the compile turn: the correction is kept beside the passing draft, the file's oldest line dropped to fit", async (t) => {
@@ -233,5 +234,6 @@ test("corrections.md filled during the compile turn: the correction is kept besi
   const kept = await w.server.learning.proposal("run-1");
   assert.equal(kept?.proposal?.state, "merged", JSON.stringify(kept?.proposal));
   assert.deepEqual([kept.proposal.corrections, kept.proposal.dropped_lines, kept.proposal.problems], [1, 1, undefined], JSON.stringify(kept.proposal));
-  assert.equal(kept.proposal.detail, said.merged([{ name: "answer" }], 1, [], 1));
+  assert.equal(kept.proposal.detail, said.merged([{ name: "answer" }], 1, [], 1, "now"));
+  assert.equal(kept.proposal.correction_applies, "now", "the draft its compile kept was told the correction");
 });

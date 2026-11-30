@@ -23,15 +23,19 @@
 import { noExecWords } from "../archil-settings.js";
 import { hostToolDefs, type ShellPlace } from "@parcha/agentrun-kernel/kernel";
 import { type BrowserFeatures, type BrowserFile, type BrowserSessionUsage, type BrowserSpec, type ComputerClient, type ComputerSettingKind, configurationOf, connectOf, type GpuSpec, type Group, type HelloResult, imagesOf, type KindCapabilities, type MountKind, type MountReadBack, type MountSpec, mountsOf, type ProviderEntry, type Result, type SettingKindSpec, syncingClient } from "@parcha/agentrun-computer";
+import { CapacityRefused, capacityEnd } from "../computer-capacity.js";
 import { type DockerDaemon, noDockerWords } from "../docker-daemon.js";
 import { gpuRefused } from "../gpu-words.js";
 import { recordedClient } from "../computer-calls.js";
 import type { Recording, RecordWatch } from "../computer-record.js";
 import type { MountCheck } from "./attach.js";
 import type { AgentComputer, RunComputer } from "./run-tools.js";
-import { emptyMeta, finalSyncWords, type FolderStore, type HeldFolder, holdSynced, pullFolder, recordMeta, recordWords, type StoredFolder, storedFolder, syncOf } from "./synced-folder.js";
-import type { Workspace } from "./workspace.js";
+import { emptyMeta, finalSyncWords, type FolderStore, type HeldFolder, holdSynced, notingStore, pullFolder, recordMeta, recordWords, type StoredFolder, storedFolder, syncOf } from "./synced-folder.js";
+import { type Workspace, WorkspaceError } from "./workspace.js";
+import { ArchilClaimRefused } from "./archil-claim.js";
 import { restartWith } from "../start-switches.js";
+import { stderrLog } from "./computer-intervals.js";
+import { isOwnWords, providerFailed, type ProviderTell } from "./provider-error-words.js";
 
 /** The setting kind (what an agent is given, not a computer's capabilities().kind), a machine's kind and groups, and one
  *  provider of the kind registry: the computer module's own types. Where a run's shell is: the kernel registry's. */
@@ -40,7 +44,8 @@ export type { ComputerSettingKind, KindCapabilities, ProviderEntry, ShellPlace }
 /** An agent's computer setting. `image`: the one of the provider's configurations it selects; absent, the default. A
  *  sandbox's may ask for GPUs. `persistent`: the agent keeps its own computer between runs (agent-computer.ts). A
  *  desktop's or a phone's `surface` and `exec` go to the run's tools on the RunComputer (run-tools.ts); `exec: false`
- *  also mounts no folder in it and gives the run no shell. A desktop's, a phone's or a browser's `record`: the claim
+ *  also gives the run no shell, and leaves the run's folder mounted where the computer mounts it (the mount is serve's
+ *  own calls). A desktop's, a phone's or a browser's `record`: the claim
  *  records its screen (computer-for-claim.ts, computer-record.ts). */
 export type ComputerSetting = { readonly kind: string; readonly provider?: string | null; readonly image?: string; readonly gpu?: GpuSpec; readonly persistent?: boolean; readonly surface?: "code" | "tools"; readonly exec?: boolean; readonly record?: boolean; readonly needs?: readonly string[] };
 
@@ -71,7 +76,7 @@ export type LaunchedComputer = {
    *  run's next call starts the new one. Absent where `client` is it. */
   readonly own?: ComputerClient;
   readonly hello?: HelloResult;
-  readBack?(): Promise<Result<MountReadBack>>;
+  readBack?(options?: { readonly signal?: AbortSignal }): Promise<Result<MountReadBack>>;
   readonly browser?: ClaimBrowser;
   release(): Promise<void>;
 };
@@ -204,6 +209,8 @@ type HereFields = {
   readonly prepareImage?: boolean;
   /** Its descriptor's imageEnv has a value here: the operator names the image every computer of it starts from. */
   readonly imageNamed?: true;
+  /** That image, where the reader had the value (registryHere): a setting that names it selects as one that names none. */
+  readonly namedImage?: string;
 };
 
 /** `entry` as this server has it, by `set` (whether a key, or a setting of this server, has a value here): with the
@@ -237,16 +244,30 @@ const hereNames = (entry: HereFields): string[] => [...Object.values(entry.mount
 
 /** `registry` with each provider as this server has it (entryHere), reading only the names an entry's mountsWith or
  *  imageEnv names, by `valueOf` (key-meta.ts keyReader: the environment's value, else the saved key), and the options
- *  its server settings give, by `optionsOf` (settingOptions; absent: none). A value of whitespace alone is none. */
+ *  its server settings give, by `optionsOf` (settingOptions; absent: none), and the image its imageEnv names here, trimmed
+ *  (namedImage: E2B's AGENTRUN_E2B_TEMPLATE). A value of whitespace alone is none. */
 export async function registryHere<Registry extends { readonly PROVIDERS: readonly ProviderEntry[] }>(registry: Registry, valueOf: (name: string) => Promise<string | undefined>, optionsOf?: (provider: string) => Readonly<Record<string, unknown>>): Promise<Registry> {
   const names = [...new Set(registry.PROVIDERS.flatMap(hereNames))];
-  const set = new Set((await Promise.all(names.map(async (name) => ((await valueOf(name))?.trim() ? name : "")))).filter((name) => name !== ""));
-  return { ...registry, PROVIDERS: registry.PROVIDERS.map((entry) => entryHere(entry, (name) => set.has(name), optionsOf?.(entry.id))) };
+  const values = new Map((await Promise.all(names.map(async (name) => [name, (await valueOf(name))?.trim() ?? ""] as const))).filter(([, value]) => value !== ""));
+  return {
+    ...registry,
+    PROVIDERS: registry.PROVIDERS.map((entry) => {
+      const here = entryHere(entry, (name) => values.has(name), optionsOf?.(entry.id));
+      const image = entry.imageEnv === undefined ? undefined : values.get(entry.imageEnv);
+      return image === undefined ? here : { ...here, namedImage: image };
+    }),
+  };
 }
 
 /** Whether a computer of `entry` that mounts the owner's Archil disk has Archil's image in the owner's vendor account:
  *  its provider prepares it (prepareImage), or the operator names it here (imageNamed, entryHere). */
 const archilImageHere = (entry: HereFields): boolean => entry.prepareImage === true || entry.imageNamed === true;
+
+/** The image a setting's configuration is selected by on `entry` (configurationOf): none where the setting names the
+ *  image the operator names here (namedImage), which every computer of the provider starts from; else the setting's. */
+const selectingImage = (entry: HereFields, image: string | undefined): string | undefined => (image !== undefined && image === entry.namedImage ? undefined : image);
+/** The operator's image here (namedImage), as a list of none or one. */
+const namedImages = (entry: HereFields): string[] => (entry.namedImage === undefined ? [] : [entry.namedImage]);
 
 /** The kind of the run's folder a sandbox or a desktop of `entry` with files and exec holds in `mode`, or undefined for
  *  none. Mode 1: a bind of this machine. Mode 2: an Archil mount where the provider takes one and Archil's image is here
@@ -340,8 +361,9 @@ export type ResolvedComputer = {
    *  disk as the claim writes the folder on it, each write fenced by the claim (computer-for-claim.ts, fencedStore),
    *  absent where this runner keeps none; `held`: the claim's synced folder, set here and again by a new sandbox in place
    *  of a lost one (computer-for-claim.ts renewalOf). A computer that cannot be had throws with code
-   *  computer_unavailable and the words. */
-  start(run: { readonly workspace: Workspace; readonly check: MountCheck; readonly store?: FolderStore; readonly held: HeldFolder; readonly signal?: AbortSignal }): Promise<StartedComputer>;
+   *  computer_unavailable and the words: serve's own as they are, a provider's failure in serve's sentence for its class
+   *  (provider-error-words.ts), its own words on one log line through `tell` (the run's; absent, the runner's stderr). */
+  start(run: { readonly workspace: Workspace; readonly check: MountCheck; readonly store?: FolderStore; readonly held: HeldFolder; readonly tell?: ProviderTell; readonly signal?: AbortSignal }): Promise<StartedComputer>;
 };
 
 const SETTINGS = "Settings → Computers";
@@ -388,15 +410,16 @@ function selectedFor(setting: ComputerSetting, registry: Pick<KindRegistry, "SET
   const kind = setting.kind as ComputerSettingKind;
   if (kind === "none" || !Object.hasOwn(registry.SETTING_KINDS, kind)) return undefined;
   const entry = registry.PROVIDERS.find((one) => one.id === setting.provider);
-  const configuration = entry && configurationOf(servingOf(registry, entry, kind), setting.image, entry.defaultImage?.[kind]);
+  const configuration = entry && configurationOf(servingOf(registry, entry, kind), selectingImage(entry, setting.image), entry.defaultImage?.[kind]);
   return entry && configuration ? { kind, entry, configuration } : undefined;
 }
 
 /** The kind of the run's folder a computer of `setting` on `entry`'s `configuration` holds in `mode` (folderOf), or
- *  undefined for none: none where the agent runs no programs of its own; of the kinds its GPU computers take, where a
- *  sandbox's setting asks for GPUs. resolveComputer's folder, and runFolderOf's. */
+ *  undefined for none: of the kinds its GPU computers take, where a sandbox's setting asks for GPUs. By what the
+ *  computer is, whatever its agent may run there (`exec`): the mount is serve's own calls. resolveComputer's folder, and
+ *  runFolderOf's. */
 const settingFolderOf = (setting: ComputerSetting, kind: ComputerSettingKind, entry: ProviderEntry, configuration: KindCapabilities, mode: 1 | 2): MountKind | undefined =>
-  noPrograms(setting) ? undefined : folderOf(kind, entry, [configuration], mode, kind === "sandbox" && setting.gpu ? configuration.gpu?.mounts : undefined);
+  folderOf(kind, entry, [configuration], mode, kind === "sandbox" && setting.gpu ? configuration.gpu?.mounts : undefined);
 
 /** The kind of the run's folder a run of an agent with computer `setting` holds in `mode`, read off the setting and the
  *  kind registry before anything starts (selectedFor, settingFolderOf): a bind, an Archil mount or a synced folder, or
@@ -495,10 +518,10 @@ export async function resolveComputer(given: ComputerSetting | undefined, mode: 
     return { refused: `${entry.label} gives no ${kind} computer${why.length > 0 ? `: ${why.join("; ")}` : ""}. Pick ${pick}` };
   }
   // The configuration the setting's image selects: one the provider does not offer for the kind is refused, naming those
-  // it does.
-  const configuration = configurationOf(serving, setting.image, entry.defaultImage?.[kind]);
+  // it does, the operator's image here first (namedImage: one that names it selects as one that names none).
+  const configuration = configurationOf(serving, selectingImage(entry, setting.image), entry.defaultImage?.[kind]);
   if (!configuration) {
-    const images = imagesOf(serving, entry.defaultImage?.[kind]);
+    const images = [...namedImages(entry), ...imagesOf(serving, entry.defaultImage?.[kind])];
     const offers = images.length === 0 ? `offers no ${kind} image to choose: remove the image` : `offers the ${kind} image${images.length === 1 ? "" : "s"} ${images.join(", ")}: pick one`;
     // A configuration its descriptor parks (built, not offered yet): refused saying so, never as an unknown image.
     const parked = entry.parked?.find((one) => one.image === setting.image);
@@ -507,8 +530,8 @@ export async function resolveComputer(given: ComputerSetting | undefined, mode: 
   }
 
   // The run's folder: held where the selected configuration has files and exec and the provider takes the mode's folder
-  // (of the kinds its GPU computers take, where the setting asks for GPUs), and the agent may run programs there (a
-  // folder is mounted for its shell).
+  // (of the kinds its GPU computers take, where the setting asks for GPUs), whatever its agent may run there: a desktop
+  // whose agent has exec off holds it too, so what it writes at /workspace is in the run's files.
   const gpu = kind === "sandbox" && setting.gpu ? setting.gpu : undefined;
   const folder = settingFolderOf(setting, kind, entry, configuration, mode);
   const mounts = folder !== undefined;
@@ -552,7 +575,13 @@ export async function resolveComputer(given: ComputerSetting | undefined, mode: 
     provider: entry.id,
     ...(folder ? { folder } : {}),
     ports,
-    async start({ workspace, check, store: disk, held, signal }) {
+    async start({ workspace, check, store: disk, held, tell, signal }) {
+      // A failure at the start, after `lead`: serve's own words as they are; a provider's (the computer's, or the run's
+      // disk's, Archil) in serve's sentence for its class, the provider's own words on one log line with the run's id and
+      // `site`, the provider's keys cut from it.
+      const told: ProviderTell = { runId: tell?.runId ?? "(unknown)", log: tell?.log ?? stderrLog, secrets: [...(tell?.secrets ?? []), ...Object.values(keys)] };
+      const failure = (error: unknown, lead: string, site: string, provider = entry.label, what: string = kind): Error =>
+        unavailable(`${lead}: ${isOwnWords(error) ? error.message : providerFailed(error, { provider, kind: what, site }, told).words}`);
       // A computer kept at the run's park, attached again: it mounts what it mounted, read back under its own epoch.
       const again = await side.reattach?.(entry, { kind, keys, configuration, ...(folder ? { folder } : {}), ...(gpu ? { gpu: { type: gpu.type, count: gpu.count } } : {}), ...(persistent ? { persistent: true as const } : {}), ...(signal ? { signal } : {}) });
       // The run's disk as the claim keeps the folder on it. A synced folder's store: for a new computer, listed and held
@@ -568,7 +597,7 @@ export async function resolveComputer(given: ComputerSetting | undefined, mode: 
           await emptyMeta(disk);
         } catch (error) {
           await again?.release().catch(() => undefined);
-          throw unavailable(`${entry.label} could not start a ${kind} computer: ${error instanceof Error ? error.message : String(error)}`);
+          throw failure(error, `${entry.label} could not start a ${kind} computer`, "claim-disk", "Archil", "disk");
         }
       }
       let stored: StoredFolder | undefined;
@@ -576,29 +605,50 @@ export async function resolveComputer(given: ComputerSetting | undefined, mode: 
         try {
           stored = await storedFolder(store);
         } catch (error) {
-          throw unavailable(`${aLabel(entry.label, true)} ${kind} can't hold this run's folder: ${error instanceof Error ? error.message : String(error)}.`);
+          // A folder over a cap is serve's own words (synced-folder.ts storedFolder), as is a key no synced folder takes;
+          // the disk's listing or sync.json read failing is said on the disk's side already (archil.ts syncStore), and
+          // passes too. Anything else is Archil's.
+          throw isOwnWords(error) ? unavailable(`${aLabel(entry.label, true)} ${kind} can't hold this run's folder: ${error.message.replace(/\.$/, "")}.`) : failure(error, `${aLabel(entry.label, true)} ${kind} can't hold this run's folder`, "claim-disk", "Archil", "disk");
         }
       }
-      const mount: MountSpec | undefined = !mounts || again ? undefined : folder === "sync" ? { kind: "sync" } : await workspace.mountSpec();
+      let mount: MountSpec | undefined;
+      try {
+        mount = !mounts || again ? undefined : folder === "sync" ? { kind: "sync" } : await workspace.mountSpec();
+      } catch (error) {
+        // The run's mount credential, minted at Archil's control API (archil-claim.ts): a refused mint or token-user
+        // listing is Archil's, carried as the claim's refusal's cause; the claim's own refusal, and a workspace that
+        // can't be mounted, are serve's words.
+        const lead = `${entry.label} could not start a ${kind} computer: the run's folder can't be mounted in it`;
+        if (error instanceof ArchilClaimRefused && error.cause !== undefined) throw failure(error.cause, lead, "claim-disk", "Archil", "disk");
+        throw error instanceof ArchilClaimRefused || error instanceof WorkspaceError ? unavailable(`${lead}: ${error.message}`) : failure(error, lead, "claim-disk", "Archil", "disk");
+      }
       let launched: LaunchedComputer;
       try {
         launched = again ?? await side.launch(entry, { kind, keys, configuration, ...(mount ? { mount } : {}), ...(gpu ? { gpu: { type: gpu.type, count: gpu.count } } : {}), ...(persistent ? { persistent: true as const } : {}), ...(signal ? { signal } : {}) });
       } catch (error) {
+        // A create its provider refused for capacity: the server's words, the same for every provider (its vendor's went
+        // to the server's log where it was thrown).
+        if (error instanceof CapacityRefused) throw unavailable(capacityEnd(entry.label, kind));
         // A provider that binds a folder of this machine (Docker) whose daemon does not answer: the one wording.
         const said = entry.mounts.includes("bind") && side.daemon ? await side.daemon(entry.id).catch(() => undefined) : undefined;
         if (said && !said.up && said.absent) throw unavailable(noDockerWords(kind, registry.PROVIDERS, mode));
-        throw unavailable(`${entry.label} could not start a ${kind} computer: ${error instanceof Error ? error.message : String(error)}`);
+        throw failure(error, `${entry.label} could not start a ${kind} computer`, "claim");
       }
       // A synced folder, before any tool runs there: pushed into a new computer, or pulled whole from a kept one (whose
       // copy may be newer than the disk's), through the machine's own client. One that can't be had lets the computer go.
       let sync: (() => Promise<Result<void>>) | undefined;
       const own = launched.own ?? launched.client;
       if (store && own) {
+        // A failure on the disk's side (a write, a read, the listing a kept computer's pull starts with) is said already,
+        // in serve's words (notingStore); the computer's is sorted here.
+        let diskSaid: string | undefined;
+        const noted = notingStore(store, (words) => { diskSaid ??= words; });
         try {
-          held.folder = again ? await pullFolder(store, own, signal) : await holdSynced(store, own, stored!, signal);
+          held.folder = again ? await pullFolder(noted, own, signal) : await holdSynced(noted, own, stored!, signal);
         } catch (error) {
           await launched.release().catch(() => undefined);
-          throw unavailable(`${entry.label} could not start a ${kind} computer: ${error instanceof Error ? error.message : String(error)}`);
+          const lead = `${entry.label} could not start a ${kind} computer`;
+          throw diskSaid === undefined ? failure(error, lead, "claim-sync") : unavailable(`${lead}: the run's folder could not be kept on its disk: ${diskSaid}`);
         }
         sync = syncOf(held);
       }
@@ -653,7 +703,7 @@ function runComputerOf(kind: Exclude<ComputerSettingKind, "none">, launched: Lau
   const client = recordedClient(sync ? syncingClient(launched.client, sync) : launched.client);
   if (kind === "phone") return hello ? { kind, computer: { client }, hello, ...agent } : "it gave no hello";
   if (check && !launched.readBack) return "it gave no read-back of its mount";
-  const readBack = launched.readBack ? () => launched.readBack!() : async (): Promise<Result<MountReadBack>> => ({ ok: false, error: { code: "unsupported", message: "nothing is mounted in this computer" } });
+  const readBack = launched.readBack ? (options?: { readonly signal?: AbortSignal }) => launched.readBack!(options) : async (): Promise<Result<MountReadBack>> => ({ ok: false, error: { code: "unsupported", message: "nothing is mounted in this computer" } });
   const computer = { id: launched.id, client, readBack };
   if (kind === "sandbox") return check ? { kind, computer, check } : "a sandbox mounts the run's folder";
   return hello ? { kind, computer, hello, ...(check ? { check } : {}), ...agent } : "it gave no hello";

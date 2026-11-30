@@ -341,6 +341,7 @@ until you tick each MCP tool yourself.
 | --- | --- |
 | `agent-scout` | Reads a GitHub repository on a read-only checkout and suggests up to five agents its app could call, each with the lines of code that show why. The **Suggested agents** page shows them: Create opens a pull request that adds the agent and a client to your repository; Discard hides it for good |
 | `code-review` | Reviews a pull request with eight independent reviewers on a read-only checkout (or a pasted diff), merges and verifies their findings, quotes the line behind each, and returns them as JSON. It sets up its own GitHub trigger |
+| `code-review-composio` | code-review for a server that reaches GitHub through Composio: the same eight reviewers and findings, no checkout or shell. It posts one COMMENT review with a comment on each finding's line, and sets up its own Composio trigger on each new pull request |
 | `kyb` | Due diligence on one company: registries, owners, sanctions lists, dated adverse media, and a verdict with every claim cited |
 | `market-monitor` | Every Monday, a digest of what changed at the companies you watch, each item dated and linked |
 | `inbound-lead` | Researches each lead a webhook sends and scores it 0 to 100 against your ideal customer profile |
@@ -447,8 +448,8 @@ has Docker, and no computer otherwise. Remote computers bill through your own ac
   through a vendor link. Take the controls, then hand them back. The agent can also stop and ask you to take over, for
   a login or a captcha.
 - **Proof.** Each provider has a conformance suite for its kind. Run it against the vendor yourself, from a checkout
-  after `npm ci && npm run build`:
-  `npm run conformance -w @parcha/agentrun-computer -- --provider docker --kind sandbox`.
+  after `pnpm install --frozen-lockfile && pnpm run build`:
+  `pnpm --filter @parcha/agentrun-computer run conformance --provider docker --kind sandbox`.
 
 [`@parcha/agentrun-computer`](packages/computer/README.md) is the protocol underneath: one small daemon in every
 computer and one provider per vendor. To add your vendor, see [How to contribute a provider](packages/computer/PROVIDERS.md#how-to-contribute-a-provider).
@@ -495,8 +496,7 @@ npx @parcha/agentrun runs start notes --max-cost-usd 1 --wait \
 
 # 3. Answer, wait for it to finish, and read what it wrote.
 run=$(node -p 'require("./out.json").run_id')
-npx @parcha/agentrun runs message "$run" --content "Europe"
-npx @parcha/agentrun runs wait "$run" > out.json
+npx @parcha/agentrun runs message "$run" --content "Europe" --wait > out.json
 npx @parcha/agentrun runs read-file "$run" region.md
 ```
 
@@ -553,6 +553,10 @@ for you. About $5 a month on Railway's Hobby plan, which includes $5 of usage; a
 its domain and paste `AGENTRUN_TOKEN` from the service's Variables tab as the setup code. Then Continue with ChatGPT or
 add a model key, and run your first agent. Walked from click to a finished first run in 46 seconds. Details:
 [deploy/README.md](deploy/README.md).
+
+The published template is being republished: today it deploys without one variable. Once the service is live, open its
+Variables tab, set `RAILWAY_DEPLOYMENT_DRAINING_SECONDS` to `45`, and redeploy. Without it, a redeploy stops the server
+at once, which cuts short the end of a run and can lose a ChatGPT sign-in that is renewing.
 
 **Self-host on Render.**
 

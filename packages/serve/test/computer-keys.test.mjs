@@ -4,7 +4,7 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
 import { PROVIDERS } from "@parcha/agentrun-computer";
-import { KEY_TABLE, keyChoices, keyTableOf, providerOptions, testConnection } from "../dist/computer-keys.js";
+import { COMPUTER_KEY_NAMES, KEY_TABLE, keyChoices, keyTableOf, providerOptions, testConnection } from "../dist/computer-keys.js";
 
 const KEY = "fake-test-key-0001";
 const SECRET = "fake-test-key-secret-0002";
@@ -35,6 +35,8 @@ test("computer keys: the saved keys become each provider's create() options; a n
     ["daytona", { DAYTONA_API_KEY: KEY, DAYTONA_API_URL: "https://daytona.example/api", DAYTONA_TARGET: "eu" }, { apiKey: KEY, apiUrl: "https://daytona.example/api", target: "eu" }],
     ["modal", { MODAL_TOKEN_ID: KEY, MODAL_TOKEN_SECRET: SECRET }, { tokenId: KEY, tokenSecret: SECRET, app: "agentrun" }],
     ["e2b", { E2B_API_KEY: KEY }, { apiKey: KEY }],
+    // A cloud that speaks E2B's API (Maritime's domain, SUFY's API URL) and a template of the operator's own.
+    ["e2b", { E2B_API_KEY: KEY, AGENTRUN_E2B_DOMAIN: "sb.mtm.sh", AGENTRUN_E2B_API_URL: "https://us-south-1-sandbox.sufyapi.com", AGENTRUN_E2B_TEMPLATE: "osworld-ubuntu" }, { apiKey: KEY, domain: "sb.mtm.sh", apiUrl: "https://us-south-1-sandbox.sufyapi.com", template: "osworld-ubuntu" }],
     ["orgo", { ORGO_API_KEY: KEY, ORGO_WORKSPACE_ID: "ws-1" }, { apiKey: KEY, workspaceId: "ws-1" }],
     ["fly", { FLY_API_TOKEN: KEY, FLY_APP: "acme-computers" }, { apiToken: KEY, app: "acme-computers" }],
     ["phone-harness", { PHONE_HARNESS_API_KEY: KEY }, { apiKey: KEY }],
@@ -49,11 +51,16 @@ test("computer keys: the saved keys become each provider's create() options; a n
   assert.deepEqual(providerOptions("daytona", { DAYTONA_API_KEY: KEY }, { daytonaConnect: "dial" }), { ok: true, options: { apiKey: KEY, connect: "dial" } });
   // A self-hosted target's attach relay reaches Daytona's create() as attachEgress, beside its connect.
   assert.deepEqual(providerOptions("daytona", { DAYTONA_API_KEY: KEY, DAYTONA_ATTACH_EGRESS: "192.0.2.40:18443" }, { daytonaConnect: "dial" }), { ok: true, options: { apiKey: KEY, attachEgress: "192.0.2.40:18443", connect: "dial" } });
+  // A self-hosted target's public egress reaches Daytona's create() as publicEgress, on exec and dial alike.
+  assert.deepEqual(providerOptions("daytona", { DAYTONA_API_KEY: KEY, DAYTONA_PUBLIC_EGRESS: "192.0.2.40:8443" }), { ok: true, options: { apiKey: KEY, publicEgress: "192.0.2.40:8443" } });
   // Create's wait for Daytona's eventually consistent label listing, in ms: no secret, so never on the launcher's list.
   assert.deepEqual(providerOptions("daytona", { DAYTONA_API_KEY: KEY, DAYTONA_LISTED_MS: "45000" }), { ok: true, options: { apiKey: KEY, listedMs: "45000" } });
   assert.deepEqual(providerOptions("e2b", { E2B_API_KEY: KEY }, { e2bConnect: "dial" }), { ok: true, options: { apiKey: KEY, connect: "dial" } });
   assert.deepEqual(providerOptions("modal", { MODAL_TOKEN_ID: KEY, MODAL_TOKEN_SECRET: SECRET }, { modalConnect: "dial" }), { ok: true, options: { tokenId: KEY, tokenSecret: SECRET, app: "agentrun", connect: "dial" } });
   assert.deepEqual(providerOptions("daytona", { DAYTONA_API_KEY: KEY, DAYTONA_TARGET: "" }), { ok: true, options: { apiKey: KEY } }, "an empty optional key is left out");
+  // E2B's domain, API URL and template are no secrets: never on the launcher's list, so they stay in the environment.
+  assert.ok(COMPUTER_KEY_NAMES.includes("E2B_API_KEY"));
+  for (const name of ["AGENTRUN_E2B_DOMAIN", "AGENTRUN_E2B_API_URL", "AGENTRUN_E2B_TEMPLATE"]) assert.equal(COMPUTER_KEY_NAMES.includes(name), false, name);
 });
 
 test("computer keys: a required key not saved is refused in words that name what to save; an id the table does not list is no provider", () => {

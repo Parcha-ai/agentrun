@@ -68,8 +68,37 @@ test("install.sh is POSIX shell that stops at the first failure, runs its steps 
   assert.match(step("packages"), /id -u agentrun-tool >\/dev\/null 2>&1 \|\| useradd /);
   assert.match(step("packages"), /if \[ "\$\(dpkg-query -W -f '\$\{Version\}' archil 2>\/dev\/null\)" != "\$ARCHIL_VERSION" \]; then/, "the archil client is fetched only when another version, or none, is installed");
   assert.match(step("checked"), /if dpkg -s sudo >\/dev\/null 2>&1; then /, "sudo is purged only where it is installed");
-  // It reads no network beyond what the Dockerfile read: Debian's mirrors through apt, and Archil's package.
-  assert.deepEqual([...INSTALL.matchAll(/https?:\/\/[^\s"']+/g)].map((match) => match[0]), ["https://s3.amazonaws.com/archil-client/pkg/archil_${ARCHIL_VERSION}_${arch}.deb"]);
+  assert.match(step("packages"), /if \[ "\$\(\/usr\/local\/bin\/node --version 2>\/dev\/null\)" != "v\$NODE_VERSION" \]; then/, "Node is fetched only when another version, or none, is installed");
+  // It reads no network beyond the base's mirrors through apt, Archil's package and Node's release, and, where the
+  // base's apt has no firefox-esr, Mozilla's APT repository and its signing key (test/box-firefox-esr.test.mjs).
+  assert.deepEqual([...INSTALL.matchAll(/https?:\/\/[^\s"']+/g)].map((match) => match[0]), [
+    "https://nodejs.org/dist/v${NODE_VERSION}/node-v${NODE_VERSION}-linux-${node_arch}.tar.xz",
+    "https://s3.amazonaws.com/archil-client/pkg/archil_${ARCHIL_VERSION}_${arch}.deb",
+    "https://packages.mozilla.org/apt/repo-signing-key.gpg",
+    "https://packages.mozilla.org/apt",
+  ]);
+});
+
+test("the image's Node is the server image's release from nodejs.org, pinned by sha256 for each architecture, not Debian's nodejs and npm", () => {
+  const serve = readFileSync(new URL("../../serve/docker/Dockerfile", import.meta.url), "utf8");
+  const version = serve.match(/^ARG NODE_VERSION=(\S+)$/m)?.[1];
+  assert.ok(version, "the server image pins a Node version");
+  assert.match(INSTALL, new RegExp(`^NODE_VERSION=${version.replace(/\./g, "\\.")}$`, "m"), "the same Node as the server's image");
+  for (const arch of ["AMD64", "ARM64"]) assert.match(INSTALL, new RegExp(`^NODE_SHA256_${arch}=[0-9a-f]{64}$`, "m"), arch);
+  const packages = step("packages");
+  assert.ok(packages.includes('amd64) sum="$ARCHIL_SHA256_AMD64"; node_arch=x64; node_sum="$NODE_SHA256_AMD64" ;;'), "x64's tarball on amd64");
+  assert.ok(packages.includes('arm64) sum="$ARCHIL_SHA256_ARM64"; node_arch=arm64; node_sum="$NODE_SHA256_ARM64" ;;'), "arm64's on arm64");
+  const fetched = packages.indexOf('curl -fsSL -o /tmp/node.tar.xz');
+  const summed = packages.indexOf('echo "$node_sum  /tmp/node.tar.xz" | sha256sum -c -');
+  const unpacked = packages.indexOf("tar -xJf /tmp/node.tar.xz -C /usr/local --strip-components=1 --no-same-owner");
+  assert.ok(fetched > 0 && fetched < summed && summed < unpacked, "the tarball is checked before it is unpacked");
+  const installed = packages.match(/apt-get install -y -qq --no-install-recommends (.*?) >\/dev\/null/)?.[1].split(/\s+/) ?? [];
+  assert.ok(installed.includes("xz-utils"), "tar reads the .tar.xz with xz");
+  assert.ok(!installed.includes("nodejs") && !installed.includes("npm"), "no Debian nodejs or npm beside it");
+  assert.ok(packages.includes("rm -rf /var/lib/apt/lists/* /tmp/archil.deb /tmp/node.tar.xz"), "the tarball is not left in the image");
+  const checked = step("checked");
+  assert.ok(checked.includes('[ "$(/usr/local/bin/node --version)" = "v$NODE_VERSION" ] || { echo "the image\'s node is not $NODE_VERSION" >&2; exit 1; }'), "the build reads the version back");
+  assert.ok(checked.includes('for x in npm npx; do [ -x "/usr/local/bin/$x" ]'), "and finds npm and npx beside node");
 });
 
 test("the image pins the archil client the live checks ran, by version and sha256, and refuses to build, in words, while a sum is unpinned", () => {
@@ -162,7 +191,7 @@ test("the E2B build makes a template from the same Dockerfile, with the workspac
   // declares no dependency on it, and words that say how to get it when it is missing.
   assert.ok(e2b.includes('const E2B_PACKAGE = "e2b";') && e2b.includes("await import(E2B_PACKAGE)"), "the host's e2b SDK, imported by name");
   assert.doesNotMatch(e2b, /from "e2b"/, "no static import the package would have to declare");
-  assert.match(e2b, /npm ci/, "says how to install it when it is missing");
+  assert.match(e2b, /pnpm install at the repository root/, "says how to install it when it is missing");
   assert.match(e2b, /fromDockerfile\(/);
   assert.match(e2b, /Template\.build\(/);
   assert.ok(e2b.includes("console.log(`template=${name}`)"), "it prints the template's name, as the other builds print theirs");
@@ -330,7 +359,9 @@ test("box/ holds no file named like a key or a credential and no key material, a
   // agentrun-dial, which the build only writes, reads the machine's token at boot (test/agentrun-dial.test.mjs).
   const build = INSTALL.replace(/<<'EOF'\n[^]*?\nEOF\n/, "");
   assert.ok(build.length < INSTALL.length && build.includes("dial() {"), "the build without agentrun-dial's text");
-  assert.doesNotMatch(build, /\$\{?[A-Z_]*(KEY|TOKEN|SECRET|PASS|CRED|AUTH|PRIVATE)/, "install.sh reads no variable named like a secret");
+  // MOZILLA_KEY is the path install.sh itself gives Mozilla's public APT signing key (test/box-firefox-esr.test.mjs).
+  assert.ok(INSTALL.includes("\nMOZILLA_KEY=/etc/apt/keyrings/packages.mozilla.org.asc\n"));
+  assert.doesNotMatch(build.replace(/\$\{?MOZILLA_KEY\b/g, ""), /\$\{?[A-Z_]*(KEY|TOKEN|SECRET|PASS|CRED|AUTH|PRIVATE)/, "install.sh reads no variable named like a secret");
   // The patterns catch what they are for.
   assert.match("id_ed25519", CREDENTIAL_NAME);
   assert.match("deploy.pem", CREDENTIAL_NAME);
@@ -427,10 +458,10 @@ test("the desktop step installs and checks every app the linux-desktop suite ope
   }
 });
 
-test("the default box recipe's hash is 244e45e13f7f: a recipe change is a box bump, a new image and snapshot of that name", async () => {
+test("the default box recipe's hash is 91bc4d1eed97: a recipe change is a box bump, a new image and snapshot of that name", async () => {
   // Another image (media/, documents/) is a recipe of its own; nothing it adds moves this one. A change here names a new
   // ghcr.io/parcha-ai/agentrun-box:<hash> (the release's box job publishes it), a new Daytona snapshot
   // agentrun-box-<hash> (box/build-daytona.py) for AGENTRUN_DAYTONA_SNAPSHOT, and relays/cloudflare/wrangler.json's image.
   const { recipeHash } = await import("../box/recipe.mjs");
-  assert.equal(recipeHash(), "244e45e13f7f");
+  assert.equal(recipeHash(), "91bc4d1eed97");
 });

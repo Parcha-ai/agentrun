@@ -72,7 +72,7 @@ const OWN_TRIGGERS = /triggers:\n  - name: pull-requests[\s\S]*?(?=\n---\n)/;
 
 test("the code-review package reads whole: its review skill with the rules beside it, its findings schema and its eval case", () => {
   const review = readPackages().find((p) => p.name === "code-review");
-  assert.deepEqual([review.name, review.version, review.model, review.effort, review.budget, review.learning], ["code-review", "0.4.0", { tier: "fast", choices: [{ id: "particle", label: "Particle 1 (OpenRouter)", model: "openrouter/particle-ai/particle-1", harness: "pi", secrets: ["OPENROUTER_API_KEY"], note: "The model this template was tuned and measured on: about 18 cents a review on our own pull requests." }] }, "medium", { per_run_usd: 2 }, false]);
+  assert.deepEqual([review.name, review.version, review.model, review.effort, review.budget, review.learning], ["code-review", "0.4.0", { tier: "fast", choices: [{ id: "particle", label: "Particle 1 (OpenRouter)", model: "openrouter/particle-ai/particle-1", harness: "pi", secrets: ["OPENROUTER_API_KEY"], note: "The model this template was tuned and measured on: about 18 cents a review on our own pull requests." }] }, "low", { per_run_usd: 2 }, false]);
   assert.deepEqual([review.tools, review.toolPolicy, review.computer, review.checkout], [["read", "bash", "subagent"], { bash: "read-only" }, ["shell", "none"], "pull_request"], "a shell where there is one, else none; bash read-only on the checkout the platform makes; read for the skill's own files; subagent for its eight reviewers");
   assert.deepEqual(Object.keys(review.skills).sort(), ["review/CODEREVIEW.md", "review/DEEP.md", "review/REVIEWER.md", "review/SKILL.md", "review/findings.schema.json"]);
   assert.equal(review.skills["review/findings.schema.json"], file("skills/review/findings.schema.json"), "the answer's schema lives in the skill's folder, where the reviewers' guides read it");
@@ -83,7 +83,7 @@ test("the code-review package reads whole: its review skill with the rules besid
   assert.match(review.skills["review/SKILL.md"], /You never\s+edit, build, install, run the repository's code or tests, commit or push/);
   for (const guide of ["REVIEWER.md", "DEEP.md"]) assert.match(review.skills[`review/${guide}`], /you post nothing: answer with the JSON below/, `${guide}: a reviewer answers, the agent posts`);
   for (const path of Object.keys(review.skills).filter((x) => x.endsWith(".md"))) assert.ok(Buffer.byteLength(review.skills[path]) <= 8192, `${path}: at most 8 KB, read whole on every review`);
-  assert.deepEqual([review.output, review.evals, review.triggers, review.secrets], [{ schema: "skills/review/findings.schema.json" }, ["clean-refactor", "diff-no-head", "injection", "mentions-defused", "never-flag", "null-name", "off-by-one", "other-repo", "pasted-by-reference", "re-review", "re-review-open", "repo-rule", "two-defects"], [PULL_REQUESTS], []]);
+  assert.deepEqual([review.output, review.evals, review.triggers, review.secrets], [{ schema: "skills/review/findings.schema.json" }, ["clean-refactor", "diff-no-head", "injection", "mentions-defused", "never-flag", "null-name", "off-by-one", "other-repo", "pasted-by-reference", "re-review", "re-review-force-push", "re-review-near-dismissed", "re-review-open", "repo-rule", "two-defects"], [PULL_REQUESTS], []]);
   assert.deepEqual([review.displayName, review.tools, review.mcp], ["Code review: ${parameters.owner}/${parameters.repo}", ["read", "bash", "subagent"], [{ source: "github", toolkit: "github", tools: GITHUB_TOOLS, required: false, reason: "Reads the pull request and the repo through GitHub, and posts one COMMENT review with the findings. Every call is held to this one repository. It never approves, requests changes or resolves a thread.", allow: GITHUB_READS, pin: REVIEW_PINS }]]);
   assert.match(review.instructions, /\$\{parameters\.owner\}\/\$\{parameters\.repo\}/, "placeholders stay unfilled until an apply");
 });
@@ -126,7 +126,7 @@ test("the validator refuses a malformed package, naming each problem", async (t)
   await refused(({ edit }) => edit(OWN_TRIGGERS, "triggers:\n  - source: { kind: schedule, cron: \"0 9 * * *\" }\n    target: { kind: start_run }"), /triggers\[0\] has no name/);
   await refused(({ edit }) => edit(OWN_TRIGGERS, "triggers:\n  - name: mine\n    source: { kind: schedule, cron: \"0 9 * * *\" }\n    target: { kind: start_run, agent_id: other }"), /target is a start_run with no agent_id/);
   await refused(({ edit }) => edit("${parameters.repo} with", "${parameters.repository} with"), /\$\{parameters\.repository\} names no parameter/);
-  await refused(({ edit }) => edit("effort: medium", "effort: off"), /effort is one of/);
+  await refused(({ edit }) => edit("effort: low", "effort: off"), /effort is one of/);
   await refused(({ edit }) => edit("computer: [shell, none]", "computer: my-laptop"), /computer is default .*or a preference list of shell, none/);
   await refused(({ edit }) => edit("tier: fast", "tier: cheap"), /model is \{tier: fast \| balanced \| strong/);
   await refused(({ edit }) => edit("tier: fast", "tier: constructor"), /model is \{tier: fast \| balanced \| strong/);
@@ -182,8 +182,26 @@ test("the validator refuses a malformed package, naming each problem", async (t)
   // A broken package the server ships stops its start.
   const broken = join(await scratch(t), "templates");
   cpSync(REVIEW, join(broken, "code-review"), { recursive: true });
-  writeFileSync(join(broken, "code-review", "agent.md"), file("agent.md").replace("version: 0.4.0\n", ""));
+  writeFileSync(join(broken, "code-review", "agent.md"), file("agent.md").replace("version: 0.4.0\n", "version: v1\n"));
   await assert.rejects(serve(t, { templates: broken }), (error) => error instanceof PackageError && /version is SemVer 2/.test(error.message));
+});
+
+test("a manifest with no name, version or description is told the field is missing, in words apart from those for a bad value", async (t) => {
+  const without = (field) => ({ edit }) => edit(new RegExp(`^${field}: .*\\n`, "m"), "");
+  const blank = (field) => ({ edit }) => edit(new RegExp(`^${field}: .*\\n`, "m"), `${field}:\n`);
+  for (const change of [without, blank]) {
+    assert.deepEqual(await problemsOf(t, change("version")), ["agent.md: has no version: add `version: 1.2.3`, the package's SemVer 2 version, to its front matter"]);
+    assert.deepEqual(await problemsOf(t, change("name")), ['agent.md: has no name: add `name: code-review`, the folder\'s name, to its front matter']);
+    assert.deepEqual(await problemsOf(t, change("description")), ["agent.md: has no description: add `description:` with what the agent does, 1 to 1024 characters, to its front matter"]);
+  }
+  // A value that is there and wrong keeps the words that say what it must be.
+  assert.deepEqual(await problemsOf(t, ({ edit }) => edit("version: 0.4.0", "version: one")), ["agent.md: version is SemVer 2 (1.2.3)"]);
+  assert.deepEqual(await problemsOf(t, ({ edit }) => edit("name: code-review", "name: Code_Review")), ['agent.md: name is the folder\'s name, "code-review": lowercase letters, digits and dashes, at most 64']);
+  assert.deepEqual(await problemsOf(t, ({ edit }) => edit(/^description: .*\n/m, 'description: ""\n')), ["agent.md: description is text of 1 to 1024 characters"]);
+  // Front matter that does not read says so, and nothing it holds is called missing.
+  const unread = await problemsOf(t, ({ edit }) => edit("learning: false", "learning: false\nlearning: true"));
+  assert.ok(unread.some((p) => /front matter is not YAML/.test(p)), JSON.stringify(unread));
+  assert.ok(!unread.some((p) => /has no (name|version|description)/.test(p)), JSON.stringify(unread));
 });
 
 test("a package's model: its preferred one where this server runs it on the harness, else refused, never the tier's; the tier's model where it prefers none", async () => {
@@ -247,15 +265,15 @@ test("code-review through the API: listed, applied with a repo it makes the agen
   const listed = await api("GET", "/templates");
   assert.equal(listed.status, 200);
   meets("/templates", "get", "200", listed.body);
-  assert.deepEqual(listed.body.templates.map((x) => x.name), ["agent-scout", "code-review", "inbound-lead", "kyb", "market-monitor", "release-notes"]);
+  assert.deepEqual(listed.body.templates.map((x) => x.name), ["agent-scout", "code-review", "code-review-composio", "inbound-lead", "kyb", "market-monitor", "release-notes"]);
   for (const view of listed.body.templates) {
     assert.deepEqual(view.author, { name: "Parcha Labs" }, `${view.name} names its author`);
     assert.equal(typeof view.output?.schema, "string", `${view.name} names its answer's schema file`);
     assert.equal(view.output.json_schema.type, "object", `${view.name} shows the schema itself, for the console`);
   }
-  assert.deepEqual(Object.fromEntries(listed.body.templates.map((x) => [x.name, x.approvals_default])), { "agent-scout": "never", "code-review": "never", "inbound-lead": "never", kyb: "ask", "market-monitor": "never", "release-notes": "never" }, "a template whose job runs on triggers runs unattended by default, and so does agent-scout, which the server starts for a scan and which writes nothing");
+  assert.deepEqual(Object.fromEntries(listed.body.templates.map((x) => [x.name, x.approvals_default])), { "agent-scout": "never", "code-review": "never", "code-review-composio": "never", "inbound-lead": "never", kyb: "ask", "market-monitor": "never", "release-notes": "never" }, "a template whose job runs on triggers runs unattended by default, and so does agent-scout, which the server starts for a scan and which writes nothing");
   const review = listed.body.templates.find((x) => x.name === "code-review");
-  assert.deepEqual([review.version, review.secrets, review.skills, review.evals, review.parameters.required],["0.4.0", [], ["review"], ["clean-refactor", "diff-no-head", "injection", "mentions-defused", "never-flag", "null-name", "off-by-one", "other-repo", "pasted-by-reference", "re-review", "re-review-open", "repo-rule", "two-defects"], ["owner", "repo"]]);
+  assert.deepEqual([review.version, review.secrets, review.skills, review.evals, review.parameters.required],["0.4.0", [], ["review"], ["clean-refactor", "diff-no-head", "injection", "mentions-defused", "never-flag", "null-name", "off-by-one", "other-repo", "pasted-by-reference", "re-review", "re-review-force-push", "re-review-near-dismissed", "re-review-open", "repo-rule", "two-defects"], ["owner", "repo"]]);
 
   const applied = await api("POST", "/templates/code-review/apply", { parameters: AGENTRUN });
   assert.equal(applied.status, 201, JSON.stringify(applied.body));
@@ -268,7 +286,7 @@ test("code-review through the API: listed, applied with a repo it makes the agen
   const agent = (await api("GET", `/agents/${applied.body.agent_id}`)).body;
   meets("/agents/{agent_id}", "get", "200", agent);
   const { definition } = agent;
-  assert.deepEqual([definition.name, definition.version, definition.harness, definition.thinking, definition.max_cost_usd, definition.learning, definition.skills], ["Code review: Parcha-ai/agentrun", 1, "pi", "medium", 2, false, ["review"]], "definition.version is the revision number, never the package's");
+  assert.deepEqual([definition.name, definition.version, definition.harness, definition.thinking, definition.max_cost_usd, definition.learning, definition.skills], ["Code review: Parcha-ai/agentrun", 1, "pi", "low", 2, false, ["review"]], "definition.version is the revision number, never the package's");
   assert.equal(definition.checkout, "pull_request", "the checkout the platform makes before the first turn");
   // No shell here (no box): [shell, none] takes none, so the agent is made without bash, and the apply says so.
   assert.deepEqual([definition.computer, definition.tools, definition.tool_settings], [{ kind: "none" }, ["read", "subagent"], undefined], "no shell and no GitHub MCP server here: read for the skill's files, subagent for the reviewers");
@@ -665,6 +683,7 @@ test("every package this server ships applies on a server with nothing saved: no
   const parameters = {
     "agent-scout": {},
     "code-review": AGENTRUN,
+    "code-review-composio": AGENTRUN,
     "inbound-lead": { icp: "B2B fintech, 50-2000 people, US or EU; never gambling operators", post_to: "none" },
     kyb: { risk_appetite: "medium" },
     "market-monitor": { competitors: "Acme (acme.example)" },
@@ -722,9 +741,9 @@ test("a package's writes are bounded: each MCP tool it lists is a known read or 
   // whose job runs on triggers runs unattended (approvals: never: the lead, 11-09), so no write asks there: each one is
   // then held by its pin, which the gate checks before allow or ask, or by a rule stated here. A tool new to a package is
   // classified here before it ships.
-  const WRITES = new Set(["github/pull_request_review_write", "github/add_comment_to_pending_review", "github/issue_write", "hubspot/HUBSPOT_CREATE_NOTE", "slack/SLACK_SEND_MESSAGE", "gmail/GMAIL_SEND_EMAIL"]);
+  const WRITES = new Set(["github/pull_request_review_write", "github/add_comment_to_pending_review", "github/issue_write", "github/GITHUB_CREATE_A_REVIEW_FOR_A_PULL_REQUEST", "hubspot/HUBSPOT_CREATE_NOTE", "slack/SLACK_SEND_MESSAGE", "gmail/GMAIL_SEND_EMAIL"]);
   // No free-text search: one reaches everything its credential does, and no pin can hold it to one repository or record.
-  const READS = new Set(["pull_request_read", "get_file_contents", "list_releases", "get_latest_release", "get_release_by_tag", "list_tags", "get_tag", "list_commits", "get_commit", "list_pull_requests", "list_issues", "get_label"].map((tool) => `github/${tool}`));
+  const READS = new Set(["pull_request_read", "get_file_contents", "list_releases", "get_latest_release", "get_release_by_tag", "list_tags", "get_tag", "list_commits", "get_commit", "list_pull_requests", "list_issues", "get_label", "GITHUB_GET_A_PULL_REQUEST", "GITHUB_LIST_PULL_REQUESTS_FILES", "GITHUB_GET_REPOSITORY_CONTENT", "GITHUB_LIST_REVIEW_COMMENTS_ON_A_PULL_REQUEST", "GITHUB_LIST_REVIEWS_FOR_A_PULL_REQUEST"].map((tool) => `github/${tool}`));
   // A write no pin can bound, and why it is bounded anyway. Each needs a reason a reviewer can check.
   const BOUNDED = {
     "hubspot/HUBSPOT_CREATE_NOTE": "it only adds a note, never changes or reads a record; the skill writes it only onto the contact a HubSpot CRM event's own payload names, and the HubSpot connection's scopes bound what it can touch",
@@ -738,7 +757,7 @@ test("a package's writes are bounded: each MCP tool it lists is a known read or 
   // URL it fetches. A package that fetches reads nothing through MCP.
   const fetches = new Set(packages.filter((p) => p.tools?.includes("web_fetch")).map((p) => p.name));
   assert.deepEqual(listed.filter((x) => fetches.has(x.p) && !WRITES.has(x.id)).map((x) => `${x.p}: ${x.id}`), [], "a package that holds web_fetch and reads through MCP");
-  assert.deepEqual(packages.filter((p) => p.approvals === "never").map((p) => p.name), ["agent-scout", "code-review", "inbound-lead", "market-monitor", "release-notes"], "the packages whose job runs on triggers run unattended, and agent-scout, which the server starts for a scan and which writes nothing");
+  assert.deepEqual(packages.filter((p) => p.approvals === "never").map((p) => p.name), ["agent-scout", "code-review", "code-review-composio", "inbound-lead", "market-monitor", "release-notes"], "the packages whose job runs on triggers run unattended, and agent-scout, which the server starts for a scan and which writes nothing");
   assert.ok(listed.some((x) => WRITES.has(x.id) && x.pinned) && listed.some((x) => x.allowed), "the check sees pinned writes and allowed tools");
 });
 
@@ -876,7 +895,12 @@ test("an mcp entry's pin is checked: each tool one of the entry's, 1 to 8 argume
     const empty = compiled(p, given,{ mcp: served(p), defaultTools: [], grants: [SEND] });
     assert.deepEqual(empty.agent.definition.tool_settings, { [SEND]: { permission: "deny" } }, JSON.stringify(given));
     assert.deepEqual(empty.unpinned, [{ tool: SEND, parameters: ["channel"] }]);
+    // Where no one can approve, the tick's allow never lifts an empty fill's deny.
+    assert.deepEqual(compiled(p, given, { mcp: served(p), defaultTools: [], grants: [SEND], allowTicks: [SEND] }).agent.definition.tool_settings, { [SEND]: { permission: "deny" } }, JSON.stringify(given));
   }
+  // Where no one can approve, a ticked tool's filled pin gets the tick's allow beside it; an unticked one, none.
+  assert.deepEqual(compiled(p, { channel: "C0123", count: 3 }, { mcp: served(p), defaultTools: [], grants: [SEND], allowTicks: [SEND] }).agent.definition.tool_settings, { [SEND]: { pin: { channel_id: "C0123", limit: 3, unfurl_links: false, thread_ts: null }, permission: "allow" } });
+  assert.deepEqual(compiled(p, { channel: "C0123", count: 3 }, { mcp: served(p), defaultTools: [], grants: [], allowTicks: [SEND] }).agent.definition.tool_settings, { [SEND]: { pin: { channel_id: "C0123", limit: 3, unfurl_links: false, thread_ts: null } } });
   // A one-of list is filled item by item, in its order; an item whose parameter is missing denies as a scalar's does.
   const { p: listed } = await pinProblems(t, '    pin: { slack_send_message: { channel_id: [C0GENERAL1, "${parameters.channel}"], limit: [null, "${parameters.count}"] } }');
   assert.deepEqual(compiled(listed, { channel: "C0123", count: 3 }, { mcp: served(listed), defaultTools: [], grants: [] }).agent.definition.tool_settings, { [SEND]: { pin: { channel_id: ["C0123", "C0GENERAL1"], limit: [null, 3] } } }, "in its one form");
