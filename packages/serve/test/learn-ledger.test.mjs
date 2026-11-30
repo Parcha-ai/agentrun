@@ -14,23 +14,26 @@ import assert from "node:assert/strict";
 import { test } from "node:test";
 import { schemaProblems } from "./schema-support.mjs";
 import { agent, serve } from "./support.mjs";
+import { putPromotions } from "./learned-workflow-seed-support.mjs";
+
+const { openStore } = await import("../dist/store/index.js");
 
 const { figuresOf, record, summarize } = await import("../dist/learn/ledger.js");
 const { pastRunsOf } = await import("../dist/store-reads/learning.js");
-const { PAST_RUNS } = await import("../dist/runner/workflow-first.js");
-const { promotionsKey } = await import("../dist/learn/promote.js");
+const { costLineOf, PAST_RUNS, workflowCostsOf } = await import("../dist/runner/workflow-first.js");
 
 const C = "c".repeat(16);
 const AT = "2026-11-24T00:00:00.000Z";
 /** A run's end as record() reads it: `r` of agent `a`, its row's cost, its metrics and the rounds its learning kept. */
-const endOf = ({ id = "r", startedAt = 0, costUsd = null, costAtMostUsd = null, metrics = { path: "agent" }, rounds = [] }) => ({ id, agentId: "a", startedAt, costUsd, costAtMostUsd, metrics, rounds });
+const endOf = ({ id = "r", startedAt = 0, costUsd = null, costAtMostUsd = null, metrics = { path: "agent" }, rounds = [], auditOf, replay }) => ({ id, agentId: "a", startedAt, costUsd, costAtMostUsd, metrics, rounds, ...(auditOf === undefined ? {} : { auditOf }), ...(replay === undefined ? {} : { replay }) });
 /** A kept round: its job's cost as it answered, its compile turn's (look_back_usd), and the draft it kept. */
 const round = (job, look, extra = {}) => ({ round: 1, proposal: { state: "dropped", reason: "empty", detail: "d", answered_at: AT, job_cost_usd: job, look_back_usd: look, ...extra } });
-const row = (over) => ({ runId: "r", agentId: "a", startedAt: 0, path: "agent", workflow: null, digest: null, notServed: null, jobUsd: null, lookBackUsd: 0, cost: "known", ...over });
+const row = (over) => ({ runId: "r", agentId: "a", startedAt: 0, path: "agent", workflow: null, digest: null, notServed: null, jobUsd: null, lookBackUsd: 0, cost: "known", workflowCalls: [], ...over });
 const spendRow = (over) => ({ runId: "r", agentId: "a", round: 0, ofRun: null, workflow: null, digest: null, usd: null, ...over });
 
 test("record: one ledger row a run, and a spend row for each compile turn, check and audit, keyed to the revision it is for", () => {
   const served = { path: "workflow", workflow: "answer", workflow_digest: C };
+  const call = { workflow: "answer", digest: C, caller: "agent", outcome: "answered", usd: 0.1 };
   for (const [why, end, want] of [
     ["by hand, no rounds", endOf({ costUsd: 0.5 }), { row: row({ jobUsd: 0.5 }), spend: [] }],
     ["a compile that drafted C: its turn is C's", endOf({ costUsd: 1.3, rounds: [round(1, 0.3, { compiled: { workflow: "answer", digest: C } })] }), { row: row({ jobUsd: 1, lookBackUsd: 0.3 }), spend: [spendRow({ round: 1, kind: "compile", workflow: "answer", digest: C, usd: 0.3 })] }],
@@ -41,8 +44,12 @@ test("record: one ledger row a run, and a spend row for each compile turn, check
     ["a bound is at most, never a cost", endOf({ costAtMostUsd: 0.5 }), { row: row({ cost: "at_most" }), spend: [] }],
     ["an unknown cost", endOf({}), { row: row({ cost: "unknown" }), spend: [] }],
     ["a served run", endOf({ costUsd: 0.1, metrics: served }), { row: row({ path: "workflow", workflow: "answer", digest: C, jobUsd: 0.1 }), spend: [] }],
+    ["a run its agent's call served: the call on its row", endOf({ costUsd: 0.1, metrics: { path: "workflow", workflow: "answer", workflow_calls: [call] } }), { row: row({ path: "workflow", workflow: "answer", jobUsd: 0.1, workflowCalls: [call] }), spend: [] }],
     ["a check's replay: its cost is its revision's", endOf({ costUsd: 0.3, metrics: { ...served, path: "replay" } }), { row: row({ path: "replay", workflow: "answer", digest: C, jobUsd: 0.3 }), spend: [spendRow({ kind: "check", workflow: "answer", digest: C, usd: 0.3 })] }],
+    ["a check's replay on a run's own key: its cost is that run's", endOf({ costUsd: 0.3, metrics: { ...served, path: "replay", replay: { of: "o", paid_by: "p", outcome: "answered" } } }), { row: row({ path: "replay", workflow: "answer", digest: C, jobUsd: 0.3 }), spend: [spendRow({ kind: "check", ofRun: "p", workflow: "answer", digest: C, usd: 0.3 })] }],
+    ["a check's replay whose end named none of it (a claim past its deadline ended it with no loop): its check is read from its launch, its cost that run's", endOf({ costUsd: 0.3, metrics: {}, replay: { workflow: "answer", digest: C, paidBy: "p" } }), { row: row({ path: "replay", workflow: "answer", digest: C, jobUsd: 0.3 }), spend: [spendRow({ kind: "check", ofRun: "p", workflow: "answer", digest: C, usd: 0.3 })] }],
     ["an audit's shadow: its cost is the run it audits'", endOf({ costUsd: 0.05, metrics: { path: "audit", audit: { of: "s", workflow: "answer", digest: C } } }), { row: row({ path: "audit", workflow: "answer", digest: C, jobUsd: 0.05 }), spend: [spendRow({ kind: "audit", ofRun: "s", workflow: "answer", digest: C, usd: 0.05 })] }],
+    ["an audit's shadow whose end named no audit (it failed first): its cost is the run its launch audits'", endOf({ id: "audit.s", costUsd: 0.05, metrics: {}, auditOf: "s" }), { row: row({ runId: "audit.s", path: "audit", jobUsd: 0.05 }), spend: [spendRow({ runId: "audit.s", kind: "audit", ofRun: "s", usd: 0.05 })] }],
     ["the money rule stopped its workflow", endOf({ costUsd: 0.4, metrics: { path: "agent", not_served: "cost_stop" } }), { row: row({ notServed: "cost_stop", jobUsd: 0.4 }), spend: [] }],
     ["a restart cut its workflow's call: handed back, cut, never the workflow's own hand-back", endOf({ costUsd: 0.2, metrics: { ...served, path: "handed_back", workflow_cut: true } }), { row: row({ path: "handed_back", workflow: "answer", digest: C, notServed: "cut", jobUsd: 0.2 }), spend: [] }],
     ["a hand-back of the workflow's own: no reason", endOf({ costUsd: 0.2, metrics: { ...served, path: "handed_back" } }), { row: row({ path: "handed_back", workflow: "answer", digest: C, jobUsd: 0.2 }), spend: [] }],
@@ -50,12 +57,15 @@ test("record: one ledger row a run, and a spend row for each compile turn, check
   ]) assert.deepEqual(record(end), want, why);
 });
 
-test("figuresOf: one formula; the series' learning is the look-back and the shadow, the run read's the follow-ups, the shadow and the share", () => {
-  const figures = (over, parts) => figuresOf(row(over), { compile: 0, shadow: 0, share: 0, ...parts });
-  assert.deepEqual(figures({ jobUsd: 1, lookBackUsd: 0.3 }, { compile: 0.3 }), { usd: 1, compile_usd: 0.3, followup_usd: 0, shadow_usd: 0, share_usd: 0, series_learning_usd: 0.3, series_total_usd: 1.3, learning_usd: 0, all_in_usd: 1 }, "its compile turn is its revision's, never its own learning");
-  assert.deepEqual(figures({ jobUsd: 0.5, lookBackUsd: 0.7 }, { compile: 0.3 }), { usd: 0.5, compile_usd: 0.3, followup_usd: 0.4, shadow_usd: 0, share_usd: 0, series_learning_usd: 0.7, series_total_usd: 1.2, learning_usd: 0.4, all_in_usd: 0.9 }, "a follow-up's turns are its learning");
-  assert.deepEqual(figures({ path: "workflow", jobUsd: 0.1 }, { shadow: 0.05, share: 0.3 }), { usd: 0.1, compile_usd: 0, followup_usd: 0, shadow_usd: 0.05, share_usd: 0.3, series_learning_usd: 0.05, series_total_usd: 0.15, learning_usd: 0.35, all_in_usd: 0.45 }, "a served run carries its shadow and its share");
-  assert.deepEqual(figures({ path: "replay", jobUsd: 0.3 }, { share: 0.2 }), { usd: 0.3, compile_usd: 0, followup_usd: 0, shadow_usd: 0, share_usd: 0, series_learning_usd: 0, series_total_usd: 0.3, learning_usd: 0, all_in_usd: 0 }, "a replay carries none: its spend is on the runs it serves");
+test("figuresOf: one formula; the series' learning is the look-back, the shadow and the own-key check, the run read's the follow-ups, the shadow, the own-key check and the share", () => {
+  const figures = (over, parts) => figuresOf(row(over), { compile: 0, shadow: 0, check: 0, share: 0, ...parts });
+  assert.deepEqual(figures({ jobUsd: 1, lookBackUsd: 0.3 }, { compile: 0.3 }), { usd: 1, compile_usd: 0.3, followup_usd: 0, shadow_usd: 0, check_usd: 0, share_usd: 0, series_learning_usd: 0.3, series_total_usd: 1.3, learning_usd: 0, all_in_usd: 1 }, "its compile turn is its revision's, never its own learning");
+  assert.deepEqual(figures({ jobUsd: 0.5, lookBackUsd: 0.7 }, { compile: 0.3 }), { usd: 0.5, compile_usd: 0.3, followup_usd: 0.4, shadow_usd: 0, check_usd: 0, share_usd: 0, series_learning_usd: 0.7, series_total_usd: 1.2, learning_usd: 0.4, all_in_usd: 0.9 }, "a follow-up's turns are its learning");
+  assert.deepEqual(figures({ path: "workflow", jobUsd: 0.1 }, { shadow: 0.05, share: 0.3 }), { usd: 0.1, compile_usd: 0, followup_usd: 0, shadow_usd: 0.05, check_usd: 0, share_usd: 0.3, series_learning_usd: 0.05, series_total_usd: 0.15, learning_usd: 0.35, all_in_usd: 0.45 }, "a served run carries its shadow and its share");
+  assert.deepEqual(figures({ path: "replay", jobUsd: 0.3 }, { share: 0.2 }), { usd: 0.3, compile_usd: 0, followup_usd: 0, shadow_usd: 0, check_usd: 0, share_usd: 0, series_learning_usd: 0, series_total_usd: 0.3, learning_usd: 0, all_in_usd: 0 }, "a replay carries none: its spend is on the runs it serves");
+  assert.deepEqual(figures({ jobUsd: 1 }, { check: 0.2 }), { usd: 1, compile_usd: 0, followup_usd: 0, shadow_usd: 0, check_usd: 0.2, share_usd: 0, series_learning_usd: 0.2, series_total_usd: 1.2, learning_usd: 0.2, all_in_usd: 1.2 }, "a check on its own key is its learning, as its shadow is");
+  const checking = figures({ jobUsd: 1 }, { check: null });
+  assert.deepEqual([checking.series_total_usd, checking.learning_usd, checking.all_in_usd], [null, null, null], "an own-key check at work: unknown, never $0");
   const open = figures({ path: "workflow", jobUsd: 0.1 }, { shadow: null });
   assert.deepEqual([open.series_total_usd, open.learning_usd, open.all_in_usd], [null, null, null], "a shadow at work: unknown, never $0");
   const bound = figures({ cost: "at_most", jobUsd: null });
@@ -99,8 +109,23 @@ test("summarize: a compile's spend sits on its revision whether or not a record 
   assert.equal(bare.figures.get("r3").learning_usd, 0.35);
 });
 
+test("summarize: a check's replays on a run's own key are that run's learning, never their revision's: the run's check_usd, learning_usd and all-in carry them, the revision's check does not, and the sums still meet the booked total", () => {
+  const minute = (i) => Date.UTC(2026, 10, 24, 0, i);
+  const keyed = { path: "replay", workflow: "answer", workflow_digest: C, replay: { of: "r1", paid_by: "r2", outcome: "answered" } };
+  const own = [record(endOf({ id: "keyed-1", startedAt: minute(8), costUsd: 0.15, metrics: keyed })), record(endOf({ id: "keyed-2", startedAt: minute(9), costUsd: 0.05, metrics: keyed }))];
+  const out = summarize({ ...SERIES, rows: [...SERIES.rows, ...own.map((one) => one.row)], spend: [...SERIES.spend, ...own.flatMap((one) => one.spend)], revisions: [] });
+  assert.deepEqual(out.bill.revisions.map((one) => [one.digest, one.compile_usd, one.check_usd]), [[C, 0.3, 0.3]], "the revision's check is the server's replays alone");
+  const r2 = out.figures.get("r2");
+  assert.deepEqual([r2.check_usd, r2.learning_usd, r2.all_in_usd, r2.series_learning_usd], [0.2, 0.2, 1.2, 0.5], "r2's own-key check is its learning");
+  const series = out.runs.find((run) => run.run_id === "r2");
+  assert.deepEqual([series.check_usd, series.learning_usd, series.total_usd], [0.2, 0.5, 1.5], "and its series row's");
+  assert.deepEqual(out.runs.filter((run) => run.run_id.startsWith("keyed-")), [], "like a shadow, no run of the series: counted once, on r2");
+  assert.equal(out.bill.booked_usd, 3.15);
+  const carried = [...out.figures.values()].reduce((total, one) => total + Math.round(one.all_in_usd * 1e6), 0);
+  assert.equal(carried + Math.round(out.bill.unattributed_usd * 1e6), Math.round(out.bill.booked_usd * 1e6), "Σ all_in + unattributed = booked");
+});
+
 test("pastRunsOf: the by-hand side is the job's own cost of the agent's runs on its own path among the same runs as the served side: its newest PAST_RUNS on no named disk since its learning's reset", () => {
-  assert.equal(typeof PAST_RUNS, "number");
   const minute = (i) => Date.UTC(2026, 10, 24, 0, i);
   const served = { path: "workflow", workflow: "answer", workflow_digest: C };
   // [id, minute, end, disk]: a run before the reset, one whose job is $1 and its compile turn $0.30, one on a named disk,
@@ -134,16 +159,47 @@ test("pastRunsOf: the window is the newest PAST_RUNS runs on no named disk: an o
   assert.deepEqual(past.by_hand, { runs: PAST_RUNS, mean_usd: 1 }, "the oldest, out of the window, is left out of the by-hand side too");
 });
 
+test("pastRunsOf: a served run cut at its cap reads at its bound on the served side, so a workflow whose runs keep hitting their caps stops; the by-hand side stays exact", () => {
+  const served = { path: "workflow", workflow: "answer", workflow_digest: C };
+  // Two runs by hand at $1 and one cut at a $9 bound, then 10 served: 3 cut at a $5 bound, 7 at $0.10.
+  const ends = [
+    { id: "h1", costUsd: 1 }, { id: "h2", costUsd: 1 }, { id: "h3", costAtMostUsd: 9 },
+    ...Array.from({ length: 10 }, (_, i) => ({ id: `s${i}`, metrics: served, ...(i < 3 ? { costAtMostUsd: 5 } : { costUsd: 0.1 }) })),
+  ].map((end, at) => ({ ...end, startedAt: at }));
+  const out = summarize({ rows: ends.map((end) => record(endOf(end)).row), spend: [], shadows: new Map(), revisions: [], compileAfter: 2 });
+  const listed = ends.map((end) => ({ id: end.id, startedAt: end.startedAt, disk: null, costAtMostUsd: end.costAtMostUsd ?? null, metrics: end.metrics ?? { path: "agent" } })).reverse();
+  const past = pastRunsOf(out, listed, () => true);
+  assert.deepEqual([past.by_hand, past.by_hand_unknown], [{ runs: 2, mean_usd: 1 }, 1], "by hand exact: the bound left out and counted");
+  assert.deepEqual(costLineOf(past, "answer", C).served, { runs: 10, mean_usd: 1.57 }, "the 3 cut runs at their $5 bound");
+  assert.deepEqual(workflowCostsOf(past).map((one) => one.state), ["needs_revision"]);
+});
+
+test("pastRunsOf: a served run cut at its cap whose shadow is at work is unknown on the served side, left out of its mean and counted, as any run of unknown cost", () => {
+  const served = { path: "workflow", workflow: "answer", workflow_digest: C };
+  // One run by hand at $1, 10 served at $0.10, then the newest served run cut at a $5 bound with its audit's shadow at work.
+  const ends = [
+    { id: "h1", costUsd: 1 },
+    ...Array.from({ length: 11 }, (_, i) => ({ id: `s${String(i).padStart(2, "0")}`, metrics: served, ...(i === 10 ? { costAtMostUsd: 5 } : { costUsd: 0.1 }) })),
+  ].map((end, at) => ({ ...end, startedAt: at }));
+  const out = summarize({ rows: ends.map((end) => record(endOf(end)).row), spend: [], shadows: new Map([["s10", "open"]]), revisions: [], compileAfter: 2 });
+  const listed = ends.map((end) => ({ id: end.id, startedAt: end.startedAt, disk: null, costAtMostUsd: end.costAtMostUsd ?? null, metrics: end.metrics ?? { path: "agent" } })).reverse();
+  const line = costLineOf(pastRunsOf(out, listed, () => true), "answer", C);
+  assert.deepEqual([line.served, line.unknown_runs], [{ runs: 10, mean_usd: 0.1 }, 1], "the cut run with its shadow at work: unknown, left out and counted");
+});
+
 const LEARNS = { input: { content: "What is 1 plus 41?" }, title: "t", place: { mode: "runner" }, learning: { given: [], seed: "a".repeat(40), section: "", seedNotes: 0, workflows: ["answer"] } };
 
 test("GET /agents/{id}/learning/cost and GET /runs/{id} read one ledger: each run's job $ and learning parts agree, and every run's all-in and the unattributed are the booked total", async (t) => {
   // No runner: each run is ended in the store as a runner ends it, with the metrics and kept round its end writes.
-  const { api, store, baseUrl } = await serve(t, { learning: "on", runner: false });
+  const { api, data, baseUrl } = await serve(t, { learning: "on", runner: false });
+  // The test's own store handle on an injected clock, a second on it a run: the series orders by start.
+  const clock = { now: Date.now() };
+  const store = await openStore({ dataDir: data, role: "runner", now: () => clock.now });
+  t.after(() => store.close());
   assert.equal((await api("POST", "/agents", agent("source", { learning: { audit_every: 1 } }))).status, 201);
   const revisionId = (await store.agents.get("source")).currentRevision;
   const end = async (id, costUsd, metrics, { body = LEARNS, kept } = {}) => {
-    // A run a few milliseconds after the one before: the series orders by start.
-    await new Promise((resolve) => setTimeout(resolve, 5));
+    clock.now += 1_000;
     await store.runs.create({ id, agentId: "source", revisionId }, { body });
     const claim = await store.claim(id, "runner-a", { leaseMs: 60_000 });
     await store.runs.update(claim, { state: "ended", costUsd, metrics }, kept ? { also: [{ table: "learning_proposals", row: { turn: {}, proposal: kept } }] } : undefined);
@@ -153,7 +209,7 @@ test("GET /agents/{id}/learning/cost and GET /runs/{id} read one ledger: each ru
   await end("run-02", 1.3, { path: "agent" }, { kept: round(1, 0.3, { compiled: { workflow: "answer", digest: C } }).proposal });
   await end("replay-1", 0.3, { ...served, path: "replay", replay: { of: "run-01", outcome: "answered" } }, { body: { ...LEARNS, replay: { of: "run-01", workflow: "answer", digest: C } } });
   const check = { compile_after: 2, agree_min: 0.8, alone_min: 0.7, attempt: 1, n: 1, agreed: 1, alone: 1, of: ["run-01"] };
-  await store.settings.put(promotionsKey("source"), { v: 1, items: [{ workflow: "answer", digest: C, at: new Date().toISOString(), decided: "promote", reason: "checked: promoted", check }] });
+  await putPromotions(store, "source", [{ workflow: "answer", digest: C, at: new Date().toISOString(), decided: "promote", reason: "checked: promoted", check }]);
   await end("run-03", 0.1, served);
   const audit = { of: "run-03", workflow: "answer", digest: C };
   await end("audit.run-03", 0.05, { path: "audit", audit }, { body: { input: LEARNS.input, title: "t", place: { mode: "runner" }, audit } });

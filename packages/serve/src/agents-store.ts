@@ -112,9 +112,8 @@ function revisionInputOf(definition: Json, files: Record<string, string>): Revis
   // A workflow keeps its approvals too ("never": it runs unattended), so its call nodes are checked with them (runnable.ts,
   // permissionOf with the revision's approvals): a call node on a tool set to ask runs under never, as on main.
   if (isObject(definition.workflow)) return { kind: "workflow", workflow: definition.workflow, ...(definition.approvals === "never" ? { approvals: "never" as const } : {}), ...common, ...capped };
-  // true, false or the loop's numbers (learning-setting.ts), checked by validate.ts and again by the body, read as stored
-  // here: an edit that leaves learning out carries the saved one (agree_on paths a write now refuses included).
-  const learning = definition.learning !== undefined && learningSettingIssue(definition.learning, "learning", true) === undefined ? { learning: definition.learning as LearningSetting } : {};
+  // true, false or the loop's numbers (learning-setting.ts), checked by validate.ts and again by the body.
+  const learning = definition.learning !== undefined && learningSettingIssue(definition.learning, "learning") === undefined ? { learning: definition.learning as LearningSetting } : {};
   return {
     kind: "agentic",
     instructions: definition.instructions as string,
@@ -213,8 +212,9 @@ function packageOf(revision: RevisionRow | null, revisions: readonly RevisionRow
   return null;
 }
 
-/** Every agent here, newest first (its creation, then its id). Archived agents are left out by default. */
-export async function listAgents(store: AgentsStore, options: { archived?: boolean } = {}): Promise<AgentEntry[]> {
+/** Every agent here, newest first (its creation, then its id). Archived agents are left out by default; `workspace`
+ *  keeps that workspace's alone. */
+export async function listAgents(store: AgentsStore, options: { archived?: boolean; workspace?: string } = {}): Promise<AgentEntry[]> {
   const agents = await store.agents.list(options);
   const entries = await Promise.all(agents.map((agent) => getAgent(store, agent.id)));
   return (entries.filter((entry): entry is AgentEntry => entry !== null))
@@ -227,7 +227,7 @@ export async function listAgents(store: AgentsStore, options: { archived?: boole
 export async function createAgent(
   store: AgentsStore,
   { definition, skills = {}, note }: DefinitionBody,
-  options: { check?: SaveCheck; fresh?: { place: RevisionPlace; tools: readonly string[] }; template?: TemplatePackage } = {},
+  options: { check?: SaveCheck; fresh?: { place: RevisionPlace; tools: readonly string[] }; template?: TemplatePackage; workspace?: string } = {},
 ): Promise<AgentEntry> {
   const given = typeof definition.id === "string" ? definition.id : undefined;
   if (given !== undefined && !ID_PATTERN.test(given)) throw invalid([{ field: "definition.id", reason: "invalid", message: `definition.id does not match ${ID_PATTERN.source}` }]);
@@ -244,7 +244,7 @@ export async function createAgent(
   const id = given ?? uuidv7();
   const name = definition.name as string;
   try {
-    await store.agents.create({ id, name, ...(typeof definition.description === "string" ? { description: definition.description } : {}) }, revision);
+    await store.agents.create({ id, name, ...(typeof definition.description === "string" ? { description: definition.description } : {}), ...(options.workspace !== undefined ? { workspace: options.workspace } : {}) }, revision);
   } catch (error) {
     if (error instanceof StoreConstraint && given !== undefined) throw new ApiError("agent_exists", `an agent ${given} exists here`);
     storeError(error);
@@ -351,8 +351,9 @@ export async function commitAgent(
 }
 
 /** The revision an edit makes on `entry`'s current one: what the edit leaves out keeps the current revision's, its skill
- *  files, harness, place, learning switch and default cap. Absent here is unchanged, not the default. */
-function editOn(entry: AgentEntry, definition: Json, skills: Record<string, string> | undefined, note: string | undefined, fromPackage = false): NewRevision & { note?: string } {
+ *  files, harness, place, learning switch and default cap. Absent here is unchanged, not the default. An apply's plan
+ *  builds an update's revision with it too (server.ts planTemplate), as the update's commit does. */
+export function editOn(entry: AgentEntry, definition: Json, skills: Record<string, string> | undefined, note: string | undefined, fromPackage = false): NewRevision & { note?: string } {
   const current = entry.revision;
   const currentBody = (current?.body ?? {}) as Partial<AgenticBody & WorkflowBody>;
   let files = skills;
@@ -465,12 +466,16 @@ export function definitionOf(agent: AgentRow, revision: RevisionRow, version: nu
   };
 }
 
+/** An agent view's `learning`, for an agentic agent that asks to learn: on this server, with how many learned items wait
+ *  for its owner's OK where the count was read; or not, and why (server.ts learningOfAgent). */
+export type AgentLearningView = { on: true; pending?: number } | { on: false; reason: "learning_off"; message: string };
+
 /** The agent as the contract shows it, with its current revision, its saved sign-ins (never a ref) and its run counts
  *  (E3's, passed in). `origin`: where its console page is. */
 export function agentView(
   entry: AgentEntry,
   origin: string,
-  extra: { nativeStatus?: import("./native/types.js").NativeBinding; signIns?: readonly object[]; learning?: { pending: number }; runs?: { count: number; live: number }; ownComputer?: Record<string, unknown> | null } = {},
+  extra: { nativeStatus?: import("./native/types.js").NativeBinding; signIns?: readonly object[]; learning?: AgentLearningView; runs?: { count: number; live: number }; ownComputer?: Record<string, unknown> | null } = {},
 ) {
   const { agent, revision } = entry;
   const body = (revision?.body ?? {}) as Body;

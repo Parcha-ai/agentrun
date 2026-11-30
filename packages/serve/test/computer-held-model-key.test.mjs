@@ -3,7 +3,8 @@
 // Its create is not refused for that: a benchmark's held run only calls the computer and lets it go, and never needs the
 // model. The words the create would have said ride the run's launch (hold.refused): its start and every message are
 // refused in them (409 agent_not_runnable), and its computer still takes calls until the release or the hold's lapse.
-// Any other blocker still refuses the create, and so does a model gateway with no key here (422 model_key_required).
+// Any other blocker still refuses the create. On a model gateway with no key here it makes no model call, so it needs no
+// key, and a key handed with it is refused as never used.
 // The create resolves no model for such a run: its launch pins none.
 //
 // Its claim chooses no model and reads no key, on pi (adapter-run-spec.ts) and on every CLI harness (cli-run-spec.ts):
@@ -27,7 +28,7 @@ import { BACKGROUND_CONTEXT as ctx } from "@earendil-works/chord/context";
 import { createModels } from "@earendil-works/pi-ai/models";
 import { createRegistry, Harness } from "@earendil-works/pi-durable";
 import { readBackOf } from "@parcha/agentrun-computer";
-import { GATEWAY_KEY_ENV, MODEL_KEYS } from "../dist/model.js";
+import { FAUX_ENV, FAUX_PROVIDER, GATEWAY_KEY_ENV, MODEL_KEYS } from "../dist/model.js";
 import { specFor } from "./runner-spec-support.mjs";
 import { agent, scratch, serve, withEnv } from "./support.mjs";
 import { fakeComputer } from "./workspace-fake-computer.mjs";
@@ -35,18 +36,26 @@ import { fakeComputer } from "./workspace-fake-computer.mjs";
 const { message, prepareLaunch } = await import("../dist/runs-over-store.js");
 const { openFeedbackRound } = await import("../dist/runner/feedback-round.js");
 const { journalHeld } = await import("../dist/runner/held-run.js");
-const { heldIn } = await import("../dist/computer-held.js");
+const { heldIn, HOLD_MINUTES } = await import("../dist/computer-held.js");
 const { CALL_KIND } = await import("../dist/computer-channel.js");
 const { ApiError } = await import("../dist/errors.js");
 const { routeOf } = await import("../dist/runner/model-route.js");
 const { heldRefusedRoute } = await import("../dist/runner/adapter-run-spec.js");
 const { cliRunSpecFromLaunch } = await import("../dist/runner/cli-run-spec.js");
-const { claimSecrets, MODEL_KEY_NAMES } = await import("../dist/runner/claim-secrets.js");
-const { childLoops, heldFor } = await import("../dist/runner/run-child-host.js");
-const { launchBody } = await import("../dist/run-launch.js");
+const { claimSecrets, MODEL_KEY_NAMES, subagentTierKeys, tierModelKeys } = await import("../dist/runner/claim-secrets.js");
+const { sdkCompileEnv } = await import("../dist/runner/harness-loops.js");
+const { childLoops, heldFor, LOGIN_MACHINE_NEEDS_SERVER_USER, staysInRunner } = await import("../dist/runner/run-child-host.js");
+const { cursorOptions } = await import("../dist/harness-table.js");
+const { cursorFacts } = await import("@parcha/agentrun-harness-acp");
+const { DATA_ENV } = await import("../dist/files.js");
+const { setHeld } = await import("../dist/runner/held.js");
+const { heldRedactor, keepText } = await import("../dist/runner/redact.js");
+const { settingFor } = await import("../dist/claude-login.js");
+const { launchBody, readLaunchBody } = await import("../dist/run-launch.js");
+const { heldRoute } = await import("../dist/computer-held-routes.js");
 const { saveGateway } = await import("../dist/model-gateway.js");
 const { claudeOf, codexOf, opencodeOf, CODEX_STANDIN_ENV, OPENCODE_STANDIN_ENV } = await import("../dist/adapters.js");
-const { openSqliteStore } = await import("../dist/store/index.js");
+const { openSqliteStore, sealMcpCredential } = await import("../dist/store/index.js");
 const { blockersOf } = await import("../dist/runnable.js");
 const { startModelProxy } = await import("@parcha/agentrun-kernel/host");
 
@@ -169,8 +178,10 @@ const loadedSdk = async (version) => ({ sdk: { query() {} }, sdkVersion: version
 /** A claim of an opencode run of the revision model `openai/gpt-6.1-sol` on a runner with no model key, its spec built as
  *  the runner builds a CLI harness's (cli-run-spec.ts cliRunSpecFromLaunch) on the opencode stand-in and no computer (a
  *  runner place). `hold`: the launch's; `extra`: more of its launch (a replay's); `host`: more of the runner's environment,
- *  the runner's model route (`routeOf`, which a CLI run's own model never takes), and `watch`, given the runner's store
- *  before the spec is built. Resolves to the spec; rejects as the claim fails. */
+ *  and the runner's model route (`routeOf`, which a CLI run's own model never takes); `host.body`, more of the revision's
+ *  body (its grants), `host.mcpPin`, the pin its save made, `host.before`, called with the server's store before the run
+ *  is made (a test saves an MCP server there), and `host.watch`, given the runner's store before the spec is built (a
+ *  test watches its reads there). Resolves to the spec; rejects as the claim fails. */
 async function cliClaim(t, hold, extra = {}, host = {}) {
   const dir = mkdtempSync(join(process.env.TMPDIR ?? tmpdir(), "held-model-key-cli-"));
   const server = await openSqliteStore({ dataDir: dir, role: "server" });
@@ -184,7 +195,8 @@ async function cliClaim(t, hold, extra = {}, host = {}) {
     await server.close().catch(() => {});
     rmSync(dir, { recursive: true, force: true });
   });
-  await server.agents.create({ id: "agent-1", name: "Agent" }, { id: "rev-1", kind: "agentic", body: { instructions: "Answer.", harness: "opencode", model: "openai/gpt-6.1-sol", tools: ["read"] } });
+  await host.before?.(server);
+  await server.agents.create({ id: "agent-1", name: "Agent" }, { id: "rev-1", kind: "agentic", body: { instructions: "Answer.", harness: "opencode", model: "openai/gpt-6.1-sol", tools: ["read"], ...host.body }, ...(host.mcpPin ? { mcpPin: host.mcpPin } : {}) });
   const launch = { input: { content: "Do the task." }, title: "t", place: { mode: "runner" }, harness: "opencode", ...(hold ? { hold } : {}), ...extra };
   await server.runs.create({ id: "run-1", agentId: "agent-1", revisionId: "rev-1" }, { body: launch });
   await server.flush?.();
@@ -193,9 +205,14 @@ async function cliClaim(t, hold, extra = {}, host = {}) {
   let models = createModels();
   harness = await Harness.open(store.journal(claim), { models: () => models, registry, onReport: () => {} }, ctx);
   const env = { ...host.env, [OPENCODE_STANDIN_ENV]: JSON.stringify({ command: process.execPath, args: [] }), PATH: process.env.PATH };
-  const deps = { env, data: dir, journal: (c) => store.journal(c), store, sealKey: SEAL_KEY, routeOf: host.routeOf ?? (async () => assert.fail("a CLI run takes no pi route")), computerForClaim: async () => ({ release: async () => {} }) };
+  // A run's own process (`host.runner`: its runner's answers, held.ts) holds no seal key and asks its runner instead.
+  if (host.runner) {
+    setHeld(host.runner);
+    t.after(() => setHeld(undefined));
+  }
+  const deps = { env, data: dir, journal: (c) => store.journal(c), store, sealKey: host.runner ? undefined : SEAL_KEY, routeOf: host.routeOf ?? (async () => assert.fail("a CLI run takes no pi route")), computerForClaim: async () => ({ release: async () => {} }) };
   host.watch?.(store);
-  built = await cliRunSpecFromLaunch(launch, { harness, registry, setModels: (given) => (models = given) }, deps, claim);
+  built = await cliRunSpecFromLaunch(launch, { redact: heldRedactor((text) => text), harness, registry, setModels: (given) => (models = given) }, deps, claim);
   return built;
 }
 
@@ -357,45 +374,44 @@ test("create (prepareLaunch): a held run whose model was refused resolves no mod
   assert.equal(held.launch.hold?.refused, undefined, "its hold carries no refusal");
 });
 
-test("served, a model gateway with no key here: a held run whose model was refused at its create is still refused 422 model_key_required, in the words any run there gets, and no computer is opened", async (t) => {
+test("served, a model gateway with no key here: a held run whose model was refused at its create opens with no key, and one handed a key is refused as never used", async (t) => {
   const seam = claimSeam();
   // A gateway on loopback that nothing listens on: nothing here asks it. No price is set, so its model has none.
   withEnv(t, {}, ["AGENT_MODEL_PRICE"]);
   const { api } = await keylessServer(t, seam, { AGENT_MODEL_BASE_URL: "http://127.0.0.1:9" });
   assert.equal((await api("POST", "/agents", agent("gw", { model: "agent-model/not-a-catalog-model", computer: SANDBOX }))).status, 201, "the gateway agent saves");
   const input = { content: "Do the task." };
-  const wordsOf = (error) => ({ code: error?.code, message: error?.message, fields: error?.fields });
 
-  // The words: a held run whose model is fine (uncapped, the gateway's model runs unpriced) is refused for the key alone.
+  // A held run whose model is fine (uncapped, the gateway's model runs unpriced) is refused for the key alone.
   const fine = await api("POST", "/agents/gw/runs", { input, hold: true });
   assert.deepEqual([fine.status, fine.body.error?.code], [422, "model_key_required"], `a held run on a gateway with no key is refused at its create: ${JSON.stringify(fine.body)}`);
   // Under a cap the gateway's model has no price: a model blocker. Not held, the run check refuses it, as before.
   const unheld = await api("POST", "/agents/gw/runs", { input, max_cost_usd: 1 });
   assert.deepEqual([unheld.status, unheld.body.error?.code], [409, "agent_not_runnable"], `the cap's unpriced model refuses a run that is not held: ${JSON.stringify(unheld.body)}`);
   assert.match(unheld.body.error.message, /has no price here/, "the refusal is the model's");
-  // Held, that refusal is deferred and the launch pins no model; its revision's model still keys it: 422, as above.
+  // Held, that refusal is deferred and the launch pins no model: the run makes no model call, so it needs no key and opens.
   const refused = await api("POST", "/agents/gw/runs", { input, hold: true, max_cost_usd: 1 });
-  assert.deepEqual([refused.status, refused.body.error?.code], [422, "model_key_required"], `a held run whose model was refused at its create is still refused 422 model_key_required on a gateway with no key: ${JSON.stringify(refused.body)}`);
-  assert.deepEqual(wordsOf(refused.body.error), wordsOf(fine.body.error), "in the same words and fields any run there gets");
-  assert.deepEqual((await api("GET", "/agents/gw/runs")).body.runs, [], "no run was made");
-  assert.equal(seam.count.opened, 0, "no computer was opened for it");
-
-  // Handed a model key, the same held run opens: the key fits the gateway its revision's model goes to. A message to it,
-  // with a key too, is refused in its create's words, never first for the key (its launch pins no model to check it on).
-  const keyed = await api("POST", "/agents/gw/runs", { input, hold: true, max_cost_usd: 1, model_key: GATEWAY_KEY });
-  assert.equal(keyed.status, 202, `a held run handed a key for the gateway opens: ${JSON.stringify(keyed.body)}`);
+  assert.equal(refused.status, 202, `a held run whose model was refused at its create opens on a gateway with no key: ${JSON.stringify(refused.body)}`);
   await seam.claimed;
   // The claim asked for its computer; the owner's call goes through its runner, so its answer comes once the hold is up.
-  const call = await api("POST", `/runs/${keyed.body.run_id}/computer/call`, { method: "files.list", params: { path: "/workspace" } });
-  await withRunRead(api, keyed.body.run_id, () => assert.deepEqual([call.status, call.body.ok], [200, true], `the owner's call reaches the held computer: ${JSON.stringify(call.body)}`));
-  const sent = await api("POST", `/runs/${keyed.body.run_id}/messages`, { content: "Go on.", model_key: GATEWAY_KEY });
-  await withRunRead(api, keyed.body.run_id, () => {
+  const call = await api("POST", `/runs/${refused.body.run_id}/computer/call`, { method: "files.list", params: { path: "/workspace" } });
+  await withRunRead(api, refused.body.run_id, () => assert.deepEqual([call.status, call.body.ok], [200, true], `the owner's call reaches the held computer: ${JSON.stringify(call.body)}`));
+  // A message to it, with a key, is refused in its create's words, never first for the key.
+  const sent = await api("POST", `/runs/${refused.body.run_id}/messages`, { content: "Go on.", model_key: GATEWAY_KEY });
+  await withRunRead(api, refused.body.run_id, () => {
     assert.deepEqual([sent.status, sent.body.error?.code], [409, "agent_not_runnable"], `a message with a key to a held run whose model was refused is refused as its start is: ${JSON.stringify(sent.body)}`);
     assert.equal(sent.body.error.message, unheld.body.error.message, "in the words its create would have given");
   });
-  const release = await api("POST", `/runs/${keyed.body.run_id}/computer/release`, {});
-  await withRunRead(api, keyed.body.run_id, () => assert.deepEqual([release.status, release.body], [200, { held: { state: "released" } }], `its release lets the computer go: ${JSON.stringify(release.body)}`));
+  const release = await api("POST", `/runs/${refused.body.run_id}/computer/release`, {});
+  await withRunRead(api, refused.body.run_id, () => assert.deepEqual([release.status, release.body], [200, { held: { state: "released" } }], `its release lets the computer go: ${JSON.stringify(release.body)}`));
   await seam.released;
+
+  // Handed a model key, the same held run is refused at its create: its launch pins no model, so the key would never be used.
+  const keyed = await api("POST", "/agents/gw/runs", { input, hold: true, max_cost_usd: 1, model_key: GATEWAY_KEY });
+  assert.deepEqual([keyed.status, keyed.body.error?.code, keyed.body.error?.fields?.[0]?.field], [422, "input_invalid", "model_key"], `a held run whose model was refused, handed a model key, is refused for it: ${JSON.stringify(keyed.body)}`);
+  assert.match(keyed.body.error.message, /so its model key would never be used/, "as a key never used");
+  assert.deepEqual((await api("GET", "/agents/gw/runs")).body.runs.map((run) => run.run_id), [refused.body.run_id], "no run was made for it");
+  assert.equal(seam.count.opened, 1, "and no computer was opened for it");
 });
 
 test("a message to a held run its model kept from running is refused in its create's words, whatever the run's state, a trigger's too, and nothing is sent or opened again", async () => {
@@ -407,6 +423,49 @@ test("a message to a held run its model kept from running is refused in its crea
   await assert.rejects(message(store, moment(), "Go on."), refused, "while it waits for its start: a message would be its first turn");
   await assert.rejects(message(store, moment({ terminal: true, terminalKind: "completed" }), "Go on."), refused, "once it ended: a message would open it again (steerOrReopen)");
   await assert.rejects(message(store, moment(), "Go on.", { answers: false, queue: async () => assert.fail("a trigger's steer is never queued") }), refused, "a trigger's message_run (trigger-targets.ts), through the same message()");
+});
+
+test("a launch row whose hold.refused can't be read (corrupt, or written by another version) is still held: its start and messages are refused, and its claim is laid no model key", async () => {
+  // Each a refusal no reader can use: not an object, and one short of the fields a refusal carries. Its words are never
+  // echoed: a row is not a place to read from, and what it holds may not be words at all.
+  const RAW = "not-a-secret-raw-refusal";
+  for (const refusedRow of [RAW, { message: 42, note: RAW }, { message: RAW, fields: "none", details: {} }]) {
+    const body = { input: { content: "Do the task." }, title: "t", place: { mode: "runner" }, hold: { minutes: 5, refused: refusedRow } };
+    const what = JSON.stringify(refusedRow);
+    const read = readLaunchBody(body);
+    assert.ok(read?.hold?.refused, `a hold.refused that can't be read is a refusal still, never none: ${what}`);
+    assert.match(read.hold.refused.message, /hold\.refused/, `its words name the field that can't be read: ${what}`);
+    assert.ok(!read.hold.refused.message.includes(RAW) && !JSON.stringify(read.hold.refused).includes(RAW), `and never what it holds: ${what}`);
+    const store = { runners: { live: async () => [] }, runs: { launch: async () => ({ body }) } };
+    const notRunnable = (error) => error instanceof ApiError && error.code === "agent_not_runnable" && !error.message.includes(RAW);
+    await assert.rejects(heldRoute("startRun", "run-1", {}, store), notRunnable, `its start is refused: ${what}`);
+    const moment = { id: "run-1", agentId: "agent-1", kind: "agentic", harness: "pi", cancelled: false, terminal: false, working: false, awaitingAnswer: false, steers: true, paused: false };
+    await assert.rejects(message(store, moment, "Go on."), notRunnable, `and a message is: ${what}`);
+    const deps = { store: { sealedKeys: { get: async () => undefined }, settings: { get: async () => undefined } }, env: { OPENROUTER_API_KEY: HOST_MODEL_KEY } };
+    const claimed = await claimSecrets(deps, { kind: "agentic", body: { model: MODEL, tools: [] } }, read);
+    assert.equal(claimed.OPENROUTER_API_KEY, undefined, `its claim is laid no model key: ${what}`);
+  }
+});
+
+test("a launch row whose hold.minutes isn't a number keeps its hold and its refused: its start and messages are refused, and its claim is laid no model key", async () => {
+  // A corrupt row's minutes (a string, null, none at all) is no reason to drop the hold: read as not held, the run would
+  // start and its claim open the keys its model was refused for. It waits the default minutes instead.
+  for (const minutesRow of [{ minutes: "5" }, { minutes: null }, {}]) {
+    const body = { input: { content: "Do the task." }, title: "t", place: { mode: "runner" }, hold: { ...minutesRow, refused: REFUSAL } };
+    const what = JSON.stringify(minutesRow);
+    const read = readLaunchBody(body);
+    assert.ok(read?.hold, `a hold whose minutes can't be read is a hold still: ${what}`);
+    assert.equal(read.hold.minutes, HOLD_MINUTES, `it waits the default minutes: ${what}`);
+    assert.deepEqual(read.hold.refused, REFUSAL, `and keeps its refused: ${what}`);
+    const store = { runners: { live: async () => [] }, runs: { launch: async () => ({ body }) } };
+    const notRunnable = (error) => error instanceof ApiError && error.code === "agent_not_runnable";
+    await assert.rejects(heldRoute("startRun", "run-1", {}, store), notRunnable, `its start is refused: ${what}`);
+    const moment = { id: "run-1", agentId: "agent-1", kind: "agentic", harness: "pi", cancelled: false, terminal: false, working: false, awaitingAnswer: false, steers: true, paused: false };
+    await assert.rejects(message(store, moment, "Go on."), notRunnable, `and a message is: ${what}`);
+    const deps = { store: { sealedKeys: { get: async () => undefined }, settings: { get: async () => undefined } }, env: { OPENROUTER_API_KEY: HOST_MODEL_KEY } };
+    const claimed = await claimSecrets(deps, { kind: "agentic", body: { model: MODEL, tools: [] } }, read);
+    assert.equal(claimed.OPENROUTER_API_KEY, undefined, `its claim is laid no model key: ${what}`);
+  }
 });
 
 test("a grade's feedback round never opens a held run its model kept from running", async () => {
@@ -505,6 +564,66 @@ test("claim secrets (claimSecrets): a held run its model kept from running is la
   assert.equal(held.PARALLEL_API_KEY, HOST_TOOL_KEY, "its tool's key is laid as any claim's is");
 });
 
+test("claim secrets (claimSecrets) on a runner holding the seal key: a run that sends no model key (held, on a --faux runner, faux-pinned) opens no saved model key at all, not one it then drops; the same run off faux, unpinned and not held opens its model's", async () => {
+  // The store's saved keys, as a runner reads them: each read is a sealed key opened with the seal key, if saved. None is
+  // saved here, so each read is counted by name and nothing is opened.
+  const reads = [];
+  const depsOn = (env) => ({ store: { sealedKeys: { get: async (name) => (reads.push(name), undefined) }, settings: { get: async () => undefined } }, sealKey: Buffer.alloc(32, 7), env });
+  const revision = { kind: "agentic", body: { model: MODEL, tools: ["web_search"] } };
+  const plane = { web_search: "parallel", web_fetch: "parallel" };
+  await claimSecrets(depsOn({}), revision, { plane });
+  assert.ok(reads.includes("OPENROUTER_API_KEY"), `a claim of the run off faux, unpinned and not held, reads its model's saved key: ${JSON.stringify(reads)}`);
+  // Each run that sends no model key (claim-secrets.ts sendsNoModelKey), as the runner's env and the launch's own fields.
+  const opened = {};
+  for (const [where, env, own] of [
+    ["held, its model kept from running", {}, { hold: { minutes: 5, refused: REFUSAL } }],
+    ["on a --faux runner", { [FAUX_ENV]: "1" }, {}],
+    ["faux-pinned on a runner off faux", {}, { model: { provider: FAUX_PROVIDER, modelId: "faux-1" } }],
+  ]) {
+    reads.length = 0;
+    await claimSecrets(depsOn(env), revision, { plane, ...own });
+    opened[where] = reads.filter((name) => MODEL_KEY_NAMES.includes(name));
+    assert.ok(reads.includes("PARALLEL_API_KEY"), `${where}: its tool's saved key is read as any claim's is: ${JSON.stringify(reads)}`);
+  }
+  assert.deepEqual(opened, { "held, its model kept from running": [], "on a --faux runner": [], "faux-pinned on a runner off faux": [] }, "a run that sends no model key reads no saved model key");
+});
+
+test("tier keys (tierModelKeys, subagentTierKeys) on a runner holding the seal key: on a --faux runner, where every tier's model is the faux model, they open no saved key at all; off faux they open the tiers' models' keys", async () => {
+  // Each saved key the runner would open, counted by name; none is saved, so nothing is opened.
+  const reads = [];
+  const depsOn = (env) => ({ store: { sealedKeys: { get: async (name) => (reads.push(name), undefined) }, settings: { get: async () => undefined } }, sealKey: Buffer.alloc(32, 7), env });
+  const host = { AGENT_MODEL_FAST: "openrouter/anthropic/claude-haiku-5.5" };
+  const calls = [
+    ["tierModelKeys", (env) => tierModelKeys(depsOn(env), ["fast"])],
+    ["subagentTierKeys", (env) => subagentTierKeys(depsOn(env), ["fast"], { fast: "openrouter/anthropic/claude-haiku-5.5" })],
+  ];
+  const off = {};
+  const faux = {};
+  for (const [what, call] of calls) {
+    reads.length = 0;
+    await call(host);
+    off[what] = reads.includes("OPENROUTER_API_KEY");
+    reads.length = 0;
+    await call({ ...host, [FAUX_ENV]: "1" });
+    faux[what] = [...reads];
+  }
+  assert.deepEqual(off, { tierModelKeys: true, subagentTierKeys: true }, "off faux, a tier's model's saved key is read");
+  assert.deepEqual(faux, { tierModelKeys: [], subagentTierKeys: [] }, "on a --faux runner no saved key is read for a tier");
+});
+
+test("an SDK run's compile turn (sdkCompileEnv) on a --faux runner, whose model is the faux model, opens no saved key and is not skipped for want of a gateway key; off faux it opens the saved model keys, and with none it is skipped", async () => {
+  const reads = [];
+  const depsOn = (env) => ({ store: { sealedKeys: { get: async (name) => (reads.push(name), undefined) }, settings: { get: async () => undefined } }, sealKey: Buffer.alloc(32, 7), env });
+  const claim = { runId: "run-1", turn: 1, attempt: 1 };
+  const gateway = { AGENT_MODEL_BASE_URL: "https://gateway.invalid/v1" };
+  const off = await sdkCompileEnv(depsOn(gateway), claim);
+  assert.ok(reads.includes(GATEWAY_KEY_ENV), `off faux, the compile turn reads the saved gateway key: ${JSON.stringify(reads)}`);
+  assert.match(off.off ?? "", /compile turn is skipped/, "off faux, with no gateway key held, the compile turn is skipped in words");
+  reads.length = 0;
+  const faux = await sdkCompileEnv(depsOn({ ...gateway, [FAUX_ENV]: "1" }), claim);
+  assert.deepEqual({ reads, off: faux.off }, { reads: [], off: undefined }, "on a --faux runner no saved key is read and the turn goes on, on the faux model");
+});
+
 /** A gateway's key saved in the console (model-gateway.ts saveGateway), a test's: never a real one. */
 const SAVED_GATEWAY_KEY = "not-a-secret-held-saved-gateway-key";
 /** A run's process as a test's stand-in: it writes the names of the keys its runner handed it on fd 3 (secrets.ts
@@ -525,8 +644,8 @@ pipe.on("end", () => {
 /** The names of the keys a runner that starts each claim in a process of its own (run-child-host.ts childLoops) hands a
  *  pi run of MODEL on its process's key pipe, read by the stand-in above, which exits once it wrote them (so the claim
  *  ends failed: its process ended before its loop did). `env`: the runner's; `hold`: the launch's; `before`: what the
- *  server saved first (a model gateway). */
-async function handedNames(t, { env = {}, hold, before } = {}) {
+ *  server saved first (a model gateway); `harness` and `body`: the run's harness and more of its revision (its model). */
+async function handedNames(t, { env = {}, hold, before, harness = "pi", body = {} } = {}) {
   const dir = mkdtempSync(join(process.env.TMPDIR ?? tmpdir(), "held-model-key-child-"));
   const store = await openSqliteStore({ dataDir: dir, role: "server" });
   t.after(async () => {
@@ -534,14 +653,14 @@ async function handedNames(t, { env = {}, hold, before } = {}) {
     rmSync(dir, { recursive: true, force: true });
   });
   await before?.(store);
-  await store.agents.create({ id: "agent-1", name: "Agent" }, { id: "rev-1", kind: "agentic", body: { instructions: "Answer.", model: MODEL, tools: [] } });
-  await store.runs.create({ id: "run-1", agentId: "agent-1", revisionId: "rev-1" }, { body: launchBody({ input: { content: "Do the task." }, title: "t", place: { mode: "runner" }, harness: "pi", ...(hold ? { hold } : {}) }) });
+  await store.agents.create({ id: "agent-1", name: "Agent" }, { id: "rev-1", kind: "agentic", body: { instructions: "Answer.", model: MODEL, tools: [], ...body } });
+  await store.runs.create({ id: "run-1", agentId: "agent-1", revisionId: "rev-1" }, { body: launchBody({ input: { content: "Do the task." }, title: "t", place: { mode: "runner" }, harness, ...(hold ? { hold } : {}) }) });
   const script = join(dir, "names-of-keys.mjs");
   const out = join(dir, "names.json");
   await writeFile(script, NAMES_OF_KEYS);
   const deps = { store, data: dir, sealKey: SEAL_KEY, env, computerForClaim: async () => assert.fail("the run names no computer") };
   const loop = childLoops({ deps, isolation: { kind: "process", why: "a test's runner" }, log: () => {}, argv: [process.execPath, script, out] })({
-    signal: new AbortController().signal, journal: (claim) => store.journal(claim), flush: async () => {}, delivered: Promise.resolve(),
+    signal: new AbortController().signal, journal: (claim) => store.journal(claim), flush: async () => {}, delivered: Promise.resolve(), redact: heldRedactor((text) => text),
   });
   const claim = await store.claim("run-1", "runner-a", { leaseMs: 60_000 });
   const ended = await loop.start(claim).then(() => undefined, (error) => error);
@@ -572,6 +691,167 @@ test("per-run process (run-child-host), a host with a model key and a saved gate
   assert.deepEqual(held.filter((name) => MODEL_KEY_NAMES.includes(name)), [], "and no model key of the host's: its model runs nowhere");
 });
 
+/** Cursor's own key (harness-table.ts BUILTIN_OWN_KEYS), a test's: never a real one. */
+const CURSOR_KEY_VALUE = "not-a-secret-held-cursor-key";
+/** A Cursor run's revision: Cursor's own default model, on its owner's Cursor key. */
+const CURSOR_BODY = { harness: "cursor", model: "cursor/default" };
+
+test("claim secrets (claimSecrets): a held Cursor run its model kept from running opens no saved CURSOR_API_KEY and is laid none; the same run not held opens it and is laid it", async () => {
+  // The store's saved keys, as a runner holding the seal key reads them: each read counted by name, nothing saved.
+  const reads = [];
+  const sealed = { store: { sealedKeys: { get: async (name) => (reads.push(name), undefined) }, settings: { get: async () => undefined } }, sealKey: SEAL_KEY, env: {} };
+  const revision = { kind: "agentic", body: { ...CURSOR_BODY, tools: [] } };
+  const held = { hold: { minutes: 5, refused: REFUSAL } };
+  await claimSecrets(sealed, revision, {});
+  assert.ok(reads.includes("CURSOR_API_KEY"), `a Cursor claim not held reads Cursor's saved key: ${JSON.stringify(reads)}`);
+  reads.length = 0;
+  await claimSecrets(sealed, revision, held);
+  assert.ok(!reads.includes("CURSOR_API_KEY"), `a held Cursor claim its model kept from running reads no saved CURSOR_API_KEY for the run: ${JSON.stringify(reads)}`);
+  // The key set where AgentRun starts: laid on a claim not held, never on a held one.
+  const started = { store: { sealedKeys: { get: async () => undefined }, settings: { get: async () => undefined } }, env: { CURSOR_API_KEY: CURSOR_KEY_VALUE } };
+  assert.equal((await claimSecrets(started, revision, {})).CURSOR_API_KEY, CURSOR_KEY_VALUE, "a Cursor claim not held is laid its owner's Cursor key, as before");
+  const laid = await claimSecrets(started, revision, held);
+  assert.ok(!Object.getOwnPropertyNames(laid).includes("CURSOR_API_KEY"), "a held Cursor claim its model kept from running is laid no CURSOR_API_KEY: its agent never starts");
+});
+
+test("per-run process (run-child-host), a host with Cursor's key: a held Cursor run its model kept from running is handed no CURSOR_API_KEY on its process's key pipe; the same run not held is handed it", async (t) => {
+  withEnv(t, {}, KEYLESS);
+  const env = { CURSOR_API_KEY: CURSOR_KEY_VALUE };
+  const unheld = await handedNames(t, { env, harness: "cursor", body: CURSOR_BODY });
+  assert.ok(unheld.includes("CURSOR_API_KEY"), `the Cursor run not held is handed its owner's Cursor key, as before: ${JSON.stringify(unheld)}`);
+  const held = await handedNames(t, { env, harness: "cursor", body: CURSOR_BODY, hold: { minutes: 5, refused: REFUSAL } });
+  assert.ok(!held.includes("CURSOR_API_KEY"), `a held Cursor run its model kept from running is handed no CURSOR_API_KEY: ${JSON.stringify(held)}`);
+});
+
+test("Cursor (harness-table cursorOptions), no CURSOR_API_KEY here: a held run its model kept from running is never refused for the key, so its claim holds its computer; the same run not held is refused for it", async (t) => {
+  const options = cursorOptions(cursorFacts);
+  // A data folder with no Cursor release in it: a held recipe gets past the key and stops at the install, which no key fixes.
+  const env = { [DATA_ENV]: await scratch(t) };
+  const launch = { model: "default", env, log: () => {} };
+  await assert.rejects(options.recipe(launch), (error) => (assert.match(error.message, /CURSOR_API_KEY is not set/, error.message), true), "a Cursor run not held is refused for want of its key, as before");
+  const held = await options.recipe({ ...launch, held: true }).then(() => undefined, (error) => error);
+  assert.ok(held === undefined || !held.message.includes("CURSOR_API_KEY"), `a held Cursor run is not refused for the key it never uses: ${held?.message}`);
+  // Where Cursor is pinned for this host, its install is missing; where it is not (a Mac), it is refused before any install is read.
+  assert.ok(held === undefined || /HARNESS_NOT_INSTALLED|ACP_BINARY_UNPINNED/.test(held.message), `with no release installed here, it is refused for the install alone: ${held?.stack}`);
+});
+
+test("per-run process (run-child-host heldFor), Claude login: the runner hands a held run its model kept from running no login and reads none for it, whatever its process asks; the same run not held is handed the login's reader", async (t) => {
+  const dir = mkdtempSync(join(process.env.TMPDIR ?? tmpdir(), "held-model-key-login-"));
+  const data = mkdtempSync(join(process.env.TMPDIR ?? tmpdir(), "held-model-key-login-data-"));
+  const store = await openSqliteStore({ dataDir: dir, role: "server" });
+  t.after(async () => {
+    await store.close().catch(() => {});
+    rmSync(dir, { recursive: true, force: true });
+    rmSync(data, { recursive: true, force: true });
+  });
+  // AgentRun's own login folder, turned on for this machine; each run a user of its own, so a claim goes on the login's token.
+  await store.settings.put("claude_login", settingFor("agentrun", data));
+  const launch = { input: { content: "Do the task." }, title: "t", place: { mode: "runner" }, harness: "claude-agent" };
+  const deps = { store, sealKey: SEAL_KEY, env: {}, data };
+  const { login } = await staysInRunner(deps, "claude-agent", launch, "run-1", { kind: "uid", helper: "/nonexistent/agentrun-runas", first: 0, slots: 1 });
+  assert.ok(login, "the claim read AgentRun's own login");
+  // The claim's read of the login, as the runner hands it down (ClaimReads.login), counted at each read.
+  const seam = (hold) => {
+    const asked = { login: 0 };
+    const reads = { claim: { runId: "run-1", epoch: 1 }, run: { agentId: "agent-1", revisionId: "rev-1", signInHanded: null }, launch: { ...launch, ...hold }, revision: { kind: "agentic", body: { harness: "claude-agent" } }, claimed: {}, get login() { asked.login += 1; return login; } };
+    return { asked, held: heldFor(deps, reads, heldRedactor(keepText), () => {}).held };
+  };
+  const unheld = seam({});
+  assert.equal(typeof (await unheld.held.claudeLogin())?.token, "function", "a run not held is handed the login's reader, as before");
+  assert.ok(unheld.asked.login > 0, "its claim's login was read for it");
+  const held = seam({ hold: { minutes: 5, refused: REFUSAL } });
+  assert.equal(await held.held.claudeLogin(), undefined, "a held run its model kept from running is handed no login, though its process asks: its agent never starts");
+  assert.equal(held.asked.login, 0, "and the runner reads no login for it");
+});
+
+test("per-run process (run-child-host staysInRunner), Claude login: a held run its model kept from running, claimed under users of their own while this machine's own login is on, reads no login and is not refused for it, so it goes on to hold its computer; the same run not held is refused", async (t) => {
+  const dir = mkdtempSync(join(process.env.TMPDIR ?? tmpdir(), "held-model-key-stays-"));
+  const data = mkdtempSync(join(process.env.TMPDIR ?? tmpdir(), "held-model-key-stays-data-"));
+  const store = await openSqliteStore({ dataDir: dir, role: "server" });
+  t.after(async () => {
+    await store.close().catch(() => {});
+    rmSync(dir, { recursive: true, force: true });
+    rmSync(data, { recursive: true, force: true });
+  });
+  // This machine's own login (~/.claude) turned on after the run's create: under users of their own, a claim on it is refused.
+  await store.settings.put("claude_login", settingFor("machine", data));
+  // The login setting's reads (claude-login.ts loginForRun reads it from the store's settings), counted.
+  const reads = [];
+  const settings = { get: async (key) => (key === "claude_login" && reads.push(key), store.settings.get(key)) };
+  const deps = { store: { ...store, settings, runs: store.runs, runners: store.runners }, sealKey: SEAL_KEY, env: {}, data };
+  const users = { kind: "uid", helper: "/nonexistent/agentrun-runas", first: 0, slots: 1 };
+  const launch = { input: { content: "Do the task." }, title: "t", place: { mode: "runner" }, harness: "claude-agent" };
+  await assert.rejects(staysInRunner(deps, "claude-agent", launch, "run-1", users), (error) => (assert.equal(error.message, LOGIN_MACHINE_NEEDS_SERVER_USER), true), "a run not held is refused on this machine's own login, as before");
+  assert.ok(reads.length > 0, "its claim read the login");
+  reads.length = 0;
+  const place = await staysInRunner(deps, "claude-agent", { ...launch, hold: { minutes: 5, refused: REFUSAL } }, "run-2", users)
+    .catch((error) => assert.fail(`a held run its model kept from running is not refused for a login it never uses: ${error.message}`));
+  assert.deepEqual(place, { stays: false, login: undefined }, "it is a process of its own, on no login");
+  assert.deepEqual(reads, [], "and its claim reads no login");
+});
+
+test("CLI (cli-run-spec), Claude login: a held run its model kept from running, in a run's own process, never asks its runner for the login; the same run not held asks", async (t) => {
+  withEnv(t, {}, KEYLESS);
+  // The runner's answers (held.ts), each ask counted by name: learnedFirst's lays no learned workflow, and no other answers
+  // anything.
+  const answers = { learnedFirst: async () => ({ choice: {}, workflows: [] }) };
+  const runner = (asked) => new Proxy(answers, { get: (target, name) => (name === "then" || typeof name !== "string" ? undefined : async (...args) => (asked.push(name), target[name]?.(...args))) });
+  const unheldAsked = [];
+  await cliClaim(t, undefined, {}, { env: { OPENAI_API_KEY: HOST_MODEL_KEY }, runner: runner(unheldAsked) });
+  assert.ok(unheldAsked.includes("claudeLogin"), `a run not held asks its runner whether it goes on the login, as before: ${JSON.stringify(unheldAsked)}`);
+  const heldAsked = [];
+  await cliClaim(t, { minutes: 5, refused: REFUSAL }, {}, { runner: runner(heldAsked) }).catch((error) => assert.fail(`a held run its model kept from running opens its claim in a run's own process: ${error.message}`));
+  assert.ok(!heldAsked.includes("claudeLogin"), `a held run its model kept from running never asks for the login: ${JSON.stringify(heldAsked)}`);
+});
+
+test("CLI (cli-run-spec), Claude login: a run that sends no model key (on a --faux runner, faux-pinned), in a run's own process, never asks its runner for the login; a run on the host's model key asks", async (t) => {
+  withEnv(t, {}, KEYLESS);
+  const answers = { learnedFirst: async () => ({ choice: {}, workflows: [] }) };
+  const runner = (asked) => new Proxy(answers, { get: (target, name) => (name === "then" || typeof name !== "string" ? undefined : async (...args) => (asked.push(name), target[name]?.(...args))) });
+  const keyedAsked = [];
+  await cliClaim(t, undefined, {}, { env: { OPENAI_API_KEY: HOST_MODEL_KEY }, runner: runner(keyedAsked) });
+  assert.ok(keyedAsked.includes("claudeLogin"), `a run on the host's model key asks its runner whether it goes on the login: ${JSON.stringify(keyedAsked)}`);
+  // Each run that sends no model key (claim-secrets.ts sendsNoModelKey) beside a held one: the runner's env, the launch's pin.
+  const asked = {};
+  const fauxModel = fileURLToPath(new URL("./fixtures/faux-model.mjs", import.meta.url));
+  for (const [where, env, own, refused] of [
+    ["on a --faux runner", { [FAUX_ENV]: fauxModel }, {}, /opencode runs OpenAI models; the run's model is faux\//],
+    ["faux-pinned on a runner off faux", {}, { model: { provider: FAUX_PROVIDER, modelId: "faux-1" } }, /faux\/faux-1 is not a model opencode runs here/],
+  ]) {
+    const names = [];
+    // opencode runs no faux model: the claim is refused at its model's choice, which comes after the login's ask, so the
+    // asks counted are all the claim made.
+    await cliClaim(t, undefined, own, { env, runner: runner(names) }).then(
+      () => assert.fail(`${where}: opencode runs no faux model`),
+      (error) => assert.match(error.message, refused, `${where}: its claim reaches its model's choice`),
+    );
+    asked[where] = names.includes("claudeLogin");
+  }
+  assert.deepEqual(asked, { "on a --faux runner": false, "faux-pinned on a runner off faux": false }, "a run that sends no model key never asks for the login");
+});
+
+test("a launch row whose hold is not an object (corrupt, or written by another version) is still held, its model refused: its start and messages are refused, and its claim is laid no model key", async () => {
+  // Read as not held, the run would start and its claim open its model's keys. Its words name the field, never what it holds.
+  const RAW = "not-a-secret-raw-hold";
+  for (const holdRow of [true, RAW, 5, null, [RAW]]) {
+    const body = { input: { content: "Do the task." }, title: "t", place: { mode: "runner" }, hold: holdRow };
+    const what = JSON.stringify(holdRow);
+    const read = readLaunchBody(body);
+    assert.ok(read?.hold?.refused, `a hold that can't be read is a hold whose model was refused, never none: ${what}`);
+    assert.equal(read.hold.minutes, HOLD_MINUTES, `it waits the default minutes: ${what}`);
+    assert.match(read.hold.refused.message, /\bhold\b/, `its words name the field that can't be read: ${what}`);
+    assert.ok(!JSON.stringify(read.hold).includes(RAW), `and never what it holds: ${what}`);
+    const store = { runners: { live: async () => [] }, runs: { launch: async () => ({ body }) } };
+    const notRunnable = (error) => error instanceof ApiError && error.code === "agent_not_runnable" && !error.message.includes(RAW);
+    await assert.rejects(heldRoute("startRun", "run-1", {}, store), notRunnable, `its start is refused: ${what}`);
+    const moment = { id: "run-1", agentId: "agent-1", kind: "agentic", harness: "pi", cancelled: false, terminal: false, working: false, awaitingAnswer: false, steers: true, paused: false };
+    await assert.rejects(message(store, moment, "Go on."), notRunnable, `and a message is: ${what}`);
+    const deps = { store: { sealedKeys: { get: async () => undefined }, settings: { get: async () => undefined } }, env: { OPENROUTER_API_KEY: HOST_MODEL_KEY } };
+    const claimed = await claimSecrets(deps, { kind: "agentic", body: { model: MODEL, tools: [] } }, read);
+    assert.equal(claimed.OPENROUTER_API_KEY, undefined, `its claim is laid no model key: ${what}`);
+  }
+});
+
 /** The words the runner refuses a held run's process's ask for a learning step in (run-child-host.ts heldFor). */
 const HELD_SPEND_WORDS = /a held run its model kept from running asks its runner for no model spend/;
 
@@ -585,14 +865,14 @@ test("per-run process (run-child-host heldFor): the runner answers a held run it
   // A run granted subagent whose fast tier runs on OpenRouter: its process asks the runner for its tiers' saved model keys.
   const revision = { kind: "agentic", body: { instructions: "Answer.", model: MODEL, tools: ["subagent"], modelTiers: { fast: "openrouter/anthropic/claude-haiku-5.5" } } };
   // The host holds another provider's key too, which no tier of it runs on.
-  const seam = (launch) => heldFor({ store, sealKey: SEAL_KEY, env: { OPENROUTER_API_KEY: HOST_MODEL_KEY, OPENAI_API_KEY: UNROUTED_KEY }, data: dir }, { claim: { runId: "run-1", epoch: 1 }, run: { agentId: "agent-1", revisionId: "rev-1", signInHanded: null }, launch, revision, claimed: {} }, (text) => text, () => {}).held;
+  const seam = (launch) => heldFor({ store, sealKey: SEAL_KEY, env: { OPENROUTER_API_KEY: HOST_MODEL_KEY, OPENAI_API_KEY: UNROUTED_KEY }, data: dir }, { claim: { runId: "run-1", epoch: 1 }, run: { agentId: "agent-1", revisionId: "rev-1", signInHanded: null }, launch, revision, claimed: {} }, heldRedactor((text) => text), () => {}).held;
   const launch = { input: { content: "Do the task." }, title: "t", place: { mode: "runner" }, harness: "pi" };
   assert.deepEqual(await seam(launch).subagentTierKeys(), { OPENROUTER_API_KEY: HOST_MODEL_KEY }, "a run not held, granted subagent, is answered the host's model key for its fast tier and no other provider's");
   const held = seam({ ...launch, hold: { minutes: 5, refused: REFUSAL } });
   assert.deepEqual(await held.subagentTierKeys(), {}, "a held run its model kept from running is answered no saved model key, though its process asks: its model runs nowhere");
   // A replay grades on its fast tier's model, whose provider's saved key its runner hands its process: not a held one's.
   const graded = { kind: "agentic", body: { instructions: "Answer.", model: MODEL, modelTiers: { fast: "openrouter/anthropic/claude-haiku-5.5" } } };
-  const replaySeam = (hold) => heldFor({ store, sealKey: SEAL_KEY, env: { OPENROUTER_API_KEY: HOST_MODEL_KEY }, data: dir }, { claim: { runId: "run-2", epoch: 1 }, run: { agentId: "agent-1", revisionId: "rev-2", signInHanded: null }, launch: { ...launch, replay: { of: "run-asked", workflow: "answer", digest: "d".repeat(16) }, ...hold }, revision: graded, claimed: {} }, (text) => text, () => {}).held;
+  const replaySeam = (hold) => heldFor({ store, sealKey: SEAL_KEY, env: { OPENROUTER_API_KEY: HOST_MODEL_KEY }, data: dir }, { claim: { runId: "run-2", epoch: 1 }, run: { agentId: "agent-1", revisionId: "rev-2", signInHanded: null }, launch: { ...launch, replay: { of: "run-asked", workflow: "answer", digest: "d".repeat(16) }, ...hold }, revision: graded, claimed: {} }, heldRedactor((text) => text), () => {}).held;
   assert.deepEqual(await replaySeam({}).subagentTierKeys(), { OPENROUTER_API_KEY: HOST_MODEL_KEY }, "a replay not held is answered its grader's provider's saved key, as before");
   assert.deepEqual(await replaySeam({ hold: { minutes: 5, refused: REFUSAL } }).subagentTierKeys(), {}, "a held replay its model kept from running is answered no grader's key either: it grades nothing");
   // Its learnedFirst is refused below, so it lays no learned workflow whose tiers it could ask for: this answer is that
@@ -622,13 +902,15 @@ const LEARNS = { seed: "0".repeat(40), section: "" };
 /** A model gateway with no key for it: claimSpendOff's check (claim-secrets.ts serverKeyless) reads the saved keys. */
 const GATEWAY_ENV = { AGENT_MODEL_BASE_URL: "http://127.0.0.1:9" };
 
-/** A spy on a store's saved-key reads (server-keys.ts getSealedKey): `names` gets each one asked under claimSpendOff. */
+/** A spy on a store's saved-key reads (server-keys.ts getSealedKey): `names` gets each model key's name the claim asks
+ *  for. A held claim asks none, claimSpendOff's gateway check (serverKeyless) the same as claimSecrets'; a claim not held
+ *  asks the gateway's (GATEWAY_KEY_ENV) there. */
 function spendOffReads() {
   const names = [];
   const watch = (store) => {
     const get = store.sealedKeys.get.bind(store.sealedKeys);
     store.sealedKeys.get = (name) => {
-      if (new Error().stack?.includes("claimSpendOff")) names.push(name);
+      if (MODEL_KEY_NAMES.includes(name)) names.push(name);
       return get(name);
     };
   };
@@ -644,12 +926,12 @@ test("pi (adapter-run-spec), end of run: a held refused run that learns carries 
   const control = spendOffReads();
   const { spec: unheld } = await specFor(t, { body, env: GATEWAY_ENV, launch: { model: undefined, learning: LEARNS }, computer: phoneOn(root), watch: control.watch });
   assert.equal(typeof unheld.endOfRun, "function", "the run not held, learning, carries its end-of-run step, as before");
-  assert.ok(control.names.length > 0, "the run not held reads the saved keys for spend beside it (claimSpendOff), as before");
+  assert.ok(control.names.includes(GATEWAY_KEY_ENV), `the run not held reads the gateway's saved key, for spend beside it (claimSpendOff) among others, as before: ${JSON.stringify(control.names)}`);
   const reads = spendOffReads();
   const { spec } = await specFor(t, { body, env: GATEWAY_ENV, launch: { model: undefined, hold: { minutes: 5, refused: REFUSAL }, learning: LEARNS }, computer: phoneOn(root), watch: reads.watch })
     .catch((error) => assert.fail(`a held learning run opens its claim: ${error.message}`));
   assert.equal(spec.endOfRun, undefined, "a held run carries no end-of-run step, though it learns: nothing is compiled and no audit starts");
-  assert.deepEqual(reads.names, [], "a held run reads no saved key for spend beside it (claimSpendOff is not called)");
+  assert.deepEqual(reads.names, [], "a held run reads no saved model key, for spend beside it (claimSpendOff) or any other");
 });
 
 test("CLI (cli-run-spec), end of run: a held refused opencode run that learns carries no end-of-run step and reads no saved key for spend beside it; the same run not held does both", async (t) => {
@@ -658,11 +940,96 @@ test("CLI (cli-run-spec), end of run: a held refused opencode run that learns ca
   const control = spendOffReads();
   const unheld = await cliClaim(t, undefined, { learning: LEARNS }, { env: { OPENAI_API_KEY: HOST_MODEL_KEY, ...GATEWAY_ENV }, watch: control.watch });
   assert.equal(typeof unheld.endOfRun, "function", "the run not held, learning, carries its end-of-run step, as before");
-  assert.ok(control.names.length > 0, "the run not held reads the saved keys for spend beside it (claimSpendOff), as before");
+  assert.ok(control.names.includes(GATEWAY_KEY_ENV), `the run not held reads the gateway's saved key, for spend beside it (claimSpendOff) among others, as before: ${JSON.stringify(control.names)}`);
   const reads = spendOffReads();
   const spec = await cliClaim(t, { minutes: 5, refused: REFUSAL }, { learning: LEARNS }, { env: GATEWAY_ENV, watch: reads.watch }).catch((error) => assert.fail(`a held learning opencode run opens its claim: ${error.message}`));
   assert.equal(spec.endOfRun, undefined, "a held run carries no end-of-run step, though it learns");
-  assert.deepEqual(reads.names, [], "a held run reads no saved key for spend beside it (claimSpendOff is not called)");
+  assert.deepEqual(reads.names, [], "a held run reads no saved model key, for spend beside it (claimSpendOff) or any other");
+});
+
+/** fal's hosted MCP server, saved with its key (a test's: never a real one), and the pin a save of a revision granted its
+ *  run_model makes: what a claim of such a run opens, under the runner's seal key, into its memory. */
+const FAL_URL = "https://mcp.fal.ai/mcp";
+const FAL_KEY = "not-a-secret-held-fal-key";
+const FAL_GRANT = "mcp:fal/run_model";
+const FAL_TOOL = { name: "run_model", description: "Run a fal model.", inputSchema: { type: "object", properties: { endpoint_id: { type: "string" } } } };
+const FAL_PIN = { fal: { url: FAL_URL, meter: "fal", tools: [FAL_TOOL] } };
+const saveFal = (server) => server.mcp.put({ name: "fal", url: FAL_URL, auth: "headers", tools: [{ name: FAL_TOOL.name, description: FAL_TOOL.description, input_schema: FAL_TOOL.inputSchema }], sealed: sealMcpCredential(SEAL_KEY, "fal", { type: "headers", headers: { authorization: `Key ${FAL_KEY}` } }, FAL_URL) });
+/** `store`'s reads of a saved MCP server (store.mcp.server, mcp-store.ts getMcpServer), by name, into `read`: a claim's MCP
+ *  step reads each pinned server's row and opens its credential from it. The run's redactor is no witness here: every
+ *  claim, held or not, holds each secret the store keeps (store-secrets.ts holdStored) to cut it from what the run
+ *  writes, and sends none of them. */
+function readingMcp(store, read) {
+  const server = store.mcp.server.bind(store.mcp);
+  store.mcp.server = async (name) => (read.push(name), server(name));
+}
+
+test("pi (adapter-run-spec), MCP: a held run its model kept from running, granted a fal tool, opens no MCP credential at its claim and carries no MCP; the same run not held opens fal's key and carries its tool", async (t) => {
+  withEnv(t, {}, KEYLESS);
+  const root = mkdtempSync(join(process.env.TMPDIR ?? tmpdir(), "held-model-key-mcp-"));
+  t.after(() => rmSync(root, { recursive: true, force: true }));
+  const body = { model: MODEL, computer: PHONE, tools: [FAL_GRANT] };
+  const before = async (server) => {
+    await saveFal(server);
+    await server.agents.pinOnce("rev-1", FAL_PIN);
+  };
+  const unheldRead = [];
+  const { spec: unheld } = await specFor(t, { body, launch: { model: undefined }, before, computer: phoneOn(root), watch: (store) => readingMcp(store, unheldRead) });
+  t.after(() => unheld.release?.());
+  assert.ok(unheldRead.includes("fal"), "the run not held opens fal's key at its claim, as before, from fal's saved row");
+  assert.deepEqual(unheld.mcp?.tools.map((tool) => tool.name), ["mcp__fal__run_model"], "and carries fal's tool");
+  const heldRead = [];
+  const { spec } = await specFor(t, { body, launch: { model: undefined, hold: { minutes: 5, refused: REFUSAL } }, before, computer: phoneOn(root), watch: (store) => readingMcp(store, heldRead) })
+    .catch((error) => assert.fail(`a held run its model kept from running opens its claim: ${error.message}`));
+  t.after(() => spec.release?.());
+  assert.deepEqual(heldRead, [], "a held run its model kept from running opens no MCP credential, fal's included: nothing can call one (its start is refused, its provider refuses every request), so its claim reads no saved server");
+  assert.equal(spec.mcp, undefined, "and its spec carries no MCP");
+  assert.deepEqual(spec.held, { minutes: 5 }, "its claim still holds the computer for its owner");
+});
+
+test("CLI (cli-run-spec), MCP: a held opencode run its model kept from running, granted a fal tool, opens no MCP credential at its claim and carries no MCP; the same run not held opens fal's key and carries its tool", async (t) => {
+  withEnv(t, {}, KEYLESS);
+  const host = { body: { tools: ["read", FAL_GRANT] }, mcpPin: FAL_PIN, before: saveFal };
+  const unheldRead = [];
+  // The control's host holds opencode's key (the test's host model key), so the claim that is not held opens.
+  const unheld = await cliClaim(t, undefined, {}, { ...host, env: { OPENAI_API_KEY: HOST_MODEL_KEY }, watch: (store) => readingMcp(store, unheldRead) });
+  assert.ok(unheldRead.includes("fal"), "the run not held opens fal's key at its claim, as before, from fal's saved row");
+  assert.deepEqual(unheld.mcp?.tools.map((tool) => tool.name), ["mcp__fal__run_model"], "and carries fal's tool");
+  const heldRead = [];
+  const spec = await cliClaim(t, { minutes: 5, refused: REFUSAL }, {}, { ...host, watch: (store) => readingMcp(store, heldRead) }).catch((error) => assert.fail(`a held opencode run its model kept from running opens its claim: ${error.message}`));
+  assert.deepEqual(heldRead, [], "a held run its model kept from running opens no MCP credential, fal's included: nothing can call one (its start is refused, its provider refuses every request), so its claim reads no saved server");
+  assert.equal(spec.mcp, undefined, "and its spec carries no MCP");
+});
+
+test("per-run process (run-child-host heldFor), MCP: the runner opens no MCP credential for a held run its model kept from running, fal's included, whatever its process asks; the same run not held is answered fal's tool", async (t) => {
+  const dir = mkdtempSync(join(process.env.TMPDIR ?? tmpdir(), "held-model-key-mcp-seam-"));
+  const store = await openSqliteStore({ dataDir: dir, role: "server" });
+  const releases = [];
+  t.after(async () => {
+    for (const release of releases) await release().catch(() => {});
+    await store.close().catch(() => {});
+    rmSync(dir, { recursive: true, force: true });
+  });
+  await saveFal(store);
+  const revision = { kind: "agentic", body: { instructions: "Answer.", model: MODEL, tools: [FAL_GRANT] } };
+  await store.agents.create({ id: "agent-1", name: "Agent" }, { id: "rev-1", ...revision, mcpPin: FAL_PIN });
+  const read = [];
+  readingMcp(store, read);
+  const launch = { input: { content: "Do the task." }, title: "t", place: { mode: "runner" }, harness: "pi" };
+  const seam = async (runId, hold) => {
+    await store.runs.create({ id: runId, agentId: "agent-1", revisionId: "rev-1" }, { body: { ...launch, ...hold } });
+    const made = heldFor({ store, sealKey: SEAL_KEY, env: {}, data: dir }, { claim: { runId, epoch: 1 }, run: { agentId: "agent-1", revisionId: "rev-1", signInHanded: null }, launch: { ...launch, ...hold }, revision, claimed: {} }, heldRedactor((text) => text), () => {});
+    releases.push(() => made.release());
+    return made.held;
+  };
+  const appendRoot = async () => {};
+  const unheld = await (await seam("run-1", {})).mcp({ appendRoot });
+  assert.deepEqual(unheld?.tools.map((tool) => tool.catalog), [FAL_GRANT], "a run not held is answered fal's tool, as before");
+  assert.ok(read.includes("fal"), "its credential opened from fal's saved row");
+  read.length = 0;
+  const held = await (await seam("run-2", { hold: { minutes: 5, refused: REFUSAL } })).mcp({ appendRoot });
+  assert.equal(held, undefined, "a held run its model kept from running is answered no MCP, though its process asks: nothing can call it");
+  assert.deepEqual(read, [], "and the runner reads no saved server for it: no MCP credential is opened, fal's included");
 });
 
 test("pi: the stand-in route refuses every model request in the create's words, verbatim, and sends none", async (t) => {

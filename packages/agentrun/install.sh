@@ -458,8 +458,9 @@ ours() {
 
 # Stops the AgentRun an earlier install started in the background, so only one server uses ~/.agentrun. The installer does
 # it itself, as `agentrun stop` does, since the version installed may have no `agentrun stop`: a SIGTERM to the launcher,
-# which passes it on to its server (the pid in .server.json) and waits for it. Both get 45 s, past the server's 30 s
-# drain, then a SIGKILL; one that outlives that fails the install, so a second server never starts beside it.
+# which passes it on to its server (the pid in .server.json) and waits for it. Both get 60 s, past the close of the
+# runner beside the server (55 s with its 30 s drain: the drain, then the loops' stop), then a SIGKILL; one that outlives
+# that fails the install, so a second server never starts beside it.
 stop_background() {
   bg=$(cat "$root/agentrun.pid" 2> /dev/null) || return 0
   if ours "$bg"; then
@@ -467,7 +468,7 @@ stop_background() {
     say "Stopping the AgentRun started in the background before (pid $bg) ..."
     kill -s TERM "$bg" 2> /dev/null || true
     waited=0
-    while { ours "$bg" || ours "$server"; } && [ "$waited" -lt 45 ]; do
+    while { ours "$bg" || ours "$server"; } && [ "$waited" -lt 60 ]; do
       sleep 1
       waited=$((waited + 1))
     done
@@ -746,17 +747,29 @@ vps_install_docker() {
 }
 
 # A server that has just booted may still be running cloud-init's, apt-daily's or unattended-upgrades' apt. dpkg's lock
-# is waited for once (DPkg::Lock::Timeout): a dpkg still stuck after it stops the install. Every other lock apt-get could
-# not get, which that option does not cover (the archives' an install takes, the lists' an update takes), by trying
-# again, for 600 s as well. Under LC_ALL=C, so the words matched are apt's English ones on a server set to any language.
+# is waited for by apt-get itself (DPkg::Lock::Timeout): a dpkg still stuck after it stops the install. Every other lock
+# apt-get could not get, which that option does not cover (the archives' an install takes, the lists' an update takes),
+# by trying again, 5 s apart, until 600 s have passed since the first such refusal. That one deadline bounds both locks:
+# the first try waits up to 600 s for dpkg's, and each later try only for the time left before it, so the whole wait is
+# at most about 1200 s, and a first try that waited long for dpkg's lock still leaves the tries again their 600 s. Its
+# clock is the time since boot (/proc/uptime: --vps runs on Ubuntu and Debian alone), which the clock steps a just-booted
+# server takes (timesyncd, chrony) never move.
+# Under LC_ALL=C, so the words matched are apt's English ones on a server set to any language.
 vps_apt() {
-  apt_waited=0
-  until LC_ALL=C DEBIAN_FRONTEND=noninteractive apt-get -y -qq -o Dpkg::Use-Pty=0 -o DPkg::Lock::Timeout=600 "$@" > "$work/apt.log" 2>&1; do
-    if [ "$apt_waited" -lt 600 ] && grep 'Could not get lock' "$work/apt.log" | grep -qv '/var/lib/dpkg/'; then
-      [ "$apt_waited" -gt 0 ] || say "Waiting for the apt-get another process is running ..."
-      sleep 5
-      apt_waited=$((apt_waited + 5))
-      continue
+  apt_until='' apt_said='' apt_wait=600
+  until LC_ALL=C DEBIAN_FRONTEND=noninteractive apt-get -y -qq -o Dpkg::Use-Pty=0 -o DPkg::Lock::Timeout=$apt_wait "$@" > "$work/apt.log" 2>&1; do
+    if grep 'Could not get lock' "$work/apt.log" | grep -qv '/var/lib/dpkg/'; then
+      read -r apt_now _ < /proc/uptime
+      [ -n "$apt_until" ] || apt_until=$((${apt_now%%.*} + 600))
+      if [ "${apt_now%%.*}" -lt "$apt_until" ]; then
+        [ -n "$apt_said" ] || say "Waiting for the apt-get another process is running ..."
+        apt_said=1
+        sleep 5
+        read -r apt_now _ < /proc/uptime
+        apt_wait=$((apt_until - ${apt_now%%.*}))
+        [ "$apt_wait" -gt 0 ] || apt_wait=0
+        continue
+      fi
     fi
     tail -n 20 "$work/apt.log" >&2
     fail "apt-get $* failed (its last lines are above)"
@@ -868,7 +881,8 @@ services:
       AGENTRUN_TOKEN: ${AGENTRUN_TOKEN:?run the installer again}
       AGENTRUN_PUBLIC_URL: ${AGENTRUN_PUBLIC_URL:?run the installer again}
     restart: unless-stopped
-    stop_grace_period: 15s
+    # Above the close of the runner beside the server (40 s with the image's 6 s drain), as the quickstart's.
+    stop_grace_period: 45s
 volumes:
   agentrun-data:
 EOF

@@ -1,12 +1,37 @@
 // GET /v2/wrapped: a year of the work under this machine's home (Claude Code, Codex, pi and every other source the import
 // package reads), as numbers. The import package's wrappedHome does the reading; this is its answer in the API's words,
 // with the runs imported here beside it. Numbers and names only: no prompt, title, path or project is in it.
-import { HARNESS_OF, type Wrapped } from "@parcha/agentrun-import";
+import { CACHE_CAUSES, HARNESS_OF, type Wrapped } from "@parcha/agentrun-import";
+import type { StoreAnalytics } from "./store-reads/analytics.js";
 
 const total = ({ input, output, cacheRead, cacheWrite }: Wrapped["tokens"]) => input + output + cacheRead + cacheWrite;
 
-/** `wrapped` (the import package's) as GET /v2/wrapped serves it, and the runs imported from each source (`imported`). */
-export function wrappedView(wrapped: Wrapped, imported: readonly { source: string; runs: number }[], unreadFiles = 0) {
+/** The year's imported runs' cache (the store's sums, StoreAnalytics.cache) as GET /v2/wrapped serves it: null when no
+ *  run of the year was analyzed. Each cause there, 0 where none. Only runs imported here are in it: a session the owner
+ *  left out of the import, or imported before the import analyzed caches, is not. */
+export function cacheView(cache: StoreAnalytics["cache"] | undefined) {
+  if (!cache?.runs) return null;
+  const byCause = (counts: Record<string, number>) => Object.fromEntries(CACHE_CAUSES.map((cause) => [cause, counts[cause] ?? 0]));
+  return {
+    runs: cache.runs,
+    hit_rate: cache.prompt > 0 ? Math.round((cache.read / cache.prompt) * 1e4) / 1e4 : null,
+    breaks: byCause(cache.breaks),
+    extra_cost_usd: byCause(cache.extraCost),
+    unpriced_breaks: cache.unpriced,
+  };
+}
+
+/** The keys and tokens the import cut from the year's imported runs (StoreAnalytics.secrets) as GET /v2/wrapped serves
+ *  them: the runs counted, those that held a key, and the keys cut. Null when no run of the year was counted. Numbers
+ *  alone: no key, shape or place. */
+export function secretsView(secrets: StoreAnalytics["secrets"] | undefined) {
+  if (!secrets?.runs) return null;
+  return { runs: secrets.runs, runs_holding: secrets.holding, removed: secrets.removed };
+}
+
+/** `wrapped` (the import package's) as GET /v2/wrapped serves it, the runs imported from each source (`imported`), their
+ *  cache (`cache`, cacheView) and the keys their import cut (`secrets`, secretsView). */
+export function wrappedView(wrapped: Wrapped, imported: readonly { source: string; runs: number }[], unreadFiles = 0, cache?: StoreAnalytics["cache"], secrets?: StoreAnalytics["secrets"]) {
   const { input, output, cacheRead, cacheWrite } = wrapped.tokens;
   return {
     year: wrapped.year,
@@ -16,17 +41,21 @@ export function wrappedView(wrapped: Wrapped, imported: readonly { source: strin
     tokens: { input, output, cache_read: cacheRead, cache_write: cacheWrite },
     cost_usd: wrapped.cost,
     unpriced_requests: wrapped.unpricedRequests,
+    tokens_unknown_requests: wrapped.tokensUnknownRequests,
+    time_unknown_requests: wrapped.timeUnknownRequests,
     days: wrapped.days,
     hours: wrapped.hours,
     weekdays: wrapped.weekdays,
     active_ms: wrapped.activeMs,
     // The sources behind each harness (several can share one), so the console links a harness's numbers to their runs
     // without a copy of the table, in the order of `sources`: a source of a reader outside it is its own harness, as wrappedHome counts it.
-    harnesses: wrapped.harnesses.map((h) => ({ ...h, sources: wrapped.sources.map((s) => s.source).filter((source) => ((HARNESS_OF as Record<string, string | undefined>)[source] ?? source) === h.harness) })),
-    models: wrapped.models.map(({ model, requests, tokens, cost, unpricedRequests }) => ({ model, requests, tokens: total(tokens), cost_usd: cost, unpriced_requests: unpricedRequests })),
+    harnesses: wrapped.harnesses.map(({ harness, sessions, requests, tokens, tokensUnknownRequests }) => ({ harness, sessions, requests, tokens, tokens_unknown_requests: tokensUnknownRequests, sources: wrapped.sources.map((s) => s.source).filter((source) => ((HARNESS_OF as Record<string, string | undefined>)[source] ?? source) === harness) })),
+    models: wrapped.models.map(({ model, requests, tokens, cost, unpricedRequests, tokensUnknownRequests }) => ({ model, requests, tokens: total(tokens), cost_usd: cost, unpriced_requests: unpricedRequests, tokens_unknown_requests: tokensUnknownRequests })),
     sources: wrapped.sources,
     imported: imported.map(({ source, runs }) => ({ source, runs })),
     unread_files: unreadFiles,
+    cache: cacheView(cache),
+    secrets: secretsView(secrets),
   };
 }
 

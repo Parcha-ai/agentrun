@@ -575,7 +575,7 @@ test("a learning file whose name holds a slash is one argument, and a home file 
   // on its slashes gets the server's "no route".
   const read = cli(["learning", "read", "demo", "workflows/find-policies/README.md", ...data]);
   assert.equal(read.code, 1);
-  assert.match(JSON.parse(read.err).error.message, /no such file on main/);
+  assert.match(JSON.parse(read.err).error.message, /the agent's learning has no such file/);
   const current = cli(["learning", "corrections", "demo", ...data]);
   assert.equal(current.code, 0, current.err);
   writeFileSync(join(dir, "corrections.md"), "- Look in policies/.\n");
@@ -838,4 +838,42 @@ test("login --base-url takes the address without /v2 too: it checks the token at
   assert.equal(next.code, 0, next.err);
   assert.equal(server.requests.at(-1).url, "/v2/agents");
   assert.equal(server.requests.at(-1).headers.authorization, "Bearer fake-test-key");
+});
+
+test("template apply --grant names each MCP tool to grant, added to a --body's grants; --grant-all grants every tool the package lists, read from GET /templates/{template}", async (t) => {
+  const { env } = scratch(t);
+  const pkg = { id: "github:acme/agents/quick", mcp: [{ source: "url", toolkit: "fal", required: false, tools: [{ name: "run_model", tool: "mcp:fal/run_model" }, { name: "get_pricing", tool: "mcp:fal/get_pricing" }] }, { source: "composio", toolkit: "gmail", required: true, tools: [{ name: "GMAIL_SEND_EMAIL", tool: "mcp:gmail/GMAIL_SEND_EMAIL" }] }] };
+  const server = await listener(t, (request) => (request.method === "GET" ? [200, "application/json", JSON.stringify({ template: pkg, instructions: "Do the job.", skill_files: {} })] : [200, "application/json", "{}"]));
+  const extra = { AGENTRUN_API_KEY: "fake-test-key" };
+  const at = ["--base-url", server.base];
+  const id = encodeURIComponent(pkg.id);
+  const sent = () => JSON.parse(server.requests.at(-1).body.toString());
+
+  const named = await run(env, ["template", "apply", pkg.id, "--grant", "mcp:fal/run_model", "--grant", "mcp:fal/get_pricing", "--dry-run", ...at], { extra });
+  assert.equal(named.code, 0, named.err);
+  assert.equal(`${server.requests.at(-1).method} ${server.requests.at(-1).url}`, `POST /v2/templates/${id}/apply`);
+  assert.deepEqual(sent(), { grants: ["mcp:fal/run_model", "mcp:fal/get_pricing"], dry_run: true });
+
+  // A --body's own grants are kept, and a name given twice is sent once.
+  const merged = await run(env, ["template", "apply", pkg.id, "--body", '{"parameters":{"x":1},"grants":["mcp:gmail/GMAIL_SEND_EMAIL","mcp:fal/run_model"]}', "--grant", "mcp:fal/run_model", ...at], { extra });
+  assert.equal(merged.code, 0, merged.err);
+  assert.deepEqual(sent(), { parameters: { x: 1 }, grants: ["mcp:gmail/GMAIL_SEND_EMAIL", "mcp:fal/run_model"] });
+
+  // --grant-all: the package read first, then every tool it lists granted.
+  const before = server.requests.length;
+  const all = await run(env, ["template", "apply", pkg.id, "--grant-all", ...at], { extra });
+  assert.equal(all.code, 0, all.err);
+  assert.deepEqual(server.requests.slice(before).map((one) => `${one.method} ${one.url}`), [`GET /v2/templates/${id}`, `POST /v2/templates/${id}/apply`]);
+  assert.deepEqual(sent(), { grants: ["mcp:fal/run_model", "mcp:fal/get_pricing", "mcp:gmail/GMAIL_SEND_EMAIL"] });
+
+  // A grant that is not one MCP tool's name by the server's rules (a wildcard, a nested path, an upper-case toolkit), or
+  // --grant with a body that is not JSON, is a usage error; nothing is sent.
+  const quiet = server.requests.length;
+  for (const bad of ["bash", "mcp:fal/*", "mcp:fal/a/b", "mcp:Fal/run_model", "mcp:/run_model"]) assert.equal((await run(env, ["template", "apply", pkg.id, "--grant", bad, ...at], { extra })).code, 2, bad);
+  assert.equal((await run(env, ["template", "apply", pkg.id, "--grant", "mcp:fal/run_model", "--body", "{", ...at], { extra })).code, 2);
+  assert.equal(server.requests.length, quiet, "nothing was sent");
+
+  const help = await run(env, ["template", "apply", "--help"]);
+  assert.match(help.out, /--grant mcp:<toolkit>\/<tool>/);
+  assert.match(help.out, /--grant-all/);
 });

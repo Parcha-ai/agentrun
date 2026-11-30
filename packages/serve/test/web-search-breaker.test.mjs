@@ -3,23 +3,32 @@
 // unavailable for the rest of the run, without asking the provider again. Once it answers that the run is rate-limited
 // (Exa's free limit, a 429, a rate-limit error), every call answers that search is busy for the seconds left of the wait
 // the provider named (Retry-After, in seconds or as an HTTP date), or 60 s when it named none; past it, the next call
-// asks the provider again. The breaker is the run's own: each run's binding (TOOLS' bind, as a run binds its tools)
-// starts closed, so another run on the same server searches as before. Each provider is the tests' fake: keyless Exa, Parallel, and
+// asks the provider again. The call that met the limit answers the same words, where the provider's own say no more than
+// its status or error (Parallel's 429, a hosted search's failure); keyless Exa's limit keeps its words, ours or the
+// server's (RATE_LIMITED). A keyed provider's breaker is the run's own: each run's binding (TOOLS' bind, as a run binds
+// its tools) starts closed, so another run on the same server asks it as before. A keyless provider's limit is the
+// server's (web-holds.ts): another run starts held, until the limit lifts or the server restarts. Each provider is the
+// tests' fake: keyless Exa, Parallel, and
 // the model providers' hosted search (Anthropic, OpenAI) through the run's models.
 import assert from "node:assert/strict";
 import { readFile } from "node:fs/promises";
 import { join } from "node:path";
-import { test } from "node:test";
+import { beforeEach, test } from "node:test";
 import { bookedIn } from "../dist/paid-calls.js";
 import { TOOLS } from "../dist/tools.js";
 import { TOOL_PLANE_ENV } from "../dist/tool-plane.js";
 import { RATE_LIMITED } from "../dist/web-run.js";
 import { runModels } from "../dist/model.js";
 import { callFailed, labelOf } from "../dist/timeline/index.js";
+import { TOOL_VALUE } from "../dist/result.js";
 import { outcomeOf } from "../dist/timeline/labels.js";
 import { resetFauxExa } from "./fixtures/faux-exa.mjs";
 import { CANARY, resetFauxParallel } from "./fixtures/faux-parallel.mjs";
 import { FAUX, scratch, toolLedger, withEnv } from "./support.mjs";
+import { forgetHolds } from "../dist/web-holds.js";
+
+// Each case starts as on a server just started: no keyless hold a case before it met (web-holds.ts).
+beforeEach(() => forgetHolds());
 
 /** What every web_search call of a run answers once its provider said the run is out of quota. */
 const UNAVAILABLE = "search is unavailable for the rest of this run; answer from what you have";
@@ -40,7 +49,7 @@ const fixture = (name) => new URL(`./fixtures/${name}`, import.meta.url).pathnam
 const plane = (web_search, model) => JSON.stringify({ web_search, ...(model ? { model } : {}) });
 
 /** One run's web_search, bound as a run binds it (TOOLS' bind, on a host of its own): a call answers what the model
- *  reads (its text) and what the timeline keeps (its details). Each call runs in a call of the run's one ledger, as the
+ *  reads (its text) and its value for a script (its details, under TOOL_VALUE). Each call runs in a call of the run's one ledger, as the
  *  adapter loop runs a host tool, so a request to Parallel is booked. */
 async function bindRun(env, search) {
   const { tools: [tool] } = await TOOLS.web_search.bind({ env, install() {}, ...(search ? { search } : {}) });
@@ -97,19 +106,32 @@ test("keyless Exa rate-limits a run's first search (Retry-After 30): that call a
   assert.equal(await searches(), 1, "Exa was asked once, by the first call");
 });
 
-test("the breaker is the run's own: another run on the same server searches as before and asks the provider again, while the limited run stays busy", async (t) => {
+test("a keyless limit is the server's: another run starts held and leaves Exa unasked until a restart, while the limited run stays busy; a keyed provider's breaker is the run's own, so another run asks Parallel again", async (t) => {
   const { env, searches } = await exa(t, "429,ok");
   const limited = await bindRun(env);
   assert.deepEqual(said(await limited("widgets")), { error: RATE_LIMITED });
   busy(await limited("widgets"), 29, 30);
-  // A second run's binding, on the same server's environment: it starts closed.
-  const next = await bindRun(env);
-  const found = said(await next("widgets"));
+  // A second run: its own environment, so its own Web, made with the server's holds.
+  const next = await bindRun({ ...env });
+  busy(await next("widgets"), 28, 30);
+  assert.equal(await searches(), 1, "the second run did not ask Exa");
+  // A restart forgets the holds: a run after it asks Exa again.
+  forgetHolds();
+  const restarted = await bindRun({ ...env });
+  const found = said(await restarted("widgets"));
   assert.equal(found.provider, "exa-keyless", JSON.stringify(found));
   assert.ok(found.results.length > 0, JSON.stringify(found));
-  assert.equal(await searches(), 2, "the second run asked Exa");
-  busy(await limited("widgets"), 29, 30);
+  assert.equal(await searches(), 2, "the run after the restart asked Exa");
+  busy(await limited("widgets"), 28, 30);
   assert.equal(await searches(), 2);
+
+  const keyed = await parallel(t, "429");
+  const first = await bindRun(keyed.env);
+  busy(await first("widgets"), 59, 60);
+  busy(await first("widgets"), 59, 60);
+  const other = await bindRun({ ...keyed.env });
+  busy(await other("widgets"), 59, 60);
+  assert.equal(await keyed.searches(), 2, "a keyed hold stays the run's");
 });
 
 test("a keyed provider's quota answer stops the run's search for good, and its rate limit holds it for a wait: Parallel's 402 and 429, Anthropic's billing_error and rate_limit_error, OpenAI's insufficient_quota and rate_limit_exceeded", async (t) => {
@@ -117,9 +139,8 @@ test("a keyed provider's quota answer stops the run's search for good, and its r
     await t.test(`Parallel ${status}`, async (t) => {
       const { env, searches } = await parallel(t, status);
       const search = await bindRun(env);
-      assert.match(said(await search("widgets")).error, new RegExp(`^Parallel's search answered ${status}$`));
-      // Parallel named no wait: 60 s.
-      for (const query of ["widgets", "gadgets"]) off ? assert.deepEqual(said(await search(query)), { error: UNAVAILABLE }, query) : busy(await search(query), 59, 60);
+      // Parallel named no wait: 60 s. The call that met it answers the breaker's words too, never Parallel's status.
+      for (const query of ["widgets", "widgets", "gadgets"]) off ? assert.deepEqual(said(await search(query)), { error: UNAVAILABLE }, query) : busy(await search(query), 59, 60);
       assert.equal(await searches(), 1, "Parallel was asked once");
     });
   }
@@ -127,9 +148,8 @@ test("a keyed provider's quota answer stops the run's search for good, and its r
     await t.test(`${model} ${mode}`, async (t) => {
       const { env, search: models, searches } = await hosted(t, model, mode);
       const search = await bindRun(env, models);
-      assert.match(said(await search("widgets")).error, /^the provider's search failed: /);
-      // The wait the provider named where it reaches here, else 60 s: never more.
-      for (const query of ["widgets", "gadgets"]) off ? assert.deepEqual(said(await search(query)), { error: UNAVAILABLE }, query) : busy(await search(query), 1, 60);
+      // The wait the provider named where it reaches here, else 60 s: never more. The call that met it says so too.
+      for (const query of ["widgets", "widgets", "gadgets"]) off ? assert.deepEqual(said(await search(query)), { error: UNAVAILABLE }, query) : busy(await search(query), 1, 60);
       assert.equal(await searches(), 1, "the provider was asked once");
     });
   }
@@ -160,7 +180,7 @@ test("Anthropic's hosted search whose later search is rate-limited in the same r
 test("the lead's case: a 429 with Retry-After 2 holds search for 2 s, a call within it answers busy unsent, and a call 3 s later reaches the provider", async (t) => {
   const { env, searches } = await parallel(t, "429@2;ok");
   const search = await bindRun(env);
-  assert.match(said(await search("widgets")).error, /^Parallel's search answered 429$/);
+  busy(await search("widgets"), 1, 2);
   busy(await search("widgets"), 1, 2);
   assert.equal(await searches(), 1, "the call within the wait was not sent");
   await pause(3_000);
@@ -176,10 +196,10 @@ test("past a wait, a fresh 429 opens a new one; a 429 that names none holds 60 s
   await t.test("a fresh 429 after the wait", async (t) => {
     const { env, searches } = await parallel(t, "429@1;429@1;ok");
     const search = await bindRun(env);
-    assert.match(said(await search("widgets")).error, /answered 429$/);
+    busy(await search("widgets"), 1, 1);
     busy(await search("widgets"), 1, 1);
     await pause(1_500);
-    assert.match(said(await search("widgets")).error, /answered 429$/, "past the wait the provider is asked, and limits again");
+    busy(await search("widgets"), 1, 1);
     busy(await search("widgets"), 1, 1);
     assert.equal(await searches(), 2);
     await pause(1_500);
@@ -244,7 +264,7 @@ test("a call the breaker answers reads on the timeline as a failed search in its
   await search("widgets");
   const answer = await search("widgets delaware");
   assert.equal(answer.text, JSON.stringify({ error: UNAVAILABLE }), "the model reads these words alone, exactly");
-  assert.deepEqual(answer.details, { error: UNAVAILABLE }, "the details the timeline keeps");
+  assert.deepEqual(answer.details, { [TOOL_VALUE]: { error: UNAVAILABLE } }, "its value for a script, under TOOL_VALUE");
   const view = { text: answer.text, details: answer.details, isError: answer.isError };
   assert.deepEqual(outcomeOf("web_search", view), { failed: true, text: `failed: ${UNAVAILABLE}` });
   assert.equal(callFailed("web_search", view), true);

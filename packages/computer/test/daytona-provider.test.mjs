@@ -11,7 +11,7 @@ import { join } from "node:path";
 import { after, before, test } from "node:test";
 import { create, DaytonaProvider } from "../dist/daytona.js";
 import { dialLaunch } from "../dist/hosted/scripts.js";
-import { AttachHub, checkLifetime, DAYTONA, kindRefusals, MACHINE_TOKEN_SOURCE, MemoryMachineTokens, mountsOf } from "../dist/index.js";
+import { AttachHub, checkLifetime, DAYTONA, kindRefusals, MACHINE_TOKEN_SOURCE, MemoryMachineTokens, mountsOf, readFile } from "../dist/index.js";
 import { bootDial, desktopOverDial, dialServer } from "./fake-dial-host.mjs";
 import { fakeHost } from "./fake-host.mjs";
 import { refusesHttp } from "./https-refusal.mjs";
@@ -42,7 +42,7 @@ const EGRESS = "192.0.2.40:18100:42050";
 function fakeHostFor(provider) {
 	const fake = fakeHost({ descriptor: provider.host.descriptor, facts: { ...provider.host.facts }, box: { reached: [] } });
 	for (const call of ["create", "get", "list", "delete", "exec", "upload", "errorCode"]) provider.host[call] = fake.host[call].bind(fake.host);
-	return { host: provider.host, rootRuns: fake.rootRuns };
+	return { host: provider.host, rootRuns: fake.rootRuns, fake };
 }
 
 const stray = [];
@@ -198,6 +198,11 @@ test("the constructor refuses what it cannot run with, in words", () => {
 	}
 	assert.doesNotThrow(make({ attachEgress: "192.0.2.40:18443" }), "a well-formed attach egress is taken");
 	assert.doesNotThrow(make({ attachEgress: "" }), "an empty one is none");
+	for (const publicEgress of ["gate.example:8443", "192.0.2.40", "192.0.2.40:0", "192.0.2.40:65536", "192.0.2.40:08443", "192.0.2.040:8443", "[2001:db8::1]:8443", "192.0.2.40:8443:1", " 192.0.2.40:8443"]) {
+		assert.throws(make({ publicEgress }), /the public egress is <IPv4>:<port>, such as 192\.0\.2\.40:8443, a port from 1 to 65535; not "/, publicEgress);
+	}
+	assert.doesNotThrow(make({ publicEgress: "192.0.2.40:8443" }), "a well-formed public egress is taken");
+	assert.doesNotThrow(make({ publicEgress: "" }), "an empty one is none");
 	assert.throws(make({ timeouts: { retryMs: 0 } }), /retryMs/);
 });
 
@@ -362,6 +367,15 @@ test("a name Daytona already holds (409) is exists, and makes and deletes nothin
 	assert.equal(rec.requests.filter((r) => r.method === "DELETE").length, 0);
 });
 
+test("a create Daytona refuses for its organization's memory limit (400) is limit, sent once, and makes and deletes nothing", async () => {
+	const body = { statusCode: 400, message: "Total memory limit exceeded. Maximum allowed: 10GiB. To increase concurrency limits, upgrade your organization's Tier by visiting https://app.daytona.io/dashboard/limits.", error: "Bad Request" };
+	const { rec, provider } = setup({ "GET /api/sandbox": { body: { items: [] } }, "POST /api/sandbox": { status: 400, body } });
+	const made = await provider.create(SPEC, { requestId: "r-capacity" });
+	assert.equal(made.error?.code, "limit", JSON.stringify(made));
+	assert.equal(rec.requests.filter((r) => r.method === "POST").length, 1);
+	assert.equal(rec.requests.filter((r) => r.method === "DELETE").length, 0);
+});
+
 test("the read-back: Daytona's states as the adapter's, its end, its GPUs and its words for a failure; a destroyed sandbox is none", async () => {
 	const read = async (fields) => {
 		const sb = sandbox(fields);
@@ -489,8 +503,74 @@ test("a redirect is never followed, and a toolbox URL that is not https is refus
 	const { rec, provider } = setup({ [`GET /api/sandbox/${sb.id}`]: { body: sb } });
 	const connected = await provider.connect(REF);
 	assert.equal(connected.error?.code, "vendor");
-	assert.match(connected.error.message, /not https/);
+	assert.match(connected.error.message, /the toolbox URL Daytona gave for \S+ must be https, so the key never crosses in the clear: http:/);
 	assert.deepEqual([...new Set(rec.requests.map((r) => r.host))], ["api.daytona.test"], "nothing went to the toolbox");
+});
+
+test("download: GET files/download on the sandbox's toolbox, the path a query, the bytes as they come with the key; a refusal throws in Daytona's words", async () => {
+	const bytes = Buffer.from([0, 1, 2, 255, 10, 13, 0]);
+	const requests = [];
+	const fetch = async (url, init = {}) => {
+		const at = new URL(url);
+		requests.push({ method: init.method, host: at.host, path: at.pathname, query: at.searchParams.get("path"), headers: init.headers ?? {} });
+		if (at.pathname === `/api/sandbox/${REF.id}`) return Response.json(sandbox());
+		if (at.pathname === `/toolbox/${REF.id}/files/download` && at.searchParams.get("path") === "/run/agentrun-read/a b") return new Response(bytes, { headers: { "content-type": "application/octet-stream" } });
+		if (at.pathname === `/toolbox/${REF.id}/files/download`) return Response.json({ statusCode: 404, message: "file not found" }, { status: 404 });
+		return Response.json({ statusCode: 401, message: "Invalid credentials" }, { status: 401 });
+	};
+	const provider = new DaytonaProvider({ apiKey: KEY, apiUrl: API, daemonPath: DAEMON, fetch, timeouts: TIMEOUTS });
+	assert.equal(typeof provider.host.download, "function", "a Daytona host on connect exec has download");
+	const got = await provider.host.download(REF.id, "/run/agentrun-read/a b", { timeoutMs: 1_000 });
+	assert.equal(Buffer.compare(Buffer.from(got), bytes), 0, "the bytes, binary as they are");
+	const download = requests.find((r) => r.path.endsWith("/files/download"));
+	assert.deepEqual([download.method, download.host, download.path, download.query], ["GET", "proxy.daytona.test", `/toolbox/${REF.id}/files/download`, "/run/agentrun-read/a b"]);
+	assert.equal(new Headers(download.headers).get("authorization"), `Bearer ${KEY}`);
+	await assert.rejects(provider.host.download(REF.id, "/run/agentrun-read/gone", { timeoutMs: 1_000 }), (error) => {
+		assert.equal(error.code, "not_found");
+		assert.match(error.message, /file not found/);
+		return true;
+	});
+});
+
+test("a read past one chunk on a Daytona computer comes through the toolbox's files/download, not the bridge: the bridge carries the first chunk alone (the host's other calls played by the adapter's fake host)", async () => {
+	const chunk = 512 * 1024;
+	const big = Buffer.alloc(2 * chunk + 3);
+	for (let i = 0; i < big.length; i++) big[i] = i % 251;
+	const downloads = [];
+	let fake;
+	const fetch = async (url, init = {}) => {
+		const at = new URL(url);
+		const sandboxAt = /^\/api\/sandbox\/([^/]+)$/.exec(at.pathname);
+		if (init.method === "GET" && sandboxAt) return Response.json(sandbox({ id: sandboxAt[1] }));
+		const fileAt = /^\/toolbox\/([^/]+)\/files\/download$/.exec(at.pathname);
+		if (init.method === "GET" && fileAt) {
+			const path = at.searchParams.get("path");
+			downloads.push(path);
+			const bytes = fake.machines.get(fileAt[1])?.files.get(path);
+			return bytes ? new Response(bytes) : Response.json({ statusCode: 404, message: "file not found" }, { status: 404 });
+		}
+		return assert.fail(`no other request to Daytona: ${init.method} ${at.pathname}`);
+	};
+	const provider = new DaytonaProvider({ apiKey: KEY, apiUrl: API, daemonPath: DAEMON, fetch, timeouts: { ...TIMEOUTS, listedStableMs: 0 } });
+	({ fake } = fakeHostFor(provider));
+	const made = await provider.create(SPEC, { requestId: "r-big-read" });
+	assert.equal(made.ok, true, made.ok ? "" : `${made.error.code}: ${made.error.message}`);
+	const m = fake.machines.get(made.value.id);
+	m.files.set("/work/big.bin", big);
+	const connected = await provider.connect({ id: made.value.id, name: made.value.name });
+	assert.equal(connected.ok, true, connected.ok ? "" : `${connected.error.code}: ${connected.error.message}`);
+	const before = fake.requests.length;
+	const read = await readFile(connected.value.client, "/work/big.bin");
+	assert.equal(read.ok, true, read.ok ? "" : `${read.error.code}: ${read.error.message}`);
+	assert.equal(Buffer.compare(Buffer.from(read.value), big), 0, "every byte, in order");
+	const bridged = fake.requests.slice(before).filter((r) => r.method === "files.read" && r.params.path === "/work/big.bin");
+	assert.deepEqual(bridged.map((r) => r.params.offset), [0], "the bridge carried the first chunk alone");
+	assert.equal(downloads.length, 1, "one download");
+	assert.match(downloads[0], /^\/run\/agentrun-read\/[0-9a-f]{32}$/, "of the copy made as the daemon's user");
+	// Its removal never holds up the read: a moment for it to run.
+	for (let i = 0; i < 100 && m.files.has(downloads[0]); i++) await new Promise((done) => setTimeout(done, 5));
+	assert.equal(m.files.has(downloads[0]), false, "the copy is removed");
+	await connected.value.close();
 });
 
 test("network(): refuses a form Daytona never makes, with refused and no request: a Daytona computer's network is fixed at create (the read is the adapter's probe from inside)", async () => {
@@ -768,6 +848,7 @@ test("connect dial: create sends the boot env as the sandbox's env, AGENTRUN_ATT
 	assert.equal(provider.host.facts.connect, "dial");
 	assert.equal(provider.host.exec, undefined, "no exec");
 	assert.equal(provider.host.upload, undefined, "no upload");
+	assert.equal(provider.host.download, undefined, "no download");
 	const made = await provider.create({ ...SPEC, image: "agentrun-archil-0123456789ab" }, { requestId: "r-dial" });
 	assert.equal(made.error?.code, "invalid", "a create Daytona refused made nothing");
 	const body = posted(rec);
@@ -804,6 +885,26 @@ test("connect dial with DAYTONA_ATTACH_EGRESS's attachEgress: the boot env carri
 	const rec = refusedCreate();
 	await new DaytonaProvider({ apiKey: KEY, apiUrl: API, daemonPath: DAEMON, fetch: rec.fetch, timeouts: TIMEOUTS, attachEgress: "192.0.2.40:18443" }).create(SPEC, { requestId: "r-exec-egress" });
 	assert.deepEqual(posted(rec).env, {}, "a machine on exec dials nothing, so it is given nothing");
+});
+
+test("DAYTONA_PUBLIC_EGRESS's publicEgress: a dial machine's AGENTRUN_INIT_ARGS give init --public-egress after --network under open and a list, and never under none; the boot env's names unchanged", async () => {
+	assert.deepEqual(DAYTONA.keys.find((key) => key.name === "DAYTONA_PUBLIC_EGRESS"), { name: "DAYTONA_PUBLIC_EGRESS", option: "publicEgress", required: false });
+	for (const [network, form] of [
+		["open", "open"],
+		[{ allow: ["Example.com"] }, "allow:example.com"],
+		["none", undefined],
+	]) {
+		const rec = refusedCreate();
+		const provider = new DaytonaProvider({ apiKey: KEY, apiUrl: API, daemonPath: DAEMON, fetch: rec.fetch, timeouts: TIMEOUTS, connect: "dial", dial: dialOf(), publicEgress: "192.0.2.40:8443" });
+		await provider.create({ ...SPEC, image: "agentrun-box-0123456789ab", network }, { requestId: `r-dial-public-${JSON.stringify(network)}` });
+		const { env } = posted(rec);
+		assert.deepEqual(Object.keys(env).sort(), BOOT_NAMES, JSON.stringify(network));
+		if (form === undefined) assert.match(env.AGENTRUN_INIT_ARGS, /^--deadline \S+ --user 2510:2510 --own-network --max-deadline \S+$/, "none: no proxy, no public egress");
+		else assert.match(env.AGENTRUN_INIT_ARGS, new RegExp(`^--deadline \\S+ --user 2510:2510 --own-network --max-deadline \\S+ --network ${form} --public-egress 192\\.0\\.2\\.40:8443$`), form);
+	}
+	const rec = refusedCreate();
+	await new DaytonaProvider({ apiKey: KEY, apiUrl: API, daemonPath: DAEMON, fetch: rec.fetch, timeouts: TIMEOUTS, connect: "dial", dial: dialOf() }).create({ ...SPEC, image: "agentrun-box-0123456789ab", network: "open" }, { requestId: "r-dial-public-unset" });
+	assert.match(posted(rec).env.AGENTRUN_INIT_ARGS, /--network open$/, "unset: init's flags as before");
 });
 
 /** A dial machine's token and attach URL in the host tests: a URL with words a shell would split or expand, quoted. */
@@ -958,6 +1059,42 @@ test("connect dial: dialLog is one read of agentrun-dial's command's log, the to
 	await down.host.create(dialRequest(), { timeoutMs: 2_000 });
 	await assert.rejects(down.host.dialLog(REF.id, { timeoutMs: 2_000 }));
 	assert.equal(setup().provider.host.dialLog, undefined, "a host on exec has no dialLog");
+});
+
+test("connect dial: dialExit reads agentrun-dial's command in its session, undefined while it runs; redial starts it once more in a session of its own, by dialLaunch's line, and dialLog and dialExit read that one", async () => {
+	const SESSION = `/toolbox/${REF.id}/process/session/agentrun-dial`;
+	const AGAIN = `/toolbox/${REF.id}/process/session/agentrun-dial-2`;
+	let exited;
+	const { host, rec, seen } = dialDaytona({
+		routes: {
+			[`GET ${SESSION}`]: () => ({ body: { sessionId: "agentrun-dial", commands: [{ id: "cmd-other", exitCode: 0 }, { id: "cmd-dial", command: "...", ...(exited === undefined ? {} : { exitCode: exited }) }] } }),
+			[`POST ${AGAIN}/exec`]: ({ body }) => {
+				seen.push(`exec again ${body.command}`);
+				return { body: { cmdId: "cmd-again" } };
+			},
+			[`GET ${AGAIN}`]: { body: { sessionId: "agentrun-dial-2", commands: [{ id: "cmd-again" }] } },
+			[`GET ${AGAIN}/command/cmd-again/logs`]: { text: "\x01\x01\x01second start\n" },
+		},
+	});
+	assert.equal(typeof host.dialExit, "function");
+	assert.equal(await host.dialExit(REF.id, { timeoutMs: 2_000 }), undefined, "no start by this host");
+	await assert.rejects(host.redial(REF.id, { timeoutMs: 2_000 }), /no agentrun-dial was started in the sandbox/);
+	await host.create(dialRequest(), { timeoutMs: 2_000 });
+	assert.equal(await host.dialExit(REF.id, { timeoutMs: 2_000 }), undefined, "it runs");
+	exited = 3;
+	assert.equal(await host.dialExit(REF.id, { timeoutMs: 2_000 }), 3, "its own command's exit, not another's");
+	await host.redial(REF.id, { timeoutMs: 2_000 });
+	assert.ok(seen.includes("session agentrun-dial-2"), seen.join(", "));
+	const line = seen.find((one) => one.startsWith("exec again "))?.slice("exec again ".length);
+	const firstLine = rec.requests.find((r) => r.method === "POST" && r.path === `${SESSION}/exec`)?.body.command;
+	assert.equal(line, firstLine, "the line create's start ran");
+	assert.ok(line.endsWith("exec /usr/local/bin/agentrun-dial"), line);
+	assert.ok(!line.includes(DIAL_TOKEN), "the token is on no command line");
+	assert.equal(await host.dialExit(REF.id, { timeoutMs: 2_000 }), undefined, "the second start runs");
+	assert.equal(await host.dialLog(REF.id, { timeoutMs: 2_000 }), "second start\n");
+	assert.ok(rec.requests.every((r) => r.method !== "DELETE"));
+	assert.equal(setup().provider.host.dialExit, undefined, "a host on exec has no dialExit");
+	assert.equal(setup().provider.host.redial, undefined, "nor redial");
 });
 
 test("connect dial: no Archil mount, no GPU and not Daytona's default snapshot, each refused in words; labels refused as on exec; no value but exec or dial", () => {

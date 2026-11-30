@@ -1,7 +1,8 @@
 // `agentrun deploy [AGENT|DIR] --to URL`: an agent's package sent to another AgentRun and made into its agent there. The
 // package is a folder (DIR, default the current one: its agent.md, skills/, rules/ and evals/ and the answer's schema,
 // nothing else of it) or an agent of this install (AGENT, read from its export, GET /agents/{id}/package). It is
-// uploaded (POST /templates/import {files}), its plan read (apply with dry_run) and printed, applied once confirmed (on
+// uploaded (POST /templates/import {files}; a plan the target refuses deletes the upload this deploy made, so nothing of
+// it is left there), its plan read (apply with dry_run) and printed, applied once confirmed (on
 // a terminal, or with --yes), and a lock written: DIR/.agentrun/deploy.json for a folder, a file of the CLI's config
 // (deploy.<hash>.json, by this install's address and the agent's id) for an install's agent. The lock names the target,
 // the agent and its revision, and the package's sha256: the next deploy of the same package is up to date and sends
@@ -16,6 +17,7 @@ import { existsSync, lstatSync, mkdirSync, readFileSync, readdirSync, renameSync
 import { homedir, hostname } from "node:os";
 import { dirname, join, resolve } from "node:path";
 import { createInterface } from "node:readline/promises";
+import { callerIn, servesCaller } from "./login.mjs";
 import { toUrl } from "./target.mjs";
 
 /** What of a folder its package is, as the target reads it (its readPackage reads nothing else): agent.md, these trees,
@@ -23,17 +25,20 @@ import { toUrl } from "./target.mjs";
 const MANIFEST = "agent.md";
 const TREES = ["skills", "rules", "evals"];
 const LOCK_DIR = ".agentrun";
-/** What an upload takes (the server's import limits): refused here before anything is read past them. */
-const MAX_FILES = 256;
+/** What an upload's body takes, all its files together, evals/ among them (the server's import limit, its
+ *  IMPORT_LIMITS.packageBytes): refused here before anything is read past it. The limits every target's check holds a
+ *  package to (each file and the files together outside evals/, and how many files) are the server's own numbers,
+ *  read from its manifest module (serverReader). */
 const MAX_BYTES = 8 * 1024 * 1024;
 const LOCK_FIELDS = ["target", "agent_id", "revision_id", "package_sha256", "deployed_at"];
 /** A hold's folder left empty this long (tryHold): its maker ended before naming itself. */
 const HOLD_EMPTY_MS = 60_000;
 
-/** A request's refusal already said on stderr: the command ends with `code`. */
+/** A request's refusal already said on stderr: the command ends with `code`; `status` is the refusal's HTTP status. */
 class Stopped {
-  constructor(code) {
+  constructor(code, status) {
     this.code = code;
+    this.status = status;
   }
 }
 
@@ -44,13 +49,14 @@ export function packageSha256(files) {
   return hash.digest("hex");
 }
 
-/** The server's manifest reader (its `manifest` export; the server is this package's one dependency), so agent.md is
- *  read here as the target reads it. Loaded for a folder's deploy alone. */
-async function serverManifest(fail) {
+/** The server's manifest module (its `manifest` export; the server is this package's dependency, at the release's own
+ *  version): its reader, so agent.md is read here as the target reads it, and a package's bounds, so a package over
+ *  them is refused here with nothing sent. Loaded for a folder's deploy alone. */
+async function serverReader(fail) {
   // Loaded here: start.mjs loads cli.mjs, which loads this module.
   const { SERVE_PACKAGE } = await import("./start.mjs");
   try {
-    return (await import(`${SERVE_PACKAGE}/manifest`)).manifestOf;
+    return await import(`${SERVE_PACKAGE}/manifest`);
   } catch {
     throw fail(2, `AgentRun's server (${SERVE_PACKAGE}) is not installed beside this command, and it is the server's reader that reads agent.md: nothing was sent.`);
   }
@@ -68,13 +74,28 @@ function rootSchemaOf(manifest, manifestOf) {
 /** A folder's package by path, each file its bytes: agent.md, the skills/, rules/ and evals/ trees, and the answer's
  *  schema file the manifest names at the root. Nothing else of the folder is sent (a .env, a key, a README, another
  *  folder), nor a hidden file or folder inside the trees: `hidden` names each one left out, at the top or in a tree (a
- *  hidden folder once, never what it holds; this CLI's own .agentrun/ is not named). No agent.md, a symbolic link, or
- *  anything that is neither a file nor a folder refuses the deploy with nothing sent. */
+ *  hidden folder once, never what it holds; this CLI's own .agentrun/ is not named). No agent.md, a symbolic link,
+ *  anything that is neither a file nor a folder, or a package over a size bound every target's check holds it to,
+ *  refuses the deploy with nothing sent. Only those bounds are checked here: the rest of a package is the target's to
+ *  check, so a newer target may take what this CLI's server would refuse. */
 async function readFolder(dir, fail) {
+  const { manifestOf, MAX_FILE_BYTES, MAX_PACKAGE_BYTES, MAX_PACKAGE_FILES } = await serverReader(fail);
   const files = new Map();
   const hidden = [];
   const leftOut = (rel, entry) => hidden.push(`${rel}${entry.isDirectory() ? "/" : ""}`);
   let bytes = 0;
+  // The files an agent is given, as the target's check counts them: every file but evals/'s, and the answer's schema
+  // the manifest names wherever it is. Each is held to MAX_FILE_BYTES and all of them to MAX_PACKAGE_BYTES together; a
+  // file under evals/ is held to the import's MAX_BYTES alone (the target gives each its own, larger bound).
+  let agentBytes = 0;
+  let answerSchema;
+  const agents = (rel) => !rel.startsWith("evals/") || rel === answerSchema;
+  /** Why `rel`, of `size` bytes, takes the package past a bound (the check's own words; the import's for its body). */
+  const over = (rel, size) => {
+    const check = agents(rel) && size > MAX_FILE_BYTES ? `${rel}: is over ${MAX_FILE_BYTES} bytes, a package file's limit` : agents(rel) && agentBytes + size > MAX_PACKAGE_BYTES ? `the package's files are over ${MAX_PACKAGE_BYTES} bytes together, POST /v2/agents' own limit` : undefined;
+    if (check) return `The package does not check, so nothing was sent: ${check}.`;
+    return bytes + size > MAX_BYTES ? `The package's files are over the ${MAX_BYTES} bytes an import keeps: nothing was sent.` : undefined;
+  };
   const entryOf = (rel) => {
     try {
       return lstatSync(join(dir, rel));
@@ -89,25 +110,33 @@ async function readFolder(dir, fail) {
       // A hidden file or folder (.env, .DS_Store) is never part of a package: the target leaves it out too.
       for (const one of readdirSync(join(dir, rel), { withFileTypes: true })) {
         if (one.name.startsWith(".")) leftOut(`${rel}/${one.name}`, one);
-        else take(`${rel}/${one.name}`, one);
+        // Its own lstat, for its size: a directory's entry has none, and the size is checked before the file is read.
+        else take(`${rel}/${one.name}`, lstatSync(join(dir, rel, one.name)));
       }
       return;
     }
     if (!entry.isFile()) throw fail(2, `${rel} is neither a file nor a folder: a package holds files and folders alone, so nothing was sent.`);
-    if (files.size >= MAX_FILES) throw fail(2, `The package holds over ${MAX_FILES} files: nothing was sent.`);
+    if (files.size >= MAX_PACKAGE_FILES) throw fail(2, `The package holds over ${MAX_PACKAGE_FILES} files: nothing was sent.`);
+    // Its size before it is read, and its bytes as read (a file that grew meanwhile).
+    const before = over(rel, entry.size);
+    if (before) throw fail(2, before);
     const data = readFileSync(join(dir, rel));
+    const read = over(rel, data.length);
+    if (read) throw fail(2, read);
     bytes += data.length;
-    if (bytes > MAX_BYTES) throw fail(2, `The package's files are over the ${MAX_BYTES} bytes an import keeps: nothing was sent.`);
+    if (agents(rel)) agentBytes += data.length;
     files.set(rel, data);
   };
   const manifest = entryOf(MANIFEST);
   if (!manifest || manifest.isDirectory()) throw fail(2, `${dir} has no agent.md: a package is a folder with agent.md (its manifest in the front matter, the agent's instructions in the body), so nothing was sent.`);
   take(MANIFEST, manifest);
+  const named = manifestOf(files.get(MANIFEST).toString("utf8"))?.output?.schema;
+  if (typeof named === "string") answerSchema = named;
   for (const tree of TREES) {
     const entry = entryOf(tree);
     if (entry && !entry.isFile()) take(tree, entry);
   }
-  const schema = rootSchemaOf(files.get(MANIFEST), await serverManifest(fail));
+  const schema = rootSchemaOf(files.get(MANIFEST), manifestOf);
   const entry = schema === undefined ? undefined : entryOf(schema);
   if (entry && !entry.isDirectory()) take(schema, entry);
   for (const one of readdirSync(dir, { withFileTypes: true })) if (one.name.startsWith(".") && one.name !== LOCK_DIR) leftOut(one.name, one);
@@ -117,7 +146,7 @@ async function readFolder(dir, fail) {
 /** The files as an upload sends them: text as it is, unless JSON's escapes make it longer than base64 would (a file of
  *  newlines or control characters), and any other bytes base64. So the body stays within the base64 size the server's
  *  upload limit allows for. */
-const filesBody = (files) => [...files].sort(([a], [b]) => (a < b ? -1 : a > b ? 1 : 0)).map(([path, data]) => {
+export const filesBody = (files) => [...files].sort(([a], [b]) => (a < b ? -1 : a > b ? 1 : 0)).map(([path, data]) => {
   const text = data.toString("utf8");
   const base64 = data.toString("base64");
   return Buffer.from(text, "utf8").equals(data) && Buffer.byteLength(JSON.stringify(text)) <= base64.length + 2 ? { path, encoding: "utf8", content: text } : { path, encoding: "base64", content: base64 };
@@ -309,16 +338,17 @@ const exitOf = (status, code) => (status === 409 && code === "agent_not_runnable
 /** Requests to one AgentRun (`base`, else the one every command finds), with its token (the CLI's custody: targetOf,
  *  clientOf): `call(method, path, body?, allow?)` answers `{status, value}`, or prints the refusal as every command does
  *  (clientOf's refused) and stops with its exit code. A server not reached is exit 1 here: 3 is a package not
- *  runnable. `ask(method, path, body?)` is for a request the command carries on past: `{value}`, or `{why}` it got
- *  none (the status and the error's message, or the server not reached), nothing printed. */
+ *  runnable. `ask(method, path, body?, {ms}?)` is for a request the command carries on past: `{value}`, or `{why}` it
+ *  got none (the status and the error's message, or the server not reached, or no answer within `ms`, its body too),
+ *  nothing printed. */
 function remote(cli, values, env, io, base) {
   const target = cli.targetOf(base === undefined ? values : { ...values, "base-url": base }, env);
   const client = cli.clientOf(target, io);
-  const send = async (method, path, body) => {
+  const send = async (method, path, body, signal) => {
     let response;
     let bytes;
     try {
-      response = await client.fetch(path, { method, ...(body === undefined ? {} : { headers: { "content-type": "application/json" }, body: JSON.stringify(body) }) });
+      response = await client.fetch(path, { method, signal, ...(body === undefined ? {} : { headers: { "content-type": "application/json" }, body: JSON.stringify(body) }) });
       // The body's read too: an answer whose connection closes after its headers is a server not reached, as one that
       // never answered is.
       bytes = Buffer.from(await response.arrayBuffer());
@@ -334,12 +364,12 @@ function remote(cli, values, env, io, base) {
     }
     return { response, bytes, value };
   };
-  const ask = async (method, path, body) => {
-    const { response, value, unreached } = await send(method, path, body);
+  const ask = async (method, path, body, { ms } = {}) => {
+    const { response, value, unreached } = await send(method, path, body, ms === undefined ? undefined : AbortSignal.timeout(ms));
     if (unreached !== undefined) return { why: `not reached: ${unreached}` };
     // A 2xx with no JSON is no answer to read: an empty list read off it would be a guess.
     if (response.ok) return value === undefined && response.status !== 204 ? { why: `${response.status} with no JSON` } : { value };
-    return { why: `${response.status}${typeof value?.error?.message === "string" ? `: ${value.error.message}` : ""}` };
+    return { status: response.status, why: `${response.status}${typeof value?.error?.message === "string" ? `: ${value.error.message}` : ""}` };
   };
   const call = async (method, path, body, allow = []) => {
     const { response, bytes, value, unreached } = await send(method, path, body);
@@ -349,7 +379,7 @@ function remote(cli, values, env, io, base) {
       return { status: response.status, value };
     }
     const exit = client.refused(response, bytes);
-    throw new Stopped(exitOf(response.status, value?.error?.code) ?? exit);
+    throw new Stopped(exitOf(response.status, value?.error?.code) ?? exit, response.status);
   };
   return { base: target.base, call, ask };
 }
@@ -371,20 +401,70 @@ async function confirmed(io, values, question, offTerminal) {
   }
 }
 
-/** The plan's lines, as the deploy prints them before it applies anything. */
-function planLines(base, template, sha, plan, grants) {
+/** What a deploy target that sets up triggers itself (a backend in front of an install that does not make them, as an
+ *  API-only install does not make a Composio trigger) says it did with each, by name: `triggers_set_up` on its apply's
+ *  answer, and on its plan's (beside `plan` or in it), each `{name, made, enabled?, reason?, message?}`. Its word stands
+ *  over the install's: a trigger it made is never said skipped, whatever the install's plan or warning says, and one it
+ *  did not make is said skipped in its words. A trigger it says nothing of keeps the install's word. */
+function setUpBy(answer) {
+  const listed = Array.isArray(answer?.triggers_set_up) ? answer.triggers_set_up : Array.isArray(answer?.plan?.triggers_set_up) ? answer.plan.triggers_set_up : [];
+  const said = new Map();
+  for (const one of listed) {
+    if (one === null || typeof one !== "object" || typeof one.name !== "string" || typeof one.made !== "boolean") continue;
+    const name = one.name.trim();
+    if (name && !said.has(name)) said.set(name, one);
+  }
+  return said;
+}
+
+const textOf = (value) => (typeof value === "string" && value.trim() ? value.trim() : undefined);
+
+/** Why the target says it did not make `trigger` (setUpBy): its message, else its reason in a sentence of the CLI's. */
+const unmadeWhy = (base, trigger, said) => textOf(said.message) ?? `${base} did not set up the trigger ${trigger.name} (${trigger.kind})${textOf(said.reason) ? `: ${textOf(said.reason)}` : ""}.`;
+
+/** The workspace a deploy acts in, as the target names it: GET /caller's `workspace` (caller/1), where the target's
+ *  capabilities say it serves the route. Null where it does not, where it names none (this machine's server, for its own
+ *  token), or where the read fails in any way: the deploy goes on, naming no workspace. */
+async function workspaceOf(to) {
+  if (!(await servesCaller(to.base))) return null;
+  const { value } = await to.ask("GET", "/caller", undefined, { ms: OPTIONAL_READ_MS });
+  return callerIn(value)?.workspace ?? null;
+}
+
+/** ` in the workspace "NAME" (ID)` for a named workspace (its id once, where it is its name too), else nothing. */
+const inWorkspace = (workspace) => (workspace ? ` in the workspace "${workspace.name}"${workspace.id === workspace.name ? "" : ` (${workspace.id})`}` : "");
+
+/** How long a read the deploy can do without (the caller's workspace, the console page) may take, its answer's body
+ *  too: past it the deploy goes on without it. */
+const OPTIONAL_READ_MS = 5_000;
+
+/** The agent's console page as the target answers it (GET /agents/{id} `console_url`), else null: a read that fails
+ *  takes nothing back from a deploy already applied. */
+async function consoleUrlOf(to, agentId) {
+  const { value } = await to.ask("GET", `/agents/${enc(agentId)}`, undefined, { ms: OPTIONAL_READ_MS });
+  return typeof value?.console_url === "string" ? value.console_url : null;
+}
+
+/** The plan's lines, as the deploy prints them before it applies anything. A trigger the target says it sets up
+ *  (setUpBy) is planned made where the install's plan skips it; one it says it does not is skipped in its words. */
+function planLines(base, template, sha, plan, grants, setUp = new Map(), workspace = null) {
   const rows = [];
   rows.push([plan.action === "revise" ? "~" : "+", "agent", template.name, plan.action === "revise" ? `revise ${plan.agent_id}` : "new"]);
   for (const name of plan.missing_secrets) rows.push(["!", "key", name, "missing: add it on the target"]);
   for (const need of plan.unmatched_mcp) rows.push([need.required ? "!" : "?", "tools", `${need.toolkit} (${need.source})`, need.required ? "missing: save a server of it on the target" : "missing: the agent runs without them"]);
   for (const tool of grants) rows.push(["+", "grant", tool, "allowed"]);
   for (const trigger of plan.triggers) {
-    const mark = { create: "+", update: "~", remove: "-", skip: "!" }[trigger.action] ?? "?";
-    rows.push([mark, "trigger", trigger.name, `${trigger.kind}${trigger.action === "skip" ? ` skipped: ${trigger.reason ?? ""}` : trigger.reason ? ` (${trigger.reason})` : ""}`]);
+    const said = trigger.action === "remove" ? undefined : setUp.get(trigger.name);
+    if (said?.made === false) rows.push(["!", "trigger", trigger.name, `${trigger.kind} skipped: ${unmadeWhy(base, trigger, said)}`]);
+    else if (said?.made && trigger.action === "skip") rows.push(["+", "trigger", trigger.name, `${trigger.kind} (the target sets it up)`]);
+    else {
+      const mark = { create: "+", update: "~", remove: "-", skip: "!" }[trigger.action] ?? "?";
+      rows.push([mark, "trigger", trigger.name, `${trigger.kind}${trigger.action === "skip" ? ` skipped: ${trigger.reason ?? ""}` : trigger.reason ? ` (${trigger.reason})` : ""}`]);
+    }
   }
   if (plan.computer) rows.push([" ", "computer", plan.computer.kind, plan.computer.provider ?? ""]);
   const width = Math.max(...rows.map(([, , name]) => name.length));
-  return [`Plan for ${base} (${template.id}, sha256 ${sha.slice(0, 12)}):`, ...rows.map(([mark, kind, name, what]) => `  ${mark} ${kind.padEnd(8)} ${name.padEnd(width)}  ${what}`.trimEnd())];
+  return [`Plan for ${base}${inWorkspace(workspace)} (${template.id}, sha256 ${sha.slice(0, 12)}):`, ...rows.map(([mark, kind, name, what]) => `  ${mark} ${kind.padEnd(8)} ${name.padEnd(width)}  ${what}`.trimEnd())];
 }
 
 /** What the command deploys: a folder's files, or an install agent's export; its lock; and, for an install agent, the
@@ -468,6 +548,20 @@ async function sourceSchedules(io, from, values) {
   return left ? unpaused() : 0;
 }
 
+/** After the target refused a deploy's plan (its refusal already said, with HTTP status `status`): the upload this
+ *  deploy made there, deleted, so a refused deploy leaves no template behind. Only one the import says it made
+ *  (`replaced: null`): one that replaced an earlier upload of the name, or whose answer does not say, is kept, as is one
+ *  another upload replaced since (a 412: the template under the id is that one's now). The delete names the upload's
+ *  sha, so a target that has stored another upload of the name since keeps it (412, said in nothing). A delete the
+ *  target refuses otherwise is said after the refusal, whose exit code stands. */
+async function dropUpload(io, to, imported, status) {
+  if (imported.replaced !== null || imported.stored === false || status === 412) return;
+  const { id, sha } = imported.template;
+  const path = `/templates/${enc(id)}${typeof sha === "string" ? `?sha=${enc(sha)}` : ""}`;
+  const { status: answered, why } = await to.ask("DELETE", path);
+  if (why && answered !== 412) say(io, `The upload ${id} this deploy made is still on ${to.base}: its delete was refused (${why}). DELETE ${path} there removes it.`);
+}
+
 async function deploy(ctx) {
   const { values, env, io, cli } = ctx;
   const fail = cli.fail;
@@ -489,19 +583,21 @@ async function deploy(ctx) {
   let lock = prior && prior.target === base ? prior : undefined;
   // --agent: the target's agent this deploy is for where no lock here names one there, by its id, or `new` for another.
   // With a lock it may name only the lock's agent while that agent is there: a deploy never moves to another agent on its
-  // own. A lock whose agent is gone from the target is no lock for this: --agent picks the agent, as with none.
+  // own. A lock whose agent this sign-in can't read on the target is no lock for this: --agent picks the agent, as with
+  // none. Such an agent is never called gone: a target answers another workspace's agent as it answers a deleted one (a
+  // 404, or a 403 or 410), so it may well be there for the sign-in that wrote the lock.
   const picked = values.agent;
   if (picked !== undefined && !picked.trim()) throw fail(2, "--agent takes the id of an agent on the target, or new.");
   if (prior && !lock) say(io, `The lock names ${prior.target}; this deploy is to ${base}, so it makes the agent there and the lock names it after.`);
   const to = remote(cli, values, env, io, base);
   if (picked !== undefined && lock && picked !== lock.agent_id) {
-    const { status } = await to.call("GET", `/agents/${enc(lock.agent_id)}`, undefined, [404, 410]);
+    const { status } = await to.call("GET", `/agents/${enc(lock.agent_id)}`, undefined, [403, 404, 410]);
     if (status === 200) throw fail(2, `${from.lock.file} names the agent ${lock.agent_id} on ${base}: --agent ${picked} names another. Nothing was written: leave --agent out to deploy onto ${lock.agent_id}, or remove the lock to deploy to another agent there.`);
-    say(io, `The agent ${lock.agent_id} the lock names is gone from ${to.base}: --agent ${picked} picks the agent this deploy is for, and the lock names it after.`);
+    say(io, `The agent ${lock.agent_id} that ${from.lock.file} names is not on ${to.base} for this sign-in: it was deleted there, or it is another workspace's. --agent ${picked} picks the agent this deploy is for, and the lock names it after.`);
     lock = undefined;
   }
 
-  // The lock's agent as the target has it now: gone (deployed anew), edited since (refused unless --force), or the same
+  // The lock's agent as the target has it now: not there (refused), edited since (refused unless --force), or the same
   // revision with the same package (up to date: nothing sent that writes, unless --params asks for parameters the lock
   // can't vouch for; the apply then keeps the revision when they are the same). With no lock, the agent --agent names,
   // onto its current revision.
@@ -512,7 +608,9 @@ async function deploy(ctx) {
     onto = { agent_id: picked, revision: agent.revision };
   } else if (lock) {
     const { status, value: agent } = await to.call("GET", `/agents/${enc(lock.agent_id)}`, undefined, [404, 410]);
-    if (status !== 200) say(io, `The agent ${lock.agent_id} is gone from ${to.base}: deploying it anew.`);
+    // A target answers another workspace's agent as it answers a deleted one (404, no existence leak), and this CLI
+    // cannot tell which login wrote the lock: a deploy never makes another agent on its own. --agent says which.
+    if (status !== 200) throw fail(2, `The agent ${lock.agent_id} that ${from.lock.file} names is not on ${to.base} for this sign-in: it was deleted there, or it is another workspace's. Nothing was written: sign in to the workspace that has it, --agent ID deploys onto an agent here, or --agent new makes another (the lock then names it).`);
     else {
       if (agent.revision !== lock.revision_id && !values.force) throw fail(2, `The agent ${lock.agent_id} was edited on ${to.base} since this lock was written; --force to replace it with this package (its current revision is not the one ${from.lock.file} names).`);
       if (agent.revision === lock.revision_id && lock.package_sha256 === sha && parameters === undefined) {
@@ -532,9 +630,17 @@ async function deploy(ctx) {
   // The plan and the apply both name the package uploaded here (its sha): another upload of the same name in between
   // makes them 412, never applies a package this deploy did not plan.
   const body = { grants, sha: template.sha, ...(parameters ? { parameters } : {}), ...(onto ?? {}) };
-  const { value: planned } = await to.call("POST", `/templates/${enc(template.id)}/apply`, { ...body, dry_run: true });
+  let planned;
+  try {
+    ({ value: planned } = await to.call("POST", `/templates/${enc(template.id)}/apply`, { ...body, dry_run: true }));
+  } catch (error) {
+    if (error instanceof Stopped) await dropUpload(io, to, imported, error.status);
+    throw error;
+  }
   const plan = planned.plan;
-  for (const line of planLines(to.base, template, sha, plan, grants)) say(io, line);
+  // Read after the upload and its plan, so a deploy refused before them still sends nothing.
+  const workspace = await workspaceOf(to);
+  for (const line of planLines(to.base, template, sha, plan, grants, setUpBy(planned), workspace)) say(io, line);
   // An agent this package already made there with these parameters (the plan's twins), which no lock here names (it is
   // gone, or this CLI never wrote it): another would run beside it, its schedules firing twice. --agent says which.
   const twins = !onto && picked !== "new" && Array.isArray(plan.twins) ? plan.twins : [];
@@ -545,10 +651,10 @@ async function deploy(ctx) {
   if (plan.missing_secrets.length || plan.unmatched_mcp.some((need) => need.required)) {
     const setup = typeof planned.setup_url === "string" ? planned.setup_url : typeof plan.setup_url === "string" ? plan.setup_url : undefined;
     say(io, `Not runnable yet on ${to.base}: add what is marked ! there, then deploy again. Nothing was created.${setup ? ` Finish setup: ${setup}` : ""}`);
-    io.stdout.write(`${JSON.stringify({ status: "not_runnable", target: to.base, template: template.id, plan, ...(setup ? { setup_url: setup } : {}) })}\n`);
+    io.stdout.write(`${JSON.stringify({ status: "not_runnable", target: to.base, workspace, template: template.id, plan, ...(setup ? { setup_url: setup } : {}) })}\n`);
     return 3;
   }
-  if (!(await confirmed(io, values, `Apply this plan to ${to.base}?`, "Not applied: off a terminal, deploy applies only with --yes (read the plan above first)."))) {
+  if (!(await confirmed(io, values, `Apply this plan to ${to.base}${inWorkspace(workspace)}?`, "Not applied: off a terminal, deploy applies only with --yes (read the plan above first)."))) {
     if (io.stdin.isTTY) say(io, "Not applied.");
     return 2;
   }
@@ -556,16 +662,47 @@ async function deploy(ctx) {
   // A trigger the apply could not make yet (a connection or a feed the target lacks; a warning says which) is not in its
   // answer. The lock then names no package, so the next deploy of the same files applies again and makes it once it can.
   // One the target never makes (its plan's skip code not_an_option: a webhook on an API-only install) is no reason to:
-  // the plan above said it is skipped, and the same files stay up to date.
+  // the plan above said it is skipped, and the same files stay up to date. Where the target says what it set up itself
+  // (setUpBy), its word is the one taken: a trigger it made is made, one it did not make is not made yet unless its reason
+  // is not_an_option.
   const there = new Set((applied.triggers ?? []).map((one) => one.name));
-  const unmade = plan.triggers.filter((one) => one.action !== "remove" && one.code !== "not_an_option" && !there.has(one.name)).map((one) => one.name);
+  const setUp = setUpBy(applied);
+  const unmade = plan.triggers
+    .filter((one) => {
+      if (one.action === "remove") return false;
+      const said = setUp.get(one.name);
+      if (said) return !said.made && said.reason !== "not_an_option";
+      return one.code !== "not_an_option" && !there.has(one.name);
+    })
+    .map((one) => one.name);
   const written = { target: to.base, agent_id: applied.agent_id, revision_id: applied.revision_id, package_sha256: unmade.length ? null : sha, deployed_at: new Date().toISOString() };
   from.lock.write(written);
-  for (const warning of applied.warnings ?? []) say(io, `Warning (${warning.field}): ${warning.message}`);
+  // The install's warning on a trigger (triggers.<i>, the package's i-th: the plan's triggers in order, its removals
+  // after them) gives way to the target's word on it: none for one the target made that the install did not, the
+  // target's own warning for one it did not make.
+  const order = plan.triggers.filter((one) => one.action !== "remove");
+  const kindOf = new Map(order.map((one) => [one.name, one.kind]));
+  const replaced = (name) => {
+    const said = name === undefined ? undefined : setUp.get(name);
+    return said !== undefined && (!said.made || !there.has(name));
+  };
+  const warnings = (applied.warnings ?? []).filter((warning) => {
+    const index = /^triggers\.(\d+)(?:\.|$)/.exec(String(warning.field))?.[1];
+    return !replaced(index === undefined ? undefined : order[Number(index)]?.name);
+  });
+  for (const [i, one] of order.entries()) {
+    const said = setUp.get(one.name);
+    if (said?.made === false) warnings.push({ field: `triggers.${i}`, ...(textOf(said.reason) ? { reason: textOf(said.reason) } : {}), message: unmadeWhy(to.base, one, said) });
+  }
+  for (const warning of warnings) say(io, `Warning (${warning.field}): ${warning.message}`);
+  for (const [name, said] of setUp) if (said.made && !there.has(name) && kindOf.has(name)) say(io, `Trigger ${name} (${kindOf.get(name)}) set up by ${to.base}${said.enabled === false ? ", off" : ""}.`);
   if (unmade.length) say(io, `Not made on ${to.base} yet: ${unmade.join(", ")}. Until they are, the lock names no package, so the next deploy applies again (keeping the revision when nothing else changed).`);
-  say(io, `Deployed ${template.name} to ${to.base}: the agent ${applied.agent_id}, revision ${applied.revision_version} (${applied.agent_change}). Lock: ${from.lock.file}.`);
+  say(io, `Deployed ${template.name} to ${to.base}${inWorkspace(workspace)}: the agent ${applied.agent_id}, revision ${applied.revision_version} (${applied.agent_change}). Lock: ${from.lock.file}.`);
+  // The source's schedules first: a slow console read must not keep them firing beside the new agent's.
   const code = from.kind === "agent" ? await sourceSchedules(io, from, values) : 0;
-  io.stdout.write(`${JSON.stringify({ status: "deployed", ...written, revision_version: applied.revision_version, agent_change: applied.agent_change, template: template.id, warnings: applied.warnings ?? [] })}\n`);
+  const consoleUrl = await consoleUrlOf(to, applied.agent_id);
+  if (consoleUrl) say(io, `Open it: ${consoleUrl}`);
+  io.stdout.write(`${JSON.stringify({ status: "deployed", ...written, workspace, console_url: consoleUrl, revision_version: applied.revision_version, agent_change: applied.agent_change, template: template.id, warnings, ...(setUp.size ? { triggers_set_up: [...setUp.values()] } : {}) })}\n`);
   return code;
 }
 
@@ -674,9 +811,9 @@ export const DEPLOY = {
     ["--force", "replace an agent edited on the target since the last deploy"],
     ["--params FILE", "the package's parameters, a JSON object"],
     ["--pause-source", "an install agent: turn its schedules off on this install once deployed (else they fire in both places); exits 1, once deployed, when it could not turn every one off"],
-    ["--agent ID|new", "with no lock for the target: deploy onto its agent ID, or make another agent (new), where it has one this package made with these parameters; with a lock, only the lock's agent while it is there (one gone from the target, any)"],
+    ["--agent ID|new", "with no lock for the target: deploy onto its agent ID, or make another agent (new), where it has one this package made with these parameters; with a lock, only the lock's agent while this sign-in can read it there (one it can't, any)"],
     ["", TOKEN],
-    ["", "Exit codes: 0 deployed or up to date, 2 refused (bad input, edited on the target, an agent there this package made that no lock names, not confirmed), 3 not runnable yet there (nothing made), 1 the target refused or was not reached, or deployed but --pause-source left a schedule on."],
+    ["", "Exit codes: 0 deployed or up to date, 2 refused (bad input, edited on the target, the lock's agent not on the target for this sign-in, an agent there this package made that no lock names, not confirmed), 3 not runnable yet there (nothing made), 1 the target refused or was not reached, or deployed but --pause-source left a schedule on."],
   ],
   options: { to: { type: "string" }, yes: { type: "boolean" }, force: { type: "boolean" }, params: { type: "string" }, "pause-source": { type: "boolean" }, agent: { type: "string" } },
   run: ending(deploy),

@@ -27,16 +27,17 @@ import { dockerPathsForRuns } from "../box-paths.js";
 import { COMPOSIO_KEY_ENV } from "../composio-made.js";
 import { hostCommandRefusals } from "../computers.js";
 import { hostAddressesOnce } from "../docker-host-addresses.js";
+import { closeStoreAfter, renewalDrainFor, stopRenewals } from "../chatgpt-plan.js";
 import { claimInstallsStopped } from "../harness-install.js";
 import { HARNESS_MODULES_ENV, HARNESS_MODULES_SETTING, HARNESS_RECIPES_ENV, HARNESS_RECIPES_SETTING, HARNESS_TABLE_ENV, harnessModulesEnv, harnessModulesOf, harnessRecipesEnv, harnessRecipesOf, harnessTable } from "../harness-table.js";
 import { DEFAULT_PORT, maxRunsOf } from "../host.js";
 import { FAUX_ENV, FAUX_PREFIX, withoutFaux } from "../model.js";
 import { durationMs, runLine } from "../print.js";
 import { bootSealKey } from "../seal-key.js";
-import { handedSecret, SECRET_NAMES, secret } from "../secrets.js";
+import { handedSecret, SECRET_NAMES, secret, withSecrets } from "../secrets.js";
 import { migrationsIn, openStore, RunnerBelowFloor, SchemaVersionUnknown, type Store, StoreAwaitsServer, storePlace, storeTarget } from "../store/index.js";
 import { SCHEMA_VERSION } from "../store/schema.js";
-import { SEAL_KEY_ENV, sealKeyOf } from "../tool-keys.js";
+import { SEAL_KEY_ENV, sealKeyIn } from "../tool-keys.js";
 import { LAUNCH_HOOK_SECRET_ENV } from "../trigger-launch-hook.js";
 import { FAUX_BROWSER_ENV } from "../tools.js";
 import { claimViewOpener } from "../computer-live.js";
@@ -52,6 +53,7 @@ import { startJanitor } from "../workspace/computer-janitor.js";
 import { projectRunEnded } from "../source-sync/checkpoints.js";
 import { runEndComputers } from "../workspace/run-end-computers.js";
 import { sayLoginRunner } from "../claude-login-token.js";
+import { stopLine } from "../stop-signals.js";
 import { createDispatchLoop } from "./dispatch.js";
 import { resolveRunnerLoop } from "./harness-loops.js";
 import type { LoopFactory } from "./loop-contract.js";
@@ -60,11 +62,13 @@ import { RUN_PROCESS_MIB, runnerMemory } from "./memory-claim.js";
 import { childLoops, isolationLoops, type RunIsolation, RunIsolationRefused, runIsolationOf } from "./run-child-host.js";
 import { sweepEndedScratch } from "./scratch-sweep.js";
 import { runCensus } from "../run-census.js";
+import type { ServerRunWorkspaceOptions } from "../workspace/server-run-workspace.js";
 import { RUNNER_LOOPS, RUNNER_RENEW_EVERY_MS, runnerName, startRunner, type Runner, type RunnerEvent, type RunnerMemory } from "./runner.js";
 import { keepPresence, type Presence } from "./presence.js";
 import { diskFreeGate } from "./disk-free.js";
 import { checkLines, checkRunnerEnv, type CheckRow } from "./runner-check.js";
 import { metricLine, startRunnerGauge } from "./runner-metrics.js";
+import { reseededLaunchOf, roundWaitMsOf, runnerShown } from "./learning-reseed.js";
 
 export { RUNNER_RENEW_EVERY_MS } from "./runner.js";
 
@@ -101,7 +105,7 @@ export interface RunnerProcessOptions {
   /** What a person should see at the start (a clock far from the store's Postgres): stderr by default. */
   warn?: (message: string) => void;
   /** How often the store's runner floor is read again (Store.schemaState): each renewal (RUNNER_RENEW_EVERY_MS) unless a
-   *  test says. */
+   *  test says, and soon after each hint the store gives that it changed (Store.watchSchema; watchFloor). */
   floorEveryMs?: number;
 }
 
@@ -156,8 +160,9 @@ export async function openRunnerStore(dataDir: string, env: NodeJS.ProcessEnv, w
  *  tokens (the token and the token list) and API key, the seal key (the runner holds it as its sealKey), the store's connection (its URL holds a
  *  database password), the launch hook's signing secret (the server's alone), and the Composio account key, which the
  *  runner's claim alone reads (composio-made.ts composioEnvKey) and sends only as a granted Composio server's MCP header.
- *  And every OpenTelemetry setting (OTEL_*: OTEL_EXPORTER_OTLP_HEADERS holds a backend's key): a run's process is handed
- *  them on its pipe (secrets.ts OTEL_PAIR), never in an environment, so no harness, tool or computer of a run has them. */
+ *  And every OpenTelemetry setting (OTEL_*: OTEL_EXPORTER_OTLP_HEADERS holds a backend's key): a run's process is never
+ *  handed them, in an environment or on its pipe. It posts its trace over its channel and the runner exports it
+ *  (otel/tracer.ts postedTracing, tracePosts), so no harness, tool or computer of a run has them. */
 const RUNNER_ONLY = (name: string): boolean => name === "AGENTRUN_TOKEN" || name === "AGENTRUN_TOKENS" || name === "AGENTRUN_API_KEY" || name === SEAL_KEY_ENV || name === LAUNCH_HOOK_SECRET_ENV || name === COMPOSIO_KEY_ENV || name.startsWith("AGENTRUN_STORE_") || name.startsWith("OTEL_");
 
 /** A run's environment as the runner hands its loops (AdapterSpecDeps.env): this process's, less the runner's own
@@ -201,8 +206,7 @@ export function besideRunEnv(env: NodeJS.ProcessEnv, switches: NodeJS.ProcessEnv
  *  journal, the seal key and the model route. `booted`: the seal key startRunnerProcess booted against the store (else
  *  this process's, as it was handed or booted). Refused in words with no seal key. */
 export function runnerLoop(store: Store, dataDir: string, env: NodeJS.ProcessEnv = process.env, booted?: Buffer, isolation?: RunIsolation, dial?: HostedDial, paired?: PairedRelay): RunnerParts {
-  const sealKey = booted ?? sealKeyOf(secret(SEAL_KEY_ENV) ?? env[SEAL_KEY_ENV]);
-  if (!sealKey) throw new RunnerRefused(`A runner needs the server's seal key (${SEAL_KEY_ENV}): start it through the server's launcher, which hands it over.`);
+  const sealKey = booted ?? sealKeyIn(secret(SEAL_KEY_ENV) ?? env[SEAL_KEY_ENV], "a runner's secrets", { Refused: RunnerRefused, none: "start the runner through the server's launcher, which hands it over" });
   const runs = runEnv(env);
   // The run's computer at its claim, composed once (runnerComputers): none for the runner's place, a box's computer by the
   // agent's setting, its keys read from the run environment first, then the store's sealed rows; a Docker computer's
@@ -230,7 +234,7 @@ export function runnerLoop(store: Store, dataDir: string, env: NodeJS.ProcessEnv
   };
   // `isolation`: each run a process of its own (run-child-host.ts), as the runner subcommand runs them; none, in this one
   // (a test's runner).
-  const createLoop = isolation ? childLoops({ deps, isolation, log: deps.log }) : createDispatchLoop({ launchOf: (runId) => store.runs.launch(runId), resolve: resolveRunnerLoop(deps) });
+  const createLoop = isolation ? childLoops({ deps, isolation, log: deps.log }) : createDispatchLoop({ launchOf: reseededLaunchOf({ store, data: deps.data, shown: runnerShown(deps), log: deps.log, waitMs: roundWaitMsOf(deps.env) }), resolve: resolveRunnerLoop(deps) });
   return { createLoop, computers: computers.computerDeps, env: runs };
 }
 
@@ -290,6 +294,14 @@ export function checkRunner(options: { dataDir: string; name: string; now?: () =
   return { ok: false, why: `${name}'s heartbeat is ${Math.round(age / 1000)} s old, past ${(2 * RUNNER_RENEW_EVERY_MS) / 1000} s: its loop has stopped` };
 }
 
+/** A runner's census of each run it ends (run-census.ts runCensus), reading the run's files as the server's file routes
+ *  read them: with the secrets this process was started with readable by name (secrets.ts withSecrets, "own"), as the
+ *  server reads its own. The launcher holds them off `env`, and the Archil account key is one: a Mode 2 run's disk opens
+ *  with it, so a census given `env` alone fails every Mode 2 end, and each writes "unscanned". `makeDisk`: a test's
+ *  Archil disk. */
+export const runnerCensus = (store: Store, dataDir: string, sealKey: Buffer, env: NodeJS.ProcessEnv, makeDisk?: ServerRunWorkspaceOptions["makeDisk"]): ReturnType<typeof runCensus> =>
+  runCensus(store, { data: dataDir, sealKey, env: withSecrets(env, "own"), ...(makeDisk ? { makeDisk } : {}) });
+
 /** Opens the store as a runner and starts claiming runs. */
 export async function startRunnerProcess(options: RunnerProcessOptions): Promise<RunnerProcess> {
   const warn = options.warn ?? ((message: string) => void process.stderr.write(`agentrun-serve runner: ${message}\n`));
@@ -327,20 +339,22 @@ export async function startRunnerProcess(options: RunnerProcessOptions): Promise
     // The janitor sweeps with the computers the loop composed, never a second composition. Its lines are the runner's
     // warnings, said where the runner says its others (warn: stderr unless a test gives its own).
     // It sweeps as this runner (its name and its presence's incarnation): a computer kept at a park pinned to another
-    // runner still there is that runner's to end (computer-kept.ts sweepKept).
-    if (options.janitor && typeof parts !== "function") janitor = startJanitor({ store, computers: parts.computers, env: parts.env, log: warn, self: { runner: name, incarnation } });
+    // runner still there is that runner's to end (computer-kept.ts sweepKept). The seal key is the claims' too: it opens
+    // the Archil key a kept computer's mount credential is removed with.
+    if (options.janitor && typeof parts !== "function") janitor = startJanitor({ store, computers: parts.computers, env: parts.env, sealKey: seal.key, log: warn, self: { runner: name, incarnation } });
     // Before it claims: the scratch folders of runs that ended after their runner died (scratch-sweep.ts), said as warnings.
     await sweepEndedScratch(store, options.dataDir, { log: warn });
-    // A run's end lets go of what its earlier claims' computers left, with the same computers (run-end-computers.ts), as
-    // this runner, as the janitor sweeps: a computer kept pinned to another runner still keeping it is that runner's.
-    const runEnded = projectRunEnded(store, typeof parts !== "function" ? runEndComputers({ store, computers: parts.computers, log: warn, self: () => ({ runner: name, incarnation }) }) : undefined);
+    // A run's end lets go of what its earlier claims' computers left, with the same computers (run-end-computers.ts),
+    // and with the janitor's environment and seal key, so a machine kept on Archil it deletes has its mount credential
+    // removed.
+    const runEnded = projectRunEnded(store, typeof parts !== "function" ? runEndComputers({ store, computers: parts.computers, log: warn, env: parts.env, sealKey: seal.key }) : undefined);
     runner = startRunner({
       store,
       createLoop,
       name,
       presence,
       // Each end counts where in the run's files what its caller handed it sits, as the server reads them.
-      census: runCensus(store, { data: options.dataDir, sealKey: seal.key, env }),
+      census: runnerCensus(store, options.dataDir, seal.key, env),
       ...(options.loops ? { loops: options.loops } : {}),
       ...(options.drainMs ? { drainMs: options.drainMs } : {}),
       memory,
@@ -367,15 +381,23 @@ export async function startRunnerProcess(options: RunnerProcessOptions): Promise
   const close = () =>
     (closing ??= (async () => {
       floor.stop();
-      // The janitor's sweep is cut and waited for on its own bound, beside the runner's close, never before it.
-      await Promise.all([janitor?.close(), runner.close()]);
-      // Its relay after its runs: a run's release revokes its machine's token through it. Then its word that it is
-      // there: it claims no more.
-      await relayed?.close();
-      await kept.close();
-      // A first-use install its claims started, stopped as they let go: its npm ends before this process can.
-      await claimInstallsStopped();
-      await store.close();
+      // Its claims' readers start no ChatGPT renewal on its store once the close tells it (RUNNER_RENEWALS_SERVED_MS in,
+      // or the drain's end if sooner: a run the drain lets finish may need one); one OpenAI is answering saves its new
+      // pair before the store closes (awaited last, bounded by the window the close hands, at most RENEWAL_DRAIN_MS:
+      // renewalDrainFor, so it ends inside RUNNER_RENEWAL_BOUND_MS, which every shipped grace holds).
+      let renewalsStopped: Promise<void> | undefined;
+      const stopRenewing = (by?: number) => (renewalsStopped ??= stopRenewals(store, renewalDrainFor(by)));
+      // The renewals' drain and the store's close run whatever the steps before them throw (closeStoreAfter).
+      await closeStoreAfter(async () => {
+        // The janitor's sweep is cut and waited for on its own bound, beside the runner's close, never before it.
+        await Promise.all([janitor?.close(), runner.close(stopRenewing)]);
+        // Its relay after its runs: a run's release revokes its machine's token through it. Then its word that it is
+        // there: it claims no more.
+        await relayed?.close();
+        await kept.close();
+        // A first-use install its claims started, stopped as they let go: its npm ends before this process can.
+        await claimInstallsStopped();
+      }, () => stopRenewing(), store);
       held.release();
     })());
   // A floor above this runner closes it at once: it claims nothing from the read that saw the floor on, drains and hands
@@ -391,39 +413,62 @@ export async function startRunnerProcess(options: RunnerProcessOptions): Promise
   };
 }
 
-/** Reads `store`'s runner floor every `everyMs` (Store.schemaState): `outdated` settles, once, with the words of why,
- *  when it is above `known`, the version this runner's build knows, and the reads stop. A read that fails (a busy store,
- *  a connection down) is tried at the next one: a renew's own failure says so, and only a floor read says to stop. */
-function watchFloor(store: Store, known: number, everyMs: number): { readonly outdated: Promise<string>; stop(): void } {
+/** The least time between two reads of the runner floor that the store's hints ask for (Store.watchSchema): a busy
+ *  store's file changes at each commit, this runner's own included, so its hints are read at most once a second. */
+export const FLOOR_HINT_GAP_MS = 1_000;
+
+/** Reads `store`'s runner floor every `everyMs` (Store.schemaState), and again soon after each hint that the store
+ *  changed under another process (Store.watchSchema: SQLite's file; at most once per FLOOR_HINT_GAP_MS): `outdated`
+ *  settles, once, with the words of why, when it is above `known`, the version this runner's build knows, and the reads
+ *  stop. A read that fails (a busy store, a connection down) is tried at the next one: a renew's own failure says so, and
+ *  only a floor read says to stop. */
+export function watchFloor(store: Store, known: number, everyMs: number): { readonly outdated: Promise<string>; stop(): void } {
   let settle!: (why: string) => void;
   const outdated = new Promise<string>((resolve) => (settle = resolve));
   if (!store.schemaState) return { outdated, stop: () => {} };
   let reading = false;
   let done = false;
+  // When the last read began, and whether a hint came while one was going: that read may have begun before the change.
+  let readAt = 0;
+  let hintedSince = false;
+  let hintTimer: NodeJS.Timeout | undefined;
   const read = async () => {
     if (reading || done) return;
     reading = true;
+    readAt = Date.now();
+    hintedSince = false;
     try {
       const state = await store.schemaState!();
       if (done || state.runnerFloor === null || state.runnerFloor <= known) return;
-      done = true;
-      clearInterval(timer);
+      stop();
       settle(`the store is at schema version ${state.version}, and its runner floor rose to ${state.runnerFloor}, above the version this runner knows (${known}): a later server changed the schema in a way this runner cannot run beside`);
     } catch {
       // Tried again at the next read.
     } finally {
       reading = false;
+      if (hintedSince) hinted();
     }
+  };
+  const hinted = () => {
+    if (done) return;
+    if (reading) return void (hintedSince = true);
+    if (hintTimer) return;
+    hintTimer = setTimeout(() => {
+      hintTimer = undefined;
+      void read();
+    }, Math.max(0, readAt + FLOOR_HINT_GAP_MS - Date.now()));
+    hintTimer.unref();
   };
   const timer = setInterval(() => void read(), everyMs);
   timer.unref();
-  return {
-    outdated,
-    stop: () => {
-      done = true;
-      clearInterval(timer);
-    },
+  const unwatch = store.watchSchema?.(hinted);
+  const stop = () => {
+    done = true;
+    clearInterval(timer);
+    clearTimeout(hintTimer);
+    unwatch?.();
   };
+  return { outdated, stop };
 }
 
 const storeFactories = new WeakSet<object>();
@@ -440,8 +485,9 @@ const isStoreFactory = (made: LoopFactory | StoreFactory): made is StoreFactory 
 /** How long a runner process lets each busy run finish its turn on SIGTERM, unless --drain-timeout or
  *  AGENTRUN_DRAIN_TIMEOUT says: the image's server drain (its CMD's --drain-timeout 6s), so a runner beside a --no-runner
  *  server drains as the server's own runner would.
- *  BOUND: this drain plus the stuck-loop stop after it (runner.ts runnerCloseBoundMs: the claim's lease less its margin,
- *  30 s - 5 s = 25 s) is 6 + 25 = 31 s, inside deploy/compose.yaml's 35 s stop_grace_period for its runners
+ *  BOUND: the close is this drain plus the stuck-loop stop after it (the claim's lease less its margin, 30 s - 5 s), or
+ *  a computer provider's cleanup bound from the close's start and its margins (30 s + 5 s + 5 s), whichever is longer
+ *  (runner.ts runnerCloseBoundMs): 40 s, inside deploy/compose.yaml's 45 s stop_grace_period for its runners
  *  (runner-beside-flags.test.mjs pins it). Raise this default only with that grace. */
 export const RUNNER_DRAIN_TIMEOUT = "6s";
 /** The environment's drain for a runner process when --drain-timeout gives none. */
@@ -536,21 +582,42 @@ export function runnerArgs(argv: readonly string[]): { dataDir: string; loops?: 
  *  then closes: nothing more claimed, the drain, its runs handed back. Answers the floor's words when that was the stop,
  *  else undefined. `ready` is called once the signals are handled, never before: a line that says the runner is ready (on
  *  a pipe, written at once) may bring a SIGTERM back before the next statement runs, and one that came before the
- *  handlers would end the process unclosed. `outdated`: told the floor's words before the close begins. */
-export async function runUntilSignalled(process: Pick<RunnerProcess, "close"> & Partial<Pick<RunnerProcess, "outdated">>, signals: readonly NodeJS.Signals[] = ["SIGTERM", "SIGINT"], ready: () => void = () => {}, outdated: (why: string) => void = () => {}): Promise<string | undefined> {
-  const why = await new Promise<string | undefined>((resolve) => {
-    const done = (value: string | undefined) => {
-      for (const signal of signals) globalThis.process.off(signal, onSignal);
-      resolve(value);
-    };
-    const onSignal = () => done(undefined);
-    for (const signal of signals) globalThis.process.on(signal, onSignal);
-    void process.outdated?.then(done);
-    ready();
-  });
-  if (why !== undefined) outdated(why);
-  await process.close();
-  return why;
+ *  handlers would end the process unclosed. `outdated`: told the floor's words before the close begins. The handlers stay
+ *  until the close is over: a signal again meanwhile (a second docker stop, a double Ctrl-C) is said once through
+ *  `again` and changes nothing, where Node's default would end the process mid-close, a ChatGPT renewal's save cut.
+ *  `signalled`: told the first stop signal's name before the close begins, so a drain shows in the log. */
+export async function runUntilSignalled(process: Pick<RunnerProcess, "close"> & Partial<Pick<RunnerProcess, "outdated">>, signals: readonly NodeJS.Signals[] = ["SIGTERM", "SIGINT"], ready: () => void = () => {}, outdated: (why: string) => void = () => {}, again: (line: string) => void = (line) => console.error(line), signalled: (signal: NodeJS.Signals) => void = () => {}): Promise<string | undefined> {
+  let stopping = false;
+  let said = false;
+  let stop: (value: string | undefined) => void = () => {};
+  const onSignal = (signal: NodeJS.Signals) => {
+    if (!stopping) {
+      signalled(signal);
+      return stop(undefined);
+    }
+    if (said) return;
+    said = true;
+    again("agentrun-serve runner: already stopping: it exits once its runs are handed back and its store is closed.");
+  };
+  // Each by its own name: a signal emitted in this process, as a test emits it, comes with none.
+  const handlers = signals.map((signal) => [signal, () => onSignal(signal)] as const);
+  for (const [signal, handler] of handlers) globalThis.process.on(signal, handler);
+  try {
+    const why = await new Promise<string | undefined>((resolve) => {
+      stop = (value) => {
+        if (stopping) return;
+        stopping = true;
+        resolve(value);
+      };
+      void process.outdated?.then(stop);
+      ready();
+    });
+    if (why !== undefined) outdated(why);
+    await process.close();
+    return why;
+  } finally {
+    for (const [signal, handler] of handlers) globalThis.process.off(signal, handler);
+  }
 }
 
 /** The runner process's last resort (runnerMain installs it for unhandledRejection and uncaughtException): says what
@@ -573,6 +640,7 @@ function said(name: string, event: RunnerEvent): string | undefined {
   if (event.type === "claimed") return `Runner ${name} claimed ${event.claim.runId} (epoch ${event.claim.epoch})`;
   if (event.type === "released") return `Runner ${name} released ${event.runId} (${event.end})`;
   if (event.type === "started" || event.type === "ended") return runLine(event);
+  if (event.type === "learning-deadline") return `Runner ${name} cancels ${event.runId}: a learning run at its deadline`;
   return troubleLine(name, event);
 }
 
@@ -622,7 +690,7 @@ export async function runnerMain(argv: readonly string[], given: NodeJS.ProcessE
   try {
     holds = runnerHolds(args, env);
     // The Archil settings an operator sets, read by every run's claim here as the server reads them (archil-settings.ts):
-    // one of the region and S3 URL without the other, or a value the server would refuse, stops this start as it stops
+    // one set without the region, or a value the server would refuse, stops this start as it stops
     // the server's.
     archilSettingsFromEnv(env);
   } catch (error) {
@@ -665,11 +733,11 @@ export async function runnerMain(argv: readonly string[], given: NodeJS.ProcessE
   // runs before it returns, so a SIGTERM or SIGINT during it (a platform's redeploy) would otherwise end the process by the
   // signal itself, its claims held and a paid request in flight cut. A stop asked then is kept, and the runner closes as
   // soon as its start is done, through the same close as a stop after it: its runs handed back, its store closed.
-  let asked = false;
-  const early = () => void (asked = true);
-  for (const signal of RUNNER_SIGNALS) process.on(signal, early);
+  let asked: NodeJS.Signals | undefined;
+  const early = RUNNER_SIGNALS.map((signal) => [signal, () => void (asked ??= signal)] as const);
+  for (const [signal, handler] of early) process.on(signal, handler);
   const unlisten = () => {
-    for (const signal of RUNNER_SIGNALS) process.off(signal, early);
+    for (const [signal, handler] of early) process.off(signal, handler);
   };
   try {
     started = await startRunnerProcess({
@@ -702,8 +770,11 @@ export async function runnerMain(argv: readonly string[], given: NodeJS.ProcessE
   await hooks.started?.(started);
   // From here the handlers below take the stop, with nothing awaited between: no signal falls in a gap.
   unlisten();
+  // Each stop says its signal, the runs it drains and its bound (stop-signals.ts stopLine), as the server's does.
+  const sayStop = (signal: NodeJS.Signals) => console.error(`agentrun-serve runner: ${stopLine(signal, started.runner.held().length, holds.drainMs)}`);
   if (asked) {
     console.log(`Runner ${started.runner.name} stopping: a stop came during its start`);
+    sayStop(asked);
     await started.close();
     return 0;
   }
@@ -716,7 +787,7 @@ export async function runnerMain(argv: readonly string[], given: NodeJS.ProcessE
     const outdated = await runUntilSignalled(started, RUNNER_SIGNALS, () => {
       console.log(`Runner ${started.runner.name} ready: store ${started.store.kind} schema v${started.store.schema}, ${holds.loops} loops`);
       console.log(`Runner ${started.runner.name} memory: ${started.memoryMib} MiB for runs, each weighed by its harness`);
-    }, (why) => console.error(`agentrun-serve runner: Runner ${started.runner.name} stops claiming and hands its runs back: ${why}. Run a runner of the server's release.`));
+    }, (why) => console.error(`agentrun-serve runner: Runner ${started.runner.name} stops claiming and hands its runs back: ${why}. Run a runner of the server's release.`), undefined, sayStop);
     // Past the floor: non-zero, so its platform starts a runner of the new release in its place.
     return outdated === undefined ? 0 : 3;
   } finally {
@@ -738,7 +809,7 @@ async function runnerCheck(args: ReturnType<typeof runnerArgs>, env: NodeJS.Proc
   const flagged = "harnessModules" in args && args.harnessModules?.length ? args.harnessModules.join(",") : undefined;
   const recipesFlagged = "harnessRecipes" in args && args.harnessRecipes?.length ? args.harnessRecipes.join(",") : undefined;
   const read = (one: string) => (one === HARNESS_MODULES_SETTING && flagged !== undefined ? flagged : one === HARNESS_RECIPES_SETTING && recipesFlagged !== undefined ? recipesFlagged : (secret(one) ?? env[one]));
-  const rows: CheckRow[] = args.heartbeatOnly ? [] : await checkRunnerEnv({ ...(args.dataDir ? { dataDir: args.dataDir } : {}), env, read });
+  const rows: CheckRow[] = args.heartbeatOnly ? [] : await checkRunnerEnv({ ...(args.dataDir ? { dataDir: args.dataDir } : {}), env, read, waitForServer: args.envOnly === true, say: (line) => console.error(`agentrun-serve runner: ${line}`) });
   // What the runner's start refuses before it claims (runnerMain): its run slots, drain and free-model requests, the
   // Archil settings it is given, and its runs' isolation (the user each run runs as, and the image's helper that switches
   // to it), checked the same way, so a runner whose start would stop or claim nothing never passes this check.

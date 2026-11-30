@@ -10,14 +10,14 @@
 //     as model.ts chose it; OpenAI with its key, OpenAI's id; or OpenRouter's Responses API (openRouterOnly, or a model
 //     the run names on it, `openrouter/openai/<model-id>`), the model's whole id. Each key goes as a bearer token.
 //   any wire the runner's model route translates a model's provider onto (wires.ts routed: an Ollama model of this
-//     machine on Anthropic's Messages): the route's own origin and fetch (runner/model-route.ts routeOf), no key, at the
-//     model's catalog price; for every harness on that wire alike.
+//     machine on Anthropic's Messages or OpenAI's Responses): the route's own origin and fetch (runner/model-route.ts
+//     routeOf), no key, at the model's catalog price; for every harness on that wire alike.
 //   claude-agent on Claude Code's login on this machine (claude-login.ts), when the owner turned it on: an Anthropic
 //     model goes on the person's plan, from the CLI itself, with no key of ours and no proxy (`login`).
 import type { HarnessWire as Wire, Wire as ModelWire } from "@parcha/agentrun-kernel";
 import { CredentialUnavailable, ROUTE_ORIGIN } from "@parcha/agentrun-kernel/host";
 import { CLAUDE_LOGIN_PROVIDER, onClaudeLogin, claudeLoginOf, loginServes, type RunLogin } from "./claude-login.js";
-import { chooseModel, FAUX_ENV, hostModel, MODEL_PROVIDER, type ModelNeeds, type ModelRef, ollamaWouldRun, START_OLLAMA } from "./model.js";
+import { chooseModel, FAUX_ENV, gatewayClaudeModel, harnessRuns, hostModel, MODEL_PROVIDER, type ModelNeeds, type ModelRef, ollamaWouldRun, START_OLLAMA } from "./model.js";
 import { modelWire, routed, routedId, translatesOnto, WIRES, wireOf } from "./wires.js";
 import { modelFormWhy } from "./model-form.js";
 import { gatewayHeadersOf } from "./request-metadata.js";
@@ -210,11 +210,18 @@ export function providerFor(wire: Wire, env: NodeJS.ProcessEnv, model: ModelRef,
   const named = `${model.provider}/${model.modelId}`;
   // A harness on its own plan (Cursor's) calls its vendor itself, on its owner's key: no route of ours is its.
   if (!modelWire(wire)) throw new HarnessUnavailable(`${who} runs its model on its own plan, never through a model route of AgentRun's; ${named} is not one to proxy.`);
-  // A model the route translates onto this wire, for any harness on it; never behind serve's gateway, whose models are its.
-  if (routed(wire, model) && !env.AGENT_MODEL_BASE_URL) return routedProvider(env, wire, model);
+  // A model the route translates onto this wire, for a harness on it that runs it (harnessRuns: one whose proxy forwards
+  // with the route's fetch); never behind serve's gateway, whose models are its.
+  if (routed(wire, model) && !env.AGENT_MODEL_BASE_URL) {
+    if (harnessRuns(env, named, who)) return routedProvider(env, wire, model);
+    // One that does not say it forwards the route (a module without forwardsRoute): its requests would never reach the
+    // route, and no key would change that, so its words name what its module must do.
+    throw new HarnessUnavailable(`${who} doesn't forward AgentRun's model route, so it can't run ${named}. To run it, its module must forward its model requests with the fetch its launch hands it (ModuleLaunch.fetch, given to startModelProxy's fetch) and set forwardsRoute: true in its facts.`);
+  }
   if (wire === "anthropic-messages") {
     // A model of serve's gateway that the gateway takes on Messages (a Claude model, model.ts gatewayWire): the gateway's
-    // own route, as on Responses. No harness of this wire chooses one (claude-agent's model is never the gateway's).
+    // own route, as on Responses: claude-agent's default behind the gateway where no key of its own names one
+    // (gatewayClaudeModel).
     if (model.provider === MODEL_PROVIDER && env.AGENT_MODEL_BASE_URL) return gatewayProvider(env, model);
     // Claude Code's login on this machine, turned on here: a model it runs (loginServes: Anthropic's own) goes on it,
     // whatever key is set. Any other, Anthropic's through OpenRouter included, goes on its provider's key below. The
@@ -270,7 +277,8 @@ export type ModelChoice = { model: ModelRef; namedProvider?: string } | { why: s
 /**
  * The model a run on `wire` of `ref` (a revision's `provider/model-id`; none, the host's default for `harness`, whose
  * row's model it is) takes, where its model is chosen on the wire's own settings and not as pi's are (model.ts
- * chooseModel). Anthropic's Messages: never the gateway's model. An Anthropic model is Anthropic's own id, dots as dashes,
+ * chooseModel). Anthropic's Messages: the gateway's model only where no key names one and it is Claude's
+ * (model.ts gatewayClaudeModel). An Anthropic model is Anthropic's own id, dots as dashes,
  * except where the wire reaches Anthropic only through OpenRouter (openRouterOnly), where it keeps the name it was given
  * (OpenRouter's dotted one, as capabilities show it): providerFor names the id on the wire and the catalog entry that
  * prices it. OpenRouter's name for an Anthropic model (pi's, `openrouter/anthropic/<id>`) runs through OpenRouter.
@@ -297,7 +305,13 @@ export async function modelOn(wire: Wire, env: NodeJS.ProcessEnv, ref: string | 
     if (!builtinModels().getModel(vendor, modelId)) return { why: modelFormWhy(env, harness, named, ref === undefined), host: ref === undefined, needs: "model" };
     return { model: { provider: vendor, modelId } };
   }
-  if (!named) return { why: `No model yet for ${harness}: ${ollamaWouldRun(env, harness) ? START_OLLAMA : ""}add an OpenRouter or ${label} key in Settings → Model keys, or set OPENROUTER_API_KEY or ${WIRES[wire].key} where AgentRun starts.`, host: true };
+  if (!named) {
+    // Behind serve's gateway, with no key of its own naming one, the gateway's Claude model on Messages (model.ts
+    // gatewayClaudeModel), spent on the gateway's key as pi's and codex's are.
+    const gateway = wire === "anthropic-messages" ? await gatewayClaudeModel(env) : undefined;
+    if (gateway) return { model: gateway };
+    return { why: `No model yet for ${harness}: ${ollamaWouldRun(env, harness) ? START_OLLAMA : ""}add an OpenRouter or ${label} key in Settings → Model keys, or set OPENROUTER_API_KEY or ${WIRES[wire].key} where AgentRun starts.`, host: true };
+  }
   const slash = named.indexOf("/");
   if (slash < 1) return { why: modelFormWhy(env, harness, named, ref === undefined), host: ref === undefined };
   const [provider, modelId] = [named.slice(0, slash), named.slice(slash + 1)];

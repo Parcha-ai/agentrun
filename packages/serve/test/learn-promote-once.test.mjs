@@ -23,7 +23,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
 import { startFauxGateway } from "./fixtures/faux-gateway.mjs";
-import { landWorkflows, readmeOf, startAt } from "./learned-workflow-seed-support.mjs";
+import { landWorkflows, putPromotions, readmeOf, startAt } from "./learned-workflow-seed-support.mjs";
 
 const { openSqliteStore } = await import("../dist/store/sqlite/store.js");
 const { startRunner } = await import("../dist/runner/runner.js");
@@ -33,11 +33,11 @@ const { adapterRunSpecFromLaunch } = await import("../dist/runner/adapter-run-sp
 const { readLaunchBody } = await import("../dist/run-launch.js");
 const { putGrade, promotionsOf, promotionsShown, recordPromotion } = await import("../dist/learn/promote.js");
 const { WORKFLOW_NAME } = await import("../dist/learn/workflow-draft.js");
-const { learningWorkspace } = await import("../dist/workspace/index.js");
 const { learningCommit } = await import("../dist/learn/commit.js");
+const { learningOf } = await import("../dist/learn/rows.js");
 const { workflowDigest } = await import("../dist/runner/workflow-first.js");
 const { askedForCompile } = await import("../dist/learn/compile.js");
-const { secretsShown, seedOf } = await import("../dist/learning.js");
+const { secretsShown } = await import("../dist/learning.js");
 
 const SEAL_KEY = Buffer.alloc(32, 7);
 const MODEL = "claude-sonnet-5-5";
@@ -67,7 +67,8 @@ const DIGEST_2 = workflowDigest({ workflow: JSON.stringify(answerFlow(REVISED)) 
 
 /** A compile answer whose draft fails its dry run (its answer's state is never written): the compile's failure is on a
  *  promotion record, and no draft ever lands from the faux model. */
-const brokenDraft = (name = "answer") => `\`\`\`\`workflow ${name}\n---\ndescription: Answers a question as a number; use when asked\nexample: {"question":"What is six times seven?"}\n---\n${JSON.stringify({ ...FIRST, name, root: { node: "chain", steps: [{ ...FIRST.root.steps[0], as: "other" }] } })}\n\`\`\`\``;
+const draftOf = (name, flow) => `\`\`\`\`workflow ${name}\n---\ndescription: Answers a question as a number; use when asked\nexample: {"question":"What is six times seven?"}\n---\n${JSON.stringify(flow)}\n\`\`\`\``;
+const brokenDraft = (name = "answer") => draftOf(name, { ...FIRST, name, root: { node: "chain", steps: [{ ...FIRST.root.steps[0], as: "other" }] } });
 
 const offers = (body, name) => (body?.tools ?? []).some((tool) => tool?.name === name);
 const hasResult = (body) => (body?.messages ?? []).some((message) => Array.isArray(message.content) && message.content.some((block) => block?.type === "tool_result"));
@@ -89,19 +90,19 @@ const until = async (done, what, ms = 60_000) => {
 };
 
 /** An agent of `learning` whose `prior` earlier runs (questions "Question 0" … , oldest first) ended on its own path
- *  before `flows` landed in its learning folder (none: nothing lands), a runner claiming every run from its stored
+ *  before `flows` landed on its learning (none: nothing lands), a runner claiming every run from its stored
  *  launch. The agent answers AGENT_SAYS; the workflow's node submits `submit(requestText)` ({answer: 42, sure: true}
  *  by default); a compile ask is answered with brokenDraft(draftName). `landsRevision`: the revision ask is refused
  *  instead (its turn ends before it answers: no draft of it failed its checks), for a test that lands the revision
- *  itself, as a graded recompile merges it. `env`: the runner's environment (a secret-named value in it is one the run
- *  refuses). */
-async function world(t, { learning, prior = 0, flows = [{ name: "answer", description: "Answers a question as a number", workflow: FIRST }], submit, landsRevision = false, env = {}, draftName, childRuns = false } = {}) {
+ *  itself, as a graded recompile merges it. `revision`: a revision ask is answered with this workflow as its draft, one
+ *  that passes the checks. `env`: the runner's environment (a secret-named value in it is one the run refuses). */
+async function world(t, { learning, prior = 0, flows = [{ name: "answer", description: "Answers a question as a number", workflow: FIRST }], submit, landsRevision = false, revision, env = {}, draftName, childRuns = false } = {}) {
   const dir = mkdtempSync(join(process.env.TMPDIR ?? tmpdir(), "learn-promote-once-"));
   const server = await openSqliteStore({ dataDir: dir, role: "server" });
   const store = await openSqliteStore({ dataDir: dir, role: "runner" });
   const gw = await startFauxGateway({
     call: ({ body }) => (offers(body, "submit") && !hasResult(body) ? { name: "submit", input: { value: submit ? submit(JSON.stringify(body)) : { answer: 42, sure: true } } } : undefined),
-    text: ({ body }) => (offers(body, "submit") ? "submitted" : compileAskOf(body) ? brokenDraft(draftName) : AGENT_SAYS),
+    text: ({ body }) => (offers(body, "submit") ? "submitted" : revision && compileAskOf(body).startsWith("One more turn: revise") ? draftOf("answer", revision) : compileAskOf(body) ? brokenDraft(draftName) : AGENT_SAYS),
     refuse: ({ body }) => (landsRevision && compileAskOf(body).startsWith("One more turn: revise") ? { message: "the test lands this revision itself" } : undefined),
   });
   let runner;
@@ -128,7 +129,7 @@ async function world(t, { learning, prior = 0, flows = [{ name: "answer", descri
     const row = await server.runs.get(id);
     return ["ended", "failed", "stopped"].includes(row?.state) && row.runner === null && row;
   }, `run ${id} ended`);
-  const launchOf = (question, learningStart) => ({ input: { content: `${question}?`, question }, title: question, place: { mode: "runner" }, model: { provider: "anthropic", modelId: MODEL }, ...(learningStart ? { learning: learningStart } : {}) });
+  const launchOf = (question, learningStart, cap) => ({ input: { content: `${question}?`, question }, title: question, place: { mode: "runner" }, model: { provider: "anthropic", modelId: MODEL }, ...(learningStart ? { learning: learningStart } : {}), ...(cap !== undefined ? { max_cost_usd: cap } : {}) });
   // The agent's earlier runs: by hand, each ended before the next starts (the newest last), no learning start.
   for (let i = 0; i < prior; i++) {
     await server.runs.create({ id: `prior-${i}`, agentId: "agent-1", revisionId: "rev-1" }, { body: launchOf(`Question ${i}`) });
@@ -136,15 +137,24 @@ async function world(t, { learning, prior = 0, flows = [{ name: "answer", descri
     // No learning start: its runs learn nothing and have no workflow to take (no path metric), the agent's own all the same.
     assert.deepEqual([row.state, row.metrics?.path], ["ended", undefined], JSON.stringify(row));
   }
-  if (flows.length) await landWorkflows(dir, "agent-1", flows);
+  if (flows.length) await landWorkflows(server, "agent-1", flows);
   /** Each run's compile asks: by run id, the asks its requests made (`compiles` reads them after the run). */
   const asks = new Map();
-  /** Runs `id` on `question` at the learning folder's main now, as the server launches it; its compile asks kept. */
-  const start = async (id, question) => {
+  /** Runs `id` on `question` at the agent's newest save now, as the server launches it (under `cap`, when given; at save
+   *  `seed`, when given: a run launched then, queued until now); its compile asks kept. */
+  const start = async (id, question, { cap, seed } = {}) => {
     const before = gw.requests.length;
-    await server.runs.create({ id, agentId: "agent-1", revisionId: "rev-1" }, { body: launchOf(question, startAt((await seedOf(dir, "agent-1")).sha)) });
+    await server.runs.create({ id, agentId: "agent-1", revisionId: "rev-1" }, { body: launchOf(question, startAt(seed ?? (await server.learning.seed("agent-1")).save.id), cap) });
     const row = await ended(id);
     asks.set(id, gw.requests.slice(before).map((request) => compileAskOf(request.body)).filter(Boolean));
+    return row;
+  };
+  /** A person's follow-up `text` on ended run `id`: the run opens again, takes it as a message and ends; its asks kept. */
+  const followUp = async (id, text) => {
+    const before = gw.requests.length;
+    await server.runs.reopen(id, { kind: "steer", body: { text } });
+    const row = await ended(id);
+    asks.set(`${id}+`, gw.requests.slice(before).map((request) => compileAskOf(request.body)).filter(Boolean));
     return row;
   };
   /** The replay runs the agent's checks made (their launch names the run replayed), whatever their state. */
@@ -157,24 +167,19 @@ async function world(t, { learning, prior = 0, flows = [{ name: "answer", descri
     const all = await replays();
     return all.length === count && all.every((row) => ["ended", "failed", "stopped"].includes(row.state) && row.runner === null) && all;
   }, `the ${count} replay runs ended`);
-  return { dir, server, gw, logs, start, asks, replays, replaysEnded };
+  return { dir, server, gw, logs, start, followUp, asks, replays, replaysEnded };
 }
 
-/** Lands `workflow` as the next revision of `answer` on the learning folder's main, as a graded recompile merges it. */
-async function landRevision(dir, workflow, runId) {
-  const folder = learningWorkspace({ mode: "local", data: dir, agentId: "agent-1" });
-  try {
-    const merged = await learningCommit(folder.workspace, {
-      kind: "merge", runId, reason: "revised answer", graded: {},
-      files: [{ path: "workflows/answer/workflow.json", text: JSON.stringify(workflow) }, { path: "workflows/answer/README.md", text: readmeOf("answer", "Answers a question as a number") }],
-    });
-    assert.equal(merged.ok, true, JSON.stringify(merged));
-  } finally {
-    await folder.end();
-  }
+/** Lands `workflow` as the next revision of `answer` on the agent's learning, as a graded recompile merges it. */
+async function landRevision(store, workflow, runId) {
+  const merged = await learningCommit(learningOf(store, "agent-1"), {
+    runId, reason: "revised answer",
+    files: [{ path: "workflows/answer/workflow.json", text: JSON.stringify(workflow) }, { path: "workflows/answer/README.md", text: readmeOf("answer", "Answers a question as a number") }],
+  });
+  assert.equal(merged.ok, true, JSON.stringify(merged));
 }
 
-const decisions = async (server) => (await promotionsOf(server.settings, "agent-1")).map(({ digest, decided }) => [digest, decided]);
+const decisions = async (server) => (await promotionsOf(server.learning, "agent-1")).map(({ digest, decided }) => [digest, decided]);
 
 // Compile once: a draft that fails its checks is the compile's attempt, on a promotion record (a hold naming the failed
 // check, nothing checked). The first earns the one recompile, as a check's hold does; the recompile's failure stops.
@@ -188,7 +193,7 @@ test("(a, e) compile_after 5 on the definition: runs 1-4 compile nothing, run 5 
   }
   assert.deepEqual(asked, [false, false, false, false, true, true, false, false], "compiled at the 5th completed run, its one recompile at the 6th, never again");
   for (const id of ["run-5", "run-6"]) assert.ok(w.asks.get(id)[0].startsWith("One more turn: write this agent's job as a learned workflow."), w.asks.get(id)[0].slice(0, 200));
-  const records = await promotionsOf(w.server.settings, "agent-1");
+  const records = await promotionsOf(w.server.learning, "agent-1");
   assert.deepEqual(records.map(({ workflow, decided, check }) => [workflow, decided, check?.attempt, check?.n, check?.stopped ?? false]), [["answer", "hold", 1, 0, false], ["answer", "hold", 2, 0, true]], JSON.stringify(records));
   for (const { reason } of records) assert.match(reason, /^its draft failed its checks: .+/, reason);
   assert.notEqual(records[0].digest, records[1].digest, "each compile's failure is its own record");
@@ -204,7 +209,7 @@ test("a compile whose failed draft is named after a per-run credential: the cred
   const row = await w.start("run-1", "Question 1");
   assert.equal(row.state, "ended", JSON.stringify(row));
   assert.equal(w.asks.get("run-1").length > 0, true, "the first completed run is asked its compile");
-  const records = await promotionsOf(w.server.settings, "agent-1");
+  const records = await promotionsOf(w.server.learning, "agent-1");
   assert.deepEqual(records.map(({ decided, check }) => [decided, check?.attempt, check?.n]), [["hold", 1, 0]], JSON.stringify(records));
   assert.match(records[0].reason, /^its draft failed its checks: .+/, records[0].reason);
   assert.ok(w.logs.some((line) => line.includes("failed its checks (attempt 1)")), w.logs.join("\n"));
@@ -233,16 +238,16 @@ test("(b) a draft that says what the agent said on its last runs, alone, is prom
   assert.deepEqual(runs.map((row) => row.metrics.replay.of).sort(), ["prior-0", "prior-1", "prior-2", "prior-3", "prior-4"], "the inputs of the agent's last 5 completed runs");
   const second = await w.start("run-2", "What is seven times six");
   assert.deepEqual([second.metrics?.path, second.metrics?.workflow_digest], ["workflow", DIGEST], `served first: ${JSON.stringify(second.metrics)}`);
-  const records = await promotionsOf(w.server.settings, "agent-1");
+  const records = await promotionsOf(w.server.learning, "agent-1");
   assert.deepEqual(records.map(({ decided }) => [decided]), [["replaying"], ["promote"]]);
   const { fields, ...check } = records[1].check;
   assert.deepEqual({ ...check, of: [...check.of].sort(), cost_usd: typeof check.cost_usd }, {
-    compile_after: 5, agree_min: 0.8, alone_min: 0.7, attempt: 1, n: 5, agreed: 5, alone: 5, agent_agreed: 5,
+    compile_after: 5, agree_min: 0.8, alone_min: 0.7, attempt: 1, n: 5, agreed: 5, alone: 5, agent_agreed: 5, joint: true,
     of: ["prior-0", "prior-1", "prior-2", "prior-3", "prior-4"], cost_usd: "number", outcomes: { answered: 5, handed_back: 0, failed: 0, skipped_write: 0 },
   });
   assert.deepEqual(Object.entries(fields).map(([name, one]) => [name, one.workflow_right, one.n, one.known, one.pass]), [["answer", 5, 5, "agent", true]]);
   // Its served runs graded wrong, 20 of them: a graded check would hold or refit it. A check's promotion stands.
-  for (let i = 0; i < 20; i++) await putGrade(w.server.settings, "agent-1", { run: `served-${i}`, correct: false, expected: { answer: 41 }, source: "eval", at: new Date().toISOString(), path: "workflow", workflow: "answer", digest: DIGEST });
+  for (let i = 0; i < 20; i++) await putGrade(w.server.learning, "agent-1", { run: `served-${i}`, correct: false, expected: { answer: 41 }, source: "eval", at: new Date().toISOString(), path: "workflow", workflow: "answer", digest: DIGEST });
   const third = await w.start("run-3", "What is two times twenty-one");
   assert.deepEqual([third.metrics?.path, third.metrics?.workflow_digest], ["workflow", DIGEST], JSON.stringify(third.metrics));
   assert.deepEqual(await decisions(w.server), [[DIGEST, "replaying"], [DIGEST, "promote"]], "no queued, refit, graded or second replay record");
@@ -268,36 +273,36 @@ test("(b) through a run's own process: the draft's check starts, replays the age
 // dropped on read, as if absent: no conversion. The promotions read shows neither, and the revision's check starts (its
 // reservation needs no earlier record of it).
 test("(b) a store holding a saved `queued` record of the revision and a `skipped` one: the promotions read shows neither, and the revision's check starts and promotes it", { timeout: 180_000 }, async (t) => {
-  const { promotionsKey, promotionsShown } = await import("../dist/learn/promote.js");
+  const { promotionsShown } = await import("../dist/learn/promote.js");
   const w = await world(t, { learning: { compile_after: 5 }, prior: 5 });
   const at = new Date().toISOString();
-  await w.server.settings.put(promotionsKey("agent-1"), { v: 1, items: [
+  await putPromotions(w.server, "agent-1", [
     { workflow: "answer", digest: DIGEST, at, decided: "queued", source: "replay", reason: "queued behind another revision's replay" },
     { workflow: "answer", digest: DIGEST_2, at, decided: "skipped", source: "replay", reason: "skipped: a newer revision came first" },
-  ] });
+  ]);
   const same = { text: (text) => text, name: (name) => name };
-  assert.deepEqual(promotionsShown(await promotionsOf(w.server.settings, "agent-1"), same), { promotions: [], serving: [] }, "the read shows neither");
+  assert.deepEqual(promotionsShown(await promotionsOf(w.server.learning, "agent-1"), same), { promotions: [], serving: [] }, "the read shows neither");
   await w.start("run-1", "What is six times seven");
   assert.ok(w.logs.some((line) => line.includes(`answer at ${DIGEST} is new: checking it on 5 inputs`)), w.logs.join("\n"));
   await w.replaysEnded(5);
   const second = await w.start("run-2", "What is seven times six");
   assert.deepEqual([second.metrics?.path, second.metrics?.workflow_digest], ["workflow", DIGEST], JSON.stringify(second.metrics));
-  const shown = promotionsShown(await promotionsOf(w.server.settings, "agent-1"), same);
+  const shown = promotionsShown(await promotionsOf(w.server.learning, "agent-1"), same);
   assert.deepEqual(shown.promotions.map(({ digest, decided }) => [digest, decided]), [[DIGEST, "replaying"], [DIGEST, "promote"]], "neither old state is read or kept");
   assert.deepEqual(shown.serving, [{ workflow: "answer", digest: DIGEST, replaying: null }]);
 });
 
 test("(f) graded inputs: the check judges the whole answer against each grade's expected answer, not the agent's: a draft that says the expected answer where the agent said 42 is promoted", { timeout: 180_000 }, async (t) => {
   const w = await world(t, { learning: { compile_after: 5 }, prior: 5, submit: () => ({ answer: 41, sure: true }) });
-  for (let i = 0; i < 5; i++) await putGrade(w.server.settings, "agent-1", { run: `prior-${i}`, correct: false, expected: { answer: 41, sure: true }, source: "eval", at: new Date().toISOString(), path: "agent" });
+  for (let i = 0; i < 5; i++) await putGrade(w.server.learning, "agent-1", { run: `prior-${i}`, correct: false, expected: { answer: 41, sure: true }, source: "eval", at: new Date().toISOString(), path: "agent" });
   await w.start("run-1", "What is six times seven");
   await w.replaysEnded(5);
   const second = await w.start("run-2", "What is seven times six");
   assert.equal(second.metrics?.path, "workflow", JSON.stringify(second.metrics));
-  const decided = (await promotionsOf(w.server.settings, "agent-1")).at(-1);
+  const decided = (await promotionsOf(w.server.learning, "agent-1")).at(-1);
   assert.deepEqual([decided.decided, decided.check.n, decided.check.agreed], ["promote", 5, 5], decided.reason);
   assert.deepEqual(Object.fromEntries(Object.entries(decided.check.fields).map(([name, one]) => [name, one.by])), {
-    answer: { grade: { n: 5, workflow_right: 5, agent_right: 0, pass: true } },
+    answer: { grade: { n: 5, workflow_right: 5, agent_right: 0 } },
   }, "one field, the whole answer: right on all 5 against the grades, where the agent was right on none");
 });
 
@@ -308,10 +313,10 @@ test("(e) agree_min 0.9 on the definition: 4 of 5 saying what the agent said is 
   await w.replaysEnded(5);
   const second = await w.start("run-2", "What is seven times six");
   assert.equal(second.metrics?.path, "agent", JSON.stringify(second.metrics));
-  const records = await promotionsOf(w.server.settings, "agent-1");
+  const records = await promotionsOf(w.server.learning, "agent-1");
   const held = records.findLast(({ digest }) => digest === DIGEST);
   assert.deepEqual([held.decided, held.check.agree_min, held.check.alone_min, held.check.n, held.check.agreed, held.check.alone], ["hold", 0.9, 0.7, 5, 4, 5], JSON.stringify(held.check));
-  assert.deepEqual(held.check.disagreements, [{ run: "prior-0", input: JSON.stringify({ content: "Question 0?", question: "Question 0" }), agent: AGENT_SAYS, draft: JSON.stringify({ answer: 41, sure: true }), fields: ["answer"] }]);
+  assert.deepEqual(held.check.disagreements, [{ run: "prior-0", input: JSON.stringify({ content: "Question 0?", question: "Question 0" }), agent: AGENT_SAYS, draft: JSON.stringify({ answer: 41, sure: true }), differs_on: "answer", fields: ["answer"] }], "no fast model: the agent's own model compared them, in its words");
   // Run-2's end asked the one revision; the faux model's draft of it failed its checks: the recompile's attempt, so it stops.
   const failed = records.at(-1);
   assert.deepEqual([failed.workflow, failed.decided, failed.check.attempt, failed.check.n, failed.check.stopped, failed.check.agree_min], ["answer", "hold", 2, 0, true, 0.9], JSON.stringify(failed));
@@ -320,15 +325,15 @@ test("(e) agree_min 0.9 on the definition: 4 of 5 saying what the agent said is 
 
 test("(f) graded inputs: a draft that says neither the expected 41 nor the agent's 42 is held, though the agent was wrong on every one", { timeout: 180_000 }, async (t) => {
   const w = await world(t, { learning: { compile_after: 5 }, prior: 5, submit: () => ({ answer: 7, sure: true }) });
-  for (let i = 0; i < 5; i++) await putGrade(w.server.settings, "agent-1", { run: `prior-${i}`, correct: false, expected: { answer: 41, sure: true }, source: "eval", at: new Date().toISOString(), path: "agent" });
+  for (let i = 0; i < 5; i++) await putGrade(w.server.learning, "agent-1", { run: `prior-${i}`, correct: false, expected: { answer: 41, sure: true }, source: "eval", at: new Date().toISOString(), path: "agent" });
   await w.start("run-1", "What is six times seven");
   await w.replaysEnded(5);
   const second = await w.start("run-2", "What is seven times six");
   assert.equal(second.metrics?.path, "agent", JSON.stringify(second.metrics));
-  const held = (await promotionsOf(w.server.settings, "agent-1")).find((one) => one.decided === "hold" && one.check?.n);
+  const held = (await promotionsOf(w.server.learning, "agent-1")).find((one) => one.decided === "hold" && one.check?.n);
   assert.ok(held, "the check held it");
   assert.deepEqual(Object.keys(held.check.fields), ["answer"], "no field is made from a grade's keys");
-  assert.deepEqual(held.check.fields.answer.by, { grade: { n: 5, workflow_right: 0, agent_right: 0, pass: false } }, held.reason);
+  assert.deepEqual(held.check.fields.answer.by, { grade: { n: 5, workflow_right: 0, agent_right: 0 } }, held.reason);
   assert.deepEqual(held.check.disagreements.map((one) => one.expected), Array.from({ length: 5 }, () => [{ field: "answer", known: "grade", value: JSON.stringify({ answer: 41, sure: true }) }]), "each disagreement carries the known answer it missed, whole");
 });
 
@@ -343,7 +348,7 @@ test("(c) under the bar: held, the next run is asked one revision with the input
   // agent's; its end asks the one revision, the disagreements fenced as data.
   const second = await w.start("run-2", "Question 11");
   assert.equal(second.metrics?.path, "agent", JSON.stringify(second.metrics));
-  const held = (await promotionsOf(w.server.settings, "agent-1")).at(-1);
+  const held = (await promotionsOf(w.server.learning, "agent-1")).at(-1);
   assert.deepEqual([held.digest, held.decided, held.check.attempt, held.check.n, held.check.alone, held.check.agreed, held.check.stopped], [DIGEST, "hold", 1, 5, 4, 2, undefined]);
   const wrong = JSON.stringify({ answer: 41, sure: true });
   assert.deepEqual(held.check.disagreements.map(({ run, draft, escalated }) => [run, draft ?? null, escalated === undefined ? null : "handed back"]).sort(), [["prior-1", wrong, null], ["prior-2", null, "handed back"], ["prior-3", wrong, null]]);
@@ -358,13 +363,13 @@ test("(c) under the bar: held, the next run is asked one revision with the input
   for (const part of ["Question 1?", "Question 2?", "Question 3?", `The draft's answer: ${JSON.stringify({ answer: 41, sure: true })}`, "The draft handed it back", `Your answer: ${AGENT_SAYS}`]) assert.ok(fence.includes(part), part);
   for (const agreed of ["Question 0?", "Question 4?"]) assert.ok(!fence.includes(agreed), `${agreed}: an input it agreed on is not among them`);
   // The revision lands (the test lands it; the faux model refused the ask): its one check runs on the next run.
-  await landRevision(w.dir, answerFlow(REVISED), "run-2");
+  await landRevision(w.server, answerFlow(REVISED), "run-2");
   const third = await w.start("run-3", "Question 12");
   assert.equal(third.metrics?.path, "agent");
   await w.replaysEnded(10);
   const fourth = await w.start("run-4", "Question 13");
   assert.deepEqual([fourth.metrics?.path, fourth.metrics?.workflow_digest], ["workflow", DIGEST_2], JSON.stringify(fourth.metrics));
-  const records = await promotionsOf(w.server.settings, "agent-1");
+  const records = await promotionsOf(w.server.learning, "agent-1");
   assert.deepEqual(records.map(({ digest, decided }) => [digest, decided]), [[DIGEST, "replaying"], [DIGEST, "hold"], [DIGEST_2, "replaying"], [DIGEST_2, "promote"]]);
   assert.deepEqual([records[3].check.attempt, records[3].check.n, records[3].check.agreed], [2, 5, 5]);
 });
@@ -375,18 +380,18 @@ test("(c, d) the revision's check holds it too: stopped, its numbers on the reco
   await w.replaysEnded(5);
   await w.start("run-2", "Question 11");
   assert.equal(w.asks.get("run-2").length > 0, true, "the one revision is asked");
-  await landRevision(w.dir, answerFlow(REVISED), "run-2");
+  await landRevision(w.server, answerFlow(REVISED), "run-2");
   await w.start("run-3", "Question 12");
   await w.replaysEnded(10);
   const fourth = await w.start("run-4", "Question 13");
   assert.equal(fourth.metrics?.path, "agent", "nothing serves: the agent keeps the runs");
-  const records = await promotionsOf(w.server.settings, "agent-1");
+  const records = await promotionsOf(w.server.learning, "agent-1");
   assert.deepEqual(records.map(({ digest, decided }) => [digest, decided]), [[DIGEST, "replaying"], [DIGEST, "hold"], [DIGEST_2, "replaying"], [DIGEST_2, "hold"]]);
   const stopped = records[3];
   // On the newest 5: run-2 and run-1 (42), prior-4 (42), prior-3 (41), prior-2 (handed back): 4 alone, 3 agree (75%).
   assert.deepEqual([stopped.check.attempt, stopped.check.stopped, stopped.check.n, stopped.check.alone, stopped.check.agreed], [2, true, 5, 4, 3]);
   assert.deepEqual(stopped.check.of, ["run-2", "run-1", "prior-4", "prior-3", "prior-2"]);
-  assert.match(stopped.reason, /held on answer, and this was the recompile's check, so it stops: nothing compiles again until a hold or its owner acts$/);
+  assert.match(stopped.reason, /; compared by the agent's own model \(claude-sonnet-5-5; no fast model is set\): held on answer; .*, and this was the recompile's check, so it stops: nothing compiles again until a correction or compile_after new runs of the agent's own restart it$/);
   // Every run after the stop is still the agent's and asks no compile.
   for (let i = 5; i <= 8; i++) {
     const row = await w.start(`run-${i}`, `Question ${10 + i}`);
@@ -394,6 +399,19 @@ test("(c, d) the revision's check holds it too: stopped, its numbers on the reco
     assert.deepEqual(w.asks.get(`run-${i}`), [], `run-${i} compiles nothing`);
   }
   assert.equal((await w.replays()).length, 10, "no third check");
+});
+
+// Once per hold, on the agent's own runs: the revise the run after the hold was asked is on its kept learning as that
+// hold's (its compile record names the held digest), so with nothing landed the run after it asks none.
+test("(c) once per hold: the run after the hold is asked the revise; nothing lands, and the run after it asks none", { timeout: 240_000 }, async (t) => {
+  const w = await world(t, { learning: { compile_after: 5 }, prior: 5, submit: twice(true), landsRevision: true });
+  await w.start("run-1", "Question 10");
+  await w.replaysEnded(5);
+  await w.start("run-2", "Question 11");
+  assert.ok(w.asks.get("run-2")[0]?.startsWith("One more turn: revise your learned workflow `answer`"), w.asks.get("run-2")[0]?.slice(0, 200));
+  const third = await w.start("run-3", "Question 12");
+  assert.equal(third.metrics?.path, "agent", JSON.stringify(third.metrics));
+  assert.deepEqual(w.asks.get("run-3"), [], "the hold's one revise was asked: none again");
 });
 
 /** Two learned workflows of an agent: `answer` stopped (its one recompile's check held it too) and `second` held (its
@@ -404,8 +422,8 @@ async function stoppedAndHeld(t, secondNeeds) {
   const at = new Date().toISOString();
   const bar = { compile_after: 5, agree_min: 0.8, alone_min: 0.7 };
   const hold = (workflow, digest, check) => ({ workflow, digest, at, decided: "hold", reason: "held", check });
-  await recordPromotion(w.server.settings, "agent-1", hold("answer", DIGEST, { ...bar, attempt: 2, n: 5, alone: 4, agreed: 3, stopped: true }), () => true);
-  await recordPromotion(w.server.settings, "agent-1", hold("second", workflowDigest({ workflow: JSON.stringify(second) }), { ...bar, attempt: 1, n: 5, alone: 4, agreed: 2 }), () => true);
+  await recordPromotion(w.server.learning, "agent-1", hold("answer", DIGEST, { ...bar, attempt: 2, n: 5, alone: 4, agreed: 3, stopped: true }), () => true);
+  await recordPromotion(w.server.learning, "agent-1", hold("second", workflowDigest({ workflow: JSON.stringify(second) }), { ...bar, attempt: 1, n: 5, alone: 4, agreed: 2 }), () => true);
   return w;
 }
 
@@ -422,6 +440,75 @@ test("(c) a stopped workflow is never asked a recompile, whatever else is held: 
   const w = await stoppedAndHeld(t, ["question", "other"]);
   await w.start("run-1", "Question 10");
   assert.deepEqual(w.asks.get("run-1"), []);
+});
+
+// A stop restarts on new evidence: compile_after of the agent's own runs started after it, or a correction merged after
+// it. The restart is attempt 1 again: one compile and its one recompile, then stopped, and only evidence newer than that
+// stop restarts it again.
+test("(g) a stopped compile restarts once compile_after own runs started after the stop: one compile and one recompile, then stopped again; fewer runs since the newest stop compile nothing", { timeout: 240_000 }, async (t) => {
+  const w = await world(t, { learning: { compile_after: 2 }, flows: [] });
+  const asked = [];
+  for (let i = 1; i <= 7; i++) {
+    const row = await w.start(`run-${i}`, `Question ${i}`);
+    assert.equal(row.state, "ended", JSON.stringify(row));
+    asked.push(w.asks.get(`run-${i}`).length > 0);
+  }
+  // run-2 compiles, run-3 recompiles and stops; run-4 is 1 run since the stop; run-5 is 2: restarted, and run-6 is its
+  // recompile, stopped again; run-7 is 1 run since that stop (4 since the first: the first stop restarts nothing more).
+  assert.deepEqual(asked, [false, true, true, false, true, true, false]);
+  const records = await promotionsOf(w.server.learning, "agent-1");
+  assert.deepEqual(records.map(({ decided, check }) => [decided, check?.attempt, check?.stopped ?? false]), [["hold", 1, false], ["hold", 2, true], ["hold", 1, false], ["hold", 2, true]], JSON.stringify(records));
+});
+
+test("(h) a check's stopped workflow restarts on a correction merged after the stop: the next run revises it (attempt 1), the run after recompiles it (attempt 2, stopped); a run before the correction, and one after the second stop, ask nothing", { timeout: 240_000 }, async (t) => {
+  const w = await world(t, { learning: { compile_after: 5 }, prior: 5 });
+  const bar = { compile_after: 5, agree_min: 0.8, alone_min: 0.7 };
+  await recordPromotion(w.server.learning, "agent-1", { workflow: "answer", digest: DIGEST, at: new Date().toISOString(), decided: "hold", reason: "held", check: { ...bar, attempt: 2, n: 5, alone: 5, agreed: 0, stopped: true } }, () => true);
+  const revises = (id) => w.asks.get(id).filter((ask) => ask.startsWith("One more turn: revise your learned workflow `answer`"));
+
+  await w.start("run-1", "Question 10");
+  assert.deepEqual(w.asks.get("run-1"), [], "1 run since the stop and no correction: stopped");
+
+  const corrected = await learningCommit(learningOf(w.server, "agent-1"), { runId: "owner-fix-1", reason: "the owner's correction", files: [{ path: "corrections.md", text: "- The answer to every question is 42.\n" }] });
+  assert.equal(corrected.ok, true, JSON.stringify(corrected));
+
+  await w.start("run-2", "Question 11");
+  assert.ok(revises("run-2").length > 0, `restarted by the correction: ${w.asks.get("run-2")[0]?.slice(0, 160)}`);
+  await w.start("run-3", "Question 12");
+  assert.ok(revises("run-3").length > 0, `the restart's one recompile: ${w.asks.get("run-3")[0]?.slice(0, 160)}`);
+  await w.start("run-4", "Question 13");
+  assert.deepEqual(w.asks.get("run-4"), [], "a third compile in one restart: refused (the correction is older than the newest stop)");
+
+  const failed = (await promotionsOf(w.server.learning, "agent-1")).filter((one) => one.digest !== DIGEST);
+  assert.deepEqual(failed.map(({ workflow, check }) => [workflow, check?.attempt, check?.stopped ?? false]), [["answer", 1, false], ["answer", 2, true]], JSON.stringify(failed));
+});
+
+// Review on #4090 (PRRT_kwDOUmdVMs68v93g): a recompile whose draft failed writes its stop under the failed run's own
+// digest, so main's revision is still an attempt-1 hold, not stopped. Its restart is a first compile all the same: the
+// restart's revise is attempt 1 (its failed draft earns the one recompile), and only that recompile stops it again.
+test("(i) a hold whose recompile's draft failed (the stop under its own digest) restarts on a correction: the restart's revise is attempt 1, its recompile attempt 2 (stopped), then nothing", { timeout: 240_000 }, async (t) => {
+  const { draftFailedDigest } = await import("../dist/runner/learning-end.js");
+  const { DRAFT_FAILED } = await import("../dist/learn/compile.js");
+  const w = await world(t, { learning: { compile_after: 5 }, prior: 5 });
+  const bar = { compile_after: 5, agree_min: 0.8, alone_min: 0.7 };
+  const held = new Date(Date.now() - 2000).toISOString();
+  await recordPromotion(w.server.learning, "agent-1", { workflow: "answer", digest: DIGEST, at: held, decided: "hold", reason: "held", check: { ...bar, attempt: 1, n: 5, alone: 5, agreed: 0 } }, () => true);
+  const stop = draftFailedDigest("old-recompile");
+  await recordPromotion(w.server.learning, "agent-1", { workflow: "answer", digest: stop, at: new Date(Date.now() - 1000).toISOString(), decided: "hold", reason: `${DRAFT_FAILED}: no draft passed. It was the recompile, so it stops`, check: { ...bar, attempt: 2, n: 0, alone: 0, agreed: 0, agent_agreed: 0, of: [], stopped: true } }, () => true, { anyDigest: true });
+  const revises = (id) => w.asks.get(id).filter((ask) => ask.startsWith("One more turn: revise your learned workflow `answer`"));
+
+  const corrected = await learningCommit(learningOf(w.server, "agent-1"), { runId: "owner-fix-1", reason: "the owner's correction", files: [{ path: "corrections.md", text: "- The answer to every question is 42.\n" }] });
+  assert.equal(corrected.ok, true, JSON.stringify(corrected));
+
+  await w.start("run-1", "Question 10");
+  assert.ok(revises("run-1").length > 0, `restarted by the correction: ${w.asks.get("run-1")[0]?.slice(0, 160)}`);
+  await w.start("run-2", "Question 11");
+  assert.ok(revises("run-2").length > 0, `the restart's one recompile: ${w.asks.get("run-2")[0]?.slice(0, 160)}`);
+  await w.start("run-3", "Question 12");
+  assert.deepEqual(w.asks.get("run-3"), [], "a third compile in one restart: refused");
+
+  const failed = (await promotionsOf(w.server.learning, "agent-1")).filter((one) => one.digest !== DIGEST && one.digest !== stop);
+  assert.deepEqual(failed.map(({ workflow, check }) => [workflow, check?.attempt, check?.stopped ?? false]), [["answer", 1, false], ["answer", 2, true]], JSON.stringify(failed));
 });
 
 // Review on #3032 r4 (PRRT_kwDOUmdVMs64MQC-): the compile ask counts the agent's own completed runs before anything limits
@@ -441,9 +528,272 @@ test("(a) compile_after 5, 5 own completed runs then 250 workflow-served runs, t
       list: async ({ state, archived, limit } = {}) => newestFirst.filter((row) => (state === undefined || row.state === state) && (archived === undefined || (row.archivedAt !== null) === archived)).slice(0, limit),
     },
     agents: { revision: async () => ({ body: { learning: { compile_after: 5 } } }) },
-    learning: { proposal: async () => undefined },
+    // Past the due count, the turn reads the agent's learning (its saves): each read counted, and failed here.
+    learning: { proposal: async () => undefined, records: async () => [], ...Object.fromEntries(["saveOf", "newest", "itemsAt"].map((read) => [read, async () => { opened++; throw new Error("learning read: the compile is due"); }])) },
   };
-  const deps = { store, learningFolder: () => { opened++; throw new Error("folder opened: the compile is due"); } };
+  const deps = { store };
   await askOf(deps, { runId: "now", agentId: "agent-1", outcome: "completed", refuse: [], seedWorkflows: 0 }).catch(() => undefined);
   assert.equal(opened > 0, true, "the 5 own runs are found behind the 250 served ones: the compile is due");
+});
+
+// AQ-20 pin: a correction merged after a check promoted a workflow. The workflow serves runs first with no model turn, so
+// corrections.md (laid under # Learned on agent turns only) never reaches its answers; a revision is asked only of a held
+// workflow, and a correction restarts only a stopped one (correctedSince). The next run must not be served by the same
+// frozen revision as if the correction never came: it goes to the agent, or the workflow is asked a revise with it.
+test("AQ-20: a correction merged while a promoted workflow serves: the next run is not served by the same frozen revision with no revise asked", { timeout: 240_000 }, async (t) => {
+  const w = await world(t, { learning: { compile_after: 5 }, prior: 5 });
+  await w.start("run-1", "What is six times seven");
+  await w.replaysEnded(5);
+  const served = await w.start("run-2", "What is seven times six");
+  assert.deepEqual([served.metrics?.path, served.metrics?.workflow_digest], ["workflow", DIGEST], `served first before the correction: ${JSON.stringify(served.metrics)}`);
+
+  const corrected = await learningCommit(learningOf(w.server, "agent-1"), { runId: "owner-fix-1", reason: "the owner's correction", files: [{ path: "corrections.md", text: "- The answer to every question is 41, never 42.\n" }] });
+  assert.equal(corrected.ok, true, JSON.stringify(corrected));
+
+  const after = await w.start("run-3", "What is two times twenty-one");
+  const revised = (w.asks.get("run-3") ?? []).some((ask) => ask.startsWith("One more turn: revise your learned workflow `answer`"));
+  t.diagnostic(`after the correction: path ${after.metrics?.path}, digest ${after.metrics?.workflow_digest}, revise asked ${revised}, decisions ${JSON.stringify(await decisions(w.server))}`);
+  assert.ok(!(after.metrics?.path === "workflow" && after.metrics?.workflow_digest === DIGEST && !revised), "the frozen workflow served the run as if no correction came, and no revise was asked");
+});
+
+// AQ-20 (lead ruling A + D): a correction merged after the serving promotion holds the workflow. The next fitting run is
+// the agent's (it reads # Learned, the correction among it) with the hold's one revise asked, under that run's own cap;
+// the revised digest serves only once its own replay check passes. A correction merged before the promotion was there
+// when the workflow was checked: it holds nothing. The person who corrected is told whether it applies now, after a
+// revise, or waits.
+const { CORRECTED_HOLD } = await import("../dist/runner/promotion.js");
+const { runLearningEnd } = await import("../dist/store-reads/learning.js");
+const { wordsOf, said } = await import("../dist/learning-words.js");
+const { correctionAppliesOf } = await import("../dist/runner/learning-end.js");
+const REVISE_ASK = "One more turn: revise your learned workflow `answer`";
+/** The revision the faux model drafts when a revise is asked: its node told to answer exactly, on the agent's model (an
+ *  answering node on the fast tier is refused by the draft checks). */
+const REVISION = (() => {
+  const flow = answerFlow(REVISED);
+  const { tier: _fast, ...answering } = flow.root.steps[0];
+  return { ...flow, root: { ...flow.root, steps: [answering, flow.root.steps[1]] } };
+})();
+const revisesIn = (w, id) => (w.asks.get(id) ?? []).filter((ask) => ask.startsWith(REVISE_ASK));
+/** The owner's correction, merged by a person's save (the corrections API's write): no run's round. */
+const correct = async (w, line = "- The answer to every question is 41, never 42.") => {
+  const done = await learningCommit(learningOf(w.server, "agent-1"), { runId: `owner-fix-${randomBytes(4).toString("hex")}`, reason: "the owner's correction", files: [{ path: "corrections.md", text: `${line}\n` }] });
+  assert.equal(done.ok, true, JSON.stringify(done));
+};
+/** `answer` promoted on its check of the agent's 5 earlier runs, and serving run-2. */
+const promotedWorld = async (t, options = {}) => {
+  const w = await world(t, { learning: { compile_after: 5 }, prior: 5, ...options });
+  await w.start("run-1", "What is six times seven");
+  await w.replaysEnded(5);
+  const served = await w.start("run-2", "What is seven times six");
+  assert.deepEqual([served.metrics?.path, served.metrics?.workflow_digest], ["workflow", DIGEST], `served first before the correction: ${JSON.stringify(served.metrics)}`);
+  return w;
+};
+/** The newest record of `answer` at `digest`. */
+const recordAt = async (w, digest) => (await promotionsOf(w.server.learning, "agent-1")).findLast((one) => one.digest === digest);
+/** The digest of the revision run `id`'s compile kept. */
+const revisedBy = async (w, id) => (await w.server.learning.proposal(id))?.proposal?.compiled?.digest;
+
+test("AQ-20 (i): a correction after the promotion holds `answer`: run-3 goes to the agent with one revise asked, its revision is replayed before it serves, and serves once that replay passes", { timeout: 300_000 }, async (t) => {
+  const w = await promotedWorld(t, { revision: REVISION });
+  await correct(w);
+  const third = await w.start("run-3", "What is two times twenty-one");
+  assert.equal(third.metrics?.path, "agent", `the agent takes the fitting run: ${JSON.stringify(third.metrics)}`);
+  assert.equal(revisesIn(w, "run-3").length, 1, `one revise asked: ${JSON.stringify(w.asks.get("run-3").map((ask) => ask.slice(0, 120)))}`);
+  const held = await recordAt(w, DIGEST);
+  assert.equal(held.decided, "hold", JSON.stringify(held));
+  assert.ok(held.reason.startsWith(CORRECTED_HOLD), held.reason);
+  assert.ok(revisesIn(w, "run-3")[0].includes(CORRECTED_HOLD), "the revise ask says why it was held");
+  const revised = await revisedBy(w, "run-3");
+  assert.match(revised ?? "", /^[0-9a-f]{16}$/, "run-3 kept the revision");
+  assert.notEqual(revised, DIGEST);
+  // The revision is checked first: the agent keeps the runs until its replays decide it.
+  const fourth = await w.start("run-4", "What is three times fourteen");
+  assert.equal(fourth.metrics?.path, "agent", `the revision is not served before its replay: ${JSON.stringify(fourth.metrics)}`);
+  assert.equal((await recordAt(w, revised)).decided, "replaying");
+  await w.replaysEnded(10);
+  const fifth = await w.start("run-5", "What is fourteen times three");
+  assert.deepEqual([fifth.metrics?.path, fifth.metrics?.workflow_digest], ["workflow", revised], `the revision serves once its replay passed: ${JSON.stringify(fifth.metrics)}`);
+  assert.deepEqual((await decisions(w.server)).slice(-4), [[DIGEST, "promote"], [DIGEST, "hold"], [revised, "replaying"], [revised, "promote"]]);
+});
+
+test("AQ-20 (i): the revision a correction asked fails its replay: it never serves, nor does the held revision before it", { timeout: 300_000 }, async (t) => {
+  const w = await promotedWorld(t, { revision: REVISION, submit: (text) => (text.includes("exactly") ? { answer: 41, sure: true } : { answer: 42, sure: true }) });
+  await correct(w);
+  await w.start("run-3", "What is two times twenty-one");
+  assert.equal(revisesIn(w, "run-3").length, 1);
+  const revised = await revisedBy(w, "run-3");
+  await w.start("run-4", "What is three times fourteen");
+  await w.replaysEnded(10);
+  const fifth = await w.start("run-5", "What is fourteen times three");
+  assert.equal(fifth.metrics?.path, "agent", `no revision serves: ${JSON.stringify(fifth.metrics)}`);
+  assert.deepEqual([(await recordAt(w, revised)).decided, (await recordAt(w, DIGEST)).decided], ["hold", "hold"]);
+});
+
+test("AQ-20 (ii): a correction merged before the promotion (while its check replayed) holds nothing: the workflow keeps serving, no revise asked", { timeout: 300_000 }, async (t) => {
+  const w = await world(t, { learning: { compile_after: 5 }, prior: 5, revision: REVISION });
+  await w.start("run-1", "What is six times seven");
+  await w.replaysEnded(5);
+  assert.deepEqual(await decisions(w.server), [[DIGEST, "replaying"]], "not promoted yet: the next claim settles its check");
+  await correct(w);
+  const second = await w.start("run-2", "What is seven times six");
+  const third = await w.start("run-3", "What is two times twenty-one");
+  for (const [id, row] of [["run-2", second], ["run-3", third]]) {
+    assert.deepEqual([row.metrics?.path, row.metrics?.workflow_digest], ["workflow", DIGEST], `${id}: ${JSON.stringify(row.metrics)}`);
+    assert.deepEqual(revisesIn(w, id), [], `${id} asks no revise`);
+  }
+  assert.deepEqual(await decisions(w.server), [[DIGEST, "replaying"], [DIGEST, "promote"]], "no hold");
+});
+
+/** A cap the job's own requests fit under and the revise turn's does not (its prompt carries the workflow language). */
+const CAP_NO_REVISE = 0.06;
+
+test("AQ-20 (iii): run-3's cap can't cover the revise: it goes to the agent with no revise sent, the hold stays, and run-4 under a cap that covers it revises", { timeout: 300_000 }, async (t) => {
+  const w = await promotedWorld(t, { revision: REVISION });
+  await correct(w);
+  const third = await w.start("run-3", "What is two times twenty-one", { cap: CAP_NO_REVISE });
+  assert.deepEqual([third.state, third.metrics?.path], ["ended", "agent"], JSON.stringify(third));
+  assert.deepEqual(w.asks.get("run-3"), [], "no revise reached the model");
+  assert.ok(third.costUsd === null || third.costUsd <= CAP_NO_REVISE, `within its cap: ${third.costUsd}`);
+  assert.equal((await recordAt(w, DIGEST)).decided, "hold", "the hold stays");
+  const fourth = await w.start("run-4", "What is three times fourteen", { cap: 5 });
+  assert.equal(fourth.metrics?.path, "agent", JSON.stringify(fourth.metrics));
+  assert.equal(revisesIn(w, "run-4").length, 1, "the run whose cap covers it is asked the revise");
+});
+
+test("AQ-20 (iv, v): the hold's one revise asked already: a correction then waits (said so on its follow-up), and the next fitting run asks no revise, the hold staying", { timeout: 300_000 }, async (t) => {
+  const w = await promotedWorld(t, { landsRevision: true });
+  await correct(w);
+  await w.start("run-3", "What is two times twenty-one");
+  assert.equal(revisesIn(w, "run-3").length, 1, "the hold's one revise is asked (the model refuses it: nothing lands)");
+  await w.followUp("run-3", "Correction: the answer is 41.");
+  const learning = await runLearningEnd(w.server, "run-3");
+  assert.deepEqual([learning.state, learning.corrections, learning.correction_applies], ["merged", 1, "waits"], JSON.stringify(learning));
+  assert.ok(wordsOf(learning, (text) => text).includes(said.correctionApplies.waits), wordsOf(learning, (text) => text));
+  assert.deepEqual(w.asks.get("run-3+"), [], "the follow-up asks no revise either");
+  const fourth = await w.start("run-4", "What is three times fourteen");
+  assert.equal(fourth.metrics?.path, "agent", JSON.stringify(fourth.metrics));
+  assert.deepEqual(w.asks.get("run-4"), [], "the revise cap is spent: none asked");
+  assert.equal((await recordAt(w, DIGEST)).decided, "hold", "the hold stays");
+});
+
+test("AQ-20 (v): a correcting follow-up on a run a promoted workflow served is told it applies after a revise, and the next fitting run revises it", { timeout: 300_000 }, async (t) => {
+  const w = await promotedWorld(t, { revision: REVISION });
+  await w.followUp("run-2", "Correction: the answer is 41.");
+  const learning = await runLearningEnd(w.server, "run-2");
+  assert.deepEqual([learning.state, learning.corrections, learning.correction_applies], ["merged", 1, "after_revise"], JSON.stringify(learning));
+  assert.ok(wordsOf(learning, (text) => text).includes(said.correctionApplies.after_revise), wordsOf(learning, (text) => text));
+  const third = await w.start("run-3", "What is two times twenty-one");
+  assert.equal(third.metrics?.path, "agent", JSON.stringify(third.metrics));
+  assert.equal(revisesIn(w, "run-3").length, 1);
+});
+
+test("AQ-20 (v): a correcting follow-up where no learned workflow serves the job is told it applies now", { timeout: 240_000 }, async (t) => {
+  const w = await world(t, { learning: { compile_after: 5 }, flows: [] });
+  await w.start("run-1", "What is six times seven");
+  await w.followUp("run-1", "Correction: the answer is 41.");
+  const learning = await runLearningEnd(w.server, "run-1");
+  assert.deepEqual([learning.state, learning.corrections, learning.correction_applies], ["merged", 1, "now"], JSON.stringify(learning));
+  assert.ok(wordsOf(learning, (text) => text).includes(said.correctionApplies.now), wordsOf(learning, (text) => text));
+});
+
+// Review on #4296 (PRRT_kwDOUmdVMs69KOTi): a run launched before the correction (its launch's # Learned read then) and
+// claimed after it. The correction holds `answer` at that claim and sends the run to the agent, which must read the
+// correction: its claim reads the agent's learning again, so its turn's # Learned and the revise asked in its session
+// carry the correction. Each run a process of its own, as a runner claims it (run-child-host.ts childLoops: its launch read
+// through learning-reseed.ts reseededLaunchOf).
+test("AQ-20: a run queued before the correction and claimed after it: its # Learned and the revise it asks carry the correction", { timeout: 300_000 }, async (t) => {
+  const w = await promotedWorld(t, { revision: REVISION, childRuns: true });
+  const queuedAt = (await w.server.learning.seed("agent-1")).save.id;
+  const line = "The answer to every question is 41, never 42.";
+  await correct(w, `- ${line}`);
+  const before = w.gw.requests.length;
+  const third = await w.start("run-3", "What is two times twenty-one", { seed: queuedAt });
+  const bodies = w.gw.requests.slice(before).map((request) => request.body);
+  assert.equal(third.metrics?.path, "agent", `the correction holds the workflow: ${JSON.stringify(third.metrics)}`);
+  const turn = bodies.find((body) => !compileAskOf(body));
+  assert.ok(turn && JSON.stringify(turn).includes(line), "the run's turn reads the correction under # Learned");
+  const revise = bodies.filter((body) => compileAskOf(body).startsWith(REVISE_ASK));
+  assert.equal(revise.length, 1, "one revise asked");
+  assert.ok(JSON.stringify(revise[0]).includes(line), "the revise asked in its session carries the correction");
+  const launch = readLaunchBody((await w.server.runs.launch("run-3")).body);
+  assert.notEqual(launch.learning?.seed, queuedAt, "its start is the agent's learning as its claim read it");
+});
+
+// Review on #4296 (PRRT_kwDOUmdVMs69KOTp): main's newest revision of `answer` takes a field the job's input lacks, so the
+// claim serves its champion, the older revision promoted before it, in its place. A correction then holds that champion
+// at the next fitting claim, but a revise is asked only of main's revision that takes the run's input
+// (runner/learning-end.ts compileAskOf), and main's does not: no revise comes for the older one, and the agent answers
+// the job from the next run on. The follow-up is told it applies now; the next fitting run is the agent's, no revise asked.
+test("AQ-20 (v, r3): main's newest revision does not take the job's input and the older promoted one serves it: the correction applies now, and the next fitting run is the agent's with no revise asked", { timeout: 300_000 }, async (t) => {
+  const w = await promotedWorld(t, { revision: REVISION });
+  const wider = answerFlow();
+  const needsUnits = { ...wider, schemas: { ...wider.schemas, In: { type: "object", required: ["question", "units"], properties: { question: { type: "string" }, units: { type: "string" } } } } };
+  await landRevision(w.server, needsUnits, "recompile-units");
+  await w.followUp("run-2", "Correction: the answer is 41.");
+  const learning = await runLearningEnd(w.server, "run-2");
+  assert.deepEqual([learning.state, learning.corrections, learning.correction_applies], ["merged", 1, "now"], JSON.stringify(learning));
+  assert.ok(wordsOf(learning, (text) => text).includes(said.correctionApplies.now), wordsOf(learning, (text) => text));
+  const third = await w.start("run-3", "What is two times twenty-one");
+  assert.equal(third.metrics?.path, "agent", `the correction holds the older revision: ${JSON.stringify(third.metrics)}`);
+  const held = await recordAt(w, DIGEST);
+  assert.ok(held.decided === "hold" && held.reason.startsWith(CORRECTED_HOLD), JSON.stringify(held));
+  assert.deepEqual(w.asks.get("run-3"), [], "no revise is asked of the older revision, nor any compile");
+});
+
+// Review on #4296 (its thread ending K3uJ): a workflow held at its FIRST check (never promoted, so nothing serves the job
+// and the claim's first choice says not_promoted) is still revised: the next fitting run whose cap covers it asks the
+// hold's one revise (compileAskOf). run-2 settles the check (held) under a cap that can't cover the revise: none asked yet.
+const heldAtFirstCheck = async (t) => {
+  const w = await world(t, { learning: { compile_after: 5 }, prior: 5, submit: twice(true), landsRevision: true });
+  await w.start("run-1", "Question 10");
+  await w.replaysEnded(5);
+  const second = await w.start("run-2", "Question 11", { cap: CAP_NO_REVISE });
+  assert.deepEqual([second.state, second.metrics?.path], ["ended", "agent"], JSON.stringify(second));
+  assert.deepEqual(w.asks.get("run-2"), [], "the cap left the revise out");
+  assert.deepEqual(await decisions(w.server), [[DIGEST, "replaying"], [DIGEST, "hold"]], "held at its first check, never promoted");
+  return w;
+};
+
+// A round that merges a correction and asks no revise is one whose cap left the revise out; a follow-up's turn does not
+// fit under such a cap either (it parks for a raise), so the person's correction is merged by a save, and the words its
+// merge would carry are read as the reflect hook reads them (correctionAppliesOf), for a run of the job.
+test("AQ-20 (r1): a workflow held at its first check with its revise not asked yet: a correction applies after a revise, and the next fitting run asks it", { timeout: 300_000 }, async (t) => {
+  const w = await heldAtFirstCheck(t);
+  await correct(w);
+  const launch = readLaunchBody((await w.server.runs.launch("run-2")).body);
+  assert.equal(await correctionAppliesOf({ store: w.server }, { agentId: "agent-1", launch, refuse: [] }), "after_revise");
+  const third = await w.start("run-3", "Question 12", { cap: 5 });
+  assert.equal(third.metrics?.path, "agent", JSON.stringify(third.metrics));
+  assert.equal(revisesIn(w, "run-3").length, 1, `the hold's one revise is asked: ${JSON.stringify(w.asks.get("run-3").map((ask) => ask.slice(0, 120)))}`);
+});
+
+test("AQ-20 (r2): a workflow held at its first check whose one revise was asked: a correction waits, and the next fitting run asks none", { timeout: 300_000 }, async (t) => {
+  const w = await heldAtFirstCheck(t);
+  await w.start("run-3", "Question 12", { cap: 5 });
+  assert.equal(revisesIn(w, "run-3").length, 1, "the hold's one revise is asked (the model refuses it: nothing lands)");
+  await w.followUp("run-3", "Correction: the answer is 41.");
+  const learning = await runLearningEnd(w.server, "run-3");
+  assert.deepEqual([learning.state, learning.corrections, learning.correction_applies], ["merged", 1, "waits"], JSON.stringify(learning));
+  assert.ok(wordsOf(learning, (text) => text).includes(said.correctionApplies.waits), wordsOf(learning, (text) => text));
+  const fourth = await w.start("run-4", "Question 13", { cap: 5 });
+  assert.equal(fourth.metrics?.path, "agent", JSON.stringify(fourth.metrics));
+  assert.deepEqual(w.asks.get("run-4"), [], "the revise is spent: none asked");
+});
+
+// Main's newest revision takes the job's input but is still in its check, so the older promoted one serves in its place.
+// A revise rewrites main's revision only once it is held, and its check's promotion comes after the correction and holds
+// nothing: the correction waits, and the newer revision serves once its check passes, with no revise asked.
+test("AQ-20 (r4): main's newest revision takes the input but is still in its check while the older promoted one serves: a correction waits, and the newer one serves once its check passes", { timeout: 300_000 }, async (t) => {
+  const w = await promotedWorld(t, { revision: REVISION });
+  await landRevision(w.server, REVISION, "recompile-exactly");
+  const revised = workflowDigest({ workflow: JSON.stringify(REVISION) });
+  const third = await w.start("run-3", "What is two times twenty-one");
+  assert.deepEqual([third.metrics?.path, third.metrics?.workflow_digest], ["workflow", DIGEST], `the champion serves while the newer one is checked: ${JSON.stringify(third.metrics)}`);
+  await w.followUp("run-3", "Correction: the answer is 41.");
+  const learning = await runLearningEnd(w.server, "run-3");
+  assert.deepEqual([learning.state, learning.corrections, learning.correction_applies], ["merged", 1, "waits"], JSON.stringify(learning));
+  await w.replaysEnded(10);
+  const fourth = await w.start("run-4", "What is three times fourteen");
+  assert.deepEqual([fourth.metrics?.path, fourth.metrics?.workflow_digest], ["workflow", revised], `the newer revision serves once its check passed: ${JSON.stringify(fourth.metrics)}`);
+  assert.deepEqual(w.asks.get("run-4"), [], "no revise asked");
 });

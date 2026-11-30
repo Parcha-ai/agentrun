@@ -13,6 +13,7 @@ import { typeOf } from "./file-types.js";
 import { readJson, serialBy, tempOf, writeDurable } from "./files.js";
 import { ID, type Json, unknownFields } from "./validate.js";
 import { type Entry, isWorkspaceError, type Workspace, workspaceAt } from "./workspace/index.js";
+import { outOfScope, workspaceNow } from "./workspace-scope.js";
 
 /** `limits.max_upload_bytes`: the largest file a reservation names and a PUT sends. */
 export const MAX_UPLOAD_BYTES = 50 * 2 ** 20;
@@ -20,8 +21,9 @@ export const MAX_UPLOAD_BYTES = 50 * 2 ** 20;
 export const MAX_FILES_PER_RUN = 20;
 /** Where a run finds its files: `work/inputs/<path>`, each file's `path` with its folders. */
 export const INPUTS_DIR = "inputs";
-/** The run's opening message as a file of its inputs/ (`inputs/message.md`): the start's text `content` byte for byte,
- *  so a long one (a pasted diff) is read by its path and named to a subagent, never copied into a call. The name is the
+/** The run's opening message as a file of its inputs/ (`inputs/message.md`): the start's text `content` byte for byte
+ *  (a lone surrogate, which UTF-8 has no bytes for, left out: messageBytes), so a long one (a pasted diff) is read by
+ *  its path and named to a subagent, never copied into a call. The name is the
  *  message's alone: an upload at that path takes the next free one (`message-2.md`), with a message or without, and a
  *  run with no text message has no such file. */
 export const MESSAGE_FILE = "message.md";
@@ -82,6 +84,22 @@ export type UploadedFile = {
   created_at: string;
   expires_at: null;
 };
+
+/** A file's record as kept (file.json): the contract's File, and the workspace of the scoped request that made it
+ *  (workspace-scope.ts), which no answer shows. */
+export type FileRecord = UploadedFile & { workspace?: string };
+
+/** `file`'s record to keep, in `workspace` when it has one. */
+export const recordText = (file: UploadedFile, workspace: string | undefined): string => `${JSON.stringify(workspace === undefined ? file : { ...file, workspace })}\n`;
+
+/** A kept record's File, its workspace cut; null for none, and for one out of the request's workspace (workspace-scope.ts):
+ *  a scoped request reads, sends bytes to, deletes, lists and starts runs with its own workspace's files alone, another's
+ *  reading as missing. */
+export function fileSeen(record: FileRecord | null): UploadedFile | null {
+  if (!record) return null;
+  const { workspace, ...file } = record;
+  return outOfScope(workspace ?? null) ? null : file;
+}
 
 /** Why `path` is not the contract's FilePathString (relative, `/` between segments, no empty segment and none that starts
  *  with `.`, no backslash or NUL, at most 1024 characters), or a segment is longer than a name on disk; undefined when it
@@ -155,6 +173,10 @@ export class Uploads {
 
   /** The file `id`, or null when there is none. */
   async get(id: string): Promise<UploadedFile | null> {
+    return fileSeen(await this.kept(id));
+  }
+
+  private async kept(id: string): Promise<FileRecord | null> {
     if (!ID.test(id)) return null;
     const record = await readJson(join(this.root, id, RECORD));
     return isFile(record) && record.file_id === id ? record : null;
@@ -239,7 +261,7 @@ export class Uploads {
             await rename(temp, join(dir, BYTES));
             made = true;
             await uploadTestHooks.beforeRecord?.(dir);
-            await writeDurable(join(dir, RECORD), `${JSON.stringify(file)}\n`);
+            await writeDurable(join(dir, RECORD), recordText(file, workspaceNow()));
           } catch (error) {
             // No record, no file: its folder and bytes go too, so nothing is left that the API cannot list or delete.
             await rm(dir, { recursive: true, force: true }).catch(() => undefined);
@@ -263,7 +285,7 @@ export class Uploads {
     const file = reservation(body, (path) => this.problemOf(path));
     await mkdir(this.root, { recursive: true, mode: 0o700 });
     await mkdir(join(this.root, file.file_id), { mode: 0o700 });
-    await writeDurable(join(this.root, file.file_id, RECORD), `${JSON.stringify(file)}\n`);
+    await writeDurable(join(this.root, file.file_id, RECORD), recordText(file, workspaceNow()));
     return this.answer(file);
   }
 
@@ -320,7 +342,8 @@ export class Uploads {
       await handle.close();
       return await this.exclusive(id, async () => {
         // Read again: another PUT may have made it ready meanwhile, with these bytes or others, or a DELETE removed it.
-        const now = await this.get(id);
+        const record = await this.kept(id);
+        const now = fileSeen(record);
         if (!now) throw new ApiError("not_found", `no file ${id}: it was deleted while its bytes arrived`);
         if (now.status === "ready") {
           const other = mismatch(now);
@@ -330,7 +353,7 @@ export class Uploads {
         await rename(temp, join(dir, BYTES));
         kept = true;
         const ready: UploadedFile = { ...now, sha256, status: "ready" };
-        await writeDurable(join(dir, RECORD), `${JSON.stringify(ready)}\n`);
+        await writeDurable(join(dir, RECORD), recordText(ready, record?.workspace));
         return ready;
       });
     } finally {
@@ -346,7 +369,7 @@ export class Uploads {
 
   /** A run's `file_ids`: each a file that is ready, none twice, at most MAX_FILES_PER_RUN, or 422 at `file_ids`. */
   async readyFiles(ids: readonly unknown[]): Promise<UploadedFile[]> {
-    return readyFilesOf(ids, (id) => this.get(id), (path) => this.problemOf(path));
+    return readyFilesOf(ids, async (id) => fileSeen(await this.kept(id)), (path) => this.problemOf(path));
   }
 
   /** Copies `files` into the run's `inputs/` through its Workspace, each at its `path` with its folders, in order, before
@@ -578,6 +601,15 @@ export const filesToCopy = (launch: { readonly files?: readonly string[]; readon
 /** The words a run fails in when its files cannot be copied into its workspace at its claim. */
 export const notCopied = (why: string): string => `The run's files could not be copied into its workspace: ${why}`;
 
+/** A lone surrogate: half of a pair with no other half. */
+const LONE_SURROGATE = /[\ud800-\udbff](?![\udc00-\udfff])|(?<![\ud800-\udbff])[\udc00-\udfff]/g;
+
+/** `message` as inputs/message.md holds it: its UTF-8, each lone surrogate left out. UTF-8 has no bytes for one, and
+ *  Buffer.from writes U+FFFD in its place, which shows; the matcher (redact/match.ts) reads a lone surrogate as nothing,
+ *  so a held value split by one reads whole in the message, and every surface of it withholds the value. Written as
+ *  U+FFFD, the file's cut read and a share's export showed both halves around a character the person never wrote. */
+export const messageBytes = (message: string): Buffer => Buffer.from(message.replace(LONE_SURROGATE, ""), "utf8");
+
 /** At a run's claim: its opening message (`message`, the start's text content) saved as inputs/message.md
  *  (MESSAGE_FILE) when it has one and the file is not there yet, then its uploaded files (`ids`) copied in as
  *  copyRunFiles copies them. Neither, and nothing is written. */
@@ -587,7 +619,7 @@ export async function placeRunInputs(data: string, runId: string, workspace: Wor
   const there = await workspace.list(INPUTS_DIR).then((entries) => entries.some((entry) => entry.name === MESSAGE_FILE), () => false);
   if (there) return;
   try {
-    await workspace.write(`${INPUTS_DIR}/${MESSAGE_FILE}`, Buffer.from(message, "utf8"));
+    await workspace.write(`${INPUTS_DIR}/${MESSAGE_FILE}`, messageBytes(message));
   } catch (error) {
     throw new Error(`The run's message could not be saved in its workspace as ${INPUTS_DIR}/${MESSAGE_FILE}: ${(error as Error).message}`, { cause: error });
   }

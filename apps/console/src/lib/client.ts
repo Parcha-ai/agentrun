@@ -8,28 +8,12 @@ import type { AgentLearning, Corrections, LearningChange, LearningDiff, Learning
 import type { ComposioToolkit, ComposioTools, McpAuth, McpPreview, McpRefresh, McpServer } from "./mcp";
 import type { RunGraph } from "./runGraph";
 import { applyPage } from "./timeline";
-import type { ApiError, ApiKeyMade, ApiKeys, Wrapped, Capabilities, HarnessKeys, HarnessOfferView, ChatGPTSignOut, ChatGPTStart, ChatGPTView, ClaudeLoginView, ModelGateway, ModelGatewayBody, ModelGatewayTest, EmailAccount, EmailAccountBody, EmailTest, EmailTestBody, Firing, GitHubConnectStart, GitHubDisconnected, GitHubRepositories, GitHubStatus, ScanStarted, Suggestion, SuggestionCreated, SuggestionDetail, SuggestionsList, InputIssue, McpPrivateHosts, MarketplaceList, TemplateApplied, TemplateApply, TemplateImported, TemplateView, RaiseAnswer, GradeAnswer, GradeBody, Run, RunComputer, RunningComputers, RunLearningRead, LearningAudits, LearningCost, LearningLoop, Promotions, WorkflowRevisions, ReplayStarted, ReplayRead, ComputerHoldAnswer, HandBackOutcome, RunFiles, RunStatus, RunTrace, RunUsage, TimelinePage, TimelineRow, SessionSecrets, SignInForgotten, ToolKeys, ToolSettings, Trigger, TriggerCreate, TriggerDeleted, TriggerInput, TriggerMade, TriggerSecret, TriggerUpdated, ComposioEvents, ComposioTriggers, Slack, SlackAttempt, SlackBody, Webhook, WebhookAttempt, WebhookRotated, WebhookSaved, Archil, ArchilBody, ArchilTest, Computers, ComputerChoices, ComputerKeysBody, ComputerProvider, ComputerTest, Pairing } from "./v2";
+import type { ApiError, ApiKeyMade, ApiKeys, Wrapped, Capabilities, HarnessKeys, HarnessOfferView, ChatGPTSignOut, ChatGPTStart, ChatGPTView, ClaudeLoginSignOut, ClaudeLoginView, LocalModel, ModelGateway, ModelGatewayBody, ModelGatewayTest, EmailAccount, EmailAccountBody, EmailTest, EmailTestBody, Firing, GitHubConnectStart, GitHubDisconnected, GitHubRepositories, GitHubStatus, ScanStarted, Suggestion, SuggestionCreated, SuggestionDetail, SuggestionsList, InputIssue, McpPrivateHosts, MarketplaceList, TemplateApplied, TemplateApply, TemplateImported, TemplateView, RaiseAnswer, GradeAnswer, GradeBody, Run, RunComputer, RunningComputers, RunLearningRead, LearningAudits, LearningCost, LearningLoop, Promotions, WorkflowRevisions, ReplayStarted, ReplayRead, ComputerHoldAnswer, HandBackOutcome, RunFiles, RunStatus, RunTrace, RunUsage, TimelinePage, TimelineRow, SessionSecrets, SignInForgotten, ToolKeys, ToolSettings, Trigger, TriggerCreate, TriggerDeleted, TriggerInput, TriggerMade, TriggerSecret, TriggerUpdated, ComposioEvents, ComposioTriggers, Slack, SlackAttempt, SlackBody, Webhook, WebhookAttempt, WebhookRotated, WebhookSaved, Archil, ArchilBody, ArchilTest, Computers, ComputerChoices, ComputerKeysBody, ComputerProvider, ComputerTest, Pairing } from "./v2";
 
-/** A request AgentRun Server refused: its HTTP status and its typed error (`code`, `message`, `retryable`). */
-/** A refusal's issue at one field, as the server names it (with its `fix`, when it says one). Its `reason` is any string, as
- *  ApiError's `code` is: the server also sends reasons its document does not list yet (an MCP server's `url` "redirect"). */
-export type FieldIssue = InputIssue;
-
-export class ClientError extends Error {
-  /** A 422's issues, by field, as the server names them. */
-  fields?: FieldIssue[];
-  /** A retryable refusal's wait before asking again, when the server named one (a busy store). */
-  retryAfterMs?: number;
-  /** What the server says beyond the message (`error.details`): a 409 `agent_not_runnable` names the box it lacks. */
-  details?: Record<string, unknown>;
-  /** A learning write the server's checks refused (400): each check it fails, printable. */
-  problems?: LearningProblem[];
-  constructor(readonly status: number, readonly code: string, message: string, readonly retryable = false, readonly requestId?: string) {
-    super(message);
-    this.name = "ClientError";
-  }
-  toApiError(): ApiError { return { code: this.code, message: this.message, retryable: this.retryable, request_id: this.requestId, ...(this.details ? { details: this.details } : {}) }; }
-}
+// The refusal type lives in its own module (clientError.ts), so a page that only reads a refusal (the share page, through
+// the Timeline) loads none of the client's routes.
+export { ClientError, type FieldIssue } from "./clientError";
+import { ClientError, type FieldIssue } from "./clientError";
 
 /** A failed request as a page says it: a refusal as the server's `code: message`, any other failure by its message. */
 export const problemOf = (e: unknown) => (e instanceof ClientError ? `${e.code}: ${e.message}` : e instanceof Error ? e.message : String(e));
@@ -73,6 +57,27 @@ const runsQuery = (limit: number, cursor: string | null | undefined, { status, a
 export type { Capabilities, HarnessOfferView };
 export type Client = ReturnType<typeof createClient>;
 
+/** A server restarting (or a gateway in front of it) answers 503 with `details.reason` `server_unavailable` until it is
+ *  back, which can take a minute or more. A read, or a write with an Idempotency-Key, is sent again for up to
+ *  RESTART_BUDGET_MS from the first such answer, each wait restartWait's. follow() reads through the same call. */
+const RESTART_BUDGET_MS = 120_000;
+/** The wait before restart try `tries + 1`: a backoff from 500 ms capped at 5 s, never under the server's own wait (its
+ *  Retry-After, in seconds or as a date, or its error's retry_after_ms). */
+function restartWait(tries: number, res: Response, retryAfterMs: number | undefined): number {
+  const header = res.headers.get("retry-after")?.trim() ?? "";
+  const named = /^\d+$/.test(header) ? Number(header) * 1000 : header ? Date.parse(header) - Date.now() : 0;
+  return Math.max(Number.isFinite(named) ? named : 0, typeof retryAfterMs === "number" && Number.isFinite(retryAfterMs) ? retryAfterMs : 0, Math.min(5_000, 500 * 2 ** (tries - 1)));
+}
+/** Resolves after `ms`, or rejects with the signal's reason once it aborts. */
+function sleep(ms: number, signal: AbortSignal | undefined): Promise<void> {
+  return new Promise((resolve, reject) => {
+    if (signal?.aborted) return reject(signal.reason);
+    const stop = () => (clearTimeout(timer), reject(signal!.reason));
+    const timer = setTimeout(() => (signal?.removeEventListener("abort", stop), resolve()), ms);
+    signal?.addEventListener("abort", stop, { once: true });
+  });
+}
+
 /** The paths whose 401 is the answer to signing in (a wrong password, a wrong setup code), not a session that ended. */
 const SIGNING_IN = new Set(["/auth/sign-in", "/setup"]);
 
@@ -89,16 +94,30 @@ export function createClient({ fetch: f = globalThis.fetch.bind(globalThis), bas
   async function callTagged<T>(method: string, path: string, { body, headers = {}, signal, text = false }: { body?: unknown; headers?: Record<string, string>; signal?: AbortSignal; text?: boolean } = {}): Promise<{ body: T; etag: string | null; status: number }> {
     // Every write is JSON, a bodiless DELETE too: the server takes the cookie on a write only with this type.
     const json = body !== undefined || (method !== "GET" && method !== "HEAD");
-    const res = await f(`${base}${path}`, {
-      method,
-      signal,
-      credentials: "same-origin",
-      headers: { accept: "application/json", ...(json ? { "content-type": "application/json" } : {}), ...headers },
-      body: body === undefined ? undefined : JSON.stringify(body),
-    });
+    // A read, or a write with an Idempotency-Key, rides out a server restarting (restartWait); any other write is sent once.
+    const restartable = !json || Object.keys(headers).some((name) => name.toLowerCase() === "idempotency-key");
+    let res: Response;
+    let e: (ApiError & { fields?: FieldIssue[]; retry_after_ms?: number; problems?: LearningProblem[] }) | undefined;
+    for (let since: number | undefined, restarts = 0; ; ) {
+      res = await f(`${base}${path}`, {
+        method,
+        signal,
+        credentials: "same-origin",
+        headers: { accept: "application/json", ...(json ? { "content-type": "application/json" } : {}), ...headers },
+        body: body === undefined ? undefined : JSON.stringify(body),
+      });
+      if (res.ok) break;
+      e = ((await res.json().catch(() => null)) as { error?: typeof e } | null)?.error;
+      if (!restartable || res.status !== 503 || e?.details?.reason !== "server_unavailable") break;
+      since ??= Date.now();
+      const wait = restartWait(++restarts, res, e.retry_after_ms);
+      if (Date.now() + wait - since > RESTART_BUDGET_MS) break;
+      await sleep(wait, signal);
+      // A wait in a suspended tab ends late: past the budget, this 503 is the answer.
+      if (Date.now() - since > RESTART_BUDGET_MS) break;
+    }
     if (!res.ok) {
       if (res.status === 401 && !SIGNING_IN.has(path)) onSignedOut?.();
-      const e = ((await res.json().catch(() => null)) as { error?: ApiError & { fields?: FieldIssue[]; retry_after_ms?: number; problems?: LearningProblem[] } } | null)?.error;
       const err = new ClientError(res.status, e?.code ?? "http_error", e?.message ?? `${method} ${path}: ${res.status}`, e?.retryable ?? false, e?.request_id);
       if (e?.fields) err.fields = e.fields;
       if (typeof e?.retry_after_ms === "number") err.retryAfterMs = e.retry_after_ms;
@@ -135,7 +154,7 @@ export function createClient({ fetch: f = globalThis.fetch.bind(globalThis), bas
      *  projects setup's list offers and how many sessions they hold; after, to the signed-in owner, how the import asked for at setup stands. Null
      *  where the server offers none (`{ offer: false }`, or a 404: a server without accounts has no such route, and once
      *  the owner is set it is none to a caller not signed in) or refuses the read. */
-    setupImport: () => call<SetupImport | NoOffer>("GET", "/setup/import").then((r) => ((r as Partial<NoOffer> | null)?.offer === false ? null : (r as SetupImport)), (e) => {
+    setupImport: (signal?: AbortSignal) => call<SetupImport | NoOffer>("GET", "/setup/import", { signal }).then((r) => ((r as Partial<NoOffer> | null)?.offer === false ? null : (r as SetupImport)), (e) => {
       if (e instanceof ClientError && (e.status === 404 || e.status === 403)) return null;
       throw e;
     }),
@@ -152,6 +171,12 @@ export function createClient({ fetch: f = globalThis.fetch.bind(globalThis), bas
     /** GET /v2/wrapped: a year of the work under the machine the server runs on (403 from any other server). */
     wrapped: (year?: number, signal?: AbortSignal) => call<Wrapped>("GET", `/wrapped${year === undefined ? "" : `?year=${year}`}`, { signal }),
     listRuns: (limit = 50, cursor?: string | null, filter?: RunsFilter) => call<{ runs: Run[]; next_cursor: string | null }>("GET", `/runs${runsQuery(limit, cursor, filter)}`),
+    /** Filtered before pagination; never reads a recent-history page as the active fleet. */
+    listFactoryRuns: (scope: import("./v2").FactoryScope, cursor?: string | null, signal?: AbortSignal) => {
+      const q = new URLSearchParams({ scope, limit: "50" });
+      if (cursor) q.set("cursor", cursor);
+      return call<import("./v2").FactoryRunPage>("GET", `/runs?${q}`, { signal });
+    },
     /** `filter`: one status and the archived runs only, or (the agent page's) just `archived`: the archived runs only (an
      *  archived agent's runs are all archived with it). */
     listAgentRuns: (id: string, limit = 50, cursor?: string | null, filter: RunsFilter | boolean = {}) => call<{ runs: Run[]; next_cursor: string | null }>("GET", `${agent(id)}/runs${runsQuery(limit, cursor, typeof filter === "boolean" ? { archived: filter } : filter)}`),
@@ -199,6 +224,8 @@ export function createClient({ fetch: f = globalThis.fetch.bind(globalThis), bas
       return { agent: r.body, etag: r.etag };
     },
     listRevisions: (id: string, cursor?: string | null) => call<{ revisions: { revision: string; version: number; current: boolean; note: string | null; created_at: string; kind: string; definition: Definition }[]; next_cursor: string | null }>("GET", `${agent(id)}/revisions${cursor ? `?cursor=${encodeURIComponent(cursor)}` : ""}`),
+    /** The complete immutable skill file set for the revision being edited. */
+    getRevisionSkills: (id: string, revision: string) => call<{ revision: string; skills: Record<string, string> }>("GET", `${agent(id)}/revisions/${encodeURIComponent(revision)}/skills`),
     setCurrent: async (id: string, revision: string) => { const r = await call<Agent>("POST", `${agent(id)}/current`, { body: { revision } }); created.delete(id); return r; },
     archiveAgent: (id: string) => call<Agent>("POST", `${agent(id)}/archive`, { body: {} }),
     unarchiveAgent: (id: string) => call<Agent>("POST", `${agent(id)}/unarchive`, { body: {} }),
@@ -278,7 +305,10 @@ export function createClient({ fetch: f = globalThis.fetch.bind(globalThis), bas
     listFiles: (id: string) => call<RunFiles>("GET", `${run(id)}/files`),
     /** Deletes an upload (`DELETE /v2/files/{id}`): one the person removed before a run named it. */
     deleteUpload: (fileId: string) => call<string>("DELETE", `/files/${encodeURIComponent(fileId)}`),
-    readFile: (id: string, path: string) => call<string>("GET", `${run(id)}/files/${path.split("/").map(encodeURIComponent).join("/")}`, { text: true }),
+    /** A run's file as text, under the run's own cut (`?cut=run`): each held value and secret shape cut, the text withheld
+     *  whole where a value still shows in another form (a split literal, one piece a line). The share export and a grader
+     *  read a run's file the same way. The raw bytes are the file's own route (fileUrl), a download alone. */
+    readFile: (id: string, path: string) => call<string>("GET", `${run(id)}/files/${path.split("/").map(encodeURIComponent).join("/")}?cut=run`, { text: true }),
     /** One send, one key: a retry of the same send reuses its key, so the server keeps the first request's identity. */
     sendMessage: (id: string, content: string, idempotencyKey: string) =>
       call<{ mode: string; message_id: string }>("POST", `${run(id)}/messages`, { body: { content }, headers: { "idempotency-key": idempotencyKey } }),
@@ -331,6 +361,9 @@ export function createClient({ fetch: f = globalThis.fetch.bind(globalThis), bas
     turnOffClaudeLogin: () => call<ClaudeLoginView>("DELETE", "/settings/claude-login"),
     /** Starts the CLI's own sign-in on the server's machine, which opens a browser there. */
     startClaudeLogin: () => call<ClaudeLoginView>("POST", "/settings/claude-login/login"),
+    /** Signs out of AgentRun's own login and turns the mode off: whether all of the login is gone (ClaudeLoginSignOut), and
+     *  the view. */
+    signOutClaudeLogin: () => call<ClaudeLoginSignOut>("POST", "/settings/claude-login/sign-out"),
     /** The model gateway in force: the environment's, the one saved here, or none. Never its key. */
     modelGateway: () => call<ModelGateway>("GET", "/settings/model-gateway"),
     /** Saves the gateway and puts it in force, with no restart. */
@@ -339,6 +372,11 @@ export function createClient({ fetch: f = globalThis.fetch.bind(globalThis), bas
     removeModelGateway: () => call<ModelGateway>("DELETE", "/settings/model-gateway"),
     /** Asks a gateway which models it lists: the form's address and key when given, else the one in force. */
     testModelGateway: (body: { base_url?: string; api_key?: string | null }) => call<ModelGatewayTest>("POST", "/settings/model-gateway/test", { body }),
+    /** This machine, its Ollama, the free local model recommended for them and the pull here (the owner's session alone; 404
+     *  on a server without it). */
+    localModel: () => call<LocalModel>("GET", "/settings/local-model"),
+    /** Starts pulling the recommended `tag` into the Ollama here; its progress is on localModel. */
+    pullLocalModel: (tag: string) => call<LocalModel>("POST", "/settings/local-model/pull", { body: { tag } }),
     /** Each kind of computer, whether this server offers it and why not, and its providers with their keys by name, never a
      *  value. */
     computers: () => call<Computers>("GET", "/computers"),
@@ -444,9 +482,9 @@ export function createClient({ fetch: f = globalThis.fetch.bind(globalThis), bas
     /** A change that moves a Composio server off Composio answers `composio` beside it: what it removed there. */
     saveMcpServer: (name: string, url: string, auth: McpAuth, kind: { toolkit?: string | null } = {}) => call<McpServer & { composio?: { removed: boolean; note: string } }>("PUT", mcpServer(name), { body: { url, auth, ...kind } }),
     /** The Composio preset: a toolkit's actions, for the picker (the owner's session alone; the key goes to Composio). */
-    composioTools: (api_key: string, toolkit: string) => call<ComposioTools>("POST", "/settings/mcp-servers/composio/tools", { body: { api_key, toolkit } }),
+    composioTools: (api_key: string, toolkit: string, signal?: AbortSignal) => call<ComposioTools>("POST", "/settings/mcp-servers/composio/tools", { body: { api_key, toolkit }, signal }),
     /** The Composio preset's toolkit picker: the toolkits Composio offers, by name (the owner's session alone). */
-    composioToolkits: (api_key: string) => call<{ toolkits: ComposioToolkit[] }>("POST", "/settings/mcp-servers/composio/toolkits", { body: { api_key } }),
+    composioToolkits: (api_key: string, signal?: AbortSignal) => call<{ toolkits: ComposioToolkit[] }>("POST", "/settings/mcp-servers/composio/toolkits", { body: { api_key }, signal }),
     /** Has Composio make a managed MCP server for the chosen actions and saves it as an MCP server; `connect_url` when the
      *  toolkit needs the person's account connected; `not_served` names chosen actions Composio's server left out. */
     saveComposioServer: (name: string, api_key: string, toolkit: string, tools: string[]) => call<{ server: McpServer; connect_url?: string; not_served?: string[]; composio?: { removed: boolean; note: string } }>("PUT", `${mcpServer(name)}/composio`, { body: { api_key, toolkit, tools } }),

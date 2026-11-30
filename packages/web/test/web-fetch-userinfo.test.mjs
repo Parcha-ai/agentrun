@@ -45,7 +45,7 @@ const turns = (tries) => tries.map((one) => [one.provider, one.outcome]);
 async function fetched(given, url = PUBLIC) {
   const tries = [];
   const logs = [];
-  const page = await webFetch(url, { ...network(), ...given, tried: (one) => tries.push(one), log: (event, fields) => logs.push({ event, fields }) });
+  const page = await webFetch(url, { ...network(), ...given, tries, log: (event, fields) => logs.push({ event, fields }) });
   return { page, tries, logs };
 }
 /** Where a fetch by `provider` could quote them: the receipt's turns, the page, the text the model reads, the log. */
@@ -99,12 +99,15 @@ test("a provider's page whose url, after a redirect, holds a user name, a passwo
   assert.deepEqual(urls, rows.map(([name]) => [name, `${PUBLIC}landed`]), "the url of each page, without them");
 });
 
-// undici's fetch builds a Request for each hop, and Request refuses a URL holding a user name or password with an error
-// that quotes the URL whole. The transport here builds one too (Node's Request is undici's), so the words are undici's.
+// The guard refuses a redirect to a URL holding a user name or password before that hop reaches the transport. The
+// transport here builds a Request for each hop it is given, as undici's fetch does, and Request refuses such a URL with
+// words quoting it whole: a hop that got this far would fail in those words.
 test("the root's own reads quote no user name or password from an error: fetchPage and readDirect redirected to one, Firecrawl's scrape and Parallel's extract failing with one past their cut", async () => {
   const moved = `${PUBLIC}moved`;
   const net = network();
+  const given = [];
   const fetchImpl = async (url, init) => {
+    given.push(String(url));
     new Request(url);
     if (String(url) === moved) return new Response(null, { status: 302, headers: { location: credentialed() } });
     return net.fetchImpl(url, init);
@@ -124,14 +127,16 @@ test("the root's own reads quote no user name or password from an error: fetchPa
   assert.match(said.parallelExtract, /^failed: x{180}/, "the extract failed");
   const leaks = leaking(said);
   assert.deepEqual(leaks, [], `no part of them in: ${leaks.join("; ")}`);
-  for (const name of ["fetchPage", "readDirect"]) assert.match(said[name].error ?? "", /includes credentials: http:\/\/public\.example\/$/, `${name}: the refusal of undici, its URL without them`);
+  for (const name of ["fetchPage", "readDirect"]) assert.equal(said[name].refused, "refused: a redirect to a URL holding a user name or password", `${name}: the guard's refusal`);
+  assert.deepEqual(given, [moved, moved], "the redirect's URL never reached the transport");
 });
 
 // A client web_fetch is given is the caller's: what it says is scrubbed whole in web_fetch, then cut.
 test("an error any client gives that quotes a URL with a user name and password is scrubbed whole and then cut: neither the receipt, the page nor the log holds any part of them", async () => {
   const words = quoting(280);
   assert.ok(straddles(words, 300), "the cut of what Firecrawl said ends inside them");
-  const firecrawl = { live: () => true, read: async () => words };
+  // A reader as web_fetch is given one (a Reader: held, and a read that answers why it gave no page).
+  const firecrawl = { held: () => undefined, read: async () => ({ error: words }) };
   const parallel = { live: () => true, read: async () => `failed: ${credentialed()}`, post: async () => { throw new Error("not posted"); } };
   const leaks = [];
   const said = [];
@@ -267,7 +272,8 @@ test("a provider's page url whose password runs past where a url is cut: Firecra
 test("a client's page whose url holds a user name and password, uncut: the page web_fetch returns and the text the model reads name it without them", async () => {
   const page = async () => ({ ok: true, url: credentialed(), status: 200, title: "", text: "x", beyond: false, length: 1, links: [] });
   const rows = [
-    ["firecrawl-keyless", { firecrawl: { live: () => true, read: page } }],
+    // Firecrawl's as web_fetch is given one: a Reader (held, and its read).
+    ["firecrawl-keyless", { firecrawl: { held: () => undefined, read: page } }],
     ["parallel", { parallel: { live: () => true, read: page, post: async () => { throw new Error("not posted"); } } }],
   ];
   const urls = [];

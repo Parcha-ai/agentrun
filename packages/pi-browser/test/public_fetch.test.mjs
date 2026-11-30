@@ -5,7 +5,7 @@ import { randomUUID } from "node:crypto";
 import http from "node:http";
 import test from "node:test";
 import { fetch as undiciFetch } from "undici";
-import { BrowserFailureError, isPrivateAddress, pinnedLookup, publicCheck, publicFetch, readPage } from "../dist/index.js";
+import { BrowserFailureError, isPrivateAddress, pinnedLookup, publicCheck, publicDownload, publicFetch, readPage } from "../dist/index.js";
 
 const PUBLIC = "93.184.216.34";
 const PAGE = '<html><head><title>Public</title></head><body><p>Hello.</p><a href="/next">Next</a></body></html>';
@@ -83,6 +83,47 @@ test("a redirect to file:, data: or ftp: is refused, never followed", async () =
     const net = network({ answers: { "http://public.example/go": () => new Response(null, { status: 302, headers: { location } }) } });
     await assert.rejects(publicFetch("http://public.example/go", net), refused(/^refused: a redirect left http\(s\)$/), location);
     assert.deepEqual([net.looked, net.dialled], [["public.example"], ["http://public.example/go"]], location);
+  }
+});
+
+/** `url` holding `username` and `password`: built in code, as a URL sets them. */
+const withUserinfo = (url, username, password) => Object.assign(new URL(url), { username, password }).href;
+/** URLs holding a user name, a password or both, on the same host and on another. */
+const WITH_USERINFO = [withUserinfo("http://public.example/next", "alice", "s3cr3t-pw"), "https://alice@public.example/next", "http://:s3cr3t-pw@public.example/next", "//alice:s3cr3t-pw@other.example/next"];
+/** `pattern`'s refusal, which names neither the user name nor the password, in its message or its failure. */
+const refusedClean = (pattern) => (error) => refused(pattern)(error) && !/alice|s3cr3t/.test(`${error.message} ${JSON.stringify(error.failure)}`);
+
+test("a redirect to a URL holding a user name or password is refused by the guard itself, before that hop is resolved or dialled, and never names them", async () => {
+  // The network's fetch is the table's, not undici's: undici's own refusal of such a URL never runs here.
+  for (const location of WITH_USERINFO) {
+    for (const [name, call] of [["publicFetch", publicFetch], ["publicDownload", publicDownload]]) {
+      const net = network({ answers: { "http://public.example/go": () => new Response(null, { status: 302, headers: { location } }) } });
+      await assert.rejects(call("http://public.example/go", net), refusedClean(/^refused: a redirect to a URL holding a user name or password$/), `${name} ${location}`);
+      assert.deepEqual([net.looked, net.dialled], [["public.example"], ["http://public.example/go"]], `${name} ${location}`);
+    }
+  }
+  // At any hop of a chain: the third redirect's.
+  const deep = network({ answers: { ...chain(2), "http://public.example/2": () => new Response(null, { status: 302, headers: { location: WITH_USERINFO[0] } }) } });
+  await assert.rejects(publicFetch("http://public.example/0", deep), refusedClean(/^refused: a redirect to a URL holding a user name or password$/));
+  assert.deepEqual(deep.dialled, [0, 1, 2].map((i) => `http://public.example/${i}`));
+});
+
+test("a first URL holding a user name or password is refused the same way, with nothing resolved or dialled", async () => {
+  for (const url of WITH_USERINFO.map((u) => (u.startsWith("//") ? `https:${u}` : u))) {
+    for (const [name, call] of [["publicFetch", publicFetch], ["publicDownload", publicDownload], ["publicCheck", publicCheck]]) {
+      const net = network();
+      await assert.rejects(call(url, net), refusedClean(/^refused: the URL holds a user name or password$/), `${name} ${url}`);
+      assert.deepEqual([net.looked, net.dialled], [[], []], `${name} ${url}`);
+    }
+  }
+});
+
+test("a redirect with no user name or password is still followed, an @ in its path or query included", async () => {
+  for (const location of ["https://other.example/next", "/users/@alice?to=a@b.example", "http://other.example/@s3cr3t"]) {
+    const net = network({ answers: { "http://public.example/go": () => new Response(null, { status: 302, headers: { location } }) } });
+    const answer = await publicFetch("http://public.example/go", net);
+    const landed = new URL(location, "http://public.example/go").href;
+    assert.deepEqual([answer.url, answer.status, net.dialled], [landed, 200, ["http://public.example/go", landed]], location);
   }
 });
 

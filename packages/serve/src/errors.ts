@@ -97,18 +97,31 @@ export const ERROR_STATUS = {
   // GET /agents/{id}/package (agent-package.ts) of an agent whose source is elsewhere (a native, CLI learning, SDK or
   // another system's agent), a workflow, or one with no revision: there is no package of it to write.
   not_exportable: 409,
+  // GET /runs/{id}/export (run-export.ts) of a run whose bundle is over its 8 MiB cap: it is never cut short.
+  export_too_large: 413,
   // A run or an agent that was purged (DELETE /runs/{id}, /agents/{id}): every route of it reads its tombstone in the
   // error's details, and its DELETE answers 204 again.
   purged: 410,
   // A run start, or a message that would start a turn, with no model_key where the server holds no key for the run's
   // model (run-model-key.ts): nothing to spend, so refused before any model call.
   model_key_required: 422,
+  // POST /agents/{agent_id}/runs with `learning: { settings? }` but no model_key or no max_cost_usd of its own: all of a
+  // run's learning work spends its own key inside its own cap, so nothing starts and nothing is stored.
+  learning_needs_cap: 400,
+  // POST /agents/{agent_id}/runs with `learning: { settings? }` on a server whose learning is off (`--learning off`): the
+  // run could learn nothing here, so it is refused in words, never started given nothing; nothing is stored.
+  learning_off: 400,
   // A run start while every runner here refused to claim any run (runner/presence.ts): its run isolation refused
   // (run-child-host.ts runIsolationOf), in the runner's words and their fix. Not retryable: it stays so until the runner
   // is started again as the words say.
   runner_refused: 503,
   // POST /settings/api-keys (api-keys.ts) while the server keeps as many API keys as it takes: one is revoked first.
   api_keys_full: 409,
+  // POST /settings/local-model/pull while a pull is under way here (local-model.ts): one at a time.
+  local_model_pulling: 409,
+  // A run create whose `run_id` names a run already made (runs-over-store.ts runExists), under another Idempotency-Key or
+  // none: the twin of agent_exists for a caller's run id. Nothing is made.
+  run_exists: 409,
 } as const;
 
 export type ErrorCode = keyof typeof ERROR_STATUS;

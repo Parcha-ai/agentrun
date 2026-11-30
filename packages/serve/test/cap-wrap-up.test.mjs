@@ -17,13 +17,17 @@ import { sleep, STEADY_LEASE, until } from "./runner-support.mjs";
 const { startRunner } = await import("../dist/runner/runner.js");
 const { createAdapterLoop } = await import("../dist/runner/adapter-loop.js");
 const { piAdapter } = await import("../dist/runner/adapters/pi.js");
+const { heldRedactor } = await import("../dist/runner/redact.js");
 const { openSqliteStore } = await import("../dist/store/index.js");
 const { suiteTools, MAX_RESTARTS } = await import("../dist/runner/conformance/harness.js");
 const { reserveFor, stepAndAnswerFor, WRAP_UP_TEXT, wrappingUp, wrapUpText } = await import("../dist/wrap-up.js");
+const kernelCap = await import("@parcha/agentrun-kernel/kernel/cap");
 const { journalRecords } = await import("../dist/runner/journal-reader.js");
 const { BACKGROUND_CONTEXT } = await import("@earendil-works/chord/context");
 /** The wrap-up's refusals run-1's journal keeps (CAP_REFUSED): each refused call and the cap it was refused under. */
 const refusalsKept = async (store) => (await journalRecords(store.readJournal("run-1"), BACKGROUND_CONTEXT)).entries.filter((entry) => entry.kind === "agentrun.cap_refused").map((entry) => entry.data);
+/** The wrap-up notes run-1's journal keeps (agentrun.cap_wrapup): each told to the model on a request. */
+const notesKept = async (store) => (await journalRecords(store.readJournal("run-1"), BACKGROUND_CONTEXT)).entries.filter((entry) => entry.kind === "agentrun.cap_wrapup").map((entry) => entry.data);
 const TIMING = { ...STEADY_LEASE, pollMs: 20, commandPollMs: 30 };
 const quiet = { beforeIntent: async () => {}, beforeResult: async () => {} };
 after(closeOpenSessions);
@@ -62,9 +66,10 @@ function resultsIn(requests) {
 const texts = (requests) => resultsIn(requests).map((result) => result.text);
 
 // A native tool that opens a conversation of its own, as a `subagent` does (owned by its call's task, on the session's
-// model, with the session's read tool), sends it "child task <n>" and answers with its last words. Its calls run at once.
+// model, with the session's tools named in `given`: its read tool, and for a chain this tool too), sends it "child task
+// <n>" and answers with its last words. Its calls run at once.
 const CHILD = "child task";
-const delegate = defineExtension({
+const delegateGiving = (given) => defineExtension({
   name: "test-delegate",
   tools: [
     defineTool({
@@ -79,7 +84,7 @@ const delegate = defineExtension({
           const existing = (await tx.scanConversations({ ownerTaskId: api.taskId }, 1)).items[0];
           if (existing !== undefined) return existing.id;
           const created = await tx.createConversation({ ownership: { kind: "task", taskId: api.taskId } });
-          await configure(tx, created.id, { model: parent.model, tools: parent.tools.filter((tool) => tool.name === "read"), modelTools: null, instructions: "Follow the script." });
+          await configure(tx, created.id, { model: parent.model, tools: parent.tools.filter((tool) => given.includes(tool.name)), modelTools: null, instructions: "Follow the script." });
           return created.id;
         }, context);
         const handle = await api.conversation(child, context);
@@ -91,6 +96,7 @@ const delegate = defineExtension({
     }),
   ],
 });
+const delegate = delegateGiving(["read"]);
 /** Which child a request is (its first message names it), or 0 for the root's. */
 const childOf = (body) => Number(/child task (\d+)/.exec(JSON.stringify(body.messages?.[0] ?? {}))?.[1] ?? 0);
 const deferred = () => {
@@ -100,8 +106,10 @@ const deferred = () => {
 };
 
 /** A store with run-1 queued, a runner on the adapter loop under `capUsd` (undefined: no cap), the model held at `hold`
- *  and billed at `billed` a request, its root and children answered by `fetch`. `judged`: each request the cap judged. */
-async function wrapRun(t, { capUsd, hold, billed, fetch, tools, onLedger, model, price, hooks }) {
+ *  and billed at `billed` a request, its root and children answered by `fetch`. `judged`: each request the cap judged.
+ *  `parks`: a refusal parks the run for a raise in the cap's words (the kernel cap's parkOf, as the server's runs are
+ *  launched), else it fails the run. */
+async function wrapRun(t, { capUsd, hold, billed, fetch, tools, onLedger, model, price, hooks, extensions = [delegate], parks = false }) {
   const dir = mkdtempSync(join(process.env.TMPDIR ?? tmpdir(), "agentrun-cap-wrap-up-"));
   const server = await openSqliteStore({ dataDir: dir, role: "server" });
   const store = await openSqliteStore({ dataDir: dir, role: "runner" });
@@ -116,9 +124,10 @@ async function wrapRun(t, { capUsd, hold, billed, fetch, tools, onLedger, model,
   await server.runs.create({ id: "run-1", agentId: "agent-1", revisionId: "rev-1" });
   const judged = [];
   const loop = createAdapterLoop((_claim, run) => (onLedger?.(run.ledger), {
-    adapter: piAdapter({ run, model: MODEL, provider: { api: "anthropic-messages", origin: "https://faux.invalid", credential: () => "not-a-secret" }, fetch, price: price ?? (() => billed), extensions: [delegate] }),
+    adapter: piAdapter({ redact: heldRedactor((text) => text), run, model: MODEL, provider: { api: "anthropic-messages", origin: "https://faux.invalid", credential: () => "not-a-secret" }, fetch, price: price ?? (() => billed), extensions }),
     session: { key: "root", label: "root", system: ["Follow the script."], tools: hostTools(tools), context: "fresh" },
     input: "Follow the script.",
+    ...(parks ? { cap: { capUsd, park: (refusal, capNow) => kernelCap.parkOf(refusal, capNow), checkRaise: kernelCap.checkRaise, followUpOf: kernelCap.followUpOf } } : {}),
     runCap: { capUsd: () => (typeof capUsd === "function" ? capUsd() : capUsd), modelOf: () => model ?? priced(hold), judged: (request, answer) => void judged.push(answer) },
     hooks: hooks ?? quiet,
     gate: () => "allow",
@@ -239,6 +248,74 @@ test("children whose reservations push the run near its cap wrap up: every conve
   assert.ok(billed <= CAP + 1e-9, `billed $${billed.toFixed(4)} of a $${CAP} cap`);
 });
 
+// A chain: the root hands a child its task, the child hands a grandchild its own, and the grandchild reads until the
+// wrap-up refuses it (it would read eight times); then each level answers the one above. While the grandchild reads,
+// nothing else is out: the root and the child each wait on a tool call, with no request of their own in flight.
+const CHAIN_READS = 8;
+const CHAIN_ROOT = [{ call: "delegate", args: { n: 1 } }, { say: "root answer from the chain" }];
+const CHAIN_CHILD = [{ call: "delegate", args: { n: 2 } }, { say: "child 1 done" }];
+const CHAIN_GRANDCHILD = [...Array.from({ length: CHAIN_READS }, () => ({ call: "read" })), { say: "grandchild done" }];
+
+test("a two-level chain near its cap: every level answers the one above, or the run parks for a raise in the cap's words; it never fails at the cap", async (t) => {
+  // Cap $1, each request held at $0.30 and billed at $0.13 (never past the output the cap limited it to), as above; a
+  // request is sent only when what is left buys its least answer. What happens at each step follows from the rule and the
+  // cap's admission, not from picked figures: the grandchild's k-th call is judged on the root's, the child's and its own
+  // k requests (nothing else out), and once it is refused it answers, then the child, then the root, each request sent
+  // only if what is left buys its least.
+  const CAP = 1;
+  const HOLD = 0.3;
+  const BILLED = 0.13;
+  const reserve = reserveAt(HOLD, BILLED);
+  const least = (HOLD * LEAST_TOKENS) / OUTPUT;
+  let spent = 0;
+  const book = () => (spent += Math.min(BILLED, CAP - spent));
+  book();
+  book();
+  let reads = 0;
+  while (reads < CHAIN_READS) {
+    book();
+    if (wrappingUp(CAP, spent, reserve)) break;
+    reads += 1;
+  }
+  // The answers that still fit, the grandchild's first (after its last read, or as its last scripted step), then the
+  // child's, then the root's; the first that does not is refused, and the run parks there.
+  const answers = reads === CHAIN_READS ? ["child", "root"] : ["grandchild", "child", "root"];
+  const fits = [];
+  for (const who of answers) {
+    if (CAP - spent < least - 1e-12) break;
+    book();
+    fits.push(who);
+  }
+  const everyAnswer = fits.length === answers.length;
+  t.diagnostic(`cap $${CAP}, hold $${HOLD}, billed $${BILLED}, reserve $${reserve}, least $${least}: ${reads} reads, then answers ${fits.join(", ") || "none"}; spent $${spent.toFixed(4)}`);
+  const requests = { 0: [], 1: [], 2: [] };
+  const origins = { 0: scriptedOrigin(CHAIN_ROOT, requests[0]), 1: scriptedOrigin(CHAIN_CHILD, requests[1]), 2: scriptedOrigin(CHAIN_GRANDCHILD, requests[2]) };
+  const grandchildWraps = scriptedOrigin(Array.from({ length: CHAIN_GRANDCHILD.length }, () => ({ say: "grandchild done" })), requests[2]);
+  const fetch = async (url, init) => {
+    const body = JSON.parse(String(init.body));
+    const which = childOf(body);
+    return (which === 2 && toldToWrapUp(body) ? grandchildWraps : origins[which])(url, init);
+  };
+  const bills = [];
+  const { tools, ran } = suiteTools();
+  const { row, judged } = await wrapRun(t, { capUsd: CAP, hold: HOLD, billed: BILLED, fetch: billedAt(fetch, BILLED, HOLD, bills), tools, price: (_model, usage) => (usage.output * HOLD) / OUTPUT, extensions: [delegateGiving(["read", "delegate"])], parks: true });
+  t.diagnostic(`billed in order: ${bills.map((usd) => usd.toFixed(4)).join(" ")}; refused requests: ${judged.filter((answer) => answer && "refuse" in answer).length}; run ${row.state}: ${row.summary}`);
+  assert.equal(ran.read, reads, "the grandchild's reads ran as the rule lets them");
+  assert.notEqual(row.state, "failed", `never failed at the cap: ${JSON.stringify(row)}`);
+  if (everyAnswer) {
+    assert.deepEqual([row.state, row.summary], ["ended", null], `every level answered: ${JSON.stringify(row)}`);
+    assert.deepEqual(texts(requests[1]), ["grandchild done"], "the grandchild answered the child");
+    assert.deepEqual(texts(requests[0]), ["child 1 done"], "the child answered the root");
+    assert.equal(requests[0].length, CHAIN_ROOT.length, "the root answered last");
+  } else {
+    assert.equal(row.state, "parked", `parked for a raise where an answer did not fit (${fits.join(", ") || "none"} answered): ${JSON.stringify(row)}`);
+    assert.match(row.summary ?? "", /\$1(\.00)? cap|cap is \$1/, "its words name the cap");
+    assert.match(row.summary ?? "", /Raise the cap to at least \$\d+\.\d\d to continue\./);
+  }
+  const billed = bills.reduce((sum, usd) => sum + usd, 0);
+  assert.ok(billed <= CAP + 1e-9, `billed $${billed.toFixed(4)} of a $${CAP} cap`);
+});
+
 test("a hold-only reservation still open (a browser session's reserve) counts toward the line, as the cap holds it", async (t) => {
   // Cap $1, each request held and billed at $0.01. The first call reserves most of the cap as a hold-only paid step (what
   // a browser session's reserve is), left open; the next call is refused though the run has spent $0.02.
@@ -260,6 +337,79 @@ test("a hold-only reservation still open (a browser session's reserve) counts to
   assert.deepEqual(texts(requests), ["reserved", WRAP_UP_TEXT]);
   assert.equal(ran.read, 0);
   assert.equal(judged.filter((answer) => answer && "refuse" in answer).length, 0, "the cap refused no request");
+});
+
+/** A decision model whose hold is its input alone: $1 a million input tokens, its output free. */
+const DECIDER = { id: "decider", api: "openrouter", price: { input: 1, output: 0 }, outputCeiling: null };
+
+/** A run under a $1 cap, each model request held and billed at $0.01, whose first call opens a step in another session of
+ *  the run (`open`, given the run's ledger: a paid call's request or a decision, admitted and not yet answered), whose
+ *  second call is a read judged with that step still out, and whose third settles the step at $0.001 (`close`). The step
+ *  is held at `heldUsd`. A model told to wrap up answers at once. Its requests to the provider, the read's runs, and the
+ *  run's end. */
+async function besideOpenStep(t, { open, close, heldUsd }) {
+  let ledger;
+  const ran = { read: 0 };
+  const tools = {
+    open: { name: "open", replaySafe: false, run: async () => (await open(ledger, heldUsd), "opened") },
+    read: { name: "read", replaySafe: true, run: async () => (ran.read++, "read") },
+    close: { name: "close", replaySafe: false, run: async () => (await close(ledger), "closed") },
+  };
+  const requests = [];
+  const scripted = scriptedOrigin([{ call: "open" }, { call: "read" }, { call: "close" }, { say: "answered after the step settled" }], requests);
+  const told = scriptedOrigin(Array.from({ length: 6 }, () => ({ say: "answered from what it had" })), requests);
+  const fetch = (url, init) => (toldToWrapUp(JSON.parse(String(init.body))) ? told : scripted)(url, init);
+  const { row, judged, server } = await wrapRun(t, { capUsd: 1, hold: 0.01, billed: 0.01, fetch, tools, onLedger: (given) => void (ledger = given) });
+  return { row, judged, server, requests, ran };
+}
+
+// What the run keeps back (R): a typical step ($0.01) and the least answer of a $0.01 request ($0.0025). The step out is
+// held so that, after two requests ($0.02 spent), the step's whole hold leaves less than R: counted whole, the read is
+// refused. Counted as a request in flight it is min(hold, R), plus one R for the conversation waiting on it: the run has
+// taken $0.02 + 2R, so the read runs, and the next request still fits beside the step's whole hold, as admission holds it.
+const R = reserveAt(0.01, 0.01);
+const OUT = 1 - 0.02 - R + 0.001;
+
+test("a paid call's request still out in the run's tool session counts toward the wrap-up at the lesser of its hold and one step and answer, as the run's own requests do: the read beside it runs", async (t) => {
+  assert.equal(wrappingUp(1, 0.02 + OUT, R), true, "counted whole, the step out would wrap the run up");
+  const { row, requests, ran, server, judged } = await besideOpenStep(t, {
+    heldUsd: OUT,
+    open: (ledger, holdUsd) => ledger.paid.admit({ id: "search-1", name: "a paid search", holdUsd, basis: "its price" }),
+    close: (ledger) => ledger.paid.settle("search-1", 0.001),
+  });
+  assert.deepEqual([row.state, row.summary], ["ended", null], JSON.stringify(row));
+  assert.deepEqual(texts(requests), ["opened", "read", "closed"], "the read beside the paid request ran");
+  assert.equal(ran.read, 1);
+  assert.deepEqual(await refusalsKept(server), [], "no call was refused for the cap");
+  assert.deepEqual(await notesKept(server), [], "no wrap-up note was told: the note counts what is out as the gate does");
+  assert.equal(judged.filter((answer) => answer && "refuse" in answer).length, 0, "the cap refused no request");
+});
+
+test("a decision's request still out in the run's decision session counts toward the wrap-up at the lesser of its hold and one step and answer: the read beside it runs", async (t) => {
+  const { row, requests, ran, server, judged } = await besideOpenStep(t, {
+    heldUsd: OUT,
+    open: (ledger, holdUsd) => ledger.decisions.admit({ kind: "decision", id: "d1", model: DECIDER, inputTokens: Math.round(holdUsd * 1e6) }),
+    close: (ledger) => ledger.decisions.settle("d1", { end: "charged", usd: 0.001 }),
+  });
+  assert.deepEqual([row.state, row.summary], ["ended", null], JSON.stringify(row));
+  assert.deepEqual(texts(requests), ["opened", "read", "closed"], "the read beside the decision ran");
+  assert.equal(ran.read, 1);
+  assert.deepEqual(await refusalsKept(server), [], "no call was refused for the cap");
+  assert.deepEqual(await notesKept(server), [], "no wrap-up note was told: the note counts what is out as the gate does");
+  assert.equal(judged.filter((answer) => answer && "refuse" in answer).length, 0, "the cap refused no request");
+});
+
+test("a pending paid step (its call returned, settled by a later call) counts toward the wrap-up at its whole hold, as committed spend: the read beside it is refused", async (t) => {
+  const { row, requests, ran, server } = await besideOpenStep(t, {
+    heldUsd: OUT,
+    open: (ledger, holdUsd) => ledger.paid.admit({ id: "job-1", name: "a queued job", holdUsd, basis: "its quoted price", pending: true }),
+    close: (ledger) => ledger.paid.settle("job-1", 0.001),
+  });
+  assert.deepEqual([row.state, row.summary], ["ended", null], `it answered from what it had: ${JSON.stringify(row)}`);
+  assert.equal(ran.read, 0, "the read beside the pending step was refused");
+  assert.equal(texts(requests)[1], WRAP_UP_TEXT, `the read's result is the wrap-up's words: ${JSON.stringify(texts(requests))}`);
+  assert.ok((await refusalsKept(server)).length >= 1, "the refusal is kept on the run");
+  assert.ok((await notesKept(server)).length >= 1, "the note counts the pending step whole as the gate does: told no later than the refusal");
 });
 
 test("a single-agent run under a $0.30 cap spends past 75% and still works: its tools stop only when it can no longer afford a typical step and a final answer, and it answers under the cap", async (t) => {
@@ -389,7 +539,7 @@ test("the wrap-up holds across a claim moved to another runner: it is read from 
   const script = [{ call: "read" }, { call: "slow" }, { call: "read" }, { say: "answered under the cap" }];
   const judged = [];
   const loop = createAdapterLoop((_claim, run) => ({
-    adapter: piAdapter({ run, model: MODEL, provider: { api: "anthropic-messages", origin: "https://faux.invalid", credential: () => "not-a-secret" }, fetch: scriptedOrigin(script, requests), price: () => USD }),
+    adapter: piAdapter({ redact: heldRedactor((text) => text), run, model: MODEL, provider: { api: "anthropic-messages", origin: "https://faux.invalid", credential: () => "not-a-secret" }, fetch: scriptedOrigin(script, requests), price: () => USD }),
     session: { key: "root", label: "root", system: ["Follow the script."], tools: hostTools(tools), context: "fresh" },
     input: "Follow the script.",
     runCap: { capUsd: () => CAP, modelOf: () => priced(USD), judged: (_request, answer) => void judged.push(answer) },

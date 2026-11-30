@@ -9,7 +9,7 @@ import type { Run } from "@/lib/v2";
 import type { ObservedSession, ObservationRead } from "@/lib/observations";
 import { pick } from "@/test/picker";
 
-const run = (id: string, status: Run["status"], state: Run["state"], title: string): Run => ({ sha: null, updated_at: "2026-11-04T00:00:00Z", poll_after_ms: 0, place: { mode: "runner" },
+const run = (id: string, status: Run["status"], state: Run["state"], title: string): Run => ({ sha: null, updated_at: "2026-11-04T00:00:00Z", poll_after_ms: 0, place: { mode: "runner" }, learning_work: { state: "none", runs: [], ended_at: null, deadline_at: null },
   run_id: id, agent_id: "calc", agent_version: 1, revision: "r1", kind: "agentic", status, state, title, created_at: "2026-10-30T03:00:00Z",
   ended_at: null, result: null, error: null, cost: { usd: null, basis: "estimate", charge_state: null, cap_usd: null }, archived_at: null,
 });
@@ -47,9 +47,11 @@ describe("MissionControl", () => {
     const html = renderToStaticMarkup(createElement(MissionControl, { view }));
     expect(html).toContain(`<h1 class="${pageTitleClass}">`);
   });
-  it("offers Your year, except where the answer is sample data (demo mode has no /wrapped)", () => {
-    expect(renderToStaticMarkup(createElement(MissionControl, { view }))).toContain('href="#/wrapped"');
-    expect(renderToStaticMarkup(createElement(MissionControl, { view, yearLink: false }))).not.toContain("#/wrapped");
+  it("keeps Your year out of its top bar, loaded or still reading", () => {
+    for (const html of [renderToStaticMarkup(createElement(MissionControl, { view })), renderToStaticMarkup(createElement(MissionControl, { view: null }))]) {
+      expect(html).not.toContain("#/wrapped");
+      expect(html).not.toContain("Your year");
+    }
   });
   it("links each recent run to its page, and each agent to its page's Runs tab", () => {
     const html = renderToStaticMarkup(createElement(MissionControl, { view }));

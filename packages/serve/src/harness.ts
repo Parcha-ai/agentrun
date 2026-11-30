@@ -26,6 +26,15 @@ export const RESERVED_HARNESS_IDS: readonly string[] = Object.freeze([
 /** The harnesses that run on a person's ChatGPT plan (chatgpt-plan.ts): those whose requests go to OpenAI's Responses
  *  API as the plan takes them. The others need a model key. */
 export const PLAN_HARNESSES: readonly string[] = Object.freeze(["pi", "codex"] satisfies HarnessId[]);
+/** The variable that names a harness's own default, read like a tier's (model.ts harnessModelOf): before AGENT_MODEL for a
+ *  revision of that harness that names no model, so a host whose default is one the harness's own catalog does not list
+ *  (a gateway's Claude model, for codex) runs it on one it does. Its price is `<variable>_PRICE` (gatewayPrices). A fixed
+ *  table: a variable named from a harness id could read AGENT_MODEL_API_KEY as a model. */
+export const HARNESS_MODEL_ENV: Readonly<Record<string, string>> = Object.freeze({ codex: "AGENT_MODEL_CODEX" } satisfies Partial<Record<HarnessId, string>>);
+/** The vendor whose models a harness's own model catalog describes (codex's binary carries OpenAI's): a model pi-ai's
+ *  catalog lists only under other vendors runs there on the harness's fallback metadata, which a save warns of
+ *  (model.ts catalogMissOf). */
+export const HARNESS_CATALOG_VENDOR: Readonly<Record<string, string>> = Object.freeze({ codex: "openai" } satisfies Partial<Record<HarnessId, string>>);
 
 /** One harness as capabilities lists it: whether this server runs it, and when not, why; and whether it takes a message
  *  mid-turn (`steer`), or queues it for the turn's end. */
@@ -76,11 +85,14 @@ export function harnessOffers(env: NodeJS.ProcessEnv): Promise<HarnessCapability
       const { hostMemory, neverFits } = await import("./host.js");
       const memory = hostMemory();
       const { harnessInstalled } = await import("./adapters.js");
-      const { harnessIds, harnessOf, NATIVE_PROMISES } = await import("./harness-table.js");
-      const probed = await Promise.all(harnessIds(env).map(async (id): Promise<HarnessOffer> => {
+      const { harnessOf, NATIVE_PROMISES, offeredIds } = await import("./harness-table.js");
+      const probed = await Promise.all(offeredIds(env).map(async (id): Promise<HarnessOffer> => {
         const entry = harnessOf(env, id)!;
         const card = entry.card?.(env);
         const named = { label: entry.label, promises: entry.promises ?? NATIVE_PROMISES, ...(card ? { card } : {}) };
+        // A recipe the server is started with that its entry hides (offeredIds): not available, with why.
+        const hidden = entry.hidden?.(env);
+        if (hidden !== undefined) return { id, ...named, available: false, steer: entry.steer, reason: hidden };
         // The start's probe: these offers hold until a restart (server.ts), so the reason says so where installing fixes it.
         // Claude Code not installed yet says so (its install probes the offers again).
         const firstUse = entry.installs && !(await harnessInstalled(entry, env)) ? { installs: "on_first_use" as const } : {};

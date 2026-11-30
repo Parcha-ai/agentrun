@@ -11,7 +11,6 @@ import { AgentEditPage, AgentsPage } from "@/components/AgentsPage";
 import { ChatGPTRow } from "@/components/ChatGPTSignIn";
 import { ClaudeLoginRow } from "@/components/ClaudeLoginRow";
 import { ModelGatewayRow } from "@/components/ModelGatewayRow";
-import { BuildAgent } from "@/components/BuildAgent";
 import { RunsRequest } from "@/components/RunsRequest";
 import { queryPlaygroundHref } from "@/lib/playgroundRoutes";
 import { AgentRequest, type AgentOperation } from "@/components/AgentRequest";
@@ -26,6 +25,7 @@ import { ToolsPage } from "@/components/ToolsPage";
 import { GitHubPage } from "@/components/GitHubPage";
 import { McpServersPage } from "@/components/McpServersPage";
 import { useSecrets } from "@/lib/secrets";
+import { LocalModelCard } from "@/components/LocalModelCard";
 import { ModelKeyCard } from "@/components/ModelKeyCard";
 import { NoModelBanner } from "@/components/NoModelBanner";
 import { EmailPage } from "@/components/EmailPage";
@@ -36,8 +36,10 @@ import { WorkspacePage } from "@/components/WorkspacePage";
 import { ScheduleNames, type TriggerKnown } from "@/components/ScheduleChip";
 import { SchedulesPage } from "@/components/Schedules";
 import { TemplatesPage } from "@/components/Templates";
+import { FreeShelf } from "@/components/FreeShelf";
 import { SuggestionsPage } from "@/components/SuggestionsPage";
 import { repoOfHash } from "@/lib/suggestions";
+import { freeModels } from "@/lib/freeShelf";
 import { WrappedPage } from "@/components/WrappedPage";
 import { LiveRun } from "@/components/LiveRun";
 import { Race } from "@/components/Race";
@@ -48,6 +50,8 @@ import { comparedIds } from "@/lib/traceCompare";
 import { MissionControl } from "@/components/MissionControl";
 import { CodingAgentAction } from "@/components/CodingAgentAction";
 import { queryObservedSessionPrompt, queryRunsPrompt } from "@/lib/codingAgentPrompts";
+import { AgentFactoryPage } from "@/components/AgentFactoryPage";
+import { factoryPlace, type FactoryPlace } from "@/lib/factory";
 import { NeedsYouStrip } from "@/components/NeedsYouStrip";
 import { ConnectExistingAgents, NativeConnections } from "@/components/NativeConnections";
 import { StartHere } from "@/components/StartHere";
@@ -76,7 +80,7 @@ import { waitingOf } from "@/lib/learning";
 import { asksPerson, FAILED_WINDOW_MS, failureCount, hasOwnRun, mergeNeeds, type Needs, pollSettled, rerunBody } from "@/lib/needs";
 import { placesOf } from "@/lib/place";
 import { type Problem, problem } from "@/lib/problem";
-import { type Template, templateHarness, tryTemplate } from "@/lib/templates";
+import { type Template, templatePick, tryTemplate } from "@/lib/templates";
 import { githubReturnOf } from "@/lib/github";
 import { addOf, signInOf } from "@/lib/mcp";
 import { toolChoices, toolGates } from "@/lib/toolSettings";
@@ -84,21 +88,26 @@ import type { HandBackOutcome, Run, RunStatus } from "@/lib/v2";
 import { pageTitleClass, pageToolbarClass } from "@/components/ui/toolbar";
 import { cn } from "@/lib/utils";
 
+type AgentEditorLocation = { initialInstructions?: string; settingsSection?: "tools" | "skills" };
+
 /** How often the console reads capabilities again while no model is ready for execution. */
 const MODEL_CHECK_MS = 10_000;
 
 /** `agent`: an agent's page (at `tab`), or with `edit` its editor; null is a new agent's editor. `runsOf`, `status` and
  *  `archived` (for runs): the runs list's filters. `race`: a race's label (lib/race.ts); `newRace`: the form that starts
- *  one. `compare`: the runs a comparison names (lib/traceCompare.ts). `settings`: a settings page. */
-type Where = { year?: number; repo?: string; observation?: string; nativeConnect?: boolean; connectionSource?: "server" | "remote" | "observe"; section: Section; template?: string; install?: string; playgroundAgent?: string; operation?: AgentOperation | "list-runs" | "apply-template"; draft?: string; run?: string; race?: string; newRace?: boolean; compare?: string[]; trigger?: string | null; kind?: "schedule" | "webhook" | "github" | "composio" | "feed" | "email"; agent?: string | null; edit?: boolean; tool?: string; tab?: string; runsOf?: string; archived?: boolean; status?: RunStatus; source?: string; from?: string; to?: string; model?: string; settings?: SettingsPage; signIn?: ReturnType<typeof signInOf>; add?: ReturnType<typeof addOf>; github?: ReturnType<typeof githubReturnOf> };
+ *  one. `compare`: the runs a comparison names (lib/traceCompare.ts). `settings`: a settings page. `templateModel`: the
+ *  model a template's Apply screen sets (`?model=`, the Free shelf's Use free), apart from the runs list's `model`. */
+type Where = { factory?: FactoryPlace; year?: number; repo?: string; observation?: string; nativeConnect?: boolean; connectionSource?: "server" | "remote" | "observe"; section: Section; template?: string; templateModel?: string; install?: string; playgroundAgent?: string; operation?: AgentOperation | "list-runs" | "apply-template"; draft?: string; run?: string; race?: string; newRace?: boolean; compare?: string[]; trigger?: string | null; kind?: "schedule" | "webhook" | "github" | "composio" | "feed" | "email"; agent?: string | null; edit?: boolean; tool?: string; tab?: string; runsOf?: string; archived?: boolean; status?: RunStatus; source?: string; from?: string; to?: string; model?: string; settings?: SettingsPage; signIn?: ReturnType<typeof signInOf>; add?: ReturnType<typeof addOf>; github?: ReturnType<typeof githubReturnOf> };
 /** The page an address opens. Exported for its test. */
-export function route(h: string = location.hash): Where {
+export function route(h: string = location.hash): Where & AgentEditorLocation {
   if (h === "#/dojo") return { section: "dojo" };
   // A year of the work on this machine (WrappedPage): `?year=` opens another year.
   const wrapped = h.match(/^#\/wrapped(?:\?(.*))?$/);
   if (wrapped) { const year = new URLSearchParams(wrapped[1] ?? "").get("year"); return { section: "wrapped", ...(year && /^\d{4}$/.test(year) ? { year: Number(year) } : {}) }; }
   const observed = h.match(/^#\/observations\/([^/?]+)$/);
   if (observed) return { section: "agents", observation: decodeURIComponent(observed[1]) };
+  // Agent Factory: its query names the session open beside the board and the board's filters.
+  if (h === "#/factory" || h === "#/factory/" || h.startsWith("#/factory?")) return { section: "factory", factory: factoryPlace(h.split("?")[1] ?? "") };
   let m = h.match(/^#\/runs\/([^/?]+)$/);
   if (m) return { section: "runs", run: decodeURIComponent(m[1]) };
   // A race: the runs its race:<label> label groups, watched side by side, under Runs. #/races/new is the form that starts
@@ -113,10 +122,19 @@ export function route(h: string = location.hash): Where {
     const source = new URLSearchParams(h.split("?")[1] ?? "").get("source");
     return { section: "agents", nativeConnect: true, ...(source === "remote" || source === "observe" ? { connectionSource: source } : {}) };
   }
-  if (h === "#/agents/new") return { section: "agents", agent: null };
-  // An agent's Tools, on one tool's permission (a start refused for it links here).
-  m = h.match(/^#\/agents\/([^/?]+)\/edit\?(.*)$/);
-  if (m) { const tool = new URLSearchParams(m[2]).get("tool"); return { section: "agents", agent: decodeURIComponent(m[1]), edit: true, ...(tool ? { tool } : {}) }; }
+  if (h === "#/agents/new" || h.startsWith("#/agents/new?")) {
+    const params = new URLSearchParams(h.split("?")[1] ?? "");
+    const edit = params.get("editor") === "true" || params.get("editor") === "";
+    const instructions = params.get("instructions");
+    return { section: "agents", agent: null, ...(edit ? { edit: true, ...(instructions ? { initialInstructions: instructions } : {}) } : {}) };
+  }
+  // Agent settings can open at Tools, or focus one tool's permission. Older /edit links still work.
+  m = h.match(/^#\/agents\/([^/?]+)\/(edit|settings)(?:\?(.*))?$/);
+  if (m) {
+    const params = new URLSearchParams(m[3] ?? ""), tool = params.get("tool");
+    return { section: "agents", agent: decodeURIComponent(m[1]), ...(m[2] === "edit" ? { edit: true } : { tab: "settings" }),
+      ...((params.get("section") === "tools" || params.get("section") === "skills") ? { settingsSection: params.get("section") as "tools" | "skills" } : {}), ...(tool ? { tool } : {}) };
+  }
   m = h.match(/^#\/agents\/([^/?]+)(?:\/([a-z]+))?$/);
   if (m) return { section: "agents", agent: decodeURIComponent(m[1]), ...(m[2] === "edit" ? { edit: true } : m[2] ? { tab: m[2] } : {}) };
   if (h.startsWith("#/agents")) return { section: "agents", archived: /[?&]archived=true\b/.test(h) };
@@ -141,8 +159,11 @@ export function route(h: string = location.hash): Where {
   // A package on GitHub, read before it is installed (its source in `src`, as an "Add from URL" box or a link sends it).
   m = h.match(/^#\/templates\/install\?(.*)$/);
   if (m) return { section: "templates", install: new URLSearchParams(m[1]).get("src") ?? "" };
-  m = h.match(/^#\/templates\/([^/?]+)$/);
-  if (m) return { section: "templates", template: decodeURIComponent(m[1]) };
+  // A template's Apply screen with the agent's model set (`?model=`, the Free shelf's Use free).
+  m = h.match(/^#\/templates\/([^/?]+)(?:\?(.*))?$/);
+  if (m) { const model = new URLSearchParams(m[2] ?? "").get("model"); return { section: "templates", template: decodeURIComponent(m[1]), ...(model ? { templateModel: model } : {}) }; }
+  // The Free shelf: what runs for $0 on this server.
+  if (h === "#/free") return { section: "free" };
   if (h.startsWith("#/templates")) return { section: "templates" };
   // Triggers: the list, a new one of each kind, one trigger, and its editor.
   if (h === "#/triggers/new") return { section: "triggers", trigger: null, kind: "schedule" };
@@ -237,6 +258,9 @@ export const sessionRetryMs = (n: number): number => Math.min(1000 * 2 ** n, 30_
 
 /** How often the console reads an import under way, and how many failed reads in a row end its watch. */
 export const IMPORT_POLL_MS = 1000;
+/** How long a setup waits for a read of the import offer already out: past it, the read is cancelled, so a read waiting on a
+ *  server gone away never holds the password page. */
+export const SETUP_READ_WAIT_MS = 2000;
 const IMPORT_READ_TRIES = 30;
 
 /** The import asked for at setup, as a line. */
@@ -357,15 +381,28 @@ export function App() {
   // Setup's list, offered at once where the server can import this machine's sessions (on loopback, before an owner), its
   // projects read until the server has them. A read that fails once the offer shows leaves it, its projects unknown; one that
   // fails before it shows (a 5xx, the network) is tried again at the next poll while setup is open, so a passing failure
-  // never hides the offer. A 404 or a 403 is the server offering none: no box, and no more reads.
+  // never hides the offer. A 404 or a 403 is the server offering none: no box, and no more reads. None is sent while the
+  // password is being set (`settingUp`): the server could take it after the owner is set, and answers this browser,
+  // not signed in yet, 404, which the browser logs as an error. A read already out when the password is sent is let
+  // finish first (`importReading`), so none can reach the server behind the setup; past SETUP_READ_WAIT_MS it is
+  // cancelled, its next tries with it (a cut read is sent again), and a cancelled read leaves the offer as it was.
   const [offer, setOffer] = useState<ImportOffer | null>(null);
+  const settingUp = useRef(false);
+  const importReading = useRef<{ done: Promise<unknown>; stop: AbortController } | null>(null);
   useEffect(() => {
     if (auth !== "setup") return;
     let live = true;
+    settingUp.current = false;
     (async () => {
       for (let shown = false; live; ) {
-        const r = await v2.setupImport().then((x) => x, () => undefined);
+        if (settingUp.current) { await new Promise((done) => setTimeout(done, IMPORT_POLL_MS)); continue; }
+        const stop = new AbortController();
+        const reading = v2.setupImport(stop.signal).then((x) => x, () => undefined);
+        importReading.current = { done: reading, stop };
+        const r = await reading;
+        if (importReading.current?.stop === stop) importReading.current = null;
         if (!live) return;
+        if (stop.signal.aborted) continue;
         if (r === undefined && shown) return void setOffer({ projects: null, sessions: null });
         if (r !== undefined) {
           if (!r || !("counting" in r || "sessions" in r)) return;
@@ -383,8 +420,17 @@ export function App() {
   if (auth !== "signed_in") {
     return (
       <SignIn key={auth} mode={auth} code={setupCode} codeNeeded={codeNeeded} offer={offer} problem={signedOutElsewhere && auth === "sign_in" ? "You were signed out. Sign in to go on." : null} onSubmit={async (password, code, importProjects) => {
+        settingUp.current = auth === "setup";
+        const reading = settingUp.current ? importReading.current : null;
+        if (reading) {
+          let timer: ReturnType<typeof setTimeout> | undefined;
+          await Promise.race([reading.done, new Promise((done) => { timer = setTimeout(done, SETUP_READ_WAIT_MS); })]);
+          clearTimeout(timer);
+          reading.stop.abort();
+        }
         try { await (auth === "setup" ? v2.setup(password, code, importProjects) : v2.signIn(password)); setSignedOutElsewhere(false); setAuth("signed_in"); return null; }
         catch (e) {
+          settingUp.current = false;
           // Another browser set the owner up first: the page reads the session again, which now asks to sign in.
           if (e instanceof ClientError && e.status === 403 && auth === "setup") { await readSession().catch(() => {}); }
           return e instanceof ClientError ? signInProblem(e) : e instanceof Error ? e.message : String(e);
@@ -538,7 +584,7 @@ function ConsolePage({ v2, onSignedOut, demo = false }: ConsoleProps) {
   // since, here or elsewhere (a template's apply makes one with its triggers), is named at once, and again when an import
   // at setup ends while this page watches (`refreshed`). Only the newest read lands.
   useEffect(() => {
-    if (namesAsked.current && where.section !== "runs" && where.section !== "mission" && where.section !== "triggers" && namesAfter.current === refreshed) return;
+    if (namesAsked.current && where.section !== "runs" && where.section !== "mission" && where.section !== "factory" && where.section !== "triggers" && namesAfter.current === refreshed) return;
     namesAfter.current = refreshed;
     const n = ++namesAsked.current;
     setNamesRead(false);
@@ -569,26 +615,34 @@ function ConsolePage({ v2, onSignedOut, demo = false }: ConsoleProps) {
   const agentName = (id: string) => names[id] ?? agents?.find((a) => a.agent_id === id)?.definition.name ?? (namesRead ? id : "");
   const c = caps as unknown as { harnesses: EditorCaps["harnesses"]; tools?: unknown; features?: { thinking?: string[] }; models?: { default?: string; source?: string; route_prefix?: string | null } } | null;
   // The server lists its tools as objects (name, available, missing).
-  const editorCaps: EditorCaps = { harnesses: c?.harnesses ?? [], tools: toolOffers(c?.tools), thinking: c?.features?.thinking ?? [], ...(typeof caps?.limits?.free_model_requests === "number" ? { freeRequests: caps.limits.free_model_requests } : {}) };
+  const editorCaps: EditorCaps = { harnesses: c?.harnesses ?? [], tools: toolOffers(c?.tools), thinking: c?.features?.thinking ?? [], ...(typeof caps?.limits?.free_model_requests === "number" ? { freeRequests: caps.limits.free_model_requests } : {}), places: placesOf(caps), mcp: !!caps?.features?.mcp_client, mcpHarnesses: caps?.features?.mcp_client?.harnesses };
   // The capabilities with a choice of provider (providers/1): Settings → Tools, and an agent's tool settings.
   const choices = toolChoices(c?.tools);
   // Each tool's permission (approvals/1): Settings → Tools, and an agent's tool settings.
   const gates = toolGates(c?.tools);
   // The settings pages this server has: tool keys (their routes), tools (a capability with a choice of provider, or a
   // permission to set), MCP servers, GitHub, computers and the workspace (every server has them), and the webhook (its routes).
-  const settingsOffered: SettingsPage[] = [...(caps?.features?.tool_keys?.routes ? ["keys" as const] : []), ...(caps?.features?.harness_keys?.harnesses.length || caps?.features?.harness_keys?.kept?.length ? ["harness-keys" as const] : []), ...(caps?.features?.api_keys?.routes ? ["api-keys" as const] : []), ...(choices.length || gates.length ? ["tools" as const] : []), "mcp" as const, "github" as const, "email" as const, "computers" as const, "workspace" as const, ...(caps?.features?.webhooks?.routes ? ["webhook" as const] : []), ...(caps?.features?.slack?.routes ? ["slack" as const] : []), "demo" as const];
+  const settingsOffered: SettingsPage[] = [...(caps?.features?.tool_keys?.routes ? ["keys" as const] : []), ...(caps?.features?.harness_keys?.routes ? ["harness-keys" as const] : []), ...(caps?.features?.api_keys?.routes ? ["api-keys" as const] : []), ...(choices.length || gates.length ? ["tools" as const] : []), "mcp" as const, "github" as const, "email" as const, "computers" as const, "workspace" as const, ...(caps?.features?.webhooks?.routes ? ["webhook" as const] : []), ...(caps?.features?.slack?.routes ? ["slack" as const] : []), "demo" as const];
   // In demo mode Settings is the demo's page alone: the server's own settings are no part of the sample story, and are
   // kept out of what a demo shows.
   const settingsShown: SettingsPage[] = demo ? ["demo"] : settingsOffered;
   const settingsPage: SettingsPage = demo ? "demo" : where.settings ?? "keys";
-  const nav = (s: Section) => go({ runs: "#/runs", agents: "#/agents", playground: "#/playground", dojo: "#/dojo", mission: "#/", triggers: "#/triggers", templates: "#/templates", suggestions: "#/suggestions", wrapped: "#/wrapped", settings: `#/settings/${settingsShown[0] ?? "keys"}` }[s]);
+  const nav = (s: Section) => go({ runs: "#/runs", agents: "#/agents", playground: "#/playground", dojo: "#/dojo", mission: "#/", factory: "#/factory", triggers: "#/triggers", templates: "#/templates", suggestions: "#/suggestions", free: "#/free", wrapped: "#/wrapped", settings: `#/settings/${settingsShown[0] ?? "keys"}` }[s]);
   // One click on a template makes its agent (once) on the first harness with a model, runs it, and opens the run.
   // Try it keeps its start's key until a start lands: a click after a lost answer is the same start, not a second run.
   const templateKeys = useRef(keeper()).current;
+  // The model a pull here just ended with (`ollama/<tag>`): the first screen's templates run on it, not on the server's
+  // default, which may be another of the Ollama's tools models.
+  const [localModel, setLocalModel] = useState<string | null>(null);
+  // #/free's card, kept up from a pull's start until the person is done with it: the shelf would drop it as soon as a
+  // capabilities read lists a local model, before the card's own read sees the pull end.
+  const [fitHeld, setFitHeld] = useState(false);
+  // A pull's end, on the first screen's card or #/free's: the capabilities read again, and templates run on its tag.
+  const localReady = (tag: string) => { setLocalModel(`ollama/${tag}`); void readCaps(); };
   const tryIt = async (t: Template) => {
-    const harness = templateHarness(editorCaps.harnesses);
-    if (!harness) return "This server has no model to run it on yet.";
-    try { const id = await tryTemplate(v2, t, harness, templateKeys); go(`#/runs/${encodeURIComponent(id)}`); return null; } catch (e) { return problemOf(e); }
+    const on = templatePick(editorCaps.harnesses, localModel);
+    if (!on) return "This server has no model to run it on yet.";
+    try { const id = await tryTemplate(v2, t, on, templateKeys); go(`#/runs/${encodeURIComponent(id)}`); return null; } catch (e) { return problemOf(e); }
   };
   // How many runs came from an import (the start-here panel says so); `imported` is the import in progress.
   const importedRuns = (mission?.analytics.by_source ?? []).filter((g) => g.source !== "live").reduce((n, g) => n + g.runs, 0);
@@ -784,8 +838,10 @@ function ConsolePage({ v2, onSignedOut, demo = false }: ConsoleProps) {
   const moveToRunner = async (agentId: string): Promise<MovedToRunner> => {
     const { agent, etag } = await v2.getAgent(agentId);
     const tools = agent.definition.tools ?? [];
-    const fields = computerFields({ kind: "none" }, tools, editorCaps.tools)
-      ?? computerFields({ kind: "none" }, tools, toolOffers((await fetchCaps() as unknown as { tools?: unknown } | null)?.tools));
+    // What the no-computer choice's shell runs on the runner, from the computers list; none where it can't be read.
+    const kinds = await v2.computers().then((r) => r.kinds, () => null);
+    const read = async () => { const caps = await fetchCaps() as unknown as { tools?: unknown } | null; return computerFields({ kind: "none" }, tools, toolOffers(caps?.tools), kinds); };
+    const fields = computerFields({ kind: "none" }, tools, editorCaps.tools, kinds) ?? await read();
     if (!fields) throw new Error("the server's tools could not be read, so which of them run only in a box is unknown. Try again.");
     const { unchanged, ...body } = editBody(agent, fields, "Moved to the runner, where Claude Code's login on this machine runs it");
     if (unchanged) return { revision: agent.revision, saved: false, dropped: [] };
@@ -800,6 +856,7 @@ function ConsolePage({ v2, onSignedOut, demo = false }: ConsoleProps) {
   // The server's learning switch: undefined until its capabilities are read, null on a server without learning.
   const learningCap = caps ? ((caps as unknown as { features?: { learning?: "on" | "off" } }).features?.learning ?? null) : undefined;
   editorCaps.learning = learningCap ?? undefined;
+  const fullEditorCaps: EditorCaps = { ...editorCaps, routePrefix: c?.models?.route_prefix, decisionProvider: decisionProvider((caps as unknown as { workflows?: Parameters<typeof decisionProvider>[0] } | null)?.workflows), mcp: !!caps?.features?.mcp_client, mcpHarnesses: caps?.features?.mcp_client?.harnesses };
   // While no managed model is ready, read capabilities again every MODEL_CHECK_MS and when the page returns to view,
   // so execution and learning setup clear once their models are configured. Native connections use their own authentication.
   const modelsReady = caps?.models?.ready;
@@ -845,6 +902,8 @@ function ConsolePage({ v2, onSignedOut, demo = false }: ConsoleProps) {
   // The first screen's card stays from a sign-in's start until the person is done with OpenAI's words on usage, though the
   // server has its model by then.
   const [planShown, setPlanShown] = useState(false);
+  // The free local model card stays once its pull ends, though the server has its model by then, until the person is done.
+  const [localShown, setLocalShown] = useState(false);
   const onPlan = (v: ChatGPTView) => {
     setPlan(v);
     if (v.state === "pending" || v.state === "signed_in") setPlanShown(true);
@@ -861,13 +920,13 @@ function ConsolePage({ v2, onSignedOut, demo = false }: ConsoleProps) {
   // keys. Where the run goes is its definition's own place, else where the server runs one that names none (runsWhere:
   // the server's default place for a revision with a shell tool, else the runner). Not known (the server's places not
   // read yet), the bar stays.
-  const runPlace = runDefinition && selectedAgent ? runsWhere({ kind: selectedAgent.kind, definition: runDefinition as Agent["definition"] }, placesOf(caps))?.place : undefined;
+  const runPlace = runDefinition && selectedAgent ? runsWhere({ kind: selectedAgent.kind, definition: runDefinition as Agent["definition"] }, editorCaps.places)?.place : undefined;
   // The bar renders only in the Playground. With no agent picked there (no agents yet, or the agents still being read)
   // there is no run to read, only where a first agent would run: the new-agent form puts it on the server's default
   // place (newAgentPlace). So the bar goes only when that place is the runner, where a first agent on Claude Agent runs
   // on the login; on a box, or with the places not read yet, it stays, for every harness. A picked agent's run goes on
   // the login only for a model the login serves (loginServes): one naming an OpenRouter model still needs its key.
-  const noAgentOnRunner = placesOf(caps)?.defaultPlace.mode === "runner";
+  const noAgentOnRunner = editorCaps.places?.defaultPlace?.mode === "runner";
   const onClaudeLogin = claudeSignedIn && caps?.models?.needs !== "model" && (!selectedAgent ? noAgentOnRunner : (runDefinition?.harness === LOGIN_HARNESS && loginServes(runDefinition.model) && runPlace?.mode === "runner"));
   const playgroundTarget = where.operation ? where.playgroundAgent : pick ?? where.playgroundAgent;
   // The playground's operation, first on its request row: the page's own row, or Start a run's beside its agent.
@@ -885,7 +944,7 @@ function ConsolePage({ v2, onSignedOut, demo = false }: ConsoleProps) {
   </>;
   return (
     <ScheduleNames.Provider value={scheduleNames}>
-    <Shell active={where.section} building={where.section === "agents" && where.agent === null} onBuild={() => go("#/agents/new")} settings={settingsOffered.length > 0} triggers={scheduling} onNavigate={nav} onSignOut={() => {
+    <Shell active={where.section} settings={settingsOffered.length > 0} triggers={scheduling} onNavigate={nav} onSignOut={() => {
       // The card comes back only once the server ended the session: a sign-out that did not reach it says so instead.
       // A sign-out leaves the page as a move does: a page with unsaved changes asks first, and Leave signs out.
       const out = () => void v2.signOut().then(onSignedOut, (e) => setSignOutError(e instanceof ClientError ? e.message : "The sign-out did not reach the server. Try again."));
@@ -909,7 +968,7 @@ function ConsolePage({ v2, onSignedOut, demo = false }: ConsoleProps) {
             {settingsPage === "demo" ? <DemoPage on={demo} onChange={setDemo} v2={v2} go={go} />
               : where.settings === "harness-keys" ? <HarnessKeysPage v2={v2} writable={secretsWritable} whyNot={secretsWhyNot} onChange={() => void readCaps()} />
               : where.settings === "api-keys" ? <ApiKeysPage v2={v2} writable={secretsWritable} whyNot={secretsWhyNot} origin={location.origin} />
-              : where.settings === "tools" ? <ToolsPage v2={v2} choices={choices} gates={gates} harnesses={editorCaps.harnesses} mcp={!!caps?.features?.mcp_client} onSaved={readCaps} onOpen={readCaps} />
+              : where.settings === "tools" ? <ToolsPage v2={v2} choices={choices} gates={gates} harnesses={editorCaps.harnesses} mcp={!!editorCaps.mcp} onSaved={readCaps} onOpen={readCaps} />
               : where.settings === "mcp" ? <McpServersPage v2={v2} signIn={where.signIn} add={where.add} writable={secretsWritable} whyNot={secretsWhyNot} choices={choices} />
               : where.settings === "github" ? <GitHubPage v2={v2} returned={where.github} />
               : where.settings === "email" ? <EmailPage v2={v2} writable={secretsWritable} whyNot={secretsWhyNot} />
@@ -926,7 +985,7 @@ function ConsolePage({ v2, onSignedOut, demo = false }: ConsoleProps) {
         // Source connection and history browsing need no managed model; setup follows an explicit choice to run here.
         ? <div className="flex h-full flex-col">
             <div className="min-h-0 flex-1">
-              <MissionControl yearLink={!demo} observed={observations} agents={missionAgents} agentsError={missionAgentsError} view={mission} error={missionError} onRetry={() => setMissionTry((n) => n + 1)}
+              <MissionControl observed={observations} agents={missionAgents} agentsError={missionAgentsError} view={mission} error={missionError} onRetry={() => setMissionTry((n) => n + 1)}
                 actions={<><Button size="icon" aria-label="Refresh Mission Control" disabled={missionReading} onClick={() => { setMissionTry((n) => n + 1); setNeedsTry((n) => n + 1); observations.refresh(); }}><RefreshCw className="size-4" aria-hidden /></Button>{sessionSelected && statsAgent
                   ? <CodingAgentAction label="Ask about this session" prompt={queryObservedSessionPrompt(location.origin, statsAgent, rangeFrom(statsRange))} playgroundHref={observationHash(statsAgent)} playgroundLabel="Connected agent" />
                   : <CodingAgentAction label="Ask about runs" prompt={queryRunsPrompt(location.origin, statsAgent ?? undefined)} playgroundHref={queryPlaygroundHref(statsAgent ?? undefined)} />}<ConnectExistingAgents variant="primary" /></>}
@@ -935,42 +994,51 @@ function ConsolePage({ v2, onSignedOut, demo = false }: ConsoleProps) {
                 needsYou={needs && <NeedsYouStrip asking={needs.asking} failed={needs.failed} failedAll={mission?.runs.failed} live={needs.live} learning={learningWaits} problem={needsProblem} agentName={agentName} onAnswer={answer} onApprove={approve} onHandBack={handBack} onRunAgain={runAgain} onStop={stop} />}
                 startHere={ownRun === false && !observations.data?.sessions.length ? <StartHere harnesses={editorCaps.harnesses} tools={editorCaps.tools} onTry={tryIt} imported={importedRuns}
                   keySettings={caps?.features?.tool_keys?.routes === true && caps.features.tool_keys.at_rest === "sealed"}
-                  modelSetup={caps && (caps.models.ready === false || planShown) ? <ModelKeyCard v2={v2} needs={caps.models.needs} model={caps.models.default} source={caps.models.source} routePrefix={caps.models.route_prefix} capsRead={caps.models} onSaved={readCaps} writable={secretsWritable} whyNot={secretsWhyNot}
-                    plan={plan} harnesses={editorCaps.harnesses} onPlan={onPlan} onDone={() => setPlanShown(false)} /> : undefined} /> : undefined} />
+                  modelSetup={caps && (caps.models.ready === false || planShown || localShown) ? <>
+                    {(caps.models.ready === false || localShown) && <LocalModelCard v2={v2} onPulling={() => setLocalShown(true)} onReady={(tag) => { setLocalShown(true); localReady(tag); }} onDone={() => setLocalShown(false)} />}
+                    {(caps.models.ready === false || planShown) && <ModelKeyCard v2={v2} needs={caps.models.needs} model={caps.models.default} source={caps.models.source} routePrefix={caps.models.route_prefix} capsRead={caps.models} onSaved={readCaps} writable={secretsWritable} whyNot={secretsWhyNot}
+                    plan={plan} harnesses={editorCaps.harnesses} onPlan={onPlan} onDone={() => setPlanShown(false)} />}
+                  </> : undefined} /> : undefined} />
             </div>
           </div>
         : where.section === "wrapped"
         ? <WrappedPage v2={v2} year={where.year} go={go} />
         : where.section === "suggestions"
         ? <SuggestionsPage v2={v2} repo={where.repo} go={go} />
+        : where.section === "factory"
+        ? <AgentFactoryPage v2={v2} agentName={agentName} caps={caps} place={where.factory} go={go} />
         : where.section === "templates"
-        ? <TemplatesPage key={where.install !== undefined ? `install:${where.install}` : where.template ?? ""} v2={v2} name={where.template} install={where.install} go={go} />
+        ? <TemplatesPage key={where.install !== undefined ? `install:${where.install}` : `${where.template ?? ""}:${where.templateModel ?? ""}`} v2={v2} name={where.template} install={where.install} model={where.templateModel} freeIds={c ? freeModels(c.harnesses).map((m) => m.id) : undefined} go={go} />
+        : where.section === "free"
+        ? <FreeShelf v2={v2} harnesses={editorCaps.harnesses} tools={c?.tools} freeRequests={editorCaps.freeRequests} routePrefix={c?.models?.route_prefix} go={go}
+            fit={<LocalModelCard v2={v2} onPulling={() => setFitHeld(true)} onReady={localReady} onDone={() => setFitHeld(false)} />} fitHeld={fitHeld} localModel={localModel} />
         : where.section === "triggers"
         ? <SchedulesPage v2={v2} view={{ trigger: where.trigger, kind: where.kind, edit: where.edit }} go={go} agentName={agentName} minEvery={caps?.features?.triggers?.min_every_s} failuresToPause={caps?.features?.triggers?.failures_to_pause} publicUrl={caps?.features?.triggers?.public_url} />
         : where.section === "playground"
         ? <section className="flex h-full min-h-0 flex-col">
             <header className={cn(pageToolbarClass, "gap-2 px-5")}><h1 className={pageTitleClass}><Code className="size-4" aria-hidden />API playground</h1></header>
-            {/* Start a run draws this row itself, with its agent beside the operation: one row, not two. */}
-            {(where.operation || !agents) && <div className="flex flex-wrap items-center gap-3 border-b px-5 py-3 md:px-6">
+            {/* Start a run's row is the Playground's, with its agent beside the operation: one row, not two. The Playground
+                draws it while the agents are read too, so the operation field is one element across the read. */}
+            {where.operation && <div className="flex flex-wrap items-center gap-3 border-b px-5 py-3 md:px-6">
               {operationPicker}
               <span className="min-w-0 break-all font-mono text-small text-muted-foreground">{where.operation === "apply-template" ? `/v2/templates/${where.template ? encodeURIComponent(where.template) : "{template}"}/apply` : where.operation === "list-runs" ? (where.playgroundAgent ? `/v2/agents/${where.playgroundAgent}/runs` : "/v2/runs") : where.operation === "create-agent" ? "/v2/agents" : where.operation === "edit-agent" ? `/v2/agents/${where.playgroundAgent ?? "{agent_id}"}/definition` : "/v2/agents/{agent_id}/runs"}</span>
             </div>}
-            {where.operation === "apply-template" ? <div className="min-h-0 flex-1 overflow-auto"><TemplatesPage key={where.template ?? ""} v2={v2} name={where.template} go={go} playground draft={where.draft} /></div> : where.operation === "list-runs" ? <RunsRequest key={`list:${where.playgroundAgent ?? ""}:${where.status ?? ""}:${where.archived ?? false}:${where.source ?? ""}:${where.from ?? ""}:${where.to ?? ""}:${where.model ?? ""}`} v2={v2} origin={location.origin} agentId={where.playgroundAgent} filter={{ status: where.status, archived: where.archived, source: where.source, from: where.from, to: where.to, model: where.model }} /> : where.operation ? <AgentRequest key={`${where.operation}:${where.playgroundAgent ?? ""}:${where.draft ?? ""}`} v2={v2} operation={where.operation} origin={location.origin} agentId={where.playgroundAgent} draft={where.draft} harnesses={editorCaps.harnesses} routePrefix={c?.models?.route_prefix} /> : <>
-              {!agents && noModel}
+            {where.operation === "apply-template" ? <div className="min-h-0 flex-1 overflow-auto"><TemplatesPage key={where.template ?? ""} v2={v2} name={where.template} go={go} playground draft={where.draft} freeIds={c ? freeModels(c.harnesses).map((m) => m.id) : undefined} /></div> : where.operation === "list-runs" ? <RunsRequest key={`list:${where.playgroundAgent ?? ""}:${where.status ?? ""}:${where.archived ?? false}:${where.source ?? ""}:${where.from ?? ""}:${where.to ?? ""}:${where.model ?? ""}`} v2={v2} origin={location.origin} agentId={where.playgroundAgent} filter={{ status: where.status, archived: where.archived, source: where.source, from: where.from, to: where.to, model: where.model }} /> : where.operation ? <AgentRequest key={`${where.operation}:${where.playgroundAgent ?? ""}:${where.draft ?? ""}`} v2={v2} operation={where.operation} origin={location.origin} agentId={where.playgroundAgent} draft={where.draft} harnesses={editorCaps.harnesses} routePrefix={c?.models?.route_prefix} /> : <>
+              {/* Another requested agent is another request: a fresh Playground, its draft not carried over. */}
+              <Playground key={where.playgroundAgent ?? ""} lead={operationPicker} notice={noModel} agents={agents?.filter((a) => !a.archived_at)} revisions={revs} efforts={efforts} origin={location.origin} agentId={pick ?? undefined} onAgent={setPick} onRevision={(revision, definition) => setPlaygroundRevision({ revision, definition })} onSend={send} limits={caps?.limits} {...(demo ? { upload: demoUpload } : {})} removeUpload={v2.deleteUpload} onMoveToRunner={moveToRunner} onOpenRun={(id) => go(`#/runs/${encodeURIComponent(id)}`)}
+                live={(id) => <LiveRun key={id} v2={v2} runId={id} caps={caps} agentName={agentName} />} />
               {startError && <div className="m-8 border p-4" role="alert"><p className="text-lead text-destructive-text">The agents could not be read: {startError}</p><Button size="sm" className="mt-3" type="button" onClick={() => setRetry((n) => n + 1)}>Try again</Button></div>}
-              {agents && <Playground lead={operationPicker} notice={noModel} agents={agents.filter((a) => !a.archived_at)} revisions={revs} efforts={efforts} origin={location.origin} agentId={pick ?? undefined} onAgent={setPick} onRevision={(revision, definition) => setPlaygroundRevision({ revision, definition })} onSend={send} limits={caps?.limits} {...(demo ? { upload: demoUpload } : {})} removeUpload={v2.deleteUpload} onMoveToRunner={moveToRunner} onOpenRun={(id) => go(`#/runs/${encodeURIComponent(id)}`)}
-                live={(id) => <LiveRun key={id} v2={v2} runId={id} caps={caps} agentName={agentName} />} />}
             </>}
           </section>
         : where.section === "agents"
-        ? where.observation ? <ObservedSessionPage v2={v2} sessionId={where.observation} go={go} /> : where.nativeConnect ? <NativeConnections v2={v2} go={go} initialSource={where.connectionSource} />
+        ? where.observation ? <ObservedSessionPage v2={v2} sessionId={where.observation} go={go} /> : where.nativeConnect ? <NativeConnections v2={v2} initialSource={where.connectionSource} />
           : where.agent === undefined ? <AgentsPage key={refreshed} v2={v2} archived={!!where.archived} go={go} learning={learningCap} />
-          : where.agent === null ? <BuildAgent origin={location.origin} v2={v2} caps={{ tools: editorCaps.tools, gates, places: placesOf(caps), mcp: !!caps?.features?.mcp_client, mcpHarnesses: caps?.features?.mcp_client?.harnesses }} />
-          : where.agent !== null && !where.edit ? <AgentPage key={where.agent} v2={v2} agentId={where.agent} tab={where.tab} learning={learningCap} routePrefix={c?.models?.route_prefix} harnesses={editorCaps.harnesses} efforts={efforts} limits={caps?.limits} places={placesOf(caps)} go={go} {...(demo ? { upload: demoUpload } : {})} />
+          : where.agent !== null ? <AgentPage key={where.agent} v2={v2} agentId={where.agent} tab={where.edit ? "settings" : where.tab} learning={learningCap} routePrefix={c?.models?.route_prefix} harnesses={editorCaps.harnesses} efforts={efforts} limits={caps?.limits} places={editorCaps.places} go={go} {...(demo ? { upload: demoUpload } : {})}
+              renderEditor={(onAgent, onEditPromptChange) => <AgentEditPage key={`${where.agent}:${where.edit ? "edit" : "settings"}:${where.settingsSection ?? ""}:${where.tool ?? ""}`} initialStep={where.settingsSection} embedded onAgent={onAgent} onEditPromptChange={onEditPromptChange} v2={v2} choices={choices} gates={gates} focusTool={where.tool} caps={fullEditorCaps} agentId={where.agent!} go={go} />} />
           // A new decision agent's judge names the server's decision provider (agentForm's decisionProvider).
-          : <AgentEditPage key={`${where.agent ?? "new"}:${where.tool ?? ""}`} v2={v2} choices={choices} gates={gates} focusTool={where.tool} caps={{ ...editorCaps, routePrefix: c?.models?.route_prefix, decisionProvider: decisionProvider((caps as unknown as { workflows?: Parameters<typeof decisionProvider>[0] } | null)?.workflows), places: placesOf(caps), mcp: !!caps?.features?.mcp_client, mcpHarnesses: caps?.features?.mcp_client?.harnesses }} agentId={where.agent} go={go} />
+          : <AgentEditPage key={`new:${where.edit ? "legacy-editor" : "editor"}:${where.initialInstructions ?? ""}`} v2={v2} choices={choices} gates={gates} caps={fullEditorCaps} initialInstructions={where.initialInstructions} agentId={null} go={go} />
         // The form picks its lanes from the harnesses once, so it waits for the capabilities' first read.
-        : where.newRace ? (caps ? <RaceStart v2={v2} harnesses={editorCaps.harnesses} tools={editorCaps.tools} places={placesOf(caps)} go={go} />
+        : where.newRace ? (caps ? <RaceStart v2={v2} harnesses={editorCaps.harnesses} tools={editorCaps.tools} places={editorCaps.places ?? null} go={go} />
           : capsFailed ? <div className="p-5 md:p-8"><Banner tone="error" actions={<Button size="xs" onClick={() => void readCaps()}>Try again</Button>}>The server's harnesses could not be read, so there is nothing to pick a lane from yet.</Banner></div>
           : <RunSkeleton />)
         : where.race ? <Race key={where.race} v2={v2} label={where.race} />

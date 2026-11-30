@@ -29,11 +29,15 @@
 // `infra_usd` is their sum: the cost of the infrastructure's own redo, not of the run's task. Data only: `total` and
 // `cost.usd` still hold every line, billable or not, as the run was charged before. A run whose claims kept no attempt
 // (one made before them) reads each line's `attempt` as null and every line billable.
+//
+// The time of browsers a create race left running that the run never held (charged under browser-cost.ts unheldTag) is
+// a `browser_time` line of its own, `absorbed: "create_race"` and not billable: booked on the run's ledger and in `total`
+// and `cost.usd`, so the run's cost record is whole, and in `infra_usd`, the infrastructure's to absorb, never billed.
 import { BACKGROUND_CONTEXT } from "@earendil-works/chord/context";
 import { RUNNER_RECORDS } from "@parcha/agentrun-kernel";
 import { TOOL_SESSION } from "@parcha/agentrun-kernel/kernel/cap";
 import { type BrowserSessionLine, browserSessionsOf } from "./browser-sessions.js";
-import { BROWSER_CHARGED } from "./cap.js";
+import { BROWSER_CHARGED, browserChargeRef, unheldBrowserTag } from "./cap.js";
 import { launchOf } from "./handed-values.js";
 import { inReflect, reflectRanges } from "./runner/end-of-run.js";
 import { journalRecords } from "./runner/journal-reader.js";
@@ -41,7 +45,6 @@ import { KINDS } from "./runner/journal-kinds.js";
 import { type BookedSpend, bookedSpend, type CostBasis, costBasisOf, costWordsOf, type CostWords } from "./runner/metrics.js";
 import { unbookedCli } from "./store-reads/cap.js";
 import { booksDecisions, chargedByParallel, decisionsOverStore, PARALLEL_CHARGER, receiptIdOf } from "./store-reads/decisions.js";
-import { roundsOf } from "./store-reads/learning.js";
 import { MODEL_PROVIDER } from "./model.js";
 import type { RunLaunch } from "./run-launch.js";
 import { ApiError } from "./errors.js";
@@ -78,8 +81,12 @@ export type RunUsageLine = {
    *  claims kept no attempt. */
   attempt: number | null;
   /** False for an attempt that was cut and whose turn another attempt worked again: its requests were made again, the
-   *  infrastructure's cost (the run's `infra_usd`), not the task's. Charging does not read it yet. */
+   *  infrastructure's cost (the run's `infra_usd`), not the task's; and for an absorbed line (`absorbed`). */
   billable: boolean;
+  /** Why the line's cost is the infrastructure's own, absorbed and never billed, though booked on the run's ledger and in
+   *  `total`: `create_race`, on `browser_time`, the time of browsers a create race left running that the run never held
+   *  (released at its let-go, or by a release by a session's tag beside its own). Absent on every other line. */
+  absorbed?: Absorbed;
   /** On `compute_time`: the resource (vcpu, memory, gpu, disk), a GPU's type, the part of `quantity` no claim held (in
    *  no cost), and how many of its computers are still open, their time counted up to `measured_to`. */
   resource?: ComputeResource;
@@ -93,11 +100,13 @@ export type RunUsageLine = {
   not_metered_calls?: number;
 } & CostWords;
 
+/** Why a line's cost is absorbed (RunUsageLine.absorbed). */
+export type Absorbed = "create_race";
+
 /** Why a run has no lines: `running`, it is at work and its booking still moves; `not_booked`, its figure is not its
- *  booking's (an imported run's, a native or SDK run's harness's own, a CLI run whose model requests went past its proxy);
- *  `reopened`, a learning run a follow-up opened again, whose `cost.usd` is its first round's and whose booking can't be
- *  split by round. */
-export type UsageReason = "running" | "not_booked" | "reopened";
+ *  booking's (an imported run's, a native or SDK run's harness's own, a CLI run whose model requests went past its proxy).
+ *  A learning run a follow-up opened again has lines: its job's and its follow-ups' together, up to its latest end. */
+export type UsageReason = "running" | "not_booked";
 
 export type RunUsage = {
   run_id: string;
@@ -116,8 +125,8 @@ export type RunUsage = {
   /** One record per computer the run made (computerIntervalsOf), by when each was made; null exactly when `lines` is.
    *  Computer time is not priced: its cost is in no line and not in `total`. */
   computer_intervals: ComputerIntervalLine[] | null;
-  /** The sum of the lines that are not billable (`billable: false`): what the infrastructure's redo of cut attempts cost.
-   *  0 for a run no attempt of which was cut; null with no lines, and when one such line's cost is unknown. Inside
+  /** The sum of the lines that are not billable (`billable: false`): what the infrastructure's redo of cut attempts and
+   *  its absorbed lines (`absorbed`) cost. 0 for a run with neither; null with no lines, and when one such line's cost is unknown. Inside
    *  `total`, never beside it. */
   infra_usd: number | null;
   reason: UsageReason | null;
@@ -184,20 +193,24 @@ const NO_ATTEMPT: AttemptTag = { attempt: null, billable: true };
 export function attemptTags(rows: readonly RunAttemptRow[]): { atEntry(id: unknown): AttemptTag; redoneAt(id: unknown): AttemptTag; atTime(ms: number): AttemptTag; spans(from: number, to: number): { at: AttemptTag; ms: number }[] } {
   const sorted = [...rows].sort((a, b) => a.epoch - b.epoch);
   const tagOf = (row: RunAttemptRow | undefined): AttemptTag => (row === undefined ? NO_ATTEMPT : { attempt: row.attempt, billable: true });
+  // The latest epoch that worked each turn at each attempt: a row is redone when its turn's next attempt came after it.
+  const latest = new Map<string, number>();
+  for (const row of sorted) latest.set(`${row.turn}:${row.attempt}`, row.epoch);
   const redoneOf = (row: RunAttemptRow | undefined): AttemptTag =>
-    row === undefined ? NO_ATTEMPT : { attempt: row.attempt, billable: !sorted.some((later) => later.epoch > row.epoch && later.turn === row.turn && later.attempt === row.attempt + 1) };
-  const last = (fits: (row: RunAttemptRow) => boolean): RunAttemptRow | undefined => sorted.filter(fits).at(-1);
+    row === undefined ? NO_ATTEMPT : { attempt: row.attempt, billable: !((latest.get(`${row.turn}:${row.attempt + 1}`) ?? Number.NEGATIVE_INFINITY) > row.epoch) };
+  const last = lastAtOrBelow(sorted, (row) => row.journalFrom);
+  const lastClaimed = lastAtOrBelow(sorted, (row) => row.claimedAt);
   const before = sorted[0]?.from === "queued" ? sorted[0] : undefined;
   const entryRow = (id: unknown): RunAttemptRow | undefined => {
     const n = Number(id);
-    return Number.isFinite(n) ? last((row) => row.journalFrom <= n) ?? before : sorted.at(-1);
+    return Number.isFinite(n) ? last(n) ?? before : sorted.at(-1);
   };
   return {
     atEntry: (id) => tagOf(entryRow(id)),
     redoneAt: (id) => redoneOf(entryRow(id)),
-    atTime: (ms) => tagOf(last((row) => row.claimedAt <= ms) ?? before),
+    atTime: (ms) => tagOf(lastClaimed(ms) ?? before),
     spans: (from, to) => {
-      if (!(to > from)) return [{ at: tagOf(last((row) => row.claimedAt <= from) ?? before), ms: 0 }];
+      if (!(to > from)) return [{ at: tagOf(lastClaimed(from) ?? before), ms: 0 }];
       const out: { at: AttemptTag; ms: number }[] = [];
       // The edges of each claim's window, the first one's reaching back to `from` when it is the run's first claim.
       const edges = sorted.map((row, i) => ({ row, start: i === 0 && before ? Number.NEGATIVE_INFINITY : row.claimedAt, end: sorted[i + 1]?.claimedAt ?? Number.POSITIVE_INFINITY }));
@@ -213,17 +226,35 @@ export function attemptTags(rows: readonly RunAttemptRow[]): { atEntry(id: unkno
 }
 const attemptKey = (at: AttemptTag) => `${at.attempt ?? ""}:${at.billable ? 1 : 0}`;
 
-type Group = { meter: UsageMeter; name: string | null; provider?: string | null; tag?: string | null; at: AttemptTag };
+/** Over `rows` (in their order), the last row whose `value` is at or below `n`, as `rows.filter((row) => value(row) <= n).at(-1)`
+ *  finds it, in log time: a run read once per entry would otherwise read every claim for each. `low[i]` is the least value
+ *  at or after row i (NaN where none is a number), which only grows with i, so the rows it finds at or below `n` are a
+ *  prefix, and the last of them is the row whose own value it is. */
+function lastAtOrBelow<T>(rows: readonly T[], value: (row: T) => number): (n: number) => T | undefined {
+  const low = new Array<number>(rows.length);
+  let least = Number.NaN;
+  for (let i = rows.length - 1; i >= 0; i--) {
+    const own = value(rows[i]!);
+    if (!Number.isNaN(own) && !(least <= own)) least = own;
+    low[i] = least;
+  }
+  return (n) => {
+    let lo = 0;
+    let hi = rows.length;
+    while (lo < hi) {
+      const mid = (lo + hi) >>> 1;
+      if (low[mid]! <= n) lo = mid + 1;
+      else hi = mid;
+    }
+    return lo === 0 ? undefined : rows[lo - 1];
+  };
+}
+
+type Group = { meter: UsageMeter; name: string | null; provider?: string | null; tag?: string | null; at: AttemptTag; absorbed?: Absorbed };
 
 /** A workflow decision's receipt as the lines read it (store-reads/decisions.ts): by its `decision_id`, which its
  *  request's booking names (`decision:<id>`), the model and provider that answered it, and how its cost was reached. */
 export type DecisionReceiptLike = { model?: unknown; provider?: unknown; cost_basis?: unknown; usage?: unknown };
-
-/** `entries` with the run's booked requests (runner.request and runner.turn) left in only where `keep` says so of its
- *  turn; every other entry (each session's key among them) kept, so bookedSpend reads that part alone. */
-function onlyRequests(entries: readonly EntryLike[], turnOf: (e: EntryLike) => string, keep: (turn: string) => boolean): EntryLike[] {
-  return entries.filter((e) => !(e.kind === RUNNER_RECORDS.request || e.kind === RUNNER_RECORDS.turn) || keep(turnOf(e)));
-}
 
 /** Two bookings as one: their requests, tokens and figures summed; their cost parts kept for the join. */
 function joined(parts: readonly BookedSpend[]): { parts: BookedSpend[]; requests: number; unmetered: number; tokens: BookedSpend["tokens"]; priced: BookedSpend["priced"] } {
@@ -258,23 +289,32 @@ function upstreamOf(model: string | null, launch: Pick<RunLaunch, "model"> | und
  *  provider (`browser_time`); and their join, `total`. A meter with nothing booked has no line. `launch` names the
  *  run's own model's provider; `receipts`, a workflow's decisions by id, the model and provider each was answered on
  *  (its booking names the decision alone), which this server called itself. */
-export function usageLinesOf(entries: readonly EntryLike[], launch?: Pick<RunLaunch, "model">, receipts: ReadonlyMap<string, DecisionReceiptLike> = new Map(), computers: { readonly rows: readonly ComputerIntervalRow[]; readonly at: number } = { rows: [], at: 0 }, attempts: readonly RunAttemptRow[] = []): { lines: RunUsageLine[]; total: CostWords } {
+export function usageLinesOf(entries: readonly EntryLike[], launch?: Pick<RunLaunch, "model">, receipts: ReadonlyMap<string, DecisionReceiptLike> = new Map(), computers: { readonly rows: readonly ComputerIntervalRow[]; readonly at: number } = { rows: [], at: 0 }, attempts: readonly RunAttemptRow[] = [], all: readonly EntryLike[] = entries): { lines: RunUsageLine[]; total: CostWords } {
   const conversation = (key: string) => entries.find((e) => e.kind === KINDS.sessionKey && (e.data as { key?: unknown } | undefined)?.key === key)?.data as { conversation?: unknown } | undefined;
   const paidConv = Number(conversation(TOOL_SESSION)?.conversation ?? Number.NaN);
   const conv = (e: EntryLike) => Number(e.conversationId);
   const turnOf = (e: EntryLike) => `${String(e.conversationId)}:${String((e.data as { turn?: unknown } | undefined)?.turn)}`;
   // A line is one meter, one name and, on `tokens`, one route: a model reached two ways (the run's own requests behind a
   // gateway, a decision on its provider) is two lines, never one labelled with either's provider.
-  const keyOf = (group: Group) => `${group.meter}\u0000${group.name ?? ""}\u0000${group.provider ?? ""}\u0000${group.tag ?? ""}\u0000${attemptKey(group.at)}`;
+  const keyOf = (group: Group) => `${group.meter}\u0000${group.name ?? ""}\u0000${group.provider ?? ""}\u0000${group.tag ?? ""}\u0000${attemptKey(group.at)}\u0000${group.absorbed ?? ""}`;
+  // A browser a create race left running that the run never held (its charge's tag, browser-cost.ts unheldTag): its time
+  // is on a line of its own, booked and in `total`, and not billable (absorbed).
+  const browserGroup = (name: string | null, tag: unknown, at: AttemptTag): Group => (unheldBrowserTag(tag) ? { meter: "browser_time", name, at: { ...at, billable: false }, absorbed: "create_race" } : { meter: "browser_time", name, at });
   // Each booked request's attempt: the claim that wrote its first record (its hold, or its booking), never a later
   // claim's settling of it.
   const tags = attemptTags(attempts);
   // A browser charge is the attempt's whose claim wrote it on the root (BROWSER_CHARGED), even when its booking landed
-  // under a later claim (browser-cost.ts bookRootCharges books one its process lost): the booking names it by its ref.
+  // under a later claim (browser-cost.ts bookRootCharges books one its process lost): the booking names it by its ref
+  // (browserChargeRef, the one rule the booking takes). Read over the whole journal (`all`): a charge whose record sits in
+  // a range the read leaves out (a round's end-of-run turn) and whose booking is in `entries` is still that booking's.
   const chargeAt = new Map<string, AttemptTag>();
-  for (const e of entries) {
+  const chargeOf = new Map<string, EntryLike>();
+  for (const e of all) {
     const d = (e.data ?? {}) as { tag?: unknown; at?: unknown; final?: unknown };
-    if (e.kind === BROWSER_CHARGED && typeof d.tag === "string") chargeAt.set(`browser:${d.tag}@${String(d.at)}${d.final ? "/final" : ""}`, tags.atEntry(e.id));
+    if (e.kind !== BROWSER_CHARGED || typeof d.tag !== "string") continue;
+    const ref = browserChargeRef({ tag: d.tag, at: d.at, final: d.final });
+    chargeAt.set(ref, tags.atEntry(e.id));
+    chargeOf.set(ref, e);
   }
   // A model request its attempt sent and never finished: no answer booked (a crash cut it off), or booked as cut (a stop
   // cut it, at its hold). The claim that takes the turn over sends it again, so when a later claim redid that turn it is
@@ -306,7 +346,7 @@ export function usageLinesOf(entries: readonly EntryLike[], launch?: Pick<RunLau
     if (e.kind !== RUNNER_RECORDS.request) continue;
     const d = (e.data ?? {}) as { model?: unknown; tool?: unknown; charged_by?: unknown; reported?: unknown; tag?: unknown };
     // A computer's time (compute-cost.ts) by its provider and resource (its tag); a browser's by its provider.
-    if (conv(e) === paidConv) groups.set(turnOf(e), d.tool === COMPUTE_TOOL ? { meter: "compute_time", name: named(d.charged_by), tag: named(d.tag), at: at(e) } : { meter: d.tool === "browser" ? "browser_time" : "tools", name: named(d.charged_by), at: at(e) });
+    if (conv(e) === paidConv) groups.set(turnOf(e), d.tool === COMPUTE_TOOL ? { meter: "compute_time", name: named(d.charged_by), tag: named(d.tag), at: at(e) } : d.tool === "browser" ? browserGroup(named(d.charged_by), d.tag, at(e)) : { meter: "tools", name: named(d.charged_by), at: at(e) });
     else if (named(d.model)?.startsWith("decision:")) {
       const receipt = receipts.get(String(d.model).slice("decision:".length));
       if (receipt && chargedByParallel(receipt)) {
@@ -341,13 +381,22 @@ export function usageLinesOf(entries: readonly EntryLike[], launch?: Pick<RunLau
     else if (e.kind === RUNNER_RECORDS.turn && d.usage === undefined) noUsage.add(turnOf(e));
   }
   // Browser seconds by provider, from the charges' own records on the root (BROWSER_CHARGED): the seconds each charge was
-  // for, as the browser_time meter of GET /usage counts them.
+  // for, as the browser_time meter of GET /usage counts them. Each charge in `entries`, and each one outside them whose
+  // booking (a request naming its ref) is in them.
   const seconds = new Map<string, number>();
+  const inEntries = new Set(entries.map((e) => String(e.id)));
+  const outside: EntryLike[] = [];
+  const outsideSeen = new Set<EntryLike>();
+  for (const e of entries) {
+    const ref = (e.data as { ref?: unknown } | undefined)?.ref;
+    const charge = e.kind === RUNNER_RECORDS.request && typeof ref === "string" ? chargeOf.get(ref) : undefined;
+    if (charge && !inEntries.has(String(charge.id)) && !outsideSeen.has(charge)) (outsideSeen.add(charge), outside.push(charge));
+  }
   // Tool calls with no price, run outside the run's cost (an MCP tool its owner set none for, TOOL_UNMETERED), by who
   // would charge for them, as GET /usage's `not_metered_calls` counts them.
   const unpricedCalls = new Map<string, number>();
-  for (const e of entries) {
-    const d = (e.data ?? {}) as { tool?: unknown; seconds?: unknown; charged_by?: unknown };
+  for (const e of [...entries, ...outside]) {
+    const d = (e.data ?? {}) as { tool?: unknown; seconds?: unknown; charged_by?: unknown; tag?: unknown };
     if (e.kind === TOOL_UNMETERED) {
       const group: Group = { meter: "tools", name: named(d.charged_by), at: tags.atEntry(e.id) };
       unpricedCalls.set(keyOf(group), (unpricedCalls.get(keyOf(group)) ?? 0) + 1);
@@ -355,16 +404,37 @@ export function usageLinesOf(entries: readonly EntryLike[], launch?: Pick<RunLau
       continue;
     }
     if (e.kind !== BROWSER_CHARGED || d.tool !== "browser" || typeof d.seconds !== "number" || !Number.isFinite(d.seconds)) continue;
-    const group: Group = { meter: "browser_time", name: named(d.charged_by), at: tags.atEntry(e.id) };
+    const group = browserGroup(named(d.charged_by), d.tag, tags.atEntry(e.id));
     seconds.set(keyOf(group), (seconds.get(keyOf(group)) ?? 0) + d.seconds);
     if (!found.has(keyOf(group))) found.set(keyOf(group), group);
+  }
+  // Each line's part of the booking, split in one pass: the run's session keys (which bookedSpend reads to tell the
+  // sessions apart) and that line's own requests (runner.request and runner.turn), in log order. bookedSpend reads no
+  // other entry. A run claimed many times has a line per attempt for each model and charger, so reading the whole journal
+  // again for each line held the server's one thread for tens of seconds on a long run.
+  const sessionKeys = entries.filter((e) => e.kind === KINDS.sessionKey);
+  const booking = new Map<string, EntryLike[]>();
+  for (const e of entries) {
+    if (e.kind !== RUNNER_RECORDS.request && e.kind !== RUNNER_RECORDS.turn) continue;
+    const key = turnKeys.get(turnOf(e))!;
+    const own = booking.get(key);
+    if (own) own.push(e);
+    else booking.set(key, [e]);
+  }
+  // Each line's turns that were used (not given back nor unsent), in the order they were first booked.
+  const turnsOf = new Map<string, string[]>();
+  for (const [turn, key] of turnKeys) {
+    if (unused.has(turn)) continue;
+    const own = turnsOf.get(key);
+    if (own) own.push(turn);
+    else turnsOf.set(key, [turn]);
   }
   const lines: RunUsageLine[] = [];
   /** What the ledger booked for each computer provider and resource (computeLinesOf), by its line's key. */
   const computeBooked = new Map<string, { booked: ReturnType<typeof joined>; at: AttemptTag }>();
   for (const group of found.values()) {
     const key = keyOf(group);
-    const part = onlyRequests(entries, turnOf, (turn) => turnKeys.get(turn) === key);
+    const part = [...sessionKeys, ...(booking.get(key) ?? [])];
     // A `tools` line's part holds its charger's paid calls and, on Parallel's, the decisions Parallel charged.
     const booked = joined(group.meter === "tokens" ? [bookedSpend(part, "model"), bookedSpend(part, "decisions")] : group.meter === "tools" ? [bookedSpend(part, "paid"), bookedSpend(part, "decisions")] : [bookedSpend(part, "paid")]);
     if (group.meter === "compute_time") {
@@ -376,7 +446,7 @@ export function usageLinesOf(entries: readonly EntryLike[], launch?: Pick<RunLau
     // A part whose every request was given back (never sent) used nothing: no line, unless calls ran on it unpriced.
     if (booked.requests === 0 && group.meter !== "browser_time" && !notMetered) continue;
     const priced = booked.requests - booked.parts.reduce((sum, p) => sum + p.unpriced, 0);
-    const turns = [...turnKeys].filter(([turn, k]) => k === key && !unused.has(turn)).map(([turn]) => turn);
+    const turns = turnsOf.get(key) ?? [];
     if (group.meter === "tokens") {
       // A decision's tokens from its receipt, where it says them; the request then reported usage, so it is not unmetered.
       const told = turns.filter((turn) => decisionTokens.has(turn));
@@ -402,7 +472,7 @@ export function usageLinesOf(entries: readonly EntryLike[], launch?: Pick<RunLau
       if (booked.requests === 0 && s === undefined) continue;
       // A browser provider whose time no charge booked (none, or each given back) still ran: its seconds with no figure.
       const words: CostWords = booked.requests === 0 ? { usd: null } : costWordsOf(booked.parts);
-      lines.push({ meter: "browser_time", model: null, provider: group.name, charged_by: null, quantity: s === undefined ? null : Math.round(s * 1e6) / 1e6, unit: "second", basis: priced > 0 ? "estimate" : "unpriced", ...group.at, ...words });
+      lines.push({ meter: "browser_time", model: null, provider: group.name, charged_by: null, quantity: s === undefined ? null : Math.round(s * 1e6) / 1e6, unit: "second", basis: priced > 0 ? "estimate" : "unpriced", ...group.at, ...(group.absorbed ? { absorbed: group.absorbed } : {}), ...words });
     }
   }
   lines.push(...computeLinesOf(computers.rows, computers.at, computeBooked, tags.spans));
@@ -436,7 +506,8 @@ const micro = (value: number) => Math.round(value * 1e6) / 1e6;
 
 /** The run's `compute_time` lines: one per provider and resource of the computers it made (`rows`), each second of each at
  *  its figure, an open one's up to `at` (the read), and the part no claim held (its life less its booked time) apart in
- *  `unheld_quantity`. Its money is what the run's ledger booked for it (`booked`, by computeKey): `estimate` when any was;
+ *  `unheld_quantity` (0 for a provider that bills nothing: none of its time costs anything, booked or not, so none is
+ *  outside the run's cost). Its money is what the run's ledger booked for it (`booked`, by computeKey): `estimate` when any was;
  *  $0 for a provider that bills nothing; else `unpriced`, its usd null. A figure no one said makes its quantity null. */
 function computeLinesOf(rows: readonly ComputerIntervalRow[], at: number, booked: ReadonlyMap<string, { booked: ReturnType<typeof joined>; at: AttemptTag }>, spans: (from: number, to: number) => { at: AttemptTag; ms: number }[]): RunUsageLine[] {
   type Sum = { provider: string; resource: ComputeResource; gpuType: string | null; quantity: number | null; unheld: number | null; open: number; at: AttemptTag };
@@ -479,7 +550,7 @@ function computeLinesOf(rows: readonly ComputerIntervalRow[], at: number, booked
     return {
       meter: "compute_time", model: null, provider: sum.provider, charged_by: sum.provider,
       quantity: sum.quantity === null ? null : micro(sum.quantity), unit: COMPUTE_UNITS[sum.resource], basis: charged || free ? "estimate" : "unpriced", ...sum.at, ...words,
-      resource: sum.resource, gpu_type: sum.gpuType, unheld_quantity: sum.unheld === null ? null : micro(sum.unheld), open_computers: sum.open,
+      resource: sum.resource, gpu_type: sum.gpuType, unheld_quantity: unmetered(sum.provider) ? 0 : sum.unheld === null ? null : micro(sum.unheld), open_computers: sum.open,
       ...(sum.open > 0 ? { measured_to: new Date(at).toISOString() } : {}),
     };
   });
@@ -511,6 +582,43 @@ function jobSessions(job: readonly EntryLike[], all: readonly EntryLike[], attem
  *  and whether that attempt is billable (RunUsageLine). */
 export type RunBrowserSession = BrowserSessionLine & AttemptTag;
 
+/** Whether `entries` hold any absorbed time: a charge, or a paid step, of a browser a create race left running that the
+ *  run never held (its tag, cap.ts unheldBrowserTag). Most runs hold none, so their readers skip the line rule below. */
+export function holdsAbsorbed(entries: readonly EntryLike[]): boolean {
+  return entries.some((e) => (e.kind === BROWSER_CHARGED || e.kind === RUNNER_RECORDS.request) && unheldBrowserTag((e.data as { tag?: unknown } | undefined)?.tag));
+}
+
+/** `entries` less the paid-tools session's requests and bookings of absorbed time (the turns whose request is a browser
+ *  charge under an unheld tag, the ones usageLinesOf puts on an `absorbed` line), so bookedSpend over them counts every
+ *  paid charge but those. */
+export function withoutAbsorbed(entries: readonly EntryLike[]): EntryLike[] {
+  const paid = entries.find((e) => e.kind === KINDS.sessionKey && (e.data as { key?: unknown } | undefined)?.key === TOOL_SESSION)?.data as { conversation?: unknown } | undefined;
+  const paidConv = Number(paid?.conversation ?? Number.NaN);
+  const turnOf = (e: EntryLike) => `${String(e.conversationId)}:${String((e.data as { turn?: unknown } | undefined)?.turn)}`;
+  const absorbed = new Set<string>();
+  for (const e of entries) {
+    const d = (e.data ?? {}) as { tool?: unknown; tag?: unknown };
+    if (e.kind === RUNNER_RECORDS.request && Number(e.conversationId) === paidConv && d.tool === "browser" && unheldBrowserTag(d.tag)) absorbed.add(turnOf(e));
+  }
+  if (absorbed.size === 0) return [...entries];
+  return entries.filter((e) => !((e.kind === RUNNER_RECORDS.request || e.kind === RUNNER_RECORDS.turn) && absorbed.has(turnOf(e))));
+}
+
+/** What the absorbed lines of a run whose journal is `entries` cost, the run read's absorbed part of `usd`
+ *  (`cost.billable_usd` is `usd` less this): the sum of its `absorbed` lines' `usd` as GET /runs/{run_id}/usage serves
+ *  them (usageLinesOf, the one line rule, over its claims' `attempts`), 0 with none, null when one of them has no known
+ *  figure. */
+export function absorbedUsdOf(entries: readonly EntryLike[], attempts: readonly RunAttemptRow[]): number | null {
+  if (!holdsAbsorbed(entries)) return 0;
+  let sum = 0;
+  for (const line of usageLinesOf(entries, undefined, new Map(), { rows: [], at: 0 }, attempts).lines) {
+    if (!line.absorbed) continue;
+    if (line.usd === null) return null;
+    sum += line.usd;
+  }
+  return Math.round(sum * 1e12) / 1e12;
+}
+
 /** The sum of the lines no customer is charged for (`billable: false`): null when one of them has no known figure. */
 export function infraUsdOf(lines: readonly RunUsageLine[]): number | null {
   let sum = 0;
@@ -523,8 +631,9 @@ export function infraUsdOf(lines: readonly RunUsageLine[]): number | null {
 }
 
 /** Run `runId`'s usage lines (GET /runs/{run_id}/usage); undefined for an unknown run. No lines (`reason`) while it is at
- *  work, for a run whose figure is not its booking's, and for a learning run a follow-up opened again: the cases where
- *  `cost.tools_usd` is null for the same reasons. Its state, launch, learning rounds and journal are read in one snapshot
+ *  work and for a run whose figure is not its booking's: the cases where `cost.tools_usd` is null for the same reasons. A
+ *  learning run a follow-up opened again reads every round's job and follow-up turns, each round's end-of-run turn left
+ *  out (reflectRanges), so each end's lines hold the last end's and what the follow-up added. Its state, launch, learning rounds and journal are read in one snapshot
  *  of the store (one moment): a follow-up that reopens the run between two reads can't put its requests under its end. */
 export async function runUsageOverStore(store: Store, runId: string): Promise<RunUsage | undefined> {
   return store.snapshot(async (snapshot) => {
@@ -535,7 +644,6 @@ export async function runUsageOverStore(store: Store, runId: string): Promise<Ru
     if (!FINAL_STATES.includes(run.state)) return none("running");
     const launch = await launchOf(snapshot, runId);
     if (run.importedFrom || launch?.native || launch?.sdk) return none("not_booked");
-    if ((await roundsOf(snapshot, runId)).length > 1) return none("reopened");
     const records = await journalRecords(snapshot.readJournal(runId), BACKGROUND_CONTEXT);
     if (unbookedCli(records.entries as never)) return none("not_booked");
     const turns = reflectRanges(records.submissions ?? [], records.entries);
@@ -547,7 +655,7 @@ export async function runUsageOverStore(store: Store, runId: string): Promise<Ru
     const rows = snapshot.computerIntervals ? await snapshot.computerIntervals.forRun(runId) : [];
     // Its claims' attempts in the same snapshot; a store that keeps none (a test's) reads as a run of no attempts.
     const attempts = snapshot.runAttempts ? await snapshot.runAttempts.forRun(runId) : [];
-    const { lines, total } = usageLinesOf(entries, launch, receipts, { rows, at: Date.now() }, attempts);
+    const { lines, total } = usageLinesOf(entries, launch, receipts, { rows, at: Date.now() }, attempts, records.entries as unknown as readonly EntryLike[]);
     const computers = computerIntervalsOf(rows, attempts);
     return { run_id: runId, ended_at: ended, currency: "USD", total, lines, browser_sessions: jobSessions(entries, records.entries as unknown as readonly EntryLike[], attempts), computer_intervals: computers, infra_usd: infraUsdOf(lines), reason: null };
   });

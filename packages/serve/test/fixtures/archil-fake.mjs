@@ -5,6 +5,9 @@
 //   the real code is not documented, and the workspace does not read it);
 // - a put or an append is invisible until it is acknowledged: the bytes are staged, the call waits on `hold` (a promise
 //   a test can keep pending), and only then are they committed, at once, and the call resolves;
+// - a create (createObject: a PUT with If-None-Match: *, as a live probe showed Archil honour it) is a put that commits
+//   only when nothing is at the key when it is acknowledged, and answers whether it did (false: Archil's 412). Over a
+//   folder it is refused as a put is (the probe did not cover a folder there);
 // - a ranged read takes the Range header itself ("bytes=a-b"): 206 with the slice, 416 past the end;
 // - an append takes at most 1 MiB a call (400 EntityTooLarge above it);
 // - a listing comes in pages of `pageSize` entries: one level under a "/" delimiter, or, recursive, every key flat,
@@ -125,6 +128,9 @@ export class FakeArchilDisk {
    *  { status, code, message } (Archil's code for it, per its plan docs: 403 network_plan_required), answered once
    *  `answered` (a promise, when given) settles. */
   refuseNetwork = undefined;
+  /** When set, the disk's region has no serverless exec (gcp-us-central1): every exec is recorded and refused, nothing
+   *  run, as Archil there answers "Exec is not enabled". */
+  noExec = false;
   /** The paths each running exec holds. */
   #held = new Set();
   /** Each mount's write delegation (delegate): { path }, one per mount. */
@@ -229,6 +235,22 @@ export class FakeArchilDisk {
     this.#checkFile(key);
     this.#makeParents(key);
     this.files.set(key, staged);
+  }
+
+  async createObject(key, body) {
+    this.#record({ op: "createObject", key, size: body.length });
+    this.#refuseParentless(key);
+    this.#refuseHeld(key);
+    const staged = Uint8Array.from(body);
+    const there = () => this.files.has(key) || this.links.has(key);
+    if (this.#linkOnTheWay(key) === undefined && there()) return false;
+    this.#checkFile(key);
+    await this.#ack();
+    if (this.#linkOnTheWay(key) === undefined && there()) return false;
+    this.#checkFile(key);
+    this.#makeParents(key);
+    this.files.set(key, staged);
+    return true;
   }
 
   async appendObject(key, body) {
@@ -375,6 +397,7 @@ export class FakeArchilDisk {
 
   async exec(request) {
     this.#record({ op: "exec", mounts: { ...request.mounts }, checkoutPaths: request.checkoutPaths, queueMs: request.queueMs, image: request.image, network: request.network, command: request.command });
+    if (this.noExec) throw new FakeDiskError(400, "BadRequest", "Exec is not enabled");
     if (request.network !== undefined && this.refuseNetwork !== undefined) {
       const { status, code, message, answered } = this.refuseNetwork;
       if (answered) await answered;

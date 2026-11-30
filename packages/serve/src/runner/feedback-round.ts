@@ -4,11 +4,12 @@
 //   - a run its learned workflow answered alone (path `workflow`), graded right or wrong: the grade is kept and nothing else happens: no round, no turn, $0. One wrong answer is one sample;
 //   - a run the agent finished (path `agent` or `handed_back`) graded with words (`label`): a correction round on them.
 //     The run opens again on it: the grade's words are on its record, the agent is asked no turn of the job's, and the
-//     run goes straight to its end-of-run step, which appends the words to corrections.md as one line (and compiles, when
-//     a compile is due). Its spend is learning spend.
+//     run goes straight to its end-of-run step, which appends the words to corrections.md as one line and, when a compile
+//     is due, tells that compile the line on every attempt, beside the owner's other corrections (reflect-hook.ts `taken`;
+//     a line the checks refuse is told never). Its spend is learning spend.
 // A grade with neither asks for nothing more. The server writes the round's steer (server.ts gradeRun, runs.reopen); the
 // adapter loop takes it (adapter-loop.ts steer: a FEEDBACK entry, no turn), and the end-of-run step reads it
-// (learning-end.ts: heard, never "nothing new"; adapter-loop.ts askEndOfRun: feedbackAsk before the prompt).
+// (learning-end.ts: heard, never "nothing new"; ownerWords: the grade's words, one line of corrections.md).
 import { type Grade, markGradeRound, putGrade } from "../learn/promote.js";
 import type { RunPath } from "../learning-cost.js";
 import { readLaunchBody, type RunLaunch } from "../run-launch.js";
@@ -70,7 +71,9 @@ export function jobEndOpen(entries: readonly { readonly kind: string }[]): boole
  *  - the job's end kept for it (KINDS.jobEnd, with its time), newer than the run's last end: by its claim before the
  *    end-of-run step, or for a grade's round by the steer's taking;
  *  - else from the round's steer the grade wrote, not taken yet (the run opened again, no runner on it yet).
- *  A follow-up's own turn keeps none until its job's end is kept: its run reads as going on, as main's does. */
+ *  A follow-up's own turn keeps none until its job's end is kept: its run reads as going on, as main's does.
+ *  Of `entries` it reads only the newest that is a job's end kept or a run's end, so a reader may hand it that one alone
+ *  (learning-rounds.ts roundOpen, journal-reader.ts newestRootEntryOf). */
 export function keptEndOf(entries: readonly { readonly kind: string; readonly data?: unknown }[], commands: readonly Pick<Command, "kind" | "body" | "takenAt" | "refused">[]): KeptEnd | undefined {
   if (jobEndOpen(entries)) {
     const { end, endedAt } = entries.findLast((entry) => entry.kind === KINDS.jobEnd)!.data as JobEndData;
@@ -103,11 +106,6 @@ export function pendingFeedbackOf(entries: readonly { readonly kind: string; rea
   return roundOf(entries[at]!.data, (entries[at]!.data as { text?: unknown } | undefined)?.text);
 }
 
-/** What the end-of-run turn of a feedback round is told before its prompt: the grade and its words. */
-export function feedbackAsk(feedback: FeedbackData): string {
-  return [`A reviewer graded this run's answer ${feedback.correct ? "right" : "wrong"}. What they said:`, "", feedback.text].join("\n\n").replace(/\n{3,}/g, "\n\n");
-}
-
 /** How a feedback round stands (GET /runs/{id}/learning `graded.feedback_status`): `running` until it settles; `ended`,
  *  its run took the grade's words and ended after them; `not_run`, its run ended before it took them. */
 export const FEEDBACK_STATUSES = ["running", "ended", "not_run"] as const;
@@ -138,7 +136,7 @@ export interface OpenedRound {
 
 /** Opens run `grade.run` again on the feedback round its grade asks for (feedbackRoundOf), with the grade's words
  *  (`label`), and says which, with its steer: only a run that learns (its launch's learning start,
- *  never one that only uses what was learned), whose runner supports managed feedback, neither archived nor of an archived
+ *  never one that only uses what was learned, nor one that asked to learn on its own key), whose runner supports managed feedback, neither archived nor of an archived
  *  agent (closed history: a grade of it starts no paid work), and one the store opens again (an agentic run that answered
  *  or that a person stopped). Null when the grade asks for nothing more, or the run can't be opened again (the grade is
  *  kept either way). */
@@ -157,8 +155,10 @@ export async function openFeedbackRound(store: Pick<Store, "runs" | "agents">, g
   const learning = launch?.learning;
   if (!learning || learning.use) return null;
   // The round is a turn of the run with no caller's model key (a grade hands none): where the server holds no key for the
-  // run's route (`canTurn` false), the grade is kept and the run is not opened again, never left to fail with no key.
-  if (launch && !canTurn(launch)) return null;
+  // run's route (`canTurn` false), the grade is kept and the run is not opened again, never left to fail with no key. A
+  // run that asked to learn with its own settings spends its own key alone (its end erased it), never the server's: its
+  // grade is kept and opens no round, whatever key the server holds.
+  if (learning.settings || (launch && !canTurn(launch))) return null;
   // The run's end as the grade found it: the round keeps it (the run reads it while it looks back, and its end writes it
   // again), and opens the run again only at that end (`endedAt`), never at a later one a message's turn wrote meanwhile.
   const kept = keptEndOfRow(run);
@@ -177,8 +177,8 @@ export async function openFeedbackRound(store: Pick<Store, "runs" | "agents">, g
  *  round it asks for (openFeedbackRound), and only then marks the kept grade with that round and its steer. The grade is
  *  kept first, so the round's end reads it; the round is named last, so a reopen that fails (thrown, or a run that can't
  *  be opened again) leaves a grade naming none, never one claiming a round that didn't open. The grade as kept. */
-export async function keepGrade(store: Pick<Store, "runs" | "agents" | "settings">, agentId: string, grade: Grade, label: string | undefined, canTurn?: (launch: RunLaunch) => boolean): Promise<Grade> {
-  const kept = await putGrade(store.settings, agentId, { ...grade, feedback: null });
+export async function keepGrade(store: Pick<Store, "runs" | "agents" | "learning">, agentId: string, grade: Grade, label: string | undefined, canTurn?: (launch: RunLaunch) => boolean): Promise<Grade> {
+  const kept = await putGrade(store.learning, agentId, { ...grade, feedback: null });
   const opened = await openFeedbackRound(store, kept, label, canTurn);
-  return opened ? markGradeRound(store.settings, agentId, kept, opened) : kept;
+  return opened ? markGradeRound(store.learning, agentId, kept, opened) : kept;
 }

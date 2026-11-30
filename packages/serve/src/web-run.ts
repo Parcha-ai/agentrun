@@ -2,16 +2,19 @@
 // serve's words for a free search's limit, the server's log, and the `--faux` switches that put a test's fakes in each
 // provider's place.
 import { AsyncLocalStorage } from "node:async_hooks";
+import { randomUUID } from "node:crypto";
 import { pathToFileURL } from "node:url";
-import type { TSchema } from "typebox";
 import type { PublicFetchOptions } from "@parcha/pi-browser";
-import { createWeb, type FetchProvider, type Guard, MAX_CHARS_MIN, PAGE_CHARS, type SearchProvider, TEXT_CAP, type Web } from "@parcha/agentrun-web";
-import { FAUX_PARALLEL_ENV, fauxFetch, parallelKeyOf } from "./decisions.js";
+import { JEV_PUBLISHED_PRICING, jevProvider } from "@parcha/agentrun-jev";
+import { createWeb, destinationsWords, type FetchProvider, type Guard, jevWebDecider, type KeyedProvider, providerOf, type Receipt, type SearchProvider, type Web, type WebClient } from "@parcha/agentrun-web";
+import { FAUX_JEV_ENV, FAUX_PARALLEL_ENV, fauxFetch, handedKeyOf, JEV_KEY_ENV } from "./decisions.js";
+import { webJevOff } from "./env-switch.js";
 import { hostedSearched, type SearchModels } from "./hosted-search.js";
 import { FAUX_ENV } from "./model.js";
 import { paidRequest } from "./paid-calls.js";
 import { logLine } from "./print.js";
-import { planeOf } from "./tool-plane.js";
+import { fetchChainOf, planeOf, searchChainOf } from "./tool-plane.js";
+import { activeHolds, type HeldView, heldViewOf, holdsFromEnv, reportHold } from "./web-holds.js";
 
 /** pi-browser's guard and reader, loaded at the first fetch, so a run that never fetches never loads pi-browser. */
 export const GUARD: Guard = {
@@ -37,16 +40,15 @@ export async function fetchOptions(env: NodeJS.ProcessEnv, fauxEnv: string): Pro
   return ((await import(pathToFileURL(faux).href)) as { default: () => Omit<PublicFetchOptions, "maxBytes" | "signal"> }).default();
 }
 
-export const URL_PARAMETERS = {
-  type: "object",
-  additionalProperties: false,
-  properties: {
-    url: { type: "string", minLength: 1, description: "An absolute http(s) URL." },
-    offset: { type: "integer", minimum: 0, description: "Where in the page's text to start, in characters (default 0). An answer that stops short of the page's end gives the offset that reads on." },
-    max_chars: { type: "integer", minimum: MAX_CHARS_MIN, maximum: TEXT_CAP, description: `About how many characters of the page's text to read (default ${PAGE_CHARS.toLocaleString("en-US")}, at least ${MAX_CHARS_MIN}, at most ${TEXT_CAP.toLocaleString("en-US")}).` },
-  },
-  required: ["url"],
-} as unknown as TSchema;
+/** What a provider that takes them is told of the run, made once for each run's Web (webOf): `model` (Parallel's
+ *  client_model), the run's model as its bare id, the last segment of its name, lowercase, none where the run names none;
+ *  and `session` (Parallel's session_id, one for a task's Search and Extract, as its guidance asks), 32 random hex
+ *  characters, the same on every search and fetch of this Web and another for each other run's. The session is never
+ *  the run's id or made from it, so nothing of the run reaches the provider. */
+export function clientOf(env: NodeJS.ProcessEnv): WebClient {
+  const model = planeOf(env).model?.split("/").pop()?.trim().toLowerCase();
+  return { ...(model ? { model } : {}), session: randomUUID().replaceAll("-", "") };
+}
 
 /** The run's models a native search goes through, asked when a search runs: ToolHost.search, EffectRun.search. */
 export type SearchOn = () => Promise<SearchModels | undefined>;
@@ -55,35 +57,99 @@ export const searchingOn = new AsyncLocalStorage<SearchOn | undefined>();
 
 const serverLog = (line: string): void => void process.stderr.write(`agentrun-serve: ${line}\n`);
 
+/** A code as a log line may carry it: a short identifier (HTTP_429, CONNECT), else nothing. */
+const codeWord = (code: unknown): string | undefined => (typeof code === "string" && /^[A-Za-z0-9_.-]{1,40}$/.test(code) ? code : undefined);
+
+/** A web call's receipt as one log line, `web_receipt`: its `op`, the `provider` that answered (none where none did),
+ *  `tries` (each provider asked, in turn, as provider:outcome, a failure's code after a "/"), the `classifier` (off,
+ *  or ran or not_run with the items it was given and kept, its model, and its error's code or why it skipped), the
+ *  call's `cost_usd`, and `cache=hit` for a page the run had read. Ids, counts and figures only: never the URL asked,
+ *  the objective or queries, a page's or result's text, an error's message or a key. */
+export function receiptLine(receipt: Receipt): string {
+  const tries = receipt.tries.map((one) => {
+    const code = codeWord(one.failure?.code);
+    return `${one.provider}:${one.outcome}${code ? `/${code}` : ""}`;
+  });
+  const record = receipt.classifier === "off" ? undefined : receipt.classifier;
+  const error = codeWord(record?.error?.code);
+  const classifier: Record<string, string | number> = record
+    ? {
+        classifier: record.ran ? "ran" : "not_run",
+        classifier_in: record.items.in,
+        classifier_kept: record.items.kept,
+        ...(record.model ? { classifier_model: record.model } : {}),
+        ...(error ? { classifier_error: error } : {}),
+        ...(record.skipped ? { classifier_skipped: record.skipped } : {}),
+      }
+    : { classifier: "off" };
+  return logLine("web_receipt", { op: receipt.op, provider: receipt.provider ?? "none", tries: tries.length ? tries.join(",") : "none", ...classifier, cost_usd: Number(receipt.cost.usd.toFixed(6)), ...(receipt.cache ? { cache: receipt.cache } : {}) });
+}
+
+/** `receipt`'s line (receiptLine) on the server's log: one per web_search or web_fetch call a run's Web answers. */
+export const logReceipt = (receipt: Receipt): void => serverLog(receiptLine(receipt));
+
+/** Under --faux, the variable naming each keyless provider's fake: one with none named is left out. */
+const FAUX_FAKES: Readonly<Partial<Record<string, string>>> = { "firecrawl-keyless": FAUX_FIRECRAWL_ENV, "exa-keyless": FAUX_EXA_ENV };
+
+/** `tools`, GET /capabilities' (cached), each web tool with `held`, read live: the server's holds at `now` on any provider
+ *  it asks where it resolves on some harness, or on that provider's key (web-holds.ts). None held, no field. */
+export function withHeld<T extends { name: string; resolves?: Readonly<Record<string, string>> }>(tools: readonly T[], now: number = Date.now()): (T | (T & { held: HeldView[] }))[] {
+  return tools.map((tool) => {
+    const op = tool.name === "web_search" ? "search" : tool.name === "web_fetch" ? "fetch" : undefined;
+    if (!op || !tool.resolves) return tool;
+    const asked = new Set(Object.values(tool.resolves).flatMap((resolved): readonly string[] => (op === "search" ? searchChainOf(resolved) : fetchChainOf(resolved))));
+    const held = heldViewOf(op, asked, now);
+    return held.length ? { ...tool, held } : tool;
+  });
+}
+
 /** The providers each web tool asks where the run's plane resolves it. Under --faux, a keyless provider the server names
  *  no fake for is left out, so a test never reaches the network. */
 export function ordersOf(env: NodeJS.ProcessEnv): { search: SearchProvider[]; fetch: FetchProvider[] } {
   const { web_search: search, web_fetch: fetch } = planeOf(env);
-  const faux = Boolean(env[FAUX_ENV]);
-  const firecrawl = !faux || Boolean(env[FAUX_FIRECRAWL_ENV]);
-  const exa = !faux || Boolean(env[FAUX_EXA_ENV]);
-  const searchOrder: SearchProvider[] = search === "parallel" || search === "native" ? [search] : [];
-  if (search === "firecrawl-keyless" && firecrawl) searchOrder.push("firecrawl-keyless");
-  if ((search === "firecrawl-keyless" || search === "exa-keyless") && exa) searchOrder.push("exa-keyless");
-  const fetchOrder: FetchProvider[] = fetch === "parallel" ? ["parallel", "direct"] : fetch === "firecrawl-keyless" && firecrawl ? ["firecrawl-keyless", "direct"] : ["direct"];
-  return { search: searchOrder, fetch: fetchOrder };
+  const faked = (id: string) => !env[FAUX_ENV] || FAUX_FAKES[id] === undefined || Boolean(env[FAUX_FAKES[id]!]);
+  return { search: searchChainOf(search).filter(faked), fetch: fetchChainOf(fetch).filter(faked) };
+}
+
+/** Jev for the run's web tools (web's jevWebDecider: jev-1.14.0, rerank+label): on the TypeSafe key the claim handed
+ *  it (handedKeyOf: in `env`, the claim's own environment, never process.env), unless
+ *  Jev is off, in the run's plane (the server's switch at launch, tool-plane.ts planeFor) or by AGENTRUN_WEB_JEV_OFF in
+ *  `env`. None on an OpenRouter key: the web decider runs on TypeSafe's route alone. Its requests go through `env`'s
+ *  faux Jev under --faux, priced at Jev's published price for the run's cap. */
+export function jevWebOf(env: NodeJS.ProcessEnv): ReturnType<typeof jevWebDecider> {
+  const key = planeOf(env).jev === "off" || webJevOff(env) ? undefined : handedKeyOf(env, JEV_KEY_ENV);
+  if (key === undefined) return jevWebDecider(null);
+  // Each request carries the key, so a redirect is an error and is never followed. The faux Jev gets the same init.
+  return jevWebDecider({ key, jevProvider, price: JEV_PUBLISHED_PRICING, fetch: async (input: Parameters<typeof fetch>[0], init?: RequestInit) => ((await fauxFetch(env, FAUX_JEV_ENV)) ?? fetch)(input, { ...init, redirect: "error" }) });
 }
 
 /** One Web for each environment a run's calls are given (main's run process hands process.env; the runner hands each
  *  claim its own), so one run's key, client, pages and breakers never serve another. */
 const webs = new WeakMap<NodeJS.ProcessEnv, Web>();
 
-/** The run's Web. Where either web tool resolves to Parallel, the key is read here, once. A search's deadlines are its
- *  call's (web-search.ts), never the Web's. */
+/** The run's Web. Each keyed provider either web tool asks has its key read here, once, from the variable its registry
+ *  entry names. It starts with the server's keyless holds (web-holds.ts: its spawn environment's, and the server's own
+ *  where it runs in the server), and hands each hold it meets back (reportHold), each logged as web_provider_held. Made,
+ *  it writes the run's one start line, web_destinations: each tool's order, keyed or keyless, any hold known then,
+ *  and its classifier (Jev's model and policy, or off); never a key. A search's deadlines are its call's
+ *  (web-search.ts), never the Web's. */
 export function webOf(env: NodeJS.ProcessEnv): Web {
   let web = webs.get(env);
   if (web) return web;
-  const plane = planeOf(env);
-  const key = plane.web_search === "parallel" || plane.web_fetch === "parallel" ? parallelKeyOf(env) : undefined;
+  const order = ordersOf(env);
+  const keys: Partial<Record<KeyedProvider, string>> = {};
+  for (const id of new Set([...order.search, ...order.fetch])) {
+    const named = providerOf(id).key?.env;
+    const key = named ? handedKeyOf(env, named) : undefined;
+    if (key !== undefined) keys[id as KeyedProvider] = key;
+  }
   const fakeFirecrawl = env[FAUX_ENV] ? env[FAUX_FIRECRAWL_ENV] : undefined;
+  const jev = jevWebOf(env);
   web = createWeb({
-    order: ordersOf(env),
-    ...(key === undefined ? {} : { keys: { parallel: key } }),
+    order,
+    ...(jev ? { decider: jev.decider, policy: jev.policy } : {}),
+    ...(Object.keys(keys).length ? { keys } : {}),
+    client: clientOf(env),
     native: async (query, n, signal) => hostedSearched(query, n, planeOf(env).model, signal, await searchingOn.getStore()?.()),
     guard: GUARD,
     pay: paidRequest,
@@ -94,7 +160,13 @@ export function webOf(env: NodeJS.ProcessEnv): Web {
     },
     words: { rateLimited: RATE_LIMITED },
     log: (event, fields) => serverLog(logLine(event, fields)),
+    holds: [...holdsFromEnv(env), ...activeHolds()],
+    onHold: (hold) => {
+      serverLog(logLine("web_provider_held", { provider: hold.provider, tool: hold.tool, kind: hold.kind, until: Number.isFinite(hold.until) ? new Date(hold.until).toISOString() : "run" }));
+      reportHold(hold);
+    },
   });
   webs.set(env, web);
+  serverLog(logLine("web_destinations", { ...destinationsWords(web.destinations()), classifier: jev ? `jev ${jev.model} ${jev.policy}` : "off" }));
   return web;
 }

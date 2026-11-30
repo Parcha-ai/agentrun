@@ -11,9 +11,14 @@ nodeLinker: hoisted
 # links that dependency to the workspace's own copy instead of the registry's.
 linkWorkspacePackages: true
 
-# Every zod in the tree is the root's (npm's `overrides` before).
+# Every zod in the tree is the root's, and the packages that bring their own undici take the one the rest of the tree
+# runs (npm's `overrides` before).
 overrides:
   zod: $zod
+  '@earendil-works/pi-coding-agent>undici': ^8.14.0
+  disk>undici: ^8.14.0
+  e2b>undici: ^8.14.0
+  eve>undici: ^8.14.0
 
 # No dependency runs an install script (npm ci --ignore-scripts before). A new dependency with one fails the install
 # until it is named here: false keeps it off.

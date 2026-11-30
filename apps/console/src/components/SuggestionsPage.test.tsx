@@ -7,6 +7,7 @@ import { route } from "@/App";
 import { createClient } from "@/lib/client";
 import { agentFixture } from "@/fixtures";
 import { keepReturn, permissionLabel, RETURN_KEY, scanLine, takeReturn } from "@/lib/suggestions";
+import { expectPinnedBar } from "@/test/pageFrame";
 
 // Suggested agents over /v2/suggestions: not connected, the page explains itself and connects GitHub with the write
 // permission the pull requests need (opt-out); connected, it lists each scanned repository's suggestions with the lines
@@ -34,13 +35,13 @@ const SHORT = { ...READY, ready: false, reason: "permission_missing", message: "
 type Call = { method: string; path: string; query: string; body: unknown };
 const json = (status: number, body: unknown) => new Response(JSON.stringify(body), { status, headers: { "content-type": "application/json" } });
 type Listing = { repositories: { full_name: string; private: boolean; account: string; installation: number }[]; truncated: boolean; unread: { account: string; why: string }[] };
-function server(state: { connected: boolean; suggestions: typeof SUGGESTION[]; readiness: typeof READY | typeof SHORT; repos?: Listing; agents?: Record<string, { runs: number; live?: number; harness?: string }> }) {
+function server(state: { connected: boolean; scanned?: boolean; suggestions: typeof SUGGESTION[]; readiness: typeof READY | typeof SHORT; repos?: Listing; agents?: Record<string, { runs: number; live?: number; harness?: string }> }) {
   const calls: Call[] = [];
   const fetch = (async (url: string, init?: RequestInit) => {
     const call = { method: init?.method ?? "GET", path: new URL(String(url), "http://serve.test").pathname, query: new URL(String(url), "http://serve.test").search, body: init?.body ? JSON.parse(String(init.body)) : undefined };
     calls.push(call);
     const one = state.suggestions.find((s) => call.path.startsWith(`/v2/suggestions/${s.id}`));
-    if (call.path === "/v2/suggestions" && call.method === "GET") return json(200, { github: state.connected ? { connected: true, app: "agentrun-acme", installations: [{ account: "acme" }], install_url: READY.install_url } : { connected: false, app: null, installations: [], install_url: null }, repositories: state.connected ? [SCANNED] : [], suggestions: state.suggestions.filter((s) => s.status !== "discarded") });
+    if (call.path === "/v2/suggestions" && call.method === "GET") return json(200, { github: state.connected ? { connected: true, app: "agentrun-acme", installations: [{ account: "acme" }], install_url: READY.install_url } : { connected: false, app: null, installations: [], install_url: null }, repositories: state.connected && state.scanned !== false ? [SCANNED] : [], suggestions: state.suggestions.filter((s) => s.status !== "discarded") });
     if (call.path === "/v2/integrations/github/connect") return json(200, { action: "https://github.com/settings/apps/new?state=st_1", manifest: { name: "x" }, state: "st_1" });
     if (call.path === "/v2/integrations/github/repositories") return json(200, state.repos ?? { repositories: [{ full_name: REPO, private: true, account: "acme", installation: 7 }], truncated: false, unread: [] });
     const agentId = /^\/v2\/agents\/([^/]+)$/.exec(call.path)?.[1];
@@ -89,6 +90,13 @@ describe("Suggested agents", () => {
     expect(calls.find((c) => c.path.endsWith("/connect"))?.body).toEqual({ contents: "write" });
     expect(submits).toBe(1);
     expect(sessionStorage.getItem(RETURN_KEY)).toBe("#/suggestions");
+  });
+
+  it("connected with nothing scanned, the first step states each scan's cap: the agent-scout template's budget", async () => {
+    const { v2 } = server({ connected: true, scanned: false, suggestions: [], readiness: READY });
+    const { host } = await page(v2);
+    expect(host.querySelector("#scan-title")?.textContent).toBe("Scan a repository");
+    expect(host.textContent).toContain("One run of the agent-scout template, capped at $5.");
   });
 
   it("reads a pasted github.com address or @name as the organization's login, and sends nothing for what is no login", async () => {
@@ -161,6 +169,9 @@ describe("Suggested agents", () => {
     expect(dialog().textContent).toContain("Triage support tickets: created");
     expect(dialog().querySelector(`a[href="https://github.com/${REPO}/pull/12"]`)?.textContent).toContain("Open pull request #12");
     expect(dialog().textContent).toMatch(/AGENTRUN_AGENT_TICKET_TRIAGEagent_77/);
+    // The address goes by the name AgentRun's clients read, and its value is this server's API: /v2 where this console is open.
+    expect([...dialog().querySelectorAll("dt")].map((dt) => dt.textContent)).toEqual(["AGENTRUN_BASE_URL", "AGENTRUN_API_KEY", "AGENTRUN_AGENT_TICKET_TRIAGE"]);
+    expect(dialog().querySelector("dd")?.textContent).toBe(`${location.origin}/v2`);
   });
 
   describe("what was created", () => {
@@ -242,6 +253,15 @@ describe("Suggested agents", () => {
 });
 
 describe("Suggested agents' repositories", () => {
+  // A long list scrolls under the bar, which keeps its title and Refresh in view.
+  it("keeps the bar with Refresh outside the one box that scrolls the repositories", async () => {
+    const { v2 } = server({ connected: true, suggestions: [structuredClone(SUGGESTION)], readiness: READY });
+    const { host, button } = await page(v2);
+    const scroll = expectPinnedBar(host);
+    expect(host.querySelector("header")!.contains(button(/^Read the suggestions and repositories again$/)!)).toBe(true);
+    expect(scroll.querySelector("article[aria-label='Triage support tickets']")).toBeTruthy();
+  });
+
   it("says what the app is across the whole width the suggestions take, both columns, not a reading column's", async () => {
     const { v2 } = server({ connected: true, suggestions: [structuredClone(SUGGESTION)], readiness: READY });
     const { host } = await page(v2);

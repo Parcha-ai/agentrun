@@ -3,7 +3,8 @@
 // transaction (store/sqlite/run-patch.ts); summarize() is the one reading of them, which GET /agents/{id}/learning/cost,
 // GET /runs/{id}'s cost and the money rule (runner/workflow-first.ts costLineOf, over RunFigures) all take. Pure: no
 // store, no clock.
-import { amortize, type Bill, billOf, costSummary, type CostRun, type CostSummary, JOB_PATHS, NOT_SERVED, type NotServed, noiseOff, type RevisionSpend, RUN_PATHS, type RunPath, SERVED_PATHS, tookOverOf } from "../learning-cost.js";
+import { amortize, type Bill, billOf, costSummary, type CostRun, type CostSummary, JOB_PATHS, NOT_SERVED, type NotServed, noiseOff, type RevisionSpend, RUN_PATHS, type RunPath, SERVED_PATHS, tookOverOf, type WorkflowCall, workflowCallsIn } from "../learning-cost.js";
+import { FINAL_STATES, type RunRow } from "../store/store.js";
 
 /** A run's own cost as its row stores it: `known`, an exact figure; `unknown`, none; `at_most`, only a bound (a request
  *  cut at its cap hold), never shown as a cost. */
@@ -12,8 +13,11 @@ export type CostState = (typeof COST_STATES)[number];
 
 /** One ended run: who answered it (`path`, null when its end named none), the learned workflow revision that ran it
  *  (`workflow` at `digest`; for an audit's shadow, the revision it audits), why that workflow did not serve it alone,
- *  the job's own $ (`jobUsd`: what it had cost when its answer was final, its look-back left out) and everything its
- *  rounds looked back for (`lookBackUsd`: its compile turns and its follow-up rounds' turns); each null when unknown. */
+ *  the job's own $ (`jobUsd`: what it had cost when its answer was final, a follow-up's turns included, its look-backs
+ *  left out) and everything its rounds looked back for (`lookBackUsd`: each round's end-of-run turn); each null when
+ *  unknown; and
+ *  every learned workflow call it made (`workflowCalls`: its metrics' `workflow_calls`, the platform's and the agent's,
+ *  each with its digest, caller, outcome and booked $), none for a run that made none. */
 export type LedgerRow = {
   readonly runId: string;
   readonly agentId: string;
@@ -25,6 +29,7 @@ export type LedgerRow = {
   readonly jobUsd: number | null;
   readonly lookBackUsd: number | null;
   readonly cost: CostState;
+  readonly workflowCalls: readonly WorkflowCall[];
 };
 
 /** What a spend row paid for: a compile turn that drafted a revision (`compile`), a replay run checking one (`check`), or
@@ -33,7 +38,8 @@ export const SPEND_KINDS = ["compile", "check", "audit"] as const;
 export type SpendKind = (typeof SPEND_KINDS)[number];
 
 /** One learning cost: the run whose end booked it (`runId`, with its `round` for a compile turn, 0 otherwise), the run
- *  an audit's shadow audited (`ofRun`), the revision it is for (`workflow` at `digest`; a compile that kept no draft drafted
+ *  an audit's shadow audited or a check's replay spent on the own model key of (`ofRun`: that run's learning, never its
+ *  revision's; null for a replay on the server's key), the revision it is for (`workflow` at `digest`; a compile that kept no draft drafted
  *  none: both null; one whose drafts failed their checks, the workflow alone) and its $ (null: unknown). */
 export type SpendRow = {
   readonly runId: string;
@@ -47,7 +53,11 @@ export type SpendRow = {
 };
 
 /** What record() reads of an ended run: its row (its cost, the bound beside it, its metrics: the run-end classifier's
- *  path, workflow and digest, runner/workflow-first.ts pathMetrics) and every round its learning kept (learning_proposals). */
+ *  path, workflow and digest, runner/workflow-first.ts pathMetrics), every round its learning kept (learning_proposals)
+ *  and, for an audit's shadow run, the run its launch audits (`auditOf`: its end may name no audit, when it failed first).
+ *  `learns`: whether its launch learns (learnsOfLaunch); false, an end that named no path is the agent's. `replay`: a
+ *  check's replay run's launch (replayOfLaunch), so one whose end named no replay (ended with no loop after a lost
+ *  claim's loop spent, or failed first) is still its revision's check, on the key its launch names. */
 export type RunEnd = {
   readonly id: string;
   readonly agentId: string;
@@ -56,11 +66,45 @@ export type RunEnd = {
   readonly costAtMostUsd: number | null;
   readonly metrics: unknown;
   readonly rounds: readonly { readonly round: number; readonly proposal: unknown }[];
+  readonly auditOf?: string | null;
+  readonly learns?: boolean;
+  readonly replay?: LaunchReplay;
 };
+
+/** What a replay run's launch says of its check (run-launch.ts replayBody): the revision it checks and, on a run's own
+ *  model key, that run (`paid_by`). */
+export type LaunchReplay = { readonly workflow: string | null; readonly digest: string | null; readonly paidBy: string | null };
 
 const usdOrNull = (value: unknown): number | null => (typeof value === "number" && Number.isFinite(value) ? value : null);
 const textOrNull = (value: unknown): string | null => (typeof value === "string" ? value : null);
 const objectOf = (value: unknown): Record<string, unknown> => (value && typeof value === "object" && !Array.isArray(value) ? (value as Record<string, unknown>) : {});
+
+/** RunEnd.auditOf of run `runId` from its stored launch body (`body`, undefined with none): the run its launch audits
+ *  (null when it names none) for an audit's shadow run (learn/audit.ts SHADOW_PREFIX "audit."), undefined for any other. */
+const auditOfLaunch = (runId: string, body: unknown): string | null | undefined =>
+  runId.startsWith("audit.") ? textOrNull(objectOf(objectOf(body).audit).of) : undefined;
+/** RunEnd.replay from a run's stored launch body (`body`, undefined with none): its replay, undefined for a run that is
+ *  no check's replay. */
+const replayOfLaunch = (body: unknown): LaunchReplay | undefined => {
+  const replay = objectOf(body).replay;
+  if (!replay || typeof replay !== "object" || Array.isArray(replay)) return undefined;
+  const { workflow, digest, paid_by } = replay as Record<string, unknown>;
+  return { workflow: textOrNull(workflow), digest: textOrNull(digest), paidBy: textOrNull(paid_by) };
+};
+/** RunEnd.learns from a run's stored launch body (`body`, undefined with none): whether it holds a learning start, as
+ *  run-launch.ts learningStartOfStored reads one. No launch reads as a run that does not learn. */
+const learnsOfLaunch = (body: unknown): boolean => objectOf(body).learning !== undefined;
+/** The RunEnd of ended run `run`, its kept `rounds` and its stored launch body (`body`, undefined with none): what every
+ *  reader of an end records, one rule (store/sqlite/run-patch.ts recordLedger, which writes the ledger; store-reads/
+ *  learning.ts runEndOf, which reads a run at another figure or with no row yet). */
+export const runEndOfLaunch = (run: Pick<RunEnd, "id" | "agentId" | "startedAt" | "costUsd" | "costAtMostUsd" | "metrics">, rounds: RunEnd["rounds"], body: unknown): RunEnd => {
+  const auditOf = auditOfLaunch(run.id, body);
+  const replay = replayOfLaunch(body);
+  return {
+    id: run.id, agentId: run.agentId, startedAt: run.startedAt, costUsd: run.costUsd, costAtMostUsd: run.costAtMostUsd, metrics: run.metrics, rounds,
+    learns: learnsOfLaunch(body), ...(auditOf === undefined ? {} : { auditOf }), ...(replay ? { replay } : {}),
+  };
+};
 /** A sum of parts, null once one is unknown; 0 for none. */
 const sumOf = (parts: readonly (number | null)[]): number | null => (parts.some((one) => one === null) ? null : noiseOff(parts.reduce<number>((total, one) => total + one!, 0)));
 
@@ -73,14 +117,16 @@ export const answeredOf = (proposal: unknown): Answered | undefined => {
   return typeof kept.answered_at === "string" ? { answered_at: kept.answered_at, job_cost_usd: usdOrNull(kept.job_cost_usd), look_back_usd: usdOrNull(kept.look_back_usd) } : undefined;
 };
 
-/** A run a follow-up opened again: its job is what it had cost when its first round answered, and everything its row
- *  (`rowUsd`) spent after that (each later round's follow-up turn and every round's look-back: feedback the run was given
- *  is learning, never the job) is its look-back; unknown when the row's cost is and the job's is known (a later round
- *  stopped mid-request keeps no figures, so the rounds' sum would read short as if settled); the rounds' look-backs added
- *  up when the job's cost is unknown. The impact read (store-reads/learning.ts impactLearningOf) takes the same. */
+/** A run a follow-up opened again: its job is everything its row (`rowUsd`) spent but its rounds' look-backs (each
+ *  round's end-of-run turn, `rounds.look_back_usd` added up): a follow-up's turns are the job's, as the person who sent it
+ *  asked for more of the job, so the run's `cost.usd`, `cost.tools_usd` and usage lines carry them. Unknown when the row's
+ *  cost is (a later round stopped mid-request keeps no figures) or a look-back's is: the two can't be told apart, and an
+ *  unknown is never read as the first round's figure. The impact read (store-reads/learning.ts impactLearningOf) takes
+ *  the same. */
 export function roundsLooked(rounds: Answered, rowUsd: number | null): Answered {
-  const after = rounds.job_cost_usd === null ? rounds.look_back_usd : rowUsd === null ? null : Math.max(0, Math.round((rowUsd - rounds.job_cost_usd) * 1e9) / 1e9);
-  return { answered_at: rounds.answered_at, job_cost_usd: rounds.job_cost_usd, look_back_usd: after };
+  const back = rounds.look_back_usd;
+  const job = rowUsd === null || back === null ? null : Math.max(0, Math.round((rowUsd - back) * 1e9) / 1e9);
+  return { answered_at: rounds.answered_at, job_cost_usd: job, look_back_usd: back };
 }
 
 /** Over a run's kept rounds, oldest first: with two or more and one that answered, what they kept together (its first
@@ -125,8 +171,8 @@ function compilesIn(rounds: readonly { readonly round: number; readonly proposal
 /** The ledger row and spend rows a run's end writes, from its row and its kept rounds (RunEnd). The job's own $ is its
  *  row's cost less every look-back, never under what it had cost when it answered (a later turn's spend is the job's
  *  too); its row's cost for a run that did not look back. Its compile turns are spend rows of the revision each drafted.
- *  A replay run's cost is its revision's check, and an audit's shadow run's the run it audits: a spend row each, beside
- *  its own ledger row. */
+ *  A replay run's cost is its revision's check (one on a run's own model key, `replay.paid_by`, that run's), and an
+ *  audit's shadow run's the run it audits: a spend row each, beside its own ledger row. */
 export function record(end: RunEnd): { row: LedgerRow; spend: SpendRow[] } {
   const metrics = objectOf(end.metrics);
   const cost: CostState = typeof end.costAtMostUsd === "number" ? "at_most" : end.costUsd === null ? "unknown" : "known";
@@ -138,51 +184,44 @@ export function record(end: RunEnd): { row: LedgerRow; spend: SpendRow[] } {
   // What the row holds past the answer and its look-back is a later turn's spend, unknown once the row's cost is; with the
   // look-back's cost unknown the two can't be told apart, and the job is what it had cost when it answered.
   const job = !looked || asAnswered === null || back === null ? asAnswered : rowUsd === null ? null : Math.max(asAnswered, rowUsd - back);
-  const path = RUN_PATHS.includes(metrics.path as RunPath) ? (metrics.path as RunPath) : null;
+  const audited = metrics.path === "audit" || end.auditOf !== undefined;
+  // The one by-hand rule (the window's read and Learning.byHandBefore read the row's path, each leaving a workflow
+  // revision's runs out): a run whose end named no path is the agent's when its launch does not learn; one that learns
+  // and named none is unknown (null).
+  const named = RUN_PATHS.includes(metrics.path as RunPath) ? (metrics.path as RunPath) : null;
+  const path = audited ? "audit" : named ?? (end.replay ? "replay" : end.learns === false ? "agent" : null);
   const audit = objectOf(metrics.audit);
-  const audited = path === "audit";
-  const workflow = textOrNull(audited ? audit.workflow : metrics.workflow);
-  const digest = textOrNull(audited ? audit.digest : metrics.workflow_digest);
+  // A replay whose end named none of its check is read from its launch (RunEnd.replay).
+  const launched = path === "replay" ? end.replay : undefined;
+  const workflow = textOrNull(audited ? audit.workflow : metrics.workflow) ?? launched?.workflow ?? null;
+  const digest = textOrNull(audited ? audit.digest : metrics.workflow_digest) ?? launched?.digest ?? null;
   // A hand-back a restart cut (pathMetrics workflow_cut) is `cut`, never the workflow's own `back`.
   const cut = path === "handed_back" && metrics.workflow_cut === true;
   const notServed = cut ? "cut" : NOT_SERVED.includes(metrics.not_served as NotServed) ? (metrics.not_served as NotServed) : null;
   const row: LedgerRow = {
     runId: end.id, agentId: end.agentId, startedAt: end.startedAt, path, workflow, digest, notServed,
-    jobUsd: job === null ? null : noiseOff(job), lookBackUsd: back === null ? null : noiseOff(back), cost,
+    jobUsd: job === null ? null : noiseOff(job), lookBackUsd: back === null ? null : noiseOff(back), cost, workflowCalls: workflowCallsIn(metrics),
   };
   const base = { runId: end.id, agentId: end.agentId };
   const spend: SpendRow[] = compilesIn(rounds).map((one) => ({ ...base, round: one.round, kind: "compile", ofRun: null, workflow: one.workflow, digest: one.digest, usd: one.usd }));
-  if (path === "replay") spend.push({ ...base, round: 0, kind: "check", ofRun: null, workflow, digest, usd: rowUsd });
-  if (audited) spend.push({ ...base, round: 0, kind: "audit", ofRun: textOrNull(audit.of), workflow, digest, usd: rowUsd });
+  if (path === "replay") spend.push({ ...base, round: 0, kind: "check", ofRun: textOrNull(objectOf(metrics.replay).paid_by) ?? launched?.paidBy ?? null, workflow, digest, usd: rowUsd });
+  if (audited) spend.push({ ...base, round: 0, kind: "audit", ofRun: textOrNull(audit.of) ?? end.auditOf ?? null, workflow, digest, usd: rowUsd });
   return { row, spend };
-}
-
-/** The audit spend row of shadow run `shadow` of run `ofRun`, from its row alone: for a shadow whose end named no audit
- *  (it failed before its end wrote its metrics), found by its id (learn/audit.ts shadowRunId). Its cost is the row's,
- *  null when unknown or only a bound. */
-export function shadowSpend(shadow: Pick<RunEnd, "id" | "agentId" | "costUsd" | "costAtMostUsd">, ofRun: string): SpendRow {
-  const usd = typeof shadow.costAtMostUsd === "number" ? null : shadow.costUsd;
-  return { runId: shadow.id, agentId: shadow.agentId, round: 0, kind: "audit", ofRun, workflow: null, digest: null, usd };
 }
 
 /** An audit's shadow run of a run, as the reader finds it: `open` while it is queued or running (its cost not known yet),
  *  `ended` once it ended, stopped or failed. A run with none has no entry. */
 export type Shadow = "open" | "ended";
 
-/** A run's figures, every one null when unknown, never $0 for unknown:
- *  - `usd`: the job's own $ (GET /runs/{id} `cost.usd`, the series' `cost_usd`);
- *  - `compile_usd`, `followup_usd`, `shadow_usd`: its own compile turns, the rest of its look-back (its follow-up rounds'
- *    turns) and its audit's shadow run;
- *  - `share_usd`: its share of its revision's compile and check (amortize), 0 for a run that carries none;
- *  - `series_learning_usd` and `series_total_usd`: the cost series' `learning_usd` (its whole look-back and its shadow)
- *    and `total_usd`, the all-in both sides of the money rule read;
- *  - `learning_usd` and `all_in_usd`: GET /runs/{id}'s (its follow-ups, its shadow and its share: its compile turns are
- *    its revision's), 0 for a replay or a shadow run, whose spend is on the runs it serves. */
+/** A run's figures (figuresOf), null when unknown: `series_*` are the cost series', the rest GET /runs/{id}'s.
+ *  `check_usd` is the replays of a check it started on its own model key (`ofRun` check rows): its learning, as its
+ *  shadow is, never their revision's; 0 for none. */
 export type RunFigures = {
   readonly usd: number | null;
   readonly compile_usd: number | null;
   readonly followup_usd: number | null;
   readonly shadow_usd: number | null;
+  readonly check_usd: number | null;
   readonly share_usd: number | null;
   readonly series_learning_usd: number | null;
   readonly series_total_usd: number | null;
@@ -191,61 +230,72 @@ export type RunFigures = {
 };
 
 /** One run's figures (RunFigures) from its row and the parts the spend rows give it (its compile turns, its shadow's
- *  cost, its share): the one formula every reader of a run's cost takes. */
-export function figuresOf(row: Pick<LedgerRow, "path" | "jobUsd" | "lookBackUsd">, parts: { readonly compile: number | null; readonly shadow: number | null; readonly share: number | null }): RunFigures {
+ *  cost, its own-key check's, 0 when not given, its share): the one formula every reader of a run's cost takes. */
+export function figuresOf(row: Pick<LedgerRow, "path" | "jobUsd" | "lookBackUsd">, parts: { readonly compile: number | null; readonly shadow: number | null; readonly check?: number | null; readonly share: number | null }): RunFigures {
   const { compile, shadow, share } = parts;
+  const check = parts.check === undefined ? 0 : parts.check;
   const back = row.lookBackUsd;
   const followup = back === null || compile === null ? null : noiseOff(Math.max(0, back - compile));
-  const seriesLearning = sumOf([back, shadow]);
+  const seriesLearning = sumOf([back, shadow, check]);
   const learns = row.path !== "replay" && row.path !== "audit";
-  const learning = learns ? sumOf([followup, shadow, share]) : 0;
+  const learning = learns ? sumOf([followup, shadow, check, share]) : 0;
   return {
-    usd: row.jobUsd, compile_usd: compile, followup_usd: followup, shadow_usd: shadow, share_usd: learns ? share : 0,
+    usd: row.jobUsd, compile_usd: compile, followup_usd: followup, shadow_usd: shadow, check_usd: check, share_usd: learns ? share : 0,
     series_learning_usd: seriesLearning, series_total_usd: sumOf([row.jobUsd, seriesLearning]),
     learning_usd: learning, all_in_usd: learns ? sumOf([row.jobUsd, learning]) : 0,
   };
 }
 
-/** The spend rows read by run: each run's compile turns (null once one is unknown) and each audited run's shadow cost. */
-export function spendByRun(spend: readonly SpendRow[]): { compile: Map<string, number | null>; audit: Map<string, number | null> } {
+/** The spend rows read by run: each run's compile turns (null once one is unknown), each audited run's shadow cost, and
+ *  each run's own-key check (the replays that spent on its key, ownCheck). */
+export function spendByRun(spend: readonly SpendRow[]): { compile: Map<string, number | null>; audit: Map<string, number | null>; check: Map<string, number | null> } {
   const compile = new Map<string, number | null>();
   const audit = new Map<string, number | null>();
+  const check = new Map<string, number | null>();
   const add = (map: Map<string, number | null>, key: string, usd: number | null) => map.set(key, map.has(key) ? sumOf([map.get(key)!, usd]) : usd);
   for (const one of spend) {
     if (one.kind === "compile") add(compile, one.runId, one.usd);
     else if (one.kind === "audit" && one.ofRun !== null) add(audit, one.ofRun, one.usd);
+    else if (ownCheck(one)) add(check, one.ofRun!, one.usd);
   }
-  return { compile, audit };
+  return { compile, audit, check };
 }
 
-/** A run's shadow cost: 0 with none; unknown while it is at work, or once it ended with no spend row; its spend row's
- *  once it has one. */
+/** A check's spend row on a run's own model key (record: `replay.paid_by`): that run's learning, never its revision's. */
+export const ownCheck = (one: Pick<SpendRow, "kind" | "ofRun">): boolean => one.kind === "check" && one.ofRun !== null;
+
+/** An audit's shadow run as its cost reads: `ended` once it is final (FINAL_STATES), `usd` its cost (null while unknown
+ *  or only a bound). */
+export type ShadowCost = { readonly ended: boolean; readonly usd: number | null };
+
+/** A shadow run's row as a ShadowCost. */
+export const shadowOfRun = (run: Pick<RunRow, "state" | "costUsd" | "costAtMostUsd">): ShadowCost =>
+  ({ ended: FINAL_STATES.includes(run.state), usd: typeof run.costAtMostUsd === "number" ? null : run.costUsd });
+
+/** A run's shadow cost, the one rule the ledger, GET /stats and analytics read: 0 with no shadow (undefined); unknown
+ *  (null) while it is queued or running, or once it ended at an unknown cost, never $0; its cost once known. */
+export const shadowUsdOf = (shadow: ShadowCost | undefined): number | null => (shadow === undefined ? 0 : shadow.ended ? shadow.usd : null);
+
+/** A run's shadow cost (shadowUsdOf) from the reader's shadows and the audit spend rows: an ended shadow costs its
+ *  spend row's, unknown with none. */
 export function shadowCostOf(runId: string, audit: ReadonlyMap<string, number | null>, shadows: ReadonlyMap<string, Shadow>): number | null {
   const state = shadows.get(runId);
-  if (state === "open") return null;
-  if (audit.has(runId)) return audit.get(runId)!;
-  return state === "ended" ? null : 0;
+  if (state === undefined && !audit.has(runId)) return 0;
+  return shadowUsdOf({ ended: state !== "open", usd: audit.has(runId) ? audit.get(runId)! : null });
 }
 
 /** A revision of a learned workflow as its records say it now (store-reads/learning.ts revisionsOf): the served runs its
  *  spend is spread over (`k`, its check's compile_after) and where it stands. Order is the records'. */
 export type RevisionAt = { readonly workflow: string; readonly digest: string; readonly k: number; readonly state: RevisionSpend["state"] };
 
-/** What summarize reads:
- *  - `rows`, the runs of the series (ended, neither imported nor archived nor purged, no workflow revision's run, no
- *    shadow), any order, each with its path (null: its end named none);
- *  - `spend`, the agent's spend rows: a compile or a check of a run `rows` leaves out is left out as its run is, an
- *    audit's by the run it audits;
- *  - `shadows`, each run's audit shadow by the run it audits;
- *  - `learning`, the runs of `rows` whose spend and service make up a revision's (on no named disk: one on a named disk
- *    learns nothing and serves nothing, learn/learning-of.ts); absent, every one;
- *  - `revisions`, as the records say them; `compileAfter`, the K of a revision no record names;
- *  - `named`, the workflow name a run's series row shows (its row's when absent).
- *  The summary's `replay` is the records' (store-reads/learning.ts servingReplayOf), null here. */
+/** What summarize reads: the series' rows and spend, shadows by audited run, learning runs (absent: all), revisions. */
 export type LedgerRead = {
   readonly rows: readonly LedgerRow[];
   readonly spend: readonly SpendRow[];
   readonly shadows: ReadonlyMap<string, Shadow>;
+  /** The runs a replay of whose own-key check is still at work: each one's check, learning and all-in unknown until every
+   *  replay of it ended (as runAllInOverStore reads it), never a settled $0. Absent: none. */
+  readonly openChecks?: ReadonlySet<string>;
   readonly learning?: ReadonlySet<string>;
   readonly revisions: readonly RevisionAt[];
   readonly compileAfter: number;
@@ -259,19 +309,21 @@ export type Summarized = { runs: CostRun[]; summary: CostSummary; bill: Omit<Bil
  *  and the rows whose end named no path (`unknown_path_runs`, left out of all of it). Every sum is over every run.
  *
  *  A revision is its workflow and its digest, never the digest alone: two workflows of the same text share a digest, and
- *  each pays its own way. Its spend is its compile turns and its check's replay runs (spend rows of its workflow at its
- *  digest), whether or not a record names it or the records were trimmed: one no record names follows the ones that do,
+ *  each pays its own way. Its spend is its compile turns and its check's replay runs on the server's key (spend rows of
+ *  its workflow at its digest; a replay on a run's own key is that run's learning, its `check_usd`), whether or not a record names it or the records were trimmed: one no record names follows the ones that do,
  *  at `compileAfter`, `checking` while it is its workflow's newest spend, else `stopped`. It is spread over its first K
  *  served runs (amortize). What no run carries is the booked total less every run's all-in, unknown while any run's
- *  figures are. */
+ *  figures are. A replay on a run's own key, like a shadow, is no run of the series: its cost is that run's, counted
+ *  once. */
 export function summarize(read: LedgerRead): Summarized {
-  const ordered = read.rows.filter((row) => row.path !== null && row.path !== "audit").sort((a, b) => a.startedAt - b.startedAt || (a.runId < b.runId ? -1 : a.runId > b.runId ? 1 : 0));
+  const paidByRun = new Set(read.spend.filter(ownCheck).map((one) => one.runId));
+  const ordered = read.rows.filter((row) => row.path !== null && row.path !== "audit" && !paidByRun.has(row.runId)).sort((a, b) => a.startedAt - b.startedAt || (a.runId < b.runId ? -1 : a.runId > b.runId ? 1 : 0));
   const unknownPath = read.rows.filter((row) => row.path === null).length;
   const place = new Map(ordered.map((row, at) => [row.runId, at]));
   const learns = (runId: string) => place.has(runId) && (read.learning?.has(runId) ?? true);
-  const spend = read.spend.filter((one) => (one.kind === "audit" ? place.has(one.ofRun ?? "") : learns(one.runId)));
-  const { compile, audit } = spendByRun(spend);
-  const partsOf = (row: LedgerRow, share: number | null) => ({ compile: compile.has(row.runId) ? compile.get(row.runId)! : 0, shadow: shadowCostOf(row.runId, audit, read.shadows), share });
+  const spend = read.spend.filter((one) => (one.kind === "audit" || ownCheck(one) ? place.has(one.ofRun ?? "") : learns(one.runId)));
+  const { compile, audit, check } = spendByRun(spend);
+  const partsOf = (row: LedgerRow, share: number | null) => ({ compile: compile.has(row.runId) ? compile.get(row.runId)! : 0, shadow: shadowCostOf(row.runId, audit, read.shadows), check: read.openChecks?.has(row.runId) ? null : check.has(row.runId) ? check.get(row.runId)! : 0, share });
   // One numbering, the bill's: the runs that do a job, 1 the first; a replay checks a revision and has none.
   let jobs = 0;
   const series = ordered.map((row): Omit<CostRun, "took_over"> => {
@@ -283,7 +335,7 @@ export function summarize(read: LedgerRead): Summarized {
       digest: path === "agent" || row.workflow === null ? null : row.digest,
       audited: read.shadows.has(row.runId) || audit.has(row.runId),
       cost_usd: figures.usd, cost_upper_bound: row.cost === "at_most", learning_usd: figures.series_learning_usd, total_usd: figures.series_total_usd,
-      compile_usd: figures.compile_usd, followup_usd: figures.followup_usd, shadow_usd: figures.shadow_usd, share_usd: 0, not_served: row.notServed,
+      compile_usd: figures.compile_usd, followup_usd: figures.followup_usd, shadow_usd: figures.shadow_usd, check_usd: figures.check_usd, share_usd: 0, not_served: row.notServed,
     };
   });
   const summary = costSummary(tookOverOf(series), null, new Set(series.flatMap((run) => (run.not_served === "cut" ? [run.run_id] : []))));
@@ -292,8 +344,9 @@ export function summarize(read: LedgerRead): Summarized {
   const key = (workflow: string, digest: string) => `${workflow}\0${digest}`;
   const parts = new Map<string, { workflow: string; digest: string; compile: (number | null)[]; check: (number | null)[] }>();
   const newest = new Map<string, string>();
-  // An audit's row is the run it audits' (its shadow is no run of the series): it is no revision's spend.
-  for (const one of spend.filter((each) => each.kind !== "audit").sort((a, b) => place.get(a.runId)! - place.get(b.runId)! || a.round - b.round)) {
+  // An audit's row is the run it audits' (its shadow is no run of the series), and a check's on a run's own key that
+  // run's: neither is a revision's spend.
+  for (const one of spend.filter((each) => each.kind !== "audit" && !ownCheck(each)).sort((a, b) => place.get(a.runId)! - place.get(b.runId)! || a.round - b.round)) {
     if (one.workflow === null || one.digest === null) continue;
     const at = key(one.workflow, one.digest);
     const entry = parts.get(at) ?? { workflow: one.workflow, digest: one.digest, compile: [], check: [] };

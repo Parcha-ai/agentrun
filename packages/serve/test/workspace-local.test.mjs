@@ -11,10 +11,9 @@ import { dirname, join, relative } from "node:path";
 import { after, test } from "node:test";
 import { Worker } from "node:worker_threads";
 import { agentDiskDir } from "../dist/server-fs.js";
-import { learningRepo } from "../dist/learning.js";
 import { sendFile } from "../dist/run-files.js";
 import { ID } from "../dist/validate.js";
-import { agentHomeFolder, agentLearningFolder, COMPUTER_ROOT, DISK_DIR, EXEC_OUTPUT_MAX, localWorkspace, portPath, relativePath, relativeSegments, runFolder, scratchFolder } from "../dist/workspace/index.js";
+import { agentHomeFolder, COMPUTER_ROOT, DISK_DIR, EXEC_OUTPUT_MAX, localWorkspace, portPath, relativePath, relativeSegments, runFolder, scratchFolder } from "../dist/workspace/index.js";
 import { suite } from "./workspace-conformance.mjs";
 
 const SHIM = new URL("./store-fixtures/fsync-snapshot.c", import.meta.url).pathname;
@@ -47,18 +46,17 @@ async function refused(promise, code) {
   await assert.rejects(promise, (error) => error?.name === "WorkspaceError" && error.code === code);
 }
 
-test("paths: a run's folder and an agent's learning folder are where today's code keeps them", () => {
+test("paths: a run's folder is where today's code keeps it", () => {
   for (const agent of ["acme", "Acme", "a.b_c-9", "x".repeat(128)]) {
     assert.equal(runFolder("/data", agent, "run-1"), join(join(agentDiskDir("/data", agent), "runs", "run-1"), "work"), agent);
-    assert.equal(agentLearningFolder("/data", agent), learningRepo("/data", agent), agent);
   }
   assert.match(runFolder("/data", "acme", "r1"), /^\/data\/disk\/agents\/acme-[0-9a-f]{16}\/runs\/r1\/work$/);
   assert.notEqual(runFolder("/data", "Acme", "r"), runFolder("/data", "acme", "r"), "ids that differ in case never share a folder");
 });
 
-test("paths: an agent's home is beside its learning folder; a run's scratch folder is on this machine's disk, outside every Workspace", () => {
+test("paths: an agent's home is in its folder on the disk; a run's scratch folder is on this machine's disk, outside every Workspace", () => {
   assert.match(agentHomeFolder("/data", "acme"), /^\/data\/disk\/agents\/acme-[0-9a-f]{16}\/home$/);
-  assert.equal(dirname(agentHomeFolder("/data", "acme")), dirname(agentLearningFolder("/data", "acme")), "the agent's folder holds both");
+  assert.equal(dirname(agentHomeFolder("/data", "acme")), dirname(dirname(dirname(runFolder("/data", "acme", "r1")))), "the agent's folder holds its home and its runs");
   const scratch = scratchFolder("/data", "acme", "run-1");
   assert.match(scratch, /^\/data\/scratch\/acme-[0-9a-f]{16}\/run-1$/);
   assert.ok(!scratch.startsWith(`/data/${DISK_DIR}/`), "never on the disk the Workspaces hold (the owner's, in Mode 2)");
@@ -74,7 +72,7 @@ test("paths: ids follow the API's id rule; a bad one is refused", () => {
   for (const bad of ["", ".", "..", "a/b", "../x", "-a", ".a", "a b", "a\0", "x".repeat(129), "é"]) {
     assert.throws(() => runFolder("/data", bad, "r"), /agent id/, `agent ${JSON.stringify(bad)}`);
     assert.throws(() => runFolder("/data", "a", bad), /run id/, `run ${JSON.stringify(bad)}`);
-    assert.throws(() => agentLearningFolder("/data", bad), /agent id/, `learning ${JSON.stringify(bad)}`);
+    assert.throws(() => agentHomeFolder("/data", bad), /agent id/, `home ${JSON.stringify(bad)}`);
   }
 });
 
@@ -508,4 +506,28 @@ test("local: every write is durable on return (a crash after it keeps it whole);
   const attached = runWriter("attached");
   assert.ok(attached.get("deep/er/file.bin")?.equals(expected), "a write through a bound computer that returned is whole after a crash");
   assert.equal(attached.get("log/run.log")?.toString("utf8"), "first\nsecond\n", "an append through a bound computer that returned is kept after a crash");
+});
+
+test("local: writeNew makes a file only where nothing is: a file, a folder or a link there is kept, and it never follows a link", async () => {
+  const { root } = scratch();
+  const workspace = localWorkspace(root);
+  assert.equal(await workspace.writeNew("a/b/new.json", "made"), true, "made where nothing was, its folders with it");
+  assert.equal(readFileSync(join(root, "a/b/new.json"), "utf8"), "made");
+  assert.equal(statSync(join(root, "a/b/new.json")).nlink, 1, "one name: the temporary one is gone");
+  assert.equal(await workspace.writeNew("a/b/new.json", "again"), false, "a file there: not made");
+  assert.equal(readFileSync(join(root, "a/b/new.json"), "utf8"), "made", "and kept");
+  mkdirSync(join(root, "a/dir"));
+  assert.equal(await workspace.writeNew("a/dir", "x"), false, "a folder there: not made");
+  const outside = mkdtempSync(join(tmpdir(), "write-new-outside-"));
+  try {
+    symlinkSync(join(outside, "target"), join(root, "a/dangling"));
+    assert.equal(await workspace.writeNew("a/dangling", "x"), false, "a link there, even one to nothing: not made");
+    assert.equal(existsSync(join(outside, "target")), false, "and not followed");
+    symlinkSync(outside, join(root, "via"));
+    await refused(workspace.writeNew("via/x.json", "x"), "ESCAPE");
+    assert.deepEqual(readdirSync(outside), [], "a link on the way is never written through");
+  } finally {
+    rmSync(outside, { recursive: true, force: true });
+  }
+  assert.deepEqual(readdirSync(join(root, "a/b")).filter((name) => name.endsWith(".tmp")), [], "no temporary file is left");
 });

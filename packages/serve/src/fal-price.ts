@@ -8,13 +8,16 @@
 //    endpoints known to take one (NAMED_LENGTH). A job billed by its media's length reads that media first; a talking
 //    head reads its voice alone (TALKING_HEADS).
 //  - fal's reply states no cost, so the charge is this estimate (chargeOfJob).
+//  - A job submit_job or submit_jobs leaves running (accepted, not finished) is no charge yet: its step stays open
+//    (McpQuote.openOf) until a later wait_for_jobs or get_submission answer says how it ended (falEnded), and is
+//    settled by that entry; one never seen to end is booked at its hold when the claim lets the run go.
 // fal can bill what get_pricing does not expose (a minimum, a discount, a rate that depends on a setting such as
 // resolution): a booked figure is fal's list price for the job, not its invoice.
 // fal's hosted server also keeps one submission_key journal per fal account, which refuses a key it has seen with another
 // request: a server at fal's own host scopes each key to the run before it leaves (falKeys).
 import { createHash } from "node:crypto";
 import type { PublicFetchOptions } from "@parcha/pi-browser";
-import type { McpKeys, McpMeter, McpQuote } from "./mcp-gateway.js";
+import type { McpEnded, McpKeys, McpMeter, McpOpenJob, McpQuote, McpResults } from "./mcp-gateway.js";
 import { mediaSeconds, voiceSeconds } from "./media-duration.js";
 import { SAVE_MAX_BYTES, type SaveSlots, SERVER_SLOTS } from "./web-save.js";
 import { micro } from "./micro.js";
@@ -483,21 +486,42 @@ export const publicMedia = (guard: () => Promise<Omit<PublicFetchOptions, "maxBy
  *  held, and settled, at its length rounded up to that step. */
 const BILLING_STEP: ReadonlyMap<string, number> = new Map([...[...TALKING_HEADS].map((endpoint) => [endpoint, 1] as const), ["fal-ai/elevenlabs/music", 60], ["fal-ai/elevenlabs/dubbing", 60]]);
 
-/** `unitPrice`: get_pricing's rate times its settings' ratio, plus any charge its settings add per unit (RATE_TIERS).
+/** `unitPrice`: get_pricing's rate times its settings' ratio, plus any charge its settings add per unit (RATE_TIERS);
+ *  `units`: the units it was priced at (in whole steps for one billed so).
  *  `step`: billed by a length rounded up to that many seconds (BILLING_STEP), its stated length rounded up too. */
-type Priced = { job: FalJob; holdUsd: number; unitPrice: number; unit: string; words: string; at: number; step?: number };
+type Priced = { job: FalJob; holdUsd: number; unitPrice: number; units: number; unit: string; words: string; at: number; step?: number };
 type Unpriced = { job: FalJob; why: string };
 
-/** A reply in which fal says it refused the job's input: status "rejected", or an error of type validation_error or
- *  with field_errors. */
+/** A reply in which fal says it refused the job's input: status "rejected", field_errors (where fal puts them: beside
+ *  the entry's status, as its wait_for_jobs entry of a refused job and its input_schema error give them), or an error of
+ *  type validation_error or with field_errors. */
 const refusedInput = (item: Record<string, unknown>): boolean =>
-  item.status === "rejected" || (isObject(item.error) && (item.error.type === "validation_error" || Array.isArray(item.error.field_errors)));
+  item.status === "rejected" || nonEmpty(item.field_errors) || (isObject(item.error) && (item.error.type === "validation_error" || Array.isArray(item.error.field_errors)));
+const nonEmpty = (value: unknown): value is unknown[] => Array.isArray(value) && value.length > 0;
 
-/** What one job charged, by its reply `item` (run_model's reply, or its own entry of submit_jobs'): $0 when the
- *  submission was replayed or fal refused its input; a completed job's stated units at its unit price (its settings'
- *  rate, RATE_TIERS; in whole steps for one billed so); else its hold (still running, or nothing stated). Null for a job with no price whose reply says
- *  it was accepted. A talking head whose output states no length (Fabric) is booked at its hold: the ledger books its
- *  voice's length, read before the call, not a length fal reports. */
+/** A refusal by fal's content policy: its entry's rejection "content_policy", or a field error of type
+ *  content_policy_violation (beside its status, or in its error). */
+const contentPolicy = (item: Record<string, unknown>): boolean =>
+  item.rejection === "content_policy" || [item.field_errors, isObject(item.error) ? item.error.field_errors : undefined].some((list) => Array.isArray(list) && list.some((one) => isObject(one) && one.type === "content_policy_violation"));
+
+/** The statuses fal ends a job with. */
+const ENDED = new Set(["completed", "failed", "rejected", "cancelled", "canceled"]);
+/** Whether fal says the job of `item` has ended: its `terminal` true, else (none said) a status it ends a job with. One
+ *  that says `terminal` false has not, whatever its status. */
+const ended = (item: Record<string, unknown>): boolean => item.terminal === true || (item.terminal === undefined && typeof item.status === "string" && ENDED.has(item.status));
+/** A job fal ended unfinished: failed or rejected. */
+const failed = (item: Record<string, unknown>): boolean => ended(item) && (item.status === "failed" || item.status === "rejected");
+/** A job fal accepted and has not ended: it names its request_id and carries no result yet (submitted, queued, in
+ *  progress). Its charge waits for a later answer that names it (falEnded). */
+const running = (item: Record<string, unknown>): boolean => typeof item.request_id === "string" && item.request_id !== "" && !ended(item) && !Object.hasOwn(item, "result") && item.submission_replayed !== true && !refusedInput(item) && !contentPolicy(item);
+
+/** What one job charged, by its reply `item` (run_model's reply, its own entry of submit_jobs', or its entry of a later
+ *  wait_for_jobs or get_submission answer): $0 when the submission was replayed or fal refused its input; a job fal made
+ *  and refused on its content policy is billed at the job's price (its unit price times the units it was priced at: it
+ *  states no units after); a completed job's stated units at its unit price (its settings' rate, RATE_TIERS; in whole
+ *  steps for one billed so); else its hold (still running, failed otherwise, or nothing stated). Null for a job with no
+ *  price whose reply says it was accepted. A talking head whose output states no length (Fabric) is booked at its hold:
+ *  the ledger books its voice's length, read before the call, not a length fal reports. */
 function chargeOfJob(quote: Priced | Unpriced, item: unknown): number | null {
   const hold = "holdUsd" in quote ? quote.holdUsd : null;
   if (!isObject(item)) return hold;
@@ -505,6 +529,11 @@ function chargeOfJob(quote: Priced | Unpriced, item: unknown): number | null {
   // fal refused the input before it made a job (no request_id, and a validation error or a rejection it says so in):
   // nothing to bill. Any other reply without a job (a timeout, an unknown error) may hide one, so it stays at its hold.
   if (typeof item.request_id !== "string" && refusedInput(item)) return 0;
+  // fal made the job (its entry names it) and ended it failed. A content policy refusal is billed at the job's price,
+  // the price a completed job of that request is billed at, by the units it was priced at. Any other refusal of its
+  // input (a validation error) is $0. Any other failure stays at its hold.
+  if (typeof item.request_id === "string" && failed(item) && contentPolicy(item)) return "holdUsd" in quote ? micro(quote.unitPrice * quote.units) : null;
+  if (typeof item.request_id === "string" && failed(item) && refusedInput(item)) return 0;
   if (!("holdUsd" in quote)) return null;
   const after = item.status === "completed" ? unitsAfter(quote.unit, item.result) : undefined;
   if (after === undefined) return quote.holdUsd;
@@ -558,6 +587,56 @@ export function falKeys(run: string): McpKeys {
     back: (text) => (text.includes(mark) ? text.replace(suffix, "") : text),
   };
 }
+
+/** Where a fal job's result is filed in the run's files: evidence/fal/<request_id>.json. */
+export const FAL_RESULTS_DIR = "evidence/fal";
+/** fal's request ids: UUIDs. Only one names a file: anything else (a path, a dot name, a name past a filename's
+ *  limit, a plain name fal never gives) is never filed. */
+export const FAL_REQUEST_ID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+/** fal's tools whose answers say how a job its submit left running ended: wait_for_jobs' entries, and get_submission's
+ *  answer. */
+const ENDS_JOBS = new Set(["wait_for_jobs", "get_submission"]);
+
+/** The jobs fal's answer to `tool` says have ended (wait_for_jobs, get_submission), each by its request_id with its own
+ *  entry: the answer itself and each entry of a list in it, as falResults reads them. A job still running is left out,
+ *  and a request_id twice in one answer is read from its first ended entry. Any other tool's answer ends none. */
+export function falEnded(tool: string, reply: Record<string, unknown>): McpEnded[] {
+  if (!ENDS_JOBS.has(tool)) return [];
+  const body = bodyOf(reply);
+  if (!isObject(body)) return [];
+  const entries = [body, ...Object.values(body).flatMap((value) => (Array.isArray(value) ? value : []))];
+  const seen = new Set<string>();
+  return entries.flatMap((entry) => {
+    if (!isObject(entry) || typeof entry.request_id !== "string" || !entry.request_id || !ended(entry) || seen.has(entry.request_id)) return [];
+    seen.add(entry.request_id);
+    return [{ requestId: entry.request_id, entry }];
+  });
+}
+
+/** fal's tools whose answers carry completed jobs: run_model's one, submit_jobs' and wait_for_jobs' each. */
+const WITH_RESULTS = new Set(["run_model", "submit_jobs", "wait_for_jobs"]);
+
+/** The completed jobs of fal's answer to `tool`, each by its request_id with its `result` as fal answered it: the answer
+ *  itself (run_model), and each entry of a list in it (submit_jobs', wait_for_jobs' `jobs`). A job is completed when
+ *  fal says so (`status` "completed") and it carries a `result`. One whose request_id is not a UUID is left out, and a
+ *  request_id twice in one answer is filed from its first entry. */
+export const falResults: McpResults = {
+  dir: FAL_RESULTS_DIR,
+  of(tool, reply) {
+    if (!WITH_RESULTS.has(tool)) return [];
+    const body = bodyOf(reply);
+    if (!isObject(body)) return [];
+    const entries = [body, ...Object.values(body).flatMap((value) => (Array.isArray(value) ? value : []))];
+    const seen = new Set<string>();
+    return entries.flatMap((entry) => {
+      if (!isObject(entry) || entry.status !== "completed" || !Object.hasOwn(entry, "result")) return [];
+      const id = entry.request_id;
+      if (typeof id !== "string" || !FAL_REQUEST_ID.test(id) || seen.has(id)) return [];
+      seen.add(id);
+      return [{ name: id, value: entry.result }];
+    });
+  },
+};
 
 /** A fal server's meter: fal's unit prices read through the gateway's `ask`, kept per endpoint for PRICE_TTL_MS.
  *  `media` reads an input media file (none: such a job is unpriceable); `now`, the clock. */
@@ -650,10 +729,12 @@ export function falMeter({ media, now = Date.now }: { media?: MediaReader; now?:
     const rated = (moved ? page : scaled) + rate.perUnitUsd;
     const drift = moved ? [`(get_pricing states $${price.unitPrice}, not the $${base} its rates were decided at: held at the model page's $${page} per ${oneOf(price.unit)})`] : [];
     const words = [`fal's price for ${job.endpoint}: $${price.unitPrice} per ${oneOf(price.unit)}`, ...rate.words, ...drift, `× ${shown(units.units)} (${units.from})`].join(" ");
-    return { job, holdUsd: micro(rated * units.units), unitPrice: rated, unit: price.unit, at: price.at, words, ...(step ? { step } : {}) };
+    return { job, holdUsd: micro(rated * units.units), unitPrice: rated, units: units.units, unit: price.unit, at: price.at, words, ...(step ? { step } : {}) };
   };
   return {
     bills: falBills,
+    results: falResults,
+    ended: falEnded,
     async quote(tool, args, ask, signal): Promise<McpQuote> {
       const quotes: (Priced | Unpriced)[] = [];
       // One at a time: each endpoint's price is read once, the next job's from what the last one kept.
@@ -662,6 +743,16 @@ export function falMeter({ media, now = Date.now }: { media?: MediaReader; now?:
       const unpriced = quotes.find((quote): quote is Unpriced => "why" in quote);
       const basis = priced.length ? `${priced.map((quote) => quote.words).join("; ")}, from get_pricing at ${new Date(Math.min(...priced.map((quote) => quote.at))).toISOString()}` : "fal's price for it could not be worked out";
       const holdUsd = micro(priced.reduce((sum, quote) => sum + quote.holdUsd, 0));
+      /** Each job's own entry of `reply`: the reply itself for one job, submit_jobs' entry of its index; undefined for a
+       *  submit_jobs reply that lists no job by its index (read as one: each job at its hold). */
+      const itemsOf = (reply: Record<string, unknown>): unknown[] | undefined => {
+        const body = bodyOf(reply);
+        if (tool !== "submit_jobs") return [body];
+        // submit_jobs: each job by its own entry of the reply, matched by the index the call gave it.
+        const lists = isObject(body) ? Object.values(body).filter((value): value is Record<string, unknown>[] => Array.isArray(value) && value.length > 0 && value.every((item) => isObject(item) && Number.isInteger(item.index))) : [];
+        const items = lists[0];
+        return items ? quotes.map((quote, at) => items.find((item) => item.index === (quote.job.index ?? at)) ?? "missing") : undefined;
+      };
       return {
         holdUsd,
         basis: unpriced && priced.length ? `${basis}; not counting what could not be priced` : basis,
@@ -669,21 +760,32 @@ export function falMeter({ media, now = Date.now }: { media?: MediaReader; now?:
         chargeOf(reply) {
           // A reply lost after the call left: each job at the hold it was sent at, unknown when one had no price.
           if (!reply) return unpriced ? null : holdUsd;
-          const body = bodyOf(reply);
-          if (tool !== "submit_jobs") return chargeOfJob(quotes[0]!, body);
-          // submit_jobs: each job by its own entry of the reply, matched by the index the call gave it.
-          const lists = isObject(body) ? Object.values(body).filter((value): value is Record<string, unknown>[] => Array.isArray(value) && value.length > 0 && value.every((item) => isObject(item) && Number.isInteger(item.index))) : [];
-          const items = lists[0];
-          // A reply that lists no job by its index: read as one, each job at its hold.
+          const items = itemsOf(reply);
           if (!items) return unpriced ? null : holdUsd;
           let total = 0;
           for (const [at, quote] of quotes.entries()) {
-            const charge = chargeOfJob(quote, items.find((item) => item.index === (quote.job.index ?? at)) ?? "missing");
+            const charge = chargeOfJob(quote, items[at]);
             if (charge === null) return null;
             total += charge;
           }
           return micro(total);
         },
+        // A submit's jobs fal accepted and left running are no charge yet: each waits for the answer that says how it
+        // ended (falEnded), its hold what it is booked at if none comes. run_model answers a job ended, so only a submit
+        // can leave one open.
+        ...(tool === "submit_job" || tool === "submit_jobs"
+          ? {
+              openOf(reply): McpOpenJob[] | undefined {
+                const items = reply ? itemsOf(reply) : undefined;
+                if (!items || !items.some((item) => isObject(item) && running(item))) return undefined;
+                return quotes.map((quote, at) => {
+                  const item = items[at];
+                  if (!isObject(item) || !running(item)) return { charge: chargeOfJob(quote, item) };
+                  return { requestId: item.request_id as string, atHoldUsd: "holdUsd" in quote ? quote.holdUsd : null, chargeOf: (entry: Record<string, unknown>) => chargeOfJob(quote, entry) };
+                });
+              },
+            }
+          : {}),
       };
     },
   };

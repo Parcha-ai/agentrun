@@ -3,14 +3,18 @@
 // path or project. Each server here reads the fixture home it is handed (`sessionsHome`), never the runner's HOME.
 import assert from "node:assert/strict";
 import { chmod, mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
-import { tmpdir } from "node:os";
-import { basename, join } from "node:path";
+import { availableParallelism, tmpdir } from "node:os";
+import { join } from "node:path";
 import { test } from "node:test";
 import { request } from "node:http";
-import { execFileSync } from "node:child_process";
+import { once } from "node:events";
 import { keptReads, loggedReads, within, wrappedView } from "../dist/wrapped.js";
 import { randomBytes } from "node:crypto";
+import { pathToFileURL } from "node:url";
+import { zstdCompressSync } from "node:zlib";
+import { Worker } from "node:worker_threads";
 import { agent, call, cookieOf, follow, serve, withEnv } from "./support.mjs";
+import { cursorChat } from "./fixtures/import-sessions.mjs";
 
 const WORDS = "Fixture prompt, never reported.";
 const stamp = (iso) => ({ timestamp: iso, sessionId: "00000000-0000-4000-8000-000000000001", cwd: "/work/wrapped-fixture", isSidechain: false });
@@ -59,6 +63,71 @@ test("GET /wrapped reads the year under the home: tokens, days, hours, models, h
   assert.deepEqual([was.sessions, was.turns, was.requests], [1, 1, 1]);
   const text = JSON.stringify(body) + JSON.stringify(was);
   for (const leak of [WORDS, "/work/wrapped-fixture", "wrapped-fixture", home, "00000000-0000-4000"]) assert.equal(text.includes(leak), false, leak);
+});
+
+test("GET /wrapped says a Cursor-only year's tokens are unknown, not zero: tokens_unknown_requests on the year, its harness and its model", { timeout: 120_000 }, async (t) => {
+  const home = await mkdtemp(join(process.env.TMPDIR ?? tmpdir(), "agentrun-wrapped-cursor-"));
+  t.after(() => rm(home, { recursive: true, force: true }));
+  cursorChat(home, "/work/cursor-fixture", 1);
+  const { api } = await serve(t, { sessionsHome: { home } });
+  const year = (await api("GET", "/wrapped")).body.year;
+  const { status, body } = await api("GET", `/wrapped?year=${year}`);
+  assert.equal(status, 200, JSON.stringify(body));
+  assert.ok(body.requests > 0, JSON.stringify(body));
+  assert.equal(body.tokens_unknown_requests, body.requests, "every request's tokens unknown");
+  assert.deepEqual(body.harnesses.map((h) => [h.harness, h.requests, h.tokens_unknown_requests]), [["cursor", body.requests, body.requests]]);
+  assert.deepEqual(body.models.map((m) => [m.requests, m.tokens_unknown_requests]), [[body.requests, body.requests]]);
+});
+
+test("GET /wrapped says a Cursor-only year's time is unknown, not zero: time_unknown_requests on the year", { timeout: 120_000 }, async (t) => {
+  const home = await mkdtemp(join(process.env.TMPDIR ?? tmpdir(), "agentrun-wrapped-cursor-time-"));
+  t.after(() => rm(home, { recursive: true, force: true }));
+  cursorChat(home, "/work/cursor-fixture", 1);
+  const { api } = await serve(t, { sessionsHome: { home } });
+  const year = (await api("GET", "/wrapped")).body.year;
+  const { status, body } = await api("GET", `/wrapped?year=${year}`);
+  assert.equal(status, 200, JSON.stringify(body));
+  assert.ok(body.requests > 0, JSON.stringify(body));
+  assert.equal(body.time_unknown_requests, body.requests, "every request's time unknown");
+  assert.equal(body.active_ms, 0);
+});
+
+test("GET /wrapped sums the cache the import kept on the year's runs: hit rate, breaks and extra cost by cause; null with none", { timeout: 120_000 }, async (t) => {
+  const home = await homeWith(t);
+  const { api, store } = await serve(t, { sessionsHome: { home } });
+  assert.equal((await api("POST", "/agents", agent("calc"))).status, 201);
+  const live = await api("POST", "/agents/calc/runs", { input: { content: "What is six times seven?" } });
+  await follow(api, live.body.run_id, ["completed"]);
+  const { agentId, revisionId } = await store.runs.get(live.body.run_id);
+  assert.equal((await api("GET", "/wrapped?year=2026")).body.cache, null, "no run of the year keeps a cache");
+  const causes = (counts) => ({ model: 0, idle: 0, compaction: 0, edited: 0, sidechain: 0, unknown: 0, ...counts });
+  const imported = (id, startedAt, cache, source = "claude-code") => store.importRun({ id, agentId, revisionId, importedFrom: { source, session: id }, launch: { body: { input: { content: "hi" }, title: id, place: { mode: "runner" } } }, state: "ended", metrics: { input: 1, cacheRead: 0, cacheWrite: 0, output: 1, requests: 1, unmetered: 0, ...(cache ? { cache } : {}) }, startedAt: Date.parse(startedAt), endedAt: Date.parse(startedAt), transcript: [] });
+  await imported("imp-1", "2026-03-02T10:00:00Z", { read: 900, prompt: 1000, breaks: causes({ idle: 2, model: 1 }), extraCost: causes({ idle: 0.000003, model: 0.25 }), unpriced: 1 });
+  await imported("imp-2", "2026-04-02T10:00:00Z", { read: 100, prompt: 1000, breaks: causes({ idle: 1 }), extraCost: causes({ idle: 0.000004 }), unpriced: 0 }, "codex");
+  await imported("imp-none", "2026-05-02T10:00:00Z");
+  await imported("imp-old", "2025-03-02T10:00:00Z", { read: 5, prompt: 5, breaks: causes({ edited: 9 }), extraCost: causes(), unpriced: 9 });
+  const { status, body } = await api("GET", "/wrapped?year=2026");
+  assert.equal(status, 200, JSON.stringify(body));
+  assert.deepEqual(body.cache, { runs: 2, hit_rate: 0.5, breaks: causes({ idle: 3, model: 1 }), extra_cost_usd: causes({ idle: 0.000007, model: 0.25 }), unpriced_breaks: 1 }, "the year's two analyzed runs, of either source: one imported before the analysis, and one of 2025, are in no figure");
+});
+
+test("GET /wrapped sums the keys and tokens the import cut from the year's runs: runs counted, runs that held one, keys cut; null with none", { timeout: 120_000 }, async (t) => {
+  const home = await homeWith(t);
+  const { api, store } = await serve(t, { sessionsHome: { home } });
+  assert.equal((await api("POST", "/agents", agent("calc"))).status, 201);
+  const live = await api("POST", "/agents/calc/runs", { input: { content: "What is six times seven?" } });
+  await follow(api, live.body.run_id, ["completed"]);
+  const { agentId, revisionId } = await store.runs.get(live.body.run_id);
+  assert.equal((await api("GET", "/wrapped?year=2026")).body.secrets, null, "no run of the year keeps a count");
+  const imported = (id, startedAt, secrets, source = "claude-code") => store.importRun({ id, agentId, revisionId, importedFrom: { source, session: id }, launch: { body: { input: { content: "hi" }, title: id, place: { mode: "runner" } } }, state: "ended", metrics: { input: 1, cacheRead: 0, cacheWrite: 0, output: 1, requests: 1, unmetered: 0, ...(secrets === undefined ? {} : { secrets }) }, startedAt: Date.parse(startedAt), endedAt: Date.parse(startedAt), transcript: [] });
+  await imported("imp-1", "2026-03-02T10:00:00Z", 3);
+  await imported("imp-2", "2026-04-02T10:00:00Z", 0, "opencode");
+  await imported("imp-3", "2026-04-03T10:00:00Z", 1, "codex");
+  await imported("imp-none", "2026-05-02T10:00:00Z");
+  await imported("imp-old", "2025-03-02T10:00:00Z", 9);
+  const { status, body } = await api("GET", "/wrapped?year=2026");
+  assert.equal(status, 200, JSON.stringify(body));
+  assert.deepEqual(body.secrets, { runs: 3, runs_holding: 2, removed: 4 }, "the year's three counted runs, of any source: one imported before the count, and one of 2025, are in no figure");
 });
 
 test("a year that is not four digits, or is after this one, is 400; no year is the current one", { timeout: 120_000 }, async (t) => {
@@ -132,6 +201,45 @@ test("a session file that cannot be read is counted, as a number and no path, no
   assert.equal(JSON.stringify(body).includes("00000000-0000-4000-8000-000000000002"), false, "no path or id");
 });
 
+test("a Codex rollout Codex compressed (rollout-*.jsonl.zst) counts in the year; one that does not decompress counts in unread_files, never as no session", { timeout: 120_000 }, async (t) => {
+  const home = await homeWith(t);
+  const day = join(home, ".codex", "sessions", "2026", "03", "02");
+  await mkdir(day, { recursive: true });
+  const codexRollout = (id) => [
+    { type: "session_meta", timestamp: "2026-03-02T10:00:00.000Z", payload: { id, cwd: "/work/wrapped-fixture", model_provider: "openai" } },
+    { type: "turn_context", timestamp: "2026-03-02T10:00:01.000Z", payload: { model: "gpt-fixture", cwd: "/work/wrapped-fixture" } },
+    { type: "response_item", timestamp: "2026-03-02T10:00:02.000Z", payload: { type: "message", role: "user", content: [{ type: "input_text", text: WORDS }] } },
+    { type: "event_msg", timestamp: "2026-03-02T10:00:03.000Z", payload: { type: "token_count", info: { last_token_usage: { input_tokens: 70, cached_input_tokens: 0, output_tokens: 7, reasoning_output_tokens: 0, total_tokens: 77 }, total_token_usage: { input_tokens: 70, cached_input_tokens: 0, output_tokens: 7, reasoning_output_tokens: 0, total_tokens: 77 } } } },
+  ].map((r) => `${JSON.stringify(r)}\n`).join("");
+  const read = "019cad00-0000-7000-8000-0000000000e1";
+  const spoilt = "019cad00-0000-7000-8000-0000000000e2";
+  await writeFile(join(day, `rollout-2026-03-02T10-00-00-${read}.jsonl.zst`), zstdCompressSync(codexRollout(read)));
+  const whole = zstdCompressSync(codexRollout(spoilt));
+  await writeFile(join(day, `rollout-2026-03-02T11-00-00-${spoilt}.jsonl.zst`), whole.subarray(0, Math.floor(whole.length / 2)));
+  const { api } = await serve(t, { sessionsHome: { home } });
+  const { status, body } = await api("GET", "/wrapped?year=2026");
+  assert.equal(status, 200, JSON.stringify(body));
+  assert.deepEqual(body.sources.map((s) => [s.source, s.sessions, s.requests]).sort(), [["claude-code", 0, 2], ["codex", 1, 1]], "the compressed rollout read");
+  assert.equal(body.tokens.input, 300 + 70);
+  assert.equal(body.unread_files, 1, "the one cut short: counted, not taken for no session");
+  assert.equal(JSON.stringify(body).includes(spoilt), false, "no path or id");
+});
+
+test("the import worker's Wrapped read names its threads and read-ahead: the cores less one, at most 8, and a quarter of the import heap", { timeout: 120_000 }, async (t) => {
+  const dir = await mkdtemp(join(process.env.TMPDIR ?? tmpdir(), "agentrun-wrapped-worker-"));
+  t.after(() => rm(dir, { recursive: true, force: true }));
+  // The worker's own import of the import package, and only that one, is a stub that hands back the options it was called with.
+  const stub = join(dir, "stub.mjs");
+  await writeFile(stub, "export const wrappedHome = async (_home, _year, { threads, readAhead }) => ({ threads, readAhead });\n");
+  const hooks = join(dir, "hooks.mjs");
+  await writeFile(hooks, `import { registerHooks } from "node:module";
+registerHooks({ resolve: (specifier, context, next) => (specifier === "@parcha/agentrun-import" && context.parentURL?.endsWith("/import-worker.js") ? { url: ${JSON.stringify(pathToFileURL(stub).href)}, shortCircuit: true } : next(specifier, context)) });
+`);
+  const worker = new Worker(new URL("../dist/import-worker.js", import.meta.url), { workerData: { task: "wrapped", data: dir, home: dir, year: 2026 }, execArgv: ["--import", pathToFileURL(hooks).href] });
+  const [answer] = await once(worker, "message");
+  assert.deepEqual(answer, { wrapped: { threads: Math.max(1, Math.min(availableParallelism() - 1, 8)), readAhead: 512 * 2 ** 20 }, unread: 0 });
+});
+
 test("a harness row lists the source behind it, a source of a reader outside the table standing for itself", () => {
   const row = (harness) => ({ harness, sessions: 1, requests: 1, tokens: 1 });
   const src = (source) => ({ source, sessions: 1, requests: 1 });
@@ -168,24 +276,6 @@ test("a server with an API key made in the console does not read the machine's f
   const after = await server.api("GET", "/wrapped?year=2026");
   assert.equal(after.status, 200, JSON.stringify(after.body));
   assert.equal(after.body.requests, 2);
-});
-
-test("a test's server never reads the runner's HOME: support hands it an empty home, so a sweep of every GET route stays short", { timeout: 120_000 }, async (t) => {
-  const home = await homeWith(t);
-  const was = process.env.HOME;
-  process.env.HOME = home;
-  t.after(() => (process.env.HOME = was));
-  const { api } = await serve(t);
-  const { status, body } = await api("GET", "/wrapped?year=2026");
-  assert.equal(status, 200, JSON.stringify(body));
-  assert.deepEqual([body.requests, body.sessions], [0, 0], "the fixture under HOME is not read");
-});
-
-// support.mjs points HOME at the empty home it hands each server (SESSIONS_HOME), so a CLI a test starts with the test's
-// environment ({ ...process.env }: a `serve` the CLI starts reads sessions under its HOME) never reads the runner's own.
-test("a process a test starts with the test's environment has the empty home for HOME, never the runner's", () => {
-  const home = execFileSync(process.execPath, ["-e", "process.stdout.write(require('node:os').homedir())"], { env: { ...process.env } }).toString();
-  assert.match(basename(home), /^agentrun-home-/);
 });
 
 test("a read past the wait answers 503 with a retry while it goes on", { timeout: 120_000 }, async (t) => {

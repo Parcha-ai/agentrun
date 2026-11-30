@@ -74,6 +74,9 @@ export interface ComputerRoutesOptions {
   /** This server's folder mode, or how to read it at each call (folderModeOf: the Archil settings, the environment's or the saved row), so turning
    *  Archil on or off takes effect without building the routes again. */
   readonly mode: FolderMode | (() => FolderMode | Promise<FolderMode>);
+  /** In Mode 2, this server's Archil region where it has no serverless exec (archil-settings.ts noExecRegionOf), read
+   *  at each call as `mode` is: a choice with no computer that mounts the folder has no shell then. Absent: none. */
+  readonly noExec?: () => Promise<string | undefined>;
   /** Why this machine cannot run a provider's computers, by its id (hostCommandRefusals at the server's start): the
    *  provider is not ready, and a claim of it is refused, in these words. Absent: every provider can run here. */
   readonly hostWhy?: Readonly<Record<string, string>>;
@@ -237,11 +240,12 @@ export function createComputerRoutes(options: ComputerRoutesOptions) {
     said.up ? undefined : said.absent ? noDockerWords(kind, kinds.PROVIDERS, mode === "disk" ? 2 : 1) : said.reason;
 
   /** Each kind, whether this server offers it and why not, the capability groups and tools it brings, and each provider
-   *  that serves it, with its keys (saved or not, never a value) and whether a run could have it now. */
-  async function view(): Promise<{ kinds: KindView[]; paired: PairedView[] }> {
+   *  that serves it, with its keys (saved or not, never a value) and whether a run could have it now. `scoped`: the view
+   *  of a request in a workspace, which never sees the operator's paired computers. */
+  async function view({ scoped = false }: { scoped?: boolean } = {}): Promise<{ kinds: KindView[]; paired: PairedView[] }> {
     const mode = await modeNow();
     // The paired computers, each one more provider of its kind; one not attached now is not ready, saying so.
-    const rows = options.paired ? await options.paired.rows() : [];
+    const rows = options.paired && !scoped ? await options.paired.rows() : [];
     const listed = withPaired(options.kinds, rows);
     const relays = await relaysNow();
     const paired = await Promise.all(rows.map((row) => options.paired!.viewOf(row, listed.PROVIDERS.find((provider) => provider.id === row.id)?.kinds ?? [], runsRefused({ id: row.id, label: row.name }, relays, true))));
@@ -255,7 +259,8 @@ export function createComputerRoutes(options: ComputerRoutesOptions) {
     // Each provider as this server has it: the mounts its saved keys turn on, whether this server names its image, and no
     // Archil mount where its settings make its machines dial this server.
     const kinds = { ...listed, PROVIDERS: listed.PROVIDERS.map((provider) => entryHere(provider, (name) => saved.has(name) || envValue(env, name) !== undefined, settingOptions(provider.id, settings, keyTable))) };
-    const choice = (setting: ComputerSetting): ShellChoice => shellChoiceOf(setting, mode === "disk" ? 2 : 1, kinds);
+    const noExec = mode === "disk" ? await options.noExec?.() : undefined;
+    const choice = (setting: ComputerSetting): ShellChoice => shellChoiceOf(setting, mode === "disk" ? 2 : 1, kinds, noExec);
     // The run's folder a computer of this choice holds, by the rule the claim picks it by, over the same providers.
     const folderOf = (setting: ComputerSetting): MountKind | null => runFolderOf(setting, mode === "disk" ? 2 : 1, kinds) ?? null;
     // Under this server's AGENTRUN_BOX_ALLOW none, a computer that needs a network is refused at a
@@ -405,9 +410,9 @@ const noProvider = (id: string | undefined): ApiError => new ApiError("not_found
 
 /** One of Settings → Computers' routes at its handler, as serve's dispatch calls it: its answer (sent 200), or its refusal
  *  as an ApiError (sent with its status): an unknown provider is not_found; a key save's body that is not an object of
- *  names, or a name the provider does not take, is input_invalid with its fields. */
-export async function settingsComputerRoute(routes: ComputerRoutes, name: string, request: { readonly provider?: string; readonly body?: unknown; readonly signal?: AbortSignal }): Promise<unknown> {
-  if (name === "listComputers") return routes.view();
+ *  names, or a name the provider does not take, is input_invalid with its fields. `scoped`: a request in a workspace. */
+export async function settingsComputerRoute(routes: ComputerRoutes, name: string, request: { readonly provider?: string; readonly body?: unknown; readonly signal?: AbortSignal; readonly scoped?: boolean }): Promise<unknown> {
+  if (name === "listComputers") return routes.view({ scoped: request.scoped === true });
   if (name === "saveComputerKeys") {
     const { body } = request;
     if (typeof body !== "object" || body === null || Array.isArray(body)) throw new ApiError("input_invalid", "the body is a JSON object of the provider's key names, each a string, or null to remove it");
@@ -434,7 +439,8 @@ export async function settingsComputerRoute(routes: ComputerRoutes, name: string
   throw new ApiError("not_found", `no computer route ${name}`);
 }
 
-/** capabilities.computers: the kinds this server offers now, in the registry's order. */
-export async function computerCapabilities(routes: ComputerRoutes): Promise<{ kinds: ComputerKind[] }> {
-  return { kinds: (await routes.view()).kinds.filter((kind) => kind.offered).map((kind) => kind.kind) };
+/** capabilities.computers: the kinds this server offers now, in the registry's order. `scoped`: a request in a workspace,
+ *  whose count leaves out the paired computers (view). */
+export async function computerCapabilities(routes: ComputerRoutes, { scoped = false }: { scoped?: boolean } = {}): Promise<{ kinds: ComputerKind[] }> {
+  return { kinds: (await routes.view({ scoped })).kinds.filter((kind) => kind.offered).map((kind) => kind.kind) };
 }

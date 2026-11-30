@@ -51,6 +51,8 @@ export interface LocalMachineOptions {
    *  runs on a person's own login (login.ts): the machine then starts no proxy, and holds no model URL or key. */
   proxy?: {
     hooks: ModelProxyHooks;
+    /** The session's turn budget (ResultBudget.turn), which the proxy opens with each answer's facts. */
+    turn?: ModelProxyOptions["turn"];
     tools: readonly string[];
     /** The CLI's own tools the session has (`Skill`, with skills; `WebSearch`), offered beside its tools. */
     builtins?: readonly string[];
@@ -70,6 +72,8 @@ export interface LocalMachineOptions {
     headers?: ModelProxyOptions["headers"];
     log?: ModelProxyOptions["log"];
     fetch?: typeof fetch;
+    /** How long the provider may send nothing on a request before the proxy stops it (ModelProxyOptions.stallMs). */
+    stallMs?: number;
   };
   /** For tests: the process environment the allowlist reads. Default `process.env`. */
   env?: Readonly<Record<string, string | undefined>>;
@@ -200,14 +204,18 @@ export function localMachine(options: LocalMachineOptions): AcquireMachine {
         onThinkingDisabled: ({ model: main }) => po.log?.("claude-agent: thinking.disabled", { model: main }),
       }),
       hooks: po.hooks,
+      ...(po.turn ? { turn: po.turn } : {}),
       model: route.models.model,
       origin: route.target,
       credential: async () => (await route.credential()) ?? "",
       ...(po.price ? { price: withWebSearches(po.price) } : {}),
       ...(po.headers ? { headers: po.headers } : {}),
       ...(po.log ? { log: po.log } : {}),
+      ...(po.stallMs !== undefined ? { stallMs: po.stallMs } : {}),
       // The provider stopped the turn's answer on its content filter: no retry of it can pass, so the turn ends at once.
       onFiltered: (message) => ctx.halt?.(new Error(message)),
+      // The proxy stopped a request the provider sent nothing on for its stall bound: the turn ends in its words.
+      onFinal: (message) => ctx.halt?.(new Error(message)),
       onResponse: ({ path, status }) => {
         if (path !== "/v1/messages/count_tokens" || counted) return;
         counted = true;

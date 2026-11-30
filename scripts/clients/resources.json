@@ -19,6 +19,7 @@
     "deleteHomeFile": "path"
   },
   "omit": {
+    "getCaller": "`agentrun whoami` reads it once both backends serve it (capabilities features.caller); until then whoami checks the key on the agents list, and no command or client method of its own is made.",
     "getAuthSession": "The console reads it for its own browser: whether it is signed in and may save a secret. With the token, the CLI's only credential, it says only that the token can't.",
     "approveLearningFile": "It takes the owner's password session in the console; the server refuses every token on it.",
     "answerApproval": "Only the owner's password session answers a tool call's approval, on the console's own origin; the server refuses every token on it.",
@@ -49,6 +50,7 @@
     "listRuns": ["agents", "runs"],
     "listRevisions": ["revisions", "list"],
     "getAgentPackage": ["agents", "package"],
+    "getRevisionSkills": ["revisions", "skills"],
     "setCurrent": ["revisions", "set-current"],
     "validateWorkflow": ["workflows", "validate"],
     "createRun": ["runs", "start"],
@@ -81,6 +83,7 @@
     "getRunGraph": ["runs", "graph"],
     "getRunTrace": ["runs", "trace"],
     "getRunUsage": ["runs", "usage"],
+    "getRunExport": ["runs", "export"],
     "listRunFiles": ["runs", "files"],
     "readRunFile": ["runs", "read-file"],
     "getRunLearning": ["runs", "learning"],

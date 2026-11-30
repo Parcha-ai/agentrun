@@ -17,11 +17,11 @@ import type { KindCapabilities } from "../kinds.js";
 import { type ComputerSettingKind, SETTING_KIND_NAMES } from "../setting-kinds.js";
 import type { MachineHost } from "../host.js";
 import { browserCases, casesFor, conformanceCases } from "./cases/index.js";
-import { checkExecStream, DEFAULT_LONG_MS, formatExecStream, QUICK_LONG_MS } from "./exec-stream.js";
+import { checkExecStream, DEFAULT_LONG_MS, type ExecStreamOptions, formatExecStream, QUICK_LONG_MS } from "./exec-stream.js";
 import { kindRunProblem } from "./kind.js";
 import type { CdpDialer } from "./cdp.js";
 import { formatReport } from "./report.js";
-import { runConformance } from "./runner.js";
+import { RUN_ID, runConformance } from "./runner.js";
 import { formatTti, measureTti } from "./tti.js";
 import type { Case, CaseResult, Clock, ConformanceOptions } from "./types.js";
 
@@ -51,12 +51,17 @@ export interface CliIo {
 	 * is given them, but the env, as create()'s options. A test gives a fake SDK or a shorter bound through it.
 	 */
 	providerOptions?: { env?: ProviderEnv } & Record<string, unknown>;
+	/**
+	 * --exec-stream's bounds, over its defaults (each named in ExecStreamOptions; longMs over --quick's too). A test gives
+	 * shorter ones, so a pre-check of a good exec does not sit out the 10 s stdout is left unread.
+	 */
+	execStreamBounds?: Pick<ExecStreamOptions, "longMs" | "stepMs" | "largeBytes" | "largeMs" | "unreadMs">;
 	/** The clock the run reads, a TTI run's times among it; default the wall clock. A test gives one it moves. */
 	clock?: Clock;
 }
 
-const USAGE = `usage: pnpm --filter @parcha/agentrun-computer run conformance --provider ${providerIds.join("|")}|<module.js> [--image <image>] [--only <group|case>,... | --kind <kind>] [--fixture <path>] [--gpu <type>[:<count>]] [--long] [--concurrency <n>] [--json]
-       pnpm --filter @parcha/agentrun-computer run conformance --provider <id>|<module.js> [--image <image>] --tti <n> [--burst <n>] [--json]
+const USAGE = `usage: pnpm --filter @parcha/agentrun-computer run conformance --provider ${providerIds.join("|")}|<module.js> [--image <image>] [--only <group|case>,... | --kind <kind>] [--fixture <path>] [--gpu <type>[:<count>]] [--long] [--concurrency <n>] [--run <id>] [--json]
+       pnpm --filter @parcha/agentrun-computer run conformance --provider <id>|<module.js> [--image <image>] --tti <n> [--burst <n>] [--run <id>] [--json]
   --provider  a computer in the registry (${providerIds.join(", ")}), or a module path: a provider file that exports
               create(options), or a conformance module that exports createProvider() (and, for the drift case,
               createDriftedProvider(); for the mount cases, mountFor(kind), a fresh run folder for that mount kind)
@@ -75,12 +80,15 @@ const USAGE = `usage: pnpm --filter @parcha/agentrun-computer run conformance --
   --concurrency
               the most computers alive at once, for a plan that keeps fewer (default no cap; the report says the
               run's peak). The run's computer makes way for a case's own; a case that needs more fails
+  --run       the run's id, the one the live sweep's --before printed: every computer of the run carries it, and
+              that sweep's --after deletes the run's computers and no other run's (default a fresh id). Two
+              processes may share one: each run's own end-of-run sweep deletes only its own computers
   --json      print the report as JSON
   --tti <n> [--burst <n>]
               time to interactive instead of the suite: n computers one at a time, then (--burst) n all at once,
               each timed from its create call to its first command's answer and deleted after; median, p95, p99,
-              success rate and ComputeSDK's score per shape. Either flag alone runs that shape alone; with --image
-              and --json only. Exits 0 when every computer came up and nothing was left, else 1
+              success rate and ComputeSDK's score per shape. Either flag alone runs that shape alone; with --image,
+              --run and --json only. Exits 0 when every computer came up and nothing was left, else 1
   --exec-stream --machine <id> [--quick]
               the exec pre-check, alone: the module's createHost() and host.exec, nothing else, on a machine you made
               by hand. Text of every kind both ways, 8 MiB by sha256, output and stdin while the process runs, stdin while
@@ -105,6 +113,8 @@ interface Args {
 	long?: true;
 	/** --concurrency: the most computers alive at once. */
 	concurrency?: number;
+	/** --run: the run's id, the one the live sweep's --before minted. */
+	run?: string;
 	/** --exec-stream's machine: the pre-check runs alone on it. */
 	execStream?: { machine: string; quick: boolean };
 	/** --tti: computers timed one at a time. */
@@ -155,7 +165,11 @@ function parse(argv: string[], cases: Case[]): Args {
 		else if (flag === "--concurrency") args.concurrency = computersOf(flag, value());
 		else if (flag === "--tti") args.tti = computersOf(flag, value());
 		else if (flag === "--burst") args.burst = computersOf(flag, value());
-		else if (flag === "--exec-stream") execStream = true;
+		else if (flag === "--run") {
+			const given = value();
+			if (!RUN_ID.test(given)) throw new Usage(`--run: ${JSON.stringify(given)} is not a run id the live sweep's --before mints (12 hex characters)`);
+			args.run = given;
+		} else if (flag === "--exec-stream") execStream = true;
 		else if (flag === "--machine") machine = value();
 		else if (flag === "--quick") quick = true;
 		else if (flag === "--json") args.json = true;
@@ -166,13 +180,14 @@ function parse(argv: string[], cases: Case[]): Args {
 	if (args.provider === undefined) throw new Usage("--provider is required");
 	if (execStream) {
 		if (machine === undefined) throw new Usage("--exec-stream needs --machine <id>, a machine you made by hand");
-		const others = (["image", "only", "kind", "fixture", "gpu", "long", "concurrency", "tti", "burst"] as const).filter((name) => args[name] !== undefined);
+		const others = (["image", "only", "kind", "fixture", "gpu", "long", "concurrency", "run", "tti", "burst"] as const).filter((name) => args[name] !== undefined);
 		if (others.length > 0) throw new Usage(`--exec-stream runs alone: drop ${others.map((name) => `--${name}`).join(", ")}`);
 		return { provider: args.provider, execStream: { machine, quick }, json: args.json, help: false };
 	}
 	if (machine !== undefined || quick) throw new Usage(`${machine !== undefined ? "--machine" : "--quick"} goes with --exec-stream`);
 	if (args.tti !== undefined || args.burst !== undefined) {
 		// The suite's flags shape its cases; a TTI run has its own, and --burst is its own count of computers at once.
+		// --run stays: a TTI run's computers carry the live sweep's id like the suite's, so its --after finds them.
 		const others = (["only", "kind", "fixture", "gpu", "long", "concurrency"] as const).filter((name) => args[name] !== undefined);
 		if (others.length > 0) throw new Usage(`--tti and --burst measure time to the first command alone: drop ${others.map((name) => `--${name}`).join(", ")}`);
 		return {
@@ -180,6 +195,7 @@ function parse(argv: string[], cases: Case[]): Args {
 			...(args.image === undefined ? {} : { image: args.image }),
 			...(args.tti === undefined ? {} : { tti: args.tti }),
 			...(args.burst === undefined ? {} : { burst: args.burst }),
+			...(args.run ? { run: args.run } : {}),
 			json: args.json,
 			help: false,
 		};
@@ -200,6 +216,7 @@ function parse(argv: string[], cases: Case[]): Args {
 		...(args.gpu ? { gpu: args.gpu } : {}),
 		...(args.long ? { long: args.long } : {}),
 		...(args.concurrency ? { concurrency: args.concurrency } : {}),
+		...(args.run ? { run: args.run } : {}),
 		json: args.json,
 		help: false,
 	};
@@ -222,6 +239,8 @@ interface Target {
 	image?: string;
 	/** The module's notes for the report. */
 	notes?: string[];
+	/** The module's clock: conformanceClock. */
+	clock?: Clock;
 }
 
 /** A bare name, which is an id; a module path has a slash or an extension. */
@@ -303,7 +322,8 @@ export function plantSecrets(names: readonly string[]): { values: string[]; secr
 /**
  * The provider a conformance module makes, its drifted twin and its run folders (mountFor) when it offers them, and what
  * it says of its run: conformanceImage(), the image when --image names none (asked only then: a module's may make or
- * register its image, so it is given the run's signal), and conformanceNotes, strings for the report.
+ * register its image, so it is given the run's signal), conformanceNotes, strings for the report, and
+ * conformanceClock, the clock its provider's timers run on.
  */
 async function load(label: string, module: Partial<ConformanceModule>, options: object, { imageNamed, signal }: { imageNamed: boolean; signal?: AbortSignal }, declared?: readonly KindCapabilities[]): Promise<Target> {
 	const { createProvider, createDriftedProvider, conformanceImage, mountFor, dialKit } = module;
@@ -339,6 +359,12 @@ async function load(label: string, module: Partial<ConformanceModule>, options: 
 		if (!Array.isArray(notes) || !notes.every((note) => typeof note === "string")) throw new Usage(`${label}: conformanceNotes is not an array of strings`);
 		target.notes = notes;
 	}
+	const clock: unknown = module.conformanceClock;
+	if (clock !== undefined) {
+		const { now, sleep } = (clock ?? {}) as Partial<Clock>;
+		if (typeof now !== "function" || typeof sleep !== "function") throw new Usage(`${label}: conformanceClock is not a clock: it has no now() and sleep(ms)`);
+		target.clock = clock as Clock;
+	}
 	return target;
 }
 
@@ -367,6 +393,7 @@ async function execStreamMain(name: string, { machine, quick }: { machine: strin
 	}
 	const report = await checkExecStream(host, machine, {
 		longMs: quick ? QUICK_LONG_MS : DEFAULT_LONG_MS,
+		...io.execStreamBounds,
 		...(signal ? { signal } : {}),
 		...(progress ? { onCheck: (check) => stderr.write(`${check.status === "pass" ? "✓" : "✗"} ${check.id}\n`) } : {}),
 	});
@@ -405,15 +432,18 @@ export async function main(argv: string[], io: CliIo = {}): Promise<number> {
 		}
 		return 1;
 	}
+	// The test's clock, else the module's, else the runner's wall clock.
+	const clock = io.clock ?? target.clock;
 	const onResult = progress ? (r: CaseResult) => stderr.write(`${r.status === "pass" ? "✓" : r.status === "fail" ? "✗" : "-"} ${r.id}\n`) : undefined;
 	if (args.tti !== undefined || args.burst !== undefined) {
 		const report = await measureTti(target.provider, {
 			image: args.image ?? target.image ?? DEFAULT_IMAGE,
 			iterations: args.tti ?? 0,
 			burst: args.burst ?? 0,
+			...(args.run ? { run: args.run } : {}),
 			...(target.notes && target.notes.length > 0 ? { notes: target.notes } : {}),
 			...(signal ? { signal } : {}),
-			...(io.clock ? { clock: io.clock } : {}),
+			...(clock ? { clock } : {}),
 			...(onResult ? { onResult } : {}),
 		});
 		if (providerNotes.length > 0) report.providerNotes = providerNotes;
@@ -431,6 +461,7 @@ export async function main(argv: string[], io: CliIo = {}): Promise<number> {
 		...(args.gpu ? { gpu: args.gpu } : {}),
 		...(args.long ? { long: true } : {}),
 		...(args.concurrency ? { concurrency: args.concurrency } : {}),
+		...(args.run ? { run: args.run } : {}),
 		...(signal ? { signal } : {}),
 		...(target.drifted ? { drifted: target.drifted } : {}),
 		...(target.declared ? { declared: target.declared } : {}),
@@ -439,7 +470,7 @@ export async function main(argv: string[], io: CliIo = {}): Promise<number> {
 		...(target.dial ? { dial: target.dial } : {}),
 		...(onResult ? { onResult } : {}),
 		...(io.cdp ? { cdp: io.cdp } : {}),
-		...(io.clock ? { clock: io.clock } : {}),
+		...(clock ? { clock } : {}),
 	});
 	if (providerNotes.length > 0) report.providerNotes = providerNotes;
 	await write(stdout, args.json ? `${JSON.stringify(report, null, 2)}\n` : formatReport(report));

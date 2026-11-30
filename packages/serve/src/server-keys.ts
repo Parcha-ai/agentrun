@@ -12,9 +12,10 @@ export type Unreadable = (typeof UNREADABLE)[number];
 /** A sealed row opened now, or why not. */
 export type Opened = { value: string } | { unreadable: Unreadable };
 /** Why a saved harness key (harness-keys.ts) is not one its recipe's runs get, so it is entered again: saved for another
- *  recipe file of its id (`recipe_changed`; or bound to none), or one of UNREADABLE. Here, beside UNREADABLE, so the API
- *  document reads it without loading the keys layer. */
-export const HARNESS_KEY_REENTER = ["recipe_changed", ...UNREADABLE] as const;
+ *  recipe file of its id (`recipe_changed`), bound to none (`not_bound`: saved before keys were bound, or its binding
+ *  write was cut off), or one of UNREADABLE. Here, beside UNREADABLE, so the API document reads it without loading the
+ *  keys layer. */
+export const HARNESS_KEY_REENTER = ["recipe_changed", "not_bound", ...UNREADABLE] as const;
 
 /** The fingerprint of a seal key: an HMAC of a fixed label under it, stable across restarts, so a value whose fingerprint
  *  no longer matches was sealed under another key (seal_key_changed), told apart from one that is simply damaged. No
@@ -35,6 +36,17 @@ export function openSealed(sealKey: Buffer, name: string, sealed: Uint8Array, fp
 /** Saves `value` sealed under `name` (e.g. a model provider's key, or an account key like "archil.api_key"). */
 export async function putSealedKey(store: { sealedKeys: Pick<SealedKeys, "put"> }, sealKey: Buffer, name: string, value: string): Promise<void> {
   await store.sealedKeys.put(name, sealColumn(sealKey, sealedAt.sealedKey(name), value));
+}
+
+/** The value kept under `name`, opened now: the one saved there that opens under `sealKey`, else `value`, saved so that of
+ *  writers racing on the row one's is kept and every one reads it back. A row that does not open (sealed under another
+ *  key, or damaged) is replaced only while it holds the bytes read. Undefined only when the row still does not open. */
+export async function keepSealedKey(store: { sealedKeys: Pick<SealedKeys, "get" | "putIfAbsent" | "replaceIf"> }, sealKey: Buffer, name: string, value: string): Promise<string | undefined> {
+  const was = await store.sealedKeys.get(name);
+  const sealed = sealColumn(sealKey, sealedAt.sealedKey(name), value);
+  if (was === undefined) await store.sealedKeys.putIfAbsent(name, sealed);
+  else if (!("value" in openSealed(sealKey, name, was, undefined))) await store.sealedKeys.replaceIf(name, was, sealed);
+  return getSealedKey(store, sealKey, name);
 }
 
 /** The value saved under `name`, opened now; undefined with none saved, or one that does not open under this seal key

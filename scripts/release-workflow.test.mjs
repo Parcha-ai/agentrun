@@ -25,7 +25,7 @@ test('a gate job checks the tag and its CI run before anything else starts', () 
   assert.equal(gate.needs, undefined, 'the first job');
   assert.equal(gate.environment, undefined, 'no approval: it publishes nothing and holds no secret');
   assert.equal(gate.if, publish.if, 'where the release runs, and nowhere else');
-  assert.deepEqual(gate.permissions, { contents: 'read', actions: 'read' }, 'reads the CI run, writes nothing');
+  assert.deepEqual(gate.permissions, { contents: 'read', actions: 'read', 'pull-requests': 'read' }, 'reads the CI run and the release pull request, writes nothing');
   pinned(gate.steps);
   const at = pattern => gate.steps.findIndex(step => pattern.test(step.run ?? step.uses ?? ''));
   assert.equal(at(/\[\[ "\$RELEASE_TAG" =~ \^v\[0-9\]\+\\\.\[0-9\]\+\\\.\[0-9\]\+-beta\\\.\[0-9\]\+\$ \]\]/), 0, 'first, the tag is a beta tag');
@@ -40,6 +40,11 @@ test('a gate job checks the tag and its CI run before anything else starts', () 
   assert.ok(version, 'the tag is newer than what is out, and is the version its manifests say');
   assert.equal(version.env.GH_TOKEN, '${{ github.token }}', 'it reads the repository\'s releases');
   assert.ok(at(/^actions\/setup-node@/) < at(/^node scripts\/release-version\.mjs/), 'with the pinned Node');
+  const gated = gate.steps[at(/^node scripts\/release-gated-cut\.mjs --tag "\$RELEASE_TAG"$/)];
+  assert.ok(gated, 'the tag is the tree the release gate ran on');
+  assert.equal(gated.env.GH_TOKEN, '${{ github.token }}', 'it reads the release pull request\'s "Gated cut:" line');
+  assert.equal(checkout.with['fetch-depth'], 0, 'with the history under the tag, to name the commits the gate never saw');
+  assert.equal(checkout.with['persist-credentials'], false);
 });
 
 // Every job a job waits for, and every job those wait for.
@@ -50,6 +55,30 @@ test('every other job starts after the gate, and the jobs npm-release holds all 
   const held = Object.keys(jobs).filter(name => jobs[name].environment === 'npm-release').sort();
   assert.deepEqual(held, ['box', 'publish', 'pypi'], 'the jobs that publish or read the release environment\'s secret');
   for (const name of held) assert.deepEqual(needs(name), ['gate'], `${name} waits for nothing but the gate, so it asks for approval with the others`);
+});
+
+// A launcher held off `latest` for hosted is still published, by the publish step, at the `next` dist-tag
+// (release-publish-step.test.mjs runs the step). No later job publishes it and no second approval is asked: the workflow can't
+// move `latest` afterwards anyway, since a trusted publisher can't run `npm dist-tag`.
+test('the publish job publishes everything, the launcher at next while hosted is below its floor: no job after it publishes to npm, and the fresh install covers every package', () => {
+  const { publish } = jobs;
+  assert.deepEqual(Object.keys(jobs), ['gate', 'publish', 'pypi', 'pypi-watchdog', 'image', 'image-release', 'box', 'chart', 'chart-public', 'github-release', 'website'], 'the jobs of the release');
+  const writesNpm = Object.keys(jobs).filter(name => (jobs[name].steps ?? []).some(step => /\bnpm (publish|dist-tag)\b/.test(step.run ?? '')));
+  assert.deepEqual(writesNpm, ['publish'], 'publish alone writes to npm');
+  assert.equal(publish.outputs, undefined, 'publish hands nothing on: nothing is left for a later job');
+  const step = name => publish.steps.find(step => step.name === name);
+  const fresh = step('Verify a fresh installation from the registry');
+  assert.equal(fresh.run, 'node scripts/verify-published.mjs --package all', 'every package, the launcher at its exact version among them');
+  assert.equal(fresh.env, undefined);
+  const { run } = step('Publish exact verified archives in dependency order');
+  assert.match(run, /\n\s*tag=next\n/, 'a held launcher goes out at next');
+  assert.match(run, /\n\s*tag=latest\n/, 'any other package as latest');
+  assert.equal(run.split('\n').filter(line => /^\s*(if !\s*)?npm publish\b/.test(line)).length, 1, 'one publish command, for every package');
+  assert.match(run, /npm publish "\.release\/packages\/\$archive" --ignore-scripts --access public --tag "\$tag" --provenance --registry=https:\/\/registry\.npmjs\.org\//, 'the same flags either way');
+  assert.doesNotMatch(run, /^\s*(if !\s*)?npm dist-tag\b/m, 'and never a dist-tag command');
+  const { env } = jobs['pypi-watchdog'].steps.find(step => step.env?.NPM_JOBS);
+  assert.equal(env.NPM_JOBS, 'publish');
+  assert.equal(env.OTHER_JOBS, 'gate publish box image image-release chart chart-public');
 });
 
 test('the server image is built natively per architecture from the start, pushed by digest alone, and tagged only after the approved publish passes', () => {
@@ -132,11 +161,19 @@ const stepAt = (job, pattern) => jobs[job].steps.findIndex(step => pattern.test(
 test('the publish job keeps the changelog its fold wrote, right after the fold, for the release notes', () => {
   const fold = stepAt('publish', /^node scripts\/changes\.mjs --fold "\$\{RELEASE_TAG#v\}"$/);
   const kept = jobs.publish.steps[fold + 1];
-  assert.match(kept.uses, /^actions\/upload-artifact@[0-9a-f]{40}$/, 'the next step, before anything is installed or built; pinned by commit');
+  assert.match(kept.uses, /^actions\/upload-artifact@[0-9a-f]{40}$/, 'the next step; pinned by commit');
   assert.equal(kept.with.name, 'release-changelog');
   assert.equal(kept.with.path, 'CHANGELOG.md');
   assert.equal(kept.with['if-no-files-found'], 'error');
   assert.equal(kept.with.overwrite, true, 'a re-run of publish keeps its own fold');
+});
+
+test('the publish job folds the changelog fragments the tag carries only after computerd is built, and the fold is there', () => {
+  const built = stepAt('publish', /^pnpm --filter @parcha\/agentrun-computer run build:daemon$/);
+  const fold = stepAt('publish', /^node scripts\/changes\.mjs --fold "\$\{RELEASE_TAG#v\}"$/);
+  assert.ok(built >= 0, 'publish builds the daemon');
+  assert.ok(fold >= 0, 'publish folds the fragments');
+  assert.ok(built < fold, 'the daemon is built from the tag as it is, before the fold edits the tree');
 });
 
 test('the GitHub release is published once every publish job passed, from the folded changelog, by the only job that may write the repository', () => {
@@ -167,9 +204,19 @@ test('the GitHub release is published once every publish job passed, from the fo
   assert.doesNotMatch(raw, /gh release create|git tag|git push/, 'nothing creates or moves a tag');
 });
 
-test('the release posts nowhere on its own: no job reads a Slack secret or variable', () => {
+test('the release reads no Slack secrets or variables', () => {
   assert.equal(jobs.slack, undefined);
   assert.doesNotMatch(raw, /SLACK_|slack\.com|release-slack/, 'the person who cut the release posts its summary (docs/releasing.md)');
+});
+
+test('Discord reads the published URL and can fail without failing the release', () => {
+  const { steps } = jobs['github-release'];
+  const published = stepAt('github-release', /^node scripts\/release-github\.mjs /);
+  const announced = stepAt('github-release', /^node scripts\/discord-community\.mjs release /);
+  assert.ok(announced > published);
+  assert.equal(steps[announced].env.RELEASE_URL, `\${{ steps.${steps[published].id}.outputs.url }}`);
+  assert.equal(steps[announced].env.DISCORD_WEBHOOK_URL, '${{ secrets.DISCORD_RELEASES_WEBHOOK_URL }}');
+  assert.equal(steps[announced]['continue-on-error'], true);
 });
 
 test('the website import pull request is opened after the GitHub release with the website App\'s token, and never fails or blocks the release', async () => {

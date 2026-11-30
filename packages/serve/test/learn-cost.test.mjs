@@ -5,17 +5,15 @@
 // once 20 runs follow the takeover). The same runs as CSV for the CLI.
 import assert from "node:assert/strict";
 import { promoteChecked } from "./learned-workflow-seed-support.mjs";
-import { mkdirSync, writeFileSync } from "node:fs";
-import { dirname, join } from "node:path";
+import { join } from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import { test } from "node:test";
-import { agentFolderOf } from "../dist/files.js";
-import { seedOf } from "../dist/learning.js";
 import { CHEAPER_AFTER_RUNS, costCsv, costSummary } from "../dist/learning-cost.js";
 import { figuresOf, record, summarize } from "../dist/learn/ledger.js";
 import { runPathOf } from "../dist/runner/learning-end.js";
+import { workflowDigest } from "../dist/runner/workflow-first.js";
 import { servingReplayOf } from "../dist/store-reads/learning.js";
-import { git, resnap, savedOf } from "./learn-support.mjs";
+import { putLearning, savedOf } from "./learn-support.mjs";
 import { agent, answerFlow, follow, serve, storeRun } from "./support.mjs";
 
 const row = (kind, extra = {}) => ({ id: `${kind}-${Math.random()}`, kind, agent_label: null, tool_name: null, tool_use_id: null, tool_status: null, ...extra });
@@ -140,12 +138,12 @@ test("the summary carries the serving promotion's replay as it is given", () => 
 });
 
 test("the serving promotion's check: the champion of the workflow the newest served run ran, the share of its inputs that said what the agent said, against the agent's own 100%", () => {
-  const check = (alone, agreed, n = 40) => ({ compile_after: 20, agree_min: 0.8, alone_min: 0.5, attempt: 1, n, agreed, alone, of: [] });
+  const check = (alone, agreed, n = 40, joint = true) => ({ compile_after: 20, agree_min: 0.8, alone_min: 0.5, attempt: 1, n, agreed, alone, agent_agreed: alone, joint, of: [] });
   const rec = (digest, decided, extra = {}) => ({ workflow: "classify", digest, at: "2026-11-12T00:00:00Z", decided, reason: "r", ...extra });
   const runs = series([["agent", 0.9], ["workflow", 0.1], ["handed_back", 0.5]]);
   assert.deepEqual(servingReplayOf([rec("d1", "promote", { check: check(38, 33) })], runs), { n: 40, workflow_pct: 86.8, agent_pct: 100, cleared: true, agreed: 33, alone: 38, agree_min: 0.8 });
-  assert.deepEqual(servingReplayOf([rec("d1", "promote", { check: check(20, 12) })], runs), { n: 40, workflow_pct: 60, agent_pct: 100, cleared: false, agreed: 12, alone: 20, agree_min: 0.8 }, "cleared only when its agreement reaches agree_min");
-  assert.deepEqual(servingReplayOf([rec("d1", "promote", { check: { ...check(38, 33), agent_agreed: 30 } })], runs), { n: 40, workflow_pct: 86.8, agent_pct: 78.9, cleared: true, agreed: 33, alone: 38, agree_min: 0.8 }, "the agent's share right on every field at once, on the same inputs and known answers (30 of 38): a record before it was counted said 100");
+  assert.deepEqual(servingReplayOf([rec("d1", "promote", { check: check(20, 12, 40, false) })], runs), { n: 40, workflow_pct: 60, agent_pct: 100, cleared: false, agreed: 12, alone: 20, agree_min: 0.8 }, "cleared: the check's own joint verdict");
+  assert.deepEqual(servingReplayOf([rec("d1", "promote", { check: { ...check(38, 33), agent_agreed: 30 } })], runs), { n: 40, workflow_pct: 86.8, agent_pct: 78.9, cleared: true, agreed: 33, alone: 38, agree_min: 0.8 }, "the agent's share right on every field at once, on the same inputs and known answers (30 of 38)");
   assert.equal(servingReplayOf([rec("d1", "promote", { check: check(0, 0, 0) })], runs), null, "promoted on a dry run: no inputs checked");
   assert.equal(servingReplayOf([rec("d1", "promote")], runs), null, "no check kept");
   assert.equal(servingReplayOf([rec("d1", "promote", { check: check(38, 33) }), rec("d1", "hold", { check: check(10, 2) })], runs), null, "held: nothing serves");
@@ -178,20 +176,8 @@ test("the series as CSV: a text cell a spreadsheet would run as a formula opens 
 });
 
 const DESCRIPTION = "Answers a question as a number; use when the person asks for the answer";
-/** Agent `id`'s learning folder made as a first run makes it, then learned workflow `name` committed on main. */
-async function landFlow(data, id, name) {
-  await seedOf(data, id);
-  const repo = join(agentFolderOf(data, id), "learning");
-  const files = { [`workflows/${name}/workflow.json`]: JSON.stringify(answerFlow()), [`workflows/${name}/README.md`]: `---\nname: ${name}\ndescription: ${DESCRIPTION}\n---\n` };
-  for (const [path, text] of Object.entries(files)) {
-    mkdirSync(dirname(join(repo, path)), { recursive: true });
-    writeFileSync(join(repo, path), text);
-  }
-  git(repo, ["add", "--", ...Object.keys(files)]);
-  git(repo, ["commit", "-q", "-m", "learned"]);
-  await resnap(data, id);
-  return git(repo, ["rev-parse", "main"]).trim();
-}
+/** Learned workflow `name` saved in agent `id`'s learning, as a run's merge lands it. */
+const landFlow = (store, id, name) => putLearning(store, id, { [`workflows/${name}/workflow.json`]: JSON.stringify(answerFlow()), [`workflows/${name}/README.md`]: `---\nname: ${name}\ndescription: ${DESCRIPTION}\n---\n` });
 
 test("GET /agents/{id}/learning/cost: the agent's runs in order, by hand until a learned workflow takes over, each path read from its run's records, the workflow revision that ran it and its costs; the same as CSV; limit keeps each run's number", { timeout: 240_000 }, async (t) => {
   const { api, data, store } = await serve(t, { learning: "on" });
@@ -209,10 +195,10 @@ test("GET /agents/{id}/learning/cost: the agent's runs in order, by hand until a
   assert.deepEqual(await cost(), { agent: id, runs: [], total_runs: 0, unknown_cost_runs: 0, unknown_path_runs: 0, summary: EMPTY, workflows: [], bill });
 
   const byHand = [await runOf("What is six times seven."), await runOf("What is two times three.")];
-  await landFlow(data, id, "answer");
+  await landFlow(store, id, "answer");
   assert.equal((await cost()).summary.replay, null, "landing a draft provides no check evidence");
   // This series begins serving only after the learned revision has passed its check.
-  await promoteChecked(store.settings, id, [{ name: "answer", workflow: answerFlow() }]);
+  await promoteChecked(store, id, [{ name: "answer", workflow: answerFlow() }]);
   const alone = await runOf("Use the learned workflow answer on What is six times seven.");
   const back = await runOf("Use the learned workflow absent on What is two.");
   const body = await cost();
@@ -225,9 +211,16 @@ test("GET /agents/{id}/learning/cost: the agent's runs in order, by hand until a
   assert.deepEqual(body.runs.map((run) => [run.n, run.run_id, run.workflow]), [[1, byHand[0], null], [2, byHand[1], null], [3, alone, "answer"], [4, back, null]], "in the order they started; a name the launch never offered (the model's own text) is never shown");
   assert.deepEqual([body.runs[0].path, body.runs[1].path, body.runs[3].path], ["agent", "agent", "handed_back"], "by hand; a workflow it was not offered");
   // The run told to use the workflow called it: "workflow" when its records hold only that call and the answer (the
-  // first unit test above pins which records say which), "handed_back" when a loaded machine left more in them.
-  assert.ok(["workflow", "handed_back"].includes(body.runs[2].path), `the run told to use the workflow: ${body.runs[2].path}`);
-  assert.deepEqual(body.runs.map((run) => [run.digest, run.audited]), [[null, false], [null, false], [null, false], [null, false]], "the agent called the workflow itself: no revision ran first, so none is named (never the learning folder's commit); no audit ran");
+  // first unit test above pins which records say which), "handed_back" when a loaded machine left more in them. Every
+  // later assert that depends on it follows that path: both are served paths (SERVED_PATHS), so its revision took over
+  // either way, and a hand-back is counted as one.
+  const told = body.runs[2].path;
+  assert.ok(["workflow", "handed_back"].includes(told), `the run told to use the workflow: ${told}`);
+  const toldBack = told === "handed_back";
+  // The agent called the workflow itself: the revision its call ran is named, as on a run the platform served first
+  // (never the learning folder's commit); `back`'s call ran none, so it names none. No audit ran.
+  const digest = workflowDigest({ workflow: JSON.stringify(answerFlow()) });
+  assert.deepEqual(body.runs.map((run) => [run.digest, run.audited, run.took_over]), [[null, false, false], [null, false, false], [digest, false, true], [null, false, false]], "the revision the agent's call ran, where it took over; no audit ran");
   // One classifier: the agent called the tool itself (no workflow-first step), and its run record's metrics.path, written
   // at its end, is the path the cost per run shows.
   const metricsOf = (runId) => {
@@ -238,7 +231,7 @@ test("GET /agents/{id}/learning/cost: the agent's runs in order, by hand until a
       db.close();
     }
   };
-  assert.deepEqual(body.runs.map((run) => [metricsOf(run.run_id)?.path, metricsOf(run.run_id)?.workflow ?? null]), [["agent", null], ["agent", null], ["workflow", "answer"], ["handed_back", null]], "the record's path and workflow are the chart's");
+  assert.deepEqual(body.runs.map((run) => [metricsOf(run.run_id)?.path, metricsOf(run.run_id)?.workflow ?? null]), [["agent", null], ["agent", null], [told, "answer"], ["handed_back", null]], "the record's path and workflow are the chart's");
   for (const run of body.runs) {
     const { learning } = await savedOf(data, run.run_id);
     const rowUsd = storeRun(data, run.run_id).costUsd;
@@ -247,16 +240,19 @@ test("GET /agents/{id}/learning/cost: the agent's runs in order, by hand until a
     const spent = learning.answered_at ? learning.look_back_usd : 0;
     assert.deepEqual([run.cost_usd, run.learning_usd, run.total_usd], [job, spent, Math.round((job + spent) * 1e6) / 1e6].map((usd) => Math.round(usd * 1e6) / 1e6), `${run.n}: ${JSON.stringify(learning)}`);
   }
-  assert.equal(body.runs[2].learning_usd, 0, "a run a learned workflow finished alone is asked no compile turn");
+  if (!toldBack) assert.equal(body.runs[2].learning_usd, 0, "a run a learned workflow finished alone is asked no compile turn");
   const before = Math.round(((body.runs[0].cost_usd + body.runs[1].cost_usd) / 2) * 1e6) / 1e6;
   const after = Math.round(((body.runs[2].total_usd + body.runs[3].total_usd) / 2) * 1e6) / 1e6;
   // promoteChecked's specified prior check compared one input, answered it alone and agreed: the summary must show
   // that evidence once the checked revision serves, without changing which runs make up the cost series.
   const replay = { n: 1, workflow_pct: 100, agent_pct: 100, cleared: true, agreed: 1, alone: 1, agree_min: 0.8 };
-  assert.deepEqual(body.summary, { ...EMPTY, ...PRICED, takeover: { n: 3, run_id: alone }, before: { runs: 2, mean_usd: before }, after: { runs: 2, mean_usd: after }, hand_backs: { ran: 2, back: 1, cut: 0 }, replay });
+  // Both served runs are the after side; `back` counts the hand-backs among them: `back`'s, and `alone`'s when it handed back.
+  assert.deepEqual(body.summary, { ...EMPTY, ...PRICED, takeover: { n: 3, run_id: alone }, before: { runs: 2, mean_usd: before }, after: { runs: 2, mean_usd: after }, hand_backs: { ran: 2, back: toldBack ? 2 : 1, cut: 0 }, replay });
   assert.ok(body.runs.every((run) => run.cost_upper_bound === false), "no run's stored cost is a bound");
   assert.deepEqual([body.total_runs, body.unknown_cost_runs, body.unknown_path_runs], [4, 0, 0], "every run that learns ended with its path");
-  assert.deepEqual(body.workflows, [], "the money rule holds a workflow that ran first; the agent calling one is the agent's own run");
+  // The money rule holds a workflow to every run that called it, the agent's own call too: `alone` called answer (its one
+  // call that ran a workflow; `back` named one it has not, which ran none).
+  assert.deepEqual(body.workflows.map(({ workflow, digest: at, served }) => [workflow, at, served.runs]), [["answer", digest, 1]], "the agent's own call counts on its served side");
 
   const last = await cost("?limit=2");
   assert.deepEqual(last.runs.map((run) => run.n), [3, 4], "the latest runs, each keeping its number");
@@ -268,7 +264,7 @@ test("GET /agents/{id}/learning/cost: the agent's runs in order, by hand until a
   const lines = String(csv.body).trimEnd().split("\r\n");
   assert.equal(lines[0], "n,run_id,started_at,path,workflow,digest,audited,cost_usd,cost_upper_bound,learning_usd,total_usd");
   assert.equal(lines.length, 5);
-  assert.ok(lines[3].startsWith(`3,${alone},`) && lines[3].includes(`,workflow,answer,,false,`), lines[3]);
+  assert.ok(lines[3].startsWith(`3,${alone},`) && lines[3].includes(`,${told},answer,${digest},false,`), lines[3]);
 
   for (const query of ["?limit=0", "?limit=10001", "?limit=two", "?format=xml"]) assert.equal((await api("GET", `/agents/${id}/learning/cost${query}`)).status, 400, query);
   assert.equal((await api("GET", "/agents/nobody/learning/cost")).status, 404);

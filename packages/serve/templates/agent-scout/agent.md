@@ -1,7 +1,7 @@
 ---
 name: agent-scout
 display_name: Agent scout
-version: 0.1.0
+version: 0.2.0
 description: Reads a GitHub repository on a read-only checkout and finds the places in its app where an AI agent would do real work (triage, extraction, review, research, drafting), each with the lines of code that show it, the typed input the app already has there, the typed answer the app would use, and where the app would call it. Answers at most five suggestions as JSON, which the console's Suggested agents page shows to create (a pull request that adds the agent to the repository) or discard.
 license: Apache-2.0
 author: { name: Parcha Labs }
@@ -19,8 +19,10 @@ computer: [shell, none]
 checkout: repository
 tools: [read, bash]
 tool_policy: { bash: read-only }
-# Each scan's cap: about 60 reads of a mid-sized app on the balanced model, with room for the answer's one retry.
-budget: { per_run_usd: 3.00 }
+# Each scan's cap: about 60 reads of a mid-sized app on the balanced model, with room for the answer's one retry. A cap,
+# not a price: a scan costs what it reads, and $5.00 is the least a medium run is admitted under where a host sets
+# per-effort floors.
+budget: { per_run_usd: 5.00 }
 learning: false
 # The scan writes nothing anywhere: its answer is read by the server, and a person decides what is made of it.
 approvals: never

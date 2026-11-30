@@ -77,6 +77,11 @@ test("pi: near its cap the model is told once, in the request it is sent, to fin
   // Its first request is held at nearly the whole $0.50 (16,384 tokens at $100 a million, clamped to the cap): due before
   // anything is priced, so the words say the budget, not a finish.
   assert.equal(rows[0].text, WRAP_UP_FIRST("$0.50"), "told at step 0, in its words");
+  // Step 0's note tells the budget, not a finish: its entry says so, and the run, which answered under its cap with no
+  // call refused, did not wind down for it (AQ-54: Grep read stopped_for "budget" as budget_exhausted).
+  const told = (await journalOf(store, runId)).filter((entry) => entry.kind === "agentrun.cap_wrapup").map((entry) => entry.data);
+  assert.deepEqual(told.map((data) => [data.capUsd, data.nonePriced]), [[0.5, true]], JSON.stringify(told));
+  assert.deepEqual([run.stopped_for, run.budget_refused_calls], [null, 0], "no wind-down at step 0");
   const seen = readFileSync(calls, "utf8").trim().split("\n").map((line) => JSON.parse(line)).filter((call) => call.note);
   assert.equal(seen.length, 1, "the model saw the note in one request");
   // The proxy places the note in the request's last user text, inside its reminder: the words between the tags are the
@@ -92,7 +97,7 @@ test("pi on a large cap: the note tells the model what is left no later than its
   // refusal carries the note too, saying what is left (about $0.20). The model answers there.
   const calls = join(await scratch(t), "calls.jsonl");
   withEnv(t, { AGENTRUN_TEST_FAUX_CALLS: calls });
-  const { api } = await serve(t, { faux: WRAPUP });
+  const { api, store } = await serve(t, { faux: WRAPUP });
   assert.equal((await api("POST", "/agents", agent("wrap-line", { instructions: "Write the pages.", tools: ["write"] }))).status, 201);
   const runId = (await api("POST", "/agents/wrap-line/runs", { input: { content: "go" }, max_cost_usd: 2 })).body.run_id;
   await follow(api, runId, ["completed", "failed", "input_required"], { deadlineMs: 200_000 });
@@ -108,6 +113,10 @@ test("pi on a large cap: the note tells the model what is left no later than its
   assert.ok(refused.length <= 1, `no write refused after the note: ${JSON.stringify(refused.map((row) => row.summary))}`);
   const seen = readFileSync(calls, "utf8").trim().split("\n").map((line) => JSON.parse(line)).filter((call) => call.note);
   assert.equal(seen.length, 1, "the model saw the note in one request");
+  // Told to finish once priced requests came in: a wind-down, its entry unmarked.
+  const told = (await journalOf(store, runId)).filter((entry) => entry.kind === "agentrun.cap_wrapup").map((entry) => entry.data);
+  assert.deepEqual(told.map((data) => [data.capUsd, data.nonePriced]), [[2, undefined]], JSON.stringify(told));
+  assert.equal(run.stopped_for, "budget", "wound down for its cap");
 });
 
 test("pi: the final-answer request that carries the note is the run's last: no further request is sent, live or after a restart that comes after the answer", { timeout: 240_000 }, async (t) => {

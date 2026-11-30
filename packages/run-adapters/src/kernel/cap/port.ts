@@ -86,7 +86,7 @@ export function beforeRequestOf(options: BeforeRequestOptions): BeforeRequest {
     // paidCall), its words naming it, beside the run's spend and holds.
     if (request.paid) {
       try {
-        const judged = capRule.judge({ kind: "tool", id: `turn-${request.turn}`, name: request.paid.name, holdUsd: request.feeUsd ?? 0, basis: request.paid.basis }, { capUsd, spentUsd, heldUsd });
+        const judged = capRule.judge({ kind: "tool", id: `turn-${request.turn}`, name: request.paid.name, holdUsd: request.feeUsd ?? 0, basis: request.paid.basis, ...(request.paid.least ? { least: request.paid.least } : {}) }, { capUsd, spentUsd, heldUsd });
         return { holdUsd: judged.heldUsd };
       } catch (error) {
         if (error instanceof CapRefused) return refusalOf(error);

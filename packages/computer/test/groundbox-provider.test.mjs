@@ -14,7 +14,7 @@ import { refusesHttp } from "./https-refusal.mjs";
 const { GroundboxProvider, create } = await import("../dist/groundbox.js");
 const { GROUNDBOX, GROUNDBOX_OWN_IMAGE } = await import("../dist/descriptors/index.js");
 const { checkExecStream, formatExecStream } = await import("../dist/conformance/exec-stream.js");
-const { GROUNDBOX_ENV: ENV, settingsFromEnv, createProvider, createHost, conformanceImage, sweepScope } = await import("../dist/conformance/groundbox.js");
+const { GROUNDBOX_ENV: ENV, settingsFromEnv, createProvider, createDriftedProvider, createHost, conformanceImage, sweepScope } = await import("../dist/conformance/groundbox.js");
 
 const KEY = "gbx_fake_key_0123456789";
 const API = "https://api.example.test/v1";
@@ -42,7 +42,10 @@ const runningIn = (pgid) =>
 		}
 	});
 
-const sandbox = (fields = {}) => ({ id: ID, status: "running", metadata: LABELS, created_at: "2026-11-18T00:00:00.000Z", stop_reason: null, ...fields });
+// Every Sandbox the API answers carries its size (cpus, memory_gb and disk_gb are required in the API's Sandbox schema).
+const sandbox = (fields = {}) => ({ id: ID, status: "running", cpus: 2, memory_gb: 4, disk_gb: 20, metadata: LABELS, created_at: "2026-11-18T00:00:00.000Z", stop_reason: null, ...fields });
+/** The size sandbox() answers, as the adapter reads it. */
+const SIZE = { cpus: 2, memoryMb: 4096, diskGb: 20 };
 const refusal = (code, message) => ({ error: { code, message } });
 
 /** Every fake command stream a host here was given: at the end, the directory each start named goes. */
@@ -175,7 +178,7 @@ test("get reads Groundbox's statuses as the adapter's, an ended sandbox's record
 	const states = { queued: "starting", starting: "starting", resuming: "starting", running: "running", pausing: "stopped", paused: "stopped", shutting_down: "stopped", shut_down: "stopped", stopping: "gone" };
 	for (const [status, state] of Object.entries(states)) {
 		const { calls, host } = hostOf(() => [200, sandbox({ status })]);
-		assert.deepEqual(await host.get(ID, CTX), { id: ID, labels: LABELS, state, createdAt: new Date("2026-11-18T00:00:00.000Z") }, status);
+		assert.deepEqual(await host.get(ID, CTX), { id: ID, labels: LABELS, state, createdAt: new Date("2026-11-18T00:00:00.000Z"), resources: SIZE }, status);
 		assert.deepEqual([calls[0].method, calls[0].path], ["GET", `/v1/sandboxes/${ID}`]);
 	}
 	for (const status of ["stopped", "failed"]) assert.equal(await hostOf(() => [200, sandbox({ status })]).host.get(ID, CTX), undefined, `${status} is a record of a sandbox that will not come back`);
@@ -183,6 +186,24 @@ test("get reads Groundbox's statuses as the adapter's, an ended sandbox's record
 	const unknown = await hostOf(() => [200, sandbox({ status: "migrating" })]).host.get(ID, CTX);
 	assert.deepEqual([unknown.state, unknown.why], ["stopped", "Groundbox reads its status as migrating"]);
 	await assert.rejects(hostOf(() => [404, refusal("not_found", "No sandbox sbx_0123456789ab")]).host.get(ID, CTX), (error) => error.code === "not_found");
+});
+
+test("a sandbox's size is the one Groundbox says it gave, read from its answer: its computer's time is priced by it, whatever the spec asked", async () => {
+	// The spec named no size: Groundbox chose one, and only its answer says which.
+	const chosen = await hostOf(() => [200, sandbox({ cpus: 2, memory_gb: 8, disk_gb: 20 })]).host.get(ID, CTX);
+	assert.deepEqual(chosen.resources, { cpus: 2, memoryMb: 8192, diskGb: 20 });
+	// The answer is read over the request: a size Groundbox gave other than the one asked is the one billed.
+	const { host } = hostOf((method) => [200, method === "POST" ? sandbox({ status: "starting" }) : sandbox({ cpus: 4, memory_gb: 16, disk_gb: 40 })]);
+	await host.create(request({ cpus: 2, memoryMb: 4096 }), CTX);
+	assert.deepEqual((await host.get(ID, CTX)).resources, { cpus: 4, memoryMb: 16_384, diskGb: 40 });
+	// A listing's machines carry it too, so a computer found again by its name keeps its size.
+	const listed = await hostOf(() => [200, { data: [sandbox({ cpus: 6, memory_gb: 12, disk_gb: 20 })], next_cursor: null }]).host.list(LABELS, CTX);
+	assert.deepEqual(listed[0].resources, { cpus: 6, memoryMb: 12_288, diskGb: 20 });
+	// A figure the answer does not give, or gives as no whole positive number, is none: never a guess.
+	const partial = await hostOf(() => [200, sandbox({ cpus: undefined, memory_gb: "4", disk_gb: 0 })]).host.get(ID, CTX);
+	assert.equal(partial.resources, undefined);
+	const some = await hostOf(() => [200, sandbox({ memory_gb: null })]).host.get(ID, CTX);
+	assert.deepEqual(some.resources, { cpus: 2, diskGb: 20 });
 });
 
 test("list is one listing of the live sandboxes that carry every label, the labels as the API's metadata filter, every page", async () => {
@@ -1069,4 +1090,48 @@ test("a peer that takes every attach and then says nothing fails wait() in words
 	assert.ok(outcome instanceof Error, `wait() is ${outcome}`);
 	assert.match(outcome.message, /could not be read on again within 0\.5 s: the command stream said nothing for 0\.1 s after its attach/);
 	assert.equal(streams.opened.length, 2, "no try that would start past the bound");
+});
+
+test("the conformance module hands the caller's onNote to the provider: a release whose run folder was not let go cleanly is said through it", async () => {
+	// A running Archil computer: release lets go of its folder first, through an exec that cannot start here.
+	const labels = { ...LABELS, "agentrun.run": "r1", "agentrun.mount": JSON.stringify({ kind: "archil", disk: "dsk-00000000000baf76", region: "aws-us-east-1", agent: "a1" }) };
+	let deleted = false;
+	const { fetch } = recorder((method, path) => {
+		if (path !== `/v1/sandboxes/${ID}`) return undefined;
+		if (method === "DELETE") {
+			deleted = true;
+			return [200, sandbox({ status: "stopped", stop_reason: "deleted", metadata: labels })];
+		}
+		if (method === "GET") return deleted ? [404, refusal("not_found", `No sandbox ${ID}`)] : [200, sandbox({ metadata: labels })];
+		return undefined;
+	});
+	const notes = [];
+	const provider = await createProvider({
+		env: { [ENV.key]: KEY, [ENV.apiUrl]: API, [ENV.live]: "1" },
+		fetch,
+		webSocket: () => {
+			throw new Error("no command stream here");
+		},
+		timeouts: { pollMs: 1 },
+		onNote: (note) => notes.push(note),
+	});
+	const released = await provider.release({ id: ID, name: NAME }, "delete");
+	assert.equal(released.ok, true, JSON.stringify(released));
+	assert.equal(deleted, true);
+	assert.equal(notes.length, 1, JSON.stringify(notes));
+	assert.equal(notes[0].computer, NAME);
+	assert.match(notes[0].note, /was deleted, and the run's folder was not let go cleanly/);
+});
+
+test("the conformance module's daemon: an option's path over COMPUTER_GROUNDBOX_DAEMON, and the drifted twin uploads the one it built", async () => {
+	const { fetch } = recorder((method, path) => (method === "GET" && path.startsWith("/v1/sandboxes?") ? [200, { data: [], next_cursor: null }] : undefined));
+	const env = { [ENV.key]: KEY, [ENV.apiUrl]: API, [ENV.live]: "1", [ENV.daemon]: "/nonexistent/untangle-env/computerd" };
+	const spec = { image: "alpine:3.20", lifetimeMs: 600_000, network: "none" };
+	const options = { env, fetch, daemonPath: "/nonexistent/untangle-option/computerd", buildDaemon: async () => "/nonexistent/untangle-drift/computerd" };
+	const made = await (await createProvider(options)).create(spec, { requestId: "req-untangle-groundbox-1" });
+	assert.equal(made.ok, false);
+	assert.match(made.error.message, /no daemon binary at \/nonexistent\/untangle-option\/computerd/);
+	const drifted = await (await createDriftedProvider(options)).create(spec, { requestId: "req-untangle-groundbox-2" });
+	assert.equal(drifted.ok, false);
+	assert.match(drifted.error.message, /no daemon binary at \/nonexistent\/untangle-drift\/computerd/);
 });

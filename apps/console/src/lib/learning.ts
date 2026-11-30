@@ -104,9 +104,9 @@ export const workflowsBy = (l: RunLearning | undefined): LearnedFileRef[] =>
 export const counted = (n: number, one: "workflow") => `${n} ${one}${n === 1 ? "" : "s"}`;
 
 /** How many of an agent's learned workflow drafts wait for its owner's OK: its `learning.pending` (GET /v2/agents and
- *  /v2/agents/{id}). 0 when the server leaves it out (an agent that doesn't learn, learning off, a learning folder it
- *  could not read), which shows nothing. */
-export const waitingOf = (agent: { learning?: { pending: number } } | null | undefined): number => agent?.learning?.pending ?? 0;
+ *  /v2/agents/{id}). 0 when the server leaves it out (an agent that doesn't learn, learning off on the server, a
+ *  learning folder it could not read), which shows nothing. */
+export const waitingOf = (agent: { learning?: { pending?: number } } | null | undefined): number => agent?.learning?.pending ?? 0;
 /** The count's words, for its label: "2 learned workflows wait for your OK", "1 learned workflow waits for your OK". */
 export const waitingWords = (n: number) => `${n} learned ${n === 1 ? "workflow waits" : "workflows wait"} for your OK`;
 /** Whether this caller approves a waiting draft from the console, by the server's capabilities: `yes` when
@@ -144,6 +144,7 @@ const WORDS: Record<string, string> = {
   cancelled: "Not kept: learning stopped (the run was cancelled).",
   crashed: "Not kept: learning stopped (the run ended unexpectedly).",
   reflect_failed: "Not kept: learning stopped (an error).",
+  purged_since_seed: "Dropped: another run's learning was purged after this run started.",
 };
 export function dropWords(l: NonNullable<RunLearning>): string {
   if (l.detail && l.detail.trim()) return l.detail.trim();

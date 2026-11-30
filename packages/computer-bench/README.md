@@ -25,7 +25,7 @@ check ids are unique, regexes compile, `exit` only on `exec.run`, a task whose c
 | field | what it is |
 | --- | --- |
 | `id`, `version`, `title`, `split` | `split` is `dev` (tune on it) or `heldout` (report on it, never tune on it) |
-| `needs` | `os`, `kind` (`desktop`, `phone`, `sandbox`, `browser`: serve's kinds), `osVersion` (a prefix of hello's), `groups` the computer must have only when the task can't be done without them (a drag needs `input.pointer`), `apps` and `capabilities` (below). A task never says which tools the agent uses: the agent is given what the computer offers, so one suite compares code-mode, tools and vendor computer-tool agents |
+| `needs` | `os`, `kind` (`desktop`, `phone`, `sandbox`, `browser`: serve's kinds), `osVersion` (a prefix of hello's), `groups` the computer must have only when the task can't be done without them (a drag needs `input.pointer`), `apps` and `capabilities` (below). A task never says which tools the agent uses: the agent is given what the computer offers (its file ops through `read` and `write` among the agent's tools, [Arms](#arms)), so one suite compares code-mode, tools and vendor computer-tool agents |
 | `needs.apps` | the apps the task can't be done without, by bundle id or package. Each entry is required; an entry that is a list is alternatives, any one of which will do (`[["com.google.android.deskclock", "com.android.deskclock", "com.sec.android.app.clockpackage"]]`: one clock, whoever made the phone). Read through `apps.list`, which lists the apps a person can open, so never a system service such as `com.android.systemui` |
 | `needs.capabilities` | probes, each written as a check (not `answer`) whose `id` names what it proves the computer can do (`camera`): `take-selfie`'s reads `dumpsys media.camera` for a camera device. Same for every seed, so no placeholders |
 | `exec` | `allow` (default) or `deny`: the task is done through the UI, so the agent is given no exec or processes group, and the oracle may use only `ui`, `input`, `screen` and `apps` (not `apps.install`), the path the agent must take. `loadTask` names the oracle call that breaks this |
@@ -46,7 +46,7 @@ Checks, each `{id, kind, why}` plus its fields, all read through the protocol on
 
 | kind | reads | passes when |
 | --- | --- | --- |
-| `exec` | `exec.run` `argv` | `exit` (default [0]), and `stdout`/`stderr` match |
+| `exec` | `exec.run` `argv` | `exit` (default [0]), and `stdout`/`stderr` match; an exit code in `infra` means it could not run (infra, never a fail) |
 | `file` | `files.read` `path` | `exists`, and `text` matches |
 | `ui` | `ui.observe` (full) of `app` | between `min` and `max` nodes match `find` (`role`, `name`, `value`, `flags`) |
 | `app` | `apps.list` | `front` is in front, or `installed` is installed |
@@ -161,8 +161,12 @@ confidence}`. The locus is the earliest decisive error: `planning`, `grounding`,
 | --- | --- | --- | --- |
 | sufficient pass | fail | pass | yes |
 | fail, sufficient or not | pass or unknown | fail | yes |
-| not sufficient pass | pass or fail | the grader's | when it says fail |
+| not sufficient pass | pass or fail | the grader's | no |
 | not sufficient pass | unknown, or none ran | fail (unknown) or pass (none) | yes |
+
+Where the checks are not sufficient, their pass only says nothing structural went wrong; it is no verdict on what they
+can't see, so a grader fail there is the decision the task asked for, not a disagreement. A grader unsure of it answers
+`unknown`, which goes to a person.
 
 A person labels a queued run in `labels.jsonl` (`{run, verdict: pass|fail|infra, note}`), and the report applies it.
 The judge is a seam (`Judge`); `messagesJudge` calls an Anthropic Messages endpoint and asks once more when the answer
@@ -198,9 +202,15 @@ arm, the route mix, the passes that ran a program, the failure loci, and what wa
 | [linux-desktop](suites/linux-desktop/README.md) | 10 (5 dev, 5 held out) | Mousepad, xfce4-terminal, Thunar, Firefox, and two tasks across two apps, on a Linux desktop, with or without a window manager; all ten verified live on E2B Desktop for seeds 1-3, and the eight without Thunar on Agent37 |
 | [macosworld](suites/macosworld/PORT.md) | 10 | ported from macOSWorld (CC BY-NC 4.0: by reference, none of its text) |
 | [mobileworld](suites/mobileworld/PORT.md) | 6 | ported from MobileWorld (Apache-2.0): 6 of the 8 of its 201 that port faithfully to an unrooted phone (two have no oracle the cloud phone can confirm) |
-| [osworld-pilot](suites/osworld-pilot/PORT.md) | 20 (all held out) | ported from OSWorld-Verified (Apache-2.0): 10 terminal tasks, a git push, 3 VS Code text tasks in Mousepad and 6 Chrome tasks in Firefox, on a Linux desktop; its `arms.json` is the Sonnet 5.5 against GPT-6.1 Terra pilot on E2B; verify live decides its oracles |
+| [osworld-pilot](suites/osworld-pilot/PORT.md) | 15 (all held out) | ported from OSWorld-Verified (Apache-2.0): 10 terminal tasks, a git push, 2 VS Code text tasks in Mousepad and 2 Chrome settings tasks in Firefox, on a Linux desktop (five more were dropped after a live verify, see PORT.md); its `arms.json` is the Sonnet 5.5 against GPT-6.1 Terra pilot on E2B; verify live decides its oracles |
 
 Each suite's README says which tasks are proven only on the fake and which wait on a live run.
+
+`scripts/port-osworld.mjs` ports OSWorld-Verified mechanically instead of by hand: from an OSWorld checkout and the
+file cache's tree it writes one folder per task the bench desktop image can run (`task.json`, and `osworld.json`, the
+task's own JSON with every download and gold pinned to a revision and a sha256), whose setup and check run OSWorld's own
+SetupController, getters and metrics through osw (`image/osw/osw.py`), and a `PORT.md` that gives each refused task its
+reason. `port-osworld.mjs sums` fetches the sha256 of each file the cache keeps outside LFS, checked against its git oid.
 
 ## Arms
 
@@ -208,8 +218,10 @@ Each suite's README says which tasks are proven only on the fake and which wait 
 first is the baseline. On serve, the arm is an agent definition: `harness` and `model` as they are, `effort` as its
 `thinking` level, `computer: {kind, provider?, surface, exec?}` (`kind` from the task, `provider` from
 `options.provider`, `surface` the arm's: "code", the harness's script tool alone; "tools", the per-step computer tools
-alone; and `exec: false` for a task that denies exec), and `options.definition` any other field of the definition as it
-is. Its `computer` may pin more (a provider, say) but never `kind`, `surface` or `exec`: the bench sets those. One agent per bench run, arm, kind and exec: its id is
+alone; and `exec: false` for a task that denies exec), `tools: ["read", "write"]`, which the computer's file ops
+(`computer.files`) need among the agent's tools (serve offers none of them without; the run's own `read` and `write`
+come with them), and `options.definition` any other field of the definition as it is, its `tools` included. Its
+`computer` may pin more (a provider, say) but never `kind`, `surface` or `exec`: the bench sets those. One agent per bench run, arm, kind and exec: its id is
 `<bench>-<arm>-<kind>-<surface>[-ui]`, `-ui` where exec is denied.
 
 ```json
@@ -239,9 +251,12 @@ missing.
    after the agent's end, the run ends as its agent did; released before the start, it ends cancelled.
 4. The agent's steps come from `GET /runs/{run_id}/timeline`: each `tool_use` and its `tool_result` row (the tool's
    name, its input preview, success or failure), and on the tool_result row the computer calls the tool call made
-   (`computer_calls`: method, ok, ms, the error's code, ui.act's steps with their routes and readbacks, its expect, and
-   where serve has them `at` and `words`; `computer_calls_dropped` past serve's bound). Each computer call is a step;
-   each tool call is a turn. No journal route.
+   (`computer_calls`: method, `started_at`, ok, ms, the error's code, ui.act's steps with their routes and readbacks,
+   its expect, and `words` where serve has it; `computer_calls_dropped` past serve's bound). A codemode script's own
+   rows carry none: each computer call it makes is a nested call, with its own rows under the script's call
+   (`parent_tool_use_id`, the same `conversation_id`), and those are the script's steps. A subagent's rows, in a
+   conversation of their own, are not the agent's. Each computer call is a step; each tool call of the model's is a
+   turn. No journal route.
 5. `GET /runs/{run_id}` answers `computer {state, provider, why, held {state, minutes, until, why}}`, `cost {usd,
    so_far_usd}`, `result {final_answer}` once the run completed, and `error {code}`; a platform failure's code is one of
    `computer_unavailable`, `provider_error`, `model_unavailable`, `upstream_error`, `internal`, `runner_lost`. The

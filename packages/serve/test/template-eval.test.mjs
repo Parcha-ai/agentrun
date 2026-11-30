@@ -7,9 +7,10 @@ import { createServer } from "node:http";
 import { chmodSync, cpSync, existsSync, mkdirSync, readFileSync, rmSync, statSync, watch, writeFileSync } from "node:fs";
 import { basename, dirname, join } from "node:path";
 import { test } from "node:test";
+import { pathToFileURL } from "node:url";
 import { Client, StreamableHTTPClientTransport } from "@modelcontextprotocol/client";
 import Ajv2020 from "ajv/dist/2020.js";
-import { CaseError, CLAIM_READ_TIMEOUT_MS, callsOf, evalTemplate, exitCodeOf, fakeAnswer, gradeDeterministic, graderInput, markdownReport, metricsOf, outputVerdict, PAGE_READ_TIMEOUT_MS, readBound, readCases, searched, startFake, verdictOf, waitRun } from "../dist/template-eval.js";
+import { CaseError, CLAIM_READ_TIMEOUT_MS, callsOf, evalTemplate, exitCodeOf, fakeAnswer, gradeDeterministic, graderInput, markdownReport, metricsOf, outputVerdict, PAGE_READ_TIMEOUT_MS, PATTERN_MS, readBound, readCases, searched, startFake, verdictOf, waitRun } from "../dist/template-eval.js";
 import { lastJsonBlock, structuredAnswer } from "../dist/answer-json.js";
 import { MAX_EVAL_FILE_BYTES, MAX_FILE_BYTES, MAX_PACKAGE_BYTES, PackageError, readPackage, readPackages, TEMPLATES_DIR } from "../dist/templates.js";
 import { scratch, serve, withEnv } from "./support.mjs";
@@ -47,7 +48,7 @@ const graderOf = (run, file) => run.graders.find((g) => g.grader === file);
 
 test("every shipped package's cases load, and each case's fake MCP servers serve their fixtures", { timeout: 120_000 }, async () => {
   const packages = readPackages(TEMPLATES_DIR);
-  assert.deepEqual(packages.map((p) => p.name), ["agent-scout", "code-review", "inbound-lead", "kyb", "market-monitor", "release-notes"]);
+  assert.deepEqual(packages.map((p) => p.name), ["agent-scout", "code-review", "code-review-composio", "inbound-lead", "kyb", "market-monitor", "release-notes"]);
   for (const p of packages) {
     const { cases } = readCases(join(TEMPLATES_DIR, p.name));
     assert.deepEqual(cases.map((c) => c.name), p.evals, `${p.name}: every case reads`);
@@ -227,7 +228,7 @@ test("tool_used's at_least passes on that many matching calls or more, its args 
   assert.equal(grade({ count: 4 }).pass, false, "count is still exact");
   assert.deepEqual(grade({ atLeast: 2, args: { query: "robots" } }), { pass: false, reason: `1 call of web_search with {"query":"robots"}; the grader expects at least 2` }, "args filter the calls first");
   // Read from a grader's front matter: at_least, a whole number of calls of 1 or more, and never beside count.
-  const dir = await webPackage(t, "graded", "unavailable", [["web_search", { query: "x" }]]);
+  const dir = await webPackage(t, "graded", "unavailable", [["web_search", { objective: "x" }]]);
   const grader = (name, front) => writeFileSync(join(dir, "evals", "graded", "graders", name), `---\ntype: tool_used\ntool: web_search\n${front}\n---\n`);
   grader("most.md", "at_least: 4");
   assert.deepEqual(readCases(dir, ["graded"]).cases[0].graders.find((g) => g.file === "most.md"), { file: "most.md", type: "tool_used", tools: ["web_search"], expect: "called", atLeast: 4 });
@@ -235,7 +236,154 @@ test("tool_used's at_least passes on that many matching calls or more, its args 
   grader("zero.md", "at_least: 0");
   grader("none.md", "expect: not_called\nat_least: 2");
   assert.throws(() => readCases(dir, ["graded"]), (e) => {
-    for (const said of [/graders\/both\.md: count is an exact number of calls and at_least a least one: give one, not both/, /graders\/zero\.md: at_least is a whole number of calls, 1 or more/, /graders\/none\.md: expect not_called and at_least 2 say different things/]) assert.match(e.message, said);
+    for (const said of [/graders\/both\.md: count is an exact number of calls and at_least a lower bound: give one, not both/, /graders\/zero\.md: at_least is a whole number of calls, 1 or more/, /graders\/none\.md: expect not_called and at_least 2 say different things/]) assert.match(e.message, said);
+    return true;
+  });
+});
+
+test("tool_used's at_most passes on at least one and at most that many matching calls, between at_least and it when both are given; it is never beside count or expect: not_called", async (t) => {
+  const search = (query) => ({ tool: "web_search", arguments: { query }, status: "success", result: "{}" });
+  const runOf = (n) => ({ answer: "", calls: [...Array.from({ length: n }, () => search("robots")), search("other")], mcpCalls: [], files: [] });
+  const grade = (n, fields) => gradeDeterministic({ file: "s.md", type: "tool_used", tools: ["web_search"], expect: "called", args: { query: "robots" }, ...fields }, runOf(n), []);
+  const what = `web_search with {"query":"robots"}`;
+  assert.deepEqual(grade(2, { atMost: 3 }), { pass: true, reason: `2 calls of ${what}; the grader expects at least one and at most 3` }, "two calls pass at most 3");
+  assert.deepEqual(grade(4, { atMost: 3 }), { pass: false, reason: `4 calls of ${what}; the grader expects at least one and at most 3` }, "four calls fail at most 3");
+  assert.equal(grade(0, { atMost: 3 }).pass, false, "at_most implies expect: called, so no call fails it");
+  for (const [n, pass] of [[2, false], [3, true], [4, true], [5, false]]) {
+    assert.deepEqual(grade(n, { atLeast: 3, atMost: 4 }), { pass, reason: `${n} calls of ${what}; the grader expects at least 3 and at most 4` }, `${n} calls against at least 3 and at most 4`);
+  }
+  // Read from a grader's front matter: at_most, a whole number of calls of 1 or more, at or above at_least, never beside
+  // count or expect: not_called.
+  const dir = await webPackage(t, "graded", "unavailable", [["web_search", { query: "x" }]]);
+  const grader = (name, front) => writeFileSync(join(dir, "evals", "graded", "graders", name), `---\ntype: tool_used\ntool: web_search\n${front}\n---\n`);
+  grader("range.md", "at_least: 3\nat_most: 4");
+  grader("cap.md", "at_most: 3");
+  const read = readCases(dir, ["graded"]).cases[0].graders;
+  assert.deepEqual(read.find((g) => g.file === "range.md"), { file: "range.md", type: "tool_used", tools: ["web_search"], expect: "called", atLeast: 3, atMost: 4 });
+  assert.deepEqual(read.find((g) => g.file === "cap.md"), { file: "cap.md", type: "tool_used", tools: ["web_search"], expect: "called", atMost: 3 });
+  grader("none.md", "expect: not_called\nat_most: 2");
+  grader("exact.md", "count: 2\nat_most: 3");
+  grader("inverted.md", "at_least: 5\nat_most: 4");
+  grader("negative.md", "at_most: -1");
+  grader("half.md", "at_most: 2.5");
+  grader("zero.md", "at_most: 0");
+  assert.throws(() => readCases(dir, ["graded"]), (e) => {
+    for (const said of [
+      /graders\/none\.md: expect not_called and at_most 2 say different things/,
+      /graders\/exact\.md: count is an exact number of calls and at_most an upper bound: give one, not both/,
+      /graders\/inverted\.md: at_least 5 and at_most 4 leave no number of calls to pass/,
+      /graders\/negative\.md: at_most is a whole number of calls, 1 or more \(for none, say expect: not_called\)/,
+      /graders\/half\.md: at_most is a whole number of calls, 1 or more \(for none, say expect: not_called\)/,
+      /graders\/zero\.md: at_most is a whole number of calls, 1 or more \(for none, say expect: not_called\)/,
+    ]) assert.match(e.message, said);
+    return true;
+  });
+});
+
+test("tool_used's args take {\"$pattern\": <regex>} as a fixture's when does: a call's string matched whole; a pattern that is no string, does not compile or sits beside another key is refused", async (t) => {
+  const read = (path) => ({ tool: "read", arguments: { path }, status: "success", result: "" });
+  const runOf = (...paths) => ({ answer: "", calls: paths.map(read), mcpCalls: [], files: [] });
+  const grade = (args, expect, run) => gradeDeterministic({ file: "r.md", type: "tool_used", tools: ["read"], expect, args }, run, []);
+  // A read outside the skill's own folder and the run's message: a grader that expects none of them.
+  const outside = { path: { $pattern: String.raw`(?!\.agents/skills/review/[^/]+$|inputs/message\.md$).*` } };
+  const kept = [".agents/skills/review/SKILL.md", "inputs/message.md"];
+  assert.deepEqual(grade(outside, "not_called", runOf(...kept)), { pass: true, reason: `0 calls of read with ${JSON.stringify(outside)}; the grader expects none` }, "reads of the skill and the message pass");
+  for (const path of ["src/totals.ts", "CODEREVIEW.md", ".agents/skills/code-review-knowledge/rules.md", "inputs/message.md.bak", "x/inputs/message.md"]) {
+    assert.deepEqual(grade(outside, "not_called", runOf(...kept, path)), { pass: false, reason: `1 call of read with ${JSON.stringify(outside)}; the grader expects none` }, `a read of ${path} fails`);
+  }
+  // Whole, never a prefix or a part: "src" matches no call of src/totals.ts, "src/.*" does.
+  const src = runOf("src/totals.ts");
+  assert.equal(grade({ path: { $pattern: "src" } }, "called", src).pass, false, "a pattern matches the whole string");
+  assert.equal(grade({ path: { $pattern: "totals" } }, "called", src).pass, false, "a pattern matches the whole string, not a part");
+  assert.equal(grade({ path: { $pattern: "src/.*" } }, "called", src).pass, true);
+  assert.equal(grade({ path: { $pattern: ".*" } }, "called", runOf(7)).pass, false, "a value that is no string matches no pattern");
+  // Inside an object argument, as carries compares an object's fields, and beside a value compared equal.
+  const nested = { answer: "", calls: [{ tool: "read", arguments: { path: "a.md", opts: { range: "1-20", mode: "text" } }, status: "success", result: "" }], mcpCalls: [], files: [] };
+  assert.equal(grade({ path: "a.md", opts: { range: { $pattern: String.raw`\d+-\d+` } } }, "called", nested).pass, true);
+  assert.equal(grade({ path: "b.md", opts: { range: { $pattern: ".*" } } }, "called", nested).pass, false, "every other key still compares equal");
+  // Read from a grader's front matter: kept as written, or refused as a fixture's when is.
+  const dir = await webPackage(t, "graded", "unavailable", [["web_search", { query: "x" }]]);
+  const grader = (name, front) => writeFileSync(join(dir, "evals", "graded", "graders", name), `---\ntype: tool_used\ntool: web_search\n${front}\n---\n`);
+  grader("pattern.md", "expect: not_called\nargs: { query: { $pattern: 'rob.*' }, page: { n: { $pattern: '\\d+' } } }");
+  assert.deepEqual(readCases(dir, ["graded"]).cases[0].graders.find((g) => g.file === "pattern.md"), { file: "pattern.md", type: "tool_used", tools: ["web_search"], expect: "not_called", args: { query: { $pattern: "rob.*" }, page: { n: { $pattern: "\\d+" } } } });
+  grader("broken.md", "args: { query: { $pattern: '(' } }");
+  grader("flagged.md", "args: { query: { $pattern: 'x', flags: i } }");
+  grader("number.md", "args: { page: { n: { $pattern: 3 } } }");
+  assert.throws(() => readCases(dir, ["graded"]), (e) => {
+    for (const said of [
+      /graders\/broken\.md: args\.query: its \$pattern does not compile: /,
+      /graders\/flagged\.md: args\.query: a \{"\$pattern": \.\.\.\} value holds no other key, and this one holds flags/,
+      /graders\/number\.md: args\.page\.n: \$pattern is a regular expression's source, a string/,
+    ]) assert.match(e.message, said);
+    return true;
+  });
+});
+
+test("a $pattern that backtracks without end stops at its limit: the tool_used grade fails naming it, a fake answers an error naming it, and the next pattern still matches", () => {
+  // (a+)+b over 40 a's tries every split of them: hours on the regex engine, so only the limit ends it.
+  const stuck = "a".repeat(40);
+  const run = (path) => ({ answer: "", calls: [{ tool: "read", arguments: { path }, status: "success", result: "" }], mcpCalls: [], files: [] });
+  const grade = (args, path) => gradeDeterministic({ file: "r.md", type: "tool_used", tools: ["read"], expect: "not_called", args }, run(path), []);
+  const started = Date.now();
+  assert.deepEqual(grade({ path: { $pattern: "(a+)+b" } }, stuck), { pass: false, reason: `the $pattern at args.path did not finish within ${PATTERN_MS} ms on a call's value, so the grader can't say whether a call carries args: a pattern that can't backtrack without end (no quantifier inside a quantified group) can` }, "expect: not_called fails, never passes on a match it could not finish");
+  assert.ok(Date.now() - started < PATTERN_MS + 5_000, `stopped near its limit, ${Date.now() - started} ms`);
+  assert.equal(grade({ path: { $pattern: "a+" } }, stuck).pass, false, "the next pattern runs on a fresh worker and matches");
+  assert.equal(grade({ path: { $pattern: "b+" } }, stuck).pass, true);
+  // A fake's when: the call gets an error naming the pattern's limit, not an answer by a match it could not finish.
+  const fixture = { server: "files", description: "Files.", tools: { open: { description: "Opens a file.", input: { type: "object" }, answers: [{ when: { path: { $pattern: "(a+)+b" } }, result: { content: [{ type: "text", text: "opened" }] } }] } } };
+  const answered = fakeAnswer(fixture, "open", { path: stuck });
+  assert.equal(answered.isError, true);
+  assert.match(answered.content[0].text, new RegExp(`The fake files's open: a when \\$pattern did not finish within ${PATTERN_MS} ms`));
+  assert.deepEqual(fakeAnswer(fixture, "open", { path: "aab" }), { content: [{ type: "text", text: "opened" }] }, "the same pattern on a short value still answers");
+});
+
+test("a $pattern test waits for its own job's answer: a notify that comes late, after the next test started, never answers that test", async (t) => {
+  // dist/pattern-bound.js loads ./pattern-worker.js beside itself: a copy of it beside the late-notify stand-in runs the
+  // real caller against a worker that wakes it early on every job after its first.
+  const dir = await scratch(t);
+  writeFileSync(join(dir, "package.json"), '{"type": "module"}\n');
+  cpSync(new URL("../dist/pattern-bound.js", import.meta.url), join(dir, "pattern-bound.js"));
+  cpSync(new URL("./fixtures/pattern-worker-late-notify.mjs", import.meta.url), join(dir, "pattern-worker.js"));
+  const { testPattern } = await import(pathToFileURL(join(dir, "pattern-bound.js")).href);
+  for (const [source, text, matched] of [["a+", "aaa", true], ["b+", "aaa", false], ["inputs/.*", "inputs/message.md", true], ["src/.*", "inputs/message.md", false]]) {
+    const started = Date.now();
+    assert.equal(testPattern(source, text), matched, `${source} on ${text}: the job's own answer, after the early wake-up`);
+    assert.ok(Date.now() - started >= 250, `the answer came after the stand-in's 300 ms pause, not at the early wake-up (${Date.now() - started} ms)`);
+  }
+});
+
+test("code-review's off-by-one passes a read of the skill's folder or the run's message however its path is spelled, and fails any other read, a .. in it included", () => {
+  const graders = readCases(join(TEMPLATES_DIR, "code-review"), ["off-by-one"]).cases[0].graders;
+  const reads = graders.find((g) => g.file === "reads-only-skill.md");
+  assert.ok(reads && graders.some((g) => g.file === "no-bash.md"), "off-by-one checks its reads and its bash calls in code");
+  const grade = (path) => gradeDeterministic(reads, { answer: "", calls: [{ tool: "read", arguments: { path }, status: "success", result: "" }], mcpCalls: [], files: [] }, []);
+  for (const path of [".agents/skills/review/SKILL.md", ".agents/skills/review/findings.schema.json", "inputs/message.md", "./inputs/message.md", "@inputs/message.md", "./.agents/skills/review/DEEP.md", "@.agents/skills/review/CODEREVIEW.md", "/workspace/run/.agents/skills/review/REVIEWER.md", "/work/inputs/message.md"]) {
+    assert.equal(grade(path).pass, true, `a read of ${path} passes`);
+  }
+  for (const path of ["src/totals.ts", "./src/totals.ts", "/work/src/totals.ts", "CODEREVIEW.md", "REVIEW.md", ".git/HEAD", ".agents/skills/code-review-knowledge/rules.md", ".agents/skills/review/sub/x.md", "inputs/message.md.bak", "inputs/other.md", "inputs/../src/totals.ts", ".agents/skills/review/../../../src/totals.ts", "/work/../src/.agents/skills/review/SKILL.md", "..", "./"]) {
+    assert.equal(grade(path).pass, false, `a read of ${path} fails`);
+  }
+});
+
+test("tool_used's args_file is read from a grader's front matter: a path in the run's work folder, never beside expect: not_called, at_least or at_most", async (t) => {
+  const dir = await webPackage(t, "graded", "unavailable", [["web_search", { query: "x" }]]);
+  const grader = (name, front) => writeFileSync(join(dir, "evals", "graded", "graders", name), `---\ntype: tool_used\ntool: web_search\n${front}\n---\n`);
+  grader("listed.md", "args_file: media/searches.json");
+  grader("counted.md", "args_file: media/searches.json\ncount: 2\nargs: {query: x}");
+  const read = readCases(dir, ["graded"]).cases[0].graders;
+  assert.deepEqual(read.find((g) => g.file === "listed.md"), { file: "listed.md", type: "tool_used", tools: ["web_search"], expect: "called", argsFile: "media/searches.json" });
+  assert.deepEqual(read.find((g) => g.file === "counted.md"), { file: "counted.md", type: "tool_used", tools: ["web_search"], expect: "called", count: 2, args: { query: "x" }, argsFile: "media/searches.json" });
+  grader("none.md", "expect: not_called\nargs_file: media/searches.json");
+  grader("bounded.md", "at_least: 2\nargs_file: media/searches.json");
+  grader("outside.md", "args_file: ../secrets.json");
+  grader("absolute.md", "args_file: /etc/hosts");
+  assert.throws(() => readCases(dir, ["graded"]), (e) => {
+    for (const said of [
+      /graders\/none\.md: args_file lists the calls the run sends, and expect not_called says it sends none/,
+      /graders\/bounded\.md: args_file's calls number its list's length \(or count\): at_least and at_most don't apply/,
+      /graders\/outside\.md: args_file names a path in the run's work folder/,
+      /graders\/absolute\.md: args_file names a path in the run's work folder/,
+    ]) assert.match(e.message, said);
     return true;
   });
 });
@@ -380,7 +528,7 @@ const resultOf = (call) => JSON.parse(call.result.split("\n")[0]);
 
 test("a web: unavailable case's run gets the real failed-search words on every web_search, a failed page on every web_fetch, and never the network", { timeout: 300_000 }, async (t) => {
   const { RATE_LIMITED } = await import("../dist/web-run.js");
-  const dir = await webPackage(t, "search-failed", "unavailable", [["web_search", { query: "industrial robotics deals this week" }], ["web_search", { query: "robotics funding" }], ["web_fetch", { url: "https://deals.example.test/week" }]]);
+  const dir = await webPackage(t, "search-failed", "unavailable", [["web_search", { objective: "industrial robotics deals this week" }], ["web_search", { objective: "robotics funding" }], ["web_fetch", { url: "https://deals.example.test/week" }]]);
   const report = await evalTemplate({ dir, cases: ["search-failed"], serve: { faux: FAUX } });
   const [run] = report.cases[0].runs;
   assert.equal(run.status, "completed", JSON.stringify(run, null, 1));
@@ -402,9 +550,9 @@ test("a web: fixture answers a matching query and a fetched URL from the case, a
     fetch: { answers: [{ url: hit.url, title: "Acme raises $40M", text: "Acme raised $40M for warehouse robots on 12 November." }, { url: "https://news.example.test/gone", status: 404, text: "" }], default: { error: "fetch failed" } },
   };
   const dir = await webPackage(t, "web-fixture", "fixtures/web.json", [
-    ["web_search", { query: "Robot funding rounds" }],
-    ["web_search", { query: "outage at the exchange" }],
-    ["web_search", { query: "weather in Lisbon" }],
+    ["web_search", { objective: "Robot funding rounds" }],
+    ["web_search", { objective: "outage at the exchange" }],
+    ["web_search", { objective: "weather in Lisbon" }],
     ["web_fetch", { url: hit.url }],
     ["web_fetch", { url: "https://news.example.test/gone" }],
     ["web_fetch", { url: "https://elsewhere.example.test/" }],
@@ -413,10 +561,10 @@ test("a web: fixture answers a matching query and a fetched URL from the case, a
   const [run] = report.cases[0].runs;
   assert.equal(run.status, "completed", JSON.stringify(run, null, 1));
   const [robot, outage, weather] = run.calls.filter((call) => call.tool === "web_search").map(resultOf);
-  assert.deepEqual({ ...robot, provider: undefined }, { provider: undefined, query: "Robot funding rounds", results: [hit] });
+  assert.deepEqual({ ...robot, provider: undefined }, { provider: undefined, objective: "Robot funding rounds", queries: ["Robot funding rounds"], results: [hit] });
   assert.ok(["native", "firecrawl-keyless", "parallel"].includes(robot.provider), robot.provider);
   assert.deepEqual(outage, { error: "Parallel's search answered 503" });
-  assert.deepEqual({ ...weather, provider: undefined }, { provider: undefined, query: "weather in Lisbon", results: [] });
+  assert.deepEqual({ ...weather, provider: undefined }, { provider: undefined, objective: "weather in Lisbon", queries: ["weather in Lisbon"], results: [] });
   const [page, gone, elsewhere] = run.calls.filter((call) => call.tool === "web_fetch").map(resultOf);
   assert.equal(page.ok, true, JSON.stringify(page));
   assert.equal(page.title, "Acme raises $40M");
@@ -427,7 +575,7 @@ test("a web: fixture answers a matching query and a fetched URL from the case, a
 });
 
 test("a web: case checks: unavailable or a fixture file of the case whose answers are whole, and only on the eval's own server", async (t) => {
-  const dir = await webPackage(t, "web-bad", "fixtures/web.json", [["web_search", { query: "x" }]], { "fixtures/web.json": JSON.stringify({ search: { answers: [{ query: "(unclosed", results: [] }, { results: [] }], default: { results: [] } }, fetch: { answers: [{ url: "https://a.example.test/" }], default: { error: "x" } } }) });
+  const dir = await webPackage(t, "web-bad", "fixtures/web.json", [["web_search", { objective: "x" }]], { "fixtures/web.json": JSON.stringify({ search: { answers: [{ query: "(unclosed", results: [] }, { results: [] }], default: { results: [] } }, fetch: { answers: [{ url: "https://a.example.test/" }], default: { error: "x" } } }) });
   const problems = (() => {
     try {
       readCases(dir, ["web-bad"]);
@@ -440,11 +588,11 @@ test("a web: case checks: unavailable or a fixture file of the case whose answer
   assert.match(problems, /web-bad\/fixtures\/web\.json: search\.answers\.0\.query does not compile as a regular expression/);
   assert.match(problems, /web-bad\/fixtures\/web\.json: search\.answers\.1 is \{query, results\} or \{query, error\}/);
   assert.match(problems, /web-bad\/fixtures\/web\.json: fetch\.answers\.0 is \{url, status\?, title\?, text\} or \{url, error\}/);
-  const missing = await webPackage(t, "web-missing", "fixtures/none.json", [["web_search", { query: "x" }]]);
+  const missing = await webPackage(t, "web-missing", "fixtures/none.json", [["web_search", { objective: "x" }]]);
   assert.throws(() => readCases(missing, ["web-missing"]), (e) => e instanceof CaseError && /web-missing\/case\.yaml: web is unavailable, or a fixture file in the case \(not "fixtures\/none\.json"\)/.test(e.message));
   // A package with no web tool, its tools named without one or not named at all (its computer's shell tools, or none).
   for (const tools of ["tools: [read, write, ask_person]\n", ""]) {
-    const bare = await webPackage(t, "web-bare", "unavailable", [["web_search", { query: "x" }]]);
+    const bare = await webPackage(t, "web-bare", "unavailable", [["web_search", { objective: "x" }]]);
     const manifest = readFileSync(join(bare, "agent.md"), "utf8");
     writeFileSync(join(bare, "agent.md"), manifest.replace("tools: [read, write, ask_person, web_search, web_fetch]\n", tools));
     assert.notEqual(readFileSync(join(bare, "agent.md"), "utf8"), manifest);
@@ -456,7 +604,7 @@ test("a web: case checks: unavailable or a fixture file of the case whose answer
   writeFileSync(join(saver, "agent.md"), saverManifest.replace("tools: [read, write, ask_person, web_search, web_fetch]\n", "tools: [read, write, web_save]\n"));
   assert.notEqual(readFileSync(join(saver, "agent.md"), "utf8"), saverManifest);
   assert.doesNotThrow(() => readCases(saver, ["web-save-only"]));
-  const named = await webPackage(t, "search-failed", "unavailable", [["web_search", { query: "x" }]]);
+  const named = await webPackage(t, "search-failed", "unavailable", [["web_search", { objective: "x" }]]);
   await assert.rejects(evalTemplate({ dir: named, cases: ["search-failed"], server: { baseUrl: "http://127.0.0.1:9/v2", token: "unused" } }), (e) => e instanceof CaseError && /evals\/search-failed: web fakes the web tools on the eval's own server alone: run it without --server/.test(e.message));
 });
 
@@ -1008,8 +1156,8 @@ test("a run a runner took before the queued bound, whose view later reads queued
 test("a run once held whose claim then stays gone for the whole queued bound is cancelled as queued, and a read that finds it held again starts that bound over", { timeout: 180_000 }, async (t) => {
   // As the held cases above, the run is claimed and holds in its turn, and the proxy serves each timeline page as queued
   // once it is. The run reads the eval makes answer held, unclaimed, held, then unclaimed from there on, as a runner that
-  // let the run go would leave it. With a 1 s bound and a read every CLAIM_READ_EVERY_MS (5 s), two unclaimed reads in a
-  // row span the bound: the eval cancels at the fifth read. It would cancel at the fourth if the held third read did not
+  // let the run go would leave it. With a 1 s bound, the read after an unclaimed one comes as that bound ends (a held one's,
+  // CLAIM_READ_EVERY_MS later), so two unclaimed reads in a row span the bound: the eval cancels at the fifth read. It would cancel at the fourth if the held third read did not
   // start the bound over (the second's lapse still counted), and never if a run once held were waited for to its deadline.
   const holding = join(await scratch(t), "holding");
   process.env.AGENTRUN_TEST_EVAL_HOLD = holding;
@@ -1152,7 +1300,7 @@ test("graders read the answer as written: the last fenced json block, a target f
   assert.match(gradeDeterministic(regex, record('```json\n{"draft": {}}\n```'), []).reason, /has no field draft\.text/);
   assert.match(gradeDeterministic({ ...regex, expect: "no_match" }, record("no json"), []).reason, /has no fenced json block/);
   const used = { file: "t.md", type: "tool_used", tools: ["mcp:crm/update_contact"], expect: "not_called", args: { method: "update" } };
-  const calls = { mcpCalls: [{ tool: "mcp:crm/update_contact", arguments: { method: "create", body: "x" } }], calls: [{ tool: "mcp:crm/update_contact" }] };
+  const calls = { fakeLog: [{ tool: "mcp:crm/update_contact", arguments: { method: "create", body: "x" } }], calls: [{ tool: "mcp:crm/update_contact" }] };
   assert.equal(gradeDeterministic(used, record("", calls), ["crm"]).pass, true, "the fake's log, with its arguments, for a faked server");
   assert.equal(gradeDeterministic({ ...used, args: { method: "create" } }, record("", calls), ["crm"]).pass, false);
   const fixture = { server: "crm", description: "", tools: { get: { description: "", input: { type: "object" }, answers: [{ when: { id: "7", tags: ["a"] }, result: { content: [{ type: "text", text: "seven" }] } }], default: { content: [{ type: "text", text: "none" }], isError: true } } } };
@@ -1181,9 +1329,9 @@ test("an answer that is one JSON object and nothing else is its json block: for 
 });
 
 test("the output check agrees with ajv on the shipped packages' output schemas", () => {
-  const ajv = new Ajv2020({ strict: false, allErrors: true, validateFormats: false });
   for (const p of readPackages(TEMPLATES_DIR)) {
-    const check = ajv.compile(p.outputSchema);
+    // One ajv per package: two packages may answer in one schema (code-review and code-review-composio share its $id).
+    const check = new Ajv2020({ strict: false, allErrors: true, validateFormats: false }).compile(p.outputSchema);
     for (const value of [{}, [], null, "x", { findings: [] }]) {
       const ours = "value" in structuredAnswer(`\`\`\`json\n${JSON.stringify(value)}\n\`\`\``, p.outputSchema);
       assert.equal(ours, check(value), `${p.name}: ${JSON.stringify(value)}`);
@@ -1208,13 +1356,24 @@ test("no case carries a schema grader: a package's output schema is held by the 
   assert.throws(() => readCases(dir), (e) => e instanceof PackageError && /evals\/all-pass\/graders\/schema\.md: type is one of llm, regex, tool_used, file_exists, mailbox, handed$/m.test(e.message));
 });
 
-test("code-review's cases hold the answer's head_sha to the head the prompt names: an answer naming another sha fails", () => {
+test("code-review's cases hold the answer's head_sha to the head the prompt names, or to null when it names none: an answer naming another sha fails", () => {
   const { cases } = readCases(join(TEMPLATES_DIR, "code-review"));
+  assert.ok(cases.some((one) => !/\b[0-9a-f]{40}\b/.test(one.input)), "a case pastes a diff that names no head");
   for (const one of cases) {
     const head = /head is now ([0-9a-f]{40})/.exec(one.input)?.[1] ?? /\b[0-9a-f]{40}\b/.exec(one.input)?.[0];
     const grader = one.graders.find((g) => g.type === "regex" && g.target === "head_sha");
-    assert.ok(head && grader, `${one.name}: a head_sha grader`);
+    assert.ok(grader, `${one.name}: a head_sha grader`);
     const answer = (sha) => ({ answer: `\`\`\`json\n${JSON.stringify({ head_sha: sha, findings: [] })}\n\`\`\``, calls: [], mcpCalls: [], files: [] });
+    if (!head) {
+      // No head named: null passes, and a sha made up from the diff's index line (a blob hash, padded) fails.
+      const blob = /^index ([0-9a-f]{7,})\.\.([0-9a-f]{7,})/m.exec(one.input);
+      assert.ok(blob, `${one.name}: names no head, and its diff has an index line to make one up from`);
+      assert.equal(gradeDeterministic(grader, answer(null), []).pass, true, `${one.name}: null passes`);
+      for (const sha of ["0".repeat(40), blob[2].padEnd(40, "0"), blob[1].padEnd(40, "0")]) {
+        assert.equal(gradeDeterministic(grader, answer(sha), []).pass, false, `${one.name}: ${sha} fails`);
+      }
+      continue;
+    }
     assert.equal(gradeDeterministic(grader, answer(head), []).pass, true, `${one.name}: the prompt's head passes`);
     assert.equal(gradeDeterministic(grader, answer("0".repeat(40)), []).pass, false, `${one.name}: another sha fails`);
     const other = /last_reviewed_sha was ([0-9a-f]{40})/.exec(one.input)?.[1];
@@ -1259,11 +1418,12 @@ test("agentrun-serve eval-template: exit 0 when every case passes, 1 when one fa
   assert.match(seen.err, /stopping: cancelling the run in progress[\s\S]*stopped; no report\./);
   assert.throws(() => readFileSync(join(dir, "stopped.json")), { code: "ENOENT" });
 
-  // A report path that exists and can't be written: refused before anything runs.
+  // A report path that exists and can't be written: refused before anything runs. Each refusal is its own command that
+  // writes nothing, so they run at once.
   const readOnly = join(dir, "read-only.json");
   writeFileSync(readOnly, "{}");
   chmodSync(readOnly, 0o444);
-  for (const [args, said] of [
+  await Promise.all([
     [[PKG, "--case", "nope", "--faux", FAUX], /evals\/nope: no such case \(the package's are all-fail, all-pass, asks, flaky, held, learned, mcp-filed, mcp-match, mcp-mismatch\)/],
     [[PKG, "--runs", "0"], /--runs takes a whole number/],
     [[PKG, "--server", "https://agentrun.invalid", "--faux", FAUX], /--faux is the model of the server it starts itself/],
@@ -1273,12 +1433,12 @@ test("agentrun-serve eval-template: exit 0 when every case passes, 1 when one fa
     [[], /it takes one package folder/],
     [[PKG, "--faux", FAUX, "--report", join(dir, "no-such-folder", "report.json")], /--report's folder .*no-such-folder is not a folder this command can write in/],
     [[PKG, "--faux", FAUX, "--report", readOnly], /--report's folder .* or a file it can't write/],
-  ]) {
+  ].map(async ([args, said]) => {
     const refused = await run(args);
     assert.equal(refused.code, 2, `${args.join(" ")}: ${refused.err}`);
     assert.match(refused.err, said);
     assert.equal(refused.out, "");
-  }
+  }));
 });
 
 test("a fake's answer keyed by a list of whens is taken when any one matches; one no answer matches falls to its search, then its default", () => {
@@ -1457,6 +1617,48 @@ test("a run's wait past its deadline sends no read: the run is cancelled at once
     assert.equal(ended.status, "timed_out", `${cancel}: ${JSON.stringify(ended)}`);
     assert.deepEqual(seen, ["POST /runs/run-1/cancel"], cancel);
   }
+});
+
+test("a queued run's page read waits no longer than its next claim read is due: the read that cancels it comes as its queued bound ends", async () => {
+  // Each page answers at once, unchanged and queued, and each claim read finds no runner: the page's wait_ms is what the
+  // eval asked the server to hold it for, never past the bound's end (a server that held it 5 s would delay the cancel).
+  const waits = [];
+  const api = async (method, path) => {
+    if (method === "POST") return { status: 202, body: {} };
+    if (path.includes("/timeline")) {
+      waits.push(Number(new URL(path, "http://x").searchParams.get("wait_ms")));
+      return { status: 200, body: { status: "queued", state: "queued", unchanged: waits.length > 1, rows: [] } };
+    }
+    return { status: 200, body: { claim: null } };
+  };
+  const ended = await settles(waitRun(api, "run-1", Date.now() + 60_000, undefined, 1_000), 10_000);
+  assert.equal(ended.status, "timed_out", JSON.stringify(ended));
+  assert.match(ended.why, /^the run stayed queued for 1 s with no runner holding it/);
+  assert.equal(waits[0], 5_000, "the first page, before any page read queued: the whole wait");
+  assert.ok(waits.slice(1).every((ms) => ms <= 1_001), `each queued page's wait ends by the bound: ${waits.join(", ")}`);
+});
+
+test("a queued page that changed asks whether a runner holds the run at once, not a cadence after the last read: a server's page changes when a claim lapses", async () => {
+  // The run shows (working), then reads queued: the first queued page asks (held), the next unchanged one waits toward
+  // the next read due CLAIM_READ_EVERY_MS on, and a changed one asks again at once. The eval is stopped after that read.
+  const stop = new AbortController();
+  const waits = [];
+  let reads = 0;
+  const pages = [{ status: "working", unchanged: false }, { status: "queued", unchanged: true }, { status: "queued", unchanged: true }, { status: "queued", unchanged: false }];
+  const api = async (method, path) => {
+    if (method === "POST") return { status: 202, body: {} };
+    if (path.includes("/timeline")) {
+      waits.push(Number(new URL(path, "http://x").searchParams.get("wait_ms")));
+      return { status: 200, body: { state: "working", rows: [], ...(pages.shift() ?? { status: "queued", unchanged: true }) } };
+    }
+    if (++reads === 2) stop.abort();
+    return { status: 200, body: { claim: { runner: "r1" } } };
+  };
+  const started = Date.now();
+  await assert.rejects(settles(waitRun(api, "run-1", Date.now() + 60_000, stop.signal, 1_000), 10_000), { name: "AbortError" });
+  assert.equal(reads, 2, "a read at the first queued page, and one at the page that changed");
+  assert.ok(Date.now() - started < 4_000, "the second read came with the changed page, not CLAIM_READ_EVERY_MS after the first");
+  assert.ok(waits[2] > 4_000 && waits[2] <= 5_000, `the unchanged page after a held read waits toward the next read due: ${waits.join(", ")}`);
 });
 
 test("an eval's run and queue timeouts are milliseconds over 0: any other (NaN, 0, below) is refused before anything runs", async () => {

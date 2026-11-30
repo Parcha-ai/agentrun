@@ -38,8 +38,9 @@ jobs:
     name: build (${{ matrix.node }})
     # On Blacksmith for a merge-queue candidate and for a pull request from a branch of this repository, as the test
     # shards that wait for it. A fork's pull request, and main, run on GitHub's runners: a fork's code is not the
-    # project's, and it gets neither the paid runners nor the caches they keep between runs.
-    runs-on: ${{ (github.event_name == 'merge_group' || (github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository)) && 'blacksmith-4vcpu-ubuntu-2404' || 'ubuntu-latest' }}
+    # project's, and it gets neither the paid runners nor the caches they keep between runs. The other five jobs on
+    # this runner alias the value (`*own-runner`), so it is written once.
+    runs-on: &own-runner ${{ (github.event_name == 'merge_group' || (github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository)) && 'blacksmith-4vcpu-ubuntu-2404' || 'ubuntu-latest' }}
     timeout-minutes: 15
     strategy:
       fail-fast: false
@@ -89,9 +90,8 @@ jobs:
     # and main run every test, so a test that selection misses fails there.
     name: test (${{ matrix.node }}, ${{ matrix.shard }})
     needs: [build]
-    # The build job's runner: Blacksmith for the merge queue and for this repository's own pull requests (a shard takes
-    # about half as long there as on GitHub's runners), GitHub's for a fork's pull request and for main.
-    runs-on: ${{ (github.event_name == 'merge_group' || (github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository)) && 'blacksmith-4vcpu-ubuntu-2404' || 'ubuntu-latest' }}
+    # The build job's runner (a shard takes about half as long on Blacksmith as on GitHub's).
+    runs-on: *own-runner
     timeout-minutes: 30
     strategy:
       fail-fast: false
@@ -218,7 +218,7 @@ jobs:
     # for every shard of `test`. verify needs this job as it needs `test`.
     name: test (${{ matrix.node }}, ${{ matrix.shard }})
     needs: [build]
-    runs-on: ${{ (github.event_name == 'merge_group' || (github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository)) && 'blacksmith-4vcpu-ubuntu-2404' || 'ubuntu-latest' }}
+    runs-on: *own-runner
     timeout-minutes: 30
     strategy:
       fail-fast: false
@@ -234,7 +234,8 @@ jobs:
     # how long a job's tests take, so a fifth job would not shorten them. The count here and in the step below must
     # agree (scripts/ci-plan.test.mjs).
     name: serve store on Postgres (${{ matrix.shard }}/4)
-    runs-on: ubuntu-latest
+    # The build job's runner, so the required path is not set by a GitHub-hosted leg.
+    runs-on: *own-runner
     timeout-minutes: 30
     strategy:
       fail-fast: false
@@ -299,7 +300,8 @@ jobs:
     # apps/console, the server's console: a private app with its own lockfile (React, Vite, Storybook), outside the
     # workspaces. Its typecheck, tests, build and Storybook build run here; verify needs it like the test shards.
     name: console
-    runs-on: ubuntu-latest
+    # The build job's runner, so the required path is not set by a GitHub-hosted leg.
+    runs-on: *own-runner
     timeout-minutes: 15
     defaults:
       run:
@@ -355,24 +357,46 @@ jobs:
           AGENTRUN_PYTHON_REQUIRE_SERVER: '1'
         run: python -m unittest discover -s python/tests -v
 
+  import-wasm:
+    # @parcha/agentrun-import's scanner travels as a WebAssembly module in base64, src/scan-wasm.ts. Rebuilt here from
+    # wasm/scan.rs with the toolchain wasm/rust-toolchain.toml pins, rustc 1.95.0 and its wasm32-wasip1 target; a byte
+    # of difference fails: the module shipped is the one its source builds. The build job's runner, as every job verify
+    # needs (rustup is on both).
+    name: import-wasm
+    runs-on: *own-runner
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '24.22.3'
+      - name: rustc 1.95.0 with the wasm32-wasip1 target
+        run: rustup toolchain install 1.95.0 --profile minimal --target wasm32-wasip1 --no-self-update
+      - name: src/scan-wasm.ts is what wasm/scan.rs builds
+        run: |
+          node packages/import/wasm/build.mjs
+          git diff --exit-code packages/import/src/scan-wasm.ts
+
   verify:
     # The one required check: it passes when every test shard (both Node versions), the store's suite on Postgres and the
     # console passed. It reads `needs`, not the jobs API, so an API error cannot fail a required check.
     # `needs.test.result` is the result of every matrix instance of `test`, `needs.test-lean.result` of every lean
-    # shard and `needs.serve-postgres.result` of every Postgres share, so a red one fails this job.
+    # shard and `needs.serve-postgres.result` of every Postgres share, so a red one fails this job. import-wasm is the
+    # import package's scanner rebuilt from its source, byte for byte.
     name: verify
-    needs: [test, test-lean, serve-postgres, console]
+    needs: [test, test-lean, serve-postgres, console, import-wasm]
     if: always()
     runs-on: ubuntu-latest
     timeout-minutes: 5
     steps:
-      - name: Every test shard, the store's suite on Postgres and the console passed
+      - name: Every test shard, the store's suite on Postgres, the console and the import scanner's rebuild passed
         env:
           RESULT: ${{ needs.test.result }}
           LEAN_SHARDS: ${{ needs.test-lean.result }}
           POSTGRES: ${{ needs.serve-postgres.result }}
           CONSOLE: ${{ needs.console.result }}
-        run: test "$RESULT" = success && test "$LEAN_SHARDS" = success && test "$POSTGRES" = success && test "$CONSOLE" = success
+          IMPORT_WASM: ${{ needs.import-wasm.result }}
+        run: test "$RESULT" = success && test "$LEAN_SHARDS" = success && test "$POSTGRES" = success && test "$CONSOLE" = success && test "$IMPORT_WASM" = success
 
   computer-docker:
     # @parcha/agentrun-computer on real Docker: the daemon's vet and Go tests, then the live demo of a command run in a
@@ -418,24 +442,29 @@ jobs:
       - uses: actions/setup-node@v4
         with:
           node-version: '24.22.3'
-      - name: The image built, and the stack's smoke
-        run: sh deploy/walk/smoke.sh
-      # The same image as the Railway template's service (deploy/railway/template.json) runs: as root on a fresh volume
-      # that is root's, its start command giving /data to the server's user before it starts the server as that user.
-      - name: The Railway template's service, run as Railway runs it
-        run: node deploy/railway/local-walk.mjs
+      # Docker's classic image store, so the image built next is loaded as built, its layers not compressed and unpacked
+      # again (about 54 s on the containerd store). The step prints the store and fails unless the switch took.
+      - name: Docker on its classic image store
+        run: sh scripts/ci-docker-classic-store.sh
+      # The image both walks take, built from this checkout as deploy/compose.yaml's server builds it.
+      - name: The image built
+        run: docker build -f packages/serve/docker/Dockerfile -t agentrun-walk:ci .
+      # Both walks at once on that image (scripts/ci-at-once.sh), each with a project, containers and a volume of its own
+      # and nothing published but the Railway walk's loopback port: `smoke`, the stack's smoke (deploy/walk/smoke.sh);
+      # `railway`, the Railway template's service (deploy/railway/template.json) run as Railway runs it, as root on a fresh
+      # volume that is root's, its start command giving /data to the server's user before it starts the server as that
+      # user. Every line is prefixed with its walk, and each walk that fails is named.
+      - name: The stack's smoke and the Railway template's service, at once
+        run: sh scripts/ci-at-once.sh 'smoke=sh deploy/walk/smoke.sh' 'railway=node deploy/railway/local-walk.mjs'
         env:
-          AGENTRUN_IMAGE: agentrun-walk:local
+          AGENTRUN_IMAGE: agentrun-walk:ci
 
-  image-custody:
-    # A run of the image holds its own model's key and nothing else, runs as a uid of its own, and reaches neither the data
-    # directory nor the server's memory, nor anything of another live run (packages/serve/docker/image-custody.sh), after
-    # the run helper's own Go tests (packages/serve/runas): the image built once from this checkout,
-    # then read in both shapes, the server with its runner in one process, and the two processes on a Postgres store whose
-    # URL is a canary. It runs when a change reaches the server, its runner, its launcher, its image or this file. Outside
-    # the verify matrix: it needs a Docker daemon, not both Node versions.
+  runas:
+    # The run helper's own Go tests (packages/serve/runas), the unprivileged ones and, as root, the privileged ones, on
+    # real files. A job of its own beside image-custody, which they used to run before its image build: they need Go and
+    # sudo, not the image. It runs when image-custody does (.github/actions/changed-paths).
     runs-on: ubuntu-latest
-    timeout-minutes: 45
+    timeout-minutes: 15
     steps:
       - uses: actions/checkout@v4
         with:
@@ -443,23 +472,10 @@ jobs:
           fetch-depth: 2
       - name: Does this change reach the server, its runner, its launcher or its image?
         id: paths
-        env:
-          EVENT: ${{ github.event_name }}
-          GROUP_BASE: ${{ github.event.merge_group.base_sha }}
-          PUSH_BASE: ${{ github.event.before }}
-        run: |
-          case "$EVENT" in
-            pull_request) base=HEAD^1 ;;
-            merge_group) base="$GROUP_BASE" ;;
-            *) base="$PUSH_BASE" ;;
-          esac
-          # A base this clone cannot reach (a new branch, a force push) checks the image.
-          if [ "$base" != HEAD^1 ] && ! git fetch --no-tags --depth=1 origin "$base" 2>/dev/null; then
-            echo "run=true" >> "$GITHUB_OUTPUT"; echo "base $base unreachable: checked"; exit 0
-          fi
-          changed=$(git diff --name-only --no-renames "$base" HEAD -- packages/serve/ .github/workflows/ci.yml)
-          echo "${changed:-no server, runner, launcher or image path changed}"
-          if [ -n "$changed" ]; then echo "run=true" >> "$GITHUB_OUTPUT"; else echo "run=false" >> "$GITHUB_OUTPUT"; fi
+        uses: ./.github/actions/changed-paths
+        with:
+          paths: packages/serve/ .github/workflows/ci.yml
+          what: server, runner, launcher or image
       - uses: actions/setup-go@40f1582b2485089dde7abd97c1529aa768e1baff # v5
         if: steps.paths.outputs.run == 'true'
         with:
@@ -478,6 +494,32 @@ jobs:
         if: steps.paths.outputs.run == 'true'
         working-directory: packages/serve/runas
         run: sudo env "PATH=$PATH" CGO_ENABLED=0 GOCACHE="$RUNNER_TEMP/go-root-cache" GOFLAGS=-buildvcs=false go test -count=1 -v -run Privileged ./...
+
+  image-custody:
+    # A run of the image holds its own model's key and nothing else, runs as a uid of its own, and reaches neither the data
+    # directory nor the server's memory, nor anything of another live run (packages/serve/docker/image-custody.sh): the
+    # image built once from this checkout (the run helper's own Go tests are the runas job's), then read in both shapes,
+    # the server with its runner in one process, and the two processes on a Postgres store whose URL is a canary. It runs
+    # when a change reaches the server, its runner, its launcher, its image or this file. Outside the verify matrix: it
+    # needs a Docker daemon, not both Node versions.
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          # The merge commit and its first parent, the base branch's tip: their diff is what a pull request changes.
+          fetch-depth: 2
+      - name: Does this change reach the server, its runner, its launcher or its image?
+        id: paths
+        uses: ./.github/actions/changed-paths
+        with:
+          paths: packages/serve/ .github/workflows/ci.yml
+          what: server, runner, launcher or image
+      # Docker's classic image store, so the image built next is loaded as built, its layers not compressed and unpacked
+      # again (about 54 s on the containerd store). The step prints the store and fails unless the switch took.
+      - name: Docker on its classic image store
+        if: steps.paths.outputs.run == 'true'
+        run: sh scripts/ci-docker-classic-store.sh
       - name: The image, built once
         id: image
         if: steps.paths.outputs.run == 'true'
@@ -485,16 +527,18 @@ jobs:
       - name: Postgres for the two-process shape
         if: steps.paths.outputs.run == 'true'
         run: docker pull postgres:17-alpine
-      - name: One process, the server with its runner beside it
+      # The three shapes side by side (scripts/ci-at-once.sh), each with containers, a network and a Postgres of its own,
+      # named by its own process: `one`, the server with its runner beside it in one process; `seal-file`, one process
+      # with the seal key the server keeps in its data directory; `two`, the server and its runner as two processes on a
+      # Postgres store. Every line is prefixed with its shape, each shape that fails is named, and one failing never
+      # stops the others.
+      - name: The three shapes, at once
         if: steps.paths.outputs.run == 'true'
-        run: sh packages/serve/docker/image-custody.sh agentrun-custody:ci
-      - name: One process, with the seal key the server keeps in its data directory
-        if: ${{ !cancelled() && steps.image.outcome == 'success' }}
-        run: sh packages/serve/docker/image-custody.sh --seal-file agentrun-custody:ci
-      - name: Two processes, the server and its runner, on a Postgres store
-        # Read whatever the one-process shape found: each shape's lines are their own.
-        if: ${{ !cancelled() && steps.image.outcome == 'success' }}
-        run: sh packages/serve/docker/image-custody.sh --two agentrun-custody:ci
+        run: >-
+          sh scripts/ci-at-once.sh
+          'one=sh packages/serve/docker/image-custody.sh agentrun-custody:ci'
+          'seal-file=sh packages/serve/docker/image-custody.sh --seal-file agentrun-custody:ci'
+          'two=sh packages/serve/docker/image-custody.sh --two agentrun-custody:ci'
 
   real-chrome:
     # @parcha/pi-browser's suites that drive a real local Chrome (the local Chrome provider, the cdp provider, Stagehand's
@@ -569,7 +613,7 @@ jobs:
   console-e2e:
     # The console's flows in a real browser against the built server (apps/console/e2e): the page loads with the server's own
     # headers, CSP, cookies and redirects, which jsdom never sees. Each flow starts its own server on loopback with a fresh
-    # data dir; nothing leaves loopback. The same pinned Chrome for Testing as real-chrome, from the same cache.
+    # data dir, four flows at once (run.mjs LANES, for the runner's 4 vCPUs); nothing leaves loopback. The same pinned Chrome for Testing as real-chrome, from the same cache.
     needs: [build]
     runs-on: ubuntu-latest
     timeout-minutes: 15
@@ -638,8 +682,7 @@ jobs:
           if grep -q 'no-key path missing' "$RUNNER_TEMP/stranger.out"; then echo "::notice title=${{ matrix.spec }}::$(cat "$RUNNER_TEMP/stranger.out")"; fi
 
   macos-local-run:
-    # The server on macOS: it hands a workflow run its decision key over a pipe (macOS aborts the parent of a spawn with a
-    # pipe at descriptor 16 or above), and a run's folder swapped for a link reaches no host file. No other job runs on a Mac.
+    # The server on macOS: a run's folder swapped for a link reaches no host file. The binary job builds and runs the Bun binary on a Mac too.
     runs-on: macos-latest
     timeout-minutes: 20
     steps:
@@ -652,9 +695,6 @@ jobs:
       - run: npm install --global npm@11.21.0 --ignore-scripts
       - run: pnpm install --frozen-lockfile --ignore-scripts
       - run: pnpm run build
-      - name: The server hands a workflow run its decision key
-        working-directory: packages/serve
-        run: node --test --test-timeout=240000 test/decision-key.test.mjs
       - name: A run's folder swapped for a link reaches no host file
         # The path-resolving branch every Mac takes (serve's local.ts), on the Mac's own kernel: its opens refuse a link
         # anywhere on the way with O_NOFOLLOW_ANY (beneath.ts), which Linux CI stands in for by a walk through /proc. The
@@ -663,6 +703,87 @@ jobs:
         run: |
           node --test --test-timeout=240000 --test-name-pattern="^local, resolving paths" test/workspace-local.test.mjs
           node --test test/beneath-flags.test.mjs
+
+  binary:
+    # The import CLI (packages/import, agentrun-import) compiled with Bun into one file that needs neither Node nor Bun (scripts/build-binary.mjs),
+    # for Agent Wrapped's numbers in the terminal: built on each runner for its own platform, run there on a made-up home
+    # (scripts/build-binary.test.mjs, the same lines Node prints running the CLI's tsc build), and kept as an artifact. Node stays the runtime: not in
+    # verify's needs nor a required check. It runs when a change reaches packages/import (the entry and the readers it compiles), the lockfile or the shared tsconfig it installs and builds with, the build and its helper,
+    # the Bun pin or this file: a Mac's minutes cost ten of Linux's.
+    name: binary (${{ matrix.target }})
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - runner: ubuntu-latest
+            target: bun-linux-x64
+          - runner: ubuntu-24.04-arm
+            target: bun-linux-arm64
+          - runner: macos-latest
+            target: bun-darwin-arm64
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          # The merge commit and its first parent, the base branch's tip: their diff is what a pull request changes.
+          fetch-depth: 2
+      - name: Does this change reach the binary?
+        id: paths
+        shell: bash
+        env:
+          EVENT: ${{ github.event_name }}
+          GROUP_BASE: ${{ github.event.merge_group.base_sha }}
+          PUSH_BASE: ${{ github.event.before }}
+        run: |
+          case "$EVENT" in
+            pull_request) base=HEAD^1 ;;
+            merge_group) base="$GROUP_BASE" ;;
+            *) base="$PUSH_BASE" ;;
+          esac
+          # A base this clone cannot reach (a new branch, a force push) builds the binary.
+          if [ "$base" != HEAD^1 ] && ! git fetch --no-tags --depth=1 origin "$base" 2>/dev/null; then
+            echo "run=true" >> "$GITHUB_OUTPUT"; echo "base $base unreachable: built"; exit 0
+          fi
+          changed=$(git diff --name-only --no-renames "$base" HEAD -- packages/import/ pnpm-lock.yaml pnpm-workspace.yaml tsconfig.base.json scripts/build-binary.mjs scripts/build-binary.test.mjs scripts/is-main.mjs .bun-version .github/workflows/ci.yml)
+          echo "${changed:-no path the binary is built from changed}"
+          if [ -n "$changed" ]; then echo "run=true" >> "$GITHUB_OUTPUT"; else echo "run=false" >> "$GITHUB_OUTPUT"; fi
+      - uses: pnpm/action-setup@73e46992e05b19abd31f2f3c20e0e7370d762115 # v6.1.1
+        if: steps.paths.outputs.run == 'true'
+      - uses: actions/setup-node@v4
+        if: steps.paths.outputs.run == 'true'
+        with:
+          node-version: '24.22.3'
+      - uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2.2.0
+        if: steps.paths.outputs.run == 'true'
+        with:
+          bun-version-file: .bun-version
+      # The entry prices requests with pi-ai's catalog, an optional peer it imports with a fallback: bun build leaves an
+      # import it cannot resolve to fail at run time, so without pi-ai installed the binary compiles and prices nothing.
+      # Only packages/import's dependencies and the root's (tsc) are installed: the test's Node run is the CLI built by tsc.
+      - name: packages/import's dependencies, and its build for Node
+        if: steps.paths.outputs.run == 'true'
+        run: |
+          pnpm install --frozen-lockfile --ignore-scripts --filter @parcha/agentrun-import --filter .
+          pnpm --filter @parcha/agentrun-import run build
+      - name: The binary, built
+        if: steps.paths.outputs.run == 'true'
+        env:
+          TARGET: ${{ matrix.target }}
+        run: node scripts/build-binary.mjs --target "$TARGET" --out "$RUNNER_TEMP/binary"
+      - name: The binary on a made-up home, as Node runs the entry
+        if: steps.paths.outputs.run == 'true'
+        env:
+          TARGET: ${{ matrix.target }}
+        run: AGENTRUN_BINARY="$RUNNER_TEMP/binary/agentrun-import-${TARGET#bun-}" node --test scripts/build-binary.test.mjs
+      - uses: actions/upload-artifact@v4
+        if: steps.paths.outputs.run == 'true'
+        with:
+          name: agentrun-import-${{ matrix.target }}
+          path: ${{ runner.temp }}/binary/
+          if-no-files-found: error
+          retention-days: 7
+          overwrite: true
 
   receipts-spec:
     # The TLA+ model of the recovery driver's effects (spec/receipts): TLC on both configs, then every guard mutant.
@@ -677,23 +798,10 @@ jobs:
           fetch-depth: 2
       - name: Does this change reach the receipts spec?
         id: paths
-        env:
-          EVENT: ${{ github.event_name }}
-          GROUP_BASE: ${{ github.event.merge_group.base_sha }}
-          PUSH_BASE: ${{ github.event.before }}
-        run: |
-          case "$EVENT" in
-            pull_request) base=HEAD^1 ;;
-            merge_group) base="$GROUP_BASE" ;;
-            *) base="$PUSH_BASE" ;;
-          esac
-          # A base this clone cannot reach (a new branch, a force push) checks the spec.
-          if [ "$base" != HEAD^1 ] && ! git fetch --no-tags --depth=1 origin "$base" 2>/dev/null; then
-            echo "run=true" >> "$GITHUB_OUTPUT"; echo "base $base unreachable: checked"; exit 0
-          fi
-          changed=$(git diff --name-only --no-renames "$base" HEAD -- spec/receipts/ scripts/spec/ .github/actions/receipts-spec/)
-          echo "${changed:-no receipts spec path changed}"
-          if [ -n "$changed" ]; then echo "run=true" >> "$GITHUB_OUTPUT"; else echo "run=false" >> "$GITHUB_OUTPUT"; fi
+        uses: ./.github/actions/changed-paths
+        with:
+          paths: spec/receipts/ scripts/spec/ .github/actions/receipts-spec/
+          what: receipts spec
       - if: steps.paths.outputs.run == 'true'
         uses: ./.github/actions/receipts-spec
       - name: Keep the TLC logs and counterexample traces

@@ -12,12 +12,15 @@
 // hold secrets (an API key, exported variables, MCP servers' tokens) and lasts the check.
 // The check runs in the person's own home, as does a run on macOS, where the CLI's tokens are in the login keychain.
 import { spawn } from "node:child_process";
+import { createHash } from "node:crypto";
 import { accessSync, closeSync, constants, mkdtempSync, openSync, readSync, rmSync, statSync } from "node:fs";
 import { type FileHandle, lstat, mkdir, open, readdir, readFile, rm, writeFile } from "node:fs/promises";
 import { homedir, tmpdir } from "node:os";
 import { delimiter, join } from "node:path";
 import type { ModelPort, ModelUsage } from "@parcha/agentrun-kernel";
+import type { TurnBudget, TurnSpan } from "@parcha/agentrun-kernel/process";
 import { parentWatched, type ParentWatch } from "@parcha/agentrun-kernel/host";
+import { loginUser } from "./login-user.js";
 
 /** Where the pinned CLI keeps a login: its credentials file's directory (`CLAUDE_SECURESTORAGE_CONFIG_DIR`) and its
  *  Anthropic profiles (`ANTHROPIC_CONFIG_DIR`). The CLI reads and writes both; nothing else does. */
@@ -40,6 +43,13 @@ export interface ClaudeAgentLogin {
    *  server's `HOME` when its user owns it, else that user's own home), so the status check, the sign-in and a run on
    *  macOS all run in that one home (personHome). With `home`, the same folder. */
   userHome?: string;
+  /** Set where `userHome` is not the home a terminal with the server's env has (serve's homeOf: that env's `HOME` was
+   *  another user's, so the server's user's own home was taken): the line a person runs (loginCommand) then carries
+   *  `HOME`, so it signs in where the server reads, never in that terminal's own home. */
+  homeApart?: boolean;
+  /** Set only for AgentRun's own login folder (serve's place `agentrun`), which no CLI of the person's uses: the one
+   *  place whose Keychain item left under the account "unknown" is deleted here (dropUnknownItem). */
+  own?: boolean;
 }
 
 /** A login handed to the CLI as its access token alone, by a host that holds the login itself. `token()` is asked at
@@ -107,11 +117,12 @@ const FOLDER_VARS = ["CLAUDE_CONFIG_DIR", "CLAUDE_SECURESTORAGE_CONFIG_DIR"] as 
  *  holding '=' as one more variable, so a CLI path holding one (/data/a=b/claude) goes to `sh -c` as its `$0`, single
  *  quoted, which every one of those shells reads alike too. What env skips: a `claude` alias or function of the
  *  person's shell. Elsewhere nothing is cleared, and the line is the variables in front of the CLI, as a shell reads
- *  them (sh, bash, zsh, fish 3.1 and later; not tcsh). `platform`: as signInEnv's. */
+ *  them (sh, bash, zsh, fish 3.1 and later; not tcsh). A login whose home is not the terminal's (`homeApart`) carries
+ *  `HOME` first (personHome), as the sign-in this host starts does. `platform`: as signInEnv's. */
 export const loginCommand = (login: ClaudeAgentLogin, cli = "claude", platform: NodeJS.Platform = process.platform): string => {
-  const env = signInEnv(login, platform);
+  const env = login.homeApart ? { HOME: personHome(login), ...signInEnv(login, platform) } : signInEnv(login, platform);
   const cleared = FOLDER_VARS.filter((name) => !(name in env));
-  const vars = Object.entries(env).filter(([name]) => name !== "HOME").map(([name, value]) => `${name}=${shellWord(value)}`);
+  const vars = Object.entries(env).filter(([name]) => name !== "HOME" || login.homeApart).map(([name, value]) => `${name}=${shellWord(value)}`);
   if (!cleared.length) return [...vars, commandWord(cli), "auth", "login"].join(" ");
   const run = cli.includes("=") ? ["sh", "-c", `'exec "$0" auth login'`, quoted(cli)] : [shellWord(cli), "auth", "login"];
   return ["env", ...cleared.flatMap((name) => ["-u", name]), ...vars, ...run].join(" ");
@@ -342,8 +353,93 @@ async function accountCopy(from: string, to: string): Promise<string> {
  *  session's) it finds no keychain and reads signed out, whatever the variables. */
 export const personHome = (login: ClaudeAgentLogin): string => login.userHome ?? login.home ?? homedir();
 
-/** Ask the CLI at `cli` whether it is signed in at `login`: `auth status --json`, with only PATH and the login's
- *  variables beside it, in the person's home (personHome) on every place and platform.
+/** How long the delete of an "unknown" item may take before it is killed (SIGKILL, which a `security` or a wrapper on
+ *  PATH cannot ignore, as it can SIGTERM) and left (dropUnknownItem): the sign-in's end and the status check wait on it. */
+const DROP_MS = 5_000;
+/** After a delete of an "unknown" item is killed at its limit or fails, how long a status check leaves that item before
+ *  it asks again (dropUnknownItem): a `security` that keeps hanging (a login keychain locked, its prompt unanswered)
+ *  would otherwise cost every signed-in status check DROP_MS. */
+const DROP_BACKOFF_MS = 10 * 60_000;
+/** The items dropUnknownItem has dealt with in this process, by home and service: deleted, or found gone. */
+const dropped = new Set<string>();
+/** The delete running now for each item, by the same key: a call while it runs waits on it and starts none. */
+const dropping = new Map<string, Promise<void>>();
+/** For each item whose last delete was killed or failed, by the same key: when a status check may ask again, on the
+ *  clock of the call that started that delete. */
+const dropAfter = new Map<string, number>();
+
+/** The service of `login`'s Keychain items on macOS, as the CLI names it from the login's credentials dir there
+ *  (loginEnv): `Claude Code-credentials-<first 8 hex of the folder's sha256>`, or undefined where that dir is empty (the
+ *  item with no suffix, the person's own CLI's on its default folder). The CLI hashes the folder in Unicode's composed
+ *  form (`.normalize("NFC")`), so a path with a decomposed character (as a folder name from macOS's Finder may have)
+ *  names the same item as its composed form; hashed as written it would name a service no item has. A hash of the
+ *  folder, so it holds no path and no secret, and words for a person may name it. */
+export function keychainService(login: ClaudeAgentLogin): string | undefined {
+  const folder = loginEnv(login, "darwin").CLAUDE_SECURESTORAGE_CONFIG_DIR;
+  return folder ? `Claude Code-credentials-${createHash("sha256").update(folder.normalize("NFC")).digest("hex").slice(0, 8)}` : undefined;
+}
+
+/** On macOS, at AgentRun's own folder (`own`) alone, delete the login's Keychain item under the account "unknown", which
+ *  a sign-in left there when the CLI was started with no USER (loginUser), and which nothing reads now: `security
+ *  delete-generic-password -a unknown -s <the item's service>`, the service the CLI names from the folder
+ *  (keychainService), in the person's home (personHome), whose login keychain holds
+ *  it. Called once the item under the person's account is there (the sign-in exited 0, a status check read signed in),
+ *  and at the CLI's own sign-out (claudeLogout), after which no status check reads signed in to call it.
+ *  Never at the person's own CLI's places, whose "unknown" item may be theirs, never the item with no suffix, never an
+ *  item of any other account, and never where the user this server runs as is named "unknown" itself. Nothing is thrown.
+ *  An item deleted, or found gone ("not found", exit 44), is not asked again in this process. One delete runs per item at
+ *  a time: a call while it runs waits on that one and starts none of its own beside it. One whose delete was killed at its
+ *  limit, failed or never started is still there: a call that a person made (`asked`: a sign-in that exited 0, a
+ *  sign-out) asks again at once, and so does one that waited on a delete that left it, once (a status check's, say, that
+ *  a sign-out arrived during); a status check only DROP_BACKOFF_MS after that delete ended, measured on `now` (Date.now
+ *  by default), and never after one it waited on.
+ *  Answers whether no such item is left: true once it was deleted or found gone, in this call or before in this process,
+ *  and where there is none for it to drop (another platform or place, the user named "unknown" or not named); false
+ *  where it may remain (its delete was killed, failed or never started, or a status check left it to the back-off). */
+export async function dropUnknownItem(login: ClaudeAgentLogin, options: { path: string; platform?: NodeJS.Platform; asked?: boolean; now?: () => number }): Promise<boolean> {
+  if ((options.platform ?? process.platform) !== "darwin" || login.own !== true) return true;
+  const service = keychainService(login);
+  const user = loginUser();
+  if (service === undefined || user.USER === undefined || user.USER === "unknown") return true;
+  const HOME = personHome(login);
+  const key = JSON.stringify([HOME, service]);
+  if (dropped.has(key)) return true;
+  const now = options.now ?? Date.now;
+  const start = (): Promise<void> => {
+    const deleting = new Promise<void>((resolve) => {
+      const left = () => {
+        dropAfter.set(key, now() + DROP_BACKOFF_MS);
+        resolve();
+      };
+      try {
+        const child = spawn("security", ["delete-generic-password", "-a", "unknown", "-s", service], { env: { PATH: options.path, HOME, ...user }, stdio: "ignore", timeout: DROP_MS, killSignal: "SIGKILL" });
+        child.once("error", left);
+        child.once("close", (code) => {
+          if (code !== 0 && code !== 44) return left();
+          dropped.add(key);
+          dropAfter.delete(key);
+          resolve();
+        });
+      } catch {
+        left();
+      }
+    }).finally(() => dropping.delete(key));
+    dropping.set(key, deleting);
+    return deleting;
+  };
+  const running = dropping.get(key);
+  if (running) {
+    await running;
+    // A status check only waits. A call a person made, whose wait left the item (that delete was killed or failed), asks
+    // once more: after a sign-out no status check reads signed in to ask again. Once, joining a delete another such call
+    // started meanwhile rather than starting a second.
+    if (options.asked === true && !dropped.has(key)) await (dropping.get(key) ?? start());
+  } else if (options.asked === true || now() >= (dropAfter.get(key) ?? -Infinity)) await start();
+  return dropped.has(key);
+}
+
+/** Ask the CLI at `cli` whether it is signed in at `login`: `auth status --json`, with only PATH, the user (loginUser)
+ *  and the login's variables beside it, in the person's home (personHome) on every place and platform.
  *  The CLI rewrites its account file (`.claude.json`, in its config dir) whenever that file's migration number is not its
  *  own, and adds a settings file, a backup and a lock beside it the first time, all in its config dir, so the check never
  *  runs it on the login's own file, whatever the caller says of the login: the config dir is a copy of the account file
@@ -358,8 +454,9 @@ export const personHome = (login: ClaudeAgentLogin): string => login.userHome ??
  *  once it has exited or was killed, the check waits STATUS_DRAIN_MS more at most for its output, which a process it
  *  started may hold open, and then one more pass of the event loop's reads. So a check settles within its limit, 2 s and
  *  that pass, whatever the CLI does. A `timeoutMs` that is no whole number of ms from 1 to 2^31 - 1 throws a RangeError
- *  before anything starts. */
-export async function claudeLoginStatus(cli: string, login: ClaudeAgentLogin, options: { timeoutMs?: number; path?: string; platform?: NodeJS.Platform } = {}): Promise<ClaudeLoginStatus> {
+ *  before anything starts. Signed in, it drops an item left under "unknown" (dropUnknownItem), up to DROP_MS more, and
+ *  not within the back-off after a delete of it was killed or failed, measured on `now` (Date.now by default). */
+export async function claudeLoginStatus(cli: string, login: ClaudeAgentLogin, options: { timeoutMs?: number; path?: string; platform?: NodeJS.Platform; now?: () => number } = {}): Promise<ClaudeLoginStatus> {
   const limitMs = options.timeoutMs ?? LOGIN_STATUS_MS;
   // The limit is the check's timer and, with 2 s more, the end it writes for the sweep, which reads only a whole number
   // of ms: a fractional one would leave a live check's folder to the sweep's mtime rule. setTimeout fires at once past
@@ -373,7 +470,7 @@ export async function claudeLoginStatus(cli: string, login: ClaudeAgentLogin, op
     const where = { HOME, ...loginEnv(login, options.platform), CLAUDE_CONFIG_DIR: await accountCopy(accountFile(login), join(scratch, "config")) };
     const { stdout, timedOut } = await new Promise<{ stdout: string; timedOut: boolean }>((resolve, reject) => {
       const child = spawn(cli, ["auth", "status", "--json"], {
-        env: { PATH: options.path ?? process.env.PATH ?? "/usr/bin:/bin", ...where, DISABLE_AUTOUPDATER: "1", DISABLE_TELEMETRY: "1", DISABLE_ERROR_REPORTING: "1", CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC: "1" },
+        env: { PATH: options.path ?? process.env.PATH ?? "/usr/bin:/bin", ...loginUser(), ...where, DISABLE_AUTOUPDATER: "1", DISABLE_TELEMETRY: "1", DISABLE_ERROR_REPORTING: "1", CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC: "1" },
         stdio: ["ignore", "pipe", "ignore"],
       });
       let out = "";
@@ -421,6 +518,9 @@ export async function claudeLoginStatus(cli: string, login: ClaudeAgentLogin, op
     const status = parseLoginStatus(stdout.trim());
     // A whole answer written just before the limit still counts.
     if (!status) throw timedOut ? new ClaudeLoginTimedOut(limitMs) : new ClaudeLoginNoStatus();
+    // Signed in: the item under the person's account is there, so one a sign-in left under "unknown" goes (AgentRun's
+    // own folder alone).
+    if (status.signedIn) await dropUnknownItem(login, { path: options.path ?? process.env.PATH ?? "/usr/bin:/bin", ...(options.platform ? { platform: options.platform } : {}), ...(options.now ? { now: options.now } : {}) });
     return status;
   } finally {
     rmSync(scratch, { recursive: true, force: true });
@@ -528,14 +628,18 @@ function startable(cli: string, path: string): void {
 }
 
 /** Start the CLI's own sign-in at `login` (`auth login`), with the line's own variables (signInEnv) in the person's home
- *  (personHome) and desktop (`display`): it opens a browser on this machine and keeps what it gets in the login's folder.
+ *  (personHome), as that person (loginUser: the account the Keychain item is saved under on macOS, the one their own
+ *  terminal's `claude` reads), and on their desktop (`display`): it opens a browser on this machine and keeps what it gets in the login's folder.
  *  Nothing of it is read here: its output goes nowhere. It is ended after `timeoutMs` (SIGN_IN_MS by default), which
  *  `ended` says apart from any other end.
  *  It dies with this process, as a session's CLI does: started under the kernel's parent watch (parentWatched; `watch`,
  *  by default what this machine supports), so a server that is SIGKILLed, and runs no stop or limit timer, leaves no CLI
  *  waiting on the browser's port. It is not detached: it stays in this process's group, so a terminal's Ctrl-C ends it
- *  with the server as before, and nothing here kills a group, which would take a browser the CLI started with it. */
-export function startClaudeLogin(cli: string, login: ClaudeAgentLogin, options: { timeoutMs?: number; path?: string; display?: Readonly<Record<string, string | undefined>>; watch?: ParentWatch } = {}): ClaudeSignIn {
+ *  with the server as before, and nothing here kills a group, which would take a browser the CLI started with it.
+ *  A sign-in that exits 0 at AgentRun's own folder has the item a sign-in left there under "unknown" deleted before
+ *  `ended` settles (dropUnknownItem), at once, whatever back-off a status check's killed delete left: a person is at the
+ *  machine. `platform`: the one the CLI runs on, this host's. */
+export function startClaudeLogin(cli: string, login: ClaudeAgentLogin, options: { timeoutMs?: number; path?: string; display?: Readonly<Record<string, string | undefined>>; watch?: ParentWatch; platform?: NodeJS.Platform } = {}): ClaudeSignIn {
   // What a browser needs to open on this desktop, when the server has it.
   const display = Object.fromEntries(["DISPLAY", "WAYLAND_DISPLAY", "XDG_RUNTIME_DIR", "DBUS_SESSION_BUS_ADDRESS", "BROWSER"].flatMap((name) => {
     const value = options.display?.[name];
@@ -550,7 +654,7 @@ export function startClaudeLogin(cli: string, login: ClaudeAgentLogin, options: 
     startable(cli, path);
     const run = parentWatched({ command: cli, args: ["auth", "login", "--claudeai"] }, options.watch, { termGraceMs: SIGN_IN_TERM_GRACE_MS });
     child = spawn(run.command, run.args, {
-      env: { PATH: path, HOME: personHome(login), ...display, ...signInEnv(login), DISABLE_AUTOUPDATER: "1", DISABLE_TELEMETRY: "1", DISABLE_ERROR_REPORTING: "1" },
+      env: { PATH: path, HOME: personHome(login), ...loginUser(), ...display, ...signInEnv(login), DISABLE_AUTOUPDATER: "1", DISABLE_TELEMETRY: "1", DISABLE_ERROR_REPORTING: "1" },
       stdio: "ignore",
     });
   } catch (error) {
@@ -577,8 +681,74 @@ export function startClaudeLogin(cli: string, login: ClaudeAgentLogin, options: 
     settle(result);
   };
   child.once("error", (error) => finish(ending ? { end: ending } : failed(error)));
-  child.once("close", (code, signal) => finish(ending ? { end: ending } : { end: "exited", code, signal }));
+  child.once("close", (code, signal) => {
+    const result: ClaudeSignInEnd = ending ? { end: ending } : { end: "exited", code, signal };
+    // Signed in: the item under the person's account is there, so one a sign-in left under "unknown" goes first
+    // (AgentRun's own folder alone). The end settles however the drop ends: it throws nothing of its own, and should it
+    // throw all the same, the sign-in still ended as the CLI exited (a `finally` here would leave that throw unhandled).
+    const finished = () => finish(result);
+    if (result.end === "exited" && code === 0) void dropUnknownItem(login, { path, asked: true, ...(options.platform ? { platform: options.platform } : {}) }).then(finished, finished);
+    else finish(result);
+  });
   return { ended, stop: () => end("stopped") };
+}
+
+/** The longest the CLI's own sign-out may take. */
+export const LOGOUT_MS = LOGIN_STATUS_MS;
+
+/** The CLI's own sign-out at `login` (`auth logout`), with the sign-in's variables (signInEnv) and user (loginUser) in
+ *  the person's home (personHome), so it removes what that sign-in kept where it kept it: the credentials file in the
+ *  login's credentials dir or, on macOS, the Keychain item named from it under that user's account, and the account in
+ *  the config dir's `.claude.json`. Nothing of it
+ *  is read but how it ended: `signedOut` true when it exited 0 within `timeoutMs` (LOGOUT_MS by default), false when it
+ *  exited otherwise, never started, or was ended at the limit (SIGTERM, then SIGKILL a second later). Never throws.
+ *  Then, at AgentRun's own folder on macOS, the item a sign-in left there under "unknown", which holds a refresh token,
+ *  is deleted too (dropUnknownItem, with its refusals), whatever the CLI said and whatever back-off a status check's
+ *  killed delete left, since a person asked and no status check reads signed in after a sign-out to drop it; where a
+ *  status check's delete of it runs, the sign-out waits on that one and asks once more should it leave the item.
+ *  `leftoverGone` says whether no such item is left (dropUnknownItem's answer: true where there is none to drop, false
+ *  where its delete was killed or failed, or threw), so the caller can tell the person to delete it by hand. Values
+ *  only: no name or token. The answer waits on that delete DROP_MS at most, twice that where it waited on a status
+ *  check's first. `platform`: as signInEnv's. */
+export async function claudeLogout(cli: string, login: ClaudeAgentLogin, options: { timeoutMs?: number; path?: string; platform?: NodeJS.Platform } = {}): Promise<ClaudeLogout> {
+  const path = options.path ?? process.env.PATH ?? "/usr/bin:/bin";
+  // After the CLI's own sign-out, not beside it: both delete in the one login keychain.
+  const signedOut = await cliLogout(cli, login, path, options);
+  const leftoverGone = await dropUnknownItem(login, { path, asked: true, ...(options.platform ? { platform: options.platform } : {}) }).catch(() => false);
+  return { signedOut, leftoverGone };
+}
+
+/** claudeLogout's answer: the CLI confirmed its own sign-out (`signedOut`), and no Keychain item a sign-in left under
+ *  "unknown" at AgentRun's own folder is left (`leftoverGone`). */
+export type ClaudeLogout = { signedOut: boolean; leftoverGone: boolean };
+
+/** The CLI's own `auth logout` of claudeLogout: true when it exited 0 within its limit. Never throws. */
+function cliLogout(cli: string, login: ClaudeAgentLogin, path: string, options: { timeoutMs?: number; platform?: NodeJS.Platform }): Promise<boolean> {
+  return new Promise<boolean>((resolve) => {
+    let child: ReturnType<typeof spawn>;
+    try {
+      child = spawn(cli, ["auth", "logout"], {
+        env: { PATH: path, HOME: personHome(login), ...loginUser(), ...signInEnv(login, options.platform), DISABLE_AUTOUPDATER: "1", DISABLE_TELEMETRY: "1", DISABLE_ERROR_REPORTING: "1" },
+        stdio: "ignore",
+      });
+    } catch {
+      return resolve(false);
+    }
+    let timedOut = false;
+    let kill: ReturnType<typeof setTimeout> | undefined;
+    const limit = setTimeout(() => {
+      timedOut = true;
+      child.kill("SIGTERM");
+      kill = setTimeout(() => child.kill("SIGKILL"), STATUS_KILL_MS);
+    }, options.timeoutMs ?? LOGOUT_MS);
+    const done = (confirmed: boolean) => {
+      clearTimeout(limit);
+      clearTimeout(kill);
+      resolve(confirmed);
+    };
+    child.once("error", () => done(false));
+    child.once("close", (code) => done(!timedOut && code === 0));
+  });
 }
 
 /** A model response's usage, as Anthropic's stream says it (`message_start`, then `message_delta`). */
@@ -591,10 +761,14 @@ const count = (value: unknown): number | undefined => (typeof value === "number"
  *  whose results the CLI sends straight back. A refusal there (a turn limit, say) halts the drive while the CLI has yet to
  *  send. A response with no admission ahead of it (one the CLI sent on its own) is admitted at its `message_start`. Each
  *  is booked at its `message_stop`; one the turn's end leaves open is booked as it stands, and an admission no request
- *  took is closed as never sent when the drive ends (`settle(true)`). */
-export function loginBooking(models: Pick<ModelPort, "beforeRequest" | "afterRequest">, model: string, halt: (error: Error) => void) {
+ *  took is closed as never sent when the drive ends (`settle(true)`).
+ *
+ *  With `turn`, each response is the kernel's turn too, as a model proxy reports it: begun at its `message_start` (a
+ *  tool call waits for it), and opened at its end with the input its request held (cached input included), its output
+ *  and the client tool calls it made (its `tool_use` blocks). */
+export function loginBooking(models: Pick<ModelPort, "beforeRequest" | "afterRequest">, model: string, halt: (error: Error) => void, turn?: TurnBudget) {
   type Ticket = Parameters<ModelPort["afterRequest"]>[1];
-  let open: { ticket: Promise<unknown>; usage: Omit<ModelUsage, "usd">; tools: boolean } | undefined;
+  let open: { ticket: Promise<unknown>; usage: Omit<ModelUsage, "usd">; tools: boolean; span?: TurnSpan; calls: number } | undefined;
   let ahead: Promise<unknown> | undefined;
   let booked: Promise<void> = Promise.resolve();
   const refused = Symbol("refused");
@@ -619,6 +793,8 @@ export function loginBooking(models: Pick<ModelPort, "beforeRequest" | "afterReq
     const entry = open;
     open = undefined;
     if (!entry) return;
+    const { usage } = entry;
+    entry.span?.open({ inputTokens: usage.input + (usage.cacheRead ?? 0) + (usage.cacheWrite ?? 0), outputTokens: usage.output, calls: entry.calls });
     after(entry.ticket, { ...entry.usage, usd: null, billing: "plan" }, { end: "answered", usd: null });
     if (entry.tools) admitAhead();
   };
@@ -638,14 +814,17 @@ export function loginBooking(models: Pick<ModelPort, "beforeRequest" | "afterReq
     },
     /** One message of the SDK's stream. */
     observe(message: unknown): void {
-      const m = message as { type?: string; event?: { type?: string; message?: { usage?: StreamUsage }; usage?: StreamUsage; delta?: { stop_reason?: unknown } } };
+      const m = message as { type?: string; event?: { type?: string; message?: { usage?: StreamUsage }; usage?: StreamUsage; delta?: { stop_reason?: unknown }; content_block?: { type?: unknown } } };
       if (m?.type !== "stream_event" || !m.event) return;
       const event = m.event;
       if (event.type === "message_start") {
         book();
         const ticket = ahead ?? admit();
         ahead = undefined;
-        open = { ticket, usage: take({ input: 0, output: 0, billing: "plan" }, event.message?.usage), tools: false };
+        const span = turn?.begin();
+        open = { ticket, usage: take({ input: 0, output: 0, billing: "plan" }, event.message?.usage), tools: false, calls: 0, ...(span ? { span } : {}) };
+      } else if (event.type === "content_block_start" && open) {
+        if (event.content_block?.type === "tool_use") open.calls += 1;
       } else if (event.type === "message_delta" && open) {
         open.usage = take(open.usage, event.usage);
         if (event.delta?.stop_reason === "tool_use") open.tools = true;

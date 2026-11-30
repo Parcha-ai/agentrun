@@ -7,7 +7,7 @@ import { AsyncLocalStorage } from 'node:async_hooks';
 import { syncBuiltinESMExports } from 'node:module';
 import { READERS } from '@parcha/agentrun-import';
 import { scratch } from './support.mjs';
-import { claudeSession, codexSession } from './fixtures/import-sessions.mjs';
+import { claudeSession, codexSession, copilotSession, cursorChat, piSession, sessionId } from './fixtures/import-sessions.mjs';
 import { exportRemoteHistory } from '../dist/import.js';
 import { remoteHistorySessions } from '../dist/native/history.js';
 
@@ -104,3 +104,60 @@ for (const [runtime, makeSession] of [['claude-code', claudeSession], ['codex', 
   const after=statSync(oversized);assert.equal(after.size,before.size);assert.equal(after.mtimeMs,before.mtimeMs);
  });
 }
+
+test('Cursor chats are told apart by their agent ids and found by the workspace the meta.json beside each store names',async t=>{
+ const f=await fixture(t),target={...f.target,runtime:'cursor'};
+ cursorChat(f.home,f.project,1);cursorChat(f.home,f.project,2);
+ const other=join(f.home,'unrelated');mkdirSync(other,{recursive:true});cursorChat(f.home,other,3,{prompt:'Unrelated secret'});
+ const preview=await exportRemoteHistory(target,{...f.options,preview:true});
+ assert.equal(preview.total,2,'two chats of the selected project, each its own session');assert.deepEqual(preview.skipped,[]);
+ const exported=await exportRemoteHistory(target,{...f.options,inventory:preview.inventory});
+ assert.deepEqual(exported.sessions.map(s=>s.id),[sessionId(1),sessionId(2)]);assert.deepEqual(exported.skipped,[]);
+ assert.doesNotMatch(JSON.stringify(exported),/Unrelated secret/);
+});
+
+test('copilot: a session names its project in session.start, and a run the CLI started on another session\'s exit is a child', async t => {
+ const f=await fixture(t),target={...f.target,runtime:'copilot'};
+ const file=copilotSession(f.home,f.project,1);
+ const child=copilotSession(f.home,f.project,2);
+ writeFileSync(child,readFileSync(child,'utf8').replace('"sessionId"','"detachedFromSpawningParentSessionId":"00000000-0000-4000-8000-000000000001","sessionId"'));
+ const old=new Date(Date.now()-3600_000);utimesSync(child,old,old);
+ copilotSession(f.home,join(f.home,'unrelated'),3);
+ const preview=await exportRemoteHistory(target,{...f.options,preview:true});
+ assert.equal(preview.total,1);
+ assert.deepEqual(preview.skipped,[{reason:'Subagent history is not a separate session.',count:1}]);
+ assert.ok(readFileSync(file).length>0);
+});
+
+test('a pi session whose session record names no id is exported under the id its reader gives it, not skipped as changed',async t=>{
+ const f=await fixture(t),target={...f.target,runtime:'pi'};
+ const file=piSession(f.home,f.project,7);
+ // pi names the session in its file too (<time>_<id>.jsonl): with no id in the record, that is the session's id.
+ const records=readFileSync(file,'utf8').trim().split('\n').map(line=>JSON.parse(line));
+ delete records[0].id;
+ const stat=statSync(file);writeFileSync(file,records.map(r=>JSON.stringify(r)).join('\n')+'\n');utimesSync(file,stat.atime,stat.mtime);
+ const preview=await exportRemoteHistory(target,{...f.options,preview:true});
+ assert.equal(preview.total,1);
+ const exported=await exportRemoteHistory(target,{...f.options,inventory:preview.inventory});
+ assert.deepEqual(exported.skipped,[]);
+ assert.deepEqual(exported.sessions.map(s=>s.id),[sessionId(7)]);
+});
+
+test('a Codex rollout Codex compressed (.jsonl.zst) is checked and exported as its plain one; one that does not decompress is reported',async t=>{
+ const { zstdCompressSync }=await import('node:zlib');
+ const exported=async (compress)=>{
+  const f=await fixture(t),target={...f.target,runtime:'codex'};
+  const file=codexSession(f.home,f.project,1,{prompt:'Compressed rollout request.'});
+  if(compress){const old=statSync(file).mtime;writeFileSync(`${file}.zst`,compress(readFileSync(file)));utimesSync(`${file}.zst`,old,old);await fs.rm(file);}
+  const preview=await exportRemoteHistory(target,{...f.options,preview:true});
+  return {preview,sessions:preview.total?(await exportRemoteHistory(target,{...f.options,inventory:preview.inventory})).sessions:[]};
+ };
+ const plain=await exported(undefined);
+ assert.equal(plain.preview.total,1);assert.equal(plain.sessions[0].turns[0].text,'Compressed rollout request.');
+ const packed=await exported((bytes)=>zstdCompressSync(bytes));
+ assert.deepEqual(packed.preview.skipped,[]);assert.equal(packed.preview.total,1,'the compressed rollout is a candidate');
+ assert.deepEqual(packed.sessions,plain.sessions,'and exports as its plain rollout');
+ const cut=await exported((bytes)=>{const z=zstdCompressSync(bytes);return z.subarray(0,z.length>>1);});
+ assert.equal(cut.preview.total,0);
+ assert.match(cut.preview.skipped.map(s=>s.reason).join('\n'),/project could not be checked: unreadable metadata/i);
+});

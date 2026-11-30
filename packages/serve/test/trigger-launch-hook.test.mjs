@@ -8,16 +8,18 @@
 import assert from "node:assert/strict";
 import { randomBytes } from "node:crypto";
 import { mkdir, writeFile } from "node:fs/promises";
-import { createServer } from "node:http";
 import { join } from "node:path";
 import { test } from "node:test";
 import { startFakeMcp } from "./fixtures/fake-mcp-server.mjs";
 import { startFauxGateway } from "./fixtures/faux-gateway.mjs";
 import { follow, scratch, serve, withEnv } from "./support.mjs";
-import { fakeClock, firings, hookServer, made, schedule, until } from "./trigger-support.mjs";
+import { droppingServer, fakeClock, firings, hookServer, made, schedule, until } from "./trigger-support.mjs";
+
+/** A firing's reason when its hook drops the connection unanswered: unreachable, with the code the fetch gave. */
+const UNREACHED = /^hook_failed \(unreachable\): the launch hook was not reached \(UND_ERR_SOCKET\)/;
 
 const { mintSecret, signatureOf, verify } = await import("../dist/standard-webhooks.js");
-const { LAUNCH_HOOK_LATE_START_MS, LAUNCH_HOOK_TIMEOUT_MS, launchHookFrom } = await import("../dist/trigger-launch-hook.js");
+const { handToHost, HookFailed, LAUNCH_HOOK_LATE_START_MS, LAUNCH_HOOK_TIMEOUT_MS, launchHookFrom } = await import("../dist/trigger-launch-hook.js");
 const { previousResultWords } = await import("../dist/trigger-targets.js");
 const { uuidv7 } = await import("../dist/ids.js");
 const { claimSecrets } = await import("../dist/runner/claim-secrets.js");
@@ -51,7 +53,8 @@ test("a schedule trigger's firing is handed to the host, signed with the setting
   assert.equal(verify(mintSecret(), headers, body, clock.now()), "bad_signature", "and no other");
   assert.equal(headers["webhook-id"], firing.key, "the firing's id is the message's id");
   const sent = JSON.parse(body.toString("utf8"));
-  assert.deepEqual(Object.keys(sent).sort(), ["agent_id", "fired_at", "firing_id", "input", "revision_id", "trigger_id"]);
+  assert.deepEqual(Object.keys(sent).sort(), ["agent_id", "fired_at", "firing_id", "input", "max_cost_usd", "revision_id", "trigger_id"]);
+  assert.equal(sent.max_cost_usd, 0.5, "the trigger's cap, which bounds the run the host starts");
   assert.equal(sent.firing_id, firing.key);
   assert.equal(sent.trigger_id, created.body.id);
   assert.equal(sent.agent_id, "nightly");
@@ -489,7 +492,10 @@ test("the host's start runs on its trigger's target: the target's cap, else the 
   let api;
   // Each trigger's host sends its own max_cost_usd (none, more than the target's, or less) and effort.
   const host = new Map();
+  // The cap each firing names to its host, by trigger.
+  const named = new Map();
   const hook = await hookServer(t, async (res, sent) => {
+    named.set(sent.trigger_id, sent.max_cost_usd);
     const { cap, effort } = host.get(sent.trigger_id);
     const started = await api("POST", `/agents/${sent.agent_id}/runs`, { input: sent.input, ...(cap === undefined ? {} : { max_cost_usd: cap }), ...(effort ? { effort } : {}), trigger_firing: { trigger_id: sent.trigger_id, firing_id: sent.firing_id } });
     answerJson(res, started.status === 202 ? 202 : 400, {});
@@ -521,6 +527,165 @@ test("the host's start runs on its trigger's target: the target's cap, else the 
   assert.equal(none.effort, "high", "the target's effort");
   assert.equal(more.effort, "high", "the target's effort over the host's");
   assert.equal((await runOf("own")).effort, "low", "the host's effort when the target sets none");
+  assert.deepEqual(
+    Object.fromEntries(Object.entries(ids).map(([name, id]) => [name, named.get(id)])),
+    { none: 0.5, more: 0.5, less: 0.5, own: 0.5, "open-more": null, "open-less": null },
+    "each firing names its target's cap to the host, null with none: the agent's default then bounds the run",
+  );
+});
+
+test("the host's start runs under the cap its hook was told for that firing: a target raised after the hook's 2xx never raises the run, a told null is the agent's default, and a retried hand names the cap its first try did", { timeout: 120_000 }, async (t) => {
+  const clock = fakeClock("2026-06-01T00:00:00Z");
+  const ids = {};
+  // The "retry" trigger's first hand is answered 500; every other hand 202, with no run started.
+  const hook = await hookServer(t, (res, sent) => answerJson(res, sent.trigger_id === ids.retry && hook.got.filter((got) => got.sent.trigger_id === ids.retry).length === 1 ? 500 : 202, {}));
+  const { api } = await serve(t, { triggerClock: clock, runner: false, launchHook: { url: hook.url, secret: mintSecret() } });
+  await made(api, "nightly", { max_cost_usd: 5 });
+  const targetOf = (cap) => ({ kind: "start_run", agent_id: "nightly", input: { content: "Say hello." }, ...(cap === null ? {} : { max_cost_usd: cap }) });
+  for (const [name, cap] of [["told", 0.5], ["open", null], ["retry", 0.5]]) {
+    const created = await api("POST", "/triggers", { ...schedule("nightly", { every_s: 3600, start_at: "2026-06-01T00:10:00Z" }), name, target: targetOf(cap) });
+    assert.equal(created.status, 201, JSON.stringify(created.body));
+    ids[name] = created.body.id;
+  }
+  clock.to("2026-06-01T00:10:00Z");
+  const handed = async (name) => {
+    const [firing] = await firings(api, ids[name], 1);
+    assert.deepEqual([firing.status, firing.run_id], ["sent", null], JSON.stringify(firing));
+    return firing;
+  };
+  const told = await handed("told");
+  const open = await handed("open");
+  const first = await tried(api, ids.retry, 1);
+  assert.deepEqual([first.status, first.attempts], ["due", 1], JSON.stringify(first));
+  const toldOf = (name) => hook.got.filter((got) => got.sent.trigger_id === ids[name]).map((got) => got.sent.max_cost_usd);
+  assert.deepEqual([toldOf("told"), toldOf("open"), toldOf("retry")], [[0.5], [null], [0.5]]);
+
+  // Each target is raised after its hand: past the cap the hook named, and past the agent's $5 default.
+  for (const [name, cap] of [["told", 5], ["open", 50], ["retry", 5]]) {
+    const patched = await api("PATCH", `/triggers/${ids[name]}`, { target: targetOf(cap) });
+    assert.equal(patched.status, 200, JSON.stringify(patched.body));
+    assert.equal(patched.body.target.max_cost_usd, cap);
+  }
+  // Each host start asks for $100, more than any cap here: a host's own cap lowers the run's, never raises it.
+  const capOf = async (name, firing) => {
+    const started = await api("POST", "/agents/nightly/runs", { input: { content: "Say hello." }, max_cost_usd: 100, trigger_firing: { trigger_id: ids[name], firing_id: firing.key } });
+    assert.equal(started.status, 202, JSON.stringify(started.body));
+    return (await api("GET", `/runs/${started.body.run_id}`)).body.cost.cap_usd;
+  };
+  assert.equal(await capOf("told", told), 0.5, "the cap the hook named, never the target's $5 raised after the host's 2xx");
+  assert.equal(await capOf("open", open), 5, "a told null: the agent's $5 default when the host starts, never the target's $50 set after");
+
+  clock.to(first.retry_at);
+  const retried = await handed("retry");
+  assert.deepEqual(toldOf("retry"), [0.5, 0.5], "the retry is handed under the same webhook-id with the same cap: one firing, one body");
+  assert.equal(await capOf("retry", retried), 0.5, "the cap both tries named");
+});
+
+test("a target lowered after the hand lowers the firing: its retry and the host's start take the lower of the told cap and the target's now, a told null takes the target's cap set since under the agent's default, and a target raised after still runs at the told cap", { timeout: 120_000 }, async (t) => {
+  const clock = fakeClock("2026-06-01T00:00:00Z");
+  const ids = {};
+  // [name, the target's cap at the hand, its cap after, whether its first hand is answered 500 (and retried)]
+  const cases = [["lowered", 0.5, 0.2, false], ["lowered-retry", 0.5, 0.2, true], ["raised-retry", 0.5, 5, true], ["open-capped", null, 2, true], ["open-over", null, 50, true]];
+  const retries = new Set(cases.filter(([, , , retry]) => retry).map(([name]) => name));
+  const nameOf = (id) => Object.keys(ids).find((name) => ids[name] === id);
+  const hook = await hookServer(t, (res, sent) => answerJson(res, retries.has(nameOf(sent.trigger_id)) && hook.got.filter((got) => got.sent.trigger_id === sent.trigger_id).length === 1 ? 500 : 202, {}));
+  const { api } = await serve(t, { triggerClock: clock, runner: false, launchHook: { url: hook.url, secret: mintSecret() } });
+  await made(api, "nightly", { max_cost_usd: 5 });
+  const targetOf = (cap) => ({ kind: "start_run", agent_id: "nightly", input: { content: "Say hello." }, ...(cap === null ? {} : { max_cost_usd: cap }) });
+  for (const [name, cap] of cases) {
+    const created = await api("POST", "/triggers", { ...schedule("nightly", { every_s: 3600, start_at: "2026-06-01T00:10:00Z" }), name, target: targetOf(cap) });
+    assert.equal(created.status, 201, JSON.stringify(created.body));
+    ids[name] = created.body.id;
+  }
+  clock.to("2026-06-01T00:10:00Z");
+  const handed = async (name) => {
+    const [firing] = await firings(api, ids[name], 1);
+    assert.deepEqual([firing.status, firing.run_id], ["sent", null], JSON.stringify(firing));
+    return firing;
+  };
+  const lowered = await handed("lowered");
+  const firsts = [];
+  for (const name of retries) {
+    const first = await tried(api, ids[name], 1);
+    assert.deepEqual([first.status, first.attempts], ["due", 1], `${name}: ${JSON.stringify(first)}`);
+    firsts.push(first);
+  }
+  const toldOf = (name) => hook.got.filter((got) => got.sent.trigger_id === ids[name]).map((got) => got.sent.max_cost_usd);
+  assert.deepEqual(Object.fromEntries(cases.map(([name]) => [name, toldOf(name)])), { lowered: [0.5], "lowered-retry": [0.5], "raised-retry": [0.5], "open-capped": [null], "open-over": [null] });
+
+  for (const [name, , cap] of cases) {
+    const patched = await api("PATCH", `/triggers/${ids[name]}`, { target: targetOf(cap) });
+    assert.equal(patched.status, 200, JSON.stringify(patched.body));
+    assert.equal(patched.body.target.max_cost_usd, cap);
+  }
+  // Each host start asks for $100, more than any cap here: a host's own cap lowers the run's, never raises it.
+  const capOf = async (name, firing) => {
+    const started = await api("POST", "/agents/nightly/runs", { input: { content: "Say hello." }, max_cost_usd: 100, trigger_firing: { trigger_id: ids[name], firing_id: firing.key } });
+    assert.equal(started.status, 202, JSON.stringify(started.body));
+    return (await api("GET", `/runs/${started.body.run_id}`)).body.cost.cap_usd;
+  };
+  assert.equal(await capOf("lowered", lowered), 0.2, "the target's $0.2 set after the hand, below the $0.5 the hook named");
+
+  clock.to(firsts.map((first) => first.retry_at).sort().at(-1));
+  const retried = {};
+  for (const name of retries) retried[name] = await handed(name);
+  assert.deepEqual(toldOf("lowered-retry"), [0.5, 0.2], "the retry names the target's lower cap now");
+  assert.deepEqual(toldOf("raised-retry"), [0.5, 0.5], "the retry names the cap first told, never the target's raised one");
+  assert.deepEqual(toldOf("open-capped"), [null, 2], "a told null: the retry names the cap the target has gained since");
+  assert.deepEqual(toldOf("open-over"), [null, 50], "a told null: the retry names the cap the target has gained since");
+  assert.equal(await capOf("lowered-retry", retried["lowered-retry"]), 0.2, "the lower cap its retry named");
+  assert.equal(await capOf("raised-retry", retried["raised-retry"]), 0.5, "the told cap, never the target's $5 raised after the hand");
+  assert.equal(await capOf("open-capped", retried["open-capped"]), 2, "a told null: the target's $2 set since, under the agent's $5 default");
+  assert.equal(await capOf("open-over", retried["open-over"]), 5, "a told null: the agent's $5 default, never the target's $50 set since");
+});
+
+test("a firing's host start never runs past the lowest cap any hand of it named: a retry at a target lowered since, then the target raised back, starts at the lowered cap when the host sends none of its own, and a told null's later cap holds the same way", { timeout: 120_000 }, async (t) => {
+  const clock = fakeClock("2026-06-01T00:00:00Z");
+  const ids = {};
+  // [name, the target's cap at the first hand, at the retry, at the host's start]
+  const cases = [["back-up", 0.5, 0.2, 0.5], ["open-back", null, 2, null], ["open-over-back", null, 50, null]];
+  const nameOf = (id) => Object.keys(ids).find((name) => ids[name] === id);
+  // Each trigger's first hand is answered 500, its retry 202, with no run started.
+  const hook = await hookServer(t, (res, sent) => answerJson(res, nameOf(sent.trigger_id) && hook.got.filter((got) => got.sent.trigger_id === sent.trigger_id).length === 1 ? 500 : 202, {}));
+  const { api } = await serve(t, { triggerClock: clock, runner: false, launchHook: { url: hook.url, secret: mintSecret() } });
+  await made(api, "nightly", { max_cost_usd: 5 });
+  const targetOf = (cap) => ({ kind: "start_run", agent_id: "nightly", input: { content: "Say hello." }, ...(cap === null ? {} : { max_cost_usd: cap }) });
+  const setCap = async (name, cap) => {
+    const patched = await api("PATCH", `/triggers/${ids[name]}`, { target: targetOf(cap) });
+    assert.equal(patched.status, 200, JSON.stringify(patched.body));
+  };
+  for (const [name, cap] of cases) {
+    const created = await api("POST", "/triggers", { ...schedule("nightly", { every_s: 3600, start_at: "2026-06-01T00:10:00Z" }), name, target: targetOf(cap) });
+    assert.equal(created.status, 201, JSON.stringify(created.body));
+    ids[name] = created.body.id;
+  }
+  clock.to("2026-06-01T00:10:00Z");
+  const firsts = [];
+  for (const [name] of cases) {
+    const first = await tried(api, ids[name], 1);
+    assert.deepEqual([first.status, first.attempts], ["due", 1], `${name}: ${JSON.stringify(first)}`);
+    firsts.push(first);
+  }
+  for (const [name, , cap] of cases) await setCap(name, cap);
+  clock.to(firsts.map((first) => first.retry_at).sort().at(-1));
+  const retried = {};
+  for (const [name] of cases) {
+    const [firing] = await firings(api, ids[name], 1);
+    assert.deepEqual([firing.status, firing.run_id], ["sent", null], JSON.stringify(firing));
+    retried[name] = firing;
+  }
+  const toldOf = (name) => hook.got.filter((got) => got.sent.trigger_id === ids[name]).map((got) => got.sent.max_cost_usd);
+  assert.deepEqual(Object.fromEntries(cases.map(([name]) => [name, toldOf(name)])), { "back-up": [0.5, 0.2], "open-back": [null, 2], "open-over-back": [null, 50] });
+  for (const [name, , , cap] of cases) await setCap(name, cap);
+  // The host sends no max_cost_usd of its own: the run's cap is the firing's alone.
+  const capOf = async (name) => {
+    const started = await api("POST", "/agents/nightly/runs", { input: { content: "Say hello." }, trigger_firing: { trigger_id: ids[name], firing_id: retried[name].key } });
+    assert.equal(started.status, 202, JSON.stringify(started.body));
+    return (await api("GET", `/runs/${started.body.run_id}`)).body.cost.cap_usd;
+  };
+  assert.equal(await capOf("back-up"), 0.2, "the $0.2 its retry named, never the target's $0.5 set back after it");
+  assert.equal(await capOf("open-back"), 2, "the $2 its retry named, never the agent's $5 default once the target dropped its cap");
+  assert.equal(await capOf("open-over-back"), 5, "the agent's $5 default its first hand's null stood for, below the $50 its retry named");
 });
 
 /** Every model setting a keyless server's tests set or clear: it holds no model key of its own. */
@@ -608,11 +773,9 @@ test("a failed hook's firing, its trigger and its trigger.failed name the failur
   shownNone(JSON.stringify((await api("GET", `/triggers/${created.body.id}`)).body), url, "the trigger");
   shownNone(JSON.stringify(failed), url, "trigger.failed");
 
-  // A hook that is not reached: the firing's reason names the errno, never where it went.
-  const closed = createServer();
-  await new Promise((resolve) => closed.listen(0, "127.0.0.1", resolve));
-  const gone = `http://127.0.0.1:${closed.address().port}/agentrun/firings?token=${token}`;
-  await new Promise((resolve) => closed.close(resolve));
+  // A hook that drops the connection: the firing's reason names the code, never where it went.
+  const dropping = await droppingServer(t);
+  const gone = `${dropping.url}?token=${token}`;
   const laterClock = fakeClock("2026-06-01T00:00:00Z");
   const unreached = await serve(t, { triggerClock: laterClock, launchHook: { url: gone, secret } });
   await made(unreached.api, "nightly");
@@ -620,7 +783,7 @@ test("a failed hook's firing, its trigger and its trigger.failed name the failur
   assert.equal(later.status, 201, JSON.stringify(later.body));
   laterClock.to("2026-06-01T00:10:00Z");
   const waiting = await tried(unreached.api, later.body.id, 1);
-  assert.match(waiting.reason ?? "", /^hook_failed \(unreachable\): the launch hook was not reached \(ECONNREFUSED\)/, JSON.stringify(waiting));
+  assert.match(waiting.reason ?? "", UNREACHED, JSON.stringify(waiting));
   shownNone(JSON.stringify(waiting), gone, "the unreached firing");
   shownNone(waiting.reason, `127.0.0.1:${new URL(gone).port}`, "its reason");
 });
@@ -947,7 +1110,7 @@ test("without max_active_runs, a firing handed to its host is the trigger's run 
   assert.deepEqual(w.handed(), [a, d]);
 });
 
-test("the host's start for a firing takes no revision, hold or hold_minutes: it runs on its trigger's target, so each is 422 not_allowed by name, no run starts, and the firing still takes a start without them", { timeout: 120_000 }, async (t) => {
+test("the host's start for a firing takes no revision, hold, hold_minutes or run_id: it runs on its trigger's target under an id the server makes, so each is 422 not_allowed by name, no run starts, and the firing still takes a start without them", { timeout: 120_000 }, async (t) => {
   const clock = fakeClock("2026-06-01T00:00:00Z");
   const hook = await hookServer(t, (res) => answerJson(res, 200, {}));
   const { api, store } = await serve(t, { triggerClock: clock, runner: false, launchHook: { url: hook.url, secret: mintSecret() } });
@@ -959,10 +1122,11 @@ test("the host's start for a firing takes no revision, hold or hold_minutes: it 
   const [sent] = await firings(api, id, 1);
   assert.equal(sent.status, "sent", JSON.stringify(sent));
   const revision = (await store.agents.get("nightly")).currentRevision;
-  for (const [extra, field] of [[{ revision }, "revision"], [{ hold: true }, "hold"], [{ hold_minutes: 30 }, "hold_minutes"]]) {
+  for (const [extra, field] of [[{ revision }, "revision"], [{ hold: true }, "hold"], [{ hold_minutes: 30 }, "hold_minutes"], [{ run_id: uuidv7() }, "run_id"]]) {
     const refused = await api("POST", "/agents/nightly/runs", { input: { content: "Late." }, max_cost_usd: 0.5, trigger_firing: { trigger_id: id, firing_id: sent.key }, ...extra });
     assert.equal(refused.status, 422, `${field}: ${JSON.stringify(refused.body)}`);
     assert.deepEqual(refused.body.error.fields.map((f) => [f.field, f.reason]), [[field, "not_allowed"]], JSON.stringify(refused.body));
+    assert.match(refused.body.error.fields[0].message, /^A run for a trigger firing starts on its trigger's target/, `${field}: refused as a firing's fixed field, not as one the body never takes`);
   }
   assert.deepEqual(await runsOf(api, "nightly"), [], "no run started");
   const taken = await hostStart(api, "nightly", id, sent.key);
@@ -1183,11 +1347,8 @@ test("a hook that answers another non-2xx (a 4xx, a redirect) fails the firing a
 
 test("a hook that is not reached is a failed try too: hook_failed (unreachable) with its code, due with retry_at", { timeout: 60_000 }, async (t) => {
   const clock = fakeClock("2026-06-01T00:00:00Z");
-  // A port nothing listens on: the hook's server, closed.
-  const closed = createServer();
-  await new Promise((resolve) => closed.listen(0, "127.0.0.1", resolve));
-  const url = `http://127.0.0.1:${closed.address().port}/agentrun/firings`;
-  await new Promise((resolve) => closed.close(resolve));
+  // A host that drops every connection as it opens, held until the test ends.
+  const { url } = await droppingServer(t);
   const { api } = await serve(t, { triggerClock: clock, launchHook: { url, secret: mintSecret() } });
   await made(api, "nightly");
   const created = await api("POST", "/triggers", schedule("nightly", { every_s: 3600, start_at: "2026-06-01T00:10:00Z" }));
@@ -1195,7 +1356,33 @@ test("a hook that is not reached is a failed try too: hook_failed (unreachable) 
   clock.to("2026-06-01T00:10:00Z");
   const firing = await tried(api, created.body.id, 1);
   assert.deepEqual([firing.status, firing.attempts, firing.error?.code], ["due", 1, "hook_failed"], JSON.stringify(firing));
-  assert.match(firing.reason, /^hook_failed \(unreachable\): the launch hook was not reached \(ECONNREFUSED\)/);
+  assert.match(firing.reason, UNREACHED, JSON.stringify(firing));
+});
+
+test("a caller's bound never raises the hook's 10 s: a POST handed a bound that never ends is still cut at LAUNCH_HOOK_TIMEOUT_MS, a timeout", { timeout: 30_000 }, async (t) => {
+  // The 10 s timer is a signal this test holds (AbortSignal.timeout stood in for), cut by hand once the silent host has
+  // the POST: no wait on the wall clock.
+  const timers = [];
+  const real = AbortSignal.timeout;
+  AbortSignal.timeout = (ms) => {
+    const cut = new AbortController();
+    timers.push({ ms, cut });
+    return cut.signal;
+  };
+  t.after(() => {
+    AbortSignal.timeout = real;
+  });
+  const hook = await hookServer(t, () => new Promise(() => undefined));
+  const stop = new AbortController();
+  t.after(() => stop.abort());
+  const firing = { firing_id: uuidv7(), trigger_id: "trg_bound", agent_id: "agent-bound", revision_id: null, input: { content: "x" }, fired_at: new Date().toISOString() };
+  // A library caller's bound that would hold the POST open for good.
+  const handed = handToHost({ url: hook.url, secret: mintSecret(), bound: () => new AbortController().signal }, firing, stop.signal);
+  handed.catch(() => undefined);
+  await until(() => hook.got.length === 1, 10_000, "the host has the POST");
+  assert.deepEqual(timers.map((one) => one.ms), [LAUNCH_HOOK_TIMEOUT_MS], "the 10 s timer is set however the caller bounds it");
+  timers[0].cut.abort(new DOMException("timed out", "TimeoutError"));
+  await assert.rejects(handed, (error) => error instanceof HookFailed && /did not answer in 10 s/.test(error.message));
 });
 
 test("the hook setting: off unless both are set, refused in words when half set or malformed, and a 10 s bound", () => {
