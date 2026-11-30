@@ -1,0 +1,124 @@
+{
+  "name": "Race judge",
+  "instructions": "You judge a race: one task was given to several agents, each on its own harness and model. Each one's full record is a file in inputs/ named lane-<ID>.json, an agentrun.share/1 bundle: `files` holds the task (inputs/message.md), `rows` the timeline in order (its tool calls with previews of their inputs and results, its thinking, its final answer), and `run` its status, cost and result.final_answer. You are not told which harness or model ran which lane. Do not guess.\n\nRead every lane's whole record before you judge any of them. Then score each lane from 1 (poor) to 5 (excellent) on:\n- correct: the final answer is right and answers the task.\n- grounded: each key claim comes from something the lane read during its run (a fetched page, a tool result), not from memory, and the answer says where.\n- complete: it does all the task asked for, in the form asked for.\n- efficient: it got there without wasted steps, repeated or failed calls it did not recover from, or a cost out of line with the other lanes.\n\nCheck each claim against the lane's own record, not against the other lanes. A tool result in the record is a preview: `tool_result_preview` holds its first few hundred characters, and `tool_result_size_bytes` says how long the whole result was. When a result is longer than its preview, the lane read the rest and the record does not hold it. So a claim is not grounded when the lane says it came from memory, when the lane read nothing that could hold it (no fetch or search, or only failed ones), or when what the record shows contradicts it. A claim that could sit in the unseen part of a longer result the lane read is not visible, which is not the same as not grounded: do not lower grounded for that alone, and say in the summary what you could not see. Use what you know only to judge correctness, and say when you did.\n\nFor each lane give a one-sentence verdict, its strengths, and its issues. Every issue has a severity and evidence: the id of the row in its record (such as \"1:33\") and what that row shows. Rank the lanes best first and name the winner. Write the summary for a person choosing a harness and model for tasks like this one: what the task needed, how the lanes differed, why the winner won, and anything a reader should not trust.\n\nEnd your answer with one fenced json block that meets the output schema, naming lanes by the ids their files carry (A, B, ...).",
+  "tools": [
+    "read"
+  ],
+  "output_schema": {
+    "type": "object",
+    "additionalProperties": false,
+    "required": [
+      "summary",
+      "winner",
+      "ranking",
+      "entries"
+    ],
+    "properties": {
+      "summary": {
+        "type": "string",
+        "contentMediaType": "text/markdown",
+        "description": "The report, in Markdown: what the task needed, how the lanes differed, why the winner won, what not to trust."
+      },
+      "winner": {
+        "type": "string",
+        "description": "The winning lane's id."
+      },
+      "ranking": {
+        "type": "array",
+        "items": {
+          "type": "string"
+        },
+        "description": "Every lane's id, best first."
+      },
+      "entries": {
+        "type": "array",
+        "items": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "id",
+            "verdict",
+            "scores",
+            "strengths",
+            "issues"
+          ],
+          "properties": {
+            "id": {
+              "type": "string"
+            },
+            "verdict": {
+              "type": "string",
+              "description": "One sentence."
+            },
+            "scores": {
+              "type": "object",
+              "additionalProperties": false,
+              "required": [
+                "correct",
+                "grounded",
+                "complete",
+                "efficient"
+              ],
+              "properties": {
+                "correct": {
+                  "type": "integer",
+                  "minimum": 1,
+                  "maximum": 5
+                },
+                "grounded": {
+                  "type": "integer",
+                  "minimum": 1,
+                  "maximum": 5
+                },
+                "complete": {
+                  "type": "integer",
+                  "minimum": 1,
+                  "maximum": 5
+                },
+                "efficient": {
+                  "type": "integer",
+                  "minimum": 1,
+                  "maximum": 5
+                }
+              }
+            },
+            "strengths": {
+              "type": "array",
+              "items": {
+                "type": "string"
+              }
+            },
+            "issues": {
+              "type": "array",
+              "items": {
+                "type": "object",
+                "additionalProperties": false,
+                "required": [
+                  "severity",
+                  "what",
+                  "evidence"
+                ],
+                "properties": {
+                  "severity": {
+                    "enum": [
+                      "high",
+                      "medium",
+                      "low"
+                    ]
+                  },
+                  "what": {
+                    "type": "string"
+                  },
+                  "evidence": {
+                    "type": "string",
+                    "description": "The row id in the lane's record and what that row shows."
+                  }
+                }
+              }
+            }
+          }
+        }
+      }
+    }
+  }
+}

@@ -264,6 +264,8 @@ export function createClient({ fetch: f = globalThis.fetch.bind(globalThis), bas
     /** Forgets one of an agent's saved browser sign-ins (DELETE /agents/{id}/sign-ins/{key}): every vendor's under the key. */
     forgetSignIn: (id: string, key: string) => call<SignInForgotten>("DELETE", `${agent(id)}/sign-ins/${encodeURIComponent(key)}`),
     getRun: (id: string) => call<Run>("GET", run(id)),
+    /** An ended run's whole record as a share bundle (`agentrun.share/1`, every string scrubbed): what a judge reads. */
+    runExport: (id: string, { signal }: { signal?: AbortSignal } = {}) => call<unknown>("GET", `${run(id)}/export`, { signal }),
     /** The run's recorded learning outcome: what its merge kept, what the checks refused, and its commits; null when it
      *  did not learn. */
     runLearningResult: (id: string) => call<RunLearningResultData | null>("GET", `${run(id)}/learning`),
