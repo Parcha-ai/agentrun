@@ -41,10 +41,10 @@ function runnerStore(raw, record, renews, before = async () => {}) {
   };
 }
 
-async function start(t, clock, store) {
+async function start(t, clock, store, more = {}) {
   const faux = fauxLoops({ turns: 10_000, turnMs: 20 });
   const events = [];
-  const runner = startRunner({ store, createLoop: faux.createLoop, name: "runner-a", clock, onEvent: (event) => events.push({ ...event, clockAt: clock.now() }), ...TIMING });
+  const runner = startRunner({ store, createLoop: faux.createLoop, name: "runner-a", clock, onEvent: (event) => events.push({ ...event, clockAt: clock.now() }), ...TIMING, ...more });
   t.after(() => runner.close());
   return { faux, events, runner };
 }
@@ -52,10 +52,10 @@ async function start(t, clock, store) {
 const lost = (events) => events.filter((event) => event.type === "claim-lost");
 const revived = (events) => events.filter((event) => event.type === "claim-revived");
 
-/** Runner A holding run-1 at epoch 1, its loop committing; the run's claimed_until. */
-async function claimed(t, store, opened, record, clock) {
+/** Runner A holding run-1 at epoch 1, its loop committing; the run's claimed_until. `more`: more of the runner's options. */
+async function claimed(t, store, opened, record, clock, more = {}) {
   await queue(opened.server, "run-1");
-  const started = await start(t, clock, store);
+  const started = await start(t, clock, store, more);
   await until(() => record.commits.some((commit) => commit.epoch === 1), "the loop commits under its claim", WAIT_MS);
   return { ...started, claimedUntil: (await opened.server.runs.get("run-1")).claimedUntil };
 }
@@ -146,6 +146,54 @@ test("a late deadline's renew slow to answer: the runner's own poll leaves the r
   assert.deepEqual(lost(events), [], "the claim is kept");
   assert.equal(revived(events)[0]?.epoch, 1);
 });
+
+// A poll already on its way when the late deadline fires: past the poll's first look for a renew on its way, it waits
+// in the claim gate (a batch claim's runner), or in the store's read of the runs it could claim (a runner that claims by
+// memory), while the deadline's renew goes out. Let go while that renew is still unanswered, it must not claim the run.
+const PARKED = [
+  ["at the claim gate, before a batch claim", (parked) => ({ runner: { claimGate: async () => (await parked.at(), undefined) } })],
+  ["in the read of the runs it could claim, before a claim by memory", (parked) => ({
+    runner: { memory: { budgetMib: 1_000_000, weigh: async (runIds) => new Map(runIds.map((runId) => [runId, 1])) } },
+    store: (store) => ({ ...store, runs: { ...store.runs, claimable: async (options) => (await parked.at(), store.runs.claimable(options)) } }),
+  })],
+];
+
+for (const [where, setUp] of PARKED) {
+  test(`a poll waiting ${where}, when a late deadline fires, let go while its renew is slow: it claims nothing, and the renew keeps the claim`, async (t) => {
+    const clock = fakeClock();
+    const opened = await stores({ runners: 1, time: clock.now });
+    const record = recorder();
+    const renews = [];
+    const held = gate();
+    // The poll's wait: none until `next` is set, then the next poll to reach it waits there once.
+    const parked = { next: undefined, at: async () => { const wait = parked.next; parked.next = undefined; await wait?.pass(); } };
+    const shape = setUp(parked);
+    const base = runnerStore(opened.runners[0], record, renews, async (options) => {
+      if (options?.revive) await held.pass();
+    });
+    const store = shape.store ? shape.store(base) : base;
+    const { events, claimedUntil } = await claimed(t, store, opened, record, clock, shape.runner);
+
+    const waiting = gate();
+    parked.next = waiting;
+    await waiting.entered;
+    // The deadline fires late while that poll waits; its renew goes out and is slow to answer.
+    clock.advance(claimedUntil - MARGIN_MS + LATE_MS - clock.now());
+    await held.entered;
+    waiting.open();
+    for (let n = 0; n < 5; n += 1) {
+      clock.advance(TIMING.pollMs);
+      await new Promise((resolve) => setTimeout(resolve, TIMING.pollMs * 3));
+    }
+    const errors = events.filter((event) => event.type === "error");
+    assert.deepEqual(errors, [], "the poll that waited claimed nothing while the renew was on its way");
+    assert.equal((await opened.server.runs.get("run-1")).epoch, 1, "the run is still at the claim's epoch");
+    held.open();
+    await until(() => lost(events).length + revived(events).length > 0, "the renew is answered", WAIT_MS);
+    assert.deepEqual(lost(events), [], "the claim is kept");
+    assert.equal(revived(events)[0]?.epoch, 1);
+  });
+}
 
 test("a late deadline whose renew fails (a busy store) loses the claim as before", async (t) => {
   const clock = fakeClock();
