@@ -8,9 +8,9 @@ import { nativeAccountVerified } from "./native-provider-verification.js";
 import { NativeProviderAccounts } from "./native-provider-accounts.js";
 
 type Outcome = NonNullable<HarnessCredentialStatus["verification"]>;
-type Record = HarnessCredentialTarget & HarnessCredentialReference & Outcome & { readonly version: 1; readonly owner: string; readonly authorizer: string };
+type Record = HarnessCredentialTarget & HarnessCredentialReference & Outcome & { readonly version: 1; readonly owner: string; readonly authorizer: string; readonly model?: string };
 const UUID = /^[a-f0-9]{8}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{12}$/;
-const fields = new Set(["agentId", "runtime", "sourceId", "snapshot", "revision", "fingerprint", "binding_id", "generation", "request_id", "state", "reason", "version", "owner", "authorizer"]);
+const fields = new Set(["agentId", "runtime", "sourceId", "snapshot", "revision", "fingerprint", "binding_id", "generation", "request_id", "state", "reason", "version", "owner", "authorizer", "model"]);
 function recordOf(value: unknown): Record | undefined {
   if (value === undefined) return undefined;
   if (!isObject(value) || Object.keys(value).some(key => !fields.has(key)) || value.version !== 1
@@ -19,7 +19,7 @@ function recordOf(value: unknown): Record | undefined {
     || value.reason !== undefined && !["verification_failed", "verification_interrupted", "credential_changed"].includes(String(value.reason))) throw conflict();
   for (const key of ["owner", "authorizer"]) if (typeof value[key] !== "string" || !value[key] || value[key].length > 200 || /[\x00-\x1f\x7f]/.test(value[key])) throw conflict();
   const { request_id: _request, state: _state, reason: _reason, owner: _owner, authorizer: _authorizer, ...target } = value;
-  if (!harnessCredentialGrant({ ...target, runId: "verification", model: `${value.runtime}/verification`, model_payment: "external_provider" })) throw conflict();
+  if (!harnessCredentialGrant({ ...target, runId: "verification", model: value.model === undefined ? `${value.runtime}/verification` : value.model, model_payment: "external_provider" })) throw conflict();
   return value as Record;
 }
 export const harnessVerificationKey = (agentId: string) => `native-provider.verification.${agentId}`;
@@ -45,7 +45,7 @@ export async function nativeCredentialVerified(store: Pick<Store, "settings" | "
       generation: reference.account_generation, runtime: target.runtime, installation_fingerprint: target.fingerprint, model });
   }
   const record = recordOf(await store.settings.get(recordKey(target.agentId)));
-  return record?.state === "passed" && record.runtime === target.runtime && record.agentId === target.agentId
+  return !!model && record?.model === model && record.state === "passed" && record.runtime === target.runtime && record.agentId === target.agentId
     && record.sourceId === target.sourceId && record.snapshot === target.snapshot
     && record.binding_id === reference.binding_id && record.generation === reference.generation && record.fingerprint === target.fingerprint;
 }
@@ -60,23 +60,24 @@ export function harnessVerificationMutation(value: unknown): HarnessCredentialMu
 
 export class NativeCredentialVerifications {
   constructor(readonly store: Store, readonly keys: NativeHarnessCredentials, readonly owner: string) {}
-  async status(target: HarnessCredentialTarget, credential: HarnessCredentialStatus): Promise<HarnessCredentialStatus> {
+  async status(target: HarnessCredentialTarget, credential: HarnessCredentialStatus, model?: string): Promise<HarnessCredentialStatus> {
     if (credential.account_id) return credential;
     const record = recordOf(await this.store.settings.get(recordKey(target.agentId)));
-    if (!record || record.agentId !== target.agentId || record.binding_id !== credential.binding_id || record.generation !== credential.generation
+    if (!model || !record || record.model !== model || record.agentId !== target.agentId || record.binding_id !== credential.binding_id || record.generation !== credential.generation
       || record.fingerprint !== target.fingerprint || record.sourceId !== target.sourceId || record.snapshot !== target.snapshot) return credential;
     const interrupted = record.state === "pending" && record.owner !== this.owner;
     const verification: Outcome = { request_id: record.request_id, state: interrupted ? "failed" : record.state,
       ...(interrupted ? { reason: "verification_interrupted" as const } : record.reason ? { reason: record.reason } : {}) };
     return { ...credential, request_id: record.request_id, verification };
   }
-  async begin(target: HarnessCredentialTarget, value: HarnessCredentialMutation, authorizer: string, fence: () => Promise<void>): Promise<Record | undefined> {
+  async begin(target: HarnessCredentialTarget, value: HarnessCredentialMutation, authorizer: string, fence: () => Promise<void>, model: string): Promise<Record | undefined> {
     harnessVerificationMutation(value);
-    if (target.runtime !== "antigravity" || target.snapshot !== value.snapshot || target.revision !== value.revision) throw conflict();
+    if (target.runtime !== "antigravity" || target.snapshot !== value.snapshot || target.revision !== value.revision
+      || typeof model !== "string" || !model.startsWith("antigravity/") || model === "antigravity/default") throw conflict();
     const reference = { binding_id: value.expected_binding_id!, generation: value.expected_generation! };
     await this.keys.open(target, reference, fence);
     const key = recordKey(target.agentId), before = recordOf(await this.store.settings.get(key));
-    const identity = { ...target, ...reference, version: 1 as const, request_id: value.request_id, authorizer };
+    const identity = { ...target, ...reference, version: 1 as const, request_id: value.request_id, authorizer, model };
     const request = requestKey(target.agentId, value.request_id), reserved = reservationOf(await this.store.settings.get(request));
     if (reserved) {
       if (canonical(identityOf(reserved.record)) !== canonical(identity)) throw conflict();
@@ -88,6 +89,7 @@ export class NativeCredentialVerifications {
     }
     if (before?.state === "pending" && before.owner === this.owner) throw conflict();
     const record: Record = { ...identity, owner: this.owner, state: "pending" };
+    recordOf(record);
     // Reserve every request before dispatch. A later visible outcome never makes an older paid request reusable.
     const reservation = { record, nonce: randomUUID() };
     const winner = reservationOf(await this.store.settings.putIfAbsent(request, reservation));

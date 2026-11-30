@@ -362,12 +362,13 @@ test("an inline secret body is refused wherever the path leads once normalized, 
 });
 
 test("native provider keys require stdin or a file for both named commands and raw API calls", async (t) => {
-  const { env } = scratch(t), server = await listener(t);
-  const extra = { AGENTRUN_API_KEY: 'fake-test-key' }, body = '{"key":"not-a-secret"}';
-  for (const [command, path] of [
-    [['agents', 'set-native-provider-account', '10000000-0000-4000-8000-000000000001'], '/native-provider/accounts/10000000-0000-4000-8000-000000000001'],
-    [['agents', 'set-source-harness-credential', 'native-agent'], '/agents/native-agent/source/harness-credential'],
+  const { env } = scratch(t), server = await listener(t, req => [200, "application/json", req.body.toString()]);
+  const extra = { AGENTRUN_API_KEY: 'fake-test-key' };
+  for (const [command, path, metadata] of [
+    [['agents', 'set-native-provider-account', '10000000-0000-4000-8000-000000000001'], '/native-provider/accounts/10000000-0000-4000-8000-000000000001', { workspace_id: 'team:example', runtime: 'cursor', label: 'Example account', request_id: '20000000-0000-4000-8000-000000000001', expected_generation: null, accept_external_provider_billing: true }],
+    [['agents', 'set-source-harness-credential', 'native-agent'], '/agents/native-agent/source/harness-credential', { snapshot: 'a'.repeat(64), revision: 'revision-one', expected_binding_id: '30000000-0000-4000-8000-000000000001', expected_generation: 1, request_id: '20000000-0000-4000-8000-000000000002', accept_external_provider_billing: true }],
   ]) {
+    const body = JSON.stringify({ ...metadata, key: "not-a-secret" });
     for (const words of [command, ['api', 'PUT', path]]) {
       const refused = await run(env, [...words, '--body', body, '--base-url', server.base], { extra });
       assert.equal(refused.code, 2, refused.err);
@@ -378,6 +379,7 @@ test("native provider keys require stdin or a file for both named commands and r
     assert.equal(saved.code, 0, saved.err);
     assert.equal(server.requests.pop().body.toString(), body);
     assert.ok(!`${saved.out}${saved.err}`.includes('not-a-secret'));
+    assert.deepEqual(JSON.parse(saved.out), { ...metadata, key: '[hidden]' }, 'public metadata remains usable while echoed key material is masked');
   }
 });
 

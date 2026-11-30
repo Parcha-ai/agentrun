@@ -1,6 +1,8 @@
 {
   "secretBody": ["saveToolKey", "saveMcpServer", "previewMcpServer", "startMcpOAuth", "listComposioTools", "listComposioToolkits", "saveComposioServer", "rotateTriggerSecret", "rotateWebhookSecret", "saveSlack", "saveModelGateway", "testModelGateway", "setNativeProviderAccount", "setSourceHarnessCredential"],
   "publicFields": {
+    "setNativeProviderAccount": ["workspace_id", "runtime", "label", "request_id"],
+    "setSourceHarnessCredential": ["snapshot", "revision", "expected_binding_id", "request_id"],
     "saveMcpServer": ["url", "auth.type"],
     "previewMcpServer": ["url", "auth.type", "name"],
     "startMcpOAuth": ["url", "scopes.[]", "client_id"],
