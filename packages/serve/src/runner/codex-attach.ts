@@ -1,21 +1,24 @@
-// EXPERIMENTAL (AGENTRUN_EXPERIMENTAL_CODEX_TUI=1, a run started with `hold: true, hold_tui: "codex"`): a held run's live
-// Codex session, for the person's own Codex TUI to attach to through the server (agent-attach.ts).
+// EXPERIMENTAL (AGENTRUN_EXPERIMENTAL_CODEX_TUI=1, a run started with `pane: "codex"`, pane-loop.ts): a pane's live Codex
+// session, for the person's own Codex TUI to attach to through the server (agent-attach.ts).
 //
-// Three places, as the run's own harness has them: the TUI on the person's machine is a client alone; the agent loop is
-// `codex app-server`, headless, in this run's process on the runner, at the attach pin (ATTACH_CODEX_VERSION, checked
-// against its npm integrity); every tool call runs in the run's computer, never here. Codex's only execution environment is
-// `codex exec-server --listen stdio` started in the box through the run's computer client (process.start / write / read),
-// behind a loopback WebSocket that the session's environments.toml names (`include_local = false`).
+// Three places: the TUI on the person's machine is a client alone; the agent loop is `codex app-server`, headless, in the
+// runner's process, at the attach pin (ATTACH_CODEX_VERSION, checked against its npm integrity); every command runs in a
+// sandbox, never here. Codex's only execution environment is `codex exec-server --listen stdio` started in the sandbox
+// through its computer client (process.start / write / read), behind a loopback WebSocket that the session's
+// environments.toml names (`include_local = false`).
+//
+// The sandbox is disposable: made when the session first needs one (sharedBox), with the run's folder mounted, and let go
+// once nothing has been asked of it for a while. Codex connects its environment again when it next runs a command, and a
+// new sandbox is made for that. Nothing of the session lives in a sandbox: its threads are in Codex's home on the runner
+// (`home`, which the pane keeps across claims), its files in the run's folder.
 //
 // Its model requests go through a model proxy of the run's own (the kernel's startModelProxy, Codex's policy), admitted
-// and booked by the run's booking (`hooks`, the adapter loop's): on the run's ledger and under its cap, as its agent's
-// would be. The proxy holds the provider's credential; Codex holds only the proxy's key.
+// and booked by the pane's booking (`hooks`): on the run's ledger and under its cap. The proxy holds the provider's
+// credential; Codex holds only the proxy's key.
 //
 // The session answers on an ephemeral port behind a capability token minted here (32 random bytes): handed over sealed
-// under the run's claim (`hand`), never written to a file the run's folder or the box can read (the token file sits in
-// this process's private folder, 0600, gone with the session). It lives as long as the hold's wait: stopped when the
-// owner starts the agent, releases the computer, or the hold lapses. Each bridge connection keeps the hold from lapsing
-// while the box is in use (`touch`).
+// under the run's claim (`hand`), never written where the run's folder or a sandbox can read it (the token file sits in
+// this process's private folder, 0600, gone with the session).
 import { randomBytes } from "node:crypto";
 import { execFile, spawn, type ChildProcess } from "node:child_process";
 import { mkdir, rm, writeFile } from "node:fs/promises";
@@ -29,8 +32,11 @@ import type { AttachHandover } from "../agent-attach.js";
 import { CODEX_CLI } from "../attach-clis.js";
 import { startCodexFront } from "./codex-front.js";
 
-/** Where the session's process works: the run's computer's folder, as the run's own tools see it. */
+/** Where the session's process works: the sandbox's folder, the run's folder mounted. */
 export const BOX_CWD = "/workspace";
+
+/** How long a sandbox stays with nothing asked of it before the session lets it go. */
+export const BOX_IDLE_MS = 5 * 60_000;
 
 /** The run's model route, as the codex harness would run on it (adapter-run-spec.ts route): the model's id, the provider
  *  (origin and credential), its price, and whether it bills a ChatGPT plan. */
@@ -46,24 +52,32 @@ export type CodexAttachModel = {
   readonly headers?: Readonly<Record<string, string>>;
 };
 
+/** A sandbox the session uses, made for it: its protocol client, and its release (it is deleted). */
+export type CodexBox = { readonly client: ComputerClient; release(): Promise<void> };
+
+/** The pane's activity count: something started that keeps the pane up (a TUI connected, a request in flight to the
+ *  sandbox, a person's command), and it ended, at its time. */
+export type AttachTouch = { start(): void; end(at: number): void };
+
 export type CodexAttachOptions = {
   readonly runId: string;
-  /** The run's computer (a sandbox), its protocol client, or its promise while the computer is still being made: the
-   *  session starts without it (the TUI attaches and its thread waits for the box), and every call into the box waits for
-   *  it. One that never comes (its promise rejects) stops the session, said in the run's log. */
-  readonly client: ComputerClient | Promise<ComputerClient>;
-  /** A private folder of this claim's (the harness's scratch): CODEX_HOME, the token file. Removed at the stop. */
+  /** A new sandbox, made now, the run's folder mounted at BOX_CWD: asked when the session needs one and has none. */
+  readonly makeBox: () => Promise<CodexBox>;
+  /** Codex's home on the runner (CODEX_HOME): its threads under sessions/, kept by the caller. Never removed here. */
+  readonly home: string;
+  /** A private folder of this claim's: the token file. Removed at the stop. */
   readonly dir: string;
   readonly model: CodexAttachModel;
-  /** The run's booking of each model request (the adapter loop's session hooks). */
+  /** The pane's booking of each model request. */
   readonly hooks: ModelProxyHooks;
   /** Where the session listens: the runner's live bind and host when it is on another host than its server
    *  (live-reach.ts); loopback otherwise. */
   readonly live?: { readonly host: string; readonly bind: string };
-  /** The session handed over under the run's claim, and taken back (agent-attach.ts; held.ts in a run's own process). */
+  /** The session handed over under the run's claim, and taken back (agent-attach.ts). */
   readonly hand: { put(handover: AttachHandover): Promise<boolean>; drop(): Promise<void> };
-  /** The hold's count: a box connection keeps the hold from lapsing (held-run.ts callStarted / callEnded). */
   readonly touch?: AttachTouch;
+  /** How long a sandbox stays with nothing asked of it. Default BOX_IDLE_MS. */
+  readonly boxIdleMs?: number;
   /** The PATH Codex runs with. */
   readonly path?: string;
   /** The run's one redactor: a provider's own words in an error pass through it. */
@@ -78,7 +92,8 @@ export type CodexAttachOptions = {
   readonly policy?: (tools: readonly string[]) => ProviderPolicy;
 };
 
-export type CodexAttach = { stop(): Promise<void> };
+/** A started session: its stop, and its end of its own (app-server exited when nobody stopped it), with why. */
+export type CodexAttach = { stop(): Promise<void>; readonly ended: Promise<string> };
 
 /** The most of app-server's own stderr lines a session puts in the run's log. */
 const LOGGED = 200;
@@ -159,33 +174,130 @@ async function boxCodex(client: ComputerClient, version: string, integrity: Read
   return unb64(r.stdout).trim();
 }
 
-/** One environment connection of Codex's = one exec-server in the box, its stdio relayed line by line to WebSocket
- *  frames (both sides speak newline-delimited JSON-RPC). The box's process is killed when the connection ends. */
-export function bridgeConnection(ws: WebSocket, opts: CodexAttachOptions, box: Promise<{ client: ComputerClient; codex: string }>, live: Set<() => Promise<void>>): void {
+/** A sandbox the session holds now, with its Codex. */
+type Held = { readonly client: ComputerClient; readonly codex: string };
+
+/** The session's sandbox: one at a time, made on the first need and shared by every need until it is let go, once nothing
+ *  has been asked of it for `idleMs` (`busy` and `idle` count what is in flight). Each user names what it does when the
+ *  sandbox goes (its exec-server went with it). A make that fails is the need's to hear; the next need makes one again. */
+export type SharedBox = {
+  get(gone: () => void): Promise<Held>;
+  busy(): void;
+  idle(): void;
+  drop(why: string): Promise<void>;
+};
+
+export function sharedBox(make: () => Promise<Held & { release(): Promise<void> }>, idleMs: number, log?: (line: string) => void): SharedBox {
+  let current: Promise<Held & { release(): Promise<void> }> | undefined;
+  let inFlight = 0;
+  let timer: NodeJS.Timeout | undefined;
+  const users = new Set<() => void>();
+  const arm = () => {
+    clearTimeout(timer);
+    timer = undefined;
+    if (inFlight > 0 || !current) return;
+    timer = setTimeout(() => void box.drop(`nothing asked of it for ${Math.round(idleMs / 1000)} s`), idleMs);
+    timer.unref?.();
+  };
+  const box: SharedBox = {
+    get(gone) {
+      if (!current) {
+        const making = make();
+        current = making;
+        making.then(arm, () => {
+          if (current === making) current = undefined;
+        });
+      }
+      users.add(gone);
+      return current;
+    },
+    busy() {
+      inFlight += 1;
+      clearTimeout(timer);
+      timer = undefined;
+    },
+    idle() {
+      inFlight = Math.max(0, inFlight - 1);
+      arm();
+    },
+    async drop(why) {
+      clearTimeout(timer);
+      timer = undefined;
+      const was = current;
+      current = undefined;
+      for (const gone of [...users]) gone();
+      users.clear();
+      if (!was) return;
+      const made = await was.catch(() => undefined);
+      if (!made) return;
+      log?.(`codex-attach: the sandbox goes (${why})`);
+      await made.release().catch((error: unknown) => log?.(`codex-attach: the sandbox's release failed: ${(error as Error)?.message ?? String(error)}`));
+    },
+  };
+  return box;
+}
+
+/** A JSON-RPC frame's method and id, as far as it has them. */
+function rpc(frame: string): { method?: unknown; id?: unknown; params?: unknown } {
+  try {
+    const parsed = JSON.parse(frame) as unknown;
+    return parsed !== null && typeof parsed === "object" ? (parsed as { method?: unknown; id?: unknown; params?: unknown }) : {};
+  } catch {
+    return {};
+  }
+}
+
+/** One environment connection of Codex's = one exec-server in the session's sandbox, its stdio relayed line by line to
+ *  WebSocket frames (both sides speak newline-delimited JSON-RPC). The sandbox is busy while a request of Codex's waits
+ *  for its answer. The process is killed when the connection ends, and the connection closed when the sandbox goes.
+ *  A connection that opens by resuming an exec-server session (Codex's reconnect right after the sandbox went) is closed
+ *  at once, no sandbox made: that session went with the sandbox, and Codex connects anew when it next runs a command. */
+export function bridgeConnection(ws: WebSocket, box: SharedBox, live: Set<() => Promise<void>>, opts: { readonly log?: (line: string) => void; readonly touch?: AttachTouch } = {}): void {
   const { log } = opts;
   let client: ComputerClient | undefined;
   let id: string | undefined;
   let closed = false;
+  let started = false;
   // The frames not yet written: those before the process's start, and those that came while a write was on its way.
   const queued: string[] = [];
   let writing = false;
-  opts.touch?.start();
+  // Codex's requests still unanswered, by id.
+  const waiting = new Set<string>();
+  const asked = (frame: string) => {
+    const m = rpc(frame);
+    if (typeof m.method !== "string" || m.id === undefined) return;
+    if (waiting.size === 0) {
+      box.busy();
+      opts.touch?.start();
+    }
+    waiting.add(JSON.stringify(m.id));
+  };
+  const answered = (frame: string) => {
+    const m = rpc(frame);
+    if (m.method !== undefined || m.id === undefined || !waiting.delete(JSON.stringify(m.id)) || waiting.size > 0) return;
+    box.idle();
+    opts.touch?.end(Date.now());
+  };
   const end = async (why: string) => {
     if (closed) return;
     closed = true;
-    live.delete(end as never);
-    log?.(`codex-attach: the box's exec-server ${id ?? "-"} ends (${why})`);
-    // exec-server ignores TERM in some boxes: KILL, at once (its state is Codex's to rebuild on a new connection).
+    live.delete(stop);
+    if (waiting.size > 0) {
+      waiting.clear();
+      box.idle();
+      opts.touch?.end(Date.now());
+    }
+    if (started) log?.(`codex-attach: the sandbox's exec-server ${id ?? "-"} ends (${why})`);
+    // exec-server ignores TERM in some sandboxes: KILL, at once (its state is Codex's to rebuild on a new connection).
     if (id && client) await call(client, "process.signal", { id, signal: "KILL" }).catch(() => undefined);
     if (ws.readyState === ws.OPEN || ws.readyState === ws.CONNECTING) ws.close();
-    opts.touch?.end(Date.now());
   };
-  live.add(() => end("session stopped"));
-  // One write at a time, in order, each with every frame queued since the last: a write is a round trip to the box (over
-  // E2B an HTTP request to envd), so the requests app-server sends at once go together rather than one round trip each.
-  // No call of the bridge's waits for the folder's sync (CallOptions.sync): a write only hands exec-server its input,
-  // and what that does to the folder is done when its answer comes back, which starts a sync of its own (the reads below).
-  // Waiting on each write's sync held every next frame behind it.
+  const stop = () => end("session stopped");
+  live.add(stop);
+  // One write at a time, in order, each with every frame queued since the last: a write is a round trip to the sandbox
+  // (over E2B an HTTP request to envd), so the requests app-server sends at once go together rather than one round trip
+  // each. No call of the bridge's waits for the folder's sync (CallOptions.sync): a write only hands exec-server its
+  // input, and what that does to the folder is done when its answer comes back.
   const flush = async () => {
     if (writing || !id || !client) return;
     writing = true;
@@ -200,19 +312,14 @@ export function bridgeConnection(ws: WebSocket, opts: CodexAttachOptions, box: P
       writing = false;
     }
   };
-  ws.on("message", (data) => {
-    queued.push(data.toString());
-    void flush();
-  });
-  ws.on("close", () => void end("connection closed"));
-  void (async () => {
+  const begin = async () => {
+    started = true;
     try {
-      // The box, once it is made: frames come before it and wait in the queue.
-      const made = await box;
+      const made = await box.get(() => void end("the sandbox went"));
       if (closed) return;
       client = made.client;
       ({ id } = await call<{ id: string }>(client, "process.start", { argv: [made.codex, "exec-server", "--listen", "stdio"], cwd: BOX_CWD, stdin: true }, BACKGROUND));
-      log?.(`codex-attach: the box's exec-server ${id} started`);
+      log?.(`codex-attach: the sandbox's exec-server ${id} started`);
       if (closed) return void (await call(made.client, "process.signal", { id, signal: "KILL" }).catch(() => undefined));
       void flush();
       let offset = 0;
@@ -226,53 +333,30 @@ export function bridgeConnection(ws: WebSocket, opts: CodexAttachOptions, box: P
           while ((at = pending.indexOf("\n")) >= 0) {
             const line = pending.slice(0, at).replace(/\r$/, "");
             pending = pending.slice(at + 1);
-            if (line.trim() && ws.readyState === ws.OPEN) ws.send(line);
+            if (!line.trim()) continue;
+            answered(line);
+            if (ws.readyState === ws.OPEN) ws.send(line);
           }
-          // In use: the hold's last call is now.
-          opts.touch?.end(Date.now());
-          opts.touch?.start();
         }
         if (r.exited) return void (await end("exec-server exited"));
       }
     } catch (e) {
       await end((e as Error).message);
     }
-  })();
-}
-
-/** The hold's count: a call into the box started, and one ended (at its time). */
-export type AttachTouch = { start(): void; end(at: number): void };
-
-/** The loop's booking (`hooks`) and the hold's count (`touch`) for a session started before the loop has them (a session
- *  started beside its box's make): bound once, by `bind`. Until then a model request waits for the booking (its
- *  `beforeRequest`), the host has no note for one, and the count's calls are kept and given to it in order at the bind. */
-export function lateBound(): { readonly hooks: ModelProxyHooks; readonly touch: AttachTouch; bind(hooks: ModelProxyHooks, touch?: AttachTouch): void } {
-  let bound: ModelProxyHooks | undefined;
-  let counted: AttachTouch | undefined;
-  let bindNow!: (hooks: ModelProxyHooks) => void;
-  const booking = new Promise<ModelProxyHooks>((resolve) => (bindNow = resolve));
-  const kept: (["start"] | ["end", number])[] = [];
-  return {
-    hooks: {
-      beforeRequest: async (request) => (await booking).beforeRequest(request),
-      afterRequest: async (usage, ticket, ended) => (await booking).afterRequest(usage, ticket, ended),
-      responded: async (ids, ticket) => (await booking).responded?.(ids, ticket),
-      note: (model, request) => bound?.note?.(model, request),
-      noteReturned: (note) => bound?.noteReturned?.(note),
-    },
-    touch: {
-      start: () => (counted ? counted.start() : void kept.push(["start"])),
-      end: (at) => (counted ? counted.end(at) : void kept.push(["end", at])),
-    },
-    bind(hooks, touch) {
-      if (bound) return;
-      bound = hooks;
-      bindNow(hooks);
-      if (!touch) return void kept.splice(0);
-      for (const [kind, at] of kept.splice(0)) kind === "start" ? touch.start() : touch.end(at);
-      counted = touch;
-    },
   };
+  ws.on("message", (data) => {
+    const frame = data.toString();
+    if (!started) {
+      const m = rpc(frame);
+      const resuming = m.method === "initialize" && ((m.params as { resumeSessionId?: unknown } | undefined)?.resumeSessionId ?? null) !== null;
+      if (resuming) return void end("a resume of an exec-server that went with its sandbox");
+      void begin();
+    }
+    asked(frame);
+    queued.push(frame);
+    void flush();
+  });
+  ws.on("close", () => void end("connection closed"));
 }
 
 /** A model's own id, as Codex knows it: a gateway's `provider/model` route id without its provider. */
@@ -361,8 +445,9 @@ export function attachPolicy(make: (tools: readonly string[]) => ProviderPolicy,
   };
 }
 
-/** Starts the run's Codex session: Codex in the box, the bridge, the run's model proxy, app-server behind its token,
- *  then the hand-over. A failure at any step leaves nothing running and throws. */
+/** Starts the pane's Codex session: the bridge, the run's model proxy, app-server behind its token over `home`, the front,
+ *  then the hand-over. No sandbox is made until the session needs one. A failure at any step leaves nothing running and
+ *  throws. */
 export async function startCodexAttach(opts: CodexAttachOptions): Promise<CodexAttach> {
   const { log } = opts;
   const codex = await import("@parcha/agentrun-harness-codex");
@@ -373,28 +458,31 @@ export async function startCodexAttach(opts: CodexAttachOptions): Promise<CodexA
     for (const stop of stops.splice(0).reverse()) await stop().catch(() => undefined);
   };
   let stopped: Promise<void> | undefined;
+  let stopping = false;
   const stopOnce = () => (stopped ??= (async () => {
+    stopping = true;
     await stopAll();
     log?.("codex-attach: stopped");
   })());
   try {
-    // The box's Codex, found once the box is made, beside everything below: the session needs the box only for its
-    // thread, so the TUI attaches while the box is still being made.
-    const box = Promise.resolve(opts.client).then(async (client) => {
-      const codex = opts.boxBinary ?? (await boxCodex(client, version, ATTACH_CODEX_INTEGRITY));
-      log?.(`codex-attach: Codex ${version} in the box at ${codex}`);
-      return { client, codex };
-    });
-    // A box that never comes, or whose Codex cannot be had, stops the session (its TUI sees the connection end) rather
-    // than leaving its thread waiting.
-    box.catch((error: unknown) => {
-      log?.(`codex-attach: the session has no box (${(error as Error)?.message ?? String(error)}): it stops`);
-      void stopOnce();
-    });
     const binary = opts.binary ?? (await runnerCodex(join(homedir(), ".cache", "agentrun", "codex")));
     log?.(`codex-attach: Codex ${version} on the runner at ${binary}`);
 
-    // The box bridge: Codex's only environment, on loopback (app-server is this process's child).
+    // The session's sandbox, made when first needed, its Codex found in it.
+    const box = sharedBox(async () => {
+      const made = await opts.makeBox();
+      try {
+        const found = opts.boxBinary ?? (await boxCodex(made.client, version, ATTACH_CODEX_INTEGRITY));
+        log?.(`codex-attach: Codex ${version} in the sandbox at ${found}`);
+        return { client: made.client, codex: found, release: () => made.release() };
+      } catch (error) {
+        await made.release().catch(() => undefined);
+        throw error;
+      }
+    }, opts.boxIdleMs ?? BOX_IDLE_MS, log);
+    stops.push(() => box.drop("the session stopped"));
+
+    // The bridge: Codex's only environment, on loopback (app-server is this process's child).
     const connections = new Set<() => Promise<void>>();
     const bridge = new WebSocketServer({ host: "127.0.0.1", port: 0 });
     await new Promise<void>((resolve, reject) => (bridge.once("listening", resolve), bridge.once("error", reject)));
@@ -403,9 +491,9 @@ export async function startCodexAttach(opts: CodexAttachOptions): Promise<CodexA
       await new Promise<void>((resolve) => bridge.close(() => resolve()));
     });
     const bridgePort = (bridge.address() as AddressInfo).port;
-    bridge.on("connection", (ws) => bridgeConnection(ws, opts, box, connections));
+    bridge.on("connection", (ws) => bridgeConnection(ws, box, connections, { ...(log ? { log } : {}), ...(opts.touch ? { touch: opts.touch } : {}) }));
 
-    // The run's model proxy: the run's booking admits and books each request.
+    // The run's model proxy: the pane's booking admits and books each request.
     const proxyKey = randomBytes(32).toString("base64url");
     const make = opts.policy ?? ((tools: readonly string[]) => codex.codexPolicy({ model: opts.model.model, tools: [...tools], ...(opts.model.plan ? { plan: true } : {}) }));
     const proxy = await startModelProxy(
@@ -425,7 +513,9 @@ export async function startCodexAttach(opts: CodexAttachOptions): Promise<CodexA
     );
     stops.push(() => proxy.close());
 
-    const home = join(opts.dir, "codex-home");
+    // Codex's home: its config and its environment written fresh at each start (the proxy and the bridge are this
+    // claim's), its threads (sessions/) as the caller left them.
+    const home = opts.home;
     await mkdir(home, { recursive: true, mode: 0o700 });
     const keyEnv = "AGENTRUN_SESSION_MODEL_KEY";
     await writeFile(join(home, "config.toml"), sessionConfig({ model: opts.model.model, ...(opts.effort ? { effort: opts.effort } : {}), proxyUrl: proxy.url, keyEnv }), { mode: 0o600 });
@@ -434,6 +524,7 @@ export async function startCodexAttach(opts: CodexAttachOptions): Promise<CodexA
       ['default = "box"', "include_local = false", "", "[[environments]]", 'id = "box"', `url = ${toml(`ws://127.0.0.1:${bridgePort}`)}`, "initialize_timeout_sec = 120", ""].join("\n"),
       { mode: 0o600 },
     );
+    await mkdir(opts.dir, { recursive: true, mode: 0o700 });
     const token = randomBytes(32).toString("base64url");
     const tokenFile = join(opts.dir, "attach-token");
     await writeFile(tokenFile, token, { mode: 0o600 });
@@ -468,6 +559,9 @@ export async function startCodexAttach(opts: CodexAttachOptions): Promise<CodexA
       setTimeout(() => reject(new Error(`codex app-server did not listen in 30 s: ${tail.slice(-600)}`)), 30_000).unref();
     });
     app.stdout!.resume();
+    const ended = new Promise<string>((resolve) => app.once("exit", (code, signal) => {
+      if (!stopping) resolve(`app-server exited (${code ?? signal})`);
+    }));
     // Its warnings and errors (RUST_LOG=warn) in the run's log, redacted, at most LOGGED lines: a failure inside the
     // session (a TUI request it refused) is otherwise said nowhere.
     let logged = 0;
@@ -482,15 +576,21 @@ export async function startCodexAttach(opts: CodexAttachOptions): Promise<CodexA
       }
     });
 
-    // The front: every message passes through, but a person's `!command`, which it runs in the box.
+    // The front: every message passes through, but a person's `!command`, which it runs in the sandbox.
     const front = await startCodexFront({
       upstream: port,
       bind,
       model: bareModel(opts.model.model),
       cwd: BOX_CWD,
       run: async ({ argv, cwd, timeoutMs, env, maxOutput }) => {
-        const r = await call<{ exitCode: number | null; stdout: string; stderr: string; timedOut?: boolean }>((await box).client, "exec.run", { argv: [...argv], cwd, timeoutMs, ...(env ? { env } : {}), ...(maxOutput ? { maxOutput } : {}) });
-        return { exitCode: r.exitCode, stdout: unb64(r.stdout), stderr: unb64(r.stderr), timedOut: r.timedOut === true };
+        box.busy();
+        try {
+          const { client } = await box.get(() => undefined);
+          const r = await call<{ exitCode: number | null; stdout: string; stderr: string; timedOut?: boolean }>(client, "exec.run", { argv: [...argv], cwd, timeoutMs, ...(env ? { env } : {}), ...(maxOutput ? { maxOutput } : {}) });
+          return { exitCode: r.exitCode, stdout: unb64(r.stdout), stderr: unb64(r.stderr), timedOut: r.timedOut === true };
+        } finally {
+          box.idle();
+        }
       },
       ...(opts.touch ? { touch: opts.touch } : {}),
       ...(log ? { log } : {}),
@@ -501,13 +601,7 @@ export async function startCodexAttach(opts: CodexAttachOptions): Promise<CodexA
     if (!handed) throw new Error("the run's claim is no longer this runner's: no session was handed over");
     stops.push(() => opts.hand.drop());
     log?.(`codex-attach: Codex session for run ${opts.runId} on port ${front.port} (app-server on ${port})`);
-
-    // Stopped while it started (its box never came): what started after that stop goes too (the catch below).
-    if (stopped) {
-      await stopped;
-      throw new Error("the session has no box: it stopped");
-    }
-    return { stop: stopOnce };
+    return { stop: stopOnce, ended };
   } catch (error) {
     await stopAll();
     throw error;

@@ -9,8 +9,6 @@ import type { PlanReader } from "../chatgpt-plan.js";
 import type { Tier } from "../model.js";
 import type { RunSignIn } from "../sign-ins-store.js";
 import type { LiveHandover } from "../browser-live.js";
-import type { AttachHandover } from "../agent-attach.js";
-import type { AttachCli } from "../store/store.js";
 import type { ComputerHoldChange } from "./computer-journal.js";
 import type { ApprovalPrice, ToolEffect } from "../tool-gate.js";
 import type { OpenedAccount } from "../email/account.js";
@@ -126,9 +124,6 @@ export interface Held {
   /** A browser session's viewer handed over, and taken back (browser-live.ts). */
   liveViewerPut(handover: LiveHandover): Promise<boolean>;
   liveViewerDrop(tag?: string): Promise<void>;
-  /** A held run's live agent session handed over, and taken back (agent-attach.ts; EXPERIMENTAL). */
-  agentAttachPut(handover: AttachHandover): Promise<boolean>;
-  agentAttachDrop(cli: AttachCli): Promise<void>;
   /** A change of the claim's computer's hold, committed to the run's journal here: signalled on the runner, whose live
    *  view of the computer tells its open viewer (computer-journal.ts heardComputerHold). */
   computerHold(change: ComputerHoldChange): Promise<void>;

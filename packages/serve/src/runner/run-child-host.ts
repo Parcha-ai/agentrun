@@ -23,8 +23,6 @@ import { encode, SECRET_NAMES, SECRETS_FD_ENV, SECRETS_LEN_ENV, withoutSecrets }
 import { genAiTracing, type GenAiTracing, tracePosts } from "../otel/tracer.js";
 import { agentOfRun } from "../otel/genai.js";
 import { putLiveViewer, dropLiveViewer } from "../browser-live.js";
-import { putAgentAttach } from "../agent-attach.js";
-import { ATTACH_CLIS, CODEX_CLI, CODEX_TUI_FLAG } from "../attach-clis.js";
 import { CALENDAR_EVENTS } from "../calendar/names.js";
 import { openCalendar } from "../calendar/address.js";
 import { openAccount } from "../email/account.js";
@@ -814,45 +812,6 @@ export function heldFor(deps: AdapterSpecDeps & { readonly sealKey: Buffer }, re
     }
     return got;
   };
-  /** EXPERIMENTAL (codex-attach.ts): a held Codex TUI's sandbox, started by this runner once the claim's inputs are placed
-   *  rather than when the run's process asks for it, seconds later (its spawn and imports): the TUI's thread waits on the
-   *  box. Only on a run's first claim, whose journal no earlier claim wrote, so it had no computer and none turned off;
-   *  with the runner's switch on, for a held Codex TUI its model may run, on a sandbox, and never for a moved project
-   *  (its gate owns each computer call). The process's first ask takes it (Held.computer). One it never asks for is let go
-   *  at the claim's release, as every computer this runner makes is. */
-  const earlyAllowed = !projectGate && claim.epoch === 1 && deps.env?.[CODEX_TUI_FLAG] === "1" && launch.hold?.tui === CODEX_CLI && launch.hold.refused === undefined && launch.place.mode === "sandbox";
-  let early: { take(ask: HeldComputerAsk): Promise<unknown> } | undefined;
-  let earlyStarted = false;
-  /** makeComputer over an ask of this runner's own: each phase the making says kept until the process's ask takes it, then
-   *  said to that ask in order, and each later one forwarded; the ask's stop stops the making too. */
-  const startEarly = (): NonNullable<typeof early> => {
-    const stop = new AbortController();
-    const kept: (() => void)[] = [];
-    let to: HeldComputerAsk | undefined;
-    type Phase = "say" | "onImageWait" | "onStarting" | "onConnected" | "onComputerNote";
-    const phase = <K extends Phase>(name: K) => (...args: Parameters<NonNullable<HeldComputerAsk[K]>>): void => {
-      const said = () => void (to?.[name] as ((...a: typeof args) => void) | undefined)?.(...args);
-      if (to) said();
-      else kept.push(said);
-    };
-    const got = makeComputer({
-      hadComputer: async () => false,
-      signal: reads.signal ? AbortSignal.any([reads.signal, stop.signal]) : stop.signal,
-      say: phase("say"), onImageWait: phase("onImageWait"), onStarting: phase("onStarting"), onConnected: phase("onConnected"), onComputerNote: phase("onComputerNote"),
-    });
-    // A making that fails is the ask's to hear; with no ask, nobody's.
-    got.catch(() => undefined);
-    return {
-      take: (ask) => {
-        to = ask;
-        for (const said of kept.splice(0)) said();
-        const signal = ask.signal instanceof AbortSignal ? ask.signal : undefined;
-        if (signal?.aborted) stop.abort(signal.reason);
-        else signal?.addEventListener("abort", () => stop.abort(signal.reason), { once: true });
-        return got;
-      },
-    };
-  };
   const held: Held = {
     projectCheckpoint: (...args: [AbortSignal?]) => {
       if (args.length > 1 || args[0] !== undefined && !(args[0] instanceof AbortSignal)) throw new ClaimRefused("A project checkpoint accepts only its cancellation signal.");
@@ -1043,9 +1002,6 @@ export function heldFor(deps: AdapterSpecDeps & { readonly sealKey: Buffer }, re
     },
     liveViewerPut: (handover) => putLiveViewer(store, sealKey, claim, handover),
     liveViewerDrop: (tag) => dropLiveViewer(store, claim, tag),
-    // The claim's own run's, under its claim: the CLI is checked here, the rest by putAgentAttach.
-    agentAttachPut: (handover) => putAgentAttach(store, sealKey, claim, handover),
-    agentAttachDrop: async (cli) => (ATTACH_CLIS.includes(cli) ? store.agentAttaches.drop(claim, cli) : undefined),
     // The claim's own run, whatever the process names: its view on this runner hears the change.
     computerHold: async (change) => heardComputerHold(claim.runId, change, cut),
     handOn: async (from, id, keyed) => {
@@ -1069,15 +1025,7 @@ export function heldFor(deps: AdapterSpecDeps & { readonly sealKey: Buffer }, re
       // install from before installs were shared too.
       await shareInstall(installDirOf(deps.data, harness));
     },
-    computer: (ask: HeldComputerAsk) => projectCall(async () => {
-      // The computer this runner started at the inputs (early) is the first ask's, unless the ask says an earlier claim
-      // turned it off, which a first claim's journal cannot: a computer made then for it releases the early one
-      // (computerForClaim lets an older one of the run go).
-      const started = early;
-      early = undefined;
-      if (started && ask.turnedOff === undefined) return started.take(ask);
-      return makeComputer(ask);
-    }),
+    computer: (ask: HeldComputerAsk) => projectCall(() => makeComputer(ask)),
     archil: () => projectCall(async () => {
       const made = await archilOf();
       if (made === undefined) return undefined;
@@ -1175,11 +1123,6 @@ export function heldFor(deps: AdapterSpecDeps & { readonly sealKey: Buffer }, re
       } finally {
         await ws.end();
       }
-      // After the inputs, so the computer's mount of the run's folder finds them there.
-      if (earlyAllowed && !earlyStarted) {
-        earlyStarted = true;
-        early = startEarly();
-      }
     }),
     release: () => projectRelease ??= (async () => {
       projectReleased = true; projectGate?.close();
@@ -1224,7 +1167,7 @@ export const childArgv = (): string[] => [process.execPath, "--import", new URL(
  *  its inbox. A CLI capture (launch.cli_learning) likewise only receives source evidence and serves owner corrections.
  *  A native run (launch.native): its agent is the source machine's own sign-in, reached through the server's
  *  connectors, whose rows are the server's. */
-export const runsInRunner = (harness: string, launch: Pick<RunLaunch, "sdk" | "native" | "cli_learning">): boolean => harness === "learning" || Boolean(launch.sdk) || Boolean(launch.native) || Boolean(launch.cli_learning);
+export const runsInRunner = (harness: string, launch: Pick<RunLaunch, "sdk" | "native" | "cli_learning" | "pane">): boolean => harness === "learning" || Boolean(launch.sdk) || Boolean(launch.native) || Boolean(launch.cli_learning) || Boolean(launch.pane);
 
 /** The words a run on this machine's own Claude Code login (the `machine` place: claude-login.ts machineFolder, ~/.claude
  *  or the server's CLAUDE_CONFIG_DIR) is refused in where each run is a user of its own: only AgentRun's own login folder

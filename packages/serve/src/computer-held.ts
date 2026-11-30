@@ -33,7 +33,6 @@ import type { JournalEntry } from "./computer-commands.js";
 import type { ComputerKind } from "./computer-setting.js";
 import { ApiError, type InputIssue } from "./errors.js";
 import type { HeldRefusal } from "./run-launch.js";
-import { ATTACH_CLIS, type AttachCli, CODEX_TUI_FLAG } from "./attach-clis.js";
 
 /** The journal entry kind the runner commits for each change of the hold. */
 export const HELD_KIND = "computer.held";
@@ -62,26 +61,17 @@ export function holdIssues(body: Record<string, unknown>): InputIssue[] {
       issues.push({ field: "hold_minutes", reason: "not_an_option", message: "hold_minutes is how long a held computer waits, and this run holds none: give hold: true with it", fix: "Remove hold_minutes, or add hold: true." });
     }
   }
-  // EXPERIMENTAL (agent-attach.ts): a held run's live agent session for its owner's own CLI to attach to.
-  if (body.hold_tui !== undefined) {
-    if (process.env[CODEX_TUI_FLAG] !== "1") issues.push({ field: "hold_tui", reason: "not_allowed", message: "hold_tui is an experiment this server has off" });
-    else if (!ATTACH_CLIS.some((cli) => cli === body.hold_tui)) issues.push({ field: "hold_tui", reason: "not_an_option", message: `hold_tui names the CLI its owner attaches to the held run's live session: ${ATTACH_CLIS.join(", ")}` });
-    else if (body.hold !== true) issues.push({ field: "hold_tui", reason: "not_an_option", message: "hold_tui attaches a CLI to a held run's session, and this run holds none: give hold: true with it", fix: "Remove hold_tui, or add hold: true." });
-  }
   return issues;
 }
 
 /** The hold a run create body asks for, for a computer of `kind`: none without hold: true; else its minutes. A run whose
  *  agent has no computer that speaks the protocol holds none: its issue. */
-export function holdOf(body: Record<string, unknown>, kind: ComputerKind): { minutes: number; tui?: AttachCli } | InputIssue | undefined {
+export function holdOf(body: Record<string, unknown>, kind: ComputerKind): { minutes: number } | InputIssue | undefined {
   if (body.hold !== true) return undefined;
   if (!HELD_KINDS.includes(kind)) {
     return { field: "hold", reason: "not_an_option", message: `hold holds the run's computer for its owner, and this agent's computer is ${kind === "none" ? "none" : `a ${kind}`}: a run holds only a sandbox, a desktop or a phone` };
   }
-  const tui = ATTACH_CLIS.find((cli) => cli === body.hold_tui);
-  // The session's tools run in the run's computer through its processes: a sandbox's alone.
-  if (tui && kind !== "sandbox") return { field: "hold_tui", reason: "not_an_option", message: `hold_tui attaches a CLI whose tools run in the run's sandbox, and this agent's computer is a ${kind}` };
-  return { minutes: typeof body.hold_minutes === "number" ? body.hold_minutes : HOLD_MINUTES, ...(tui ? { tui } : {}) };
+  return { minutes: typeof body.hold_minutes === "number" ? body.hold_minutes : HOLD_MINUTES };
 }
 
 /** The refusal of a held run whose model kept it from running when it was created (run-launch.ts hold.refused), for its

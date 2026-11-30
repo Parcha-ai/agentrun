@@ -91,6 +91,9 @@ export interface ClaimLaunch {
    *  keeps a computer only this runner can reach again (computer-kept.ts pinnedOf) names both on its row, so the claim
    *  rule gives the run back to this runner while it is there. Absent: nothing kept is pinned. */
   readonly holder?: KeptHolder;
+  /** Which of the claim's computers this is, past its first: a pane makes one each time its session needs one and lets it
+   *  go when idle (runner/pane-loop.ts), each its own create request. Absent: the claim's one. */
+  readonly again?: number;
 }
 
 /** What of the run a computer's spec is made from, besides its kind and provider: what it may reach, and whether the
@@ -317,7 +320,7 @@ const claimLost = (words: string): Error => Object.assign(new Error(words), { co
 const noop = async (): Promise<void> => {};
 
 /** A claim's create request: the run and its claim epoch, so a retry of the claim's create finds the computer it made. */
-const claimRequestId = (claim: { readonly runId: string; readonly epoch: number }) => `${claim.runId}#${claim.epoch}`;
+const claimRequestId = (claim: { readonly runId: string; readonly epoch: number; readonly again?: number }) => `${claim.runId}#${claim.epoch}${claim.again ? `#again-${claim.again}` : ""}`;
 
 /** A kept machine (its provider's `id`) a claim gave back, and what marks its row ended once it is gone. */
 type KeptGone = { readonly id: string; readonly gone: () => Promise<void> };

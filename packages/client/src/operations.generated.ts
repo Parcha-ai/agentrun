@@ -967,7 +967,7 @@ export type RunCreateInline = {
   };
   hold?: boolean;
   hold_minutes?: number;
-  hold_tui?: "codex";
+  pane?: "codex";
 };
 
 export type ExternalRef = {
@@ -1037,7 +1037,7 @@ export type RunCreate = {
   };
   hold?: boolean;
   hold_minutes?: number;
-  hold_tui?: "codex";
+  pane?: "codex";
   trigger_firing?: {
     trigger_id: string;
     firing_id: string;

@@ -3166,13 +3166,13 @@ export const COMMANDS = [
         "description": "With `hold: true`: how long the held computer waits with no call from its owner, before the start and after the agent's end. Absent: 30. Above 120, or without hold, is 422."
       },
       {
-        "name": "hold_tui",
+        "name": "pane",
         "type": "string",
         "enum": [
           "codex"
         ],
         "required": false,
-        "description": "EXPERIMENTAL, on a server started with AGENTRUN_EXPERIMENTAL_CODEX_TUI=1 (422 `not_allowed` otherwise): with `hold: true`, for an agent whose computer is a sandbox and whose model is on a Responses route, the run runs a live Codex session of its own while its computer waits for its owner's start, for the owner's own Codex TUI to attach to (`agentrun codex`). Codex's agent loop runs in the run on its runner, on the run's model, its requests booked on the run's cost and cap; every tool call it makes runs in the run's sandbox. The TUI attaches through GET /v2/runs/{run_id}/attach/codex, a WebSocket on the server's token, which carries Codex's own app-server protocol. The session ends with the wait: at the start, the release, or the hold's lapse."
+        "description": "EXPERIMENTAL, on a server started with AGENTRUN_EXPERIMENTAL_CODEX_TUI=1 (422 `not_allowed` otherwise): the run is a live Codex session, for an agent whose computer is a sandbox and whose model is on a Responses route. Its agent loop runs on the runner; every command runs in a sandbox made when the session first runs one, with the run's folder mounted. The person's own Codex attaches through GET /v2/runs/{run_id}/attach/codex (`agentrun codex`). The run goes on while nobody is attached, parks once nothing has used it for a while, and an attach wakes it with its threads as they were. It ends only when it is stopped. With `hold`, 422."
       }
     ],
     "hasBody": true,
@@ -3845,13 +3845,13 @@ export const COMMANDS = [
         "description": "With `hold: true`: how long the held computer waits with no call from its owner, before the start and after the agent's end. Absent: 30. Above 120, or without hold, is 422."
       },
       {
-        "name": "hold_tui",
+        "name": "pane",
         "type": "string",
         "enum": [
           "codex"
         ],
         "required": false,
-        "description": "EXPERIMENTAL, on a server started with AGENTRUN_EXPERIMENTAL_CODEX_TUI=1 (422 `not_allowed` otherwise): with `hold: true`, for an agent whose computer is a sandbox and whose model is on a Responses route, the run runs a live Codex session of its own while its computer waits for its owner's start, for the owner's own Codex TUI to attach to (`agentrun codex`). Codex's agent loop runs in the run on its runner, on the run's model, its requests booked on the run's cost and cap; every tool call it makes runs in the run's sandbox. The TUI attaches through GET /v2/runs/{run_id}/attach/codex, a WebSocket on the server's token, which carries Codex's own app-server protocol. The session ends with the wait: at the start, the release, or the hold's lapse."
+        "description": "EXPERIMENTAL, on a server started with AGENTRUN_EXPERIMENTAL_CODEX_TUI=1 (422 `not_allowed` otherwise): the run is a live Codex session, for an agent whose computer is a sandbox and whose model is on a Responses route. Its agent loop runs on the runner; every command runs in a sandbox made when the session first runs one, with the run's folder mounted. The person's own Codex attaches through GET /v2/runs/{run_id}/attach/codex (`agentrun codex`). The run goes on while nobody is attached, parks once nothing has used it for a while, and an attach wakes it with its threads as they were. It ends only when it is stopped. With `hold`, 422."
       }
     ],
     "hasBody": true,

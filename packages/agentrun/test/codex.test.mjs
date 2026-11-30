@@ -1,7 +1,8 @@
-// `agentrun codex` (EXPERIMENTAL): a held run with a live Codex session, and the person's own Codex TUI attached to it as a
-// client alone. Against a stand-in server (the run's create, its read, the attach route's WebSocket and the release) and a
-// stand-in codex that dials the --remote socket it is given: the CLI asks for the hold, waits for the session, carries
-// the TUI's handshake to the server with its token (the TUI never holds it), and releases the run when the TUI exits.
+// `agentrun codex` (EXPERIMENTAL): a pane, a run that is a live Codex session, and the person's own Codex TUI attached to
+// it as a client alone. Against a stand-in server (the run's create, its read and the attach route's WebSocket) and a
+// stand-in codex that dials the --remote socket it is given: the CLI asks for the pane, waits for the session, carries
+// the TUI's handshake to the server with its token (the TUI never holds it), and leaves the session running when the TUI
+// exits.
 import assert from "node:assert/strict";
 import { chmodSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { createServer } from "node:http";
@@ -44,7 +45,7 @@ c.on("data", (d) => {
 `;
 
 async function standIn(t, { readyAfter = 2, readyAtMs, agent = "coder" } = {}) {
-  const seen = { creates: [], upgrades: [], releases: [], probes: 0, reads: 0, firstProbe: undefined, attachedAt: undefined };
+  const seen = { creates: [], upgrades: [], other: [], probes: 0, reads: 0, firstProbe: undefined, attachedAt: undefined };
   let status = "queued";
   const server = createServer(async (req, res) => {
     let body = "";
@@ -55,11 +56,8 @@ async function standIn(t, { readyAfter = 2, readyAtMs, agent = "coder" } = {}) {
       return res.writeHead(201, { "content-type": "application/json" }).end(JSON.stringify({ run_id: "run-7", status: "queued" }));
     }
     if (req.method === "GET" && req.url === "/v2/runs/run-7") seen.reads += 1;
-    if (req.method === "GET" && req.url === "/v2/runs/run-7") return res.writeHead(200, { "content-type": "application/json" }).end(JSON.stringify({ run_id: "run-7", status, computer: { held: { state: status === "queued" ? "waiting" : "released" } } }));
-    if (req.method === "POST" && req.url === "/v2/runs/run-7/computer/release") {
-      seen.releases.push(body);
-      return res.writeHead(200, { "content-type": "application/json" }).end("{}");
-    }
+    if (req.method === "GET" && req.url === "/v2/runs/run-7") return res.writeHead(200, { "content-type": "application/json" }).end(JSON.stringify({ run_id: "run-7", status }));
+    seen.other.push(`${req.method} ${req.url}`);
     res.writeHead(404).end();
   });
   server.on("upgrade", (req, socket) => {
@@ -79,7 +77,7 @@ async function standIn(t, { readyAfter = 2, readyAtMs, agent = "coder" } = {}) {
   return { seen, base: `http://127.0.0.1:${server.address().port}/v2`, end: () => void (status = "cancelled") };
 }
 
-test("agentrun codex --agent: a held run asking for the Codex session, the TUI attached through the server on the CLI's token, released at its exit", { timeout: 60_000 }, async (t) => {
+test("agentrun codex --agent: a pane asked for, the TUI attached through the server on the CLI's token, the session left running at its exit", { timeout: 60_000 }, async (t) => {
   const { dir, env } = scratch("codex");
   const { seen, base } = await standIn(t);
   const codex = join(dir, "codex");
@@ -88,7 +86,7 @@ test("agentrun codex --agent: a held run asking for the Codex session, the TUI a
   const saw = join(dir, "saw.json");
   const out = await cli({ ...env, AGENTRUN_API_KEY: TOKEN, SAW: saw }, ["codex", "--agent", "coder", "--base-url", base, "--codex", codex, "--max-cost-usd", "2", "--", "-C", "/workspace/app"]);
   assert.equal(out.code, 0, out.err);
-  assert.deepEqual(seen.creates, [{ input: { content: "Codex session" }, hold: true, hold_tui: "codex", max_cost_usd: 2 }]);
+  assert.deepEqual(seen.creates, [{ input: { content: "Codex session" }, pane: "codex", max_cost_usd: 2 }]);
   const tui = JSON.parse(readFileSync(saw, "utf8"));
   assert.deepEqual(tui.args.slice(2), ["-C", "/workspace/app"], "the arguments after -- go to codex, no override added");
   assert.match(tui.got, /^HTTP\/1\.1 101 /, "the TUI's handshake reached the session");
@@ -102,8 +100,8 @@ test("agentrun codex --agent: a held run asking for the Codex session, the TUI a
   const relayed = seen.upgrades.at(-1);
   assert.deepEqual(relayed, { url: "/v2/runs/run-7/attach/codex", authorization: `Bearer ${TOKEN}`, origin: undefined }, "the CLI's token in place of the TUI's, no Origin");
   assert.ok(seen.probes >= 3, "it waited for the session");
-  assert.equal(seen.releases.length, 1, "released at the TUI's exit");
-  assert.match(out.err, /run run-7 released/);
+  assert.deepEqual(seen.other, [], "nothing asked of the run at the TUI's exit");
+  assert.match(out.err, /run run-7's session goes on\. To attach again: agentrun codex --run run-7\n  To end it: agentrun runs stop run-7\n/);
   assert.ok(!`${out.out}${out.err}`.includes(TOKEN), "the token is never printed");
 });
 
@@ -120,7 +118,7 @@ test("agentrun codex attaches within a moment of the session coming up, and read
   assert.ok(seen.reads <= 3, `the run read ${seen.reads} times in 2.3 s`);
 });
 
-test("agentrun codex --run keeps the run at the TUI's exit unless --release; flags are checked before any request", { timeout: 60_000 }, async (t) => {
+test("agentrun codex --run attaches again at the session's latest conversation; flags are checked before any request", { timeout: 60_000 }, async (t) => {
   const { dir, env } = scratch("codex-run");
   const { seen, base } = await standIn(t, { readyAfter: 0 });
   const codex = join(dir, "codex");
@@ -129,18 +127,14 @@ test("agentrun codex --run keeps the run at the TUI's exit unless --release; fla
   const run = (args) => cli({ ...env, AGENTRUN_API_KEY: TOKEN, SAW: join(dir, "saw.json") }, ["codex", ...args, "--base-url", base, "--codex", codex]);
   const kept = await run(["--run", "run-7"]);
   assert.equal(kept.code, 0, kept.err);
-  assert.deepEqual([seen.creates.length, seen.releases.length], [0, 0]);
-  assert.match(kept.err, /run-7 kept\. To reconnect, run:\n  agentrun codex --run run-7\n/);
+  assert.deepEqual([seen.creates.length, seen.other.length], [0, 0]);
   assert.deepEqual(JSON.parse(readFileSync(join(dir, "saw.json"), "utf8")).args.slice(2), ["-C", "/workspace", "resume", "--last"], "an attach again opens the session's latest conversation");
-  const released = await run(["--run", "run-7", "--release"]);
-  assert.equal(released.code, 0, released.err);
-  assert.equal(seen.releases.length, 1);
 
-  for (const args of [["--agent", "a", "--run", "b"], ["--run", "run-7", "--keep", "--release"], ["--run", "bad id"], ["--agent", "coder", "--effort", "xhigh"]]) {
+  for (const args of [["--agent", "a", "--run", "b"], ["--run", "run-7", "--keep"], ["--agent", "coder", "--hold-minutes", "5"], ["--run", "bad id"], ["--agent", "coder", "--effort", "xhigh"]]) {
     const refused = await run(args);
     assert.equal(refused.code, 2, `${args.join(" ")}: ${refused.err}`);
   }
-  assert.deepEqual([seen.creates.length, seen.releases.length], [0, 1], "a refused flag sends nothing");
+  assert.deepEqual([seen.creates.length, seen.other.length], [0, 0], "a refused flag sends nothing");
 });
 
 test("the TUI starts in the box's folder unless told another, and gets no sandbox or approval flag (a resume refuses one)", async () => {
@@ -160,7 +154,7 @@ test("with no --agent the CLI runs the agent named codex (AGENTRUN_CODEX_AGENT n
   const saw = join(dir, "saw.json");
   const out = await cli({ ...env, AGENTRUN_API_KEY: TOKEN, SAW: saw }, ["codex", "--base-url", base, "--codex", codex]);
   assert.equal(out.code, 0, out.err);
-  assert.deepEqual(seen.creates, [{ input: { content: "Codex session" }, hold: true, hold_tui: "codex", effort: "high" }], "xhigh is a run's high");
+  assert.deepEqual(seen.creates, [{ input: { content: "Codex session" }, pane: "codex", effort: "high" }], "xhigh is a run's high");
   const config = JSON.parse(readFileSync(saw, "utf8")).config;
   assert.match(config, /^model_reasoning_effort = "xhigh"\nmodel_reasoning_summary = "detailed"$/m, "the person's own look and effort reach the TUI");
   assert.match(config, /\[tui\]\ntheme = "dark"/);
@@ -186,8 +180,8 @@ test("the run's end while the TUI is attached closes the TUI, which would only t
   writeFileSync(codex, "#!/usr/bin/env node\nsetInterval(() => {}, 1000);\nprocess.on('SIGTERM', () => process.exit(143));\n");
   chmodSync(codex, 0o755);
   setTimeout(end, 1_000);
-  const out = await cli({ ...env, AGENTRUN_API_KEY: TOKEN }, ["codex", "--run", "run-7", "--release", "--base-url", base, "--codex", codex], { timeout: 30_000 });
+  const out = await cli({ ...env, AGENTRUN_API_KEY: TOKEN }, ["codex", "--run", "run-7", "--base-url", base, "--codex", codex], { timeout: 30_000 });
   assert.equal(out.code, 0, out.err);
   assert.match(out.err, /run run-7 ended \(cancelled\)/);
-  assert.equal(seen.releases.length, 0, "an ended run is not released again");
+  assert.deepEqual(seen.other, []);
 });

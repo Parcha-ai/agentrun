@@ -38,7 +38,7 @@ export type CodexFrontOptions = {
   readonly model?: string;
   /** A thread's folder when app-server never said it (the box's). */
   readonly cwd: string;
-  /** The hold's count: a running command keeps the hold from lapsing. */
+  /** The pane's activity count: a connected TUI and a running command each keep the pane up. */
   readonly touch?: { start(): void; end(at: number): void };
   readonly log?: (line: string) => void;
 };
@@ -138,7 +138,13 @@ export async function startCodexFront(opts: CodexFrontOptions): Promise<CodexFro
     const lists = new Set<unknown>();
     let own = 0;
     const toClient = (message: unknown) => client.readyState === WebSocket.OPEN && client.send(JSON.stringify(message));
+    opts.touch?.start();
+    let gone = false;
     const close = () => {
+      if (!gone) {
+        gone = true;
+        opts.touch?.end(Date.now());
+      }
       sockets.delete(client);
       sockets.delete(upstream);
       client.terminate();

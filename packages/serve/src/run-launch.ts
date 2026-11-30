@@ -103,7 +103,11 @@ export interface RunLaunch {
    *  after the agent's end until released, each wait for at most `minutes` with no call. `refused`: its model kept it from
    *  running when it was created (a key, the harness, a price), which a held run's create does not refuse: its computer is
    *  the owner's to call, and its agent never starts, every start and message refused in these words. */
-  readonly hold?: { readonly minutes: number; readonly refused?: HeldRefusal; readonly tui?: AttachCli };
+  readonly hold?: { readonly minutes: number; readonly refused?: HeldRefusal };
+  /** EXPERIMENTAL (runner/pane-loop.ts): the run is a person's own session of this CLI, its agent loop on the runner and
+   *  its commands in a sandbox made when it first runs one. It runs until it is stopped, and parks while nothing uses it;
+   *  attaching wakes it. */
+  readonly pane?: AttachCli;
 }
 
 /** A held run's model refusal, as its create would have answered it (409 agent_not_runnable): its message, its fields and
@@ -234,7 +238,8 @@ export function launchBody(launch: RunLaunch): Json {
     ...(launch.inputOrigin ? { input_origin: launch.inputOrigin } : {}),
     ...(launch.followUp ? { follow_up: true } : {}),
     ...(launch.archilDisk ? { archil_disk: { disk_id: launch.archilDisk.diskId, kind: launch.archilDisk.kind } } : {}),
-    ...(launch.hold ? { hold: { minutes: launch.hold.minutes, ...(launch.hold.refused ? { refused: launch.hold.refused } : {}), ...(launch.hold.tui ? { tui: launch.hold.tui } : {}) } } : {}),
+    ...(launch.hold ? { hold: { minutes: launch.hold.minutes, ...(launch.hold.refused ? { refused: launch.hold.refused } : {}) } } : {}),
+    ...(launch.pane ? { pane: launch.pane } : {}),
   };
 }
 
@@ -281,6 +286,7 @@ export function readLaunchBody(stored: unknown): RunLaunch | undefined {
   const boxAllow = readBoxAllow(stored.box_allow);
   const archilDisk = readDisk(stored.archil_disk);
   const hold = readHold(stored.hold);
+  const pane = ATTACH_CLIS.find((cli) => cli === stored.pane);
   return {
     input: stored.input,
     ...(isObject(stored.sdk) && sdkBindingOf(stored.sdk) && typeof stored.sdk.instructions === "string" ? {sdk: stored.sdk as unknown as NonNullable<RunLaunch["sdk"]>} : {}),
@@ -310,6 +316,7 @@ export function readLaunchBody(stored: unknown): RunLaunch | undefined {
     ...(stored.follow_up === true ? { followUp: true } : {}),
     ...(archilDisk ? { archilDisk } : {}),
     ...(hold ? { hold } : {}),
+    ...(pane ? { pane } : {}),
   };
 }
 
@@ -320,9 +327,7 @@ function readHold(value: unknown): RunLaunch["hold"] {
   if (value === undefined) return undefined;
   if (!isObject(value)) return { minutes: HOLD_MINUTES, refused: unreadable("hold") };
   const refused = readRefusal(value.refused);
-  // EXPERIMENTAL (agent-attach.ts): the CLI its owner attaches, kept only when it names one a run attaches.
-  const tui = ATTACH_CLIS.find((cli) => cli === value.tui);
-  return { minutes: typeof value.minutes === "number" ? value.minutes : HOLD_MINUTES, ...(refused ? { refused } : {}), ...(tui ? { tui } : {}) };
+  return { minutes: typeof value.minutes === "number" ? value.minutes : HOLD_MINUTES, ...(refused ? { refused } : {}) };
 }
 
 /** The refusal of a held run whose launch's `field` can't be read. */

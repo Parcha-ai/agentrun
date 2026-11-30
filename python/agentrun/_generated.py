@@ -7939,7 +7939,7 @@ class RunCreateInline(_RunCreateInlineRequired, total=False):
     archil_disk: RunCreateInlineArchilDisk
     hold: bool
     hold_minutes: int
-    hold_tui: Literal["codex"]
+    pane: Literal["codex"]
 
 
 class ExternalRef(TypedDict):
@@ -8390,7 +8390,7 @@ class RunCreate(_RunCreateRequired, total=False):
     archil_disk: RunCreateArchilDisk
     hold: bool
     hold_minutes: int
-    hold_tui: Literal["codex"]
+    pane: Literal["codex"]
     trigger_firing: RunCreateTriggerFiring
 
 

@@ -8,9 +8,6 @@ import type { ParkCause } from "../workspace/computer-kept.js";
 
 /** One part a spec holds, by how it is let go. */
 type Held = {
-  /** EXPERIMENTAL (codex-attach.ts): a Codex session started before the run's computer, for its owner's TUI: stopped
-   *  first, before the computer it runs its thread in goes. */
-  readonly attach?: { stop(): Promise<void> };
   readonly tools?: { end(): Promise<void> };
   /** The run's checkout of its pull request (pr-checkout.ts), removed from its folder while the Workspace still answers. */
   readonly checkout?: { end(): Promise<void> } | undefined;
@@ -85,9 +82,8 @@ export class SpecHolds {
   }
 
   async #releaseAll(parked: ParkCause | undefined): Promise<void> {
-    const { attach, computer, archil, ws, scratch, keys } = this.#held;
+    const { computer, archil, ws, scratch, keys } = this.#held;
     const log = this.#log;
-    await attach?.stop().catch((error: unknown) => log(`the run's Codex session could not be stopped: ${words(error)}`));
     const kept = parked !== undefined && computer?.keeps !== undefined && computer.park && this.#held.computerOff?.() !== true
       ? await computer.park(parked).catch((error: unknown) => {
           log(`the run's computer could not be kept: ${words(error)}`);

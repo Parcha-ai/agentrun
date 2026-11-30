@@ -1,14 +1,14 @@
-// `agentrun codex` (EXPERIMENTAL; the server's AGENTRUN_EXPERIMENTAL_CODEX_TUI=1): your own Codex TUI on a run of an agent
-// whose computer is a sandbox. The run holds its computer for you (hold: true) with a live Codex session of its own
-// (hold_tui: "codex"): Codex's agent loop runs headless in the run on its runner, on the run's model and cap, and every
-// tool call it makes runs in the run's sandbox. The TUI here is a client alone (`codex --remote`): it holds no model key and
-// runs no command on this machine.
+// `agentrun codex` (EXPERIMENTAL; the server's AGENTRUN_EXPERIMENTAL_CODEX_TUI=1): your own Codex TUI on a pane, a run of
+// an agent whose computer is a sandbox that is a Codex session of its own (pane: "codex"). Codex's agent loop runs in the
+// run on its runner, on the run's model and cap, and every command it runs runs in a sandbox with the run's folder. The
+// TUI here is a client alone (`codex --remote`): it holds no model key and runs no command on this machine.
 //
 // The TUI reaches the session through the server's GET /v2/runs/{run_id}/attach/codex, a WebSocket on this CLI's token.
 // Codex's --remote takes a ws:// address or a unix socket and sends no header of ours, so this listens on a private unix
 // socket, and for each connection of the TUI's re-sends its handshake to the server with the token (the TUI never sees
-// it), then pipes the bytes both ways. When the TUI exits, the run's computer is released and the run ends, unless --keep
-// (then `agentrun codex --run RUN_ID` attaches again, and POST /runs/{run_id}/computer/release ends it).
+// it), then pipes the bytes both ways. The session outlives the TUI: a closed laptop or an exit leaves it running (a turn
+// it was in goes on), it parks once nothing has used it for a while, and `agentrun codex --run RUN_ID` attaches again
+// (waking it) where it was left. `agentrun runs stop RUN_ID` ends it.
 import { spawn } from "node:child_process";
 import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { createServer, connect as tcp } from "node:net";
@@ -16,11 +16,10 @@ import { homedir } from "node:os";
 import { join } from "node:path";
 import { connect as tls } from "node:tls";
 
-/** Exits: 0 the TUI ended (its run released, or kept with --keep); 1 the session never came up, or the TUI failed;
- *  2 refused (the flags). */
+/** Exits: 0 the TUI ended (the session goes on); 1 the session never came up, or the TUI failed; 2 refused (the flags). */
 const REFUSED = 2;
 const ID = /^[A-Za-z0-9_-]{1,128}$/;
-/** How long the run's session may take to come up: its computer's start and Codex fetched into it, the first time. */
+/** How long the run's session may take to come up: the run's claim, or its wake from parked. */
 const READY_MS = 10 * 60_000;
 /** How often the session's handshake is tried while it comes up, and how often the run itself is read meanwhile (its
  *  phase, and whether it ended first). */
@@ -143,8 +142,8 @@ function probe(base, path, token) {
 
 /** The TUI's arguments: `args`, with the box's folder (/workspace) for the working folder each thread starts in, unless
  *  they name one (the TUI would send this machine's). No sandbox or approval flag is added: the session's own config has
- *  them (the box is the sandbox), and Codex refuses a thread's resume that carries one. `again`: an attach to a run
- *  already held, which with no arguments of its own opens the session's latest conversation where it was left
+ *  them (the box is the sandbox), and Codex refuses a thread's resume that carries one. `again`: an attach to a pane
+ *  already started, which with no arguments of its own opens the session's latest conversation where it was left
  *  (`resume --last`, which starts a new one when the session has none), as `codex resume` does on this machine. */
 export function tuiArgs(args, again = false) {
   const has = (...flags) => args.some((arg) => flags.some((flag) => arg === flag || arg.startsWith(`${flag}=`)));
@@ -190,47 +189,41 @@ export const CODEX = {
   command: ["codex"],
   pathParams: [],
   summary: "EXPERIMENTAL: your own Codex TUI on a run whose agent loop and tools run in AgentRun (its tools in the run's sandbox)",
-  route: "POST /agents/{agent_id}/runs (hold, hold_tui), GET /runs/{run_id}/attach/codex, POST /runs/{run_id}/computer/release",
+  route: "POST /agents/{agent_id}/runs (pane), GET /runs/{run_id}/attach/codex",
   help: [
     ["--agent AGENT_ID", "start a run of this agent (its computer a sandbox, its model a Responses one) and attach (default: AGENTRUN_CODEX_AGENT, else the agent codex)"],
-    ["--run RUN_ID", "attach to a run already started with hold_tui: \"codex\" (kept, unless --release)"],
+    ["--run RUN_ID", "attach to a pane already started, waking it if it parked, at its latest conversation"],
     ["--task TEXT", "the run's input, as its record names it (default: \"Codex session\")"],
-    ["--hold-minutes N", "how long the run waits with no call before it lets its computer go (default the server's)"],
     ["--max-cost-usd USD", "the run's cap"],
     ["--effort LEVEL", "low, medium or high (default: model_reasoning_effort in your Codex config, else the agent's)"],
-    ["--keep", "leave the run held when the TUI exits (a new run's default is to release it)"],
-    ["--release", "release the run when the TUI exits (an attached --run's default is to keep it)"],
     ["--codex PATH", "the Codex CLI to run (default: CODEX_BIN, else codex on PATH); the session runs Codex 0.172.0"],
     ["-- ARGS", "passed to codex after --remote (default -C /workspace unless given)"],
   ],
-  options: { agent: { type: "string" }, run: { type: "string" }, task: { type: "string" }, "hold-minutes": { type: "string" }, "max-cost-usd": { type: "string" }, effort: { type: "string" }, keep: { type: "boolean" }, release: { type: "boolean" }, codex: { type: "string" } },
+  options: { agent: { type: "string" }, run: { type: "string" }, task: { type: "string" }, "max-cost-usd": { type: "string" }, effort: { type: "string" }, codex: { type: "string" } },
   restArgs: true,
   async run({ values, args, env, io, cli }) {
-    if (values.agent !== undefined && values.run !== undefined) throw cli.fail(REFUSED, "agentrun codex takes --agent AGENT_ID (a new run) or --run RUN_ID (one already held), not both.");
+    if (values.agent !== undefined && values.run !== undefined) throw cli.fail(REFUSED, "agentrun codex takes --agent AGENT_ID (a new run) or --run RUN_ID (one already started), not both.");
     if (values.run === undefined) values = { ...values, agent: values.agent ?? (env.AGENTRUN_CODEX_AGENT || DEFAULT_AGENT) };
     for (const [flag, value] of [["--agent", values.agent], ["--run", values.run]]) if (value !== undefined && !ID.test(value)) throw cli.fail(REFUSED, `${flag} ${value}: not an id.`);
-    if (values.keep && values.release) throw cli.fail(REFUSED, "--keep and --release are each other's opposite: give one.");
     const target = cli.targetOf(values, env);
     let runId = values.run;
     if (values.agent !== undefined) {
-      const minutes = values["hold-minutes"] === undefined ? undefined : Number(values["hold-minutes"]);
-      if (minutes !== undefined && !Number.isSafeInteger(minutes)) throw cli.fail(REFUSED, `--hold-minutes ${values["hold-minutes"]}: a whole number of minutes.`);
       const cap = values["max-cost-usd"] === undefined ? undefined : Number(values["max-cost-usd"]);
       if (cap !== undefined && !(Number.isFinite(cap) && cap > 0)) throw cli.fail(REFUSED, `--max-cost-usd ${values["max-cost-usd"]}: dollars above 0.`);
       const effort = values.effort ?? ownEffort(ownConfig(env));
       if (effort !== undefined && !["low", "medium", "high"].includes(effort)) throw cli.fail(REFUSED, `--effort ${effort}: low, medium or high.`);
-      const body = { input: { content: values.task ?? "Codex session" }, hold: true, hold_tui: "codex", ...(effort ? { effort } : {}), ...(minutes !== undefined ? { hold_minutes: minutes } : {}), ...(cap !== undefined ? { max_cost_usd: cap } : {}) };
+      const body = { input: { content: values.task ?? "Codex session" }, pane: "codex", ...(effort ? { effort } : {}), ...(cap !== undefined ? { max_cost_usd: cap } : {}) };
       const made = await call(cli, target, io, "POST", `/agents/${encodeURIComponent(values.agent)}/runs`, body);
       if (made.refused) throw cli.fail(1, `The run was not started: ${made.refused.code}: ${made.refused.message}`);
       runId = made.answer?.run_id;
       if (typeof runId !== "string" || !ID.test(runId)) throw cli.fail(1, "The server started a run and named no run id.");
       io.stderr.write(`agentrun codex: run ${runId}\n`);
     }
-    const release = values.agent !== undefined ? !values.keep : values.release === true;
     const base = new URL(target.base);
     const path = `${base.pathname.replace(/\/$/, "")}/runs/${encodeURIComponent(runId)}/attach/codex`;
 
-    // Up when the server's route answers a handshake (the run's session handed over); over when the run ended first.
+    // Up when the server's route answers a handshake (the run's session handed over; the route wakes a parked pane and waits
+    // for it); over when the run ended first.
     const until = Date.now() + READY_MS;
     let said = "";
     let readAt = 0;
@@ -247,9 +240,9 @@ export const CODEX = {
       if (read.refused) throw cli.fail(1, `GET /runs/${runId}: ${read.refused.code}: ${read.refused.message}`);
       const run = read.answer ?? {};
       if (ENDED.has(run.status)) throw cli.fail(1, `Run ${runId} ended (${run.status}) before its Codex session came up.`);
-      const phase = typeof run.phase === "string" ? run.phase : run.computer?.held?.state ?? run.status ?? "";
+      const phase = typeof run.phase === "string" ? run.phase : run.status ?? "";
       if (phase && phase !== said) io.stderr.write(`agentrun codex: ${(said = phase)}\n`);
-      if (Date.now() > until) throw cli.fail(1, `Run ${runId}'s Codex session did not come up in ${READY_MS / 60_000} minutes (is hold_tui on for this server and agent?).`);
+      if (Date.now() > until) throw cli.fail(1, `Run ${runId}'s Codex session did not come up in ${READY_MS / 60_000} minutes (is the pane experiment on for this server?).`);
       await new Promise((resolve) => setTimeout(resolve, PROBE_MS));
     }
 
@@ -274,7 +267,7 @@ export const CODEX = {
     const codex = spawn(values.codex ?? env.CODEX_BIN ?? "codex", ["--remote", `unix://${sock}`, ...tuiArgs(args, values.run !== undefined)], { stdio: "inherit", cwd: work, env: { ...childEnv, CODEX_HOME: env.AGENTRUN_CODEX_HOME ?? home } });
     const ignore = () => {};
     process.on("SIGINT", ignore);
-    // The run's end (a release elsewhere, the hold's lapse, a cancel) ends the session: the TUI is closed, said why.
+    // The run's end (a stop, a cancel, its cap) ends the session: the TUI is closed, said why.
     let ended;
     const watch = setInterval(async () => {
       const read = await call(cli, target, io, "GET", `/runs/${encodeURIComponent(runId)}`).catch(() => undefined);
@@ -294,12 +287,7 @@ export const CODEX = {
       io.stderr.write(`agentrun codex: run ${runId} ended (${ended}): its Codex session with it\n`);
       return 0;
     }
-    if (release) {
-      const released = await call(cli, target, io, "POST", `/runs/${encodeURIComponent(runId)}/computer/release`, {});
-      io.stderr.write(released.refused ? `agentrun codex: run ${runId} not released: ${released.refused.code}: ${released.refused.message}\n` : `agentrun codex: run ${runId} released\n`);
-    } else {
-      io.stderr.write(`agentrun codex: run ${runId} kept. To reconnect, run:\n  agentrun codex --run ${runId}\n`);
-    }
+    io.stderr.write(`agentrun codex: run ${runId}'s session goes on. To attach again: agentrun codex --run ${runId}\n  To end it: agentrun runs stop ${runId}\n`);
     return code === 0 ? 0 : 1;
   },
 };

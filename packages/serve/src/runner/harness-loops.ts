@@ -4,6 +4,7 @@ import { mustHold } from "./redact.js";
 import { envValue } from "../key-meta.js";
 import { createSdkLoop } from "./sdk-loop.js";
 import { createNativeLoop } from "./native-loop.js";
+import { createPaneLoop } from "./pane-loop.js";
 // The runner's dispatch switch (design 2.1: "the runner takes every run"): which loop a claimed run runs, by its revision
 // and the harness its launch names. The runner holds one dispatch loop (dispatch.ts) for every run; at the claim the
 // dispatch reads the launch and asks this switch for the run's inner loop:
@@ -164,6 +165,8 @@ async function loopOn(deps: AdapterSpecDeps, harness: string, launch: RunLaunch,
     return askRouteOf(launch.learning!.model, env, (model) => deps.routeOf(model, env, "default", PI_WIRES));
   });
   if (launch.native) return createNativeLoop(launch, deps);
+  // A pane (pane-loop.ts): a person's own CLI session, its loop of its own; its agent is the CLI's, never a harness's.
+  if (launch.pane) return createPaneLoop(launch, deps);
   // The harness's own entry decides which spec builds the run, by what the entry gives and never the harness's name: an
   // entry with an adapter's facts and serve's own adapter for it (the CLI harnesses) runs the CLI spec (cli-run-spec.ts);
   // any other (pi, or a harness module's entry that gives only the required members) runs the run spec

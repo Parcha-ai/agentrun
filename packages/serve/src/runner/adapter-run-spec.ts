@@ -13,16 +13,11 @@
 import { dirname, join } from "node:path";
 import type { Context } from "@earendil-works/chord/context";
 import { stopRunWith } from "../paid-calls.js";
-import { putAgentAttach, type AttachHandover } from "../agent-attach.js";
 import { BACKGROUND_CONTEXT } from "@earendil-works/chord/context";
 import { defineExtension, type Extension, ROOT_CONVERSATION_ID, type ToolExecutionApi, type ToolRegistration } from "@earendil-works/pi-durable";
 import { type CapModel, type CapRefused, checkRaise, followUpOf, freeRequestLimitOf, maxRequestsOf, parkOf, planCapModel } from "@parcha/agentrun-kernel/kernel/cap";
 import { inspectWorkflow, type Workflow } from "@parcha/agentrun-dsl";
 import type { AdapterFacts, BeforeRequest, HostTool, ModelPort, NestedCalls, Refusal, SessionSpec, Wire } from "@parcha/agentrun-kernel";
-import type { ModelProxyHooks } from "@parcha/agentrun-kernel/host";
-import type { AttachTouch } from "./codex-attach.js";
-import type { ComputerClient } from "@parcha/agentrun-computer";
-import { CODEX_CLI, CODEX_TUI_FLAG } from "../attach-clis.js";
 import { factsOf } from "../harness-table.js";
 import { decisionProvidersIn } from "../decisions.js";
 import type { Approvals } from "../approvals.js";
@@ -735,51 +730,6 @@ async function adapterSpec(launch: RunLaunch, run: AdapterRun, deps: AdapterSpec
   // takes no learning step (below).
   const route = heldRefusal !== undefined ? heldRefusedRoute(heldModelOf(body.model), heldRefusal) : await deps.routeOf(modelAskOf(launch.model, body.model), modelEnv, "default", PI_WIRES, undefined, cut);
   await planBeforeRun(modelEnv, route.provider.plan ? { provider: PLAN_PROVIDER } : undefined);
-  const startAttach = async (client: ComputerClient | Promise<ComputerClient>, hooks: ModelProxyHooks, touch: AttachTouch) => {
-    const { startCodexAttach } = await import("./codex-attach.js");
-    const live = await claimLiveAt(deps, claim.runId);
-    return startCodexAttach({
-      runId: claim.runId,
-      client,
-      dir: join(scratchFolder(deps.data, runRow.agentId, claim.runId), "harness", String(claim.epoch), "codex-attach"),
-      model: { model: route.model, origin: route.provider.origin, credential: route.provider.credential, ...(route.provider.plan ? { plan: true } : {}), ...(route.price ? { price: route.price } : {}), ...(route.fetch ? { fetch: route.fetch } : {}), ...(route.provider.headers ? { headers: route.provider.headers } : {}) },
-      hooks,
-      ...(launch.effort !== undefined ? { effort: launch.effort } : {}),
-      ...(live ? { live: { host: live.host, bind: live.bind } } : {}),
-      hand: agentAttachesOf(deps.store, deps.sealKey, claim, cut),
-      touch,
-      ...(process.env.PATH ? { path: process.env.PATH } : {}),
-      redact: cut,
-      log: (line) => console.error(`agentrun-serve runner: ${line}`),
-    });
-  };
-  // EXPERIMENTAL (codex-attach.ts): a held sandbox run's Codex session (hold_tui) starts here, before its computer is
-  // made: the TUI attaches while the box is made, and only its thread waits for the box. The session's booking and the
-  // hold's count are the loop's, bound when the loop takes the session (attachSession, lateBound); its box client is the
-  // computer's once made. A session the loop never takes is stopped at the spec's release; one whose computer is never
-  // made, or turns out no sandbox, stops then (a box that never comes).
-  const earlyCodexAttach = async () => {
-    const { lateBound } = await import("./codex-attach.js");
-    const bound = lateBound();
-    let boxed!: (client: ComputerClient) => void;
-    let noBox!: (error: unknown) => void;
-    const client = new Promise<ComputerClient>((resolve, reject) => ((boxed = resolve), (noBox = reject)));
-    client.catch(() => undefined);
-    const session = startAttach(client, bound.hooks, bound.touch);
-    // A start that fails is the loop's to say (attachSession), or nobody's when the loop never takes it.
-    session.catch(() => undefined);
-    return { bound, session, boxed, noBox };
-  };
-  const early = attachCodex(launch, launch.hold !== undefined && heldRefusal === undefined, launch.place.mode === "sandbox" ? "sandbox" : undefined, route, deps.env) ? await earlyCodexAttach() : undefined;
-  if (early) holds.hold({ attach: { stop: () => early.session.then((session) => session.stop(), () => undefined) } });
-  const guardedComputer = async <T,>(making: () => T | Promise<T>): Promise<T> => {
-    try {
-      return await making();
-    } catch (error) {
-      early?.noBox(error);
-      throw error;
-    }
-  };
   // The run's computer, from the one shared claim-time function (the CLI spec takes the same): none for a runner place, a
   // Docker container for a sandbox, under the claim's epoch (the one fence). It throws computer_unavailable (nothing made)
   // when the computer cannot be had: the run fails in its words.
@@ -787,7 +737,7 @@ async function adapterSpec(launch: RunLaunch, run: AdapterRun, deps: AdapterSpec
   // An earlier claim's deny turned the run's computer off for the run (computerTurnedOff): this claim starts none, and
   // ends the one a park kept, its mount with it, before the run's tools touch its folder (turnedOff).
   const offAlready = await computerTurnedOff(deps.journal(claim), context);
-  const computer = await guardedComputer(() => deps.computerForClaim(
+  const computer = await deps.computerForClaim(
     // The runner holding the claim (its name, its presence incarnation): a computer a park keeps that only it can reach
     // again is pinned to it.
     { runId: claim.runId, epoch: claim.epoch, claim, agentId: runRow.agentId, revisionId: runRow.revisionId, place: launch.place, ...(run.incarnation ? { holder: { runner: claim.runner, incarnation: run.incarnation } } : {}) },
@@ -803,7 +753,7 @@ async function adapterSpec(launch: RunLaunch, run: AdapterRun, deps: AdapterSpec
     // its runner, whose computerForClaim asks its own Archil claim. A recording of its screen (computer.record) goes in
     // the run's recordings folder, beside its folder, said on its timeline.
     { ...deps.computerDeps, mode, noExec, workspace: ws.workspace, sealKey: deps.sealKey, ...(offAlready ? { turnedOff: offAlready } : {}), recordings: { folder: recordingsFolder(deps.data, runRow.agentId, claim.runId), say: (words) => run.phase?.(words) }, hadComputer: () => hadComputer(deps.journal(claim), context), stopRun: stopRunWith((refusal) => run.ledger.pause(refusal)), ...(run.ledger ? { compute: { ledger: { paid: run.ledger.paid, pause: (refusal: Refusal) => run.ledger.pause(refusal), judges: () => run.ledger.judges?.() ?? true }, env: deps.env } } : {}), ...(claimSignal ? { signal: claimSignal } : {}), ...(archil ? { revokeMount: () => archil.revoke(), inheritMount: () => archil.inherit(), mountDisk: () => archil.disk.id } : {}), ...(run.phase ? { onImageWait: (making, image) => run.phase?.(imageWaitWords(making, image)), onStarting: (said) => run.phase?.(computerStartingWords(said)), onConnected: (said) => run.phase?.(computerReadyWords(said)), onComputerNote: (words) => run.phase?.(words) } : {}) },
-  ));
+  );
 
   // The run's shell is its computer's (600 s) where one mounts its folder; with none, Archil's serverless exec in Mode 2
   // (295 s), and in Mode 1 none at all: no bash family, its folder being one of this server's own (run-tools.ts).
@@ -812,11 +762,6 @@ async function adapterSpec(launch: RunLaunch, run: AdapterRun, deps: AdapterSpec
   holds.hold({ computer });
   const loopComputer = loopComputerOf(computer.computer, computer.held, computer.made);
   const heldComputer = heldSpecOf(launch, loopComputer);
-  const attaching = attachCodex(launch, heldComputer !== undefined && heldRefusal === undefined, loopComputer?.kind, route, deps.env);
-  if (early) {
-    if (attaching) early.boxed((loopComputer as { client: ComputerClient }).client);
-    else early.noBox(new Error("the run's computer is no sandbox"));
-  }
   // The computer's tools are the run's own host tools, as on every harness: the host's codemode (meta-tools.ts) calls them
   // as `tools.<name>`, each a nested call, gated and recorded as the model's own call is. A computer that replaced an
   // earlier claim's holds its acts to what it showed.
@@ -1206,20 +1151,6 @@ async function adapterSpec(launch: RunLaunch, run: AdapterRun, deps: AdapterSpec
     // A run started with hold: true holds its computer for its owner (computer-held.ts): the loop waits for their start
     // and release, and runs their calls on it.
     ...(heldComputer ? { held: heldComputer } : {}),
-    // EXPERIMENTAL (codex-attach.ts): a held sandbox run started with `hold_tui: "codex"` runs a live Codex session of its
-    // own while it waits for its owner, for their Codex TUI to attach to: on the run's model route (a Responses one), its
-    // tools in the run's computer. Only where the runner opts in too (CODEX_TUI_FLAG).
-    ...(attaching
-      ? {
-          attachSession: async ({ hooks, touch }: { hooks: ModelPort; touch: AttachTouch }) => {
-            if (early) {
-              early.bound.bind(hooks as never, touch);
-              return early.session;
-            }
-            return startAttach((loopComputer as { client: ComputerClient }).client, hooks as never, touch);
-          },
-        }
-      : {}),
     // The pass's resources go once the loop writes nothing more through them: its tools' end (background processes ended,
     // scratch swept), its computer let go, then its Workspace's end (Mode 2 sweeps the exec spill).
     // The run's Archil mount credential is revoked at its end on every outcome, even with no computer (the computer's
@@ -1396,25 +1327,6 @@ export function liveViewersOf(store: LiveViewerStore, sealKey: Buffer | undefine
     },
     drop: (tag) => (sealKey ? dropLiveViewer(store, claim, tag) : heldOrThrow("a browser viewer's drop").liveViewerDrop(tag)),
   };
-}
-
-/** The run's agent-attach writers over the store (agent-attach.ts), as liveViewersOf's: the session's token, minted in the
- *  run, held by `cut` before it is handed over sealed under the claim (by the runner, held.ts, in a run's own process). */
-export function agentAttachesOf(store: Pick<Store, "agentAttaches">, sealKey: Buffer | undefined, claim: Claim, cut: HeldRedact): { put(handover: AttachHandover): Promise<boolean>; drop(): Promise<void> } {
-  return {
-    put: (handover) => {
-      cut.hold([handover.token]);
-      return sealKey ? putAgentAttach(store, sealKey, claim, handover) : heldOrThrow("an attach session's hand-over").agentAttachPut(handover);
-    },
-    drop: () => (sealKey ? store.agentAttaches.drop(claim, CODEX_CLI) : heldOrThrow("an attach session's drop").agentAttachDrop(CODEX_CLI)),
-  };
-}
-
-/** Whether a run's claim starts its Codex attach session (launch `hold_tui: "codex"`): the launch asked, its computer is
- *  held (and its model not refused), a sandbox's, its model on a Responses route sent with a bearer (Codex's wire), and the
- *  runner opts in. */
-export function attachCodex(launch: Pick<RunLaunch, "hold">, held: boolean, computerKind: string | undefined, route: Pick<ModelRoute, "provider">, env: NodeJS.ProcessEnv | undefined): boolean {
-  return launch.hold?.tui === CODEX_CLI && held && computerKind === "sandbox" && route.provider.api === "openai-responses" && route.provider.auth !== "x-api-key" && env?.[CODEX_TUI_FLAG] === "1";
 }
 
 /** `tool` with its answer's text, and a throw's message, cut by `cut` (the run's one redactor). A web call's answer is cut
