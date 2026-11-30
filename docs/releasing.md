@@ -102,7 +102,7 @@ Dispatch **Publish verified beta** with the workflow ref and `tag` input set to 
 
 The tag is the code the release gate ran on (`scripts/release-gated-cut.mjs`). The gate job reads the last `Gated cut: <sha>` line of the pull request merged as the tagged commit, and fetches that commit by its sha, since a squash-merged pull request's head is not on `main`. The tag's tree must be that commit's tree. A gate run on `main` before the bump also passes when the tag differs from it only in the release's own files:
 
-- version files (every `package.json` and `package-lock.json`, `render.yaml`, `deploy/`, `python/pyproject.toml` and `python/agentrun/__init__.py`), where every changed line is the same line with the release's version moves applied (each changed manifest's old `version` to its new one);
+- version files (every `package.json` and `package-lock.json`, the root `pnpm-lock.yaml`, `render.yaml`, `deploy/`, `python/pyproject.toml` and `python/agentrun/__init__.py`), where every changed line is the same line with the release's version moves applied (each changed manifest's old `version` to its new one);
 - changelogs that only gain lines;
 - `changes/` fragments deleted.
 
