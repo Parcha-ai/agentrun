@@ -1,4 +1,4 @@
-// boxd for the conformance CLI: `npm run conformance -w @parcha/agentrun-computer -- --provider boxd [--image <snapshot>]`.
+// boxd for the conformance CLI: `pnpm --filter @parcha/agentrun-computer run conformance --provider boxd [--image <snapshot>]`.
 // It makes real machines, so it runs only with AGENTRUN_COMPUTER_LIVE_BOXD=1 and your own key, under
 // COMPUTER_BOXD_API_KEY (never BOXD_API_KEY, which may hold another account's key). Every computer of a run has a
 // deadline of at most 30 minutes, and the runner sweeps the run's computers by its label when it ends.

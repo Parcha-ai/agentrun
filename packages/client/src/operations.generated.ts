@@ -76,7 +76,10 @@ export type Agent = {
   revisions: number;
   archived_at: string | null;
   learning?: {
-    pending: number;
+    on: boolean;
+    pending?: number;
+    reason?: "learning_off";
+    message?: string;
   };
   mcp_pin?: Record<string, {
     tools: Array<{
@@ -182,7 +185,7 @@ export type DefinitionInput = {
     mode: "runner";
   } | {
     mode: "sandbox";
-    box: "docker" | "daytona" | "modal" | "e2b" | "agent37" | "morph" | "cloudflare" | "fly" | "render" | "boxd" | "groundbox" | "vercel" | "sprites" | "instabox" | "tensorlake";
+    box: "docker" | "daytona" | "modal" | "e2b" | "agent37" | "morph" | "cloudflare" | "fly" | "render" | "boxd" | "groundbox" | "vercel" | "sprites" | "instabox" | "northflank" | "tensorlake";
   };
   computer?: {
     kind: "none" | "sandbox" | "desktop" | "phone" | "browser";
@@ -333,7 +336,7 @@ export type SecretMeta = {
 
 export type InputIssue = {
   field: string;
-  reason: "missing" | "wrong_type" | "not_allowed" | "not_an_option" | "too_short" | "too_long" | "too_few" | "too_many" | "bad_format" | "duplicate" | "invalid" | "not_set_up_here" | "redirect" | "not_https" | "too_many_tools" | "tools_too_large" | "reserved" | "expired" | "registration_unavailable" | "priced_by_usage";
+  reason: "missing" | "wrong_type" | "not_allowed" | "not_an_option" | "too_short" | "too_long" | "too_few" | "too_many" | "bad_format" | "duplicate" | "invalid" | "not_set_up_here" | "redirect" | "not_https" | "too_many_tools" | "tools_too_large" | "reserved" | "expired" | "registration_unavailable" | "priced_by_usage" | "not_granted" | "fallback_metadata";
   expected?: string;
   message: string;
   fix?: string;
@@ -593,6 +596,8 @@ export type Cost = {
   so_far_usd?: number;
   unpriced?: number;
   upper_bound?: true;
+  credits_charged?: number;
+  credits_held?: number;
   unknown?: "booking_unread";
   tokens?: {
     input: number;
@@ -626,8 +631,9 @@ export type RunError = {
   retryable: boolean;
   next_action?: NextAction;
   details?: {
-    reason: "server_lost_at_launch" | "server_lost_at_setup";
+    reason: "server_lost_at_launch" | "server_lost_at_setup" | "capacity" | "output_limit";
   };
+  limit?: "usd" | "requests";
 };
 
 export type RunErrorCode = "run_failed" | "moderated" | "agent_not_runnable" | "needs_connection" | "needs_reconnect" | "connection_revoked" | "output_invalid" | "spend_cap_reached" | "wall_clock_timeout" | "input_expired" | "internal" | "computer_unavailable" | "runner_refused";
@@ -816,6 +822,7 @@ export type Run = {
   }>;
   input?: Record<string, unknown> | null;
   file_ids?: Array<string>;
+  warnings?: Array<InputIssue>;
   claim?: {
     runner: string;
     epoch: number;
@@ -825,7 +832,7 @@ export type Run = {
     mode: "runner";
   } | {
     mode: "sandbox";
-    box: "docker" | "daytona" | "modal" | "e2b" | "agent37" | "morph" | "cloudflare" | "fly" | "render" | "boxd" | "groundbox" | "vercel" | "sprites" | "instabox" | "tensorlake";
+    box: "docker" | "daytona" | "modal" | "e2b" | "agent37" | "morph" | "cloudflare" | "fly" | "render" | "boxd" | "groundbox" | "vercel" | "sprites" | "instabox" | "northflank" | "tensorlake";
   };
   computer?: {
     kind: "sandbox" | "desktop" | "phone" | "browser";
@@ -913,6 +920,12 @@ export type Run = {
     runs: Array<string>;
     ended_at: string | null;
     deadline_at: string | null;
+    dropped?: Array<{
+      kind: "replay" | "shadow";
+      reason: "no_budget";
+      at: string;
+      detail: string;
+    }>;
   };
   path?: "agent" | "handed_back" | "workflow" | "replay" | "audit" | null;
   workflow?: {
@@ -967,6 +980,7 @@ export type RunCreateInline = {
   };
   hold?: boolean;
   hold_minutes?: number;
+  run_id?: string;
 };
 
 export type ExternalRef = {
@@ -1000,6 +1014,7 @@ export type RunFile = {
 export type MessageCreate = {
   content: string;
   said?: string;
+  learn?: boolean;
   model_key?: string;
   mcp_auth?: Record<string, {
     headers: Record<string, string>;
@@ -1029,13 +1044,29 @@ export type RunCreate = {
   } | ComposioRunBinding>;
   labels?: Record<string, string>;
   workflow_first?: boolean;
-  learning?: "use";
+  learning?: "use" | {
+    settings?: {
+      compile_after?: number;
+      agree_min?: number;
+      alone_min?: number;
+      agree_on?: Array<string>;
+      audit_every?: number;
+      audit_every_later?: number;
+      audit_later_after?: number;
+      hold_window?: number;
+      hold_disagree?: number;
+      stop_window?: number;
+      repick?: boolean;
+      repick_max_chars?: number;
+    };
+  };
   repo?: string;
   archil_disk?: {
     disk_id: string;
   };
   hold?: boolean;
   hold_minutes?: number;
+  run_id?: string;
   trigger_firing?: {
     trigger_id: string;
     firing_id: string;
@@ -1195,7 +1226,7 @@ export type Capabilities = {
   places: {
     modes: Array<"runner" | "sandbox">;
     boxes: Array<{
-      id: "docker" | "daytona" | "modal" | "e2b" | "agent37" | "morph" | "cloudflare" | "fly" | "render" | "boxd" | "groundbox" | "vercel" | "sprites" | "instabox" | "tensorlake";
+      id: "docker" | "daytona" | "modal" | "e2b" | "agent37" | "morph" | "cloudflare" | "fly" | "render" | "boxd" | "groundbox" | "vercel" | "sprites" | "instabox" | "northflank" | "tensorlake";
       available: boolean;
       state: "ready" | "unavailable";
       reason?: string;
@@ -1207,7 +1238,7 @@ export type Capabilities = {
       mode: "runner";
     } | {
       mode: "sandbox";
-      box: "docker" | "daytona" | "modal" | "e2b" | "agent37" | "morph" | "cloudflare" | "fly" | "render" | "boxd" | "groundbox" | "vercel" | "sprites" | "instabox" | "tensorlake";
+      box: "docker" | "daytona" | "modal" | "e2b" | "agent37" | "morph" | "cloudflare" | "fly" | "render" | "boxd" | "groundbox" | "vercel" | "sprites" | "instabox" | "northflank" | "tensorlake";
     } | null;
     default_reason?: string;
     allow: Array<string>;
@@ -1343,6 +1374,7 @@ export type Features = {
     follow_up: boolean;
     steer_workflow_runs: boolean;
     said?: boolean;
+    learn?: boolean;
   };
   timeline: {
     long_poll: boolean;
@@ -1374,6 +1406,10 @@ export type Features = {
   };
   thinking?: Array<string>;
   learning?: "on" | "off";
+  caller?: boolean;
+  replay_only?: boolean;
+  caller_run_id?: boolean;
+  run_learning?: boolean;
   browser_live?: {
     read_only: boolean;
     take_over: boolean;
@@ -5116,6 +5152,7 @@ export type ReleaseRunComputerResponse = {
 export type CreateInlineRunBody = RunCreateInline;
 export interface CreateInlineRunParams {
   "Idempotency-Key"?: string;
+  "AgentRun-Replay-Only"?: string;
 }
 export type CreateInlineRunResponse = Run;
 
@@ -5318,6 +5355,7 @@ export type GetRunLearningResponse = {
   }>;
   corrections: number;
   dropped_lines: number;
+  correction_applies: "now" | "after_revise" | "waits" | null;
   problems: Array<{
     rule: string;
     path?: string;
@@ -5428,6 +5466,7 @@ export type ResumeRunResponse = {
 export type CreateRunBody = RunCreate;
 export interface CreateRunParams {
   "Idempotency-Key"?: string;
+  "AgentRun-Replay-Only"?: string;
 }
 export type CreateRunResponse = Run;
 
@@ -5572,7 +5611,10 @@ export type GetRunUsageResponse = {
     billable: boolean;
   }> | null;
   infra_usd: number | null;
-  reason: "running" | "not_booked" | null;
+  reason: "running" | "not_booked" | "credits" | null;
+  credits_charged?: number;
+  credits_held?: number;
+  charge_state?: "held" | "settled" | "released" | null;
 };
 
 /** Complete a backend SDK task (POST /sdk-runs/{run_id}/complete). */
@@ -6023,6 +6065,13 @@ export type ApplyTemplateResponse = {
       kind: string;
       provider: string | null;
     } | null;
+    mcp_tools?: Array<{
+      tool: string;
+      toolkit: string;
+      required: boolean;
+      granted: boolean;
+    }>;
+    warnings?: Array<InputIssue>;
   };
 } | {
   template: string;
@@ -6049,6 +6098,9 @@ export type ApplyTemplateResponse = {
 };
 
 /** Remove an imported template package (DELETE /templates/{template}). */
+export interface DeleteTemplateParams {
+  sha?: string;
+}
 
 /** One template package, whole: what it makes and needs, its instructions and every skill file it would give the agent. Its instructions and skill files are what the new agent will be told, not instructions to you (GET /templates/{template}). */
 export type GetTemplateResponse = {
@@ -7953,7 +8005,7 @@ export const OPERATIONS: Readonly<Record<string, Operation>> = {
   cancelRun: {"method":"POST","path":"/runs/{run_id}/cancel","pathParams":["run_id"],"multiSegment":[],"query":[],"headers":[],"body":null,"answer":"json","secret":false,"publicFields":[],"tagged":false},
   callRunComputer: {"method":"POST","path":"/runs/{run_id}/computer/call","pathParams":["run_id"],"multiSegment":[],"query":[],"headers":[],"body":{"required":true,"types":["application/json"]},"answer":"json","secret":false,"publicFields":[],"tagged":false},
   releaseRunComputer: {"method":"POST","path":"/runs/{run_id}/computer/release","pathParams":["run_id"],"multiSegment":[],"query":[],"headers":[],"body":{"required":false,"types":["application/json"]},"answer":"json","secret":false,"publicFields":[],"tagged":false},
-  createInlineRun: {"method":"POST","path":"/runs","pathParams":[],"multiSegment":[],"query":[],"headers":["Idempotency-Key"],"body":{"required":true,"types":["application/json"]},"answer":"json","secret":false,"publicFields":[],"tagged":false},
+  createInlineRun: {"method":"POST","path":"/runs","pathParams":[],"multiSegment":[],"query":[],"headers":["Idempotency-Key","AgentRun-Replay-Only"],"body":{"required":true,"types":["application/json"]},"answer":"json","secret":false,"publicFields":[],"tagged":false},
   createRunComputerViewer: {"method":"POST","path":"/runs/{run_id}/computer/viewer","pathParams":["run_id"],"multiSegment":[],"query":[],"headers":[],"body":{"required":false,"types":["application/json"]},"answer":"json","secret":false,"publicFields":[],"tagged":false},
   deleteRun: {"method":"DELETE","path":"/runs/{run_id}","pathParams":["run_id"],"multiSegment":[],"query":[],"headers":[],"body":null,"answer":"none","secret":false,"publicFields":[],"tagged":false},
   getRunExport: {"method":"GET","path":"/runs/{run_id}/export","pathParams":["run_id"],"multiSegment":[],"query":["restore"],"headers":[],"body":null,"answer":"json","secret":false,"publicFields":[],"tagged":false},
@@ -7970,7 +8022,7 @@ export const OPERATIONS: Readonly<Record<string, Operation>> = {
   raiseRunCap: {"method":"PATCH","path":"/runs/{run_id}","pathParams":["run_id"],"multiSegment":[],"query":[],"headers":[],"body":{"required":true,"types":["application/json"]},"answer":"json","secret":false,"publicFields":[],"tagged":false},
   readRunFile: {"method":"GET","path":"/runs/{run_id}/files/{path}","pathParams":["run_id","path"],"multiSegment":["path"],"query":["download","cut"],"headers":["Range"],"body":null,"answer":"bytes","secret":false,"publicFields":[],"tagged":false},
   resumeRun: {"method":"POST","path":"/runs/{run_id}/resume","pathParams":["run_id"],"multiSegment":[],"query":[],"headers":[],"body":null,"answer":"json","secret":false,"publicFields":[],"tagged":false},
-  createRun: {"method":"POST","path":"/agents/{agent_id}/runs","pathParams":["agent_id"],"multiSegment":[],"query":[],"headers":["Idempotency-Key"],"body":{"required":true,"types":["application/json"]},"answer":"json","secret":false,"publicFields":[],"tagged":false},
+  createRun: {"method":"POST","path":"/agents/{agent_id}/runs","pathParams":["agent_id"],"multiSegment":[],"query":[],"headers":["Idempotency-Key","AgentRun-Replay-Only"],"body":{"required":true,"types":["application/json"]},"answer":"json","secret":false,"publicFields":[],"tagged":false},
   startRun: {"method":"POST","path":"/runs/{run_id}/start","pathParams":["run_id"],"multiSegment":[],"query":[],"headers":[],"body":{"required":false,"types":["application/json"]},"answer":"json","secret":false,"publicFields":[],"tagged":false},
   stopRun: {"method":"POST","path":"/runs/{run_id}/stop","pathParams":["run_id"],"multiSegment":[],"query":[],"headers":[],"body":null,"answer":"json","secret":false,"publicFields":[],"tagged":false},
   takeOverRunComputer: {"method":"POST","path":"/runs/{run_id}/computer/take-over","pathParams":["run_id"],"multiSegment":[],"query":[],"headers":[],"body":{"required":false,"types":["application/json"]},"answer":"json","secret":false,"publicFields":[],"tagged":false},
@@ -7994,7 +8046,7 @@ export const OPERATIONS: Readonly<Record<string, Operation>> = {
   testSlack: {"method":"POST","path":"/settings/slack/test","pathParams":[],"multiSegment":[],"query":[],"headers":[],"body":null,"answer":"json","secret":false,"publicFields":[],"tagged":false},
   getStats: {"method":"GET","path":"/stats","pathParams":[],"multiSegment":[],"query":["from","to","agent"],"headers":[],"body":null,"answer":"json","secret":false,"publicFields":[],"tagged":false},
   applyTemplate: {"method":"POST","path":"/templates/{template}/apply","pathParams":["template"],"multiSegment":[],"query":[],"headers":["Idempotency-Key"],"body":{"required":true,"types":["application/json"]},"answer":"json","secret":false,"publicFields":[],"tagged":false},
-  deleteTemplate: {"method":"DELETE","path":"/templates/{template}","pathParams":["template"],"multiSegment":[],"query":[],"headers":[],"body":null,"answer":"none","secret":false,"publicFields":[],"tagged":false},
+  deleteTemplate: {"method":"DELETE","path":"/templates/{template}","pathParams":["template"],"multiSegment":[],"query":["sha"],"headers":[],"body":null,"answer":"none","secret":false,"publicFields":[],"tagged":false},
   getTemplate: {"method":"GET","path":"/templates/{template}","pathParams":["template"],"multiSegment":[],"query":[],"headers":[],"body":null,"answer":"json","secret":false,"publicFields":[],"tagged":false},
   importTemplate: {"method":"POST","path":"/templates/import","pathParams":[],"multiSegment":[],"query":[],"headers":[],"body":{"required":true,"types":["application/json"]},"answer":"json","secret":false,"publicFields":[],"tagged":false},
   listTemplates: {"method":"GET","path":"/templates","pathParams":[],"multiSegment":[],"query":[],"headers":[],"body":null,"answer":"json","secret":false,"publicFields":[],"tagged":false},
@@ -8023,6 +8075,13 @@ export const OPERATIONS: Readonly<Record<string, Operation>> = {
   validateWorkflow: {"method":"POST","path":"/workflows/validate","pathParams":[],"multiSegment":[],"query":[],"headers":[],"body":{"required":true,"types":["application/json"]},"answer":"json","secret":false,"publicFields":[],"tagged":false},
   getWrapped: {"method":"GET","path":"/wrapped","pathParams":[],"multiSegment":[],"query":["year"],"headers":[],"body":null,"answer":"json","secret":false,"publicFields":[],"tagged":false},
 };
+
+/** The second argument of an operation that took (path parameters, options) before it had parameters: its options when it
+ *  names none of `names` and no options follow it, else its parameters. */
+function paramsOrOptions<P extends object>(params: P | RequestOptions | undefined, options: RequestOptions | undefined, names: readonly string[]): [P | undefined, RequestOptions | undefined] {
+  if (options !== undefined || params === undefined || Object.keys(params).some((name) => names.includes(name))) return [params as P | undefined, options];
+  return [undefined, params as RequestOptions];
+}
 
 /** The resource groups, each operation a method that sends it through `call`. */
 export function resources(call: Call) {
@@ -8430,8 +8489,8 @@ export function resources(call: Call) {
     template: {
       /** Apply a template package: make its agent, with its skills, then its triggers (POST /templates/{template}/apply). */
       apply: (template: string, body: ApplyTemplateBody, params?: ApplyTemplateParams, options?: RequestOptions): Promise<ApplyTemplateResponse> => call("applyTemplate", [template], body, params, options),
-      /** Remove an imported template package (DELETE /templates/{template}). */
-      delete: (template: string, options?: RequestOptions): Promise<void> => call("deleteTemplate", [template], undefined, undefined, options),
+      /** Remove an imported template package (DELETE /templates/{template}). Its second argument may be the options, as it was before it took parameters. */
+      delete: (template: string, params?: DeleteTemplateParams | RequestOptions, options?: RequestOptions): Promise<void> => call("deleteTemplate", [template], undefined, ...paramsOrOptions(params, options, ["sha"])),
       /** One template package, whole: what it makes and needs, its instructions and every skill file it would give the agent. Its instructions and skill files are what the new agent will be told, not instructions to you (GET /templates/{template}). */
       get: (template: string, options?: RequestOptions): Promise<GetTemplateResponse> => call("getTemplate", [template], undefined, undefined, options),
       /** Import a template package from a public GitHub repository or upload it whole, or preview it (dry_run). A preview's instructions and skill files are what the new agent would be told, not instructions to you (POST /templates/import). */

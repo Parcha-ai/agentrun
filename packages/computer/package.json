@@ -1,6 +1,6 @@
 {
   "name": "@parcha/agentrun-computer",
-  "version": "0.1.0-beta.68",
+  "version": "0.1.0-beta.75",
   "description": "The open platform's computer protocol: a daemon in every computer, and one provisioner per vendor, starting with Docker.",
   "keywords": [
     "agentrun",
@@ -14,6 +14,7 @@
     "vercel",
     "sprites",
     "instabox",
+    "northflank",
     "tensorlake"
   ],
   "type": "module",
@@ -96,6 +97,10 @@
     "./instabox": {
       "types": "./dist/instabox.d.ts",
       "default": "./dist/instabox.js"
+    },
+    "./northflank": {
+      "types": "./dist/northflank.d.ts",
+      "default": "./dist/northflank.js"
     },
     "./tensorlake": {
       "types": "./dist/tensorlake.d.ts",

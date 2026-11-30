@@ -14,7 +14,7 @@ import { secretValues } from "./api-token.js";
 import { MIN_SECRET, valueMatcher } from "./learn/secrets.js";
 import { SEPARATOR } from "./redact/match.js";
 import { userInfo } from "node:os";
-import { commandReadPath, type Cut, type CutKind, decodedTimes, type Hit, inputSpan, isPlaceholder, KEY_RUN_MAX, lineBounds, lineCount, type LintFind, RESTORABLE, SCRUB_RULES, type ScrubContext, type ScrubRule, shapeOf, type View, viewsOf } from "./secret-rules.js";
+import { type CommandFacts, commandFacts, type Cut, type CutKind, decodedTimes, type Hit, inputSpan, isPlaceholder, KEY_RUN_MAX, lineBounds, lineCount, type LintFind, RESTORABLE, SCRUB_RULES, type ScrubContext, type ScrubRule, shapeOf, type View, viewsOf } from "./secret-rules.js";
 
 export { type Cut, type CutKind, isPlaceholder, RESTORABLE, RULE_PATTERNS, SCRUB_RULES, type ScrubRule, viewsOf } from "./secret-rules.js";
 
@@ -164,6 +164,10 @@ export type ScrubOptions = {
    *  prepareLaunch): a prompt inside the line opens a command as a line's start would, and an env command's output
    *  runs on after it to the next prompt (env-dump). */
   readonly flattened?: boolean;
+  /** `command`'s facts, made once with commandFacts(command) by a caller that scrubs one call's output string by string
+   *  (run-export.ts, share-host.ts), so the command is read once for them all. They stand for `command`: given both, the
+   *  facts' command is the one read. Given `command` alone, a scrub makes them once for every view of its text. */
+  readonly commandFacts?: CommandFacts;
   /** The homes the caller holds (rulings E, VII): a bare `/home/<user>` with no segment after it, or a Claude project
    *  folder's `-home-<user>-` outside `.claude/projects/`, is cut only for one of these. When not given, this process's
    *  user's home and $HOME. */
@@ -175,7 +179,11 @@ export type ScrubOptions = {
 /** Count mode's answer: the cuts, and `blocked`, whether cut mode would fail closed on the same text (its final check
  *  finds a held value or a format left in the cut text): a share of it would be refused. */
 export type ScrubCount = { counts: Record<string, number>; cuts: Cut[]; blocked: boolean };
-export type ScrubResult = { ok: true; text: string; cuts: Cut[]; counts: Record<string, number> } | { ok: false; counts: Record<string, never> };
+/** A span of the input, its offsets: [start, end). */
+export type Span = { start: number; end: number };
+/** Cut mode's answer: the cut text, its cuts and counts, and `dumps`, the spans of the input a dump rule found (a dump's
+ *  cut may be named for a stronger kind that overlaps it: ruling C). */
+export type ScrubResult = { ok: true; text: string; cuts: Cut[]; counts: Record<string, number>; dumps: Span[] } | { ok: false; counts: Record<string, never> };
 /** The engine's limits, for a test: the chunk length and the overlap between chunks, the time budget and its clock. */
 export type ScrubLimits = { readonly maxChars?: number; readonly overlap?: number; readonly budgetMs?: number; readonly now?: () => number };
 
@@ -292,8 +300,9 @@ async function viewHits(rules: readonly ScrubRule[], view: View, offset: number,
 /** Every rule's hits in every view of every chunk of `text` (ruling A: the union), resolved to cuts: hits that overlap
  *  are one cut over all of them, named for the strongest (ruling C: KIND_RANK, then the longest in the input, then the
  *  deeper view, then the table's order). Each cut's offsets are the input's; its shape and its marker are read from its
- *  text decoded as often as the view that named it was. */
-async function cutsOf(rules: readonly ScrubRule[], text: string, opts: ScrubOptions, run: Run): Promise<{ cut: Cut; marker: string }[]> {
+ *  text decoded as often as the view that named it was. `dumps`: every dump rule's hits, overlaps joined, whatever kind
+ *  names the cut they fall in (a held value inside a dump names its cut held, and the text is still a dump). */
+async function cutsOf(rules: readonly ScrubRule[], text: string, opts: ScrubOptions, run: Run): Promise<{ cuts: { cut: Cut; marker: string }[]; dumps: Span[] }> {
   const hits: Found[] = [];
   for (const [from, to] of chunksOf(text, run)) {
     const found = hits.length;
@@ -336,7 +345,14 @@ async function cutsOf(rules: readonly ScrubRule[], text: string, opts: ScrubOpti
     cuts.push({ cut: { rule: rule.id, kind: rule.kind, restorable: RESTORABLE[rule.kind], start, end, shape: shapeOf(rule, value) }, marker: marker(rule, value) });
     at = next;
   }
-  return cuts;
+  const dumps: Span[] = [];
+  for (const hit of hits) {
+    if (hit.rule.kind !== "dump") continue;
+    const last = dumps[dumps.length - 1];
+    if (last !== undefined && hit.start < last.end) last.end = Math.max(last.end, hit.end);
+    else dumps.push({ start: hit.start, end: hit.end });
+  }
+  return { cuts, dumps };
 }
 
 const countsOf = (cuts: readonly Cut[]): Record<string, number> => {
@@ -372,20 +388,23 @@ export async function scrubWith(rules: readonly ScrubRule[], text: string, opts:
 export async function scrubWith(rules: readonly ScrubRule[], text: string, opts: ScrubOptions & { mode: "cut" }, limits?: ScrubLimits): Promise<ScrubResult>;
 export async function scrubWith(rules: readonly ScrubRule[], text: string, opts: ScrubOptions, limits?: ScrubLimits): Promise<ScrubCount | ScrubResult>;
 export async function scrubWith(rules: readonly ScrubRule[], text: string, opts: ScrubOptions, limits: ScrubLimits = {}): Promise<ScrubCount | ScrubResult> {
+  // A command is read into its facts once for the whole scrub (every chunk and view), unless the caller made them.
+  if (opts.commandFacts === undefined && opts.command !== undefined) opts = { ...opts, commandFacts: commandFacts(opts.command) };
   if (opts.mode === "count") {
     // A throw here rejects: a scorer must never read an error as zero cuts. The same output cut mode makes (no keep)
     // and the same final check say whether cut mode would fail closed.
     const run = runOf(limits);
-    const cuts = await cutsOf(rules, text, opts, run);
+    const { cuts } = await cutsOf(rules, text, opts, run);
     const blocked = !(await clean(rules, cutText(text, cuts, undefined).out, opts, run));
     const made = cuts.map(({ cut }) => cut);
     return { counts: countsOf(made), cuts: made, blocked };
   }
   try {
     const run = runOf(limits);
-    const { out, made } = cutText(text, await cutsOf(rules, text, opts, run), opts.keep);
+    const { cuts, dumps } = await cutsOf(rules, text, opts, run);
+    const { out, made } = cutText(text, cuts, opts.keep);
     if (!(await clean(rules, out, opts, run))) throw new Error("scrub: the cut text is not clean");
-    return { ok: true, text: out, cuts: made, counts: countsOf(made) };
+    return { ok: true, text: out, cuts: made, counts: countsOf(made), dumps };
   } catch {
     // Fails closed: whatever threw, no text, no cut, no count leaves.
     return { ok: false, counts: {} };
@@ -420,7 +439,7 @@ export function processHomes(): string[] {
  *  finds in the view (one pass a view, on first ask). */
 function contextOf(view: View, opts: ScrubOptions): ScrubContext {
   let lint: Promise<LintFind[]> | undefined;
-  return { held: heldOf(opts), source: view.source, homes: opts.homes ?? processHomes(), path: opts.path ?? commandReadPath(opts.command), command: opts.command, flattened: opts.flattened === true, lint: () => (lint ??= lintFinds(view.text)), lines: lineBounds(view.text, ...view.decodedStrings, view.strings) };
+  return { held: heldOf(opts), source: view.source, homes: opts.homes ?? processHomes(), path: opts.path ?? opts.commandFacts?.readPath, facts: opts.commandFacts, flattened: opts.flattened === true, lint: () => (lint ??= lintFinds(view.text)), lines: lineBounds(view.text, ...view.decodedStrings, view.strings) };
 }
 
 /** Whether a cut text holds nothing the scrub must cut: no known format the format rules still find in any view of any

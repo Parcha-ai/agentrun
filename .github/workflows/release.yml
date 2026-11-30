@@ -64,8 +64,9 @@ jobs:
           GH_TOKEN: ${{ github.token }}
         run: node scripts/release-ci-gate.mjs
       # The tag's tree is the tree of the commit the release gate passed on, the last "Gated cut: <sha>" line of the pull
-      # request merged as the tag's commit, or differs from it only in the release's own files; no changes/ fragment is
-      # left at the tag. A refusal names the commits under the tag the gate never saw.
+      # request merged as the tag's commit, or differs from it only in the release's own files. A refusal names the
+      # commits under the tag the gate never saw. Late changes/ fragments at the tag are named, not refused: the publish
+      # job's fold writes them into the release.
       - name: The tag is the code the release gate ran on
         env:
           GH_TOKEN: ${{ github.token }}
@@ -99,8 +100,10 @@ jobs:
       - uses: actions/setup-node@v4
         with:
           node-version: '24.22.3'
-      - name: Install OIDC-capable npm
-        run: npm install --global npm@11.21.0 --ignore-scripts
+      # pnpm at package.json's packageManager, installed from the registry by npm, never by a third-party action: this
+      # job holds the npm OIDC token.
+      - name: Install OIDC-capable npm and the repository's pnpm
+        run: npm install --global npm@11.21.0 "pnpm@$(node -p "require('./package.json').packageManager.replace(/^pnpm@/, '')")" --ignore-scripts
       - name: The tagged commit passed CI on main
         # The merge queue ran every suite on this tree and ci.yml ran again on the commit when it reached main. The release
         # trusts that run's verify gate instead of running the suites a third time; scripts/release-ci-gate.mjs stops the release
@@ -108,15 +111,15 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
         run: node scripts/release-ci-gate.mjs
-      - run: npm ci --ignore-scripts
-      - run: npm run build
+      - run: pnpm install --frozen-lockfile --ignore-scripts
+      - run: pnpm run build
       # @parcha/agentrun-computer publishes the daemon, dist/computerd-linux-amd64 and -arm64, which Go builds;
       # verify:packages stops the release without them. Pinned by commit: this job holds the npm OIDC token.
       - uses: actions/setup-go@40f1582b2485089dde7abd97c1529aa768e1baff # v5
         with:
           go-version-file: packages/computer/daemon/go.mod
           cache: false
-      - run: npm run build:daemon -w @parcha/agentrun-computer
+      - run: pnpm --filter @parcha/agentrun-computer run build:daemon
       - name: Fold the fragments the tag carries into this version
         # A pull request that merged after the release pull request's fold, and before the tag, left its changes/ fragment at the tag;
         # its code is in this release. The fold puts those into this version's sections, uncommitted, before anything is packed, so
@@ -135,14 +138,17 @@ jobs:
       - run: node scripts/generate-author-contract.mjs --check
       - run: node scripts/check-typescript-floor.mjs
       - run: node scripts/generate-schema.mjs --check
-      - run: npm run export:source
+      - run: pnpm run export:source
       - run: node scripts/check-generated.mjs
       # --console: a server archive without the console and its notices stops the release.
-      - run: npm run verify:packages -- --console
-      - run: npm run verify:source
+      - run: pnpm run verify:packages --console
+      - run: pnpm run verify:source
       - run: node scripts/release-preflight.mjs --tag "$RELEASE_TAG"
       - name: Publish exact verified archives in dependency order
         shell: bash
+        # Hosted's capabilities, read with no token: its server.version is the serve hosted runs (scripts/hosted-serve-floor.mjs).
+        env:
+          HOSTED_CAPABILITIES_URL: https://api.agentrun.ai/v2/capabilities
         run: |
           set -euo pipefail
           # The publish set is scripts/release-preflight.mjs's `releasePackages`: the named packages except a held one (a package whose
@@ -150,12 +156,26 @@ jobs:
           # does not apply to a command substitution in a for-list, so a failed import there would run the loop zero times and pass.
           packages="$(node --input-type=module -e "import { releasePackages } from './scripts/release-preflight.mjs'; console.log(releasePackages.join(' '))")"
           [ -n "$packages" ] || { echo 'empty publish set' >&2; exit 1; }
-          # Every layer is published in dependency order (release-preflight.mjs's `releaseLayers`, one layer per line), back to
-          # back: npm accepts a package whose dependencies it does not show yet. Then every package published waits for the
-          # registry and is verified at once, so the release waits once, as long as its slowest package, not once per layer.
-          # A probe that is not an authoritative 404, or a failed publish, stops publishing there; what was published before it
-          # is still verified, so its receipts say what the registry holds, and the step fails.
+          # Every layer is published in dependency order (release-preflight.mjs's `releaseLayers`, one layer per line), and each
+          # package only once the registry lists every release package it pins: npm accepts a package whose dependencies it does
+          # not list yet, and lists a version minutes after it accepts it, a large archive later than a small one. In beta.67 and
+          # beta.68 the launcher, which pins serve exactly, was listed minutes before serve, and `npm i @parcha/agentrun` failed
+          # with ETARGET until serve was. Then every package published waits for the registry and is verified at once.
+          # A probe that is not an authoritative 404, pins the registry never lists, or a failed publish, stops publishing there;
+          # what was published before it is still verified, so its receipts say what the registry holds, and the step fails.
+          # A package whose manifest names the oldest hosted serve it needs (the launcher's agentrun.hostedServeFloor) goes out at
+          # the `next` dist-tag, not latest, while hosted runs an older serve or its version can't be read: latest would name a CLI
+          # whose hosted routes answer 404. It is the same archive with the same flags, verified as every package is, and the
+          # step passes; its line (the floor, hosted's answer, the `npm dist-tag add` an npm owner runs once hosted serves the
+          # floor) is a warning and in the step summary. This workflow can't move latest later: a trusted publisher can't run
+          # `npm dist-tag`.
+          # A dist-tag only moves forward: right before each publish, scripts/publish-dist-tag.mjs reads npm's dist-tags for the
+          # package. When npm's value for the tag picked above is a newer version (a re-run of an older release's publish after a
+          # newer release went out), the package goes out under the `superseded` tag instead, and that tag stays where it is; its
+          # line is a warning and in the step summary, in place of the hosted line. Dist-tags it can't read stop publishing there,
+          # as an unknown registry failure does: that package is not published.
           published=()
+          held_lines=()
           stopped=''
           layers="$(node --input-type=module -e "import { releaseLayers } from './scripts/release-preflight.mjs'; for (const layer of releaseLayers(process.argv[1].split(' '))) console.log(layer.join(' '))" "$packages")"
           [ -n "$layers" ] || { echo 'empty layer set' >&2; exit 1; }
@@ -173,15 +193,57 @@ jobs:
               fi
               # Exit 3 means an authoritative registry 404. Unknown failures and
               # mismatched published bytes stop the release; they never publish.
+              if ! node scripts/verify-published.mjs --package "$package" --pins; then
+                status=1
+                stopped="the registry never listed the packages $package pins"
+                break 2
+              fi
+              # Exit 0: hosted serves the package's floor, or it names none. Exit 1: below the floor or unreadable, so it goes out
+              # at next. Any other exit is a check that could not run, and stops the release as an unknown registry failure does.
+              if hosted="$(node scripts/hosted-serve-floor.mjs --package "$package" --hosted "$HOSTED_CAPABILITIES_URL")"; then
+                tag=latest
+              else
+                status=$?
+                if [ "$status" -ne 1 ] || [ -z "$hosted" ]; then
+                  stopped="the hosted serve check of $package stopped the release (exit $status)${hosted:+: $hosted}"
+                  break 2
+                fi
+                tag=next
+              fi
+              echo "$hosted"
+              # It prints the tag to publish under (the one asked, or superseded) and, on stderr, one line saying why, kept in
+              # .release/ with this try's receipts. Any exit but 0, or any other tag, stops the release before this package.
+              if picked="$(node scripts/publish-dist-tag.mjs --package "$package" --tag "$tag" 2> ".release/dist-tag-$package.txt")"; then
+                line="$(cat ".release/dist-tag-$package.txt")"
+              else
+                status=$?
+                line="$(cat ".release/dist-tag-$package.txt")"
+                stopped="the dist-tag check of $package stopped the release (exit $status)${line:+: ${line%.}}"
+                break 2
+              fi
+              echo "$line"
+              case "$picked" in
+                "$tag") note="$hosted" ;;
+                superseded) note="$line"; tag=superseded ;;
+                *)
+                  status=1
+                  stopped="the dist-tag check of $package named \"$picked\", not $tag or superseded"
+                  break 2
+                  ;;
+              esac
               archive="$(node -p 'JSON.parse(require("node:fs").readFileSync(".release/release-plan.json", "utf8")).packages.find(entry => entry.directory === process.argv[1]).filename' "$package")"
               # Published as latest: npm's package page shows the README of the publish that carried the latest tag, and moving
-              # latest later with dist-tag carries no README.
-              if ! npm publish ".release/packages/$archive" --ignore-scripts --access public --tag latest --provenance --registry=https://registry.npmjs.org/; then
+              # latest later with dist-tag carries no README. A held launcher goes out at next, and a package whose tag npm
+              # already holds at a newer version under superseded (above).
+              if ! npm publish ".release/packages/$archive" --ignore-scripts --access public --tag "$tag" --provenance --registry=https://registry.npmjs.org/; then
                 status=1
                 stopped="publishing $package failed"
                 break 2
               fi
               published+=("$package")
+              # The hosted line for a launcher at next; for a package under superseded, the dist-tag line instead (a held
+              # launcher's hosted line names an `npm dist-tag add` that would move latest back).
+              [ "$tag" = latest ] || held_lines+=("$note")
             done
           done <<< "$layers"
           # Each verification writes its own receipt (.release/published-<package>.json), so they run side by side.
@@ -192,6 +254,10 @@ jobs:
           done
           bad=()
           for index in "${!pids[@]}"; do wait "${pids[$index]}" || bad+=("${published[$index]}"); done
+          for line in "${held_lines[@]}"; do
+            echo "::warning::$line"
+            echo "- $line" >> "$GITHUB_STEP_SUMMARY"
+          done
           [ -z "$stopped" ] || { echo "$stopped; the packages published before it were verified, nothing after it was published" >&2; exit "$status"; }
           [ "${#bad[@]}" -eq 0 ] || { echo "a published package failed verification against the registry: ${bad[*]}" >&2; exit 1; }
       - name: Verify a fresh installation from the registry
@@ -471,6 +537,9 @@ jobs:
       - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
         with:
           node-version: '24.22.3'
+      # pnpm at package.json's packageManager, from the registry, never a third-party action: this job publishes the image.
+      - name: Install the repository's pnpm
+        run: npm install --global "pnpm@$(node -p "require('./package.json').packageManager.replace(/^pnpm@/, '')")" --ignore-scripts
       - name: The recipe's hash
         id: recipe
         run: |
@@ -531,7 +600,7 @@ jobs:
           BOX_IMAGE: ${{ env.IMAGE }}:${{ steps.recipe.outputs.hash }}
         run: |
           node scripts/ghcr-published.mjs "$BOX_IMAGE" || { echo "::error::$BOX_IMAGE can't be pulled with no credentials (GHCR's answer is the line above): the package is private. An org admin makes ${BOX_IMAGE%:*} public once, in the package's settings, then re-runs this job" >&2; exit 1; }
-      - run: npm ci --ignore-scripts
+      - run: pnpm install --frozen-lockfile --ignore-scripts
       - name: Build the template from the image and make it public
         env:
           BOX_IMAGE: ${{ env.IMAGE }}:${{ steps.recipe.outputs.hash }}
@@ -629,9 +698,16 @@ jobs:
       - name: Write the notes
         run: node scripts/release-notes.mjs --tag "$RELEASE_TAG" --changelog "${{ runner.temp }}/changelog/CHANGELOG.md" --image "$IMAGE:$RELEASE_TAG" --platforms "$PLATFORMS" --chart oci://ghcr.io/parcha-ai/charts/agentrun --out "${{ runner.temp }}/notes.md"
       - name: Publish the release on its tag
+        id: publish-release
         env:
           GH_TOKEN: ${{ github.token }}
         run: node scripts/release-github.mjs --tag "$RELEASE_TAG" --notes "${{ runner.temp }}/notes.md"
+      - name: Announce the release in Discord
+        continue-on-error: true
+        env:
+          DISCORD_WEBHOOK_URL: ${{ secrets.DISCORD_RELEASES_WEBHOOK_URL }}
+          RELEASE_URL: ${{ steps.publish-release.outputs.url }}
+        run: node scripts/discord-community.mjs release "$RELEASE_TAG" "$RUNNER_TEMP/notes.md" "$RELEASE_URL"
 
   # The website's import pull request, once the packages are published and the GitHub prerelease is out: the website's own
   # scripts/import-content.py, run in its checkout of main against this tag, then scripts/release-website.mjs commits the

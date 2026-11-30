@@ -90,8 +90,27 @@ refuses the whole answer.
 
 ## Compile once
 
+What starts learning: a run of an agentic revision whose definition says `learning` (true or an object), or a run whose
+start asks for it with `learning: {settings}` (RunCreate; its own model key and cap required), on a server whose
+learning is on. Such a run's loop numbers are its start's settings when it gave them, else its definition's
+(learning-setting.ts runLearningOf), and every piece of its learning work spends inside its own cap. Asked on a server
+whose learning is off, the start is refused (`400 learning_off`). The agent's own reads (its pending count, the loop and
+promotions reads, an owner's replay, an audit's hold) take the newer of its newest asking run's settings (by its start)
+and its current revision's definition (by its save): a revision saved later wins, one with no learning reading as not
+learning, until another run asks (agent-run-learning.ts learningOfAgentNow). Every asking run is named in a settings key
+of its own (`agent.run_learning.<agent>.<run>`, its start's time) before it is made; a failed write refuses the start
+with nothing made. A start writes its own key and reads no other, so starts never contend, however many asking runs the
+agent has or starts at once. Reads list the agent's keys and take the newest named run that exists, so a start that
+makes no run removes only its own key and never hides an older one, whatever the order of overlapping starts. Every
+asking run that is there stays named, older ones included: a run's purge removes its key (agent-delete.ts purgeRun),
+and the newest left reads again; an agent's purge removes its keys alone (a dotted id's, `a.b` of `a`, are left). A
+follow-up to an asking run brings
+its own `model_key` or is refused `400 learning_needs_cap` inside the write (server.ts messageSeal), and a grade opens no
+feedback round on it (runner/feedback-round.ts). The object on a trigger's start or a workflow revision's start is
+`422` at `learning`, before anything is stored.
+
 The compile turn is one more turn of a run's session at its end. It asks for the first workflow once the agent has its
-definition's `learning.compile_after` completed runs of its own (20 by default; a run its learned workflow answered
+definition's (or the run's own settings') `learning.compile_after` completed runs of its own (20 by default; a run its learned workflow answered
 alone and a check's replay run are not counted), and for a revision of one only when its promotion record holds it,
 once per hold. A hand-back, a stop by the money rule and a wrong grade of a served run ask for none: each is one
 sample, and the hold reads it among the workflow's others. The turn reads the agent's last runs (each run's input, tool
@@ -198,7 +217,27 @@ person's save), or `compile_after` of the agent's own completed runs started aft
 restart is a first compile again: the stopped revision's revise (or, after a first compile's failed drafts, a new
 compile) is attempt 1, and its one recompile attempt 2, which stops again (`reviseAttemptOf`, `newCompileAttempt`).
 Evidence from before the newest stop restarts nothing, so each restart costs at most two compiles. A stop with nothing
-checked and a recompile's failed draft restart the same way. The record keeps `check`: the bar it was held to, `n`, `agreed`, `alone`, the runs it read, the tools that stopped
+checked and a recompile's failed draft restart the same way. A correction merged into `corrections.md` after a revision
+was promoted (a run's or a person's save, after the promote record that began its digest's newest run of them) holds it
+at the first claim of a run it would serve (`runner/promotion.ts` holdCorrected): a `hold` record of its digest, told
+apart by its reason (`a correction merged after it was promoted`), no check on it. That run is the agent's, which reads
+the correction under `# Learned`, and its end asks the hold's one revise under the run's own cap (a cap that can't cover
+it asks none, and the hold stays for the next run); the revision is checked before it serves, as every revision is. A
+correction merged before the promotion was there when it was checked, and holds nothing. The claim reads the
+promotion again before it holds: a claim that read the revision promoted and then finds any newer record of its digest
+(another claim's hold, say) serves nothing. A run launched before the correction reads the agent's seed again at its
+first claim, before any turn (`runner/learning-reseed.ts`: a correction merged after the save its start names), so the
+agent turn the hold sends it to, and the revise asked in that session, read the correction under `# Learned`; a replay
+or a shadow keeps its start. The run whose merge kept the correction says when it applies (`correction_applies` on its
+learning, and its `detail`): `now`, `after_revise` or `waits`, about the revision a claim of a run of its job would
+serve, read as the claim's first choice reads it, a champion held since still named (`runner/learning-end.ts`
+correctionAppliesOf, `runner/promotion.ts` servingChoiceOf), and about main's revision that takes the run's input, the
+one a revise rewrites (revisedFor, which compileAskOf picks its revision with). `now` when the agent answers the job from
+the next run and no revise comes: none serves it, or only a champion does in place of main's revision that does not take
+the input (the next claim holds the champion, but no revise is ever asked of it). `after_revise` when main's revision is
+the promoted one serving, or is held, at its first check or after a promotion, with its one revise not asked yet.
+`waits` when that revise was asked, or main's revision is unchecked or still in its check (its promotion comes after the
+correction and holds nothing). The record keeps `check`: the bar it was held to, `n`, `agreed`, `alone`, the runs it read, the tools that stopped
 skipped inputs (`skipped_tools`), each field's verdict (`fields`) and, on a hold, the disagreements. A promotion by
 check is never moved by its served runs' grades. The
 inputs are the agent's last `compile_after` runs of its own picked first, however many runs its workflow served since.

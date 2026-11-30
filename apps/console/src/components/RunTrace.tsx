@@ -463,6 +463,7 @@ function lineParts(lines: readonly UsageLine[]) {
 const NO_LINES: Record<NonNullable<RunUsage["reason"]>, string> = {
   running: "Cost by line appears when the run ends.",
   not_booked: "This run's cost is its harness's own figure, so it can't be split by line.",
+  credits: "This run is billed in credits, so it has no dollar figure to split by line.",
 };
 
 /** The run's cost line by line, from the server's booking: a row a line, with its quantity, its cost and how the cost

@@ -7,13 +7,13 @@
 // no header is served as before.
 import assert from "node:assert/strict";
 import { AsyncResource } from "node:async_hooks";
-import { randomBytes } from "node:crypto";
+import { createHash, randomBytes } from "node:crypto";
 import { mkdirSync, writeFileSync } from "node:fs";
 import { createServer } from "node:http";
 import { DatabaseSync } from "node:sqlite";
 import { join } from "node:path";
 import { test } from "node:test";
-import { atTestEnd, client, dropSchema, freshSchema, onPostgres, PG_URL, postgresOnly, sqliteOnly } from "./store-target.mjs";
+import { atTestEnd, client, dropSchema, freshSchema, onPostgres, PG_URL, postgresOnly, raw, sqliteOnly } from "./store-target.mjs";
 import { storeOn } from "./store-helpers.mjs";
 import { schemaProblems } from "./schema-support.mjs";
 import { answerFlow, scratch, serve, withEnv } from "./support.mjs";
@@ -37,6 +37,7 @@ const { saveArchilSettings, storeAgentDisk } = await import("../dist/archil-sett
 const { agentHomeFolder } = await import("../dist/workspace/index.js");
 const { scopedPairedWords } = await import("../dist/workspace/attached-computers.js");
 const { makeRevision } = await import("../dist/agents-store.js");
+const { saveSignIn } = await import("../dist/sign-ins-store.js");
 const { PROTOCOL_VERSION } = await import("@parcha/agentrun-computer");
 
 const SCOPED = randomBytes(24).toString("hex");
@@ -135,6 +136,7 @@ const TABLE = {
   raiseRunCap: { method: "PATCH", path: "/v2/runs/{run}", row: "run", body: { max_cost_usd: 5 } },
   getRunGraph: { method: "GET", path: "/v2/runs/{run}/graph", row: "run" },
   getRunTrace: { method: "GET", path: "/v2/runs/{run}/trace", row: "run" },
+  getRunUsage: { method: "GET", path: "/v2/runs/{run}/usage", row: "run" },
   pauseRun: { method: "POST", path: "/v2/runs/{run}/pause", row: "run", body: {} },
   resumeRun: { method: "POST", path: "/v2/runs/{run}/resume", row: "run", body: {} },
   archiveRun: { method: "POST", path: "/v2/runs/{run}/archive", row: "run", body: {} },
@@ -157,6 +159,12 @@ const TABLE = {
   archiveAgent: { method: "POST", path: "/v2/agents/{agent}/archive", row: "agent" },
   unarchiveAgent: { method: "POST", path: "/v2/agents/{agent}/unarchive", row: "agent" },
   deleteAgent: { method: "DELETE", path: "/v2/agents/{agent}", row: "agent" },
+  // An agent's learning reads and a run's: what they serve, after a reset or a purge, and a file's name kept inside its
+  // agent, in learn-workspace-reads.test.mjs.
+  getAgentLearning: { method: "GET", path: "/v2/agents/{agent}/learning", row: "agent" },
+  listLearningLog: { method: "GET", path: "/v2/agents/{agent}/learning/log", row: "agent" },
+  readLearningFile: { method: "GET", path: "/v2/agents/{agent}/learning/files/workflows%2Fanswer%2FREADME.md", row: "agent" },
+  getRunLearning: { method: "GET", path: "/v2/runs/{run}/learning", row: "run" },
   getTemplate: { method: "GET", path: "/v2/templates/{template}", row: "template" },
   applyTemplate: { method: "POST", path: "/v2/templates/{template}/apply", row: "template", body: { parameters: {} } },
   deleteTemplate: { method: "DELETE", path: "/v2/templates/{template}", row: "template" },
@@ -188,6 +196,7 @@ const TABLE = {
   fireTrigger: { triggers: true },
   rotateTriggerSecret: { triggers: true },
   getCapabilities: { method: "GET", path: "/v2/capabilities", served: true },
+  getCaller: { method: "GET", path: "/v2/caller", served: true },
   getHealth: { method: "GET", path: "/v2/health", served: true },
   getOpenapi: { method: "GET", path: "/v2/openapi.json", served: true },
   validateWorkflow: { method: "POST", path: "/v2/workflows/validate", served: true, body: { workflow: { v: 2, name: "nothing" } } },
@@ -209,11 +218,16 @@ test("every operation of WORKSPACE_ROUTES is a route of the server, and the tabl
   for (const name of WORKSPACE_ROUTES) assert.ok(names.has(name), `${name} is in ROUTES`);
   assert.deepEqual([...WORKSPACE_ROUTES].sort(), Object.keys(TABLE).sort());
   assert.equal(servedScoped(ROUTES, "GET", "/v2/runs/r1"), "served");
+  // A run's usage is its own, as its trace is: a hosted caller reads it through its workspace (needRun's scope).
+  assert.equal(servedScoped(ROUTES, "GET", "/v2/runs/r1/usage"), "served");
   assert.equal(servedScoped(ROUTES, "HEAD", "/v2/agents/a1"), "served");
   assert.equal(servedScoped(ROUTES, "DELETE", "/v2/agents/a1"), "served");
   assert.equal(servedScoped(ROUTES, "DELETE", "/v2/agents/a1/learning"), "not_scoped");
   assert.equal(servedScoped(ROUTES, "GET", "/v2/usage"), "not_scoped");
   assert.equal(servedScoped(ROUTES, "GET", "/v2/runs/r1/computer/live/v/x"), "not_scoped");
+  // The contract's packed home and a run's kill, which this server answers 501 (api.test.mjs), are routes, and refused to
+  // a scoped request as quotes are.
+  for (const [method, path] of [["GET", "/v2/agents/a1/home"], ["PUT", "/v2/agents/a1/home"], ["POST", "/v2/runs/r1/kill"], ["POST", "/v2/quotes"]]) assert.equal(servedScoped(ROUTES, method, path), "not_scoped", `${method} ${path}`);
   assert.equal(servedScoped(ROUTES, "GET", "/v2/nothing-here"), "none");
   assert.equal(servedScoped(ROUTES, "GET", "/"), "none");
 });
@@ -265,6 +279,39 @@ test("a scoped request reads another workspace's row as a missing one, the same 
   assert.equal((await unscoped(server, "GET", `/v2/runs/${run.body.run_id}`)).status, 200);
 });
 
+test("a scoped request is refused its own withheld run's usage (403), as its trace is, and another workspace reads that run as a missing one", { ...sqliteOnly("the SQLite store's run row"), timeout: 120_000 }, async (t) => {
+  const server = await scopedServer(t);
+  const { agent, run } = await seedW1(server);
+  // W1's run handed a browser sign-in this server can't open (sealed under another key): its cut is unreadable, the run
+  // withheld (planted-run-reads.test.mjs makes its withheld run so).
+  const pointer = `bb-ctx-${randomBytes(12).toString("hex")}`;
+  await saveSignIn(server.store, randomBytes(32), { agentId: agent, provider: "browserbase", pointer });
+  const db = await raw(join(server.data, "store.sqlite"), { timeout: 15_000 });
+  try {
+    await db.exec("BEGIN IMMEDIATE");
+    await db.run("UPDATE runs SET sign_in_handed = ? WHERE id = ?", JSON.stringify([createHash("sha256").update(pointer).digest("hex")]), run);
+    const launch = await db.get("SELECT body FROM run_launch WHERE run_id = ?", run);
+    assert.ok(launch, `run ${run} has a launch row`);
+    const body = JSON.parse(launch.body);
+    await db.run("UPDATE run_launch SET body = ? WHERE run_id = ?", JSON.stringify({ ...body, plane: { ...(body.plane ?? {}), browser: "browserbase" } }), run);
+    await db.exec("COMMIT");
+  } finally {
+    await db.close();
+  }
+  assert.equal(servedScoped(ROUTES, "GET", `/v2/runs/${run}/usage`), "served");
+  for (const name of ["getRunUsage", "getRunTrace"]) {
+    const path = TABLE[name].path.replace("{run}", run);
+    const refused = await inW1(server, "GET", path);
+    assert.deepEqual([refused.status, refused.body.error?.code], [403, "forbidden"], `${name}: ${refused.text}`);
+    assert.ok(!refused.text.includes(pointer), `${name}: the refusal names none of the run's sign-in`);
+    // To W2 the withheld run is a missing one, to the byte: the scope check comes before the run's own refusal.
+    const theirs = await inW2(server, "GET", path);
+    const missing = await inW2(server, "GET", TABLE[name].path.replace("{run}", missingLike(run)));
+    assert.equal(theirs.status, 404, `${name}: ${theirs.text}`);
+    assert.equal(shape(theirs, run), shape(missing, missingLike(run)), `${name}: W1's withheld run reads to W2 as a missing one`);
+  }
+});
+
 test("a scoped request acts on its own run with the run extras, and a run it purged reads to another workspace as a missing one", { timeout: 120_000 }, async (t) => {
   // A runner beside the server, so W1's run ends and may be graded and purged.
   const server = await scopedServer(t, { runner: true });
@@ -286,6 +333,8 @@ test("a scoped request acts on its own run with the run extras, and a run it pur
   assert.equal(trace.status, 200, trace.text);
   assert.equal(trace.body.run_id, run);
   assert.ok(trace.body.spans.length > 0 && trace.body.spans.every((span) => typeof span.id === "string" && typeof span.kind === "string"), trace.text);
+  const usage = await on("getRunUsage", run);
+  assert.deepEqual([usage.status, usage.body.run_id, usage.body.currency], [200, run, "USD"], usage.text);
   for (const name of ["pauseRun", "resumeRun"]) {
     const refused = await on(name, run);
     assert.deepEqual([refused.status, refused.body.error?.code, refused.body.error?.capability], [501, "unsupported_here", "runs.pause"], `${name}: ${refused.text}`);
@@ -500,6 +549,23 @@ test("a workspace's second delete of a package it already deleted is 404 and rem
   assert.equal(inWorkspace(W2, () => registry.get("upload:notes")).origin.sha, theirs.pkg.origin.sha, "and is the one served");
 });
 
+test("a workspace's delete at a sha whose row another process replaced on the shared store, between its read and its delete, is 412 and removes nothing", { timeout: 60_000 }, async (t) => {
+  const { store } = await storeOn(t);
+  const registry = new TemplateRegistry([]);
+  const deps = { registry, store: { importedTemplates: store.importedTemplates, settings: store.settings }, reach: async () => { throw new Error("no GitHub read here"); }, apiOnly: true };
+  const upload = (content) => ({ files: [{ path: "agent.md", encoding: "utf8", content }] });
+  const ours = await inWorkspace(W1, () => importTemplate(deps, upload(UPLOADED), AbortSignal.timeout(30_000)));
+  assert.equal(ours.status, 201);
+  const theirs = "b".repeat(64);
+  const racing = { ...deps, store: { importedTemplates: { ...store.importedTemplates, remove: async (id, workspace, read) => {
+    // Another server on the same store stores its upload of the name over this one's row first.
+    await store.importedTemplates.put({ id, source: id, sha: theirs, publisher: "", files: {} }, workspace);
+    return store.importedTemplates.remove(id, workspace, read);
+  } }, settings: store.settings } };
+  await assert.rejects(inWorkspace(W1, () => deleteTemplate(racing, "upload:notes", ours.pkg.origin.sha)), (error) => error.code === "precondition_failed" && error.message.includes(`sha ${theirs}`));
+  assert.equal((await store.importedTemplates.stamp("upload:notes", W1))?.sha, theirs, "the other server's row stands");
+});
+
 test("the operator's import of a name sent between a workspace's template delete's store delete and its registry's is its own: it waits for no name the delete holds, and stands kept and served", { timeout: 60_000 }, async (t) => {
   const { store } = await storeOn(t);
   const registry = new TemplateRegistry([]);
@@ -640,7 +706,7 @@ test("a listed token without the header is 403; the header off an API-only serve
     assert.deepEqual([answer.status, answer.body.error?.code], [400, "bad_request"], `${JSON.stringify(workspace)}: ${answer.text}`);
   }
   assert.equal((await send(server, "GET", "/v2/runs", { workspace: "x".repeat(128) })).status, 200, "128 characters is a name");
-  for (const [method, path] of [["DELETE", "/v2/agents/a1/learning"], ["GET", "/v2/usage"], ["GET", "/v2/runs/r1/usage"], ["POST", "/v2/runs/r1/approvals/ap1"], ["PUT", `${homeFiles("a1")}/notes.md`], ["POST", "/v2/settings/webhook/secret"], ["POST", "/v2/runs"]]) {
+  for (const [method, path] of [["DELETE", "/v2/agents/a1/learning"], ["GET", "/v2/usage"], ["POST", "/v2/runs/r1/approvals/ap1"], ["PUT", `${homeFiles("a1")}/notes.md`], ["GET", "/v2/agents/a1/home"], ["PUT", "/v2/agents/a1/home"], ["POST", "/v2/runs/r1/kill"], ["POST", "/v2/settings/webhook/secret"], ["POST", "/v2/runs"]]) {
     const answer = await inW1(server, method, path, method === "GET" || method === "DELETE" ? {} : { body: {} });
     assert.deepEqual([answer.status, answer.body.error?.code, answer.body.error?.details?.reason], [403, "forbidden", "not_scoped"], `${method} ${path}: ${answer.text}`);
   }

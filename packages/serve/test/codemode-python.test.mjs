@@ -199,7 +199,7 @@ test("a Python script past its deadline ends there, and the tool call it waits o
     memo: async (_key, value) => value,
   };
   const began = Date.now();
-  const answer = await runPython('await tools.read_file({})\nreturn "done"', TOOLS, nested, new AbortController().signal, 500);
+  const answer = await runPython('await tools.read_file({})\nreturn "done"', TOOLS, nested, new AbortController().signal, { ms: 500 });
   assert.equal(seen, "cut", "the tool saw the deadline's abort");
   assert.equal(answer.isError, true, answer.text);
   assert.equal(answer.text, "The script failed: the script ran past 500 ms.");

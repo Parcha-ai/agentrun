@@ -83,8 +83,9 @@ for (const [name, harness, build] of [["pi's spec", undefined, adapterRunSpecFro
     assert.equal(run.mounts.length, 0, "nothing mounts the run's folder");
     const answer = await save(spec);
     assert.equal(answer.ok, true, JSON.stringify(answer));
-    const puts = disk.calls.filter((call) => call.op === "putObject").map((call) => call.key);
-    assert.ok(puts.includes(`${KEY}/lists/sdn.csv`), `the list is put on the run's disk: ${JSON.stringify(puts)}`);
+    const created = disk.calls.filter((call) => call.op === "createObject").map((call) => call.key);
+    assert.deepEqual(created, [`${KEY}/lists/sdn.csv`], "the list is made on the run's disk, by its create that never replaces");
+    assert.equal(disk.calls.some((call) => call.op === "putObject" && call.key === `${KEY}/lists/sdn.csv`), false, "never by a put that could replace");
     assert.equal(existsSync(join(run.scratch, "lists")), false, "no computer folder holds it");
   });
 }

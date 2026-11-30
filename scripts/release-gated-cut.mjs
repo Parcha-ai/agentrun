@@ -23,7 +23,7 @@ export function gatedCut(body) {
   return found.at(-1);
 }
 
-const VERSION_FILES = [/(^|\/)package(-lock)?\.json$/, /^render\.yaml$/, /^deploy\//, /^python\/pyproject\.toml$/, /^python\/agentrun\/__init__\.py$/];
+const VERSION_FILES = [/(^|\/)package(-lock)?\.json$/, /^pnpm-lock\.yaml$/, /^render\.yaml$/, /^deploy\//, /^python\/pyproject\.toml$/, /^python\/agentrun\/__init__\.py$/];
 const isVersionFile = path => VERSION_FILES.some(pattern => pattern.test(path));
 const isChangelog = path => posix.basename(path) === 'CHANGELOG.md';
 const isFragment = path => posix.dirname(path) === 'changes' && path.endsWith('.md') && path !== 'changes/README.md';

@@ -2,6 +2,7 @@ import { sdkBindingOf, type SdkBinding } from "./sdk/runtimes.js";
 import type { SdkWorkflowTool, SdkWorkflowAdapter } from "./sdk/workflows.js";
 import type { NativeBinding } from "./native/types.js";
 import { nativeOf } from "./native/binding.js";
+import { learningSettingIssue, learningSettingOf, type LearningLoop } from "./learning-setting.js";
 // A run's launch record: the one JSON body the server writes when it starts a run (start = INSERT run, design 2.1), and
 // the runner reads at its claim to build the run's spec. It replaces the per-run `serve.json` the old per-run process read
 // (app.ts meta.input, place, effort, cap): no process, no door, no marker file, one body written once. What a person sees
@@ -25,12 +26,16 @@ import { relativeSegments } from "./workspace/paths.js";
  *  request's body for a person's or a trigger's run, or an object a built-in run names. `model`, `plane`, `approvers`,
  *  `documents` and `boxAllow` are the per-run choices
  *  the old path recomputed; here they are pinned at start, and optional (a built-in run may name none). */
+/** The most characters a run's title keeps: one past it is cut, an ellipsis in its last place. */
+export const RUN_TITLE_CHARS = 80;
+
 export interface RunLaunch {
   readonly sdk?: SdkBinding & {instructions: string; model?: string; workflow_tools?: SdkWorkflowTool[]; workflow_adapters?: SdkWorkflowAdapter[]};
   readonly cli_learning?: {runtime: "codex-cli" | "claude-code-cli"; connection_id: string; connection_generation: string; session_id: string; turn_id: string; instructions: string; policy_complete: boolean; model?: string};
   readonly native?: NativeBinding;
   /** The start request's body, as the person or trigger gave it, or an object a built-in run names. */
   readonly input: unknown;
+  /** Its title: the starter's, else made of its input, on one line, cut at RUN_TITLE_CHARS (runs-over-store.ts). */
   readonly title: string;
   /** The GitHub repository (owner/name) a person's run reaches, from the start body's `repo` or its agent's one bound
    *  repository (run-repo.ts); a github trigger's run has none here, its event names it. */
@@ -75,8 +80,10 @@ export interface RunLaunch {
    *  when the seed was read (runs-over-store.ts openRoundsOf): its claim waits for them, bounded, then reads the seed again
    *  (runner/learning-reseed.ts), which writes the start it read without `after` and with `waited`: `ended`, every one of them
    *  ended (or left its round: queued, parked) before it read; `timed_out`, its bound ran out first and it read main as it
-   *  was then. Absent when the run does not learn. */
-  readonly learning?: { readonly seed: string | null; readonly section: string; readonly workflows?: readonly string[]; readonly noWorkflows?: true; readonly model?: string; readonly seedFailed?: SeedFailed; readonly use?: true; readonly seededAt?: number; readonly after?: readonly string[]; readonly waited?: SeedWaited };
+   *  was then. `settings`, a run started with `learning: {settings?}` (RunCreate): it learns for its agent with these loop
+   *  numbers (`{}`, every default), whatever its revision says; its compile, check and audit read them in place of its
+   *  revision's (learning-setting.ts runLearningOf). Absent when the run does not learn. */
+  readonly learning?: { readonly seed: string | null; readonly section: string; readonly workflows?: readonly string[]; readonly noWorkflows?: true; readonly model?: string; readonly seedFailed?: SeedFailed; readonly use?: true; readonly settings?: LearningLoop; readonly seededAt?: number; readonly after?: readonly string[]; readonly waited?: SeedWaited };
   /** `false`: the run never starts on a learned workflow, even one that fits its input (RunCreate `workflow_first`,
    *  runner/workflow-first.ts); its agent takes it from its first turn. Absent: a fitting one serves first. */
   readonly workflowFirst?: false;
@@ -138,13 +145,16 @@ export function sourceProjectOf(value: unknown): SourceProjectLaunch | undefined
 /** What a replay run replays: the graded run, and the learned workflow at the digest it decides. `paidBy`: a replay
  *  that spends on run `paidBy`'s own model key (a keyed check, runner/promotion.ts), whose learning its cost is
  *  (learn/ledger.ts record), never its revision's. `deadlineAt` (ms): a learning child's deadline, its start +
- *  learning-work.ts LEARNING_CHILD_MS; the runner holding it cancels it there (runner.ts). */
+ *  learning-work.ts LEARNING_CHILD_MS; the runner holding it cancels it there (runner.ts). `settings`: an audit's, the loop
+ *  numbers its served run asked to learn with (that run's launch `learning.settings`), which its grade compares on
+ *  (runner/child-learning.ts): a shadow runs with learning off, and its process reads no other run's launch. */
 export interface Replay {
   readonly of: string;
   readonly workflow: string;
   readonly digest: string;
   readonly paidBy?: string;
   readonly deadlineAt?: number;
+  readonly settings?: LearningLoop;
 }
 
 /** The disk a launch record names, and whose it is. */
@@ -157,15 +167,21 @@ export interface LaunchDisk {
 const readDisk = (value: unknown): LaunchDisk | undefined =>
   isObject(value) && typeof value.disk_id === "string" && (value.kind === "launch" || value.kind === "agent") ? { diskId: value.disk_id, kind: value.kind } : undefined;
 
+/** Loop numbers a launch body keeps (a learning start's, an audit's), as read back: `{ settings }` kept only as a
+ *  definition's `learning` object would be, else `{}`. */
+const readSettings = (value: unknown): { settings?: LearningLoop } =>
+  isObject(value) && learningSettingIssue(value) === undefined ? { settings: learningSettingOf(value as LearningLoop) as LearningLoop } : {};
+
 /** The replay a launch body names, as read back, or undefined. */
 const readReplay = (value: unknown): Replay | undefined => {
   if (!(isObject(value) && typeof value.of === "string" && typeof value.workflow === "string" && typeof value.digest === "string")) return undefined;
   const deadline = typeof value.deadline_at === "string" ? Date.parse(value.deadline_at) : Number.NaN;
-  return { of: value.of, workflow: value.workflow, digest: value.digest, ...(typeof value.paid_by === "string" ? { paidBy: value.paid_by } : {}), ...(Number.isFinite(deadline) ? { deadlineAt: deadline } : {}) };
+  const settings = readSettings(value.settings);
+  return { of: value.of, workflow: value.workflow, digest: value.digest, ...(typeof value.paid_by === "string" ? { paidBy: value.paid_by } : {}), ...(Number.isFinite(deadline) ? { deadlineAt: deadline } : {}), ...settings };
 };
 
 /** A replay or an audit as a launch body keeps it. */
-const replayBody = (replay: Replay): Record<string, string> => ({ of: replay.of, workflow: replay.workflow, digest: replay.digest, ...(replay.paidBy ? { paid_by: replay.paidBy } : {}), ...(replay.deadlineAt !== undefined ? { deadline_at: new Date(replay.deadlineAt).toISOString() } : {}) });
+const replayBody = (replay: Replay): Json => ({ of: replay.of, workflow: replay.workflow, digest: replay.digest, ...(replay.paidBy ? { paid_by: replay.paidBy } : {}), ...(replay.deadlineAt !== undefined ? { deadline_at: new Date(replay.deadlineAt).toISOString() } : {}), ...(replay.settings ? { settings: { ...replay.settings } as unknown as Json } : {}) });
 
 /** The trigger a launch body names, as read back: `{ id, firing_key }` and its firing's `attrs` (each a string) when it
  *  kept them, or null (triggerOf of the old serve.json). */
@@ -225,10 +241,10 @@ export function launchBody(launch: RunLaunch): Json {
     ...(launch.files?.length ? { files: launch.files } : {}),
     ...(launch.filesPlaced ? { files_placed: true } : {}),
     ...(launch.sourceProject ? { source_project: launch.sourceProject } : {}),
-    ...(launch.learning ? { learning: { seed: launch.learning.seed, section: launch.learning.section, ...(launch.learning.workflows?.length ? { workflows: [...launch.learning.workflows] } : {}), ...(launch.learning.noWorkflows ? { noWorkflows: true } : {}), ...(launch.learning.model ? { model: launch.learning.model } : {}), ...(launch.learning.seedFailed ? { seedFailed: launch.learning.seedFailed } : {}), ...(launch.learning.use ? { use: true } : {}), ...(launch.learning.seededAt !== undefined ? { seededAt: launch.learning.seededAt } : {}), ...(launch.learning.after?.length ? { after: [...launch.learning.after] } : {}), ...(launch.learning.waited ? { waited: launch.learning.waited } : {}) } } : {}),
+    ...(launch.learning ? { learning: { seed: launch.learning.seed, section: launch.learning.section, ...(launch.learning.workflows?.length ? { workflows: [...launch.learning.workflows] } : {}), ...(launch.learning.noWorkflows ? { noWorkflows: true } : {}), ...(launch.learning.model ? { model: launch.learning.model } : {}), ...(launch.learning.seedFailed ? { seedFailed: launch.learning.seedFailed } : {}), ...(launch.learning.use ? { use: true } : {}), ...(launch.learning.settings ? { settings: { ...launch.learning.settings } as unknown as Json } : {}), ...(launch.learning.seededAt !== undefined ? { seededAt: launch.learning.seededAt } : {}), ...(launch.learning.after?.length ? { after: [...launch.learning.after] } : {}), ...(launch.learning.waited ? { waited: launch.learning.waited } : {}) } } : {}),
     ...(launch.workflowFirst === false ? { workflow_first: false } : {}),
     ...(launch.replay ? { replay: replayBody(launch.replay) } : {}),
-    ...(launch.audit ? { audit: replayBody({ of: launch.audit.of, workflow: launch.audit.workflow, digest: launch.audit.digest, ...(launch.audit.deadlineAt !== undefined ? { deadlineAt: launch.audit.deadlineAt } : {}) }) } : {}),
+    ...(launch.audit ? { audit: replayBody({ of: launch.audit.of, workflow: launch.audit.workflow, digest: launch.audit.digest, ...(launch.audit.deadlineAt !== undefined ? { deadlineAt: launch.audit.deadlineAt } : {}), ...(launch.audit.settings ? { settings: launch.audit.settings } : {}) }) } : {}),
     ...(launch.trigger ? { trigger: launch.trigger } : {}),
     ...(launch.inputOrigin ? { input_origin: launch.inputOrigin } : {}),
     ...(launch.followUp ? { follow_up: true } : {}),
@@ -238,15 +254,17 @@ export function launchBody(launch: RunLaunch): Json {
 }
 
 /** The learning start a launch body names, as read back: its seed sha, its # Learned section text, the learned workflows
- *  it was offered, its compile model, why its seed failed and whether it only uses them (`use`), or undefined when the
+ *  it was offered, its compile model, why its seed failed, whether it only uses them (`use`) and the loop numbers its
+ *  start asked to learn with (`settings`, kept only as a definition's `learning` object would be), or undefined when the
  *  body names none (a run that does not learn). */
 function readLearning(value: unknown): NonNullable<RunLaunch["learning"]> | undefined {
   if (!isObject(value)) return undefined;
+  const settings = readSettings(value.settings);
   const seed = typeof value.seed === "string" ? value.seed : null;
   const section = typeof value.section === "string" ? value.section : "";
   const workflows = Array.isArray(value.workflows) ? value.workflows.filter((name): name is string => typeof name === "string") : [];
   const after = Array.isArray(value.after) ? value.after.filter((id): id is string => typeof id === "string" && id !== "") : [];
-  return { seed, section, ...(workflows.length ? { workflows } : {}), ...(value.noWorkflows === true ? { noWorkflows: true as const } : {}), ...(typeof value.model === "string" && value.model !== "" ? { model: value.model } : {}), ...(typeof value.seedFailed === "string" && SEED_FAILURES.includes(value.seedFailed) ? { seedFailed: value.seedFailed as SeedFailed } : {}), ...(value.use === true ? { use: true as const } : {}), ...(typeof value.seededAt === "number" && Number.isFinite(value.seededAt) ? { seededAt: value.seededAt } : {}), ...(after.length ? { after } : {}), ...(value.waited === "ended" || value.waited === "timed_out" ? { waited: value.waited } : {}) };
+  return { seed, section, ...(workflows.length ? { workflows } : {}), ...(value.noWorkflows === true ? { noWorkflows: true as const } : {}), ...(typeof value.model === "string" && value.model !== "" ? { model: value.model } : {}), ...(typeof value.seedFailed === "string" && SEED_FAILURES.includes(value.seedFailed) ? { seedFailed: value.seedFailed as SeedFailed } : {}), ...(value.use === true ? { use: true as const } : {}), ...settings, ...(typeof value.seededAt === "number" && Number.isFinite(value.seededAt) ? { seededAt: value.seededAt } : {}), ...(after.length ? { after } : {}), ...(value.waited === "ended" || value.waited === "timed_out" ? { waited: value.waited } : {}) };
 }
 
 /** The launch a runner runs (runner/dispatch.ts, run-child-host.ts): on a disk the launch names as its own (kind
@@ -256,8 +274,8 @@ function readLearning(value: unknown): NonNullable<RunLaunch["learning"]> | unde
  *  read. readLaunchBody keeps the body as written: a finished run's views show what it ran. */
 export function launchOnItsDisk(launch: RunLaunch): RunLaunch {
   if (!launch.learning || launch.archilDisk?.kind !== "launch") return launch;
-  const { noWorkflows, model, use } = launch.learning;
-  return { ...launch, learning: { seed: null, section: "", seedFailed: "other_disk", ...(noWorkflows ? { noWorkflows } : {}), ...(model ? { model } : {}), ...(use ? { use } : {}) } };
+  const { noWorkflows, model, use, settings } = launch.learning;
+  return { ...launch, learning: { seed: null, section: "", seedFailed: "other_disk", ...(noWorkflows ? { noWorkflows } : {}), ...(model ? { model } : {}), ...(use ? { use } : {}), ...(settings ? { settings } : {}) } };
 }
 
 /** Whether a person started the run: no trigger fired it (a schedule's, a webhook's, a trigger's turn into a run), and it

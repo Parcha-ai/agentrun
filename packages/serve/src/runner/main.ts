@@ -32,6 +32,7 @@ import { claimInstallsStopped } from "../harness-install.js";
 import { HARNESS_MODULES_ENV, HARNESS_MODULES_SETTING, HARNESS_RECIPES_ENV, HARNESS_RECIPES_SETTING, HARNESS_TABLE_ENV, harnessModulesEnv, harnessModulesOf, harnessRecipesEnv, harnessRecipesOf, harnessTable } from "../harness-table.js";
 import { DEFAULT_PORT, maxRunsOf } from "../host.js";
 import { FAUX_ENV, FAUX_PREFIX, withoutFaux } from "../model.js";
+import { errLine, flushLines, LINES_FLUSH_MS, outLine } from "../line-out.js";
 import { durationMs, runLine } from "../print.js";
 import { bootSealKey } from "../seal-key.js";
 import { handedSecret, SECRET_NAMES, secret, withSecrets } from "../secrets.js";
@@ -53,6 +54,7 @@ import { startJanitor } from "../workspace/computer-janitor.js";
 import { projectRunEnded } from "../source-sync/checkpoints.js";
 import { runEndComputers } from "../workspace/run-end-computers.js";
 import { sayLoginRunner } from "../claude-login-token.js";
+import { stopLine } from "../stop-signals.js";
 import { createDispatchLoop } from "./dispatch.js";
 import { resolveRunnerLoop } from "./harness-loops.js";
 import type { LoopFactory } from "./loop-contract.js";
@@ -104,7 +106,7 @@ export interface RunnerProcessOptions {
   /** What a person should see at the start (a clock far from the store's Postgres): stderr by default. */
   warn?: (message: string) => void;
   /** How often the store's runner floor is read again (Store.schemaState): each renewal (RUNNER_RENEW_EVERY_MS) unless a
-   *  test says. */
+   *  test says, and soon after each hint the store gives that it changed (Store.watchSchema; watchFloor). */
   floorEveryMs?: number;
 }
 
@@ -225,7 +227,7 @@ export function runnerLoop(store: Store, dataDir: string, env: NodeJS.ProcessEnv
     computerForClaim: computers.computerForClaim, computerDeps: computers.computerDeps,
     // A run's log lines (a sweep that failed) on the runner's stderr, as its
     // warnings are.
-    log: (line: string) => void process.stderr.write(`agentrun-serve runner: ${line}\n`),
+    log: (line: string) => errLine(`agentrun-serve runner: ${line}`),
     // An MCP server on loopback: reached only when this process's own operator set AGENTRUN_MCP_ALLOW_LOOPBACK=1
     // (runnerLoopback), never at a server's own port on it.
     // The server's own addresses, as it kept them in the store at its last start, are read at each claim beside these.
@@ -412,39 +414,62 @@ export async function startRunnerProcess(options: RunnerProcessOptions): Promise
   };
 }
 
-/** Reads `store`'s runner floor every `everyMs` (Store.schemaState): `outdated` settles, once, with the words of why,
- *  when it is above `known`, the version this runner's build knows, and the reads stop. A read that fails (a busy store,
- *  a connection down) is tried at the next one: a renew's own failure says so, and only a floor read says to stop. */
-function watchFloor(store: Store, known: number, everyMs: number): { readonly outdated: Promise<string>; stop(): void } {
+/** The least time between two reads of the runner floor that the store's hints ask for (Store.watchSchema): a busy
+ *  store's file changes at each commit, this runner's own included, so its hints are read at most once a second. */
+export const FLOOR_HINT_GAP_MS = 1_000;
+
+/** Reads `store`'s runner floor every `everyMs` (Store.schemaState), and again soon after each hint that the store
+ *  changed under another process (Store.watchSchema: SQLite's file; at most once per FLOOR_HINT_GAP_MS): `outdated`
+ *  settles, once, with the words of why, when it is above `known`, the version this runner's build knows, and the reads
+ *  stop. A read that fails (a busy store, a connection down) is tried at the next one: a renew's own failure says so, and
+ *  only a floor read says to stop. */
+export function watchFloor(store: Store, known: number, everyMs: number): { readonly outdated: Promise<string>; stop(): void } {
   let settle!: (why: string) => void;
   const outdated = new Promise<string>((resolve) => (settle = resolve));
   if (!store.schemaState) return { outdated, stop: () => {} };
   let reading = false;
   let done = false;
+  // When the last read began, and whether a hint came while one was going: that read may have begun before the change.
+  let readAt = 0;
+  let hintedSince = false;
+  let hintTimer: NodeJS.Timeout | undefined;
   const read = async () => {
     if (reading || done) return;
     reading = true;
+    readAt = Date.now();
+    hintedSince = false;
     try {
       const state = await store.schemaState!();
       if (done || state.runnerFloor === null || state.runnerFloor <= known) return;
-      done = true;
-      clearInterval(timer);
+      stop();
       settle(`the store is at schema version ${state.version}, and its runner floor rose to ${state.runnerFloor}, above the version this runner knows (${known}): a later server changed the schema in a way this runner cannot run beside`);
     } catch {
       // Tried again at the next read.
     } finally {
       reading = false;
+      if (hintedSince) hinted();
     }
+  };
+  const hinted = () => {
+    if (done) return;
+    if (reading) return void (hintedSince = true);
+    if (hintTimer) return;
+    hintTimer = setTimeout(() => {
+      hintTimer = undefined;
+      void read();
+    }, Math.max(0, readAt + FLOOR_HINT_GAP_MS - Date.now()));
+    hintTimer.unref();
   };
   const timer = setInterval(() => void read(), everyMs);
   timer.unref();
-  return {
-    outdated,
-    stop: () => {
-      done = true;
-      clearInterval(timer);
-    },
+  const unwatch = store.watchSchema?.(hinted);
+  const stop = () => {
+    done = true;
+    clearInterval(timer);
+    clearTimeout(hintTimer);
+    unwatch?.();
   };
+  return { outdated, stop };
 }
 
 const storeFactories = new WeakSet<object>();
@@ -560,18 +585,24 @@ export function runnerArgs(argv: readonly string[]): { dataDir: string; loops?: 
  *  a pipe, written at once) may bring a SIGTERM back before the next statement runs, and one that came before the
  *  handlers would end the process unclosed. `outdated`: told the floor's words before the close begins. The handlers stay
  *  until the close is over: a signal again meanwhile (a second docker stop, a double Ctrl-C) is said once through
- *  `again` and changes nothing, where Node's default would end the process mid-close, a ChatGPT renewal's save cut. */
-export async function runUntilSignalled(process: Pick<RunnerProcess, "close"> & Partial<Pick<RunnerProcess, "outdated">>, signals: readonly NodeJS.Signals[] = ["SIGTERM", "SIGINT"], ready: () => void = () => {}, outdated: (why: string) => void = () => {}, again: (line: string) => void = (line) => console.error(line)): Promise<string | undefined> {
+ *  `again` and changes nothing, where Node's default would end the process mid-close, a ChatGPT renewal's save cut.
+ *  `signalled`: told the first stop signal's name before the close begins, so a drain shows in the log. */
+export async function runUntilSignalled(process: Pick<RunnerProcess, "close"> & Partial<Pick<RunnerProcess, "outdated">>, signals: readonly NodeJS.Signals[] = ["SIGTERM", "SIGINT"], ready: () => void = () => {}, outdated: (why: string) => void = () => {}, again: (line: string) => void = (line) => console.error(line), signalled: (signal: NodeJS.Signals) => void = () => {}): Promise<string | undefined> {
   let stopping = false;
   let said = false;
   let stop: (value: string | undefined) => void = () => {};
-  const onSignal = () => {
-    if (!stopping) return stop(undefined);
+  const onSignal = (signal: NodeJS.Signals) => {
+    if (!stopping) {
+      signalled(signal);
+      return stop(undefined);
+    }
     if (said) return;
     said = true;
     again("agentrun-serve runner: already stopping: it exits once its runs are handed back and its store is closed.");
   };
-  for (const signal of signals) globalThis.process.on(signal, onSignal);
+  // Each by its own name: a signal emitted in this process, as a test emits it, comes with none.
+  const handlers = signals.map((signal) => [signal, () => onSignal(signal)] as const);
+  for (const [signal, handler] of handlers) globalThis.process.on(signal, handler);
   try {
     const why = await new Promise<string | undefined>((resolve) => {
       stop = (value) => {
@@ -586,7 +617,7 @@ export async function runUntilSignalled(process: Pick<RunnerProcess, "close"> & 
     await process.close();
     return why;
   } finally {
-    for (const signal of signals) globalThis.process.off(signal, onSignal);
+    for (const [signal, handler] of handlers) globalThis.process.off(signal, handler);
   }
 }
 
@@ -703,11 +734,11 @@ export async function runnerMain(argv: readonly string[], given: NodeJS.ProcessE
   // runs before it returns, so a SIGTERM or SIGINT during it (a platform's redeploy) would otherwise end the process by the
   // signal itself, its claims held and a paid request in flight cut. A stop asked then is kept, and the runner closes as
   // soon as its start is done, through the same close as a stop after it: its runs handed back, its store closed.
-  let asked = false;
-  const early = () => void (asked = true);
-  for (const signal of RUNNER_SIGNALS) process.on(signal, early);
+  let asked: NodeJS.Signals | undefined;
+  const early = RUNNER_SIGNALS.map((signal) => [signal, () => void (asked ??= signal)] as const);
+  for (const [signal, handler] of early) process.on(signal, handler);
   const unlisten = () => {
-    for (const signal of RUNNER_SIGNALS) process.off(signal, early);
+    for (const [signal, handler] of early) process.off(signal, handler);
   };
   try {
     started = await startRunnerProcess({
@@ -724,12 +755,13 @@ export async function runnerMain(argv: readonly string[], given: NodeJS.ProcessE
       // The runner subcommand ends what a crashed runner of this server left (never under --faux).
       janitor: true,
       onEvent: (event) => {
-        if (event.type === "error" || (event.type === "refusing" && event.reason !== null)) return void console.error(troubleLine(runnerOf, event));
+        // Off the event loop when stdout or stderr is a file (line-out.ts): a disk that stalls never holds its renews.
+        if (event.type === "error" || (event.type === "refusing" && event.reason !== null)) return void errLine(troubleLine(runnerOf, event) ?? "");
         const line = said(runnerOf, event);
-        if (line) console.log(line);
+        if (line) outLine(line);
         // Its metric line beside it (runner-metrics.ts): claims, hand-backs by cause, the drain.
         const metric = metricLine(runnerOf, event);
-        if (metric) console.log(metric);
+        if (metric) outLine(metric);
       },
     });
   } catch (error) {
@@ -740,13 +772,16 @@ export async function runnerMain(argv: readonly string[], given: NodeJS.ProcessE
   await hooks.started?.(started);
   // From here the handlers below take the stop, with nothing awaited between: no signal falls in a gap.
   unlisten();
+  // Each stop says its signal, the runs it drains and its bound (stop-signals.ts stopLine), as the server's does.
+  const sayStop = (signal: NodeJS.Signals) => console.error(`agentrun-serve runner: ${stopLine(signal, started.runner.held().length, holds.drainMs)}`);
   if (asked) {
     console.log(`Runner ${started.runner.name} stopping: a stop came during its start`);
+    sayStop(asked);
     await started.close();
     return 0;
   }
   // Its gauge (runner-metrics.ts): the runs it holds of its loops, and its process's memory, every minute until its stop.
-  const gauge = startRunnerGauge({ runner: started.runner.name, held: () => started.runner.held().length, slots: holds.loops, write: (line) => console.log(line) });
+  const gauge = startRunnerGauge({ runner: started.runner.name, held: () => started.runner.held().length, slots: holds.loops, write: outLine });
   // Ready is said once SIGTERM and SIGINT are handled, so a stop sent on reading it always closes the runner.
   // Then its memory budget, a line of its own (the ready line's shape is read by deploy checks): what a container's limit
   // gave it is seen where it runs.
@@ -754,11 +789,13 @@ export async function runnerMain(argv: readonly string[], given: NodeJS.ProcessE
     const outdated = await runUntilSignalled(started, RUNNER_SIGNALS, () => {
       console.log(`Runner ${started.runner.name} ready: store ${started.store.kind} schema v${started.store.schema}, ${holds.loops} loops`);
       console.log(`Runner ${started.runner.name} memory: ${started.memoryMib} MiB for runs, each weighed by its harness`);
-    }, (why) => console.error(`agentrun-serve runner: Runner ${started.runner.name} stops claiming and hands its runs back: ${why}. Run a runner of the server's release.`));
+    }, (why) => console.error(`agentrun-serve runner: Runner ${started.runner.name} stops claiming and hands its runs back: ${why}. Run a runner of the server's release.`), undefined, sayStop);
     // Past the floor: non-zero, so its platform starts a runner of the new release in its place.
     return outdated === undefined ? 0 : 3;
   } finally {
     gauge.stop();
+    // Its last lines out before the process exits, within LINES_FLUSH_MS; the rest are written as it exits (line-out.ts).
+    await flushLines(LINES_FLUSH_MS);
   }
 }
 
@@ -776,7 +813,7 @@ async function runnerCheck(args: ReturnType<typeof runnerArgs>, env: NodeJS.Proc
   const flagged = "harnessModules" in args && args.harnessModules?.length ? args.harnessModules.join(",") : undefined;
   const recipesFlagged = "harnessRecipes" in args && args.harnessRecipes?.length ? args.harnessRecipes.join(",") : undefined;
   const read = (one: string) => (one === HARNESS_MODULES_SETTING && flagged !== undefined ? flagged : one === HARNESS_RECIPES_SETTING && recipesFlagged !== undefined ? recipesFlagged : (secret(one) ?? env[one]));
-  const rows: CheckRow[] = args.heartbeatOnly ? [] : await checkRunnerEnv({ ...(args.dataDir ? { dataDir: args.dataDir } : {}), env, read });
+  const rows: CheckRow[] = args.heartbeatOnly ? [] : await checkRunnerEnv({ ...(args.dataDir ? { dataDir: args.dataDir } : {}), env, read, waitForServer: args.envOnly === true, say: (line) => console.error(`agentrun-serve runner: ${line}`) });
   // What the runner's start refuses before it claims (runnerMain): its run slots, drain and free-model requests, the
   // Archil settings it is given, and its runs' isolation (the user each run runs as, and the image's helper that switches
   // to it), checked the same way, so a runner whose start would stop or claim nothing never passes this check.

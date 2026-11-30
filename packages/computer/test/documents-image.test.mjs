@@ -171,9 +171,9 @@ test("build-daytona.py refuses --documents with --gpu, in words, and makes nothi
   assert.equal(existsSync(out), false, "no snapshot made");
 });
 
-test("build-daytona.py with no flag still makes agentrun-box-<the box recipe's hash> from box/Dockerfile alone", (t) => {
+test("build-daytona.py --from-dockerfile still makes agentrun-box-<the box recipe's hash> from box/Dockerfile alone (with no flag it is made from the published image: box-daytona-build.test.mjs)", (t) => {
   const digest = createHash("sha256").update(Buffer.concat(["Dockerfile", "install.sh", "agentrun-archil"].map(boxFile))).digest("hex").slice(0, 12);
-  const { printed, made } = buildDaytona(t, []);
+  const { printed, made } = buildDaytona(t, ["--from-dockerfile"]);
   assert.equal(printed, `snapshot=agentrun-box-${digest}\n`);
   assert.equal(made.image.length, 1, "nothing on top");
 });

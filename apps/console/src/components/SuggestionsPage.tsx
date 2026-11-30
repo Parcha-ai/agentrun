@@ -278,7 +278,7 @@ function ScanBox({ v2, repo, round = 0, scanned, onStarted }: { v2: Client; repo
       {said && <p role="alert" className="mt-2 text-body text-destructive-text">{said}</p>}
       <ul className="mt-4 grid gap-2 text-small text-muted-foreground md:grid-cols-3">
         <li className="border px-3 py-2"><span className="font-semibold text-foreground">Read-only.</span> A token for that one repository, contents read, revoked after. Your code never runs.</li>
-        <li className="border px-3 py-2"><span className="font-semibold text-foreground">A few minutes.</span> One run of the agent-scout template, capped at $3. You can watch it.</li>
+        <li className="border px-3 py-2"><span className="font-semibold text-foreground">A few minutes.</span> One run of the agent-scout template, capped at $5. You can watch it.</li>
         <li className="border px-3 py-2"><span className="font-semibold text-foreground">Nothing is written.</span> Only Create writes: one new branch and a pull request, for the suggestion you pick.</li>
       </ul>
     </section>

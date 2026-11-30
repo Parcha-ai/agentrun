@@ -1,4 +1,4 @@
-// Fly Sprites for the conformance CLI: `npm run conformance -w @parcha/agentrun-computer -- --provider sprites`. It makes
+// Fly Sprites for the conformance CLI: `pnpm --filter @parcha/agentrun-computer run conformance --provider sprites`. It makes
 // real sprites, which bill while they run and live until deleted, so it runs only with AGENTRUN_COMPUTER_LIVE_SPRITES=1
 // and your own token, under COMPUTER_SPRITES_TOKEN (never SPRITES_TOKEN, which may hold another org's). Every computer
 // of a run has a deadline of at most 30 minutes, which the janitor keeps.

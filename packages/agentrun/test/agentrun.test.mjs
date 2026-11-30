@@ -15,6 +15,8 @@ import { onLoopback, openLineUrl, openUrl } from "../lib/start.mjs";
 import { chosenPublicUrl, publicUrlOf } from "../lib/public-url.mjs";
 import { tailnetHint, tailnetNameOf } from "../lib/tailscale.mjs";
 import { removeAtEnd } from "./support.mjs";
+import { launcherPins } from "../../../scripts/release-preflight.mjs";
+import { npmTree } from "../../../scripts/pnpm-lock.mjs";
 
 const PACKAGE = new URL("..", import.meta.url).pathname;
 const BIN = join(PACKAGE, "bin", "agentrun.mjs");
@@ -144,16 +146,25 @@ test("npm exec of the packed package runs this package's own agentrun bin", { ti
   const clean = Object.fromEntries(Object.entries(process.env).filter(([name]) => !/^npm_/i.test(name)));
   const npm = (args) => execFileSync("npm", args, { cwd: dir, encoding: "utf8", env: { ...clean, npm_config_cache: join(dir, "cache"), npm_config_update_notifier: "false" } });
   const tarball = npm(["pack", PACKAGE, "--pack-destination", dir, "--silent"]).trim().split("\n").at(-1);
-  // The server it depends on, as a stand-in at the pinned version: offline, npm installs that and no registry copy.
-  mkdirSync(join(dir, "serve"));
-  writeFileSync(join(dir, "serve", "package.json"), JSON.stringify({ name: "@parcha/agentrun-serve", version: SERVE_VERSION }));
-  const serve = npm(["pack", join(dir, "serve"), "--pack-destination", dir, "--silent"]).trim().split("\n").at(-1);
-  const out = npm(["exec", "--offline", "--yes", `--package=file:${join(dir, serve)}`, `--package=file:${join(dir, tarball)}`, "--", "agentrun", "--help"]);
+  // What it depends on (the server, and the pi packages it pins), each a stand-in at its pinned version: offline, npm
+  // installs those and no registry copy.
+  const standIns = Object.entries(MANIFEST.dependencies).map(([name, version], at) => {
+    mkdirSync(join(dir, `dep${at}`));
+    writeFileSync(join(dir, `dep${at}`, "package.json"), JSON.stringify({ name, version }));
+    return `--package=file:${join(dir, npm(["pack", join(dir, `dep${at}`), "--pack-destination", dir, "--silent"]).trim().split("\n").at(-1))}`;
+  });
+  const out = npm(["exec", "--offline", "--yes", ...standIns, `--package=file:${join(dir, tarball)}`, "--", "agentrun", "--help"]);
   assert.match(out, /^Usage: npx @parcha\/agentrun /);
 });
 
-test("the server is this package's one dependency, at the exact version of the server in this repository: npx installs the two together", () => {
-  assert.deepEqual(MANIFEST.dependencies, { "@parcha/agentrun-serve": SERVE_VERSION });
+test("the server is this package's dependency at the exact version of the server in this repository, beside the pi packages it takes by a range at the versions this repository installs: npx installs them together", () => {
+  const serve = JSON.parse(readFileSync(new URL("../../serve/package.json", import.meta.url), "utf8"));
+  const lock = npmTree(new URL("../../..", import.meta.url).pathname);
+  const pins = launcherPins(serve, lock);
+  // pi-ai is the server's peer at "*": the one pin today, at the version the repository tests on.
+  assert.deepEqual(Object.keys(pins), ["@earendil-works/pi-ai"]);
+  assert.equal(pins["@earendil-works/pi-ai"], lock["node_modules/@earendil-works/pi-ai"].version);
+  assert.deepEqual(MANIFEST.dependencies, { "@parcha/agentrun-serve": SERVE_VERSION, ...pins });
   assert.ok(existsSync(new URL("../../serve/launcher/agentrun-serve", import.meta.url)), "the server ships the launcher this runs");
   const installed = () => join("/opt", "app", "node_modules", "@parcha", "agentrun-serve", "package.json");
   assert.equal(start.installedServer(installed), join("/opt", "app", "node_modules", "@parcha", "agentrun-serve", "launcher", "agentrun-serve"));
@@ -1068,7 +1079,7 @@ esac`,
 });
 test("the source-server skill's start step reports failure promptly and preserves its error in a private log", { timeout: 30_000 }, (t) => {
     const log = "serve.log";
-    const commands = { npm: "exit 0", node: "echo 'launch failed; credential: private-fixture-value' >&2\nexit 1" };
+    const commands = { pnpm: "exit 0", node: "echo 'launch failed; credential: private-fixture-value' >&2\nexit 1" };
     const f = setupFixture(t, commands);
     const run = f.run(setupRecipe());
     assert.notEqual(run.signal, "SIGTERM", `the step ended on its own: ${run.stdout}${run.stderr}`);
@@ -1079,8 +1090,8 @@ test("the source-server skill's start step reports failure promptly and preserve
     assert.equal(statSync(join(f.dir, log)).mode & 0o777, 0o600, "the launch log is private");
 });
 test("the source-server setup recipe stops on failed installation or build before launching a server", (t) => {
-  for (const phase of ["ci", "run"]) {
-    const f = setupFixture(t, { npm: `test "$1" != "${phase}"`, node: "touch launched\nexit 1" });
+  for (const phase of ["install", "run"]) {
+    const f = setupFixture(t, { pnpm: `test "$1" != "${phase}"`, node: "touch launched\nexit 1" });
     assert.equal(f.run(setupRecipe()).status, 1);
     assert.equal(existsSync(join(f.dir, "launched")), false, `${phase} failure never launches stale output`);
   }
@@ -1088,7 +1099,7 @@ test("the source-server setup recipe stops on failed installation or build befor
 test("the source-server setup recipe bounds startup and health waits while the child remains alive", { timeout: 30_000 }, (t) => {
   for (const announce of [false, true]) {
     const f = setupFixture(t, {
-      npm: "exit 0",
+      pnpm: "exit 0",
       node: `echo $$ > child.pid\n${announce ? "echo AGENTRUN_BASE_URL=http://127.0.0.1:1/v2\n" : ""}exec /bin/sleep 30`,
       sleep: "exit 0",
       curl: "echo attempt >> health-attempts\nexit 1",

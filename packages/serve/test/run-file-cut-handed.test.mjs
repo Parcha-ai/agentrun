@@ -71,7 +71,8 @@ async function heldFront(t, gw) {
 
 /** A run started with `start` (extra start fields) on a server whose model gateway answers `text`, held at its first model
  *  call: the server, the run, its work folder, and `release` to let its turn go on. `serverKey`: the server's own key.
- *  `setup`: what to do on the server before the run starts. `options`: the server's own, a test's seams among them. */
+ *  `setup`: what to do on the server before the run starts. `options`: the server's own, a test's seams among them.
+ *  `started`: the create's answer. */
 async function liveRun(t, { start = {}, serverKey, text = "Answered.", setup, options = {} } = {}) {
   const gw = await startFauxGateway({ text });
   t.after(() => gw.close());
@@ -92,7 +93,7 @@ async function liveRun(t, { start = {}, serverKey, text = "Answered.", setup, op
     assert.equal(last.status, "completed", JSON.stringify(rows.slice(-3)));
     await until(async () => (await server.store.runs.launch(runId)).sealed === null, "its end erased what it was handed");
   };
-  return { ...server, runId, work, release: () => front.release(), ended };
+  return { ...server, runId, work, started: started.body, release: () => front.release(), ended };
 }
 
 /** A cut read of run `runId`'s file `path`: [status, text or error code]. Its bytes decoded with a byte order mark kept
@@ -198,6 +199,13 @@ test("an ended run's export carries none of its files once its end erased what i
   assert.deepEqual(doc.files, [], "no file carried, its content or its name");
   assert.deepEqual(doc.omitted.filter((one) => one.what === "file"), [], "no file named in what was left out");
   assert.ok(doc.omitted.some((one) => one.what === "files" && one.why === "uncounted"), `the files left out as uncounted: ${JSON.stringify(doc.omitted)}`);
+});
+
+test("a run create's answer gives back no input that holds a key the same body hands the run: what the server wrote of it is cut of the key, so the answer's input is null", { timeout: 180_000 }, async (t) => {
+  const run = await liveRun(t, { start: { model_key: KEY, input: { content: `Use ${KEY} for the call.` } } });
+  assert.equal(run.started.input, null, JSON.stringify(run.started.input));
+  assert.equal(JSON.stringify(run.started).includes(KEY), false, "the handed key is nowhere in the create's answer");
+  await run.ended();
 });
 
 test("an ended run's export carries no key its caller handed it in the run's own text: its input words in the title, the answer that names it", { timeout: 180_000 }, async (t) => {

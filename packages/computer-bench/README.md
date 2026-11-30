@@ -46,7 +46,7 @@ Checks, each `{id, kind, why}` plus its fields, all read through the protocol on
 
 | kind | reads | passes when |
 | --- | --- | --- |
-| `exec` | `exec.run` `argv` | `exit` (default [0]), and `stdout`/`stderr` match |
+| `exec` | `exec.run` `argv` | `exit` (default [0]), and `stdout`/`stderr` match; an exit code in `infra` means it could not run (infra, never a fail) |
 | `file` | `files.read` `path` | `exists`, and `text` matches |
 | `ui` | `ui.observe` (full) of `app` | between `min` and `max` nodes match `find` (`role`, `name`, `value`, `flags`) |
 | `app` | `apps.list` | `front` is in front, or `installed` is installed |
@@ -206,6 +206,12 @@ arm, the route mix, the passes that ran a program, the failure loci, and what wa
 
 Each suite's README says which tasks are proven only on the fake and which wait on a live run.
 
+`scripts/port-osworld.mjs` ports OSWorld-Verified mechanically instead of by hand: from an OSWorld checkout and the
+file cache's tree it writes one folder per task the bench desktop image can run (`task.json`, and `osworld.json`, the
+task's own JSON with every download and gold pinned to a revision and a sha256), whose setup and check run OSWorld's own
+SetupController, getters and metrics through osw (`image/osw/osw.py`), and a `PORT.md` that gives each refused task its
+reason. `port-osworld.mjs sums` fetches the sha256 of each file the cache keeps outside LFS, checked against its git oid.
+
 ## Arms
 
 `arms.json` is a list of `{id, harness, surface, model, effort?, options?}`, in the order the report compares them: the
@@ -275,7 +281,7 @@ the dev split; then the held-out split once, for the numbers a report states.
 
 ## Tests
 
-`npm test` runs `test/*.test.mjs` against `dist` at $0: the schema and every suite; the runner on the fake world
+`pnpm test` runs `test/*.test.mjs` against `dist` at $0: the schema and every suite; the runner on the fake world
 (passes and fails, the record, checks before release, infra re-runs, refusals, grants, the three budgets, images,
 stale steps, null and oracle, parallel, both surfaces, exec deny); the grader with fake judges and a fake fetch; the
 statistics, the report (arms in their order, the per-platform tables), labels, verify and the command line; the serve

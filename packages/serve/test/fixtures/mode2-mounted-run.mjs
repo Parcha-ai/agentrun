@@ -45,7 +45,7 @@ const stubRoute = async () => ({ model: "faux-1", provider: { api: "anthropic-me
  *  local folder (`scratch`), so the attached Workspace's own writes (its .agentrun/tmp) go through the computer, as they
  *  do in a real one. `mounts` records where in the disk's calls each mount came (`at`) and where its release let the
  *  delegation go (`releasedAt`). `computer` is that fake, made by the caller, its every call recorded. */
-function sandboxOverArchil(disk, scratch, mounts, computer) {
+function sandboxOverArchil(disk, scratch, mounts, computer, providerAttach) {
   // What the provider reads back as mounted at /workspace: the Archil mount it was made with, under the claim's epoch.
   let mounted;
   let epoch;
@@ -62,7 +62,10 @@ function sandboxOverArchil(disk, scratch, mounts, computer) {
       return { ok: true, value: { id: `c${mounts.length}`, name: `c${mounts.length}` } };
     },
     connect: async () => ({ ok: true, value: { client: computer.client, hello: { version: "0", os: "linux", kind: "linux", arch: "amd64", groups: ["exec", "files", "processes"] }, close: async () => {} } }),
-    attach: async ({ id }) => ({ ok: true, value: { id, name: id, spec: { image: "i", user: "1000:1000", network: "none", mount: mounted } } }),
+    attach: async ({ id }, context) => {
+      const found = { ok: true, value: { id, name: id, spec: { image: "i", user: "1000:1000", network: "none", mount: mounted } } };
+      return providerAttach ? providerAttach({ id }, context, found) : found;
+    },
     release: async ({ id }) => {
       const mount = mounts[Number(id.slice(1)) - 1];
       if (mount) mount.releasedAt ??= disk.calls.length;
@@ -80,17 +83,22 @@ function sandboxOverArchil(disk, scratch, mounts, computer) {
 
 /** A Mode 2 run of a revision with one skill, over the Archil fake `disk`, in a fresh store (`learns`: a learning run, its seed
  *  the agent's first save in the store). `claimNext(build)` claims it (a claim taken over a lapsed one when there was
- *  one) and builds its spec; `t.after` lets every spec go. `mcp`: the run's MCP, its revision granted `grants` and
+ *  one) and builds its spec, its runner's fence on the claim (`stillHolds`) saying held unless the call gives its own;
+ *  `t.after` lets every spec go. `mcp`: the run's MCP, its revision granted `grants` and
  *  pinned `pin`, its own tool settings `toolSettings`, `before(server)` registering the server, `deps` added to the claim's. `computer: false`: a revision with
  *  no computer, so nothing mounts the run's folder. `region`: the server's Archil region (aws-us-east-1 by default).
  *  `body`: more of the revision's body (its `checkout`); `launch`: more of the run's launch (its input, inputOrigin or
  *  repo); `deps`: more of the claim's deps (githubWeb). `processes`: the computer's process calls run for real in its
  *  folder (realProcesses), as a sandbox's own exec runs them. `revision`: more of the revision's row (its monidPin); `env`:
- *  more of the runner's environment (a monid key). */
-export async function mode2Run(t, { harness, disk, learns = false, mcp, computer = true, region = ARCHIL_SETTINGS.region, body = {}, launch: given = {}, deps: more = {}, processes = false, revision = {}, env: moreEnv = {} }) {
+ *  more of the runner's environment (a monid key). `providerAttach(ref, context, found)`: what the provider's read of a
+ *  machine answers in place of `found` (a read that never answers). */
+export async function mode2Run(t, { harness, disk, learns = false, mcp, computer = true, region = ARCHIL_SETTINGS.region, body = {}, launch: given = {}, deps: more = {}, processes = false, revision = {}, env: moreEnv = {}, providerAttach }) {
   const dir = mkdtempSync(join(process.env.TMPDIR ?? tmpdir(), "runner-mode2-skills-"));
-  const server = await openSqliteStore({ dataDir: dir, role: "server" });
-  const store = await openSqliteStore({ dataDir: dir, role: "runner" });
+  // The store's clock, `skewMs` ahead of the wall clock: a test moves it past a claim's lease.
+  const time = { skewMs: 0 };
+  const now = () => Date.now() + time.skewMs;
+  const server = await openSqliteStore({ dataDir: dir, role: "server", now });
+  const store = await openSqliteStore({ dataDir: dir, role: "runner", now });
   const control = archilControlFetch({ region });
   const opened = [];
   t.after(async () => {
@@ -125,7 +133,7 @@ export async function mode2Run(t, { harness, disk, learns = false, mcp, computer
     env, data: dir, journal: (c) => store.journal(c), store, sealKey: SEAL_KEY, routeOf: stubRoute,
     makeArchilDisk: () => disk,
     mountControl: { baseUrl: control.baseUrl, fetch: control.fetch },
-    computerForClaim: sandboxOverArchil(disk, scratch, mounts, fake),
+    computerForClaim: sandboxOverArchil(disk, scratch, mounts, fake, providerAttach),
     ...mcp?.deps,
     ...more,
   };
@@ -141,8 +149,13 @@ export async function mode2Run(t, { harness, disk, learns = false, mcp, computer
     scratch,
     /** The claim's deps, as either spec builder is given them (a run's own process's runner takes them too). */
     deps,
-    /** Claim the run (`leaseMs`: the claim's lease) and build its spec with `build`. */
-    async claimNext(build, { leaseMs = 60_000 } = {}) {
+    /** The fake of Archil's control plane: the run's mount credentials (its token users) and the requests it saw. */
+    control,
+    /** The store's clock: `skewMs` moves it ahead of the wall clock. */
+    time,
+    /** Claim the run (`leaseMs`: the claim's lease) and build its spec with `build`. `run`: more of the claim's AdapterRun
+     *  (its signal, its runner's incarnation, its claimLost). */
+    async claimNext(build, { leaseMs = 60_000, stillHolds = () => true, run: moreRun = {} } = {}) {
       const [claim] = await store.runs.claimMany("runner-a", 1, { leaseMs });
       if (!claim) throw new Error("the run was not claimed");
       const registry = createRegistry();
@@ -150,7 +163,7 @@ export async function mode2Run(t, { harness, disk, learns = false, mcp, computer
       const harnessRun = await Harness.open(store.journal(claim), { models: () => models, registry, onReport: () => {} }, ctx);
       const entry = { harnessRun };
       opened.push(entry);
-      entry.spec = await build(launch, { redact: heldRedactor((text) => text), harness: harnessRun, registry, setModels: (given) => (models = given), phase: (words) => void said.push(words) }, deps, claim);
+      entry.spec = await build(launch, { redact: heldRedactor((text) => text), harness: harnessRun, registry, setModels: (given) => (models = given), phase: (words) => void said.push(words), stillHolds, ...moreRun }, deps, claim);
       return { claim, spec: entry.spec };
     },
   };
