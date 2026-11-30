@@ -394,10 +394,20 @@ test("destination repository rebind and later source sync retain original tools 
   const repository = destinationPreparation(x.store, 'agent-1', { env: () => ({}), boxes: () => [],
     check: async () => ({ warnings: [], stamp: {} }), projectExecution: async () => ({ storage: 'local', isolation: 'process' }) });
   for (const disallowedTools of [['mcp__*'], 'Bash, mcp__*', ['mcp__github__GITHUB_GET_REPOSITORY_CONTENT']]) {
-    const denied = await repository.additions({ source: { runtime: 'claude-code' }, configuration: { permissions: { disallowedTools } } });
+    const denied = await repository.additions({ source: { runtime: 'claude-code' }, configuration: { tools: [], permissions: { disallowedTools } } });
     assert.equal(denied.blockers?.[0].code, 'tool_selection', 'a verified repository connection cannot bypass the source deny');
   }
-  const allowed = await repository.additions({ source: { runtime: 'claude-code' }, configuration: { permissions: { disallowedTools: ['mcp__docs__*'] } } });
+  const aliasedSource = { name: 'github-src', transport: 'http', url: row.url, credentials: [],
+    selection: { dialect: 'claude', allow: null, deny: ['mcp__github-src__GITHUB_GET_REPOSITORY_CONTENT'] }, resources: [] };
+  for (const selected of [true, false]) {
+    await x.store.settings.put('source-sync.tool-selection.agent-1', { selection: { snapshot: 'a'.repeat(64),
+      source_tools: [{ name: aliasedSource.name, selected }], added_tools: [] } });
+    const aliased = await repository.additions({ source: { runtime: 'claude-code' }, configuration: {
+      tools: [aliasedSource], permissions: { disallowedTools: aliasedSource.selection.deny } } });
+    assert.equal(aliased.blockers?.[0].code, 'tool_selection', 'repository aliases cannot restore denied or deselected source operations');
+  }
+  await x.store.settings.remove('source-sync.tool-selection.agent-1');
+  const allowed = await repository.additions({ source: { runtime: 'claude-code' }, configuration: { tools: [], permissions: { disallowedTools: ['mcp__docs__*'] } } });
   assert.deepEqual(allowed.tools, ['mcp:github/GITHUB_GET_REPOSITORY_CONTENT']);
   await x.push(snapshot('a')); const first = await x.sync.move('agent-1');
   const key = 'mcp:github/GITHUB_GET_REPOSITORY_CONTENT';
@@ -525,4 +535,48 @@ test('setup cache restoration refuses state drift during persistence and corrupt
     assert.equal((await x.sync.get('agent-1')).sequence, drift === 'source' ? -1 : before.sequence, 'only the concurrent explicit pause changes the cursor');
     assert.equal(x.preparations(), 0, 'cache restoration never prepares or activates execution');
   });
+});
+
+for (const replacing of [false, true]) test(`a ${replacing ? "replacement" : "first"} source account bind cannot overwrite a concurrent accepted choice`, async t => {
+  const { bindSourceTool, sourceToolConnections } = await import('../dist/source-sync/destination.js');
+  const first = await storeOn(t), { store: other } = await storeOn(t, { file: first.file, role: "runner", clock: first.clock });
+  const source = { name: 'docs', transport: 'http', url: 'https://docs.example.test/mcp', credentials: [],
+    selection: { dialect: 'exact', allow: ['read'], deny: [] }, resources: [] };
+  for (const name of ['old', 'accepted', 'late']) await first.store.mcp.put({ name, url: source.url, auth: 'none', sealed: null,
+    tools: [{ name: 'read', input_schema: { type: 'object', properties: {} } }] });
+  if (replacing) await bindSourceTool(first.store, 'agent-1', source, 'old');
+  const entered = Promise.withResolvers(), release = Promise.withResolvers();
+  t.after(() => release.resolve());
+  const get = first.store.settings.get.bind(first.store.settings); let waited = false;
+  const waiting = { ...first.store, settings: { ...first.store.settings, get: async key => {
+    const value = await get(key);
+    if (!waited && key.startsWith('source-sync.tool.agent-1.')) { waited = true; entered.resolve(); await release.promise; }
+    return value;
+  } } };
+  const late = bindSourceTool(waiting, 'agent-1', source, 'late');
+  await entered.promise;
+  await bindSourceTool(other, 'agent-1', source, 'accepted');
+  const rejected = assert.rejects(late, error => error.code === 'precondition_failed');
+  release.resolve(); await rejected;
+  const [status] = await sourceToolConnections(first.store, 'agent-1', { configuration: { tools: [source] } });
+  assert.equal(status.selected, 'accepted');
+});
+
+
+test('a source account rebind refuses malformed previous server identity without changing the record', async t => {
+  const { bindSourceTool } = await import('../dist/source-sync/destination.js');
+  const { store } = await storeOn(t);
+  const source = { name: 'docs', transport: 'http', url: 'https://docs.example.test/mcp', credentials: [],
+    selection: { dialect: 'exact', allow: ['read'], deny: [] }, resources: [] };
+  await store.mcp.put({ name: 'docs', url: source.url, auth: 'none', sealed: null,
+    tools: [{ name: 'read', input_schema: { type: 'object', properties: {} } }] });
+  await bindSourceTool(store, 'agent-1', source, 'docs');
+  const [row] = await store.settings.all({ prefix: 'source-sync.tool.agent-1.' });
+  for (const server of [undefined, null, '', 'bad/name']) {
+    const malformed = { ...row.value, server }; delete malformed.retired;
+    await store.settings.put(row.key, malformed);
+    const before = await store.settings.get(row.key);
+    await assert.rejects(bindSourceTool(store, 'agent-1', source, 'docs'), error => error.code === 'agent_not_runnable');
+    assert.deepEqual(await store.settings.get(row.key), before, 'a malformed prior identity is never extended or replaced');
+  }
 });
