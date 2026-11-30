@@ -1,3 +1,4 @@
+import { sourceSkillKey } from "../native/source-snapshot-types.js";
 // Translate a complete source through the server's actual destination registry. Names, URLs and native permission
 // spellings alone are not authority to grant tools, select an account or weaken a policy.
 import { uuidv7 } from "../ids.js";
@@ -64,6 +65,7 @@ export async function prepareSource(snapshot: SourceSnapshot, deps: SourcePrepar
   if (model.sourceModel !== snapshot.configuration.model || typeof model.model !== "string" || !model.model.trim() || typeof model.harness !== "string" || !model.harness.trim()) {
     refuse("model_mapping", "Resolve this source's actual model and destination harness before moving it.", "configuration.model");
   }
+  if (model.thinking !== snapshot.configuration.thinking) refuse("reasoning_mapping", "Preserve the source reasoning effort exactly before moving this agent.", "configuration.thinking");
   keep(model);
   const external: string[] = [];
   for (const requirement of snapshot.configuration.tools) {
@@ -89,7 +91,7 @@ export async function prepareSource(snapshot: SourceSnapshot, deps: SourcePrepar
   for (const skill of snapshot.skills) {
     const entry = snapshot.entries.find(item => item.path === `${skill.path}/SKILL.md` && item.type === "file");
     if (!entry?.sha256) refuse("skill_missing", `Sync the complete authored skill ${JSON.stringify(skill.name)}.`, skill.path);
-    try { skills[`${skill.name}/SKILL.md`] = decoder.decode(Buffer.from(snapshot.blobs[entry.sha256]!, "base64")); }
+    try { skills[`${sourceSkillKey(skill)}/SKILL.md`] = decoder.decode(Buffer.from(snapshot.blobs[entry.sha256]!, "base64")); }
     catch { refuse("skill_encoding", `The authored skill ${JSON.stringify(skill.name)} needs a UTF-8 SKILL.md.`, `${skill.path}/SKILL.md`); }
   }
   if (policy.toolSettings) {

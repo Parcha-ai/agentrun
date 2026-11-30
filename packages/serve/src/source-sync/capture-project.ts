@@ -1,3 +1,4 @@
+import { sourceSkillKey } from "../native/source-snapshot-types.js";
 // Capture only a managed project's settled durable Workspace. Source authority/configuration never comes from the
 // task's files. The lifecycle holds its strict drain across this entire read and publishes under its claim/CAS.
 import { createHash } from "node:crypto";
@@ -111,7 +112,7 @@ function sourcePath(snapshot: SourceSnapshot, entry: SourceSnapshotEntry): strin
   if (entry.role === "project") return entry.path === "project" ? "" : entry.path.slice("project/".length);
   if (entry.role === "skill") {
     const skill = snapshot.skills.find(skill => contains(skill.path, entry.path));
-    if (skill) return `.agents/skills/${skill.name}${entry.path.slice(skill.path.length)}`;
+    if (skill) return `.agents/skills/${sourceSkillKey(skill)}${entry.path.slice(skill.path.length)}`;
   }
   return undefined;
 }
@@ -137,7 +138,7 @@ export async function captureProject(options: ProjectCaptureOptions): Promise<So
   // Named skills keep their whole asset directory; standalone owned companions keep only their exact paths.
   const ownedSkillFiles = baseline.entries.filter(entry => entry.role === "project" && entry.type === "file" && entry.path.startsWith("project/.agents/skills/"))
     .map(entry => entry.path.slice("project/".length));
-  const retainedSkills = [...new Set([...baseline.skills.map(skill => `.agents/skills/${skill.name}`), ...ownedSkillFiles,
+  const retainedSkills = [...new Set([...baseline.skills.map(skill => `.agents/skills/${sourceSkillKey(skill)}`), ...ownedSkillFiles,
     ...ownedSkillFiles.filter(path => path.endsWith("/SKILL.md") && path !== ".agents/skills/SKILL.md").map(path => path.slice(0, -9))])];
   let git: ProjectGitCapture | undefined;
   if (gitEntry || baseline.project.git) {
@@ -157,8 +158,8 @@ export async function captureProject(options: ProjectCaptureOptions): Promise<So
     signal?.throwIfAborted();
     if (credentialPath(entry.path) || options.secretValues?.some(value => value && entry.path.includes(value))) throw new ProjectCaptureRefusal("prerequisite", "Credential-bearing project paths must remain outside the durable source checkpoint.");
     if (entry.bytes > cap.fileBytes || expanded + entry.bytes > cap.bytes) throw new ProjectCaptureRefusal("limit", "The project checkpoint exceeds its byte limits.");
-    const skill = baseline.skills.find(skill => contains(`.agents/skills/${skill.name}`, entry.path));
-    const path = skill ? `${skill.path}${entry.path.slice(`.agents/skills/${skill.name}`.length)}` : `project${entry.path ? `/${entry.path}` : ""}`;
+    const skill = baseline.skills.find(skill => contains(`.agents/skills/${sourceSkillKey(skill)}`, entry.path));
+    const path = skill ? `${skill.path}${entry.path.slice(`.agents/skills/${sourceSkillKey(skill)}`.length)}` : `project${entry.path ? `/${entry.path}` : ""}`;
     const target: SourceSnapshotEntry = { path, role: skill ? "skill" : "project", type: entry.type, mode: entry.mode, bytes: entry.bytes };
     if (entry.type === "file") {
       const body = await work.read(entry.path, { length: entry.bytes + 1 }); signal?.throwIfAborted();

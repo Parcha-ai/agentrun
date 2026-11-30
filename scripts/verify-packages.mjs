@@ -449,6 +449,7 @@ import { execFileSync } from 'node:child_process';
 import * as serve from '@parcha/agentrun-serve';
 import * as serveHarness from '@parcha/agentrun-serve/harness';
 import * as serveConformance from '@parcha/agentrun-serve/conformance';
+import { deploymentSource } from '@parcha/agentrun-serve/deployment-source';
 import * as acp from '@parcha/agentrun-harness-acp';
 import * as acpFacts from '@parcha/agentrun-harness-acp/facts';
 import * as acpTesting from '@parcha/agentrun-harness-acp/testing';
@@ -476,6 +477,7 @@ assert.equal((await judge({label:'check',kind:'judge',state:{ok:true},questions:
 assert.equal(typeof authorWorkflow,'function');
 assert.ok(browser.BROWSER_TOOLS.length>0); assert.equal(typeof browserDurable.createBrowserExtension,'function'); assert.equal(typeof browserTesting.FakeBackend,'function'); assert.equal(typeof browserCdp.cdpProvider,'function');
 assert.ok(loadAuthorReference('language').includes(authorContract()));
+{ await assert.rejects(deploymentSource({ project: '', runtime: 'pi' }), error => error.code === 'source_unavailable'); assert.ok((await readFile(join(process.cwd(),'node_modules','@parcha','agentrun-serve','dist','native','source-posix.py'))).length > 0, 'the install carries its descriptor reader'); }
 { assert.equal(typeof serve.startServe,'function'); const servePkg=join(process.cwd(),'node_modules','@parcha','agentrun-serve'); assert.ok(JSON.parse(await readFile(join(servePkg,'dist','openapi','agentrun-v2.openapi.json'),'utf8')).openapi,'the install has the contract its build copies, dist/openapi/agentrun-v2.openapi.json'); const caps=await serve.capabilities({}); assert.equal(caps.contract,'agentrun.v2/0'); assert.equal(caps.backend,'local'); assert.deepEqual(caps.models,{source:'providers',route_prefix:null,fast:null,default:null,strong:null,ready:false,needs:'key',priced:null}); assert.deepEqual(caps.harnesses.map((h)=>[h.id,h.default_model]),[['pi',null],['claude-agent',null],['codex',null],['opencode',null]]); assert.equal(serve.ERROR_STATUS.unsupported_here,501); }
 { assert.deepEqual(Object.keys(serveHarness),[],'the harness subpath is types alone: a module that imports it loads nothing of serve'); assert.deepEqual(Object.keys(serveConformance).sort(),['MAX_RESTARTS','createAdapterLoop','registerHarnessConformance','suiteHostTools']); assert.equal(typeof serveConformance.registerHarnessConformance,'function'); assert.equal(typeof serveConformance.suiteHostTools,'function'); assert.equal(typeof serveConformance.createAdapterLoop,'function'); assert.equal(serveConformance.MAX_RESTARTS,5); }
 { assert.equal(typeof acp.acpAdapter,'function'); assert.equal(acpFacts.acpFacts,acp.acpFacts); assert.equal(acp.gooseFacts.id,'goose'); assert.equal(acp.recipeFile('goose').id,'goose','the install reads Goose\\'s recipe from its own recipes/goose.json'); assert.ok(acp.GOOSE_PIN.version,'Goose\\'s pin'); }

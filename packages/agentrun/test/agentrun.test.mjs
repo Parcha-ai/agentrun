@@ -52,6 +52,8 @@ function bare(t) {
   const home = mkdtempSync(join(tmpdir(), "agentrun-npx-"));
   removeAtEnd(home);
   const env = Object.fromEntries(Object.entries(process.env).filter(([name]) => !MODEL_KEYS.includes(name)));
+  // Harness homes must follow this fixture's HOME rather than inspect the caller's configured sessions.
+  for (const name of ["CODEX_HOME", "CLAUDE_CONFIG_DIR", "PI_CODING_AGENT_DIR"]) delete env[name];
   // AGENTRUN_BOXES=none: the server it starts asks no Docker (on by default when the setting is not set).
   return { home, env: { ...env, HOME: home, XDG_CONFIG_HOME: join(home, ".config"), XDG_DATA_HOME: join(home, ".local", "share"), CI: "1", AGENTRUN_BOXES: "none" } };
 }
@@ -1258,13 +1260,18 @@ test("the server's own commands the bin passes on are exactly those the server's
   assert.deepEqual([...start.SERVER_COMMANDS].sort(), [...new Set(own)].sort());
 });
 
-test("the public launcher forwards native discovery without starting a server or asking for a model key", (t) => {
+test("the public launcher flushes large native discovery to a pipe without starting a server or asking for a model key", (t) => {
   const {env}=bare(t);
   const project=mkdtempSync(join(tmpdir(),'agentrun-native-launcher-'));removeAtEnd(project);
   writeFileSync(join(project,'AGENTS.md'),'Keep existing native project instructions.\n');
-  const result=spawnSync(process.execPath,[BIN,'native','discover','--project',project,'--runtime','codex'],{env,encoding:'utf8',timeout:30_000});
+  const profiles=Array.from({length:64},(_,index)=>`profile-${index}-${'x'.repeat(96)}`);
+  mkdirSync(join(env.HOME,'.codex'),{recursive:true});
+  for(const name of profiles)writeFileSync(join(env.HOME,'.codex',`${name}.config.toml`),'model = \"gpt-5.5\"\n');
+  const result=spawnSync(process.execPath,[BIN,'native','discover','--project',project,'--runtime','codex'],{env,encoding:'utf8',timeout:30_000,maxBuffer:4*1024*1024});
   assert.equal(result.status,0,result.stderr);
   const report=JSON.parse(result.stdout);assert.equal(report.targets[0].project,project);assert.equal(report.targets[0].runtime,'codex');
+  assert.ok(Buffer.byteLength(result.stdout)>65_536,'the complete discovery exceeds a pipe buffer');
+  assert.deepEqual(report.targets.filter(target=>target.selector.kind==='profile').map(target=>target.selector.name).sort(),profiles.sort());
   assert.doesNotMatch(result.stderr,/model key|API key|running at/);
 });
 
@@ -1466,4 +1473,23 @@ test("public learning connection verbs reach the local installer while existing 
   assert.equal(api.status, 0, api.stderr);
   assert.match(api.stdout, /corrections/);
   assert.doesNotMatch(api.stdout, /server command/);
+});
+
+test("the public discovery command lists Pi's selected setup without reading authentication or executing extensions", t => {
+  const { env } = bare(t), project = join(env.HOME, "project"), piHome = join(env.HOME, "pi-custom"), bin = join(env.HOME, "bin");
+  for (const path of [project, piHome, bin, join(project, ".agents/skills/check")]) mkdirSync(path, { recursive: true });
+  writeFileSync(join(bin, "pi"), '#!/bin/sh\n[ "$1" = --version ] || exit 91\nprintf "1.5.2\\n"\n', { mode: 0o755 });
+  writeFileSync(join(piHome, "settings.json"), JSON.stringify({ defaultProvider: "openai", defaultModel: "gpt-5.5", defaultProjectTrust: "always" }));
+  writeFileSync(join(piHome, "mcp.json"), JSON.stringify({ mcpServers: { docs: { url: "https://docs.example.invalid/mcp", headers: { Authorization: "Bearer not-a-secret" } } } }));
+  writeFileSync(join(piHome, "auth.json"), 'discovery-must-not-read-auth', { mode: 0o000 });
+  writeFileSync(join(project, ".agents/skills/check/SKILL.md"), "---\nname: check\ndescription: Check inputs.\n---\nCheck inputs.\n");
+  const sourceEnv = { ...env, PI_CODING_AGENT_DIR: piHome, PATH: `${bin}:${env.PATH}` };
+  const result = spawnSync(process.execPath, [BIN, "native", "discover", "--project", project, "--runtime", "pi"], { env: sourceEnv, encoding: "utf8", timeout: 30_000 });
+  assert.equal(result.status, 0, result.stderr);
+  const report = JSON.parse(result.stdout), target = report.targets[0];
+  assert.equal(report.targets.length, 1);
+  assert.deepEqual([target.runtime, target.selector, target.model, target.skills, target.mcp_servers], ["pi", { kind: "project" }, "openai/gpt-5.5", ["check"], ["docs"]]);
+  assert.equal(target.capabilities.launch, false, "source discovery does not advertise a Pi native execution bridge");
+  assert.equal(target.configuration.some(file => file.path.endsWith('/auth.json')), false);
+  assert.doesNotMatch(result.stdout + result.stderr, /not-a-secret|discovery-must-not|running at/);
 });
