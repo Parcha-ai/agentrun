@@ -201,6 +201,67 @@ for (const [where, setUp] of PARKED) {
   });
 }
 
+// A commit already past its wait for a renew (Fence.reviving) when the deadline fires late: on a stalled disk the process
+// is held while a commit is on its way, so it reaches the store after the lease ran out and is refused there, nothing
+// written. The renew keeps the claim, and that commit is written under it: a refused commit would fail the run's Session.
+test("a commit on its way when a late deadline fires, refused on the lease that ran out, is written once the renew keeps the claim", async (t) => {
+  const clock = fakeClock();
+  const opened = await stores({ runners: 1, time: clock.now });
+  const record = recorder();
+  const renews = [];
+  const held = gate();
+  const base = runnerStore(opened.runners[0], record, renews, async (options) => {
+    if (options?.revive) await held.pass();
+  });
+  // The next commit to reach the store waits here once (`next`), then goes on; what the store answered it is in `answers`.
+  const inFlight = { next: undefined, answers: [] };
+  const store = {
+    ...base,
+    journal(claim) {
+      const journal = base.journal(claim);
+      return new Proxy(journal, {
+        get(target, property) {
+          const value = Reflect.get(target, property, target);
+          if (property !== "commit") return typeof value === "function" ? value.bind(target) : value;
+          return async (...args) => {
+            const wait = inFlight.next;
+            inFlight.next = undefined;
+            await wait?.pass();
+            try {
+              const result = await value.apply(target, args);
+              if (wait) inFlight.answers.push("stored");
+              return result;
+            } catch (error) {
+              if (wait) inFlight.answers.push(error.name);
+              throw error;
+            }
+          };
+        },
+      });
+    },
+  };
+  const { faux, events, claimedUntil } = await claimed(t, store, opened, record, clock);
+
+  const commit = gate();
+  inFlight.next = commit;
+  await commit.entered;
+  // The deadline fires late while that commit is on its way; its renew goes out and is slow to answer.
+  clock.advance(claimedUntil - MARGIN_MS + LATE_MS - clock.now());
+  await held.entered;
+  commit.open();
+  await until(() => inFlight.answers.length > 0, "the store answers the commit on its way", WAIT_MS);
+  assert.deepEqual(inFlight.answers, ["Fenced"], "the store refused it: its lease ran out");
+  const before = record.commits.length;
+  held.open();
+  const loop = faux.loops[0];
+  await until(() => lost(events).length + revived(events).length + loop.commitErrors.length > 0, "the renew is answered, or the loop is told of a refused commit", WAIT_MS);
+  assert.deepEqual(loop.commitErrors.map((error) => error.name), [], "the commit on its way was written under the kept claim, never refused to the loop");
+  assert.deepEqual(lost(events), [], "the claim is kept");
+  await until(() => record.commits.length > before + 1, "the loop commits on under the kept claim", WAIT_MS);
+  assert.deepEqual(events.filter((event) => event.type === "error"), []);
+  assert.equal((await opened.server.runs.get("run-1")).epoch, 1, "the run is still at the claim's epoch");
+});
+
 test("a late deadline whose renew fails (a busy store) loses the claim as before", async (t) => {
   const clock = fakeClock();
   const opened = await stores({ runners: 1, time: clock.now });
