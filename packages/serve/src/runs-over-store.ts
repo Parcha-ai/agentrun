@@ -1,5 +1,6 @@
 import { sourceToolRunGuards } from "./source-sync/destination.js";
 import { toolSelectionRunGuards } from "./source-sync/tool-selection.js";
+import { repositoryRunGuards } from "./source-sync/repository.js";
 import { reconcileProjectCheckpoints } from "./source-sync/checkpoints.js";
 import { requireSavedProject } from "./source-sync/checkpoint-gate.js";
 import type { SourceIOReceipt } from "./source-sync/io.js";
@@ -702,7 +703,7 @@ export async function startRun(store: Store, deps: StartDeps, entry: AgentEntry,
   if ((entry.revision?.body as {cli_learning?:unknown})?.cli_learning) throw new ApiError("agent_not_runnable", "Start the next prompt in your existing CLI session. AgentRun records its learning; it does not launch this connection.");
   if ((entry.revision?.body as {sdk?:unknown})?.sdk) throw new ApiError("agent_not_runnable", "This agent runs in your backend SDK. Start it through its SDK learning wrapper; AgentRun does not launch its tools or credentials.");
   const { launch, revision } = await prepareLaunch(deps, entry, body, { ...(trigger ? { trigger } : {}), capped, ...(from ? { from } : {}), ...(title !== undefined ? { title } : {}), ...(keys ? { keys } : {}) });
-  const repositoryGuards = sourceSyncOf(revision.body) ? await toolSelectionRunGuards(store, entry.agent.id, revision.body) : [];
+  const repositoryGuards = sourceSyncOf(revision.body) ? [...await repositoryRunGuards(store, entry.agent.id, revision.body), ...await toolSelectionRunGuards(store, entry.agent.id, revision.body)] : [];
   const source = sourceSyncOf(revision.body);
   if (source && !deps.sourceSnapshot) throw new ApiError("agent_not_runnable", "Verify this source's current account requirements before starting a run.");
   const sourceTools = source ? await sourceToolRunGuards(store, entry.agent.id, revision.body, entry.revision?.body,

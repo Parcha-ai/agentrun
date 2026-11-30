@@ -44,6 +44,25 @@ __all__ = [
     "ApplyTemplateResponseObject2WebhookSecretsItem",
     "ArchiveAgentResponse",
     "ArchiveRunResponse",
+    "BindSourceRepositoryBody",
+    "BindSourceRepositoryBodyObject1",
+    "BindSourceRepositoryBodyObject2",
+    "BindSourceRepositoryBodyObject3",
+    "BindSourceRepositoryResponse",
+    "BindSourceRepositoryResponseBlockersItem",
+    "BindSourceRepositoryResponseConnection",
+    "BindSourceRepositoryResponseExclusionsItem1",
+    "BindSourceRepositoryResponseExclusionsItem2",
+    "BindSourceRepositoryResponseProjectIssuesItem1",
+    "BindSourceRepositoryResponseProjectIssuesItem2",
+    "BindSourceRepositoryResponseRepository",
+    "BindSourceRepositoryResponseToolConnectionsItem",
+    "BindSourceRepositoryResponseToolConnectionsItemCandidatesItem",
+    "BindSourceRepositoryResponseToolConnectionsItemRequirement",
+    "BindSourceRepositoryResponseToolConnectionsItemRequirementSelection",
+    "BindSourceRepositoryResponseToolSelection",
+    "BindSourceRepositoryResponseToolSelectionSourceToolsItem",
+    "BindSourceRepositoryResponseToolSelectionSourceToolsItemAvailableToolsItem",
     "BindSourceToolBody",
     "BindSourceToolBodyEquivalent",
     "BindSourceToolResponse",
@@ -53,6 +72,7 @@ __all__ = [
     "BindSourceToolResponseExclusionsItem2",
     "BindSourceToolResponseProjectIssuesItem1",
     "BindSourceToolResponseProjectIssuesItem2",
+    "BindSourceToolResponseRepository",
     "BindSourceToolResponseToolConnectionsItem",
     "BindSourceToolResponseToolConnectionsItemCandidatesItem",
     "BindSourceToolResponseToolConnectionsItemRequirement",
@@ -88,6 +108,7 @@ __all__ = [
     "CapabilitiesSecrets",
     "CapabilitiesServer",
     "CapabilitiesSourceDeployment",
+    "CapabilitiesSourceDeploymentRepository",
     "CapabilitiesStoreSchema",
     "CapabilitiesSwitchesValue",
     "CapabilitiesToolsItem",
@@ -558,6 +579,7 @@ __all__ = [
     "GetSourceSyncResponseExclusionsItem2",
     "GetSourceSyncResponseProjectIssuesItem1",
     "GetSourceSyncResponseProjectIssuesItem2",
+    "GetSourceSyncResponseRepository",
     "GetSourceSyncResponseToolConnectionsItem",
     "GetSourceSyncResponseToolConnectionsItemCandidatesItem",
     "GetSourceSyncResponseToolConnectionsItemRequirement",
@@ -604,6 +626,7 @@ __all__ = [
     "GetTemplateResponseTemplateMcpItemToolsItem",
     "GetTemplateResponseTemplateMcpItemToolsItemFile",
     "GetTemplateResponseTemplateMcpItemToolsItemPinValue",
+    "GetTemplateResponseTemplateMcpItemToolsItemPinValue2",
     "GetTemplateResponseTemplateModel",
     "GetTemplateResponseTemplateModelChoicesItem",
     "GetTemplateResponseTemplateModelTiersHere",
@@ -719,6 +742,7 @@ __all__ = [
     "ImportTemplateResponseTemplateMcpItemToolsItem",
     "ImportTemplateResponseTemplateMcpItemToolsItemFile",
     "ImportTemplateResponseTemplateMcpItemToolsItemPinValue",
+    "ImportTemplateResponseTemplateMcpItemToolsItemPinValue2",
     "ImportTemplateResponseTemplateModel",
     "ImportTemplateResponseTemplateModelChoicesItem",
     "ImportTemplateResponseTemplateModelTiersHere",
@@ -872,6 +896,7 @@ __all__ = [
     "ListTemplatesResponseTemplatesItemMcpItemToolsItem",
     "ListTemplatesResponseTemplatesItemMcpItemToolsItemFile",
     "ListTemplatesResponseTemplatesItemMcpItemToolsItemPinValue",
+    "ListTemplatesResponseTemplatesItemMcpItemToolsItemPinValue2",
     "ListTemplatesResponseTemplatesItemModel",
     "ListTemplatesResponseTemplatesItemModelChoicesItem",
     "ListTemplatesResponseTemplatesItemModelTiersHere",
@@ -946,6 +971,7 @@ __all__ = [
     "MoveSourceAgentResponseSourceExclusionsItem2",
     "MoveSourceAgentResponseSourceProjectIssuesItem1",
     "MoveSourceAgentResponseSourceProjectIssuesItem2",
+    "MoveSourceAgentResponseSourceRepository",
     "MoveSourceAgentResponseSourceToolConnectionsItem",
     "MoveSourceAgentResponseSourceToolConnectionsItemCandidatesItem",
     "MoveSourceAgentResponseSourceToolConnectionsItemRequirement",
@@ -1057,6 +1083,7 @@ __all__ = [
     "ResolveSourceSyncResponseSourceExclusionsItem2",
     "ResolveSourceSyncResponseSourceProjectIssuesItem1",
     "ResolveSourceSyncResponseSourceProjectIssuesItem2",
+    "ResolveSourceSyncResponseSourceRepository",
     "ResolveSourceSyncResponseSourceToolConnectionsItem",
     "ResolveSourceSyncResponseSourceToolConnectionsItemCandidatesItem",
     "ResolveSourceSyncResponseSourceToolConnectionsItemRequirement",
@@ -1088,6 +1115,7 @@ __all__ = [
     "ReviewSourceProjectResponseExclusionsItem2",
     "ReviewSourceProjectResponseProjectIssuesItem1",
     "ReviewSourceProjectResponseProjectIssuesItem2",
+    "ReviewSourceProjectResponseRepository",
     "ReviewSourceProjectResponseToolConnectionsItem",
     "ReviewSourceProjectResponseToolConnectionsItemCandidatesItem",
     "ReviewSourceProjectResponseToolConnectionsItemRequirement",
@@ -1272,6 +1300,7 @@ __all__ = [
     "SetSourceNativeExclusionsResponseExclusionsItem2",
     "SetSourceNativeExclusionsResponseProjectIssuesItem1",
     "SetSourceNativeExclusionsResponseProjectIssuesItem2",
+    "SetSourceNativeExclusionsResponseRepository",
     "SetSourceNativeExclusionsResponseToolConnectionsItem",
     "SetSourceNativeExclusionsResponseToolConnectionsItemCandidatesItem",
     "SetSourceNativeExclusionsResponseToolConnectionsItemRequirement",
@@ -1287,6 +1316,7 @@ __all__ = [
     "SetSourceSyncResponseExclusionsItem2",
     "SetSourceSyncResponseProjectIssuesItem1",
     "SetSourceSyncResponseProjectIssuesItem2",
+    "SetSourceSyncResponseRepository",
     "SetSourceSyncResponseToolConnectionsItem",
     "SetSourceSyncResponseToolConnectionsItemCandidatesItem",
     "SetSourceSyncResponseToolConnectionsItemRequirement",
@@ -1303,6 +1333,7 @@ __all__ = [
     "SetSourceToolSelectionResponseExclusionsItem2",
     "SetSourceToolSelectionResponseProjectIssuesItem1",
     "SetSourceToolSelectionResponseProjectIssuesItem2",
+    "SetSourceToolSelectionResponseRepository",
     "SetSourceToolSelectionResponseToolConnectionsItem",
     "SetSourceToolSelectionResponseToolConnectionsItemCandidatesItem",
     "SetSourceToolSelectionResponseToolConnectionsItemRequirement",
@@ -1498,6 +1529,178 @@ __all__ = [
 ArchiveAgentResponse: TypeAlias = "dict[str, Any]"
 
 
+BindSourceRepositoryBody: TypeAlias = "BindSourceRepositoryBodyObject1 | BindSourceRepositoryBodyObject2 | BindSourceRepositoryBodyObject3"
+
+
+class BindSourceRepositoryBodyObject1(TypedDict):
+    snapshot: str
+    revision: str
+    pending: Literal[True]
+
+
+class BindSourceRepositoryBodyObject2(TypedDict):
+    snapshot: str
+    revision: str
+    remove: Literal[True]
+
+
+class BindSourceRepositoryBodyObject3(TypedDict):
+    snapshot: str
+    revision: str
+    server: str
+    owner: str
+    repo: str
+    ref: str
+
+
+class _BindSourceRepositoryResponseRequired(TypedDict):
+    enabled: bool
+    moved: bool
+    state: Literal["needs_connection", "paused", "syncing", "needs_attention", "ready", "moved", "conflict"]
+    blockers: list[BindSourceRepositoryResponseBlockersItem]
+
+
+class BindSourceRepositoryResponse(_BindSourceRepositoryResponseRequired, total=False):
+    tool_selection: BindSourceRepositoryResponseToolSelection
+    repository: BindSourceRepositoryResponseRepository
+    project_issues: list[BindSourceRepositoryResponseProjectIssuesItem1 | BindSourceRepositoryResponseProjectIssuesItem2]
+    snapshot: str
+    scope: Literal["setup", "project"]
+    exclusions: list[BindSourceRepositoryResponseExclusionsItem1 | BindSourceRepositoryResponseExclusionsItem2]
+    current_snapshot: str
+    current_project: str
+    connection: BindSourceRepositoryResponseConnection
+    files: int
+    bytes: int
+    skills: int
+    tools: int
+    tool_connections: list[BindSourceRepositoryResponseToolConnectionsItem]
+
+
+class _BindSourceRepositoryResponseToolSelectionRequired(TypedDict):
+    snapshot: str
+    revision: str
+    source_tools: list[BindSourceRepositoryResponseToolSelectionSourceToolsItem]
+    added_tools: list[str]
+
+
+class BindSourceRepositoryResponseToolSelection(_BindSourceRepositoryResponseToolSelectionRequired, total=False):
+    native_exclusions: list[Literal["subagents"]]
+    catalog_digest: str
+
+
+class _BindSourceRepositoryResponseToolSelectionSourceToolsItemRequired(TypedDict):
+    name: str
+    selected: bool
+
+
+class BindSourceRepositoryResponseToolSelectionSourceToolsItem(_BindSourceRepositoryResponseToolSelectionSourceToolsItemRequired, total=False):
+    tools: list[str]
+    available_tools: list[BindSourceRepositoryResponseToolSelectionSourceToolsItemAvailableToolsItem]
+
+
+class _BindSourceRepositoryResponseToolSelectionSourceToolsItemAvailableToolsItemRequired(TypedDict):
+    name: str
+
+
+class BindSourceRepositoryResponseToolSelectionSourceToolsItemAvailableToolsItem(_BindSourceRepositoryResponseToolSelectionSourceToolsItemAvailableToolsItemRequired, total=False):
+    description: str
+
+
+class _BindSourceRepositoryResponseRepositoryRequired(TypedDict):
+    provider: Literal["github"]
+    access: Literal["read"]
+    state: Literal["pending", "ready", "needs_attention"]
+
+
+class BindSourceRepositoryResponseRepository(_BindSourceRepositoryResponseRepositoryRequired, total=False):
+    server: str
+    owner: str
+    repo: str
+    ref: str
+
+
+class _BindSourceRepositoryResponseProjectIssuesItem1Required(TypedDict):
+    run_id: str
+    entry_id: int
+    status: Literal["pending", "conflict", "uncertain"]
+
+
+class BindSourceRepositoryResponseProjectIssuesItem1(_BindSourceRepositoryResponseProjectIssuesItem1Required, total=False):
+    reason: str
+
+
+class _BindSourceRepositoryResponseProjectIssuesItem2Required(TypedDict):
+    run_id: str
+    entry_id: None
+    attempt_epoch: int
+    status: Literal["pending", "conflict", "uncertain"]
+
+
+class BindSourceRepositoryResponseProjectIssuesItem2(_BindSourceRepositoryResponseProjectIssuesItem2Required, total=False):
+    reason: str
+
+
+class _BindSourceRepositoryResponseBlockersItemRequired(TypedDict):
+    code: str
+    message: str
+
+
+class BindSourceRepositoryResponseBlockersItem(_BindSourceRepositoryResponseBlockersItemRequired, total=False):
+    path: str
+
+
+class BindSourceRepositoryResponseExclusionsItem1(TypedDict):
+    kind: Literal["native", "tool"]
+    name: str
+
+
+class BindSourceRepositoryResponseExclusionsItem2(TypedDict):
+    kind: Literal["skill"]
+    name: str
+    source: str
+
+
+class BindSourceRepositoryResponseConnection(TypedDict):
+    connector_id: str
+    target_id: str
+
+
+class _BindSourceRepositoryResponseToolConnectionsItemRequired(TypedDict):
+    name: str
+    ready: bool
+    candidates: list[BindSourceRepositoryResponseToolConnectionsItemCandidatesItem]
+
+
+class BindSourceRepositoryResponseToolConnectionsItem(_BindSourceRepositoryResponseToolConnectionsItemRequired, total=False):
+    requirement: BindSourceRepositoryResponseToolConnectionsItemRequirement
+    requirement_digest: str
+    selected: str
+
+
+class _BindSourceRepositoryResponseToolConnectionsItemRequirementRequired(TypedDict):
+    name: str
+    transport: Literal["http", "stdio"]
+    credentials: list[str]
+
+
+class BindSourceRepositoryResponseToolConnectionsItemRequirement(_BindSourceRepositoryResponseToolConnectionsItemRequirementRequired, total=False):
+    url: str
+    selection: BindSourceRepositoryResponseToolConnectionsItemRequirementSelection
+    resources: list[Literal["list", "templates", "read"]]
+
+
+class BindSourceRepositoryResponseToolConnectionsItemRequirementSelection(TypedDict):
+    dialect: Literal["exact", "claude"]
+    allow: list[str] | None
+    deny: list[str]
+
+
+class BindSourceRepositoryResponseToolConnectionsItemCandidatesItem(TypedDict):
+    name: str
+    auth: str
+
+
 class _BindSourceToolBodyRequired(TypedDict):
     tool: str
     server: str
@@ -1523,6 +1726,7 @@ class _BindSourceToolResponseRequired(TypedDict):
 
 class BindSourceToolResponse(_BindSourceToolResponseRequired, total=False):
     tool_selection: BindSourceToolResponseToolSelection
+    repository: BindSourceToolResponseRepository
     project_issues: list[BindSourceToolResponseProjectIssuesItem1 | BindSourceToolResponseProjectIssuesItem2]
     snapshot: str
     scope: Literal["setup", "project"]
@@ -1565,6 +1769,19 @@ class _BindSourceToolResponseToolSelectionSourceToolsItemAvailableToolsItemRequi
 
 class BindSourceToolResponseToolSelectionSourceToolsItemAvailableToolsItem(_BindSourceToolResponseToolSelectionSourceToolsItemAvailableToolsItemRequired, total=False):
     description: str
+
+
+class _BindSourceToolResponseRepositoryRequired(TypedDict):
+    provider: Literal["github"]
+    access: Literal["read"]
+    state: Literal["pending", "ready", "needs_attention"]
+
+
+class BindSourceToolResponseRepository(_BindSourceToolResponseRepositoryRequired, total=False):
+    server: str
+    owner: str
+    repo: str
+    ref: str
 
 
 class _BindSourceToolResponseProjectIssuesItem1Required(TypedDict):
@@ -2894,6 +3111,7 @@ class _GetSourceSyncResponseRequired(TypedDict):
 
 class GetSourceSyncResponse(_GetSourceSyncResponseRequired, total=False):
     tool_selection: GetSourceSyncResponseToolSelection
+    repository: GetSourceSyncResponseRepository
     project_issues: list[GetSourceSyncResponseProjectIssuesItem1 | GetSourceSyncResponseProjectIssuesItem2]
     snapshot: str
     scope: Literal["setup", "project"]
@@ -2936,6 +3154,19 @@ class _GetSourceSyncResponseToolSelectionSourceToolsItemAvailableToolsItemRequir
 
 class GetSourceSyncResponseToolSelectionSourceToolsItemAvailableToolsItem(_GetSourceSyncResponseToolSelectionSourceToolsItemAvailableToolsItemRequired, total=False):
     description: str
+
+
+class _GetSourceSyncResponseRepositoryRequired(TypedDict):
+    provider: Literal["github"]
+    access: Literal["read"]
+    state: Literal["pending", "ready", "needs_attention"]
+
+
+class GetSourceSyncResponseRepository(_GetSourceSyncResponseRepositoryRequired, total=False):
+    server: str
+    owner: str
+    repo: str
+    ref: str
 
 
 class _GetSourceSyncResponseProjectIssuesItem1Required(TypedDict):
@@ -3479,6 +3710,7 @@ class _MoveSourceAgentResponseSourceRequired(TypedDict):
 
 class MoveSourceAgentResponseSource(_MoveSourceAgentResponseSourceRequired, total=False):
     tool_selection: MoveSourceAgentResponseSourceToolSelection
+    repository: MoveSourceAgentResponseSourceRepository
     project_issues: list[MoveSourceAgentResponseSourceProjectIssuesItem1 | MoveSourceAgentResponseSourceProjectIssuesItem2]
     snapshot: str
     scope: Literal["setup", "project"]
@@ -3521,6 +3753,19 @@ class _MoveSourceAgentResponseSourceToolSelectionSourceToolsItemAvailableToolsIt
 
 class MoveSourceAgentResponseSourceToolSelectionSourceToolsItemAvailableToolsItem(_MoveSourceAgentResponseSourceToolSelectionSourceToolsItemAvailableToolsItemRequired, total=False):
     description: str
+
+
+class _MoveSourceAgentResponseSourceRepositoryRequired(TypedDict):
+    provider: Literal["github"]
+    access: Literal["read"]
+    state: Literal["pending", "ready", "needs_attention"]
+
+
+class MoveSourceAgentResponseSourceRepository(_MoveSourceAgentResponseSourceRepositoryRequired, total=False):
+    server: str
+    owner: str
+    repo: str
+    ref: str
 
 
 class _MoveSourceAgentResponseSourceProjectIssuesItem1Required(TypedDict):
@@ -3653,6 +3898,7 @@ class _ResolveSourceSyncResponseSourceRequired(TypedDict):
 
 class ResolveSourceSyncResponseSource(_ResolveSourceSyncResponseSourceRequired, total=False):
     tool_selection: ResolveSourceSyncResponseSourceToolSelection
+    repository: ResolveSourceSyncResponseSourceRepository
     project_issues: list[ResolveSourceSyncResponseSourceProjectIssuesItem1 | ResolveSourceSyncResponseSourceProjectIssuesItem2]
     snapshot: str
     scope: Literal["setup", "project"]
@@ -3695,6 +3941,19 @@ class _ResolveSourceSyncResponseSourceToolSelectionSourceToolsItemAvailableTools
 
 class ResolveSourceSyncResponseSourceToolSelectionSourceToolsItemAvailableToolsItem(_ResolveSourceSyncResponseSourceToolSelectionSourceToolsItemAvailableToolsItemRequired, total=False):
     description: str
+
+
+class _ResolveSourceSyncResponseSourceRepositoryRequired(TypedDict):
+    provider: Literal["github"]
+    access: Literal["read"]
+    state: Literal["pending", "ready", "needs_attention"]
+
+
+class ResolveSourceSyncResponseSourceRepository(_ResolveSourceSyncResponseSourceRepositoryRequired, total=False):
+    server: str
+    owner: str
+    repo: str
+    ref: str
 
 
 class _ResolveSourceSyncResponseSourceProjectIssuesItem1Required(TypedDict):
@@ -3812,6 +4071,7 @@ class _ReviewSourceProjectResponseRequired(TypedDict):
 
 class ReviewSourceProjectResponse(_ReviewSourceProjectResponseRequired, total=False):
     tool_selection: ReviewSourceProjectResponseToolSelection
+    repository: ReviewSourceProjectResponseRepository
     project_issues: list[ReviewSourceProjectResponseProjectIssuesItem1 | ReviewSourceProjectResponseProjectIssuesItem2]
     snapshot: str
     scope: Literal["setup", "project"]
@@ -3854,6 +4114,19 @@ class _ReviewSourceProjectResponseToolSelectionSourceToolsItemAvailableToolsItem
 
 class ReviewSourceProjectResponseToolSelectionSourceToolsItemAvailableToolsItem(_ReviewSourceProjectResponseToolSelectionSourceToolsItemAvailableToolsItemRequired, total=False):
     description: str
+
+
+class _ReviewSourceProjectResponseRepositoryRequired(TypedDict):
+    provider: Literal["github"]
+    access: Literal["read"]
+    state: Literal["pending", "ready", "needs_attention"]
+
+
+class ReviewSourceProjectResponseRepository(_ReviewSourceProjectResponseRepositoryRequired, total=False):
+    server: str
+    owner: str
+    repo: str
+    ref: str
 
 
 class _ReviewSourceProjectResponseProjectIssuesItem1Required(TypedDict):
@@ -4367,6 +4640,7 @@ class _SetSourceNativeExclusionsResponseRequired(TypedDict):
 
 class SetSourceNativeExclusionsResponse(_SetSourceNativeExclusionsResponseRequired, total=False):
     tool_selection: SetSourceNativeExclusionsResponseToolSelection
+    repository: SetSourceNativeExclusionsResponseRepository
     project_issues: list[SetSourceNativeExclusionsResponseProjectIssuesItem1 | SetSourceNativeExclusionsResponseProjectIssuesItem2]
     snapshot: str
     scope: Literal["setup", "project"]
@@ -4409,6 +4683,19 @@ class _SetSourceNativeExclusionsResponseToolSelectionSourceToolsItemAvailableToo
 
 class SetSourceNativeExclusionsResponseToolSelectionSourceToolsItemAvailableToolsItem(_SetSourceNativeExclusionsResponseToolSelectionSourceToolsItemAvailableToolsItemRequired, total=False):
     description: str
+
+
+class _SetSourceNativeExclusionsResponseRepositoryRequired(TypedDict):
+    provider: Literal["github"]
+    access: Literal["read"]
+    state: Literal["pending", "ready", "needs_attention"]
+
+
+class SetSourceNativeExclusionsResponseRepository(_SetSourceNativeExclusionsResponseRepositoryRequired, total=False):
+    server: str
+    owner: str
+    repo: str
+    ref: str
 
 
 class _SetSourceNativeExclusionsResponseProjectIssuesItem1Required(TypedDict):
@@ -4505,6 +4792,7 @@ class _SetSourceSyncResponseRequired(TypedDict):
 
 class SetSourceSyncResponse(_SetSourceSyncResponseRequired, total=False):
     tool_selection: SetSourceSyncResponseToolSelection
+    repository: SetSourceSyncResponseRepository
     project_issues: list[SetSourceSyncResponseProjectIssuesItem1 | SetSourceSyncResponseProjectIssuesItem2]
     snapshot: str
     scope: Literal["setup", "project"]
@@ -4547,6 +4835,19 @@ class _SetSourceSyncResponseToolSelectionSourceToolsItemAvailableToolsItemRequir
 
 class SetSourceSyncResponseToolSelectionSourceToolsItemAvailableToolsItem(_SetSourceSyncResponseToolSelectionSourceToolsItemAvailableToolsItemRequired, total=False):
     description: str
+
+
+class _SetSourceSyncResponseRepositoryRequired(TypedDict):
+    provider: Literal["github"]
+    access: Literal["read"]
+    state: Literal["pending", "ready", "needs_attention"]
+
+
+class SetSourceSyncResponseRepository(_SetSourceSyncResponseRepositoryRequired, total=False):
+    server: str
+    owner: str
+    repo: str
+    ref: str
 
 
 class _SetSourceSyncResponseProjectIssuesItem1Required(TypedDict):
@@ -4659,6 +4960,7 @@ class _SetSourceToolSelectionResponseRequired(TypedDict):
 
 class SetSourceToolSelectionResponse(_SetSourceToolSelectionResponseRequired, total=False):
     tool_selection: SetSourceToolSelectionResponseToolSelection
+    repository: SetSourceToolSelectionResponseRepository
     project_issues: list[SetSourceToolSelectionResponseProjectIssuesItem1 | SetSourceToolSelectionResponseProjectIssuesItem2]
     snapshot: str
     scope: Literal["setup", "project"]
@@ -4701,6 +5003,19 @@ class _SetSourceToolSelectionResponseToolSelectionSourceToolsItemAvailableToolsI
 
 class SetSourceToolSelectionResponseToolSelectionSourceToolsItemAvailableToolsItem(_SetSourceToolSelectionResponseToolSelectionSourceToolsItemAvailableToolsItemRequired, total=False):
     description: str
+
+
+class _SetSourceToolSelectionResponseRepositoryRequired(TypedDict):
+    provider: Literal["github"]
+    access: Literal["read"]
+    state: Literal["pending", "ready", "needs_attention"]
+
+
+class SetSourceToolSelectionResponseRepository(_SetSourceToolSelectionResponseRepositoryRequired, total=False):
+    server: str
+    owner: str
+    repo: str
+    ref: str
 
 
 class _SetSourceToolSelectionResponseProjectIssuesItem1Required(TypedDict):
@@ -10346,6 +10661,13 @@ class CapabilitiesSourceDeployment(_CapabilitiesSourceDeploymentRequired, total=
     setup_restore: Literal[1]
     native_exclusions: list[Literal["apps", "plugins", "image_generation", "cloud_skills", "goals", "web_search", "subagents"]]
     destination_native_exclusions: list[Literal["subagents"]]
+    repository: CapabilitiesSourceDeploymentRepository
+
+
+class CapabilitiesSourceDeploymentRepository(TypedDict):
+    version: Literal[1]
+    provider: Literal["github"]
+    access: Literal["read"]
 
 
 class CapabilitiesSwitchesValue(TypedDict):
@@ -10908,12 +11230,16 @@ class _GetTemplateResponseTemplateMcpItemToolsItemRequired(TypedDict):
 
 
 class GetTemplateResponseTemplateMcpItemToolsItem(_GetTemplateResponseTemplateMcpItemToolsItemRequired, total=False):
-    pin: dict[str, str | float | bool | None | list[str | float | bool | None] | GetTemplateResponseTemplateMcpItemToolsItemPinValue]
+    pin: dict[str, str | float | bool | None | list[str | float | bool | None] | GetTemplateResponseTemplateMcpItemToolsItemPinValue | GetTemplateResponseTemplateMcpItemToolsItemPinValue2]
     file: GetTemplateResponseTemplateMcpItemToolsItemFile
 
 
 class GetTemplateResponseTemplateMcpItemToolsItemPinValue(TypedDict):
     keys: list[str]
+
+
+class GetTemplateResponseTemplateMcpItemToolsItemPinValue2(TypedDict):
+    relative_path: Literal[True]
 
 
 class GetTemplateResponseTemplateMcpItemToolsItemFile(TypedDict):
@@ -11068,12 +11394,16 @@ class _ImportTemplateResponseTemplateMcpItemToolsItemRequired(TypedDict):
 
 
 class ImportTemplateResponseTemplateMcpItemToolsItem(_ImportTemplateResponseTemplateMcpItemToolsItemRequired, total=False):
-    pin: dict[str, str | float | bool | None | list[str | float | bool | None] | ImportTemplateResponseTemplateMcpItemToolsItemPinValue]
+    pin: dict[str, str | float | bool | None | list[str | float | bool | None] | ImportTemplateResponseTemplateMcpItemToolsItemPinValue | ImportTemplateResponseTemplateMcpItemToolsItemPinValue2]
     file: ImportTemplateResponseTemplateMcpItemToolsItemFile
 
 
 class ImportTemplateResponseTemplateMcpItemToolsItemPinValue(TypedDict):
     keys: list[str]
+
+
+class ImportTemplateResponseTemplateMcpItemToolsItemPinValue2(TypedDict):
+    relative_path: Literal[True]
 
 
 class ImportTemplateResponseTemplateMcpItemToolsItemFile(TypedDict):
@@ -11209,12 +11539,16 @@ class _ListTemplatesResponseTemplatesItemMcpItemToolsItemRequired(TypedDict):
 
 
 class ListTemplatesResponseTemplatesItemMcpItemToolsItem(_ListTemplatesResponseTemplatesItemMcpItemToolsItemRequired, total=False):
-    pin: dict[str, str | float | bool | None | list[str | float | bool | None] | ListTemplatesResponseTemplatesItemMcpItemToolsItemPinValue]
+    pin: dict[str, str | float | bool | None | list[str | float | bool | None] | ListTemplatesResponseTemplatesItemMcpItemToolsItemPinValue | ListTemplatesResponseTemplatesItemMcpItemToolsItemPinValue2]
     file: ListTemplatesResponseTemplatesItemMcpItemToolsItemFile
 
 
 class ListTemplatesResponseTemplatesItemMcpItemToolsItemPinValue(TypedDict):
     keys: list[str]
+
+
+class ListTemplatesResponseTemplatesItemMcpItemToolsItemPinValue2(TypedDict):
+    relative_path: Literal[True]
 
 
 class ListTemplatesResponseTemplatesItemMcpItemToolsItemFile(TypedDict):
@@ -13429,6 +13763,7 @@ class GetWrappedResponseSecrets(TypedDict):
 # Each operation as the runtime sends it, by operationId.
 OPERATIONS: dict[str, Operation] = {
     "archiveAgent": Operation(method="POST", path="/agents/{agent_id}/archive", path_params=("agent_id",), multi_segment=(), query=(), headers=(), body=None, answer="json", secret=False, public_fields=(), tagged=False),
+    "bindSourceRepository": Operation(method="POST", path="/agents/{agent_id}/source/repository", path_params=("agent_id",), multi_segment=(), query=(), headers=(), body=OperationBody(required=True, types=("application/json",)), answer="json", secret=False, public_fields=(), tagged=False),
     "bindSourceTool": Operation(method="POST", path="/agents/{agent_id}/source/tools", path_params=("agent_id",), multi_segment=(), query=(), headers=(), body=OperationBody(required=True, types=("application/json",)), answer="json", secret=False, public_fields=(), tagged=False),
     "connectNative": Operation(method="POST", path="/native/connect", path_params=(), multi_segment=(), query=(), headers=(), body=OperationBody(required=True, types=("application/json",)), answer="json", secret=False, public_fields=(), tagged=False),
     "createAgent": Operation(method="POST", path="/agents", path_params=(), multi_segment=(), query=(), headers=("Idempotency-Key",), body=OperationBody(required=True, types=("application/json",)), answer="json", secret=False, public_fields=(), tagged=False),
@@ -13656,6 +13991,10 @@ class AgentsResource(Group):
     def archive(self, agent_id: str, *, timeout: float | None = None) -> ArchiveAgentResponse:
         """Archive the agent: hidden from the lists, kept with its history (POST /agents/{agent_id}/archive)."""
         return self._call("archiveAgent", (agent_id,), None, None, timeout=timeout)
+
+    def bind_source_repository(self, agent_id: str, body: BindSourceRepositoryBody, *, timeout: float | None = None) -> BindSourceRepositoryResponse:
+        """Choose optional read-only repository access separately from the source setup (POST /agents/{agent_id}/source/repository)."""
+        return self._call("bindSourceRepository", (agent_id,), body, None, timeout=timeout)
 
     def bind_source_tool(self, agent_id: str, body: BindSourceToolBody, *, timeout: float | None = None) -> BindSourceToolResponse:
         """Choose the existing destination account for a required source tool (POST /agents/{agent_id}/source/tools)."""

@@ -1,3 +1,4 @@
+import { bindSourceRepository, repositoryChoice, repositoryKey } from "./source-sync/repository.js";
 import { modelsInFlight } from "./in-flight.js";
 import { CALLS_PAGE_ROWS } from "./timeline/index.js";
 import { prepareProjectSkillEdit } from "./source-sync/skill-edits.js";
@@ -760,6 +761,7 @@ export const ROUTES: readonly Route[] = [
   {method:"POST",pattern:/^\/agents\/([^/]+)\/source\/restore$/,name:"restoreSourceSetup"},
   {method:"PATCH",pattern:/^\/agents\/([^/]+)\/source$/,name:"setSourceSync"},
   {method:"POST",pattern:/^\/agents\/([^/]+)\/source\/move$/,name:"moveSourceAgent"},
+  {method:"POST",pattern:/^\/agents\/([^/]+)\/source\/repository$/,name:"bindSourceRepository"},
   {method:"PUT",pattern:/^\/agents\/([^/]+)\/source\/tool-selection$/,name:"setSourceToolSelection"},
   {method:"PUT",pattern:/^\/agents\/([^/]+)\/source\/native-exclusions$/,name:"setSourceNativeExclusions"},
   {method:"POST",pattern:/^\/agents\/([^/]+)\/source\/tools$/,name:"bindSourceTool"},
@@ -3665,7 +3667,7 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
       await forgetRunLearning(store.settings, agentId);
       await rm(join(data, "scratch", agentDirName(agentId)), { recursive: true, force: true });
       // Private source metadata is owned by this exact agent. Prefix siblings with dotted IDs are left alone.
-      for (const key of [`source-sync.agent.${agentId}`, `source-sync.local.${agentId}`, `source-sync.tool-selection.${agentId}`]) await store.settings.remove(key);
+      for (const key of [`source-sync.agent.${agentId}`, `source-sync.local.${agentId}`, `source-sync.tool-selection.${agentId}`, repositoryKey(agentId)]) await store.settings.remove(key);
       for (const prefix of [`source-sync.tool.${agentId}.`, `source-sync.checkpoint.${agentId}.`]) {
         for (const row of await store.settings.all({ prefix })) if (/^[a-f0-9]{64}$/.test(row.key.slice(prefix.length))) await store.settings.remove(row.key);
       }
@@ -6154,6 +6156,34 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
           }
         });
         return send(res, 200, await sources.status(id, updating.options.read));
+      }
+      case "bindSourceRepository": {
+        const body = await bodyOf(req);
+        if (!byOwnerSession(req) && !tokenUsed.has(req)) throw new ApiError("forbidden", "Only the owner or server API token can choose repository access.");
+        if (typeof body.snapshot !== "string" || !/^[a-f0-9]{64}$/.test(body.snapshot) || typeof body.revision !== "string")
+          throw new ApiError("input_invalid", "Choose the reviewed source snapshot and current agent revision.");
+        const choice = repositoryChoice(body);
+        await agentWrite(id, async () => {
+          const record = await sources.sync.get(id), entry = await needAgent(id);
+          if (!record?.snapshot) throw new ApiError("agent_not_runnable", "Upload the complete setup before choosing repository access.");
+          if (record.snapshot !== body.snapshot || entry.agent.currentRevision !== body.revision) throw new ApiError("precondition_failed", "The source or agent revision changed; review repository access again.");
+          const moved = sourceSyncOf(entry.revision?.body);
+          try {
+            await bindSourceRepository(store, id, choice, !byOwnerSession(req), moved && !("pending" in choice) ? async () => {
+              if (!record.enabled) throw new ApiError("agent_not_runnable", "Resume source sync before changing repository access.");
+              if (await sources.sync.reconcile(id, { destination: true, snapshot: record.snapshot }) === "conflict") throw new ApiError("precondition_failed", "Resolve managed source changes before choosing repository access.");
+            } : async guard => {
+              const previous = entry.revision!;
+              await store.agents.addRevision({ agentId: id, id: uuidv7(), kind: previous.kind, body: previous.body, skills: previous.skills,
+                ...(previous.mcpPin ? { mcpPin: previous.mcpPin } : {}), ...(previous.monidPin ? { monidPin: previous.monidPin } : {}),
+                ifCurrent: previous.id, settingsGuards: [guard, { key: sourceKey(id), fields: { id: record.id, generation: record.generation, snapshot: record.snapshot, sequence: record.sequence } }] });
+            }, { refreshPending: true });
+          } catch (error) {
+            if (error instanceof SourcePreparationError || error instanceof SnapshotError) throw new ApiError("agent_not_runnable", error.message);
+            throw error;
+          }
+        });
+        return send(res, 200, await sources.status(id));
       }
       case "bindSourceTool": {
         const body = await bodyOf(req);

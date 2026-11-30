@@ -109,7 +109,7 @@ A copied Codex setup can omit supported native capabilities at the destination w
 machine again. Check `capabilities.source_deployment.destination_native_exclusions`, then send
 `PUT /v2/agents/:id/source/native-exclusions` with the reviewed `snapshot`, current `revision` and
 `native_exclusions: ["subagents"]`. An explicit empty array clears this choice; no other capability is
-accepted. The endpoint preserves all source connection choices and catalogue grants.
+accepted. The endpoint preserves all source connection choices, catalogue grants and repository bindings.
 It requires a complete setup and refuses a changed source, revision, stale selection or active run.
 Draft changes advance the revision without moving the agent. A moved setup uses ordinary destination
 reconciliation, which can refuse clearing an omission that its harness cannot support.

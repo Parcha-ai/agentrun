@@ -372,6 +372,66 @@ test('publication preflight refuses a different source authority or revoked dura
   assert.equal(x.saved.size, 0); assert.deepEqual(await x.sync.get('agent-1'), x.grant);
 });
 
+
+test("destination repository rebind and later source sync retain original tools and keep earlier run revisions scoped", async t => {
+  const { bindSourceRepository, repositoryAddition, sourceRepository, repositoryRunGuards } = await import('../dist/source-sync/repository.js');
+  const { mcpSourceKey, storedSource } = await import('../dist/mcp-sources.js');
+  const { composioMadeKey, storedMade } = await import('../dist/composio-made.js');
+  let x, count = 0;
+  x = await setup(t, { prepare: async (_entry, value) => {
+    const addon = await repositoryAddition(x.store, 'agent-1');
+    assert.equal(addon.blockers, undefined);
+    return { revision: { id: `prepared-${++count}`, kind: 'agentic', body: { instructions: value.instructions.text,
+      tools: ['read', 'mcp:original/lookup', ...addon.tools], toolSettings: addon.toolSettings, skills: {}, harness: 'codex', learning: false } }, guards: addon.guards, mcpGuards: addon.mcpGuards };
+  } });
+  await x.store.mcp.put({ name: 'github', url: 'https://backend.composio.dev/mcp/fixture', auth: 'headers', sealed: null,
+    tools: [{ name: 'GITHUB_GET_REPOSITORY_CONTENT', input_schema: { type: 'object', required: ['owner','repo','path'], properties: Object.fromEntries(['owner','repo','path','ref'].map(key => [key, { type: 'string' }])) } }] });
+  const row = await x.store.mcp.server('github');
+  await x.store.settings.put(mcpSourceKey(row.name), storedSource({ source: 'composio', toolkit: 'github' }, row, false, true));
+  await x.store.settings.put(composioMadeKey(row.name), storedMade({ user: 'per_run', auth_config: null, accounts: [], per_run: true, key_env: 'COMPOSIO_API_KEY' }, row));
+  const choice = { server: 'github', owner: 'acme', repo: 'widgets', ref: 'a'.repeat(40) };
+  await bindSourceRepository(x.store, 'agent-1', choice, true);
+  const repository = destinationPreparation(x.store, 'agent-1', { env: () => ({}), boxes: () => [],
+    check: async () => ({ warnings: [], stamp: {} }), projectExecution: async () => ({ storage: 'local', isolation: 'process' }) });
+  for (const disallowedTools of [['mcp__*'], 'Bash, mcp__*', ['mcp__github__GITHUB_GET_REPOSITORY_CONTENT']]) {
+    const denied = await repository.additions({ source: { runtime: 'claude-code' }, configuration: { tools: [], permissions: { disallowedTools } } });
+    assert.equal(denied.blockers?.[0].code, 'tool_selection', 'a verified repository connection cannot bypass the source deny');
+  }
+  const aliasedSource = { name: 'github-src', transport: 'http', url: row.url, credentials: [],
+    selection: { dialect: 'claude', allow: null, deny: ['mcp__github-src__GITHUB_GET_REPOSITORY_CONTENT'] }, resources: [] };
+  for (const selected of [true, false]) {
+    await x.store.settings.put('source-sync.tool-selection.agent-1', { selection: { snapshot: 'a'.repeat(64),
+      source_tools: [{ name: aliasedSource.name, selected }], added_tools: [] } });
+    const aliased = await repository.additions({ source: { runtime: 'claude-code' }, configuration: {
+      tools: [aliasedSource], permissions: { disallowedTools: aliasedSource.selection.deny } } });
+    assert.equal(aliased.blockers?.[0].code, 'tool_selection', 'repository aliases cannot restore denied or deselected source operations');
+  }
+  await x.store.settings.remove('source-sync.tool-selection.agent-1');
+  const allowed = await repository.additions({ source: { runtime: 'claude-code' }, configuration: { tools: [], permissions: { disallowedTools: ['mcp__docs__*'] } } });
+  assert.deepEqual(allowed.tools, ['mcp:github/GITHUB_GET_REPOSITORY_CONTENT']);
+  await x.push(snapshot('a')); const first = await x.sync.move('agent-1');
+  const key = 'mcp:github/GITHUB_GET_REPOSITORY_CONTENT';
+  assert.equal(first.revision.body.toolSettings[key].pin.ref, choice.ref);
+  await bindSourceRepository(x.store, 'agent-1', { ...choice, ref: 'b'.repeat(40) }, true, async () => {
+    assert.equal((await sourceRepository(x.store, 'agent-1')).state, 'needs_attention');
+    assert.notEqual(await x.sync.reconcile('agent-1', { destination: true, snapshot: 'a'.repeat(64) }), 'conflict');
+  });
+  assert.equal((await x.store.agents.revision(first.revision.id)).body.toolSettings[key].pin.ref, choice.ref);
+  await assert.rejects(repositoryRunGuards(x.store, 'agent-1', first.revision.body), /repository/);
+  await x.push(snapshot('b'), 1); await x.sync.reconcile('agent-1');
+  let current = await getAgent(x.store, 'agent-1');
+  assert.deepEqual(current.revision.body.tools, ['read', 'mcp:original/lookup', key]);
+  assert.equal(current.revision.body.toolSettings[key].pin.ref, 'b'.repeat(40));
+  await bindSourceRepository(x.store, 'agent-1', { remove: true }, true, () => x.sync.reconcile('agent-1', { destination: true, snapshot: 'b'.repeat(64) }));
+  current = await getAgent(x.store, 'agent-1');
+  assert.deepEqual(current.revision.body.tools, ['read', 'mcp:original/lookup']);
+  assert.equal(await sourceRepository(x.store, 'agent-1'), undefined);
+  await assert.rejects(repositoryRunGuards(x.store, 'agent-1', first.revision.body), /repository/);
+  assert.ok((await repositoryRunGuards(x.store, 'agent-1', current.revision.body)).length);
+  await bindSourceRepository(x.store, 'agent-1', { pending: true }, true);
+  await assert.rejects(repositoryRunGuards(x.store, 'agent-1', current.revision.body), /repository/);
+});
+
 for (const runtime of ['claude-code', 'codex', 'pi']) test(`${runtime} source Move checks the actual Daytona folder mode before activation or project preparation`, async t => {
   let mode = 1, projectPreparations = 0;
   const selected = { ...source, runtime };

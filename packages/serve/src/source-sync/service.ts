@@ -6,6 +6,7 @@ import { RemoteConnectors } from "../native/remote.js";
 import type { SourceSnapshot, SourceSnapshotBlocker } from "../native/source-snapshot-types.js";
 import type { Store } from "../store/store.js";
 import { SourcePreparationError } from "./prepare.js";
+import { sourceRepository, type RepositoryStatus } from "./repository.js";
 import { sourceNativeToolMapping, sourceToolConnections, sourceToolSelectionStatus, validateSourceToolSelection } from "./destination.js";
 import { readToolSelection, selectionForSnapshot, toolSelectionDigest, toolSelectionRefusal } from "./tool-selection.js";
 import { canonical } from "../store/agent-body.js";
@@ -35,6 +36,7 @@ export interface SourceStatus {
   readonly tools?: number;
   readonly tool_connections?: Awaited<ReturnType<typeof sourceToolConnections>>;
   readonly tool_selection?: Awaited<ReturnType<typeof sourceToolSelectionStatus>>;
+  readonly repository?: RepositoryStatus;
   readonly project_issues?: readonly ProjectIssue[];
 }
 
@@ -87,8 +89,10 @@ export function sourceService(store: Store, workspace: SourceWorkspaceOptions,
       const pendingConnection = sourceDeploymentOf(entry.revision.body) ?? nativeOf(entry.revision.body)?.remote;
       if (!record) return { enabled: false, moved: false, state: "needs_connection", ...(pendingConnection ? { connection: pendingConnection } : {}), blockers: [{ code: "source_consent", message: "Enable sync on this agent's source connection to bring its setup to AgentRun." }] };
       const moved = binding?.id === record.id;
-      let common: { tool_selection?: SourceStatus["tool_selection"]; enabled: boolean; moved: boolean; snapshot?: string; scope?: "setup" | "project"; exclusions?: SourceSnapshot["exclusions"]; current_project?: string; current_snapshot?: string; connection?: { connector_id: string; target_id: string } } = { enabled: record.enabled, moved, ...(record.snapshot ? { snapshot: record.snapshot } : {}),
+      let common: { tool_selection?: SourceStatus["tool_selection"]; repository?: RepositoryStatus; enabled: boolean; moved: boolean; snapshot?: string; scope?: "setup" | "project"; exclusions?: SourceSnapshot["exclusions"]; current_project?: string; current_snapshot?: string; connection?: { connector_id: string; target_id: string } } = { enabled: record.enabled, moved, ...(record.snapshot ? { snapshot: record.snapshot } : {}),
         ...(binding ? { current_snapshot: binding.snapshot } : {}), ...(record.connection ? { connection: record.connection } : {}) };
+      const repository = await sourceRepository(store, agentId);
+      if (repository) common.repository = repository;
       let snapshot: SourceSnapshot | undefined;
       try { if (record.snapshot) { snapshot = await read(agentId, record.snapshot); common = { ...common, scope: snapshot.scope ?? "project", ...(snapshot.exclusions ? { exclusions: snapshot.exclusions } : {}), ...(snapshot.scope === "setup" && binding ? { current_project: binding.project } : {}) }; } }
       catch (error) {
@@ -117,6 +121,7 @@ export function sourceService(store: Store, workspace: SourceWorkspaceOptions,
           const native = sourceNativeToolMapping(snapshot, choice.native_exclusions);
           if ("blockers" in native) throw new SourcePreparationError(native.blockers);
         }
+        if (repository && repository.state !== "ready") return { ...common, ...sizes, state: "needs_attention", blockers: [{ code: "repository_connection", message: "Complete the optional repository connection you selected, or explicitly remove it before finishing setup." }] };
         const checked = await validateSourceToolSelection(store, agentId, snapshot, choice);
         if (selection.selection && canonical(checked.catalog) !== canonical(selection.catalog ?? {})) throw toolSelectionRefusal();
         if (moved && binding.snapshot === record.snapshot) {

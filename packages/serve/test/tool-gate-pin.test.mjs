@@ -309,3 +309,21 @@ test("the gate's decision with a keys pin: under allow the pinned key runs, an e
   assert.match((await served.decide(UPDATE, { properties: { email: "x" } })).deny, /fixed by this server's settings/);
   assert.equal(await served.decide(UPDATE, { properties: { hs_lead_score: 9 } }), "allow");
 });
+
+
+test("relative path pins refuse repository escape before the runner allows a connector call", async () => {
+  const tool = "mcp:github/GITHUB_GET_REPOSITORY_CONTENT";
+  const pin = { owner: "acme", repo: "widgets", ref: "a".repeat(40), path: { relative_path: true } };
+  assert.deepEqual(pinIssues(pin, "pin", tool), []);
+  const gate = gateOf({ [tool]: { permission: "allow", pin } });
+  const args = { owner: "acme", repo: "widgets", ref: "a".repeat(40) };
+  for (const path of ["", "README.md", "src/main.ts"]) assert.equal(await gate.decide(tool, { ...args, path }), "allow");
+  for (const path of [undefined, null, "/", "/other/repo", ".", "..", "src/../secret", "src//file", "src/", "src\\file", "a%2fb", "a?ref=other", "a#fragment", "a\u0000b", "https://other.invalid"]) {
+    assert.ok((await gate.decide(tool, { ...args, path })).deny, JSON.stringify(path));
+  }
+  for (const changed of [{ owner: "other" }, { repo: "private" }, { ref: "main" }]) assert.ok((await gate.decide(tool, { ...args, path: "", ...changed })).deny);
+  const restricted = gateOf({ [tool]: { permission: "allow", pin } }, { [tool]: { pin: { path: ["README.md", "../private"] } } });
+  assert.equal(await restricted.decide(tool, { ...args, path: "README.md" }), "allow");
+  assert.ok((await restricted.decide(tool, { ...args, path: "src/main.ts" })).deny);
+  assert.ok((await restricted.decide(tool, { ...args, path: "../private" })).deny);
+});

@@ -72,6 +72,8 @@ test("an archived agent made here is purged: its runs tombstones, its definition
   await store.runs.update(await store.claim(shadow, "runner-test", { leaseMs: 60_000 }), { state: "ended", costUsd: 0.07 });
   const keptBefore = { agent: (await api("GET", "/agents/kept-agent")).body, run: (await api("GET", `/runs/${kept}`)).body, where: mentions(data, "The other agent's instructions.") };
 
+  await store.settings.put('source-sync.repository.gone-agent', { state: 'bound', selection: { repo: 'private-fixture' } });
+  await store.settings.put('source-sync.repository.kept-agent', { state: 'pending' });
   const live = await api("DELETE", "/agents/gone-agent");
   assert.deepEqual([live.status, live.body.error?.code], [409, "agent_not_archived"], JSON.stringify(live.body));
   assert.equal((await api("POST", "/agents/gone-agent/archive")).status, 200);
@@ -93,6 +95,9 @@ test("an archived agent made here is purged: its runs tombstones, its definition
   assert.deepEqual(mentions(data, "The instructions only this agent holds."), [], "its definition is gone");
   assert.deepEqual(mentions(data, gone), ["runs.id"], "its run is named by its tombstone alone (its shadow's is named after it)");
   assert.ok(!existsSync(dirname(runFolder(data, "gone-agent", gone))), "its run's folder is gone");
+
+  assert.equal(await store.settings.get('source-sync.repository.gone-agent'), undefined);
+  assert.deepEqual(await store.settings.get('source-sync.repository.kept-agent'), { state: 'pending' });
 
   // The other agent is as it was.
   assert.deepEqual((await api("GET", "/agents/kept-agent")).body, keptBefore.agent);

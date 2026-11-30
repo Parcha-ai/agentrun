@@ -6,7 +6,7 @@ import { ToolsPage } from "./ToolsPage";
 import type { Agent } from "@/lib/agentForm";
 import { SERVED_AGENT } from "@/test/agent";
 import { pinLine } from "@/lib/toolSettings";
-import type { ToolSettings } from "@/lib/v2";
+import type { ToolPin, ToolSettings } from "@/lib/v2";
 
 // A tool's pin (tool_settings[tool].pin: {arg: value | [values]}) bounds its calls: one outside it is refused before it
 // runs or asks. A pin that doesn't read (pin_broken) fails closed: every call is refused. Settings → Tools says the
@@ -21,6 +21,8 @@ const mount = () => { const host = document.body.appendChild(document.createElem
 const REVIEW = "mcp:github/pull_request_review_write";
 // code-review's pin, as written in any order.
 const CODE_REVIEW = { method: ["submit_pending", "create", "delete_pending"], event: ["COMMENT", null] };
+const REPOSITORY_PIN: ToolPin = { owner: "acme", repo: "widgets", ref: "a".repeat(40), path: { relative_path: true } };
+const PATH_WORDS = "path must be a safe relative path (empty for root)";
 const WORDS = "event must be left out or COMMENT; method must be one of create, delete_pending, submit_pending";
 const REFUSED = "Calls outside it are refused before they run or ask.";
 const BROKEN = "This pin doesn't read, so every call to this tool is refused. Set the pin again, or remove the tool's setting.";
@@ -58,9 +60,13 @@ describe("pins in Settings → Tools", () => {
     expect(pins.querySelector('[data-pin="mcp:slack/post_message"]')!.textContent).toContain(BROKEN);
   });
 
-  it("says a keys pin by the tool it bounds", async () => {
-    const host = await open({ "mcp:hubspot/HUBSPOT_UPDATE_CONTACT": { permission: "allow", pin: { properties: { keys: ["hs_lead_score"] } } } } as never);
-    expect(host.querySelector('[data-pin="mcp:hubspot/HUBSPOT_UPDATE_CONTACT"]')!.textContent).toContain(`Pinned: properties may hold only the key hs_lead_score (any value). ${REFUSED}`);
+  it.each([
+    ["object keys", "mcp:hubspot/HUBSPOT_UPDATE_CONTACT", { properties: { keys: ["hs_lead_score"] } }, "properties may hold only the key hs_lead_score (any value)"],
+    ["repository path", "mcp:github/GITHUB_GET_REPOSITORY_CONTENT", REPOSITORY_PIN, PATH_WORDS],
+  ] as const)("renders the %s constraint by the tool it bounds", async (_kind, tool, pin, words) => {
+    const host = await open({ [tool]: { permission: "allow", pin } } as ToolSettings);
+    expect(host.querySelector(`[data-pin="${tool}"]`)!.textContent).toContain(words);
+    expect(host.querySelector(`[data-pin="${tool}"]`)!.textContent).toContain(REFUSED);
   });
 
   it("shows no pins section where nothing is pinned", async () => {
@@ -91,9 +97,9 @@ describe("pins in the agent editor", () => {
     expect(section.textContent).toContain("This server pins it too; both hold.");
   });
 
-  it("says nothing of the server where only the agent pins it", async () => {
-    const section = await open(agentWith({ [REVIEW]: { pin: CODE_REVIEW } }), {});
-    expect(section.textContent).toContain(`Pinned for this agent: ${WORDS}.`);
+  it.each([["scalar choices", CODE_REVIEW, WORDS], ["repository path", REPOSITORY_PIN, PATH_WORDS]] as const)("shows the agent's %s pin without inventing a server constraint", async (_kind, pin, words) => {
+    const section = await open(agentWith({ [REVIEW]: { pin } }), {});
+    expect(section.textContent).toContain(words);
     expect(section.textContent).not.toContain("This server pins it too");
   });
 

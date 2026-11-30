@@ -142,3 +142,26 @@ test('remote import response types follow the native or deployment request', { s
   const typed = spawnSync(process.execPath, [PYRIGHT, '--project', dir], { cwd: ROOT, encoding: 'utf8', timeout: 60_000 });
   assert.equal(typed.status, 0, typed.stdout + typed.stderr);
 });
+
+// Published constructors stay callable when the protocol adds another accepted shape.
+test('project review and template pins retain published Python constructors and nested names', { skip: !python }, () => {
+  const text = pythonText(operationsOf(openapiDocument(() => undefined)), map, commandOf);
+  const names = [
+    'ReviewSourceProjectBody', 'ReviewSourceProjectBodyReceiptsItem1', 'ReviewSourceProjectBodyReceiptsItem2',
+    'GetTemplateResponseTemplateMcpItemToolsItemPinValue', 'ImportTemplateResponseTemplateMcpItemToolsItemPinValue',
+  ];
+  const checked = spawnSync('python3', ['-I', '-c', `
+import sys
+sys.path.insert(0, sys.argv[1])
+namespace = {'__name__': 'agentrun.compatibility', '__package__': 'agentrun'}
+exec(compile(sys.stdin.read(), '<generated>', 'exec'), namespace)
+for name in ${JSON.stringify(names)}:
+    assert name in namespace['__all__'], name
+    assert callable(namespace[name]), name
+    assert namespace[name]() == {}, name
+assert namespace['ReviewSourceProjectBody'](receipts=[]) == {'receipts': []}
+for name in ${JSON.stringify(names.slice(3))}:
+    assert namespace[name](keys=['path']) == {'keys': ['path']}
+`, join(ROOT, 'python')], { input: text, encoding: 'utf8' });
+  assert.equal(checked.status, 0, checked.stdout + checked.stderr);
+});
