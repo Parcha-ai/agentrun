@@ -190,7 +190,7 @@ The release is complete only when every published archive matches the release pl
 
 After publication, test the README from an empty clone and exact-version npm installation outside the workspace. Remove private or unpublished notices only when those public paths work. Website deployment belongs to the separate website repository.
 
-After GitHub publishes the release, the release job sends a short embed to the AgentRun Discord release notes channel when `DISCORD_RELEASES_WEBHOOK_URL` is configured. The embed links to the full notes and install commands. The release remains published if Discord delivery fails. Check the channel before reposting a missing announcement.
+After GitHub publishes the release, the release job sends a short embed to the AgentRun Discord release notes channel when `DISCORD_RELEASES_WEBHOOK_URL` is configured. It uses the published changelog's opening summary and up to four top-level changes, includes breaking and upgrade notes, and gives the versioned install command and a link to the full changelog. The release remains published if Discord delivery fails. Check the channel before reposting a missing announcement.
 
 Whoever cut the release posts its summary to the team's Slack, as the team's bot, through the team's Slack tool. Write it for someone who uses AgentRun, not for someone who built it:
 

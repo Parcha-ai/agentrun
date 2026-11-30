@@ -8,26 +8,84 @@ const firstMilestone = 1300;
 const starTask = 'community:discord-stars';
 const starEnvironment = 'Discord star milestones';
 const formatCount = new Intl.NumberFormat('en-US');
+const sentences = new Intl.Segmenter('en', { granularity: 'sentence' });
+const packageBreakingLabel = 'breaking, by package';
+
+function releaseSections(notes) {
+  const sections = new Map([['changes', []]]);
+  let section = sections.get('changes');
+  for (const line of notes.replace(/<!--[^]*?-->/g, '').split(/\r?\n/)) {
+    const heading = blockLabel.exec(line)?.[1] ?? /^#{1,6} +(.+?)[ \t]*$/.exec(line)?.[1];
+    if (heading) {
+      const name = heading.trim().toLowerCase();
+      if (!sections.has(name)) sections.set(name, []);
+      section = sections.get(name);
+      continue;
+    }
+    // release-notes.mjs writes the package entries as one list followed by a blank line and the root changelog.
+    if (section === sections.get(packageBreakingLabel) && !line.trim()) {
+      if (section.length) section = sections.get('changes');
+      continue;
+    }
+    section.push(line);
+  }
+  return sections;
+}
+
+const bullet = /^[-*] +/;
+
+function noteBlocks(lines = []) {
+  return lines.join('\n').split(/\n(?:[ \t]*\n|(?=[-*] ))/)
+    .filter(block => !/^[ \t]+[-*] /.test(block))
+    .map(block => block.split(/\n[ \t]+[-*] /, 1)[0].trim())
+    .filter(Boolean);
+}
+
+function excerpt(note, limit, preferSentences = false) {
+  const text = note.replace(bullet, '').replace(/\[([^\]\n]+)\]\([^\n)]+\)/g, '$1').replace(/\s+/g, ' ').trim();
+  if (preferSentences) {
+    const parts = sentences.segment(text)[Symbol.iterator]();
+    const first = parts.next().value?.segment.trim() ?? '';
+    const second = parts.next().value?.segment.trim() ?? '';
+    const opening = [first, second].filter(Boolean).join(' ');
+    if (opening.length <= limit) return opening;
+    if (first.length >= 60 && first.length <= limit) return first;
+  }
+  if (text.length <= limit) return text;
+  const prefix = text.slice(0, limit - 1).toWellFormed();
+  const words = prefix.slice(0, prefix.lastIndexOf(' ') > 0 ? prefix.lastIndexOf(' ') : prefix.length);
+  const balanced = words.split('`').length % 2 === 0 ? words.slice(0, words.lastIndexOf('`')).trimEnd() : words;
+  return `${balanced || words.replaceAll('`', '')}…`;
+}
 
 export function releaseEmbed({ tag, url, notes }) {
   if (!/^https:\/\/github\.com\/Parcha-ai\/agentrun\/releases\/tag\/v[\w.-]+$/.test(url) || !url.endsWith(`/${tag}`)) {
     throw new Error('The published AgentRun release URL does not match its tag.');
   }
-  const [intro, upgrade] = notes.replace(/<!--[^]*?-->/g, '').trim()
-    .split(/^\*\*Upgrading and going back:\*\*\s*$/m);
-  // The first paragraph that is not only a block heading ("**Breaking:**", "**Breaking, by package:**"): the notes can open with one.
-  const summary = (intro.split(/\n\s*\n/).find(paragraph => !blockLabel.test(paragraph.trim())) ?? '').replace(/\s+/g, ' ').trim();
-  const upgradeSection = upgrade?.trimStart().split(/^(?:#{1,6} +|\*\*[^*\n]+:\*\*[ \t]*$)/m, 1)[0];
-  const upgradeNote = upgradeSection?.split(/\n(?:[ \t]*\n|(?=[-*] ))/, 1)[0]
-    .replace(/^[-*] /, '').replace(/\s+/g, ' ').trim();
+  const sections = releaseSections(notes);
+  const changes = noteBlocks(sections.get('changes'));
+  const summary = changes[0] && !bullet.test(changes[0]) ? excerpt(changes[0], 240, true) : '';
+  const highlights = changes.slice(summary ? 1 : 0).filter(note => bullet.test(note)).slice(0, 4)
+    .map(note => `• ${excerpt(note, 240, true)}`);
+  const warnings = [packageBreakingLabel, 'breaking', 'upgrading and going back']
+    .map(name => noteBlocks(sections.get(name))[0]).filter(Boolean);
+  const slots = Math.max(1, warnings.length);
+  const warningLimit = Math.floor((1024 - 2 * (slots - 1)) / slots);
+  const upgrade = warnings.map(note => excerpt(note, warningLimit)).join('\n\n');
+  const install = (sections.get('install') ?? []).join('\n');
+  const command = /^- Launcher and CLI: (`npx @parcha\/agentrun@[^`\s]+`)/m.exec(install)?.[1]
+    ?? /^- Server: (`npx @parcha\/agentrun-serve@[^`\s]+`)/m.exec(install)?.[1];
+  const fullNotes = `[Full changelog and install options](${url})`;
   return {
     title: `AgentRun ${tag}`,
     url,
     color: 0x5865f2,
-    description: [summary.length <= 1200 ? summary : '', `[Read the full release notes and install instructions](${url})`]
+    description: [summary, highlights.length ? ['**What shipped**', ...highlights].join('\n\n') : '', command ? '' : fullNotes]
       .filter(Boolean).join('\n\n'),
-    fields: upgradeNote && upgradeNote.length <= 1024 ? [{ name: 'Before you upgrade', value: upgradeNote }] : [],
-    footer: { text: tag.includes('-') ? 'GitHub prerelease' : 'GitHub release' },
+    fields: [
+      ...(upgrade ? [{ name: 'Before you upgrade', value: upgrade }] : []),
+      ...(command ? [{ name: 'Install', value: `${command}\n${fullNotes}` }] : []),
+    ],
   };
 }
 
