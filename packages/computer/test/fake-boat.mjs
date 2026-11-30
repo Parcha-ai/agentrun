@@ -15,6 +15,12 @@ import { wordsOf } from "./fake-shell.mjs";
 
 export const KEY = "fake-test-key-boat";
 export const API_URL = "https://boat.test/api/v1";
+/**
+ * The directories boat's Ubuntu image leaves to its user `user` (uid 1000), as a live create read them: /opt is
+ * drwxr-xr-x, owner 1000, where boat installs its own tools ("installed system-wide, in /usr/local and /opt"). For a
+ * backend machine, fakeHost({ owners }).
+ */
+export const BOAT_OWNERS = { "/opt": 1000 };
 
 const ALPHABET = "23456789abcdefghjkmnpqrstuvwxyz";
 const LABEL_KEY = /^[A-Za-z0-9][A-Za-z0-9._/-]{0,62}$/;

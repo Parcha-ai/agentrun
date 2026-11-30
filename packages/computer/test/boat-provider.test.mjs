@@ -9,7 +9,7 @@ import { join } from "node:path";
 import test from "node:test";
 import ssh2 from "ssh2";
 import { fingerprintOf } from "./fake-agent37.mjs";
-import { API_URL, fakeBoat, KEY } from "./fake-boat.mjs";
+import { API_URL, BOAT_OWNERS, fakeBoat, KEY } from "./fake-boat.mjs";
 import { fakeHost } from "./fake-host.mjs";
 import { wordsOf } from "./fake-shell.mjs";
 
@@ -50,13 +50,13 @@ async function running(host, more = {}) {
 /** A whole stream's text. */
 const textOf = async (stream) => Buffer.concat(await stream.toArray()).toString("utf8");
 
-test("the descriptor: a sandbox under BOAT_API_KEY, every network form through init, no mount, boat's Ubuntu as the default; the host a VM with a vendor timer and 20 labels", () => {
+test("the descriptor: a sandbox under BOAT_API_KEY, every network form through init, no mount, boat's Ubuntu as the default; the host a VM with a vendor timer, 20 labels and /opt made root's alone", () => {
 	assert.equal(BOAT.id, "boat");
 	assert.equal(BOAT.label, "boat");
 	assert.deepEqual(BOAT.keys, [{ name: "BOAT_API_KEY", option: "apiKey", required: true }]);
 	assert.deepEqual([BOAT.network, BOAT.mounts, BOAT.defaultImage, BOAT.prepareImage], [["none", "open", "allow"], [], { sandbox: "ubuntu-24.04" }, undefined]);
 	const { host } = boatOf();
-	assert.deepEqual(host.facts, { daemon: "child", isolation: "vm", lifetime: "vendor", maxLifetimeMs: 30 * DAY_MS, arch: "amd64", vendorAgentPorts: [22, 8911], labels: { count: 20 } });
+	assert.deepEqual(host.facts, { daemon: "child", isolation: "vm", lifetime: "vendor", maxLifetimeMs: 30 * DAY_MS, arch: "amd64", vendorAgentPorts: [22, 8911], labels: { count: 20 }, rootOnly: ["/opt"] });
 	assert.equal(DEFAULT_API_URL, "https://boat.dev/api/v1");
 	assert.throws(() => new BoatProvider({ apiKey: "", ssh2 }), /options\.apiKey, the boat API key, is required/);
 	assert.throws(() => new BoatProvider({ apiKey: KEY, ssh2, apiUrl: "http://boat.dev/api/v1" }), /the boat API URL must be https/);
@@ -151,7 +151,7 @@ test("get and list read boat's size as it answers it: vcpu as the CPUs, memoryGB
 });
 
 test("a computer the provider makes answers boat's size as its resources, the vendor's figure over the spec's, so its time is priced by it", async (t) => {
-	const machines = fakeHost();
+	const machines = fakeHost({ owners: BOAT_OWNERS });
 	const { vendor, provider } = boatOf(t, { backend: machines.host, readyAfter: 0 }, { daemonPath: DAEMON_PATH, timeouts: TIMEOUTS });
 	assert.equal(BOAT.sized, true);
 	const asked = await provider.create({ image: BOAT_IMAGE, lifetimeMs: 600_000, network: "open", cpus: 8 }, { requestId: "req-large" });
@@ -270,7 +270,7 @@ test("a held computer made for 600 s outlives 900 s of the fake's clock through 
 test("a held computer outlives boat's 900 s and its 3600 s default on the fake's clock: the provider makes it for 2 h, its daemon answers after 901 s and 3601 s quiet, an extend PATCHes ttlSeconds past the 2 h, and lifetime.idle passes on the same clock", async (t) => {
 	const { conformanceCases, runConformance } = await import("../dist/conformance/index.js");
 	const moved = movedClock();
-	const machines = fakeHost();
+	const machines = fakeHost({ owners: BOAT_OWNERS });
 	const { vendor, provider } = boatOf(t, { backend: machines.host, readyAfter: 0, clock: moved }, { daemonPath: DAEMON_PATH, timeouts: TIMEOUTS });
 	const hold = {
 		id: "boat.hold",
@@ -447,10 +447,10 @@ test("the exec passes every check of the exec pre-check, over real processes beh
 	assert.equal(report.pass, true, formatExecStream(report));
 });
 
-test("the provider's Core conformance cases pass through boat's REST calls and SSH, the daemon uploaded through stdin, and leave nothing behind", async (t) => {
+test("the provider's Core conformance cases pass through boat's REST calls and SSH on boat's image, whose /opt is its user's, the daemon uploaded through stdin, and leave nothing behind", async (t) => {
 	const { conformanceCases, runConformance } = await import("../dist/conformance/index.js");
 	const cases = conformanceCases.filter((one) => one.group === "provider" && one.level === "core" && one.id !== "provider.deadline");
-	const machines = fakeHost();
+	const machines = fakeHost({ owners: BOAT_OWNERS });
 	const { vendor, provider } = boatOf(t, { backend: machines.host, readyAfter: 0 }, { daemonPath: DAEMON_PATH, timeouts: TIMEOUTS });
 	const report = await runConformance(provider, { image: BOAT_IMAGE, cases, caseTimeoutMs: 20_000, cleanupTimeoutMs: 5_000 });
 	assert.ok(report.results.length >= 3, report.results.map(({ id }) => id).join(" "));
@@ -461,6 +461,7 @@ test("the provider's Core conformance cases pass through boat's REST calls and S
 	assert.deepEqual(report.cleanup.sweep.stillThere, []);
 	assert.equal(vendor.sandboxes.size, 0, "every sandbox made was deleted");
 	assert.ok(machines.uploads.length > 0 && machines.uploads.every(({ through }) => through === "exec"), "the daemon went through the SSH channel's stdin");
+	assert.ok(machines.uploads.every(({ rootOnly }) => rootOnly?.join(" ") === "/opt"), "/opt was made root's alone before each daemon's upload");
 });
 
 test("the conformance module reads COMPUTER_BOAT_* alone, after its live switch; the sweep's host needs none and its scope never shows the key", async () => {
