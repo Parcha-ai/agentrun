@@ -353,6 +353,14 @@ explain the prerequisite and install it only within the person's setup authoriza
    separately hosted reachable endpoint or an explicit exclusion; this flow does not host their implementation.
    If they prefer to continue in this session, retry the same command or use the returned `resume` arguments once
    connections are ready. This is an alternative to Finish setup, not a required second step.
+   For an already uploaded Codex setup, an explicitly approved destination-only subagent omission does not require recapture:
+   preview `~/.agentrun/bin/agentrun deploy --connected <agent-id> --to <destination> --exclude-native subagents --dry-run`.
+   Review its exact snapshot, revision, current blockers and proposed destination exclusion, then repeat with `--yes`
+   instead of `--dry-run` only when authorized. This preserves every uploaded file and skill, source MCP selection,
+   repository choice and local setting. It needs the destination's `destination_native_exclusions` capability;
+   ordinary capture exclusions are separate. An uncertain save reads status once and stops before Finish setup:
+   inspect the same agent's status, reconcile the outcome, then obtain the normal confirmation to finish. Never
+   resend an uncertain change blindly, replace the agent, or recapture a changed local setup to avoid this check.
    The connected `resume` keeps the uploaded selection; `source_resume` captures the local source again with its
    workspace, selector and reviewed exclusion flags. Keep the private deployment journal after interrupted responses;
    it retains the identity and exact pending upload. Do not enroll another copy. A pending upload with different

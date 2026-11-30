@@ -294,6 +294,7 @@ export interface components {
       runtimes: ("claude-code" | "codex" | "pi")[];
       scopes: "setup"[];
       native_exclusions?: ("apps" | "plugins" | "image_generation" | "cloud_skills" | "goals" | "web_search" | "subagents")[];
+      destination_native_exclusions?: "subagents"[];
       repository?: {
         version: 1;
         provider: "github";
@@ -1817,6 +1818,7 @@ export interface operations {
         };
       };
       tool_selection?: {
+        native_exclusions?: "subagents"[];
         catalog_digest?: string;
         snapshot: string;
         revision: string;
@@ -1947,6 +1949,7 @@ export interface operations {
         };
       };
       tool_selection?: {
+        native_exclusions?: "subagents"[];
         catalog_digest?: string;
         snapshot: string;
         revision: string;
@@ -4181,6 +4184,7 @@ export interface operations {
         };
       };
       tool_selection?: {
+        native_exclusions?: "subagents"[];
         catalog_digest?: string;
         snapshot: string;
         revision: string;
@@ -6530,6 +6534,7 @@ export interface operations {
           };
         };
         tool_selection?: {
+          native_exclusions?: "subagents"[];
           catalog_digest?: string;
           snapshot: string;
           revision: string;
@@ -7281,6 +7286,7 @@ export interface operations {
           };
         };
         tool_selection?: {
+          native_exclusions?: "subagents"[];
           catalog_digest?: string;
           snapshot: string;
           revision: string;
@@ -7515,6 +7521,7 @@ export interface operations {
         };
       };
       tool_selection?: {
+        native_exclusions?: "subagents"[];
         catalog_digest?: string;
         snapshot: string;
         revision: string;
@@ -8072,6 +8079,132 @@ export interface operations {
     };
     answer: components["Agent"];
   };
+  setSourceNativeExclusions: {
+    body: {
+      snapshot: string;
+      revision: string;
+      native_exclusions: "subagents"[];
+    };
+    answer: {
+      project_review?: {
+        snapshot: string;
+        revision: string;
+        current_project: string;
+        receipts: ({
+          run_id: string;
+          entry_id: number;
+        } | {
+          run_id: string;
+          entry_id: null;
+          attempt_epoch: number;
+        })[];
+        request_id?: string;
+        version: 1;
+        can_continue: boolean;
+        last_review?: {
+          snapshot: string;
+          revision: string;
+          current_project: string;
+          receipts: ({
+            run_id: string;
+            entry_id: number;
+          } | {
+            run_id: string;
+            entry_id: null;
+            attempt_epoch: number;
+          })[];
+          request_id: string;
+        };
+      };
+      tool_selection?: {
+        native_exclusions?: "subagents"[];
+        catalog_digest?: string;
+        snapshot: string;
+        revision: string;
+        source_tools: {
+          name: string;
+          selected: boolean;
+          tools?: string[];
+          available_tools?: {
+            name: string;
+            description?: string;
+          }[];
+        }[];
+        added_tools: string[];
+      };
+      repository?: {
+        provider: "github";
+        access: "read";
+        state: "pending" | "ready" | "needs_attention";
+        server?: string;
+        owner?: string;
+        repo?: string;
+        ref?: string;
+      };
+      project_issues?: ({
+        run_id: string;
+        entry_id: number;
+        status: "pending" | "conflict" | "uncertain";
+        reason?: string;
+      } | {
+        run_id: string;
+        entry_id: null;
+        attempt_epoch: number;
+        status: "pending" | "conflict" | "uncertain";
+        reason?: string;
+      })[];
+      enabled: boolean;
+      moved: boolean;
+      state: "needs_connection" | "paused" | "syncing" | "needs_attention" | "ready" | "moved" | "conflict";
+      blockers: {
+        code: string;
+        message: string;
+        path?: string;
+      }[];
+      snapshot?: string;
+      scope?: "setup" | "project";
+      exclusions?: ({
+        kind: "native" | "tool";
+        name: string;
+      } | {
+        kind: "skill";
+        name: string;
+        source: string;
+      })[];
+      current_snapshot?: string;
+      current_project?: string;
+      connection?: {
+        connector_id: string;
+        target_id: string;
+      };
+      files?: number;
+      bytes?: number;
+      skills?: number;
+      tools?: number;
+      tool_connections?: {
+        name: string;
+        requirement?: {
+          name: string;
+          transport: "http" | "stdio";
+          url?: string;
+          credentials: string[];
+          selection?: {
+            dialect: "exact" | "claude";
+            allow: string[] | null;
+            deny: string[];
+          };
+          resources?: ("list" | "templates" | "read")[];
+        };
+        requirement_digest?: string;
+        ready: boolean;
+        selected?: string;
+        candidates: {
+          name: string;
+          auth: string;
+        }[];
+      }[];
+    };
+  };
   setSourceSync: {
     body: {
       enabled: boolean;
@@ -8108,6 +8241,7 @@ export interface operations {
         };
       };
       tool_selection?: {
+        native_exclusions?: "subagents"[];
         catalog_digest?: string;
         snapshot: string;
         revision: string;
@@ -8239,6 +8373,7 @@ export interface operations {
         };
       };
       tool_selection?: {
+        native_exclusions?: "subagents"[];
         catalog_digest?: string;
         snapshot: string;
         revision: string;

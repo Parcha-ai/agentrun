@@ -174,6 +174,17 @@ test('subagent availability is checked against the actual selected harness tool 
   const resolved = sourcePolicy(snapshot('codex', ['subagents']), boxes, []);
   assert.equal(resolved.blockers[0].code, 'native_capability');
   assert.match(resolved.blockers[0].message, /subagents/);
+  const source = { ...snapshot('codex', ['file_read', 'subagents']), scope: 'setup', complete: true, blockers: [] }, before = structuredClone(source);
+  assert.deepEqual(sourcePolicy(source, boxes, [], ['subagents']).tools, ['read']);
+  assert.deepEqual(source, before, 'destination consent never rewrites source native evidence');
+  for (const invalid of [[], ['unknown'], ['subagents', 'subagents']]) {
+    if (!invalid.length) assert.equal(sourcePolicy(source, boxes, [], invalid).blockers[0].code, 'native_capability');
+    else assert.throws(() => sourcePolicy(source, boxes, [], invalid), error => error.code === 'input_invalid');
+  }
+  for (const changed of [{ scope: 'project' }, { source: { runtime: 'claude-code' } }, { complete: false }])
+    assert.throws(() => sourcePolicy({ ...source, ...changed }, boxes, [], ['subagents']), error => error.code === 'input_invalid');
+  source.configuration.permissions.sandbox_mode = 'workspace-write';
+  assert.equal(sourcePolicy(source, boxes, [], ['subagents']).blockers[0].code, 'policy_mapping', 'native consent cannot weaken source permissions');
 });
 test('Codex workspace-write cannot lose its protected-path policy in an unrestricted host shell', () => {
   const source = snapshot('codex', ['shell']); source.configuration.permissions.sandbox_mode = 'workspace-write';

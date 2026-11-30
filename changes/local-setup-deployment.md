@@ -92,3 +92,5 @@ Imported agents can select source MCP operations and add explicit destination ca
 A tool-only save reuses freshly verified immutable snapshot bytes within that request and checks current destination readiness without staging unchanged setup files. Changed setup, skill bytes or non-tool configuration retains full destination preparation; later requests and runs recheck their own storage and authority.
 
 Source status reports unsupported native capabilities before destination connection setup, using the same adapter tool mapping as final preparation. Explicit `--exclude-native subagents` captures a Cloud setup without delegated-agent tools while leaving the local source configuration unchanged.
+
+Connected Codex setups can explicitly omit subagents only at the destination, under the reviewed snapshot and revision. The accepted choice is visible in source status and pinned into run admission while captured skills, assets, connection choices and repository bindings remain unchanged. A new source snapshot needs fresh consent, and an uncertain save is reconciled through status without automatically repeating it.

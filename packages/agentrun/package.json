@@ -47,6 +47,7 @@
       "/agents/{agent_id}/runs",
       "/agents/{agent_id}/source",
       "/agents/{agent_id}/source/move",
+      "/agents/{agent_id}/source/native-exclusions",
       "/agents/{agent_id}/source/tools",
       "/capabilities",
       "/computers",
