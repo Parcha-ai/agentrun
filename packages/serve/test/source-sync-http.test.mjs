@@ -125,7 +125,7 @@ test('a source failure preserves last complete snapshot and only a later success
 });
 
 test('source tool binding checks the reviewed snapshot and limits token attestation to token-owned per-run connections', async t => {
-  withEnv(t, { OPENAI_API_KEY: 'fixture-key' });
+  withEnv(t, { OPENAI_API_KEY: 'fake-test-key' });
   const s = await connected(t, true, 'codex');
   const grant = (await s.worker('POST', `${s.path}/grant`, {})).body;
   const snap = snapshot();
