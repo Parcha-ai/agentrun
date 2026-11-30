@@ -1,4 +1,5 @@
 import assert from 'node:assert/strict';
+import { isDeepStrictEqual } from 'node:util';
 import { test } from 'node:test';
 import { sourcePolicy } from '../dist/source-sync/destination.js';
 import { bindSourceTool, destinationPreparation, sourceToolConnections, validateSourceToolSelection } from '../dist/source-sync/destination.js';
@@ -12,6 +13,8 @@ function mcpFixture(tools) {
   const row = { name: 'destination', url: 'https://tools.example.invalid/mcp', tools, auth: 'none', sealed: null, credentialChangedAt: null, tokenLeftMs: null };
   const values = new Map();
   const store = { mcp: { server: async name => name === row.name ? row : undefined, servers: async () => [row] }, settings: { get: async key => values.get(key), put: async (key, value) => { values.set(key, value); } } };
+  store.settings.putIfAbsent = async (key, value) => { if (!values.has(key)) await store.settings.put(key, value); return values.get(key); };
+  store.settings.replaceIf = async (key, before, after) => { if (isDeepStrictEqual(values.get(key), before)) { await store.settings.put(key, after); return true; } return false; };
   const deps = destinationPreparation(store, 'source-agent', { env: () => ({}), boxes: () => [], check: async () => ({ warnings: [], stamp: {} }), projectExecution: async () => ({ storage: 'local', isolation: 'process' }) });
   const source = { name: 'docs__v2', transport: 'http', url: row.url, credentials: [], selection: { dialect: 'exact', allow: null, deny: [] }, resources: [] };
   return { row, store, deps, source, bind: () => bindSourceTool(store, 'source-agent', source, row.name) };

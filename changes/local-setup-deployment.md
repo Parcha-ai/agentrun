@@ -10,9 +10,11 @@ Codex setup capture accepts a model-catalog freshness renewal during export when
 
 Operators can enable environment-backed per-run Composio provisioning on the full server while retaining source deployment. The API token can save only the fixed environment-key reference and per-run mode, with existing toolkit, action, price and auth-config validation. Owner-owned rows and secrets remain protected. Token-owned per-run connectors verify each supplied account belongs to its user and is active before runs or follow-ups, including after provisioning is disabled.
 
-Accounts-off servers can explicitly delegate individual tool approval decisions to a trusted backend with `AGENTRUN_HOST_APPROVALS=1`; configured operator tokens can answer each parked call once, while console cookies, API keys and run credentials retain no approval authority.
+Accounts-off servers can explicitly delegate individual tool approval decisions to a trusted backend with `AGENTRUN_HOST_APPROVALS=1`; configured operator tokens can answer each parked call once, while console cookies, API keys and run credentials retain no approval authority. Workspace-required tokens answer only their named workspace's runs, and the workspace capability advertises the route only while delegation is enabled.
 
 Deploy selected local Claude Code, Codex and Pi setups with `agentrun deploy PROJECT --from RUNTIME --to DESTINATION`.
+The hosted compatibility manifest names every route used during upload, including connector import and source sync.
+
 The CLI previews and uploads agent instructions, complete authored skill assets and supported configuration,
 then moves the same agent into managed execution. Application files and Git history stay in a separate Git-provider
 connection; the selected source folder supplies configuration context. `connect --from` stops after upload; `deploy --connected` preserves
@@ -67,6 +69,14 @@ MCP and OAuth requests honor the installed outbound proxy while retaining their 
 
 Native setup discovery drains its JSON output before exiting, including when a coding agent reads a large inventory through a pipe. Local deployment reports known fixed capture-limit and source-change explanations while withholding arbitrary exception details. The setup skill uses Codex's asynchronous question tool when available and keeps self-hosted deployment on the source computer, authenticating through the destination's device sign-in or a private token file on stdin.
 
+Proxy resolution records one decision for each success, refusal or cancellation, including checked addresses when available. Logs omit request paths, headers and malformed target text.
+
+Discover and capture portable Claude Code, Codex and Pi setups through the public `deployment-source` export. Setup snapshots retain exact instructions, distinct skill identities and assets, model and reasoning settings, native policy evidence and explicit exclusions without copying application files or source credentials. Bounded POSIX file reads verify granted roots and refuse symlink escapes, concurrent changes and incomplete captures. Move refuses a destination that cannot preserve the captured reasoning setting exactly.
+
+Capture retains a Codex skill whose declared name differs from its discovered folder, and resolves default profile directory aliases within the verified source roots before discovery. Missing skills and links outside those roots remain blockers.
+
+Preserve imported Pi models, tool permissions and reasoning settings through ordinary destination preparation. Verified source-owned Codex runs retain the exact native reasoning effort, including max and ultra; ordinary hosted runs retain their existing adapter ceiling and public thinking choices. Unsupported models and reasoning settings remain explicit preparation blockers.
+
 Imported setups verify their sandbox against the actual workspace storage mode before activation and before each run. A remote sandbox that cannot access a local workspace is refused before project preparation or run admission; the uploaded setup remains available for a supported destination.
 
 Owners and operator integrations can restore an absent cache only from the exact accepted setup snapshot. Verified readback and unchanged metadata checks preserve agent identity, revisions, managed projects and unresolved review receipts.
@@ -79,11 +89,13 @@ Setup-only synced computers stage file bytes and exact mode metadata without req
 
 Isolated run processes ask their trusted runner to verify the private placement receipt for its captured claim. The runner checks the live claim and lease before and after verification, returning only the placement result while storage credentials remain on the host.
 
+Staged setup verification completes before repository checkout, which uses only a fresh synced computer. Read-only preparation refusals release their placement ownership before destination writes begin; uncertain dispatched writes remain held. Archil SDK transport deadlines cover response bodies, honor the caller's cancellation, and never repeat an uncertain execution request.
+
 Moved setups recheck the current managed computer and storage prerequisites without regenerating their configuration. A confirmed unsupported storage preparation is a non-retryable admission refusal; uncertain execution outcomes retain their existing recovery evidence.
 
 Local setup uploads with missing connections remain drafts of the same agent. CLI and setup skills direct users to its regular Tools settings, where badges identify missing connections and Finish setup activates the retained upload. The agent becomes Ready afterward. Optional same-agent CLI resume remains available. Application repositories remain separate from the uploaded settings and skills.
 
-Saved setup recovery can acknowledge exact failed-run receipts under an atomic source, revision and idle-run guard. The confirmed acknowledgment is readable after a lost response. Recovery retains failed files and history without publishing a checkpoint or changing the saved setup.
+Saved setup recovery can acknowledge exact failed-run receipts under an atomic source, revision and idle-run guard. The confirmed acknowledgment is readable after a lost response. Recovery retains failed files and history without publishing a checkpoint or changing the saved setup. The reviewed source snapshot and saved project checkpoint are checked independently, and pausing future source sync does not prevent exact managed-run recovery.
 
 Source deployments can add optional GitHub repository access through an existing per-run connector without uploading application code or changing the imported setup. Each managed revision grants only repository contents and directory listings for one reviewed repository and immutable commit, preserves the source approval policy, and refuses unsafe paths before dispatch. Source MCP deny rules apply to repository operations as well as additional catalogue tools; original source connections retain their source-name permissions when a destination connection has a different label. Pending account selection blocks deployment; explicit removal or replacement reconciles the managed definition while retaining earlier revisions. The Console displays relative-path constraints and retains them when saving unrelated agent edits.
 
@@ -94,3 +106,7 @@ A tool-only save reuses freshly verified immutable snapshot bytes within that re
 Source status reports unsupported native capabilities before destination connection setup, using the same adapter tool mapping as final preparation. Explicit `--exclude-native subagents` captures a Cloud setup without delegated-agent tools while leaving the local source configuration unchanged.
 
 Connected Codex setups can explicitly omit subagents only at the destination, under the reviewed snapshot and revision. The accepted choice is visible in source status and pinned into run admission while captured skills, assets, connection choices and repository bindings remain unchanged. A new source snapshot needs fresh consent, and an uncertain save is reconciled through status without automatically repeating it.
+
+Admit new source-backed runs only against the current applied account scope and its live binding, ownership and credential guards. Ordinary instruction revisions retain their usable account scope, and accepted deliveries remain replayable without another dispatch.
+
+Keep optional repository access separate from source connection aliases and their denied or deselected operations. Remove the exact private repository choice when its agent is deleted or purged.

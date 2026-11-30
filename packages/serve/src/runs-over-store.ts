@@ -1,3 +1,4 @@
+import { sourceToolRunGuards } from "./source-sync/destination.js";
 import { toolSelectionRunGuards } from "./source-sync/tool-selection.js";
 import { repositoryRunGuards } from "./source-sync/repository.js";
 import { reconcileProjectCheckpoints } from "./source-sync/checkpoints.js";
@@ -436,6 +437,8 @@ type StartBody = { readonly maxCostUsd?: number; readonly place?: unknown; reado
 export interface StartDeps {
   /** A trusted host's native credential admission, pinned to this exact selected revision. */
   nativeCredential?(entry: AgentEntry, revision: Revision, reference?: HarnessCredentialReference): Promise<NativeCredentialAdmission | undefined>;
+  /** Read the pinned immutable source through the bounded, verified snapshot reader. Missing evidence refuses admission. */
+  sourceSnapshot?(agentId: string, digest: string): Promise<import("./native/source-snapshot-types.js").SourceSnapshot>;
   /** A new run id; defaults to a UUIDv7. */
   readonly newRunId?: () => string;
   /** newRunId names an id the caller chose (a create's `run_id`), which another start may be asking for at once: the start
@@ -714,6 +717,11 @@ export async function startRun(store: Store, deps: StartDeps, entry: AgentEntry,
   let { launch } = prepared;
   const { revision, nativeCredential } = prepared;
   const repositoryGuards = sourceSyncOf(revision.body) ? [...await repositoryRunGuards(store, entry.agent.id, revision.body), ...await toolSelectionRunGuards(store, entry.agent.id, revision.body)] : [];
+  const source = sourceSyncOf(revision.body);
+  if (source && !deps.sourceSnapshot) throw new ApiError("agent_not_runnable", "Verify this source's current account requirements before starting a run.");
+  const sourceTools = source ? await sourceToolRunGuards(store, entry.agent.id, revision.body, entry.revision?.body,
+    await deps.sourceSnapshot!(entry.agent.id, source.snapshot)) : { settingsGuards: [], mcpGuards: [] };
+  repositoryGuards.push(...sourceTools.settingsGuards);
   const target = keyTargetOf(launch, revision);
   keyedOrRefused(deps, target, sealed);
   const runId = (deps.newRunId ?? uuidv7)();
@@ -738,7 +746,7 @@ export async function startRun(store: Store, deps: StartDeps, entry: AgentEntry,
     const labels = labelsOf(body.labels);
     return await withHeldFiles(store, deps, runId, entry.agent.id, revision, launch, (launch) => {
       const initial = sealed?.(runId, launch, target) ?? null;
-      return store.runs.create({ id: runId, agentId: entry.agent.id, revisionId: revision.id, expectedCurrent: entry.agent.currentRevision, ...(repositoryGuards.length ? { settingsGuards: repositoryGuards } : {}), ...(origin ? { origin } : {}), ...(labels ? { labels } : {}), ...(firing ? { firing } : {}) }, { body: launchBody(launch), ...((sealed || native) ? { sealed: native ? native.seal(initial) : initial } : {}) });
+      return store.runs.create({ id: runId, agentId: entry.agent.id, revisionId: revision.id, expectedCurrent: entry.agent.currentRevision, ...(repositoryGuards.length ? { settingsGuards: repositoryGuards } : {}), ...(sourceTools.mcpGuards.length ? { mcpGuards: sourceTools.mcpGuards } : {}), ...(origin ? { origin } : {}), ...(labels ? { labels } : {}), ...(firing ? { firing } : {}) }, { body: launchBody(launch), ...((sealed || native) ? { sealed: native ? native.seal(initial) : initial } : {}) });
     });
   } catch (error) {
     // A used origin key never makes a second run: the store refuses it (StoreConstraint) and writes nothing, so an

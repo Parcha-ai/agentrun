@@ -46,45 +46,60 @@ test('a missing terminal checkpoint is reviewed by its actual attempt, never by 
 });
 
 // Guarded customer review uses actual committed receipts and independent store handles.
-async function guardedFixture(t) {
+async function guardedFixture(t, { savedCheckpoint = false, paused = false } = {}) {
   const { BACKGROUND_CONTEXT } = await import('@earendil-works/chord/context');
   const { commitWrites } = await import('@earendil-works/pi-durable/testing');
   const opened = await storeOn(t), { store } = opened;
-  const binding = { id: 'a'.repeat(64), snapshot: 'b'.repeat(64), project: 'b'.repeat(64), configuration: 'c'.repeat(64) };
+  let binding = { id: 'a'.repeat(64), snapshot: 'b'.repeat(64), project: 'b'.repeat(64), configuration: 'c'.repeat(64) };
   await store.agents.create({ id: 'review-agent', name: 'Review' }, { id: 'base', kind: 'agentic', body: { instructions: 'Keep policy.', sourceSync: binding } });
   await store.settings.put('source-sync.agent.review-agent', { version: 1, id: binding.id, agent_id: 'review-agent', enabled: true, snapshot: binding.snapshot, generation: 'grant', sequence: 1 });
   async function ended(id, checkpoint) {
-    await store.runs.create({ id, agentId: 'review-agent', revisionId: 'base' }, { body: { input: { content: 'Read only.' }, title: 'Read', place: { mode: 'runner' }, source_project: { version: 1, sourceId: binding.id, baselineRevision: 'base', digest: binding.project, receipt: 'd'.repeat(64) } } });
+    const revisionId = (await store.agents.get('review-agent')).currentRevision;
+    await store.runs.create({ id, agentId: 'review-agent', revisionId }, { body: { input: { content: 'Read only.' }, title: 'Read', place: { mode: 'runner' }, source_project: { version: 1, sourceId: binding.id, baselineRevision: revisionId, digest: binding.project, receipt: 'd'.repeat(64) } } });
     const claim = await store.claim(id, 'review-runner', { leaseMs: 60000 }), journal = store.journal(claim);
     await commitWrites(journal, [{ type: 'conversation', value: { id: 1 } }], BACKGROUND_CONTEXT);
     const entry = await journal.mintId(); journal.stage({ run: { state: 'ended' }, effect: entry });
     await commitWrites(journal, [{ type: 'entry', value: { id: entry, conversationId: 1, kind: 'agentrun.end', data: { state: 'ended', projectCheckpoint: checkpoint ?? { version: 1, status: 'uncertain', sourceId: binding.id, runId: id, epoch: 1, reason: 'project_not_settled' } } } }], BACKGROUND_CONTEXT);
     await journal.close(); return { run_id: id, entry_id: entry };
   }
+  if (savedCheckpoint) {
+    const { projectCandidate, reconcileProjectCheckpoints } = await import('../dist/source-sync/checkpoints.js');
+    const candidate = projectCandidate({ sourceId: binding.id, runId: 'saved-run', epoch: 1, baselineRevision: 'base', baselineDigest: binding.project, digest: 'e'.repeat(64) });
+    await ended('saved-run', candidate);
+    assert.equal((await reconcileProjectCheckpoints(store, 'review-agent'))[0].status, 'published');
+    binding = (await store.agents.revision(candidate.revision)).body.sourceSync;
+    assert.notEqual(binding.project, binding.snapshot);
+  }
+  if (paused) await store.settings.put('source-sync.agent.review-agent', { ...(await store.settings.get('source-sync.agent.review-agent')), enabled: false });
   const selector = await ended('failed-run');
-  const input = { snapshot: binding.snapshot, revision: 'base', current_project: binding.project, receipts: [selector], request_id: '11111111-1111-4111-8111-111111111111' };
+  const input = { snapshot: binding.snapshot, revision: (await store.agents.get('review-agent')).currentRevision, current_project: binding.project, receipts: [selector], request_id: '11111111-1111-4111-8111-111111111111' };
   return { ...opened, binding, ended, input, read: async () => ({ digest: binding.snapshot, scope: 'setup' }) };
 }
 
-test('guarded review records an exact lost-response witness without publishing or deleting retained checkpoints', async t => {
+for (const state of ['original', 'saved checkpoint', 'paused', 'paused saved checkpoint']) test(`guarded review records an exact lost-response witness for ${state} without publishing or deleting retained checkpoints`, async t => {
   const { guardedProjectReview, projectReviewStatus } = await import('../dist/source-sync/project-review.js');
-  const { store, input, read } = await guardedFixture(t);
+  const { store, input, read } = await guardedFixture(t, { savedCheckpoint: state.includes('saved checkpoint'), paused: state.includes('paused') });
   const before = await store.runs.projectCheckpoints({ agentId: 'review-agent' });
+  assert.equal((await projectReviewStatus(store, 'review-agent')).can_continue, true);
+  for (const field of ['snapshot', 'current_project'])
+    await assert.rejects(guardedProjectReview(store, 'review-agent', { ...input, [field]: 'f'.repeat(64) }, read), error => error.code === 'precondition_failed');
   await guardedProjectReview(store, 'review-agent', input, read);
   await guardedProjectReview(store, 'review-agent', input, read);
   const view = await projectReviewStatus(store, 'review-agent');
   assert.deepEqual(view.last_review, input); assert.deepEqual(view.receipts, []); assert.equal(view.can_continue, false);
-  assert.equal((await store.agents.get('review-agent')).currentRevision, 'base');
+  assert.equal((await store.agents.get('review-agent')).currentRevision, input.revision);
+  assert.equal((await store.settings.get('source-sync.agent.review-agent')).enabled, !state.includes('paused'));
   assert.deepEqual(await store.runs.projectCheckpoints({ agentId: 'review-agent' }), before);
 });
 
-for (const changed of ['snapshot', 'revision', 'new-receipt', 'pending', 'active']) test(`guarded review refuses ${changed} committed after its review and preserves every acknowledgment`, async t => {
+for (const changed of ['snapshot', 'revision', 'sync-enabled', 'new-receipt', 'pending', 'active']) test(`guarded review refuses ${changed} committed after its review and preserves every acknowledgment`, async t => {
   const { guardedProjectReview } = await import('../dist/source-sync/project-review.js');
   const { store, file, binding, ended, input, read } = await guardedFixture(t);
   const other = (await storeOn(t, { file, role: 'runner' })).store;
   const atomic = store.runs.reviewProject.bind(store.runs);
   store.runs.reviewProject = async value => {
     if (changed === 'snapshot') await other.settings.put('source-sync.agent.review-agent', { ...(await other.settings.get('source-sync.agent.review-agent')), snapshot: 'e'.repeat(64) });
+    if (changed === 'sync-enabled') await other.settings.put('source-sync.agent.review-agent', { ...(await other.settings.get('source-sync.agent.review-agent')), enabled: false });
     if (changed === 'revision') await other.agents.addRevision({ agentId: 'review-agent', id: 'new-revision', kind: 'agentic', body: { instructions: 'Owner edit.', sourceSync: binding } });
     if (changed === 'new-receipt') await ended('later-run');
     if (changed === 'pending') {

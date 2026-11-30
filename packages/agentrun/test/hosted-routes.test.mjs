@@ -5,6 +5,7 @@
 // a source calls it when the path stands alone as a string, a template whose `{param}`s are `${...}`, or the tail of
 // `${base}/...`, up to a closing quote, a query or another `${...}`. A route built on a variable that holds part of its path
 // (race's `${agentPath}/runs`, POST /agents/{agent_id}/runs) is not seen, so the list may name such a route by hand.
+// The deployment boundary test checks its observed requests too, including variable-built import and sync paths.
 import assert from "node:assert/strict";
 import { test } from "node:test";
 import { readFileSync, readdirSync } from "node:fs";

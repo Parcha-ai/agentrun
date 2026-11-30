@@ -83,6 +83,12 @@ test("connect then deploy keeps its identity, source assets, least-privilege gra
   assert.equal(await deployCapturedSetup(local.ctx, captured(), target, { fetch: peer.fetch }), 0);
   assert.deepEqual(JSON.parse(local.output().out).agent_id, "remote-existing");
   assert.equal(peer.seen.filter(x => x.path.endsWith("/import")).length, 1);
+  const hostedRoutes = JSON.parse(readFileSync(new URL('../package.json', import.meta.url), 'utf8')).agentrun.hostedRoutes;
+  const requiredRoutes = peer.seen.map(request => request.path.slice('/v2'.length)
+      .replace('/connectors/connector', '/connectors/{connector_id}')
+      .replace(`/targets/${peer.state.target_id}`, '/targets/{target_id}')
+      .replace('/agents/remote-existing', '/agents/{agent_id}'));
+  assert.deepEqual([...new Set(requiredRoutes.filter(route => !hostedRoutes.includes(route)))], [], 'every observed deployment request must be declared in hostedRoutes');
   assert.deepEqual(peer.seen.find(x => x.path.endsWith("/move")).body, { snapshot: snapshot().digest });
   assert.equal(peer.seen.filter(x => x.path.endsWith("/sync")).length, 1);
   assert.equal(JSON.parse(local.output().out).console_url, "https://console.example/#/agents/remote-existing");

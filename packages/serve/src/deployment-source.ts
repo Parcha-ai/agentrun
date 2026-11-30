@@ -63,6 +63,8 @@ export async function deploymentSource(options: DeploymentSourceOptions): Promis
     || isAbsolute(explicit) && ["opencode-settings", "goose-settings"].includes(sourceRuntimeProtocol(options.runtime)))) environment[facts.homeEnvironment] = await realpath(explicit);
   let captureHome = sourceConfigHome(options.runtime, sourceHome, environment);
   try { captureHome = await realpath(captureHome); } catch (error) { if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error; }
+  if (facts.homeEnvironment && ["claude-json", "codex-json", "pi-settings", "cursor-settings"].includes(sourceRuntimeProtocol(options.runtime)))
+    environment[facts.homeEnvironment] = captureHome;
   const target: SourceTarget = isNativeRuntime(options.runtime)
     ? await selectedNative({ project: sourceProject, runtime: options.runtime, selector }, environment)
     : await setupTarget(options.runtime, sourceProject, selector, environment);

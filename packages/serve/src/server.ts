@@ -1,4 +1,4 @@
-import { bindSourceRepository, repositoryChoice } from "./source-sync/repository.js";
+import { bindSourceRepository, repositoryChoice, repositoryKey } from "./source-sync/repository.js";
 import { modelsInFlight } from "./in-flight.js";
 import { CALLS_PAGE_ROWS } from "./timeline/index.js";
 import { prepareProjectSkillEdit } from "./source-sync/skill-edits.js";
@@ -1275,7 +1275,7 @@ function capabilitiesWith(env: NodeJS.ProcessEnv, maxRuns: number, harnesses: Ha
       /** Whether a request's workspace keeps it to its own agents, runs, imported packages and files (workspace-scope.ts):
        *  the header that names it, `enforced` on an API-only server alone and `required_for_tokens` when a token must send
        *  it (both set at the answer, as api_keys.routes is), and the operations a scoped request is served (WORKSPACE_ROUTES). */
-      workspaces: { header: WORKSPACE_NAME, enforced: false, required_for_tokens: false, routes: [...WORKSPACE_ROUTES].sort() },
+      workspaces: { header: WORKSPACE_NAME, enforced: false, required_for_tokens: false, routes: [...WORKSPACE_ROUTES, ...(switched.hostApprovals ? ["answerApproval"] : [])].sort() },
       quotes: false,
       usage: { basis: "estimate", meters: ["tokens", "tools", "browser_time", "learning"] },
       efforts: [...EFFORTS],
@@ -2758,11 +2758,9 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
   } };
   const sourceProjects = projectPlacement({ snapshots: agentId => sourceSnapshotReader(store, agentId, sourceWorkspaces),
     hold: ({ agentId }) => beginSourceIO(store, agentId, "placement"),
-    destination: async target => {
-      const materialization = await sourcePreparationMaterialization(store, target.revision, target.snapshot, target.launch,
-        { env: sourceWorkspaces.env, sealKey, kinds: claimRegistry(), ...(options.faux ? { keyTable: fauxOf().keyTable } : {}) });
-      return openRunPlacement(store, { ...target, ...(materialization ? { materialization } : {}) }, sourceWorkspaces);
-    },
+    prepare: target => sourcePreparationMaterialization(store, target.revision, target.snapshot, target.launch,
+      { env: sourceWorkspaces.env, sealKey, kinds: claimRegistry(), ...(options.faux ? { keyTable: fauxOf().keyTable } : {}) }),
+    destination: target => openRunPlacement(store, target, sourceWorkspaces),
     placeUploads: async ({ runId, launch, workspace }) => {
       const { files, bytesOf } = await uploads.heldFiles(runId, launch.files ?? []);
       await uploads.copyInto(workspace, files, bytesOf);
@@ -2818,6 +2816,7 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
         },
       };
     },
+    sourceSnapshot: (agentId, digest) => sources.sync.options.read(agentId, digest),
     project: { ...sourceProjects, place: async given => {
       try { return await checkedSourcePreparation(() => sourceProjects.place(given)); }
       catch (error) { if (error instanceof SnapshotError) throw new ApiError("agent_not_runnable", error.message); throw error; }
@@ -3788,7 +3787,7 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
       await forgetRunLearning(store.settings, agentId);
       await rm(join(data, "scratch", agentDirName(agentId)), { recursive: true, force: true });
       // Private source metadata is owned by this exact agent. Prefix siblings with dotted IDs are left alone.
-      for (const key of [`source-sync.agent.${agentId}`, `source-sync.local.${agentId}`, `source-sync.tool-selection.${agentId}`, `source-sync.project-review.${agentId}`]) await store.settings.remove(key);
+      for (const key of [`source-sync.agent.${agentId}`, `source-sync.local.${agentId}`, `source-sync.tool-selection.${agentId}`, `source-sync.project-review.${agentId}`, repositoryKey(agentId)]) await store.settings.remove(key);
       for (const prefix of [`source-sync.tool.${agentId}.`, `source-sync.checkpoint.${agentId}.`]) {
         for (const row of await store.settings.all({ prefix })) if (/^[a-f0-9]{64}$/.test(row.key.slice(prefix.length))) await store.settings.remove(row.key);
       }
@@ -8107,7 +8106,7 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
         if (req.headers.authorization !== undefined && !bearer(req.headers.authorization, req)) authFailed(raw, "wrong_token");
         return fail(new ApiError("bad_request", `The ${WORKSPACE_NAME} header is taken only on a request a server token (AGENTRUN_TOKENS) opens.`));
       }
-      const served = servedScoped(ROUTES, req.method, raw);
+      const served = servedScoped(ROUTES, req.method, raw, options.hostApprovals === true);
       if (served === "none") return fail(new ApiError("not_found", apiOnlyRefusal(raw)));
       if (served === "not_scoped") return fail(new ApiError("forbidden", `${raw} is not served to a request in a workspace (${WORKSPACE_NAME}).`, { details: { reason: "not_scoped" } }));
       return void inWorkspace(named, () => route(req, res, url, raw.slice(3))).catch(fail);

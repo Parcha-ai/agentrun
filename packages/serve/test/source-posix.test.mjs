@@ -115,3 +115,30 @@ test('macOS setup deployment omits application files while legacy capture preser
   assert.ok(working); assert.equal(Buffer.from(legacy.blobs[working.sha256], 'base64').toString(), 'uncommitted project content');
   assert.ok(legacy.project.git, 'legacy project capture retains restorable Git state');
 });
+
+
+test('deployment capture resolves the default Codex profile alias before discovery', async t => {
+  const root = await realpath(await mkdtemp(join(tmpdir(), 'source-posix-')));
+  t.after(() => rm(root, { recursive: true, force: true }));
+  const project = join(root, 'project'), home = join(root, 'home'), profile = join(root, 'profile'), bin = join(root, 'bin');
+  for (const path of [project, home, profile, bin]) await mkdir(path);
+  await symlink(profile, join(home, '.codex'));
+  await writeFile(join(bin, 'codex'), '#!/bin/sh\nprintf "codex-cli 0.171.0\\n"\n', { mode: 0o755 });
+  await writeFile(join(profile, 'config.toml'), `model="gpt-5.5"\n[projects.${JSON.stringify(project)}]\ntrust_level="trusted"\n[features]\napps=false\nplugins=false\nimage_generation=false\n[cloud.skills]\nenabled=false\n`);
+  await writeFile(join(profile, 'AGENTS.md'), 'Read the selected source instructions.');
+  const environment = { HOME: home, PATH: bin };
+  const linked = await deploymentSource({ project, runtime: 'codex', environment });
+  assert.equal(linked.snapshot.complete, true, JSON.stringify(linked.snapshot.blockers));
+  validateSourceSnapshot(linked.snapshot);
+  assert.equal(linked.snapshot.instructions.text, 'Read the selected source instructions.');
+  assert.ok(linked.target.configuration.some(item => item.path === join(profile, 'config.toml')));
+  const direct = await deploymentSource({ project, runtime: 'codex', environment: { ...environment, CODEX_HOME: profile } });
+  assert.equal(direct.snapshot.digest, linked.snapshot.digest, 'default alias and explicit canonical profile capture identical setup bytes');
+  assert.equal(environment.CODEX_HOME, undefined, 'capture does not alter the caller environment');
+  const outside = join(root, 'outside'); await mkdir(outside);
+  await writeFile(join(outside, 'private.md'), 'Unapproved source content.');
+  await rm(join(profile, 'AGENTS.md')); await symlink(join(outside, 'private.md'), join(profile, 'AGENTS.md'));
+  const escaped = await deploymentSource({ project, runtime: 'codex', environment });
+  assert.equal(escaped.snapshot.complete, false);
+  assert.equal(JSON.stringify(escaped.snapshot).includes('Unapproved source content.'), false);
+});

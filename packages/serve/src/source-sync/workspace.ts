@@ -103,7 +103,7 @@ async function backend(store: SourceStore, agentId: string, options: SourceWorks
       ...(target.launch?.archilDisk ? { launch: target.launch.archilDisk } : {}), ...(options.signal ? { signal: options.signal } : {}) });
   }
   const disk = (options.control?.makeDisk ?? archilDisk)({ disk: launchDisk.diskId, region: settings.region, s3BaseUrl: settings.s3Url,
-    key: () => value, ...(options.control?.baseUrl ? { baseUrl: options.control.baseUrl } : {}) });
+    key: () => value, ...(options.signal ? { signal: options.signal } : {}), ...(options.control?.baseUrl ? { baseUrl: options.control.baseUrl } : {}) });
   const opened: ReturnType<typeof archilWorkspace>[] = [];
   const open = (key: string): Workspace => {
     const work = archilWorkspace(disk, key, { image: { baseImage: settings.image ?? DEFAULT_ARCHIL_EXEC_IMAGE } }); opened.push(work); return work;
