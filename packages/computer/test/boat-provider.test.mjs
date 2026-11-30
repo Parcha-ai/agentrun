@@ -111,7 +111,7 @@ test("get reads a sandbox: provisioning and its kin are starting, ready, idle an
 	const { vendor, host } = boatOf();
 	const { id } = await host.create(request(), CTX);
 	const { sandbox } = vendor.sandboxes.get(id);
-	assert.deepEqual(await host.get(id, CTX), { id, labels: LABELS, state: "starting", createdAt: new Date(sandbox.createdAt), endsAt: new Date(sandbox.archiveAfter) });
+	assert.deepEqual(await host.get(id, CTX), { id, labels: LABELS, state: "starting", createdAt: new Date(sandbox.createdAt), endsAt: new Date(sandbox.archiveAfter), resources: { cpus: 2, memoryMb: 4096 } });
 	// The fake's own reads-until-ready are spent, so each state below reads back as set.
 	vendor.sandboxes.get(id).reads = Number.POSITIVE_INFINITY;
 	const states = { init: "starting", provisioning: "starting", provisioned: "starting", cloning: "starting", ready: "running", idle: "running", running: "running", archiving: "stopped", archived: "stopped", error: "gone", cancelled: "gone", sinking: "stopped" };
@@ -126,6 +126,42 @@ test("get reads a sandbox: provisioning and its kin are starting, ready, idle an
 	const before = vendor.calls.length;
 	assert.equal(await host.get("computer-0123456789ab", CTX), undefined, "an id not of boat's form is none, with no call");
 	assert.equal(vendor.calls.length, before);
+});
+
+test("get and list read boat's size as it answers it: vcpu as the CPUs, memoryGB in GiB as the memory; a figure boat leaves out, or one that is no whole count above 0, is none", async () => {
+	const { vendor, host } = boatOf();
+	const small = await host.create(request(), CTX);
+	const large = await host.create(request({ name: "computer-0123456789ac", cpus: 8 }), CTX);
+	assert.deepEqual((await host.get(small.id, CTX)).resources, { cpus: 2, memoryMb: 4096 });
+	assert.deepEqual((await host.get(large.id, CTX)).resources, { cpus: 8, memoryMb: 16_384 });
+	const listed = new Map((await host.list({}, CTX)).map((machine) => [machine.id, machine.resources]));
+	assert.deepEqual([listed.get(small.id), listed.get(large.id)], [{ cpus: 2, memoryMb: 4096 }, { cpus: 8, memoryMb: 16_384 }]);
+	// The figure boat says wins over the size asked: a sandbox resumed onto xlarge reads as xlarge.
+	Object.assign(vendor.sandboxes.get(large.id).sandbox, { type: "xlarge", vcpu: 16, memoryGB: 32 });
+	assert.deepEqual((await host.get(large.id, CTX)).resources, { cpus: 16, memoryMb: 32_768 });
+	const { sandbox } = vendor.sandboxes.get(small.id);
+	delete sandbox.memoryGB;
+	assert.deepEqual((await host.get(small.id, CTX)).resources, { cpus: 2 }, "memoryGB left out: no memory figure");
+	delete sandbox.vcpu;
+	assert.equal("resources" in (await host.get(small.id, CTX)), false, "neither: no resources");
+	for (const [vcpu, memoryGB] of [[0, 0], [2.5, "4"], [-2, null]]) {
+		Object.assign(sandbox, { vcpu, memoryGB });
+		assert.equal("resources" in (await host.get(small.id, CTX)), false, `vcpu ${vcpu} and memoryGB ${memoryGB} are no figures`);
+	}
+});
+
+test("a computer the provider makes answers boat's size as its resources, the vendor's figure over the spec's, so its time is priced by it", async (t) => {
+	const machines = fakeHost();
+	const { vendor, provider } = boatOf(t, { backend: machines.host, readyAfter: 0 }, { daemonPath: DAEMON_PATH, timeouts: TIMEOUTS });
+	assert.equal(BOAT.sized, true);
+	const asked = await provider.create({ image: BOAT_IMAGE, lifetimeMs: 600_000, network: "open", cpus: 8 }, { requestId: "req-large" });
+	assert.ok(asked.ok, asked.ok ? "" : asked.error.message);
+	assert.deepEqual(asked.value.resources, { cpus: 8, memoryMb: 16_384 });
+	const plain = await provider.create({ image: BOAT_IMAGE, lifetimeMs: 600_000, network: "open" }, { requestId: "req-plain" });
+	assert.ok(plain.ok, plain.ok ? "" : plain.error.message);
+	assert.deepEqual(plain.value.resources, { cpus: 2, memoryMb: 4096 }, "no size asked: the base's small, as boat answers it");
+	for (const made of [asked.value, plain.value]) assert.ok((await provider.release(made, "delete")).ok);
+	assert.equal(vendor.sandboxes.size, 0, "every sandbox made was deleted");
 });
 
 test("list asks for the computers' name prefix and the labels, every page, and keeps only the sandboxes that carry the asked labels: a listing that answers more is filtered here", async () => {

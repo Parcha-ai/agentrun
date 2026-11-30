@@ -27,6 +27,8 @@
 // - That label values come back byte for byte, an "=" inside a value included, through the label= filter.
 // - Ubuntu's sudo with use_pty and no terminal: the command gets the channel's pipes as they are.
 // - The trial's 2 h cap on ttlSeconds (a longer lifetime is boat's 400, invalid).
+// - vcpu and memoryGB on every GET /sandboxes/{id}: the OpenAPI's Sandbox has them ("guaranteed by this sandbox's
+//   type") but not as required, and the TypeScript SDK's docs read them after a create. One left out is no figure.
 import { isIP } from "node:net";
 import { BOAT, BOAT_IMAGE } from "./descriptors/boat.js";
 import { DEADLINE_LABEL, show } from "./drift.js";
@@ -53,6 +55,9 @@ export interface BoatSandbox {
 	createdAt?: string;
 	/** When boat stops the sandbox: now plus ttlSeconds at the create or the last PATCH; null for none. */
 	archiveAfter?: string | null;
+	/** The vCPUs and the RAM in GB its type guarantees, its size now (created, resumed or forked onto). */
+	vcpu?: number;
+	memoryGB?: number;
 }
 
 /** The boat provider's options: the key and ssh2, then the shared adapter's (HostedOptions). */
@@ -146,7 +151,13 @@ const STATES: Record<string, Machine["state"]> = {
 	cancelled: "gone",
 };
 
-/** A sandbox as the adapter reads a machine: its state (one this provider does not know is stopped, in words), labels, start and auto-stop. */
+/** A whole count above 0, as boat's sizes are; anything else is no figure. */
+const countOf = (value: unknown): number | undefined => (typeof value === "number" && Number.isInteger(value) && value > 0 ? value : undefined);
+
+/**
+ * A sandbox as the adapter reads a machine: its state (one this provider does not know is stopped, in words), labels,
+ * start and auto-stop, and its size as boat says it (vcpu, and memoryGB in GiB, as the sizes' 4 GB is 4096 MiB).
+ */
 function machineOf(sandbox: BoatSandbox): Machine {
 	const state = STATES[sandbox.state];
 	const why =
@@ -157,6 +168,9 @@ function machineOf(sandbox: BoatSandbox): Machine {
 				: undefined;
 	const created = dateOf(sandbox.createdAt);
 	const ends = dateOf(sandbox.archiveAfter ?? undefined);
+	const cpus = countOf(sandbox.vcpu);
+	const gb = countOf(sandbox.memoryGB);
+	const resources = { ...(cpus === undefined ? {} : { cpus }), ...(gb === undefined ? {} : { memoryMb: gb * 1024 }) };
 	return {
 		id: sandbox.id,
 		labels: { ...(sandbox.labels ?? {}) },
@@ -164,6 +178,7 @@ function machineOf(sandbox: BoatSandbox): Machine {
 		...(created ? { createdAt: created } : {}),
 		...(ends ? { endsAt: ends } : {}),
 		...(why === undefined ? {} : { why }),
+		...(Object.keys(resources).length > 0 ? { resources } : {}),
 	};
 }
 

@@ -3465,7 +3465,7 @@ the host's `ssh2` package (no SDK).
 | MachineHost | boat |
 | --- | --- |
 | `create` | `POST /sandboxes` with the request's name, the labels as boat's map, the whole lifetime as `ttlSeconds` (at most boat's 30 days; boat stops a sandbox that long after create or the last PATCH, activity or not, and 3600 s when none is sent), `noEnv: true`, `snapshots: false`, a size (`type`) when the spec names one or the base is asked (`small`), `from` for a snapshot or share code, and the request's name as the `Idempotency-Key`: a create sent again is the same sandbox, another body under the name a 409, `exists` |
-| `get` | `GET /sandboxes/{id}`: `init`, `provisioning`, `provisioned` and `cloning` are starting, `ready`, `idle` and `running` running, `archiving` and `archived` stopped, `error` and `cancelled` gone in boat's words, any other state stopped; a 404 is none |
+| `get` | `GET /sandboxes/{id}`: `init`, `provisioning`, `provisioned` and `cloning` are starting, `ready`, `idle` and `running` running, `archiving` and `archived` stopped, `error` and `cancelled` gone in boat's words, any other state stopped; its `vcpu` and `memoryGB` (in GiB) as the machine's resources, which a create answers, so the descriptor is `sized` and serve prices boat's time by them; a 404 is none |
 | `list` | `GET /sandboxes?namePrefix=computer-&limit=200` with one `label=name=value` per asked label, every page, then the prefix and labels held again here |
 | `delete` | `DELETE /sandboxes/{id}` with `X-Ascii-Confirm-Delete: <id>`; a 404 is done |
 | `exec` | SSH ([`src/hosted/ssh-exec.ts`](src/hosted/ssh-exec.ts)) to the sandbox's sshd: the provider's own ed25519 public key handed to boat once per sandbox (`POST /sandboxes/{id}/sshkey`), the login boat answers (`user`, also when the answer names none, passwordless sudo), each command and kill under `sudo -n --`, and the sshd pinned by the sha256 of the host key boat answers, the pin required: an answer with no host key this provider reads is a `vendor` error before any connection, and an sshd showing another key is `denied` in the handshake, before a username is sent; the next exec asks boat again |
@@ -3481,7 +3481,9 @@ creates a minute, so a conformance run on it takes `--concurrency 2`.
 Unverified until the live run: root making a network namespace under sudo; the host key's form (an OpenSSH line); the
 sshkey call taking a key as soon as the sandbox reads ready; which of `machineIp` and `sshEndpoint` to dial when boat
 answers both (`sshEndpoint` is used); what a read answers between a delete's 202 and its end; label values coming back
-byte for byte; sudo handing the command the channel's pipes with no terminal; the trial's 2-hour cap; and `/dev/fuse`.
+byte for byte; sudo handing the command the channel's pipes with no terminal; the trial's 2-hour cap; `/dev/fuse`; and
+`vcpu` and `memoryGB` on every read (the OpenAPI's `Sandbox` has them, not as required fields; one left out is no figure,
+so that resource's time is unpriced, never $0).
 
 ## InstaBox
 

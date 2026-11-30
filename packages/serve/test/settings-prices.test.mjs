@@ -84,8 +84,8 @@ test("a metered provider whose computers say no size is unpriced for every compu
 test("every metered computer provider says whether its create answers the size it runs at: the ones that do are priced, the rest unpriced (a new provider is decided here)", async () => {
   const { PROVIDERS } = await import("@parcha/agentrun-computer");
   const computers = PROVIDERS.filter((entry) => entry.metered && entry.kinds.some((kind) => kind === "sandbox" || kind === "desktop"));
-  assert.deepEqual(computers.filter((entry) => entry.sized === true).map((entry) => entry.id).sort(), ["agent37", "daytona", "e2b", "fly", "groundbox", "instabox", "modal", "northflank", "orgo", "render"]);
-  assert.deepEqual(computers.filter((entry) => entry.sized !== true).map((entry) => entry.id).sort(), ["boat", "boxd", "cloudflare", "morph", "smolcloud", "sprites", "vercel"]);
+  assert.deepEqual(computers.filter((entry) => entry.sized === true).map((entry) => entry.id).sort(), ["agent37", "boat", "daytona", "e2b", "fly", "groundbox", "instabox", "modal", "northflank", "orgo", "render"]);
+  assert.deepEqual(computers.filter((entry) => entry.sized !== true).map((entry) => entry.id).sort(), ["boxd", "cloudflare", "morph", "smolcloud", "sprites", "vercel"]);
 });
 
 test("browser prices: the setting wins over the list, the list where none is set, an unreadable setting unpriced, a provider only a setting names", async (t) => {

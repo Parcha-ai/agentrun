@@ -189,7 +189,8 @@ provider spec.
   sudo user alone, the exec pre-check and the provider's Core cases included.
 - **Open:** no image of ours, so no desktop or Archil mount yet (a saved snapshot of the box image would give both).
   Unverified until the live run: root's network namespace under sudo, the host key's form, whether the sshkey call takes
-  a key as soon as the sandbox reads ready, what a read answers mid-delete, label values byte for byte, `/dev/fuse`.
+  a key as soon as the sandbox reads ready, what a read answers mid-delete, label values byte for byte, `/dev/fuse`,
+  and `vcpu` and `memoryGB` on every read (its time is priced by them).
 
 ### boxes.dev
 

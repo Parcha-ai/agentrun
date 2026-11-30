@@ -12,6 +12,10 @@ export const BOAT = defineProvider({
 	label: "boat",
 	keys: [{ name: "BOAT_API_KEY", option: "apiKey", required: true }],
 	metered: true,
+	// Its get answers the sandbox's vcpu and memoryGB, "guaranteed by this sandbox's type" (the OpenAPI's Sandbox,
+	// https://docs.boat.dev/openapi/boat-v1.yaml; the TypeScript SDK's "Machine size" reads them after a create), and the
+	// create's read-back is a get. Unverified until the live run; a get without them leaves that figure unpriced.
+	sized: true,
 	mounts: [],
 	// All three are init's, through root in the microVM (unverified until the live run: netns under the exec user's sudo).
 	network: ["none", "open", "allow"],
