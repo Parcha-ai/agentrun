@@ -74,7 +74,7 @@ test("a start whose environment moved only what another harness's error words re
   await seed(store, { failed: 6, ended: 3 });
   // With only an OpenRouter key, a run on claude-agent (or goose) is refused that key; with Anthropic's own endpoint set
   // beside it, the run is refused Anthropic's key instead. A pi run's words name OpenRouter's key either way.
-  const env = { PATH: "/usr/bin", OPENROUTER_API_KEY: "test-only" };
+  const env = { PATH: "/usr/bin", OPENROUTER_API_KEY: "o".repeat(20) };
   assert.equal(await start(t, store, deps(env)), 9);
   assert.equal(await start(t, store, deps({ ...env, ANTHROPIC_BASE_URL: "http://127.0.0.1:9" })), 6, "another harness's refused key moved: each failed run's listing is rebuilt");
 });
