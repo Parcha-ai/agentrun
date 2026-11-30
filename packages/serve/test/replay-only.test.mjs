@@ -291,25 +291,23 @@ test("a key's run in the store is its workspace's: with no answer kept, another 
   const w1Agent = await w1First("POST", "/agents", { definition: { version: 1, name: "W1 agent", instructions: "Answer.", skills: [], tools: [] } });
   assert.equal(w1Agent.status, 201, JSON.stringify(w1Agent.body));
   const key = { "idempotency-key": "w1-lost" };
-  const runs = [];
-  for (const [path, body] of [[`/agents/${w1Agent.body.agent_id}/runs`, { input: { content: "Hello." } }], ["/runs", inline()]]) {
-    const created = await w1First("POST", path, body, key);
-    assert.equal(created.status, 202, JSON.stringify(created.body));
-    runs.push([path, created.body.run_id]);
-  }
+  const path = `/agents/${w1Agent.body.agent_id}/runs`;
+  const created = await w1First("POST", path, { input: { content: "Hello." } }, key);
+  assert.equal(created.status, 202, JSON.stringify(created.body));
+  // POST /runs is not served in a workspace, the read as the create: its gate is the create's.
+  const inlineRead = await w1First("POST", "/runs", {}, { ...key, ...READ });
+  assert.deepEqual([inlineRead.status, inlineRead.body.error?.code], [403, "forbidden"], JSON.stringify(inlineRead.body));
   await first.close();
   assert.equal(existsSync(join(data, ".idempotency.json")), false, "no key was saved");
   await rm(partial, { recursive: true });
   const next = await serve(t, options);
   const as = (token, workspace) => (method, path, body, headers = {}) => client(next.baseUrl, token)(method, path, body, { ...(workspace ? { "agentrun-workspace": workspace } : {}), ...headers });
-  for (const [path, runId] of runs) {
-    for (const [who, api] of [["W2", as(SCOPED, "org:two")], ["the operator, unscoped", as(OPERATOR)]]) {
-      const read = await api("POST", path, {}, { ...key, ...READ });
-      assert.deepEqual([read.status, read.body.error?.code], [404, "not_found"], `${path}, ${who}: ${JSON.stringify(read.body)}`);
-    }
-    const own = await as(SCOPED, "org:one")("POST", path, {}, { ...key, ...READ });
-    assert.deepEqual([own.status, own.headers.get("idempotent-replayed"), own.body.run_id], [202, "true", runId], `${path}: ${JSON.stringify(own.body)}`);
+  for (const [who, api] of [["W2", as(SCOPED, "org:two")], ["the operator, unscoped", as(OPERATOR)]]) {
+    const read = await api("POST", path, {}, { ...key, ...READ });
+    assert.deepEqual([read.status, read.body.error?.code], [404, "not_found"], `${who}: ${JSON.stringify(read.body)}`);
   }
+  const own = await as(SCOPED, "org:one")("POST", path, {}, { ...key, ...READ });
+  assert.deepEqual([own.status, own.headers.get("idempotent-replayed"), own.body.run_id], [202, "true", created.body.run_id], JSON.stringify(own.body));
 });
 
 const KEYED_PARALLEL = new URL("./fixtures/faux-parallel-keys.mjs", import.meta.url).pathname;
