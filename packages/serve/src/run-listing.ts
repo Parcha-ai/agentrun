@@ -75,7 +75,19 @@ export interface Lister {
 }
 
 /** The lister over `store`, its passes not started (Lister.start): a list may build through it before they are. */
-export function createLister(store: Store, depsOf: () => ViewDeps, options: { readonly log?: (line: string, error: Error) => void; readonly now?: () => number; readonly idleMs?: number } = {}): Lister {
+export function createLister(
+  store: Store,
+  depsOf: () => ViewDeps,
+  options: {
+    readonly log?: (line: string, error: Error) => void;
+    /** Told once per start, after its first pass marked rows: whether it relisted the failed runs' listings (`keyed`:
+     *  KEYS_SETTING moved, or the server has no seal key) and how many rows it marked behind (`marked`, held runs' too).
+     *  A boolean and a count, never a value. */
+    readonly relisted?: (fields: { keyed: boolean; marked: number }) => void;
+    readonly now?: () => number;
+    readonly idleMs?: number;
+  } = {},
+): Lister {
   const now = options.now ?? Date.now;
   /** Infinity: no pass of its own, only those settled() asks for. */
   const idleMs = options.idleMs ?? LISTER_IDLE_MS;
@@ -115,11 +127,12 @@ export function createLister(store: Store, depsOf: () => ViewDeps, options: { re
     if (relistKeys) {
       const keys = keysOf(deps);
       const moved = keys === undefined || (await store.settings.get(KEYS_SETTING)) !== keys;
-      await store.runs.relist({ flags: LISTING_HELD | (moved ? LISTING_KEYED : 0) });
+      const marked = await store.runs.relist({ flags: LISTING_HELD | (moved ? LISTING_KEYED : 0) });
       // Saved once the rows are marked: a start that stops between the two marks them again, as does the next pass of
       // one whose relist failed.
       if (moved && keys !== undefined) await store.settings.put(KEYS_SETTING, keys);
       relistKeys = false;
+      options.relisted?.({ keyed: moved, marked });
     }
     for (const [agentId, seen] of folders) {
       const statuses = await deps.statuses?.(agentId);
