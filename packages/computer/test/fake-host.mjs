@@ -145,6 +145,9 @@ const START = Date.now();
  *  - archil: root verbs' answers, as fake-archil.mjs's;
  *  - sockets: the path sockets every machine holds, which the sockets script closes where a pattern names them;
  *    socketsFail: a path among them whose chmod fails;
+ *  - owners: directories of the image owned by a uid that is not root ({ "/opt": 1000 }, each drwxr-xr-x), until the
+ *    root-only script names one or a directory above it; install's hold of the daemon's path refuses the first it
+ *    meets, from the daemon's directory's parent up, in the script's words and its exit 6, having installed nothing;
  *  - stale: the listing reads each machine as its create made it, running, forever: it keeps a deleted machine, and
  *    shows create's end and labels after a timer moved (E2B's Sandbox.list, read live 11-14). get stays current.
  *  - clock ({ now() }) with the vendor's own timers on it: idle, the ms after which it ends a machine no exec reached;
@@ -181,6 +184,7 @@ export function fakeHost({
 	sockets = [],
 	socketsFail,
 	rootOnlyFail,
+	owners = {},
 	stale = false,
 	descriptor = FAKE_DESCRIPTOR,
 	clock = { now: () => Date.now() },
@@ -487,7 +491,7 @@ export function fakeHost({
 				if (text.length < length || stored) return;
 				stored = true;
 				m.files.set(argv[4], Buffer.from(text.slice(0, length), "base64"));
-				fake.uploads.push({ machine: m.id, path: argv[4], through: "exec" });
+				fake.uploads.push({ machine: m.id, path: argv[4], through: "exec", ...(m.rootOnly ? { rootOnly: [...m.rootOnly] } : {}) });
 				proc.exit(0);
 			};
 			proc.onWrite = done;
@@ -512,6 +516,17 @@ export function fakeHost({
 				if (install !== 0 || bytes === undefined) {
 					proc.out.push(`installing the daemon at ${daemon} failed\n`);
 					return proc.exit(install || 5);
+				}
+				// held "${b%/*}": the daemon's directory's parent and each directory above it is root's alone, unless owners
+				// names it and no path the root-only script made root's is it or above it.
+				const up = (path) => path.slice(0, path.lastIndexOf("/")) || "/";
+				const madeRoots = (path) => (m.rootOnly ?? []).some((root) => path === root || path.startsWith(`${root}/`));
+				for (let path = up(up(daemon)); ; path = up(path)) {
+					if (owners[path] !== undefined && !madeRoots(path)) {
+						proc.out.push(`the daemon at ${daemon} is not root's alone: ${path} is drwxr-xr-x, owner ${owners[path]}\n`);
+						return proc.exit(6);
+					}
+					if (path === "/") break;
 				}
 				m.files.delete(staging);
 				// A synced folder's directory, made the computer user's before init (box.workspace stands for another).
