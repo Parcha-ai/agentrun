@@ -1039,6 +1039,8 @@ __all__ = [
     "McpOAuthClientResponse",
     "McpServersResource",
     "MessageCreate",
+    "MessageCreateHarnessCredential1",
+    "MessageCreateHarnessCredential2",
     "MessageCreateMcpAuthValue",
     "MessageResult",
     "Meter",
@@ -1276,8 +1278,12 @@ __all__ = [
     "RunComputerHeld",
     "RunCreate",
     "RunCreateArchilDisk",
+    "RunCreateHarnessCredential1",
+    "RunCreateHarnessCredential2",
     "RunCreateInline",
     "RunCreateInlineArchilDisk",
+    "RunCreateInlineHarnessCredential1",
+    "RunCreateInlineHarnessCredential2",
     "RunCreateInlineMcpAuthValue",
     "RunCreateLearning",
     "RunCreateLearningSettings",
@@ -11532,6 +11538,7 @@ class RunCreateInline(_RunCreateInlineRequired, total=False):
     effort: Effort
     max_cost_usd: float
     quote_id: str
+    harness_credential: RunCreateInlineHarnessCredential1 | RunCreateInlineHarnessCredential2
     model_key: str
     keys: dict[str, str]
     mcp_auth: dict[str, RunCreateInlineMcpAuthValue | ComposioRunBinding]
@@ -11550,6 +11557,18 @@ class ExternalRef(TypedDict):
     kind: str
     id: str
     version: str | int
+
+
+class RunCreateInlineHarnessCredential1(TypedDict):
+    binding_id: str
+    generation: int
+
+
+class RunCreateInlineHarnessCredential2(TypedDict):
+    binding_id: str
+    generation: int
+    account_id: str
+    account_generation: int
 
 
 class RunCreateInlineMcpAuthValue(TypedDict):
@@ -11921,11 +11940,24 @@ class _MessageCreateRequired(TypedDict):
 
 
 class MessageCreate(_MessageCreateRequired, total=False):
+    harness_credential: MessageCreateHarnessCredential1 | MessageCreateHarnessCredential2
     said: str
     learn: bool
     model_key: str
     mcp_auth: dict[str, MessageCreateMcpAuthValue | ComposioRunBinding]
     keys: dict[str, str]
+
+
+class MessageCreateHarnessCredential1(TypedDict):
+    binding_id: str
+    generation: int
+
+
+class MessageCreateHarnessCredential2(TypedDict):
+    binding_id: str
+    generation: int
+    account_id: str
+    account_generation: int
 
 
 class MessageCreateMcpAuthValue(TypedDict):
@@ -11985,6 +12017,7 @@ class RunCreate(_RunCreateRequired, total=False):
     effort: Effort
     max_cost_usd: float
     quote_id: str
+    harness_credential: RunCreateHarnessCredential1 | RunCreateHarnessCredential2
     model_key: str
     keys: dict[str, str]
     mcp_auth: dict[str, RunCreateMcpAuthValue | ComposioRunBinding]
@@ -11997,6 +12030,18 @@ class RunCreate(_RunCreateRequired, total=False):
     hold_minutes: int
     run_id: str
     trigger_firing: RunCreateTriggerFiring
+
+
+class RunCreateHarnessCredential1(TypedDict):
+    binding_id: str
+    generation: int
+
+
+class RunCreateHarnessCredential2(TypedDict):
+    binding_id: str
+    generation: int
+    account_id: str
+    account_generation: int
 
 
 class RunCreateMcpAuthValue(TypedDict):
@@ -16133,8 +16178,8 @@ OPERATIONS: dict[str, Operation] = {
     "revokeNativeProviderAccount": Operation(method="DELETE", path="/native-provider/accounts/{account_id}", path_params=("account_id",), multi_segment=(), query=(), headers=(), body=OperationBody(required=True, types=("application/json",)), answer="json", secret=False, public_fields=(), tagged=False),
     "revokeSourceHarnessCredential": Operation(method="DELETE", path="/agents/{agent_id}/source/harness-credential", path_params=("agent_id",), multi_segment=(), query=(), headers=(), body=OperationBody(required=True, types=("application/json",)), answer="json", secret=False, public_fields=(), tagged=False),
     "listRuns": Operation(method="GET", path="/agents/{agent_id}/runs", path_params=("agent_id",), multi_segment=(), query=("limit", "cursor", "status", "scope", "label"), headers=(), body=None, answer="json", secret=False, public_fields=(), tagged=False),
-    "setNativeProviderAccount": Operation(method="PUT", path="/native-provider/accounts/{account_id}", path_params=("account_id",), multi_segment=(), query=(), headers=(), body=OperationBody(required=True, types=("application/json",)), answer="json", secret=False, public_fields=(), tagged=False),
-    "setSourceHarnessCredential": Operation(method="PUT", path="/agents/{agent_id}/source/harness-credential", path_params=("agent_id",), multi_segment=(), query=(), headers=(), body=OperationBody(required=True, types=("application/json",)), answer="json", secret=False, public_fields=(), tagged=False),
+    "setNativeProviderAccount": Operation(method="PUT", path="/native-provider/accounts/{account_id}", path_params=("account_id",), multi_segment=(), query=(), headers=(), body=OperationBody(required=True, types=("application/json",)), answer="json", secret=True, public_fields=(), tagged=False),
+    "setSourceHarnessCredential": Operation(method="PUT", path="/agents/{agent_id}/source/harness-credential", path_params=("agent_id",), multi_segment=(), query=(), headers=(), body=OperationBody(required=True, types=("application/json",)), answer="json", secret=True, public_fields=(), tagged=False),
     "setSourceSync": Operation(method="PATCH", path="/agents/{agent_id}/source", path_params=("agent_id",), multi_segment=(), query=(), headers=(), body=OperationBody(required=True, types=("application/json",)), answer="json", secret=False, public_fields=(), tagged=False),
     "setSourceToolSelection": Operation(method="PUT", path="/agents/{agent_id}/source/tool-selection", path_params=("agent_id",), multi_segment=(), query=(), headers=(), body=OperationBody(required=True, types=("application/json",)), answer="json", secret=False, public_fields=(), tagged=False),
     "unarchiveAgent": Operation(method="POST", path="/agents/{agent_id}/unarchive", path_params=("agent_id",), multi_segment=(), query=(), headers=(), body=None, answer="json", secret=False, public_fields=(), tagged=False),
@@ -16460,11 +16505,11 @@ class AgentsResource(Group):
         return self._call("listRuns", (agent_id,), None, {"limit": limit, "cursor": cursor, "status": status, "scope": scope, "label": label}, timeout=timeout)
 
     def set_native_provider_account(self, account_id: str, body: SetNativeProviderAccountBody, *, timeout: float | None = None) -> SetNativeProviderAccountResponse:
-        """Create or rotate one sealed shared account generation without granting agents or calling a model (PUT /native-provider/accounts/{account_id})."""
+        """Create or rotate one sealed shared account generation without granting agents or calling a model (PUT /native-provider/accounts/{account_id}). Its body's string values are secrets: each copy is cut from the answer, and a refusal keeps only its code."""
         return self._call("setNativeProviderAccount", (account_id,), body, None, timeout=timeout)
 
     def set_source_harness_credential(self, agent_id: str, body: SetSourceHarnessCredentialBody, *, timeout: float | None = None) -> SetSourceHarnessCredentialResponse:
-        """Save a write-only native key with separate provider billing consent; does not verify or run the model (PUT /agents/{agent_id}/source/harness-credential)."""
+        """Save a write-only native key with separate provider billing consent; does not verify or run the model (PUT /agents/{agent_id}/source/harness-credential). Its body's string values are secrets: each copy is cut from the answer, and a refusal keeps only its code."""
         return self._call("setSourceHarnessCredential", (agent_id,), body, None, timeout=timeout)
 
     def set_source_sync(self, agent_id: str, body: SetSourceSyncBody, *, timeout: float | None = None) -> SetSourceSyncResponse:

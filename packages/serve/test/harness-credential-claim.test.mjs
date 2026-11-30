@@ -18,6 +18,8 @@ import { claimSecrets } from '../dist/runner/claim-secrets.js';
 import { capModelOf } from '../dist/runner/cli-run-spec.js';
 import { toolLedger } from './support.mjs';
 import { storeOn } from './store-helpers.mjs';
+import { fauxEnvOf } from '../dist/server.js';
+import { besideRunEnv } from '../dist/runner/main.js';
 
 async function fixture(t, realInstall = false, shared = false) {
   const { store, dir: data, clock } = await storeOn(t), sealKey = randomBytes(32);
@@ -51,7 +53,16 @@ async function fixture(t, realInstall = false, shared = false) {
 test('claim credential custody requires exact sealed run, source, model, generation and live lease before opening bytes', async t => {
   const f = await fixture(t), open = (claim = f.claim, launch = f.launch) => claimNativeCredential(f.store, claim, launch, f.options, false);
   // Installation has its own pinned-binary suite; this test exercises the real SQLite/seal/claim boundary.
-  assert.deepEqual(await open(), { CURSOR_API_KEY: f.value });
+  for (const [name, env] of [
+    ['numeric switch', f.options.env],
+    ['text switch', { AGENTRUN_HOST_HARNESS_CREDENTIALS: 'true' }],
+    ['normalized text switch', { AGENTRUN_HOST_HARNESS_CREDENTIALS: ' TRUE ' }],
+    ['programmatic server option', besideRunEnv({}, fauxEnvOf({ data: f.data, hostHarnessCredentials: true }))],
+  ]) await t.test(name, async () => {
+    assert.deepEqual(await claimNativeCredential(f.store, f.claim, f.launch, { ...f.options, env }, false), { CURSOR_API_KEY: f.value });
+  });
+  const disabled = besideRunEnv(f.options.env, fauxEnvOf({ data: f.data, hostHarnessCredentials: false }));
+  await assert.rejects(claimNativeCredential(f.store, f.claim, f.launch, { ...f.options, env: disabled }, false));
   for (const change of [{ agentId: 'other-agent' }, { revision: 'other-revision' }, { model: 'cursor/other' }, { snapshot: 'e'.repeat(64) }, { generation: 2 }])
     await assert.rejects(open(f.claim, { ...f.launch, harnessCredential: { ...f.launch.harnessCredential, ...change } }));
   await assert.rejects(open({ ...f.claim, runner: 'other-runner' }));

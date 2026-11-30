@@ -841,6 +841,15 @@ export interface components {
   };
   MessageCreate: {
     content: string;
+    harness_credential?: {
+      binding_id: string;
+      generation: number;
+    } | {
+      binding_id: string;
+      generation: number;
+      account_id: string;
+      account_generation: number;
+    };
     said?: string;
     learn?: boolean;
     model_key?: string;
@@ -1179,6 +1188,15 @@ export interface components {
     effort?: components["Effort"];
     max_cost_usd?: number;
     quote_id?: string;
+    harness_credential?: {
+      binding_id: string;
+      generation: number;
+    } | {
+      binding_id: string;
+      generation: number;
+      account_id: string;
+      account_generation: number;
+    };
     model_key?: string;
     keys?: Record<string, string>;
     mcp_auth?: Record<string, {
@@ -1224,6 +1242,15 @@ export interface components {
     effort?: components["Effort"];
     max_cost_usd?: number;
     quote_id?: string;
+    harness_credential?: {
+      binding_id: string;
+      generation: number;
+    } | {
+      binding_id: string;
+      generation: number;
+      account_id: string;
+      account_generation: number;
+    };
     model_key?: string;
     keys?: Record<string, string>;
     mcp_auth?: Record<string, {

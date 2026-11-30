@@ -45,6 +45,19 @@ test("GET /v2/openapi.json without a credential: the contract it vendors, named 
   assert.deepEqual(doc.info["x-agentrun-serve"].contract_servers, VENDORED.servers);
 });
 
+test("native run starts and follow-ups accept the complete credential reference in the served client contract", async (t) => {
+  const { doc } = await served(t);
+  const binding = { binding_id: '10000000-0000-4000-8000-000000000001', generation: 1 };
+  const account = { account_id: '20000000-0000-4000-8000-000000000002', account_generation: 2 };
+  for (const [name, body] of [['RunCreate', { input: { content: 'Read the reference.' } }], ['MessageCreate', { content: 'Continue.' }]]) {
+    const schema = { $ref: `#/components/schemas/${name}` };
+    for (const grant of [binding, { ...binding, ...account }])
+      assert.deepEqual(schemaProblems(doc, schema, { ...body, harness_credential: grant }), [], `${name} accepts the exact binding tuple`);
+    for (const grant of [{ ...binding, generation: 0 }, { ...binding, account_id: account.account_id }, { ...binding, key: 'not-a-secret' }])
+      assert.notDeepEqual(schemaProblems(doc, schema, { ...body, harness_credential: grant }), [], `${name} refuses incomplete or secret-bearing grants`);
+  }
+});
+
 test("approving a note is the owner's password session alone, from the console with a JSON body: the operation names a cookie scheme and no token, and declares its empty JSON body, so a client generated from the document sends what the route takes", async (t) => {
   const { baseUrl, doc } = await served(t);
   const op = doc.paths["/agents/{agent_id}/learning/files/{file}/approve"].post;

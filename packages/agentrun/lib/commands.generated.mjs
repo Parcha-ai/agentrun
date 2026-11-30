@@ -974,59 +974,16 @@ export const COMMANDS = [
       "account_id"
     ],
     "multiSegment": [],
+    "publicFields": [],
     "query": [],
     "headers": [],
-    "bodyFlags": [
-      {
-        "name": "workspace_id",
-        "type": "string",
-        "required": true,
-        "description": ""
-      },
-      {
-        "name": "runtime",
-        "type": "string",
-        "enum": [
-          "cursor",
-          "antigravity"
-        ],
-        "required": true,
-        "description": ""
-      },
-      {
-        "name": "expected_generation",
-        "type": "integer",
-        "required": true,
-        "description": ""
-      },
-      {
-        "name": "request_id",
-        "type": "string",
-        "required": true,
-        "description": ""
-      },
-      {
-        "name": "label",
-        "type": "string",
-        "required": true,
-        "description": ""
-      },
-      {
-        "name": "key",
-        "type": "string",
-        "required": true,
-        "description": ""
-      }
-    ],
-    "bodyFill": {
-      "accept_external_provider_billing": true
-    },
+    "bodyFlags": [],
     "hasBody": true,
     "bodyRequired": true,
     "bodyTypes": [
       "application/json"
     ],
-    "secretBody": false,
+    "secretBody": true,
     "raw": false,
     "summary": "Create or rotate one sealed shared account generation without granting agents or calling a model"
   },
@@ -1042,55 +999,16 @@ export const COMMANDS = [
       "agent_id"
     ],
     "multiSegment": [],
+    "publicFields": [],
     "query": [],
     "headers": [],
-    "bodyFlags": [
-      {
-        "name": "snapshot",
-        "type": "string",
-        "required": true,
-        "description": ""
-      },
-      {
-        "name": "revision",
-        "type": "string",
-        "required": true,
-        "description": ""
-      },
-      {
-        "name": "expected_binding_id",
-        "type": "string",
-        "required": true,
-        "description": ""
-      },
-      {
-        "name": "expected_generation",
-        "type": "integer",
-        "required": true,
-        "description": ""
-      },
-      {
-        "name": "request_id",
-        "type": "string",
-        "required": true,
-        "description": ""
-      },
-      {
-        "name": "key",
-        "type": "string",
-        "required": true,
-        "description": ""
-      }
-    ],
-    "bodyFill": {
-      "accept_external_provider_billing": true
-    },
+    "bodyFlags": [],
     "hasBody": true,
     "bodyRequired": true,
     "bodyTypes": [
       "application/json"
     ],
-    "secretBody": false,
+    "secretBody": true,
     "raw": false,
     "summary": "Save a write-only native key with separate provider billing consent; does not verify or run the model"
   },
@@ -6074,6 +5992,18 @@ export const SECRET_ROUTES = [
     "operationId": "saveToolKey",
     "method": "PUT",
     "path": "/settings/tool-keys/{key_id}",
+    "publicFields": []
+  },
+  {
+    "operationId": "setNativeProviderAccount",
+    "method": "PUT",
+    "path": "/native-provider/accounts/{account_id}",
+    "publicFields": []
+  },
+  {
+    "operationId": "setSourceHarnessCredential",
+    "method": "PUT",
+    "path": "/agents/{agent_id}/source/harness-credential",
     "publicFields": []
   },
   {

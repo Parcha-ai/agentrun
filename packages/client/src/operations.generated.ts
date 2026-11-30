@@ -971,6 +971,15 @@ export type RunCreateInline = {
   effort?: Effort;
   max_cost_usd?: number;
   quote_id?: string;
+  harness_credential?: {
+    binding_id: string;
+    generation: number;
+  } | {
+    binding_id: string;
+    generation: number;
+    account_id: string;
+    account_generation: number;
+  };
   model_key?: string;
   keys?: Record<string, string>;
   mcp_auth?: Record<string, {
@@ -1018,6 +1027,15 @@ export type RunFile = {
 
 export type MessageCreate = {
   content: string;
+  harness_credential?: {
+    binding_id: string;
+    generation: number;
+  } | {
+    binding_id: string;
+    generation: number;
+    account_id: string;
+    account_generation: number;
+  };
   said?: string;
   learn?: boolean;
   model_key?: string;
@@ -1042,6 +1060,15 @@ export type RunCreate = {
   effort?: Effort;
   max_cost_usd?: number;
   quote_id?: string;
+  harness_credential?: {
+    binding_id: string;
+    generation: number;
+  } | {
+    binding_id: string;
+    generation: number;
+    account_id: string;
+    account_generation: number;
+  };
   model_key?: string;
   keys?: Record<string, string>;
   mcp_auth?: Record<string, {
@@ -3629,7 +3656,7 @@ export interface ListRunsParams {
 }
 export type ListRunsResponse = RunList;
 
-/** Create or rotate one sealed shared account generation without granting agents or calling a model (PUT /native-provider/accounts/{account_id}). */
+/** Create or rotate one sealed shared account generation without granting agents or calling a model (PUT /native-provider/accounts/{account_id}). Its body's string values are secrets: each copy is cut from the answer, and a refusal keeps only its code. */
 export type SetNativeProviderAccountBody = {
   workspace_id: string;
   runtime: "cursor" | "antigravity";
@@ -3675,7 +3702,7 @@ export type SetNativeProviderAccountResponse = {
   }>;
 };
 
-/** Save a write-only native key with separate provider billing consent; does not verify or run the model (PUT /agents/{agent_id}/source/harness-credential). */
+/** Save a write-only native key with separate provider billing consent; does not verify or run the model (PUT /agents/{agent_id}/source/harness-credential). Its body's string values are secrets: each copy is cut from the answer, and a refusal keeps only its code. */
 export type SetSourceHarnessCredentialBody = {
   snapshot: string;
   revision: string;
@@ -10041,8 +10068,8 @@ export const OPERATIONS: Readonly<Record<string, Operation>> = {
   revokeNativeProviderAccount: {"method":"DELETE","path":"/native-provider/accounts/{account_id}","pathParams":["account_id"],"multiSegment":[],"query":[],"headers":[],"body":{"required":true,"types":["application/json"]},"answer":"json","secret":false,"publicFields":[],"tagged":false},
   revokeSourceHarnessCredential: {"method":"DELETE","path":"/agents/{agent_id}/source/harness-credential","pathParams":["agent_id"],"multiSegment":[],"query":[],"headers":[],"body":{"required":true,"types":["application/json"]},"answer":"json","secret":false,"publicFields":[],"tagged":false},
   listRuns: {"method":"GET","path":"/agents/{agent_id}/runs","pathParams":["agent_id"],"multiSegment":[],"query":["limit","cursor","status","scope","label"],"headers":[],"body":null,"answer":"json","secret":false,"publicFields":[],"tagged":false},
-  setNativeProviderAccount: {"method":"PUT","path":"/native-provider/accounts/{account_id}","pathParams":["account_id"],"multiSegment":[],"query":[],"headers":[],"body":{"required":true,"types":["application/json"]},"answer":"json","secret":false,"publicFields":[],"tagged":false},
-  setSourceHarnessCredential: {"method":"PUT","path":"/agents/{agent_id}/source/harness-credential","pathParams":["agent_id"],"multiSegment":[],"query":[],"headers":[],"body":{"required":true,"types":["application/json"]},"answer":"json","secret":false,"publicFields":[],"tagged":false},
+  setNativeProviderAccount: {"method":"PUT","path":"/native-provider/accounts/{account_id}","pathParams":["account_id"],"multiSegment":[],"query":[],"headers":[],"body":{"required":true,"types":["application/json"]},"answer":"json","secret":true,"publicFields":[],"tagged":false},
+  setSourceHarnessCredential: {"method":"PUT","path":"/agents/{agent_id}/source/harness-credential","pathParams":["agent_id"],"multiSegment":[],"query":[],"headers":[],"body":{"required":true,"types":["application/json"]},"answer":"json","secret":true,"publicFields":[],"tagged":false},
   setSourceSync: {"method":"PATCH","path":"/agents/{agent_id}/source","pathParams":["agent_id"],"multiSegment":[],"query":[],"headers":[],"body":{"required":true,"types":["application/json"]},"answer":"json","secret":false,"publicFields":[],"tagged":false},
   setSourceToolSelection: {"method":"PUT","path":"/agents/{agent_id}/source/tool-selection","pathParams":["agent_id"],"multiSegment":[],"query":[],"headers":[],"body":{"required":true,"types":["application/json"]},"answer":"json","secret":false,"publicFields":[],"tagged":false},
   unarchiveAgent: {"method":"POST","path":"/agents/{agent_id}/unarchive","pathParams":["agent_id"],"multiSegment":[],"query":[],"headers":[],"body":null,"answer":"json","secret":false,"publicFields":[],"tagged":false},

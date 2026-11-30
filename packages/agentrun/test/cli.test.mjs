@@ -361,6 +361,26 @@ test("an inline secret body is refused wherever the path leads once normalized, 
   assert.equal(server.requests.length, 0, "nothing was sent");
 });
 
+test("native provider keys require stdin or a file for both named commands and raw API calls", async (t) => {
+  const { env } = scratch(t), server = await listener(t);
+  const extra = { AGENTRUN_API_KEY: 'fake-test-key' }, body = '{"key":"not-a-secret"}';
+  for (const [command, path] of [
+    [['agents', 'set-native-provider-account', '10000000-0000-4000-8000-000000000001'], '/native-provider/accounts/10000000-0000-4000-8000-000000000001'],
+    [['agents', 'set-source-harness-credential', 'native-agent'], '/agents/native-agent/source/harness-credential'],
+  ]) {
+    for (const words of [command, ['api', 'PUT', path]]) {
+      const refused = await run(env, [...words, '--body', body, '--base-url', server.base], { extra });
+      assert.equal(refused.code, 2, refused.err);
+      assert.ok(!`${refused.out}${refused.err}`.includes('not-a-secret'));
+    }
+    assert.equal(server.requests.length, 0, 'inline secrets never reach the network');
+    const saved = await run(env, [...command, '--body', '-', '--base-url', server.base], { extra, input: body });
+    assert.equal(saved.code, 0, saved.err);
+    assert.equal(server.requests.pop().body.toString(), body);
+    assert.ok(!`${saved.out}${saved.err}`.includes('not-a-secret'));
+  }
+});
+
 test("header parameters are flags; a required one is checked; a raw body goes as given with --body-type; a JSON body without flags goes byte for byte", async (t) => {
   const { dir, env } = scratch(t);
   const server = await listener(t);

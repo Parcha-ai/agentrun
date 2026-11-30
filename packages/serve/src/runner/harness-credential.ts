@@ -10,6 +10,7 @@ import { nativeCredentialInstallation } from "../harness-credential-install.js";
 import { nativeCredentialVerified } from "../harness-credential-verification.js";
 import { ClaimRefused } from "./loop-contract.js";
 import { NativeProviderAccounts } from "../native-provider-accounts.js";
+import { switchFrom } from "../env-switch.js";
 
 const refused = (): ClaimRefused => new ClaimRefused("This native provider authorization is missing, changed, revoked or no longer held by this run.");
 
@@ -31,7 +32,7 @@ export async function nativeCredentialCurrent(store: Store, launch: RunLaunch): 
 export async function verifyNativeCredentialClaim(store: Store, claim: Pick<Claim, "runId" | "runner" | "epoch">, launch: RunLaunch,
   options: { data: string; env: NodeJS.ProcessEnv; sealKey: Buffer }, verifyInstall = true) {
   const grant = harnessCredentialGrant(launch.harnessCredential);
-  if (!grant || options.env[HOST_HARNESS_CREDENTIALS_ENV] !== "1" || grant.runId !== claim.runId) throw refused();
+  if (!grant || !switchFrom(HOST_HARNESS_CREDENTIALS_ENV, options.env) || grant.runId !== claim.runId) throw refused();
   const fence = async () => {
     const run = await store.runs.get(claim.runId);
     if (!run || run.state !== "running" || run.epoch !== claim.epoch || run.runner !== claim.runner || run.agentId !== grant.agentId
