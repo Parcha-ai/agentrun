@@ -50,3 +50,5 @@ A tool-only save reuses freshly verified immutable snapshot bytes within that re
 Source status reports unsupported native capabilities before destination connection setup, using the same adapter tool mapping as final preparation.
 
 Connected Codex setups can explicitly omit subagents only at the destination, under the reviewed snapshot and revision. The accepted choice is visible in source status and pinned into run admission while captured skills, assets, connection choices and repository bindings remain unchanged. A new source snapshot needs fresh consent, and an uncertain save is reconciled through status without automatically repeating it.
+
+Admit new source-backed runs only against the current applied account scope and its live binding, ownership and credential guards. Ordinary instruction revisions retain their usable account scope, and accepted deliveries remain replayable without another dispatch.

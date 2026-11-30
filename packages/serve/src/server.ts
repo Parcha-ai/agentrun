@@ -2696,6 +2696,7 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
     await localSourceSweep;
   });
   const startDeps: StartDeps = {
+    sourceSnapshot: (agentId, digest) => sources.sync.options.read(agentId, digest),
     project: { ...sourceProjects, place: async given => {
       try { return await checkedSourcePreparation(() => sourceProjects.place(given)); }
       catch (error) { if (error instanceof SnapshotError) throw new ApiError("agent_not_runnable", error.message); throw error; }

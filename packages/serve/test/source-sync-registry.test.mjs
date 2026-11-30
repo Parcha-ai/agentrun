@@ -476,3 +476,47 @@ test('setup cache restoration refuses state drift during persistence and corrupt
     assert.equal(x.preparations(), 0, 'cache restoration never prepares or activates execution');
   });
 });
+
+for (const replacing of [false, true]) test(`a ${replacing ? "replacement" : "first"} source account bind cannot overwrite a concurrent accepted choice`, async t => {
+  const { bindSourceTool, sourceToolConnections } = await import('../dist/source-sync/destination.js');
+  const first = await storeOn(t), { store: other } = await storeOn(t, { file: first.file, role: "runner", clock: first.clock });
+  const source = { name: 'docs', transport: 'http', url: 'https://docs.example.test/mcp', credentials: [],
+    selection: { dialect: 'exact', allow: ['read'], deny: [] }, resources: [] };
+  for (const name of ['old', 'accepted', 'late']) await first.store.mcp.put({ name, url: source.url, auth: 'none', sealed: null,
+    tools: [{ name: 'read', input_schema: { type: 'object', properties: {} } }] });
+  if (replacing) await bindSourceTool(first.store, 'agent-1', source, 'old');
+  const entered = Promise.withResolvers(), release = Promise.withResolvers();
+  t.after(() => release.resolve());
+  const get = first.store.settings.get.bind(first.store.settings); let waited = false;
+  const waiting = { ...first.store, settings: { ...first.store.settings, get: async key => {
+    const value = await get(key);
+    if (!waited && key.startsWith('source-sync.tool.agent-1.')) { waited = true; entered.resolve(); await release.promise; }
+    return value;
+  } } };
+  const late = bindSourceTool(waiting, 'agent-1', source, 'late');
+  await entered.promise;
+  await bindSourceTool(other, 'agent-1', source, 'accepted');
+  const rejected = assert.rejects(late, error => error.code === 'precondition_failed');
+  release.resolve(); await rejected;
+  const [status] = await sourceToolConnections(first.store, 'agent-1', { configuration: { tools: [source] } });
+  assert.equal(status.selected, 'accepted');
+});
+
+
+test('a source account rebind refuses malformed previous server identity without changing the record', async t => {
+  const { bindSourceTool } = await import('../dist/source-sync/destination.js');
+  const { store } = await storeOn(t);
+  const source = { name: 'docs', transport: 'http', url: 'https://docs.example.test/mcp', credentials: [],
+    selection: { dialect: 'exact', allow: ['read'], deny: [] }, resources: [] };
+  await store.mcp.put({ name: 'docs', url: source.url, auth: 'none', sealed: null,
+    tools: [{ name: 'read', input_schema: { type: 'object', properties: {} } }] });
+  await bindSourceTool(store, 'agent-1', source, 'docs');
+  const [row] = await store.settings.all({ prefix: 'source-sync.tool.agent-1.' });
+  for (const server of [undefined, null, '', 'bad/name']) {
+    const malformed = { ...row.value, server }; delete malformed.retired;
+    await store.settings.put(row.key, malformed);
+    const before = await store.settings.get(row.key);
+    await assert.rejects(bindSourceTool(store, 'agent-1', source, 'docs'), error => error.code === 'agent_not_runnable');
+    assert.deepEqual(await store.settings.get(row.key), before, 'a malformed prior identity is never extended or replaced');
+  }
+});
