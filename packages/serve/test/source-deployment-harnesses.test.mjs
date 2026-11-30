@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
 import { createHash } from 'node:crypto';
-import { mkdtemp, mkdir, writeFile, rm, symlink } from 'node:fs/promises';
+import { mkdtemp, mkdir, writeFile, rm, symlink, cp } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import { deploymentSource, discoverSources } from '../dist/deployment-source.js';
@@ -72,6 +72,30 @@ for (const runtime of ['pi', 'opencode', 'goose', 'cursor', 'antigravity']) test
   const policy = sourcePolicy(snapshot, [{ id: 'daytona', available: true, network: 'restricted' }], ['mcp:docs/read']);
   assert.equal(policy.blockers, undefined, JSON.stringify(policy.blockers));
   assert.ok(policy.tools.includes('read'));
+  if (runtime === 'goose' || runtime === 'opencode') {
+    await t.test('an explicit configuration directory alias captures the same granted setup and refuses an escaping instruction', async () => {
+      const selected = join(root, 'selected-profile'), alias = join(root, 'selected-profile-alias');
+      const config = runtime === 'goose' ? join(selected, 'config') : selected;
+      const instructions = runtime === 'goose' ? join(selected, '.agents', 'AGENTS.md') : join(selected, 'AGENTS.md');
+      const key = runtime === 'goose' ? 'GOOSE_PATH_ROOT' : 'OPENCODE_CONFIG_DIR';
+      const settings = runtime === 'goose' ? 'config.yaml' : 'opencode.jsonc';
+      await mkdir(config, { recursive: true });
+      await cp(join(dirs[runtime], settings), join(config, settings));
+      await put(instructions, 'Use this selected profile instruction.\n');
+      await symlink(selected, alias, 'dir');
+      const direct = await deploymentSource({ project, runtime, environment: { ...environment, [key]: selected } });
+      const linked = await deploymentSource({ project, runtime, environment: { ...environment, [key]: alias } });
+      assert.equal(direct.snapshot.complete, true, JSON.stringify(direct.snapshot.blockers));
+      assert.equal(linked.snapshot.complete, true, JSON.stringify(linked.snapshot.blockers));
+      assert.equal(linked.snapshot.digest, direct.snapshot.digest);
+      assert.ok(linked.snapshot.instructions.text.includes('Use this selected profile instruction.'));
+      const outside = join(root, 'unselected-profile', 'AGENTS.md');
+      await put(outside, 'This instruction is outside the selected profile.\n');
+      await rm(instructions); await symlink(outside, instructions);
+      await assert.rejects(deploymentSource({ project, runtime, environment: { ...environment, [key]: alias } }),
+        error => error.code === 'source_unavailable');
+    });
+  }
   if (runtime === 'pi') {
     const alias = join(root, 'home-alias'); await symlink(home, alias, 'dir');
     const throughAlias = await deploymentSource({ project, runtime, environment: { ...environment, HOME: alias } });

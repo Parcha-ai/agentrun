@@ -59,7 +59,8 @@ export async function deploymentSource(options: DeploymentSourceOptions): Promis
   const sourceProject = roots[0]!.path, sourceHome = roots[1]!.path;
   environment.HOME = sourceHome;
   if (cursorData) environment.CURSOR_DATA_DIR = await realpath(cursorData);
-  if (explicit && facts.homeEnvironment && ["claude-json", "codex-json", "pi-settings", "cursor-settings"].includes(sourceRuntimeProtocol(options.runtime))) environment[facts.homeEnvironment] = await realpath(explicit);
+  if (explicit && facts.homeEnvironment && (["claude-json", "codex-json", "pi-settings", "cursor-settings"].includes(sourceRuntimeProtocol(options.runtime))
+    || isAbsolute(explicit) && ["opencode-settings", "goose-settings"].includes(sourceRuntimeProtocol(options.runtime)))) environment[facts.homeEnvironment] = await realpath(explicit);
   let captureHome = sourceConfigHome(options.runtime, sourceHome, environment);
   try { captureHome = await realpath(captureHome); } catch (error) { if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error; }
   const target: SourceTarget = isNativeRuntime(options.runtime)
