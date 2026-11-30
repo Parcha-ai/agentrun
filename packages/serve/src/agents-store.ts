@@ -140,17 +140,22 @@ function newRevisionOf(definition: Json, files: Record<string, string>): NewRevi
   return { id: uuidv7(), kind: input.kind, body, skills };
 }
 
-/** `definition.version`, when given, is the number of the revision the request leaves current. */
+/** `definition.version`, when given, is the number of the revision the request leaves current. The refusal gives that
+ *  number as its example, so the schema's generic one (1, the field's minimum) never tells an edit to send what it
+ *  refused. */
 function checkVersion(definition: Json, version: number): void {
   if (definition.version !== undefined && definition.version !== version) {
-    throw invalid([{ field: "definition.version", reason: "not_an_option", message: `definition.version is ${version} here: the number of the revision this definition leaves current` }]);
+    throw invalid([{ field: "definition.version", reason: "not_an_option", message: `definition.version is ${version} here: the number of the revision this definition leaves current`, fix: `Send ${version}, or leave definition.version out.`, example: version }]);
   }
 }
+
+/** What a refused contract version is told to send: a version past `current`, the next one as the example. */
+export const pastVersion = (current: number): { fix: string; example: number } => ({ fix: `Send a version past ${current}, such as ${current + 1}.`, example: current + 1 });
 
 /** The contract's `definition.version` on an edit: past `current`, the number of the agent's current revision. */
 function checkPast(definition: Json, current: number): void {
   if (typeof definition.version === "number" && definition.version <= current) {
-    throw invalid([{ field: "definition.version", reason: "not_an_option", message: `definition.version is past ${current} here: the current revision's number` }]);
+    throw invalid([{ field: "definition.version", reason: "not_an_option", message: `definition.version is past ${current} here: the current revision's number`, ...pastVersion(current) }]);
   }
 }
 

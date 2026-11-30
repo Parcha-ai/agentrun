@@ -1305,7 +1305,7 @@ import { ModalProvider } from "@parcha/agentrun-computer/modal";
 const modal = new ModalProvider({
 	sdk: new ModalClient(),
 	app: "computers",
-	// daemonPath: the daemon to upload; default this package's dist/computerd-linux-amd64 (npm run build:daemon)
+	// daemonPath: the daemon to upload; default this package's dist/computerd-linux-amd64 (pnpm run build:daemon)
 });
 const made = await modal.create({ image: "debian:bookworm-slim", lifetimeMs: 600_000, network: "none" }, { requestId: "r1#3" });
 ```
@@ -1470,12 +1470,12 @@ A live run is wrapped in the one sweep, with the same settings (it needs no live
 ```sh
 before="$(mktemp -d)/before.json"   # each run its own: --before refuses a file that is already there
 node packages/computer/dist/conformance/sweep.js --provider modal --before "$before"
-AGENTRUN_COMPUTER_LIVE_MODAL=1 npm run conformance -w @parcha/agentrun-computer -- --provider modal --run "$(node -p 'require(process.argv[1]).run' "$before")"
+AGENTRUN_COMPUTER_LIVE_MODAL=1 pnpm --filter @parcha/agentrun-computer run conformance --provider modal --run "$(node -p 'require(process.argv[1]).run' "$before")"
 node packages/computer/dist/conformance/sweep.js --provider modal --after "$before"
 ```
 
 `--after` deletes only the computers of the run the before file minted, the one `--run` names ([PROVIDERS.md](PROVIDERS.md),
-"The live sweep"). `npm run test:modal` runs the suite under its own run id, so it is no run this sweep wraps: its
+"The live sweep"). `pnpm run test:modal` runs the suite under its own run id, so it is no run this sweep wraps: its
 runner and its after hook delete what it made. Its output is `{"swept":n,"gone":m,"stillThere":[ids],"leftAlone":k}`, as for every provider on the adapter. The before
 file records where it listed, the app and the server (`sweepScope`), and `--after` refuses, exit 2, before it lists
 anything, a file of another app or server, or one that names none: every computer there would read as new.
@@ -1754,7 +1754,7 @@ expects its refusal. Full `provider.janitor`, which needs a stopped computer kep
 image from it when `--image` names none, and prints the note above the verdict (`notes` in `--json`).
 
 ```sh
-npm run conformance -w @parcha/agentrun-computer -- --provider daytona [--image <snapshot>]
+pnpm --filter @parcha/agentrun-computer run conformance --provider daytona [--image <snapshot>]
 ```
 
 ### The sweep around a live run
@@ -1766,7 +1766,7 @@ The live sweep is the shared one, `dist/conformance/sweep.js --provider daytona 
 ```sh
 before="$(mktemp -d)/before.json"   # each run its own: --before refuses a file that is already there
 node packages/computer/dist/conformance/sweep.js --provider daytona --before "$before"   # before the run
-npm run conformance -w @parcha/agentrun-computer -- --provider daytona --run "$(node -p 'require(process.argv[1]).run' "$before")"
+pnpm --filter @parcha/agentrun-computer run conformance --provider daytona --run "$(node -p 'require(process.argv[1]).run' "$before")"
 node packages/computer/dist/conformance/sweep.js --provider daytona --after "$before"    # after it
 ```
 
@@ -2220,7 +2220,7 @@ words, whatever its value, and every sandbox is made with public traffic off.
 ### Conformance on E2B
 
 ```sh
-AGENTRUN_COMPUTER_LIVE_E2B=1 COMPUTER_E2B_API_KEY=... npm run conformance -w @parcha/agentrun-computer -- --provider e2b
+AGENTRUN_COMPUTER_LIVE_E2B=1 COMPUTER_E2B_API_KEY=... pnpm --filter @parcha/agentrun-computer run conformance --provider e2b
 ```
 
 The conformance module, `dist/conformance/e2b.js`, checks `AGENTRUN_COMPUTER_LIVE_E2B=1` before it reads anything
@@ -2417,7 +2417,7 @@ read back.
 
 ```sh
 AGENTRUN_COMPUTER_LIVE_AGENT37=1 COMPUTER_AGENT37_API_KEY=... \
-  npm run conformance -w @parcha/agentrun-computer -- --provider agent37
+  pnpm --filter @parcha/agentrun-computer run conformance --provider agent37
 ```
 
 The conformance module, `dist/conformance/agent37.js`, checks `AGENTRUN_COMPUTER_LIVE_AGENT37=1` first, then reads
@@ -2533,7 +2533,7 @@ guest's RNG state and machine id.
 
 ```sh
 AGENTRUN_COMPUTER_LIVE_MORPH=1 COMPUTER_MORPH_API_KEY=... \
-  npm run conformance -w @parcha/agentrun-computer -- --provider morph
+  pnpm --filter @parcha/agentrun-computer run conformance --provider morph
 ```
 
 The conformance module, `dist/conformance/morph.js`, checks `AGENTRUN_COMPUTER_LIVE_MORPH=1` first, then reads
@@ -2791,9 +2791,9 @@ session.
 
 ```sh
 AGENTRUN_COMPUTER_LIVE_BROWSERBASE=1 COMPUTER_BROWSERBASE_API_KEY=... COMPUTER_BROWSERBASE_PROJECT_ID=... \
-  npm run conformance -w @parcha/agentrun-computer -- --provider browserbase
+  pnpm --filter @parcha/agentrun-computer run conformance --provider browserbase
 AGENTRUN_COMPUTER_LIVE_KERNEL=1 COMPUTER_KERNEL_API_KEY=... \
-  npm run conformance -w @parcha/agentrun-computer -- --provider kernel
+  pnpm --filter @parcha/agentrun-computer run conformance --provider kernel
 ```
 
 ## A local browser: this machine's Chrome, no keys
@@ -2885,7 +2885,7 @@ The conformance module starts a real Chrome, so it waits for its switch:
 
 ```sh
 AGENTRUN_COMPUTER_LIVE_LOCAL_CHROME=1 [COMPUTER_LOCAL_CHROME_PATH=/usr/bin/chromium] \
-  npm run conformance -w @parcha/agentrun-computer -- --provider local-chrome --kind browser
+  pnpm --filter @parcha/agentrun-computer run conformance --provider local-chrome --kind browser
 ```
 
 ## Phone harness (the phone kind)
@@ -2907,7 +2907,7 @@ the API's control URL) is a later change: `platform: "ios"` is refused in words.
   rented, and `connect()`.
 - **phoned, the phone's driver.** `connect()` asks the phone harness for the session's adb link, connects to it,
   unlocks the phone with the session's code (never in a result or an error) and probes it. Then it starts phoned
-  (`daemon-android/`, one dex jar built by `npm run build:phoned` into `dist/phoned.jar`) and speaks the protocol to it:
+  (`daemon-android/`, one dex jar built by `pnpm run build:phoned` into `dist/phoned.jar`) and speaks the protocol to it:
   - The jar goes to `/data/local/tmp/phoned-<sha256 prefix>.jar` only when the phone lacks it: pushed beside that name,
     moved there and its sha256 checked, so a jar of that name is always whole.
   - phoned runs as the shell user through `app_process`, scrcpy's way in, on adb's `exec:` service, whose socket
@@ -3129,9 +3129,9 @@ alone (see [Init, the socket and the bridge](#init-the-socket-and-the-bridge)): 
 export COMPUTER_BOXD_API_KEY=...
 before="$(mktemp -d)/before.json"   # each run its own: --before refuses a file that is already there
 node packages/computer/dist/conformance/sweep.js --provider boxd --before "$before"
-AGENTRUN_COMPUTER_LIVE_BOXD=1 npm run conformance -w @parcha/agentrun-computer -- --provider boxd --run "$(node -p 'require(process.argv[1]).run' "$before")"
+AGENTRUN_COMPUTER_LIVE_BOXD=1 pnpm --filter @parcha/agentrun-computer run conformance --provider boxd --run "$(node -p 'require(process.argv[1]).run' "$before")"
 node packages/computer/dist/conformance/sweep.js --provider boxd --after "$before"
-AGENTRUN_COMPUTER_LIVE_BOXD=1 npm run test:boxd -w @parcha/agentrun-computer   # its own run id: it deletes what it made
+AGENTRUN_COMPUTER_LIVE_BOXD=1 pnpm --filter @parcha/agentrun-computer run test:boxd   # its own run id: it deletes what it made
 ```
 
 The conformance module, `dist/conformance/boxd.js`, checks `AGENTRUN_COMPUTER_LIVE_BOXD=1` before it reads anything
@@ -3201,7 +3201,7 @@ What smol cloud refuses or this host works around:
 export COMPUTER_SMOLCLOUD_API_KEY=...
 before="$(mktemp -d)/before.json"   # each run its own: --before refuses a file that is already there
 node packages/computer/dist/conformance/sweep.js --provider smolcloud --before "$before"
-AGENTRUN_COMPUTER_LIVE_SMOLCLOUD=1 npm run conformance -w @parcha/agentrun-computer -- --provider smolcloud --long --concurrency 4 \
+AGENTRUN_COMPUTER_LIVE_SMOLCLOUD=1 pnpm --filter @parcha/agentrun-computer run conformance --provider smolcloud --long --concurrency 4 \
   --run "$(node -p 'require(process.argv[1]).run' "$before")"
 node packages/computer/dist/conformance/sweep.js --provider smolcloud --after "$before"
 ```
@@ -3307,9 +3307,9 @@ before="$(mktemp -d)/before.json"   # each run its own: --before refuses a file 
 node packages/computer/dist/conformance/sweep.js --provider groundbox --before "$before"
 run="$(node -p 'require(process.argv[1]).run' "$before")"
 AGENTRUN_COMPUTER_LIVE_GROUNDBOX=1 \
-  npm run conformance -w @parcha/agentrun-computer -- --provider groundbox --long --run "$run"
+  pnpm --filter @parcha/agentrun-computer run conformance --provider groundbox --long --run "$run"
 AGENTRUN_COMPUTER_LIVE_GROUNDBOX=1 COMPUTER_GROUNDBOX_KIND=desktop \
-  npm run conformance -w @parcha/agentrun-computer -- --provider groundbox --kind desktop --long --fixture <computerd-fixture for linux/amd64> --run "$run"
+  pnpm --filter @parcha/agentrun-computer run conformance --provider groundbox --kind desktop --long --fixture <computerd-fixture for linux/amd64> --run "$run"
 node packages/computer/dist/conformance/sweep.js --provider groundbox --after "$before"
 ```
 
@@ -3320,7 +3320,7 @@ The conformance module, `dist/conformance/groundbox.js`, checks `AGENTRUN_COMPUT
 `COMPUTER_GROUNDBOX_API_KEY` (`apiKey`, required), `COMPUTER_GROUNDBOX_API_URL` (`apiUrl`), `COMPUTER_GROUNDBOX_IMAGE`
 (the run's image, default the box image), `COMPUTER_GROUNDBOX_DAEMON` (`daemonPath`), `COMPUTER_GROUNDBOX_USER`
 (`daemonUser`) and `COMPUTER_GROUNDBOX_KIND` (`kind`: `linux` by default, or `desktop`), never `GROUNDBOX_API_KEY`. Every computer of a run lives at most 30 minutes. The live sweep is the
-shared one; its scope is the key's team. `test/groundbox/conformance.groundbox.test.mjs` (`npm run test:groundbox`) runs
+shared one; its scope is the key's team. `test/groundbox/conformance.groundbox.test.mjs` (`pnpm run test:groundbox`) runs
 the suite one test per case (building the fixture with Go), and skips unless the switch and the key are both set.
 
 ### Live runs
@@ -3394,7 +3394,7 @@ listens on TCP in the VM.
 export COMPUTER_VERCEL_TOKEN=... COMPUTER_VERCEL_TEAM_ID=team_... COMPUTER_VERCEL_PROJECT_ID=prj_...
 before="$(mktemp -d)/before.json"   # each run its own: --before refuses a file that is already there
 node packages/computer/dist/conformance/sweep.js --provider vercel --before "$before"
-AGENTRUN_COMPUTER_LIVE_VERCEL=1 npm run conformance -w @parcha/agentrun-computer -- --provider vercel --long \
+AGENTRUN_COMPUTER_LIVE_VERCEL=1 pnpm --filter @parcha/agentrun-computer run conformance --provider vercel --long \
   --run "$(node -p 'require(process.argv[1]).run' "$before")"
 node packages/computer/dist/conformance/sweep.js --provider vercel --after "$before"
 ```
@@ -3533,8 +3533,8 @@ A provider for another vendor passes the same suite as Docker's, with one comman
 `ComputerClient` and the suite's assertion helpers, so the same cases run against a provider with daemon `none`.
 
 ```sh
-npm run conformance -w @parcha/agentrun-computer -- --provider docker            # or modal, daytona: any registry id
-npm run conformance -w @parcha/agentrun-computer -- --provider ./my-provider.js [--image debian:bookworm-slim] [--only exec,files] [--fixture <path>] [--long] [--concurrency <n>] [--run <id>] [--json]
+pnpm --filter @parcha/agentrun-computer run conformance --provider docker            # or modal, daytona: any registry id
+pnpm --filter @parcha/agentrun-computer run conformance --provider ./my-provider.js [--image debian:bookworm-slim] [--only exec,files] [--fixture <path>] [--long] [--concurrency <n>] [--run <id>] [--json]
 ```
 
 `--run <id>` (`run` in `runConformance`'s options) is the run's id, which every computer it makes carries as
@@ -3761,7 +3761,7 @@ it with nothing more: the module's settings and keys by name, its image, the run
 the list that shows nothing is left.
 
 ```sh
-npm run conformance -w @parcha/agentrun-computer -- --provider daytona --tti 100 --burst 100 [--image <image>] [--json]
+pnpm --filter @parcha/agentrun-computer run conformance --provider daytona --tti 100 --burst 100 [--image <image>] [--json]
 ```
 
 ```text
@@ -3909,15 +3909,15 @@ provider file to its registry line and its line to this shape, checks that the C
 `scripts/check-env.mjs` on `src/`. Run the suite on the new computer, by path before its line exists and by id after:
 
 ```sh
-npm run conformance -w @parcha/agentrun-computer -- --provider ./packages/computer/dist/fly.js
-npm run conformance -w @parcha/agentrun-computer -- --provider fly
+pnpm --filter @parcha/agentrun-computer run conformance --provider ./packages/computer/dist/fly.js
+pnpm --filter @parcha/agentrun-computer run conformance --provider fly
 ```
 
 ## Build
 
 ```sh
-npm run build -w @parcha/agentrun-computer          # the TypeScript, into dist/
-npm run build:daemon -w @parcha/agentrun-computer   # dist/computerd-linux-amd64 and -arm64, and dist/computerd.json
+pnpm --filter @parcha/agentrun-computer run build          # the TypeScript, into dist/
+pnpm --filter @parcha/agentrun-computer run build:daemon   # dist/computerd-linux-amd64 and -arm64, and dist/computerd.json
 ```
 
 `build:daemon` builds the daemon with Go 1.24 or newer when Go is on PATH, and records the daemon source it came from in
@@ -3929,17 +3929,17 @@ its daemon changes.
 ## Tests
 
 ```sh
-npm test -w @parcha/agentrun-computer               # unit tests: no Go, no Docker
+pnpm --filter @parcha/agentrun-computer test               # unit tests: no Go, no Docker
 cd packages/computer/daemon && go vet ./... && go test ./...
-AGENTRUN_COMPUTER_LIVE_DOCKER=1 npm run test:docker -w @parcha/agentrun-computer
-AGENTRUN_COMPUTER_LIVE_DAYTONA=1 COMPUTER_DAYTONA_API_KEY=... [COMPUTER_DAYTONA_SNAPSHOT=<snapshot>] npm run test:daytona -w @parcha/agentrun-computer
-AGENTRUN_COMPUTER_LIVE_MODAL=1 npm run test:modal -w @parcha/agentrun-computer   # also needs COMPUTER_MODAL_TOKEN_ID/SECRET, for an account you can bill
-AGENTRUN_COMPUTER_LIVE_E2B=1 npm run test:e2b -w @parcha/agentrun-computer       # also needs COMPUTER_E2B_API_KEY, for an account you can bill, and the e2b package
-AGENTRUN_COMPUTER_LIVE_BOXD=1 npm run test:boxd -w @parcha/agentrun-computer     # also needs COMPUTER_BOXD_API_KEY, for an account you can bill, and the @boxd-sh/sdk package
-AGENTRUN_COMPUTER_LIVE_GROUNDBOX=1 npm run test:groundbox -w @parcha/agentrun-computer   # also needs COMPUTER_GROUNDBOX_API_KEY, for a team you can bill
+AGENTRUN_COMPUTER_LIVE_DOCKER=1 pnpm --filter @parcha/agentrun-computer run test:docker
+AGENTRUN_COMPUTER_LIVE_DAYTONA=1 COMPUTER_DAYTONA_API_KEY=... [COMPUTER_DAYTONA_SNAPSHOT=<snapshot>] pnpm --filter @parcha/agentrun-computer run test:daytona
+AGENTRUN_COMPUTER_LIVE_MODAL=1 pnpm --filter @parcha/agentrun-computer run test:modal   # also needs COMPUTER_MODAL_TOKEN_ID/SECRET, for an account you can bill
+AGENTRUN_COMPUTER_LIVE_E2B=1 pnpm --filter @parcha/agentrun-computer run test:e2b # also needs COMPUTER_E2B_API_KEY, for an account you can bill, and the e2b package
+AGENTRUN_COMPUTER_LIVE_BOXD=1 pnpm --filter @parcha/agentrun-computer run test:boxd     # also needs COMPUTER_BOXD_API_KEY, for an account you can bill, and the @boxd-sh/sdk package
+AGENTRUN_COMPUTER_LIVE_GROUNDBOX=1 pnpm --filter @parcha/agentrun-computer run test:groundbox   # also needs COMPUTER_GROUNDBOX_API_KEY, for a team you can bill
 ```
 
-`npm test` also runs `test/local-chrome-live.test.mjs` on a real Chrome where one is on PATH (or `CHROME_PATH` names
+`pnpm test` also runs `test/local-chrome-live.test.mjs` on a real Chrome where one is on PATH (or `CHROME_PATH` names
 one) and starts here with its sandbox on: it creates a local browser, drives it over CDP, checks that a service on this
 machine's loopback is out of its reach, and releases it. Elsewhere it skips with the reason.
 

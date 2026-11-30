@@ -9,7 +9,7 @@ The packages are `@parcha/agentrun-dsl`, `@parcha/agentrun-jev`, `@parcha/pi-bro
 - **The release sets its version, and every release moves it.** Its manifest pins the server at the release version, so the release pull request moves both: the pin to the new workspace version and the command to its next `x.y.z`. A pull request that changes what it publishes (its manifest, `bin/`, `lib/`, README, LICENSE or NOTICE) leaves the version alone and adds a fragment for `@parcha/agentrun`; the release's changelog names the version that ships. `node scripts/changes.mjs --check`, which CI runs on every pull request, refuses a pull request that moves the version, and a release commit that changes those files and keeps it. A version bump of it alone is not a release commit.
 - **A release resumes or stops on it, after the server.** The release probes it before publishing it: a version already on npm with the same bytes is verified and skipped, as for any package; one with other bytes stops the release there, after the other packages are published, and the fix is a version bump. `changes --check` refuses that on the release pull request first.
 - **It goes out at `next` until hosted serves it.** It is published as `latest` only when the hosted API runs a serve at or above its `agentrun.hostedServeFloor`. Until then the release publishes it at the `next` dist-tag, `latest` stays on the previous launcher, and an npm owner moves `latest` by hand once hosted catches up. See [Publish and verify](#publish-and-verify).
-- **It runs the server it was released with.** `@parcha/agentrun-serve` is its dependency at the release's exact version, so `npx @parcha/agentrun@<version>` always installs the same server, and its version line says which. Beside it the command pins each pi package the server takes as a peer by a range (`@earendil-works/pi-ai`, `*` as Pi's package guidance asks), at the version `package-lock.json` installs: unpinned, npm takes the newest pi-ai, a version the server was never tested with, and nests a copy of the tested one under each pi package that pins it. `release-preflight` refuses any other dependency, version or range (`launcherPins`). Until the server of a release is on npm, that release's command cannot be installed, so it is published after it.
+- **It runs the server it was released with.** `@parcha/agentrun-serve` is its dependency at the release's exact version, so `npx @parcha/agentrun@<version>` always installs the same server, and its version line says which. Beside it the command pins each pi package the server takes as a peer by a range (`@earendil-works/pi-ai`, `*` as Pi's package guidance asks), at the version `pnpm-lock.yaml` installs: unpinned, npm takes the newest pi-ai, a version the server was never tested with, and nests a copy of the tested one under each pi package that pins it. `release-preflight` refuses any other dependency, version or range (`launcherPins`). Until the server of a release is on npm, that release's command cannot be installed, so it is published after it.
 - **`latest` must stay on it.** `npx @parcha/agentrun` runs what the `latest` tag names. A publish of the SDK from its own repository must use another tag (for example `npm publish --tag sdk`), or `latest` moves back to 0.2.x and the command loses its bin.
 
 ## The Python client's own version line
@@ -27,20 +27,21 @@ The packages a release may publish are named, in publication order, in `releaseP
 
 ## Verify the source and packages
 
-Use Node 24.22.3, npm 11.21.0 and GNU tar for release verification. From a clean checkout:
+Use Node 24.22.3, pnpm 12.22.0 (package.json's `packageManager`), npm 11.21.0 and GNU tar for release verification.
+pnpm installs and builds the checkout; npm packs, verifies and publishes the archives. From a clean checkout:
 
 ```sh
-npm install --global npm@11.21.0 --ignore-scripts
-npm ci --ignore-scripts
-npm run check
-npm run build:daemon -w @parcha/agentrun-computer
-npm run export:source
+npm install --global npm@11.21.0 pnpm@12.22.0 --ignore-scripts
+pnpm install --frozen-lockfile
+pnpm run check
+pnpm --filter @parcha/agentrun-computer run build:daemon
+pnpm run export:source
 node scripts/check-generated.mjs
-npm run verify:packages -- --console
-npm run verify:source
+pnpm run verify:packages --console
+pnpm run verify:source
 ```
 
-`npm run check` builds first, and the root build builds the console before the workspaces (`scripts/build-console.mjs`), so the server's build copies it into the archive `@parcha/agentrun-serve` publishes, with `THIRD-PARTY-NOTICES.txt`: the console's Vite build writes that file from the bundle's own module list (each bundled package, its version, its license and its license text), and the server's `NOTICE` points to it. `--console` stops verification when the server's archive lacks either. `npm run build:daemon -w @parcha/agentrun-computer` needs Go (the version `packages/computer/daemon/go.mod` names, or newer) and writes the daemon binaries `@parcha/agentrun-computer` publishes, `dist/computerd-linux-amd64` and `-arm64`; verification stops when its archive lacks either, or holds one built for another version. The release workflow runs the same steps.
+`pnpm run check` builds first, and the root build builds the console before the workspaces (`scripts/build-console.mjs`), so the server's build copies it into the archive `@parcha/agentrun-serve` publishes, with `THIRD-PARTY-NOTICES.txt`: the console's Vite build writes that file from the bundle's own module list (each bundled package, its version, its license and its license text), and the server's `NOTICE` points to it. `--console` stops verification when the server's archive lacks either. `pnpm --filter @parcha/agentrun-computer run build:daemon` needs Go (the version `packages/computer/daemon/go.mod` names, or newer) and writes the daemon binaries `@parcha/agentrun-computer` publishes, `dist/computerd-linux-amd64` and `-arm64`; verification stops when its archive lacks either, or holds one built for another version. The release workflow runs the same steps.
 
 The console's Vite build also fails when what it would ship looks like it holds a credential (`apps/console/credential-gate.mjs`). It reads every emitted script and text file, `THIRD-PARTY-NOTICES.txt` and `index.html` included, and stops on a private key, a GitHub, OpenAI, Anthropic, Slack or AWS key, a JWT, or a URL with a password in it. It also stops when the bundle took in a test, fixture, sample, mock or story from `apps/console/src`. The error names the file but never the text it matched, and hides a file name that itself looks like a credential. Storybook's build is not shipped and skips this check.
 
@@ -101,7 +102,7 @@ Dispatch **Publish verified beta** with the workflow ref and `tag` input set to 
 
 The tag is the code the release gate ran on (`scripts/release-gated-cut.mjs`). The gate job reads the last `Gated cut: <sha>` line of the pull request merged as the tagged commit, and fetches that commit by its sha, since a squash-merged pull request's head is not on `main`. The tag's tree must be that commit's tree. A gate run on `main` before the bump also passes when the tag differs from it only in the release's own files:
 
-- version files (every `package.json` and `package-lock.json`, `render.yaml`, `deploy/`, `python/pyproject.toml` and `python/agentrun/__init__.py`), where every changed line is the same line with the release's version moves applied (each changed manifest's old `version` to its new one);
+- version files (every `package.json` and `package-lock.json`, the root `pnpm-lock.yaml`, `render.yaml`, `deploy/`, `python/pyproject.toml` and `python/agentrun/__init__.py`), where every changed line is the same line with the release's version moves applied (each changed manifest's old `version` to its new one);
 - changelogs that only gain lines;
 - `changes/` fragments deleted.
 

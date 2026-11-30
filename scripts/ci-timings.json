@@ -2090,7 +2090,6 @@
   "scripts/lease-file-gone.test.mjs": 0.1,
   "scripts/loopback-hosts.test.mjs": 0,
   "scripts/machine-path.test.mjs": 0,
-  "scripts/npm-ci-retry.test.mjs": 0.7,
   "scripts/npm-command.test.mjs": 0.1,
   "scripts/npm-executable-mode.test.mjs": 1.2,
   "scripts/package-imports.test.mjs": 0,

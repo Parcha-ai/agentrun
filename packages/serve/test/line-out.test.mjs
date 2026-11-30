@@ -1,0 +1,147 @@
+// Serve's lines to a regular file go out from the thread pool through a bounded queue (line-out.ts): in order, a line
+// that does not fit dropped and counted, the count said once there is room, a close's flush bounded, and what is still
+// queued written as the process exits, a fatal exit's last line included.
+import assert from "node:assert/strict";
+import { spawn } from "node:child_process";
+import { closeSync, mkdtempSync, openSync, readFileSync, rmSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { test } from "node:test";
+
+const { lineWriter } = await import("../dist/line-out.js");
+
+/** Writes a test answers itself: each write waits in `pending` until answered; writeSync lands at once. */
+function heldWrites() {
+  const pending = [];
+  const landed = [];
+  return {
+    pending,
+    landed,
+    text: () => Buffer.concat(landed).toString(),
+    writes: {
+      write: (fd, buffer, done) => pending.push({ buffer, done }),
+      writeSync: (fd, buffer) => (landed.push(Buffer.from(buffer)), buffer.length),
+    },
+    /** Answers the oldest write: all of it, `written` bytes of it, or `error`. */
+    answer({ written, error } = {}) {
+      const { buffer, done } = pending.shift();
+      if (error) return done(Object.assign(new Error(error), { code: error }), 0);
+      const n = written ?? buffer.length;
+      landed.push(Buffer.from(buffer.subarray(0, n)));
+      done(null, n);
+    },
+  };
+}
+
+const settle = () => new Promise((resolve) => setImmediate(resolve));
+
+test("lines go out in order, one write in flight at a time, the queued ones batched behind it", async () => {
+  const fd = heldWrites();
+  const out = lineWriter(9, { writes: fd.writes });
+  out.line("one");
+  out.line("two");
+  out.line("three");
+  assert.equal(fd.pending.length, 1, "one write in flight");
+  fd.answer();
+  assert.equal(fd.pending.length, 1, "the two queued behind it go in one write");
+  fd.answer();
+  assert.equal(fd.text(), "one\ntwo\nthree\n");
+  assert.equal(await out.flush(10), true);
+});
+
+test("a write that is not answered never holds more than the queue's bound: the lines past it are dropped, and counted once there is room", async () => {
+  const fd = heldWrites();
+  const out = lineWriter(9, { writes: fd.writes, maxBytes: 100 });
+  for (let i = 0; i < 10; i++) out.line(`line ${i} of ten`);
+  // "line 0 of ten\n" is 14 bytes: seven fit in 100, the eighth does not.
+  assert.equal(out.dropped, 3, "three lines dropped");
+  assert.equal(await out.flush(30), false, "a flush whose writes are not answered gives up at its bound");
+  fd.answer();
+  fd.answer();
+  assert.equal(await out.flush(30), true);
+  out.line("after");
+  fd.answer();
+  const lines = fd.text().trim().split("\n");
+  assert.deepEqual(lines.slice(0, 7), Array.from({ length: 7 }, (_, i) => `line ${i} of ten`));
+  assert.match(lines[7], /^at=\S+ event=log_lines_dropped lines=3$/, "the count before the next line");
+  assert.equal(lines[8], "after");
+  assert.equal(out.dropped, 0);
+});
+
+test("a write the fd answered in part goes on from where it stopped; EAGAIN tries it again", async () => {
+  const fd = heldWrites();
+  const out = lineWriter(9, { writes: fd.writes });
+  out.line("abcdef");
+  fd.answer({ written: 2 });
+  assert.equal(fd.pending.length, 1, "the rest is written");
+  fd.answer({ error: "EAGAIN" });
+  await new Promise((resolve) => setTimeout(resolve, 60));
+  assert.equal(fd.pending.length, 1, "tried again after a wait");
+  fd.answer();
+  assert.equal(fd.text(), "abcdef\n");
+});
+
+test("a fd that is gone (EPIPE) drops what is queued and every line after, and a flush does not wait for it", async () => {
+  const fd = heldWrites();
+  const out = lineWriter(9, { writes: fd.writes });
+  out.line("one");
+  out.line("two");
+  fd.answer({ error: "EPIPE" });
+  out.line("three");
+  await settle();
+  assert.equal(fd.pending.length, 0);
+  assert.equal(await out.flush(1_000), true);
+  assert.equal(fd.text(), "");
+});
+
+test("drainSync writes what is queued, its drop count included, leaving the write in flight to the thread pool", () => {
+  const fd = heldWrites();
+  const out = lineWriter(9, { writes: fd.writes, maxBytes: 14 });
+  out.line("first");
+  out.line("second");
+  out.line("third, too long to fit");
+  out.drainSync();
+  const lines = fd.text().trim().split("\n");
+  assert.equal(lines[0], "second", "the queued line, not the one in flight");
+  assert.match(lines[1], /event=log_lines_dropped lines=1$/);
+});
+
+/** A process whose stderr is a regular file, writing serve lines its disk never answers from the thread pool, then
+ *  ending as `how` says. Returns what the file holds. */
+async function exiting(how) {
+  const dir = mkdtempSync(join(process.env.TMPDIR ?? tmpdir(), "agentrun-line-out-"));
+  const file = join(dir, "err.log");
+  const err = openSync(file, "w");
+  const lineOut = new URL("../dist/line-out.js", import.meta.url).href;
+  const code = `
+    import fs from "node:fs";
+    const { errLine } = await import(${JSON.stringify(lineOut)});
+    fs.write = () => {};
+    errLine("first");
+    errLine("the last line before the end");
+    ${how}
+  `;
+  try {
+    const env = { ...process.env };
+    delete env.NODE_TEST_CONTEXT;
+    const child = spawn(process.execPath, ["--input-type=module", "-e", code], { stdio: ["ignore", "ignore", err], env });
+    const exit = await new Promise((resolve) => child.on("exit", resolve));
+    return { exit, text: readFileSync(file, "utf8") };
+  } finally {
+    closeSync(err);
+    rmSync(dir, { recursive: true, force: true });
+  }
+}
+
+test("a process.exit still writes the last lines queued for a file", async () => {
+  const { exit, text } = await exiting("process.exit(3);");
+  assert.equal(exit, 3);
+  assert.match(text, /the last line before the end\n/);
+});
+
+test("a throw no one catches still writes the last lines queued for a file", async () => {
+  const { exit, text } = await exiting("throw new Error('fatal');");
+  assert.equal(exit, 1);
+  assert.match(text, /the last line before the end\n/);
+  assert.match(text, /Error: fatal/);
+});

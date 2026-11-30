@@ -102,6 +102,6 @@ it; **from the code** means read, not run.
 ## Run the check
 
 ```sh
-npm run build
+pnpm run build
 node --test examples/stream-router/router.test.mjs
 ```

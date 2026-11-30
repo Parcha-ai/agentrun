@@ -11,6 +11,7 @@ import { fileURLToPath } from 'node:url';
 import { auditBlockers } from './audit-exceptions.mjs';
 import { changelogPaths, fold, hasVersionSection, loadFragments, ownVersionPackages, previousRelease, sectionDate, unreleasedSection } from './changes.mjs';
 import { isMain } from './is-main.mjs';
+import { npmTree } from './pnpm-lock.mjs';
 
 const exec = promisify(execFile);
 // The packages a release may publish, by directory, in publication order: dependencies first (dsl, then jev, which uses it), the
@@ -121,7 +122,8 @@ export async function checkPublished(names, view = npmView) {
 
 /** What `npx @parcha/agentrun` pins beside the server: each @earendil-works peer the server takes by a range rather than
  *  an exact version (pi-ai's is `*`, as Pi's package guidance asks: a package takes pi as a peer, the application chooses
- *  its version), at the version this repository's lockfile installs (`lock` is its `packages`). The command is that
+ *  its version), at the version this repository's lockfile installs (`lock`: pnpm-lock.yaml's tree in npm's layout,
+ *  npmTree). The command is that
  *  application. Unpinned, npm installs the newest release for the peer while the pi packages pin the tested one exactly,
  *  and nests a copy of that under each of them: five pi-ai copies, each with its own provider SDKs, and the server on a
  *  pi-ai it was never tested with. */
@@ -130,7 +132,7 @@ export function launcherPins(serve, lock) {
   for (const [name, range] of Object.entries(serve.peerDependencies ?? {})) {
     if (!name.startsWith('@earendil-works/') || /^\d+\.\d+\.\d+$/.test(range)) continue;
     const version = lock?.[`node_modules/${name}`]?.version;
-    assert.ok(version, `${name} is a peer of @parcha/agentrun-serve at ${range}, and package-lock.json installs no ${name}: @parcha/agentrun pins it at the version the lockfile installs`);
+    assert.ok(version, `${name} is a peer of @parcha/agentrun-serve at ${range}, and pnpm-lock.yaml installs no ${name}: @parcha/agentrun pins it at the version the lockfile installs`);
     pins[name] = version;
   }
   return pins;
@@ -264,8 +266,7 @@ export async function releasePreflight(root, tag, { checkGit = true, npmView: vi
     assert.equal(held.version, workspace.version, `Held package ${releasePackageNames[directory]} must be at the workspace version ${workspace.version}, found ${held.version}`);
   }
   // The pi packages the command pins beside the server: the server's ranged @earendil-works peers, at the lockfile's versions.
-  const lockPath = join(root, 'package-lock.json');
-  const launcher = launcherPins(await json(join(root, 'packages', 'serve', 'package.json')), existsSync(lockPath) ? (await json(lockPath)).packages : undefined);
+  const launcher = launcherPins(await json(join(root, 'packages', 'serve', 'package.json')), existsSync(join(root, 'pnpm-lock.yaml')) ? npmTree(root) : undefined);
   const temporary = await mkdtemp(join(tmpdir(), 'agentrun-release-preflight-'));
   const packages = [];
   try {

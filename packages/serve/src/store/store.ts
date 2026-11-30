@@ -1339,8 +1339,9 @@ export interface Runs {
    *  whether it landed. `from` is "running" (the claim's own `from` is not kept). */
   claimsOf(runner: string): Promise<Claim[]>;
   /** Claims up to `k` claimable runs for `runner`, oldest first, in one transaction: each at its own epoch + 1, with its
-   *  `from`. A runner fills its free loops with one call. */
-  claimMany(runner: string, k: number, options?: { leaseMs?: number }): Promise<Claim[]>;
+   *  `from`. A runner fills its free loops with one call. `except`: runs left out whatever their state (the runs the
+   *  runner still holds, whose lease may have run out while its process was held: runner.ts). */
+  claimMany(runner: string, k: number, options?: { leaseMs?: number; except?: readonly string[] }): Promise<Claim[]>;
   /** Changes the run's row under `claim`, and in the same commit writes `also` and marks `take`'s command rows taken (a
    *  stop the runner applies itself ends the run with its stop row taken, or neither). Refused, nothing written: Fenced when
    *  the run's epoch is not the claim's; CommandTaken when a command in `take` is taken already, or not the run's. When the
@@ -2176,8 +2177,10 @@ export interface Store {
   /** Moves the claim's end to now + `leaseMs`. Fenced when the run's epoch moved on. */
   renew(claim: Claim, options?: { leaseMs?: number }): Promise<Claim>;
   /** Renews every claim in one transaction, each to now + `leaseMs`: a runner's renew of all it holds. Each answer is the
-   *  renewed claim, or Fenced for one whose epoch moved on (nothing written to it; the others renew). */
-  renewMany(claims: readonly Claim[], options?: { leaseMs?: number }): Promise<(Claim | Fenced)[]>;
+   *  renewed claim, or Fenced for one whose epoch moved on (nothing written to it; the others renew). A claim whose lease
+   *  ran out is Fenced too, unless `revive`: then it is renewed while its epoch and runner still hold the run and the run is
+   *  running (fence.ts "revive"), the renew a runner sends once when its loss deadline fired late (runner.ts). */
+  renewMany(claims: readonly Claim[], options?: { leaseMs?: number; revive?: boolean }): Promise<(Claim | Fenced)[]>;
   /** Gives the run back (no runner, no claimed_until; `state` when given; `wakeAt` and `backoffUntil` or none), in a
    *  durable commit (as flush). Fenced when the epoch moved on. Never a final state: the run's end commit is the one write
    *  that makes it final (a release asked for one is refused with a TypeError). */

@@ -1,4 +1,4 @@
-// Vercel Sandbox for the conformance CLI: `npm run conformance -w @parcha/agentrun-computer -- --provider vercel`. It
+// Vercel Sandbox for the conformance CLI: `pnpm --filter @parcha/agentrun-computer run conformance --provider vercel`. It
 // makes real sandboxes, which bill while they run, so it runs only with AGENTRUN_COMPUTER_LIVE_VERCEL=1 and your own
 // token, under COMPUTER_VERCEL_TOKEN (never VERCEL_TOKEN, which may hold another team's), with the team and project
 // under COMPUTER_VERCEL_TEAM_ID and COMPUTER_VERCEL_PROJECT_ID. Every computer of a run lives at most 30 minutes.

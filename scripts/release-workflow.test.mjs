@@ -169,7 +169,7 @@ test('the publish job keeps the changelog its fold wrote, right after the fold, 
 });
 
 test('the publish job folds the changelog fragments the tag carries only after computerd is built, and the fold is there', () => {
-  const built = stepAt('publish', /^npm run build:daemon -w @parcha\/agentrun-computer$/);
+  const built = stepAt('publish', /^pnpm --filter @parcha\/agentrun-computer run build:daemon$/);
   const fold = stepAt('publish', /^node scripts\/changes\.mjs --fold "\$\{RELEASE_TAG#v\}"$/);
   assert.ok(built >= 0, 'publish builds the daemon');
   assert.ok(fold >= 0, 'publish folds the fragments');
