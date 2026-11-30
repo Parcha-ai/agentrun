@@ -7209,7 +7209,7 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
           // A trigger whose sender makes its secret (Stream's) starts with none: it answers its metadata, as a read does,
           // and says how to give it.
           const given = shown ? undefined : adapters.find((a) => a.id === made.source.kind)?.givenSecret?.(made.source);
-          const unset = given ? { ...withSecretOf(made), note: `${given.sender} makes this trigger's secret: give it with PUT /v2/triggers/${made.id}/secret ({"secret": "${given.prefix}..."}), the console's Set secret. Until then every request to its hook_url is refused.` } : withSecretOf(made);
+          const unset = given ? { ...withSecretOf(made), note: `${given.sender} makes this trigger's secret: give it on the trigger's page in the console (Set secret), or with PUT /v2/triggers/${made.id}/secret ({"secret": "${given.prefix}..."}) from the owner's signed-in session: the API token can't write a secret. Until then every request to its hook_url is refused.` } : withSecretOf(made);
           return { status: 201, body: shown ? { ...made, note: `Its secret was shown once, in the first answer; POST /v2/triggers/${made.id}/secret makes a new one.` } : unset, headers: { location: `/v2/triggers/${made.id}` } };
         });
         const replayed = answer.headers?.["idempotent-replayed"] === "true";

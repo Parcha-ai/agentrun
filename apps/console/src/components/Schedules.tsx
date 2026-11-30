@@ -25,7 +25,7 @@ import { keeper, uuid } from "@/lib/idempotency";
 import { type Problem, problem } from "@/lib/problem";
 import type { Tone } from "@/lib/runState";
 import { ACCEPT_LIMITS, acceptFields, emptyRule, type RuleDraft, ruleDraftOf } from "@/lib/accept";
-import { agentCapOf, inputText, atLeast, bodyOf, capOf, type CapRule, CONNECTED_NO_CAP, disabledWords, dollars, acceptWords, onceState, type OnceState, emptyGitHub, FIRED_BY, GITHUB_EVENT_NAMES, GITHUB_EVENTS, githubBodyOf, type GitHubDraft, type GitHubPicks, githubPicksOf, githubRulesOf, githubSourceOf, githubWhen, emailWhen, feedWhen, composioWhen, type ComposioDraft, type ComposioTrigger, composioBodyOf, composioSourceOf, type ConfigField, configFieldsOf, emptyComposio, isComposioTrigger, type GitHubTrigger, isGitHubTrigger, HOOK_URL_HINT, hookUrlOf, hookWhen, isScheduleTrigger, isWebhookTrigger, same, SIGNATURE_WORDS, STREAM_SECRET_WHERE, utcWhen, type Draft, draftOf, type Schedule, type WebhookTrigger, emptyDraft, FIRING_LABEL, firingWords, instantKept, issuesOf, patchOf, pastWords, scheduleLine, emptyWebhook, type WebhookDraft, webhookBodyOf, webhookSourceOf, type FeedDraft, type FeedTrigger, type InputDraft, emptyFeed, feedBodyOf, feedDraftOf, feedFields, feedSourceOf, feedUrlsOf, FEED_EVERY_S, isFeedTrigger, type EmailTrigger, isEmailTrigger, type EmailDraft, emptyEmail, emailBodyOf, EMAIL_FIELDS, MAX_FEEDS, span, TRIGGER_KINDS } from "@/lib/schedules";
+import { agentCapOf, inputText, atLeast, bodyOf, capOf, type CapRule, CONNECTED_NO_CAP, disabledWords, dollars, acceptWords, onceState, type OnceState, emptyGitHub, FIRED_BY, GITHUB_EVENT_NAMES, GITHUB_EVENTS, githubBodyOf, type GitHubDraft, type GitHubPicks, githubPicksOf, githubRulesOf, githubSourceOf, githubWhen, emailWhen, feedWhen, composioWhen, type ComposioDraft, type ComposioTrigger, composioBodyOf, composioSourceOf, type ConfigField, configFieldsOf, emptyComposio, isComposioTrigger, type GitHubTrigger, isGitHubTrigger, HOOK_URL_HINT, hookUrlGuessed, hookUrlOf, hookWhen, isScheduleTrigger, isWebhookTrigger, same, SIGNATURE_WORDS, STREAM_SECRET_WHERE, utcWhen, type Draft, draftOf, type Schedule, type WebhookTrigger, emptyDraft, FIRING_LABEL, firingWords, instantKept, issuesOf, patchOf, pastWords, scheduleLine, emptyWebhook, type WebhookDraft, webhookBodyOf, webhookSourceOf, type FeedDraft, type FeedTrigger, type InputDraft, emptyFeed, feedBodyOf, feedDraftOf, feedFields, feedSourceOf, feedUrlsOf, FEED_EVERY_S, isFeedTrigger, type EmailTrigger, isEmailTrigger, type EmailDraft, emptyEmail, emailBodyOf, EMAIL_FIELDS, MAX_FEEDS, span, TRIGGER_KINDS } from "@/lib/schedules";
 import type { ComposioEvent, ComposioTriggers, Firing, Trigger, TriggerCreate, TriggerMade } from "@/lib/v2";
 import type { McpServer } from "@/lib/mcp";
 import { pageBodyClass, pageClass, pageTitleClass, pageToolbarClass } from "@/components/ui/toolbar";
@@ -404,12 +404,14 @@ function ScheduleDetail({ v2, go, agentName, id, every, now, failuresToPause }: 
   return (
     <div className="p-5 md:p-8">
       <a href="#/triggers" className="caps -my-1 inline-flex items-center gap-2 py-1 text-label text-muted-foreground hover:text-foreground"><ArrowLeft className="size-3.5" aria-hidden /> Triggers</a>
-      <div className="mt-3 flex flex-col items-start gap-x-6 gap-y-3 sm:flex-row">
-        <div className="min-w-0 flex-1 self-stretch">
+      {/* The name and its line keep a width they are read in (basis-64): the actions sit beside them where the row has
+          room for both, and wrap under them, at the right, where it has not. */}
+      <div className="mt-3 flex flex-wrap items-start gap-x-6 gap-y-3">
+        <div className="min-w-0 grow basis-64">
           <h1 className="flex flex-wrap items-center gap-2 break-words text-2xl font-semibold leading-tight">{trigger.name}{!trigger.enabled && !done && <OffChip trigger={trigger} />}</h1>
           <p className="mt-2 break-words font-mono text-small text-muted-foreground">{hook ? `Webhook · ${hookWhen(hook.source)}` : gh ? `GitHub · ${githubWhen(gh.source)}` : app ? `App · ${composioWhen(app.source)}` : feed ? `Feed · ${feedWhen(feed.source)}` : mail ? `Email · ${emailWhen(mail.source)}` : <span title={cronOf(trigger)}>{scheduleLine(runs.source as Schedule["source"], trigger.next_at, { instead: onceWords(done), now: now() })}</span>}</p>
         </div>
-        <div className="flex flex-wrap items-center justify-end gap-2 self-stretch sm:self-auto">
+        <div className="ml-auto flex flex-wrap items-center justify-end gap-2">
           {!(done && "ran" in done) && <Button size="sm" onClick={() => void toggle()} disabled={busy !== null}>{trigger.enabled ? <><Pause aria-hidden /> Pause</> : <><Play aria-hidden /> Resume</>}</Button>}
           {!mail && <Button size="sm" onClick={() => go(`${hashOf(id)}/edit`)}><Pencil aria-hidden /> {hook || gh || app ? "Edit filter" : feed ? "Edit feed" : "Edit"}</Button>}
           {hook && stream && (!settingSecret ? <Button size="sm" onClick={() => setSettingSecret(true)} disabled={busy !== null || renewing}><KeyRound aria-hidden /> Set secret</Button> : (
@@ -457,7 +459,7 @@ function ScheduleDetail({ v2, go, agentName, id, every, now, failuresToPause }: 
         </>}
         <dt className="caps text-label text-muted-foreground">Cost cap</dt>{connected ? <dd data-no-cap className="min-w-0 break-words">{CONNECTED_NO_CAP}</dd> : <dd className="font-mono">{capOf(runs.target.max_cost_usd, agentCap)}</dd>}
         {hook ? <>
-          <dt className="caps text-label text-muted-foreground">URL</dt><dd className="flex min-w-0 flex-wrap items-center gap-2"><code className="min-w-0 break-all font-mono text-small">{hookUrlOf(hook)}</code><CopyButton text={hookUrlOf(hook)} label="Copy URL" /><span className="basis-full text-small text-muted-foreground">{HOOK_URL_HINT}</span></dd>
+          <dt className="caps text-label text-muted-foreground">URL</dt><dd className="flex min-w-0 flex-wrap items-center gap-2"><code className="min-w-0 break-all font-mono text-small">{hookUrlOf(hook)}</code><CopyButton text={hookUrlOf(hook)} label="Copy URL" />{hookUrlGuessed(hook) && <span className="basis-full text-small text-muted-foreground">{HOOK_URL_HINT}</span>}</dd>
           <dt className="caps text-label text-muted-foreground">Signature</dt><dd className="min-w-0 break-words">{SIGNATURE_WORDS[hook.source.signature ?? "standard"]}{stream && (secretSaved || trigger.secret?.set
             ? <span data-stream-secret="set" className="block text-small text-muted-foreground">Stream's secret is set: each note Stream signs with it starts a run.</span>
             : <span data-stream-secret="unset" role="status" className="block text-small text-warning-text">No secret yet: every request is refused until you set the one Stream shows. {STREAM_SECRET_WHERE}</span>)}</dd>
@@ -816,11 +818,12 @@ function ScheduleForm({ v2, go, trigger, minEvery, now = Date.now }: FormProps &
   );
 }
 
-/** A signing secret, shown this once (the server keeps it sealed and never sends it again), with Copy. */
-export function SecretOnce({ label, secret, url }: { label: string; secret: string; url?: string }) {
+/** A signing secret, shown this once (the server keeps it sealed and never sends it again), with Copy. `guessed`: the URL is
+ *  this page's address, not one the server served (hookUrlGuessed), which the page says. */
+export function SecretOnce({ label, secret, url, guessed = true }: { label: string; secret: string; url?: string; guessed?: boolean }) {
   return (
     <section aria-label={label} className="mt-4 space-y-3 border border-primary/50 p-4 text-body">
-      {url && <Copyable title="URL" text={url} label="Copy URL" hint={HOOK_URL_HINT} />}
+      {url && <Copyable title="URL" text={url} label="Copy URL" hint={guessed ? HOOK_URL_HINT : undefined} />}
       <Copyable title="Signing secret" text={secret} label="Copy secret" />
       <p className="text-warning-text" role="note">You won't see this secret again.</p>
     </section>
@@ -934,9 +937,9 @@ function WebhookForm({ v2, go }: { v2: Client; go: (hash: string) => void }) {
         <p className="mt-2 text-body text-muted-foreground">{made.source.kind === "webhook" && made.source.signature === "stream"
           ? `Stream makes this webhook's secret. ${STREAM_SECRET_WHERE} Then open this trigger and set it with Set secret. Until then every request is refused; after, each note Stream sends starts a run.`
           : `Send each request to this URL, signed with this secret (${SIGNATURE_WORDS[made.source.kind === "webhook" ? made.source.signature ?? "standard" : "standard"]}). Each one starts a run.`}</p>
-        {made.signing_secret ? <SecretOnce label="The webhook's URL and secret" url={hookUrlOf(made)} secret={made.signing_secret} /> : (
+        {made.signing_secret ? <SecretOnce label="The webhook's URL and secret" url={hookUrlOf(made)} guessed={hookUrlGuessed(made)} secret={made.signing_secret} /> : (
           <section aria-label="The webhook's URL and secret" className="mt-4 space-y-3 border p-4 text-body">
-            <Copyable title="URL" text={hookUrlOf(made)} label="Copy URL" hint={HOOK_URL_HINT} />
+            <Copyable title="URL" text={hookUrlOf(made)} label="Copy URL" hint={hookUrlGuessed(made) ? HOOK_URL_HINT : undefined} />
             {made.note && <p role="note">{made.note}</p>}
           </section>
         )}

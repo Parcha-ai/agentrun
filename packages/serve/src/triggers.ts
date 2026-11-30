@@ -516,7 +516,7 @@ export class Triggers {
     const adapter = this.adapter(trigger.source);
     if (!mints(adapter)) throw invalid([{ field: "source.kind", reason: "not_allowed", message: "Only a webhook trigger has a secret." }]);
     const given = adapter.givenSecret?.(trigger.source);
-    if (given) throw invalid([{ field: "source.signature", reason: "not_allowed", message: `${given.sender} makes this trigger's secret, so none is made here: give it with PUT /v2/triggers/${id}/secret and {"secret": "${given.prefix}..."}, the console's Set secret.` }]);
+    if (given) throw invalid([{ field: "source.signature", reason: "not_allowed", message: `${given.sender} makes this trigger's secret, so none is made here: give it on the trigger's page in the console (Set secret), or with PUT /v2/triggers/${id}/secret and {"secret": "${given.prefix}..."} from the owner's signed-in session: the API token can't write a secret.` }]);
     return this.mint(trigger.source, id);
   }
 

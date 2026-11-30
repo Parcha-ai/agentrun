@@ -276,13 +276,20 @@ export const GITHUB_EVENTS: { event: string; action: string; label: string }[] =
 
 /** The URL a webhook trigger's requests go to: the documented path, POST /v2/hooks/{trigger_id}, on this server's address
  *  as the page has it. */
-export const hookUrlOf = (t: Pick<Trigger, "id">): string => `${location.origin}/v2/hooks/${encodeURIComponent(t.id)}`;
-/** Said beside a URL hookUrlOf built: the server's own public address may differ from the one this page was opened at. */
+/** A served hook_url that is a full address: the server's public URL (AGENTRUN_PUBLIC_URL). Without one it serves the path. */
+const PUBLIC_HOOK = /^https?:\/\//;
+/** Where a webhook's sender posts: the hook_url the server serves when it is a full address, else the hook's path on the
+ *  address this page was opened at (hookUrlGuessed). */
+export const hookUrlOf = (t: { id: string; hook_url?: string }): string => (t.hook_url && PUBLIC_HOOK.test(t.hook_url) ? t.hook_url : `${location.origin}/v2/hooks/${encodeURIComponent(t.id)}`);
+/** Whether hookUrlOf put the hook on this page's own address, the server having served no public one: HOOK_URL_HINT goes
+ *  beside it then. */
+export const hookUrlGuessed = (t: { hook_url?: string }): boolean => !(t.hook_url && PUBLIC_HOOK.test(t.hook_url));
+/** Said beside a URL hookUrlOf built from this page's address: the server's own public address may differ from it. */
 export const HOOK_URL_HINT = "This server's address as this page sees it: behind a proxy, use its public address.";
 /** What a webhook's signature check takes, in words. */
 export const SIGNATURE_WORDS: Record<"standard" | "github" | "stream", string> = { standard: "Standard Webhooks (webhook-signature)", github: "GitHub's (X-Hub-Signature-256)", stream: "Sandbar Stream's (X-Stream-Signature)" };
 /** A stream trigger's secret is the one Stream made: where the person finds it, and what it starts with. */
-export const STREAM_SECRET_WHERE = "In the Stream app on your iPhone, open Developer (Webhook) under Other Tools in its settings, paste this trigger's URL, turn on Sign requests, and copy the secret it shows (it starts swh_).";
+export const STREAM_SECRET_WHERE = "In the Stream app on your iPhone, open Developer (Webhook) under Other Tools in its settings, paste this trigger's URL, turn on Send interactions and Sign requests, and copy the secret it shows (it starts swh_).";
 type HookSource = Extract<TriggerSource, { kind: "webhook" }>;
 type GitHubSource = Extract<TriggerSource, { kind: "github" }>;
 /** A filter's rule in words, as its editor names each part (lib/accept.ts). */

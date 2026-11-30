@@ -44,7 +44,7 @@ test("a template's stream trigger: its apply says to give Stream's secret, besid
   const ring = applied.body.warnings.filter((w) => w.field === "triggers.0.secret");
   assert.equal(ring.length, 1, JSON.stringify(applied.body.warnings));
   assert.equal(ring[0].reason, "not_set_up_here");
-  assert.match(ring[0].message, /^Stream makes this trigger's secret: give it on the trigger's page \(Set secret\), or with PUT \/v2\/triggers\/\{id\}\/secret/);
+  assert.match(ring[0].message, /^Stream makes this trigger's secret: give it on the trigger's page in the console \(Set secret\), or with PUT \/v2\/triggers\/\{id\}\/secret .*from the owner's signed-in session: the API token can't write a secret\./);
   assert.doesNotMatch(JSON.stringify(applied.body.warnings), /rotate it/i, "a stream trigger's secret is never rotated here");
 });
 
