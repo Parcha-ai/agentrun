@@ -1929,6 +1929,8 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
   // the address its request reached), so the origin here is never served.
   const lister = createLister(store, () => viewDepsFor(ownOriginOf()), {
     log: (what, error) => log?.(logLine(what, { error: error.message })),
+    // Once per start: whether it relisted the failed runs' listings, and how many rows it marked (run-listing.ts).
+    relisted: ({ keyed, marked }) => log?.(logLine("run_listing_relist", { keyed: String(keyed), marked })),
     ...(options.listerIdleMs !== undefined ? { idleMs: options.listerIdleMs } : {}),
   });
   /** Whether the offers held now were made from `inputs` (offersInputs). */
