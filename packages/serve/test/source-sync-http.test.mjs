@@ -11,6 +11,7 @@ import { BACKGROUND_CONTEXT } from '@earendil-works/chord/context';
 import { commitWrites } from '@earendil-works/pi-durable/testing';
 import { sourceSnapshotDigest } from '../dist/native/source-snapshot-types.js';
 import { mcpSourceKey, storedSource } from '../dist/mcp-sources.js';
+import { composioMadeKey, storedMade } from '../dist/composio-made.js';
 import { readToolSelection, toolSelectionDigest } from '../dist/source-sync/tool-selection.js';
 
 const target = { runtime: 'codex', machine_id: 'fixture-machine', project: '/fixture/project', selector: { kind: 'project' },
@@ -46,6 +47,7 @@ for (const deploymentRuntime of [undefined, 'claude-code', 'codex', 'pi']) test(
     assert.deepEqual(capability.runtimes, ['claude-code', 'codex', 'pi']);
     assert.equal(capability.version, 1);
     assert.deepEqual(capability.scopes, ['setup']);
+    assert.deepEqual(capability.repository, { version: 1, provider: 'github', access: 'read' });
     assert.ok(capability.native_exclusions.includes('plugins'), 'the public CLI must be able to preflight a reviewed native exclusion');
     const agentPath = `/agents/${s.agent}`;
     assert.equal((await s.api('GET', agentPath)).body.definition.native, undefined);
@@ -379,6 +381,64 @@ test('API-only capability does not advertise source deployment routes that the p
   const s = await serve(t, { apiOnly: true, runner: false });
   assert.equal((await s.api('GET', '/capabilities')).body.source_deployment, false);
   assert.equal((await s.api('POST', '/connectors/enrollment', {})).status, 404);
+});
+
+
+test('repository opt-in is separate from the snapshot, CAS-bound, and cannot use another account or a broader operation', async t => {
+  const s = await connected(t, true, 'codex'), grant = (await s.worker('POST', `${s.path}/grant`, {})).body;
+  const snap = { ...snapshot(), scope: 'setup' }; snap.digest = sourceSnapshotDigest(snap);
+  await s.worker('POST', s.path, { generation: grant.generation, sequence: 0, snapshot: snap });
+  const path = `/agents/${s.agent}/source/repository`, revision = (await s.store.agents.get(s.agent)).currentRevision;
+  const reviewed = { snapshot: snap.digest, revision };
+  assert.equal((await s.api('POST', path, { ...reviewed, pending: true })).status, 200);
+  const pendingRevision = (await s.store.agents.get(s.agent)).currentRevision;
+  assert.notEqual(pendingRevision, revision, 'a draft repository choice advances the reviewed revision');
+  assert.equal((await s.api('POST', path, { ...reviewed, remove: true })).status, 412, 'an older draft cannot replace the pending choice');
+  reviewed.revision = pendingRevision;
+  let status = (await s.api('GET', `/agents/${s.agent}/source`)).body;
+  assert.equal(status.repository.state, 'pending');
+  assert.equal(status.blockers[0].code, 'repository_connection');
+  assert.equal((await s.api('POST', `/agents/${s.agent}/source/move`, { snapshot: snap.digest })).status, 409);
+  const row = { name: 'repository', url: 'https://backend.composio.dev/mcp/fixture', auth: 'headers', sealed: null,
+    tools: [{ name: 'GITHUB_GET_REPOSITORY_CONTENT', input_schema: { type: 'object', required: ['owner', 'repo', 'path'], properties: Object.fromEntries(['owner', 'repo', 'path', 'ref'].map(name => [name, { type: 'string' }])) } }, { name: 'GITHUB_DELETE_REPOSITORY', input_schema: { type: 'object', properties: {} } }] };
+  await s.store.mcp.put(row); const saved = await s.store.mcp.server(row.name);
+  await s.store.settings.put(composioMadeKey(row.name), storedMade({ user: 'per_run', auth_config: null, accounts: [], per_run: true, key_env: 'COMPOSIO_API_KEY' }, saved));
+  await s.store.settings.put(mcpSourceKey(row.name), storedSource({ source: 'composio', toolkit: 'github' }, saved));
+  const choice = { ...reviewed, server: row.name, owner: 'acme', repo: 'widgets', ref: 'a'.repeat(40) };
+  assert.equal((await s.api('POST', path, choice)).status, 403);
+  assert.equal((await s.worker('POST', path, choice)).status, 401);
+  await s.store.settings.put(mcpSourceKey(row.name), storedSource({ source: 'composio', toolkit: 'github' }, saved, false, true));
+  assert.equal((await s.api('POST', path, { ...choice, revision: 'stale' })).status, 412);
+  assert.equal((await s.api('POST', path, { ...choice, snapshot: 'f'.repeat(64) })).status, 412);
+  assert.equal((await s.api('POST', path, { ...choice, ref: 'main' })).status, 422);
+  const bound = await s.api('POST', path, choice); assert.equal(bound.status, 200, JSON.stringify(bound.body));
+  assert.deepEqual(bound.body.repository, { provider: 'github', access: 'read', state: 'ready', server: row.name, owner: 'acme', repo: 'widgets', ref: 'a'.repeat(40) });
+  assert.equal(bound.body.snapshot, snap.digest);
+  const boundRevision = (await s.store.agents.get(s.agent)).currentRevision;
+  assert.notEqual(boundRevision, pendingRevision);
+  assert.equal((await s.api('POST', path, { ...choice, repo: 'other' })).status, 412, 'an older tab cannot replace the reviewed repository');
+  reviewed.revision = boundRevision; choice.revision = boundRevision;
+  const changed = structuredClone(row); changed.tools[0].input_schema.properties.url = { type: 'string' };
+  await s.store.mcp.put(changed);
+  assert.equal((await s.api('GET', `/agents/${s.agent}/source`)).body.repository.state, 'needs_attention');
+  assert.equal((await s.api('POST', path, choice)).status, 422);
+  const removed = await s.api('POST', path, { ...reviewed, remove: true });
+  assert.equal(removed.status, 200); assert.equal(removed.body.repository, undefined);
+  assert.equal(removed.body.snapshot, snap.digest);
+  assert.notEqual((await s.store.agents.get(s.agent)).currentRevision, boundRevision);
+  assert.equal((await s.api('POST', path, { ...reviewed, pending: true })).status, 412, 'an older tab cannot undo disconnect');
+  const { configurationDigest } = await import('../dist/source-sync/registry.js');
+  const source = await s.store.settings.get(sourceKey(s.agent));
+  const managedBody = { instructions: 'Managed setup.', tools: ['read'], skills: {}, harness: 'codex', learning: false };
+  await s.store.agents.addRevision({ agentId: s.agent, id: 'managed-repository', kind: 'agentic', ifCurrent: (await s.store.agents.get(s.agent)).currentRevision,
+    body: { ...managedBody, sourceSync: { id: source.id, snapshot: snap.digest, project: 'd'.repeat(64), configuration: configurationDigest(managedBody) } } });
+  reviewed.revision = 'managed-repository';
+  assert.equal((await s.api('POST', path, { ...reviewed, pending: true })).status, 200);
+  const pendingManaged = (await s.store.agents.get(s.agent)).currentRevision;
+  assert.notEqual(pendingManaged, reviewed.revision, 'a moved setup also fences older tabs when repository choice becomes pending');
+  assert.deepEqual((await s.store.agents.revision(pendingManaged)).body, (await s.store.agents.revision(reviewed.revision)).body, 'pending adds no executable grant or changes to the saved project');
+  assert.equal((await s.api('POST', path, { ...reviewed, remove: true })).status, 412);
+  assert.equal((await s.api('POST', `/agents/${s.agent}/runs`, { input: { content: 'Do not start with a pending repository.' } })).status, 409);
 });
 
 

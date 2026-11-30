@@ -247,9 +247,14 @@ export type PinScalar = string | number | boolean | null;
 export type PinKeys = { readonly keys: readonly string[] };
 /** A pinned argument's value: one scalar the call must carry, a list of 1 to MAX_PIN_CHOICES ("one of"), or an object
  *  argument's keys (PinKeys), kept and said in its one form (canonicalChoices). */
-export type PinValue = PinScalar | readonly PinScalar[] | PinKeys;
+export type PinRelativePath = { readonly relative_path: true };
+export type PinValue = PinScalar | readonly PinScalar[] | PinKeys | PinRelativePath;
 /** Whether a pin's value is a keys pin: the one form that is an object. */
-export const isPinKeys = (value: unknown): value is PinKeys => typeof value === "object" && value !== null && !Array.isArray(value);
+export const isPinRelativePath = (value: unknown): value is PinRelativePath => typeof value === "object" && value !== null && !Array.isArray(value) && Object.keys(value).length === 1 && (value as Record<string, unknown>).relative_path === true;
+export const isPinKeys = (value: unknown): value is PinKeys => typeof value === "object" && value !== null && !Array.isArray(value) && !isPinRelativePath(value);
+/** A repository-relative path cannot alter an endpoint, its query or its revision. Empty means the root listing. */
+const relativePath = (value: unknown): value is string => typeof value === "string" && value.length <= 4096
+  && !/[\\%?#:\x00-\x1f\x7f-\x9f]/.test(value) && (value === "" || value.split("/").every(part => part !== "" && part !== "." && part !== ".."));
 /** A setting's `pin`: an MCP tool's top-level arguments, by name, each fixed to one value, one of a list, or its keys. */
 export type Pin = Readonly<Record<string, PinValue>>;
 /** The most arguments one setting pins, and the most values a one-of list holds. */
@@ -263,6 +268,7 @@ export type PermissionSettings = Readonly<Record<string, { permission?: Permissi
 /** A one-of list in its one form: each value once, null first, then by its JSON text; a keys pin's keys each once,
  *  sorted; a scalar as it is. The same meaning is the same text (a revision's id) and the same words (a refusal). */
 export const canonicalChoices = (value: PinValue): PinValue => {
+  if (isPinRelativePath(value)) return { relative_path: true };
   if (isPinKeys(value)) return { keys: [...new Set(value.keys)].sort() };
   if (!Array.isArray(value)) return value;
   const texts = [...new Set(value.filter((one) => one !== null).map((one) => JSON.stringify(one)))].sort();
@@ -278,12 +284,12 @@ const isOne = (given: unknown, one: PinScalar): boolean => (one === null ? given
  *  are all among them. */
 const keysHold = (given: unknown, keys: readonly string[]): boolean => given === undefined || given === null || (typeof given === "object" && !Array.isArray(given) && Object.keys(given).every((key) => keys.includes(key)));
 /** Whether `given` holds pinned `value`: its scalar, one of its list, or its keys. */
-const holds = (given: unknown, value: PinValue): boolean => (isPinKeys(value) ? keysHold(given, value.keys) : Array.isArray(value) ? value.some((one) => isOne(given, one)) : isOne(given, value as PinScalar));
+const holds = (given: unknown, value: PinValue): boolean => (isPinRelativePath(value) ? relativePath(given) : isPinKeys(value) ? keysHold(given, value.keys) : Array.isArray(value) ? value.some((one) => isOne(given, one)) : isOne(given, value as PinScalar));
 /** A scalar in a refusal's words: text as it is, null as `absent`, any other as JSON. */
 const scalarWords = (one: PinScalar): string => (one === null ? "absent" : typeof one === "string" ? one : JSON.stringify(one));
 /** A pin in words, as the refusal says it, in its one form (canonicalPin): `channel_id = C0123`, `cc absent` for a null,
  *  `event in (absent | COMMENT)` for a list, `properties keys in (hs_lead_score)` for a keys pin. */
-export const pinWords = (pin: Pin): string => Object.entries(canonicalPin(pin)).map(([arg, value]) => (isPinKeys(value) ? `${arg} keys in (${value.keys.join(" | ")})` : Array.isArray(value) ? `${arg} in (${value.map(scalarWords).join(" | ")})` : value === null ? `${arg} absent` : `${arg} = ${scalarWords(value as PinScalar)}`)).join(", ");
+export const pinWords = (pin: Pin): string => Object.entries(canonicalPin(pin)).map(([arg, value]) => (isPinRelativePath(value) ? `${arg} is a safe relative path (empty for root)` : isPinKeys(value) ? `${arg} keys in (${value.keys.join(" | ")})` : Array.isArray(value) ? `${arg} in (${value.map(scalarWords).join(" | ")})` : value === null ? `${arg} absent` : `${arg} = ${scalarWords(value as PinScalar)}`)).join(", ");
 /** Names in words: `a`, `a and b`, `a, b and c`. */
 const listWords = (names: readonly string[]): string => (names.length < 2 ? names.join("") : `${names.slice(0, -1).join(", ")} and ${names.at(-1)}`);
 /** The arguments a call of `tool` carries that its listing does not declare, in words: "`to` is not an argument of X". */
@@ -295,6 +301,13 @@ const undeclaredWords = (args: readonly string[], tool: string): string => `${li
  *  each layer means. */
 function bothOf(own: PinValue, theirs: PinValue): PinValue | undefined {
   const list = (value: PinValue): readonly PinScalar[] => (Array.isArray(value) ? value : [value as PinScalar]);
+  if (isPinRelativePath(own) && isPinRelativePath(theirs)) return { relative_path: true };
+  if (isPinRelativePath(own) || isPinRelativePath(theirs)) {
+    const other = isPinRelativePath(own) ? theirs : own;
+    if (isPinKeys(other)) return undefined;
+    const kept = list(other).filter(relativePath);
+    return !kept.length ? undefined : Array.isArray(other) ? kept : kept[0]!;
+  }
   if (isPinKeys(own) && isPinKeys(theirs)) {
     const kept = own.keys.filter((key) => theirs.keys.includes(key));
     return kept.length ? { keys: kept } : undefined;

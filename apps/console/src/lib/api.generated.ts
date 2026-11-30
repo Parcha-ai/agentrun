@@ -294,6 +294,11 @@ export interface components {
       scopes: "setup"[];
       native_exclusions?: ("apps" | "plugins" | "image_generation" | "cloud_skills" | "goals" | "web_search" | "subagents")[];
       destination_native_exclusions?: "subagents"[];
+      repository?: {
+        version: 1;
+        provider: "github";
+        access: "read";
+      };
     };
     run_isolation?: "uid" | "process";
     runner_refused?: string | null;
@@ -510,6 +515,8 @@ export interface components {
         permission?: "allow" | "ask" | "deny";
         pin?: Record<string, string | number | boolean | null | (string | number | boolean | null)[] | {
           keys: string[];
+        } | {
+          relative_path: true;
         }>;
         pin_broken?: true;
         file?: {
@@ -1761,6 +1768,113 @@ export interface operations {
     body: never;
     answer: never;
   };
+  bindSourceRepository: {
+    body: {
+      snapshot: string;
+      revision: string;
+      pending: true;
+    } | {
+      snapshot: string;
+      revision: string;
+      remove: true;
+    } | {
+      snapshot: string;
+      revision: string;
+      server: string;
+      owner: string;
+      repo: string;
+      ref: string;
+    };
+    answer: {
+      tool_selection?: {
+        native_exclusions?: "subagents"[];
+        catalog_digest?: string;
+        snapshot: string;
+        revision: string;
+        source_tools: {
+          name: string;
+          selected: boolean;
+          tools?: string[];
+          available_tools?: {
+            name: string;
+            description?: string;
+          }[];
+        }[];
+        added_tools: string[];
+      };
+      repository?: {
+        provider: "github";
+        access: "read";
+        state: "pending" | "ready" | "needs_attention";
+        server?: string;
+        owner?: string;
+        repo?: string;
+        ref?: string;
+      };
+      project_issues?: ({
+        run_id: string;
+        entry_id: number;
+        status: "pending" | "conflict" | "uncertain";
+        reason?: string;
+      } | {
+        run_id: string;
+        entry_id: null;
+        attempt_epoch: number;
+        status: "pending" | "conflict" | "uncertain";
+        reason?: string;
+      })[];
+      enabled: boolean;
+      moved: boolean;
+      state: "needs_connection" | "paused" | "syncing" | "needs_attention" | "ready" | "moved" | "conflict";
+      blockers: {
+        code: string;
+        message: string;
+        path?: string;
+      }[];
+      snapshot?: string;
+      scope?: "setup" | "project";
+      exclusions?: ({
+        kind: "native" | "tool";
+        name: string;
+      } | {
+        kind: "skill";
+        name: string;
+        source: string;
+      })[];
+      current_snapshot?: string;
+      current_project?: string;
+      connection?: {
+        connector_id: string;
+        target_id: string;
+      };
+      files?: number;
+      bytes?: number;
+      skills?: number;
+      tools?: number;
+      tool_connections?: {
+        name: string;
+        requirement?: {
+          name: string;
+          transport: "http" | "stdio";
+          url?: string;
+          credentials: string[];
+          selection?: {
+            dialect: "exact" | "claude";
+            allow: string[] | null;
+            deny: string[];
+          };
+          resources?: ("list" | "templates" | "read")[];
+        };
+        requirement_digest?: string;
+        ready: boolean;
+        selected?: string;
+        candidates: {
+          name: string;
+          auth: string;
+        }[];
+      }[];
+    };
+  };
   bindSourceTool: {
     body: {
       tool: string;
@@ -1788,6 +1902,15 @@ export interface operations {
           }[];
         }[];
         added_tools: string[];
+      };
+      repository?: {
+        provider: "github";
+        access: "read";
+        state: "pending" | "ready" | "needs_attention";
+        server?: string;
+        owner?: string;
+        repo?: string;
+        ref?: string;
       };
       project_issues?: ({
         run_id: string;
@@ -3985,6 +4108,15 @@ export interface operations {
         }[];
         added_tools: string[];
       };
+      repository?: {
+        provider: "github";
+        access: "read";
+        state: "pending" | "ready" | "needs_attention";
+        server?: string;
+        owner?: string;
+        repo?: string;
+        ref?: string;
+      };
       project_issues?: ({
         run_id: string;
         entry_id: number;
@@ -4333,6 +4465,8 @@ export interface operations {
             asks: "allow" | "ask";
             pin?: Record<string, string | number | boolean | null | (string | number | boolean | null)[] | {
               keys: string[];
+            } | {
+              relative_path: true;
             }>;
             file?: {
               folder: string;
@@ -4381,6 +4515,8 @@ export interface operations {
         permission?: "allow" | "ask" | "deny";
         pin?: Record<string, string | number | boolean | null | (string | number | boolean | null)[] | {
           keys: string[];
+        } | {
+          relative_path: true;
         }>;
         pin_broken?: true;
         allow_reads?: true;
@@ -4991,6 +5127,8 @@ export interface operations {
             asks: "allow" | "ask";
             pin?: Record<string, string | number | boolean | null | (string | number | boolean | null)[] | {
               keys: string[];
+            } | {
+              relative_path: true;
             }>;
             file?: {
               folder: string;
@@ -5977,6 +6115,8 @@ export interface operations {
             asks: "allow" | "ask";
             pin?: Record<string, string | number | boolean | null | (string | number | boolean | null)[] | {
               keys: string[];
+            } | {
+              relative_path: true;
             }>;
             file?: {
               folder: string;
@@ -6288,6 +6428,15 @@ export interface operations {
           }[];
           added_tools: string[];
         };
+        repository?: {
+          provider: "github";
+          access: "read";
+          state: "pending" | "ready" | "needs_attention";
+          server?: string;
+          owner?: string;
+          repo?: string;
+          ref?: string;
+        };
         project_issues?: ({
           run_id: string;
           entry_id: number;
@@ -6577,6 +6726,8 @@ export interface operations {
         permission?: "allow" | "ask" | "deny";
         pin?: Record<string, string | number | boolean | null | (string | number | boolean | null)[] | {
           keys: string[];
+        } | {
+          relative_path: true;
         }>;
         pin_broken?: true;
         allow_reads?: boolean;
@@ -6612,6 +6763,8 @@ export interface operations {
         permission?: "allow" | "ask" | "deny";
         pin?: Record<string, string | number | boolean | null | (string | number | boolean | null)[] | {
           keys: string[];
+        } | {
+          relative_path: true;
         }>;
         pin_broken?: true;
         allow_reads?: true;
@@ -6997,6 +7150,15 @@ export interface operations {
           }[];
           added_tools: string[];
         };
+        repository?: {
+          provider: "github";
+          access: "read";
+          state: "pending" | "ready" | "needs_attention";
+          server?: string;
+          owner?: string;
+          repo?: string;
+          ref?: string;
+        };
         project_issues?: ({
           run_id: string;
           entry_id: number;
@@ -7179,6 +7341,15 @@ export interface operations {
           }[];
         }[];
         added_tools: string[];
+      };
+      repository?: {
+        provider: "github";
+        access: "read";
+        state: "pending" | "ready" | "needs_attention";
+        server?: string;
+        owner?: string;
+        repo?: string;
+        ref?: string;
       };
       project_issues?: ({
         run_id: string;
@@ -7737,6 +7908,15 @@ export interface operations {
         }[];
         added_tools: string[];
       };
+      repository?: {
+        provider: "github";
+        access: "read";
+        state: "pending" | "ready" | "needs_attention";
+        server?: string;
+        owner?: string;
+        repo?: string;
+        ref?: string;
+      };
       project_issues?: ({
         run_id: string;
         entry_id: number;
@@ -7821,6 +8001,15 @@ export interface operations {
           }[];
         }[];
         added_tools: string[];
+      };
+      repository?: {
+        provider: "github";
+        access: "read";
+        state: "pending" | "ready" | "needs_attention";
+        server?: string;
+        owner?: string;
+        repo?: string;
+        ref?: string;
       };
       project_issues?: ({
         run_id: string;
@@ -7914,6 +8103,15 @@ export interface operations {
           }[];
         }[];
         added_tools: string[];
+      };
+      repository?: {
+        provider: "github";
+        access: "read";
+        state: "pending" | "ready" | "needs_attention";
+        server?: string;
+        owner?: string;
+        repo?: string;
+        ref?: string;
       };
       project_issues?: ({
         run_id: string;

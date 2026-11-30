@@ -166,7 +166,7 @@ function typeOf(doc, schema) {
   const types = (Array.isArray(s.type) ? s.type : s.type === undefined ? [] : [s.type]).filter((type) => !SCHEMA_TYPES.includes(type));
   if (types.length) throw new Error(`generate-clients: the client's types know no type ${types.join(', ')}${name ? ` (in ${name})` : ''}`);
   const out = name ? { name } : {};
-  for (const key of ['type', 'enum', 'const', 'required', 'x-agentrun-python-preserve-object']) if (s[key] !== undefined) out[key] = s[key];
+  for (const key of ['type', 'enum', 'const', 'required', 'x-agentrun-python-preserve-object', 'x-agentrun-python-preserve-first-object']) if (s[key] !== undefined) out[key] = s[key];
   if (s.properties) out.properties = Object.fromEntries(Object.entries(s.properties).map(([key, value]) => [key, typeOf(doc, value)]));
   if (s.additionalProperties !== undefined) out.additionalProperties = typeof s.additionalProperties === 'boolean' ? s.additionalProperties : typeOf(doc, s.additionalProperties);
   if (s.items !== undefined) out.items = typeOf(doc, s.items);

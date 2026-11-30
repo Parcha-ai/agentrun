@@ -149,3 +149,22 @@ test("a destination native omission prepares the exact authored setup under its 
   assert.notEqual(made.toolSelection, toolSelectionDigest(record));
   await refused(prepareSource(s, deps), 'native_capability');
 });
+
+
+test("explicit destination repository tools preserve source tools and settings without changing snapshot bytes", async () => {
+  const s = snapshot(), before = structuredClone(s), tool = "mcp:github/GITHUB_GET_REPOSITORY_CONTENT";
+  const extra = { instructions: "Read acme/widgets at the reviewed commit through the repository connector.", tools: [tool], toolSettings: { [tool]: { pin: { owner: "acme", repo: "widgets", ref: "a".repeat(40), path: { relative_path: true } } } }, guards: [guard] };
+  for (const harness of ["pi", "codex", "claude-agent"]) {
+    const made = await prepareSource(s, destination({ model: async source => ({ sourceModel: source.configuration.model, model: "openai/fixture", harness }), additions: async source => {
+      assert.deepEqual(source, s, 'repository authorization receives the exact imported policy');
+      return extra;
+    } }));
+    assert.deepEqual(made.revision.body.tools, ["read", "write", "edit", "bash", "mcp:tracker/read_issue", tool]);
+    assert.deepEqual(made.revision.body.toolSettings[tool].pin, extra.toolSettings[tool].pin);
+    assert.equal(made.revision.body.toolSettings.bash.permission, "ask");
+    assert.equal(made.revision.body.instructions, `${s.instructions.text}\n\n${extra.instructions}`);
+  }
+  assert.deepEqual(s, before);
+  await refused(prepareSource(s, destination({ additions: async () => ({ blockers: [{ code: "repository_connection", message: "Finish repository setup." }] }) })), "repository_connection");
+  await refused(prepareSource(s, destination({ additions: async () => ({ ...extra, tools: ["mcp:tracker/read_issue"] }) })), "destination_tool_collision");
+});

@@ -12,6 +12,15 @@ Archive the agent: hidden from the lists, kept with its history.
 
 Route: `POST /agents/{agent_id}/archive`.
 
+### `agentrun agents bind-source-repository AGENT_ID`
+
+Choose optional read-only repository access separately from the source setup.
+
+Route: `POST /agents/{agent_id}/source/repository`.
+
+- `--body JSON|@FILE|-` (application/json, required): The whole body: inline, from a file or from stdin. The flags above win over a JSON body's fields.
+- `--body-type TYPE` (string): The body's type, one of application/json; any other than JSON is sent as given.
+
 ### `agentrun agents bind-source-tool AGENT_ID`
 
 Choose the existing destination account for a required source tool.

@@ -25,6 +25,30 @@ export const COMMANDS = [
   {
     "command": [
       "agents",
+      "bind-source-repository"
+    ],
+    "operationId": "bindSourceRepository",
+    "method": "POST",
+    "path": "/agents/{agent_id}/source/repository",
+    "pathParams": [
+      "agent_id"
+    ],
+    "multiSegment": [],
+    "query": [],
+    "headers": [],
+    "bodyFlags": [],
+    "hasBody": true,
+    "bodyRequired": true,
+    "bodyTypes": [
+      "application/json"
+    ],
+    "secretBody": false,
+    "raw": false,
+    "summary": "Choose optional read-only repository access separately from the source setup"
+  },
+  {
+    "command": [
+      "agents",
       "bind-source-tool"
     ],
     "operationId": "bindSourceTool",

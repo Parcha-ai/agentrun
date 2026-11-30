@@ -20,7 +20,7 @@ import { TOOL_KEY_ROWS } from "./key-words.js";
 import { harnessOf } from "./harness-table.js";
 import { chooseModel, FAUX_ENV, harnessRuns, hostModel, MODEL_KEYS, providerModels, THINKING_LEVELS, type Tier } from "./model.js";
 import { harnessModel } from "./runnable.js";
-import { isPinKeys, type PinKeys, type PinScalar, type PinValue } from "./tool-gate.js";
+import { isPinKeys, isPinRelativePath, type PinKeys, type PinScalar, type PinValue } from "./tool-gate.js";
 import { formatToolName, isMcpName, isMonidName, MCP_SERVER_NAME, MCP_TOOL_NAME, mcpToolName, MONID_NAME_WORDS, parseToolName } from "./tool-names.js";
 import { pinIssues, sortedPin } from "./tool-plane.js";
 import { BASH_POLICIES, type BashPolicy } from "./bash-read-only.js";
@@ -449,6 +449,7 @@ function keysFilled(keys: readonly string[], given: Record<string, unknown>): { 
 /** A pin's value filled (scalarFilled), each of a one-of list's in its order, a keys pin's keys (keysFilled). One
  *  placeholder alone of a list parameter pins the list as a one-of: any of the values the owner gave. */
 function pinFilled(value: PinValue, given: Record<string, unknown>): { value: PinValue; empty: string[] } {
+  if (isPinRelativePath(value)) return { value: { relative_path: true }, empty: [] };
   if (isPinKeys(value)) return keysFilled(value.keys, given);
   const list = typeof value === "string" ? typedFilled(value, given) : undefined;
   if (Array.isArray(list) && list.length) return { value: list as PinValue, empty: [] };

@@ -15,6 +15,8 @@ import { readFile, writeFile } from "node:fs/promises";
 import { dirname, join } from "node:path";
 import { setTimeout as sleep } from "node:timers/promises";
 import { test } from "node:test";
+import { ApiKeys } from "../dist/api-keys.js";
+import { startServe } from "../dist/server.js";
 import { asksByDefault, hostToolNames } from "../dist/tool-list.js";
 import { BOX_WORK } from "../dist/place.js";
 import { deniedText } from "../dist/tool-gate.js";
@@ -235,22 +237,33 @@ test("capabilities and an agent's tools show each tool's permission, its default
 
 /** web_fetch set to ask on `harnesses` at once, the case below: each run parks, its claim let go, and the owner answers
  *  then; allow runs the call once and resumes with one message naming it, deny with a note resumes with the refusal. */
-async function askedOn(t, harnesses, { resumes = true } = {}) {
+async function askedOn(t, harnesses, { resumes = true, hostApprovals = false, apiOnly = false } = {}) {
   const dialled = await network(t);
   // Each request pi's faux model is asked, by run: counted below, and shown when an answer is not what it should be.
   const requests = join(await scratch(t), "requests.jsonl");
   withEnv(t, { [REQUESTS_ENV]: requests });
-  const server = await serve(t, GATE);
+  const audit = [];
+  const hostToken = `ar_test_${"e".repeat(40)}`;
+  const sealKey = randomBytes(32);
+  if (hostApprovals) withEnv(t, { AGENTRUN_SEAL_KEY: sealKey.toString("base64") });
+  const server = await serve(t, { ...GATE, ...(hostApprovals ? { accounts: false, hostApprovals, apiOnly, token: `ar_test_${"d".repeat(40)}`, tokens: [{ id: "host", token: hostToken }], log: (line) => audit.push(line) } : {}) });
   const { api } = server;
-  const answer = await owner(server);
-  assert.equal((await api("PUT", "/settings/tools", { web_fetch: { permission: "ask" } })).status, 200);
-  const doc = (await api("GET", "/openapi.json")).body;
+  const answer = hostApprovals ? (runId, approvalId, body) => api("POST", `/runs/${runId}/approvals/${approvalId}`, body, { authorization: `Bearer ${apiOnly ? hostToken : server.token}` }) : await owner(server);
+  if (!apiOnly) assert.equal((await api("PUT", "/settings/tools", { web_fetch: { permission: "ask" } })).status, 200);
+  const doc = apiOnly ? (await import("../dist/openapi.js")).openapiDocument(() => undefined) : (await api("GET", "/openapi.json")).body;
+  assert.equal((await api("GET", "/capabilities")).body.approvals?.delegated, hostApprovals);
   const runs = await Promise.all(harnesses.flatMap((harness) => ["allow", "deny"].map(async (decision) => {
     // Each run fetches its own page, so a dial names the run that made it.
     const url = `${PAGE}?run=${decision}-${harness}`;
     // What the run's message row shows of it: the server cuts a URL's query values there (the model reads it whole).
     const shown = `${PAGE}?run=…`;
-    return { harness, decision, url, shown, runId: await fetching(api, `${decision}-${harness}`, harness, url) };
+    let runId;
+    if (apiOnly) {
+      const made = await retried(api)("POST", "/runs", { external: { source: "approval-test", kind: "expert", id: `${decision}-${harness}`, version: 1 }, definition: { name: "Approval test", instructions: `Fetch ${url} once.`, tools: ["web_fetch"], skills: [], harness, tool_settings: { web_fetch: { permission: "ask" } } }, input: { content: `Fetch ${url} once.` } });
+      assert.equal(made.status, 202, JSON.stringify(made.body));
+      runId = made.body.run_id;
+    } else runId = await fetching(api, `${decision}-${harness}`, harness, url);
+    return { harness, decision, url, shown, runId };
   })));
   for (const run of runs) {
     const { view, rows } = await parked(api, run.runId);
@@ -292,8 +305,28 @@ async function askedOn(t, harnesses, { resumes = true } = {}) {
     await store.close();
   }
 
-  const byToken = await api("POST", `/runs/${runs[0].runId}/approvals/${runs[0].approval}`, { decision: "allow" });
-  assert.deepEqual([byToken.status, byToken.body.error.code], [403, "forbidden"], "a token never answers an approval: an agent's MCP client or a script may hold one");
+  if (!hostApprovals) {
+    const byToken = await api("POST", `/runs/${runs[0].runId}/approvals/${runs[0].approval}`, { decision: "allow" });
+    assert.deepEqual([byToken.status, byToken.body.error.code], [403, "forbidden"], "an ordinary server token never answers an approval");
+  } else {
+    const path = `/v2/runs/${runs[0].runId}/approvals/${runs[0].approval}`;
+    // A real stored API key remains separate from the operator token, including after accounts are turned off.
+    const keys = new ApiKeys(server.store, sealKey);
+    await keys.load();
+    const scoped = await keys.create({ name: "application integration" });
+    assert.equal(keys.used(`Bearer ${scoped.api_key}`), scoped.id, "the stored key is genuine, but never operator authority");
+    await keys.close();
+    for (const token of [undefined, "not-a-secret-connector-or-run-token", scoped.api_key]) {
+      const refused = await call(server.port, { method: "POST", path, headers: { ...json, ...(token ? { authorization: `Bearer ${token}` } : {}) }, body: { decision: "allow" } });
+      assert.ok([401, 403].includes(refused.status), "a credential other than the configured operator's cannot answer");
+    }
+    if (!apiOnly) {
+      const opened = await call(server.port, { path: `/?launch=${server.launchCode}` });
+      const refused = await call(server.port, { method: "POST", path, headers: { ...json, cookie: cookieOf(opened), origin: `http://127.0.0.1:${server.port}` }, body: { decision: "allow" } });
+      assert.equal(refused.status, 403, "an accounts-off console cookie is not the delegated host");
+    }
+    assert.deepEqual(await dialled(), [], "refused callers never execute the pending tool");
+  }
   const note = "That host is off limits.";
   for (const run of runs) {
     const body = run.decision === "allow" ? { decision: "allow" } : { decision: "deny", note };
@@ -301,6 +334,12 @@ async function askedOn(t, harnesses, { resumes = true } = {}) {
     assert.equal((await answer(run.runId, run.approval, body)).status, 204, "the same answer again");
     const other = await answer(run.runId, run.approval, { decision: run.decision === "allow" ? "deny" : "allow" });
     assert.deepEqual([other.status, other.body.error.code, other.body.error.details], [409, "not_continuable", { reason: "already_answered", decision: run.decision }]);
+  }
+  if (hostApprovals) {
+    const accepted = audit.filter((line) => line.includes(" event=request ") && line.includes("/approvals/") && line.includes(" status=204 "));
+    assert.equal(accepted.length, runs.length * 2, "each first answer and idempotent replay is audited");
+    assert.ok(accepted.every((line) => new RegExp(` token=${apiOnly ? "host" : "default"}(?: |$)`).test(line) && !line.includes("session=")), "delegated answers name the operator token, never a password owner");
+    assert.ok(audit.every((line) => !line.includes(server.token) && !line.includes(hostToken)), "audit records never expose the operator credential");
   }
   assert.equal((await answer(runs[0].runId, "ap_0000000000000000", { decision: "allow" })).status, 404);
   assert.equal((await answer(runs[0].runId, runs[0].approval, { decision: "maybe" })).status, 422);
@@ -340,6 +379,18 @@ async function askedOn(t, harnesses, { resumes = true } = {}) {
   // counted over this test's runs, all of them pi's.
   if (harnesses.every((harness) => harness === "pi")) assert.equal(notedRequests(requests).length, 2 * runs.length, `two requests a run: ${rolesOf(notedRequests(requests))}`);
   await dialledAtLeastOnce(server, await dialled(), runs.filter((run) => run.decision === "allow"), runs.filter((run) => run.decision !== "allow"), "each allowed call ran, no denied one ran");
+  if (hostApprovals) {
+    const before = await dialled();
+    const made = await retried(api)("POST", "/runs", { external: { source: "approval-test", kind: "expert", id: "cancelled", version: 1 }, definition: { name: "Cancelled approval", instructions: `Fetch ${PAGE} once.`, tools: ["web_fetch"], skills: [], harness: "pi", tool_settings: { web_fetch: { permission: "ask" } } }, input: { content: `Fetch ${PAGE} once.` } });
+    assert.equal(made.status, 202, JSON.stringify(made.body));
+    const runId = made.body.run_id;
+    const approval = (await parked(api, runId)).view.pending.id;
+    assert.equal((await api("POST", `/runs/${runId}/cancel`)).status, 202);
+    const stale = await answer(runId, approval, { decision: "allow" });
+    assert.deepEqual([stale.status, stale.body.error.details], [409, { reason: "already_answered", decision: "canceled" }], "a delegated answer cannot revive a cancelled call");
+    await follow(api, runId, ["cancelled"], { deadlineMs: 30_000 });
+    assert.deepEqual(await dialled(), before, "the stale host approval executes nothing");
+  }
 }
 
 /** How many results a run's Timeline `rows` record for its web_fetch calls (by each call's tool_use_id). */
@@ -381,6 +432,17 @@ async function attemptsOf(server, runs) {
 test("web_fetch set to ask on pi: the run parks with its pending approval, its claim let go, and is answered by the owner's session; a token is 403; a second, conflicting answer is 409", { timeout: 240_000 }, (t) => askedOn(t, ["pi"], { resumes: false }));
 
 test("web_fetch set to ask on pi, answered: allow runs the call once and resumes with one message naming it, deny with a note resumes with the refusal", { timeout: 240_000 }, (t) => askedOn(t, ["pi"]));
+
+test("host approval delegation refuses accounts-on startup before creating a store in either profile", async (t) => {
+  const root = await scratch(t);
+  for (const apiOnly of [false, true]) {
+    const data = join(root, String(apiOnly));
+    await assert.rejects(startServe({ data, accounts: true, apiOnly, hostApprovals: true }), { name: "TypeError" });
+    assert.equal(existsSync(data), false, "incompatible authority modes never initialize a server");
+  }
+});
+
+for (const apiOnly of [false, true]) test(`explicit host approvals (${apiOnly ? "API-only" : "full profile"}): only the operator token answers real parked Pi and Codex calls, with one-time allow/deny and conflicting replay refusal`, { timeout: 240_000 }, (t) => askedOn(t, ["pi", "codex"], { hostApprovals: true, apiOnly }));
 
 test("two conflicting answers to one parked call at once, by the owner's session: exactly one is taken (204), the other is 409 already_answered with its decision, the store holds one answer, and the call runs at most once", { timeout: 240_000 }, async (t) => {
   const dialled = await network(t);
