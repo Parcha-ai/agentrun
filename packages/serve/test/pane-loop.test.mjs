@@ -204,9 +204,10 @@ function localSandbox() {
       return { ok: false, error: { code: "unknown_method", method } };
     },
   };
-  const computerForClaim = async () => {
+  const computerForClaim = async (_claim, _store, deps) => {
     made.count += 1;
-    return { computer: { kind: "sandbox", computer: { client } }, release: async () => { made.released += 1; for (const p of procs.values()) p.child.kill("SIGKILL"); } };
+    // Whether what the claim holds (its Archil keys, its signal) was still held when the sandbox was let go.
+    return { computer: { kind: "sandbox", computer: { client } }, release: async () => { made.released += 1; made.heldAtRelease = !deps.signal.aborted; for (const p of procs.values()) p.child.kill("SIGKILL"); } };
   };
   return { computerForClaim, made };
 }
@@ -265,7 +266,7 @@ async function paneRun(t, { idleMs = 60_000 } = {}) {
   });
   t.after(() => runner.close().catch(() => {}));
   const entries = async () => (await journalEntries(server.readJournal(RUN), BACKGROUND_CONTEXT)).slice().sort((a, b) => Number(a.id) - Number(b.id));
-  return { server, store, sandbox, logged, requests, entries };
+  return { server, store, sandbox, logged, requests, entries, runner };
 }
 
 test("a pane: claimed, its session handed over and its first thread mirrored into the run's journal; idle, it parks; an attach wakes it, its thread restored; a stop ends it for good", { timeout: 120_000 }, async (t) => {
@@ -327,4 +328,14 @@ test("a stop to a parked pane ends it with no session started and no sandbox mad
   assert.equal(row.outcome, "cancelled");
   assert.equal(sandbox.made.count, made, `no sandbox made for a stop: ${said()}`);
   assert.equal(logged.filter((line) => /Codex session for run/.test(line)).length, started, `no session started for a stop: ${said()}`);
+});
+
+test("a runner's stop lets the pane's sandbox go before what the claim holds (its Archil keys) is dropped", { timeout: 120_000 }, async (t) => {
+  const { server, sandbox, logged, runner } = await paneRun(t);
+  const said = () => logged.join("\n");
+  await until(() => readAgentAttach(server, SEAL_KEY, RUN, "codex"), "the session handed over");
+  await until(() => sandbox.made.count === 1, `the session's eager connection made its sandbox: ${said()}`);
+  await runner.close();
+  assert.equal(sandbox.made.released, 1, `the stop let the sandbox go: ${said()}`);
+  assert.equal(sandbox.made.heldAtRelease, true, `the sandbox was let go while the claim still held its keys, so its folder's modes and links are recorded: ${said()}`);
 });

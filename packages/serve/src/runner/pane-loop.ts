@@ -123,6 +123,14 @@ export function createPaneLoop(launch: RunLaunch, host: AdapterSpecDeps & { read
           const booked: { kind: string; data?: unknown }[] = [...previous];
           const spend = () => bookedSpend(booked as never, "model").usd;
 
+          // What the claim holds for the sandbox (the run's Archil keys, the sandbox's own requests) outlives it: a runner's
+          // stop lets the sandbox go first (recording the folder's modes and links with those keys), then drops them. A lost
+          // claim drops them at once, since another runner may hold the run now.
+          const held = new AbortController();
+          const drop = () => held.abort(deps.signal.reason);
+          const cut = () => void (stopped?.kind !== "shutdown" && drop());
+          deps.signal.addEventListener("abort", cut, { once: true });
+          if (deps.signal.aborted) cut();
           const holds = new SpecHolds();
           holds.logTo((line) => host.log?.(`pane ${claim.runId}: ${line}`));
           let session: { stop(): Promise<void>; readonly ended: Promise<string> } | undefined;
@@ -151,7 +159,7 @@ export function createPaneLoop(launch: RunLaunch, host: AdapterSpecDeps & { read
             const noExec = noExecRegionOf(archilSettings);
             const archil = archilSettings === undefined
               ? undefined
-              : await archilWhereHeld({ settings: archilSettings, keys: host.store.sealedKeys, sealKey: host.sealKey, signal: deps.signal, env: host.env, mount: { runId: claim.runId, epoch: claim.epoch, ttlMs: MOUNT_TTL_MS }, ...(host.mountControl ? { control: host.mountControl } : {}), run: { agentId: run.agentId, ...(launch.archilDisk ? { launch: launch.archilDisk } : {}), store: host.store }, ...(host.makeArchilDisk ? { makeDisk: host.makeArchilDisk } : {}) });
+              : await archilWhereHeld({ settings: archilSettings, keys: host.store.sealedKeys, sealKey: host.sealKey, signal: held.signal, env: host.env, mount: { runId: claim.runId, epoch: claim.epoch, ttlMs: MOUNT_TTL_MS }, ...(host.mountControl ? { control: host.mountControl } : {}), run: { agentId: run.agentId, ...(launch.archilDisk ? { launch: launch.archilDisk } : {}), store: host.store }, ...(host.makeArchilDisk ? { makeDisk: host.makeArchilDisk } : {}) });
             holds.hold({ archil, keys: archil });
             const ws = archil === undefined
               ? await openRunWorkspace({ mode: 1, agentId: run.agentId, runId: claim.runId, data: host.data, log: (line: string) => host.log?.(line) })
@@ -166,7 +174,7 @@ export function createPaneLoop(launch: RunLaunch, host: AdapterSpecDeps & { read
               const computer = await host.computerForClaim(
                 { runId: claim.runId, epoch: claim.epoch, claim, agentId: run.agentId, revisionId: run.revisionId, place: launch.place, ...(again ? { again } : {}), ...(deps.incarnation ? { holder: { runner: claim.runner, incarnation: deps.incarnation } } : {}) } as never,
                 host.store,
-                { ...host.computerDeps, mode, noExec, workspace: ws.workspace, sealKey: host.sealKey, hadComputer: async () => false, signal: deps.signal, ...(archil ? { mountDisk: () => archil.disk.id } : {}) } as never,
+                { ...host.computerDeps, mode, noExec, workspace: ws.workspace, sealKey: host.sealKey, hadComputer: async () => false, signal: held.signal, ...(archil ? { mountDisk: () => archil.disk.id } : {}) } as never,
               );
               const box = computer.computer;
               if (!box || box.kind !== "sandbox") {
@@ -302,6 +310,9 @@ export function createPaneLoop(launch: RunLaunch, host: AdapterSpecDeps & { read
             await append(KINDS.end, { state: "failed", error: message }, { state: "failed", outcome: null, summary: message, costUsd: spend() });
             return { state: "failed" as const, error: { code: "pane_failed", message } };
           } finally {
+            // The session has stopped (its sandbox let go) on every way here.
+            deps.signal.removeEventListener("abort", cut);
+            drop();
             await holds.release();
             await rm(home, { recursive: true, force: true }).catch(() => undefined);
           }
