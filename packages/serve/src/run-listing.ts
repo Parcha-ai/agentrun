@@ -15,36 +15,39 @@
 // each pass). A list that finds a listing behind builds it
 // through the lister too (Lister.build), so every build of a held listing hands the lister the folder state it read.
 import { createHmac } from "node:crypto";
+import { harnessTable } from "./harness-table.js";
+import { runKeyOf } from "./key-refusal.js";
+import { MODEL_KEYS, MODEL_PROVIDER } from "./model.js";
 import type { RunListing, Store } from "./store/store.js";
 import { LISTING_HELD, LISTING_KEYED } from "./store/schema.js";
 import { LISTING_RETRY_MS, listingOverStore, type ViewDeps } from "./store-view.js";
 
 /** Most rows one read of a pass reads. */
 const PASS_ROWS = 32;
-/** The settings row holding what a failed run's error words read outside its run (the server's secrets, the environment
- *  its key is read from) as the last start that relisted them read it (keysOf). A start that reads the same rebuilds
- *  none of them: on a store of many failed runs, each start's (a crash loop's too) would otherwise build every one's view
- *  again, each a read on the store's pool. */
+/** The settings row holding what a failed run's error words read outside its run (the server's secrets, and the key each
+ *  harness's route names by the server's settings and keys) as the last start that relisted them read it (keysOf). A
+ *  start that reads the same rebuilds none of them: on a store of many failed runs, each start's (a crash loop's too)
+ *  would otherwise build every one's view again, each a read on the store's pool. */
 export const KEYS_SETTING = "run_listing_keys";
 /** The fixed label keysOf's HMAC starts with. */
-const KEYS_LABEL = "agentrun run listing keys v1";
+const KEYS_LABEL = "agentrun run listing keys v2";
+/** A provider no model key row names: every such provider's route names the same key (key-refusal.ts runKeyOf). */
+const OTHER_PROVIDER = "other";
 
-/** What a failed run's error words read outside its run (run-cut.ts runErrorWordsOf: the server's secrets, the
- *  environment its key is read from, with the keys a person saved), as an HMAC under the server's seal key, which never
- *  lands in the store: the row holds no value, nor a plain hash a short secret could be found from offline (seal-key.ts
- *  keeps its own fingerprint so). Undefined with no seal key: every start then relists, as it did before this row.
- *  The environment is read whole, by every own property: a secret there does not enumerate (secrets.ts withSecrets,
- *  model-gateway.ts withSavedGateway), and which name holds a key, and whether it was saved (a symbol's mark), decide
- *  which key a refusal names. A Set (the saved names) is read as its names, sorted. */
+/** What a failed run's error words read outside its run, as an HMAC under the server's seal key, which never lands in the
+ *  store: the row holds no value, nor a plain hash a short secret could be found from offline (seal-key.ts keeps its own
+ *  fingerprint so). Undefined with no seal key: every start then relists, as it did before this row.
+ *  The words (run-cut.ts runErrorWordsOf) read the server's secrets, and the environment only through the key a refusal
+ *  names: runKeyOf of the run's harness and model. So the fingerprint is that key for each harness this server knows (and
+ *  none, the default) by each provider a model key row names, any other provider, and no model (the host's default),
+ *  never the environment itself: a variable no word reads (each pod's HOSTNAME, a deploy's own) moves nothing. */
 function keysOf(deps: ViewDeps): string | undefined {
   if (!deps.sealKey) return undefined;
-  const env = (deps.keyEnv ?? (() => process.env))() as Record<PropertyKey, unknown>;
-  const read = Reflect.ownKeys(env).map((name): [string, unknown] => {
-    const value = env[name];
-    return [typeof name === "symbol" ? `symbol:${name.description ?? ""}` : name, value instanceof Set ? [...value].map(String).sort() : (value ?? null)];
-  });
-  read.sort(([a], [b]) => (a < b ? -1 : a > b ? 1 : 0));
-  return createHmac("sha256", deps.sealKey).update(`${KEYS_LABEL}\0`).update(JSON.stringify([...new Set(deps.serverSecrets())].sort())).update("\0").update(JSON.stringify(read)).digest("hex");
+  const env = (deps.keyEnv ?? (() => process.env))();
+  const harnesses = [undefined, ...Object.keys(harnessTable(env)).sort()];
+  const models = [undefined, ...[...new Set([...MODEL_KEYS.map((row) => row.id), MODEL_PROVIDER, OTHER_PROVIDER])].sort().map((provider) => `${provider}/model`)];
+  const named = harnesses.map((harness) => [harness ?? null, models.map((model) => runKeyOf(env, harness, model) ?? null)]);
+  return createHmac("sha256", deps.sealKey).update(`${KEYS_LABEL}\0`).update(JSON.stringify([...new Set(deps.serverSecrets())].sort())).update("\0").update(JSON.stringify(named)).digest("hex");
 }
 
 /** How often an idle lister looks again (ms). */
