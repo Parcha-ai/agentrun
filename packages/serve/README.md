@@ -5148,6 +5148,13 @@ left out: 2 sessions still being written: they come in next time
    (retryable) under the first's key and body, `idempotency_mismatch` under its key with another body, `run_exists`
    otherwise. A reservation a server left when it went down mid-create is taken over after 10 minutes.
    `GET /capabilities` says the server takes the field (`features.caller_run_id`).
+   A caller that lost a create's answer reads what its `Idempotency-Key` holds without sending the create again: the
+   same route with `AgentRun-Replay-Only: true` and the key (`features.replay_only`). It reads no body and starts
+   nothing: `202` with the kept answer or the run the store started under the key (`input` null, and none of the
+   create's launch secrets), else `409 idempotency_in_progress` while a create under the key is at work on any server on
+   the store (each keyed create marks itself in the store's settings from before its body is read until it answers), else
+   `404`. A mark the store refuses to write is logged and the create goes on unmarked; one it refuses to remove counts
+   for 10 minutes at most.
 2. A runner (by default the one beside the server) claims the `queued` run for 30 s and renews the claim every 10 s. At
    the claim it opens the run's folder (`DIR/disk/agents/<agent>/runs/<id>/work`), reads the launch record and picks
    the run's loop: a workflow revision runs on the workflow loop, a learning run on the learning loop, and every

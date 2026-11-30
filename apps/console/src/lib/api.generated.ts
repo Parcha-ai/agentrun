@@ -633,6 +633,7 @@ export interface components {
     thinking?: string[];
     learning?: "on" | "off";
     caller?: boolean;
+    replay_only?: boolean;
     caller_run_id?: boolean;
     run_learning?: boolean;
     browser_live?: {
