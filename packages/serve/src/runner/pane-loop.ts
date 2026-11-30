@@ -310,10 +310,11 @@ export function createPaneLoop(launch: RunLaunch, host: AdapterSpecDeps & { read
             await append(KINDS.end, { state: "failed", error: message }, { state: "failed", outcome: null, summary: message, costUsd: spend() });
             return { state: "failed" as const, error: { code: "pane_failed", message } };
           } finally {
-            // The session has stopped (its sandbox let go) on every way here.
+            // The session has stopped (its sandbox let go) on every way here. The holds let go in their order (the Archil
+            // revoke, the Workspace's end sweeping its spill folder, the keys last), and only then is the rest dropped.
             deps.signal.removeEventListener("abort", cut);
-            drop();
             await holds.release();
+            drop();
             await rm(home, { recursive: true, force: true }).catch(() => undefined);
           }
         };
