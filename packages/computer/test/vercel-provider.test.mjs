@@ -7,9 +7,10 @@ import { randomBytes } from "node:crypto";
 import { existsSync } from "node:fs";
 import test from "node:test";
 import { fakeExecHost } from "./fake-exec-host.mjs";
-import { fakeVercel, PROJECT, TEAM, TOKEN } from "./fake-vercel.mjs";
+import { fakeVercel, PROJECT, refuse, TEAM, TOKEN } from "./fake-vercel.mjs";
 
 const { VercelProvider, create } = await import("../dist/vercel.js");
+const { runToExit, uploadThroughExec } = await import("../dist/hosted/process.js");
 const { VERCEL } = await import("../dist/descriptors/index.js");
 const { packLabels } = await import("../dist/hosted/values.js");
 const { checkExecStream, formatExecStream } = await import("../dist/conformance/exec-stream.js");
@@ -150,6 +151,37 @@ test("exec runs argv as root with stdin attached; stdin goes by offset, end clos
 	const killed = await host.exec(NAME, ["sleep", "600"], CTX);
 	await killed.kill();
 	assert.equal(vendor.command([...vendor.commands.keys()][1]).killed, 9);
+});
+
+test("a close that reaches a command which already exited, as the upload's head has once it holds its bytes, is done: the upload and runToExit answer ok with the exit code", async () => {
+	// Each close is held until the command's exit is recorded, so Vercel finds the command exited every time.
+	let code = 0;
+	const { vendor, host } = vercelOf({ onStdin: (record, body) => void (body.close && record.exit(code)) });
+	await host.create(request(), CTX);
+	const bytes = randomBytes(300 * 1024);
+	assert.deepEqual(await uploadThroughExec(host, NAME, "/tmp/file", bytes, 5_000), { ok: true, value: undefined });
+	const upload = vendor.command([...vendor.commands.keys()][0]);
+	assert.deepEqual(Buffer.from(Buffer.concat(upload.stdin).toString("latin1"), "base64"), bytes);
+	const closes = vendor.calls.filter((call) => call.path.endsWith("/stdin") && call.body.close);
+	assert.deepEqual(closes.map((call) => call.body), [{ close: true, offset: 4 * Math.ceil(bytes.length / 3) }]);
+	code = 7;
+	const ran = await runToExit(host, NAME, ["sh", "-c", "read line; exit 7"], { stdin: [Buffer.from("x\n")], ms: 5_000, what: "a command" });
+	assert.deepEqual(ran, { ok: true, value: { exitCode: 7, stdout: "", stderr: "" } });
+});
+
+test("any other refusal of a close still fails end(): a command Vercel does not know, a stdin already closed, a stopped sandbox", async () => {
+	for (const [answer, code] of [
+		[() => refuse(404, "not_found", "Command not found: cmd_1"), "not_found"],
+		[() => refuse(400, "command_stdin_unavailable", "The command's stdin is already closed."), "invalid"],
+		[() => refuse(410, "sandbox_stopped", "Sandbox is stopped"), "not_found"],
+		[() => new Response("not json", { status: 404 }), "not_found"],
+	]) {
+		const { host } = vercelOf({ onStdin: (_record, body) => (body.close ? answer() : undefined) });
+		await host.create(request(), CTX);
+		const proc = await host.exec(NAME, ["cat"], CTX);
+		await assert.rejects(proc.end(), (error) => error.code === code && /\/stdin answered (404|400|410)/.test(error.message), code);
+		await proc.kill();
+	}
 });
 
 test("a character split across two chunks of the log stream arrives whole, as does one split inside a stdin write's bytes", async () => {
