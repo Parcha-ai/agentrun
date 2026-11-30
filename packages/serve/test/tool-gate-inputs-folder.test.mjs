@@ -7,6 +7,7 @@
 // a file it was given, in place, can be what it was asked to do.
 import assert from "node:assert/strict";
 import { test } from "node:test";
+import { savePathOf } from "@parcha/agentrun-kernel/kernel";
 import { runnerGate, verdictOf } from "./gate-support.mjs";
 
 const RUN = "/nonexistent/run";
@@ -30,9 +31,11 @@ test("a browser screenshot's save_as at or under inputs/ is refused, by every sp
 
 test("computer_screenshot's save_as is held as the kernel saves it: inputs/ and a ~ or file: prefix that normalizes into it are refused; one elsewhere runs as a shot with no save_as does", async () => {
   const gate = gateOn();
-  for (const given of ["inputs/shot.png", "~/../inputs/shot.png", "file:x/../inputs/shot.png", "/workspace/inputs/shot.png"]) {
+  for (const given of ["inputs/shot.png", "~/../inputs/shot.png", "file:x/../inputs/shot.png", "Inputs/sub/shot.png"]) {
     assert.equal(await verdictOf(gate, "computer_screenshot", { save_as: given }), refusal("computer_screenshot", given), `computer_screenshot ${given}`);
   }
+  // An absolute save_as is never saved: the kernel refuses it itself, the one function its executor calls.
+  assert.throws(() => savePathOf("/workspace/inputs/shot.png"), /relative to the run's folder/);
   const plain = await verdictOf(gate, "computer_screenshot", {});
   for (const given of ["shot.png", "shots/home.png", "~x/inputs/shot.png"]) {
     assert.equal(await verdictOf(gate, "computer_screenshot", { save_as: given }), plain, `${given} is saved outside inputs/`);
