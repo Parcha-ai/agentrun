@@ -1,5 +1,5 @@
 ---
-packages: @parcha/agentrun-serve
+packages: @parcha/agentrun-serve, @parcha/agentrun
 kind: feature
 ---
 `POST /v2/runs` and `POST /v2/agents/{agent_id}/runs` take `AgentRun-Replay-Only: true` (`replayonly/1`): the create reads the answer its `Idempotency-Key` holds and starts nothing. A caller that lost a create's answer learns whether that create started a run without sending the create again. Capabilities says a server takes it with `features.replay_only: true`.
@@ -9,3 +9,4 @@ kind: feature
 - `404 not_found` when no run was started under the key. A create that reaches the server after the read is not seen by it.
 - The key is the route's and the workspace's, as the create's is: a key sent to the other create route, or in another workspace, is 404.
 - `Idempotency-Key` is required with it, and any value but `true` is 400. A server without `features.replay_only` ignores the header and creates: check capabilities first.
+- The generated clients and the CLI take it as each create's header: `agentrun runs start AGENT_ID` and `agentrun runs create-inline-run` with `--agentrun-replay-only true`.
