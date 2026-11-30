@@ -1807,8 +1807,10 @@ What each part of a dial sandbox rests on:
 - **A snapshot, never an image.** A create names a snapshot; a snapshot is made from "any publicly accessible image"
   whose tag is not `latest`, `lts` or `stable` ([docs: create snapshots](https://www.daytona.io/docs/en/snapshots.md#create-snapshots)).
   The one that holds `agentrun-dial` is the box image's, `agentrun-box-<recipe hash>`: `box/build-daytona.py`
-  builds it from `box/Dockerfile`, or `POST /snapshots` makes it from the published
-  `ghcr.io/parcha-ai/agentrun-box:<recipe hash>`, with or without the same `entrypoint`. The conformance module's run image on
+  makes it from the published `ghcr.io/parcha-ai/agentrun-box:<recipe hash>` by its linux/amd64 digest, as a deploy
+  that registers it does, and refuses when that image is not published; `--from-dockerfile` builds it from
+  `box/Dockerfile` instead. A deploy reuses a snapshot of that name only when it holds the published image, so one
+  built from the Dockerfile stops it. The conformance module's run image on
   dial is that name. A snapshot carries its own resources: a create that names one sends none (400 "Cannot specify
   Sandbox resources when using a snapshot", live 11-11).
 - **The boot env reaches `agentrun-dial`.** The runner puts `env` in the container's env
