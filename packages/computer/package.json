@@ -14,7 +14,8 @@
     "vercel",
     "sprites",
     "instabox",
-    "northflank"
+    "northflank",
+    "maritime"
   ],
   "type": "module",
   "license": "Apache-2.0",
@@ -96,6 +97,10 @@
     "./instabox": {
       "types": "./dist/instabox.d.ts",
       "default": "./dist/instabox.js"
+    },
+    "./maritime": {
+      "types": "./dist/maritime.d.ts",
+      "default": "./dist/maritime.js"
     },
     "./northflank": {
       "types": "./dist/northflank.d.ts",
