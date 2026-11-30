@@ -183,7 +183,7 @@ test("the bundled stream-router: apply makes its workflow agent and a stream tri
   assert.equal(applied.status, 201, JSON.stringify(applied.body));
   assert.equal(applied.body.webhook_secrets, undefined, "Stream makes the secret: none is minted to show");
   const secretWarning = applied.body.warnings.find((w) => w.field === "triggers.0.secret");
-  assert.match(secretWarning.message, /^Stream makes this trigger's secret: give it on the trigger's page \(Set secret\), or with PUT \/v2\/triggers\/\{id\}\/secret/);
+  assert.match(secretWarning.message, /^Stream makes this trigger's secret: give it on the trigger's page in the console \(Set secret\), or with PUT \/v2\/triggers\/\{id\}\/secret .*from the owner's signed-in session: the API token can't write a secret\./);
   const definition = (await server.api("GET", `/agents/${applied.body.agent_id}`)).body.definition;
   assert.equal(definition.instructions, undefined);
   assert.equal(definition.model, undefined, "no model: its nodes run on this host's models for their tiers");

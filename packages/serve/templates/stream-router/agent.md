@@ -2,7 +2,7 @@
 name: stream-router
 display_name: Stream ring router
 version: 0.1.0
-description: Routes each note you say into a Sandbar Stream ring with one Jev decision. A note that starts with your assistant's name goes to your assistant (follow-ups, drafts), a research or code request to that kind of agent, and anything else (a grocery item, a passing thought) wakes no agent. After apply, give the trigger Stream's own secret (swh_...) with Set secret, and paste its hook URL into Stream's Developer settings. Jev needs TYPESAFE_API_KEY, or OPENROUTER_API_KEY.
+description: Routes each note you say into a Sandbar Stream ring with one Jev decision. A note that speaks to your assistant by name goes to your assistant (questions, follow-ups, drafts); one that speaks to the Researcher or the Coder by name, or asks for research or code work, goes to that agent; anything else (a grocery item, a passing thought, a quick question Stream answers itself) wakes no agent. After apply, give the trigger Stream's own secret (swh_...) with Set secret, and paste its hook URL into Stream's Developer (Webhook) settings with Send interactions and Sign requests on. Jev needs TYPESAFE_API_KEY or OPENROUTER_API_KEY, and the agents a model key.
 license: Apache-2.0
 author: { name: Parcha Labs }
 repository: https://github.com/Parcha-ai/agentrun

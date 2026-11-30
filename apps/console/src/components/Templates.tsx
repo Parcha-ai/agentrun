@@ -8,6 +8,7 @@ import { SecretOnce } from "@/components/Schedules";
 import { ListSkeleton } from "@/components/Skeleton";
 import { Button, buttonVariants } from "@/components/ui/button";
 import { Chip } from "@/components/ui/chip";
+import { CopyButton } from "@/components/ui/copy-button";
 import { formColumnsClass, Input } from "@/components/ui/field";
 import { pageBodyClass, pageClass, pageTitleClass, pageToolbarClass } from "@/components/ui/toolbar";
 import { CodingAgentAction } from "@/components/CodingAgentAction";
@@ -21,7 +22,7 @@ import { allPages, type Client, ClientError, type FieldIssue } from "@/lib/clien
 import { keeper } from "@/lib/idempotency";
 import { cn } from "@/lib/utils";
 import { modelLabel } from "@/lib/models";
-import { hookUrlOf, isScheduleTrigger, type Schedule, scheduleLine, TRIGGER_KINDS } from "@/lib/schedules";
+import { HOOK_URL_HINT, hookUrlGuessed, hookUrlOf, isScheduleTrigger, isWebhookTrigger, type Schedule, scheduleLine, TRIGGER_KINDS, type WebhookTrigger } from "@/lib/schedules";
 import { type Problem, problem } from "@/lib/problem";
 import { type McpServer, SOURCE_LABEL } from "@/lib/mcp";
 import { type FieldSpec, fieldIssueWords, fieldKind, fieldLabel, fieldOfIssue, fieldStartText, fieldValid, fieldValues, schemaFields } from "@/lib/inputForm";
@@ -377,6 +378,8 @@ function ApplyTemplate({ v2, template: t, go, playground = false, draft, model: 
   const [made, setMade] = useState<TemplateApplied | null>(null);
   // The schedules the apply made, each read back (GET /triggers/{id}) for its line and next run.
   const [schedules, setSchedules] = useState<Schedule[]>([]);
+  // The webhooks it made whose secret its answer does not carry, each read back for its signature and hook URL.
+  const [hooks, setHooks] = useState<WebhookTrigger[]>([]);
   // The parameters an apply sent: what its "applied" title names, whatever was typed while it was under way.
   const [sentValues, setSentValues] = useState<ParameterText>({});
   const keys = useRef(keeper()).current;
@@ -466,6 +469,14 @@ function ApplyTemplate({ v2, template: t, go, playground = false, draft, model: 
         const read = await Promise.all(done.triggers.filter((x) => x.kind === "schedule").map((x) => bounded(v2.getTrigger(x.trigger_id), TRIGGER_READ_MS).catch(() => null)));
         return read.filter((x): x is Schedule => x !== null && x !== undefined && isScheduleTrigger(x));
       };
+      // Each webhook it made whose secret is not in this answer, read back the same way: a Stream webhook's secret is
+      // Stream's own, given with Set secret; another's is the trigger's, shown by Rotate. Its URL is the one the server
+      // serves (its public address when it has one).
+      const keptHooks = done.triggers.filter((x) => x.kind === "webhook" && !done.webhook_secrets?.some((one) => one.trigger_id === x.trigger_id));
+      const hooksOf = async (): Promise<WebhookTrigger[]> => {
+        const read = await Promise.all(keptHooks.map((x) => bounded(v2.getTrigger(x.trigger_id), TRIGGER_READ_MS).catch(() => null)));
+        return read.filter((x): x is WebhookTrigger => x !== null && x !== undefined && isWebhookTrigger(x));
+      };
       // An apply that changed the agent, made no trigger and says nothing more opens the agent at once. One that changed
       // nothing (agent_change unchanged) says so first.
       if (!shown.current) return;
@@ -476,6 +487,7 @@ function ApplyTemplate({ v2, template: t, go, playground = false, draft, model: 
       setSentValues(sending);
       setMade(done);
       if (done.triggers.some((x) => x.kind === "schedule")) void schedulesOf().then((read) => { if (shown.current) setSchedules(read); }, () => {});
+      if (keptHooks.length) void hooksOf().then((read) => { if (shown.current) setHooks(read); }, () => {});
     } catch (e) {
       if (e instanceof ClientError && e.fields?.length) {
         setIssues(e.fields); setSaid({ text: e.message, withIssues: true });
@@ -530,16 +542,24 @@ function ApplyTemplate({ v2, template: t, go, playground = false, draft, model: 
             {made.triggers.map((x) => {
               const s = schedules.find((one) => one.id === x.trigger_id);
               const kept = x.kind === "webhook" && !made.webhook_secrets?.some((one) => one.trigger_id === x.trigger_id);
+              const hook = kept ? hooks.find((one) => one.id === x.trigger_id) : undefined;
+              const stream = hook?.source.signature === "stream";
               return (
                 <li key={x.trigger_id} data-trigger={x.trigger_id} className="px-4 py-3">
                   <div className="flex flex-wrap items-center gap-2">
                     <a href={`#/triggers/${encodeURIComponent(x.trigger_id)}`} className="break-words text-prose font-semibold hover:underline">{x.name}</a>
-                    {kept && <span className="text-small text-muted-foreground">Open it to get its signing secret (Rotate)</span>}
+                    {kept && <span className="text-small text-muted-foreground">{stream ? "Open it to give it Stream's secret (Set secret)" : "Open it to get its signing secret (Rotate)"}</span>}
                     <Chip tone={x.enabled ? "success" : "plain"}>{x.enabled ? "on" : "off"}</Chip>
                   </div>
                   {/* Its kind and what starts a run of it, as the Triggers page says each kind. */}
                   <p className="mt-1 break-words text-body">{TRIGGER_KINDS[x.kind].label} · {TRIGGER_KINDS[x.kind].what}{x.enabled ? "" : " It is off: it starts nothing until it is turned on."}</p>
                   {s && <p className="mt-1 break-words font-mono text-small text-muted-foreground">{scheduleLine(s.source, s.next_at)}</p>}
+                  {hook && (
+                    <p className="mt-1 flex min-w-0 flex-wrap items-center gap-2">
+                      <code className="min-w-0 break-all font-mono text-small">{hookUrlOf(hook)}</code><CopyButton text={hookUrlOf(hook)} label="Copy URL" />
+                      {hookUrlGuessed(hook) && <span className="basis-full text-small text-muted-foreground">{HOOK_URL_HINT}</span>}
+                    </p>
+                  )}
                 </li>
               );
             })}

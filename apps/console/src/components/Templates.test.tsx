@@ -766,6 +766,22 @@ describe("applying a template", () => {
     expect(made.textContent).not.toContain("You won't see this secret again.");
   });
 
+  it("a Stream webhook the apply made (its secret Stream's, so no webhook_secrets item): its row says Set secret and shows the hook URL the server serves, never Rotate", async () => {
+    const RING: TemplateView = { ...REVIEWER, name: "stream-router", triggers: [{ name: "stream-ring", source: { kind: "webhook" } }] };
+    const PUBLIC = "https://agents.example.test/v2/hooks/trg_ring";
+    const SAYS = "Stream makes this trigger's secret: give it on the trigger's page (Set secret).";
+    const READ = { id: "trg_ring", name: "stream-ring", enabled: true, source: { kind: "webhook", signature: "stream" }, hook_url: PUBLIC, target: { kind: "start_run", agent_id: "router-1", input: { content: "A note." } } };
+    const t = await open("stream-router", { templates: [RING], triggers: { trg_ring: READ }, apply: async () => ({ template: "stream-router", version: "0.1.0", agent_id: "router-1",
+      triggers: [{ trigger_id: "trg_ring", name: "stream-ring", kind: "webhook", enabled: true }], warnings: [{ field: "triggers.0.secret", reason: "not_set_up_here", message: SAYS }] }) });
+    await t.type(t.host.querySelector('[data-field="parameters.repo"] input'), "acme/web");
+    await t.click(t.button(/^Apply/));
+    const row = t.host.querySelector('section[aria-label="Applied"] ul[aria-label="Triggers"] li[data-trigger="trg_ring"]')!;
+    expect(row.textContent).toContain("Open it to give it Stream's secret (Set secret)");
+    expect(row.textContent).not.toContain("Rotate");
+    expect(row.textContent).toContain(PUBLIC);
+    expect([...row.querySelectorAll("button")].some((b) => /Copy URL/.test(b.getAttribute("aria-label") ?? b.textContent ?? ""))).toBe(true);
+  });
+
   const LEAD_T: TemplateView = { ...REVIEWER, name: "inbound-lead", triggers: [{ name: "lead-webhook", source: { kind: "webhook" } }, { name: "weekly", source: { kind: "schedule" } }] };
   const META = { name: "trigger:trg_hook", set: true, source: "console" as const, changed_at: "2026-11-10T08:00:00Z" };
   const HOOK_WARNING = { field: "triggers.0.secret", reason: "not_allowed" as const, message: "This webhook trigger's signing secret is shown once." };
