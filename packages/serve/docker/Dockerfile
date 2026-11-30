@@ -160,9 +160,10 @@ RUN s=0 && while [ "$s" -lt 256 ]; do \
 # with the host's Docker socket mounted (compose.yaml at the repository's root), a run's Docker box is a container beside this one.
 # ca-certificates: git's HTTPS (a run's pull request checkout, runner/pr-checkout.ts) trusts nothing without them, and the
 # slim base purges them. libcap2-bin: setcap gives the run helper its capabilities below, and getcap checks them.
+# bzip2: the owner's pinned Goose installation unpacks its tar.bz2 archive with tar -xjf.
 # /data is the server's, and a run's process (another uid) crosses it to its own folders without listing it (0711).
 RUN apt-get update -qq \
- && DEBIAN_FRONTEND=noninteractive apt-get install -y -qq --no-install-recommends tini git ca-certificates docker-cli libcap2-bin >/dev/null \
+ && DEBIAN_FRONTEND=noninteractive apt-get install -y -qq --no-install-recommends tini git ca-certificates docker-cli libcap2-bin bzip2 >/dev/null \
  && rm -rf /var/lib/apt/lists/* \
  && install -d -o node -g node -m 0711 /data
 RUN v="$(git --version | cut -d' ' -f3)" && dpkg --compare-versions "$v" ge 2.40 \

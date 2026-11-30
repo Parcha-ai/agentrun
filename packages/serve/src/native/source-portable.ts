@@ -2,7 +2,7 @@
 import type { SourceSnapshot, SourceTarget } from "./source-snapshot-types.js";
 import { parse as toml } from "smol-toml";
 import { parseDocument } from "yaml";
-import { join } from "node:path";
+import { isAbsolute, join } from "node:path";
 import { sourceRuntimeProtocol, type SourceRuntime } from "./runtimes.js";
 
 export function sourceConfigHome(runtime: SourceRuntime, home: string, env: Readonly<Record<string, string | undefined>>, platform: NodeJS.Platform = process.platform): string {
@@ -10,7 +10,11 @@ export function sourceConfigHome(runtime: SourceRuntime, home: string, env: Read
     case "claude-json": return env.CLAUDE_CONFIG_DIR || join(home, ".claude");
     case "codex-json": return env.CODEX_HOME || join(home, ".codex");
     case "pi-settings": return env.PI_CODING_AGENT_DIR || join(home, ".pi", "agent");
-
+    case "opencode-settings": return join(env.XDG_CONFIG_HOME || join(home, ".config"), "opencode");
+    case "goose-settings": return env.GOOSE_PATH_ROOT && isAbsolute(env.GOOSE_PATH_ROOT) ? join(env.GOOSE_PATH_ROOT, "config")
+      : platform === "darwin" ? join(home, "Library", "Application Support", "Block", "goose") : join(env.XDG_CONFIG_HOME || join(home, ".config"), "goose");
+    case "cursor-settings": return env.CURSOR_CONFIG_DIR || (env.XDG_CONFIG_HOME ? join(env.XDG_CONFIG_HOME, "cursor") : join(home, ".cursor"));
+    case "antigravity-settings": return join(home, ".gemini", "antigravity-cli");
   }
 }
 
@@ -71,7 +75,7 @@ export type PortableSetupInput = {
   tools(value: unknown, label: string): Promise<void>;
   context(path: string): Promise<boolean>;
   policyPresent(path: string): Promise<boolean>;
-  privateMetadata(path: string): Promise<void>;
+  privateMetadata(path: string, format?: "json" | "token"): Promise<void>;
   /** A fixed boolean classification from the private reader; no account identifiers or values leave it. */
   remoteConfiguration?(path: string): Promise<boolean>;
   selectableAgent?(name: string): void;

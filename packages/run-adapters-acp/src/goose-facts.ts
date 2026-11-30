@@ -16,6 +16,8 @@ export const GOOSE_NOT_INSTALLED = "HARNESS_NOT_INSTALLED";
 /** A tool of ours as the agent names it: `<server>__<tool>`, our server `agentrun` or a run's own name (`ar` and 6 hex
  *  digits, calls.ts mcpServerName: a proxy-billed recipe with the title tie takes these facts). */
 const OURS = new RegExp(`^(?:${MCP_SERVER}|${START_SERVER})__(.+)$`, "s");
+/** Goose's exact effort values, passed to its provider through GOOSE_THINKING_EFFORT. */
+export const GOOSE_THINKING = Object.freeze(["low", "medium", "high", "max"] as const);
 
 export const gooseFacts: AdapterFacts = Object.freeze<AdapterFacts>({
   id: "goose",
@@ -29,8 +31,7 @@ export const gooseFacts: AdapterFacts = Object.freeze<AdapterFacts>({
   recoversCutAnswers: 0,
   // One run's memory, measured with the server's (serve's host.ts): Goose's own process beside the run's.
   runMib: 256,
-  // Goose asks for adaptive thinking at the model's own effort (high), whatever the run's level: no level is passed to it.
-  thinking: Object.freeze(["high"] as const),
+  thinking: GOOSE_THINKING,
   // Its model is Anthropic's, on its own settings, never the gateway's default for the other harnesses.
   ownModel: true,
   // Its proxy forwards with the fetch it is handed: a model the route translates onto its wire runs on it.

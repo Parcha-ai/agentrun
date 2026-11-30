@@ -56,6 +56,10 @@ export const SOURCE_RUNTIME_FACTS = Object.freeze({
   "claude-code": Object.freeze({ ...NATIVE_RUNTIME_FACTS["claude-code"], homeEnvironment: "CLAUDE_CONFIG_DIR", homeOption: "claudeHome" } as const),
   codex: Object.freeze({ ...NATIVE_RUNTIME_FACTS.codex, homeEnvironment: "CODEX_HOME", homeOption: "codexHome" } as const),
   pi: Object.freeze({ binary: "pi", protocol: "pi-settings", namedSelector: null, homeEnvironment: "PI_CODING_AGENT_DIR", homeOption: "piHome" } as const),
+  opencode: Object.freeze({ binary: "opencode", protocol: "opencode-settings", namedSelector: "agent", homeEnvironment: "OPENCODE_CONFIG_DIR", homeOption: "opencodeHome", policyDialect: "opencode", webSearchProviders: Object.freeze(["opencode", "opencode-go"]) } as const),
+  goose: Object.freeze({ binary: "goose", protocol: "goose-settings", namedSelector: null, homeEnvironment: "GOOSE_PATH_ROOT", homeOption: "gooseHome" } as const),
+  cursor: Object.freeze({ binary: "cursor-agent", protocol: "cursor-settings", namedSelector: null, homeEnvironment: "CURSOR_CONFIG_DIR", homeOption: "cursorHome" } as const),
+  antigravity: Object.freeze({ binary: "agy", protocol: "antigravity-settings", namedSelector: null, homeEnvironment: null, homeOption: "antigravityHome" } as const),
 });
 export type SourceRuntime = keyof typeof SOURCE_RUNTIME_FACTS;
 export type SourceRuntimeProtocol = (typeof SOURCE_RUNTIME_FACTS)[SourceRuntime]["protocol"];
@@ -64,11 +68,13 @@ export const isSourceRuntime = (value: unknown): value is SourceRuntime =>
   typeof value === "string" && Object.hasOwn(SOURCE_RUNTIME_FACTS, value);
 export const sourceRuntimeProtocol = (runtime: SourceRuntime): SourceRuntimeProtocol => SOURCE_RUNTIME_FACTS[runtime].protocol;
 
-/** Named source selectors are identities, never filesystem paths. */
+/** Named source selectors are identities, never filesystem paths. OpenCode alone namespaces agents. */
 export function sourceSelectorValid(runtime: SourceRuntime, selector: { kind?: unknown; name?: unknown }): boolean {
   if (selector.kind === "project") return true;
   if (selector.kind !== SOURCE_RUNTIME_FACTS[runtime].namedSelector || typeof selector.name !== "string") return false;
-  return /^[\w.@+-]{1,160}$/.test(selector.name);
+  return sourceRuntimeProtocol(runtime) === "opencode-settings"
+    ? selector.name.length <= 160 && selector.name.split("/").every(part => /^[\w.@+-]+$/.test(part) && part !== "." && part !== "..")
+    : /^[\w.@+-]{1,160}$/.test(selector.name);
 }
 
 /** Native telemetry names are wire identifiers, independent of the managed harness that would execute a run. */

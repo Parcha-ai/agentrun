@@ -56,22 +56,24 @@ export async function fakeAnthropic({ step = defaultStep, usage: usageOf = { inp
       // A step may hold its answer (a promise): the request stays open until it settles, as a turn that works long.
       const plan = await step(body, id);
       const usage = typeof usageOf === 'function' ? usageOf(body, id) : usageOf;
-      const block = plan.tool ? { type: 'tool_use', id: `toolu_fake_${id}`, name: plan.tool, input: plan.input } : { type: 'text', text: plan.text };
-      const stop = plan.tool ? 'tool_use' : 'end_turn';
+      const calls = plan.calls ?? (plan.tool ? [{ tool: plan.tool, input: plan.input }] : []);
+      const blocks = calls.length ? calls.map((call, index) => ({ type: 'tool_use', id: `toolu_fake_${id}${plan.calls ? `_${index}` : ''}`, name: call.tool, input: call.input }))
+        : [{ type: 'text', text: plan.text }];
+      const stop = calls.length ? 'tool_use' : 'end_turn';
       const message = { id: `msg_fake_${id}`, type: 'message', role: 'assistant', model: body.model, content: [], stop_reason: null, usage: { input_tokens: usage.input_tokens, output_tokens: 1 } };
       if (!body.stream) {
         res.writeHead(200, { 'content-type': 'application/json' });
-        res.end(JSON.stringify({ ...message, content: [block], stop_reason: stop, usage }));
+        res.end(JSON.stringify({ ...message, content: blocks, stop_reason: stop, usage }));
         return;
       }
-      const start = plan.tool ? { type: 'tool_use', id: block.id, name: block.name, input: {} } : { type: 'text', text: '' };
-      const delta = plan.tool ? { type: 'input_json_delta', partial_json: JSON.stringify(plan.input) } : { type: 'text_delta', text: plan.text };
       res.writeHead(200, { 'content-type': 'text/event-stream', 'cache-control': 'no-cache' });
       for (const [event, data] of [
         ['message_start', { type: 'message_start', message }],
-        ['content_block_start', { type: 'content_block_start', index: 0, content_block: start }],
-        ['content_block_delta', { type: 'content_block_delta', index: 0, delta }],
-        ['content_block_stop', { type: 'content_block_stop', index: 0 }],
+        ...blocks.flatMap((block, index) => [
+          ['content_block_start', { type: 'content_block_start', index, content_block: block.type === 'tool_use' ? { ...block, input: {} } : { type: 'text', text: '' } }],
+          ['content_block_delta', { type: 'content_block_delta', index, delta: block.type === 'tool_use' ? { type: 'input_json_delta', partial_json: JSON.stringify(block.input) } : { type: 'text_delta', text: block.text } }],
+          ['content_block_stop', { type: 'content_block_stop', index }],
+        ]),
         ['message_delta', { type: 'message_delta', delta: { stop_reason: stop, stop_sequence: null }, usage: { output_tokens: usage.output_tokens } }],
         ['message_stop', { type: 'message_stop' }],
       ]) res.write(`event: ${event}\ndata: ${JSON.stringify(data)}\n\n`);

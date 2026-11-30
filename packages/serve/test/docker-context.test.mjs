@@ -58,7 +58,7 @@ test("every stage builds on one digest-pinned debian trixie base, its Node the v
   const runtime = dockerfile.slice(dockerfile.lastIndexOf("\nFROM "));
   const install = /apt-get install [^\n]*/.exec(runtime)?.[0] ?? "";
   assert.match(install, /--no-install-recommends/, "without recommends");
-  for (const pkg of ["tini", "git"]) assert.match(install, new RegExp(`\\s${pkg}(\\s|$)`), `the runtime installs ${pkg}`);
+  for (const pkg of ["tini", "git", "bzip2"]) assert.match(install, new RegExp(`\\s${pkg}(\\s|$)`), `the runtime installs ${pkg}`);
   // The RUN that reads git's version, continuation lines included, fails the build below the image's own 2.40.
   const guard = [...runtime.matchAll(/^RUN (?:[^\n]*\\\n)*[^\n]*/gm)].map(([run]) => run).find((run) => run.includes("git --version")) ?? "";
   assert.match(guard, /dpkg --compare-versions "\$v" ge 2\.40\b/, "the build compares the git it installed with 2.40");

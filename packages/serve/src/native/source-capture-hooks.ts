@@ -2,7 +2,7 @@
  * It never treats arbitrary hooks, a command substring, or a matching filename as owned AgentRun behavior. */
 import { isDeepStrictEqual } from 'node:util';
 import { isAbsolute, basename } from 'node:path';
-import { NATIVE_RUNTIME_FACTS } from "./runtimes.js";
+import { NATIVE_RUNTIME_FACTS, isNativeRuntime } from "./runtimes.js";
 import type { SourceSnapshot } from './source-snapshot-types.js';
 const object = (value: unknown): value is Record<string, any> => value !== null && typeof value === 'object' && !Array.isArray(value);
 const quote = (value: string): string => `'${value.replaceAll("'", "'\"'\"'")}'`;
@@ -23,7 +23,7 @@ function argumentsOf(line: string): string[] | undefined {
 }
 const failure = (): never => { throw new Error('Source hooks are not an unchanged, complete AgentRun capture installation.'); };
 export function removeOwnedCaptureHooks(original: Uint8Array, receiptBytes: Uint8Array, source: SourceSnapshot['source']): { bytes: Buffer; configRoot: string } {
- if (source.runtime === 'pi') return failure();
+ if (!isNativeRuntime(source.runtime)) return failure();
  let config: any, receipt: any;
  try { const decoder = new TextDecoder('utf-8', { fatal: true }); config = JSON.parse(decoder.decode(original)); receipt = JSON.parse(decoder.decode(receiptBytes)); } catch { return failure(); }
  const events = NATIVE_RUNTIME_FACTS[source.runtime].protocol === 'codex-json' ? ['UserPromptSubmit', 'Stop', 'Interrupt', 'SessionEnd'] : ['UserPromptSubmit', 'Stop', 'StopFailure', 'SessionEnd'];

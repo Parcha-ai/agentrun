@@ -43,7 +43,7 @@ const HOST_ENV = { PATH: process.env.PATH, LANG: 'C.UTF-8', TZ: 'UTC', HOST_CANA
 
 /** A Goose session on `store` under key s1, booked by the kernel's model port on the session's writer. `egress`: the
  *  proxy the recipe's HTTP(S)_PROXY name in place of its dead port, so what Goose reaches for is seen. */
-async function gooseSession(t, { origin, store = memorySessionStore(), sessionsDir = join(scratch(), 'sessions'), gate = async () => 'allow', cap, egress, tools = [echoTool().tool] } = {}) {
+async function gooseSession(t, { origin, store = memorySessionStore(), sessionsDir = join(scratch(), 'sessions'), gate = async () => 'allow', cap, egress, thinking, tools = [echoTool().tool] } = {}) {
   const logs = [];
   const log = (message, fields) => logs.push({ message, ...(fields ?? {}) });
   const provider = { origin: origin.url, credential: () => PROVIDER_KEY };
@@ -68,7 +68,7 @@ async function gooseSession(t, { origin, store = memorySessionStore(), sessionsD
   const events = [];
   const controller = new AbortController();
   const io = { writer, models: booking.models, signal: controller.signal, onEvent: (event) => events.push(event), gate };
-  const session = await adapter.open({ key: 's1', label: 'root', system: [], tools, context: 'fresh' }, io);
+  const session = await adapter.open({ key: 's1', label: 'root', system: [], tools, context: 'fresh', ...(thinking ? { thinking } : {}) }, io);
   t.after(() => session.close());
   const turn = async (text) => {
     await session.send(text);
@@ -87,15 +87,17 @@ async function originFor(t, options) {
 const toolNames = (request) => (request.body.tools ?? []).map((tool) => tool.name).sort();
 const blocksOf = (request) => request.body.messages.flatMap((m) => (Array.isArray(m.content) ? m.content : [{ type: 'text', text: m.content }]));
 
-test('(a) the first model request offers only our tools, as agentrun__<name>, and Goose\'s load_skill; with its one beta and never its session id', async (t) => {
+for (const thinking of [undefined, 'low', 'medium', 'high', 'max']) test(`(a) the first model request preserves ${thinking ?? 'default'} thinking and offers only our tools and Goose's load_skill`, async (t) => {
   const origin = await originFor(t);
-  const { turn } = await gooseSession(t, { origin });
+  const { turn } = await gooseSession(t, { origin, thinking });
   const end = await turn('SAY first');
   assert.equal(end.status, 'completed', end.error);
   const [first] = origin.messages();
   assert.ok(first, 'a model request reached the origin');
   assert.deepEqual(toolNames(first), ['agentrun__echo', 'load_skill']);
   assert.equal(first.body.model, MODEL);
+  assert.equal(first.body.thinking.type, 'adaptive');
+  assert.equal(first.body.output_config.effort, thinking ?? 'high');
   const betas = String(first.headers['anthropic-beta'] ?? '').split(',').map((v) => v.trim()).filter(Boolean);
   t.diagnostic(`anthropic-beta: ${betas.join(',')}`);
   assert.ok(betas.length > 0 && betas.every((v) => GOOSE_BETAS.has(v)), `the betas Goose sent: ${betas}`);
@@ -142,7 +144,7 @@ test('(c) no side requests: the origin sees only the turns\' own requests, the m
 test('(d) kill -9 mid-session: the next turn starts a new Goose that loads the session, and so does another runner from the mirror', async (t) => {
   const origin = await originFor(t);
   const store = memorySessionStore();
-  const first = await gooseSession(t, { origin, store });
+  const first = await gooseSession(t, { origin, store, thinking: 'medium' });
   assert.equal((await first.turn('CALL_ECHO first')).status, 'completed');
   const pid = first.opened()[0].pid;
   process.kill(pid, 'SIGKILL');
@@ -161,7 +163,7 @@ test('(d) kill -9 mid-session: the next turn starts a new Goose that loads the s
   assert.match(texts, /SAY again/);
   await first.session.close();
   // Another runner, its own sessions directory: the session comes back from the records' mirror.
-  const other = await gooseSession(t, { origin, store, sessionsDir: join(scratch(), 'elsewhere') });
+  const other = await gooseSession(t, { origin, store, sessionsDir: join(scratch(), 'elsewhere'), thinking: 'medium' });
   const third = await other.turn('SAY onward');
   assert.equal(third.status, 'completed', third.error);
   assert.equal(other.opened()[0].loaded, true, 'loaded from the mirror');
@@ -170,6 +172,7 @@ test('(d) kill -9 mid-session: the next turn starts a new Goose that loads the s
   assert.match(last, /CALL_ECHO first/);
   assert.match(last, /SAY again/);
   assert.match(last, /SAY onward/);
+  assert.ok(origin.messages().every(request => request.body.output_config.effort === 'medium'), 'restarts and another runner preserve the saved effort');
   // Goose's session files are in the records (as blobs: each is larger than a record holds inline).
   assert.ok((await streamRecords(store, STATE_STREAM)).length > 0, "Goose's sessions are in the records");
 });
@@ -218,6 +221,54 @@ test('(f) our tool, called by the model over MCP, runs once, and its result is o
   assert.match(JSON.stringify(await transcript(store)), /TOOL_RESULT_SEEN/);
   const result = blocksOf(origin.messages()[1]).find((b) => b.type === 'tool_result');
   assert.match(JSON.stringify(result), /ECHO:hello from the fake model/);
+});
+
+for (const siblingDecision of ['allow', 'deny']) test(`mixed native and host approvals consume the first answer before parking on the sibling (${siblingDecision})`, async (t) => {
+  const origin = await originFor(t, { step: (body, n) => {
+    if (n > 1) return { text: 'done' };
+    const calls = [{ tool: 'load_skill', input: { name: 'fake-skill' } },
+      { tool: body.tools.find(tool => /echo$/.test(tool.name)).name, input: { text: 'approved host call' } }];
+    return { calls };
+  } });
+  const store = memorySessionStore(), echo = echoTool(), asked = [];
+  const first = await gooseSession(t, { origin, store, tools: [echo.tool], gate: async call => (asked.push(call), { park: true }) });
+  await first.session.send('Ask both calls, then stop.');
+  await until(() => asked.length === 2, 'both native and host calls to reach their gates');
+  first.stop(new Error('parked'));
+  await first.session.turnEnd().catch(() => undefined);
+  await first.session.close();
+  assert.deepEqual(asked.map(call => call.tool), ['acp_other', 'echo']);
+  const gateOrder = (await streamRecords(store, 'acp.request')).filter(record => record.kind !== 'begin');
+  assert.deepEqual(gateOrder.map(record => record.callId), asked.map(call => call.callId), 'the durable gate order matches actual native and host requests');
+  assert.equal(echo.calls.length, 0);
+  const before = origin.messages().length, resumed = [];
+  const second = await gooseSession(t, { origin, store, tools: [echo.tool], gate: async call => {
+    resumed.push(call);
+    return call.callId === asked[0].callId ? 'allow' : { park: true };
+  } });
+  const recovering = second.session.recover().catch(() => undefined);
+  await until(() => resumed.length > 0, 'the first recovered call to reach its gate');
+  try {
+    assert.equal(resumed[0].callId, asked[0].callId, 'consume the displayed first approval before parking on the unanswered sibling');
+    await until(() => resumed.length === 2, 'the unanswered sibling to reach its own gate');
+    assert.deepEqual(resumed.map(call => call.callId), asked.map(call => call.callId));
+    assert.equal(origin.messages().length, before, 'no new native request while a sibling waits');
+    assert.equal(echo.calls.length, 0, 'approving a native call does not allow its host sibling');
+  } finally {
+    second.stop(new Error('parked on sibling'));
+    await recovering;
+    await second.session.turnEnd().catch(() => undefined);
+    await second.session.close();
+  }
+  const final = await gooseSession(t, { origin, store, tools: [echo.tool], gate: async call => {
+    assert.equal(call.callId, asked[1].callId, 'the first answer is durable and is never requested again');
+    return siblingDecision === 'allow' ? 'allow' : { deny: 'declined sibling' };
+  } });
+  await final.session.recover();
+  assert.equal((await final.session.turnEnd()).status, 'completed');
+  assert.equal(echo.calls.length, siblingDecision === 'allow' ? 1 : 0, 'only the exact approved host call executes, once');
+  const permissions = await streamRecords(store, PERMISSION_STREAM);
+  assert.equal(permissions.filter(row => row.type === 'answered').length, 1, 'the native permission is answered once');
 });
 
 test('(g) the cap: each answered request is booked at its price; one past the cap is refused unsent and the turn stops', async (t) => {

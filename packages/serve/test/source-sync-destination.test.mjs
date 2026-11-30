@@ -47,6 +47,9 @@ test('additional catalogue tools cannot evade a broad source MCP deny', async ()
   for (const [runtime, permissions] of [
     ['claude-code', { disallowedTools: ['mcp__*'] }],
     ['claude-code', { disallowedTools: 'Bash, mcp__*' }],
+    ['cursor', { deny: ['Mcp(*:*)'] }],
+    ['antigravity', { deny: ['mcp(*)'] }],
+    ['opencode', { rules: { '*': { '*': 'deny' } } }],
   ]) {
     const source = snapshot(runtime);
     Object.assign(source.configuration.permissions, permissions);
@@ -206,6 +209,45 @@ test('Claude bypass still asks before shell or destructive external operations',
   assert.equal(resolved.toolSettings['mcp:files/delete'].permission, 'ask');
   assert.equal(resolved.toolSettings.read.permission, 'allow');
 });
+for (const [runtime, policy] of [
+  ['opencode', { dialect: 'opencode', rules: { read: { '*': 'allow', '*.private': 'deny' } } }],
+  ['cursor', { dialect: 'cursor', allow: ['Read(**)'], deny: ['Read(private/**)'] }],
+  ['goose', { dialect: 'goose', mode: 'approve', user: { always_allow: [], ask_before: [], never_allow: ['developer__text_editor'] } }],
+  ['antigravity', { dialect: 'antigravity', mode: 'strict', allow: [], ask: [], deny: ['read_file(private/**)'] }],
+]) test(`${runtime} scoped native denial cannot become a generic destination allow or prompt`, () => {
+  const source = snapshot(runtime, ['file_read']); source.configuration.permissions = policy;
+  assert.equal(sourcePolicy(source, boxes, []).blockers[0].code, 'policy_mapping');
+});
+for (const [name, value, capabilities] of [
+  ['glob', 'deny', ['shell', 'file_search']], ['external_directory', 'deny', ['shell']],
+  ['doom_loop', 'deny', ['file_read']], ['skill', 'ask', ['skills']], ['question', 'ask', ['user_input']],
+]) test(`OpenCode ${name} restriction cannot disappear at the managed tool boundary`, () => {
+  const source = snapshot('opencode', capabilities);
+  source.configuration.permissions = { dialect: 'opencode', rules: { [name]: value } };
+  assert.equal(sourcePolicy(source, boxes, []).blockers[0].code, 'policy_mapping');
+});
+test('Antigravity MCP refusals remain in selected tools and strict mode asks for reads', () => {
+  const source = snapshot('antigravity', ['file_read']);
+  source.configuration.permissions = { dialect: 'antigravity', mode: 'strict', allow: ['mcp(docs/*)'], ask: [], deny: ['mcp(docs/delete)'] };
+  source.configuration.tools = [{ name: 'docs', selection: { dialect: 'exact', allow: null, deny: [] } }];
+  assert.equal(sourcePolicy(source, boxes, ['mcp:registered/delete']).blockers[0].code, 'policy_mapping');
+  source.configuration.tools[0].selection.deny.push('delete');
+  const result = sourcePolicy(source, boxes, ['mcp:registered/read']);
+  assert.equal(result.blockers, undefined);
+  assert.equal(result.toolSettings.read.permission, 'ask');
+  assert.equal(result.toolSettings['mcp:registered/read'].permission, 'ask');
+});
+test('Cursor MCP deny policy must agree with its actual captured selection before granting destination tools', () => {
+  const source = snapshot('cursor', ['file_read']);
+  source.configuration.permissions = { dialect: 'cursor', allow: ['Mcp(docs:*)'], deny: ['Mcp(docs:delete)'] };
+  source.configuration.tools = [{ name: 'docs', selection: { dialect: 'exact', allow: null, deny: [] } }];
+  assert.equal(sourcePolicy(source, boxes, ['mcp:registered/delete']).blockers[0].code, 'policy_mapping');
+  source.configuration.tools[0].selection.deny.push('delete');
+  const result = sourcePolicy(source, boxes, ['mcp:registered/read']);
+  assert.equal(result.blockers, undefined);
+  assert.equal(result.toolSettings.read.permission, 'ask');
+  assert.equal(result.toolSettings['mcp:registered/read'].permission, 'ask');
+});
 for (const runtime of ['claude-code', 'pi']) test(`a read-only ${runtime} allowlist never gets shell or write through generic defaults`, () => {
   const source = snapshot(runtime, ['file_read', 'image_read', 'session_end']);
   source.configuration.permissions.tools = runtime === 'pi' ? ['read'] : ['Read'];
@@ -228,15 +270,15 @@ for (const capability of ['planning', 'context_management', 'feedback']) test(`n
   assert.equal(sourcePolicy(snapshot('codex', [capability]), boxes, []).blockers[0].code, 'native_capability');
 });
 
-for (const [runtime, thinking] of [['codex', 'max'], ['codex', 'ultra'], ['pi', 'high']]) test(`an exact ${runtime} source model and ${thinking} effort outside the picker use the registered route and actual catalog`, async () => {
+for (const [runtime, thinking] of [['codex', 'max'], ['codex', 'ultra'], ['pi', 'high'], ['opencode', undefined], ['goose', 'medium']]) test(`an exact ${runtime} source model and ${thinking ?? 'default'} effort outside the picker use the registered route and actual catalog`, async () => {
   const { destinationPreparation } = await import('../dist/source-sync/destination.js');
   const deps = destinationPreparation({}, 'source-agent', { env: () => ({ OPENAI_API_KEY: 'fake-test-key', ANTHROPIC_API_KEY: 'fake-test-key' }), boxes: () => boxes,
     projectExecution: async () => ({ storage: 'local', isolation: 'process' }), check: async () => ({ warnings: [], stamp: {} }) });
-  const source = snapshot(runtime); source.configuration.model = runtime === 'codex' ? 'gpt-5.5' : 'openai/gpt-5.5';
-  source.configuration.thinking = thinking;
+  const source = snapshot(runtime); source.configuration.model = runtime === 'goose' ? 'anthropic/claude-sonnet-5-5' : runtime === 'codex' ? 'gpt-5.5' : 'openai/gpt-5.5';
+  if (thinking !== undefined) source.configuration.thinking = thinking;
   const result = await deps.model(source);
   assert.equal(result.blockers, undefined, JSON.stringify(result));
-  assert.equal(result.model, 'openai/gpt-5.5'); assert.equal(result.sourceModel, source.configuration.model);
+  assert.equal(result.model, runtime === 'goose' ? 'anthropic/claude-sonnet-5-5' : 'openai/gpt-5.5'); assert.equal(result.sourceModel, source.configuration.model);
   assert.equal(result.harness, runtime); assert.equal(result.thinking, thinking);
   source.configuration.model = 'gpt-nonexistent-fixture';
   assert.ok((await deps.model(source)).blockers?.length, 'ordinary catalog still refuses unknown exact IDs');

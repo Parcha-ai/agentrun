@@ -303,7 +303,7 @@ async function takeTurn(client, session, prompt, signal) {
     if (!s) return { stopReason: "end_turn" };
     step++;
     if ("call" in s) {
-      const id = `call_${step - 1}`;
+      const id = s.id ?? `call_${step - 1}`;
       const args = s.args ?? {};
       const reported = "toolSummary" in args ? args : { ...args, toolSummary: `Call ${s.call}` };
       const update = style === "antigravity"

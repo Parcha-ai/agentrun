@@ -32,13 +32,13 @@ test('its variables: the provider, approve mode, naming and keyring off, and the
   });
 });
 
-test('its config turns every one of the eight bundled extensions off, and names no other', () => {
+test('its config disables bundled extensions, including defaults introduced by the pinned runtime migrations', () => {
   const yaml = recipeFile('goose').files['.config/goose/config.yaml'];
   const lines = yaml.trim().split('\n');
   assert.equal(lines[0], 'extensions:');
-  const named = lines.slice(1).map((line) => /^ {2}([a-z]+): \{(.*)\}$/.exec(line));
+  const named = lines.slice(1).map((line) => /^ {2}([a-z_]+): \{(.*)\}$/.exec(line));
   assert.ok(named.every(Boolean), yaml);
-  assert.deepEqual(named.map((m) => m[1]).sort(), ['analyze', 'apps', 'chatrecall', 'developer', 'extensionmanager', 'skills', 'summon', 'todo']);
+  assert.deepEqual(named.map((m) => m[1]).sort(), ['analyze', 'apps', 'chatrecall', 'code_execution', 'developer', 'extensionmanager', 'scheduler', 'skills', 'summarize', 'summon', 'todo', 'tom']);
   for (const m of named) {
     assert.match(m[2], /^enabled: false, /, `${m[1]} is off`);
     assert.match(m[2], new RegExp(`name: ${m[1]}, bundled: true`));
@@ -75,6 +75,7 @@ test('a run\'s recipe adds the binary and GOOSE_MODEL, and recipeProblems finds 
 test('a recipe that could not run is refused: a relative binary, a model that is no model id', () => {
   assert.throws(() => gooseRecipe({ command: 'goose', model: 'claude-sonnet-5-5' }), /absolute path/);
   for (const model of ['', 'two\nlines', 'a b', '-flag', 'x'.repeat(300)]) assert.throws(() => gooseRecipe({ command: BINARY, model }), /not a model id/, JSON.stringify(model));
+  for (const thinking of ['off', 'xhigh', 'ultra', 'unknown']) assert.throws(() => gooseRecipe({ command: BINARY, model: 'claude-sonnet-5-5', thinking }), /thinking must be/, thinking);
 });
 
 test('the package ships its recipes', () => {

@@ -247,13 +247,15 @@ test('the step reads hosted\'s capabilities from the URL the workflow names, api
   assert.match(step, /node scripts\/hosted-serve-floor\.mjs --package "\$package" --hosted "\$HOSTED_CAPABILITIES_URL"/);
 });
 
-const unreachable = async () => {
-  // A port nothing listens on: one a server just let go.
-  const spare = createServer();
-  await new Promise(done => spare.listen(0, '127.0.0.1', done));
-  const { port } = spare.address();
-  await new Promise(done => spare.close(done));
-  return `http://127.0.0.1:${port}/v2/capabilities`;
+const disconnected = async (t) => {
+  const requests = [];
+  const server = createServer(request => {
+    requests.push(request.url);
+    request.socket.destroy();
+  });
+  await new Promise(done => server.listen(0, '127.0.0.1', done));
+  t.after(() => new Promise(done => server.close(done)));
+  return { url: `http://127.0.0.1:${server.address().port}/v2/capabilities`, requests };
 };
 
 // Each way hosted can fail the floor: what hosted answers, how many requests that takes, and how the line says it.
@@ -289,13 +291,14 @@ for (const [what, [run, tries, answer]] of Object.entries(below)) {
   });
 }
 
-test('hosted unreachable: the launcher is published at next, and the warning says why', async () => {
-  const url = await unreachable();
+test('hosted closes every connection: the launcher is published at next, and the warning says why', async t => {
+  const { url, requests } = await disconnected(t);
   const { status, stdout, npm, summary } = await publish({ HOSTED_CAPABILITIES_URL: url });
   assert.equal(status, 0);
   assert.deepEqual(npm.at(-1), published('c', 'next'));
   const [line] = warnings(stdout);
-  assert.ok(line.includes(`could not be read from ${url} (the request failed: ECONNREFUSED, after 4 tries)`), stdout);
+  assert.ok(line.includes(`could not be read from ${url} (the request failed: UND_ERR_SOCKET, after 4 tries)`), stdout);
+  assert.deepEqual(requests, Array(4).fill('/v2/capabilities'));
   assert.ok(line.endsWith(DIST_TAG));
   assert.ok(summary.includes(line));
 });

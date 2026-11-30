@@ -7,10 +7,15 @@ import { access, open, opendir, realpath, stat } from "node:fs/promises";
 import { homedir } from "node:os";
 import { delimiter, join, resolve } from "node:path";
 import { discoverNative, NativeDiscoveryError, nativeMachineId, nativeMetadata } from "./discovery.js";
-import { isNativeRuntime, SOURCE_RUNTIMES, SOURCE_RUNTIME_FACTS, type SourceRuntime } from "./runtimes.js";
+import { isNativeRuntime, sourceRuntimeProtocol, SOURCE_RUNTIMES, SOURCE_RUNTIME_FACTS, type SourceRuntime } from "./runtimes.js";
 import { capturePiSetup } from "./source-pi.js";
+import { captureOpenCodeSetup } from "./source-opencode.js";
+import { captureGooseSetup } from "./source-goose.js";
+import { captureCursorSetup, cursorSkillEligible } from "./source-cursor.js";
+import { captureAntigravitySetup } from "./source-antigravity.js";
 import { parseSourceConfiguration, sourceConfigHome, type PortableSetupInput } from "./source-portable.js";
 import type { NativeSelector } from "./types.js";
+import { basename } from "node:path";
 import { parseDocument } from "yaml";
 import type { SourceSnapshot, SourceTarget } from "./source-snapshot-types.js";
 
@@ -70,7 +75,7 @@ async function discoverPortable(runtime: SourceRuntime, project: string, env: No
   const config = async (path: string) => {
     const value = await read(path, "configuration");
     if (!value?.bytes) return {};
-    try { return parseSourceConfiguration(path, value.bytes.toString("utf8")); } catch { /* no contents in diagnostics */ }
+    try { return parseSourceConfiguration(path, value.bytes.toString("utf8"), { jsonc: sourceRuntimeProtocol(runtime) === "opencode-settings" }); } catch { /* no contents in diagnostics */ }
     block("source_unavailable", `Invalid source configuration: ${path}`); return {};
   };
   const directories = async (path: string): Promise<string[]> => {
@@ -83,9 +88,12 @@ async function discoverPortable(runtime: SourceRuntime, project: string, env: No
     tools: async value => { if (value && typeof value === "object") for (const name of Object.keys(value)) tools.add(name); },
     policyPresent: context, privateMetadata: async () => {}, selectableAgent: name => choices.add(name) };
   try {
-    const roots = await capturePiSetup({ ...input, agentDir });
+    const roots = sourceRuntimeProtocol(runtime) === "pi-settings" ? await capturePiSetup({ ...input, agentDir })
+      : await (sourceRuntimeProtocol(runtime) === "opencode-settings" ? captureOpenCodeSetup : sourceRuntimeProtocol(runtime) === "goose-settings" ? captureGooseSetup : sourceRuntimeProtocol(runtime) === "cursor-settings" ? captureCursorSetup : captureAntigravitySetup)(input);
     const seen = new Set<string>();
     const scan = async (path: string, depth = 0, origin = path): Promise<void> => {
+      if (sourceRuntimeProtocol(runtime) === "antigravity-settings" && depth > 1) return;
+      if (sourceRuntimeProtocol(runtime) === "cursor-settings" && !cursorSkillEligible(path, depth)) return;
       if (depth > 32 || !await context(path)) return;
       const canonical = await realpath(path);
       if (seen.has(canonical)) return; seen.add(canonical);
@@ -96,11 +104,12 @@ async function discoverPortable(runtime: SourceRuntime, project: string, env: No
         const body = (await read(join(canonical, "SKILL.md"), "skills"))?.bytes?.toString("utf8");
         const frontmatter = body?.match(/^---\r?\n([\s\S]*?)\r?\n---(?:\r?\n|$)/)?.[1];
         let name: string | undefined;
-        try { const value = frontmatter && parseDocument(frontmatter).toJS({ maxAliasCount: 0 }); name = typeof value?.name === "string" ? value.name : undefined; } catch { /* capture reports invalid front matter */ }
+        try { const value = frontmatter && parseDocument(frontmatter).toJS({ maxAliasCount: 0 }); name = sourceRuntimeProtocol(runtime) === "cursor-settings" ? basename(path) : typeof value?.name === "string" ? value.name : sourceRuntimeProtocol(runtime) === "antigravity-settings" ? basename(path) : undefined; } catch { /* capture reports invalid front matter */ }
         if (name) skills.add(name);
-        return;
+        if (!["cursor-settings", "opencode-settings", "goose-settings"].includes(sourceRuntimeProtocol(runtime))) return;
       }
-      for (const name of data.names) if (!name.startsWith(".") && name !== "node_modules") await scan(join(canonical, name), depth + 1, origin);
+      for (const name of data.names) if (sourceRuntimeProtocol(runtime) === "goose-settings" ? ![".git", ".hg", ".svn"].includes(name)
+        : sourceRuntimeProtocol(runtime) === "opencode-settings" ? /\/(?:\.claude|\.agents)\/skills$/.test(origin) || !name.startsWith(".") : !name.startsWith(".") && name !== "node_modules") await scan(join(canonical, name), depth + 1, origin);
     };
     for (const path of roots) await scan(path);
   } catch (error) {

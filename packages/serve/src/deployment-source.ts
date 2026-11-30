@@ -2,10 +2,10 @@
  * authentication, destination selection and upload belong to the CLI. No source model task is started. */
 import { realpath, stat } from "node:fs/promises";
 import { homedir } from "node:os";
-import { isAbsolute, resolve } from "node:path";
+import { dirname, isAbsolute, join, resolve, delimiter } from "node:path";
 import { selectedNative } from "./native/connection.js";
 import { discoverSources } from "./native/source-discovery.js";
-import { isNativeRuntime, SOURCE_RUNTIME_FACTS } from "./native/runtimes.js";
+import { isNativeRuntime, sourceRuntimeProtocol, SOURCE_RUNTIME_FACTS } from "./native/runtimes.js";
 import { exportSourceSnapshot, SourceSnapshotError } from "./native/source-snapshot.js";
 import { isSourceRuntime, type SourceRuntime, type SourceTarget, type SourceSnapshot, type SourceSnapshotOptions, type SourceNativeExclusion } from "./native/source-snapshot-types.js";
 import { withCodexPolicyCapture } from "./native/source-codex-policy.js";
@@ -43,6 +43,10 @@ export async function deploymentSource(options: DeploymentSourceOptions): Promis
   const facts = SOURCE_RUNTIME_FACTS[options.runtime], explicit = facts.homeEnvironment ? environment[facts.homeEnvironment] : undefined;
   const configHome = sourceConfigHome(options.runtime, home, environment);
   const extra = [configHome, ...(explicit && isAbsolute(explicit) ? [explicit] : [])];
+  const cursorData = sourceRuntimeProtocol(options.runtime) === "cursor-settings" ? environment.CURSOR_DATA_DIR : undefined;
+  if (cursorData) extra.push(cursorData);
+  if (sourceRuntimeProtocol(options.runtime) === "opencode-settings") extra.push(join(environment.XDG_DATA_HOME || join(home, ".local", "share"), "opencode"), ...(environment.OPENCODE_CONFIG ? [dirname(resolve(project, environment.OPENCODE_CONFIG))] : []));
+  if (sourceRuntimeProtocol(options.runtime) === "goose-settings") for (const path of environment.GOOSE_ADDITIONAL_CONFIG_FILES?.split(delimiter).filter(Boolean) ?? []) extra.push(dirname(resolve(project, path)));
   const paths = [project, home];
   for (const path of new Set(extra)) try { if ((await stat(path)).isDirectory()) paths.push(path); } catch (error) { if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error; }
   if (paths.some(path => !isAbsolute(path))) throw new SourceSnapshotError("source_unavailable", "Source project and profile folders must have absolute paths.");
@@ -54,10 +58,13 @@ export async function deploymentSource(options: DeploymentSourceOptions): Promis
   }
   const sourceProject = roots[0]!.path, sourceHome = roots[1]!.path;
   environment.HOME = sourceHome;
-  if (explicit && facts.homeEnvironment) environment[facts.homeEnvironment] = await realpath(explicit);
+  if (cursorData) environment.CURSOR_DATA_DIR = await realpath(cursorData);
+  if (explicit && facts.homeEnvironment && (["claude-json", "codex-json", "pi-settings", "cursor-settings"].includes(sourceRuntimeProtocol(options.runtime))
+    || isAbsolute(explicit) && ["opencode-settings", "goose-settings"].includes(sourceRuntimeProtocol(options.runtime)))) environment[facts.homeEnvironment] = await realpath(explicit);
   let captureHome = sourceConfigHome(options.runtime, sourceHome, environment);
   try { captureHome = await realpath(captureHome); } catch (error) { if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error; }
-  if (facts.homeEnvironment) environment[facts.homeEnvironment] = captureHome;
+  if (facts.homeEnvironment && ["claude-json", "codex-json", "pi-settings", "cursor-settings"].includes(sourceRuntimeProtocol(options.runtime)))
+    environment[facts.homeEnvironment] = captureHome;
   const target: SourceTarget = isNativeRuntime(options.runtime)
     ? await selectedNative({ project: sourceProject, runtime: options.runtime, selector }, environment)
     : await setupTarget(options.runtime, sourceProject, selector, environment);

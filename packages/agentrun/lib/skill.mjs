@@ -3,7 +3,7 @@
 // ~/.claude/skills (CLAUDE_CONFIG_DIR moves ~/.claude), Codex from ~/.agents/skills, the shared folder Cursor reads too.
 import { cpSync, existsSync, mkdirSync, readFileSync, realpathSync, renameSync, rmSync } from "node:fs";
 import { homedir } from "node:os";
-import { basename, dirname, join, resolve, sep } from "node:path";
+import { basename, dirname, isAbsolute, join, resolve, sep } from "node:path";
 import { fileURLToPath } from "node:url";
 
 const NAME = "agentrun-cli";
@@ -57,22 +57,30 @@ const ours = (dir) => {
 export const SKILL_INSTALL = {
   command: ["skill", "install"],
   pathParams: [],
-  summary: "Install this CLI's skill (agentrun-cli) for Claude Code, Codex or Pi, or into a project's skills directory",
+  summary: "Install this CLI's skill (agentrun-cli) for a supported coding harness or into a project's skills directory",
   help: [
     ["--claude", "into Claude Code's skills: ~/.claude/skills/agentrun-cli"],
     ["--codex", "into ~/.agents/skills/agentrun-cli, the shared skills folder Codex reads (Cursor too)"],
     ["--pi", "into Pi's skills: ~/.pi/agent/skills/agentrun-cli (PI_CODING_AGENT_DIR overrides its agent directory)"],
+    ["--opencode", "into OpenCode's configured skills directory (OPENCODE_CONFIG_DIR or XDG_CONFIG_HOME/opencode)"],
+    ["--goose", "into Goose's configured skills directory (GOOSE_PATH_ROOT/config or XDG_CONFIG_HOME/goose)"],
+    ["--cursor", "into Cursor's skills: ~/.cursor/skills/agentrun-cli"],
+    ["--antigravity", "into Antigravity's skills: ~/.gemini/antigravity-cli/skills/agentrun-cli"],
     ["--dir DIR", "into DIR/agentrun-cli (a project's .claude/skills or .agents/skills, say)"],
-    ["", "with none of them: each existing Claude Code, shared Codex or Pi agent directory on this machine"],
+    ["", "with none of them: each existing supported harness directory on this machine"],
   ],
-  options: { claude: { type: "boolean" }, codex: { type: "boolean" }, pi: { type: "boolean" }, dir: { type: "string" } },
+  options: { claude: { type: "boolean" }, codex: { type: "boolean" }, pi: { type: "boolean" }, opencode: { type: "boolean" }, goose: { type: "boolean" }, cursor: { type: "boolean" }, antigravity: { type: "boolean" }, dir: { type: "string" } },
   async run({ values, env, io, cli }) {
-    const claude = join(env.CLAUDE_CONFIG_DIR || join(homedir(), ".claude"), "skills");
-    const agents = join(homedir(), ".agents", "skills");
-    const pi = join(env.PI_CODING_AGENT_DIR || join(homedir(), ".pi", "agent"), "skills");
-    const asked = [values.claude && claude, values.codex && agents, values.pi && pi, values.dir !== undefined && resolve(values.dir)].filter(Boolean);
-    const dirs = [...new Set(asked.length ? asked : [claude, agents, pi].filter((dir) => existsSync(join(dir, ".."))))];
-    if (!dirs.length) throw cli.fail(2, "No supported agent directory exists here: name where with --claude, --codex, --pi or --dir DIR.");
+    const home = env.HOME || homedir(), config = env.XDG_CONFIG_HOME || join(home, ".config");
+    const claude = join(env.CLAUDE_CONFIG_DIR || join(home, ".claude"), "skills"), agents = join(home, ".agents", "skills");
+    const pi = join(env.PI_CODING_AGENT_DIR || join(home, ".pi", "agent"), "skills");
+    const opencode = join(env.OPENCODE_CONFIG_DIR || join(config, "opencode"), "skills");
+    const goose = join(env.GOOSE_PATH_ROOT && isAbsolute(env.GOOSE_PATH_ROOT) ? join(env.GOOSE_PATH_ROOT, "config") : process.platform === "darwin" ? join(home, "Library", "Application Support", "Block", "goose") : join(config, "goose"), "skills");
+    const cursor = join(home, ".cursor", "skills");
+    const antigravity = join(home, ".gemini", "antigravity-cli", "skills");
+    const asked = [values.claude && claude, values.codex && agents, values.pi && pi, values.opencode && opencode, values.goose && goose, values.cursor && cursor, values.antigravity && antigravity, values.dir !== undefined && resolve(values.dir)].filter(Boolean);
+    const dirs = [...new Set(asked.length ? asked : [claude, agents, pi, opencode, goose, cursor, antigravity].filter((dir) => existsSync(join(dir, ".."))))];
+    if (!dirs.length) throw cli.fail(2, "No supported agent directory exists here: select a harness flag or --dir DIR.");
     // Every target checked before any is touched: none may be this package's own skill folder (through a link too),
     // lie inside it, or hold it, and each is empty or this skill.
     const source = realpathSync(SOURCE);

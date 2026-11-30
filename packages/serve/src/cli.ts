@@ -55,7 +55,7 @@ const USAGE = `usage: agentrun-serve [--data DIR] [--listen ADDR] [--port N] [--
        agentrun-serve store-schema --build
        agentrun-serve scrub RUN [--data DIR] [--json]
        agentrun-serve workspace-backfill FILE [--data DIR] [--apply]
-       agentrun-serve native discover --project PATH [--runtime claude-code|codex|pi]
+       agentrun-serve native discover --project PATH [--runtime claude-code|codex|pi|opencode|goose|cursor|antigravity]
        agentrun-serve native connect --project PATH --runtime claude-code|codex [--agent NAME|--profile NAME] [--url URL] [--data DIR] [--no-sync]
 
   --data DIR        the agent store and its runs (default ~/.local/share/agentrun/agents); the token is DIR/.token, mode 0600
