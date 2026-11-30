@@ -57,6 +57,7 @@ export async function deploymentSource(options: DeploymentSourceOptions): Promis
   if (explicit && facts.homeEnvironment) environment[facts.homeEnvironment] = await realpath(explicit);
   let captureHome = sourceConfigHome(options.runtime, sourceHome, environment);
   try { captureHome = await realpath(captureHome); } catch (error) { if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error; }
+  if (facts.homeEnvironment) environment[facts.homeEnvironment] = captureHome;
   const target: SourceTarget = isNativeRuntime(options.runtime)
     ? await selectedNative({ project: sourceProject, runtime: options.runtime, selector }, environment)
     : await setupTarget(options.runtime, sourceProject, selector, environment);
