@@ -6,6 +6,9 @@ import { test } from "node:test";
 import { openSqliteStore, StoreConstraint } from "../dist/store/index.js";
 import { startRun } from "../dist/runs-over-store.js";
 import { launchBody, readLaunchBody } from "../dist/run-launch.js";
+import { checkedSourcePreparation } from "../dist/source-sync/preparation-mode.js";
+import { ArchilExecUnsupported } from "../dist/workspace/archil-exec.js";
+import { WorkspaceError } from "../dist/workspace/workspace.js";
 
 const receipt = { version: 1, sourceId: "c".repeat(64), baselineRevision: "revision-1", digest: "a".repeat(64), receipt: "b".repeat(64) };
 const revision = { id: "revision-1", agentId: "agent-1", kind: "agentic", body: { instructions: "Answer.", tools: [], skills: {}, sourceSync: { id: "c".repeat(64), snapshot: "a".repeat(64), project: "a".repeat(64), configuration: "d".repeat(64) } }, createdAt: 0 };
@@ -51,6 +54,22 @@ test("an incomplete project refuses admission and rolls back already placed uplo
   assert.equal(await store.runs.get("run-1"), undefined); assert.deepEqual(order, ["upload", "project", "undo-upload"]);
 });
 
+test("confirmed unsupported source preparation refuses admission without a retryable response; uncertain preparation stays uncertain", async t => {
+  const store = await fixture(t);
+  for (const error of [new ArchilExecUnsupported("REFUSED", "Storage execution is disabled."), new WorkspaceError("UNAVAILABLE", "The exec response was lost.")]) {
+    const project = { place: () => checkedSourcePreparation(async () => { throw error; }) };
+    await assert.rejects(startRun(store, deps({ project }), entry, body), actual => {
+      if (error instanceof ArchilExecUnsupported) {
+        assert.equal(actual.code, "agent_not_runnable"); assert.equal(actual.status, 409);
+        assert.equal(actual.body('fixture').error.retryable, false);
+        assert.equal(actual.extra.details.reason, "source_preparation_unsupported");
+      } else assert.equal(actual, error);
+      return true;
+    });
+    assert.equal(await store.runs.get('run-1'), undefined);
+  }
+});
+
 test("project placement uses the upload-pinned disk and definite refusal undoes both in reverse order", async t => {
   const store = await fixture(t), order = [], disk = { diskId: "fixture-disk", kind: "agent" };
   const failing = wrapped(store, { create: async () => { order.push("insert"); throw new StoreConstraint("fixture admission refusal"); } });
@@ -82,7 +101,9 @@ for (const state of ["committed", "absent", "unreadable"]) test(`an unanswered a
 test("the internal placement receipt round-trips and malformed stored receipts refuse the whole launch", () => {
   const launch = { input: {}, title: "Project", place: { mode: "runner" }, sourceProject: receipt };
   assert.deepEqual(readLaunchBody(launchBody(launch)).sourceProject, receipt);
-  for (const bad of [null, {}, { ...receipt, version: 2 }, { ...receipt, digest: "invalid" }, { ...receipt, receipt: "invalid" }, { ...receipt, baselineRevision: "../invalid" }]) {
+  const staged = { ...receipt, materialization: 'sync', inputs: ['inputs/upload.txt'] };
+  assert.deepEqual(readLaunchBody(launchBody({ ...launch, sourceProject: staged })).sourceProject, staged);
+  for (const bad of [null, {}, { ...receipt, version: 2 }, { ...receipt, digest: "invalid" }, { ...receipt, receipt: "invalid" }, { ...receipt, baselineRevision: "../invalid" }, { ...receipt, materialization: 'complete' }, { ...receipt, materialization: 'sync', extra: true }]) {
     assert.equal(readLaunchBody({ input: {}, title: "Project", place: { mode: "runner" }, source_project: bad }), undefined);
   }
   assert.equal(readLaunchBody({ input: {}, title: "Ordinary", place: { mode: "runner" } }).sourceProject, undefined);

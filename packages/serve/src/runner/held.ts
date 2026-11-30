@@ -79,6 +79,9 @@ export interface HeldComputerAsk {
 }
 
 export interface Held {
+  /** Verify only this host-captured claim's private placement receipt. No child-selected identifiers or storage
+   * credentials cross this boundary; absence of a moved project is reported as false. */
+  verifyPlacedProject(): Promise<boolean>;
   /** The host captures this claim's placed project once after draining its exported capabilities. No child-selected
    * identifiers, paths, callbacks, workspace or secret values cross this boundary. */
   projectCheckpoint(signal?: AbortSignal): Promise<ProjectCheckpoint>;

@@ -3,13 +3,17 @@
 // refused 409 agent_not_runnable naming the box. A workflow's place is runner or none. Capabilities lists the modes, the
 // default and each box. (boxed-tools.test.mjs runs in one.)
 import assert from "node:assert/strict";
+import { readdir } from "node:fs/promises";
 import { join } from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import { test } from "node:test";
 import { PROVIDERS } from "@parcha/agentrun-computer";
 import { commitAgent, createAgent, getAgent } from "../dist/agents-store.js";
+import { sourceSnapshotDigest } from "../dist/native/source-snapshot-types.js";
+import { sourceWorkspace } from "../dist/source-sync/workspace.js";
+import { commitSourceSnapshot } from "../dist/source-sync/snapshots.js";
 import { BOX_IDS } from "../dist/place-offers.js";
-import { agent, flowAgent, follow, serve } from "./support.mjs";
+import { agent, flowAgent, follow, serve, withEnv } from "./support.mjs";
 import { storeOn } from "./store-helpers.mjs";
 
 const storedBodies = (data) => {
@@ -200,4 +204,28 @@ test("one box table: capabilities' boxes, a place's 422 and every box enum of th
   walk(doc);
   assert.ok(enums.length >= 4, `the place box (definition and run), capabilities' boxes and a refusal's box: ${enums.length}`);
   for (const values of enums) assert.deepEqual(values, [...BOX_IDS]);
+});
+
+test("a moved source with only a legacy sandbox place refuses Mode 1 Daytona before any run or project is persisted", async t => {
+  withEnv(t, { AGENTRUN_BOXES: 'daytona', DAYTONA_API_KEY: 'fake-test-key' }, ['ARCHIL_API_KEY']);
+  const s = await serve(t, { runner: false });
+  const captured = { version: 1, complete: true, scope: 'setup', source: { runtime: 'pi', machine_id: 'fixture', project: '/fixture/setup', selector: { kind: 'project' } },
+    entries: [], blobs: {}, instructions: { text: 'Read the setup.', layers: [] }, skills: [],
+    configuration: { model: 'fixture', tools: [], permissions: {}, credentials: [] }, project: { git: null }, blockers: [] };
+  captured.digest = sourceSnapshotDigest(captured);
+  await s.store.agents.create({ id: 'legacy-source', name: 'Legacy source' }, { id: 'source-revision', kind: 'agentic', body: {
+    instructions: 'Read the setup.', tools: ['read'], harness: 'pi', place: { mode: 'sandbox', box: 'daytona' },
+    sourceSync: { id: 'a'.repeat(64), snapshot: captured.digest, project: captured.digest, configuration: 'c'.repeat(64) },
+  } });
+  const cache = await sourceWorkspace(s.store, 'legacy-source', { data: s.data, sealKey: Buffer.alloc(32, 7), env: {} });
+  await commitSourceSnapshot(cache.workspace, captured); await cache.end();
+  const files = (await readdir(s.data, { recursive: true })).sort();
+  const result = await s.api('POST', '/agents/legacy-source/runs', { input: { content: 'Read the setup.' } });
+  assert.equal(result.status, 409, JSON.stringify(result.body));
+  assert.equal(result.body.error.code, 'agent_not_runnable');
+  assert.match(result.body.error.message, /Mode 1 runs a sandbox only on Docker/);
+  assert.equal((await s.api('GET', '/agents/legacy-source/runs')).body.runs.length, 0, 'nothing was admitted');
+  assert.deepEqual((await readdir(s.data, { recursive: true })).sort(), files, 'no project or run folder was prepared');
+  assert.deepEqual(await s.store.runs.projectCheckpoints({ agentId: 'legacy-source' }), [], 'no uncertain checkpoint needs later review');
+  assert.equal((await s.store.agents.get('legacy-source')).currentRevision, 'source-revision');
 });

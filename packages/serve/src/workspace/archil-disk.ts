@@ -40,10 +40,13 @@
 //   checkoutPaths) it holds that folder for the line, waiting up to queueMs for another client's hold. `disks` is a map
 //   from mount name to a mount, so one disk can be mounted twice, each a different folder (the types allow it; the docs
 //   neither promise nor forbid it). It answers once the line ended, with stdout and stderr as text (cut by Archil
-//   somewhere below 14 MB, measured live) and the exit code. The SDK retries it only when the connection failed, so a
-//   line never runs twice. With no image, Archil's default exec image (measured live: git 2.34.1); serve's claim names
+//   somewhere below 14 MB, measured live) and the exit code. Serve submits it once; a lost answer never resends the
+//   command. With no image, Archil's default exec image (measured live: git 2.34.1); serve's claim names
 //   DEFAULT_ARCHIL_EXEC_IMAGE unless the owner saved another (archil-settings.ts).
-import type { Archil as ArchilClient, Disk as SdkDisk } from "disk";
+import type { Disk as SdkDisk } from "disk";
+import { archilClient } from "./archil-client.js";
+
+type ArchilClient = ReturnType<typeof archilClient>;
 
 /** One object of a listing: its whole key, its size in bytes, and its time (S3's lastModified, in ms) when the listing
  *  gives one. */
@@ -150,6 +153,8 @@ export type ArchilDiskOptions = {
   readonly baseUrl?: string;
   /** How long one try of a ranged read may take (default 60 s). */
   readonly readTimeoutMs?: number;
+  /** Ends pending transport waits; a dispatched mutation may still have an unknown outcome. */
+  readonly signal?: AbortSignal;
 };
 
 const LOOPBACK = /^(?:127\.\d+\.\d+\.\d+|localhost|\[::1\])$/; // key-gate: loopback-rule names loopback hosts to allow plain http only to them, in tests
@@ -280,8 +285,7 @@ class SdkArchilDisk implements ArchilDisk {
     if (this.#ready !== undefined && this.#readyKey === apiKey) return this.#ready;
     const ready = (async () => {
       const { region, baseUrl } = this.#options;
-      const { Archil } = await import("disk");
-      const client = new Archil({ apiKey, region, s3BaseUrl: this.#s3, ...(baseUrl === undefined ? {} : { baseUrl }) });
+      const client = archilClient({ apiKey, region, s3BaseUrl: this.#s3, ...(this.#options.signal ? { signal: this.#options.signal } : {}), ...(baseUrl === undefined ? {} : { baseUrl }) });
       const disk = await client.disks.get(this.id).catch((error: unknown) => {
         if ((error as { status?: unknown } | null)?.status !== 404) throw error;
         throw new ArchilDiskMissing(this.id, region, String((error as Error)?.message ?? error), { cause: error });
@@ -332,7 +336,7 @@ class SdkArchilDisk implements ArchilDisk {
       let response: Response;
       try {
         // No redirect is followed: the key would go with it.
-        response = await fetch(url, { method: "GET", headers, redirect: "error", signal: AbortSignal.timeout(this.#options.readTimeoutMs ?? READ_TIMEOUT_MS) });
+        response = await fetch(url, { method: "GET", headers, redirect: "error", signal: AbortSignal.any([AbortSignal.timeout(this.#options.readTimeoutMs ?? READ_TIMEOUT_MS), ...(this.#options.signal ? [this.#options.signal] : [])]) });
       } catch (error) {
         const redirected = redirectOf(error);
         if (redirected !== undefined) throw new Error(`the Archil S3 endpoint answered a ranged read with a redirect, which is not followed: ${redirected}`);
@@ -374,7 +378,7 @@ class SdkArchilDisk implements ArchilDisk {
   async #conditional(url: string, method: "PUT" | "POST", body: Uint8Array<ArrayBuffer> | string, contentType: string): Promise<Response> {
     const headers = { Authorization: `Bearer ${await this.#key()}`, "Content-Type": contentType, "If-None-Match": "*" };
     try {
-      return await fetch(url, { method, headers, body, redirect: "error", signal: AbortSignal.timeout(WRITE_TIMEOUT_MS) });
+      return await fetch(url, { method, headers, body, redirect: "error", signal: AbortSignal.any([AbortSignal.timeout(WRITE_TIMEOUT_MS), ...(this.#options.signal ? [this.#options.signal] : [])]) });
     } catch (error) {
       const redirected = redirectOf(error);
       if (redirected !== undefined) throw new RedirectRefused(`the Archil S3 endpoint answered a create with a redirect, which is not followed: ${redirected}`);
@@ -515,7 +519,7 @@ class SdkArchilDisk implements ArchilDisk {
       // The network's one field, picked by name, as the image's are.
       ...(request.network === undefined ? {} : { network: { egress: { default: request.network.egress.default } } }),
       command: request.command,
-      disks: Object.fromEntries(Object.entries(request.mounts).map(([name, subdirectory]) => [name, { disk: this.id, subdirectory, queueMs: request.queueMs }])),
+      disks: Object.fromEntries(Object.entries(request.mounts).map(([name, subdirectory]) => [name, { disk: this.id, subdirectory, queueMs: request.queueMs, readOnly: false as const, conditional: false as const }])),
     }).catch((error: unknown) => this.#after(error));
     return { exitCode: answer.exitCode, stdout: answer.stdout, stderr: answer.stderr };
   }

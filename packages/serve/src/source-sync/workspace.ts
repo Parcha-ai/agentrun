@@ -4,7 +4,9 @@ import { constants } from "node:fs";
 import { randomUUID } from "node:crypto";
 import { agentDiskOf, loadArchilSettings, DEFAULT_ARCHIL_EXEC_IMAGE } from "../archil-settings.js";
 import type { KeyEnv } from "../key-meta.js";
-import type { LaunchDisk, RunLaunch } from "../run-launch.js";
+import { sourceProjectOf, type LaunchDisk, type RunLaunch, type SourceProjectLaunch } from "../run-launch.js";
+import type { SourceSnapshot } from "../native/source-snapshot-types.js";
+import { canonical } from "../store/agent-body.js";
 import type { Store } from "../store/store.js";
 import { archilDisk, type ArchilDiskOptions, type ArchilDisk } from "../workspace/archil-disk.js";
 import { archilApiKey } from "../workspace/archil-key.js";
@@ -16,7 +18,7 @@ import { launchDiskProblem, runDiskOf } from "../workspace/run-disk.js";
 import { readOnlyWorkspace } from "../workspace/server-run-workspace.js";
 import { type Workspace, WorkspaceError } from "../workspace/workspace.js";
 import { SnapshotError, type SeedEntry, type SeedPreparation } from "./snapshots.js";
-import { captureProject, type ProjectCaptureOptions } from "./capture-project.js";
+import { captureProject, verifySetupMaterialization, type ProjectCaptureOptions } from "./capture-project.js";
 import { captureGit } from "./capture-git.js";
 
 type SourceStore = Pick<Store, "settings" | "sealedKeys">;
@@ -89,6 +91,8 @@ async function backend(store: SourceStore, agentId: string, options: SourceWorks
     // Source status and placement's snapshot reads are not writers. In particular, a concurrent purge may have
     // removed the stored disk after their first metadata read; never allocate a replacement or clear pending here.
     const stored = await agentDiskOf(store, agentId), pinned = target.launch?.archilDisk;
+    if (!stored && !pinned && !target.runId && !target.requirePinned)
+      throw new SnapshotError("missing", "The accepted source snapshot is absent from the configured storage cache.");
     if (pinned?.kind !== "launch" && (!stored || stored.removing || stored.pending || pinned && pinned.diskId !== stored.diskId))
       throw new SnapshotError("prerequisite", "The retained source disk is unavailable or being removed; a read cannot create or replace it.");
     launchDisk = pinned ?? { diskId: stored!.diskId, kind: "agent" };
@@ -99,7 +103,7 @@ async function backend(store: SourceStore, agentId: string, options: SourceWorks
       ...(target.launch?.archilDisk ? { launch: target.launch.archilDisk } : {}), ...(options.signal ? { signal: options.signal } : {}) });
   }
   const disk = (options.control?.makeDisk ?? archilDisk)({ disk: launchDisk.diskId, region: settings.region, s3BaseUrl: settings.s3Url,
-    key: () => value, ...(options.control?.baseUrl ? { baseUrl: options.control.baseUrl } : {}) });
+    key: () => value, ...(options.signal ? { signal: options.signal } : {}), ...(options.control?.baseUrl ? { baseUrl: options.control.baseUrl } : {}) });
   const opened: ReturnType<typeof archilWorkspace>[] = [];
   const open = (key: string): Workspace => {
     const work = archilWorkspace(disk, key, { image: { baseImage: settings.image ?? DEFAULT_ARCHIL_EXEC_IMAGE } }); opened.push(work); return work;
@@ -118,7 +122,7 @@ export async function sourceWorkspace(store: SourceStore, agentId: string, optio
 }
 
 /** Existing immutable source bytes only. Opening or closing a reader never allocates a disk, updates its ownership,
- * writes files or sweeps execution spill. A missing retained source is an explicit prerequisite, not an empty cache. */
+ * writes files or sweeps execution spill. An absent unpinned source cache is reported separately from an unavailable pinned run disk. */
 export function sourceSnapshotReader(store: SourceStore, agentId: string, options: SourceWorkspaceOptions, target: RunTarget = {}): Promise<SourceWorkspace> {
   return sourceWorkspace(store, agentId, options, { ...target, readOnly: true });
 }
@@ -229,6 +233,35 @@ function preparation(mode: "local" | "archil", data: string, key: string, signal
   };
 }
 
+/** Metadata is an exact durable staging representation, never a claim about a physical computer's modes. */
+function syncPreparation(parent: Workspace, signal?: AbortSignal): SeedPreparation {
+  return { materialization: "sync", applyModes: async (work, entries) => {
+    signal?.throwIfAborted();
+    const folder = work.syncStore?.();
+    if (!folder) throw new SnapshotError("prerequisite", "This setup destination has no synced-folder storage.");
+    const metadata = { modes: Object.fromEntries(entries.map(entry => [entry.path, entry.mode])), links: {} };
+    if (await parent.stat("sync.json")) throw new SnapshotError("conflict", "An existing synced-folder mode record cannot be replaced during setup preparation.");
+    const written = await folder.meta(metadata);
+    if (!written.ok) throw new SnapshotError("prerequisite", "The setup's synced-folder mode record could not be stored.");
+    // Read the raw record as well as its public decoded view: permissive metadata decoders cannot hide an omitted
+    // mode, unexpected link or unrecognized field from this first, exact preparation proof.
+    const limit = 4 * 1024 * 1024, bytes = await parent.read("sync.json", { length: limit + 1 });
+    let decoded: unknown;
+    try { decoded = JSON.parse(new TextDecoder("utf-8", { fatal: true }).decode(bytes)); } catch { /* refused below */ }
+    if (bytes.length > limit || canonical(decoded) !== canonical(metadata) || canonical(await folder.readMeta()) !== canonical(metadata))
+      throw new SnapshotError("prerequisite", "The setup's synced-folder mode record did not retain its exact modes and empty link set.");
+    signal?.throwIfAborted();
+  } };
+}
+
+/** Called only on the actual attached computer, before its first native session or task tool becomes available. */
+export async function verifyStagedSourceProject(snapshot: SourceSnapshot, actual: Workspace, placed: SourceProjectLaunch, signal?: AbortSignal): Promise<void> {
+  if (!sourceProjectOf(placed) || placed.materialization !== "sync" || placed.digest !== snapshot.digest)
+    throw new SnapshotError("unsafe_resume", "The staged setup does not match its pinned launch.");
+  await verifySetupMaterialization(actual, snapshot, [{ path: "inputs/message.md", recursive: false },
+    ...(placed.inputs ?? []).map(path => ({ path, recursive: false }))], signal);
+}
+
 export interface SourceRunPlacement extends SourceWorkspace {
   readonly control: Workspace;
   readonly preparation: SeedPreparation;
@@ -237,19 +270,21 @@ export interface SourceRunPlacement extends SourceWorkspace {
 }
 /** Called under the start path's exclusive reservation, before any run is admitted. Upload placement may already
  * have made inputs/ and pinned a disk. All operations settle before this returns; end does not disable rollback. */
-export async function openRunPlacement(store: SourceStore & Pick<Store, "runs">, target: { agentId: string; runId: string; launch: RunLaunch }, options: SourceWorkspaceOptions): Promise<SourceRunPlacement> {
+export async function openRunPlacement(store: SourceStore & Pick<Store, "runs">, target: { agentId: string; runId: string; launch: RunLaunch; materialization?: "sync" }, options: SourceWorkspaceOptions): Promise<SourceRunPlacement> {
   if (await store.runs.get(target.runId)) throw new SnapshotError("unsafe_resume", "An admitted run's project cannot be prepared again.");
   const place = await backend(store, target.agentId, options, target), key = runKey(target.agentId, target.runId);
   const controlKey = sourceRunControlKey(target.agentId, target.runId);
   const workspace = place.open(key), control = place.open(controlKey), parent = place.open(key.slice(0, key.lastIndexOf("/")));
+  if (target.materialization && (place.mode !== "archil" || !workspace.syncStore)) throw new SnapshotError("prerequisite", "A staged setup requires synced Mode 2 storage.");
   const existing = await workspace.list("").catch(error => { if (error instanceof WorkspaceError && error.code === "NOT_FOUND") return []; throw error; });
   if (existing.length && (!target.launch.filesPlaced || existing.some(entry => entry.name !== "inputs" || entry.kind !== "dir"))) {
     throw new SnapshotError("conflict", "This run's project folder is not an empty, exclusively reserved destination.");
   }
   if (await control.stat("source-seed.json")) throw new SnapshotError("unsafe_resume", "A previous source placement must be resolved before starting this run.");
+  if (target.materialization && await parent.stat("sync.json")) throw new SnapshotError("unsafe_resume", "A previous synced-folder record must be resolved before starting this run.");
   let undone = false;
   return { mode: place.mode, workspace, control, ...(place.launchDisk ? { launchDisk: place.launchDisk } : {}),
-    preparation: preparation(place.mode, options.data, key, options.signal), end: place.end,
+    preparation: target.materialization ? syncPreparation(parent, options.signal) : preparation(place.mode, options.data, key, options.signal), end: place.end,
     undo: async () => {
       if (undone) return;
       if (await store.runs.get(target.runId)) throw new SnapshotError("unsafe_resume", "The admitted run keeps its project; placement rollback was refused.");
@@ -257,6 +292,7 @@ export async function openRunPlacement(store: SourceStore & Pick<Store, "runs">,
       // two named children without granting a model any access to siblings, receipts or another run.
       await parent.remove(key.slice(key.lastIndexOf("/") + 1), { recursive: true, force: true });
       await parent.remove(controlKey.slice(controlKey.lastIndexOf("/") + 1), { recursive: true, force: true });
+      if (target.materialization) await parent.remove("sync.json", { force: true });
       undone = true;
     },
   };

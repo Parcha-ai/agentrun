@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { mkdtemp, mkdir, lstat, rm, symlink, writeFile, readFile, rename } from "node:fs/promises";
+import { mkdtemp, mkdir, lstat, rm, symlink, writeFile, readFile, rename, chmod } from "node:fs/promises";
 import { execFileSync } from "node:child_process";
 import { createHash } from "node:crypto";
 import { tmpdir } from "node:os";
@@ -12,7 +12,11 @@ import { openSqliteStore } from "../dist/store/sqlite/store.js";
 import { archilControlFetch } from "./archil-control-fake.mjs";
 import { FakeArchilDisk } from "./fixtures/archil-fake.mjs";
 import { sourceSnapshotDigest } from "../dist/native/source-snapshot-types.js";
-import { commitSourceSnapshot, seedSourceSnapshot } from "../dist/source-sync/snapshots.js";
+import { sourceService } from "../dist/source-sync/service.js";
+import { sourceKey } from "../dist/source-sync/registry.js";
+import { commitSourceSnapshot, readSourceSnapshot, seedSourceSnapshot } from "../dist/source-sync/snapshots.js";
+import { projectPlacement, verifySourceProject } from '../dist/source-sync/projects.js';
+import { localWorkspace } from '../dist/workspace/local.js';
 
 async function fixture(t) {
   const data = await mkdtemp(join(tmpdir(), "source-workspace-"));
@@ -68,12 +72,13 @@ test("Mode 2 with unavailable destination credentials refuses rather than writin
   await absent(join(p.data, "disk"));
 });
 
-test("a source-cache reader cannot allocate a missing or purged Mode 2 disk", async t => {
+test("a source-cache reader reports a missing unpinned cache without allocating a Mode 2 disk", async t => {
   const p = await fixture(t);
   await saveArchilSettings(p.store, { region: "aws-us-east-1", s3Url: "https://s3.us-east-1.aws.archil.com" });
   const control = archilControlFetch({ strict: true }); let made = 0;
   const options = { ...p, env: { ARCHIL_API_KEY: "fake-test-key" }, control: { ...control, makeDisk: () => { made++; return new FakeArchilDisk(); } } };
-  await assert.rejects(sourceWorkspace(p.store, "agent-one", options, { readOnly: true }), error => error.code === "prerequisite");
+  await assert.rejects(sourceSnapshotReader(p.store, "agent-one", options), error => error.code === "missing");
+  await assert.rejects(sourceSnapshotReader(p.store, "agent-one", options, { requirePinned: true }), error => error.code === "prerequisite");
   assert.equal(control.requests.length, 0); assert.equal(made, 0);
   assert.equal(await agentDiskOf(p.store, "agent-one"), undefined);
   await absent(join(p.data, "disk"));
@@ -96,7 +101,7 @@ test("source-cache reads preserve pending metadata and never write or sweep a re
   await assert.rejects(reader.workspace.write("new", "forbidden"), error => error.code === "REFUSED");
   const calls = disk.calls.length; await reader.end(); assert.equal(disk.calls.length, calls, "read close must not sweep any run spill");
   await p.store.settings.remove(agentDiskKey("agent-one"));
-  await assert.rejects(sourceWorkspace(p.store, "agent-one", options, { readOnly: true }), error => error.code === "prerequisite");
+  await assert.rejects(sourceSnapshotReader(p.store, "agent-one", options), error => error.code === "missing");
   assert.equal(control.requests.filter(row => row.method !== "GET").length, 0);
 });
 
@@ -187,4 +192,108 @@ test("Archil preparation refuses a backend that loses executable modes between e
   assert.equal(disk.calls.filter(call => call.op === "exec").length, 2);
   assert.equal(await destination.control.stat("source-seed.json"), undefined);
   await destination.end(); await destination.undo();
+});
+
+function setupSnapshot() {
+  const path = 'skills/fixture/proof', bytes = Buffer.from('---\nname: proof\ndescription: Read the proof asset.\n---\nRead asset.sh.\n');
+  const asset = Buffer.from('#!/bin/sh\nprintf proof\n'), sha = value => createHash('sha256').update(value).digest('hex');
+  const value = { version: 1, scope: 'setup', complete: true,
+    source: { runtime: 'pi', machine_id: 'fixture', project: '/fixture/project', selector: { kind: 'project' } },
+    entries: [{ path, role: 'skill', type: 'directory', bytes: 0, mode: 0o750 },
+      { path: `${path}/SKILL.md`, role: 'skill', type: 'file', bytes: bytes.length, mode: 0o640, sha256: sha(bytes) },
+      { path: `${path}/asset.sh`, role: 'skill', type: 'file', bytes: asset.length, mode: 0o751, sha256: sha(asset) }],
+    blobs: { [sha(bytes)]: bytes.toString('base64'), [sha(asset)]: asset.toString('base64') },
+    instructions: { text: 'Use the proof skill.', layers: [] }, skills: [{ name: 'proof', path, source: '/fixture/skills/proof' }],
+    configuration: { model: null, tools: [], permissions: {}, credentials: [] }, project: { git: null }, blockers: [] };
+  return { ...value, digest: sourceSnapshotDigest(value) };
+}
+
+test('synced setup placement stages exact mode metadata without storage exec and pins a distinct private receipt', async t => {
+  const p = await fixture(t), diskId = 'dsk-5555555555555555', disk = new FakeArchilDisk(), snapshot = setupSnapshot();
+  await saveArchilSettings(p.store, { region: 'aws-us-east-1', s3Url: 'https://s3.us-east-1.aws.archil.com' });
+  await storeAgentDisk(p.store, 'agent-one', { diskId });
+  const control = archilControlFetch({ strict: true, disks: [{ id: diskId }] });
+  const options = { ...p, env: { ARCHIL_API_KEY: 'fake-test-key' }, control: { ...control, makeDisk: () => disk } };
+  const cache = await sourceWorkspace(p.store, 'agent-one', options); await commitSourceSnapshot(cache.workspace, snapshot);
+  const revision = { id: 'revision-one', kind: 'agentic', body: { sourceSync: { id: 'a'.repeat(64), snapshot: snapshot.digest, project: snapshot.digest, configuration: 'b'.repeat(64) } } };
+  let destination;
+  const placer = projectPlacement({ hold: async () => ({ settled: async () => {} }), snapshots: async () => cache,
+    destination: async target => {
+      assert.equal(target.snapshot.digest, snapshot.digest); assert.equal(target.revision.id, revision.id);
+      destination = await openRunPlacement(p.store, { ...target, materialization: 'sync' }, options); return destination;
+    } });
+  const placed = await placer.place({ agentId: 'agent-one', runId: 'run-one', revision, launch: {} });
+  assert.equal(placed.launch.sourceProject.materialization, 'sync');
+  const marker = JSON.parse(Buffer.from(await destination.control.read('source-seed.json')).toString());
+  assert.deepEqual(marker, { version: 1, digest: snapshot.digest, phase: 'staged', materialization: 'sync' });
+  const metaKey = runKey('agent-one', 'run-one').replace(/\/work$/, '/sync.json');
+  const meta = JSON.parse(Buffer.from(disk.files.get(metaKey)).toString());
+  assert.deepEqual(meta, { modes: { '.agents/skills/proof': 0o750, '.agents/skills/proof/SKILL.md': 0o640, '.agents/skills/proof/asset.sh': 0o751 }, links: {} });
+  assert.equal(disk.calls.filter(call => call.op === 'exec').length, 0);
+  await verifySourceProject(destination.control, placed.launch.sourceProject);
+  await assert.rejects(verifySourceProject(destination.control, { ...placed.launch.sourceProject, materialization: undefined }), error => error.code === 'unsafe_resume');
+  await destination.control.write('source-seed.json', JSON.stringify({ ...marker, phase: 'complete' }));
+  await assert.rejects(verifySourceProject(destination.control, placed.launch.sourceProject), error => error.code === 'unsafe_resume');
+  await placed.undo(); assert.equal(disk.files.has(metaKey), false, 'rollback removes only its unadmitted metadata');
+});
+
+test('synced setup mode metadata refuses lossy or unexpected readback and never marks preparation complete', async t => {
+  for (const fault of ['missing-mode', 'link', 'extra-field', 'full-project']) await t.test(fault, async t => {
+    const p = await fixture(t), diskId = 'dsk-5555555555555555', disk = new FakeArchilDisk(), snapshot = setupSnapshot();
+    if (fault === 'full-project') { delete snapshot.scope; snapshot.digest = sourceSnapshotDigest(snapshot); }
+    await saveArchilSettings(p.store, { region: 'aws-us-east-1', s3Url: 'https://s3.us-east-1.aws.archil.com' });
+    await storeAgentDisk(p.store, 'agent-one', { diskId });
+    const control = archilControlFetch({ strict: true, disks: [{ id: diskId }] });
+    const options = { ...p, env: { ARCHIL_API_KEY: 'fake-test-key' }, control: { ...control, makeDisk: () => disk } };
+    const cache = await sourceWorkspace(p.store, 'agent-one', options); await commitSourceSnapshot(cache.workspace, snapshot);
+    const destination = await openRunPlacement(p.store, { agentId: 'agent-one', runId: 'run-one', launch: {}, materialization: 'sync' }, options);
+    const put = disk.putObject.bind(disk);
+    disk.putObject = async (key, bytes, ...rest) => {
+      if (key.endsWith('/sync.json')) {
+        const meta = JSON.parse(Buffer.from(bytes).toString());
+        if (fault === 'missing-mode') delete meta.modes['.agents/skills/proof/asset.sh'];
+        if (fault === 'link') meta.links['.agents/skills/proof/asset.sh'] = '/outside';
+        if (fault === 'extra-field') meta.unexpected = true;
+        bytes = Buffer.from(JSON.stringify(meta));
+      }
+      return put(key, bytes, ...rest);
+    };
+    await assert.rejects(seedSourceSnapshot({ snapshots: cache.workspace, destination: destination.workspace, control: destination.control, digest: snapshot.digest,
+      beforeDispatch: true, exclusiveInitialization: true, preparation: destination.preparation }), error => error.code === 'prerequisite');
+    const marker = await destination.control.stat('source-seed.json');
+    if (marker) assert.equal(JSON.parse(Buffer.from(await destination.control.read('source-seed.json')).toString()).phase, 'writing');
+    assert.equal(disk.calls.filter(call => call.op === 'exec').length, 0);
+    await destination.undo(); await destination.end(); await cache.end();
+  });
+});
+
+test('first attached setup verification checks actual bytes, modes and complete inventory before any native work', async t => {
+  const { verifyStagedSourceProject } = await import('../dist/source-sync/workspace.js');
+  const { seedEntries } = await import('../dist/source-sync/snapshots.js');
+  const snapshot = setupSnapshot(), placed = { version: 1, sourceId: 'a'.repeat(64), baselineRevision: 'revision-one', digest: snapshot.digest, receipt: 'b'.repeat(64), materialization: 'sync', inputs: ['inputs/upload.txt'] };
+  for (const fault of ['none', 'mode', 'bytes', 'extra-skill', 'extra-asset', 'link', 'missing', 'receipt-kind']) await t.test(fault, async t => {
+    const root = await mkdtemp(join(tmpdir(), 'source-attached-')); t.after(() => rm(root, { recursive: true, force: true }));
+    const work = localWorkspace(root);
+    for (const entry of seedEntries(snapshot)) {
+      if (entry.type === 'directory') await work.mkdir(entry.path); else await work.write(entry.path, Buffer.from(snapshot.blobs[entry.sha256], 'base64'));
+      await chmod(join(root, entry.path), entry.mode);
+    }
+    await work.write('inputs/message.md', 'host message'); await work.write('inputs/upload.txt', 'uploaded input');
+    const asset = '.agents/skills/proof/asset.sh';
+    if (fault === 'mode') await chmod(join(root, asset), 0o644);
+    if (fault === 'bytes') await work.write(asset, '#!/bin/sh\nprintf wrong\n');
+    if (fault === 'extra-skill') await work.write('.agents/skills/injected/SKILL.md', 'new skill');
+    if (fault === 'extra-asset') await work.write('.agents/skills/proof/extra.txt', 'new asset');
+    if (fault === 'link') { await rm(join(root, asset)); await symlink('/outside', join(root, asset)); }
+    if (fault === 'missing') await rm(join(root, asset));
+    const given = fault === 'receipt-kind' ? { ...placed, materialization: undefined } : placed;
+    let active = 0, peak = 0;
+    const checked = new Proxy(work, { get(target, key) {
+      if (key === 'read') return async (...args) => { active++; peak = Math.max(peak, active); try { await new Promise(resolve => setImmediate(resolve)); return await work.read(...args); } finally { active--; } };
+      const value = Reflect.get(target, key); return typeof value === 'function' ? value.bind(target) : value;
+    } });
+    if (fault === 'none') { await verifyStagedSourceProject(snapshot, checked, given); assert.ok(peak > 1 && peak <= 32); }
+    else await assert.rejects(verifyStagedSourceProject(snapshot, checked, given));
+    assert.equal(active, 0, 'every physical byte read settles before verification returns');
+  });
 });

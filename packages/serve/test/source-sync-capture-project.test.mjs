@@ -155,3 +155,101 @@ for (const external of [false, true]) test(`checkpoint keeps hook removal applie
   else assert.deepEqual(Buffer.from(after.blobs[after.transforms[0].destination_sha256], "base64"), replacement);
   assert.equal(snapshot.transforms.length, 1, "original source provenance stays immutable");
 });
+
+test("same-name imported skill keys survive checkpoints and an owner edit removes only its selected assets", async t => {
+  const { work } = await fixture(t, "local"), before = baseline();
+  const copied = before.entries.filter(entry => entry.role === "skill").map(entry => ({ ...entry, path: entry.path.replace("skills/source/", "skills/shared/") }));
+  before.entries.push(...copied); before.skills.push({ name: "check", key: "check-shared", path: "skills/shared/check", source: "shared fixture" });
+  before.digest = sourceSnapshotDigest(before);
+  await current(work);
+  await work.write(".agents/skills/check-shared/SKILL.md", "Shared guidance.");
+  await work.write(".agents/skills/check-shared/assets/input.bin", Buffer.from([5, 0, 255]));
+  await work.write(".agents/skills/check-shared/scripts/check.py", "print('checked')\n");
+  await work.write(".agents/skills/check-shared/scripts/__pycache__/check.cpython-312.pyc", "sk-proj-not-a-real-token");
+  const after = await captureProject({ workspace: work, baseline: before, exclude });
+  assert.deepEqual(after.skills, before.skills);
+  assert.deepEqual(bytesOf(after, "skills/source/check/assets/input.bin"), Buffer.from([9, 0, 255]));
+  assert.deepEqual(bytesOf(after, "skills/shared/check/assets/input.bin"), Buffer.from([5, 0, 255]));
+  assert.deepEqual(after.omissions, [{ path: "skills/shared/check/scripts/__pycache__/check.cpython-312.pyc", reason: "python-bytecode" }]);
+  const { projectWithSkillEdits } = await import("../dist/source-sync/skill-edits.js");
+  const edited = projectWithSkillEdits(after, { "check/SKILL.md": "Use assets/input.bin.\n", "check-shared/SKILL.md": "Shared guidance." }, { "check/SKILL.md": "Use assets/input.bin.\n" });
+  assert.deepEqual(edited.skills, [before.skills[0]]);
+  assert.deepEqual(bytesOf(edited, "skills/source/check/assets/input.bin"), Buffer.from([9, 0, 255]));
+  assert.equal(edited.entries.some(entry => entry.path.startsWith("skills/shared/")), false);
+  assert.equal(edited.omissions, undefined);
+});
+
+
+function setupBaseline() {
+  const original = baseline(), entries = original.entries.filter(entry => entry.role !== "project");
+  const referenced = new Set(entries.map(entry => entry.sha256));
+  const value = { ...original, scope: "setup", entries, blobs: Object.fromEntries(Object.entries(original.blobs).filter(([sha]) => referenced.has(sha))) };
+  return { ...value, digest: sourceSnapshotDigest(value) };
+}
+for (const backend of ["local", "archil"]) test(`${backend}: setup scope checkpoints only declared skills while application and Git files remain outside storage`, async t => {
+  const { work } = await fixture(t, backend), before = setupBaseline(); await current(work);
+  await work.write(".git/objects/app-object", "private application history");
+  await work.write(".env", "application credential file");
+  await work.write(".agents/skills/unselected/SKILL.md", "Run-created skill stays outside the approved setup.");
+  const guarded = new Proxy(work, { get(target, key) {
+    if (key === "read") return async (path, options) => { assert.ok(path.startsWith(".agents/skills/check/"), `no application file read: ${path}`); return target.read(path, options); };
+    const value = Reflect.get(target, key); return typeof value === "function" ? value.bind(target) : value;
+  } });
+  const after = await captureProject({ workspace: guarded, baseline: before, exclude: [] });
+  assert.equal(after.scope, "setup"); assert.equal(after.project.git, null);
+  assert.equal(after.entries.some(entry => entry.role === "project"), false);
+  assert.deepEqual(after.instructions, before.instructions); assert.deepEqual(after.skills, before.skills);
+  assert.deepEqual(bytesOf(after, "skills/source/check/assets/input.bin"), Buffer.from([9, 0, 255]));
+  assert.equal(Object.values(after.blobs).some(blob => Buffer.from(blob, "base64").includes(Buffer.from("application"))), false);
+});
+
+test("setup scope owner edits keep new complete skills inside their declared closure and refuse standalone project assets", async () => {
+  const { projectWithSkillEdits } = await import("../dist/source-sync/skill-edits.js");
+  const before = setupBaseline(), files = { "owner/SKILL.md": "Use assets/data.txt.", "owner/assets/data.txt": "Authored companion." };
+  const edited = projectWithSkillEdits(before, {}, files);
+  assert.equal(edited.scope, "setup"); assert.equal(edited.entries.some(entry => entry.role === "project"), false);
+  assert.deepEqual(edited.skills.map(skill => skill.name), ["check", "owner"]);
+  assert.equal(bytesOf(edited, "skills/owner/owner/assets/data.txt").toString(), "Authored companion.");
+  const removed = projectWithSkillEdits(edited, files, {});
+  assert.deepEqual(removed.skills, before.skills);
+  assert.throws(() => projectWithSkillEdits(before, {}, { "orphan/file.txt": "No skill definition." }), error => error.code === "invalid");
+});
+
+for (const backend of ["local", "archil"]) test(`${backend}: seeding and checkpointing an unchanged setup preserves its exact published digest despite generated caches`, async t => {
+  const { work } = await fixture(t, backend), before = setupBaseline();
+  const other = before.entries.filter(entry => entry.role === "skill").map(entry => ({ ...entry, path: entry.path.replace("skills/source/check", "skills/aaa/other") }));
+  before.entries.push(...other); before.skills.push({ name: "zz-other", path: "skills/aaa/other", source: "other skill" });
+  for (const skill of before.skills) for (const suffix of ["", "/assets"]) before.entries.push({ path: skill.path + suffix, role: "skill", type: "directory", mode: 0o755, bytes: 0 });
+  const python = Buffer.from("print('authored')\n"), sha256 = digest(python);
+  before.blobs[sha256] = python.toString("base64"); before.entries.push({ path: "skills/source/check/check.py", role: "skill", type: "file", mode: 0o644, bytes: python.length, sha256 });
+  // FakeArchilDisk rematerializes exec mounts using creation modes; choose source modes it can represent.
+  if (backend === "archil") for (const entry of before.entries) if (entry.role === "skill") entry.mode = (entry.type === "directory" ? 0o777 : 0o666) & ~process.umask();
+  // Empty transform evidence is emitted by the source exporter, and source-path ordering differs from runtime keys.
+  before.transforms = []; before.entries.sort((a, b) => a.path.localeCompare(b.path)); before.digest = sourceSnapshotDigest(before);
+  const root = await mkdtemp(join(tmpdir(), "setup-noop-")); t.after(() => rm(root, { recursive: true, force: true }));
+  await mkdir(join(root, "snapshots")); await mkdir(join(root, "control"));
+  const snapshots = localWorkspace(join(root, "snapshots")), control = localWorkspace(join(root, "control"));
+  await commitSourceSnapshot(snapshots, before);
+  await seedSourceSnapshot({ snapshots, destination: work, control, digest: before.digest, beforeDispatch: true, exclusiveInitialization: true,
+    preparation: { applyModes: async (destination, entries) => {
+      for (const entry of entries) {
+        const changed = await destination.exec(["chmod", entry.mode.toString(8), "--", `./${entry.path}`], { env: { PATH: "/usr/bin:/bin" }, timeoutMs: 1000 });
+        assert.equal(changed.code, 0);
+      }
+    } } });
+  const first = await captureProject({ workspace: work, baseline: before, exclude: [] });
+  assert.deepEqual(first.entries, before.entries, "read-only capture retains exact authored entries and modes");
+  assert.equal(first.digest, before.digest, "read-only execution must not create an unpublished setup checkpoint");
+  await work.write(".agents/skills/check/__pycache__/check.cpython-312.pyc", "generated bytecode");
+  const cached = await captureProject({ workspace: work, baseline: first, exclude: [] });
+  assert.equal(cached.digest, before.digest, "generated cache bookkeeping is not an authored setup edit");
+  const recorded = { ...before, entries: [...before.entries, { path: "skills/source/check/__pycache__", role: "skill", type: "directory", mode: 0o755, bytes: 0 }],
+    omissions: [{ path: "skills/source/check/__pycache__/check.cpython-312.pyc", reason: "python-bytecode" }] };
+  recorded.digest = sourceSnapshotDigest(recorded);
+  await work.remove(".agents/skills/check/__pycache__", { recursive: true });
+  const removedCache = await captureProject({ workspace: work, baseline: recorded, exclude: [] });
+  assert.equal(removedCache.digest, recorded.digest, "removing a cache-only source directory does not change authored setup");
+  await work.write(".agents/skills/check/assets/input.bin", "An authored edit.");
+  const changed = await captureProject({ workspace: work, baseline: cached, exclude: [] });
+  assert.notEqual(changed.digest, before.digest, "authored asset edits remain durable and visible to the storage gate");
+});

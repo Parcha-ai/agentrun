@@ -8,6 +8,7 @@ import { prepareSource, SourcePreparationError } from "./source-sync/prepare.js"
 import { SnapshotError, validateSourceSnapshot } from "./source-sync/snapshots.js";
 import { cliAdoptionResolver } from "./source-sync/adoption.js";
 import { projectPlacement } from "./source-sync/projects.js";
+import { checkedSourcePreparation, sourcePreparationMaterialization } from "./source-sync/preparation-mode.js";
 import { auxiliaryAdmitter } from "./source-sync/auxiliary.js";
 import { openRunPlacement, sourceSnapshotReader } from "./source-sync/workspace.js";
 import { SOURCE_FAILURES, configurationDigest, type SourceFailureCode } from "./source-sync/registry.js";
@@ -269,6 +270,7 @@ import { agentComputerHoldKey } from "./workspace/agent-computer.js";
 import { sdkRunKey } from "./sdk/runs.js";
 import { waitEndedKey } from "./browser-wait-ended.js";
 import { browserHoldKey } from "./browser-hold.js";
+import { sourceMaterializationKey } from "./runner/source-materialization.js";
 import { agentComputerOf, agentComputerView, agentDirName, agentFolder, agentHomeFolder, claimKinds, runFolder, scratchFolder, computerProviderFactories, computerProviderMakers, boxMaxTunnelsOf, computerReadiness, dockerHostAddressesOf, isWorkspaceError, localWorkspace, reconcileAgentComputer, registryHere, runShellOf, serverRunWorkspace, type ShellPlace, storeLedger, type Workspace } from "./workspace/index.js";
 import { keyReader } from "./key-meta.js";
 import { redacted } from "./key-refusal.js";
@@ -2630,13 +2632,16 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
     const revision = { ...prepared.revision, body: { ...(prepared.revision.body as AgenticBody), sourceSync: {
       id: record.id, snapshot: snapshot.digest, project: snapshot.digest, configuration: configurationDigest(prepared.revision.body),
     } } };
-    // This private, unadmitted probe verifies the actual destination's modes, Git and assets before ownership moves.
-    const placed = await sourceProjects.place({ agentId: entry.agent.id, runId: uuidv7(), revision,
-      launch: { input: "", title: "Source preparation", place: resolvePlace((prepared.revision.body as AgenticBody).place as Place | undefined, { mode: "runner" }) } });
+    // This private, unadmitted probe verifies preserved bytes and mode metadata before ownership moves.
+    // A staged synced folder proves its physical modes on the actual computer before native execution.
+    const placed = await checkedSourcePreparation(() => sourceProjects.place({ agentId: entry.agent.id, runId: uuidv7(), revision,
+      launch: { input: "", title: "Source preparation", place: resolvePlace((prepared.revision.body as AgenticBody).place as Place | undefined, { mode: "runner" }) } }));
     await placed?.undo();
   }, agentId => localSources.authorize(agentId));
   const sourceProjects = projectPlacement({ snapshots: agentId => sourceSnapshotReader(store, agentId, sourceWorkspaces),
     hold: ({ agentId }) => beginSourceIO(store, agentId, "placement"),
+    prepare: target => sourcePreparationMaterialization(store, target.revision, target.snapshot, target.launch,
+      { env: sourceWorkspaces.env, sealKey, kinds: claimRegistry(), ...(options.faux ? { keyTable: fauxOf().keyTable } : {}) }),
     destination: target => openRunPlacement(store, target, sourceWorkspaces),
     placeUploads: async ({ runId, launch, workspace }) => {
       const { files, bytesOf } = await uploads.heldFiles(runId, launch.files ?? []);
@@ -2665,7 +2670,7 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
   });
   const startDeps: StartDeps = {
     project: { ...sourceProjects, place: async given => {
-      try { return await sourceProjects.place(given); }
+      try { return await checkedSourcePreparation(() => sourceProjects.place(given)); }
       catch (error) { if (error instanceof SnapshotError) throw new ApiError("agent_not_runnable", error.message); throw error; }
     } },
     // A start while every runner here refused to claim is refused in their words (runner/presence.ts).
@@ -3619,6 +3624,7 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
       await store.settings.remove(sdkRunKey(runId));
       await store.settings.remove(waitEndedKey(runId));
       await store.settings.remove(browserHoldKey(runId));
+      await store.settings.remove(sourceMaterializationKey(runId));
       await store.settings.remove(runDiskKey(runId));
       await store.settings.remove(learningWorkKey(runId));
       await forgetKept("run", runId);
@@ -3880,7 +3886,10 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
     }
     // Claude Code's login as its folders are now, before the checks read env and the offers made with it.
     await loginNow();
-    const shape = { ...shapeOf(revision), place, ...(revision.body.place ? {} : { unnamed: true as const }) };
+    // A moved source's saved place is also its claim's computer. Check the actual folder-mode/provider contract
+    // before project preparation, including source revisions which predate an explicit computer setting.
+    const sourceComputer = revision.kind === "agentic" && sourceSyncOf(revision.body) && !revision.body.computer ? computerOfPlace(place) : undefined;
+    const shape = { ...shapeOf(revision), place, ...(sourceComputer ? { computer: sourceComputer } : {}), ...(revision.body.place ? {} : { unnamed: true as const }) };
     // An agentic revision's MCP tools are checked as its save pinned them (its pin, never the server's listing now), for
     // a server still saved here; a granted tool its pin does not hold is said first, with how to pin it.
     const pin = ((revision as { mcpPin?: unknown }).mcpPin ?? {}) as McpPin;

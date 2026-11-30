@@ -1,4 +1,4 @@
-import { sourceSkillKey } from "../native/source-snapshot-types.js";
+import { sourceSkillKey, sourcePythonCacheSource } from "../native/source-snapshot-types.js";
 // Capture only a managed project's settled durable Workspace. Source authority/configuration never comes from the
 // task's files. The lifecycle holds its strict drain across this entire read and publishes under its claim/CAS.
 import { createHash } from "node:crypto";
@@ -7,7 +7,7 @@ import { secretShapes } from "../learn/secrets.js";
 import { sourceSnapshotDigest, type SourceSnapshot, type SourceSnapshotEntry } from "../native/source-snapshot-types.js";
 import { relativeSegments } from "../workspace/paths.js";
 import type { Workspace } from "../workspace/workspace.js";
-import { SnapshotError, validateSourceSnapshot, type SnapshotLimits } from "./snapshots.js";
+import { SnapshotError, seedEntries, eachSourceEntry, validateSourceSnapshot, type SnapshotLimits } from "./snapshots.js";
 import { ProjectCaptureRefusal, recheckCapture } from "./capture-refusal.js";
 
 export interface ProjectExclusion { readonly path: string; readonly recursive: boolean }
@@ -117,6 +117,39 @@ function sourcePath(snapshot: SourceSnapshot, entry: SourceSnapshotEntry): strin
   return undefined;
 }
 
+/** First materialization checks the whole attached folder, including new skill names and generated files. Unlike a
+ * settled checkpoint, it has no task-authored additions to preserve or cache omissions to project away. */
+export async function verifySetupMaterialization(work: Workspace, snapshot: SourceSnapshot, exclude: readonly ProjectExclusion[], signal?: AbortSignal): Promise<void> {
+  validateSourceSnapshot(snapshot);
+  if (!snapshot.complete || snapshot.scope !== "setup" || snapshot.project.git) throw new SnapshotError("unsafe_resume", "Only a complete setup can verify staged materialization.");
+  const entries = seedEntries(snapshot), expected = new Map(entries.map(entry => [entry.path, entry]));
+  const directories = new Set([""]);
+  for (const path of [...expected.keys(), ...exclude.map(item => item.path)]) {
+    const parts = path.split("/");
+    for (let n = 1; n < parts.length; n++) directories.add(parts.slice(0, n).join("/"));
+  }
+  const before = await inventory(work, exclude, MAX, signal);
+  const observed = new Map(before.map(entry => [entry.path, entry]));
+  for (const entry of before) {
+    const authored = expected.get(entry.path);
+    if (!authored) {
+      if (entry.type !== "directory" || !directories.has(entry.path)) throw new SnapshotError("conflict", "The staged setup contains an unexpected file or directory.");
+    } else if (entry.type !== authored.type || entry.mode !== authored.mode || entry.bytes !== authored.bytes) {
+      throw new SnapshotError("conflict", "The attached setup did not retain its authored file kinds, sizes or modes.");
+    }
+  }
+  for (const entry of entries) if (!observed.has(entry.path)) throw new SnapshotError("conflict", "An authored setup entry is missing from the attached computer.");
+  const checkBytes = async (): Promise<void> => {
+    await eachSourceEntry(entries.filter(entry => entry.type === "file"), async entry => {
+      signal?.throwIfAborted(); const bytes = await work.read(entry.path, { length: entry.bytes + 1 });
+      if (bytes.length !== entry.bytes || hash(bytes) !== entry.sha256) throw new SnapshotError("conflict", "The attached setup bytes do not match its pinned snapshot.");
+    });
+  };
+  await checkBytes();
+  if (!same(before, await inventory(work, exclude, MAX, signal))) throw new SnapshotError("conflict", "The attached setup changed during materialization verification.");
+  await checkBytes(); signal?.throwIfAborted();
+}
+
 /** A complete immutable successor, or a refusal. Original source instructions, tool policy and skill identities
  * remain configuration; current project and authored-skill bytes/modes become the separately pinned project. */
 export async function captureProject(options: ProjectCaptureOptions): Promise<SourceSnapshot> {
@@ -131,8 +164,8 @@ export async function captureProject(options: ProjectCaptureOptions): Promise<So
     const path = sourcePath(baseline, entry);
     if (path !== undefined && excluded(path, options.exclude)) throw new SnapshotError("conflict", "A host-owned exclusion collides with original project content.");
   }
-  const cap = { ...MAX, ...options.limits };
-  const probe = await inventory(work, options.exclude, cap, signal, async rows => new Set(rows.filter(row => row.path === "" || row.path === ".git").map(row => row.path)));
+  const cap = { ...MAX, ...options.limits }, setup = baseline.scope === "setup";
+  const probe = setup ? [] : await inventory(work, options.exclude, cap, signal, async rows => new Set(rows.filter(row => row.path === "" || row.path === ".git").map(row => row.path)));
   const gitEntry = probe.find(entry => entry.path === ".git");
   // Imported skills and explicit owner-authored skill files remain required even when Git ignores .agents/.
   // Named skills keep their whole asset directory; standalone owned companions keep only their exact paths.
@@ -140,6 +173,8 @@ export async function captureProject(options: ProjectCaptureOptions): Promise<So
     .map(entry => entry.path.slice("project/".length));
   const retainedSkills = [...new Set([...baseline.skills.map(skill => `.agents/skills/${sourceSkillKey(skill)}`), ...ownedSkillFiles,
     ...ownedSkillFiles.filter(path => path.endsWith("/SKILL.md") && path !== ".agents/skills/SKILL.md").map(path => path.slice(0, -9))])];
+  const selectSetup: ProjectInventorySelector | undefined = setup ? async rows => new Set(rows.filter(row => row.path === ""
+    || retainedSkills.some(path => contains(path, row.path) || row.type === "directory" && contains(row.path, path))).map(row => row.path)) : undefined;
   let git: ProjectGitCapture | undefined;
   if (gitEntry || baseline.project.git) {
     if (gitEntry?.type !== "directory" || !options.git) throw new ProjectCaptureRefusal("prerequisite", "Git project capture requires a complete safe isolated Git metadata capability.");
@@ -147,8 +182,22 @@ export async function captureProject(options: ProjectCaptureOptions): Promise<So
     for (const path of git.files) portable(path);
     if (git.bundle.length > cap.gitBytes) throw new ProjectCaptureRefusal("limit", "Git history exceeds the project checkpoint limit.");
   }
-  const before = git?.inventory ?? await inventory(work, options.exclude, cap, signal);
-  const selected = (entry: InventoryEntry): boolean => entry.path !== ".git" && (!git || entry.path === "" || git.files.some(path => entry.path === path || entry.type === "directory" && contains(entry.path, path))
+  const before = git?.inventory ?? await inventory(work, options.exclude, cap, signal, selectSetup);
+  const pythonCaches = new Map<string, string>();
+  for (const entry of before) {
+    const source = sourcePythonCacheSource(entry.path), skill = baseline.skills.find(skill => contains(`.agents/skills/${sourceSkillKey(skill)}`, entry.path));
+    if (entry.type === "file" && source && skill && before.some(candidate => candidate.path === source && candidate.type === "file")) {
+      if (options.secretValues?.some(value => value && entry.path.includes(value))) throw new ProjectCaptureRefusal("prerequisite", "A generated cache path contains a held credential.");
+      pythonCaches.set(entry.path, `${skill.path}${entry.path.slice(`.agents/skills/${sourceSkillKey(skill)}`.length)}`);
+    }
+  }
+  // A newly generated cache directory carries no authored asset when all its children are omitted bytecode.
+  // Keep directories that were explicitly captured in the source, including their original permission modes.
+  const cacheDirectories = new Set(before.filter(entry => setup && entry.type === "directory" && entry.path.endsWith("/__pycache__")
+    && !baseline.entries.some(source => sourcePath(baseline, source) === entry.path)
+    && before.some(child => pythonCaches.has(child.path) && contains(entry.path, child.path))
+    && before.filter(child => child.path !== entry.path && contains(entry.path, child.path)).every(child => pythonCaches.has(child.path))).map(entry => entry.path));
+  const selected = (entry: InventoryEntry): boolean => (!setup || retainedSkills.some(path => contains(path, entry.path))) && !cacheDirectories.has(entry.path) && !pythonCaches.has(entry.path) && entry.path !== ".git" && (!git || entry.path === "" || git.files.some(path => entry.path === path || entry.type === "directory" && contains(entry.path, path))
     || retainedSkills.some(path => contains(path, entry.path) || entry.type === "directory" && contains(entry.path, path)));
   const entries = baseline.entries.filter(entry => entry.role === "instruction").map(entry => ({ ...entry }));
   const blobs: Record<string, string> = Object.create(null), observed = new Map<string, string>(); let expanded = 0;
@@ -173,7 +222,7 @@ export async function captureProject(options: ProjectCaptureOptions): Promise<So
     entries.push(target);
   }
   for (const skill of baseline.skills) if (!entries.some(entry => entry.path === `${skill.path}/SKILL.md` && entry.type === "file")) throw new ProjectCaptureRefusal("incomplete", "A required authored skill is missing from the current project.");
-  if (!git && !same(before, await recheckCapture(() => inventory(work, options.exclude, cap, signal)))) throw new SnapshotError("conflict", "Project metadata changed during checkpoint capture.");
+  if (!git && !same(before, await recheckCapture(() => inventory(work, options.exclude, cap, signal, selectSetup)))) throw new SnapshotError("conflict", "Project metadata changed during checkpoint capture.");
   // Backend mount inode/timestamp identities can change between execs. Verify actual bytes instead of treating a
   // fresh mount's inode as a source mutation, or trusting unchanged sizes as proof of unchanged content.
   for (const entry of before.filter(entry => entry.type === "file" && selected(entry))) {
@@ -181,6 +230,18 @@ export async function captureProject(options: ProjectCaptureOptions): Promise<So
     if (body.length !== entry.bytes || hash(body) !== observed.get(entry.path)) throw new SnapshotError("conflict", "Project bytes changed during checkpoint capture.");
   }
   if (git?.verify) await recheckCapture(git.verify);
+  if (setup) {
+    entries.sort((a, b) => a.path.localeCompare(b.path));
+    const original = [...baseline.entries].sort((a, b) => a.path.localeCompare(b.path));
+    const sourceCacheDirectories = new Set(original.filter(entry => entry.type === "directory" && entry.path.endsWith("/__pycache__")
+      && baseline.omissions?.some(item => contains(entry.path, item.path))
+      && !original.some(child => child.path !== entry.path && contains(entry.path, child.path))).map(entry => entry.path));
+    const metadata = (rows: readonly SourceSnapshotEntry[]) => rows.filter(entry => entry.type !== "directory" || !sourceCacheDirectories.has(entry.path)).map(entry => [entry.path, entry.role, entry.type, entry.mode, entry.bytes, entry.sha256 ?? null]);
+    // File hashes/modes and the complete selected directory inventory were rechecked above. Reuse the immutable
+    // publication when authored content is unchanged; generated caches do not create an unbacked managed edit.
+    signal?.throwIfAborted();
+    if (same(metadata(entries), metadata(original))) return baseline;
+  }
   const project = git ? { git: { ...git.metadata, bundle: { sha256: keep(git.bundle), bytes: git.bundle.length } } } : { git: null };
   // Project rewrites have already been applied before dispatch. Their original-source receipts remain in the
   // separately pinned source snapshot; replaying that transform over current managed bytes would be incorrect.
@@ -189,8 +250,11 @@ export async function captureProject(options: ProjectCaptureOptions): Promise<So
   const transforms = baseline.transforms?.filter(transform => transform.path.startsWith("instructions/")
     && entries.some(entry => entry.path === transform.receipt.path && entry.sha256 === transform.receipt.sha256));
   for (const transform of transforms ?? []) blobs[transform.destination_sha256] = baseline.blobs[transform.destination_sha256]!;
-  const { transforms: _transforms, ...original } = baseline;
-  const value = { ...original, entries, blobs, project, ...(transforms?.length ? { transforms } : {}), complete: true, blockers: [] };
+  const { transforms: _transforms, omissions: _omissions, ...original } = baseline;
+  const omissions = [...new Map([...(baseline.omissions ?? []), ...[...pythonCaches.values()].map(path => ({ path, reason: "python-bytecode" as const }))]
+    .filter(item => entries.some(entry => entry.path === sourcePythonCacheSource(item.path) && entry.type === "file"))
+    .map(item => [item.path, item])).values()].sort((a, b) => a.path.localeCompare(b.path));
+  const value = { ...original, entries, blobs, project, ...(transforms?.length ? { transforms } : {}), ...(omissions.length ? { omissions } : {}), complete: true, blockers: [] };
   const result = { ...value, digest: sourceSnapshotDigest(value) };
   signal?.throwIfAborted(); validateCapture(result, options.limits); return result;
 }
