@@ -256,8 +256,18 @@ const outOfReach = (page: Page): boolean => page.cut_bytes !== undefined || page
 function partLine(page: Page, name: string, save?: string): string | undefined {
   const line = placeLine(page, name);
   if (line === undefined || !save || !outOfReach(page)) return line;
-  return `${line} To keep the whole page, save it as a file with ${save} (its url, and a path whose extension names its type, such as page.txt or page.html), then read that file.`;
+  return `${line}${saveWords(save)}`;
 }
+
+/** What an objective's answer (found) says of a page some of which web_fetch can't reach: its chunks are of the part
+ *  read, and the rest was never searched; naming `save` as partLine does. Nothing for a page read whole. */
+function foundLine(page: FoundPage, save?: string): string | undefined {
+  if (!outOfReach(page as unknown as Page)) return undefined;
+  const line = "These chunks are from the start of the page alone: web_fetch didn't read the rest, so it wasn't searched.";
+  return save ? `${line}${saveWords(save)}` : line;
+}
+/** The sentence that names `save`, the run's tool that keeps a URL whole as a file. */
+const saveWords = (save: string) => ` To keep the whole page, save it as a file with ${save} (its url, and a path whose extension names its type, such as page.txt or page.html), then read that file.`;
 
 /** partLine's place, before any word of `save`. */
 function placeLine(page: Page, name: string): string | undefined {
@@ -293,7 +303,7 @@ export function webFetchText(page: WebPage | Page | FoundPage, name: string = "w
   for (const [id, why] of Object.entries(missesOf(page))) {
     if (why) lines.push(`${providerName(id)} gave no page (${why}); ${came}.`);
   }
-  const where = "found" in page ? undefined : partLine(page, name, save);
+  const where = "found" in page ? foundLine(page, save) : partLine(page, name, save);
   if (where) lines.push(where);
   return lines.join("\n");
 }

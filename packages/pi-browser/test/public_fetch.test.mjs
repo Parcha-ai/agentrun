@@ -394,3 +394,22 @@ test("publicCheck refuses exactly the first hops publicFetch refuses, in the sam
   await assert.rejects(publicCheck("http://public.example/", { lookup: stopped.lookup, signal: AbortSignal.abort() }), { name: "AbortError" });
   assert.deepEqual(stopped.looked, []);
 });
+
+test("with cut, a whole U+FFFD the page holds at the cut is kept: only a character the cut splits is left out", async () => {
+  // a, b, U+FFFD (three bytes), z: five bytes end on the whole U+FFFD.
+  const net = network({ answers: { "http://public.example/fffd": () => new Response("ab\uFFFDz", { status: 200, headers: { "content-type": "text/plain; charset=utf-8" } }) } });
+  const answer = await publicFetch("http://public.example/fffd", { ...net, maxBytes: 5, cut: true });
+  assert.deepEqual([answer.body, answer.cut], ["ab\uFFFD", true]);
+});
+
+test("a body refused for its size is never joined: nothing read is copied before the refusal", async (t) => {
+  const concat = Buffer.concat;
+  let joined = 0;
+  t.after(() => { Buffer.concat = concat; });
+  Buffer.concat = (...args) => { joined += 1; return concat(...args); };
+  const body = () => new ReadableStream({ pull(controller) { controller.enqueue(new Uint8Array(1024)); } });
+  const net = network({ answers: { "http://public.example/big.txt": () => new Response(body(), { status: 200, headers: { "content-type": "text/plain" } }) } });
+  await assert.rejects(publicDownload("http://public.example/big.txt", { ...net, maxBytes: 4096 }), refused(/^refused: the file is over 4096 bytes$/));
+  await assert.rejects(publicFetch("http://public.example/big.txt", { ...net, maxBytes: 4096 }), refused(/^refused: the page is over 4096 bytes$/));
+  assert.equal(joined, 0);
+});

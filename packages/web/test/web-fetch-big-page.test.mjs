@@ -7,7 +7,8 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 import { publicFetch } from "@parcha/pi-browser";
-import { createWeb, PAGE_MAX_BYTES, PAGE_READ_MAX_CHARS, webFetchText } from "../dist/index.js";
+import { createWeb, deciderFrom, PAGE_MAX_BYTES, PAGE_READ_MAX_CHARS, webFetchText } from "../dist/index.js";
+import { scoringProvider } from "./fixtures/decide-runs.mjs";
 import { guard } from "./support.mjs";
 
 const MIB = 1024 * 1024;
@@ -107,4 +108,21 @@ test("a page read whole names no save tool, given one or not", async () => {
   const parts = await allParts(web(), "http://public.example/mid", served(mid));
   assert.equal(parts.map((part) => part.text).join(""), mid);
   for (const part of parts) assert.doesNotMatch(webFetchText(part, "web_fetch", "web_save"), /web_save/);
+});
+
+test("an objective's answer for a page cut before it was read says only its start was searched, and names the save tool where given", async () => {
+  const decider = () => deciderFrom(scoringProvider({}).provider, { price: { requestUsd: 0.0002 } });
+  const objective = "the line numbered 00000042";
+  // A body cut at 5 MiB, whose text is still inside paging's reach (three bytes a character, through a lower cap).
+  const small = { ...guard, fetch: (url, options) => publicFetch(url, { ...options, maxBytes: 120_000 }) };
+  const cut = (await createWeb({ order: { search: [], fetch: ["direct"] }, guard: small, decider: decider() }).fetch("http://public.example/euros", { lookup, fetchImpl: served("€".repeat(3 * MIB)), objective })).answer;
+  assert.ok(Array.isArray(cut.found), JSON.stringify(cut).slice(0, 300));
+  assert.equal(cut.cut_bytes, PAGE_MAX_BYTES);
+  const line = "These chunks are from the start of the page alone: web_fetch didn't read the rest, so it wasn't searched.";
+  assert.equal(lastLine(webFetchText(cut)), line);
+  assert.equal(lastLine(webFetchText(cut, "web_fetch", "web_save")), `${line} To keep the whole page, save it as a file with web_save (its url, and a path whose extension names its type, such as page.txt or page.html), then read that file.`);
+  // A page read whole: its found answer says nothing more, given a save tool or not.
+  const whole = (await createWeb({ order: { search: [], fetch: ["direct"] }, guard, decider: decider() }).fetch("http://public.example/mid", { lookup, fetchImpl: served(lines(120_000)), objective })).answer;
+  assert.ok(Array.isArray(whole.found));
+  assert.equal(webFetchText(whole, "web_fetch", "web_save").split("\n").length, 1);
 });

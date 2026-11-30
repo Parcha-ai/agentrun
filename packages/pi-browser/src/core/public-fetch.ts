@@ -134,11 +134,12 @@ function bomEncoding(bytes: Uint8Array): string | undefined {
 
 /** A text page's `bytes` as text, decoded as a browser decodes it: by its byte order mark, else its Content-Type's
  *  `charset`, else (an HTML page) its <meta> charset in the first 1024 bytes, else UTF-8. A label no encoding goes by is
- *  passed over for the next. The mark itself is not kept. Bytes the charset cannot read become U+FFFD. */
-function pageText(bytes: Uint8Array, contentType: string): string {
+ *  passed over for the next. The mark itself is not kept. Bytes the charset cannot read become U+FFFD. Of a body `cut`
+ *  short, a character the cut splits is left out, never decoded as U+FFFD: the decoder is not flushed at the end. */
+function pageText(bytes: Uint8Array, contentType: string, cut = false): string {
   const bom = bomEncoding(bytes);
   const decoder = (bom ? new TextDecoder(bom) : undefined) ?? decoderFor(charsetParam(contentType), false) ?? (HTML_TYPE.test(contentType) ? metaDecoder(bytes) : undefined) ?? new TextDecoder("utf-8");
-  return decoder.decode(bytes);
+  return cut ? decoder.decode(bytes, { stream: true }) : decoder.decode(bytes);
 }
 
 /** The answer that ended the redirects, as `publicDownload` gives it: its URL, status and type, and its bytes when it is a
@@ -233,13 +234,20 @@ const nextChunk = (reader: ReadableStreamDefaultReader<Uint8Array>, signal?: Abo
  *  `signal`, each read also ends at the signal's abort, with its reason. The chunks are kept and joined at the end, so a
  *  body peaks at about twice its size in memory: readStated is the path for a body whose length is stated. */
 async function readCapped(body: ReadableStream<Uint8Array>, maxBytes: number, over: string, signal?: AbortSignal): Promise<Buffer> {
-  const { bytes, cut } = await readUpTo(body, maxBytes, signal);
-  if (cut) throw refusedError(over);
-  return bytes;
+  const chunks: Uint8Array[] = [];
+  let size = 0;
+  for (const reader = body.getReader(); ; ) {
+    const { done, value } = await nextChunk(reader, signal);
+    if (done) break;
+    // Refused as it passes the cap, before anything read is joined: a refused body is never copied.
+    if ((size += value.length) > maxBytes) { await reader.cancel(); throw refusedError(over); }
+    chunks.push(value);
+  }
+  return Buffer.concat(chunks);
 }
 
 /** `body`'s first `maxBytes`, and whether it went on past them (`cut`): read until it ends or passes them, then the rest
- *  cancelled unread. `signal` as readCapped's. */
+ *  cancelled unread (publicFetch's `cut`; readCapped refuses instead). `signal` as readCapped's. */
 async function readUpTo(body: ReadableStream<Uint8Array>, maxBytes: number, signal?: AbortSignal): Promise<{ bytes: Buffer; cut: boolean }> {
   const chunks: Uint8Array[] = [];
   let size = 0;
@@ -308,8 +316,7 @@ export async function publicFetch(url: string, options: PublicFetchOptions & { c
     if (options.cut) {
       const { bytes, cut } = await readUpTo(res.body, maxBytes);
       if (!cut) return { url: target.href, status: res.status, contentType, body: pageText(bytes, contentType) };
-      // The cut may split a character: its bytes decode to one U+FFFD at the end, which is not the page's.
-      return { url: target.href, status: res.status, contentType, body: pageText(bytes, contentType).replace(/\uFFFD$/, ""), cut: true };
+      return { url: target.href, status: res.status, contentType, body: pageText(bytes, contentType, true), cut: true };
     }
     const body = await readCapped(res.body, maxBytes, `refused: the page is over ${maxBytes === PUBLIC_MAX_BYTES ? "5 MiB" : `${maxBytes} bytes`}`);
     return { url: target.href, status: res.status, contentType, body: pageText(body, contentType) };
