@@ -130,6 +130,24 @@ token to that same scope. A changed digest advances the revision even when runti
 New runs cannot select an older revision to restore deselected operations. Already admitted runs retain
 their immutable scope. None of these edits replace captured instructions, skills or source settings.
 
+A copied Codex setup can omit supported native capabilities at the destination without reading the source
+machine again. Check `capabilities.source_deployment.destination_native_exclusions`, then send
+`PUT /v2/agents/:id/source/native-exclusions` with the reviewed `snapshot`, current `revision` and
+`native_exclusions: ["subagents"]`. An explicit empty array clears this choice; no other capability is
+accepted. The endpoint preserves all source connection choices, catalogue grants and repository bindings.
+It requires a complete setup and refuses a changed source, revision, stale selection or active run.
+Draft changes advance the revision without moving the agent. A moved setup uses ordinary destination
+reconciliation, which can refuse clearing an omission that its harness cannot support.
+
+The accepted omission is visible in `tool_selection.native_exclusions` and belongs to that snapshot only.
+Ordinary tool-selection saves preserve it for the same snapshot; a new source snapshot needs fresh consent.
+The selection digest pins this choice into the managed revision and run admission. Readiness and preparation
+use the same effective native capability mapping; all remaining native permissions and connection checks
+still apply. The managed Codex adapter disables both generations of native subagents in its private config.
+Materialization continues to verify and place the original captured skill bytes, assets and modes, with no
+new source manifest, source-file edit or recapture. After an uncertain write response, read source status
+and review the accepted snapshot, revision and omission before continuing; do not automatically repeat it.
+
 MCP resources use the same destination account, revision pin and permission checks as tools. Servers that advertise
 resources expose **List resources**, **List resource templates** and **Read resource** operations where the source
 allows them. Managed AgentRun supports resource-only servers. The native acceptance checks cover a tools-capable

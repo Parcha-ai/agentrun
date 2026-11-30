@@ -2,6 +2,11 @@
 
 ## Unreleased
 
+## 0.1.0-beta.76 (2026-11-30)
+
+- A Vercel Sandbox upload no longer fails when its command exits before stdin is closed. The upload's command stops reading once it has every byte, so Vercel can answer the close with `404 command_not_found_or_exited`; the provider now reads that answer as stdin already ended. Any other refusal of a close still fails. <!-- changes/vercel-stdin-close-after-exit.md -->
+- The Deploy on Railway button now deploys the republished template, `agentrun-2`, which sets `RAILWAY_DEPLOYMENT_DRAINING_SECONDS` to 45 itself. A project made from it needs no variable set by hand after the deploy: a redeploy waits out the runner's stop and a ChatGPT renewal. A project made earlier from `agentrun-1` keeps its own variables; set `RAILWAY_DEPLOYMENT_DRAINING_SECONDS` to `45` in its Variables and redeploy. <!-- changes/railway-template-draining.md -->
+
 ## 0.1.0-beta.75 (2026-11-30)
 
 - A page web_fetch can't read whole now gives the agent its start and a way to the rest. A page whose body is over 5 MiB, fetched directly, used to answer `refused: the page is over 5 MiB` with no text at all; it now answers its first 5 MiB as the page's start, `cut_bytes` on every part, and the last part's line says the rest wasn't read. A page's text past the first 1,000,000 characters is still out of paging's reach, and every part that shows it now says so. An answer to an `objective` for such a page says its chunks are from the page's start alone. Of each, on a run granted `web_save`, the line tells the agent to save the page whole as a file with it and read that file. `publicFetch` takes `cut: true` for this; without it, and in `publicDownload` (web_save's), a body over the cap is refused as before. `webFetchText` takes the save tool's name as an optional third argument. <!-- changes/web-fetch-big-page.md -->

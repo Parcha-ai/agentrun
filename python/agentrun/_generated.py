@@ -1461,6 +1461,30 @@ __all__ = [
     "SetSourceHarnessCredentialResponseToolSelection",
     "SetSourceHarnessCredentialResponseToolSelectionSourceToolsItem",
     "SetSourceHarnessCredentialResponseToolSelectionSourceToolsItemAvailableToolsItem",
+    "SetSourceNativeExclusionsBody",
+    "SetSourceNativeExclusionsResponse",
+    "SetSourceNativeExclusionsResponseBlockersItem",
+    "SetSourceNativeExclusionsResponseConnection",
+    "SetSourceNativeExclusionsResponseExclusionsItem1",
+    "SetSourceNativeExclusionsResponseExclusionsItem2",
+    "SetSourceNativeExclusionsResponseHarnessCredential",
+    "SetSourceNativeExclusionsResponseHarnessCredentialVerification",
+    "SetSourceNativeExclusionsResponseProjectIssuesItem1",
+    "SetSourceNativeExclusionsResponseProjectIssuesItem2",
+    "SetSourceNativeExclusionsResponseProjectReview",
+    "SetSourceNativeExclusionsResponseProjectReviewLastReview",
+    "SetSourceNativeExclusionsResponseProjectReviewLastReviewReceiptsItem1",
+    "SetSourceNativeExclusionsResponseProjectReviewLastReviewReceiptsItem2",
+    "SetSourceNativeExclusionsResponseProjectReviewReceiptsItem1",
+    "SetSourceNativeExclusionsResponseProjectReviewReceiptsItem2",
+    "SetSourceNativeExclusionsResponseRepository",
+    "SetSourceNativeExclusionsResponseToolConnectionsItem",
+    "SetSourceNativeExclusionsResponseToolConnectionsItemCandidatesItem",
+    "SetSourceNativeExclusionsResponseToolConnectionsItemRequirement",
+    "SetSourceNativeExclusionsResponseToolConnectionsItemRequirementSelection",
+    "SetSourceNativeExclusionsResponseToolSelection",
+    "SetSourceNativeExclusionsResponseToolSelectionSourceToolsItem",
+    "SetSourceNativeExclusionsResponseToolSelectionSourceToolsItemAvailableToolsItem",
     "SetSourceSyncBody",
     "SetSourceSyncResponse",
     "SetSourceSyncResponseBlockersItem",
@@ -1870,6 +1894,7 @@ class _BindSourceHarnessAccountResponseToolSelectionRequired(TypedDict):
 
 
 class BindSourceHarnessAccountResponseToolSelection(_BindSourceHarnessAccountResponseToolSelectionRequired, total=False):
+    native_exclusions: list[Literal["subagents"]]
     catalog_digest: str
 
 
@@ -2116,6 +2141,7 @@ class _BindSourceRepositoryResponseToolSelectionRequired(TypedDict):
 
 
 class BindSourceRepositoryResponseToolSelection(_BindSourceRepositoryResponseToolSelectionRequired, total=False):
+    native_exclusions: list[Literal["subagents"]]
     catalog_digest: str
 
 
@@ -2354,6 +2380,7 @@ class _BindSourceToolResponseToolSelectionRequired(TypedDict):
 
 
 class BindSourceToolResponseToolSelection(_BindSourceToolResponseToolSelectionRequired, total=False):
+    native_exclusions: list[Literal["subagents"]]
     catalog_digest: str
 
 
@@ -3861,6 +3888,7 @@ class _GetSourceHarnessCredentialResponseToolSelectionRequired(TypedDict):
 
 
 class GetSourceHarnessCredentialResponseToolSelection(_GetSourceHarnessCredentialResponseToolSelectionRequired, total=False):
+    native_exclusions: list[Literal["subagents"]]
     catalog_digest: str
 
 
@@ -4083,6 +4111,7 @@ class _GetSourceSyncResponseToolSelectionRequired(TypedDict):
 
 
 class GetSourceSyncResponseToolSelection(_GetSourceSyncResponseToolSelectionRequired, total=False):
+    native_exclusions: list[Literal["subagents"]]
     catalog_digest: str
 
 
@@ -4808,6 +4837,7 @@ class _MoveSourceAgentResponseSourceToolSelectionRequired(TypedDict):
 
 
 class MoveSourceAgentResponseSourceToolSelection(_MoveSourceAgentResponseSourceToolSelectionRequired, total=False):
+    native_exclusions: list[Literal["subagents"]]
     catalog_digest: str
 
 
@@ -5070,6 +5100,7 @@ class _ResolveSourceSyncResponseSourceToolSelectionRequired(TypedDict):
 
 
 class ResolveSourceSyncResponseSourceToolSelection(_ResolveSourceSyncResponseSourceToolSelectionRequired, total=False):
+    native_exclusions: list[Literal["subagents"]]
     catalog_digest: str
 
 
@@ -5336,6 +5367,7 @@ class _ReviewSourceProjectResponseToolSelectionRequired(TypedDict):
 
 
 class ReviewSourceProjectResponseToolSelection(_ReviewSourceProjectResponseToolSelectionRequired, total=False):
+    native_exclusions: list[Literal["subagents"]]
     catalog_digest: str
 
 
@@ -5621,6 +5653,7 @@ class _RevokeSourceHarnessCredentialResponseToolSelectionRequired(TypedDict):
 
 
 class RevokeSourceHarnessCredentialResponseToolSelection(_RevokeSourceHarnessCredentialResponseToolSelectionRequired, total=False):
+    native_exclusions: list[Literal["subagents"]]
     catalog_digest: str
 
 
@@ -6331,6 +6364,7 @@ class _SetSourceHarnessCredentialResponseToolSelectionRequired(TypedDict):
 
 
 class SetSourceHarnessCredentialResponseToolSelection(_SetSourceHarnessCredentialResponseToolSelectionRequired, total=False):
+    native_exclusions: list[Literal["subagents"]]
     catalog_digest: str
 
 
@@ -6446,6 +6480,235 @@ class SetSourceHarnessCredentialResponseToolConnectionsItemCandidatesItem(TypedD
     auth: str
 
 
+class SetSourceNativeExclusionsBody(TypedDict):
+    snapshot: str
+    revision: str
+    native_exclusions: list[Literal["subagents"]]
+
+
+class _SetSourceNativeExclusionsResponseRequired(TypedDict):
+    enabled: bool
+    moved: bool
+    state: Literal["needs_connection", "paused", "syncing", "needs_attention", "ready", "moved", "conflict"]
+    blockers: list[SetSourceNativeExclusionsResponseBlockersItem]
+
+
+class SetSourceNativeExclusionsResponse(_SetSourceNativeExclusionsResponseRequired, total=False):
+    project_review: SetSourceNativeExclusionsResponseProjectReview
+    harness_credential: SetSourceNativeExclusionsResponseHarnessCredential
+    tool_selection: SetSourceNativeExclusionsResponseToolSelection
+    repository: SetSourceNativeExclusionsResponseRepository
+    project_issues: list[SetSourceNativeExclusionsResponseProjectIssuesItem1 | SetSourceNativeExclusionsResponseProjectIssuesItem2]
+    snapshot: str
+    scope: Literal["setup", "project"]
+    exclusions: list[SetSourceNativeExclusionsResponseExclusionsItem1 | SetSourceNativeExclusionsResponseExclusionsItem2]
+    current_snapshot: str
+    current_project: str
+    connection: SetSourceNativeExclusionsResponseConnection
+    files: int
+    bytes: int
+    skills: int
+    tools: int
+    tool_connections: list[SetSourceNativeExclusionsResponseToolConnectionsItem]
+
+
+class _SetSourceNativeExclusionsResponseProjectReviewRequired(TypedDict):
+    snapshot: str
+    revision: str
+    current_project: str
+    receipts: list[SetSourceNativeExclusionsResponseProjectReviewReceiptsItem1 | SetSourceNativeExclusionsResponseProjectReviewReceiptsItem2]
+    version: Literal[1]
+    can_continue: bool
+
+
+class SetSourceNativeExclusionsResponseProjectReview(_SetSourceNativeExclusionsResponseProjectReviewRequired, total=False):
+    request_id: str
+    last_review: SetSourceNativeExclusionsResponseProjectReviewLastReview
+
+
+class SetSourceNativeExclusionsResponseProjectReviewReceiptsItem1(TypedDict):
+    run_id: str
+    entry_id: int
+
+
+class SetSourceNativeExclusionsResponseProjectReviewReceiptsItem2(TypedDict):
+    run_id: str
+    entry_id: None
+    attempt_epoch: int
+
+
+class SetSourceNativeExclusionsResponseProjectReviewLastReview(TypedDict):
+    snapshot: str
+    revision: str
+    current_project: str
+    receipts: list[SetSourceNativeExclusionsResponseProjectReviewLastReviewReceiptsItem1 | SetSourceNativeExclusionsResponseProjectReviewLastReviewReceiptsItem2]
+    request_id: str
+
+
+class SetSourceNativeExclusionsResponseProjectReviewLastReviewReceiptsItem1(TypedDict):
+    run_id: str
+    entry_id: int
+
+
+class SetSourceNativeExclusionsResponseProjectReviewLastReviewReceiptsItem2(TypedDict):
+    run_id: str
+    entry_id: None
+    attempt_epoch: int
+
+
+class _SetSourceNativeExclusionsResponseHarnessCredentialRequired(TypedDict):
+    version: Literal[1]
+    runtime: Literal["cursor", "antigravity"]
+    billing: Literal["external_provider"]
+    state: Literal["missing", "configured", "revoked", "requires_reentry", "unavailable"]
+    binding_id: str | None
+    generation: int | None
+    revision: str
+
+
+class SetSourceNativeExclusionsResponseHarnessCredential(_SetSourceNativeExclusionsResponseHarnessCredentialRequired, total=False):
+    request_id: str
+    reason: str
+    account_id: str
+    account_generation: int
+    workspace_id: str
+    label: str
+    verification: SetSourceNativeExclusionsResponseHarnessCredentialVerification
+
+
+class _SetSourceNativeExclusionsResponseHarnessCredentialVerificationRequired(TypedDict):
+    request_id: str
+    state: Literal["pending", "passed", "failed"]
+
+
+class SetSourceNativeExclusionsResponseHarnessCredentialVerification(_SetSourceNativeExclusionsResponseHarnessCredentialVerificationRequired, total=False):
+    reason: str
+
+
+class _SetSourceNativeExclusionsResponseToolSelectionRequired(TypedDict):
+    snapshot: str
+    revision: str
+    source_tools: list[SetSourceNativeExclusionsResponseToolSelectionSourceToolsItem]
+    added_tools: list[str]
+
+
+class SetSourceNativeExclusionsResponseToolSelection(_SetSourceNativeExclusionsResponseToolSelectionRequired, total=False):
+    native_exclusions: list[Literal["subagents"]]
+    catalog_digest: str
+
+
+class _SetSourceNativeExclusionsResponseToolSelectionSourceToolsItemRequired(TypedDict):
+    name: str
+    selected: bool
+
+
+class SetSourceNativeExclusionsResponseToolSelectionSourceToolsItem(_SetSourceNativeExclusionsResponseToolSelectionSourceToolsItemRequired, total=False):
+    tools: list[str]
+    available_tools: list[SetSourceNativeExclusionsResponseToolSelectionSourceToolsItemAvailableToolsItem]
+
+
+class _SetSourceNativeExclusionsResponseToolSelectionSourceToolsItemAvailableToolsItemRequired(TypedDict):
+    name: str
+
+
+class SetSourceNativeExclusionsResponseToolSelectionSourceToolsItemAvailableToolsItem(_SetSourceNativeExclusionsResponseToolSelectionSourceToolsItemAvailableToolsItemRequired, total=False):
+    description: str
+
+
+class _SetSourceNativeExclusionsResponseRepositoryRequired(TypedDict):
+    provider: Literal["github"]
+    access: Literal["read"]
+    state: Literal["pending", "ready", "needs_attention"]
+
+
+class SetSourceNativeExclusionsResponseRepository(_SetSourceNativeExclusionsResponseRepositoryRequired, total=False):
+    server: str
+    owner: str
+    repo: str
+    ref: str
+
+
+class _SetSourceNativeExclusionsResponseProjectIssuesItem1Required(TypedDict):
+    run_id: str
+    entry_id: int
+    status: Literal["pending", "conflict", "uncertain"]
+
+
+class SetSourceNativeExclusionsResponseProjectIssuesItem1(_SetSourceNativeExclusionsResponseProjectIssuesItem1Required, total=False):
+    reason: str
+
+
+class _SetSourceNativeExclusionsResponseProjectIssuesItem2Required(TypedDict):
+    run_id: str
+    entry_id: None
+    attempt_epoch: int
+    status: Literal["pending", "conflict", "uncertain"]
+
+
+class SetSourceNativeExclusionsResponseProjectIssuesItem2(_SetSourceNativeExclusionsResponseProjectIssuesItem2Required, total=False):
+    reason: str
+
+
+class _SetSourceNativeExclusionsResponseBlockersItemRequired(TypedDict):
+    code: str
+    message: str
+
+
+class SetSourceNativeExclusionsResponseBlockersItem(_SetSourceNativeExclusionsResponseBlockersItemRequired, total=False):
+    path: str
+
+
+class SetSourceNativeExclusionsResponseExclusionsItem1(TypedDict):
+    kind: Literal["native", "tool"]
+    name: str
+
+
+class SetSourceNativeExclusionsResponseExclusionsItem2(TypedDict):
+    kind: Literal["skill"]
+    name: str
+    source: str
+
+
+class SetSourceNativeExclusionsResponseConnection(TypedDict):
+    connector_id: str
+    target_id: str
+
+
+class _SetSourceNativeExclusionsResponseToolConnectionsItemRequired(TypedDict):
+    name: str
+    ready: bool
+    candidates: list[SetSourceNativeExclusionsResponseToolConnectionsItemCandidatesItem]
+
+
+class SetSourceNativeExclusionsResponseToolConnectionsItem(_SetSourceNativeExclusionsResponseToolConnectionsItemRequired, total=False):
+    requirement: SetSourceNativeExclusionsResponseToolConnectionsItemRequirement
+    requirement_digest: str
+    selected: str
+
+
+class _SetSourceNativeExclusionsResponseToolConnectionsItemRequirementRequired(TypedDict):
+    name: str
+    transport: Literal["http", "stdio"]
+    credentials: list[str]
+
+
+class SetSourceNativeExclusionsResponseToolConnectionsItemRequirement(_SetSourceNativeExclusionsResponseToolConnectionsItemRequirementRequired, total=False):
+    url: str
+    selection: SetSourceNativeExclusionsResponseToolConnectionsItemRequirementSelection
+    resources: list[Literal["list", "templates", "read"]]
+
+
+class SetSourceNativeExclusionsResponseToolConnectionsItemRequirementSelection(TypedDict):
+    dialect: Literal["exact", "claude"]
+    allow: list[str] | None
+    deny: list[str]
+
+
+class SetSourceNativeExclusionsResponseToolConnectionsItemCandidatesItem(TypedDict):
+    name: str
+    auth: str
+
+
 class SetSourceSyncBody(TypedDict):
     enabled: bool
 
@@ -6557,6 +6820,7 @@ class _SetSourceSyncResponseToolSelectionRequired(TypedDict):
 
 
 class SetSourceSyncResponseToolSelection(_SetSourceSyncResponseToolSelectionRequired, total=False):
+    native_exclusions: list[Literal["subagents"]]
     catalog_digest: str
 
 
@@ -6799,6 +7063,7 @@ class _SetSourceToolSelectionResponseToolSelectionRequired(TypedDict):
 
 
 class SetSourceToolSelectionResponseToolSelection(_SetSourceToolSelectionResponseToolSelectionRequired, total=False):
+    native_exclusions: list[Literal["subagents"]]
     catalog_digest: str
 
 
@@ -7033,6 +7298,7 @@ class _UnbindSourceHarnessAccountResponseToolSelectionRequired(TypedDict):
 
 
 class UnbindSourceHarnessAccountResponseToolSelection(_UnbindSourceHarnessAccountResponseToolSelectionRequired, total=False):
+    native_exclusions: list[Literal["subagents"]]
     catalog_digest: str
 
 
@@ -7393,6 +7659,7 @@ class _VerifySourceHarnessCredentialResponseToolSelectionRequired(TypedDict):
 
 
 class VerifySourceHarnessCredentialResponseToolSelection(_VerifySourceHarnessCredentialResponseToolSelectionRequired, total=False):
+    native_exclusions: list[Literal["subagents"]]
     catalog_digest: str
 
 
@@ -13032,6 +13299,7 @@ class CapabilitiesSourceDeployment(_CapabilitiesSourceDeploymentRequired, total=
     tool_selection: Literal[1]
     setup_restore: Literal[1]
     native_exclusions: list[Literal["apps", "plugins", "image_generation", "cloud_skills", "goals", "web_search", "subagents"]]
+    destination_native_exclusions: list[Literal["subagents"]]
     repository: CapabilitiesSourceDeploymentRepository
 
 
@@ -16165,6 +16433,7 @@ OPERATIONS: dict[str, Operation] = {
     "listRuns": Operation(method="GET", path="/agents/{agent_id}/runs", path_params=("agent_id",), multi_segment=(), query=("limit", "cursor", "status", "scope", "label"), headers=(), body=None, answer="json", secret=False, public_fields=(), tagged=False),
     "setNativeProviderAccount": Operation(method="PUT", path="/native-provider/accounts/{account_id}", path_params=("account_id",), multi_segment=(), query=(), headers=(), body=OperationBody(required=True, types=("application/json",)), answer="json", secret=True, public_fields=("workspace_id", "runtime", "label", "request_id"), tagged=False),
     "setSourceHarnessCredential": Operation(method="PUT", path="/agents/{agent_id}/source/harness-credential", path_params=("agent_id",), multi_segment=(), query=(), headers=(), body=OperationBody(required=True, types=("application/json",)), answer="json", secret=True, public_fields=("snapshot", "revision", "expected_binding_id", "request_id"), tagged=False),
+    "setSourceNativeExclusions": Operation(method="PUT", path="/agents/{agent_id}/source/native-exclusions", path_params=("agent_id",), multi_segment=(), query=(), headers=(), body=OperationBody(required=True, types=("application/json",)), answer="json", secret=False, public_fields=(), tagged=False),
     "setSourceSync": Operation(method="PATCH", path="/agents/{agent_id}/source", path_params=("agent_id",), multi_segment=(), query=(), headers=(), body=OperationBody(required=True, types=("application/json",)), answer="json", secret=False, public_fields=(), tagged=False),
     "setSourceToolSelection": Operation(method="PUT", path="/agents/{agent_id}/source/tool-selection", path_params=("agent_id",), multi_segment=(), query=(), headers=(), body=OperationBody(required=True, types=("application/json",)), answer="json", secret=False, public_fields=(), tagged=False),
     "unarchiveAgent": Operation(method="POST", path="/agents/{agent_id}/unarchive", path_params=("agent_id",), multi_segment=(), query=(), headers=(), body=None, answer="json", secret=False, public_fields=(), tagged=False),
@@ -16496,6 +16765,10 @@ class AgentsResource(Group):
     def set_source_harness_credential(self, agent_id: str, body: SetSourceHarnessCredentialBody, *, timeout: float | None = None) -> SetSourceHarnessCredentialResponse:
         """Save a write-only native key with separate provider billing consent; does not verify or run the model (PUT /agents/{agent_id}/source/harness-credential). Its body's string values are secrets: each copy is cut from the answer, and a refusal keeps only its code."""
         return self._call("setSourceHarnessCredential", (agent_id,), body, None, timeout=timeout)
+
+    def set_source_native_exclusions(self, agent_id: str, body: SetSourceNativeExclusionsBody, *, timeout: float | None = None) -> SetSourceNativeExclusionsResponse:
+        """Omit explicitly selected native capabilities at the destination without recapturing source files (PUT /agents/{agent_id}/source/native-exclusions)."""
+        return self._call("setSourceNativeExclusions", (agent_id,), body, None, timeout=timeout)
 
     def set_source_sync(self, agent_id: str, body: SetSourceSyncBody, *, timeout: float | None = None) -> SetSourceSyncResponse:
         """Enable or pause this agent’s source sync (PATCH /agents/{agent_id}/source)."""

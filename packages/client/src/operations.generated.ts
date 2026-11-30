@@ -1374,6 +1374,7 @@ export type Capabilities = {
     runtimes: Array<"claude-code" | "codex" | "pi">;
     scopes: Array<"setup">;
     native_exclusions?: Array<"apps" | "plugins" | "image_generation" | "cloud_skills" | "goals" | "web_search" | "subagents">;
+    destination_native_exclusions?: Array<"subagents">;
     repository?: {
       version: 1;
       provider: "github";
@@ -1648,6 +1649,7 @@ export type BindSourceHarnessAccountResponse = {
     };
   };
   tool_selection?: {
+    native_exclusions?: Array<"subagents">;
     catalog_digest?: string;
     snapshot: string;
     revision: string;
@@ -1804,6 +1806,7 @@ export type BindSourceRepositoryResponse = {
     };
   };
   tool_selection?: {
+    native_exclusions?: Array<"subagents">;
     catalog_digest?: string;
     snapshot: string;
     revision: string;
@@ -1954,6 +1957,7 @@ export type BindSourceToolResponse = {
     };
   };
   tool_selection?: {
+    native_exclusions?: Array<"subagents">;
     catalog_digest?: string;
     snapshot: string;
     revision: string;
@@ -2369,6 +2373,7 @@ export type GetSourceHarnessCredentialResponse = {
     };
   };
   tool_selection?: {
+    native_exclusions?: Array<"subagents">;
     catalog_digest?: string;
     snapshot: string;
     revision: string;
@@ -2509,6 +2514,7 @@ export type GetSourceSyncResponse = {
     };
   };
   tool_selection?: {
+    native_exclusions?: Array<"subagents">;
     catalog_digest?: string;
     snapshot: string;
     revision: string;
@@ -3016,6 +3022,7 @@ export type MoveSourceAgentResponse = {
       };
     };
     tool_selection?: {
+      native_exclusions?: Array<"subagents">;
       catalog_digest?: string;
       snapshot: string;
       revision: string;
@@ -3186,6 +3193,7 @@ export type ResolveSourceSyncResponse = {
       };
     };
     tool_selection?: {
+      native_exclusions?: Array<"subagents">;
       catalog_digest?: string;
       snapshot: string;
       revision: string;
@@ -3360,6 +3368,7 @@ export type ReviewSourceProjectResponse = {
     };
   };
   tool_selection?: {
+    native_exclusions?: Array<"subagents">;
     catalog_digest?: string;
     snapshot: string;
     revision: string;
@@ -3550,6 +3559,7 @@ export type RevokeSourceHarnessCredentialResponse = {
     };
   };
   tool_selection?: {
+    native_exclusions?: Array<"subagents">;
     catalog_digest?: string;
     snapshot: string;
     revision: string;
@@ -3755,6 +3765,153 @@ export type SetSourceHarnessCredentialResponse = {
     };
   };
   tool_selection?: {
+    native_exclusions?: Array<"subagents">;
+    catalog_digest?: string;
+    snapshot: string;
+    revision: string;
+    source_tools: Array<{
+      name: string;
+      selected: boolean;
+      tools?: Array<string>;
+      available_tools?: Array<{
+        name: string;
+        description?: string;
+      }>;
+    }>;
+    added_tools: Array<string>;
+  };
+  repository?: {
+    provider: "github";
+    access: "read";
+    state: "pending" | "ready" | "needs_attention";
+    server?: string;
+    owner?: string;
+    repo?: string;
+    ref?: string;
+  };
+  project_issues?: Array<{
+    run_id: string;
+    entry_id: number;
+    status: "pending" | "conflict" | "uncertain";
+    reason?: string;
+  } | {
+    run_id: string;
+    entry_id: null;
+    attempt_epoch: number;
+    status: "pending" | "conflict" | "uncertain";
+    reason?: string;
+  }>;
+  enabled: boolean;
+  moved: boolean;
+  state: "needs_connection" | "paused" | "syncing" | "needs_attention" | "ready" | "moved" | "conflict";
+  blockers: Array<{
+    code: string;
+    message: string;
+    path?: string;
+  }>;
+  snapshot?: string;
+  scope?: "setup" | "project";
+  exclusions?: Array<{
+    kind: "native" | "tool";
+    name: string;
+  } | {
+    kind: "skill";
+    name: string;
+    source: string;
+  }>;
+  current_snapshot?: string;
+  current_project?: string;
+  connection?: {
+    connector_id: string;
+    target_id: string;
+  };
+  files?: number;
+  bytes?: number;
+  skills?: number;
+  tools?: number;
+  tool_connections?: Array<{
+    name: string;
+    requirement?: {
+      name: string;
+      transport: "http" | "stdio";
+      url?: string;
+      credentials: Array<string>;
+      selection?: {
+        dialect: "exact" | "claude";
+        allow: Array<string> | null;
+        deny: Array<string>;
+      };
+      resources?: Array<"list" | "templates" | "read">;
+    };
+    requirement_digest?: string;
+    ready: boolean;
+    selected?: string;
+    candidates: Array<{
+      name: string;
+      auth: string;
+    }>;
+  }>;
+};
+
+/** Omit explicitly selected native capabilities at the destination without recapturing source files (PUT /agents/{agent_id}/source/native-exclusions). */
+export type SetSourceNativeExclusionsBody = {
+  snapshot: string;
+  revision: string;
+  native_exclusions: Array<"subagents">;
+};
+export type SetSourceNativeExclusionsResponse = {
+  project_review?: {
+    snapshot: string;
+    revision: string;
+    current_project: string;
+    receipts: Array<{
+      run_id: string;
+      entry_id: number;
+    } | {
+      run_id: string;
+      entry_id: null;
+      attempt_epoch: number;
+    }>;
+    request_id?: string;
+    version: 1;
+    can_continue: boolean;
+    last_review?: {
+      snapshot: string;
+      revision: string;
+      current_project: string;
+      receipts: Array<{
+        run_id: string;
+        entry_id: number;
+      } | {
+        run_id: string;
+        entry_id: null;
+        attempt_epoch: number;
+      }>;
+      request_id: string;
+    };
+  };
+  harness_credential?: {
+    version: 1;
+    runtime: "cursor" | "antigravity";
+    billing: "external_provider";
+    state: "missing" | "configured" | "revoked" | "requires_reentry" | "unavailable";
+    binding_id: string | null;
+    generation: number | null;
+    revision: string;
+    request_id?: string;
+    reason?: string;
+    account_id?: string;
+    account_generation?: number;
+    workspace_id?: string;
+    label?: string;
+    verification?: {
+      request_id: string;
+      state: "pending" | "passed" | "failed";
+      reason?: string;
+    };
+  };
+  tool_selection?: {
+    native_exclusions?: Array<"subagents">;
     catalog_digest?: string;
     snapshot: string;
     revision: string;
@@ -3898,6 +4055,7 @@ export type SetSourceSyncResponse = {
     };
   };
   tool_selection?: {
+    native_exclusions?: Array<"subagents">;
     catalog_digest?: string;
     snapshot: string;
     revision: string;
@@ -4049,6 +4207,7 @@ export type SetSourceToolSelectionResponse = {
     };
   };
   tool_selection?: {
+    native_exclusions?: Array<"subagents">;
     catalog_digest?: string;
     snapshot: string;
     revision: string;
@@ -4200,6 +4359,7 @@ export type UnbindSourceHarnessAccountResponse = {
     };
   };
   tool_selection?: {
+    native_exclusions?: Array<"subagents">;
     catalog_digest?: string;
     snapshot: string;
     revision: string;
@@ -4451,6 +4611,7 @@ export type VerifySourceHarnessCredentialResponse = {
     };
   };
   tool_selection?: {
+    native_exclusions?: Array<"subagents">;
     catalog_digest?: string;
     snapshot: string;
     revision: string;
@@ -10061,6 +10222,7 @@ export const OPERATIONS: Readonly<Record<string, Operation>> = {
   listRuns: {"method":"GET","path":"/agents/{agent_id}/runs","pathParams":["agent_id"],"multiSegment":[],"query":["limit","cursor","status","scope","label"],"headers":[],"body":null,"answer":"json","secret":false,"publicFields":[],"tagged":false},
   setNativeProviderAccount: {"method":"PUT","path":"/native-provider/accounts/{account_id}","pathParams":["account_id"],"multiSegment":[],"query":[],"headers":[],"body":{"required":true,"types":["application/json"]},"answer":"json","secret":true,"publicFields":["workspace_id","runtime","label","request_id"],"tagged":false},
   setSourceHarnessCredential: {"method":"PUT","path":"/agents/{agent_id}/source/harness-credential","pathParams":["agent_id"],"multiSegment":[],"query":[],"headers":[],"body":{"required":true,"types":["application/json"]},"answer":"json","secret":true,"publicFields":["snapshot","revision","expected_binding_id","request_id"],"tagged":false},
+  setSourceNativeExclusions: {"method":"PUT","path":"/agents/{agent_id}/source/native-exclusions","pathParams":["agent_id"],"multiSegment":[],"query":[],"headers":[],"body":{"required":true,"types":["application/json"]},"answer":"json","secret":false,"publicFields":[],"tagged":false},
   setSourceSync: {"method":"PATCH","path":"/agents/{agent_id}/source","pathParams":["agent_id"],"multiSegment":[],"query":[],"headers":[],"body":{"required":true,"types":["application/json"]},"answer":"json","secret":false,"publicFields":[],"tagged":false},
   setSourceToolSelection: {"method":"PUT","path":"/agents/{agent_id}/source/tool-selection","pathParams":["agent_id"],"multiSegment":[],"query":[],"headers":[],"body":{"required":true,"types":["application/json"]},"answer":"json","secret":false,"publicFields":[],"tagged":false},
   unarchiveAgent: {"method":"POST","path":"/agents/{agent_id}/unarchive","pathParams":["agent_id"],"multiSegment":[],"query":[],"headers":[],"body":null,"answer":"json","secret":false,"publicFields":[],"tagged":false},
@@ -10336,6 +10498,8 @@ export function resources(call: Call) {
       setNativeProviderAccount: (accountId: string, body: SetNativeProviderAccountBody, options?: RequestOptions): Promise<SetNativeProviderAccountResponse> => call("setNativeProviderAccount", [accountId], body, undefined, options),
       /** Save a write-only native key with separate provider billing consent; does not verify or run the model (PUT /agents/{agent_id}/source/harness-credential). */
       setSourceHarnessCredential: (agentId: string, body: SetSourceHarnessCredentialBody, options?: RequestOptions): Promise<SetSourceHarnessCredentialResponse> => call("setSourceHarnessCredential", [agentId], body, undefined, options),
+      /** Omit explicitly selected native capabilities at the destination without recapturing source files (PUT /agents/{agent_id}/source/native-exclusions). */
+      setSourceNativeExclusions: (agentId: string, body: SetSourceNativeExclusionsBody, options?: RequestOptions): Promise<SetSourceNativeExclusionsResponse> => call("setSourceNativeExclusions", [agentId], body, undefined, options),
       /** Enable or pause this agent’s source sync (PATCH /agents/{agent_id}/source). */
       setSourceSync: (agentId: string, body: SetSourceSyncBody, options?: RequestOptions): Promise<SetSourceSyncResponse> => call("setSourceSync", [agentId], body, undefined, options),
       /** Select destination tools without changing the captured setup or widening native permission rules (PUT /agents/{agent_id}/source/tool-selection). */

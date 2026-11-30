@@ -21,7 +21,7 @@ import { repositoryAddition } from "./repository.js";
 import type { SourcePreparationDeps } from "./prepare.js";
 import { mcpEndpointFingerprint, MCP_ENDPOINT_FINGERPRINT } from "../seal-key.js";
 import { mcpNameOf } from "../tool-names.js";
-import { guardedToolSelection, inheritedToolSelection, readToolSelection, selectionForSnapshot, toolSelectionDigest, toolSelectionRefusal, type SourceToolSelection } from "./tool-selection.js";
+import { destinationNativeExclusions, guardedToolSelection, inheritedToolSelection, readToolSelection, selectionForSnapshot, toolSelectionDigest, toolSelectionRefusal, type SourceToolSelection, type DestinationNativeExclusion } from "./tool-selection.js";
 
 const digest = (value: unknown): string => createHash("sha256").update(canonical(value)).digest("hex");
 const bindingKey = (agentId: string, name: string): string => `source-sync.tool.${agentId}.${digest(name)}`;
@@ -81,7 +81,7 @@ export async function sourceToolConnections(store: Store, agentId: string, snaps
 export async function sourceToolSelectionStatus(store: Store, agentId: string, snapshot: SourceSnapshot, revision: string) {
   const record = await readToolSelection(store, agentId), previous = record.selection;
   // A new snapshot needs explicit review, but its current rows must remain editable even when the saved choice is stale.
-  const selection = previous && previous.snapshot !== snapshot.digest ? { ...previous, snapshot: snapshot.digest,
+  const selection = previous && previous.snapshot !== snapshot.digest ? { ...previous, native_exclusions: undefined, snapshot: snapshot.digest,
     source_tools: inheritedToolSelection(snapshot).source_tools.map(tool => previous.source_tools.find(prior => prior.name === tool.name) ?? tool) }
     : previous ?? inheritedToolSelection(snapshot);
   return { ...selection, revision, source_tools: await Promise.all(selection.source_tools.map(async choice => {
@@ -199,10 +199,11 @@ export async function bindSourceTool(store: Store, agentId: string, source: Sour
 }
 
 /** Resolve native requirements against the selected adapter's actual host tools, independently of account setup. */
-export function sourceNativeToolMapping(snapshot: SourceSnapshot) {
+export function sourceNativeToolMapping(snapshot: SourceSnapshot, exclusions: readonly DestinationNativeExclusion[] = []) {
   const evidence = snapshot.configuration.native_tools;
   if (!evidence?.complete) return refused("native_tool_closure", "Sync complete native tool requirements before Move.", "configuration.native_tools");
-  const capabilities = new Set(evidence.capabilities), tools = new Set<string>();
+  const omitted = new Set(exclusions.length ? destinationNativeExclusions(exclusions, snapshot) : []);
+  const capabilities = new Set(evidence.capabilities.filter(name => !omitted.has(name as DestinationNativeExclusion))), tools = new Set<string>();
   const missing = (name: string) => refused("native_capability", `The source capability ${JSON.stringify(name)} needs a verified equivalent on this agent's destination harness.`, "configuration.native_tools");
   for (const capability of capabilities) {
     let mapped: readonly string[];
@@ -238,8 +239,8 @@ export function sourceNativeToolMapping(snapshot: SourceSnapshot) {
 
 /** Only explicitly represented native policies are mapped. Unknown constraints never disappear into a permissive
  * host default. File operations are workspace-scoped; shell work requires the host's real sandbox and network rule. */
-export function sourcePolicy(snapshot: SourceSnapshot, boxes: readonly BoxOffer[], external: readonly string[]) {
-  const native = sourceNativeToolMapping(snapshot);
+export function sourcePolicy(snapshot: SourceSnapshot, boxes: readonly BoxOffer[], external: readonly string[], exclusions: readonly DestinationNativeExclusion[] = []) {
+  const native = sourceNativeToolMapping(snapshot, exclusions);
   if ("blockers" in native) return native;
   const policy = snapshot.configuration.permissions, capabilities = new Set(snapshot.configuration.native_tools!.capabilities);
   const block = () => refused("policy_mapping", "This source permission policy needs a supported AgentRun equivalent before Move.", "configuration.permissions");
@@ -334,7 +335,7 @@ export function destinationPreparation(store: Store, agentId: string, options: {
         "The original source policy denies a destination tool.", "configuration.permissions.disallowedTools");
       return addition;
     },
-    policy: async (snapshot, external) => {
+    policy: async (snapshot, external, exclusions) => {
       let execution: Awaited<ReturnType<typeof options.projectExecution>>;
       try { execution = await options.projectExecution(); }
       catch { return refused("project_mode_fidelity", "Verify a destination that preserves project file permissions before Move."); }
@@ -342,7 +343,7 @@ export function destinationPreparation(store: Store, agentId: string, options: {
       // exact local modes cannot survive that transform; the separate Archil project is untouched.
       if (execution.storage === "local" && execution.isolation === "uid") return refused("project_mode_fidelity",
         "This runner rewrites local project file permissions for per-user isolation. A moved project needs a destination that preserves its original permissions.");
-      return sourcePolicy(snapshot, options.boxes(), external);
+      return sourcePolicy(snapshot, options.boxes(), external, exclusions);
     },
     credentials: async names => names.every(name => authenticated.has(name)) ? { resolved: [...names] }
       : refused("credentials_missing", "Set up the destination credentials required by this source's tools and model."),

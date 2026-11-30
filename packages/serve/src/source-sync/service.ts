@@ -119,15 +119,15 @@ export function sourceService(store: Store, workspace: SourceWorkspaceOptions,
         tool_connections: await sourceToolConnections(store, agentId, snapshot) };
       try {
         await sync.options.authorize(agentId, "move");
-        // Known native incompatibilities remain visible while destination accounts still need setup.
-        if (snapshot.configuration.native_tools?.complete) {
-          const native = sourceNativeToolMapping(snapshot);
-          if ("blockers" in native) throw new SourcePreparationError(native.blockers);
-        }
-        if (repository && repository.state !== "ready") return { ...common, ...sizes, state: "needs_attention", blockers: [{ code: "repository_connection", message: "Complete the optional repository connection you selected, or explicitly remove it before finishing setup." }] };
         const selection = await readToolSelection(store, agentId);
         const choice = selectionForSnapshot(selection, snapshot);
         if (selection.stage) throw toolSelectionRefusal();
+        // Known native incompatibilities remain visible while destination accounts still need setup.
+        if (snapshot.configuration.native_tools?.complete) {
+          const native = sourceNativeToolMapping(snapshot, choice.native_exclusions);
+          if ("blockers" in native) throw new SourcePreparationError(native.blockers);
+        }
+        if (repository && repository.state !== "ready") return { ...common, ...sizes, state: "needs_attention", blockers: [{ code: "repository_connection", message: "Complete the optional repository connection you selected, or explicitly remove it before finishing setup." }] };
         const checked = await validateSourceToolSelection(store, agentId, snapshot, choice);
         if (selection.selection && canonical(checked.catalog) !== canonical(selection.catalog ?? {})) throw toolSelectionRefusal();
         if (moved && binding.snapshot === record.snapshot) {

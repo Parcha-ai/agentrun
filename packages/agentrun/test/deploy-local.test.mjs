@@ -327,6 +327,95 @@ test("deploying an already connected agent moves that exact identity without enr
   assert.equal(updating.seen.filter(x => x.path.endsWith("/sync/grant")).length, 2, "the saved connector retries applying the newer snapshot");
 });
 
+// The destination boundary owns the immutable uploaded setup; connected omissions never invoke its local reader.
+for (const mode of ["preview", "confirm", "apply", "already-applied", "lost-accepted", "lost-unaccepted", "malformed-accepted", "unavailable-accepted", "stale", "unauthorized", "changed-readback", "changed-before-finish"])
+  test(`a connected native omission preserves the uploaded setup: ${mode}`, async t => {
+    const local = setup(t), peer = destination();
+    peer.state.snapshot = snapshot().digest;
+    local.ctx.cli.targetOf = () => target; local.ctx.cli.baseOf = value => value;
+    local.ctx.values = { connected: "remote-existing", to: BASE, "exclude-native": ["subagents"],
+      ...(mode === "preview" ? { "dry-run": true } : mode === "confirm" ? {} : { yes: true }) };
+    let applied = mode === "already-applied", writes = 0, captures = 0, sourceReads = 0;
+    const selection = { snapshot: snapshot().digest, source_tools: [{ name: "docs", selected: true, tools: ["search"] }], added_tools: [], catalog_digest: "c".repeat(64) };
+    const repository = { provider: "github", access: "read", state: "ready", commit: "d".repeat(40) };
+    const fetch = async (url, init) => {
+      const path = new URL(url).pathname;
+      if (path.endsWith("/source/native-exclusions")) {
+        writes++;
+        assert.equal(init.method, "PUT");
+        assert.deepEqual(JSON.parse(init.body), { snapshot: snapshot().digest, revision: "reviewed-revision", native_exclusions: ["subagents"] });
+        if (mode === "stale") return Response.json({ detail: { code: "source_native_exclusions_changed", message: "Review the current revision." } }, { status: 409 });
+        if (mode === "unauthorized") return Response.json({ error: { code: "forbidden", message: "Not allowed." } }, { status: 403 });
+        applied = mode !== "lost-unaccepted";
+        if (mode.startsWith("lost-") || mode === "changed-readback") throw new Error("connection reset");
+        if (mode === "malformed-accepted") return new Response("not json");
+        if (mode === "unavailable-accepted") return Response.json({ detail: { code: "source_unavailable", message: "Unconfirmed." } }, { status: 503 });
+        return Response.json(status());
+      }
+      const response = await peer.fetch(url, init), value = await response.json();
+      if (path.endsWith("/capabilities")) return Response.json({ source_deployment: { ...value.source_deployment, destination_native_exclusions: ["subagents"] } });
+      if (path.endsWith("/source")) {
+        sourceReads++;
+        const observed = status();
+        if (mode === "changed-before-finish" && sourceReads > 1) observed.tool_selection.revision = "later-edit";
+        return Response.json({ ...value, ...observed, moved: value.moved,
+          ...(value.moved && applied ? { state: "moved" } : {}) });
+      }
+      return Response.json(value);
+    };
+    function status() {
+      return { scope: "setup", enabled: true, snapshot: snapshot().digest, state: applied ? "ready" : "needs_attention",
+        exclusions: [excludedSkill], repository,
+        blockers: applied ? [] : [{ code: "native_capability", message: "Subagent delegation is unavailable." }],
+        tool_selection: { ...selection, revision: applied ? "accepted-revision" : "reviewed-revision",
+          ...(applied ? { native_exclusions: ["subagents"] } : {}),
+          ...(writes && mode === "changed-readback" ? { source_tools: [] } : {}) } };
+    }
+    const invoke = () => localSetup(local.ctx, { fetch, capture: () => { captures++; throw new Error("must not recapture"); } });
+    if (["lost-accepted", "lost-unaccepted", "malformed-accepted", "unavailable-accepted", "changed-readback"].includes(mode)) {
+      await assert.rejects(invoke(), error => error.code === 1 && !error.message.includes(OWNER));
+      assert.equal(writes, 1);
+      assert.equal(JSON.parse(local.output().out).status, ["lost-unaccepted", "changed-readback"].includes(mode) ? "native_exclusion_unknown" : "native_exclusion_confirmed");
+      assert.equal(peer.seen.filter(x => x.path.endsWith("/source")).length, 2, "one status read reconciles the uncertain write");
+    } else if (mode === "stale") {
+      await assert.rejects(invoke(), error => error.code === 1 && /source_native_exclusions_changed/.test(error.message));
+      assert.equal(writes, 1);
+    } else if (mode === "unauthorized" || mode === "changed-before-finish") {
+      await assert.rejects(invoke(), error => error.code === (mode === "unauthorized" ? 4 : 2));
+      assert.equal(writes, 1);
+    } else {
+      assert.equal(await invoke(), mode === "confirm" ? 2 : 0);
+      assert.equal(writes, mode === "apply" ? 1 : 0);
+      if (mode !== "confirm") {
+        const report = JSON.parse(local.output().out);
+        assert.equal(report.snapshot, snapshot().digest);
+        assert.deepEqual(report.exclusions, [excludedSkill]);
+        if (mode === "preview") {
+          assert.equal(report.revision, "reviewed-revision");
+          assert.deepEqual(report.destination_native_exclusions, []);
+          assert.deepEqual(report.proposed_destination_native_exclusions, ["subagents"]);
+          assert.deepEqual(report.blockers.map(item => item.code), ["native_capability"]);
+        } else assert.deepEqual(report.destination_native_exclusions, ["subagents"]);
+      }
+    }
+    assert.equal(peer.seen.filter(x => x.path.endsWith("/move")).length, ["apply", "already-applied"].includes(mode) ? 1 : 0);
+    assert.equal(peer.seen.some(x => x.path.includes("connectors")), false);
+    assert.equal(captures, 0);
+    assert.deepEqual(readdirSync(local.dir), [], "no capture, enrollment or deployment journal is created");
+  });
+
+test("connected native omissions require their distinct advertised capability and reject capture-only flags", async t => {
+  for (const option of ["unsupported-destination", "plugins", "exclude-skill", "exclude-tool"]) {
+    const local = setup(t), peer = destination({ capability: { version: 1, scopes: ["setup"], runtimes: ["codex"], native_exclusions: ["subagents"] } });
+    local.ctx.cli.targetOf = () => target; local.ctx.cli.baseOf = value => value;
+    local.ctx.values = { connected: "remote-existing", to: BASE, "dry-run": true, "exclude-native": [option === "plugins" ? "plugins" : "subagents"],
+      ...(["exclude-skill", "exclude-tool"].includes(option) ? { [option]: ["choice"] } : {}) };
+    await assert.rejects(localSetup(local.ctx, { fetch: peer.fetch, capture: () => { throw new Error("must not capture"); } }),
+      error => error.code === (option === "unsupported-destination" ? 5 : 2));
+    assert.deepEqual(peer.seen.map(x => [x.method, x.path]), option === "unsupported-destination" ? [["GET", "/v2/capabilities"]] : []);
+  }
+});
+
 test("a connected agent never sends its saved connector credential to another destination with the same IDs", async t => {
   for (const mismatch of ["base", "workspace"]) {
     const local = setup(t), peer = destination();

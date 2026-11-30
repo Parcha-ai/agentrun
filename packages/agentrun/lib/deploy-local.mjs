@@ -58,7 +58,7 @@ function secrets() {
 function transport(ctx, target, fetcher = fetch) {
   const scrub = secrets(); scrub.add(target.token);
   const tokenOK = value => typeof value === "string" && value.length > 0 && value.length <= 8192 && !/[\x00-\x20\x7f-\uffff]/.test(value);
-  const call = async (method, path, body, token = target.token) => {
+  const call = async (method, path, body, token = target.token, { readbackOnly = false } = {}) => {
     if (!tokenOK(token)) throw ctx.cli.fail(4, "The destination returned an unusable connection credential.");
     scrub.add(token);
     let response, raw = "";
@@ -74,20 +74,23 @@ function transport(ctx, target, fetcher = fetch) {
         raw = Buffer.concat(chunks).toString("utf8");
       }
     } catch (error) {
-      throw ctx.cli.fail(1, `The destination did not confirm ${method} ${path} (${error?.cause?.code ?? error?.name ?? "network_error"}). Retry the same command; its pending request is retained.`);
+      throw Object.assign(ctx.cli.fail(1, readbackOnly
+        ? "The destination did not confirm the native exclusion change. Read its source status before any further action."
+        : `The destination did not confirm ${method} ${path} (${error?.cause?.code ?? error?.name ?? "network_error"}). Retry the same command; its pending request is retained.`), { outcomeUnknown: true });
     }
     let value;
     try { value = raw ? JSON.parse(raw) : undefined; } catch { /* reported below, never echo a response */ }
     if (!response.ok) {
-      const code = typeof value?.error?.code === "string" && /^[a-z_]+$/.test(value.error.code) ? value.error.code : "request_refused";
-      const message = typeof value?.error?.message === "string" ? scrub.cut(value.error.message).slice(0, 4000) : "The destination refused this operation.";
+      const problem = value?.error ?? value?.detail;
+      const code = typeof problem?.code === "string" && /^[a-z_]+$/.test(problem.code) ? problem.code : "request_refused";
+      const message = typeof problem?.message === "string" ? scrub.cut(problem.message).slice(0, 4000) : "The destination refused this operation.";
       const auth = response.status === 401 || response.status === 403 ? token === target.token
         ? " Sign in to the selected destination workspace with permission to manage this connection before retrying."
         : " The saved connection was rejected. Review whether it was revoked or replaced in AgentRun Console before reauthorizing it; retrying does not replace this connection. Its journal and pending snapshot were preserved."
         : "";
-      throw ctx.cli.fail(response.status === 409 && code === "agent_not_runnable" ? 3 : refusalExit(response.status), `${code}: ${message}${auth}`);
+      throw Object.assign(ctx.cli.fail(response.status === 409 && code === "agent_not_runnable" ? 3 : refusalExit(response.status), `${code}: ${message}${auth}`), { outcomeUnknown: response.status >= 500, status: response.status });
     }
-    if (!value || typeof value !== "object" || Array.isArray(value)) throw ctx.cli.fail(1, `The destination did not return a JSON object for ${method} ${path}.`);
+    if (!value || typeof value !== "object" || Array.isArray(value)) throw Object.assign(ctx.cli.fail(1, `The destination did not return a JSON object for ${method} ${path}.`), { outcomeUnknown: true });
     return value;
   };
   return { call, scrub, tokenOK };
@@ -101,9 +104,11 @@ async function supported(ctx, target, runtime, fetcher) {
       || (runtime && !feature.runtimes.includes(runtime)) || !Array.isArray(feature.scopes) || !feature.scopes.includes("setup")) {
     throw ctx.cli.fail(5, "This destination does not offer agent-only setup deployment. Update or enable setup-scope source deployment there; no local setup was exported.");
   }
-  const nativeExclusions = Array.isArray(feature.native_exclusions) ? feature.native_exclusions : ["apps", "plugins", "image_generation", "cloud_skills", "goals", "web_search"];
+  const nativeExclusions = ctx.values.connected !== undefined
+    ? (Array.isArray(feature.destination_native_exclusions) ? feature.destination_native_exclusions : [])
+    : Array.isArray(feature.native_exclusions) ? feature.native_exclusions : ["apps", "plugins", "image_generation", "cloud_skills", "goals", "web_search"];
   if ((ctx.values["exclude-native"] ?? []).some(name => !nativeExclusions.includes(name)))
-    throw ctx.cli.fail(5, "This destination does not support one of the reviewed native capability exclusions. Update its source-deployment capability before retrying; no local setup was exported.");
+    throw ctx.cli.fail(5, "This destination does not support one of the reviewed native capability exclusions for this operation. Update its source-deployment capability before retrying; nothing was changed or exported.");
   const workspace = feature.workspace_id ?? null;
   if (workspace !== null && (typeof workspace !== "string" || !/^(user|team):[^\s\x00-\x1f]{1,256}$/.test(workspace)))
     throw ctx.cli.fail(5, "The destination did not identify its authenticated workspace.");
@@ -288,6 +293,7 @@ function blocked(ctx, target, status, agentId, scrub, summary = {}) {
   }
   const repository = status.repository ? JSON.parse(scrub.cut(JSON.stringify(status.repository))) : undefined;
   if (repository) say(ctx.io, `Optional GitHub repository: ${repository.state === "ready" ? "Ready" : "Needs setup"}.`);
+  const destinationNativeExclusions = status.tool_selection?.native_exclusions ?? [];
   const setup = setupLink(status.setup_url);
   if (agentId && status.moved !== true && DIGEST.test(status.snapshot)) say(ctx.io, "Your uploaded setup is retained as an agent draft.");
   if (setup) say(ctx.io, `Open this agent's Tools settings: ${scrub.cut(setup)}`);
@@ -297,7 +303,7 @@ function blocked(ctx, target, status, agentId, scrub, summary = {}) {
   const resume = agentId ? { command: "deploy", args: ["--connected", agentId, "--to", target.base,
     ...(target.workspace ? ["--workspace", target.workspace] : [])], ...(exclusions.length ? { exclusions } : {}) } : undefined;
   print(ctx.io, { ...summary, ...(status.scope ? { scope: status.scope } : {}), status: "needs_attention", target: target.base, ...(agentId ? { agent_id: agentId } : {}), state: status.state, blockers,
-    exclusions,
+    exclusions, ...(destinationNativeExclusions.length ? { destination_native_exclusions: destinationNativeExclusions } : {}),
     ...(repository ? { repository } : {}), ...(connections ? { tool_connections: connections } : {}), ...(setup ? { setup_url: scrub.cut(setup) } : {}), ...(resume ? { resume } : {}) });
   return 3;
 }
@@ -434,10 +440,12 @@ async function bindConnections(ctx, agentId, target, wire, status) {
   return status;
 }
 
-async function finish(ctx, agentId, target, wire, { connectOnly = false, digest, summary = {}, connectionsBound = false } = {}) {
+async function finish(ctx, agentId, target, wire, { connectOnly = false, digest, summary = {}, connectionsBound = false, reviewedSelection } = {}) {
   let status = await wire.call("GET", `/agents/${enc(agentId)}/source`);
   requireSetupScope(ctx, status);
   if (digest && status.snapshot !== digest) throw ctx.cli.fail(2, "The destination's source snapshot changed; inspect the agent before finishing setup.");
+  if (reviewedSelection && canonical(reviewedSelectionOf(status.tool_selection)) !== canonical(reviewedSelectionOf(reviewedSelection)))
+    throw ctx.cli.fail(2, "The destination selection changed after review. Review the current setup before finishing; no Move was sent.");
   if (!connectionsBound) status = await bindConnections(ctx, agentId, target, wire, status);
   const selectedDigest = digest ?? status.snapshot;
   if (!["ready", "moved"].includes(status.state) || status.blockers?.length || !DIGEST.test(selectedDigest)) return blocked(ctx, target, status, agentId, wire.scrub, summary);
@@ -450,6 +458,7 @@ async function finish(ctx, agentId, target, wire, { connectOnly = false, digest,
   const agent = await wire.call("GET", `/agents/${enc(agentId)}`);
   const result = { ...summary, scope: "setup", status: connectOnly ? "connected" : "deployed", target: target.base, agent_id: agentId,
     exclusions: JSON.parse(wire.scrub.cut(JSON.stringify(status.exclusions ?? summary.exclusions ?? []))),
+    ...(status.tool_selection?.native_exclusions?.length ? { destination_native_exclusions: status.tool_selection.native_exclusions } : {}),
     snapshot: selectedDigest, ...(status.repository ? { repository: JSON.parse(wire.scrub.cut(JSON.stringify(status.repository))) } : {}), ...(typeof agent.revision === "string" ? { revision_id: agent.revision } : {}),
     ...(typeof agent.console_url === "string" ? { console_url: wire.scrub.cut(agent.console_url) } : {}) };
   say(ctx.io, connectOnly ? "The setup is saved as a draft in AgentRun Console. Open the agent's Tools settings and choose Finish setup when its requirements are ready."
@@ -458,18 +467,75 @@ async function finish(ctx, agentId, target, wire, { connectOnly = false, digest,
   return 0;
 }
 
+const destinationExclusions = ctx => [...new Set(ctx.values["exclude-native"] ?? [])];
+const stableSelection = selection => Object.fromEntries(["snapshot", "source_tools", "added_tools", "catalog_tools", "catalog_digest"]
+  .filter(key => selection?.[key] !== undefined).map(key => [key, selection[key]]));
+const reviewedSelectionOf = selection => ({ ...stableSelection(selection), revision: selection?.revision, native_exclusions: selection?.native_exclusions ?? [] });
+function nativeExclusionReview(ctx, status, proposed) {
+  const selection = status.tool_selection;
+  if (status.scope !== "setup" || !DIGEST.test(status.snapshot) || selection?.snapshot !== status.snapshot
+      || typeof selection.revision !== "string" || !selection.revision || selection.revision.length > 200
+      || !Array.isArray(selection.source_tools) || !Array.isArray(selection.added_tools ?? selection.catalog_tools)
+      || !Array.isArray(selection.native_exclusions ?? []) || (selection.native_exclusions ?? []).some(name => name !== "subagents"))
+    throw ctx.cli.fail(2, "The destination did not provide a complete snapshot and revision for this native exclusion. Read the current setup before changing it.");
+  return { snapshot: status.snapshot, revision: selection.revision, native_exclusions: proposed };
+}
+function nativeExclusionAccepted(status, before, request) {
+  return status.scope === "setup" && status.enabled !== false && ["ready", "moved", "needs_attention"].includes(status.state) && status.snapshot === request.snapshot
+    && status.tool_selection?.snapshot === request.snapshot
+    && typeof status.tool_selection.revision === "string" && !!status.tool_selection.revision
+    && status.tool_selection.revision !== request.revision
+    && canonical(status.tool_selection.native_exclusions) === canonical(request.native_exclusions)
+    && canonical(stableSelection(status.tool_selection)) === canonical(stableSelection(before.tool_selection));
+}
+async function applyNativeExclusion(ctx, agentId, target, wire, status, proposed) {
+  const request = nativeExclusionReview(ctx, status, proposed);
+  if (canonical(status.tool_selection.native_exclusions ?? []) === canonical(proposed)) return status;
+  const path = `/agents/${enc(agentId)}/source`;
+  try {
+    const accepted = await wire.call("PUT", `${path}/native-exclusions`, request, target.token, { readbackOnly: true });
+    if (nativeExclusionAccepted(accepted, status, request)) return accepted;
+  } catch (error) {
+    if (!error.outcomeUnknown) throw error;
+  }
+  // A readback can prove the projection was accepted, but an uncertain write never proceeds to Move in this command.
+  let accepted = false;
+  try { accepted = nativeExclusionAccepted(await wire.call("GET", path), status, request); } catch { /* no write replay */ }
+  print(ctx.io, { status: accepted ? "native_exclusion_confirmed" : "native_exclusion_unknown", agent_id: agentId,
+    target: target.base, snapshot: request.snapshot, proposed_destination_native_exclusions: proposed,
+    ...(accepted ? { destination_native_exclusions: proposed } : {}),
+    resume: { command: "deploy", args: ["--connected", agentId, "--to", target.base, ...(target.workspace ? ["--workspace", target.workspace] : []), "--dry-run"] } });
+  throw ctx.cli.fail(1, accepted
+    ? "The native exclusion is confirmed by source status. No Move was sent after the interrupted reply. Review this agent with --connected --dry-run, then confirm Finish setup."
+    : "The native exclusion change is not confirmed. No change was resent and no Move was sent. Read this agent's source status and resolve the pending outcome before another write.");
+}
+
 export async function deployConnected(ctx, agentId, target, { fetch: fetcher } = {}) {
   if (!ID.test(agentId)) throw ctx.cli.fail(2, "--connected requires an existing agent ID.");
   const wire = transport(ctx, target, fetcher);
   let status = await wire.call("GET", `/agents/${enc(agentId)}/source`);
   requireSetupScope(ctx, status);
+  const proposed = destinationExclusions(ctx);
+  if (proposed.length) {
+    const request = nativeExclusionReview(ctx, status, proposed);
+    const preview = { status: "preview", scope: status.scope, target: target.base, workspace_id: target.workspace ?? null, agent_id: agentId,
+      state: status.state, snapshot: request.snapshot, revision: request.revision,
+      exclusions: status.exclusions ?? [], destination_native_exclusions: status.tool_selection.native_exclusions ?? [],
+      proposed_destination_native_exclusions: proposed, blockers: status.blockers ?? [],
+      ...Object.fromEntries(["files", "bytes", "skills", "tools"].filter(key => Number.isSafeInteger(status[key])).map(key => [key, status[key]])) };
+    if (ctx.values["dry-run"]) { print(ctx.io, JSON.parse(wire.scrub.cut(JSON.stringify(preview)))); return 0; }
+    say(ctx.io, wire.scrub.cut(`Reviewed snapshot ${request.snapshot}, revision ${request.revision}. Omit ${proposed.join(", ")} only in this destination; the uploaded files, skills and local setup stay unchanged.`));
+    if (!await confirmation(ctx, `Apply this native exclusion to agent ${agentId}?`)) return 2;
+    status = await applyNativeExclusion(ctx, agentId, target, wire, status, proposed);
+  }
   if (connectionChoices(ctx).size && !ctx.values["dry-run"]) {
     if (!await confirmation(ctx, `Apply the selected tool connections and finish setup for agent ${agentId}?`)) return 2;
     status = await bindConnections(ctx, agentId, target, wire, status);
   }
   if (!["ready", "moved"].includes(status.state) || status.blockers?.length) return blocked(ctx, target, status, agentId, wire.scrub);
   if (ctx.values["dry-run"]) { print(ctx.io, { status: "preview", scope: status.scope, target: target.base, workspace_id: target.workspace ?? null, agent_id: agentId, state: status.state, snapshot: status.snapshot,
-    exclusions: JSON.parse(wire.scrub.cut(JSON.stringify(status.exclusions ?? []))) }); return 0; }
+    exclusions: JSON.parse(wire.scrub.cut(JSON.stringify(status.exclusions ?? []))),
+    ...(status.tool_selection?.native_exclusions?.length ? { destination_native_exclusions: status.tool_selection.native_exclusions } : {}) }); return 0; }
   if (!connectionChoices(ctx).size && !await confirmation(ctx, `Finish setup for connected agent ${agentId} in AgentRun Console?`)) return 2;
   if (status.moved === true && status.current_snapshot !== status.snapshot) {
     const connection = status.connection;
@@ -481,7 +547,7 @@ export async function deployConnected(ctx, agentId, target, { fetch: fetcher } =
     status = await wire.call("GET", `/agents/${enc(agentId)}/source`);
     requireSetupScope(ctx, status);
   }
-  return finish(ctx, agentId, target, wire, { digest: status.snapshot, connectionsBound: true });
+  return finish(ctx, agentId, target, wire, { digest: status.snapshot, connectionsBound: true, ...(proposed.length ? { reviewedSelection: status.tool_selection } : {}) });
 }
 
 /** The user-facing command checks the destination before discovery and uses the installed source reader. */
@@ -489,7 +555,9 @@ export async function localSetup(ctx, { connectOnly = false, fetch: fetcher, cap
   connectionChoices(ctx);
   let target = targetOf(ctx);
   if (ctx.values.connected !== undefined) {
-    if (connectOnly || ctx.args.length || ["from", "source-agent", "profile", "force", "params", "pause-source", "agent", "name", "exclude-tool", "exclude-native", "exclude-skill"].some(key => ctx.values[key] !== undefined)) throw ctx.cli.fail(2, "--connected selects an existing console agent; do not combine it with a local source or package options.");
+    if (connectOnly || ctx.args.length || ["from", "source-agent", "profile", "force", "params", "pause-source", "agent", "name", "exclude-tool", "exclude-skill"].some(key => ctx.values[key] !== undefined)) throw ctx.cli.fail(2, "--connected selects an existing console agent; do not combine it with a local source or package options.");
+    if (destinationExclusions(ctx).some(name => name !== "subagents"))
+      throw ctx.cli.fail(2, "--connected supports only --exclude-native subagents; other exclusions require an explicitly reviewed local capture.");
     target = await supported(ctx, target, undefined, fetcher);
     return deployConnected(ctx, ctx.values.connected, target, { fetch: fetcher });
   }
@@ -519,7 +587,7 @@ export const SOURCE_HELP = [
   ["--source-agent NAME", "the selected named Claude Code agent"], ["--profile NAME", "the selected Codex profile"],
   ["--name NAME", "the console agent's name when first connected"], ["--dry-run", "inspect a local setup or connected agent without uploading or deploying"],
   ["--exclude-tool NAME", "explicitly omit this MCP requirement and report it in the import review; repeatable"],
-  ["--exclude-native NAME", `explicitly omit a Codex integration (${NATIVE_EXCLUSIONS.join(", ")}); repeatable`],
+  ["--exclude-native NAME", `explicitly omit a Codex integration (${NATIVE_EXCLUSIONS.join(", ")}); with --connected, only subagents without recapturing; repeatable`],
   ["--exclude-skill ID", "explicitly omit one skill and its assets using its full ID from dry-run skill_selections; repeatable"],
   ["--tool-connection NAME=ID", "bind a source MCP to the reviewed destination connection; repeatable"],
 ];

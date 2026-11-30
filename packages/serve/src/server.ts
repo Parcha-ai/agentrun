@@ -4,7 +4,7 @@ import { CALLS_PAGE_ROWS } from "./timeline/index.js";
 import { prepareProjectSkillEdit } from "./source-sync/skill-edits.js";
 import { sourceSyncOf } from "./source-sync/types.js";
 import { assertSourceDeployed, SOURCE_DEPLOYMENT_CAPABILITY } from "./source-sync/deployment.js";
-import { guardedToolSelection, saveToolSelection, sourceToolSelectionChoice } from "./source-sync/tool-selection.js";
+import { guardedToolSelection, readToolSelection, saveToolSelection, sourceNativeExclusionChoice, sourceToolSelectionChoice } from "./source-sync/tool-selection.js";
 import { HOST_HARNESS_CREDENTIALS_ENV, NativeHarnessCredentials, harnessCredentialMutation, harnessCredentialReference, harnessAccountBindingMutation, type HarnessCredentialReference } from "./harness-credential.js";
 import { NativeProviderAccounts, nativeAccountMutation, nativeScope, nativeAccountConflict } from "./native-provider-accounts.js";
 import { NativeProviderVerifications, nativeAccountVerificationMutation } from "./native-provider-verification.js";
@@ -785,6 +785,7 @@ export const ROUTES: readonly Route[] = [
   {method:"PUT",pattern:/^\/native-provider\/accounts\/([^/]+)$/,name:"setNativeProviderAccount"},
   {method:"DELETE",pattern:/^\/native-provider\/accounts\/([^/]+)$/,name:"revokeNativeProviderAccount"},
   {method:"POST",pattern:/^\/native-provider\/accounts\/([^/]+)\/verify$/,name:"verifyNativeProviderAccount"},
+  {method:"PUT",pattern:/^\/agents\/([^/]+)\/source\/native-exclusions$/,name:"setSourceNativeExclusions"},
   {method:"POST",pattern:/^\/agents\/([^/]+)\/source\/tools$/,name:"bindSourceTool"},
   {method:"POST",pattern:/^\/agents\/([^/]+)\/source\/resolve$/,name:"resolveSourceSync"},
   {method:"POST",pattern:/^\/agents\/([^/]+)\/source\/project-review$/,name:"reviewSourceProject"},
@@ -1951,6 +1952,8 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
   // the address its request reached), so the origin here is never served.
   const lister = createLister(store, () => viewDepsFor(ownOriginOf()), {
     log: (what, error) => log?.(logLine(what, { error: error.message })),
+    // Once per start: whether it relisted the failed runs' listings, and how many rows it marked (run-listing.ts).
+    relisted: ({ keyed, marked }) => log?.(logLine("run_listing_relist", { keyed: String(keyed), marked })),
     ...(options.listerIdleMs !== undefined ? { idleMs: options.listerIdleMs } : {}),
   });
   /** Whether the offers held now were made from `inputs` (offersInputs). */
@@ -6365,8 +6368,10 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
           throw error;
         }
       }
+      case "setSourceNativeExclusions":
       case "setSourceToolSelection": {
         const body = await bodyOf(req);
+        const nativeOnly = found.name === "setSourceNativeExclusions";
         if (!byOwnerSession(req) && (!tokenUsed.has(req) || byConsoleSession(req))) throw new ApiError("forbidden", "Only the owner or server API token can change source tool choices.");
         if (typeof body.snapshot !== "string" || !/^[a-f0-9]{64}$/.test(body.snapshot) || typeof body.revision !== "string")
           throw new ApiError("input_invalid", "Choose the reviewed source snapshot and current agent revision.");
@@ -6375,23 +6380,26 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
           const record = await updating.get(id), entry = await needAgent(id);
           if (!record?.snapshot) throw new ApiError("agent_not_runnable", "Upload the complete setup before choosing its tools.");
           if (record.snapshot !== body.snapshot || entry.agent.currentRevision !== body.revision) throw new ApiError("precondition_failed", "The source or revision changed; review the tool choices again.");
-          const snapshot = await updating.options.read(id, record.snapshot), choice = sourceToolSelectionChoice(body, snapshot);
-          const checked = await validateSourceToolSelection(store, id, snapshot, choice);
+          const snapshot = await updating.options.read(id, record.snapshot), previousChoice = await readToolSelection(store, id);
+          const authority = nativeOnly ? await updating.options.authorize(id, "move") : undefined;
+          const choice = nativeOnly ? sourceNativeExclusionChoice(body, snapshot, previousChoice)
+            : sourceToolSelectionChoice(body, snapshot, previousChoice.selection);
+          const checked = nativeOnly ? { catalog: previousChoice.catalog ?? {} } : await validateSourceToolSelection(store, id, snapshot, choice);
           // Catalogue availability is independent of a draft's unrelated model or source-account prerequisites.
           const selected: NewRevision = { id: uuidv7(), kind: "agentic", body: { instructions: "", skills: {}, tools: choice.added_tools } };
-          if (choice.added_tools.length) { (await mcpListingOf(selected, entry.revision?.mcpPin, (await store.agents.workspace(id)) ?? null)).pin(); await monidPinOf(selected); }
+          if (!nativeOnly && choice.added_tools.length) { (await mcpListingOf(selected, entry.revision?.mcpPin, (await store.agents.workspace(id)) ?? null)).pin(); await monidPinOf(selected); }
           const moved = sourceSyncOf(entry.revision?.body);
           try {
             await saveToolSelection(store, id, choice, checked.catalog, moved ? async () => {
               if (!record.enabled) throw new ApiError("agent_not_runnable", "Resume source sync before changing its tools.");
-              if (await updating.reconcile(id, { destination: true, snapshot: record.snapshot, toolsOnly: true }) === "conflict")
+              if (await updating.reconcile(id, { destination: true, snapshot: record.snapshot, toolsOnly: true, ...(nativeOnly ? { ifNoActiveRuns: true } : {}) }) === "conflict")
                 throw new ApiError("precondition_failed", "Resolve managed configuration changes before choosing different tools.");
             } : async () => {
               const { guards } = await guardedToolSelection(store, id), previous = entry.revision!;
               await store.agents.addRevision({ agentId: id, id: uuidv7(), kind: previous.kind, body: previous.body, skills: previous.skills,
                 ...(previous.mcpPin ? { mcpPin: previous.mcpPin } : {}), ...(previous.monidPin ? { monidPin: previous.monidPin } : {}),
-                ifCurrent: previous.id, settingsGuards: [...guards, { key: sourceKey(id), fields: { id: record.id, generation: record.generation, snapshot: record.snapshot, sequence: record.sequence } }] });
-            });
+                ifCurrent: previous.id, ...(nativeOnly ? { ifNoActiveRuns: true } : {}), settingsGuards: [...guards, ...(authority?.guards ?? []), { key: sourceKey(id), fields: { id: record.id, generation: record.generation, snapshot: record.snapshot, sequence: record.sequence } }] });
+            }, previousChoice);
           } catch (error) {
             if (error instanceof SourcePreparationError || error instanceof SnapshotError) throw new ApiError("agent_not_runnable", error.message);
             throw error;
