@@ -114,8 +114,6 @@ def authorization_error(error):
         raise ValueError("device_authorization_denied") from None
     if code == "expired_token":
         raise ValueError("device_authorization_expired") from None
-    if code in {"device_entitlement_required", "entitlement_required"}:
-        raise ValueError("device_entitlement_required") from None
     if isinstance(code, str) and code in {"unauthorized_client", "invalid_client", "unsupported_grant_type"}:
         raise ValueError("device_authorization_unavailable") from None
     raise error

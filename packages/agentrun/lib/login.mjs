@@ -132,7 +132,7 @@ function secretClient(clientOf, target, io, secrets, forbidden = secretWriteForb
       const what = response.status === 501 ? "The server does not offer it here" : "The server refused it";
       // A 403 is said in this CLI's own words for the request it refused, since the server's are not shown: a workspace
       // that lacks an entitlement by that line alone, any other 403 by `forbidden`'s.
-      const unentitled = entitlementLine(target.base, error);
+      const unentitled = entitlementLine(target.base, response.status, error);
       const where = response.status === 403 && !unentitled ? forbidden(error, secrets) : "";
       client.io.stderr.write(`${what}: ${response.status}${named}. Its answer is not shown, since it could quote the secret sent.${where}\n`);
       if (unentitled) client.io.stderr.write(`${unentitled}\n`);

@@ -11,6 +11,7 @@ import { createServer } from "node:http";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
+import { CLOUD_CONSOLE, CLOUD_URL, consoleOf } from "../lib/target.mjs";
 
 const BIN = new URL("../bin/agentrun.mjs", import.meta.url).pathname;
 /** A loopback API base nothing answers: on a port this process held and let go. */
@@ -166,47 +167,52 @@ test("login refused 403 with no scope named, or a scope that quotes the key: say
   }
 });
 
-/** A loopback server that answers every request `status` with an error whose code is `code`, as a hosted install
- *  answers a workspace that has neither a verified phone with a claimed offer nor funds; `base` is its API base. */
-async function unentitled(t, status, code = "entitlement_required") {
-  const body = JSON.stringify({ error: { code, message: "Add funds to continue.", retryable: false, request_id: "r-2" } });
+/** A loopback server that answers every request `status` with `error`; `base` is its API base. */
+async function answering(t, status, error) {
+  const body = JSON.stringify({ error: { message: "Add funds to continue.", retryable: false, request_id: "r-2", ...error } });
   const server = createServer((req, res) => req.resume().on("end", () => res.writeHead(status, { "content-type": "application/json" }).end(body)));
   await new Promise((resolve) => server.listen(0, "127.0.0.1", resolve));
   t.after(() => server.close());
   return `http://127.0.0.1:${server.address().port}/v2`; // key-gate: loopback-rule this test's own server
 }
 
+/** What a hosted install answers for a workspace that has neither a verified phone with a claimed offer nor funds. */
+const UNENTITLED = { code: "forbidden", details: { reason: "entitlement_required" } };
 const ENTITLEMENT = (origin) => `This workspace needs a verified phone and a claimed offer, or funds, to use the API. Verify a phone and claim an offer, or add funds, in the console at ${origin}, then run the command again.`;
 
-test("a request refused entitlement_required: the server's answer first, as it is, then that the workspace needs a verified phone and a claimed offer, or funds, and the server's console; the key is never shown; the status's exit code", async (t) => {
-  for (const [status, exit] of [[402, 1], [403, 4]]) {
-    const base = await unentitled(t, status);
-    const key = keyOf();
-    const { env } = scratch();
-    const r = await cli({ ...env, AGENTRUN_API_KEY: key }, ["agents", "list", "--base-url", base]);
+test("the console the entitlement line names: AgentRun cloud's console for cloud's API, else the server's own origin", () => {
+  assert.equal(consoleOf(`${CLOUD_URL}/v2`), CLOUD_CONSOLE);
+  assert.equal(consoleOf("https://agentrun.example.com/prefix/v2"), "https://agentrun.example.com");
+});
+
+test("a request refused 403 forbidden with details.reason entitlement_required: the server's answer first, as it is, then that the workspace needs a verified phone and a claimed offer, or funds, and the server's console; the key is never shown; exit 4", async (t) => {
+  const base = await answering(t, 403, UNENTITLED);
+  const key = keyOf();
+  const r = await cli({ ...scratch().env, AGENTRUN_API_KEY: key }, ["agents", "list", "--base-url", base]);
+  assert.equal(r.code, 4, r.err);
+  const [first, ...rest] = r.err.trimEnd().split("\n");
+  assert.deepEqual(JSON.parse(first).error.details, UNENTITLED.details, "the server's answer first, as it is");
+  assert.deepEqual(rest, [ENTITLEMENT(new URL(base).origin)], r.err);
+  assert.deepEqual(pieces(r.err, key), [], "no piece of the key");
+});
+
+test("no entitlement line for another reason, another code or another status", async (t) => {
+  for (const [status, error, exit] of [[403, { code: "forbidden", details: { reason: "scope_denied" } }, 4], [403, { code: "entitlement_required" }, 4], [402, UNENTITLED, 1]]) {
+    const base = await answering(t, status, error);
+    const r = await cli({ ...scratch().env, AGENTRUN_API_KEY: keyOf() }, ["agents", "list", "--base-url", base]);
     assert.equal(r.code, exit, r.err);
-    const [first, ...rest] = r.err.trimEnd().split("\n");
-    assert.equal(JSON.parse(first).error.code, "entitlement_required", "the server's answer first, as it is");
-    assert.deepEqual(rest, [ENTITLEMENT(new URL(base).origin)], r.err);
-    assert.deepEqual(pieces(r.err, key), [], "no piece of the key");
+    assert.doesNotMatch(r.err, /verified phone/, r.err);
   }
 });
 
-test("another refusal code adds no entitlement line", async (t) => {
-  const base = await unentitled(t, 403, "forbidden");
-  const r = await cli({ ...scratch().env, AGENTRUN_API_KEY: keyOf() }, ["agents", "list", "--base-url", base]);
-  assert.equal(r.code, 4, r.err);
-  assert.doesNotMatch(r.err, /verified phone/, r.err);
-});
-
-test("login whose check is refused entitlement_required: the status and code, never the server's answer, then the entitlement line, then that nothing was written; the key is never shown; exit 4", async (t) => {
-  const base = await unentitled(t, 403);
+test("login whose check is refused for the workspace's entitlement: the status and code, never the server's answer, then the entitlement line in place of the scope words, then that nothing was written; the key is never shown; exit 4", async (t) => {
+  const base = await answering(t, 403, UNENTITLED);
   const key = keyOf();
   const { env } = scratch();
   const r = await login(env, base, key);
   assert.equal(r.code, 4, r.err);
   assert.deepEqual(r.err.trimEnd().split("\n"), [
-    "The server refused it: 403 entitlement_required. Its answer is not shown, since it could quote the secret sent.",
+    "The server refused it: 403 forbidden. Its answer is not shown, since it could quote the secret sent.",
     ENTITLEMENT(new URL(base).origin),
     `The server at ${base} refused the token; nothing was written.`,
   ], r.err);

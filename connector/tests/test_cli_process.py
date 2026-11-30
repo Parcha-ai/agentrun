@@ -1016,9 +1016,6 @@ class CliProcessTests(unittest.TestCase):
                 "--select", selected["id"], "--yes", "--no-start"]
         cases = [("/oauth/token", 400, {"error": "access_denied", "error_description": "SECRET details"}, "device_authorization_denied"),
                  ("/oauth/token", 400, {"error": "expired_token"}, "device_authorization_expired"),
-                 ("/oauth/token", 403, {"error": "device_entitlement_required", "error_description": "SECRET details"},
-                  "device_entitlement_required"),
-                 ("/oauth/device", 400, {"error": "device_entitlement_required"}, "device_entitlement_required"),
                  ("/oauth/device", 400, {"error": "unauthorized_client"}, "device_authorization_unavailable"),
                  ("/api/v2/control/auth/device", 503, {"detail": {"code": "device_authorization_unavailable"}}, "device_authorization_unavailable")]
         device = peer.respond("POST", "/oauth/device", {})[1]

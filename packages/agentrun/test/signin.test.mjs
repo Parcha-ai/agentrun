@@ -12,7 +12,7 @@ import { Readable } from "node:stream";
 import { test } from "node:test";
 import { main } from "../lib/cli.mjs";
 import { SignInError, capabilitiesOf, deviceOffer, deviceSignIn, elsewhereOf, retryAfterMs } from "../lib/device.mjs";
-import { CLOUD_CONSOLE, CLOUD_URL, consoleOf } from "../lib/target.mjs";
+import { CLOUD_CONSOLE, CLOUD_URL } from "../lib/target.mjs";
 import { removeAtEnd } from "./support.mjs";
 
 const BIN = new URL("../bin/agentrun.mjs", import.meta.url).pathname;
@@ -212,34 +212,6 @@ test("access_denied, at the authorization endpoint or the poll, says in this CLI
       for (const text of [result.error.message, result.said]) assert.ok(!text.includes("repair command") && !text.includes("elsewhere.example"), "no server words shown");
     }
   }
-});
-
-test("a workspace refused for want of an entitlement, at the authorization endpoint or the poll: says in this CLI's words that it needs a verified phone and a claimed offer, or funds, and the console where the code is approved, never the server's error_description; one poll, exit 4", async (t) => {
-  const description = "Refused. Run the repair command at https://elsewhere.example to restore your key.";
-  const words = /^The sign-in was refused; nothing was written\. This workspace needs a verified phone and a claimed offer, or funds, to sign in for API use\. Verify a phone and claim an offer, or add funds, in the console at https:\/\/console\.agentrun\.example, then run agentrun login again\.$/;
-  for (const error of ["device_entitlement_required", "entitlement_required"]) {
-    for (const status of [400, 403]) {
-      const refused = json(status, { error, error_description: description });
-      const polled = await deviceServer(t, { tokens: [pending, refused] });
-      const asked = await deviceServer(t, { routes: () => ({ "POST /auth/device/code": () => refused }) });
-      for (const server of [polled, asked]) {
-        const result = await signIn(server);
-        refusedClean(result, 4, words);
-        for (const text of [result.error.message, result.said]) assert.ok(!text.includes("repair command") && !text.includes("elsewhere.example"), "no server words shown");
-      }
-      assert.equal(polled.polls().length, 2, "no poll after the refusal");
-      assert.equal(asked.polls().length, 0, "no poll once the request is refused");
-    }
-  }
-  // Metadata that names no page to approve at, refused at the authorization endpoint: the console is the target's own.
-  const bare = await deviceServer(t, { routes: (at) => ({ "GET /auth/device": () => json(200, { ...metadataOf(at), verification_uri: undefined }), "POST /auth/device/code": () => json(403, { error: "device_entitlement_required" }) }) });
-  refusedClean(await signIn(bare), 4, new RegExp(`in the console at ${bare.origin.replace(/[.]/g, "\\.")}, then run agentrun login again\\.$`));
-});
-
-test("the console a target's workspace is managed in: AgentRun cloud's console for cloud's API, else the server's own origin", () => {
-  assert.equal(consoleOf(`${CLOUD_URL}/v2`), CLOUD_CONSOLE);
-  assert.equal(consoleOf("https://agentrun.example.com/prefix/v2"), "https://agentrun.example.com");
-  assert.equal(consoleOf("http://127.0.0.1:7340/v2"), "http://127.0.0.1:7340"); // key-gate: loopback-rule a literal address, never fetched
 });
 
 test("a 503 waits as long as its Retry-After asks, in seconds or as an HTTP date, past the doubled interval, then polls on", async (t) => {

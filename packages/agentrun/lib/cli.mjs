@@ -331,7 +331,7 @@ function clientOf(target, io) {
       if (!bytes.length || bytes.at(-1) !== 10) io.stderr.write("\n");
       // The server's answer stays first and whole; the CLI's own line follows it.
       if (response.status === 401 && target.keyFrom) io.stderr.write(`${keyRefused(target)}\n`);
-      const unentitled = entitlementLine(target.base, jsonOf(bytes)?.value?.error);
+      const unentitled = entitlementLine(target.base, response.status, jsonOf(bytes)?.value?.error);
       if (unentitled) io.stderr.write(`${unentitled}\n`);
       return refusalExit(response.status);
     },
