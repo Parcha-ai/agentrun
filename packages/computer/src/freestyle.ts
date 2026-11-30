@@ -269,7 +269,7 @@ class FreestyleHost implements MachineHost {
 		const { body: answer } = await this.#call("POST", `/v5/vms/${vmId(id)}/exec-await`, ctx, { json: body, accept: (status) => status === 200, retry: once ? (status) => status === 429 : true });
 		const { stdout, stderr, statusCode } = (answer ?? {}) as { stdout?: unknown; stderr?: unknown; statusCode?: unknown };
 		const out = { stdout: typeof stdout === "string" ? stdout : "", stderr: typeof stderr === "string" ? stderr : "" };
-		if (statusCode === undefined || statusCode === null) throw new HostError("timeout", `Freestyle's exec in ${id} answered no exit status: its timeout killed the command (${lastWords({ ...out, exit: -1 }) || "no output"})`);
+		if (statusCode === undefined || statusCode === null) throw new HostError("timeout", `Freestyle's exec in ${id} answered no exit status: its timeout killed the command (${lastWords({ ...out, exit: -1 }, env) || "no output"})`);
 		if (!isWhole(statusCode)) throw new HostError("vendor", `Freestyle's exec in ${id} answered an exit status that is no number: ${show(statusCode)}`);
 		return { ...out, exit: statusCode };
 	}
