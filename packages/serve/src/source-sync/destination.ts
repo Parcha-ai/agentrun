@@ -198,11 +198,9 @@ export async function bindSourceTool(store: Store, agentId: string, source: Sour
   }
 }
 
-/** Only explicitly represented native policies are mapped. Unknown constraints never disappear into a permissive
- * host default. File operations are workspace-scoped; shell work requires the host's real sandbox and network rule. */
-export function sourcePolicy(snapshot: SourceSnapshot, boxes: readonly BoxOffer[], external: readonly string[]) {
-  const policy = snapshot.configuration.permissions, evidence = snapshot.configuration.native_tools;
-  const block = () => refused("policy_mapping", "This source permission policy needs a supported AgentRun equivalent before Move.", "configuration.permissions");
+/** Resolve native requirements against the selected adapter's actual host tools, independently of account setup. */
+export function sourceNativeToolMapping(snapshot: SourceSnapshot) {
+  const evidence = snapshot.configuration.native_tools;
   if (!evidence?.complete) return refused("native_tool_closure", "Sync complete native tool requirements before Move.", "configuration.native_tools");
   const capabilities = new Set(evidence.capabilities), tools = new Set<string>();
   const missing = (name: string) => refused("native_capability", `The source capability ${JSON.stringify(name)} needs a verified equivalent on this agent's destination harness.`, "configuration.native_tools");
@@ -235,6 +233,16 @@ export function sourcePolicy(snapshot: SourceSnapshot, boxes: readonly BoxOffer[
       tools.add(name);
     }
   }
+  return { tools: [...tools].sort() };
+}
+
+/** Only explicitly represented native policies are mapped. Unknown constraints never disappear into a permissive
+ * host default. File operations are workspace-scoped; shell work requires the host's real sandbox and network rule. */
+export function sourcePolicy(snapshot: SourceSnapshot, boxes: readonly BoxOffer[], external: readonly string[]) {
+  const native = sourceNativeToolMapping(snapshot);
+  if ("blockers" in native) return native;
+  const policy = snapshot.configuration.permissions, capabilities = new Set(snapshot.configuration.native_tools!.capabilities);
+  const block = () => refused("policy_mapping", "This source permission policy needs a supported AgentRun equivalent before Move.", "configuration.permissions");
   let shellPermission: "allow" | "ask", externalPermission: "allow" | "ask";
   if (sourceRuntimeProtocol(snapshot.source.runtime) === "pi-settings") {
     if (Object.keys(policy).some(key => !["tools", "project_trust"].includes(key)) || !Array.isArray(policy.tools)
@@ -262,7 +270,7 @@ export function sourcePolicy(snapshot: SourceSnapshot, boxes: readonly BoxOffer[
   }
   const box = boxes.find(box => box.available && BOX_IDS.includes(box.id) && box.network !== "none");
   if (!box) return refused("execution_environment", "Set up an AgentRun sandbox with the network access this source requires.");
-  const names = [...tools].sort();
+  const names = native.tools;
   return { source: policy, tools: names, approvals: "ask" as const, place: { mode: "sandbox", box: box.id } as Place,
     computer: { kind: "sandbox" as const, provider: box.id },
     toolSettings: Object.fromEntries([...names, ...external].map(name => [NEW_AGENT_TOOLS.includes(name) ? "bash" : name, { permission: external.includes(name) ? externalPermission : NEW_AGENT_TOOLS.includes(name) ? shellPermission : "allow" }])) };

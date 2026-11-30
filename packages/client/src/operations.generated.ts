@@ -1373,7 +1373,7 @@ export type Capabilities = {
     setup_restore?: 1;
     runtimes: Array<"claude-code" | "codex" | "pi">;
     scopes: Array<"setup">;
-    native_exclusions?: Array<"apps" | "plugins" | "image_generation" | "cloud_skills" | "goals" | "web_search">;
+    native_exclusions?: Array<"apps" | "plugins" | "image_generation" | "cloud_skills" | "goals" | "web_search" | "subagents">;
     repository?: {
       version: 1;
       provider: "github";

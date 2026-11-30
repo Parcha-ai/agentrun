@@ -295,7 +295,7 @@ export interface components {
       setup_restore?: 1;
       runtimes: ("claude-code" | "codex" | "pi")[];
       scopes: "setup"[];
-      native_exclusions?: ("apps" | "plugins" | "image_generation" | "cloud_skills" | "goals" | "web_search")[];
+      native_exclusions?: ("apps" | "plugins" | "image_generation" | "cloud_skills" | "goals" | "web_search" | "subagents")[];
       repository?: {
         version: 1;
         provider: "github";

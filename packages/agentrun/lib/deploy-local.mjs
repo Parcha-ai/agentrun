@@ -13,7 +13,7 @@ const RUNTIMES = ["claude-code", "codex", "pi"];
 const ID = /^[A-Za-z0-9_-]{1,160}$/;
 const DIGEST = /^[a-f0-9]{64}$/;
 const MAX_BODY = 128 * 1024 * 1024;
-const NATIVE_EXCLUSIONS = ["apps", "plugins", "image_generation", "cloud_skills", "goals", "web_search"];
+const NATIVE_EXCLUSIONS = ["apps", "plugins", "image_generation", "cloud_skills", "goals", "web_search", "subagents"];
 // Only these fixed exporter explanations may reach output; arbitrary exception text and codes stay private.
 const CAPTURE_DETAILS = new Map([
   ["limit", new Set([

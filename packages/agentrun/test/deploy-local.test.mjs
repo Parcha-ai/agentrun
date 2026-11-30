@@ -341,9 +341,14 @@ test("a connected agent never sends its saved connector credential to another de
 });
 
 test("a missing or incompatible destination capability refuses before reading the local setup", async t => {
-  for (const capability of [undefined, false, { version: 1, scopes: ["setup"], runtimes: ["codex"] }, { version: 1, runtimes: ["pi"] }, { version: 1, scopes: ["project"], runtimes: ["pi"] }, { version: 1, scopes: ["setup"], runtimes: ["codex"], native_exclusions: [] }]) {
+  const codex = { version: 1, scopes: ["setup"], runtimes: ["codex"] };
+  const cases = [undefined, false, codex, { version: 1, runtimes: ["pi"] }, { version: 1, scopes: ["project"], runtimes: ["pi"] }].map(capability => ({ capability, from: "pi" }));
+  cases.push({ capability: { ...codex, native_exclusions: [] }, from: "codex", excluded: "plugins" },
+    { capability: codex, from: "codex", excluded: "subagents" },
+    { capability: { ...codex, native_exclusions: ["plugins"] }, from: "codex", excluded: "subagents" });
+  for (const { capability, from, excluded } of cases) {
     const local = setup(t), peer = destination({ capability: capability ?? null });
-    local.ctx.values = { from: capability?.native_exclusions ? "codex" : "pi", to: "cloud", yes: true, ...(capability?.native_exclusions ? { "exclude-native": ["plugins"] } : {}) };
+    local.ctx.values = { from, to: "cloud", yes: true, ...(excluded ? { "exclude-native": [excluded] } : {}) };
     local.ctx.args = ["/projects/example"];
     local.ctx.cli.targetOf = () => target;
     local.ctx.cli.baseOf = value => value;
@@ -375,19 +380,21 @@ test("capture failures explain fixed limits and policy changes without exposing 
   });
 });
 
-test("explicit exclusions reach capture and remain visible in a dry-run without uploads", async t => {
-  const local = setup(t), peer = destination();
-  local.ctx.values = { from: 'codex', to: 'cloud', yes: true, 'dry-run': true, 'exclude-tool': ['local-server'], 'exclude-native': ['plugins'], 'exclude-skill': [excludedSkill.name] };
+for (const nativeExclusion of ["plugins", "subagents"]) test(`explicit ${nativeExclusion} exclusions reach capture and remain visible in a dry-run without uploads`, async t => {
+  const local = setup(t), peer = destination({ capability: { version: 1, scopes: ["setup"], runtimes: ["codex"], native_exclusions: [nativeExclusion] } });
+  local.ctx.values = { from: 'codex', to: 'cloud', yes: true, 'dry-run': true, 'exclude-tool': ['local-server'], 'exclude-native': [nativeExclusion], 'exclude-skill': [excludedSkill.name] };
   local.ctx.args = ['/projects/example'];
   local.ctx.cli.targetOf = () => target; local.ctx.cli.baseOf = value => value;
-  const exclusions = [{ kind: 'tool', name: 'local-server' }, { kind: 'native', name: 'plugins' }, excludedSkill];
+  const exclusions = [{ kind: 'tool', name: 'local-server' }, { kind: 'native', name: nativeExclusion }, excludedSkill];
   assert.equal(await localSetup(local.ctx, { fetch: peer.fetch, capture: options => {
-    assert.deepEqual(options.excludeTools, ['local-server']); assert.deepEqual(options.excludeNative, ['plugins']);
+    assert.deepEqual(options.excludeTools, ['local-server']); assert.deepEqual(options.excludeNative, [nativeExclusion]);
     assert.deepEqual(options.excludeSkills, [excludedSkill.name]);
     const result = captured(); result.snapshot.exclusions = exclusions;
     result.snapshot.skills.push({ name: 'test', source: '/skills/project/test' }); return result;
   } }), 0);
   assert.deepEqual(JSON.parse(local.output().out).exclusions, exclusions);
+  const resume = JSON.parse(local.output().out).source_resume.args;
+  assert.equal(resume[resume.indexOf("--exclude-native") + 1], nativeExclusion, "recapture preserves the reviewed native exclusion");
   assert.deepEqual(JSON.parse(local.output().out).skill_selections, [
     { id: '87ebcbceffe84e3dcd0f773ae30987cf7c58da566470327c19aa44111e48bcb3', name: 'test', source: '/skills/user/test' },
     { id: '82cefcde0a56b608b47b28bd91352548d795b49cfc39a1a832aaf0b5e2f90bfa', name: 'test', source: '/skills/project/test' },

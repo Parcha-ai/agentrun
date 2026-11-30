@@ -1002,9 +1002,31 @@ test('an inherited source Git executable is never run from the exported project'
 
 test('Codex model-selected subagents need the actual agents disable, not the legacy feature alone', async t => {
   const f = await fixture(t); f.target.model = 'gpt-6-sol';
-  await f.put(join(f.home, '.codex', 'config.toml'), '[features]\nmulti_agent = false\n' + trusted(f.project), true);
-  assert.ok((await f.snapshot()).configuration.native_tools.capabilities.includes('subagents'));
-  await f.put(join(f.home, '.codex', 'config.toml'), '[agents]\nenabled = false\n' + trusted(f.project), true);
+  const config = join(f.home, '.codex', 'config.toml');
+  const original = '[features]\nmulti_agent = false\n' + trusted(f.project);
+  await f.put(config, original, true);
+  for (const name of ['first', 'second']) {
+    const skill = join(f.home, '.codex', 'skills', name);
+    await f.put(join(skill, 'SKILL.md'), `Read assets/reference.txt for ${name}.`, true);
+    await f.put(join(skill, 'assets', 'reference.txt'), `Full authored ${name} reference.`, false, 0o640);
+  }
+  const before = await f.snapshot({ scope: 'setup' });
+  assert.equal(before.complete, true, JSON.stringify(before.blockers));
+  assert.ok(before.configuration.native_tools.capabilities.includes('subagents'));
+  const selected = await f.snapshot({ scope: 'setup', excludeNative: ['subagents'] });
+  assert.equal(selected.complete, true, JSON.stringify(selected.blockers));
+  validateSourceSnapshot(selected);
+  assert.deepEqual(selected.configuration.native_tools.capabilities, before.configuration.native_tools.capabilities.filter(name => name !== 'subagents'));
+  assert.ok(selected.configuration.native_tools.disabled.includes('subagents'));
+  assert.deepEqual(selected.exclusions, [{ kind: 'native', name: 'subagents' }]);
+  assert.deepEqual(selected.configuration.permissions, before.configuration.permissions);
+  assert.deepEqual(selected.skills.map(skill => skill.name).sort(), ['first', 'second']);
+  assert.deepEqual(selected.skills, before.skills);
+  assert.deepEqual(selected.entries, before.entries);
+  assert.deepEqual(selected.blobs, before.blobs);
+  assert.equal(await readFile(config, 'utf8'), original);
+  assert.equal((await f.snapshot({ scope: 'setup' })).digest, before.digest, 'an exclusion never changes the next unselected capture');
+  await f.put(config, '[agents]\nenabled = false\n' + trusted(f.project), true);
   assert.ok((await f.snapshot()).configuration.native_tools.disabled.includes('subagents'));
 });
 
