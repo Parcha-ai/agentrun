@@ -335,6 +335,9 @@ export const installHash = (source: string) => `#/templates/install?src=${encode
  *  show first: a schedule with when it runs and its next run, as the Triggers page says them. */
 /** How long the Apply page waits on one of its new triggers' read-back before it leaves that trigger out. */
 export const TRIGGER_READ_MS = 3_000;
+/** Where a kept webhook's secret is, said before its read-back names its signature: Stream's is given with Set secret,
+ *  and Rotate refuses it; another's is shown by Rotate. */
+export const HOOK_SECRET_UNREAD = "Open it for its secret: Set secret for a Stream webhook, Rotate for another";
 /** What an apply did to its agent, as its answer says it (agent_change, revision_version): the title's last word and the
  *  sentence above its warnings. An Update that changed nothing wrote no revision, and says so. */
 const CHANGE_WORDS: Record<TemplateApplied["agent_change"], { title: string; said: (rev: number) => string }> = {
@@ -536,19 +539,22 @@ function ApplyTemplate({ v2, template: t, go, playground = false, draft, model: 
         })}
         {/* Every trigger the apply made or kept, of any kind, by the package's name for it: what starts it in words and
             whether it is on. A schedule read back says its line and next run (scheduleLine), as the Triggers page does. A
-            webhook with no webhook_secrets item (one the apply kept) says its page is where its secret is. */}
+            webhook with no webhook_secrets item (one the apply kept) says its page is where its secret is: Set secret for
+            a Stream one, Rotate for another, and both until it is read back. */}
         {made.triggers.length > 0 && (
           <ul className="mt-4 divide-y border" aria-label="Triggers">
             {made.triggers.map((x) => {
               const s = schedules.find((one) => one.id === x.trigger_id);
               const kept = x.kind === "webhook" && !made.webhook_secrets?.some((one) => one.trigger_id === x.trigger_id);
               const hook = kept ? hooks.find((one) => one.id === x.trigger_id) : undefined;
-              const stream = hook?.source.signature === "stream";
+              // Its signature is known once it is read back. Until then (a read that failed, or one not answered within
+              // TRIGGER_READ_MS) the words name both ways, so a Stream webhook is never sent to Rotate, which refuses it.
+              const secretWords = !hook ? HOOK_SECRET_UNREAD : hook.source.signature === "stream" ? "Open it to give it Stream's secret (Set secret)" : "Open it to get its signing secret (Rotate)";
               return (
                 <li key={x.trigger_id} data-trigger={x.trigger_id} className="px-4 py-3">
                   <div className="flex flex-wrap items-center gap-2">
                     <a href={`#/triggers/${encodeURIComponent(x.trigger_id)}`} className="break-words text-prose font-semibold hover:underline">{x.name}</a>
-                    {kept && <span className="text-small text-muted-foreground">{stream ? "Open it to give it Stream's secret (Set secret)" : "Open it to get its signing secret (Rotate)"}</span>}
+                    {kept && <span className="text-small text-muted-foreground">{secretWords}</span>}
                     <Chip tone={x.enabled ? "success" : "plain"}>{x.enabled ? "on" : "off"}</Chip>
                   </div>
                   {/* Its kind and what starts a run of it, as the Triggers page says each kind. */}

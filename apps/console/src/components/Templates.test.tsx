@@ -748,7 +748,9 @@ describe("applying a template", () => {
   it("a webhook trigger the apply kept (no webhook_secrets item): the server's warning in its words, and its row links that trigger for its signing secret", async () => {
     const LEAD: TemplateView = { ...REVIEWER, name: "inbound-lead", triggers: [{ name: "lead-webhook", source: { kind: "webhook" } }, { name: "weekly", source: { kind: "schedule" } }] };
     const SAYS = "This webhook trigger's signing secret is not in an apply answer. Open its trigger in the console to get it (Rotate).";
-    const t = await open("inbound-lead", { templates: [LEAD], apply: async () => ({ template: "inbound-lead", version: "1.0.0", agent_id: "lead-1", triggers: LEAD_TRIGGERS,
+    // Read back, it is a webhook whose secret is made here (the standard signature), so its row names Rotate alone.
+    const READ = { id: "trg_hook", name: "lead-webhook", enabled: true, source: { kind: "webhook", signature: "standard" }, target: { kind: "start_run", agent_id: "lead-1", input: { content: "A lead." } } };
+    const t = await open("inbound-lead", { templates: [LEAD], triggers: { trg_hook: READ }, apply: async () => ({ template: "inbound-lead", version: "1.0.0", agent_id: "lead-1", triggers: LEAD_TRIGGERS,
       warnings: [{ field: "triggers.0.secret", reason: "not_allowed", message: SAYS }] }) });
     await t.type(t.host.querySelector('[data-field="parameters.repo"] input'), "acme/web");
     await t.click(t.button(/^Apply/));
@@ -781,6 +783,25 @@ describe("applying a template", () => {
     expect(row.textContent).toContain(PUBLIC);
     expect([...row.querySelectorAll("button")].some((b) => /Copy URL/.test(b.getAttribute("aria-label") ?? b.textContent ?? ""))).toBe(true);
   });
+
+  // Until a kept webhook is read back, its signature is unknown: its row may not send a Stream webhook to Rotate, which
+  // refuses it, so it names both ways. A read that fails stays so; one that hangs is so until it answers.
+  for (const [read, fake] of [["fails", {}], ["hangs", { stallTriggers: true }]] as const) {
+    it(`a kept webhook whose read-back ${read}: its row names Set secret for a Stream webhook and Rotate for another, never Rotate alone`, async () => {
+      const RING: TemplateView = { ...REVIEWER, name: "stream-router", triggers: [{ name: "stream-ring", source: { kind: "webhook" } }] };
+      const SAYS = "Stream makes this trigger's secret: give it on the trigger's page (Set secret).";
+      const t = await open("stream-router", { ...fake, templates: [RING], apply: async () => ({ template: "stream-router", version: "0.1.0", agent_id: "router-1",
+        triggers: [{ trigger_id: "trg_ring", name: "stream-ring", kind: "webhook", enabled: true }], warnings: [{ field: "triggers.0.secret", reason: "not_set_up_here", message: SAYS }] }) });
+      await t.type(t.host.querySelector('[data-field="parameters.repo"] input'), "acme/web");
+      await t.click(t.button(/^Apply/));
+      const row = t.host.querySelector('section[aria-label="Applied"] ul[aria-label="Triggers"] li[data-trigger="trg_ring"]')!;
+      expect(row.textContent).toContain("Open it for its secret: Set secret for a Stream webhook, Rotate for another");
+      expect(row.textContent).not.toContain("to get its signing secret (Rotate)");
+      expect(row.textContent).not.toContain("to give it Stream's secret (Set secret)");
+      // The trigger is still linked, so its page (which knows its signature) is a click away.
+      expect([...row.querySelectorAll('a[href="#/triggers/trg_ring"]')].map((a) => a.textContent)).toEqual(["stream-ring"]);
+    });
+  }
 
   const LEAD_T: TemplateView = { ...REVIEWER, name: "inbound-lead", triggers: [{ name: "lead-webhook", source: { kind: "webhook" } }, { name: "weekly", source: { kind: "schedule" } }] };
   const META = { name: "trigger:trg_hook", set: true, source: "console" as const, changed_at: "2026-11-10T08:00:00Z" };
