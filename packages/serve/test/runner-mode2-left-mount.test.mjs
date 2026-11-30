@@ -15,6 +15,7 @@ const { cliRunSpecFromLaunch } = await import("../dist/runner/cli-run-spec.js");
 const { LEFT_MS, leftOf } = await import("../dist/workspace/computer-left.js");
 const { FakeArchilDisk } = await import("./fixtures/archil-fake.mjs");
 const { RUN, mode2Run } = await import("./fixtures/mode2-mounted-run.mjs");
+const { until } = await import("./runner-support.mjs");
 
 const BUILDERS = [["pi's spec", undefined, adapterRunSpecFromLaunch], ["the CLI spec (opencode)", "opencode", cliRunSpecFromLaunch]];
 const INCARNATION = "inc-a";
@@ -26,7 +27,8 @@ const credentials = (run) => [...run.control.users.values()].map((user) => user.
 /** The requests to the control plane that remove a credential. */
 const removes = (run) => run.control.requests.filter((one) => one.method === "DELETE");
 
-/** A few turns of the event loop and a moment of the wall clock: a remove sent at the loss lands by then. */
+/** A few turns of the event loop and a moment of the wall clock, for what must not happen (a remove at the loss); what
+ *  must happen (a remove at an end or a drop) is waited for (`until`), however loaded the machine. */
 async function settle() {
   for (let turn = 0; turn < 20; turn += 1) await new Promise((resolve) => setImmediate(resolve));
   await new Promise((resolve) => setTimeout(resolve, 50));
@@ -67,7 +69,7 @@ for (const [name, harness, build] of BUILDERS) {
     assert.equal(leftOf(RUN), undefined, "nothing left any more");
 
     await second.spec.release();
-    await settle();
+    await until(() => credentials(run).length === 0 && run.mounts[0].releasedAt !== undefined, "the run's end lands", 10_000).catch(() => undefined);
     assert.deepEqual(credentials(run), [], "the run's end removes the credential the next claim took on");
     assert.notEqual(run.mounts[0].releasedAt, undefined, "and lets the sandbox go");
   });
@@ -93,7 +95,7 @@ test("pi's spec in Mode 2, a claim this runner lost while it goes on, never clai
   assert.equal(run.mounts[0].releasedAt, undefined, "still running before LEFT_MS");
 
   leftTimer();
-  await settle();
+  await until(() => credentials(run).length === 0 && run.mounts[0].releasedAt !== undefined, "the left sandbox's drop lands", 10_000).catch(() => undefined);
   assert.equal(leftOf(RUN), undefined, "dropped at LEFT_MS");
   assert.notEqual(run.mounts[0].releasedAt, undefined, "the left sandbox deleted");
   assert.deepEqual(credentials(run), [], "its mount's credential removed with it, by the lost claim's revoke");
