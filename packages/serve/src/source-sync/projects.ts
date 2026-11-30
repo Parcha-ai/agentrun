@@ -21,11 +21,15 @@ export interface ProjectDestination {
   /** Only this exclusive unadmitted run; wait for pending writes and refuse an admitted run. */
   undo(): Promise<void>;
 }
+type ProjectPlacementInput = { agentId: string; runId: string; launch: RunLaunch; revision: Pick<NewRevision, "id" | "kind" | "body">; snapshot: SourceSnapshot };
+
 export interface ProjectPlacementOptions {
   hold(input: { agentId: string; runId: string }): Promise<SourceIOReceipt>;
   /** Existing-only readonly cache: opening/closing it must never allocate storage or dispatch a write. */
   snapshots(agentId: string): Promise<{ workspace: Workspace; end(): Promise<void> }>;
-  destination(input: { agentId: string; runId: string; launch: RunLaunch; revision: Pick<NewRevision, "id" | "kind" | "body">; snapshot: SourceSnapshot }): Promise<ProjectDestination>;
+  /** Read-only prerequisites, before any destination allocation or write may have started. */
+  prepare?(input: ProjectPlacementInput): Promise<"sync" | undefined>;
+  destination(input: ProjectPlacementInput & { materialization?: "sync" }): Promise<ProjectDestination>;
   /** Copy already held local uploads before project seeding. Await every copy and hold cleanup; a failure has an
    * unknown write outcome and keeps ownership. Runs whose uploads were placed earlier do not call this capability. */
   placeUploads?(input: { runId: string; launch: RunLaunch; workspace: Workspace }): Promise<void>;
@@ -93,8 +97,10 @@ export function projectPlacement(options: ProjectPlacementOptions) {
         const reserved = ["project/inputs/message.md", "project/.agentrun/tmp", "project/.agentrun/output"];
         if (snapshot.entries.some(entry => entry.role === "project" && reserved.some(path => entry.path === path || entry.path.startsWith(`${path}/`))))
           throw new SnapshotError("conflict", "The source project includes a path reserved for run inputs or shell scratch; move that content before starting this project.");
+        const target = { agentId, runId, launch, revision, snapshot };
+        const materialization = await options.prepare?.(target);
         destinationStarted = true;
-        destination = await options.destination({ agentId, runId, launch, revision, snapshot });
+        destination = await options.destination({ ...target, ...(materialization ? { materialization } : {}) });
         let prepared = launch;
         if (!launch.filesPlaced && launch.files?.length) {
           if (!options.placeUploads) throw new SnapshotError("prerequisite", "This moved project's uploads must be placed before project admission.");

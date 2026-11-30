@@ -176,6 +176,7 @@ export async function archilClaim(options: ArchilClaimOptions): Promise<ArchilCl
   try {
     disk = (options.makeDisk ?? archilDisk)({
       disk: chosen.diskId,
+      signal: options.signal,
       region: settings.region,
       s3BaseUrl: settings.s3Url,
       key: () => {
