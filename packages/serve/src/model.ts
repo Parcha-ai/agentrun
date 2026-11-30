@@ -53,7 +53,9 @@ export const MODEL_PROVIDER = "agent-model";
 export const EFFORTS = ["low", "medium", "high"] as const;
 export type Effort = (typeof EFFORTS)[number];
 /** The thinking levels a revision or the host may name. Never off. */
-export const THINKING_LEVELS = ["low", "medium", "high", "xhigh", "max", "ultra"] as const;
+export const HOST_THINKING_LEVELS = ["low", "medium", "high", "xhigh", "max"] as const;
+/** Source-owned revisions can retain a native effort beyond the generic hosted choices. */
+export const THINKING_LEVELS = [...HOST_THINKING_LEVELS, "ultra"] as const;
 export type ThinkingLevel = (typeof THINKING_LEVELS)[number];
 export const TIERS = ["fast", "default", "strong"] as const;
 export type Tier = (typeof TIERS)[number];

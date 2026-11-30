@@ -208,16 +208,16 @@ for (const capability of ['planning', 'context_management', 'feedback']) test(`n
   assert.equal(sourcePolicy(snapshot('codex', [capability]), boxes, []).blockers[0].code, 'native_capability');
 });
 
-for (const runtime of ['codex', 'pi']) test(`an exact ${runtime} source model outside the picker uses the registered route and actual catalog`, async () => {
+for (const [runtime, thinking] of [['codex', 'max'], ['codex', 'ultra'], ['pi', 'high']]) test(`an exact ${runtime} source model and ${thinking} effort outside the picker use the registered route and actual catalog`, async () => {
   const { destinationPreparation } = await import('../dist/source-sync/destination.js');
   const deps = destinationPreparation({}, 'source-agent', { env: () => ({ OPENAI_API_KEY: 'fake-test-key', ANTHROPIC_API_KEY: 'fake-test-key' }), boxes: () => boxes,
     projectExecution: async () => ({ storage: 'local', isolation: 'process' }), check: async () => ({ warnings: [], stamp: {} }) });
   const source = snapshot(runtime); source.configuration.model = runtime === 'codex' ? 'gpt-5.5' : 'openai/gpt-5.5';
-  if (runtime === 'pi') source.configuration.thinking = 'high';
+  source.configuration.thinking = thinking;
   const result = await deps.model(source);
   assert.equal(result.blockers, undefined, JSON.stringify(result));
   assert.equal(result.model, 'openai/gpt-5.5'); assert.equal(result.sourceModel, source.configuration.model);
-  if (runtime === 'pi') { assert.equal(result.harness, 'pi'); assert.equal(result.thinking, 'high'); }
+  assert.equal(result.harness, runtime); assert.equal(result.thinking, thinking);
   source.configuration.model = 'gpt-nonexistent-fixture';
   assert.ok((await deps.model(source)).blockers?.length, 'ordinary catalog still refuses unknown exact IDs');
 });
