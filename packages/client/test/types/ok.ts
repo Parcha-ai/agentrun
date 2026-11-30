@@ -1,5 +1,16 @@
 // A consumer of the client as its README shows it: this file must typecheck.
 import { AgentRun, AgentRunRefused, AgentRunTimeout, type Run, type TimelinePage } from "@parcha/agentrun-client";
+import { BackendLearningClient, type BackendLearningStart, type ExternalLearningStart } from "@parcha/agentrun-client/learning";
+
+interface JobStart extends BackendLearningStart { jobId: string }
+export async function backendSource(): Promise<void> {
+  const sdk = new BackendLearningClient({ agentId: "sdk" });
+  const job: JobStart = { runtime: "codex-sdk", input: "Report status", instructions: "Be accurate", jobId: "job-1" };
+  await sdk.begin(job);
+  const external = new BackendLearningClient({ agentId: "platform" });
+  const task: ExternalLearningStart = { runtime: "external", platform: "Capy", input: "Report status", instructions: "Be accurate" };
+  await external.begin(task);
+}
 
 export async function consumer(): Promise<void> {
   const client = new AgentRun({ baseUrl: "https://agentrun.example.com/v2", apiKey: "key" });
@@ -7,6 +18,9 @@ export async function consumer(): Promise<void> {
   const id: string = agent.agent_id;
   const started = await client.runs.start(id, { input: { content: "Write notes.md." }, max_cost_usd: 0.5 }, { "Idempotency-Key": "start-1" });
   const run: Run = await client.runs.wait(started.run_id, { timeoutMs: 60_000, signal: AbortSignal.timeout(120_000) });
+  // A template's delete, written as before it took a sha (options second), and with the sha.
+  await client.template.delete("upload:notes", { signal: AbortSignal.timeout(5_000), timeoutMs: 5_000 });
+  await client.template.delete("upload:notes", { sha: "a".repeat(64) }, { timeoutMs: 5_000 });
   if (run.status === "input_required" && run.pending?.kind === "question") await client.runs.message(run.run_id, { content: "Europe" });
   if (run.pending?.kind === "budget") await client.runs.raiseCap(run.run_id, { max_cost_usd: 1 });
   const listed = await client.runs.list({ limit: 10 });

@@ -5,17 +5,19 @@
 import assert from "node:assert/strict";
 import { execFileSync, spawnSync } from "node:child_process";
 import { createHash } from "node:crypto";
+import { getEventListeners } from "node:events";
 import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, statSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
-import { checkLifetime, computerNameFor as nameOf } from "../dist/index.js";
+import { checkLifetime, computerNameFor as nameOf, pullTar, readFile } from "../dist/index.js";
+import { TREE_COPY_BYTES } from "../dist/hosted/download.js";
 import { HostError } from "../dist/host.js";
-import { DAEMON, DESKTOP_GROUPS, deferred, FAKE_DESCRIPTOR, fakeHost, gpuDescriptor, LINUX_GROUPS, NETWORK_DESCRIPTOR, NotFound, VERSION } from "./fake-host.mjs";
+import { MAX_READ_BYTES } from "../dist/surface/index.js";
+import { DAEMON, DESKTOP_GROUPS, deferred, FAKE_DESCRIPTOR, fakeHost, gpuDescriptor, LINUX_GROUPS, NETWORK_DESCRIPTOR, NotFound, tarOfPath, VERSION } from "./fake-host.mjs";
 
 const { HostedProvider } = await import("../dist/hosted/provider.js");
-const { hostedCommands } = await import("../dist/hosted/scripts.js");
-const { WINDOW_MANAGER } = await import("../dist/desktop.js");
+const { AGENTRUN_DIAL, dialLaunch, hostedCommands, initFlags, quote } = await import("../dist/hosted/scripts.js");
 const VALUES = await import("../dist/hosted/values.js");
 
 const COMPUTER = "agentrun.computer";
@@ -124,6 +126,17 @@ test("check() refuses, with no host call, what no hosted computer is: open, an a
 	assert.deepEqual(fields({ ...SPEC, gpu: { type: "H100", count: 1 } }), ["gpu"]);
 	assert.deepEqual(provider.check({ ...SPEC, lifetimeMs: HOUR + 1 }), checkLifetime(HOUR + 1, provider.capabilities()));
 	assert.deepEqual(fields({ ...SPEC, owner: { agent: "a1" } }), ["owner"], "no persistence: an owner is refused");
+	assert.deepEqual(fake.calls, []);
+});
+
+test("check() refuses a caller's label under a packed map's own keys (agentrun, agentrun-<n>) in words naming them, with no host call; agentrun-tool, agentrun.run and my-agentrun-0 are taken", () => {
+	const { provider, fake } = setup();
+	for (const key of ["agentrun", "agentrun-0", "agentrun-1", "agentrun-12"]) {
+		const refusals = provider.check({ ...SPEC, labels: { run: "r1", [key]: "pforged" } });
+		assert.deepEqual(refusals.map((r) => r.field), ["labels"], key);
+		assert.equal(refusals[0].message, `the label ${key} is reserved: agentrun and agentrun-<n> (agentrun-0, agentrun-1 and on) hold a computer's packed labels`);
+	}
+	for (const key of ["agentrun-tool", "agentrun.run", "my-agentrun-0", "agentrun-0x", "agentrun-"]) assert.deepEqual(provider.check({ ...SPEC, labels: { [key]: "v" } }), [], key);
 	assert.deepEqual(fake.calls, []);
 });
 
@@ -298,11 +311,116 @@ test("the root-only script, run by sh: group and other write go from each path a
 	}
 });
 
+test("start, run by sh under umask 022: init's log is root's alone, 0600", () => {
+	const root = mkdtempSync(join(tmpdir(), "computer-start-"));
+	try {
+		// Not root here: start reaches root through sudo -n, which this stand-in runs as it is.
+		const bin = join(root, "bin");
+		mkdirSync(bin);
+		writeFileSync(join(bin, "sudo"), '#!/bin/sh\n[ "$1" = -n ] && shift\nexec "$@"\n', { mode: 0o755 });
+		const log = join(root, "init.log");
+		const [, , script, name] = hostedCommands().start;
+		const ran = spawnSync("sh", ["-c", 'umask 022; exec sh -c "$@"', "sh", script, name, log, "true"], { env: { PATH: `${bin}:${process.env.PATH}` }, encoding: "utf8" });
+		assert.equal(ran.status, 0, ran.stdout + ran.stderr);
+		assert.equal(statSync(log).mode & 0o777, 0o600);
+	} finally {
+		rmSync(root, { recursive: true, force: true });
+	}
+});
+
+test("dialLaunch, run by sh: under umask 077, the root-only step when rootOnly names paths, then the sockets step, then agentrun-dial, the URL its quoted assignment when given; a step that fails never reaches agentrun-dial", () => {
+	const root = mkdtempSync(join(tmpdir(), "computer-dial-launch-"));
+	try {
+		// Not root here: the steps reach root through sudo -n, which this stand-in runs as it is.
+		const bin = join(root, "bin");
+		mkdirSync(bin);
+		writeFileSync(join(bin, "sudo"), '#!/bin/sh\n[ "$1" = -n ] && shift\nexec "$@"\n', { mode: 0o755 });
+		const dial = join(root, "agentrun-dial");
+		writeFileSync(dial, '#!/bin/sh\necho "dialed ${AGENTRUN_ATTACH_URL-unset} $(umask)"\n', { mode: 0o755 });
+		const local = join(root, "local");
+		mkdirSync(local);
+		const bus = join(root, "dbus-Y8OW6E3FDx");
+		execFileSync("python3", ["-I", "-c", "import socket, sys\ns = socket.socket(socket.AF_UNIX)\ns.bind(sys.argv[1])", bus]);
+		const linked = join(root, "linked");
+		symlinkSync(local, linked);
+		const ATTACH = "wss://agentrun.example/v2/computers/attach?a=1&b='2' $HOME";
+		// The line as dialLaunch gives it, with the box's agentrun-dial and /tmp's buses pointed here: nothing of this host's is touched.
+		const run = (options, { path = bin, env = {} } = {}) => {
+			const line = dialLaunch(options);
+			assert.ok(line.endsWith(` exec ${AGENTRUN_DIAL}`), line);
+			assert.equal(line.split(quote("/tmp/dbus-*")).length, 2, `one sockets step: ${line}`);
+			const here = `${line.replace(quote("/tmp/dbus-*"), quote(`${root}/dbus-*`)).slice(0, -AGENTRUN_DIAL.length)}${dial}`;
+			for (const open of [local, bus]) chmodSync(open, 0o777);
+			return spawnSync("sh", ["-c", `umask 022; ${here}`], { env: { PATH: `${path}:${process.env.PATH}`, ...env }, encoding: "utf8" });
+		};
+
+		const ran = run({ rootOnly: [local], attach: ATTACH });
+		assert.equal(ran.status, 0, ran.stdout + ran.stderr);
+		assert.equal(ran.stdout, `closed ${bus}\ndialed ${ATTACH} 0077\n`, "the buses closed, then agentrun-dial with the URL as given, under umask 077");
+
+		assert.equal(dialLaunch({ rootOnly: [] }), dialLaunch({}), "no paths: no root-only step");
+		assert.doesNotMatch(dialLaunch({}), /root-only|AGENTRUN_ATTACH_URL/);
+		const inherited = run({}, { env: { AGENTRUN_ATTACH_URL: "from-the-env" } });
+		assert.equal(inherited.status, 0, inherited.stdout + inherited.stderr);
+		assert.equal(inherited.stdout, `closed ${bus}\ndialed from-the-env 0077\n`, "no attach: agentrun-dial reads the URL from the env it inherits");
+
+		const refused = run({ rootOnly: [linked], attach: ATTACH });
+		assert.equal(refused.status, 6, refused.stdout + refused.stderr);
+		assert.match(refused.stdout, /is a symbolic link/);
+		assert.doesNotMatch(refused.stdout, /closed|dialed/, "a root-only step that fails runs neither the sockets step nor agentrun-dial");
+
+		// A chmod that fails: the sockets step fails, and agentrun-dial never starts.
+		const failing = join(root, "failing");
+		mkdirSync(failing);
+		writeFileSync(join(failing, "chmod"), "#!/bin/sh\nexit 1\n", { mode: 0o755 });
+		const shut = run({ attach: ATTACH }, { path: `${failing}:${bin}` });
+		assert.equal(shut.status, 1, shut.stdout + shut.stderr);
+		assert.equal(shut.stdout, `failed ${bus}\n`, "a sockets step that fails never reaches agentrun-dial");
+	} finally {
+		rmSync(root, { recursive: true, force: true });
+	}
+});
+
 test("a host with no file API gets the daemon through exec's stdin", async () => {
 	const { provider, fake } = setup({}, { fileApi: false });
 	made(await create(provider));
 	assert.deepEqual(fake.uploads.map(({ through }) => through), ["exec"]);
 	assert.deepEqual(only(fake).daemon.bytes, DAEMON_BYTES);
+});
+
+test("create answers with what the vendor's read of the running machine says it was given (resources), and with none where it says none", async () => {
+	const { provider, fake } = setup();
+	const given = { cpus: 2, memoryMb: 4096, diskGb: 10 };
+	const read = fake.host.get.bind(fake.host);
+	fake.host.get = async (id, ctx) => {
+		const machine = await read(id, ctx);
+		return machine && { ...machine, resources: given };
+	};
+	assert.deepEqual(made(await create(provider)).resources, given);
+	fake.host.get = read;
+	assert.equal(Object.hasOwn(made(await create(provider)), "resources"), false, "none said: none answered, never what was asked");
+});
+
+test("a retried create, and another instance's create of the same request, answer the computer's resources too, read from the vendor (#3338 review)", async () => {
+	const { provider, fake } = setup();
+	const given = { cpus: 4, memoryMb: 8192 };
+	const read = fake.host.get.bind(fake.host);
+	fake.host.get = async (id, ctx) => {
+		const machine = await read(id, ctx);
+		return machine && { ...machine, resources: given };
+	};
+	const first = made(await provider.create(SPEC, { requestId: "same-request" }));
+	assert.deepEqual(first.resources, given);
+	// The same request again on this provider: the computer it made is found by its name, not made again.
+	const again = made(await provider.create(SPEC, { requestId: "same-request" }));
+	assert.equal(again.id, first.id);
+	assert.deepEqual(again.resources, given, "a retry answers the vendor's figures");
+	// Another instance over the same vendor adopts it.
+	const other = new HostedProvider(fake.host, { daemonPath: DAEMON_PATH, timeouts: TIMEOUTS });
+	const adopted = made(await other.create(SPEC, { requestId: "same-request" }));
+	assert.equal(adopted.id, first.id);
+	assert.deepEqual(adopted.resources, given, "an adopted computer answers the vendor's figures");
+	assert.equal(fake.machines.size, 1, "one machine");
 });
 
 test("create waits while the machine starts, and until the listing shows it twice", async () => {
@@ -349,6 +467,69 @@ test("create's listing wait backs off from 150 ms to the host's pollMs: a vendor
 	// Two reads around the vendor's create, then the wait's, 150, 300, 600, 1200 and 2000 ms apart: eight to the 10 s
 	// mark and two that show it, 13 in all. At 150 ms flat, 78.
 	assert.ok(lists <= 14,`the wait backed off to pollMs (${lists} listings in ${waited / 1000} s)`);
+});
+
+// A vendor's listing may trail its create past listedMs: Daytona's GET /sandbox is eventually consistent (an index the
+// API never writes itself), and on a hosted deployment it left new sandboxes unlisted for 15 s, each started,
+// dialed and checked from inside, and each deleted for it ("the computer was not listed within 15 s of its creation").
+test("a computer the listing never shows within listedMs, which a read by its id finds running with its labels, is kept and answered, with a note naming the labels, the machine and the wait", async () => {
+	const fake = fakeHost();
+	let lists = 0;
+	const host = { ...fake.host, list: async () => (++lists, []) };
+	const provider = new HostedProvider(host, { daemonPath: DAEMON_PATH, timeouts: { ...TIMEOUTS, listedMs: 200 } });
+	const ref = made(await create(provider));
+	const m = only(fake);
+	assert.equal(m.deleted, false, "the machine create started and checked is not deleted for a listing that trails it");
+	assert.equal(ref.id, m.id);
+	assert.ok(!fake.calls.some(([name]) => name === "delete"), "no delete");
+	const note = ref.notes?.find((line) => line.startsWith("the listing by the labels"));
+	assert.ok(note, `a note says the listing trailed: ${JSON.stringify(ref.notes)}`);
+	assert.match(note, new RegExp(`^the listing by the labels ${COMPUTER}=1, ${NAME.replaceAll(".", "\\.")}=${ref.name} did not show ${ref.name} \\(machine ${ref.id}\\) on 2 polls in a row within 0\\.2 s \\(\\d+ polls in [\\d.]+ s, 0 of them showed it\\); a read by its id finds it running with its labels, so it is kept`));
+	assert.ok(lists >= 3, `the wait polled the listing (${lists})`);
+});
+
+test("a retry of the request whose computer create kept unlisted finds that computer by its id while the listing still leaves it out, and never asks the vendor for a second; once released, a retry answers that it ended", async () => {
+	const fake = fakeHost();
+	const host = { ...fake.host, list: async () => [] };
+	const provider = new HostedProvider(host, { daemonPath: DAEMON_PATH, timeouts: { ...TIMEOUTS, listedMs: 100 } });
+	const first = made(await provider.create(SPEC, { requestId: "kept-unlisted" }));
+	const again = made(await provider.create(SPEC, { requestId: "kept-unlisted" }));
+	assert.deepEqual({ id: again.id, name: again.name }, { id: first.id, name: first.name }, "the retry answers the kept computer");
+	assert.equal(fake.calls.filter(([name]) => name === "create").length, 1, "one vendor create");
+	assert.equal(fake.machines.size, 1, "one machine");
+	made(await provider.release({ id: first.id, name: first.name }, "delete"));
+	const after = await provider.create(SPEC, { requestId: "kept-unlisted" });
+	assert.equal(after.ok, false, "a retry after the release never answers the deleted computer");
+	assert.equal(after.error.code, "exists");
+	assert.match(after.error.message, /was made for this request and has ended/);
+});
+
+test("a retry whose read of the computer create kept unlisted fails answers that failure, and never asks the vendor for a second; a later retry whose read answers finds it", async () => {
+	const fake = fakeHost();
+	let failing = false;
+	const host = { ...fake.host, list: async () => [], get: async (id, ctx) => { if (failing) throw new HostError("vendor", "503 from the vendor"); return fake.host.get(id, ctx); } };
+	const provider = new HostedProvider(host, { daemonPath: DAEMON_PATH, timeouts: { ...TIMEOUTS, listedMs: 100 } });
+	const first = made(await provider.create(SPEC, { requestId: "kept-read-fails" }));
+	failing = true;
+	const failed = await provider.create(SPEC, { requestId: "kept-read-fails" });
+	assert.equal(failed.ok, false);
+	assert.match(failed.error.message, new RegExp(`${first.name} \\(machine ${first.id}\\), which create kept while the listing left it out, could not be read, so no second computer is made: .*503 from the vendor`));
+	assert.equal(fake.calls.filter(([name]) => name === "create").length, 1, "no second vendor create");
+	failing = false;
+	assert.equal(made(await provider.create(SPEC, { requestId: "kept-read-fails" })).id, first.id, "the entry stayed: a retry that reads it answers it");
+});
+
+test("a computer the listing never shows within listedMs, which a read by its id finds not running, fails create as a timeout naming the labels, the machine, the polls and the wait, and is deleted", async () => {
+	const fake = fakeHost();
+	let lists = 0;
+	// The name's listing and the convergence read come first; from the wait's own polls on, the vendor reads it stopped.
+	const host = { ...fake.host, list: async () => (++lists, []), get: async (id, ctx) => { const got = await fake.host.get(id, ctx); return lists > 2 && got ? { ...got, state: "stopped" } : got; } };
+	const provider = new HostedProvider(host, { daemonPath: DAEMON_PATH, timeouts: { ...TIMEOUTS, listedMs: 200 } });
+	const failed = await create(provider);
+	assert.equal(failed.ok, false);
+	assert.equal(failed.error.code, "timeout");
+	assert.match(failed.error.message, new RegExp(`the listing by the labels ${COMPUTER}=1, ${NAME.replaceAll(".", "\\.")}=computer-[0-9a-f]{12} did not show computer-[0-9a-f]{12} \\(machine [^)]+\\) on 2 polls in a row within 0\\.2 s \\(\\d+ polls in [\\d.]+ s, 0 of them showed it\\); a read by its id finds it stopped`));
+	assert.equal(only(fake).deleted, true, "a computer that is not running is deleted, as before");
 });
 
 test("idempotent create: a retry of one request returns the computer the first made, and never makes a second", async () => {
@@ -435,6 +616,29 @@ test("two provider instances racing one request each make a machine; both conver
 		const listed = await fake.host.list({ [NAME]: nameOf("two-instances") }, { timeoutMs: 1_000 });
 		assert.deepEqual(listed.map((m) => m.id), [kept.id], `${what}: and is no longer listed`);
 		assert.ok(kept.init !== undefined, `${what}: the one kept was brought up`);
+	}
+});
+
+test("two provider instances racing one request with different epochs, on a host that looks a name up whole (facts.labels.named, as Render's names carry the run and epoch): convergence lists by the request's name alone, so each sees the other's machine; one is kept, and the other create is refused as exists", async () => {
+	for (const [what, born] of [
+		["by creation time", (n) => new Date(Date.UTC(2026, 0, 1) - n * 1_000)],
+		["with no creation time", () => undefined],
+	]) {
+		const fake = fakeHost({ create: "hold", born, facts: { labels: { named: true } } });
+		const one = new HostedProvider(fake.host, { daemonPath: DAEMON_PATH, timeouts: TIMEOUTS });
+		const two = new HostedProvider(fake.host, { daemonPath: DAEMON_PATH, timeouts: TIMEOUTS });
+		const at = (epoch) => ({ ...SPEC, labels: { "agentrun.run": "run-1", "agentrun.epoch": epoch } });
+		// Both read the name's listing and find nothing, then both creates are in flight at the vendor.
+		const pending = [one.create(at("2"), { requestId: "two-epochs" }), two.create(at("3"), { requestId: "two-epochs" })];
+		for (let i = 0; i < 100 && fake.creates() < 2; i++) await new Promise((done) => setImmediate(done));
+		assert.equal(fake.creates(), 2, `${what}: both instances called the vendor's create`);
+		await fake.release();
+		const answers = await Promise.all(pending);
+		const kept = answers.filter((answer) => answer.ok);
+		const refused = answers.filter((answer) => !answer.ok);
+		assert.equal(kept.length, 1, `${what}: one create answers its machine (${answers.map((answer) => (answer.ok ? answer.value.id : `${answer.error.code}: ${answer.error.message}`)).join("; ")})`);
+		assert.equal(refused[0]?.error.code, "exists", `${what}: the other is refused: ${refused[0]?.error.message}`);
+		assert.deepEqual(fake.live().map((m) => m.id), [kept[0].value.id], `${what}: the kept machine alone is left`);
 	}
 });
 
@@ -866,17 +1070,338 @@ test("connect checks hello against the provider: one that drifted is refused; a 
 	assert.equal(connected.hello.version, VERSION);
 	await connected.close();
 	const m = only(fake);
-	// Exact match: a daemon of another version, older or newer, and a daemon one protocol step ahead are each refused.
+	// A daemon of another version, older or newer, a daemon one protocol major ahead, and a 0.1 daemon (before 0.2
+	// replaced apps.ui_tree with ui) are each refused.
 	m.box.helloPatch = { version: "0.0.0-other" };
 	const older = await provider.connect(ref);
 	assert.equal(older.error?.code, "refused");
 	assert.match(older.error.message, new RegExp(`hello: the daemon reports version "?0\\.0\\.0-other"?, expected ${VERSION.replaceAll(".", "\\.")}`));
-	m.box.helloPatch = { protocol: "0.3" };
-	const ahead = await provider.connect(ref);
-	assert.equal(ahead.error?.code, "refused");
-	assert.match(ahead.error.message, /hello: the daemon speaks protocol 0\.3, expected exactly 0\.2/);
+	for (const protocol of ["1.0", "0.1"]) {
+		m.box.helloPatch = { protocol };
+		const other = await provider.connect(ref);
+		assert.equal(other.error?.code, "refused", protocol);
+		assert.match(other.error.message, new RegExp(`hello: the daemon speaks protocol ${protocol.replace(".", "\\.")}, and this provider 0\\.2`));
+	}
 	m.state = "stopped";
 	assert.equal((await provider.connect(ref)).error?.code, "refused");
+});
+
+/** A file of three chunks and some, each byte its offset mod 251, so a chunk out of place reads wrong. */
+const CHUNK = 512 * 1024;
+const BIG = Buffer.alloc(3 * CHUNK + 7);
+for (let i = 0; i < BIG.length; i++) BIG[i] = i % 251;
+/** The offsets of the files.read calls the daemon in m was sent for path since request n. */
+const daemonReads = (fake, path, n) => fake.requests.slice(n).filter((r) => r.method === "files.read" && r.params.path === path).map((r) => r.params.offset);
+/** The copies read-stage left in m, once its removal (which never holds up the read) has had a moment to run. */
+async function copiesLeft(m) {
+	const left = () => [...m.files.keys()].filter((path) => path.startsWith("/run/agentrun-read/"));
+	for (let i = 0; i < 100 && left().length > 0; i++) await new Promise((done) => setTimeout(done, 5));
+	return left();
+}
+
+test("a read past one chunk on a host with download: the first chunk through the daemon, the rest from one copy made as the daemon's user, downloaded and removed; a file of one chunk is the daemon's alone", async () => {
+	const { provider, fake } = setup({}, { download: true });
+	const ref = made(await create(provider));
+	const m = only(fake);
+	m.files.set("/work/big.bin", BIG);
+	m.files.set("/work/small.txt", Buffer.from("small\n"));
+	const connection = made(await provider.connect(ref));
+	const before = fake.requests.length;
+	const read = made(await readFile(connection.client, "/work/big.bin"));
+	assert.equal(Buffer.compare(Buffer.from(read), BIG), 0, "every byte, in order");
+	assert.deepEqual(daemonReads(fake, "/work/big.bin", before), [0], "one chunk through the bridge");
+	assert.equal(fake.stages.length, 1, "one copy");
+	const [staged] = fake.stages;
+	assert.deepEqual([staged.uid, staged.gid, staged.path], ["2510", "2510", "/work/big.bin"], "copied as the daemon's user, read from its /proc/self/status");
+	assert.match(staged.copy, /^\/run\/agentrun-read\/[0-9a-f]{32}$/);
+	assert.deepEqual(fake.downloads.map(({ path }) => path), [staged.copy], "the copy came through download");
+	assert.deepEqual(await copiesLeft(m), [], "the copy is removed");
+	const small = made(await readFile(connection.client, "/work/small.txt"));
+	assert.equal(Buffer.from(small).toString(), "small\n");
+	assert.equal(fake.stages.length, 1, "a file of one chunk is never copied");
+	assert.equal(fake.downloads.length, 1);
+	// A second read of the file copies it again: nothing of the first is kept past its end.
+	const again = made(await readFile(connection.client, "/work/big.bin"));
+	assert.equal(Buffer.compare(Buffer.from(again), BIG), 0);
+	assert.equal(fake.stages.length, 2);
+	await connection.close();
+});
+
+test("a read past one chunk stays the daemon's, chunk by chunk, where the host has no download, the copy fails, or the copy is not the size the daemon read; no copy is left behind", async () => {
+	for (const [what, fakeOptions, stages, downloads] of [
+		["no download", {}, 0, 0],
+		["the copy fails", { download: true, stage: "fail" }, 1, 0],
+		["the copy is short", { download: true, stage: "short" }, 1, 1],
+	]) {
+		const { provider, fake } = setup({}, fakeOptions);
+		const ref = made(await create(provider));
+		const m = only(fake);
+		m.files.set("/work/big.bin", BIG);
+		const connection = made(await provider.connect(ref));
+		const before = fake.requests.length;
+		const read = made(await readFile(connection.client, "/work/big.bin"));
+		assert.equal(Buffer.compare(Buffer.from(read), BIG), 0, `${what}: every byte, in order`);
+		assert.deepEqual(daemonReads(fake, "/work/big.bin", before), [0, CHUNK, 2 * CHUNK, 3 * CHUNK], `${what}: every chunk through the bridge`);
+		assert.equal(fake.stages.length, stages, `${what}: copies`);
+		assert.equal(fake.downloads.length, downloads, `${what}: downloads`);
+		assert.deepEqual(await copiesLeft(m), [], `${what}: no copy left`);
+		await connection.close();
+	}
+});
+
+test('a read past one chunk through a symlinked directory and ".." copies the file the daemon read: the path cleaned as computerd cleans it', async () => {
+	const { provider, fake } = setup({}, { download: true });
+	const ref = made(await create(provider));
+	const m = only(fake);
+	// /work/link/../big.bin is /work/big.bin to computerd, which cleans the path before it opens it, and /other/big.bin
+	// to an open of the path as given, where /work/link leads to /other/sub. The two files are the same size.
+	m.files.set("/work/big.bin", BIG);
+	m.files.set("/other/big.bin", Buffer.from(BIG).reverse());
+	m.links = new Map([["/work/link", "/other/sub"]]);
+	const connection = made(await provider.connect(ref));
+	const read = made(await readFile(connection.client, "/work/link/../big.bin"));
+	assert.equal(Buffer.compare(Buffer.from(read), BIG), 0, "every byte is the file the daemon read");
+	assert.deepEqual(fake.stages.map(({ path }) => path), ["/work/big.bin"], "the copy is of the cleaned path");
+	await connection.close();
+});
+
+test("a file past the surface's read limit never takes the download: its first chunk starts no copy and every chunk is the daemon's; one at the limit does", async () => {
+	const { provider, fake } = setup({}, { download: true });
+	const ref = made(await create(provider));
+	const m = only(fake);
+	m.files.set("/work/at.bin", Buffer.alloc(MAX_READ_BYTES, 1));
+	m.files.set("/work/past.bin", Buffer.alloc(MAX_READ_BYTES + 1, 2));
+	const connection = made(await provider.connect(ref));
+	const before = fake.requests.length;
+	const first = made(await connection.client.call("files.read", { path: "/work/past.bin", offset: 0, length: CHUNK }));
+	assert.equal(first.size, MAX_READ_BYTES + 1);
+	const second = made(await connection.client.call("files.read", { path: "/work/past.bin", offset: CHUNK, length: CHUNK }));
+	assert.equal(Buffer.from(second.data, "base64").length, CHUNK);
+	assert.deepEqual(daemonReads(fake, "/work/past.bin", before), [0, CHUNK], "both chunks through the bridge");
+	assert.deepEqual(fake.stages, [], "no copy of a file past the limit");
+	assert.deepEqual(fake.downloads, []);
+	const at = made(await readFile(connection.client, "/work/at.bin"));
+	assert.equal(Buffer.compare(Buffer.from(at), m.files.get("/work/at.bin")), 0);
+	assert.deepEqual(fake.stages.map(({ path }) => path), ["/work/at.bin"], "a file at the limit is copied");
+	await connection.close();
+});
+
+test("a connection closed, or its client closed, after a copy was downloaded refuses the reads after it: the copy goes with it", async () => {
+	for (const how of ["connection", "client"]) {
+		const { provider, fake } = setup({}, { download: true });
+		const ref = made(await create(provider));
+		only(fake).files.set("/work/big.bin", BIG);
+		const connection = made(await provider.connect(ref));
+		made(await connection.client.call("files.read", { path: "/work/big.bin", offset: 0, length: CHUNK }));
+		made(await connection.client.call("files.read", { path: "/work/big.bin", offset: CHUNK, length: CHUNK }));
+		assert.equal(fake.downloads.length, 1, `${how}: the copy was downloaded`);
+		if (how === "connection") await connection.close();
+		else connection.client.close();
+		const after = await connection.client.call("files.read", { path: "/work/big.bin", offset: 2 * CHUNK, length: CHUNK });
+		assert.equal(after.ok, false, `${how}: a read after close is refused, not answered from the copy`);
+		assert.equal(after.error.code, "gone", `${how}: ${after.error.message}`);
+		await connection.close();
+	}
+});
+
+test("reads answered from a copy leave no abort listener on the signal they were given", async () => {
+	const { provider, fake } = setup({}, { download: true });
+	const ref = made(await create(provider));
+	only(fake).files.set("/work/big.bin", BIG);
+	const connection = made(await provider.connect(ref));
+	const { signal } = new AbortController();
+	const read = made(await readFile(connection.client, "/work/big.bin", { signal }));
+	assert.equal(Buffer.compare(Buffer.from(read), BIG), 0);
+	assert.equal(fake.downloads.length, 1, "three chunks came from the copy");
+	assert.equal(getEventListeners(signal, "abort").length, 0);
+	await connection.close();
+});
+
+test("first chunks of many files copy nothing, and the copies held across paths stay within twice the read limit, the oldest let go first", async () => {
+	const { provider, fake } = setup({}, { download: true });
+	const ref = made(await create(provider));
+	const m = only(fake);
+	// Four files of 12 MiB, each under the read limit: two fit in twice the limit, three do not.
+	const SIZE = 12 * 1024 * 1024;
+	const paths = [1, 2, 3, 4].map((n) => `/work/part-${n}.bin`);
+	for (const [i, path] of paths.entries()) m.files.set(path, Buffer.alloc(SIZE, i + 1));
+	const connection = made(await provider.connect(ref));
+	const chunk = async (path, n) => Buffer.from(made(await connection.client.call("files.read", { path, offset: n * CHUNK, length: CHUNK })).data, "base64");
+	for (const path of paths) await chunk(path, 0);
+	await new Promise((done) => setTimeout(done, 50));
+	assert.deepEqual(fake.stages, [], "a preview of one chunk copies nothing");
+	assert.deepEqual(fake.downloads, []);
+	for (const path of paths) await chunk(path, 1);
+	const before = fake.requests.length;
+	for (const [i, path] of paths.entries()) assert.equal(Buffer.compare(await chunk(path, 2), Buffer.alloc(CHUNK, i + 1)), 0, `${path}: its third chunk`);
+	const fromCopies = paths.filter((path) => daemonReads(fake, path, before).length === 0);
+	assert.ok(fromCopies.length * SIZE <= 2 * MAX_READ_BYTES, `copies held at once: ${fromCopies.join(", ")}`);
+	assert.deepEqual(fromCopies, paths.slice(-2), "the newest two are held, the oldest let go");
+	assert.deepEqual(await copiesLeft(m), [], "no copy left in the machine");
+	await connection.close();
+});
+
+/** Waits for ready() to hold, up to 10 s: a loaded test machine can take far longer than a step should. */
+const until = async (ready) => {
+	for (const end = Date.now() + 10_000; !ready() && Date.now() < end; ) await new Promise((done) => setTimeout(done, 5));
+};
+/** The tar.pull.read calls the daemon in m was sent since request n. */
+const daemonPullReads = (fake, n) => fake.requests.slice(n).filter((r) => r.method === "tar.pull.read").length;
+/** A tree of a file of three chunks and some, and a small one a directory down. */
+const treeIn = (m) => {
+	m.files.set("/work/tree/big.bin", BIG);
+	m.files.set("/work/tree/sub/small.txt", Buffer.from("small\n"));
+};
+
+test("a tar.pull on a host with download: begun by the daemon, its tar made as the daemon's user, downloaded and removed, every read answered from the copy, and the daemon's own pull ended", async () => {
+	const { provider, fake } = setup({}, { download: true });
+	const ref = made(await create(provider));
+	const m = only(fake);
+	treeIn(m);
+	const connection = made(await provider.connect(ref));
+	const before = fake.requests.length;
+	const tar = made(await pullTar(connection.client, "/work/tree"));
+	assert.equal(Buffer.compare(Buffer.from(tar), tarOfPath(m, "/work/tree")), 0, "the daemon's tar, every byte, in order");
+	assert.equal(daemonPullReads(fake, before), 0, "no read through the bridge");
+	assert.equal(fake.treeStages.length, 1, "one copy");
+	const [staged] = fake.treeStages;
+	assert.deepEqual([staged.uid, staged.gid, staged.path, staged.blocks], ["2510", "2510", "/work/tree", TREE_COPY_BYTES / 512], "made as the daemon's user, within the copy's bound");
+	assert.match(staged.copy, /^\/run\/agentrun-read\/[0-9a-f]{32}$/);
+	assert.deepEqual(fake.downloads.map(({ path }) => path), [staged.copy], "the copy came through download");
+	assert.deepEqual(await copiesLeft(m), [], "the copy is removed");
+	const begun = fake.requests.slice(before).find((r) => r.method === "tar.pull.begin");
+	assert.ok(fake.requests.slice(before).some((r) => r.method === "tar.pull.end" && r.params.id === "pull-1"), "the daemon's pull is ended");
+	assert.equal(begun.params.path, "/work/tree");
+	assert.equal(m.pulls.size, 0, "no pull left open in the daemon");
+	// A file's pull takes the same way, and a second pull copies again: nothing of the first is kept past its end.
+	const one = made(await pullTar(connection.client, "/work/tree/big.bin"));
+	assert.equal(Buffer.compare(Buffer.from(one), tarOfPath(m, "/work/tree/big.bin")), 0);
+	assert.equal(fake.treeStages.length, 2);
+	assert.equal(daemonPullReads(fake, before), 0);
+	await connection.close();
+});
+
+test("a tar.pull's daemon pull ends as soon as its copy is held, before the caller ends it; a read after the caller's end is the daemon's, never the copy's", async () => {
+	const { provider, fake } = setup({}, { download: true });
+	const ref = made(await create(provider));
+	const m = only(fake);
+	treeIn(m);
+	const connection = made(await provider.connect(ref));
+	const begun = made(await connection.client.call("tar.pull.begin", { path: "/work/tree" }));
+	const first = made(await connection.client.call("tar.pull.read", { id: begun.id }));
+	assert.equal(first.eof, false, "the tar is more than one chunk");
+	assert.equal(m.pulls.size, 0, "the daemon's pull is ended mid-read: its slot is free while the copy is read");
+	made(await connection.client.call("tar.pull.end", { id: begun.id }));
+	const after = await connection.client.call("tar.pull.read", { id: begun.id });
+	assert.equal(after.error?.code, "not_found", "the ended pull's copy is let go: the daemon answers, and it has no such pull");
+	assert.equal(fake.treeStages.length, 1);
+	assert.deepEqual(await copiesLeft(m), [], "no copy left in the machine");
+	await connection.close();
+});
+
+test("a tar.pull stays the daemon's, from its first byte, where the host has no download, the tar fails to be made, or it is past the copy's bound; no copy is left behind", async () => {
+	for (const [what, fakeOptions, stages] of [
+		["no download", {}, 0],
+		["the tar fails", { download: true, treeStage: "fail" }, 1],
+		["the tar is past the bound", { download: true, treeStage: "big" }, 1],
+	]) {
+		const { provider, fake } = setup({}, fakeOptions);
+		const ref = made(await create(provider));
+		const m = only(fake);
+		treeIn(m);
+		const connection = made(await provider.connect(ref));
+		const before = fake.requests.length;
+		const tar = made(await pullTar(connection.client, "/work/tree"));
+		assert.equal(Buffer.compare(Buffer.from(tar), tarOfPath(m, "/work/tree")), 0, `${what}: the daemon's tar, whole`);
+		assert.ok(daemonPullReads(fake, before) > 1, `${what}: read through the bridge, chunk by chunk`);
+		assert.equal(fake.treeStages.length, stages, `${what}: copies tried`);
+		assert.deepEqual(fake.downloads, [], `${what}: nothing downloaded`);
+		assert.deepEqual(await copiesLeft(m), [], `${what}: no copy left`);
+		await connection.close();
+	}
+});
+
+test("a tar.pull the daemon refuses, or of a path under /proc, is never copied", async () => {
+	const { provider, fake } = setup({}, { download: true });
+	const ref = made(await create(provider));
+	const m = only(fake);
+	m.files.set("/proc/1/environ", Buffer.from("SECRET=1\0"));
+	const connection = made(await provider.connect(ref));
+	assert.equal((await pullTar(connection.client, "/work/missing")).error?.code, "not_found");
+	const proc = made(await pullTar(connection.client, "/proc/1/environ"));
+	assert.equal(Buffer.compare(Buffer.from(proc), tarOfPath(m, "/proc/1/environ")), 0, "the daemon's own tar");
+	assert.deepEqual(fake.treeStages, []);
+	assert.deepEqual(fake.downloads, []);
+	await connection.close();
+});
+
+test("pulls in flight at once make their copies one at a time, each read from its own", async () => {
+	const held = deferred();
+	let downloads = 0;
+	const { provider, fake } = setup({}, { download: true, onStep: (step) => (step === "download" && ++downloads === 1 ? held.promise : undefined) });
+	const ref = made(await create(provider));
+	const m = only(fake);
+	treeIn(m);
+	m.files.set("/work/other/c.bin", Buffer.alloc(CHUNK + 3, 7));
+	const connection = made(await provider.connect(ref));
+	const pulls = [pullTar(connection.client, "/work/tree"), pullTar(connection.client, "/work/other")];
+	await until(() => downloads > 0);
+	assert.equal(downloads, 1, "the first copy is downloading");
+	await new Promise((done) => setTimeout(done, 50));
+	assert.equal(fake.treeStages.length, 1, "the second waits for the first");
+	held.resolve();
+	const [tree, other] = await Promise.all(pulls);
+	assert.equal(Buffer.compare(Buffer.from(made(tree)), tarOfPath(m, "/work/tree")), 0);
+	assert.equal(Buffer.compare(Buffer.from(made(other)), tarOfPath(m, "/work/other")), 0);
+	assert.equal(fake.treeStages.length, 2);
+	assert.equal(fake.downloads.length, 2);
+	await connection.close();
+});
+
+test("the copies pulls hold at once stay within one copy's bound: a pull read once and paused keeps its bytes, the next copy is made with the room left, and an ended pull gives its room back", async () => {
+	const { provider, fake } = setup({}, { download: true });
+	const ref = made(await create(provider));
+	const m = only(fake);
+	treeIn(m);
+	m.files.set("/work/other/c.bin", Buffer.alloc(CHUNK + 3, 7));
+	const connection = made(await provider.connect(ref));
+	// One pull read once, then paused: its copy is held, and the daemon's pull is ended.
+	const paused = made(await connection.client.call("tar.pull.begin", { path: "/work/tree" }));
+	assert.equal(made(await connection.client.call("tar.pull.read", { id: paused.id })).eof, false);
+	const held = tarOfPath(m, "/work/tree").length;
+	// The next copy is made with what is left of the bound, so the two together never pass it.
+	const other = made(await pullTar(connection.client, "/work/other"));
+	assert.equal(Buffer.compare(Buffer.from(other), tarOfPath(m, "/work/other")), 0);
+	assert.equal(fake.treeStages[1].blocks, Math.floor((TREE_COPY_BYTES - held) / 512), "the next copy's limit is the room the paused one leaves");
+	// A pull read to its end lets its copy go: the paused one's is still held.
+	const again = made(await pullTar(connection.client, "/work/other"));
+	assert.equal(Buffer.compare(Buffer.from(again), tarOfPath(m, "/work/other")), 0);
+	assert.equal(fake.treeStages[2].blocks, Math.floor((TREE_COPY_BYTES - held) / 512), "a copy read to its end holds no room");
+	// The paused pull's end gives its room back.
+	made(await connection.client.call("tar.pull.end", { id: paused.id }));
+	made(await pullTar(connection.client, "/work/tree"));
+	assert.equal(fake.treeStages[3].blocks, TREE_COPY_BYTES / 512, "an ended pull holds no room");
+	assert.deepEqual(await copiesLeft(m), [], "no copy left in the machine");
+	await connection.close();
+});
+
+test("a tar.pull ended before its first read, or the connection closed while its copy downloads, leaves nothing open and no copy behind", async () => {
+	const held = deferred();
+	const { provider, fake } = setup({}, { download: true, onStep: (step) => (step === "download" ? held.promise : undefined) });
+	const ref = made(await create(provider));
+	const m = only(fake);
+	treeIn(m);
+	const connection = made(await provider.connect(ref));
+	const begun = made(await connection.client.call("tar.pull.begin", { path: "/work/tree" }));
+	made(await connection.client.call("tar.pull.end", { id: begun.id }));
+	assert.deepEqual(fake.treeStages, [], "an ended pull is never copied");
+	const second = made(await connection.client.call("tar.pull.begin", { path: "/work/tree" }));
+	const reading = connection.client.call("tar.pull.read", { id: second.id });
+	await until(() => fake.calls.some(([name]) => name === "download"));
+	await connection.close();
+	held.resolve();
+	assert.equal((await reading).ok, false, "the read waiting on the copy is the closed client's");
+	assert.deepEqual(await copiesLeft(m), [], "no copy left in the machine");
 });
 
 test("connect to a machine the vendor reads as gone (past its deadline or released, still being deleted) answers gone, not refused; releasing it again stays ok", async () => {
@@ -1235,6 +1760,47 @@ test("pid1 under open: the entrypoint gives init --network open after its other 
 	assert.ok(!only(plain.fake).request.command.includes("--network"), "none: no --network");
 });
 
+/** The operator's public egress in these tests: an address in the documentation range. */
+const PUBLIC_EGRESS = "192.0.2.40:8443";
+
+test("publicEgress: init's egress proxy is given it under open and a list, on a child and a pid1 host alike; under none, with no proxy, init is given none; unset or empty, none", async () => {
+	for (const facts of [{}, { daemon: "pid1" }]) {
+		const what = facts.daemon ?? "child";
+		for (const [network, form] of [
+			["open", "open"],
+			[LIST, "allow:example.com,93.184.215.0/24"],
+		]) {
+			const { provider, fake } = setup({ ...OPEN, publicEgress: PUBLIC_EGRESS }, { facts });
+			made(await create(provider, { ...SPEC, network }));
+			const m = only(fake);
+			assert.deepEqual({ network: m.init.network, publicEgress: m.init.publicEgress }, { network: form, publicEgress: PUBLIC_EGRESS }, `${what} ${form}`);
+			if (facts.daemon === "pid1") assert.deepEqual(m.request.command.slice(-4), ["--network", form, "--public-egress", PUBLIC_EGRESS], "after the network form it goes with");
+		}
+		const none = setup({ ...OPEN, publicEgress: PUBLIC_EGRESS }, { facts });
+		made(await create(none.provider));
+		assert.deepEqual({ network: only(none.fake).init.network, publicEgress: only(none.fake).init.publicEgress }, { network: "", publicEgress: "" }, `${what} none: no proxy, so no public egress`);
+		if (facts.daemon === "pid1") assert.ok(!only(none.fake).request.command.includes("--public-egress"), "computerd refuses --public-egress without --network");
+		for (const publicEgress of [undefined, ""]) {
+			const unset = setup({ ...OPEN, ...(publicEgress === undefined ? {} : { publicEgress }) }, { facts });
+			made(await create(unset.provider, { ...SPEC, network: "open" }));
+			assert.deepEqual({ network: only(unset.fake).init.network, publicEgress: only(unset.fake).init.publicEgress }, { network: "open", publicEgress: "" }, `${what} ${JSON.stringify(publicEgress)}: none`);
+		}
+	}
+});
+
+test("publicEgress is read at construction: a malformed one throws in words naming the shape, before any machine is made", () => {
+	for (const publicEgress of ["gate.example:8443", "192.0.2.40", "192.0.2.40:0", "192.0.2.40:65536", "192.0.2.40:08443", "192.0.2.040:8443", "[2001:db8::1]:8443", "192.0.2.40:8443:1", " 192.0.2.40:8443", "192.0.2.40:8443\n"]) {
+		assert.throws(() => setup({ ...OPEN, publicEgress }), /the public egress is <IPv4>:<port>, such as 192\.0\.2\.40:8443, a port from 1 to 65535; not "/, JSON.stringify(publicEgress));
+	}
+	assert.doesNotThrow(() => setup({ ...OPEN, publicEgress: PUBLIC_EGRESS }));
+});
+
+test("initFlags gives --public-egress after the network form it goes with, and never without one", () => {
+	assert.deepEqual(initFlags({ deadline: "t", user: "2510:2510", network: "open", publicEgress: PUBLIC_EGRESS, windowManager: true }), ["--deadline", "t", "--user", "2510:2510", "--own-network", "--network", "open", "--public-egress", PUBLIC_EGRESS, "--window-manager"]);
+	assert.deepEqual(initFlags({ deadline: "t", user: "2510:2510", publicEgress: PUBLIC_EGRESS }), ["--deadline", "t", "--user", "2510:2510", "--own-network"], "no network form, no proxy: computerd refuses one alone");
+	assert.deepEqual(initFlags({ deadline: "t", user: "2510:2510", network: "open" }), ["--deadline", "t", "--user", "2510:2510", "--own-network", "--network", "open"], "unset: as before");
+});
+
 test("Archil under open and under none: the root still gets egress and mounts before init starts, and init gets the network form alone under open", async () => {
 	for (const network of ["none", "open"]) {
 		const { provider, fake } = setup(OPEN, { box: { reached: [] } });
@@ -1273,6 +1839,19 @@ test("the pid1 entrypoint, run by sh, gives init --network and the form where on
 	} finally {
 		rmSync(root, { recursive: true, force: true });
 	}
+});
+
+test("init's flags carry --window-manager last where asked, as the entrypoint and a dial machine's AGENTRUN_INIT_ARGS give them, and the child's start as its ninth word", () => {
+	const deadline = "2030-01-01T00:00:00.000Z";
+	assert.deepEqual(initFlags({ deadline, windowManager: true }), ["--deadline", deadline, "--user", "2510:2510", "--own-network", "--window-manager"]);
+	assert.deepEqual(initFlags({ deadline, network: "open", windowManager: true }).slice(-3), ["--network", "open", "--window-manager"]);
+	assert.ok(!initFlags({ deadline }).includes("--window-manager"));
+	assert.deepEqual(hostedCommands({ deadline, display: ":0", windowManager: true }).entrypoint.slice(-1), ["--window-manager"]);
+	const { start } = hostedCommands({ deadline, display: ":0", windowManager: true });
+	assert.deepEqual(start.slice(start.indexOf(DAEMON) + 5), [":0", "", "", "1"]);
+	const init = start.find((word) => word.startsWith("# agentrun-computer: init"));
+	assert.match(init, /g=\$\{9-\}/);
+	assert.match(init, /\$\{g:\+--window-manager\}/, "init takes it as --window-manager");
 });
 
 test("a child's start gives init the network form as its eighth word, after the display and the maximum, empty where not given", () => {
@@ -1604,47 +2183,33 @@ test("pid1: the machine's command is the entrypoint; the daemon goes in beside i
 	assert.equal(provider.capabilities().daemon, "pid1");
 });
 
-test("a desktop's window manager starts once the display answers, with DISPLAY, where the host's facts say so; one that cannot start or ends at once fails create, and nothing is left", async () => {
-	const starts = (fake, id) => fake.requests.filter(({ machine, method }) => machine === id && method === "process.start").map(({ params }) => params);
-	const managed = setup({ kind: "desktop" }, { facts: { windowManager: true } });
-	made(await create(managed.provider));
-	const m = only(managed.fake);
-	const [server, manager, ...more] = starts(managed.fake, m.id);
-	assert.equal(server.argv[0], "Xvfb", "the X server first");
-	assert.deepEqual(manager, { argv: [...WINDOW_MANAGER], env: { DISPLAY: ":0", NO_AT_BRIDGE: "1" } }, "then the window manager, on the display, with no accessibility bus");
-	assert.deepEqual(more, []);
-	const order = managed.fake.requests.filter(({ machine }) => machine === m.id).map(({ method, params }) => (method === "process.start" ? params.argv[0] : method));
-	const between = order.slice(order.indexOf("Xvfb") + 1, order.indexOf(WINDOW_MANAGER[0]));
-	assert.ok(between.filter((method) => method === "hello").length >= 2, `the window manager starts after a hello saw the display, not before: ${order.join(", ")}`);
+const processStarts = (fake, id) => fake.requests.filter(({ machine, method }) => machine === id && method === "process.start").map(({ params }) => params);
+
+test("a desktop whose host's facts say windowManager has computerd start it (init --window-manager): create starts the X server alone and waits until hello says the manager runs; one that ended fails create in computerd's words, and nothing is left", async () => {
+	for (const daemon of ["child", "pid1"]) {
+		const managed = setup({ kind: "desktop" }, { facts: { windowManager: true, daemon } });
+		made(await create(managed.provider));
+		const m = only(managed.fake);
+		assert.equal(m.init.windowManager, true, `${daemon}: init is asked for the window manager`);
+		assert.deepEqual(processStarts(managed.fake, m.id).map(({ argv }) => argv[0]), ["Xvfb"], `${daemon}: the X server alone: computerd starts the manager`);
+		assert.ok(managed.fake.requests.filter(({ machine, method }) => machine === m.id && method === "hello").length >= 3, "hello until the manager runs");
+	}
 
 	const bare = setup({ kind: "desktop" });
 	made(await create(bare.provider));
-	assert.deepEqual(starts(bare.fake, only(bare.fake).id).map(({ argv }) => argv[0]), ["Xvfb"], "no window manager unless the host's facts say so");
+	assert.equal(only(bare.fake).init.windowManager, false, "no --window-manager unless the host's facts say so");
+	assert.deepEqual(processStarts(bare.fake, only(bare.fake).id).map(({ argv }) => argv[0]), ["Xvfb"]);
+	const linux = setup({}, { facts: { windowManager: true } });
+	made(await create(linux.provider));
+	assert.equal(only(linux.fake).init.windowManager, false, "nor on a computer with no desktop");
 
-	const missing = setup({ kind: "desktop" }, { facts: { windowManager: true }, display: "manager missing", lingers: { reads: 1, lists: 1 } });
-	const failed = await create(missing.provider);
-	assert.equal(failed.error?.code, "not_found");
-	assert.match(failed.error.message, /the window manager \(unshare .*dbus-run-session .*xfwm4 [^<]*\) did not start on :0: unshare: executable file not found/);
-	await nothingLeft(missing.fake, "a window manager that cannot start");
-
-	const ends = setup({ kind: "desktop" }, { facts: { windowManager: true }, display: "manager dies", lingers: { reads: 1, lists: 1 } });
-	const ended = await create(ends.provider);
-	assert.equal(ended.error?.code, "vendor");
-	assert.match(ended.error.message, /the window manager \(unshare .*dbus-run-session .*xfwm4 [^<]*\) ended with exit code 1 within 1 s of starting on :0: Xfconf could not be initialized/);
-	await nothingLeft(ends.fake, "a window manager that ends at once");
-	assert.ok(
-		managed.fake.requests.some(({ machine, method, params }) => machine === m.id && method === "process.wait" && params.timeoutMs === 1000),
-		"create watches the window manager for a second",
-	);
-
-	// The watch has its own bound: a display with a short timeoutMs that came up with less than a second of it left still
-	// gets a healthy manager, whose process.wait computerd holds the whole second.
-	let held;
-	held = setup(
-		{ kind: "desktop", desktop: { timeoutMs: 700 } },
-		{ facts: { windowManager: true }, onStep: async (name) => (name === "process.wait" && held.fake.requests.at(-1).params.timeoutMs === 1000 ? new Promise((done) => setTimeout(done, 1000)) : undefined) },
-	);
-	made(await create(held.provider));
+	for (const display of ["manager missing", "manager dies"]) {
+		const broken = setup({ kind: "desktop" }, { facts: { windowManager: true }, display, lingers: { reads: 1, lists: 1 } });
+		const failed = await create(broken.provider);
+		assert.equal(failed.error?.code, "vendor");
+		assert.match(failed.error.message, /the window manager computerd started \(dbus-run-session -- xfwm4 [^)]*\) ended with exit code \d+ within 1 s of starting on :0: \S/);
+		await nothingLeft(broken.fake, `a window manager computerd started that ended (${display})`);
+	}
 });
 
 test("pid1 desktop: the entrypoint carries the display, and init starts with it", async () => {
@@ -1875,6 +2440,106 @@ test("a conformance run of a hosted provider sweeps its label through the host a
 	assert.deepEqual(report.cleanup.left, []);
 });
 
+test("two runners of a hosted provider given one --run, on one account: the first to end sweeps only its own machines through the host, and the second's runs on", async () => {
+	const { runConformance } = await import("../dist/conformance/index.js");
+	const fake = fakeHost();
+	// One account, two processes: each its own provider over the same host.
+	const providerOf = () => new HostedProvider(fake.host, { daemonPath: DAEMON_PATH, timeouts: TIMEOUTS });
+	const run = "0123456789ab";
+	const up = deferred();
+	const firstEnded = deferred();
+	const second = runConformance(providerOf(), {
+		image: "img",
+		run,
+		cleanupTimeoutMs: 2_000,
+		caseTimeoutMs: 10_000,
+		cases: [
+			{
+				id: "provider.outlives",
+				group: "provider",
+				level: "core",
+				computer: "fresh",
+				needs: [],
+				run: async (t) => {
+					up.resolve(t.ref.name);
+					await firstEnded.promise;
+					t.assert(
+						fake.live().some((m) => m.labels[NAME] === t.ref.name),
+						"the second runner's machine is still there after the first runner's end",
+					);
+				},
+			},
+		],
+	});
+	const name = await up.promise;
+	const first = await runConformance(providerOf(), {
+		image: "img",
+		run,
+		cleanupTimeoutMs: 2_000,
+		caseTimeoutMs: 10_000,
+		cases: [{ id: "provider.quick", group: "provider", level: "core", computer: "none", needs: [], run: async () => {} }],
+	});
+	firstEnded.resolve();
+	const report = await second;
+	assert.deepEqual(
+		report.results.map(({ id, status, reason }) => `${id} ${status}${reason ? `: ${reason}` : ""}`),
+		["provider.outlives pass"],
+	);
+	assert.deepEqual(first.cleanup.left, [], `the first runner lists only its own machines at its end, not ${name}`);
+	assert.deepEqual(first.cleanup.sweep, { swept: 0, gone: 0, stillThere: [], leftAlone: 0 }, "the first runner's host sweep finds none of the second's");
+	assert.deepEqual(first.cleanup.errors, []);
+	await nothingLeft(fake, "after both runners' ends");
+});
+
+test("two runners of a hosted provider given one --run, each with a shared computer: each makes its own, and neither finds, uses or deletes the other's", async () => {
+	const { runConformance } = await import("../dist/conformance/index.js");
+	const fake = fakeHost();
+	const providerOf = () => new HostedProvider(fake.host, { daemonPath: DAEMON_PATH, timeouts: TIMEOUTS });
+	const run = "0123456789ab";
+	const up = deferred();
+	const firstEnded = deferred();
+	const results = (report) => report.results.map(({ id, status, reason }) => `${id} ${status}${reason ? `: ${reason}` : ""}`);
+	// Both runners run a case on the run's shared computer (no computer named: "shared"), whose create request each names.
+	const second = runConformance(providerOf(), {
+		image: "img",
+		run,
+		cleanupTimeoutMs: 2_000,
+		caseTimeoutMs: 10_000,
+		cases: [
+			{
+				id: "provider.outlives",
+				group: "provider",
+				level: "core",
+				needs: [],
+				run: async (t) => {
+					up.resolve(t.ref.name);
+					await firstEnded.promise;
+					t.assert(
+						fake.live().some((m) => m.labels[NAME] === t.ref.name),
+						"the second runner's shared computer is still there after the first runner's end",
+					);
+				},
+			},
+		],
+	});
+	const secondName = await up.promise;
+	let firstName;
+	const first = await runConformance(providerOf(), {
+		image: "img",
+		run,
+		cleanupTimeoutMs: 2_000,
+		caseTimeoutMs: 10_000,
+		cases: [{ id: "provider.mine", group: "provider", level: "core", needs: [], run: async (t) => (firstName = t.ref.name) }],
+	});
+	firstEnded.resolve();
+	const report = await second;
+	assert.deepEqual(results(first), ["provider.mine pass"]);
+	assert.notEqual(firstName, secondName, "each runner's shared computer is its own, not the other's found by its request");
+	assert.deepEqual(results(report), ["provider.outlives pass"]);
+	assert.deepEqual([first.cleanup.errors, report.cleanup.errors], [[], []]);
+	await nothingLeft(fake, "after both runners' ends");
+});
+
 test("a host's get that answers no machine, or throws not_found (its errorCode's or a HostError's), is a machine that is gone", async () => {
 	for (const style of ["throw", "HostError", "undefined"]) {
 		const { provider, fake } = setup({}, { starting: 2 });
@@ -1954,4 +2619,84 @@ test("the adapter reads AbortError and TimeoutError by name; a host with no erro
 		const result = await provider.connect(ref);
 		assert.equal(result.error?.code, code, name);
 	}
+});
+
+test("facts.labels.packed.unpacked: a listing by name asks for the labels as given beside the packed name, and answers only the machines that carry every one of them, though the host answers more", async () => {
+	const { listedBy } = await import("../dist/hosted/provider.js");
+	const name = "computer-0123456789ab";
+	const before = { id: "m-before", state: "running", labels: { "agentrun.computer": "1", "agentrun.computer.name": name } };
+	const other = { id: "m-other", state: "running", labels: { "agentrun.computer": "1", "agentrun.computer.name": "computer-ba9876543210" } };
+	const asked = [];
+	const host = {
+		descriptor: { id: "tight" },
+		errorCode: () => "failed",
+		facts: { labels: { count: 10, bytes: 512, packed: { unpacked: true } } },
+		// A vendor's listing may answer more than it was asked for (MachineHost.list): this one answers every machine to a
+		// listing by labels, and none to one by the packed name.
+		// A listing by name asks both ways every time.
+		async list(labels) {
+			asked.push(labels);
+			return "agentrun" in labels ? [] : [before, other];
+		},
+	};
+	const listed = await listedBy(host, "the listing by name", { "agentrun.computer": "1", "agentrun.computer.name": name }, 5_000);
+	assert.equal(listed.ok, true, JSON.stringify(listed));
+	assert.deepEqual(listed.value.map(({ id }) => id), ["m-before"], "the machine of another name is left out");
+	assert.deepEqual(listed.value[0].labels, before.labels, "its labels as they are stored");
+	assert.deepEqual(asked, [{ agentrun: name }, { "agentrun.computer": "1", "agentrun.computer.name": name }]);
+	asked.length = 0;
+	const packedOnly = { ...host, facts: { labels: { count: 10, bytes: 512, packed: {} } } };
+	const none = await listedBy(packedOnly, "the listing by name", { "agentrun.computer": "1", "agentrun.computer.name": name }, 5_000);
+	assert.deepEqual(none, { ok: true, value: [] }, "a host whose machines are all packed is asked by the packed name alone");
+	assert.deepEqual(asked, [{ agentrun: name }]);
+});
+
+test("facts.labels.packed.unpacked: a listing by name answers a name's packed machine and its machine made before packing together, as an upgrade can make one of each for one request, so convergence sees both", async () => {
+	const { listedBy } = await import("../dist/hosted/provider.js");
+	const name = "computer-0123456789ab";
+	const labels = { "agentrun.computer": "1", "agentrun.computer.name": name };
+	const packed = { id: "m-packed", state: "running", labels: VALUES.packLabels(labels, name).labels };
+	const given = { id: "m-given", state: "running", labels: { ...labels } };
+	const asked = [];
+	const host = {
+		descriptor: { id: "tight" },
+		errorCode: () => "failed",
+		facts: { labels: { count: 10, bytes: 512, packed: { unpacked: true } } },
+		async list(filter) {
+			asked.push(filter);
+			return "agentrun" in filter ? [packed] : [given];
+		},
+	};
+	const listed = await listedBy(host, "the listing by name", labels, 5_000);
+	assert.equal(listed.ok, true, JSON.stringify(listed));
+	assert.deepEqual(listed.value.map(({ id }) => id).sort(), ["m-given", "m-packed"], "both machines of the name");
+	assert.deepEqual(listed.value.find(({ id }) => id === "m-packed").labels, labels, "the packed one's labels unpacked");
+	assert.deepEqual(asked, [{ agentrun: name }, labels], "asked both ways, though the packed ask found one");
+});
+
+test("facts.labels.packed.unpacked: a listing by name asked both ways keeps to one bound for the two asks together", async () => {
+	const { listedBy } = await import("../dist/hosted/provider.js");
+	const name = "computer-0123456789ab";
+	const ms = 600;
+	const host = {
+		descriptor: { id: "tight" },
+		errorCode: (error) => error.code ?? "failed",
+		facts: { labels: { count: 10, bytes: 512, packed: { unpacked: true } } },
+		// A vendor's listing keeps to ctx.timeoutMs, the bound the adapter gives it. The packed ask answers after most of the
+		// listing's bound; the ask for the labels as given never answers, so it ends at its own bound.
+		budgets: [],
+		async list(filter, ctx) {
+			this.budgets.push(ctx.timeoutMs);
+			if ("agentrun" in filter) return new Promise((resolve) => setTimeout(() => resolve([]), ms * 0.75));
+			return new Promise((_, reject) => setTimeout(() => reject(Object.assign(new Error("the listing timed out"), { code: "timeout" })), ctx.timeoutMs));
+		},
+	};
+	const began = Date.now();
+	const listed = await listedBy(host, "the listing by name", { "agentrun.computer": "1", "agentrun.computer.name": name }, ms);
+	const took = Date.now() - began;
+	assert.equal(listed.ok, false);
+	assert.equal(listed.error.code, "timeout", JSON.stringify(listed.error));
+	assert.ok(took < ms + 150, `the listing took ${took} ms, past its bound of ${ms}`);
+	assert.equal(host.budgets[0], ms);
+	assert.ok(host.budgets[1] <= ms * 0.25 + 20, `the second ask was given ${host.budgets[1]} ms, more than what the first left of ${ms}`);
 });

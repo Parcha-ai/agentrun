@@ -11,10 +11,15 @@
 //   hold_window, hold_disagree: it stops serving (a hold) when its last hold_window audit rows hold at least
 //     hold_disagree disagreements;
 //   stop_window: a second hold within this many served runs of the first stops it for good.
-// Both compare two answers (learn/promote.ts sameAnswer) on agree_on, the definition's dotted paths into the answer's
+// Both judge an answer (runner/promotion.ts checkInputOf, one field each) on agree_on, the definition's dotted paths into the answer's
 // JSON object that say the decision (`verdict.decision`); absent, the whole answer. Nothing is read off the output
 // schema: its enum can be an echo of the owner's setting, not the decision, and a wrong field that promotes is worse than
 // none.
+// A compile reads two more (runner/learning-end.ts checkDraftOf, learn/repick.ts), off by default:
+//   repick: the answer's quote re-pick (learn/check.ts quoteRule) reads the run's fetched pages on its second pass,
+//     where the compiled one reads its compact facts and its draft alone;
+//   repick_max_chars: the most characters of state that second pass sends, its longest strings cut first.
+// Each is read when a draft is committed, so a change reaches the workflows compiled after it, never one already kept.
 
 /** The loop's settings as a definition may set them (each optional: its default stands in). */
 export interface LearningLoop {
@@ -28,7 +33,11 @@ export interface LearningLoop {
   readonly hold_window?: number;
   readonly hold_disagree?: number;
   readonly stop_window?: number;
+  readonly repick?: boolean;
+  readonly repick_max_chars?: number;
 }
+/** The re-pick's settings (learn/repick.ts), each at its default where the definition leaves it out. */
+export type RepickLoop = Required<Pick<LearningLoop, "repick" | "repick_max_chars">>;
 /** The check's numbers (runner/promotion.ts): what a check record keeps of the loop, with the paths it compares on (the
  *  definition's agree_on; absent, the whole answer). */
 export type CheckLoop = Required<Pick<LearningLoop, "compile_after" | "agree_min" | "alone_min">> & Pick<LearningLoop, "agree_on">;
@@ -46,19 +55,34 @@ export const AUDIT_DEFAULTS: AuditLoop = { audit_every: 10, audit_every_later: 2
 /** The most any audit number may be: 1 in 1,000 runs, a window of 1,000 (the ledger keeps more rows than that). */
 export const AUDIT_MAX = 1_000;
 
+/** The most characters of state a re-pick's second pass sends by default: three pages at web_fetch's cut (50,000 each). */
+export const REPICK_MAX_CHARS_DEFAULT = 150_000;
+/** The most repick_max_chars may be: about 100,000 tokens, half a 200,000-token model's context. */
+export const REPICK_MAX_CHARS_MAX = 400_000;
+
 const AUDIT_KEYS = ["audit_every", "audit_every_later", "audit_later_after", "hold_window", "hold_disagree", "stop_window"] as const;
-const LOOP_KEYS = ["compile_after", "agree_min", "alone_min", "agree_on", ...AUDIT_KEYS] as const;
+const LOOP_KEYS = ["compile_after", "agree_min", "alone_min", "agree_on", ...AUDIT_KEYS, "repick", "repick_max_chars"] as const;
 /** The most paths agree_on names, the most characters of each, and the most segments of each. */
 export const AGREE_ON_MAX = 16;
 export const AGREE_ON_PATH_MAX = 128;
 export const AGREE_ON_SEGMENTS_MAX = 8;
 /** An agree_on path's segments: each a key of an object, from the answer's top level down (a dot always splits). */
 export const pathSegments = (path: string): string[] => path.split(".");
+/** The one name an object literal's prototype setter answers to: never an agree_on segment, nor a key of a grade's
+ *  expected answer (server.ts), so no field a check or an audit reads is named by it. Refused on a write and on a read. */
+export const RESERVED_SEGMENT = "__proto__";
+/** Whether `value` holds an own key RESERVED_SEGMENT at any depth (in an object, or one inside an array): a grade's
+ *  expected answer that does is refused. */
+export const holdsReservedKey = (value: unknown): boolean =>
+  Array.isArray(value) ? value.some(holdsReservedKey)
+  : value !== null && typeof value === "object" ? Object.hasOwn(value, RESERVED_SEGMENT) || Object.values(value).some(holdsReservedKey)
+  : false;
 /** What is wrong with one agree_on path, in words, or undefined. */
 function pathIssue(path: string): string | undefined {
   if (path.length > AGREE_ON_PATH_MAX) return `over ${AGREE_ON_PATH_MAX} characters`;
   const segments = pathSegments(path);
   if (segments.some((segment) => !segment)) return "an empty segment";
+  if (segments.includes(RESERVED_SEGMENT)) return `a reserved segment (${RESERVED_SEGMENT})`;
   if (segments.length > AGREE_ON_SEGMENTS_MAX) return `more than ${AGREE_ON_SEGMENTS_MAX} segments`;
   return undefined;
 }
@@ -99,6 +123,16 @@ export function auditLoopOf(learning: unknown): AuditLoop {
   return Object.fromEntries(AUDIT_KEYS.map((key) => [key, set[key] ?? AUDIT_DEFAULTS[key]])) as unknown as AuditLoop;
 }
 
+/** The re-pick's settings for a revision's `learning`: off and REPICK_MAX_CHARS_DEFAULT where its object leaves them out
+ *  (`true` is every default, so off). */
+export function repickOf(learning: unknown): RepickLoop {
+  const set = isLoop(learning) ? learning : {};
+  return { repick: set.repick === true, repick_max_chars: set.repick_max_chars ?? REPICK_MAX_CHARS_DEFAULT };
+}
+
+/** Whether `n` is a repick_max_chars a definition may set. */
+export const isRepickMaxChars = (n: unknown): n is number => Number.isInteger(n) && (n as number) >= 1 && (n as number) <= REPICK_MAX_CHARS_MAX;
+
 /** What is wrong with a definition's `learning`, in words naming the field (`at` its path), or undefined when it is one
  *  of true, false or an object of the loop's numbers. */
 export function learningSettingIssue(value: unknown, at = "learning"): string | undefined {
@@ -123,10 +157,58 @@ export function learningSettingIssue(value: unknown, at = "learning"): string | 
     const n = (value as Record<string, unknown>)[key];
     if (n !== undefined && !(Number.isInteger(n) && (n as number) >= 1 && (n as number) <= AUDIT_MAX)) return `${at}.${key} ${AUDIT_WORDS[key]}: a whole number from 1 to ${AUDIT_MAX}`;
   }
+  const { repick, repick_max_chars: maxChars } = value as Record<string, unknown>;
+  if (repick !== undefined && typeof repick !== "boolean") return `${at}.repick is true or false: true, a quote re-pick's second pass reads the run's fetched pages`;
+  if (maxChars !== undefined && !isRepickMaxChars(maxChars)) return `${at}.repick_max_chars is the most characters a re-pick's second pass sends: a whole number from 1 to ${REPICK_MAX_CHARS_MAX}`;
   const audit = auditLoopOf(value);
   if (audit.hold_disagree > audit.hold_window) return `${at}.hold_disagree is at most hold_window (${audit.hold_window}): the disagreements are counted in that many rows`;
   return undefined;
 }
+
+/** What is wrong with a run start's `learning` object (RunCreate.learning `{settings?}`: the run learns for its agent
+ *  with these loop numbers, whatever its revision says), each issue at its field; none when it is right. `settings` takes
+ *  what a definition's `learning` object takes (learningSettingIssue), never true or false. */
+export function runLearningIssues(value: Record<string, unknown>): { field: string; reason: string; message: string }[] {
+  const issues = Object.keys(value).filter((key) => key !== "settings").map((key) => ({ field: `learning.${key}`, reason: "not_allowed", message: `learning is {settings?}: it keeps no ${key}` }));
+  const { settings } = value;
+  if (settings === undefined) return issues;
+  if (!isLoop(settings)) return [...issues, { field: "learning.settings", reason: "wrong_type", message: `learning.settings is an object of the loop's numbers ({${LOOP_KEYS.map((key) => `${key}?`).join(", ")}}), as an agent definition's learning takes them` }];
+  const why = learningSettingIssue(settings, "learning.settings");
+  if (why === undefined) return issues;
+  const field = /^(learning\.settings(?:\.[a-z_]+)?)/.exec(why)?.[1] ?? "learning.settings";
+  return [...issues, { field, reason: "wrong_type", message: why }];
+}
+
+/** learning_needs_cap's words: a run start's `learning` object with no model_key or no max_cost_usd of its own. */
+export const RUN_LEARNING_NEEDS_CAP = "A run that asks to learn (learning: {settings}) spends its own model_key inside its own max_cost_usd, its learning work with it: send both, or send learning \"use\" or none.";
+
+/** learning_needs_cap's words for a message to a run that asked to learn: it brings no model_key, and the run holds none
+ *  (its last turn's end erased it), so its turn and its learning work would spend the server's key. */
+export const RUN_LEARNING_FOLLOW_UP_NEEDS_KEY = "This run asked to learn (learning: {settings}): it spends its own key alone, and its last turn's end erased it. Send model_key with the message (the run's own max_cost_usd still caps it), or start a new run.";
+
+/** learning_off's words: a run start's `learning` object on a server whose learning is off. */
+export const RUN_LEARNING_OFF = "Learning is off on this server.";
+
+/** The issue at `learning` for a learning object on a start a trigger makes (a firing's, or a launch hook host's
+ *  `trigger_firing`): only the direct run create takes it; a trigger's run learns as its revision says. */
+export const triggerLearningIssue = (): { field: string; reason: string; message: string; fix: string } => ({
+  field: "learning", reason: "not_an_option", message: "A run a trigger starts learns as its agent's revision says: only a direct start (POST /agents/{agent_id}/runs, no trigger_firing) asks to learn with its own settings.", fix: "Send learning \"use\", or none.",
+});
+
+/** The issue at `learning` for a learning object on a start of a workflow revision: a workflow's run learns nothing. */
+export const workflowLearningIssue = (): { field: string; reason: string; message: string; fix: string } => ({
+  field: "learning", reason: "not_an_option", message: "A workflow's run learns nothing: only a run of an agent (an agentic revision) asks to learn with its own settings.", fix: "Send no learning object.",
+});
+
+/** The loop numbers a run start's valid `learning` object asks for, as a revision keeps them (learningSettingOf): `{}`,
+ *  every default, when it names none. */
+export const runLearningSettingsOf = (value: { readonly settings?: unknown }): LearningLoop => learningSettingOf((value.settings ?? {}) as LearningLoop) as LearningLoop;
+
+/** The `learning` a run's loop reads (compile_after, the check's bar, the audit's numbers, the re-pick): the settings its
+ *  start asked to learn with (its launch's `learning.settings`, RunCreate `learning: {settings}`) when it gave them, else
+ *  its revision's definition's `learning`. */
+export const runLearningOf = (launch: { readonly learning?: { readonly settings?: LearningLoop } } | undefined, revisionBody: unknown): unknown =>
+  launch?.learning?.settings ?? (revisionBody as { learning?: unknown } | null | undefined)?.learning;
 
 /** A valid `learning` as a revision keeps it: an object's keys in one order, so two definitions that say the same are
  *  one body (agree_on's list as its owner gave it: its order is theirs). */

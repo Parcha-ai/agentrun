@@ -12,8 +12,8 @@ import { DatabaseSync } from "node:sqlite";
 import { join } from "node:path";
 import { test } from "node:test";
 import { BACKGROUND_TOOLS } from "../dist/background.js";
-import { permissionFrom, settingsKeyOf } from "../dist/tool-gate.js";
-import { runnerGate } from "./gate-support.mjs";
+import { permissionFrom } from "../dist/tool-gate.js";
+import { builtinKeyOf, runnerGate } from "./gate-support.mjs";
 import { loadToolSettings, settingsIssues, TOOL_SETTINGS_KEY } from "../dist/tool-plane.js";
 import { openSqliteStore, STORE_FILE } from "../dist/store/sqlite/store.js";
 import { agent, follow, runDir, scratch, serve } from "./support.mjs";
@@ -27,7 +27,7 @@ async function onPi(settings, name, { overrides = {}, approvers = true } = {}) {
 test("each background tool is held to bash's settings key, on every harness, and is no settings key of its own", () => {
   assert.equal(BACKGROUND_TOOLS.length, 5);
   for (const name of BACKGROUND_TOOLS) {
-    for (const harness of ["pi", "claude-agent", "codex", "opencode"]) assert.equal(settingsKeyOf(harness, name), "bash", `${harness} ${name}`);
+    for (const harness of ["pi", "claude-agent", "codex", "opencode"]) assert.equal(builtinKeyOf(harness, name), "bash", `${harness} ${name}`);
     assert.deepEqual(settingsIssues({ [name]: { permission: "deny" } }).map((issue) => [issue.field, issue.reason]), [[name, "not_allowed"]], `${name} is set by bash`);
   }
 });
@@ -225,7 +225,13 @@ const groupAlive = (group) => {
   }
 };
 
-// SKIP (follow-up #2078): the run's background-process watchers do not see the run's process on the runner
+// SKIP (#3551): waits on a rewrite onto the runner. It waits for run A's pid file in the server's run directory
+// (<run>/work/background/1/pid) and reads run B's tool answers from <run>/store/run.sqlite, both from before the one
+// store: on the runner the kernel's bash_background writes output.log and answers the pid, with no pid file, the process
+// lives in run A's computer, and the answers are in the one store. So it fails at "run A's process started" before run B
+// makes a call. The rewrite waits for run A's start through its recorded answer, reads run B's answers from its timeline,
+// and checks run A's process through its computer (its own bash_list and log), never process.kill on this host; it needs
+// Docker and the computer daemon, so it is checked in CI.
 test.skip("the watchers reach only this run's own processes: another run's id, live in its own box, is the tool's own no-such answer, and nothing of it is read or signalled", { timeout: 150_000 }, async (t) => {
   const server = await serve(t, { faux: PROBE, fauxDocker: true });
   const { api } = server;

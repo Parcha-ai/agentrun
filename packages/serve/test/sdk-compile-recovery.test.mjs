@@ -4,6 +4,7 @@ import { test } from "node:test";
 import { serve, client } from "./support.mjs";
 import { createSdkLoop } from "../dist/runner/sdk-loop.js";
 import { askedForCompile } from "../dist/learn/compile.js";
+const { heldRedactor } = await import("../dist/runner/redact.js");
 
 const instructions = "Report release readiness using the existing backend status tool.";
 const tool = {
@@ -90,7 +91,7 @@ for (const runtime of ["claude-agent-sdk", "codex-sdk"]) {
       assert.ok(claim);
       const launch = (await server.store.runs.launch(id)).body;
       const loop = createSdkLoop(launch, { store: server.store, data: server.data, env: {}, sealKey: Buffer.alloc(32, 7) }, async () => route)({
-        journal: () => server.store.journal(claim), flush: () => server.store.flush(), signal: new AbortController().signal,
+        redact: heldRedactor((text) => text), journal: () => server.store.journal(claim), flush: () => server.store.flush(), signal: new AbortController().signal,
       });
       assert.equal((await loop.start(claim)).state, "ended");
       const learning = await server.api("GET", `/runs/${id}/learning`);
@@ -131,9 +132,10 @@ for (const runtime of ["claude-agent-sdk", "codex-sdk"]) {
       const { promotions } = (await server.api("GET", `/agents/${agentId}/learning/promotions`)).body;
       assert.deepEqual(promotions.map(({ decided, check }) => [decided, check?.attempt, check?.n, check?.stopped ?? false]), [["hold", 1, 0, false], ["hold", 2, 0, true]], JSON.stringify(promotions));
     }
-    if (corrected) {
+    // Checked on compile_after (5) independent native turns, as a managed draft is on that many inputs.
+    if (corrected) for (let turn = 1; turn <= 5; turn++) {
       const shadow = await completeRun([], true);
-      assert.equal(shadow.learning.compiled, null, "the independent check does not compile another draft");
+      assert.equal(shadow.learning.compiled, null, `check turn ${turn} does not compile another draft`);
     }
     const next = await completeRun(corrected ? ["release-status"] : []);
     assert.equal(next.learning.compiled, null, corrected ? "a committed workflow is not compiled again" : "a recompile that failed its checks stops: nothing compiles again");

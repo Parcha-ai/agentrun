@@ -1,10 +1,14 @@
 // What a run's spend cap leaves behind in serve once the kernel's cap (run-adapters kernel/cap) holds the money: the
 // refusal's code and words as every reader of a refusal reads them, the cap modes a run is created with, and the spend
 // and /usage meters read back from a run's entries (spentFrom, meterFiguresFrom), over marks the kernel's cap also reads.
-import { type EntryLike, REQUEST_COST, REQUEST_COST_LATE, REQUEST_ENDED, REQUEST_REFUSED, REQUEST_STARTED, REQUEST_CONTINUED, timelineOf, TOOL_COST, TOOL_STARTED } from "./timeline/index.js";
+import { compactionAnswers, type EntryLike, REQUEST_COST, REQUEST_COST_LATE, REQUEST_ENDED, REQUEST_REFUSED, REQUEST_STARTED, REQUEST_CONTINUED, timelineOf, TOOL_COST, TOOL_STARTED } from "./timeline/index.js";
 
 /** How a request the cap refused begins its error, which the server ends the run with. */
 export const SPEND_CAP_REACHED = "spend_cap_reached";
+/** Which limit ended a run its error names spend_cap_reached (a failed run's `error.limit`): its dollar cap (`usd`), or its
+ *  limit of requests on free models (`requests`: the server's free_model_requests, or the agent's max_requests). */
+export const CAP_LIMITS = ["usd", "requests"] as const;
+export type CapLimit = (typeof CAP_LIMITS)[number];
 /** How near two dollar figures are the same figure: a sum a float puts a hair past the cap (0.0028 + 0.3072 is
  *  0.31000000000000005) is the cap, and fits it. A raise must be above a run's cap by more (runs.ts). */
 export const CAP_TOLERANCE = 1e-9;
@@ -91,18 +95,18 @@ const close = (open: Figure[], figure?: number) => {
  *  never left (REQUEST_REFUSED's error entry) and a harness answer's continuation close nothing. */
 function openFigures(entries: readonly EntryLike[]): { generation: Figure[]; compaction: Figure[] } {
   const open = { generation: [] as Figure[], compaction: [] as Figure[] };
-  let [refused, continued, sideSummaries] = [0, 0, 0];
+  let [refused, continued] = [0, 0];
+  const sideSummaries = { count: 0 };
   for (const entry of entries) {
     const message = entry.model?.[0] as { stopReason?: unknown } | undefined;
     const data = (entry.data ?? {}) as Record<string, unknown>;
     // A side request (a compaction's summary, a tool's own request): marked with a label, as the timeline reads it.
     const kind = typeof data.request === "string" ? "compaction" : "generation";
-    if (entry.kind === REQUEST_STARTED && data.request === "compaction") sideSummaries += 1;
-    // pi's compaction entry answers its summary request when that left marked as a generation (the timeline's meter):
-    // pi stores no answer for it. One marked as a side request is closed by its cost.
+    // pi's compaction entry answers its summary request when that left marked as a generation, by the timeline's own
+    // rule (compactionAnswers). One marked as a side request is closed by its cost.
+    const summaryAnswered = compactionAnswers(entry, sideSummaries);
     if (entry.kind === "pi.compaction") {
-      if (sideSummaries > 0) sideSummaries = 0;
-      else close(open.generation);
+      if (summaryAnswered) close(open.generation);
     } else if (entry.kind === REQUEST_REFUSED) refused += 1;
     else if (entry.kind === "pi.assistant" && refused > 0 && message?.stopReason === "error") refused -= 1;
     else if (entry.kind === REQUEST_CONTINUED) continued += 1;
@@ -247,6 +251,17 @@ export type Meters = { tools: number | null; tokens: number | null; browser: { u
  *  as every paid tool's on the runner: a TOOL_COST beside it would count the same charge twice. Its seconds are the
  *  browser_time meter's (meterFiguresFrom). */
 export const BROWSER_CHARGED = "agentrun.browser_charged";
+/** The tag prefix of a BROWSER_CHARGED record for a browser a create race left running that the run never held
+ *  (browser-cost.ts unheldTag): its time is booked on the run's ledger and absorbed, never billed (run-usage.ts). */
+export const UNHELD_BROWSER_TAG = "unheld:";
+/** Whether a browser charge's tag is one a create race left (UNHELD_BROWSER_TAG). */
+export const unheldBrowserTag = (tag: unknown): boolean => typeof tag === "string" && tag.startsWith(UNHELD_BROWSER_TAG);
+/** The one booking a browser charge (BROWSER_CHARGED) names on the ledger, its ref: its session, its time, and whether
+ *  it was the session's last. A browser a create race left (UNHELD_BROWSER_TAG) is charged once whatever ended it, so its
+ *  booking is its tag alone. The booking (browser-cost.ts) and the usage read that matches a booking to its charge
+ *  (run-usage.ts) both name it by this. */
+export const browserChargeRef = (data: { tag: string; at: unknown; final?: unknown }): string =>
+  unheldBrowserTag(data.tag) ? `browser:${data.tag}/final` : `browser:${data.tag}@${String(data.at)}${data.final ? "/final" : ""}`;
 
 /** /usage's meter figures from a run's entries by conversation, in log order, and beside them each meter's known dollars:
  *  its settled charges' figures, whether or not another of its charges is unknown (a hold, a call cut or never settled, is

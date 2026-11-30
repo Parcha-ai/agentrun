@@ -16,6 +16,7 @@ name: watch
 display_name: "Watch on \${parameters.companies}"
 version: 0.1.0
 description: Watches companies for news.
+tools: []
 parameters:
   companies: { type: array, items: { type: string, minLength: 1 }, description: The companies to watch. }
   limit: { type: integer, required: false, default: 5, description: How many items at most. }
@@ -69,7 +70,7 @@ test("an applied watch template's schedule stores a real list its agent's input 
   const applied = await api("POST", "/templates/watch/apply", { parameters: { companies: ["Stripe", "Adyen"] } }, { "idempotency-key": "watch-array" });
   assert.equal(applied.status, 201, JSON.stringify(applied.body));
   const agent = (await api("GET", `/agents/${applied.body.agent_id}`)).body;
-  const trigger = (await api("GET", `/triggers/${applied.body.trigger_ids[0]}`)).body;
+  const trigger = (await api("GET", `/triggers/${applied.body.triggers[0].trigger_id}`)).body;
   assert.deepEqual(trigger.target.input, { companies: ["Stripe", "Adyen"], limit: 5, content: "Watch Stripe, Adyen today." });
   assert.ok(Array.isArray(trigger.target.input.companies), "a list, never its text");
   assert.ok(!Object.hasOwn(trigger.target.input, "focus"), "focus was given no value, so the field is absent");
@@ -98,7 +99,7 @@ test("the package check fills a parameter with no default from a sample: at a fi
   const write = async (parameter) => {
     const root = join(await scratch(t), "sampled");
     mkdirSync(root, { recursive: true });
-    writeFileSync(join(root, "agent.md"), `---\nname: sampled\nversion: 0.1.0\ndescription: Sampled.\nparameters:\n  country: ${parameter}\ninputs:\n  country: { type: string, pattern: "^[A-Z]{2}$" }\nbudget: { per_run_usd: 1 }\ntriggers:\n  - name: daily\n    source: { kind: schedule, cron: "0 9 * * *", timezone: UTC }\n    target: { kind: start_run, input: { content: Go., country: "\${parameters.country}" } }\n---\nGo.\n`);
+    writeFileSync(join(root, "agent.md"), `---\nname: sampled\nversion: 0.1.0\ndescription: Sampled.\ntools: []\nparameters:\n  country: ${parameter}\ninputs:\n  country: { type: string, pattern: "^[A-Z]{2}$" }\nbudget: { per_run_usd: 1 }\ntriggers:\n  - name: daily\n    source: { kind: schedule, cron: "0 9 * * *", timezone: UTC }\n    target: { kind: start_run, input: { content: Go., country: "\${parameters.country}" } }\n---\nGo.\n`);
     return root;
   };
   readPackage(await write("{ type: string, description: The country. }"));

@@ -2,10 +2,11 @@
 // claims, renews, delivers command rows and releases; the loop runs the harness on the run's journal. B2's loop.ts
 // implements `Loop` for pi and the CLI adapters; the runner knows nothing about harnesses.
 
+import { RECOVER_MS, recoveriesInFlight } from "@parcha/agentrun-computer";
 import { money } from "@parcha/agentrun-kernel/kernel/cap";
 import { refusedText } from "../refusal-words.js";
 import type { AlsoRow, Claim, Command, Journal } from "../store/store.js";
-import type { Redact } from "./redact.js";
+import type { HeldRedact } from "./redact.js";
 import type { Compared, GraderReply } from "../learn/promote.js";
 
 // The store's own: a claim (its epoch fences every write made under it; `until` in epoch ms) and a command row (taken_at
@@ -21,6 +22,15 @@ export const cutAtLimit = (tokens?: number): string =>
  *  capCut): the cap stopped it, not the model, so the words name the cap and the least cap that lets it finish. */
 export const cutByCap = (cut: { capUsd: number; raiseToUsd: number }, tokens?: number): string =>
   `the run's ${money(cut.capUsd)} cap stopped the model${tokens !== undefined && Number.isSafeInteger(tokens) && tokens > 0 ? ` at ${tokens} tokens` : ""} before it finished its answer: raise the cap to at least $${cut.raiseToUsd.toFixed(2)} to let it finish`;
+
+/** The words of a run cut at the model's output limit (cutAtLimit), and of one its cap cut (cutByCap, the cap as money
+ *  says it). */
+export const CUT_AT_LIMIT = /^the model stopped at its output limit( \(\d+ tokens\))? before finishing its answer$/;
+export const CUT_BY_CAP = /^the run's \$\d+(\.\d+)? cap stopped the model( at \d+ tokens)? before it finished its answer: raise the cap to at least \$\d+\.\d{2} to let it finish$/;
+
+/** Whether a failed run's summary says its answer was cut (cutAtLimit or cutByCap): the run ended on text the model wrote
+ *  and never finished, which its read serves as the answer, cut as it came. */
+export const cutAnswerEnd = (summary: string | null | undefined): boolean => typeof summary === "string" && (CUT_AT_LIMIT.test(summary) || CUT_BY_CAP.test(summary));
 
 /** What the step keeps with its end-of-run turn as the turn is first asked (EndOfRunTurn ask's `keep`): written with the
  *  turn's prompt, durable before the turn's first request leaves. */
@@ -43,6 +53,9 @@ export type EndOfRunTurn = (input: {
   readonly claim: Claim;
   /** How the job ended. */
   readonly outcome: "completed" | "failed";
+  /** When the job's end was kept (the run's `ended_at`, kept before the step looks back), in epoch milliseconds: the
+   *  time the job answered. Absent from a loop that keeps none. */
+  readonly endedAt?: number;
   /** The run was cut before it could look back: by a person's stop (`stopped`), by one during the end-of-run turn
    *  (`stopped-looking`), or by a fault (`faulted`). The step must not call `ask`: it returns only what a cut run keeps. */
   readonly cut?: "stopped" | "stopped-looking" | "faulted";
@@ -59,10 +72,12 @@ export type EndOfRunTurn = (input: {
    *  earlier claim (or this one) started, readable before `ask`, so a step that skips or is cut never asks, and still
    *  closes that look-back with its first ask's figures. Undefined when none asked it, or the loop keeps no record (pi's). */
   keptOf?(round: number): EndOfRunKept | undefined;
-  /** A replay run's or an audit shadow's grader (learn/promote.ts): its fast model's name (`grader`), and one request to
-   *  it (`grade`), sent through the run's own session on its one cap, booked as the run's spend; a refusal of that cap
-   *  never parks the run (`refused`). Absent when the run has no grader route (no fast model, or agree_on named). */
+  /** A replay run's or an audit shadow's grader (learn/promote.ts): its model's name (`grader`: the fast model, else the
+   *  run's own, `graderOwn`), and one request to it (`grade`), sent through the run's own session on its one cap, booked
+   *  as the run's spend; a refusal of that cap never parks the run (`refused`). Absent when the run has no grader route
+   *  (agree_on named, or no route could be made). */
   readonly grader?: string;
+  readonly graderOwn?: boolean;
   grade?(request: { readonly system: string; readonly user: string }): Promise<GraderReply>;
   readonly signal: AbortSignal;
 }) => Promise<{ readonly also: readonly AlsoRow[]; readonly compared?: Compared } | undefined>;
@@ -74,8 +89,10 @@ export type LoopEnd =
   | { readonly state: "interrupted" }
   | { readonly state: "failed"; readonly error: { readonly code: string; readonly message: string } }
   /** Parked on a person (an approval, a raise): the runner flushes and releases; a command row (or `wakeAt`, ms since
-   *  the epoch) makes the run claimable again, and the next claim's start() resumes it from the journal. */
-  | { readonly state: "parked"; readonly wakeAt?: number };
+   *  the epoch) makes the run claimable again, and the next claim's start() resumes it from the journal. `again`: parked
+   *  where it stood with nothing written (a run woken at its cap by raises that were all refused), so the release itself
+   *  parks the row again; else the loop's last commit parked it. */
+  | { readonly state: "parked"; readonly wakeAt?: number; readonly again?: true };
 
 export type StopReason =
   /** A stop or cancel row: the loop stages that row's take in the commit that ends the run as stopped (`cancel`: a cancel
@@ -134,6 +151,33 @@ export interface Loop {
    *  computer-held.ts): the runner then goes on handing it rows (the owner's calls and release) until it ends. Absent:
    *  never. */
   keepsComputer?(reason: StopReason): boolean;
+  /** The runner's close set LoopDeps.releaseBy while this loop was already stopping (a person's stop, which stays its
+   *  stop and its end): a tool hosts' release under way is cut by it from now, as a shutdown's stop would cut it. Absent:
+   *  the loop reads releaseBy only when its release begins. */
+  closing?(): void;
+}
+
+/** What a claim's tool hosts get beyond a provider's own cleanup bound to let the run go, and what a cut's booking gets,
+ *  unless the runner is told otherwise (RunnerOptions.releaseMarginMs, LoopDeps.releaseMarginMs). */
+export const RELEASE_MARGIN_MS = 5_000;
+/** How long a loop waits for its claim's tool hosts to let the run go (their beforeRelease), at its end, park or shutdown:
+ *  a computer provider's cleanup bound (`cleanupMs`, the providers' default RECOVER_MS: a lost create's recovery may take
+ *  all of it) and the release's margin (`marginMs`, default RELEASE_MARGIN_MS). Past it the loop goes on without them and
+ *  says so on the run (KINDS.releaseCut). */
+export const releaseBoundMs = (cleanupMs: number = RECOVER_MS, marginMs: number = RELEASE_MARGIN_MS): number => cleanupMs + marginMs;
+
+/** Waits for each lost create's recovery under way in this process (recoveriesInFlight) to end: until its own bound, or
+ *  the close's drain from `closedAt` when that is later, and the release's margin (`marginMs`, default RELEASE_MARGIN_MS)
+ *  for the release it books, never past `stopBy`. One that has not ended by then is left to its own bound and the lease. */
+export async function recoveriesDone(closedAt: number, drainMs: number, stopBy: number, marginMs: number = RELEASE_MARGIN_MS): Promise<void> {
+  await Promise.all(
+    recoveriesInFlight().map(async (recovery) => {
+      const until = Math.min(Math.max(closedAt + drainMs, recovery.by) + marginMs, stopBy);
+      let timer: NodeJS.Timeout | undefined;
+      await Promise.race([recovery.done, new Promise<void>((resolve) => (timer = setTimeout(resolve, Math.max(0, until - Date.now()))))]);
+      clearTimeout(timer);
+    }),
+  );
 }
 
 export interface LoopDeps {
@@ -144,8 +188,15 @@ export interface LoopDeps {
   flush(): Promise<void>;
   /** Aborted on claim loss, self-stop or shutdown: in-flight model and tool calls are cut at once. */
   signal: AbortSignal;
-  /** The end-of-run step (EndOfRunTurn): asked once before a run that answered or failed writes its end. Absent: none. */
-  endOfRun?: EndOfRunTurn;
+  /** Whether this runner still holds the claim, by its own fence (lost on a Fenced answer or at the claim's deadline
+   *  unrenewed, a shutdown's included): the run's end sweeps its scratch only while it does (spec-holds.ts), since a lost
+   *  claim's run folder may be a later claim's. Never the signal's reason, which a shutdown sets before a loss can.
+   *  Absent: unknown, and nothing is swept. */
+  stillHolds?: () => boolean | Promise<boolean>;
+  /** A learning child's (a check's replay run, an audit's shadow run): aborted at its deadline (runner.ts
+   *  cancelOverdue), after which its loop sends no model request; the runner's cancel then stops it. Absent for any other
+   *  run. */
+  pastDeadline?: AbortSignal;
   /** Resolves once the claim's first delivery has handed every untaken row it read to command() (each call returned),
    *  or at once when there were none: a resumed ask with no answer row waits for it before it parks again, so an
    *  approve already on its way is never raced. Never rejects. */
@@ -154,15 +205,37 @@ export interface LoopDeps {
    *  command poll away), and resolves once each call returned: a turn that ends asks it before the run may end, so a
    *  message sent while the turn worked is answered, never refused by the run's end. Absent: nothing to hand on. */
   deliverNow?: () => Promise<void>;
+  /** Writes command row `commandId` refused in `reason`'s words, under this claim, as the runner writes a refusal its loop
+   *  answered: for a row the loop said it took for now and refused later (the dispatch's buffered rows, replayed once its
+   *  inner loop is chosen). Throws as the store does (a fenced claim). Absent: such a refusal is not written. */
+  refuse?: (commandId: number, reason: string) => Promise<void>;
   /** Where the loop reports what its run shows before it is stored (a running tool, a partial answer), as it changes: a
    *  reader of the newest held state (`undefined` once there is nothing held), called once per tick by the runner's live
    *  ticker (runner/live-ticker.ts), never on every change, so a change costs the same however long the answer has grown.
    *  The ticker writes it to the run's run_live row, one store transaction per tick for all its loops, never into the
    *  journal. Absent: not reported. */
   live?: (read: () => HeldState | undefined) => void;
-  /** The runner's one redactor (redact.ts): an error's text the loop writes to its run's end goes through it, so no
-   *  secret the runner holds is stored, and its values cut the run's live view (live-ticker.ts). Absent: none cut. */
-  redact?: Redact;
+  /** The runner's one redactor (redact.ts), the same instance for every loop: an error's text the loop writes to its run's
+   *  end goes through it, so no secret the runner holds is stored, its values cut the run's live view (live-ticker.ts),
+   *  and a claim carries the run's own tool keys into it (claim-secrets.ts). */
+  redact: HeldRedact;
+  /** Hands the run back to resume on the next start, never failed: told when a request the run needs can't be served
+   *  because the runner is closing (a ChatGPT renewal refused as PlanStopping, after RUNNER_RENEWALS_SERVED_MS). A closing
+   *  runner stops the loop for a shutdown and aborts `signal`, as the drain's end does; else it does nothing. Absent:
+   *  the request fails as it would. */
+  handBack?: () => Promise<void>;
+  /** The incarnation of the runner's word in the store (runner/presence.ts), the claim's runner being the claim's own
+   *  `runner`: a park that keeps a computer only this runner can reach again pins it to both (workspace/computer-kept.ts
+   *  pinnedOf), so the claim rule gives the run back to this runner while it is there. Absent: nothing is pinned. */
+  incarnation?: string;
+  /** How long the loop waits for its claim's tool hosts to let the run go (releaseBoundMs). Absent: releaseBoundMs(). */
+  releaseBoundMs?: number;
+  /** How long a cut's booking (each host's releaseCut) may take before the cut is written, the margin releaseBoundMs
+   *  adds to the cleanup bound. Absent: RELEASE_MARGIN_MS. */
+  releaseMarginMs?: number;
+  /** While its runner closes: when the loop's release must have ended (ms since the epoch), so the cut and its record land
+   *  inside the close's window (Runner.close). Undefined: not closing, and the release has its own bound alone. */
+  releaseBy?: () => number | undefined;
 }
 
 /** A run's held state: what pi shows before it stores it. The live view (live/stream.ts) streams it beside the stored

@@ -6,7 +6,7 @@
 // The pieces here so far: the cost reads (a run's cost, its paid tools' charges, the cost a view shows, what it has cost so
 // far when the total is unknown) and the served row transforms a view applies to the timeline (the over-cap row, the
 // paused run's waiting row). All read the same rows the timeline renders.
-import { type TimelineEvent, chargedTool, isMessageRow, NOTE_SUFFIX, registerLabel, registerTurnEnding, scrubUrls } from "./timeline/index.js";
+import { type TimelineEvent, CAP_REFUSED, CAP_WRAPUP, chargedTool, isMessageRow, NOTE_SUFFIX, registerLabel, registerTurnEnding, scrubUrls } from "./timeline/index.js";
 import type { RevisionKind } from "./agent-rows.js";
 import { CAP_TOLERANCE, FIT_TOLERANCE, money, type RefusalFigures, roomRefusal } from "./cap.js";
 import type { Turns } from "./turns.js";
@@ -25,7 +25,30 @@ import type { CostParts } from "@parcha/agentrun-kernel";
  *  pointer) and `forgotten` (its tombstoned ones), over the store (sign-ins-store.ts signInReads). */
 export type SignInReader = ReturnType<typeof signInReads>;
 import { KINDS } from "./runner/journal-kinds.js";
-import { ASKED_BECAUSE, ENDED_WHILE_WAITING, STOPPED_WHILE_WAITING } from "./refusal-words.js";
+import { ENDED_WHILE_WAITING, STOPPED_WHILE_WAITING } from "./refusal-words.js";
+import { micro } from "./micro.js";
+
+/** How a run wound down for its spend cap (`max_cost_usd`), from its journal's root entries: the tool calls the cap's
+ *  wrap-up refused (CAP_REFUSED, each call once however often it was refused: a replay is the same call), and whether it
+ *  wound down under the cap it has now (`capUsd`, its newest raise's, else its start's): its model was told to wrap up
+ *  under that cap (a CAP_WRAPUP naming it; the free-request limit's note names none, and is no dollar cap's; the note a
+ *  low cap is told before anything is priced, `nonePriced`, tells its budget, and is no wind-down), or a call was
+ *  refused under it. A cap raised past a wrap-up is a new cap the run has not wound down under. `skip`: entries not
+ *  the job's (its end-of-run turn's), which count for neither. The view's `stopped_for` and `budget_refused_calls`. */
+export function windDownOf(entries: readonly { readonly kind?: string; readonly id?: unknown; readonly data?: unknown }[], capUsd: number | undefined, skip?: (id: number) => boolean): { readonly refusedCalls: number; readonly woundDown: boolean } {
+  const underCap = (cap: unknown): boolean => capUsd !== undefined && typeof cap === "number" && Math.abs(cap - capUsd) <= CAP_TOLERANCE;
+  const calls = new Set<string>();
+  let woundDown = false;
+  for (const entry of entries) {
+    if (entry.kind !== CAP_REFUSED && entry.kind !== CAP_WRAPUP) continue;
+    if (skip?.(Number(entry.id))) continue;
+    const data = (entry.data ?? {}) as { callId?: unknown; capUsd?: unknown; nonePriced?: unknown };
+    if (entry.kind === CAP_REFUSED && typeof data.callId === "string") calls.add(data.callId);
+    if (entry.kind === CAP_WRAPUP && data.nonePriced === true) continue;
+    if (underCap(data.capUsd)) woundDown = true;
+  }
+  return { refusedCalls: calls.size, woundDown };
+}
 
 /** The run's newest usage row, which carries its cost. */
 const usageOf = (rows: readonly TimelineEvent[]) => rows.findLast((r) => r.kind === "usage");
@@ -89,8 +112,9 @@ export const centsUp = (usd: number): string => money(Math.ceil(usd * 100 - 1e-9
 /** The row that says a run's booked spend passed its cap, and by how much, after its usage row: a request's cost is
  *  booked once it answers, never clipped. Each request is held at its worst case, so only a cost its admission never
  *  priced passes the cap: one carrying a native web search is held at an allowance, not a bound, and a provider may bill
- *  past its list price. The next request is then refused. */
-export function withOverCap(rows: TimelineEvent[], cap: number | undefined): TimelineEvent[] {
+ *  past its list price. The next request is then refused. `costWords` false: it says it went over, no figure
+ *  (TimelineOptions.costWords). */
+export function withOverCap(rows: TimelineEvent[], cap: number | undefined, { costWords = true }: { costWords?: boolean } = {}): TimelineEvent[] {
   const at = rows.findLastIndex((row) => row.kind === "usage");
   const usd = rows[at]?.usage?.usd;
   if (cap === undefined || typeof usd !== "number" || usd <= cap + FIT_TOLERANCE) return rows;
@@ -100,7 +124,8 @@ export function withOverCap(rows: TimelineEvent[], cap: number | undefined): Tim
   const parts = usageParts(rows[at]!.usage);
   const spent = parts?.known ?? usd;
   // In cents: what it went over by rounded up.
-  const summary = spent > cap + FIT_TOLERANCE ? `Spent ${cents(spent)}, ${centsUp(spent - cap)} over the run's cap of ${cents(cap)}` : `At most ${cents(usd)} spent, at most ${centsUp(usd - cap)} over the run's cap of ${cents(cap)}`;
+  const summary = !costWords ? (spent > cap + FIT_TOLERANCE ? "Over the run's cap" : "Possibly over the run's cap")
+    : spent > cap + FIT_TOLERANCE ? `Spent ${cents(spent)}, ${centsUp(spent - cap)} over the run's cap of ${cents(cap)}` : `At most ${cents(usd)} spent, at most ${centsUp(usd - cap)} over the run's cap of ${cents(cap)}`;
   const over: TimelineEvent = { ...usage, id: `${usage.id}:over_cap`, kind: "phase", summary, text: null };
   return [...rows.slice(0, at + 1), over, ...rows.slice(at + 1)];
 }
@@ -141,7 +166,8 @@ export type State = "working" | "waiting" | "idle";
 
 /** A tool call that waited for a person's approval, as the run's store has it (tool-gate.ts): `resolved` once the run's
  *  process acted on the answer. */
-export type Approval = { id: string; tool: string; call_id: string; args_json: string; requested_at: string; price?: ApprovalPrice; destructive?: true; resolved?: true };
+/** `asks_because`: why the gate asked a call its setting allows (its ask's own `because`, never one of the call's arguments). */
+export type Approval = { id: string; tool: string; call_id: string; args_json: string; asks_because?: string; requested_at: string; price?: ApprovalPrice; destructive?: true; resolved?: true };
 /** `args_shown`: the call's arguments as the server shows them (shownArgs), which the gate's resume message names. */
 /** `by`: "message", a deny a person's message gave while the call waited (Runs.message); "setting", the allow or deny the tool's setting gave an ask that waited (the tool set to allow or deny since it asked). */
 /** `superseded`: the answer a stop or a cancel overrode before the run's process acted on it, or the person's allow a deny set since overrode, kept as it was given. */
@@ -158,7 +184,7 @@ export const withdrawn = (answer: ApprovalAnswer | undefined) => answer?.decisio
 // command names the call), so the card's id is the call's id. ---
 
 /** An `agentrun.ask` entry's data: the tool call the gate parked for a person, as the runner wrote it. */
-type AskEntry = { callId: string; tool: string; args: unknown; requestedAt: string; price?: ApprovalPrice | null; destructive?: true };
+type AskEntry = { callId: string; tool: string; args: unknown; because?: string; requestedAt: string; price?: ApprovalPrice | null; destructive?: true };
 /** An ask's price as its card shows it (tool-gate.ts ApprovalPrice); undefined for none, or one of no known shape. */
 const priceOfAsk = (price: unknown): ApprovalPrice | undefined => (typeof price === "number" || price === "not metered" || price === "priced by usage" ? price : undefined);
 /** An `agentrun.answer` entry's data: the person's answer the runner wrote, or a withdrawal when the run was stopped or
@@ -186,6 +212,7 @@ export function asksOf(entries: readonly JournalEntry[]): Map<string, Approval> 
       tool: d.tool,
       call_id: d.callId,
       args_json: JSON.stringify(d.args ?? {}) ?? "{}",
+      ...(typeof d.because === "string" ? { asks_because: d.because } : {}),
       requested_at: d.requestedAt,
       ...(price !== undefined ? { price } : {}),
       ...(d.destructive === true ? { destructive: true as const } : {}),
@@ -259,7 +286,10 @@ type BudgetEntry = { pending: { kind: "budget"; cap_usd: number; spent_usd?: num
 
 /** The run's active cap park, from its journal: the last agentrun.budget entry the cap wrote when it parked the run for
  *  room, unless an agentrun.raise after it cleared the pause (the run goes on at the raised cap then). A re-park writes a
- *  fresh budget entry, which a raise before it does not clear, so the last of the two in log order decides. */
+ *  fresh budget entry, which a raise before it does not clear, so the last of the two in log order decides. A raise entry
+ *  clears the park it names (its `pause`), and only that one, as the runner reads it (raiseStateOf): a retry of an earlier
+ *  raise names that raise's pause, and a raise checked against the run while it worked names none, so the park the run
+ *  stands at since stays. */
 function activeBudget(entries: readonly JournalEntry[]): BudgetEntry | undefined {
   return activePark(entries)?.mark;
 }
@@ -269,7 +299,10 @@ function activePark(entries: readonly JournalEntry[]): { mark: BudgetEntry; id: 
   let park: { mark: BudgetEntry; id: string } | undefined;
   for (const entry of entries) {
     if (entry.kind === KINDS.budget) park = { mark: dataOf<BudgetEntry>(entry), id: String(entry.id) };
-    else if (entry.kind === KINDS.raise) park = undefined;
+    else if (entry.kind === KINDS.raise && park) {
+      const named = (entry.data as { pause?: unknown } | undefined)?.pause;
+      if (named !== undefined && String(named) === park.id) park = undefined;
+    }
   }
   return park;
 }
@@ -425,11 +458,53 @@ export const waitingApproval = (run: Pick<RunView, "approvals" | "meta">): Appro
 /** One answered (allow or deny) whose answer the run's process has not acted on yet. */
 export const actingOn = (run: Pick<RunView, "approvals" | "meta">) => [...(run.approvals?.values() ?? [])].some((a) => !a.resolved && run.meta.approvals?.[a.id] && !withdrawn(run.meta.approvals[a.id]));
 /** What is shown of a call's arguments: the whole of them redacted with the run's redactor, then cut (previewOf), so
- *  no cut leaves the head of a held key. */
-export const shownArgs = (approval: Pick<Approval, "args_json">, redact: (text: string) => string): string => previewOf(redact(approval.args_json));
+ *  no cut leaves the head of a held key. An ACP agent's call shows the agent's own arguments (acpOwnArgs), never the
+ *  gate's wrapper around them, through the same redactor. */
+export const shownArgs = (approval: Pick<Approval, "tool" | "args_json">, redact: (text: string) => string): string => previewOf(redact(acpOwnArgs(approval.tool, approval.args_json) ?? approval.args_json));
+/** An ACP agent's own arguments, as JSON: the call the ACP adapter's gate asks about is `acp_<kind>` with
+ *  `{ title, kind, input, toolCallId? }`, and `input` is the agent's own ("{}" when it gave none, as Cursor's calls do).
+ *  Undefined for any other call, or one whose arguments are not that object. */
+const acpOwnArgs = (tool: string, argsJson: string): string | undefined => {
+  if (!tool.startsWith("acp_")) return undefined;
+  let args: unknown;
+  try {
+    args = JSON.parse(argsJson);
+  } catch {
+    return undefined;
+  }
+  if (!args || typeof args !== "object" || Array.isArray(args)) return undefined;
+  const { input } = args as { input?: unknown };
+  return input === undefined || input === null ? "{}" : JSON.stringify(input);
+};
+/** What an ACP agent's own call does, in its words: the call the ACP adapter's gate asks about is `acp_<kind>` with
+ *  `{ title, kind, input, toolCallId? }`, where `input` is the agent's own. Its command where the input names one
+ *  (Antigravity's CommandLine, a `command` or `cmd`), its newlines kept; else its title (Cursor's names what it runs).
+ *  A call the adapter recorded as another MCP server's (`server`) is named by that server first:
+ *  `Calls MCP server "<name>": <words>`, or the server alone. Undefined for any other call, or one whose arguments say
+ *  none of these: its row shows its arguments. */
+export const acpCallWords = (tool: string, argsJson: string): string | undefined => {
+  if (!tool.startsWith("acp_")) return undefined;
+  let args: unknown;
+  try {
+    args = JSON.parse(argsJson);
+  } catch {
+    return undefined;
+  }
+  if (!args || typeof args !== "object") return undefined;
+  const { title, input, server } = args as { title?: unknown; input?: unknown; server?: unknown };
+  const given = (value: unknown) => (typeof value === "string" && value.trim() ? value : undefined);
+  const own = input && typeof input === "object" ? (input as Record<string, unknown>) : {};
+  const words = given(own.CommandLine) ?? given(own.command) ?? given(own.cmd) ?? given(title);
+  // The other MCP server the adapter recorded for the call (permissionGateCall's `server`), never the agent's own words:
+  // first, so no cut hides whose call a person approves.
+  const other = given(server);
+  if (!other) return words;
+  const named = `Calls MCP server ${JSON.stringify(other)}`;
+  return words === undefined ? named : `${named}: ${words}`;
+};
 
 /** A dollar figure to a millionth, as the timeline's cost.usd is. */
-export const micro = (usd: number): number => Math.round(usd * 1e6) / 1e6;
+export { micro } from "./micro.js";
 /** How many of the refused request's least a run paused at its cap is offered on top of what was taken (suggestedCap). */
 export const SUGGESTED_RAISE_FACTOR = 10;
 /** The raise a run paused at its cap is offered: what the cap counted as taken plus SUGGESTED_RAISE_FACTOR times the
@@ -489,23 +564,26 @@ export const pendingOf = (rows: readonly TimelineEvent[]): Pending => {
   return last?.kind === "waiting" ? { kind: "question", question: last.text ?? last.summary ?? "", asked_at: last.timestamp } : null;
 };
 /** The run's pending approval (`pending`, kind approval): the call that waits; else undefined. */
-/** A call's approval summary, where its tool has one (tools.ts ToolEntry.approvalSummary), then why it asks when its tool
- *  asked about it itself (the card's ASKED_BECAUSE, the gate's), redacted as its arguments are. */
+/** A call's approval summary, where its tool has one (tools.ts ToolEntry.approvalSummary) or it is an ACP agent's own call
+ *  (its command or title), redacted as its arguments are. */
 function summaryOf(approval: Pick<Approval, "tool" | "args_json">, redact: (text: string) => string): { summary?: string } {
+  // An ACP agent's own call says what it does in its command or title (acpCallWords), as its timeline row does.
+  const acp = acpCallWords(approval.tool, approval.args_json);
+  if (acp !== undefined) return { summary: redact(acp) };
   const summarize = toolOf(approval.tool)?.approvalSummary;
+  if (!summarize) return {};
   let args: unknown;
   try {
     args = JSON.parse(approval.args_json);
   } catch {
     return {};
   }
-  const because = typeof args === "object" && args !== null && typeof (args as Record<string, unknown>)[ASKED_BECAUSE] === "string" ? ((args as Record<string, unknown>)[ASKED_BECAUSE] as string) : undefined;
-  const parts = [summarize?.(args), because === undefined ? undefined : `Asks because ${because}.`].filter((part): part is string => part !== undefined);
-  return parts.length ? { summary: redact(parts.join("\n\n")) } : {};
+  const summary = summarize(args);
+  return summary === undefined ? {} : { summary: redact(summary) };
 }
 export const approvalOf = (run: Pick<RunView, "approvals" | "meta">, redact: (text: string) => string): PendingApproval | undefined => {
   const waiting = waitingApproval(run);
-  return waiting ? { kind: "approval", id: waiting.id, tool: waiting.tool, call_id: waiting.call_id, args_preview: shownArgs(waiting, redact), ...summaryOf(waiting, redact), requested_at: waiting.requested_at, ...(waiting.price !== undefined ? { price: waiting.price } : {}), ...(waiting.destructive ? { destructive: true as const } : {}) } : undefined;
+  return waiting ? { kind: "approval", id: waiting.id, tool: waiting.tool, call_id: waiting.call_id, args_preview: shownArgs(waiting, redact), ...summaryOf(waiting, redact), ...(waiting.asks_because !== undefined ? { asks_because: redact(waiting.asks_because) } : {}), requested_at: waiting.requested_at, ...(waiting.price !== undefined ? { price: waiting.price } : {}), ...(waiting.destructive ? { destructive: true as const } : {}) } : undefined;
 };
 /** A run whose agent asked for the person in its browser waits on their hand-back: what it asked them to do, when it is
  *  done, and when the ask expires. Never the session's tag or the live view's link. The two texts are the model's, so
@@ -577,6 +655,9 @@ export interface RunMoment {
   readonly id: string;
   readonly agentId: string;
   readonly kind: "agentic" | "workflow";
+  /** The harness its revision names (run.harness): a trigger's message to a run on a plan-billed recipe is refused
+   *  (trigger-targets.ts). Absent only where a caller builds a moment by hand. */
+  readonly harness?: string;
   /** Where an imported run came from (run.imported?.source); absent for a run started here. An imported run takes no act. */
   readonly importedSource?: string;
   /** A cancel is in flight (run.cancel), whether or not its end is written yet. */
@@ -637,6 +718,7 @@ export function momentOf(run: RunView, facts: RunFacts, live: boolean): RunMomen
     id: run.id,
     agentId: run.agentId,
     kind: run.kind,
+    harness: run.harness,
     ...(run.imported ? { importedSource: run.imported.source } : {}),
     cancelled: run.cancel,
     terminal,
@@ -859,6 +941,9 @@ export function withApprovalRows(rows: readonly TimelineEvent[], asks: ReadonlyM
     const last = lastOf.get(approval.call_id) === row.id;
     if (!askHere && !last) return [own];
     const args = shownArgs(approval, redact);
+    // An ACP agent's call reads as what it does (its command or title), not as the gate's JSON around the agent's input.
+    const acp = acpCallWords(approval.tool, approval.args_json);
+    const words = acp === undefined ? args : previewOf(redact(acp));
     // A served row keeps the place it was first served at (rows.ts). The approval row is served while the call waits, below
     // its call's row, where it stays once the result is in, so it keeps its id. The call's result comes in after the
     // answer (the park writes none), so the outcome rows take a new id once it is there: served anew below the result, as
@@ -867,7 +952,7 @@ export function withApprovalRows(rows: readonly TimelineEvent[], asks: ReadonlyM
     const head = !answer ? "Waiting for your approval" : answer.decision === "canceled" ? "Withdrawn when the run was cancelled" : answer.decision === "withdrawn" ? (answer.ended ? "Withdrawn when the run ended" : "Withdrawn when the run was stopped") : answer.by === "message" ? "Declined by your message" : answer.by === "setting" ? (answer.decision === "deny" ? "Denied by the tool's setting on this server" : "Allowed by the tool's setting") : "Asked your approval";
     // Its time is the ask's (the gate's requestedAt), never the row it was made from.
     const when = approval.requested_at ? { timestamp: approval.requested_at, created_at: approval.requested_at } : {};
-    const asked: TimelineEvent = { ...madeFrom(row), ...when, id: approvalRowId(approval.call_id), kind: APPROVAL_ROW as TimelineEvent["kind"], summary: `${head}: ${approval.tool} ${clip(args, 400)}`, text: args, tool_name: approval.tool, tool_status: null, tool_input_preview: clip(args, 500), tool_result_preview: null, tool_result_size_bytes: null };
+    const asked: TimelineEvent = { ...madeFrom(row), ...when, id: approvalRowId(approval.call_id), kind: APPROVAL_ROW as TimelineEvent["kind"], summary: `${head}: ${approval.tool} ${clip(words, 400)}`, text: words, tool_name: approval.tool, tool_status: null, tool_input_preview: clip(args, 500), tool_result_preview: null, tool_result_size_bytes: null };
     const placed = !askHere ? [own] : row.id === call ? [own, asked] : [asked, own];
     if (!last || !outcome) return placed;
     const failed = answer!.decision === "allow" && result?.tool_status === "failed";

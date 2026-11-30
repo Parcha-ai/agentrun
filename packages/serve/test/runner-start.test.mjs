@@ -168,9 +168,9 @@ test("bad arguments: the runner exits 2 in runnerArgs' words, and claims nothing
 });
 
 test("Archil settings in the runner's environment that are not whole: the runner exits 2 in words naming what is missing, and claims nothing", async (t) => {
-  const child = runnerChild(t, ["--data", scratch(t, "agentrun-runner-archil-")], { AGENTRUN_ARCHIL_REGION: "aws-us-east-1" });
+  const child = runnerChild(t, ["--data", scratch(t, "agentrun-runner-archil-")], { AGENTRUN_ARCHIL_REGION: "eu-test-9" });
   assert.deepEqual(await child.exited, { code: 2, signal: null });
-  assert.match(child.err.join("\n"), /started with AGENTRUN_ARCHIL_REGION but not AGENTRUN_ARCHIL_S3_URL/);
+  assert.match(child.err.join("\n"), /AGENTRUN_ARCHIL_S3_URL is needed for the region eu-test-9/);
 });
 
 test("the equals form: `runner --data=-odd-dir --loops=2 --name=runner-eq` opens that data directory (a name that starts with a dash) under those loops and that name", async (t) => {
@@ -225,6 +225,21 @@ test("a store its server has yet to upgrade: the runner exits 3 on SQLite and on
   }
 });
 
+test("a store a later server moved past this runner while it ran: it stops claiming, hands its runs back and exits 3, saying why", { timeout: 60_000 }, async (t) => {
+  const dir = await serverData(t);
+  const child = runnerChild(t, ["--data", dir], { AGENTRUN_RUNNER_NAME: "runner-floor" });
+  await child.line(READY);
+  // A later release's server upgraded the file: on SQLite a runner opens only its own version, so its floor is the version.
+  // The running runner writes the same file (its presence, its claims' polls): this write waits its turn, as a server's would.
+  const db = new DatabaseSync(join(dir, STORE_FILE), { timeout: 10_000 });
+  db.prepare("UPDATE store_meta SET schema_version = ?").run(SCHEMA_VERSION + 1);
+  db.close();
+  // Read again soon after the store says its file changed (Store.watchSchema), idle as it is; at its next renewal
+  // (every 10 s) at the latest.
+  assert.deepEqual(await child.exited, { code: 3, signal: null }, child.err.join("\n"));
+  assert.match(child.err.join("\n"), new RegExp(`Runner runner-floor stops claiming and hands its runs back: the store is at schema version ${SCHEMA_VERSION + 1}, and its runner floor rose to ${SCHEMA_VERSION + 1}, above the version this runner knows \\(${SCHEMA_VERSION}\\)`));
+});
+
 test("on the server's store the runner says it is ready in one line, then its memory budget in another, claims nothing with nothing queued, and SIGTERM closes it with exit 0", async (t) => {
   const dir = await serverData(t);
   const child = runnerChild(t, ["--data", dir, "--loops", "3"], { AGENTRUN_RUNNER_NAME: "runner-solo" });
@@ -264,6 +279,8 @@ test("two runners on one store claim under their own names; SIGTERM hands the he
   const ofA = Object.keys(held).find((id) => held[id] === "runner-a");
   a.child.kill("SIGTERM");
   assert.deepEqual(await a.exited, { code: 0, signal: null }, "runner-a closed on SIGTERM");
+  // Its stop says the signal, the one run it drains and its --drain-timeout, once, as the server's stop does.
+  assert.deepEqual(a.err.filter((line) => line.includes(": stopping")), ["agentrun-serve runner: SIGTERM: stopping, draining 1 run for up to 0 s"], JSON.stringify(a.err));
   assert.equal((await read())[ofA], null, "its run was handed back as it closed, not left to its lease");
   const c = runnerChild(t, ["--data", dir, "--loops", "1"], { ...model, AGENTRUN_RUNNER_NAME: "runner-c" });
   await c.line(READY);
@@ -289,7 +306,7 @@ test("a SIGTERM during the runner's start (it already claims runs) is its own st
   const script = [
     `const { runnerMain } = await import(${JSON.stringify(new URL("../dist/runner/main.js", import.meta.url).href)});`,
     `const held = async (process) => { for (let i = 0; i < 1000 && process.runner.held().length === 0; i++) await new Promise((r) => setTimeout(r, 10)); console.log("held " + process.runner.held().map((c) => c.runId).join(",")); };`,
-    `const code = await runnerMain(["--data", ${JSON.stringify(dir)}, "--name", "runner-early"], process.env, { started: async (started) => { await held(started); process.kill(process.pid, "SIGTERM"); await new Promise((r) => setTimeout(r, 500)); } });`,
+    `const code = await runnerMain(["--data", ${JSON.stringify(dir)}, "--name", "runner-early", "--drain-timeout", "2s"], process.env, { started: async (started) => { await held(started); process.kill(process.pid, "SIGTERM"); await new Promise((r) => setTimeout(r, 500)); } });`,
     `console.log("exit " + code);`,
     `process.exit(code);`,
   ].join("\n");
@@ -299,12 +316,16 @@ test("a SIGTERM during the runner's start (it already claims runs) is its own st
   // A child a regression keeps alive is ended with the test, its pipes closed.
   endsWithTest(t, child, exiting);
   const out = [];
+  const err = [];
   createInterface({ input: child.stdout }).on("line", (line) => out.push(line));
+  createInterface({ input: child.stderr }).on("line", (line) => err.push(line));
   const exited = await exiting;
   assert.deepEqual(exited, { code: 0, signal: null }, `closed by its own stop, not ended by the signal: ${JSON.stringify(out)}`);
   assert.ok(out.includes("held run-held"), `it held the run when the stop came: ${JSON.stringify(out)}`);
   assert.ok(out.includes("Runner runner-early stopping: a stop came during its start"), JSON.stringify(out));
   assert.ok(!out.some((line) => READY.test(line)), "never said ready: it was stopping");
+  // The kept signal is said once, by name, with the run it held and its bound, as a stop after the start says it.
+  assert.deepEqual(err.filter((line) => line.includes(": stopping")), ["agentrun-serve runner: SIGTERM: stopping, draining 1 run for up to 2 s"], JSON.stringify(err));
   // Its close handed the run back: no runner holds it.
   const store = await openSqliteStore({ dataDir: dir, role: "server" });
   try {
@@ -329,6 +350,53 @@ test("the runner says ready only once its stop signals are handled: a SIGTERM se
   await running;
   assert.equal(closed, true, "the signal closed it");
   assert.equal(process.listenerCount("SIGWINCH"), before, "and its handler is gone");
+});
+
+// A second docker stop, or a double Ctrl-C, while the runner closes: with no handler left Node's default action would end
+// it at once, mid-renewal, before renewal_drain_cut could say so.
+test("a stop signal again while the runner closes neither ends it nor closes it twice: it is said once, and its handlers go with the close", async () => {
+  const before = process.listenerCount("SIGWINCH");
+  let finish;
+  let closes = 0;
+  const said = [];
+  const running = main.runUntilSignalled({ close: () => ((closes += 1), new Promise((resolve) => (finish = resolve))) }, ["SIGWINCH"], () => {}, () => {}, (line) => said.push(line));
+  process.emit("SIGWINCH");
+  await new Promise((resolve) => setImmediate(resolve));
+  assert.equal(closes, 1, "the first signal closes it");
+  assert.equal(process.listenerCount("SIGWINCH") - before, 1, "still handled while it closes");
+  process.emit("SIGWINCH");
+  process.emit("SIGWINCH");
+  assert.equal(closes, 1, "never closed twice");
+  assert.equal(said.length, 1, `said once: ${JSON.stringify(said)}`);
+  assert.match(said[0], /already stopping/);
+  finish();
+  await running;
+  assert.equal(process.listenerCount("SIGWINCH"), before, "and its handlers are gone once it closed");
+});
+
+// A platform's drain of the runner (a node drain, a redeploy) shows in its log: the first stop signal is said, by name,
+// before the close begins; a repeat is the "already stopping" line alone, and a stop by the floor says its own words.
+test("the runner's first stop signal is told by name before its close begins, once; a stop by the floor is not a signal", async () => {
+  const told = [];
+  const said = [];
+  let toldAtClose = -1;
+  let finish;
+  const running = main.runUntilSignalled({ close: () => ((toldAtClose = told.length), new Promise((resolve) => (finish = resolve))) }, ["SIGWINCH"], () => {}, () => {}, (line) => said.push(line), (signal) => told.push(signal));
+  process.emit("SIGWINCH");
+  await new Promise((resolve) => setImmediate(resolve));
+  process.emit("SIGWINCH");
+  assert.deepEqual(told, ["SIGWINCH"], "told once, by its name");
+  assert.equal(toldAtClose, 1, "before the close began");
+  assert.equal(said.length, 1, "the repeat says the already-stopping line alone");
+  finish();
+  await running;
+  const byFloor = [];
+  let floor;
+  const outdated = new Promise((resolve) => (floor = resolve));
+  const stopped = main.runUntilSignalled({ close: async () => {}, outdated }, ["SIGWINCH"], () => {}, () => {}, () => {}, (signal) => byFloor.push(signal));
+  floor("schema v9");
+  assert.equal(await stopped, "schema v9");
+  assert.deepEqual(byFloor, [], "the floor's stop has its own words");
 });
 
 test("the heartbeat check, on an injected clock and file times: younger than twice the renew interval passes, older fails in words", (t) => {

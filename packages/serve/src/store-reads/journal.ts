@@ -5,12 +5,12 @@
 import { createHash } from "node:crypto";
 import type { Context } from "@earendil-works/chord/context";
 import type { EntryLike, SideSpend, TimelineEvent, TimelineOptions } from "../timeline/index.js";
-import { CALL_ENDED_WITH_RUN, CALL_REFUSED, CAPS, costLabel, endedOnTurnEndingTool, FEEDBACK_SUFFIX, isFeedbackRow, isMessageRow, timelineOf, TOOL_COST, toolCallWords } from "../timeline/index.js";
+import { CALL_ENDED_WITH_RUN, CALL_REFUSED, CAPS, endedOnTurnEndingTool, FEEDBACK_SUFFIX, isFeedbackRow, isMessageRow, timelineOf, TOOL_COST, toolCallWords, usageWords } from "../timeline/index.js";
 import { RUNNER_RECORDS } from "@parcha/agentrun-kernel";
 import { wireName } from "../catalog.js";
 import { TOOL_SESSION } from "@parcha/agentrun-kernel/kernel/cap";
 import { Hearing } from "../heard.js";
-import { redactedAnswer } from "../key-refusal.js";
+import { redacted, redactedAnswer, withheldWhole } from "../key-refusal.js";
 import { LEARNED_NODES_MAX, learnedCallEntries } from "../learned-nodes.js";
 import { type ComputerCallRecord, computerCallsOf, shownName } from "../computer-calls.js";
 import { labelled, type Reflect, reflects } from "../reflect-range.js";
@@ -26,9 +26,11 @@ import { Turns } from "../turns.js";
 /** A run's entries from the one store, in log order (by id across every conversation), as the old "SELECT record FROM
  *  entries ORDER BY id" read them for a settled run. A run with no journal reads as none. */
 export async function runEntries(store: Store, runId: string, context: Context): Promise<EntryLike[]> {
-  const entries = (await journalEntries(store.readJournal(runId), context)) as unknown as EntryLike[];
-  return entries.slice().sort((a, b) => Number(a.id ?? 0) - Number(b.id ?? 0));
+  return inLogOrder(await journalEntries(store.readJournal(runId), context));
 }
+
+/** `entries` (a journal read's, conversation by conversation) in log order: by id across every conversation. */
+export const inLogOrder = (entries: readonly unknown[]): EntryLike[] => (entries as EntryLike[]).slice().sort((a, b) => Number(a.id ?? 0) - Number(b.id ?? 0));
 
 /** Where a run's end-of-run turn is in its journal, as the server's Reflect names it for labelled(): its newest round's
  *  `after`, the entry before its input, and `until`, the run's end entry once written; `earlier`, each earlier round's (a
@@ -212,11 +214,13 @@ export function withoutFeedbackRounds<Row extends { readonly id: string; readonl
  *  costIsBooked) has the usage row the renderer folds from its model turns put in its booking's words (bookedUsage): its
  *  model requests at what the run's model proxy booked them at, and its paid tool calls at what they charged, as a pi
  *  run's usage row counts them; its decisions' rows and cost come from their receipts (decision-rows.ts withDecisions),
- *  once. The end-of-run turn's rows are labelled as the server labels them (reflect-range.ts labelled). */
-export async function runTimeline(store: Store, runId: string, context: Context, options: TimelineOptions = {}): Promise<TimelineEvent[]> {
-  const entries = await runEntries(store, runId, context);
+ *  once. The end-of-run turn's rows are labelled as the server labels them (reflect-range.ts labelled). Its journal is
+ *  read once: `given`, the run's records as its caller read them (a view that says more of the same entries, its cost's
+ *  `plan` among them, so both are of one read), else here. */
+export async function runTimeline(store: Store, runId: string, context: Context, options: TimelineOptions = {}, given?: Records): Promise<TimelineEvent[]> {
+  const records = given ?? (await journalRecords(store.readJournal(runId), context));
+  const entries = inLogOrder(records.entries);
   const cli = isCliRecord(entries);
-  const records = await journalRecords(store.readJournal(runId), context);
   const reflect = reflectOf(records) as Reflect | undefined;
   // A CLI names a file by its absolute path under its working directory (CallStartData.cwd): the rows name it by its
   // name in the workspace, never a path on the runner's machine. Its arguments, as the harness sent them, stay.
@@ -240,7 +244,7 @@ export async function runTimeline(store: Store, runId: string, context: Context,
   // the run's rows are rendered again with those names' catalog names, so each is labelled by its own.
   const hashed = hashedMcp(catalog?.values() ?? []);
   const rendered = hashed.size ? render(hashed) : first;
-  const priced = booked ? bookedUsage(rendered, entries, options) : withFreeUsage(rendered, entries);
+  const priced = booked ? bookedUsage(rendered, entries, options) : withFreeUsage(rendered, entries, options);
   // An imported run's usage row says the cost its run reads (costOfRun), never a sum of its transcript's unpriced requests.
   const run = await store.runs.get(runId);
   const rows = run?.importedFrom ? importedUsage(priced, run, options) : priced;
@@ -263,7 +267,7 @@ function importedUsage(rows: readonly TimelineEvent[], run: Pick<RunRow, "costUs
   if (row.usage.usd === usd && row.usage.so_far_usd === undefined && (!estimated || row.usage.free === true)) return [...rows];
   const spent = usd === null ? "unknown" : `${usd === 0 ? "$0" : `$${usd.toFixed(4)}`}${estimated ? " est." : ""}`;
   const notMetered = row.usage.not_metered ?? 0;
-  const summary = `${costLabel(options.ended === true)}: ${spent} over ${requests} model request${requests === 1 ? "" : "s"}${toolCallWords(0, notMetered)}`;
+  const summary = usageWords(options, spent, `${requests} model request${requests === 1 ? "" : "s"}${toolCallWords(0, notMetered)}`);
   const usage = { usd, requests, ...(notMetered ? { not_metered: notMetered } : {}) };
   return rows.map((each, i) => (i === at ? { ...row, summary, usage } : each));
 }
@@ -358,12 +362,12 @@ function sideOf(entries: readonly EntryLike[]): SideSpend | undefined {
 }
 
 /** A pi run's `rows` whose every request its booking marked free (bookedSpend's `free`) and that cost $0: its usage row
- *  says why (FREE_COST). Any other is as rendered. */
-function withFreeUsage(rows: readonly TimelineEvent[], entries: readonly EntryLike[]): TimelineEvent[] {
+ *  says why (FREE_COST), unless its words say no cost (TimelineOptions.costWords). Any other is as rendered. */
+function withFreeUsage(rows: readonly TimelineEvent[], entries: readonly EntryLike[], options: TimelineOptions): TimelineEvent[] {
   const at = rows.findLastIndex((row) => row.kind === "usage");
   const row = rows[at];
   if (!row || row.usage?.usd !== 0 || bookedSpend(entries, "model").free !== true) return [...rows];
-  const summary = (row.summary ?? "").replace(/^([^:]+): .+? over /, `$1: ${FREE_COST} over `);
+  const summary = options.costWords === false ? row.summary : (row.summary ?? "").replace(/^([^:]+): .+? over /, `$1: ${FREE_COST} over `);
   return rows.map((each, i) => (i === at ? { ...row, summary, usage: { ...row.usage!, free: true as const } } : each));
 }
 
@@ -400,10 +404,10 @@ function bookedUsage(rows: readonly TimelineEvent[], entries: readonly EntryLike
   const notMetered = at >= 0 ? (rows[at]!.usage?.not_metered ?? 0) : 0;
   const calls = toolCallWords(paid.requests, notMetered);
   const summary = nativeAggregate
-    ? `${costLabel(options.ended === true)}: ${spent}; native model request count unavailable${calls}`
+    ? usageWords(options, spent, `native model request count unavailable${calls}`, "; ")
     : unbooked
-    ? `${costLabel(options.ended === true)}: unknown, its model's requests were not metered${calls}`
-    : `${costLabel(options.ended === true)}: ${spent} over ${model.requests} model request${model.requests === 1 ? "" : "s"}${calls}`;
+    ? usageWords(options, "unknown", `its model's requests were not metered${calls}`, ", ")
+    : usageWords(options, spent, `${model.requests} model request${model.requests === 1 ? "" : "s"}${calls}`);
   // Its so-far figures whenever the words say them: while the cost is unknown, and beside a bound (its exact part and holds).
   const usage = { usd, requests: nativeAggregate ? null : model.requests, ...(cost.so_far_usd !== undefined && cost.unpriced !== undefined ? { so_far_usd: cost.so_far_usd, unpriced: cost.unpriced } : {}), ...(notMetered ? { not_metered: notMetered } : {}), ...(free ? { free: true as const } : {}), ...(cost.upper_bound ? { upper_bound: true as const } : {}) };
   const last = rows[rows.length - 1];
@@ -443,14 +447,149 @@ export const wholeAnswerFor = (values: readonly string[]): WholeAnswer => ({
 const answersServed = new WeakMap<Store, Map<string, string>>();
 const ANSWERS_KEPT = 32;
 
+/** How many times the readers of each store were told to forget a run's text (forgetServedAnswers). A read takes it
+ *  before it reads anything (servedSince) and keeps what it made only while it is the same, so a read begun before a
+ *  purge, which may still hold the purged run's text, never puts that text back once the purge dropped it. */
+const forgetsOf = new WeakMap<Store, number>();
+export const servedSince = (store: Store): number => forgetsOf.get(store.origin) ?? 0;
+
+/** Run `runId`'s answer rows dropped from what the readers of `store` last served (wholeAnswers), and its texts from what
+ *  they last cut (rowCutsOnce): a purged or deleted run's text kept in no memory of this process (store-view.ts
+ *  forgetServed). Counted (servedSince), so no read begun before it keeps what it read. The answer keys it dropped. */
+export function forgetServedAnswers(store: Store, runId: string): string[] {
+  forgetsOf.set(store.origin, servedSince(store) + 1);
+  const kept = answersServed.get(store.origin);
+  const dropped = [...(kept?.keys() ?? [])].filter((key) => key.startsWith(`${runId}\0`));
+  for (const key of dropped) kept!.delete(key);
+  forgetCuts(store.origin, runId);
+  return dropped;
+}
+
+/** What each store's readers last cut of a run's texts, by run and the digest of its whole cut (run-cut.ts RunCut): every
+ *  held value, in the order the reader was handed them (redacted takes them in that order, so a set read in another
+ *  order is cut again, never served a cut made of another order), and its census mode (its censusDigest, "none", or
+ *  "unreadable"), so a value saved or a census written since is a new set and every text is cut again (the values'
+ *  JSON escapes a lone surrogate as written, so values that differ only in one are two sets). By each text's digest, of
+ *  its UTF-16 units as written (as UTF-8 every lone surrogate is the one replacement character, and two texts that
+ *  differ only in one would share a slot), what the row's redactor made of it (key-refusal.ts
+ *  redacted) or whether it is withheld whole (withheldWhole). A reader that follows a run (a console's live Timeline,
+ *  its view polled) reads its rows once per change, each read renders every row from the journal again, and an entry's
+ *  words never change: so each text is cut once per held value set, not once per read, and a run of n turns costs the
+ *  redactor n turns of work, not n². Kept by digest: no text the run wrote is kept, only what a reader is shown of it,
+ *  and that as a copy of its own (cutCopy): the redactor's output is a V8 slice of the raw text, which would keep the
+ *  whole text (a tool output of megabytes, and any held value in it past the cut's window) alive with it.
+ *
+ *  Bounded in bytes, per store: each kept text costs CUT_ENTRY plus 2 bytes per UTF-16 unit of its slot and of what was
+ *  made of it, and once a store's texts cost more than CUT_BYTES the least recently used go first (the run and value set
+ *  read or written longest ago, its text read or written longest ago first). A text that alone costs more than CUT_BYTES is not kept. At most CUT_SETS run
+ *  and value set pairs a store. So the worst case is CUT_BYTES (32 MiB) of kept cuts per open store, whatever a run
+ *  wrote: a made text is at most redacted's head (SHOWN plus 6 times the longest held value, and 16), most rows far
+ *  less, and a run of 60 web searches keeps about 280 KB. */
+type CutsOf = { readonly sets: Map<string, { readonly texts: Map<string, string | boolean>; bytes: number }>; bytes: number };
+const cutsKept = new WeakMap<Store, CutsOf>();
+const CUT_SETS = 16;
+const CUT_BYTES = 32 * 1024 * 1024;
+/** The bound in force (CUT_BYTES): a test sets a smaller one to see the oldest go. */
+export const cutBudget = { bytes: CUT_BYTES };
+/** What one kept text costs beyond its characters: the Map entry and the boolean or string header, as counted. */
+const CUT_ENTRY = 64;
+const cutCost = (slot: string, made: string | boolean): number => CUT_ENTRY + 2 * (slot.length + (typeof made === "string" ? made.length : 0));
+/** A cut as kept: a string copied into one of its own, unit for unit (lone surrogates as written), so it holds no
+ *  reference to the text it was sliced from; a boolean as it is. */
+const cutCopy = <T extends string | boolean>(made: T): T => (typeof made === "string" ? (Buffer.from(made, "utf16le").toString("utf16le") as T) : made);
+
+/** Run `runId`'s value sets dropped from what the readers of store `origin` last cut (cutsKept). */
+function forgetCuts(origin: Store, runId: string): void {
+  const cuts = cutsKept.get(origin);
+  if (!cuts) return;
+  for (const [set, kept] of [...cuts.sets]) {
+    if (!set.startsWith(`${runId}\0`)) continue;
+    cuts.sets.delete(set);
+    cuts.bytes -= kept.bytes;
+  }
+}
+
+/** A run's cut as a reader holds it (run-cut.ts runCutValues): its held values and the census its files are cut by, or
+ *  "unreadable" (its rows withheld, read under no values). */
+export type RowCut = { readonly values: readonly string[]; readonly censusDigest?: string } | "unreadable";
+
+/** The row redactor (`redact`) and the whole-text check (`holds`) of run `runId`'s rows under its `cut` (run-cut.ts
+ *  runCutValues), as a reader's TimelineOptions takes them: each text cut once per cut, its values in their order and its
+ *  census mode (cutsKept), what was cut kept only while no run's text was forgotten since `since` (servedSince, taken
+ *  before the read began). */
+export function rowCutsOnce(store: Store, runId: string, cut: RowCut, since: number): { redact: (text: string) => string; holds: (text: string) => boolean } {
+  const origin = store.origin;
+  const values = cut === "unreadable" ? [] : cut.values;
+  const mode = cut === "unreadable" ? "unreadable" : (cut.censusDigest ?? "none");
+  const set = `${runId}\0${createHash("sha256").update(JSON.stringify([mode, values])).digest("hex")}`;
+  const once = <T extends string | boolean>(how: string, text: string, cut: () => T): T => {
+    const slot = `${how}\0${createHash("sha256").update(text, "utf16le").digest("base64")}`;
+    const held = cutsKept.get(origin);
+    const heldSet = held?.sets.get(set);
+    const kept = heldSet?.texts.get(slot);
+    if (kept !== undefined) {
+      // Read again: the most recently used, its set and itself.
+      held!.sets.delete(set);
+      held!.sets.set(set, heldSet!);
+      heldSet!.texts.delete(slot);
+      heldSet!.texts.set(slot, kept);
+      return kept as T;
+    }
+    const made = cut();
+    const cost = cutCost(slot, made);
+    if (servedSince(store) !== since || cost > cutBudget.bytes) return made;
+    const keep = cutCopy(made);
+    let cuts = cutsKept.get(origin);
+    if (!cuts) cutsKept.set(origin, (cuts = { sets: new Map(), bytes: 0 }));
+    const texts = cuts.sets.get(set) ?? { texts: new Map<string, string | boolean>(), bytes: 0 };
+    cuts.sets.delete(set);
+    cuts.sets.set(set, texts);
+    texts.texts.set(slot, keep);
+    texts.bytes += cost;
+    cuts.bytes += cost;
+    // The least recently used go first: the set read or written longest ago, its oldest texts (this set is the newest),
+    // a set left empty with them, and a set past CUT_SETS whole.
+    for (const [oldSet, old] of cuts.sets) {
+      if (cuts.bytes <= cutBudget.bytes && cuts.sets.size <= CUT_SETS) break;
+      if (cuts.sets.size > CUT_SETS) {
+        cuts.sets.delete(oldSet);
+        cuts.bytes -= old.bytes;
+        continue;
+      }
+      for (const [oldSlot, oldMade] of old.texts) {
+        if (cuts.bytes <= cutBudget.bytes) break;
+        const freed = cutCost(oldSlot, oldMade);
+        old.texts.delete(oldSlot);
+        old.bytes -= freed;
+        cuts.bytes -= freed;
+      }
+      if (old.texts.size === 0) cuts.sets.delete(oldSet);
+    }
+    return made;
+  };
+  return {
+    redact: (text) => once("redact", text, () => redacted(text, values)),
+    holds: (text) => once("holds", text, () => withheldWhole(text, values)),
+  };
+}
+
+/** What the readers of `store` keep of their cuts now: the bytes counted (cutBudget bounds it), the texts and the sets, and
+ *  each kept text (its set, its slot and what was made of it), so a test can read that nothing a run wrote is kept. */
+export function cutsKeptOf(store: Store): { bytes: number; texts: number; sets: number; kept: { set: string; slot: string; made: string | boolean }[] } {
+  const cuts = cutsKept.get(store.origin);
+  const kept = [...(cuts?.sets ?? [])].flatMap(([set, of]) => [...of.texts].map(([slot, made]) => ({ set, slot, made })));
+  return { bytes: cuts?.bytes ?? 0, texts: kept.length, sets: cuts?.sets.size ?? 0, kept };
+}
+
 /** `rows` (runTimeline's, rendered with `options`) with each final answer whole, as main served a run's answer: the renderer
  *  cuts a row's text at CAPS.text, and its redactor (`options.redact`, key-refusal.ts redacted) reads only the head a row
  *  shows and cuts the rest, ending what it cut in "..." (short of the cap when it replaced a held value there), or giving
  *  "[redacted]" alone when all it read was redacted. A final answer row at the cap, ending so or reading so is read again
  *  from the journal, settled as the rows were, with no text cap and none
  *  of the rows' redactor, the same row by its id (its entry's), and given through `whole.serve`, which reads every byte
- *  of it and never cuts. Every other row is as it was. */
-export async function wholeAnswers(store: Store, runId: string, context: Context, rows: TimelineEvent[], options: TimelineOptions, whole: WholeAnswer): Promise<TimelineEvent[]> {
+ *  of it and never cuts. Every other row is as it was. What it read is kept only while no run's text was forgotten since
+ *  `since` (servedSince, taken before the read began). */
+export async function wholeAnswers(store: Store, runId: string, context: Context, rows: TimelineEvent[], options: TimelineOptions, whole: WholeAnswer, since: number): Promise<TimelineEvent[]> {
   // The rows' redactor gives exactly "[redacted]" for a text whose head it read was all held or secret-shaped values: the
   // rest of the answer is past what it read, so that row is read again too.
   const cut = (row: TimelineEvent) => row.kind === "final_answer" && row.text !== null && (row.text.length >= CAPS.text || row.text.endsWith("...") || row.text === "[redacted]");
@@ -476,11 +615,13 @@ export async function wholeAnswers(store: Store, runId: string, context: Context
         continue;
       }
       served = whole.serve(text);
-      kept.delete(key);
-      kept.set(key, served);
-      for (const oldest of kept.keys()) {
-        if (kept.size <= ANSWERS_KEPT) break;
-        kept.delete(oldest);
+      if (servedSince(store) === since) {
+        kept.delete(key);
+        kept.set(key, served);
+        for (const oldest of kept.keys()) {
+          if (kept.size <= ANSWERS_KEPT) break;
+          kept.delete(oldest);
+        }
       }
     }
     out.push({ ...row, text: served });

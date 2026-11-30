@@ -2,6 +2,99 @@
 
 ## [Unreleased]
 
+## 0.1.0-beta.70 (2026-11-29)
+
+- A run whose model provider takes a request and then sends nothing now ends failed, in words that name the stall, rather than staying working. Before, the session's model proxy waited on the transport. Node's fetch cut such a request after 5 minutes as "terminated", and every harness asked again. pi wrote a "Model request failed: terminated" row each time and retried up to 8 times. Codex retried with no row at all. claude-agent and goose each waited out two silent requests and then parked on a spend-cap refusal ("Waiting for you to raise the cap"), never naming the stall. pi's and Codex's runs showed working until they were cancelled. <!-- changes/model-stall-bound.md -->
+
+  The proxy now stops a forwarded request that goes `stallMs` with nothing from the provider, before its headers or between two pieces of its answer. The default is `MODEL_STALL_MS`, 240 s. Time spent waiting on a slow client is not counted. A host route that holds back part of what its provider sends tells the proxy so through `heard` on the request's init (`ProviderHeard`), and the bound starts again. serve's translated routes do this for a thinking block they send whole, a text-tools reply they read whole, and an answer asked whole, so a model that thinks for longer than the bound is not stopped. The client is told "the model sent nothing for 240 s, so the request was stopped" (code `model_stalled`). Before the answer began, that comes at the refused status. After, it comes as the stream's last `error` event, its own event even when the stall left the client inside one. A client does not retry on these words. The request is booked once, at an unknown cost. A host with `onFinal` (claude-agent, goose, opencode and codex) ends the turn in those words, and the turn's next answer request is refused until the host opens its next turn. pi ends the turn because it does not retry those words. The run's timeline shows "Model request failed: the model sent nothing for 240 s, so the request was stopped".
+
+  A model on the host's own machine (an Ollama model) can say nothing for minutes while it loads or reads a long prompt. On such a model, the proxies of pi, Codex and claude-agent wait as long as those CLIs already do: `LOCAL_MODEL_STALL_MS`, 30 minutes. So do the proxies of a local model tier (a subagent's or a learned workflow's), of a workflow's model nodes, and of an SDK ask. For Codex and claude-agent, the adapter's `streamIdleMs` is also the proxy's bound. serve now sends a local model's requests, and pi's own requests to its proxy, without Node's 5-minute cut (a local model's through the environment's proxy as the rest of the process uses it, with this machine's loopback and `no_proxy`'s hosts direct), so the proxy's bound is the one that ends a silent local model on pi and Codex. Before, that cut came first, and pi retried a slow local model's turn as "terminated" every 5 minutes. The Claude CLI's own client still drops a request that sends nothing for 5 minutes and asks again, so claude-agent on a silent local model retries rather than reaching the 30 minutes. goose and opencode keep the proxy's 240 s on a local model.
+
+  `MODEL_STALL_MS`, `LOCAL_MODEL_STALL_MS`, `MODEL_STALLED`, `stalledWords` and the `ProviderHeard` type are exported from `@parcha/agentrun-kernel/host`. `ModelProxyOptions.stallMs`, pi's `PiAdapterOptions.stallMs`, and the Codex and claude-agent machines' `proxy.stallMs` set the bound.
+
+## 0.1.0-beta.69 (2026-11-28)
+
+- Codex on a model on the host's own machine (an Ollama model) waits out a silent stream for 30 minutes, as claude-agent's CLI already does. A slow machine that took more than five minutes to load the model or read a long prompt used to end the turn with "stream disconnected before completion: idle timeout waiting for SSE". The Codex adapter takes `streamIdleMs` (Codex's `stream_idle_timeout_ms` on its provider) and exports `LOCAL_STREAM_IDLE_MS`; serve sets it for an Ollama model, in process and on a runner. Any other route keeps Codex's own five minutes. <!-- changes/codex-local-stream-idle.md -->
+
+## 0.1.0-beta.64 (2026-11-26)
+
+- pi's turn budget now outlasts a process that stops in the turn, as Claude's, Codex's, ACP's and OpenCode's do: a pi session opened again takes the turn back from its conversation (its last answer's usage and calls, and each result handed since) before a call claims, so the calls a resume answers split what their answer left instead of each taking its whole bound. A read of the turn that fails runs no call: the call is an error naming why, and the next call reads again. <!-- changes/turn-budget-resume-pi-scripts.md -->
+  - A result goes back to the harness only once its length is in the session's journal (`TurnBudget.kept`): a process that stops right after it was handed no longer loses its part of the turn, which a resumed call would claim again. A length the journal could not keep fails the call instead of handing its result.
+  - A result settles at the length it was handed: a result of at most 400 characters, whole under any bound, and a refusal's words now hold what they took, so the calls after them split only what is left.
+  - A code-mode script's JSON read too large for its bound is handed as a note alone (`[read cut: this result is M characters of JSON, past the N ...]`), since part of a JSON document does not parse: on a 16k-32k window, a script that parses it fails naming the cut instead of on a character in the middle, and the model reads that it should ask for less. A read that is not JSON keeps its start and its note, as before.
+  - A failed call's error refused for a window too small to cut it in keeps its first line (as much as fits beside the note in the 400 characters a result always keeps whole), so the model reads what went wrong.
+  - A raise that reaches an agentic run's claim while that claim takes a retry of the raise that resumed the run (a raise covering the run's next park, during the retry's commit) waits for the run's next claim too, as one reaching a claim parking the run again does. Before, the claim could take it and park, the run left with nothing to wake it.
+  - The run's view shows the cap park a run stands at as its runner reads it: a raise entry clears only the park it names. A raise that names none (checked against the run while it worked) no longer hides a park journaled before it.
+
+## 0.1.0-beta.63 (2026-11-26)
+
+- A tool result is held to the model's context window, not only to the fixed 120,000-character bound: a model with a small window (an Ollama model at 65,536 tokens, a 16k one) is never handed a result that fills its context. <!-- changes/tool-result-window-bound.md -->
+  - `boundResult(text, budget?)` takes the model's window (`{ contextWindow, baseInputTokens? }`): a result may take at most a quarter of what the window leaves (`RESULT_WINDOW_SHARE`), at three characters a token (`RESULT_CHARS_PER_TOKEN`), and never more than `HOST_RESULT_MAX_CHARS`. Past that it is cut with a note saying it was cut to fit the window and how to read on; a window too small for any cut refuses the result in words, and a result of at most 400 characters (`RESULT_ALWAYS_WHOLE_CHARS`) always stands whole, so bounding a bound changes nothing. With no window the bound is exactly as before. `resultMaxChars(budget)` gives the bound, and `boundTo(text, max)` cuts to a given bound, saying how (`ResultBound`: the characters kept, the whole length, the bound).
+  - `SessionSpec.contextWindow` carries the session model's window, and each harness adapter (Claude, Codex, ACP, OpenCode) takes a `contextWindow` option for when the host passes none; Codex and OpenCode are told that window in place of their 272,000 guess. A Codex script cut off by a crash is answered within the same bound (`recoveryMaxChars`), not `EXEC_RECOVERY_MAX_CHARS`.
+  - agentrun-serve puts the run's model window from its catalog on every session, and pi now holds every tool result to it too: a host tool's and a pi-native one's (web_fetch, web_search, the browser's), which before reached the model up to pi's own output limits. What a host tool streams while it runs is held to the bound too (`boundedProgress`), since pi writes a call cut off past its restart limit from that text, without its hooks.
+  - A turn's results together fit what the window has left (`TurnBudget`, `ResultBudget.turn`): from what the context already holds (the last request's input tokens and its answer's output, else the session's system prompt and tool schemas counted with o200k), less the room kept for the model's answer (`answerReserve`: a quarter of the window, at most `ANSWER_RESERVE_MAX_TOKENS`, 16,384 tokens), each call the model made takes the smaller of its own bound and what is left over the calls still unanswered, so parallel calls split it, and below the least a cut keeps a result is refused in words. The kernel owns the rule; the session's model proxy reports each answer's facts (`ModelProxyOptions.turn`, its calls counted from the stream by `toolCallsIn`) for Claude, Codex, OpenCode and Goose, and pi and Claude Code on a person's login report them from their own hooks (pi's afterResponse, the login's stream booking). `windowBudget(window, system?)` builds the budget with its turn. A call whose result goes to the harness's own tool rather than the model (`ToolBridgeOptions.outsideTurn`: Codex's code-mode script calls) takes the per-result bound alone, outside the turn's split.
+  - The bridge records each cut it hands a harness (`bound:<callId>`, `boundKey`), and a replay of the call is cut by that record. Codex compares a nested call's two records on those lengths, never on the note's words; `boundOf` is gone. A session written before the record still agrees where Codex got the host's bound's cut, as before.
+  - On Claude, Codex, ACP and OpenCode, a turn's budget outlasts a process that stops in the turn (a park, a crash): each answer's facts and each result's length as it was handed go to the session's journal as they happen (`journalTurn`, `TURN_STREAM`), and a budget that has read no answer yet takes them back before any call claims (`TurnBudget.restore`). The calls a resume answers split what their answer left, and a result handed before the stop keeps its part. Codex's recovered script outputs claim their room in the turn too and are held to that claim (`ResultBudget.maxChars`). pi's turn budget is not journaled yet: a pi session opened again starts a fresh one, and each result there keeps its per-result bound.
+
+## 0.1.0-beta.59 (2026-11-25)
+
+- A model the runner's route translates onto a harness's wire (this machine's Ollama models on Anthropic's Messages and OpenAI's Responses) is offered only to a harness whose proxy forwards with the route's `fetch`, and the Messages translation no longer drops what it can't run. Before, any harness on the wire was offered those models, including a module that sends its requests to the network, where nothing answers. <!-- changes/b51-route-hints.md -->
+  - `AdapterFacts` gains `forwardsRoute`. claude-agent, Goose, codex and opencode set it, and so does every recipe that builds on Goose's facts. A harness without it is offered none of the route's models, takes none as its default, and its words say to add a key ("No model yet for <harness>: add an OpenRouter or Anthropic key"). A run that names one is refused before it starts.
+  - An output schema (`output_config.format` of type `json_schema`) on a Messages request with no tools now reaches Ollama as its `format`. Before, it was dropped and the answer came back unconstrained. Beside tools it is refused with a 400 `invalid_request_error` that says to drop the output schema or use a model route that takes tools with a format, because Ollama holds the whole answer to the format and leaves the model no way to call a tool.
+  - The Messages translation answers `POST /v1/messages` and `POST /v1/messages/count_tokens` alone. Any other method or path is a 404 `not_found_error` in Anthropic's error shape, and nothing reaches Ollama.
+  - `agentrun harness-check` on a model the route translates (`--model ollama/<tag>`) now reaches it. Its recorder wraps the route's own fetch, so the recipe's agent gets the same route a server's run gets and the check still sees every request. Before, every request went to the route's placeholder origin and `mcp_tool` failed.
+
+## 0.1.0-beta.53 (2026-11-22)
+
+- Keep newly connected Codex and Claude Code setups in sync by default, and move a supported complete setup to AgentRun from the existing agent page. Move preserves the agent's identity, history, source capture and unified usage, and checks destination tools, accounts, model, policy and project restoration before switching execution. <!-- changes/source-sync-move.md -->
+
+  Managed runs retain project checkpoints for later runs. Source and managed changes produce reviewable conflicts;
+  uncertain saves require review before another run. Existing connections require an explicit export grant, native
+  credentials stay at the source, and unsupported capabilities remain named prerequisites. See
+  [source sync](../../docs/source-sync.md) for compatibility and recovery behavior. Automatic notes and learned skills
+  remain retired; authored source skills retain their files and modes.
+  Owner skill edits after Move produce a new immutable project for future runs while preserving existing runs and
+  unchanged companion assets. Git checkpoints exclude ignored dependency trees before applying project limits and
+  file checks. An upload refused before project seeding releases its write receipt only after destination and upload
+  cleanup have both settled; unknown or dispatched writes continue to block deletion.
+  Completed checkpoint reads that refuse staged Git changes, secrets or unsupported files release their write receipt
+  only after scratch, cache, tools and provider cleanup settle under the original claim. The rejected save remains
+  visible and unpublished. Failed commands, changed files, lost write acknowledgments and uncertain cleanup retain
+  their receipts and continue to block deletion.
+  Terminal moved runs whose child crashed before checkpointing now require project review instead of silently starting
+  from an older saved project. Recovery reads the committed end, or the exact terminal claim when no end could be
+  written; it never invents a checkpoint or publishes orphan files. Missing-end reviews use `entry_id: null` and the
+  required `attempt_epoch`, so reviewing an earlier failure cannot acknowledge a later one. Active and queued runs
+  are not classified as failed merely because their checkpoint is still pending.
+  Moved projects on local storage now place attachments before restoring project files, pin their exact input paths,
+  and refuse collisions before admission. Claims and follow-ups reuse the placed files; checkpoints exclude those
+  attachments while retaining authored files in the same inputs directory.
+
+  Moved agents can learn checked workflows on the server using their existing learning settings. Replay and eligible
+  shadow-audit runs receive isolated copies of the reserved project; their results remain learning evidence, while
+  their settled file changes are explicitly discarded rather than published to the saved project. Uncertain writes
+  retain recovery receipts, and the existing restrictions on auditing write-capable agents still apply.
+  An audit that stops at an approval can still settle its private project under its original held claim, so that
+  refused tool call does not falsely block later runs. Parked runs gain no new tool-dispatch permission; superseded
+  claims and unresolved writes still refuse settlement. The bounded host-settlement model covers this transition;
+  the DSL effect-admission and recovery-driver models are unchanged.
+
+  Supported HTTP MCP connections retain source tool selections and denials, with explicit destination account binding.
+  Resource lists, templates and reads use the same pinned grants, credentials and permission gate; resource-only servers
+  are supported on managed AgentRun; native Codex 0.171.0 has a resource-only discovery limitation. Incomplete resource listings fail visibly, and resource bodies that echo connection credentials are
+  scrubbed or withheld before filing. Three upstream tool names are now reserved for these generated resource operations:
+  `agentrun_list_resources`, `agentrun_list_resource_templates` and `agentrun_read_resource`. A conflicting upstream tool
+  must be renamed before its server can connect. Stdio connections and unsupported native capabilities remain prerequisites.
+
+  Unknown source storage-write outcomes retain receipts and block deletion until independently resolved; restarting
+  or acknowledging a run checkpoint does not clear a source write receipt.
+
+  The Codex adapter preserves native rollout ordinals when recording an approved tool's result before resuming. This
+  fixes pinned Codex 0.164.0 rejecting the resumed thread after approval. Existing mixed or invalid ordinal histories
+  remain retained and fail before another tool dispatch; they are not silently rewritten or retried. Older wholly
+  unnumbered journals retain their format. This serialization fix leaves recovery admission, intent and result ordering
+  unchanged, so the recovery models do not change.
+
 ## 0.1.0-beta.44 (2026-11-17)
 
 - A Codex run under a small spend cap no longer stops as early on a hold that overstated its next request. <!-- changes/codex-cap-hold-billed-after.md -->

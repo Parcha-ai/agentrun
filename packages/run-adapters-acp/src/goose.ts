@@ -2,8 +2,12 @@
 // it on a pinned binary. Written for AgentRun.
 //
 // What the recipe holds was measured on Goose 1.59.2 over ACP:
-//  - `goose acp` in a private HOME, provider `anthropic` in approve mode (every tool call asks permission, and the
-//    adapter answers allow_once or reject_once, never an `always`); session naming and the keyring off;
+//  - `goose acp` in a private HOME, provider `anthropic` in approve mode: a call of one of Goose's own tools asks
+//    permission (the host's gate answers it, allow_once or reject_once, never an `always`), and a call of ours asks
+//    nothing, since `$HOME/.config/goose/permission.yaml`, the recipe's allowFile written at each start, allows each of
+//    the run's tools by its name (`agentrun__<name>`), which approve mode reads before it asks; our tools' gate is the
+//    host's, at the MCP call. The recipe declares no title tie (quirks.permissionTie), so every request Goose does make
+//    goes to the host's gate. Session naming and the keyring off;
 //  - every bundled extension off in `$HOME/.config/goose/config.yaml`, which leaves the model our MCP server's tools
 //    (`agentrun__<name>`) and `load_skill`, which Goose always offers. ACP's `_meta.enabledExtensions: []` is not used:
 //    it drops our MCP server too;
@@ -16,10 +20,9 @@
 import { readFileSync } from "node:fs";
 import type { AgentAdapter } from "@parcha/agentrun-kernel";
 import { acpAdapter, type AcpAdapterOptions } from "./adapter.js";
-import { ACP_CODES } from "./facts.js";
 import { gooseProxy, type GooseProxyOptions } from "./host/goose-proxy.js";
-import { acpPlatform, AcpBinaryRefused, GOOSE_PIN, verifyPinnedBinary, verifyPinnedBinaryAsync } from "./pinned-binary.js";
-import { recipeProblems, type AcpRecipe } from "./recipe.js";
+import { GOOSE_PIN, pinnedRelease, unpinned, verifyPinnedBinary, verifyPinnedBinaryAsync } from "./pinned-binary.js";
+import { MODEL_ID, recipeProblems, type AcpRecipe } from "./recipe.js";
 
 /** A recipe as its file holds it: everything but the binary, which the host's install puts where it does. */
 export type AcpRecipeFile = Omit<AcpRecipe, "command">;
@@ -30,9 +33,6 @@ export type AcpRecipeName = "goose" | "cursor";
 /** The variables the proxy (ANTHROPIC_HOST, ANTHROPIC_API_KEY) and the loader (GOOSE_MODEL) set: a recipe file never
  *  names them. */
 const SET_ELSEWHERE: ReadonlySet<string> = new Set(["ANTHROPIC_HOST", "ANTHROPIC_API_KEY", "GOOSE_MODEL"]);
-
-/** A model id as a provider names one: one line of letters, digits and `.-_:/`. */
-const MODEL_ID = /^[A-Za-z0-9][A-Za-z0-9._:/-]{0,199}$/;
 
 /** The recipe file `name`, as shipped beside this package's code. */
 export function recipeFile(name: AcpRecipeName): AcpRecipeFile {
@@ -74,9 +74,8 @@ export interface GooseAdapterOptions extends Omit<AcpAdapterOptions, "recipe" | 
  *  of its own for each Goose process, on the session's booking. */
 export function gooseAdapter(options: GooseAdapterOptions): AgentAdapter {
   const { binary, sha256, model, provider, price, maxOutputTokens, fetch, ...rest } = options;
-  const platform = acpPlatform();
-  const pinned = sha256 ?? (platform ? GOOSE_PIN.archives[platform]?.binarySha256 : undefined);
-  if (!pinned) throw new AcpBinaryRefused(ACP_CODES.binaryUnpinned, `no sha256 is pinned for Goose ${GOOSE_PIN.version}'s binary on ${platform ?? `${process.platform}-${process.arch}`}`);
+  const pinned = sha256 ?? pinnedRelease(GOOSE_PIN)?.binarySha256;
+  if (!pinned) throw unpinned("Goose", GOOSE_PIN.version);
   verifyPinnedBinary(binary, pinned);
   return acpAdapter({
     ...rest,

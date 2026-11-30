@@ -5,7 +5,7 @@ import { randomUUID } from "node:crypto";
 import http from "node:http";
 import test from "node:test";
 import { fetch as undiciFetch } from "undici";
-import { BrowserFailureError, isPrivateAddress, pinnedLookup, publicFetch, readPage } from "../dist/index.js";
+import { BrowserFailureError, isPrivateAddress, pinnedLookup, publicCheck, publicDownload, publicFetch, readPage } from "../dist/index.js";
 
 const PUBLIC = "93.184.216.34";
 const PAGE = '<html><head><title>Public</title></head><body><p>Hello.</p><a href="/next">Next</a></body></html>';
@@ -83,6 +83,47 @@ test("a redirect to file:, data: or ftp: is refused, never followed", async () =
     const net = network({ answers: { "http://public.example/go": () => new Response(null, { status: 302, headers: { location } }) } });
     await assert.rejects(publicFetch("http://public.example/go", net), refused(/^refused: a redirect left http\(s\)$/), location);
     assert.deepEqual([net.looked, net.dialled], [["public.example"], ["http://public.example/go"]], location);
+  }
+});
+
+/** `url` holding `username` and `password`: built in code, as a URL sets them. */
+const withUserinfo = (url, username, password) => Object.assign(new URL(url), { username, password }).href;
+/** URLs holding a user name, a password or both, on the same host and on another. */
+const WITH_USERINFO = [withUserinfo("http://public.example/next", "alice", "s3cr3t-pw"), "https://alice@public.example/next", "http://:s3cr3t-pw@public.example/next", "//alice:s3cr3t-pw@other.example/next"];
+/** `pattern`'s refusal, which names neither the user name nor the password, in its message or its failure. */
+const refusedClean = (pattern) => (error) => refused(pattern)(error) && !/alice|s3cr3t/.test(`${error.message} ${JSON.stringify(error.failure)}`);
+
+test("a redirect to a URL holding a user name or password is refused by the guard itself, before that hop is resolved or dialled, and never names them", async () => {
+  // The network's fetch is the table's, not undici's: undici's own refusal of such a URL never runs here.
+  for (const location of WITH_USERINFO) {
+    for (const [name, call] of [["publicFetch", publicFetch], ["publicDownload", publicDownload]]) {
+      const net = network({ answers: { "http://public.example/go": () => new Response(null, { status: 302, headers: { location } }) } });
+      await assert.rejects(call("http://public.example/go", net), refusedClean(/^refused: a redirect to a URL holding a user name or password$/), `${name} ${location}`);
+      assert.deepEqual([net.looked, net.dialled], [["public.example"], ["http://public.example/go"]], `${name} ${location}`);
+    }
+  }
+  // At any hop of a chain: the third redirect's.
+  const deep = network({ answers: { ...chain(2), "http://public.example/2": () => new Response(null, { status: 302, headers: { location: WITH_USERINFO[0] } }) } });
+  await assert.rejects(publicFetch("http://public.example/0", deep), refusedClean(/^refused: a redirect to a URL holding a user name or password$/));
+  assert.deepEqual(deep.dialled, [0, 1, 2].map((i) => `http://public.example/${i}`));
+});
+
+test("a first URL holding a user name or password is refused the same way, with nothing resolved or dialled", async () => {
+  for (const url of WITH_USERINFO.map((u) => (u.startsWith("//") ? `https:${u}` : u))) {
+    for (const [name, call] of [["publicFetch", publicFetch], ["publicDownload", publicDownload], ["publicCheck", publicCheck]]) {
+      const net = network();
+      await assert.rejects(call(url, net), refusedClean(/^refused: the URL holds a user name or password$/), `${name} ${url}`);
+      assert.deepEqual([net.looked, net.dialled], [[], []], `${name} ${url}`);
+    }
+  }
+});
+
+test("a redirect with no user name or password is still followed, an @ in its path or query included", async () => {
+  for (const location of ["https://other.example/next", "/users/@alice?to=a@b.example", "http://other.example/@s3cr3t"]) {
+    const net = network({ answers: { "http://public.example/go": () => new Response(null, { status: 302, headers: { location } }) } });
+    const answer = await publicFetch("http://public.example/go", net);
+    const landed = new URL(location, "http://public.example/go").href;
+    assert.deepEqual([answer.url, answer.status, net.dialled], [landed, 200, ["http://public.example/go", landed]], location);
   }
 });
 
@@ -277,4 +318,52 @@ test("a reply the fetch does not read (not text, an error status, a redirect) ne
 test("private, loopback, link-local and v4-mapped addresses are private; ordinary ones are not", () => {
   for (const ip of ["127.0.0.1", "10.0.0.1", "172.16.5.5", "192.168.1.1", "169.254.169.254", "100.64.0.1", "0.0.0.0", "::1", "::", "fd00::1", "fe80::1", "::ffff:127.0.0.1", "::ffff:10.0.0.1", "not an address"]) assert.equal(isPrivateAddress(ip), true, ip);
   for (const ip of ["93.184.216.34", "8.8.8.8", "172.32.0.1", "2606:4700:4700::1111", "::ffff:8.8.8.8"]) assert.equal(isPrivateAddress(ip), false, ip);
+});
+
+// A trailing dot names the same host (an absolute name): a local name is refused with one or more as without any. The
+// host parser turns %2E and the ideographic full stop into dots, so those trail too.
+test("a local name with one or more trailing dots is refused before any lookup, by the check and the fetch", async () => {
+  for (const url of ["http://localhost./", "http://app.localhost./", "http://printer.local./", "http://metadata.internal./", "http://localhost../", "http://printer.local../", "http://localhost.../", "http://localhost%2E%2E%2E/", "http://localhost。。/"]) {
+    const checked = network();
+    const fetched = network();
+    await assert.rejects(publicCheck(url, { lookup: checked.lookup }), refused(/^refused: \S+ is not a public host$/), url);
+    await assert.rejects(publicFetch(url, fetched), refused(/^refused: \S+ is not a public host$/), url);
+    assert.deepEqual([checked.looked, fetched.looked, fetched.dialled], [[], [], []], `${url}: nothing looked up or dialled`);
+  }
+});
+
+test("publicCheck refuses exactly the first hops publicFetch refuses, in the same words, and dials nothing", async () => {
+  const PRIVATE = "10.0.0.5"; // key-gate: denylist the private address a name resolves to, which the check must refuse
+  const names = { "private.example": [PRIVATE], "mixed.example": [PUBLIC, "127.0.0.1"], "none.example": [] };
+  const urls = [
+    "http://public.example/", "https://public.example:443/x", "http://public.example:8080/", "ftp://public.example/", "file:///etc/passwd",
+    "http://localhost/", "http://app.localhost/", "http://printer.local/", "http://metadata.internal/",
+    "http://private.example/", "http://mixed.example/", "http://none.example/", "http://127.0.0.1/", "http://[::1]/",
+    "http://169.254.169.254/latest/meta-data/", // key-gate: denylist the metadata address the check must refuse
+    "http://[::ffff:10.0.0.1]/", // key-gate: denylist a private address mapped into v6, which the check must refuse
+    // Loopback written as one number, in hex, in octal and as v4-mapped v6 hex: WHATWG reads each as the address it is.
+    "http://2130706433/", "http://0x7f.0.0.1/", "http://0177.0.0.1/", "http://[::ffff:7f00:1]/",
+    "http://localhost./", "http://metadata.internal./",
+  ];
+  for (const url of urls) {
+    const fetched = network({ names });
+    const checked = network({ names });
+    const fetchWords = await publicFetch(url, fetched).then(() => "passed", (error) => error.message);
+    const checkWords = await publicCheck(url, { lookup: checked.lookup }).then(() => "passed", (error) => (assert.ok(refused(/^refused: /)(error), `${url}: a refusal`), error.message));
+    assert.equal(checkWords, fetchWords, url);
+    assert.deepEqual(checked.dialled, [], `${url}: the check dials nothing`);
+    assert.deepEqual(checked.looked, fetched.looked, `${url}: the same names looked up`);
+  }
+  // A v6 zone id is no URL to WHATWG: the check and the fetch both throw the parser's error, with nothing looked up.
+  const zoned = "http://[fe80::1%25eth0]/"; // key-gate: denylist a link-local address with a zone id, which no URL may name
+  const zonedFetch = network();
+  const zonedCheck = network();
+  const fetchError = await publicFetch(zoned, zonedFetch).then(() => "passed", (error) => error.message);
+  assert.equal(await publicCheck(zoned, { lookup: zonedCheck.lookup }).then(() => "passed", (error) => error.message), fetchError);
+  assert.notEqual(fetchError, "passed");
+  assert.deepEqual([zonedFetch.looked, zonedFetch.dialled, zonedCheck.looked], [[], [], []]);
+  // A signal stopped before the check asks no resolver.
+  const stopped = network();
+  await assert.rejects(publicCheck("http://public.example/", { lookup: stopped.lookup, signal: AbortSignal.abort() }), { name: "AbortError" });
+  assert.deepEqual(stopped.looked, []);
 });

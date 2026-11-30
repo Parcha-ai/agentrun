@@ -10,6 +10,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { after, test } from "node:test";
 import { BACKGROUND_CONTEXT as ctx } from "@earendil-works/chord/context";
+import { facts as codexFacts } from "@parcha/agentrun-harness-codex/facts";
 import { closeOpenSessions, hostTools, MODEL, offeredTools, scriptedOrigin } from "./conformance-pi-adapter.mjs";
 import { queue, STEADY_LEASE, stores, until } from "./runner-support.mjs";
 import { fakeComputer } from "./workspace-fake-computer.mjs";
@@ -17,6 +18,7 @@ import { fakeComputer } from "./workspace-fake-computer.mjs";
 const { startRunner } = await import("../dist/runner/runner.js");
 const { createAdapterLoop } = await import("../dist/runner/adapter-loop.js");
 const { piAdapter } = await import("../dist/runner/adapters/pi.js");
+const { heldRedactor } = await import("../dist/runner/redact.js");
 const { CODEMODE } = await import("../dist/runner/meta-tools.js");
 const { suiteTools } = await import("../dist/runner/conformance/harness.js");
 const { localWorkspace, runTools } = await import("../dist/workspace/index.js");
@@ -28,6 +30,7 @@ const { adapterRunGate } = await import("../dist/runner/adapter-run-spec.js");
 const { sendCommand } = await import("../dist/runner/commands.js");
 const { servedTimelineRows } = await import("../dist/run-timeline-served.js");
 const { INTERRUPTED_TEXT } = await import("@parcha/agentrun-kernel/kernel");
+const { HOST_RESULT_MAX_CHARS } = await import("@parcha/agentrun-kernel");
 const { DENIED_OPENING, REFUSAL_OPENINGS } = await import("../dist/refusal-words.js");
 const TIMING = { ...STEADY_LEASE, pollMs: 20, commandPollMs: 30 };
 const quiet = { beforeIntent: async () => {}, beforeResult: async () => {} };
@@ -43,7 +46,7 @@ after(async () => {
 /** A loopback desktop with the screen and raw input (and with `ui`, ui.observe and ui.act on one TextEdit window): its
  *  screen.shot answers a 1280-wide PNG; every call is recorded. Its client is the run's as the claim wraps it
  *  (recordedClient), and its tools are the run's as runTools binds them. */
-async function desktop({ ui = false, apps = false, surface, more = [], exec } = {}) {
+async function desktop({ ui = false, apps = false, surface, more = [], exec, writes = false } = {}) {
   const dir = mkdtempSync(join(process.env.TMPDIR ?? tmpdir(), "codemode-computer-"));
   dirs.push(dir);
   const computer = fakeComputer(dir);
@@ -64,8 +67,8 @@ async function desktop({ ui = false, apps = false, surface, more = [], exec } = 
   const groups = [...GROUPS, ...(ui ? ["ui"] : []), ...(apps ? ["apps"] : []), ...more];
   const run = await runTools(localWorkspace(dir), { kind: "desktop", computer: { client: recordedClient(computer.client) }, hello: { protocol: "0.2", version: "0", os: "linux", kind: "desktop", arch: "amd64", groups }, ...(surface ? { surface } : {}), ...(exec === false ? { exec } : {}) }, { mode: 1, context: ctx });
   // With a surface or more groups, every tool the computer brings as the run's spec binds them (RunTools.kindTools); else
-  // its step tools.
-  return { computer, run, tools: run.hostTools(surface || more.length ? run.kindTools : COMPUTER) };
+  // its step tools. With `writes`, the run's gate lets it write a file (bindTools' writes).
+  return { computer, run, tools: run.hostTools(surface || more.length ? run.kindTools : COMPUTER, writes ? { writes: true } : {}) };
 }
 
 /** The computer's protocol calls past its hello. */
@@ -75,7 +78,8 @@ const methodsOf = (computer) => computer.calls.map(([method]) => method).filter(
  *  got, and the server's store. With `restartAt`, the first runner shuts down once it settles and a second one takes the
  *  run on. `options.computer`: the run's computer as its scripts get it bound (RunTools.computer); `options.settled`: the
  *  run's state it waits for (default ended); `options.adapter`: the run's adapter in pi's place, or `options.adapterOf(run)`
- *  makes it; `options.record`: the run's record as its harness keeps it ("loop" for a CLI's); `options.beforeNext(server)`:
+ *  makes it, and `options.facts` its adapter's facts (none for pi); `options.record`: the run's record as its harness keeps
+ *  it ("loop" for a CLI's); `options.beforeNext(server)`:
  *  what happens between the first runner's shutdown and the second's start (with `restartAt`). */
 async function codemodeRun(t, script, computerTools, gate = () => "allow", restartAt = undefined, options = {}) {
   const { server, runners: stores_ } = await stores({ runners: 2 });
@@ -83,7 +87,8 @@ async function codemodeRun(t, script, computerTools, gate = () => "allow", resta
   const { tools } = suiteTools();
   const requests = [];
   const loop = createAdapterLoop(async (_claim, run) => ({
-    adapter: options.adapterOf ? await options.adapterOf(run) : options.adapter ?? piAdapter({ run, model: MODEL, provider: { api: "anthropic-messages", origin: "https://faux.invalid", credential: () => "not-a-secret" }, fetch: scriptedOrigin(script, requests), price: () => 0 }),
+    adapter: options.adapterOf ? await options.adapterOf(run) : options.adapter ?? piAdapter({ redact: heldRedactor((text) => text), run, model: MODEL, provider: { api: "anthropic-messages", origin: "https://faux.invalid", credential: () => "not-a-secret" }, fetch: scriptedOrigin(script, requests), price: () => 0 }),
+    facts: options.facts,
     ...(options.record ? { record: options.record } : {}),
     session: { key: "root", label: "root", system: ["Follow the script."], tools: [...hostTools(tools), ...computerTools], context: "fresh" },
     input: "Follow the script.",
@@ -164,7 +169,7 @@ test("a script's calls sit under the script's own call on the timeline: each nes
   const rows = await runTimeline(server, "run-1", ctx);
   const outer = rows.find((row) => row.kind === "tool_use" && row.tool_name === CODEMODE);
   assert.equal(outer.parent_tool_use_id, undefined, "the script's own call is the model's: no parent");
-  assert.equal(outer.tool_input_preview, null, "the script's row shows no script: it can hold what an act types");
+  assert.equal(outer.tool_input_preview, "tools.computer_observe, tools.computer_act", "the script's row names the tools it calls, never its text: it can hold what an act types");
   assert.equal(rows.find((row) => row.kind === "tool_result" && row.tool_name === CODEMODE)?.parent_tool_use_id, undefined);
   const nested = nestedRows(rows);
   assert.equal(nested.length, 4, JSON.stringify(rows.map((row) => [row.kind, row.tool_name, row.tool_use_id])));
@@ -342,10 +347,13 @@ test("on a vendor's desktop, a script cut by the runner's end tells each call it
   const first = await desktop({ more: VENDOR });
   first.computer.overrides["exec.run"] = () => said;
   const { requests: live, server: liveServer } = await codemodeRun(t, [{ call: CODEMODE, args: { script: "const ran = await computer.shell.run('echo shell-ok-7731');\nawait computer.files.write('/workspace/notes.txt', 'Pears: 41');\nreturn ran;" } }, { say: "done" }], first.tools, () => "allow", undefined, { computer: first.run.computer });
-  const value = lastResult(live).text;
+  // The write's words, then the script's value: no run folder is mounted in this desktop, so the file is on its own disk.
+  const [ahead, value, ...rest] = lastResult(live).text.split("\n");
+  assert.deepEqual(rest, [], `the script's value is one line: ${lastResult(live).text}`);
   assert.match(value, /shell-ok-7731/, `the live value holds the command's output: ${value}`);
   const wrote = nestedRows(await runTimeline(liveServer, "run-1", ctx)).filter((row) => row.kind === "tool_result")[1]?.tool_result_preview;
-  assert.equal(wrote, "wrote /workspace/notes.txt", "the write answered in words, live");
+  assert.equal(wrote, "wrote /workspace/notes.txt on the desktop's own disk: not in this run's files, so the user won't get it. Screenshots can't be saved to the run's files here (write isn't offered): put what you found in your answer.", "the write answered in words, live");
+  assert.equal(ahead, wrote, "the finished script tells the write ahead of its value");
   // Cut: the same command and write, then an app's open the first runner never sees answered; the rerun tells both from
   // their records.
   const { computer, run, tools } = await desktop({ more: VENDOR });
@@ -373,7 +381,7 @@ test("on a vendor's desktop whose agent's bash is set to ask, a script's compute
   const { runners } = await stores({ runners: 1 });
   const folder = mkdtempSync(join(process.env.TMPDIR ?? tmpdir(), "codemode-computer-gate-"));
   dirs.push(folder);
-  const gate = await adapterRunGate(runners[0], { runId: "run-1" }, { kind: "agentic", body: { approvals: "ask", toolSettings: { bash: { permission: "ask" } } } }, folder, "none");
+  const gate = await adapterRunGate(runners[0], { runId: "run-1" }, { kind: "agentic", body: { approvals: "ask", toolSettings: { bash: { permission: "ask" } } } }, folder, "none", { facts: undefined });
   const script = "await computer.shell.run('echo hi');\nreturn 'ran';";
   const { server } = await codemodeRun(t, [{ call: CODEMODE, args: { script } }, { say: "done" }], tools, gate, undefined, { computer: run.computer, settled: "parked" });
   const ask = (await entriesOf(server)).find((entry) => entry.kind === "agentrun.ask")?.data;
@@ -387,7 +395,7 @@ test("a script's computer.shell.run a person allowed carries its computer calls 
   const { runners } = await stores({ runners: 1 });
   const folder = mkdtempSync(join(process.env.TMPDIR ?? tmpdir(), "codemode-computer-gate-"));
   dirs.push(folder);
-  const gate = await adapterRunGate(runners[0], { runId: "run-1" }, { kind: "agentic", body: { approvals: "ask", toolSettings: { bash: { permission: "ask" } } } }, folder, "none");
+  const gate = await adapterRunGate(runners[0], { runId: "run-1" }, { kind: "agentic", body: { approvals: "ask", toolSettings: { bash: { permission: "ask" } } } }, folder, "none", { facts: undefined });
   const script = "await computer.shell.run('echo hi');\nreturn 'ran';";
   const { server } = await codemodeRun(t, [{ call: CODEMODE, args: { script } }, { say: "done" }], tools, gate, undefined, { computer: run.computer, settled: "parked" });
   const ask = (await entriesOf(server)).find((entry) => entry.kind === "agentrun.ask")?.data;
@@ -411,7 +419,7 @@ test("on a vendor's desktop whose agent's write is set to deny, a script's compu
   const { runners } = await stores({ runners: 1 });
   const folder = mkdtempSync(join(process.env.TMPDIR ?? tmpdir(), "codemode-computer-gate-"));
   dirs.push(folder);
-  const gate = await adapterRunGate(runners[0], { runId: "run-1" }, { kind: "agentic", body: { approvals: "ask", toolSettings: { write: { permission: "deny" } } } }, folder, "none");
+  const gate = await adapterRunGate(runners[0], { runId: "run-1" }, { kind: "agentic", body: { approvals: "ask", tools: ["read", "write"], toolSettings: { write: { permission: "deny" } } } }, folder, "none", { facts: undefined });
   const script = "const apps = await computer.apps.list();\nawait computer.files.write('/workspace/notes.txt', 'Pears: 41');\nreturn 'wrote';";
   const { requests } = await codemodeRun(t, [{ call: CODEMODE, args: { script } }, { say: "done" }], tools, gate, undefined, { computer: run.computer });
   const result = lastResult(requests);
@@ -420,6 +428,46 @@ test("on a vendor's desktop whose agent's write is set to deny, a script's compu
   assert.match(result.text, /1\. computer_op completed/, `the call before it ran: ${result.text}`);
   assert.doesNotMatch(result.text, /wrote"/);
   assert.deepEqual(methodsOf(computer).filter((method) => method === "files.write"), [], "nothing was written");
+});
+
+/** What a file written on a desktop the run's folder is not mounted in is told, in a run that may write a file and has
+ *  computer_screenshot: where it went, then computerFilesNote's words for such a run. */
+const OWN_DISK_NOTES = "wrote /workspace/notes.txt on the desktop's own disk: not in this run's files, so the user won't get it. Keep anything the user should get in the run's files, the folder your file tools work on; computer_screenshot with save_as saves the screen there as a PNG.";
+
+test("on a desktop with exec off (no run folder mounted), a finished script's computer.files.write is told to the model ahead of the script's own output: the file is on the desktop's own disk, not in this run's files", async (t) => {
+  const { computer, run, tools } = await desktop({ more: ["exec", "files"], exec: false, writes: true });
+  const script = "await computer.files.write('/workspace/notes.txt', 'Pears: 41');\nreturn 'saved';";
+  const { requests } = await codemodeRun(t, [{ call: CODEMODE, args: { script } }, { say: "done" }], tools, () => "allow", undefined, { computer: run.computer });
+  const result = lastResult(requests);
+  assert.equal(result.isError, false, result.text);
+  assert.equal(result.text, `${OWN_DISK_NOTES}\nsaved`, "where its file went, then what the script returned");
+  assert.equal(methodsOf(computer).filter((method) => method === "files.write").length, 1, "the file was written once");
+});
+
+test("on a desktop with exec off, a finished script whose own output alone runs past the host's bound reaches the model cut, with its file write's words kept", async (t) => {
+  const { run, tools } = await desktop({ more: ["exec", "files"], exec: false, writes: true });
+  const script = `await computer.files.write('/workspace/notes.txt', 'Pears: 41');\nreturn 'x'.repeat(${HOST_RESULT_MAX_CHARS + 10_000});`;
+  const { requests } = await codemodeRun(t, [{ call: CODEMODE, args: { script } }, { say: "done" }], tools, () => "allow", undefined, { computer: run.computer });
+  const result = lastResult(requests);
+  assert.equal(result.isError, false, result.text.slice(-300));
+  assert.match(result.text, /\[cut at \d+ of \d+ characters\]$/, `the answer was cut: ${result.text.slice(-300)}`);
+  assert.ok(result.text.includes(OWN_DISK_NOTES), `the write's words survive the cut: ${result.text.slice(0, 400)}`);
+});
+
+test("on a vendor's desktop (no run folder mounted), a script stopped by a refusal after a file write tells the write's words once: in the stopped call's line, never again after it", async (t) => {
+  const { computer, run, tools } = await desktop({ more: VENDOR, writes: true });
+  const { runners } = await stores({ runners: 1 });
+  const folder = mkdtempSync(join(process.env.TMPDIR ?? tmpdir(), "codemode-computer-gate-"));
+  dirs.push(folder);
+  const gate = await adapterRunGate(runners[0], { runId: "run-1" }, { kind: "agentic", body: { approvals: "ask", tools: ["read", "write"], toolSettings: { bash: { permission: "deny" }, write: { permission: "allow" } } } }, folder, "none", { facts: undefined });
+  const script = "await computer.files.write('/workspace/notes.txt', 'Pears: 41');\nawait computer.shell.run('echo hi');\nreturn 'saved';";
+  const { requests } = await codemodeRun(t, [{ call: CODEMODE, args: { script } }, { say: "done" }], tools, gate, undefined, { computer: run.computer });
+  const result = lastResult(requests);
+  assert.equal(result.isError, true, result.text);
+  assert.match(result.text, /2\. computer_op was refused/, `the shell's call ended the script: ${result.text}`);
+  assert.equal(result.text.split(OWN_DISK_NOTES).length - 1, 1, `the write's words once, in its own line: ${result.text}`);
+  assert.match(result.text, /1\. computer_op completed: "wrote \/workspace\/notes\.txt on the desktop's own disk: not in this run's files/, result.text);
+  assert.equal(methodsOf(computer).filter((method) => method === "files.write").length, 1, "the file was written once");
 });
 
 test("codemode's description declares `computer` for the run's desktop, with only the namespaces its card offers; a script on an agent whose exec is off is told so when it reaches for computer.shell", async (t) => {
@@ -441,9 +489,9 @@ test("on Codex, whose own code mode reaches only the tools it is handed, a deskt
     const { run, tools } = await desktop({ more: VENDOR, ...(surface ? { surface } : {}) });
     let handed;
     const faux = fauxAdapter({ script: (spec) => ((handed ??= spec.tools.map((tool) => ({ name: tool.name, deferred: tool.deferred === true }))), [{ say: "done" }]) });
-    // The faux harness under Codex's id: the loop reads Codex's facts (ownCodemode) by the adapter's id.
+    // The faux harness under Codex's id and facts: the loop reads ownCodemode from the facts its spec names.
     const codex = Object.defineProperty(Object.create(faux), "id", { value: "codex" });
-    await codemodeRun(t, [], tools, () => "allow", undefined, { computer: run.computer, adapter: codex });
+    await codemodeRun(t, [], tools, () => "allow", undefined, { computer: run.computer, adapter: codex, facts: codexFacts });
     const label = `surface ${surface}`;
     const names = handed.map((tool) => tool.name);
     assert.ok(!names.includes(CODEMODE), `${label}: no host codemode beside Codex's own: ${JSON.stringify(names)}`);
@@ -484,7 +532,7 @@ async function codexRun(t, calls, options = {}) {
   const harness = resolveHarness("codex");
   const fetch = codexScript(calls);
   const adapterOf = (run_) => harness.adapter({ run: run_, model: "gpt-test", provider: { origin: "https://provider.invalid", credential: () => "not-a-secret" }, price: () => 0, sessionsDir, fetch }, { standIn: { command: process.execPath, args: [standIn], env: { FAKE_CODEX_MODEL: "responses" } } });
-  const { server } = await codemodeRun(t, [], tools, options.gate ?? (() => "allow"), options.restartAt, { computer: run.computer, adapterOf, record: harness.record, ...(options.settled ? { settled: options.settled } : {}), ...(options.beforeNext ? { beforeNext: options.beforeNext } : {}) });
+  const { server } = await codemodeRun(t, [], tools, options.gate ?? (() => "allow"), options.restartAt, { computer: run.computer, adapterOf, facts: codexFacts, record: harness.record, ...(options.settled ? { settled: options.settled } : {}), ...(options.beforeNext ? { beforeNext: options.beforeNext } : {}) });
   return { computer, server };
 }
 
@@ -522,7 +570,7 @@ test("on Codex, a computer_op answers its script one text item: an op that ran i
   const { runners } = await stores({ runners: 1 });
   const folder = mkdtempSync(join(process.env.TMPDIR ?? tmpdir(), "codemode-computer-codex-shape-"));
   dirs.push(folder);
-  const gate = await adapterRunGate(runners[0], { runId: "run-1" }, { kind: "agentic", body: { approvals: "ask", toolSettings: { bash: { permission: "allow" }, write: { permission: "deny" } } } }, folder, "none");
+  const gate = await adapterRunGate(runners[0], { runId: "run-1" }, { kind: "agentic", body: { approvals: "ask", tools: ["read", "write"], toolSettings: { bash: { permission: "allow" }, write: { permission: "deny" } } } }, folder, "none", { facts: undefined });
   const { server } = await codexRun(t, [{ tool: "computer_op", args: { op: "shell.run", args: { command: "echo hi" } } }, { tool: "computer_op", args: { op: "files.write", args: { path: "/workspace/notes.txt", data: "Pears: 41" } } }], { gate });
   const answers = await codexAnswers(server);
   const ran = answers.find((one) => one.arguments?.op === "shell.run");
@@ -562,7 +610,7 @@ test("on Codex, a script whose shell.run parked on a person's approval and ran o
   const { runners } = await stores({ runners: 1 });
   const folder = mkdtempSync(join(process.env.TMPDIR ?? tmpdir(), "codemode-computer-codex-gate-"));
   dirs.push(folder);
-  const gate = await adapterRunGate(runners[0], { runId: "run-1" }, { kind: "agentic", body: { approvals: "ask", toolSettings: { bash: { permission: "ask" } } } }, folder, "none");
+  const gate = await adapterRunGate(runners[0], { runId: "run-1" }, { kind: "agentic", body: { approvals: "ask", toolSettings: { bash: { permission: "ask" } } } }, folder, "none", { facts: undefined });
   const { computer, server } = await codexRun(t, [{ tool: "computer_op", args: { op: "shell.run", args: { command: "echo hi" } } }], { gate, settled: "parked" });
   const ask = (await entriesOf(server)).find((entry) => entry.kind === "agentrun.ask")?.data;
   assert.equal(ask?.tool, "bash", JSON.stringify(ask));
@@ -632,7 +680,7 @@ test("on Codex, a run stopped while its exec's call waits for a person's approva
   const { runners } = await stores({ runners: 1 });
   const folder = mkdtempSync(join(process.env.TMPDIR ?? tmpdir(), "codemode-computer-codex-stop-"));
   dirs.push(folder);
-  const gate = await adapterRunGate(runners[0], { runId: "run-1" }, { kind: "agentic", body: { approvals: "ask", toolSettings: { bash: { permission: "ask" } } } }, folder, "none");
+  const gate = await adapterRunGate(runners[0], { runId: "run-1" }, { kind: "agentic", body: { approvals: "ask", toolSettings: { bash: { permission: "ask" } } } }, folder, "none", { facts: undefined });
   const { computer, server } = await codexRun(t, [{ tool: "computer_op", args: { op: "shell.run", args: { command: "echo hi" } } }], { gate, settled: "parked" });
   await sendCommand(server, "run-1", { kind: "stop" });
   await until(async () => {

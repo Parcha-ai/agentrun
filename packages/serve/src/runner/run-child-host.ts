@@ -6,74 +6,103 @@
 // opens for the claim (held.ts), never the key. The runner keeps the claim, its renewals, its commands and its end.
 //
 // Where the image's helper can switch (agentrun-runas, root:node 0750 with file capabilities), each of the runner's claim
-// slots runs as a uid of its own (1001 + slot), in folders of the slot's group (2770) the server's user reads through its
-// membership of every slot group: one run can read neither another run's folder nor, being another uid, its memory. A
-// slot is reaped at each run's end (every process of its uid killed, its files in /tmp removed, what it left readable to
-// the server), and its folders are given back to the server's group.
+// slots runs as a uid of its own (1001 + slot), in its own group alone. While a run holds its slot, its folders are the
+// slot's uid's and the runner's group's (2770, setgid, the helper's `own <slot>`), which the server's user reads through
+// that one group: the server's user is in no slot's group, and no slot is in the server's, so one run can read neither
+// another run's folder nor, being another uid, its memory. A slot is reaped at each run's end (every process of its uid
+// killed, its files in /tmp removed), and its folders are given back to the server's user (`own runner`), so the slot's
+// next run reaches nothing of them.
 import { type ChildProcess, execFile, spawn } from "node:child_process";
-import { existsSync, type Stats } from "node:fs";
-import { chmod, chown, lchown, lstat, mkdir, readdir, rm } from "node:fs/promises";
+import { existsSync } from "node:fs";
+import { chmod, mkdir, rm } from "node:fs/promises";
 import type { Socket } from "node:net";
+import type { Duplex } from "node:stream";
 import { dirname, join } from "node:path";
 import { BACKGROUND_CONTEXT } from "@earendil-works/chord/context";
 import { encode, SECRET_NAMES, SECRETS_FD_ENV, SECRETS_LEN_ENV, withoutSecrets } from "../secrets.js";
+import { genAiTracing, type GenAiTracing, tracePosts } from "../otel/tracer.js";
+import { agentOfRun } from "../otel/genai.js";
 import { putLiveViewer, dropLiveViewer } from "../browser-live.js";
 import { CALENDAR_EVENTS } from "../calendar/names.js";
 import { openCalendar } from "../calendar/address.js";
 import { openAccount } from "../email/account.js";
-import { harnessOf } from "../harness-table.js";
+import { harnessOf, planRecipeOf, recipeHarness } from "../harness-table.js";
+import { openHarnessKeys } from "../harness-keys.js";
 import { installDirOf, installForClaim, shareInstall } from "../harness-install.js";
-import { loadArchilSettings } from "../archil-settings.js";
-import { planOf } from "../chatgpt-plan.js";
+import { loadArchilSettings, noExecRegionOf } from "../archil-settings.js";
+import { handingBack, type PlanReader, planOf } from "../chatgpt-plan.js";
 import { forgottenSignIns, handedSignInReadsBack, peekSignIn, runSignIn, signInReads, verifyRunSignIn } from "../sign-ins-store.js";
 import { vendorsOver } from "../sign-ins.js";
 import { decisionProvidersIn, fauxFetch } from "../decisions.js";
 import { DECISION_PROVIDER_KEYS } from "../tool-plane.js";
 import { learningEndOfRun } from "./learning-end.js";
-import { runnerSecrets } from "./redact.js";
+import { cutDeep, type HeldRedact, mustHold, runnerSecrets } from "./redact.js";
 import { storeSecrets } from "./store-secrets.js";
 import { FAUX_ENV, GATEWAY_KEY_ENV } from "../model.js";
 import { SAVED_GATEWAY_ENV, savedGatewayIn } from "../model-gateway.js";
 import { FAUX_VENDOR_API_ENV } from "../tools.js";
-import { withinCarried } from "../paid-calls.js";
-import { openRunMcpAuth, sealRunMcpAuth } from "../store/seal.js";
+import { type PaidBooking, withinCarried } from "../paid-calls.js";
+import type { ComputeLedger } from "../compute-cost.js";
+import type { Refusal } from "@parcha/agentrun-kernel";
+import { sealHandedLaunch } from "../store/seal.js";
 import { runZone } from "../environment.js";
 import { shadowRunId } from "../learn/audit.js";
-import { LEARNING_SCRIPT, learningWorkspace } from "../learn/folder.js";
-import { openRunWorkspace } from "../workspace/run-workspace.js";
+import { agreeOnOf } from "../learning-setting.js";
+import { childLearningOf } from "./child-learning.js";
+import { openedAtUse, openRunWorkspace } from "../workspace/run-workspace.js";
 import { archilClaim, MOUNT_TTL_MS } from "../workspace/archil-claim.js";
 import { agentDirName, recordingsFolder, runFolder, scratchFolder } from "../workspace/paths.js";
 import type { Workspace } from "../workspace/workspace.js";
 import { keptKeyOf } from "../workspace/computer-kept.js";
-import { claimModelKey, claimSecrets, claimSpendOff, hostDecisionKeys, learnedDecisionKeys, openRunModelKey, savedModelKeys, serverKeyless, tierModelKeys, withoutModelKeys } from "./claim-secrets.js";
+import { waitEndedKey } from "../browser-wait-ended.js";
+import { browserHoldKey } from "../browser-hold.js";
+import { claimModelKey, claimSecrets, claimSpendOff, hostDecisionKeys, keyedNow, learnedDecisionKeys, openRunModelKey, savedModelKeys, sendsNoModelKey, serverKeyless, tierModelKeys, withoutModelKeys } from "./claim-secrets.js";
+import { atRunEnd, keyedBesideOf } from "../learning-work.js";
 import { type GithubAppAccessAt, githubAppAccess } from "./github-app.js";
-import { githubPullOf } from "../github.js";
+import { githubPullOf, githubTargetOf } from "../github.js";
 import { isObject } from "../validate.js";
 import { liveForRun, runnerLiveOf } from "../live-reach.js";
-import { type LearnedWorkflow, learningFolderOf, secretsShown } from "../learning.js";
+import { type LearnedWorkflow, secretsShown } from "../learning.js";
 import { learningStartOf, seedFailed } from "../run-launch.js";
 import { messageText } from "../run-manifest.js";
-import { placeRunInputs } from "../uploads.js";
+import { filesToCopy, placeRunInputs } from "../uploads.js";
 import { withAudit } from "./audit.js";
 import { compareEndOfRun } from "./compare-end.js";
 import type { Compared } from "../learn/promote.js";
 import { learnedFirst, type LearnedFirst } from "./learned-first.js";
 import { workflowsAt } from "./learning-seed.js";
-import { heldMcpOf, mcpForClaim } from "./mcp-run.js";
+import { claimMetering, heldMcpOf, mcpForClaim } from "./mcp-run.js";
 import { learnedTiers, learnsWorkflows, mcpReachOf, type AdapterSpecDeps } from "./adapter-run-spec.js";
 import { createDispatchLoop } from "./dispatch.js";
-import { resolveRunnerLoop, withSavedGatewayDeps } from "./harness-loops.js";
+import { refuseRecipeTriggerRun, resolveRunnerLoop, underServerCeilings, withSavedGatewayDeps } from "./harness-loops.js";
 import { isWorkflowRevision } from "./workflow-loop.js";
+import type { ClaudeAgentLogin } from "@parcha/agentrun-harness-claude";
 import { loginForRun } from "../claude-login.js";
+import { harnessOfBody } from "../harness.js";
+import { agentRunLogin, LOGIN_CHANGED_SINCE_CLAIM, loginRunnerInProcess, loginTokensFor } from "../claude-login-token.js";
+import { logLine } from "../print.js";
 import type { Held, HeldComputerAsk } from "./held.js";
 import { heardComputerHold } from "./computer-journal.js";
-import { type Claim, type Command, type CommandOutcome, type HeldState, type Loop, type LoopDeps, type LoopEnd, type LoopFactory, type StopReason, ClaimRefused } from "./loop-contract.js";
+import { type Claim, type Command, type CommandOutcome, type HeldState, type Loop, type LoopDeps, type LoopEnd, type LoopFactory, RELEASE_MARGIN_MS, releaseBoundMs, type StopReason, ClaimRefused } from "./loop-contract.js";
 import { Channel, ChannelClosed } from "./run-channel.js";
 import { registerRunErrors } from "./run-errors.js";
-import { readLaunchBody, type RunLaunch } from "../run-launch.js";
-import { SUBAGENT_TOOL } from "./subagent.js";
+import { exposeSaveSlots } from "./save-slots.js";
+import { type RunBigWrites, runBigWrites } from "./big-writes.js";
+import { type SaveSlots, SERVER_SLOTS } from "../web-save.js";
+import { holdsEnv, noteHold } from "../web-holds.js";
+import { launchOnItsDisk, readLaunchBody, type RunLaunch } from "../run-launch.js";
+import { routedSubagentTiers, SUBAGENT_TOOL } from "./subagent.js";
 import type { AlsoRow, JournalReads, Store } from "../store/store.js";
 import type { Tier } from "../model.js";
+import { sourceSyncOf } from "../source-sync/types.js";
+import { sourceAuxiliaryAdmitter } from "../source-sync/auxiliary.js";
+import { beginSourceIO, type SourceIOReceipt } from "../source-sync/io.js";
+import type { ProjectCheckpoint, ProjectUncertain } from "../source-sync/checkpoints.js";
+import type { ClaimComputer } from "../workspace/computer-for-claim.js";
+import { attachedIn, type RunComputer, runTools, type RunTools } from "../workspace/run-tools.js";
+import { ProjectHostGate } from "./project-host.js";
+import { runProjectCheckpoint } from "./project-checkpoint.js";
+import { reseededLaunchOf, roundWaitMsOf, runnerShown } from "./learning-reseed.js";
 
 /** The image's helper that starts a run's process as its slot's uid (packages/serve/runas). */
 export const RUNAS_HELPER = "/usr/local/bin/agentrun-runas";
@@ -84,9 +113,16 @@ export const RUN_SLOT_FIRST_ENV = "AGENTRUN_RUN_SLOT_FIRST";
 /** The helper's compiled range: slot s runs as uid and gid FIRST_RUN_ID + s. */
 export const FIRST_RUN_ID = 1001;
 export const RUN_SLOTS = 256;
-/** How long a run's process has to end once its loop was told to stop, before the runner ends it. */
+/** How long a run's process has to end once its loop was told to stop, before the runner ends it: its turn's stop and its
+ *  end. A person's stop also gives its tool hosts' release its whole bound and the cut's booking (commandGraceMs). */
 const STOP_GRACE_MS = 30_000;
-/** How long a run's process has to exit once its loop ended. */
+/** How long a person's stop gives the run's process before the runner ends it: the turn's stop and end (STOP_GRACE_MS),
+ *  and after it the tool hosts' release to its bound (`releaseBound`, LoopDeps.releaseBoundMs) and the cut's booking
+ *  (`releaseMargin`, LoopDeps.releaseMarginMs), so a release that never answers is cut, charged and written before the
+ *  process is ended. */
+const commandGraceMs = (releaseBound: number, releaseMargin: number): number => STOP_GRACE_MS + releaseBound + releaseMargin;
+/** How long a run's process has to exit once its loop ended, at the least: a lost create's recovery under way in it ends
+ *  first (run-child.ts), so its exit is given the release's bound when that is longer (LoopDeps.releaseBoundMs). */
 const EXIT_GRACE_MS = 5_000;
 
 /** How this runner's runs are kept apart: each a process of its own, and with the helper each a uid of its own. */
@@ -116,6 +152,11 @@ const execText = (file: string, args: readonly string[], timeoutMs: number): Pro
       resolve({ code: -1, stdout: "", stderr: (error as Error)?.message ?? String(error) });
     }
   });
+
+/** Whether runIsolationOf gives `env` on this host `process` (every run as the runner's own user), told before it is
+ *  asked: `same`, or no helper and not `slot`. A helper that is there but cannot switch refuses the runner instead. */
+export const runsAsOwnUser = (env: NodeJS.ProcessEnv, helper: string = RUNAS_HELPER): boolean =>
+  env[RUN_USER_ENV] === "same" || (!existsSync(helper) && env[RUN_USER_ENV] !== "slot");
 
 /** This host's isolation for `loops` runs at once, by `env` and the helper: the helper's own check that it can switch
  *  (its effective set holds what it needs) decides `uid`; none installed (a local install), `process`; `same`, `process`
@@ -279,113 +320,50 @@ const runParents = (data: string, agentId: string, runId: string): string[] => {
   return [data, join(data, "disk"), join(data, "disk", "agents"), join(data, "disk", "agents", agentDirName(agentId)), dirname(top), join(data, "scratch"), dirname(scratch)];
 };
 
-/** Before the run's process starts on `slot`: its parents traverse-only, its top folders the slot group's (2770), and
- *  what an earlier claim's slot left in them given to this slot (the helper's reown). */
+/** Before the run's process starts on `slot`: its parents traverse-only, the folders its process opens first made (its
+ *  folder, its recordings and its temporary folder, its TMPDIR), and its top folders with everything in them given to the
+ *  slot (the helper's `own <slot>`: the slot's uid, the runner's group, folders 2770). What an earlier claim's slot left,
+ *  and what the server's user placed at this claim, is the slot's with the rest. */
 async function layRunFolders(isolation: Extract<RunIsolation, { kind: "uid" }>, data: string, agentId: string, runId: string, slot: number): Promise<void> {
   for (const parent of runParents(data, agentId, runId)) {
     await mkdir(parent, { recursive: true });
     await chmod(parent, 0o711);
   }
-  const gid = slotId(slot);
-  for (const top of runTops(data, agentId, runId)) {
-    await mkdir(top, { recursive: true });
-    await chown(top, process.getuid!(), gid);
-    await chmod(top, 0o2770);
-    // An earlier claim of this run on another slot left its files that slot's: given to this one, so the run reads and
-    // writes what it wrote before.
-    for (const other of await slotsUnder(top, slot)) {
-      const moved = await execText(isolation.helper, ["reown", String(other), String(slot), top], 120_000);
-      if (moved.code !== 0) throw new Error(`the run's folder could not be given to its slot: ${moved.stderr.trim()}`);
-    }
-    // What the server's user made there (a run's inputs placed at this claim, an earlier run's folders on a volume from
-    // before runs had slots of their own): the slot group's, so the run writes there too.
-    await toSlotGroup(top, gid);
-  }
-  // The folders the run's process opens first, made here in the slot's group (setgid): its folder, its recordings and its
-  // temporary folder (its TMPDIR), each one the server reads through the group as the run writes it.
-  for (const folder of [runFolder(data, agentId, runId), recordingsFolder(data, agentId, runId), join(scratchFolder(data, agentId, runId), "tmp")]) {
-    await mkdir(folder, { recursive: true });
-    const stat = await lstat(folder);
-    if (stat.uid !== process.getuid!()) continue;
-    await chown(folder, process.getuid!(), gid);
-    await chmod(folder, 0o2770);
-  }
-}
-
-/** Every entry under `dir` the server's user owns, given to group `gid` as the helper's reown gives a slot's: a folder
- *  the group's to enter and write (2770), a file's owner bits copied to the group, none for others. The whole tree, a
- *  symlink never followed nor changed (an lstat's). Run while no process of the slot is alive (after its reap), so
- *  nothing it walks is swapped under it. */
-export async function toSlotGroup(dir: string, gid: number): Promise<void> {
-  const me = process.getuid!();
-  const walk = async (at: string): Promise<void> => {
-    let names: string[];
-    try {
-      names = await readdir(at);
-    } catch {
-      return;
-    }
-    for (const name of names) {
-      const path = join(at, name);
-      const stat = await lstat(path).catch(() => undefined);
-      if (!stat || stat.isSymbolicLink()) continue;
-      if (stat.uid === me) {
-        await lchown(path, me, gid);
-        const owner = stat.mode & 0o700;
-        await chmod(path, stat.isDirectory() ? 0o2770 : owner | (owner >> 3));
-      }
-      if (stat.isDirectory()) await walk(path);
-    }
-  };
-  await walk(dir);
-}
-
-/** The other slots that own an entry anywhere under `dir`, as the helper's reown walks it: the whole tree, a symlink
- *  never followed (an lstat's, never a directory). `statOf`: the stat it reads (a test's). */
-export async function slotsUnder(dir: string, slot: number, statOf: (path: string) => Promise<Stats> = lstat): Promise<number[]> {
-  const found = new Set<number>();
-  const look = async (at: string): Promise<void> => {
-    let names: string[];
-    try {
-      names = await readdir(at);
-    } catch {
-      return;
-    }
-    for (const name of names) {
-      const path = join(at, name);
-      const stat = await statOf(path).catch(() => undefined);
-      if (!stat) continue;
-      const other = stat.uid - FIRST_RUN_ID;
-      if (other >= 0 && other < RUN_SLOTS && other !== slot) found.add(other);
-      if (stat.isDirectory()) await look(path);
-    }
-  };
-  await look(dir);
-  return [...found];
+  const tops = runTops(data, agentId, runId);
+  for (const folder of [...tops, runFolder(data, agentId, runId), recordingsFolder(data, agentId, runId), join(scratchFolder(data, agentId, runId), "tmp")]) await mkdir(folder, { recursive: true });
+  const given = await execText(isolation.helper, ["own", String(slot), ...tops], 120_000);
+  if (given.code !== 0) throw new Error(`the run's folders could not be given to its slot: ${given.stderr.trim() || `${isolation.helper} own exited ${given.code}`}`);
 }
 
 /** The host's shared folders a slot's uid can leave a file in, each swept at its reap (/var/lock is /run/lock's link on
  *  Debian, swept as itself where it is a folder of its own). SysV IPC is not swept. */
 const SWEPT = ["/tmp", "/var/tmp", "/dev/shm", "/run/lock", "/var/lock", "/dev/mqueue"] as const;
 
+/** At a claim, before anything of the run is placed: its top folders and everything in them the server's user's again
+ *  (the helper's `own runner`), whoever an earlier claim left them to. Throws, in words, when they could not be. */
+export async function takeBackRunFolders(isolation: Extract<RunIsolation, { kind: "uid" }>, tops: readonly string[]): Promise<void> {
+  const taken = await execText(isolation.helper, ["own", "runner", ...tops], 120_000);
+  if (taken.code !== 0) throw new Error(`the run's folders could not be taken back from the slot an earlier claim left them to: ${taken.stderr.trim() || `${isolation.helper} own exited ${taken.code}`}`);
+}
+
 /** After the run's process ended: every process of the slot's uid killed, its files in the shared temporary folders
- *  removed, what it left in its folders readable and removable by the server's group, and its top folders the server's
- *  own again (0770), which the slot's next run cannot enter. Whether the reap held: the helper kills until no process of
- *  the uid is left, and says so; false when one still is, or the reap could not run (the slot is then never run on
- *  again by this runner). */
+ *  removed, and its top folders with everything in them given back to the server's user (the helper's `own runner`:
+ *  the server's uid and group, folders 2770), which the slot's next run cannot enter. Whether the reap held: the helper
+ *  kills until no process of the uid is left, and says so, and the folders were given back; false when a process still
+ *  is, or either step could not run (the slot is then never run on again by this runner). */
 export async function reapSlot(isolation: Extract<RunIsolation, { kind: "uid" }>, slot: number, tops: readonly string[], log: (line: string) => void): Promise<boolean> {
-  const args = ["reap", String(slot), ...SWEPT.flatMap((dir) => ["--sweep", dir]), ...tops.flatMap((top) => ["--fix", top])];
-  const reaped = await execText(isolation.helper, args, 120_000);
+  const reaped = await execText(isolation.helper, ["reap", String(slot), ...SWEPT.flatMap((dir) => ["--sweep", dir])], 120_000);
   if (reaped.code !== 0) log(`slot ${slot}'s reap said: ${reaped.stderr.trim()}`);
-  for (const top of tops) {
-    try {
-      await chown(top, process.getuid!(), process.getgid!());
-      await chmod(top, 0o770);
-    } catch (error) {
-      if ((error as NodeJS.ErrnoException).code !== "ENOENT") log(`the run's folder ${top} was not given back to the server: ${(error as Error).message}`);
+  // Given back whether or not the reap held: a process of the slot's uid still alive then reaches its folders no more.
+  let back = true;
+  if (tops.length) {
+    const given = await execText(isolation.helper, ["own", "runner", ...tops], 120_000);
+    if (given.code !== 0) {
+      log(`slot ${slot}'s folders were not all given back to the server: ${given.stderr.trim()}`);
+      back = false;
     }
   }
-  return reaped.code === 0;
+  return reaped.code === 0 && back;
 }
 
 /** After a reap that held: the run's scratch folder as a claim's end in the runner's own process leaves it (cli-run-spec.ts
@@ -431,19 +409,6 @@ export function dataOnly(value: unknown, seen = new Set<object>()): unknown {
   }
 }
 
-/** Every string inside `value` cut by `cut`: what the run's process writes, as the runner's redactor would cut it in a
- *  loop of its own (rule three: no secret the runner holds is written). */
-export function cutDeep<T>(value: T, cut: (text: string) => string): T {
-  if (typeof value === "string") return cut(value) as T;
-  if (value === null || typeof value !== "object") return value;
-  if (ArrayBuffer.isView(value) || value instanceof Date || value instanceof RegExp || value instanceof ArrayBuffer) return value;
-  if (Array.isArray(value)) return value.map((item) => cutDeep(item, cut)) as T;
-  if (value instanceof Map) return new Map([...value].map(([k, v]) => [k, cutDeep(v, cut)])) as T;
-  const out: Record<string, unknown> = {};
-  for (const key of Object.keys(value)) Object.defineProperty(out, key, { value: cutDeep((value as Record<string, unknown>)[key], cut), enumerable: true, writable: true, configurable: true });
-  return out as T;
-}
-
 // ---------------------------------------------------------------------------------------------------------------------
 // The store, as the run's process reads it: bound to the claim.
 
@@ -473,27 +438,67 @@ const always: Check = () => true;
  *  its Archil settings (no credential), its MCP hosts and server names, its Claude-login mode and its approvers. */
 const SHARED_SETTINGS: ReadonlySet<string> = new Set(["tool-settings", "archil", "mcp.private_oauth_hosts", "mcp.server_own", "claude_login", "approvers"]);
 
+/** The rows of the claim's own run that its process writes, and removes, itself, each with its string fields (beside the
+ *  claim's epoch): its browser's wait that ended (browser-wait-ended.ts) and its browser's take (browser-hold.ts), each
+ *  the run's process's report of its own browser to the server's reads. No other row is its to write. */
+const ownWrittenSettings = (bound: Bound): ReadonlyMap<string, readonly string[]> => new Map([
+  [waitEndedKey(bound.claim.runId), ["at", "why"]],
+  [browserHoldKey(bound.claim.runId), ["session", "at"]],
+]);
+
+/** The most one of those rows may take, as JSON bytes: a session's tag, a time and a timeline row's words fit many times
+ *  over, and the server parses the row on every read of the run and every Screen poll. */
+const OWN_ROW_MAX_BYTES = 4096;
+
 /** The settings of the claim's own run and agent a run's process may read: its run's Archil disk, SDK record, kept
- *  computer and browser wait, and its agent's Archil disk and promotions. Every other row (another run's or agent's) is
- *  not its to read. */
+ *  computer, browser wait and browser take, and its agent's Archil disk. Every other row (another run's or agent's)
+ *  is not its to read. */
 const ownSettings = (bound: Bound): ReadonlySet<string> => new Set([
   `archil.run.${bound.claim.runId}`,
   `sdk-run:${bound.claim.runId}`,
   keptKeyOf(bound.claim.runId),
-  `browser_wait_ended:${bound.claim.runId}`,
+  ...ownWrittenSettings(bound).keys(),
   `archil.agent.${bound.agentId}`,
-  `learning.promotions.${bound.agentId}`,
 ]);
 
 /** Whether a run's process may read setting `key`. */
 export const settingReadable = (key: unknown, bound: Bound): boolean => typeof key === "string" && (SHARED_SETTINGS.has(key) || ownSettings(bound).has(key));
 const readableSetting: Check = (args, bound) => settingReadable(args[0], bound);
+/** Whether a run's process may remove setting `key`: only its own run's browser rows (ownWrittenSettings), and only one no
+ *  later claim wrote (removeOwnRow, which reads the row). */
+const removableSetting: Check = (args, bound) => typeof args[0] === "string" && ownWrittenSettings(bound).has(args[0]);
+
+/** The remove of one of the claim's own browser rows (removableSetting): a row a later claim of the run wrote stays, as
+ *  a write takes only the claim's own epoch (writableSetting), so a claim still closing never clears the take or the
+ *  ended wait of the claim that holds the run now. The row goes only while it is the one read (Settings.removeIf), so a
+ *  later claim's write that lands between the read and the remove stays too. A key with no row is left as it is. */
+async function removeOwnRow(settings: Pick<Store["settings"], "get" | "removeIf">, key: string, bound: Bound, log: (line: string) => void): Promise<void> {
+  const row = await settings.get(key);
+  if (row === undefined) return;
+  const epoch = typeof row === "object" && row !== null ? (row as { epoch?: unknown }).epoch : undefined;
+  if (typeof epoch === "number" && epoch > bound.claim.epoch) {
+    log(`run ${bound.claim.runId}: its process asked the store for settings.remove of ${key}, which a later claim (epoch ${epoch}) wrote and a run's process may not remove`);
+    throw new ClaimRefused("a run's process may not call the store's settings.remove of a row a later claim wrote");
+  }
+  await settings.removeIf(key, row);
+}
+/** Whether a run's process may write `value` to setting `key`: one of its own run's browser rows, with that row's fields
+ *  alone, each a string, the claim's own epoch, and at most OWN_ROW_MAX_BYTES. A row with a later epoch would be kept by
+ *  every clear of this claim (browser-hold.ts), so a later claim would read a take nobody holds. */
+const writableSetting: Check = ([key, value], bound) => {
+  const fields = typeof key === "string" ? ownWrittenSettings(bound).get(key) : undefined;
+  if (!fields || typeof value !== "object" || value === null || Array.isArray(value)) return false;
+  const row = value as Record<string, unknown>;
+  return Object.keys(row).length === fields.length + 1 && row.epoch === bound.claim.epoch && fields.every((field) => typeof row[field] === "string")
+    && Buffer.byteLength(JSON.stringify(row)) <= OWN_ROW_MAX_BYTES;
+};
 
 /** The store's methods a run's loop calls, each with what binds it to the claim. A method not here is refused, and the
  *  refusal is said on the runner's log. Reads of the claim's run, its launch, its commands and its agent's revisions;
  *  of what was spent beside it (its learning grades, its own audit's shadow run's row and launch, which its cap gates
- *  read); of the agent's own runs (its learning reads its past runs); the server's settings its tools read and the
- *  claim's own rows (settingReadable). Writes only under the claim. */
+ *  read; the replays it started on its own key are summed by its runner, Held.keyedBeside); of the agent's own runs (its
+ *  learning reads its past runs); the server's settings its tools read and the claim's own rows (settingReadable).
+ *  Writes only under the claim. */
 const STORE_CALLS: ReadonlyMap<string, Check> = new Map<string, Check>([
   ["flush", always],
   ["runs.get", ownRunOrShadow],
@@ -511,6 +516,8 @@ const STORE_CALLS: ReadonlyMap<string, Check> = new Map<string, Check>([
   ["agents.revision", always],
   ["agents.revisions", ownAgent],
   ["settings.get", readableSetting],
+  ["settings.put", writableSetting],
+  ["settings.remove", removableSetting],
   // Its rows filtered to the readable ones (storeCall).
   ["settings.all", always],
   ["mcp.pin", ownRun],
@@ -520,6 +527,8 @@ const STORE_CALLS: ReadonlyMap<string, Check> = new Map<string, Check>([
   ["learning.proposals", ownAgent],
   ["learning.list", ownAgent],
   ["learning.get", always],
+  // Its agent's learning at a save (learning-seed.ts layLearningSeed): read only, its agent's alone.
+  ["learning.itemsAt", ownAgent],
   ["computerLedger.book", ownClaim],
   ["computerLedger.list", ownRun],
   ["live.put", ownClaim],
@@ -539,6 +548,7 @@ export async function storeCall(store: object, method: string, args: unknown[], 
     throw new ClaimRefused(`a run's process may not call the store's ${method}${check ? " of another run or agent" : ""}`);
   }
   if (method === "readJournal") return journalRead(store as Store, args);
+  if (method === "settings.remove") return removeOwnRow((store as Store).settings, args[0] as string, bound, log);
   const path = method.split(".");
   let target: unknown = store;
   for (const part of path.slice(0, -1)) target = (target as Record<string, unknown>)[part];
@@ -646,44 +656,107 @@ interface ClaimReads {
   readonly launch: import("../run-launch.js").RunLaunch;
   readonly revision: { readonly kind: string; readonly body: Record<string, unknown> };
   readonly claimed: NodeJS.ProcessEnv;
+  readonly signal?: AbortSignal;
+  /** The runner's presence incarnation (LoopDeps.incarnation): with the claim's runner, who keeps a computer a park pins. */
+  readonly incarnation?: string;
+  /** LoopDeps.handBack: told when the run's ChatGPT renewal is refused because the runner is closing (PlanStopping). */
+  readonly handBack?: () => Promise<void>;
+  /** The Claude login the claim read for this run (staysInRunner), handed down as it was read: none, and a turn-on after
+   *  its claim never moves it onto a login its claim did not check; one, and the runner reads the setting again at the
+   *  run's start (claudeLogin), handing it only when both reads name the same folder. */
+  readonly login: ClaudeAgentLogin | undefined;
 }
 
 /** The email tools a revision may grant. */
 const grantsEmail = (granted: readonly string[]): boolean => granted.some((tool) => tool.startsWith("email_"));
 
+/** The runner's redactor as the host side of a run's process holds it (LoopDeps.redact): its cut, the carry of a value
+ *  into what it cuts from the run's journal, which a token the runner hands the run needs (claudeLogin), and the hold of
+ *  each credential the claim opens, refreshes or mints for the run, which its MCP will not start without (mustHold). */
+export type RunnerCut = HeldRedact;
+
 /** Held (held.ts) for one claim, on the runner: each answer the claim's own, read with the runner's seal key from the
- *  runner's own reads of the claim; every argument from the run's process is checked or ignored. */
-export function heldFor(deps: AdapterSpecDeps & { readonly sealKey: Buffer }, reads: ClaimReads, cut: (text: string) => string, log: (line: string) => void): { held: Held; inputs(): Promise<void>; release(): Promise<void> } {
+ *  runner's own reads of the claim; every argument from the run's process is checked or ignored. `bigs`: the run's pieced
+ *  writes (big-writes.ts), let go at the claim's release and, by the caller, when the run's channel ends. */
+export function heldFor(deps: AdapterSpecDeps & { readonly sealKey: Buffer }, reads: ClaimReads, cut: RunnerCut, log: (line: string) => void, bigs: RunBigWrites = runBigWrites()): { held: Held; inputs(): Promise<void>; release(): Promise<void>; projectEnd?(): Promise<void> } {
   const { claim, run, launch, revision, claimed } = reads;
+  // The plan as the run asks for it: a renewal refused because the runner is closing hands the run back (handingBack).
+  const handed = (plan: PlanReader): PlanReader => (reads.handBack && reads.signal ? handingBack(plan, reads.handBack, reads.signal) : plan);
   const sealKey = deps.sealKey;
   const store = deps.store;
   const granted = ((revision.body as { tools?: unknown }).tools as readonly string[] | undefined) ?? [];
-  const keys = { store, sealKey, env: deps.env };
-  const releases: (() => Promise<void> | void)[] = [];
+  const admitAuxiliary = sourceAuxiliaryAdmitter(store, { data: deps.data, sealKey, env: deps.env, control: { ...deps.mountControl, ...(deps.makeArchilDisk ? { makeDisk: deps.makeArchilDisk } : {}) } });
+  // No hand-back on these readers: a plan they give the run's process is wrapped as it crosses (handed, below).
+  const keys = { store, sealKey, env: deps.env, handBack: undefined, signal: undefined };
+  const releases: (() => Promise<void> | void)[] = [() => bigs.close()];
+  const source = sourceSyncOf(revision.body), placed = launch.sourceProject;
+  const moved = !!source && !!placed && source.id === placed.sourceId && source.project === placed.digest && placed.baselineRevision === run.revisionId;
+  const projectGate = moved ? new ProjectHostGate() : undefined;
+  const projectStop = new AbortController();
+  const projectSignal = reads.signal ? AbortSignal.any([reads.signal, projectStop.signal]) : projectStop.signal;
+  let projectIO: Promise<SourceIOReceipt> | undefined, projectCapture: Promise<ProjectCheckpoint> | undefined;
+  let projectComputer: ClaimComputer | undefined, projectWorkspace: Workspace | undefined, projectMode: 1 | 2 = 1, projectNoExec: string | undefined;
+  let projectFailed = false, projectReleased = false, projectClosing = false, projectCaptureDone = false;
+  let projectRelease: Promise<void> | undefined;
+  let projectCleanup: Promise<unknown> | undefined;
+  const projectOwns = async (settlingAudit = false): Promise<void> => {
+    projectSignal.throwIfAborted();
+    const row = await store.runs.get(claim.runId);
+    // A never-waiting audit journals its Ask/cap as parked before terminalizing under this same claim. Only its
+    // checkpoint may finish from that state; ordinary held calls still require running, and claim identity is exact.
+    const settlingParkedAudit = settlingAudit && launch.audit !== undefined && row?.state === "parked";
+    if (!row || row.agentId !== run.agentId || row.revisionId !== run.revisionId || row.epoch !== claim.epoch || row.runner !== claim.runner || row.state !== "running" && !settlingParkedAudit)
+      throw new ClaimRefused("This project checkpoint no longer holds its original run claim.");
+  };
+  const ownProject = async (settlingAudit = false): Promise<void> => {
+    if (!projectGate) return;
+    await projectOwns(settlingAudit);
+    await (projectIO ??= beginSourceIO(store, run.agentId, "snapshot"));
+  };
+  const projectCall = <T>(work: () => Promise<T>): Promise<T> => projectGate ? projectGate.run(async () => { await ownProject(); return work(); }) : work();
+  const projectWorkSettled = async (): Promise<void> => { await projectCapture; await projectGate?.drain(); };
+  const projectSettled = async (): Promise<void> => { await projectWorkSettled(); await projectCleanup?.catch(() => undefined); };
+  /** Cleanup closes capture admission synchronously. A capture already admitted finishes first; one arriving later
+   *  cannot use resources being relinquished. Cleanup itself remains owned and is awaited by the host's release. */
+  const cleanProject = <T>(work: () => Promise<T>): Promise<T> => {
+    if (!projectGate) return work();
+    if (projectReleased) return Promise.reject(new ClaimRefused("This claim's project resources have already been released."));
+    projectClosing = true; projectGate.close();
+    const previous = projectCleanup;
+    const pending = (async () => { await previous?.catch(() => undefined); await projectWorkSettled(); return work(); })();
+    projectCleanup = pending;
+    void pending.catch(() => { projectFailed = true; });
+    return pending;
+  };
   const fromGitHub = launch.inputOrigin?.kind === "trigger" && launch.inputOrigin.source === "github";
-  const github = () => githubAppAccess(store, sealKey, launch.input, { ...(deps.githubApi ? { api: deps.githubApi } : {}), fromGitHub, ...(launch.repo !== undefined ? { repo: launch.repo } : {}) });
+  // Each credential the claim opens, refreshes or mints here (its MCP's, its GitHub App tokens) joins the runner's redactor.
+  const hold = (values: string[]) => cut.hold(values);
+  const github = () => githubAppAccess(store, sealKey, launch.input, { run: claim.runId, ...(deps.githubApi ? { api: deps.githubApi } : {}), fromGitHub, hold, ...(launch.repo !== undefined ? { repo: launch.repo } : {}) });
+  /** The run's folder as the computer this claim made mounts it (Mode 2), where the claim's MCP files once it is made. */
+  let mountedFolder: Workspace | undefined;
   /** Mode 2's Archil claim, made once for the claim on the runner, its folder the run's. */
   let archil: Promise<Awaited<ReturnType<typeof archilClaim>> | undefined> | undefined;
   const archilOf = () =>
     (archil ??= (async () => {
       const settings = await loadArchilSettings(store, deps.env);
       if (settings === undefined) return undefined;
-      const made = await archilClaim({ settings, keys: store.sealedKeys, sealKey, signal: new AbortController().signal, env: deps.env, mount: { runId: claim.runId, epoch: claim.epoch, ttlMs: MOUNT_TTL_MS, ...(deps.mountControl ?? {}) }, run: { agentId: run.agentId, ...(launch.archilDisk ? { launch: launch.archilDisk } : {}), store }, ...(deps.makeArchilDisk ? { makeDisk: deps.makeArchilDisk } : {}) });
+      const made = await archilClaim({ settings, keys: store.sealedKeys, sealKey, signal: new AbortController().signal, env: deps.env, mount: { runId: claim.runId, epoch: claim.epoch, ttlMs: MOUNT_TTL_MS }, ...(deps.mountControl ? { control: deps.mountControl } : {}), run: { agentId: run.agentId, ...(launch.archilDisk ? { launch: launch.archilDisk } : {}), store }, ...(deps.makeArchilDisk ? { makeDisk: deps.makeArchilDisk } : {}) });
       releases.push(() => made.release());
       return made;
     })());
   /** Whether the claim's run holds a model key of its own now (its launch, as this runner opens it): its process is then
    *  handed none of the server's (claim-secrets.ts keyedAtClaim, held here for the runner's answers). */
   const runKeyed = async () => (await openRunModelKey(keys, claim.runId)) !== undefined;
-  const learningFolder = async () => {
-    const made = await archilOf();
-    return made === undefined ? learningFolderOf(deps.data, run.agentId) : learningWorkspace({ mode: "archil", agentId: run.agentId, archil: made });
-  };
-  /** The learning folder's reader, made once the claim's Archil claim is known (learnedFirst's folder is synchronous). */
-  const folderNow = async () => {
-    const made = await archilOf();
-    return () => (made === undefined ? learningFolderOf(deps.data, run.agentId) : learningWorkspace({ mode: "archil", agentId: run.agentId, archil: made }));
-  };
+  /** Whether the claim's run is held, its model kept from running at its create (hold.refused): it routes no model, so
+   *  whatever its process asks, the runner hands it no model key (keyless, below), answers it keyless, opens it no harness
+   *  key and no MCP, and refuses it a learning step (its learned workflows and its end-of-run step), as its spec asks for
+   *  none of them (adapter-run-spec.ts, cli-run-spec.ts). */
+  const modelRefused = launch.hold?.refused !== undefined;
+  /** Whether the claim's run sends no model key (claim-secrets.ts sendsNoModelKey: a held run as above, any run on a --faux
+   *  runner, a faux-pinned one; `deps.env` is the claim's environment): the runner answers its process no tier's model key.
+   *  A faux run still runs its learned steps on the faux model: only modelRefused refuses them. */
+  const keyless = sendsNoModelKey(launch, deps.env ?? {});
+  const refusedSpend = (): ClaimRefused => new ClaimRefused("a held run its model kept from running asks its runner for no model spend: it routes no model and takes no learning step");
   /** What a learned workflow must never hold, as this runner sees it: every secret it holds (learning-seed.ts). */
   const shown = async () => secretsShown(runnerSecrets(deps.env, await storeSecrets(store, sealKey, deps.data)), { local: true });
   /** The workflows the claim's learned_workflow tool runs, as this runner chose them (held.learnedFirst): what scopes the
@@ -691,11 +764,98 @@ export function heldFor(deps: AdapterSpecDeps & { readonly sealKey: Buffer }, re
   let learnedFlows: readonly LearnedWorkflow[] = [];
   /** The claim's one learned first choice: its promotion's writes are made once, however often the process asks. */
   let chosen: Promise<LearnedFirst> | undefined;
+  /** What the claim's learned first choice queued for its run's end (a check on its own key), run by its end-of-run step. */
+  const atEnd = atRunEnd(log);
   const held: Held = {
+    projectCheckpoint: (...args: [AbortSignal?]) => {
+      if (args.length > 1 || args[0] !== undefined && !(args[0] instanceof AbortSignal)) throw new ClaimRefused("A project checkpoint accepts only its cancellation signal.");
+      if (!projectGate || !placed || !source) throw new ClaimRefused("This claim has no matching placed source project.");
+      if (projectReleased) throw new ClaimRefused("This claim's project resources have already been released.");
+      if (projectCapture) return projectCapture;
+      if (projectClosing) throw new ClaimRefused("This claim's project resources are closing for cleanup.");
+      projectGate.close();
+      const signal = args[0] ? AbortSignal.any([projectSignal, args[0], AbortSignal.timeout(60_000)]) : AbortSignal.any([projectSignal, AbortSignal.timeout(60_000)]);
+      const uncertain = (): ProjectUncertain => ({ version: 1, status: "uncertain", sourceId: source.id, runId: claim.runId, epoch: claim.epoch, reason: "project_not_settled", stage: "drain" });
+      projectCapture = (async () => {
+        let checkpoint: ReturnType<typeof runProjectCheckpoint> | undefined;
+        let tools: RunTools | undefined;
+        let result: ProjectCheckpoint;
+        try {
+          await projectGate.drain();
+          await ownProject(true);
+          signal.throwIfAborted(); await projectOwns(true);
+          if (projectGate.uncertain) throw new ClaimRefused("An earlier project operation has an unresolved outcome.");
+          if (!projectComputer || !projectWorkspace) throw new ClaimRefused("The project's held execution resources are unavailable.");
+          checkpoint = runProjectCheckpoint({ store, agentId: run.agentId, claim, launch, computer: projectComputer, ioHeld: true,
+            tools: { get workspace() { if (!tools) throw new ClaimRefused("Project settlement has not opened its workspace."); return tools.workspace; },
+              settleProject: async (options) => {
+                tools = await runTools(projectWorkspace!, projectComputer!.computer, { mode: projectMode, noExec: projectNoExec, context: BACKGROUND_CONTEXT });
+                return tools.settleProject(options);
+              } },
+            // The settle's sweep asks projectOwns once the project's processes are ended, as the end's does (below).
+            stillHolds: () => projectOwns(true).then(() => true, () => false),
+            workspace: { data: deps.data, sealKey, env: deps.env, control: { ...deps.mountControl, ...(deps.makeArchilDisk ? { makeDisk: deps.makeArchilDisk } : {}) } },
+            secrets: async () => runnerSecrets(deps.env, [...runnerSecrets(claimed), ...await storeSecrets(store, sealKey, deps.data)]),
+          });
+          result = await checkpoint.capture(signal);
+          signal.throwIfAborted(); await projectOwns(true);
+          if (result.status !== "candidate" && result.status !== "discarded" && !checkpoint.refusalSettled()) projectFailed = true;
+        } catch {
+          projectFailed = true;
+          result = checkpoint?.uncertain() ?? uncertain();
+        } finally {
+          // Its scratch swept only while the claim is still this run's, by the run's row (projectOwns), read at the sweep:
+          // a read that fails or refuses leaves it (RunTools.end).
+          try { if (tools) await tools.end({ sweep: () => projectOwns(true).then(() => true, () => false) }); }
+          catch { projectFailed = true; result = { ...uncertain(), reason: "project_capture_failed", stage: "cleanup" }; }
+        }
+        return result;
+      })().finally(() => { projectCaptureDone = true; });
+      return projectCapture;
+    },
     plan: async () => {
       const plan = planOf(claimed);
       if (!plan) return undefined;
-      return { state: plan.state, models: [...plan.models], token: () => plan.token(), refused: (sent: string) => plan.refused(sent), watch: (listener: (tokens: string[]) => void) => plan.watch(listener) };
+      return { state: plan.state, models: [...plan.models], token: handed(plan).token, refused: (sent: string) => plan.refused(sent), watch: (listener: (tokens: string[]) => void) => plan.watch(listener) };
+    },
+    // The claim's own login, as this runner reads the claim (its harness, its place, no model key of its own), whatever
+    // the process names: its access token alone, read again at each ask and renewed here when it must be (near its end, or
+    // refused); never its folder or its refresh token. Each token is carried into the runner's redactor for this run
+    // (redact.ts carry) before it is handed, a renewed one too: model text that repeats it is cut from the run's journal as
+    // the runner writes it (runner.ts fenced), from what it stages and from its rows, as the run's own tool keys are.
+    // This answer is the one decision whether the run goes on the login: none, it does not. A run that sends no model key
+    // (keyless: a held run, any run on a --faux runner, a faux-pinned one) gets none, whatever its claim read, and no read
+    // of the claim's login or the setting for it: the login is a model credential like any key. Any other claim read the
+    // setting (staysInRunner): one that read it off is never put on it, whatever the setting says now; one that read it on
+    // has it read again here, at the start, with the claim's
+    // settings, data folder, harness and place. That read's environment is the claim's (the process's, when the runner was
+    // given none) with a saved gateway laid over it (withSavedGatewayDeps), not always the very one the claim read with;
+    // the difference can only refuse the start, never hand another folder, since the login is handed only when both reads
+    // name the same folder. A turn-off, or a move to another folder, between the claim and the start refuses the start in
+    // LOGIN_CHANGED_SINCE_CLAIM's fixed words (no folder in them), never a start on a login the setting no longer names nor
+    // a fall to a model key the run was not claimed on. Nothing else of the claim is read again. A keyless run, a run with
+    // a model key of its own and a login other than AgentRun's own folder were each decided at the claim (staysInRunner:
+    // no login read for the first two, LOGIN_MACHINE_NEEDS_SERVER_USER for the last), so none reaches here on a login. The
+    // process reads no setting or machine id.
+    claudeLogin: async () => {
+      if (keyless) return undefined;
+      const at = reads.login;
+      if (!at) return undefined;
+      const now = await loginForRun(store.settings, deps.data, deps.env ?? {}, harnessOfBody(launch), launch.place);
+      if (now?.dir !== at.dir) throw new ClaimRefused(LOGIN_CHANGED_SINCE_CLAIM);
+      const carry = cut.carry;
+      if (!carry) throw new ClaimRefused("This runner has no redactor that can cut the login's token from what its run writes, so it hands none.");
+      // Each renewal's outcome on the runner's log, in the server's line (print.ts logLine) under event claude_login:
+      // fixed words, a status and an OAuth error code, never a token.
+      const tokens = loginTokensFor(at, (fields) => log(logLine("claude_login", fields)));
+      return {
+        token: async () => {
+          const token = await tokens.token();
+          carry.call(cut, claim.runId, [token]);
+          return token;
+        },
+        refused: (sent: string) => tokens.refused(sent),
+      };
     },
     signInReadsBack: () => handedSignInReadsBack(store, sealKey, run),
     runSignIn: (resolution) => {
@@ -703,24 +863,43 @@ export function heldFor(deps: AdapterSpecDeps & { readonly sealKey: Buffer }, re
       return runSignIn(store, sealKey, claim, String(resolution), { vendors: vendorsOver(() => claimed, vendorFetch), log });
     },
     verifySignIn: (kept, at) => verifyRunSignIn(store, sealKey, claim, kept, Number(at)),
-    mcp: async (ask) => {
+    // None for a held run its model kept from running: nothing can call it, so no credential of it is opened.
+    mcp: (ask) => projectCall(async () => {
+      if (modelRefused) return undefined;
       const reach = await mcpReachOf(deps);
       const harness = { commit: (change: (tx: unknown) => Promise<unknown>) => change({ appendEntry: async (_conversation: number, entry: unknown) => void (await ask.appendRoot(dataOnly(entry))) }) };
-      const made = await mcpForClaim({ claim, store, sealKey, grants: granted, harness: harness as never, work: () => runFolder(deps.data, run.agentId, claim.runId), launchInput: launch.input, githubAppAccess: () => github(), ...(deps.githubMcpOrigin ? { githubMcpOrigin: deps.githubMcpOrigin } : {}), ...reach });
+      // What the gateway files goes in the run's own files. In Mode 1 that is the run's folder on this machine. In Mode 2
+      // it is the run's disk: through the computer this claim made once it mounts the folder (mountedFolder, the computer
+      // answer's), since the mount holds the disk's write delegation; over the disk's file API when no computer mounts it.
+      // That Workspace is opened at the first answer that files something, not at the claim: a claim whose MCP files
+      // nothing opens none (an open lists the run's folder, and makes it when it is missing). It only writes files over the
+      // disk's file API and runs no command, so it sweeps no exec spill folder, at its open or at its end (sweep: false): it
+      // opens mid-run, beside the archil answer's Workspace, whose commands may still be reading their spill files there.
+      // Opened once, and let go at the claim's release; an open that failed is tried again at the next answer. Its release is
+      // registered here, before any open, so an open still running at the release is ended too, and a filing after it opens
+      // nothing (openedAtUse). work() is read only when a call's answer files something (mcp-gateway.ts textOf, fileResults).
+      const disk = await archilOf();
+      const overTheDisk = disk === undefined ? undefined : openedAtUse(() => openRunWorkspace({ mode: 2, agentId: run.agentId, runId: claim.runId, archil: disk, sweep: false, log }));
+      if (overTheDisk) releases.push(() => overTheDisk.end());
+      const made = await mcpForClaim({ claim, store, sealKey, grants: granted, harness: harness as never, toolSettings: revision.body.toolSettings, work: () => (overTheDisk === undefined ? runFolder(deps.data, run.agentId, claim.runId) : mountedFolder ?? overTheDisk.workspace()), launchInput: launch.input, hold, redact: cut, githubAppAccess: () => github(), ...(deps.githubMcpOrigin ? { githubMcpOrigin: deps.githubMcpOrigin } : {}), ...(deps.composioMcpOrigin ? { composioMcpOrigin: deps.composioMcpOrigin } : {}), ...reach, ...claimMetering(deps, undefined, launch) });
       if (!made) return undefined;
       releases.push(() => made.release());
-      return heldMcpOf(made, cut);
-    },
+      const exposed = heldMcpOf(made, cut);
+      return projectGate ? projectGate.capability(exposed) : exposed;
+    }),
     githubAppAccess: async () => {
       // A run's process mints for one thing alone: its revision's pull-request checkout (pr-checkout.ts), of the pull
       // request its launch's payload names, contents read. Its MCP mints on the runner (mcp above). So the mint handed
       // here makes that token and no other, whatever repository or permissions the process names.
-      if (revision.body.checkout !== "pull_request") return undefined;
-      const pull = githubPullOf(isObject(launch.input) ? launch.input.content : launch.input, { payload: fromGitHub });
+      // A repository checkout's is the repository the run names (its start's repo, else the first https://github.com
+      // URL its owner's words name): the same one repository, contents read.
+      if (revision.body.checkout !== "pull_request" && revision.body.checkout !== "repository") return undefined;
+      const content = isObject(launch.input) ? launch.input.content : launch.input;
+      const pull = revision.body.checkout === "pull_request" ? githubPullOf(content, { payload: fromGitHub }) : launch.repo !== undefined ? { repo: launch.repo } : githubTargetOf(content, { payload: fromGitHub });
       if (!pull) return undefined;
       const access = await github();
       if (!access) return undefined;
-      const bound = { repo: pull.repo, ...(pull.installation !== undefined ? { installation: pull.installation } : {}) };
+      const bound = { repo: pull.repo, ...("installation" in pull && pull.installation !== undefined ? { installation: pull.installation } : {}) };
       const mint: GithubAppAccessAt["mint"] = async (to) => {
         if (to?.repo !== bound.repo || to.installation !== bound.installation) {
           log(`run ${claim.runId}: its process asked for a GitHub token of another repository than its pull request's, which a run's process may not`);
@@ -728,25 +907,37 @@ export function heldFor(deps: AdapterSpecDeps & { readonly sealKey: Buffer }, re
         }
         return access.mint(bound, { contents: "read" });
       };
-      return { api: access.api, target: bound, mint, ...(access.revoke ? { revoke: access.revoke } : {}), ...(access.same ? { same: access.same } : {}) };
+      return { api: access.api, target: bound, mint, ...(access.revoke ? { revoke: access.revoke } : {}), ...(access.same ? { same: access.same } : {}), ...(access.withheld ? { withheld: access.withheld } : {}) };
     },
-    savedModelKeys: async () => {
-      // Only a run whose routes have no revision to scope their keys by: a subagent's tiers, a learning run's grade, an SDK
-      // run's grade. And never for a run that holds a key of its own (its launch's, read now): the server's keys are not
-      // its to spend, whatever its process asks.
-      const reads = granted.includes(SUBAGENT_TOOL) || launch.harness === "learning" || launch.sdk !== undefined;
+    subagentTierKeys: async () => {
+      // A subagent's tiers alone: an agentic run granted the subagent tool routes each tier its revision's modelTiers or
+      // the host's tier variable names, and no other (adapter-run-spec.ts), so its process is handed those tiers' models'
+      // keys (tierModelKeys, the revision's model of a tier over the host's): never a provider's no tier of it reaches, nor
+      // a key for a tier it routes no model on. A replay's or an audit's grade (adapter-run-spec.ts graderRouteOf) routes
+      // the fast tier of that same answer, whose model may be another provider's than its agent's: its process is handed
+      // that tier's model's key alone (through a gateway, the gateway's), none when the revision names agree_on (no
+      // grader). A learning run's grade and an SDK run's compile turn stay in the runner (runsInRunner): their process
+      // never asks, and gets none. And never for a run that holds a key of its own (its launch's, read now): the server's
+      // keys are not its to spend, whatever its process asks; nor for a run that sends no model key (keyless: a held run,
+      // which routes no model and grades nothing, or a faux one, whose model sends none).
+      const subagent = !keyless && revision.kind === "agentic" && granted.includes(SUBAGENT_TOOL);
+      const grades = !keyless && (launch.replay !== undefined || launch.audit !== undefined) && !agreeOnOf(childLearningOf(launch, revision.body))?.length;
+      if (!subagent && !grades) return {};
+      const { tiers, refs } = routedSubagentTiers(revision.body, keys.env ?? {});
       const keyed = await runKeyed();
-      return reads ? stringsOf(keyed ? {} : await savedModelKeys(keys)) : {};
+      return stringsOf(keyed ? {} : await tierModelKeys(keys, subagent ? tiers : tiers.filter((tier) => tier === "fast"), refs));
     },
     tierModelKeys: async (tiers) => {
       // The tiers the claim's learned workflows name (learnedTiers), as this runner chose them (learnedFirst below): a
-      // tier the process names beyond them gets no key, and none before the choice.
+      // tier the process names beyond them gets no key, and none before the choice (a held run its model kept from running
+      // makes none: its learnedFirst is refused), nor to a run that sends no model key (keyless: a faux one's tiers run on
+      // the faux model).
       const asked = new Set((tiers as readonly unknown[]).filter((tier): tier is Tier => typeof tier === "string"));
-      const named = learnsWorkflows(revision.kind, learnedFlows) ? learnedTiers(learnedFlows).filter((tier) => asked.has(tier)) : [];
+      const named = !keyless && learnsWorkflows(revision.kind, learnedFlows) ? learnedTiers(learnedFlows).filter((tier) => asked.has(tier)) : [];
       const keyed = await runKeyed();
       const got = keyed ? {} : await tierModelKeys(keys, named);
       const plan = planOf(got);
-      return { keys: stringsOf(got), ...(plan ? { plan: { state: plan.state, models: [...plan.models], token: () => plan.token(), refused: (sent: string) => plan.refused(sent), watch: (listener: (tokens: string[]) => void) => plan.watch(listener) } } : {}) };
+      return { keys: stringsOf(got), ...(plan ? { plan: { state: plan.state, models: [...plan.models], token: handed(plan).token, refused: (sent: string) => plan.refused(sent), watch: (listener: (tokens: string[]) => void) => plan.watch(listener) } } : {}) };
     },
     // The decision providers the claim's learned workflows' questions name (learnedDecisionKeys), as this runner chose
     // them: of those, the ones the process asks for (its gate's allowed). Any other provider gets no key.
@@ -756,24 +947,35 @@ export function heldFor(deps: AdapterSpecDeps & { readonly sealKey: Buffer }, re
     },
     // The claim's own run's key alone (its launch, as the runner reads it), whatever run the process would name.
     runModelKey: () => openRunModelKey(keys, claim.runId),
-    serverKeyless: () => serverKeyless(keys),
+    // A held run its model kept from running is answered keyless, no saved key read: none of its spend is the server's.
+    serverKeyless: async () => modelRefused || serverKeyless(keys),
     // The zone alone, from the claim's own launch's trigger: the process never reads a trigger's row.
     runZone: () => runZone(store, launch.inputOrigin),
+    // The keys saved for the claim's own harness alone (harness-keys.ts), whatever the process names: none unless that
+    // harness is a plan-billed recipe on this runner's table, and never another harness's. Opened for the recipe file
+    // the process loaded (`digest`), never the one this runner's table read at its start: a file swapped for another
+    // vendor's under the same id since then runs its own binary, and a key bound to the first file never opens for it.
+    // None for a held run its model kept from running: its agent never starts.
+    harnessKeys: async (digest) => {
+      const harness = launch.harness ?? (revision.body as { harness?: string }).harness;
+      const recipe = harness === undefined || modelRefused ? undefined : planRecipeOf(deps.env, harness);
+      return recipe?.keys.length && typeof digest === "string" ? openHarnessKeys(store, sealKey, { ...recipe, digest }) : {};
+    },
     liveViewerPut: (handover) => putLiveViewer(store, sealKey, claim, handover),
     liveViewerDrop: (tag) => dropLiveViewer(store, claim, tag),
     // The claim's own run, whatever the process names: its view on this runner hears the change.
     computerHold: async (change) => heardComputerHold(claim.runId, change, cut),
-    handOn: async (from, id) => {
+    handOn: async (from, id, keyed) => {
       if (from !== claim.runId || typeof id !== "string") return undefined;
       const sealed = await store.runs.launch(from).then((one) => one.sealed ?? null, () => null);
-      const handed = sealed === null ? undefined : openRunMcpAuth(sealKey, from, sealed);
-      return handed && Object.keys(handed).length ? sealRunMcpAuth(sealKey, id, handed) : undefined;
+      return sealed === null ? undefined : sealHandedLaunch(sealKey, from, sealed, id, keyed === true);
     },
+    // The claim's own run's, whatever the process names: its learning_work row and the replays it names are read here.
+    keyedBeside: () => keyedBesideOf(store, claim.runId),
     signInPeek: (resolution) => peekSignIn(store, sealKey, run.agentId, String(resolution)),
     signInForgotten: (resolution) => forgottenSignIns(store, sealKey, run.agentId, String(resolution)),
     emailAccount: async () => (grantsEmail(granted) ? openAccount(store, sealKey) : undefined),
     calendar: async () => (granted.includes(CALENDAR_EVENTS) ? openCalendar(store, sealKey) : undefined),
-    learning: async (method, args) => learningCall(await learningFolder(), method, args),
     install: async (name, signal) => {
       const harness = launch.harness ?? (revision.body as { harness?: string }).harness;
       const entry = harness === undefined ? undefined : harnessOf(deps.env, harness);
@@ -784,22 +986,28 @@ export function heldFor(deps: AdapterSpecDeps & { readonly sealKey: Buffer }, re
       // install from before installs were shared too.
       await shareInstall(installDirOf(deps.data, harness));
     },
-    computer: async (ask: HeldComputerAsk) => {
+    computer: (ask: HeldComputerAsk) => projectCall(async () => {
       const made = await archilOf();
       const mode: 1 | 2 = made === undefined ? 1 : 2;
+      const noExec = noExecRegionOf(made);
       const ws = made === undefined
         ? await openRunWorkspace({ mode: 1, agentId: run.agentId, runId: claim.runId, data: deps.data, log })
         : await openRunWorkspace({ mode: 2, agentId: run.agentId, runId: claim.runId, archil: made, log });
       const say = typeof ask.say === "function" ? ask.say : undefined;
+      const computeLedger = heldComputeLedger(ask.compute);
       const got = await deps.computerForClaim(
-        { runId: claim.runId, epoch: claim.epoch, claim, agentId: run.agentId, revisionId: run.revisionId, place: launch.place } as never,
+        { runId: claim.runId, epoch: claim.epoch, claim, agentId: run.agentId, revisionId: run.revisionId, place: launch.place, ...(reads.incarnation ? { holder: { runner: claim.runner, incarnation: reads.incarnation } } : {}) } as never,
         store,
         {
-          ...deps.computerDeps, mode, workspace: ws.workspace, sealKey,
+          ...deps.computerDeps, mode, noExec, workspace: ws.workspace, sealKey,
           recordings: { folder: recordingsFolder(deps.data, run.agentId, claim.runId), say: (words: string) => say?.(cut(words)) },
           hadComputer: async () => (await ask.hadComputer()) === true,
+          // The run's ledger, in its process: the claim's computers' time metered on it, priced by this runner's settings.
+          ...(computeLedger ? { compute: { ledger: computeLedger, env: deps.env ?? {} } } : {}),
+          ...(typeof ask.stopRun === "function" ? { stopRun: async (words: string) => void (await ask.stopRun!(String(words))) } : {}),
+          ...(typeof ask.turnedOff === "string" ? { turnedOff: ask.turnedOff } : {}),
           ...(ask.signal instanceof AbortSignal ? { signal: ask.signal } : {}),
-          ...(made ? { revokeMount: () => made.revoke(), inheritMount: () => made.inherit() } : {}),
+          ...(made ? { revokeMount: () => made.revoke(), inheritMount: () => made.inherit(), mountDisk: () => made.disk.id } : {}),
           ...(typeof ask.onImageWait === "function" ? { onImageWait: ask.onImageWait } : {}),
           ...(typeof ask.onStarting === "function" ? { onStarting: ask.onStarting } : {}),
           ...(typeof ask.onConnected === "function" ? { onConnected: ask.onConnected } : {}),
@@ -807,20 +1015,42 @@ export function heldFor(deps: AdapterSpecDeps & { readonly sealKey: Buffer }, re
         } as never,
       );
       releases.push(() => ws.end());
+      // A Mode 2 computer that mounts the run's folder holds the disk's write delegation: what the claim's MCP files then
+      // goes through it, attached here as the run's process attaches it. A failed attach leaves the MCP on the disk's file
+      // API, which says in its answer that the file could not be saved.
+      if (mode === 2) mountedFolder = await attachedIn(ws.workspace, (got as { computer?: RunComputer } | undefined)?.computer, ask.signal instanceof AbortSignal ? ask.signal : undefined).catch((error: unknown) => {
+        log(`the run's folder could not be attached for the MCP's files: ${(error as Error)?.message ?? String(error)}`);
+        return undefined;
+      });
       // The computer let go by this runner at the claim's release too, before its folder: a process that crashed or broke
       // its channel never calls its release. Idempotent with the process's own release and with its park (which keeps it).
       const claimed = got as { release?: (why?: "ended") => Promise<void> } | undefined;
       if (typeof claimed?.release === "function") releases.push(() => claimed.release!("ended"));
+      if (projectGate) {
+        projectComputer = got as ClaimComputer; projectWorkspace = ws.workspace; projectMode = mode; projectNoExec = noExec;
+        const { syncProject: _sync, ...exposed } = got as ClaimComputer;
+        return { ...exposed, ...(exposed.computer ? { computer: projectGate.capability(exposed.computer) } : {}),
+          release: (...args: Parameters<ClaimComputer["release"]>) => cleanProject(() => exposed.release(...args)),
+          ...(exposed.park ? { park: (...args: Parameters<NonNullable<ClaimComputer["park"]>>) => cleanProject(() => exposed.park!(...args)) } : {}),
+          // The park's keep written ahead of it lands the folder's delta first, so it waits for the project's work as the
+          // park does.
+          ...(exposed.keepRow ? { keepRow: () => cleanProject(() => exposed.keepRow!()) } : {}) };
+      }
       return got;
-    },
-    archil: async () => {
+    }),
+    archil: () => projectCall(async () => {
       const made = await archilOf();
       if (made === undefined) return undefined;
       const ws = await openRunWorkspace({ mode: 2, agentId: run.agentId, runId: claim.runId, archil: made, log });
       releases.push(() => ws.end());
-      return { workspace: ws.workspace, revoke: () => made.revoke(), inherit: async () => made.inherit(), release: async () => {} };
-    },
+      // A write bigger than the channel's frame is pulled in pieces and written here, on this Workspace (big-writes.ts).
+      return { workspace: projectGate ? projectGate.capability(ws.workspace) : ws.workspace, pieces: projectGate ? projectGate.capability(bigs.pieces(ws.workspace)) : bigs.pieces(ws.workspace),
+        revoke: () => cleanProject(() => made.revoke()), inherit: () => projectCall(async () => made.inherit()), release: async () => {} };
+    }),
     endOfRun: async (input) => {
+      // None for a held run its model kept from running: its spec builds no end-of-run step, and its runner reads no saved
+      // key and starts no audit for one, whatever its process asks.
+      if (modelRefused) throw refusedSpend();
       // The step as the run's spec builds it in a runner (adapter-run-spec.ts), over the runner's reads of the claim: what
       // the run must never learn is every secret this runner holds, the keys its claim handed it, every secret the server
       // keeps sealed and its sign-in's pointers, none of which the run's process is given.
@@ -828,18 +1058,18 @@ export function heldFor(deps: AdapterSpecDeps & { readonly sealKey: Buffer }, re
       // compares its answer with the other one through its grader, handed in by the run's process (runner/compare-end.ts).
       // This runner reads both answers and the learning ledger, which no run's process may.
       if (launch.replay || launch.audit) {
-        const compare = compareEndOfRun(launch, { store, folder: await folderNow(), log, redact: cut });
+        const compare = compareEndOfRun(launch, { store, log, redact: cut });
         const grade = input.grade;
         const rows = compare && grade && typeof input.grader === "string"
-          ? await compare({ runId: claim.runId, agentId: run.agentId, claim, outcome: input.outcome === "failed" ? "failed" : "completed", ...(input.cut === undefined ? {} : { cut: "faulted" as const }), grader: input.grader, grade: (request) => grade(request), ask: input.ask, signal: input.signal })
+          ? await compare({ runId: claim.runId, agentId: run.agentId, claim, outcome: input.outcome === "failed" ? "failed" : "completed", ...(input.cut === undefined ? {} : { cut: "faulted" as const }), grader: input.grader, ...(input.graderOwn === true ? { graderOwn: true } : {}), grade: (request) => grade(request), ask: input.ask, signal: input.signal })
           : undefined;
         return rows?.compared ? { also: [], compared: dataOnly(rows.compared) as Compared } : undefined;
       }
-      const made = await archilOf();
       // The audit's spend, skipped as the run's spec skips it (claim-secrets.ts claimSpendOff): over the claim's own key.
-      const spendOff = await claimSpendOff(keys, await claimModelKey(keys, claim.runId));
+      const runKey = await claimModelKey(keys, claim.runId);
+      const spendOff = await claimSpendOff(keys, runKey);
       // The audit's start after the step (audit.ts withAudit) is this runner's too: it reads the run's journal and writes
-      // the ledger and a run.
+      // the ledger and a run, and starts what the claim queued for the run's end first.
       const step = withAudit(learningEndOfRun(launch, {
         store,
         data: deps.data,
@@ -849,8 +1079,7 @@ export function heldFor(deps: AdapterSpecDeps & { readonly sealKey: Buffer }, re
         stored: () => storeSecrets(store, sealKey, deps.data),
         log,
         decisionProviders: async () => decisionProvidersIn({ ...(deps.env ?? {}), ...(await hostDecisionKeys(keys, DECISION_PROVIDER_KEYS)) }),
-        learningFolder: made === undefined ? (agentId: string) => learningFolderOf(deps.data, agentId) : (agentId: string) => learningWorkspace({ mode: "archil", agentId, archil: made }),
-      }), { store, agentId: run.agentId, revisionId: run.revisionId, context: BACKGROUND_CONTEXT, folder: await folderNow(), shown, log, sealKey, spendOff, launch, redact: cut });
+      }), { store, agentId: run.agentId, revisionId: run.revisionId, context: BACKGROUND_CONTEXT, shown, log, sealKey, spendOff, keyed: keyedNow(runKey), atEnd, launch, redact: cut, admitAuxiliary });
       if (!step) return undefined;
       // keptOf is the run's process's, asked over the channel: read once, for the round learningEndOfRun reads (the
       // round after the newest the run kept), before the step reads it at once.
@@ -871,16 +1100,17 @@ export function heldFor(deps: AdapterSpecDeps & { readonly sealKey: Buffer }, re
       });
       return rows === undefined ? undefined : { also: dataOnly(rows.also ?? []) as AlsoRow[] };
     },
-    learnedFirst: (ask) => (chosen ??= (async () => {
+    // None for a held run its model kept from running: it settles no audit, starts no replay run and serves no workflow.
+    learnedFirst: (ask) => (modelRefused ? Promise.reject(refusedSpend()) : chosen ??= (async () => {
       // The workflows the claim's seed lays, read by this runner at the launch's seed (learning-seed.ts workflowsAt), as
       // the process's lay chose them: none where its lay laid none (`laid` false: a read that failed, a seed with no
       // workflows).
       const start = learningStartOf(launch);
-      const folder = await folderNow();
-      const laid = ask?.laid === true && start && !seedFailed(start) && !start.noWorkflows ?await workflowsAt({ folder, shown }, start.seed).catch(() => []) : [];
-      const spendOff = await claimSpendOff(keys, await claimModelKey(keys, claim.runId));
+      const laid = ask?.laid === true && start && !seedFailed(start) && !start.noWorkflows ? await workflowsAt({ store, agentId: run.agentId, shown }, start.seed).catch(() => []) : [];
+      const runKey = await claimModelKey(keys, claim.runId);
+      const spendOff = await claimSpendOff(keys, runKey);
       const outputSchema = (revision.body as { outputSchema?: unknown }).outputSchema;
-      const got = await learnedFirst({ store, sealKey, agentId: run.agentId, runId: claim.runId, revisionId: run.revisionId, kind: revision.kind, ...(outputSchema !== undefined ? { outputSchema } : {}), launch, context: BACKGROUND_CONTEXT, log, folder, shown, spendOff }, laid);
+      const got = await learnedFirst({ store, sealKey, agentId: run.agentId, runId: claim.runId, revisionId: run.revisionId, kind: revision.kind, ...(outputSchema !== undefined ? { outputSchema } : {}), launch, context: BACKGROUND_CONTEXT, log, shown, spendOff, keyed: keyedNow(runKey), atEnd, admitAuxiliary }, laid);
       learnedFlows = got.workflows;
       return cutDeep(dataOnly(got) as LearnedFirst, cut);
     })()),
@@ -893,7 +1123,7 @@ export function heldFor(deps: AdapterSpecDeps & { readonly sealKey: Buffer }, re
   };
   return {
     held,
-    inputs: async () => {
+    inputs: () => projectCall(async () => {
       // The run's uploads and its opening message (uploads.ts placeRunInputs), placed by this runner before the run's
       // process starts: their hold is the server's alone.
       const made = await archilOf();
@@ -901,61 +1131,28 @@ export function heldFor(deps: AdapterSpecDeps & { readonly sealKey: Buffer }, re
         ? await openRunWorkspace({ mode: 1, agentId: run.agentId, runId: claim.runId, data: deps.data, log })
         : await openRunWorkspace({ mode: 2, agentId: run.agentId, runId: claim.runId, archil: made, log });
       try {
-        await placeRunInputs(deps.data, claim.runId, ws.workspace, launch.files ?? [], messageText(launch.input));
+        await placeRunInputs(deps.data, claim.runId, ws.workspace, filesToCopy(launch), messageText(launch.input));
       } finally {
         await ws.end();
       }
-    },
-    release: async () => {
-      for (const release of releases.reverse()) await Promise.resolve(release()).catch((error: unknown) => log(`run ${claim.runId}: a release on its runner failed: ${(error as Error)?.message ?? error}`));
-    },
+    }),
+    release: () => projectRelease ??= (async () => {
+      projectReleased = true; projectGate?.close();
+      await projectSettled();
+      let failed = false;
+      for (const release of releases.reverse()) await Promise.resolve(release()).catch((error: unknown) => { failed = true; log(`run ${claim.runId}: a release on its runner failed: ${(error as Error)?.message ?? error}`); });
+      if (projectIO && !failed && !projectFailed && !projectGate?.uncertain && !projectSignal.aborted) await (await projectIO).settled();
+    })(),
+    ...(projectGate ? { projectEnd: async () => {
+      if (projectCapture && !projectCaptureDone) projectStop.abort(new Error("The project host is ending."));
+      projectReleased = true;
+      projectGate.close(); await projectSettled();
+    } } : {}),
   };
 }
 
 /** `env`'s string values. */
 const stringsOf = (env: NodeJS.ProcessEnv): Record<string, string> => Object.fromEntries(Object.getOwnPropertyNames(env).flatMap((name) => (typeof env[name] === "string" ? [[name, env[name]!]] : [])));
-
-/** The learning-script ops a run's process may run (learn/folder.ts): its reads alone. The folder's writers (the
- *  end-of-run step's check, the learning run's merge, a repair) are the runner's. */
-const LEARNING_OPS = new Set(["read", "show", "has", "log", "diff", "status"]);
-
-/** A call of the learning folder a run's process asks (Held.learning), on the runner's own Workspace of the claim's
- *  agent's folder: reads pass, and the learning script runs its reads, with the script's own environment (the script
- *  laid by the runner as the folder's own); nothing the process asks writes there. */
-export async function learningCall(folder: { readonly workspace: Workspace; end(): Promise<void> }, method: string, args: readonly unknown[]): Promise<unknown> {
-  const ws = folder.workspace;
-  try {
-    switch (method) {
-      case "read":
-        return await ws.read(String(args[0]), args[1] as never);
-      case "stat":
-        return dataOnly(await ws.stat(String(args[0])));
-      case "list":
-        return dataOnly(await ws.list(String(args[0])));
-      case "grep":
-        return dataOnly(await ws.grep(String(args[0]), args[1] as never));
-      case "write":
-        // The learning script laid as learn/folder.ts lays it (ensureScript, before a script run): the runner's own text.
-        if (args[0] === LEARNING_SCRIPT.file()) return await LEARNING_SCRIPT.ensure(ws);
-        throw new ClaimRefused(`a run's process may not write ${JSON.stringify(args[0])} in its learning folder`);
-      case "append":
-      case "remove":
-      case "mkdir":
-        throw new ClaimRefused(`a run's process may not ${method} ${JSON.stringify(args[0])} in its learning folder`);
-      case "exec": {
-        const argv = args[0] as unknown[];
-        const options = (args[1] ?? {}) as { stdin?: unknown };
-        if (!Array.isArray(argv) || argv[0] !== "sh" || argv[1] !== LEARNING_SCRIPT.file() || !LEARNING_OPS.has(String(argv[2])) || !argv.every((part) => typeof part === "string")) throw new ClaimRefused("a run's process runs no program in its learning folder but its learning script");
-        await LEARNING_SCRIPT.ensure(ws);
-        return dataOnly(await ws.exec(argv as string[], { env: LEARNING_SCRIPT.env(), timeoutMs: LEARNING_SCRIPT.timeoutMs(), ...(options.stdin instanceof Uint8Array ? { stdin: options.stdin } : {}) }));
-      }
-      default:
-        throw new ClaimRefused(`a run's learning folder has no ${method} in its process`);
-    }
-  } finally {
-    await folder.end().catch(() => undefined);
-  }
-}
 
 // ---------------------------------------------------------------------------------------------------------------------
 // The run's process.
@@ -967,6 +1164,9 @@ export interface ChildLoopsOptions {
   readonly log: (line: string) => void;
   /** The program a run's process starts with (default this Node and dist/runner/run-child.js under dist/secrets.js). */
   readonly argv?: readonly string[];
+  /** The runs' GenAI tracing: this runner's (otel/tracer.ts), from its OTEL_* env, by default. A run's process posts its
+   *  trace's calls here (tracePosts) and exports nothing itself. A test gives its own, over an in-memory exporter. */
+  readonly tracing?: Promise<GenAiTracing | undefined>;
 }
 
 /** The node and module a run's process starts with. */
@@ -974,35 +1174,68 @@ export const childArgv = (): string[] => [process.execPath, "--import", new URL(
 
 /** Whether a run stays in its runner's process rather than one of its own: one that runs no agent's code or tool here.
  *  A built-in learning run (its launch names harness "learning"): its grade is one ask through the runner's model route,
- *  and its one write is the merge into the agent's learning folder, which no run's process may write. An SDK backend
+ *  and its one write is the merge into the agent's learning, which no run's process may write. An SDK backend
  *  run (launch.sdk): its agent runs in the caller's application, and its loop here reads the evidence it posts and closes
- *  its inbox. A native run (launch.native): its agent is the source machine's own sign-in, reached through the server's
+ *  its inbox. A CLI capture (launch.cli_learning) likewise only receives source evidence and serves owner corrections.
+ *  A native run (launch.native): its agent is the source machine's own sign-in, reached through the server's
  *  connectors, whose rows are the server's. */
-export const runsInRunner = (harness: string, launch: Pick<RunLaunch, "sdk" | "native">): boolean => harness === "learning" || Boolean(launch.sdk) || Boolean(launch.native);
+export const runsInRunner = (harness: string, launch: Pick<RunLaunch, "sdk" | "native" | "cli_learning">): boolean => harness === "learning" || Boolean(launch.sdk) || Boolean(launch.native) || Boolean(launch.cli_learning);
 
-/** The words a run on Claude Code's login on this machine is refused in where each run is a user of its own. */
-export const LOGIN_NEEDS_SERVER_USER = `A run on Claude Code's login on this machine needs runs under the server's own user, and this runner runs each run as a user of its own: set ${RUN_USER_ENV}=same, or give the run a model_key.`;
+/** The words a run on this machine's own Claude Code login (the `machine` place: claude-login.ts machineFolder, ~/.claude
+ *  or the server's CLAUDE_CONFIG_DIR) is refused in where each run is a user of its own: only AgentRun's own login folder
+ *  is handed to such a run, as its access token. */
+export const LOGIN_MACHINE_NEEDS_SERVER_USER = `A run on this machine's own Claude Code login (~/.claude, or the CLAUDE_CONFIG_DIR AgentRun was started with) needs runs under the server's own user, and this runner runs each run as a user of its own: switch to AgentRun's own login folder under Settings → Model keys, set ${RUN_USER_ENV}=same, or give the run a model_key.`;
+/** The words a run on the login is refused in where each run is a user of its own while runner `other`, on the same data
+ *  folder, runs its runs on the login in its own process, whose CLI renews the login in that folder itself. */
+export const loginRunnerInProcessWords = (other: string): string =>
+  `This runner runs each run as a user of its own, and runner ${other} on the same data folder runs Claude Code's login runs in its own process, whose CLI renews that login itself: stop ${other}, set ${RUN_USER_ENV}=same on this runner too, or give the run a model_key.`;
+/** The words a run on a harness recipe is refused in where each run is a user of its own (harness-table.ts recipeHarness). */
+export const RECIPE_NEEDS_SERVER_USER = `A run on a harness recipe needs runs under the server's own user, since its install, its check and its owner's sign-in are that user's alone, and this runner runs each run as a user of its own: set ${RUN_USER_ENV}=same on this runner.`;
+export { RECIPE_SIGN_IN_PERSON_ONLY } from "./harness-loops.js";
 
 /** Whether run `runId` stays in its runner's process: runsInRunner's, and a workflow run on a server with a documents
  *  directory (launch.documents), whose reads and writes (a pdf_pages call's pages) are rooted in a folder the server's
  *  user holds and no slot's user is given; its nodes run the server's own tools alone, no agent's code. A run on Claude
- *  Code's login on this machine (claude-login.ts loginForRun) needs the login in the server's own folder, which its CLI
- *  reads and refreshes: where runs are the runner's own user (`process`) it stays in the runner; where each run is a user
- *  of its own (`uid`) it is refused at its claim (ClaimRefused, the run failed in words naming the setting), never run as
- *  the server's user. A run its caller handed a model key (model_key) runs on that key and never on the login
- *  (cli-run-spec.ts), so it is a process of its own like any other. */
-export async function staysInRunner(deps: Pick<AdapterSpecDeps, "store" | "data" | "env" | "sealKey">, harness: string, launch: RunLaunch, runId: string, isolation: RunIsolation): Promise<boolean> {
-  if (runsInRunner(harness, launch)) return true;
+ *  Code's login on this machine (claude-login.ts loginForRun), where runs are the runner's own user (`process`), stays in
+ *  the runner, its CLI on the login's folder. Where each run is a user of its own (`uid`), a run on AgentRun's own login
+ *  folder is a process of its own handed the login's access token alone (held.ts claudeLogin, claude-login-token.ts),
+ *  never the folder; it is refused at its claim (ClaimRefused, in words) on this machine's own login (machineFolder), and
+ *  while a `process` runner on the same data folder is live (its CLI renews the folder's login itself). A run its caller
+ *  handed a model key (model_key) runs on that key and never on the login (cli-run-spec.ts), so it is a process of its
+ *  own like any other. A run that is a process of its own is handed the login this claim read (`login`, ClaimReads): a
+ *  claim that read it off is never put on it, so a turn-on landing after it never puts the run on a login whose refusals
+ *  here it was never checked against; a claim that read it on has its runner read the setting again at the start
+ *  (heldFor claudeLogin), and is refused there, in fixed words, when that read names none or another folder. A run that
+ *  sends no model key (sendsNoModelKey) reads no login at its claim: it is never handed one, so never refused for one. */
+export type ClaimPlace = { readonly stays: true } | { readonly stays: false; readonly login: ClaudeAgentLogin | undefined };
+export async function staysInRunner(deps: Pick<AdapterSpecDeps, "store" | "data" | "env" | "sealKey">, harness: string, launch: RunLaunch, runId: string, isolation: RunIsolation): Promise<ClaimPlace> {
+  // A recipe's harness reads its install, its check's note and its owner's sign-in, each the server user's alone: never
+  // opened to a slot's user (the sign-in least of all), so where each run is a user of its own it is refused here. And a
+  // plan-billed one's run that no person started (a schedule's, a trigger's) never runs on its owner's sign-in: only on
+  // keys saved for its harness.
+  if (isolation.kind === "uid" && recipeHarness(deps.env ?? {}, harness)) throw new ClaimRefused(RECIPE_NEEDS_SERVER_USER);
+  await refuseRecipeTriggerRun(deps, harness, launch);
+  if (runsInRunner(harness, launch)) return STAYS;
   if (launch.documents !== undefined) {
     const run = await deps.store.runs.get(runId);
     const revision = run ? await deps.store.agents.revision(run.revisionId) : undefined;
-    if (revision && isWorkflowRevision(revision)) return true;
+    if (revision && isWorkflowRevision(revision)) return STAYS;
   }
-  if ((await loginForRun(deps.store.settings, deps.data, deps.env ?? {}, harness, launch.place)) === undefined) return false;
-  if ((await openRunModelKey({ store: deps.store, sealKey: deps.sealKey }, runId)) !== undefined) return false;
-  if (isolation.kind === "uid") throw new ClaimRefused(LOGIN_NEEDS_SERVER_USER);
-  return true;
+  // A run that sends no model key (claim-secrets.ts sendsNoModelKey) is handed no login (heldFor claudeLogin), so its claim
+  // reads none: it is never refused for a login it would never be handed. A held run its model kept from running holds its
+  // computer so, whatever login this machine has on.
+  if (sendsNoModelKey(launch, deps.env ?? {})) return OFF_LOGIN;
+  const login = await loginForRun(deps.store.settings, deps.data, deps.env ?? {}, harness, launch.place);
+  if (login === undefined) return OFF_LOGIN;
+  if ((await openRunModelKey({ store: deps.store, sealKey: deps.sealKey }, runId)) !== undefined) return OFF_LOGIN;
+  if (isolation.kind !== "uid") return STAYS;
+  if (!agentRunLogin(login, deps.data)) throw new ClaimRefused(LOGIN_MACHINE_NEEDS_SERVER_USER);
+  const other = await loginRunnerInProcess(deps.data, deps.store.runners);
+  if (other !== undefined) throw new ClaimRefused(loginRunnerInProcessWords(other));
+  return { stays: false, login };
 }
+const STAYS: ClaimPlace = { stays: true };
+const OFF_LOGIN: ClaimPlace = { stays: false, login: undefined };
 
 /** The runner's loop factory where each run is a process of its own: a ChildLoop per claim, but for a run that stays in
  *  the runner (staysInRunner). */
@@ -1010,11 +1243,17 @@ export function childLoops(options: ChildLoopsOptions): LoopFactory {
   // Each slot locked on the data directory too: another runner on it whose range overlaps this one's never runs a run
   // on a slot this one holds.
   const slots = options.isolation.kind === "uid" ? new Slots(options.isolation.first, options.isolation.slots, slotLocks(options.deps.data)) : undefined;
-  const own: LoopFactory = (loopDeps) => childLoop(options, slots, loopDeps);
   const here = resolveRunnerLoop(options.deps);
   return createDispatchLoop({
-    launchOf: (runId) => options.deps.store.runs.launch(runId),
-    resolve: async (harness, launch, runId) => ((await staysInRunner(options.deps, harness, launch, runId, options.isolation)) ? here(harness, launch, runId) : own),
+    // A run started while its agent's learning round was open reads its seed again first, here in its runner, before
+    // its process reads its launch (learning-reseed.ts).
+    launchOf: reseededLaunchOf({ store: options.deps.store, data: options.deps.data, shown: runnerShown(options.deps), log: options.log, waitMs: roundWaitMsOf(options.deps.env) }),
+    resolve: async (harness, launch, runId) => {
+      const place = await staysInRunner(options.deps, harness, launch, runId, options.isolation);
+      if (place.stays) return here(harness, launch, runId);
+      const own: LoopFactory = (loopDeps) => childLoop(options, slots, loopDeps, place.login);
+      return own;
+    },
   });
 }
 
@@ -1028,6 +1267,22 @@ function withGatewayKey(claimed: NodeJS.ProcessEnv, key: string): NodeJS.Process
   return out;
 }
 
+/** The run's ledger a run's process handed with its ask for its computer (HeldComputerAsk.compute), as the runner's meter
+ *  books on it (compute-cost.ts ComputeLedger): its admit, settle and pause called across the channel, and `judges` read
+ *  here at once, false until the process says its cap can judge (`judged`), and false for good when its spec's build
+ *  failed, as the process's own reads it. None when the process handed none, or what it handed is not one. */
+export function heldComputeLedger(given: unknown): ComputeLedger | undefined {
+  const handed = given as { paid?: { admit?: unknown; settle?: unknown }; pause?: unknown; judged?: unknown } | null | undefined;
+  if (!handed || typeof handed !== "object" || !handed.paid || typeof handed.paid.admit !== "function" || typeof handed.paid.settle !== "function" || typeof handed.judged !== "function") return undefined;
+  const paid = handed.paid as PaidBooking;
+  const pause = typeof handed.pause === "function" ? (handed.pause as (refusal: Refusal) => Promise<void>) : undefined;
+  let judges = false;
+  void Promise.resolve()
+    .then(() => (handed.judged as () => Promise<void>)())
+    .then(() => (judges = true), () => undefined);
+  return { paid: { admit: (request) => paid.admit(request), settle: (id, usd, options) => paid.settle(id, usd, options) }, ...(pause ? { pause: (refusal: Refusal) => pause(refusal) } : {}), judges: () => judges };
+}
+
 /** The environment a run's process starts with: the runner's run environment's plain values (runEnv: its secrets are
  *  not enumerable, so none is here), no key-shaped name, and where its keys come from. */
 function childEnv(base: NodeJS.ProcessEnv, keys: Buffer, extra: Record<string, string>): NodeJS.ProcessEnv {
@@ -1038,9 +1293,21 @@ function childEnv(base: NodeJS.ProcessEnv, keys: Buffer, extra: Record<string, s
   return { ...env, ...extra, [SECRETS_FD_ENV]: "3", [SECRETS_LEN_ENV]: String(keys.length) };
 }
 
-function childLoop(options: ChildLoopsOptions, slots: Slots | undefined, loopDeps: LoopDeps): Loop {
+/** The runner's side of a run's channel over `socket`. Each call of the run's process runs inside the ledger of the tool
+ *  call it was made in (paid-calls.ts). web_save's slots are `gate`, this runner's one (save-slots.ts); the channel's end
+ *  (the run's end, or its process gone) gives back every slot the run held or waited for, and lets go of every pieced write
+ *  of the run's `bigs` (big-writes.ts), held or waiting. `maxFrame`: the channel's (a test's), default MAX_FRAME. */
+export function runChannel(socket: Duplex, onClose: (why: Error) => void, gate: SaveSlots = SERVER_SLOTS, more: { readonly bigs?: RunBigWrites; readonly maxFrame?: number } = {}): Channel {
+  let saves: (() => void) | undefined;
+  const channel = new Channel(socket, { onClose: (why) => { onClose(why); saves?.(); more.bigs?.close(); }, within: withinCarried, ...(more.maxFrame ? { maxFrame: more.maxFrame } : {}) });
+  saves = exposeSaveSlots(channel, gate);
+  return channel;
+}
+
+/** `login`: the Claude login this run's claim read (staysInRunner), the one its runner hands the run (ClaimReads). */
+export function childLoop(options: ChildLoopsOptions, slots: Slots | undefined, loopDeps: LoopDeps, login: ClaudeAgentLogin | undefined): Loop {
+  const cut: RunnerCut = mustHold(loopDeps.redact, "A run's own process's loop");
   const { deps, isolation } = options;
-  const cut: (text: string) => string = loopDeps.redact ?? ((text) => text);
   const log = (line: string) => options.log(cut(line));
   let channel: Channel | undefined;
   let child: ChildProcess | undefined;
@@ -1069,7 +1336,8 @@ function childLoop(options: ChildLoopsOptions, slots: Slots | undefined, loopDep
    *  a slot, the slot reaped. */
   const end = async (slot: number | undefined, tops: readonly string[]): Promise<boolean> => {
     let timer: NodeJS.Timeout | undefined;
-    const gone = exited ? Promise.race([exited, new Promise((resolve) => (timer = setTimeout(resolve, EXIT_GRACE_MS)))]) : Promise.resolve();
+    const grace = Math.max(EXIT_GRACE_MS, loopDeps.releaseBoundMs ?? releaseBoundMs());
+    const gone = exited ? Promise.race([exited, new Promise((resolve) => (timer = setTimeout(resolve, grace)))]) : Promise.resolve();
     channel?.close();
     await gone;
     clearTimeout(timer);
@@ -1088,10 +1356,14 @@ function childLoop(options: ChildLoopsOptions, slots: Slots | undefined, loopDep
   };
   return {
     start(claim) {
+      // However its start ends, a throw before its process is up among them (a store read, the server's settings, its
+      // keys), a command or stop handed over waits no longer: it finds no channel and says so.
       return (started ??= (async (): Promise<LoopEnd> => {
         const runRow = await deps.store.runs.get(claim.runId);
         if (!runRow) throw new Error(`run ${claim.runId}: its row is gone from the store`);
-        const launch = readLaunchBody((await deps.store.runs.launch(claim.runId)).body);
+        // The launch as this run runs it: on a named disk, with nothing learned on another disk (launchOnItsDisk).
+        const read = readLaunchBody((await deps.store.runs.launch(claim.runId)).body);
+        const launch = read && launchOnItsDisk(read);
         if (!launch) throw new Error(`run ${claim.runId}: its launch record could not be read as a launch`);
         const revisionRow = await deps.store.agents.revision(runRow.revisionId);
         if (!revisionRow) throw new Error(`run ${claim.runId}: its revision ${runRow.revisionId} is gone from the store`);
@@ -1100,22 +1372,34 @@ function childLoop(options: ChildLoopsOptions, slots: Slots | undefined, loopDep
         // in this process has it laid (harness-loops.ts): the run's process reads no store row of it and holds no seal key.
         const claimDeps = await withSavedGatewayDeps(deps);
         const claimEnv = claimDeps.env ?? {};
+        // Refuse before taking a slot: even a slot's final reap normalizes modes in its run folders.
+        if (launch.sourceProject && isolation.kind === "uid" && !await loadArchilSettings(deps.store, claimEnv)) {
+          ready();
+          throw new ClaimRefused("project_mode_fidelity: This runner rewrites local project file permissions for per-user isolation. A moved project needs a destination that preserves its original permissions.");
+        }
         const savedGateway = savedGatewayIn(claimEnv);
-        // The run's own keys: those its claim opens (claim-secrets.ts), the one list its loop in this process read.
-        const claimed = await claimSecrets({ store: deps.store, sealKey: deps.sealKey, env: claimEnv }, revisionRow as never, launch);
-        // With them, its revision's own model's (a launch pinned at its start to another model, a --faux start's, is still
-        // handed its agent's model's key, as a run's own process was handed it before: run-secrets.ts secretsFor).
-        const ofRevision = await claimSecrets({ store: deps.store, sealKey: deps.sealKey, env: claimEnv }, revisionRow as never, { ...(launch.plane ? { plane: launch.plane } : {}) });
+        // The run's own keys: those its claim opens (claim-secrets.ts), the one list its loop in this process read. Its model
+        // keys are its pinned model's (claimSecrets scopes them by the launch's model), the one its route sends: never the
+        // host's default's now, where its revision names no model and a key saved since moved that default. On a --faux
+        // runner, or pinned to the faux model, a run sends no model key (claim-secrets.ts sendsNoModelKey): its process is
+        // handed none, not even its revision's model's.
+        // Its keys are its capped plane's (harness-loops.ts underServerCeilings), as the run's own loop reads that plane: a
+        // run kept on Parallel and claimed after the server set kernel or native is handed no Parallel key.
+        const capped = await underServerCeilings(claimDeps, launch, revisionRow as never);
+        const claimed = await claimSecrets({ store: deps.store, sealKey: deps.sealKey, env: claimEnv, redact: loopDeps.redact, handBack: loopDeps.handBack, signal: loopDeps.signal }, revisionRow as never, capped, claim.runId);
         // A run that holds a model key of its own (model_key, its launch's) spends that key alone: its process is handed
-        // none of the server's model keys, as its spec drops them from its tools' (claim-secrets.ts withoutModelKeys).
+        // none of the server's model keys, as its spec drops them from its tools' (claim-secrets.ts withoutModelKeys). Read
+        // over the claim's environment, so a run on a --faux runner, or held, never has that key read for it.
         // Copies: the runner's own reads (heldFor's `claimed`: what the run's learning must never keep) stay whole.
-        const keyed = (await openRunModelKey({ store: deps.store, sealKey: deps.sealKey }, claim.runId)) !== undefined;
-        const toProcess = keyed ? [withoutModelKeys({ ...claimed }), withoutModelKeys({ ...ofRevision })] : [claimed, ofRevision];
+        const keyed = (await openRunModelKey({ store: deps.store, sealKey: deps.sealKey, env: claimEnv }, claim.runId)) !== undefined;
+        const toProcess = keyed ? withoutModelKeys({ ...claimed }) : claimed;
         // The saved gateway's key, kept off the claim's tool keys (claimSecrets), is handed for the run's model routes alone,
         // read as the server's model keys are (savedModelKeys, over the claim's environment the gateway was laid over), as a
-        // run in this process reads it from its environment by name; none to a run that brings its own key.
-        const gatewayKey = savedGateway ? (keyed ? {} : await savedModelKeys({ store: deps.store, sealKey: deps.sealKey, env: claimEnv }))[GATEWAY_KEY_ENV] || undefined : undefined;
-        const handed = (name: string): string | undefined => (name === GATEWAY_KEY_ENV && savedGateway ? gatewayKey : toProcess.map((from) => from[name]).find((value): value is string => typeof value === "string" && value !== ""));
+        // run in this process reads it from its environment by name; none to a run that brings its own key, and none to a
+        // run whose model sends no key (sendsNoModelKey: a held run its model kept from running, any run on a --faux runner,
+        // a faux-pinned one).
+        const gatewayKey = savedGateway && !sendsNoModelKey(launch, claimEnv) ? (keyed ? {} : await savedModelKeys({ store: deps.store, sealKey: deps.sealKey, env: claimEnv }))[GATEWAY_KEY_ENV] || undefined : undefined;
+        const handed = (name: string): string | undefined => (name === GATEWAY_KEY_ENV && savedGateway ? gatewayKey : toProcess[name] || undefined);
         const keys = encode(SECRET_NAMES.flatMap((name) => {
           const value = handed(name);
           return value === undefined ? [] : [[name, value] as const];
@@ -1138,10 +1422,25 @@ function childLoop(options: ChildLoopsOptions, slots: Slots | undefined, loopDep
         }
         if (isolation.kind === "uid" && slot !== undefined) hold = new SlotHold(slot, isolation.helper, log);
         const tops = runTops(deps.data, runRow.agentId, claim.runId);
-        const heldSide = heldFor({ ...deps, env: claimEnv }, { claim, run: runRow, launch, revision, claimed: gatewayKey ? withGatewayKey(claimed, gatewayKey) : claimed }, cut, log);
+        // The run's pieced writes (big-writes.ts): let go when its channel ends, or at the claim's release.
+        const bigs = runBigWrites();
+        const heldSide = heldFor({ ...deps, env: claimEnv }, { claim, run: runRow, launch, revision, claimed: gatewayKey ? withGatewayKey(claimed, gatewayKey) : claimed, signal: loopDeps.signal, login, ...(loopDeps.incarnation ? { incarnation: loopDeps.incarnation } : {}), ...(loopDeps.handBack ? { handBack: loopDeps.handBack } : {}) }, cut, log, bigs);
+        // The run's trace: its process posts each call of it (tracer.ts postedTracing), and this runner's tracing makes the
+        // spans and exports them in the background. No exporter, flush or OTLP setting is ever the process's, so neither
+        // its exit nor this claim's release waits on a collector. Made inside the claim's cleanup, so nothing it waits on
+        // can keep the slot.
+        let traced: ReturnType<typeof tracePosts> | undefined;
         try {
+          const tracing = await (options.tracing ?? genAiTracing()).catch(() => undefined);
+          // Its agent is the one this runner reads from the store, never one the process posts; a read that fails is the
+          // agent's id alone (agentOfRun).
+          traced = tracing ? tracePosts(tracing, claim.runId, cut, await agentOfRun(deps.store.agents, runRow.agentId)) : undefined;
           let extra: Record<string, string> = {};
           let argv = [...(options.argv ?? childArgv())];
+          // A claim that resumes a run whose last runner ended before giving its folders back finds them its last slot's,
+          // perhaps shut (a run's own chmod 700): taken back first, so the inputs and folders below are laid as the
+          // server's, then given to this slot.
+          if (isolation.kind === "uid" && slot !== undefined) await takeBackRunFolders(isolation, tops);
           // The run's uploads and opening message, placed by the runner before its process starts (their hold is the
           // server's alone), then given to the slot with its folders.
           await heldSide.inputs();
@@ -1153,7 +1452,8 @@ function childLoop(options: ChildLoopsOptions, slots: Slots | undefined, loopDep
             argv = [isolation.helper, "run", String(slot), "--keep-fd", "3", "--keep-fd", "4", "--", ...argv];
           }
           // The saved gateway's address and models go as plain variables (childEnv), and its mark says they are the saved one.
-          const env = childEnv(claimEnv, keys, savedGateway ? { ...extra, [SAVED_GATEWAY_ENV]: "1" } : extra);
+          // The server's keyless holds now (web-holds.ts), so the run's Web starts with them: hold data alone.
+          const env = childEnv(claimEnv, keys, { ...extra, ...holdsEnv(), ...(savedGateway ? { [SAVED_GATEWAY_ENV]: "1" } : {}) });
           const [program, ...rest] = argv;
           child = spawn(program!, rest, { stdio: ["ignore", "inherit", "inherit", "pipe", "pipe"], env, detached: true });
           exited = new Promise((resolve) => {
@@ -1169,11 +1469,12 @@ function childLoop(options: ChildLoopsOptions, slots: Slots | undefined, loopDep
           keyPipe.end(keys);
           const socket = child.stdio[4] as Socket;
           let broke: Error | undefined;
-          // Each call of the run's process runs inside the ledger of the tool call it was made in (paid-calls.ts).
-          channel = new Channel(socket, { onClose: (why) => void (broke ??= why), within: withinCarried });
+          channel = runChannel(socket, (why) => void (broke ??= why), SERVER_SLOTS, { bigs });
           const bound: Bound = { claim, agentId: runRow.agentId, revisionId: runRow.revisionId };
           channel.expose("store", (method, args) => storeCall(deps.store, method, args, bound, log));
           channel.expose("journal", journalTarget(loopDeps.journal(claim), cut));
+          const posts = traced;
+          if (posts) channel.expose("trace", (method, args) => posts.post(method, args));
           channel.expose("held", (method, args) => {
             // Its own members alone: a name of Object's prototype (constructor, toString) is no call of Held.
             const fn = Object.hasOwn(heldSide.held, method) ? (heldSide.held as unknown as Record<string, (...a: unknown[]) => unknown>)[method] : undefined;
@@ -1188,12 +1489,18 @@ function childLoop(options: ChildLoopsOptions, slots: Slots | undefined, loopDep
                 return loopDeps.delivered;
               case "deliverNow":
                 return loopDeps.deliverNow?.();
+              case "refuse":
+                return loopDeps.refuse?.(Number(args[0]), String(args[1]));
+              case "stillHolds":
+                return (await loopDeps.stillHolds?.()) === true;
               case "live":
                 latest = (args[0] ?? undefined) as HeldState | undefined;
                 keeps = args[1] === true;
                 return undefined;
               case "log":
                 return void log(String(args[0]));
+              case "webHold":
+                return void noteHold(args[0]);
               default:
                 throw new ClaimRefused(`the runner has no ${method} for a run`);
             }
@@ -1201,11 +1508,19 @@ function childLoop(options: ChildLoopsOptions, slots: Slots | undefined, loopDep
           loopDeps.live?.(() => latest);
           const reach = await mcpReachOf(deps);
           const init = {
-            claim, data: deps.data, signal: loopDeps.signal, where: deps.store.where,
+            claim, data: deps.data, signal: loopDeps.signal, where: deps.store.where, ...(traced ? { traced: true } : {}),
+            // A learning child's deadline, its abort posted across (run-channel.ts) to the process's request gate.
+            ...(loopDeps.pastDeadline ? { pastDeadline: loopDeps.pastDeadline } : {}),
+            // The plane its keys were chosen by (`capped`): the process runs its tools on it, never on a later read of the
+            // server's settings, which may have moved since.
+            ...(capped.plane ? { plane: capped.plane } : {}),
             ...(reach.loopback ? { mcpLoopback: true, mcpOwn: reach.own ?? [] } : {}),
             ...(deps.githubApi ? { githubApi: deps.githubApi } : {}),
             ...(deps.githubWeb ? { githubWeb: deps.githubWeb } : {}),
             ...(deps.githubMcpOrigin ? { githubMcpOrigin: deps.githubMcpOrigin } : {}),
+            ...(deps.composioMcpOrigin ? { composioMcpOrigin: deps.composioMcpOrigin } : {}),
+            ...(loopDeps.releaseBoundMs === undefined ? {} : { releaseBoundMs: loopDeps.releaseBoundMs }),
+            ...(loopDeps.releaseMarginMs === undefined ? {} : { releaseMarginMs: loopDeps.releaseMarginMs }),
           };
           const ended = channel.call("loop", "start", [init]) as Promise<LoopEnd>;
           // From here a command or a stop goes to the run's process, after its start on the channel.
@@ -1224,6 +1539,9 @@ function childLoop(options: ChildLoopsOptions, slots: Slots | undefined, loopDep
           }
         } finally {
           ready();
+          // A process gone before it ended its trace: its spans end with the claim (after its own end, a no-op).
+          await traced?.end("run-error");
+          await heldSide.projectEnd?.();
           const reaped = await end(slot, tops).catch((error: unknown) => {
             log(`run ${claim.runId}: its process's end failed: ${(error as Error)?.message ?? error}`);
             return false;
@@ -1236,7 +1554,7 @@ function childLoop(options: ChildLoopsOptions, slots: Slots | undefined, loopDep
           await hold?.settle();
           await letGo(slot, reaped, claim.runId);
         }
-      })());
+      })().finally(() => ready()));
     },
     async command(command: Command): Promise<CommandOutcome> {
       // A row handed over before the run's process is up waits for it (never `later`: an approve that comes as the claim
@@ -1251,8 +1569,12 @@ function childLoop(options: ChildLoopsOptions, slots: Slots | undefined, loopDep
       if (!started) return;
       await up;
       if (!channel || channel.closed) return;
-      const told = channel.call("loop", "stop", [reason]).catch(() => undefined);
-      const grace = reason.kind === "command" ? STOP_GRACE_MS : STOP_GRACE_MS / 3;
+      // A stop says when the runner's close cuts the release (LoopDeps.releaseBy), once it is closing; a shutdown's grace
+      // runs to that cut and the margin its booking takes, when that is later than its own.
+      const releaseBy = loopDeps.releaseBy?.();
+      const told = channel.call("loop", "stop", releaseBy === undefined ? [reason] : [reason, releaseBy]).catch(() => undefined);
+      const margin = loopDeps.releaseMarginMs ?? RELEASE_MARGIN_MS;
+      const grace = reason.kind === "command" ? commandGraceMs(loopDeps.releaseBoundMs ?? releaseBoundMs(), margin) : Math.max(STOP_GRACE_MS / 3, releaseBy === undefined ? 0 : releaseBy - Date.now() + margin);
       let timer: NodeJS.Timeout | undefined;
       const late = await Promise.race([told.then(() => false), new Promise<boolean>((resolve) => (timer = setTimeout(() => resolve(true), grace)))]);
       clearTimeout(timer);
@@ -1262,6 +1584,12 @@ function childLoop(options: ChildLoopsOptions, slots: Slots | undefined, loopDep
     },
     keepsComputer(reason: StopReason): boolean {
       return reason.kind === "command" && reason.cancel !== true && keeps;
+    },
+    closing(): void {
+      // The close's cut of the release, to the run's process: a loop a person's stop already stops gets no shutdown stop.
+      const releaseBy = loopDeps.releaseBy?.();
+      if (releaseBy === undefined || !started) return;
+      void up.then(() => (channel && !channel.closed ? channel.call("loop", "closing", [releaseBy]) : undefined)).catch(() => undefined);
     },
   };
 }

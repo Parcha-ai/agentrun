@@ -7,8 +7,9 @@ import { placeIssues } from "./place.js";
 import { computerIssues, settingConflict } from "./computer-setting.js";
 import { settingsIssues } from "./tool-plane.js";
 import { APPROVALS } from "./approvals.js";
-import { schemaCheck } from "./answer-json.js";
+import { carriedProblem, schemaCheck, X_CARRIED } from "./answer-json.js";
 import { learningSettingIssue } from "./learning-setting.js";
+import { UUIDV7, uuidv7Ms } from "./ids.js";
 
 export const ID = /^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$/;
 /** An inline agent's source or kind in its external reference (POST /runs): no colon, which the reference's key splits on. */
@@ -24,11 +25,25 @@ export const IDEMPOTENCY_TTL_S = 86_400;
 export const stable = (value: unknown): string =>
   Array.isArray(value) ? `[${value.map(stable).join(",")}]` : isObject(value) ? `{${Object.keys(value).sort().map((k) => `${JSON.stringify(k)}:${stable(value[k])}`).join(",")}}` : JSON.stringify(value);
 
-export const DEFINITION_FIELDS = ["id", "version", "name", "description", "instructions", "workflow", "model", "model_tiers", "thinking", "harness", "place", "computer", "learning", "skills", "tools", "tool_settings", "approvals", "max_cost_usd", "input_schema", "output_schema", "checkout", "native", "sdk"];
+/** How far ahead of this server's clock a caller's run id may be (RunCreate `run_id`): a host's clock a little ahead of
+ *  this one's still reserves ids, and an id far ahead never sorts after every run started later. */
+export const RUN_ID_AHEAD_MS = 5 * 60_000;
+
+/** A run create's `run_id` (POST /agents/{agent_id}/runs, POST /runs): absent, or a lowercase UUIDv7 whose time is any
+ *  time before `now` or at most RUN_ID_AHEAD_MS after it. No lower bound: a run reserved long before its launch (one that
+ *  waited on its owner's spend cap) still takes its id. */
+export function runIdIssues(value: unknown, now: number): InputIssue[] {
+  if (value === undefined) return [];
+  if (typeof value !== "string" || !UUIDV7.test(value)) return [{ field: "run_id", reason: "wrong_type", message: "run_id is a UUIDv7 in lowercase hex (8-4-4-4-12, version 7, variant 10), the id the run is made under" }];
+  if (uuidv7Ms(value) > now + RUN_ID_AHEAD_MS) return [{ field: "run_id", reason: "invalid", message: `run_id's time is ${new Date(uuidv7Ms(value)).toISOString()}, more than ${RUN_ID_AHEAD_MS / 60_000} minutes after this server's clock: mint it when the run is asked for` }];
+  return [];
+}
+
+export const DEFINITION_FIELDS = ["id", "version", "name", "description", "instructions", "workflow", "model", "model_tiers", "thinking", "harness", "place", "computer", "learning", "skills", "tools", "tool_settings", "approvals", "max_cost_usd", "max_requests", "input_schema", "output_schema", "checkout", "native", "sdk", "cli_learning"];
 /** What an agentic definition may ask the server to check out in each run's folder before its first turn
  *  (runner/pr-checkout.ts): `pull_request`, the pull request the run's GitHub event names, at its head, read-only, in
  *  `repo/`; `none` clears it on an edit. */
-export const CHECKOUTS = ["pull_request", "none"] as const;
+export const CHECKOUTS = ["pull_request", "repository", "none"] as const;
 /** The most bytes an agent's output_schema takes, as JSON. */
 export const MAX_OUTPUT_SCHEMA_BYTES = 64 * 1024;
 /** The most bytes an agent's input_schema takes, as JSON. */
@@ -114,7 +129,7 @@ export function definitionIssues(definition: unknown, { at = "definition", creat
       if (wrong) out.push(issue(`${at}.learning`, "wrong_type", wrong));
     }
   }
-  // An agentic revision's structured answer: the JSON Schema its final answer's last fenced json block meets, read into a
+  // An agentic revision's structured answer: the JSON Schema its final answer's json block (jsonBlockOf) meets, read into a
   // completed run's result.output (answer-json.ts structuredAnswer). A workflow's output is its workflow's own.
   if (d.output_schema !== undefined) {
     if (d.workflow !== undefined) out.push(issue(`${at}.output_schema`, "not_allowed", "A workflow revision keeps no output_schema: its run's output is its workflow's.", `Remove ${at}.output_schema.`));
@@ -123,6 +138,9 @@ export function definitionIssues(definition: unknown, { at = "definition", creat
     else {
       const compiled = schemaCheck(d.output_schema);
       if ("why" in compiled) out.push(issue(`${at}.output_schema`, "bad_format", `${at}.output_schema ${compiled.why}`));
+      // The fields a trigger's next run is handed when the whole answer is too large (answer-json.ts X_CARRIED).
+      const carried = carriedProblem(d.output_schema);
+      if (carried) out.push(issue(`${at}.output_schema.${X_CARRIED}`, "bad_format", `${at}.output_schema.${X_CARRIED} ${carried}`, `Make ${X_CARRIED} a list of unique names from ${at}.output_schema.properties, or remove it.`));
     }
   }
   // An agentic revision's typed input: the JSON Schema each run's input meets (inputSchemaOf, the schema in force). A
@@ -147,10 +165,12 @@ export function definitionIssues(definition: unknown, { at = "definition", creat
   if (d.max_cost_usd !== undefined) {
     if (!(typeof d.max_cost_usd === "number" && Number.isFinite(d.max_cost_usd) && d.max_cost_usd >= 0)) out.push(issue(`${at}.max_cost_usd`, "wrong_type", `${at}.max_cost_usd is a number of at least 0, in US dollars: above 0 sets the agent's default cap, 0 clears it`));
   }
+  // The agent's limit on each run's free-model requests: see DefinitionInput.max_requests (openapi.ts).
+  if (d.max_requests !== undefined && !(typeof d.max_requests === "number" && Number.isSafeInteger(d.max_requests) && d.max_requests >= 0)) out.push(issue(`${at}.max_requests`, "wrong_type", `${at}.max_requests is a whole number of at least 0: above 0 sets the most requests on free models each run makes (the server's own limit holds when it is lower), 0 clears it`));
   // The server's checkout before each run's first turn: kept by an edit that leaves it out, cleared by `none`.
   if (d.checkout !== undefined) {
     if (d.workflow !== undefined) out.push(issue(`${at}.checkout`, "not_allowed", "A workflow revision keeps no checkout: only an agentic run starts in a checkout.", `Remove ${at}.checkout.`));
-    else if (!(CHECKOUTS as readonly unknown[]).includes(d.checkout)) out.push(issue(`${at}.checkout`, "not_an_option", `${at}.checkout is one of ${CHECKOUTS.join(", ")}: pull_request checks out the pull request the run's GitHub event names, at its head, in repo/ before the first turn; none clears it`));
+    else if (!(CHECKOUTS as readonly unknown[]).includes(d.checkout)) out.push(issue(`${at}.checkout`, "not_an_option", `${at}.checkout is one of ${CHECKOUTS.join(", ")}: pull_request checks out the pull request the run's GitHub event names, at its head, in repo/ before the first turn; repository checks out the head of the default branch of the repository the run names (https://github.com/<owner>/<repo> in its first message, or its start's repo); none clears it`));
   }
   return out;
 }
@@ -211,24 +231,134 @@ export function inputSchemaIssues(schema: unknown, at = "definition.input_schema
   const content = isObject(schema.properties) ? schema.properties.content : undefined;
   if (content !== undefined && !(isObject(content) && content.type === "string")) return [issue(`${at}.properties.content`, "bad_format", `${at}.properties.content is {type: "string"}: content is reserved for the run's message`)];
   const compiled = schemaCheck(schema);
-  return "why" in compiled ? [issue(at, "bad_format", `${at} ${compiled.why}`)] : [];
+  if ("why" in compiled) return [issue(at, "bad_format", `${at} ${compiled.why}`)];
+  // What a run's start checks, checked here: the schema in force, and its own fields' schema (X_OWN_FIELDS), whose
+  // propertyNames sees the schema's $defs and definitions alone. A reference that names anything else compiles to a
+  // schema that refuses every name, so every run that gives a field of its own would be refused.
+  const inForce = inputSchemaOf(schema);
+  const forced = schemaCheck(inForce);
+  if ("why" in forced) return [issue(at, "bad_format", `${at} ${forced.why}`)];
+  const own = ownFieldsSchema(inForce);
+  if (own === undefined) return [];
+  const names = `${at}.propertyNames`;
+  const said = `${names} is checked against the input's own fields beside the schema's $defs and definitions alone:`;
+  const lost = unresolvedRefs(own.propertyNames, own);
+  if (lost !== undefined) return [issue(names, "bad_format", `${said} its $ref ${JSON.stringify(lost)} names nothing there`, `Move what ${lost} names under ${at}.$defs and refer to it as #/$defs/<name>.`)];
+  const ownCompiled = schemaCheck(own);
+  return "why" in ownCompiled ? [issue(names, "bad_format", `${said} ${ownCompiled.why}`)] : [];
+}
+
+/** The schema inputIssues checks an input's own fields against, content left out (X_OWN_FIELDS): the schema in force's
+ *  maxProperties and propertyNames, beside what a reference in them may name: its definitions, its id and its dialect.
+ *  Undefined when it has neither. */
+function ownFieldsSchema(inForce: Json): Json | undefined {
+  const own = inForce[X_OWN_FIELDS];
+  if (!isObject(own)) return undefined;
+  const targets = Object.fromEntries(Object.entries(inForce).filter(([key]) => key === "definitions" || (key.startsWith("$") && key !== "$ref")));
+  return { ...targets, type: "object", ...own };
+}
+
+/** The schemas a schema holds, by the keywords that hold one (a single schema, a list of them or a map of them); an
+ *  annotation's value (`examples`, `default`, `const`, `enum`, an extension's own data) is data, never a schema. */
+const ONE_SCHEMA = ["not", "if", "then", "else", "items", "additionalItems", "contains", "additionalProperties", "propertyNames", "unevaluatedItems", "unevaluatedProperties", "contentSchema"];
+const SCHEMA_LISTS = ["allOf", "anyOf", "oneOf", "prefixItems", "items"];
+const SCHEMA_MAPS = ["properties", "patternProperties", "$defs", "definitions", "dependentSchemas", "dependencies"];
+function subschemas(schema: Record<string, unknown>): unknown[] {
+  const held: unknown[] = [];
+  for (const key of ONE_SCHEMA) if (isObject(schema[key])) held.push(schema[key]);
+  for (const key of SCHEMA_LISTS) if (Array.isArray(schema[key])) held.push(...(schema[key] as unknown[]));
+  for (const key of SCHEMA_MAPS) if (isObject(schema[key])) held.push(...Object.values(schema[key] as Record<string, unknown>));
+  return held;
+}
+
+/** The subschemas that apply to an instance where `schema` does: all of them but its definitions (`$defs`,
+ *  `definitions`), which apply only where a reference names them. */
+const applied = (schema: Record<string, unknown>): unknown[] => {
+  const { $defs: _defs, definitions: _definitions, ...rest } = schema;
+  return subschemas(rest);
+};
+
+/** The first `$ref` that `node` reaches and that names nothing in `doc` (undefined when each one names something): a
+ *  JSON Pointer (`#/...`) that `doc` has no value at, an anchor (`#name`) no `$anchor` or `$dynamicAnchor` in it
+ *  declares, or any other reference when no `$id` in it could give that reference a target. The compiler takes such a
+ *  reference as the schema `false`. A reference that names something is followed into its target (once each: a cycle
+ *  ends), so a target that refers on to something the doc lacks is found too. Only schemas are read, by the keywords
+ *  that hold them (subschemas); a definition is reached only through a reference that names it, so one nothing names
+ *  is never checked (applied). A part under an `$id` of its own is left to the compiler: its references resolve
+ *  against that id. */
+function unresolvedRefs(node: unknown, doc: Json): string | undefined {
+  const anchors = new Map<string, unknown>();
+  let ids = false;
+  const scan = (value: unknown): void => {
+    if (!isObject(value)) return;
+    for (const key of ["$anchor", "$dynamicAnchor"]) if (typeof value[key] === "string") anchors.set(value[key] as string, value);
+    if (typeof value.$id === "string") ids = true;
+    subschemas(value).forEach(scan);
+  };
+  scan(doc);
+  const at = (pointer: string): { found: boolean; value?: unknown } => {
+    let here: unknown = doc;
+    for (const raw of pointer.split("/").slice(1)) {
+      const part = decodeURIComponent(raw).replace(/~1/g, "/").replace(/~0/g, "~");
+      if (Array.isArray(here) && /^(0|[1-9]\d*)$/.test(part) && Number(part) < here.length) here = here[Number(part)];
+      else if (isObject(here) && Object.hasOwn(here, part)) here = here[part];
+      else return { found: false };
+    }
+    return { found: true, value: here };
+  };
+  /** What `ref` names: found, with its target when this doc holds it (none for a reference an `$id` resolves). */
+  const target = (ref: string): { found: boolean; value?: unknown } => {
+    if (!ref.startsWith("#")) return { found: ids };
+    const fragment = ref.slice(1);
+    if (fragment === "") return { found: true, value: doc };
+    if (fragment.startsWith("/")) return at(fragment);
+    return anchors.has(fragment) ? { found: true, value: anchors.get(fragment) } : { found: false };
+  };
+  const seen = new Set<unknown>();
+  const walk = (value: unknown): string | undefined => {
+    if (!isObject(value) || typeof value.$id === "string" || seen.has(value)) return undefined;
+    seen.add(value);
+    if (typeof value.$ref === "string") {
+      const named = target(value.$ref);
+      if (!named.found) return value.$ref;
+      const lost = walk(named.value);
+      if (lost !== undefined) return lost;
+    }
+    for (const item of applied(value)) { const lost = walk(item); if (lost !== undefined) return lost; }
+    return undefined;
+  };
+  return walk(node);
 }
 
 /**
  * The input schema in force for an agentic revision whose definition has `schema` (none: DEFAULT_INPUT_SCHEMA). `content`
- * is always taken, as text: a run's message, which a follow-up and a trigger's line add to. It stays required when the
- * schema requires nothing else, as an agent with no schema requires it.
+ * is always taken, as text: a run's message, which a follow-up and a trigger's line add to. It is required when the
+ * schema has no field of its own, as an agent with no schema requires it. A schema whose own fields are all optional
+ * (a template's `pr_number`, given by hand and left out of a trigger's runs) leaves `required` empty: a run gives
+ * content or one of those fields, which inputIssues checks, so an input that says nothing is still refused. Neither the
+ * schema's maxProperties nor its propertyNames counts content (X_OWN_FIELDS).
  */
 export function inputSchemaOf(schema: unknown): Json {
   if (!isObject(schema)) return DEFAULT_INPUT_SCHEMA;
   const properties = isObject(schema.properties) ? schema.properties : {};
   const required = Array.isArray(schema.required) ? schema.required.filter((key): key is string => typeof key === "string") : [];
+  const ownOptional = required.length === 0 && Object.keys(properties).some((key) => key !== "content");
+  const { maxProperties, propertyNames, ...rest } = schema;
+  const own: Json = { ...(maxProperties === undefined ? {} : { maxProperties }), ...(propertyNames === undefined ? {} : { propertyNames }) };
   return {
-    ...schema,
+    ...rest,
     properties: { ...properties, content: properties.content ?? { type: "string" } },
-    required: required.some((key) => key !== "content") ? required : [...new Set([...required, "content"])],
+    required: required.some((key) => key !== "content") || ownOptional ? required : [...new Set([...required, "content"])],
+    ...(Object.keys(own).length ? { [X_OWN_FIELDS]: own } : {}),
   };
 }
+
+/**
+ * Where the schema in force keeps its schema's maxProperties and propertyNames (inputSchemaOf), which count and name the
+ * input's own fields: content is always taken (a trigger's line, its event and a schedule's last answer ride in it), so
+ * inputIssues checks these two against the input without it. A JSON Schema can't leave one property out of them.
+ */
+export const X_OWN_FIELDS = "x-own-fields";
 
 /** Each JSON Schema keyword's issue reason (InputIssue.reason): a keyword not named here is `invalid`. */
 const KEYWORD_REASON: Record<string, string> = {
@@ -250,18 +380,35 @@ export function inputIssues(input: Json, schema: Json, at = "input"): InputIssue
     out.push(issue(path, reason, message, fix));
   };
   // The schema in force compiles: a save checks it (inputSchemaIssues).
-  const compiled = schemaCheck(schema);
-  if ("why" in compiled) throw new Error(`the input schema ${compiled.why}`);
-  for (const error of compiled.validator.Errors(input)[1]) {
-    const where = [at, ...error.instancePath.split("/").slice(1).map((part) => part.replace(/~1/g, "/").replace(/~0/g, "~"))].join(".");
-    const params = error.params as Record<string, unknown>;
-    if (error.keyword === "required") for (const key of (params.requiredProperties as string[] | undefined) ?? []) add(`${where}.${key}`, "missing", `${where}.${key} is required`);
-    else if (error.keyword === "additionalProperties") for (const key of (params.additionalProperties as string[] | undefined) ?? []) add(`${where}.${key}`, "not_allowed", `${where} keeps no field ${key}`, `Remove ${where}.${key}.`);
-    // A closed object's own refusal of each extra property, said once above by its name.
-    else if (error.keyword === "boolean" && error.schemaPath.endsWith("/additionalProperties")) continue;
-    // A required text sent empty is one left blank (a form sends it so): said as a missing one is, never as its length.
-    else if (error.keyword === "minLength" && emptyRequired(input, schema, error.instancePath, error.schemaPath)) add(where, "missing", `${where} is required`);
-    else add(where, KEYWORD_REASON[error.keyword] ?? "invalid", `${where} ${error.message}`);
+  const report = (against: Json, value: Json) => {
+    const compiled = schemaCheck(against);
+    if ("why" in compiled) throw new Error(`the input schema ${compiled.why}`);
+    for (const error of compiled.validator.Errors(value)[1]) {
+      const where = [at, ...error.instancePath.split("/").slice(1).map((part) => part.replace(/~1/g, "/").replace(/~0/g, "~"))].join(".");
+      const params = error.params as Record<string, unknown>;
+      if (error.keyword === "required") for (const key of (params.requiredProperties as string[] | undefined) ?? []) add(`${where}.${key}`, "missing", `${where}.${key} is required`);
+      else if (error.keyword === "additionalProperties") for (const key of (params.additionalProperties as string[] | undefined) ?? []) add(`${where}.${key}`, "not_allowed", `${where} keeps no field ${key}`, `Remove ${where}.${key}.`);
+      // A closed object's own refusal of each extra property, said once above by its name.
+      else if (error.keyword === "boolean" && error.schemaPath.endsWith("/additionalProperties")) continue;
+      // A required text sent empty is one left blank (a form sends it so): said as a missing one is, never as its length.
+      else if (error.keyword === "minLength" && emptyRequired(input, schema, error.instancePath, error.schemaPath)) add(where, "missing", `${where} is required`);
+      else add(where, KEYWORD_REASON[error.keyword] ?? "invalid", `${where} ${error.message}`);
+    }
+  };
+  report(schema, input);
+  // Its maxProperties and propertyNames meet the input's own fields, content left out (X_OWN_FIELDS), beside what a
+  // reference in them may name: the schema's definitions, its id and its dialect.
+  const own = ownFieldsSchema(schema);
+  if (own !== undefined && isObject(input)) {
+    const { content: _content, ...ownFields } = input;
+    report(own, ownFields);
+  }
+  // A schema in force that requires nothing (inputSchemaOf: its own fields all optional) takes content or one of them:
+  // an input naming none says nothing, said at content, with the fields that would do instead.
+  const named = isObject(schema.properties) ? Object.keys(schema.properties) : [];
+  if (Array.isArray(schema.required) && schema.required.length === 0 && isObject(input) && !named.some((key) => input[key] !== undefined)) {
+    const instead = named.filter((key) => key !== "content").map((key) => `${at}.${key}`);
+    add(`${at}.content`, "missing", `${at}.content is required${instead.length ? `, or one of ${instead.join(", ")}` : ""}`);
   }
   return out;
 }

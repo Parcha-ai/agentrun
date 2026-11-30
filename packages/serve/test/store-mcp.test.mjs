@@ -3,7 +3,8 @@
 // run's pin is its revision's, written with the revision when the agent is saved (one insert, never later): every run of
 // it, at every claim, reads that pin, and no claim writes one. A token refresh is one write that re-reads the row:
 // when another claim refreshed it first (the row changed since it was read), it is skipped and the newer row returned. A
-// conditional save (putIfCredential) writes only while the row's credential is the one its writer read.
+// conditional save (putIfCredential) writes only while the row's credential is the one its writer read, and the API
+// token's (with its mark's record) only while that record still says the token saved the row, in the same statement.
 import assert from "node:assert/strict";
 import { test } from "node:test";
 import { randomBytes } from "node:crypto";
@@ -74,6 +75,132 @@ test("a conditional removal deletes the row only while its credential is the one
   assert.deepEqual(await store.mcp.removeIfCredential("github", mark(await store.mcp.server("github"))), { url: SERVER.url, sealed: SEALED }, "it answers what it deleted");
   assert.equal(await store.mcp.server("github"), undefined);
   assert.equal(await store.mcp.removeIfCredential("github", read), undefined, "gone: nothing to delete");
+});
+
+test("the API token's write and removal over a saved row land only while the row's source record still says the token saved that very row, compared in the same statement", async (t) => {
+  const { store, clock } = await storeOn(t);
+  const mark = (row) => ({ auth: row.auth, sealed: row.sealed !== null, changedAt: row.credentialChangedAt ?? null });
+  const tokens = { record: "mcp.source/github" };
+  // A new row has no mark to carry: the insert lands.
+  const row = await store.mcp.putIfCredential({ ...SERVER, auth: "none", sealed: null }, null, tokens);
+  assert.equal(row?.auth, "none");
+  const record = { source: "url", toolkit: null, of: row.createdAt };
+  const refused = async (why) => {
+    clock.now += 1_000;
+    assert.equal(await store.mcp.putIfCredential({ ...SERVER, url: "https://elsewhere.example.com/mcp", auth: "none", sealed: null }, mark(row), tokens), undefined, `${why}: nothing written`);
+    assert.equal(await store.mcp.removeIfCredential("github", mark(row), tokens), undefined, `${why}: nothing removed`);
+    assert.equal((await store.mcp.server("github"))?.url, SERVER.url, `${why}: the row stays as it was`);
+  };
+  await refused("no record");
+  await store.settings.put(tokens.record, record);
+  await refused("the owner's record");
+  await store.settings.put(tokens.record, { ...record, of: row.createdAt + 1, by: "token" });
+  await refused("the token's mark for another row of the name");
+  await store.settings.put(tokens.record, { ...record, by: "owner" });
+  await refused("a record saved by anyone else");
+  // The token's mark for this row: the write lands (its created_at kept, so the mark still names it), then the removal.
+  await store.settings.put(tokens.record, { ...record, by: "token" });
+  clock.now += 1_000;
+  const moved = await store.mcp.putIfCredential({ ...SERVER, url: "https://elsewhere.example.com/mcp", auth: "none", sealed: null }, mark(row), tokens);
+  assert.deepEqual([moved?.url, moved?.createdAt], ["https://elsewhere.example.com/mcp", row.createdAt]);
+  assert.deepEqual(await store.mcp.removeIfCredential("github", mark(moved), tokens), { url: "https://elsewhere.example.com/mcp", sealed: null });
+  assert.equal(await store.mcp.server("github"), undefined);
+});
+
+test("the owner's write over a row the token saved drops the token's mark from its record in the same transaction; a record for another row of the name is left as it is", async (t) => {
+  const { store, clock } = await storeOn(t);
+  const mark = (row) => ({ auth: row.auth, sealed: row.sealed !== null, changedAt: row.credentialChangedAt ?? null });
+  const owns = { record: "mcp.source/github" };
+  const row = await store.mcp.putIfCredential({ ...SERVER, auth: "per_run", sealed: null }, null);
+  const tokens = { source: "url", toolkit: null, of: row.createdAt, by: "token" };
+  // A record for another row of the name (an earlier one's): the owner's write leaves it.
+  await store.settings.put(owns.record, { ...tokens, of: row.createdAt - 1 });
+  clock.now += 1_000;
+  const once = await store.mcp.putIfCredential({ ...SERVER, auth: "per_run", sealed: null, instructions: "Once." }, mark(row), undefined, owns);
+  assert.equal(once?.instructions, "Once.");
+  assert.deepEqual(await store.settings.get(owns.record), { ...tokens, of: row.createdAt - 1 }, "another row's record is left as it is");
+  // This row's: the mark goes, the rest is kept.
+  await store.settings.put(owns.record, tokens);
+  clock.now += 1_000;
+  await store.mcp.putIfCredential({ ...SERVER, auth: "per_run", sealed: null, instructions: "Twice." }, mark(once), undefined, owns);
+  assert.deepEqual(await store.settings.get(owns.record), { source: "url", toolkit: null, of: row.createdAt });
+});
+
+test("a rewrite lands only on the row as its writer read it: the same credential, address, auth type and last edit, compared in its one statement", async (t) => {
+  const { store, clock } = await storeOn(t);
+  const read = await store.mcp.put({ ...SERVER, auth: "none", sealed: null });
+  const listing = { ...SERVER, auth: "none", tools: [{ name: "listed_again" }] };
+  // A save since that moved the row, or changed its auth type, or only its prices (the same address and auth type), sealing
+  // nothing each time: the sealed column is the same, and the row's updated_at is not the one read.
+  for (const since of [{ url: "https://owners.example.com/mcp" }, { auth: "per_run" }, { prices: { create_issue: 0.5 } }]) {
+    clock.now += 1_000;
+    const saved = await store.mcp.put({ ...SERVER, auth: "none", sealed: null, ...since });
+    assert.equal(await store.mcp.rewrite(listing, read), undefined, `${JSON.stringify(since)}: nothing written`);
+    assert.deepEqual(await store.mcp.server("github"), saved, `${JSON.stringify(since)}: the save stands`);
+  }
+  // As read: it lands.
+  const now = await store.mcp.put({ ...SERVER, auth: "none", sealed: null });
+  assert.deepEqual((await store.mcp.rewrite(listing, now))?.tools, [{ name: "listed_again" }]);
+});
+
+test("every save moves a server's last edit, even in the millisecond of the row a refresh read: the refresh's rewrite over a repricing save then writes nothing, and the save's prices stand", async (t) => {
+  // The clock never moves: each save lands in the same millisecond as the row before it.
+  const { store } = await storeOn(t);
+  const mark = (row) => ({ auth: row.auth, sealed: row.sealed !== null, changedAt: row.credentialChangedAt ?? null });
+  const saves = [
+    ["a save", (row, prices) => store.mcp.put({ ...SERVER, auth: "none", sealed: null, prices })],
+    ["a save over the credential it read", (row, prices) => store.mcp.putIfCredential({ ...SERVER, auth: "none", sealed: null, prices }, mark(row))],
+    ["a save keeping the credential", (row, prices) => store.mcp.rewrite({ ...SERVER, auth: "none", prices }, row)],
+  ];
+  await store.mcp.put({ ...SERVER, auth: "none", sealed: null });
+  let price = 0.1;
+  for (const [what, save] of saves) {
+    const read = await store.mcp.server("github");
+    price += 0.1;
+    const saved = await save(read, { create_issue: price });
+    assert.ok(saved.updatedAt > read.updatedAt, `${what}: its last edit moves past the one read, ${saved.updatedAt} after ${read.updatedAt}`);
+    // The refresh writes what it listed with the prices it read, keeping the last edit it read.
+    const refresh = { ...SERVER, auth: "none", tools: [{ name: "listed_again" }], prices: read.prices, updatedAt: read.updatedAt };
+    assert.equal(await store.mcp.rewrite(refresh, read), undefined, `${what}: the refresh writes nothing`);
+    assert.deepEqual(await store.mcp.server("github"), saved, `${what}: the save and its prices stand`);
+  }
+  // A refresh that lands keeps the last edit it read: it is not an edit.
+  const read = await store.mcp.server("github");
+  const listed = await store.mcp.rewrite({ ...SERVER, auth: "none", tools: [{ name: "listed_again" }], prices: read.prices, updatedAt: read.updatedAt }, read);
+  assert.equal(listed?.updatedAt, read.updatedAt, "a refresh keeps the last edit");
+});
+
+test("a refresh listing while the owner reprices the server in the same millisecond never writes the old prices back: the owner's prices stand", async (t) => {
+  const fake = await startFakeMcp();
+  t.after(() => fake.close());
+  // The clock never moves: the owner's save lands in the millisecond of the row the refresh read.
+  const { store } = await storeOn(t);
+  const env = { AGENTRUN_SEAL_KEY: Buffer.from(randomBytes(32)).toString("base64") };
+  const registry = (over = store) => {
+    const made = mcpServersOverStore(over, env, "test");
+    made.attach("http://127.0.0.1:9", "http://127.0.0.1:9", true); // key-gate: loopback-rule a local install's own address in a test, never an endpoint
+    return made;
+  };
+  await registry().save("fake", { url: fake.url, auth: { type: "none" } });
+  const read = await store.mcp.server("fake");
+  // The owner's repricing save lands after the refresh read the row and listed, before its write.
+  let owned;
+  const mcp = new Proxy(store.mcp, {
+    get(target, key) {
+      const value = Reflect.get(target, key, target);
+      if (key === "rewrite") return async (...args) => {
+        if (!owned) owned = await registry().save("fake", { url: fake.url, auth: { type: "none" }, prices: { add: 0.05 } });
+        return value.apply(target, args);
+      };
+      return typeof value === "function" ? value.bind(target) : value;
+    },
+  });
+  const raced = new Proxy(store, { get: (target, key) => (key === "mcp" ? mcp : typeof target[key] === "function" ? target[key].bind(target) : target[key]) });
+  await registry(raced).refresh("fake");
+  assert.ok(owned, "the owner's save landed during the refresh");
+  const row = await store.mcp.server("fake");
+  assert.deepEqual(row.prices, { add: 0.05 }, "the owner's prices stand");
+  assert.ok(row.updatedAt > read.updatedAt, "the owner's save is the last edit, past the row the refresh read");
 });
 
 test("a run's pin is its revision's, written with the revision at its save: every run of it reads that pin, a revision saved with none has no pin row", async (t) => {

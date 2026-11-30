@@ -24,6 +24,7 @@ import { answerFlow, scratch, serve, withEnv } from "./support.mjs";
 
 const { createAdapterLoop } = await import("../dist/runner/adapter-loop.js");
 const { heldField, heldRoute, runComputerRead } = await import("../dist/computer-held-routes.js");
+const { clearBrowserHeld, markBrowserHeld } = await import("../dist/browser-hold.js");
 const { HOLD_MAX_MINUTES, HOLD_MINUTES, heldIn, holdIssues, holdOf } = await import("../dist/computer-held.js");
 const { CALL_KIND, PROTOCOL_METHODS } = await import("../dist/computer-channel.js");
 const { keptChord } = await import("../dist/timeline/computer.js");
@@ -95,14 +96,14 @@ async function setup(t, { hold = { minutes: 1 } } = {}) {
    * computer is a desktop on `client` (with the person's hold `personHold`, when given), held for `minutes` when the run
    * was created with a hold.
    */
-  const start = async ({ client = fakeClient(), minutes = 1, personHold, tool } = {}) => {
+  const start = async ({ client = fakeClient(), minutes = 1, personHold, tool, projectCheckpoint } = {}) => {
     const looks = [];
     const used = tool ?? { name: "look", replaySafe: true, run: async () => (looks.push(Date.now()), "a grey screen") };
     const spec = piAdapterSpec({ script: [{ call: used.name }, { say: "done" }], tools: { [used.name]: used }, hooks: quiet });
     const store = await openSqliteStore({ dataDir: dir, role: "runner" });
     stores.push(store);
     const computer = { kind: "desktop", client, ...(personHold ? { hold: personHold } : {}) };
-    runners.push(startRunner({ store, createLoop: createAdapterLoop(async (claim, run) => ({ ...(await spec(claim, run)), agentId: "agent-1", computer, ...(hold ? { held: { minutes } } : {}) })), name: "runner-a", ...TIMING }));
+    runners.push(startRunner({ store, createLoop: createAdapterLoop(async (claim, run) => ({ ...(await spec(claim, run)), agentId: "agent-1", computer, ...(hold ? { held: { minutes } } : {}), ...(projectCheckpoint ? { projectCheckpoint } : {}) })), name: "runner-a", ...TIMING }));
     return { client, looks };
   };
   const phases = async () => (await runTimeline(server, "run-1", ctx)).map((one) => one.summary).filter(Boolean);
@@ -228,6 +229,68 @@ test("the channel: a run that holds nothing takes the owner's calls while its ag
   assert.deepEqual([late.status, late.code], [409, "computer_not_live"]);
   assert.match(late.message, /not up now: the run is ended/);
   assert.equal(await world.field(), undefined, "a run that holds nothing has no held field");
+});
+
+test("a cancel cuts an owner's call still running on the computer: the run's end never waits out the call's time, and its project checkpoint is uncertain", async (t) => {
+  const world = await setup(t, { hold: false });
+  let letGo;
+  const working = new Promise((resolve) => (letGo = resolve));
+  const tool = { name: "work", replaySafe: true, run: async () => (await working, "done working") };
+  const client = fakeClient();
+  const answer = client.call;
+  let cut;
+  // exec.run runs until its signal aborts, as a command given ten minutes does.
+  client.call = (method, params, options) => {
+    if (method !== "exec.run") return answer(method, params);
+    client.calls.push({ method, params });
+    return new Promise((resolve) => options.signal.addEventListener("abort", () => {
+      cut = options.signal.reason;
+      resolve({ ok: false, error: { code: "aborted", message: "the command was cut" } });
+    }, { once: true }));
+  };
+  const project = { version: 1, sourceId: "src-1", runId: "run-1", epoch: 1 };
+  const captured = [];
+  const projectCheckpoint = {
+    capture: async () => (captured.push(Date.now()), { ...project, status: "discarded", reason: "auxiliary_project_changes_not_applied" }),
+    uncertain: () => ({ ...project, status: "uncertain", reason: "project_not_settled" }),
+  };
+  await world.start({ client, tool, projectCheckpoint });
+  await until(async () => (await world.row()).state === "running", "the run is claimed");
+
+  const asked = world.route("callRunComputer", { method: "exec.run", params: { argv: ["sleep", "600"], timeoutMs: 600_000 } });
+  await until(() => client.calls.some((one) => one.method === "exec.run"), "the call reached the computer");
+  await sendCommand(world.server, "run-1", { kind: "cancel" });
+  letGo();
+  const ended = await until(async () => { const row = await world.row(); return row.state === "stopped" && row; }, "the cancelled run ends without waiting out the call");
+  assert.equal(ended.outcome, "cancelled");
+  assert.match(String(cut?.message ?? cut), /the run ended/, "the call was cut by the run's end");
+  assert.equal(captured.length, 0, "no snapshot is taken while a cut command may still be stopping");
+  const end = (await entriesOf(world.server, "run-1", FAST)).find((one) => one.kind === "agentrun.end");
+  assert.deepEqual(end?.data.projectCheckpoint, { ...project, status: "uncertain", reason: "project_not_settled" }, "the end keeps an uncertain receipt: the cut call's outcome on the computer is unknown");
+  const late = await world.route("callRunComputer", { method: "exec.run", params: { argv: ["true"], timeoutMs: 1_000 } });
+  assert.equal(late.status, 409, "a call after the end is refused");
+  assert.deepEqual(await asked, { answer: { ok: false, error: { code: "aborted", message: "the run ended before the call did" } } }, "the owner reads that the run's end cut the call, not that it ran out of time");
+});
+
+test("an owner's call that answered before the run's end leaves its project checkpoint to the snapshot", async (t) => {
+  const world = await setup(t, { hold: false });
+  let letGo;
+  const working = new Promise((resolve) => (letGo = resolve));
+  const tool = { name: "work", replaySafe: true, run: async () => (await working, "done working") };
+  const project = { version: 1, sourceId: "src-1", runId: "run-1", epoch: 1 };
+  const captured = [];
+  const projectCheckpoint = {
+    capture: async () => (captured.push(Date.now()), { ...project, status: "discarded", reason: "auxiliary_project_changes_not_applied" }),
+    uncertain: () => ({ ...project, status: "uncertain", reason: "project_not_settled" }),
+  };
+  await world.start({ tool, projectCheckpoint });
+  await until(async () => (await world.row()).state === "running", "the run is claimed");
+  assert.deepEqual(await world.route("callRunComputer", { method: "ping" }), { answer: { ok: true, value: { method: "ping", params: {} } } });
+  letGo();
+  await until(async () => (await world.row()).state === "ended", "the run ends with its agent");
+  assert.equal(captured.length, 1, "the snapshot was taken");
+  const end = (await entriesOf(world.server, "run-1", FAST)).find((one) => one.kind === "agentrun.end");
+  assert.equal(end?.data.projectCheckpoint?.status, "discarded");
 });
 
 test("the agent's computer calls are kept on its tool call's result row: methods, routes and outcomes, never a typed value", async (t) => {
@@ -485,7 +548,7 @@ test("the protocol's methods are the spec's, and a call row names one with its p
   assert.equal((await sendCommand(sink, "run-1", { kind: "computer_release" })).kind, "computer_release");
 });
 
-test("the run read's computer field reads the run's journal at most once, and never for a sandbox run that holds nothing", async (t) => {
+test("the run read's computer field reads the run's journal at most once, and never for a sandbox run that holds nothing; a browser's take is its one settings row, never the journal", async (t) => {
   const dir = mkdtempSync(join(process.env.TMPDIR ?? tmpdir(), "computer-held-read-"));
   const store = await openSqliteStore({ dataDir: dir, role: "server" });
   t.after(async () => {
@@ -500,6 +563,7 @@ test("the run read's computer field reads the run's journal at most once, and ne
   await runOf("held-box", { kind: "sandbox", provider: "docker" }, true);
   await runOf("desk", { kind: "desktop", provider: "e2b" });
   await runOf("held-desk", { kind: "desktop", provider: "e2b" }, true);
+  await runOf("web", { kind: "browser", provider: "local-chrome" });
   /** The field as a running run's GET reads it, and how many times it read the run's journal. */
   const reads = async (id) => {
     let count = 0;
@@ -510,6 +574,15 @@ test("the run read's computer field reads the run's journal at most once, and ne
   assert.deepEqual(await reads("held-box"), ["ready", 1], "a held sandbox reads its hold");
   assert.deepEqual(await reads("desk"), ["ready", 1], "a desktop reads who drives");
   assert.deepEqual(await reads("held-desk"), ["ready", 1], "who drives and the hold, from one read");
+  assert.deepEqual(await reads("web"), ["ready", 0], "a browser no one took");
+  await markBrowserHeld(store.settings, "web", { session: "ar-web-1", at: new Date().toISOString() }, 1);
+  assert.deepEqual(await reads("web"), ["taken_over", 0], "the owner drives the browser: Running now's You drive");
+  await clearBrowserHeld(store.settings, "web", 1, "ar-web-other");
+  assert.deepEqual(await reads("web"), ["taken_over", 0], "another session's end leaves this take");
+  await clearBrowserHeld(store.settings, "web", 1, "ar-web-1");
+  assert.deepEqual(await reads("web"), ["ready", 0], "handed back");
+  await markBrowserHeld(store.settings, "web", { session: "ar-web-2", at: new Date().toISOString() }, 1);
+  assert.deepEqual((await runComputerRead(store, "web", { status: "completed" }, { context: ctx })).computer?.state, "ended", "an ended run's browser is no one's, whatever row is left");
 });
 
 test("served: hold on a run's create, the run read's computer.held, and the three routes, each refusing in words where the run is not up", async (t) => {

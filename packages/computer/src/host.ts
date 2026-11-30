@@ -1,13 +1,14 @@
 // The machine host: what a vendor writes to put computers on its machines. A host has eleven members: its descriptor
 // and its facts, five calls about its own machines (create, get, list, delete, exec), and four optional hooks (upload,
-// errorCode, extend, check). A host whose machines dial the server (facts.connect "dial") has no exec and no upload.
+// errorCode, extend, check). An exec host whose exec output is slow may also have download, a file's way out. A host
+// whose machines dial the server (facts.connect "dial") has no exec, no upload and no download.
 // HostedProvider (./hosted/provider.ts) owns everything else a ComputerProvider does: the spec's check, the daemon's
 // upload, install and start, the stdio bridge, the read-back and the probe, labels (packed where the host declares it),
 // list and attach, the deadline and extend, the wait after a delete, the sweep of a lost create, the Archil mount, and
 // the words of every refusal. These doc comments are the contract a new vendor reads (PROVIDERS.md, "The eleven
 // members").
 import type { ProviderDescriptor } from "./descriptor.js";
-import type { ComputerCapabilities, ComputerSpec, GpuSpec, Refusal } from "./provider.js";
+import type { ComputerCapabilities, ComputerResources, ComputerSpec, GpuSpec, Refusal } from "./provider.js";
 import type { ComputerErrorCode } from "./result.js";
 
 /**
@@ -90,6 +91,36 @@ export interface MachineHost {
 	 * streams the file through exec's stdin as base64 text, which root decodes (`base64 -d`, in coreutils and busybox).
 	 */
 	upload?(id: string, path: string, bytes: Uint8Array, ctx: HostCall): Promise<void>;
+	/**
+	 * The bytes of the file at path in the machine, whole, read as root. Optional, on an exec host alone: one whose exec
+	 * output is slow has it (Daytona's: its toolbox's files/download, where exec's stdout is a log read at about 0.3 MB/s).
+	 * A files.read past one chunk then takes its first chunk from the daemon and the rest from one copy of the file the
+	 * adapter makes as the daemon's user (./hosted/download.ts), so root's read never shows what that user cannot read. A
+	 * path that is not there throws.
+	 */
+	download?(id: string, path: string, ctx: HostCall): Promise<Uint8Array>;
+	/**
+	 * What agentrun-dial wrote in a dial machine, for a create whose machine never dialed: the adapter adds its last lines
+	 * to the timeout's words. undefined when agentrun-dial never started there. A host that started agentrun-dial itself
+	 * and can read its output has it (Daytona's: its session command's log). A read that fails throws, and the timeout's
+	 * words stay as they were.
+	 */
+	dialLog?(id: string, ctx: HostCall): Promise<string | undefined>;
+	/**
+	 * agentrun-dial's exit code in a dial machine once it has exited; undefined while it runs, or where it never started.
+	 * A host that started agentrun-dial itself and can read its exit has it (Daytona's: its session command's). The
+	 * adapter reads it while it waits for the machine to dial: one that exited never dials, so create stops then, in
+	 * dialLog's words, instead of at createMs, and while it runs and writes, the wait may go past createMs. A read that
+	 * fails throws, and the wait goes on.
+	 */
+	dialExit?(id: string, ctx: HostCall): Promise<number | undefined>;
+	/**
+	 * Starts agentrun-dial once more in a dial machine whose agentrun-dial exited, as create started it: the same env and
+	 * token, so the same machine dials. The adapter calls it at most once per machine, for an exit that leaves nothing of
+	 * agentrun-dial running (its fetch failed, 3, or its init never listened and was ended, 5); after the start, dialLog
+	 * and dialExit read the new one. A start the vendor refuses throws, and create fails in the first exit's words.
+	 */
+	redial?(id: string, ctx: HostCall): Promise<void>;
 	/**
 	 * The code of an error the vendor's client threw: one of ComputerErrorCode. Optional: the adapter reads a HostError's
 	 * own code, an AbortError as "aborted" and a TimeoutError as "timeout" itself, and anything else a host does not map
@@ -198,6 +229,10 @@ export interface Machine {
 	createdAt?: Date;
 	/** The vendor's words for a machine that is gone because it failed: a create stops in them. */
 	why?: string;
+	/** What the vendor's answer says the machine was given (its CPUs, memory, disk, GPUs), where it says it, or the
+	 *  limits its create set where the vendor reads none back and bills by use up to them (ComputerResources): a create
+	 *  returns these as its computer's resources. Absent where neither says any. */
+	resources?: ComputerResources;
 }
 
 /** A process exec started: its output as it comes, its stdin, and its end. */
@@ -240,7 +275,7 @@ export interface HostFacts {
 	arch: "amd64" | "arm64";
 	/** The TCP ports the vendor's own agent listens on inside the machine (E2B's envd 49983). */
 	vendorAgentPorts: number[];
-	/** Whether its desktops run WINDOW_MANAGER (xfwm4, which its image has) once the display answers. Default none. */
+	/** Whether its desktops run a window manager (xfwm4, which its image has), which computerd starts (init --window-manager). Default none. */
 	windowManager?: boolean;
 	/** What spec.user may ask for, beside the daemon user: with it, the spec's user goes in MachineRequest.user. */
 	user?: Array<"root" | "uid">;
@@ -249,9 +284,16 @@ export interface HostFacts {
 	 * value together, the adapter's at their longest. Past either, check() refuses, and so create, before any host call.
 	 * Absent: no bound. packed: the adapter packs the labels it gives create (packLabels, ./hosted/values.ts: one name to
 	 * list by, the map in parts of at most valueBytes each), unpacks those get and list answer, and asks list for that
-	 * name alone; the host stores and answers them as they are. count and bytes are then the packed labels'.
+	 * name alone; the host stores and answers them as they are. count and bytes are then the packed labels'. unpacked:
+	 * the host's machines may also carry their labels as given (made before it packed): one with no packed map reads as
+	 * its stored labels, and a listing by name asks for the labels as given beside the packed name. named: the host's
+	 * machine names carry the run and epoch labels beside the adapter's name (Render's), so a create's sweeps for the
+	 * machine it made (the wait to be listed, the sweep after a failed create) ask for its run and epoch too where its
+	 * spec has both, and the host can look up the one whole name; the machines kept are still those whose get carries the
+	 * name's labels. Its first check and convergence ask by the name alone: they look for the request's machine whatever
+	 * run or epoch it was made with.
 	 */
-	labels?: { count?: number; bytes?: number; packed?: { valueBytes?: number } };
+	labels?: { count?: number; bytes?: number; packed?: { valueBytes?: number; unpacked?: true }; named?: true };
 	/**
 	 * Paths of the vendor's image that root runs or reads and whose permissions its template build sets wider than
 	 * root's: create makes each root's alone (owned by root, writable by no group or other user), and everything under a

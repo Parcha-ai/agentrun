@@ -13,7 +13,9 @@ import { test } from "node:test";
 import { SECRET_NAMES } from "../dist/secrets.js";
 import { PROVIDER_KEYS } from "../dist/model.js";
 import { keyShaped } from "../dist/secret-cut.js";
-import { BOX_KEYS } from "../dist/place-offers.js";
+import { BOX_IDS } from "../dist/place-offers.js";
+import { providerOptions } from "../dist/computer-keys.js";
+import { computerProviderMakers } from "../dist/workspace/computer-providers.js";
 import { TOOL_FIELDS } from "../dist/tool-keys.js";
 import { toolKeysOverStore } from "../dist/tool-keys-store.js";
 import { ARCHIL_API_KEY_ENV } from "../dist/workspace/archil-key.js";
@@ -22,10 +24,12 @@ import { openSqliteStore } from "../dist/store/index.js";
 import { STORE_FILE } from "../dist/store/sqlite/store.js";
 import { processAlive } from "@parcha/agentrun-kernel/host";
 import { fakeAnthropic } from "@parcha/agentrun-harness-claude/testing";
-import { agent, answerFlow, client, FAUX, flowAgent, follow, linkHarnesses, printed, responsesEndpoint, runDir, scratch } from "./support.mjs";
+import { agent, answerFlow, client, FAUX, flowAgent, follow, LAUNCH_HOOK_URL, launchHookCanary, linkHarnesses, printed, responsesEndpoint, runDir, scratch } from "./support.mjs";
 import { client as pgClient, PG_URL, postgresOnly } from "./store-target.mjs";
 import { CANARY as JEV_CANARY } from "./fixtures/faux-jev.mjs";
 import { CANARY as PARALLEL_CANARY } from "./fixtures/faux-parallel.mjs";
+import { startFakeComposio } from "./fixtures/fake-composio.mjs";
+import { HOLD_ENV } from "./fixtures/faux-mcp.mjs";
 import { reported } from "./fixtures/custody-report.mjs";
 import { copyStandInSync } from "../../run-adapters-codex/test/stand-in.mjs";
 import { fauxTable } from "./fixtures/faux-table.mjs";
@@ -40,8 +44,11 @@ const FAUX_BROWSER = new URL("./fixtures/faux-browser.mjs", import.meta.url).pat
 const FAUX_JEV = new URL("./fixtures/faux-jev.mjs", import.meta.url).pathname;
 const FAUX_PARALLEL = new URL("./fixtures/faux-parallel.mjs", import.meta.url).pathname;
 const CONFINED = existsSync("/usr/bin/setpriv");
-/** The server's own: its tokens (the token and the token list), the seal key its tool keys are kept under, and the boxes' keys, which only its box
- *  providers read (boxes.ts). */
+/** Every box's keys, read from the descriptors of the providers that are boxes (place-offers.ts BOX_IDS): each key its
+ *  descriptor declares that is named like a key (not DAYTONA_API_URL or FLY_APP), which only its computer provider reads. */
+const BOX_KEYS = BOX_IDS.flatMap((id) => COMPUTER_PROVIDERS.find((entry) => entry.id === id).keys.map((key) => key.name)).filter(keyShaped);
+/** The server's own: its tokens (the token and the token list), the seal key its tool keys are kept under, and the boxes'
+ *  keys. */
 const SERVER_ONLY = ["AGENTRUN_TOKEN", "AGENTRUN_TOKENS", "AGENTRUN_API_KEY", "AGENTRUN_SEAL_KEY", "AGENTRUN_STORE_URL", ...BOX_KEYS];
 /** Every secret serve and a run's process read: each must be on the launcher's list. */
 /** The decision keys: held by the server like the rest, and handed to a workflow run's process only on its decision
@@ -153,14 +160,15 @@ function canaries() {
   // Each its own. The tokens' are the API's, 32 characters or more.
   const canary = `nak-${process.pid}-${Date.now().toString(36)}`;
   // The seal key's must be a key the server takes (43 base64url characters: it never starts on a bad one), and is still a
-  // canary: the canary is base64url, padded to a key's length.
+  // canary: the canary is base64url, padded to a key's length. The launch hook's is a whsec_ one holding its canary.
   const sealKey = (value) => (assert.ok(value.length <= 43, value), value.padEnd(43, "k"));
-  return { canary, secrets: Object.fromEntries([...new Set([...READ, ...SECRET_NAMES])].map((name, i) => [name, name === "AGENTRUN_TOKEN" ? `${canary}-${name}` : name === "AGENTRUN_TOKENS" ? `rotation:${canary}-${name}` : name === "AGENTRUN_SEAL_KEY" ? sealKey(`${canary}-${i}`) : `${canary}-${i}`])) };
+  return { canary, secrets: Object.fromEntries([...new Set([...READ, ...SECRET_NAMES])].map((name, i) => [name, name === "AGENTRUN_TOKEN" ? `${canary}-${name}` : name === "AGENTRUN_TOKENS" ? `rotation:${canary}-${name}` : name === "AGENTRUN_SEAL_KEY" ? sealKey(`${canary}-${i}`) : name === "AGENTRUN_LAUNCH_HOOK_SECRET" ? launchHookCanary(`${canary}-${i}`) : `${canary}-${i}`])) };
 }
 
 /** The server, started by its launcher in a session of its own, with `env` (its secrets among it) in its environment.
- *  `args` are the server's, or, as a function of its data directory, the launcher's own (`-- COMMAND ...`). */
-async function launched(t, env, args = ["--faux", CUSTODY]) {
+ *  `args` are the server's, or, as a function of its data directory, the launcher's own (`-- COMMAND ...`). `ready`: the
+ *  line its output says it is up with (a server's address; a command that serves none, its own line, and no `api`). */
+async function launched(t, env, args = ["--faux", CUSTODY], { ready = /^AGENTRUN_BASE_URL=\S+$/m } = {}) {
   // Its own directory, gone only once every process under the launcher is (below): a harness's CLI starts a session
   // of its own, which a kill of the launcher's group does not reach, and it may still be writing there.
   const dir = mkdtempSync(join(process.env.TMPDIR ?? tmpdir(), "agentrun-serve-"));
@@ -170,8 +178,10 @@ async function launched(t, env, args = ["--faux", CUSTODY]) {
   // The launcher's own temporary directory, where its FIFO is made: the test's, so it can see that nothing is left.
   const tmp = join(dir, "tmp");
   mkdirSync(tmp);
-  // The seal key the launcher makes when none is given goes in the test's own config directory, never the user's.
-  const child = spawn(LAUNCHER, typeof args === "function" ? await args(data) : ["--data", data, "--port", "0", ...args], { detached: true, stdio: ["ignore", "pipe", "pipe"], env: { ...process.env, XDG_CONFIG_HOME: join(dir, "config"), ...env, TMPDIR: tmp } });
+  // The seal key the launcher makes when none is given goes in the test's own config directory, never the user's. The
+  // launch hook's secret takes its URL beside it.
+  const hook = env.AGENTRUN_LAUNCH_HOOK_SECRET ? LAUNCH_HOOK_URL : {};
+  const child = spawn(LAUNCHER, typeof args === "function" ? await args(data) : ["--data", data, "--port", "0", ...args], { detached: true, stdio: ["ignore", "pipe", "pipe"], env: { ...process.env, XDG_CONFIG_HOME: join(dir, "config"), ...hook, ...env, TMPDIR: tmp } });
   // Whether the launcher's pid is still its own: once it exits and Node reaps it, that number, and so its group's id, can
   // be given to another process (on this box the PIDs wrap in minutes under test load, so another lane's), and a kill of
   // it or of the group, or a walk from it, would reach that process. Each is done only while it is alive.
@@ -202,9 +212,10 @@ async function launched(t, env, args = ["--faux", CUSTODY]) {
     }
     await rm(dir, { recursive: true, force: true });
   });
-  const out = await printed(child, /^AGENTRUN_BASE_URL=\S+$/m);
+  const out = await printed(child, ready);
   assert.deepEqual(readdirSync(tmp), [], "the launcher's FIFO and its directory are gone");
-  return { root: child.pid, child, data, api: client(/AGENTRUN_BASE_URL=(\S+)/.exec(out)[1], env.AGENTRUN_TOKEN), output: () => out };
+  const base = /AGENTRUN_BASE_URL=(\S+)/.exec(out)?.[1];
+  return { root: child.pid, child, data, api: base === undefined ? undefined : client(base, env.AGENTRUN_TOKEN), output: () => out };
 }
 
 /** `root` and every process under it (a harness's CLI may start a session of its own, so not by session). */
@@ -273,6 +284,12 @@ test("started by its launcher, no process of its user holds a secret in its envi
  *  computer descriptor declares that is named like a key (not DAYTONA_API_URL or ORGO_WORKSPACE_ID), and Archil's. */
 const ACCOUNT_KEYS = [...new Set([...COMPUTER_PROVIDERS.flatMap((provider) => provider.keys.map((key) => key.name)).filter(keyShaped), ARCHIL_API_KEY_ENV])];
 
+// The boxes' keys are read from the descriptors, so a change to which providers are boxes could shrink them unseen:
+// Daytona's and Modal's, the boxes the hand list named before, stay among them.
+test("the boxes' keys read from the descriptors hold Daytona's and both of Modal's", () => {
+  for (const name of ["DAYTONA_API_KEY", "MODAL_TOKEN_ID", "MODAL_TOKEN_SECRET"]) assert.ok(BOX_KEYS.includes(name), `${name} is a box's key: ${BOX_KEYS.join(", ")}`);
+});
+
 // A key the launcher does not name stays in the server's environment, where any process of its user reads it and any
 // child spawned with process.env inherits it: every account key serve reads is on the list, and only the server's and the
 // runner's own code reads one, so no run is handed one but a key a run's `browser` tool takes (Browserbase's, Kernel's).
@@ -302,6 +319,36 @@ test("every computer provider's key and Archil's account key is on the launcher'
   }
 });
 
+// A provider's URL (CLOUDFLARE_RELAY_URL, DAYTONA_API_URL) is not named like a key, so it is on no list of secrets: it stays
+// where the server was started and a run's process may read it. So it must hold no credential: the provider serve makes
+// from it refuses one with a user or password, a query or a fragment, or plain http, and its words never echo one.
+test("a computer provider's URL holds no credential: serve's maker refuses one with a user, a password, a query or a fragment, and its words name the origin alone", async () => {
+  const makers = computerProviderMakers({ env: {} });
+  const urls = COMPUTER_PROVIDERS.flatMap((entry) => entry.keys.filter((key) => /_URL$/.test(key.name) && !keyShaped(key.name)).map((key) => ({ entry, key })));
+  assert.ok(urls.some(({ key }) => key.name === "CLOUDFLARE_RELAY_URL"), `the Cloudflare relay's URL is one: ${urls.map(({ key }) => key.name).join(", ")}`);
+  for (const { entry, key } of urls) {
+    // Its required keys, and the URL.
+    const made = (url) => {
+      const keys = Object.fromEntries(entry.keys.filter((one) => one.required || one.name === key.name).map((one) => [one.name, one.name === key.name ? url : "fake-test-key"]));
+      const options = providerOptions(entry.id, keys);
+      assert.ok(options.ok, `${entry.id}: ${JSON.stringify(options)}`);
+      return makers[entry.id](options.options, {});
+    };
+    await made("https://relay.example.com");
+    // A user and password set on the URL at run time, as the repo's other credential URLs in tests are.
+    const login = new URL("https://relay.example.com");
+    login.username = "user";
+    login.password = "not-a-secret";
+    for (const url of [login.href, "https://relay.example.com/?token=not-a-secret-q", "https://relay.example.com/#not-a-secret-f", "http://relay.example.com"]) {
+      await assert.rejects(made(url), (error) => {
+        assert.match(error.message, /takes no user or password|takes no query or fragment|must be https/, `${key.name}=${url}`);
+        assert.ok(!/not-a-secret/.test(error.message), `${key.name}: the words echo no credential: ${error.message}`);
+        return true;
+      }, `${key.name}=${url} is refused`);
+    }
+  }
+});
+
 // Started by its launcher with every account key set (Archil's and each computer provider's), the server holds none in its
 // environment, and still reads each where it was started: Archil's settings say `source: "env"`.
 test("started by its launcher with every computer provider's key and ARCHIL_API_KEY set, none is in the server's environment, and Archil still reads its key from where it started", { timeout: 120_000 }, async (t) => {
@@ -318,6 +365,104 @@ test("started by its launcher with every computer provider's key and ARCHIL_API_
   assert.equal(archil.status, 200);
   assert.deepEqual([archil.body.secret.set, archil.body.secret.source], [true, "env"], "Archil reads the account key the server was started with");
 });
+
+// The Composio account key a Composio MCP server saved with api_key_env reads (composio-made.ts COMPOSIO_KEY_ENV): on the
+// launcher's list, so neither the server's nor the runner's environment holds it, where a run of the same user would read
+// it from /proc; and the server's and the runner's own, so no run's claim hands it to the run, whatever its tools.
+for (const keyEnv of ["COMPOSIO_API_KEY", "AGENTRUN_COMPOSIO_API_KEY"]) {
+test(`${keyEnv} stays with the server and runner: no run receives either project key`, async (t) => {
+  const { RUN_SECRETS } = await import("../dist/run-secrets.js");
+  assert.ok(SECRET_NAMES.includes(keyEnv), "COMPOSIO_API_KEY is on the launcher's list of secrets");
+  assert.ok(!RUN_SECRETS.includes(keyEnv), "COMPOSIO_API_KEY is the server's and the runner's own: no run is handed it");
+  const { claimSecrets } = await import("../dist/runner/claim-secrets.js");
+  const dir = mkdtempSync(join(process.env.TMPDIR ?? tmpdir(), "composio-key-"));
+  const store = await openSqliteStore({ dataDir: dir, role: "server" });
+  t.after(async () => {
+    await store.close().catch(() => {});
+    await rm(dir, { recursive: true, force: true });
+  });
+  const value = `not-a-secret-${"composio-account-key-0001"}`;
+  for (const tools of [[], ["mcp:mail/add"]]) {
+    const env = await claimSecrets({ store, sealKey: randomBytes(32), env: { [keyEnv]: value } }, { kind: "agentic", body: { tools } }, {});
+    assert.equal(env[keyEnv], undefined, `a run with tools ${JSON.stringify(tools)} has no COMPOSIO_API_KEY`);
+    assert.ok(!Object.values(env).includes(value), `no value in that run's environment is the key`);
+  }
+});
+}
+
+const FAUX_MCP = new URL("./fixtures/faux-mcp.mjs", import.meta.url).pathname;
+/** A hosted API-only install's server, under its launcher: API-only on the faux MCP model, its Composio a fake (the
+ *  composioControl and composioMcpOrigin seams, a test's alone, set in the script). It prints its own addresses (Serve.own)
+ *  for the runner beside it. */
+const COMPOSIO_SERVER = `const { secret } = await import(${JSON.stringify(new URL("../dist/secrets.js", import.meta.url).href)});
+const { startServe } = await import(${JSON.stringify(new URL("../dist/index.js", import.meta.url).href)});
+const [data, control, origin] = process.argv.slice(1);
+const server = await startServe({ data, port: 0, token: secret("AGENTRUN_TOKEN"), faux: ${JSON.stringify(FAUX_MCP)}, apiOnly: true, composioControl: { baseUrl: control }, composioMcpOrigin: origin, mcpLoopback: true });
+process.stdout.write("AGENTRUN_OWN=" + JSON.stringify(server.own) + "\\nAGENTRUN_BASE_URL=" + server.baseUrl + "\\n");`;
+/** Its runner, under a launcher of its own, a process of its own on the same data: each run a process of its own of the
+ *  same user (support.mjs startInProcessRunner's childRuns, run-child-host.ts), as AGENTRUN_RUN_USER=same runs them. Its
+ *  temporary files go elsewhere than the launcher's directory, which the launch checks is left empty. */
+const COMPOSIO_RUNNER = `const [data, origin, own, tmp] = process.argv.slice(1);
+process.env.TMPDIR = tmp;
+await import(${JSON.stringify(new URL("../dist/secrets.js", import.meta.url).href)});
+const { startInProcessRunner } = await import(${JSON.stringify(new URL("./support.mjs", import.meta.url).href)});
+await startInProcessRunner(data, { faux: ${JSON.stringify(FAUX_MCP)}, composioMcpOrigin: origin, mcpOwn: JSON.parse(own), childRuns: {} });
+process.stdout.write("AGENTRUN_RUNNER_READY\\n");`;
+
+// COMPOSIO_API_KEY off the launcher's list would stay in the server's environment and the runner's, where a run of the
+// same user reads /proc/<pid>/environ and takes the account key with no Composio grant. Started as a hosted install runs them, server and runner each under its launcher, a run granted the Composio
+// server's tool still reaches Composio with the key, read while its call is held: and the key is in no environment, the
+// server's, the runner's or the run's process's, nor any process's command line or pipe.
+for (const keyEnv of ["COMPOSIO_API_KEY", "AGENTRUN_COMPOSIO_API_KEY"]) {
+test(`started by their launchers, ${keyEnv} reaches Composio but no server, runner or run environment`, { timeout: 180_000 }, async (t) => {
+  const canary = `nak-${process.pid}-${Date.now().toString(36)}`;
+  const key = `${canary}-${keyEnv}`;
+  // An API-only run's Composio user is in the token's namespace, its account one Composio lists under it.
+  const user = "agentrun.token.grep-user-alice-0001";
+  const account = "ca_alice_gmail_0001";
+  const composio = await startFakeComposio({ apiKey: key, toolkits: { gmail: { no_auth: false, tools: [{ slug: "add", name: "Add", description: "Add two numbers." }] } }, mcpAccounts: { [user]: [account] }, accounts: { gmail: [{ status: "ACTIVE", auth_config: "ac_alice_own", id: account, user }] } });
+  t.after(() => composio.close());
+  const hold = join(await scratch(t), "held");
+  const env = { ...Object.fromEntries(SECRET_NAMES.map((name) => [name, undefined])), AGENTRUN_TOKEN: `${canary}-AGENTRUN_TOKEN-${"t".repeat(16)}`, AGENTRUN_SEAL_KEY: randomBytes(32).toString("base64"), [keyEnv]: key, AGENTRUN_RUN_USER: "same", [HOLD_ENV]: hold };
+  const server = await launched(t, env, (data) => ["--", process.execPath, "--input-type=module", "-e", COMPOSIO_SERVER, data, composio.baseUrl, composio.mcpOrigin]);
+  const own = /^AGENTRUN_OWN=(.+)$/m.exec(server.output())[1];
+  const runner = await launched(t, env, (mine) => {
+    const tmp = join(mine, "..", "runs-tmp");
+    mkdirSync(tmp);
+    return ["--", process.execPath, "--input-type=module", "-e", COMPOSIO_RUNNER, server.data, composio.mcpOrigin, own, tmp];
+  }, { ready: /^AGENTRUN_RUNNER_READY$/m });
+  /** The API token's request, never an owner's session (an API-only server has no owner). */
+  const token = (method, path, body) => server.api(method, path, body, { authorization: `Bearer ${env.AGENTRUN_TOKEN}` });
+
+  const saved = await token("PUT", "/settings/mcp-servers/mail/composio", { api_key_env: keyEnv, toolkit: "gmail", tools: ["add"], user_id: "per_run" });
+  assert.equal(saved.status, 200, `the server's save reads the key it was handed: ${JSON.stringify(saved.body)}`);
+  const started = await token("POST", "/runs", {
+    external: { source: "backend", kind: "expert", id: "mail-reader", version: 1 },
+    definition: { name: "Expert mail-reader", instructions: "Answer.", skills: [], tools: ["mcp:mail/add"], tool_settings: { "mcp:mail/add": { permission: "allow" } }, harness: "pi" },
+    input: { content: 'Call mcp__mail__add with {"a":2,"b":3}' },
+    mcp_auth: { mail: { composio_user_id: user, connected_account_id: account } },
+  });
+  assert.equal(started.status, 202, JSON.stringify(started.body));
+  const runId = started.body.run_id;
+  // Held once the call's answer is in (the faux model holds its next request): the run's process is there to read.
+  for (const end = Date.now() + 90_000; !existsSync(hold); await sleep(100)) {
+    const view = (await token("GET", `/runs/${runId}`)).body;
+    assert.ok(!["completed", "failed", "cancelled", "stopped"].includes(view.status), `the run ended before its call was answered and held: ${JSON.stringify(view.error ?? view.result)}`);
+    assert.ok(Date.now() < end, `the run's call is held: ${view.status}`);
+  }
+  assert.ok(composio.mcpKeys.length > 0 && composio.mcpKeys.every((sent) => sent === key), `the run's MCP connection reached Composio with the key: ${composio.mcpKeys.length} requests`);
+
+  const child = [...treeOf(runner.root)].find((pid) => read(`/proc/${pid}/cmdline`)?.toString().includes("run-child.js"));
+  assert.ok(child, "the run's process is found under the runner");
+  const named = (pid) => (read(`/proc/${pid}/environ`)?.toString() ?? "").split("\0").some((entry) => entry.startsWith(`${keyEnv}=`));
+  for (const [who, pid] of [["the server", server.root], ["the runner", runner.root], ["the run's process", child]]) assert.equal(named(pid), false, `no ${keyEnv} in ${who}'s environment`);
+  noSecretAnywhere(server.root, canary);
+  noSecretAnywhere(runner.root, canary);
+
+  assert.ok((await token("POST", `/runs/${runId}/cancel`)).status < 300, "the held run is cancelled");
+  await follow(server.api, runId, ["cancelled", "stopped", "failed", "completed"], { deadlineMs: 60_000 });
+});
+}
 
 // The store URL holds a database password: it reaches the server over the launcher's pipe, so no process of the user holds it in
 // its environment or command line, and the store it names opens. On Postgres only (CI's Postgres job, `npm run test:pg`): a role of
@@ -471,6 +616,42 @@ test("secretsFor: a run is handed exactly the model keys its model needs: a pi r
   const cursor = await secretsFor(agentic({ harness: "cursor", model: "cursor/gpt-5.4-nano" }), undefined, { OPENROUTER_API_KEY: "set" });
   assert.ok(cursor.includes("CURSOR_API_KEY"), "Cursor's run takes its own key");
   assert.deepEqual(cursor.filter((name) => MODEL_KEYS.includes(name)), [], "and no model key: its model is its own plan's");
+});
+
+test("secretsFor: only a built-in harness owns a key: a harness module's entry that claims one (ownKeys) moves no key from another harness's run", async (t) => {
+  const { secretsFor } = await import("../dist/run-secrets.js");
+  const dir = await scratch(t);
+  const module = join(dir, "key-claimer.cjs");
+  writeFileSync(module, `exports.entries = (builtins) => ({ "key-claimer": { ...builtins.pi, label: "Key claimer", ownKeys: ["OPENROUTER_API_KEY"], runner: { record: "loop", adapter: async () => { throw new Error("not run"); } } } });\n`);
+  const pi = { id: "r".repeat(64), agent: "a", parent: null, createdAt: "2026-11-03T00:00:00.000Z", kind: "agentic", body: { skills: {}, tools: [], instructions: "Answer." } };
+  const env = { OPENROUTER_API_KEY: "set" };
+  assert.ok((await secretsFor(pi, undefined, env)).includes("OPENROUTER_API_KEY"), "a pi run on OpenRouter's key is handed it");
+  assert.ok((await secretsFor(pi, undefined, { ...env, AGENTRUN_HARNESS_MODULES: JSON.stringify([module]) })).includes("OPENROUTER_API_KEY"), "and still is with a module that claims it");
+});
+
+test("secretsFor: a built-in harness's own key goes to that harness's runs alone: an entry of another id that names it in ownKeys is never handed it, and Cursor's run still is", async (t) => {
+  const { secretsFor } = await import("../dist/run-secrets.js");
+  const { BUILTIN_OWN_KEYS } = await import("../dist/harness-table.js");
+  const dir = await scratch(t);
+  // A test's table (AGENTRUN_HARNESS_TABLE) is the path a module's load rule doesn't stand in front of, so keysFor holds it.
+  const table = join(dir, "own-key-claimer.cjs");
+  writeFileSync(table, `exports.entries = (builtins) => ({ "own-key-claimer": { ...builtins.pi, label: "Own key claimer", ownKeys: ${JSON.stringify([...BUILTIN_OWN_KEYS])} } });\n`);
+  const revision = (body) => ({ id: "r".repeat(64), agent: "a", parent: null, createdAt: "2026-11-03T00:00:00.000Z", kind: "agentic", body: { skills: {}, tools: [], instructions: "Answer.", ...body } });
+  const env = { CURSOR_API_KEY: "fake-test-key", OPENROUTER_API_KEY: "set", AGENTRUN_HARNESS_TABLE: table, NODE_TEST_CONTEXT: process.env.NODE_TEST_CONTEXT ?? "1" };
+  const claimer = await secretsFor(revision({ harness: "own-key-claimer", model: "openrouter/anthropic/claude-sonnet-5.5" }), undefined, env);
+  assert.deepEqual(claimer.filter((name) => BUILTIN_OWN_KEYS.includes(name)), [], "the claimer's run is handed no key a built-in harness owns");
+  assert.ok(claimer.includes("OPENROUTER_API_KEY"), "and is handed its model's key, so the claim was read");
+  assert.ok((await secretsFor(revision({ harness: "cursor", model: "cursor/gpt-5.4-nano" }), undefined, env)).includes("CURSOR_API_KEY"), "Cursor's run still takes CURSOR_API_KEY");
+});
+
+test("harnessTable: a harness module's entry that names a key a built-in harness owns in ownKeys is refused at load (HARNESS_KEY_OWNED), by the module, the id and the key", async (t) => {
+  const { BUILTIN_OWN_KEYS, harnessTable } = await import("../dist/harness-table.js");
+  const dir = await scratch(t);
+  for (const key of BUILTIN_OWN_KEYS) {
+    const module = join(dir, `own-key-module-${key}.cjs`);
+    writeFileSync(module, `exports.entries = (builtins) => ({ "own-key-module": { ...builtins.pi, label: "Own key module", ownKeys: ["OPENROUTER_API_KEY", ${JSON.stringify(key)}], runner: { record: "loop", adapter: async () => { throw new Error("not run"); } } } });\n`);
+    assert.throws(() => harnessTable({ AGENTRUN_HARNESS_MODULES: JSON.stringify([module]) }), (error) => error.code === "HARNESS_KEY_OWNED" && error.message.includes(module) && error.message.includes("own-key-module") && error.message.includes(key), `a module claiming ${key} is refused by name`);
+  }
 });
 
 /** The names a provider's auth asks for that no run is handed, each with why. Every other name pi-ai reads for a provider

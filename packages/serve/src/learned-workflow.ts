@@ -34,7 +34,8 @@ import { defineTool, ROOT_CONVERSATION_ID, type ToolRegistration } from "@earend
 import { registerLabel, registerOutcome } from "./timeline/index.js";
 import { LEARNED_NODES, LEARNED_NODES_MAX, type LearnedEnded, type LearnedNode, type LoopRow } from "./learned-nodes.js";
 import { draftProblems, LEARNED_MAX_TURNS } from "./learn/index.js";
-import { repickLabels } from "./learn/check.js";
+import { repickLabels, repickSiteOf } from "./learn/check.js";
+import { capState, REPICK_MARK, repickMarked } from "./learn/repick.js";
 import { decisionsAsked, deniedDecisionWords } from "./learn/workflow-draft.js";
 import { DEFAULT_DECISION_PROVIDER } from "./decisions.js";
 import { type LearnedWorkflow, workflowLine } from "./learning.js";
@@ -55,6 +56,7 @@ import type { JsonValue, NestedCalls, Refusal } from "@parcha/agentrun-kernel";
 import type { RunDecisions } from "@parcha/agentrun-kernel/kernel/cap";
 import { workflowNodes } from "./model.js";
 import { type ReplayCalls, SKIPPED_WRITE, toolWord, unmarkedWords } from "./learn/replay-calls.js";
+import { WORKFLOW_FIRST_CALL, workflowDigest } from "./runner/workflow-first.js";
 
 /** What a learned_workflow call's approval card says of its MCP actions' arguments: a `{name}` in one is filled in as
  *  the workflow runs. */
@@ -221,6 +223,10 @@ export type LearnedWorkflowRun = {
    *  each call node runs, before `policy` is asked: a tool set to deny since the call began is then refused. None: the
    *  gate reads its settings live (main's process). */
   refresh?: () => Promise<void>;
+  /** Why a call node of `tool` with the arguments the workflow resolved is refused for a filed folder (tool-gate.ts
+   *  RunGate.filedRefused: a path in the folder an MCP tool's file setting files its answers in), asked as each call node
+   *  runs, after `policy`; undefined when it is not. None: no folder is filed for the run (main's process). */
+  filed?: (tool: string, args: unknown) => string | undefined;
   /** The run's own Workspace (on the runner: its local folder in Mode 1, its folder on the run's disk in Mode 2), which
    *  a decision node's images are read through. Absent: the local folder at `work`. */
   workspace?: Workspace;
@@ -264,6 +270,8 @@ export function learnedText(text: string): string {
 /** What a learned workflow's model node is refused with when it names a tool: it runs in a session of its own here.
  *  The check before the run refuses such a workflow first (draftProblems); this one holds should it not. */
 export const NODE_TOOLS_REFUSED = "a learned workflow's model node runs without tools here";
+/** What a re-pick's pass over the pages is refused with, unsent, when its state cannot fit learning.repick_max_chars. */
+export const REPICK_STATE_REFUSED = "a quote re-pick's pass over the pages is not sent past its cap";
 
 /** The tool's description, sent with every model request of the run, so it holds what a model needs to call it right and
  *  no more: one line of what the tool does (one call, by name, a JSON input with the listed fields, `*` marking a required
@@ -362,12 +370,14 @@ export function learnedWorkflowTool(run: LearnedWorkflowRun): ToolRegistration {
       const loops: LoopRow[] = [];
       // A replay's write the recording did not have (learn/replay-calls.ts) rides on the same entry, ran a node or not; so
       // does how the workflow ended (`ended`, LearnedEnded), the one thing a replay's outcome reads (workflow-first.ts
-      // pathMetrics): a replay run keeps its entry whatever ran, so a refusal before any node is read as one.
-      const keep = (signal: Context, ended?: LearnedEnded) => {
+      // pathMetrics). The entry is the call's record whatever ran (runner/workflow-calls.ts workflowCallsOf): its
+      // workflow's digest, who called it (the platform's call before the agent's first turn, WORKFLOW_FIRST_CALL, or the
+      // agent's own), so a refusal before any node is one call too (`refused`: it ran nothing, and the money rule counts
+      // it on no side), and a call stopped part way one with no `ended`.
+      const record = { call: ledger.call, workflow: flow.name, digest: workflowDigest(flow), caller: ledger.call === WORKFLOW_FIRST_CALL ? "platform" : "agent" };
+      const keep = (signal: Context, ended?: LearnedEnded, refused?: true) => {
         const skipped = run.replay?.skipped;
-        // A loop's exit counts too: a loop over an empty map ends no node, yet its row is the run's (metrics `loops`).
-        if (!trace.length && !loops.length && !skipped && !(run.replay && ended)) return undefined;
-        return api.commit(async (tx) => void (await tx.appendEntry(ROOT_CONVERSATION_ID, { kind: LEARNED_NODES, data: { call: ledger.call, workflow: flow.name, nodes: trace, ...(loops.length ? { loops } : {}), ...(skipped ? { replay_skipped: skipped } : {}), ...(ended ? { ended } : {}) } as never })), signal).catch(() => undefined);
+        return api.commit(async (tx) => void (await tx.appendEntry(ROOT_CONVERSATION_ID, { kind: LEARNED_NODES, data: { ...record, nodes: trace, ...(loops.length ? { loops } : {}), ...(skipped ? { replay_skipped: skipped } : {}), ...(ended ? { ended } : {}), ...(refused ? { refused } : {}) } as never })), signal).catch(() => undefined);
       };
       let said: Awaited<ReturnType<typeof runLearned>>;
       try {
@@ -376,21 +386,21 @@ export function learnedWorkflowTool(run: LearnedWorkflowRun): ToolRegistration {
         await keep(BACKGROUND_CONTEXT);
         throw error;
       }
-      await keep(context, said.ended);
+      await keep(context, said.ended, said.refused);
       return forModel(said.text, { isError: said.isError });
     },
   });
 }
 
 /** `flow` run on `input` for `run`: its output as its tool hands it back (learnedOutput), or why it did not run, and each of its nodes that ran (at most
- *  LEARNED_NODES_MAX), none for one refused before any node ran. Never throws, but on an abort. `ledger`: the tool call's,
+ *  LEARNED_NODES_MAX), none for one refused before any node ran (`refused`). Never throws, but on an abort. `ledger`: the tool call's,
  *  which each call node's paid requests are booked under, as a call of its own within it. `nodes`: where each node is
  *  added as it ends, the caller's to keep when the call is aborted (and so throws) part way. `nested`: the session's tools as calls nested in this one, which its MCP nodes run as; and the values its first run
  *  fixed (`memo`), so a rerun of the call (after a park, a crash) goes on from what its model, decision and call nodes
  *  answered then, its MCP calls with the arguments they were asked and approved with, each recorded one answered from its
  *  record, never sent twice. `loops`: where each loop's exit is added (LoopRow), never capped. */
-export async function runLearned(run: LearnedWorkflowRun, flow: LearnedWorkflow, input: unknown, signal?: AbortSignal, ledger?: Ledger, nodes: LearnedNode[] = [], nested?: NestedCalls, loops: LoopRow[] = []): Promise<{ text: string; isError: boolean; nodes: LearnedNode[]; ended: LearnedEnded }> {
-  const refuse = (why: string) => ({ text: `The learned workflow ${flow.name} was not run: ${why}`, isError: true, nodes, ended: "failed" as const });
+export async function runLearned(run: LearnedWorkflowRun, flow: LearnedWorkflow, input: unknown, signal?: AbortSignal, ledger?: Ledger, nodes: LearnedNode[] = [], nested?: NestedCalls, loops: LoopRow[] = []): Promise<{ text: string; isError: boolean; nodes: LearnedNode[]; ended: LearnedEnded; refused?: true }> {
+  const refuse = (why: string) => ({ text: `The learned workflow ${flow.name} was not run: ${why}`, isError: true, nodes, ended: "failed" as const, refused: true as const });
   if (!input || typeof input !== "object" || Array.isArray(input)) return refuse("its input must be a JSON object");
   const dsl = await import("@parcha/agentrun-dsl");
   // Checked again at the call, against the agent's own tools as its run has them, before any node runs: what merged under
@@ -416,6 +426,13 @@ export async function runLearned(run: LearnedWorkflowRun, flow: LearnedWorkflow,
   const doc = JSON.parse(flow.workflow);
   // Its quote re-pick loops (check.ts repickLabels): their exits are the run's re-picks (LoopRow `repick`).
   const repickAt = repickLabels(doc);
+  // The re-pick's pass over the run's pages (learning.repick, learn/repick.ts), by its label as the run gives it, with the
+  // most characters of state it sends: its prompt state is cut to that (capState), its longest strings first; the
+  // workflow's state, which the quote check after it reads, stays whole.
+  const pages = repickMarked(repickSiteOf(doc));
+  // The marker's key is the host's: an input holding it would pick the re-pick's pass (or fail its route), whatever the
+  // input's schema says of it, so such an input is refused before anything runs.
+  if (pages && Object.hasOwn(input as object, REPICK_MARK)) return refuse(`its input holds "${REPICK_MARK}", the key its quote re-pick keeps its pass under`);
   // What a node answered the first time this call ran it, in every rerun of the call (`nested.memo`, by `key`): a rerun
   // after a park or a crash goes on from the same answers, so its MCP calls are asked with the arguments a person saw,
   // and never does a node's work again: `work` is called only while no answer is recorded, so a model's request or a paid
@@ -467,8 +484,13 @@ export async function runLearned(run: LearnedWorkflowRun, flow: LearnedWorkflow,
     const ref = run.modelOf(tier);
     const model = !ref ? undefined : ref.provider === PORT_PROVIDER ? (run.modelName?.(tier) ?? undefined) : ref.modelId;
     if (model && typeof request.executionPath === "string") ranOn.set(request.executionPath, { model, ...(tier ? { tier } : {}) });
+    const cap = request.label === pages?.label ? pages.cap : undefined;
+    const user = cap === undefined ? request.user : capState(request.user, cap);
+    // A state past the cap with every string cut to nothing is never sent: the node fails and the re-pick hands back.
+    if (user === undefined) throw new Error(`${REPICK_STATE_REFUSED}: its node "${request.label}" holds more than learning.repick_max_chars (${cap}) characters of state with every string cut`);
+    const sent = user === request.user ? request : { ...request, user };
     // Its own signal, which the DSL ties to the call's (a sibling's failure, a deadline, the call's stop).
-    return fixed(`node:${nestedKey(request.label, request.executionPath, request.item)}`, async () => (await runnerFor(request.tier as string | undefined))(request));
+    return fixed(`node:${nestedKey(request.label, request.executionPath, request.item)}`, async () => (await runnerFor(request.tier as string | undefined))(sent));
   };
   type EffectRequest = { node: { label: string; via: string; tool?: string }; input: Record<string, unknown>; signal: AbortSignal; executionPath?: string; item?: { index: number } };
   const liveEffect = async ({ node, input: given, signal: own, executionPath, item }: EffectRequest) => {
@@ -499,6 +521,9 @@ export async function runLearned(run: LearnedWorkflowRun, flow: LearnedWorkflow,
     const permission = run.policy(tool!);
     if (permission === "deny") throw new Error(deniedText(tool!, undefined, run.denyFrom(tool!)));
     if (permission === "ask") throw new Error(`This ${tool} call needs a person's approval, which a workflow's call node cannot wait for; it was not run.`);
+    // Its arguments as the agent's own call's are held: a path in a filed folder is refused in the gate's words.
+    const filed = run.filed?.(tool!, given);
+    if (filed) throw new Error(filed);
     // Its paid requests booked under the tool's call, as a call of its own: the node, its execution path, its item in a map.
     const booked = ledger ? { ledger: { ...ledger, call: callId } } : {};
     return effect(given, { signal: own, env: run.env, work: run.work, ...(run.complete ? { complete: run.complete } : {}), ...(run.search ? { search: run.search } : {}), ...booked });
@@ -536,7 +561,8 @@ export async function runLearned(run: LearnedWorkflowRun, flow: LearnedWorkflow,
     const skipped = skippedWords();
     if (skipped) return skipped;
     if (result.status === "escalated") return { text: learnedText(handedBackText(flow.name, result.escalation, result.state, nodes)), isError: true, nodes, ended: "escalated" };
-    if (result.status !== "complete") return refuse(`it ended ${(result as { status: string }).status}`);
+    // It ran and ended neither way: failed, never a refusal (its nodes ran).
+    if (result.status !== "complete") return { text: `The learned workflow ${flow.name} was not run: it ended ${(result as { status: string }).status}`, isError: true, nodes, ended: "failed" };
     return { text: learnedText(learnedOutput(result.output)), isError: false, nodes, ended: "complete" };
   } catch (error) {
     if (signal?.aborted) throw error;

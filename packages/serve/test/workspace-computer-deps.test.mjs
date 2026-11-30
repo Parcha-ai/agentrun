@@ -21,7 +21,7 @@ import { fauxComputers } from "../dist/faux-computers.js";
 import { DEFAULT_BOX_ALLOW } from "../dist/box-settings.js";
 import { startServe } from "../dist/index.js";
 import { putSealedKey } from "../dist/server-keys.js";
-import { computerDepsFrom as depsFrom, computerSpecOf, dockerHostAddressesOf, dockerVolumeOf, localWorkspace } from "../dist/workspace/index.js";
+import { boxMaxTunnelsOf, computerDepsFrom as depsFrom, computerSpecOf, dockerHostAddressesOf, dockerVolumeOf, localWorkspace } from "../dist/workspace/index.js";
 import { fakeComputer } from "./workspace-fake-computer.mjs";
 import { KINDS } from "./workspace-kinds-fixture.mjs";
 import { withEnv } from "./support.mjs";
@@ -162,7 +162,8 @@ test("the composer builds a working claim on a docker box: the real Docker provi
   const store = await savedKeysStore(sealKey);
   // The production builder (providerFor), told only where the fake daemon file and its cache are; docker is the one on PATH.
   const load = (id, options) => providerFor(id, { ...options, daemonPath: fake.daemonPath, daemonCache: fake.cache });
-  const { computerForClaim, computerDeps } = computerDepsFrom({ env: ENV, store, sealKey, load });
+  // The server's environment holds the PATH the fake is first on: the provider hands docker that PATH, never this process's.
+  const { computerForClaim, computerDeps } = computerDepsFrom({ env: { ...ENV, PATH: process.env.PATH }, store, sealKey, load });
   const answer = await computerForClaim({ runId: "run-1", epoch: 3, computer: { kind: "sandbox", provider: "docker" } }, store, { ...computerDeps, mode: 1, workspace: localWorkspace(root), sealKey });
   assert.equal(answer.computer?.kind, "sandbox", "a kinded RunComputer");
   const run = fake.calls().find((args) => args[0] === "run");
@@ -324,6 +325,18 @@ test("AGENTRUN_DAYTONA_SNAPSHOT is the image of a Daytona computer and of no oth
   assert.equal(computerSpecOf({ AGENTRUN_FIXTURE_IMAGE: "fixture-template" })(declared, "sandbox", {}).image, "fixture-template");
 });
 
+// AGENTRUN_E2B_TEMPLATE names the template every E2B computer starts from in place of the box one, by E2B's imageEnv,
+// as AGENTRUN_DAYTONA_SNAPSHOT names Daytona's; unset or blank, none, and its prepareImage() answers the box template.
+test("AGENTRUN_E2B_TEMPLATE is the image of an E2B sandbox and desktop and of no other provider's; unset or blank, none", async () => {
+  const spec = computerSpecOf({ AGENTRUN_E2B_TEMPLATE: " osworld-ubuntu " });
+  for (const kind of ["sandbox", "desktop"]) assert.equal(spec(entryOf("e2b"), kind, {}).image, "osworld-ubuntu", kind);
+  assert.equal(spec(entryOf("daytona"), "sandbox", {}).image, DAYTONA_DEFAULT_SNAPSHOT, "Daytona keeps its own");
+  assert.equal("image" in spec(entryOf("modal"), "sandbox", {}), false, "Modal's prepareImage() answers its box image");
+  for (const env of [{}, { AGENTRUN_E2B_TEMPLATE: "" }, { AGENTRUN_E2B_TEMPLATE: "  " }]) {
+    assert.equal("image" in computerSpecOf(env)(entryOf("e2b"), "sandbox", {}), false, JSON.stringify(env));
+  }
+});
+
 // A vendor-hosted computer that runs only on the vendor's own network (the cloud phone's provider declares ["open"]):
 // under a list, the server's default or the operator's own, it runs open, never refused for the list (this server's
 // list can't reach it); under an explicit none, the operator's word for no network at all, it is refused in words.
@@ -390,7 +403,8 @@ test("a desktop under the default list is open, under the operator's list that l
   const desktops = PROVIDERS.filter((one) => one.kinds.includes("desktop") && one.network?.includes("open"));
   assert.deepEqual(desktops.map((one) => one.id).filter((id) => ["docker", "agent37", "e2b"].includes(id)).sort(), ["agent37", "docker", "e2b"], "Docker's, Agent37's and E2B's desktops make open");
   for (const entry of desktops) {
-    const spec = (env, run) => computerSpecOf({ AGENTRUN_DOCKER_IMAGE: image, ...env })(entry, "desktop", { networks: entry.network, maxLifetimeMs: 3_600_000, ...run });
+    // Daytona's desktop starts from the operator's snapshot of box/Dockerfile, as its dial needs.
+    const spec = (env, run) => computerSpecOf({ AGENTRUN_DOCKER_IMAGE: image, AGENTRUN_DAYTONA_SNAPSHOT: "agentrun-box-0123456789ab", ...env })(entry, "desktop", { networks: entry.network, maxLifetimeMs: 3_600_000, ...run });
     assert.equal(spec({}, { boxAllow: [...DEFAULT_BOX_ALLOW] }).network, "open", `${entry.id}: the launch's default list`);
     assert.equal(spec({}, {}).network, "open", `${entry.id}: no box_allow, this server's default list`);
     assert.deepEqual(spec({}, { boxAllow: ["example.com"], boxAllowSet: true }).network, { allow: ["example.com"] }, `${entry.id}: the launch's operator list`);
@@ -499,25 +513,37 @@ test("the composer builds every provider through the one provider builder, and g
   assert.equal(typeof computerDeps.spec, "function");
 });
 
-test("the local browser's provider is built with the server's Chrome lookup (CHROME_PATH, PI_BROWSER_CHROME, PATH) and no other variable", async () => {
+test("the local browser's provider is built with the server's Chrome lookup (CHROME_PATH, PI_BROWSER_CHROME, PATH) and what Chrome reads (HOME, the display, the locale), and no other variable", async () => {
   const built = [];
-  const env = { CHROME_PATH: "/opt/chrome/chrome", PI_BROWSER_CHROME: "/opt/pi/chrome", PATH: "/opt/bin:/usr/bin", ANTHROPIC_API_KEY: mark("model-key") };
+  const reads = { PATH: "/opt/bin:/usr/bin", HOME: "/home/agentrun", DISPLAY: ":99", LANG: "C.UTF-8" };
+  const env = { CHROME_PATH: "/opt/chrome/chrome", PI_BROWSER_CHROME: "/opt/pi/chrome", ...reads, ANTHROPIC_API_KEY: mark("model-key"), AGENTRUN_UNLISTED_SETTING: "plain" };
   const { computerDeps, factories } = computerDepsFrom({ env, store: memoryStore(), sealKey: undefined, kinds: KINDS, load: async (id, options) => (built.push([id, options]), {}) });
   await computerDeps.providers["local-chrome"]({}, { ledger: {} });
   await factories["local-chrome"]({});
   assert.deepEqual(built.map(([id]) => id), ["local-chrome", "local-chrome"], "the claim's and Settings → Computers' alike");
-  for (const [, options] of built) assert.deepEqual(options.env, { CHROME_PATH: "/opt/chrome/chrome", PI_BROWSER_CHROME: "/opt/pi/chrome", PATH: "/opt/bin:/usr/bin" });
+  for (const [, options] of built) assert.deepEqual(options.env, { CHROME_PATH: "/opt/chrome/chrome", PI_BROWSER_CHROME: "/opt/pi/chrome", ...reads }, "the local browser is built with what Chrome reads of the server's environment");
 });
 
-test("the phone's provider is built with the server's PHONE_HARNESS_APKS, the APKs every phone installs, and no other variable", async () => {
+test("the Docker provider is built with what the docker CLI reads of the server's environment (where the daemon and its config are, PATH, HOME, a proxy), and no key or other variable", async () => {
+  const built = [];
+  const reads = { PATH: "/opt/bin:/usr/bin", HOME: "/home/agentrun", DOCKER_HOST: "unix:///run/docker.sock", DOCKER_CONFIG: "/etc/agentrun/docker", HTTPS_PROXY: "http://proxy.example.com:3128" };
+  const env = { ...reads, ANTHROPIC_API_KEY: mark("model-key"), AWS_SECRET_ACCESS_KEY: mark("aws-key"), AGENTRUN_UNLISTED_SETTING: "plain" };
+  const { computerDeps, factories } = computerDepsFrom({ env, store: memoryStore(), sealKey: undefined, kinds: KINDS, load: async (id, options) => (built.push([id, options]), {}) });
+  await computerDeps.providers.docker({}, { ledger: {} });
+  await factories.docker({});
+  assert.deepEqual(built.map(([id]) => id), ["docker", "docker"], "the claim's and Settings → Computers' alike");
+  for (const [, options] of built) assert.deepEqual(options.env, reads, "the Docker provider is built with what docker reads of the server's environment");
+});
+
+test("the phone's provider is built with the server's PHONE_HARNESS_APKS, the APKs every phone installs, and what its adb reads, and no other variable", async () => {
   const built = [];
   const apks = `/srv/apks/wikipedia.apk@sha256:${"a".repeat(64)}`;
-  const env = { PHONE_HARNESS_APKS: apks, PATH: "/opt/bin:/usr/bin", PHONE_HARNESS_API_KEY: mark("phone-key") };
+  const env = { PHONE_HARNESS_APKS: apks, PATH: "/opt/bin:/usr/bin", ANDROID_HOME: "/opt/android-sdk", ADB_SERVER_SOCKET: "tcp:adb.invalid:5037", PHONE_HARNESS_API_KEY: mark("phone-key"), AGENTRUN_UNLISTED_SETTING: "plain" };
   const { computerDeps, factories } = computerDepsFrom({ env, store: memoryStore(), sealKey: undefined, kinds: KINDS, load: async (id, options) => (built.push([id, options]), {}) });
   await computerDeps.providers["phone-harness"]({}, { ledger: {} });
   await factories["phone-harness"]({});
   assert.deepEqual(built.map(([id]) => id), ["phone-harness", "phone-harness"], "the claim's and Settings → Computers' alike");
-  for (const [, options] of built) assert.deepEqual(options.env, { PHONE_HARNESS_APKS: apks });
+  for (const [, options] of built) assert.deepEqual(options.env, { PHONE_HARNESS_APKS: apks, PATH: "/opt/bin:/usr/bin", ANDROID_HOME: "/opt/android-sdk" });
 });
 
 test("every remote provider is built with the server's dial, the one the server holds, and a local one with none; a runner of its own process gives none", async () => {
@@ -558,6 +584,45 @@ test("the claim's Docker provider gets the Docker host's addresses as its egress
   await unset.answer.release();
   // The computer package's own Docker provider takes the option as given (its egress options' check), built with no call
   // to Docker.
+  const provider = await providerFor("docker", { daemonPath: join(scratch(), "computerd"), user: "1000:1000", egress: options.egress, image: { image: DEFAULT_DOCKER_IMAGE } });
+  assert.equal(typeof provider.create, "function");
+});
+
+// AGENTRUN_BOX_MAX_TUNNELS: how many connections a Docker computer's egress proxy holds open at once. A whole number
+// from 1 to 256 (the proxy's descriptor limit holds two per connection); anything else is refused in words at the start,
+// never clamped.
+test("AGENTRUN_BOX_MAX_TUNNELS is a whole number from 1 to 256; unset or empty is the proxy's default; anything else is refused, named", () => {
+  assert.equal(boxMaxTunnelsOf({}), undefined);
+  assert.equal(boxMaxTunnelsOf({ AGENTRUN_BOX_MAX_TUNNELS: "  " }), undefined);
+  assert.equal(boxMaxTunnelsOf({ AGENTRUN_BOX_MAX_TUNNELS: "1" }), 1);
+  assert.equal(boxMaxTunnelsOf({ AGENTRUN_BOX_MAX_TUNNELS: " 128 " }), 128);
+  assert.equal(boxMaxTunnelsOf({ AGENTRUN_BOX_MAX_TUNNELS: "256" }), 256);
+  for (const bad of ["0", "257", "1000", "064", "12.5", "-1", "abc", "1e2"]) {
+    assert.throws(() => boxMaxTunnelsOf({ AGENTRUN_BOX_MAX_TUNNELS: bad }), { message: `AGENTRUN_BOX_MAX_TUNNELS ${JSON.stringify(bad)} is not a whole number from 1 to 256: it caps the connections a Docker computer's egress proxy holds open at once (unset, 64)` }, bad);
+  }
+});
+
+test("a server whose AGENTRUN_BOX_MAX_TUNNELS is out of range doesn't start, in words naming the setting", async (t) => {
+  withEnv(t, { AGENTRUN_BOX_MAX_TUNNELS: "300" }, ["AGENTRUN_BOX_MAX_TUNNELS"]);
+  const data = join(scratch(), "agents");
+  // A server that starts anyway is closed, so the test fails instead of holding the process open.
+  const started = startServe({ data, port: 0, faux: new URL("./fixtures/faux-probe.mjs", import.meta.url).pathname });
+  await assert.rejects(started.then(async (serve) => (await serve.close(), serve)), { message: /^AGENTRUN_BOX_MAX_TUNNELS "300" is not a whole number from 1 to 256/ });
+});
+
+test("the claim's Docker provider gets the egress proxy's cap as its egress.maxTunnels when the setting names one, beside the host's addresses, and none otherwise", async () => {
+  const capped = await placeClaim({ mode: "sandbox", box: "docker" }, [...DEFAULT_BOX_ALLOW], {}, { ...ENV, AGENTRUN_BOX_MAX_TUNNELS: "128" });
+  const [[id, options]] = capped.record.loaded;
+  assert.equal(id, "docker");
+  assert.deepEqual(options.egress, { maxTunnels: 128 });
+  await capped.answer.release();
+  const both = await placeClaim({ mode: "sandbox", box: "docker" }, [...DEFAULT_BOX_ALLOW], {}, { ...ENV, AGENTRUN_BOX_MAX_TUNNELS: "32", AGENTRUN_DOCKER_HOST_ADDRESSES: "172.17.0.1" });
+  assert.deepEqual(both.record.loaded[0][1].egress, { hostAddresses: ["172.17.0.1"], maxTunnels: 32 });
+  await both.answer.release();
+  const unset = await placeClaim({ mode: "sandbox", box: "docker" }, [...DEFAULT_BOX_ALLOW]);
+  assert.equal(unset.record.loaded[0][1].egress, undefined, "no cap is made up");
+  await unset.answer.release();
+  // The computer package's own Docker provider takes the cap as given (its egress options' check), built with no call to Docker.
   const provider = await providerFor("docker", { daemonPath: join(scratch(), "computerd"), user: "1000:1000", egress: options.egress, image: { image: DEFAULT_DOCKER_IMAGE } });
   assert.equal(typeof provider.create, "function");
 });
@@ -670,7 +735,9 @@ test("on compose, the default allow-list's Docker computer is made with every mo
     });
     const claim = computerForClaim({ runId: "run-1", epoch: 1, computer: { kind: "sandbox", provider: "docker" }, boxAllow: [...DEFAULT_BOX_ALLOW] }, store, { ...computerDeps, mode: 1, workspace: localWorkspace(work), sealKey });
     if (!found) {
-      await assert.rejects(claim, { code: "computer_unavailable", message: /this provider runs in a container/ });
+      // The provider's refusal (code refused) reaches the run in serve's sentence; its words, which name the fix, go to
+      // the runner log, and Settings → Computers says the fix before any run (place-offers.ts).
+      await assert.rejects(claim, { code: "computer_unavailable", message: "Docker could not start a sandbox computer: Docker refused the sandbox, or no longer has it. Try again, and a new one starts." });
       assert.deepEqual(calls().filter((args) => args[0] === "run"), [], "nothing is made");
       continue;
     }

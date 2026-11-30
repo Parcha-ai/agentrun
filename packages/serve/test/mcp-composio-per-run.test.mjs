@@ -1,8 +1,8 @@
 // A per-run Composio server: the Composio preset saved with `user_id: "per_run"` keeps no Composio user and no connected
 // account in its address, and each run binds it to one (`mcp_auth.<server> = {composio_user_id, connected_account_id?}`
 // on POST /runs, POST /agents/{id}/runs and POST /runs/{id}/messages). The runner's claim calls Composio's MCP endpoint as
-// that user and account for that run alone; a run bound to none is refused before anything is sent, in the per_run
-// missing-credential words; the binding is in no row, answer, span or log line, and the run's end erases it. A server saved
+// that user and account for that run alone; a run bound to none is offered none of its tools and sends nothing, its
+// timeline saying why in the per_run missing-credential words; the binding is in no row, answer, span or log line, and the run's end erases it. A server saved
 // for one user behaves as before. Composio's MCP endpoint refuses an address that names no user, its listing too (probed
 // live 2026-11-19), so the server's save, refresh, preview and an agent's save list its tools as a listing-only user no
 // binding can name. Fake Composio on loopback (fixtures/fake-composio.mjs, which refuses as Composio does), the faux MCP
@@ -13,8 +13,8 @@ import { startFakeComposio } from "./fixtures/fake-composio.mjs";
 import { startFakeMcp } from "./fixtures/fake-mcp-server.mjs";
 import { agent, follow, secretWritePath, serve, serverLog, storeBytes, whenFree } from "./support.mjs";
 
-const { UNUSABLE } = await import("../dist/mcp-probe.js");
-const { COMPOSIO_USER } = await import("../dist/composio-preset.js");
+const { unconnectedWords } = await import("../dist/mcp-probe.js");
+const { COMPOSIO_LISTING_USER, COMPOSIO_USER, COMPOSIO_USER_ID } = await import("../dist/composio-preset.js");
 const { composioMadeKey } = await import("../dist/composio-made.js");
 const { ISSUE_ADDED } = await import("./fixtures/fake-composio.mjs");
 
@@ -25,15 +25,17 @@ const FAUX_MCP = new URL("./fixtures/faux-mcp.mjs", import.meta.url).pathname;
 // inbox read, a call that answers the account it runs as.
 const ADD = { slug: "add", name: "Add", description: "Add two numbers." };
 const TOOLKITS = { gmail: { no_auth: false, tools: [ADD] } };
-const USER_A = "grep-user-alice-0001";
+const USER_A = "host-user-alice-0001";
 const ACCOUNT_A = "ca_alice_gmail_0001";
-const USER_B = "grep-user-bob-0002";
+const USER_B = "host-user-bob-0002";
 const ACCOUNT_B = "ca_bob_gmail_0002";
 const OWNER = "owner-0001";
+// A Composio user id with a ':', such as a team's.
+const TEAM = "acme:ops-0042";
+const ACCOUNT_TEAM = "ca_team_gmail_0042";
 // Each Composio user's connected accounts, as the fake's MCP endpoint checks a call against them.
 // The preset's default user (`agentrun`) has its own account too: the one a single-user preset server calls as.
-const MCP_ACCOUNTS = { [USER_A]: [ACCOUNT_A], [USER_B]: [ACCOUNT_B], [OWNER]: ["ca_owner_gmail_0001"], [COMPOSIO_USER]: ["ca_shared_gmail_0001"] };
-const COMPOSIO_USER_ID = /^[A-Za-z0-9._@-]{1,128}$/;
+const MCP_ACCOUNTS = { [USER_A]: [ACCOUNT_A], [USER_B]: [ACCOUNT_B], [OWNER]: ["ca_owner_gmail_0001"], [TEAM]: [ACCOUNT_TEAM], [COMPOSIO_USER]: ["ca_shared_gmail_0001"] };
 const CALL = 'Call mcp__mail__add with {"a":2,"b":3}';
 const bind = (user, account) => ({ mail: { composio_user_id: user, ...(account ? { connected_account_id: account } : {}) } });
 
@@ -78,11 +80,25 @@ test("two users, one per-run Gmail server: B's run is called at Composio as B's 
   }
 });
 
-test("an unbound run of a per-run server is refused before any request, in UNUSABLE.perRunMissing's words; a bound run beside it reaches Composio", async (t) => {
+test("a user id with a ':' binds a run as any other does; a space, a slash or the listing-only user's ~ is still refused", async (t) => {
+  const s = await setup(t);
+  const team = await runOnce(s, bind(TEAM, ACCOUNT_TEAM));
+  assert.equal(toolCalls(team.sent).length, 1, `the team's one call reached Composio: ${team.answer}`);
+  assert.match(team.answer, /The tool said: 5/, "the team's call answered");
+  assert.deepEqual(team.sent.map(asWho), team.sent.map(() => [TEAM, ACCOUNT_TEAM]), "every request is as the team's user and account");
+  for (const user of ["acme:has space", "acme:a/b", COMPOSIO_LISTING_USER]) {
+    const refused = await s.api("POST", "/agents/reader/runs", { input: { content: "Hi" }, mcp_auth: bind(user, ACCOUNT_TEAM) });
+    assert.deepEqual([refused.status, refused.body.error?.fields?.[0]?.field, refused.body.error?.fields?.[0]?.reason], [422, "mcp_auth.mail.composio_user_id", "invalid"], `${user}: ${JSON.stringify(refused.body)}`);
+  }
+});
+
+test("an unbound run of a per-run server is offered none of its tools and sends nothing, its timeline saying why in UNUSABLE.perRunMissing's words; a bound run beside it reaches Composio", async (t) => {
   const s = await setup(t);
   const unbound = await runOnce(s);
   assert.deepEqual(unbound.sent.map((entry) => `${entry.http} ${entry.path} ${entry.method ?? ""}`), [], "Composio's MCP endpoint got nothing from the unbound run");
-  assert.ok(unbound.answer.includes(UNUSABLE.perRunMissing), `refused in the per_run missing words: ${unbound.answer}`);
+  assert.match(unbound.answer, /mcp__mail__add is not available/, `the model was offered no tool of it: ${unbound.answer}`);
+  const timeline = (await s.api("GET", `/runs/${unbound.id}/timeline`)).body.rows;
+  assert.deepEqual(timeline.filter((row) => row.kind === "phase" && String(row.summary).startsWith("The MCP server mail")).map((row) => row.summary), [unconnectedWords("mail")], "one note naming it and why");
   const bound = await runOnce(s, bind(USER_A));
   assert.equal(toolCalls(bound.sent).length, 1, `the bound run's call reached Composio: ${bound.answer}`);
   assert.deepEqual(bound.sent.map(asWho), bound.sent.map(() => [USER_A, null]), "as its user, with no account named when the binding names none");
@@ -239,11 +255,11 @@ test("a binding naming another user's account, or a user with no account, gets C
   assert.deepEqual(crossed.sent.map(asWho), crossed.sent.map(() => [USER_B, ACCOUNT_A]), "sent as bound");
   assert.doesNotMatch(crossed.answer, /The tool said: 5\b/, "the call ran nothing");
   assert.match(crossed.answer, /does not match the provided user ID/, crossed.answer);
-  const stranger = await runOnce(s, bind("grep-user-carol-0003"));
+  const stranger = await runOnce(s, bind("host-user-carol-0003"));
   assert.equal(toolCalls(stranger.sent).length, 1, stranger.answer);
   assert.doesNotMatch(stranger.answer, /The tool said: 5\b/, "the call ran nothing");
   assert.match(stranger.answer, /No connected account found for user ID/, stranger.answer);
-  assert.equal(stranger.answer.includes("grep-user-carol-0003"), false, "the bound user is cut from what the run shows, Composio's words included");
+  assert.equal(stranger.answer.includes("host-user-carol-0003"), false, "the bound user is cut from what the run shows, Composio's words included");
 });
 
 test("the console's edit form previews a per-run server at its saved address ({name, url, auth}): listed as the listing-only user, as a preview by name is", async (t) => {
@@ -285,7 +301,7 @@ async function literalPerRunServer(t, { triggered = false } = {}) {
   const row = await server.store.mcp.server("gh");
   const url = new URL(row.url);
   url.searchParams.set("user_id", LITERAL);
-  assert.ok(await server.store.mcp.rewrite({ name: row.name, url: url.href, auth: row.auth, protocol: row.protocol, tools: row.tools, prices: row.prices, serverInfo: row.serverInfo, instructions: row.instructions }, row.sealed), "the row rewritten");
+  assert.ok(await server.store.mcp.rewrite({ name: row.name, url: url.href, auth: row.auth, protocol: row.protocol, tools: row.tools, prices: row.prices, serverInfo: row.serverInfo, instructions: row.instructions }, row), "the row rewritten");
   const record = await server.store.settings.get(composioMadeKey("gh"));
   assert.equal(record.per_run, undefined, "the seed save wrote no per_run marker");
   await server.store.settings.put(composioMadeKey("gh"), { ...record, user: LITERAL });
@@ -323,4 +339,20 @@ test("saving that server again with user_id per_run while a Composio trigger use
   const turned = await free.api("PUT", "/settings/mcp-servers/gh/composio", { api_key: free.composio.apiKey, toolkit: "github", tools: ["add"], user_id: "per_run" });
   assert.equal(turned.status, 200, JSON.stringify(turned.body));
   assert.equal(new URL((await free.server.store.mcp.server("gh")).url).searchParams.has("user_id"), false, "saved per-run: its address names no user");
+});
+
+test("a run's connected-account check (composioListsAccount) asks Composio nothing for a user that is no Composio user id (blank, which Composio may read as every user's) and finds it unlisted; a user id is asked for its own accounts", async () => {
+  const { composioListsAccount } = await import("../dist/composio-preset.js");
+  const asked = [];
+  const account = "ca_runacct01";
+  const ask = async (_why, method, path) => {
+    asked.push(`${method} ${path}`);
+    return { items: [{ id: account, status: "ACTIVE", user_id: "run-user-1" }, { id: account, status: "ACTIVE", user_id: "" }] };
+  };
+  assert.equal(await composioListsAccount(ask, "run-user-1", "gmail", account), "listed", "control: a user id's own ACTIVE account is listed");
+  assert.equal(asked.length, 1, "control: Composio was asked once for that user's accounts");
+  asked.length = 0;
+  const blank = {};
+  for (const user of ["", " ", "a b"]) blank[JSON.stringify(user)] = await composioListsAccount(ask, user, "gmail", account);
+  assert.deepEqual({ blank, asked }, { blank: { '""': "unlisted", '" "': "unlisted", '"a b"': "unlisted" }, asked: [] }, "no Composio user id: unlisted, and Composio is never asked");
 });

@@ -1,14 +1,17 @@
 name: Install walk
+run-name: ${{ github.event_name == 'workflow_run' && format('Install walk at {0}', github.event.workflow_run.head_branch) || ' ' }}
 
 # The installer (packages/agentrun/install.sh) and `agentrun service` on fresh machines with no Node.js on PATH
 # (packages/agentrun/test/install-walk.sh): an Ubuntu container with no service manager, x64 and arm64; an Ubuntu VM with a
 # systemd user session; a macOS runner with launchd in its Aqua session. On a pull request or push it installs this
-# checkout's launcher, packed; after a release, the published one. The container also walks --tailscale with a fake
+# checkout's launcher, packed; after a release, the published one, from the tag's scripts (each checkout falls back to the
+# publish's commit), and the run is named for the tag. The container also walks --tailscale with a fake
 # tailscale (packages/agentrun/test/fake-tailscale.sh): no tailnet, no secret. No model is called. Not a required check.
 # The first-run jobs walk the setup prompt's own lines (docs/SKILL.md) from the installer to a finished first run on a
-# local model (walk-model.mjs, a stand-in for Ollama), the time against the bar (5 minutes) in the job summary: a
+# local model (walk-model.mjs, a fake Ollama the server lists and runs itself), the time against the bar (5 minutes) in the job summary: a
 # container on x64 and arm64, the systemd user service and the macOS LaunchAgent.
-# The vps job walks --vps as root on a runner whose Docker it purges first (packages/agentrun/test/vps-walk.sh): the
+# The vps job walks --vps as root on a runner whose Docker it purges first (packages/agentrun/test/vps-walk.sh), its
+# first install a DigitalOcean Droplet's user data (deploy/digitalocean/user-data.sh) as cloud-init runs it: the
 # release's published image, then, on a pull request or push, this checkout's, with a faux model (no key).
 
 on:
@@ -22,9 +25,10 @@ on:
       - 'packages/agentrun/test/first-run.sh'
       - 'packages/agentrun/test/fake-tailscale.sh'
       - 'packages/agentrun/test/vps-walk.sh'
+      - 'deploy/digitalocean/user-data.sh'
       - 'packages/agentrun/test/vps-faux-shell.mjs'
       - 'packages/agentrun/test/walk-model.mjs'
-      - 'packages/serve/test/fixtures/gateway-answers.mjs'
+      - 'packages/serve/test/fixtures/fake-ollama.mjs'
       - 'docs/SKILL.md'
       - '.github/workflows/install-walk.yml'
   push:
@@ -38,9 +42,10 @@ on:
       - 'packages/agentrun/test/first-run.sh'
       - 'packages/agentrun/test/fake-tailscale.sh'
       - 'packages/agentrun/test/vps-walk.sh'
+      - 'deploy/digitalocean/user-data.sh'
       - 'packages/agentrun/test/vps-faux-shell.mjs'
       - 'packages/agentrun/test/walk-model.mjs'
-      - 'packages/serve/test/fixtures/gateway-answers.mjs'
+      - 'packages/serve/test/fixtures/fake-ollama.mjs'
       - 'docs/SKILL.md'
       - '.github/workflows/install-walk.yml'
   workflow_run:
@@ -49,12 +54,22 @@ on:
   workflow_dispatch:
   # The daily walk (ways-in-daily.yml): the whole walk, on main's launcher.
   workflow_call:
+    inputs:
+      # The commit to walk: the daily walk hands it the release tag's after a publish. Empty: the event's own.
+      ref:
+        type: string
+        default: ''
+    outputs:
+      # Set when npm lacked the launcher's server and the walk installed this checkout's packed packages: the words for
+      # the daily walk's row (scripts/ways-in-report.mjs).
+      serve:
+        value: ${{ jobs.pack.outputs.serve }}
 
 permissions:
   contents: read
 
 concurrency:
-  group: ${{ github.workflow }}-install-walk-${{ github.event.pull_request.number || github.sha }}
+  group: ${{ github.workflow }}-install-walk-${{ github.event.pull_request.number || github.sha }}${{ inputs.ref && format('-{0}', inputs.ref) || '' }}
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 jobs:
@@ -62,17 +77,25 @@ jobs:
     name: lint and pack the launcher
     if: ${{ github.event_name != 'workflow_run' || github.event.workflow_run.conclusion == 'success' }}
     runs-on: ubuntu-latest
-    timeout-minutes: 10
+    # 10 minutes for the pack alone; the rest for the build when npm lacks the launcher's server (below).
+    timeout-minutes: 30
     outputs:
       package: ${{ steps.pack.outputs.package }}
+      serve: ${{ steps.pack.outputs.serve }}
     steps:
       - uses: actions/checkout@v4
+        with:
+          ref: ${{ inputs.ref || github.event.workflow_run.head_sha }}
       - uses: actions/setup-node@v4
         with:
           node-version: '24.22.3'
       - name: shellcheck
         run: shellcheck --severity=warning -s sh packages/agentrun/install.sh packages/agentrun/test/fake-tailscale.sh packages/agentrun/test/first-run.sh && shellcheck -x --severity=warning packages/agentrun/test/install-walk.sh packages/agentrun/test/vps-walk.sh
-      # After a release the walk installs what npm serves; otherwise this checkout's launcher.
+      # After a release the walk installs what npm serves; otherwise this checkout's launcher. That launcher pins its server
+      # at the release version, which npm has only once the release is published: from the release pull request to its
+      # publish, the walk installs this checkout's own packed packages for the @parcha ones npm lacks
+      # (packages/agentrun/test/walk-unpublished.mjs), and the `serve` output says so, for the job summary and the daily
+      # walk's table: a PASS then is this checkout's packages, never npm's.
       - name: Pack
         id: pack
         run: |
@@ -80,8 +103,18 @@ jobs:
           if [ "${{ github.event_name }}" = workflow_run ]; then
             echo "package=" >> "$GITHUB_OUTPUT"
           else
-            npm pack ./packages/agentrun --pack-destination launcher
-            echo "package=$(ls launcher)" >> "$GITHUB_OUTPUT"
+            package=$(npm pack ./packages/agentrun --pack-destination launcher --silent | tail -n 1)
+            echo "package=$package" >> "$GITHUB_OUTPUT"
+            need=$(node packages/agentrun/test/walk-unpublished.mjs plan "launcher/$package")
+            if [ -n "$need" ]; then
+              echo "npm lacks: $need"
+              npm ci --no-audit --no-fund
+              # It builds them first (the console before the server), packs them, and refuses a server with no console.
+              note=$(node packages/agentrun/test/walk-unpublished.mjs pack "launcher/$package" launcher /tmp/launcher)
+              echo "serve=$note" >> "$GITHUB_OUTPUT"
+              echo "::notice title=Install walk::$note"
+              echo "**Install walk:** $note" >> "$GITHUB_STEP_SUMMARY"
+            fi
           fi
           ls -la launcher
       - uses: actions/upload-artifact@v4
@@ -107,6 +140,8 @@ jobs:
     container: buildpack-deps:noble-curl
     steps:
       - uses: actions/checkout@v4
+        with:
+          ref: ${{ inputs.ref || github.event.workflow_run.head_sha }}
       - uses: actions/download-artifact@v4
         if: ${{ needs.pack.outputs.package != '' }}
         with:
@@ -132,6 +167,8 @@ jobs:
     timeout-minutes: 45
     steps:
       - uses: actions/checkout@v4
+        with:
+          ref: ${{ inputs.ref || github.event.workflow_run.head_sha }}
       - name: Walk
         env:
           BUILD: ${{ github.event_name != 'workflow_run' && '--build' || '' }}
@@ -158,6 +195,8 @@ jobs:
     timeout-minutes: 20
     steps:
       - uses: actions/checkout@v4
+        with:
+          ref: ${{ inputs.ref || github.event.workflow_run.head_sha }}
       - uses: actions/download-artifact@v4
         if: ${{ needs.pack.outputs.package != '' }}
         with:

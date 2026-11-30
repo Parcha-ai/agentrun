@@ -60,7 +60,9 @@ it by them alone:
 | A native two-way process stream | reads the stream's bytes itself | E2B, [`src/e2b.ts`](src/e2b.ts) |
 | Split calls: one starts a process, one streams its output as text, one call per stdin write; maybe no end of stdin or kill | the three calls, handed to `framedExec`, which queues the writes, decodes the output and kills by pid ([below](#a-text-exec-in-split-calls)) | Daytona, [`src/daytona.ts`](src/daytona.ts): a session command, its log WebSocket, and its input call, which takes whole lines; the tests' REST-shaped vendor, [`test/fake-text-host.mjs`](test/fake-text-host.mjs) |
 | The same, with the output as server-sent events (`text/event-stream`) | the same calls, with `sse` reading the events ([below](#output-as-server-sent-events)) | none yet; Hyperbrowser's shape, the same fake |
-| SSH to an sshd in the machine | opens one SSH channel per process, as the user and with the auth your vendor gives | Agent37, [`src/hosted/ssh-exec.ts`](src/hosted/ssh-exec.ts): root with a private key, over a WebSocket tunnel to the instance's sshd, and the shared pid wrapper for `kill`. Morph, [`src/morph.ts`](src/morph.ts): the same SshExec over plain TCP to the vendor's gateway, as the instance id with the instance's own key, read over REST; never an account key in the username, since an unpinned gateway would read it |
+| A WebSocket per process whose binary frames carry stdin, stdout, stderr and the exit, with its kill a call apart | the socket's frames as `framedExec`'s pieces, the kill by the session id the socket names | Fly Sprites, [`src/sprites.ts`](src/sprites.ts): its exec socket, its session's kill call, and its `max_run_after_disconnect` set short, since a process whose socket is gone has no reader left |
+| A WebSocket per process whose JSON text messages carry stdin, stdout, stderr and the exit, with no kill | the messages as `framedExec`'s pieces, bytes as latin1 strings, and the shared pid wrapper for `kill` | Northflank, [`src/northflank.ts`](src/northflank.ts): its command-exec socket, the token in the first message, never the URL. Output may trail the exit message (unverified until the live run), so the exit is read once the socket closes, or 30 s after the last output |
+| SSH to an sshd in the machine | opens one SSH channel per process, as the user and with the auth your vendor gives | Agent37, [`src/hosted/ssh-exec.ts`](src/hosted/ssh-exec.ts): root with a private key (the caller's, else one the provider makes, keeps in the store its descriptor's `secrets` names, and registers on the workspace before its first machine; a login refused while the vendor is still handing the key out is tried again, `deniedUntil`), over a WebSocket tunnel to the instance's sshd, and the shared pid wrapper for `kill`. Morph, [`src/morph.ts`](src/morph.ts): the same SshExec over plain TCP to the vendor's gateway, as the instance id with the instance's own key, read over REST; never an account key in the username, since an unpinned gateway would read it. InstaBox, [`src/instabox.ts`](src/instabox.ts): the same over plain TCP to the vendor's gateway, as a per-machine token its REST API mints (the username, no key), with the gateway's host key pinned by the sha256 the token's answer names (`SshLogin.hostKey`), and the pin required (`SshExecOptions.pinned`: a login with none opens no connection): a login that carries a credential pins the host it goes to |
 | An exec only inside its SDK | calls the SDK, loaded lazily and pinned exactly ([Wire it up](#wire-it-up)) | Modal's `sandbox.exec(argv, { mode: "binary" })`, [`src/modal.ts`](src/modal.ts). Modal has no kill for an exec, so its `kill` kills by the pid the shared wrapper reports |
 | Any binary two-way stream into the machine (a WebSocket, an open port) | runs a relay of yours in the image that starts the process and carries its three streams and its kill | none yet |
 | No exec, only screen and input calls | none: this isn't a `MachineHost`. Write a `ComputerProvider` with daemon `none` that answers the methods itself | Orgo's Windows and macOS desktops, [`src/orgo-desktop.ts`](src/orgo-desktop.ts); the phone harness, [`src/phone-harness.ts`](src/phone-harness.ts) |
@@ -248,7 +250,13 @@ AgentRun polls `get`. The exception is a vendor that applies a machine's setting
 its egress allowlist (`["none"]`, network none) and its idle hibernation timer: there `create` may wait until the
 machine is ready, within `ctx.timeoutMs`, set them, and answer then. Store `req.labels` on the machine, since `list`
 finds machines by them. Where your API keeps fewer or shorter labels than AgentRun writes, declare
-`labels: { count, bytes }` in `facts`, and where its values are short, `labels: { packed: { valueBytes } }`. Where your API takes `req.name` and refuses a name it already holds (a 409), throw
+`labels: { count, bytes }` in `facts`, and where its values are short, `labels: { packed: { valueBytes } }`. Packed,
+a machine's labels are stored as `agentrun` (its name) and `agentrun-0`, `agentrun-1` and on, and a caller's label
+under one of those names is refused at `check()`. Where your API keeps labels as a list of strings (Fly Sprites), store
+each as `name=value` (a packed value never holds `=`) and read the list back as a map, in any order; `valueBytes` is
+then the string's room less the longest name and the `=`. Where your listing answers no labels (Northflank's service
+list has no annotations), `list` reads each machine it keeps by `get`, a few at a time, and leaves out one gone between
+the two; filter the listing by the packed name first, so a lookup by name costs one read. Where your API takes `req.name` and refuses a name it already holds (a 409), throw
 `HostError("exists", …)`: AgentRun lists that name and adopts the machine, as a retry of the request does. `req.egress` is `false` for a computer whose network is `none`, except with an Archil storage
 mount. There AgentRun asks `true` so its root can reach Archil, and the agent's programs still have no network. It is
 `true` under `open` or a list: the egress proxy init starts goes out through the machine's network, and the agent's
@@ -309,7 +317,10 @@ Some vendors have states beyond these four:
 in the same shape as `get`. The listing finds; `get` answers: AgentRun takes only the ids from your listing and reads
 each one by `get` for its state, labels and end, and drops one `get` reads as not found. So your listing may be stale,
 as E2B's is (it can still show a deleted machine, or an end from before a timer moved). You may return machines that
-don't carry every label (your API filters by some, or none): AgentRun keeps the ones whose `get` does.
+don't carry every label (your API filters by some, or none): AgentRun keeps the ones whose `get` does. Your listing
+may also trail a create: create waits up to `timeouts.listedMs` (15 s) for it to show the new machine, then reads the
+machine by `get`, and keeps one that reads running with its labels (with a note), as Daytona's eventually consistent
+listing needs. Any other answer fails create `timeout`.
 
 ```ts
 	async list(labels: Record<string, string>, ctx: HostCall): Promise<Machine[]> {
@@ -380,7 +391,14 @@ function codeOf(error: unknown): ComputerErrorCode {
 
 **Optional hooks.** `upload(id, path, bytes, ctx)` puts a file in the machine. E2B has one because it has a file API;
 without it, AgentRun streams its daemon through `exec`'s stdin as base64 text, so the image needs `head` and
-`base64` (coreutils and busybox both have them). `extend(id, endsAt, ctx)` moves a machine's end when
+`base64` (coreutils and busybox both have them). The file lands as root's: a file API that writes as its own user
+(InstaBox's) is no `upload`, so leave it out, or write to a temporary path and move the file as root through `exec`. `download(id, path, ctx)` hands back a file's bytes, read as root;
+give it when your exec's output is slow (Daytona's is a log read at about 0.3 MB/s). A `files.read` past one chunk then
+takes its first chunk from the daemon and the rest from a copy AgentRun makes as the daemon's user (`setpriv`,
+util-linux) and downloads, so the read shows nothing that user can't read. A `tar.pull` (a synced folder's new
+directory, or a file past one chunk) is begun by the daemon, then made as a tar by that user (`find` and GNU `tar` in
+the image; one pull's at a time, and at most 256 MiB for the tars a connection holds at once) and downloaded; where a step fails, the daemon's pull is read as
+before. `extend(id, endsAt, ctx)` moves a machine's end when
 an agent extends its deadline: your timer with `lifetime: "vendor"`, AgentRun's deadline label with `"janitor"`. Never
 move it past its `agentrun.computer.max-deadline` label, which AgentRun writes only on a host with `extend`. When no end your API takes lands there, throw
 `HostError("limit", <why>)` and move nothing. AgentRun reads the end back through `get`, from the deadline label: if
@@ -389,6 +407,14 @@ extended: leave it out when what it moves (your timer, or with `"janitor"` your 
 `check(spec)` adds your own rules for a spec, such as image names; the spec it gets is an object whose fields aren't
 checked yet. Leave out what you don't need. Settings' test of your keys is one `list` by AgentRun's label, so a
 `list` must never create anything.
+
+**A vendor limit: boxd's reads.** On boxd, reads (`files.read`, and a process's output through `exec`) run near
+0.3 MB/s at boxd's exec round trip of about 95 ms, while uploads run near 3 MB/s (sandbox bench probes, 2026-11-24 and
+2026-11-28). A `download` hook wouldn't help: every boxd call goes through the grpc-js client of `@boxd-sh/sdk` 0.3.1,
+which it builds without `grpc-node.flow_control_window`, so the HTTP/2 receive window stays at 64 KiB and a read moves
+about that much a round trip. The provider can't set it: `BoxdOptions` takes no channel options. A local grpc-js
+stream of 10 MiB across a 100 ms round trip read at 0.32 MB/s with the SDK's options, and at 52.8 MB/s with a 16 MiB
+window.
 
 ### Machines that dial in
 
@@ -416,14 +442,24 @@ new HostedProvider(host, { daemonPath, dial: { url: process.env.AGENTRUN_PUBLIC_
   a tunnel (cloudflared, tailscale funnel) works. Run one server process: a machine's socket lands on the process it
   dialed. Without the address, or from a process with no attach hub, create is refused in words before your API is
   called. The daemon your machines fetch is `hostedDaemonPath(arch)`, the file whose SHA-256 they check.
+- **Machines that reach listed addresses alone** dial through a relay the operator runs on that list: give it as
+  `attachEgress` (`<IPv4 relay>:<port>`; Daytona's key `DAYTONA_ATTACH_EGRESS`). Create adds `AGENTRUN_ATTACH_EGRESS`
+  to the boot env, and the daemon fetch and the attach socket open TCP to the relay and speak TLS and HTTP to the public
+  host through it, unchanged.
 - **The token sits in the machine's env**, scoped to that machine (its kind, os and arch) until delete or its
   `backstopAt`, whichever comes first. A machine that never dials within `createMs` is deleted.
+- **Gap: one process creates a request.** Two `HostedProvider`s sharing one `MachineTokens` must not create the same
+  request name: a token goes by the machine's name, so the second mint replaces the first's token, and the delete that
+  settles the two machines revokes by name, which can cut the machine that is kept. Serve's requests carry the claim's
+  epoch, so two of its processes never share one.
 - **No Archil mount.** A spec with one is refused in words (`mountsOf` drops it on dial).
 - **A desktop over dial** works as on exec: create adds `DISPLAY` (`:0`) to the boot env, `agentrun-dial` gives it
-  to init, and once the machine dials, its X server and window manager start through computerd's `process.start` over
-  that socket, as the tool user. A machine minted a desktop may say `linux` (same os and arch) until its display
-  answers; a `connect` while it says `linux` fails as drift, as on exec. Every dial provider but Daytona takes one, from the box image, whose
-  `desktop` step (`box/install.sh`) installs Xvfb, xfwm4, xfce4-terminal, mousepad and firefox-esr. A desktop gets the
+  to init, and once the machine dials, its X server starts through computerd's `process.start` over that socket, as
+  the tool user. Where the host's facts say `windowManager`, computerd starts xfwm4 itself (init `--window-manager`;
+  see `daemon/internal/windowmanager`); hello's `windowManager` says how it went, and create waits on it. A machine
+  minted a desktop may say `linux` (same os and arch) until its display answers; a `connect` while it says `linux`
+  fails as drift, as on exec. Every dial provider but Render (linux alone, for now) takes one, from the box image, whose
+  `desktop` step (`box/install.sh`) installs Xvfb, xfwm4, xfce4-terminal, mousepad, firefox-esr and thunar. A desktop gets the
   sandbox's size, 2 CPUs and 4 GiB by default, which holds Xvfb at 1280x800, xfwm4 and a browser:
   - **E2B**: its default on either connect, from the box template (the template's own size).
   - **Fly Machines**: `kind: "desktop"`; 2 shared CPUs and 4 GiB (`guest`), up to 8 shared CPUs and 2 GiB a CPU
@@ -436,16 +472,23 @@ new HostedProvider(host, { daemonPath, dial: { url: process.env.AGENTRUN_PUBLIC_
   - **Modal**: `kind: "desktop"` on `connect: "dial"` alone; 2 CPUs and 4 GiB on Modal's VM runtime, with no GPU (a GPU
     sandbox runs on gVisor). On `connect: "exec"` the constructor refuses a desktop in words; the descriptor's desktop
     configuration selects dial itself.
-  - **Daytona** gives no desktop, on any connect. The window manager runs under
-    `unshare --user --map-current-user --net` as the tool user, and Daytona's container sandboxes run under Sysbox on a
-    kernel (Ubuntu 6.8) with `kernel.apparmor_restrict_unprivileged_userns=1`: there root makes every namespace, but the
-    tool user (uid 2510) can make a user namespace without writing its `uid_map`
-    (`unshare: write failed /proc/self/uid_map: Operation not permitted`) and can't make a network namespace (measured
-    11-19). Only computerd holds root, and having it start the window manager would change the protocol. The descriptor
-    declares no desktop and says why (`unserved.desktop`): serve refuses a desktop setting naming Daytona in those
-    words, and the constructor refuses `kind: "desktop"` in them on every connect.
+  - **Daytona**: `kind: "desktop"` on `connect: "dial"` alone, from the operator's snapshot of box/Dockerfile
+    (`AGENTRUN_DAYTONA_SNAPSHOT`) at its 2 CPUs and 4 GiB, with no GPU. Its container sandboxes run under Sysbox on a
+    kernel (Ubuntu 6.8) with `kernel.apparmor_restrict_unprivileged_userns=1`: root makes every namespace, but the tool
+    user (uid 2510) can't write a user namespace's `uid_map` and can't make a network namespace (measured 11-19), so
+    the window manager the client used to start under `unshare --user --net` failed there
+    (`unshare: write failed /proc/self/uid_map: Operation not permitted`). computerd starts it now, as root makes its
+    network namespace. On `connect: "exec"` the constructor refuses a desktop in kindRefusal's words, because a
+    desktop's sandbox boots from the snapshot and dials, and none has run through the toolbox's session commands. The
+    descriptor's desktop configuration selects dial itself. A self-hosted target whose runners let sandboxes reach
+    listed addresses alone needs `DAYTONA_ATTACH_EGRESS`, the operator's relay on that list (above), and for its
+    computers' HTTPS under network `open` or a list, `DAYTONA_PUBLIC_EGRESS`, the operator's gate on that list, which
+    each tunnel to port 443 goes to once the egress proxy's checks pass (`publicEgress`, init's `--public-egress`).
 
-  Xvfb and the window manager over the dial were verified live (dial desktop runs 11-18/19: E2B, Fly, Cloudflare, Modal).
+  Xvfb and the window manager over the dial were verified live (dial desktop runs 11-18/19: E2B, Fly, Cloudflare,
+  Modal), with the client starting the manager. computerd's own start of it ran live on Daytona over dial (11-20):
+  Core passed, the five desktop cases passed, every hello's `windowManager` said `running`, and a frame showed Mousepad
+  framed by xfwm4. The other hosts have not yet run computerd's start live.
 - **Prove it** as below. Your conformance module also exports `dialKit()`, the server your machines dial, for the
   Core case `provider.dial-token` (`test/fixtures/dial-provider.mjs` is one).
 - **No REST call that starts a machine?** Ship a relay the operator deploys once, as Cloudflare's
@@ -455,13 +498,25 @@ A provider that can do both takes one option, `connect: "exec" | "dial"`, read o
 its host's facts: on `dial` the host declares `connect: "dial"` and has no `exec` or `upload`, and create boots the
 machine with `req.boot.env`. Its descriptor declares the option as a setting with no default (`e2bConnect`,
 `modalConnect`, `daytonaConnect`), so exec holds unless the server's settings say dial. E2B, Modal and Daytona do this.
-Modal's create gives the sandbox `agentrun-dial` as its command and the env as `env`. Daytona's create sends the env as
-`env`, and the box snapshot's entrypoint runs `agentrun-dial`: Daytona runs a snapshot's entrypoint, never the image's
-CMD, so `box/build-daytona.py` names the CMD as the entrypoint ([README](README.md#daytona-on-dial)). E2B can't do
-either: a template's start command runs once at
-the template's build and never sees a create's env, so E2B's create starts `agentrun-dial` itself through envd, once,
-with the env as that one process's ([README](README.md#e2b-on-dial)). Their conformance modules' `dialKit()` refuse, since
-a machine dials the server that minted its token: the Core run happens inside the public server's process.
+Modal's create gives the sandbox `agentrun-dial` as its command and the env as `env`. The other two start
+`agentrun-dial` themselves, once. A template's start command runs once at the template's build and never sees a
+create's env, so E2B's create starts it through envd, with the env as that one process's
+([README](README.md#e2b-on-dial)). Daytona's create starts it in a toolbox session once the sandbox reads `started`,
+the URL on its line ([README](README.md#daytona-on-dial)). A host that starts it can give `dialLog(id)`, and a machine
+that never dials then fails with its last lines first. One that can also read its exit gives `dialExit(id)`: an
+`agentrun-dial` that exited fails create at once, and one that runs and keeps writing is waited for past `createMs`,
+up to twice it. With `redial(id)` too, an exit of 3 (its fetch failed) or 5 (its init never listened, and was ended)
+starts it once more in the same machine. Their conformance
+modules' `dialKit()` refuse, since a machine dials the server that minted its token: the Core run happens inside the
+public server's process.
+
+Render ([`src/render.ts`](src/render.ts)) dials alone and starts `agentrun-dial` itself the same way. Its runs take a
+command and no stdin, and its API names no command a sandbox runs at boot, so create posts the sandbox with the boot env
+(the attach URL left out), waits for it to read `running`, and starts `agentrun-dial` under `setsid` in one `runs/sync`
+call, which also writes the launch script and the computer's labels to files only root can read. Render keeps no
+labels: a sandbox's name gives the computer's own two, and `get` and `list` read the rest from that file. `dialLog`,
+`dialExit` and `redial` read and rerun the same files. The image is the box image as a sandbox build of the workspace
+(`agentrun-box-<tag>`), which `prepareImage()` imports once.
 
 #### Worked example: Fly Machines
 
@@ -480,7 +535,10 @@ For an app that exists in an org your token can't see, Fly answers `403 unauthor
 
 Core for any dial provider runs inside the server its machines dial: `packages/serve/scripts/dial-conformance.mjs`,
 in the server's image at `/opt/agentrun/packages/serve/scripts/`. It runs serve's attach routes on `$PORT`, runs Core
-with `--long`, prints the report between `DIAL-CONFORMANCE-REPORT-BEGIN` and `-END`, then idles until it is stopped
+with `--long`, prints the report between `DIAL-CONFORMANCE-REPORT-BEGIN` and `-END`, then idles until it is stopped.
+Before the report, a desktop's run prints the last whole-screen shot its cases read, as base64 lines between
+`DIAL-CONFORMANCE-FRAME-BEGIN <sha256> <bytes>` and `DIAL-CONFORMANCE-FRAME-END`. The report's `daemons` carry each
+hello's `windowManager`, so a live run shows that computerd started the manager
 (`--exit` exits 0 on a pass, else 1):
 
 ```sh
@@ -488,7 +546,11 @@ COMPUTER_FLY_API_TOKEN=… COMPUTER_FLY_APP=agentrun-computers-<org slug> AGENTR
   node packages/serve/scripts/dial-conformance.mjs --provider fly
 ```
 
-`COMPUTER_FLY_KIND=desktop` runs the desktop suite (unset, linux); Cloudflare and Modal's modules read `COMPUTER_CLOUDFLARE_KIND` and `COMPUTER_MODAL_KIND` the same way.
+Render's is `COMPUTER_RENDER_API_KEY=… COMPUTER_RENDER_WORKSPACE_ID=tea-… AGENTRUN_PUBLIC_URL=https://… PORT=8080 node
+packages/serve/scripts/dial-conformance.mjs --provider render`, with `COMPUTER_RENDER_IMAGE` naming a build of your own
+in place of the box build.
+
+`COMPUTER_FLY_KIND=desktop` runs the desktop suite (unset, linux); Cloudflare, Modal and Daytona's modules read `COMPUTER_CLOUDFLARE_KIND`, `COMPUTER_MODAL_KIND` and `COMPUTER_DAYTONA_KIND` the same way.
 
 ### Wire it up
 
@@ -505,8 +567,10 @@ export class E2BProvider extends HostedProvider {
 ```
 
 The same file exports `create(options)` and `conformance`, as `e2b.ts` does. Load your SDK
-lazily through a constant like `E2B_PACKAGE` and pin it exactly as a root devDependency. `test/vendor-sdks.test.mjs`
-finds that constant in your file and checks the pin.
+lazily with `vendorSdk(label, "<package>")` (`src/vendor-sdk.ts`), never an `import()` of your own, and pin it exactly in
+this package's `optionalDependencies`: a plain `npm install` then brings it, and without it `create` says
+`E2B needs the e2b package: npm install e2b@2.63.0`. `test/vendor-sdks.test.mjs` finds the call in your file and checks
+the pin against the lockfile.
 
 The descriptor is data. AgentRun's Settings page shows it, and the registry loads your file through `load`.
 
@@ -542,7 +606,8 @@ with no call; Agent37 registers the published image as a template (`agentrun-box
 
 If your vendor builds images in your account (a snapshot, a blueprint, a template), build the box image there.
 `box/install.sh` is every step of its build, as POSIX shell. Boot your vendor's base (`python:3.12-slim`, the box
-Dockerfile's `FROM`), put `install.sh` and `agentrun-archil` in one folder, run `install.sh` as root, and snapshot the
+Dockerfile's `FROM`, or an Ubuntu 24.04 base, where the desktop step takes `firefox-esr` from Mozilla's APT repository,
+key-checked and pinned: `box/README.md`), put `install.sh` and `agentrun-archil` in one folder, run `install.sh` as root, and snapshot the
 machine under a name that carries the recipe's hash. The provider in `test/conformance-image.test.mjs` runs this on the
 fake host, with an in-memory vendor:
 
@@ -585,7 +650,8 @@ Two more shapes take `box/Dockerfile` as it is, with no other base, layer or ent
 
 - **Your vendor takes an image from its own registry** (Vercel Sandbox, from Vercel Container Registry): build the box
   image and push it there under the tag `agentrun-box:<hash>` (`vercel vcr build docker . agentrun-box:<hash> --push`,
-  run in `box/`).
+  run in `box/`). [`src/vercel.ts`](src/vercel.ts) answers that tag with no call, since the push needs Docker, which a
+  provider doesn't run; a project without it refuses the create in words that give that command.
 - **Your vendor builds from a Dockerfile on its side** (Hyperbrowser, `hx vm image build --remote`, which uploads the
   build context): send `box/Dockerfile` with the rest of `RECIPE` (`install.sh` and `agentrun-archil`) as the context,
   and name the result `agentrun-box-<hash>`. A Hyperbrowser team image is a name, not an OCI tag.
@@ -683,15 +749,21 @@ the suite with your own key between two sweeps, from the repository root:
 npm ci --ignore-scripts && npm run build
 npm run build:daemon -w @parcha/agentrun-computer
 export AGENTRUN_COMPUTER_LIVE_<VENDOR>=1 COMPUTER_<VENDOR>_API_KEY=<your key>
-node packages/computer/dist/conformance/sweep.js --provider <vendor> --before /tmp/<vendor>-before.json
-npm run conformance -w @parcha/agentrun-computer -- --provider <vendor>
-node packages/computer/dist/conformance/sweep.js --provider <vendor> --after /tmp/<vendor>-before.json
+before="$(mktemp -d)/before.json"
+node packages/computer/dist/conformance/sweep.js --provider <vendor> --before "$before"
+npm run conformance -w @parcha/agentrun-computer -- --provider <vendor> --run "$(node -p 'require(process.argv[1]).run' "$before")"
+node packages/computer/dist/conformance/sweep.js --provider <vendor> --after "$before"
 ```
 
-The first sweep records what your account already holds. The second deletes anything the run left behind and prints
-what is still there. `--kind sandbox` or `--kind desktop` runs one kind's cases, and `-- --help` lists every flag.
+The first sweep records what your account already holds and mints the run's id, which `--run` gives the run. The second
+deletes anything that run left behind and prints what is still there. Each run takes a before file of its own, in a
+fresh `mktemp -d` folder: `--before` refuses a file that is already there. `--kind sandbox` or `--kind desktop` runs one kind's cases, and `-- --help` lists every flag.
 Add `--long` to the run you send: it runs the long cases, which wait minutes on your vendor's timers. `lifetime.idle`
 leaves a computer quiet for 6 minutes and must find it still running, its daemon answering.
+
+Run it on a plan that gives what a computer needs. A free plan that refuses it (InstaBox's free plan pauses a machine
+after 30 idle minutes and won't switch that off) fails the first create, and your host's `explain` should say so in
+words: the vendor's 403, and that the live run needs a paid plan.
 
 The report's last lines say the most computers the run had alive at once. If your plan keeps fewer (a free tier's few
 machines), add `--concurrency <n>`: a create waits for a computer to go, and the run's own computer is deleted while a
@@ -854,9 +926,17 @@ The package README's [Conformance](README.md#conformance) section has the JSON s
 
 ### The live sweep
 
-`--before <file>` records every machine listed with `agentrun.computer=1`. `--after <file>` deletes each new machine
-that carries a conformance run's label (`agentrun.conformance`) and reads it back gone. It leaves alone everything
-recorded before, and any new machine without that label, which belongs to someone else on the account. It prints
+`--before <file>` records every machine listed with `agentrun.computer=1`, and mints a run id that it records in the file
+and prints (`{"recorded":n,"file":...,"run":"<id>"}`). It makes the file, and refuses, with exit 2 and nothing listed,
+a file that is already there: two runs given one path would otherwise leave the first run's `--after` reading the second
+run's id. Give each run its own, from `mktemp -d`. The conformance CLI's `--run <id>` gives a run that id, and every
+computer it makes carries it as `agentrun.conformance`. `--after <file>` deletes each new machine whose
+`agentrun.conformance` is the file's run, and reads it back gone. It leaves alone everything recorded before and any
+other new machine: one of someone else on the account, or of another conformance run going on beside yours. A before
+file that names no run is refused before anything is listed. Two conformance processes may share one `--run`, such as
+a sandbox run and a desktop run under one before file: each also labels its computers with an id of its own,
+`agentrun.conformance.runner`, names its create requests by it, so neither finds the other's computers, and its own
+end-of-run sweep goes by that label, so the first to end never deletes the other's live computers. `--after` goes by the run's id alone and takes what either left. It prints
 `{"swept":n,"gone":m,"stillThere":[ids],"leftAlone":k}` and exits 0 when every swept machine is gone, 1 when one is
 still there, and 2 on a usage error. It reaches your API through the conformance module's `createHost({ env })`, which
 reads the same settings as the run and needs no live switch. If one account holds more than one place to list, such as

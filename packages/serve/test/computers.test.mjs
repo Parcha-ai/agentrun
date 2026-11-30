@@ -6,7 +6,7 @@
 // (workspace-resolve-computer.test.mjs).
 import assert from "node:assert/strict";
 import { randomBytes } from "node:crypto";
-import { mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
+import { chmod, mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { delimiter, join } from "node:path";
 import { test } from "node:test";
@@ -17,7 +17,13 @@ import { getSealedKey } from "../dist/server-keys.js";
 import { fakeFactories, KINDS, tools } from "./fixtures/computer-kinds.mjs";
 import { storeOn, T0 } from "./store-helpers.mjs";
 import { hostToolDefs } from "@parcha/agentrun-kernel/kernel";
-import { hostToolsOf, SHELL_NOTES } from "../dist/workspace/resolve-computer.js";
+import { hostToolsOf, registryHere, resolveComputer } from "../dist/workspace/resolve-computer.js";
+import { KEY_TABLE, settingOptions } from "../dist/computer-keys.js";
+
+/** What a computer that gives the run no shell of its own leaves out: a computer all the same, so never "no computer".
+ *  On this server's own disk (Mode 1), and on the owner's (Mode 2). */
+const APART_NONE = "This computer gives the run no shell: the agent gets the file tools only. Pick a computer that mounts the run's folder to run commands.";
+const APART_LOCAL = "This computer doesn't mount the run's folder: bash runs in a fresh container on the folder's own storage; background commands need a computer that mounts it.";
 
 /** A key's changed_at: the store's clock when it was saved. */
 const CHANGED = new Date(T0).toISOString();
@@ -35,7 +41,11 @@ async function setup(t, { mode = "local", settings, kinds = KINDS, env, unbuilt 
 test("an environment variable with a key's name overrides the saved one: source env, and the test takes its value", async (t) => {
   const { routes, built } = await setup(t, { env: { E2B_API_KEY: "fake-test-key", PATH: "/usr/bin" } });
   const view = await routes.view();
-  assert.deepEqual(providerOf(view, "sandbox", "e2b").secrets, [{ name: "computer:e2b:E2B_API_KEY", set: true, source: "env", changed_at: null }]);
+  // The key, then E2B's three optional operator settings, unset here (its domain, API URL and template).
+  assert.deepEqual(providerOf(view, "sandbox", "e2b").secrets, [
+    { name: "computer:e2b:E2B_API_KEY", set: true, source: "env", changed_at: null },
+    ...["AGENTRUN_E2B_DOMAIN", "AGENTRUN_E2B_API_URL", "AGENTRUN_E2B_TEMPLATE"].map((name) => ({ name: `computer:e2b:${name}`, set: false, source: null, changed_at: null })),
+  ]);
   assert.equal(providerOf(view, "desktop", "e2b").ready, true, "set by the environment, no save needed");
   assert.deepEqual(await routes.test("e2b"), { ok: true, detail: "e2b: 2 computers" });
   assert.deepEqual(built.at(-1), ["e2b", { apiKey: "fake-test-key" }]);
@@ -63,11 +73,11 @@ test("Mode 1 (run folders on this machine): a sandbox is Docker's alone; a deskt
     assert.deepEqual(kindOf(view, kind).providers.map((one) => one.id), PROVIDERS.filter((one) => one.kinds.includes(kind)).map((one) => one.id), `${kind}: the providers whose capabilities serve the kind, in the registry's order`);
   }
   assert.ok(kindOf(view, "sandbox").providers.some((one) => one.id === "docker"), "Docker serves the sandbox kind");
-  assert.deepEqual(providerOf(view, "sandbox", "docker"), { id: "docker", name: "Docker", metered: false, secrets: [], required: [], ready: true, runs_refused: null, shell: "computer", host_tools: hostToolsOf("computer") });
+  assert.deepEqual(providerOf(view, "sandbox", "docker"), { id: "docker", name: "Docker", metered: false, secrets: [], required: [], ready: true, runs_refused: null, folder: "bind", shell: "computer", host_tools: hostToolsOf("computer") });
   assert.equal(providerOf(view, "sandbox", "daytona").metered, true, "metered as the kind registry says");
   assert.equal(providerOf(view, "sandbox", "daytona").ready, false);
   assert.match(providerOf(view, "sandbox", "daytona").why, /Daytona can't mount this server's run folders/);
-  assert.deepEqual(providerOf(view, "phone", "phone-harness"), { id: "phone-harness", name: "Phone harness", metered: true, secrets: [{ name: "computer:phone-harness:PHONE_HARNESS_API_KEY", set: false, source: null, changed_at: null }], required: ["computer:phone-harness:PHONE_HARNESS_API_KEY"], ready: false, why: "Phone harness needs PHONE_HARNESS_API_KEY saved: save it in Settings → Computers", runs_refused: null, network: "the vendor's own network; this server's allow-list doesn't apply", shell: "none", host_tools: ["read", "write", "edit"], shell_note: SHELL_NOTES.none });
+  assert.deepEqual(providerOf(view, "phone", "phone-harness"), { id: "phone-harness", name: "Phone harness", metered: true, secrets: [{ name: "computer:phone-harness:PHONE_HARNESS_API_KEY", set: false, source: null, changed_at: null }], required: ["computer:phone-harness:PHONE_HARNESS_API_KEY"], ready: false, why: "Phone harness needs PHONE_HARNESS_API_KEY saved: save it in Settings → Computers", runs_refused: null, folder: null, network: "the vendor's own network; this server's allow-list doesn't apply", shell: "none", host_tools: ["read", "write", "edit"], shell_note: APART_NONE });
   assert.equal(kindOf(view, "sandbox").offered, true);
   // What this server's allow-list means for each provider, from its descriptor's network and the kind: none for a sandbox
   // of Docker's or of a hosted computer that runs init's egress proxy (Daytona, Modal, E2B), which takes the list; for
@@ -126,6 +136,18 @@ test("Mode 2: a provider that takes the Archil mount and prepares no image holds
   for (const kind of ["sandbox", "desktop"]) assert.equal(modeRefusal(kind, e2b, "disk"), undefined, `e2b's ${kind}: it prepares its image`);
 });
 
+test("Mode 1: a sandbox provider that could hold the run's folder on an Archil disk (Mode 2) says to turn Archil on, beside Docker or none; one that couldn't keeps to Docker or none", () => {
+  const entry = (id) => PROVIDERS.find((one) => one.id === id);
+  // No route in the words (a view's why ends at the setting): the console's own place for it, Settings → Workspace.
+  const archil = (label) => `${label} can't mount this server's run folders (they are on its own disk): keep run folders on an Archil disk instead (turn on Archil in Settings → Workspace), or set this agent's computer to sandbox on Docker, or none (Settings → Computers)`;
+  // E2B, Modal and Agent37 mount the Archil disk; Daytona and boxd hold a synced folder on it.
+  for (const id of ["e2b", "modal", "agent37", "daytona", "boxd"]) assert.equal(modeRefusal("sandbox", entry(id), "local"), archil(entry(id).label), id);
+  // smol cloud takes neither (its own disk sits at /workspace): Archil on would not seat its sandbox either.
+  assert.equal(modeRefusal("sandbox", entry("smolcloud"), "local"), "smol cloud can't mount this server's run folders (they are on its own disk): set this agent's computer to sandbox on Docker, or none (Settings → Computers)");
+  assert.equal(modeRefusal("sandbox", entry("docker"), "local"), undefined, "Docker binds the folder");
+  assert.equal(modeRefusal("desktop", entry("e2b"), "local"), undefined, "a desktop holds no folder");
+});
+
 test("Mode 2: Docker's sandbox can't mount the owner's disk; Daytona's holds a synced folder, so it needs only its key; Modal's sandbox and E2B's and Agent37's sandbox and desktop are ready with their keys (their prepareImage answers the box image); a desktop, phone or browser is offered", async (t) => {
   const env = { MODAL_TOKEN_ID: "good-id", MODAL_TOKEN_SECRET: "good-secret", E2B_API_KEY: "fake-test-key", AGENT37_API_KEY: "not-a-secret", AGENT37_SSH_KEY: "not-a-secret-either" };
   const { routes } = await setup(t, { mode: "disk", env });
@@ -162,6 +184,20 @@ test("a kind no provider can serve here is not offered, and says why: in Mode 2 
   assert.deepEqual([kindOf(view, "phone").offered, kindOf(view, "phone").why, kindOf(view, "phone").providers], [false, "no provider serves a phone computer", []]);
 });
 
+test("each kind says whether its runs can record their screen here: a desktop, phone or browser with ffmpeg on the PATH can; without it, each says ffmpeg is missing; a sandbox and none never can, in words", async (t) => {
+  const { store } = await storeOn(t);
+  const viewOn = (path) => createComputerRoutes({ store, sealKey: randomBytes(32), kinds: KINDS, factories: fakeFactories().factories, tools, mode: "local", env: { PATH: path } }).view();
+  const records = (view) => Object.fromEntries(view.kinds.map((one) => [one.kind, one.record]));
+  const bin = await mkdtemp(join(tmpdir(), "record-path-"));
+  t.after(() => rm(bin, { recursive: true, force: true }));
+  const noFfmpeg = "ffmpeg isn't installed on this server (no ffmpeg command on PATH)";
+  const never = { none: { available: false, why: "with no computer, there is no screen to record" }, sandbox: { available: false, why: "a sandbox has no screen to record (a desktop, a phone or a browser does)" } };
+  assert.deepEqual(records(await viewOn(bin)), { ...never, desktop: { available: false, why: noFfmpeg }, phone: { available: false, why: noFfmpeg }, browser: { available: false, why: noFfmpeg } });
+  await writeFile(join(bin, "ffmpeg"), "#!/bin/sh\n");
+  await chmod(join(bin, "ffmpeg"), 0o755);
+  assert.deepEqual(records(await viewOn(`/nowhere${delimiter}${bin}`)), { ...never, desktop: { available: true }, phone: { available: true }, browser: { available: true } });
+});
+
 test("a key save takes only the provider's declared names, seals each in the store, answers names and saved flags only, and null removes", async (t) => {
   const { store, sealKey, routes } = await setup(t);
   await assert.rejects(routes.saveKeys("browserbase", { BROWSERBASE_API_KEY: "good-a", OPENAI_API_KEY: "sk-x" }), (error) => error instanceof KeysRefused && error.fields.map((f) => [f.field, f.reason]).join() === "OPENAI_API_KEY,not_allowed");
@@ -170,7 +206,7 @@ test("a key save takes only the provider's declared names, seals each in the sto
   for (const blank of [" ", "\t\n"]) await assert.rejects(routes.saveKeys("browserbase", { BROWSERBASE_API_KEY: blank }), (error) => error instanceof KeysRefused && error.fields[0].reason === "wrong_type" && /a non-empty string/.test(error.fields[0].message), JSON.stringify(blank));
   assert.deepEqual(await store.sealedKeys.all(), [], "nothing saved when any name is refused");
   const saved = await routes.saveKeys("browserbase", { BROWSERBASE_API_KEY: "good-b1", BROWSERBASE_PROJECT_ID: "good-proj" });
-  assert.deepEqual(saved, { id: "browserbase", name: "Browserbase", metered: true, secrets: [{ name: "computer:browserbase:BROWSERBASE_API_KEY", set: true, source: "console", changed_at: CHANGED }, { name: "computer:browserbase:BROWSERBASE_PROJECT_ID", set: true, source: "console", changed_at: CHANGED }], required: ["computer:browserbase:BROWSERBASE_API_KEY", "computer:browserbase:BROWSERBASE_PROJECT_ID"], ready: true, runs_refused: null, network: "the vendor's own network; this server's allow-list doesn't apply", shell: "none", host_tools: ["read", "write", "edit"], shell_note: SHELL_NOTES.none }, "the shared secret shape: set, where from, when changed; never a value; and the shell a browser gives (none: it mounts no folder)");
+  assert.deepEqual(saved, { id: "browserbase", name: "Browserbase", metered: true, secrets: [{ name: "computer:browserbase:BROWSERBASE_API_KEY", set: true, source: "console", changed_at: CHANGED }, { name: "computer:browserbase:BROWSERBASE_PROJECT_ID", set: true, source: "console", changed_at: CHANGED }], required: ["computer:browserbase:BROWSERBASE_API_KEY", "computer:browserbase:BROWSERBASE_PROJECT_ID"], ready: true, runs_refused: null, folder: null, network: "the vendor's own network; this server's allow-list doesn't apply", shell: "none", host_tools: ["read", "write", "edit"], shell_note: APART_NONE }, "the shared secret shape: set, where from, when changed; never a value; and the shell a browser gives (none: it mounts no folder)");
   assert.ok(!JSON.stringify(saved).includes("good-b1"), "never echoed");
   assert.ok(!JSON.stringify(await routes.view()).includes("good-b1"), "nor in the view");
   assert.equal(await getSealedKey(store, sealKey, "BROWSERBASE_API_KEY"), "good-b1", "sealed, and opens with the server's key");
@@ -293,13 +329,13 @@ test("each choice says where its runs have their shell, the host tools that give
   const local = await (await setup(t)).routes.view();
   assert.deepEqual(choice(kindOf(local, "none")), { shell: "none", host_tools: names("none"), shell_note: "No computer on this server: the agent gets the file tools only, no shell. Pick a computer to run commands." });
   assert.deepEqual(choice(providerOf(local, "sandbox", "docker")), { shell: "computer", host_tools: names("computer"), shell_note: undefined });
-  assert.deepEqual(choice(providerOf(local, "desktop", "e2b")), { shell: "none", host_tools: names("none"), shell_note: SHELL_NOTES.none }, "E2B's desktop does not bind this server's folder");
+  assert.deepEqual(choice(providerOf(local, "desktop", "e2b")), { shell: "none", host_tools: names("none"), shell_note: APART_NONE }, "E2B's desktop does not bind this server's folder: a computer all the same, never \"no computer\"");
   assert.deepEqual(choice(providerOf(local, "desktop", "docker")), { shell: "computer", host_tools: names("computer"), shell_note: undefined }, "Docker's desktop binds it");
   // Mode 2: the run folders are on the owner's disk.
   const disk = await (await setup(t, { mode: "disk", kinds: KINDS })).routes.view();
   assert.deepEqual(choice(kindOf(disk, "none")), { shell: "local", host_tools: names("local"), shell_note: "No computer: bash runs in a fresh container on the folder's own storage; background commands need a computer." });
   assert.deepEqual(choice(providerOf(disk, "sandbox", "e2b")), { shell: "computer", host_tools: names("computer"), shell_note: undefined });
-  assert.deepEqual(choice(providerOf(disk, "desktop", "orgo")), { shell: "local", host_tools: names("local"), shell_note: SHELL_NOTES.local }, "Orgo's desktop does not mount the disk");
+  assert.deepEqual(choice(providerOf(disk, "desktop", "orgo")), { shell: "local", host_tools: names("local"), shell_note: APART_LOCAL }, "Orgo's desktop does not mount the disk: a computer all the same, never \"no computer\"");
   assert.deepEqual(choice(providerOf(disk, "desktop", "e2b")), { shell: "computer", host_tools: names("computer"), shell_note: undefined }, "E2B's desktop mounts it");
   for (const view of [local, disk]) {
     for (const kind of view.kinds) {
@@ -308,10 +344,47 @@ test("each choice says where its runs have their shell, the host tools that give
   }
 });
 
+test("each provider's folder is the one a run's claim holds for its computer, per kind, in either mode, with DAYTONA_ARCHIL_EGRESS and Daytona's snapshot each set or not; it names a kind, never a value", async (t) => {
+  const EGRESS = "https://egress.not-a-secret.example";
+  const SNAPSHOT = "not-a-secret-archil-snapshot";
+  // The claim's own path (computer-for-claim.ts computerForClaim): the registry as this server has it (registryHere, with
+  // each provider's setting options), then the resolver, with every key saved so no refusal is for a key.
+  const claimed = async (env, mode, kind, provider) => {
+    const registry = await registryHere(KINDS, async (name) => env[name], (id) => settingOptions(id, {}, KEY_TABLE));
+    const keysOf = async (id) => Object.fromEntries(KINDS.PROVIDERS.find((one) => one.id === id).keys.map((key) => [key.name, "fake-test-key"]));
+    const resolved = await resolveComputer({ kind, provider }, mode, registry, { keysOf, answers: async () => true, launch: async () => { throw new Error("nothing starts"); } });
+    return "refused" in resolved ? null : resolved.folder ?? null;
+  };
+  const seen = new Set();
+  for (const mode of ["local", "disk"]) {
+    for (const egress of [false, true]) {
+      for (const snapshot of [false, true]) {
+        const env = { ...(egress ? { DAYTONA_ARCHIL_EGRESS: EGRESS } : {}), ...(snapshot ? { AGENTRUN_DAYTONA_SNAPSHOT: SNAPSHOT } : {}) };
+        const view = await (await setup(t, { mode, env })).routes.view();
+        const settings = `${mode}, egress ${egress ? "set" : "unset"}, snapshot ${snapshot ? "named" : "not named"}`;
+        for (const kind of view.kinds.filter((one) => one.kind !== "none")) {
+          for (const row of kind.providers) {
+            assert.equal(row.folder, await claimed(env, mode === "disk" ? 2 : 1, kind.kind, row.id), `${settings}: ${kind.kind} on ${row.id}`);
+            seen.add(row.folder);
+          }
+        }
+        const folders = Object.fromEntries([["sandbox", "docker"], ["desktop", "docker"], ["sandbox", "daytona"], ["sandbox", "modal"], ["desktop", "modal"], ["desktop", "e2b"], ["sandbox", "agent37"], ["sandbox", "morph"], ["desktop", "orgo"], ["phone", "phone-harness"], ["browser", "browserbase"]].map(([kind, id]) => [`${kind} ${id}`, providerOf(view, kind, id).folder]));
+        const archil = egress && snapshot ? "archil" : "sync";
+        assert.deepEqual(folders, mode === "local"
+          ? { "sandbox docker": "bind", "desktop docker": "bind", "sandbox daytona": null, "sandbox modal": null, "desktop modal": null, "desktop e2b": null, "sandbox agent37": null, "sandbox morph": null, "desktop orgo": null, "phone phone-harness": null, "browser browserbase": null }
+          : { "sandbox docker": null, "desktop docker": null, "sandbox daytona": archil, "sandbox modal": "archil", "desktop modal": "sync", "desktop e2b": "archil", "sandbox agent37": "archil", "sandbox morph": "sync", "desktop orgo": null, "phone phone-harness": null, "browser browserbase": null }, settings);
+        const text = JSON.stringify(view);
+        assert.ok(!text.includes(EGRESS) && !text.includes(SNAPSHOT), `${settings}: no value in the view`);
+      }
+    }
+  }
+  assert.deepEqual([...seen].sort(), ["archil", "bind", "sync", null].sort(), "every kind is reached");
+});
+
 /** The words a person reads when no Docker daemon answers here, over the fixture registry: a Mode 1 sandbox (its vendors
  *  need Archil first) and a desktop in either mode. */
 const NO_DOCKER_SANDBOX = "No Docker on this server: Render and most hosted services run none. A vendor sandbox (Modal, E2B or Agent37) needs Archil turned on in Settings → Workspace.";
-const NO_DOCKER_DESKTOP = "No Docker on this server: Render and most hosted services run none. Use a vendor computer, e.g. Modal, E2B, Agent37, Cloudflare, Fly Machines, Orgo or boxd for a desktop.";
+const NO_DOCKER_DESKTOP = "No Docker on this server: Render and most hosted services run none. Use a vendor computer, e.g. Daytona, Modal, E2B, Agent37, Cloudflare, Fly Machines, Orgo, boxd or Groundbox for a desktop.";
 
 test("no Docker daemon here: Docker is not ready, in words that name the vendors of each kind", async (t) => {
   const asked = [];
@@ -336,7 +409,7 @@ test("a Docker daemon that answers: Docker is ready", async (t) => {
   const { store } = await storeOn(t);
   const routes = createComputerRoutes({ store, sealKey: randomBytes(32), kinds: KINDS, factories: fakeFactories().factories, tools, mode: "local", answers: async () => ({ up: true }) });
   const view = await routes.view();
-  assert.deepEqual(providerOf(view, "sandbox", "docker"), { id: "docker", name: "Docker", metered: false, secrets: [], required: [], ready: true, runs_refused: null, shell: "computer", host_tools: hostToolsOf("computer") });
+  assert.deepEqual(providerOf(view, "sandbox", "docker"), { id: "docker", name: "Docker", metered: false, secrets: [], required: [], ready: true, runs_refused: null, folder: "bind", shell: "computer", host_tools: hostToolsOf("computer") });
   assert.equal(providerOf(view, "desktop", "docker").ready, true);
 });
 

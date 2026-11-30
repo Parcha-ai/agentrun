@@ -6,7 +6,7 @@ import { join } from 'node:path';
 import { after } from 'node:test';
 import { fileURLToPath } from 'node:url';
 import { foldSession } from '@parcha/agentrun-kernel/kernel';
-import { journalRecords, transcriptOf } from '@parcha/agentrun-kernel/process';
+import { journalRecords, readJournal, transcriptOf } from '@parcha/agentrun-kernel/process';
 import { memorySessionStore } from '@parcha/agentrun-kernel/testing';
 import assert from 'node:assert/strict';
 import { ACP_CODES, acpAdapter, CURSOR_PIN, cursorRelease } from '@parcha/agentrun-harness-acp';
@@ -24,12 +24,34 @@ export function onCursorPin(pinned, make) {
   assert.throws(make, (error) => error.code === ACP_CODES.binaryUnpinned, 'refused ACP_BINARY_UNPINNED where no release is pinned');
 }
 
+/** `run()` in this process with `process.arch` said to be `arch` (acpPlatform reads it at each call), put back after. */
+export function onArch(arch, run) {
+  const own = Object.getOwnPropertyDescriptor(process, 'arch');
+  Object.defineProperty(process, 'arch', { value: arch, configurable: true, enumerable: true });
+  try {
+    return run();
+  } finally {
+    if (own) Object.defineProperty(process, 'arch', own);
+    else delete process.arch;
+  }
+}
+
 export const FAKE = fileURLToPath(new URL('../testing/fake-acp-agent.mjs', import.meta.url));
 const ROOT = mkdtempSync(join(process.env.TMPDIR ?? tmpdir(), 'agentrun-acp-test-'));
 after(() => rmSync(ROOT, { recursive: true, force: true }));
 let n = 0;
 /** A fresh directory under the tests' own. */
 export const scratch = () => mkdtempSync(join(ROOT, `t${n++}-`));
+
+/** What each style's shipped recipe says about our tools' permission requests: Cursor's declares the title tie
+ *  (quirks.permissionTie), Goose's writes its permission file (allowFile), so Goose asks nothing for our tools. A test
+ *  that wants neither passes `{ quirks: undefined }` or `{ allowFile: undefined }`. Each names its calls by the field its
+ *  shipped recipe declares (announces). */
+export const GOOSE_ALLOW_FILE = Object.freeze({ path: '.config/goose/permission.yaml', form: 'goose-permission' });
+export const GOOSE_ANNOUNCES = Object.freeze({ tool: '_meta.goose.toolCall.toolName' });
+export const CURSOR_ANNOUNCES = Object.freeze({ tool: 'rawInput.toolName', server: 'rawInput.providerIdentifier', args: 'rawInput.args' });
+export const AGY_ANNOUNCES = Object.freeze({ tool: 'name', prefix: 'mcp_agentrun_', extras: Object.freeze(['toolSummary']) });
+const shipped = (style) => (style === 'cursor' ? { announces: CURSOR_ANNOUNCES, quirks: { permissionTie: 'title' } } : style === 'antigravity' ? { announces: AGY_ANNOUNCES, quirks: { permissionTie: 'title' } } : { announces: GOOSE_ANNOUNCES, allowFile: GOOSE_ALLOW_FILE });
 
 /** The fake agent as a recipe: its config written to `dir`. `fake`: the fake's config (fake-acp-agent.mjs). */
 export function fakeRecipe(dir, fake, recipe = {}) {
@@ -44,6 +66,7 @@ export function fakeRecipe(dir, fake, recipe = {}) {
     state: ['.fake-acp'],
     declares: { load: fake.load ?? true, mcp: (fake.http ?? true) ? 'http' : 'stdio' },
     billing: { kind: 'plan', maxTurns: 50, maxToolCalls: 50 },
+    ...shipped(fake.style ?? 'goose'),
     ...recipe,
     countFile,
   };
@@ -61,8 +84,9 @@ export function tool(name, run, replay = 'never') {
 }
 
 /** A session of `recipe` on `store` (default a new in-memory one) under key s1, its events collected. `adapter`: one
- *  already made (Cursor's own, on its real binary), in place of an ACP adapter of `recipe`. */
-export async function openSession(t, recipe, { store = memorySessionStore(), tools = [], gate, sessionsDir, system = [], options = {}, signal, adapter: made } = {}) {
+ *  already made (Cursor's own, on its real binary), in place of an ACP adapter of `recipe`. `cwd`: the
+ *  session's work directory (the drive's), in place of one in its own folder. */
+export async function openSession(t, recipe, { store = memorySessionStore(), tools = [], gate, sessionsDir, system = [], options = {}, signal, adapter: made, cwd } = {}) {
   const { countFile: _, ...plain } = recipe ?? {};
   const adapter = made ?? acpAdapter({ recipe: plain, sessionsDir: sessionsDir ?? join(scratch(), 'sessions'), ...options });
   const events = [];
@@ -73,6 +97,7 @@ export async function openSession(t, recipe, { store = memorySessionStore(), too
     signal: signal ?? controller.signal,
     onEvent: (event) => events.push(event),
     ...(gate ? { gate } : {}),
+    ...(cwd ? { cwd } : {}),
   };
   const session = await adapter.open({ key: 's1', label: 'root', system, tools, context: 'fresh' }, io);
   t.after(() => session.close());
@@ -95,9 +120,21 @@ export async function stateOf(store, key = 's1') {
   return foldSession(key, await store.read(key));
 }
 
-/** What stream `name` of the session's journal holds, in order. */
+/** What stream `name` of the session's journal holds, in order. A record offloaded to the blob stream reads undefined
+ *  here: resolvedRecords reads it back. */
 export async function streamRecords(store, name, key = 's1') {
   return journalRecords(await stateOf(store, key), name).map((record) => record.data);
+}
+
+/** What stream `name` holds as the adapter reads it at a resume: each offloaded record read back from the blob stream. */
+export async function resolvedRecords(store, name, key = 's1') {
+  const state = await stateOf(store, key);
+  return (await readJournal({ world: { store: { read: () => store.read(key) } }, runId: key, state: () => state }, name)).map((record) => record.data);
+}
+
+/** The bytes the whole session's records hold, as JSON: what a resume reads back. */
+export async function sessionBytes(store, key = 's1') {
+  return (await store.read(key)).reduce((sum, record) => sum + Buffer.byteLength(JSON.stringify(record)), 0);
 }
 
 /** The session's transcript entries (messages and turn ends), in order. */

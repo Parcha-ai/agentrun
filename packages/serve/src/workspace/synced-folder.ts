@@ -23,7 +23,8 @@
 //   the disk (storedFolder, holdSynced).
 // - Every write of a claim's goes through fencedStore: once a later claim has taken the run (the run's epoch and runner
 //   say so, held or not), it is refused, never sent.
-import { type ComputerClient, fail, type FolderMeta, folderPathProblem, FolderSync, ok, pushTar, type Result, SYNC_MAX_BYTES, SYNC_MAX_ENTRIES, type SyncSink, type TarEntry, tarStream, WORKSPACE } from "@parcha/agentrun-computer";
+import { type ComputerClient, fail, type FolderMeta, folderPathProblem, FolderSync, ok, type Result, SYNC_MAX_BYTES, SYNC_MAX_ENTRIES, type SyncSink, type TarEntry, WORKSPACE } from "@parcha/agentrun-computer";
+import { asOwnWords, ownWords, saidAlready } from "./provider-error-words.js";
 
 /** A file or a directory of the folder as the store holds it, by its path relative to the folder. */
 export type StoredEntry = { readonly path: string; readonly type: "file" | "dir"; readonly size: number };
@@ -49,6 +50,14 @@ const FILE_MODE = 0o644;
 const DIR_MODE = 0o755;
 
 const tooMany = `the run's folder holds more than ${SYNC_MAX_ENTRIES} entries (files, directories and links), the most a synced folder holds`;
+/** A failure of the computer's or the disk's (`answer`, a Result's error), `words` serve's lead and its words, its code
+ *  kept: the claim sorts it by that code and says it in serve's words (provider-error-words.ts), never these. One the
+ *  disk's store said already, in serve's words and on its log line (archil.ts syncStore), keeps that mark, so the claim
+ *  passes these words on and logs nothing more. */
+const failedWith = (words: string, answer: { readonly code: string }): Error => {
+  const thrown = Object.assign(new Error(words), { code: answer.code });
+  return saidAlready(answer) ? asOwnWords(thrown) : thrown;
+};
 const byPath = (a: { readonly path: string }, b: { readonly path: string }): number => (a.path < b.path ? -1 : a.path > b.path ? 1 : 0);
 const message = (error: unknown): string => (error instanceof Error ? error.message : String(error));
 
@@ -65,17 +74,48 @@ export async function storedFolder(store: FolderStore): Promise<StoredFolder> {
   for await (const entry of store.entries()) {
     listed.push(entry);
     if (entry.type === "file") bytes += entry.size;
-    if (listed.length > SYNC_MAX_ENTRIES) throw new Error(tooMany);
+    if (listed.length > SYNC_MAX_ENTRIES) throw ownWords(tooMany);
   }
-  if (bytes > SYNC_MAX_BYTES) throw new Error(`the run's folder holds ${bytes} bytes, more than ${SYNC_MAX_BYTES}, the most a synced folder holds`);
+  if (bytes > SYNC_MAX_BYTES) throw ownWords(`the run's folder holds ${bytes} bytes, more than ${SYNC_MAX_BYTES}, the most a synced folder holds`);
   const recorded = (await store.readMeta()) ?? { modes: {}, links: {} };
   const dirs = new Set(listed.filter((entry) => entry.type === "dir").map((entry) => entry.path));
   const links = Object.entries(recorded.links).filter(([path]) => !dirs.has(path) && folderPathProblem(path) === undefined);
   const linked = new Set(links.map(([path]) => path));
   const entries = listed.filter((entry) => !linked.has(entry.path));
-  if (entries.length + links.length > SYNC_MAX_ENTRIES) throw new Error(tooMany);
+  if (entries.length + links.length > SYNC_MAX_ENTRIES) throw ownWords(tooMany);
   const linkObjects = listed.filter((entry) => linked.has(entry.path)).map((entry) => entry.path);
   return { entries, meta: { modes: recorded.modes, links: Object.fromEntries(links) }, linkObjects };
+}
+
+/** `store` as is, with `note` told the words of each of its failures, first to last: a store's failure is the disk's, said
+ *  in serve's words already (archil.ts syncStore), so a claim whose push or pull failed on the disk says those, never the
+ *  computer's sentence. A listing's failure is one: a kept computer's pull lists the folder first (pullFolder). */
+export function notingStore(store: FolderStore, note: (words: string) => void): FolderStore {
+  const seen = async (answer: Promise<Result<void>>): Promise<Result<void>> => {
+    const got = await answer;
+    if (!got.ok) note(got.error.message);
+    return got;
+  };
+  async function* listed(): AsyncGenerator<StoredEntry> {
+    try {
+      yield* store.entries();
+    } catch (error) {
+      note(message(error));
+      throw error;
+    }
+  }
+  return {
+    put: (path, body) => seen(store.put(path, body)),
+    mkdir: (path) => seen(store.mkdir(path)),
+    remove: (path, type) => seen(store.remove(path, type)),
+    meta: (meta) => seen(store.meta(meta)),
+    entries: listed,
+    read: (path, size) => store.read(path, size).catch((error: unknown) => {
+      note(message(error));
+      throw error;
+    }),
+    readMeta: () => store.readMeta(),
+  };
 }
 
 /** `promise` as is, its failure also handled, so a read ahead that a push never reaches is no unhandled rejection. */
@@ -85,7 +125,8 @@ const quiet = <T>(promise: Promise<T>): Promise<T> => {
 };
 
 /** The folder's entries as tar entries, by path (a directory before what is in it), then its links: each file read
- *  AHEAD ahead of the one written, so what is held is those few, never the folder. */
+ *  AHEAD ahead of the one written, so what is held is those few, never the folder (FolderSync.push gives each file its
+ *  mtime). */
 async function* tarEntries(store: FolderStore, { entries, meta }: StoredFolder): AsyncGenerator<TarEntry> {
   const modeOf = (path: string, fallback: number): number => (Object.hasOwn(meta.modes, path) ? meta.modes[path]! : fallback);
   const sorted = [...entries].sort(byPath);
@@ -115,23 +156,20 @@ export type HeldFolder = { folder?: FolderSync };
 
 /**
  * The stored folder pushed into the computer's empty /workspace through `client` (the computer's own, under no sync),
- * one streaming tar, then the computer's listing read as the manifest: the sync the claim holds from then on (the
- * caller sets HeldFolder.folder to it), at the claim's start and for a new sandbox in place of a lost one, whose fresh
- * mtimes the old manifest would read as every file changed. The links an exec made on the disk (linkObjects), now links
+ * one streaming tar (FolderSync.push), then the computer's listing read as the manifest: the sync the claim
+ * holds from then on (the caller sets HeldFolder.folder to it), at the claim's start and for a new sandbox in place of a
+ * lost one, whose files the old manifest does not describe. The links an exec made on the disk (linkObjects), now links
  * in the computer, are then removed from the disk. Throws in words where the push, the listing or a remove fails.
  */
 export async function holdSynced(store: FolderStore, client: ComputerClient, stored: StoredFolder, signal?: AbortSignal): Promise<FolderSync> {
-  const options = signal ? { signal } : {};
-  if (stored.entries.length > 0 || Object.keys(stored.meta.links).length > 0) {
-    const pushed = await pushTar(client, WORKSPACE, tarStream(tarEntries(store, stored)), options);
-    if (!pushed.ok) throw new Error(`the run's folder could not be pushed into the computer: ${pushed.error.message}`);
-  }
   const folder = new FolderSync(client, store);
-  const listed = await folder.baseline(options);
-  if (!listed.ok) throw new Error(`the run's folder pushed into the computer could not be listed: ${listed.error.message}`);
+  const options = signal ? { signal } : {};
+  // An empty folder is an empty tar, as conformance pushes it.
+  const held = await folder.push(tarEntries(store, stored), options);
+  if (!held.ok) throw failedWith(`the run's folder ${held.error.message}`, held.error);
   for (const path of stored.linkObjects) {
     const removed = await store.remove(path, "file");
-    if (!removed.ok) throw new Error(`the link ${JSON.stringify(path)} an exec made on the run's disk could not be removed from it: ${removed.error.message}`);
+    if (!removed.ok) throw failedWith(`the link ${JSON.stringify(path)} an exec made on the run's disk could not be removed from it: ${removed.error.message}`, removed.error);
   }
   return folder;
 }
@@ -144,12 +182,12 @@ export async function pullFolder(store: FolderStore, client: ComputerClient, sig
   const held: [string, "file" | "dir"][] = [];
   for await (const entry of store.entries()) {
     held.push([entry.path, entry.type]);
-    if (held.length > SYNC_MAX_ENTRIES) throw new Error(tooMany);
+    if (held.length > SYNC_MAX_ENTRIES) throw ownWords(tooMany);
   }
   const folder = new FolderSync(client, store);
   folder.adopt(held);
   const pulled = await folder.sync(signal ? { signal } : {});
-  if (!pulled.ok) throw new Error(`the run's folder in the kept computer could not be made durable: ${pulled.error.message}`);
+  if (!pulled.ok) throw failedWith(`the run's folder in the kept computer could not be made durable: ${pulled.error.message}`, pulled.error);
   return folder;
 }
 
@@ -162,18 +200,22 @@ export async function emptyMeta(store: FolderStore): Promise<void> {
   const meta = await store.readMeta();
   if (meta === undefined || (Object.keys(meta.modes).length === 0 && Object.keys(meta.links).length === 0)) return;
   const emptied = await store.meta({ modes: {}, links: {} });
-  if (!emptied.ok) throw new Error(`the run's folder's sync.json could not be emptied: ${emptied.error.message}`);
+  if (!emptied.ok) throw failedWith(`the run's folder's sync.json could not be emptied: ${emptied.error.message}`, emptied.error);
 }
 
 /**
  * An Archil computer's folder's modes and links, read through `client` (its computerd sees the mount), written to the
  * store's sync.json (FolderSync.recordMeta), which the mount never reads: so a later claim that holds the folder as a
  * synced folder has them (storedFolder). A folder over a cap records nothing and is no failure: no synced folder holds it.
+ * A write of sync.json that failed is a failure whatever its code: kind limit there is the disk's account out of quota
+ * (archil.ts syncStore), never the folder's cap, which the listing finds before anything is written.
  */
 export async function recordMeta(store: FolderStore, client: ComputerClient): Promise<Result<void>> {
   try {
-    const recorded = await new FolderSync(client, store).recordMeta({ signal: AbortSignal.timeout(RECORD_MS) });
-    return recorded.ok || recorded.error.code !== "limit" ? recorded : ok(undefined);
+    let wroteFailed = false;
+    const writing = notingStore(store, () => { wroteFailed = true; });
+    const recorded = await new FolderSync(client, writing).recordMeta({ signal: AbortSignal.timeout(RECORD_MS) });
+    return recorded.ok || recorded.error.code !== "limit" || wroteFailed ? recorded : ok(undefined);
   } catch (error) {
     return fail("refused", message(error));
   }

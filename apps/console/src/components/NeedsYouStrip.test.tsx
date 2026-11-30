@@ -1,13 +1,14 @@
 import { act, createElement } from "react";
 import { createRoot } from "react-dom/client";
 import { renderToStaticMarkup } from "react-dom/server";
-import { afterEach, describe, expect, it } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
 import { NeedsYouStrip, type NeedsYouProps } from "./NeedsYouStrip";
 import type { Run } from "@/lib/v2";
+import type { BackendSdkBinding } from "@/lib/backendSdk";
 
 (globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
 const NOW = Date.parse("2026-11-03T16:20:00Z");
-const run = (id: string, agent: string, over: Partial<Run>): Run => ({ sha: null, updated_at: "2026-11-04T00:00:00Z", poll_after_ms: 0, place: { mode: "runner" },
+const run = (id: string, agent: string, over: Partial<Run>): Run => ({ sha: null, updated_at: "2026-11-04T00:00:00Z", poll_after_ms: 0, place: { mode: "runner" }, learning_work: { state: "none", runs: [], ended_at: null, deadline_at: null },
   run_id: id, agent_id: agent, agent_version: 1, revision: "r1", kind: "agentic", status: "completed", state: "idle", title: `Run ${id}`,
   created_at: "2026-11-03T16:08:00Z", ended_at: null, result: null, error: null, cost: { usd: null, basis: "estimate", charge_state: null, cap_usd: null }, archived_at: null, ...over,
 });
@@ -53,6 +54,28 @@ describe("NeedsYouStrip, the runs waiting on a person", () => {
     expect(h).toContain("Which product or plan was charged twice?");
     expect(h).toContain("asked 30 s ago");
   });
+  it("puts a question's choices on a row of their own, and the answer box with Send on the row under them", () => {
+    const host = mount();
+    const card = host.querySelector('[data-run="q1"]')!;
+    const choices = card.querySelector("[data-choices]")!;
+    expect([...choices.querySelectorAll("button")].map((b) => b.textContent)).toEqual(["$5,000 standard", "$25,000 preferred tier"]);
+    expect(choices.querySelector("input")).toBeNull();
+    // The box and Send share their row, and no choice is in it.
+    const answer = card.querySelector("input")!.parentElement!;
+    expect([...answer.querySelectorAll("button")].map((b) => b.textContent)).toEqual(["Send"]);
+    expect(choices.compareDocumentPosition(answer) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
+    // An open question has no row of choices, only the box and Send.
+    expect(host.querySelector('[data-run="q2"] [data-choices]')).toBeNull();
+  });
+  it("packs the waiting cards into columns: each its own height, and the next one right under it", () => {
+    vi.stubGlobal("ResizeObserver", class { observe() {} unobserve() {} disconnect() {} });
+    try {
+      const grid = mount().querySelector<HTMLElement>("[data-asking]")!;
+      expect(grid.classList.contains("items-start")).toBe(true);
+      expect(grid.style.gridAutoRows).toBe("1px");
+      expect([...grid.children].map((c) => [c.getAttribute("data-run"), (c as HTMLElement).style.gridRowEnd.startsWith("span ")])).toEqual([["q1", true], ["q2", true]]);
+    } finally { vi.unstubAllGlobals(); }
+  });
   it("answers in place: a choice fills the box, Send sends it to that run, and the card says it went", async () => {
     const sent: string[] = [];
     const host = mount({ onAnswer: async (id, text) => { sent.push(`${id}: ${text}`); return null; } });
@@ -86,6 +109,20 @@ describe("NeedsYouStrip, the failures", () => {
     expect(h).toContain("Score the lead: Hooli");
     expect(h).toContain("the run hit its $0.50 spend cap");
     expect(h).toContain(">Run again<");
+  });
+  it("keeps a failed group's square, time and button on its first line, so opening its runs moves none of them", () => {
+    const host = mount();
+    const group = [...host.querySelectorAll<HTMLElement>("[data-failed-group]")].find((li) => li.textContent?.includes("2 runs failed"))!;
+    // Top-aligned, never centred on the row: the list of runs grows it downwards only.
+    expect(group.className).toContain("items-start");
+    expect(group.className).not.toContain("items-center");
+    // The square is centred in a line box of the first line's own text size.
+    const mark = group.querySelector("[data-failed-mark]")!;
+    expect(mark.className).toContain("text-lead");
+    expect(mark.querySelector(".bg-destructive")).not.toBeNull();
+    const actions = group.querySelector("[data-failed-actions]")!;
+    expect(actions.textContent).toContain("Run all again");
+    expect(group.querySelector("details")!.compareDocumentPosition(actions) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
   });
   it("runs every run of a group again on one click, and drops the group once they started", async () => {
     const again: string[][] = [];
@@ -191,18 +228,20 @@ describe("NeedsYouStrip, a run paused at its spend cap", () => {
 
 
 describe("NeedsYouStrip, backend SDK execution ownership", () => {
-  const sdk = (id: string, runtime: "claude-agent-sdk" | "codex-sdk" | "eve", over: Partial<Run> = {}) => run(id, "backend", {
-    sdk: { runtime, model: "reported-model", session_id: "native-session", learning_revision: null, usage: null }, ...over,
+  const redactedPlatform = "🚀".repeat(72) + "[redacted]";
+  const sdk = (id: string, binding: BackendSdkBinding, over: Partial<Run> = {}) => run(id, "backend", {
+    sdk: { ...binding, model: "reported-model", session_id: "native-session", learning_revision: null, usage: null }, ...over,
   });
-  it.each(["claude-agent-sdk", "codex-sdk", "eve"] as const)("keeps live and failed %s calls read-only with backend guidance and encoded run links", async (runtime) => {
+  it.each([{ runtime: "claude-agent-sdk" }, { runtime: "codex-sdk" }, { runtime: "eve" }, { runtime: "external", platform: "Atlas 工作流" }, { runtime: "external", platform: redactedPlatform }] as const)("keeps live and failed $runtime calls read-only with backend guidance and encoded run links", async (binding) => {
     const writes: string[] = [];
-    const host = mount({ asking: [], live: [sdk("sdk/live", runtime, { status: "working", state: "working" })],
-      failed: [sdk("sdk/failed", runtime, { status: "failed", error: overloaded })],
+    const host = mount({ asking: [], live: [sdk("sdk/live", binding, { status: "working", state: "working" })],
+      failed: [sdk("sdk/failed", binding, { status: "failed", error: overloaded })],
       onAnswer: async () => { writes.push("answer"); return null; },
       onStop: async () => { writes.push("stop"); return null; },
       onRunAgain: async () => { writes.push("rerun"); return { started: [], problem: null }; },
     });
     expect(host.textContent).toContain("your backend");
+    if (binding.runtime === "external") expect(host.textContent).toContain(binding.platform === redactedPlatform ? "External platform" : binding.platform);
     expect(host.textContent).toContain(overloaded.message);
     expect(host.textContent).not.toMatch(/Steer|Run again|Run all again|Open to cancel/);
     expect([...host.querySelectorAll("button")].map((b) => b.textContent?.trim())).not.toContain("Stop");
@@ -214,7 +253,7 @@ describe("NeedsYouStrip, backend SDK execution ownership", () => {
   });
   it("never includes SDK failures in a managed retry group with the same error", async () => {
     const retried: string[][] = [];
-    const host = mount({ asking: [], live: [], failed: [failed[0]!, failed[1]!, sdk("sdk-failed", "codex-sdk", { status: "failed", error: overloaded })],
+    const host = mount({ asking: [], live: [], failed: [failed[0]!, failed[1]!, sdk("sdk-failed", { runtime: "external", platform: redactedPlatform }, { status: "failed", error: overloaded })],
       onRunAgain: async (runs) => { retried.push(runs.map((r) => r.run_id)); return { started: runs.map((r) => r.run_id), problem: null }; },
     });
     await act(async () => { [...host.querySelectorAll("button")].find((b) => b.textContent === "Run all again")!.click(); });
@@ -223,4 +262,13 @@ describe("NeedsYouStrip, backend SDK execution ownership", () => {
     expect(host.textContent).toContain("your backend");
     expect([...host.querySelectorAll("button")].some((b) => b.textContent?.includes("Run again"))).toBe(false);
   });
+});
+
+it.each(["codex-cli", "claude-code-cli"] as const)("keeps live and failed %s prompt windows out of managed controls", (runtime) => {
+  const cli_learning = { runtime, session_id: "source-session", turn_id: "turn", model: null, learning_revision: null, seed_observed: false, policy_complete: true, evidence_complete: true, usage: null };
+  const host = mount({ asking: [], live: [{ ...run("cli/live", "coding", { status: "working", state: "working" }), cli_learning } as Run],
+    failed: [{ ...run("cli/failed", "coding", { status: "failed", error: overloaded }), cli_learning } as Run] });
+  expect(host.textContent).toContain("your CLI");
+  expect(host.textContent).not.toMatch(/Steer|Run again|Run all again|Open to cancel/);
+  expect([...host.querySelectorAll("button")].map((b) => b.textContent?.trim())).not.toContain("Stop");
 });

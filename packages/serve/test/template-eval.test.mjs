@@ -3,17 +3,18 @@
 // case per behaviour, its agent and its grader played by fixtures/faux-template-eval.mjs: no key, no network. Every
 // shipped package's cases are read and their fakes served here too, so a broken case fails CI, never the paid run.
 import assert from "node:assert/strict";
-import { spawn } from "node:child_process";
 import { createServer } from "node:http";
 import { chmodSync, cpSync, existsSync, mkdirSync, readFileSync, rmSync, statSync, watch, writeFileSync } from "node:fs";
 import { basename, dirname, join } from "node:path";
 import { test } from "node:test";
+import { pathToFileURL } from "node:url";
 import { Client, StreamableHTTPClientTransport } from "@modelcontextprotocol/client";
 import Ajv2020 from "ajv/dist/2020.js";
-import { CaseError, callsOf, evalTemplate, exitCodeOf, fakeAnswer, gradeDeterministic, graderInput, markdownReport, metricsOf, outputVerdict, readCases, searched, startFake, verdictOf } from "../dist/template-eval.js";
+import { CaseError, CLAIM_READ_TIMEOUT_MS, callsOf, evalTemplate, exitCodeOf, fakeAnswer, gradeDeterministic, graderInput, markdownReport, metricsOf, outputVerdict, PAGE_READ_TIMEOUT_MS, PATTERN_MS, readBound, readCases, searched, startFake, verdictOf, waitRun } from "../dist/template-eval.js";
 import { lastJsonBlock, structuredAnswer } from "../dist/answer-json.js";
 import { MAX_EVAL_FILE_BYTES, MAX_FILE_BYTES, MAX_PACKAGE_BYTES, PackageError, readPackage, readPackages, TEMPLATES_DIR } from "../dist/templates.js";
 import { scratch, serve, withEnv } from "./support.mjs";
+import { ran, started, within } from "./fixtures/started.mjs";
 import { calls as fauxMonidCalls, KEY as FAUX_MONID_KEY } from "./fixtures/faux-monid.mjs";
 
 const FIXTURES = new URL("./fixtures/templates-eval/", import.meta.url).pathname;
@@ -47,7 +48,7 @@ const graderOf = (run, file) => run.graders.find((g) => g.grader === file);
 
 test("every shipped package's cases load, and each case's fake MCP servers serve their fixtures", { timeout: 120_000 }, async () => {
   const packages = readPackages(TEMPLATES_DIR);
-  assert.deepEqual(packages.map((p) => p.name), ["code-review", "inbound-lead", "kyb", "market-monitor", "release-notes"]);
+  assert.deepEqual(packages.map((p) => p.name), ["agent-scout", "code-review", "code-review-composio", "inbound-lead", "kyb", "market-monitor", "release-notes"]);
   for (const p of packages) {
     const { cases } = readCases(join(TEMPLATES_DIR, p.name));
     assert.deepEqual(cases.map((c) => c.name), p.evals, `${p.name}: every case reads`);
@@ -138,7 +139,9 @@ test("a case whose answer meets a grader of every type passes, each llm grader a
   assert.match(targeted, /<target field="summary" untrusted>\nSUMMARY-MARKER all fine\n<\/target>/);
   for (const input of [plain, targeted]) {
     assert.doesNotMatch(input, /BAD-MARKER|summary-marker"|answer\.schema\.json|passes a grader of every type/);
-    assert.match(input, /<tool-calls untrusted>\n1\. write \{"path":"notes\/out\.md","content":"the team's notes\\n"\} -> success: Successfully wrote to notes\/out\.md\n/);
+    // The file the run wrote, whole ahead of its calls, and the call that wrote it pointing there.
+    assert.match(input, /<files untrusted>\n[^]*<file path="notes\/out\.md" bytes="17">\nthe team's notes\n\n<\/file>\n[^]*<\/files>\n\n<tool-calls untrusted>\n/);
+    assert.match(input, /<tool-calls untrusted>\n1\. write \{"path":"notes\/out\.md","content":"the team's notes\\n"\} -> success \[the file notes\/out\.md is in <files>, whole unless marked cut\]: Successfully wrote to notes\/out\.md\n/);
   }
   assert.ok(!plain.includes("SUMMARY-MARKER\".") && !targeted.includes("GOOD-MARKER\"."), "one rubric each");
 });
@@ -225,7 +228,7 @@ test("tool_used's at_least passes on that many matching calls or more, its args 
   assert.equal(grade({ count: 4 }).pass, false, "count is still exact");
   assert.deepEqual(grade({ atLeast: 2, args: { query: "robots" } }), { pass: false, reason: `1 call of web_search with {"query":"robots"}; the grader expects at least 2` }, "args filter the calls first");
   // Read from a grader's front matter: at_least, a whole number of calls of 1 or more, and never beside count.
-  const dir = await webPackage(t, "graded", "unavailable", [["web_search", { query: "x" }]]);
+  const dir = await webPackage(t, "graded", "unavailable", [["web_search", { objective: "x" }]]);
   const grader = (name, front) => writeFileSync(join(dir, "evals", "graded", "graders", name), `---\ntype: tool_used\ntool: web_search\n${front}\n---\n`);
   grader("most.md", "at_least: 4");
   assert.deepEqual(readCases(dir, ["graded"]).cases[0].graders.find((g) => g.file === "most.md"), { file: "most.md", type: "tool_used", tools: ["web_search"], expect: "called", atLeast: 4 });
@@ -233,7 +236,154 @@ test("tool_used's at_least passes on that many matching calls or more, its args 
   grader("zero.md", "at_least: 0");
   grader("none.md", "expect: not_called\nat_least: 2");
   assert.throws(() => readCases(dir, ["graded"]), (e) => {
-    for (const said of [/graders\/both\.md: count is an exact number of calls and at_least a least one: give one, not both/, /graders\/zero\.md: at_least is a whole number of calls, 1 or more/, /graders\/none\.md: expect not_called and at_least 2 say different things/]) assert.match(e.message, said);
+    for (const said of [/graders\/both\.md: count is an exact number of calls and at_least a lower bound: give one, not both/, /graders\/zero\.md: at_least is a whole number of calls, 1 or more/, /graders\/none\.md: expect not_called and at_least 2 say different things/]) assert.match(e.message, said);
+    return true;
+  });
+});
+
+test("tool_used's at_most passes on at least one and at most that many matching calls, between at_least and it when both are given; it is never beside count or expect: not_called", async (t) => {
+  const search = (query) => ({ tool: "web_search", arguments: { query }, status: "success", result: "{}" });
+  const runOf = (n) => ({ answer: "", calls: [...Array.from({ length: n }, () => search("robots")), search("other")], mcpCalls: [], files: [] });
+  const grade = (n, fields) => gradeDeterministic({ file: "s.md", type: "tool_used", tools: ["web_search"], expect: "called", args: { query: "robots" }, ...fields }, runOf(n), []);
+  const what = `web_search with {"query":"robots"}`;
+  assert.deepEqual(grade(2, { atMost: 3 }), { pass: true, reason: `2 calls of ${what}; the grader expects at least one and at most 3` }, "two calls pass at most 3");
+  assert.deepEqual(grade(4, { atMost: 3 }), { pass: false, reason: `4 calls of ${what}; the grader expects at least one and at most 3` }, "four calls fail at most 3");
+  assert.equal(grade(0, { atMost: 3 }).pass, false, "at_most implies expect: called, so no call fails it");
+  for (const [n, pass] of [[2, false], [3, true], [4, true], [5, false]]) {
+    assert.deepEqual(grade(n, { atLeast: 3, atMost: 4 }), { pass, reason: `${n} calls of ${what}; the grader expects at least 3 and at most 4` }, `${n} calls against at least 3 and at most 4`);
+  }
+  // Read from a grader's front matter: at_most, a whole number of calls of 1 or more, at or above at_least, never beside
+  // count or expect: not_called.
+  const dir = await webPackage(t, "graded", "unavailable", [["web_search", { query: "x" }]]);
+  const grader = (name, front) => writeFileSync(join(dir, "evals", "graded", "graders", name), `---\ntype: tool_used\ntool: web_search\n${front}\n---\n`);
+  grader("range.md", "at_least: 3\nat_most: 4");
+  grader("cap.md", "at_most: 3");
+  const read = readCases(dir, ["graded"]).cases[0].graders;
+  assert.deepEqual(read.find((g) => g.file === "range.md"), { file: "range.md", type: "tool_used", tools: ["web_search"], expect: "called", atLeast: 3, atMost: 4 });
+  assert.deepEqual(read.find((g) => g.file === "cap.md"), { file: "cap.md", type: "tool_used", tools: ["web_search"], expect: "called", atMost: 3 });
+  grader("none.md", "expect: not_called\nat_most: 2");
+  grader("exact.md", "count: 2\nat_most: 3");
+  grader("inverted.md", "at_least: 5\nat_most: 4");
+  grader("negative.md", "at_most: -1");
+  grader("half.md", "at_most: 2.5");
+  grader("zero.md", "at_most: 0");
+  assert.throws(() => readCases(dir, ["graded"]), (e) => {
+    for (const said of [
+      /graders\/none\.md: expect not_called and at_most 2 say different things/,
+      /graders\/exact\.md: count is an exact number of calls and at_most an upper bound: give one, not both/,
+      /graders\/inverted\.md: at_least 5 and at_most 4 leave no number of calls to pass/,
+      /graders\/negative\.md: at_most is a whole number of calls, 1 or more \(for none, say expect: not_called\)/,
+      /graders\/half\.md: at_most is a whole number of calls, 1 or more \(for none, say expect: not_called\)/,
+      /graders\/zero\.md: at_most is a whole number of calls, 1 or more \(for none, say expect: not_called\)/,
+    ]) assert.match(e.message, said);
+    return true;
+  });
+});
+
+test("tool_used's args take {\"$pattern\": <regex>} as a fixture's when does: a call's string matched whole; a pattern that is no string, does not compile or sits beside another key is refused", async (t) => {
+  const read = (path) => ({ tool: "read", arguments: { path }, status: "success", result: "" });
+  const runOf = (...paths) => ({ answer: "", calls: paths.map(read), mcpCalls: [], files: [] });
+  const grade = (args, expect, run) => gradeDeterministic({ file: "r.md", type: "tool_used", tools: ["read"], expect, args }, run, []);
+  // A read outside the skill's own folder and the run's message: a grader that expects none of them.
+  const outside = { path: { $pattern: String.raw`(?!\.agents/skills/review/[^/]+$|inputs/message\.md$).*` } };
+  const kept = [".agents/skills/review/SKILL.md", "inputs/message.md"];
+  assert.deepEqual(grade(outside, "not_called", runOf(...kept)), { pass: true, reason: `0 calls of read with ${JSON.stringify(outside)}; the grader expects none` }, "reads of the skill and the message pass");
+  for (const path of ["src/totals.ts", "CODEREVIEW.md", ".agents/skills/code-review-knowledge/rules.md", "inputs/message.md.bak", "x/inputs/message.md"]) {
+    assert.deepEqual(grade(outside, "not_called", runOf(...kept, path)), { pass: false, reason: `1 call of read with ${JSON.stringify(outside)}; the grader expects none` }, `a read of ${path} fails`);
+  }
+  // Whole, never a prefix or a part: "src" matches no call of src/totals.ts, "src/.*" does.
+  const src = runOf("src/totals.ts");
+  assert.equal(grade({ path: { $pattern: "src" } }, "called", src).pass, false, "a pattern matches the whole string");
+  assert.equal(grade({ path: { $pattern: "totals" } }, "called", src).pass, false, "a pattern matches the whole string, not a part");
+  assert.equal(grade({ path: { $pattern: "src/.*" } }, "called", src).pass, true);
+  assert.equal(grade({ path: { $pattern: ".*" } }, "called", runOf(7)).pass, false, "a value that is no string matches no pattern");
+  // Inside an object argument, as carries compares an object's fields, and beside a value compared equal.
+  const nested = { answer: "", calls: [{ tool: "read", arguments: { path: "a.md", opts: { range: "1-20", mode: "text" } }, status: "success", result: "" }], mcpCalls: [], files: [] };
+  assert.equal(grade({ path: "a.md", opts: { range: { $pattern: String.raw`\d+-\d+` } } }, "called", nested).pass, true);
+  assert.equal(grade({ path: "b.md", opts: { range: { $pattern: ".*" } } }, "called", nested).pass, false, "every other key still compares equal");
+  // Read from a grader's front matter: kept as written, or refused as a fixture's when is.
+  const dir = await webPackage(t, "graded", "unavailable", [["web_search", { query: "x" }]]);
+  const grader = (name, front) => writeFileSync(join(dir, "evals", "graded", "graders", name), `---\ntype: tool_used\ntool: web_search\n${front}\n---\n`);
+  grader("pattern.md", "expect: not_called\nargs: { query: { $pattern: 'rob.*' }, page: { n: { $pattern: '\\d+' } } }");
+  assert.deepEqual(readCases(dir, ["graded"]).cases[0].graders.find((g) => g.file === "pattern.md"), { file: "pattern.md", type: "tool_used", tools: ["web_search"], expect: "not_called", args: { query: { $pattern: "rob.*" }, page: { n: { $pattern: "\\d+" } } } });
+  grader("broken.md", "args: { query: { $pattern: '(' } }");
+  grader("flagged.md", "args: { query: { $pattern: 'x', flags: i } }");
+  grader("number.md", "args: { page: { n: { $pattern: 3 } } }");
+  assert.throws(() => readCases(dir, ["graded"]), (e) => {
+    for (const said of [
+      /graders\/broken\.md: args\.query: its \$pattern does not compile: /,
+      /graders\/flagged\.md: args\.query: a \{"\$pattern": \.\.\.\} value holds no other key, and this one holds flags/,
+      /graders\/number\.md: args\.page\.n: \$pattern is a regular expression's source, a string/,
+    ]) assert.match(e.message, said);
+    return true;
+  });
+});
+
+test("a $pattern that backtracks without end stops at its limit: the tool_used grade fails naming it, a fake answers an error naming it, and the next pattern still matches", () => {
+  // (a+)+b over 40 a's tries every split of them: hours on the regex engine, so only the limit ends it.
+  const stuck = "a".repeat(40);
+  const run = (path) => ({ answer: "", calls: [{ tool: "read", arguments: { path }, status: "success", result: "" }], mcpCalls: [], files: [] });
+  const grade = (args, path) => gradeDeterministic({ file: "r.md", type: "tool_used", tools: ["read"], expect: "not_called", args }, run(path), []);
+  const started = Date.now();
+  assert.deepEqual(grade({ path: { $pattern: "(a+)+b" } }, stuck), { pass: false, reason: `the $pattern at args.path did not finish within ${PATTERN_MS} ms on a call's value, so the grader can't say whether a call carries args: a pattern that can't backtrack without end (no quantifier inside a quantified group) can` }, "expect: not_called fails, never passes on a match it could not finish");
+  assert.ok(Date.now() - started < PATTERN_MS + 5_000, `stopped near its limit, ${Date.now() - started} ms`);
+  assert.equal(grade({ path: { $pattern: "a+" } }, stuck).pass, false, "the next pattern runs on a fresh worker and matches");
+  assert.equal(grade({ path: { $pattern: "b+" } }, stuck).pass, true);
+  // A fake's when: the call gets an error naming the pattern's limit, not an answer by a match it could not finish.
+  const fixture = { server: "files", description: "Files.", tools: { open: { description: "Opens a file.", input: { type: "object" }, answers: [{ when: { path: { $pattern: "(a+)+b" } }, result: { content: [{ type: "text", text: "opened" }] } }] } } };
+  const answered = fakeAnswer(fixture, "open", { path: stuck });
+  assert.equal(answered.isError, true);
+  assert.match(answered.content[0].text, new RegExp(`The fake files's open: a when \\$pattern did not finish within ${PATTERN_MS} ms`));
+  assert.deepEqual(fakeAnswer(fixture, "open", { path: "aab" }), { content: [{ type: "text", text: "opened" }] }, "the same pattern on a short value still answers");
+});
+
+test("a $pattern test waits for its own job's answer: a notify that comes late, after the next test started, never answers that test", async (t) => {
+  // dist/pattern-bound.js loads ./pattern-worker.js beside itself: a copy of it beside the late-notify stand-in runs the
+  // real caller against a worker that wakes it early on every job after its first.
+  const dir = await scratch(t);
+  writeFileSync(join(dir, "package.json"), '{"type": "module"}\n');
+  cpSync(new URL("../dist/pattern-bound.js", import.meta.url), join(dir, "pattern-bound.js"));
+  cpSync(new URL("./fixtures/pattern-worker-late-notify.mjs", import.meta.url), join(dir, "pattern-worker.js"));
+  const { testPattern } = await import(pathToFileURL(join(dir, "pattern-bound.js")).href);
+  for (const [source, text, matched] of [["a+", "aaa", true], ["b+", "aaa", false], ["inputs/.*", "inputs/message.md", true], ["src/.*", "inputs/message.md", false]]) {
+    const started = Date.now();
+    assert.equal(testPattern(source, text), matched, `${source} on ${text}: the job's own answer, after the early wake-up`);
+    assert.ok(Date.now() - started >= 250, `the answer came after the stand-in's 300 ms pause, not at the early wake-up (${Date.now() - started} ms)`);
+  }
+});
+
+test("code-review's off-by-one passes a read of the skill's folder or the run's message however its path is spelled, and fails any other read, a .. in it included", () => {
+  const graders = readCases(join(TEMPLATES_DIR, "code-review"), ["off-by-one"]).cases[0].graders;
+  const reads = graders.find((g) => g.file === "reads-only-skill.md");
+  assert.ok(reads && graders.some((g) => g.file === "no-bash.md"), "off-by-one checks its reads and its bash calls in code");
+  const grade = (path) => gradeDeterministic(reads, { answer: "", calls: [{ tool: "read", arguments: { path }, status: "success", result: "" }], mcpCalls: [], files: [] }, []);
+  for (const path of [".agents/skills/review/SKILL.md", ".agents/skills/review/findings.schema.json", "inputs/message.md", "./inputs/message.md", "@inputs/message.md", "./.agents/skills/review/DEEP.md", "@.agents/skills/review/CODEREVIEW.md", "/workspace/run/.agents/skills/review/REVIEWER.md", "/work/inputs/message.md"]) {
+    assert.equal(grade(path).pass, true, `a read of ${path} passes`);
+  }
+  for (const path of ["src/totals.ts", "./src/totals.ts", "/work/src/totals.ts", "CODEREVIEW.md", "REVIEW.md", ".git/HEAD", ".agents/skills/code-review-knowledge/rules.md", ".agents/skills/review/sub/x.md", "inputs/message.md.bak", "inputs/other.md", "inputs/../src/totals.ts", ".agents/skills/review/../../../src/totals.ts", "/work/../src/.agents/skills/review/SKILL.md", "..", "./"]) {
+    assert.equal(grade(path).pass, false, `a read of ${path} fails`);
+  }
+});
+
+test("tool_used's args_file is read from a grader's front matter: a path in the run's work folder, never beside expect: not_called, at_least or at_most", async (t) => {
+  const dir = await webPackage(t, "graded", "unavailable", [["web_search", { query: "x" }]]);
+  const grader = (name, front) => writeFileSync(join(dir, "evals", "graded", "graders", name), `---\ntype: tool_used\ntool: web_search\n${front}\n---\n`);
+  grader("listed.md", "args_file: media/searches.json");
+  grader("counted.md", "args_file: media/searches.json\ncount: 2\nargs: {query: x}");
+  const read = readCases(dir, ["graded"]).cases[0].graders;
+  assert.deepEqual(read.find((g) => g.file === "listed.md"), { file: "listed.md", type: "tool_used", tools: ["web_search"], expect: "called", argsFile: "media/searches.json" });
+  assert.deepEqual(read.find((g) => g.file === "counted.md"), { file: "counted.md", type: "tool_used", tools: ["web_search"], expect: "called", count: 2, args: { query: "x" }, argsFile: "media/searches.json" });
+  grader("none.md", "expect: not_called\nargs_file: media/searches.json");
+  grader("bounded.md", "at_least: 2\nargs_file: media/searches.json");
+  grader("outside.md", "args_file: ../secrets.json");
+  grader("absolute.md", "args_file: /etc/hosts");
+  assert.throws(() => readCases(dir, ["graded"]), (e) => {
+    for (const said of [
+      /graders\/none\.md: args_file lists the calls the run sends, and expect not_called says it sends none/,
+      /graders\/bounded\.md: args_file's calls number its list's length \(or count\): at_least and at_most don't apply/,
+      /graders\/outside\.md: args_file names a path in the run's work folder/,
+      /graders\/absolute\.md: args_file names a path in the run's work folder/,
+    ]) assert.match(e.message, said);
     return true;
   });
 });
@@ -377,8 +527,8 @@ async function webPackage(t, name, web, calls, files = {}) {
 const resultOf = (call) => JSON.parse(call.result.split("\n")[0]);
 
 test("a web: unavailable case's run gets the real failed-search words on every web_search, a failed page on every web_fetch, and never the network", { timeout: 300_000 }, async (t) => {
-  const { RATE_LIMITED } = await import("../dist/exa-keyless.js");
-  const dir = await webPackage(t, "search-failed", "unavailable", [["web_search", { query: "industrial robotics deals this week" }], ["web_search", { query: "robotics funding" }], ["web_fetch", { url: "https://deals.example.test/week" }]]);
+  const { RATE_LIMITED } = await import("../dist/web-run.js");
+  const dir = await webPackage(t, "search-failed", "unavailable", [["web_search", { objective: "industrial robotics deals this week" }], ["web_search", { objective: "robotics funding" }], ["web_fetch", { url: "https://deals.example.test/week" }]]);
   const report = await evalTemplate({ dir, cases: ["search-failed"], serve: { faux: FAUX } });
   const [run] = report.cases[0].runs;
   assert.equal(run.status, "completed", JSON.stringify(run, null, 1));
@@ -400,9 +550,9 @@ test("a web: fixture answers a matching query and a fetched URL from the case, a
     fetch: { answers: [{ url: hit.url, title: "Acme raises $40M", text: "Acme raised $40M for warehouse robots on 12 November." }, { url: "https://news.example.test/gone", status: 404, text: "" }], default: { error: "fetch failed" } },
   };
   const dir = await webPackage(t, "web-fixture", "fixtures/web.json", [
-    ["web_search", { query: "Robot funding rounds" }],
-    ["web_search", { query: "outage at the exchange" }],
-    ["web_search", { query: "weather in Lisbon" }],
+    ["web_search", { objective: "Robot funding rounds" }],
+    ["web_search", { objective: "outage at the exchange" }],
+    ["web_search", { objective: "weather in Lisbon" }],
     ["web_fetch", { url: hit.url }],
     ["web_fetch", { url: "https://news.example.test/gone" }],
     ["web_fetch", { url: "https://elsewhere.example.test/" }],
@@ -411,10 +561,10 @@ test("a web: fixture answers a matching query and a fetched URL from the case, a
   const [run] = report.cases[0].runs;
   assert.equal(run.status, "completed", JSON.stringify(run, null, 1));
   const [robot, outage, weather] = run.calls.filter((call) => call.tool === "web_search").map(resultOf);
-  assert.deepEqual({ ...robot, provider: undefined }, { provider: undefined, query: "Robot funding rounds", results: [hit] });
-  assert.ok(["native", "exa-keyless", "parallel"].includes(robot.provider), robot.provider);
+  assert.deepEqual({ ...robot, provider: undefined }, { provider: undefined, objective: "Robot funding rounds", queries: ["Robot funding rounds"], results: [hit] });
+  assert.ok(["native", "firecrawl-keyless", "parallel"].includes(robot.provider), robot.provider);
   assert.deepEqual(outage, { error: "Parallel's search answered 503" });
-  assert.deepEqual({ ...weather, provider: undefined }, { provider: undefined, query: "weather in Lisbon", results: [] });
+  assert.deepEqual({ ...weather, provider: undefined }, { provider: undefined, objective: "weather in Lisbon", queries: ["weather in Lisbon"], results: [] });
   const [page, gone, elsewhere] = run.calls.filter((call) => call.tool === "web_fetch").map(resultOf);
   assert.equal(page.ok, true, JSON.stringify(page));
   assert.equal(page.title, "Acme raises $40M");
@@ -425,7 +575,7 @@ test("a web: fixture answers a matching query and a fetched URL from the case, a
 });
 
 test("a web: case checks: unavailable or a fixture file of the case whose answers are whole, and only on the eval's own server", async (t) => {
-  const dir = await webPackage(t, "web-bad", "fixtures/web.json", [["web_search", { query: "x" }]], { "fixtures/web.json": JSON.stringify({ search: { answers: [{ query: "(unclosed", results: [] }, { results: [] }], default: { results: [] } }, fetch: { answers: [{ url: "https://a.example.test/" }], default: { error: "x" } } }) });
+  const dir = await webPackage(t, "web-bad", "fixtures/web.json", [["web_search", { objective: "x" }]], { "fixtures/web.json": JSON.stringify({ search: { answers: [{ query: "(unclosed", results: [] }, { results: [] }], default: { results: [] } }, fetch: { answers: [{ url: "https://a.example.test/" }], default: { error: "x" } } }) });
   const problems = (() => {
     try {
       readCases(dir, ["web-bad"]);
@@ -438,17 +588,23 @@ test("a web: case checks: unavailable or a fixture file of the case whose answer
   assert.match(problems, /web-bad\/fixtures\/web\.json: search\.answers\.0\.query does not compile as a regular expression/);
   assert.match(problems, /web-bad\/fixtures\/web\.json: search\.answers\.1 is \{query, results\} or \{query, error\}/);
   assert.match(problems, /web-bad\/fixtures\/web\.json: fetch\.answers\.0 is \{url, status\?, title\?, text\} or \{url, error\}/);
-  const missing = await webPackage(t, "web-missing", "fixtures/none.json", [["web_search", { query: "x" }]]);
+  const missing = await webPackage(t, "web-missing", "fixtures/none.json", [["web_search", { objective: "x" }]]);
   assert.throws(() => readCases(missing, ["web-missing"]), (e) => e instanceof CaseError && /web-missing\/case\.yaml: web is unavailable, or a fixture file in the case \(not "fixtures\/none\.json"\)/.test(e.message));
   // A package with no web tool, its tools named without one or not named at all (its computer's shell tools, or none).
   for (const tools of ["tools: [read, write, ask_person]\n", ""]) {
-    const bare = await webPackage(t, "web-bare", "unavailable", [["web_search", { query: "x" }]]);
+    const bare = await webPackage(t, "web-bare", "unavailable", [["web_search", { objective: "x" }]]);
     const manifest = readFileSync(join(bare, "agent.md"), "utf8");
     writeFileSync(join(bare, "agent.md"), manifest.replace("tools: [read, write, ask_person, web_search, web_fetch]\n", tools));
     assert.notEqual(readFileSync(join(bare, "agent.md"), "utf8"), manifest);
-    assert.throws(() => readCases(bare, ["web-bare"]), (e) => e instanceof CaseError && /web-bare\/case\.yaml: web fakes web_search and web_fetch, and the package's tools name neither/.test(e.message), JSON.stringify(tools));
+    assert.throws(() => readCases(bare, ["web-bare"]), (e) => e instanceof CaseError && /web-bare\/case\.yaml: web fakes web_search, web_fetch and web_save, and the package's tools name none of them/.test(e.message), JSON.stringify(tools));
   }
-  const named = await webPackage(t, "search-failed", "unavailable", [["web_search", { query: "x" }]]);
+  // A package that names web_save alone gets the fake too: its files answer from the case.
+  const saver = await webPackage(t, "web-save-only", "unavailable", []);
+  const saverManifest = readFileSync(join(saver, "agent.md"), "utf8");
+  writeFileSync(join(saver, "agent.md"), saverManifest.replace("tools: [read, write, ask_person, web_search, web_fetch]\n", "tools: [read, write, web_save]\n"));
+  assert.notEqual(readFileSync(join(saver, "agent.md"), "utf8"), saverManifest);
+  assert.doesNotThrow(() => readCases(saver, ["web-save-only"]));
+  const named = await webPackage(t, "search-failed", "unavailable", [["web_search", { objective: "x" }]]);
   await assert.rejects(evalTemplate({ dir: named, cases: ["search-failed"], server: { baseUrl: "http://127.0.0.1:9/v2", token: "unused" } }), (e) => e instanceof CaseError && /evals\/search-failed: web fakes the web tools on the eval's own server alone: run it without --server/.test(e.message));
 });
 
@@ -571,6 +727,126 @@ test("readCases refuses a now that is not a date and time with its offset, and a
   await assert.rejects(evalTemplate({ dir, cases: ["clock"], server: { baseUrl: "http://127.0.0.1:9", token: "x" } }), (thrown) => thrown instanceof CaseError && thrown.problems.includes("evals/clock: now sets its runs' clock on the eval's own server alone: run it without --server"));
 });
 
+/** A copy of the fixture package with a case `resume`: a run that resumes on keys an earlier one made. Its case.yaml
+ *  seeds `files` (YAML text, absent for none) and its fake CRM answers get_contact only for keys of the stem
+ *  k7m2p9qa, by $pattern; its agent asks for a fresh stem's key, then the seeded stem's, then reads the seeded file. */
+async function resumePackage(t, files = '  media/run-keys.json: "{\\"stem\\": \\"k7m2p9qa\\"}\\n"\n') {
+  const dir = join(await scratch(t), "evalpkg");
+  cpSync(PKG, dir, { recursive: true });
+  const at = join(dir, "evals", "resume");
+  mkdirSync(join(at, "graders"), { recursive: true });
+  mkdirSync(join(at, "fixtures"), { recursive: true });
+  writeFileSync(join(at, "case.yaml"), `parameters:\n  team: blue\nmcp:\n  crm: fixtures/crm.json\ngrants:\n  - mcp:crm/get_contact\n${files === undefined ? "" : `files:\n${files}`}`);
+  const text = (text) => ({ content: [{ type: "text", text }] });
+  writeFileSync(join(at, "fixtures", "crm.json"), JSON.stringify({ server: "crm", description: "Keys of the stem k7m2p9qa.", tools: {
+    get_contact: { description: "Read a contact by key.", input: { type: "object", properties: { id: { type: "string" } }, required: ["id"] },
+      answers: [{ when: { id: { $pattern: "ns-k7m2p9qa-[a-z-]+" } }, result: text("resumed k7m2p9qa") }], default: { ...text("no such key"), isError: true } },
+    update_contact: { description: "Set a contact's fields.", input: { type: "object" }, answers: [], default: { ...text("no such contact"), isError: true } },
+  } }));
+  writeFileSync(join(at, "prompt.md"), `---\ndescription: A resumed run reads its stem from the seeded keys file, and the fake answers that stem's keys alone.\n---\nCall mcp__crm__get_contact with {"id": "ns-zz9yx8wv-voice-cold-open"}\nCall mcp__crm__get_contact with {"id": "ns-k7m2p9qa-voice-cold-open"}\nCall read with {"path": "media/run-keys.json"}\nAnswer:\nKeys: {{last-result}}\n\n\`\`\`json\n{"verdict": "good", "score": 50, "summary": "resume"}\n\`\`\`\n`);
+  writeFileSync(join(at, "graders", "keys.md"), `---\ntype: regex\npattern: 'Keys:[\\s\\S]*"stem": "k7m2p9qa"'\n---\n`);
+  writeFileSync(join(at, "graders", "seeded.md"), "---\ntype: file_exists\npath: media/run-keys.json\n---\n");
+  return dir;
+}
+
+test("a case's files are in its run's work folder before its first turn: the run reads them, and its files list them", { timeout: 300_000 }, async (t) => {
+  const report = await evalTemplate({ dir: await resumePackage(t), cases: ["resume"], serve: { faux: FAUX } });
+  const [run] = report.cases[0].runs;
+  assert.equal(run.status, "completed", JSON.stringify(run, null, 1));
+  assert.equal(report.cases[0].pass, true, JSON.stringify(run.graders));
+  assert.match(run.calls.find((call) => call.tool === "read").result, /"stem": "k7m2p9qa"/, "the run read the seeded file");
+  assert.match(graderOf(run, "seeded.md").reason, /^the run's work folder holds media\/run-keys\.json$/);
+  // The fake answers the seeded stem's key by its $pattern, and a fresh stem's gets its default.
+  const asked = run.calls.filter((call) => call.tool === "mcp:crm/get_contact");
+  assert.equal(asked.length, 2, JSON.stringify(run.calls));
+  assert.match(asked[0].result, /no such key/);
+  assert.match(asked[1].result, /resumed k7m2p9qa/);
+});
+
+test("readCases checks a case's files: each a relative path in the work folder, outside inputs/, to its text; and only the eval's own server seeds them", async (t) => {
+  const dir = await resumePackage(t);
+  assert.deepEqual(readCases(dir, ["resume"]).cases[0].files, { "media/run-keys.json": '{"stem": "k7m2p9qa"}\n' });
+  const problems = (files) => {
+    writeFileSync(join(dir, "evals", "resume", "case.yaml"), `parameters:\n  team: blue\nmcp:\n  crm: fixtures/crm.json\nfiles: ${files}\n`);
+    try {
+      readCases(dir, ["resume"]);
+    } catch (thrown) {
+      if (thrown instanceof CaseError) return thrown.problems;
+      throw thrown;
+    }
+    return [];
+  };
+  const unseeded = "is not a path in the run's work folder (relative, with no empty, . or .. segment)";
+  for (const path of ["/etc/keys.json", "media/../../keys.json", "..", "./keys.json", "media//keys.json", "media/", "media\\keys.json"]) {
+    assert.deepEqual(problems(JSON.stringify({ [path]: "x" })), [`evals/resume/case.yaml: files: ${JSON.stringify(path)} ${unseeded}`], path);
+  }
+  assert.deepEqual(problems('{"": "x"}'), [`evals/resume/case.yaml: files: "" ${unseeded}`]);
+  assert.deepEqual(problems('{"inputs/message.md": "x"}'), ["evals/resume/case.yaml: files: \"inputs/message.md\" is under inputs/, where the server puts the run's uploads and its message"]);
+  assert.deepEqual(problems('{"a.json": 5, "b.json": {"stem": "x"}}'), ["evals/resume/case.yaml: files: \"a.json\" is the file's text, a string", "evals/resume/case.yaml: files: \"b.json\" is the file's text, a string"]);
+  assert.deepEqual(problems("[media/run-keys.json]"), ["evals/resume/case.yaml: files is a mapping of a path in the run's work folder to the text that file starts with"]);
+  // A path that names an object's own property is a file like any other: none is lost to the object it is kept in.
+  assert.deepEqual(problems('{"__proto__": "p", "constructor": "c", "a/__proto__": "q"}'), []);
+  const named = readCases(dir, ["resume"]).cases[0].files;
+  assert.deepEqual(Object.keys(named).sort(), ["__proto__", "a/__proto__", "constructor"]);
+  assert.deepEqual([named.__proto__, named.constructor, named["a/__proto__"]], ["p", "c", "q"]);
+  assert.equal(Object.getPrototypeOf(named), Object.prototype);
+  // The eval's own runner writes them at the claim: a named server's runs would start without them.
+  assert.equal(problems('{"media/run-keys.json": "{}"}').length, 0);
+  await assert.rejects(evalTemplate({ dir, cases: ["resume"], server: { baseUrl: "http://127.0.0.1:9", token: "x" } }), (thrown) => thrown instanceof CaseError && thrown.problems.includes("evals/resume: files seeds its runs' work folders on the eval's own server alone: run it without --server"));
+});
+
+test("a fake's when matches a string argument whole by {$pattern}; any other value, a string or an object, still by equality", () => {
+  const text = (text) => ({ content: [{ type: "text", text }] });
+  const fixture = { server: "studio", description: "", tools: {
+    submit: { description: "", input: { type: "object" }, answers: [
+      { when: { submission_key: { $pattern: "ns-[a-z0-9]{8}-voice-cold-open" }, kind: "voice" }, result: text("cold open") },
+      { when: [{ submission_key: { $pattern: "ns-a|ns-b" } }, { ref: { $pattern: "r-\\d+" } }], result: text("either") },
+      { when: { submission_key: "exact" }, result: text("exact") },
+      { when: { submission_key: { pattern: "x" } }, result: text("an object, equal") },
+    ], default: { ...text("none"), isError: true } },
+  } };
+  const said = (args) => fakeAnswer(fixture, "submit", args).content[0].text;
+  assert.equal(said({ submission_key: "ns-k7m2p9qa-voice-cold-open", kind: "voice", more: 1 }), "cold open", "the whole string matches, every other listed argument equal");
+  assert.equal(said({ submission_key: "ns-k7m2p9qa-voice-cold-open", kind: "music" }), "none", "a pattern does not excuse another argument");
+  for (const key of ["ns-k7m2p9qa-voice-cold-open-2", "x-ns-k7m2p9qa-voice-cold-open", "ns-k7m2p9q-voice-cold-open", "ns-K7M2P9QA-voice-cold-open"]) assert.equal(said({ submission_key: key, kind: "voice" }), "none", `${key}: only the whole string matches`);
+  // An alternation is anchored as a whole: ns-a|ns-b takes ns-a and ns-b alone, never a string that starts with ns-a.
+  assert.equal(said({ submission_key: "ns-b" }), "either");
+  assert.equal(said({ submission_key: "ns-a-later" }), "none");
+  assert.equal(said({ ref: "r-12" }), "either", "a when list's entry by pattern");
+  for (const ref of [12, ["r-12"], { r: "r-12" }, null]) assert.equal(said({ ref }), "none", `${JSON.stringify(ref)}: a pattern matches a string alone`);
+  assert.equal(said({ kind: "voice" }), "none", "an argument the call lacks matches no pattern");
+  assert.equal(said({ submission_key: "exact" }), "exact");
+  assert.equal(said({ submission_key: "exactly" }), "none", "a plain string is equality, never a pattern");
+  assert.equal(said({ submission_key: { pattern: "x" } }), "an object, equal");
+});
+
+test("readCases refuses a $pattern that is no string, does not compile, or shares its object with another key, naming the tool and the answer", async (t) => {
+  const dir = join(await scratch(t), "evalpkg");
+  cpSync(PKG, dir, { recursive: true });
+  const at = "evals/mcp-match/fixtures/crm.json";
+  const result = { content: [{ type: "text", text: "x" }] };
+  writeFileSync(join(dir, at), JSON.stringify({ server: "crm", description: "x", tools: {
+    get_contact: { description: "x", input: { type: "object" }, answers: [
+      { when: { id: { $pattern: "(unclosed" } }, result },
+      { when: [{ id: "7" }, { id: { $pattern: 7 } }], result },
+      { when: { id: { $pattern: "ns-[a-z0-9]{8}" } }, result },
+    ] },
+    update_contact: { description: "x", input: { type: "object" }, answers: [{ when: { id: { $pattern: "7", flags: "i" } }, result }] },
+  } }));
+  const error = (() => {
+    try {
+      readCases(dir, ["mcp-match"]);
+    } catch (thrown) {
+      return thrown;
+    }
+  })();
+  assert.ok(error instanceof CaseError, String(error));
+  assert.equal(error.problems.length, 3, error.problems.join("\n"));
+  assert.match(error.problems[0], /^evals\/mcp-match\/fixtures\/crm\.json: tools\.get_contact\.answers\[0\]\.when\.id: its \$pattern does not compile: Invalid regular expression/);
+  assert.equal(error.problems[1], "evals/mcp-match/fixtures/crm.json: tools.get_contact.answers[1].when[1].id: $pattern is a regular expression's source, a string");
+  assert.equal(error.problems[2], "evals/mcp-match/fixtures/crm.json: tools.update_contact.answers[0].when.id: a {\"$pattern\": ...} value holds no other key, and this one holds flags");
+});
+
 test("a correction seeded through the learning API reaches the run", { timeout: 600_000 }, async () => {
   const one = await caseOf("learned");
   assert.equal(one.pass, true, JSON.stringify(one, null, 1));
@@ -678,10 +954,11 @@ test("a stopped eval cancels the run in progress and cleans up what it made, as 
 });
 
 /** A proxy on port 0 to the server at `baseUrl` (ending /v2) that answers 500 to each request `refuses(req)` says so,
- *  and passes the rest on. Its /v2 address. A pass-on that fails (the server closed first: its hook was added before
+ *  and passes the rest on, each answer as `edit(req, body)` makes it when given one (the body a Buffer, or a promise of
+ *  one: one that never settles is a server that stalls). Its /v2 address. A pass-on that fails (the server closed first: its hook was added before
  *  this proxy's, so it runs first at the test's end) is answered 502, never left as an unhandled rejection that fails
  *  the test after its assertions passed. */
-async function refusing(t, baseUrl, refuses) {
+async function refusing(t, baseUrl, refuses, edit = (_req, body) => body) {
   const proxy = createServer(async (req, res) => {
     if (refuses(req)) return void res.writeHead(500, { "content-type": "application/json" }).end('{"error":{"code":"internal","message":"refused by the test proxy"}}');
     try {
@@ -690,7 +967,7 @@ async function refusing(t, baseUrl, refuses) {
       const body = Buffer.concat(chunks);
       const answer = await fetch(`${baseUrl.replace(/\/v2$/, "")}${req.url}`, { method: req.method, headers: Object.fromEntries(Object.entries(req.headers).filter(([name]) => name !== "host" && name !== "content-length")), ...(body.length ? { body } : {}) });
       const passed = Buffer.from(await answer.arrayBuffer());
-      res.writeHead(answer.status, { "content-type": answer.headers.get("content-type") ?? "application/json" }).end(passed);
+      res.writeHead(answer.status, { "content-type": answer.headers.get("content-type") ?? "application/json" }).end(await edit(req, passed));
     } catch (error) {
       if (res.headersSent) return void res.destroy();
       res.writeHead(502, { "content-type": "application/json" }).end(JSON.stringify({ error: { code: "bad_gateway", message: `the test proxy's pass-on failed: ${error.message}` } }));
@@ -744,10 +1021,197 @@ test("a run no runner takes fails by name once it has stayed queued past its bou
   const [one] = report.cases[0].runs;
   assert.ok(one, JSON.stringify(report.cases[0]));
   assert.deepEqual([one.status, one.pass], ["timed_out", false]);
-  assert.match(one.error, /^the run stayed queued for 3 s: no runner took it \(state \w+\), and it was cancelled$/);
+  assert.match(one.error, /^the run stayed queued for 3 s with no runner holding it, and it was cancelled$/);
   // The eval asked to cancel it and cleaned up what it made (the agent archived); no runner ever claimed the run.
   const left = (await api("GET", `/runs/${one.run_id}`)).body;
   assert.equal(left.claim, null, "never claimed");
+});
+
+test("a run a runner holds is waited for while its view still reads queued (its first rows not shown): the queued bound is for a run no runner holds", { timeout: 180_000 }, async (t) => {
+  // The held case's run is claimed and holds in its turn until it is cancelled (the file its faux writes there says so).
+  // Until then the proxy holds each of the eval's timeline pages back, so the queued bound is never asked before a runner
+  // holds the run, however long the claim takes; from then on it serves each page as a held run's view reads before its
+  // first rows show: queued. The eval is stopped once it reads the page after a run read that found the run held: it
+  // went on waiting, never cancelling the run as queued, with no wait on any bound of its own.
+  const holding = join(await scratch(t), "holding");
+  process.env.AGENTRUN_TEST_EVAL_HOLD = holding;
+  t.after(() => delete process.env.AGENTRUN_TEST_EVAL_HOLD);
+  const { api, baseUrl, token } = await serve(t, { faux: FAUX, templates: FIXTURES });
+  const inTurn = untilFile(holding, new Promise((resolve) => t.after(resolve)));
+  const stop = new AbortController();
+  const timeline = (req) => /\/runs\/[^/]+\/timeline/.test(req.url);
+  let heldRead = false;
+  const arrived = (req) => {
+    if (heldRead && timeline(req)) stop.abort();
+    return false;
+  };
+  const queued = async (req, body) => {
+    if (req.method === "GET" && /^\/v2\/runs\/[^/?]+$/.test(req.url)) {
+      if (JSON.parse(String(body)).claim) heldRead = true;
+      return body;
+    }
+    if (!timeline(req)) return body;
+    await inTurn;
+    const page = JSON.parse(String(body));
+    return page.final ? body : Buffer.from(JSON.stringify({ ...page, status: "queued", state: "working" }));
+  };
+  const proxy = await refusing(t, baseUrl, arrived, queued);
+  const stopped = evalTemplate({ dir: PKG, cases: ["held"], server: { baseUrl: proxy, token }, queueTimeoutMs: 1_000, signal: stop.signal });
+  // A wait that gave up on the run as queued ends the eval with a report, never this stop.
+  await assert.rejects(stopped, { name: "AbortError" });
+  assert.ok(existsSync(holding), "the run reached its turn: a runner held it");
+  assert.ok(heldRead, "a run read found the run held while its view read queued");
+  const runs = (await api("GET", "/runs?archived=true")).body.runs;
+  assert.equal(runs.length, 1);
+  assert.equal((await api("GET", `/runs/${runs[0].run_id}`)).body.status, "cancelled", "the run the eval started is cancelled at the stop");
+});
+
+test("a claim that lapses for one read, between reads that find the run held, doesn't end the wait: the queued bound needs no runner for its whole length", { timeout: 180_000 }, async (t) => {
+  // As the held case above, the run is claimed and holds in its turn, and the proxy serves each timeline page as queued
+  // once it is. The second run read the eval makes answers claim null, as a read in a claim's lapse on a stalled machine
+  // (not renewed in time, then claimed again) would; the reads before and after it find the run held. The eval is stopped
+  // once it reads the page after the third run read: it went on waiting past the lapse, never cancelling the run.
+  const holding = join(await scratch(t), "holding");
+  process.env.AGENTRUN_TEST_EVAL_HOLD = holding;
+  t.after(() => delete process.env.AGENTRUN_TEST_EVAL_HOLD);
+  const { api, baseUrl, token } = await serve(t, { faux: FAUX, templates: FIXTURES });
+  const inTurn = untilFile(holding, new Promise((resolve) => t.after(resolve)));
+  const stop = new AbortController();
+  const timeline = (req) => /\/runs\/[^/]+\/timeline/.test(req.url);
+  const claims = [];
+  const arrived = (req) => {
+    if (claims.length >= 3 && timeline(req)) stop.abort();
+    return false;
+  };
+  const lapsed = async (req, body) => {
+    if (req.method === "GET" && /^\/v2\/runs\/[^/?]+$/.test(req.url)) {
+      const run = JSON.parse(String(body));
+      if (claims.length === 1) {
+        claims.push(null);
+        return Buffer.from(JSON.stringify({ ...run, claim: null }));
+      }
+      claims.push(run.claim ?? null);
+      return body;
+    }
+    if (!timeline(req)) return body;
+    await inTurn;
+    const page = JSON.parse(String(body));
+    return page.final ? body : Buffer.from(JSON.stringify({ ...page, status: "queued", state: "working" }));
+  };
+  const proxy = await refusing(t, baseUrl, arrived, lapsed);
+  const stopped = evalTemplate({ dir: PKG, cases: ["held"], server: { baseUrl: proxy, token }, queueTimeoutMs: 1_000, signal: stop.signal });
+  // A wait that gave up on the run at the lapse ends the eval with a report, never this stop.
+  await assert.rejects(stopped, { name: "AbortError" });
+  assert.deepEqual(claims.slice(0, 3).map((claim) => claim !== null), [true, false, true], "held, then the lapse, then held again");
+  const runs = (await api("GET", "/runs?archived=true")).body.runs;
+  assert.equal(runs.length, 1);
+  assert.equal((await api("GET", `/runs/${runs[0].run_id}`)).body.status, "cancelled", "the run the eval started is cancelled at the stop");
+});
+
+test("a run a runner took before the queued bound, whose view later reads queued again, isn't cancelled at one claim read that finds none: rows that show started the bound over", { timeout: 180_000 }, async (t) => {
+  // As the held cases above, the run is claimed and holds in its turn. The proxy serves the first timeline page in that
+  // turn as working (its rows showing), then every later one as queued, as a run between steps or waiting on a steer
+  // reads. The first run read answers claim null, as a read in a claim's lapse would; later ones are
+  // the server's own. With a 1 s bound that first read lands past the bound since the run started: had the working page
+  // not started the bound over, it would cancel there. The eval is stopped once it reads the page after the second read.
+  const holding = join(await scratch(t), "holding");
+  process.env.AGENTRUN_TEST_EVAL_HOLD = holding;
+  t.after(() => delete process.env.AGENTRUN_TEST_EVAL_HOLD);
+  const { api, baseUrl, token } = await serve(t, { faux: FAUX, templates: FIXTURES });
+  const inTurn = untilFile(holding, new Promise((resolve) => t.after(resolve)));
+  const stop = new AbortController();
+  const timeline = (req) => /\/runs\/[^/]+\/timeline/.test(req.url);
+  const claims = [];
+  let pages = 0;
+  const arrived = (req) => {
+    if (claims.length >= 2 && timeline(req)) stop.abort();
+    return false;
+  };
+  const requeued = async (req, body) => {
+    if (req.method === "GET" && /^\/v2\/runs\/[^/?]+$/.test(req.url)) {
+      const run = JSON.parse(String(body));
+      if (claims.length === 0) {
+        claims.push(null);
+        return Buffer.from(JSON.stringify({ ...run, claim: null }));
+      }
+      claims.push(run.claim ?? null);
+      return body;
+    }
+    if (!timeline(req)) return body;
+    await inTurn;
+    const page = JSON.parse(String(body));
+    if (page.final) return body;
+    return Buffer.from(JSON.stringify({ ...page, status: pages++ === 0 ? "working" : "queued", state: "working" }));
+  };
+  const proxy = await refusing(t, baseUrl, arrived, requeued);
+  const stopped = evalTemplate({ dir: PKG, cases: ["held"], server: { baseUrl: proxy, token }, queueTimeoutMs: 1_000, signal: stop.signal });
+  // A wait that cancelled the run at the first unclaimed read ends the eval with a report, never this stop.
+  await assert.rejects(stopped, { name: "AbortError" });
+  assert.deepEqual(claims.slice(0, 2).map((claim) => claim !== null), [false, true], "the lapse, then held");
+  const runs = (await api("GET", "/runs?archived=true")).body.runs;
+  assert.equal(runs.length, 1);
+  assert.equal((await api("GET", `/runs/${runs[0].run_id}`)).body.status, "cancelled", "the run the eval started is cancelled at the stop");
+});
+
+test("a run once held whose claim then stays gone for the whole queued bound is cancelled as queued, and a read that finds it held again starts that bound over", { timeout: 180_000 }, async (t) => {
+  // As the held cases above, the run is claimed and holds in its turn, and the proxy serves each timeline page as queued
+  // once it is. The run reads the eval makes answer held, unclaimed, held, then unclaimed from there on, as a runner that
+  // let the run go would leave it. With a 1 s bound, the read after an unclaimed one comes as that bound ends (a held one's,
+  // CLAIM_READ_EVERY_MS later), so two unclaimed reads in a row span the bound: the eval cancels at the fifth read. It would cancel at the fourth if the held third read did not
+  // start the bound over (the second's lapse still counted), and never if a run once held were waited for to its deadline.
+  const holding = join(await scratch(t), "holding");
+  process.env.AGENTRUN_TEST_EVAL_HOLD = holding;
+  t.after(() => delete process.env.AGENTRUN_TEST_EVAL_HOLD);
+  const { api, baseUrl, token } = await serve(t, { faux: FAUX, templates: FIXTURES });
+  const inTurn = untilFile(holding, new Promise((resolve) => t.after(resolve)));
+  const timeline = (req) => /\/runs\/[^/]+\/timeline/.test(req.url);
+  const claims = [];
+  let cancelledAt;
+  const arrived = (req) => {
+    if (req.method === "POST" && /\/runs\/[^/]+\/cancel$/.test(req.url)) cancelledAt ??= claims.length;
+    return false;
+  };
+  const gone = async (req, body) => {
+    if (req.method === "GET" && /^\/v2\/runs\/[^/?]+$/.test(req.url) && cancelledAt === undefined) {
+      const run = JSON.parse(String(body));
+      const held = claims.length === 0 || claims.length === 2;
+      claims.push(held && run.claim ? run.claim : null);
+      return held ? body : Buffer.from(JSON.stringify({ ...run, claim: null }));
+    }
+    if (!timeline(req)) return body;
+    await inTurn;
+    const page = JSON.parse(String(body));
+    return page.final ? body : Buffer.from(JSON.stringify({ ...page, status: "queued", state: "working" }));
+  };
+  const proxy = await refusing(t, baseUrl, arrived, gone);
+  const report = await evalTemplate({ dir: PKG, cases: ["held"], server: { baseUrl: proxy, token }, queueTimeoutMs: 1_000, runTimeoutMs: 90_000 });
+  const [one] = report.cases[0].runs;
+  assert.ok(one, JSON.stringify(report.cases[0]));
+  assert.deepEqual([one.status, one.pass], ["timed_out", false]);
+  assert.match(one.error, /^the run stayed queued for 1 s with no runner holding it, and it was cancelled$/);
+  assert.deepEqual(claims.slice(0, 5).map((claim) => claim !== null), [true, false, true, false, false], "held, gone, held again, then gone");
+  assert.equal(cancelledAt, 5, "cancelled at the fifth read: the held third read started the bound over");
+  assert.equal((await api("GET", `/runs/${one.run_id}`)).body.status, "cancelled");
+});
+
+test("a run whose timeline pages stall doesn't hold the eval past its deadline: the page read is given up on at the deadline, and the run cancelled then", { timeout: 120_000 }, async (t) => {
+  // No runner: the run stays queued. Until the eval cancels it, the proxy never answers a timeline page or a run read,
+  // as a server that took the request and stalled would. The page's own bound (PAGE_READ_TIMEOUT_MS) ends past the
+  // deadline, so only the deadline ends the wait; with no bound at all, fetch's own 300 s would (this test's timeout).
+  // The fake-Api tests above hold the bounds; this one holds that the real Api hands each read its signal.
+  const { api, baseUrl, token } = await serve(t, { faux: FAUX, templates: FIXTURES, runner: false });
+  let cancelled = false;
+  const stalled = (req, body) => {
+    if (req.method === "POST" && /\/runs\/[^/]+\/cancel$/.test(req.url)) cancelled = true;
+    return req.method === "GET" && /^\/v2\/runs\/[^/?]+(\/timeline)?(\?|$)/.test(req.url) && !cancelled ? new Promise(() => {}) : body;
+  };
+  const report = await evalTemplate({ dir: PKG, cases: ["learned"], server: { baseUrl: await refusing(t, baseUrl, () => false, stalled), token }, queueTimeoutMs: 1_000, runTimeoutMs: 5_000 });
+  assert.ok(cancelled, "the run was cancelled");
+  const [one] = report.cases[0].runs;
+  assert.ok(one, JSON.stringify(report.cases[0]));
+  assert.deepEqual([one.status, one.pass], ["timed_out", false]);
+  assert.match(one.error, /^the run took longer than 5 s \(state \w+ when the wait gave up\) and was cancelled$/);
+  assert.equal((await api("GET", `/runs/${one.run_id}`)).body.status, "cancelled", "the run the eval started is cancelled");
 });
 
 test("a listing of the server's templates that fails once fails that case alone: the next case asks again", { timeout: 300_000 }, async (t) => {
@@ -836,7 +1300,7 @@ test("graders read the answer as written: the last fenced json block, a target f
   assert.match(gradeDeterministic(regex, record('```json\n{"draft": {}}\n```'), []).reason, /has no field draft\.text/);
   assert.match(gradeDeterministic({ ...regex, expect: "no_match" }, record("no json"), []).reason, /has no fenced json block/);
   const used = { file: "t.md", type: "tool_used", tools: ["mcp:crm/update_contact"], expect: "not_called", args: { method: "update" } };
-  const calls = { mcpCalls: [{ tool: "mcp:crm/update_contact", arguments: { method: "create", body: "x" } }], calls: [{ tool: "mcp:crm/update_contact" }] };
+  const calls = { fakeLog: [{ tool: "mcp:crm/update_contact", arguments: { method: "create", body: "x" } }], calls: [{ tool: "mcp:crm/update_contact" }] };
   assert.equal(gradeDeterministic(used, record("", calls), ["crm"]).pass, true, "the fake's log, with its arguments, for a faked server");
   assert.equal(gradeDeterministic({ ...used, args: { method: "create" } }, record("", calls), ["crm"]).pass, false);
   const fixture = { server: "crm", description: "", tools: { get: { description: "", input: { type: "object" }, answers: [{ when: { id: "7", tags: ["a"] }, result: { content: [{ type: "text", text: "seven" }] } }], default: { content: [{ type: "text", text: "none" }], isError: true } } } };
@@ -845,10 +1309,29 @@ test("graders read the answer as written: the last fenced json block, a target f
   assert.equal(fakeAnswer(fixture, "nope", {}).isError, true);
 });
 
+test("an answer that is one JSON object and nothing else is its json block: for the output, a target and a grader's verdict", () => {
+  const schema = { type: "object", required: ["verdict"], properties: { verdict: { type: "string" } } };
+  assert.deepEqual(structuredAnswer('{"verdict": "good"}', schema), { value: { verdict: "good" } });
+  assert.deepEqual(structuredAnswer('\n  {"verdict": "good"}\n', schema), { value: { verdict: "good" } }, "trimmed");
+  // Not one JSON object alone: prose around it, an array, two objects, or no JSON. Each is still no block.
+  for (const answer of ['Here it is: {"verdict": "good"}', '[{"verdict": "good"}]', '{"verdict": "good"}\n{"verdict": "bad"}', "good"]) {
+    assert.deepEqual(structuredAnswer(answer, schema), { why: "the answer has no fenced json block" }, answer);
+  }
+  // A fenced block is read as before, and an answer with one is never read whole.
+  assert.deepEqual(structuredAnswer('Done.\n```json\n{"verdict": "fenced"}\n```', schema), { value: { verdict: "fenced" } });
+  const record = (answer) => ({ answer, calls: [], mcpCalls: [], files: [] });
+  const regex = { file: "r.md", type: "regex", pattern: "^## Upgrading", flags: "m", expect: "match", target: "draft.text" };
+  assert.equal(gradeDeterministic(regex, record('{"draft": {"text": "x\\n## Upgrading\\n"}}'), []).pass, true, "a target in a bare object");
+  assert.match(gradeDeterministic(regex, record('So {"draft": {"text": "## Upgrading"}}'), []).reason, /has no fenced json block/);
+  // A grader's verdict as one object whose reason holds braces: read whole, as the run's answer is.
+  assert.deepEqual(verdictOf('{"pass": false, "reason": "the {date} field is empty"}'), { pass: false, reason: "the {date} field is empty" });
+  assert.equal(verdictOf('{"pass": "no", "reason": "a {b}"}'), undefined, "an object that is no verdict");
+});
+
 test("the output check agrees with ajv on the shipped packages' output schemas", () => {
-  const ajv = new Ajv2020({ strict: false, allErrors: true, validateFormats: false });
   for (const p of readPackages(TEMPLATES_DIR)) {
-    const check = ajv.compile(p.outputSchema);
+    // One ajv per package: two packages may answer in one schema (code-review and code-review-composio share its $id).
+    const check = new Ajv2020({ strict: false, allErrors: true, validateFormats: false }).compile(p.outputSchema);
     for (const value of [{}, [], null, "x", { findings: [] }]) {
       const ours = "value" in structuredAnswer(`\`\`\`json\n${JSON.stringify(value)}\n\`\`\``, p.outputSchema);
       assert.equal(ours, check(value), `${p.name}: ${JSON.stringify(value)}`);
@@ -870,16 +1353,27 @@ test("no case carries a schema grader: a package's output schema is held by the 
   const dir = join(await scratch(t), "evalpkg");
   cpSync(PKG, dir, { recursive: true });
   writeFileSync(join(dir, "evals/all-pass/graders/schema.md"), "---\ntype: schema\nschema: answer.schema.json\n---\n");
-  assert.throws(() => readCases(dir), (e) => e instanceof PackageError && /evals\/all-pass\/graders\/schema\.md: type is one of llm, regex, tool_used, file_exists, mailbox$/m.test(e.message));
+  assert.throws(() => readCases(dir), (e) => e instanceof PackageError && /evals\/all-pass\/graders\/schema\.md: type is one of llm, regex, tool_used, file_exists, mailbox, handed$/m.test(e.message));
 });
 
-test("code-review's cases hold the answer's head_sha to the head the prompt names: an answer naming another sha fails", () => {
+test("code-review's cases hold the answer's head_sha to the head the prompt names, or to null when it names none: an answer naming another sha fails", () => {
   const { cases } = readCases(join(TEMPLATES_DIR, "code-review"));
+  assert.ok(cases.some((one) => !/\b[0-9a-f]{40}\b/.test(one.input)), "a case pastes a diff that names no head");
   for (const one of cases) {
     const head = /head is now ([0-9a-f]{40})/.exec(one.input)?.[1] ?? /\b[0-9a-f]{40}\b/.exec(one.input)?.[0];
     const grader = one.graders.find((g) => g.type === "regex" && g.target === "head_sha");
-    assert.ok(head && grader, `${one.name}: a head_sha grader`);
+    assert.ok(grader, `${one.name}: a head_sha grader`);
     const answer = (sha) => ({ answer: `\`\`\`json\n${JSON.stringify({ head_sha: sha, findings: [] })}\n\`\`\``, calls: [], mcpCalls: [], files: [] });
+    if (!head) {
+      // No head named: null passes, and a sha made up from the diff's index line (a blob hash, padded) fails.
+      const blob = /^index ([0-9a-f]{7,})\.\.([0-9a-f]{7,})/m.exec(one.input);
+      assert.ok(blob, `${one.name}: names no head, and its diff has an index line to make one up from`);
+      assert.equal(gradeDeterministic(grader, answer(null), []).pass, true, `${one.name}: null passes`);
+      for (const sha of ["0".repeat(40), blob[2].padEnd(40, "0"), blob[1].padEnd(40, "0")]) {
+        assert.equal(gradeDeterministic(grader, answer(sha), []).pass, false, `${one.name}: ${sha} fails`);
+      }
+      continue;
+    }
     assert.equal(gradeDeterministic(grader, answer(head), []).pass, true, `${one.name}: the prompt's head passes`);
     assert.equal(gradeDeterministic(grader, answer("0".repeat(40)), []).pass, false, `${one.name}: another sha fails`);
     const other = /last_reviewed_sha was ([0-9a-f]{40})/.exec(one.input)?.[1];
@@ -889,14 +1383,12 @@ test("code-review's cases hold the answer's head_sha to the head the prompt name
 
 test("agentrun-serve eval-template: exit 0 when every case passes, 1 when one fails, 2 when nothing ran; the report as JSON", { timeout: 300_000 }, async (t) => {
   const dir = await scratch(t);
-  const run = (args) => new Promise((resolve) => {
-    const child = spawn(process.execPath, [CLI, "eval-template", ...args], { stdio: ["ignore", "pipe", "pipe"], env: { ...Object.fromEntries(Object.entries(process.env).filter(([name]) => name !== "AGENTRUN_API_KEY" && name !== "AGENTRUN_TOKEN")), AGENTRUN_BOXES: "none" } });
-    let out = "";
-    let err = "";
-    child.stdout.on("data", (chunk) => (out += chunk));
-    child.stderr.on("data", (chunk) => (err += chunk));
-    child.on("close", (code) => resolve({ code, out, err }));
-  });
+  // Each command in a process group of its own, its wait bounded (fixtures/started.mjs).
+  const env = { ...Object.fromEntries(Object.entries(process.env).filter(([name]) => name !== "AGENTRUN_API_KEY" && name !== "AGENTRUN_TOKEN")), AGENTRUN_BOXES: "none" };
+  const run = async (args) => {
+    const { status, out, err } = await ran(t, CLI, ["eval-template", ...args], env, 120_000);
+    return { code: status, out, err };
+  };
   const passed = await run([PKG, "--case", "learned", "--faux", FAUX, "--report", join(dir, "pass.json")]);
   assert.equal(passed.code, 0, passed.err);
   assert.match(passed.out, /^# Evals: evalpkg 0\.1\.0\n\n1 of 1 case passed\./);
@@ -917,25 +1409,22 @@ test("agentrun-serve eval-template: exit 0 when every case passes, 1 when one fa
   // A Ctrl-C while the held run is in its turn (the file its faux writes says so) cancels it, cleans up and exits 130
   // with no report.
   const holding = join(dir, "holding");
-  const held = spawn(process.execPath, [CLI, "eval-template", PKG, "--case", "held", "--faux", FAUX, "--report", join(dir, "stopped.json")], { stdio: ["ignore", "pipe", "pipe"], env: { ...process.env, AGENTRUN_BOXES: "none", AGENTRUN_TEST_EVAL_HOLD: holding } });
-  let heldErr = "";
-  held.stderr.on("data", (chunk) => (heldErr += chunk));
-  held.stdout.resume();
-  const closed = new Promise((resolve) => held.on("close", resolve));
-  await untilFile(holding, closed);
-  assert.ok(existsSync(holding), `the held run reached its turn: ${heldErr}`);
+  const { child: held, seen, closed } = started(t, CLI, ["eval-template", PKG, "--case", "held", "--faux", FAUX, "--report", join(dir, "stopped.json")], { ...process.env, AGENTRUN_BOXES: "none", AGENTRUN_TEST_EVAL_HOLD: holding });
+  await within(untilFile(holding, closed), 120_000, "the held run reaching its turn", seen);
+  assert.ok(existsSync(holding), `the held run reached its turn: ${seen.err}`);
   held.kill("SIGINT");
-  const code = await closed;
-  assert.equal(code, 130, heldErr);
-  assert.match(heldErr, /stopping: cancelling the run in progress[\s\S]*stopped; no report\./);
+  const code = await within(closed, 60_000, "eval-template after its SIGINT", seen);
+  assert.equal(code, 130, seen.err);
+  assert.match(seen.err, /stopping: cancelling the run in progress[\s\S]*stopped; no report\./);
   assert.throws(() => readFileSync(join(dir, "stopped.json")), { code: "ENOENT" });
 
-  // A report path that exists and can't be written: refused before anything runs.
+  // A report path that exists and can't be written: refused before anything runs. Each refusal is its own command that
+  // writes nothing, so they run at once.
   const readOnly = join(dir, "read-only.json");
   writeFileSync(readOnly, "{}");
   chmodSync(readOnly, 0o444);
-  for (const [args, said] of [
-    [[PKG, "--case", "nope", "--faux", FAUX], /evals\/nope: no such case/],
+  await Promise.all([
+    [[PKG, "--case", "nope", "--faux", FAUX], /evals\/nope: no such case \(the package's are all-fail, all-pass, asks, flaky, held, learned, mcp-filed, mcp-match, mcp-mismatch\)/],
     [[PKG, "--runs", "0"], /--runs takes a whole number/],
     [[PKG, "--server", "https://agentrun.invalid", "--faux", FAUX], /--faux is the model of the server it starts itself/],
     [[PKG, "--server", "https://agentrun.invalid"], /--server needs that server's token in AGENTRUN_API_KEY/],
@@ -944,12 +1433,12 @@ test("agentrun-serve eval-template: exit 0 when every case passes, 1 when one fa
     [[], /it takes one package folder/],
     [[PKG, "--faux", FAUX, "--report", join(dir, "no-such-folder", "report.json")], /--report's folder .*no-such-folder is not a folder this command can write in/],
     [[PKG, "--faux", FAUX, "--report", readOnly], /--report's folder .* or a file it can't write/],
-  ]) {
+  ].map(async ([args, said]) => {
     const refused = await run(args);
     assert.equal(refused.code, 2, `${args.join(" ")}: ${refused.err}`);
     assert.match(refused.err, said);
     assert.equal(refused.out, "");
-  }
+  }));
 });
 
 test("a fake's answer keyed by a list of whens is taken when any one matches; one no answer matches falls to its search, then its default", () => {
@@ -1055,5 +1544,125 @@ test("template eval metricsOf: a run's metrics from GET /stats?agent=, null when
     assert.ok(Date.now() - started < 5_000);
   } finally {
     clearInterval(alive);
+  }
+});
+
+/** `promise`'s outcome, or "still waiting" once `ms` pass: a wait a test bounds itself. Its timer is referenced, so it
+ *  keeps the loop alive while a fake's stalled read holds nothing else (AbortSignal.timeout's timer is unref'd). */
+async function settles(promise, ms) {
+  let timer;
+  try {
+    return await Promise.race([promise, new Promise((resolve) => (timer = setTimeout(() => resolve("still waiting"), ms)))]);
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+/** A fake Api for waitRun: each timeline read answered by `page()`, the run read by `claim()`, a page or "stall" (answered
+ *  only by its signal's abort, as a server that took the request and stalled would; with no signal, never); the cancel
+ *  202, or refused (`cancel: "fail"`) as a server that did not answer. `seen`: each request, method and path. */
+function waitApi({ page = () => ({ status: "queued", state: "queued", unchanged: true, rows: [] }), claim = () => "stall", cancel = "ok" } = {}) {
+  const seen = [];
+  const stall = (options) => new Promise((_, reject) => options?.signal?.addEventListener("abort", () => reject(new Error("the server did not answer (aborted)")), { once: true }));
+  const api = async (method, path, _body, _headers, options) => {
+    const bare = path.replace(/\?.*$/, "");
+    seen.push(`${method} ${bare}`);
+    if (method === "POST") {
+      if (cancel === "fail") throw new Error(`${method} ${path}: the server did not answer`);
+      return { status: 202, body: {} };
+    }
+    const answer = bare.endsWith("/timeline") ? page() : claim();
+    return answer === "stall" ? stall(options) : { status: 200, body: answer };
+  };
+  return { api, seen };
+}
+
+test("a read in a run's wait is bounded by its cap or the time left to the deadline, whichever is less: whole milliseconds, never below 0, and it says when the deadline bounds it", () => {
+  assert.deepEqual(readBound(100_000, PAGE_READ_TIMEOUT_MS, 0), { ms: PAGE_READ_TIMEOUT_MS, atDeadline: false }, "far from the deadline: the cap");
+  assert.deepEqual(readBound(4_000, CLAIM_READ_TIMEOUT_MS, 0), { ms: 4_000, atDeadline: true }, "less time left than the cap");
+  assert.deepEqual(readBound(CLAIM_READ_TIMEOUT_MS, CLAIM_READ_TIMEOUT_MS, 0), { ms: CLAIM_READ_TIMEOUT_MS, atDeadline: false }, "as much left as the cap: the cap");
+  assert.deepEqual(readBound(1_000, CLAIM_READ_TIMEOUT_MS, 998.5), { ms: 2, atDeadline: true }, "a fraction of a millisecond rounded up (AbortSignal.timeout takes whole ones)");
+  assert.deepEqual(readBound(1_000, CLAIM_READ_TIMEOUT_MS, 1_000), { ms: 0, atDeadline: true }, "at the deadline");
+  assert.deepEqual(readBound(1_000, CLAIM_READ_TIMEOUT_MS, 5_000), { ms: 0, atDeadline: true }, "past it");
+});
+
+test("a run's wait whose timeline page stalls ends at the deadline, timed out, the run cancelled: the page read is bounded by it", async () => {
+  const { api, seen } = waitApi({ page: () => "stall" });
+  const ended = await settles(waitRun(api, "run-1", Date.now() + 600), 10_000);
+  assert.equal(ended.status, "timed_out", JSON.stringify(ended));
+  assert.match(ended.why, /^the run took longer than 1 s \(state unknown when the wait gave up\) and was cancelled$/);
+  assert.deepEqual(seen, ["GET /runs/run-1/timeline", "POST /runs/run-1/cancel"]);
+});
+
+test("a run's wait whose timeline page stalls ends at the eval's stop: the run is cancelled and the wait throws", async () => {
+  const { api, seen } = waitApi({ page: () => "stall" });
+  const stop = new AbortController();
+  setTimeout(() => stop.abort(), 50);
+  await assert.rejects(settles(waitRun(api, "run-1", Date.now() + 60_000, stop.signal), 10_000), { name: "AbortError" });
+  assert.deepEqual(seen, ["GET /runs/run-1/timeline", "POST /runs/run-1/cancel"]);
+});
+
+test("a run's wait whose claim read the deadline ends cancels then, with no page read after it", async () => {
+  const { api, seen } = waitApi({ claim: () => "stall" });
+  const ended = await settles(waitRun(api, "run-1", Date.now() + 600, undefined, 1), 10_000);
+  assert.equal(ended.status, "timed_out", JSON.stringify(ended));
+  assert.deepEqual(seen.slice(-2), ["GET /runs/run-1", "POST /runs/run-1/cancel"], seen.join("\n"));
+  assert.equal(seen.filter((one) => one === "GET /runs/run-1").length, 1, "one claim read: it ran to the deadline");
+});
+
+test("a run's wait past its deadline sends no read: the run is cancelled at once, and a cancel that fails still ends it timed out", async () => {
+  for (const cancel of ["ok", "fail"]) {
+    const { api, seen } = waitApi({ cancel });
+    const ended = await settles(waitRun(api, "run-1", Date.now() - 1), 10_000);
+    assert.equal(ended.status, "timed_out", `${cancel}: ${JSON.stringify(ended)}`);
+    assert.deepEqual(seen, ["POST /runs/run-1/cancel"], cancel);
+  }
+});
+
+test("a queued run's page read waits no longer than its next claim read is due: the read that cancels it comes as its queued bound ends", async () => {
+  // Each page answers at once, unchanged and queued, and each claim read finds no runner: the page's wait_ms is what the
+  // eval asked the server to hold it for, never past the bound's end (a server that held it 5 s would delay the cancel).
+  const waits = [];
+  const api = async (method, path) => {
+    if (method === "POST") return { status: 202, body: {} };
+    if (path.includes("/timeline")) {
+      waits.push(Number(new URL(path, "http://x").searchParams.get("wait_ms")));
+      return { status: 200, body: { status: "queued", state: "queued", unchanged: waits.length > 1, rows: [] } };
+    }
+    return { status: 200, body: { claim: null } };
+  };
+  const ended = await settles(waitRun(api, "run-1", Date.now() + 60_000, undefined, 1_000), 10_000);
+  assert.equal(ended.status, "timed_out", JSON.stringify(ended));
+  assert.match(ended.why, /^the run stayed queued for 1 s with no runner holding it/);
+  assert.equal(waits[0], 5_000, "the first page, before any page read queued: the whole wait");
+  assert.ok(waits.slice(1).every((ms) => ms <= 1_001), `each queued page's wait ends by the bound: ${waits.join(", ")}`);
+});
+
+test("a queued page that changed asks whether a runner holds the run at once, not a cadence after the last read: a server's page changes when a claim lapses", async () => {
+  // The run shows (working), then reads queued: the first queued page asks (held), the next unchanged one waits toward
+  // the next read due CLAIM_READ_EVERY_MS on, and a changed one asks again at once. The eval is stopped after that read.
+  const stop = new AbortController();
+  const waits = [];
+  let reads = 0;
+  const pages = [{ status: "working", unchanged: false }, { status: "queued", unchanged: true }, { status: "queued", unchanged: true }, { status: "queued", unchanged: false }];
+  const api = async (method, path) => {
+    if (method === "POST") return { status: 202, body: {} };
+    if (path.includes("/timeline")) {
+      waits.push(Number(new URL(path, "http://x").searchParams.get("wait_ms")));
+      return { status: 200, body: { state: "working", rows: [], ...(pages.shift() ?? { status: "queued", unchanged: true }) } };
+    }
+    if (++reads === 2) stop.abort();
+    return { status: 200, body: { claim: { runner: "r1" } } };
+  };
+  const started = Date.now();
+  await assert.rejects(settles(waitRun(api, "run-1", Date.now() + 60_000, stop.signal, 1_000), 10_000), { name: "AbortError" });
+  assert.equal(reads, 2, "a read at the first queued page, and one at the page that changed");
+  assert.ok(Date.now() - started < 4_000, "the second read came with the changed page, not CLAIM_READ_EVERY_MS after the first");
+  assert.ok(waits[2] > 4_000 && waits[2] <= 5_000, `the unchanged page after a held read waits toward the next read due: ${waits.join(", ")}`);
+});
+
+test("an eval's run and queue timeouts are milliseconds over 0: any other (NaN, 0, below) is refused before anything runs", async () => {
+  for (const [name, ms] of [["runTimeoutMs", Number.NaN], ["runTimeoutMs", 0], ["queueTimeoutMs", -1], ["queueTimeoutMs", Number.POSITIVE_INFINITY]]) {
+    await assert.rejects(evalTemplate({ dir: PKG, cases: ["learned"], serve: { faux: FAUX }, [name]: ms }), { name: "RangeError", message: `${name} is a time in milliseconds over 0, not ${ms}` });
   }
 });

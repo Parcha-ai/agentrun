@@ -16,6 +16,9 @@ export interface components {
     home_etag: string;
     created_at: components["Timestamp"];
     updated_at: components["Timestamp"];
+    source_sync?: {
+      moved: true;
+    };
     native_status?: {
       runtime: "claude-code" | "codex";
       project: string;
@@ -63,6 +66,7 @@ export interface components {
       provider_from?: "agent" | "server" | "default";
       default_provider?: string;
       resolved?: string;
+      ceiling?: string;
       permission: "allow" | "ask" | "deny";
       permission_from: "agent" | "server" | "default" | "unattended";
       default_permission: "allow" | "ask" | "deny";
@@ -73,13 +77,17 @@ export interface components {
     revisions: number;
     archived_at: string | null;
     learning?: {
-      pending: number;
+      on: boolean;
+      pending?: number;
+      reason?: "learning_off";
+      message?: string;
     };
     mcp_pin?: Record<string, {
       tools: {
         name: string;
         title?: string;
         description?: string;
+        resource?: "list" | "templates" | "read";
         input_schema: Record<string, unknown>;
         annotations?: Record<string, unknown>;
       }[];
@@ -150,6 +158,11 @@ export interface components {
       needs: "key" | "model" | null;
       reason: string | null;
     };
+    store_schema?: {
+      version: number | null;
+      runner_floor: number | null;
+      known: number;
+    };
     learning: {
       pending: true;
       approve: boolean;
@@ -158,7 +171,7 @@ export interface components {
     places: {
       modes: ("runner" | "sandbox")[];
       boxes: {
-        id: "docker" | "modal" | "daytona";
+        id: "docker" | "daytona" | "modal" | "e2b" | "agent37" | "morph" | "cloudflare" | "fly" | "render" | "boxd" | "groundbox" | "vercel" | "sprites" | "instabox" | "northflank";
         available: boolean;
         state: "ready" | "unavailable";
         reason?: string;
@@ -170,8 +183,8 @@ export interface components {
         mode: "runner";
       } | {
         mode: "sandbox";
-        box: "docker" | "modal" | "daytona";
-      };
+        box: "docker" | "daytona" | "modal" | "e2b" | "agent37" | "morph" | "cloudflare" | "fly" | "render" | "boxd" | "groundbox" | "vercel" | "sprites" | "instabox" | "northflank";
+      } | null;
       default_reason?: string;
       allow: string[];
     };
@@ -184,6 +197,7 @@ export interface components {
         billing: "proxy" | "plan";
       };
       available: boolean;
+      ready_models: string[];
       free_models: {
         id: string;
         context_window: number;
@@ -207,6 +221,7 @@ export interface components {
       call_only?: boolean;
       meta?: boolean;
       sandbox_only?: boolean;
+      runner_only?: boolean;
       available: boolean;
       reason?: string;
       missing?: string[];
@@ -226,6 +241,13 @@ export interface components {
         codex: string;
         opencode: string;
       };
+      held?: {
+        provider: string;
+        tool: "search" | "fetch" | "key";
+        kind: "quota" | "rate";
+        until: string;
+        words: string;
+      }[];
       permission: "allow" | "ask" | "deny";
       default_permission: "allow" | "ask" | "deny";
       permissions: ("allow" | "ask" | "deny")[];
@@ -283,6 +305,8 @@ export interface components {
     so_far_usd?: number;
     unpriced?: number;
     upper_bound?: true;
+    credits_charged?: number;
+    credits_held?: number;
     unknown?: "booking_unread";
     tokens?: {
       input: number;
@@ -294,7 +318,13 @@ export interface components {
     };
     learning_usd?: number | null;
     tools_usd?: number | null;
+    billable_usd?: number | null;
     all_in_usd?: number | null;
+    compile_usd?: number | null;
+    followup_usd?: number | null;
+    shadow_usd?: number | null;
+    check_usd?: number | null;
+    share_usd?: number | null;
     plan?: {
       requests: number;
       tokens: number;
@@ -314,8 +344,16 @@ export interface components {
     output_schema?: components["JsonObject"];
     workflow?: components["JsonObject"];
     max_cost_usd?: number;
+    cli_learning?: {
+      runtime: "codex" | "claude-code";
+      connection_id: string;
+      project: string;
+    };
     sdk?: {
       runtime: "claude-agent-sdk" | "codex-sdk" | "eve";
+    } | {
+      runtime: "external";
+      platform: string;
     };
     native?: {
       runtime: "claude-code" | "codex";
@@ -361,7 +399,7 @@ export interface components {
       mode: "runner";
     } | {
       mode: "sandbox";
-      box: "docker" | "modal" | "daytona";
+      box: "docker" | "daytona" | "modal" | "e2b" | "agent37" | "morph" | "cloudflare" | "fly" | "render" | "boxd" | "groundbox" | "vercel" | "sprites" | "instabox" | "northflank";
     };
     computer?: {
       kind: "none" | "sandbox" | "desktop" | "phone" | "browser";
@@ -375,6 +413,7 @@ export interface components {
       surface?: "code" | "tools";
       exec?: boolean;
       record?: boolean;
+      needs?: string[];
     };
     tool_settings?: {
       read?: {
@@ -394,11 +433,16 @@ export interface components {
         permission?: "allow" | "deny";
       };
       web_fetch?: {
-        provider?: "kernel" | "parallel";
+        provider?: "auto" | "firecrawl-keyless" | "kernel" | "parallel";
         permission?: "allow" | "ask" | "deny";
+        jev?: "off";
       };
       web_search?: {
-        provider?: "auto" | "native" | "exa-keyless" | "parallel" | "off";
+        provider?: "auto" | "native" | "firecrawl-keyless" | "exa-keyless" | "parallel" | "off";
+        permission?: "allow" | "ask" | "deny";
+        jev?: "off";
+      };
+      web_save?: {
         permission?: "allow" | "ask" | "deny";
       };
       email_search?: {
@@ -456,6 +500,10 @@ export interface components {
           keys: string[];
         }>;
         pin_broken?: true;
+        file?: {
+          folder: string;
+          show: string[];
+        };
       } | {
         permission?: "allow" | "ask" | "deny";
       } | {
@@ -464,11 +512,13 @@ export interface components {
       } | {
         permission?: "allow" | "deny";
       } | {
-        provider?: "kernel" | "parallel";
+        provider?: "auto" | "firecrawl-keyless" | "kernel" | "parallel";
         permission?: "allow" | "ask" | "deny";
+        jev?: "off";
       } | {
-        provider?: "auto" | "native" | "exa-keyless" | "parallel" | "off";
+        provider?: "auto" | "native" | "firecrawl-keyless" | "exa-keyless" | "parallel" | "off";
         permission?: "allow" | "ask" | "deny";
+        jev?: "off";
       } | {
         permission?: "allow" | "ask" | "deny";
         scope?: "thread" | "mailbox";
@@ -489,8 +539,11 @@ export interface components {
       hold_window?: number;
       hold_disagree?: number;
       stop_window?: number;
+      repick?: boolean;
+      repick_max_chars?: number;
     };
-    checkout?: "pull_request" | "none";
+    checkout?: "pull_request" | "repository" | "none";
+    max_requests?: number;
   };
   Effort: "low" | "medium" | "high";
   Error: {
@@ -513,7 +566,7 @@ export interface components {
       detail: string;
     }[];
   };
-  ErrorCode: "bad_request" | "invalid_file_path" | "unauthenticated" | "insufficient_credits" | "spend_cap_reached" | "forbidden" | "system_file_forbidden" | "not_found" | "method_not_allowed" | "agent_exists" | "agent_not_runnable" | "home_busy" | "idempotency_mismatch" | "idempotency_in_progress" | "not_continuable" | "quote_invalid" | "precondition_failed" | "payload_too_large" | "unsupported_media_type" | "range_not_satisfiable" | "input_invalid" | "home_check_failed" | "rate_limited" | "internal" | "unsupported_here" | "unavailable" | "name_taken" | "agent_archived" | "request_timeout" | "key_set_by_server" | "budget_reached" | "webhook_off" | "slack_off" | "precondition_required" | "auth_required" | "not_mcp" | "upstream_failed" | "wrong_origin" | "sign_in_held" | "handoff_answered" | "computer_not_live" | "scope_taken" | "github_not_connected" | "github_already_connected" | "github_no_public_url" | "github_wrong_origin" | "github_failed" | "composio_no_public_url" | "composio_subscription_elsewhere" | "composio_not_connected" | "composio_account_ambiguous" | "composio_in_use" | "external_body_conflict" | "replay_conflict" | "agent_not_external" | "runs_in_flight" | "learning_busy" | "model_key_required" | "runner_refused";
+  ErrorCode: "bad_request" | "invalid_file_path" | "unauthenticated" | "insufficient_credits" | "spend_cap_reached" | "forbidden" | "system_file_forbidden" | "not_found" | "method_not_allowed" | "agent_exists" | "agent_not_runnable" | "home_busy" | "idempotency_mismatch" | "idempotency_in_progress" | "not_continuable" | "quote_invalid" | "precondition_failed" | "payload_too_large" | "unsupported_media_type" | "range_not_satisfiable" | "input_invalid" | "home_check_failed" | "rate_limited" | "internal" | "unsupported_here" | "unavailable" | "name_taken" | "agent_archived" | "request_timeout" | "key_set_by_server" | "budget_reached" | "webhook_off" | "slack_off" | "precondition_required" | "auth_required" | "not_mcp" | "upstream_failed" | "wrong_origin" | "sign_in_held" | "handoff_answered" | "computer_not_live" | "scope_taken" | "github_not_connected" | "github_already_connected" | "github_no_public_url" | "github_wrong_origin" | "github_failed" | "github_not_installed" | "github_permission_missing" | "github_file_exists" | "suggestion_decided" | "composio_no_public_url" | "composio_subscription_elsewhere" | "composio_not_connected" | "composio_account_ambiguous" | "composio_in_use" | "external_body_conflict" | "replay_conflict" | "runs_in_flight" | "learning_busy" | "agent_not_archived" | "run_not_final" | "run_learning" | "not_exportable" | "export_too_large" | "purged" | "model_key_required" | "learning_needs_cap" | "learning_off" | "runner_refused" | "api_keys_full" | "local_model_pulling" | "run_exists";
   ExternalRef: {
     source: string;
     kind: string;
@@ -546,6 +599,8 @@ export interface components {
       answer: boolean;
       follow_up: boolean;
       steer_workflow_runs: boolean;
+      said?: boolean;
+      learn?: boolean;
     };
     timeline: {
       long_poll: boolean;
@@ -577,6 +632,9 @@ export interface components {
     };
     thinking?: string[];
     learning?: "on" | "off";
+    caller?: boolean;
+    caller_run_id?: boolean;
+    run_learning?: boolean;
     browser_live?: {
       read_only: boolean;
       take_over: boolean;
@@ -585,15 +643,23 @@ export interface components {
     computers?: {
       kinds: ("none" | "sandbox" | "desktop" | "phone" | "browser")[];
     };
+    claude_login?: boolean;
     tool_keys?: {
       routes: boolean;
       at_rest: "sealed";
+    };
+    harness_keys?: {
+      routes: boolean;
+      at_rest: "sealed";
+      harnesses: string[];
     };
     mcp_client?: {
       transports: "streamable-http"[];
       auth: ("none" | "bearer" | "headers" | "oauth" | "github_app" | "per_run")[];
       at_rest: "sealed";
       harnesses: string[];
+      composio_key_envs?: string[];
+      composio_per_run: boolean;
     };
     tool_permissions?: boolean;
     webhooks?: {
@@ -601,6 +667,17 @@ export interface components {
       events: ("run.needs_input" | "run.ended" | "trigger.failed")[];
       signing: "standard-webhooks/v1";
       at_rest: "sealed";
+    };
+    workspaces?: {
+      header: "AgentRun-Workspace";
+      enforced: boolean;
+      required_for_tokens: boolean;
+      routes: string[];
+    };
+    api_keys?: {
+      routes: boolean;
+      limit: number;
+      at_rest: "hashed";
     };
     slack?: {
       routes: boolean;
@@ -624,6 +701,12 @@ export interface components {
         at_rest: "sealed";
       };
       public_url?: boolean;
+    };
+    sdk_runs?: {
+      started_at: boolean;
+      title: boolean;
+      labels: boolean;
+      max_open_s: number;
     };
   };
   File: {
@@ -696,7 +779,7 @@ export interface components {
   Id: string;
   InputIssue: {
     field: string;
-    reason: "missing" | "wrong_type" | "not_allowed" | "not_an_option" | "too_short" | "too_long" | "too_few" | "too_many" | "bad_format" | "duplicate" | "invalid" | "not_set_up_here" | "redirect" | "not_https" | "too_many_tools" | "tools_too_large" | "reserved" | "expired" | "registration_unavailable" | "priced_by_usage";
+    reason: "missing" | "wrong_type" | "not_allowed" | "not_an_option" | "too_short" | "too_long" | "too_few" | "too_many" | "bad_format" | "duplicate" | "invalid" | "not_set_up_here" | "redirect" | "not_https" | "too_many_tools" | "tools_too_large" | "reserved" | "expired" | "registration_unavailable" | "priced_by_usage" | "not_granted" | "fallback_metadata";
     expected?: string;
     message: string;
     fix?: string;
@@ -731,10 +814,13 @@ export interface components {
   };
   MessageCreate: {
     content: string;
+    said?: string;
+    learn?: boolean;
     model_key?: string;
     mcp_auth?: Record<string, {
       headers: Record<string, string>;
     } | components["ComposioRunBinding"]>;
+    keys?: Record<string, string>;
   };
   MessageResult: {
     run_id: components["Id"];
@@ -830,244 +916,29 @@ export interface components {
         cache_write_tokens?: number | null;
         cost_usd?: number | null;
       } | null;
-    };
-    native?: {
-      runtime: string;
-      project: string;
-      selector: {
-        kind: "project" | "agent" | "profile";
-        name?: string;
-      };
-      machine_id: string;
-      fingerprint: string;
-      session_id: string | null;
+    } | {
+      runtime: "external";
+      platform: string;
       model: string | null;
+      session_id: string | null;
       learning_revision: string | null;
       usage: {
-        task: {
-          input_tokens: number | null;
-          output_tokens: number | null;
-          cache_read_tokens: number | null;
-          cache_write_tokens: number | null;
-          cost_usd: number | null;
-        } | null;
-        reflection: {
-          input_tokens: number | null;
-          output_tokens: number | null;
-          cache_read_tokens: number | null;
-          cache_write_tokens: number | null;
-          cost_usd: number | null;
-        }[];
-      };
-      model_requests: null;
+        input_tokens?: number | null;
+        output_tokens?: number | null;
+        cache_read_tokens?: number | null;
+        cache_write_tokens?: number | null;
+        cost_usd?: number | null;
+      } | null;
     };
-    console_url?: string;
-    revision: string;
-    kind: "agentic" | "workflow";
-    archived_at: string | null;
-    labels?: Record<string, string>;
-    approvals?: "ask" | "never";
-    last_progress_at?: string | null;
-    recordings?: {
-      path: string;
-      computer: string;
-      seconds: number;
-      bytes: number;
-      finished: boolean;
-    }[];
-    input?: Record<string, unknown> | null;
-    file_ids?: string[];
-    claim?: {
-      runner: string;
-      epoch: number;
-      until: string;
-    } | null;
-    place: {
-      mode: "runner";
-    } | {
-      mode: "sandbox";
-      box: "docker" | "modal" | "daytona";
-    };
-    computer?: {
-      kind: "sandbox" | "desktop" | "phone" | "browser";
-      provider: string;
-      state: "starting" | "ready" | "taken_over" | "ended" | "failed";
-      why?: string;
-      held?: {
-        state: "starting" | "waiting" | "started" | "ended" | "released";
-        minutes: number;
-        until?: string;
-        why?: "timeout" | "lost";
-      };
-    };
-    learning?: {
-      state: "seeded" | "reflecting" | "merged" | "dropped";
-      reason: "seed_failed" | "no_budget" | "unknown_cost" | "cancelled" | "crashed" | "reflect_failed" | "empty" | "checker" | "use" | null;
-      detail: string | null;
-      at: string;
-      workflows?: {
-        file: string;
-        name: string;
-        pending?: true;
-      }[];
-    } | null;
-    review?: {
-      kind: string | null;
-      node: string | null;
-      reason: string;
-      at: string;
-    } | null;
-    pending?: {
-      kind: "question";
-      question: string;
-      asked_at: string;
-    } | {
-      kind: "approval";
-      id: string;
-      tool: string;
-      call_id: string;
-      args_preview: string;
-      summary?: string;
-      requested_at: string;
-      price?: number | "not metered" | "priced by usage";
-      destructive?: true;
-    } | {
-      kind: "budget";
-      cap_usd: number;
-      spent_usd?: number;
-      held_usd?: number;
-      needs_usd?: number;
-      least_cap_usd?: number;
-      suggested_cap_usd?: number;
-      said: string;
-      at: string;
-      node?: string | null;
-    } | {
-      kind: "browser";
-      instruction: string;
-      completion_condition: string;
-      asked_at: string;
-      expires_at: string;
-    } | {
-      kind: "computer";
-      computer: "desktop" | "phone";
-      instruction: string;
-      completion_condition: string;
-      asked_at: string;
-      expires_at: string;
-    } | {
-      kind: "stopped";
-    } | null;
-    imported_from?: {
-      source: "claude-code" | "codex" | "pi";
-      session: string;
-    } | null;
-    trigger?: {
-      id: string;
-      firing_key: string;
-    } | null;
-    audit_of?: string | null;
-    path?: "agent" | "handed_back" | "workflow" | "replay" | "audit" | null;
-    workflow?: {
-      name: string | null;
-      digest: string | null;
-      repick: "found" | "missed" | null;
-    } | null;
-  };
-  RunCreate: {
-    input: Record<string, unknown>;
-    file_ids?: components["Id"][];
-    effort?: components["Effort"];
-    max_cost_usd?: number;
-    quote_id?: string;
-    model_key?: string;
-    mcp_auth?: Record<string, {
-      headers: Record<string, string>;
-    } | components["ComposioRunBinding"]>;
-    labels?: Record<string, string>;
-    workflow_first?: boolean;
-    learning?: "use";
-    repo?: string;
-    archil_disk?: {
-      disk_id: string;
-    };
-    hold?: boolean;
-    hold_minutes?: number;
-  };
-  RunCreateInline: {
-    external: components["ExternalRef"];
-    definition: components["DefinitionInput"];
-    skills?: components["SkillFiles"];
-    note?: string;
-    input: Record<string, unknown>;
-    file_ids?: components["Id"][];
-    effort?: components["Effort"];
-    max_cost_usd?: number;
-    quote_id?: string;
-    model_key?: string;
-    mcp_auth?: Record<string, {
-      headers: Record<string, string>;
-    } | components["ComposioRunBinding"]>;
-    labels?: Record<string, string>;
-    workflow_first?: boolean;
-    learning?: "use";
-    repo?: string;
-    archil_disk?: {
-      disk_id: string;
-    };
-    hold?: boolean;
-    hold_minutes?: number;
-  };
-  RunError: {
-    code: components["RunErrorCode"];
-    message: string;
-    retryable: boolean;
-    next_action?: components["NextAction"];
-    details?: {
-      reason: "server_lost_at_launch" | "server_lost_at_setup";
-    };
-  };
-  RunErrorCode: "run_failed" | "moderated" | "agent_not_runnable" | "needs_connection" | "needs_reconnect" | "connection_revoked" | "output_invalid" | "spend_cap_reached" | "wall_clock_timeout" | "input_expired" | "internal" | "computer_unavailable" | "runner_refused";
-  RunFile: {
-    path: string;
-    size_bytes: number;
-    modified_at: components["Timestamp"];
-    content_type?: string | null;
-    unreadable?: true;
-  };
-  RunFileList: {
-    run_id: components["Id"];
-    files: components["RunFile"][];
-    complete: boolean;
-    truncated: boolean;
-  };
-  RunList: {
-    runs: components["RunSummary"][];
-    next_cursor: string | null;
-  };
-  RunResult: {
-    output: unknown;
-    final_answer: string | null;
-    output_error?: string;
-  };
-  RunState: "working" | "waiting" | "idle";
-  RunStatus: "queued" | "working" | "paused" | "input_required" | "completed" | "failed" | "cancelled";
-  RunSummary: {
-    run_id: components["Id"];
-    agent_id: components["Id"];
-    agent_version: number;
-    sha: components["CommitSha"] | null;
-    status: components["RunStatus"];
-    state: components["RunState"];
-    title: string;
-    created_at: components["Timestamp"];
-    ended_at: components["Timestamp"] | null;
-    cost: components["Cost"];
-    sdk?: {
-      runtime: "claude-agent-sdk" | "codex-sdk" | "eve";
+    cli_learning?: {
+      runtime: "codex-cli" | "claude-code-cli";
+      session_id: string;
+      turn_id: string;
       model: string | null;
-      session_id: string | null;
       learning_revision: string | null;
+      seed_observed: boolean;
+      policy_complete: boolean;
+      evidence_complete: boolean;
       usage: {
         input_tokens?: number | null;
         output_tokens?: number | null;
@@ -1106,17 +977,84 @@ export interface components {
       };
       model_requests: null;
     };
+    factory?: {
+      lifecycle_version: string;
+      source: "managed" | "native" | "sdk" | "cli";
+      runtime: string;
+      control: "managed" | "observed";
+      controls: {
+        stop: boolean;
+        cancel: boolean;
+        approve: boolean;
+      };
+      observation: {
+        basis: "runner" | "connector" | "unreported";
+        status: "current" | "offline" | "revoked" | "unreported";
+        last_seen_at: string | null;
+      };
+      last_activity_at: string | null;
+      github: null | {
+        repository: string;
+        issue: number | null;
+        pull_request: number | null;
+        head_sha: string | null;
+        provenance: "launch" | "github_trigger";
+      };
+      children: {
+        id: string;
+        conversation_id: number;
+        parent_call_id: string;
+        status: "active" | "completed";
+        label: string | null;
+      }[];
+    };
     console_url?: string;
     revision: string;
     kind: "agentic" | "workflow";
     archived_at: string | null;
     labels?: Record<string, string>;
-    effort?: components["Effort"];
-    error?: components["RunError"] | null;
+    stopped_for?: "budget" | null;
+    budget_refused_calls?: number;
+    approvals?: "ask" | "never";
+    last_progress_at?: string | null;
+    recordings?: {
+      path: string;
+      computer: string;
+      seconds: number;
+      bytes: number;
+      finished: boolean;
+    }[];
+    input?: Record<string, unknown> | null;
+    file_ids?: string[];
+    warnings?: components["InputIssue"][];
+    claim?: {
+      runner: string;
+      epoch: number;
+      until: string;
+    } | null;
+    place: {
+      mode: "runner";
+    } | {
+      mode: "sandbox";
+      box: "docker" | "daytona" | "modal" | "e2b" | "agent37" | "morph" | "cloudflare" | "fly" | "render" | "boxd" | "groundbox" | "vercel" | "sprites" | "instabox" | "northflank";
+    };
+    computer?: {
+      kind: "sandbox" | "desktop" | "phone" | "browser";
+      provider: string;
+      state: "starting" | "ready" | "taken_over" | "released" | "ended" | "failed";
+      why?: string;
+      held?: {
+        state: "starting" | "waiting" | "started" | "ended" | "released";
+        minutes: number;
+        until?: string;
+        why?: "timeout" | "lost";
+      };
+    };
     learning?: {
       state: "seeded" | "reflecting" | "merged" | "dropped";
-      reason: "seed_failed" | "no_budget" | "unknown_cost" | "cancelled" | "crashed" | "reflect_failed" | "empty" | "checker" | "use" | null;
+      reason: "seed_failed" | "no_budget" | "unknown_cost" | "cancelled" | "crashed" | "reflect_failed" | "empty" | "checker" | "use" | "reset" | "purged_since_seed" | null;
       detail: string | null;
+      at: string;
       workflows?: {
         file: string;
         name: string;
@@ -1133,6 +1071,7 @@ export interface components {
       kind: "question";
       question: string;
       asked_at: string;
+      expires_at?: string;
     } | {
       kind: "approval";
       id: string;
@@ -1140,6 +1079,7 @@ export interface components {
       call_id: string;
       args_preview: string;
       summary?: string;
+      asks_because?: string;
       requested_at: string;
       price?: number | "not metered" | "priced by usage";
       destructive?: true;
@@ -1171,7 +1111,343 @@ export interface components {
       kind: "stopped";
     } | null;
     imported_from?: {
-      source: "claude-code" | "codex" | "pi";
+      source: "claude-code" | "codex" | "pi" | "opencode" | "copilot" | "cursor";
+      session: string;
+    } | null;
+    trigger?: {
+      id: string;
+      firing_key: string;
+    } | null;
+    audit_of?: string | null;
+    learning_work: {
+      state: "none" | "running" | "ended";
+      runs: string[];
+      ended_at: string | null;
+      deadline_at: string | null;
+      dropped?: {
+        kind: "replay" | "shadow";
+        reason: "no_budget";
+        at: string;
+        detail: string;
+      }[];
+    };
+    path?: "agent" | "handed_back" | "workflow" | "replay" | "audit" | null;
+    workflow?: {
+      name: string | null;
+      digest: string | null;
+      repick: "found" | "missed" | null;
+    } | null;
+    workflow_calls?: {
+      workflow: string;
+      digest: string;
+      caller: "platform" | "agent";
+      outcome: "answered" | "handed_back" | "failed" | "refused";
+      usd: number | null;
+    }[] | null;
+    first_choice?: "served" | "replay" | "replay_missing" | "none_laid" | "off" | "none_fit" | "many_fit" | "not_promoted" | "champion_misfit" | "many_champions" | "cost_stop" | "no_by_hand_cost" | "past_unread" | "held" | null;
+  };
+  RunCreate: {
+    input: Record<string, unknown>;
+    file_ids?: components["Id"][];
+    effort?: components["Effort"];
+    max_cost_usd?: number;
+    quote_id?: string;
+    model_key?: string;
+    keys?: Record<string, string>;
+    mcp_auth?: Record<string, {
+      headers: Record<string, string>;
+    } | components["ComposioRunBinding"]>;
+    labels?: Record<string, string>;
+    workflow_first?: boolean;
+    learning?: "use" | {
+      settings?: {
+        compile_after?: number;
+        agree_min?: number;
+        alone_min?: number;
+        agree_on?: string[];
+        audit_every?: number;
+        audit_every_later?: number;
+        audit_later_after?: number;
+        hold_window?: number;
+        hold_disagree?: number;
+        stop_window?: number;
+        repick?: boolean;
+        repick_max_chars?: number;
+      };
+    };
+    repo?: string;
+    archil_disk?: {
+      disk_id: string;
+    };
+    hold?: boolean;
+    hold_minutes?: number;
+    run_id?: string;
+    trigger_firing?: {
+      trigger_id: string;
+      firing_id: string;
+    };
+  };
+  RunCreateInline: {
+    external: components["ExternalRef"];
+    definition: components["DefinitionInput"];
+    skills?: components["SkillFiles"];
+    note?: string;
+    input: Record<string, unknown>;
+    file_ids?: components["Id"][];
+    effort?: components["Effort"];
+    max_cost_usd?: number;
+    quote_id?: string;
+    model_key?: string;
+    keys?: Record<string, string>;
+    mcp_auth?: Record<string, {
+      headers: Record<string, string>;
+    } | components["ComposioRunBinding"]>;
+    labels?: Record<string, string>;
+    workflow_first?: boolean;
+    learning?: "use";
+    repo?: string;
+    archil_disk?: {
+      disk_id: string;
+    };
+    hold?: boolean;
+    hold_minutes?: number;
+    run_id?: string;
+  };
+  RunError: {
+    code: components["RunErrorCode"];
+    message: string;
+    retryable: boolean;
+    next_action?: components["NextAction"];
+    details?: {
+      reason: "server_lost_at_launch" | "server_lost_at_setup";
+    };
+    limit?: "usd" | "requests";
+  };
+  RunErrorCode: "run_failed" | "moderated" | "agent_not_runnable" | "needs_connection" | "needs_reconnect" | "connection_revoked" | "output_invalid" | "spend_cap_reached" | "wall_clock_timeout" | "input_expired" | "internal" | "computer_unavailable" | "runner_refused";
+  RunFile: {
+    path: string;
+    size_bytes: number;
+    modified_at: components["Timestamp"];
+    content_type?: string | null;
+    unreadable?: true;
+    name?: string;
+  };
+  RunFileList: {
+    run_id: components["Id"];
+    files: components["RunFile"][];
+    complete: boolean;
+    truncated: boolean;
+  };
+  RunList: {
+    runs: components["RunSummary"][];
+    next_cursor: string | null;
+    scope?: "active" | "review";
+    observed_at?: string;
+  };
+  RunResult: {
+    output: unknown;
+    final_answer: string | null;
+    output_error?: string;
+  };
+  RunState: "working" | "waiting" | "idle";
+  RunStatus: "queued" | "working" | "paused" | "input_required" | "completed" | "failed" | "cancelled";
+  RunSummary: {
+    run_id: components["Id"];
+    agent_id: components["Id"];
+    agent_version: number;
+    sha: components["CommitSha"] | null;
+    status: components["RunStatus"];
+    state: components["RunState"];
+    title: string;
+    created_at: components["Timestamp"];
+    ended_at: components["Timestamp"] | null;
+    cost: components["Cost"];
+    computer?: {
+      kind: "sandbox" | "desktop" | "phone" | "browser";
+      provider: string;
+      state: "starting" | "ready" | "taken_over" | "released" | "ended" | "failed";
+      why?: string;
+      held?: {
+        state: "starting" | "waiting" | "started" | "ended" | "released";
+        minutes: number;
+        until?: string;
+        why?: "timeout" | "lost";
+      };
+    };
+    sdk?: {
+      runtime: "claude-agent-sdk" | "codex-sdk" | "eve";
+      model: string | null;
+      session_id: string | null;
+      learning_revision: string | null;
+      usage: {
+        input_tokens?: number | null;
+        output_tokens?: number | null;
+        cache_read_tokens?: number | null;
+        cache_write_tokens?: number | null;
+        cost_usd?: number | null;
+      } | null;
+    } | {
+      runtime: "external";
+      platform: string;
+      model: string | null;
+      session_id: string | null;
+      learning_revision: string | null;
+      usage: {
+        input_tokens?: number | null;
+        output_tokens?: number | null;
+        cache_read_tokens?: number | null;
+        cache_write_tokens?: number | null;
+        cost_usd?: number | null;
+      } | null;
+    };
+    cli_learning?: {
+      runtime: "codex-cli" | "claude-code-cli";
+      session_id: string;
+      turn_id: string;
+      model: string | null;
+      learning_revision: string | null;
+      seed_observed: boolean;
+      policy_complete: boolean;
+      evidence_complete: boolean;
+      usage: {
+        input_tokens?: number | null;
+        output_tokens?: number | null;
+        cache_read_tokens?: number | null;
+        cache_write_tokens?: number | null;
+        cost_usd?: number | null;
+      } | null;
+    };
+    native?: {
+      runtime: string;
+      project: string;
+      selector: {
+        kind: "project" | "agent" | "profile";
+        name?: string;
+      };
+      machine_id: string;
+      fingerprint: string;
+      session_id: string | null;
+      model: string | null;
+      learning_revision: string | null;
+      usage: {
+        task: {
+          input_tokens: number | null;
+          output_tokens: number | null;
+          cache_read_tokens: number | null;
+          cache_write_tokens: number | null;
+          cost_usd: number | null;
+        } | null;
+        reflection: {
+          input_tokens: number | null;
+          output_tokens: number | null;
+          cache_read_tokens: number | null;
+          cache_write_tokens: number | null;
+          cost_usd: number | null;
+        }[];
+      };
+      model_requests: null;
+    };
+    factory?: {
+      lifecycle_version: string;
+      source: "managed" | "native" | "sdk" | "cli";
+      runtime: string;
+      control: "managed" | "observed";
+      controls: {
+        stop: boolean;
+        cancel: boolean;
+        approve: boolean;
+      };
+      observation: {
+        basis: "runner" | "connector" | "unreported";
+        status: "current" | "offline" | "revoked" | "unreported";
+        last_seen_at: string | null;
+      };
+      last_activity_at: string | null;
+      github: null | {
+        repository: string;
+        issue: number | null;
+        pull_request: number | null;
+        head_sha: string | null;
+        provenance: "launch" | "github_trigger";
+      };
+      children: {
+        id: string;
+        conversation_id: number;
+        parent_call_id: string;
+        status: "active" | "completed";
+        label: string | null;
+      }[];
+    };
+    console_url?: string;
+    revision: string;
+    kind: "agentic" | "workflow";
+    archived_at: string | null;
+    labels?: Record<string, string>;
+    stopped_for?: "budget" | null;
+    budget_refused_calls?: number;
+    effort?: components["Effort"];
+    error?: components["RunError"] | null;
+    learning?: {
+      state: "seeded" | "reflecting" | "merged" | "dropped";
+      reason: "seed_failed" | "no_budget" | "unknown_cost" | "cancelled" | "crashed" | "reflect_failed" | "empty" | "checker" | "use" | "reset" | "purged_since_seed" | null;
+      detail: string | null;
+      workflows?: {
+        file: string;
+        name: string;
+        pending?: true;
+      }[];
+    } | null;
+    review?: {
+      kind: string | null;
+      node: string | null;
+      reason: string;
+      at: string;
+    } | null;
+    pending?: {
+      kind: "question";
+      question: string;
+      asked_at: string;
+      expires_at?: string;
+    } | {
+      kind: "approval";
+      id: string;
+      tool: string;
+      call_id: string;
+      args_preview: string;
+      summary?: string;
+      asks_because?: string;
+      requested_at: string;
+      price?: number | "not metered" | "priced by usage";
+      destructive?: true;
+    } | {
+      kind: "budget";
+      cap_usd: number;
+      spent_usd?: number;
+      held_usd?: number;
+      needs_usd?: number;
+      least_cap_usd?: number;
+      suggested_cap_usd?: number;
+      said: string;
+      at: string;
+      node?: string | null;
+    } | {
+      kind: "browser";
+      instruction: string;
+      completion_condition: string;
+      asked_at: string;
+      expires_at: string;
+    } | {
+      kind: "computer";
+      computer: "desktop" | "phone";
+      instruction: string;
+      completion_condition: string;
+      asked_at: string;
+      expires_at: string;
+    } | {
+      kind: "stopped";
+    } | null;
+    imported_from?: {
+      source: "claude-code" | "codex" | "pi" | "opencode" | "copilot" | "cursor";
       session: string;
     } | null;
     trigger?: {
@@ -1184,6 +1460,14 @@ export interface components {
       digest: string | null;
       repick: "found" | "missed" | null;
     } | null;
+    workflow_calls?: {
+      workflow: string;
+      digest: string;
+      caller: "platform" | "agent";
+      outcome: "answered" | "handed_back" | "failed" | "refused";
+      usd: number | null;
+    }[] | null;
+    first_choice?: "served" | "replay" | "replay_missing" | "none_laid" | "off" | "none_fit" | "many_fit" | "not_promoted" | "champion_misfit" | "many_champions" | "cost_stop" | "no_by_hand_cost" | "past_unread" | "held" | null;
   };
   SecretMeta: {
     name: string;
@@ -1232,6 +1516,14 @@ export interface components {
     final: boolean;
     cost: components["Cost"];
     poll_after_ms?: number;
+    in_flight?: {
+      kind: "model" | "tool";
+      name: string;
+      started_at: string | null;
+      tool_use_id?: string;
+      for_tool?: string;
+      input_tokens_max?: number;
+    }[];
   };
   TimelineRow: {
     id: string;
@@ -1297,7 +1589,7 @@ export interface components {
     tool_result_text?: string | null;
     learning?: {
       state: "seeded" | "reflecting" | "merged" | "dropped";
-      reason: "seed_failed" | "no_budget" | "unknown_cost" | "cancelled" | "crashed" | "reflect_failed" | "empty" | "checker" | "use" | null;
+      reason: "seed_failed" | "no_budget" | "unknown_cost" | "cancelled" | "crashed" | "reflect_failed" | "empty" | "checker" | "use" | "reset" | "purged_since_seed" | null;
       detail: string | null;
     };
   };
@@ -1350,6 +1642,7 @@ export interface operations {
   };
   applyTemplate: {
     body: {
+      dry_run?: boolean;
       parameters?: Record<string, unknown>;
       servers?: Record<string, string>;
       grants?: string[];
@@ -1359,13 +1652,76 @@ export interface operations {
         choice?: string;
         approvals?: "ask" | "never";
       };
+      revision?: string;
+      sha?: string;
     };
     answer: {
       template: string;
       version: string;
       agent_id: string;
+      revision_id: string | null;
+      revision_version: number;
+      agent_change: "made" | "updated" | "unchanged";
       servers: Record<string, string | null>;
-      trigger_ids: string[];
+      triggers: {
+        trigger_id: string;
+        name: string;
+        kind: "schedule" | "webhook" | "github" | "composio" | "email" | "feed";
+        enabled: boolean;
+      }[];
+      warnings: components["InputIssue"][];
+      webhook_secrets?: {
+        trigger_id: string;
+        secret: components["SecretMeta"];
+        signing_secret?: string;
+        secret_set?: true;
+        note?: string;
+      }[];
+    } | {
+      plan: {
+        action: "create" | "revise";
+        agent_id: string | null;
+        current_revision_id: string | null;
+        twins: string[];
+        missing_secrets: string[];
+        unmatched_mcp: {
+          source: string;
+          toolkit: string;
+          required: boolean;
+        }[];
+        triggers: {
+          name: string;
+          kind: string;
+          action: "create" | "update" | "remove" | "skip";
+          code?: "not_set_up_here" | "not_an_option";
+          reason?: string;
+        }[];
+        computer: {
+          kind: string;
+          provider: string | null;
+        } | null;
+        mcp_tools?: {
+          tool: string;
+          toolkit: string;
+          required: boolean;
+          granted: boolean;
+        }[];
+        warnings?: components["InputIssue"][];
+      };
+    } | {
+      template: string;
+      version: string;
+      agent_id: string;
+      revision_id: string | null;
+      revision_version: number;
+      agent_change: "made" | "updated" | "unchanged";
+      servers: Record<string, string | null>;
+      triggers: {
+        trigger_id: string;
+        name: string;
+        kind: "schedule" | "webhook" | "github" | "composio" | "email" | "feed";
+        enabled: boolean;
+      }[];
       warnings: components["InputIssue"][];
       webhook_secrets?: {
         trigger_id: string;
@@ -1391,6 +1747,53 @@ export interface operations {
   attachComputer: {
     body: never;
     answer: never;
+  };
+  bindSourceTool: {
+    body: {
+      tool: string;
+      server: string;
+    };
+    answer: {
+      project_issues?: ({
+        run_id: string;
+        entry_id: number;
+        status: "pending" | "conflict" | "uncertain";
+        reason?: string;
+      } | {
+        run_id: string;
+        entry_id: null;
+        attempt_epoch: number;
+        status: "pending" | "conflict" | "uncertain";
+        reason?: string;
+      })[];
+      enabled: boolean;
+      moved: boolean;
+      state: "needs_connection" | "paused" | "syncing" | "needs_attention" | "ready" | "moved" | "conflict";
+      blockers: {
+        code: string;
+        message: string;
+        path?: string;
+      }[];
+      snapshot?: string;
+      current_snapshot?: string;
+      connection?: {
+        connector_id: string;
+        target_id: string;
+      };
+      files?: number;
+      bytes?: number;
+      skills?: number;
+      tools?: number;
+      tool_connections?: {
+        name: string;
+        ready: boolean;
+        selected?: string;
+        candidates: {
+          name: string;
+          auth: string;
+        }[];
+      }[];
+    };
   };
   callMcp: {
     body: {
@@ -1429,6 +1832,71 @@ export interface operations {
     body: never;
     answer: components["CancelResult"];
   };
+  cliLearningEvents: {
+    body: {
+      sequence: number;
+      events: ({
+        type: "message";
+        role: "user" | "assistant";
+        text: string;
+      } | {
+        type: "text";
+        text: string;
+      } | {
+        type: "session";
+        session_id: string;
+      } | {
+        type: "workflow_check";
+        id: string;
+        digest: string;
+        outcome: "answered" | "handed_back" | "failed" | "skipped_write";
+        answer?: string;
+        reason?: string;
+        skipped?: {
+          tool: string;
+          unmarked?: true;
+        };
+        fresh_reads?: number;
+      } | {
+        type: "tool";
+        id: string;
+        name: string;
+        status: "started" | "completed" | "failed";
+        input?: unknown;
+        output?: unknown;
+        parent_tool_use_id?: string;
+      })[];
+    };
+    answer: {
+      accepted: true;
+    };
+  };
+  completeCliLearningRun: {
+    body: {
+      status: "completed" | "failed" | "cancelled";
+      answer: string;
+      error?: string;
+      model?: string;
+      session_id?: string;
+      usage?: {
+        input_tokens?: number | null;
+        output_tokens?: number | null;
+        cache_read_tokens?: number | null;
+        cache_write_tokens?: number | null;
+        cost_usd?: number | null;
+      };
+      evidence_complete?: boolean;
+      seed_observed?: boolean;
+      seed_revision?: string;
+      source_policy?: {
+        instructions: string;
+        complete: boolean;
+      };
+    };
+    answer: {
+      accepted: true;
+    };
+  };
   completeRemoteCommand: {
     body: {
       lease_token: string;
@@ -1462,6 +1930,7 @@ export interface operations {
   connectGitHub: {
     body: {
       org?: string;
+      contents?: "read" | "write";
     };
     answer: {
       action: string;
@@ -1476,6 +1945,10 @@ export interface operations {
       selector?: {
         kind: "project" | "agent" | "profile";
         name?: string;
+      };
+      source_sync?: {
+        version: 1;
+        scope: string;
       };
     };
     answer: {
@@ -1519,6 +1992,19 @@ export interface operations {
     body: components["AgentCreate"];
     answer: components["Agent"];
   };
+  createApiKey: {
+    body: {
+      name: string;
+    };
+    answer: {
+      id: string;
+      name: string;
+      created_at: string;
+      last_used_at: string | null;
+      secret: components["SecretMeta"];
+      api_key: string;
+    };
+  };
   createFile: {
     body: components["FileCreate"];
     answer: components["FileUpload"];
@@ -1543,6 +2029,80 @@ export interface operations {
   createRun: {
     body: components["RunCreate"];
     answer: components["Run"];
+  };
+  createRunComputerViewer: {
+    body: Record<string, never>;
+    answer: {
+      url: string;
+      expires_at: string;
+    };
+  };
+  createSuggestedAgent: {
+    body: {
+      name?: string;
+    };
+    answer: {
+      id: string;
+      repo: string;
+      key: string;
+      status: "open" | "created" | "discarded";
+      title: string;
+      summary: string;
+      why: string;
+      impact: "high" | "medium" | "low";
+      evidence: {
+        path: string;
+        line: number;
+        quote: string;
+        url: string;
+      }[];
+      agent: {
+        name: string;
+        description: string;
+        inputs: {
+          name: string;
+          type: "string" | "number" | "integer" | "boolean";
+          description: string;
+          required: boolean;
+        }[];
+        output: {
+          name: string;
+          type: "string" | "number" | "integer" | "boolean" | "string_list";
+          description: string;
+          enum?: string[];
+        }[];
+        tools: ("web_search" | "web_fetch")[];
+        tier: "fast" | "balanced" | "strong";
+        instructions?: string;
+      };
+      integration: {
+        language: "typescript" | "javascript" | "python" | "other";
+        path: string;
+        call_site: {
+          path: string;
+          line: number;
+          note: string;
+          url: string;
+        };
+      };
+      scan: {
+        run_id: string;
+        commit: string | null;
+        at: string;
+      };
+      decided_at: string | null;
+      created: null | {
+        agent_id: string;
+        template_id: string;
+        branch: string | null;
+        pull_request: null | {
+          number: number;
+          url: string;
+        };
+        pull_error: string | null;
+      };
+      warnings: Record<string, unknown>[];
+    };
   };
   createTrigger: {
     body: {
@@ -1841,6 +2401,7 @@ export interface operations {
         count?: number;
         attempts?: number;
         retry_at?: string;
+        start_by?: string;
         catch_up?: true;
       } | null;
       last_check?: {
@@ -1871,6 +2432,10 @@ export interface operations {
       } | null;
     };
   };
+  deleteAgentLearning: {
+    body: never;
+    answer: never;
+  };
   deleteCalendar: {
     body: never;
     answer: never;
@@ -1890,6 +2455,10 @@ export interface operations {
     answer: never;
   };
   deleteFile: {
+    body: never;
+    answer: never;
+  };
+  deleteHarnessKey: {
     body: never;
     answer: never;
   };
@@ -1928,6 +2497,10 @@ export interface operations {
       problem: string | null;
     };
   };
+  deleteRun: {
+    body: never;
+    answer: never;
+  };
   deleteSlack: {
     body: never;
     answer: never;
@@ -1958,6 +2531,7 @@ export interface operations {
     body: never;
     answer: {
       on: boolean;
+      regions: Record<string, string>;
       secret: {
         name: string;
         set: boolean;
@@ -1967,7 +2541,72 @@ export interface operations {
       source?: "env" | "console";
       region?: string;
       s3Url?: string;
+      s3UrlFrom?: "region" | "given";
       image?: string;
+    };
+  };
+  discardSuggestion: {
+    body: never;
+    answer: {
+      id: string;
+      repo: string;
+      key: string;
+      status: "open" | "created" | "discarded";
+      title: string;
+      summary: string;
+      why: string;
+      impact: "high" | "medium" | "low";
+      evidence: {
+        path: string;
+        line: number;
+        quote: string;
+        url: string;
+      }[];
+      agent: {
+        name: string;
+        description: string;
+        inputs: {
+          name: string;
+          type: "string" | "number" | "integer" | "boolean";
+          description: string;
+          required: boolean;
+        }[];
+        output: {
+          name: string;
+          type: "string" | "number" | "integer" | "boolean" | "string_list";
+          description: string;
+          enum?: string[];
+        }[];
+        tools: ("web_search" | "web_fetch")[];
+        tier: "fast" | "balanced" | "strong";
+        instructions?: string;
+      };
+      integration: {
+        language: "typescript" | "javascript" | "python" | "other";
+        path: string;
+        call_site: {
+          path: string;
+          line: number;
+          note: string;
+          url: string;
+        };
+      };
+      scan: {
+        run_id: string;
+        commit: string | null;
+        at: string;
+      };
+      decided_at: string | null;
+      created: null | {
+        agent_id: string;
+        template_id: string;
+        branch: string | null;
+        pull_request: null | {
+          number: number;
+          url: string;
+        };
+        pull_error: string | null;
+      };
     };
   };
   disconnectGitHub: {
@@ -2052,13 +2691,36 @@ export interface operations {
       }[];
     };
   };
+  enrollCliLearning: {
+    body: {
+      runtime: "codex" | "claude-code";
+      project: string;
+      name?: string;
+      source_sync?: {
+        version: 1;
+        scope: string;
+      };
+    };
+    answer: {
+      connection_id: string;
+      agent_id: string;
+      runtime: "codex" | "claude-code";
+      project: string;
+      active: boolean;
+      last_hook_at?: string;
+      last_run_id?: string;
+      token: string;
+    };
+  };
   enrollRemoteConnector: {
     body: {
       label?: string;
       capabilities?: {
         native_execution?: boolean;
         history_import?: boolean;
+        config_sync?: boolean;
       };
+      connector_id?: string;
     };
     answer: {
       enrollment_token: string;
@@ -2077,6 +2739,8 @@ export interface operations {
       authorize_url?: string;
       expires_at?: string;
       models?: string[];
+      problem?: string;
+      hint?: string;
     };
   };
   fireTrigger: {
@@ -2096,6 +2760,7 @@ export interface operations {
       count?: number;
       attempts?: number;
       retry_at?: string;
+      start_by?: string;
       catch_up?: true;
     };
   };
@@ -2120,6 +2785,7 @@ export interface operations {
         provider_from?: "agent" | "server" | "default";
         default_provider?: string;
         resolved?: string;
+        ceiling?: string;
         permission: "allow" | "ask" | "deny";
         permission_from: "agent" | "server" | "default" | "unattended";
         default_permission: "allow" | "ask" | "deny";
@@ -2203,6 +2869,30 @@ export interface operations {
       } | null;
     };
   };
+  getAgentPackage: {
+    body: never;
+    answer: {
+      name: string;
+      files: {
+        path: string;
+        encoding: "utf8" | "base64";
+        content: string;
+      }[];
+      sha256: string;
+      report: {
+        blocked: {
+          kind: "mcp_server" | "trigger" | "pin" | "tool_setting" | "tool_policy" | "computer" | "paired_computer" | "sign_in" | "learning" | "secrets" | "input_schema" | "budget" | "package";
+          name: string;
+          reason: string;
+        }[];
+        remade: {
+          kind: "mcp_server" | "trigger" | "pin" | "tool_setting" | "tool_policy" | "computer" | "paired_computer" | "sign_in" | "learning" | "secrets" | "input_schema" | "budget" | "package";
+          name: string;
+          reason: string;
+        }[];
+      };
+    };
+  };
   getAuthSession: {
     body: never;
     answer: {
@@ -2223,9 +2913,47 @@ export interface operations {
       time_zone: string | null;
     };
   };
+  getCaller: {
+    body: never;
+    answer: {
+      kind: "workspace_key" | "personal_key" | "session" | "server_token" | "oauth_grant";
+      key: {
+        id: string;
+        name: string;
+      } | null;
+      workspace: {
+        id: string;
+        name: string;
+      } | null;
+    };
+  };
   getCapabilities: {
     body: never;
     answer: components["Capabilities"];
+  };
+  getCapacity: {
+    body: never;
+    answer: {
+      at: string;
+      runs: {
+        queued: number;
+        executing: number;
+      };
+      runners: {
+        id: string;
+        version: string | null;
+        slots: number | null;
+        executing: number;
+        free_slots: number | null;
+        refused: boolean;
+        seen_at: string;
+      }[];
+      free_slots: number;
+      hand_backs: {
+        window_minutes: number;
+        count: number;
+      };
+    };
   };
   getChatGPTSignIn: {
     body: never;
@@ -2236,15 +2964,18 @@ export interface operations {
       authorize_url?: string;
       expires_at?: string;
       models?: string[];
+      problem?: string;
+      hint?: string;
     };
   };
   getClaudeLogin: {
     body: never;
     answer: {
-      state: "off" | "other_machine" | "signed_in" | "signed_out" | "no_cli" | "unknown";
+      state: "off" | "other_machine" | "refused" | "signed_in" | "signed_out" | "no_cli" | "unknown";
       place: "agentrun" | "machine";
       command: string;
       can_start: boolean;
+      start_off?: string;
       refused?: string;
       account?: {
         method?: string;
@@ -2252,6 +2983,30 @@ export interface operations {
         organization?: string;
         plan?: string;
       };
+      folder: string;
+      machine: {
+        folder: string;
+        source: "CLAUDE_CONFIG_DIR" | "default";
+        credentials?: string;
+      };
+      sign_in?: {
+        state: "waiting" | "signed_in" | "timed_out" | "failed" | "not_started";
+        started_at: string;
+        ended_at?: string;
+        limit_ms: number;
+        exit_code?: number;
+        signal?: string;
+        error?: string;
+      };
+    };
+  };
+  getCliLearningRun: {
+    body: never;
+    answer: {
+      run_id: string;
+      state: "running" | "processing" | "completed" | "failed" | "cancelled";
+      learning_run_id?: string;
+      learning: unknown;
     };
   };
   getComputerDaemon: {
@@ -2338,7 +3093,7 @@ export interface operations {
     answer: {
       text: string;
       etag: string;
-      cap_bytes: 2048;
+      cap_bytes: 8192;
     };
   };
   getLearningCost: {
@@ -2358,6 +3113,12 @@ export interface operations {
         cost_upper_bound: boolean;
         learning_usd: number | null;
         total_usd: number | null;
+        compile_usd?: number | null;
+        followup_usd?: number | null;
+        shadow_usd?: number | null;
+        check_usd?: number | null;
+        share_usd?: number | null;
+        not_served?: "cost_stop" | "cut" | null;
       }[];
       total_runs: number;
       unknown_cost_runs: number;
@@ -2366,6 +3127,7 @@ export interface operations {
         workflow: string;
         digest: string;
         state: "serving" | "needs_revision";
+        reason: "over_line" | "no_by_hand_cost" | null;
         served: {
           runs: number;
           mean_usd: number;
@@ -2394,6 +3156,7 @@ export interface operations {
         hand_backs: {
           ran: number;
           back: number;
+          cut: number;
         } | null;
         withheld: {
           unknown: number;
@@ -2468,6 +3231,46 @@ export interface operations {
       }[];
     };
   };
+  getLocalModel: {
+    body: never;
+    answer: {
+      machine: {
+        platform: string;
+        arch: string;
+        ram_bytes: number;
+        gpu: {
+          kind: "apple";
+          unified: true;
+        } | {
+          kind: "nvidia";
+          name: string;
+          memory_bytes: number;
+        } | {
+          kind: "unknown";
+        };
+      };
+      ollama: {
+        asked: boolean;
+        reachable: boolean;
+        version: string | null;
+      };
+      recommended: {
+        tag: string | null;
+        why: string;
+        pulled: boolean;
+      };
+      pull: null | {
+        tag: string;
+        state: "pulling" | "done" | "failed";
+        status: string;
+        completed_bytes: number;
+        total_bytes: number;
+        error?: string;
+      };
+      can_pull: boolean;
+      refused: string | null;
+    };
+  };
   getMcpPrivateHosts: {
     body: never;
     answer: {
@@ -2484,6 +3287,7 @@ export interface operations {
       auth: {
         type: "none" | "bearer" | "headers" | "oauth" | "github_app" | "per_run";
         headers?: string[];
+        api_key_env?: "COMPOSIO_API_KEY" | "AGENTRUN_COMPOSIO_API_KEY";
       };
       credential: "sealed" | "unreadable" | "expired" | null;
       oauth?: {
@@ -2499,6 +3303,7 @@ export interface operations {
         name: string;
         title?: string;
         description?: string;
+        resource?: "list" | "templates" | "read";
         input_schema: Record<string, unknown>;
         output_schema?: Record<string, unknown>;
         annotations?: Record<string, unknown>;
@@ -2517,6 +3322,11 @@ export interface operations {
       listed_at: string;
       updated_at: string;
       secret?: components["SecretMeta"];
+      composio_account?: {
+        state: "connected" | "pending" | "expired" | "none" | "unknown";
+        labels?: string[];
+        checked_at: string;
+      };
     };
   };
   getModelGateway: {
@@ -2607,6 +3417,7 @@ export interface operations {
         updated_at: string;
         sequence: number;
         display_name: string;
+        project_name?: string;
         models: string[];
         usage: {
           input_tokens: number;
@@ -2619,6 +3430,13 @@ export interface operations {
           status: "reported" | "unavailable";
         };
         observation_only: true;
+        learning: {
+          state: "on" | "off" | "setup_required" | "unknown" | "unsupported";
+          reason: "ready" | "source_setup_required" | "source_unknown" | "delegated_session" | "connection_unavailable" | "server_disabled" | "agent_disabled" | "awaiting_activation";
+          agent_id?: string;
+          connection_id?: string;
+          mode?: "off" | "notes" | "corrections" | "workflows";
+        };
       }[];
       usage: {
         input_tokens: number | null;
@@ -2658,6 +3476,33 @@ export interface operations {
     body: never;
     answer: Record<string, unknown>;
   };
+  getPrices: {
+    body: never;
+    answer: {
+      compute: {
+        provider: string;
+        resource: "vcpu" | "memory" | "gpu" | "disk";
+        gpu_type: string | null;
+        unit: "vcpu_second" | "gib_second" | "gpu_second" | "gb_month";
+        usd: string | null;
+        source: "setting" | "list" | "unpriced";
+      }[];
+      browser: {
+        provider: string;
+        unit: "hour";
+        usd: string | null;
+        minimum_s: number;
+        source: "setting" | "list" | "unpriced";
+      }[];
+    };
+  };
+  getRevisionSkills: {
+    body: never;
+    answer: {
+      revision: string;
+      skills: Record<string, string>;
+    };
+  };
   getRun: {
     body: never;
     answer: components["Run"];
@@ -2696,6 +3541,57 @@ export interface operations {
       hold: "agent" | "pending" | "person";
     };
   };
+  getRunExport: {
+    body: never;
+    answer: {
+      format: "agentrun.share/1";
+      sha256: string;
+      source: {
+        agentrun: string;
+        scrubber: {
+          version: number;
+          rules: string;
+        };
+      };
+      agent: {
+        name: string;
+        kind: "agentic" | "workflow";
+      };
+      run: Record<string, unknown>;
+      rows: Record<string, unknown>[];
+      graph: Record<string, unknown> | null;
+      files: {
+        path: string;
+        bytes: number;
+        sha256: string;
+        encoding: "utf8";
+        content: string;
+      }[];
+      omitted: {
+        what: "file" | "files" | "recordings";
+        path?: string;
+        why: "binary" | "too_large" | "over_total" | "over_count" | "unreadable" | "list_truncated" | "uncounted" | "never";
+      }[];
+      cuts: {
+        id: string;
+        at: string;
+        start: number;
+        end: number;
+        rule: string;
+        kind: "format" | "held" | "dump" | "label" | "personal" | "jev";
+        restorable: boolean;
+        shape: string;
+      }[];
+      restored: {
+        id: string;
+        at: string;
+        start: number;
+        end: number;
+        rule: string;
+        kind: "label" | "personal" | "jev";
+      }[];
+    };
+  };
   getRunGraph: {
     body: never;
     answer: {
@@ -2708,9 +3604,14 @@ export interface operations {
         paused: boolean;
         startedAt: string;
         endedAt: string | null;
+        withheld?: true;
       };
       workflow: Record<string, unknown>;
-      graph: Record<string, unknown>;
+      graph: {
+        nodes: Record<string, unknown>[];
+        edges: Record<string, unknown>[];
+        withheld?: true;
+      };
       nodes: Record<string, {
         status: "pending" | "working" | "done" | "failed" | "stopped" | "escalated" | "not_run" | "needs_review";
         startedAt?: string;
@@ -2777,10 +3678,13 @@ export interface operations {
     answer: {
       run: string;
       state: "seeded" | "reflecting" | "merged" | "dropped";
-      reason: "seed_failed" | "no_budget" | "unknown_cost" | "cancelled" | "crashed" | "reflect_failed" | "empty" | "checker" | "use" | null;
+      reason: "seed_failed" | "no_budget" | "unknown_cost" | "cancelled" | "crashed" | "reflect_failed" | "empty" | "checker" | "use" | "reset" | "purged_since_seed" | null;
       detail: string | null;
       at: string;
       seed: string | null;
+      seed_failed: "unreadable" | "not_copied" | "other_disk" | null;
+      seed_waited: "ended" | "timed_out" | null;
+      learned_chars: number;
       merged: string | null;
       workflows: {
         file: string;
@@ -2788,6 +3692,8 @@ export interface operations {
         pending?: true;
       }[];
       corrections: number;
+      dropped_lines: number;
+      correction_applies: "now" | "after_revise" | "waits" | null;
       problems: {
         rule: string;
         path?: string;
@@ -2870,6 +3776,90 @@ export interface operations {
       dropped: number;
     };
   };
+  getRunUsage: {
+    body: never;
+    answer: {
+      run_id: components["Id"];
+      ended_at: string | null;
+      currency: "USD";
+      total: {
+        usd: number | null;
+        so_far_usd?: number;
+        unpriced?: number;
+        upper_bound?: true;
+      } | null;
+      lines: {
+        meter: "tokens" | "tools" | "browser_time" | "compute_time";
+        model: string | null;
+        provider: string | null;
+        charged_by: string | null;
+        quantity: number | null;
+        unit: "token" | "call" | "second" | "vcpu_second" | "gib_second" | "gpu_second" | "gb_month";
+        basis: "reported" | "estimate" | "unpriced";
+        attempt: number | null;
+        billable: boolean;
+        absorbed?: "create_race";
+        usd: number | null;
+        so_far_usd?: number;
+        unpriced?: number;
+        upper_bound?: true;
+        requests?: number;
+        tokens?: {
+          input: number;
+          output: number;
+          cache_read: number;
+          cache_write: number;
+        };
+        unmetered_requests?: number;
+        not_metered_calls?: number;
+        resource?: "vcpu" | "memory" | "gpu" | "disk";
+        gpu_type?: string | null;
+        unheld_quantity?: number | null;
+        open_computers?: number;
+        measured_to?: string;
+      }[] | null;
+      browser_sessions: {
+        provider: string;
+        tag: string;
+        provider_session_id: string | null;
+        started_at: string | null;
+        ended_at: string | null;
+        release_reason: string | null;
+        charged_seconds: number | null;
+        provider_record: {
+          started_at: string | null;
+          ended_at: string | null;
+          proxy_bytes: number | null;
+        } | null;
+        provider_record_status: "read" | "not_offered" | "not_found" | "failed" | "no_session" | null;
+        attempt: number | null;
+        billable: boolean;
+      }[] | null;
+      computer_intervals: {
+        provider: string;
+        provider_id: string;
+        kind: string | null;
+        gpu: {
+          type: string | null;
+          count: number | null;
+        } | null;
+        cpus: number | null;
+        memory_mb: number | null;
+        disk_gb: number | null;
+        started_at: string;
+        ended_at: string | null;
+        kept: boolean;
+        booked_seconds: number;
+        attempt: number | null;
+        billable: boolean;
+      }[] | null;
+      infra_usd: number | null;
+      reason: "running" | "not_booked" | "credits" | null;
+      credits_charged?: number;
+      credits_held?: number;
+      charge_state?: "held" | "settled" | "released" | null;
+    };
+  };
   getSdkRun: {
     body: never;
     answer: {
@@ -2906,6 +3896,50 @@ export interface operations {
       updated_at: string;
     };
   };
+  getSourceSync: {
+    body: never;
+    answer: {
+      project_issues?: ({
+        run_id: string;
+        entry_id: number;
+        status: "pending" | "conflict" | "uncertain";
+        reason?: string;
+      } | {
+        run_id: string;
+        entry_id: null;
+        attempt_epoch: number;
+        status: "pending" | "conflict" | "uncertain";
+        reason?: string;
+      })[];
+      enabled: boolean;
+      moved: boolean;
+      state: "needs_connection" | "paused" | "syncing" | "needs_attention" | "ready" | "moved" | "conflict";
+      blockers: {
+        code: string;
+        message: string;
+        path?: string;
+      }[];
+      snapshot?: string;
+      current_snapshot?: string;
+      connection?: {
+        connector_id: string;
+        target_id: string;
+      };
+      files?: number;
+      bytes?: number;
+      skills?: number;
+      tools?: number;
+      tool_connections?: {
+        name: string;
+        ready: boolean;
+        selected?: string;
+        candidates: {
+          name: string;
+          auth: string;
+        }[];
+      }[];
+    };
+  };
   getStats: {
     body: never;
     answer: {
@@ -2933,6 +3967,27 @@ export interface operations {
         runs: number;
       };
       analytics: {
+        usage: {
+          tokens: number | null;
+          input: number | null;
+          output: number | null;
+          cache_read: number | null;
+          cache_write: number | null;
+          known_runs: number;
+          unknown_runs: number;
+          observed_sessions: number;
+          unknown_sessions: number;
+          partial_days: number;
+          retention_limited: boolean;
+          by_day: {
+            day: string;
+            tokens: number | null;
+          }[];
+          by_harness: {
+            harness: string;
+            tokens: number | null;
+          }[];
+        };
         filter: {
           from: string | null;
           to: string | null;
@@ -2944,6 +3999,7 @@ export interface operations {
           needs_review: number;
           failed: number;
           runs_with_metrics: number;
+          runs_with_token_metrics: number;
           tokens: number | null;
           cost_usd: number | null;
           unknown_cost_runs: number;
@@ -2968,6 +4024,7 @@ export interface operations {
           needs_review: number;
           failed: number;
           runs_with_metrics: number;
+          runs_with_token_metrics: number;
           tokens: number | null;
           cost_usd: number | null;
           unknown_cost_runs: number;
@@ -2979,17 +4036,19 @@ export interface operations {
           needs_review: number;
           failed: number;
           runs_with_metrics: number;
+          runs_with_token_metrics: number;
           tokens: number | null;
           cost_usd: number | null;
           unknown_cost_runs: number;
         }[];
         by_source: {
-          source: "live" | "claude-code" | "codex" | "pi";
+          source: "live" | "claude-code" | "codex" | "pi" | "opencode" | "copilot" | "cursor";
           runs: number;
           completed: number;
           needs_review: number;
           failed: number;
           runs_with_metrics: number;
+          runs_with_token_metrics: number;
           tokens: number | null;
           cost_usd: number | null;
           unknown_cost_runs: number;
@@ -3009,6 +4068,187 @@ export interface operations {
       };
     };
   };
+  getSuggestion: {
+    body: never;
+    answer: {
+      id: string;
+      repo: string;
+      key: string;
+      status: "open" | "created" | "discarded";
+      title: string;
+      summary: string;
+      why: string;
+      impact: "high" | "medium" | "low";
+      evidence: {
+        path: string;
+        line: number;
+        quote: string;
+        url: string;
+      }[];
+      agent: {
+        name: string;
+        description: string;
+        inputs: {
+          name: string;
+          type: "string" | "number" | "integer" | "boolean";
+          description: string;
+          required: boolean;
+        }[];
+        output: {
+          name: string;
+          type: "string" | "number" | "integer" | "boolean" | "string_list";
+          description: string;
+          enum?: string[];
+        }[];
+        tools: ("web_search" | "web_fetch")[];
+        tier: "fast" | "balanced" | "strong";
+        instructions?: string;
+      };
+      integration: {
+        language: "typescript" | "javascript" | "python" | "other";
+        path: string;
+        call_site: {
+          path: string;
+          line: number;
+          note: string;
+          url: string;
+        };
+      };
+      scan: {
+        run_id: string;
+        commit: string | null;
+        at: string;
+      };
+      decided_at: string | null;
+      created: null | {
+        agent_id: string;
+        template_id: string;
+        branch: string | null;
+        pull_request: null | {
+          number: number;
+          url: string;
+        };
+        pull_error: string | null;
+      };
+      files: {
+        path: string;
+        content: string;
+      }[];
+      problems: string[];
+      github: {
+        ready: boolean;
+        reason: null | "not_connected" | "not_installed" | "github_failed" | "permission_missing";
+        message: string | null;
+        missing: string[];
+        install_url: string | null;
+        permissions_url: string | null;
+        installation_url: string | null;
+      };
+    };
+  };
+  getTemplate: {
+    body: never;
+    answer: {
+      template: {
+        id: string;
+        bundled: boolean;
+        source: string | null;
+        sha: string | null;
+        publisher: string | null;
+        name: string;
+        display_name: string | null;
+        version: string;
+        description: string;
+        license: string | null;
+        author: {
+          name: string;
+          email?: string;
+          url?: string;
+        } | null;
+        repository: string | null;
+        output: {
+          schema: string;
+          json_schema: Record<string, unknown> | null;
+        } | null;
+        harness: string[] | null;
+        model: {
+          tier: "fast" | "balanced" | "strong";
+          prefer?: string;
+          fast?: string;
+          strong?: string;
+          choices?: {
+            id: string;
+            label: string;
+            model: string;
+            harness: string;
+            warning: string | null;
+            note: string | null;
+            secrets: string[];
+          }[];
+        } | null;
+        effort: string | null;
+        tools: string[] | null;
+        checkout: "pull_request" | "repository" | null;
+        tool_policy: {
+          bash: "read-only";
+        } | null;
+        computer: ("shell" | "none")[] | null;
+        needs: string[] | null;
+        computer_here: {
+          entry: "shell" | "none" | null;
+          computer: {
+            kind: string;
+            provider?: string;
+            needs?: string[];
+          } | null;
+          shell: string | null;
+          dropped: string[];
+          note: string | null;
+        } | null;
+        model_tiers_here: {
+          harness: string;
+          fast: string | null;
+          strong: string | null;
+          note: string | null;
+        };
+        category: "engineering" | "security" | "sales" | "marketing" | "research" | "finance" | "operations" | "compliance" | "personal" | null;
+        tags: string[];
+        mcp: {
+          source: "composio" | "github" | "url";
+          toolkit: string;
+          required: boolean;
+          reason: string | null;
+          tools: {
+            name: string;
+            tool: string;
+            asks: "allow" | "ask";
+            pin?: Record<string, string | number | boolean | null | (string | number | boolean | null)[] | {
+              keys: string[];
+            }>;
+            file?: {
+              folder: string;
+              show: string[];
+            };
+          }[];
+        }[];
+        parameters: Record<string, unknown>;
+        input_schema: Record<string, unknown> | null;
+        secrets: string[];
+        budget: {
+          per_run_usd: number;
+          max_requests?: number;
+        } | null;
+        learning: boolean | Record<string, unknown>;
+        approvals_default: "ask" | "never";
+        triggers: Record<string, unknown>[];
+        skills: string[];
+        evals: string[];
+      };
+      instructions: string;
+      skill_files: Record<string, string>;
+      console_url: string;
+    };
+  };
   getTimeline: {
     body: never;
     answer: components["TimelinePage"];
@@ -3017,11 +4257,11 @@ export interface operations {
     body: never;
     answer: {
       web_search: {
-        provider: "auto" | "native" | "exa-keyless" | "parallel" | "off";
+        provider: "auto" | "native" | "firecrawl-keyless" | "exa-keyless" | "parallel" | "off";
         permission?: "allow" | "ask" | "deny";
       };
       web_fetch: {
-        provider: "kernel" | "parallel";
+        provider: "auto" | "firecrawl-keyless" | "kernel" | "parallel";
         permission?: "allow" | "ask" | "deny";
       };
       browser: {
@@ -3036,10 +4276,10 @@ export interface operations {
         pin_broken?: true;
         allow_reads?: true;
       } | {
-        provider: "auto" | "native" | "exa-keyless" | "parallel" | "off";
+        provider: "auto" | "native" | "firecrawl-keyless" | "exa-keyless" | "parallel" | "off";
         permission?: "allow" | "ask" | "deny";
       } | {
-        provider: "kernel" | "parallel";
+        provider: "auto" | "firecrawl-keyless" | "kernel" | "parallel";
         permission?: "allow" | "ask" | "deny";
       } | {
         provider: "auto" | "browserbase" | "kernel" | "chrome";
@@ -3217,6 +4457,7 @@ export interface operations {
         count?: number;
         attempts?: number;
         retry_at?: string;
+        start_by?: string;
         catch_up?: true;
       } | null;
       last_check?: {
@@ -3254,6 +4495,7 @@ export interface operations {
     body: never;
     answer: {
       on: boolean;
+      regions: Record<string, string>;
       secret: {
         name: string;
         set: boolean;
@@ -3263,7 +4505,87 @@ export interface operations {
       source?: "env" | "console";
       region?: string;
       s3Url?: string;
+      s3UrlFrom?: "region" | "given";
       image?: string;
+    };
+  };
+  getWrapped: {
+    body: never;
+    answer: {
+      year: number;
+      sessions: number;
+      turns: number;
+      requests: number;
+      tokens: {
+        input: number;
+        output: number;
+        cache_read: number;
+        cache_write: number;
+      };
+      cost_usd: number;
+      unpriced_requests: number;
+      tokens_unknown_requests: number;
+      time_unknown_requests: number;
+      days: {
+        day: string;
+        requests: number;
+        tokens: number;
+      }[];
+      hours: number[];
+      weekdays: number[];
+      active_ms: number;
+      harnesses: {
+        harness: string;
+        sessions: number;
+        requests: number;
+        tokens: number;
+        tokens_unknown_requests: number;
+        sources: string[];
+      }[];
+      models: {
+        model: string;
+        requests: number;
+        tokens: number;
+        cost_usd: number;
+        unpriced_requests: number;
+        tokens_unknown_requests: number;
+      }[];
+      sources: {
+        source: string;
+        sessions: number;
+        requests: number;
+      }[];
+      imported: {
+        source: string;
+        runs: number;
+      }[];
+      unread_files: number;
+      cache: {
+        runs: number;
+        hit_rate: number | null;
+        breaks: {
+          model: number;
+          idle: number;
+          compaction: number;
+          edited: number;
+          sidechain: number;
+          unknown: number;
+        };
+        extra_cost_usd: {
+          model: number;
+          idle: number;
+          compaction: number;
+          edited: number;
+          sidechain: number;
+          unknown: number;
+        };
+        unpriced_breaks: number;
+      } | null;
+      secrets: {
+        runs: number;
+        runs_holding: number;
+        removed: number;
+      } | null;
     };
   };
   gitHubCallback: {
@@ -3292,6 +4614,10 @@ export interface operations {
       feedback: "correction" | null;
       expected?: Record<string, unknown>;
     };
+  };
+  grantSourceSync: {
+    body: Record<string, never>;
+    answer: Record<string, unknown>;
   };
   handBackRunBrowser: {
     body: {
@@ -3363,6 +4689,11 @@ export interface operations {
         };
       };
       history_only?: boolean;
+      cli_adoption?: {
+        connection_id: string;
+        credential_epoch: string;
+        proof: string;
+      };
     };
     answer: {
       agent_id: string;
@@ -3403,7 +4734,12 @@ export interface operations {
   };
   importTemplate: {
     body: {
-      source: string;
+      source?: string;
+      files?: {
+        path: string;
+        encoding: "utf8" | "base64";
+        content: string;
+      }[];
       dry_run?: boolean;
       trust_publisher?: boolean;
     };
@@ -3447,21 +4783,29 @@ export interface operations {
         } | null;
         effort: string | null;
         tools: string[] | null;
-        checkout: "pull_request" | null;
+        checkout: "pull_request" | "repository" | null;
         tool_policy: {
           bash: "read-only";
         } | null;
         computer: ("shell" | "none")[] | null;
+        needs: string[] | null;
         computer_here: {
           entry: "shell" | "none" | null;
           computer: {
             kind: string;
             provider?: string;
+            needs?: string[];
           } | null;
           shell: string | null;
           dropped: string[];
           note: string | null;
         } | null;
+        model_tiers_here: {
+          harness: string;
+          fast: string | null;
+          strong: string | null;
+          note: string | null;
+        };
         category: "engineering" | "security" | "sales" | "marketing" | "research" | "finance" | "operations" | "compliance" | "personal" | null;
         tags: string[];
         mcp: {
@@ -3476,6 +4820,10 @@ export interface operations {
             pin?: Record<string, string | number | boolean | null | (string | number | boolean | null)[] | {
               keys: string[];
             }>;
+            file?: {
+              folder: string;
+              show: string[];
+            };
           }[];
         }[];
         parameters: Record<string, unknown>;
@@ -3483,6 +4831,7 @@ export interface operations {
         secrets: string[];
         budget: {
           per_run_usd: number;
+          max_requests?: number;
         } | null;
         learning: boolean | Record<string, unknown>;
         approvals_default: "ask" | "never";
@@ -3506,6 +4855,35 @@ export interface operations {
     body: never;
     answer: components["RunList"];
   };
+  listApiKeys: {
+    body: never;
+    answer: {
+      keys: {
+        id: string;
+        name: string;
+        created_at: string;
+        last_used_at: string | null;
+        secret: components["SecretMeta"];
+      }[];
+      limit: number;
+      refused?: string;
+      unreadable?: string[];
+    };
+  };
+  listCliLearning: {
+    body: never;
+    answer: {
+      connections: {
+        connection_id: string;
+        agent_id: string;
+        runtime: "codex" | "claude-code";
+        project: string;
+        active: boolean;
+        last_hook_at?: string;
+        last_run_id?: string;
+      }[];
+    };
+  };
   listComposioEvents: {
     body: never;
     answer: {
@@ -3522,10 +4900,23 @@ export interface operations {
       }[];
     };
   };
+  listComposioToolkits: {
+    body: {
+      api_key?: string;
+      api_key_env?: "COMPOSIO_API_KEY" | "AGENTRUN_COMPOSIO_API_KEY";
+    };
+    answer: {
+      toolkits: {
+        slug: string;
+        name: string;
+      }[];
+    };
+  };
   listComposioTools: {
     body: {
-      api_key: string;
       toolkit: string;
+      api_key?: string;
+      api_key_env?: "COMPOSIO_API_KEY" | "AGENTRUN_COMPOSIO_API_KEY";
     };
     answer: {
       toolkit: string;
@@ -3601,6 +4992,8 @@ export interface operations {
         online: boolean;
         held_by_run: string | null;
         held_until: string | null;
+        held_on: string | null;
+        hold_note: string | null;
         pairing: string;
         created_at: string;
         seen_at: string | null;
@@ -3611,6 +5004,12 @@ export interface operations {
         groups: string[];
         tools: string[];
         settings: string[];
+        record: {
+          available: true;
+        } | {
+          available: false;
+          why: string;
+        };
         providers: {
           id: string;
           name: string;
@@ -3624,6 +5023,7 @@ export interface operations {
           required: string[];
           ready: boolean;
           runs_refused: string | null;
+          folder: "bind" | "archil" | "sync" | null;
           shell: "computer" | "local" | "none";
           host_tools: string[];
           why?: string;
@@ -3663,6 +5063,41 @@ export interface operations {
     answer: {
       files: components["File"][];
       next_cursor: string | null;
+    };
+  };
+  listGitHubRepositories: {
+    body: never;
+    answer: {
+      repositories: {
+        full_name: string;
+        private: boolean;
+        account: string;
+        installation: number;
+        default_branch?: string;
+        description?: string;
+      }[];
+      truncated: boolean;
+      unread: {
+        account: string;
+        why: string;
+      }[];
+    };
+  };
+  listHarnessKeys: {
+    body: never;
+    answer: {
+      harnesses: {
+        id: string;
+        label: string;
+        named: boolean;
+        keys: components["SecretMeta"][];
+        kept: components["SecretMeta"][];
+        ready: boolean;
+        reenter: {
+          name: string;
+          why: "recipe_changed" | "not_bound" | "seal_key_changed" | "file_unreadable";
+        }[];
+      }[];
     };
   };
   listHomeFiles: {
@@ -3764,6 +5199,30 @@ export interface operations {
           n?: number;
           agreed?: number;
           alone?: number;
+          agent_agreed?: number;
+          joint?: boolean;
+          fields?: Record<string, {
+            n: number;
+            workflow_right: number;
+            agent_right: number;
+            known: "grade" | "agent";
+            pass: boolean;
+            reason: string;
+            by: {
+              grade?: {
+                n: number;
+                workflow_right: number;
+                agent_right: number;
+              };
+              agent?: {
+                n: number;
+                workflow_right: number;
+                agent_right: number;
+              };
+            };
+            unjudged?: number;
+            unread?: number;
+          }>;
           of?: string[];
           cost_usd?: number | null;
           outcomes?: {
@@ -3786,13 +5245,68 @@ export interface operations {
             escalated?: string;
             failed?: true;
             differs_on?: string;
+            fields?: string[];
+            expected?: {
+              field: string;
+              known: "grade" | "correction" | "unknown" | "contradicts";
+              value?: string;
+            }[];
           }[];
+          unread?: number;
+          undecided?: true;
           stopped?: true;
+          released?: number;
+          fresh_reads?: number;
+          turns?: {
+            n: number;
+            agreed: number;
+            alone: number;
+            agent_agreed: number;
+            fields: Record<string, {
+              grade?: {
+                n: number;
+                workflow_right: number;
+                agent_right: number;
+              };
+              agent?: {
+                n: number;
+                workflow_right: number;
+                agent_right: number;
+              };
+              unjudged?: number;
+              unread?: number;
+            }>;
+            of: string[];
+            outcomes: {
+              answered: number;
+              handed_back: number;
+              failed: number;
+              skipped_write: number;
+            };
+            disagreements?: {
+              run: string;
+              input: string;
+              agent: string | null;
+              draft?: string;
+              escalated?: string;
+              failed?: true;
+              differs_on?: string;
+              fields?: string[];
+              expected?: {
+                field: string;
+                known: "grade" | "correction" | "unknown" | "contradicts";
+                value?: string;
+              }[];
+            }[];
+            fresh_reads?: number;
+            unread?: number;
+          };
         };
         runs?: string[];
         inputs?: string[];
         replay_id?: string;
         commit?: string;
+        via?: "sdk";
         audit?: {
           window: number;
           disagree: number;
@@ -3804,6 +5318,7 @@ export interface operations {
             agent: string | null;
             draft: string | null;
             graded?: true;
+            expected?: string;
           }[];
           stopped?: true;
         };
@@ -3850,6 +5365,30 @@ export interface operations {
             n?: number;
             agreed?: number;
             alone?: number;
+            agent_agreed?: number;
+            joint?: boolean;
+            fields?: Record<string, {
+              n: number;
+              workflow_right: number;
+              agent_right: number;
+              known: "grade" | "agent";
+              pass: boolean;
+              reason: string;
+              by: {
+                grade?: {
+                  n: number;
+                  workflow_right: number;
+                  agent_right: number;
+                };
+                agent?: {
+                  n: number;
+                  workflow_right: number;
+                  agent_right: number;
+                };
+              };
+              unjudged?: number;
+              unread?: number;
+            }>;
             of?: string[];
             cost_usd?: number | null;
             outcomes?: {
@@ -3872,11 +5411,93 @@ export interface operations {
               escalated?: string;
               failed?: true;
               differs_on?: string;
+              fields?: string[];
+              expected?: {
+                field: string;
+                known: "grade" | "correction" | "unknown" | "contradicts";
+                value?: string;
+              }[];
             }[];
+            unread?: number;
+            undecided?: true;
             stopped?: true;
+            released?: number;
+            fresh_reads?: number;
+            turns?: {
+              n: number;
+              agreed: number;
+              alone: number;
+              agent_agreed: number;
+              fields: Record<string, {
+                grade?: {
+                  n: number;
+                  workflow_right: number;
+                  agent_right: number;
+                };
+                agent?: {
+                  n: number;
+                  workflow_right: number;
+                  agent_right: number;
+                };
+                unjudged?: number;
+                unread?: number;
+              }>;
+              of: string[];
+              outcomes: {
+                answered: number;
+                handed_back: number;
+                failed: number;
+                skipped_write: number;
+              };
+              disagreements?: {
+                run: string;
+                input: string;
+                agent: string | null;
+                draft?: string;
+                escalated?: string;
+                failed?: true;
+                differs_on?: string;
+                fields?: string[];
+                expected?: {
+                  field: string;
+                  known: "grade" | "correction" | "unknown" | "contradicts";
+                  value?: string;
+                }[];
+              }[];
+              fresh_reads?: number;
+              unread?: number;
+            };
           } | null;
         } | null;
       }[];
+    };
+  };
+  listMarketplaceTemplates: {
+    body: never;
+    answer: {
+      url: string | null;
+      state: "read" | "stale" | "unreachable" | "off";
+      read_at: string | null;
+      templates: {
+        name: string;
+        title: string;
+        tags: string[];
+        needs: string[];
+        page_url: string;
+        summary?: string;
+        description?: string;
+        category?: "engineering" | "security" | "sales" | "marketing" | "research" | "finance" | "operations" | "compliance" | "personal";
+        harness?: string[];
+        source?: string;
+        here?: string;
+      }[];
+      problem?: string;
+    };
+  };
+  listMcpServerNames: {
+    body: never;
+    answer: {
+      names: string[];
     };
   };
   listMcpServers: {
@@ -3890,6 +5511,7 @@ export interface operations {
         auth: {
           type: "none" | "bearer" | "headers" | "oauth" | "github_app" | "per_run";
           headers?: string[];
+          api_key_env?: "COMPOSIO_API_KEY" | "AGENTRUN_COMPOSIO_API_KEY";
         };
         credential: "sealed" | "unreadable" | "expired" | null;
         oauth?: {
@@ -3905,6 +5527,7 @@ export interface operations {
           name: string;
           title?: string;
           description?: string;
+          resource?: "list" | "templates" | "read";
           input_schema: Record<string, unknown>;
           output_schema?: Record<string, unknown>;
           annotations?: Record<string, unknown>;
@@ -3923,6 +5546,11 @@ export interface operations {
         listed_at: string;
         updated_at: string;
         secret?: components["SecretMeta"];
+        composio_account?: {
+          state: "connected" | "pending" | "expired" | "none" | "unknown";
+          labels?: string[];
+          checked_at: string;
+        };
       }[];
     };
   };
@@ -3940,6 +5568,7 @@ export interface operations {
           observe: true;
           native_execution: boolean;
           history_import: boolean;
+          config_sync: boolean;
         };
         targets: Record<string, unknown>[];
       }[];
@@ -3962,6 +5591,7 @@ export interface operations {
             name: string;
             title?: string;
             description?: string;
+            resource?: "list" | "templates" | "read";
             input_schema: Record<string, unknown>;
             annotations?: Record<string, unknown>;
           }[];
@@ -3974,6 +5604,12 @@ export interface operations {
   listRunFiles: {
     body: never;
     answer: components["RunFileList"];
+  };
+  listRunningComputers: {
+    body: never;
+    answer: {
+      runs: components["Run"][];
+    };
   };
   listRuns: {
     body: never;
@@ -3991,6 +5627,101 @@ export interface operations {
         error: string | null;
         retry_at: string | null;
         redelivery: boolean;
+      }[];
+    };
+  };
+  listSuggestions: {
+    body: never;
+    answer: {
+      github: {
+        connected: boolean;
+        app: string | null;
+        installations: {
+          account: string;
+        }[];
+        install_url: string | null;
+      };
+      repositories: {
+        repo: string;
+        scan: {
+          run_id: string;
+          agent_id: string;
+          started_at: string;
+          status: "running" | "waiting" | "completed" | "failed" | "cancelled";
+          ended_at: string | null;
+          app: string | null;
+          commit: string | null;
+          found: number | null;
+          dropped: string[];
+          already_decided: number;
+          error: string | null;
+        };
+        counts: {
+          open: number;
+          created: number;
+          discarded: number;
+        };
+      }[];
+      suggestions: {
+        id: string;
+        repo: string;
+        key: string;
+        status: "open" | "created" | "discarded";
+        title: string;
+        summary: string;
+        why: string;
+        impact: "high" | "medium" | "low";
+        evidence: {
+          path: string;
+          line: number;
+          quote: string;
+          url: string;
+        }[];
+        agent: {
+          name: string;
+          description: string;
+          inputs: {
+            name: string;
+            type: "string" | "number" | "integer" | "boolean";
+            description: string;
+            required: boolean;
+          }[];
+          output: {
+            name: string;
+            type: "string" | "number" | "integer" | "boolean" | "string_list";
+            description: string;
+            enum?: string[];
+          }[];
+          tools: ("web_search" | "web_fetch")[];
+          tier: "fast" | "balanced" | "strong";
+          instructions?: string;
+        };
+        integration: {
+          language: "typescript" | "javascript" | "python" | "other";
+          path: string;
+          call_site: {
+            path: string;
+            line: number;
+            note: string;
+            url: string;
+          };
+        };
+        scan: {
+          run_id: string;
+          commit: string | null;
+          at: string;
+        };
+        decided_at: string | null;
+        created: null | {
+          agent_id: string;
+          template_id: string;
+          branch: string | null;
+          pull_request: null | {
+            number: number;
+            url: string;
+          };
+          pull_error: string | null;
+        };
       }[];
     };
   };
@@ -4036,21 +5767,29 @@ export interface operations {
         } | null;
         effort: string | null;
         tools: string[] | null;
-        checkout: "pull_request" | null;
+        checkout: "pull_request" | "repository" | null;
         tool_policy: {
           bash: "read-only";
         } | null;
         computer: ("shell" | "none")[] | null;
+        needs: string[] | null;
         computer_here: {
           entry: "shell" | "none" | null;
           computer: {
             kind: string;
             provider?: string;
+            needs?: string[];
           } | null;
           shell: string | null;
           dropped: string[];
           note: string | null;
         } | null;
+        model_tiers_here: {
+          harness: string;
+          fast: string | null;
+          strong: string | null;
+          note: string | null;
+        };
         category: "engineering" | "security" | "sales" | "marketing" | "research" | "finance" | "operations" | "compliance" | "personal" | null;
         tags: string[];
         mcp: {
@@ -4065,6 +5804,10 @@ export interface operations {
             pin?: Record<string, string | number | boolean | null | (string | number | boolean | null)[] | {
               keys: string[];
             }>;
+            file?: {
+              folder: string;
+              show: string[];
+            };
           }[];
         }[];
         parameters: Record<string, unknown>;
@@ -4072,6 +5815,7 @@ export interface operations {
         secrets: string[];
         budget: {
           per_run_usd: number;
+          max_requests?: number;
         } | null;
         learning: boolean | Record<string, unknown>;
         approvals_default: "ask" | "never";
@@ -4134,6 +5878,7 @@ export interface operations {
         count?: number;
         attempts?: number;
         retry_at?: string;
+        start_by?: string;
         catch_up?: true;
       }[];
     };
@@ -4309,6 +6054,7 @@ export interface operations {
           count?: number;
           attempts?: number;
           retry_at?: string;
+          start_by?: string;
           catch_up?: true;
         } | null;
         last_check?: {
@@ -4344,6 +6090,53 @@ export interface operations {
   mcpOAuthClient: {
     body: never;
     answer: Record<string, unknown>;
+  };
+  moveSourceAgent: {
+    body: Record<string, never>;
+    answer: {
+      agent: components["Agent"];
+      source: {
+        project_issues?: ({
+          run_id: string;
+          entry_id: number;
+          status: "pending" | "conflict" | "uncertain";
+          reason?: string;
+        } | {
+          run_id: string;
+          entry_id: null;
+          attempt_epoch: number;
+          status: "pending" | "conflict" | "uncertain";
+          reason?: string;
+        })[];
+        enabled: boolean;
+        moved: boolean;
+        state: "needs_connection" | "paused" | "syncing" | "needs_attention" | "ready" | "moved" | "conflict";
+        blockers: {
+          code: string;
+          message: string;
+          path?: string;
+        }[];
+        snapshot?: string;
+        current_snapshot?: string;
+        connection?: {
+          connector_id: string;
+          target_id: string;
+        };
+        files?: number;
+        bytes?: number;
+        skills?: number;
+        tools?: number;
+        tool_connections?: {
+          name: string;
+          ready: boolean;
+          selected?: string;
+          candidates: {
+            name: string;
+            auth: string;
+          }[];
+        }[];
+      };
+    };
   };
   pairComputer: {
     body: {
@@ -4407,6 +6200,7 @@ export interface operations {
         name: string;
         title?: string;
         description?: string;
+        resource?: "list" | "templates" | "read";
         input_schema: Record<string, unknown>;
         output_schema?: Record<string, unknown>;
         annotations?: Record<string, unknown>;
@@ -4422,6 +6216,56 @@ export interface operations {
       }[];
     };
   };
+  publishSourceSync: {
+    body: {
+      generation: string;
+      sequence: number;
+      snapshot: Record<string, unknown>;
+    };
+    answer: Record<string, unknown>;
+  };
+  pullLocalModel: {
+    body: {
+      tag: "inkling-2-mini" | "qwen3:8b" | "qwen3:4b";
+    };
+    answer: {
+      machine: {
+        platform: string;
+        arch: string;
+        ram_bytes: number;
+        gpu: {
+          kind: "apple";
+          unified: true;
+        } | {
+          kind: "nvidia";
+          name: string;
+          memory_bytes: number;
+        } | {
+          kind: "unknown";
+        };
+      };
+      ollama: {
+        asked: boolean;
+        reachable: boolean;
+        version: string | null;
+      };
+      recommended: {
+        tag: string | null;
+        why: string;
+        pulled: boolean;
+      };
+      pull: null | {
+        tag: string;
+        state: "pulling" | "done" | "failed";
+        status: string;
+        completed_bytes: number;
+        total_bytes: number;
+        error?: string;
+      };
+      can_pull: boolean;
+      refused: string | null;
+    };
+  };
   putLearningCorrections: {
     body: {
       text: string;
@@ -4429,7 +6273,7 @@ export interface operations {
     answer: {
       text: string;
       etag: string;
-      cap_bytes: 2048;
+      cap_bytes: 8192;
     };
   };
   putMcpPrivateHosts: {
@@ -4458,11 +6302,14 @@ export interface operations {
         permission?: "allow" | "deny";
       };
       web_fetch?: {
-        provider?: "kernel" | "parallel";
+        provider?: "auto" | "firecrawl-keyless" | "kernel" | "parallel";
         permission?: "allow" | "ask" | "deny";
       };
       web_search?: {
-        provider?: "auto" | "native" | "exa-keyless" | "parallel" | "off";
+        provider?: "auto" | "native" | "firecrawl-keyless" | "exa-keyless" | "parallel" | "off";
+        permission?: "allow" | "ask" | "deny";
+      };
+      web_save?: {
         permission?: "allow" | "ask" | "deny";
       };
       email_search?: {
@@ -4523,10 +6370,10 @@ export interface operations {
       } | {
         permission?: "allow" | "deny";
       } | {
-        provider?: "kernel" | "parallel";
+        provider?: "auto" | "firecrawl-keyless" | "kernel" | "parallel";
         permission?: "allow" | "ask" | "deny";
       } | {
-        provider?: "auto" | "native" | "exa-keyless" | "parallel" | "off";
+        provider?: "auto" | "native" | "firecrawl-keyless" | "exa-keyless" | "parallel" | "off";
         permission?: "allow" | "ask" | "deny";
       } | {
         provider?: "auto" | "browserbase" | "kernel" | "chrome";
@@ -4535,11 +6382,11 @@ export interface operations {
     };
     answer: {
       web_search: {
-        provider: "auto" | "native" | "exa-keyless" | "parallel" | "off";
+        provider: "auto" | "native" | "firecrawl-keyless" | "exa-keyless" | "parallel" | "off";
         permission?: "allow" | "ask" | "deny";
       };
       web_fetch: {
-        provider: "kernel" | "parallel";
+        provider: "auto" | "firecrawl-keyless" | "kernel" | "parallel";
         permission?: "allow" | "ask" | "deny";
       };
       browser: {
@@ -4554,10 +6401,10 @@ export interface operations {
         pin_broken?: true;
         allow_reads?: true;
       } | {
-        provider: "auto" | "native" | "exa-keyless" | "parallel" | "off";
+        provider: "auto" | "native" | "firecrawl-keyless" | "exa-keyless" | "parallel" | "off";
         permission?: "allow" | "ask" | "deny";
       } | {
-        provider: "kernel" | "parallel";
+        provider: "auto" | "firecrawl-keyless" | "kernel" | "parallel";
         permission?: "allow" | "ask" | "deny";
       } | {
         provider: "auto" | "browserbase" | "kernel" | "chrome";
@@ -4568,7 +6415,7 @@ export interface operations {
   putWorkspaceArchil: {
     body: {
       region: string;
-      s3Url: string;
+      s3Url?: string;
       image?: string;
       keys?: {
         ARCHIL_API_KEY?: string | null;
@@ -4576,6 +6423,7 @@ export interface operations {
     };
     answer: {
       on: boolean;
+      regions: Record<string, string>;
       secret: {
         name: string;
         set: boolean;
@@ -4585,6 +6433,7 @@ export interface operations {
       source?: "env" | "console";
       region?: string;
       s3Url?: string;
+      s3UrlFrom?: "region" | "given";
       image?: string;
     };
   };
@@ -4631,6 +6480,7 @@ export interface operations {
       count?: number;
       attempts?: number;
       retry_at?: string;
+      start_by?: string;
       catch_up?: true;
     } | {
       ok: "ignored";
@@ -4651,6 +6501,7 @@ export interface operations {
       count?: number;
       attempts?: number;
       retry_at?: string;
+      start_by?: string;
       catch_up?: true;
     };
   };
@@ -4672,6 +6523,7 @@ export interface operations {
         count?: number;
         attempts?: number;
         retry_at?: string;
+        start_by?: string;
         catch_up?: true;
       } | {
         ok: "duplicate";
@@ -4694,6 +6546,7 @@ export interface operations {
         count?: number;
         attempts?: number;
         retry_at?: string;
+        start_by?: string;
         catch_up?: true;
       } | {
         ok: "duplicate";
@@ -4718,6 +6571,7 @@ export interface operations {
         count?: number;
         attempts?: number;
         retry_at?: string;
+        start_by?: string;
         catch_up?: true;
       } | {
         ok: "duplicate";
@@ -4740,6 +6594,7 @@ export interface operations {
         count?: number;
         attempts?: number;
         retry_at?: string;
+        start_by?: string;
         catch_up?: true;
       } | {
         ok: "duplicate";
@@ -4786,6 +6641,7 @@ export interface operations {
         auth: {
           type: "none" | "bearer" | "headers" | "oauth" | "github_app" | "per_run";
           headers?: string[];
+          api_key_env?: "COMPOSIO_API_KEY" | "AGENTRUN_COMPOSIO_API_KEY";
         };
         credential: "sealed" | "unreadable" | "expired" | null;
         oauth?: {
@@ -4801,6 +6657,7 @@ export interface operations {
           name: string;
           title?: string;
           description?: string;
+          resource?: "list" | "templates" | "read";
           input_schema: Record<string, unknown>;
           output_schema?: Record<string, unknown>;
           annotations?: Record<string, unknown>;
@@ -4819,6 +6676,11 @@ export interface operations {
         listed_at: string;
         updated_at: string;
         secret?: components["SecretMeta"];
+        composio_account?: {
+          state: "connected" | "pending" | "expired" | "none" | "unknown";
+          labels?: string[];
+          checked_at: string;
+        };
       };
     };
   };
@@ -4830,6 +6692,7 @@ export interface operations {
       capabilities: {
         native_execution: boolean;
         history_import?: boolean;
+        config_sync?: boolean;
       };
     };
     answer: {
@@ -4844,6 +6707,7 @@ export interface operations {
           observe: true;
           native_execution: boolean;
           history_import: boolean;
+          config_sync: boolean;
         };
         targets: Record<string, unknown>[];
       };
@@ -4859,6 +6723,29 @@ export interface operations {
       };
     };
   };
+  releaseTriggerFiring: {
+    body: {
+      error: string;
+    };
+    answer: {
+      key: string;
+      by: "schedule" | "email" | "feed" | "manual" | "webhook" | "github" | "composio";
+      nominal_at: string;
+      status: "due" | "started" | "sent" | "skipped" | "failed" | "missed";
+      at: string;
+      run_id: string | null;
+      reason: string | null;
+      error: {
+        code: string;
+        message: string;
+      } | null;
+      count?: number;
+      attempts?: number;
+      retry_at?: string;
+      start_by?: string;
+      catch_up?: true;
+    };
+  };
   remoteCommandEvents: {
     body: {
       lease_token: string;
@@ -4869,9 +6756,123 @@ export interface operations {
       accepted: true;
     };
   };
+  resolveSourceSync: {
+    body: {
+      revision: string;
+      snapshot: string;
+    };
+    answer: {
+      agent: components["Agent"];
+      source: {
+        project_issues?: ({
+          run_id: string;
+          entry_id: number;
+          status: "pending" | "conflict" | "uncertain";
+          reason?: string;
+        } | {
+          run_id: string;
+          entry_id: null;
+          attempt_epoch: number;
+          status: "pending" | "conflict" | "uncertain";
+          reason?: string;
+        })[];
+        enabled: boolean;
+        moved: boolean;
+        state: "needs_connection" | "paused" | "syncing" | "needs_attention" | "ready" | "moved" | "conflict";
+        blockers: {
+          code: string;
+          message: string;
+          path?: string;
+        }[];
+        snapshot?: string;
+        current_snapshot?: string;
+        connection?: {
+          connector_id: string;
+          target_id: string;
+        };
+        files?: number;
+        bytes?: number;
+        skills?: number;
+        tools?: number;
+        tool_connections?: {
+          name: string;
+          ready: boolean;
+          selected?: string;
+          candidates: {
+            name: string;
+            auth: string;
+          }[];
+        }[];
+      };
+    };
+  };
   restoreLearningFile: {
     body: Record<string, never>;
     answer: never;
+  };
+  restoreSuggestion: {
+    body: never;
+    answer: {
+      id: string;
+      repo: string;
+      key: string;
+      status: "open" | "created" | "discarded";
+      title: string;
+      summary: string;
+      why: string;
+      impact: "high" | "medium" | "low";
+      evidence: {
+        path: string;
+        line: number;
+        quote: string;
+        url: string;
+      }[];
+      agent: {
+        name: string;
+        description: string;
+        inputs: {
+          name: string;
+          type: "string" | "number" | "integer" | "boolean";
+          description: string;
+          required: boolean;
+        }[];
+        output: {
+          name: string;
+          type: "string" | "number" | "integer" | "boolean" | "string_list";
+          description: string;
+          enum?: string[];
+        }[];
+        tools: ("web_search" | "web_fetch")[];
+        tier: "fast" | "balanced" | "strong";
+        instructions?: string;
+      };
+      integration: {
+        language: "typescript" | "javascript" | "python" | "other";
+        path: string;
+        call_site: {
+          path: string;
+          line: number;
+          note: string;
+          url: string;
+        };
+      };
+      scan: {
+        run_id: string;
+        commit: string | null;
+        at: string;
+      };
+      decided_at: string | null;
+      created: null | {
+        agent_id: string;
+        template_id: string;
+        branch: string | null;
+        pull_request: null | {
+          number: number;
+          url: string;
+        };
+        pull_error: string | null;
+      };
+    };
   };
   resumeRun: {
     body: never;
@@ -4884,6 +6885,75 @@ export interface operations {
   retireLearningFile: {
     body: never;
     answer: never;
+  };
+  reviewSourceProject: {
+    body: {
+      receipts: ({
+        run_id: string;
+        entry_id: number;
+      } | {
+        run_id: string;
+        entry_id: null;
+        attempt_epoch: number;
+      })[];
+    };
+    answer: {
+      project_issues?: ({
+        run_id: string;
+        entry_id: number;
+        status: "pending" | "conflict" | "uncertain";
+        reason?: string;
+      } | {
+        run_id: string;
+        entry_id: null;
+        attempt_epoch: number;
+        status: "pending" | "conflict" | "uncertain";
+        reason?: string;
+      })[];
+      enabled: boolean;
+      moved: boolean;
+      state: "needs_connection" | "paused" | "syncing" | "needs_attention" | "ready" | "moved" | "conflict";
+      blockers: {
+        code: string;
+        message: string;
+        path?: string;
+      }[];
+      snapshot?: string;
+      current_snapshot?: string;
+      connection?: {
+        connector_id: string;
+        target_id: string;
+      };
+      files?: number;
+      bytes?: number;
+      skills?: number;
+      tools?: number;
+      tool_connections?: {
+        name: string;
+        ready: boolean;
+        selected?: string;
+        candidates: {
+          name: string;
+          auth: string;
+        }[];
+      }[];
+    };
+  };
+  revokeApiKey: {
+    body: never;
+    answer: never;
+  };
+  revokeCliLearning: {
+    body: never;
+    answer: {
+      connection_id: string;
+      agent_id: string;
+      runtime: "codex" | "claude-code";
+      project: string;
+      active: boolean;
+      last_hook_at?: string;
+      last_run_id?: string;
+    };
   };
   revokeRemoteConnector: {
     body: never;
@@ -4899,6 +6969,7 @@ export interface operations {
           observe: true;
           native_execution: boolean;
           history_import: boolean;
+          config_sync: boolean;
         };
         targets: Record<string, unknown>[];
       };
@@ -4945,12 +7016,13 @@ export interface operations {
   };
   saveComposioServer: {
     body: {
-      api_key: string;
       toolkit: string;
       tools: string[];
       user_id?: string;
       auth_config_id?: string;
       price_usd?: number;
+      api_key?: string;
+      api_key_env?: "COMPOSIO_API_KEY" | "AGENTRUN_COMPOSIO_API_KEY";
     };
     answer: {
       server: {
@@ -4961,6 +7033,7 @@ export interface operations {
         auth: {
           type: "none" | "bearer" | "headers" | "oauth" | "github_app" | "per_run";
           headers?: string[];
+          api_key_env?: "COMPOSIO_API_KEY" | "AGENTRUN_COMPOSIO_API_KEY";
         };
         credential: "sealed" | "unreadable" | "expired" | null;
         oauth?: {
@@ -4976,6 +7049,7 @@ export interface operations {
           name: string;
           title?: string;
           description?: string;
+          resource?: "list" | "templates" | "read";
           input_schema: Record<string, unknown>;
           output_schema?: Record<string, unknown>;
           annotations?: Record<string, unknown>;
@@ -4994,6 +7068,11 @@ export interface operations {
         listed_at: string;
         updated_at: string;
         secret?: components["SecretMeta"];
+        composio_account?: {
+          state: "connected" | "pending" | "expired" | "none" | "unknown";
+          labels?: string[];
+          checked_at: string;
+        };
       };
       connect_url?: string;
       not_served?: string[];
@@ -5018,6 +7097,7 @@ export interface operations {
       required: string[];
       ready: boolean;
       runs_refused: string | null;
+      folder: "bind" | "archil" | "sync" | null;
       shell: "computer" | "local" | "none";
       host_tools: string[];
       why?: string;
@@ -5077,6 +7157,12 @@ export interface operations {
       password_unreadable: boolean;
     };
   };
+  saveHarnessKey: {
+    body: {
+      value: string;
+    };
+    answer: never;
+  };
   saveMcpServer: {
     body: {
       url: string;
@@ -5096,6 +7182,7 @@ export interface operations {
       auth: {
         type: "none" | "bearer" | "headers" | "oauth" | "github_app" | "per_run";
         headers?: string[];
+        api_key_env?: "COMPOSIO_API_KEY" | "AGENTRUN_COMPOSIO_API_KEY";
       };
       credential: "sealed" | "unreadable" | "expired" | null;
       oauth?: {
@@ -5111,6 +7198,7 @@ export interface operations {
         name: string;
         title?: string;
         description?: string;
+        resource?: "list" | "templates" | "read";
         input_schema: Record<string, unknown>;
         output_schema?: Record<string, unknown>;
         annotations?: Record<string, unknown>;
@@ -5129,6 +7217,11 @@ export interface operations {
       listed_at: string;
       updated_at: string;
       secret?: components["SecretMeta"];
+      composio_account?: {
+        state: "connected" | "pending" | "expired" | "none" | "unknown";
+        labels?: string[];
+        checked_at: string;
+      };
       composio?: {
         removed: boolean;
         note: string;
@@ -5235,6 +7328,38 @@ export interface operations {
       note: string;
     };
   };
+  scanForSuggestions: {
+    body: {
+      repo: string;
+      start?: "host";
+      run_id?: string;
+      scan?: string;
+    };
+    answer: {
+      repo: string;
+      run_id: string;
+      agent_id: string;
+      status: "running";
+      already_running: boolean;
+    } | {
+      repo: string;
+      agent_id: string;
+      input: {
+        content: string;
+      };
+      scan: string;
+      status: "starting";
+    } | {
+      repo: string;
+      status: "released";
+    } | {
+      repo: string;
+      run_id: string;
+      agent_id: string;
+      status: "running";
+      already_running: boolean;
+    };
+  };
   sdkRunEvents: {
     body: {
       sequence: number;
@@ -5255,6 +7380,7 @@ export interface operations {
           tool: string;
           unmarked?: true;
         };
+        fresh_reads?: number;
       } | {
         type: "tool";
         id: string;
@@ -5279,12 +7405,102 @@ export interface operations {
     };
     answer: components["Agent"];
   };
+  setSourceSync: {
+    body: {
+      enabled: boolean;
+    };
+    answer: {
+      project_issues?: ({
+        run_id: string;
+        entry_id: number;
+        status: "pending" | "conflict" | "uncertain";
+        reason?: string;
+      } | {
+        run_id: string;
+        entry_id: null;
+        attempt_epoch: number;
+        status: "pending" | "conflict" | "uncertain";
+        reason?: string;
+      })[];
+      enabled: boolean;
+      moved: boolean;
+      state: "needs_connection" | "paused" | "syncing" | "needs_attention" | "ready" | "moved" | "conflict";
+      blockers: {
+        code: string;
+        message: string;
+        path?: string;
+      }[];
+      snapshot?: string;
+      current_snapshot?: string;
+      connection?: {
+        connector_id: string;
+        target_id: string;
+      };
+      files?: number;
+      bytes?: number;
+      skills?: number;
+      tools?: number;
+      tool_connections?: {
+        name: string;
+        ready: boolean;
+        selected?: string;
+        candidates: {
+          name: string;
+          auth: string;
+        }[];
+      }[];
+    };
+  };
   signOutChatGPT: {
     body: never;
     answer: {
       revoked: boolean;
       message?: string;
     };
+  };
+  signOutClaudeLogin: {
+    body: never;
+    answer: {
+      confirmed: boolean;
+      message?: string;
+      login: {
+        state: "off" | "other_machine" | "refused" | "signed_in" | "signed_out" | "no_cli" | "unknown";
+        place: "agentrun" | "machine";
+        command: string;
+        can_start: boolean;
+        start_off?: string;
+        refused?: string;
+        account?: {
+          method?: string;
+          email?: string;
+          organization?: string;
+          plan?: string;
+        };
+        folder: string;
+        machine: {
+          folder: string;
+          source: "CLAUDE_CONFIG_DIR" | "default";
+          credentials?: string;
+        };
+        sign_in?: {
+          state: "waiting" | "signed_in" | "timed_out" | "failed" | "not_started";
+          started_at: string;
+          ended_at?: string;
+          limit_ms: number;
+          exit_code?: number;
+          signal?: string;
+          error?: string;
+        };
+      };
+    };
+  };
+  sourceSyncFailure: {
+    body: {
+      generation: string;
+      sequence: number;
+      code: "unsupported_platform" | "source_changed" | "source_unavailable" | "snapshot_too_large";
+    };
+    answer: Record<string, unknown>;
   };
   startChatGPTSignIn: {
     body: never;
@@ -5296,16 +7512,68 @@ export interface operations {
   startClaudeLogin: {
     body: never;
     answer: {
-      state: "off" | "other_machine" | "signed_in" | "signed_out" | "no_cli" | "unknown";
+      state: "off" | "other_machine" | "refused" | "signed_in" | "signed_out" | "no_cli" | "unknown";
       place: "agentrun" | "machine";
       command: string;
       can_start: boolean;
+      start_off?: string;
       refused?: string;
       account?: {
         method?: string;
         email?: string;
         organization?: string;
         plan?: string;
+      };
+      folder: string;
+      machine: {
+        folder: string;
+        source: "CLAUDE_CONFIG_DIR" | "default";
+        credentials?: string;
+      };
+      sign_in?: {
+        state: "waiting" | "signed_in" | "timed_out" | "failed" | "not_started";
+        started_at: string;
+        ended_at?: string;
+        limit_ms: number;
+        exit_code?: number;
+        signal?: string;
+        error?: string;
+      };
+    };
+  };
+  startCliLearningRun: {
+    body: {
+      session_id: string;
+      turn_id: string;
+      input: string;
+      instructions: string;
+      policy_complete: boolean;
+      model?: string;
+    };
+    answer: {
+      run_id: string;
+      agent_id: string;
+      console_url: string;
+      token: string;
+      learning: {
+        enabled: boolean;
+        revision: string | null;
+        context: string;
+        workflows: {
+          name: string;
+          workflow: string;
+          description: string;
+        }[];
+        check?: {
+          id: string;
+          revision: string;
+          digest: string;
+          workflow: {
+            name: string;
+            workflow: string;
+            description: string;
+          };
+        };
       };
     };
   };
@@ -5353,6 +7621,18 @@ export interface operations {
         price_usd?: number;
       }[];
       workflow_adapters?: ("runNode" | "runJudge")[];
+      started_at?: string;
+      title?: string;
+      labels?: Record<string, string>;
+    } | {
+      runtime: "external";
+      platform: string;
+      input: string;
+      instructions: string;
+      model?: string;
+      started_at?: string;
+      title?: string;
+      labels?: Record<string, string>;
     };
     answer: {
       run_id: string;
@@ -5490,16 +7770,32 @@ export interface operations {
   turnOffClaudeLogin: {
     body: never;
     answer: {
-      state: "off" | "other_machine" | "signed_in" | "signed_out" | "no_cli" | "unknown";
+      state: "off" | "other_machine" | "refused" | "signed_in" | "signed_out" | "no_cli" | "unknown";
       place: "agentrun" | "machine";
       command: string;
       can_start: boolean;
+      start_off?: string;
       refused?: string;
       account?: {
         method?: string;
         email?: string;
         organization?: string;
         plan?: string;
+      };
+      folder: string;
+      machine: {
+        folder: string;
+        source: "CLAUDE_CONFIG_DIR" | "default";
+        credentials?: string;
+      };
+      sign_in?: {
+        state: "waiting" | "signed_in" | "timed_out" | "failed" | "not_started";
+        started_at: string;
+        ended_at?: string;
+        limit_ms: number;
+        exit_code?: number;
+        signal?: string;
+        error?: string;
       };
     };
   };
@@ -5509,16 +7805,32 @@ export interface operations {
       only_me: true;
     };
     answer: {
-      state: "off" | "other_machine" | "signed_in" | "signed_out" | "no_cli" | "unknown";
+      state: "off" | "other_machine" | "refused" | "signed_in" | "signed_out" | "no_cli" | "unknown";
       place: "agentrun" | "machine";
       command: string;
       can_start: boolean;
+      start_off?: string;
       refused?: string;
       account?: {
         method?: string;
         email?: string;
         organization?: string;
         plan?: string;
+      };
+      folder: string;
+      machine: {
+        folder: string;
+        source: "CLAUDE_CONFIG_DIR" | "default";
+        credentials?: string;
+      };
+      sign_in?: {
+        state: "waiting" | "signed_in" | "timed_out" | "failed" | "not_started";
+        started_at: string;
+        ended_at?: string;
+        limit_ms: number;
+        exit_code?: number;
+        signal?: string;
+        error?: string;
       };
     };
   };
@@ -5831,6 +8143,7 @@ export interface operations {
         count?: number;
         attempts?: number;
         retry_at?: string;
+        start_by?: string;
         catch_up?: true;
       } | null;
       last_check?: {
