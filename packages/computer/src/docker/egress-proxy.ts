@@ -331,22 +331,29 @@ export async function startEgressProxy(options: EgressProxyOptions): Promise<Egr
 		let gone = false;
 		res.once("close", () => (gone = true));
 		void (async () => {
-			if (req.headers[TARGET_HOST] !== undefined) return refuse(res, { status: 400, reason: "pinned target requires CONNECT", socks: 1 });
 			if (req.headers[RESOLVE_VERSION] !== undefined || req.headers[RESOLVE_TARGET] !== undefined) {
 				const requested = req.headers[RESOLVE_TARGET];
 				const target = typeof requested === "string" ? /^([^:]+):(\d{1,5})$/.exec(requested) : null;
 				const name = target?.[1] ?? "", port = Number(target?.[2]);
+				const validName = name.length <= 253 && DNS_HOST.test(name) && addressBytes(name) === undefined;
+				const validPort = port >= 1 && port <= 65535;
+				const host = validName ? name.toLowerCase().replace(/\.$/, "") : "-";
+				const decision = (reason: string, address = "-") => log(`egress resolve host=${hostOf(host)} port=${validPort ? port : 0} ip=${address} class=${reason}`);
+				const refused = (refusal: Refusal, address = "-") => {
+					decision(refusal.reason, address);
+					return refuse(res, refusal);
+				};
+				if (req.headers[TARGET_HOST] !== undefined) return refused({ status: 400, reason: "pinned target requires CONNECT", socks: 1 });
 				if (req.method !== "OPTIONS" || req.url !== "*" || req.headers[RESOLVE_VERSION] !== "1" || headerCount(req, RESOLVE_VERSION) !== 1 || headerCount(req, RESOLVE_TARGET) !== 1 ||
 					req.headers["transfer-encoding"] !== undefined || (req.headers["content-length"] !== undefined && req.headers["content-length"] !== "0") ||
-					name.length > 253 || !DNS_HOST.test(name) || addressBytes(name) !== undefined || !(port >= 1 && port <= 65535)) {
-					return refuse(res, { status: 400, reason: "invalid resolution request", socks: 1 });
+					!validName || !validPort) {
+					return refused({ status: 400, reason: "invalid resolution request", socks: 1 });
 				}
-				const host = name.toLowerCase().replace(/\.$/, "");
 				const unlisted = offList(host, port);
-				if (unlisted) return refuse(res, unlisted);
+				if (unlisted) return refused(unlisted);
 				// A resolution consumes the same bounded request budget and an in-flight slot, without opening a target socket.
 				const full = admit();
-				if (full) return refuse(res, full);
+				if (full) return refused(full);
 				try {
 					const answer = await new Promise<Awaited<ReturnType<typeof resolve>>>((done) => {
 						const finish = (value: Awaited<ReturnType<typeof resolve>>) => {
@@ -362,17 +369,19 @@ export async function startEgressProxy(options: EgressProxyOptions): Promise<Egr
 						else void resolve(host).then(finish, stopped);
 					});
 					if (gone) {
-						log(`egress resolve host=${hostOf(host)} port=${port} ip=- class=resolution cancelled`);
+						decision("resolution cancelled");
 						return;
 					}
-					if ("refused" in answer) return refuse(res, answer.refused);
-					if (answer.addresses.length > MAX_RESOLVED_ADDRESSES) return refuse(res, { status: 502, reason: "too many DNS answers", socks: 4 });
+					if ("refused" in answer) return refused(answer.refused, answer.address);
+					if (answer.addresses.length > MAX_RESOLVED_ADDRESSES) return refused({ status: 502, reason: "too many DNS answers", socks: 4 });
 					const body = JSON.stringify({ version: 1, addresses: answer.addresses });
+					decision("ok", answer.addresses.join(","));
 					res.writeHead(200, { [RESOLVE_VERSION]: "1", "content-type": "application/json", "content-length": Buffer.byteLength(body), connection: "close" });
 					res.end(body);
 				} finally { open--; }
 				return;
 			}
+			if (req.headers[TARGET_HOST] !== undefined) return refuse(res, { status: 400, reason: "pinned target requires CONNECT", socks: 1 });
 			let url: URL;
 			try {
 				url = new URL(req.url ?? "");
