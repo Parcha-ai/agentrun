@@ -631,7 +631,7 @@ export type RunError = {
   retryable: boolean;
   next_action?: NextAction;
   details?: {
-    reason: "server_lost_at_launch" | "server_lost_at_setup";
+    reason: "server_lost_at_launch" | "server_lost_at_setup" | "capacity" | "output_limit";
   };
   limit?: "usd" | "requests";
 };

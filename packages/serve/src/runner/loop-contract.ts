@@ -18,6 +18,10 @@ export type { AlsoRow, Claim, Command, Journal };
 export const cutAtLimit = (tokens?: number): string =>
   `the model stopped at its output limit${tokens !== undefined && Number.isSafeInteger(tokens) && tokens > 0 ? ` (${tokens} tokens)` : ""} before finishing its answer`;
 
+/** Why a run failed, kept on its end (EndData.stop) and served as its error's `details.reason`: the answer it would end on
+ *  was cut at the model's output limit (loop.ts cutOf `limit`), read from the answer's stop, never from the words. */
+export const OUTPUT_LIMIT = "output_limit";
+
 /** Why a run ends failed when the answer it would end on was cut at the output its cap limited it to (a CLI's turn_end
  *  capCut): the cap stopped it, not the model, so the words name the cap and the least cap that lets it finish. */
 export const cutByCap = (cut: { capUsd: number; raiseToUsd: number }, tokens?: number): string =>
