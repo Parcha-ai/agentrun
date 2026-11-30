@@ -11,6 +11,9 @@ export const MARITIME = defineProvider({
 	label: "Maritime",
 	keys: [{ name: "MARITIME_API_KEY", option: "apiKey", required: true }],
 	metered: true,
+	// Its create answers the size the vendor runs the VM at (resources: S SandboxData's vcpu and memoryMib), which its
+	// time is priced by.
+	sized: true,
 	// Its machines dial the server: Maritime's commands take no live stdin, so nothing reaches into one.
 	connect: "dial",
 	// None: a machine that dials takes no Archil mount (mountsOf).
