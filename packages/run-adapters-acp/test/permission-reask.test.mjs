@@ -4,8 +4,11 @@ import { readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { test as nodeTest } from 'node:test';
 import { memorySessionStore } from '@parcha/agentrun-kernel/testing';
+import { openDrive } from '@parcha/agentrun-kernel/kernel';
+import { NativeJournal, placeSubmissions } from '@parcha/agentrun-kernel/process';
 import * as acp from '@parcha/agentrun-harness-acp';
-import { fakeEvents, fakeRecipe, openSession, scratch, streamRecords, transcript, until } from './helpers.mjs';
+import { orderedRequestGate } from '../dist/harness.js';
+import { fakeEvents, fakeRecipe, openSession, scratch, streamRecords, tool, transcript, until } from './helpers.mjs';
 
 const test = (name, fn) => nodeTest(name, { timeout: 60_000 }, fn);
 const lines = (file) => {
@@ -232,4 +235,197 @@ test('an allow-once is used once: the same request from a later agent process as
   assert.deepEqual(lines(nativeLog), ['Run ls'], 'ls ran once, on its one allow');
   assert.equal(asked.length, 2, 'the gate was asked about the second ls');
   assert.notEqual(asked[1].callId, asked[0].callId, 'under a call of its own');
+});
+
+/** A committed journal made by the real batch writer, before an adapter resumes it. */
+async function parkedJournal(store) {
+  const drive = await openDrive({ writer: await store.open('s1'), signal: new AbortController().signal });
+  await drive.submit({ id: 'turn-one', kind: 'prompt', text: 'read the approved files' });
+  await placeSubmissions(drive, drive.pending());
+  return { drive, journal: new NativeJournal(drive) };
+}
+
+const nativeAsk = (callId) => ({ type: 'asked', callId, kind: 'read', title: callId, input: { path: callId } });
+const hostAsk = (callId) => ({ type: 'seen', callId, tool: 'lookup', args: { q: callId } });
+
+for (const history of ['ordered-batch', 'legacy-separated', 'stale-legacy-batch']) {
+  test(`mixed sibling recovery follows gate order with ${history}`, async (t) => {
+    const store = memorySessionStore();
+    const { drive, journal } = await parkedJournal(store);
+    if (history === 'stale-legacy-batch') {
+      journal.append('acp.permission', nativeAsk('old-a'));
+      journal.append('acp.call', hostAsk('old-b'));
+      journal.append('acp.permission', nativeAsk('old-c'));
+      await journal.flush();
+      journal.message({ type: 'turn', status: 'failed', error: 'previous turn ended' });
+      await journal.flush();
+      await drive.submit({ id: 'turn-two', kind: 'prompt', text: 'read the next approved files' });
+      await placeSubmissions(drive, drive.pending());
+    }
+    // Synchronous appends share one actual batch: its native stream contains A/C, its host stream B.
+    for (const [kind, callId] of [['permission', 'A'], ['call', 'B'], ['permission', 'C']]) {
+      journal.append(`acp.${kind}`, kind === 'permission' ? nativeAsk(callId) : hostAsk(callId));
+      if (history === 'legacy-separated') await journal.flush();
+      else journal.append('acp.request', { kind, callId });
+    }
+    await journal.flush();
+    const gates = [], effects = [];
+    const recipe = fakeRecipe(scratch(), { script: [{ say: 'done' }] });
+    const next = await openSession(t, recipe, { store, tools: [tool('lookup', args => (effects.push(args.q), 'found'))], gate: async call => {
+      gates.push(call.callId);
+      return call.callId === 'C' ? PARK : 'allow';
+    } });
+    const recovering = next.session.recover().catch(() => undefined);
+    await until(() => gates.includes('C'), 'the last sibling to reach its gate');
+    next.stop(new Error('the last sibling still needs a decision'));
+    await recovering;
+    assert.deepEqual(gates, ['A', 'B', 'C'], 'the host sibling is not hidden behind a later native ask');
+    assert.deepEqual(effects, ['B'], 'the approved host sibling runs exactly once before the later park');
+    assert.deepEqual(fakeEvents(recipe), [], 'recovery settles approvals before starting any native process');
+  });
+}
+
+test('a legacy mixed batch without recoverable sibling order ends before any gate, effect or model', async (t) => {
+  const store = memorySessionStore();
+  const { journal } = await parkedJournal(store);
+  journal.append('acp.permission', nativeAsk('A'));
+  journal.append('acp.call', hostAsk('B'));
+  journal.append('acp.permission', nativeAsk('C'));
+  await journal.flush();
+  const gates = [], effects = [];
+  const recipe = fakeRecipe(scratch(), { script: [{ say: 'done' }] });
+  const next = await openSession(t, recipe, { store, tools: [tool('lookup', args => (effects.push(args.q), 'found'))], gate: async call => (gates.push(call.callId), 'allow') });
+  await next.session.recover();
+  const end = await next.session.turnEnd();
+  assert.equal(end.status, 'failed');
+  assert.match(end.error, /^ACP_RECOVERY_ORDER: /);
+  assert.deepEqual(gates, []);
+  assert.deepEqual(effects, []);
+  assert.deepEqual(fakeEvents(recipe), []);
+  await assert.rejects(next.session.recover(), /there is no turn to recover/);
+  assert.deepEqual(gates, [], 'a stale replay of the ended legacy turn cannot re-open its approvals');
+  assert.deepEqual(effects, []);
+});
+
+test('settling the final native reask ends recovery before a later approved host effect', async (t) => {
+  const store = memorySessionStore();
+  const { journal } = await parkedJournal(store);
+  journal.append('acp.permission', nativeAsk('original'));
+  journal.append('acp.permission', { type: 'answered', callId: 'original', answer: 'allow', settled: true, turn: 'turn-one' });
+  for (let n = 1; n <= REASK_LIMIT; n++) {
+    const callId = `replacement-${n}`;
+    journal.append('acp.permission', nativeAsk(callId));
+    journal.append('acp.permission', { type: 'reasked', callId, instead: 'original', turn: 'turn-one' });
+    journal.append('acp.request', { kind: 'permission', callId });
+    if (n < REASK_LIMIT) journal.append('acp.permission', { type: 'answered', callId, answer: 'allow', settled: true, turn: 'turn-one' });
+  }
+  await journal.flush();
+  journal.append('acp.call', hostAsk('later-host'));
+  journal.append('acp.request', { kind: 'call', callId: 'later-host' });
+  await journal.flush();
+  const gates = [], effects = [];
+  const recipe = fakeRecipe(scratch(), { script: [{ say: 'done' }] });
+  const next = await openSession(t, recipe, { store, tools: [tool('lookup', args => (effects.push(args.q), 'found'))], gate: async call => (gates.push(call.callId), 'allow') });
+  await next.session.recover();
+  const end = await next.session.turnEnd();
+  assert.equal(end.status, 'failed');
+  assert.match(end.error, /^ACP_REASK_LIMIT: /);
+  assert.deepEqual(gates, [`replacement-${REASK_LIMIT}`], 'the terminal native decision stops recovery immediately');
+  assert.deepEqual(effects, []);
+  assert.deepEqual(fakeEvents(recipe), []);
+});
+
+
+test('an ordered turn recovers published native gates before a host call that only reached the mutex queue', async (t) => {
+  const store = memorySessionStore();
+  const { journal } = await parkedJournal(store);
+  journal.append('acp.request', { kind: 'begin', turn: 'turn-one' });
+  journal.append('acp.call', hostAsk('queued-host'));
+  journal.append('acp.permission', nativeAsk('published-native'));
+  journal.append('acp.request', { kind: 'permission', callId: 'published-native' });
+  await journal.flush();
+  const gates = [], effects = [];
+  const recipe = fakeRecipe(scratch(), { script: [{ say: 'done' }] });
+  const tools = [tool('lookup', args => (effects.push(args.q), 'found'))];
+  const first = await openSession(t, recipe, { store, tools, gate: async call => (gates.push(call.callId), PARK) });
+  const recovering = first.session.recover().catch(() => undefined);
+  await until(() => gates.length > 0, 'the published gate to be asked again');
+  first.stop(new Error('the person has not answered'));
+  await recovering;
+  await first.session.close();
+  assert.deepEqual(gates, ['published-native']);
+  assert.deepEqual(effects, []);
+  assert.deepEqual(fakeEvents(recipe), []);
+  const second = await openSession(t, recipe, { store, tools, gate: async call => (gates.push(call.callId), 'allow') });
+  await second.session.recover();
+  assert.equal((await second.session.turnEnd()).status, 'completed');
+  assert.deepEqual(gates, ['published-native', 'published-native', 'queued-host'], 'the saved recovery order survives another park');
+  assert.deepEqual(effects, ['queued-host']);
+});
+
+
+for (const kinds of [['permission', 'call'], ['call', 'permission']]) {
+  for (const cancel of [false, true]) test(`raw gate publication keeps ${kinds.join(' then ')} order${cancel ? ' and cancels queued publication' : ' without waiting for a parked decision'}`, async () => {
+    const store = memorySessionStore();
+    const { journal } = await parkedJournal(store);
+    const stop = new AbortController(), firstEntered = Promise.withResolvers(), release = Promise.withResolvers();
+    const published = [], entered = [];
+    const raw = orderedRequestGate(journal, async call => {
+      entered.push(call.callId);
+      if (call.callId === 'first') { firstEntered.resolve(); await release.promise; }
+      published.push(call.callId);
+      return PARK;
+    }, stop.signal);
+    const first = raw(kinds[0], { callId: 'first', tool: 'read', args: {} });
+    const second = raw(kinds[1], { callId: 'second', tool: 'read', args: {} });
+    const settled = Promise.allSettled([first, second]);
+    await firstEntered.promise;
+    await journal.flush();
+    await new Promise(resolve => setImmediate(resolve));
+    const before = [...entered];
+    if (cancel) stop.abort(new Error('the drive stopped'));
+    else release.resolve();
+    const outcomes = await settled;
+    release.resolve();
+    assert.deepEqual(before, ['first'], 'a later asynchronous gate cannot publish ahead of its predecessor');
+    if (cancel) {
+      assert.deepEqual(outcomes.map(outcome => outcome.status), ['rejected', 'rejected'], 'cancellation drains the queue without waiting for the in-flight gate answer');
+      assert.deepEqual(entered, ['first'], 'a queued gate cannot publish after cancellation');
+      assert.deepEqual((await streamRecords(store, 'acp.request')).map(record => record.callId), ['first'], 'the aborted queued request is not recorded as published');
+    } else {
+      assert.deepEqual(published, ['first', 'second']);
+      assert.deepEqual(outcomes.map(outcome => outcome.value), [PARK, PARK], 'parked decisions are not awaited inside the queue');
+      assert.deepEqual((await streamRecords(store, 'acp.request')).map(record => record.callId), published);
+    }
+  });
+}
+
+
+test('own-request aborts return promptly without releasing an in-flight publication ahead of live siblings', async () => {
+  const store = memorySessionStore();
+  const { journal } = await parkedJournal(store);
+  const firstStop = new AbortController(), secondStop = new AbortController();
+  const firstEntered = Promise.withResolvers(), release = Promise.withResolvers();
+  const entered = [], published = [];
+  const raw = orderedRequestGate(journal, async call => {
+    entered.push(call.callId);
+    if (call.callId === 'first') { firstEntered.resolve(); await release.promise; }
+    published.push(call.callId);
+    return PARK;
+  }, new AbortController().signal);
+  const first = raw('permission', { callId: 'first', tool: 'read', args: {} }, firstStop.signal);
+  const second = raw('call', { callId: 'aborted-queued', tool: 'read', args: {} }, secondStop.signal);
+  const third = raw('permission', { callId: 'live-sibling', tool: 'read', args: {} });
+  const cancelled = Promise.allSettled([first, second]);
+  await firstEntered.promise;
+  firstStop.abort(new Error('the first connection closed'));
+  secondStop.abort(new Error('the queued request was withdrawn'));
+  assert.deepEqual((await cancelled).map(outcome => outcome.status), ['rejected', 'rejected']);
+  await new Promise(resolve => setImmediate(resolve));
+  const before = [...entered];
+  release.resolve();
+  assert.deepEqual(await third, PARK);
+  assert.deepEqual(before, ['first'], 'request cancellation cannot let another publication overtake the actual in-flight gate');
+  assert.deepEqual(published, ['first', 'live-sibling']);
+  assert.deepEqual((await streamRecords(store, 'acp.request')).map(record => record.callId), published, 'the withdrawn queued call never reaches the journal or gate');
 });

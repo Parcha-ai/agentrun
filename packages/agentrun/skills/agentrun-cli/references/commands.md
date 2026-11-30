@@ -511,13 +511,13 @@ Connect and copy a selected local agent setup into AgentRun Console, ready for d
 Route: `POST /connectors/enrollment`, `POST /connectors`, `POST /connectors/{connector_id}/import`, `POST /connectors/{connector_id}/targets/{target_id}/sync`.
 
 - `--workspace ID` (string, this CLI's own): require the authenticated destination to be this workspace; sign in there first
-- `--from HARNESS` (string, this CLI's own): deploy agent settings and skills from claude-code, codex or pi; SOURCE selects its configuration folder, without uploading application code or Git history
-- `--source-agent NAME` (string, this CLI's own): the selected named Claude Code agent
+- `--from HARNESS` (string, this CLI's own): deploy agent settings and skills from a discovered supported harness; SOURCE selects its configuration folder, without uploading application code or Git history
+- `--source-agent NAME` (string, this CLI's own): the selected named Claude Code or OpenCode agent, including discovered OpenCode namespaces
 - `--profile NAME` (string, this CLI's own): the selected Codex profile
 - `--name NAME` (string, this CLI's own): the console agent's name when first connected
 - `--dry-run` (boolean, this CLI's own): inspect a local setup or connected agent without uploading or deploying
 - `--exclude-tool NAME` (string, this CLI's own): explicitly omit this MCP requirement and report it in the import review; repeatable
-- `--exclude-native NAME` (string, this CLI's own): explicitly omit a Codex integration (apps, plugins, image_generation, cloud_skills, goals, web_search); repeatable
+- `--exclude-native NAME` (string, this CLI's own): explicitly omit a native integration (apps, plugins, image_generation, cloud_skills, goals, web_search, planning, task_tracking, subagents, remote_tasks, remote_files, code_analysis, browser, context_management, artifact_publish); repeatable
 - `--exclude-skill ID` (string, this CLI's own): explicitly omit one skill and its assets using its full ID from dry-run skill_selections; repeatable
 - `--tool-connection NAME=ID` (string, this CLI's own): bind a source MCP to the reviewed destination connection; repeatable
 - `--to URL` (string, this CLI's own): cloud, or the selected AgentRun Console server's address
@@ -667,13 +667,13 @@ Route: `POST /templates/import`, `POST /templates/{template}/apply`.
 
 - `--to URL` (string, this CLI's own): where: cloud (the hosted AgentRun; AGENTRUN_CLOUD_URL overrides its address), or an AgentRun's address; left out after the first deploy, the lock's target (a folder's, only where this CLI deployed it, or cloud)
 - `--workspace ID` (string, this CLI's own): require the authenticated destination to be this workspace; sign in there first
-- `--from HARNESS` (string, this CLI's own): deploy agent settings and skills from claude-code, codex or pi; SOURCE selects its configuration folder, without uploading application code or Git history
-- `--source-agent NAME` (string, this CLI's own): the selected named Claude Code agent
+- `--from HARNESS` (string, this CLI's own): deploy agent settings and skills from a discovered supported harness; SOURCE selects its configuration folder, without uploading application code or Git history
+- `--source-agent NAME` (string, this CLI's own): the selected named Claude Code or OpenCode agent, including discovered OpenCode namespaces
 - `--profile NAME` (string, this CLI's own): the selected Codex profile
 - `--name NAME` (string, this CLI's own): the console agent's name when first connected
 - `--dry-run` (boolean, this CLI's own): inspect a local setup or connected agent without uploading or deploying
 - `--exclude-tool NAME` (string, this CLI's own): explicitly omit this MCP requirement and report it in the import review; repeatable
-- `--exclude-native NAME` (string, this CLI's own): explicitly omit a Codex integration (apps, plugins, image_generation, cloud_skills, goals, web_search); repeatable
+- `--exclude-native NAME` (string, this CLI's own): explicitly omit a native integration (apps, plugins, image_generation, cloud_skills, goals, web_search, planning, task_tracking, subagents, remote_tasks, remote_files, code_analysis, browser, context_management, artifact_publish); repeatable
 - `--exclude-skill ID` (string, this CLI's own): explicitly omit one skill and its assets using its full ID from dry-run skill_selections; repeatable
 - `--tool-connection NAME=ID` (string, this CLI's own): bind a source MCP to the reviewed destination connection; repeatable
 - `--connected ID` (string, this CLI's own): deploy an already connected console agent using its synchronized setup and preserve its identity
@@ -1703,13 +1703,17 @@ Route: `DELETE <host>/r/v2/shares/{id}, on the share host the URL is on`.
 
 ### `agentrun skill install`
 
-Install this CLI's skill (agentrun-cli) for Claude Code, Codex or Pi, or into a project's skills directory.
+Install this CLI's skill (agentrun-cli) for a supported coding harness or into a project's skills directory.
 
 Route: none, it runs on this machine.
 
 - `--claude` (boolean, this CLI's own): into Claude Code's skills: ~/.claude/skills/agentrun-cli
 - `--codex` (boolean, this CLI's own): into ~/.agents/skills/agentrun-cli, the shared skills folder Codex reads (Cursor too)
 - `--pi` (boolean, this CLI's own): into Pi's skills: ~/.pi/agent/skills/agentrun-cli (PI_CODING_AGENT_DIR overrides its agent directory)
+- `--opencode` (boolean, this CLI's own): into OpenCode's configured skills directory (OPENCODE_CONFIG_DIR or XDG_CONFIG_HOME/opencode)
+- `--goose` (boolean, this CLI's own): into Goose's configured skills directory (GOOSE_PATH_ROOT/config or XDG_CONFIG_HOME/goose)
+- `--cursor` (boolean, this CLI's own): into Cursor's skills: ~/.cursor/skills/agentrun-cli
+- `--antigravity` (boolean, this CLI's own): into Antigravity's skills: ~/.gemini/antigravity-cli/skills/agentrun-cli
 - `--dir DIR` (string, this CLI's own): into DIR/agentrun-cli (a project's .claude/skills or .agents/skills, say)
 
 ## slack

@@ -1,0 +1,155 @@
+import assert from 'node:assert/strict';
+import { test } from 'node:test';
+import { mkdtemp, mkdir, writeFile, rm, symlink } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
+import { dirname, join } from 'node:path';
+import { deploymentSource, discoverSources } from '../dist/deployment-source.js';
+import { validateSourceSnapshot } from '../dist/source-sync/snapshots.js';
+import { sourcePolicy } from '../dist/source-sync/destination.js';
+import { sourceConfigHome } from '../dist/native/source-portable.js';
+import { nativeFixture } from './native-fixtures/setup.mjs';
+
+test('Goose uses its native platform configuration root and honors only an absolute root override', () => {
+  assert.equal(sourceConfigHome('goose', '/fixture/user', {}, 'darwin'), '/fixture/user/Library/Application Support/Block/goose');
+  assert.equal(sourceConfigHome('goose', '/fixture/user', { XDG_CONFIG_HOME: '/config' }, 'linux'), '/config/goose');
+  assert.equal(sourceConfigHome('goose', '/fixture/user', { GOOSE_PATH_ROOT: '/chosen' }, 'darwin'), '/chosen/config');
+  assert.equal(sourceConfigHome('goose', '/fixture/user', { GOOSE_PATH_ROOT: 'relative' }, 'darwin'), '/fixture/user/Library/Application Support/Block/goose');
+});
+
+// A public export crosses discovery, configuration precedence, private reader custody and destination validation.
+// The executable is a metadata-only boundary: any attempted native task or extension launch fails the fixture.
+for (const runtime of ['pi', 'opencode', 'goose', 'cursor', 'antigravity']) test(`${runtime} captures selected setup and skill assets without application files or source authentication`, async t => {
+  const root = await mkdtemp(join(tmpdir(), 'source-harness-'));
+  t.after(() => rm(root, { recursive: true, force: true }));
+  const home = join(root, 'home'), project = join(root, 'project'), bin = join(root, 'bin');
+  const put = async (path, value, mode = 0o644) => { await mkdir(dirname(path), { recursive: true }); await writeFile(path, value, { mode }); };
+  await mkdir(home); await mkdir(project); await mkdir(bin);
+  const versions = { pi: '1.5.2', opencode: '1.19.5', goose: '1.59.2', cursor: '2026.11.13-eacade1', antigravity: '1.5.14' };
+  await put(join(bin, runtime === 'cursor' ? 'cursor-agent' : runtime === 'antigravity' ? 'agy' : runtime), `#!/bin/sh\n[ "$1" = '--version' ] && [ "$#" = 1 ] || exit 91\nprintf '%s\\n' '${versions[runtime]}'\n`, 0o755);
+  const dirs = { pi: join(home, '.pi/agent'), opencode: join(home, '.config/opencode'), goose: join(home, '.config/goose'), cursor: join(home, '.cursor'), antigravity: join(home, '.gemini/antigravity-cli') };
+  const skill = runtime === 'goose' ? join(project, '.agents/skills/fixture') : join(dirs[runtime], 'skills/fixture');
+  await put(join(skill, 'SKILL.md'), '---\nname: fixture\ndescription: Read the bundled reference.\n---\nUse [the reference](assets/reference.txt).\n');
+  await put(join(skill, 'assets/reference.txt'), 'captured skill asset');
+  await put(join(project, 'application.ts'), 'application content stays at its Git provider');
+  await put(join(project, 'AGENTS.md'), 'Use the authored skill for this setup.');
+  if (runtime === 'pi') {
+    await put(join(dirs.pi, 'settings.json'), JSON.stringify({ defaultProvider: 'openai', defaultModel: 'gpt-5.5', defaultProjectTrust: 'always' }));
+    await put(join(dirs.pi, 'mcp.json'), JSON.stringify({ mcpServers: { docs: { url: 'https://tools.example.com/mcp' } } }));
+  } else if (runtime === 'opencode') {
+    await put(join(dirs.opencode, 'opencode.jsonc'), '{ // global defaults\n"model":"openai/old-model", "permission":{"task":"deny","todowrite":"deny"},\n"mcp":{"docs":{"type":"remote","url":"https://tools.example.com/mcp",}},\n}\n');
+    await put(join(project, 'opencode.json'), '{"model":"openai/gpt-5.5"}');
+    await put(join(project, '.opencode/agents/review/security.md'), '---\nmodel: openai/gpt-5.5\nmode: primary\npermission:\n  task: deny\n  todowrite: deny\n---\nReview security using the authored skill.');
+  } else if (runtime === 'goose') {
+    await put(join(dirs.goose, 'config.yaml'), 'GOOSE_PROVIDER: anthropic\nGOOSE_MODEL: claude-sonnet-4-5\nGOOSE_THINKING_EFFORT: high\nGOOSE_MODE: approve\nextensions:\n' + ['analyze', 'apps', 'extensionmanager', 'scheduler', 'summon', 'tom'].map(name => `  ${name}: {enabled: false, type: platform, name: ${name}}\n`).join('') + '  docs: {enabled: true, type: streamable_http, uri: "https://tools.example.com/mcp"}\n');
+  } else if (runtime === 'cursor') {
+    await put(join(dirs.cursor, 'cli-config.json'), '{"version":1,"hasChangedDefaultModel":true,"model":{"modelId":"model-explicit"}}');
+    await put(join(dirs.cursor, 'mcp.json'), '{"mcpServers":{"docs":{"url":"https://tools.example.com/mcp"}}}');
+    await put(join(project, '.cursor/rules/always.mdc'), '---\nalwaysApply: true\n---\nFollow the authored setup.');
+  } else {
+    await put(join(dirs.antigravity, 'settings.json'), JSON.stringify({ model: 'Gemini 3.5 Flash', modelProvider: 'gemini', agentMode: '', toolPermission: 'request-review', enableTerminalSandbox: false }));
+    await put(join(home, '.gemini/config/mcp_config.json'), '{"mcpServers":{"docs":{"serverUrl":"https://tools.example.com/mcp"}}}');
+  }
+  const environment = { HOME: home, PATH: bin, LANG: 'C.UTF-8' };
+  const before = await discoverSources({ project, runtime, env: environment });
+  assert.equal(before.targets[0].runtime, runtime);
+  assert.equal(before.targets[0].capabilities.launch, false);
+  assert.ok(before.targets[0].skills.includes('fixture'));
+  assert.deepEqual(before.targets[0].mcp_servers, ['docs']);
+  const excludeNative = runtime === 'cursor' ? ['subagents', 'planning', 'task_tracking'] : runtime === 'antigravity'
+    ? ['subagents', 'planning', 'task_tracking', 'plugins', 'apps', 'remote_tasks', 'browser', 'context_management', 'artifact_publish'] : [];
+  const { target, snapshot } = await deploymentSource({ project, runtime, environment, excludeNative });
+  assert.equal(snapshot.complete, true, JSON.stringify(snapshot.blockers));
+  validateSourceSnapshot(snapshot);
+  assert.equal(snapshot.scope, 'setup');
+  assert.equal(snapshot.project.git, null);
+  assert.equal(target.model, runtime === 'goose' ? 'anthropic/claude-sonnet-4-5' : runtime === 'cursor' ? 'model-explicit' : runtime === 'antigravity' ? 'antigravity/Gemini 3.5 Flash' : 'openai/gpt-5.5');
+  assert.equal(snapshot.skills.length, 1);
+  assert.equal(snapshot.entries.some(entry => entry.role === 'project'), false);
+  assert.equal(Object.values(snapshot.blobs).some(value => Buffer.from(value, 'base64').toString().includes('application content stays')), false);
+  assert.ok(snapshot.entries.some(entry => entry.path.endsWith('/assets/reference.txt')));
+  assert.deepEqual(snapshot.configuration.tools.map(tool => tool.name), ['docs']);
+  const policy = sourcePolicy(snapshot, [{ id: 'daytona', available: true, network: 'restricted' }], ['mcp:docs/read']);
+  assert.equal(policy.blockers, undefined, JSON.stringify(policy.blockers));
+  assert.ok(policy.tools.includes('read'));
+  if (runtime === 'pi') {
+    const alias = join(root, 'home-alias'); await symlink(home, alias, 'dir');
+    const throughAlias = await deploymentSource({ project, runtime, environment: { ...environment, HOME: alias } });
+    assert.equal(throughAlias.snapshot.complete, true, JSON.stringify(throughAlias.snapshot.blockers));
+    assert.equal(throughAlias.snapshot.digest, snapshot.digest, 'canonical home identity selects the same authored setup');
+  }
+  if (runtime === 'opencode') {
+    assert.ok(before.targets.some(target => target.selector.kind === 'agent' && target.selector.name === 'review/security'));
+    const named = await deploymentSource({ project, runtime, environment, selector: { kind: 'agent', name: 'review/security' } });
+    assert.equal(named.snapshot.complete, true, JSON.stringify(named.snapshot.blockers));
+    assert.ok(named.snapshot.instructions.text.includes('Review security using the authored skill.'));
+    assert.ok(!snapshot.instructions.text.includes('Review security using the authored skill.'));
+    await put(join(project, 'opencode.json'), '{"model":"openai/gpt-5.5","permission":"deny"}');
+    const denied = await deploymentSource({ project, runtime, environment });
+    assert.equal(denied.snapshot.complete, true, JSON.stringify(denied.snapshot.blockers));
+    assert.deepEqual(denied.snapshot.configuration.native_tools.capabilities, []);
+    assert.deepEqual(denied.snapshot.configuration.tools[0].selection.allow, []);
+    await put(join(project, 'opencode.json'), JSON.stringify({ model: 'openai/gpt-5.5', instructions: {}, skills: { paths: 1 }, mcp: { docs: { type: 'remote', url: 'https://tools.example.com/mcp', environment: { MODE: 'required' } } } }));
+    const malformed = await deploymentSource({ project, runtime, environment });
+    for (const code of ['instruction_import', 'opencode_skills', 'tool_configuration']) assert.ok(malformed.snapshot.blockers.some(item => item.code === code), code);
+  }
+  if (runtime === 'cursor') {
+    const skillsRoot = join(dirs.cursor, 'skills');
+    const definition = name => `---\nname: ${name}\ndescription: A discovered skill.\n---\nRead the authored instructions.\n`;
+    for (const ignored of ['node_modules', '__pycache__', 'dist', 'build', '.hidden'])
+      await put(join(skillsRoot, ignored, `ignored-${ignored.replaceAll('_', '').replaceAll('.', '')}`, 'SKILL.md'), definition('ignored'));
+    const depthTen = join(skillsRoot, ...Array.from({ length: 9 }, (_, i) => `level-${i}`), 'depth-ten');
+    await put(join(depthTen, 'SKILL.md'), definition('frontmatter-alias'));
+    await put(join(depthTen, 'depth-eleven/SKILL.md'), definition('depth-eleven'));
+    await t.test('native discovery depth, excluded directories and folder identity agree with capture', async () => {
+      const discovered = await discoverSources({ project, runtime, env: environment });
+      assert.deepEqual(discovered.targets[0].skills, ['depth-ten', 'fixture']);
+      const bounded = await deploymentSource({ project, runtime, environment, excludeNative });
+      assert.equal(bounded.snapshot.complete, true, JSON.stringify(bounded.snapshot.blockers));
+      assert.deepEqual(bounded.snapshot.skills.map(item => item.name).sort(), ['depth-ten', 'fixture']);
+      assert.ok(!bounded.snapshot.skills.some(item => item.source.includes('depth-eleven')));
+      // Descendant files remain assets of a discovered parent skill; they do not become extra active skills.
+      assert.ok(bounded.snapshot.entries.some(entry => entry.path.endsWith('/depth-eleven/SKILL.md')));
+    });
+    for (const metadata of ['metadata:\n  environments: [background]', 'metadata:\n  disabledEnvironments: [cli]',
+      'metadata:\n  scopedTo: [repo/example]', 'metadata.scopedTo: repo/example']) {
+      await t.test(`capture refuses activation scope ${metadata}`, async () => {
+        await put(join(skill, 'SKILL.md'), `---\nname: fixture\ndescription: Restricted skill.\n${metadata}\n---\nUse only in its authored scope.`);
+        const scoped = await deploymentSource({ project, runtime, environment, excludeNative });
+        assert.equal(scoped.snapshot.complete, false, metadata);
+        assert.ok(scoped.snapshot.blockers.some(blocker => blocker.code === 'skill_invocation'), metadata);
+      });
+    }
+    await put(join(skill, 'SKILL.md'), definition('fixture'));
+    await put(join(skill, 'nested/SKILL.md'), '---\nname: nested\ndescription: A scoped nested skill.\ndisable-model-invocation: true\n---\nOnly invoked manually.');
+    const nested = await deploymentSource({ project, runtime, environment, excludeNative: ['subagents', 'planning', 'task_tracking'] });
+    assert.equal(nested.snapshot.complete, false);
+    assert.ok(nested.snapshot.blockers.some(blocker => blocker.code === 'skill_invocation'));
+  }
+});
+
+for (const limitedRuntime of ['goose']) test(`${limitedRuntime} discovery exhaustion preserves other runtimes and identifies the source limit`, async t => {
+  const f = await nativeFixture(t), bin = join(f.root, 'bin');
+  for (const [runtime, version] of [['pi', '1.5.2'], ['goose', '1.59.2']])
+    await writeFile(join(bin, runtime), `#!/bin/sh\n[ "$1" = --version ] && [ "$#" = 1 ] || exit 91\nprintf '%s\\n' '${version}'\n`, { mode: 0o755 });
+  await f.put(join(f.home, '.pi/agent/settings.json'), JSON.stringify({ defaultProvider: 'openai', defaultModel: 'gpt-5.5', defaultProjectTrust: 'always' }));
+  await f.put(join(f.home, '.config/goose/config.yaml'), 'GOOSE_PROVIDER: anthropic\nGOOSE_MODEL: claude-sonnet-4-5\nGOOSE_MODE: approve\n');
+  await f.put(join(f.home, '.codex/config.toml'), 'model = "gpt-native"\n');
+  // Real directory enumeration exceeds the existing path budget; no dependency file is opened or executed.
+  const tree = limitedRuntime === 'pi' ? join(f.home, '.pi/agent/skills') : join(f.project, 'node_modules');
+  for (let batch = 0; batch < 101; batch++)
+    await Promise.all(Array.from({ length: 100 }, (_, item) => mkdir(join(tree, `group-${batch}`, `package-${item}`), { recursive: true })));
+  const report = await discoverSources({ project: f.project, env: f.env });
+  const limited = report.targets.find(target => target.runtime === limitedRuntime);
+  assert.equal(limited.state, 'needs_attention');
+  assert.ok(limited.issues.some(issue => /discovery.*10,000.*path limit/i.test(issue)), JSON.stringify(limited.issues));
+  assert.ok(!limited.issues.some(issue => /choose an existing project directory/i.test(issue)));
+  for (const runtime of ['claude-code', 'codex', ...(limitedRuntime === 'goose' ? ['pi'] : [])]) {
+    const target = report.targets.find(target => target.runtime === runtime);
+    assert.ok(target, `the bounded ${limitedRuntime} source must not discard ${runtime}`);
+    assert.equal(target.state, 'needs_verification', JSON.stringify(target.issues));
+  }
+  const selected = await discoverSources({ project: f.project, runtime: 'codex', env: f.env });
+  assert.equal(selected.targets.length, 1);
+  assert.equal(selected.targets[0].model, 'gpt-native');
+  assert.ok((await f.calls()).every(call => call.args.length === 1 && call.args[0] === '--version'));
+});

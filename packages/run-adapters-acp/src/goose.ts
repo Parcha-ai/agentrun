@@ -15,12 +15,13 @@
 //    start, and this blocks it while its model's requests (to the session's loopback proxy) go on;
 //  - its sessions in `$HOME/.local/share/goose/sessions` (sessions.db), mirrored so another runner's Goose loads them;
 //  - session/load and MCP over HTTP declared; its model billed through the host's proxy.
-// The run's model is GOOSE_MODEL, set here; ANTHROPIC_HOST and ANTHROPIC_API_KEY are the proxy's (gooseProxy), never
-// the recipe's.
+// The run's model and effort are GOOSE_MODEL and GOOSE_THINKING_EFFORT, set here; ANTHROPIC_HOST and ANTHROPIC_API_KEY
+// are the proxy's (gooseProxy), never the recipe's.
 import { readFileSync } from "node:fs";
 import type { AgentAdapter } from "@parcha/agentrun-kernel";
 import { acpAdapter, type AcpAdapterOptions } from "./adapter.js";
 import { gooseProxy, type GooseProxyOptions } from "./host/goose-proxy.js";
+import { GOOSE_THINKING } from "./goose-facts.js";
 import { GOOSE_PIN, pinnedRelease, unpinned, verifyPinnedBinary, verifyPinnedBinaryAsync } from "./pinned-binary.js";
 import { MODEL_ID, recipeProblems, type AcpRecipe } from "./recipe.js";
 
@@ -30,9 +31,8 @@ export type AcpRecipeFile = Omit<AcpRecipe, "command">;
 /** The recipes this package ships, by name. */
 export type AcpRecipeName = "goose" | "cursor";
 
-/** The variables the proxy (ANTHROPIC_HOST, ANTHROPIC_API_KEY) and the loader (GOOSE_MODEL) set: a recipe file never
- *  names them. */
-const SET_ELSEWHERE: ReadonlySet<string> = new Set(["ANTHROPIC_HOST", "ANTHROPIC_API_KEY", "GOOSE_MODEL"]);
+/** The variables the proxy and the loader set: a recipe file never names them. */
+const SET_ELSEWHERE: ReadonlySet<string> = new Set(["ANTHROPIC_HOST", "ANTHROPIC_API_KEY", "GOOSE_MODEL", "GOOSE_THINKING_EFFORT"]);
 
 /** The recipe file `name`, as shipped beside this package's code. */
 export function recipeFile(name: AcpRecipeName): AcpRecipeFile {
@@ -47,15 +47,18 @@ export interface GooseRecipeOptions {
   command: string;
   /** The run's model, as the provider names it. */
   model: string;
+  /** The session's exact native effort; absent keeps Goose's high default. */
+  thinking?: (typeof GOOSE_THINKING)[number];
 }
 
 /** Goose's recipe for one run: its file, with the binary and the run's model. Refused when it could not run. */
 export function gooseRecipe(options: GooseRecipeOptions): AcpRecipe {
   if (typeof options.model !== "string" || !MODEL_ID.test(options.model)) throw new Error(`acp: the model ${JSON.stringify(String(options.model).slice(0, 80))} is not a model id`);
+  if (options.thinking !== undefined && !(GOOSE_THINKING as readonly string[]).includes(options.thinking)) throw new Error("acp: Goose thinking must be low, medium, high or max");
   const file = recipeFile("goose");
   const named = Object.keys(file.env ?? {}).filter((name) => SET_ELSEWHERE.has(name));
   if (named.length) throw new Error(`acp: the goose recipe file names ${named.join(", ")}, which the proxy and the loader set`);
-  const recipe: AcpRecipe = { ...file, command: options.command, env: { ...file.env, GOOSE_MODEL: options.model } };
+  const recipe: AcpRecipe = { ...file, command: options.command, env: { ...file.env, GOOSE_MODEL: options.model, GOOSE_THINKING_EFFORT: options.thinking ?? "high" } };
   const problems = recipeProblems(recipe);
   if (problems.length) throw new Error(`acp: the goose recipe cannot run: ${problems.join("; ")}`);
   return recipe;
@@ -77,12 +80,26 @@ export function gooseAdapter(options: GooseAdapterOptions): AgentAdapter {
   const pinned = sha256 ?? pinnedRelease(GOOSE_PIN)?.binarySha256;
   if (!pinned) throw unpinned("Goose", GOOSE_PIN.version);
   verifyPinnedBinary(binary, pinned);
-  return acpAdapter({
+  const adapterFor = (thinking?: GooseRecipeOptions["thinking"]) => acpAdapter({
     ...rest,
-    recipe: gooseRecipe({ command: binary, model }),
+    recipe: gooseRecipe({ command: binary, model, ...(thinking ? { thinking } : {}) }),
     // Checked again before each process starts: a binary replaced since the adapter was made never runs unchecked. An
     // unchanged file is not hashed again (the check remembers it by its identity).
     beforeStart: (command) => verifyPinnedBinaryAsync(command, pinned),
     proxy: gooseProxy({ model, provider, ...(price ? { price } : {}), ...(maxOutputTokens ? { maxOutputTokens } : {}), ...(fetch ? { fetch } : {}), ...(rest.log ? { log: rest.log } : {}) }),
   });
+  const base = adapterFor();
+  return {
+    ...base,
+    check(spec) {
+      const problems = base.check(spec), thinking = spec.thinking ?? spec.effort;
+      if (thinking !== undefined && !(GOOSE_THINKING as readonly string[]).includes(thinking)) problems.push("Goose thinking must be low, medium, high or max");
+      return problems;
+    },
+    async open(spec, io) {
+      const problems = this.check(spec);
+      if (problems.length) throw new Error(`acp: ${problems.join("; ")}`);
+      return adapterFor((spec.thinking ?? spec.effort) as GooseRecipeOptions["thinking"]).open(spec, io);
+    },
+  };
 }

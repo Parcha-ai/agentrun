@@ -16,7 +16,7 @@ const BIN = new URL("../bin/agentrun.mjs", import.meta.url).pathname;
 const ROOT = new URL("../../../", import.meta.url).pathname;
 const SKILL = join(ROOT, "packages", "agentrun", "skills", "agentrun-cli");
 const GENERATOR = join(ROOT, "scripts", "generate-clients.mjs");
-const DROPPED = ["AGENTRUN_BASE_URL", "AGENTRUN_API_KEY", "AGENTRUN_TOKEN", "ANTHROPIC_API_KEY", "OPENAI_API_KEY", "OPENROUTER_API_KEY", "AGENT_MODEL", "AGENTRUN_BOXES", "CLAUDE_CONFIG_DIR", "CODEX_HOME", "PI_CODING_AGENT_DIR", "PARALLEL_API_KEY"];
+const DROPPED = ["AGENTRUN_BASE_URL", "AGENTRUN_API_KEY", "AGENTRUN_TOKEN", "ANTHROPIC_API_KEY", "OPENAI_API_KEY", "OPENROUTER_API_KEY", "AGENT_MODEL", "AGENTRUN_BOXES", "CLAUDE_CONFIG_DIR", "CODEX_HOME", "PI_CODING_AGENT_DIR", "OPENCODE_CONFIG_DIR", "GOOSE_PATH_ROOT", "CURSOR_CONFIG_DIR", "PARALLEL_API_KEY"];
 
 // Writes the file the first message names (`write NAME.md`); asks its person first when told to ask, and writes what
 // they said; then answers. Priced, so recipe 5's run stops at its cap.
@@ -152,6 +152,17 @@ test("SKILL.md: its front matter, and each recipe block run in order against the
     assert.deepEqual(readdirSync(join(piHome, "skills", "agentrun-cli")).sort(), ["SKILL.md", "references"]);
     const all = cli(["skill", "install"], { extra: { PI_CODING_AGENT_DIR: piHome } });
     assert.deepEqual(all.json().installed, [...both.json().installed, join(piHome, "skills", "agentrun-cli")]);
+    for (const [flag, extra, directory] of [
+      ["--opencode", { OPENCODE_CONFIG_DIR: join(server.dir, "opencode-profile") }, join(server.dir, "opencode-profile", "skills")],
+      ["--goose", { GOOSE_PATH_ROOT: join(server.dir, "goose-profile") }, join(server.dir, "goose-profile", "config", "skills")],
+      ["--cursor", { CURSOR_CONFIG_DIR: join(server.dir, "cursor-config") }, join(server.dir, ".cursor", "skills")],
+      ["--antigravity", {}, join(server.dir, ".gemini", "antigravity-cli", "skills")],
+    ]) {
+      const installed = cli(["skill", "install", flag], { extra });
+      assert.equal(installed.code, 0, installed.err);
+      assert.deepEqual(installed.json().installed, [join(directory, "agentrun-cli")]);
+      assert.equal(readFileSync(join(directory, "agentrun-cli", "SKILL.md"), "utf8"), readFileSync(join(SKILL, "SKILL.md"), "utf8"));
+    }
 
     const other = join(server.dir, "other");
     mkdirSync(join(other, "agentrun-cli"), { recursive: true });

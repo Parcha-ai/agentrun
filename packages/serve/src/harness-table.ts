@@ -839,6 +839,7 @@ export const onAdapter = (env: NodeJS.ProcessEnv, id: string | undefined): boole
 export const storedHarness = (id: string | undefined): string | undefined => (id === undefined || id === DEFAULT_HARNESS ? undefined : id);
 
 /** The managed adapter for an imported native protocol. Source discovery never chooses execution by a bare runtime string. */
-export const harnessForSourceProtocol = (protocol: "codex-json" | "claude-json" | "pi-settings"): string => ({
+export const harnessForSourceProtocol = (protocol: import("./native/runtimes.js").SourceRuntimeProtocol): string => ({
   "codex-json": "codex", "claude-json": "claude-agent", "pi-settings": "pi",
+  "opencode-settings": "opencode", "goose-settings": "goose", "cursor-settings": "cursor", "antigravity-settings": "antigravity",
 })[protocol];

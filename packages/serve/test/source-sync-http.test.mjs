@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import { createHash, randomUUID } from 'node:crypto';
 import { test } from 'node:test';
-import { readFile, rm, writeFile, mkdir } from 'node:fs/promises';
+import { readFile, rm, writeFile, mkdir, symlink } from 'node:fs/promises';
 import { join } from 'node:path';
 import { sourceSnapshotsFolder } from '../dist/workspace/paths.js';
 import { sourceKey } from '../dist/source-sync/registry.js';
@@ -39,15 +39,15 @@ async function connected(t, configSync = true, deploymentRuntime, options = {}) 
   return { ...s, worker: api, id, agent: imported.body.agent_id, path: `/connectors/${id}/targets/project/sync` };
 }
 
-for (const deploymentRuntime of [undefined, 'claude-code', 'codex', 'pi']) test(`${deploymentRuntime ?? 'native'} sync HTTP requires a source grant and complete bytes; pending deployment cannot run or lose its binding`, async t => {
+for (const deploymentRuntime of [undefined, 'claude-code', 'codex', 'pi', 'opencode', 'goose', 'cursor', 'antigravity']) test(`${deploymentRuntime ?? 'native'} sync HTTP requires a source grant and complete bytes; pending deployment cannot run or lose its binding`, async t => {
   const s = await connected(t, true, deploymentRuntime);
   if (deploymentRuntime) {
     const capability = (await s.api('GET', '/capabilities')).body.source_deployment;
-    assert.deepEqual(capability.runtimes, ['claude-code', 'codex', 'pi']);
+    assert.deepEqual(capability.runtimes, ['claude-code', 'codex', 'pi', 'opencode', 'goose', 'cursor', 'antigravity']);
     assert.equal(capability.version, 1);
     assert.deepEqual(capability.scopes, ['setup']);
     assert.deepEqual(capability.repository, { version: 1, provider: 'github', access: 'read' });
-    assert.ok(capability.native_exclusions.includes('plugins'), 'the public CLI must be able to preflight a reviewed native exclusion');
+    assert.ok(capability.native_exclusions.includes('planning'), 'the public CLI must be able to preflight a reviewed native exclusion');
     const agentPath = `/agents/${s.agent}`;
     assert.equal((await s.api('GET', agentPath)).body.definition.native, undefined);
     const pending = await s.api('POST', `${agentPath}/runs`, { input: { content: 'Start before upload.' } });
@@ -464,5 +464,82 @@ test('agent native credential authority is explicitly delegated: ordinary bearer
     const answer = await call(s.port, { method, path: `/v2${route}`, headers: { ...headers, ...(method === 'GET' ? {} : { 'content-length': '2' }) }, ...(method === 'GET' ? {} : { body: {} }) });
     assert.equal(answer.status, 403, 'a token-derived page cookie cannot manage shared accounts');
   }
+});
+
+
+for (const shared of [false, true]) test(`a delegated host saves ${shared ? 'and explicitly binds a shared account' : 'a draft native key'} without provider work; exact CAS, write-only status, revoke and missing-cache recovery hold`, { skip: !process.env.AGENTRUN_TEST_CURSOR && 'set AGENTRUN_TEST_CURSOR to the pinned Cursor installation', timeout: 120_000 }, async t => {
+  const fixture = await scratch(t), bin = join(fixture, 'bin'), state = join(fixture, 'docker');
+  await mkdir(bin); await mkdir(state);
+  const fake = new URL('./fixtures/fake-docker.mjs', import.meta.url).pathname;
+  await writeFile(join(bin, 'docker'), `#!/bin/sh\nexport FAKE_DOCKER_STATE='${state}'\nexec '${process.execPath}' '${fake}' "$@"\n`, { mode: 0o755 });
+  withEnv(t, { AGENTRUN_RUN_USER: 'same', AGENTRUN_BOXES: 'docker', PATH: `${bin}:${process.env.PATH}`, FAKE_DOCKER_STATE: state }, ['AGENTRUN_BOX_ALLOW', 'AGENTRUN_DOCKER_IMAGE']);
+  const s = await connected(t, true, 'cursor', { hostHarnessCredentials: true }), path = `/agents/${s.agent}/source/harness-credential`;
+  await mkdir(join(s.data, 'harnesses'), { recursive: true });
+  await symlink(process.env.AGENTRUN_TEST_CURSOR, join(s.data, 'harnesses', 'cursor'));
+  const grant = (await s.worker('POST', `${s.path}/grant`, {})).body;
+  const snap = { ...snapshot('cursor'), scope: 'setup' };
+  snap.configuration.model = 'auto'; snap.configuration.permissions = { dialect: 'cursor', allow: [], deny: [] };
+  snap.configuration.native_tools = { version: '2026.05.10-14a2f16', complete: true, source: 'versioned-runtime', capabilities: ['file_read'], disabled: [] };
+  snap.digest = sourceSnapshotDigest(snap);
+  assert.equal((await s.worker('POST', s.path, { generation: grant.generation, sequence: 0, snapshot: snap })).status, 200);
+  const before = (await s.api('GET', path)).body;
+  assert.equal(before.harness_credential.state, 'missing', JSON.stringify(before));
+  const body = { snapshot: snap.digest, revision: before.harness_credential.revision, expected_binding_id: null, expected_generation: null,
+    request_id: randomUUID(), key: 'agent-native-example-only-credential', accept_external_provider_billing: true };
+  const accountId = randomUUID(), workspace_id = 'team:example', accountPath = `/native-provider/accounts/${accountId}`;
+  if (shared) {
+    const account = await s.api('PUT', accountPath, { workspace_id, runtime: 'cursor', label: 'Native account', expected_generation: null, request_id: randomUUID(), key: body.key, accept_external_provider_billing: true });
+    assert.equal(account.status, 200, JSON.stringify(account.body));
+    assert.deepEqual(account.body.bindings, [], 'saving an account authorizes no agent');
+    assert.equal((await s.api('GET', path)).body.harness_credential.state, 'missing');
+    assert.equal((await s.api('GET', `${accountPath}?workspace_id=team:foreign`)).status, 412);
+  }
+  const savePath = shared ? `/agents/${s.agent}/source/harness-account` : path;
+  const { key: _secret, ...withoutKey } = body;
+  const saveBody = shared ? { ...withoutKey, workspace_id, account_id: accountId, account_generation: 1 } : body;
+  const first = await s.api('PUT', savePath, saveBody);
+  assert.equal(first.status, 200, JSON.stringify(first.body));
+  assert.equal(first.body.harness_credential.state, 'configured');
+  assert.equal(first.body.moved, false, 'key storage never activates or starts an agent');
+  assert.ok(!JSON.stringify(first.body).includes(body.key));
+  assert.equal((await s.api('PUT', savePath, saveBody)).body.harness_credential.generation, 1, 'same explicit request is idempotent');
+  assert.equal((await s.api('PUT', savePath, { ...saveBody, request_id: randomUUID() })).status, 412);
+  assert.equal((await s.api('PUT', savePath, { ...saveBody, revision: 'stale' })).status, 412);
+  const moved = await s.api('POST', `/agents/${s.agent}/source/move`, { snapshot: snap.digest });
+  assert.equal(moved.status, 200, JSON.stringify(moved.body));
+  const runs = `/agents/${s.agent}/runs`, input = { input: { content: 'Do not execute; the test runner is disabled.' } };
+  assert.equal((await s.api('POST', runs, input)).status, 409, 'missing host carrier never falls back to an ambient key');
+  const reference = { binding_id: first.body.harness_credential.binding_id, generation: 1, ...(shared ? { account_id: accountId, account_generation: 1 } : {}) };
+  const started = await s.api('POST', runs, { ...input, harness_credential: reference }, { 'Idempotency-Key': 'native-once' });
+  assert.equal(started.status, 202, JSON.stringify(started.body));
+  const launched = await s.store.runs.launch(started.body.run_id);
+  assert.equal(launched.body.harness_credential.binding_id, reference.binding_id);
+  assert.equal(launched.body.harness_credential.agentId, s.agent);
+  assert.equal(launched.body.harness_credential.runId, started.body.run_id);
+  assert.ok(launched.sealed, 'the private grant is sealed with the new run');
+  assert.ok(!JSON.stringify(launched.body).includes(body.key));
+  if (shared) {
+    assert.equal(launched.body.harness_credential.workspace_id, workspace_id);
+    const account = (await s.api('GET', `${accountPath}?workspace_id=${workspace_id}`)).body;
+    assert.deepEqual(account.bindings, [{ agent_id: s.agent, binding_id: reference.binding_id, generation: 1, revoked: false }]);
+    assert.equal((await s.store.sealedKeys.all()).filter(row => row.name.startsWith('native-provider-account:')).length, 1);
+    const rotated = await s.api('PUT', accountPath, { workspace_id, runtime: 'cursor', label: 'Native account', expected_generation: 1, request_id: randomUUID(), key: body.key + '-new', accept_external_provider_billing: true });
+    assert.equal(rotated.status, 200); assert.equal(rotated.body.generation, 2);
+    assert.equal((await s.api('POST', runs, { ...input, harness_credential: reference })).status, 412, 'account CAS refuses an old grant before a new run');
+  }
+  const { key: _key, accept_external_provider_billing: _consent, ...revoke } = body;
+  Object.assign(revoke, { revision: moved.body.source.harness_credential.revision, request_id: randomUUID(), expected_binding_id: first.body.harness_credential.binding_id, expected_generation: 1 });
+  const removed = await s.api('DELETE', savePath, { ...revoke, ...(shared ? { workspace_id } : {}) });
+  assert.equal(removed.status, 200, JSON.stringify(removed.body));
+  assert.equal(removed.body.harness_credential.state, 'revoked');
+  assert.equal(removed.body.harness_credential.generation, 2);
+  if (!shared) assert.equal((await s.api('POST', `${path}/verify`, { ...revoke, expected_generation: 2, request_id: randomUUID(), accept_external_provider_billing: true })).status, 409, 'Cursor storage does not trigger an Antigravity paid check');
+  assert.equal((await s.api('POST', runs, { ...input, harness_credential: reference })).status, 409, 'revoked generation refuses a new start');
+  const lookup = await s.api('POST', runs, input, { 'Idempotency-Key': 'native-once' });
+  assert.equal(lookup.status, 202, JSON.stringify(lookup.body)); assert.equal(lookup.body.run_id, started.body.run_id, 'a secret-free lost-send lookup can only recover the original accepted run');
+  await rm(sourceSnapshotsFolder(s.data, s.agent), { recursive: true });
+  const missing = await s.api('GET', `/agents/${s.agent}/source`);
+  assert.equal(missing.status, 200);
+  assert.ok(missing.body.blockers.some(blocker => blocker.code === 'snapshot_missing'), 'credential enrichment cannot hide the recoverable cache-missing signal');
 });
 

@@ -3,6 +3,7 @@ import { createHash } from "node:crypto";
 import { uuidv7 } from "../ids.js";
 import { ApiError } from "../errors.js";
 import { factsOf, harnessForSourceProtocol } from "../harness-table.js";
+import { SOURCE_RUNTIME_FACTS } from "../native/runtimes.js";
 import { sourceRuntimeProtocol } from "../native/source-snapshot-types.js";
 import { chooseModel } from "../model.js";
 import { formOf, pickerCandidates } from "../model-form.js";
@@ -12,7 +13,7 @@ import { resourceToolOperation } from "../mcp-resources.js";
 import { mcpSourceKey, savedByToken } from "../mcp-sources.js";
 import { BOX_IDS, type BoxOffer } from "../place-offers.js";
 import { NEW_AGENT_TOOLS, type Place } from "../place.js";
-import { isHostTool } from "../tool-list.js";
+import { isAskable, isHostTool } from "../tool-list.js";
 import { wireOf } from "../wires.js";
 import { canonical, isObject } from "../store/agent-body.js";
 import type { McpGuard, McpServerRow, Store } from "../store/store.js";
@@ -106,7 +107,12 @@ function addedDenied(snapshot: SourceSnapshot, name: string): boolean {
     const deny = (restrictions ?? []).filter(value => value.startsWith("mcp__"));
     return deny.length > 0 && !selectedMcpTool({ dialect: "claude", allow: null, deny }, parsed?.server ?? "catalogue", parsed?.tool ?? name);
   }
-  return false;
+  if (protocol === "opencode-settings" && isObject(policy.rules)
+    && (policy.rules["*"] === "deny" || isObject(policy.rules["*"]) && Object.values(policy.rules["*"]).includes("deny"))) return true;
+  const tokens = Array.isArray(policy.deny) ? policy.deny : [];
+  return tokens.some(token => typeof token === "string" && (token === "Mcp(*:*)" || token === "mcp(*)" || token === "mcp(*/*)"
+    || parsed && (token === `Mcp(*:${parsed.tool})` || token === `Mcp(${parsed.server}:*)` || token === `Mcp(${parsed.server}:${parsed.tool})`
+      || token === `mcp(*/${parsed.tool})` || token === `mcp(${parsed.server}/*)` || token === `mcp(${parsed.server}/${parsed.tool})`)));
 }
 
 /** Validate choices even for drafts whose model or another source connection is not ready yet. */
@@ -235,6 +241,7 @@ export function sourcePolicy(snapshot: SourceSnapshot, boxes: readonly BoxOffer[
     }
   }
   let shellPermission: "allow" | "ask", externalPermission: "allow" | "ask";
+  const overrides: Record<string, "allow" | "ask"> = {};
   if (sourceRuntimeProtocol(snapshot.source.runtime) === "pi-settings") {
     if (Object.keys(policy).some(key => !["tools", "project_trust"].includes(key)) || !Array.isArray(policy.tools)
       || policy.tools.some(name => typeof name !== "string" || !["read", "bash", "edit", "write", "grep", "find", "ls"].includes(name))
@@ -251,6 +258,81 @@ export function sourcePolicy(snapshot: SourceSnapshot, boxes: readonly BoxOffer[
     if (![undefined, "disabled", "live", "cached"].includes(policy.web_search as string | undefined)) return block();
     if (capabilities.has("web_search") && policy.web_search !== "live") return refused("web_search_mapping", "The source's cached-search policy needs a verified cached destination route before Move.", "configuration.permissions.web_search");
     shellPermission = "allow"; externalPermission = "ask";
+  } else if (sourceRuntimeProtocol(snapshot.source.runtime) === "opencode-settings") {
+    if (Object.keys(policy).some(key => !["dialect", "rules"].includes(key)) || policy.dialect !== SOURCE_RUNTIME_FACTS.opencode.policyDialect || !isObject(policy.rules)) return block();
+    const rules = policy.rules;
+    const known = ["*", "bash", "read", "edit", "glob", "grep", "task", "webfetch", "websearch", "todowrite", "skill", "question", "doom_loop", "external_directory"];
+    if (Object.keys(rules).some(key => !known.includes(key))) return block();
+    const action = (value: unknown): "allow" | "ask" | "deny" | undefined => {
+      if (value === "allow" || value === "ask" || value === "deny") return value;
+      if (!isObject(value) || !Object.keys(value).length || !Object.values(value).every(item => ["allow", "ask", "deny"].includes(String(item)))) return;
+      // A patterned refusal cannot become an owner prompt or disappear. Ask may conservatively cover every path.
+      if (Object.values(value).includes("deny")) return Object.values(value).every(item => item === "deny") ? "deny" : undefined;
+      return Object.values(value).includes("ask") ? "ask" : "allow";
+    };
+    if (Object.values(rules).some(value => action(value) === undefined)) return block();
+    // These native constraints cover operations without independent managed predicates. A
+    // retained grant cannot erase a denial; skill activation and helper calls cannot prompt here.
+    for (const [name, capability] of [["glob", "file_search"], ["grep", "file_search"], ["task", "subagents"], ["skill", "skills"], ["todowrite", "task_tracking"]] as const) {
+      const permission = action(rules[name] ?? rules["*"] ?? "allow");
+      if (capabilities.has(capability) && (permission === "deny" || permission === "ask" && ["task", "skill", "todowrite"].includes(name))) return block();
+    }
+    // The sandbox denies access to the source filesystem. Repeated managed effect calls
+    // each ask, satisfying native loop review; a permanent loop refusal needs its own guard.
+    if (action(rules.doom_loop ?? "ask") === "deny" && (tools.size || external.length)) return block();
+    if (action(rules.external_directory ?? "ask") === "deny" && tools.has("bash")) return block();
+    for (const [tool, native] of [["bash", "bash"], ["read", "read"], ["write", "edit"], ["edit", "edit"], ["web_fetch", "webfetch"], ["web_search", "websearch"], ["ask_person", "question"]] as const) {
+      const permission = action(rules[native] ?? rules["*"] ?? "allow");
+      if (permission === "deny" && tools.has(tool)) return block();
+      if (permission === "ask" && tools.has(tool) && !isAskable(tool)) return block();
+      if (permission !== "deny" && permission !== undefined) overrides[tool] = permission;
+    }
+    // The managed sandbox narrows source filesystem access; critical effects and external calls still ask.
+    shellPermission = "ask"; externalPermission = "ask";
+    for (const tool of tools) if (isAskable(tool)) overrides[tool] = "ask";
+  } else if (sourceRuntimeProtocol(snapshot.source.runtime) === "goose-settings") {
+    const user = policy.user;
+    if (Object.keys(policy).some(key => !["dialect", "mode", "user"].includes(key)) || policy.dialect !== "goose"
+      || !["auto", "approve", "chat", "smart_approve"].includes(String(policy.mode)) || !isObject(user)
+      || Object.keys(user).some(key => !["always_allow", "ask_before", "never_allow"].includes(key))
+      || ["always_allow", "ask_before", "never_allow"].some(key => !Array.isArray(user[key]) || user[key].length)) return block();
+    if (policy.mode === "chat" && (tools.size || external.length)) return block();
+    shellPermission = "ask"; externalPermission = "ask";
+    for (const tool of tools) if (isAskable(tool)) overrides[tool] = "ask";
+  } else if (sourceRuntimeProtocol(snapshot.source.runtime) === "cursor-settings") {
+    if (Object.keys(policy).some(key => !["dialect", "allow", "deny"].includes(key)) || policy.dialect !== "cursor"
+      || !Array.isArray(policy.allow) || !Array.isArray(policy.deny)
+      || [...policy.allow, ...policy.deny].some(value => typeof value !== "string" || !/^(?:Shell|Read|Write|WebFetch|Mcp)\([^\r\n]+\)$/.test(value))) return block();
+    // Exact MCP denials are already enforced by the captured tool selection. Path/command denials need their own predicates.
+    if (policy.deny.some(value => !/^Mcp\([^:()]+:[^()]+\)$/.test(value))) return block();
+    for (const token of policy.deny) {
+      const [, server, denied] = /^Mcp\(([^:()]+):([^()]+)\)$/.exec(token)!;
+      if (server!.includes("*") && server !== "*" || denied!.includes("*") && denied !== "*") return block();
+      for (const source of snapshot.configuration.tools.filter(source => server === "*" || source.name === server)) {
+        const selection = source.selection;
+        if (!selection || selection.dialect !== "exact" || denied === "*" && selection.allow?.length !== 0
+          || denied !== "*" && !selection.deny.includes(denied!) && (selection.allow === null || selection.allow.includes(denied!))) return block();
+      }
+    }
+    shellPermission = "ask"; externalPermission = "ask";
+    for (const tool of tools) if (isAskable(tool)) overrides[tool] = "ask";
+  } else if (sourceRuntimeProtocol(snapshot.source.runtime) === "antigravity-settings") {
+    if (Object.keys(policy).some(key => !["dialect", "mode", "allow", "ask", "deny"].includes(key)) || policy.dialect !== "antigravity"
+      || !["request-review", "strict", "always-proceed"].includes(String(policy.mode))
+      || !Array.isArray(policy.allow) || !Array.isArray(policy.ask) || !Array.isArray(policy.deny)
+      || [...policy.allow, ...policy.ask, ...policy.deny].some(value => typeof value !== "string" || !/^(?:read_file|write_file|read_url|execute_url|command|unsandboxed|mcp)\([^\r\n]+\)$/.test(value))) return block();
+    for (const token of policy.deny) {
+      const match = /^mcp\((\*|[^/*()]+\/(?:\*|[^/*()]+))\)$/.exec(token);
+      if (!match) return block();
+      const [server, denied] = match[1] === "*" ? ["*", "*"] : match[1]!.split("/");
+      for (const source of snapshot.configuration.tools.filter(source => server === "*" || source.name === server)) {
+        const selection = source.selection;
+        if (!selection || selection.dialect !== "exact" || denied === "*" && selection.allow?.length !== 0
+          || denied !== "*" && !selection.deny.includes(denied!) && (selection.allow === null || selection.allow.includes(denied!))) return block();
+      }
+    }
+    shellPermission = "ask"; externalPermission = "ask";
+    for (const tool of tools) if (isAskable(tool)) overrides[tool] = "ask";
   } else {
     if (Object.keys(policy).some(key => !["defaultMode", "permissionMode", "tools", "disallowedTools"].includes(key))) return block();
     const mode = policy.permissionMode ?? policy.defaultMode;
@@ -264,7 +346,7 @@ export function sourcePolicy(snapshot: SourceSnapshot, boxes: readonly BoxOffer[
   const names = [...tools].sort();
   return { source: policy, tools: names, approvals: "ask" as const, place: { mode: "sandbox", box: box.id } as Place,
     computer: { kind: "sandbox" as const, provider: box.id },
-    toolSettings: Object.fromEntries([...names, ...external].map(name => [NEW_AGENT_TOOLS.includes(name) ? "bash" : name, { permission: external.includes(name) ? externalPermission : NEW_AGENT_TOOLS.includes(name) ? shellPermission : "allow" }])) };
+    toolSettings: Object.fromEntries([...names, ...external].map(name => [NEW_AGENT_TOOLS.includes(name) ? "bash" : name, { permission: external.includes(name) ? externalPermission : NEW_AGENT_TOOLS.includes(name) ? shellPermission : overrides[name] ?? "allow" }])) };
 }
 
 export function destinationPreparation(store: Store, agentId: string, options: {
@@ -287,7 +369,9 @@ export function destinationPreparation(store: Store, agentId: string, options: {
       if (!source) return refused("model_mapping", "Sync the source's effective model before Move.");
       const env = options.env(), candidates = pickerCandidates(env, harness);
       // Exact catalog IDs only; an alias such as `sonnet` cannot be guessed into a different model version.
-      const matches = sourceRuntimeProtocol(snapshot.source.runtime) === "pi-settings" && source.includes("/") ? [source] : candidates.filter(id => id === source || id.slice(id.lastIndexOf("/") + 1) === source);
+      const matches = sourceRuntimeProtocol(snapshot.source.runtime) === "cursor-settings" ? [`cursor/${source}`]
+        : sourceRuntimeProtocol(snapshot.source.runtime) === "antigravity-settings" ? [source.startsWith("antigravity/") ? source : `antigravity/${source}`]
+        : ["pi-settings", "opencode-settings", "goose-settings", "antigravity-settings"].includes(sourceRuntimeProtocol(snapshot.source.runtime)) && source.includes("/") ? [source] : candidates.filter(id => id === source || id.slice(id.lastIndexOf("/") + 1) === source);
       // The picker is a short convenience list, not the model catalog. Preserve its configured
       // route preference, otherwise ask the registered source wire's vendor for the exact ID.
       const facts = factsOf(env, harness), vendor = facts && wireOf(facts.wire)?.vendor;

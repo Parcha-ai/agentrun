@@ -138,6 +138,10 @@ for (const [runtime, harness, permissions] of [
   ['claude-code', 'claude-agent', { defaultMode: 'bypassPermissions', tools: ['Read'] }],
   ['codex', 'codex', { sandbox_mode: 'danger-full-access', approval_policy: 'never', web_search: 'disabled', project_trust: 'trusted' }],
   ['pi', 'pi', { tools: ['read'], project_trust: 'trusted' }],
+  ['opencode', 'opencode', { dialect: 'opencode', rules: { read: 'allow', task: 'deny', todowrite: 'deny' } }],
+  ['goose', 'goose', { dialect: 'goose', mode: 'approve', user: { always_allow: [], ask_before: [], never_allow: [] } }],
+  ['cursor', 'cursor', { dialect: 'cursor', allow: [], deny: [] }],
+  ['antigravity', 'antigravity', { dialect: 'antigravity', mode: 'request-review', allow: [], ask: [], deny: [] }],
 ]) test(`${runtime} Move prepares its source policy, requires the reviewed snapshot and retries without another revision`, async t => {
   const selected = { ...source, runtime };
   let preparations = 0;

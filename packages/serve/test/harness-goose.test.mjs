@@ -10,6 +10,7 @@ import { existsSync, mkdirSync, symlinkSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { test } from "node:test";
 import { agent, follow, scratch, serve } from "./support.mjs";
+import { until } from "./runner-support.mjs";
 
 const [{ harnessIds, harnessOf }, { harnessOffers }, { DATA_ENV }, { HarnessUnavailable }] = await Promise.all([
   import("../dist/harness-table.js"), import("../dist/harness.js"), import("../dist/files.js"), import("../dist/provider.js"),
@@ -135,14 +136,55 @@ test("a run on the real Goose through serve's runner: its model's requests reach
   withEnv(t, { ANTHROPIC_API_KEY: "fake-test-key", ANTHROPIC_BASE_URL: fake.url, AGENT_MODEL: `anthropic/${MODEL}` });
   const data = await dataWith(t, GOOSE);
   const { api } = await serve(t, { data, faux: undefined });
-  assert.equal((await api("POST", "/agents", agent("gosling", { harness: "goose", model: `anthropic/${MODEL}` }))).status, 201);
+  assert.equal((await api("POST", "/agents", agent("gosling", { harness: "goose", model: `anthropic/${MODEL}`, thinking: "medium" }))).status, 201);
   const run = await api("POST", "/agents/gosling/runs", { input: { content: "SAY GOOSE_RAN" } });
   assert.equal(run.status, 202, JSON.stringify(run.body));
   const { rows } = await follow(api, run.body.run_id, ["completed"], { deadlineMs: 150_000 });
   const asked = fake.requests.filter((r) => r.method === "POST" && r.path === "/v1/messages");
   assert.ok(asked.length >= 1, "Goose's model was asked");
   assert.ok(asked.every((r) => r.headers["x-api-key"] === "fake-test-key" && r.body.model === MODEL), "the host's key, the native id");
+  assert.ok(asked.every((r) => r.body.output_config?.effort === "medium"), "the saved agent effort reaches every native model request");
   assert.deepEqual(fake.requests.filter((r) => r.path !== "/v1/messages").map((r) => `${r.method} ${r.path}`), [], "no other request reached the origin");
   assert.ok(rows.some((r) => r.kind === "final_answer" && r.text === "GOOSE_RAN"), `the run's answer is the model's: ${JSON.stringify(rows).slice(0, 4000)}`);
   assert.equal(rows.findLast((r) => r.kind === "usage")?.usage?.requests, asked.length, "each request booked once");
+});
+
+test("mixed Goose asks expose the second pending approval after one answer, and cancellation withdraws it without another native request", { skip: needsGoose, timeout: 120_000 }, async (t) => {
+  const { fakeAnthropic } = await import(new URL("../../run-adapters-acp/test/fake-anthropic.mjs", import.meta.url).href);
+  const fake = await fakeAnthropic({ step: (body, n) => n === 1 ? { calls: [
+    { tool: "load_skill", input: { name: "test-skill" } },
+    { tool: body.tools.find(tool => /__read$/.test(tool.name)).name, input: { path: "unread.txt" } },
+  ] } : { text: "done" } });
+  t.after(() => fake.close());
+  withEnv(t, { ANTHROPIC_API_KEY: "fake-test-key", ANTHROPIC_BASE_URL: fake.url, AGENT_MODEL: `anthropic/${MODEL}` });
+  const data = await dataWith(t, GOOSE);
+  const { api, store } = await serve(t, { data, faux: undefined, accounts: false, hostApprovals: true });
+  assert.equal((await api("POST", "/agents", agent("mixed-asks", { harness: "goose", model: `anthropic/${MODEL}`,
+    tools: ["read"], tool_settings: { read: { permission: "ask" } } }))).status, 201);
+  const started = await api("POST", "/agents/mixed-asks/runs", { input: { content: "Ask the native skill and read together." } });
+  assert.equal(started.status, 202, JSON.stringify(started.body));
+  const id = started.body.run_id;
+  await follow(api, id, ["input_required"], { deadlineMs: 60_000 });
+  const first = (await api("GET", `/runs/${id}`)).body.pending;
+  assert.equal(first?.kind, "approval");
+  assert.ok(["acp_other", "read"].includes(first.tool));
+  assert.equal((await api("POST", `/runs/${id}/approvals/${first.id}`, { decision: "allow" })).status, 204);
+  const second = await until(async () => {
+    const view = (await api("GET", `/runs/${id}`)).body;
+    return view.status === "input_required" && view.pending?.kind === "approval" && view.pending.id !== first.id && view.pending;
+  }, "the unanswered sibling's own approval card", 30_000);
+  assert.equal(second?.kind, "approval");
+  assert.deepEqual(new Set([first.tool, second.tool]), new Set(["acp_other", "read"]), JSON.stringify({ first, second }));
+  assert.notEqual(second.id, first.id);
+  const commands = await store.commands(id, 0);
+  const approvals = commands.filter(command => command.kind === "approve");
+  assert.equal(approvals.length, 1);
+  assert.notEqual(approvals[0].takenAt, null, "the first approval cannot keep waking the parked run");
+  assert.equal(fake.messages().length, 1, "the unresolved sibling starts no new model request");
+  assert.equal((await api("POST", `/runs/${id}/cancel`)).status, 202);
+  await follow(api, id, ["cancelled"], { deadlineMs: 30_000 });
+  assert.equal((await api("POST", `/runs/${id}/approvals/${second.id}`, { decision: "allow" })).status, 409);
+  const after = (await api("GET", `/runs/${id}`)).body;
+  assert.equal(after.pending, null);
+  assert.equal(fake.messages().length, 1, "cancellation does not re-prompt or execute the waiting read");
 });

@@ -2,7 +2,7 @@ import assert from "node:assert/strict";
 import { once } from "node:events";
 import { mkdirSync, utimesSync, writeFileSync, mkdtempSync, readFileSync, readdirSync, rmSync, statSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { dirname, join } from "node:path";
 import { test } from "node:test";
 import { Worker } from "node:worker_threads";
 import { cli, scratch, server } from "./support.mjs";
@@ -341,9 +341,14 @@ test("a connected agent never sends its saved connector credential to another de
 });
 
 test("a missing or incompatible destination capability refuses before reading the local setup", async t => {
-  for (const capability of [undefined, false, { version: 1, scopes: ["setup"], runtimes: ["codex"] }, { version: 1, runtimes: ["pi"] }, { version: 1, scopes: ["project"], runtimes: ["pi"] }, { version: 1, scopes: ["setup"], runtimes: ["codex"], native_exclusions: [] }]) {
+  for (const [capability, values = {}] of [
+    [undefined], [false], [{ version: 1, scopes: ["setup"], runtimes: ["codex"] }],
+    [{ version: 1, runtimes: ["pi"] }], [{ version: 1, scopes: ["project"], runtimes: ["pi"] }],
+    [{ version: 1, scopes: ["setup"], runtimes: ["pi"] }, { "exclude-native": ["planning"] }],
+    [{ version: 1, scopes: ["setup"], runtimes: ["codex"], native_exclusions: [] }, { from: "codex", "exclude-native": ["plugins"] }],
+  ]) {
     const local = setup(t), peer = destination({ capability: capability ?? null });
-    local.ctx.values = { from: capability?.native_exclusions ? "codex" : "pi", to: "cloud", yes: true, ...(capability?.native_exclusions ? { "exclude-native": ["plugins"] } : {}) };
+    local.ctx.values = { from: "pi", to: "cloud", yes: true, ...values };
     local.ctx.args = ["/projects/example"];
     local.ctx.cli.targetOf = () => target;
     local.ctx.cli.baseOf = value => value;
@@ -373,6 +378,69 @@ test("capture failures explain fixed limits and policy changes without exposing 
     assert.deepEqual(peer.seen.map(request => request.method), ["GET"]);
     assert.equal(local.output().out, "");
   });
+});
+
+test("native provider requirements are disclosed before preview or upload without changing the selected setup", async t => {
+  for (const runtime of ["claude-code", "codex", "pi", "opencode", "goose", "cursor", "antigravity"]) {
+    const local = setup(t), peer = destination(), source = captured();
+    source.target.runtime = source.snapshot.source.runtime = runtime;
+    peer.state.source = source.snapshot.source;
+    source.snapshot.configuration.model = "saved-model";
+    const original = structuredClone(source);
+    const nativeKey = runtime === "cursor" ? "Cursor API key" : runtime === "antigravity" ? "Gemini API key" : undefined;
+    local.ctx.values["dry-run"] = true;
+    assert.equal(await deployCapturedSetup(local.ctx, source, target, { fetch: () => { throw Error("preview must not upload"); } }), 0);
+    assert.equal(JSON.parse(local.output().out).runtime, runtime);
+    if (nativeKey) {
+      assert.ok(local.output().err.includes(nativeKey));
+      assert.match(local.output().err, /provider bills model usage separately/);
+      assert.match(local.output().err, /model gateway/);
+    } else assert.doesNotMatch(local.output().err, /Cursor API key|Gemini API key/);
+    local.clear(); local.ctx.values["dry-run"] = false;
+    assert.equal(await deployCapturedSetup(local.ctx, source, target, { connectOnly: true, fetch: (url, init) => {
+      if (nativeKey) assert.ok(local.output().err.includes(nativeKey), "disclose native provider access before the first write");
+      return peer.fetch(url, init);
+    } }), 0);
+    assert.deepEqual(peer.seen.find(request => request.path.endsWith("/sync")).body.snapshot, original.snapshot);
+    assert.deepEqual(source, original);
+    assert.equal(peer.seen.some(request => request.path.endsWith("/move")), false);
+    for (const secret of [OWNER, ENROLL, CONNECTOR]) assert.equal((local.output().out + local.output().err).includes(secret), false);
+  }
+});
+
+test("native credential blockers direct the retained draft to model settings without binding, moving or exposing credentials", async t => {
+  for (const [runtime, credentialState] of [["cursor", "missing"], ["antigravity", "missing"],
+    ["cursor", "configured"], ["antigravity", "configured"], ["antigravity", "unverified"], ["cursor", "blocker-only"]]) {
+    const local = setup(t), peer = destination({ blocker: true }), source = captured();
+    source.target.runtime = source.snapshot.source.runtime = runtime;
+    peer.state.source = source.snapshot.source;
+    const configured = credentialState === "configured";
+    const fetch = async (url, init) => {
+      const response = await peer.fetch(url, init);
+      if (!new URL(url).pathname.endsWith("/source")) return response;
+      return new Response(JSON.stringify({ ...await response.json(),
+        blockers: [{ code: configured || credentialState === "unverified" ? "prerequisite" : "source_harness_credential_unavailable", message: "Review this requirement." }],
+        ...(credentialState === "blocker-only" ? {} : { harness_credential: { runtime,
+          state: credentialState === "missing" ? "missing" : "configured",
+          ...(configured && runtime === "antigravity" ? { verification: { state: "passed" } } : {}) } }),
+        setup_url: "https://console.example/agents/cloud-id/settings?section=tools" }));
+    };
+    assert.equal(await deployCapturedSetup(local.ctx, source, target, { fetch }), 3);
+    const result = JSON.parse(local.output().out);
+    assert.equal(result.status, "needs_attention");
+    assert.equal(result.agent_id, "remote-existing");
+    assert.equal(result.snapshot, source.snapshot.digest);
+    assert.equal(result.setup_url, "https://console.example/agents/cloud-id/settings?section=tools");
+    if (configured) {
+      assert.match(local.output().err, /Open this agent's Tools settings:/);
+      assert.doesNotMatch(local.output().err, /Open this agent's settings, then select Model, harness & compute:/);
+    } else {
+      assert.match(local.output().err, /Open this agent's settings, then select Model, harness & compute:/);
+      assert.doesNotMatch(local.output().err, /Open this agent's Tools settings:/);
+    }
+    assert.equal(peer.seen.some(request => /\/(?:move|bind|harness-credential)(?:\/|$)/.test(request.path)), false);
+    for (const secret of [OWNER, ENROLL, CONNECTOR]) assert.equal((local.output().out + local.output().err).includes(secret), false);
+  }
 });
 
 test("explicit exclusions reach capture and remain visible in a dry-run without uploads", async t => {
@@ -522,46 +590,131 @@ test("a dashboard workspace mismatch refuses export, and separate authenticated 
 });
 
 
-test("the CLI uploads Pi settings and complete skill assets without application code or Git history", async t => {
-  const { dir, env } = scratch("deploy-source");
-  const destination = await server(t, { data: join(dir, "destination"), env });
+// Version commands are the only native-process boundary this contract permits. The real CLI and
+// HTTP server handle discovery, capture, enrollment, import, publication and guarded activation.
+const sourceSetups = [
+  { runtime: "claude-code", binary: "claude", version: "2.1.322", skillRoot: ".claude/skills", instruction: "CLAUDE.md", args: ["--source-agent", "check"] },
+  { runtime: "codex", binary: "codex", version: "0.172.0" },
+  { runtime: "pi", binary: "pi", version: "1.5.2" },
+  { runtime: "opencode", binary: "opencode", version: "1.19.5", skillRoot: ".opencode/skills", args: ["--source-agent", "review/security"] },
+  { runtime: "goose", binary: "goose", version: "1.59.2" },
+  { runtime: "cursor", binary: "cursor-agent", version: "2026.11.13-eacade1", args: ["--exclude-native", "subagents", "--exclude-native", "planning", "--exclude-native", "task_tracking"] },
+  { runtime: "antigravity", binary: "agy", version: "1.5.14" },
+];
+
+function sourceSetup(dir, setup) {
   const home = join(dir, "source-home"), project = join(dir, "project"), bin = join(dir, "bin");
-  for (const path of [join(home, ".pi/agent"), join(project, ".agents/skills/check"), bin]) mkdirSync(path, { recursive: true });
-  writeFileSync(join(bin, "pi"), '#!/bin/sh\nprintf "1.5.2\\n"\n', { mode: 0o755 });
-  writeFileSync(join(home, ".pi/agent/settings.json"), JSON.stringify({ defaultProvider: "openai", defaultModel: "gpt-5.5", defaultProjectTrust: "always" }));
-  writeFileSync(join(project, "AGENTS.md"), "Use the check skill before answering.");
-  writeFileSync(join(project, "reference.txt"), "Source project asset.");
-  writeFileSync(join(project, ".agents/skills/check/SKILL.md"), "---\nname: check\ndescription: Read the reference.\n---\nRead references.txt.");
-  writeFileSync(join(project, ".agents/skills/check/references.txt"), "Whole skill asset.");
-  const sourceEnv = { ...env, HOME: home, PI_CODING_AGENT_DIR: join(home, ".pi/agent"), PATH: `${bin}:${env.PATH}`, AGENTRUN_API_KEY: destination.token };
-  const args = ["deploy", project, "--from", "pi", "--to", destination.base, "--yes"];
-  const preview = await cli(sourceEnv, [...args, "--dry-run"]);
-  assert.equal(preview.code, 0, preview.err);
-  assert.equal(preview.json().skills, 1);
-  assert.equal(preview.json().scope, "setup");
-  assert.equal(preview.json().application_repository, "not_uploaded");
-  assert.equal(preview.json().git_history, "not_uploaded");
-  assert.equal(preview.json().files, 3);
-  const skill = preview.json().skill_selections[0];
-  assert.equal(skill.source, join(project, '.agents/skills/check'));
-  const omitted = await cli(sourceEnv, [...args, '--dry-run', '--exclude-skill', skill.id]);
-  assert.equal(omitted.code, 0, omitted.err);
-  assert.equal(omitted.json().skills, 0);
-  assert.equal(omitted.json().files, 1, 'the omitted skill directory and its asset do not enter the setup');
-  assert.deepEqual(omitted.json().exclusions, [{ kind: 'skill', name: skill.id, source: skill.source }]);
-  assert.ok(readFileSync(join(skill.source, 'references.txt'), 'utf8').includes('Whole skill asset.'));
-  writeFileSync(join(project, "reference.txt"), "Application code changed after preview and must not affect the setup upload.");
-  const first = await cli(sourceEnv, args);
-  assert.equal(first.code, 3, first.err);
-  assert.equal(first.json().status, "needs_attention");
-  assert.ok(first.json().agent_id);
-  const status = await destination.api("GET", `/agents/${first.json().agent_id}/source`);
-  assert.equal(status.body.snapshot, preview.json().snapshot);
-  assert.equal(status.body.moved, false);
-  assert.equal(status.body.state, "needs_attention");
-  assert.ok(status.body.blockers.length);
-  const retry = await cli(sourceEnv, args);
-  assert.equal(retry.code, 3, retry.err);
-  assert.equal(retry.json().agent_id, first.json().agent_id);
-  assert.equal(`${preview.out}${preview.err}${first.out}${first.err}${retry.out}${retry.err}`.includes(destination.token), false);
+  const put = (path, body, mode = 0o644) => { mkdirSync(dirname(path), { recursive: true }); writeFileSync(path, body, { mode }); };
+  mkdirSync(home, { recursive: true });
+  put(join(bin, setup.binary), `#!/bin/sh\n[ "$1" = '--version' ] && [ "$#" = 1 ] || exit 91\nprintf '%s\\n' '${setup.version}'\n`, 0o755);
+  put(join(project, setup.instruction ?? "AGENTS.md"), "Use the check skill before answering.");
+  put(join(project, "application.ts"), "Application code stays with its Git provider.");
+  const skill = join(project, setup.skillRoot ?? ".agents/skills", "check");
+  put(join(skill, "SKILL.md"), "---\nname: check\ndescription: Read the reference.\n---\nRead [the reference](assets/reference.txt).\n");
+  put(join(skill, "assets/reference.txt"), "Whole skill asset.");
+  const remote = { docs: { url: "https://tools.example.com/mcp" } };
+  if (setup.runtime === "claude-code") {
+    put(join(home, ".claude/settings.json"), JSON.stringify({ agent: "check" }));
+    put(join(home, ".claude/agents/check.md"), "---\nname: check\nmodel: claude-sonnet-4-5\ntools: [Read, mcp__docs__*]\n---\nRead the selected setup skill.\n");
+    put(join(project, ".mcp.json"), JSON.stringify({ mcpServers: remote }));
+  } else if (setup.runtime === "codex") {
+    put(join(home, ".codex/config.toml"), 'model = "gpt-5.5"\napproval_policy = "on-request"\nsandbox_mode = "danger-full-access"\nweb_search = "disabled"\n[features]\napps = false\nplugins = false\nimage_generation = false\ngoals = false\n[cloud.skills]\nenabled = false\n[mcp_servers.docs]\nurl = "https://tools.example.com/mcp"\n');
+  } else if (setup.runtime === "pi") {
+    put(join(home, ".pi/agent/settings.json"), JSON.stringify({ defaultProvider: "openai", defaultModel: "gpt-5.5", defaultProjectTrust: "always" }));
+    put(join(home, ".pi/agent/mcp.json"), JSON.stringify({ mcpServers: remote }));
+  } else if (setup.runtime === "opencode") {
+    put(join(home, ".config/opencode/opencode.json"), JSON.stringify({ model: "openai/gpt-5.5", permission: { task: "deny", todowrite: "deny" }, mcp: { docs: { type: "remote", url: remote.docs.url } } }));
+    put(join(project, ".opencode/agents/review/security.md"), "---\nmodel: openai/gpt-5.5\nmode: primary\npermission:\n  task: deny\n  todowrite: deny\n---\nReview security using the check skill.\n");
+  } else if (setup.runtime === "goose") {
+    put(join(home, ".config/goose/config.yaml"), 'GOOSE_PROVIDER: anthropic\nGOOSE_MODEL: claude-sonnet-4-5\nGOOSE_MODE: approve\nextensions:\n' + ["analyze", "apps", "extensionmanager", "scheduler", "summon", "tom"].map(name => `  ${name}: {enabled: false, type: platform, name: ${name}}\n`).join("") + '  docs: {enabled: true, type: streamable_http, uri: "https://tools.example.com/mcp"}\n');
+  } else if (setup.runtime === "cursor") {
+    put(join(home, ".config/cursor/cli-config.json"), JSON.stringify({ version: 1, hasChangedDefaultModel: true, model: { modelId: "model-explicit" } }));
+    put(join(home, ".cursor/mcp.json"), JSON.stringify({ mcpServers: remote }));
+  } else {
+    put(join(home, ".gemini/antigravity-cli/settings.json"), JSON.stringify({ model: "Gemini 3.5 Flash", modelProvider: "gemini", agentMode: "", toolPermission: "request-review", enableTerminalSandbox: false }));
+    put(join(home, ".gemini/config/mcp_config.json"), JSON.stringify({ mcpServers: { docs: { serverUrl: remote.docs.url } } }));
+  }
+  // Do not inherit another developer's harness config, account, session, provider or project settings.
+  const env = { HOME: home, XDG_CONFIG_HOME: join(home, ".config"),
+    PATH: `${bin}:${dirname(process.execPath)}:/usr/bin:/bin`, LANG: "C.UTF-8", AGENTRUN_BOXES: "none" };
+  return { env, project, skill };
+}
+
+test("the public CLI uploads each named source setup and retries its same pending agent through real HTTP", async t => {
+  const { dir } = scratch("deploy-source");
+  const destination = await server(t, { data: join(dir, "destination"), env: {
+    HOME: join(dir, "destination-home"), XDG_CONFIG_HOME: join(dir, "destination-home/.config"),
+    PATH: `${dirname(process.execPath)}:/usr/bin:/bin`, LANG: "C.UTF-8", AGENTRUN_BOXES: "none", AGENTRUN_SERVE_FAUX_NO_OLLAMA: "1",
+  } });
+  for (const setup of sourceSetups) await t.test(setup.runtime, async () => {
+    const source = sourceSetup(join(dir, setup.runtime), setup);
+    const env = { ...source.env, AGENTRUN_API_KEY: destination.token };
+    const discovery = await cli(env, ["native", "discover", "--project", source.project, "--runtime", setup.runtime]);
+    assert.equal(discovery.code, 0, discovery.err);
+    const selectedName = setup.args?.includes("--source-agent") ? setup.args[setup.args.indexOf("--source-agent") + 1] : undefined;
+    const selected = discovery.json().targets.find(target => selectedName ? target.selector.kind === "agent" && target.selector.name === selectedName : target.selector.kind === "project");
+    assert.equal(selected?.runtime, setup.runtime, discovery.out);
+    assert.ok(selected.skills.includes("check"));
+    assert.ok(selected.mcp_servers.includes("docs"));
+    const args = ["deploy", source.project, "--from", setup.runtime, "--to", destination.base, "--yes", ...setup.args ?? []];
+    const preview = await cli(env, [...args, "--dry-run"]);
+    assert.equal(preview.code, 0, preview.err + preview.out);
+    assert.equal(preview.json().skills, 1);
+    assert.equal(preview.json().scope, "setup");
+    assert.equal(preview.json().application_repository, "not_uploaded");
+    assert.equal(preview.json().git_history, "not_uploaded");
+    assert.equal(preview.json().files, selectedName ? 4 : 3);
+    const skill = preview.json().skill_selections[0];
+    assert.equal(skill.source, source.skill);
+    if (setup.runtime === "pi") {
+      const omitted = await cli(env, [...args, "--dry-run", "--exclude-skill", skill.id]);
+      assert.equal(omitted.code, 0, omitted.err);
+      assert.equal(omitted.json().skills, 0);
+      assert.equal(omitted.json().files, 1, "the omitted skill directory and its asset do not enter the setup");
+      assert.deepEqual(omitted.json().exclusions, [{ kind: "skill", name: skill.id, source: skill.source }]);
+      assert.equal(readFileSync(join(source.skill, "assets/reference.txt"), "utf8"), "Whole skill asset.");
+    }
+    writeFileSync(join(source.project, "application.ts"), "Application code changed after preview and must not affect the setup upload.");
+    const first = await cli(env, args);
+    assert.equal(first.code, 3, first.err + first.out);
+    assert.equal(first.json().status, "needs_attention");
+    const id = first.json().agent_id;
+    assert.ok(id);
+    const path = `/agents/${id}/source`;
+    let status = (await destination.api("GET", path)).body;
+    assert.equal(status.snapshot, preview.json().snapshot);
+    assert.equal(status.scope, "setup");
+    assert.equal(status.moved, false);
+    assert.equal(status.state, "needs_attention");
+    assert.ok(status.blockers.length, "missing destination capabilities cannot claim readiness");
+    assert.equal(status.tool_connections.length, 1);
+    assert.equal(status.tool_connections[0].name, "docs");
+    assert.equal(status.tool_connections[0].ready, false);
+    assert.equal(status.repository, undefined, "repository access starts optional");
+    const agent = (await destination.api("GET", `/agents/${id}`)).body;
+    const revision = agent.revision;
+    assert.equal((await destination.api("POST", `${path}/move`, { snapshot: "f".repeat(64) })).status, 412);
+    assert.equal((await destination.api("POST", `${path}/move`, { snapshot: status.snapshot })).status, 409);
+    const pending = await destination.api("POST", `${path}/repository`, { snapshot: status.snapshot, revision, pending: true });
+    assert.equal(pending.status, 200, JSON.stringify(pending.body));
+    status = (await destination.api("GET", path)).body;
+    assert.equal(status.repository.state, "pending");
+    assert.ok(status.blockers.some(blocker => blocker.code === "repository_connection"));
+    assert.equal((await destination.api("POST", `${path}/move`, { snapshot: status.snapshot })).status, 409);
+    const connected = await cli(env, ["deploy", "--connected", id, "--to", destination.base, "--yes"]);
+    assert.equal(connected.code, 3, connected.err + connected.out);
+    assert.equal(connected.json().agent_id, id);
+    assert.equal((await destination.api("GET", path)).body.snapshot, status.snapshot);
+    assert.equal(connected.json().repository.state, "pending");
+    const retry = await cli(env, args);
+    assert.equal(retry.code, 3, retry.err + retry.out);
+    assert.equal(retry.json().agent_id, id);
+    assert.equal(retry.json().snapshot, preview.json().snapshot);
+    assert.equal((await destination.api("GET", `/agents/${id}`)).body.revision, revision, "a blocked retry cannot activate or create a second revision");
+    const removed = await destination.api("POST", `${path}/repository`, { snapshot: status.snapshot, revision, remove: true });
+    assert.equal(removed.status, 200, JSON.stringify(removed.body));
+    assert.equal(removed.body.repository, undefined);
+    assert.equal(removed.body.snapshot, preview.json().snapshot);
+    assert.equal([discovery, preview, first, connected, retry].map(value => value.out + value.err).join("").includes(destination.token), false);
+  });
 });

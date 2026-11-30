@@ -7907,7 +7907,7 @@ class ImportRemoteTargetBody2(_ImportRemoteTargetBody2Required, total=False):
 
 
 class _ImportRemoteTargetBody2TargetRequired(TypedDict):
-    runtime: Literal["claude-code", "codex", "pi"]
+    runtime: Literal["claude-code", "codex", "pi", "opencode", "goose", "cursor", "antigravity"]
     project: str
     selector: ImportRemoteTargetBody2TargetSelector
     machine_id: str
@@ -8007,7 +8007,7 @@ class ImportRemoteTargetResponse2(TypedDict):
 
 
 class ImportRemoteTargetResponse2Target(TypedDict):
-    runtime: Literal["claude-code", "codex", "pi"]
+    runtime: Literal["claude-code", "codex", "pi", "opencode", "goose", "cursor", "antigravity"]
     project: str
     selector: ImportRemoteTargetResponse2TargetSelector
     machine_id: str
@@ -12995,7 +12995,7 @@ class CapabilitiesSecrets(TypedDict):
 
 class _CapabilitiesSourceDeploymentRequired(TypedDict):
     version: Literal[1]
-    runtimes: list[Literal["claude-code", "codex", "pi"]]
+    runtimes: list[Literal["claude-code", "codex", "pi", "opencode", "goose", "cursor", "antigravity"]]
     scopes: list[Literal["setup"]]
 
 
@@ -13005,7 +13005,7 @@ class CapabilitiesSourceDeployment(_CapabilitiesSourceDeploymentRequired, total=
     project_review: Literal[1]
     tool_selection: Literal[1]
     setup_restore: Literal[1]
-    native_exclusions: list[Literal["apps", "plugins", "image_generation", "cloud_skills", "goals", "web_search"]]
+    native_exclusions: list[Literal["apps", "plugins", "image_generation", "cloud_skills", "goals", "web_search", "planning", "task_tracking", "subagents", "remote_tasks", "remote_files", "code_analysis", "browser", "context_management", "artifact_publish"]]
     repository: CapabilitiesSourceDeploymentRepository
 
 

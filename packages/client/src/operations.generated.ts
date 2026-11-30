@@ -1353,9 +1353,9 @@ export type Capabilities = {
     project_review?: 1;
     tool_selection?: 1;
     setup_restore?: 1;
-    runtimes: Array<"claude-code" | "codex" | "pi">;
+    runtimes: Array<"claude-code" | "codex" | "pi" | "opencode" | "goose" | "cursor" | "antigravity">;
     scopes: Array<"setup">;
-    native_exclusions?: Array<"apps" | "plugins" | "image_generation" | "cloud_skills" | "goals" | "web_search">;
+    native_exclusions?: Array<"apps" | "plugins" | "image_generation" | "cloud_skills" | "goals" | "web_search" | "planning" | "task_tracking" | "subagents" | "remote_tasks" | "remote_files" | "code_analysis" | "browser" | "context_management" | "artifact_publish">;
     repository?: {
       version: 1;
       provider: "github";
@@ -4826,7 +4826,7 @@ export type ImportRemoteTargetBody = {
   target_id: string;
   name?: string;
   target: {
-    runtime: "claude-code" | "codex" | "pi";
+    runtime: "claude-code" | "codex" | "pi" | "opencode" | "goose" | "cursor" | "antigravity";
     project: string;
     selector: {
       kind: "project" | "agent" | "profile";
@@ -4894,7 +4894,7 @@ export type ImportRemoteTargetResponse = {
 } | {
   agent_id: string;
   target: {
-    runtime: "claude-code" | "codex" | "pi";
+    runtime: "claude-code" | "codex" | "pi" | "opencode" | "goose" | "cursor" | "antigravity";
     project: string;
     selector: {
       kind: "project" | "agent" | "profile";
@@ -10456,7 +10456,7 @@ export function resources(call: Call) {
   target_id: string;
   name?: string;
   target: {
-    runtime: "claude-code" | "codex" | "pi";
+    runtime: "claude-code" | "codex" | "pi" | "opencode" | "goose" | "cursor" | "antigravity";
     project: string;
     selector: {
       kind: "project" | "agent" | "profile";
@@ -10488,7 +10488,7 @@ export function resources(call: Call) {
 } ? {
   agent_id: string;
   target: {
-    runtime: "claude-code" | "codex" | "pi";
+    runtime: "claude-code" | "codex" | "pi" | "opencode" | "goose" | "cursor" | "antigravity";
     project: string;
     selector: {
       kind: "project" | "agent" | "profile";

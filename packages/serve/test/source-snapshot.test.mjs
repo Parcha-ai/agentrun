@@ -242,14 +242,15 @@ test('Codex override and selected profile preserve explicit source precedence', 
   await f.put(join(f.home, '.codex', 'AGENTS.md'), 'Inactive global policy.', true);
   await f.put(join(f.home, '.codex', 'AGENTS.override.md'), 'Active global policy.', true);
   await f.put(join(f.project, 'AGENTS.md'), 'Project policy.', true);
-  await f.put(join(f.home, '.codex', 'config.toml'), 'model = "gpt-5.5"\napproval_policy = "on-request"\n' + trusted(f.project), true);
-  await f.put(join(f.home, '.codex', 'review.config.toml'), 'model = "gpt-5.6-sol"\n', true);
+  await f.put(join(f.home, '.codex', 'config.toml'), 'model = "gpt-5.5"\napproval_policy = "on-request"\ndeveloper_instructions = "Inactive user settings."\n' + trusted(f.project), true);
+  await f.put(join(f.home, '.codex', 'review.config.toml'), 'model = "gpt-5.6-sol"\ndeveloper_instructions = "Inactive profile settings."\n', true);
+  await f.put(join(f.project, '.codex', 'config.toml'), 'model = "gpt-5.5"\ndeveloper_instructions = "Active project settings."\n' + await readFile(join(f.project, '.codex', 'config.toml'), 'utf8'), true);
   await f.put(join(f.home, '.codex', 'other.config.toml'), 'hooks = ["unselected-hook"]\n', true);
   f.target.selector = { kind: 'profile', name: 'review' };
   const s = await f.snapshot(); assert.equal(s.complete, true, JSON.stringify(s.blockers));
-  assert.equal(s.configuration.model, 'gpt-5.6-sol');
+  assert.equal(s.configuration.model, 'gpt-5.5');
   assert.equal(s.configuration.permissions.approval_policy, 'on-request');
-  assert.equal(s.instructions.text, 'Active global policy.\n\nProject policy.');
+  assert.equal(s.instructions.text, 'Active global policy.\n\nProject policy.\n\nActive project settings.');
 });
 
 test('Claude named agent carries body, permission restrictions and model after project policy', async t => {

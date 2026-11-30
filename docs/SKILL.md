@@ -1,6 +1,6 @@
 ---
 name: agentrun-setup
-description: Set up AgentRun, an open-source platform for running agents. Offer AgentRun Cloud first, then Deploy locally and Self Host. Guide the person through their chosen destination and whether to deploy an existing local Claude Code, Codex or Pi setup or start a new agent. Use when asked to set up, install or try AgentRun.
+description: Set up AgentRun, an open-source platform for running agents. Offer AgentRun Cloud first, then Deploy locally and Self Host. Guide the person through their chosen destination and whether to deploy an existing local Claude Code, Codex, Pi, OpenCode, Goose, Cursor or Antigravity setup or start a new agent. Use when asked to set up, install or try AgentRun.
 ---
 
 # Set up AgentRun
@@ -251,8 +251,8 @@ remote sign-in.
 ## 4. Look for the agents they already run
 
 On **Check**, use the current project if it is the setup they named; otherwise ask for its folder (free text, one plain message). Discover
-configured Claude Code, Codex and Pi setups with
-`~/.agentrun/bin/agentrun native discover --project <folder>`. The command resolves saved settings,
+configured Claude Code, Codex, Pi, OpenCode, Goose, Cursor and Antigravity setups with
+`~/.agentrun/bin/agentrun native discover --project <folder>`. The shared command resolves saved settings,
 project defaults and supported named agents/profiles without a model call. Do not manually parse configuration,
 read authentication files or transcripts, or scan unrelated projects. An agent does not need a schedule to be deployed. Show the available harness, agent/profile and project,
 then let the person select one or several. Preview and deploy each selected setup with step 5, preserving each identity.
@@ -313,17 +313,50 @@ Use the same process for Cloud, Deploy locally and Self Host. Set the destinatio
 instance URL; keep that choice throughout. On macOS, safe source capture also requires Python 3. If it is unavailable,
 explain the prerequisite and install it only within the person's setup authorization. Linux uses the native reader.
 
+AgentRun Cloud preconfigures access to its supported model gateway; that route requires no provider key from the person.
+Import preserves the selected native harness and exact model. Compatible Claude Code, Codex, Pi, OpenCode and
+Goose configurations can use that gateway when the exact model is available. Cursor and Antigravity currently
+require a separately billed native provider account. Connect that account once in the selected personal or team
+Settings → Connections scope, then explicitly authorize each imported agent to use it. Explain this before upload or requesting credentials;
+never switch the harness or model to avoid the requirement without the person's explicit choice.
+
+Discovery identifies a source setup; the destination must also support its selected harness, exact model and
+permissions. A `native_version` blocker means the source version needs a verified capture adapter; do not silently
+upgrade or downgrade the person's harness. Goose, Cursor and Antigravity require owner installation on the destination.
+For a self-hosted server, its owner uses `agentrun harness install goose`, `agentrun harness install cursor` or
+`agentrun harness install antigravity` with that server's data directory, then restarts it as its harness guide directs.
+On that owner-managed self-hosted path, Antigravity also needs its recipe enabled on both server and runner, a successful `agentrun harness-check --recipe antigravity`
+using that same data directory and exact installed recipe/tree, and the owner's key saved in Settings → Harness keys.
+The check makes model calls using a securely supplied environment key; it does not read the server's saved key.
+An environment key alone does not authorize Antigravity runs. Cursor instead uses the destination's `CURSOR_API_KEY`.
+Installing on the source computer does not install a remote destination's harness. On Cloud, retain the draft and
+report any missing destination installation. When it advertises `source_deployment.harness_accounts: 1`, use the
+existing **Settings → Connections** account controls. Team accounts use that team's admin-managed Connections
+page. Enter a key only in its write-only account form, never in chat. Reuse an existing authorized account without
+key re-entry; connecting an account alone grants no agent access, and personal accounts never silently
+become team accounts. Agent **Model, harness & compute** settings show the authorized account and link to its exact
+scope. Preserve the source model, harness, permissions and skill assets. The provider bills native model usage
+separately; AgentRun bills its own services. Saving an account makes no model call. Antigravity's separate **Verify
+provider access** action requires explicit consent and a selected authorized agent's exact model. A passed check
+is reusable only for that account generation, installed harness and model. Reconcile uncertain saves or checks by
+metadata; never resend a key or repeat a paid check automatically. Explicit disconnection revokes affected grants
+and stops use of that generation; it does not promise erasure of encrypted audit records or backups. Do not choose
+it for the person. Without shared-account support, report the destination prerequisite instead of requesting a
+per-agent key, using a shared operator credential or copying the source login.
+Model and harness authentication are independent at the destination; a source login or subscription is not a
+transferable credential. Keep the selected harness and model when resolving these requirements.
+
 1. **Preview the setup.** Run `~/.agentrun/bin/agentrun connect <folder> --from codex --to <destination> --dry-run`.
-   Use `claude-code` or `pi` for the other harnesses, with `--source-agent NAME` for a named Claude agent or
-   `--profile NAME` for a Codex profile. For a Cloud workspace handoff, also pass `--workspace WORKSPACE_ID`.
+   Use the discovered runtime (`claude-code`, `codex`, `pi`, `opencode`, `goose`, `cursor` or `antigravity`),
+   with `--source-agent NAME` for a named Claude/OpenCode agent or `--profile NAME` for a Codex profile. For a Cloud workspace handoff, also pass `--workspace WORKSPACE_ID`.
    Show the source selection, destination, file/skill/tool counts and blockers. The upload contains the agent's
    instructions, authored skills and their assets, effective settings and tool requirements. The folder selects
    its local configuration context; application files and Git history are not uploaded. Agent setup belongs in
    AgentRun's agent storage. Application code stays in its Git provider and is connected separately. Credentials stay private.
    Unsupported extensions, tools or policy are blockers. Show each one and its effect on the deployed agent.
    If the person explicitly chooses to leave an integration out, pass `--exclude-tool NAME` for that MCP or
-   `--exclude-native CATEGORY` for a supported Codex integration category (`apps`, `plugins`, `image_generation`,
-   `cloud_skills`, `goals`, `web_search`). Keep these exact selections on retries and show the returned `exclusions`.
+   `--exclude-native CATEGORY` for a native integration named in the destination's `source_deployment.native_exclusions`.
+   Explain the lost behavior before requesting that choice. Keep the exact selections on retries and show the returned `exclusions`.
    The dry-run's `skill_selections` lists each skill's name, canonical source directory and full ID. If the person
    chooses to omit a nonportable skill, pass `--exclude-skill ID` using that full ID, once per skill. This omits
    that skill and all its assets; same-name skills from other directories remain selected. Show each excluded
@@ -407,7 +440,8 @@ there, runs the claude-agent harness on them (AgentRun Cloud included). Pro, Fre
 
 On **Model gateway**, they open `<console address>/#/settings/keys` (Settings → Model keys), press **Use a model
 gateway**, enter its address and key there (never in this chat), press **Test**, pick the default model from the list
-it shows, and save; it works without a restart. Every model then goes to the gateway, not to a provider's key.
+it shows, and save; it works without a restart. Gateway-compatible harnesses use that gateway for supported models.
+Cursor and Antigravity retain their native provider connection and its separate authentication and billing.
 
 On **Local model**, only on this computer, Ollama must be running (`ollama serve`, or its app). AgentRun lists its
 models itself, with no key, no gateway and no restart: with no model key saved, the first pulled model with tool calling

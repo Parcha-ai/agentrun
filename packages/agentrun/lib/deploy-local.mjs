@@ -9,11 +9,11 @@ import { refusalExit } from "./login.mjs";
 import { toUrl } from "./target.mjs";
 
 const CAPABILITIES = Object.freeze({ native_execution: false, history_import: false, config_sync: true });
-const RUNTIMES = ["claude-code", "codex", "pi"];
+const RUNTIMES = ["claude-code", "codex", "pi", "opencode", "goose", "cursor", "antigravity"];
 const ID = /^[A-Za-z0-9_-]{1,160}$/;
 const DIGEST = /^[a-f0-9]{64}$/;
 const MAX_BODY = 128 * 1024 * 1024;
-const NATIVE_EXCLUSIONS = ["apps", "plugins", "image_generation", "cloud_skills", "goals", "web_search"];
+const NATIVE_EXCLUSIONS = ["apps", "plugins", "image_generation", "cloud_skills", "goals", "web_search", "planning", "task_tracking", "subagents", "remote_tasks", "remote_files", "code_analysis", "browser", "context_management", "artifact_publish"];
 // Only these fixed exporter explanations may reach output; arbitrary exception text and codes stay private.
 const CAPTURE_DETAILS = new Map([
   ["limit", new Set([
@@ -114,17 +114,17 @@ async function supported(ctx, target, runtime, fetcher) {
 
 function selected(ctx) {
   const { values, args, cli } = ctx;
-  if (!RUNTIMES.includes(values.from)) throw cli.fail(2, "--from must be claude-code, codex or pi.");
-  if (values["source-agent"] && (values.from !== "claude-code" || values.profile)) throw cli.fail(2, "--source-agent selects a Claude Code agent; choose it without --profile.");
+  if (!RUNTIMES.includes(values.from)) throw cli.fail(2, `--from must be one of ${RUNTIMES.join(", ")}.`);
+  if (values["source-agent"] && (!["claude-code", "opencode"].includes(values.from) || values.profile)) throw cli.fail(2, "--source-agent selects a Claude Code or OpenCode agent; choose it without --profile.");
   if (values.profile && values.from !== "codex") throw cli.fail(2, "--profile selects a Codex profile.");
   for (const option of ["force", "params", "pause-source", "agent", "connected"]) if (values[option] !== undefined) throw cli.fail(2, `--${option} does not apply with --from.`);
   const selector = values["source-agent"] ? { kind: "agent", name: values["source-agent"] } : values.profile ? { kind: "profile", name: values.profile } : { kind: "project" };
-  if (selector.name && !/^[\w.@+-]{1,160}$/.test(selector.name)) throw cli.fail(2, "Select an agent/profile using its discovered name.");
+  if (selector.name && (!/^[\w.@+\/-]{1,160}$/.test(selector.name) || selector.name.split("/").some(part => !part || part === "." || part === "..") || values.from !== "opencode" && selector.name.includes("/"))) throw cli.fail(2, "Select an agent/profile using its discovered name.");
   const excludeTools = [...new Set(values["exclude-tool"] ?? [])], excludeNative = [...new Set(values["exclude-native"] ?? [])], excludeSkills = [...new Set(values["exclude-skill"] ?? [])];
   if (excludeSkills.some(id => typeof id !== "string" || !DIGEST.test(id))) throw cli.fail(2, "--exclude-skill requires a full lowercase skill ID from the dry-run's skill_selections; names and shortened IDs are ambiguous.");
   if (excludeTools.some(name => typeof name !== "string" || !name || name.length > 160 || /[\x00-\x1f\x7f]/.test(name))
-    || excludeNative.some(name => !NATIVE_EXCLUSIONS.includes(name)) || excludeNative.length && values.from !== "codex")
-    throw cli.fail(2, "Name each excluded tool explicitly; --exclude-native selects a supported Codex integration category.");
+    || excludeNative.some(name => !NATIVE_EXCLUSIONS.includes(name)))
+    throw cli.fail(2, "Name each excluded tool explicitly; --exclude-native selects a supported native capability category.");
   return { project: resolve(args[0] ?? "."), runtime: values.from, selector, ...(excludeTools.length ? { excludeTools } : {}), ...(excludeNative.length ? { excludeNative } : {}), ...(excludeSkills.length ? { excludeSkills } : {}) };
 }
 function targetOf(ctx) {
@@ -289,9 +289,18 @@ function blocked(ctx, target, status, agentId, scrub, summary = {}) {
   const repository = status.repository ? JSON.parse(scrub.cut(JSON.stringify(status.repository))) : undefined;
   if (repository) say(ctx.io, `Optional GitHub repository: ${repository.state === "ready" ? "Ready" : "Needs setup"}.`);
   const setup = setupLink(status.setup_url);
+  const credential = status.harness_credential;
+  const needsNativeAccess = blockers.some(item => item.code === "source_harness_credential_unavailable")
+    || ["cursor", "antigravity"].includes(credential?.runtime) && (credential.state !== "configured" || credential.reason
+      || credential.runtime === "antigravity" && credential.verification?.state !== "passed");
   if (agentId && status.moved !== true && DIGEST.test(status.snapshot)) say(ctx.io, "Your uploaded setup is retained as an agent draft.");
-  if (setup) say(ctx.io, `Open this agent's Tools settings: ${scrub.cut(setup)}`);
-  if (agentId) say(ctx.io, status.moved === true
+  if (setup) say(ctx.io, needsNativeAccess
+    ? `Open this agent's settings, then select Model, harness & compute: ${scrub.cut(setup)}`
+    : `Open this agent's Tools settings: ${scrub.cut(setup)}`);
+  if (agentId && needsNativeAccess) say(ctx.io, status.moved === true
+    ? "Review the authorized account in Model, harness & compute and any missing connections in Tools. Manage separately billed native accounts once in the selected workspace Settings → Connections, then explicitly authorize this agent; never enter a key in chat. The CLI command below checks and resumes the same agent; your upload and selection are retained."
+    : "Authorize this agent to use an account from the selected workspace Settings → Connections, resolve missing Tools connections, then choose Finish setup. Model, harness & compute links to the authorized account; never enter a key in chat. You can also resume the same agent with the CLI command below; your upload and selection are retained.");
+  else if (agentId) say(ctx.io, status.moved === true
     ? "Review the missing-connection badges in this agent's Tools settings. The CLI command below checks and resumes the same agent; your upload and selection are retained."
     : "Resolve the missing-connection badges in this agent's Tools settings, then choose Finish setup. It becomes Ready after activation. You can also resume the same agent with the CLI command below; your upload and selection are retained.");
   const resume = agentId ? { command: "deploy", args: ["--connected", agentId, "--to", target.base,
@@ -329,6 +338,11 @@ export async function deployCapturedSetup(ctx, captured, target, { fetch: fetche
   if (!snapshot.complete || snapshot.blockers.length) return blocked(ctx, target, snapshot, undefined, wire.scrub, summary);
   say(ctx.io, `Selected ${source.runtime}${source.selector.name ? ` ${source.selector.name}` : " project"}: ${summary.files} files, ${summary.skills} skills, ${summary.tools} tool connections. Destination: ${target.base}.`);
   say(ctx.io, "The upload contains agent instructions, skill assets and supported settings. Application files and Git history stay in the repository connection. Source credentials stay local; model and tool access must be configured at the destination.");
+  if (source.runtime === "cursor" || source.runtime === "antigravity") {
+    const harness = source.runtime === "cursor" ? "Cursor" : "Antigravity";
+    const key = source.runtime === "cursor" ? "Cursor API key" : "Antigravity-compatible Gemini API key";
+    say(ctx.io, `Keeping ${harness}'s native harness and selected model requires a separately billed native provider account (${key}). Cloud preconfigures its compatible model gateway; this native harness uses its provider account. On Cloud, connect the account once in the selected workspace Settings → Connections, then explicitly authorize this agent. Reuse an existing authorized account without key re-entry. The provider bills model usage separately; AgentRun bills its own services. Never send a key in chat.`);
+  }
   if (ctx.values["dry-run"]) { print(ctx.io, { status: "preview", ...summary }); return 0; }
   if (!await confirmation(ctx, `${connectOnly ? "Connect and copy" : "Deploy"} this setup into AgentRun Console?`)) return 2;
   const held = journal(ctx, source, target.base, target.workspace), state = held.state;
@@ -377,7 +391,7 @@ export async function deployCapturedSetup(ctx, captured, target, { fetch: fetche
     const grantOK = (one) => one.agent_id === state.agent_id && canonical(one.source) === canonical(source) && typeof one.enabled === "boolean"
       && typeof one.generation === "string" && one.generation.length > 0 && Number.isSafeInteger(one.sequence) && one.sequence >= -1;
     if (!grantOK(grant)) throw ctx.cli.fail(1, "The destination did not confirm this exact source's setup grant.");
-    if (!grant.enabled) return blocked(ctx, target, { state: "paused", blockers: [{ code: "sync_paused", message: "Source sync is paused in the console. Resume it there before deploying." }] }, undefined, wire.scrub, { ...summary, agent_id: state.agent_id });
+    if (!grant.enabled) return blocked(ctx, target, { state: "paused", blockers: [{ code: "sync_paused", message: "Source sync is paused in the console. Resume it there before finishing setup." }] }, undefined, wire.scrub, { ...summary, agent_id: state.agent_id });
     // Pausing and resuming source sync creates a new grant generation. The confirmed grant above still owns this agent
     // and exact source, so replace the stale request atomically with the snapshot this command just captured and the
     // person confirmed. No request from the old grant is replayed.
@@ -515,11 +529,11 @@ export const SOURCE_OPTIONS = { workspace: { type: "string" }, from: { type: "st
   "exclude-tool": { type: "string", multiple: true }, "exclude-native": { type: "string", multiple: true }, "exclude-skill": { type: "string", multiple: true }, "tool-connection": { type: "string", multiple: true } };
 export const SOURCE_HELP = [
   ["--workspace ID", "require the authenticated destination to be this workspace; sign in there first"],
-  ["--from HARNESS", "deploy agent settings and skills from claude-code, codex or pi; SOURCE selects its configuration folder, without uploading application code or Git history"],
-  ["--source-agent NAME", "the selected named Claude Code agent"], ["--profile NAME", "the selected Codex profile"],
+  ["--from HARNESS", "deploy agent settings and skills from a discovered supported harness; SOURCE selects its configuration folder, without uploading application code or Git history"],
+  ["--source-agent NAME", "the selected named Claude Code or OpenCode agent, including discovered OpenCode namespaces"], ["--profile NAME", "the selected Codex profile"],
   ["--name NAME", "the console agent's name when first connected"], ["--dry-run", "inspect a local setup or connected agent without uploading or deploying"],
   ["--exclude-tool NAME", "explicitly omit this MCP requirement and report it in the import review; repeatable"],
-  ["--exclude-native NAME", `explicitly omit a Codex integration (${NATIVE_EXCLUSIONS.join(", ")}); repeatable`],
+  ["--exclude-native NAME", `explicitly omit a native integration (${NATIVE_EXCLUSIONS.join(", ")}); repeatable`],
   ["--exclude-skill ID", "explicitly omit one skill and its assets using its full ID from dry-run skill_selections; repeatable"],
   ["--tool-connection NAME=ID", "bind a source MCP to the reviewed destination connection; repeatable"],
 ];

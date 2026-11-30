@@ -19,8 +19,8 @@ import { dirname, isAbsolute, join, normalize } from "node:path";
 import { fileURLToPath } from "node:url";
 import { PROTOCOL_VERSION, type ContentBlock, type InitializeResponse, type McpServer as AcpMcpServer, type PermissionOption, type RequestPermissionRequest, type RequestPermissionResponse, type SessionNotification, type SystemPrompt } from "@agentclientprotocol/sdk";
 import type { GateAnswer, GateCall } from "@parcha/agentrun-kernel";
-import type { DriveContext, HostTool, SessionState } from "@parcha/agentrun-kernel/kernel";
-import { askGate, journalRecords, journalTurn, NativeJournal, openTurn, placeSubmissions, recoveryNote, resumeUnstartedCalls, toolBridge, toolKey, transcriptOf, type DanglingCall, type ResultBudget, type ToolBridge, type TranscriptEntry } from "@parcha/agentrun-kernel/process";
+import { pendingSubmissions, type DriveContext, type HostTool, type SessionState } from "@parcha/agentrun-kernel/kernel";
+import { askGate, boundKey, boundTo, journalRecords, journalTurn, NativeJournal, openTurn, placeSubmissions, recoveryNote, resumeUnstartedCalls, toolBridge, toolKey, transcriptOf, type DanglingCall, type ResultBound, type ResultBudget, type ToolBridge, type TranscriptEntry } from "@parcha/agentrun-kernel/process";
 import type { ParentWatch } from "@parcha/agentrun-kernel/host";
 import { announceCall, announcedField, announcesAt, CallIds, declaresProperty, joinsByOne, mcpServerName, MCP_SERVER, namedPerStart, nameCall, namesTooLong, otherServer, ourTool, permissionCallId, toolNotGranted, toolsLeftOut, ungrantedTool, type AcpAnnounces } from "./calls.js";
 import { ACP_CODES } from "./facts.js";
@@ -40,6 +40,8 @@ export const PROMPT_STREAM = "acp.prompt";
 export const CALL_STREAM = "acp.call";
 /** The permission requests for the agent's own tools: `asked` before the gate is, `answered` with what it said. */
 export const PERMISSION_STREAM = "acp.permission";
+/** Gate invocation order across native permissions and host calls, independent of journal stream grouping. */
+const REQUEST_STREAM = "acp.request";
 /** How many of the agent's own calls, in one turn, may park on the person while a call the person allowed on a resume is
  *  still not asked for again. At the limit the turn ends ACP_REASK_LIMIT on the resume, before the agent starts again: an
  *  agent that writes a new command after each restart (Cursor) never gets to the approved one. A call the gate answers
@@ -75,6 +77,9 @@ export const CALL_STOP_MS = 5_000;
 /** The most of an earlier call's input, and of its result or error, a context note quotes. */
 export const NOTE_INPUT_CHARS = 1_000;
 export const NOTE_RESULT_CHARS = 2_000;
+/** Current-turn user text, including recovery quotation, in UTF-8 bytes. Twice a 1 MiB request allows for quotation
+ *  and key-redaction expansion; an aggregate above this bound is refused, never shortened into a different task. */
+export const RECOVERY_INPUT_MAX_BYTES = 2 << 20;
 
 /** The stdio MCP bridge the agent starts when it takes no MCP over HTTP. */
 const STDIO_BRIDGE = fileURLToPath(new URL("./host/mcp-stdio.js", import.meta.url));
@@ -141,6 +146,7 @@ interface Current {
   journal: NativeJournal;
   bridge: ToolBridge;
   signal: AbortSignal;
+  permissionGate?: (call: GateCall, signal: AbortSignal) => Promise<GateAnswer>;
   turn?: Turn;
   /** The calls of ours running: a turn ends (and an interrupt returns) only once they stopped. */
   inflight: Set<Promise<unknown>>;
@@ -179,6 +185,8 @@ interface Runtime {
   dispose(): Promise<void>;
 }
 
+type RequestRecord = { kind: "permission" | "call"; callId: string } | { kind: "begin"; turn: string };
+
 type CallRecord = { type: "seen" | "answered"; callId: string; tool?: string; args?: unknown; text?: string; isError?: boolean; refused?: boolean };
 /** One record of an agent's own permission request:
  *  - `asked`: the request, as the agent sent it; our MCP server's name at the start it was asked in (`ours`); and the
@@ -206,6 +214,66 @@ const outputText = (output: unknown): string => {
   const text = (output as { text?: unknown } | null)?.text;
   return typeof text === "string" ? text : (JSON.stringify(output) ?? String(output));
 };
+
+/** Only current-turn and new pending text becomes recovered user input. Measure its redacted quotation before
+ *  any recovery gate, and again after those gates, since a new message can arrive while permission is pending. */
+function recoveryInputs(state: SessionState, keys: readonly string[]): { state: SessionState; error?: string } {
+  const turn = openTurn(state);
+  if (!turn) return { state };
+  const ids = new Set([...turn.placed, ...pendingSubmissions(state).map((submission) => submission.id)]);
+  const submissions = [];
+  let bytes = 0;
+  for (const submission of state.submissions) {
+    if (!ids.has(submission.id)) { submissions.push(submission); continue; }
+    const text = cutKeys(submission.text ?? "", keys);
+    // Each quoted line gains "> ", and each quoted submission is followed by a newline.
+    bytes += Buffer.byteLength(text, "utf8") + 3;
+    for (let at = text.indexOf("\n"); at !== -1; at = text.indexOf("\n", at + 1)) bytes += 2;
+    if (bytes > RECOVERY_INPUT_MAX_BYTES) return { state, error: `${ACP_CODES.recoveryInputLimit}: the current turn's user text exceeds the ${RECOVERY_INPUT_MAX_BYTES}-byte recovery budget; no shortened prompt was sent` };
+    submissions.push({ ...submission, text });
+  }
+  return { state: { ...state, submissions } };
+}
+
+/** Current-turn results retain the bridge's delivered bound. A completed effect without a delivery record is
+ *  memo-replayed through the bridge, which records its cut and settles the turn budget without running it again.
+ *  Failures remain excerpts; only this prompt projection changes, never the durable tool output. */
+async function recoveryWithResults(ctx: DriveContext, state: SessionState, bridge: ToolBridge, keys: readonly string[]) {
+  const turn = openTurn(state);
+  if (!turn) return undefined;
+  const calls = new Set(turn.calls);
+  const answered = new Map(journalRecords<CallRecord>(state, CALL_STREAM)
+    .filter(record => record.data?.type === "answered" && typeof record.data.text === "string")
+    .map(record => [record.data.callId, record.data.text!]));
+  const outputs = new Map<string, string>();
+  for (const effect of turn.calls) {
+    if (effect.status !== "completed") continue;
+    const callId = effect.key.slice("tool:".length);
+    let text = answered.get(callId);
+    if (text === undefined) {
+      const tool = effect.name.slice("tool.".length);
+      if (!bridge.get(tool)) throw new Error(`acp: the completed ${tool} result cannot be delivered because the tool is no longer granted`);
+      const delivered = await bridge.call(tool, effect.input, callId);
+      text = delivered.text;
+    }
+    const record = ctx.state().effects.get(boundKey(callId));
+    const bound = record?.status === "completed" ? record.output as Partial<ResultBound> | undefined : undefined;
+    const max = bound && [bound.kept, bound.whole, bound.max].every(value => typeof value === "number" && Number.isSafeInteger(value) && value >= 0) ? bound.max : undefined;
+    // Redact the complete text before applying its recorded limit, so a cut cannot expose a key prefix.
+    outputs.set(effect.key, max !== undefined ? boundTo(cutKeys(outputText(effect.output), keys), max).text : cutKeys(text, keys));
+  }
+  const effectOrder = state.effectOrder.map((effect) => {
+    if (!calls.has(effect)) return effect;
+    if (effect.status === "completed") return { ...effect, output: outputs.get(effect.key)! };
+    if (effect.error) return { ...effect, error: { ...effect.error, message: clip(cutKeys(effect.error.message, keys), 1_500) } };
+    return effect;
+  });
+  return recoveryNote({
+    ...state,
+    effectOrder,
+    effects: new Map(effectOrder.map((effect) => [effect.key, effect])),
+  }, { prompts: true, clipChars: RECOVERY_INPUT_MAX_BYTES });
+}
 
 /** Whether every promise in `running` settled within `ms`. */
 async function settledWithin(running: ReadonlySet<Promise<unknown>>, ms: number): Promise<boolean> {
@@ -236,6 +304,27 @@ function unlessAborted<T>(promise: Promise<T>, signal: AbortSignal): Promise<T> 
     signal.addEventListener("abort", stop, { once: true });
     promise.then(resolve, reject).finally(() => signal.removeEventListener("abort", stop));
   });
+}
+
+/** Records a drive's gate invocation order; the raw gate returns PARK before askGate waits for an answer. */
+export function orderedRequestGate(journal: NativeJournal, gate: (call: GateCall) => Promise<GateAnswer>, signal: AbortSignal) {
+  let tail = Promise.resolve();
+  return (kind: "permission" | "call", call: GateCall, own?: AbortSignal): Promise<GateAnswer> => {
+    const stop = own ? AbortSignal.any([signal, own]) : signal;
+    const previous = tail;
+    const result = (async () => {
+      await previous;
+      stop.throwIfAborted();
+      journal.append(REQUEST_STREAM, { kind, callId: call.callId } satisfies RequestRecord, { id: `request:${kind}:${call.callId}` });
+      await journal.flush();
+      stop.throwIfAborted();
+      return gate(call);
+    })();
+    // Keep the tail on actual publication, even if one caller's signal aborts first. Caller cancellation returns
+    // promptly without letting a live sibling overtake that gate. PARK releases the tail before askGate waits.
+    tail = result.then(() => undefined, () => undefined);
+    return unlessAborted(result, stop);
+  };
 }
 
 /** The conversation before the open turn (all of it with none open), as a new agent session reads it: each user
@@ -453,7 +542,7 @@ export function acpHarness(options: AcpHarnessOptions, control?: (drive: DriveCo
    *  been given yet, those taken now and those an earlier drive took before it stopped, for the agent's recovery note.
    *  `limit`: the turn's other calls parked on the person REASK_LIMIT times while an allow went unasked, so the turn ends
    *  here, before the agent starts again. */
-  const settlePermissions = async (ctx: DriveContext, journal: NativeJournal): Promise<{ lines: string[]; limit?: string }> => {
+  const settlePermissions = async (ctx: DriveContext, journal: NativeJournal, only?: string | null): Promise<{ lines: string[]; limit?: string }> => {
     const gate = options.gate;
     if (!gate) return { lines: [] };
     const turn = openTurn(ctx.state());
@@ -464,7 +553,7 @@ export function acpHarness(options: AcpHarnessOptions, control?: (drive: DriveCo
     const given = new Set(records.filter((r) => r?.type === "given").map((r) => r.callId));
     const said = records.filter((r) => r?.type === "answered" && r.settled && r.turn === turnId && !given.has(r.callId)).map((r) => answerLine(askedOf(r.callId), r));
     const answered = new Set(records.filter((r) => r?.type === "answered").map((r) => r.callId));
-    const waiting = records.filter((r) => r?.type === "asked" && !answered.has(r.callId));
+    const waiting = records.filter((r) => r?.type === "asked" && !answered.has(r.callId) && (only === undefined || r.callId === only));
     for (const request of waiting) {
       const kind = request.kind ?? "other";
       const title = request.title ?? kind;
@@ -585,7 +674,7 @@ export function acpHarness(options: AcpHarnessOptions, control?: (drive: DriveCo
       const askedRecord = records.find((r) => r.type === "asked");
       const askedAs = askedRecord?.toolCallId ?? call.toolCallId;
       try {
-        refused = await askGate(options.gate, permissionGateCall(callId, askedAs, kind, title, input, askedRecord?.server ?? server), AbortSignal.any([cur.signal, connection, turn.stop.signal]));
+        refused = await askGate(call => cur.permissionGate!(call, AbortSignal.any([cur.signal, connection, turn.stop.signal])), permissionGateCall(callId, askedAs, kind, title, input, askedRecord?.server ?? server), AbortSignal.any([cur.signal, connection, turn.stop.signal]));
       } catch {
         // Parked, and the session let go (or the turn was cancelled): nothing is answered, nothing recorded.
         return cancelled;
@@ -905,36 +994,90 @@ export function acpHarness(options: AcpHarnessOptions, control?: (drive: DriveCo
       .map((r) => ({ callId: r.data.callId, tool: r.data.tool!, args: r.data.args ?? {} }));
   };
 
+  /** Legacy batches retain order within a stream and between batches, but a mixed batch can lose sibling order. */
+  const recoveryRequests = (state: SessionState): { requests: Exclude<RequestRecord, { kind: "begin" }>[]; error?: string } => {
+    const turn = openTurn(state);
+    const records = journalRecords<CallRecord | PermissionRecord>(state).filter(r => r.at > (turn?.since ?? Number.POSITIVE_INFINITY));
+    const answered = new Set(records.filter(r => r.stream === PERMISSION_STREAM && r.data?.type === "answered").map(r => r.data.callId));
+    const dangling = new Set(danglingCalls(state).map(call => call.callId));
+    const waiting = records.filter(r => (r.stream === PERMISSION_STREAM && r.data?.type === "asked" && !answered.has(r.data.callId)) || (r.stream === CALL_STREAM && r.data?.type === "seen" && dangling.has(r.data.callId)));
+    const requestOf = (r: typeof waiting[number]): Exclude<RequestRecord, { kind: "begin" }> => ({ kind: r.stream === PERMISSION_STREAM ? "permission" : "call", callId: r.data.callId });
+    const key = (r: Exclude<RequestRecord, { kind: "begin" }>) => `${r.kind}:${r.callId}`;
+    const pending = new Map(waiting.map(r => [key(requestOf(r)), requestOf(r)]));
+    const ordered = journalRecords<RequestRecord>(state, REQUEST_STREAM).filter(r => r.at > (turn?.since ?? Number.POSITIVE_INFINITY));
+    const requests: Exclude<RequestRecord, { kind: "begin" }>[] = [];
+    for (const { data } of ordered) {
+      if (data?.kind === "begin" || !data) continue;
+      if (pending.delete(key(data))) requests.push(data);
+    }
+    if (!pending.size) return { requests };
+    // Under this turn's ordered protocol, a seen call without a reference never reached its gate (for example, it
+    // waited behind another host call's mutex). It follows every gate that was already published, not the other way round.
+    if (ordered.some(r => r.data?.kind === "begin" && r.data.turn === turn?.placed[0])) return { requests: [...requests, ...pending.values()] };
+    const refused = { requests: [], error: `${ACP_CODES.recoveryOrder}: the saved turn does not retain the order of its pending native and host approvals; no tools or model were started; review the saved setup before starting a new run` };
+    if (requests.length) return refused;
+    for (const batch of new Set(waiting.map(r => r.batch))) {
+      const siblings = waiting.filter(r => r.batch === batch);
+      const streams = new Set(siblings.map(r => r.stream));
+      if (streams.size < 2) continue;
+      // Insertion order identifies a stream's first entry, not its later entries. Any interleaving is unknowable.
+      if (siblings.length !== streams.size || siblings.some(r => records.find(other => other.batch === batch && other.stream === r.stream) !== r)) return refused;
+    }
+    return { requests: waiting.map(requestOf) };
+  };
+
   async function driveOnce(ctx: DriveContext): Promise<void> {
     const journal = new NativeJournal(ctx);
     // The turn's budget kept on this drive's journal: a resume answers the calls it left on its answer's facts.
     journalTurn(options.resultBudget?.turn, journal);
-    const gate = options.gate;
-    // The gate is asked once the call's `seen` record is in the log: a call the gate parks is found again on a resume.
+    const input = recoveryInputs(ctx.state(), heldKeys());
+    if (input.error) {
+      journal.message({ type: "turn", status: "failed", error: input.error });
+      await journal.flush();
+      return;
+    }
+    const gate = options.gate && orderedRequestGate(journal, options.gate, ctx.signal);
     const bridge = toolBridge(ctx, options.tools, {
-      ...(gate ? { gate: async (call: GateCall) => (await journal.flush(), gate(call)) } : {}),
+      ...(gate ? { gate: (call: GateCall) => gate("call", call, cur.turn?.stop.signal) } : {}),
       beforeNever: () => journal.flush(),
       ...(options.resultBudget ? { budget: options.resultBudget } : {}),
     });
-    const cur: Current = { ctx, journal, bridge, signal: ctx.signal, inflight: new Set() };
+    const cur: Current = { ctx, journal, bridge, signal: ctx.signal, inflight: new Set(),
+      ...(gate ? { permissionGate: (call: GateCall, signal: AbortSignal) => gate("permission", call, signal) } : {}) };
 
-    // A resumed session: each call of ours the agent made and the records never answered goes through the bridge before
-    // the agent starts again. One that never reached its intent (a park held it) runs now, gate first; one whose end the
-    // records hold is read back; one cut off is left to the recovery note. A refused one has no effect, so the note says
-    // it here.
+
+    // Every pending sibling passes its own gate before a native process starts. The first terminal limit stops this
+    // recovery before any later host effect; answers already committed still supply the recovery note.
     const refusedLines: string[] = [];
-    await resumeUnstartedCalls(ctx, bridge, danglingCalls(ctx.state()), async (call, outcome) => {
-      journal.append(CALL_STREAM, { type: "answered", callId: call.callId, text: outcome.text, isError: outcome.isError } satisfies CallRecord, { id: `answered:${call.callId}` });
+    const dangling = new Map(danglingCalls(ctx.state()).map(call => [call.callId, call]));
+    const ordered = recoveryRequests(ctx.state());
+    let permissions = await settlePermissions(ctx, journal, null);
+    let recoveryError = permissions.limit ?? ordered.error;
+    if (!recoveryError) {
+      // Persist the whole proven recovery order before the first gate. A crash between siblings cannot turn a
+      // legacy fallback or a newly queued call into a partially ordered replay.
+      for (const request of ordered.requests) journal.append(REQUEST_STREAM, request, { id: `request:${request.kind}:${request.callId}` });
       await journal.flush();
-      if (!ctx.state().effects.has(toolKey(call.callId))) refusedLines.push(`- ${call.tool}(${clip(JSON.stringify(call.args) ?? "{}", 300)}), call ${call.callId}: refused by the host. Its answer:`, indent(clip(outcome.text, 1500)));
-    });
-    // So is each request for a tool of the agent's own the turn left waiting: its answer is taken now, or the drive parks
-    // here, with no agent started and no prompt sent. Past REASK_LIMIT, the open turn ends here, saying so, with nothing
-    // of the inbox placed: a message sent while the run waited is a turn of its own, below, the agent started for it.
-    const { lines: permissionLines, limit: reaskLimit } = await settlePermissions(ctx, journal);
-    if (reaskLimit) {
-      log("acp: the agent kept asking for other calls instead of the allowed one", { limit: REASK_LIMIT });
-      journal.message({ type: "turn", status: "failed", error: reaskLimit } satisfies TranscriptEntry);
+    }
+    for (const request of ordered.requests) {
+      if (recoveryError) break;
+      if (request.kind === "permission") {
+        permissions = await settlePermissions(ctx, journal, request.callId);
+        recoveryError = permissions.limit;
+      } else {
+        const call = dangling.get(request.callId);
+        if (!call) continue;
+        await resumeUnstartedCalls(ctx, bridge, [call], async (call, outcome) => {
+          journal.append(CALL_STREAM, { type: "answered", callId: call.callId, text: outcome.text, isError: outcome.isError } satisfies CallRecord, { id: `answered:${call.callId}` });
+          await journal.flush();
+          if (!ctx.state().effects.has(toolKey(call.callId))) refusedLines.push(`- ${call.tool}(${clip(JSON.stringify(call.args) ?? "{}", 300)}), call ${call.callId}: refused by the host. Its answer:`, indent(clip(outcome.text, 1500)));
+        });
+      }
+    }
+    const permissionLines = permissions.lines;
+    if (recoveryError) {
+      log("acp: the saved turn cannot continue", { code: recoveryError.split(":", 1)[0] });
+      journal.message({ type: "turn", status: "failed", error: recoveryError } satisfies TranscriptEntry);
       await journal.flush();
       await ctx.refresh();
       if (ctx.pending().length === 0) return;
@@ -982,6 +1125,8 @@ export function acpHarness(options: AcpHarnessOptions, control?: (drive: DriveCo
         return refused;
       }
       // The send's mark, in the log first: a crash between the two reads "marked, maybe sent", never sent twice.
+      const turnId = openTurn(ctx.state())?.placed[0] ?? submission;
+      journal.append(REQUEST_STREAM, { kind: "begin", turn: turnId } satisfies RequestRecord, { id: `request-turn:${turnId}` });
       journal.append(PROMPT_STREAM, { submission, ...(covers.length ? { covers: [...covers] } : {}) });
       // The instructions this prompt carries are recorded given only with a copy of the agent's history taken after it
       // answered (below): a crash before that leaves a copy without them, and the next load gives them again.
@@ -1056,13 +1201,20 @@ export function acpHarness(options: AcpHarnessOptions, control?: (drive: DriveCo
     try {
       // A turn a crash cut off: the kernel's note (quoting the turn's prompts, which a new agent session never saw), as a
       // user message, with the pending messages it carries.
-      const note = reaskLimit ? undefined : recoveryNote(ctx.state(), { prompts: true });
+      await ctx.refresh();
+      const currentInput = recoveryInputs(ctx.state(), heldKeys());
+      if (currentInput.error) {
+        journal.message({ type: "turn", status: "failed", error: currentInput.error });
+        await journal.flush();
+        return;
+      }
+      const note = recoveryError ? undefined : await recoveryWithResults(ctx, currentInput.state, bridge, heldKeys());
       if (note) {
-        const text = [
+        const text = cutKeys([
           note.text,
           ...(refusedLines.length ? [`The host answered these calls of yours since:\n${refusedLines.join("\n")}`] : []),
           ...(permissionLines.length ? [`The person answered these requests of yours while the run waited:\n${permissionLines.join("\n")}`] : []),
-        ].join("\n\n");
+        ].join("\n\n"), heldKeys());
         journal.message({ type: "message", role: "user", text, synthetic: "recovery" });
         await placeSubmissions(ctx, note.pending);
         await runTurn([text], `recovery:${transcriptOf(ctx.state()).length}`, [...note.turn.placed, ...note.pending.map((s) => s.id)]);

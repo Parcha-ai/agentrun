@@ -98,7 +98,7 @@ export function sourceAccountMetadataValid(value: unknown): value is SourceNativ
 /** Boolean-only private check, including escaped/percent/base64/hex spellings used by the existing
  * held-secret scanner. The credential strings and matcher exist only for this bounded call. */
 export function sourceAccountContainsSecret(bytes: Uint8Array, contents: Iterable<string>, runtime?: SourceRuntime): boolean {
-  const privateStore = runtime !== undefined && sourceRuntimeProtocol(runtime) === "pi-settings";
+  const privateStore = runtime !== undefined && !["codex-json", "claude-json"].includes(sourceRuntimeProtocol(runtime));
   if (bytes.length > 65_536) return privateStore; // Codex's separate account projection blocks oversized input.
   const values: string[] = [];
   try {
@@ -110,7 +110,7 @@ export function sourceAccountContainsSecret(bytes: Uint8Array, contents: Iterabl
       const { value, parent } = pending.pop()!;
       if (!value || typeof value !== "object") continue;
       for (const [key, child] of Object.entries(value)) {
-        const piSecret = privateStore && (parent === "env" || /^(?:access|refresh|accessToken|refreshToken|clientSecret|codeVerifier|verifier)$/i.test(key));
+        const piSecret = privateStore && (parent === "env" || /^(?:key|access|refresh|accessToken|refreshToken|clientSecret|codeVerifier|verifier)$/i.test(key));
         if (typeof child === "string" && child && (keyShaped(key) || piSecret)) values.push(child);
         else if (child && typeof child === "object") pending.push({ value: child, parent: key });
       }

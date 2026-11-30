@@ -293,9 +293,9 @@ export interface components {
       project_review?: 1;
       tool_selection?: 1;
       setup_restore?: 1;
-      runtimes: ("claude-code" | "codex" | "pi")[];
+      runtimes: ("claude-code" | "codex" | "pi" | "opencode" | "goose" | "cursor" | "antigravity")[];
       scopes: "setup"[];
-      native_exclusions?: ("apps" | "plugins" | "image_generation" | "cloud_skills" | "goals" | "web_search")[];
+      native_exclusions?: ("apps" | "plugins" | "image_generation" | "cloud_skills" | "goals" | "web_search" | "planning" | "task_tracking" | "subagents" | "remote_tasks" | "remote_files" | "code_analysis" | "browser" | "context_management" | "artifact_publish")[];
       repository?: {
         version: 1;
         provider: "github";
@@ -5433,7 +5433,7 @@ export interface operations {
       target_id: string;
       name?: string;
       target: {
-        runtime: "claude-code" | "codex" | "pi";
+        runtime: "claude-code" | "codex" | "pi" | "opencode" | "goose" | "cursor" | "antigravity";
         project: string;
         selector: {
           kind: "project" | "agent" | "profile";
@@ -5501,7 +5501,7 @@ export interface operations {
     } | {
       agent_id: string;
       target: {
-        runtime: "claude-code" | "codex" | "pi";
+        runtime: "claude-code" | "codex" | "pi" | "opencode" | "goose" | "cursor" | "antigravity";
         project: string;
         selector: {
           kind: "project" | "agent" | "profile";

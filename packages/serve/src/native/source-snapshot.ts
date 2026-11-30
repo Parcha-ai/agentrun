@@ -12,16 +12,21 @@ import { secretsIn, keyShaped } from "../secret-cut.js";
 import { secretShapes, valueMatcher } from "../learn/secrets.js";
 import type { SourceSnapshot, SourceSnapshotOptions, SourceSnapshotEntry } from "./source-snapshot-types.js";
 import { removeOwnedCaptureHooks } from "./source-capture-hooks.js";
-import { sourceRuntimeProtocol, sourceSkillId, sourceSkillKey, SOURCE_NATIVE_EXCLUSIONS } from "./source-snapshot-types.js";
+import { sourceRuntimeProtocol, sourceSkillId, sourceSkillKey, SOURCE_NATIVE_EXCLUSIONS, type SourceNativeCapability } from "./source-snapshot-types.js";
 import { sourceCodexSetting, sourceCodexNativeProjection, sourceCodexInactiveHookState } from "./source-codex-config.js";
 import { portableRemoteMcp } from "./source-mcp-remote.js";
 import { inspectCodexPolicyAccount, codexPolicyEvidence } from "./source-codex-policy.js";
-import { isNativeRuntime } from "./runtimes.js";
+import { isNativeRuntime, SOURCE_RUNTIME_FACTS } from "./runtimes.js";
 import { SOURCE_CODEX_FEATURES, SOURCE_CODEX_VERSIONS, sourceNativeTools } from "./source-runtime-tools.js";
 import { claudeMcpSelector, nativeToolNames, selectedMcpServer, sourceMcpSelection } from "./source-mcp-selection.js";
 import { sourceSnapshotDigest } from "./source-snapshot-types.js";
 import { sourceAccountContainsSecret, sourceAccountMetadata } from "./source-account.js";
 import { capturePiSetup, PI_CONTEXT_FILES } from "./source-pi.js";
+import { captureOpenCodeSetup } from "./source-opencode.js";
+import { captureGooseSetup } from "./source-goose.js";
+import { captureCursorSetup, cursorSkillEligible } from "./source-cursor.js";
+import { captureAntigravitySetup } from "./source-antigravity.js";
+import { parseSourceConfiguration, sourceConfigHome, type PortableSetupInput } from "./source-portable.js";
 import { PosixSourceReader, PosixSourceHandle } from "./source-posix.js";
 import { SourceSnapshotError } from "./source-snapshot-error.js";
 export { SourceSnapshotError } from "./source-snapshot-error.js";
@@ -30,8 +35,9 @@ export type * from "./source-snapshot-types.js";
 export { sourceSnapshotDigest } from "./source-snapshot-types.js";
 
 const SYSTEM_POLICY_PATHS = ["/etc/codex/config.toml", "/etc/codex/requirements.toml", "/etc/codex/managed_config.toml"] as const;
+const PORTABLE_SYSTEM_POLICY_PATHS = ["/etc/goose/config.yaml", "/etc/opencode/opencode.json", "/etc/opencode/opencode.jsonc", "/Library/Application Support/opencode/opencode.json", "/Library/Application Support/opencode/opencode.jsonc", "/Library/Managed Preferences/ai.opencode.managed.plist", "/etc/antigravity/admin_settings.json", "/Library/Application Support/Antigravity/admin_settings.json"];
 export async function macOSSystemPolicyPath(path: string, link: (path: string) => Promise<string> = path => readlink(path, "utf8")): Promise<string> {
-  if (!(SYSTEM_POLICY_PATHS as readonly string[]).includes(path)) return path;
+  if (!(SYSTEM_POLICY_PATHS as readonly string[]).includes(path) && !PORTABLE_SYSTEM_POLICY_PATHS.filter(path => path.startsWith("/etc/")).includes(path)) return path;
   let target: string;
   try { target = await link("/etc"); }
   catch { throw new SourceSnapshotError("source_unavailable", "The macOS system policy path could not be checked safely."); }
@@ -114,6 +120,7 @@ class Reader {
   private readonly skillLinks = new Map<string, { target: string; stamp: string }>();
   readonly policyStamps = new Map<string, string | null>();
   private readonly accountStamps = new Map<string, string>();
+  readonly remoteConfiguration = new Map<string, boolean>();
   private readonly checkedContents = new Map<string, string>();
   private checkedContentBytes = 0;
   readonly objectStamps = new Map<string, string>();
@@ -224,7 +231,11 @@ class Reader {
     const piMetadata = sourceRuntimeProtocol(this.options.target.runtime) === "pi-settings" && ((PI_CONTEXT_FILES as readonly string[]).includes(basename(path)) && within(dirname(path), this.options.target.project)
       || basename(path) === ".git" && within(dirname(path), this.options.target.project)
       || basename(path) === "skills" && basename(dirname(path)) === ".agents" && within(dirname(dirname(path)), this.options.target.project));
-    if (!this.granted(path) && !(SYSTEM_POLICY_PATHS as readonly string[]).includes(path) && !piMetadata) throw new SourceSnapshotError("source_unavailable", "A required policy path is outside the source grant.");
+    const portableMetadata = ["opencode-settings", "goose-settings", "cursor-settings", "antigravity-settings"].includes(sourceRuntimeProtocol(this.options.target.runtime))
+      && (PORTABLE_SYSTEM_POLICY_PATHS.includes(path) || path === `/Library/Managed Preferences/${basename(this.options.home)}/ai.opencode.managed.plist`
+        || within(dirname(path), this.options.target.project) && [".git", "AGENTS.md", "GEMINI.md", "CLAUDE.md", "CLAUDE.local.md", "CONTEXT.md", ".goosehints", ".opencode", ".cursor", ".cursorignore", ".cursorrules", ".agents", ".claude", "opencode.json", "opencode.jsonc"].includes(basename(path))
+        || (() => { for (let dir = this.options.target.project; ; dir = dirname(dir)) { if ([".opencode", ".cursor", ".agents", ".agent", "_agents", "_agent", ".claude", ".codex", ".grok", ".goose"].some(name => within(join(dir, name), path))) return true; if (dir === dirname(dir)) return false; } })());
+    if (!this.granted(path) && !(SYSTEM_POLICY_PATHS as readonly string[]).includes(path) && !piMetadata && !portableMetadata) throw new SourceSnapshotError("source_unavailable", "A required policy path is outside the source grant.");
     let handle: SourceHandle | undefined, stamp: string | null = null;
     try { handle = await this.open(this.portable ? await macOSSystemPolicyPath(path) : path); stamp = signature(await handle.stat()); }
     catch (error) { if (error instanceof SourceSnapshotError) throw error; if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw new SourceSnapshotError("source_unavailable", "Required native policy could not be checked safely."); }
@@ -283,13 +294,17 @@ class Reader {
         while (offset < bytes.length) { const read = await handle.read(bytes, offset, bytes.length - offset, offset); if (!read.bytesRead) break; offset += read.bytesRead; this.check(); }
         if (offset !== before.size || signature(await handle.stat()) !== stamp) throw new SourceSnapshotError("source_changed", "Source account metadata changed during export.");
         projection = sourceAccountMetadata(bytes.subarray(0, offset)); stamp += ":" + hash(bytes.subarray(0, offset));
+        if (!fresh && sourceRuntimeProtocol(this.options.target.runtime) === "opencode-settings") {
+          try { const value = JSON.parse(bytes.subarray(0, offset).toString("utf8")); this.remoteConfiguration.set(path, Object.values(object(value)).some(item => object(item).type === "wellknown")); }
+          catch { this.remoteConfiguration.set(path, true); }
+        }
         if (fresh && this.accountStamps.get(path) !== stamp + ":" + canonical(projection)) throw new SourceSnapshotError("source_changed", "Source account metadata changed during export.");
         if (fresh && sourceAccountContainsSecret(bytes.subarray(0, offset), function* (contents: Iterable<string>) { if (metadata) yield metadata; yield* contents; }(this.checkedContents.values()), this.options.target.runtime))
           throw new SourceSnapshotError("source_unavailable", "Source content contains a native credential and cannot be exported.");
         await inspectCodexPolicyAccount(this.options, bytes.subarray(0, offset), fresh);
         if (signature(await handle.stat()) !== signature(before)) throw new SourceSnapshotError("source_changed", "Source account metadata changed during policy inspection.");
       } else {
-        if (sourceRuntimeProtocol(this.options.target.runtime) === "pi-settings") throw new SourceSnapshotError("source_unavailable", "Pi authentication metadata exceeds its private inspection bound.");
+        if (!isNativeRuntime(this.options.target.runtime)) throw new SourceSnapshotError("source_unavailable", "Source authentication metadata exceeds its private inspection bound.");
         projection = sourceAccountMetadata(new Uint8Array(65_537));
       }
     } catch (error) {
@@ -488,7 +503,7 @@ export async function exportSourceSnapshot(options: SourceSnapshotOptions): Prom
     const value = await read(path, "configuration"); if (!value?.bytes) return {};
     const expected = target.configuration.find(x => x.path === path)?.sha256;
     if (expected && hash(value.bytes) !== expected) throw new SourceSnapshotError("source_changed", "Configuration changed after discovery; discover the selected target again.");
-    try { return object(path.endsWith(".toml") ? toml(text(value.bytes)) : JSON.parse(text(value.bytes))); }
+    try { return parseSourceConfiguration(path, text(value.bytes), { jsonc: sourceRuntimeProtocol(target.runtime) === "opencode-settings" }); }
     catch { block("configuration_parse", "Required configuration could not be parsed.", basename(path)); return {}; }
   };
   const captureHooks = async (path: string, value: Record<string, any>): Promise<Record<string, any>> => {
@@ -523,7 +538,6 @@ export async function exportSourceSnapshot(options: SourceSnapshotOptions): Prom
     || [...excludedSkills].some(name => typeof name !== "string" || !/^[a-f0-9]{64}$/.test(name))
     || excludedSkills.size && !setup || excludedTools.size + excludedNative.size + excludedSkills.size > 256)
     throw new SourceSnapshotError("source_unavailable", "The source deployment exclusions are invalid.");
-  if (excludedNative.size && sourceRuntimeProtocol(target.runtime) !== "codex-json") block("native_exclusion", "Native capability exclusions require a supported Codex source.", "configuration/exclusions");
   for (const [kind, values] of [["tool", excludedTools], ["native", excludedNative]] as const)
     for (const name of [...values].sort()) if (await safe(Buffer.from(name), "configuration/exclusions")) (result.exclusions ??= []).push({ kind, name });
   const codexTools = sourceRuntimeProtocol(target.runtime) === "codex-json";
@@ -707,6 +721,19 @@ export async function exportSourceSnapshot(options: SourceSnapshotOptions): Prom
         if (await reader.policyPresent(path)) block("source_scope", "A required Pi instruction or resource lies outside the approved source folders.", "configuration/source_roots");
         return false;
       } });
+  } else if (["opencode-settings", "goose-settings", "cursor-settings", "antigravity-settings"].includes(sourceRuntimeProtocol(target.runtime))) {
+    const portableContext = async (path: string): Promise<boolean> => {
+      if (reader.granted(path)) return reader.policyPresent(path);
+      if (await reader.policyPresent(path)) block("source_scope", "A required native instruction or configuration lies outside the approved source folders.", path);
+      return false;
+    };
+    const portableRead: PortableSetupInput["read"] = async (path, label) => reader.granted(path) ? read(path, label) : (await portableContext(path), null);
+    const input: PortableSetupInput = { target, home: options.home, configHome: options[SOURCE_RUNTIME_FACTS[target.runtime].homeOption] ?? sourceConfigHome(target.runtime, options.home, options.environment ?? {}), environment: options.environment ?? {}, excludeNative: options.excludeNative, result,
+      read: portableRead, config: async path => reader.granted(path) ? config(path) : (await portableContext(path), {}), instruction, tools, context: portableContext, block,
+      directories: async path => { const value = await portableRead(path, "configuration"); const names: string[] = []; for (const name of value?.names ?? []) if (await reader.isDirectory(join(path, name))) names.push(name); return names; },
+      policyPresent: path => reader.policyPresent(path), privateMetadata: async path => { await reader.accountMetadata(path); },
+      remoteConfiguration: async path => { await reader.accountMetadata(path); return reader.remoteConfiguration.get(path) ?? false; } };
+    piSkillRoots = await (sourceRuntimeProtocol(target.runtime) === "opencode-settings" ? captureOpenCodeSetup : sourceRuntimeProtocol(target.runtime) === "goose-settings" ? captureGooseSetup : sourceRuntimeProtocol(target.runtime) === "cursor-settings" ? captureCursorSetup : captureAntigravitySetup)(input);
   } else if (sourceRuntimeProtocol(target.runtime) === "codex-json") {
     const home = options.codexHome ?? join(options.home, ".codex");
     for (const path of SYSTEM_POLICY_PATHS) if (await reader.policyPresent(path))
@@ -737,11 +764,12 @@ export async function exportSourceSnapshot(options: SourceSnapshotOptions): Prom
       const hooks = await captureHooks(path, await config(path));
       if (Object.keys(hooks).length) block("hooks", "Source hooks need an explicit destination equivalent; they were not silently dropped.", "configuration/hooks");
     }
-    const configs = [join(home, "config.toml"), ...ancestors.map(dir => join(dir, ".codex", "config.toml")), ...(target.selector.kind === "profile" ? [join(home, `${target.selector.name}.config.toml`)] : [])];
+    const configs = [join(home, "config.toml"), ...(target.selector.kind === "profile" ? [join(home, `${target.selector.name}.config.toml`)] : []), ...ancestors.map(dir => join(dir, ".codex", "config.toml"))];
     for (const file of target.configuration) if (basename(file.path) === "config.toml" && !configs.includes(file.path))
       block("configuration_precedence", "A discovered configuration layer has unresolved precedence or lies outside the selected project scope.", "configuration");
     const userConfig = await config(join(home, "config.toml"));
     const selectedTrust = object(object(userConfig.projects)[root]).trust_level;
+    let developerInstructions: { path: string; content: string } | undefined;
     for (const path of configs) {
       const value = path === join(home, "config.toml") ? userConfig : await config(path);
       // Codex gates project layers using trusted configuration, before loading the layer itself.
@@ -793,10 +821,11 @@ export async function exportSourceSnapshot(options: SourceSnapshotOptions): Prom
           for (const [name, value] of Object.entries(object(setting))) toolDefinitions.set(name, mergeTable(toolDefinitions.get(name) ?? {}, object(value)));
         }
         else if (key === "cli_auth_credentials_store" && setting === "file") { /* supported private metadata projection; never exported credentials */ }
-        else if (key === "developer_instructions" && typeof setting === "string") await instruction(path, setting);
+        else if (key === "developer_instructions" && typeof setting === "string") developerInstructions = { path, content: setting };
         else block("unsupported_setting", "This Codex setting needs an explicit managed equivalent.", `configuration/${key}`);
       }
     }
+    if (developerInstructions) await instruction(developerInstructions.path, developerInstructions.content);
     await tools(Object.fromEntries(toolDefinitions), "tools");
     modelCache = await config(join(home, "models_cache.json"));
     // Both cache reads stay stable with identical inode, size and mode. Only a verified fetched_at refresh may
@@ -902,14 +931,21 @@ export async function exportSourceSnapshot(options: SourceSnapshotOptions): Prom
   result.configuration.native_tools = native.tools;
   for (const reason of native.blockers) block(reason.code, reason.message, reason.path);
   }
+  if (result.configuration.native_tools) {
+    const excludedCapabilities = new Set([...excludedNative].map(name => name === "image_generation" ? "image_generate" : name) as SourceNativeCapability[]);
+    const evidence = result.configuration.native_tools;
+    const removed = evidence.capabilities.filter(name => excludedCapabilities.has(name));
+    evidence.capabilities = evidence.capabilities.filter(name => !excludedCapabilities.has(name));
+    evidence.disabled = [...new Set([...evidence.disabled, ...removed])].sort();
+  }
   const skillNames = new Set<string>(), skillSources = new Set<string>(), excludedSkillNames = new Set<string>(), matchedSkillExclusions = new Set<string>();
   for (const file of target.configuration.filter(file => basename(file.path) === "SKILL.md")) {
     const source = await skillSource(dirname(file.path)); if (!source) continue;
     const definition = await read(join(source, "SKILL.md"), "skills");
     if (definition?.bytes && hash(definition.bytes) !== file.sha256) throw new SourceSnapshotError("source_changed", "An authored skill changed after discovery.");
-    if (definition?.bytes) skillSources.add(source);
+    if (definition?.bytes && isNativeRuntime(target.runtime)) skillSources.add(source);
   }
-  const skillRoots = sourceRuntimeProtocol(target.runtime) === "pi-settings" ? piSkillRoots : sourceRuntimeProtocol(target.runtime) === "codex-json"
+  const skillRoots = !isNativeRuntime(target.runtime) ? piSkillRoots : sourceRuntimeProtocol(target.runtime) === "codex-json"
     ? [join(options.codexHome ?? join(options.home, ".codex"), "skills"), join(options.home, ".agents", "skills"), ...ancestors.flatMap(dir => [join(dir, ".agents", "skills"), join(dir, ".codex", "skills")])]
     : [join(options.claudeHome ?? join(options.home, ".claude"), "skills"), ...ancestors.map(dir => join(dir, ".claude", "skills"))];
   const piSkills = async (directory: string): Promise<void> => {
@@ -933,9 +969,23 @@ export async function exportSourceSnapshot(options: SourceSnapshotOptions): Prom
     // Codex discovers nested skill directories to this depth and ignores hidden directories.
     if (depth < 6) for (const name of value.names) if (!name.startsWith(".")) await codexSkills(join(selected, name), depth + 1, seen);
   };
+  const portableSkillOrigins = new Map<string, string>();
+  const portableSkills = async (directory: string, depth = 0, seen = new Set<string>(), origin = directory): Promise<void> => {
+    if (sourceRuntimeProtocol(target.runtime) === "antigravity-settings" && depth > 1) return;
+    if (sourceRuntimeProtocol(target.runtime) === "cursor-settings" && !cursorSkillEligible(directory, depth)) return;
+    if (!reader.granted(directory)) { if (await reader.policyPresent(directory)) block("source_scope", "A required skill lies outside the approved source folders.", directory); return; }
+    const selected = await skillSource(directory); if (!selected || seen.has(selected) || !await reader.isDirectory(selected)) return;
+    seen.add(selected);
+    const value = await read(selected, "skills"); if (!value?.names) return;
+    if (value.names.includes("SKILL.md")) { skillSources.add(selected); if (!portableSkillOrigins.has(selected)) portableSkillOrigins.set(selected, origin); }
+    if (depth > 32) { block("skill_definition", "The authored skill directory exceeds its supported nesting depth.", directory); return; }
+    for (const name of value.names) if (sourceRuntimeProtocol(target.runtime) === "goose-settings" ? ![".git", ".hg", ".svn"].includes(name)
+      : sourceRuntimeProtocol(target.runtime) === "opencode-settings" ? /\/(?:\.claude|\.agents)\/skills$/.test(origin) || !name.startsWith(".") : !name.startsWith(".") && name !== "node_modules") await portableSkills(join(selected, name), depth + 1, seen, origin);
+  };
   for (const directory of new Set(skillRoots)) {
     if (sourceRuntimeProtocol(target.runtime) === "pi-settings") { await piSkills(directory); continue; }
     if (sourceRuntimeProtocol(target.runtime) === "codex-json") { await codexSkills(directory); continue; }
+    if (!isNativeRuntime(target.runtime)) { await portableSkills(directory); continue; }
     const selected = await skillSource(directory); if (!selected) continue;
     const value = await read(selected, "skills");
     for (const name of value?.names ?? []) {
@@ -944,20 +994,36 @@ export async function exportSourceSnapshot(options: SourceSnapshotOptions): Prom
       if (source && (await read(join(source, "SKILL.md"), "skills"))?.bytes) skillSources.add(source);
     }
   }
-  const orderedSkills = [...skillSources].sort((a, b) => Number(within(root, b)) - Number(within(root, a)) || basename(a).localeCompare(basename(b)) || a.localeCompare(b));
+  let orderedSkills = [...skillSources];
+  if (isNativeRuntime(target.runtime) || sourceRuntimeProtocol(target.runtime) === "pi-settings") orderedSkills.sort((a, b) => Number(within(root, b)) - Number(within(root, a)) || basename(a).localeCompare(basename(b)) || a.localeCompare(b));
+  else {
+    const selected = new Map<string, string>();
+    for (const source of orderedSkills) {
+      const body = (await read(join(source, "SKILL.md"), "skills"))?.bytes?.toString("utf8"), front = body?.match(/^---\r?\n([\s\S]*?)\r?\n---(?:\r?\n|$)/)?.[1];
+      let name = basename(source);
+      try { const declared = front && object(parseDocument(front).toJS({ maxAliasCount: 0 })).name; if (sourceRuntimeProtocol(target.runtime) !== "cursor-settings" && typeof declared === "string") name = declared; } catch { /* captured validation below */ }
+      if (sourceRuntimeProtocol(target.runtime) === "cursor-settings") name = source.replace(/\/(?:\.cursor|\.claude|\.codex|\.grok|\.agents)\/(skills\/.*)$/, "::$1");
+      if (sourceRuntimeProtocol(target.runtime) === "goose-settings" && selected.has(name) && portableSkillOrigins.get(source) === portableSkillOrigins.get(selected.get(name)!))
+        block("skill_precedence", "Distinct same-name Goose skills in one root have no stable source precedence; choose explicit authored directories.", source);
+      if (sourceRuntimeProtocol(target.runtime) === "opencode-settings" && selected.has(name) && !excludedSkills.has(sourceSkillId(source)) && !excludedSkills.has(sourceSkillId(selected.get(name)!)))
+        block("skill_precedence", "Distinct same-name OpenCode skills load concurrently; explicitly select one authored skill before deploying.", source);
+      if (sourceRuntimeProtocol(target.runtime) === "opencode-settings" || !selected.has(name)) selected.set(name, source);
+    }
+    if (sourceRuntimeProtocol(target.runtime) !== "opencode-settings") orderedSkills = orderedSkills.filter(source => [...selected.values()].includes(source));
+  }
   const excludedSkillSources = orderedSkills.filter(source => excludedSkills.has(sourceSkillId(source)));
   for (const source of orderedSkills) {
     if (options.secretValues?.some(secret => secret && source.includes(secret))) { block("secret_content", "A skill path contains a held credential and was withheld."); continue; }
     const selection = sourceSkillId(source), excluded = excludedSkills.has(selection);
     let name = basename(source); const path = `skills/${hash(source).slice(0, 12)}/${name}`;
-    if (sourceRuntimeProtocol(target.runtime) === "codex-json") {
+    if (sourceRuntimeProtocol(target.runtime) === "codex-json" || ["opencode-settings", "goose-settings", "antigravity-settings"].includes(sourceRuntimeProtocol(target.runtime))) {
       const definition = await read(join(source, "SKILL.md"), "skills");
       const front = definition?.bytes && text(definition.bytes).replace(/^\uFEFF/, "").match(/^---\r?\n([\s\S]*?)\r?\n---(?:\r?\n|$)/)?.[1];
       if (front) try {
         const document = parseDocument(front), declared = object(document.toJS({ maxAliasCount: 0 })).name;
         if (document.errors.length) { if (!excluded) block("skill_definition", "The authored skill front matter is invalid. Review its YAML metadata locally before deploying it.", path); }
         else if (declared !== undefined && (typeof declared !== "string" || !portable(declared) || declared.includes("/"))) { if (!excluded) block("skill_definition", "A skill name must be a supported portable identifier.", path); }
-        else if (typeof declared === "string") name = declared;
+        else if (typeof declared === "string" && sourceRuntimeProtocol(target.runtime) !== "cursor-settings") name = declared;
       } catch { if (!excluded) block("skill_definition", "The authored skill front matter cannot be parsed safely.", path); }
     }
     if (excluded) {
@@ -987,7 +1053,19 @@ export async function exportSourceSnapshot(options: SourceSnapshotOptions): Prom
         else block("pi_skill_definition", "Add the description Pi requires to activate this authored skill before deploying it.", path);
       }
     }
-    if (skillNames.has(name) && sourceRuntimeProtocol(target.runtime) !== "codex-json") block("skill_precedence", "Multiple authored skills have the same name; choose an explicit managed precedence.", `skills/${name}`);
+    if (["opencode-settings", "goose-settings", "cursor-settings", "antigravity-settings"].includes(sourceRuntimeProtocol(target.runtime))) {
+      const bytes = (await read(join(source, "SKILL.md"), "skills"))?.bytes, front = bytes?.toString("utf8").match(/^---\r?\n([\s\S]*?)\r?\n---(?:\r?\n|$)/)?.[1];
+      try {
+        const document = parseDocument(front ?? ""), metadata = object(document.toJS({ maxAliasCount: 0 }));
+        if (!front || document.errors.length || ["opencode-settings", "goose-settings"].includes(sourceRuntimeProtocol(target.runtime)) && (typeof metadata.name !== "string" || !metadata.name.trim())
+          || ["cursor-settings", "antigravity-settings"].includes(sourceRuntimeProtocol(target.runtime)) && (typeof metadata.description !== "string" || !metadata.description.trim())) block("skill_definition", "The source skill needs valid metadata required by its harness.", path);
+        if (metadata["disable-model-invocation"] === true || metadata.paths !== undefined || metadata.globs !== undefined
+          || sourceRuntimeProtocol(target.runtime) === "cursor-settings" && (metadata.alwaysApply === true || metadata.environments !== undefined || metadata["disabled-environments"] !== undefined || metadata.scopedTo !== undefined || metadata["metadata.scopedTo"] !== undefined
+            || ["surfaces", "environments", "disabledEnvironments", "scopedTo"].some(key => object(metadata.metadata)[key] !== undefined)))
+          block("skill_invocation", "This skill's scoped or manual invocation policy needs a verified managed equivalent.", path);
+      } catch { block("skill_definition", "The authored skill metadata cannot be parsed safely.", path); }
+    }
+    if (skillNames.has(name) && !["codex-json", "cursor-settings"].includes(sourceRuntimeProtocol(target.runtime))) block("skill_precedence", "Multiple authored skills have the same name; choose an explicit managed precedence.", `skills/${name}`);
     skillNames.add(name); result.skills.push({ name, path, source }); await tree(source, path, "skill");
   }
   const usedSkillKeys = new Set(result.skills.map(skill => skill.name));

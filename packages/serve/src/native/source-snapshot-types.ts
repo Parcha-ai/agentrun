@@ -3,12 +3,12 @@ import type { SourceRuntime } from "./runtimes.js";
 export { isSourceRuntime, sourceRuntimeProtocol, type SourceRuntime } from "./runtimes.js";
 import { createHash } from "node:crypto";
 
-/** Setup export does not grant permission to launch a source runtime. Pi has a managed destination without a
- * native-session bridge; its source setup therefore participates only in this export contract. */
+/** Setup export does not grant permission to launch a source runtime. Managed-only sources participate in
+ * this capture contract without acquiring a native-session execution bridge. */
 export type SourceTarget = Omit<NativeTarget, "runtime" | "state"> & { runtime: SourceRuntime; state: NativeTarget["state"] | "ready" };
 
 export type SourceSnapshotBlocker = { code: string; path?: string; message: string };
-export const SOURCE_NATIVE_EXCLUSIONS = ["apps", "plugins", "image_generation", "cloud_skills", "goals", "web_search"] as const;
+export const SOURCE_NATIVE_EXCLUSIONS = ["apps", "plugins", "image_generation", "cloud_skills", "goals", "web_search", "planning", "task_tracking", "subagents", "remote_tasks", "remote_files", "code_analysis", "browser", "context_management", "artifact_publish"] as const;
 export type SourceNativeExclusion = typeof SOURCE_NATIVE_EXCLUSIONS[number];
 export type SourceExclusion = { kind: "native" | "tool"; name: string }
   | { kind: "skill"; name: string; source: string };
@@ -29,7 +29,7 @@ export type SourceSnapshotTool = {
   /** Resource access is independent of the MCP tool allow/deny list. */
   resources?: SourceMcpResource[];
 };
-export const SOURCE_NATIVE_CAPABILITIES = ["shell", "file_read", "file_write", "file_edit", "file_search", "web_search", "web_fetch", "subagents", "image_read", "image_generate", "planning", "user_input", "mcp_resources", "skills", "clock", "sleep", "task_tracking", "notebook_edit", "worktree", "notifications", "session_messaging", "context_management", "session_end", "feedback", "artifact_publish", "remote_tasks", "remote_files", "plugins", "apps"] as const;
+export const SOURCE_NATIVE_CAPABILITIES = ["shell", "file_read", "file_write", "file_edit", "file_search", "web_search", "web_fetch", "subagents", "image_read", "image_generate", "planning", "user_input", "mcp_resources", "skills", "clock", "sleep", "task_tracking", "notebook_edit", "worktree", "notifications", "session_messaging", "context_management", "session_end", "feedback", "artifact_publish", "remote_tasks", "remote_files", "plugins", "apps", "code_analysis", "browser"] as const;
 export type SourceNativeCapability = typeof SOURCE_NATIVE_CAPABILITIES[number];
 export type SourceNativeTools = { version: string | null; complete: boolean; source: "versioned-runtime" | "native-resolved";
   capabilities: SourceNativeCapability[]; disabled: SourceNativeCapability[] };
@@ -75,7 +75,7 @@ export type SourceSnapshotOptions = {
   authorizedRoots: string[];
   /** Private consent binding, never part of the manifest. Decimal identities preserve bigint precision. */
   expectedRoots?: readonly { readonly path: string; readonly device: string; readonly inode: string }[];
-  home: string; codexHome?: string; claudeHome?: string; piHome?: string;
+  home: string; codexHome?: string; claudeHome?: string; piHome?: string; opencodeHome?: string; gooseHome?: string; cursorHome?: string; antigravityHome?: string;
   /** Source process metadata only; values are never serialized wholesale. */
   environment?: Readonly<Record<string, string | undefined>>;
   excludeNative?: readonly SourceNativeExclusion[];
