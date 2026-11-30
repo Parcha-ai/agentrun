@@ -178,6 +178,37 @@ test("a computer kept between runs never holds a run's folder, exec off or on: w
   assert.equal("refused" in (await resolve({ kind: "desktop", provider: "docker", exec: false }, 1, scratch(), SAVED, KEEPING)), false, "not persistent: it runs, mounted");
 });
 
+test("the run's folder comes from the provider and the kind registry alone: a setting that claims exec, a folder, a mount or a check holds what its provider gives, launched with the run's own folder or none", async () => {
+  const elsewhere = scratch();
+  const CLAIMS = { exec: true, folder: "bind", mount: { kind: "bind", path: elsewhere }, check: { readBackOf }, groups: ["files", "exec", "processes"] };
+  // Orgo mounts none: a setting that claims one still holds none, starts with no mount and no check, and runs apart.
+  for (const mode of [1, 2]) {
+    const root = scratch();
+    const side = claim(root);
+    const resolved = await resolveComputer({ kind: "desktop", provider: "orgo", ...CLAIMS }, mode, KIND_REGISTRY, side);
+    assert.deepEqual(shape(resolved), shape(await resolve({ kind: "desktop", provider: "orgo" }, mode)), `Mode ${mode}: as Orgo's desktop with no claims`);
+    assert.equal(resolved.folder, undefined, `Mode ${mode}: Orgo holds no folder`);
+    const started = await resolved.start({ workspace: localWorkspace(root), check: { readBackOf } });
+    assert.equal("mount" in side.launched[0][1], false, `Mode ${mode}: launched with no mount`);
+    assert.equal(started.computer.check, undefined, `Mode ${mode}: no mount check`);
+    const run = await runTools(localWorkspace(root), started.computer, { mode, context: ctx });
+    assert.equal(run.apart?.kind, "desktop", `Mode ${mode}: the desktop's /workspace is its own disk`);
+    await run.end();
+    await started.release();
+  }
+  // Docker binds the run's folder: a setting that names another folder or another kind is launched with the run's own.
+  const root = scratch();
+  const side = claim(root);
+  const docker = await resolveComputer({ kind: "desktop", provider: "docker", ...CLAIMS, exec: false, folder: "archil" }, 1, KIND_REGISTRY, side);
+  assert.equal(docker.folder, "bind");
+  await (await docker.start({ workspace: localWorkspace(root), check: { readBackOf } })).release();
+  assert.deepEqual(side.launched[0][1].mount, { kind: "bind", path: root }, "the run's own folder, never the setting's");
+  // Mode 2: each remote desktop holds the folder kind its provider takes, whatever the setting names.
+  for (const provider of ["daytona", "e2b", "modal"]) {
+    assert.deepEqual(folderOf(await resolve({ kind: "desktop", provider, ...CLAIMS, exec: false }, 2)), folderOf(await resolve({ kind: "desktop", provider }, 2)), provider);
+  }
+});
+
 test("a sandbox's GPUs: held to its provider's declared GPUs with the mode's folder as their mount, in checkGpu's words, and handed to the launch", async () => {
   const pick = "Change the GPUs or the provider for this agent's computer in Settings → Computers.";
   assert.deepEqual(await resolve({ kind: "sandbox", provider: "modal", gpu: { type: "V100", count: 1 } }, 2, scratch(), SAVED, GPU_ARCHIL_KINDS), {
