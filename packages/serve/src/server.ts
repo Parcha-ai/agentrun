@@ -597,6 +597,10 @@ export type ServeOptions = {
   /** A test's seam: awaited with a request's path and answer once its work under an Idempotency-Key is done, before the
    *  answer is kept, so a test can hold a request there while a DELETE /agents/{id} runs. */
   beforeKeep?: (path: string, answer: unknown) => void | Promise<void>;
+  /** A test's seam: awaited at each step of a keyed run create's at-work mark (keyAtWork) with the mark's settings key:
+   *  "mark" before its write and "unmark" before its removal, where a throw is the store refusing that write; "work" once
+   *  the mark is written (or failed), before the create reads its body, so a test can hold a create there. */
+  keyAtWorkAt?: (step: "mark" | "work" | "unmark", mark: string) => void | Promise<void>;
   /** How long DELETE /agents/{id} waits for the agent's cancelled runs to end (default 30 s), then 409 runs_in_flight. */
   agentDeleteWaitMs?: number;
   /** A test's seam: the folder the template packages are read from, in place of the package's own (templates.ts). */
@@ -3747,7 +3751,12 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
    *  store from before its body is read until it answers: one settings row per request, under its key's origin. A
    *  replay-only read (replayOnly) on any server on the store answers 409 idempotency_in_progress while one is there,
    *  through the version's save and the run's insert, which a create does before the key's kept answer exists. A request
-   *  with no key, or a key idempotent() refuses, is not marked. */
+   *  with no key, or a key idempotent() refuses, is not marked.
+   *  The mark never decides the create: a write the store refuses is logged and the create goes on unmarked, started once
+   *  as it would be marked (a read on another server finds no mark then, and answers 404 until the run is in the store);
+   *  a removal the store refuses is logged and the create answers as it would have. The removal is tried on every exit,
+   *  a create that throws included; a mark it could not remove is stale RUN_ID_RESERVATION_STALE_MS after it was written,
+   *  so a read answers 409 for it no longer than that, and none at all once the key's run is in the store. */
   async function keyAtWork<T>(req: IncomingMessage, path: string, work: () => Promise<T>): Promise<T> {
     let key: string | undefined;
     try {
@@ -3758,23 +3767,35 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
     if (key === undefined) return work();
     const mark = `${KEY_AT_WORK}${originOf(scopedSlot(`${path}\n${key}`))}.${randomUUID()}`;
     const at = { at: Date.now() };
-    await store.settings.put(mark, at);
+    const said = (step: string) => (error: unknown) => void process.stderr.write(`agentrun-serve: idempotency at-work ${step}: ${error instanceof Error ? error.message : String(error)}\n`);
+    await (async () => {
+      await options.keyAtWorkAt?.("mark", mark);
+      await store.settings.put(mark, at);
+    })().catch(said("mark"));
     try {
+      await options.keyAtWorkAt?.("work", mark);
       return await work();
     } finally {
-      await store.settings.removeIf(mark, at).catch(() => false);
+      // Tried even when the write failed: a write the store made before it failed to answer is removed all the same.
+      await (async () => {
+        await options.keyAtWorkAt?.("unmark", mark);
+        await store.settings.removeIf(mark, at);
+      })().catch(said("unmark"));
     }
   }
   /** A run create sent with `AgentRun-Replay-Only: true` (replayonly/1): the answer its Idempotency-Key holds at `path`,
    *  read, never made. Its body is not read, and nothing is checked, saved, held or started: no agent, revision, run,
    *  computer or folder. It answers what a retry under the key with the first body would get, as the key holds it now:
    *   - the kept answer, marked replayed, with `input` null (the read holds no body to give it back to, inputAsSent);
+   *   - else the run the store started under the key (its origin), as it reads now, 202 and marked replayed, `input` null:
+   *     a key starts one run at most, so a create still at work under it can only answer that run;
    *   - else, while a create under the key is at work on any server on the store (keyAtWork) or in this one's map,
    *     409 idempotency_in_progress, retryable;
-   *   - else the run the store started under the key (its origin), as it reads now, 202 and marked replayed, `input` null;
    *   - else 404 not_found: no run was started under the key.
-   *  The key's slot is the create's own (the route's path, the request's workspace), so a key sent in another workspace or
-   *  to the other create route holds nothing here. A mark older than RUN_ID_RESERVATION_STALE_MS is one a server left
+   *  The body is the run's read (GET /runs/{run_id}): it holds none of the launch secrets its create was handed (mcp_auth,
+   *  model_key, keys: sealed with its launch, handedLaunchSecrets), and its words are cut of their values.
+   *  The key's slot is the create's own (the route's path, the request's workspace), and so is its origin, the slot hashed:
+   *  a key sent in another workspace or to the other create route holds no kept answer and no run here. A mark older than RUN_ID_RESERVATION_STALE_MS is one a server left
    *  when it went down mid-create: it holds nothing, and the read removes it. */
   async function replayOnly(req: IncomingMessage, path: string): Promise<{ status: number; body: unknown; headers: Record<string, string> }> {
     if (req.headers[REPLAY_ONLY_HEADER] !== "true") throw new ApiError("bad_request", `${REPLAY_ONLY_NAME} is "true" or absent`);
@@ -3791,11 +3812,11 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
     const marks = await store.settings.all({ prefix: `${KEY_AT_WORK}${origin}.` });
     const stale = marks.filter((row) => !(isObject(row.value) && typeof row.value.at === "number" && now - row.value.at <= RUN_ID_RESERVATION_STALE_MS));
     await Promise.all(stale.map((row) => store.settings.removeIf(row.key, row.value).catch(() => false)));
-    if (known || marks.length > stale.length) throw new ApiError("idempotency_in_progress", "the first request with this Idempotency-Key is still in flight", { retry_after_ms: 500 });
     const first = await agents.request(() => agents.store.runOfOrigin(origin));
     const view = first && (await viewOverStore(store, first.runId, viewDepsFor(linkOrigin(req))));
-    if (!first || !view) throw new ApiError("not_found", "no run was started under this Idempotency-Key");
-    return { status: 202, body: read(view), headers: { location: `/v2/runs/${first.runId}`, "idempotent-replayed": "true" } };
+    if (first && view) return { status: 202, body: read(view), headers: { location: `/v2/runs/${first.runId}`, "idempotent-replayed": "true" } };
+    if (known || marks.length > stale.length) throw new ApiError("idempotency_in_progress", "the first request with this Idempotency-Key is still in flight", { retry_after_ms: 500 });
+    throw new ApiError("not_found", "no run was started under this Idempotency-Key");
   }
 
   // ---- runs -----------------------------------------------------------------------------------------------------------
