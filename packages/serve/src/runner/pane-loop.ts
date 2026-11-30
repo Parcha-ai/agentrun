@@ -29,7 +29,7 @@ import { claimModelEnv, claimModelKey, claimSecrets, holdRunKey, keyedAtClaim, w
 import type { CodexBox } from "./codex-attach.js";
 import { journalEntries } from "./journal-reader.js";
 import { KINDS } from "./journal-kinds.js";
-import { stopEnd, type Claim, type LoopFactory, type StopReason } from "./loop-contract.js";
+import { endedBy, stopEnd, type Claim, type LoopFactory, type StopReason } from "./loop-contract.js";
 import { bookedSpend } from "./metrics.js";
 import { holdClaimed, mustHold } from "./redact.js";
 import { SpecHolds } from "./spec-holds.js";
@@ -38,6 +38,10 @@ const ROOT = ROOT_CONVERSATION_ID;
 const MARK = "agentrun.pane";
 /** A piece of one of Codex's thread files, as it grew: its path under the home's sessions/, and the text appended. */
 export const ROLLOUT = `${MARK}.rollout`;
+/** A pane's end on a person's stop or a cancel: over for good either way (outcome 'cancelled'), since a pane takes no
+ *  message that could reopen it; its words still say which. */
+const paneEnd = (cancel: boolean | undefined) => ({ ...stopEnd(true), summary: endedBy(cancel) });
+
 /** How long a pane goes with nothing using it before it parks. */
 export const PANE_IDLE_MS = 30 * 60_000;
 /** How often the home's thread files are read for what they gained. */
@@ -87,6 +91,14 @@ export function createPaneLoop(launch: RunLaunch, host: AdapterSpecDeps & { read
           const interrupted = () => deps.signal.aborted || stopped?.kind === "claim-lost" || stopped?.kind === "shutdown";
           const previous = await journalEntries(journal, ctx);
           if (previous.some((e) => e.kind === KINDS.end)) return { state: "ended" as const };
+          // A stop or a cancel that woke a parked pane ends it here, before a session (and the sandbox its eager connection
+          // makes) is started only to be stopped.
+          const asked = (await host.store.commands(claim.runId, 0)).find((one) => (one.kind === "stop" || one.kind === "cancel") && one.takenAt === null && one.refused === null);
+          if (asked) {
+            const end = paneEnd(asked.kind === "cancel");
+            await append(KINDS.end, end, { ...end, costUsd: bookedSpend(previous as never, "model").usd }, asked.id);
+            return { state: "stopped" as const };
+          }
           const run = await host.store.runs.get(claim.runId);
           if (!run) throw new Error("The pane's run no longer exists.");
           const revision = await host.store.agents.revision(run.revisionId);
@@ -250,7 +262,7 @@ export function createPaneLoop(launch: RunLaunch, host: AdapterSpecDeps & { read
             await mirror();
             const patch = { costUsd: spend() };
             if (stopped?.kind === "command") {
-              const end = stopEnd(stopped.cancel);
+              const end = paneEnd(stopped.cancel);
               await append(KINDS.end, end, { ...end, ...patch }, stopped.commandId);
               return { state: "stopped" as const };
             }
@@ -268,7 +280,7 @@ export function createPaneLoop(launch: RunLaunch, host: AdapterSpecDeps & { read
             await mirror?.().catch(() => undefined);
             const message = redact(error instanceof Error ? error.message : String(error));
             if (stopped?.kind === "command") {
-              const end = stopEnd(stopped.cancel);
+              const end = paneEnd(stopped.cancel);
               await append(KINDS.end, end, { ...end, costUsd: spend() }, stopped.commandId);
               return { state: "stopped" as const };
             }

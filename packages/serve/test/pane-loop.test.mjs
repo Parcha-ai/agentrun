@@ -24,6 +24,7 @@ const { bridgeConnection, sharedBox } = await import("../dist/runner/codex-attac
 const { CODEX_TUI_FLAG, paneIssues, paneOf } = await import("../dist/attach-clis.js");
 const { paneAttach, readAgentAttach } = await import("../dist/agent-attach.js");
 const { journalEntries } = await import("../dist/runner/journal-reader.js");
+const { viewOverStore } = await import("../dist/store-view.js");
 const { BACKGROUND_CONTEXT } = await import("@earendil-works/chord/context");
 
 const APP_SERVER = fileURLToPath(new URL("./fixtures/fake-codex-app-server.mjs", import.meta.url));
@@ -214,7 +215,7 @@ async function paneRun(t, { idleMs = 60_000 } = {}) {
   const gw = createServer(async (req, res) => {
     let body = "";
     for await (const chunk of req) body += chunk;
-    requests.push(body);
+    requests.push(`${req.method} ${req.url} ${body.length}`);
     const events = [
       { type: "response.created", response: { id: "r1", object: "response", status: "in_progress" } },
       { type: "response.completed", response: { id: "r1", object: "response", status: "completed", usage: { input_tokens: 100, output_tokens: 10, input_tokens_details: { cached_tokens: 0 } } } },
@@ -251,22 +252,32 @@ async function paneRun(t, { idleMs = 60_000 } = {}) {
   return { server, store, sandbox, logged, requests, entries };
 }
 
-test("a pane: claimed, its session handed over and its first thread mirrored into the run's journal; idle, it parks; an attach wakes it, its thread restored; a stop ends it stopped", { timeout: 120_000 }, async (t) => {
+test("a pane: claimed, its session handed over and its first thread mirrored into the run's journal; idle, it parks; an attach wakes it, its thread restored; a stop ends it for good", { timeout: 120_000 }, async (t) => {
   const { server, sandbox, logged, requests, entries } = await paneRun(t, { idleMs: 1_500 });
   const said = () => logged.join("\n");
   const rollouts = async () => (await entries()).filter((e) => e.kind === ROLLOUT).map((e) => e.data);
+  // A pane has no messages of its own (they are its session's): its status is its session's, live or parked.
+  const view = () => viewOverStore(server, RUN, { origin: "", serverSecrets: () => [], sealKey: SEAL_KEY });
+  const status = async () => {
+    const now = await view();
+    return `${now.status}/${now.state}`;
+  };
   assert.ok(await until(() => readAgentAttach(server, SEAL_KEY, RUN, "codex"), "the session handed over"));
+  assert.equal(await status(), "working/idle", "a live pane reads working, waiting on its person");
   await until(async () => (await rollouts()).length === 1, `its first thread line mirrored: ${said()}`);
   assert.deepEqual(await rollouts(), [{ path: "2026/11/30/rollout-pane.jsonl", text: '{"seen":0}\n' }]);
   await until(async () => (await server.runs.get(RUN)).state === "parked", `the pane parks when nothing uses it: ${said()}`);
   assert.equal(await readAgentAttach(server, SEAL_KEY, RUN, "codex"), undefined, "a parked pane hands over no session");
   assert.equal(sandbox.made.count, 1, "the session's eager environment connection made one sandbox");
   assert.equal(sandbox.made.released, 1, "the park let it go");
-  assert.equal(requests.length, 1, "its model request reached the run's model");
+  assert.equal(requests.length, 1, `its model request reached the run's model: ${requests.join(" | ")} ${said()}`);
   const parked = await server.runs.get(RUN);
   assert.ok(parked.costUsd > 0, `the session's model request was booked: ${JSON.stringify((await entries()).filter((e) => e.kind.startsWith("runner.")).map((e) => e.data))} ${said()}`);
   const kinds = (await entries()).map((e) => e.kind);
   assert.deepEqual(kinds.filter((k) => k.startsWith("runner.")), ["runner.request", "runner.turn"]);
+  assert.equal(await status(), "input_required/idle", "a parked pane waits for its person to attach");
+  // Its cost is its booking (it has no usage row of its own: its turns are its session's), as its end's will be.
+  assert.equal((await view()).cost.usd, parked.costUsd, "a parked pane reads the cost it booked");
 
   // An attach wakes it: a new claim, its home restored from the journal (the stand-in counts the lines it found).
   const woken = await paneAttach(server, SEAL_KEY, RUN, "codex", { waitMs: 30_000 });
@@ -278,9 +289,26 @@ test("a pane: claimed, its session handed over and its first thread mirrored int
     const now = await server.runs.get(RUN);
     return now.state === "stopped" && now.runner === null && now;
   }, `the stop ends the pane: ${said()}`);
-  assert.equal(row.outcome, "stopped");
+  assert.deepEqual([row.outcome, row.summary], ["cancelled", "stopped by a person"], "a pane takes no message that could reopen it: its stop ends it for good");
+  assert.equal(await status(), "cancelled/idle", "a stopped pane reads as a stopped run does");
   assert.ok(row.costUsd > parked.costUsd, "the woken claim's request booked on the same run");
   assert.equal(sandbox.made.released, sandbox.made.count, "every sandbox let go");
   const stop = (await server.commands(RUN, 0)).find((one) => one.kind === "stop");
   assert.ok(stop.takenAt !== null && stop.refused === null, `the stop's row is taken by the end: ${JSON.stringify(stop)}`);
+});
+
+test("a stop to a parked pane ends it with no session started and no sandbox made", { timeout: 120_000 }, async (t) => {
+  const { server, sandbox, logged } = await paneRun(t, { idleMs: 1_500 });
+  const said = () => logged.join("\n");
+  await until(async () => (await server.runs.get(RUN)).state === "parked", `the pane parks: ${said()}`);
+  const made = sandbox.made.count;
+  const started = logged.filter((line) => /Codex session for run/.test(line)).length;
+  await sendCommand(server, RUN, { kind: "stop" });
+  const row = await until(async () => {
+    const now = await server.runs.get(RUN);
+    return now.state === "stopped" && now.runner === null && now;
+  }, `the stop ends the parked pane: ${said()}`);
+  assert.equal(row.outcome, "cancelled");
+  assert.equal(sandbox.made.count, made, `no sandbox made for a stop: ${said()}`);
+  assert.equal(logged.filter((line) => /Codex session for run/.test(line)).length, started, `no session started for a stop: ${said()}`);
 });
