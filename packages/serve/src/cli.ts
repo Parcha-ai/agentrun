@@ -14,6 +14,7 @@ import { defaultData, removeOwnRecord, SERVER_FILE, writeDurableSync } from "./s
 import { REPEAT_MS, stopOnce, stopOnSignals } from "./stop-signals.js";
 import { resetPassword } from "./owner.js";
 import { banner } from "./print.js";
+import { errLine, outLine } from "./line-out.js";
 import { type ApiToken, parseTokens } from "./api-token.js";
 import type { LearningMode } from "./learning.js";
 import type { Serve, ServeOptions } from "./server.js";
@@ -448,7 +449,8 @@ async function evalTemplateCommand(): Promise<number> {
       dir: resolve(positionals[0]!), cases: given.case, ...(given.runs !== undefined ? { runs: Number(given.runs) } : {}),
       ...(given.server !== undefined ? { server: { baseUrl: given.server, token: token! } } : {}), ...(given["grader-model"] !== undefined ? { graderModel: given["grader-model"] } : {}),
       ...(given.faux !== undefined ? { serve: { faux: resolve(given.faux) } } : {}), ...(given["on-data"] !== undefined ? { data: resolve(given["on-data"]) } : {}),
-      log: (line) => console.error(line), signal: stop.signal,
+      // Off the event loop when stderr is a file (line-out.ts): a disk that stalls never holds the runs' renews.
+      log: errLine, signal: stop.signal,
     });
     // A stop asked as the eval ended still stops it: no report, 130.
     stop.signal.throwIfAborted();
@@ -697,7 +699,7 @@ if (process.argv[2] === "eval-template") {
       ...(harnessRecipesOf(values["harness-recipe"], process.env).length ? { harnessRecipes: harnessRecipesOf(values["harness-recipe"], process.env) } : {}),
       // Their runs on the owner's own sign-in, only as the owner says it here (no setting names it) and the start proves.
       ...(values["harness-sign-in"] ? { harnessSignIn: true } : {}),
-      ...(values["drain-timeout"] ? { drainTimeout: values["drain-timeout"] } : {}), ...(values.documents ? { documents: values.documents } : {}), ...(values["allow-code-nodes"] ? { allowCodeNodes: true } : {}), ...(values.learning !== undefined ? { learning: values.learning as LearningMode } : {}), log: (line) => void process.stdout.write(`${line}\n`),
+      ...(values["drain-timeout"] ? { drainTimeout: values["drain-timeout"] } : {}), ...(values.documents ? { documents: values.documents } : {}), ...(values["allow-code-nodes"] ? { allowCodeNodes: true } : {}), ...(values.learning !== undefined ? { learning: values.learning as LearningMode } : {}), log: outLine,
       // The public address is the server's with accounts on or off: the Host names it serves, the webhook URLs it gives.
       ...(publicUrl && publicName ? { publicUrl, publicUrlFrom: publicName } : {}),
       ...(accounts ? { accounts, openSetup: !publicUrl, countSessions: true } : {}), ...(apiOnly ? { apiOnly } : {}), ...(shareHost ? { shareHost } : {}), ...(launchHook ? { launchHook } : {}), ...(runKeys ? { runKeys } : {}), ...(noCostWords ? { noCostWords } : {}),

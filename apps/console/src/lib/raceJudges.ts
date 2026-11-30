@@ -20,6 +20,9 @@ export const QUICK_JUDGE = "quick-judge";
 export const DEEP_JUDGE = "deep-judge";
 /** The label key prefix that keeps which letter stands for which lane. */
 const BLIND = "blind.";
+/** What the quick judge's run may spend, in dollars: it starts on its own, so it is capped. Jev's decisions over a race's
+ *  answers cost a fraction of a cent; a race whose answers run to megabytes pauses at the cap until a person raises it. */
+export const QUICK_JUDGE_CAP_USD = 0.25;
 /** What the deep judge may spend by default, in dollars. */
 export const DEEP_JUDGE_CAP_USD = 3;
 /** The documents, as they ship with the CLI, so `agentrun race judge` asks the same questions. */
@@ -74,12 +77,12 @@ export function taskOf(lanes: readonly Run[]): string {
 export const answerOf = (run: Run) => run.result?.final_answer?.trim() || `This lane gave no answer: its run ${run.status}.`;
 
 /** What the quick judge of race `label` sends: one agent a race (its id the race's, so a second page, or the same one
- *  again, finds the first one's) and one run of it over the lanes' answers. */
-export function quickJudgeStart(label: string, lanes: readonly Run[]): JudgeStart {
+ *  again, finds the first one's) and one run of it over the lanes' answers, capped at `maxCostUsd`. */
+export function quickJudgeStart(label: string, lanes: readonly Run[], maxCostUsd = QUICK_JUDGE_CAP_USD): JudgeStart {
   const blind = blinded(label, lanes);
   return {
     agent: { id: judgeAgentId(label, "quick-judge"), version: 1, name: `Race ${label}, quick judge`, workflow: ANSWER_JUDGE, tools: [], skills: [] },
-    run: { input: { task: taskOf(lanes), answers: blind.map((b) => ({ id: b.id, answer: answerOf(b.run) })) }, labels: judgeLabels(label, QUICK_JUDGE, blind) },
+    run: { input: { task: taskOf(lanes), answers: blind.map((b) => ({ id: b.id, answer: answerOf(b.run) })) }, max_cost_usd: maxCostUsd, labels: judgeLabels(label, QUICK_JUDGE, blind) },
   };
 }
 

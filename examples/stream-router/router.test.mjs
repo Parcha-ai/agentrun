@@ -4,7 +4,7 @@
 // The gaps test pins what the design needs that AgentRun does not do yet (README.md, "Gaps"); the last runs setup.mjs
 // twice.
 //
-// From the repo root, after `npm run build`:  node --test examples/stream-router/router.test.mjs
+// From the repo root, after `pnpm run build`:  node --test examples/stream-router/router.test.mjs
 import assert from "node:assert/strict";
 import { spawn } from "node:child_process";
 import { createHmac, randomBytes } from "node:crypto";

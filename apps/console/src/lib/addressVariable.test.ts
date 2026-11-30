@@ -3,7 +3,7 @@ import { describe, expect, it } from "vitest";
 // A server's address has one name in an environment, AGENTRUN_BASE_URL: the one AgentRun's client and CLI read. Every
 // file the server writes into someone's repository reads that name, and every page and guide that tells a person what
 // to set says it. Two places still say the older AGENTRUN_URL, and neither tells anyone to set it: the native CLI reads
-// it after AGENTRUN_BASE_URL, and `npm run dev` here (lib/devProxy.ts) refuses it by name, pointing at the new one.
+// it after AGENTRUN_BASE_URL, and `pnpm run dev` here (lib/devProxy.ts) refuses it by name, pointing at the new one.
 const SOURCES: Record<string, string> = {
   ...import.meta.glob("../../../../packages/serve/{src,skills,templates}/**/*.{ts,mts,mjs,txt,md}", { query: "?raw", import: "default", eager: true }),
   // One pattern each, never a brace that holds a path: such a brace makes the search read every directory of the checkout.

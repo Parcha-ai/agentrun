@@ -32,6 +32,7 @@ import { claimInstallsStopped } from "../harness-install.js";
 import { HARNESS_MODULES_ENV, HARNESS_MODULES_SETTING, HARNESS_RECIPES_ENV, HARNESS_RECIPES_SETTING, HARNESS_TABLE_ENV, harnessModulesEnv, harnessModulesOf, harnessRecipesEnv, harnessRecipesOf, harnessTable } from "../harness-table.js";
 import { DEFAULT_PORT, maxRunsOf } from "../host.js";
 import { FAUX_ENV, FAUX_PREFIX, withoutFaux } from "../model.js";
+import { errLine, flushLines, LINES_FLUSH_MS, outLine } from "../line-out.js";
 import { durationMs, runLine } from "../print.js";
 import { bootSealKey } from "../seal-key.js";
 import { handedSecret, SECRET_NAMES, secret, withSecrets } from "../secrets.js";
@@ -226,7 +227,7 @@ export function runnerLoop(store: Store, dataDir: string, env: NodeJS.ProcessEnv
     computerForClaim: computers.computerForClaim, computerDeps: computers.computerDeps,
     // A run's log lines (a sweep that failed) on the runner's stderr, as its
     // warnings are.
-    log: (line: string) => void process.stderr.write(`agentrun-serve runner: ${line}\n`),
+    log: (line: string) => errLine(`agentrun-serve runner: ${line}`),
     // An MCP server on loopback: reached only when this process's own operator set AGENTRUN_MCP_ALLOW_LOOPBACK=1
     // (runnerLoopback), never at a server's own port on it.
     // The server's own addresses, as it kept them in the store at its last start, are read at each claim beside these.
@@ -754,12 +755,13 @@ export async function runnerMain(argv: readonly string[], given: NodeJS.ProcessE
       // The runner subcommand ends what a crashed runner of this server left (never under --faux).
       janitor: true,
       onEvent: (event) => {
-        if (event.type === "error" || (event.type === "refusing" && event.reason !== null)) return void console.error(troubleLine(runnerOf, event));
+        // Off the event loop when stdout or stderr is a file (line-out.ts): a disk that stalls never holds its renews.
+        if (event.type === "error" || (event.type === "refusing" && event.reason !== null)) return void errLine(troubleLine(runnerOf, event) ?? "");
         const line = said(runnerOf, event);
-        if (line) console.log(line);
+        if (line) outLine(line);
         // Its metric line beside it (runner-metrics.ts): claims, hand-backs by cause, the drain.
         const metric = metricLine(runnerOf, event);
-        if (metric) console.log(metric);
+        if (metric) outLine(metric);
       },
     });
   } catch (error) {
@@ -779,7 +781,7 @@ export async function runnerMain(argv: readonly string[], given: NodeJS.ProcessE
     return 0;
   }
   // Its gauge (runner-metrics.ts): the runs it holds of its loops, and its process's memory, every minute until its stop.
-  const gauge = startRunnerGauge({ runner: started.runner.name, held: () => started.runner.held().length, slots: holds.loops, write: (line) => console.log(line) });
+  const gauge = startRunnerGauge({ runner: started.runner.name, held: () => started.runner.held().length, slots: holds.loops, write: outLine });
   // Ready is said once SIGTERM and SIGINT are handled, so a stop sent on reading it always closes the runner.
   // Then its memory budget, a line of its own (the ready line's shape is read by deploy checks): what a container's limit
   // gave it is seen where it runs.
@@ -792,6 +794,8 @@ export async function runnerMain(argv: readonly string[], given: NodeJS.ProcessE
     return outdated === undefined ? 0 : 3;
   } finally {
     gauge.stop();
+    // Its last lines out before the process exits, within LINES_FLUSH_MS; the rest are written as it exits (line-out.ts).
+    await flushLines(LINES_FLUSH_MS);
   }
 }
 

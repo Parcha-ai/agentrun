@@ -193,6 +193,10 @@ export interface LoopDeps {
    *  claim's run folder may be a later claim's. Never the signal's reason, which a shutdown sets before a loss can.
    *  Absent: unknown, and nothing is swept. */
   stillHolds?: () => boolean | Promise<boolean>;
+  /** Whether this runner lost the claim (its fence, as stillHolds reads it) while it goes on claiming, never once it is
+   *  closing: its next poll may claim the run again, so the run's spec leaves its computer running for that claim
+   *  (spec-holds.ts, computer-left.ts). Absent: no, and a lost claim's computer goes as before. */
+  claimLost?: () => boolean;
   /** A learning child's (a check's replay run, an audit's shadow run): aborted at its deadline (runner.ts
    *  cancelOverdue), after which its loop sends no model request; the runner's cancel then stops it. Absent for any other
    *  run. */

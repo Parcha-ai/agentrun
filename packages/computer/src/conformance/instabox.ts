@@ -1,4 +1,4 @@
-// InstaBox for the conformance CLI: `npm run conformance -w @parcha/agentrun-computer -- --provider instabox`. It makes
+// InstaBox for the conformance CLI: `pnpm --filter @parcha/agentrun-computer run conformance --provider instabox`. It makes
 // real machines, which bill while they run, so it runs only with AGENTRUN_COMPUTER_LIVE_INSTABOX=1 and a key for a
 // workspace you can bill, on a paid plan (a computer switches off the idle pause, which the free plan refuses), under
 // COMPUTER_INSTABOX_API_KEY (never INSTABOX_API_KEY, which may hold another workspace's key). Every computer of a run

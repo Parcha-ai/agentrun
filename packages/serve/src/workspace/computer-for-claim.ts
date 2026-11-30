@@ -9,10 +9,13 @@
 // is no computer.
 //
 // A run's own computer does not outlive its claim: a later claim (a runner lost, a crash, a server's stop) makes a new
-// one. A park is the one exception: the claim that parks keeps a desktop, a phone or a sandbox it has for KEEP_MS
+// one. A park is one exception: the claim that parks keeps a desktop, a phone or a sandbox it has for KEEP_MS
 // (`park`, computer-kept.ts), its live view closed saying what the run waits for and that the computer is kept
 // (ParkedEnd), and the claim that resumes within that time attaches it again (`reattach`): the same machine, never said
-// to be replaced. The claim that makes one says its kind (`made`), which the adapter loop records in the run's
+// to be replaced. A claim its runner lost while the runner goes on is the other: it leaves such a computer running in
+// this process for LEFT_MS (`leave`, computer-left.ts), and the same runner's next claim of the run, under the same
+// incarnation, attaches it again the same way, with what runs on it; any other claim makes a new one, the left one
+// deleted as an earlier claim's. The claim that makes one says its kind (`made`), which the adapter loop records in the run's
 // journal. When a later claim's replaces an earlier claim's (`replaced`: one this claim let go of, or one the run's
 // journal says an earlier claim made, hadComputer), the ready line says so (and that the kept one's time had passed,
 // `lapsed`), and the run's tools and model are told (run-tools.ts, the adapter loop's computer note). A kept one only
@@ -63,6 +66,7 @@ import { endingDeletes, figuresOf, type IntervalWrites, intervalWrites, stderrLo
 import { type ComputeLedger, type ComputeMeter, computeMeter, type ComputeMeterOptions } from "../compute-cost.js";
 import { bounded, deleteKept, dropKept, endKept, finishedKept, heldElsewhere, keepKept, KEEP_MS, KEPT_DELETE_MS, type Kept, keptBy, type KeptHolder, keptTaken, type ParkCause, type ParkedEnd, pinnedOf, readKept, restoreKept, takeKept } from "./computer-kept.js";
 import { type ProviderLedger, storeLedger } from "./computer-ledger.js";
+import { type Left, leaveComputer, takeLeft } from "./computer-left.js";
 import { type BrowserHolds, type ClaimBrowser, type ClaimSide, type ComputerSetting, type ComputerSettingKind, type KindCapabilities, type KindRegistry, type LaunchedComputer, type ProviderEntry, providerKeys, registryHere, resolveComputer, runShellOf, type ShellPlace, type UnheldOptions, type UnheldSession } from "./resolve-computer.js";
 import { computerDenied } from "../tool-gate.js";
 import { loadToolSettings } from "../tool-plane.js";
@@ -294,6 +298,13 @@ export interface ClaimComputer {
    *  false. A synced folder's delta lands first: one that does not keeps nothing, and the park throws as `release` does.
    *  Idempotent with `release`. */
   park?(cause: ParkCause): Promise<boolean>;
+  /** The claim's release at a claim its runner lost while it goes on claiming (LoopDeps.claimLost): a computer it `keeps`
+   *  is left running for LEFT_MS for the same runner's next claim of the run (computer-left.ts), its live view and hold
+   *  ended, its connection closed and its meter stopped, but the machine and its mount credential left as they are, and
+   *  true is answered; with no runner named on the claim (ClaimLaunch.holder), it is released as `release` does, and
+   *  false. One no claim takes back is deleted at LEFT_MS, its interval ended and its credential removed. Idempotent
+   *  with `release`. */
+  leave?(): Promise<boolean>;
   /** The park's keep written ahead of the park, before the run's timeline says it (adapter-loop.ts keepAtPark): the
    *  folder's delta landed, then the row (computer-kept.ts keepKept), once; true when the park will keep the computer.
    *  False: the park keeps nothing (nothing to keep, a delta that did not land, no clock read, another runner's row still
@@ -841,7 +852,7 @@ function lostAware(first: ProviderComputer, renewal: Renewal): ProviderComputer 
 /** The computer an earlier claim of the run kept at its park (`kept`), attached again through `provider` and connected;
  *  `refused`, the provider's words, when it refuses to attach it; or undefined when its provider no longer has it or it
  *  does not connect (one that does not is deleted). */
-async function keptLaunch(provider: ComputerProvider, kept: Kept, signal: AbortSignal | undefined, ended: () => Promise<void>): Promise<ProviderComputer | { readonly refused: string } | undefined> {
+async function keptLaunch(provider: ComputerProvider, kept: Pick<Kept, "id" | "name">, signal: AbortSignal | undefined, ended: () => Promise<void>): Promise<ProviderComputer | { readonly refused: string } | undefined> {
   const ref = { id: kept.id, name: kept.name };
   const found = await provider.attach({ id: ref.id }, signal ? { signal } : {});
   if (!found.ok) return found.error.code === "refused" ? { refused: found.error.message } : undefined;
@@ -1224,6 +1235,39 @@ export async function computerForClaim(
     said: (error, site) => providerFailed(error, { provider: entry.label, kind: "sandbox", site }, { ...tell, secrets: [...(tell.secrets ?? []), ...Object.values(keys)] }).words,
     words: (error) => providerErrorWords(error, { provider: entry.label, kind: "sandbox" }).words,
   });
+  /** The computer this runner's lost claim left (`back`, taken from computer-left.ts), attached and connected again as a
+   *  park's kept one is (keptLaunch): metered again from its interval, its mount credential this claim's from here
+   *  (inheritMount), started again when lost if a sandbox (lostAware), and kept at a later park. Never said to be new or
+   *  kept: to the run it is the computer it had. Not reached (its provider no longer has it, refuses it, or it does not
+   *  connect): dropped (deleted where it is still there, its interval ended, its credential removed), and the claim goes
+   *  on to make a new one, said replaced as any is. */
+  const leftBack = async (entry: ProviderEntry, back: Left, { kind, keys, configuration, folder, gpu, signal }: { readonly kind: ComputerSettingKind; readonly keys: Readonly<Record<string, string>>; readonly configuration: KindCapabilities; readonly folder?: MountKind; readonly gpu?: ComputerSpec["gpu"]; readonly signal?: AbortSignal }): Promise<(ProviderComputer & { readonly epoch: number }) | undefined> => {
+    try {
+      const provider = await vendorProvider(entry, keys, configuration);
+      const taken = await keptLaunch(provider, back, signal, () => writes.ended(entry.id, back.id));
+      if (!taken || "refused" in taken) {
+        if (taken) (deps.log ?? stderrLog)(`run ${launch.runId}'s ${back.kind} ${back.name}, left by this runner's lost claim, could not be taken back, so the claim goes on on a new one: ${taken.refused}`);
+        await back.drop();
+        return undefined;
+      }
+      const row = meter ? (await store.computerIntervals?.forRun(launch.runId).catch(() => undefined))?.find((one) => one.provider === entry.id && one.providerId === back.id) : undefined;
+      if (row) meter?.start(entry.id, back.id, row);
+      deps.inheritMount?.();
+      const again = back.kind === "sandbox" ? lostAware(taken, renewalOf(provider, entry, keys, () => specOf(entry, provider, kind, configuration, deps.signal, gpu), folder)) : taken;
+      keepable = { provider, entry: entry.id, kind: back.kind, computer: again, pinned: pinnedHere(entry, configuration), epoch: back.epoch, disk: back.disk };
+      ownKind = back.kind;
+      reach = reachSpec(entry, provider, back.kind, configuration);
+      const screen = back.kind === "sandbox" ? undefined : back.kind;
+      made = { id: again.id, machine: again.machine, ...(again.watch && screen ? { watch: again.watch, gone: goneOf(provider, again.id, runLabels(launch.runId, back.epoch), screen) } : {}) };
+      madeBy = entry;
+      const { os, osVersion, arch } = again.hello;
+      deps.onConnected?.({ provider: entry.label, kind: back.kind, hello: { os, ...(osVersion ? { osVersion } : {}), arch } });
+      return { ...again, epoch: back.epoch };
+    } catch {
+      await back.drop().catch(() => undefined);
+      return undefined;
+    }
+  };
   const side: ClaimSide = {
     keysOf: providerKeys(kinds, keyOf),
     answers: deps.answers ?? (async () => false),
@@ -1234,7 +1278,15 @@ export async function computerForClaim(
     // it and the row is there until this claim holds the machine. Its mount, where it has one, stays the
     // one it was made with: its credential is this claim's from here (inheritMount). Never the agent's own computer, a
     // paired one or --faux's. One that isn't this setting's is left to the launch's releaseOlderClaims and its keep's end.
+    // Before it, the computer this runner's lost claim of the run left in this process (computer-left.ts): taken only by
+    // this runner under the same incarnation, of this setting's provider and kind, holding the run's folder the same way.
     async reattach(entry, { kind, keys, configuration, folder, gpu, persistent, signal }) {
+      const ours = !persistent && !paired.some((row) => row.id === entry.id) && !(deps.launch && (deps.launches?.(entry.id) ?? true));
+      const back = ours ? takeLeft(launch.runId, launch.holder, launch.epoch, { provider: entry.id, kind, ...(folder ? { folder } : {}) }) : undefined;
+      if (back) {
+        const again = await leftBack(entry, back, { kind, keys, configuration, folder, gpu, signal });
+        if (again) return again;
+      }
       const record = kept;
       kept = undefined;
       if (!record || !store.settings) return undefined;
@@ -1642,6 +1694,37 @@ export async function computerForClaim(
     },
     async keepRow(): Promise<boolean> {
       return (await keepRow()) !== undefined;
+    },
+    async leave(): Promise<boolean> {
+      const holder = launch.holder;
+      if (!keeps || !holder || released) {
+        await release();
+        return false;
+      }
+      const ref = keeps.computer.ref;
+      const disk = resolved.folder === "archil" ? keeps.disk ?? deps.mountDisk?.() : undefined;
+      released = (async () => {
+        // A park row written ahead of a park that never followed (keepRow) is taken off, as the release does.
+        const reserved = await keeping?.catch(() => undefined);
+        if (reserved && settings) await dropKept(settings, launch.runId, reserved.row).catch(() => false);
+        await writes.kept(keeps.entry, ref.id);
+        await Promise.all(recordings.map((one) => one.stop("released")));
+        await Promise.resolve(view?.close("released")).catch(() => undefined);
+        endHold();
+        await keeps.computer.close();
+        await meter?.stopAll();
+      })();
+      await released;
+      // Its delete, its interval's end and its mount credential's remove, where no claim takes it back.
+      const drop = async (): Promise<void> => {
+        try {
+          if (await deleteKept(keeps.provider, ref)) await writes.ended(keeps.entry, ref.id);
+        } finally {
+          await revoke();
+        }
+      };
+      leaveComputer({ runId: launch.runId, holder, epoch: keeps.epoch, provider: keeps.entry, kind: keeps.kind, id: ref.id, name: ref.name, ...(resolved.folder ? { folder: resolved.folder } : {}), ...(disk ? { disk } : {}), drop }, undefined, deps.log ?? stderrLog);
+      return true;
     },
     async park(cause: ParkCause): Promise<boolean> {
       // The row keepRow wrote before the run's timeline said the keep, or written here now. None (nothing to keep, a

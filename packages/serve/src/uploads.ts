@@ -14,13 +14,14 @@ import { readJson, serialBy, tempOf, writeDurable } from "./files.js";
 import { ID, type Json, unknownFields } from "./validate.js";
 import { type Entry, isWorkspaceError, type Workspace, workspaceAt } from "./workspace/index.js";
 import { outOfScope, workspaceNow } from "./workspace-scope.js";
+import { INPUTS_DIR } from "./inputs-dir.js";
+
+export { INPUTS_DIR };
 
 /** `limits.max_upload_bytes`: the largest file a reservation names and a PUT sends. */
 export const MAX_UPLOAD_BYTES = 50 * 2 ** 20;
 /** `limits.max_files_per_run`: the most files one run names (the contract's `RunCreate.file_ids` takes at most 100). */
 export const MAX_FILES_PER_RUN = 20;
-/** Where a run finds its files: `work/inputs/<path>`, each file's `path` with its folders. */
-export const INPUTS_DIR = "inputs";
 /** The run's opening message as a file of its inputs/ (`inputs/message.md`): the start's text `content` byte for byte
  *  (a lone surrogate, which UTF-8 has no bytes for, left out: messageBytes), so a long one (a pasted diff) is read by
  *  its path and named to a subagent, never copied into a call. The name is the

@@ -98,7 +98,7 @@ export function rowWords(need) {
   return `npm has no ${first.name}@${first.version} yet: walked with this checkout's packed ${need.map((p) => p.name).join(", ")}${rest.length ? ` (${need.length} packages)` : ""}, not npm's`;
 }
 
-/** What a fresh checkout (npm ci, nothing built) builds before `need` is packed: the console first when the server is
+/** What a fresh checkout (pnpm install, nothing built) builds before `need` is packed: the console first when the server is
  *  among them (its build copies apps/console's dist into its own, which it answers at /; the root build's order), then
  *  those packages, with each workspace they depend on that is stale. [command, args] each, run from the repository. */
 export function buildSteps(need) {

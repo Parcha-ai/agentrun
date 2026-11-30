@@ -1,4 +1,5 @@
 import { type ReactNode, useEffect, useRef, useState } from "react";
+import { capWords, pausedWords } from "@/components/NeedsYou";
 import { RaceLane } from "@/components/Race";
 import { Scorecard } from "@/components/Scorecard";
 import { StatusBadge } from "@/components/StatusBadge";
@@ -145,34 +146,55 @@ export function RaceJudges({ v2, label, lanes, judges, harnesses, now, onStarted
 const inFull = (v2: Pick<Client, "getRun">, runs: readonly Run[]) => Promise.all(runs.map((r) => v2.getRun(r.run_id)));
 
 /** A run read whole, by its id, every second until it ends (Jev answers in seconds, sooner than the race is read again).
- *  A newer list read of the race never replaces it: the list's copy has no result. */
+ *  A run waiting on a person (input_required: its cap to be raised, say) is not read again until the person comes back
+ *  to the page (it takes focus, or is shown again), as they do from raising it on the run's page; then it is read once,
+ *  and every second again while it works. A newer list read of the race never replaces it: the list's copy has no result. */
 function useRunRead(v2: Pick<Client, "getRun">, given: Run | undefined): Run | undefined {
   const [read, setRead] = useState<Run | null>(null);
   const id = given?.run_id;
   useEffect(() => {
     setRead(null);
     if (!id) return;
-    let stopped = false, timer: ReturnType<typeof setTimeout> | undefined;
+    let stopped = false, waiting = false, timer: ReturnType<typeof setTimeout> | undefined;
     const again = async () => {
+      waiting = false;
       try {
         const r = await v2.getRun(id);
         if (stopped) return;
         setRead(r);
         if (runEnded(r.status)) return;
+        if (r.status === "input_required") { waiting = true; return; }
       } catch { /* read again */ }
       if (!stopped) timer = setTimeout(() => void again(), 1000);
     };
+    const back = () => { if (waiting && !stopped && document.visibilityState !== "hidden") void again(); };
+    window.addEventListener("focus", back);
+    document.addEventListener("visibilitychange", back);
     void again();
-    return () => { stopped = true; clearTimeout(timer); };
+    return () => {
+      stopped = true;
+      clearTimeout(timer);
+      window.removeEventListener("focus", back);
+      document.removeEventListener("visibilitychange", back);
+    };
   }, [id, v2]);
   return read && read.run_id === id ? read : given;
 }
 
-/** The quick judge's result: its scorecard once it completed, or where it is. */
+/** The quick judge's result: its scorecard once it completed, where it waits when its cap paused it, or where it is. */
 function QuickResult({ run, name }: { run: Run; name: (id: string) => ReactNode }) {
+  const link = <a className="underline underline-offset-2" href={`#/runs/${encodeURIComponent(run.run_id)}`}>Open its run</a>;
+  if (run.status === "input_required" && run.pending?.kind === "budget") {
+    const needs = run.pending.needs_usd;
+    return (
+      <p data-quick-judge-paused="" className="text-body text-warning-text">
+        {pausedWords(run.pending)}{typeof needs === "number" && Number.isFinite(needs) ? `: its next decision needs at least ${capWords(needs)}` : ""}. {link} to raise its cap.
+      </p>
+    );
+  }
   if (!runEnded(run.status) || (run.status === "completed" && !run.result)) return <p role="status" className="inline-flex items-center gap-2 text-body text-muted-foreground"><Spinner />Jev is judging</p>;
   const card = run.status === "completed" ? fromDecisions(run.result?.output) : null;
-  if (!card) return <p className="text-body text-destructive-text">The quick judge ended without a scorecard ({run.status}). <a className="underline underline-offset-2" href={`#/runs/${encodeURIComponent(run.run_id)}`}>Open its run</a>.</p>;
+  if (!card) return <p className="text-body text-destructive-text">The quick judge ended without a scorecard ({run.status}). {link}.</p>;
   return <Scorecard card={card} name={name} />;
 }
 

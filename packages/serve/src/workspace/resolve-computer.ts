@@ -44,7 +44,8 @@ export type { ComputerSettingKind, KindCapabilities, ProviderEntry, ShellPlace }
 /** An agent's computer setting. `image`: the one of the provider's configurations it selects; absent, the default. A
  *  sandbox's may ask for GPUs. `persistent`: the agent keeps its own computer between runs (agent-computer.ts). A
  *  desktop's or a phone's `surface` and `exec` go to the run's tools on the RunComputer (run-tools.ts); `exec: false`
- *  also mounts no folder in it and gives the run no shell. A desktop's, a phone's or a browser's `record`: the claim
+ *  also gives the run no shell, and leaves the run's folder mounted where the computer mounts it (the mount is serve's
+ *  own calls). A desktop's, a phone's or a browser's `record`: the claim
  *  records its screen (computer-for-claim.ts, computer-record.ts). */
 export type ComputerSetting = { readonly kind: string; readonly provider?: string | null; readonly image?: string; readonly gpu?: GpuSpec; readonly persistent?: boolean; readonly surface?: "code" | "tools"; readonly exec?: boolean; readonly record?: boolean; readonly needs?: readonly string[] };
 
@@ -414,10 +415,11 @@ function selectedFor(setting: ComputerSetting, registry: Pick<KindRegistry, "SET
 }
 
 /** The kind of the run's folder a computer of `setting` on `entry`'s `configuration` holds in `mode` (folderOf), or
- *  undefined for none: none where the agent runs no programs of its own; of the kinds its GPU computers take, where a
- *  sandbox's setting asks for GPUs. resolveComputer's folder, and runFolderOf's. */
+ *  undefined for none: of the kinds its GPU computers take, where a sandbox's setting asks for GPUs. By what the
+ *  computer is, whatever its agent may run there (`exec`): the mount is serve's own calls. resolveComputer's folder, and
+ *  runFolderOf's. */
 const settingFolderOf = (setting: ComputerSetting, kind: ComputerSettingKind, entry: ProviderEntry, configuration: KindCapabilities, mode: 1 | 2): MountKind | undefined =>
-  noPrograms(setting) ? undefined : folderOf(kind, entry, [configuration], mode, kind === "sandbox" && setting.gpu ? configuration.gpu?.mounts : undefined);
+  folderOf(kind, entry, [configuration], mode, kind === "sandbox" && setting.gpu ? configuration.gpu?.mounts : undefined);
 
 /** The kind of the run's folder a run of an agent with computer `setting` holds in `mode`, read off the setting and the
  *  kind registry before anything starts (selectedFor, settingFolderOf): a bind, an Archil mount or a synced folder, or
@@ -528,8 +530,8 @@ export async function resolveComputer(given: ComputerSetting | undefined, mode: 
   }
 
   // The run's folder: held where the selected configuration has files and exec and the provider takes the mode's folder
-  // (of the kinds its GPU computers take, where the setting asks for GPUs), and the agent may run programs there (a
-  // folder is mounted for its shell).
+  // (of the kinds its GPU computers take, where the setting asks for GPUs), whatever its agent may run there: a desktop
+  // whose agent has exec off holds it too, so what it writes at /workspace is in the run's files.
   const gpu = kind === "sandbox" && setting.gpu ? setting.gpu : undefined;
   const folder = settingFolderOf(setting, kind, entry, configuration, mode);
   const mounts = folder !== undefined;

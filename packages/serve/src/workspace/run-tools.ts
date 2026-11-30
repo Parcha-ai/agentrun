@@ -24,15 +24,17 @@
 // the claim's epoch bound in, so a read-back under another epoch is refused.
 //
 // The computer's kind (the agent's computer setting) says what else the run gets. The run's folder is attached to the
-// computer only when the kind has files and exec AND its provider mounts the folder: a sandbox always, a desktop when
-// its provider mounts (the caller gives the mount check only then). Otherwise the folder stays the no-computer Workspace
+// computer only when the computer has files and exec (its own hello, whatever its agent may call) AND its provider
+// mounts the folder: a sandbox always, a desktop when its provider mounts (the caller gives the mount check only then).
+// Otherwise the folder stays the no-computer Workspace
 // with no computer's shell (above), and a desktop or a phone adds the computer's tools (computer_observe, computer_act,
 // computer_screenshot, computer_op, the hand-over) as its groups offer them, over its one surface (computer-ports.ts).
 // A script that drives the computer is the host's codemode, whose `computer` (bound to the card: RunTools.computer)
 // calls them as nested calls; computer_op, the ops no step tool runs, is bound for those calls alone. A browser adds
 // none here: the run's browser tool (tools.ts) drives it. The agent's setting may narrow a desktop or a phone
 // (AgentComputer): its surface lists the step tools or leaves them to scripts alone, and exec off takes every program
-// away from the agent: no exec or processes group in its card, no folder mounted, no shell.
+// away from the agent: no exec or processes group in its card, no shell. The folder is mounted all the same where the
+// computer can mount it: the attach is serve's own calls, not the agent's.
 //
 // runTools is the one call: runHands binds the run's hands and executors, the kernel's createRegistry makes the run's
 // registry over them, and bindTools gives its tools as the kernel's HostTool, through the run's gate. The run's end
@@ -68,8 +70,8 @@ import type { Workspace } from "./workspace.js";
  * The run's computer, as runTools takes it, by its kind:
  * - sandbox: the run's folder is mounted in it, always; `check` is the mount check attach runs (the claim's epoch bound
  *   in);
- * - desktop: the computer's tools; the folder is attached only when its provider mounts it (`check` given) and it
- *   offers files and exec;
+ * - desktop: the computer's tools; the folder is attached only when its provider mounts it (`check` given) and its
+ *   hello offers files and exec, whatever its agent's exec;
  * - phone: the computer's tools; never attached;
  * - browser: what the run's browser tool drives it by (its CDP URL through its provider); no tools of the registry's,
  *   never attached.
@@ -87,8 +89,9 @@ export type RunComputer =
  *  hand-over listed; "tools", or absent: the step tools listed too: scriptsOnly); `exec: false`, no program of its own on it:
  *  its card and surface are made from its hello with
  *  the exec and processes groups taken out, so no tool and no script has a shell, and the run has no bash family
- *  anywhere (shell "none"). Only the agent's: the run's own computer channel (computer-channel.ts loopComputerOf, the
- *  owner's POST /runs/{id}/computer/call) keeps the computer's whole hello. */
+ *  anywhere (shell "none"). Only the agent's: the run's folder is mounted by the computer's whole hello (mountedIn), and
+ *  the run's own computer channel (computer-channel.ts loopComputerOf, the owner's POST /runs/{id}/computer/call) keeps
+ *  it too. */
 export type AgentComputer = { readonly surface?: "code" | "tools"; readonly exec?: false };
 
 /** The groups that run a program on a computer: what `exec: false` takes out of the agent's card. */
@@ -108,7 +111,7 @@ export async function attachedIn(workspace: Workspace, claimed: RunComputer | un
   // The attach cut by the claim's `signal` (claimCut), its read-back among it; what the Workspace does after it is not.
   const cut = claimCut(claimed, signal);
   try {
-    const mounted = mountedIn(agentsOwn(cut.computer));
+    const mounted = mountedIn(cut.computer);
     return mounted === undefined ? undefined : await workspace.attach(mounted.computer, mounted.check);
   } finally {
     cut.release();
@@ -142,8 +145,9 @@ function claimCut(claimed: RunComputer | undefined, signal: AbortSignal | undefi
   return { computer: { ...claimed, computer: { ...own, client: cut.client, ...readBack } } as RunComputer, release: cut.release };
 }
 
-/** The computer the run's folder is attached to, with its check: a sandbox, or a desktop with files and exec whose
- *  provider mounts the folder; none for any other. */
+/** The computer the run's folder is attached to, with its check: a sandbox, or a desktop whose own hello has files and
+ *  exec and whose provider mounts the folder; none for any other. Read off the computer as it is, never its agent's card:
+ *  the attach is serve's own calls on it, so a desktop whose agent has exec off is mounted all the same. */
 function mountedIn(computer: RunComputer | undefined): { readonly computer: AttachableComputer; readonly check: MountCheck } | undefined {
   if (computer?.kind === "sandbox") return computer;
   if (computer?.kind === "desktop" && computer.check && computer.hello.groups.includes("files") && computer.hello.groups.includes("exec")) return { computer: computer.computer, check: computer.check };
@@ -220,13 +224,14 @@ export async function runHands(workspace: Workspace, claimed: RunComputer | unde
   // mint the run's mount credential: only a computer that mounts the folder asks it (attach, below).
   const spec = options.mode === 1 ? await workspace.mountSpec() : undefined;
   const here = spec?.kind === "bind" ? spec.path : undefined;
-  // The computer as its agent may use it: one with exec off has no group that runs a program, so nothing mounts the
-  // folder in it, and the run has no shell at all (no bash family, not even Archil's exec).
+  // The folder is mounted by what the computer is (mountedIn); the computer as its agent may use it: one with exec off
+  // has no group that runs a program, so the run has no shell at all (no bash family, not even Archil's exec) and no
+  // background processes, mounted or not.
   // Its calls (the attach, the scratch folder made below, every tool's) are cut by the claim's signal until its end
   // (claimCut).
   const cut = claimCut(claimed, options.signal);
   const computer = agentsOwn(cut.computer);
-  const mounted = mountedIn(computer);
+  const mounted = mountedIn(cut.computer);
   const shell = noPrograms(computer) ? "none" : shellPlaceOf(mounted !== undefined, options.mode, options.noExec);
   const attached = mounted === undefined ? workspace : await workspace.attach(mounted.computer, mounted.check);
   // The folder's name: /workspace in a computer (and on Archil's exec, which has no path of this machine), its own path here.
@@ -251,8 +256,8 @@ export async function runHands(workspace: Workspace, claimed: RunComputer | unde
   return {
     workspace: attached,
     // The computer's processes, for the five background tools: the attached Workspace's own; none when the folder is not
-    // attached. The kind's ports beside them.
-    hands: { ...handsOf(attached, { maxExecS, env, ...(prelude ? { prelude } : {}), ...network, ...(mounted === undefined ? {} : { processes: attached.process }) }), ...ports },
+    // attached, or the run has no shell. The kind's ports beside them.
+    hands: { ...handsOf(attached, { maxExecS, env, ...(prelude ? { prelude } : {}), ...network, ...(mounted === undefined || shell === "none" ? {} : { processes: attached.process }) }), ...ports },
     shell,
     kinds,
     groups,

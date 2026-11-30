@@ -1,4 +1,4 @@
-// Local Chrome for the conformance CLI: `npm run conformance -w @parcha/agentrun-computer -- --provider local-chrome`.
+// Local Chrome for the conformance CLI: `pnpm --filter @parcha/agentrun-computer run conformance --provider local-chrome`.
 // It starts a real Chrome on this machine (nothing billed, no key).
 import { BROWSER_IMAGE } from "../descriptors/shared.js";
 import { CHROME_ENV_NAMES, childEnv } from "../child-env.js";

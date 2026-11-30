@@ -3,7 +3,7 @@ import { createRoot } from "react-dom/client";
 import { afterEach, describe, expect, it } from "vitest";
 import { RaceJudges } from "./RaceJudges";
 import fixture from "@/lib/scorecard.fixture.json";
-import { QUICK_JUDGE } from "@/lib/raceJudges";
+import { QUICK_JUDGE, QUICK_JUDGE_CAP_USD } from "@/lib/raceJudges";
 import type { Run } from "@/lib/v2";
 
 (globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
@@ -56,6 +56,8 @@ describe("RaceJudges", () => {
 
     expect(started).toHaveLength(1);
     expect(started[0].key).toBe("race-bench-quick-judge");
+    expect(QUICK_JUDGE_CAP_USD).toBe(0.25);
+    expect(started[0].body.max_cost_usd).toBe(QUICK_JUDGE_CAP_USD);
     const input = started[0].body.input as { task: string; answers: { answer: string }[] };
     expect(input.task).toBe(TASK);
     expect(input.answers.map((a) => a.answer).sort()).toEqual(lanes.map((r) => `Cerro de Punta, says ${r.run_id}.`).sort());
@@ -82,6 +84,49 @@ describe("RaceJudges", () => {
     await settle();
     expect(started).toHaveLength(0);
     expect(host.querySelector("[data-quick-judge]")?.textContent).toContain("It starts when every lane has ended.");
+  });
+
+  it("a quick judge paused at its cap says so, links its run and stops reading it until the person comes back", async () => {
+    const pending = { kind: "budget", cap_usd: 0.25, spent_usd: 0.2, held_usd: 0, needs_usd: 0.07, least_cap_usd: 0.28, suggested_cap_usd: 1, said: "The cap refused the next decision.", at: "2026-11-29T10:02:00Z", node: "winner" };
+    const parked = run("q", { race: "bench", role: QUICK_JUDGE }, { status: "input_required", state: "idle", ended_at: null, result: null, pending } as Partial<Run>);
+    const { v2, whole } = server(lanes);
+    whole.set("q", parked);
+    let reads = 0;
+    const api = { ...v2, getRun: async (id: string) => { if (id === "q") reads++; return v2.getRun(id); } };
+    const host = document.body.appendChild(document.createElement("div"));
+    root = createRoot(host);
+    act(() => root!.render(createElement(RaceJudges, { v2: api as never, label: "bench", lanes: lanes.map(listed), judges: [listed(parked)], harnesses: [], now: Date.now(), onStarted: () => {} })));
+    await settle();
+
+    const quick = host.querySelector("[data-quick-judge]")!;
+    expect(quick.textContent).toContain("Paused at its $0.25 spend cap");
+    expect(quick.textContent).toContain("needs at least $0.07");
+    expect(quick.textContent).not.toContain("Jev is judging");
+    expect(quick.querySelector(".animate-spin")).toBeNull();
+    const link = [...quick.querySelectorAll("a")].find((a) => a.textContent === "Open its run");
+    expect(link?.getAttribute("href")).toBe("#/runs/q");
+
+    // It waits on a person: no read a second later, one when the person comes back to the page.
+    expect(reads).toBe(1);
+    await act(async () => { await new Promise((r) => setTimeout(r, 1_200)); });
+    expect(reads).toBe(1);
+    await act(async () => { window.dispatchEvent(new Event("focus")); });
+    await settle();
+    expect(reads).toBe(2);
+  });
+
+  it("a paused quick judge says only what its run carries", async () => {
+    const pending = { kind: "budget", cap_usd: 0.25, said: "The cap refused the next decision.", at: "2026-11-29T10:02:00Z" };
+    const parked = run("q", { race: "bench", role: QUICK_JUDGE }, { status: "input_required", state: "idle", ended_at: null, result: null, pending } as Partial<Run>);
+    const { v2, whole } = server(lanes);
+    whole.set("q", parked);
+    const host = document.body.appendChild(document.createElement("div"));
+    root = createRoot(host);
+    act(() => root!.render(createElement(RaceJudges, { v2: v2 as never, label: "bench", lanes: lanes.map(listed), judges: [listed(parked)], harnesses: [], now: Date.now(), onStarted: () => {} })));
+    await settle();
+    const quick = host.querySelector("[data-quick-judge]")!;
+    expect(quick.textContent).toContain("Paused at its $0.25 spend cap");
+    expect(quick.textContent).not.toContain("needs");
   });
 
   it("the deep judge asked again after a lost answer sends the same start, so the server finds its run; a new judgment is a new agent and key", async () => {

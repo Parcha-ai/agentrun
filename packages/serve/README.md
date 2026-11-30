@@ -45,7 +45,7 @@ subagents report `unsupported`. Observing a session never enrolls its project or
 Node 24.22.3 or later. In a checkout of this repository:
 
 ```sh
-npm ci --ignore-scripts && npm run build
+pnpm install --frozen-lockfile && pnpm run build
 cat > faux.mjs <<'JS'
 export default (context, faux) => faux.message("The answer is 42.");
 JS
@@ -618,8 +618,11 @@ runners by backlog, not by CPU. It gives:
 
 It names no run, agent or address. Each runner also prints metric lines in the server's log format, which a log-based
 metric counts: `runner_claimed` (`took_over=1` when it took over a run whose lease ran out), `runner_hand_back` with its
-`cause` (`drain`, `interrupted`, `end_retry`, `give_back`, or `claim_lost` with its `why`), `runner_drained` once per close
-that held a run (`ms`, `held`, `left`), and `runner_gauge` every minute (`active`, `slots`, `rss_mib`).
+`cause` (`drain`, `interrupted`, `end_retry`, `give_back`, or `claim_lost` with its `why`, and `late_ms` when its renew
+deadline passed: how late that deadline fired), `runner_claim_revived` (`late_ms`) when a deadline that fired late because
+the runner's process was held was followed by one renew that kept the claim, `runner_drained` once per close that held a
+run (`ms`, `held`, `left`), and `runner_gauge` every minute (`active`, `slots`, `rss_mib`, and `loop_delay_ms`, the
+longest its event loop was held that minute).
 
 `GET /v2/health`, with no credential like capabilities, answers `200 {status: "ok", checks: {store: "ok", disk: "ok"}}`
 when the agent store opens for a read and the data directory's disk has at least 64 MiB free (`AGENTRUN_MIN_FREE_MB`),
@@ -633,11 +636,20 @@ A run's runner renews its claim on the run every 10 s, for a claim of 30 s. A ru
 time, writes nothing more to the run, and the store refuses any write under a claim the run has moved past. On SQLite
 the runner counts a claim's 30 s from when the store granted it, not from when it asked, so a claim or renew that
 waited for a busy disk keeps the time the store gave it; the runner still stops 5 s before the store's claim runs out.
-On Postgres it counts from when it asked. A renew the store never answers in time still loses the run. Once the
+On Postgres it counts from when it asked. On SQLite a renew runs on a connection of its own, so it never waits behind
+the writes queued on the runner's. A claim's deadline that fires late (the runner's process was held: a stalled disk, a
+long pause) renews the claim once before giving it up: the renew is fenced on the claim's epoch and runner, so another
+runner that claimed the run meanwhile always wins, and the runner's own poll never claims a run it still holds. A
+commit on its way when the deadline fired, refused on the lease that ran out, is written under the claim the renew
+keeps. A renew
+the store never answers in time (on SQLite, 8 s from its call, its connection's open included) still loses the run. Once the
 claim lapses another runner claims the run and resumes it from its journal. A run's own computer doesn't survive a
 runner loss, a crash, a server stop or a park (the claim that resumes the run starts a new one, and says so on the
 timeline and, once, to the model as an "AgentRun server note"), and the agent's own computer, a persistent setting, does.
-The exception is a park's keep: a desktop, phone or sandbox a park keeps for 10 minutes comes back to the run's resume.
+The exceptions are a park's keep: a desktop, phone or sandbox a park keeps for 10 minutes comes back to the run's resume;
+and a runner taking back its own run: a claim lost while its runner goes on leaves that computer running for one minute,
+and the same runner's next claim of the run (same process) attaches it again, its files, processes and folder's mount
+(with its Archil credential) as they were.
 One that only its runner can reach (a Docker container, a machine that dials the server) brings the run back to that
 runner while it is up; a stop or cancel never waits for it, and the run's end deletes the machine. `agentrun-serve runner --check --data DIR --name N`
 (or `AGENTRUN_RUNNER_NAME=N` in place of `--name`) checks the runner's environment by name (its store, its seal key,
@@ -1132,8 +1144,9 @@ ask puts it to a person); one with no `save_as` is held to the kind's setting al
 agent's tools: an agent not given `write` is not offered it, and the gate refuses one anyway whatever `write`'s setting
 says, as a script's `computer.files.write` does. `save_as` is offered only
 where the gate would let a save through: not with `write` set to deny, nor set to ask on a server where no one can
-approve. On a desktop or a phone the run's folder is not mounted in (one with `exec: false`, or a provider that mounts
-none), the model is told this once in the run, as the server's note, after a due cap wrap-up; a run whose saves the
+approve. On a desktop or a phone the run's folder is not mounted in (a provider that mounts none, or a desktop whose
+machine runs no programs; a desktop whose agent has `exec: false` is mounted where its provider mounts), the model is
+told this once in the run, as the server's note, after a due cap wrap-up; a run whose saves the
 gate would refuse is told instead that screenshots can't be saved to the run's files.
 
 A kind with no provider, a provider that does not serve the kind, or a provider whose required keys are not saved is
@@ -5035,7 +5048,7 @@ says to open the link. Either cookie takes the place of `Authorization: Bearer` 
 and its body is `application/json`, or, on a `PUT` or `POST` to a route that takes bytes (`PUT /v2/files/{id}`,
 `POST /v2/files`), of any content type. A request that sends an `Authorization` header is checked on that header alone.
 
-The repository's `npm ci && npm run build` builds the console (`apps/console`) first, and the server's build copies it
+The repository's `pnpm install --frozen-lockfile && pnpm run build` builds the console (`apps/console`) first, and the server's build copies it
 into `dist/console`; the image always carries it. A server built without it answers `/` with a 404 that says so. `/console/`
 (the console's address before) and `/setup` and `/sign-in` (the old page's, which the printed setup link still names)
 send the browser to `/`, which keeps a link's `#code`.
@@ -6369,8 +6382,8 @@ carries no cost at all, as from a provider that does not price the model. The te
 ## Test
 
 ```sh
-npm run build
-npm test -w @parcha/agentrun-serve
+pnpm run build
+pnpm --filter @parcha/agentrun-serve test
 ```
 
 The tests start a real runner on the faux model, both kinds of run: no key, no network.
