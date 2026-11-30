@@ -3,6 +3,7 @@
 // cutover.
 import type { Ended } from "../../booking.js";
 import type { InputShape } from "../../host/overhead.js";
+import type { Budget, BudgetLine } from "./budgets.js";
 import type { CapMarks } from "./marks.js";
 
 /** A model's rates, in USD per million tokens. No cache rates: the input rate. */
@@ -123,6 +124,10 @@ export interface RefusalFigures {
   /** A paid call's refusal: the call (its name, hold and basis), so a pause that lands after the refusal can say it again
    *  with the run's spend as it is then (paidRefusal). */
   readonly step?: { readonly name: string; readonly holdUsd: number; readonly basis: string };
+  /** A refusal under a run's budgets (budgets.ts judgeBudgets): the budgets the step draws on, at their figures as it was
+   *  judged, and the raise of its general budget that sends it. Absent on a run with no limits. */
+  readonly budgets?: readonly BudgetLine[];
+  readonly raise?: { readonly budget: Budget; readonly toUsd: number };
 }
 
 /** How a step ended, for settle: a model request's as booking.ts reads it; a paid call's charge (null: it did not say). */
