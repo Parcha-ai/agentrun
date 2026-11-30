@@ -41,7 +41,7 @@ test("the image's build context holds the workspace and the console's sources, a
 test("every stage builds on one digest-pinned debian trixie base, its Node the verified 24.22.3 alone, and the runtime has git 2.40 or newer", async () => {
   const dockerfile = await readFile(join(ROOT, "packages/serve/docker/Dockerfile"), "utf8");
   const stages = [...dockerfile.matchAll(/^FROM (?:--platform=\S+ )?(\S+)(?: AS (\S+))?$/gm)].map(([, image, name]) => ({ image, name }));
-  assert.deepEqual(stages.map((stage) => stage.name), ["node", "android", "build", "adb", "ffmpeg", undefined], "a node stage, the Android SDK's stage, a build stage, the adb stage, the ffmpeg stage and a runtime stage");
+  assert.deepEqual(stages.map((stage) => stage.name), ["node", "android", "build", "adb", "docker", "ffmpeg", undefined], "a node stage, the Android SDK's stage, a build stage, the adb stage, the Docker client's stage, the ffmpeg stage and a runtime stage");
   assert.match(stages[0].image, /^debian:trixie-slim@sha256:[0-9a-f]{64}$/, "plain Debian, pinned by digest: no other Node in any layer");
   for (const stage of stages) assert.equal(stage.image, stages[0].image, "one base for every stage");
   // The node stage installs the release through install-node.sh, which verifies it against the pinned signer.
@@ -77,6 +77,34 @@ test("the amd64 image carries adb from Android platform-tools r35.0.2, its zip p
   const runtime = dockerfile.slice(dockerfile.lastIndexOf("\nFROM "));
   assert.match(runtime, /^COPY --from=adb \/opt\/adb\/ \/usr\/local\/bin\/$/m, "the runtime has it on PATH");
   assert.match(runtime, /^RUN \[ "\$\(dpkg --print-architecture\)" != amd64 \] \|\| \[ "\$\(command -v adb\)" = \/usr\/local\/bin\/adb \]$/m, "an amd64 image without it fails the build");
+});
+
+test("the image's Docker client is Docker's static 29.10.1, each architecture's tarball pinned by sha256, and no Debian docker-cli", async () => {
+  const dockerfile = await readFile(join(ROOT, "packages/serve/docker/Dockerfile"), "utf8");
+  const stage = /^FROM \S+ AS docker\n([\s\S]*?)\n\nFROM /m.exec(dockerfile)?.[1] ?? "";
+  assert.match(stage, /^ARG DOCKER_VERSION=29\.10\.1$/m, "29.10.1, built with a supported Go");
+  assert.match(stage, /^ARG DOCKER_SHA256_AMD64=[0-9a-f]{64}$/m, "the amd64 tarball's sha256");
+  assert.match(stage, /^ARG DOCKER_SHA256_ARM64=[0-9a-f]{64}$/m, "the arm64 tarball's sha256");
+  const at = (text) => stage.indexOf(text);
+  assert.ok(at("https://download.docker.com/linux/static/stable/") >= 0, "from Docker's own static builds");
+  assert.ok(at("sha256sum -c") > at("curl") && at("sha256sum -c") < at("tar -xzf"), "the tarball is checked before anything in it is unpacked");
+  assert.ok(at("docker/docker --version") > at("tar -xzf"), "the build runs the client it unpacked, and holds it to its version");
+  const runtime = dockerfile.slice(dockerfile.lastIndexOf("\nFROM "));
+  assert.doesNotMatch(/apt-get install [^\n]*/.exec(runtime)?.[0] ?? "", /\sdocker-cli(\s|$)/, "no Debian docker-cli (built with Go 1.24)");
+  assert.match(runtime, /^COPY --from=docker \/opt\/docker\/docker \/usr\/local\/bin\/docker$/m, "the runtime has it on PATH");
+  assert.match(runtime, /^RUN \[ "\$\(command -v docker\)" = \/usr\/local\/bin\/docker \] && docker --version \| grep -qF 'Docker version 29\.10\.1, '$/m, "an image without it, or with another, fails the build");
+});
+
+test("the image's Go builds use Go 1.26.11, the version both go.mod files name, and its npm is 11.21.3 from a tarball pinned by sha256", async () => {
+  const dockerfile = await readFile(join(ROOT, "packages/serve/docker/Dockerfile"), "utf8");
+  assert.match(dockerfile, /^COPY --from=golang:1\.26\.11-trixie@sha256:[0-9a-f]{64} \/usr\/local\/go \/usr\/local\/go$/m, "Go 1.26.11, pinned by digest");
+  assert.equal(dockerfile.match(/^COPY --from=golang:/gm)?.length, 1, "one Go toolchain");
+  for (const mod of ["packages/computer/daemon/go.mod", "packages/serve/runas/go.mod"])
+    assert.match(await readFile(join(ROOT, mod), "utf8"), /^go 1\.26\.11$/m, `${mod} names the image's Go, which CI's setup-go installs`);
+  const [, node] = dockerfile.split(/^FROM /m);
+  assert.match(node, /^ADD --checksum=sha256:[0-9a-f]{64} https:\/\/registry\.npmjs\.org\/npm\/-\/npm-11\.21\.3\.tgz \/tmp\/npm\.tgz$/m, "npm 11.21.3, by sha256");
+  assert.match(node, /npm install --global --prefix \/opt\/node --offline [^\n]*\/tmp\/npm\.tgz/, "installed from that tarball alone");
+  assert.match(node, /\[ "\$\(PATH="\/opt\/node\/bin:\$PATH" npm --version\)" = 11\.21\.3 \]/, "and held to 11.21.3");
 });
 
 test("the image's ffmpeg is the recorder's alone: built from FFmpeg, x264 and zlib pinned by sha256 on the build machine, no Debian ffmpeg, and checked by running the recorder on it", async () => {

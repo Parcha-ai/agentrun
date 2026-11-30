@@ -73,7 +73,7 @@ test("adoptPublished refuses, in words that say to install Go, a package of othe
 	for (const [index, [record, words]] of cases.entries()) {
 		const packageDir = publishedPackage(join(dir, `npm-${index}`), record);
 		const dist = join(dir, `dist-${index}`);
-		assert.throws(() => adoptPublished({ packageDir, version: VERSION, source, dist }), (error) => words.test(error.message) && /install Go 1\.24 or newer/.test(error.message));
+		assert.throws(() => adoptPublished({ packageDir, version: VERSION, source, dist }), (error) => words.test(error.message) && /install Go 1\.26\.11 or newer/.test(error.message));
 		assert.equal(existsSync(join(dist, "computerd-linux-amd64")), false, "nothing copied");
 	}
 });
@@ -99,5 +99,5 @@ test("fetchPublished packs this version from the registry by npm and unpacks it;
 	const failing = join(dir, "npm-404");
 	writeFileSync(failing, "#!/bin/sh\necho 'npm error 404 Not Found' >&2\nexit 1\n");
 	chmodSync(failing, 0o755);
-	assert.throws(() => fetchPublished(VERSION, { npm: failing }), /could not be fetched from npm \(npm error 404 Not Found\): install Go 1\.24 or newer/);
+	assert.throws(() => fetchPublished(VERSION, { npm: failing }), /could not be fetched from npm \(npm error 404 Not Found\): install Go 1\.26\.11 or newer/);
 });

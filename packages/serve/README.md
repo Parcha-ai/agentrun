@@ -1044,7 +1044,7 @@ Daytona snapshot, is one for every agent.
 
 The published image, `ghcr.io/parcha-ai/agentrun-server`, runs Docker sandboxes on the Docker of the host it runs on,
 through that Docker's socket, as `compose.yaml` at the repository's root starts it ([in a container](#in-a-container)). The image
-has the Docker client (Debian's `docker-cli`) and no daemon; `group_add` gives the image's `node` user the socket's group
+has the Docker client (Docker's static build of the CLI) and no daemon; `group_add` gives the image's `node` user the socket's group
 (`DOCKER_GID`), so the server never runs as root.
 
 - **The socket is root on the host.** Whatever can reach `/var/run/docker.sock` can start a privileged container and do
