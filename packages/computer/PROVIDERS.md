@@ -519,10 +519,11 @@ labels: a sandbox's name gives the computer's own two, and `get` and `list` read
 (`agentrun-box-<tag>`), which `prepareImage()` imports once.
 
 Maritime ([`src/maritime.ts`](src/maritime.ts)) dials alone too: a command's stdin is one string given at its start.
-Once the VM reads `running`, create starts `agentrun-dial` as a background command on the VM's own data plane, the boot
-env as that command's env, and keeps the command's id; `dialLog` reads its stdout and stderr, `dialExit` its exit code
-(a killed one 128 and its signal), and `redial` starts the same command again. The image is the box image by its public
-tag, which Maritime pulls at the first create.
+Once the VM reads `running`, create starts `agentrun-dial` as root (`sudo -n`, since every data-plane command runs as
+the VM's `user`) in a background command on the VM's own data plane, the boot env as that command's env, and keeps the
+command's id; `dialLog` reads its stdout and stderr, `dialExit` its exit code (a killed one 128 and its signal), and
+`redial` starts the same command again. Maritime boots no OCI image, so the image is the box snapshot
+(`agentrun-box-<recipe hash>`), which `prepareImage()` finds in the account's snapshots or builds once on `base`.
 
 Gap, docs only: a host whose vendor keeps a started process by an id the host was answered (Maritime's command id) holds
 that id in memory, so `dialLog`, `dialExit` and `redial` answer nothing for a machine made by an earlier process of the

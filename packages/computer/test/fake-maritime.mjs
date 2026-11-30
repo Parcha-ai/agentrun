@@ -107,8 +107,8 @@ export function fakeMaritime({ pageSize = 2, startReads = 1, start = () => undef
 
 	/**
 	 * What a command does in its VM, as `user` (uid 1000): `sudo -n` first makes it root where the VM's sudo lets `user`
-	 * in, and keeps its env only where the grant says so. agentrun-dial runs, or exits as it would; install.sh makes the
-	 * VM a box, or apt refuses; anything else exits 0.
+	 * in, and keeps its env only where the grant says so. agentrun-dial runs, or exits as it would; running install.sh
+	 * (sh or bash on it, not a write to it) makes the VM a box, or apt refuses; anything else exits 0.
 	 */
 	const runIn = async (one, command) => {
 		const argv = Array.isArray(command.cmd) ? command.cmd : ["sh", "-c", String(command.cmd)];
@@ -125,7 +125,7 @@ export function fakeMaritime({ pageSize = 2, startReads = 1, start = () => undef
 			await start(one.sandbox, command);
 			return command;
 		}
-		if (/\/tmp\/agentrun-box\/install\.sh/.test(line)) {
+		if (/(^|[\s;&|])(sh|bash) \/tmp\/agentrun-box\/install\.sh/.test(line)) {
 			if (command.uid !== 0) return exited(command, 100, { stderr: "E: Could not open lock file /var/lib/apt/lists/lock - open (13: Permission denied)\n" });
 			const failed = install(one.sandbox, command);
 			if (failed !== undefined) return exited(command, failed.exitCode, failed);
