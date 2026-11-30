@@ -2704,7 +2704,7 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
     const context = await sourceCredentialContext(store, sourceCore.sync, entry, snapshot, { data, env, sealKey, enabled: options.hostHarnessCredentials === true });
     if (!context) return undefined;
     const model = sourceCredentialModel(entry, snapshot, context.target.runtime, preparing);
-    let status = await credentialChecks.status(context.target, context.status);
+    let status = await credentialChecks.status(context.target, context.status, model ?? undefined);
     if (status.account_id && status.account_generation && status.workspace_id) {
       const views = await accountChecks.views(status.account_id, status.workspace_id, status.account_generation);
       const verified = views.find(view => view.installation_fingerprint === context.target.fingerprint && view.model === model);
@@ -6297,7 +6297,7 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
           const model = credential.model;
           if (typeof model !== "string" || !model.startsWith("antigravity/") || model === "antigravity/default")
             throw new ApiError("agent_not_runnable", "Choose an explicit supported native model before verifying this setup.");
-          const record = await credentialChecks.begin(credential.target, value, `operator:${tokenUsed.get(req)!}`, credential.fence);
+          const record = await credentialChecks.begin(credential.target, value, `operator:${tokenUsed.get(req)!}`, credential.fence, model);
           if (!record) return;
           const recipe = credential.installation.recipe;
           checkingCredentials.start(record, signal => runNativeCredentialVerification(credentialChecks, record, {

@@ -5,13 +5,13 @@ import { storeOn } from "./store-helpers.mjs";
 import { NativeHarnessCredentials, harnessCredentialKey, harnessCredentialMutation, harnessCredentialGrant, hasExternalModelPayment } from "../dist/harness-credential.js";
 import { openRunLaunch, sealRunLaunch } from "../dist/store/seal.js";
 import { launchBody, readLaunchBody } from "../dist/run-launch.js";
-import { NativeCredentialVerifications, NativeCredentialWorkers, runNativeCredentialVerification } from "../dist/harness-credential-verification.js";
+import { NativeCredentialVerifications, NativeCredentialWorkers, nativeCredentialVerified, runNativeCredentialVerification } from "../dist/harness-credential-verification.js";
 import { storeSecrets } from "../dist/runner/store-secrets.js";
 import { nativeCredentialEnvironment } from "../dist/source-sync/harness-credential.js";
 import { savedIn, withSecrets } from "../dist/secrets.js";
 import { withEnv } from "./support.mjs";
 
-const SEAL = randomBytes(32), VALUE = "native-provider-example-0123456789";
+const SEAL = randomBytes(32), VALUE = "native-provider-example-0123456789", MODEL = "antigravity/verified-model";
 const target = (agentId = "agent-one", runtime = "cursor") => ({ agentId, runtime, sourceId: "a".repeat(64),
   snapshot: "b".repeat(64), fingerprint: (runtime === "cursor" ? "c" : "d").repeat(64), revision: "revision-one" });
 const mutation = (at, prior, key = VALUE) => ({ snapshot: at.snapshot, revision: at.revision,
@@ -139,27 +139,38 @@ test("paid native verification has one durable request identity and never repeat
   const saved = await keys.mutate(at, mutation(at), "operator:test", fence);
   const checks = new NativeCredentialVerifications(store, keys, "server-one");
   const { key: _key, ...request } = mutation(at, saved);
-  const started = await checks.begin(at, request, "operator:test", fence);
+  const started = await checks.begin(at, request, "operator:test", fence, MODEL);
   assert.equal(started.state, "pending");
-  assert.equal(await checks.begin(at, request, "operator:test", fence), undefined, "same request cannot initiate another provider check");
-  await assert.rejects(checks.begin(at, { ...request, request_id: randomUUID() }, "operator:test", fence), conflict);
-  await assert.rejects(checks.begin(at, { ...request, revision: "changed" }, "operator:test", fence), conflict);
+  assert.equal(await checks.begin(at, request, "operator:test", fence, MODEL), undefined, "same request cannot initiate another provider check");
+  await assert.rejects(checks.begin(at, { ...request, request_id: randomUUID() }, "operator:test", fence, MODEL), conflict);
+  await assert.rejects(checks.begin(at, { ...request, revision: "changed" }, "operator:test", fence, MODEL), conflict);
   const restarted = new NativeCredentialVerifications(store, keys, "server-two");
-  assert.deepEqual((await restarted.status(at, saved)).verification, { request_id: request.request_id, state: "failed", reason: "verification_interrupted" });
-  assert.equal(await restarted.begin(at, request, "operator:test", fence), undefined);
-  const next = { ...request, request_id: randomUUID() }, second = await restarted.begin(at, next, "operator:test", fence);
+  assert.deepEqual((await restarted.status(at, saved, MODEL)).verification, { request_id: request.request_id, state: "failed", reason: "verification_interrupted" });
+  assert.equal(await restarted.begin(at, request, "operator:test", fence, MODEL), undefined);
+  const next = { ...request, request_id: randomUUID() }, second = await restarted.begin(at, next, "operator:test", fence, MODEL);
   await restarted.finish(second, true);
-  assert.equal((await restarted.status(at, saved)).verification.state, "passed");
-  assert.equal(await restarted.begin(at, next, "operator:test", fence), undefined);
-  assert.equal(await restarted.begin(at, request, "operator:test", fence), undefined, "a historical request cannot run again after a later verification replaces the visible outcome");
-  const third = await restarted.begin(at, { ...next, request_id: randomUUID() }, "operator:test", fence);
+  assert.equal((await restarted.status(at, saved, MODEL)).verification.state, "passed");
+  assert.equal(await nativeCredentialVerified(store, at, saved, "antigravity/other-model"), false, "a saved pass cannot authorize an edited model");
+  assert.equal((await restarted.status(at, saved, "antigravity/other-model")).verification, undefined);
+  assert.equal(await nativeCredentialVerified(store, at, saved), false, "unknown model never reuses verification");
+  assert.equal(await nativeCredentialVerified(store, { ...at, revision: "unrelated-settings-edit" }, saved, MODEL), true);
+  await assert.rejects(restarted.begin(at, next, "operator:test", fence, "antigravity/other-model"), conflict, "the old paid request cannot verify another model");
+  const verifiedKey = `native-provider.verification.${at.agentId}`, verified = await store.settings.get(verifiedKey);
+  const { model: _model, ...legacy } = verified;
+  await store.settings.put(verifiedKey, legacy);
+  assert.equal(await nativeCredentialVerified(store, at, saved, MODEL), false, "legacy checks without a model need explicit verification");
+  assert.equal((await restarted.status(at, saved, MODEL)).verification, undefined);
+  await store.settings.put(verifiedKey, verified);
+  assert.equal(await restarted.begin(at, next, "operator:test", fence, MODEL), undefined);
+  assert.equal(await restarted.begin(at, request, "operator:test", fence, MODEL), undefined, "a historical request cannot run again after a later verification replaces the visible outcome");
+  const third = await restarted.begin(at, { ...next, request_id: randomUUID() }, "operator:test", fence, MODEL);
   const replacement = await keys.mutate(at, mutation(at, saved, VALUE + "new"), "operator:test", fence);
   await restarted.finish(third, true);
-  assert.equal((await restarted.status(at, replacement)).verification, undefined, "an old key check cannot validate a replacement generation");
+  assert.equal((await restarted.status(at, replacement, MODEL)).verification, undefined, "an old key check cannot validate a replacement generation");
   const privateKey = `native-provider.verification.${at.agentId}`, original = await store.settings.get(privateKey);
   for (const corrupt of [{ ...original, reason: "provider-secret-response" }, { ...original, state: "unknown-state" }, { ...original, key: VALUE }]) {
     await store.settings.put(privateKey, corrupt);
-    await assert.rejects(restarted.status(at, saved), conflict, "private corruption never becomes user-visible provider text or verification authority");
+    await assert.rejects(restarted.status(at, saved, MODEL), conflict, "private corruption never becomes user-visible provider text or verification authority");
   }
 });
 
@@ -173,19 +184,19 @@ test('concurrent copies of a paid verification reserve one dispatch and an inter
     if (key.startsWith('native-provider.verification-request.')) { if (++count === 2) arrived.resolve(); await arrived.promise; }
     return put(key, value, ...rest);
   };
-  const results = await Promise.all([checks.begin(at, request, 'operator:test', fence), checks.begin(at, request, 'operator:test', fence)]);
+  const results = await Promise.all([checks.begin(at, request, 'operator:test', fence, MODEL), checks.begin(at, request, 'operator:test', fence, MODEL)]);
   assert.equal(results.filter(Boolean).length, 1, 'only the reservation winner may dispatch a provider check');
   store.settings.putIfAbsent = put;
   await store.settings.remove(`native-provider.verification.${at.agentId}`);
   const restarted = new NativeCredentialVerifications(store, keys, 'another-boot');
-  assert.equal(await restarted.begin(at, request, 'operator:test', fence), undefined, 'loss of the visible outcome cannot erase the durable no-replay reservation');
-  await assert.rejects(restarted.begin(at, request, 'different-authorizer', fence), conflict);
+  assert.equal(await restarted.begin(at, request, 'operator:test', fence, MODEL), undefined, 'loss of the visible outcome cannot erase the durable no-replay reservation');
+  await assert.rejects(restarted.begin(at, request, 'different-authorizer', fence, MODEL), conflict);
 });
 
 for (const revoke of [true, false]) test(`native verification ${revoke ? 'revocation' : 'replacement'} drains only its agent's aborted provider session before acknowledgement`, async t => {
   const { store } = await storeOn(t), keys = new NativeHarnessCredentials(store, SEAL), at = target("check-revocation", "antigravity");
   const saved = await keys.mutate(at, mutation(at), "operator:test", fence), checks = new NativeCredentialVerifications(store, keys, "server");
-  const { key: _key, ...request } = mutation(at, saved), started = await checks.begin(at, request, "operator:test", fence);
+  const { key: _key, ...request } = mutation(at, saved), started = await checks.begin(at, request, "operator:test", fence, MODEL);
   let began, aborted, drain, drained = false;
   const beganPromise = new Promise(resolve => began = resolve), abortedPromise = new Promise(resolve => aborted = resolve), drainPromise = new Promise(resolve => drain = resolve);
   const workers = new NativeCredentialWorkers(), other = Promise.withResolvers(); let otherAborted = false;
@@ -211,16 +222,16 @@ for (const revoke of [true, false]) test(`native verification ${revoke ? 'revoca
 test("an already canceled verification never reaches the provider and a changed source fence cannot record success", async t => {
   const { store } = await storeOn(t), keys = new NativeHarnessCredentials(store, SEAL), at = target("check-aborted", "antigravity");
   const saved = await keys.mutate(at, mutation(at), "operator:test", fence), checks = new NativeCredentialVerifications(store, keys, "server");
-  const { key: _key, ...request } = mutation(at, saved), started = await checks.begin(at, request, "operator:test", fence);
+  const { key: _key, ...request } = mutation(at, saved), started = await checks.begin(at, request, "operator:test", fence, MODEL);
   let providerCalls = 0;
   await runNativeCredentialVerification(checks, started, { signal: AbortSignal.abort(), fence, execute: async () => { providerCalls++; return true; } });
   assert.equal(providerCalls, 0);
-  assert.equal((await checks.status(at, saved)).verification.reason, "verification_interrupted");
-  const next = await checks.begin(at, { ...request, request_id: randomUUID() }, "operator:test", fence);
+  assert.equal((await checks.status(at, saved, MODEL)).verification.reason, "verification_interrupted");
+  const next = await checks.begin(at, { ...request, request_id: randomUUID() }, "operator:test", fence, MODEL);
   let reads = 0;
   await runNativeCredentialVerification(checks, next, { signal: new AbortController().signal, fence: async () => { if (++reads > 1) throw new Error("source changed"); }, execute: async () => true });
-  assert.equal((await checks.status(at, saved)).verification.state, "failed");
-  const queued = await checks.begin(at, { ...request, request_id: randomUUID() }, 'operator:test', fence);
+  assert.equal((await checks.status(at, saved, MODEL)).verification.state, "failed");
+  const queued = await checks.begin(at, { ...request, request_id: randomUUID() }, 'operator:test', fence, MODEL);
   const { key: _drop, accept_external_provider_billing: _accept, ...remove } = mutation(at, saved);
   await keys.mutate(at, remove, 'operator:test', fence, true);
   await runNativeCredentialVerification(checks, queued, { signal: new AbortController().signal, fence, execute: async () => { providerCalls++; return true; } });

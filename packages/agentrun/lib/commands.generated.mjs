@@ -974,7 +974,12 @@ export const COMMANDS = [
       "account_id"
     ],
     "multiSegment": [],
-    "publicFields": [],
+    "publicFields": [
+      "workspace_id",
+      "runtime",
+      "label",
+      "request_id"
+    ],
     "query": [],
     "headers": [],
     "bodyFlags": [],
@@ -999,7 +1004,12 @@ export const COMMANDS = [
       "agent_id"
     ],
     "multiSegment": [],
-    "publicFields": [],
+    "publicFields": [
+      "snapshot",
+      "revision",
+      "expected_binding_id",
+      "request_id"
+    ],
     "query": [],
     "headers": [],
     "bodyFlags": [],
@@ -5998,13 +6008,23 @@ export const SECRET_ROUTES = [
     "operationId": "setNativeProviderAccount",
     "method": "PUT",
     "path": "/native-provider/accounts/{account_id}",
-    "publicFields": []
+    "publicFields": [
+      "workspace_id",
+      "runtime",
+      "label",
+      "request_id"
+    ]
   },
   {
     "operationId": "setSourceHarnessCredential",
     "method": "PUT",
     "path": "/agents/{agent_id}/source/harness-credential",
-    "publicFields": []
+    "publicFields": [
+      "snapshot",
+      "revision",
+      "expected_binding_id",
+      "request_id"
+    ]
   },
   {
     "operationId": "startMcpOAuth",
