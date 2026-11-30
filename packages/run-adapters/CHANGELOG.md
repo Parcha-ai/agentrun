@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+## 0.1.0-beta.77 (2026-11-30)
+
+- A host that closes its model proxy while a provider never ends a stopped answer no longer stays alive for up to four minutes. The proxy's stall bound and its keepalive each ran on a timer that held the process open after `close()`, until the timer ran out. Neither timer holds a process open now: the proxy's server does while it listens, and a closed proxy leaves nothing behind. <!-- changes/proxy-timers-hold-no-process.md -->
+
 ## 0.1.0-beta.72 (2026-11-29)
 
 - A model request the run's host refuses (its spend cap) is no longer recorded as the run's final answer on a CLI harness. Claude Code writes the model proxy's 400 as its own assistant message ("API Error: 400 refused before it was sent: spend_cap_reached …"), and the CLI record took that text as the model's, so the run's timeline served it as `final_answer` and the person read a raw refusal, naming the harness's budget rather than the run's cap, as the answer. From the host's refusal to the turn's end, what the harness writes is not recorded as a model message. The refusal is known from the admission's own answer, before the harness reads the 400, never from its words. The turn's end (`agentrun.turn.end`) carries `stop`: the refusal's code as `kind` (`spend_cap_reached`) and the cap's figures (`spentUsd`, `heldUsd`, `needsUsd`, `leastCapUsd`) as numbers, with no words, in place of the harness's error text. What a person reads is the host's own sentence: the run's pause or end, as before. pi runs were not affected: pi records the refused request as a failed request. <!-- changes/refused-request-not-answer.md -->
