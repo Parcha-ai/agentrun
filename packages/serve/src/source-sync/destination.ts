@@ -1,5 +1,6 @@
 /** Resolve source requirements against this server's ordinary model, tool and execution registries. */
 import { createHash } from "node:crypto";
+import { sourceSyncOf } from "./types.js";
 import { uuidv7 } from "../ids.js";
 import { ApiError } from "../errors.js";
 import { factsOf, harnessForSourceProtocol } from "../harness-table.js";
@@ -16,11 +17,11 @@ import { NEW_AGENT_TOOLS, type Place } from "../place.js";
 import { isHostTool } from "../tool-list.js";
 import { wireOf } from "../wires.js";
 import { canonical, isObject } from "../store/agent-body.js";
-import type { McpGuard, McpServerRow, Store } from "../store/store.js";
+import type { McpGuard, McpServerRow, SettingsGuard, Store } from "../store/store.js";
 import { repositoryAddition } from "./repository.js";
 import type { SourcePreparationDeps } from "./prepare.js";
 import { mcpEndpointFingerprint, MCP_ENDPOINT_FINGERPRINT } from "../seal-key.js";
-import { mcpNameOf } from "../tool-names.js";
+import { MCP_SERVER_NAME, mcpNameOf } from "../tool-names.js";
 import { destinationNativeExclusions, guardedToolSelection, inheritedToolSelection, readToolSelection, selectionForSnapshot, toolSelectionDigest, toolSelectionRefusal, type SourceToolSelection, type DestinationNativeExclusion } from "./tool-selection.js";
 
 const digest = (value: unknown): string => createHash("sha256").update(canonical(value)).digest("hex");
@@ -28,10 +29,46 @@ const bindingKey = (agentId: string, name: string): string => `source-sync.tool.
 const stamp = (row: McpServerRow) => ({ url: row.url, auth: row.auth, credential: row.credentialChangedAt, sealedHash: row.sealed ? createHash("sha256").update(row.sealed).digest("hex") : null, tools: digest(row.tools) });
 const refused = (code: string, message: string, path?: string) => ({ blockers: [{ code, message, ...(path ? { path } : {}) }] });
 export type SourceToolEquivalent = { source_url: string; requirement_digest: string; endpoint_fingerprint: string };
-type ToolBinding = { pending?: string; requirement: string; server: string; stamp: ReturnType<typeof stamp>; equivalent?: SourceToolEquivalent;
+type ToolBinding = { retired?: string[]; pending?: string; requirement: string; server: string; stamp: ReturnType<typeof stamp>; equivalent?: SourceToolEquivalent;
   owner?: { key: string; fields: { of: number; by: "token" } } };
+const bindingServer = (name: unknown): name is string => typeof name === "string" && MCP_SERVER_NAME.test(name);
+const retiredServers = (value: unknown): value is string[] | undefined => value === undefined
+  || Array.isArray(value) && value.every(bindingServer);
 const ownsBinding = async (store: Store, binding: ToolBinding): Promise<boolean> => !binding.owner
-  || savedByToken(await store.settings.get(binding.owner.key), binding.owner.fields.of);
+  || isObject(binding.owner) && typeof binding.owner.key === "string" && isObject(binding.owner.fields)
+    && savedByToken(await store.settings.get(binding.owner.key), binding.owner.fields.of);
+/** New admissions use the currently applied source account scope; ordinary edits retain that baseline. */
+export async function sourceToolRunGuards(store: Store, agentId: string, body: unknown, currentBody: unknown, snapshot: SourceSnapshot): Promise<{ settingsGuards: SettingsGuard[]; mcpGuards: McpGuard[] }> {
+  const source = sourceSyncOf(body), current = sourceSyncOf(currentBody);
+  if (!source || !current || source.id !== current.id || source.snapshot !== current.snapshot || source.configuration !== current.configuration
+    || snapshot.digest !== source.snapshot || !isObject(body) || !Array.isArray(body.tools)) throw toolSelectionRefusal();
+  const tools = body.tools;
+  const selection = selectionForSnapshot(await readToolSelection(store, agentId), snapshot);
+  const settingsGuards: SettingsGuard[] = [], mcpGuards: McpGuard[] = [], allowedGrants = new Set<string>(), currentServers = new Set<string>(), retired = new Set<string>();
+  for (const requirement of snapshot.configuration.tools) {
+    const choice = selection.source_tools.find(tool => tool.name === requirement.name);
+    if (!choice) throw toolSelectionRefusal();
+    if (!choice.selected) continue;
+    const key = bindingKey(agentId, requirement.name), binding = await store.settings.get(key) as ToolBinding | undefined;
+    const row = binding && await store.mcp.server(binding.server);
+    if (!binding || !bindingServer(binding.server) || !retiredServers(binding.retired) || binding.pending || binding.requirement !== digest(requirement) || !row || canonical(stamp(row)) !== canonical(binding.stamp)
+      || needsSignIn(requirement, row, binding) || !await ownsBinding(store, binding)) throw toolSelectionRefusal();
+    if (binding.owner && (!isObject(binding.owner) || binding.owner.key !== mcpSourceKey(row.name) || !isObject(binding.owner.fields)
+      || binding.owner.fields.of !== row.createdAt || binding.owner.fields.by !== "token")) throw toolSelectionRefusal();
+    const eligible = selectedTools(requirement, row);
+    if (choice.tools?.some(name => !eligible.includes(`mcp:${row.name}/${name}`))) throw toolSelectionRefusal();
+    const allowed = choice.tools ? eligible.filter(name => choice.tools!.includes(name.slice(`mcp:${row.name}/`.length))) : eligible;
+    if (allowed.some(name => !tools.includes(name))) throw toolSelectionRefusal();
+    currentServers.add(row.name);
+    allowed.forEach(name => allowedGrants.add(name));
+    binding.retired?.forEach(name => retired.add(name));
+    settingsGuards.push({ key, fields: { ...binding, pending: binding.pending, equivalent: binding.equivalent, owner: binding.owner, retired: binding.retired } }, ...(binding.owner ? [binding.owner] : []));
+    mcpGuards.push({ name: row.name, createdAt: row.createdAt, url: row.url, auth: row.auth, credentialChangedAt: row.credentialChangedAt, tools: row.tools, sealed: row.sealed });
+  }
+  if (tools.some(name => typeof name === "string" && (currentServers.has(mcpNameOf(name)?.server ?? "") || retired.has(mcpNameOf(name)?.server ?? "")) && !allowedGrants.has(name))) throw toolSelectionRefusal();
+  return { settingsGuards, mcpGuards };
+}
+
 function selectedTools(source: SourceSnapshotTool, row: McpServerRow): string[] {
   if (!sourceMcpSelection(source.selection) || !Array.isArray(source.resources)
     || source.resources.some(op => !["list", "templates", "read"].includes(op)))
@@ -110,16 +147,26 @@ function addedDenied(snapshot: SourceSnapshot, name: string): boolean {
   return false;
 }
 
-/** Validate choices even for drafts whose model or another source connection is not ready yet. */
-export async function validateSourceToolSelection(store: Store, agentId: string, snapshot: SourceSnapshot, choice: SourceToolSelection, allowPending = false) {
-  const address = (url: string): string => { try { return new URL(url).href; } catch { throw toolSelectionRefusal(); } };
-  const aliases = new Set(snapshot.configuration.tools.flatMap(tool => tool.url ? [address(tool.url)] : []));
+const address = (url: string): string => { try { return new URL(url).href; } catch { throw toolSelectionRefusal(); } };
+async function sourceAliases(store: Store, agentId: string, snapshot: SourceSnapshot) {
+  const urls = new Set(snapshot.configuration.tools.flatMap(tool => tool.url ? [address(tool.url)] : []));
   const servers = new Set<string>();
   for (const source of snapshot.configuration.tools) {
     const binding = await store.settings.get(bindingKey(agentId, source.name)) as ToolBinding | undefined;
+    if (!binding) continue;
+    servers.add(binding.server);
+    const row = await store.mcp.server(binding.server);
+    if (row) urls.add(address(row.url));
+  }
+  return { urls, servers };
+}
+
+/** Validate choices even for drafts whose model or another source connection is not ready yet. */
+export async function validateSourceToolSelection(store: Store, agentId: string, snapshot: SourceSnapshot, choice: SourceToolSelection, allowPending = false) {
+  const { urls: aliases, servers } = await sourceAliases(store, agentId, snapshot);
+  for (const source of snapshot.configuration.tools) {
+    const binding = await store.settings.get(bindingKey(agentId, source.name)) as ToolBinding | undefined;
     const row = binding && await store.mcp.server(binding.server);
-    if (binding) servers.add(binding.server);
-    if (row) aliases.add(address(row.url));
     const picked = choice.source_tools.find(tool => tool.name === source.name);
     if (picked?.selected && picked.tools !== undefined) {
       if (!binding || !row || binding.pending && !allowPending || binding.requirement !== digest(source) || canonical(binding.stamp) !== canonical(stamp(row)) || needsSignIn(source, row, binding) || !await ownsBinding(store, binding)) throw toolSelectionRefusal();
@@ -139,7 +186,7 @@ export async function validateSourceToolSelection(store: Store, agentId: string,
     if (row.auth !== "none" && row.auth !== "per_run" && (!row.sealed || row.tokenLeftMs !== null && row.tokenLeftMs <= 0))
       throw new ApiError("auth_required", "Sign in to the selected catalogue connection before choosing its tools.");
     catalog[row.name] = digest(stamp(row));
-    if (!mcpGuards.some(guard => guard.name === row.name)) mcpGuards.push({ name: row.name, url: row.url, auth: row.auth, credentialChangedAt: row.credentialChangedAt, tools: row.tools, sealed: row.sealed });
+    if (!mcpGuards.some(guard => guard.name === row.name)) mcpGuards.push({ name: row.name, createdAt: row.createdAt, url: row.url, auth: row.auth, credentialChangedAt: row.credentialChangedAt, tools: row.tools, sealed: row.sealed });
   }
   return { catalog, mcpGuards };
 }
@@ -157,7 +204,10 @@ export async function bindSourceTool(store: Store, agentId: string, source: Sour
       || equivalent.endpoint_fingerprint !== mcpEndpointFingerprint(sealKey, row))
       throw new ApiError("precondition_failed", "The destination endpoint changed. Read its connection again before choosing it.");
   } else if (source.transport !== "http" || source.url !== row.url) throw new ApiError("input_invalid", "This source tool needs a verified destination equivalent before it can move.");
-  const binding: ToolBinding = { requirement: digest(source), server, stamp: stamp(row), ...(equivalent ? { equivalent } : {}) };
+  const key = bindingKey(agentId, source.name), previous = await store.settings.get(key) as ToolBinding | undefined;
+  if (previous && !bindingServer(previous.server) || !retiredServers(previous?.retired)) throw toolSelectionRefusal();
+  const retired = [...new Set([...(previous?.retired ?? []), ...(previous && previous.server !== server ? [previous.server] : [])])];
+  const binding: ToolBinding = { requirement: digest(source), server, stamp: stamp(row), ...(equivalent ? { equivalent } : {}), ...(retired.length ? { retired } : {}) };
   if (equivalent && tokenOwned) {
     const key = mcpSourceKey(server);
     if (!savedByToken(await store.settings.get(key), row.createdAt)) throw new ApiError("forbidden", "The API token can attest only a per-run connection it registered.");
@@ -165,7 +215,6 @@ export async function bindSourceTool(store: Store, agentId: string, source: Sour
   }
   if (needsSignIn(source, row, binding)) throw new ApiError("auth_required", "Sign in to this destination tool server first.");
   selectedTools(source, row);
-  const key = bindingKey(agentId, source.name);
   const verify = async () => {
     const current = await store.mcp.server(server);
     if (!current || canonical(stamp(current)) !== canonical(binding.stamp) || !await ownsBinding(store, binding))
@@ -173,15 +222,17 @@ export async function bindSourceTool(store: Store, agentId: string, source: Sour
   };
   // A registry edit can follow the first read. Retained stale metadata remains non-ready: status compares this exact
   // stamp again, and preparation/admission compare the full MCP row in the revision/run transaction.
-  if (!refresh) { await store.settings.put(key, binding); await verify(); return; }
+  const save = async (value: ToolBinding): Promise<void> => {
+    const saved = previous === undefined ? canonical(await store.settings.putIfAbsent(key, value)) === canonical(value)
+      : await store.settings.replaceIf(key, previous, value);
+    if (!saved) throw new ApiError("precondition_failed", "The destination connection changed. Review it and try again.");
+  };
+  if (!refresh) { await save(binding); await verify(); return; }
   // A staged choice is never advertised as ready before the managed revision uses it. A retry can
   // finish a staged choice after an uncertain response; another writer's generation is never undone.
-  const previous = await store.settings.get(key), before = (await store.agents.get(agentId))?.currentRevision;
+  const before = (await store.agents.get(agentId))?.currentRevision;
   const pending: ToolBinding = { ...binding, pending: uuidv7() };
-  const saved = previous === undefined
-    ? canonical(await store.settings.putIfAbsent(key, pending)) === canonical(pending)
-    : await store.settings.replaceIf(key, previous, pending);
-  if (!saved) throw new ApiError("precondition_failed", "The destination connection changed. Review it and try again.");
+  await save(pending);
   try {
     await refresh();
     await verify();
@@ -326,13 +377,21 @@ export function destinationPreparation(store: Store, agentId: string, options: {
         names = names.filter(name => selected.includes(name.slice(`mcp:${row.name}/`.length)));
       }
       source.credentials.forEach(name => authenticated.add(name));
-      return { source, tools: names, mcpGuards: [{ name: row.name, url: row.url, auth: row.auth, credentialChangedAt: row.credentialChangedAt, tools: row.tools, sealed: row.sealed }], guards: [{ key, fields: { requirement: binding.requirement, server: binding.server, stamp: binding.stamp, ...(binding.pending ? { pending: binding.pending } : {}) } }, ...(binding.owner ? [binding.owner] : [])] };
+      return { source, tools: names, mcpGuards: [{ name: row.name, createdAt: row.createdAt, url: row.url, auth: row.auth, credentialChangedAt: row.credentialChangedAt, tools: row.tools, sealed: row.sealed }], guards: [{ key, fields: { ...binding, pending: binding.pending, equivalent: binding.equivalent, owner: binding.owner, retired: binding.retired } }, ...(binding.owner ? [binding.owner] : [])] };
     },
     additions: async snapshot => {
       const addition = await repositoryAddition(store, agentId);
       if ("blockers" in addition) return addition;
       if (addition.tools.some(name => addedDenied(snapshot, name))) return refused("tool_selection",
         "The original source policy denies a destination tool.", "configuration.permissions.disallowedTools");
+      if (addition.tools.length) {
+        const aliases = await sourceAliases(store, agentId, snapshot);
+        for (const name of addition.tools) {
+          const parsed = mcpNameOf(name), row = parsed && await store.mcp.server(parsed.server);
+          if (row && (aliases.servers.has(row.name) || aliases.urls.has(address(row.url))))
+            return refused("tool_selection", "Keep repository access separate from original source connections and their selected operations.");
+        }
+      }
       return addition;
     },
     policy: async (snapshot, external, exclusions) => {

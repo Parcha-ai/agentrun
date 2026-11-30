@@ -21,10 +21,10 @@ after(() => {
   for (const dir of dirs.splice(0)) rmSync(dir, { recursive: true, force: true });
 });
 
-async function freshStore() {
+async function freshStore(now) {
   const dir = mkdtempSync(join(process.env.TMPDIR ?? tmpdir(), "agentrun-ros-"));
   dirs.push(dir);
-  const store = await openSqliteStore({ file: join(dir, "store.sqlite"), role: "server" });
+  const store = await openSqliteStore({ file: join(dir, "store.sqlite"), role: "server", ...(now ? { now } : {}) });
   after(() => store.close().catch(() => undefined));
   await store.agents.create({ id: "a1", name: "Agent one" }, { id: "r1", kind: "agentic", body: { instructions: "Answer." } });
   return store;
@@ -566,6 +566,90 @@ const startDeps = (over = {}) => ({
   planeEnv: () => ({}),
   modelOf: () => ({ provider: "anthropic", modelId: "claude" }),
   ...over,
+});
+
+for (const change of ["rebind", "rebind-unapplied", "rebind-empty", "zero-grant", "selected-subset", "shared-server", "withdrawn", "pending", "missing-binding", "all-bindings-removed", "malformed-binding", "malformed-owner", "obsolete-pending", "race-binding", "race-owner", "race-credentials", "race-incarnation"]) test(`source admission respects ${change} account authority while ordinary revision edits stay usable`, async () => {
+  const { getAgent } = await import("../dist/agents-store.js");
+  const { bindSourceTool, sourceToolConnections } = await import("../dist/source-sync/destination.js");
+  const { configurationDigest } = await import("../dist/source-sync/registry.js");
+  const { mcpEndpointFingerprint } = await import("../dist/seal-key.js");
+  const { mcpSourceKey, storedSource, ownersRecord } = await import("../dist/mcp-sources.js");
+  let now = 100;
+  const store = await freshStore(() => now), source = { name: "docs", transport: "http", url: "https://docs.example.test/mcp", credentials: [],
+    selection: { dialect: "exact", allow: ["read"], deny: [] }, resources: [] }, sealKey = Buffer.alloc(32, 7);
+  if (["rebind-empty", "selected-subset"].includes(change)) source.selection.allow = null;
+  if (change === "zero-grant") source.selection.allow = [];
+  const otherSource = { ...source, name: "issues", url: "https://issues.example.test/mcp", ...(change === "shared-server" ? { selection: { dialect: "exact", allow: ["delete"], deny: [] } } : {}) };
+  for (const name of ["old", "new", "other"]) {
+    const row = await store.mcp.put({ name, url: `https://proxy.example.test/${name}`, auth: "per_run", sealed: null,
+      tools: (change === "rebind-empty" ? ["read"] : ["read", "delete"]).map(name => ({ name, input_schema: { type: "object", properties: {} } })) });
+    await store.settings.put(mcpSourceKey(name), storedSource({ source: "url", toolkit: null }, row, false, true));
+  }
+  const bind = async (server, refresh, requirement = source) => {
+    const [{ requirement_digest }] = await sourceToolConnections(store, "a1", { configuration: { tools: [requirement] } });
+    await bindSourceTool(store, "a1", requirement, server, { source_url: requirement.url, requirement_digest,
+      endpoint_fingerprint: mcpEndpointFingerprint(sealKey, await store.mcp.server(server)) }, true, refresh, sealKey);
+  };
+  await bind("old"); await bind(change === "shared-server" ? "old" : "other", undefined, otherSource);
+  const body = { instructions: "Managed.", tools: change === "zero-grant" ? [] : change === "shared-server" ? ["mcp:old/read", "mcp:old/delete"] : ["mcp:old/read", "mcp:other/read"], skills: {}, learning: false };
+  const provenance = { id: "a".repeat(64), snapshot: "b".repeat(64), project: "b".repeat(64), configuration: configurationDigest(body) };
+  if (change === "selected-subset") {
+    const { toolSelectionDigest } = await import("../dist/source-sync/tool-selection.js");
+    const record = { selection: { snapshot: provenance.snapshot, source_tools: [source, otherSource].map(item => ({ name: item.name, selected: true, tools: ["read"] })), added_tools: [] }, catalog: {} };
+    await store.settings.put("source-sync.tool-selection.a1", record); provenance.toolSelection = toolSelectionDigest(record);
+  }
+  await store.agents.addRevision({ agentId: "a1", id: "managed", kind: "agentic", body: { ...body, sourceSync: provenance } });
+  const old = (await getAgent(store, "a1")).revision;
+  await store.agents.addRevision({ agentId: "a1", id: "ordinary-edit", kind: "agentic", body: { ...old.body, instructions: "An ordinary instruction edit." } });
+  let duringPlacement;
+  const deps = startDeps({ sourceSnapshot: async () => ({ digest: provenance.snapshot, configuration: { tools: [source, otherSource] } }), pinnedOf: async () => ({ revision: old, version: 2 }), project: { place: async ({ launch, revision }) => {
+    await duringPlacement?.();
+    return { launch: { ...launch, sourceProject: { version: 1, sourceId: provenance.id, digest: provenance.project,
+      baselineRevision: revision.id, receipt: "c".repeat(64) } }, undo: async () => {} };
+  } } });
+  const accepted = await startRun(store, deps, await getAgent(store, "a1"), { input: { content: "Read the fixture." } }, { origin: { key: "accepted-source-run" } });
+  assert.equal(accepted.revisionId, old.id, "an ordinary instruction edit does not revoke an otherwise current source account pin");
+  if (["zero-grant", "selected-subset", "shared-server"].includes(change)) return;
+  const withdraw = async () => store.settings.put(mcpSourceKey("old"), ownersRecord(await store.settings.get(mcpSourceKey("old"))));
+  const replace = async () => bind("new", async () => {
+    const next = { ...body, tools: ["mcp:new/read", "mcp:other/read"] };
+    await store.agents.addRevision({ agentId: "a1", id: "rebound", kind: "agentic", body: { ...next,
+      sourceSync: { ...provenance, configuration: configurationDigest(next) } } });
+  });
+  const bindings = await store.settings.all({ prefix: "source-sync.tool.a1." });
+  if (change === "obsolete-pending") {
+    await store.settings.put("source-sync.tool.a1." + "d".repeat(64), { pending: "obsolete", server: "unused" });
+    assert.ok((await startRun(store, deps, await getAgent(store, "a1"), { input: { content: "Use only current requirements." } })).id);
+    return;
+  }
+  if (change === "missing-binding") await store.settings.remove(bindings[0].key);
+  else if (change === "all-bindings-removed") for (const row of bindings) await store.settings.remove(row.key);
+  else if (change === "malformed-binding") await store.settings.put(bindings[0].key, { ...bindings[0].value, retired: "old" });
+  else if (change === "malformed-owner") await store.settings.put(bindings[0].key, { ...bindings[0].value, owner: { key: "wrong-authority", fields: null } });
+  else if (change === "rebind") await replace();
+  else if (change === "rebind-unapplied") await bind("new");
+  else if (change === "rebind-empty") { await store.mcp.put({ ...await store.mcp.server("new"), tools: [] }); await bind("new"); }
+  else if (change === "withdrawn") await withdraw();
+  else if (change === "pending") {
+    await assert.rejects(bind("new", async () => {
+      await assert.rejects(startRun(store, deps, await getAgent(store, "a1"), { input: { content: "No staged account." } }), error => error.code === "agent_not_runnable");
+      throw new Error("fixture rollback");
+    }), /fixture rollback/);
+    return;
+  } else duringPlacement = change === "race-binding" ? () => bind("new") : change === "race-owner" ? withdraw
+    : change === "race-incarnation" ? async () => { const row = await store.mcp.server("old"); await store.mcp.remove("old"); now++; await store.mcp.put(row); }
+    : async () => store.mcp.put({ ...await store.mcp.server("old"), auth: "bearer", sealed: Uint8Array.of(7, 8, 9), credentialChangedAt: 123 });
+  const before = (await store.runs.list({ agentId: "a1" })).length;
+  await assert.rejects(startRun(store, deps, await getAgent(store, "a1"), { input: { content: "Do not reuse replaced authority." } }),
+    error => error.code === "agent_not_runnable" || error.code === "precondition_failed" || error.name === "StoreConstraint");
+  assert.equal((await store.runs.list({ agentId: "a1" })).length, before, "refusal creates no run or launch");
+  if (change === "rebind") {
+    const current = await getAgent(store, "a1");
+    const next = await startRun(store, { ...deps, pinnedOf: async () => ({ revision: current.revision, version: current.version }) }, current, { input: { content: "Use the newly selected account." } });
+    assert.equal(next.revisionId, "rebound");
+  }
+  assert.equal((await startRun(store, deps, await getAgent(store, "a1"), { input: { content: "Read the fixture." } }, { origin: { key: "accepted-source-run" } })).id,
+    accepted.id, "a positively admitted delivery stays replayable without a new account dispatch");
 });
 
 test("startRun inserts a queued run and its launch body with the run's cap", async () => {

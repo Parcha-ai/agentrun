@@ -59,11 +59,11 @@ async function checkMcpGuards(tx: SqliteExecutor, d: Dialect, guards: readonly M
   const names = [...new Set(guards.map(guard => guard.name))].sort();
   for (const name of names) await d.lockRow(tx, "mcp_servers", "name", name);
   for (const guard of guards) {
-    const row = await tx.get<{ url: string; auth: string; credential_changed_at: number | null; tools: string; sealed: Uint8Array | null }>(
-      "SELECT url, auth, credential_changed_at, tools, sealed FROM mcp_servers WHERE name = ?", guard.name);
+    const row = await tx.get<{ created_at: number; url: string; auth: string; credential_changed_at: number | null; tools: string; sealed: Uint8Array | null }>(
+      "SELECT created_at, url, auth, credential_changed_at, tools, sealed FROM mcp_servers WHERE name = ?", guard.name);
     const sameSealed = row !== undefined && (row.sealed === null || guard.sealed === null
       ? row.sealed === guard.sealed : Buffer.from(row.sealed).equals(Buffer.from(guard.sealed)));
-    if (!row || row.url !== guard.url || row.auth !== guard.auth || row.credential_changed_at !== guard.credentialChangedAt
+    if (!row || guard.createdAt !== undefined && row.created_at !== guard.createdAt || row.url !== guard.url || row.auth !== guard.auth || row.credential_changed_at !== guard.credentialChangedAt
       || canonical(JSON.parse(row.tools)) !== canonical(guard.tools) || !sameSealed)
       throw new StoreConstraint("An MCP server changed before the revision was saved. Prepare its tools and credentials again.");
   }
@@ -1581,7 +1581,7 @@ class SqliteStore implements Store {
     };
 
     this.runs = {
-      create: async ({ id, agentId, revisionId, origin, labels, expectedCurrent, settingsGuards, startedAt, firing, workspace }, launch) => {
+      create: async ({ id, agentId, revisionId, origin, labels, expectedCurrent, settingsGuards, mcpGuards, startedAt, firing, workspace }, launch) => {
         // sign_in_handed is not written here: the runner writes it at its claim (runs.update under the epoch fence).
         const insert = `INSERT INTO runs (id, agent_id, revision_id, state, epoch, labels, disk, started_at) VALUES (?, ?, ?, 'queued', 0, ?, ?, ?) RETURNING ${RUN_COLUMNS}`;
         const labelled = labelsColumn(labels);
@@ -1591,6 +1591,7 @@ class SqliteStore implements Store {
         return this.#queued(await db.transaction(async (tx) => {
           const at = now();
           await checkSettingsGuards(tx, settingsGuards);
+          await checkMcpGuards(tx, d, mcpGuards);
           await refuseDeleting(tx, agentId, expectedCurrent);
           // A run made from another (a replay of its input, an audit's shadow) never of a purged one: its source's row
           // held as its purge holds it, so either this commits first and the purge finds it (RunsMadeFromLeft), or the

@@ -57,7 +57,7 @@ export async function projectReviewStatus(store: Store, agentId: string): Promis
   let lastReview: ProjectReview | undefined;
   if (last !== undefined) { try { lastReview = projectReviewInput(last); } catch { /* Unrecognized metadata is not a confirmation. */ } }
   return { version: 1, snapshot: record.snapshot!, revision: revision.id, current_project: binding.project,
-    receipts: ordered(issues), can_continue: record.enabled && binding.snapshot === record.snapshot && binding.project === record.snapshot
+    receipts: ordered(issues), can_continue: binding.snapshot === record.snapshot
       && issues.length > 0 && !statuses.some(row => row.status === "pending") && !await active(store, agentId),
     ...(lastReview ? { last_review: lastReview } : {}) };
 }
@@ -65,8 +65,8 @@ export async function guardedProjectReview(store: Store, agentId: string, value:
   const input = projectReviewInput(value), current = await identity(store, agentId);
   if (!current) throw changed();
   const { record, revision, binding } = current;
-  if (!record.enabled || input.revision !== revision.id || input.snapshot !== record.snapshot || input.snapshot !== binding.snapshot
-    || input.current_project !== binding.project || input.snapshot !== input.current_project) throw changed();
+  if (input.revision !== revision.id || input.snapshot !== record.snapshot || input.snapshot !== binding.snapshot
+    || input.current_project !== binding.project) throw changed();
   const previous = await store.settings.get(reviewKey(agentId));
   if (canonical(previous ?? null) === canonical(input)) return;
   if (isObject(previous) && previous.request_id === input.request_id) throw changed();
