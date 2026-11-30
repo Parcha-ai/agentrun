@@ -38,8 +38,8 @@ export interface SourcePreparationDeps {
   selection?(snapshot: SourceSnapshot): Promise<Guarded & { source_tools: readonly SourceToolChoice[]; added_tools: readonly string[]; digest?: string } | Refused>;
   /** Translate all native restrictions, or refuse. For example, a native `never` approval policy does not establish
    * equivalence to the managed `never` setting, which automatically approves requests. */
-  /** Explicit destination-owned grants, independently guarded and outside immutable source bytes. */
-  additions?(): Promise<Guarded & { readonly tools: readonly string[]; readonly instructions?: string; readonly toolSettings?: ToolSettingsMap } | Refused>;
+  /** Explicit destination-owned grants, independently guarded against the source policy and outside immutable source bytes. */
+  additions?(snapshot: SourceSnapshot): Promise<Guarded & { readonly tools: readonly string[]; readonly instructions?: string; readonly toolSettings?: ToolSettingsMap } | Refused>;
   policy(snapshot: SourceSnapshot, externalTools: readonly string[]): Promise<ResolvedPolicy | Refused>;
   /** Check destination secret setup for every named source requirement. No native secret value is copied. */
   credentials(names: readonly string[], snapshot: SourceSnapshot): Promise<Guarded & { readonly resolved: readonly string[] } | Refused>;
@@ -87,7 +87,7 @@ export async function prepareSource(snapshot: SourceSnapshot, deps: SourcePrepar
     }
     external.push(...tool.tools); keep(tool);
   }
-  const additions = deps.additions ? resolved(await deps.additions()) : { tools: [] };
+  const additions = deps.additions ? resolved(await deps.additions(snapshot)) : { tools: [] };
   if (!names(additions.tools) || additions.tools.some(name => external.includes(name)) || additions.tools.length && !additions.guards?.length)
     refuse("destination_tool_collision", "Keep destination repository grants separate from the original source tools.");
   keep(additions);
