@@ -55,11 +55,20 @@ __all__ = [
     "BindSourceRepositoryResponseExclusionsItem2",
     "BindSourceRepositoryResponseProjectIssuesItem1",
     "BindSourceRepositoryResponseProjectIssuesItem2",
+    "BindSourceRepositoryResponseProjectReview",
+    "BindSourceRepositoryResponseProjectReviewLastReview",
+    "BindSourceRepositoryResponseProjectReviewLastReviewReceiptsItem1",
+    "BindSourceRepositoryResponseProjectReviewLastReviewReceiptsItem2",
+    "BindSourceRepositoryResponseProjectReviewReceiptsItem1",
+    "BindSourceRepositoryResponseProjectReviewReceiptsItem2",
     "BindSourceRepositoryResponseRepository",
     "BindSourceRepositoryResponseToolConnectionsItem",
     "BindSourceRepositoryResponseToolConnectionsItemCandidatesItem",
     "BindSourceRepositoryResponseToolConnectionsItemRequirement",
     "BindSourceRepositoryResponseToolConnectionsItemRequirementSelection",
+    "BindSourceRepositoryResponseToolSelection",
+    "BindSourceRepositoryResponseToolSelectionSourceToolsItem",
+    "BindSourceRepositoryResponseToolSelectionSourceToolsItemAvailableToolsItem",
     "BindSourceToolBody",
     "BindSourceToolBodyEquivalent",
     "BindSourceToolResponse",
@@ -69,11 +78,20 @@ __all__ = [
     "BindSourceToolResponseExclusionsItem2",
     "BindSourceToolResponseProjectIssuesItem1",
     "BindSourceToolResponseProjectIssuesItem2",
+    "BindSourceToolResponseProjectReview",
+    "BindSourceToolResponseProjectReviewLastReview",
+    "BindSourceToolResponseProjectReviewLastReviewReceiptsItem1",
+    "BindSourceToolResponseProjectReviewLastReviewReceiptsItem2",
+    "BindSourceToolResponseProjectReviewReceiptsItem1",
+    "BindSourceToolResponseProjectReviewReceiptsItem2",
     "BindSourceToolResponseRepository",
     "BindSourceToolResponseToolConnectionsItem",
     "BindSourceToolResponseToolConnectionsItemCandidatesItem",
     "BindSourceToolResponseToolConnectionsItemRequirement",
     "BindSourceToolResponseToolConnectionsItemRequirementSelection",
+    "BindSourceToolResponseToolSelection",
+    "BindSourceToolResponseToolSelectionSourceToolsItem",
+    "BindSourceToolResponseToolSelectionSourceToolsItemAvailableToolsItem",
     "CallMcpBody",
     "CallMcpResponse",
     "CallMcpResponseError",
@@ -85,6 +103,7 @@ __all__ = [
     "CancelResult",
     "CancelRunResponse",
     "Capabilities",
+    "CapabilitiesApprovals",
     "CapabilitiesHarnessesItem",
     "CapabilitiesHarnessesItemFreeModelsItem",
     "CapabilitiesHarnessesItemPromises",
@@ -572,11 +591,20 @@ __all__ = [
     "GetSourceSyncResponseExclusionsItem2",
     "GetSourceSyncResponseProjectIssuesItem1",
     "GetSourceSyncResponseProjectIssuesItem2",
+    "GetSourceSyncResponseProjectReview",
+    "GetSourceSyncResponseProjectReviewLastReview",
+    "GetSourceSyncResponseProjectReviewLastReviewReceiptsItem1",
+    "GetSourceSyncResponseProjectReviewLastReviewReceiptsItem2",
+    "GetSourceSyncResponseProjectReviewReceiptsItem1",
+    "GetSourceSyncResponseProjectReviewReceiptsItem2",
     "GetSourceSyncResponseRepository",
     "GetSourceSyncResponseToolConnectionsItem",
     "GetSourceSyncResponseToolConnectionsItemCandidatesItem",
     "GetSourceSyncResponseToolConnectionsItemRequirement",
     "GetSourceSyncResponseToolConnectionsItemRequirementSelection",
+    "GetSourceSyncResponseToolSelection",
+    "GetSourceSyncResponseToolSelectionSourceToolsItem",
+    "GetSourceSyncResponseToolSelectionSourceToolsItemAvailableToolsItem",
     "GetStatsResponse",
     "GetStatsResponseAnalytics",
     "GetStatsResponseAnalyticsByDayItem",
@@ -961,11 +989,20 @@ __all__ = [
     "MoveSourceAgentResponseSourceExclusionsItem2",
     "MoveSourceAgentResponseSourceProjectIssuesItem1",
     "MoveSourceAgentResponseSourceProjectIssuesItem2",
+    "MoveSourceAgentResponseSourceProjectReview",
+    "MoveSourceAgentResponseSourceProjectReviewLastReview",
+    "MoveSourceAgentResponseSourceProjectReviewLastReviewReceiptsItem1",
+    "MoveSourceAgentResponseSourceProjectReviewLastReviewReceiptsItem2",
+    "MoveSourceAgentResponseSourceProjectReviewReceiptsItem1",
+    "MoveSourceAgentResponseSourceProjectReviewReceiptsItem2",
     "MoveSourceAgentResponseSourceRepository",
     "MoveSourceAgentResponseSourceToolConnectionsItem",
     "MoveSourceAgentResponseSourceToolConnectionsItemCandidatesItem",
     "MoveSourceAgentResponseSourceToolConnectionsItemRequirement",
     "MoveSourceAgentResponseSourceToolConnectionsItemRequirementSelection",
+    "MoveSourceAgentResponseSourceToolSelection",
+    "MoveSourceAgentResponseSourceToolSelectionSourceToolsItem",
+    "MoveSourceAgentResponseSourceToolSelectionSourceToolsItemAvailableToolsItem",
     "NextAction",
     "OPERATIONS",
     "ObservationsResource",
@@ -1070,12 +1107,23 @@ __all__ = [
     "ResolveSourceSyncResponseSourceExclusionsItem2",
     "ResolveSourceSyncResponseSourceProjectIssuesItem1",
     "ResolveSourceSyncResponseSourceProjectIssuesItem2",
+    "ResolveSourceSyncResponseSourceProjectReview",
+    "ResolveSourceSyncResponseSourceProjectReviewLastReview",
+    "ResolveSourceSyncResponseSourceProjectReviewLastReviewReceiptsItem1",
+    "ResolveSourceSyncResponseSourceProjectReviewLastReviewReceiptsItem2",
+    "ResolveSourceSyncResponseSourceProjectReviewReceiptsItem1",
+    "ResolveSourceSyncResponseSourceProjectReviewReceiptsItem2",
     "ResolveSourceSyncResponseSourceRepository",
     "ResolveSourceSyncResponseSourceToolConnectionsItem",
     "ResolveSourceSyncResponseSourceToolConnectionsItemCandidatesItem",
     "ResolveSourceSyncResponseSourceToolConnectionsItemRequirement",
     "ResolveSourceSyncResponseSourceToolConnectionsItemRequirementSelection",
+    "ResolveSourceSyncResponseSourceToolSelection",
+    "ResolveSourceSyncResponseSourceToolSelectionSourceToolsItem",
+    "ResolveSourceSyncResponseSourceToolSelectionSourceToolsItemAvailableToolsItem",
     "Resources",
+    "RestoreSourceSetupBody",
+    "RestoreSourceSetupResponse",
     "RestoreSuggestionResponse",
     "RestoreSuggestionResponseAgent",
     "RestoreSuggestionResponseAgentInputsItem",
@@ -1088,8 +1136,12 @@ __all__ = [
     "RestoreSuggestionResponseScan",
     "ResumeRunResponse",
     "ReviewSourceProjectBody",
-    "ReviewSourceProjectBodyReceiptsItem1",
-    "ReviewSourceProjectBodyReceiptsItem2",
+    "ReviewSourceProjectBodyObject1",
+    "ReviewSourceProjectBodyObject1ReceiptsItem1",
+    "ReviewSourceProjectBodyObject1ReceiptsItem2",
+    "ReviewSourceProjectBodyObject2",
+    "ReviewSourceProjectBodyObject2ReceiptsItem1",
+    "ReviewSourceProjectBodyObject2ReceiptsItem2",
     "ReviewSourceProjectResponse",
     "ReviewSourceProjectResponseBlockersItem",
     "ReviewSourceProjectResponseConnection",
@@ -1097,11 +1149,20 @@ __all__ = [
     "ReviewSourceProjectResponseExclusionsItem2",
     "ReviewSourceProjectResponseProjectIssuesItem1",
     "ReviewSourceProjectResponseProjectIssuesItem2",
+    "ReviewSourceProjectResponseProjectReview",
+    "ReviewSourceProjectResponseProjectReviewLastReview",
+    "ReviewSourceProjectResponseProjectReviewLastReviewReceiptsItem1",
+    "ReviewSourceProjectResponseProjectReviewLastReviewReceiptsItem2",
+    "ReviewSourceProjectResponseProjectReviewReceiptsItem1",
+    "ReviewSourceProjectResponseProjectReviewReceiptsItem2",
     "ReviewSourceProjectResponseRepository",
     "ReviewSourceProjectResponseToolConnectionsItem",
     "ReviewSourceProjectResponseToolConnectionsItemCandidatesItem",
     "ReviewSourceProjectResponseToolConnectionsItemRequirement",
     "ReviewSourceProjectResponseToolConnectionsItemRequirementSelection",
+    "ReviewSourceProjectResponseToolSelection",
+    "ReviewSourceProjectResponseToolSelectionSourceToolsItem",
+    "ReviewSourceProjectResponseToolSelectionSourceToolsItemAvailableToolsItem",
     "RevisionsResource",
     "RevokeCliLearningResponse",
     "RevokeRemoteConnectorResponse",
@@ -1279,11 +1340,43 @@ __all__ = [
     "SetSourceSyncResponseExclusionsItem2",
     "SetSourceSyncResponseProjectIssuesItem1",
     "SetSourceSyncResponseProjectIssuesItem2",
+    "SetSourceSyncResponseProjectReview",
+    "SetSourceSyncResponseProjectReviewLastReview",
+    "SetSourceSyncResponseProjectReviewLastReviewReceiptsItem1",
+    "SetSourceSyncResponseProjectReviewLastReviewReceiptsItem2",
+    "SetSourceSyncResponseProjectReviewReceiptsItem1",
+    "SetSourceSyncResponseProjectReviewReceiptsItem2",
     "SetSourceSyncResponseRepository",
     "SetSourceSyncResponseToolConnectionsItem",
     "SetSourceSyncResponseToolConnectionsItemCandidatesItem",
     "SetSourceSyncResponseToolConnectionsItemRequirement",
     "SetSourceSyncResponseToolConnectionsItemRequirementSelection",
+    "SetSourceSyncResponseToolSelection",
+    "SetSourceSyncResponseToolSelectionSourceToolsItem",
+    "SetSourceSyncResponseToolSelectionSourceToolsItemAvailableToolsItem",
+    "SetSourceToolSelectionBody",
+    "SetSourceToolSelectionBodySourceToolsItem",
+    "SetSourceToolSelectionResponse",
+    "SetSourceToolSelectionResponseBlockersItem",
+    "SetSourceToolSelectionResponseConnection",
+    "SetSourceToolSelectionResponseExclusionsItem1",
+    "SetSourceToolSelectionResponseExclusionsItem2",
+    "SetSourceToolSelectionResponseProjectIssuesItem1",
+    "SetSourceToolSelectionResponseProjectIssuesItem2",
+    "SetSourceToolSelectionResponseProjectReview",
+    "SetSourceToolSelectionResponseProjectReviewLastReview",
+    "SetSourceToolSelectionResponseProjectReviewLastReviewReceiptsItem1",
+    "SetSourceToolSelectionResponseProjectReviewLastReviewReceiptsItem2",
+    "SetSourceToolSelectionResponseProjectReviewReceiptsItem1",
+    "SetSourceToolSelectionResponseProjectReviewReceiptsItem2",
+    "SetSourceToolSelectionResponseRepository",
+    "SetSourceToolSelectionResponseToolConnectionsItem",
+    "SetSourceToolSelectionResponseToolConnectionsItemCandidatesItem",
+    "SetSourceToolSelectionResponseToolConnectionsItemRequirement",
+    "SetSourceToolSelectionResponseToolConnectionsItemRequirementSelection",
+    "SetSourceToolSelectionResponseToolSelection",
+    "SetSourceToolSelectionResponseToolSelectionSourceToolsItem",
+    "SetSourceToolSelectionResponseToolSelectionSourceToolsItemAvailableToolsItem",
     "SignIn",
     "SignOutChatGPTResponse",
     "SignOutClaudeLoginResponse",
@@ -1504,6 +1597,8 @@ class _BindSourceRepositoryResponseRequired(TypedDict):
 
 
 class BindSourceRepositoryResponse(_BindSourceRepositoryResponseRequired, total=False):
+    project_review: BindSourceRepositoryResponseProjectReview
+    tool_selection: BindSourceRepositoryResponseToolSelection
     repository: BindSourceRepositoryResponseRepository
     project_issues: list[BindSourceRepositoryResponseProjectIssuesItem1 | BindSourceRepositoryResponseProjectIssuesItem2]
     snapshot: str
@@ -1517,6 +1612,79 @@ class BindSourceRepositoryResponse(_BindSourceRepositoryResponseRequired, total=
     skills: int
     tools: int
     tool_connections: list[BindSourceRepositoryResponseToolConnectionsItem]
+
+
+class _BindSourceRepositoryResponseProjectReviewRequired(TypedDict):
+    snapshot: str
+    revision: str
+    current_project: str
+    receipts: list[BindSourceRepositoryResponseProjectReviewReceiptsItem1 | BindSourceRepositoryResponseProjectReviewReceiptsItem2]
+    version: Literal[1]
+    can_continue: bool
+
+
+class BindSourceRepositoryResponseProjectReview(_BindSourceRepositoryResponseProjectReviewRequired, total=False):
+    request_id: str
+    last_review: BindSourceRepositoryResponseProjectReviewLastReview
+
+
+class BindSourceRepositoryResponseProjectReviewReceiptsItem1(TypedDict):
+    run_id: str
+    entry_id: int
+
+
+class BindSourceRepositoryResponseProjectReviewReceiptsItem2(TypedDict):
+    run_id: str
+    entry_id: None
+    attempt_epoch: int
+
+
+class BindSourceRepositoryResponseProjectReviewLastReview(TypedDict):
+    snapshot: str
+    revision: str
+    current_project: str
+    receipts: list[BindSourceRepositoryResponseProjectReviewLastReviewReceiptsItem1 | BindSourceRepositoryResponseProjectReviewLastReviewReceiptsItem2]
+    request_id: str
+
+
+class BindSourceRepositoryResponseProjectReviewLastReviewReceiptsItem1(TypedDict):
+    run_id: str
+    entry_id: int
+
+
+class BindSourceRepositoryResponseProjectReviewLastReviewReceiptsItem2(TypedDict):
+    run_id: str
+    entry_id: None
+    attempt_epoch: int
+
+
+class _BindSourceRepositoryResponseToolSelectionRequired(TypedDict):
+    snapshot: str
+    revision: str
+    source_tools: list[BindSourceRepositoryResponseToolSelectionSourceToolsItem]
+    added_tools: list[str]
+
+
+class BindSourceRepositoryResponseToolSelection(_BindSourceRepositoryResponseToolSelectionRequired, total=False):
+    catalog_digest: str
+
+
+class _BindSourceRepositoryResponseToolSelectionSourceToolsItemRequired(TypedDict):
+    name: str
+    selected: bool
+
+
+class BindSourceRepositoryResponseToolSelectionSourceToolsItem(_BindSourceRepositoryResponseToolSelectionSourceToolsItemRequired, total=False):
+    tools: list[str]
+    available_tools: list[BindSourceRepositoryResponseToolSelectionSourceToolsItemAvailableToolsItem]
+
+
+class _BindSourceRepositoryResponseToolSelectionSourceToolsItemAvailableToolsItemRequired(TypedDict):
+    name: str
+
+
+class BindSourceRepositoryResponseToolSelectionSourceToolsItemAvailableToolsItem(_BindSourceRepositoryResponseToolSelectionSourceToolsItemAvailableToolsItemRequired, total=False):
+    description: str
 
 
 class _BindSourceRepositoryResponseRepositoryRequired(TypedDict):
@@ -1626,6 +1794,7 @@ class BindSourceToolBody(_BindSourceToolBodyRequired, total=False):
 class BindSourceToolBodyEquivalent(TypedDict):
     source_url: str
     requirement_digest: str
+    endpoint_fingerprint: str
 
 
 class _BindSourceToolResponseRequired(TypedDict):
@@ -1636,6 +1805,8 @@ class _BindSourceToolResponseRequired(TypedDict):
 
 
 class BindSourceToolResponse(_BindSourceToolResponseRequired, total=False):
+    project_review: BindSourceToolResponseProjectReview
+    tool_selection: BindSourceToolResponseToolSelection
     repository: BindSourceToolResponseRepository
     project_issues: list[BindSourceToolResponseProjectIssuesItem1 | BindSourceToolResponseProjectIssuesItem2]
     snapshot: str
@@ -1649,6 +1820,79 @@ class BindSourceToolResponse(_BindSourceToolResponseRequired, total=False):
     skills: int
     tools: int
     tool_connections: list[BindSourceToolResponseToolConnectionsItem]
+
+
+class _BindSourceToolResponseProjectReviewRequired(TypedDict):
+    snapshot: str
+    revision: str
+    current_project: str
+    receipts: list[BindSourceToolResponseProjectReviewReceiptsItem1 | BindSourceToolResponseProjectReviewReceiptsItem2]
+    version: Literal[1]
+    can_continue: bool
+
+
+class BindSourceToolResponseProjectReview(_BindSourceToolResponseProjectReviewRequired, total=False):
+    request_id: str
+    last_review: BindSourceToolResponseProjectReviewLastReview
+
+
+class BindSourceToolResponseProjectReviewReceiptsItem1(TypedDict):
+    run_id: str
+    entry_id: int
+
+
+class BindSourceToolResponseProjectReviewReceiptsItem2(TypedDict):
+    run_id: str
+    entry_id: None
+    attempt_epoch: int
+
+
+class BindSourceToolResponseProjectReviewLastReview(TypedDict):
+    snapshot: str
+    revision: str
+    current_project: str
+    receipts: list[BindSourceToolResponseProjectReviewLastReviewReceiptsItem1 | BindSourceToolResponseProjectReviewLastReviewReceiptsItem2]
+    request_id: str
+
+
+class BindSourceToolResponseProjectReviewLastReviewReceiptsItem1(TypedDict):
+    run_id: str
+    entry_id: int
+
+
+class BindSourceToolResponseProjectReviewLastReviewReceiptsItem2(TypedDict):
+    run_id: str
+    entry_id: None
+    attempt_epoch: int
+
+
+class _BindSourceToolResponseToolSelectionRequired(TypedDict):
+    snapshot: str
+    revision: str
+    source_tools: list[BindSourceToolResponseToolSelectionSourceToolsItem]
+    added_tools: list[str]
+
+
+class BindSourceToolResponseToolSelection(_BindSourceToolResponseToolSelectionRequired, total=False):
+    catalog_digest: str
+
+
+class _BindSourceToolResponseToolSelectionSourceToolsItemRequired(TypedDict):
+    name: str
+    selected: bool
+
+
+class BindSourceToolResponseToolSelectionSourceToolsItem(_BindSourceToolResponseToolSelectionSourceToolsItemRequired, total=False):
+    tools: list[str]
+    available_tools: list[BindSourceToolResponseToolSelectionSourceToolsItemAvailableToolsItem]
+
+
+class _BindSourceToolResponseToolSelectionSourceToolsItemAvailableToolsItemRequired(TypedDict):
+    name: str
+
+
+class BindSourceToolResponseToolSelectionSourceToolsItemAvailableToolsItem(_BindSourceToolResponseToolSelectionSourceToolsItemAvailableToolsItemRequired, total=False):
+    description: str
 
 
 class _BindSourceToolResponseRepositoryRequired(TypedDict):
@@ -2990,6 +3234,8 @@ class _GetSourceSyncResponseRequired(TypedDict):
 
 
 class GetSourceSyncResponse(_GetSourceSyncResponseRequired, total=False):
+    project_review: GetSourceSyncResponseProjectReview
+    tool_selection: GetSourceSyncResponseToolSelection
     repository: GetSourceSyncResponseRepository
     project_issues: list[GetSourceSyncResponseProjectIssuesItem1 | GetSourceSyncResponseProjectIssuesItem2]
     snapshot: str
@@ -3003,6 +3249,79 @@ class GetSourceSyncResponse(_GetSourceSyncResponseRequired, total=False):
     skills: int
     tools: int
     tool_connections: list[GetSourceSyncResponseToolConnectionsItem]
+
+
+class _GetSourceSyncResponseProjectReviewRequired(TypedDict):
+    snapshot: str
+    revision: str
+    current_project: str
+    receipts: list[GetSourceSyncResponseProjectReviewReceiptsItem1 | GetSourceSyncResponseProjectReviewReceiptsItem2]
+    version: Literal[1]
+    can_continue: bool
+
+
+class GetSourceSyncResponseProjectReview(_GetSourceSyncResponseProjectReviewRequired, total=False):
+    request_id: str
+    last_review: GetSourceSyncResponseProjectReviewLastReview
+
+
+class GetSourceSyncResponseProjectReviewReceiptsItem1(TypedDict):
+    run_id: str
+    entry_id: int
+
+
+class GetSourceSyncResponseProjectReviewReceiptsItem2(TypedDict):
+    run_id: str
+    entry_id: None
+    attempt_epoch: int
+
+
+class GetSourceSyncResponseProjectReviewLastReview(TypedDict):
+    snapshot: str
+    revision: str
+    current_project: str
+    receipts: list[GetSourceSyncResponseProjectReviewLastReviewReceiptsItem1 | GetSourceSyncResponseProjectReviewLastReviewReceiptsItem2]
+    request_id: str
+
+
+class GetSourceSyncResponseProjectReviewLastReviewReceiptsItem1(TypedDict):
+    run_id: str
+    entry_id: int
+
+
+class GetSourceSyncResponseProjectReviewLastReviewReceiptsItem2(TypedDict):
+    run_id: str
+    entry_id: None
+    attempt_epoch: int
+
+
+class _GetSourceSyncResponseToolSelectionRequired(TypedDict):
+    snapshot: str
+    revision: str
+    source_tools: list[GetSourceSyncResponseToolSelectionSourceToolsItem]
+    added_tools: list[str]
+
+
+class GetSourceSyncResponseToolSelection(_GetSourceSyncResponseToolSelectionRequired, total=False):
+    catalog_digest: str
+
+
+class _GetSourceSyncResponseToolSelectionSourceToolsItemRequired(TypedDict):
+    name: str
+    selected: bool
+
+
+class GetSourceSyncResponseToolSelectionSourceToolsItem(_GetSourceSyncResponseToolSelectionSourceToolsItemRequired, total=False):
+    tools: list[str]
+    available_tools: list[GetSourceSyncResponseToolSelectionSourceToolsItemAvailableToolsItem]
+
+
+class _GetSourceSyncResponseToolSelectionSourceToolsItemAvailableToolsItemRequired(TypedDict):
+    name: str
+
+
+class GetSourceSyncResponseToolSelectionSourceToolsItemAvailableToolsItem(_GetSourceSyncResponseToolSelectionSourceToolsItemAvailableToolsItemRequired, total=False):
+    description: str
 
 
 class _GetSourceSyncResponseRepositoryRequired(TypedDict):
@@ -3558,6 +3877,8 @@ class _MoveSourceAgentResponseSourceRequired(TypedDict):
 
 
 class MoveSourceAgentResponseSource(_MoveSourceAgentResponseSourceRequired, total=False):
+    project_review: MoveSourceAgentResponseSourceProjectReview
+    tool_selection: MoveSourceAgentResponseSourceToolSelection
     repository: MoveSourceAgentResponseSourceRepository
     project_issues: list[MoveSourceAgentResponseSourceProjectIssuesItem1 | MoveSourceAgentResponseSourceProjectIssuesItem2]
     snapshot: str
@@ -3571,6 +3892,79 @@ class MoveSourceAgentResponseSource(_MoveSourceAgentResponseSourceRequired, tota
     skills: int
     tools: int
     tool_connections: list[MoveSourceAgentResponseSourceToolConnectionsItem]
+
+
+class _MoveSourceAgentResponseSourceProjectReviewRequired(TypedDict):
+    snapshot: str
+    revision: str
+    current_project: str
+    receipts: list[MoveSourceAgentResponseSourceProjectReviewReceiptsItem1 | MoveSourceAgentResponseSourceProjectReviewReceiptsItem2]
+    version: Literal[1]
+    can_continue: bool
+
+
+class MoveSourceAgentResponseSourceProjectReview(_MoveSourceAgentResponseSourceProjectReviewRequired, total=False):
+    request_id: str
+    last_review: MoveSourceAgentResponseSourceProjectReviewLastReview
+
+
+class MoveSourceAgentResponseSourceProjectReviewReceiptsItem1(TypedDict):
+    run_id: str
+    entry_id: int
+
+
+class MoveSourceAgentResponseSourceProjectReviewReceiptsItem2(TypedDict):
+    run_id: str
+    entry_id: None
+    attempt_epoch: int
+
+
+class MoveSourceAgentResponseSourceProjectReviewLastReview(TypedDict):
+    snapshot: str
+    revision: str
+    current_project: str
+    receipts: list[MoveSourceAgentResponseSourceProjectReviewLastReviewReceiptsItem1 | MoveSourceAgentResponseSourceProjectReviewLastReviewReceiptsItem2]
+    request_id: str
+
+
+class MoveSourceAgentResponseSourceProjectReviewLastReviewReceiptsItem1(TypedDict):
+    run_id: str
+    entry_id: int
+
+
+class MoveSourceAgentResponseSourceProjectReviewLastReviewReceiptsItem2(TypedDict):
+    run_id: str
+    entry_id: None
+    attempt_epoch: int
+
+
+class _MoveSourceAgentResponseSourceToolSelectionRequired(TypedDict):
+    snapshot: str
+    revision: str
+    source_tools: list[MoveSourceAgentResponseSourceToolSelectionSourceToolsItem]
+    added_tools: list[str]
+
+
+class MoveSourceAgentResponseSourceToolSelection(_MoveSourceAgentResponseSourceToolSelectionRequired, total=False):
+    catalog_digest: str
+
+
+class _MoveSourceAgentResponseSourceToolSelectionSourceToolsItemRequired(TypedDict):
+    name: str
+    selected: bool
+
+
+class MoveSourceAgentResponseSourceToolSelectionSourceToolsItem(_MoveSourceAgentResponseSourceToolSelectionSourceToolsItemRequired, total=False):
+    tools: list[str]
+    available_tools: list[MoveSourceAgentResponseSourceToolSelectionSourceToolsItemAvailableToolsItem]
+
+
+class _MoveSourceAgentResponseSourceToolSelectionSourceToolsItemAvailableToolsItemRequired(TypedDict):
+    name: str
+
+
+class MoveSourceAgentResponseSourceToolSelectionSourceToolsItemAvailableToolsItem(_MoveSourceAgentResponseSourceToolSelectionSourceToolsItemAvailableToolsItemRequired, total=False):
+    description: str
 
 
 class _MoveSourceAgentResponseSourceRepositoryRequired(TypedDict):
@@ -3715,6 +4109,8 @@ class _ResolveSourceSyncResponseSourceRequired(TypedDict):
 
 
 class ResolveSourceSyncResponseSource(_ResolveSourceSyncResponseSourceRequired, total=False):
+    project_review: ResolveSourceSyncResponseSourceProjectReview
+    tool_selection: ResolveSourceSyncResponseSourceToolSelection
     repository: ResolveSourceSyncResponseSourceRepository
     project_issues: list[ResolveSourceSyncResponseSourceProjectIssuesItem1 | ResolveSourceSyncResponseSourceProjectIssuesItem2]
     snapshot: str
@@ -3728,6 +4124,79 @@ class ResolveSourceSyncResponseSource(_ResolveSourceSyncResponseSourceRequired, 
     skills: int
     tools: int
     tool_connections: list[ResolveSourceSyncResponseSourceToolConnectionsItem]
+
+
+class _ResolveSourceSyncResponseSourceProjectReviewRequired(TypedDict):
+    snapshot: str
+    revision: str
+    current_project: str
+    receipts: list[ResolveSourceSyncResponseSourceProjectReviewReceiptsItem1 | ResolveSourceSyncResponseSourceProjectReviewReceiptsItem2]
+    version: Literal[1]
+    can_continue: bool
+
+
+class ResolveSourceSyncResponseSourceProjectReview(_ResolveSourceSyncResponseSourceProjectReviewRequired, total=False):
+    request_id: str
+    last_review: ResolveSourceSyncResponseSourceProjectReviewLastReview
+
+
+class ResolveSourceSyncResponseSourceProjectReviewReceiptsItem1(TypedDict):
+    run_id: str
+    entry_id: int
+
+
+class ResolveSourceSyncResponseSourceProjectReviewReceiptsItem2(TypedDict):
+    run_id: str
+    entry_id: None
+    attempt_epoch: int
+
+
+class ResolveSourceSyncResponseSourceProjectReviewLastReview(TypedDict):
+    snapshot: str
+    revision: str
+    current_project: str
+    receipts: list[ResolveSourceSyncResponseSourceProjectReviewLastReviewReceiptsItem1 | ResolveSourceSyncResponseSourceProjectReviewLastReviewReceiptsItem2]
+    request_id: str
+
+
+class ResolveSourceSyncResponseSourceProjectReviewLastReviewReceiptsItem1(TypedDict):
+    run_id: str
+    entry_id: int
+
+
+class ResolveSourceSyncResponseSourceProjectReviewLastReviewReceiptsItem2(TypedDict):
+    run_id: str
+    entry_id: None
+    attempt_epoch: int
+
+
+class _ResolveSourceSyncResponseSourceToolSelectionRequired(TypedDict):
+    snapshot: str
+    revision: str
+    source_tools: list[ResolveSourceSyncResponseSourceToolSelectionSourceToolsItem]
+    added_tools: list[str]
+
+
+class ResolveSourceSyncResponseSourceToolSelection(_ResolveSourceSyncResponseSourceToolSelectionRequired, total=False):
+    catalog_digest: str
+
+
+class _ResolveSourceSyncResponseSourceToolSelectionSourceToolsItemRequired(TypedDict):
+    name: str
+    selected: bool
+
+
+class ResolveSourceSyncResponseSourceToolSelectionSourceToolsItem(_ResolveSourceSyncResponseSourceToolSelectionSourceToolsItemRequired, total=False):
+    tools: list[str]
+    available_tools: list[ResolveSourceSyncResponseSourceToolSelectionSourceToolsItemAvailableToolsItem]
+
+
+class _ResolveSourceSyncResponseSourceToolSelectionSourceToolsItemAvailableToolsItemRequired(TypedDict):
+    name: str
+
+
+class ResolveSourceSyncResponseSourceToolSelectionSourceToolsItemAvailableToolsItem(_ResolveSourceSyncResponseSourceToolSelectionSourceToolsItemAvailableToolsItemRequired, total=False):
+    description: str
 
 
 class _ResolveSourceSyncResponseSourceRepositoryRequired(TypedDict):
@@ -3824,16 +4293,48 @@ class ResolveSourceSyncResponseSourceToolConnectionsItemCandidatesItem(TypedDict
     auth: str
 
 
-class ReviewSourceProjectBody(TypedDict):
-    receipts: list[ReviewSourceProjectBodyReceiptsItem1 | ReviewSourceProjectBodyReceiptsItem2]
+class RestoreSourceSetupBody(TypedDict):
+    snapshot: dict[str, Any]
 
 
-class ReviewSourceProjectBodyReceiptsItem1(TypedDict):
+class RestoreSourceSetupResponse(TypedDict):
+    digest: str
+    scope: Literal["setup"]
+    restored: Literal[True]
+
+
+ReviewSourceProjectBody: TypeAlias = "ReviewSourceProjectBodyObject1 | ReviewSourceProjectBodyObject2"
+
+
+class ReviewSourceProjectBodyObject1(TypedDict):
+    receipts: list[ReviewSourceProjectBodyObject1ReceiptsItem1 | ReviewSourceProjectBodyObject1ReceiptsItem2]
+
+
+class ReviewSourceProjectBodyObject1ReceiptsItem1(TypedDict):
     run_id: str
     entry_id: int
 
 
-class ReviewSourceProjectBodyReceiptsItem2(TypedDict):
+class ReviewSourceProjectBodyObject1ReceiptsItem2(TypedDict):
+    run_id: str
+    entry_id: None
+    attempt_epoch: int
+
+
+class ReviewSourceProjectBodyObject2(TypedDict):
+    snapshot: str
+    revision: str
+    current_project: str
+    receipts: list[ReviewSourceProjectBodyObject2ReceiptsItem1 | ReviewSourceProjectBodyObject2ReceiptsItem2]
+    request_id: str
+
+
+class ReviewSourceProjectBodyObject2ReceiptsItem1(TypedDict):
+    run_id: str
+    entry_id: int
+
+
+class ReviewSourceProjectBodyObject2ReceiptsItem2(TypedDict):
     run_id: str
     entry_id: None
     attempt_epoch: int
@@ -3847,6 +4348,8 @@ class _ReviewSourceProjectResponseRequired(TypedDict):
 
 
 class ReviewSourceProjectResponse(_ReviewSourceProjectResponseRequired, total=False):
+    project_review: ReviewSourceProjectResponseProjectReview
+    tool_selection: ReviewSourceProjectResponseToolSelection
     repository: ReviewSourceProjectResponseRepository
     project_issues: list[ReviewSourceProjectResponseProjectIssuesItem1 | ReviewSourceProjectResponseProjectIssuesItem2]
     snapshot: str
@@ -3860,6 +4363,79 @@ class ReviewSourceProjectResponse(_ReviewSourceProjectResponseRequired, total=Fa
     skills: int
     tools: int
     tool_connections: list[ReviewSourceProjectResponseToolConnectionsItem]
+
+
+class _ReviewSourceProjectResponseProjectReviewRequired(TypedDict):
+    snapshot: str
+    revision: str
+    current_project: str
+    receipts: list[ReviewSourceProjectResponseProjectReviewReceiptsItem1 | ReviewSourceProjectResponseProjectReviewReceiptsItem2]
+    version: Literal[1]
+    can_continue: bool
+
+
+class ReviewSourceProjectResponseProjectReview(_ReviewSourceProjectResponseProjectReviewRequired, total=False):
+    request_id: str
+    last_review: ReviewSourceProjectResponseProjectReviewLastReview
+
+
+class ReviewSourceProjectResponseProjectReviewReceiptsItem1(TypedDict):
+    run_id: str
+    entry_id: int
+
+
+class ReviewSourceProjectResponseProjectReviewReceiptsItem2(TypedDict):
+    run_id: str
+    entry_id: None
+    attempt_epoch: int
+
+
+class ReviewSourceProjectResponseProjectReviewLastReview(TypedDict):
+    snapshot: str
+    revision: str
+    current_project: str
+    receipts: list[ReviewSourceProjectResponseProjectReviewLastReviewReceiptsItem1 | ReviewSourceProjectResponseProjectReviewLastReviewReceiptsItem2]
+    request_id: str
+
+
+class ReviewSourceProjectResponseProjectReviewLastReviewReceiptsItem1(TypedDict):
+    run_id: str
+    entry_id: int
+
+
+class ReviewSourceProjectResponseProjectReviewLastReviewReceiptsItem2(TypedDict):
+    run_id: str
+    entry_id: None
+    attempt_epoch: int
+
+
+class _ReviewSourceProjectResponseToolSelectionRequired(TypedDict):
+    snapshot: str
+    revision: str
+    source_tools: list[ReviewSourceProjectResponseToolSelectionSourceToolsItem]
+    added_tools: list[str]
+
+
+class ReviewSourceProjectResponseToolSelection(_ReviewSourceProjectResponseToolSelectionRequired, total=False):
+    catalog_digest: str
+
+
+class _ReviewSourceProjectResponseToolSelectionSourceToolsItemRequired(TypedDict):
+    name: str
+    selected: bool
+
+
+class ReviewSourceProjectResponseToolSelectionSourceToolsItem(_ReviewSourceProjectResponseToolSelectionSourceToolsItemRequired, total=False):
+    tools: list[str]
+    available_tools: list[ReviewSourceProjectResponseToolSelectionSourceToolsItemAvailableToolsItem]
+
+
+class _ReviewSourceProjectResponseToolSelectionSourceToolsItemAvailableToolsItemRequired(TypedDict):
+    name: str
+
+
+class ReviewSourceProjectResponseToolSelectionSourceToolsItemAvailableToolsItem(_ReviewSourceProjectResponseToolSelectionSourceToolsItemAvailableToolsItemRequired, total=False):
+    description: str
 
 
 class _ReviewSourceProjectResponseRepositoryRequired(TypedDict):
@@ -4383,6 +4959,8 @@ class _SetSourceSyncResponseRequired(TypedDict):
 
 
 class SetSourceSyncResponse(_SetSourceSyncResponseRequired, total=False):
+    project_review: SetSourceSyncResponseProjectReview
+    tool_selection: SetSourceSyncResponseToolSelection
     repository: SetSourceSyncResponseRepository
     project_issues: list[SetSourceSyncResponseProjectIssuesItem1 | SetSourceSyncResponseProjectIssuesItem2]
     snapshot: str
@@ -4396,6 +4974,79 @@ class SetSourceSyncResponse(_SetSourceSyncResponseRequired, total=False):
     skills: int
     tools: int
     tool_connections: list[SetSourceSyncResponseToolConnectionsItem]
+
+
+class _SetSourceSyncResponseProjectReviewRequired(TypedDict):
+    snapshot: str
+    revision: str
+    current_project: str
+    receipts: list[SetSourceSyncResponseProjectReviewReceiptsItem1 | SetSourceSyncResponseProjectReviewReceiptsItem2]
+    version: Literal[1]
+    can_continue: bool
+
+
+class SetSourceSyncResponseProjectReview(_SetSourceSyncResponseProjectReviewRequired, total=False):
+    request_id: str
+    last_review: SetSourceSyncResponseProjectReviewLastReview
+
+
+class SetSourceSyncResponseProjectReviewReceiptsItem1(TypedDict):
+    run_id: str
+    entry_id: int
+
+
+class SetSourceSyncResponseProjectReviewReceiptsItem2(TypedDict):
+    run_id: str
+    entry_id: None
+    attempt_epoch: int
+
+
+class SetSourceSyncResponseProjectReviewLastReview(TypedDict):
+    snapshot: str
+    revision: str
+    current_project: str
+    receipts: list[SetSourceSyncResponseProjectReviewLastReviewReceiptsItem1 | SetSourceSyncResponseProjectReviewLastReviewReceiptsItem2]
+    request_id: str
+
+
+class SetSourceSyncResponseProjectReviewLastReviewReceiptsItem1(TypedDict):
+    run_id: str
+    entry_id: int
+
+
+class SetSourceSyncResponseProjectReviewLastReviewReceiptsItem2(TypedDict):
+    run_id: str
+    entry_id: None
+    attempt_epoch: int
+
+
+class _SetSourceSyncResponseToolSelectionRequired(TypedDict):
+    snapshot: str
+    revision: str
+    source_tools: list[SetSourceSyncResponseToolSelectionSourceToolsItem]
+    added_tools: list[str]
+
+
+class SetSourceSyncResponseToolSelection(_SetSourceSyncResponseToolSelectionRequired, total=False):
+    catalog_digest: str
+
+
+class _SetSourceSyncResponseToolSelectionSourceToolsItemRequired(TypedDict):
+    name: str
+    selected: bool
+
+
+class SetSourceSyncResponseToolSelectionSourceToolsItem(_SetSourceSyncResponseToolSelectionSourceToolsItemRequired, total=False):
+    tools: list[str]
+    available_tools: list[SetSourceSyncResponseToolSelectionSourceToolsItemAvailableToolsItem]
+
+
+class _SetSourceSyncResponseToolSelectionSourceToolsItemAvailableToolsItemRequired(TypedDict):
+    name: str
+
+
+class SetSourceSyncResponseToolSelectionSourceToolsItemAvailableToolsItem(_SetSourceSyncResponseToolSelectionSourceToolsItemAvailableToolsItemRequired, total=False):
+    description: str
 
 
 class _SetSourceSyncResponseRepositoryRequired(TypedDict):
@@ -4488,6 +5139,218 @@ class SetSourceSyncResponseToolConnectionsItemRequirementSelection(TypedDict):
 
 
 class SetSourceSyncResponseToolConnectionsItemCandidatesItem(TypedDict):
+    name: str
+    auth: str
+
+
+class _SetSourceToolSelectionBodyRequired(TypedDict):
+    snapshot: str
+    revision: str
+    source_tools: list[SetSourceToolSelectionBodySourceToolsItem]
+    added_tools: list[str]
+
+
+class SetSourceToolSelectionBody(_SetSourceToolSelectionBodyRequired, total=False):
+    catalog_digest: str
+
+
+class _SetSourceToolSelectionBodySourceToolsItemRequired(TypedDict):
+    name: str
+    selected: bool
+
+
+class SetSourceToolSelectionBodySourceToolsItem(_SetSourceToolSelectionBodySourceToolsItemRequired, total=False):
+    tools: list[str]
+
+
+class _SetSourceToolSelectionResponseRequired(TypedDict):
+    enabled: bool
+    moved: bool
+    state: Literal["needs_connection", "paused", "syncing", "needs_attention", "ready", "moved", "conflict"]
+    blockers: list[SetSourceToolSelectionResponseBlockersItem]
+
+
+class SetSourceToolSelectionResponse(_SetSourceToolSelectionResponseRequired, total=False):
+    project_review: SetSourceToolSelectionResponseProjectReview
+    tool_selection: SetSourceToolSelectionResponseToolSelection
+    repository: SetSourceToolSelectionResponseRepository
+    project_issues: list[SetSourceToolSelectionResponseProjectIssuesItem1 | SetSourceToolSelectionResponseProjectIssuesItem2]
+    snapshot: str
+    scope: Literal["setup", "project"]
+    exclusions: list[SetSourceToolSelectionResponseExclusionsItem1 | SetSourceToolSelectionResponseExclusionsItem2]
+    current_snapshot: str
+    current_project: str
+    connection: SetSourceToolSelectionResponseConnection
+    files: int
+    bytes: int
+    skills: int
+    tools: int
+    tool_connections: list[SetSourceToolSelectionResponseToolConnectionsItem]
+
+
+class _SetSourceToolSelectionResponseProjectReviewRequired(TypedDict):
+    snapshot: str
+    revision: str
+    current_project: str
+    receipts: list[SetSourceToolSelectionResponseProjectReviewReceiptsItem1 | SetSourceToolSelectionResponseProjectReviewReceiptsItem2]
+    version: Literal[1]
+    can_continue: bool
+
+
+class SetSourceToolSelectionResponseProjectReview(_SetSourceToolSelectionResponseProjectReviewRequired, total=False):
+    request_id: str
+    last_review: SetSourceToolSelectionResponseProjectReviewLastReview
+
+
+class SetSourceToolSelectionResponseProjectReviewReceiptsItem1(TypedDict):
+    run_id: str
+    entry_id: int
+
+
+class SetSourceToolSelectionResponseProjectReviewReceiptsItem2(TypedDict):
+    run_id: str
+    entry_id: None
+    attempt_epoch: int
+
+
+class SetSourceToolSelectionResponseProjectReviewLastReview(TypedDict):
+    snapshot: str
+    revision: str
+    current_project: str
+    receipts: list[SetSourceToolSelectionResponseProjectReviewLastReviewReceiptsItem1 | SetSourceToolSelectionResponseProjectReviewLastReviewReceiptsItem2]
+    request_id: str
+
+
+class SetSourceToolSelectionResponseProjectReviewLastReviewReceiptsItem1(TypedDict):
+    run_id: str
+    entry_id: int
+
+
+class SetSourceToolSelectionResponseProjectReviewLastReviewReceiptsItem2(TypedDict):
+    run_id: str
+    entry_id: None
+    attempt_epoch: int
+
+
+class _SetSourceToolSelectionResponseToolSelectionRequired(TypedDict):
+    snapshot: str
+    revision: str
+    source_tools: list[SetSourceToolSelectionResponseToolSelectionSourceToolsItem]
+    added_tools: list[str]
+
+
+class SetSourceToolSelectionResponseToolSelection(_SetSourceToolSelectionResponseToolSelectionRequired, total=False):
+    catalog_digest: str
+
+
+class _SetSourceToolSelectionResponseToolSelectionSourceToolsItemRequired(TypedDict):
+    name: str
+    selected: bool
+
+
+class SetSourceToolSelectionResponseToolSelectionSourceToolsItem(_SetSourceToolSelectionResponseToolSelectionSourceToolsItemRequired, total=False):
+    tools: list[str]
+    available_tools: list[SetSourceToolSelectionResponseToolSelectionSourceToolsItemAvailableToolsItem]
+
+
+class _SetSourceToolSelectionResponseToolSelectionSourceToolsItemAvailableToolsItemRequired(TypedDict):
+    name: str
+
+
+class SetSourceToolSelectionResponseToolSelectionSourceToolsItemAvailableToolsItem(_SetSourceToolSelectionResponseToolSelectionSourceToolsItemAvailableToolsItemRequired, total=False):
+    description: str
+
+
+class _SetSourceToolSelectionResponseRepositoryRequired(TypedDict):
+    provider: Literal["github"]
+    access: Literal["read"]
+    state: Literal["pending", "ready", "needs_attention"]
+
+
+class SetSourceToolSelectionResponseRepository(_SetSourceToolSelectionResponseRepositoryRequired, total=False):
+    server: str
+    owner: str
+    repo: str
+    ref: str
+
+
+class _SetSourceToolSelectionResponseProjectIssuesItem1Required(TypedDict):
+    run_id: str
+    entry_id: int
+    status: Literal["pending", "conflict", "uncertain"]
+
+
+class SetSourceToolSelectionResponseProjectIssuesItem1(_SetSourceToolSelectionResponseProjectIssuesItem1Required, total=False):
+    reason: str
+
+
+class _SetSourceToolSelectionResponseProjectIssuesItem2Required(TypedDict):
+    run_id: str
+    entry_id: None
+    attempt_epoch: int
+    status: Literal["pending", "conflict", "uncertain"]
+
+
+class SetSourceToolSelectionResponseProjectIssuesItem2(_SetSourceToolSelectionResponseProjectIssuesItem2Required, total=False):
+    reason: str
+
+
+class _SetSourceToolSelectionResponseBlockersItemRequired(TypedDict):
+    code: str
+    message: str
+
+
+class SetSourceToolSelectionResponseBlockersItem(_SetSourceToolSelectionResponseBlockersItemRequired, total=False):
+    path: str
+
+
+class SetSourceToolSelectionResponseExclusionsItem1(TypedDict):
+    kind: Literal["native", "tool"]
+    name: str
+
+
+class SetSourceToolSelectionResponseExclusionsItem2(TypedDict):
+    kind: Literal["skill"]
+    name: str
+    source: str
+
+
+class SetSourceToolSelectionResponseConnection(TypedDict):
+    connector_id: str
+    target_id: str
+
+
+class _SetSourceToolSelectionResponseToolConnectionsItemRequired(TypedDict):
+    name: str
+    ready: bool
+    candidates: list[SetSourceToolSelectionResponseToolConnectionsItemCandidatesItem]
+
+
+class SetSourceToolSelectionResponseToolConnectionsItem(_SetSourceToolSelectionResponseToolConnectionsItemRequired, total=False):
+    requirement: SetSourceToolSelectionResponseToolConnectionsItemRequirement
+    requirement_digest: str
+    selected: str
+
+
+class _SetSourceToolSelectionResponseToolConnectionsItemRequirementRequired(TypedDict):
+    name: str
+    transport: Literal["http", "stdio"]
+    credentials: list[str]
+
+
+class SetSourceToolSelectionResponseToolConnectionsItemRequirement(_SetSourceToolSelectionResponseToolConnectionsItemRequirementRequired, total=False):
+    url: str
+    selection: SetSourceToolSelectionResponseToolConnectionsItemRequirementSelection
+    resources: list[Literal["list", "templates", "read"]]
+
+
+class SetSourceToolSelectionResponseToolConnectionsItemRequirementSelection(TypedDict):
+    dialect: Literal["exact", "claude"]
+    allow: list[str] | None
+    deny: list[str]
+
+
+class SetSourceToolSelectionResponseToolConnectionsItemCandidatesItem(TypedDict):
     name: str
     auth: str
 
@@ -7379,6 +8242,7 @@ class SaveComposioServerResponse(_SaveComposioServerResponseRequired, total=Fals
 class _SaveComposioServerResponseServerRequired(TypedDict):
     name: str
     url: str
+    endpoint_fingerprint: str
     source: Literal["composio", "github", "url"]
     toolkit: str | None
     auth: SaveComposioServerResponseServerAuth
@@ -7971,6 +8835,7 @@ class DeleteMcpServerResponseComposio(TypedDict):
 class _GetMcpServerResponseRequired(TypedDict):
     name: str
     url: str
+    endpoint_fingerprint: str
     source: Literal["composio", "github", "url"]
     toolkit: str | None
     auth: GetMcpServerResponseAuth
@@ -8049,6 +8914,7 @@ class ListMcpServersResponse(TypedDict):
 class _ListMcpServersResponseServersItemRequired(TypedDict):
     name: str
     url: str
+    endpoint_fingerprint: str
     source: Literal["composio", "github", "url"]
     toolkit: str | None
     auth: ListMcpServersResponseServersItemAuth
@@ -8194,6 +9060,7 @@ class RefreshMcpServerResponse(TypedDict):
 class _RefreshMcpServerResponseServerRequired(TypedDict):
     name: str
     url: str
+    endpoint_fingerprint: str
     source: Literal["composio", "github", "url"]
     toolkit: str | None
     auth: RefreshMcpServerResponseServerAuth
@@ -8287,6 +9154,7 @@ class SaveMcpServerBodyAuth(_SaveMcpServerBodyAuthRequired, total=False):
 class _SaveMcpServerResponseRequired(TypedDict):
     name: str
     url: str
+    endpoint_fingerprint: str
     source: Literal["composio", "github", "url"]
     toolkit: str | None
     auth: SaveMcpServerResponseAuth
@@ -9605,6 +10473,7 @@ class _CapabilitiesRequired(TypedDict):
 
 
 class Capabilities(_CapabilitiesRequired, total=False):
+    approvals: CapabilitiesApprovals
     store_schema: CapabilitiesStoreSchema
     workflows: CapabilitiesWorkflows
     links: CapabilitiesLinks
@@ -9861,6 +10730,10 @@ class LimitsMaxCostUsd(TypedDict):
 Usd: TypeAlias = "float"
 
 
+class CapabilitiesApprovals(TypedDict):
+    delegated: bool
+
+
 class CapabilitiesLearningModel(TypedDict):
     location: Literal["server", "native"]
     ready: bool
@@ -10040,6 +10913,10 @@ class _CapabilitiesSourceDeploymentRequired(TypedDict):
 
 
 class CapabilitiesSourceDeployment(_CapabilitiesSourceDeploymentRequired, total=False):
+    project_review: Literal[1]
+    tool_selection: Literal[1]
+    setup_restore: Literal[1]
+    native_exclusions: list[Literal["apps", "plugins", "image_generation", "cloud_skills", "goals", "web_search"]]
     repository: CapabilitiesSourceDeploymentRepository
 
 
@@ -13162,9 +14039,11 @@ OPERATIONS: dict[str, Operation] = {
     "moveSourceAgent": Operation(method="POST", path="/agents/{agent_id}/source/move", path_params=("agent_id",), multi_segment=(), query=(), headers=(), body=OperationBody(required=True, types=("application/json",)), answer="json", secret=False, public_fields=(), tagged=False),
     "getAgentPackage": Operation(method="GET", path="/agents/{agent_id}/package", path_params=("agent_id",), multi_segment=(), query=(), headers=(), body=None, answer="json", secret=False, public_fields=(), tagged=False),
     "resolveSourceSync": Operation(method="POST", path="/agents/{agent_id}/source/resolve", path_params=("agent_id",), multi_segment=(), query=(), headers=(), body=OperationBody(required=True, types=("application/json",)), answer="json", secret=False, public_fields=(), tagged=False),
+    "restoreSourceSetup": Operation(method="POST", path="/agents/{agent_id}/source/restore", path_params=("agent_id",), multi_segment=(), query=(), headers=(), body=OperationBody(required=True, types=("application/json",)), answer="json", secret=False, public_fields=(), tagged=False),
     "reviewSourceProject": Operation(method="POST", path="/agents/{agent_id}/source/project-review", path_params=("agent_id",), multi_segment=(), query=(), headers=(), body=OperationBody(required=True, types=("application/json",)), answer="json", secret=False, public_fields=(), tagged=False),
     "listRuns": Operation(method="GET", path="/agents/{agent_id}/runs", path_params=("agent_id",), multi_segment=(), query=("limit", "cursor", "status", "scope", "label"), headers=(), body=None, answer="json", secret=False, public_fields=(), tagged=False),
     "setSourceSync": Operation(method="PATCH", path="/agents/{agent_id}/source", path_params=("agent_id",), multi_segment=(), query=(), headers=(), body=OperationBody(required=True, types=("application/json",)), answer="json", secret=False, public_fields=(), tagged=False),
+    "setSourceToolSelection": Operation(method="PUT", path="/agents/{agent_id}/source/tool-selection", path_params=("agent_id",), multi_segment=(), query=(), headers=(), body=OperationBody(required=True, types=("application/json",)), answer="json", secret=False, public_fields=(), tagged=False),
     "unarchiveAgent": Operation(method="POST", path="/agents/{agent_id}/unarchive", path_params=("agent_id",), multi_segment=(), query=(), headers=(), body=None, answer="json", secret=False, public_fields=(), tagged=False),
     "updateDefinition": Operation(method="PUT", path="/agents/{agent_id}/definition", path_params=("agent_id",), multi_segment=(), query=(), headers=("If-Match",), body=OperationBody(required=True, types=("application/json",)), answer="json", secret=False, public_fields=(), tagged=True),
     "validateSourceSetup": Operation(method="POST", path="/agents/{agent_id}/source/validate", path_params=("agent_id",), multi_segment=(), query=(), headers=(), body=OperationBody(required=True, types=("application/json",)), answer="json", secret=False, public_fields=(), tagged=False),
@@ -13448,6 +14327,10 @@ class AgentsResource(Group):
         """Use an explicitly reviewed source snapshot while retaining the prior managed revision in history (POST /agents/{agent_id}/source/resolve)."""
         return self._call("resolveSourceSync", (agent_id,), body, None, timeout=timeout)
 
+    def restore_source_setup(self, agent_id: str, body: RestoreSourceSetupBody, *, timeout: float | None = None) -> RestoreSourceSetupResponse:
+        """Restore only an exact accepted setup cache without changing agent or project state (POST /agents/{agent_id}/source/restore)."""
+        return self._call("restoreSourceSetup", (agent_id,), body, None, timeout=timeout)
+
     def review_source_project(self, agent_id: str, body: ReviewSourceProjectBody, *, timeout: float | None = None) -> ReviewSourceProjectResponse:
         """Acknowledge exact unresolved run receipts and allow later runs to use the saved project (POST /agents/{agent_id}/source/project-review)."""
         return self._call("reviewSourceProject", (agent_id,), body, None, timeout=timeout)
@@ -13459,6 +14342,10 @@ class AgentsResource(Group):
     def set_source_sync(self, agent_id: str, body: SetSourceSyncBody, *, timeout: float | None = None) -> SetSourceSyncResponse:
         """Enable or pause this agent’s source sync (PATCH /agents/{agent_id}/source)."""
         return self._call("setSourceSync", (agent_id,), body, None, timeout=timeout)
+
+    def set_source_tool_selection(self, agent_id: str, body: SetSourceToolSelectionBody, *, timeout: float | None = None) -> SetSourceToolSelectionResponse:
+        """Select destination tools without changing the captured setup or widening native permission rules (PUT /agents/{agent_id}/source/tool-selection)."""
+        return self._call("setSourceToolSelection", (agent_id,), body, None, timeout=timeout)
 
     def unarchive(self, agent_id: str, *, timeout: float | None = None) -> UnarchiveAgentResponse:
         """Show the archived agent in the lists again (POST /agents/{agent_id}/unarchive)."""

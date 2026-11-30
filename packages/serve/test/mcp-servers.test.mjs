@@ -237,6 +237,7 @@ test("PUT seals the credential: reads say `sealed` and never hold it, nor does t
   const saved = await api("PUT", "/settings/mcp-servers/fake", { url: server.url, auth: { type: "bearer", token } });
   assert.equal(saved.status, 200, JSON.stringify(saved.body));
   assert.equal(saved.body.name, "fake");
+  assert.match(saved.body.endpoint_fingerprint, /^[A-Za-z0-9_-]{43}$/);
   assert.equal(saved.body.credential, "sealed");
   assert.deepEqual(saved.body.auth, { type: "bearer" });
   assert.equal(saved.body.protocol, "2026-07-28");
@@ -244,6 +245,7 @@ test("PUT seals the credential: reads say `sealed` and never hold it, nor does t
   const one = await api("GET", "/settings/mcp-servers/fake");
   assert.equal(one.status, 200);
   assert.equal(one.body.credential, "sealed");
+  assert.equal(one.body.endpoint_fingerprint, saved.body.endpoint_fingerprint);
   const all = await api("GET", "/settings/mcp-servers");
   // Its URL shown as its origin, the path and query held (shownUrl).
   assert.deepEqual(all.body.servers.map((s) => [s.name, s.url, s.credential]), [["fake", `${new URL(server.url).origin}/…`, "sealed"]]);
@@ -258,6 +260,7 @@ test("PUT seals the credential: reads say `sealed` and never hold it, nor does t
   const kept = await api("PUT", "/settings/mcp-servers/fake", { url: server.url, auth: { type: "bearer" } });
   assert.equal(kept.status, 200, JSON.stringify(kept.body));
   assert.equal(kept.body.credential, "sealed");
+  assert.equal(kept.body.endpoint_fingerprint, saved.body.endpoint_fingerprint);
   assert.ok(server.log.slice(before).every((entry) => entry.authorization), "the kept credential was sent");
   const named = await api("POST", "/settings/mcp-servers/preview", { name: "fake" });
   assert.equal(named.status, 200, "a saved server previews with its sealed credential");
@@ -267,6 +270,7 @@ test("PUT seals the credential: reads say `sealed` and never hold it, nor does t
   delete server.tools.paid;
   const refreshed = await api("POST", "/settings/mcp-servers/fake/refresh");
   assert.equal(refreshed.status, 200, JSON.stringify(refreshed.body));
+  assert.equal(refreshed.body.server.endpoint_fingerprint, saved.body.endpoint_fingerprint, "catalog refresh preserves endpoint identity");
   assert.deepEqual([refreshed.body.added, refreshed.body.removed, refreshed.body.changed], [["multiply"], ["paid"], ["add"]]);
   assert.deepEqual(refreshed.body.server.tools.map((tool) => tool.name).sort(), ["add", "delete_thing", "multiply", "slow_write"]);
   assert.deepEqual((await api("GET", "/settings/mcp-servers/fake")).body.tools.map((tool) => tool.name).sort(), ["add", "delete_thing", "multiply", "slow_write"]);

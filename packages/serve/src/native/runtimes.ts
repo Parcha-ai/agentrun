@@ -64,6 +64,13 @@ export const isSourceRuntime = (value: unknown): value is SourceRuntime =>
   typeof value === "string" && Object.hasOwn(SOURCE_RUNTIME_FACTS, value);
 export const sourceRuntimeProtocol = (runtime: SourceRuntime): SourceRuntimeProtocol => SOURCE_RUNTIME_FACTS[runtime].protocol;
 
+/** Named source selectors are identities, never filesystem paths. */
+export function sourceSelectorValid(runtime: SourceRuntime, selector: { kind?: unknown; name?: unknown }): boolean {
+  if (selector.kind === "project") return true;
+  if (selector.kind !== SOURCE_RUNTIME_FACTS[runtime].namedSelector || typeof selector.name !== "string") return false;
+  return /^[\w.@+-]{1,160}$/.test(selector.name);
+}
+
 /** Native telemetry names are wire identifiers, independent of the managed harness that would execute a run. */
 export type NativeObservationHarness = (typeof NATIVE_RUNTIME_FACTS)[NativeRuntime]["observation"]["id"];
 export const NATIVE_OBSERVATION_HARNESSES = Object.freeze(

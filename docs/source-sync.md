@@ -75,6 +75,13 @@ An API review names the exact `entry_id`, or `entry_id: null` with `attempt_epoc
 review or saved checkpoint cannot cover a later failed attempt. Running and queued tasks are not treated as failed
 merely because their checkpoint is still pending.
 
+A trusted host can use `POST /v2/agents/:id/source/project-review` when the destination advertises
+`source_deployment.project_review: 1`. Send a unique `request_id` and the exact reviewed `snapshot`,
+`revision`, `current_project` and receipt selectors from `project_review`. The operation atomically
+requires an idle agent and the same complete receipt set. A stale tuple or newly active run refuses
+review. Read `project_review.last_review` to reconcile a lost response; matching the full request
+proves acceptance without submitting it again. This action changes neither the source nor the saved project.
+
 Source changes continue syncing after Move. If both sides changed files or settings, automatic application pauses.
 Choose **Keep AgentRun and pause sync**, or review **Use source version**. Replacing with a source snapshot retains
 the previous managed revision; new source changes cannot change the version named by an open confirmation.
@@ -104,6 +111,24 @@ Source OAuth credentials remain at the source. HTTP MCP accounts require explici
 Codex's exact tool allow/deny lists and Claude's qualified MCP selectors, including empty selections and deny precedence.
 Disabled connections do not create sign-in requirements. A stdio tool, custom authentication helper or unsupported policy
 still needs a verified destination equivalent.
+
+Owners can edit destination tool choices with `PUT /v2/agents/:id/source/tool-selection` when
+`capabilities.source_deployment.tool_selection` is `1`. Send the reviewed `snapshot` and current
+`revision`, every source connection in `source_tools`, and exact additional catalogue grants in
+`added_tools`. A source row has `{ name, selected, tools? }`: omitted `tools` inherits the native-eligible
+pool, while `selected: false` or `tools: []` disables its tools, resources and account requirement.
+Explicit operation names must belong to the verified native-eligible pool; source denials always win.
+Additional `mcp:server/operation` or `monid:provider/endpoint` grants require approval and cannot alias
+an original source connection. Built-in and wildcard additions are refused.
+
+The returned `tool_selection` includes its revision, persisted choices and each connected source's
+`available_tools`. Draft choices advance the pending revision without activating it. Managed choices
+reconcile the configuration while retaining its separate project checkpoint; conflicting managed edits
+are refused. A host whose several catalogue choices share one broker grant supplies `catalog_digest`,
+the SHA-256 of its exact choices and verified account/catalogue mapping, and narrows the per-run broker
+token to that same scope. A changed digest advances the revision even when runtime grant names match.
+New runs cannot select an older revision to restore deselected operations. Already admitted runs retain
+their immutable scope. None of these edits replace captured instructions, skills or source settings.
 
 MCP resources use the same destination account, revision pin and permission checks as tools. Servers that advertise
 resources expose **List resources**, **List resource templates** and **Read resource** operations where the source

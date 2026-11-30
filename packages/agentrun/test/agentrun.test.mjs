@@ -1466,3 +1466,22 @@ test("public learning connection verbs reach the local installer while existing 
   assert.match(api.stdout, /corrections/);
   assert.doesNotMatch(api.stdout, /server command/);
 });
+
+test("the public discovery command lists Pi's selected setup without reading authentication or executing extensions", t => {
+  const { env } = bare(t), project = join(env.HOME, "project"), piHome = join(env.HOME, "pi-custom"), bin = join(env.HOME, "bin");
+  for (const path of [project, piHome, bin, join(project, ".agents/skills/check")]) mkdirSync(path, { recursive: true });
+  writeFileSync(join(bin, "pi"), '#!/bin/sh\n[ "$1" = --version ] || exit 91\nprintf "1.5.2\\n"\n', { mode: 0o755 });
+  writeFileSync(join(piHome, "settings.json"), JSON.stringify({ defaultProvider: "openai", defaultModel: "gpt-5.5", defaultProjectTrust: "always" }));
+  writeFileSync(join(piHome, "mcp.json"), JSON.stringify({ mcpServers: { docs: { url: "https://docs.example.invalid/mcp", headers: { Authorization: "Bearer not-a-secret" } } } }));
+  writeFileSync(join(piHome, "auth.json"), 'discovery-must-not-read-auth', { mode: 0o000 });
+  writeFileSync(join(project, ".agents/skills/check/SKILL.md"), "---\nname: check\ndescription: Check inputs.\n---\nCheck inputs.\n");
+  const sourceEnv = { ...env, PI_CODING_AGENT_DIR: piHome, PATH: `${bin}:${env.PATH}` };
+  const result = spawnSync(process.execPath, [BIN, "native", "discover", "--project", project, "--runtime", "pi"], { env: sourceEnv, encoding: "utf8", timeout: 30_000 });
+  assert.equal(result.status, 0, result.stderr);
+  const report = JSON.parse(result.stdout), target = report.targets[0];
+  assert.equal(report.targets.length, 1);
+  assert.deepEqual([target.runtime, target.selector, target.model, target.skills, target.mcp_servers], ["pi", { kind: "project" }, "openai/gpt-5.5", ["check"], ["docs"]]);
+  assert.equal(target.capabilities.launch, false, "source discovery does not advertise a Pi native execution bridge");
+  assert.equal(target.configuration.some(file => file.path.endsWith('/auth.json')), false);
+  assert.doesNotMatch(result.stdout + result.stderr, /not-a-secret|discovery-must-not|running at/);
+});

@@ -231,10 +231,12 @@ export async function discoverNative(options: { project: string; runtime?: Nativ
         const path = join(codexHome,entry.name), selectedModel = await toml(path,true);
         selectors.push({selector:{kind:"profile",name:selectedName},model:selectedModel,path});
       }
+      let projectModel: string | null = null;
       for(const root of ancestors) {
         await take(join(root,"AGENTS.md"));await take(join(root,"AGENTS.override.md"));
-        await toml(join(root,".codex","config.toml"));await readSkills(join(root,".agents","skills"));await readSkills(join(root,".codex","skills"));
+        projectModel = await toml(join(root,".codex","config.toml")) ?? projectModel;await readSkills(join(root,".agents","skills"));await readSkills(join(root,".codex","skills"));
       }
+      if (projectModel) for (const selected of selectors) if (selected.selector.kind === "profile") selected.model = projectModel;
     }
     if(additionalPolicyUnresolved)issues.push(NATIVE_CLAUDE_ADDITIONAL_POLICY_UNRESOLVED);
     if(policyUnresolved){issues.push(NATIVE_CLAUDE_POLICY_UNRESOLVED);model=null;}

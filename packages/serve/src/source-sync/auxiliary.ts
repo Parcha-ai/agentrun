@@ -9,6 +9,10 @@ import { canonical } from "../store/agent-body.js";
 import type { RunRow, Store } from "../store/store.js";
 import { beginSourceIO } from "./io.js";
 import { projectPlacement } from "./projects.js";
+import { checkedSourcePreparation, sourcePreparationMaterialization } from "./preparation-mode.js";
+import { claimKinds } from "../workspace/computer-deps.js";
+import type { KindRegistry } from "../workspace/resolve-computer.js";
+import type { KeyTable } from "../computer-keys.js";
 import { sourceSyncOf } from "./types.js";
 import { openRunPlacement, sourceSnapshotReader, type SourceWorkspaceOptions } from "./workspace.js";
 
@@ -63,10 +67,16 @@ export function auxiliaryAdmitter(store: Store, options: { data: string; project
 }
 
 /** Runner-side counterpart of the server's StartDeps.project. Only trusted host options enter this factory. */
-export function sourceAuxiliaryAdmitter(store: Store, options: SourceWorkspaceOptions): AuxiliaryAdmitter {
-  return auxiliaryAdmitter(store, { data: options.data, project: projectPlacement({
+export function sourceAuxiliaryAdmitter(store: Store, options: SourceWorkspaceOptions & { kinds?: KindRegistry; keyTable?: KeyTable }): AuxiliaryAdmitter {
+  const project = projectPlacement({
     hold: ({ agentId }) => beginSourceIO(store, agentId, "placement"),
     snapshots: agentId => sourceSnapshotReader(store, agentId, options),
-    destination: target => openRunPlacement(store, target, options),
-  }) });
+    destination: async target => {
+      const materialization = await sourcePreparationMaterialization(store, target.revision, target.snapshot, target.launch,
+        { env: options.env ?? {}, sealKey: options.sealKey, kinds: options.kinds ?? claimKinds({}), ...(options.keyTable ? { keyTable: options.keyTable } : {}) });
+      return openRunPlacement(store, { ...target, ...(materialization ? { materialization } : {}) }, options);
+    },
+  });
+  return auxiliaryAdmitter(store, { data: options.data, project: { ...project,
+    place: given => checkedSourcePreparation(() => project.place(given)) } });
 }

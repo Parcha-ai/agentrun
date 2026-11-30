@@ -50,7 +50,7 @@ async function setup(t, clock, captured) {
   return { data, store, options, snapshot, admit };
 }
 
-test('a managed Pi run reads captured project and skill assets after the entire local setup is removed', { timeout: 45_000 }, async t => {
+test('a managed Pi run reads captured skill assets with application files excluded and the entire local setup removed', { timeout: 45_000 }, async t => {
   const source = await mkdtemp(join(tmpdir(), 'local-pi-deploy-')), project = join(source, 'project'), home = join(source, 'home'), bin = join(source, 'bin');
   t.after(() => rm(source, { recursive: true, force: true }));
   const put = async (path, contents, mode = 0o644) => { await mkdir(dirname(path), { recursive: true }); await writeFile(path, contents, { mode }); };
@@ -58,10 +58,14 @@ test('a managed Pi run reads captured project and skill assets after the entire 
   await put(join(home, '.pi/agent/settings.json'), '{"defaultProvider":"openai","defaultModel":"gpt-5.5","defaultProjectTrust":"always"}');
   await put(join(home, '.pi/agent/skills/check/SKILL.md'), '---\nname: check\ndescription: Verify the captured project.\n---\nRead assets/requirement.txt and run scripts/check.sh.\n');
   await put(join(home, '.pi/agent/skills/check/assets/requirement.txt'), 'skill requirement from local setup');
-  await put(join(home, '.pi/agent/skills/check/scripts/check.sh'), '#!/bin/sh\ncat work.txt\nprintf "\\n"\ncat .agents/skills/check/assets/requirement.txt\n', 0o755);
+  await put(join(home, '.pi/agent/skills/check/assets/task.txt'), 'authored task data from local setup');
+  await put(join(home, '.pi/agent/skills/check/scripts/check.sh'), '#!/bin/sh\ncat .agents/skills/check/assets/task.txt\nprintf "\\n"\ncat .agents/skills/check/assets/requirement.txt\n', 0o755);
   await put(join(project, 'work.txt'), 'project content from local setup');
   const { snapshot } = await deploymentSource({ project, runtime: 'pi', environment: { HOME: home, PATH: bin } });
   assert.equal(snapshot.complete, true, JSON.stringify(snapshot.blockers));
+  assert.equal(snapshot.scope, 'setup');
+  assert.equal(snapshot.entries.some(entry => entry.role === 'project'), false);
+  assert.equal(Object.values(snapshot.blobs).some(bytes => Buffer.from(bytes, 'base64').includes('project content from local setup')), false);
   await rm(source, { recursive: true });
   const f = await setup(t, undefined, snapshot), requests = []; await f.admit('independent');
   let released = false;
@@ -69,7 +73,7 @@ test('a managed Pi run reads captured project and skill assets after the entire 
     createLoop: createAdapterLoop(async (claim, run) => {
       const tools = await runTools(localWorkspace(runFolder(f.data, 'agent', claim.runId)), undefined, { mode: 1, context: BACKGROUND_CONTEXT });
       const built = piAdapterSpec({ script: [
-        { call: 'read', args: { path: 'work.txt' } },
+        { call: 'read', args: { path: '.agents/skills/check/assets/task.txt' } },
         { call: 'read', args: { path: '.agents/skills/check/SKILL.md' } },
         { call: 'read', args: { path: '.agents/skills/check/assets/requirement.txt' } },
         { sayLastResult: true },
@@ -83,12 +87,13 @@ test('a managed Pi run reads captured project and skill assets after the entire 
   const results = requests.at(-1).messages.flatMap(message => Array.isArray(message.content) ? message.content : []).filter(part => part.type === 'tool_result');
   const output = value => typeof value.content === 'string' ? value.content : value.content.filter(part => part.type === 'text').map(part => part.text).join('');
   assert.equal(results.length, 3, 'the managed adapter actually called all captured-file tools');
-  assert.match(output(results[0]), /project content from local setup/);
+  assert.match(output(results[0]), /authored task data from local setup/);
   assert.match(output(results[1]), /Read assets\/requirement.txt and run scripts\/check.sh/);
   assert.match(output(results[2]), /skill requirement from local setup/);
   const executed = await localWorkspace(runFolder(f.data, 'agent', 'independent')).exec(['.agents/skills/check/scripts/check.sh'], { timeoutMs: 1000, maxOutput: 1000, env: {} });
   assert.equal(executed.code, 0);
-  assert.equal(Buffer.from(executed.stdout).toString(), 'project content from local setup\nskill requirement from local setup');
+  assert.equal(Buffer.from(executed.stdout).toString(), 'authored task data from local setup\nskill requirement from local setup');
+  await assert.rejects(localWorkspace(runFolder(f.data, 'agent', 'independent')).read('work.txt'), { code: 'NOT_FOUND' });
 });
 
 for (const failedSync of [false, true]) test(`actual run writes ${failedSync ? 'retain uncertainty after failed sync' : 'publish durable project bytes and executable skill assets for the next run'}`, { timeout: 45_000 }, async t => {

@@ -589,6 +589,30 @@ export const COMMANDS = [
   {
     "command": [
       "agents",
+      "restore-source-setup"
+    ],
+    "operationId": "restoreSourceSetup",
+    "method": "POST",
+    "path": "/agents/{agent_id}/source/restore",
+    "pathParams": [
+      "agent_id"
+    ],
+    "multiSegment": [],
+    "query": [],
+    "headers": [],
+    "bodyFlags": [],
+    "hasBody": true,
+    "bodyRequired": true,
+    "bodyTypes": [
+      "application/json"
+    ],
+    "secretBody": false,
+    "raw": false,
+    "summary": "Restore only an exact accepted setup cache without changing agent or project state"
+  },
+  {
+    "command": [
+      "agents",
       "review-source-project"
     ],
     "operationId": "reviewSourceProject",
@@ -706,6 +730,49 @@ export const COMMANDS = [
     "secretBody": false,
     "raw": false,
     "summary": "Enable or pause this agent’s source sync"
+  },
+  {
+    "command": [
+      "agents",
+      "set-source-tool-selection"
+    ],
+    "operationId": "setSourceToolSelection",
+    "method": "PUT",
+    "path": "/agents/{agent_id}/source/tool-selection",
+    "pathParams": [
+      "agent_id"
+    ],
+    "multiSegment": [],
+    "query": [],
+    "headers": [],
+    "bodyFlags": [
+      {
+        "name": "snapshot",
+        "type": "string",
+        "required": true,
+        "description": ""
+      },
+      {
+        "name": "revision",
+        "type": "string",
+        "required": true,
+        "description": ""
+      },
+      {
+        "name": "catalog_digest",
+        "type": "string",
+        "required": false,
+        "description": ""
+      }
+    ],
+    "hasBody": true,
+    "bodyRequired": true,
+    "bodyTypes": [
+      "application/json"
+    ],
+    "secretBody": false,
+    "raw": false,
+    "summary": "Select destination tools without changing the captured setup or widening native permission rules"
   },
   {
     "command": [

@@ -1,3 +1,4 @@
+import { toolSelectionRunGuards } from "./source-sync/tool-selection.js";
 import { repositoryRunGuards } from "./source-sync/repository.js";
 import { toolSelectionRunGuards } from "./source-sync/tool-selection.js";
 import { reconcileProjectCheckpoints } from "./source-sync/checkpoints.js";

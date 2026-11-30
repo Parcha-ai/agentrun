@@ -151,6 +151,9 @@ export interface components {
     features: components["Features"];
     regions: components["Region"][];
     limits: components["Limits"];
+    approvals?: {
+      delegated: boolean;
+    };
     learning_model: {
       location: "server" | "native";
       ready: boolean;
@@ -285,8 +288,12 @@ export interface components {
     };
     source_deployment?: false | {
       version: 1;
+      project_review?: 1;
+      tool_selection?: 1;
+      setup_restore?: 1;
       runtimes: ("claude-code" | "codex" | "pi")[];
       scopes: "setup"[];
+      native_exclusions?: ("apps" | "plugins" | "image_generation" | "cloud_skills" | "goals" | "web_search")[];
       repository?: {
         version: 1;
         provider: "github";
@@ -1779,6 +1786,51 @@ export interface operations {
       ref: string;
     };
     answer: {
+      project_review?: {
+        snapshot: string;
+        revision: string;
+        current_project: string;
+        receipts: ({
+          run_id: string;
+          entry_id: number;
+        } | {
+          run_id: string;
+          entry_id: null;
+          attempt_epoch: number;
+        })[];
+        request_id?: string;
+        version: 1;
+        can_continue: boolean;
+        last_review?: {
+          snapshot: string;
+          revision: string;
+          current_project: string;
+          receipts: ({
+            run_id: string;
+            entry_id: number;
+          } | {
+            run_id: string;
+            entry_id: null;
+            attempt_epoch: number;
+          })[];
+          request_id: string;
+        };
+      };
+      tool_selection?: {
+        catalog_digest?: string;
+        snapshot: string;
+        revision: string;
+        source_tools: {
+          name: string;
+          selected: boolean;
+          tools?: string[];
+          available_tools?: {
+            name: string;
+            description?: string;
+          }[];
+        }[];
+        added_tools: string[];
+      };
       repository?: {
         provider: "github";
         access: "read";
@@ -1860,9 +1912,55 @@ export interface operations {
       equivalent?: {
         source_url: string;
         requirement_digest: string;
+        endpoint_fingerprint: string;
       };
     };
     answer: {
+      project_review?: {
+        snapshot: string;
+        revision: string;
+        current_project: string;
+        receipts: ({
+          run_id: string;
+          entry_id: number;
+        } | {
+          run_id: string;
+          entry_id: null;
+          attempt_epoch: number;
+        })[];
+        request_id?: string;
+        version: 1;
+        can_continue: boolean;
+        last_review?: {
+          snapshot: string;
+          revision: string;
+          current_project: string;
+          receipts: ({
+            run_id: string;
+            entry_id: number;
+          } | {
+            run_id: string;
+            entry_id: null;
+            attempt_epoch: number;
+          })[];
+          request_id: string;
+        };
+      };
+      tool_selection?: {
+        catalog_digest?: string;
+        snapshot: string;
+        revision: string;
+        source_tools: {
+          name: string;
+          selected: boolean;
+          tools?: string[];
+          available_tools?: {
+            name: string;
+            description?: string;
+          }[];
+        }[];
+        added_tools: string[];
+      };
       repository?: {
         provider: "github";
         access: "read";
@@ -3433,6 +3531,7 @@ export interface operations {
     answer: {
       name: string;
       url: string;
+      endpoint_fingerprint: string;
       source: "composio" | "github" | "url";
       toolkit: string | null;
       auth: {
@@ -4051,6 +4150,51 @@ export interface operations {
   getSourceSync: {
     body: never;
     answer: {
+      project_review?: {
+        snapshot: string;
+        revision: string;
+        current_project: string;
+        receipts: ({
+          run_id: string;
+          entry_id: number;
+        } | {
+          run_id: string;
+          entry_id: null;
+          attempt_epoch: number;
+        })[];
+        request_id?: string;
+        version: 1;
+        can_continue: boolean;
+        last_review?: {
+          snapshot: string;
+          revision: string;
+          current_project: string;
+          receipts: ({
+            run_id: string;
+            entry_id: number;
+          } | {
+            run_id: string;
+            entry_id: null;
+            attempt_epoch: number;
+          })[];
+          request_id: string;
+        };
+      };
+      tool_selection?: {
+        catalog_digest?: string;
+        snapshot: string;
+        revision: string;
+        source_tools: {
+          name: string;
+          selected: boolean;
+          tools?: string[];
+          available_tools?: {
+            name: string;
+            description?: string;
+          }[];
+        }[];
+        added_tools: string[];
+      };
       repository?: {
         provider: "github";
         access: "read";
@@ -5759,6 +5903,7 @@ export interface operations {
       servers: {
         name: string;
         url: string;
+        endpoint_fingerprint: string;
         source: "composio" | "github" | "url";
         toolkit: string | null;
         auth: {
@@ -6354,6 +6499,51 @@ export interface operations {
     answer: {
       agent: components["Agent"];
       source: {
+        project_review?: {
+          snapshot: string;
+          revision: string;
+          current_project: string;
+          receipts: ({
+            run_id: string;
+            entry_id: number;
+          } | {
+            run_id: string;
+            entry_id: null;
+            attempt_epoch: number;
+          })[];
+          request_id?: string;
+          version: 1;
+          can_continue: boolean;
+          last_review?: {
+            snapshot: string;
+            revision: string;
+            current_project: string;
+            receipts: ({
+              run_id: string;
+              entry_id: number;
+            } | {
+              run_id: string;
+              entry_id: null;
+              attempt_epoch: number;
+            })[];
+            request_id: string;
+          };
+        };
+        tool_selection?: {
+          catalog_digest?: string;
+          snapshot: string;
+          revision: string;
+          source_tools: {
+            name: string;
+            selected: boolean;
+            tools?: string[];
+            available_tools?: {
+              name: string;
+              description?: string;
+            }[];
+          }[];
+          added_tools: string[];
+        };
         repository?: {
           provider: "github";
           access: "read";
@@ -6930,6 +7120,7 @@ export interface operations {
       server: {
         name: string;
         url: string;
+        endpoint_fingerprint: string;
         source: "composio" | "github" | "url";
         toolkit: string | null;
         auth: {
@@ -7059,6 +7250,51 @@ export interface operations {
     answer: {
       agent: components["Agent"];
       source: {
+        project_review?: {
+          snapshot: string;
+          revision: string;
+          current_project: string;
+          receipts: ({
+            run_id: string;
+            entry_id: number;
+          } | {
+            run_id: string;
+            entry_id: null;
+            attempt_epoch: number;
+          })[];
+          request_id?: string;
+          version: 1;
+          can_continue: boolean;
+          last_review?: {
+            snapshot: string;
+            revision: string;
+            current_project: string;
+            receipts: ({
+              run_id: string;
+              entry_id: number;
+            } | {
+              run_id: string;
+              entry_id: null;
+              attempt_epoch: number;
+            })[];
+            request_id: string;
+          };
+        };
+        tool_selection?: {
+          catalog_digest?: string;
+          snapshot: string;
+          revision: string;
+          source_tools: {
+            name: string;
+            selected: boolean;
+            tools?: string[];
+            available_tools?: {
+              name: string;
+              description?: string;
+            }[];
+          }[];
+          added_tools: string[];
+        };
         repository?: {
           provider: "github";
           access: "read";
@@ -7136,6 +7372,16 @@ export interface operations {
   restoreLearningFile: {
     body: Record<string, never>;
     answer: never;
+  };
+  restoreSourceSetup: {
+    body: {
+      snapshot: Record<string, unknown>;
+    };
+    answer: {
+      digest: string;
+      scope: "setup";
+      restored: true;
+    };
   };
   restoreSuggestion: {
     body: never;
@@ -7223,8 +7469,66 @@ export interface operations {
         entry_id: null;
         attempt_epoch: number;
       })[];
+    } | {
+      snapshot: string;
+      revision: string;
+      current_project: string;
+      receipts: ({
+        run_id: string;
+        entry_id: number;
+      } | {
+        run_id: string;
+        entry_id: null;
+        attempt_epoch: number;
+      })[];
+      request_id: string;
     };
     answer: {
+      project_review?: {
+        snapshot: string;
+        revision: string;
+        current_project: string;
+        receipts: ({
+          run_id: string;
+          entry_id: number;
+        } | {
+          run_id: string;
+          entry_id: null;
+          attempt_epoch: number;
+        })[];
+        request_id?: string;
+        version: 1;
+        can_continue: boolean;
+        last_review?: {
+          snapshot: string;
+          revision: string;
+          current_project: string;
+          receipts: ({
+            run_id: string;
+            entry_id: number;
+          } | {
+            run_id: string;
+            entry_id: null;
+            attempt_epoch: number;
+          })[];
+          request_id: string;
+        };
+      };
+      tool_selection?: {
+        catalog_digest?: string;
+        snapshot: string;
+        revision: string;
+        source_tools: {
+          name: string;
+          selected: boolean;
+          tools?: string[];
+          available_tools?: {
+            name: string;
+            description?: string;
+          }[];
+        }[];
+        added_tools: string[];
+      };
       repository?: {
         provider: "github";
         access: "read";
@@ -7387,6 +7691,7 @@ export interface operations {
       server: {
         name: string;
         url: string;
+        endpoint_fingerprint: string;
         source: "composio" | "github" | "url";
         toolkit: string | null;
         auth: {
@@ -7537,6 +7842,7 @@ export interface operations {
     answer: {
       name: string;
       url: string;
+      endpoint_fingerprint: string;
       source: "composio" | "github" | "url";
       toolkit: string | null;
       auth: {
@@ -7771,6 +8077,182 @@ export interface operations {
       enabled: boolean;
     };
     answer: {
+      project_review?: {
+        snapshot: string;
+        revision: string;
+        current_project: string;
+        receipts: ({
+          run_id: string;
+          entry_id: number;
+        } | {
+          run_id: string;
+          entry_id: null;
+          attempt_epoch: number;
+        })[];
+        request_id?: string;
+        version: 1;
+        can_continue: boolean;
+        last_review?: {
+          snapshot: string;
+          revision: string;
+          current_project: string;
+          receipts: ({
+            run_id: string;
+            entry_id: number;
+          } | {
+            run_id: string;
+            entry_id: null;
+            attempt_epoch: number;
+          })[];
+          request_id: string;
+        };
+      };
+      tool_selection?: {
+        catalog_digest?: string;
+        snapshot: string;
+        revision: string;
+        source_tools: {
+          name: string;
+          selected: boolean;
+          tools?: string[];
+          available_tools?: {
+            name: string;
+            description?: string;
+          }[];
+        }[];
+        added_tools: string[];
+      };
+      repository?: {
+        provider: "github";
+        access: "read";
+        state: "pending" | "ready" | "needs_attention";
+        server?: string;
+        owner?: string;
+        repo?: string;
+        ref?: string;
+      };
+      project_issues?: ({
+        run_id: string;
+        entry_id: number;
+        status: "pending" | "conflict" | "uncertain";
+        reason?: string;
+      } | {
+        run_id: string;
+        entry_id: null;
+        attempt_epoch: number;
+        status: "pending" | "conflict" | "uncertain";
+        reason?: string;
+      })[];
+      enabled: boolean;
+      moved: boolean;
+      state: "needs_connection" | "paused" | "syncing" | "needs_attention" | "ready" | "moved" | "conflict";
+      blockers: {
+        code: string;
+        message: string;
+        path?: string;
+      }[];
+      snapshot?: string;
+      scope?: "setup" | "project";
+      exclusions?: ({
+        kind: "native" | "tool";
+        name: string;
+      } | {
+        kind: "skill";
+        name: string;
+        source: string;
+      })[];
+      current_snapshot?: string;
+      current_project?: string;
+      connection?: {
+        connector_id: string;
+        target_id: string;
+      };
+      files?: number;
+      bytes?: number;
+      skills?: number;
+      tools?: number;
+      tool_connections?: {
+        name: string;
+        requirement?: {
+          name: string;
+          transport: "http" | "stdio";
+          url?: string;
+          credentials: string[];
+          selection?: {
+            dialect: "exact" | "claude";
+            allow: string[] | null;
+            deny: string[];
+          };
+          resources?: ("list" | "templates" | "read")[];
+        };
+        requirement_digest?: string;
+        ready: boolean;
+        selected?: string;
+        candidates: {
+          name: string;
+          auth: string;
+        }[];
+      }[];
+    };
+  };
+  setSourceToolSelection: {
+    body: {
+      snapshot: string;
+      revision: string;
+      source_tools: {
+        name: string;
+        selected: boolean;
+        tools?: string[];
+      }[];
+      added_tools: string[];
+      catalog_digest?: string;
+    };
+    answer: {
+      project_review?: {
+        snapshot: string;
+        revision: string;
+        current_project: string;
+        receipts: ({
+          run_id: string;
+          entry_id: number;
+        } | {
+          run_id: string;
+          entry_id: null;
+          attempt_epoch: number;
+        })[];
+        request_id?: string;
+        version: 1;
+        can_continue: boolean;
+        last_review?: {
+          snapshot: string;
+          revision: string;
+          current_project: string;
+          receipts: ({
+            run_id: string;
+            entry_id: number;
+          } | {
+            run_id: string;
+            entry_id: null;
+            attempt_epoch: number;
+          })[];
+          request_id: string;
+        };
+      };
+      tool_selection?: {
+        catalog_digest?: string;
+        snapshot: string;
+        revision: string;
+        source_tools: {
+          name: string;
+          selected: boolean;
+          tools?: string[];
+          available_tools?: {
+            name: string;
+            description?: string;
+          }[];
+        }[];
+        added_tools: string[];
+      };
       repository?: {
         provider: "github";
         access: "read";

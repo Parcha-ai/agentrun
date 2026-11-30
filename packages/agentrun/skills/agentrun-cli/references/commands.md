@@ -170,6 +170,15 @@ Route: `POST /agents/{agent_id}/source/resolve`.
 - `--body JSON|@FILE|-` (application/json, required): The whole body: inline, from a file or from stdin. The flags above win over a JSON body's fields.
 - `--body-type TYPE` (string): The body's type, one of application/json; any other than JSON is sent as given.
 
+### `agentrun agents restore-source-setup AGENT_ID`
+
+Restore only an exact accepted setup cache without changing agent or project state.
+
+Route: `POST /agents/{agent_id}/source/restore`.
+
+- `--body JSON|@FILE|-` (application/json, required): The whole body: inline, from a file or from stdin. The flags above win over a JSON body's fields.
+- `--body-type TYPE` (string): The body's type, one of application/json; any other than JSON is sent as given.
+
 ### `agentrun agents review-source-project AGENT_ID`
 
 Acknowledge exact unresolved run receipts and allow later runs to use the saved project.
@@ -199,6 +208,18 @@ Enable or pause this agent’s source sync.
 Route: `PATCH /agents/{agent_id}/source`.
 
 - `--enabled` (boolean, required)
+- `--body JSON|@FILE|-` (application/json, required): The whole body: inline, from a file or from stdin. The flags above win over a JSON body's fields.
+- `--body-type TYPE` (string): The body's type, one of application/json; any other than JSON is sent as given.
+
+### `agentrun agents set-source-tool-selection AGENT_ID`
+
+Select destination tools without changing the captured setup or widening native permission rules.
+
+Route: `PUT /agents/{agent_id}/source/tool-selection`.
+
+- `--snapshot STRING` (string, required)
+- `--revision STRING` (string, required)
+- `--catalog-digest STRING` (string)
 - `--body JSON|@FILE|-` (application/json, required): The whole body: inline, from a file or from stdin. The flags above win over a JSON body's fields.
 - `--body-type TYPE` (string): The body's type, one of application/json; any other than JSON is sent as given.
 

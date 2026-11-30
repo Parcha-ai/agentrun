@@ -7,7 +7,7 @@ import { secretShapes } from "../learn/secrets.js";
 import { sourceSnapshotDigest, type SourceSnapshot, type SourceSnapshotEntry } from "../native/source-snapshot-types.js";
 import { relativeSegments } from "../workspace/paths.js";
 import type { Workspace } from "../workspace/workspace.js";
-import { SnapshotError, validateSourceSnapshot, type SnapshotLimits } from "./snapshots.js";
+import { SnapshotError, seedEntries, eachSourceEntry, validateSourceSnapshot, type SnapshotLimits } from "./snapshots.js";
 import { ProjectCaptureRefusal, recheckCapture } from "./capture-refusal.js";
 
 export interface ProjectExclusion { readonly path: string; readonly recursive: boolean }
@@ -115,6 +115,39 @@ function sourcePath(snapshot: SourceSnapshot, entry: SourceSnapshotEntry): strin
     if (skill) return `.agents/skills/${sourceSkillKey(skill)}${entry.path.slice(skill.path.length)}`;
   }
   return undefined;
+}
+
+/** First materialization checks the whole attached folder, including new skill names and generated files. Unlike a
+ * settled checkpoint, it has no task-authored additions to preserve or cache omissions to project away. */
+export async function verifySetupMaterialization(work: Workspace, snapshot: SourceSnapshot, exclude: readonly ProjectExclusion[], signal?: AbortSignal): Promise<void> {
+  validateSourceSnapshot(snapshot);
+  if (!snapshot.complete || snapshot.scope !== "setup" || snapshot.project.git) throw new SnapshotError("unsafe_resume", "Only a complete setup can verify staged materialization.");
+  const entries = seedEntries(snapshot), expected = new Map(entries.map(entry => [entry.path, entry]));
+  const directories = new Set([""]);
+  for (const path of [...expected.keys(), ...exclude.map(item => item.path)]) {
+    const parts = path.split("/");
+    for (let n = 1; n < parts.length; n++) directories.add(parts.slice(0, n).join("/"));
+  }
+  const before = await inventory(work, exclude, MAX, signal);
+  const observed = new Map(before.map(entry => [entry.path, entry]));
+  for (const entry of before) {
+    const authored = expected.get(entry.path);
+    if (!authored) {
+      if (entry.type !== "directory" || !directories.has(entry.path)) throw new SnapshotError("conflict", "The staged setup contains an unexpected file or directory.");
+    } else if (entry.type !== authored.type || entry.mode !== authored.mode || entry.bytes !== authored.bytes) {
+      throw new SnapshotError("conflict", "The attached setup did not retain its authored file kinds, sizes or modes.");
+    }
+  }
+  for (const entry of entries) if (!observed.has(entry.path)) throw new SnapshotError("conflict", "An authored setup entry is missing from the attached computer.");
+  const checkBytes = async (): Promise<void> => {
+    await eachSourceEntry(entries.filter(entry => entry.type === "file"), async entry => {
+      signal?.throwIfAborted(); const bytes = await work.read(entry.path, { length: entry.bytes + 1 });
+      if (bytes.length !== entry.bytes || hash(bytes) !== entry.sha256) throw new SnapshotError("conflict", "The attached setup bytes do not match its pinned snapshot.");
+    });
+  };
+  await checkBytes();
+  if (!same(before, await inventory(work, exclude, MAX, signal))) throw new SnapshotError("conflict", "The attached setup changed during materialization verification.");
+  await checkBytes(); signal?.throwIfAborted();
 }
 
 /** A complete immutable successor, or a refusal. Original source instructions, tool policy and skill identities

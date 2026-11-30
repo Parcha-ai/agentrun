@@ -148,6 +148,8 @@ export interface ComputerForClaimDeps {
   /** In Mode 2, the server's Archil region where it has no serverless exec (archil-settings.ts noExecRegionOf): a run
    *  with no computer that mounts its folder has no shell there (resolve-computer.ts shellPlaceOf). */
   readonly noExec: string | undefined;
+  /** A staged source requires this transfer mode before a provider starts or changes its stored folder metadata. */
+  readonly requiredFolder?: "sync";
   /** The computer module's kind registry (or --faux's). */
   readonly kinds: KindRegistry;
   /** The server's seal key: absent, no key is opened, so a provider that needs one is refused in words. */
@@ -256,6 +258,8 @@ export interface ComputerForClaimDeps {
  *  owner's view let go, then the computer. */
 export interface ClaimComputer {
   readonly computer?: RunComputer;
+  /** The folder mode actually resolved for this computer, not a requested provider preference. */
+  readonly folder?: MountKind;
   /** The agent's computer was not started: every tool it serves the run is set to deny (tool-gate.ts computerDenied), or
    *  an earlier claim's deny turned it off for the run (ComputerForClaimDeps.turnedOff). The run goes on without it, and
    *  its kind's skill is not named to the model. */
@@ -1513,6 +1517,7 @@ export async function computerForClaim(
   };
   // The run's computer turned off by an earlier claim's deny: none is started, and the one a park kept goes now.
   if (deps.turnedOff) {
+    if (deps.requiredFolder) throw unavailable("This staged setup requires an enabled computer with a synced folder.");
     deps.onComputerNote?.(computerStillOffWords(deps.turnedOff));
     await endKeptNow();
     return { computer: undefined, off: true, release: noop };
@@ -1531,12 +1536,15 @@ export async function computerForClaim(
   // nothing is rented or checked, and the run goes on without it, its timeline saying why.
   const denied = setting && (await deniedKind(launch, setting, store, runShellOf(setting, deps.mode, kinds, deps.noExec)));
   if (denied) {
+    if (deps.requiredFolder) throw unavailable("This staged setup requires an enabled computer with a synced folder.");
     deps.onComputerNote?.(computerDeniedWords(denied));
     await endKeptNow();
     return { computer: undefined, off: true, release: noop };
   }
   const resolved = await resolveComputer(setting, deps.mode, kinds, side);
   if ("refused" in resolved) throw unavailable(resolved.refused);
+  if (deps.requiredFolder && (resolved.kind === "none" || resolved.folder !== deps.requiredFolder))
+    throw unavailable("This staged setup requires a computer with a synced folder before it can run.");
   if (resolved.kind === "none") return { computer: undefined, release: noop };
   // The program its provider runs on this machine (the phone's adb) is checked before anything is rented.
   const hostRefusal = resolved.provider ? deps.hostWhy?.(resolved.provider) : undefined;
@@ -1664,6 +1672,7 @@ export async function computerForClaim(
     })());
   return {
     ...(runComputer ? { computer: runComputer } : {}),
+    ...(resolved.folder ? { folder: resolved.folder } : {}),
     ...(hold ? { hold } : {}),
     ...(held ? { held } : {}),
     ...(replaced ? { replaced } : {}),

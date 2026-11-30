@@ -101,6 +101,9 @@ async function supported(ctx, target, runtime, fetcher) {
       || (runtime && !feature.runtimes.includes(runtime)) || !Array.isArray(feature.scopes) || !feature.scopes.includes("setup")) {
     throw ctx.cli.fail(5, "This destination does not offer agent-only setup deployment. Update or enable setup-scope source deployment there; no local setup was exported.");
   }
+  const nativeExclusions = Array.isArray(feature.native_exclusions) ? feature.native_exclusions : ["apps", "plugins", "image_generation", "cloud_skills", "goals", "web_search"];
+  if ((ctx.values["exclude-native"] ?? []).some(name => !nativeExclusions.includes(name)))
+    throw ctx.cli.fail(5, "This destination does not support one of the reviewed native capability exclusions. Update its source-deployment capability before retrying; no local setup was exported.");
   const workspace = feature.workspace_id ?? null;
   if (workspace !== null && (typeof workspace !== "string" || !/^(user|team):[^\s\x00-\x1f]{1,256}$/.test(workspace)))
     throw ctx.cli.fail(5, "The destination did not identify its authenticated workspace.");
@@ -434,7 +437,7 @@ async function bindConnections(ctx, agentId, target, wire, status) {
 async function finish(ctx, agentId, target, wire, { connectOnly = false, digest, summary = {}, connectionsBound = false } = {}) {
   let status = await wire.call("GET", `/agents/${enc(agentId)}/source`);
   requireSetupScope(ctx, status);
-  if (digest && status.snapshot !== digest) throw ctx.cli.fail(2, "The destination's source snapshot changed; inspect the agent before deploying it.");
+  if (digest && status.snapshot !== digest) throw ctx.cli.fail(2, "The destination's source snapshot changed; inspect the agent before finishing setup.");
   if (!connectionsBound) status = await bindConnections(ctx, agentId, target, wire, status);
   const selectedDigest = digest ?? status.snapshot;
   if (!["ready", "moved"].includes(status.state) || status.blockers?.length || !DIGEST.test(selectedDigest)) return blocked(ctx, target, status, agentId, wire.scrub, summary);
@@ -461,13 +464,13 @@ export async function deployConnected(ctx, agentId, target, { fetch: fetcher } =
   let status = await wire.call("GET", `/agents/${enc(agentId)}/source`);
   requireSetupScope(ctx, status);
   if (connectionChoices(ctx).size && !ctx.values["dry-run"]) {
-    if (!await confirmation(ctx, `Apply the selected tool connections and deploy connected agent ${agentId}?`)) return 2;
+    if (!await confirmation(ctx, `Apply the selected tool connections and finish setup for agent ${agentId}?`)) return 2;
     status = await bindConnections(ctx, agentId, target, wire, status);
   }
   if (!["ready", "moved"].includes(status.state) || status.blockers?.length) return blocked(ctx, target, status, agentId, wire.scrub);
   if (ctx.values["dry-run"]) { print(ctx.io, { status: "preview", scope: status.scope, target: target.base, workspace_id: target.workspace ?? null, agent_id: agentId, state: status.state, snapshot: status.snapshot,
     exclusions: JSON.parse(wire.scrub.cut(JSON.stringify(status.exclusions ?? []))) }); return 0; }
-  if (!connectionChoices(ctx).size && !await confirmation(ctx, `Deploy connected agent ${agentId} into AgentRun Console?`)) return 2;
+  if (!connectionChoices(ctx).size && !await confirmation(ctx, `Finish setup for connected agent ${agentId} in AgentRun Console?`)) return 2;
   if (status.moved === true && status.current_snapshot !== status.snapshot) {
     const connection = status.connection;
     if (!connection || !ID.test(connection.connector_id) || !ID.test(connection.target_id)) throw ctx.cli.fail(2, "The destination did not identify this agent's source connection.");

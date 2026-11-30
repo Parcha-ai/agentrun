@@ -4,6 +4,7 @@
 // with more than one statement is one transaction (connection.transaction, BEGIN IMMEDIATE): all of it or none of it.
 // The domain code below (the SqliteStore class, storeOver) is written once for SQLite and Postgres (a Postgres store opens
 // it on its own connection): what differs, and the locks Postgres's many writers take, is the connection's Dialect (store/dialect.ts).
+import { createHash } from "node:crypto";
 import { closeSync, existsSync, fsyncSync, mkdirSync, openSync, readdirSync, rmSync, statSync, watch, writeSync } from "node:fs";
 import { basename, dirname, join } from "node:path";
 import { DatabaseSync } from "node:sqlite";
@@ -1668,6 +1669,27 @@ class SqliteStore implements Store {
       },
       usageMetadata: (runId, options) => readUsageMetadata(db, runId, options),
       projectCheckpoints: (filter) => readProjectCheckpoints(db, filter),
+      reviewProject: async ({ agentId, revisionId, source, checkpoints, acknowledgments, review }) => {
+        if (source.key !== `source-sync.agent.${agentId}`) throw new StoreConstraint("The project review has no matching source guard.");
+        await db.transaction(async tx => {
+          await checkSettingsGuards(tx, [source]);
+          const agent = await heldAgent(tx, agentId);
+          if (!agent || agent.current_revision !== revisionId) throw new RevisionMoved(agentId, agent?.current_revision ?? null);
+          if (agent.archived_at !== null) throw new AgentArchived(agentId);
+          const runs = await tx.all<{ id: string }>("SELECT id FROM runs WHERE agent_id = ? ORDER BY id", agentId);
+          for (const run of runs) await d.lockRow(tx, "runs", "id", run.id, "update");
+          const live = await tx.all<{ id: string }>("SELECT id FROM runs WHERE agent_id = ? AND state IN ('queued','running','parked')", agentId);
+          if (live.length) throw new ActiveRuns(agentId, live.map(row => row.id));
+          const current = await readProjectCheckpoints({ all: tx.all.bind(tx), dialect: d }, { agentId });
+          if (canonical(current) !== canonical(checkpoints)) throw new StoreConstraint("The project checkpoints changed before review committed.");
+          const writes = acknowledgments.map(row => ({ key: `source-sync.checkpoint.${agentId}.` + createHash("sha256").update(row.runId).digest("hex"), value: row.value }));
+          writes.push({ key: `source-sync.project-review.${agentId}`, value: review });
+          for (const row of writes) {
+            const encoded = json(row.value);
+            await tx.run("INSERT INTO settings (key, value, connector_id, updated_at) VALUES (?, ?, ?, ?) ON CONFLICT (key) DO UPDATE SET value = excluded.value, connector_id = excluded.connector_id, updated_at = excluded.updated_at", row.key, encoded, nativeCommandOwner(row.key, encoded), now());
+          }
+        });
+      },
       learningStarts: (agentId) => readLearningStarts(db, agentId, NOT_A_LEARNING_RUN),
       seededBefore: (agentId, at) => readSeededBefore(db, agentId, at),
       list: async ({ agentId, revisionId, state, archived, labels, disk, limit, purged = false, scope, before, workspace }) => {

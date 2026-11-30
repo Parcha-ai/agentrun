@@ -6377,7 +6377,7 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
           const checked = await validateSourceToolSelection(store, id, snapshot, choice);
           // Catalogue availability is independent of a draft's unrelated model or source-account prerequisites.
           const selected: NewRevision = { id: uuidv7(), kind: "agentic", body: { instructions: "", skills: {}, tools: choice.added_tools } };
-          if (choice.added_tools.length) { (await mcpListingOf(selected)).pin(); await monidPinOf(selected); }
+          if (choice.added_tools.length) { (await mcpListingOf(selected, entry.revision?.mcpPin, (await store.agents.workspace(id)) ?? null)).pin(); await monidPinOf(selected); }
           const moved = sourceSyncOf(entry.revision?.body);
           try {
             await saveToolSelection(store, id, choice, checked.catalog, moved ? async () => {

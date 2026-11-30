@@ -1,9 +1,10 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
 import { join } from 'node:path';
-import { readFile, symlink } from 'node:fs/promises';
+import { readFile, symlink, mkdir, writeFile } from 'node:fs/promises';
 import { nativeFixture } from './native-fixtures/setup.mjs';
 import { discoverNative, nativeIdentity, verifyNative } from '../dist/native/discovery.js';
+import { discoverSources } from '../dist/native/source-discovery.js';
 import { launchNative } from '../dist/native/connection.js';
 
 test('discovery links canonical projects, named agents and profiles without executing hooks or copying secrets',async(t)=>{
@@ -99,4 +100,30 @@ for (const desktop of ['tools','invalid']) test(`Claude Desktop ${desktop} are a
  const checked=await verifyNative(target,{env:f.env});assert.equal(checked.state,'ready');assert.equal(checked.capabilities.launch,true);
  const launched=await launchNative({...checked,connected:true},f.env);assert.equal(launched.state,'ready');
  assert.equal(JSON.stringify(target).includes('desktop-secret'),false);
+});
+
+for (const limitedRuntime of ['pi']) test(`${limitedRuntime} discovery exhaustion preserves other runtimes and identifies the source limit`, async t => {
+  const f = await nativeFixture(t), bin = join(f.root, 'bin');
+  for (const [runtime, version] of [['pi', '1.5.2']])
+    await writeFile(join(bin, runtime), `#!/bin/sh\n[ "$1" = --version ] && [ "$#" = 1 ] || exit 91\nprintf '%s\\n' '${version}'\n`, { mode: 0o755 });
+  await f.put(join(f.home, '.pi/agent/settings.json'), JSON.stringify({ defaultProvider: 'openai', defaultModel: 'gpt-5.5', defaultProjectTrust: 'always' }));
+  await f.put(join(f.home, '.codex/config.toml'), 'model = "gpt-native"\n');
+  // Real directory enumeration exceeds the existing path budget; no dependency file is opened or executed.
+  const tree = join(f.home, '.pi/agent/skills');
+  for (let batch = 0; batch < 101; batch++)
+    await Promise.all(Array.from({ length: 100 }, (_, item) => mkdir(join(tree, `group-${batch}`, `package-${item}`), { recursive: true })));
+  const report = await discoverSources({ project: f.project, env: f.env });
+  const limited = report.targets.find(target => target.runtime === limitedRuntime);
+  assert.equal(limited.state, 'needs_attention');
+  assert.ok(limited.issues.some(issue => /discovery.*10,000.*path limit/i.test(issue)), JSON.stringify(limited.issues));
+  assert.ok(!limited.issues.some(issue => /choose an existing project directory/i.test(issue)));
+  for (const runtime of ['claude-code', 'codex']) {
+    const target = report.targets.find(target => target.runtime === runtime);
+    assert.ok(target, `the bounded ${limitedRuntime} source must not discard ${runtime}`);
+    assert.equal(target.state, 'needs_verification', JSON.stringify(target.issues));
+  }
+  const selected = await discoverSources({ project: f.project, runtime: 'codex', env: f.env });
+  assert.equal(selected.targets.length, 1);
+  assert.equal(selected.targets[0].model, 'gpt-native');
+  assert.ok((await f.calls()).every(call => call.args.length === 1 && call.args[0] === '--version'));
 });

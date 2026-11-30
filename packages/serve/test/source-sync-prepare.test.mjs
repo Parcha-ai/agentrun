@@ -111,6 +111,22 @@ test("verified empty MCP selection prepares no external grants while retaining a
   await refused(prepareSource(sign(source), destination({ tool: async requirement => ({ source: { ...requirement, name: "other" }, tools: [], guards: [guard] }) })), "tool_identity");
 });
 
+test("destination selection omits disabled source credentials and adds only approval-gated catalogue tools", async () => {
+  const s = snapshot(), before = structuredClone(s); let requested;
+  const made = await prepareSource(s, destination({
+    selection: async () => ({ source_tools: [{ name: 'tracker', selected: false }], added_tools: ['monid:apify/search'], digest: 'e'.repeat(64), guards: [guard] }),
+    tool: async () => { throw new Error('disabled source must not resolve or require its account'); },
+    credentials: async names => { requested = names; return { resolved: names }; },
+    policy: async source => ({ source: source.configuration.permissions, tools: ['read'], toolSettings: { 'monid:apify/search': { permission: 'allow' } } }),
+    check: async () => ({ warnings: [{ field: 'definition.tools[1]', reason: 'priced_by_usage', message: 'Usage pricing.' }], stamp: {} }),
+  }));
+  assert.deepEqual(requested, ['model-provider']);
+  assert.deepEqual(made.revision.body.tools, ['read', 'monid:apify/search']);
+  assert.equal(made.revision.body.toolSettings['monid:apify/search'].permission, 'ask');
+  assert.equal(made.toolSelection, 'e'.repeat(64));
+  assert.deepEqual(s, before, 'destination choices never rewrite captured settings or assets');
+});
+
 
 test("explicit destination repository tools preserve source tools and settings without changing snapshot bytes", async () => {
   const s = snapshot(), before = structuredClone(s), tool = "mcp:github/GITHUB_GET_REPOSITORY_CONTENT";

@@ -80,7 +80,7 @@ Keep these three options in this order in every session. In a hosted cloud sessi
 **Deploy locally** description that it installs in this temporary session, its data disappears when the session ends,
 and their browser cannot reach its console. AgentRun Cloud remains the recommended first option.
 
-Question tool, header `Agents`: "Do you have agents set up locally in Claude Code, Codex or Pi to bring to AgentRun?"
+Question tool, header `Agents`: "Do you have an agent configured locally that you want to bring to AgentRun?"
 Recommendation: Check because their existing setup can become their first deployed agent.
 - Check (Recommended): discover configured agents in the selected project; no source files change.
 - I'll tell you: you name the harness, agent or profile, and project folder.
@@ -99,7 +99,7 @@ own top-level option and is not part of this submenu.
 
 Only the person's answers choose. A provider CLI that is signed in, a deploy button, `render.yaml` or a README section
 is never a choice. Never create a service on a provider the person did not name in this conversation. Skip `Run where`
-only when they already named a place or an AgentRun server (then check its `/v2/health` and `/v2/capabilities`).
+only when they already named a place or an AgentRun server (then check its advertised health endpoint and authenticated `/v2/capabilities`; hosted destinations serve health at the origin’s `/health`, while standalone servers use `/v2/health`).
 
 ## 3. Start it where they chose
 
@@ -251,10 +251,10 @@ remote sign-in.
 ## 4. Look for the agents they already run
 
 On **Check**, use the current project if it is the setup they named; otherwise ask for its folder (free text, one plain message). Discover
-Claude Code project defaults/named agents and Codex project defaults/profiles with
-`~/.agentrun/bin/agentrun native discover --project <folder>`. For Pi, inspect the selected project's `.pi` settings
-and the user's Pi configuration to identify its saved setup; do not read authentication files, transcripts or unrelated
-projects. An agent does not need a schedule to be deployed. Show the available harness, agent/profile and project,
+configured Claude Code, Codex and Pi setups with
+`~/.agentrun/bin/agentrun native discover --project <folder>`. The command resolves saved settings,
+project defaults and supported named agents/profiles without a model call. Do not manually parse configuration,
+read authentication files or transcripts, or scan unrelated projects. An agent does not need a schedule to be deployed. Show the available harness, agent/profile and project,
 then let the person select one or several. Preview and deploy each selected setup with step 5, preserving each identity.
 If no setup is found, ask which folder and harness they use (free text, one plain message) before concluding there are none.
 

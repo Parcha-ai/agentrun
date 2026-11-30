@@ -62,7 +62,7 @@ test('native account evidence permits fixed labels only and cannot mark unknown 
     assert.throws(() => validateSourceSnapshot(signed(invalid)), error => error.code === 'invalid');
   }
 });
-function fixture({ git = false } = {}) {
+function fixture({ git = false, empty = false } = {}) {
   const blobs = {}, entries = [];
   const file = (path, role, data, mode = 0o644) => {
     const bytes = Buffer.from(data), id = sha(bytes); blobs[id] = bytes.toString("base64");
@@ -77,6 +77,7 @@ function fixture({ git = false } = {}) {
   file("skills/abc/check/SKILL.md", "skill", "Use scripts/check.sh and assets/reference.bin.\n");
   file("skills/abc/check/scripts/check.sh", "skill", "#!/bin/sh\nprintf checked\n", 0o755);
   file("skills/abc/check/assets/reference.bin", "skill", Uint8Array.of(0, 129, 254, 255));
+  if (empty) file("skills/abc/check/assets/empty", "skill", "");
   let metadata = null;
   if (git) {
     const bundle = Buffer.from("fixture bundle bytes"), id = sha(bundle); blobs[id] = bundle.toString("base64");
@@ -102,13 +103,122 @@ const refuses = (promise, code) => assert.rejects(promise, error => error.code =
 // verify the real executor's implementation; this suite proves ordering, bytes, and failure/continuation semantics.
 const preparation = seen => ({ applyModes: async (_work, entries) => { seen.push({ modes: entries }); }, restoreGit: async (_work, git, bundle) => { seen.push({ git, bundle: Buffer.from(bundle) }); } });
 
+// Yielding one event-loop turn models an outstanding storage operation without elapsed-time assertions.
+const nextIO = () => new Promise(resolve => setImmediate(resolve));
+test('large immutable caches pipeline bounded blob I/O, verify all existing content before writing and publish last', async t => {
+  const p = await places(t, 'archil'), source = fixture();
+  for (let index = Object.keys(source.blobs).length; index < 795; index++) {
+    const bytes = Buffer.from(`reference ${index}\n`), id = sha(bytes);
+    source.entries.push({ path: `skills/abc/check/assets/${index}.txt`, role: 'skill', type: 'file', mode: 0o644, bytes: bytes.length, sha256: id });
+    source.blobs[id] = bytes.toString('base64');
+  }
+  const snapshot = signed(source), verified = new Set(), writes = [];
+  let active = 0, peak = 0;
+  const pending = async call => { active++; peak = Math.max(peak, active); try { await nextIO(); return await call(); } finally { active--; } };
+  const work = wraps(p.snapshots, {
+    read: (path, range) => pending(async () => { try { return await p.snapshots.read(path, range); } finally { if (path.startsWith('blobs/')) verified.add(path); } }),
+    write: (path, bytes) => pending(async () => {
+      assert.equal(verified.size, 795, 'all existing blobs must be checked before the first write');
+      if (path.startsWith('manifests/')) assert.equal(writes.length, 795, 'all blob writes finish before publication');
+      await p.snapshots.write(path, bytes); writes.push(path);
+    }),
+  });
+  await commitSourceSnapshot(work, snapshot);
+  assert.ok(peak > 1 && peak <= 32, `storage concurrency must be bounded and greater than one, saw ${peak}`);
+  assert.equal(active, 0); assert.equal(writes.at(-1), `manifests/${snapshot.digest}.json`);
+  peak = 0; p.disk.calls.length = 0;
+  assert.deepEqual(await readSourceSnapshot(work, snapshot.digest), snapshot);
+  assert.ok(peak > 1 && peak <= 32); assert.equal(active, 0);
+  assert.equal(p.disk.calls.filter(call => call.op === 'getRange' && call.key.includes('/blobs/')).length, 795);
+  assert.equal(p.disk.calls.filter(call => call.op === 'listPage' && call.prefix.includes('/blobs/')).length, 0);
+
+  peak = 0; const stats = new Map(); let written = 0;
+  const target = wraps(p.destination, {
+    stat: path => pending(async () => { stats.set(path, (stats.get(path) ?? 0) + 1); return p.destination.stat(path); }),
+    mkdir: path => pending(() => p.destination.mkdir(path)),
+    write: (path, bytes) => pending(async () => { await p.destination.write(path, bytes); written++; }),
+    read: (path, range) => pending(() => p.destination.read(path, range)),
+  });
+  const control = wraps(p.control, { write: async (path, bytes) => {
+    assert.equal(active, 0, 'preflight and every payload operation settle before marker publication');
+    if (JSON.parse(bytes).phase === 'complete') assert.equal(written, snapshot.entries.filter(entry => entry.role !== 'instruction' && entry.type === 'file').length);
+    await p.control.write(path, bytes);
+  } });
+  await seedSourceSnapshot({ ...p, destination: target, control, digest: snapshot.digest, beforeDispatch: true, preparation: preparation([]) });
+  assert.ok(peak > 1 && peak <= 32); assert.equal(active, 0);
+  assert.equal(stats.get('.agents'), 1, 'each shared ancestor is checked once during complete preflight');
+
+  const another = await places(t, 'archil'), last = Object.keys(snapshot.blobs).at(-1);
+  await another.snapshots.write(`blobs/${last}`, Buffer.from('corrupt'));
+  let mutations = 0;
+  await assert.rejects(commitSourceSnapshot(wraps(another.snapshots, { write: async () => { mutations++; } }), snapshot), error => error.code === 'corrupt');
+  assert.equal(mutations, 0, 'a corrupt existing blob prevents every write even when other blobs are missing');
+});
+
+for (const phase of ['preflight', 'writing', 'readback']) test(`seed ${phase} failure drains all started I/O without publishing a completed receipt`, async t => {
+  const p = await places(t, 'archil'), snapshot = fixture(); await commitSourceSnapshot(p.snapshots, snapshot);
+  const releases = []; let active = 0, started = 0, settled = false, mutations = 0;
+  const held = async call => { const index = started++; active++; try { await new Promise(resolve => releases.push(resolve)); if (index === 0) throw new Error('fixture seed failed'); return await call(); } finally { active--; } };
+  const target = wraps(p.destination, {
+    stat: path => phase === 'preflight' && path !== '.git' ? held(() => p.destination.stat(path)) : p.destination.stat(path),
+    write: (path, bytes) => { mutations++; return phase === 'writing' ? held(() => p.destination.write(path, bytes)) : p.destination.write(path, bytes); },
+    read: (path, range) => phase === 'readback' ? held(() => p.destination.read(path, range)) : p.destination.read(path, range),
+  });
+  const control = wraps(p.control, { write: (path, bytes) => { mutations++; return p.control.write(path, bytes); } });
+  const outcome = seedSourceSnapshot({ ...p, destination: target, control, digest: snapshot.digest, beforeDispatch: true, preparation: preparation([]) })
+    .then(() => { settled = true; return null; }, error => { settled = true; return error; });
+  try {
+    while (started === 0 && !settled) await nextIO();
+    assert.ok(started > 1 && started <= 32); releases[0](); await nextIO(); assert.equal(settled, false);
+    if (phase === 'preflight') assert.equal(mutations, 0);
+  } finally { for (const release of releases) release(); assert.match((await outcome)?.message ?? '', /fixture seed failed/); }
+  assert.equal(active, 0);
+  if (await p.control.stat('source-seed.json')) assert.equal(JSON.parse(Buffer.from(await p.control.read('source-seed.json')).toString()).phase, 'writing');
+});
+
+for (const phase of ['verification', 'writing', 'reading']) test(`cache ${phase} failure settles every started operation before returning and never publishes partial content`, async t => {
+  const p = await places(t, 'archil'), snapshot = fixture();
+  if (phase === 'reading') await commitSourceSnapshot(p.snapshots, snapshot);
+  const releases = []; let active = 0, started = 0, settled = false, writes = 0;
+  const held = async call => {
+    const index = started++; active++;
+    try { await new Promise(resolve => releases.push(resolve)); if (index === 0) throw new Error('fixture storage failed'); return await call(); }
+    finally { active--; }
+  };
+  const work = wraps(p.snapshots, {
+    read: (path, range) => path.startsWith('blobs/') && phase !== 'writing' ? held(() => p.snapshots.read(path, range)) : p.snapshots.read(path, range),
+    write: (path, bytes) => { writes++; return phase === 'writing' && path.startsWith('blobs/') ? held(() => p.snapshots.write(path, bytes)) : p.snapshots.write(path, bytes); },
+  });
+  const promise = phase === 'reading' ? readSourceSnapshot(work, snapshot.digest) : commitSourceSnapshot(work, snapshot);
+  const outcome = promise.then(() => { settled = true; return null; }, error => { settled = true; return error; });
+  try {
+    await nextIO(); assert.ok(started > 1 && started <= 32, 'the phase has multiple outstanding operations');
+    releases[0](); await nextIO();
+    assert.equal(settled, false, 'one rejection must not release the caller while other I/O is pending');
+    if (phase === 'verification') assert.equal(writes, 0);
+  } finally {
+    for (const release of releases) release();
+    const error = await outcome; assert.match(error?.message ?? '', /fixture storage failed/);
+  }
+  assert.equal(active, 0);
+  if (phase !== 'reading') assert.equal(await p.snapshots.stat(`manifests/${snapshot.digest}.json`), undefined);
+});
+
 for (const backend of ["local", "archil"]) {
   test(`${backend}: committed snapshots round-trip binary assets, exact modes and Git metadata without rewriting`, async t => {
-    const p = await places(t, backend), snapshot = fixture({ git: true });
+    const p = await places(t, backend), snapshot = fixture({ git: true, empty: true });
     const writes = [], traced = wraps(p.snapshots, { write: async (path, bytes) => { writes.push(path); await p.snapshots.write(path, bytes); } });
     assert.equal(await commitSourceSnapshot(traced, snapshot), snapshot.digest);
     assert.equal(writes.at(-1), `manifests/${snapshot.digest}.json`, "complete manifest is the last write");
-    assert.deepEqual(await readSourceSnapshot(p.snapshots, snapshot.digest), snapshot);
+    const blobReads = [], blobStats = [];
+    const reader = wraps(p.snapshots, {
+      stat: async path => { if (path.startsWith('blobs/')) blobStats.push(path); return p.snapshots.stat(path); },
+      read: async (path, range) => { if (path.startsWith('blobs/')) blobReads.push({ path, range }); return p.snapshots.read(path, range); },
+    });
+    assert.deepEqual(await readSourceSnapshot(reader, snapshot.digest), snapshot);
+    assert.deepEqual(blobStats, [], 'known-size blobs need no separate metadata requests');
+    assert.equal(blobReads.length, Object.keys(snapshot.blobs).length);
+    for (const { path, range } of blobReads) assert.equal(range.length, Buffer.from(snapshot.blobs[path.slice(6)], 'base64').length + 1);
     const count = writes.length;
     await commitSourceSnapshot(traced, snapshot);
     assert.equal(writes.length, count, "idempotent snapshot commit writes nothing");
@@ -140,6 +250,34 @@ for (const backend of ["local", "archil"]) {
     await p.snapshots.write(`blobs/${snapshot.entries[1].sha256}`, "wrong");
     await refuses(readSourceSnapshot(p.snapshots, snapshot.digest), "corrupt");
     await refuses(commitSourceSnapshot(p.snapshots, snapshot), "corrupt", "no silent repair of immutable committed content");
+  });
+
+  test(`${backend}: exact-size blob reads refuse directories, links, truncation and surplus bytes`, async t => {
+    const p = await places(t, backend), snapshot = fixture({ empty: true });
+    await commitSourceSnapshot(p.snapshots, snapshot);
+    for (const expected of [Buffer.from('dirty source\n'), Buffer.alloc(0)]) {
+      const name = `blobs/${sha(expected)}`;
+      for (const kind of ['directory', 'link', 'short', 'oversize']) {
+        if (kind === 'short' && expected.length === 0) continue;
+        await p.snapshots.remove(name);
+        if (kind === 'directory') await p.snapshots.mkdir(name);
+        else if (kind === 'link') {
+          await p.snapshots.write('link-target', expected);
+          if (p.disk) p.disk.links.set(`fixture/snapshots/${name}`, '../link-target');
+          else await symlink('../link-target', join(p.root, 'snapshots', name));
+        } else await p.snapshots.write(name, kind === 'short' ? expected.subarray(1) : Buffer.concat([expected, Buffer.of(1)]));
+        let writes = 0;
+        const traced = wraps(p.snapshots, { write: async () => { writes++; } });
+        for (const operation of [() => readSourceSnapshot(traced, snapshot.digest), () => commitSourceSnapshot(traced, snapshot)]) {
+          await assert.rejects(operation(), error => kind === 'oversize' ? error.code === 'limit'
+            : kind === 'short' ? error.code === 'corrupt' : ['corrupt', 'limit', 'REFUSED', 'ESCAPE', 'UNAVAILABLE'].includes(error.code), kind);
+        }
+        assert.equal(writes, 0, 'invalid immutable content is never repaired by recommit');
+        if (kind === 'link' && p.root) await rm(join(p.root, 'snapshots', name));
+        else await p.snapshots.remove(name, { recursive: true });
+        await p.snapshots.write(name, expected);
+      }
+    }
   });
 
   test(`${backend}: missing execution capability refuses before seeding; complete marker preserves later edits`, async t => {
