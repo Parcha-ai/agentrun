@@ -83,7 +83,8 @@ export function limitsIssues(body: { readonly limits?: unknown; readonly max_cos
   const sum = limitsSumUsd(limits);
   if (!(sum > 0)) return [{ field: at, reason: "invalid", message: `${at} adds up to $0: a run's budgets add up to its cap, above 0` }];
   const cap = body.max_cost_usd;
-  if (typeof cap === "number" && Math.abs(cap - sum) > CAP_TOLERANCE) {
+  // A cap that is no cap is refused at its own field, never here as well.
+  if (typeof cap === "number" && cap > 0 && Number.isFinite(cap) && Math.abs(cap - sum) > CAP_TOLERANCE) {
     return [{ field: at, reason: "invalid", message: `${at} adds up to ${money(sum)} (time_usd + other_usd + each allowance), and max_cost_usd is ${money(cap)}: the budgets split the cap, so the two are equal`, fix: `Send max_cost_usd ${sum}, or leave it out: the cap is then what ${at} adds up to.` }];
   }
   return [];
