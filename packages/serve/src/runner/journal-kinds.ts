@@ -430,6 +430,9 @@ export interface EndData {
   readonly projectCheckpoint?: import("../source-sync/checkpoints.js").ProjectCheckpoint;
   readonly state: "ended" | "stopped" | "failed";
   readonly summary?: string;
+  /** Why a failed end failed, when its words alone would have to say it: `output_limit` (loop-contract's OUTPUT_LIMIT),
+   *  the answer it would end on was cut at the model's output limit (loop.ts cutOf). Absent on every other end. */
+  readonly stop?: "output_limit";
   /** How the run ended beside its state (the store's RunOutcome): an escalation's 'escalated'; a stopped end's 'stopped'
    *  (a person's stop: the turn is over, not the run) or 'cancelled' (stopEnd). */
   readonly outcome?: "completed" | "escalated" | "stopped" | "cancelled";

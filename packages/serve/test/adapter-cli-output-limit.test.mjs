@@ -18,8 +18,8 @@ const TIMING = { ...STEADY_LEASE, pollMs: 20, commandPollMs: 30 };
 const quiet = { beforeIntent: async () => {}, beforeResult: async () => {} };
 
 /** A CLI stand-in whose one turn says `text` (a list: a message boundary, text_end, between pieces) and ends with `end`
- *  (turn_end's own fields beside its status). */
-function standInCli(text, end) {
+ *  (turn_end's own fields beside its status), its turn answering `result` (completed, else a failure in its own words). */
+function standInCli(text, end, result = { status: "completed" }) {
   const pieces = Array.isArray(text) ? text : [text];
   return {
     id: "stand-in-cli",
@@ -36,8 +36,8 @@ function standInCli(text, end) {
               if (index > 0) io.onEvent({ type: "text_end" });
               io.onEvent({ type: "text", delta: piece });
             }
-            io.onEvent({ type: "turn_end", status: "completed", ...end });
-            return { status: "completed" };
+            io.onEvent({ type: "turn_end", status: result.status, ...end });
+            return result;
           })();
         },
         async recover() {},
@@ -50,17 +50,22 @@ function standInCli(text, end) {
   };
 }
 
-async function runOnce(t, text, end) {
-  const opened = await stores({ runners: 1 });
-  await queue(opened.server, "run-1");
-  const createLoop = createAdapterLoop(() => ({
-    adapter: standInCli(text, end),
+/** The adapter loop over the stand-in, with an end-of-run step `endOfRun` on its spec when one is given. */
+const loopOf = (text, end, result, endOfRun) =>
+  createAdapterLoop(() => ({
+    adapter: standInCli(text, end, result),
     session: { key: "root", label: "root", system: [], tools: [], context: "fresh" },
     input: "Answer.",
     runCap: { capUsd: () => undefined, modelOf: () => undefined },
     record: "loop",
     hooks: quiet,
+    ...(endOfRun ? { agentId: "agent-1", endOfRun } : {}),
   }));
+
+async function runOnce(t, text, end, result) {
+  const opened = await stores({ runners: 1 });
+  await queue(opened.server, "run-1");
+  const createLoop = loopOf(text, end, result);
   const runner = startRunner({ store: observed(opened.runners[0], recorder()), createLoop, name: "runner-a", ...TIMING });
   t.after(() => runner.close());
   const row = await until(async () => {
@@ -81,6 +86,7 @@ test("a CLI turn whose final answer the output limit cut ends the run failed, sa
   assert.deepEqual([row.state, row.summary], ["failed", cutAtLimit(7)]);
   assert.deepEqual(said, [{ role: "model", text: "The answer is", stopReason: "length", outputTokens: 7 }]);
   assert.deepEqual([view.status, view.error?.code, view.error?.message], ["failed", "run_failed", cutAtLimit(7)]);
+  assert.deepEqual(view.error?.details, { reason: "output_limit" }, "the error names the cut by the answer's stop, kept on the run's end");
   assert.deepEqual(view.result, { output: null, final_answer: "The answer is" }, "the run's read serves the cut answer");
 });
 
@@ -89,6 +95,7 @@ test("a CLI turn whose final answer the run's cap cut (its output limited to wha
   assert.deepEqual([row.state, row.summary], ["failed", "the run's $0.50 cap stopped the model at 7 tokens before it finished its answer: raise the cap to at least $1.83 to let it finish"]);
   assert.deepEqual(said, [{ role: "model", text: "Dear Dana,", stopReason: "length", outputTokens: 7, capCut: { capUsd: 0.5, raiseToUsd: 1.83 } }], "the record keeps that the cap cut it");
   assert.deepEqual([view.status, view.error?.code], ["failed", "run_failed"]);
+  assert.ok(!("details" in view.error), `the cap cut it, not the model's output limit: no output_limit reason (${JSON.stringify(view.error)})`);
   assert.deepEqual(view.result, { output: null, final_answer: "Dear Dana," }, "the run's read serves what the cap let the model write");
 });
 
@@ -103,4 +110,46 @@ test("a CLI turn that ends without a cut ends the run as its answer says", async
   const { row, said } = await runOnce(t, "done", {});
   assert.deepEqual([row.state, row.summary], ["ended", null]);
   assert.deepEqual(said, [{ role: "model", text: "done" }]);
+});
+
+test("a CLI turn that fails in the output limit's very words, its answer never cut, names no output_limit reason: the reason is read from the answer's stop, never the words", async (t) => {
+  const { row, view, said } = await runOnce(t, "The answer is", {}, { status: "failed", error: cutAtLimit(7) });
+  assert.equal(row.state, "failed");
+  assert.deepEqual(said, [{ role: "model", text: "The answer is" }], "the answer was not cut: no stop on its message");
+  assert.equal(view.status, "failed");
+  assert.deepEqual([row.summary, view.error?.code, view.error?.message], [cutAtLimit(7), "run_failed", cutAtLimit(7)], "the failure is served in exactly the cut's words");
+  assert.ok(!("details" in view.error), `no output_limit reason from the words alone: ${JSON.stringify(view.error)}`);
+});
+
+// A run looks back once its job has ended (its end-of-run step), and every reader serves the job's end meanwhile, kept on
+// the run's root before the step's first ask (KINDS.jobEnd). The cut's stop rides there too: read mid-look-back, the run
+// is already failed with its output_limit reason, as it is once the end is written.
+test("a cut run read while its end-of-run step looks back already names the output_limit reason, kept with the job's end", async (t) => {
+  const opened = await stores({ runners: 1 });
+  await queue(opened.server, "run-1");
+  let entered;
+  const inStep = new Promise((resolve) => (entered = resolve));
+  let release;
+  const released = new Promise((resolve) => (release = resolve));
+  const endOfRun = async () => {
+    entered();
+    await released;
+    return undefined;
+  };
+  const runner = startRunner({ store: observed(opened.runners[0], recorder()), createLoop: loopOf("The answer is", { stopReason: "length", outputTokens: 7 }, undefined, endOfRun), name: "runner-a", ...TIMING });
+  t.after(() => runner.close());
+  t.after(() => release());
+  await inStep;
+  assert.equal((await opened.server.runs.get("run-1")).state, "running", "the run's row is still the runner's while it looks back");
+  const looking = await viewOverStore(opened.server, "run-1", { origin: "https://run.test", serverSecrets: () => [] });
+  assert.deepEqual([looking.status, looking.error?.code, looking.error?.message], ["failed", "run_failed", cutAtLimit(7)], JSON.stringify(looking.error));
+  assert.deepEqual(looking.error?.details, { reason: "output_limit" }, "the look-back serves the job's end with its stop");
+  release();
+  const row = await until(async () => {
+    const now = await opened.server.runs.get("run-1");
+    return now.state === "failed" && now.runner === null && now;
+  }, "the run ended failed and released", 5_000);
+  assert.equal(row.summary, cutAtLimit(7));
+  const after = await viewOverStore(opened.server, "run-1", { origin: "https://run.test", serverSecrets: () => [] });
+  assert.deepEqual(after.error?.details, { reason: "output_limit" }, "and so does its written end");
 });
