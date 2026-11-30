@@ -110,16 +110,26 @@ function addedDenied(snapshot: SourceSnapshot, name: string): boolean {
   return false;
 }
 
-/** Validate choices even for drafts whose model or another source connection is not ready yet. */
-export async function validateSourceToolSelection(store: Store, agentId: string, snapshot: SourceSnapshot, choice: SourceToolSelection, allowPending = false) {
-  const address = (url: string): string => { try { return new URL(url).href; } catch { throw toolSelectionRefusal(); } };
-  const aliases = new Set(snapshot.configuration.tools.flatMap(tool => tool.url ? [address(tool.url)] : []));
+const address = (url: string): string => { try { return new URL(url).href; } catch { throw toolSelectionRefusal(); } };
+async function sourceAliases(store: Store, agentId: string, snapshot: SourceSnapshot) {
+  const urls = new Set(snapshot.configuration.tools.flatMap(tool => tool.url ? [address(tool.url)] : []));
   const servers = new Set<string>();
   for (const source of snapshot.configuration.tools) {
     const binding = await store.settings.get(bindingKey(agentId, source.name)) as ToolBinding | undefined;
+    if (!binding) continue;
+    servers.add(binding.server);
+    const row = await store.mcp.server(binding.server);
+    if (row) urls.add(address(row.url));
+  }
+  return { urls, servers };
+}
+
+/** Validate choices even for drafts whose model or another source connection is not ready yet. */
+export async function validateSourceToolSelection(store: Store, agentId: string, snapshot: SourceSnapshot, choice: SourceToolSelection, allowPending = false) {
+  const { urls: aliases, servers } = await sourceAliases(store, agentId, snapshot);
+  for (const source of snapshot.configuration.tools) {
+    const binding = await store.settings.get(bindingKey(agentId, source.name)) as ToolBinding | undefined;
     const row = binding && await store.mcp.server(binding.server);
-    if (binding) servers.add(binding.server);
-    if (row) aliases.add(address(row.url));
     const picked = choice.source_tools.find(tool => tool.name === source.name);
     if (picked?.selected && picked.tools !== undefined) {
       if (!binding || !row || binding.pending && !allowPending || binding.requirement !== digest(source) || canonical(binding.stamp) !== canonical(stamp(row)) || needsSignIn(source, row, binding) || !await ownsBinding(store, binding)) throw toolSelectionRefusal();
@@ -333,6 +343,14 @@ export function destinationPreparation(store: Store, agentId: string, options: {
       if ("blockers" in addition) return addition;
       if (addition.tools.some(name => addedDenied(snapshot, name))) return refused("tool_selection",
         "The original source policy denies a destination tool.", "configuration.permissions.disallowedTools");
+      if (addition.tools.length) {
+        const aliases = await sourceAliases(store, agentId, snapshot);
+        for (const name of addition.tools) {
+          const parsed = mcpNameOf(name), row = parsed && await store.mcp.server(parsed.server);
+          if (row && (aliases.servers.has(row.name) || aliases.urls.has(address(row.url))))
+            return refused("tool_selection", "Keep repository access separate from original source connections and their selected operations.");
+        }
+      }
       return addition;
     },
     policy: async (snapshot, external, exclusions) => {

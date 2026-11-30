@@ -394,10 +394,20 @@ test("destination repository rebind and later source sync retain original tools 
   const repository = destinationPreparation(x.store, 'agent-1', { env: () => ({}), boxes: () => [],
     check: async () => ({ warnings: [], stamp: {} }), projectExecution: async () => ({ storage: 'local', isolation: 'process' }) });
   for (const disallowedTools of [['mcp__*'], 'Bash, mcp__*', ['mcp__github__GITHUB_GET_REPOSITORY_CONTENT']]) {
-    const denied = await repository.additions({ source: { runtime: 'claude-code' }, configuration: { permissions: { disallowedTools } } });
+    const denied = await repository.additions({ source: { runtime: 'claude-code' }, configuration: { tools: [], permissions: { disallowedTools } } });
     assert.equal(denied.blockers?.[0].code, 'tool_selection', 'a verified repository connection cannot bypass the source deny');
   }
-  const allowed = await repository.additions({ source: { runtime: 'claude-code' }, configuration: { permissions: { disallowedTools: ['mcp__docs__*'] } } });
+  const aliasedSource = { name: 'github-src', transport: 'http', url: row.url, credentials: [],
+    selection: { dialect: 'claude', allow: null, deny: ['mcp__github-src__GITHUB_GET_REPOSITORY_CONTENT'] }, resources: [] };
+  for (const selected of [true, false]) {
+    await x.store.settings.put('source-sync.tool-selection.agent-1', { selection: { snapshot: 'a'.repeat(64),
+      source_tools: [{ name: aliasedSource.name, selected }], added_tools: [] } });
+    const aliased = await repository.additions({ source: { runtime: 'claude-code' }, configuration: {
+      tools: [aliasedSource], permissions: { disallowedTools: aliasedSource.selection.deny } } });
+    assert.equal(aliased.blockers?.[0].code, 'tool_selection', 'repository aliases cannot restore denied or deselected source operations');
+  }
+  await x.store.settings.remove('source-sync.tool-selection.agent-1');
+  const allowed = await repository.additions({ source: { runtime: 'claude-code' }, configuration: { tools: [], permissions: { disallowedTools: ['mcp__docs__*'] } } });
   assert.deepEqual(allowed.tools, ['mcp:github/GITHUB_GET_REPOSITORY_CONTENT']);
   await x.push(snapshot('a')); const first = await x.sync.move('agent-1');
   const key = 'mcp:github/GITHUB_GET_REPOSITORY_CONTENT';
