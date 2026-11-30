@@ -244,3 +244,35 @@ failed or cancelled.
 
 The TypeScript client for this server is `@parcha/agentrun-client` (packages/client), and the Python client is
 `parcha-agentrun` (python/).
+
+## Check the installation without credentials
+
+After `npm install @parcha/agentrun`, save this as `check-agentrun.mjs` and run
+`node check-agentrun.mjs`. It invokes the installed CLI's help commands with bounded waits.
+It starts no service, reads no local agent setup and contacts no Cloud destination.
+
+```js
+import assert from "node:assert/strict";
+import { execFileSync } from "node:child_process";
+import { fileURLToPath } from "node:url";
+
+const cli = fileURLToPath(import.meta.resolve("@parcha/agentrun/bin/agentrun.mjs"));
+const help = (...args) => execFileSync(process.execPath, [cli, ...args], {
+  encoding: "utf8", timeout: 10_000, stdio: ["ignore", "pipe", "pipe"],
+});
+assert.match(help("help"), /^Usage: .*agentrun/m);
+for (const command of ["connect", "deploy"]) {
+  const text = help(command, "--help");
+  assert.match(text, new RegExp(`^Usage: agentrun ${command} `, "m"));
+  for (const flag of ["--from", "--to", "--workspace", "--dry-run"])
+    assert.ok(text.includes(flag), `${command} help must describe ${flag}`);
+  if (command === "deploy") assert.ok(text.includes("--connected"));
+}
+console.log("AgentRun CLI help and deployment commands passed. No server was contacted.");
+```
+
+Expected output:
+
+```text
+AgentRun CLI help and deployment commands passed. No server was contacted.
+```
