@@ -57,6 +57,13 @@ An API review names the exact `entry_id`, or `entry_id: null` with `attempt_epoc
 review or saved checkpoint cannot cover a later failed attempt. Running and queued tasks are not treated as failed
 merely because their checkpoint is still pending.
 
+A trusted host can use `POST /v2/agents/:id/source/project-review` when the destination advertises
+`source_deployment.project_review: 1`. Send a unique `request_id` and the exact reviewed `snapshot`,
+`revision`, `current_project` and receipt selectors from `project_review`. The operation atomically
+requires an idle agent and the same complete receipt set. A stale tuple or newly active run refuses
+review. Read `project_review.last_review` to reconcile a lost response; matching the full request
+proves acceptance without submitting it again. This action changes neither the source nor the saved project.
+
 Source changes continue syncing after Move. If both sides changed files or settings, automatic application pauses.
 Choose **Keep AgentRun and pause sync**, or review **Use source version**. Replacing with a source snapshot retains
 the previous managed revision; new source changes cannot change the version named by an open confirmation.

@@ -1216,6 +1216,12 @@ export interface Runs {
    *  Projects only named checkpoint fields; no model output, replay, input or sealed launch content. Ordinary-store
    *  scope: the PostgreSQL Unicode compatibility fallback cannot run inside an already failed snapshot transaction. */
   projectCheckpoints(filter: { agentId: string; runId?: string }): Promise<{ runId: string; revisionId: string; entryId: number | null; attemptEpoch?: number; checkpoint: unknown }[]>;
+  /** Acknowledges only an observed, settled project receipt set. Locks source settings, the current agent and all
+   * runs in that order; revision changes, new admissions and checkpoint commits cannot race its acknowledgment.
+   * Retains every run/checkpoint and never creates or advances a revision. */
+  reviewProject(input: { agentId: string; revisionId: string; source: SettingsGuard;
+    checkpoints: Awaited<ReturnType<Runs["projectCheckpoints"]>>;
+    acknowledgments: readonly { runId: string; value: unknown }[]; review: unknown }): Promise<void>;
   /** The learning start (the launch body's `learning` member, as stored: undefined when the body names none) of every run of
    *  agent `agentId` (no built-in learning run's) that has a launch row, in one read: what an agent-wide read (its cost per
    *  run, its learning view) needs of its runs at once, never a read a run. Only that member is read: no run's input, no

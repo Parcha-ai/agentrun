@@ -1343,6 +1343,7 @@ export type Capabilities = {
   };
   source_deployment?: false | {
     version: 1;
+    project_review?: 1;
     tool_selection?: 1;
     setup_restore?: 1;
     runtimes: Array<"claude-code" | "codex" | "pi">;
@@ -1577,6 +1578,36 @@ export type BindSourceRepositoryBody = {
   ref: string;
 };
 export type BindSourceRepositoryResponse = {
+  project_review?: {
+    snapshot: string;
+    revision: string;
+    current_project: string;
+    receipts: Array<{
+      run_id: string;
+      entry_id: number;
+    } | {
+      run_id: string;
+      entry_id: null;
+      attempt_epoch: number;
+    }>;
+    request_id?: string;
+    version: 1;
+    can_continue: boolean;
+    last_review?: {
+      snapshot: string;
+      revision: string;
+      current_project: string;
+      receipts: Array<{
+        run_id: string;
+        entry_id: number;
+      } | {
+        run_id: string;
+        entry_id: null;
+        attempt_epoch: number;
+      }>;
+      request_id: string;
+    };
+  };
   tool_selection?: {
     native_exclusions?: Array<"subagents">;
     catalog_digest?: string;
@@ -1678,6 +1709,36 @@ export type BindSourceToolBody = {
   };
 };
 export type BindSourceToolResponse = {
+  project_review?: {
+    snapshot: string;
+    revision: string;
+    current_project: string;
+    receipts: Array<{
+      run_id: string;
+      entry_id: number;
+    } | {
+      run_id: string;
+      entry_id: null;
+      attempt_epoch: number;
+    }>;
+    request_id?: string;
+    version: 1;
+    can_continue: boolean;
+    last_review?: {
+      snapshot: string;
+      revision: string;
+      current_project: string;
+      receipts: Array<{
+        run_id: string;
+        entry_id: number;
+      } | {
+        run_id: string;
+        entry_id: null;
+        attempt_epoch: number;
+      }>;
+      request_id: string;
+    };
+  };
   tool_selection?: {
     native_exclusions?: Array<"subagents">;
     catalog_digest?: string;
@@ -2004,6 +2065,36 @@ export type GetNativeResponse = {
 
 /** Read source sync and managed Move readiness (GET /agents/{agent_id}/source). */
 export type GetSourceSyncResponse = {
+  project_review?: {
+    snapshot: string;
+    revision: string;
+    current_project: string;
+    receipts: Array<{
+      run_id: string;
+      entry_id: number;
+    } | {
+      run_id: string;
+      entry_id: null;
+      attempt_epoch: number;
+    }>;
+    request_id?: string;
+    version: 1;
+    can_continue: boolean;
+    last_review?: {
+      snapshot: string;
+      revision: string;
+      current_project: string;
+      receipts: Array<{
+        run_id: string;
+        entry_id: number;
+      } | {
+        run_id: string;
+        entry_id: null;
+        attempt_epoch: number;
+      }>;
+      request_id: string;
+    };
+  };
   tool_selection?: {
     native_exclusions?: Array<"subagents">;
     catalog_digest?: string;
@@ -2420,6 +2511,36 @@ export type MoveSourceAgentBody = {
 export type MoveSourceAgentResponse = {
   agent: Agent;
   source: {
+    project_review?: {
+      snapshot: string;
+      revision: string;
+      current_project: string;
+      receipts: Array<{
+        run_id: string;
+        entry_id: number;
+      } | {
+        run_id: string;
+        entry_id: null;
+        attempt_epoch: number;
+      }>;
+      request_id?: string;
+      version: 1;
+      can_continue: boolean;
+      last_review?: {
+        snapshot: string;
+        revision: string;
+        current_project: string;
+        receipts: Array<{
+          run_id: string;
+          entry_id: number;
+        } | {
+          run_id: string;
+          entry_id: null;
+          attempt_epoch: number;
+        }>;
+        request_id: string;
+      };
+    };
     tool_selection?: {
       native_exclusions?: Array<"subagents">;
       catalog_digest?: string;
@@ -2541,6 +2662,36 @@ export type ResolveSourceSyncBody = {
 export type ResolveSourceSyncResponse = {
   agent: Agent;
   source: {
+    project_review?: {
+      snapshot: string;
+      revision: string;
+      current_project: string;
+      receipts: Array<{
+        run_id: string;
+        entry_id: number;
+      } | {
+        run_id: string;
+        entry_id: null;
+        attempt_epoch: number;
+      }>;
+      request_id?: string;
+      version: 1;
+      can_continue: boolean;
+      last_review?: {
+        snapshot: string;
+        revision: string;
+        current_project: string;
+        receipts: Array<{
+          run_id: string;
+          entry_id: number;
+        } | {
+          run_id: string;
+          entry_id: null;
+          attempt_epoch: number;
+        }>;
+        request_id: string;
+      };
+    };
     tool_selection?: {
       native_exclusions?: Array<"subagents">;
       catalog_digest?: string;
@@ -2651,8 +2802,51 @@ export type ReviewSourceProjectBody = {
     entry_id: null;
     attempt_epoch: number;
   }>;
+} | {
+  snapshot: string;
+  revision: string;
+  current_project: string;
+  receipts: Array<{
+    run_id: string;
+    entry_id: number;
+  } | {
+    run_id: string;
+    entry_id: null;
+    attempt_epoch: number;
+  }>;
+  request_id: string;
 };
 export type ReviewSourceProjectResponse = {
+  project_review?: {
+    snapshot: string;
+    revision: string;
+    current_project: string;
+    receipts: Array<{
+      run_id: string;
+      entry_id: number;
+    } | {
+      run_id: string;
+      entry_id: null;
+      attempt_epoch: number;
+    }>;
+    request_id?: string;
+    version: 1;
+    can_continue: boolean;
+    last_review?: {
+      snapshot: string;
+      revision: string;
+      current_project: string;
+      receipts: Array<{
+        run_id: string;
+        entry_id: number;
+      } | {
+        run_id: string;
+        entry_id: null;
+        attempt_epoch: number;
+      }>;
+      request_id: string;
+    };
+  };
   tool_selection?: {
     native_exclusions?: Array<"subagents">;
     catalog_digest?: string;
@@ -2759,6 +2953,36 @@ export type SetSourceNativeExclusionsBody = {
   native_exclusions: Array<"subagents">;
 };
 export type SetSourceNativeExclusionsResponse = {
+  project_review?: {
+    snapshot: string;
+    revision: string;
+    current_project: string;
+    receipts: Array<{
+      run_id: string;
+      entry_id: number;
+    } | {
+      run_id: string;
+      entry_id: null;
+      attempt_epoch: number;
+    }>;
+    request_id?: string;
+    version: 1;
+    can_continue: boolean;
+    last_review?: {
+      snapshot: string;
+      revision: string;
+      current_project: string;
+      receipts: Array<{
+        run_id: string;
+        entry_id: number;
+      } | {
+        run_id: string;
+        entry_id: null;
+        attempt_epoch: number;
+      }>;
+      request_id: string;
+    };
+  };
   tool_selection?: {
     native_exclusions?: Array<"subagents">;
     catalog_digest?: string;
@@ -2853,6 +3077,36 @@ export type SetSourceSyncBody = {
   enabled: boolean;
 };
 export type SetSourceSyncResponse = {
+  project_review?: {
+    snapshot: string;
+    revision: string;
+    current_project: string;
+    receipts: Array<{
+      run_id: string;
+      entry_id: number;
+    } | {
+      run_id: string;
+      entry_id: null;
+      attempt_epoch: number;
+    }>;
+    request_id?: string;
+    version: 1;
+    can_continue: boolean;
+    last_review?: {
+      snapshot: string;
+      revision: string;
+      current_project: string;
+      receipts: Array<{
+        run_id: string;
+        entry_id: number;
+      } | {
+        run_id: string;
+        entry_id: null;
+        attempt_epoch: number;
+      }>;
+      request_id: string;
+    };
+  };
   tool_selection?: {
     native_exclusions?: Array<"subagents">;
     catalog_digest?: string;
@@ -2955,6 +3209,36 @@ export type SetSourceToolSelectionBody = {
   catalog_digest?: string;
 };
 export type SetSourceToolSelectionResponse = {
+  project_review?: {
+    snapshot: string;
+    revision: string;
+    current_project: string;
+    receipts: Array<{
+      run_id: string;
+      entry_id: number;
+    } | {
+      run_id: string;
+      entry_id: null;
+      attempt_epoch: number;
+    }>;
+    request_id?: string;
+    version: 1;
+    can_continue: boolean;
+    last_review?: {
+      snapshot: string;
+      revision: string;
+      current_project: string;
+      receipts: Array<{
+        run_id: string;
+        entry_id: number;
+      } | {
+        run_id: string;
+        entry_id: null;
+        attempt_epoch: number;
+      }>;
+      request_id: string;
+    };
+  };
   tool_selection?: {
     native_exclusions?: Array<"subagents">;
     catalog_digest?: string;
