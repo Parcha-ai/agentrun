@@ -33,6 +33,7 @@ import { PLAN_PROVIDER, signedIn } from "./chatgpt-plan.js";
 import { loadRecipe, resolveRecipe } from "./harness-recipe.js";
 import { recipeKeyOnlyEntry, recipeServerEntry } from "./harness-recipe-entry.js";
 import { NATIVE_HARNESS_INSTALL_ENV, publicRecipeDefinition, publicRecipeInstallOf } from "./harness-recipe-public.js";
+import { SOURCE_CODEX_THINKING } from "./native/source-codex-config.js";
 
 /** A module of entries a test merges over the built-in ones (HarnessTableModule), by absolute path. */
 export const HARNESS_TABLE_ENV = "AGENTRUN_HARNESS_TABLE";
@@ -843,3 +844,7 @@ export const harnessForSourceProtocol = (protocol: import("./native/runtimes.js"
   "codex-json": "codex", "claude-json": "claude-agent", "pi-settings": "pi",
   "opencode-settings": "opencode", "goose-settings": "goose", "cursor-settings": "cursor", "antigravity-settings": "antigravity",
 })[protocol];
+
+/** Exact native effort is available only to a caller that has verified source placement. */
+export const sourceThinkingFor = (id: string, effort: string): AdapterFacts["thinking"][number] | undefined =>
+  id === "codex" && (SOURCE_CODEX_THINKING as readonly string[]).includes(effort) ? effort as AdapterFacts["thinking"][number] : undefined;

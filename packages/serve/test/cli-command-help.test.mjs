@@ -37,8 +37,8 @@ test("import --help says what the command does, with the flags the docs name for
   assert.match(run.stdout, /--dry-run lists what it would\s+import/, run.stdout);
 });
 
-test("native, called wrong, answers with the usage line its --help prints, and refuses a flag that line does not name", (t) => {
-  const usage = help(t, ["native", "--help"]).stdout.split("\n")[0];
+test("native, called wrong, retains both discovery and connection usage and refuses an unlisted flag", (t) => {
+  const usage = help(t, ["native", "--help"]).stdout.split("\n\n")[0];
   const wrong = help(t, ["native", "discover"]);
   assert.equal(wrong.status, 2, wrong.stderr);
   assert.equal(wrong.stderr.trim(), `agentrun native: ${usage}`);
@@ -50,7 +50,8 @@ test("native, called wrong, answers with the usage line its --help prints, and r
 test("the server's own --help lists native too, and its flags' words start in one column", () => {
   const run = spawnSync(process.execPath, [CLI, "--help"], { encoding: "utf8", timeout: 60_000 });
   assert.equal(run.status, 0, run.stderr);
-  assert.match(run.stdout, /^ {7}agentrun-serve native discover\|connect --project PATH /m, run.stdout);
+  for (const command of ["discover", "connect"])
+    assert.match(run.stdout, new RegExp(`^ {7}agentrun-serve native ${command} --project PATH `, "m"), run.stdout);
   const column = (flag) => run.stdout.match(new RegExp(`^  ${flag} +`, "m"))?.[0].length;
   assert.deepEqual(["--data DIR", "--listen ADDR", "--port N"].map(column), [20, 20, 20], run.stdout);
 });

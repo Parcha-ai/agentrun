@@ -320,6 +320,10 @@ test('repository opt-in is separate from the snapshot, CAS-bound, and cannot use
   const path = `/agents/${s.agent}/source/repository`, revision = (await s.store.agents.get(s.agent)).currentRevision;
   const reviewed = { snapshot: snap.digest, revision };
   assert.equal((await s.api('POST', path, { ...reviewed, pending: true })).status, 200);
+  const pendingRevision = (await s.store.agents.get(s.agent)).currentRevision;
+  assert.notEqual(pendingRevision, revision, 'a draft repository choice advances the reviewed revision');
+  assert.equal((await s.api('POST', path, { ...reviewed, remove: true })).status, 412, 'an older draft cannot replace the pending choice');
+  reviewed.revision = pendingRevision;
   let status = (await s.api('GET', `/agents/${s.agent}/source`)).body;
   assert.equal(status.repository.state, 'pending');
   assert.equal(status.blockers[0].code, 'repository_connection');
@@ -339,6 +343,10 @@ test('repository opt-in is separate from the snapshot, CAS-bound, and cannot use
   const bound = await s.api('POST', path, choice); assert.equal(bound.status, 200, JSON.stringify(bound.body));
   assert.deepEqual(bound.body.repository, { provider: 'github', access: 'read', state: 'ready', server: row.name, owner: 'acme', repo: 'widgets', ref: 'a'.repeat(40) });
   assert.equal(bound.body.snapshot, snap.digest);
+  const boundRevision = (await s.store.agents.get(s.agent)).currentRevision;
+  assert.notEqual(boundRevision, pendingRevision);
+  assert.equal((await s.api('POST', path, { ...choice, repo: 'other' })).status, 412, 'an older tab cannot replace the reviewed repository');
+  reviewed.revision = boundRevision; choice.revision = boundRevision;
   const changed = structuredClone(row); changed.tools[0].input_schema.properties.url = { type: 'string' };
   await s.store.mcp.put(changed);
   assert.equal((await s.api('GET', `/agents/${s.agent}/source`)).body.repository.state, 'needs_attention');
@@ -346,6 +354,20 @@ test('repository opt-in is separate from the snapshot, CAS-bound, and cannot use
   const removed = await s.api('POST', path, { ...reviewed, remove: true });
   assert.equal(removed.status, 200); assert.equal(removed.body.repository, undefined);
   assert.equal(removed.body.snapshot, snap.digest);
+  assert.notEqual((await s.store.agents.get(s.agent)).currentRevision, boundRevision);
+  assert.equal((await s.api('POST', path, { ...reviewed, pending: true })).status, 412, 'an older tab cannot undo disconnect');
+  const { configurationDigest } = await import('../dist/source-sync/registry.js');
+  const source = await s.store.settings.get(sourceKey(s.agent));
+  const managedBody = { instructions: 'Managed setup.', tools: ['read'], skills: {}, harness: 'codex', learning: false };
+  await s.store.agents.addRevision({ agentId: s.agent, id: 'managed-repository', kind: 'agentic', ifCurrent: (await s.store.agents.get(s.agent)).currentRevision,
+    body: { ...managedBody, sourceSync: { id: source.id, snapshot: snap.digest, project: 'd'.repeat(64), configuration: configurationDigest(managedBody) } } });
+  reviewed.revision = 'managed-repository';
+  assert.equal((await s.api('POST', path, { ...reviewed, pending: true })).status, 200);
+  const pendingManaged = (await s.store.agents.get(s.agent)).currentRevision;
+  assert.notEqual(pendingManaged, reviewed.revision, 'a moved setup also fences older tabs when repository choice becomes pending');
+  assert.deepEqual((await s.store.agents.revision(pendingManaged)).body, (await s.store.agents.revision(reviewed.revision)).body, 'pending adds no executable grant or changes to the saved project');
+  assert.equal((await s.api('POST', path, { ...reviewed, remove: true })).status, 412);
+  assert.equal((await s.api('POST', `/agents/${s.agent}/runs`, { input: { content: 'Do not start with a pending repository.' } })).status, 409);
 });
 
 

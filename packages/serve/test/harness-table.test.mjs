@@ -71,7 +71,7 @@ test("each adapter package exports its facts, and the table's entry for each id 
   const [{ facts: claude }, { facts: codex }, { facts: opencode }, { builtinHarness }] = await Promise.all([import("@parcha/agentrun-harness-claude/facts"), import("@parcha/agentrun-harness-codex/facts"), import("../dist/harness-opencode/facts.js"), import("../dist/harness-table.js")]);
   const shape = (f) => ({ id: f.id, wire: f.wire, steer: f.steer, runMib: f.runMib, thinking: [...f.thinking], webSearch: f.webSearch, ownModel: f.ownModel, hostName: f.hostName?.(f.id === "claude-agent" ? "mcp__hands__x" : f.id === "codex" ? "mcp_s__x" : "hands_x"), schema: typeof f.schemaProblems });
   assert.deepEqual(shape(claude), { id: "claude-agent", wire: "anthropic-messages", steer: true, runMib: 288, thinking: ["low", "medium", "high", "xhigh", "max"], webSearch: "native", ownModel: true, hostName: "x", schema: "function" });
-  assert.deepEqual(shape(codex), { id: "codex", wire: "openai-responses", steer: false, runMib: 192, thinking: ["low", "medium", "high", "xhigh", "max", "ultra"], webSearch: "live", ownModel: false, hostName: "mcp__s__x", schema: "function" });
+  assert.deepEqual(shape(codex), { id: "codex", wire: "openai-responses", steer: false, runMib: 192, thinking: ["low", "medium", "high", "xhigh"], webSearch: "live", ownModel: false, hostName: "mcp__s__x", schema: "function" });
   assert.deepEqual(shape(opencode), { id: "opencode", wire: "openai-responses", steer: false, runMib: 704, thinking: ["low", "medium", "high", "xhigh"], webSearch: undefined, ownModel: false, hostName: "x", schema: "undefined" });
   for (const facts of [claude, codex, opencode]) {
     const entry = builtinHarness(facts.id);
@@ -87,8 +87,8 @@ test("each adapter package exports its facts, and the table's entry for each id 
 test("facts decide, not names: thinking clamps at a harness's highest level, native options follow its search, the tool alias is OpenCode's alone, memory follows runMib", async () => {
   const [{ nativeOptions, thinkingFor }, { builtinHarness }, { settingsKeyOf }, { runMibOf, runsThatFit, SERVER_MIB }] = await Promise.all([import("../dist/adapters.js"), import("../dist/harness-table.js"), import("../dist/tool-gate.js"), import("../dist/host.js")]);
   const facts = (id) => builtinHarness(id).facts;
-  assert.deepEqual(["claude-agent", "codex", "opencode"].map((id) => thinkingFor(facts(id), "max")), ["max", "max", "xhigh"], "max is preserved where supported");
-  assert.equal(thinkingFor(facts("codex"), "ultra"), "ultra", "Codex receives the selected ultra effort without lowering it");
+  assert.deepEqual(["claude-agent", "codex", "opencode"].map((id) => thinkingFor(facts(id), "max")), ["max", "xhigh", "xhigh"], "hosted max clamps at each harness ceiling");
+  assert.equal(thinkingFor(facts("codex"), "ultra"), "xhigh", "ordinary hosted effort retains the harness ceiling");
   assert.deepEqual(["claude-agent", "codex", "opencode"].map((id) => thinkingFor(facts(id), "low")), ["low", "low", "low"], "a level a harness takes is kept");
   const native = { AGENTRUN_SERVE_TOOL_PLANE: JSON.stringify({ web_search: "native" }) };
   assert.deepEqual(["claude-agent", "codex", "opencode"].map((id) => nativeOptions(facts(id), native)), [{ webSearch: true, webSearchAllowance: 200_000 }, { webSearch: "live" }, {}]);

@@ -87,7 +87,7 @@ export async function repositoryAddition(store: Store, id: string): Promise<{ to
       mcpGuards: [{ name: current.row.name, url: current.row.url, auth: current.row.auth, credentialChangedAt: current.row.credentialChangedAt, tools: current.row.tools, sealed: current.row.sealed }] };
   } catch (error) { if (!(error instanceof ApiError)) throw error; return blocked; }
 }
-export async function bindSourceRepository(store: Store, id: string, choice: RepositoryChoice, tokenOwned: boolean, refresh?: () => Promise<void>): Promise<void> {
+export async function bindSourceRepository(store: Store, id: string, choice: RepositoryChoice, tokenOwned: boolean, refresh?: (guard: SettingsGuard) => Promise<void>, options: { refreshPending?: boolean } = {}): Promise<void> {
   let next: Binding;
   if ("pending" in choice) next = { state: "pending" };
   else if ("remove" in choice) next = { state: "removed" };
@@ -104,7 +104,7 @@ export async function bindSourceRepository(store: Store, id: string, choice: Rep
   if (!saved) throw new ApiError("precondition_failed", "The repository selection changed; review it and retry.");
   try {
     // Pending is an explicit requirement, not an executable tool grant. It blocks future Move/readiness.
-    if (refresh && next.state !== "pending") await refresh();
+    if (refresh && (next.state !== "pending" || options.refreshPending)) await refresh({ key, fields: stage });
     if (!await store.settings.replaceIf(key, stage, next)) throw new ApiError("precondition_failed", "The repository selection changed while applying it.");
   } catch (error) {
     if ((await store.agents.get(id))?.currentRevision === revision) {

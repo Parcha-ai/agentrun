@@ -109,5 +109,5 @@ Object.assign(NATIVE_PATHS, {
 });
 
 Object.assign(NATIVE_PATHS, {
- '/agents/{agent_id}/source/project-review': { post: { ...mark, operationId:'reviewSourceProject', summary:'Acknowledge exact unresolved run receipts and allow later runs to use the saved project', parameters:[id], requestBody:body({oneOf:[object({receipts:{type:'array',minItems:1,maxItems:1000,items:sourceProjectReceipt}}),sourceProjectReview]}), responses:{'200':response(sourceStatus)} } }
+ '/agents/{agent_id}/source/project-review': { post: { ...mark, operationId:'reviewSourceProject', summary:'Acknowledge exact unresolved run receipts and allow later runs to use the saved project', parameters:[id], requestBody:body({'x-agentrun-python-preserve-object':true,oneOf:[object({receipts:{type:'array',minItems:1,maxItems:1000,items:sourceProjectReceipt}}),sourceProjectReview]}), responses:{'200':response(sourceStatus)} } }
 });
