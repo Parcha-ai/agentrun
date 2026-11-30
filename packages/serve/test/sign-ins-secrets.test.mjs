@@ -69,10 +69,13 @@ test("rule 1: the check catches a browser route that takes a credential (a forge
   doc.paths["/settings/elsewhere"] = {
     post: { operationId: "elsewhere", requestBody: { content: { "application/json": { schema: { type: "object", properties: { nested: { type: "object", properties: { profile_name: { type: "string" } } } } } } } }, responses: {} },
   };
+  doc.paths["/agents/{agent_id}/source/repository"].post.requestBody.content["application/json"].schema.oneOf.push({
+    type: "object", properties: { nested: { type: "object", properties: { ref: { type: "string" } } } },
+  });
   const found = browserBodyCredentials(doc);
   assert.ok(found.operations.includes("saveSignIn"));
   assert.deepEqual(found.credentials, ["saveSignIn.context_id"]);
-  assert.deepEqual(found.anywhere.sort(), ["elsewhere.nested.profile_name", "saveSignIn.context_id"]);
+  assert.deepEqual(found.anywhere.sort(), ["bindSourceRepository.nested.ref", "elsewhere.nested.profile_name", "saveSignIn.context_id"]);
   for (const name of ["context_id", "contextId", "profile", "profile_id", "profile_name", "ref", "sign_in_ref", "pointer_sealed", "browserbase_api_key", "KERNEL_API_KEY"]) assert.match(name, BROWSER_CREDENTIAL_FIELD, name);
   for (const name of ["provider", "outcome", "key", "browser", "pointer"]) assert.doesNotMatch(name, BROWSER_CREDENTIAL_FIELD, name);
 });

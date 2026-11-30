@@ -1,6 +1,7 @@
 import { isAbsolute, resolve } from "node:path";
 /** Codex config projections verified against rust-v0.171.0/rust-v0.172.0 config/src/{config_toml,types}.rs.
  * Presentation state changes no model input, tool authority or execution policy. Unknown fields still need a mapping. */
+export const SOURCE_CODEX_THINKING = ["low", "medium", "high", "xhigh", "max", "ultra"] as const;
 type Projection = { kind: "thinking"; thinking: string } | { kind: "display" } | { kind: "excluded" }
   | { kind: "blocked"; code: string; message: string };
 const record = (value: unknown): value is Record<string, unknown> => value !== null && typeof value === "object" && !Array.isArray(value);
@@ -22,7 +23,7 @@ export function sourceCodexSetting(key: string, value: unknown, excludeNative: r
   const category = key === "marketplaces" ? "plugins" : key;
   if (["apps", "plugins", "goals"].includes(category) && excludeNative.includes(category) && record(value)) return { kind: "excluded" };
   if (key === "model_reasoning_effort") {
-    if (typeof value === "string" && ["low", "medium", "high", "xhigh", "max", "ultra"].includes(value)) return { kind: "thinking", thinking: value };
+    if (typeof value === "string" && (SOURCE_CODEX_THINKING as readonly string[]).includes(value)) return { kind: "thinking", thinking: value };
     return { kind: "blocked", code: "reasoning_mapping", message: "The source reasoning effort needs an exact supported destination equivalent; it was not lowered or omitted." };
   }
   if (key === "tui") {

@@ -250,18 +250,16 @@ for (const capability of ['planning', 'context_management', 'feedback']) test(`n
   assert.equal(sourcePolicy(snapshot('codex', [capability]), boxes, []).blockers[0].code, 'native_capability');
 });
 
-for (const runtime of ['codex', 'pi', 'opencode', 'goose']) test(`an exact ${runtime} source model outside the picker uses the registered route and actual catalog`, async () => {
+for (const [runtime, thinking] of [['codex', 'max'], ['codex', 'ultra'], ['pi', 'high'], ['opencode', undefined], ['goose', 'medium']]) test(`an exact ${runtime} source model and ${thinking ?? 'default'} effort outside the picker use the registered route and actual catalog`, async () => {
   const { destinationPreparation } = await import('../dist/source-sync/destination.js');
   const deps = destinationPreparation({}, 'source-agent', { env: () => ({ OPENAI_API_KEY: 'fake-test-key', ANTHROPIC_API_KEY: 'fake-test-key' }), boxes: () => boxes,
     projectExecution: async () => ({ storage: 'local', isolation: 'process' }), check: async () => ({ warnings: [], stamp: {} }) });
   const source = snapshot(runtime); source.configuration.model = runtime === 'goose' ? 'anthropic/claude-sonnet-5-5' : runtime === 'codex' ? 'gpt-5.5' : 'openai/gpt-5.5';
-  if (runtime === 'pi') source.configuration.thinking = 'high';
-  if (runtime === 'goose') source.configuration.thinking = 'medium';
+  if (thinking !== undefined) source.configuration.thinking = thinking;
   const result = await deps.model(source);
   assert.equal(result.blockers, undefined, JSON.stringify(result));
   assert.equal(result.model, runtime === 'goose' ? 'anthropic/claude-sonnet-5-5' : 'openai/gpt-5.5'); assert.equal(result.sourceModel, source.configuration.model);
-  if (runtime === 'pi') { assert.equal(result.harness, 'pi'); assert.equal(result.thinking, 'high'); }
-  if (runtime === 'goose') { assert.equal(result.harness, 'goose'); assert.equal(result.thinking, 'medium'); }
+  assert.equal(result.harness, runtime); assert.equal(result.thinking, thinking);
   source.configuration.model = 'gpt-nonexistent-fixture';
   assert.ok((await deps.model(source)).blockers?.length, 'ordinary catalog still refuses unknown exact IDs');
 });

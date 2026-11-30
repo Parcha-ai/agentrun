@@ -85,7 +85,12 @@ export function browserBodyCredentials(doc: Json): { operations: string[]; crede
       if (!op || typeof op !== "object" || typeof op.operationId !== "string") continue;
       const id = op.operationId;
       const body = bodyOf(op).flatMap((schema) => fields(schema, id));
-      for (const field of body) if (BROWSER_CREDENTIAL_FIELD.test(field.name)) anywhere.push(field.path);
+      for (const field of body) {
+        // The repository connector accepts a pinned Git commit, not a browser sign-in reference.
+        const gitRef = path === "/agents/{agent_id}/source/repository" && id === "bindSourceRepository"
+          && field.path === "bindSourceRepository.ref" && (resolve(field.schema) as Json | undefined)?.pattern === "^[a-f0-9]{40}$";
+        if (BROWSER_CREDENTIAL_FIELD.test(field.name) && !gitRef) anywhere.push(field.path);
+      }
       const tags = (op.tags as string[] | undefined) ?? [];
       const browser = /\/(?:sign-ins|browser)(?:\/|$)/.test(path) || tags.includes("sign-ins") || tags.includes("browser");
       // The tool settings' browser pick (which vendor a run's browser is on) is the browser plane's too.

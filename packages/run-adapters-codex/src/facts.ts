@@ -17,8 +17,8 @@ export const facts: AdapterFacts = Object.freeze<AdapterFacts>({
   recoversCutAnswers: 0,
   // One run's memory, measured with the server's (serve's host.ts): Codex's app-server beside the run's process.
   runMib: 192,
-  // The pinned Codex protocol accepts these exact efforts; the selected model decides which it serves.
-  thinking: Object.freeze(["low", "medium", "high", "xhigh", "max", "ultra"] as const),
+  // Ordinary hosted reasoning is bounded by the adapter's supported levels.
+  thinking: Object.freeze(["low", "medium", "high", "xhigh"] as const),
   // Codex's own live search, booked per call.
   webSearch: "live",
   ownModel: false,
