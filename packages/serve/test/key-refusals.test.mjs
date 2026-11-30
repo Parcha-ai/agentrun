@@ -7,6 +7,8 @@ import { test } from "node:test";
 const { heardOf, KEY_REFUSALS_KEY, keyRefusalsOf, keyRefusalsWriter, keyWatchOf, refusalOf, REFUSAL_WORDS_MAX } = await import("../dist/key-refusals.js");
 const { routeOf, watchedRoute } = await import("../dist/runner/model-route.js");
 
+/** A fake key, made at runtime: distinct per name, and no credential-shaped literal for the source export to flag. */
+const fakeKey = (name) => ["not-a-secret", name].join("-");
 const CREDIT = "Your credit balance is too low to access the Anthropic API. Please go to Plans & Billing to upgrade or purchase credits.";
 
 test("a provider's error answer says the key was refused (401) or its account is out of credit (Anthropic's 400, OpenAI's insufficient_quota 429, a 402); any other error says nothing of the key", () => {
@@ -113,7 +115,7 @@ test("the runner's writer keeps each key's latest refusal with its run and time,
 });
 
 test("an Anthropic model's route marks the server's own key it sends, and a watched route's proxy callbacks tell what its provider says of it; never where the model gateway fills ANTHROPIC_API_KEY", async () => {
-  const own = await routeOf("anthropic/claude-sonnet-5-5", { ANTHROPIC_API_KEY: "not-a-secret-own" }, "default");
+  const own = await routeOf("anthropic/claude-sonnet-5-5", { ANTHROPIC_API_KEY: fakeKey("own") }, "default");
   assert.equal(own.provider.key, "anthropic");
   const told = [];
   const watched = watchedRoute(own, (key, heard) => told.push([key, heard]));
@@ -121,7 +123,7 @@ test("an Anthropic model's route marks the server's own key it sends, and a watc
   assert.deepEqual(told, [["anthropic", { refused: "no_credit", status: 400, words: CREDIT }]]);
   assert.equal(watchedRoute(own, undefined), own, "no runner to tell: the route as it is");
   const gateway = "http://127.0.0.1:4000";
-  const onGateway = await routeOf("anthropic/claude-sonnet-5-5", { ANTHROPIC_API_KEY: "not-a-secret-run", AGENT_MODEL_BASE_URL: gateway, AGENT_MODEL_API_KEY: "not-a-secret-gw", ANTHROPIC_BASE_URL: gateway }, "default");
+  const onGateway = await routeOf("anthropic/claude-sonnet-5-5", { ANTHROPIC_API_KEY: fakeKey("run"), AGENT_MODEL_BASE_URL: gateway, AGENT_MODEL_API_KEY: fakeKey("gw"), ANTHROPIC_BASE_URL: gateway }, "default");
   assert.equal(onGateway.provider.key, undefined, "ANTHROPIC_API_KEY on the gateway is never the server's Anthropic key");
   assert.equal(watchedRoute(onGateway, () => assert.fail("never told")).provider.watch, undefined);
 });
