@@ -2,6 +2,8 @@ import {CLI_LEARNING_BINDING,CLI_LEARNING_RUN,CLI_LEARNING_PATHS} from "./cli-le
 import { OBSERVATION_PATHS } from './observation/schema.js';
 import { SDK_BINDING, SDK_PATHS, SDK_RUN } from "./sdk/schema.js";
 import { NATIVE_BINDING, NATIVE_RUN, NATIVE_PATHS } from "./native/schema.js";
+import { SOURCE_RUNTIMES } from "./native/runtimes.js";
+import { SOURCE_NATIVE_EXCLUSIONS } from "./native/source-snapshot-types.js";
 // The OpenAPI document this server serves at GET /v2/openapi.json: the agentrun.v2/0 contract as vendored in
 // src/openapi/agentrun-v2.openapi.json (its source is in its info), with this server's marks. The contract's operations are
 // not changed: an operation answered 501 here carries `x-agentrun-serve-unsupported` with the reason, one this server does
@@ -4875,6 +4877,12 @@ const FIELD_EXTENSIONS: Record<string, Record<string, Json>> = {
       properties: { names: { type: "array", items: { type: "string" } }, handoff: { enum: ["pipe"] }, condition: { type: "string" }, limit: { type: "string" } },
       description: "How this server holds its secrets: the names it treats as secrets, handed over a pipe, the condition that rests on, and what it does not cover.",
       "x-agentrun-serve": "serve/1",
+    },
+    source_deployment: {
+      oneOf: [{ const: false }, { type: "object", additionalProperties: false, required: ["version", "runtimes", "scopes"],
+        properties: { version: { const: 1 }, setup_restore: { const: 1, description: "Owner/operator restoration of the exact accepted setup cache, without changing source or managed project state." }, runtimes: { type: "array", items: { enum: [...SOURCE_RUNTIMES] } }, scopes: { type: "array", items: { const: "setup" } }, native_exclusions: { type: "array", items: { enum: [...SOURCE_NATIVE_EXCLUSIONS] } } } }],
+      description: "Setup upload and deployment support, or false when this profile does not serve source routes. Setup captures instructions and skills without application files or Git history; Move enables managed execution after a complete validated upload.",
+      "x-agentrun-serve": "sourcedeployment/1",
     },
     run_isolation: {
       enum: ["uid", "process"],

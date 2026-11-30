@@ -2,6 +2,7 @@ import { modelsInFlight } from "./in-flight.js";
 import { CALLS_PAGE_ROWS } from "./timeline/index.js";
 import { prepareProjectSkillEdit } from "./source-sync/skill-edits.js";
 import { sourceSyncOf } from "./source-sync/types.js";
+import { assertSourceDeployed, SOURCE_DEPLOYMENT_CAPABILITY } from "./source-sync/deployment.js";
 import { sourceService, SOURCE_BODY_BYTES } from "./source-sync/service.js";
 import { destinationPreparation, bindSourceTool } from "./source-sync/destination.js";
 import { prepareSource, SourcePreparationError } from "./source-sync/prepare.js";
@@ -749,9 +750,12 @@ export const ROUTES: readonly Route[] = [
   {method:"POST",pattern:/^\/connectors\/([^/]+)\/import$/,name:"importRemoteTarget"},
   {method:"POST",pattern:/^\/connectors\/([^/]+)\/targets\/([^/]+)\/history$/,name:"importRemoteHistory"},
   {method:"POST",pattern:/^\/connectors\/([^/]+)\/targets\/([^/]+)\/sync\/grant$/,name:"grantSourceSync"},
+  {method:"POST",pattern:/^\/connectors\/([^/]+)\/targets\/([^/]+)\/sync\/check$/,name:"checkSourceSync"},
   {method:"POST",pattern:/^\/connectors\/([^/]+)\/targets\/([^/]+)\/sync$/,name:"publishSourceSync"},
   {method:"POST",pattern:/^\/connectors\/([^/]+)\/targets\/([^/]+)\/sync\/status$/,name:"sourceSyncFailure"},
   {method:"GET",pattern:/^\/agents\/([^/]+)\/source$/,name:"getSourceSync"},
+  {method:"POST",pattern:/^\/agents\/([^/]+)\/source\/validate$/,name:"validateSourceSetup"},
+  {method:"POST",pattern:/^\/agents\/([^/]+)\/source\/restore$/,name:"restoreSourceSetup"},
   {method:"PATCH",pattern:/^\/agents\/([^/]+)\/source$/,name:"setSourceSync"},
   {method:"POST",pattern:/^\/agents\/([^/]+)\/source\/move$/,name:"moveSourceAgent"},
   {method:"POST",pattern:/^\/agents\/([^/]+)\/source\/tools$/,name:"bindSourceTool"},
@@ -1187,6 +1191,7 @@ function capabilitiesWith(env: NodeJS.ProcessEnv, maxRuns: number, harnesses: Ha
     server: { name: "@parcha/agentrun-serve", version: VERSION, platform: process.platform },
     /** What runs a run here (the contract's `runtimes`, informational): this server's runners, over its one store. */
     runtimes: ["runner"],
+    source_deployment: switched.apiOnly ? false as const : SOURCE_DEPLOYMENT_CAPABILITY,
     approvals: { delegated: switched.hostApprovals === true },
     /** How a run is kept from another here (run-child-host.ts runIsolationOf): each a process of its own, and `uid`, each
      *  a user of its own too. */
@@ -1861,7 +1866,9 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
   // naming the setting; no run here is then a user of its own, so `process`. Imported here, as the runner beside it
   // imports it (runner/beside.ts): its module reaches the runner's, which reach back to this one's.
   const { runIsolationName, runIsolationOf } = await import("./runner/run-child-host.js");
-  const isolation = await runIsolationOf(base, 1, () => {}).then(runIsolationName, () => "process" as const);
+  const checkedIsolation = await runIsolationOf(base, 1, () => {}).then(
+    value => ({ ok: true as const, name: runIsolationName(value) }), error => ({ ok: false as const, error }));
+  const isolation = checkedIsolation.ok ? checkedIsolation.name : "process" as const;
   // The start-time switches as this server was started: its options, else the CLI's variables. mcpLoopback is the
   // option alone, as everywhere it is read here (localInstall): the CLI sets it from AGENTRUN_MCP_ALLOW_LOOPBACK.
   const switched: SwitchedOn = { apiOnly: options.apiOnly === true, hostApprovals: options.hostApprovals === true, mcpLoopback: options.mcpLoopback === true, webhookPrivateTargets: switchedOnBy(process.env, options).webhookPrivateTargets, apiOnlyMcpOrigins, workspaceMcpPublicHttps };
@@ -3464,6 +3471,7 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
     const entry = await needAgent(id);
     // Another system's agent is archived only by its delete (its archive route is refused).
     if (entry.agent.archivedAt && ownedElsewhere(entry.agent)) throw agentDeleting(id);
+    assertSourceDeployed(entry.revision?.body);
     if (entry.agent.archivedAt) throw new ApiError("agent_not_runnable", `The agent ${id} is archived: unarchive it to run it.`, { details: { archived_at: new Date(entry.agent.archivedAt).toISOString() } });
     return entry;
   }
@@ -3871,6 +3879,7 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
    *  run holds its computer (hold: true): kept from running by its model alone, it is not refused, and the refusal is
    *  returned for its launch, its start to answer it (computer-held.ts). */
   async function runnable(revision: Revision, place: Place, { capped = false, price = decisionPrice, carried = [], held = false, agent }: { capped?: boolean; price?: (model: string) => Promise<unknown>; carried?: readonly string[]; held?: boolean; agent?: string } = {}): Promise<HeldRefusal | undefined> {
+    assertSourceDeployed(revision.body);
     if (cliLearningOf(revision.body)) throw new ApiError("agent_not_runnable", "Continue in the original CLI session; this connection records learning without launching its tools.");
     if (sdkOf(revision.body)) throw new ApiError("agent_not_runnable", "This agent runs in its backend SDK. Call its SDK wrapper to start a task; AgentRun does not launch its tools or credentials.");
     const native = nativeOf(revision.body);
@@ -5860,7 +5869,7 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
       await broker.authenticate(connectorId, String(req.headers.authorization).slice(7));
       return send(res, 200, await broker.revoke(connectorId));
     }
-    if (["importRemoteTarget", "importRemoteHistory", "pollRemoteConnector", "remoteCommandEvents", "completeRemoteCommand", "grantSourceSync", "publishSourceSync", "sourceSyncFailure"].includes(found.name)) {
+    if (["importRemoteTarget", "importRemoteHistory", "pollRemoteConnector", "remoteCommandEvents", "completeRemoteCommand", "grantSourceSync", "checkSourceSync", "publishSourceSync", "sourceSyncFailure"].includes(found.name)) {
       const parts = found.pattern.exec(path)!;
       const connectorId = decodeURIComponent(parts[1]!);
       const broker = new RemoteConnectors(store);
@@ -5871,7 +5880,7 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
       const body = await bodyOf(req, limit);
       if (found.name === "importRemoteTarget") return send(res, 200, await broker.importTarget(connectorId, body, cliAdoptionResolver(store, new CliLearningConnections(store, sdkSecret))));
       if (found.name === "importRemoteHistory") return send(res, 200, await broker.importHistory(connectorId, decodeURIComponent(parts[2]!), body, [...tokens.map((entry) => entry.token),String(req.headers.authorization??"").replace(/^Bearer /,"")]));
-      if (["grantSourceSync", "publishSourceSync", "sourceSyncFailure"].includes(found.name)) {
+      if (["grantSourceSync", "checkSourceSync", "publishSourceSync", "sourceSyncFailure"].includes(found.name)) {
         const targetId = decodeURIComponent(parts[2]!), target = await broker.syncAuthority(connectorId, targetId);
         const scoped = sources.forConnector(broker, connectorId, targetId);
         if (found.name === "grantSourceSync") {
@@ -5885,8 +5894,13 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
           });
           return send(res, 200, granted);
         }
-        const allowed = found.name === "publishSourceSync" ? ["generation", "sequence", "snapshot"] : ["generation", "sequence", "code"];
+        const allowed = ["publishSourceSync", "checkSourceSync"].includes(found.name) ? ["generation", "sequence", "snapshot"] : ["generation", "sequence", "code"];
         if (Object.keys(body).some(key => !allowed.includes(key)) || typeof body.generation !== "string" || !Number.isSafeInteger(body.sequence) || Number(body.sequence) < 0) throw new ApiError("input_invalid", "Supply the current sync generation and a non-negative sequence.");
+        if (found.name === "checkSourceSync") {
+          if (typeof body.snapshot !== "string" || !/^[a-f0-9]{64}$/.test(body.snapshot)) throw new ApiError("input_invalid", "Name the reviewed snapshot digest before staging its setup.");
+          await scoped.checkPublish(target.agentId, { generation: body.generation, sequence: Number(body.sequence), snapshot: body.snapshot });
+          return send(res, 200, { accepted: true });
+        }
         if (found.name === "sourceSyncFailure") {
           if (typeof body.code !== "string" || !Object.hasOwn(SOURCE_FAILURES, body.code)) throw new ApiError("input_invalid", "Choose a supported source failure code.");
           return send(res, 200, await agentWrite(target.agentId, () => scoped.failed(target.agentId, { generation: body.generation as string, sequence: Number(body.sequence), code: body.code as SourceFailureCode })));
@@ -6020,6 +6034,32 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
         return send(res, 200, await new Observations(store, Date.now, new ObservationLearning(store, new CliLearningConnections(store, sdkSecret), learning !== "off")).snapshot(days, url.searchParams.get("session_id") ?? undefined));
       }
       case "getSourceSync": return send(res, 200, await sources.status(id));
+      case "validateSourceSetup": {
+        if (!byOwnerSession(req) && !tokenUsed.has(req)) throw new ApiError("forbidden", "Only the owner or server API token can validate a setup for external storage.");
+        await needAgent(id);
+        const body = await bodyOf(req, SOURCE_BODY_BYTES);
+        if (Object.keys(body).length !== 1 || !isObject(body.snapshot) || body.snapshot.scope !== "setup" || body.snapshot.complete !== true)
+          throw new ApiError("input_invalid", "Supply one complete setup-scoped snapshot.");
+        try { validateSourceSnapshot(body.snapshot as unknown as SourceSnapshot); }
+        catch (error) {
+          if (error instanceof SnapshotError) throw new ApiError("input_invalid", error.message);
+          throw error;
+        }
+        return send(res, 200, { digest: body.snapshot.digest, scope: "setup", complete: true });
+      }
+      case "restoreSourceSetup": {
+        if (!byOwnerSession(req) && (!tokenUsed.has(req) || byConsoleSession(req)))
+          throw new ApiError("forbidden", "Only the owner or operator token can restore an accepted setup cache.");
+        const body = await bodyOf(req, SOURCE_BODY_BYTES);
+        if (Object.keys(body).length !== 1 || !isObject(body.snapshot))
+          throw new ApiError("input_invalid", "Supply one complete accepted setup snapshot.");
+        try {
+          return send(res, 200, await agentWrite(id, () => sources.sync.restore(id, body.snapshot as unknown as SourceSnapshot)));
+        } catch (error) {
+          if (error instanceof SnapshotError) throw new ApiError("input_invalid", error.message);
+          throw error;
+        }
+      }
       case "reviewSourceProject": {
         const body = await bodyOf(req), entry = await needAgent(id);
         if (!sourceSyncOf(entry.revision?.body)) throw new ApiError("input_invalid", "This agent has no moved project to review.");
@@ -6036,9 +6076,10 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
       }
       case "moveSourceAgent": {
         const body = await bodyOf(req);
-        if (Object.keys(body).length) throw new ApiError("input_invalid", "Move takes an empty object and uses the latest complete synchronized setup.");
+        if (Object.keys(body).some(key => key !== "snapshot") || body.snapshot !== undefined && (typeof body.snapshot !== "string" || !/^[a-f0-9]{64}$/.test(body.snapshot)))
+          throw new ApiError("input_invalid", "Move accepts the SHA-256 snapshot digest of the synchronized setup you reviewed.");
         try {
-          const entry = await agentWrite(id, () => sources.sync.move(id));
+          const entry = await agentWrite(id, () => sources.sync.move(id, typeof body.snapshot === "string" ? { snapshot: body.snapshot } : undefined));
           return send(res, 200, { agent: agentView(entry, linkOrigin(req), await agentExtra(entry)), source: await sources.status(id) });
         } catch (error) {
           if (error instanceof SourcePreparationError || error instanceof SnapshotError) throw new ApiError("agent_not_runnable", error.message);
@@ -6220,6 +6261,8 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
           if (typeof revision !== "string" || !ID.test(revision)) throw invalid([{ field: "revision", reason: revision === undefined ? "missing" : "wrong_type", message: "revision is a revision id of this agent" }]);
           const candidate = await agents.revision(id, revision);
           if (!candidate) throw invalid([{ field: "revision", reason: "not_an_option", message: `${revision} is not a revision of the agent ${id}` }]);
+          assertSourceDeployed(entry.revision?.body);
+          assertSourceDeployed(candidate.revision.body);
           if (sourceSyncOf(candidate.revision.body)?.id !== sourceSyncOf(entry.revision?.body)?.id) throw new ApiError("input_invalid", "A revision restore cannot change this agent’s source ownership. Keep a revision from after Move.");
           if (stable(cliLearningOf(candidate.revision.body)) !== stable(cliLearningOf(entry.revision?.body))) throw new ApiError("input_invalid", "A revision restore cannot change the enrolled CLI learning connection.");
           if (stable(nativeOf(candidate.revision.body)) !== stable(nativeOf(entry.revision?.body))) throw new ApiError("input_invalid", "This revision changes the native connection. Reconnect or verify through the native connection controls; ordinary revision restore cannot change its source or connection state.");

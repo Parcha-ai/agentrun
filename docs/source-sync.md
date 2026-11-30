@@ -63,8 +63,11 @@ the previous managed revision; new source changes cannot change the version name
 
 ## Current compatibility
 
-The source snapshot reader supports Linux. Its native capability evidence currently covers Codex 0.171.0 and
-Claude Code 2.1.322 with explicit supported configurations. Account-provided tools, plugins, default catalogs and
+The source snapshot reader supports Linux and macOS; macOS requires Python 3 for descriptor-relative file reads.
+Its native capability evidence currently covers Codex 0.171.0, Claude Code 2.1.322 and Pi 1.5.2 with explicit supported
+configurations. Pi captures project instructions, trusted settings, authored skills and assets, its exact model and
+thinking level, and supported native tools. Custom extensions/packages/models, prompt replacements and unsupported
+resource or permission settings remain blockers. Account-provided tools, plugins, default catalogs and
 permission behavior without a verified managed equivalent produce named prerequisites. Default native setups can
 therefore sync successfully while Move still needs attention.
 

@@ -139,6 +139,7 @@ Move the same agent to server-managed execution from its complete synchronized s
 
 Route: `POST /agents/{agent_id}/source/move`.
 
+- `--snapshot STRING` (string): When supplied, Move refuses unless this reviewed snapshot is still current.
 - `--body JSON|@FILE|-` (application/json, required): The whole body: inline, from a file or from stdin. The flags above win over a JSON body's fields.
 - `--body-type TYPE` (string): The body's type, one of application/json; any other than JSON is sent as given.
 
@@ -156,6 +157,15 @@ Route: `POST /agents/{agent_id}/source/resolve`.
 
 - `--revision STRING` (string, required)
 - `--snapshot STRING` (string, required)
+- `--body JSON|@FILE|-` (application/json, required): The whole body: inline, from a file or from stdin. The flags above win over a JSON body's fields.
+- `--body-type TYPE` (string): The body's type, one of application/json; any other than JSON is sent as given.
+
+### `agentrun agents restore-source-setup AGENT_ID`
+
+Restore only an exact accepted setup cache without changing agent or project state.
+
+Route: `POST /agents/{agent_id}/source/restore`.
+
 - `--body JSON|@FILE|-` (application/json, required): The whole body: inline, from a file or from stdin. The flags above win over a JSON body's fields.
 - `--body-type TYPE` (string): The body's type, one of application/json; any other than JSON is sent as given.
 
@@ -204,6 +214,15 @@ Replace the agent's definition.
 Route: `PUT /agents/{agent_id}/definition`.
 
 - `--if-match STRING` (string): The home's current ETag (`homeRevision`), as `GET /agents/{agent_id}` returned it. Required with the contract's body; this server's own body (`{definition, skills?, note?}`) may leave it out.
+- `--body JSON|@FILE|-` (application/json, required): The whole body: inline, from a file or from stdin. The flags above win over a JSON body's fields.
+- `--body-type TYPE` (string): The body's type, one of application/json; any other than JSON is sent as given.
+
+### `agentrun agents validate-source-setup AGENT_ID`
+
+Validate complete setup bytes without storing, publishing or moving the agent.
+
+Route: `POST /agents/{agent_id}/source/validate`.
+
 - `--body JSON|@FILE|-` (application/json, required): The whole body: inline, from a file or from stdin. The flags above win over a JSON body's fields.
 - `--body-type TYPE` (string): The body's type, one of application/json; any other than JSON is sent as given.
 
@@ -310,6 +329,18 @@ Route: `POST /cli-learning/connections/{connection_id}/runs`.
 
 ## connectors
 
+### `agentrun connectors check-source-sync CONNECTOR_ID TARGET_ID`
+
+Check upload authority and replay identity without publishing or changing its grant.
+
+Route: `POST /connectors/{connector_id}/targets/{target_id}/sync/check`.
+
+- `--generation STRING` (string, required)
+- `--sequence INTEGER` (integer, required)
+- `--snapshot STRING` (string, required)
+- `--body JSON|@FILE|-` (application/json, required): The whole body: inline, from a file or from stdin. The flags above win over a JSON body's fields.
+- `--body-type TYPE` (string): The body's type, one of application/json; any other than JSON is sent as given.
+
 ### `agentrun connectors complete-remote-command CONNECTOR_ID COMMAND_ID`
 
 Complete a source command once under its valid lease.
@@ -352,7 +383,7 @@ Route: `POST /connectors/{connector_id}/targets/{target_id}/history`.
 
 ### `agentrun connectors import-remote-target CONNECTOR_ID`
 
-Import an explicitly selected source-native agent reference.
+Import a selected source reference or reserve a setup-only deployment without native execution.
 
 Route: `POST /connectors/{connector_id}/import`.
 

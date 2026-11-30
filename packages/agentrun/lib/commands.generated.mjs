@@ -480,7 +480,14 @@ export const COMMANDS = [
     "multiSegment": [],
     "query": [],
     "headers": [],
-    "bodyFlags": [],
+    "bodyFlags": [
+      {
+        "name": "snapshot",
+        "type": "string",
+        "required": false,
+        "description": "When supplied, Move refuses unless this reviewed snapshot is still current."
+      }
+    ],
     "hasBody": true,
     "bodyRequired": true,
     "bodyTypes": [
@@ -548,6 +555,30 @@ export const COMMANDS = [
     "secretBody": false,
     "raw": false,
     "summary": "Use an explicitly reviewed source snapshot while retaining the prior managed revision in history"
+  },
+  {
+    "command": [
+      "agents",
+      "restore-source-setup"
+    ],
+    "operationId": "restoreSourceSetup",
+    "method": "POST",
+    "path": "/agents/{agent_id}/source/restore",
+    "pathParams": [
+      "agent_id"
+    ],
+    "multiSegment": [],
+    "query": [],
+    "headers": [],
+    "bodyFlags": [],
+    "hasBody": true,
+    "bodyRequired": true,
+    "bodyTypes": [
+      "application/json"
+    ],
+    "secretBody": false,
+    "raw": false,
+    "summary": "Restore only an exact accepted setup cache without changing agent or project state"
   },
   {
     "command": [
@@ -722,6 +753,30 @@ export const COMMANDS = [
     "secretBody": false,
     "raw": false,
     "summary": "Replace the agent's definition"
+  },
+  {
+    "command": [
+      "agents",
+      "validate-source-setup"
+    ],
+    "operationId": "validateSourceSetup",
+    "method": "POST",
+    "path": "/agents/{agent_id}/source/validate",
+    "pathParams": [
+      "agent_id"
+    ],
+    "multiSegment": [],
+    "query": [],
+    "headers": [],
+    "bodyFlags": [],
+    "hasBody": true,
+    "bodyRequired": true,
+    "bodyTypes": [
+      "application/json"
+    ],
+    "secretBody": false,
+    "raw": false,
+    "summary": "Validate complete setup bytes without storing, publishing or moving the agent"
   },
   {
     "command": [
@@ -1095,6 +1150,50 @@ export const COMMANDS = [
   {
     "command": [
       "connectors",
+      "check-source-sync"
+    ],
+    "operationId": "checkSourceSync",
+    "method": "POST",
+    "path": "/connectors/{connector_id}/targets/{target_id}/sync/check",
+    "pathParams": [
+      "connector_id",
+      "target_id"
+    ],
+    "multiSegment": [],
+    "query": [],
+    "headers": [],
+    "bodyFlags": [
+      {
+        "name": "generation",
+        "type": "string",
+        "required": true,
+        "description": ""
+      },
+      {
+        "name": "sequence",
+        "type": "integer",
+        "required": true,
+        "description": ""
+      },
+      {
+        "name": "snapshot",
+        "type": "string",
+        "required": true,
+        "description": ""
+      }
+    ],
+    "hasBody": true,
+    "bodyRequired": true,
+    "bodyTypes": [
+      "application/json"
+    ],
+    "secretBody": false,
+    "raw": false,
+    "summary": "Check upload authority and replay identity without publishing or changing its grant"
+  },
+  {
+    "command": [
+      "connectors",
       "complete-remote-command"
     ],
     "operationId": "completeRemoteCommand",
@@ -1256,7 +1355,7 @@ export const COMMANDS = [
     ],
     "secretBody": false,
     "raw": false,
-    "summary": "Import an explicitly selected source-native agent reference"
+    "summary": "Import a selected source reference or reserve a setup-only deployment without native execution"
   },
   {
     "command": [

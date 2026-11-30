@@ -1369,7 +1369,7 @@ passes the binding's conformance cases (below) needs no change here.
   (`aws-us-east-1`, `aws-us-west-2`, `aws-eu-west-1` and `gcp-us-central1`, the regions Archil's SDK names; `GET` lists
   them in `regions`), the S3 URL is the region's (`https://s3.green.us-east-1.aws.prod.archil.com` for `aws-us-east-1`)
   and `s3Url` may be left out; one given is used instead, and `GET` says which in `s3UrlFrom`. Any other region needs
-  its `s3Url`;
+  its `s3Url`. Control and object requests use the process’s installed HTTP proxy and TLS trust. Credentials stay limited to the configured endpoints, redirects are refused, and an exec with a lost answer is not submitted again;
   `DELETE` turns it off. The default exec image is Docker's `buildpack-deps:trixie-scm` pinned by digest (git 2.47),
   because Archil's own has git 2.34 and a read-only bash policy runs git only at 2.43 or later. An image you name needs
   git 2.43 for that too, and GNU coreutils and perl, as Debian-family images have. A Modal, E2B or Agent37 sandbox
@@ -6428,6 +6428,19 @@ Only a token configured when the server starts has this delegated authority. Kee
 the backend, never in an agent's environment, tools or browser. Console cookies, API keys,
 connector credentials and run credentials cannot answer. Without this opt-in, the owner's
 password session remains the only way to answer approvals.
+
+
+A source-aware host may restore an absent immutable setup cache through
+`POST /v2/agents/:id/source/restore` with `{ snapshot }` when
+`capabilities.source_deployment.setup_restore` is `1`. This requires an owner password session or
+configured operator token, and exactly the complete setup snapshot already accepted for that agent.
+For a moved agent, both the source snapshot and current managed project must match. The response is
+`{ digest, scope: "setup", restored: true }` only after verified storage readback and unchanged source
+metadata checks. An existing identical cache is idempotent; corrupt or unavailable retained storage
+is refused. Restoration changes no source grant, cursor, revision, activation, working files or project
+review receipt. A missing unpinned cache reports `snapshot_missing`; pinned run storage and pending or
+removing disks keep their prerequisite refusals. Hosts must recover from their own verified artifact
+store, not recapture or substitute source bytes as part of a status read.
 
 Cache reads verify each blob’s exact length and SHA-256 using a bounded read. Blob verification and
 transfer use at most 32 concurrent operations; every started operation settles before return. All

@@ -3,6 +3,8 @@ import { createHash } from "node:crypto";
 import { test } from "node:test";
 import { sourceSnapshotDigest } from "../dist/native/source-snapshot-types.js";
 import { prepareSource } from "../dist/source-sync/prepare.js";
+import { sourcePolicy } from "../dist/source-sync/destination.js";
+import { seedEntries } from "../dist/source-sync/snapshots.js";
 
 const sign = value => ({ ...value, digest: sourceSnapshotDigest(value) });
 function snapshot() {

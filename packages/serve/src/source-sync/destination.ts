@@ -134,6 +134,7 @@ export function sourcePolicy(snapshot: SourceSnapshot, boxes: readonly BoxOffer[
   if (!box) return refused("execution_environment", "Set up an AgentRun sandbox with the network access this source requires.");
   const names = [...tools].sort();
   return { source: policy, tools: names, approvals: "ask" as const, place: { mode: "sandbox", box: box.id } as Place,
+    computer: { kind: "sandbox" as const, provider: box.id },
     toolSettings: Object.fromEntries([...names, ...external].map(name => [NEW_AGENT_TOOLS.includes(name) ? "bash" : name, { permission: external.includes(name) ? externalPermission : NEW_AGENT_TOOLS.includes(name) ? shellPermission : "allow" }])) };
 }
 
