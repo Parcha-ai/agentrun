@@ -639,7 +639,9 @@ waited for a busy disk keeps the time the store gave it; the runner still stops 
 On Postgres it counts from when it asked. On SQLite a renew runs on a connection of its own, so it never waits behind
 the writes queued on the runner's. A claim's deadline that fires late (the runner's process was held: a stalled disk, a
 long pause) renews the claim once before giving it up: the renew is fenced on the claim's epoch and runner, so another
-runner that claimed the run meanwhile always wins, and the runner's own poll never claims a run it still holds. A renew
+runner that claimed the run meanwhile always wins, and the runner's own poll never claims a run it still holds. A
+commit on its way when the deadline fired, refused on the lease that ran out, is written under the claim the renew
+keeps. A renew
 the store never answers in time (on SQLite, 8 s from its call, its connection's open included) still loses the run. Once the
 claim lapses another runner claims the run and resumes it from its journal. A run's own computer doesn't survive a
 runner loss, a crash, a server stop or a park (the claim that resumes the run starts a new one, and says so on the
