@@ -4,7 +4,7 @@ kind: breaking
 ---
 Operators can enable environment-backed per-run Composio provisioning on the full server while retaining source deployment. The API token can save only the fixed environment-key reference and per-run mode, with existing toolkit, action, price and auth-config validation. Owner-owned rows and secrets remain protected. Token-owned per-run connectors verify each supplied account belongs to its user and is active before runs or follow-ups, including after provisioning is disabled.
 
-Accounts-off servers can explicitly delegate individual tool approval decisions to a trusted backend with `AGENTRUN_HOST_APPROVALS=1`; configured operator tokens can answer each parked call once, while console cookies, API keys and run credentials retain no approval authority.
+Accounts-off servers can explicitly delegate individual tool approval decisions to a trusted backend with `AGENTRUN_HOST_APPROVALS=1`; configured operator tokens can answer each parked call once, while console cookies, API keys and run credentials retain no approval authority. Workspace-required tokens answer only their named workspace's runs, and the workspace capability advertises the route only while delegation is enabled.
 
 Destinations advertise agent-only setup support in the versioned source-deployment capability. Legacy project
 snapshots and journals require an explicit migration and cannot be replayed by the agent-only CLI. Pending imports cannot run or be edited until
@@ -18,7 +18,11 @@ Saved MCP server responses include an opaque `endpoint_fingerprint` without reve
 
 MCP and OAuth requests honor the installed outbound proxy while retaining their checked destination IP, original TLS hostname and private-network guards. CONNECT carries a proxy-only logical hostname that AgentRun's egress proxy validates against its allowlist and complete DNS answer before dialing the exact requested IP. A failed local DNS lookup can request a bounded complete answer from the selected proxy without opening a destination connection; both sides check every address before pinned CONNECT. Proxy refusal, changed DNS, malformed replies and cancellation fail closed without redirects, direct fallback or credential forwarding.
 
+Proxy resolution records one decision for each success, refusal or cancellation, including checked addresses when available. Logs omit request paths, headers and malformed target text.
+
 Discover and capture portable Claude Code, Codex and Pi setups through the public `deployment-source` export. Setup snapshots retain exact instructions, distinct skill identities and assets, model and reasoning settings, native policy evidence and explicit exclusions without copying application files or source credentials. Bounded POSIX file reads verify granted roots and refuse symlink escapes, concurrent changes and incomplete captures. Move refuses a destination that cannot preserve the captured reasoning setting exactly.
+
+Capture retains a Codex skill whose declared name differs from its discovered folder, and resolves default profile directory aliases within the verified source roots before discovery. Missing skills and links outside those roots remain blockers.
 
 Preserve imported Pi models, tool permissions and reasoning settings through ordinary destination preparation. Verified source-owned Codex runs retain the exact native reasoning effort, including max and ultra; ordinary hosted runs retain their existing adapter ceiling and public thinking choices. Unsupported models and reasoning settings remain explicit preparation blockers.
 
@@ -33,3 +37,5 @@ Immutable setup caches verify and transfer blobs with bounded concurrent I/O. Ev
 Setup-only synced computers stage file bytes and exact mode metadata without requiring storage-side execution. The first attached computer verifies the complete authored file inventory, bytes and physical modes before a claim-fenced proof permits native execution. Later claims retain their own edits without resetting the setup. Direct mounts and complete Git projects keep their verified preparation requirements.
 
 Isolated run processes ask their trusted runner to verify the private placement receipt for its captured claim. The runner checks the live claim and lease before and after verification, returning only the placement result while storage credentials remain on the host.
+
+Staged setup verification completes before repository checkout, which uses only a fresh synced computer. Read-only preparation refusals release their placement ownership before destination writes begin; uncertain dispatched writes remain held. Archil SDK transport deadlines cover response bodies, honor the caller's cancellation, and never repeat an uncertain execution request.

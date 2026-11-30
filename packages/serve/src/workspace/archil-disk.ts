@@ -153,6 +153,8 @@ export type ArchilDiskOptions = {
   readonly baseUrl?: string;
   /** How long one try of a ranged read may take (default 60 s). */
   readonly readTimeoutMs?: number;
+  /** Ends pending transport waits; a dispatched mutation may still have an unknown outcome. */
+  readonly signal?: AbortSignal;
 };
 
 const LOOPBACK = /^(?:127\.\d+\.\d+\.\d+|localhost|\[::1\])$/; // key-gate: loopback-rule names loopback hosts to allow plain http only to them, in tests
@@ -283,7 +285,7 @@ class SdkArchilDisk implements ArchilDisk {
     if (this.#ready !== undefined && this.#readyKey === apiKey) return this.#ready;
     const ready = (async () => {
       const { region, baseUrl } = this.#options;
-      const client = archilClient({ apiKey, region, s3BaseUrl: this.#s3, ...(baseUrl === undefined ? {} : { baseUrl }) });
+      const client = archilClient({ apiKey, region, s3BaseUrl: this.#s3, ...(this.#options.signal ? { signal: this.#options.signal } : {}), ...(baseUrl === undefined ? {} : { baseUrl }) });
       const disk = await client.disks.get(this.id).catch((error: unknown) => {
         if ((error as { status?: unknown } | null)?.status !== 404) throw error;
         throw new ArchilDiskMissing(this.id, region, String((error as Error)?.message ?? error), { cause: error });
@@ -334,7 +336,7 @@ class SdkArchilDisk implements ArchilDisk {
       let response: Response;
       try {
         // No redirect is followed: the key would go with it.
-        response = await fetch(url, { method: "GET", headers, redirect: "error", signal: AbortSignal.timeout(this.#options.readTimeoutMs ?? READ_TIMEOUT_MS) });
+        response = await fetch(url, { method: "GET", headers, redirect: "error", signal: AbortSignal.any([AbortSignal.timeout(this.#options.readTimeoutMs ?? READ_TIMEOUT_MS), ...(this.#options.signal ? [this.#options.signal] : [])]) });
       } catch (error) {
         const redirected = redirectOf(error);
         if (redirected !== undefined) throw new Error(`the Archil S3 endpoint answered a ranged read with a redirect, which is not followed: ${redirected}`);
@@ -376,7 +378,7 @@ class SdkArchilDisk implements ArchilDisk {
   async #conditional(url: string, method: "PUT" | "POST", body: Uint8Array<ArrayBuffer> | string, contentType: string): Promise<Response> {
     const headers = { Authorization: `Bearer ${await this.#key()}`, "Content-Type": contentType, "If-None-Match": "*" };
     try {
-      return await fetch(url, { method, headers, body, redirect: "error", signal: AbortSignal.timeout(WRITE_TIMEOUT_MS) });
+      return await fetch(url, { method, headers, body, redirect: "error", signal: AbortSignal.any([AbortSignal.timeout(WRITE_TIMEOUT_MS), ...(this.#options.signal ? [this.#options.signal] : [])]) });
     } catch (error) {
       const redirected = redirectOf(error);
       if (redirected !== undefined) throw new RedirectRefused(`the Archil S3 endpoint answered a create with a redirect, which is not followed: ${redirected}`);
