@@ -48,6 +48,8 @@ __all__ = [
     "BindSourceToolResponse",
     "BindSourceToolResponseBlockersItem",
     "BindSourceToolResponseConnection",
+    "BindSourceToolResponseExclusionsItem1",
+    "BindSourceToolResponseExclusionsItem2",
     "BindSourceToolResponseProjectIssuesItem1",
     "BindSourceToolResponseProjectIssuesItem2",
     "BindSourceToolResponseToolConnectionsItem",
@@ -79,6 +81,7 @@ __all__ = [
     "CapabilitiesResource",
     "CapabilitiesSecrets",
     "CapabilitiesServer",
+    "CapabilitiesSourceDeployment",
     "CapabilitiesStoreSchema",
     "CapabilitiesSwitchesValue",
     "CapabilitiesToolsItem",
@@ -88,6 +91,8 @@ __all__ = [
     "CapabilitiesWorkflows",
     "CapabilitiesWorkflowsDecisions",
     "CapabilitiesWorkflowsDecisionsProvidersItem",
+    "CheckSourceSyncBody",
+    "CheckSourceSyncResponse",
     "CliLearningEventsBody",
     "CliLearningEventsBodyEventsItem1",
     "CliLearningEventsBodyEventsItem2",
@@ -543,6 +548,8 @@ __all__ = [
     "GetSourceSyncResponse",
     "GetSourceSyncResponseBlockersItem",
     "GetSourceSyncResponseConnection",
+    "GetSourceSyncResponseExclusionsItem1",
+    "GetSourceSyncResponseExclusionsItem2",
     "GetSourceSyncResponseProjectIssuesItem1",
     "GetSourceSyncResponseProjectIssuesItem2",
     "GetSourceSyncResponseToolConnectionsItem",
@@ -667,6 +674,11 @@ __all__ = [
     "ImportRemoteHistoryResponse",
     "ImportRemoteHistoryResponseRunsItem",
     "ImportRemoteTargetBody",
+    "ImportRemoteTargetBody2",
+    "ImportRemoteTargetBody2Target",
+    "ImportRemoteTargetBody2TargetCapabilities",
+    "ImportRemoteTargetBody2TargetConfigurationItem",
+    "ImportRemoteTargetBody2TargetSelector",
     "ImportRemoteTargetBodyCliAdoption",
     "ImportRemoteTargetBodyTarget",
     "ImportRemoteTargetBodyTargetCapabilities",
@@ -674,6 +686,11 @@ __all__ = [
     "ImportRemoteTargetBodyTargetRemote",
     "ImportRemoteTargetBodyTargetSelector",
     "ImportRemoteTargetResponse",
+    "ImportRemoteTargetResponse2",
+    "ImportRemoteTargetResponse2Target",
+    "ImportRemoteTargetResponse2TargetCapabilities",
+    "ImportRemoteTargetResponse2TargetConfigurationItem",
+    "ImportRemoteTargetResponse2TargetSelector",
     "ImportRemoteTargetResponseNative",
     "ImportRemoteTargetResponseNativeCapabilities",
     "ImportRemoteTargetResponseNativeConfigurationItem",
@@ -914,6 +931,8 @@ __all__ = [
     "MoveSourceAgentResponseSource",
     "MoveSourceAgentResponseSourceBlockersItem",
     "MoveSourceAgentResponseSourceConnection",
+    "MoveSourceAgentResponseSourceExclusionsItem1",
+    "MoveSourceAgentResponseSourceExclusionsItem2",
     "MoveSourceAgentResponseSourceProjectIssuesItem1",
     "MoveSourceAgentResponseSourceProjectIssuesItem2",
     "MoveSourceAgentResponseSourceToolConnectionsItem",
@@ -1018,11 +1037,15 @@ __all__ = [
     "ResolveSourceSyncResponseSource",
     "ResolveSourceSyncResponseSourceBlockersItem",
     "ResolveSourceSyncResponseSourceConnection",
+    "ResolveSourceSyncResponseSourceExclusionsItem1",
+    "ResolveSourceSyncResponseSourceExclusionsItem2",
     "ResolveSourceSyncResponseSourceProjectIssuesItem1",
     "ResolveSourceSyncResponseSourceProjectIssuesItem2",
     "ResolveSourceSyncResponseSourceToolConnectionsItem",
     "ResolveSourceSyncResponseSourceToolConnectionsItemCandidatesItem",
     "Resources",
+    "RestoreSourceSetupBody",
+    "RestoreSourceSetupResponse",
     "RestoreSuggestionResponse",
     "RestoreSuggestionResponseAgent",
     "RestoreSuggestionResponseAgentInputsItem",
@@ -1040,6 +1063,8 @@ __all__ = [
     "ReviewSourceProjectResponse",
     "ReviewSourceProjectResponseBlockersItem",
     "ReviewSourceProjectResponseConnection",
+    "ReviewSourceProjectResponseExclusionsItem1",
+    "ReviewSourceProjectResponseExclusionsItem2",
     "ReviewSourceProjectResponseProjectIssuesItem1",
     "ReviewSourceProjectResponseProjectIssuesItem2",
     "ReviewSourceProjectResponseToolConnectionsItem",
@@ -1217,6 +1242,8 @@ __all__ = [
     "SetSourceSyncResponse",
     "SetSourceSyncResponseBlockersItem",
     "SetSourceSyncResponseConnection",
+    "SetSourceSyncResponseExclusionsItem1",
+    "SetSourceSyncResponseExclusionsItem2",
     "SetSourceSyncResponseProjectIssuesItem1",
     "SetSourceSyncResponseProjectIssuesItem2",
     "SetSourceSyncResponseToolConnectionsItem",
@@ -1389,6 +1416,8 @@ __all__ = [
     "UsageAccount",
     "UsageLine",
     "Usd",
+    "ValidateSourceSetupBody",
+    "ValidateSourceSetupResponse",
     "ValidateWorkflowBody",
     "ValidateWorkflowResponse",
     "ValidateWorkflowResponseIssuesItem",
@@ -1422,7 +1451,10 @@ class _BindSourceToolResponseRequired(TypedDict):
 class BindSourceToolResponse(_BindSourceToolResponseRequired, total=False):
     project_issues: list[BindSourceToolResponseProjectIssuesItem1 | BindSourceToolResponseProjectIssuesItem2]
     snapshot: str
+    scope: Literal["setup", "project"]
+    exclusions: list[BindSourceToolResponseExclusionsItem1 | BindSourceToolResponseExclusionsItem2]
     current_snapshot: str
+    current_project: str
     connection: BindSourceToolResponseConnection
     files: int
     bytes: int
@@ -1459,6 +1491,17 @@ class _BindSourceToolResponseBlockersItemRequired(TypedDict):
 
 class BindSourceToolResponseBlockersItem(_BindSourceToolResponseBlockersItemRequired, total=False):
     path: str
+
+
+class BindSourceToolResponseExclusionsItem1(TypedDict):
+    kind: Literal["native", "tool"]
+    name: str
+
+
+class BindSourceToolResponseExclusionsItem2(TypedDict):
+    kind: Literal["skill"]
+    name: str
+    source: str
 
 
 class BindSourceToolResponseConnection(TypedDict):
@@ -2728,7 +2771,10 @@ class _GetSourceSyncResponseRequired(TypedDict):
 class GetSourceSyncResponse(_GetSourceSyncResponseRequired, total=False):
     project_issues: list[GetSourceSyncResponseProjectIssuesItem1 | GetSourceSyncResponseProjectIssuesItem2]
     snapshot: str
+    scope: Literal["setup", "project"]
+    exclusions: list[GetSourceSyncResponseExclusionsItem1 | GetSourceSyncResponseExclusionsItem2]
     current_snapshot: str
+    current_project: str
     connection: GetSourceSyncResponseConnection
     files: int
     bytes: int
@@ -2765,6 +2811,17 @@ class _GetSourceSyncResponseBlockersItemRequired(TypedDict):
 
 class GetSourceSyncResponseBlockersItem(_GetSourceSyncResponseBlockersItemRequired, total=False):
     path: str
+
+
+class GetSourceSyncResponseExclusionsItem1(TypedDict):
+    kind: Literal["native", "tool"]
+    name: str
+
+
+class GetSourceSyncResponseExclusionsItem2(TypedDict):
+    kind: Literal["skill"]
+    name: str
+    source: str
 
 
 class GetSourceSyncResponseConnection(TypedDict):
@@ -3229,7 +3286,8 @@ class ListLearningPromotionsResponseServingItemChampionCheckTurnsDisagreementsIt
     value: str
 
 
-MoveSourceAgentBody: TypeAlias = "dict[str, Any]"
+class MoveSourceAgentBody(TypedDict, total=False):
+    snapshot: str
 
 
 class MoveSourceAgentResponse(TypedDict):
@@ -3247,7 +3305,10 @@ class _MoveSourceAgentResponseSourceRequired(TypedDict):
 class MoveSourceAgentResponseSource(_MoveSourceAgentResponseSourceRequired, total=False):
     project_issues: list[MoveSourceAgentResponseSourceProjectIssuesItem1 | MoveSourceAgentResponseSourceProjectIssuesItem2]
     snapshot: str
+    scope: Literal["setup", "project"]
+    exclusions: list[MoveSourceAgentResponseSourceExclusionsItem1 | MoveSourceAgentResponseSourceExclusionsItem2]
     current_snapshot: str
+    current_project: str
     connection: MoveSourceAgentResponseSourceConnection
     files: int
     bytes: int
@@ -3284,6 +3345,17 @@ class _MoveSourceAgentResponseSourceBlockersItemRequired(TypedDict):
 
 class MoveSourceAgentResponseSourceBlockersItem(_MoveSourceAgentResponseSourceBlockersItemRequired, total=False):
     path: str
+
+
+class MoveSourceAgentResponseSourceExclusionsItem1(TypedDict):
+    kind: Literal["native", "tool"]
+    name: str
+
+
+class MoveSourceAgentResponseSourceExclusionsItem2(TypedDict):
+    kind: Literal["skill"]
+    name: str
+    source: str
 
 
 class MoveSourceAgentResponseSourceConnection(TypedDict):
@@ -3356,7 +3428,10 @@ class _ResolveSourceSyncResponseSourceRequired(TypedDict):
 class ResolveSourceSyncResponseSource(_ResolveSourceSyncResponseSourceRequired, total=False):
     project_issues: list[ResolveSourceSyncResponseSourceProjectIssuesItem1 | ResolveSourceSyncResponseSourceProjectIssuesItem2]
     snapshot: str
+    scope: Literal["setup", "project"]
+    exclusions: list[ResolveSourceSyncResponseSourceExclusionsItem1 | ResolveSourceSyncResponseSourceExclusionsItem2]
     current_snapshot: str
+    current_project: str
     connection: ResolveSourceSyncResponseSourceConnection
     files: int
     bytes: int
@@ -3395,6 +3470,17 @@ class ResolveSourceSyncResponseSourceBlockersItem(_ResolveSourceSyncResponseSour
     path: str
 
 
+class ResolveSourceSyncResponseSourceExclusionsItem1(TypedDict):
+    kind: Literal["native", "tool"]
+    name: str
+
+
+class ResolveSourceSyncResponseSourceExclusionsItem2(TypedDict):
+    kind: Literal["skill"]
+    name: str
+    source: str
+
+
 class ResolveSourceSyncResponseSourceConnection(TypedDict):
     connector_id: str
     target_id: str
@@ -3413,6 +3499,16 @@ class ResolveSourceSyncResponseSourceToolConnectionsItem(_ResolveSourceSyncRespo
 class ResolveSourceSyncResponseSourceToolConnectionsItemCandidatesItem(TypedDict):
     name: str
     auth: str
+
+
+class RestoreSourceSetupBody(TypedDict):
+    snapshot: dict[str, Any]
+
+
+class RestoreSourceSetupResponse(TypedDict):
+    digest: str
+    scope: Literal["setup"]
+    restored: Literal[True]
 
 
 class ReviewSourceProjectBody(TypedDict):
@@ -3440,7 +3536,10 @@ class _ReviewSourceProjectResponseRequired(TypedDict):
 class ReviewSourceProjectResponse(_ReviewSourceProjectResponseRequired, total=False):
     project_issues: list[ReviewSourceProjectResponseProjectIssuesItem1 | ReviewSourceProjectResponseProjectIssuesItem2]
     snapshot: str
+    scope: Literal["setup", "project"]
+    exclusions: list[ReviewSourceProjectResponseExclusionsItem1 | ReviewSourceProjectResponseExclusionsItem2]
     current_snapshot: str
+    current_project: str
     connection: ReviewSourceProjectResponseConnection
     files: int
     bytes: int
@@ -3477,6 +3576,17 @@ class _ReviewSourceProjectResponseBlockersItemRequired(TypedDict):
 
 class ReviewSourceProjectResponseBlockersItem(_ReviewSourceProjectResponseBlockersItemRequired, total=False):
     path: str
+
+
+class ReviewSourceProjectResponseExclusionsItem1(TypedDict):
+    kind: Literal["native", "tool"]
+    name: str
+
+
+class ReviewSourceProjectResponseExclusionsItem2(TypedDict):
+    kind: Literal["skill"]
+    name: str
+    source: str
 
 
 class ReviewSourceProjectResponseConnection(TypedDict):
@@ -3928,7 +4038,10 @@ class _SetSourceSyncResponseRequired(TypedDict):
 class SetSourceSyncResponse(_SetSourceSyncResponseRequired, total=False):
     project_issues: list[SetSourceSyncResponseProjectIssuesItem1 | SetSourceSyncResponseProjectIssuesItem2]
     snapshot: str
+    scope: Literal["setup", "project"]
+    exclusions: list[SetSourceSyncResponseExclusionsItem1 | SetSourceSyncResponseExclusionsItem2]
     current_snapshot: str
+    current_project: str
     connection: SetSourceSyncResponseConnection
     files: int
     bytes: int
@@ -3967,6 +4080,17 @@ class SetSourceSyncResponseBlockersItem(_SetSourceSyncResponseBlockersItemRequir
     path: str
 
 
+class SetSourceSyncResponseExclusionsItem1(TypedDict):
+    kind: Literal["native", "tool"]
+    name: str
+
+
+class SetSourceSyncResponseExclusionsItem2(TypedDict):
+    kind: Literal["skill"]
+    name: str
+    source: str
+
+
 class SetSourceSyncResponseConnection(TypedDict):
     connector_id: str
     target_id: str
@@ -3994,6 +4118,16 @@ UpdateDefinitionBody: TypeAlias = "DefinitionInput | AgentCreate"
 
 
 UpdateDefinitionResponse: TypeAlias = "Agent"
+
+
+class ValidateSourceSetupBody(TypedDict):
+    snapshot: dict[str, Any]
+
+
+class ValidateSourceSetupResponse(TypedDict):
+    digest: str
+    scope: Literal["setup"]
+    complete: Literal[True]
 
 
 class VerifyNativeResponse(TypedDict):
@@ -4306,6 +4440,16 @@ class StartCliLearningRunResponseLearningCheckWorkflow(TypedDict):
     description: str
 
 
+class CheckSourceSyncBody(TypedDict):
+    generation: str
+    sequence: int
+    snapshot: str
+
+
+class CheckSourceSyncResponse(TypedDict):
+    accepted: Literal[True]
+
+
 class _CompleteRemoteCommandBodyRequired(TypedDict):
     lease_token: str
 
@@ -4368,6 +4512,7 @@ class _ImportRemoteTargetBodyRequired(TypedDict):
 class ImportRemoteTargetBody(_ImportRemoteTargetBodyRequired, total=False):
     name: str
     history_only: bool
+    deployment: Literal[False]
     cli_adoption: ImportRemoteTargetBodyCliAdoption
 
 
@@ -4425,6 +4570,58 @@ class ImportRemoteTargetBodyCliAdoption(TypedDict):
     proof: str
 
 
+class _ImportRemoteTargetBody2Required(TypedDict):
+    target_id: str
+    target: ImportRemoteTargetBody2Target
+    deployment: Literal[True]
+
+
+class ImportRemoteTargetBody2(_ImportRemoteTargetBody2Required, total=False):
+    name: str
+
+
+class _ImportRemoteTargetBody2TargetRequired(TypedDict):
+    runtime: Literal["claude-code", "codex", "pi"]
+    project: str
+    selector: ImportRemoteTargetBody2TargetSelector
+    machine_id: str
+    version: str | None
+    model: str | None
+    fingerprint: str
+    configuration: list[ImportRemoteTargetBody2TargetConfigurationItem]
+    skills: list[str]
+    mcp_servers: list[str]
+    state: Literal["needs_verification", "needs_attention", "ready"]
+    issues: list[str]
+    capabilities: ImportRemoteTargetBody2TargetCapabilities
+    sync_only: Literal[True]
+
+
+class ImportRemoteTargetBody2Target(_ImportRemoteTargetBody2TargetRequired, total=False):
+    connected: bool
+
+
+class _ImportRemoteTargetBody2TargetSelectorRequired(TypedDict):
+    kind: Literal["project", "agent", "profile"]
+
+
+class ImportRemoteTargetBody2TargetSelector(_ImportRemoteTargetBody2TargetSelectorRequired, total=False):
+    name: str
+
+
+class ImportRemoteTargetBody2TargetConfigurationItem(TypedDict):
+    path: str
+    sha256: str
+
+
+class ImportRemoteTargetBody2TargetCapabilities(TypedDict):
+    launch: bool
+    learning: bool
+    workflows: Literal[False]
+    approval: Literal["native", "unavailable"]
+    usage: bool
+
+
 class ImportRemoteTargetResponse(TypedDict):
     agent_id: str
     native: ImportRemoteTargetResponseNative
@@ -4476,6 +4673,48 @@ class ImportRemoteTargetResponseNativeCapabilities(TypedDict):
 class ImportRemoteTargetResponseNativeRemote(TypedDict):
     connector_id: str
     target_id: str
+
+
+class ImportRemoteTargetResponse2(TypedDict):
+    agent_id: str
+    target: ImportRemoteTargetResponse2Target
+
+
+class ImportRemoteTargetResponse2Target(TypedDict):
+    runtime: Literal["claude-code", "codex", "pi"]
+    project: str
+    selector: ImportRemoteTargetResponse2TargetSelector
+    machine_id: str
+    version: str | None
+    model: str | None
+    fingerprint: str
+    configuration: list[ImportRemoteTargetResponse2TargetConfigurationItem]
+    skills: list[str]
+    mcp_servers: list[str]
+    state: Literal["needs_verification", "needs_attention", "ready"]
+    issues: list[str]
+    capabilities: ImportRemoteTargetResponse2TargetCapabilities
+
+
+class _ImportRemoteTargetResponse2TargetSelectorRequired(TypedDict):
+    kind: Literal["project", "agent", "profile"]
+
+
+class ImportRemoteTargetResponse2TargetSelector(_ImportRemoteTargetResponse2TargetSelectorRequired, total=False):
+    name: str
+
+
+class ImportRemoteTargetResponse2TargetConfigurationItem(TypedDict):
+    path: str
+    sha256: str
+
+
+class ImportRemoteTargetResponse2TargetCapabilities(TypedDict):
+    launch: bool
+    learning: bool
+    workflows: Literal[False]
+    approval: Literal["native", "unavailable"]
+    usage: bool
 
 
 class ListRemoteConnectorsResponse(TypedDict):
@@ -8996,6 +9235,7 @@ class Capabilities(_CapabilitiesRequired, total=False):
     links: CapabilitiesLinks
     home: CapabilitiesHome
     secrets: CapabilitiesSecrets
+    source_deployment: Literal[False] | CapabilitiesSourceDeployment
     run_isolation: Literal["uid", "process"]
     runner_refused: str | None
 
@@ -9420,6 +9660,17 @@ class CapabilitiesSecrets(TypedDict):
     handoff: Literal["pipe"]
     condition: str
     limit: str
+
+
+class _CapabilitiesSourceDeploymentRequired(TypedDict):
+    version: Literal[1]
+    runtimes: list[Literal["claude-code", "codex", "pi"]]
+    scopes: list[Literal["setup"]]
+
+
+class CapabilitiesSourceDeployment(_CapabilitiesSourceDeploymentRequired, total=False):
+    setup_restore: Literal[1]
+    native_exclusions: list[Literal["apps", "plugins", "image_generation", "cloud_skills", "goals", "web_search", "subagents"]]
 
 
 class CapabilitiesSwitchesValue(TypedDict):
@@ -12522,11 +12773,13 @@ OPERATIONS: dict[str, Operation] = {
     "moveSourceAgent": Operation(method="POST", path="/agents/{agent_id}/source/move", path_params=("agent_id",), multi_segment=(), query=(), headers=(), body=OperationBody(required=True, types=("application/json",)), answer="json", secret=False, public_fields=(), tagged=False),
     "getAgentPackage": Operation(method="GET", path="/agents/{agent_id}/package", path_params=("agent_id",), multi_segment=(), query=(), headers=(), body=None, answer="json", secret=False, public_fields=(), tagged=False),
     "resolveSourceSync": Operation(method="POST", path="/agents/{agent_id}/source/resolve", path_params=("agent_id",), multi_segment=(), query=(), headers=(), body=OperationBody(required=True, types=("application/json",)), answer="json", secret=False, public_fields=(), tagged=False),
+    "restoreSourceSetup": Operation(method="POST", path="/agents/{agent_id}/source/restore", path_params=("agent_id",), multi_segment=(), query=(), headers=(), body=OperationBody(required=True, types=("application/json",)), answer="json", secret=False, public_fields=(), tagged=False),
     "reviewSourceProject": Operation(method="POST", path="/agents/{agent_id}/source/project-review", path_params=("agent_id",), multi_segment=(), query=(), headers=(), body=OperationBody(required=True, types=("application/json",)), answer="json", secret=False, public_fields=(), tagged=False),
     "listRuns": Operation(method="GET", path="/agents/{agent_id}/runs", path_params=("agent_id",), multi_segment=(), query=("limit", "cursor", "status", "scope", "label"), headers=(), body=None, answer="json", secret=False, public_fields=(), tagged=False),
     "setSourceSync": Operation(method="PATCH", path="/agents/{agent_id}/source", path_params=("agent_id",), multi_segment=(), query=(), headers=(), body=OperationBody(required=True, types=("application/json",)), answer="json", secret=False, public_fields=(), tagged=False),
     "unarchiveAgent": Operation(method="POST", path="/agents/{agent_id}/unarchive", path_params=("agent_id",), multi_segment=(), query=(), headers=(), body=None, answer="json", secret=False, public_fields=(), tagged=False),
     "updateDefinition": Operation(method="PUT", path="/agents/{agent_id}/definition", path_params=("agent_id",), multi_segment=(), query=(), headers=("If-Match",), body=OperationBody(required=True, types=("application/json",)), answer="json", secret=False, public_fields=(), tagged=True),
+    "validateSourceSetup": Operation(method="POST", path="/agents/{agent_id}/source/validate", path_params=("agent_id",), multi_segment=(), query=(), headers=(), body=OperationBody(required=True, types=("application/json",)), answer="json", secret=False, public_fields=(), tagged=False),
     "verifyNative": Operation(method="POST", path="/agents/{agent_id}/native/verify", path_params=("agent_id",), multi_segment=(), query=(), headers=(), body=None, answer="json", secret=False, public_fields=(), tagged=False),
     "listApiKeys": Operation(method="GET", path="/settings/api-keys", path_params=(), multi_segment=(), query=(), headers=(), body=None, answer="json", secret=False, public_fields=(), tagged=False),
     "getCapacity": Operation(method="GET", path="/capacity", path_params=(), multi_segment=(), query=("window",), headers=(), body=None, answer="json", secret=False, public_fields=(), tagged=False),
@@ -12537,6 +12790,7 @@ OPERATIONS: dict[str, Operation] = {
     "listCliLearning": Operation(method="GET", path="/cli-learning/connections", path_params=(), multi_segment=(), query=(), headers=(), body=None, answer="json", secret=False, public_fields=(), tagged=False),
     "revokeCliLearning": Operation(method="DELETE", path="/cli-learning/connections/{connection_id}", path_params=("connection_id",), multi_segment=(), query=(), headers=(), body=None, answer="json", secret=False, public_fields=(), tagged=False),
     "startCliLearningRun": Operation(method="POST", path="/cli-learning/connections/{connection_id}/runs", path_params=("connection_id",), multi_segment=(), query=(), headers=("Idempotency-Key",), body=OperationBody(required=True, types=("application/json",)), answer="json", secret=False, public_fields=(), tagged=False),
+    "checkSourceSync": Operation(method="POST", path="/connectors/{connector_id}/targets/{target_id}/sync/check", path_params=("connector_id", "target_id"), multi_segment=(), query=(), headers=(), body=OperationBody(required=True, types=("application/json",)), answer="json", secret=False, public_fields=(), tagged=False),
     "completeRemoteCommand": Operation(method="POST", path="/connectors/{connector_id}/commands/{command_id}/complete", path_params=("connector_id", "command_id"), multi_segment=(), query=(), headers=(), body=OperationBody(required=True, types=("application/json",)), answer="json", secret=False, public_fields=(), tagged=False),
     "enrollRemoteConnector": Operation(method="POST", path="/connectors/enrollment", path_params=(), multi_segment=(), query=(), headers=(), body=OperationBody(required=True, types=("application/json",)), answer="json", secret=False, public_fields=(), tagged=False),
     "grantSourceSync": Operation(method="POST", path="/connectors/{connector_id}/targets/{target_id}/sync/grant", path_params=("connector_id", "target_id"), multi_segment=(), query=(), headers=(), body=OperationBody(required=True, types=("application/json",)), answer="json", secret=False, public_fields=(), tagged=False),
@@ -12802,6 +13056,10 @@ class AgentsResource(Group):
         """Use an explicitly reviewed source snapshot while retaining the prior managed revision in history (POST /agents/{agent_id}/source/resolve)."""
         return self._call("resolveSourceSync", (agent_id,), body, None, timeout=timeout)
 
+    def restore_source_setup(self, agent_id: str, body: RestoreSourceSetupBody, *, timeout: float | None = None) -> RestoreSourceSetupResponse:
+        """Restore only an exact accepted setup cache without changing agent or project state (POST /agents/{agent_id}/source/restore)."""
+        return self._call("restoreSourceSetup", (agent_id,), body, None, timeout=timeout)
+
     def review_source_project(self, agent_id: str, body: ReviewSourceProjectBody, *, timeout: float | None = None) -> ReviewSourceProjectResponse:
         """Acknowledge exact unresolved run receipts and allow later runs to use the saved project (POST /agents/{agent_id}/source/project-review)."""
         return self._call("reviewSourceProject", (agent_id,), body, None, timeout=timeout)
@@ -12821,6 +13079,10 @@ class AgentsResource(Group):
     def update(self, agent_id: str, body: UpdateDefinitionBody, *, if_match: str | None = None, timeout: float | None = None) -> Tagged[UpdateDefinitionResponse]:
         """Replace the agent's definition (PUT /agents/{agent_id}/definition)."""
         return self._call("updateDefinition", (agent_id,), body, {"If-Match": if_match}, timeout=timeout)
+
+    def validate_source_setup(self, agent_id: str, body: ValidateSourceSetupBody, *, timeout: float | None = None) -> ValidateSourceSetupResponse:
+        """Validate complete setup bytes without storing, publishing or moving the agent (POST /agents/{agent_id}/source/validate)."""
+        return self._call("validateSourceSetup", (agent_id,), body, None, timeout=timeout)
 
     def verify_native(self, agent_id: str, *, timeout: float | None = None) -> VerifyNativeResponse:
         """Check native CLI and sign-in without a paid model call (POST /agents/{agent_id}/native/verify)."""
@@ -12878,6 +13140,10 @@ class CliLearningResource(Group):
 class ConnectorsResource(Group):
     """client.connectors: one method per operation."""
 
+    def check_source_sync(self, connector_id: str, target_id: str, body: CheckSourceSyncBody, *, timeout: float | None = None) -> CheckSourceSyncResponse:
+        """Check upload authority and replay identity without publishing or changing its grant (POST /connectors/{connector_id}/targets/{target_id}/sync/check)."""
+        return self._call("checkSourceSync", (connector_id, target_id), body, None, timeout=timeout)
+
     def complete_remote_command(self, connector_id: str, command_id: str, body: CompleteRemoteCommandBody, *, timeout: float | None = None) -> CompleteRemoteCommandResponse:
         """Complete a source command once under its valid lease (POST /connectors/{connector_id}/commands/{command_id}/complete)."""
         return self._call("completeRemoteCommand", (connector_id, command_id), body, None, timeout=timeout)
@@ -12894,8 +13160,14 @@ class ConnectorsResource(Group):
         """Import explicitly selected, redacted past sessions without running or learning from them (POST /connectors/{connector_id}/targets/{target_id}/history)."""
         return self._call("importRemoteHistory", (connector_id, target_id), body, None, timeout=timeout)
 
-    def import_remote_target(self, connector_id: str, body: ImportRemoteTargetBody, *, timeout: float | None = None) -> ImportRemoteTargetResponse:
-        """Import an explicitly selected source-native agent reference (POST /connectors/{connector_id}/import)."""
+    @overload
+    def import_remote_target(self, connector_id: str, body: ImportRemoteTargetBody, *, timeout: float | None = None) -> ImportRemoteTargetResponse: ...
+    @overload
+    def import_remote_target(self, connector_id: str, body: ImportRemoteTargetBody2, *, timeout: float | None = None) -> ImportRemoteTargetResponse2: ...
+    @overload
+    def import_remote_target(self, connector_id: str, body: ImportRemoteTargetBody | ImportRemoteTargetBody2, *, timeout: float | None = None) -> ImportRemoteTargetResponse | ImportRemoteTargetResponse2: ...
+    def import_remote_target(self, connector_id: str, body: ImportRemoteTargetBody | ImportRemoteTargetBody2, *, timeout: float | None = None) -> ImportRemoteTargetResponse | ImportRemoteTargetResponse2:
+        """Import a selected source reference or reserve a setup-only deployment without native execution (POST /connectors/{connector_id}/import)."""
         return self._call("importRemoteTarget", (connector_id,), body, None, timeout=timeout)
 
     def list_remote_connectors(self, *, timeout: float | None = None) -> ListRemoteConnectorsResponse:

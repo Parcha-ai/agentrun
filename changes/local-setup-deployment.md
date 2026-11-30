@@ -1,10 +1,18 @@
 ---
 packages: @parcha/agentrun-client, @parcha/agentrun-computer, @parcha/agentrun-harness-codex, @parcha/agentrun-kernel, @parcha/agentrun-serve
-kind: fix
+kind: breaking
 ---
 Operators can enable environment-backed per-run Composio provisioning on the full server while retaining source deployment. The API token can save only the fixed environment-key reference and per-run mode, with existing toolkit, action, price and auth-config validation. Owner-owned rows and secrets remain protected. Token-owned per-run connectors verify each supplied account belongs to its user and is active before runs or follow-ups, including after provisioning is disabled.
 
 Accounts-off servers can explicitly delegate individual tool approval decisions to a trusted backend with `AGENTRUN_HOST_APPROVALS=1`; configured operator tokens can answer each parked call once, while console cookies, API keys and run credentials retain no approval authority.
+
+Destinations advertise agent-only setup support in the versioned source-deployment capability. Legacy project
+snapshots and journals require an explicit migration and cannot be replayed by the agent-only CLI. Pending imports cannot run or be edited until
+Move succeeds. Missing model or tool accounts, unsupported source extensions or policies, and incomplete snapshots
+remain explicit blockers; source credentials and conversation history are not uploaded. macOS capture requires
+Python 3 for descriptor-relative reads; Linux retains its native reader.
+
+Python import calls keep their response type tied to the native or deployment request variant.
 
 Saved MCP server responses include an opaque `endpoint_fingerprint` without revealing the URL path or query.
 
@@ -15,6 +23,8 @@ Discover and capture portable Claude Code, Codex and Pi setups through the publi
 Preserve imported Pi models, tool permissions and reasoning settings through ordinary destination preparation. Verified source-owned Codex runs retain the exact native reasoning effort, including max and ultra; ordinary hosted runs retain their existing adapter ceiling and public thinking choices. Unsupported models and reasoning settings remain explicit preparation blockers.
 
 Imported setups verify their sandbox against the actual workspace storage mode before activation and before each run. A remote sandbox that cannot access a local workspace is refused before project preparation or run admission; the uploaded setup remains available for a supported destination.
+
+Owners and operator integrations can restore an absent cache only from the exact accepted setup snapshot. Verified readback and unchanged metadata checks preserve agent identity, revisions, managed projects and unresolved review receipts.
 
 Archil control and object calls use the server's installed proxy and TLS settings. Credentials stay on the configured endpoints, redirects are refused, and an execution with a lost response is not submitted again.
 

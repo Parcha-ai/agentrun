@@ -1341,6 +1341,13 @@ export type Capabilities = {
     condition: string;
     limit: string;
   };
+  source_deployment?: false | {
+    version: 1;
+    setup_restore?: 1;
+    runtimes: Array<"claude-code" | "codex" | "pi">;
+    scopes: Array<"setup">;
+    native_exclusions?: Array<"apps" | "plugins" | "image_generation" | "cloud_skills" | "goals" | "web_search" | "subagents">;
+  };
   run_isolation?: "uid" | "process";
   runner_refused?: string | null;
   switches: Record<string, {
@@ -1572,7 +1579,17 @@ export type BindSourceToolResponse = {
     path?: string;
   }>;
   snapshot?: string;
+  scope?: "setup" | "project";
+  exclusions?: Array<{
+    kind: "native" | "tool";
+    name: string;
+  } | {
+    kind: "skill";
+    name: string;
+    source: string;
+  }>;
   current_snapshot?: string;
+  current_project?: string;
   connection?: {
     connector_id: string;
     target_id: string;
@@ -1850,7 +1867,17 @@ export type GetSourceSyncResponse = {
     path?: string;
   }>;
   snapshot?: string;
+  scope?: "setup" | "project";
+  exclusions?: Array<{
+    kind: "native" | "tool";
+    name: string;
+  } | {
+    kind: "skill";
+    name: string;
+    source: string;
+  }>;
   current_snapshot?: string;
+  current_project?: string;
   connection?: {
     connector_id: string;
     target_id: string;
@@ -2191,7 +2218,9 @@ export type ListLearningPromotionsResponse = {
 };
 
 /** Move the same agent to server-managed execution from its complete synchronized setup (POST /agents/{agent_id}/source/move). */
-export type MoveSourceAgentBody = Record<string, never>;
+export type MoveSourceAgentBody = {
+  snapshot?: string;
+};
 export type MoveSourceAgentResponse = {
   agent: Agent;
   source: {
@@ -2216,7 +2245,17 @@ export type MoveSourceAgentResponse = {
       path?: string;
     }>;
     snapshot?: string;
+    scope?: "setup" | "project";
+    exclusions?: Array<{
+      kind: "native" | "tool";
+      name: string;
+    } | {
+      kind: "skill";
+      name: string;
+      source: string;
+    }>;
     current_snapshot?: string;
+    current_project?: string;
     connection?: {
       connector_id: string;
       target_id: string;
@@ -2289,7 +2328,17 @@ export type ResolveSourceSyncResponse = {
       path?: string;
     }>;
     snapshot?: string;
+    scope?: "setup" | "project";
+    exclusions?: Array<{
+      kind: "native" | "tool";
+      name: string;
+    } | {
+      kind: "skill";
+      name: string;
+      source: string;
+    }>;
     current_snapshot?: string;
+    current_project?: string;
     connection?: {
       connector_id: string;
       target_id: string;
@@ -2308,6 +2357,16 @@ export type ResolveSourceSyncResponse = {
       }>;
     }>;
   };
+};
+
+/** Restore only an exact accepted setup cache without changing agent or project state (POST /agents/{agent_id}/source/restore). */
+export type RestoreSourceSetupBody = {
+  snapshot: Record<string, unknown>;
+};
+export type RestoreSourceSetupResponse = {
+  digest: string;
+  scope: "setup";
+  restored: true;
 };
 
 /** Acknowledge exact unresolved run receipts and allow later runs to use the saved project (POST /agents/{agent_id}/source/project-review). */
@@ -2343,7 +2402,17 @@ export type ReviewSourceProjectResponse = {
     path?: string;
   }>;
   snapshot?: string;
+  scope?: "setup" | "project";
+  exclusions?: Array<{
+    kind: "native" | "tool";
+    name: string;
+  } | {
+    kind: "skill";
+    name: string;
+    source: string;
+  }>;
   current_snapshot?: string;
+  current_project?: string;
   connection?: {
     connector_id: string;
     target_id: string;
@@ -2399,7 +2468,17 @@ export type SetSourceSyncResponse = {
     path?: string;
   }>;
   snapshot?: string;
+  scope?: "setup" | "project";
+  exclusions?: Array<{
+    kind: "native" | "tool";
+    name: string;
+  } | {
+    kind: "skill";
+    name: string;
+    source: string;
+  }>;
   current_snapshot?: string;
+  current_project?: string;
   connection?: {
     connector_id: string;
     target_id: string;
@@ -2428,6 +2507,16 @@ export interface UpdateDefinitionParams {
   "If-Match"?: string;
 }
 export type UpdateDefinitionResponse = Agent;
+
+/** Validate complete setup bytes without storing, publishing or moving the agent (POST /agents/{agent_id}/source/validate). */
+export type ValidateSourceSetupBody = {
+  snapshot: Record<string, unknown>;
+};
+export type ValidateSourceSetupResponse = {
+  digest: string;
+  scope: "setup";
+  complete: true;
+};
 
 /** Check native CLI and sign-in without a paid model call (POST /agents/{agent_id}/native/verify). */
 export type VerifyNativeResponse = {
@@ -2669,6 +2758,16 @@ export type StartCliLearningRunResponse = {
   };
 };
 
+/** Check upload authority and replay identity without publishing or changing its grant (POST /connectors/{connector_id}/targets/{target_id}/sync/check). */
+export type CheckSourceSyncBody = {
+  generation: string;
+  sequence: number;
+  snapshot: string;
+};
+export type CheckSourceSyncResponse = {
+  accepted: true;
+};
+
 /** Complete a source command once under its valid lease (POST /connectors/{connector_id}/commands/{command_id}/complete). */
 export type CompleteRemoteCommandBody = {
   lease_token: string;
@@ -2714,7 +2813,7 @@ export type ImportRemoteHistoryResponse = {
   already: number;
 };
 
-/** Import an explicitly selected source-native agent reference (POST /connectors/{connector_id}/import). */
+/** Import a selected source reference or reserve a setup-only deployment without native execution (POST /connectors/{connector_id}/import). */
 export type ImportRemoteTargetBody = {
   target_id: string;
   name?: string;
@@ -2752,11 +2851,45 @@ export type ImportRemoteTargetBody = {
     };
   };
   history_only?: boolean;
+  deployment?: false;
   cli_adoption?: {
     connection_id: string;
     credential_epoch: string;
     proof: string;
   };
+} | {
+  target_id: string;
+  name?: string;
+  target: {
+    runtime: "claude-code" | "codex" | "pi";
+    project: string;
+    selector: {
+      kind: "project" | "agent" | "profile";
+      name?: string;
+    };
+    machine_id: string;
+    version: string | null;
+    model: string | null;
+    fingerprint: string;
+    configuration: Array<{
+      path: string;
+      sha256: string;
+    }>;
+    skills: Array<string>;
+    mcp_servers: Array<string>;
+    state: "needs_verification" | "needs_attention" | "ready";
+    issues: Array<string>;
+    capabilities: {
+      launch: boolean;
+      learning: boolean;
+      workflows: false;
+      approval: "native" | "unavailable";
+      usage: boolean;
+    };
+    sync_only: true;
+    connected?: boolean;
+  };
+  deployment: true;
 };
 export type ImportRemoteTargetResponse = {
   agent_id: string;
@@ -2791,6 +2924,35 @@ export type ImportRemoteTargetResponse = {
     remote?: {
       connector_id: string;
       target_id: string;
+    };
+  };
+} | {
+  agent_id: string;
+  target: {
+    runtime: "claude-code" | "codex" | "pi";
+    project: string;
+    selector: {
+      kind: "project" | "agent" | "profile";
+      name?: string;
+    };
+    machine_id: string;
+    version: string | null;
+    model: string | null;
+    fingerprint: string;
+    configuration: Array<{
+      path: string;
+      sha256: string;
+    }>;
+    skills: Array<string>;
+    mcp_servers: Array<string>;
+    state: "needs_verification" | "needs_attention" | "ready";
+    issues: Array<string>;
+    capabilities: {
+      launch: boolean;
+      learning: boolean;
+      workflows: false;
+      approval: "native" | "unavailable";
+      usage: boolean;
     };
   };
 };
@@ -7893,11 +8055,13 @@ export const OPERATIONS: Readonly<Record<string, Operation>> = {
   moveSourceAgent: {"method":"POST","path":"/agents/{agent_id}/source/move","pathParams":["agent_id"],"multiSegment":[],"query":[],"headers":[],"body":{"required":true,"types":["application/json"]},"answer":"json","secret":false,"publicFields":[],"tagged":false},
   getAgentPackage: {"method":"GET","path":"/agents/{agent_id}/package","pathParams":["agent_id"],"multiSegment":[],"query":[],"headers":[],"body":null,"answer":"json","secret":false,"publicFields":[],"tagged":false},
   resolveSourceSync: {"method":"POST","path":"/agents/{agent_id}/source/resolve","pathParams":["agent_id"],"multiSegment":[],"query":[],"headers":[],"body":{"required":true,"types":["application/json"]},"answer":"json","secret":false,"publicFields":[],"tagged":false},
+  restoreSourceSetup: {"method":"POST","path":"/agents/{agent_id}/source/restore","pathParams":["agent_id"],"multiSegment":[],"query":[],"headers":[],"body":{"required":true,"types":["application/json"]},"answer":"json","secret":false,"publicFields":[],"tagged":false},
   reviewSourceProject: {"method":"POST","path":"/agents/{agent_id}/source/project-review","pathParams":["agent_id"],"multiSegment":[],"query":[],"headers":[],"body":{"required":true,"types":["application/json"]},"answer":"json","secret":false,"publicFields":[],"tagged":false},
   listRuns: {"method":"GET","path":"/agents/{agent_id}/runs","pathParams":["agent_id"],"multiSegment":[],"query":["limit","cursor","status","scope","label"],"headers":[],"body":null,"answer":"json","secret":false,"publicFields":[],"tagged":false},
   setSourceSync: {"method":"PATCH","path":"/agents/{agent_id}/source","pathParams":["agent_id"],"multiSegment":[],"query":[],"headers":[],"body":{"required":true,"types":["application/json"]},"answer":"json","secret":false,"publicFields":[],"tagged":false},
   unarchiveAgent: {"method":"POST","path":"/agents/{agent_id}/unarchive","pathParams":["agent_id"],"multiSegment":[],"query":[],"headers":[],"body":null,"answer":"json","secret":false,"publicFields":[],"tagged":false},
   updateDefinition: {"method":"PUT","path":"/agents/{agent_id}/definition","pathParams":["agent_id"],"multiSegment":[],"query":[],"headers":["If-Match"],"body":{"required":true,"types":["application/json"]},"answer":"json","secret":false,"publicFields":[],"tagged":true},
+  validateSourceSetup: {"method":"POST","path":"/agents/{agent_id}/source/validate","pathParams":["agent_id"],"multiSegment":[],"query":[],"headers":[],"body":{"required":true,"types":["application/json"]},"answer":"json","secret":false,"publicFields":[],"tagged":false},
   verifyNative: {"method":"POST","path":"/agents/{agent_id}/native/verify","pathParams":["agent_id"],"multiSegment":[],"query":[],"headers":[],"body":null,"answer":"json","secret":false,"publicFields":[],"tagged":false},
   listApiKeys: {"method":"GET","path":"/settings/api-keys","pathParams":[],"multiSegment":[],"query":[],"headers":[],"body":null,"answer":"json","secret":false,"publicFields":[],"tagged":false},
   getCapacity: {"method":"GET","path":"/capacity","pathParams":[],"multiSegment":[],"query":["window"],"headers":[],"body":null,"answer":"json","secret":false,"publicFields":[],"tagged":false},
@@ -7908,6 +8072,7 @@ export const OPERATIONS: Readonly<Record<string, Operation>> = {
   listCliLearning: {"method":"GET","path":"/cli-learning/connections","pathParams":[],"multiSegment":[],"query":[],"headers":[],"body":null,"answer":"json","secret":false,"publicFields":[],"tagged":false},
   revokeCliLearning: {"method":"DELETE","path":"/cli-learning/connections/{connection_id}","pathParams":["connection_id"],"multiSegment":[],"query":[],"headers":[],"body":null,"answer":"json","secret":false,"publicFields":[],"tagged":false},
   startCliLearningRun: {"method":"POST","path":"/cli-learning/connections/{connection_id}/runs","pathParams":["connection_id"],"multiSegment":[],"query":[],"headers":["Idempotency-Key"],"body":{"required":true,"types":["application/json"]},"answer":"json","secret":false,"publicFields":[],"tagged":false},
+  checkSourceSync: {"method":"POST","path":"/connectors/{connector_id}/targets/{target_id}/sync/check","pathParams":["connector_id","target_id"],"multiSegment":[],"query":[],"headers":[],"body":{"required":true,"types":["application/json"]},"answer":"json","secret":false,"publicFields":[],"tagged":false},
   completeRemoteCommand: {"method":"POST","path":"/connectors/{connector_id}/commands/{command_id}/complete","pathParams":["connector_id","command_id"],"multiSegment":[],"query":[],"headers":[],"body":{"required":true,"types":["application/json"]},"answer":"json","secret":false,"publicFields":[],"tagged":false},
   enrollRemoteConnector: {"method":"POST","path":"/connectors/enrollment","pathParams":[],"multiSegment":[],"query":[],"headers":[],"body":{"required":true,"types":["application/json"]},"answer":"json","secret":false,"publicFields":[],"tagged":false},
   grantSourceSync: {"method":"POST","path":"/connectors/{connector_id}/targets/{target_id}/sync/grant","pathParams":["connector_id","target_id"],"multiSegment":[],"query":[],"headers":[],"body":{"required":true,"types":["application/json"]},"answer":"json","secret":false,"publicFields":[],"tagged":false},
@@ -8140,6 +8305,8 @@ export function resources(call: Call) {
       package: (agentId: string, options?: RequestOptions): Promise<GetAgentPackageResponse> => call("getAgentPackage", [agentId], undefined, undefined, options),
       /** Use an explicitly reviewed source snapshot while retaining the prior managed revision in history (POST /agents/{agent_id}/source/resolve). */
       resolveSourceSync: (agentId: string, body: ResolveSourceSyncBody, options?: RequestOptions): Promise<ResolveSourceSyncResponse> => call("resolveSourceSync", [agentId], body, undefined, options),
+      /** Restore only an exact accepted setup cache without changing agent or project state (POST /agents/{agent_id}/source/restore). */
+      restoreSourceSetup: (agentId: string, body: RestoreSourceSetupBody, options?: RequestOptions): Promise<RestoreSourceSetupResponse> => call("restoreSourceSetup", [agentId], body, undefined, options),
       /** Acknowledge exact unresolved run receipts and allow later runs to use the saved project (POST /agents/{agent_id}/source/project-review). */
       reviewSourceProject: (agentId: string, body: ReviewSourceProjectBody, options?: RequestOptions): Promise<ReviewSourceProjectResponse> => call("reviewSourceProject", [agentId], body, undefined, options),
       /** The agent's runs index (GET /agents/{agent_id}/runs). */
@@ -8150,6 +8317,8 @@ export function resources(call: Call) {
       unarchive: (agentId: string, options?: RequestOptions): Promise<UnarchiveAgentResponse> => call("unarchiveAgent", [agentId], undefined, undefined, options),
       /** Replace the agent's definition (PUT /agents/{agent_id}/definition). */
       update: (agentId: string, body: UpdateDefinitionBody, params?: UpdateDefinitionParams, options?: RequestOptions): Promise<Tagged<UpdateDefinitionResponse>> => call("updateDefinition", [agentId], body, params, options),
+      /** Validate complete setup bytes without storing, publishing or moving the agent (POST /agents/{agent_id}/source/validate). */
+      validateSourceSetup: (agentId: string, body: ValidateSourceSetupBody, options?: RequestOptions): Promise<ValidateSourceSetupResponse> => call("validateSourceSetup", [agentId], body, undefined, options),
       /** Check native CLI and sign-in without a paid model call (POST /agents/{agent_id}/native/verify). */
       verifyNative: (agentId: string, options?: RequestOptions): Promise<VerifyNativeResponse> => call("verifyNative", [agentId], undefined, undefined, options),
     },
@@ -8178,6 +8347,8 @@ export function resources(call: Call) {
       start: (connectionId: string, body: StartCliLearningRunBody, params: StartCliLearningRunParams, options?: RequestOptions): Promise<StartCliLearningRunResponse> => call("startCliLearningRun", [connectionId], body, params, options),
     },
     connectors: {
+      /** Check upload authority and replay identity without publishing or changing its grant (POST /connectors/{connector_id}/targets/{target_id}/sync/check). */
+      checkSourceSync: (connectorId: string, targetId: string, body: CheckSourceSyncBody, options?: RequestOptions): Promise<CheckSourceSyncResponse> => call("checkSourceSync", [connectorId, targetId], body, undefined, options),
       /** Complete a source command once under its valid lease (POST /connectors/{connector_id}/commands/{command_id}/complete). */
       completeRemoteCommand: (connectorId: string, commandId: string, body: CompleteRemoteCommandBody, options?: RequestOptions): Promise<CompleteRemoteCommandResponse> => call("completeRemoteCommand", [connectorId, commandId], body, undefined, options),
       /** Create a ten-minute one-use connection code (POST /connectors/enrollment). */
@@ -8186,8 +8357,150 @@ export function resources(call: Call) {
       grantSourceSync: (connectorId: string, targetId: string, body: GrantSourceSyncBody, options?: RequestOptions): Promise<GrantSourceSyncResponse> => call("grantSourceSync", [connectorId, targetId], body, undefined, options),
       /** Import explicitly selected, redacted past sessions without running or learning from them (POST /connectors/{connector_id}/targets/{target_id}/history). */
       importRemoteHistory: (connectorId: string, targetId: string, body: ImportRemoteHistoryBody, options?: RequestOptions): Promise<ImportRemoteHistoryResponse> => call("importRemoteHistory", [connectorId, targetId], body, undefined, options),
-      /** Import an explicitly selected source-native agent reference (POST /connectors/{connector_id}/import). */
-      importRemoteTarget: (connectorId: string, body: ImportRemoteTargetBody, options?: RequestOptions): Promise<ImportRemoteTargetResponse> => call("importRemoteTarget", [connectorId], body, undefined, options),
+      /** Import a selected source reference or reserve a setup-only deployment without native execution (POST /connectors/{connector_id}/import). */
+      importRemoteTarget: ((connectorId: string, body: ImportRemoteTargetBody, options?: RequestOptions): Promise<ImportRemoteTargetResponse> => call("importRemoteTarget", [connectorId], body, undefined, options)) as {
+        <B extends ImportRemoteTargetBody>(connectorId: string, body: B, options?: RequestOptions): Promise<B extends {
+  target_id: string;
+  name?: string;
+  target: {
+    runtime: "claude-code" | "codex";
+    project: string;
+    selector: {
+      kind: "project" | "agent" | "profile";
+      name?: string;
+    };
+    machine_id: string;
+    version: string | null;
+    model: string | null;
+    fingerprint: string;
+    configuration: Array<{
+      path: string;
+      sha256: string;
+    }>;
+    skills: Array<string>;
+    mcp_servers: Array<string>;
+    state: "needs_verification" | "needs_attention" | "ready";
+    issues: Array<string>;
+    capabilities: {
+      launch: boolean;
+      learning: boolean;
+      workflows: false;
+      approval: "native" | "unavailable";
+      usage: boolean;
+    };
+    connected: boolean;
+    verified_at?: string;
+    remote?: {
+      connector_id: string;
+      target_id: string;
+    };
+  };
+  history_only?: boolean;
+  deployment?: false;
+  cli_adoption?: {
+    connection_id: string;
+    credential_epoch: string;
+    proof: string;
+  };
+} ? {
+  agent_id: string;
+  native: {
+    runtime: "claude-code" | "codex";
+    project: string;
+    selector: {
+      kind: "project" | "agent" | "profile";
+      name?: string;
+    };
+    machine_id: string;
+    version: string | null;
+    model: string | null;
+    fingerprint: string;
+    configuration: Array<{
+      path: string;
+      sha256: string;
+    }>;
+    skills: Array<string>;
+    mcp_servers: Array<string>;
+    state: "needs_verification" | "needs_attention" | "ready";
+    issues: Array<string>;
+    capabilities: {
+      launch: boolean;
+      learning: boolean;
+      workflows: false;
+      approval: "native" | "unavailable";
+      usage: boolean;
+    };
+    connected: boolean;
+    verified_at?: string;
+    remote?: {
+      connector_id: string;
+      target_id: string;
+    };
+  };
+} : B extends {
+  target_id: string;
+  name?: string;
+  target: {
+    runtime: "claude-code" | "codex" | "pi";
+    project: string;
+    selector: {
+      kind: "project" | "agent" | "profile";
+      name?: string;
+    };
+    machine_id: string;
+    version: string | null;
+    model: string | null;
+    fingerprint: string;
+    configuration: Array<{
+      path: string;
+      sha256: string;
+    }>;
+    skills: Array<string>;
+    mcp_servers: Array<string>;
+    state: "needs_verification" | "needs_attention" | "ready";
+    issues: Array<string>;
+    capabilities: {
+      launch: boolean;
+      learning: boolean;
+      workflows: false;
+      approval: "native" | "unavailable";
+      usage: boolean;
+    };
+    sync_only: true;
+    connected?: boolean;
+  };
+  deployment: true;
+} ? {
+  agent_id: string;
+  target: {
+    runtime: "claude-code" | "codex" | "pi";
+    project: string;
+    selector: {
+      kind: "project" | "agent" | "profile";
+      name?: string;
+    };
+    machine_id: string;
+    version: string | null;
+    model: string | null;
+    fingerprint: string;
+    configuration: Array<{
+      path: string;
+      sha256: string;
+    }>;
+    skills: Array<string>;
+    mcp_servers: Array<string>;
+    state: "needs_verification" | "needs_attention" | "ready";
+    issues: Array<string>;
+    capabilities: {
+      launch: boolean;
+      learning: boolean;
+      workflows: false;
+      approval: "native" | "unavailable";
+      usage: boolean;
+    };
+  };
+} : ImportRemoteTargetResponse>;
+      },
       /** List remote source machines and imported agent targets (GET /connectors). */
       listRemoteConnectors: (options?: RequestOptions): Promise<ListRemoteConnectorsResponse> => call("listRemoteConnectors", [], undefined, undefined, options),
       /** Renew active source leases and claim one command without replay (POST /connectors/{connector_id}/poll). */

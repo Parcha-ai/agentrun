@@ -297,3 +297,38 @@ test('first attached setup verification checks actual bytes, modes and complete 
     assert.equal(active, 0, 'every physical byte read settles before verification returns');
   });
 });
+
+
+test('accepted setup restoration moves only immutable cache bytes into configured Mode 2 storage', async t => {
+  const p = await fixture(t), agentId = 'restore-agent', disk = new FakeArchilDisk();
+  const value = { version: 1, scope: 'setup', complete: true, source: { runtime: 'pi', machine_id: 'fixture', project: '/fixture/project', selector: { kind: 'project' } },
+    entries: [], blobs: {}, instructions: { text: 'Preserve setup.', layers: [] }, skills: [],
+    configuration: { model: null, tools: [], permissions: {}, credentials: [] }, project: { git: null }, blockers: [] };
+  const content = Buffer.from('Preserve setup.\n'), sha256 = createHash('sha256').update(content).digest('hex');
+  value.entries.push({ path: 'instructions/source.txt', role: 'instruction', type: 'file', mode: 0o600, bytes: content.length, sha256 });
+  value.instructions.layers.push({ source: '/fixture/project/AGENTS.md', precedence: 0, path: 'instructions/source.txt' });
+  value.blobs[sha256] = content.toString('base64');
+  value.digest = sourceSnapshotDigest(value);
+  await p.store.agents.create({ id: agentId, name: agentId }, { id: 'accepted-revision', kind: 'agentic', body: { instructions: 'Preserve setup.' } });
+  const record = { version: 1, id: 'a'.repeat(64), agent_id: agentId, source: value.source, capture_revision: 'accepted-revision',
+    generation: 'fixture-grant', enabled: false, sequence: 3, snapshot: value.digest, attempt: { digest: value.digest, blockers: [] } };
+  await p.store.settings.put(sourceKey(agentId), record);
+  const local = await sourceWorkspace(p.store, agentId, p); await commitSourceSnapshot(local.workspace, value); await local.end();
+  const localManifest = await readFile(join(sourceSnapshotsFolder(p.data, agentId), 'manifests', `${value.digest}.json`));
+  await saveArchilSettings(p.store, { region: 'aws-us-east-1', s3Url: 'https://s3.us-east-1.aws.archil.com' });
+  const control = archilControlFetch({ strict: true });
+  const options = { ...p, env: { ARCHIL_API_KEY: 'fake-test-key' }, control: { ...control, makeDisk: () => disk } };
+  const sources = sourceService(p.store, options, async () => { throw new Error('Cache restoration cannot prepare execution.'); });
+  assert.equal((await sources.status(agentId)).blockers[0].code, 'snapshot_missing');
+  assert.equal(control.requests.length, 0, 'the missing-cache status allocates nothing');
+  await sources.sync.restore(agentId, value);
+  assert.ok(await agentDiskOf(p.store, agentId));
+  const reader = await sourceSnapshotReader(p.store, agentId, options);
+  assert.deepEqual(await readSourceSnapshot(reader.workspace, value.digest), value); await reader.end();
+  assert.deepEqual(await readFile(join(sourceSnapshotsFolder(p.data, agentId), 'manifests', `${value.digest}.json`)), localManifest);
+  assert.deepEqual(await p.store.settings.get(sourceKey(agentId)), record, 'a paused grant remains paused with the same cursor');
+  assert.equal((await p.store.agents.get(agentId)).currentRevision, 'accepted-revision');
+  assert.deepEqual(await p.store.runs.list({ agentId }), []);
+  assert.ok([...disk.files.keys()].every(path => path.startsWith(`${sourceSnapshotsKey(agentId)}/`)), 'no working project or run files are written');
+  assert.equal((await sources.status(agentId)).state, 'paused');
+});

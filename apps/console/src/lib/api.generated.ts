@@ -286,6 +286,13 @@ export interface components {
       condition: string;
       limit: string;
     };
+    source_deployment?: false | {
+      version: 1;
+      setup_restore?: 1;
+      runtimes: ("claude-code" | "codex" | "pi")[];
+      scopes: "setup"[];
+      native_exclusions?: ("apps" | "plugins" | "image_generation" | "cloud_skills" | "goals" | "web_search" | "subagents")[];
+    };
     run_isolation?: "uid" | "process";
     runner_refused?: string | null;
     switches: Record<string, {
@@ -1779,7 +1786,17 @@ export interface operations {
         path?: string;
       }[];
       snapshot?: string;
+      scope?: "setup" | "project";
+      exclusions?: ({
+        kind: "native" | "tool";
+        name: string;
+      } | {
+        kind: "skill";
+        name: string;
+        source: string;
+      })[];
       current_snapshot?: string;
+      current_project?: string;
       connection?: {
         connector_id: string;
         target_id: string;
@@ -1835,6 +1852,16 @@ export interface operations {
   cancelRun: {
     body: never;
     answer: components["CancelResult"];
+  };
+  checkSourceSync: {
+    body: {
+      generation: string;
+      sequence: number;
+      snapshot: string;
+    };
+    answer: {
+      accepted: true;
+    };
   };
   cliLearningEvents: {
     body: {
@@ -3926,7 +3953,17 @@ export interface operations {
         path?: string;
       }[];
       snapshot?: string;
+      scope?: "setup" | "project";
+      exclusions?: ({
+        kind: "native" | "tool";
+        name: string;
+      } | {
+        kind: "skill";
+        name: string;
+        source: string;
+      })[];
       current_snapshot?: string;
+      current_project?: string;
       connection?: {
         connector_id: string;
         target_id: string;
@@ -4695,11 +4732,45 @@ export interface operations {
         };
       };
       history_only?: boolean;
+      deployment?: false;
       cli_adoption?: {
         connection_id: string;
         credential_epoch: string;
         proof: string;
       };
+    } | {
+      target_id: string;
+      name?: string;
+      target: {
+        runtime: "claude-code" | "codex" | "pi";
+        project: string;
+        selector: {
+          kind: "project" | "agent" | "profile";
+          name?: string;
+        };
+        machine_id: string;
+        version: string | null;
+        model: string | null;
+        fingerprint: string;
+        configuration: {
+          path: string;
+          sha256: string;
+        }[];
+        skills: string[];
+        mcp_servers: string[];
+        state: "needs_verification" | "needs_attention" | "ready";
+        issues: string[];
+        capabilities: {
+          launch: boolean;
+          learning: boolean;
+          workflows: false;
+          approval: "native" | "unavailable";
+          usage: boolean;
+        };
+        sync_only: true;
+        connected?: boolean;
+      };
+      deployment: true;
     };
     answer: {
       agent_id: string;
@@ -4734,6 +4805,35 @@ export interface operations {
         remote?: {
           connector_id: string;
           target_id: string;
+        };
+      };
+    } | {
+      agent_id: string;
+      target: {
+        runtime: "claude-code" | "codex" | "pi";
+        project: string;
+        selector: {
+          kind: "project" | "agent" | "profile";
+          name?: string;
+        };
+        machine_id: string;
+        version: string | null;
+        model: string | null;
+        fingerprint: string;
+        configuration: {
+          path: string;
+          sha256: string;
+        }[];
+        skills: string[];
+        mcp_servers: string[];
+        state: "needs_verification" | "needs_attention" | "ready";
+        issues: string[];
+        capabilities: {
+          launch: boolean;
+          learning: boolean;
+          workflows: false;
+          approval: "native" | "unavailable";
+          usage: boolean;
         };
       };
     };
@@ -6100,7 +6200,9 @@ export interface operations {
     answer: Record<string, unknown>;
   };
   moveSourceAgent: {
-    body: Record<string, never>;
+    body: {
+      snapshot?: string;
+    };
     answer: {
       agent: components["Agent"];
       source: {
@@ -6125,7 +6227,17 @@ export interface operations {
           path?: string;
         }[];
         snapshot?: string;
+        scope?: "setup" | "project";
+        exclusions?: ({
+          kind: "native" | "tool";
+          name: string;
+        } | {
+          kind: "skill";
+          name: string;
+          source: string;
+        })[];
         current_snapshot?: string;
+        current_project?: string;
         connection?: {
           connector_id: string;
           target_id: string;
@@ -6795,7 +6907,17 @@ export interface operations {
           path?: string;
         }[];
         snapshot?: string;
+        scope?: "setup" | "project";
+        exclusions?: ({
+          kind: "native" | "tool";
+          name: string;
+        } | {
+          kind: "skill";
+          name: string;
+          source: string;
+        })[];
         current_snapshot?: string;
+        current_project?: string;
         connection?: {
           connector_id: string;
           target_id: string;
@@ -6819,6 +6941,16 @@ export interface operations {
   restoreLearningFile: {
     body: Record<string, never>;
     answer: never;
+  };
+  restoreSourceSetup: {
+    body: {
+      snapshot: Record<string, unknown>;
+    };
+    answer: {
+      digest: string;
+      scope: "setup";
+      restored: true;
+    };
   };
   restoreSuggestion: {
     body: never;
@@ -6929,7 +7061,17 @@ export interface operations {
         path?: string;
       }[];
       snapshot?: string;
+      scope?: "setup" | "project";
+      exclusions?: ({
+        kind: "native" | "tool";
+        name: string;
+      } | {
+        kind: "skill";
+        name: string;
+        source: string;
+      })[];
       current_snapshot?: string;
+      current_project?: string;
       connection?: {
         connector_id: string;
         target_id: string;
@@ -7445,7 +7587,17 @@ export interface operations {
         path?: string;
       }[];
       snapshot?: string;
+      scope?: "setup" | "project";
+      exclusions?: ({
+        kind: "native" | "tool";
+        name: string;
+      } | {
+        kind: "skill";
+        name: string;
+        source: string;
+      })[];
       current_snapshot?: string;
+      current_project?: string;
       connection?: {
         connector_id: string;
         target_id: string;
@@ -8177,6 +8329,16 @@ export interface operations {
   uploadFile: {
     body: never;
     answer: components["File"];
+  };
+  validateSourceSetup: {
+    body: {
+      snapshot: Record<string, unknown>;
+    };
+    answer: {
+      digest: string;
+      scope: "setup";
+      complete: true;
+    };
   };
   validateWorkflow: {
     body: {

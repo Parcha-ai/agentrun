@@ -7,6 +7,7 @@ import { ApiError } from "../errors.js";
 import type { SourceSnapshot, SourceSnapshotBlocker } from "../native/source-snapshot-types.js";
 import { canonical, isObject, type AgenticBody } from "../store/agent-body.js";
 import { ActiveRuns, RevisionMoved, type McpGuard, type NewRevision, type SettingsGuard, type Store } from "../store/store.js";
+import { SnapshotError, validateSourceSnapshot } from "./snapshots.js";
 import { sourceSyncOf } from "./types.js";
 
 export const sourceKey = (agentId: string): string => `source-sync.agent.${agentId}`;
@@ -67,6 +68,12 @@ export function configurationDigest(body: unknown): string {
 }
 const projectDigest = (snapshot: SourceSnapshot): string => hash({ project: snapshot.project, skills: snapshot.skills,
   entries: snapshot.entries.filter(entry => entry.role === "project" || entry.role === "skill").sort((a, b) => a.path.localeCompare(b.path)) });
+type PublicationCursor = { generation: string; sequence: number; snapshot: string };
+function checkPublication(record: SourceRecord, input: PublicationCursor, source?: SourceIdentity): void {
+  if (!record.enabled || record.generation !== input.generation) throw new ApiError("forbidden", "Source sync is off or its grant changed.");
+  if (source && !matches(record.source, source)) throw new ApiError("forbidden", "The snapshot belongs to a different source target.");
+  if (input.sequence < record.sequence || input.sequence === record.sequence && record.attempt?.digest !== input.snapshot) throw busy();
+}
 
 export class SourceSync {
   constructor(readonly store: Store, readonly options: SourceSyncOptions) {}
@@ -119,23 +126,39 @@ export class SourceSync {
     throw busy();
   }
 
-  async publish(agentId: string, input: { generation: string; sequence: number; snapshot: SourceSnapshot }): Promise<SourceRecord> {
+  private async publication(agentId: string, input: PublicationCursor, source?: SourceIdentity): Promise<{ record: SourceRecord; authority: SourceAuthority }> {
     if (!Number.isSafeInteger(input.sequence) || input.sequence < 0) throw new ApiError("input_invalid", "A source snapshot needs a non-negative sequence.");
-    let record = await this.get(agentId);
+    if (typeof input.snapshot !== "string" || !/^[a-f0-9]{64}$/.test(input.snapshot)) throw new ApiError("input_invalid", "A source snapshot needs its SHA-256 digest.");
+    await this.entry(agentId);
+    const record = await this.get(agentId);
     if (!record) throw new ApiError("forbidden", "This source has no configuration sync grant.");
     const authority = await this.authorized(agentId, "push", record);
-    const check = (row: SourceRecord): void => {
-      if (!row.enabled || row.generation !== input.generation) throw new ApiError("forbidden", "Source sync is off or its grant changed.");
-      if (!matches(row.source, input.snapshot.source)) throw new ApiError("forbidden", "The snapshot belongs to a different source target.");
-      if (input.sequence < row.sequence) throw busy();
-      if (input.sequence === row.sequence && row.attempt?.digest !== input.snapshot.digest) throw busy();
-    };
-    check(record);
+    checkPublication(record, input, source);
+    // This is a read-only eligibility check, not a reservation. Publish still uses the same durable guards in its
+    // final CAS; a pause or revocation after this read can leave staged private bytes but cannot activate them.
+    for (const guard of authority.guards) {
+      const held = await this.store.settings.get(guard.key);
+      if (!isObject(held) || Object.entries(guard.fields).some(([field, expected]) => (held[field] === undefined) !== (expected === undefined) || canonical(held[field]) !== canonical(expected))) throw busy();
+    }
+    if (canonical(await this.get(agentId)) !== canonical(record)) throw busy();
+    return { record, authority };
+  }
+
+  /** Proves the selected source may stage this publication without writing storage, advancing its cursor or moving execution. */
+  async checkPublish(agentId: string, input: PublicationCursor): Promise<SourceRecord> {
+    return (await this.publication(agentId, input)).record;
+  }
+
+  async publish(agentId: string, input: { generation: string; sequence: number; snapshot: SourceSnapshot }): Promise<SourceRecord> {
+    const cursor = { generation: input.generation, sequence: input.sequence, snapshot: input.snapshot.digest };
+    const checked = await this.publication(agentId, cursor, input.snapshot.source);
+    let record = checked.record;
+    const authority = checked.authority;
     if (input.sequence === record.sequence) return record;
     // The persistence boundary validates even an incomplete manifest; it never makes an incomplete version movable.
     await this.options.persist(agentId, input.snapshot);
     for (let tries = 0; tries < 8; tries++) {
-      check(record);
+      checkPublication(record, cursor, input.snapshot.source);
       if (input.sequence === record.sequence) return record;
       const next: SourceRecord = { ...record, sequence: input.sequence,
         ...(input.snapshot.complete && !input.snapshot.blockers.length ? { snapshot: input.snapshot.digest } : {}),
@@ -144,6 +167,46 @@ export class SourceSync {
       record = await this.get(agentId) ?? (() => { throw busy(); })();
     }
     throw busy();
+  }
+
+  /** Restore only an already accepted immutable setup cache. Owner authorization belongs to the HTTP boundary;
+   * source revocation, cursors, execution ownership and managed working folders are never changed here. */
+  async restore(agentId: string, snapshot: SourceSnapshot): Promise<{ digest: string; scope: "setup"; restored: true }> {
+    validateSourceSnapshot(snapshot);
+    if (snapshot.scope !== "setup" || !snapshot.complete || snapshot.blockers.length)
+      throw new ApiError("input_invalid", "Restore requires one complete setup-scoped snapshot.");
+    const entry = await this.entry(agentId), record = await this.get(agentId);
+    const check = (current: AgentEntry, held: SourceRecord | undefined): void => {
+      if (!held || held.agent_id !== agentId || held.snapshot !== snapshot.digest || !matches(held.source, snapshot.source))
+        throw new ApiError("precondition_failed", "Restore requires this agent's exact accepted source snapshot.");
+      const binding = sourceSyncOf(current.revision!.body);
+      if (binding && (binding.id !== held.id || binding.snapshot !== snapshot.digest || binding.project !== snapshot.digest))
+        throw new ApiError("precondition_failed", "Restore cannot replace a different managed setup checkpoint.");
+    };
+    check(entry, record);
+    try {
+      const held = await this.options.read(agentId, snapshot.digest);
+      validateSourceSnapshot(held);
+      if (canonical(held) !== canonical(snapshot)) throw new SnapshotError("corrupt", "The retained setup cache differs from its accepted snapshot.");
+    } catch (error) {
+      // Only an absent cache is recoverable. Corruption, denied storage, missing pinned disks and unresolved remote
+      // writes retain their ordinary refusal; no restore silently replaces retained content.
+      if (!(error instanceof SnapshotError) || error.code !== "missing") throw error;
+      await this.options.persist(agentId, snapshot);
+      const restored = await this.options.read(agentId, snapshot.digest);
+      validateSourceSnapshot(restored);
+      if (canonical(restored) !== canonical(snapshot)) throw new SnapshotError("corrupt", "The restored setup cache did not verify exactly.");
+    }
+    const current = await this.entry(agentId), held = await this.get(agentId);
+    check(current, held);
+    if (current.revision!.id !== entry.revision!.id || canonical(held) !== canonical(record)
+      || !await this.store.settings.replaceIf(sourceKey(agentId), record, record)) throw busy();
+    // A project checkpoint can advance independently of the source row. A late change refuses this receipt while
+    // retaining at most immutable validated cache bytes; it cannot activate or alter the newer project.
+    const final = await this.entry(agentId);
+    check(final, await this.get(agentId));
+    if (final.revision!.id !== entry.revision!.id) throw busy();
+    return { digest: snapshot.digest, scope: "setup", restored: true };
   }
 
   private guard(record: SourceRecord): SettingsGuard {
@@ -168,11 +231,14 @@ export class SourceSync {
   }
 
   /** One atomic ownership cutover. Retrying after an uncertain response returns the same managed agent. */
-  async move(agentId: string): Promise<AgentEntry> {
+  async move(agentId: string, expected?: { snapshot: string }): Promise<AgentEntry> {
     const entry = await this.entry(agentId);
     const record = await this.get(agentId);
     if (!record) throw new ApiError("agent_not_runnable", "Connect this agent's source and sync its setup first.");
     const moved = sourceSyncOf(entry.revision!.body);
+    // The caller's reviewed digest is checked against the same record that apply fences in its
+    // revision transaction, including a publication that races destination preparation.
+    if (expected && (record.snapshot !== expected.snapshot || moved?.id === record.id && moved.snapshot !== expected.snapshot)) throw busy();
     if (moved?.id === record.id) return entry;
     const authority = await this.authorized(agentId, "move", record);
     return await this.apply(entry, record, authority, true);

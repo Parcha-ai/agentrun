@@ -9,7 +9,7 @@ import { SourcePreparationError } from "./prepare.js";
 import { sourceToolConnections } from "./destination.js";
 import { SourceSync, type SourcePreparation, type SourceSyncOptions } from "./registry.js";
 import { commitSourceSnapshot, readSourceSnapshot, validateSourceSnapshot, SnapshotError } from "./snapshots.js";
-import { sourceSyncOf } from "./types.js";
+import { sourceDeploymentOf, sourceSyncOf } from "./types.js";
 import { sourceSnapshotReader, sourceWorkspace, type SourceWorkspaceOptions } from "./workspace.js";
 import { unresolvedProjects, type ProjectIssue } from "./checkpoint-gate.js";
 import { withSourceIO } from "./io.js";
@@ -21,7 +21,11 @@ export interface SourceStatus {
   readonly state: "needs_connection" | "paused" | "syncing" | "needs_attention" | "ready" | "moved" | "conflict";
   readonly blockers: readonly SourceSnapshotBlocker[];
   readonly snapshot?: string;
+  readonly scope?: "setup" | "project";
+  readonly exclusions?: SourceSnapshot["exclusions"];
   readonly current_snapshot?: string;
+  /** Current managed skills checkpoint, independently pinned from the imported source configuration. */
+  readonly current_project?: string;
   readonly connection?: { readonly connector_id: string; readonly target_id: string };
   readonly files?: number;
   readonly bytes?: number;
@@ -40,7 +44,7 @@ export function sourceService(store: Store, workspace: SourceWorkspaceOptions,
   const sync = new SourceSync(store, {
     authorize: async (agentId) => {
       const record = await sync.get(agentId), entry = await getAgent(store, agentId);
-      const connection = record?.connection ?? nativeOf(entry?.revision?.body)?.remote;
+      const connection = record?.connection ?? sourceDeploymentOf(entry?.revision?.body) ?? nativeOf(entry?.revision?.body)?.remote;
       if (!connection) {
         if (localAuthorize) return localAuthorize(agentId, "move");
         throw new ApiError("agent_not_runnable", "Enable source sync from this agent's connector before moving it.");
@@ -75,24 +79,25 @@ export function sourceService(store: Store, workspace: SourceWorkspaceOptions,
       const entry = await getAgent(store, agentId);
       if (!entry?.revision || entry.agent.purgedAt || entry.agent.archivedAt) throw new ApiError("not_found", "Choose an active connected agent.");
       const record = await sync.get(agentId), binding = sourceSyncOf(entry.revision.body);
-      if (!record) return { enabled: false, moved: false, state: "needs_connection", ...(nativeOf(entry.revision.body)?.remote ? { connection: nativeOf(entry.revision.body)!.remote } : {}), blockers: [{ code: "source_consent", message: "Enable sync on this agent's source connection to bring its setup to AgentRun." }] };
+      const pendingConnection = sourceDeploymentOf(entry.revision.body) ?? nativeOf(entry.revision.body)?.remote;
+      if (!record) return { enabled: false, moved: false, state: "needs_connection", ...(pendingConnection ? { connection: pendingConnection } : {}), blockers: [{ code: "source_consent", message: "Enable sync on this agent's source connection to bring its setup to AgentRun." }] };
       const moved = binding?.id === record.id;
-      const common = { enabled: record.enabled, moved, ...(record.snapshot ? { snapshot: record.snapshot } : {}),
+      let common: { enabled: boolean; moved: boolean; snapshot?: string; scope?: "setup" | "project"; exclusions?: SourceSnapshot["exclusions"]; current_project?: string; current_snapshot?: string; connection?: { connector_id: string; target_id: string } } = { enabled: record.enabled, moved, ...(record.snapshot ? { snapshot: record.snapshot } : {}),
         ...(binding ? { current_snapshot: binding.snapshot } : {}), ...(record.connection ? { connection: record.connection } : {}) };
-      const projectIssues = moved ? await unresolvedProjects(store, agentId) : [];
-      if (projectIssues.length) return { ...common, state: "needs_attention", project_issues: projectIssues,
-        blockers: [{ code: "project_not_saved", message: "A run’s project changes need review before another run can start. Its files and receipts are retained." }] };
-      if (!record.enabled) return { ...common, state: "paused", blockers: [] };
-      if (record.attempt?.blockers.length) return { ...common, state: "needs_attention", blockers: record.attempt.blockers };
-      if (!record.snapshot) return { ...common, state: "syncing", blockers: [] };
-      if (moved && await sync.conflicts(entry, record)) {
-        return { ...common, state: "conflict", blockers: [{ code: "managed_changes", message: "Files or settings changed on both the source and AgentRun. Choose which version to keep before applying this update." }] };
-      }
-      let snapshot: SourceSnapshot;
-      try { snapshot = await sync.options.read(agentId, record.snapshot); }
+      let snapshot: SourceSnapshot | undefined;
+      try { if (record.snapshot) { snapshot = await sync.options.read(agentId, record.snapshot); common = { ...common, scope: snapshot.scope ?? "project", ...(snapshot.exclusions ? { exclusions: snapshot.exclusions } : {}), ...(snapshot.scope === "setup" && binding ? { current_project: binding.project } : {}) }; } }
       catch (error) {
         if (error instanceof SnapshotError) return { ...common, state: "needs_attention", blockers: [{ code: `snapshot_${error.code}`, message: error.message }] };
         throw error;
+      }
+      const projectIssues = moved ? await unresolvedProjects(store, agentId) : [];
+      if (projectIssues.length) return { ...common, tool_connections: snapshot ? await sourceToolConnections(store, agentId, snapshot) : [], state: "needs_attention", project_issues: projectIssues,
+        blockers: [{ code: "project_not_saved", message: "A run’s project changes need review before another run can start. Its files and receipts are retained." }] };
+      if (!record.enabled) return { ...common, state: "paused", blockers: [] };
+      if (record.attempt?.blockers.length) return { ...common, state: "needs_attention", blockers: record.attempt.blockers };
+      if (!record.snapshot || !snapshot) return { ...common, state: "syncing", blockers: [] };
+      if (moved && await sync.conflicts(entry, record)) {
+        return { ...common, state: "conflict", blockers: [{ code: "managed_changes", message: "Files or settings changed on both the source and AgentRun. Choose which version to keep before applying this update." }] };
       }
       const sizes = { files: snapshot.entries.filter(item => item.type === "file").length, bytes: snapshot.entries.reduce((sum, item) => sum + item.bytes, 0), skills: snapshot.skills.length, tools: snapshot.configuration.tools.length,
         tool_connections: await sourceToolConnections(store, agentId, snapshot) };

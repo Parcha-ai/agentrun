@@ -324,6 +324,7 @@ test("full profile per-run bootstrap is opt-in, keeps source deployment, and ref
   const saved = await s.token("PUT", "/settings/mcp-servers/mail/composio", bootstrapSave);
   assert.equal(saved.status, 200, JSON.stringify(saved.body));
   assert.equal((await s.server.store.mcp.server("mail")).sealed, null);
+  assert.equal((await s.token("GET", "/capabilities")).body.source_deployment.version, 1);
   assert.equal((await s.token("GET", "/settings/mcp-servers/mail")).body.composio_per_run, true);
   const from = s.composio.calls.length;
   const run = await runAs(s.token, { composio_user_id: BARE, connected_account_id: BARE_ACCOUNT });
