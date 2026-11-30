@@ -271,9 +271,22 @@ test("the contract's operations are as vendored; this server's own are added and
       assert.ok(isDeepStrictEqual(same, vendoredSame), "getAgent is the contract's but for its 200's tools");
       continue;
     }
-    if (op.operationId === "cancelRun" || op.operationId === "createRun" || op.operationId === "stopRun") {
-      // What a cancel's 202 reads here, how long a run create's key replays, and what a stopped run's pending reads: the
-      // contract's description, then this server's own reading of it.
+    if (op.operationId === "createRun") {
+      // How long a run create's key replays (its description, after the contract's), and replayonly/1: the create read as
+      // what its key holds, a header parameter after the contract's own.
+      assert.deepEqual(Object.keys(changes).sort(), ["description", "parameters"]);
+      assert.deepEqual([changes.description, changes.parameters], ["runorigin/1", "replayonly/1"]);
+      assert.ok(op.description.startsWith(original.description.trimEnd()), "the contract's description comes first");
+      assert.deepEqual(op.parameters.slice(0, original.parameters.length), original.parameters, "the contract's parameters come first");
+      assert.deepEqual(op.parameters.slice(original.parameters.length).map((one) => [one.name, one.in, one["x-agentrun-serve"]]), [["AgentRun-Replay-Only", "header", "replayonly/1"]]);
+      const { description: _a, parameters: _p, ...same } = rest;
+      const { description: _b, parameters: _q, ...vendoredSame } = original;
+      assert.ok(isDeepStrictEqual(same, vendoredSame), "createRun is the contract's but for its description and its added header");
+      continue;
+    }
+    if (op.operationId === "cancelRun" || op.operationId === "stopRun") {
+      // What a cancel's 202 reads here and what a stopped run's pending reads: the contract's description, then this
+      // server's own reading of it.
       assert.deepEqual(Object.keys(changes), ["description"]);
       assert.ok(op.description.startsWith(original.description.trimEnd()), "the contract's description comes first");
       const { description: _a, ...same } = rest;
