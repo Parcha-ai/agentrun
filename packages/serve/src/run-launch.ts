@@ -124,12 +124,15 @@ export interface SourceProjectLaunch {
   readonly digest: string;
   /** SHA-256 of the private complete marker's exact bytes. */
   readonly receipt: string;
+  /** Bytes and mode metadata are staged; the first attached synced computer must verify materialization. */
+  readonly materialization?: "sync";
   /** Exact preplaced upload paths, pinned in the private marker; never a whole inputs/ exclusion. */
   readonly inputs?: readonly string[];
 }
 
 export function sourceProjectOf(value: unknown): SourceProjectLaunch | undefined {
-  if (!isObject(value) || value.version !== 1 || Object.keys(value).length !== (value.inputs === undefined ? 5 : 6)
+  if (!isObject(value) || value.version !== 1 || Object.keys(value).length !== 5 + (value.inputs === undefined ? 0 : 1) + (value.materialization === undefined ? 0 : 1)
+    || value.materialization !== undefined && value.materialization !== "sync"
     || typeof value.baselineRevision !== "string" || !ID.test(value.baselineRevision)) return undefined;
   for (const key of ["sourceId", "digest", "receipt"]) if (typeof value[key] !== "string" || !/^[a-f0-9]{64}$/.test(value[key])) return undefined;
   if (value.inputs !== undefined) {

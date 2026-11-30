@@ -105,7 +105,7 @@ function views(refusal) {
   return { open, opened, closed, holds, gones };
 }
 
-async function claim(setting, { mode = 1, keys = {}, groups = ["exec", "files", "processes"], existing, view, machine, unprepared = false, kinds = KINDS, onConnected, onStarting, hostWhy, hadComputer, epoch = 3, list, spec = SPEC, workspaceExec, networks, boxAllow } = {}) {
+async function claim(setting, { mode = 1, keys = {}, groups = ["exec", "files", "processes"], existing, view, machine, unprepared = false, kinds = KINDS, onConnected, onStarting, hostWhy, hadComputer, epoch = 3, list, spec = SPEC, workspaceExec, networks, boxAllow, requiredFolder } = {}) {
   const root = scratch();
   const store = memoryStore();
   const sealKey = randomBytes(32);
@@ -116,7 +116,7 @@ async function claim(setting, { mode = 1, keys = {}, groups = ["exec", "files", 
   const revokeMount = async () => void (record.revoked += 1);
   const workspace = localWorkspace(root);
   if (workspaceExec) { const execute = workspace.exec.bind(workspace); workspace.exec = (argv, options) => workspaceExec(argv, options, execute); }
-  const run = () => computerForClaim({ runId: "run-1", epoch, computer: setting, ...(boxAllow ? { boxAllow } : {}) }, store, { mode, kinds, sealKey, providers, spec, workspace, check: { readBackOf, epoch }, revokeMount, ...(view ? { openComputerView: view.open } : {}), ...(onConnected ? { onConnected } : {}), ...(onStarting ? { onStarting } : {}), ...(hostWhy ? { hostWhy } : {}), ...(hadComputer ? { hadComputer } : {}) });
+  const run = () => computerForClaim({ runId: "run-1", epoch, computer: setting, ...(boxAllow ? { boxAllow } : {}) }, store, { mode, kinds, sealKey, providers, spec, workspace, ...(requiredFolder ? { requiredFolder } : {}), check: { readBackOf, epoch }, revokeMount, ...(view ? { openComputerView: view.open } : {}), ...(onConnected ? { onConnected } : {}), ...(onStarting ? { onStarting } : {}), ...(hostWhy ? { hostWhy } : {}), ...(hadComputer ? { hadComputer } : {}) });
   return { root, record, run };
 }
 
@@ -627,3 +627,15 @@ test("where a computer reaches: none made with none, the list made with a list, 
     await answer.release();
   }
 });
+for (const [name, setting, options] of [
+  ["bind", { kind: "sandbox", provider: "docker" }, {}],
+  ["mount", { kind: "sandbox", provider: "modal" }, { mode: 2, keys: { MODAL_TOKEN_ID: "mi", MODAL_TOKEN_SECRET: "ms" } }],
+  ["none", { kind: "none" }, {}],
+]) {
+  test(`a staged source requiring sync refuses ${name} before starting or changing its folder`, async () => {
+    const { run, record } = await claim(setting, { ...options, requiredFolder: "sync" });
+    await assert.rejects(run(), error => error.code === "computer_unavailable");
+    assert.deepEqual(record.created, []);
+    assert.equal(record.revoked, 0);
+  });
+}

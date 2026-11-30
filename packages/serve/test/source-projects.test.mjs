@@ -12,6 +12,7 @@ import { beginSourceIO, requireSourceIOIdle } from "../dist/source-sync/io.js";
 import { FiringMoved, openSqliteStore } from "../dist/store/index.js";
 import { withHeldFiles } from "../dist/runs-over-store.js";
 import { FakeArchilDisk } from "./fixtures/archil-fake.mjs";
+import { ArchilExecUnsupported } from '../dist/workspace/archil-exec.js';
 
 const sha = bytes => createHash("sha256").update(bytes).digest("hex");
 const binary = Uint8Array.of(0, 255, 128, 13, 10);
@@ -62,12 +63,15 @@ for (const kind of ["local", "archil"]) {
     }
   });
   test(`${kind}: a required preparation failure never returns a receipt and rolls back before admission`, async t => {
-    const f = await setup(t, kind), failure = new Error("fixture mode capability failed");
-    f.destination.preparation.applyModes = async () => { throw failure; };
-    await assert.rejects(projectPlacement(f.options).place(f.given), actual => actual === failure);
-    assert.equal(f.state.undone, 1); assert.equal(f.state.ended, 1);
-    assert.equal(f.state.settled, 0, "failed destination writes retain the durable I/O receipt even after attempted rollback");
-    assert.equal(JSON.parse(new TextDecoder().decode(await f.control.read("source-seed.json"))).phase, "writing");
+    for (const mode of ['uncertain', 'unsupported', 'rollback-failed']) {
+      const f = await setup(t, kind), failure = mode === 'uncertain' ? new Error('fixture mode capability failed') : new ArchilExecUnsupported('REFUSED', 'fixture provider declined execution');
+      f.destination.preparation.applyModes = async () => { throw failure; };
+      if (mode === 'rollback-failed') f.destination.undo = async () => { f.state.undone++; throw new Error('fixture rollback unavailable'); };
+      await assert.rejects(projectPlacement(f.options).place(f.given), actual => actual === failure);
+      assert.equal(f.state.undone, 1); assert.equal(f.state.ended, 1);
+      assert.equal(f.state.settled, mode === 'unsupported' ? 1 : 0, 'only a known unexecuted operation plus confirmed rollback releases ownership');
+      assert.equal(JSON.parse(new TextDecoder().decode(await f.control.read('source-seed.json'))).phase, 'writing');
+    }
   });
   test(`${kind}: a missing immutable source never allocates a destination`, async t => {
     const f = await setup(t, kind);

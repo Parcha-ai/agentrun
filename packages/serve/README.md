@@ -1369,7 +1369,7 @@ passes the binding's conformance cases (below) needs no change here.
   (`aws-us-east-1`, `aws-us-west-2`, `aws-eu-west-1` and `gcp-us-central1`, the regions Archil's SDK names; `GET` lists
   them in `regions`), the S3 URL is the region's (`https://s3.green.us-east-1.aws.prod.archil.com` for `aws-us-east-1`)
   and `s3Url` may be left out; one given is used instead, and `GET` says which in `s3UrlFrom`. Any other region needs
-  its `s3Url`;
+  its `s3Url`. Control and object requests use the process’s installed HTTP proxy and TLS trust. Credentials stay limited to the configured endpoints, redirects are refused, and an exec with a lost answer is not submitted again;
   `DELETE` turns it off. The default exec image is Docker's `buildpack-deps:trixie-scm` pinned by digest (git 2.47),
   because Archil's own has git 2.34 and a read-only bash policy runs git only at 2.43 or later. An image you name needs
   git 2.43 for that too, and GNU coreutils and perl, as Debian-family images have. A Modal, E2B or Agent37 sandbox
@@ -3085,6 +3085,14 @@ letter, at most 32, with no underscores, so `mcp__<server>__<tool>` splits one w
 data directory's store, which holds no value in the clear. The server does not start without its seal key. A `PUT` that
 sends no `token` (or no `headers`) keeps the sealed credential, as long as the auth type and the URL's origin stay the
 same: a saved credential never goes to another origin unless you send it again.
+
+Authenticated saved-server responses include `endpoint_fingerprint`, an opaque commitment to the server's name and
+complete canonical URL under this install's seal key. The displayed URL still hides its path and query. A refresh
+keeps the fingerprint; changing the name, URL or seal key changes it. When choosing a verified per-run equivalent for
+an imported source tool, send the latest value as `equivalent.endpoint_fingerprint` with its `source_url`,
+`requirement_digest` and reviewed `snapshot` to `POST /agents/{id}/source/tools`. Missing proof is `422`; changed proof
+or a connection changed during binding is `412`. Read the connection again before retrying. A retained stale binding
+is not ready and cannot authorize activation or a run.
 
 Each saved server records where its tools come from, `source` and `toolkit`, which a template's `mcp` needs are matched
 on at apply ([templates](templates/README.md#agentmd)). The source is what made the server, recorded when it is saved
@@ -6405,3 +6413,47 @@ pnpm --filter @parcha/agentrun-serve test
 ```
 
 The tests start a real runner on the faux model, both kinds of run: no key, no network.
+
+### Hosted tool approvals
+
+An accounts-off server behind a trusted backend can enable `AGENTRUN_HOST_APPROVALS=1`
+(`hostApprovals: true` when embedded). This works with the full profile, including source
+deployments, or with `AGENTRUN_API_ONLY=1`. Enabling it with accounts on refuses startup.
+`GET /v2/capabilities` reports `approvals.delegated`.
+
+Tools set to `ask` park at each call. The backend reads the run's `pending` approval and,
+after authenticating the person and authorizing their workspace and exact run, sends
+`POST /v2/runs/{run_id}/approvals/{approval_id}` with `decision: "allow"` or `"deny"`.
+An allowed destructive call also requires `confirm_destructive: true`. An answer applies
+to that call alone; the same answer is idempotent and a conflicting answer is refused.
+The backend must keep approval waits alive and expose their decisions to the person.
+
+Only a token configured when the server starts has this delegated authority. Keep it in
+the backend, never in an agent's environment, tools or browser. Console cookies, API keys,
+connector credentials and run credentials cannot answer. Without this opt-in, the owner's
+password session remains the only way to answer approvals.
+
+
+A source-aware host may restore an absent immutable setup cache through
+`POST /v2/agents/:id/source/restore` with `{ snapshot }` when
+`capabilities.source_deployment.setup_restore` is `1`. This requires an owner password session or
+configured operator token, and exactly the complete setup snapshot already accepted for that agent.
+For a moved agent, both the source snapshot and current managed project must match. The response is
+`{ digest, scope: "setup", restored: true }` only after verified storage readback and unchanged source
+metadata checks. An existing identical cache is idempotent; corrupt or unavailable retained storage
+is refused. Restoration changes no source grant, cursor, revision, activation, working files or project
+review receipt. A missing unpinned cache reports `snapshot_missing`; pinned run storage and pending or
+removing disks keep their prerequisite refusals. Hosts must recover from their own verified artifact
+store, not recapture or substitute source bytes as part of a status read.
+
+Cache reads verify each blob’s exact length and SHA-256 using a bounded read. Blob verification and
+transfer use at most 32 concurrent operations; every started operation settles before return. All
+existing blobs are checked before any write, and the complete manifest is always published last.
+
+Setup-only source projects on a synced Mode 2 computer stage exact files and mode metadata through
+storage APIs. Their private launch receipt records `materialization: "sync"`; it does not claim
+physical mode verification. Before the first native session or task tool is available, the runner
+checks the attached synced computer's full inventory, file hashes and modes and durably records that
+proof under the live run claim. A later claim keeps managed edits. Direct mounts and complete Git
+projects still require verified storage-side preparation. Setup placement uses bounded concurrent
+file I/O after complete preflight, creates directories in parent order, and publishes its receipt last.

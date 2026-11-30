@@ -34,6 +34,7 @@ import { randomBytes } from "node:crypto";
 import type { ArchilDisk, ArchilExecNetwork, ArchilImage } from "./archil-disk.js";
 import { asOwnWords, providerErrorLine, providerFailed, type ProviderTell } from "./provider-error-words.js";
 import { type ExecResult, WorkspaceError } from "./workspace.js";
+import { ArchilApiError } from "disk";
 
 /** Archil cuts an exec call at 300 s. */
 export const MAX_EXEC_MS = 300_000;
@@ -88,6 +89,11 @@ export type ExecJob = {
  *  naming Archil's status and code; Archil's own go to the runner log. */
 export class ArchilEgressRefused extends WorkspaceError {
   override name = "ArchilEgressRefused";
+}
+
+/** The provider explicitly declined execution before starting a command. Transport failures are never this type. */
+export class ArchilExecUnsupported extends WorkspaceError {
+  override name = "ArchilExecUnsupported";
 }
 
 /** Whether `error`, from an exec that asked for a network policy, is Archil refusing the policy itself: a 402 or a 403
@@ -222,6 +228,10 @@ export async function archilExec(disk: ArchilDisk, job: ExecJob): Promise<ExecRe
     answer = await Promise.race([disk.exec(request), gaveUp]);
   } catch (error) {
     if (error instanceof WorkspaceError) throw error;
+    if (error instanceof ArchilApiError && Number.isInteger(error.status) && error.status >= 200 && error.status <= 599
+      && error.message === "Exec is not enabled") {
+      throw new ArchilExecUnsupported("REFUSED", "This storage account does not support execution required to prepare this destination. Select a supported synced computer or configure storage execution before running the agent.", { path, cause: error });
+    }
     const status = (error as { status?: unknown })?.status;
     if (job.network !== undefined && refusesNetwork(error)) {
       const code = (error as { code?: unknown }).code;

@@ -1206,6 +1206,9 @@ export type Capabilities = {
   features: Features;
   regions: Array<Region>;
   limits: Limits;
+  approvals?: {
+    delegated: boolean;
+  };
   learning_model: {
     location: "server" | "native";
     ready: boolean;
@@ -1340,8 +1343,12 @@ export type Capabilities = {
   };
   source_deployment?: false | {
     version: 1;
+    project_review?: 1;
+    tool_selection?: 1;
+    setup_restore?: 1;
     runtimes: Array<"claude-code" | "codex" | "pi">;
     scopes: Array<"setup">;
+    native_exclusions?: Array<"apps" | "plugins" | "image_generation" | "cloud_skills" | "goals" | "web_search">;
     repository?: {
       version: 1;
       provider: "github";
@@ -1570,6 +1577,51 @@ export type BindSourceRepositoryBody = {
   ref: string;
 };
 export type BindSourceRepositoryResponse = {
+  project_review?: {
+    snapshot: string;
+    revision: string;
+    current_project: string;
+    receipts: Array<{
+      run_id: string;
+      entry_id: number;
+    } | {
+      run_id: string;
+      entry_id: null;
+      attempt_epoch: number;
+    }>;
+    request_id?: string;
+    version: 1;
+    can_continue: boolean;
+    last_review?: {
+      snapshot: string;
+      revision: string;
+      current_project: string;
+      receipts: Array<{
+        run_id: string;
+        entry_id: number;
+      } | {
+        run_id: string;
+        entry_id: null;
+        attempt_epoch: number;
+      }>;
+      request_id: string;
+    };
+  };
+  tool_selection?: {
+    catalog_digest?: string;
+    snapshot: string;
+    revision: string;
+    source_tools: Array<{
+      name: string;
+      selected: boolean;
+      tools?: Array<string>;
+      available_tools?: Array<{
+        name: string;
+        description?: string;
+      }>;
+    }>;
+    added_tools: Array<string>;
+  };
   repository?: {
     provider: "github";
     access: "read";
@@ -1651,9 +1703,55 @@ export type BindSourceToolBody = {
   equivalent?: {
     source_url: string;
     requirement_digest: string;
+    endpoint_fingerprint: string;
   };
 };
 export type BindSourceToolResponse = {
+  project_review?: {
+    snapshot: string;
+    revision: string;
+    current_project: string;
+    receipts: Array<{
+      run_id: string;
+      entry_id: number;
+    } | {
+      run_id: string;
+      entry_id: null;
+      attempt_epoch: number;
+    }>;
+    request_id?: string;
+    version: 1;
+    can_continue: boolean;
+    last_review?: {
+      snapshot: string;
+      revision: string;
+      current_project: string;
+      receipts: Array<{
+        run_id: string;
+        entry_id: number;
+      } | {
+        run_id: string;
+        entry_id: null;
+        attempt_epoch: number;
+      }>;
+      request_id: string;
+    };
+  };
+  tool_selection?: {
+    catalog_digest?: string;
+    snapshot: string;
+    revision: string;
+    source_tools: Array<{
+      name: string;
+      selected: boolean;
+      tools?: Array<string>;
+      available_tools?: Array<{
+        name: string;
+        description?: string;
+      }>;
+    }>;
+    added_tools: Array<string>;
+  };
   repository?: {
     provider: "github";
     access: "read";
@@ -1964,6 +2062,51 @@ export type GetNativeResponse = {
 
 /** Read source sync and managed Move readiness (GET /agents/{agent_id}/source). */
 export type GetSourceSyncResponse = {
+  project_review?: {
+    snapshot: string;
+    revision: string;
+    current_project: string;
+    receipts: Array<{
+      run_id: string;
+      entry_id: number;
+    } | {
+      run_id: string;
+      entry_id: null;
+      attempt_epoch: number;
+    }>;
+    request_id?: string;
+    version: 1;
+    can_continue: boolean;
+    last_review?: {
+      snapshot: string;
+      revision: string;
+      current_project: string;
+      receipts: Array<{
+        run_id: string;
+        entry_id: number;
+      } | {
+        run_id: string;
+        entry_id: null;
+        attempt_epoch: number;
+      }>;
+      request_id: string;
+    };
+  };
+  tool_selection?: {
+    catalog_digest?: string;
+    snapshot: string;
+    revision: string;
+    source_tools: Array<{
+      name: string;
+      selected: boolean;
+      tools?: Array<string>;
+      available_tools?: Array<{
+        name: string;
+        description?: string;
+      }>;
+    }>;
+    added_tools: Array<string>;
+  };
   repository?: {
     provider: "github";
     access: "read";
@@ -2364,6 +2507,51 @@ export type MoveSourceAgentBody = {
 export type MoveSourceAgentResponse = {
   agent: Agent;
   source: {
+    project_review?: {
+      snapshot: string;
+      revision: string;
+      current_project: string;
+      receipts: Array<{
+        run_id: string;
+        entry_id: number;
+      } | {
+        run_id: string;
+        entry_id: null;
+        attempt_epoch: number;
+      }>;
+      request_id?: string;
+      version: 1;
+      can_continue: boolean;
+      last_review?: {
+        snapshot: string;
+        revision: string;
+        current_project: string;
+        receipts: Array<{
+          run_id: string;
+          entry_id: number;
+        } | {
+          run_id: string;
+          entry_id: null;
+          attempt_epoch: number;
+        }>;
+        request_id: string;
+      };
+    };
+    tool_selection?: {
+      catalog_digest?: string;
+      snapshot: string;
+      revision: string;
+      source_tools: Array<{
+        name: string;
+        selected: boolean;
+        tools?: Array<string>;
+        available_tools?: Array<{
+          name: string;
+          description?: string;
+        }>;
+      }>;
+      added_tools: Array<string>;
+    };
     repository?: {
       provider: "github";
       access: "read";
@@ -2469,6 +2657,51 @@ export type ResolveSourceSyncBody = {
 export type ResolveSourceSyncResponse = {
   agent: Agent;
   source: {
+    project_review?: {
+      snapshot: string;
+      revision: string;
+      current_project: string;
+      receipts: Array<{
+        run_id: string;
+        entry_id: number;
+      } | {
+        run_id: string;
+        entry_id: null;
+        attempt_epoch: number;
+      }>;
+      request_id?: string;
+      version: 1;
+      can_continue: boolean;
+      last_review?: {
+        snapshot: string;
+        revision: string;
+        current_project: string;
+        receipts: Array<{
+          run_id: string;
+          entry_id: number;
+        } | {
+          run_id: string;
+          entry_id: null;
+          attempt_epoch: number;
+        }>;
+        request_id: string;
+      };
+    };
+    tool_selection?: {
+      catalog_digest?: string;
+      snapshot: string;
+      revision: string;
+      source_tools: Array<{
+        name: string;
+        selected: boolean;
+        tools?: Array<string>;
+        available_tools?: Array<{
+          name: string;
+          description?: string;
+        }>;
+      }>;
+      added_tools: Array<string>;
+    };
     repository?: {
       provider: "github";
       access: "read";
@@ -2543,6 +2776,16 @@ export type ResolveSourceSyncResponse = {
   };
 };
 
+/** Restore only an exact accepted setup cache without changing agent or project state (POST /agents/{agent_id}/source/restore). */
+export type RestoreSourceSetupBody = {
+  snapshot: Record<string, unknown>;
+};
+export type RestoreSourceSetupResponse = {
+  digest: string;
+  scope: "setup";
+  restored: true;
+};
+
 /** Acknowledge exact unresolved run receipts and allow later runs to use the saved project (POST /agents/{agent_id}/source/project-review). */
 export type ReviewSourceProjectBody = {
   receipts: Array<{
@@ -2553,8 +2796,66 @@ export type ReviewSourceProjectBody = {
     entry_id: null;
     attempt_epoch: number;
   }>;
+} | {
+  snapshot: string;
+  revision: string;
+  current_project: string;
+  receipts: Array<{
+    run_id: string;
+    entry_id: number;
+  } | {
+    run_id: string;
+    entry_id: null;
+    attempt_epoch: number;
+  }>;
+  request_id: string;
 };
 export type ReviewSourceProjectResponse = {
+  project_review?: {
+    snapshot: string;
+    revision: string;
+    current_project: string;
+    receipts: Array<{
+      run_id: string;
+      entry_id: number;
+    } | {
+      run_id: string;
+      entry_id: null;
+      attempt_epoch: number;
+    }>;
+    request_id?: string;
+    version: 1;
+    can_continue: boolean;
+    last_review?: {
+      snapshot: string;
+      revision: string;
+      current_project: string;
+      receipts: Array<{
+        run_id: string;
+        entry_id: number;
+      } | {
+        run_id: string;
+        entry_id: null;
+        attempt_epoch: number;
+      }>;
+      request_id: string;
+    };
+  };
+  tool_selection?: {
+    catalog_digest?: string;
+    snapshot: string;
+    revision: string;
+    source_tools: Array<{
+      name: string;
+      selected: boolean;
+      tools?: Array<string>;
+      available_tools?: Array<{
+        name: string;
+        description?: string;
+      }>;
+    }>;
+    added_tools: Array<string>;
+  };
   repository?: {
     provider: "github";
     access: "read";
@@ -2643,6 +2944,182 @@ export type SetSourceSyncBody = {
   enabled: boolean;
 };
 export type SetSourceSyncResponse = {
+  project_review?: {
+    snapshot: string;
+    revision: string;
+    current_project: string;
+    receipts: Array<{
+      run_id: string;
+      entry_id: number;
+    } | {
+      run_id: string;
+      entry_id: null;
+      attempt_epoch: number;
+    }>;
+    request_id?: string;
+    version: 1;
+    can_continue: boolean;
+    last_review?: {
+      snapshot: string;
+      revision: string;
+      current_project: string;
+      receipts: Array<{
+        run_id: string;
+        entry_id: number;
+      } | {
+        run_id: string;
+        entry_id: null;
+        attempt_epoch: number;
+      }>;
+      request_id: string;
+    };
+  };
+  tool_selection?: {
+    catalog_digest?: string;
+    snapshot: string;
+    revision: string;
+    source_tools: Array<{
+      name: string;
+      selected: boolean;
+      tools?: Array<string>;
+      available_tools?: Array<{
+        name: string;
+        description?: string;
+      }>;
+    }>;
+    added_tools: Array<string>;
+  };
+  repository?: {
+    provider: "github";
+    access: "read";
+    state: "pending" | "ready" | "needs_attention";
+    server?: string;
+    owner?: string;
+    repo?: string;
+    ref?: string;
+  };
+  project_issues?: Array<{
+    run_id: string;
+    entry_id: number;
+    status: "pending" | "conflict" | "uncertain";
+    reason?: string;
+  } | {
+    run_id: string;
+    entry_id: null;
+    attempt_epoch: number;
+    status: "pending" | "conflict" | "uncertain";
+    reason?: string;
+  }>;
+  enabled: boolean;
+  moved: boolean;
+  state: "needs_connection" | "paused" | "syncing" | "needs_attention" | "ready" | "moved" | "conflict";
+  blockers: Array<{
+    code: string;
+    message: string;
+    path?: string;
+  }>;
+  snapshot?: string;
+  scope?: "setup" | "project";
+  exclusions?: Array<{
+    kind: "native" | "tool";
+    name: string;
+  } | {
+    kind: "skill";
+    name: string;
+    source: string;
+  }>;
+  current_snapshot?: string;
+  current_project?: string;
+  connection?: {
+    connector_id: string;
+    target_id: string;
+  };
+  files?: number;
+  bytes?: number;
+  skills?: number;
+  tools?: number;
+  tool_connections?: Array<{
+    name: string;
+    requirement?: {
+      name: string;
+      transport: "http" | "stdio";
+      url?: string;
+      credentials: Array<string>;
+      selection?: {
+        dialect: "exact" | "claude";
+        allow: Array<string> | null;
+        deny: Array<string>;
+      };
+      resources?: Array<"list" | "templates" | "read">;
+    };
+    requirement_digest?: string;
+    ready: boolean;
+    selected?: string;
+    candidates: Array<{
+      name: string;
+      auth: string;
+    }>;
+  }>;
+};
+
+/** Select destination tools without changing the captured setup or widening native permission rules (PUT /agents/{agent_id}/source/tool-selection). */
+export type SetSourceToolSelectionBody = {
+  snapshot: string;
+  revision: string;
+  source_tools: Array<{
+    name: string;
+    selected: boolean;
+    tools?: Array<string>;
+  }>;
+  added_tools: Array<string>;
+  catalog_digest?: string;
+};
+export type SetSourceToolSelectionResponse = {
+  project_review?: {
+    snapshot: string;
+    revision: string;
+    current_project: string;
+    receipts: Array<{
+      run_id: string;
+      entry_id: number;
+    } | {
+      run_id: string;
+      entry_id: null;
+      attempt_epoch: number;
+    }>;
+    request_id?: string;
+    version: 1;
+    can_continue: boolean;
+    last_review?: {
+      snapshot: string;
+      revision: string;
+      current_project: string;
+      receipts: Array<{
+        run_id: string;
+        entry_id: number;
+      } | {
+        run_id: string;
+        entry_id: null;
+        attempt_epoch: number;
+      }>;
+      request_id: string;
+    };
+  };
+  tool_selection?: {
+    catalog_digest?: string;
+    snapshot: string;
+    revision: string;
+    source_tools: Array<{
+      name: string;
+      selected: boolean;
+      tools?: Array<string>;
+      available_tools?: Array<{
+        name: string;
+        description?: string;
+      }>;
+    }>;
+    added_tools: Array<string>;
+  };
   repository?: {
     provider: "github";
     access: "read";
@@ -4674,6 +5151,7 @@ export type SaveComposioServerResponse = {
   server: {
     name: string;
     url: string;
+    endpoint_fingerprint: string;
     source: "composio" | "github" | "url";
     toolkit: string | null;
     auth: {
@@ -5107,6 +5585,7 @@ export type DeleteMcpServerResponse = {
 export type GetMcpServerResponse = {
   name: string;
   url: string;
+  endpoint_fingerprint: string;
   source: "composio" | "github" | "url";
   toolkit: string | null;
   auth: {
@@ -5160,6 +5639,7 @@ export type ListMcpServersResponse = {
   servers: Array<{
     name: string;
     url: string;
+    endpoint_fingerprint: string;
     source: "composio" | "github" | "url";
     toolkit: string | null;
     auth: {
@@ -5261,6 +5741,7 @@ export type RefreshMcpServerResponse = {
   server: {
     name: string;
     url: string;
+    endpoint_fingerprint: string;
     source: "composio" | "github" | "url";
     toolkit: string | null;
     auth: {
@@ -5324,6 +5805,7 @@ export type SaveMcpServerBody = {
 export type SaveMcpServerResponse = {
   name: string;
   url: string;
+  endpoint_fingerprint: string;
   source: "composio" | "github" | "url";
   toolkit: string | null;
   auth: {
@@ -8275,9 +8757,11 @@ export const OPERATIONS: Readonly<Record<string, Operation>> = {
   moveSourceAgent: {"method":"POST","path":"/agents/{agent_id}/source/move","pathParams":["agent_id"],"multiSegment":[],"query":[],"headers":[],"body":{"required":true,"types":["application/json"]},"answer":"json","secret":false,"publicFields":[],"tagged":false},
   getAgentPackage: {"method":"GET","path":"/agents/{agent_id}/package","pathParams":["agent_id"],"multiSegment":[],"query":[],"headers":[],"body":null,"answer":"json","secret":false,"publicFields":[],"tagged":false},
   resolveSourceSync: {"method":"POST","path":"/agents/{agent_id}/source/resolve","pathParams":["agent_id"],"multiSegment":[],"query":[],"headers":[],"body":{"required":true,"types":["application/json"]},"answer":"json","secret":false,"publicFields":[],"tagged":false},
+  restoreSourceSetup: {"method":"POST","path":"/agents/{agent_id}/source/restore","pathParams":["agent_id"],"multiSegment":[],"query":[],"headers":[],"body":{"required":true,"types":["application/json"]},"answer":"json","secret":false,"publicFields":[],"tagged":false},
   reviewSourceProject: {"method":"POST","path":"/agents/{agent_id}/source/project-review","pathParams":["agent_id"],"multiSegment":[],"query":[],"headers":[],"body":{"required":true,"types":["application/json"]},"answer":"json","secret":false,"publicFields":[],"tagged":false},
   listRuns: {"method":"GET","path":"/agents/{agent_id}/runs","pathParams":["agent_id"],"multiSegment":[],"query":["limit","cursor","status","scope","label"],"headers":[],"body":null,"answer":"json","secret":false,"publicFields":[],"tagged":false},
   setSourceSync: {"method":"PATCH","path":"/agents/{agent_id}/source","pathParams":["agent_id"],"multiSegment":[],"query":[],"headers":[],"body":{"required":true,"types":["application/json"]},"answer":"json","secret":false,"publicFields":[],"tagged":false},
+  setSourceToolSelection: {"method":"PUT","path":"/agents/{agent_id}/source/tool-selection","pathParams":["agent_id"],"multiSegment":[],"query":[],"headers":[],"body":{"required":true,"types":["application/json"]},"answer":"json","secret":false,"publicFields":[],"tagged":false},
   unarchiveAgent: {"method":"POST","path":"/agents/{agent_id}/unarchive","pathParams":["agent_id"],"multiSegment":[],"query":[],"headers":[],"body":null,"answer":"json","secret":false,"publicFields":[],"tagged":false},
   updateDefinition: {"method":"PUT","path":"/agents/{agent_id}/definition","pathParams":["agent_id"],"multiSegment":[],"query":[],"headers":["If-Match"],"body":{"required":true,"types":["application/json"]},"answer":"json","secret":false,"publicFields":[],"tagged":true},
   validateSourceSetup: {"method":"POST","path":"/agents/{agent_id}/source/validate","pathParams":["agent_id"],"multiSegment":[],"query":[],"headers":[],"body":{"required":true,"types":["application/json"]},"answer":"json","secret":false,"publicFields":[],"tagged":false},
@@ -8526,12 +9010,16 @@ export function resources(call: Call) {
       package: (agentId: string, options?: RequestOptions): Promise<GetAgentPackageResponse> => call("getAgentPackage", [agentId], undefined, undefined, options),
       /** Use an explicitly reviewed source snapshot while retaining the prior managed revision in history (POST /agents/{agent_id}/source/resolve). */
       resolveSourceSync: (agentId: string, body: ResolveSourceSyncBody, options?: RequestOptions): Promise<ResolveSourceSyncResponse> => call("resolveSourceSync", [agentId], body, undefined, options),
+      /** Restore only an exact accepted setup cache without changing agent or project state (POST /agents/{agent_id}/source/restore). */
+      restoreSourceSetup: (agentId: string, body: RestoreSourceSetupBody, options?: RequestOptions): Promise<RestoreSourceSetupResponse> => call("restoreSourceSetup", [agentId], body, undefined, options),
       /** Acknowledge exact unresolved run receipts and allow later runs to use the saved project (POST /agents/{agent_id}/source/project-review). */
       reviewSourceProject: (agentId: string, body: ReviewSourceProjectBody, options?: RequestOptions): Promise<ReviewSourceProjectResponse> => call("reviewSourceProject", [agentId], body, undefined, options),
       /** The agent's runs index (GET /agents/{agent_id}/runs). */
       runs: (agentId: string, params?: ListRunsParams, options?: RequestOptions): Promise<ListRunsResponse> => call("listRuns", [agentId], undefined, params, options),
       /** Enable or pause this agent’s source sync (PATCH /agents/{agent_id}/source). */
       setSourceSync: (agentId: string, body: SetSourceSyncBody, options?: RequestOptions): Promise<SetSourceSyncResponse> => call("setSourceSync", [agentId], body, undefined, options),
+      /** Select destination tools without changing the captured setup or widening native permission rules (PUT /agents/{agent_id}/source/tool-selection). */
+      setSourceToolSelection: (agentId: string, body: SetSourceToolSelectionBody, options?: RequestOptions): Promise<SetSourceToolSelectionResponse> => call("setSourceToolSelection", [agentId], body, undefined, options),
       /** Show the archived agent in the lists again (POST /agents/{agent_id}/unarchive). */
       unarchive: (agentId: string, options?: RequestOptions): Promise<UnarchiveAgentResponse> => call("unarchiveAgent", [agentId], undefined, undefined, options),
       /** Replace the agent's definition (PUT /agents/{agent_id}/definition). */

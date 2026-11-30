@@ -1,7 +1,12 @@
 import assert from 'node:assert/strict';
-import { createHash } from 'node:crypto';
+import { createHash, randomUUID } from 'node:crypto';
 import { test } from 'node:test';
-import { serve, client, agent } from './support.mjs';
+import { readFile, rm, writeFile, mkdir } from 'node:fs/promises';
+import { join } from 'node:path';
+import { sourceSnapshotsFolder } from '../dist/workspace/paths.js';
+import { sourceKey } from '../dist/source-sync/registry.js';
+import { serve, client, agent, call, cookieOf, asOwner, withEnv, scratch } from './support.mjs';
+import { KEY as MONID_FIXTURE_KEY } from './fixtures/faux-monid.mjs';
 import { BACKGROUND_CONTEXT } from '@earendil-works/chord/context';
 import { commitWrites } from '@earendil-works/pi-durable/testing';
 import { sourceSnapshotDigest } from '../dist/native/source-snapshot-types.js';
@@ -17,8 +22,8 @@ const snapshot = (runtime = target.runtime) => {
     configuration: { model: null, tools: [], permissions: {}, credentials: [] }, project: { git: null }, blockers: [] };
   return { ...value, digest: sourceSnapshotDigest(value) };
 };
-async function connected(t, configSync = true, deploymentRuntime) {
-  const s = await serve(t, { runner: false });
+async function connected(t, configSync = true, deploymentRuntime, options = {}) {
+  const s = await serve(t, { runner: false, ...options });
   const cap = { native_execution: !deploymentRuntime, history_import: false, config_sync: configSync };
   const enrolled = await s.api('POST', '/connectors/enrollment', { capabilities: cap });
   assert.equal(enrolled.status, 200);
@@ -37,12 +42,17 @@ async function connected(t, configSync = true, deploymentRuntime) {
 for (const deploymentRuntime of [undefined, 'claude-code', 'codex', 'pi']) test(`${deploymentRuntime ?? 'native'} sync HTTP requires a source grant and complete bytes; pending deployment cannot run or lose its binding`, async t => {
   const s = await connected(t, true, deploymentRuntime);
   if (deploymentRuntime) {
-    assert.deepEqual((await s.api('GET', '/capabilities')).body.source_deployment, { version: 1, runtimes: ['claude-code', 'codex', 'pi'], scopes: ['setup'], repository: { version: 1, provider: 'github', access: 'read' } });
+    const capability = (await s.api('GET', '/capabilities')).body.source_deployment;
+    assert.deepEqual(capability.runtimes, ['claude-code', 'codex', 'pi']);
+    assert.equal(capability.version, 1);
+    assert.deepEqual(capability.scopes, ['setup']);
+    assert.deepEqual(capability.repository, { version: 1, provider: 'github', access: 'read' });
+    assert.ok(capability.native_exclusions.includes('plugins'), 'the public CLI must be able to preflight a reviewed native exclusion');
     const agentPath = `/agents/${s.agent}`;
     assert.equal((await s.api('GET', agentPath)).body.definition.native, undefined);
     const pending = await s.api('POST', `${agentPath}/runs`, { input: { content: 'Start before upload.' } });
     assert.equal(pending.status, 409, JSON.stringify(pending.body));
-    assert.match(pending.body.error.message, /complete.*deploy/i);
+    assert.equal(pending.body.error.code, 'agent_not_runnable');
     assert.equal((await s.api('PUT', `${agentPath}/definition`, { definition: { instructions: 'Remove pending state.', tools: [] } })).status, 409);
     const pendingAgent = await s.store.agents.get(s.agent);
     assert.equal((await s.api('POST', `${agentPath}/current`, { revision: pendingAgent.currentRevision })).status, 409);
@@ -130,14 +140,29 @@ test('source tool binding checks the reviewed snapshot and limits token attestat
   assert.deepEqual(state.body.tool_connections[0].requirement, snap.configuration.tools[0]);
   assert.match(state.body.tool_connections[0].requirement_digest, /^[a-f0-9]{64}$/);
   const body = { tool: 'docs', server: 'destination', snapshot: snap.digest,
-    equivalent: { source_url: snap.configuration.tools[0].url, requirement_digest: state.body.tool_connections[0].requirement_digest } };
+    equivalent: { source_url: snap.configuration.tools[0].url, requirement_digest: state.body.tool_connections[0].requirement_digest,
+      endpoint_fingerprint: (await s.api('GET', '/settings/mcp-servers/destination')).body.endpoint_fingerprint } };
+  assert.match(body.equivalent.endpoint_fingerprint, /^[A-Za-z0-9_-]{43}$/);
   const forbidden = await s.api('POST', path, body);
   assert.equal(forbidden.status, 403, 'a server token cannot attest a connection saved by the console owner');
   assert.equal((await s.worker('POST', path, body)).status, 401, 'source connector credentials never choose destination accounts');
   await s.store.settings.put(mcpSourceKey(row.name), storedSource({ source: 'url', toolkit: null }, row, false, true));
+  const { endpoint_fingerprint: _, ...missingFingerprint } = body.equivalent;
+  assert.equal((await s.api('POST', path, { ...body, equivalent: missingFingerprint })).status, 422);
+  assert.equal((await s.api('POST', path, { ...body, equivalent: { ...body.equivalent, endpoint_fingerprint: 'x'.repeat(43) } })).status, 412);
+  await s.store.mcp.put({ ...row, url: 'https://proxy.example.invalid/route/changed' });
+  const raced = await s.api('POST', path, body);
+  assert.equal(raced.status, 412, JSON.stringify(raced.body));
+  assert.equal((await s.api('GET', `/agents/${s.agent}/source`)).body.tool_connections[0].ready, false, 'a changed endpoint cannot acquire a ready binding');
+  body.equivalent.endpoint_fingerprint = (await s.api('GET', '/settings/mcp-servers/destination')).body.endpoint_fingerprint;
   const bound = await s.api('POST', path, body);
   assert.equal(bound.status, 200, JSON.stringify(bound.body));
   assert.equal(bound.body.tool_connections[0].ready, true);
+  await s.store.mcp.put({ ...row, url: 'https://proxy.example.invalid/route/changed-again' });
+  assert.equal((await s.api('POST', path, body)).status, 412);
+  assert.equal((await s.api('GET', `/agents/${s.agent}/source`)).body.tool_connections[0].ready, false, 'a raced replacement never reports a ready connection');
+  body.equivalent.endpoint_fingerprint = (await s.api('GET', '/settings/mcp-servers/destination')).body.endpoint_fingerprint;
+  assert.equal((await s.api('POST', path, body)).status, 200);
   await s.store.settings.put(mcpSourceKey(row.name), storedSource({ source: 'url', toolkit: null }, row));
   assert.equal((await s.api('GET', `/agents/${s.agent}/source`)).body.tool_connections[0].ready, false, 'owner reclamation invalidates the token attestation');
 });
@@ -238,6 +263,49 @@ test('a moved-source rebind refuses incomplete destination preparation and resto
 });
 
 
+test('draft tool choices require current snapshot and revision, preserve inherited pools, and never activate the source', async t => {
+  withEnv(t, { MONID_API_KEY: MONID_FIXTURE_KEY });
+  const s = await connected(t, true, 'codex', { fauxMonid: new URL('./fixtures/faux-monid.mjs', import.meta.url).pathname }), grant = (await s.worker('POST', `${s.path}/grant`, {})).body;
+  const snap = { ...snapshot(), scope: 'setup' };
+  snap.configuration.tools = [{ name: 'docs', transport: 'http', url: 'https://docs.example.invalid/mcp', credentials: ['docs-account'], selection: { dialect: 'exact', allow: null, deny: [] }, resources: [] }];
+  snap.digest = sourceSnapshotDigest(snap);
+  await s.worker('POST', s.path, { generation: grant.generation, sequence: 0, snapshot: snap });
+  const revision = (await s.store.agents.get(s.agent)).currentRevision, path = `/agents/${s.agent}/source/tool-selection`;
+  const body = { snapshot: snap.digest, revision, source_tools: [{ name: 'docs', selected: true }], added_tools: [] };
+  assert.equal((await s.worker('PUT', path, body)).status, 401);
+  assert.equal((await s.api('PUT', path, { ...body, revision: 'stale' })).status, 412);
+  const inherited = await s.api('PUT', path, body);
+  assert.equal(inherited.status, 200, JSON.stringify(inherited.body));
+  assert.deepEqual(inherited.body.tool_selection.source_tools, [{ name: 'docs', selected: true }]);
+  assert.equal(inherited.body.tool_connections.length, 1);
+  assert.notEqual(inherited.body.tool_selection.revision, revision, 'pending choices also advance the revision CAS token');
+  assert.equal((await s.api('PUT', path, body)).status, 412, 'a stale pending edit cannot overwrite a newer choice');
+  const disabled = await s.api('PUT', path, { ...body, revision: inherited.body.tool_selection.revision, source_tools: [{ name: 'docs', selected: true, tools: [] }] });
+  assert.equal(disabled.status, 200, JSON.stringify(disabled.body));
+  assert.deepEqual(disabled.body.tool_selection.source_tools, [{ name: 'docs', selected: false }]);
+  assert.deepEqual(disabled.body.tool_connections, []);
+  assert.equal(disabled.body.moved, false);
+  assert.equal((await s.store.agents.revision(disabled.body.tool_selection.revision)).body.sourceDeployment.target_id, 'project');
+  assert.equal((await s.api('GET', `/agents/${s.agent}/source`)).body.snapshot, snap.digest);
+  const catalogue = { ...body, revision: disabled.body.tool_selection.revision, source_tools: [{ name: 'docs', selected: false }], added_tools: ['monid:apollo/news_articles/search'], catalog_digest: 'e'.repeat(64) };
+  assert.equal((await s.api('PUT', path, { ...catalogue, added_tools: ['monid:apollo/not-listed'] })).status, 422);
+  assert.equal((await s.store.agents.get(s.agent)).currentRevision, catalogue.revision);
+  const added = await s.api('PUT', path, catalogue);
+  assert.equal(added.status, 200, JSON.stringify(added.body));
+  assert.deepEqual(added.body.tool_selection.added_tools, catalogue.added_tools);
+  assert.equal(added.body.tool_selection.catalog_digest, catalogue.catalog_digest);
+  assert.equal(added.body.moved, false);
+  const retry = await s.api('PUT', path, { ...catalogue, revision: added.body.tool_selection.revision });
+  assert.equal(retry.body.tool_selection.revision, added.body.tool_selection.revision);
+  const newer = structuredClone(snap); newer.configuration.tools.push({ ...newer.configuration.tools[0], name: 'new-source' }); newer.digest = sourceSnapshotDigest(newer);
+  assert.equal((await s.worker('POST', s.path, { generation: grant.generation, sequence: 1, snapshot: newer })).status, 200);
+  const review = (await s.api('GET', `/agents/${s.agent}/source`)).body;
+  assert.equal(review.state, 'needs_attention');
+  assert.equal(review.tool_selection.snapshot, newer.digest);
+  assert.deepEqual(review.tool_selection.source_tools, [{ name: 'docs', selected: false }, { name: 'new-source', selected: true }]);
+  assert.deepEqual(review.tool_selection.added_tools, catalogue.added_tools);
+});
+
 test('API-only capability does not advertise source deployment routes that the profile refuses', async t => {
   const s = await serve(t, { apiOnly: true, runner: false });
   assert.equal((await s.api('GET', '/capabilities')).body.source_deployment, false);
@@ -278,4 +346,84 @@ test('repository opt-in is separate from the snapshot, CAS-bound, and cannot use
   const removed = await s.api('POST', path, { ...reviewed, remove: true });
   assert.equal(removed.status, 200); assert.equal(removed.body.repository, undefined);
   assert.equal(removed.body.snapshot, snap.digest);
+});
+
+
+test('only the owner or operator can restore an accepted setup cache, retaining pending setup and all source metadata', async t => {
+  const s = await connected(t, true, 'codex'), path = `/agents/${s.agent}/source/restore`;
+  const grant = (await s.worker('POST', `${s.path}/grant`, {})).body;
+  const snap = { ...snapshot(), scope: 'setup' }; snap.digest = sourceSnapshotDigest(snap);
+  assert.equal((await s.worker('POST', s.path, { generation: grant.generation, sequence: 0, snapshot: snap })).status, 200);
+  const original = await s.store.settings.get(sourceKey(s.agent)), agentBefore = await s.store.agents.get(s.agent);
+  const folder = sourceSnapshotsFolder(s.data, s.agent), manifest = join(folder, 'manifests', `${snap.digest}.json`);
+  await rm(folder, { recursive: true });
+  assert.equal((await s.api('GET', `/agents/${s.agent}/source`)).body.blockers[0].code, 'snapshot_missing');
+  assert.equal((await s.worker('POST', path, { snapshot: snap })).status, 401);
+  const launched = await call(s.port, { path: `/?launch=${s.launchCode}` });
+  const cookie = await call(s.port, { method: 'POST', path: `/v2${path}`, headers: { 'content-type': 'application/json', cookie: cookieOf(launched), origin: `http://127.0.0.1:${s.port}` }, body: { snapshot: snap } });
+  assert.equal(cookie.status, 403, 'a token-derived page cookie is not an operator credential');
+  for (const extra of [{ scope: 'project' }, { source: { ...snap.source, project: '/foreign' } }, { instructions: { text: 'different', layers: [] } }]) {
+    const bad = { ...snap, ...extra }; bad.digest = sourceSnapshotDigest(bad);
+    assert.ok([403, 412, 422].includes((await s.api('POST', path, { snapshot: bad })).status));
+  }
+  const restored = await s.api('POST', path, { snapshot: snap });
+  assert.equal(restored.status, 200, JSON.stringify(restored.body));
+  assert.deepEqual(restored.body, { digest: snap.digest, scope: 'setup', restored: true });
+  assert.equal((await s.api('GET', '/capabilities')).body.source_deployment.setup_restore, 1);
+  assert.deepEqual(await s.store.settings.get(sourceKey(s.agent)), original);
+  assert.deepEqual(await s.store.agents.get(s.agent), agentBefore);
+  assert.equal((await s.api('GET', `/agents/${s.agent}/source`)).body.moved, false);
+  assert.equal((await s.api('POST', path, { snapshot: snap })).status, 200);
+  const bytes = await readFile(manifest); await writeFile(manifest, '{}');
+  assert.equal((await s.api('POST', path, { snapshot: snap })).status, 422, 'corrupt retained content must never be silently replaced');
+  assert.equal(await readFile(manifest, 'utf8'), '{}');
+  await writeFile(manifest, bytes);
+  const owned = await connected(t, true, 'codex', { accounts: true, openSetup: true });
+  const ownedGrant = (await owned.worker('POST', `${owned.path}/grant`, {})).body;
+  await owned.worker('POST', owned.path, { generation: ownedGrant.generation, sequence: 0, snapshot: snap });
+  const made = await asOwner(owned)('POST', '/settings/api-keys', { name: 'integration' });
+  assert.equal(made.status, 201);
+  const keyed = client(owned.baseUrl, made.body.api_key), ownedPath = `/agents/${owned.agent}/source/restore`;
+  assert.equal((await keyed('GET', `/agents/${owned.agent}/source`)).status, 200, 'the stored API key is recognized for ordinary reads');
+  assert.equal((await keyed('POST', ownedPath, { snapshot: snap })).status, 403, 'an authenticated integration key cannot restore cache');
+  assert.equal((await asOwner(owned)('POST', ownedPath, { snapshot: snap })).status, 200, 'the owner password session retains restore authority');
+});
+
+test('guarded saved-setup review returns its exact acknowledgment without publishing a pending checkpoint', async t => {
+  const s = await connected(t, true, 'pi'), agentPath = `/agents/${s.agent}`;
+  const grant = (await s.worker('POST', `${s.path}/grant`, {})).body;
+  const snap = { ...snapshot('pi'), scope: 'setup' }; snap.digest = sourceSnapshotDigest(snap);
+  assert.equal((await s.worker('POST', s.path, { generation: grant.generation, sequence: 0, snapshot: snap })).status, 200);
+  const record = await s.store.settings.get(sourceKey(s.agent));
+  const binding = { id: record.id, snapshot: snap.digest, project: snap.digest, configuration: 'c'.repeat(64) };
+  await s.store.agents.addRevision({ agentId: s.agent, id: 'reviewed-setup', kind: 'agentic', body: { instructions: 'Keep.', sourceSync: binding } });
+  async function ended(id, checkpoint) {
+    await s.store.runs.create({ id, agentId: s.agent, revisionId: 'reviewed-setup' }, { body: { input: { content: 'Read.' }, title: 'Read', place: { mode: 'runner' }, source_project: { version: 1, sourceId: record.id, baselineRevision: 'reviewed-setup', digest: snap.digest, receipt: 'd'.repeat(64) } } });
+    const claim = await s.store.claim(id, 'fixture-runner', { leaseMs: 60000 }), journal = s.store.journal(claim);
+    await commitWrites(journal, [{ type: 'conversation', value: { id: 1 } }], BACKGROUND_CONTEXT);
+    const entry = await journal.mintId(); journal.stage({ run: { state: 'ended' }, effect: entry });
+    await commitWrites(journal, [{ type: 'entry', value: { id: entry, conversationId: 1, kind: 'agentrun.end', data: { state: 'ended', projectCheckpoint: checkpoint } } }], BACKGROUND_CONTEXT);
+    await journal.close(); return { run_id: id, entry_id: entry };
+  }
+  const receipt = await ended('review-failed', { version: 1, status: 'uncertain', sourceId: record.id, runId: 'review-failed', epoch: 1, reason: 'project_not_settled' });
+  const path = `${agentPath}/source/project-review`, state = (await s.api('GET', `${agentPath}/source`)).body;
+  assert.deepEqual(state.tool_connections, []);
+  assert.equal(state.project_review.can_continue, true);
+  assert.deepEqual(state.project_review.receipts, [receipt]);
+  const body = { snapshot: snap.digest, current_project: snap.digest, revision: 'reviewed-setup', receipts: [receipt], request_id: randomUUID() };
+  assert.equal((await s.worker('POST', path, body)).status, 401, 'a source upload credential has no customer recovery authority');
+  assert.equal((await s.api('POST', path, { ...body, revision: 'stale' })).status, 412);
+  const reviewed = await s.api('POST', path, body);
+  assert.equal(reviewed.status, 200, JSON.stringify(reviewed.body));
+  assert.deepEqual(reviewed.body.project_review.last_review, body);
+  assert.deepEqual((await s.api('GET', `${agentPath}/source`)).body.project_review.last_review, body, 'a lost response has an exact positive read witness');
+  assert.equal((await s.store.agents.get(s.agent)).currentRevision, body.revision);
+  const { projectCandidate } = await import('../dist/source-sync/checkpoints.js');
+  const candidate = projectCandidate({ sourceId: record.id, runId: 'pending-review', epoch: 1, baselineRevision: body.revision, baselineDigest: snap.digest, digest: 'f'.repeat(64) });
+  const pending = await ended('pending-review', candidate);
+  const refusal = await s.api('POST', path, { ...body, request_id: randomUUID(), receipts: [pending] });
+  assert.equal(refusal.status, 412, JSON.stringify(refusal.body));
+  assert.equal((await s.store.agents.get(s.agent)).currentRevision, body.revision);
+  assert.equal(await s.store.agents.revision(candidate.revision), undefined, 'review never publishes a pending candidate');
+  assert.deepEqual((await s.api('GET', `${agentPath}/source`)).body.project_review.last_review, body);
 });

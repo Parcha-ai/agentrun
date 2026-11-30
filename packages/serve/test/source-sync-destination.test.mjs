@@ -1,9 +1,12 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
 import { sourcePolicy } from '../dist/source-sync/destination.js';
-import { bindSourceTool, destinationPreparation, sourceToolConnections } from '../dist/source-sync/destination.js';
+import { bindSourceTool, destinationPreparation, sourceToolConnections, validateSourceToolSelection } from '../dist/source-sync/destination.js';
 import { resourceTools } from '../dist/mcp-resources.js';
 import { sourceNativeTools } from '../dist/native/source-runtime-tools.js';
+import { mcpEndpointFingerprint } from '../dist/seal-key.js';
+const endpointKey = Buffer.alloc(32, 7);
+const bindEquivalent = (f, proof) => bindSourceTool(f.store, 'source-agent', f.source, f.row.name, proof, false, undefined, endpointKey);
 
 function mcpFixture(tools) {
   const row = { name: 'destination', url: 'https://tools.example.invalid/mcp', tools, auth: 'none', sealed: null, credentialChangedAt: null, tokenLeftMs: null };
@@ -22,6 +25,24 @@ test('MCP selection: destination grants only selected tools and resource operati
   f.source.resources = ['read'];
   await f.bind();
   assert.deepEqual((await f.deps.tool(f.source)).tools, ['mcp:destination/read', 'mcp:destination/agentrun_read_resource']);
+  assert.deepEqual((await f.deps.tool(f.source, undefined, ['read'])).tools, ['mcp:destination/read']);
+  assert.equal((await f.deps.tool(f.source, undefined, ['delete'])).blockers[0].code, 'tool_selection');
+  const snapshot = { source: { runtime: 'claude-code' }, configuration: { tools: [f.source], permissions: {} } };
+  const choice = { source_tools: [{ name: f.source.name, selected: true, tools: ['read'] }], added_tools: [] };
+  await validateSourceToolSelection(f.store, 'source-agent', snapshot, choice);
+  await assert.rejects(validateSourceToolSelection(f.store, 'source-agent', snapshot, { ...choice, added_tools: ['mcp:destination/delete'] }), error => error.code === 'input_invalid');
+  await assert.rejects(validateSourceToolSelection(f.store, 'source-agent', snapshot, { ...choice, source_tools: [{ name: f.source.name, selected: true, tools: ['delete'] }] }), error => error.code === 'input_invalid');
+});
+
+test('additional catalogue tools cannot evade a broad source MCP deny', async () => {
+  const f = mcpFixture([mcpTool('read')]);
+  for (const [runtime, permissions] of [
+    ['claude-code', { disallowedTools: ['mcp__*'] }],
+    ['claude-code', { disallowedTools: 'Bash, mcp__*' }],
+  ]) {
+    const snapshot = { source: { runtime }, configuration: { tools: [], permissions } };
+    await assert.rejects(validateSourceToolSelection(f.store, 'source-agent', snapshot, { source_tools: [], added_tools: ['mcp:destination/read'] }), error => error.code === 'input_invalid');
+  }
 });
 
 test('MCP selection: empty allowlist cannot widen to every tool and resource-only binding works', async () => {
@@ -51,9 +72,9 @@ test('an owner-attested per-run route preserves source selections without storin
   const status = await sourceToolConnections(f.store, 'source-agent', { configuration: { tools: [f.source] } });
   assert.deepEqual(status[0].requirement, f.source);
   assert.match(status[0].requirement_digest, /^[a-f0-9]{64}$/);
-  const equivalent = { source_url: f.source.url, requirement_digest: status[0].requirement_digest };
+  const equivalent = { source_url: f.source.url, requirement_digest: status[0].requirement_digest, endpoint_fingerprint: mcpEndpointFingerprint(endpointKey, f.row) };
   await f.bind().then(() => assert.fail('different endpoints need an explicit owner attestation'), () => {});
-  await bindSourceTool(f.store, 'source-agent', f.source, f.row.name, equivalent);
+  await bindEquivalent(f, equivalent);
   assert.equal((await sourceToolConnections(f.store, 'source-agent', { configuration: { tools: [f.source] } }))[0].ready, true);
   const prepared = await f.deps.tool(f.source);
   assert.deepEqual(prepared.tools, ['mcp:destination/read', 'mcp:destination/agentrun_read_resource']);
@@ -66,20 +87,35 @@ test('an owner-attested per-run route preserves source selections without storin
 test('route equivalence refuses anonymous/shared credentials, wrong source proof and missing selected tools', async () => {
   const f = mcpFixture([mcpTool('read')]);
   const [{ requirement_digest }] = await sourceToolConnections(f.store, 'source-agent', { configuration: { tools: [f.source] } });
-  const equivalent = { source_url: f.source.url, requirement_digest };
   f.row.url = 'https://proxy.example.invalid/routes/owned';
+  const equivalent = { source_url: f.source.url, requirement_digest, endpoint_fingerprint: mcpEndpointFingerprint(endpointKey, f.row) };
   for (const auth of ['none', 'header', 'oauth']) {
     f.row.auth = auth;
-    await assert.rejects(bindSourceTool(f.store, 'source-agent', f.source, f.row.name, equivalent), /per.run/i);
+    await assert.rejects(bindEquivalent(f, equivalent), /per.run/i);
   }
   f.row.auth = 'per_run'; f.row.sealed = Uint8Array.of(1);
-  await assert.rejects(bindSourceTool(f.store, 'source-agent', f.source, f.row.name, equivalent), /per.run/i);
+  await assert.rejects(bindEquivalent(f, equivalent), /per.run/i);
   f.row.sealed = null;
-  await assert.rejects(bindSourceTool(f.store, 'source-agent', f.source, f.row.name, { ...equivalent, source_url: 'https://other.example.invalid/mcp' }), /requirement/i);
-  await assert.rejects(bindSourceTool(f.store, 'source-agent', f.source, f.row.name, { ...equivalent, requirement_digest: '0'.repeat(64) }), /requirement/i);
+  await assert.rejects(bindEquivalent(f, { ...equivalent, source_url: 'https://other.example.invalid/mcp' }), /requirement/i);
+  await assert.rejects(bindEquivalent(f, { ...equivalent, requirement_digest: '0'.repeat(64) }), /requirement/i);
   f.source.selection.allow = ['missing'];
   const [changed] = await sourceToolConnections(f.store, 'source-agent', { configuration: { tools: [f.source] } });
-  await assert.rejects(bindSourceTool(f.store, 'source-agent', f.source, f.row.name, { ...equivalent, requirement_digest: changed.requirement_digest }), /required.*tool/i);
+  await assert.rejects(bindEquivalent(f, { ...equivalent, requirement_digest: changed.requirement_digest }), /required.*tool/i);
+});
+
+test('an equivalent endpoint changed during initial or replacement binding is refused and cannot become ready', async () => {
+  for (const replacing of [false, true]) {
+    const f = mcpFixture([mcpTool('read')]);
+    f.row.auth = 'per_run'; f.row.url = 'https://proxy.example.invalid/route/selected';
+    const [{ requirement_digest }] = await sourceToolConnections(f.store, 'source-agent', { configuration: { tools: [f.source] } });
+    const proof = { source_url: f.source.url, requirement_digest, endpoint_fingerprint: mcpEndpointFingerprint(endpointKey, f.row) };
+    if (replacing) await bindEquivalent(f, proof);
+    const put = f.store.settings.put;
+    f.store.settings.put = async (...args) => { await put(...args); f.row.url = 'https://proxy.example.invalid/route/different'; };
+    await assert.rejects(bindEquivalent(f, proof), error => error.code === 'precondition_failed');
+    assert.equal((await sourceToolConnections(f.store, 'source-agent', { configuration: { tools: [f.source] } }))[0].ready, false);
+    assert.equal((await f.deps.tool(f.source)).blockers[0].code, 'tool_connection');
+  }
 });
 
 test('MCP selection: refreshed destination credentials or catalog require a new explicit binding', async () => {
@@ -174,9 +210,9 @@ for (const capability of ['planning', 'context_management', 'feedback']) test(`n
 
 for (const runtime of ['codex', 'pi']) test(`an exact ${runtime} source model outside the picker uses the registered route and actual catalog`, async () => {
   const { destinationPreparation } = await import('../dist/source-sync/destination.js');
-  const deps = destinationPreparation({}, 'source-agent', { env: () => ({ OPENAI_API_KEY: 'fake-test-key' }), boxes: () => boxes,
+  const deps = destinationPreparation({}, 'source-agent', { env: () => ({ OPENAI_API_KEY: 'fake-test-key', ANTHROPIC_API_KEY: 'fake-test-key' }), boxes: () => boxes,
     projectExecution: async () => ({ storage: 'local', isolation: 'process' }), check: async () => ({ warnings: [], stamp: {} }) });
-  const source = snapshot(runtime); source.configuration.model = runtime === 'pi' ? 'openai/gpt-5.5' : 'gpt-5.5';
+  const source = snapshot(runtime); source.configuration.model = runtime === 'codex' ? 'gpt-5.5' : 'openai/gpt-5.5';
   if (runtime === 'pi') source.configuration.thinking = 'high';
   const result = await deps.model(source);
   assert.equal(result.blockers, undefined, JSON.stringify(result));

@@ -92,14 +92,16 @@ import { type SaveSlots, SERVER_SLOTS } from "../web-save.js";
 import { holdsEnv, noteHold } from "../web-holds.js";
 import { launchOnItsDisk, readLaunchBody, type RunLaunch } from "../run-launch.js";
 import { routedSubagentTiers, SUBAGENT_TOOL } from "./subagent.js";
-import type { AlsoRow, JournalReads, Store } from "../store/store.js";
+import type { AlsoRow, JournalReads, RunRow, Store } from "../store/store.js";
 import type { Tier } from "../model.js";
 import { sourceSyncOf } from "../source-sync/types.js";
+import { verifyPlacedProject } from "../source-sync/claim.js";
 import { sourceAuxiliaryAdmitter } from "../source-sync/auxiliary.js";
 import { beginSourceIO, type SourceIOReceipt } from "../source-sync/io.js";
 import type { ProjectCheckpoint, ProjectUncertain } from "../source-sync/checkpoints.js";
 import type { ClaimComputer } from "../workspace/computer-for-claim.js";
 import { attachedIn, type RunComputer, runTools, type RunTools } from "../workspace/run-tools.js";
+import { materializeSourceProject, sourceMaterializationPending } from "./source-materialization.js";
 import { ProjectHostGate } from "./project-host.js";
 import { runProjectCheckpoint } from "./project-checkpoint.js";
 import { reseededLaunchOf, roundWaitMsOf, runnerShown } from "./learning-reseed.js";
@@ -685,7 +687,7 @@ export function heldFor(deps: AdapterSpecDeps & { readonly sealKey: Buffer }, re
   const sealKey = deps.sealKey;
   const store = deps.store;
   const granted = ((revision.body as { tools?: unknown }).tools as readonly string[] | undefined) ?? [];
-  const admitAuxiliary = sourceAuxiliaryAdmitter(store, { data: deps.data, sealKey, env: deps.env, control: { ...deps.mountControl, ...(deps.makeArchilDisk ? { makeDisk: deps.makeArchilDisk } : {}) } });
+  const admitAuxiliary = sourceAuxiliaryAdmitter(store, { data: deps.data, sealKey, env: deps.env, kinds: deps.computerDeps?.kinds, keyTable: deps.computerDeps?.keyTable, control: { ...deps.mountControl, ...(deps.makeArchilDisk ? { makeDisk: deps.makeArchilDisk } : {}) } });
   // No hand-back on these readers: a plan they give the run's process is wrapped as it crosses (handed, below).
   const keys = { store, sealKey, env: deps.env, handBack: undefined, signal: undefined };
   const releases: (() => Promise<void> | void)[] = [() => bigs.close()];
@@ -699,7 +701,7 @@ export function heldFor(deps: AdapterSpecDeps & { readonly sealKey: Buffer }, re
   let projectFailed = false, projectReleased = false, projectClosing = false, projectCaptureDone = false;
   let projectRelease: Promise<void> | undefined;
   let projectCleanup: Promise<unknown> | undefined;
-  const projectOwns = async (settlingAudit = false): Promise<void> => {
+  const projectOwns = async (settlingAudit = false): Promise<RunRow> => {
     projectSignal.throwIfAborted();
     const row = await store.runs.get(claim.runId);
     // A never-waiting audit journals its Ask/cap as parked before terminalizing under this same claim. Only its
@@ -707,6 +709,7 @@ export function heldFor(deps: AdapterSpecDeps & { readonly sealKey: Buffer }, re
     const settlingParkedAudit = settlingAudit && launch.audit !== undefined && row?.state === "parked";
     if (!row || row.agentId !== run.agentId || row.revisionId !== run.revisionId || row.epoch !== claim.epoch || row.runner !== claim.runner || row.state !== "running" && !settlingParkedAudit)
       throw new ClaimRefused("This project checkpoint no longer holds its original run claim.");
+    return row;
   };
   const ownProject = async (settlingAudit = false): Promise<void> => {
     if (!projectGate) return;
@@ -767,6 +770,26 @@ export function heldFor(deps: AdapterSpecDeps & { readonly sealKey: Buffer }, re
   /** What the claim's learned first choice queued for its run's end (a check on its own key), run by its end-of-run step. */
   const atEnd = atRunEnd(log);
   const held: Held = {
+    verifyPlacedProject: (...args: unknown[]) => {
+      if (args.length) throw new ClaimRefused("A placement check accepts no arguments.");
+      if (projectReleased || projectClosing) throw new ClaimRefused("This claim's project resources are closing or released.");
+      const verify = async (): Promise<boolean> => {
+        const owns = async (): Promise<RunRow> => {
+          const row = await projectOwns();
+          if (await store.runs.heldAt(claim.runId) !== claim.epoch) throw new ClaimRefused("This placement check no longer holds its original run lease.");
+          return row;
+        };
+        const row = await owns(), selected = await store.agents.revision(run.revisionId);
+        if (!selected) throw new ClaimRefused("This claim's revision is unavailable.");
+        const moved = await verifyPlacedProject(store, row, selected, launch, {
+          data: deps.data, sealKey, env: deps.env, signal: projectSignal,
+          control: { ...deps.mountControl, ...(deps.makeArchilDisk ? { makeDisk: deps.makeArchilDisk } : {}) },
+        });
+        await owns();
+        return moved;
+      };
+      return projectGate ? projectGate.run(verify, false) : verify();
+    },
     projectCheckpoint: (...args: [AbortSignal?]) => {
       if (args.length > 1 || args[0] !== undefined && !(args[0] instanceof AbortSignal)) throw new ClaimRefused("A project checkpoint accepts only its cancellation signal.");
       if (!projectGate || !placed || !source) throw new ClaimRefused("This claim has no matching placed source project.");
@@ -995,11 +1018,12 @@ export function heldFor(deps: AdapterSpecDeps & { readonly sealKey: Buffer }, re
         : await openRunWorkspace({ mode: 2, agentId: run.agentId, runId: claim.runId, archil: made, log });
       const say = typeof ask.say === "function" ? ask.say : undefined;
       const computeLedger = heldComputeLedger(ask.compute);
+      await sourceMaterializationPending(store, claim, launch);
       const got = await deps.computerForClaim(
         { runId: claim.runId, epoch: claim.epoch, claim, agentId: run.agentId, revisionId: run.revisionId, place: launch.place, ...(reads.incarnation ? { holder: { runner: claim.runner, incarnation: reads.incarnation } } : {}) } as never,
         store,
         {
-          ...deps.computerDeps, mode, noExec, workspace: ws.workspace, sealKey,
+          ...deps.computerDeps, mode, noExec, workspace: ws.workspace, sealKey, ...(launch.sourceProject?.materialization === "sync" ? { requiredFolder: "sync" as const } : {}),
           recordings: { folder: recordingsFolder(deps.data, run.agentId, claim.runId), say: (words: string) => say?.(cut(words)) },
           hadComputer: async () => (await ask.hadComputer()) === true,
           // The run's ledger, in its process: the claim's computers' time metered on it, priced by this runner's settings.
@@ -1015,6 +1039,14 @@ export function heldFor(deps: AdapterSpecDeps & { readonly sealKey: Buffer }, re
         } as never,
       );
       releases.push(() => ws.end());
+      // The computer let go by this runner at the claim's release too, before its folder: a process that crashed or broke
+      // its channel never calls its release. Idempotent with the process's own release and with its park (which keeps it).
+      const claimed = got as { release?: (why?: "ended") => Promise<void> } | undefined;
+      if (typeof claimed?.release === "function") releases.push(() => claimed.release!("ended"));
+      await materializeSourceProject(store, claim, launch, ws.workspace, got as ClaimComputer, {
+        data: deps.data, sealKey, env: deps.env, signal: projectSignal,
+        control: { ...deps.mountControl, ...(deps.makeArchilDisk ? { makeDisk: deps.makeArchilDisk } : {}) },
+      });
       // A Mode 2 computer that mounts the run's folder holds the disk's write delegation: what the claim's MCP files then
       // goes through it, attached here as the run's process attaches it. A failed attach leaves the MCP on the disk's file
       // API, which says in its answer that the file could not be saved.
@@ -1022,10 +1054,6 @@ export function heldFor(deps: AdapterSpecDeps & { readonly sealKey: Buffer }, re
         log(`the run's folder could not be attached for the MCP's files: ${(error as Error)?.message ?? String(error)}`);
         return undefined;
       });
-      // The computer let go by this runner at the claim's release too, before its folder: a process that crashed or broke
-      // its channel never calls its release. Idempotent with the process's own release and with its park (which keeps it).
-      const claimed = got as { release?: (why?: "ended") => Promise<void> } | undefined;
-      if (typeof claimed?.release === "function") releases.push(() => claimed.release!("ended"));
       if (projectGate) {
         projectComputer = got as ClaimComputer; projectWorkspace = ws.workspace; projectMode = mode; projectNoExec = noExec;
         const { syncProject: _sync, ...exposed } = got as ClaimComputer;

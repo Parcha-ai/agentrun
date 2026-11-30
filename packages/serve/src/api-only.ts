@@ -212,14 +212,14 @@ const API_ONLY_MCP_ORIGIN_ROUTES: ReadonlySet<string> = new Set(["saveMcpServer"
 /** Whether an API-only server serves `method` on `raw` (the path as sent, its query cut): a /v2 path one of
  *  API_ONLY_ROUTES matches for that method (HEAD as GET), the generic MCP save and the preview when the operator names
  *  MCP origins (`mcpSave`, their bodies checked at the route: apiOnlyMcpSave), a POST to a trigger's own hook when the
- *  server has the launch hook (`hooks`: each firing goes to the backend), or a GET of a run's computer live view. */
-export function servedApiOnly(routes: readonly Route[], method: string | undefined, raw: string, mcpSave = false, hooks = false): boolean {
+ *  server has the launch hook (`hooks`: each firing goes to the backend), an explicitly delegated host approval, or a GET of a run's computer live view. */
+export function servedApiOnly(routes: readonly Route[], method: string | undefined, raw: string, mcpSave = false, hooks = false, hostApprovals = false): boolean {
   if (!raw.startsWith("/v2/")) return false;
   const path = raw.slice(3);
   const asked = method === "HEAD" ? "GET" : method;
   if (asked === "GET" && COMPUTER_LIVE.test(raw)) return true;
   if (hooks && asked === "POST" && TRIGGER_HOOK.test(raw)) return true;
-  const served = (name: string) => API_ONLY_ROUTES.has(name) || (mcpSave && API_ONLY_MCP_ORIGIN_ROUTES.has(name));
+  const served = (name: string) => API_ONLY_ROUTES.has(name) || (mcpSave && API_ONLY_MCP_ORIGIN_ROUTES.has(name)) || (name === "answerApproval" && hostApprovals);
   return routes.some((route) => served(route.name) && route.method === asked && route.pattern.test(path));
 }
 

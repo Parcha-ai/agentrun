@@ -341,9 +341,9 @@ test("a connected agent never sends its saved connector credential to another de
 });
 
 test("a missing or incompatible destination capability refuses before reading the local setup", async t => {
-  for (const capability of [undefined, false, { version: 1, scopes: ["setup"], runtimes: ["codex"] }, { version: 1, runtimes: ["pi"] }, { version: 1, scopes: ["project"], runtimes: ["pi"] }]) {
+  for (const capability of [undefined, false, { version: 1, scopes: ["setup"], runtimes: ["codex"] }, { version: 1, runtimes: ["pi"] }, { version: 1, scopes: ["project"], runtimes: ["pi"] }, { version: 1, scopes: ["setup"], runtimes: ["codex"], native_exclusions: [] }]) {
     const local = setup(t), peer = destination({ capability: capability ?? null });
-    local.ctx.values = { from: "pi", to: "cloud", yes: true };
+    local.ctx.values = { from: capability?.native_exclusions ? "codex" : "pi", to: "cloud", yes: true, ...(capability?.native_exclusions ? { "exclude-native": ["plugins"] } : {}) };
     local.ctx.args = ["/projects/example"];
     local.ctx.cli.targetOf = () => target;
     local.ctx.cli.baseOf = value => value;

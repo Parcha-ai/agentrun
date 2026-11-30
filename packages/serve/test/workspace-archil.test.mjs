@@ -5,8 +5,12 @@
 // SDK seam (archil-disk.ts) talking to a loopback server, never to Archil.
 import assert from "node:assert/strict";
 import childProcess from "node:child_process";
+import dns from "node:dns";
 import { mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync } from "node:fs";
-import { createServer } from "node:http";
+import { createServer, setGlobalProxyFromEnv } from "node:http";
+import { createServer as createHttpsServer } from "node:https";
+import { connect } from "node:net";
+import tls from "node:tls";
 import { syncBuiltinESMExports } from "node:module";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -15,6 +19,7 @@ import { BACKGROUND_CONTEXT } from "@earendil-works/chord/context";
 import { archilDisk, archilWorkspace, layOwnSkills, localWorkspace, READ_MAX, runFolder, runKey } from "../dist/workspace/index.js";
 import { runHands } from "../dist/workspace/run-tools.js";
 import { APPEND_MAX } from "../dist/workspace/archil.js";
+import { ArchilApiError } from "disk";
 import { FakeArchilDisk } from "./fixtures/archil-fake.mjs";
 import { PATH, suite } from "./workspace-conformance.mjs";
 
@@ -339,6 +344,25 @@ test("archil: a 403 that names no network (a refused key, the exec allowance spe
   const workspace = archilWorkspace(disk, ROOT);
   await refused(workspace.exec(["true"], { env: ENV, timeoutMs: 10_000, network: "deny" }), "UNAVAILABLE");
   assert.deepEqual(execNetworks(disk), [DENY], "no second call with the network open");
+});
+
+test("archil: only a confirmed provider-disabled exec reply is an unsupported prerequisite; lost replies remain uncertain", async () => {
+  for (const [error, unsupported] of [
+    [new ArchilApiError("Exec is not enabled", 200), true],
+    [new ArchilApiError("Exec is not enabled", 403), true],
+    [new Error("Exec is not enabled"), false],
+    [new ArchilApiError("exec failed after acceptance", 500), false],
+    [new TypeError("fetch failed"), false],
+  ]) {
+    const { disk, workspace } = fresh(); let sent = 0;
+    disk.exec = async () => { sent++; throw error; };
+    await assert.rejects(workspace.exec(["true"], { env: ENV, timeoutMs: 10_000 }), actual => {
+      assert.equal(actual.name, unsupported ? "ArchilExecUnsupported" : "WorkspaceError");
+      assert.equal(actual.code, unsupported ? "REFUSED" : "UNAVAILABLE");
+      return true;
+    });
+    assert.equal(sent, 1, "a metadata operation must never be retried at the provider boundary");
+  }
 });
 
 test("archil: a run's shell under a bash policy runs each command with no network; with no policy, or the server's own execs, with Archil's default", async () => {
@@ -669,6 +693,95 @@ test("archil-disk: the S3 endpoint is https on Archil's host for the disk's regi
   make("http://127.0.0.1:9", { baseUrl: "http://127.0.0.1:9" });
   assert.throws(() => archilDisk({ disk: "dsk-0000000000000001", region: "gcp-us-central1", key, s3BaseUrl: "https://s3.green.us-east-1.aws.prod.archil.com" }), /S3 endpoint/);
   archilDisk({ disk: "dsk-0000000000000001", region: "gcp-us-central1", key, s3BaseUrl: "https://s3.blue.us-central1.gcp.prod.archil.com" });
+});
+
+// The real SDK and real TLS/CONNECT path: a fake fetch cannot detect a vendor's private dispatcher bypassing the proxy.
+test("archil-disk: SDK control, objects, images and exec use the installed proxy with TLS identity and no redirect or uncertain exec replay", async t => {
+  const dir = scratch().root, key = join(dir, "key.pem"), cert = join(dir, "cert.pem");
+  const controlHost = "control.fixture.us-east-1.aws.archil.com", s3Host = "s3.fixture.us-east-1.aws.archil.com";
+  childProcess.execFileSync("openssl", ["req", "-x509", "-newkey", "rsa:2048", "-nodes", "-keyout", key, "-out", cert, "-days", "1", "-subj", `/CN=${controlHost}`, "-addext", `subjectAltName=DNS:${controlHost},DNS:${s3Host}`], { stdio: "ignore" });
+  const roots = tls.getCACertificates();
+  tls.setDefaultCACertificates([...roots, readFileSync(cert, "utf8")]);
+  t.after(() => tls.setDefaultCACertificates(roots));
+  const lookup = dns.lookup;
+  t.mock.method(dns, "lookup", (hostname, ...args) => {
+    if (hostname.endsWith(".archil.com")) return args.at(-1)(Object.assign(new Error("direct DNS is unavailable"), { code: "EAI_AGAIN" }));
+    return lookup(hostname, ...args);
+  });
+  syncBuiltinESMExports();
+  t.after(() => { t.mock.restoreAll(); syncBuiltinESMExports(); });
+  const sockets = new Set(), calls = [], tunnels = [], objects = new Map();
+  const id = "dsk-0000000000000001", imageId = "a".repeat(64), digest = `sha256:${"b".repeat(64)}`;
+  let mode = "ok";
+  const endpoint = createHttpsServer({ key: readFileSync(key), cert: readFileSync(cert) }, (req, res) => {
+    const chunks = [];
+    req.on("data", chunk => chunks.push(chunk));
+    req.on("end", () => {
+      calls.push({ method: req.method, url: req.url, host: req.headers.host, sni: req.socket.servername, auth: req.headers.authorization, proxyAuth: req.headers["proxy-authorization"], body: Buffer.concat(chunks).toString() });
+      const json = value => res.writeHead(200, { "Content-Type": "application/json" }).end(JSON.stringify({ success: true, data: value }));
+      if (req.url === `/api/disks/${id}`) return json({ id, name: "fixture", status: "available", region: "aws-us-east-1" });
+      if (req.url === `/api/images/${imageId}`) return json({ image_id: imageId, status: "ready", digest });
+      if (req.url === "/api/exec") {
+        if (mode === "lost") return req.socket.destroy();
+        if (mode === "declined") return res.writeHead(200, { "Content-Type": "application/json" }).end(JSON.stringify({ success: false, error: "refused fixture-api-key", code: "fixture_declined" }));
+        return json({ exitCode: 0, stdout: "ok", stderr: "" });
+      }
+      if (mode === "redirect") return res.writeHead(307, { Location: `https://${controlHost}:${endpoint.address().port}/unexpected` }).end();
+      if (req.method === "PUT") { objects.set(req.url, Buffer.concat(chunks)); return res.writeHead(200).end(); }
+      if (req.method === "GET" && req.url.startsWith(`/${id}?`)) return res.writeHead(200, { "Content-Type": "application/xml" }).end(`<ListBucketResult><IsTruncated>false</IsTruncated><Contents><Key>setup/file.txt</Key><Size>5</Size></Contents></ListBucketResult>`);
+      res.writeHead(404).end();
+    });
+  });
+  const proxy = createServer((_req, res) => res.writeHead(502).end());
+  proxy.on("connect", (req, socket, head) => {
+    tunnels.push({ target: req.url, auth: req.headers["proxy-authorization"] });
+    const upstream = connect(endpoint.address().port, "127.0.0.1", () => {
+      socket.write("HTTP/1.1 200 Connection Established\r\n\r\n");
+      if (head.length) upstream.write(head);
+      upstream.pipe(socket).pipe(upstream);
+    });
+    sockets.add(upstream);
+    upstream.on("error", () => socket.destroy()); socket.on("error", () => upstream.destroy());
+    socket.once("close", () => upstream.destroy());
+  });
+  for (const server of [endpoint, proxy]) {
+    server.on("connection", socket => { sockets.add(socket); socket.on("error", () => {}); });
+    await new Promise(resolve => server.listen(0, "127.0.0.1", resolve));
+  }
+  const proxyUrl = new URL(`http://127.0.0.1:${proxy.address().port}`);
+  proxyUrl.username = "proxy-user"; proxyUrl.password = "not-a-secret";
+  const restore = setGlobalProxyFromEnv({ HTTPS_PROXY: proxyUrl.href });
+  try {
+    const port = endpoint.address().port;
+    const options = { disk: id, region: "aws-us-east-1", key: () => "fixture-api-key", baseUrl: `https://${controlHost}:${port}`, s3BaseUrl: `https://${s3Host}:${port}` };
+    const disk = archilDisk(options);
+    await disk.ready();
+    await disk.putObject("setup/file.txt", Buffer.from("proof"));
+    assert.equal(objects.get(`/${id}/setup/file.txt`).toString(), "proof");
+    assert.deepEqual((await disk.listPage("setup/", { recursive: true })).objects, [{ key: "setup/file.txt", size: 5 }]);
+    const exec = { mounts: { work: "setup" }, queueMs: 1000, command: "true", image: { imageId, digest } };
+    assert.deepEqual(await disk.exec(exec), { exitCode: 0, stdout: "ok", stderr: "" });
+    assert.ok(tunnels.some(x => x.target === `${controlHost}:${port}`));
+    assert.ok(tunnels.some(x => x.target === `${s3Host}:${port}`));
+    assert.ok(tunnels.every(x => x.auth === `Basic ${Buffer.from("proxy-user:not-a-secret").toString("base64")}`));
+    assert.ok(calls.every(x => x.auth === "Bearer fixture-api-key" && x.proxyAuth === undefined && x.host === `${x.sni}:${port}`));
+    const beforeTls = calls.length;
+    await assert.rejects(archilDisk({ ...options, baseUrl: `https://wrong.fixture.us-east-1.aws.archil.com:${port}` }).ready(), error => error.cause?.code === "ERR_TLS_CERT_ALTNAME_INVALID");
+    assert.equal(calls.length, beforeTls, "certificate identity is checked before sending credentials");
+    mode = "declined";
+    await assert.rejects(disk.exec(exec), error => error.code === "fixture_declined" && !error.message.includes("fixture-api-key"));
+    mode = "redirect";
+    await assert.rejects(disk.putObject("redirect.txt", Buffer.from("never-forward")));
+    assert.equal(calls.filter(x => x.url === "/unexpected").length, 0, "neither credentials nor the body follow a redirect");
+    mode = "lost";
+    const before = calls.filter(x => x.url === "/api/exec").length;
+    await assert.rejects(disk.exec(exec));
+    assert.equal(calls.filter(x => x.url === "/api/exec").length, before + 1, "a sent exec with a lost answer is never replayed");
+  } finally {
+    restore();
+    for (const socket of sockets) socket.destroy();
+    await Promise.all([endpoint, proxy].map(server => new Promise(resolve => server.close(resolve))));
+  }
 });
 
 test("archil-disk: the SDK seam takes its key and S3 endpoint as options (no environment), sends a ranged read as a Range header and exec with the checkout, to a loopback server only", async () => {

@@ -9,6 +9,8 @@ import type { NewRevision, SettingsGuard, McpGuard } from "../store/store.js";
 import { canonicalToolSettings, settingsIssues, type ToolSettingsMap } from "../tool-plane.js";
 import type { SourcePreparation } from "./registry.js";
 import { validateSourceSnapshot } from "./snapshots.js";
+import type { SourceToolChoice } from "./tool-selection.js";
+import { PRICED_BY_USAGE } from "../monid.js";
 
 export class SourcePreparationError extends Error {
   constructor(readonly blockers: readonly SourceSnapshotBlocker[]) {
@@ -32,7 +34,8 @@ export interface SourcePreparationDeps {
   model(snapshot: SourceSnapshot): Promise<ResolvedModel | Refused>;
   /** Validate the complete capability and account identity against the authenticated destination tool registry.
    * Matching a source name or endpoint alone is insufficient. Credential generations become cutover guards. */
-  tool(requirement: SourceSnapshotTool, snapshot: SourceSnapshot): Promise<ResolvedTool | Refused>;
+  tool(requirement: SourceSnapshotTool, snapshot: SourceSnapshot, selected?: readonly string[]): Promise<ResolvedTool | Refused>;
+  selection?(snapshot: SourceSnapshot): Promise<Guarded & { source_tools: readonly SourceToolChoice[]; added_tools: readonly string[]; digest?: string } | Refused>;
   /** Translate all native restrictions, or refuse. For example, a native `never` approval policy does not establish
    * equivalence to the managed `never` setting, which automatically approves requests. */
   /** Explicit destination-owned grants, independently guarded and outside immutable source bytes. */
@@ -69,9 +72,16 @@ export async function prepareSource(snapshot: SourceSnapshot, deps: SourcePrepar
   }
   if (model.thinking !== snapshot.configuration.thinking) refuse("reasoning_mapping", "Preserve the source reasoning effort exactly before moving this agent.", "configuration.thinking");
   keep(model);
+  const selection = deps.selection ? resolved(await deps.selection(snapshot)) : undefined;
+  if (selection) keep(selection);
   const external: string[] = [];
+  const active = [];
   for (const requirement of snapshot.configuration.tools) {
-    const tool = resolved(await deps.tool(requirement, snapshot));
+    const choice = selection?.source_tools.find(tool => tool.name === requirement.name);
+    if (selection && !choice) refuse("tool_selection", "Review all source tool choices before continuing.");
+    if (choice && !choice.selected) continue;
+    active.push(requirement);
+    const tool = resolved(await deps.tool(requirement, snapshot, choice?.tools));
     if (!same(tool.source, requirement) || !names(tool.tools) || !tool.guards?.length) {
       refuse("tool_identity", `Verify the destination capabilities and account for source tool ${JSON.stringify(requirement.name)}.`, "configuration.tools");
     }
@@ -81,12 +91,15 @@ export async function prepareSource(snapshot: SourceSnapshot, deps: SourcePrepar
   if (!names(additions.tools) || additions.tools.some(name => external.includes(name)) || additions.tools.length && !additions.guards?.length)
     refuse("destination_tool_collision", "Keep destination repository grants separate from the original source tools.");
   keep(additions);
-  const policy = resolved(await deps.policy(snapshot, [...external, ...additions.tools]));
+  const selectedAdditions = selection?.added_tools ?? [];
+  if (!names(selectedAdditions) || selectedAdditions.some(name => external.includes(name) || additions.tools.includes(name)))
+    refuse("destination_tool_collision", "Choose source and repository operations through their own selection controls.");
+  const policy = resolved(await deps.policy(snapshot, [...external, ...additions.tools, ...selectedAdditions]));
   if (!same(policy.source, snapshot.configuration.permissions) || !names(policy.tools)) {
     refuse("policy_mapping", "Map every source permission and required built-in tool before moving this agent.", "configuration.permissions");
   }
   keep(policy);
-  const required = [...new Set([...snapshot.configuration.credentials, ...snapshot.configuration.tools.flatMap(tool => tool.credentials)])];
+  const required = [...new Set([...snapshot.configuration.credentials, ...active.flatMap(tool => tool.credentials)])];
   const credentials = resolved(await deps.credentials(required, snapshot));
   if (!names(credentials.resolved) || required.some(name => !credentials.resolved.includes(name))) {
     refuse("credentials_missing", "Configure the destination credentials required by this source's model and tools.", "configuration.credentials");
@@ -100,13 +113,14 @@ export async function prepareSource(snapshot: SourceSnapshot, deps: SourcePrepar
     try { skills[`${sourceSkillKey(skill)}/SKILL.md`] = decoder.decode(Buffer.from(snapshot.blobs[entry.sha256]!, "base64")); }
     catch { refuse("skill_encoding", `The authored skill ${JSON.stringify(skill.name)} needs a UTF-8 SKILL.md.`, `${skill.path}/SKILL.md`); }
   }
-  const toolSettings = policy.toolSettings || additions.toolSettings ? { ...policy.toolSettings, ...Object.fromEntries(Object.entries(additions.toolSettings ?? {}).map(([name, value]) => [name, { ...policy.toolSettings?.[name], ...value }])) } : undefined;
+  const toolSettings = policy.toolSettings || additions.toolSettings || selectedAdditions.length ? { ...policy.toolSettings, ...Object.fromEntries(Object.entries(additions.toolSettings ?? {}).map(([name, value]) => [name, { ...policy.toolSettings?.[name], ...value }])),
+    ...Object.fromEntries(selectedAdditions.map(name => [name, { ...policy.toolSettings?.[name], permission: policy.toolSettings?.[name]?.permission === "deny" ? "deny" as const : "ask" as const }])) } : undefined;
   if (toolSettings) {
     const issues = settingsIssues(toolSettings, "definition.tool_settings", "agent");
     if (issues.length) throw new SourcePreparationError(issues.map(issue => ({ code: issue.reason, path: issue.field, message: issue.message })));
   }
   const made = bodyOf({ kind: "agentic", instructions: snapshot.instructions.text + (additions.instructions ? `\n\n${additions.instructions}` : ""), skills,
-    tools: [...new Set([...policy.tools, ...external, ...additions.tools])], model: model.model, harness: model.harness,
+    tools: [...new Set([...policy.tools, ...external, ...additions.tools, ...selectedAdditions])], model: model.model, harness: model.harness,
     ...(model.thinking === undefined ? {} : { thinking: model.thinking }),
     ...(toolSettings === undefined ? {} : { toolSettings: canonicalToolSettings(toolSettings) }),
     ...(policy.approvals === undefined ? {} : { approvals: policy.approvals }),
@@ -115,7 +129,12 @@ export async function prepareSource(snapshot: SourceSnapshot, deps: SourcePrepar
   });
   const revision: NewRevision = { id: uuidv7(), kind: "agentic", body: made.body, skills: made.skills };
   const checked = await deps.check(revision);
-  if (checked.warnings.length) throw new SourcePreparationError(checked.warnings.map(issue => ({ code: issue.reason, path: issue.field, message: issue.message })));
+  const blockers = checked.warnings.filter(issue => {
+    const index = /^definition\.tools\[(\d+)\]$/.exec(issue.field)?.[1], name = index === undefined ? undefined : made.body.tools[Number(index)];
+    // Usage pricing is the ordinary catalogue's disclosure, not a missing prerequisite or an invented spending cap.
+    return !(issue.reason === PRICED_BY_USAGE && name?.startsWith("monid:") && selectedAdditions.includes(name));
+  });
+  if (blockers.length) throw new SourcePreparationError(blockers.map(issue => ({ code: issue.reason, path: issue.field, message: issue.message })));
   keep(checked);
-  return { revision: { ...revision, ...checked.stamp }, guards, mcpGuards };
+  return { revision: { ...revision, ...checked.stamp }, guards, mcpGuards, ...(selection?.digest ? { toolSelection: selection.digest } : {}) };
 }

@@ -4,15 +4,18 @@ import { CALLS_PAGE_ROWS } from "./timeline/index.js";
 import { prepareProjectSkillEdit } from "./source-sync/skill-edits.js";
 import { sourceSyncOf } from "./source-sync/types.js";
 import { assertSourceDeployed, SOURCE_DEPLOYMENT_CAPABILITY } from "./source-sync/deployment.js";
+import { guardedToolSelection, saveToolSelection, sourceToolSelectionChoice } from "./source-sync/tool-selection.js";
+import { validateSourceToolSelection } from "./source-sync/destination.js";
 import { sourceService, SOURCE_BODY_BYTES } from "./source-sync/service.js";
 import { destinationPreparation, bindSourceTool } from "./source-sync/destination.js";
 import { prepareSource, SourcePreparationError } from "./source-sync/prepare.js";
 import { SnapshotError, validateSourceSnapshot } from "./source-sync/snapshots.js";
 import { cliAdoptionResolver } from "./source-sync/adoption.js";
 import { projectPlacement } from "./source-sync/projects.js";
+import { checkedSourcePreparation, sourcePreparationMaterialization } from "./source-sync/preparation-mode.js";
 import { auxiliaryAdmitter } from "./source-sync/auxiliary.js";
 import { openRunPlacement, sourceSnapshotReader } from "./source-sync/workspace.js";
-import { SOURCE_FAILURES, configurationDigest, type SourceFailureCode } from "./source-sync/registry.js";
+import { SOURCE_FAILURES, configurationDigest, sourceKey, type SourceFailureCode } from "./source-sync/registry.js";
 import type { SourceSnapshot } from "./native/source-snapshot-types.js";
 import type {RunLaunch} from "./run-launch.js";
 import { CliLearningConnections } from "./cli-learning/connections.js";
@@ -41,7 +44,7 @@ import { API_ONLY_ROUTES, WORKSPACE_ROUTES, apiOnlyMcpPreview, apiOnlyMcpSave, a
 import { triggersInWorkspace } from "./trigger-scope.js";
 import { inWorkspace, outOfScope, outsideWorkspace, scopedSettings, scopedSlot, slotPath, WORKSPACE, WORKSPACE_HEADER, WORKSPACE_NAME, WORKSPACE_NO_GITHUB, WORKSPACE_TOKENS_ENV, workspaceNow, workspaceTokensFrom } from "./workspace-scope.js";
 import { mcpRowKey, mcpRowWorkspace, mcpView, requestNames } from "./mcp-workspace.js";
-import { API_ONLY_ENV, API_ONLY_MCP_ORIGINS_ENV, apiOnlyMcpOriginsFrom, RUN_KEYS_ENV } from "./env-switch.js";
+import { API_ONLY_ENV, HOST_APPROVALS_ENV, API_ONLY_MCP_ORIGINS_ENV, apiOnlyMcpOriginsFrom, RUN_KEYS_ENV } from "./env-switch.js";
 import { pricesInForce } from "./prices.js";
 import { composioOutsideNamespaceServers, holdApiOnlyMcpOrigins, offApiOnlyMcpOrigins, offApiOnlyMcpServers } from "./mcp-api-only-origins.js";
 import { declaredKeys, keysOwed, keysOwedRefusal, type RunKeys, runKeysOf, runKeysTriggerSkipped, undeclaredKeys, withCarried } from "./run-keys.js";
@@ -110,6 +113,7 @@ import { approve, archiveRun, cancel, idempotencyMismatch, message, pause as pau
 import { builtOfNow, factsOverStore, keptFactory, listedItem, liveOf, lookingBackEnd, momentOverStore, billableUsdOf, runCostOverStore, runViewOverStore, summaryOverStore, timelineOverStore, type ViewDeps, viewOverStore, withheldOverStore } from "./store-view.js";
 import { healEndedCosts } from "./cost-heal.js";
 import { reconcileProjectCheckpoints } from "./source-sync/checkpoints.js";
+import { guardedProjectReview } from "./source-sync/project-review.js";
 import { acknowledgeProjects } from "./source-sync/checkpoint-gate.js";
 import { LocalSources } from "./source-sync/local.js";
 import { beginSourceIO } from "./source-sync/io.js";
@@ -271,6 +275,7 @@ import { agentComputerHoldKey } from "./workspace/agent-computer.js";
 import { sdkRunKey } from "./sdk/runs.js";
 import { waitEndedKey } from "./browser-wait-ended.js";
 import { browserHoldKey } from "./browser-hold.js";
+import { sourceMaterializationKey } from "./runner/source-materialization.js";
 import { agentComputerOf, agentComputerView, agentDirName, agentFolder, agentHomeFolder, claimKinds, runFolder, scratchFolder, computerProviderFactories, computerProviderMakers, boxMaxTunnelsOf, computerReadiness, dockerHostAddressesOf, isWorkspaceError, localWorkspace, reconcileAgentComputer, registryHere, runShellOf, serverRunWorkspace, type ShellPlace, storeLedger, type Workspace } from "./workspace/index.js";
 import { keyReader } from "./key-meta.js";
 import { redacted } from "./key-refusal.js";
@@ -409,6 +414,8 @@ export type ServeOptions = {
    *  before anything reads the request. No runner beside it, no owner (accounts and open setup are off), and its share
    *  URLs on `publicUrl` (AGENTRUN_PUBLIC_URL): a start on an address other than loopback without one is refused. */
   shareHost?: boolean;
+  /** Explicit delegation of one-time tool approvals to configured operator tokens; requires accounts off. */
+  hostApprovals?: boolean;
   /** AGENTRUN_API_ONLY_MCP_ORIGINS, read as the environment's is (the serve README's API-only section); only with apiOnly. */
   apiOnlyMcpOrigins?: readonly string[];
   /** AGENTRUN_API_ONLY_WORKSPACE_MCP_PUBLIC_HTTPS=1 (env-switch.ts WORKSPACE_MCP_PUBLIC_HTTPS_ENV): a workspace saves a
@@ -752,9 +759,11 @@ export const ROUTES: readonly Route[] = [
   {method:"POST",pattern:/^\/connectors\/([^/]+)\/targets\/([^/]+)\/sync\/status$/,name:"sourceSyncFailure"},
   {method:"GET",pattern:/^\/agents\/([^/]+)\/source$/,name:"getSourceSync"},
   {method:"POST",pattern:/^\/agents\/([^/]+)\/source\/validate$/,name:"validateSourceSetup"},
+  {method:"POST",pattern:/^\/agents\/([^/]+)\/source\/restore$/,name:"restoreSourceSetup"},
   {method:"PATCH",pattern:/^\/agents\/([^/]+)\/source$/,name:"setSourceSync"},
   {method:"POST",pattern:/^\/agents\/([^/]+)\/source\/move$/,name:"moveSourceAgent"},
   {method:"POST",pattern:/^\/agents\/([^/]+)\/source\/repository$/,name:"bindSourceRepository"},
+  {method:"PUT",pattern:/^\/agents\/([^/]+)\/source\/tool-selection$/,name:"setSourceToolSelection"},
   {method:"POST",pattern:/^\/agents\/([^/]+)\/source\/tools$/,name:"bindSourceTool"},
   {method:"POST",pattern:/^\/agents\/([^/]+)\/source\/resolve$/,name:"resolveSourceSync"},
   {method:"POST",pattern:/^\/agents\/([^/]+)\/source\/project-review$/,name:"reviewSourceProject"},
@@ -1147,10 +1156,11 @@ type Handed = { mcp?: RunMcpAuth; model?: string; keys?: RunKeys };
 
 /** The start-time switches a server takes as options (ServeOptions mcpLoopback, webhookPrivateTargets, and the API-only
  *  profile's MCP origins as the server holds them). */
-type SwitchedOn = { apiOnly?: boolean; mcpLoopback: boolean; webhookPrivateTargets: boolean; apiOnlyMcpOrigins?: readonly string[]; workspaceMcpPublicHttps?: boolean };
+type SwitchedOn = { apiOnly?: boolean; hostApprovals?: boolean; mcpLoopback: boolean; webhookPrivateTargets: boolean; apiOnlyMcpOrigins?: readonly string[]; workspaceMcpPublicHttps?: boolean };
 /** Those switches as `env` sets them, the CLI's way, for a server whose options name neither. */
 const switchedOnBy = (env: NodeJS.ProcessEnv, options: { mcpLoopback?: boolean; webhookPrivateTargets?: boolean } = {}): SwitchedOn => ({
   apiOnly: env.AGENTRUN_API_ONLY === "1",
+  hostApprovals: ["1", "true"].includes(env[HOST_APPROVALS_ENV]?.trim().toLowerCase() ?? "") && (env.AGENTRUN_API_ONLY === "1" || env.AGENTRUN_ACCOUNTS === "0"),
   mcpLoopback: options.mcpLoopback ?? env[MCP_ALLOW_LOOPBACK_ENV] === "1",
   webhookPrivateTargets: options.webhookPrivateTargets ?? env[WEBHOOK_PRIVATE_TARGETS_ENV] === "1",
 });
@@ -1188,6 +1198,7 @@ function capabilitiesWith(env: NodeJS.ProcessEnv, maxRuns: number, harnesses: Ha
     /** What runs a run here (the contract's `runtimes`, informational): this server's runners, over its one store. */
     runtimes: ["runner"],
     source_deployment: switched.apiOnly ? false as const : SOURCE_DEPLOYMENT_CAPABILITY,
+    approvals: { delegated: switched.hostApprovals === true },
     /** How a run is kept from another here (run-child-host.ts runIsolationOf): each a process of its own, and `uid`, each
      *  a user of its own too. */
     run_isolation: isolation,
@@ -1400,6 +1411,7 @@ export function harnessSignInRefusal(options: Pick<ServeOptions, "host" | "publi
 // by the store itself when it opens (StoreFromEarlierVersion), in words, to start fresh: no pre-open scan, no migration.
 
 export async function startServe(options: ServeOptions): Promise<Serve> {
+  if (options.hostApprovals && options.accounts === true) throw new TypeError(`${HOST_APPROVALS_ENV} requires accounts off; the host authenticates and authorizes each individual approval.`);
   // API-only: no console, so no owner to sign in to it (and no setup code printed for a page that is refused).
   if (options.apiOnly) options = { ...options, accounts: false, openSetup: false };
   // The share host: no console, owner or runner either, and its share URLs on its public address alone.
@@ -1780,9 +1792,9 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
   // once here.
   const settings = toolSettingsOverStore(store);
   await settings.load();
-  // Whether anyone can answer an ask here (accounts on), for the runners, which read it from the store at each claim
+  // Whether an owner or delegated host can answer an ask here, for the runners, which read it from the store at each claim
   // (server-approvers.ts): the one way a runner learns it.
-  await writeApprovers(store.settings, options.accounts === true);
+  await writeApprovers(store.settings, options.accounts === true || options.hostApprovals === true);
   mcpServers.toolSettings = () => settings.get();
   // The server's reading, in parts: `env`, its environment with its secrets, saved keys among them (storedKeys);
   // `offers`, what each harness offers, probed from env without the tool keys (offersEnvOf), the one slow part (each
@@ -1854,16 +1866,18 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
   // The box offers are probed once, below, before the first reading is made.
   // With accounts off no one can answer an ask (the answer route takes the owner's session alone): each tool ask is
   // offered for says it needs the password sign-in, as learning's approve does.
-  const askNeeds = (made: ReturnType<typeof capabilitiesWith>) => (options.accounts ? made : { ...made, tools: made.tools.map((tool) => (tool.permissions.includes("ask") ? { ...tool, ask_needs: "password" as const } : tool)) });
+  const askNeeds = (made: ReturnType<typeof capabilitiesWith>) => (options.accounts || options.hostApprovals ? made : { ...made, tools: made.tools.map((tool) => (tool.permissions.includes("ask") ? { ...tool, ask_needs: "password" as const } : tool)) });
   // How this host keeps runs apart, as its runners decide it from the same setting and helper: `uid` where the helper can
   // switch and AGENTRUN_RUN_USER is not `same`. A helper that cannot switch is a runner that refuses to start, in words
   // naming the setting; no run here is then a user of its own, so `process`. Imported here, as the runner beside it
   // imports it (runner/beside.ts): its module reaches the runner's, which reach back to this one's.
   const { runIsolationName, runIsolationOf } = await import("./runner/run-child-host.js");
-  const isolation = await runIsolationOf(base, 1, () => {}).then(runIsolationName, () => "process" as const);
+  const checkedIsolation = await runIsolationOf(base, 1, () => {}).then(
+    value => ({ ok: true as const, name: runIsolationName(value) }), error => ({ ok: false as const, error }));
+  const isolation = checkedIsolation.ok ? checkedIsolation.name : "process" as const;
   // The start-time switches as this server was started: its options, else the CLI's variables. mcpLoopback is the
   // option alone, as everywhere it is read here (localInstall): the CLI sets it from AGENTRUN_MCP_ALLOW_LOOPBACK.
-  const switched: SwitchedOn = { apiOnly: options.apiOnly === true, mcpLoopback: options.mcpLoopback === true, webhookPrivateTargets: switchedOnBy(process.env, options).webhookPrivateTargets, apiOnlyMcpOrigins, workspaceMcpPublicHttps };
+  const switched: SwitchedOn = { apiOnly: options.apiOnly === true, hostApprovals: options.hostApprovals === true, mcpLoopback: options.mcpLoopback === true, webhookPrivateTargets: switchedOnBy(process.env, options).webhookPrivateTargets, apiOnlyMcpOrigins, workspaceMcpPublicHttps };
   const compose = (runner: RunnerShell = false) => askNeeds(capabilitiesWith(env, maxRuns, offers, learning, needs, settings.get(), boxOffers, toolKeys.refused(), runner, isolation, switched));
   const recompose = () => void (caps = compose());
   // What the offers held now were made from (offersInputs), and the latest probe: one a later probe overtook is dropped.
@@ -2629,14 +2643,33 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
     const revision = { ...prepared.revision, body: { ...(prepared.revision.body as AgenticBody), sourceSync: {
       id: record.id, snapshot: snapshot.digest, project: snapshot.digest, configuration: configurationDigest(prepared.revision.body),
     } } };
-    // This private, unadmitted probe verifies the actual destination's modes, Git and assets before ownership moves.
-    const placed = await sourceProjects.place({ agentId: entry.agent.id, runId: uuidv7(), revision,
-      launch: { input: "", title: "Source preparation", place: resolvePlace((prepared.revision.body as AgenticBody).place as Place | undefined, { mode: "runner" }) } });
+    // This private, unadmitted probe verifies preserved bytes and mode metadata before ownership moves.
+    // A staged synced folder proves its physical modes on the actual computer before native execution.
+    const placed = await checkedSourcePreparation(() => sourceProjects.place({ agentId: entry.agent.id, runId: uuidv7(), revision,
+      launch: { input: "", title: "Source preparation", place: resolvePlace((prepared.revision.body as AgenticBody).place as Place | undefined, { mode: "runner" }) } }));
     await placed?.undo();
-  }, agentId => localSources.authorize(agentId));
+  }, agentId => localSources.authorize(agentId), async (entry, snapshot) => {
+    const revision = entry.revision!;
+    if (revision.kind !== "agentic") throw new ApiError("agent_not_runnable", "An imported setup requires an agentic revision.");
+    const body = revision.body as AgenticBody;
+    const place = resolvePlace(body.place as Place | undefined, await fallbackPlace(revision.kind, body.tools ?? []));
+    const setting = body.computer ?? computerOfPlace(place);
+    const ready = await computerReady(setting);
+    if ("refused" in ready) throw new ApiError("agent_not_runnable", ready.refused);
+    if (!await loadArchilSettings(store, sourceWorkspaces.env)) {
+      if (!checkedIsolation.ok) throw new ApiError("agent_not_runnable", checkedIsolation.error instanceof Error ? checkedIsolation.error.message : "This runner cannot provide its configured run isolation.");
+      if (checkedIsolation.name === "uid") throw new SourcePreparationError([{ code: "project_mode_fidelity", message: "This runner rewrites local project file permissions for per-user isolation. Select a destination that preserves the imported file permissions." }]);
+    }
+    await sourcePreparationMaterialization(store, revision, snapshot, { place }, { env: sourceWorkspaces.env, sealKey,
+      kinds: claimRegistry(), ...(options.faux ? { keyTable: fauxOf().keyTable } : {}) });
+  });
   const sourceProjects = projectPlacement({ snapshots: agentId => sourceSnapshotReader(store, agentId, sourceWorkspaces),
     hold: ({ agentId }) => beginSourceIO(store, agentId, "placement"),
-    destination: target => openRunPlacement(store, target, sourceWorkspaces),
+    destination: async target => {
+      const materialization = await sourcePreparationMaterialization(store, target.revision, target.snapshot, target.launch,
+        { env: sourceWorkspaces.env, sealKey, kinds: claimRegistry(), ...(options.faux ? { keyTable: fauxOf().keyTable } : {}) });
+      return openRunPlacement(store, { ...target, ...(materialization ? { materialization } : {}) }, sourceWorkspaces);
+    },
     placeUploads: async ({ runId, launch, workspace }) => {
       const { files, bytesOf } = await uploads.heldFiles(runId, launch.files ?? []);
       await uploads.copyInto(workspace, files, bytesOf);
@@ -2664,7 +2697,7 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
   });
   const startDeps: StartDeps = {
     project: { ...sourceProjects, place: async given => {
-      try { return await sourceProjects.place(given); }
+      try { return await checkedSourcePreparation(() => sourceProjects.place(given)); }
       catch (error) { if (error instanceof SnapshotError) throw new ApiError("agent_not_runnable", error.message); throw error; }
     } },
     // A start while every runner here refused to claim is refused in their words (runner/presence.ts).
@@ -2703,7 +2736,7 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
     serverSecrets,
     toolSettings: () => settings.get(),
     planeEnv: () => env,
-    approvers: options.accounts === true,
+    approvers: options.accounts === true || options.hostApprovals === true,
     ...(documents ? { documents: resolve(documents) } : {}),
     ...(boxAllow !== undefined ? { boxAllow } : {}),
     // Whether that is the operator's own setting, not the default: a browser is held to an operator's list alone.
@@ -3619,6 +3652,7 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
       await store.settings.remove(sdkRunKey(runId));
       await store.settings.remove(waitEndedKey(runId));
       await store.settings.remove(browserHoldKey(runId));
+      await store.settings.remove(sourceMaterializationKey(runId));
       await store.settings.remove(runDiskKey(runId));
       await store.settings.remove(learningWorkKey(runId));
       await forgetKept("run", runId);
@@ -3632,7 +3666,7 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
       await forgetRunLearning(store.settings, agentId);
       await rm(join(data, "scratch", agentDirName(agentId)), { recursive: true, force: true });
       // Private source metadata is owned by this exact agent. Prefix siblings with dotted IDs are left alone.
-      for (const key of [`source-sync.agent.${agentId}`, `source-sync.local.${agentId}`]) await store.settings.remove(key);
+      for (const key of [`source-sync.agent.${agentId}`, `source-sync.local.${agentId}`, `source-sync.tool-selection.${agentId}`, `source-sync.project-review.${agentId}`]) await store.settings.remove(key);
       for (const prefix of [`source-sync.tool.${agentId}.`, `source-sync.checkpoint.${agentId}.`]) {
         for (const row of await store.settings.all({ prefix })) if (/^[a-f0-9]{64}$/.test(row.key.slice(prefix.length))) await store.settings.remove(row.key);
       }
@@ -3881,7 +3915,10 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
     }
     // Claude Code's login as its folders are now, before the checks read env and the offers made with it.
     await loginNow();
-    const shape = { ...shapeOf(revision), place, ...(revision.body.place ? {} : { unnamed: true as const }) };
+    // A moved source's saved place is also its claim's computer. Check the actual folder-mode/provider contract
+    // before project preparation, including source revisions which predate an explicit computer setting.
+    const sourceComputer = revision.kind === "agentic" && sourceSyncOf(revision.body) && !revision.body.computer ? computerOfPlace(place) : undefined;
+    const shape = { ...shapeOf(revision), place, ...(sourceComputer ? { computer: sourceComputer } : {}), ...(revision.body.place ? {} : { unnamed: true as const }) };
     // An agentic revision's MCP tools are checked as its save pinned them (its pin, never the server's listing now), for
     // a server still saved here; a granted tool its pin does not hold is said first, with how to pin it.
     const pin = ((revision as { mcpPin?: unknown }).mcpPin ?? {}) as McpPin;
@@ -5792,9 +5829,9 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
       authFailed(`/v2${path}`, `${what}_without_session`);
       throw new ApiError("forbidden", owner ? `A run's live ${what} takes the owner's password sign-in in the console, never a token.` : `A run's live ${what} takes the owner's password sign-in, and this server has no accounts (AGENTRUN_ACCOUNTS=0).`);
     }
-    // Answering a tool call that waits for approval (tool-gate.ts) is the same: the owner's signed-in page alone, never a
-    // token, which the run's own process, an agent's MCP client or a script may hold.
-    if (found.name === "answerApproval" && !byOwnerSession(req) && req.headers.authorization !== undefined) {
+    // Tool approvals require the owner's password session, or an explicitly delegated operator token.
+    // A console cookie rewritten as a token, an API key, and a run credential never carry host authority.
+    if (found.name === "answerApproval" && !byOwnerSession(req) && req.headers.authorization !== undefined && !(options.hostApprovals && !byConsoleSession(req) && startToken(req.headers.authorization, req))) {
       authFailed(`/v2${path}`, "approve_without_session");
       throw new ApiError("forbidden", owner ? "Answering a tool call's approval takes the owner's password sign-in in the console, never a token." : "Answering a tool call's approval takes the owner's password sign-in, and this server has no accounts (AGENTRUN_ACCOUNTS=0).");
     }
@@ -6030,9 +6067,27 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
         }
         return send(res, 200, { digest: body.snapshot.digest, scope: "setup", complete: true });
       }
+      case "restoreSourceSetup": {
+        if (!byOwnerSession(req) && (!tokenUsed.has(req) || byConsoleSession(req)))
+          throw new ApiError("forbidden", "Only the owner or operator token can restore an accepted setup cache.");
+        const body = await bodyOf(req, SOURCE_BODY_BYTES);
+        if (Object.keys(body).length !== 1 || !isObject(body.snapshot))
+          throw new ApiError("input_invalid", "Supply one complete accepted setup snapshot.");
+        try {
+          return send(res, 200, await agentWrite(id, () => sources.sync.restore(id, body.snapshot as unknown as SourceSnapshot)));
+        } catch (error) {
+          if (error instanceof SnapshotError) throw new ApiError("input_invalid", error.message);
+          throw error;
+        }
+      }
       case "reviewSourceProject": {
         const body = await bodyOf(req), entry = await needAgent(id);
         if (!sourceSyncOf(entry.revision?.body)) throw new ApiError("input_invalid", "This agent has no moved project to review.");
+        if (Object.hasOwn(body, "request_id")) {
+          if (!byOwnerSession(req) && (!tokenUsed.has(req) || byConsoleSession(req))) throw new ApiError("forbidden", "Use the owning session or trusted host to review this saved setup.");
+          await agentWrite(id, () => guardedProjectReview(store, id, body, sources.sync.options.read));
+          return send(res, 200, await sources.status(id));
+        }
         if (Object.keys(body).length !== 1 || !Object.hasOwn(body, "receipts")) throw new ApiError("input_invalid", "Choose the unresolved run receipts you reviewed.");
         await reconcileProjectCheckpoints(store, id);
         await acknowledgeProjects(store, id, body.receipts);
@@ -6067,6 +6122,40 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
           throw error;
         }
       }
+      case "setSourceToolSelection": {
+        const body = await bodyOf(req);
+        if (!byOwnerSession(req) && (!tokenUsed.has(req) || byConsoleSession(req))) throw new ApiError("forbidden", "Only the owner or server API token can change source tool choices.");
+        if (typeof body.snapshot !== "string" || !/^[a-f0-9]{64}$/.test(body.snapshot) || typeof body.revision !== "string")
+          throw new ApiError("input_invalid", "Choose the reviewed source snapshot and current agent revision.");
+        const updating = sources.sync.forRequest();
+        await agentWrite(id, async () => {
+          const record = await updating.get(id), entry = await needAgent(id);
+          if (!record?.snapshot) throw new ApiError("agent_not_runnable", "Upload the complete setup before choosing its tools.");
+          if (record.snapshot !== body.snapshot || entry.agent.currentRevision !== body.revision) throw new ApiError("precondition_failed", "The source or revision changed; review the tool choices again.");
+          const snapshot = await updating.options.read(id, record.snapshot), choice = sourceToolSelectionChoice(body, snapshot);
+          const checked = await validateSourceToolSelection(store, id, snapshot, choice);
+          // Catalogue availability is independent of a draft's unrelated model or source-account prerequisites.
+          const selected: NewRevision = { id: uuidv7(), kind: "agentic", body: { instructions: "", skills: {}, tools: choice.added_tools } };
+          if (choice.added_tools.length) { (await mcpListingOf(selected, entry.revision?.mcpPin, (await store.agents.workspace(id)) ?? null)).pin(); await monidPinOf(selected); }
+          const moved = sourceSyncOf(entry.revision?.body);
+          try {
+            await saveToolSelection(store, id, choice, checked.catalog, moved ? async () => {
+              if (!record.enabled) throw new ApiError("agent_not_runnable", "Resume source sync before changing its tools.");
+              if (await updating.reconcile(id, { destination: true, snapshot: record.snapshot, toolsOnly: true }) === "conflict")
+                throw new ApiError("precondition_failed", "Resolve managed configuration changes before choosing different tools.");
+            } : async () => {
+              const { guards } = await guardedToolSelection(store, id), previous = entry.revision!;
+              await store.agents.addRevision({ agentId: id, id: uuidv7(), kind: previous.kind, body: previous.body, skills: previous.skills,
+                ...(previous.mcpPin ? { mcpPin: previous.mcpPin } : {}), ...(previous.monidPin ? { monidPin: previous.monidPin } : {}),
+                ifCurrent: previous.id, settingsGuards: [...guards, { key: sourceKey(id), fields: { id: record.id, generation: record.generation, snapshot: record.snapshot, sequence: record.sequence } }] });
+            });
+          } catch (error) {
+            if (error instanceof SourcePreparationError || error instanceof SnapshotError) throw new ApiError("agent_not_runnable", error.message);
+            throw error;
+          }
+        });
+        return send(res, 200, await sources.status(id, updating.options.read));
+      }
       case "bindSourceRepository": {
         const body = await bodyOf(req);
         if (!byOwnerSession(req) && !tokenUsed.has(req)) throw new ApiError("forbidden", "Only the owner or server API token can choose repository access.");
@@ -6094,14 +6183,15 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
         const body = await bodyOf(req);
         if (Object.keys(body).some(key => !["tool", "server", "snapshot", "equivalent"].includes(key)) || typeof body.tool !== "string" || typeof body.server !== "string"
           || body.snapshot !== undefined && (typeof body.snapshot !== "string" || !/^[a-f0-9]{64}$/.test(body.snapshot))) throw new ApiError("input_invalid", "Choose a source tool and its destination connection.");
-        let equivalent: { source_url: string; requirement_digest: string } | undefined;
+        let equivalent: { source_url: string; requirement_digest: string; endpoint_fingerprint: string } | undefined;
         if (body.equivalent !== undefined) {
           if (!byOwnerSession(req) && !tokenUsed.has(req)) throw new ApiError("forbidden", "Only the owner or server API token can attest an equivalent source connection.");
           const proof = body.equivalent;
-          if (!isObject(proof) || Object.keys(proof).some(key => !["source_url", "requirement_digest"].includes(key))
+          if (!isObject(proof) || Object.keys(proof).some(key => !["source_url", "requirement_digest", "endpoint_fingerprint"].includes(key))
             || typeof proof.source_url !== "string" || typeof proof.requirement_digest !== "string" || !/^[a-f0-9]{64}$/.test(proof.requirement_digest)
+            || typeof proof.endpoint_fingerprint !== "string" || !/^[A-Za-z0-9_-]{43}$/.test(proof.endpoint_fingerprint)
             || body.snapshot === undefined) throw new ApiError("input_invalid", "Name the reviewed snapshot and exact source requirement for this equivalent connection.");
-          equivalent = { source_url: proof.source_url, requirement_digest: proof.requirement_digest };
+          equivalent = { source_url: proof.source_url, requirement_digest: proof.requirement_digest, endpoint_fingerprint: proof.endpoint_fingerprint };
         }
         await agentWrite(id, async () => {
           const record = await sources.sync.get(id);
@@ -6115,7 +6205,7 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
               if (!record.enabled) throw new ApiError("agent_not_runnable", "Resume source sync before changing the deployed connection.");
               if (await sources.sync.reconcile(id, { destination: true, snapshot: record.snapshot }) === "conflict")
                 throw new ApiError("precondition_failed", "The managed agent has changed. Resolve its source configuration before choosing a different connection.");
-            } : undefined);
+            } : undefined, sealKey);
           } catch (error) {
             if (error instanceof SourcePreparationError || error instanceof SnapshotError) throw new ApiError("agent_not_runnable", error.message);
             throw error;
@@ -6461,7 +6551,8 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
         return send(res, 202, { run_id: run.id, cancel_requested: requested, already_terminal: !requested, status: (await runStatusState(run.id)).status });
       }
       case "answerApproval": {
-        // The owner's answer to a tool call that waits for approval (tool-gate.ts): the first answer wins.
+        if (!byOwnerSession(req) && !(options.hostApprovals && tokenUsed.has(req) && !byConsoleSession(req))) throw new ApiError("forbidden", "Only the owner or explicitly delegated operator token can answer this approval.");
+        // The authorized answer to a tool call that waits for approval (tool-gate.ts): the first answer wins.
         const run = await needRun(id);
         const body = await bodyOf(req);
         const issues: InputIssue[] = Object.keys(body).filter((k) => k !== "decision" && k !== "note" && k !== "confirm_destructive").map((k) => ({ field: k, reason: "not_allowed", message: `The body keeps no field ${k}.` }));
@@ -7769,7 +7860,7 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
     if (shareRoute) return void shareRoute(req, res, raw).catch(fail);
     // API-only (api-only.ts): any address but the run routes is refused here, before the page, the owner's routes, the
     // MCP endpoint, the token-less hooks or the token check read anything of the request.
-    if (options.apiOnly && !servedApiOnly(ROUTES, req.method, raw, apiOnlyMcpOrigins.length > 0, options.launchHook !== undefined)) return fail(new ApiError("not_found", apiOnlyRefusal(raw)));
+    if (options.apiOnly && !servedApiOnly(ROUTES, req.method, raw, apiOnlyMcpOrigins.length > 0, options.launchHook !== undefined, options.hostApprovals === true)) return fail(new ApiError("not_found", apiOnlyRefusal(raw)));
     // Before the page: its cookie must not stand in for the token on the owner's own routes, nor on the MCP endpoint.
     if (owner && (raw === "/v2/setup" || raw === "/v2/setup/import" || raw === "/v2/setup/code" || raw.startsWith("/v2/auth/"))) return void ownerRoute(req, res, raw.slice(3), owner).catch(fail);
     if (raw === MCP_PATH) return void mcp(req, res).catch(fail);

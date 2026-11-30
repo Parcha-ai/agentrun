@@ -6,6 +6,8 @@ import type { LaunchDisk, RunLaunch, SourceProjectLaunch } from "../run-launch.j
 import type { Workspace } from "../workspace/workspace.js";
 import { readSourceSnapshot, seedSourceSnapshot, SnapshotError, type SeedPreparation } from "./snapshots.js";
 import type { SourceIOReceipt } from "./io.js";
+import type { SourceSnapshot } from "../native/source-snapshot-types.js";
+import { ArchilExecUnsupported } from "../workspace/archil-exec.js";
 import { sourceSyncOf } from "./types.js";
 
 export interface ProjectDestination {
@@ -23,14 +25,14 @@ export interface ProjectPlacementOptions {
   hold(input: { agentId: string; runId: string }): Promise<SourceIOReceipt>;
   /** Existing-only readonly cache: opening/closing it must never allocate storage or dispatch a write. */
   snapshots(agentId: string): Promise<{ workspace: Workspace; end(): Promise<void> }>;
-  destination(input: { agentId: string; runId: string; launch: RunLaunch }): Promise<ProjectDestination>;
+  destination(input: { agentId: string; runId: string; launch: RunLaunch; revision: Pick<NewRevision, "id" | "kind" | "body">; snapshot: SourceSnapshot }): Promise<ProjectDestination>;
   /** Copy already held local uploads before project seeding. Await every copy and hold cleanup; a failure has an
    * unknown write outcome and keeps ownership. Runs whose uploads were placed earlier do not call this capability. */
   placeUploads?(input: { runId: string; launch: RunLaunch; workspace: Workspace }): Promise<void>;
 }
 const hash = (data: Uint8Array): string => createHash("sha256").update(data).digest("hex");
 
-async function completeReceipt(control: Workspace, digest: string, inputs?: readonly string[]): Promise<string> {
+async function completeReceipt(control: Workspace, digest: string, inputs?: readonly string[], materialization?: "sync"): Promise<string> {
   const stat = await control.stat("source-seed.json");
   if (!stat || stat.kind !== "file" || stat.size > 128 * 1024) throw new SnapshotError("unsafe_resume", "The project's private completion receipt is missing or invalid.");
   const bytes = await control.read("source-seed.json", { length: 128 * 1024 + 1 });
@@ -38,16 +40,18 @@ async function completeReceipt(control: Workspace, digest: string, inputs?: read
   let marker: unknown;
   try { marker = JSON.parse(new TextDecoder("utf-8", { fatal: true }).decode(bytes)); }
   catch { throw new SnapshotError("unsafe_resume", "The project's completion receipt is invalid."); }
-  if (!marker || typeof marker !== "object" || Array.isArray(marker) || Object.keys(marker).length !== (inputs === undefined ? 3 : 4)
+  if (!marker || typeof marker !== "object" || Array.isArray(marker) || Object.keys(marker).length !== 3 + (inputs === undefined ? 0 : 1) + (materialization ? 1 : 0)
     || (marker as { version?: unknown }).version !== 1 || (marker as { digest?: unknown }).digest !== digest
-    || (marker as { phase?: unknown }).phase !== "complete" || JSON.stringify((marker as { inputs?: unknown }).inputs) !== JSON.stringify(inputs)) throw new SnapshotError("unsafe_resume", "The project's completion receipt does not match its pinned snapshot.");
+    || (marker as { phase?: unknown }).phase !== (materialization ? "staged" : "complete")
+    || (marker as { materialization?: unknown }).materialization !== materialization
+    || JSON.stringify((marker as { inputs?: unknown }).inputs) !== JSON.stringify(inputs)) throw new SnapshotError("unsafe_resume", "The project's completion receipt does not match its pinned snapshot.");
   return hash(bytes);
 }
 
 /** Verify a private marker only. Deliberately never verify/reset mutable project files from the original snapshot:
  * later claims and follow-ups must keep the run's own edits, additions and deletions. */
 export async function verifySourceProject(control: Workspace, placed: SourceProjectLaunch): Promise<void> {
-  if (await completeReceipt(control, placed.digest, placed.inputs) !== placed.receipt) throw new SnapshotError("unsafe_resume", "The project's private completion receipt does not match its launch.");
+  if (await completeReceipt(control, placed.digest, placed.inputs, placed.materialization) !== placed.receipt) throw new SnapshotError("unsafe_resume", "The project's private completion receipt does not match its launch.");
 }
 
 async function placedInputs(work: Workspace): Promise<string[]> {
@@ -90,7 +94,7 @@ export function projectPlacement(options: ProjectPlacementOptions) {
         if (snapshot.entries.some(entry => entry.role === "project" && reserved.some(path => entry.path === path || entry.path.startsWith(`${path}/`))))
           throw new SnapshotError("conflict", "The source project includes a path reserved for run inputs or shell scratch; move that content before starting this project.");
         destinationStarted = true;
-        destination = await options.destination({ agentId, runId, launch });
+        destination = await options.destination({ agentId, runId, launch, revision, snapshot });
         let prepared = launch;
         if (!launch.filesPlaced && launch.files?.length) {
           if (!options.placeUploads) throw new SnapshotError("prerequisite", "This moved project's uploads must be placed before project admission.");
@@ -103,11 +107,12 @@ export function projectPlacement(options: ProjectPlacementOptions) {
         if (snapshot.entries.some(entry => entry.role === "project" && inputs.some(input => entry.path === `project/${input}`)))
           throw new SnapshotError("conflict", "A placed upload would replace an authored project file.");
         seedStarted = true;
-        await seedSourceSnapshot({ snapshots: stored.workspace, destination: destination.workspace, control: destination.control,
+        const seeded = await seedSourceSnapshot({ snapshots: stored.workspace, destination: destination.workspace, control: destination.control,
           digest: source.project, beforeDispatch: true, exclusiveInitialization: true, preparation: destination.preparation });
-        if (inputs.length) await destination.control.write("source-seed.json", JSON.stringify({ version: 1, digest: source.project, phase: "complete", inputs }));
-        const receipt = await completeReceipt(destination.control, source.project, inputs.length ? inputs : undefined);
-        const placed: SourceProjectLaunch = { version: 1, sourceId: source.id, baselineRevision: revision.id, digest: source.project, receipt, ...(inputs.length ? { inputs } : {}) };
+        const staged = seeded.materialization ? { materialization: seeded.materialization } : {};
+        if (inputs.length) await destination.control.write("source-seed.json", JSON.stringify({ version: 1, digest: source.project, phase: seeded.materialization ? "staged" : "complete", ...staged, inputs }));
+        const receipt = await completeReceipt(destination.control, source.project, inputs.length ? inputs : undefined, seeded.materialization);
+        const placed: SourceProjectLaunch = { version: 1, sourceId: source.id, baselineRevision: revision.id, digest: source.project, receipt, ...staged, ...(inputs.length ? { inputs } : {}) };
         const own = destination;
         return { launch: { ...prepared, ...(own.launchDisk ? { archilDisk: own.launchDisk } : {}), sourceProject: placed }, admitted: () => ownership.settled(), undo: async () => {
           await own.undo();
@@ -120,7 +125,7 @@ export function projectPlacement(options: ProjectPlacementOptions) {
         // that pre-seed preparation is safe to release; an unanswered open or dispatched seed keeps its receipt.
         if (destination) try {
           await destination.undo();
-          preparationRolledBack = !seedStarted && !uploadUncertain;
+          preparationRolledBack = !uploadUncertain && (!seedStarted || error instanceof ArchilExecUnsupported);
         } catch { /* an unknown rollback keeps the writer recorded */ }
         throw error;
       } finally {

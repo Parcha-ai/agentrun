@@ -20,7 +20,7 @@ import { follow, serve, startRun, WINDOW, withEnv } from "./support.mjs";
 
 const { API_ONLY_ROUTES, servedApiOnly } = await import("../dist/api-only.js");
 const { mintSecret } = await import("../dist/standard-webhooks.js");
-const { API_ONLY_ENV, COMPOSIO_PER_RUN_BOOTSTRAP_ENV, switchFrom } = await import("../dist/env-switch.js");
+const { API_ONLY_ENV, COMPOSIO_PER_RUN_BOOTSTRAP_ENV, HOST_APPROVALS_ENV, switchFrom } = await import("../dist/env-switch.js");
 const { ROUTES } = await import("../dist/server.js");
 const { banner } = await import("../dist/print.js");
 const { putSealedKey } = await import("../dist/server-keys.js");
@@ -44,7 +44,7 @@ const LEARNING_REFUSED = [
 /** `path` with its agent and run filled in. */
 const at = (path, agent, run) => path.replace("{agent}", agent).replace("{run}", run);
 
-for (const name of [API_ONLY_ENV, COMPOSIO_PER_RUN_BOOTSTRAP_ENV]) test(`${name} is on for 1 or true, off when unset, empty, 0 or false, and refused in words otherwise`, () => {
+for (const name of [API_ONLY_ENV, COMPOSIO_PER_RUN_BOOTSTRAP_ENV, HOST_APPROVALS_ENV]) test(`${name} is on for 1 or true, off when unset, empty, 0 or false, and refused in words otherwise`, () => {
   const read = (value) => switchFrom(name, value === undefined ? {} : { [name]: value });
   for (const value of ["1", "true", "TRUE", " 1 "]) assert.equal(read(value), true, value);
   for (const value of [undefined, "", "0", "false", "False"]) assert.equal(read(value), false, String(value));

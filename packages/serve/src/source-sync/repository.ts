@@ -77,7 +77,7 @@ export async function repositoryAddition(store: Store, id: string): Promise<{ to
   const value = await store.settings.putIfAbsent(key, { state: "removed" }) as Binding;
   const guards: SettingsGuard[] = [{ key, fields: { ...value, stage: value.stage } }];
   if (value.state === "removed") return { tools: [], guards };
-  const blocked = { blockers: [{ code: "repository_connection", message: "Complete the optional repository connection you selected, or explicitly remove it before deploying." }] };
+  const blocked = { blockers: [{ code: "repository_connection", message: "Complete the optional repository connection you selected, or explicitly remove it before finishing setup." }] };
   if (value.state !== "bound" || !value.selection) return blocked;
   try {
     const current = await verified(store, value.selection, false);
