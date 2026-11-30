@@ -414,12 +414,14 @@ test('proxy DNS returns every checked address without dialing, then a pinned CON
 		assert.deepEqual(t.lookups, ['origin.test']);
 		assert.deepEqual(t.dials, [], 'resolution does not open a target connection');
 		assert.deepEqual(t.fake.seen, []);
+		assert.deepEqual(t.lines, [`egress resolve host="origin.test" port=443 ip=${PUBLIC},${PUBLIC_B},2606:4700:0:0:0:0:0:1111 class=ok`]);
 		const { got, socket } = await talk(t.path, `CONNECT ${PUBLIC_B}:443 HTTP/1.1\r\nHost: ${PUBLIC_B}:443\r\nX-AgentRun-Target-Host: origin.test\r\n\r\n`, ended);
 		assert.equal(head(got).status, 200);
 		assert.deepEqual(t.dials, [`${PUBLIC_B}:443`]);
 		socket.destroy();
 		assert.equal(head((await talk(t.path, RESOLVE('origin.test:443'))).got).status, 429, 'resolution shares the request budget');
 		assert.deepEqual(t.lookups, ['origin.test', 'origin.test'], 'budget refusal performs no lookup');
+		assert.equal(t.lines.at(-1), 'egress resolve host="origin.test" port=443 ip=- class=connection budget');
 	} finally { await t.close(); }
 });
 
@@ -432,6 +434,7 @@ test('proxy DNS refuses unsupported framing or versions, unlisted targets, and a
 		['wrong version', RESOLVE('origin.test:443', 'X-AgentRun-Resolve: 2'), [PUBLIC], 400, 0],
 		['duplicate version', RESOLVE('origin.test:443', 'X-AgentRun-Resolve: 1\r\nX-AgentRun-Resolve: 1'), [PUBLIC], 400, 0],
 		['duplicate target', RESOLVE('origin.test:443', 'X-AgentRun-Resolve: 1\r\nX-AgentRun-Resolve-Target: origin.test:443'), [PUBLIC], 400, 0],
+		['pin header', RESOLVE('origin.test:443', 'X-AgentRun-Resolve: 1\r\nX-AgentRun-Target-Host: origin.test'), [PUBLIC], 400, 0],
 		['body', RESOLVE('origin.test:443', 'X-AgentRun-Resolve: 1\r\nContent-Length: 1') + 'x', [PUBLIC], 400, 0],
 		['transfer encoding', RESOLVE('origin.test:443', 'X-AgentRun-Resolve: 1\r\nTransfer-Encoding: chunked') + '0\r\n\r\n', [PUBLIC], 400, 0],
 		['mixed private', RESOLVE('origin.test:443'), [PUBLIC, PRIVATE], 403, 1],
@@ -450,6 +453,14 @@ test('proxy DNS refuses unsupported framing or versions, unlisted targets, and a
 			assert.equal(head(got).status, status, label);
 			assert.equal(t.lookups.length, lookups, label);
 			assert.deepEqual(t.dials, [], label);
+			if (label !== 'CONNECT misuse') {
+				assert.equal(t.lines.length, 1, `${label}: one resolution decision is recorded`);
+				const reason = /\r\nx-egress-refused: ([^\r\n]+)\r\n/i.exec(head(got).text)?.[1];
+				assert.ok(reason, label);
+				assert.ok(t.lines[0].endsWith(` class=${reason}`), label);
+				assert.match(t.lines[0], /^egress resolve host="[^"]*" port=\d+ ip=\S+ class=/, label);
+				if (label === 'mixed private') assert.ok(t.lines[0].includes(` ip=${PRIVATE} `), label);
+			}
 		} finally { await t.close(); }
 	}
 });
@@ -558,10 +569,12 @@ test('a log line holds the host, the port, the address and the class: never a pa
 		await talk(t.path, `GET http://${PRIVATE}/x?token=CANARY-QUERY HTTP/1.1\r\nHost: ${PRIVATE}\r\nAuthorization: Bearer CANARY-HEADER\r\nConnection: close\r\n\r\n`);
 		const { socket } = await talk(t.path, 'CONNECT origin.test:443 HTTP/1.1\r\nHost: origin.test:443\r\nProxy-Authorization: Basic CANARY-PROXY\r\n\r\n', ended);
 		socket.destroy();
-		assert.ok(t.lines.length >= 3);
+		await talk(t.path, RESOLVE('origin.test:443', 'X-AgentRun-Resolve: 1\r\nAuthorization: Bearer CANARY-HEADER'));
+		await talk(t.path, RESOLVE('origin.test:443').replace('OPTIONS *', 'GET http://origin.test/secret-path?token=CANARY-QUERY'));
+		assert.equal(t.lines.length, 5);
 		for (const line of t.lines) {
 			assert.doesNotMatch(line, /CANARY|secret-path|token/, line);
-			assert.match(line, /^egress (connect|http|socks) host="[^"]*" port=\d+ ip=\S+ class=[a-z0-9 -]+$/, line);
+			assert.match(line, /^egress (connect|http|socks|resolve) host="[^"]*" port=\d+ ip=\S+ class=[a-z0-9 -]+$/, line);
 		}
 	} finally {
 		await t.close();
