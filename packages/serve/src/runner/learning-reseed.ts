@@ -9,15 +9,21 @@
 // lost claim) keeps the start it ran on, since its round merges against that seed. A claim handed back before any turn
 // waits and reads again on its next claim, whatever its epoch; the store's claim fence keeps a stale claim from writing.
 // A claim that cannot read its own row or journal before the wait hands the run back (CLAIM_GONE), tried again later.
-// A run started with no round going names none and is claimed as it always was.
+// A run started with no round going names none. Its first claim, before any turn, reads its agent's seed again when a
+// correction merged after the save it started from (learning-end.ts correctedSince: a run's or a person's save that
+// changed corrections.md), with no wait: a run queued before the correction reads it under # Learned, and a serving
+// workflow the correction holds at this claim (runner/promotion.ts holdCorrected) hands the run to an agent that reads
+// it, its revise asked in the same session. A replay or a shadow keeps the start it was made with (it scores a revision
+// on its own inputs), as does a connected agent's run or one whose seed failed. Else it is claimed as it always was.
 import { roundOpen } from "../learning-rounds.js";
 import { type Shown, secretsShown, seedOf } from "../learning.js";
-import { readLaunchBody, type RunLaunch, type SeedWaited } from "../run-launch.js";
+import { readLaunchBody, type RunLaunch, type SeedWaited, seedFailed } from "../run-launch.js";
 import { startOfSeed } from "../runs-over-store.js";
 import type { RunLaunchRow, RunRow, Store } from "../store/index.js";
 import { BACKGROUND_CONTEXT } from "@earendil-works/chord/context";
 import { CLAIM_GONE } from "./dispatch.js";
 import { journalEntries } from "./journal-reader.js";
+import { correctedSince } from "./learning-end.js";
 import { runnerSecrets } from "./redact.js";
 import { storeSecrets } from "./store-secrets.js";
 
@@ -84,10 +90,10 @@ async function stillOpen(store: ReseedDeps["store"], id: string): Promise<boolea
 }
 
 /** A claim's read of run `runId`'s launch (the dispatch's launchOf, under the claim at `epoch`): the stored row, but for a
- *  run whose learning start names open rounds (`after`) and that has taken no turn yet, whose start is first read again
- *  once they end, bounded, and written in place, fenced by the claim; the row returned is built from what was written.
- *  A read of the seed that fails writes the start it had, without `after`; a learning fault never stops a run. The wait
- *  ends at once:
+ *  run that has taken no turn yet whose learning start names open rounds (`after`), or started from a save a correction
+ *  came after (correctedAfter), whose start is first read again (once those rounds end, bounded) and written in place,
+ *  fenced by the claim; the row returned is built from what was written. A read of the seed that fails writes the start
+ *  it had, without `after`; a learning fault never stops a run. The wait ends at once:
  *  - CLAIM_GONE (the dispatch starts no loop) when the run is no longer this claim's: its epoch moved, it ended, or the
  *    fenced write was refused; and when its own row or journal could not be read before the wait (the run handed back,
  *    claimed again later: never failed for it, never started without the wait);
@@ -101,18 +107,24 @@ export function reseededLaunchOf(deps: ReseedDeps): (runId: string, epoch: numbe
   const sleep = deps.sleep ?? pause;
   return async (runId, epoch, signal) => {
     const row = await deps.store.runs.launch(runId);
-    const start = readLaunchBody(row.body)?.learning;
-    if (!start?.after?.length) return row;
-    const { after, ...started } = start;
+    const launch = readLaunchBody(row.body);
+    const start = launch?.learning;
+    if (!launch || !start) return row;
+    const rounds = start.after?.length ? start.after : undefined;
+    if (!rounds && !correctable(launch, start)) return row;
+    const { after: _after, ...started } = start;
     const run = await deps.store.runs.get(runId).catch((): typeof UNREAD => UNREAD);
-    if (run === UNREAD || !run || run.state !== "running" || run.epoch !== epoch) return CLAIM_GONE;
+    // A correction's read is no wait: a row it can't read claims the run as it is.
+    if (run === UNREAD) return rounds ? CLAIM_GONE : row;
+    if (!run || run.state !== "running" || run.epoch !== epoch) return CLAIM_GONE;
+    if (!rounds && !(await correctedSince(deps.store, run.agentId, { seed: start.seed }).catch(() => false))) return row;
     // A run that took a turn already keeps the start it ran on, whatever its body still names.
     const entries = await journalEntries(deps.store.readJournal(runId), BACKGROUND_CONTEXT).catch((): typeof UNREAD => UNREAD);
-    if (entries === UNREAD) return CLAIM_GONE;
+    if (entries === UNREAD) return rounds ? CLAIM_GONE : row;
     if (entries.length > 0) return row;
-    const until = now() + deps.waitMs;
-    const open = new Set(after);
-    for (let pass = 0; ; pass++) {
+    const until = now() + (rounds ? deps.waitMs : 0);
+    const open = new Set(rounds);
+    for (let pass = 0; open.size; pass++) {
       for (const id of [...open]) if (!(await stillOpen(deps.store, id))) open.delete(id);
       if (!open.size || now() >= until) break;
       if (signal?.aborted) return row;
@@ -126,18 +138,20 @@ export function reseededLaunchOf(deps: ReseedDeps): (runId: string, epoch: numbe
     // An abort that came while the last read ran (the round ending, the bound passing) writes nothing either: `after`
     // stays, so the next claim waits on those rounds again.
     if (signal?.aborted) return row;
-    const waited: SeedWaited = open.size ? "timed_out" : "ended";
+    const waited: SeedWaited | undefined = rounds ? (open.size ? "timed_out" : "ended") : undefined;
     if (open.size) deps.log(`run ${runId}: starts from its agent's learning as it is now: its open round${open.size === 1 ? "" : "s"} (${[...open].join(", ")}) did not end within ${Math.round(deps.waitMs / 1000)} s`);
-    const own: Pick<NonNullable<RunLaunch["learning"]>, "use" | "noWorkflows" | "model"> = { ...(start.noWorkflows ? { noWorkflows: true as const } : {}), ...(start.use ? { use: true as const } : {}), ...(start.model ? { model: start.model } : {}) };
+    if (!rounds) deps.log(`run ${runId}: starts from its agent's learning as it is now: a correction merged after the learning it was launched with`);
+    const own: Pick<NonNullable<RunLaunch["learning"]>, "use" | "settings" | "noWorkflows" | "model"> = { ...(start.noWorkflows ? { noWorkflows: true as const } : {}), ...(start.use ? { use: true as const } : {}), ...(start.settings ? { settings: start.settings } : {}), ...(start.model ? { model: start.model } : {}) };
     let written: unknown;
     try {
-      written = { ...startOfSeed(await seedOf(deps.data, deps.store, run.agentId), await deps.shown(), own), waited };
+      written = { ...startOfSeed(await seedOf(deps.data, deps.store, run.agentId), await deps.shown(), own), ...(waited ? { waited } : {}) };
       if (signal?.aborted) return row;
       if (!(await deps.store.runs.reseedLearning(runId, written, epoch))) return CLAIM_GONE;
     } catch (error) {
       deps.log(`run ${runId}: starts from the learning its start read: its agent's could not be read again: ${said(error)}`);
       // The start it had, without `after`: a later claim never waits on those rounds again. A write that throws leaves
-      // the row as it is; one the fence refuses is a claim gone.
+      // the row as it is; one the fence refuses is a claim gone. A correction's read writes nothing: the start stands.
+      if (!rounds) return row;
       written = started;
       if (signal?.aborted) return row;
       const wrote = await deps.store.runs.reseedLearning(runId, started, epoch).catch(() => undefined);
@@ -149,3 +163,8 @@ export function reseededLaunchOf(deps: ReseedDeps): (runId: string, epoch: numbe
     return { ...row, body: { ...((row.body as Record<string, unknown> | null) ?? {}), learning: written } };
   };
 }
+
+/** Whether a run of `launch` reads its agent's seed again at its first claim when a correction came after its start's
+ *  save (correctedSince): a run of the agent's own, its seed read. A replay or a shadow scores a revision on the start it
+ *  was made with; a connected agent's run is offered its workflows at its own start (sdk/runs.ts). */
+const correctable = (launch: RunLaunch, start: NonNullable<RunLaunch["learning"]>): boolean => !launch.replay && !launch.audit && !launch.sdk && !seedFailed(start);

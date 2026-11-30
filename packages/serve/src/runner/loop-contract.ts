@@ -23,6 +23,15 @@ export const cutAtLimit = (tokens?: number): string =>
 export const cutByCap = (cut: { capUsd: number; raiseToUsd: number }, tokens?: number): string =>
   `the run's ${money(cut.capUsd)} cap stopped the model${tokens !== undefined && Number.isSafeInteger(tokens) && tokens > 0 ? ` at ${tokens} tokens` : ""} before it finished its answer: raise the cap to at least $${cut.raiseToUsd.toFixed(2)} to let it finish`;
 
+/** The words of a run cut at the model's output limit (cutAtLimit), and of one its cap cut (cutByCap, the cap as money
+ *  says it). */
+export const CUT_AT_LIMIT = /^the model stopped at its output limit( \(\d+ tokens\))? before finishing its answer$/;
+export const CUT_BY_CAP = /^the run's \$\d+(\.\d+)? cap stopped the model( at \d+ tokens)? before it finished its answer: raise the cap to at least \$\d+\.\d{2} to let it finish$/;
+
+/** Whether a failed run's summary says its answer was cut (cutAtLimit or cutByCap): the run ended on text the model wrote
+ *  and never finished, which its read serves as the answer, cut as it came. */
+export const cutAnswerEnd = (summary: string | null | undefined): boolean => typeof summary === "string" && (CUT_AT_LIMIT.test(summary) || CUT_BY_CAP.test(summary));
+
 /** What the step keeps with its end-of-run turn as the turn is first asked (EndOfRunTurn ask's `keep`): written with the
  *  turn's prompt, durable before the turn's first request leaves. */
 export type EndOfRunKept = Readonly<Record<string, string | number | boolean | null>>;

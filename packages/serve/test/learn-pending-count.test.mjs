@@ -1,6 +1,8 @@
-// How many workflow drafts wait for the owner's OK, on the agent itself: GET /agents and GET /agents/{id} say
-// `learning.pending` (drafts whose README.md is held with `status: pending`), for an agent that learns; read once per
-// save of its learning, never per list call.
+// An agent's view says of its learning, for an agentic agent that asks to learn: GET /agents and GET /agents/{id} say
+// `learning.on`, and with the server's learning on `learning.pending`, how many workflow drafts wait for the owner's OK
+// (drafts whose README.md is held with `status: pending`), read once per save of its learning, never per list call; with
+// the server's learning off, `on: false` with the reason and the save warning's words. No block for an agent that does
+// not ask.
 import assert from "node:assert/strict";
 import { test } from "node:test";
 import { pendingTestHooks } from "../dist/learning-routes.js";
@@ -25,25 +27,52 @@ test("an agent that learns says how many workflow drafts wait for its owner's OK
   assert.equal((await api("POST", "/agents", agent("waits", { learning: true }))).status, 201);
   await commit(store, "waits", { ...draft("held-one", true), ...draft("kept"), ...draft("held-two", true) });
   const listed = (await api("GET", "/agents")).body.agents.find((a) => a.agent_id === "waits");
-  assert.deepEqual(listed.learning, { pending: 2 }, JSON.stringify(listed.learning));
+  assert.deepEqual(listed.learning, { on: true, pending: 2 }, JSON.stringify(listed.learning));
   const view = (await api("GET", "/agents/waits")).body;
-  assert.deepEqual(view.learning, { pending: 2 });
+  assert.deepEqual(view.learning, { on: true, pending: 2 });
   // The contract pins it: the Agent schema says it, and the served view is one it allows.
   const doc = await (await fetch(`${baseUrl}/openapi.json`)).json();
   assert.equal(doc.components.schemas.Agent.properties.learning.properties.pending.type, "integer");
+  assert.equal(doc.components.schemas.Agent.properties.learning.properties.on.type, "boolean");
   assert.deepEqual(schemaProblems(doc, doc.components.schemas.Agent.properties.learning, view.learning), [], JSON.stringify(view.learning));
   // The owner's OK, as the newest save records it: the README's status gone.
   await commit(store, "waits", { "workflows/held-one/README.md": readme("held-one") });
-  assert.deepEqual((await api("GET", "/agents/waits")).body.learning, { pending: 1 });
+  assert.deepEqual((await api("GET", "/agents/waits")).body.learning, { on: true, pending: 1 });
 });
 
-test("an agent that does not learn has no learning field, nor does one on a server whose learning is off", async (t) => {
-  const { api } = await serve(t, { learning: "on" });
-  assert.equal((await api("POST", "/agents", agent("plain"))).status, 201);
-  assert.equal("learning" in (await api("GET", "/agents/plain")).body, false);
-  const off = await serve(t, { learning: "off" });
-  assert.equal((await off.api("POST", "/agents", agent("off-learner", { learning: true }))).status, 201);
-  assert.equal("learning" in (await off.api("GET", "/agents/off-learner")).body, false);
+test("an agent that asks to learn on a server whose learning is off says so on its view: on false, the reason learning_off and the save warning's words, its definition still learning: true; the same agent on with the switch on", async (t) => {
+  const { learningOffWords } = await import("../dist/refusal-words.js");
+  const off = await serve(t, { learning: "off", runner: false });
+  const made = await off.api("POST", "/agents", agent("off-learner", { learning: true }));
+  assert.equal(made.status, 201, JSON.stringify(made.body));
+  assert.deepEqual(made.body.warnings, [{ field: "definition.learning", reason: "not_allowed", message: learningOffWords }], JSON.stringify(made.body.warnings));
+  const said = { on: false, reason: "learning_off", message: learningOffWords };
+  const view = (await off.api("GET", "/agents/off-learner")).body;
+  assert.deepEqual(view.learning, said, JSON.stringify(view.learning));
+  assert.equal(view.definition.learning, true, "the opt-in stays as saved");
+  const listed = (await off.api("GET", "/agents")).body.agents.find((a) => a.agent_id === "off-learner");
+  assert.deepEqual(listed.learning, said, JSON.stringify(listed.learning));
+  // The contract allows it.
+  const doc = await (await fetch(`${off.baseUrl}/openapi.json`)).json();
+  assert.deepEqual(doc.components.schemas.Agent.properties.learning.properties.reason.enum, ["learning_off"]);
+  assert.deepEqual(schemaProblems(doc, doc.components.schemas.Agent.properties.learning, view.learning), [], JSON.stringify(view.learning));
+  // The same agent, the server started again on its data with learning on: it learns, nothing waiting yet.
+  await off.stop();
+  const on = await serve(t, { data: off.data, learning: "on", runner: false });
+  assert.deepEqual((await on.api("GET", "/agents/off-learner")).body.learning, { on: true, pending: 0 });
+  const relisted = (await on.api("GET", "/agents")).body.agents.find((a) => a.agent_id === "off-learner");
+  assert.deepEqual(relisted.learning, { on: true, pending: 0 });
+});
+
+test("an agent that does not ask to learn has no learning field, with the server's learning on or off", async (t) => {
+  for (const learning of ["on", "off"]) {
+    const { api } = await serve(t, { learning, runner: false });
+    for (const [id, extra] of [["plain", {}], ["never", { learning: false }]]) {
+      assert.equal((await api("POST", "/agents", agent(id, extra))).status, 201);
+      assert.equal("learning" in (await api("GET", `/agents/${id}`)).body, false, `${learning}: ${id}`);
+      assert.equal("learning" in (await api("GET", "/agents")).body.agents.find((a) => a.agent_id === id), false, `${learning}: ${id} listed`);
+    }
+  }
 });
 
 test("the count is read once per save of the agent's learning: a list again reads nothing, a new save is read again", async (t) => {
@@ -56,7 +85,7 @@ test("the count is read once per save of the agent's learning: a list again read
   await api("GET", "/agents/cached");
   assert.equal(pendingTestHooks.reads, reads, "no read while the newest save stays");
   await commit(store, "cached", draft("held-two", true));
-  assert.deepEqual((await api("GET", "/agents/cached")).body.learning, { pending: 2 });
+  assert.deepEqual((await api("GET", "/agents/cached")).body.learning, { on: true, pending: 2 });
   assert.equal(pendingTestHooks.reads, reads + 1, "one read for the new save");
 });
 
@@ -66,11 +95,11 @@ test("a purge of a run that wrote a waiting draft is read again: its draft count
   await commit(store, "purging", draft("held-one", true));
   const gone = `run-hand-${merges}`;
   await commit(store, "purging", draft("held-two", true));
-  assert.deepEqual((await api("GET", "/agents/purging")).body.learning, { pending: 2 });
+  assert.deepEqual((await api("GET", "/agents/purging")).body.learning, { on: true, pending: 2 });
   const reads = pendingTestHooks.reads;
   // The purge rewrites the saves in place; its own save (the host's, after the newest) is what tells the count to read.
   await store.learning.purgeRun("purging", gone);
-  assert.deepEqual((await api("GET", "/agents/purging")).body.learning, { pending: 1 }, "the purged run's draft counts no more");
+  assert.deepEqual((await api("GET", "/agents/purging")).body.learning, { on: true, pending: 1 }, "the purged run's draft counts no more");
   assert.equal(pendingTestHooks.reads, reads + 1, "one read for the purge");
 });
 

@@ -107,18 +107,20 @@ test("an imported session: the table counts its cuts by rule and kind, says what
   assertNoValue(ran.stdout + ran.stderr, s, "table");
   const rows = tableRows(ran.stdout);
   const byKind = (kind) => rows.filter((row) => row[1] === kind).reduce((n, row) => n + Number(row[3]), 0);
-  assert.ok(byKind("label") >= 1, `the PGPASSWORD= value is a label cut:\n${ran.stdout}`);
+  // The PGPASSWORD= value is the person's (the run's input): held for the run's reads (person-text.ts), so it is cut
+  // "[redacted]" where the server serves the run, before the count, and is no label cut a share could restore.
+  assert.equal(byKind("label"), 0, `the person's PGPASSWORD= value is no label cut:\n${ran.stdout}`);
   assert.ok(byKind("personal") >= 1, `the email is a personal cut:\n${ran.stdout}`);
   for (const row of rows) assert.equal(row[2], ["label", "personal", "jev"].includes(row[1]) ? "yes" : "no", `restorable by kind: ${row.join(" ")}`);
   const total = rows.reduce((n, row) => n + Number(row[3]), 0);
   const restorable = rows.filter((row) => row[2] === "yes").reduce((n, row) => n + Number(row[3]), 0);
   assert.match(ran.stdout, new RegExp(`^A share would make ${total} cuts?; you could restore ${restorable} of them\\.$`, "m"));
-  assert.match(ran.stdout, /^label +\d+$/m, "the totals by kind");
+  assert.doesNotMatch(ran.stdout, /^label +\d+$/m, "no label total: the person's value is held, no label cut");
   assert.match(ran.stdout, /^personal +\d+$/m, "the totals by kind");
-  // The sk- key (a known shape) and the held value are cut where the server serves the run ([redacted]), before the
-  // scrubber reads it: said, as a count, at least once each.
+  // The sk- key (a known shape), the held value and the person's PGPASSWORD= value are cut where the server serves the
+  // run ([redacted]), before the scrubber reads it: said, as a count, at least once each.
   const already = Number(/^Already cut before this count: (\d+) /m.exec(ran.stdout)?.[1]);
-  assert.ok(already >= 2, ran.stdout);
+  assert.ok(already >= 3, ran.stdout);
 });
 
 test("--json says the same as JSON: counts by rule and kind, the cuts a share would make and how many could be restored, and no piece of any secret", async (t) => {
@@ -133,10 +135,11 @@ test("--json says the same as JSON: counts by rule and kind, the cuts a share wo
   assert.equal(count.run_id, id);
   assert.ok(count.strings > 0);
   for (const rule of count.rules) assert.deepEqual(Object.keys(rule).sort(), ["count", "kind", "restorable", "rule"], "a rule's line holds its id, kind, restorability and count, nothing of a value");
-  assert.ok(count.by_kind.label >= 1 && count.by_kind.personal >= 1, JSON.stringify(count));
+  // The person's PGPASSWORD= value is held, cut before the count: no label cut.
+  assert.ok(count.by_kind.label === 0 && count.by_kind.personal >= 1, JSON.stringify(count));
   assert.equal(count.cuts, count.rules.reduce((n, rule) => n + rule.count, 0));
   assert.equal(count.restorable, count.by_kind.label + count.by_kind.personal + count.by_kind.jev);
-  assert.ok(count.already_redacted >= 2, "the sk- key and the held value, cut where the server serves the run");
+  assert.ok(count.already_redacted >= 3, "the sk- key, the held value and the person's PGPASSWORD= value, cut where the server serves the run");
 });
 
 test("a run this server ran is counted the same way, from its launch and journal: its sk- key is cut where it is served, so a share makes no cut of it", async (t) => {
@@ -365,18 +368,20 @@ test("the count reads the run's files as the export carries them: a secret in a 
   const id = await importedRun(store, s, "with-files");
   const folder = runFolder(dir, "a1", id);
   mkdirSync(join(folder, "out"), { recursive: true });
-  writeFileSync(join(folder, "out", "notes.txt"), `The notes: connect with MYSQL_PWD=${s.pg} mysql -h db\n`);
+  const filePw = `Pw${randomBytes(9).toString("hex")}`;
+  writeFileSync(join(folder, "out", "notes.txt"), `The notes: connect with MYSQL_PWD=${s.pg} mysql -h db\nor MYSQL_PWD=${filePw} mysql -h db2\n`);
   writeFileSync(join(folder, "out", "shot.png"), Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x00, 0xff]));
   await store.close();
   const ran = scrubCli(dir, s, id, "--json");
   assert.equal(ran.status, 0, ran.stderr);
-  assertNoValue(ran.stdout + ran.stderr, s, "files json");
+  assertNoValue(ran.stdout + ran.stderr, { ...s, filePw }, "files json");
   const count = JSON.parse(ran.stdout);
   assert.equal(count.files, 1, JSON.stringify(count));
   assert.equal(count.files_omitted, 1, "the binary file is named as left out");
   assert.equal(count.files_read, true);
-  // The input's PGPASSWORD= and the file's MYSQL_PWD= are each a label cut.
-  assert.ok((count.rules.find((rule) => rule.rule === "secret-assign")?.count ?? 0) >= 2, JSON.stringify(count.rules));
+  // The file's MYSQL_PWD= value no one typed is a label cut. The value the person typed (the input's PGPASSWORD=, again in
+  // the file) is held for the run's reads, cut "[redacted]" in the input and the file alike before the count.
+  assert.equal(count.rules.find((rule) => rule.rule === "secret-assign")?.count, 1, JSON.stringify(count.rules));
   const table = scrubCli(dir, s, id);
   assert.match(table.stdout, /1 file carried, 1 left out/);
 });

@@ -9,7 +9,7 @@ import { basename, join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { parseDocument } from "yaml";
 import { type InputIssue, invalid } from "./errors.js";
-import { frontMatter } from "./manifest.js";
+import { frontMatter, MAX_EVAL_FILE_BYTES, MAX_FILE_BYTES, MAX_PACKAGE_BYTES, MAX_PACKAGE_FILES } from "./manifest.js";
 import { DOCKER_IMAGE_FIX, needsIssues } from "./computer-needs.js";
 // Where a package's MCP tools come from (a Composio toolkit, GitHub's MCP server, or any other server by its address): a
 // saved MCP server records one too, and apply maps each need to a server whose record matches.
@@ -76,13 +76,8 @@ const NAME = /^[a-z0-9]+(?:-[a-z0-9]+)*$/;
 const PARAMETER = /^[a-z][a-z0-9_]{0,63}$/;
 /** The keys a package may need: those Settings saves (a tool's or a model provider's), each one a run is handed. */
 export const PACKAGE_SECRETS: readonly string[] = [...new Set([...TOOL_KEY_ROWS.flatMap((row) => row.fields as readonly string[]), ...MODEL_KEYS.map((row) => row.field)])];
-/** A package's bounds: each file, all its files together (POST /agents' own body limit), and how many it holds. */
-export const MAX_FILE_BYTES = 256 << 10;
-export const MAX_PACKAGE_BYTES = 1 << 20;
-export const MAX_PACKAGE_FILES = 256;
-/** A file of a package's evals/ (a case's fake MCP server fixture, say), which no agent is given: its own bound, apart
- *  from the agent's files' limits above. The answer's schema is given to the agent, so under evals/ too it keeps those. */
-export const MAX_EVAL_FILE_BYTES = 32 << 20;
+/** A package's bounds (manifest.ts, where `agentrun deploy` reads them too). */
+export { MAX_EVAL_FILE_BYTES, MAX_FILE_BYTES, MAX_PACKAGE_BYTES, MAX_PACKAGE_FILES };
 /** A parameter's sample, of its type, for the check that compiles a package before any apply. */
 const SAMPLES = { string: "x", number: 1, integer: 1, boolean: true } as const;
 /** A string of each format a parameter (or a list parameter's items) may say, for that check. */
@@ -698,10 +693,17 @@ export function readPackage(from: string | PackageFiles, { evalFixtures = true }
   const f = manifest?.data ?? {};
   for (const issue of unknownFields(f, FIELDS)) bad(MANIFEST, `no field ${issue.field}: the fields are ${FIELDS.join(", ")}`);
   if (f.display_name !== undefined && (typeof f.display_name !== "string" || !f.display_name.trim())) bad(MANIFEST, "display_name is the agent's name, text (it may hold ${parameters.<name>})");
-  if (typeof f.name !== "string" || !NAME.test(f.name) || f.name.length > 64 || f.name !== name) bad(MANIFEST, `name is the folder's name, ${JSON.stringify(name)}: lowercase letters, digits and dashes, at most 64`);
-  if (typeof f.version === "number") bad(MANIFEST, `version is ${f.version}, a number: a package's version is SemVer text ("1.2.3"), kept as package.version, never as definition.version, which is the agent's revision number`);
+  // A required field the front matter leaves out, or leaves empty, is said missing, apart from the words for a bad value.
+  // Only once the front matter reads: front matter that does not says so, and nothing in it is called missing.
+  const missing = (value: unknown) => manifest !== undefined && (value === undefined || value === null);
+  const nameHere = NAME.test(name) && name.length <= 64;
+  if (missing(f.name)) bad(MANIFEST, nameHere ? `has no name: add \`name: ${name}\`, the folder's name, to its front matter` : "has no name: add `name:` with the package's name, lowercase letters, digits and dashes, at most 64, to its front matter");
+  else if (typeof f.name !== "string" || !NAME.test(f.name) || f.name.length > 64 || f.name !== name) bad(MANIFEST, `name is the folder's name, ${JSON.stringify(name)}: lowercase letters, digits and dashes, at most 64`);
+  if (missing(f.version)) bad(MANIFEST, "has no version: add `version: 1.2.3`, the package's SemVer 2 version, to its front matter");
+  else if (typeof f.version === "number") bad(MANIFEST, `version is ${f.version}, a number: a package's version is SemVer text ("1.2.3"), kept as package.version, never as definition.version, which is the agent's revision number`);
   else if (typeof f.version !== "string" || !SEMVER.test(f.version)) bad(MANIFEST, "version is SemVer 2 (1.2.3)");
-  if (typeof f.description !== "string" || !f.description.trim() || f.description.length > 1024) bad(MANIFEST, "description is text of 1 to 1024 characters");
+  if (missing(f.description)) bad(MANIFEST, "has no description: add `description:` with what the agent does, 1 to 1024 characters, to its front matter");
+  else if (typeof f.description !== "string" || !f.description.trim() || f.description.length > 1024) bad(MANIFEST, "description is text of 1 to 1024 characters");
   if (f.license !== undefined && typeof f.license !== "string") bad(MANIFEST, "license is an SPDX id");
   if (f.author !== undefined && !(isObject(f.author) && !unknownFields(f.author, ["name", "email", "url"]).length && typeof f.author.name === "string" && Object.values(f.author).every((v) => typeof v === "string"))) bad(MANIFEST, "author is {name, email?, url?}");
   if (f.repository !== undefined && !(typeof f.repository === "string" && URL.canParse(f.repository) && /^https?:$/.test(new URL(f.repository).protocol))) bad(MANIFEST, "repository is an http(s) URL");
@@ -1277,6 +1279,8 @@ export type ShellHere = { computer: PickedSetting; tools: readonly string[]; wor
 export type ComputerPick = { entry: ComputerEntry; computer: PickedSetting; shell: string | null; dropped: string[]; defaults: string[]; note: string | null };
 
 /** What to do where a package's computer list has no shell to take: in the apply's refusal and its fallback warning. */
+/** An apply's warning reason for MCP tools of its package that it leaves ungranted (server.ts prepareApply). */
+export const NOT_GRANTED = "not_granted";
 export const COMPUTER_FIX = "Turn on Archil in Settings → Workspace, or run AgentRun where Docker answers, then apply again to give it a shell.";
 /** What to do where a package that needs programs (`needs`) has no sandbox to take: a Docker box whose image has them. */
 export const NEEDS_FIX = `Run AgentRun where Docker answers, with Archil off in Settings → Workspace. ${DOCKER_IMAGE_FIX} Then apply again.`;

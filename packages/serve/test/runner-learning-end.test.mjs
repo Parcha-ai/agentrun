@@ -27,7 +27,7 @@ const { secretsShown, seedOf } = await import("../dist/learning.js");
 const { said } = await import("../dist/learning-words.js");
 const { saveToolSettings } = await import("../dist/tool-plane.js");
 const { sendCommand } = await import("../dist/runner/commands.js");
-const { learningEndOfRun, messagesOf, ownerWords } = await import("../dist/runner/learning-end.js");
+const { learningEndOfRun, messagesOf, ownerWords, traceFrom } = await import("../dist/runner/learning-end.js");
 const { CAPS, cut } = await import("../dist/timeline/index.js");
 
 const quiet = { beforeIntent: async () => {}, beforeResult: async () => {} };
@@ -115,13 +115,13 @@ test("a learning agent's run with its owner's feedback, through a real runner, i
   assert.deepEqual(turn.users, ["Follow the script.", FEEDBACK], "the job's message, then the owner's feedback");
   const kept = await w.server.learning.proposal("run-1");
   assert.deepEqual([kept?.proposal?.state, kept?.proposal?.corrections, kept?.proposal?.workflows], ["merged", 1, undefined], JSON.stringify(kept?.proposal));
-  assert.equal(kept.proposal.detail, said.merged([], 1, []));
+  assert.equal(kept.proposal.detail, said.merged([], 1, [], 0, "now"), "no learned workflow answers the job: the correction applies from the next run");
   assert.equal(kept.proposal.look_back_usd, 0, "nothing asked, nothing spent");
   assert.deepEqual((await mergesOf(w.server, "agent-1", "run-1")).map((save) => save.id), [kept.proposal.merged], "one save of the agent's learning, by the run");
   const texts = await w.textsOn(kept.proposal.merged, ["corrections.md"]);
   assert.ok(texts["corrections.md"].includes(FEEDBACK), texts["corrections.md"]);
   const end = await runLearningEnd(w.server, "run-1");
-  assert.deepEqual({ state: end?.state, reason: end?.reason, detail: end?.detail }, { state: "merged", reason: null, detail: said.merged([], 1, []) }, "the run's learning end reads it");
+  assert.deepEqual({ state: end?.state, reason: end?.reason, detail: end?.detail }, { state: "merged", reason: null, detail: said.merged([], 1, [], 0, "now") }, "the run's learning end reads it");
 });
 
 test("a run that does not learn, through the same runner, is asked nothing and keeps nothing", async (t) => {
@@ -386,7 +386,7 @@ test("compile: a draft the checks refuse goes back with their words, up to 3 tim
   const kept = await w.server.learning.proposal("run-1");
   const json = "workflows/answer/workflow.json";
   assert.deepEqual([kept?.proposal?.state, kept?.proposal?.corrections, kept?.proposal?.workflows], ["merged", 1, [{ file: json, name: "answer" }]], JSON.stringify(kept?.proposal));
-  assert.equal(kept.proposal.detail, said.merged([{ name: "answer" }], 1, []));
+  assert.equal(kept.proposal.detail, said.merged([{ name: "answer" }], 1, [], 0, "now"), "the draft it kept was told the correction");
   const { compiled } = kept.proposal;
   assert.equal(compiled.workflow, "answer");
   assert.deepEqual(compiled.attempts.map(({ ok }) => ok), [false, false, true]);
@@ -546,6 +546,25 @@ test("messagesOf + ownerWords: a grade's feedback steer is no person's message: 
   const job = [row("0:1", "user_message", { text: "Question 1" }), row("0:2", "final_answer", { text: "42" })];
   const rows = [...job, row("0:9", "user_message", { text: graded }), row("0:11", "user_message", { text: graded })];
   assert.deepEqual(ownerWords([], rows, messagesOf(commands)), ["Mine: freight goes to 6400.", "Again, mine."]);
+});
+
+test("messagesOf + ownerWords + traceFrom: a message sent with learn: false (a steer's, or a deny's it made) is kept by nothing: no correction line, no follow-up in the trace; it still pairs with its own row, so a later message with the same text keeps its own", () => {
+  const command = (kind, body, refused = null) => ({ kind, body, refused });
+  const wrapped = longFollowUp("Freight goes to 6400.");
+  const commands = [
+    command("steer", { text: wrapped, learn: false }),
+    command("deny", { approval: "a1", note: "Do not send it.", by: "message", learn: false }),
+    command("steer", { text: wrapped }),
+    command("steer", { text: "Mail goes to 4215.", said: "Mail goes to 4215." }),
+  ];
+  assert.deepEqual(messagesOf(commands), [{ text: wrapped, learn: false }, { text: "Do not send it.", learn: false }, { text: wrapped }, { text: "Mail goes to 4215.", said: "Mail goes to 4215." }]);
+  const job = [row("0:1", "user_message", { text: "Question 1" }), row("0:2", "final_answer", { text: "42" })];
+  const rows = [...job, shownRow("0:5", wrapped), row("0:7", "user_message", { text: "Do not send it." }), shownRow("0:9", wrapped), row("0:11", "user_message", { text: "Mail goes to 4215." })];
+  assert.deepEqual(ownerWords([], rows, messagesOf(commands)), [wrapped, "Mail goes to 4215."], "the two marked messages keep nothing; the unmarked one with the same text keeps its whole text");
+  const marked = [{ text: wrapped, learn: false }];
+  assert.deepEqual(ownerWords([], [...job, shownRow("0:5", wrapped)], marked), [], "one marked message alone: no line");
+  assert.deepEqual(traceFrom([...job, shownRow("0:5", wrapped)], [], marked).feedback, [], "nor a follow-up in the compile's trace");
+  assert.deepEqual(traceFrom(rows, [], messagesOf(commands)).feedback.length, 2, "the unmarked two are in the trace");
 });
 
 test("ownerWords: a subagent's task prompt (a child conversation's user_message) is not the owner's; a root message after the answer still is", () => {

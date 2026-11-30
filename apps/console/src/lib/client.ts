@@ -57,6 +57,27 @@ const runsQuery = (limit: number, cursor: string | null | undefined, { status, a
 export type { Capabilities, HarnessOfferView };
 export type Client = ReturnType<typeof createClient>;
 
+/** A server restarting (or a gateway in front of it) answers 503 with `details.reason` `server_unavailable` until it is
+ *  back, which can take a minute or more. A read, or a write with an Idempotency-Key, is sent again for up to
+ *  RESTART_BUDGET_MS from the first such answer, each wait restartWait's. follow() reads through the same call. */
+const RESTART_BUDGET_MS = 120_000;
+/** The wait before restart try `tries + 1`: a backoff from 500 ms capped at 5 s, never under the server's own wait (its
+ *  Retry-After, in seconds or as a date, or its error's retry_after_ms). */
+function restartWait(tries: number, res: Response, retryAfterMs: number | undefined): number {
+  const header = res.headers.get("retry-after")?.trim() ?? "";
+  const named = /^\d+$/.test(header) ? Number(header) * 1000 : header ? Date.parse(header) - Date.now() : 0;
+  return Math.max(Number.isFinite(named) ? named : 0, typeof retryAfterMs === "number" && Number.isFinite(retryAfterMs) ? retryAfterMs : 0, Math.min(5_000, 500 * 2 ** (tries - 1)));
+}
+/** Resolves after `ms`, or rejects with the signal's reason once it aborts. */
+function sleep(ms: number, signal: AbortSignal | undefined): Promise<void> {
+  return new Promise((resolve, reject) => {
+    if (signal?.aborted) return reject(signal.reason);
+    const stop = () => (clearTimeout(timer), reject(signal!.reason));
+    const timer = setTimeout(() => (signal?.removeEventListener("abort", stop), resolve()), ms);
+    signal?.addEventListener("abort", stop, { once: true });
+  });
+}
+
 /** The paths whose 401 is the answer to signing in (a wrong password, a wrong setup code), not a session that ended. */
 const SIGNING_IN = new Set(["/auth/sign-in", "/setup"]);
 
@@ -73,16 +94,30 @@ export function createClient({ fetch: f = globalThis.fetch.bind(globalThis), bas
   async function callTagged<T>(method: string, path: string, { body, headers = {}, signal, text = false }: { body?: unknown; headers?: Record<string, string>; signal?: AbortSignal; text?: boolean } = {}): Promise<{ body: T; etag: string | null; status: number }> {
     // Every write is JSON, a bodiless DELETE too: the server takes the cookie on a write only with this type.
     const json = body !== undefined || (method !== "GET" && method !== "HEAD");
-    const res = await f(`${base}${path}`, {
-      method,
-      signal,
-      credentials: "same-origin",
-      headers: { accept: "application/json", ...(json ? { "content-type": "application/json" } : {}), ...headers },
-      body: body === undefined ? undefined : JSON.stringify(body),
-    });
+    // A read, or a write with an Idempotency-Key, rides out a server restarting (restartWait); any other write is sent once.
+    const restartable = !json || Object.keys(headers).some((name) => name.toLowerCase() === "idempotency-key");
+    let res: Response;
+    let e: (ApiError & { fields?: FieldIssue[]; retry_after_ms?: number; problems?: LearningProblem[] }) | undefined;
+    for (let since: number | undefined, restarts = 0; ; ) {
+      res = await f(`${base}${path}`, {
+        method,
+        signal,
+        credentials: "same-origin",
+        headers: { accept: "application/json", ...(json ? { "content-type": "application/json" } : {}), ...headers },
+        body: body === undefined ? undefined : JSON.stringify(body),
+      });
+      if (res.ok) break;
+      e = ((await res.json().catch(() => null)) as { error?: typeof e } | null)?.error;
+      if (!restartable || res.status !== 503 || e?.details?.reason !== "server_unavailable") break;
+      since ??= Date.now();
+      const wait = restartWait(++restarts, res, e.retry_after_ms);
+      if (Date.now() + wait - since > RESTART_BUDGET_MS) break;
+      await sleep(wait, signal);
+      // A wait in a suspended tab ends late: past the budget, this 503 is the answer.
+      if (Date.now() - since > RESTART_BUDGET_MS) break;
+    }
     if (!res.ok) {
       if (res.status === 401 && !SIGNING_IN.has(path)) onSignedOut?.();
-      const e = ((await res.json().catch(() => null)) as { error?: ApiError & { fields?: FieldIssue[]; retry_after_ms?: number; problems?: LearningProblem[] } } | null)?.error;
       const err = new ClientError(res.status, e?.code ?? "http_error", e?.message ?? `${method} ${path}: ${res.status}`, e?.retryable ?? false, e?.request_id);
       if (e?.fields) err.fields = e.fields;
       if (typeof e?.retry_after_ms === "number") err.retryAfterMs = e.retry_after_ms;
@@ -119,7 +154,7 @@ export function createClient({ fetch: f = globalThis.fetch.bind(globalThis), bas
      *  projects setup's list offers and how many sessions they hold; after, to the signed-in owner, how the import asked for at setup stands. Null
      *  where the server offers none (`{ offer: false }`, or a 404: a server without accounts has no such route, and once
      *  the owner is set it is none to a caller not signed in) or refuses the read. */
-    setupImport: () => call<SetupImport | NoOffer>("GET", "/setup/import").then((r) => ((r as Partial<NoOffer> | null)?.offer === false ? null : (r as SetupImport)), (e) => {
+    setupImport: (signal?: AbortSignal) => call<SetupImport | NoOffer>("GET", "/setup/import", { signal }).then((r) => ((r as Partial<NoOffer> | null)?.offer === false ? null : (r as SetupImport)), (e) => {
       if (e instanceof ClientError && (e.status === 404 || e.status === 403)) return null;
       throw e;
     }),
@@ -229,6 +264,8 @@ export function createClient({ fetch: f = globalThis.fetch.bind(globalThis), bas
     /** Forgets one of an agent's saved browser sign-ins (DELETE /agents/{id}/sign-ins/{key}): every vendor's under the key. */
     forgetSignIn: (id: string, key: string) => call<SignInForgotten>("DELETE", `${agent(id)}/sign-ins/${encodeURIComponent(key)}`),
     getRun: (id: string) => call<Run>("GET", run(id)),
+    /** An ended run's whole record as a share bundle (`agentrun.share/1`, every string scrubbed): what a judge reads. */
+    runExport: (id: string, { signal }: { signal?: AbortSignal } = {}) => call<unknown>("GET", `${run(id)}/export`, { signal }),
     /** The run's recorded learning outcome: what its merge kept, what the checks refused, and its commits; null when it
      *  did not learn. */
     runLearningResult: (id: string) => call<RunLearningResultData | null>("GET", `${run(id)}/learning`),
@@ -270,7 +307,10 @@ export function createClient({ fetch: f = globalThis.fetch.bind(globalThis), bas
     listFiles: (id: string) => call<RunFiles>("GET", `${run(id)}/files`),
     /** Deletes an upload (`DELETE /v2/files/{id}`): one the person removed before a run named it. */
     deleteUpload: (fileId: string) => call<string>("DELETE", `/files/${encodeURIComponent(fileId)}`),
-    readFile: (id: string, path: string) => call<string>("GET", `${run(id)}/files/${path.split("/").map(encodeURIComponent).join("/")}`, { text: true }),
+    /** A run's file as text, under the run's own cut (`?cut=run`): each held value and secret shape cut, the text withheld
+     *  whole where a value still shows in another form (a split literal, one piece a line). The share export and a grader
+     *  read a run's file the same way. The raw bytes are the file's own route (fileUrl), a download alone. */
+    readFile: (id: string, path: string) => call<string>("GET", `${run(id)}/files/${path.split("/").map(encodeURIComponent).join("/")}?cut=run`, { text: true }),
     /** One send, one key: a retry of the same send reuses its key, so the server keeps the first request's identity. */
     sendMessage: (id: string, content: string, idempotencyKey: string) =>
       call<{ mode: string; message_id: string }>("POST", `${run(id)}/messages`, { body: { content }, headers: { "idempotency-key": idempotencyKey } }),

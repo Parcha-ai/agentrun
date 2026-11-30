@@ -1,7 +1,7 @@
 // Learning: an agent whose definition says `learning: true` keeps what it learned, and each of its runs starts from it.
 // It is kept as versioned rows in the store (Store.learning; learn/rows.ts reads and writes them as files):
 //   - corrections.md, its owner's standing corrections (learn/corrections.ts): every run of the agent is served it whole
-//     under `# Learned` (laidLearned), cut of the host's secrets;
+//     under `# Learned` (learnedBlock), cut of the host's secrets;
 //   - workflows/<name>/, the workflows its runs compiled (learn/compile.ts): a run whose input one fits is answered by it
 //     (runner/workflow-first.ts).
 // When a run of such an agent is made, the server reads its newest save (its first, empty, made when there is none);
@@ -10,7 +10,7 @@ import { CORRECTIONS_FILE, decodedStrings, frontMatter, learnedSecretShapes, typ
 import { type AgentLearning, type LearningRead, readAt, readOf } from "./learn/rows.js";
 import { agentFolderOf, serialBy } from "./files.js";
 import { withoutLoopbackAddresses } from "./key-refusal.js";
-import { DETAIL_MAX, LIST_DETAIL, said, short, wordsOf } from "./learning-words.js";
+import { type CorrectionApplies, DETAIL_MAX, LIST_DETAIL, said, short, wordsOf } from "./learning-words.js";
 
 export { learnsOf } from "./learning-setting.js";
 
@@ -57,6 +57,8 @@ export type Learning = {
   corrections?: number;
   /** How many of corrections.md's oldest lines the added correction pushed out to keep the file within its cap. */
   dropped_lines?: number;
+  /** When the added correction reaches the answers of the run's job (runner/learning-end.ts correctionAppliesOf). */
+  correction_applies?: CorrectionApplies;
   /** The compile turn's record, when the run's end-of-run turn wrote the agent's job as a learned workflow
    *  (learn/compile.ts): the workflow, and each attempt with what the checks refused. */
   compiled?: LearningCompiled;
@@ -291,8 +293,13 @@ const CORRECTIONS_INTRO = "Your owner's standing corrections from earlier runs, 
 /** What a run whose owner corrected nothing yet is told in place of them. */
 const NOTHING_YET = "Nothing learned yet.";
 
-/** A run's instructions with its # Learned section laid in: the revision's instructions, then the heading, and its owner's
- *  corrections (CORRECTIONS_INTRO, then the section), or "Nothing learned yet." when there are none (or a seed that could
- *  not be read). Shared so every harness lays the same bytes. */
-export const laidLearned = (instructions: string, section: string | undefined): string =>
-  `${instructions.trim()}\n\n${LEARNED_HEADING}\n\n${section ? `${CORRECTIONS_INTRO}\n\n${section}` : NOTHING_YET}`;
+/** What a run with corrections is told after them: they hold for everything it hands back, and an ending one asks for
+ *  goes before the answer's closing json block, whose "nothing after it" rule (answer-json.ts outputContract) stands. */
+export const CORRECTIONS_REACH = "These corrections cover everything you hand back, files you write as your report included, and come before any output format above: where one asks for something at the end of your answer and your answer ends with a ```json block, put it just before that block.";
+
+/** A run's # Learned section: the heading, then its owner's corrections (CORRECTIONS_INTRO, the section, then
+ *  CORRECTIONS_REACH), or "Nothing learned yet." when there are none (or a seed that could not be read). Laid after the
+ *  run's output contract, so its owner's word is the last of the run's own (runner/system-prompt.ts systemPrompt). Shared
+ *  so every harness lays the same bytes. */
+export const learnedBlock = (section: string | undefined): string =>
+  `${LEARNED_HEADING}\n\n${section ? `${CORRECTIONS_INTRO}\n\n${section}\n\n${CORRECTIONS_REACH}` : NOTHING_YET}`;

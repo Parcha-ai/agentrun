@@ -13,8 +13,11 @@ export const PARALLEL_SEARCH_RESULT_USD = 0.001;
 export const PARALLEL_SEARCH_INCLUDED = 10;
 export const PARALLEL_EXTRACT_USD = 0.001;
 
-/** One paid request: `name` in the cap's refusal, `tool` and `by` on its records, `usd` its price, `basis` why. */
-export type Fee = { name: string; by: string; usd: number; basis: string };
+/** One paid request: `name` in the cap's refusal, `tool` and `by` on its records, `usd` its price, `basis` why. `least`,
+ *  for a request that can be sent smaller to fit a cap (a Firecrawl scrape, its PDF pages capped): the least it can be
+ *  sent at and why; a cap that does not hold `usd` but holds that may hold what it has left, and the request is then
+ *  sent at no more than that buys (Pay). */
+export type Fee = { name: string; by: string; usd: number; basis: string; least?: { usd: number; basis: string } };
 
 /** In whole millionths of a dollar, so a sum of prices is the price. */
 const usd = (dollars: number) => Math.round(dollars * 1e6) / 1e6;
@@ -39,6 +42,36 @@ export function parallelFeeOf(url: string, body: unknown): Fee | undefined {
   if (path === "/v1/search") return isSearchMode(asked.mode) ? parallelSearchFee(typeof asked.advanced_settings?.max_results === "number" ? asked.advanced_settings.max_results : PARALLEL_SEARCH_INCLUDED, asked.mode) : undefined;
   if (path === "/v1/extract") return parallelExtractFee(Array.isArray(asked.urls) ? Math.max(1, asked.urls.length) : 1);
   return undefined;
+}
+
+/** The URLs a 2xx extract's `usage` says Parallel billed: the sum of its extract SKUs' counts (`sku_extract_*`, one a
+ *  URL it read), so an empty `usage` is none. Undefined when it says nothing this server can be sure of: no `usage`
+ *  array, an item that is not a SKU with a whole count, or a SKU other than an extract's. */
+export function parallelExtractBilled(json: unknown): number | undefined {
+  const usage = (json as { usage?: unknown } | null | undefined)?.usage;
+  if (!Array.isArray(usage)) return undefined;
+  let urls = 0;
+  for (const item of usage as unknown[]) {
+    const { name, count } = (item ?? {}) as { name?: unknown; count?: unknown };
+    if (typeof name !== "string" || !name.startsWith("sku_extract_") || typeof count !== "number" || !Number.isInteger(count) || count < 0) return undefined;
+    urls += count;
+  }
+  return urls;
+}
+
+/** What an answer of `status` to Parallel's `path` held at `fee` is charged, and the receipt's line for it. A 2xx extract
+ *  is charged the URLs Parallel's `usage` says it billed (parallelExtractBilled), at its list price: Parallel bills no URL
+ *  it lists in `errors` (its usage is empty for one), so a page it could not read costs nothing. An extract whose usage
+ *  says nothing certain, or none at all, is charged its fee, as is every other answer: an unknown is never free. */
+export function parallelChargeOf(fee: Fee, path: string, json: unknown, status: number): { usd: number; basis: string } {
+  const billed = path === "/v1/extract" && status >= 200 && status < 300 ? parallelExtractBilled(json) : undefined;
+  if (billed === undefined) return { usd: fee.usd, basis: fee.basis };
+  const urls = (n: number) => `${n} URL${n === 1 ? "" : "s"}`;
+  const charged = usd(PARALLEL_EXTRACT_USD * billed);
+  // Usage that bills what was held (one URL read, as asked) leaves the receipt's line as it was.
+  if (charged === fee.usd) return { usd: fee.usd, basis: fee.basis };
+  if (charged > fee.usd) return { usd: fee.usd, basis: `the hold, ${fee.basis}; Parallel's usage said ${urls(billed)}` };
+  return { usd: charged, basis: billed === 0 ? "Parallel's usage billed no URL: it listed each in errors" : `Parallel's usage billed ${urls(billed)}, at its list price` };
 }
 
 /** Exa's search types priced here (https://exa.ai/pricing, read 2026-11-24): per request, 10 results included. A search
@@ -127,7 +160,34 @@ export function firecrawlFeeOf(path: string, body: unknown): Fee | undefined {
   }
   if (path === "/v2/scrape") {
     const most = documentCredits(asked);
-    return most === undefined ? undefined : fee("Firecrawl's scrape", most, "Firecrawl's most for a scrape");
+    if (most === undefined) return undefined;
+    const held = fee("Firecrawl's scrape", most, "Firecrawl's most for a scrape");
+    // Its least: one page (and JSON's 4 when asked), what a scrape whose PDF pages are capped to fit a cap costs at most.
+    const least = FIRECRAWL_SCRAPE_CREDITS + (asksJson(asked.formats) ? FIRECRAWL_JSON_CREDITS : 0);
+    if (least >= most) return held;
+    const one = fee("Firecrawl's scrape", least, "Firecrawl's most for a scrape of one page");
+    return { ...held, least: { usd: one.usd, basis: one.basis } };
+  }
+  return undefined;
+}
+
+/** A /v2/scrape `body` sent at `heldUsd`, less than its fee (a cap held what it had left, Fee.least): the body with its
+ *  PDF pages capped to the most that hold buys (its pdf parser's maxPages, set or lowered), and its fee, never above the
+ *  hold. Undefined for any other path, or when the hold buys not one page. */
+export function firecrawlFitOf(path: string, body: unknown, heldUsd: number): { body: Record<string, unknown>; fee: Fee } | undefined {
+  if (path !== "/v2/scrape" || !Number.isFinite(heldUsd)) return undefined;
+  const asked = (body ?? {}) as Record<string, unknown> & { formats?: unknown; parsers?: unknown };
+  const others = Array.isArray(asked.parsers) ? asked.parsers.filter((one) => !(typeof one === "object" && one !== null && (one as { type?: unknown }).type === "pdf")) : [];
+  const json = asksJson(asked.formats) ? FIRECRAWL_JSON_CREDITS : 0;
+  // A float's division a hair under a whole number of credits counts as it.
+  for (let pages = Math.min(pdfPagesOf(asked.parsers), Math.floor(heldUsd / FIRECRAWL_CREDIT_USD + 1e-9) - json); pages >= FIRECRAWL_SCRAPE_CREDITS; pages -= 1) {
+    const fitted = { ...asked, parsers: [...others, { type: "pdf", maxPages: pages }] };
+    const fee = firecrawlFeeOf(path, fitted);
+    if (fee === undefined) return undefined;
+    if (fee.usd <= heldUsd + 1e-12) {
+      const { least: _least, ...priced } = fee;
+      return { body: fitted, fee: priced };
+    }
   }
   return undefined;
 }
@@ -172,12 +232,14 @@ export class PaidRefused extends Error {
 }
 
 /** How a paid request is sent: `send` once the run's cap admits `fee`, or a throw of PaidRefused when it does not.
+ *  `send` is told what the cap held, `fee.usd` or, for a fee with a `least`, less (what the cap had left); it sends no
+ *  more than that buys, and its charge is never above it.
  *  `charged`, from a caller that learns what the request cost once it is answered (decisionPay: the cost a decision's
  *  provider reported), is what the cap settles a billed answer at, never above `fee.usd`; without it, the cap settles
  *  at `fee.usd`. `settled`, from a caller whose line must say what the cap booked (decisionPay), is told whether the
  *  settle of an answered request was written (true) or failed, its hold standing (false); a Pay with no cap never
  *  calls it. */
-export type Pay = (fee: Fee, send: () => Promise<Response>, charged?: () => number, settled?: (booked: boolean) => void) => Promise<Response>;
+export type Pay = (fee: Fee, send: (heldUsd?: number) => Promise<Response>, charged?: () => number, settled?: (booked: boolean) => void) => Promise<Response>;
 /** No cap: the request is sent as it is. */
 export const unmetered: Pay = (_fee, send) => send();
 

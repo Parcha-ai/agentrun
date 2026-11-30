@@ -47,6 +47,14 @@ func newHarness(t *testing.T, allow *Allow, names map[string][]string) *harness 
 // are recorded as every other, by the address and port they were asked for.
 func newHarnessThrough(t *testing.T, allow *Allow, names map[string][]string, publicEgress netip.AddrPort) *harness {
 	t.Helper()
+	return newHarnessTunnels(t, allow, names, publicEgress, 4)
+}
+
+// newHarnessTunnels is newHarnessThrough whose proxy holds up to maxTunnels connections open at once: a test that keeps
+// tunnels open while it sends more gives itself the room, since the proxy frees a closed connection's slot only once it
+// has seen it close, which a test never waits for.
+func newHarnessTunnels(t *testing.T, allow *Allow, names map[string][]string, publicEgress netip.AddrPort, maxTunnels int) *harness {
+	t.Helper()
 	upstream, err := net.Listen("tcp", "127.0.0.1:0")
 	if err != nil {
 		t.Fatal(err)
@@ -112,7 +120,7 @@ func newHarnessThrough(t *testing.T, allow *Allow, names map[string][]string, pu
 	h.address = l.Addr().String()
 	options := Options{
 		Allow:          allow,
-		MaxTunnels:     4,
+		MaxTunnels:     maxTunnels,
 		MaxConnections: 1000,
 		Log: func(line string) {
 			h.mu.Lock()
@@ -717,9 +725,10 @@ func TestAPublicEgressCarriesOnlyAClientHelloNamingTheCheckedHost(t *testing.T) 
 
 // With a public egress, a tunnel to any other port and plain HTTP (to port 80, or naming port 443) still dial the
 // address they were checked at: the gate admits by the server name a TLS ClientHello carries, which only a tunnel to
-// 443 sends.
+// 443 sends. Its three tunnels stay open while it sends two GETs, so its proxy holds eight connections, not the
+// harness's four: a GET's connection is freed only once the proxy has seen it close, which may come after the next GET.
 func TestAPublicEgressNeverCarriesAnotherPortOrPlainHTTP(t *testing.T) {
-	h := newHarnessThrough(t, nil, map[string][]string{"example.com": {"93.184.215.14"}}, gate)
+	h := newHarnessTunnels(t, nil, map[string][]string{"example.com": {"93.184.215.14"}}, gate, 8)
 	for _, target := range []string{"example.com:80", "example.com:8443", "example.com:22"} {
 		if status, refused, _ := h.connect(t, target); !strings.HasPrefix(status, "200") || refused != "" {
 			t.Fatalf("CONNECT %s: %q refused %q; want 200", target, status, refused)
