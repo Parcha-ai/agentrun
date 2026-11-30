@@ -56,13 +56,21 @@ function bundleOf(run, planted, { tamper = false, restored = [], omitted = [{ wh
 }
 
 /** The server the CLI resolves, on loopback: only GET /v2/runs/RUN/export is its own, kept in `got` (its query and
- *  token) and answered by `answer(res, query)`. Anything else (the GET / a tool on this box sends to each new loopback
- *  listener among it) is answered 404 and neither read nor kept. A data directory whose record and token name it. */
-async function fakeServer(t, run, answer) {
+ *  token) and answered by `answer(res, query)`. Its share preview, GET /share/RUN, answers 401 as a serve's does to a
+ *  browser without its session, each ask kept in `previews` (its token); with `pages: false` it is a hosted API's, which
+ *  serves no page (404). Anything else (the GET / a tool on this box sends to each new loopback listener among it) is
+ *  answered 404 and neither read nor kept. A data directory whose record and token name it. */
+async function fakeServer(t, run, answer, { pages = true } = {}) {
   const got = [];
+  const previews = [];
   const path = `/v2/runs/${encodeURIComponent(run)}/export`;
   const server = createServer((req, res) => {
     const url = new URL(req.url, "http://h");
+    if (req.method === "GET" && url.pathname === `/share/${encodeURIComponent(run)}`) {
+      req.resume();
+      previews.push({ authorization: req.headers.authorization });
+      return void (pages ? res.writeHead(401, { "content-type": "text/html" }).end("<h1>Sign in to this server first</h1>") : res.writeHead(404, { "content-type": "application/json" }).end('{"detail":"Not Found"}'));
+    }
     if (req.method !== "GET" || url.pathname !== path) {
       req.resume();
       return void res.writeHead(404).end();
@@ -76,7 +84,7 @@ async function fakeServer(t, run, answer) {
   const data = fresh();
   writeFileSync(join(data, ".server.json"), `${JSON.stringify({ base_url: `http://${HOST}:${port}/v2`, pid: process.pid, token_file: join(data, ".token") })}\n`, { mode: 0o600 });
   writeFileSync(join(data, ".token"), `${CANARY}\n`, { mode: 0o600 });
-  return { got, data, port, page: `http://${HOST}:${port}/share/${encodeURIComponent(run)}` };
+  return { got, previews, data, port, page: `http://${HOST}:${port}/share/${encodeURIComponent(run)}` };
 }
 
 /** A port probe: the GET / another process on the machine may send to any new loopback listener. Its status. */
@@ -814,4 +822,36 @@ test("share --to and share delete against a real share host: 201, the stored byt
   }
   silent(shared, token);
   silent(deleted, token);
+});
+
+test("share on a server that serves no preview page (a hosted API) names no page, opens nothing and says the preview is local-only", async (t) => {
+  const run = `run_${nonce()}`;
+  const { body } = bundleOf(run, `planted_${nonce()}`);
+  const fake = await fakeServer(t, run, sendBundle(body), { pages: false });
+
+  const result = await share([run, "--dry-run"], { data: fake.data });
+
+  assert.equal(result.code, 0, result.err);
+  assert.deepEqual(result.opened, [], "no dead link is opened");
+  assert.equal(JSON.parse(result.out).page, null);
+  assert.ok(!result.err.includes("/share/"), result.err);
+  assert.match(result.err, /The share preview is local-only: http:\/\/[^ ]+ serves no preview page \(a hosted API serves none\), so the summary above is this run's review here\. Nothing was sent anywhere\./);
+  assert.deepEqual(fake.previews, [{ authorization: undefined }], "the page is asked for once, with no token");
+  silent(result);
+
+  const dir = fresh();
+  const written = await share([run, "--out", join(dir, "bundle.json")], { data: fake.data });
+  assert.equal(written.code, 0, written.err);
+  assert.equal(JSON.parse(written.out).page, null, "--out names no page either");
+});
+
+test("share asks a serve for its preview page with no token before naming it", async (t) => {
+  const run = `run_${nonce()}`;
+  const { body } = bundleOf(run, `planted_${nonce()}`);
+  const fake = await fakeServer(t, run, sendBundle(body));
+
+  const result = await share([run, "--dry-run", "--no-open"], { data: fake.data });
+
+  assert.equal(JSON.parse(result.out).page, fake.page);
+  assert.deepEqual(fake.previews, [{ authorization: undefined }]);
 });
