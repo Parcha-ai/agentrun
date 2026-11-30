@@ -1,20 +1,21 @@
 // MaritimeProvider's host against a stand-in for Maritime's virtual machines API (fake-maritime.mjs: a fetch for the
-// control plane and each VM's data plane): what the host sends for create (the VM, then agentrun-dial as a background
-// command), get, list and delete, how it reads the answers back, agentrun-dial's log, exit and second start, and the
-// provider's Core conformance cases over dial, the machine booted from the command's env (bootDial). The adapter's
-// lifecycle is tested once, against its fake host (hosted-provider.test.mjs, hosted-dial.test.mjs); Maritime's own is
-// proven live, from packages/serve/scripts/dial-conformance.mjs.
+// control plane and each VM's data plane): the box snapshot prepareImage finds or builds on `base`, what the host sends
+// for create (the VM from that snapshot, then agentrun-dial as a background command, root through sudo), get, list and
+// delete, how it reads the answers back, agentrun-dial's log, exit and second start, and the provider's Core conformance
+// cases over dial, the machine booted from the command's env (bootDial). The adapter's lifecycle is tested once, against
+// its fake host (hosted-provider.test.mjs, hosted-dial.test.mjs); Maritime's own is proven live, from
+// packages/serve/scripts/dial-conformance.mjs.
 import assert from "node:assert/strict";
 import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
 import { ATTACH_CLOSE, AttachHub, MemoryMachineTokens, mintedComputer } from "../dist/index.js";
-import { boxImageRef } from "../dist/box-image.js";
+import { boxImageRef, boxRecipeHash } from "../dist/box-image.js";
 import { dialLaunch } from "../dist/hosted/scripts.js";
 import * as registry from "../dist/providers.js";
 import { bootDial, dialServer, PUBLIC_URL, socketPair } from "./fake-dial-host.mjs";
-import { fakeMaritime, KEY, refuse } from "./fake-maritime.mjs";
+import { DATA_PLANE_UID, fakeMaritime, KEY, NO_SNAPSHOT, refuse, STOCK } from "./fake-maritime.mjs";
 
 const { MaritimeProvider, create } = await import("../dist/maritime.js");
 const { MARITIME } = await import("../dist/descriptors/index.js");
@@ -24,7 +25,10 @@ const CTX = { timeoutMs: 5_000 };
 const NAME = "computer-0123456789ab";
 const LABELS = { "agentrun.computer": "1", "agentrun.computer.name": NAME, "agentrun.run": "run-1" };
 const BOOT = { AGENTRUN_ATTACH_URL: "wss://agentrun.example.com/v2/computers/attach", AGENTRUN_ATTACH_TOKEN: `art_${"0".repeat(64)}`, AGENTRUN_DAEMON_URL: "https://agentrun.example.com/v2/computers/daemon", AGENTRUN_DAEMON_SHA256: "0".repeat(64), AGENTRUN_INIT_ARGS: "--deadline 2026-11-28T12:00:00.000Z" };
-const IMAGE = boxImageRef();
+/** The box image as a snapshot of the key's account: its name carries the recipe's hash. */
+const IMAGE = `agentrun-box-${boxRecipeHash()}`;
+/** The live refusal of a create from anything else, the box image's public tag too, word for word. */
+const LIVE_404 = `POST /v1/sandboxes answered 404: ${NO_SNAPSHOT.code}: ${NO_SNAPSHOT.message}`;
 const request = (more = {}) => ({ name: NAME, image: IMAGE, labels: LABELS, lifetimeMs: 600_000, backstopAt: new Date(Date.now() + 3_600_000).toISOString(), egress: true, boot: { env: BOOT }, ...more });
 const dir = mkdtempSync(join(tmpdir(), "computer-maritime-"));
 const DAEMON_PATH = join(dir, "computerd");
@@ -33,8 +37,9 @@ test.after(() => rmSync(dir, { recursive: true, force: true }));
 const TIMEOUTS = { requestMs: 2_000, createMs: 3_000, helloMs: 1_000, probeMs: 1_000, listMs: 2_000, goneMs: 1_000, pollMs: 1, listedMs: 500, listedStableMs: 0 };
 const DAY_MS = 24 * 3_600_000;
 
+/** A provider on the fake, whose account holds the box snapshot already unless `saved` says otherwise. */
 function maritimeOf(options, more = {}) {
-	const vendor = fakeMaritime(options);
+	const vendor = fakeMaritime({ saved: [IMAGE], ...options });
 	const provider = new MaritimeProvider({ apiKey: KEY, fetch: vendor.fetch, timeouts: { pollMs: 1 }, ...more });
 	return { vendor, provider, host: provider.host };
 }
@@ -56,7 +61,7 @@ test("the descriptor: a dial sandbox under MARITIME_API_KEY, every network form 
 	assert.ok(create({ apiKey: KEY }) instanceof Promise);
 });
 
-test("create posts the name, the image, the labels as metadata as they are, egress to all, no idle timer and the backstop as the time limit, with no boot env; then starts agentrun-dial as a background command with the whole boot env", async () => {
+test("create posts the name, the snapshot as `from`, the labels as metadata as they are, egress to all, no idle timer and the backstop as the time limit, with no boot env; then starts agentrun-dial as root through sudo -n as a background command with the whole boot env", async () => {
 	const { vendor, host } = maritimeOf();
 	const { id } = await host.create(request(), CTX);
 	assert.match(id, /^sbx-/);
@@ -70,10 +75,120 @@ test("create posts the name, the image, the labels as metadata as they are, egre
 	assert.equal(command.host, `api-${id}.sb.mtm.sh`);
 	assert.equal(command.headers["X-Maritime-Token"], vendor.sandboxes.get(id).sandbox.secret);
 	assert.equal(command.headers.Authorization, undefined, "the API key never goes to a VM");
-	assert.deepEqual(command.body, { cmd: ["sh", "-c", dialLaunch()], env: BOOT, background: true });
+	assert.deepEqual(command.body, { cmd: ["sudo", "-n", "sh", "-c", dialLaunch()], env: BOOT, background: true });
 	assert.ok(!JSON.stringify(command.body.cmd).includes(BOOT.AGENTRUN_ATTACH_TOKEN), "the token is in the command's env, never its words");
+	// The data plane runs it as uid 1000; sudo makes it root, the boot env kept.
+	const [started] = vendor.commands.values();
+	assert.deepEqual([started.uid, started.state, started.env], [0, "running", BOOT]);
 	const gets = vendor.calls.filter((call) => call.method === "GET" && call.path === `/v1/sandboxes/${id}`);
 	assert.ok(gets.length >= 1, "the VM was read until it ran");
+});
+
+test("Maritime refuses a create from an OCI reference, the box image's public tag too, in its live words; a VM of `base` has no agentrun-dial, and one whose dial runs as the data plane's uid 1000 exits as agentrun-dial would", async () => {
+	const { vendor, host } = maritimeOf();
+	for (const image of [boxImageRef(), "docker.io/library/ubuntu:24.04", "ubuntu:24.04"]) {
+		await assert.rejects(host.create(request({ image }), CTX), (error) => error.code === "not_found" && error.message.includes(LIVE_404), image);
+	}
+	assert.deepEqual(vendor.live(), []);
+	// The fake's own floor: what the live run measured of a data-plane command.
+	const plain = fakeMaritime({ saved: [IMAGE] });
+	const made = plain.add({ name: "computer-plain000000", from: IMAGE });
+	const plane = { "X-Maritime-Token": made.secret };
+	const post = (cmd) => plain.fetch(`https://api-${made.id}.sb.mtm.sh/v1/commands`, { method: "POST", headers: plane, body: JSON.stringify({ cmd, env: BOOT, background: true }) });
+	const asUser = await (await post(["sh", "-c", dialLaunch()])).json();
+	assert.deepEqual([asUser.state, asUser.exitCode, plain.commands.get(asUser.id).uid], ["exited", 6, DATA_PLANE_UID]);
+	assert.match(asUser.stderr, /\/workspace was not made/);
+	const base = plain.add({ name: "computer-base0000000", from: "base" });
+	const onBase = await (await plain.fetch(`https://api-${base.id}.sb.mtm.sh/v1/commands`, { method: "POST", headers: { "X-Maritime-Token": base.secret }, body: JSON.stringify({ cmd: ["sudo", "-n", "sh", "-c", dialLaunch()], env: BOOT, background: true }) })).json();
+	assert.deepEqual([onBase.state, onBase.exitCode], ["exited", 127]);
+});
+
+test("prepareImage builds the box snapshot once in the key's account: a VM of `base`, the recipe written, install.sh run as root through sudo -n with the sudoers grant after it, the VM saved under agentrun-box-<recipe hash> and deleted; `building` told first; a second call finds it with one listing", async () => {
+	const { vendor, provider } = maritimeOf({ saved: [], pageSize: 1 });
+	const told = [];
+	const built = await provider.prepareImage({ onWait: (making, tag) => told.push([making, tag]) });
+	assert.deepEqual(built, { ok: true, value: IMAGE }, JSON.stringify(built));
+	assert.deepEqual(told, [["build", IMAGE]]);
+	assert.deepEqual(vendor.saved(), [IMAGE]);
+	// The build VM: base, never a computer's name, labelled, awake, its time limit a backstop; deleted after.
+	const [made] = posts(vendor, "/v1/sandboxes");
+	assert.equal(made.body.from, "base");
+	assert.match(made.body.name, /^agentrun-box-build-[0-9a-f]{12}$/);
+	assert.deepEqual([made.body.metadata, made.body.keepAwake, made.body.network], [{ "agentrun-box-build": IMAGE }, true, { egress: "all" }]);
+	assert.ok(made.body.timeLimitSeconds >= 3_600, `the build VM ends by its own time limit too: ${made.body.timeLimitSeconds}`);
+	assert.deepEqual(vendor.live(), [], "the build VM was deleted");
+	// The recipe is written as the data plane's user, then install.sh runs as root, and the VM is saved under the name.
+	const commands = [...vendor.commands.values()];
+	assert.deepEqual(commands.map(({ uid, state, exitCode }) => [uid, state, exitCode]), [[DATA_PLANE_UID, "exited", 0], [0, "exited", 0]]);
+	const [write, install] = commands.map(({ cmd }) => cmd);
+	for (const file of ["install.sh", "agentrun-archil"]) {
+		const bytes = readFileSync(new URL(`../box/${file}`, import.meta.url)).toString("base64");
+		assert.ok(write[2].includes(bytes), `the build writes box/${file} whole`);
+	}
+	assert.deepEqual(install.slice(0, 3), ["sudo", "-n", "sh"]);
+	assert.match(install[4], /^sh \/tmp\/agentrun-box\/install\.sh && /);
+	const [buildVm] = vendor.sandboxes.keys();
+	assert.deepEqual(posts(vendor, `/v1/sandboxes/${buildVm}/save`).map(({ body }) => body), [{ name: IMAGE }]);
+	// A computer from the snapshot dials as root.
+	const before = vendor.calls.length;
+	assert.deepEqual(await provider.prepareImage({ onWait: (making, tag) => told.push([making, tag]) }), { ok: true, value: IMAGE });
+	assert.deepEqual(told, [["build", IMAGE]], "a found snapshot is no build");
+	assert.deepEqual(vendor.calls.slice(before).map(({ method, path }) => `${method} ${path}`).filter((line, at, all) => all.indexOf(line) === at), ["GET /v1/snapshots"]);
+	const { id } = await provider.host.create(request(), CTX);
+	assert.equal([...vendor.commands.values()].at(-1).uid, 0, `the VM ${id} from the snapshot runs agentrun-dial as root`);
+});
+
+test("a box build that fails says why in Maritime's words and leaves nothing: install.sh's exit and its last words, a VM of `base` that errors, a 402 at the build VM's create; the build VM deleted, no snapshot saved", async () => {
+	const failing = maritimeOf({ saved: [], install: () => ({ exitCode: 100, stderr: "E: Unable to locate package nftables\n" }) });
+	const failed = await failing.provider.prepareImage();
+	assert.equal(failed.ok, false);
+	assert.equal(failed.error.code, "vendor");
+	assert.match(failed.error.message, new RegExp(`^the box image ${IMAGE} as a Maritime snapshot: box/install\\.sh .*exited 100: E: Unable to locate package nftables`));
+	assert.deepEqual([failing.vendor.live(), failing.vendor.saved()], [[], []]);
+
+	const errs = maritimeOf({
+		saved: [],
+		startReads: 1_000,
+		answer: (method, url) => {
+			if (method === "GET" && url.pathname.startsWith("/v1/sandboxes/")) Object.assign([...errs.vendor.sandboxes.values()][0].sandbox, { state: "error", endedReason: "host_failed" });
+		},
+	});
+	const errored = await errs.provider.prepareImage();
+	assert.equal(errored.ok, false);
+	assert.match(errored.error.message, /host_failed/);
+	assert.deepEqual([errs.vendor.live(), errs.vendor.saved(), errs.vendor.commands.size], [[], [], 0]);
+
+	const capped = maritimeOf({ saved: [], answer: (method, url) => (method === "POST" && url.pathname === "/v1/sandboxes" ? refuse(402, "trial_size_limit", "Trial accounts run at most 4 vCPU") : undefined) });
+	const limit = await capped.provider.prepareImage();
+	assert.equal(limit.error?.code, "limit");
+	assert.match(limit.error.message, /trial_size_limit/);
+	assert.deepEqual(capped.vendor.live(), []);
+});
+
+test("two builds of one recipe at once: the save that finds the name taken (409 snapshot_exists) answers the snapshot the other saved; a cancelled build deletes its VM", async () => {
+	let raced = false;
+	const racing = maritimeOf({
+		saved: [],
+		answer: (method, url) => {
+			if (method === "POST" && url.pathname.endsWith("/save") && !raced) {
+				raced = true;
+				racing.vendor.snapshots.set(IMAGE, { snapshot: { name: IMAGE, sourceSandboxId: "sbx-other", size: "custom", resources: null, screen: "none", storedBytes: 1, createdAt: new Date().toISOString() }, box: true, sudo: "keep" });
+				return refuse(409, "snapshot_exists", "A snapshot with this name exists");
+			}
+		},
+	});
+	assert.deepEqual(await racing.provider.prepareImage(), { ok: true, value: IMAGE });
+	assert.deepEqual(racing.vendor.live(), []);
+	const controller = new AbortController();
+	const cancelled = maritimeOf({
+		saved: [],
+		answer: (method, url) => {
+			if (method === "POST" && url.pathname === "/v1/commands") controller.abort();
+		},
+	});
+	const aborted = await cancelled.provider.prepareImage({ signal: controller.signal });
+	assert.equal(aborted.ok, false);
+	assert.deepEqual([cancelled.vendor.live(), cancelled.vendor.saved()], [[], []]);
 });
 
 test("create sends a size as Maritime's vcpu and memoryMib, a time limit of 24 h at most and 60 s at least, and refuses a request with no boot env before any call", async () => {
@@ -175,7 +290,7 @@ test("get reads Maritime's states as the adapter's: starting and resuming starti
 		if (state === "error") made.endedReason = "image_pull_failed";
 		const read = await host.get(made.id, CTX);
 		assert.equal(read.state, ours, state);
-		assert.deepEqual(read.resources, { cpus: 4, memoryMb: 8192, diskGb: 10 }, state);
+		assert.deepEqual(read.resources, { cpus: 4, memoryMb: 8192, diskGb: 12 }, state);
 		assert.ok(read.createdAt instanceof Date, state);
 		if (ours === "stopped" && state !== "pausing" && state !== "paused") assert.match(read.why, new RegExp(`Maritime reads it ${state}`), state);
 	}
@@ -252,22 +367,15 @@ test("Maritime's errors are codes in its words, never the key: 401 denied, 402 a
 	assert.equal(sent, 1, "a create that got no answer may have made a VM: the adapter finds it by its name");
 });
 
-test("check holds a size to Maritime's (1 to 16 vCPUs, whole GiB from 1 to 64) and an image to an OCI reference: Maritime's templates and snapshots hold no agentrun-dial", () => {
+test("check holds a size to Maritime's (1 to 16 vCPUs, whole GiB from 1 to 64) and an image to a snapshot of the account: an OCI reference is refused live, and Maritime's stock templates hold no agentrun-dial", () => {
 	const { host } = maritimeOf();
 	assert.deepEqual(host.check({ cpus: 4, memoryMb: 8192, image: IMAGE }), []);
-	assert.deepEqual(host.check({ cpus: 16, memoryMb: 65_536, image: "ghcr.io/me/my-box:1" }), []);
-	assert.deepEqual(host.check({ image: "docker.io/me/box@sha256:" + "a".repeat(64) }), []);
+	assert.deepEqual(host.check({ cpus: 16, memoryMb: 65_536, image: "my-box_2.1" }), []);
 	for (const cpus of [0, 17, 1.5, "2"]) assert.deepEqual(host.check({ cpus }).map(({ field }) => field), ["cpus"], String(cpus));
 	for (const memoryMb of [512, 1000, 70_000, 98_304]) assert.deepEqual(host.check({ memoryMb }).map(({ field }) => field), ["memoryMb"], String(memoryMb));
-	for (const image of ["base", "python", "desktop-linux", "my-snapshot", "ghcr.io/me/box tag", "/box", "ghcr.io//box", 7]) {
+	for (const image of [...STOCK, boxImageRef(), "ghcr.io/me/my-box:1", "ubuntu:24.04", "docker.io/me/box@sha256:" + "a".repeat(64), "my box", "-box", "", 7]) {
 		assert.deepEqual(host.check({ image }).map(({ field, message }) => [field, /agentrun-dial/.test(message)]), [["image", true]], String(image));
 	}
-});
-
-test("prepareImage answers the box image's public tag with no call: Maritime pulls it at the first create", async () => {
-	const { vendor, provider } = maritimeOf();
-	assert.deepEqual(await provider.prepareImage(), { ok: true, value: IMAGE });
-	assert.deepEqual(vendor.calls, []);
 });
 
 test("the provider dials: kind linux, a microVM, no exec or upload; a server with no public address calls Maritime for nothing", async () => {
@@ -282,24 +390,34 @@ test("the provider dials: kind linux, a microVM, no exec or upload; a server wit
 	assert.deepEqual(vendor.calls, []);
 });
 
-/** The fake's VMs boot from agentrun-dial's command: its env, as the VM's process gets it, dials `dial`. */
+/**
+ * The fake's VMs boot from agentrun-dial's command: its env, as the VM's process gets it, dials `dial`. The fake starts
+ * it only as root, in a VM that holds agentrun-dial; the account holds no box snapshot until prepareImage builds it.
+ */
 function dialing(dial, more = {}) {
 	const daemon = readFileSync(DAEMON_PATH);
 	const booted = [];
 	const vendor = fakeMaritime({
 		start: (sandbox, command) => {
-			if (command.cmd?.[2] === dialLaunch()) booted.push(bootDial(command.env, dial, { daemon }));
+			if (command.cmd?.at(-1) === dialLaunch()) booted.push(bootDial(command.env, dial, { daemon }));
 		},
 		...more,
 	});
 	return { vendor, booted };
 }
 
-test("a Maritime VM over dial, as serve builds it: the VM boots, its command dials, its daemon answers linux; release ends it", async () => {
+/** The image a run's server starts every computer from: prepareImage's answer, in Maritime's words when it fails. */
+async function prepared(provider) {
+	const ready = await provider.prepareImage();
+	assert.equal(ready.ok, true, ready.ok ? "" : ready.error.message);
+	return ready.value;
+}
+
+test("a Maritime VM over dial, as serve builds it: the box snapshot prepared, the VM boots from it, its command dials as root, its daemon answers linux; release ends it", async () => {
 	const dial = dialServer();
 	const { vendor, booted } = dialing(dial);
 	const provider = new MaritimeProvider({ apiKey: KEY, fetch: vendor.fetch, dial, daemonPath: DAEMON_PATH, timeouts: TIMEOUTS });
-	const created = await provider.create({ image: IMAGE, lifetimeMs: 600_000, network: "none" }, { requestId: "maritime-over-dial" });
+	const created = await provider.create({ image: await prepared(provider), lifetimeMs: 600_000, network: "none" }, { requestId: "maritime-over-dial" });
 	assert.equal(created.ok, true, created.ok ? "" : `${created.error.code}: ${created.error.message}`);
 	assert.equal(booted[0]?.dialed, true, "the VM's daemon is the server's: it dialed");
 	const connection = await provider.connect(created.value);
@@ -339,7 +457,7 @@ function dialKitOf(vendor, dial, made) {
 	});
 }
 
-test("the provider's Core conformance cases pass through Maritime's REST calls and the dial, provider.dial-token among them, and leave nothing behind", { timeout: 60_000 }, async () => {
+test("the provider's Core conformance cases pass through Maritime's REST calls and the dial, from the box snapshot prepareImage builds, provider.dial-token among them, and leave nothing behind but that snapshot", { timeout: 60_000 }, async () => {
 	const { conformanceCases, runConformance } = await import("../dist/conformance/index.js");
 	const dial = dialServer();
 	const { vendor } = dialing(dial);
@@ -347,7 +465,9 @@ test("the provider's Core conformance cases pass through Maritime's REST calls a
 	const provider = new MaritimeProvider({ ...options, dial });
 	// Not provider.deadline or drift.arch: they run programs, which the fake machine's daemon only echoes.
 	const cases = conformanceCases.filter((one) => ["provider", "health", "drift"].includes(one.group) && one.level === "core" && !["provider.deadline", "drift.arch"].includes(one.id));
-	const report = await runConformance(provider, { image: IMAGE, cases, dial: dialKitOf(vendor, dial, options), caseTimeoutMs: 20_000, cleanupTimeoutMs: 5_000 });
+	const image = await prepared(provider);
+	assert.equal(image, IMAGE);
+	const report = await runConformance(provider, { image, cases, dial: dialKitOf(vendor, dial, options), caseTimeoutMs: 20_000, cleanupTimeoutMs: 5_000 });
 	assert.ok(report.results.length >= 3, report.results.map(({ id }) => id).join(" "));
 	assert.equal(report.results.find(({ id }) => id === "provider.dial-token")?.status, "pass", JSON.stringify(report.results.find(({ id }) => id === "provider.dial-token")));
 	assert.deepEqual(
@@ -355,6 +475,7 @@ test("the provider's Core conformance cases pass through Maritime's REST calls a
 		[],
 	);
 	assert.deepEqual(vendor.live(), [], "every VM made was ended");
+	assert.deepEqual(vendor.saved(), [IMAGE]);
 	assert.equal(PUBLIC_URL.startsWith("http://127.0.0.1"), true);
 });
 
@@ -371,7 +492,11 @@ test("maritime is in the registry, and its conformance module reads COMPUTER_MAR
 	assert.equal((await maritimeModule.createHost({ env })).descriptor.id, "maritime");
 	assert.match(maritimeModule.sweepScope({ env }), /^the Maritime account of the key sha256:[0-9a-f]{12} at https:\/\/api\.maritime\.sh$/);
 	assert.ok(!maritimeModule.sweepScope({ env }).includes(KEY));
-	assert.equal(await maritimeModule.conformanceImage({ env }), IMAGE);
-	assert.equal(await maritimeModule.conformanceImage({ env: { ...env, COMPUTER_MARITIME_IMAGE: "ghcr.io/me/box:1" } }), "ghcr.io/me/box:1");
+	// The run's image is the box snapshot, found or built live; COMPUTER_MARITIME_IMAGE names another with no call.
+	await assert.rejects(maritimeModule.conformanceImage({ env }), /set AGENTRUN_COMPUTER_LIVE_MARITIME=1/, "the box snapshot is built live");
+	const vendor = fakeMaritime({ saved: [IMAGE] });
+	assert.equal(await maritimeModule.conformanceImage({ env: { ...env, AGENTRUN_COMPUTER_LIVE_MARITIME: "1" }, fetch: vendor.fetch }), IMAGE);
+	assert.deepEqual([...new Set(vendor.calls.map(({ method, path }) => `${method} ${path}`))], ["GET /v1/snapshots"]);
+	assert.equal(await maritimeModule.conformanceImage({ env: { ...env, COMPUTER_MARITIME_IMAGE: "my-box" } }), "my-box");
 	assert.throws(() => maritimeModule.dialKit({ env }), /^Error: Maritime's machines dial the server that minted their tokens, and this run has no public server: run its Core with packages\/serve\/scripts\/dial-conformance\.mjs --provider maritime/);
 });
