@@ -15,9 +15,9 @@ import { boxImageRef, boxRecipeHash } from "../dist/box-image.js";
 import { dialLaunch } from "../dist/hosted/scripts.js";
 import * as registry from "../dist/providers.js";
 import { bootDial, dialServer, PUBLIC_URL, socketPair } from "./fake-dial-host.mjs";
-import { DATA_PLANE_UID, fakeMaritime, KEY, NO_SNAPSHOT, refuse, STOCK } from "./fake-maritime.mjs";
+import { DATA_PLANE_UID, DIAL_LAUNCHER, fakeMaritime, GRANT_FILE, GRANT_TEXT, KEY, NO_SNAPSHOT, refuse, STOCK, writtenBy } from "./fake-maritime.mjs";
 
-const { MaritimeProvider, create } = await import("../dist/maritime.js");
+const { MaritimeProvider, create, boxMaritimeSnapshot } = await import("../dist/maritime.js");
 const { MARITIME } = await import("../dist/descriptors/index.js");
 const maritimeModule = await import("../dist/conformance/maritime.js");
 
@@ -25,8 +25,10 @@ const CTX = { timeoutMs: 5_000 };
 const NAME = "computer-0123456789ab";
 const LABELS = { "agentrun.computer": "1", "agentrun.computer.name": NAME, "agentrun.run": "run-1" };
 const BOOT = { AGENTRUN_ATTACH_URL: "wss://agentrun.example.com/v2/computers/attach", AGENTRUN_ATTACH_TOKEN: `art_${"0".repeat(64)}`, AGENTRUN_DAEMON_URL: "https://agentrun.example.com/v2/computers/daemon", AGENTRUN_DAEMON_SHA256: "0".repeat(64), AGENTRUN_INIT_ARGS: "--deadline 2026-11-28T12:00:00.000Z" };
-/** The box image as a snapshot of the key's account: its name carries the recipe's hash. */
-const IMAGE = `agentrun-box-${boxRecipeHash()}`;
+/** The box image as a snapshot of the key's account: its name carries the recipe's hash and the build's own. */
+const IMAGE = boxMaritimeSnapshot();
+/** The one command the box snapshot lets the data plane's user run as root, and how create and redial run it. */
+const DIAL = ["sudo", "-n", "/usr/local/sbin/agentrun-maritime-dial"];
 /** The live refusal of a create from anything else, the box image's public tag too, word for word. */
 const LIVE_404 = `POST /v1/sandboxes answered 404: ${NO_SNAPSHOT.code}: ${NO_SNAPSHOT.message}`;
 const request = (more = {}) => ({ name: NAME, image: IMAGE, labels: LABELS, lifetimeMs: 600_000, backstopAt: new Date(Date.now() + 3_600_000).toISOString(), egress: true, boot: { env: BOOT }, ...more });
@@ -75,7 +77,7 @@ test("create posts the name, the snapshot as `from`, the labels as metadata as t
 	assert.equal(command.host, `api-${id}.sb.mtm.sh`);
 	assert.equal(command.headers["X-Maritime-Token"], vendor.sandboxes.get(id).sandbox.secret);
 	assert.equal(command.headers.Authorization, undefined, "the API key never goes to a VM");
-	assert.deepEqual(command.body, { cmd: ["sudo", "-n", "sh", "-c", dialLaunch()], env: BOOT, background: true });
+	assert.deepEqual(command.body, { cmd: DIAL, env: BOOT, background: true });
 	assert.ok(!JSON.stringify(command.body.cmd).includes(BOOT.AGENTRUN_ATTACH_TOKEN), "the token is in the command's env, never its words");
 	// The data plane runs it as uid 1000; sudo makes it root, the boot env kept.
 	const [started] = vendor.commands.values();
@@ -103,7 +105,20 @@ test("Maritime refuses a create from an OCI reference, the box image's public ta
 	assert.deepEqual([onBase.state, onBase.exitCode], ["exited", 127]);
 });
 
-test("prepareImage builds the box snapshot once in the key's account: a VM of `base`, the recipe written, install.sh run as root through sudo -n with the sudoers grant after it, the VM saved under agentrun-box-<recipe hash> and deleted; `building` told first; a second call finds it with one listing", async () => {
+test("the box snapshot's sudo gives the data plane's user one command: the launcher with no argument runs agentrun-dial as root, the boot env kept; the old `sudo -n sh -c` launch line, the launcher with an argument, and any other command are refused as sudo refuses them", async () => {
+	const { vendor, host } = maritimeOf();
+	const { id } = await host.create(request(), CTX);
+	const [dial] = vendor.commands.values();
+	assert.deepEqual([dial.cmd, dial.uid, dial.state, dial.env], [DIAL, 0, "running", BOOT], "create runs the launcher as root");
+	const made = vendor.sandboxes.get(id).sandbox;
+	const run = async (cmd) => (await vendor.fetch(`https://api-${id}.sb.mtm.sh/v1/commands`, { method: "POST", headers: { "X-Maritime-Token": made.secret }, body: JSON.stringify({ cmd, env: BOOT, background: true }) })).json();
+	for (const cmd of [["sudo", "-n", "sh", "-c", dialLaunch()], [...DIAL, "--now"], ["sudo", "-n", "id", "-u"], ["sudo", "-n", "sh"], ["sudo", "/usr/local/sbin/agentrun-maritime-dial"]]) {
+		const refused = await run(cmd);
+		assert.deepEqual([refused.state, refused.exitCode, refused.stderr], ["exited", 1, "sudo: a password is required\n"], cmd.join(" "));
+	}
+});
+
+test("prepareImage builds the box snapshot once in the key's account: a VM of `base`, the recipe written, install.sh run as root through sudo -n and, once it passed, sudo narrowed to the dial launcher, the VM saved under agentrun-box-<recipe hash>-<build hash> and deleted; `building` told first; a second call finds it with one listing", async () => {
 	const { vendor, provider } = maritimeOf({ saved: [], pageSize: 1 });
 	const told = [];
 	const built = await provider.prepareImage({ onWait: (making, tag) => told.push([making, tag]) });
@@ -125,8 +140,37 @@ test("prepareImage builds the box snapshot once in the key's account: a VM of `b
 		const bytes = readFileSync(new URL(`../box/${file}`, import.meta.url)).toString("base64");
 		assert.ok(write[2].includes(bytes), `the build writes box/${file} whole`);
 	}
-	assert.deepEqual(install.slice(0, 3), ["sudo", "-n", "sh"]);
-	assert.match(install[4], /^sh \/tmp\/agentrun-box\/install\.sh && /);
+	// install.sh as root, its own check its last step; then, in the same root shell and only once it passed, sudo again
+	// narrowed to the launcher: the whole script, step by step.
+	assert.deepEqual(install.slice(0, 4), ["sudo", "-n", "sh", "-c"]);
+	assert.equal(install.length, 5);
+	const b64 = (text) => Buffer.from(text).toString("base64");
+	assert.deepEqual(install[4].split(" && "), [
+		"sh /tmp/agentrun-box/install.sh",
+		"apt-get update -qq",
+		"DEBIAN_FRONTEND=noninteractive apt-get install -y -qq --no-install-recommends sudo >/dev/null",
+		"rm -rf /var/lib/apt/lists/*",
+		"for group in sudo admin; do if id -nG user | tr ' ' '\\n' | grep -qx $group; then gpasswd -d user $group >/dev/null; fi; done",
+		`[ -z "$(getent group sudo admin | cut -d: -f4 | tr -d '\\n')" ]`,
+		`[ -z "$(find /usr /usr/local /usr/local/sbin -maxdepth 0 \\( ! -user root -o ! -group root -o -perm /022 \\))" ]`,
+		`printf %s '${b64(`#!/bin/sh\n${dialLaunch()}\n`)}' | base64 -d > /usr/local/sbin/agentrun-maritime-dial.new`,
+		"chown root:root /usr/local/sbin/agentrun-maritime-dial.new",
+		"chmod 0755 /usr/local/sbin/agentrun-maritime-dial.new",
+		"mv -f /usr/local/sbin/agentrun-maritime-dial.new /usr/local/sbin/agentrun-maritime-dial",
+		`printf %s '${b64(GRANT_TEXT)}' | base64 -d > /etc/sudoers.d/agentrun-maritime-dial.new`,
+		"chown root:root /etc/sudoers.d/agentrun-maritime-dial.new",
+		"chmod 0440 /etc/sudoers.d/agentrun-maritime-dial.new",
+		"visudo -cqf /etc/sudoers.d/agentrun-maritime-dial.new",
+		"mv -f /etc/sudoers.d/agentrun-maritime-dial.new /etc/sudoers.d/agentrun-maritime-dial",
+		"rm -rf /tmp/agentrun-box",
+	]);
+	// The sudoers file, whole: `user` alone, the launcher alone with no argument, the boot env's names one by one.
+	assert.equal(
+		writtenBy(install[4])[GRANT_FILE],
+		'Defaults:user env_keep += "AGENTRUN_ATTACH_URL AGENTRUN_ATTACH_TOKEN AGENTRUN_ATTACH_EGRESS AGENTRUN_DAEMON_URL AGENTRUN_DAEMON_SHA256 AGENTRUN_INIT_ARGS"\nuser ALL=(root) NOPASSWD: /usr/local/sbin/agentrun-maritime-dial ""\n',
+	);
+	assert.equal(writtenBy(install[4])[DIAL_LAUNCHER], `#!/bin/sh\n${dialLaunch()}\n`, "the launcher is the dial launch line and nothing else");
+	assert.match(IMAGE, new RegExp(`^agentrun-box-${boxRecipeHash()}-[0-9a-f]{8}$`), "the name carries the recipe's hash and the build's own");
 	const [buildVm] = vendor.sandboxes.keys();
 	assert.deepEqual(posts(vendor, `/v1/sandboxes/${buildVm}/save`).map(({ body }) => body), [{ name: IMAGE }]);
 	// A computer from the snapshot dials as root.
@@ -135,7 +179,8 @@ test("prepareImage builds the box snapshot once in the key's account: a VM of `b
 	assert.deepEqual(told, [["build", IMAGE]], "a found snapshot is no build");
 	assert.deepEqual(vendor.calls.slice(before).map(({ method, path }) => `${method} ${path}`).filter((line, at, all) => all.indexOf(line) === at), ["GET /v1/snapshots"]);
 	const { id } = await provider.host.create(request(), CTX);
-	assert.equal([...vendor.commands.values()].at(-1).uid, 0, `the VM ${id} from the snapshot runs agentrun-dial as root`);
+	const dial = [...vendor.commands.values()].at(-1);
+	assert.deepEqual([dial.cmd, dial.uid, dial.state, dial.env], [DIAL, 0, "running", BOOT], `the VM ${id} from the built snapshot runs agentrun-dial as root through the launcher`);
 });
 
 test("a box build that fails says why in Maritime's words and leaves nothing: install.sh's exit and its last words, a VM of `base` that errors, a 402 at the build VM's create; the build VM deleted, no snapshot saved", async () => {
@@ -172,7 +217,7 @@ test("two builds of one recipe at once: the save that finds the name taken (409 
 		answer: (method, url) => {
 			if (method === "POST" && url.pathname.endsWith("/save") && !raced) {
 				raced = true;
-				racing.vendor.snapshots.set(IMAGE, { snapshot: { name: IMAGE, sourceSandboxId: "sbx-other", size: "custom", resources: null, screen: "none", storedBytes: 1, createdAt: new Date().toISOString() }, box: true, sudo: "keep" });
+				racing.vendor.saveBox(IMAGE);
 				return refuse(409, "snapshot_exists", "A snapshot with this name exists");
 			}
 		},
@@ -336,8 +381,10 @@ test("dialLog and dialExit read agentrun-dial's command from the VM's data plane
 	const started = posts(vendor, "/v1/commands");
 	assert.equal(started.length, 2);
 	assert.deepEqual(started[1].body, started[0].body, "the same command, the same env");
-	assert.equal(await host.dialExit(id, CTX), undefined, "the new command runs");
+	assert.deepEqual(started[1].body.cmd, ["sudo", "-n", "/usr/local/sbin/agentrun-maritime-dial"], "redial runs the launcher, the one command the grant gives");
 	const second = [...vendor.commands.keys()].at(-1);
+	assert.deepEqual([vendor.commands.get(second).uid, vendor.commands.get(second).env], [0, BOOT], "as root, the boot env kept");
+	assert.equal(await host.dialExit(id, CTX), undefined, "the new command runs");
 	Object.assign(vendor.commands.get(second), { state: "killed", signal: "SIGKILL" });
 	assert.equal(await host.dialExit(id, CTX), 137);
 	Object.assign(vendor.commands.get(second), { signal: "SIGTERM" });
@@ -399,7 +446,7 @@ function dialing(dial, more = {}) {
 	const booted = [];
 	const vendor = fakeMaritime({
 		start: (sandbox, command) => {
-			if (command.cmd?.at(-1) === dialLaunch()) booted.push(bootDial(command.env, dial, { daemon }));
+			if (command.cmd?.at(-1) === DIAL_LAUNCHER) booted.push(bootDial(command.env, dial, { daemon }));
 		},
 		...more,
 	});

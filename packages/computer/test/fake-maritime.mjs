@@ -8,24 +8,39 @@
 // What the live account showed, held here: a VM's `from` is a stock template (base, code-interpreter, desktop-linux) or a
 // snapshot the account saved, and anything else, an OCI reference too, is 404 snapshot_not_found; a field `image` is 400.
 // Every data-plane command runs as the VM's `user`, uid 1000, never root: a command reaches root only as `sudo -n ...` on
-// a VM whose sudo lets `user` in. `base` does (its sudo resets the command's env, sudo's default); box/install.sh run as
-// root purges sudo, and the sudoers grant written after it (GRANT_FILE) brings it back with the boot env kept. A VM made
-// from a snapshot has its source VM's files: whether it holds agentrun-dial (`box`) and its sudo.
+// a VM whose sudo lets `user` run that command. `base` lets it run any (its sudo resets the command's env, sudo's
+// default); box/install.sh run as root purges sudo. A root command that installs sudo again from apt gets the rules of
+// the sudoers files it wrote (`printf %s '<base64>' | base64 -d > <path>.new`), as far as this fake reads them: `user
+// ALL=(root) NOPASSWD: ALL`, or one command with no argument (`<path> ""`), and `Defaults:user env_keep += "..."`, the
+// names sudo keeps; every other command `sudo -n` refuses as sudo does, "a password is required". A command sudo runs
+// that is one of those written files runs its body. A VM made from a snapshot has its source VM's files: whether it
+// holds agentrun-dial (`box`), its sudo and the files written as root. A box snapshot in `saved` holds the grant the
+// build writes (GRANT_TEXT) and the dial launcher.
 //
 // A VM reads starting until `startReads` reads of it, then running. A background command that runs agentrun-dial runs
 // until the test ends it (command(id).exit(code, output)), or start(sandbox, command) does something with it (a dial test
 // boots the machine from command.env); one that cannot (no agentrun-dial in the VM, or not root) exits at once as
 // agentrun-dial would. A command that runs box/install.sh ends at once: as root it makes the VM a box, or ends as
-// install(sandbox, command) says ({ exitCode, stdout, stderr }); else apt's refusal. Any other command exits 0 at once. answer(method, url, body) answers a call first when it returns a Response: a
-// test's refusal.
+// install(sandbox, command) says ({ exitCode, stdout, stderr }); else apt's refusal. Any other command exits 0 at once.
+// answer(method, url, body) answers a call first when it returns a Response: a test's refusal.
+import { dialLaunch } from "../dist/hosted/scripts.js";
+
 export const KEY = "fake-test-key-maritime";
 export const API_URL = "https://api.maritime.sh";
 /** Maritime's stock templates (S CreateComputerParams.from): none holds agentrun-dial. */
 export const STOCK = ["base", "code-interpreter", "desktop-linux"];
 /** The uid every data-plane command runs as: the VM's `user` (measured on `base`). */
 export const DATA_PLANE_UID = 1000;
-/** The sudoers file the box build writes after install.sh, which gives `user` root with the boot env kept. */
-export const GRANT_FILE = "/etc/sudoers.d/agentrun-maritime";
+/** The one command the box build lets `user` run as root, and the file it is. */
+export const DIAL_LAUNCHER = "/usr/local/sbin/agentrun-maritime-dial";
+export const DIAL_LAUNCHER_TEXT = `#!/bin/sh\n${dialLaunch()}\n`;
+/** The sudoers file the box build writes once install.sh passed, its whole text: that command alone, the boot env's names kept. */
+export const GRANT_FILE = "/etc/sudoers.d/agentrun-maritime-dial";
+export const GRANT_TEXT = [
+	'Defaults:user env_keep += "AGENTRUN_ATTACH_URL AGENTRUN_ATTACH_TOKEN AGENTRUN_ATTACH_EGRESS AGENTRUN_DAEMON_URL AGENTRUN_DAEMON_SHA256 AGENTRUN_INIT_ARGS"',
+	'user ALL=(root) NOPASSWD: /usr/local/sbin/agentrun-maritime-dial ""',
+	"",
+].join("\n");
 /** The live refusal of a `from` that is no template and no snapshot of the account, word for word. */
 export const NO_SNAPSHOT = { code: "snapshot_not_found", message: "No such snapshot, template, or image." };
 
@@ -35,24 +50,48 @@ export const refuse = (status, code, message) => json(status, { code, message, h
 /** The words a command's argv runs: its shell line, or its argv joined. */
 const lineOf = (cmd) => (Array.isArray(cmd) ? cmd.join(" ") : String(cmd ?? ""));
 
+/** The files a root shell line writes as `printf %s '<base64>' | base64 -d > <path>.new`: path -> text. */
+export const writtenBy = (line) => Object.fromEntries([...line.matchAll(/printf %s '([A-Za-z0-9+/=]*)' \| base64 -d > (\S+)\.new/g)].map(([, b64, path]) => [path, Buffer.from(b64, "base64").toString()]));
+
+/** Sudo's rules for `user` as this fake reads a VM's sudoers.d files: every command, the no-argument ones, the names kept. */
+const sudoOf = (files) => {
+	const sudo = { all: false, commands: [], keep: [] };
+	for (const [path, text] of Object.entries(files)) {
+		if (!path.startsWith("/etc/sudoers.d/")) continue;
+		for (const line of text.split("\n")) {
+			const rule = /^user ALL=\(root\) NOPASSWD: (.+)$/.exec(line)?.[1];
+			if (rule === "ALL") sudo.all = true;
+			else if (rule !== undefined && /^\S+ ""$/.test(rule)) sudo.commands.push(rule.slice(0, -3));
+			const kept = /^Defaults:user env_keep \+= "([^"]*)"$/.exec(line)?.[1];
+			if (kept !== undefined) sudo.keep.push(...kept.split(" "));
+		}
+	}
+	return sudo;
+};
+
+/** A box snapshot as the build leaves it: the launcher and the grant. */
+const BOX_FILES = { [DIAL_LAUNCHER]: DIAL_LAUNCHER_TEXT, [GRANT_FILE]: GRANT_TEXT };
+
 export function fakeMaritime({ pageSize = 2, startReads = 1, start = () => undefined, install = () => undefined, answer = () => undefined, saved = [] } = {}) {
-	/** id -> { sandbox, reads, body, box, sudo } */
+	/** id -> { sandbox, reads, body, box, sudo, files }; sudo is null where the VM has none. */
 	const sandboxes = new Map();
 	const commands = new Map();
-	/** name -> { snapshot, box, sudo }: the stock templates, then the account's own. */
+	/** name -> { snapshot, box, sudo, files }: the stock templates, then the account's own. */
 	const snapshots = new Map();
 	const calls = [];
 	let next = 0;
 
-	const snapshotOf = (name, { stock = false, box = false, sudo = "none", sourceSandboxId = null, resources = null } = {}) => ({
+	const snapshotOf = (name, { stock = false, box = false, sudo = null, files = {}, sourceSandboxId = null, resources = null } = {}) => ({
 		snapshot: { name, sourceSandboxId, size: stock ? null : "custom", resources, screen: "none", storedBytes: stock ? 0 : 812_000_000, createdAt: new Date().toISOString() },
 		box,
 		sudo,
+		files,
 	});
-	// base's user has passwordless sudo (measured: `sudo -n id -u` prints 0), which resets a command's env.
-	for (const name of STOCK) snapshots.set(name, snapshotOf(name, { stock: true, sudo: "reset" }));
-	// A box snapshot saved before: agentrun-dial, and the grant's sudo.
-	for (const name of saved) snapshots.set(name, snapshotOf(name, { box: true, sudo: "keep" }));
+	// base's user has passwordless sudo for every command (measured: `sudo -n id -u` prints 0), which resets a command's env.
+	for (const name of STOCK) snapshots.set(name, snapshotOf(name, { stock: true, sudo: { all: true, commands: [], keep: [] } }));
+	// A box snapshot saved before: agentrun-dial, the launcher and the grant.
+	const saveBox = (name) => snapshots.set(name, snapshotOf(name, { box: true, sudo: sudoOf(BOX_FILES), files: BOX_FILES }));
+	for (const name of saved) saveBox(name);
 
 	const add = ({ name, metadata = {}, state = "running", from = "base", vcpu = 2, memoryMib = 4096 } = {}) => {
 		const n = ++next;
@@ -77,7 +116,7 @@ export function fakeMaritime({ pageSize = 2, startReads = 1, start = () => undef
 			pausedReason: null,
 		};
 		const source = snapshots.get(from);
-		sandboxes.set(id, { sandbox, reads: 0, body: undefined, box: source?.box ?? false, sudo: source?.sudo ?? "none" });
+		sandboxes.set(id, { sandbox, reads: 0, body: undefined, box: source?.box ?? false, sudo: source?.sudo ?? null, files: { ...(source?.files ?? {}) } });
 		return sandbox;
 	};
 
@@ -107,17 +146,20 @@ export function fakeMaritime({ pageSize = 2, startReads = 1, start = () => undef
 
 	/**
 	 * What a command does in its VM, as `user` (uid 1000): `sudo -n` first makes it root where the VM's sudo lets `user`
-	 * in, and keeps its env only where the grant says so. agentrun-dial runs, or exits as it would; running install.sh
-	 * (sh or bash on it, not a write to it) makes the VM a box, or apt refuses; anything else exits 0.
+	 * run that command, and keeps of its env only the names the grant keeps; a command sudo runs that is a file written
+	 * as root runs that file's body. agentrun-dial runs, or exits as it would; running install.sh (sh or bash on it, not
+	 * a write to it) makes the VM a box, or apt refuses; anything else exits 0.
 	 */
 	const runIn = async (one, command) => {
 		const argv = Array.isArray(command.cmd) ? command.cmd : ["sh", "-c", String(command.cmd)];
 		const sudo = argv[0] === "sudo";
-		if (sudo && one.sudo === "none") return exited(command, 127, { stderr: "sudo: not found\n" });
-		if (sudo && argv[1] !== "-n") return exited(command, 1, { stderr: "sudo: a password is required\n" });
+		const asRoot = argv.slice(2);
+		if (sudo && one.sudo === null) return exited(command, 127, { stderr: "sudo: not found\n" });
+		if (sudo && (argv[1] !== "-n" || !(one.sudo.all || (asRoot.length === 1 && one.sudo.commands.includes(asRoot[0]))))) return exited(command, 1, { stderr: "sudo: a password is required\n" });
 		command.uid = sudo ? 0 : DATA_PLANE_UID;
-		if (sudo && one.sudo === "reset") command.env = {};
-		const line = lineOf(sudo ? argv.slice(2) : argv);
+		if (sudo) command.env = Object.fromEntries(Object.entries(command.env).filter(([name]) => one.sudo.keep.includes(name)));
+		const script = sudo && asRoot.length === 1 ? one.files[asRoot[0]] : undefined;
+		const line = script !== undefined ? script.replace(/^#!.*\n/, "") : lineOf(sudo ? asRoot : argv);
 		if (/\/usr\/local\/bin\/agentrun-dial/.test(line) && command.background) {
 			if (!one.box) return exited(command, 127, { stderr: "sh: 1: exec: /usr/local/bin/agentrun-dial: not found\n" });
 			if (command.env.AGENTRUN_ATTACH_URL === undefined) return exited(command, 2, { stderr: "agentrun-dial: AGENTRUN_ATTACH_URL is not set; the provider's create sets it\n" });
@@ -130,8 +172,11 @@ export function fakeMaritime({ pageSize = 2, startReads = 1, start = () => undef
 			const failed = install(one.sandbox, command);
 			if (failed !== undefined) return exited(command, failed.exitCode, failed);
 			one.box = true;
-			// install.sh's last step purges sudo; the grant after it brings sudo back for `user`, the boot env kept.
-			one.sudo = line.includes(GRANT_FILE) ? "keep" : "none";
+			// install.sh's last step purges sudo and every sudoers file; a line that installs sudo again after it gets the
+			// rules of the sudoers files it wrote.
+			for (const path of Object.keys(one.files)) if (path.startsWith("/etc/sudoers.d/")) delete one.files[path];
+			Object.assign(one.files, writtenBy(line));
+			one.sudo = /apt-get install [^&;]* sudo\b/.test(line) ? sudoOf(one.files) : null;
 			return exited(command, 0, { stdout: "archil 0.10.1\n" });
 		}
 		return exited(command, 0);
@@ -215,7 +260,7 @@ export function fakeMaritime({ pageSize = 2, startReads = 1, start = () => undef
 			if (one === undefined) return refuse(404, "sandbox_not_found", "Sandbox not found");
 			if (one.sandbox.state !== "running") return refuse(409, "invalid_state", `The sandbox is ${one.sandbox.state}`);
 			if (snapshots.has(body?.name)) return refuse(409, "snapshot_exists", "A snapshot with this name exists");
-			const made = snapshotOf(body.name, { box: one.box, sudo: one.sudo, sourceSandboxId: one.sandbox.id, resources: one.sandbox.resources });
+			const made = snapshotOf(body.name, { box: one.box, sudo: one.sudo, files: { ...one.files }, sourceSandboxId: one.sandbox.id, resources: one.sandbox.resources });
 			snapshots.set(body.name, made);
 			return json(201, made.snapshot);
 		}
@@ -242,6 +287,8 @@ export function fakeMaritime({ pageSize = 2, startReads = 1, start = () => undef
 		commands,
 		snapshots,
 		add,
+		/** A box snapshot another build saved, as `saved` holds one. */
+		saveBox,
 		/** A VM Maritime ends itself (its time limit, say), as a DELETE ends one: its running commands killed. */
 		end: (id, reason = "time_limit") => end(sandboxes.get(id), reason),
 		/** The VMs not ended. */
