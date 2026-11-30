@@ -7,6 +7,8 @@ import type { PurgeKept, Store } from "../store/store.js";
 import { bookedDecisionsOf, bookedListSpend, bookedSpend, cliModelWorked, type CostBasis, costBasisOf, costIsBooked } from "../runner/metrics.js";
 import { booksDecisions, decisionsOverStore, parallelChargedDecisions } from "./decisions.js";
 import { isCliRecord, runEntries, withPaidCosts } from "./journal.js";
+import { launchOf } from "../handed-values.js";
+import { hasExternalModelPayment } from "../harness-credential.js";
 
 /** A CLI run whose model answered or called a tool with no model request booked (metrics.ts cliModelWorked): what it
  *  spent no booking read, so its spend is unknown. */
@@ -27,7 +29,7 @@ export async function spentOverStore(store: Store, runId: string, context: Conte
     const kept = await purgeKept(store, runId);
     if (kept) return kept.spend.usd;
   }
-  return spentOf(entries);
+  return spentOf(entries, hasExternalModelPayment(await launchOf(store, runId)));
 }
 
 /** What a run has spent (spentOverStore) and how its model requests were priced so far (metrics.ts costBasisOf), from one
@@ -39,16 +41,16 @@ export async function spendOverStore(store: Store, runId: string, context: Conte
     if (kept) return { usd: kept.spend.usd, basis: kept.spend.basis as CostBasis | undefined };
   }
   const model = bookedSpend(entries, "model");
-  return { usd: spentOf(entries), basis: model.requests > 0 ? costBasisOf(model) : undefined };
+  return { usd: spentOf(entries, hasExternalModelPayment(await launchOf(store, runId))), basis: model.requests > 0 ? costBasisOf(model) : undefined };
 }
 
 /** spentOverStore over a run's journal `entries`. */
-function spentOf(entries: Awaited<ReturnType<typeof runEntries>>): number | null {
+function spentOf(entries: Awaited<ReturnType<typeof runEntries>>, externalModel = false): number | null {
   // A run whose record carries no cost of its own (a CLI harness's, a workflow's) reads what its sessions booked for the
   // requests that answered (metrics.ts bookedListSpend), its record's answers reading $0: 0 before any request, an
   // unknown booked spend unknown (null). A request still out is held, not spent: its hold never shows as spend.
   // A CLI run whose model worked with no request booked (its requests went past its model proxy) reads unknown, never $0.
-  if (costIsBooked(entries, isCliRecord(entries))) return unbookedCli(entries) ? null : bookedListSpend(entries);
+  if (costIsBooked(entries, isCliRecord(entries))) return !externalModel && unbookedCli(entries) ? null : bookedListSpend(entries);
   // A pi run's paid tool calls (a browser's time, a search, a monid call) are booked on the run's one ledger, not its root:
   // folded back as the charges the file-backed root held (withPaidCosts), as metersOverStore reads them, so a live run's
   // listed spend counts them.

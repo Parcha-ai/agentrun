@@ -31,7 +31,8 @@ import type { SkillCheck } from "./skills.js";
 import type { RunnerHarness } from "./runner/adapters/index.js";
 import { PLAN_PROVIDER, signedIn } from "./chatgpt-plan.js";
 import { loadRecipe, resolveRecipe } from "./harness-recipe.js";
-import { recipeServerEntry } from "./harness-recipe-entry.js";
+import { recipeKeyOnlyEntry, recipeServerEntry } from "./harness-recipe-entry.js";
+import { NATIVE_HARNESS_INSTALL_ENV, publicRecipeDefinition, publicRecipeInstallOf } from "./harness-recipe-public.js";
 import { SOURCE_CODEX_THINKING } from "./native/source-codex-config.js";
 
 /** A module of entries a test merges over the built-in ones (HarnessTableModule), by absolute path. */
@@ -680,10 +681,12 @@ export const harnessRecipesEnv = (files: readonly string[], data: string, { sign
  *  is (grep pins claude-agent). Loaded once per setting. */
 export function harnessTable(env: NodeJS.ProcessEnv): Readonly<Record<string, HarnessEntry>> {
   const path = env.NODE_TEST_CONTEXT ? env[HARNESS_TABLE_ENV] : undefined;
+  const publicInstall = env[NATIVE_HARNESS_INSTALL_ENV] === undefined ? undefined : publicRecipeInstallOf(JSON.parse(env[NATIVE_HARNESS_INSTALL_ENV]!));
+  if (publicInstall && (path || env[HARNESS_MODULES_ENV] || env[HARNESS_RECIPES_ENV])) throw new Error("A delegated public installation cannot load owner harness modules or recipes.");
   const modules = modulesOf(env);
   const recipes = recipesOf(env);
-  if (!path && !modules.length && !recipes) return BUILTIN;
-  const key = JSON.stringify([path ?? null, modules, recipes ?? null]);
+  if (!path && !modules.length && !recipes && !publicInstall) return BUILTIN;
+  const key = JSON.stringify([path ?? null, modules, recipes ?? null, publicInstall ?? null]);
   let table = loaded.get(key);
   if (!table) {
     const built: Record<string, HarnessEntry> = { ...BUILTIN };
@@ -710,6 +713,12 @@ export function harnessTable(env: NodeJS.ProcessEnv): Readonly<Record<string, Ha
       if (Object.hasOwn(built, entry.id)) throw new Error(`harness recipe ${file} names ${entry.id}, which a harness module or another recipe already adds`);
       built[entry.id] = entry;
       const { recipe, sha256 } = loadedFile;
+      madeByRecipe.set(entry, { billing: recipe.model.billing, label: recipe.label, keys: Object.freeze([...recipe.keys]), digest: sha256, loaded: loadedFile, data: recipes!.data });
+    }
+    if (publicInstall) {
+      const entry = recipeKeyOnlyEntry(publicInstall);
+      const { loaded: { recipe, sha256 } } = publicRecipeDefinition(publicInstall);
+      built[entry.id] = entry;
       madeByRecipe.set(entry, { billing: recipe.model.billing, label: recipe.label, keys: Object.freeze([...recipe.keys]), digest: sha256 });
     }
     table = Object.freeze(built);
@@ -720,8 +729,15 @@ export function harnessTable(env: NodeJS.ProcessEnv): Readonly<Record<string, Ha
 
 /** What harnessTable kept of each entry it made from a recipe (HARNESS_RECIPES_ENV): its billing, its label, the names
  *  of the keys it runs on (recipe.keys) and the sha256 of its file as loaded. */
-type RecipeMade = { readonly billing: "proxy" | "plan"; readonly label: string; readonly keys: readonly string[]; readonly digest: string };
+type RecipeMade = { readonly billing: "proxy" | "plan"; readonly label: string; readonly keys: readonly string[]; readonly digest: string; readonly loaded?: ReturnType<typeof loadRecipe>; readonly data?: string };
 const madeByRecipe = new WeakMap<HarnessEntry, RecipeMade>();
+
+/** The exact recipe bytes that built the host's entry, never a caller-selected file. */
+export const recipeDefinitionOf = (env: NodeJS.ProcessEnv, id: string): { readonly loaded: ReturnType<typeof loadRecipe>; readonly data: string } | undefined => {
+  const table = harnessTable(env), entry = Object.hasOwn(table, id) ? table[id] : undefined;
+  const made = entry && madeByRecipe.get(entry);
+  return made?.loaded && made.data !== undefined ? { loaded: made.loaded, data: made.data } : undefined;
+};
 
 /** How `id` on `env`'s table is billed when it is a recipe's harness, else undefined. A recipe's install, its check's
  *  note and its owner's sign-in are the server user's alone (0700 and 0600 under `<data>/harnesses`), so its runs run as
@@ -799,7 +815,7 @@ export const builtinHarness = (id: string | undefined): HarnessEntry | undefined
  *  table's. What a run weighs and whether one fits (host.ts, runner/memory-claim.ts) read it, so a test's stand-in admits
  *  as the built-in harness it stands in for, and a module's harness as its entry declares. */
 export const ownerTable = (env: NodeJS.ProcessEnv): Readonly<Record<string, HarnessEntry>> =>
-  harnessTable({ ...(env[HARNESS_MODULES_ENV] ? { [HARNESS_MODULES_ENV]: env[HARNESS_MODULES_ENV] } : {}), ...(env[HARNESS_RECIPES_ENV] ? { [HARNESS_RECIPES_ENV]: env[HARNESS_RECIPES_ENV] } : {}) });
+  harnessTable({ ...(env[NATIVE_HARNESS_INSTALL_ENV] ? { [NATIVE_HARNESS_INSTALL_ENV]: env[NATIVE_HARNESS_INSTALL_ENV] } : {}), ...(env[HARNESS_MODULES_ENV] ? { [HARNESS_MODULES_ENV]: env[HARNESS_MODULES_ENV] } : {}), ...(env[HARNESS_RECIPES_ENV] ? { [HARNESS_RECIPES_ENV]: env[HARNESS_RECIPES_ENV] } : {}) });
 
 /** The entry of harness `id` (none: the default, pi) on the owner's table (ownerTable); undefined for one it has not. */
 export const ownerHarness = (env: NodeJS.ProcessEnv, id: string | undefined): HarnessEntry | undefined => {

@@ -7,6 +7,7 @@
 // one runner never see each other's keys: each claim reads its own, into its own environment. (MCP credentials are the
 // other per-claim secret; they come through mcp-claim.ts, which already opens them from the store under the claim.)
 import { decisionKeysFor, decisionsUseGatewayKey, JEV_GATEWAY_KEY_ENV, JEV_KEY_ENV, JEV_OPENROUTER_KEY_ENV, PARALLEL_KEY_ENV, providersNamed } from "../decisions.js";
+import { NATIVE_CREDENTIAL_KEYS } from "../harness-credential.js";
 import type { LearnedWorkflow } from "../learning.js";
 import { FAUX_ENV, FAUX_PROVIDER, GATEWAY_KEY_ENV, hostModel, modelKeys, PROVIDER_KEYS, type Tier, tierModelOf, TIERS, workflowNodes } from "../model.js";
 import { readLaunchBody, type RunLaunch } from "../run-launch.js";
@@ -77,7 +78,7 @@ type RunModelKeyReader = { launch(runId: string): Promise<{ readonly sealed: Uin
  *  a model key's name, TypeSafe's (key-words.ts; model.ts PROVIDER_KEYS typesafe), is a decision key (secrets.ts
  *  DECISION_KEYS): keysFor never names one, so the model key filter below never sees it, and decisionKeysFor lays it
  *  apart, as it lays OpenRouter's for a decision node that runs on it. */
-export async function claimSecrets(deps: ClaimSecretsDeps & PlanHandBack & { readonly redact: HeldRedact }, revision: Revision, launch: Pick<RunLaunch, "plane" | "model" | "hold">, runId?: string): Promise<NodeJS.ProcessEnv> {
+export async function claimSecrets(deps: ClaimSecretsDeps & PlanHandBack & { readonly redact: HeldRedact }, revision: Revision, launch: Pick<RunLaunch, "plane" | "model" | "hold" | "harnessCredential">, runId?: string): Promise<NodeJS.ProcessEnv> {
   const base = withoutSecrets(deps.env ?? {});
   const needs = await needsOf(revision);
   const keyless = sendsNoModelKey(launch, deps.env ?? {});
@@ -130,8 +131,9 @@ export async function claimSecrets(deps: ClaimSecretsDeps & PlanHandBack & { rea
   // proxy sends (chatgpt-plan.ts), never put on the environment its tools run under (a symbol no spawn copies). Only for
   // a run that can reach a plan model: one pinned to a key's model (and its tiers on keys) never holds the sign-in, which
   // renews and spends the person's plan for any process that holds it.
+  if (launch.harnessCredential) for (const name of [...Object.values(NATIVE_CREDENTIAL_KEYS), "GEMINI_API_KEY"]) delete env[name];
   // With the loop's handBack, a renewal refused because the runner is closing hands the run back (handingBack).
-  const plan = keyless ? undefined : backed(await planReaderOf(deps.store, deps.sealKey), deps);
+  const plan = keyless || launch.harnessCredential ? undefined : backed(await planReaderOf(deps.store, deps.sealKey), deps);
   return plan && reachesPlan(withPlan({ ...working }, plan), scoped, revision) ? withPlan(env, plan) : env;
 }
 

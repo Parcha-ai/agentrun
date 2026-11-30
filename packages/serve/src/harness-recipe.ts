@@ -479,12 +479,14 @@ export function recipeInstall(data: string, recipe: Recipe, file: string, env: N
  *  The tree digest holds a link by its target's name, never the file it leads to, so a folder with a link out of it
  *  (linkOutOf: the executable behind a linked folder, code it loads from elsewhere) is refused: those bytes would be
  *  checked by nothing. */
-export async function installHolds(install: RecipeInstall): Promise<InstallRefusal | undefined> {
+export async function installHolds(install: RecipeInstall, options: { readonly fresh?: boolean } = {}): Promise<InstallRefusal | undefined> {
   const acp = acpPackage();
   if (!acp) return { code: "HARNESS_NOT_INSTALLED", message: `the ACP adapter (${ACP_PACKAGE}) is not installed beside this server` };
   const outward = await linkOutOf(install.dir).catch(() => "(unreadable)");
   if (outward !== undefined) return { code: ARCHIVE_CODES.binary, message: `${install.dir} holds a link that leads outside it (${outward}), so the digest of its files does not hold what it leads to. Install it again with: ${install.line}` };
-  const found = await acp.treeDigest(install.dir).catch(() => undefined);
+  const digest = options.fresh ? acp.treeDigestFresh : acp.treeDigest;
+  if (!digest) return { code: "HARNESS_NOT_INSTALLED", message: `the ACP adapter (${ACP_PACKAGE}) must support fresh installation verification` };
+  const found = await digest(install.dir).catch(() => undefined);
   if (found === install.tree.sha256) return undefined;
   return { code: ARCHIVE_CODES.binary, message: `${install.dir} has the tree sha256 ${found ?? "(unreadable)"}, and ${install.tree.by === "recipe" ? "the recipe pins" : "its first install recorded"} ${install.tree.sha256}. Install it again with: ${install.line}` };
 }

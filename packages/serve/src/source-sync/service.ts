@@ -18,8 +18,11 @@ import { projectReviewStatus, type ProjectReviewStatus } from "./project-review.
 import { unresolvedProjects, type ProjectIssue } from "./checkpoint-gate.js";
 import { withSourceIO } from "./io.js";
 
+import type { HarnessCredentialStatus } from "../harness-credential.js";
+
 export const SOURCE_BODY_BYTES = 128 * 1024 * 1024;
 export interface SourceStatus {
+  readonly harness_credential?: HarnessCredentialStatus;
   readonly project_review?: ProjectReviewStatus;
   readonly enabled: boolean;
   readonly moved: boolean;

@@ -2,7 +2,8 @@
 import assert from "node:assert/strict";
 import { spawn, spawnSync } from "node:child_process";
 import { createHash, randomBytes, randomUUID } from "node:crypto";
-import { chmodSync, existsSync, mkdirSync, readdirSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
+import fs, { chmodSync, existsSync, mkdirSync, readdirSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
+import { syncBuiltinESMExports } from "node:module";
 import { request as httpRequest } from "node:http";
 import { join } from "node:path";
 import { test } from "node:test";
@@ -109,7 +110,13 @@ function cli(args, env = cliEnv()) {
 /** The check of `file` on `data`, its report read back (`written`: the file as it is on disk). */
 async function check(t, file, data, env = cliEnv(), extra = []) {
   const report = join(await scratch(t), "report.json");
-  const run = await cli(["check-harness", "--recipe", file, "--data", data, "--model", MODEL, "--report", report, ...extra], env);
+  let model = ["--model", MODEL];
+  try {
+    if (JSON.parse(readFileSync(file, "utf8")).model?.billing === "plan") model = [];
+  } catch {
+    // Invalid recipes reach the CLI's own refusal path.
+  }
+  const run = await cli(["check-harness", "--recipe", file, "--data", data, ...model, "--report", report, ...extra], env);
   const written = existsSync(report) ? readFileSync(report, "utf8") : undefined;
   return { ...run, written, report: written === undefined ? undefined : JSON.parse(written) };
 }
@@ -485,12 +492,12 @@ test("a link out of the install folder is refused: the tree digest holds a link,
 
 /** The stand-in agent installed from `recipe` (or `recipe(origin)`) into a fresh data directory, and a scripted origin
  *  for its model (`step`'s answers, checkStep's by default). */
-async function installed(t, recipe, step = checkStep) {
+async function installed(t, recipe, step = checkStep, script = "") {
   const origin = await fakeAnthropic({ step });
   t.after(() => origin.close());
   if (typeof recipe === "function") recipe = recipe(origin);
   const data = join(await scratch(t), "agents");
-  const built = await release(t);
+  const built = await release(t, script);
   const file = await recipeFile(t, { ...recipe, release: { ...recipe.release, archives: { [PLATFORM]: { ...recipe.release.archives[PLATFORM], sha256: built.archiveSha } } } });
   await installRecipe(loadRecipe(file).recipe, file, data, { fetch: servedFetch(built.bytes) });
   return { data, file, origin, env: cliEnv({ ANTHROPIC_BASE_URL: origin.url, ANTHROPIC_API_KEY: "fake-test-key" }) };
@@ -727,6 +734,48 @@ test("harness-check passes a plan-billed agent that reaches its vendor through H
   assert.match(`${missing.stdout}\n${JSON.stringify(missing.report)}`, /ACP_KEY_MISSING: [^"\n]*MODEL_AGENT_API_KEY/);
   assert.equal(keyless.origin.messages().length, 0);
 });
+
+test("a native credential check uses the saved model exactly and reports the vendor bill as unknown", { skip: linux, timeout: 60_000 }, async (t) => {
+  const { harnessCheck } = await import("../dist/harness-check.js");
+  const { data, file, origin } = await installed(t, (origin) => recipeOf(undefined, {
+    ...TIED, keys: ["MODEL_AGENT_API_KEY"],
+    env: { MODEL_AGENT_MODE: "plan", MODEL_AGENT_VENDOR: new URL(origin.url).host, MODEL_AGENT_MODELS: "default-model,selected-model" },
+    model: { billing: "plan", id: "default-model", maxTurns: 8, maxToolCalls: 8, hosts: [new URL(origin.url).host] },
+  }));
+  const env = cliEnv();
+  Object.defineProperty(env, "MODEL_AGENT_API_KEY", { value: "fake-scoped-model-key", enumerable: false });
+  const report = await harnessCheck({ recipe: file, data, model: "model-agent/selected-model", env });
+  assert.equal(report.ok, true, JSON.stringify(report));
+  assert.deepEqual([...new Set(origin.messages().map((request) => request.body.model))], ["selected-model"]);
+  assert.equal(report.spendUsd, null);
+  const before = origin.messages().length;
+  const refused = await harnessCheck({ recipe: file, data, model: "another-provider/selected-model", env });
+  assert.equal(refused.ok, false);
+  assert.equal(refused.refused?.code, "HARNESS_CHECK_MODEL");
+  assert.equal(origin.messages().length, before, "a mismatched model makes no provider request");
+});
+
+for (const abortAt of ["before-start", "first-request"]) {
+  test(`a native credential check aborted at ${abortAt} drains its child and grants no installation attestation`, { skip: linux, timeout: 60_000 }, async (t) => {
+    const { harnessCheck } = await import("../dist/harness-check.js");
+    const stopped = new AbortController();
+    const pidFile = join(await scratch(t), "child.pid");
+    const { data, file, origin } = await installed(t, (origin) => recipeOf(undefined, {
+      ...TIED, keys: ["MODEL_AGENT_API_KEY"],
+      env: { MODEL_AGENT_MODE: "plan", MODEL_AGENT_VENDOR: new URL(origin.url).host, MODEL_AGENT_MODEL: "vendor-model" },
+      model: { billing: "plan", maxTurns: 8, maxToolCalls: 8, hosts: [new URL(origin.url).host] },
+    }), (body) => { stopped.abort(new Error("credential generation revoked")); return checkStep(body); }, `echo $$ > '${pidFile}'\n`);
+    if (abortAt === "before-start") stopped.abort(new Error("credential generation revoked"));
+    const report = await harnessCheck({ recipe: file, data, env: cliEnv({ MODEL_AGENT_API_KEY: "fake-test-key" }), signal: stopped.signal, turnMs: 2_000 });
+    assert.equal(report.ok, false, JSON.stringify(report));
+    assert.equal(existsSync(checkedNoteOf(data, "model-agent")), false);
+    assert.equal(origin.messages().length, abortAt === "before-start" ? 0 : 1);
+    if (existsSync(pidFile)) {
+      const pid = Number(readFileSync(pidFile, "utf8"));
+      assert.throws(() => process.kill(pid, 0), { code: "ESRCH" }, "no child survives the verification result");
+    }
+  });
+}
 
 test("harness-check cuts the recipe's key from its report and its output: an agent that prints its key on stderr as it dies", { skip: linux, timeout: 120_000 }, async (t) => {
   // A fake literal, long enough to be cut (MIN_SECRET): never a real key.
@@ -1276,7 +1325,7 @@ test("a runner takes --harness-recipe as a server does, and the recipes a start 
   assert.deepEqual(harnessRecipesOf(["/data/a.json"], { [HARNESS_RECIPES_SETTING]: "/data/c.json" }), ["/data/a.json"]);
   assert.deepEqual(harnessRecipesOf([], { [HARNESS_RECIPES_SETTING]: "/data/c.json, /data/d.json" }), ["/data/c.json", "/data/d.json"]);
   // What a start hands its table (AGENTRUN_HARNESS_RECIPES) is the server's own: cut from every run's environment.
-  const named = { [HARNESS_RECIPES_ENV]: JSON.stringify({ data: "/data/agents", files: ["/data/a.json"] }), KEEP: "1" };
+  const named = { [HARNESS_RECIPES_ENV]: JSON.stringify({ data: "/data/agents", files: ["/data/a.json"] }), AGENTRUN_NATIVE_HARNESS_INSTALL: '{"directory":"/operator-chosen"}', KEEP: "1" };
   assert.deepEqual(Object.keys(withoutFaux(named)), ["KEEP"]);
   assert.deepEqual(Object.keys(main.besideRunEnv(named, {})), ["KEEP"]);
   // And a malformed one is refused in words, never half read.
@@ -1968,4 +2017,108 @@ test("a run's process on its owner's sign-in, its run stopped while queued: a tr
   } finally {
     await runner();
   }
+});
+
+
+test("a delegated key-only recipe builds its child entry without private install records or an owner sign-in", async (t) => {
+  const { resolveRecipe, releaseFor } = await import("../dist/harness-recipe.js");
+  const { harnessOf, ownerHarness, recipeDefinitionOf } = await import("../dist/harness-table.js");
+  const { treeDigest } = await import("@parcha/agentrun-harness-acp");
+  const loaded = loadRecipe(resolveRecipe("antigravity").file);
+  const dir = await scratch(t), release = releaseFor(loaded.recipe, PLATFORM);
+  const binary = join(dir, release.cmd);
+  writeFileSync(binary, "#!/bin/sh\nexit 1\n", { mode: 0o555 });
+  const descriptor = { version: 1, runtime: "antigravity", recipe_sha256: loaded.sha256, tree_sha256: await treeDigest(dir), platform: PLATFORM, directory: dir };
+  const env = { AGENTRUN_NATIVE_HARNESS_INSTALL: JSON.stringify(descriptor) };
+  const entry = harnessOf(env, "antigravity");
+  assert.ok(entry?.adapter, "the delegated child resolves the authenticated public install without private recipe paths");
+  assert.equal(ownerHarness(env, "antigravity"), entry, "native model and tool facts resolve the same public entry");
+  assert.equal(recipeDefinitionOf(env, "antigravity"), undefined, "a public install exposes no owner data-directory definition");
+  const needs = { model: { provider: "antigravity", modelId: "default" }, models: { getModel: () => undefined } };
+  await assert.rejects(entry.adapter(env, needs), /credential|key/i, "an ambient or owner sign-in cannot replace the delegated key");
+  const keyed = { ...env };
+  await assert.rejects(entry.adapter({ ...env, ANTIGRAVITY_GEMINI_API_KEY: "YOUR_AMBIENT_KEY" }, needs), /credential|key/i);
+  layHarnessKeys(keyed, { ANTIGRAVITY_GEMINI_API_KEY: "YOUR_NATIVE_PROVIDER_KEY" });
+  const adapter = await entry.adapter(keyed, needs);
+  assert.ok(adapter, "the exact public install builds on the explicitly laid key");
+  const ran = join(await scratch(t), "native-started");
+  chmodSync(binary, 0o755);
+  writeFileSync(binary, `#!/bin/sh\ntouch '${ran}'\nexit 2\n`);
+  await assert.rejects(entry.adapter(keyed, needs), /HARNESS_BINARY_MISMATCH|tree|install/i, "a changed public tree cannot build another native adapter");
+  const { memorySessionStore } = await import("@parcha/agentrun-kernel/testing");
+  const sessions = memorySessionStore();
+  const session = await adapter.open({ key: "s1", label: "root", system: [], tools: [], context: "fresh" }, {
+    dir: await scratch(t), writer: await sessions.open("s1"), models: { beforeRequest: async () => ({ turn: 0 }), afterRequest: async () => {} },
+    signal: new AbortController().signal, onEvent: () => {},
+  });
+  t.after(() => session.close());
+  await session.send("Inspect nothing.");
+  const end = await session.turnEnd();
+  assert.equal(end.status, "failed");
+  assert.match(end.error ?? "", /HARNESS_BINARY_MISMATCH|install/i);
+  assert.equal(existsSync(ran), false, "a swap after adapter construction is refused before the native process starts");
+  for (const extra of [
+    { AGENTRUN_HARNESS_RECIPES: JSON.stringify({ data: "/private-owner", files: ["/private-owner/recipe.json"], signIn: true }) },
+    { AGENTRUN_HARNESS_MODULES: JSON.stringify(["/private-owner/module.mjs"]) },
+  ]) assert.throws(() => harnessOf({ ...env, ...extra }, "antigravity"), /public|delegated|isolated/i, "private recipe/module paths are refused without loading them");
+});
+
+
+test("public recipe materialization copies only the verified vendor tree and refuses corrupt reuse or an escaping link", async (t) => {
+  const { materializeKeyOnlyRecipeInstall, publicRecipeInstallOf, verifyPublicRecipeInstall } = await import("../dist/harness-recipe-public.js");
+  const { resolveRecipe, releaseFor } = await import("../dist/harness-recipe.js");
+  const { treeDigest } = await import("@parcha/agentrun-harness-acp");
+  const { symlink, chmod, rm } = await import("node:fs/promises");
+  const data = await scratch(t), privateData = join(data, "private-owner"), sourceDir = join(privateData, "antigravity");
+  mkdirSync(sourceDir, { recursive: true, mode: 0o700 });
+  const loaded = loadRecipe(resolveRecipe("antigravity").file), release = releaseFor(loaded.recipe, PLATFORM);
+  const binary = join(sourceDir, release.cmd);
+  writeFileSync(binary, "#!/bin/sh\nexit 1\n", { mode: 0o700 });
+  writeFileSync(join(privateData, "antigravity.checked"), "private-check", { mode: 0o600 });
+  mkdirSync(join(privateData, "antigravity.sign-in"), { mode: 0o700 });
+  writeFileSync(join(privateData, "antigravity.sign-in", "token"), "fixture-private-sign-in", { mode: 0o600 });
+  const install = { platform: PLATFORM, release, binary, dir: sourceDir, line: "fixture", tree: { sha256: await treeDigest(sourceDir), by: "first-seen" } };
+  const source = { loaded, install };
+  mkdirSync(join(data, "harness-public"), { mode: 0o700 });
+  const [one, two] = await Promise.all([materializeKeyOnlyRecipeInstall(data, source), materializeKeyOnlyRecipeInstall(data, source)]);
+  assert.deepEqual(one, two, "concurrent claims publish one immutable tree");
+  assert.notEqual(one.directory, sourceDir);
+  assert.equal(statSync(join(data, "harness-public")).mode & 0o777, 0o755, "a private umask cannot leave the public cache inaccessible to slot users");
+  assert.deepEqual(readdirSync(one.directory), ["antigravity"]);
+  assert.equal(readFileSync(join(one.directory, release.cmd), "utf8"), readFileSync(binary, "utf8"));
+  assert.equal(statSync(join(one.directory, release.cmd)).mode & 0o777, 0o555);
+  assert.equal(statSync(sourceDir).mode & 0o777, 0o700, "the owner's private installation is unchanged");
+  assert.equal(statSync(join(privateData, "antigravity.checked")).mode & 0o777, 0o600);
+  assert.equal(JSON.stringify(one).includes(privateData), false, "the child receives no private record or sign-in path");
+  assert.deepEqual(readdirSync(join(one.directory, "..")).filter((name) => name.startsWith(".install-")), [], "both staging trees are retired");
+  await chmod(privateData, 0o000);
+  t.after(() => chmod(privateData, 0o700).catch(() => {}));
+  await verifyPublicRecipeInstall(one);
+  await chmod(privateData, 0o700);
+  for (const bad of [{ ...one, recipe_sha256: "0".repeat(64) }, { ...one, runtime: "other" }, { ...one, directory: "relative" }, { ...one, signIn: privateData }]) {
+    assert.throws(() => publicRecipeInstallOf(bad), /invalid|changed/);
+  }
+  const copiedBinary = join(one.directory, release.cmd);
+  await chmod(copiedBinary, 0o777);
+  await assert.rejects(verifyPublicRecipeInstall(one), /invalid|changed/, "shared writable modes are not hidden by a byte-only tree digest");
+  await chmod(copiedBinary, 0o755);
+  await verifyPublicRecipeInstall(one);
+  const originalStat = fs.statSync, unchangedIdentity = originalStat(copiedBinary, { bigint: true });
+  // A same-size write can share both filesystem timestamps with the previous check.
+  const stat = t.mock.method(fs, "statSync", (path, options) => path === copiedBinary && options?.bigint
+    ? unchangedIdentity : originalStat(path, options));
+  syncBuiltinESMExports();
+  try {
+    writeFileSync(copiedBinary, "#!/bin/sh\nexit 2\n");
+    await assert.rejects(materializeKeyOnlyRecipeInstall(data, source), /changed/, "a corrupt public cache is refused, never replaced under another claim");
+  } finally {
+    stat.mock.restore();
+    syncBuiltinESMExports();
+  }
+  const otherData = await scratch(t);
+  await symlink(join(privateData, "antigravity.sign-in", "token"), join(sourceDir, "outside"));
+  const linked = { ...source, install: { ...install, tree: { ...install.tree, sha256: await treeDigest(sourceDir) } } };
+  await assert.rejects(materializeKeyOnlyRecipeInstall(otherData, linked), /invalid|changed/);
+  assert.deepEqual(readdirSync(otherData), [], "no public copy is made for an escaping source link");
+  await rm(join(sourceDir, "outside"));
 });

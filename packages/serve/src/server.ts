@@ -5,6 +5,13 @@ import { prepareProjectSkillEdit } from "./source-sync/skill-edits.js";
 import { sourceSyncOf } from "./source-sync/types.js";
 import { assertSourceDeployed, SOURCE_DEPLOYMENT_CAPABILITY } from "./source-sync/deployment.js";
 import { guardedToolSelection, readToolSelection, saveToolSelection, sourceNativeExclusionChoice, sourceToolSelectionChoice } from "./source-sync/tool-selection.js";
+import { HOST_HARNESS_CREDENTIALS_ENV, NativeHarnessCredentials, harnessCredentialMutation, harnessCredentialReference, harnessAccountBindingMutation, type HarnessCredentialReference } from "./harness-credential.js";
+import { NativeProviderAccounts, nativeAccountMutation, nativeScope, nativeAccountConflict } from "./native-provider-accounts.js";
+import { NativeProviderVerifications, nativeAccountVerificationMutation } from "./native-provider-verification.js";
+import { nativeCredentialInstallation } from "./harness-credential-install.js";
+import { sourceCredentialContext, sourceCredentialModel } from "./source-sync/harness-credential.js";
+import { NativeCredentialVerifications, NativeCredentialWorkers, harnessVerificationMutation, nativeCredentialVerified, runNativeCredentialVerification } from "./harness-credential-verification.js";
+import { harnessCheck } from "./harness-check.js";
 import { validateSourceToolSelection } from "./source-sync/destination.js";
 import { sourceService, SOURCE_BODY_BYTES } from "./source-sync/service.js";
 import { destinationPreparation, bindSourceTool } from "./source-sync/destination.js";
@@ -44,7 +51,7 @@ import { API_ONLY_ROUTES, WORKSPACE_ROUTES, apiOnlyMcpPreview, apiOnlyMcpSave, a
 import { triggersInWorkspace } from "./trigger-scope.js";
 import { inWorkspace, outOfScope, outsideWorkspace, scopedSettings, scopedSlot, slotPath, WORKSPACE, WORKSPACE_HEADER, WORKSPACE_NAME, WORKSPACE_NO_GITHUB, WORKSPACE_TOKENS_ENV, workspaceNow, workspaceTokensFrom } from "./workspace-scope.js";
 import { mcpRowKey, mcpRowWorkspace, mcpView, requestNames } from "./mcp-workspace.js";
-import { API_ONLY_ENV, HOST_APPROVALS_ENV, API_ONLY_MCP_ORIGINS_ENV, apiOnlyMcpOriginsFrom, RUN_KEYS_ENV } from "./env-switch.js";
+import { API_ONLY_ENV, API_ONLY_MCP_ORIGINS_ENV, apiOnlyMcpOriginsFrom, HOST_APPROVALS_ENV, RUN_KEYS_ENV, switchFrom } from "./env-switch.js";
 import { pricesInForce } from "./prices.js";
 import { composioOutsideNamespaceServers, holdApiOnlyMcpOrigins, offApiOnlyMcpOrigins, offApiOnlyMcpServers } from "./mcp-api-only-origins.js";
 import { declaredKeys, keysOwed, keysOwedRefusal, type RunKeys, runKeysOf, runKeysTriggerSkipped, undeclaredKeys, withCarried } from "./run-keys.js";
@@ -416,6 +423,7 @@ export type ServeOptions = {
   shareHost?: boolean;
   /** Explicit delegation of one-time tool approvals to configured operator tokens; requires accounts off. */
   hostApprovals?: boolean;
+  hostHarnessCredentials?: boolean;
   /** AGENTRUN_API_ONLY_MCP_ORIGINS, read as the environment's is (the serve README's API-only section); only with apiOnly. */
   apiOnlyMcpOrigins?: readonly string[];
   /** AGENTRUN_API_ONLY_WORKSPACE_MCP_PUBLIC_HTTPS=1 (env-switch.ts WORKSPACE_MCP_PUBLIC_HTTPS_ENV): a workspace saves a
@@ -649,6 +657,8 @@ const FAUX_SWITCHES = [["fauxBrowser", FAUX_BROWSER_ENV], ["fauxWeb", FAUX_WEB_E
 export function fauxEnvOf(options: ServeOptions): NodeJS.ProcessEnv {
   // The owner's harness modules too (not a test switch): a run's process reads the same table as the server.
   const env: NodeJS.ProcessEnv = { ...harnessModulesEnv(options.harnessModules ?? [], options.data), ...harnessRecipesEnv(options.harnessRecipes ?? [], options.data, { signIn: options.harnessSignIn === true }), ...(options.harnessTable ? { [HARNESS_TABLE_ENV]: resolve(options.harnessTable) } : {}) };
+  // The beside-runner takes the server's explicit native-credential decision, including when it overrides its shell.
+  env[HOST_HARNESS_CREDENTIALS_ENV] = options.hostHarnessCredentials === true ? "1" : "0";
   if (!options.faux) return env;
   env[FAUX_ENV] = resolve(options.faux);
   for (const [option, name] of FAUX_SWITCHES) if (options[option]) env[name] = resolve(options[option]);
@@ -764,6 +774,17 @@ export const ROUTES: readonly Route[] = [
   {method:"POST",pattern:/^\/agents\/([^/]+)\/source\/move$/,name:"moveSourceAgent"},
   {method:"POST",pattern:/^\/agents\/([^/]+)\/source\/repository$/,name:"bindSourceRepository"},
   {method:"PUT",pattern:/^\/agents\/([^/]+)\/source\/tool-selection$/,name:"setSourceToolSelection"},
+  {method:"GET",pattern:/^\/agents\/([^/]+)\/source\/harness-credential$/,name:"getSourceHarnessCredential"},
+  {method:"PUT",pattern:/^\/agents\/([^/]+)\/source\/harness-credential$/,name:"setSourceHarnessCredential"},
+  {method:"DELETE",pattern:/^\/agents\/([^/]+)\/source\/harness-credential$/,name:"revokeSourceHarnessCredential"},
+  {method:"POST",pattern:/^\/agents\/([^/]+)\/source\/harness-credential\/verify$/,name:"verifySourceHarnessCredential"},
+  {method:"PUT",pattern:/^\/agents\/([^/]+)\/source\/harness-account$/,name:"bindSourceHarnessAccount"},
+  {method:"DELETE",pattern:/^\/agents\/([^/]+)\/source\/harness-account$/,name:"unbindSourceHarnessAccount"},
+  {method:"GET",pattern:/^\/native-provider\/accounts$/,name:"listNativeProviderAccounts"},
+  {method:"GET",pattern:/^\/native-provider\/accounts\/([^/]+)$/,name:"getNativeProviderAccount"},
+  {method:"PUT",pattern:/^\/native-provider\/accounts\/([^/]+)$/,name:"setNativeProviderAccount"},
+  {method:"DELETE",pattern:/^\/native-provider\/accounts\/([^/]+)$/,name:"revokeNativeProviderAccount"},
+  {method:"POST",pattern:/^\/native-provider\/accounts\/([^/]+)\/verify$/,name:"verifyNativeProviderAccount"},
   {method:"PUT",pattern:/^\/agents\/([^/]+)\/source\/native-exclusions$/,name:"setSourceNativeExclusions"},
   {method:"POST",pattern:/^\/agents\/([^/]+)\/source\/tools$/,name:"bindSourceTool"},
   {method:"POST",pattern:/^\/agents\/([^/]+)\/source\/resolve$/,name:"resolveSourceSync"},
@@ -1157,11 +1178,12 @@ type Handed = { mcp?: RunMcpAuth; model?: string; keys?: RunKeys };
 
 /** The start-time switches a server takes as options (ServeOptions mcpLoopback, webhookPrivateTargets, and the API-only
  *  profile's MCP origins as the server holds them). */
-type SwitchedOn = { apiOnly?: boolean; hostApprovals?: boolean; mcpLoopback: boolean; webhookPrivateTargets: boolean; apiOnlyMcpOrigins?: readonly string[]; workspaceMcpPublicHttps?: boolean };
+type SwitchedOn = { apiOnly?: boolean; hostApprovals?: boolean; hostHarnessCredentials?: boolean; mcpLoopback: boolean; webhookPrivateTargets: boolean; apiOnlyMcpOrigins?: readonly string[]; workspaceMcpPublicHttps?: boolean };
 /** Those switches as `env` sets them, the CLI's way, for a server whose options name neither. */
 const switchedOnBy = (env: NodeJS.ProcessEnv, options: { mcpLoopback?: boolean; webhookPrivateTargets?: boolean } = {}): SwitchedOn => ({
   apiOnly: env.AGENTRUN_API_ONLY === "1",
   hostApprovals: ["1", "true"].includes(env[HOST_APPROVALS_ENV]?.trim().toLowerCase() ?? "") && (env.AGENTRUN_API_ONLY === "1" || env.AGENTRUN_ACCOUNTS === "0"),
+  hostHarnessCredentials: switchFrom(HOST_HARNESS_CREDENTIALS_ENV, env) && env.AGENTRUN_ACCOUNTS === "0",
   mcpLoopback: options.mcpLoopback ?? env[MCP_ALLOW_LOOPBACK_ENV] === "1",
   webhookPrivateTargets: options.webhookPrivateTargets ?? env[WEBHOOK_PRIVATE_TARGETS_ENV] === "1",
 });
@@ -1198,7 +1220,7 @@ function capabilitiesWith(env: NodeJS.ProcessEnv, maxRuns: number, harnesses: Ha
     server: { name: "@parcha/agentrun-serve", version: VERSION, platform: process.platform },
     /** What runs a run here (the contract's `runtimes`, informational): this server's runners, over its one store. */
     runtimes: ["runner"],
-    source_deployment: switched.apiOnly ? false as const : SOURCE_DEPLOYMENT_CAPABILITY,
+    source_deployment: switched.apiOnly ? false as const : { ...SOURCE_DEPLOYMENT_CAPABILITY, ...(switched.hostHarnessCredentials ? { harness_credentials: 1 as const, harness_accounts: 1 as const } : {}) },
     approvals: { delegated: switched.hostApprovals === true },
     /** How a run is kept from another here (run-child-host.ts runIsolationOf): each a process of its own, and `uid`, each
      *  a user of its own too. */
@@ -1413,6 +1435,7 @@ export function harnessSignInRefusal(options: Pick<ServeOptions, "host" | "publi
 
 export async function startServe(options: ServeOptions): Promise<Serve> {
   if (options.hostApprovals && options.accounts === true) throw new TypeError(`${HOST_APPROVALS_ENV} requires accounts off; the host authenticates and authorizes each individual approval.`);
+  if (options.hostHarnessCredentials && options.accounts === true) throw new TypeError(`${HOST_HARNESS_CREDENTIALS_ENV} requires accounts off; the host authorizes each agent credential and run.`);
   // API-only: no console, so no owner to sign in to it (and no setup code printed for a page that is refused).
   if (options.apiOnly) options = { ...options, accounts: false, openSetup: false };
   // The share host: no console, owner or runner either, and its share URLs on its public address alone.
@@ -1878,7 +1901,7 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
   const isolation = checkedIsolation.ok ? checkedIsolation.name : "process" as const;
   // The start-time switches as this server was started: its options, else the CLI's variables. mcpLoopback is the
   // option alone, as everywhere it is read here (localInstall): the CLI sets it from AGENTRUN_MCP_ALLOW_LOOPBACK.
-  const switched: SwitchedOn = { apiOnly: options.apiOnly === true, hostApprovals: options.hostApprovals === true, mcpLoopback: options.mcpLoopback === true, webhookPrivateTargets: switchedOnBy(process.env, options).webhookPrivateTargets, apiOnlyMcpOrigins, workspaceMcpPublicHttps };
+  const switched: SwitchedOn = { apiOnly: options.apiOnly === true, hostApprovals: options.hostApprovals === true, hostHarnessCredentials: options.hostHarnessCredentials === true, mcpLoopback: options.mcpLoopback === true, webhookPrivateTargets: switchedOnBy(process.env, options).webhookPrivateTargets, apiOnlyMcpOrigins, workspaceMcpPublicHttps };
   const compose = (runner: RunnerShell = false) => askNeeds(capabilitiesWith(env, maxRuns, offers, learning, needs, settings.get(), boxOffers, toolKeys.refused(), runner, isolation, switched));
   const recompose = () => void (caps = compose());
   // What the offers held now were made from (offersInputs), and the latest probe: one a later probe overtook is dropped.
@@ -2628,9 +2651,11 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
   let refusedBeside: Presence | undefined;
   const sourceWorkspaces = { data, sealKey, env: withSecrets(process.env, "own"), ...(options.archilControl ? { control: options.archilControl } : {}) };
   const localSources = new LocalSources(store, { secrets: () => [...serverSecrets(), sdkSecret, ...tokens.map(entry => entry.token)] });
-  const sources = sourceService(store, sourceWorkspaces, async (entry, snapshot) => {
+  const sourceCore = sourceService(store, sourceWorkspaces, async (entry, snapshot) => {
+    const credential = await credentialContext(entry, snapshot, true);
+    const scoped = credential ? await credential.open(credential.status as HarnessCredentialReference) : undefined;
     const prepared = await prepareSource(snapshot, destinationPreparation(store, entry.agent.id, {
-      env: () => env, boxes: () => boxOffers, check: async (revision) => saveable(revision, null, { workspace: (await store.agents.workspace(entry.agent.id)) ?? null }),
+      env: () => scoped?.env ?? env, boxes: () => boxOffers, check: async (revision) => saveable(revision, null, { workspace: (await store.agents.workspace(entry.agent.id)) ?? null, ...(scoped ? { nativeEnv: scoped.env } : {}) }),
       // Readiness needs a successful probe, not capabilities' display fallback after a failed helper check.
       // A different runner repeats this prerequisite at claim, before its ownership helper changes any bytes/modes.
       projectExecution: async () => ({ isolation: runIsolationName(await runIsolationOf(base, 1, () => {})),
@@ -2638,8 +2663,9 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
     }));
     const prior = entry.revision?.body as AgenticBody | undefined;
     // Main's corrections/workflow setting remains the owner's choice across the ownership cutover.
-    return prior?.learning === undefined ? prepared : { ...prepared, revision: { ...prepared.revision,
+    const result = prior?.learning === undefined ? prepared : { ...prepared, revision: { ...prepared.revision,
       body: { ...(prepared.revision.body as AgenticBody), learning: prior.learning } } };
+    return scoped ? { ...result, guards: [...(result.guards ?? []), ...scoped.guards] } : result;
   }, async (entry, snapshot, prepared) => {
     const record = await sources.sync.get(entry.agent.id);
     if (!record) throw new ApiError("precondition_failed", "The source sync connection changed during preparation.");
@@ -2665,7 +2691,71 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
     }
     await sourcePreparationMaterialization(store, revision, snapshot, { place }, { env: sourceWorkspaces.env, sealKey,
       kinds: claimRegistry(), ...(options.faux ? { keyTable: fauxOf().keyTable } : {}) });
+    const credential = await credentialContext(entry, snapshot);
+    if (credential) await credential.open(credential.status as HarnessCredentialReference);
   });
+  const credentialKeys = new NativeHarnessCredentials(store, sealKey);
+  const credentialChecks = new NativeCredentialVerifications(store, credentialKeys, uuidv7());
+  const checkingCredentials = new NativeCredentialWorkers();
+  const nativeAccounts = new NativeProviderAccounts(store, sealKey);
+  const accountChecks = new NativeProviderVerifications(store, nativeAccounts, uuidv7());
+  const checkingAccounts = new NativeCredentialWorkers();
+  stops.unshift(() => checkingCredentials.close());
+  stops.unshift(() => checkingAccounts.close());
+  async function credentialContext(entry: AgentEntry, snapshot: SourceSnapshot, preparing = false) {
+    if (!options.hostHarnessCredentials) return undefined;
+    const context = await sourceCredentialContext(store, sourceCore.sync, entry, snapshot, { data, env, sealKey, enabled: options.hostHarnessCredentials === true });
+    if (!context) return undefined;
+    const model = sourceCredentialModel(entry, snapshot, context.target.runtime, preparing);
+    let status = await credentialChecks.status(context.target, context.status, model ?? undefined);
+    if (status.account_id && status.account_generation && status.workspace_id) {
+      const views = await accountChecks.views(status.account_id, status.workspace_id, status.account_generation);
+      const verified = views.find(view => view.installation_fingerprint === context.target.fingerprint && view.model === model);
+      if (verified) status = { ...status, verification: { request_id: verified.request_id, state: verified.state, ...(verified.reason ? { reason: verified.reason } : {}) } };
+    }
+    if (status.state === "configured" && context.target.runtime === "antigravity" && context.installation?.checked && status.verification?.state !== "passed")
+      status = { ...status, reason: "credential_unverified" };
+    return { ...context, status, model,
+      open: async (reference: HarnessCredentialReference, checked = true) => {
+      if (checked && context.target.runtime === "antigravity" && !await nativeCredentialVerified(store, context.target, reference, model ?? undefined))
+        throw new ApiError("agent_not_runnable", "Explicitly verify this agent's connected provider account before running it.");
+      return context.open(reference, checked);
+    } };
+  }
+  async function credentialForAgent(agentId: string) {
+    const entry = await needAgent(agentId), record = await sourceCore.sync.get(agentId);
+    if (!record?.snapshot) return undefined;
+    return credentialContext(entry, await sourceCore.sync.options.read(agentId, record.snapshot));
+  }
+  async function nativeAccountView(accountId: string, workspace: string) {
+    const record = await nativeAccounts.read(accountId, workspace);
+    if (!record) throw new ApiError("not_found", "This provider account is not connected.");
+    const status = await nativeAccounts.status(record), installed = await nativeCredentialInstallation(record.runtime, data, env);
+    const bindings: { agent_id: string; binding_id: string; generation: number; revoked: boolean }[] = [];
+    const active_runs: { run_id: string; agent_id: string; status: string }[] = [];
+    for (const setting of await store.settings.all({ prefix: "native-provider.agent." })) {
+      if (!isObject(setting.value) || setting.value.account_id !== accountId) continue;
+      const binding = await credentialKeys.record(String(setting.value.agentId));
+      if (!binding || binding.workspace_id !== workspace) throw nativeAccountConflict();
+      bindings.push({ agent_id: binding.agentId, binding_id: binding.binding_id, generation: binding.generation, revoked: binding.revoked });
+    }
+    for (const run of await store.runs.list({ scope: "active" })) {
+      const launch = readLaunchBody((await store.runs.launch(run.id)).body);
+      if (launch?.harnessCredential?.account_id !== accountId) continue;
+      if (launch.harnessCredential.workspace_id !== workspace) throw nativeAccountConflict();
+      active_runs.push({ run_id: run.id, agent_id: run.agentId, status: run.state });
+    }
+    const verifications = await accountChecks.views(accountId, workspace, record.generation), latest = await accountChecks.latest(accountId, workspace, record.generation);
+    return { ...status, ...(latest ? { request_id: latest.request_id } : {}),
+      ...("fingerprint" in installed ? { installation_fingerprint: installed.fingerprint, ...(!installed.checked && status.state === "configured" ? { reason: "installation_unchecked" } : {}) }
+        : status.state === "configured" ? { reason: installed.reason } : {}), verifications, bindings, active_runs };
+  }
+  const sources = { ...sourceCore, status: async (...args: Parameters<typeof sourceCore.status>): Promise<Awaited<ReturnType<typeof sourceCore.status>>> => {
+    const status = await sourceCore.status(...args);
+    if (status.blockers.some(blocker => blocker.code === "snapshot_missing")) return status;
+    const credential = await credentialForAgent(args[0]);
+    return credential ? { ...status, harness_credential: credential.status } : status;
+  } };
   const sourceProjects = projectPlacement({ snapshots: agentId => sourceSnapshotReader(store, agentId, sourceWorkspaces),
     hold: ({ agentId }) => beginSourceIO(store, agentId, "placement"),
     prepare: target => sourcePreparationMaterialization(store, target.revision, target.snapshot, target.launch,
@@ -2697,6 +2787,35 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
     await localSourceSweep;
   });
   const startDeps: StartDeps = {
+    nativeCredential: async (entry, revision, reference) => {
+      const credential = sourceSyncOf(revision.body) ? await credentialForAgent(entry.agent.id) : undefined;
+      if (!credential) {
+        if (reference) throw new ApiError("input_invalid", "This agent does not accept a native provider credential grant.");
+        return undefined;
+      }
+      if (!reference || credential.target.revision !== revision.id) throw new ApiError("agent_not_runnable", "This native run requires its host's current agent credential grant.");
+      const scoped = await credential.open(reference);
+      return {
+        runnable: (chosen, place, given) => {
+          if (chosen.id !== revision.id) throw new ApiError("precondition_failed", "The agent revision changed during native admission.");
+          return runnable(chosen, place, { ...given, nativeEnv: scoped.env });
+        },
+        modelOf: (_entry, chosen) => runModelRef(scoped.env, chosen),
+        bind: async (runId, launch) => {
+          if (!launch.model || launch.harness !== credential.target.runtime
+            || credential.target.runtime === "antigravity" && `${launch.model.provider}/${launch.model.modelId}` !== credential.model)
+            throw new ApiError("agent_not_runnable", "The native grant does not match this run's harness and model.");
+          const fresh = await credential.open(reference);
+          const grant = { ...credential.target, ...reference, ...(reference.account_id ? { workspace_id: credential.status.workspace_id! } : {}), version: 1 as const, runId,
+            model: `${launch.model.provider}/${launch.model.modelId}`, model_payment: "external_provider" as const };
+          return { grant, guards: fresh.guards, seal: (previous) => {
+            const current = openRunLaunch(sealKey, runId, previous);
+            if (!current) throw new ApiError("agent_not_runnable", "The native run's sealed authorization is unavailable.");
+            return sealRunLaunch(sealKey, runId, { ...current, harness: grant })!;
+          } };
+        },
+      };
+    },
     sourceSnapshot: (agentId, digest) => sources.sync.options.read(agentId, digest),
     project: { ...sourceProjects, place: async given => {
       try { return await checkedSourcePreparation(() => sourceProjects.place(given)); }
@@ -3900,7 +4019,7 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
    *  `carried`: the names of the tool keys the run carries (run-keys.ts), each read as one this host holds. `held`: the
    *  run holds its computer (hold: true): kept from running by its model alone, it is not refused, and the refusal is
    *  returned for its launch, its start to answer it (computer-held.ts). */
-  async function runnable(revision: Revision, place: Place, { capped = false, price = decisionPrice, carried = [], held = false, agent }: { capped?: boolean; price?: (model: string) => Promise<unknown>; carried?: readonly string[]; held?: boolean; agent?: string } = {}): Promise<HeldRefusal | undefined> {
+  async function runnable(revision: Revision, place: Place, { capped = false, price = decisionPrice, carried = [], held = false, agent, nativeEnv }: { capped?: boolean; price?: (model: string) => Promise<unknown>; carried?: readonly string[]; held?: boolean; agent?: string; nativeEnv?: NodeJS.ProcessEnv } = {}): Promise<HeldRefusal | undefined> {
     assertSourceDeployed(revision.body);
     if (cliLearningOf(revision.body)) throw new ApiError("agent_not_runnable", "Continue in the original CLI session; this connection records learning without launching its tools.");
     if (sdkOf(revision.body)) throw new ApiError("agent_not_runnable", "This agent runs in its backend SDK. Call its SDK wrapper to start a task; AgentRun does not launch its tools or credentials.");
@@ -3968,7 +4087,7 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
     const owed = options.runKeys ? keysOwed(revision, env, carried) : [];
     if (owed.length) throw keysOwedRefusal(owed);
     // Claude Code's login on this machine is a runner place's alone: a sandbox run is checked for a key, as it runs.
-    const blockers = await blockersOf(withCarried(envAtPlace(env, shape.place), carried), shape, settings.get(), { capped, boxes: boxOffers, computerReady, shellOf, noExec: await noExecNow(), offers, mcp: revision.kind === "agentic" ? pinnedTools : mcpTools, monid, decisionPrice: price });
+    const blockers = await blockersOf(withCarried(envAtPlace(nativeEnv ?? env, shape.place), carried), shape, settings.get(), { capped, boxes: boxOffers, computerReady, shellOf, noExec: await noExecNow(), offers: nativeEnv ? await harnessOffers(nativeEnv) : offers, mcp: revision.kind === "agentic" ? pinnedTools : mcpTools, monid, decisionPrice: price });
     if (!blockers.length) return;
     // An agent refused for its model in a box while its harness runs on the login at the runner, on a model the login
     // runs: the words say so, and how to run it there (details.login_on_runner, the console's offer to move it). Its
@@ -4080,7 +4199,7 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
    *  learn nothing (`unlearned`), whatever kind of agent it is: every run's learning start reads the same switch and the
    *  same setting (runs-over-store.ts learningStartFor). `asker`: "package" for a template package's apply, whose
    *  refusal for want of a shell names agent.md's `computer` (place.ts noExecIssue), not a definition's. */
-  async function saveable(revision: NewRevision, previous: RevisionRow | null | undefined, { toolsUnnamed = false, workspace, asker = "definition" }: { toolsUnnamed?: boolean; workspace: string | null; asker?: NoExecAsker }): Promise<{ warnings: InputIssue[]; stamp: SaveStamp }> {
+  async function saveable(revision: NewRevision, previous: RevisionRow | null | undefined, { toolsUnnamed = false, workspace, asker = "definition", nativeEnv }: { toolsUnnamed?: boolean; workspace: string | null; asker?: NoExecAsker; nativeEnv?: NodeJS.ProcessEnv }): Promise<{ warnings: InputIssue[]; stamp: SaveStamp }> {
     // The store's NewRevision keeps the revision's fields under `body` (AgenticBody|WorkflowBody); build the flat shape the
     // host checks (runnable.ts RevisionShape) from it, as shapeOf does for a run's Revision.
     const body = revision.body as AgenticBody & Partial<WorkflowBody>;
@@ -4118,14 +4237,15 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
     const listing = await mcpListingOf(revision, previous?.mcpPin, workspace);
     const mcp = listing.tools;
     const { monid, warnings: usage = [] } = (await monidPinOf(revision, previous)) ?? {};
-    const blockers = await blockersOf(envAtPlace(env, shape.place), shape, settings.get(), { boxes: boxOffers, computerReady, shellOf, noExec: await noExecNow(), asker, offers, mcp, monid });
+    const checkEnv = nativeEnv ?? env, checkOffers = nativeEnv ? await harnessOffers(nativeEnv) : offers;
+    const blockers = await blockersOf(envAtPlace(checkEnv, shape.place), shape, settings.get(), { boxes: boxOffers, computerReady, shellOf, noExec: await noExecNow(), asker, offers: checkOffers, mcp, monid });
     // An agent's default cap caps each run started without one of its own, and a web tool resolves by the cap: what a cap
     // alone keeps from running under the definition's own picks, whatever this host's settings, would keep every such run
     // from running, so the save is refused, not each run (claude-agent's or codex's own search, picked, under a cap).
     if ((body.maxCostUsd ?? 0) > 0) {
       const key = (b: Blocker) => `${b.field}\n${b.message}`;
-      const plain = new Set((await blockersOf(env, shape, {}, { boxes: boxOffers, computerReady, shellOf, noExec: await noExecNow(), asker, offers, mcp, monid })).map(key));
-      const capped = await blockersOf(env, shape, {}, { capped: true, capUsd: body.maxCostUsd, boxes: boxOffers, computerReady, shellOf, noExec: await noExecNow(), asker, offers, mcp, monid, decisionPrice });
+      const plain = new Set((await blockersOf(checkEnv, shape, {}, { boxes: boxOffers, computerReady, shellOf, noExec: await noExecNow(), asker, offers: checkOffers, mcp, monid })).map(key));
+      const capped = await blockersOf(checkEnv, shape, {}, { capped: true, capUsd: body.maxCostUsd, boxes: boxOffers, computerReady, shellOf, noExec: await noExecNow(), asker, offers: checkOffers, mcp, monid, decisionPrice });
       // A model with no price (`unpriced`) is a setting this host fixes (AGENT_MODEL_PRICE): a warning, as it is; the
       // agent saves and updates, and only a run under the cap is refused (409). So is a cap below what the model needs for
       // one more step and an answer (`short`): the agent saves, and its runs wrap up at their first tool call. A tool's
@@ -4885,8 +5005,19 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
    *  written. A value the run held that the message replaces is kept sealed as `retired`, only to be cut, until the turn's
    *  end erases the seal; where what the run holds does not open here, or past RETIRED_MAX values replaced, the seal says
    *  so (`lost`), and the run is withheld until its end, which counts nothing (handed-values.ts launchValuesOf). */
-  async function messageSeal(run: { id: string; kind: string }, handed: Handed): Promise<LaunchSealed | undefined> {
+  async function messageSeal(run: { id: string; kind: string }, handed: Handed, reference?: HarnessCredentialReference): Promise<LaunchSealed | undefined> {
     const launch = readLaunchBody((await store.runs.launch(run.id)).body);
+    const grant = launch?.harnessCredential;
+    if (grant) {
+      if (!reference || reference.binding_id !== grant.binding_id || reference.generation !== grant.generation
+        || reference.account_id !== grant.account_id || reference.account_generation !== grant.account_generation)
+        throw new ApiError("agent_not_runnable", "Continue this run only with its original active native credential generation.");
+      const credential = await credentialForAgent(grant.agentId);
+      if (!credential || credential.target.sourceId !== grant.sourceId || credential.target.snapshot !== grant.snapshot
+        || credential.target.runtime !== grant.runtime || credential.target.fingerprint !== grant.fingerprint)
+        throw new ApiError("agent_not_runnable", "This run's native provider authorization no longer matches its agent setup.");
+      await credential.open(reference);
+    } else if (reference) throw new ApiError("input_invalid", "This run has no native provider credential grant.");
     // A held run its model kept from running takes no message (runs-over-store.ts message refuses it in its create's
     // words): nothing to seal, and no key check answers before that refusal (its launch pins no model to check).
     if (launch?.hold?.refused) return undefined;
@@ -4907,7 +5038,7 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
     // brings none, to a run whose key its last turn's end erased, would reopen it on the server's. Refused from inside the
     // write, whatever key the server holds: 400 learning_needs_cap, nothing written, no claim.
     const ownKeyOnly = handed.model === undefined && launch?.learning?.settings !== undefined;
-    if (handed.mcp === undefined && handed.model === undefined && handed.keys === undefined && !needsKey && !ownKeyOnly && !owed.length) return undefined;
+    if (handed.mcp === undefined && handed.model === undefined && handed.keys === undefined && !needsKey && !ownKeyOnly && !owed.length && !grant) return undefined;
     const origin = runModelOrigin(env);
     return (current) => {
       const opened = openRunLaunch(sealKey, run.id, current);
@@ -4919,13 +5050,24 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
       if (!model && needsKey) throw modelKeyRequired(true, env);
       const unpaid = owed.length && revision ? keysOwed(revision, env, Object.keys(keys ?? {})) : [];
       if (unpaid.length) throw keysOwedRefusal(unpaid);
-      const next = { ...(mcp ? { mcp } : {}), ...(model ? { model } : {}), ...(keys ? { keys } : {}) };
+      const next = { ...(mcp ? { mcp } : {}), ...(model ? { model } : {}), ...(keys ? { keys } : {}), ...(grant ? { harness: grant } : {}) };
       const retired = retiredValues(held, next);
       const lost = opened === undefined || held.lost === true || retired.length > RETIRED_MAX;
       return sealRunLaunch(sealKey, run.id, { ...next, ...(lost ? { lost: true as const } : { retired }) });
     };
   }
 
+  function requireNativeHost(req: IncomingMessage): void {
+    if (!options.hostHarnessCredentials || options.accounts === true || !tokenUsed.has(req) || keyUsed.has(req) || byConsoleSession(req))
+      throw new ApiError("forbidden", "Only the explicitly delegated host operator can authorize native provider credentials.");
+  }
+  function nativeReference(req: IncomingMessage, body: Json): HarnessCredentialReference | undefined {
+    if (body.harness_credential === undefined) return undefined;
+    requireNativeHost(req);
+    const reference = harnessCredentialReference(body.harness_credential);
+    if (!reference) throw new ApiError("input_invalid", "Supply only the current native credential binding and generation.");
+    return reference;
+  }
   /** POST /agents/{agent_id}/runs: with `AgentRun-Replay-Only` a read of what its Idempotency-Key holds (replayOnly), else
    *  the run's start, marked at work under its key while it runs (keyAtWork). */
   async function createRun(req: IncomingMessage, agentId: string) {
@@ -4935,13 +5077,14 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
 
   async function startCreatedRun(req: IncomingMessage, agentId: string) {
     const entry = await needRunnableAgent(agentId);
-    const raw = await bodyOf(req);
+    const raw = await bodyOf(req), reference = nativeReference(req, raw);
+    const { harness_credential: _reference, ...plain } = raw;
     // A run that asks to learn with its own settings spends its own key inside its own cap, all its learning work with it:
     // asked with no model_key or no max_cost_usd of its own, nothing starts and nothing is stored. On a server whose
     // learning is off it could learn nothing: refused in words, never started given nothing.
     if (isObject(raw) && isObject(raw.learning) && learning === "off") throw new ApiError("learning_off", RUN_LEARNING_OFF);
     if (isObject(raw) && isObject(raw.learning) && (raw.model_key === undefined || raw.max_cost_usd === undefined)) throw new ApiError("learning_needs_cap", RUN_LEARNING_NEEDS_CAP);
-    const { body, handed } = handedLaunchSecrets(raw, handedBy(req));
+    const { body, handed } = handedLaunchSecrets(plain, handedBy(req));
     // Its mcp_auth checked against the servers its agent's runs call: the agent's workspace's, whoever starts it.
     const runIn = (await store.agents.workspace(agentId)) ?? null;
     // The host's run for a firing the launch hook handed it: the firing's own run, under the firing's key (a second start
@@ -4949,6 +5092,7 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
     // lower, its effort when it sets one, its previous result, its trigger, origin and title), with the host's body and
     // launch secrets over it. The firing is its key, so it takes no Idempotency-Key, whose check across a restart is the run's origin.
     if (body.trigger_firing !== undefined) {
+      if (reference) throw new ApiError("input_invalid", "A native provider grant authorizes one explicit agent run, not a trigger firing.");
       if (req.headers["idempotency-key"] !== undefined) throw invalid([{ field: "trigger_firing", reason: "not_allowed", message: "A run for a trigger firing is keyed by the firing, and a second start answers its run: send it without Idempotency-Key." }]);
       // It starts on its trigger's target as a firing here would: on the agent's current revision, holding no computer.
       const fixed = HANDED_FIXED.filter((field) => body[field] !== undefined);
@@ -4980,7 +5124,7 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
       const seal = startSeal(secrets);
       // What the server writes of the start (its input, which the run's title is read from) is cut of what it hands; the
       // idempotency fingerprint stays the body's as sent.
-      const run = await startRunOf(entry, cutHanded(body, handedSecretValues(secrets)), { ...(origin ? { origin } : {}), ...(seal ? { sealed: seal } : {}), ...carriedOf(secrets) });
+      const run = await startRunOf(entry, cutHanded(body, handedSecretValues(secrets)), { ...(origin ? { origin } : {}), ...(seal ? { sealed: seal } : {}), ...(reference ? { harnessCredential: reference } : {}), ...carriedOf(secrets) });
       // Its view from the store: the run and its launch were inserted in one transaction, so the view reads it whole.
       return { status: 202, body: await inputAsSent(await withFileWarning(await viewOverStore(store, run.id, viewDepsFor(linkOrigin(req))), run.id, body.file_ids), run.id, body.input), headers: { location: `/v2/runs/${run.id}` } };
     });
@@ -6082,6 +6226,105 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
           throw error;
         }
       }
+      case "listNativeProviderAccounts":
+      case "getNativeProviderAccount": {
+        requireNativeHost(req);
+        const workspace = url.searchParams.get("workspace_id");
+        if (!nativeScope(workspace) || [...url.searchParams.keys()].some(key => key !== "workspace_id") || url.searchParams.getAll("workspace_id").length !== 1)
+          throw new ApiError("input_invalid", "Choose one explicit provider account workspace.");
+        if (found.name === "getNativeProviderAccount") return send(res, 200, await nativeAccountView(id, workspace));
+        const accounts = await nativeAccounts.list(workspace);
+        return send(res, 200, { accounts: await Promise.all(accounts.map(account => nativeAccountView(account.account_id, workspace))) });
+      }
+      case "setNativeProviderAccount":
+      case "revokeNativeProviderAccount": {
+        requireNativeHost(req);
+        const revoke = found.name === "revokeNativeProviderAccount", value = nativeAccountMutation(await bodyOf(req), revoke);
+        const saved = await nativeAccounts.mutate(id, value, `operator:${tokenUsed.get(req)!}`, revoke);
+        await checkingAccounts.drainOlder(id, id, saved.generation);
+        return send(res, 200, await nativeAccountView(id, value.workspace_id));
+      }
+      case "verifyNativeProviderAccount": {
+        requireNativeHost(req);
+        const value = nativeAccountVerificationMutation(await bodyOf(req));
+        await agentWrite(value.agent_id, async () => {
+          const credential = await credentialForAgent(value.agent_id);
+          if (!credential || credential.target.runtime !== "antigravity" || !credential.installation?.recipe
+            || credential.target.snapshot !== value.snapshot || credential.target.revision !== value.revision || credential.model !== value.model
+            || !value.model.startsWith("antigravity/") || value.model === "antigravity/default"
+            || credential.status.workspace_id !== value.workspace_id || credential.status.account_id !== id
+            || credential.status.account_generation !== value.expected_generation || credential.status.binding_id !== value.expected_binding_id
+            || credential.status.generation !== value.expected_binding_generation) throw nativeAccountConflict();
+          const reference = { binding_id: value.expected_binding_id, generation: value.expected_binding_generation,
+            account_id: id, account_generation: value.expected_generation };
+          const fence = async () => { await credential.fence(); await credentialKeys.open(credential.target, reference, credential.fence); };
+          const identity = { account_id: id, workspace_id: value.workspace_id, generation: value.expected_generation,
+            runtime: credential.target.runtime, installation_fingerprint: credential.target.fingerprint, model: value.model };
+          const record = await accountChecks.begin(identity, value, `operator:${tokenUsed.get(req)!}`, fence);
+          if (!record) return;
+          const recipe = credential.installation.recipe;
+          checkingAccounts.start({ agentId: id, binding_id: id, generation: value.expected_generation, request_id: value.request_id, subject: value.agent_id }, signal => accountChecks.execute(record, {
+            signal, fence, execute: async signal => {
+              const opened = await credential.open(reference, false);
+              return (await harnessCheck({ recipe: recipe.loaded.file, data: recipe.data, model: value.model, env: opened.env, signal, turnMs: 60_000 })).ok;
+            },
+          }));
+        });
+        return send(res, 200, await nativeAccountView(id, value.workspace_id));
+      }
+      case "bindSourceHarnessAccount":
+      case "unbindSourceHarnessAccount": {
+        requireNativeHost(req);
+        const revoke = found.name === "unbindSourceHarnessAccount", value = harnessAccountBindingMutation(await bodyOf(req), revoke);
+        await agentWrite(id, async () => {
+          const credential = await credentialForAgent(id);
+          if (!credential || !credential.installation && !revoke) throw new ApiError("agent_not_runnable", "Install this supported native harness before authorizing its provider account.");
+          await credentialKeys.bindAccount(credential.target, value, `operator:${tokenUsed.get(req)!}`, credential.fence, revoke);
+          await store.flush();
+        });
+        await checkingAccounts.drainSubject(id);
+        return send(res, 200, await sources.status(id));
+      }
+      case "getSourceHarnessCredential": {
+        requireNativeHost(req);
+        return send(res, 200, await sources.status(id));
+      }
+      case "verifySourceHarnessCredential": {
+        requireNativeHost(req);
+        const value = harnessVerificationMutation(await bodyOf(req));
+        await agentWrite(id, async () => {
+          const credential = await credentialForAgent(id);
+          if (credential?.target.runtime !== "antigravity" || !credential.installation?.recipe)
+            throw new ApiError("agent_not_runnable", "Install this supported native harness before verifying its saved credential.");
+          const model = credential.model;
+          if (typeof model !== "string" || !model.startsWith("antigravity/") || model === "antigravity/default")
+            throw new ApiError("agent_not_runnable", "Choose an explicit supported native model before verifying this setup.");
+          const record = await credentialChecks.begin(credential.target, value, `operator:${tokenUsed.get(req)!}`, credential.fence, model);
+          if (!record) return;
+          const recipe = credential.installation.recipe;
+          checkingCredentials.start(record, signal => runNativeCredentialVerification(credentialChecks, record, {
+            signal, fence: credential.fence, execute: async signal => {
+              const opened = await credential.open(record, false);
+              return (await harnessCheck({ recipe: recipe.loaded.file, data: recipe.data, model, env: opened.env, signal, turnMs: 60_000 })).ok;
+            },
+          }));
+        });
+        return send(res, 200, await sources.status(id));
+      }
+      case "setSourceHarnessCredential":
+      case "revokeSourceHarnessCredential": {
+        requireNativeHost(req);
+        const revoke = found.name === "revokeSourceHarnessCredential", value = harnessCredentialMutation(await bodyOf(req), revoke);
+        const changed = await agentWrite(id, async () => {
+          const credential = await credentialForAgent(id);
+          if (!credential || !credential.installation && !revoke) throw new ApiError("agent_not_runnable", "Install this supported native harness before saving its agent credential.");
+          const saved = await new NativeHarnessCredentials(store, sealKey).mutate(credential.target, value, `operator:${tokenUsed.get(req)!}`, credential.fence, revoke);
+          await store.flush();
+          return saved;
+        });
+        await checkingCredentials.drainOlder(id, changed.binding_id, changed.generation);
+        return send(res, 200, await sources.status(id));
+      }
       case "reviewSourceProject": {
         const body = await bodyOf(req), entry = await needAgent(id);
         if (!sourceSyncOf(entry.revision?.body)) throw new ApiError("input_invalid", "This agent has no moved project to review.");
@@ -6484,11 +6727,13 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
       case "sendMessage": {
         const run = await needRun(id);
         if (run.kind === "workflow") throw unsupported("messages.steer_workflow_runs", "A workflow run takes no messages here: its workflow runs to its end, or a cancel ends it.");
-        const { body, handed } = handedLaunchSecrets(await bodyOf(req), handedBy(req));
+        const supplied = await bodyOf(req), reference = nativeReference(req, supplied);
+        const { harness_credential: _reference, ...plain } = supplied;
+        const { body, handed } = handedLaunchSecrets(plain, handedBy(req));
         const answer = await idempotent(req, `/runs/${id}/messages`, body, async () => {
           // Checked against the servers the run calls: its workspace's (its own, else its agent's), whoever sends it.
           const secrets = await handed((await store.runs.workspace(run.id)) ?? null);
-          const seal = await messageSeal(run, secrets);
+          const seal = await messageSeal(run, secrets, reference);
           const extra = unknownFields(body, ["content", "said", "learn"]);
           if (extra.length) throw invalid(extra);
           const given = body.content;

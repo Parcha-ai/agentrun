@@ -11,7 +11,7 @@
 import { createHash } from "node:crypto";
 import { lstat, readdir, readlink } from "node:fs/promises";
 import { join } from "node:path";
-import { checkedOnce, checkedOnceAsync, type BinaryCheck } from "@parcha/agentrun-kernel/host";
+import { checkedOnce, checkedOnceAsync, sha256OfFileAsync, type BinaryCheck } from "@parcha/agentrun-kernel/host";
 import { ACP_CODES } from "./facts.js";
 
 /** A platform as the ACP registry names it (`distribution.binary.<platform>`). */
@@ -161,7 +161,16 @@ export async function verifyPinnedBinaryAsync(path: string, sha256: string): Pro
  *  `<path>\0dir\n` for a directory. Modes and times are not in it. Each file's sha256 is the kernel's, kept once per
  *  file identity in this process, so a tree checked before is read again only where a file changed. Off the event loop;
  *  rejects on anything else under `root` (a socket, a device). */
-export async function treeDigest(root: string): Promise<string> {
+export function treeDigest(root: string): Promise<string> {
+  return digestTree(root, path => checkedOnceAsync(path, "tree", digestOf(path), () => true));
+}
+
+/** Read every file's current bytes, including on filesystems where writes can share identity timestamps. */
+export function treeDigestFresh(root: string): Promise<string> {
+  return digestTree(root, sha256OfFileAsync);
+}
+
+async function digestTree(root: string, digest: (path: string) => Promise<string>): Promise<string> {
   const lines: string[] = [];
   const walk = async (dir: string, prefix: string): Promise<void> => {
     for (const name of (await readdir(dir)).sort()) {
@@ -172,7 +181,7 @@ export async function treeDigest(root: string): Promise<string> {
       else if (entry.isDirectory()) {
         lines.push(`${rel}\0dir\n`);
         await walk(path, rel);
-      } else if (entry.isFile()) lines.push(`${rel}\0file\0${await checkedOnceAsync(path, "tree", digestOf(path), () => true)}\n`);
+      } else if (entry.isFile()) lines.push(`${rel}\0file\0${await digest(path)}\n`);
       else throw new Error(`${path} is neither a file, a directory nor a link`);
     }
   };

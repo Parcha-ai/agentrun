@@ -520,3 +520,42 @@ test('guarded saved-setup review returns its exact acknowledgment without publis
   assert.equal(await s.store.agents.revision(candidate.revision), undefined, 'review never publishes a pending candidate');
   assert.deepEqual((await s.api('GET', `${agentPath}/source`)).body.project_review.last_review, body);
 });
+
+test('agent native credential authority is explicitly delegated: ordinary bearer, page cookie and scoped key cannot obtain it', async t => {
+  const plain = await connected(t, true, 'pi');
+  assert.equal((await plain.api('GET', '/capabilities')).body.source_deployment.harness_credentials, undefined);
+  assert.equal((await plain.api('GET', `/agents/${plain.agent}/source/harness-credential`)).status, 403);
+  await assert.rejects(serve(t, { runner: false, hostHarnessCredentials: true, accounts: true }), /requires accounts off/);
+  const s = await connected(t, true, 'pi', { hostHarnessCredentials: true }), path = `/agents/${s.agent}/source/harness-credential`;
+  assert.equal((await s.api('GET', '/capabilities')).body.source_deployment.harness_credentials, 1);
+  const inlineRun = await s.api('POST', '/runs', {
+    external: { source: 'host', kind: 'expert', id: 'inline-provider-free', version: 1 },
+    definition: { name: 'Inline agent', instructions: 'Answer.', tools: [], skills: [] },
+    input: { content: 'Explain setup.' },
+  });
+  assert.equal(inlineRun.status, 202, 'an inline agent without imported source state needs no native account');
+
+  assert.equal((await s.api('GET', path)).status, 200);
+  assert.equal((await s.worker('GET', path)).status, 401);
+  const launched = await call(s.port, { path: `/?launch=${s.launchCode}` });
+  const headers = { 'content-type': 'application/json', cookie: cookieOf(launched), origin: `http://127.0.0.1:${s.port}` };
+  for (const [method, suffix] of [['GET', ''], ['PUT', ''], ['DELETE', ''], ['POST', '/verify']]) {
+    const answer = await call(s.port, { method, path: `/v2${path}${suffix}`, headers: { ...headers, ...(method === 'GET' ? {} : { 'content-length': '2' }) }, ...(method === 'GET' ? {} : { body: {} }) });
+    assert.equal(answer.status, 403, `${method} refuses a token-derived page cookie`);
+  }
+  const made = await asOwner(s)('POST', '/settings/api-keys', { name: 'integration' });
+  assert.equal(made.status, 201, JSON.stringify(made.body));
+  const keyed = client(s.baseUrl, made.body.api_key);
+  assert.equal((await keyed('GET', path)).status, 403, 'stored integration keys never become host-native authorities');
+  assert.equal((await keyed('PUT', path, {})).status, 403);
+  const account = `/native-provider/accounts/${randomUUID()}`;
+  assert.equal((await plain.api('GET', '/native-provider/accounts?workspace_id=team:example')).status, 403);
+  assert.equal((await s.api('GET', '/capabilities')).body.source_deployment.harness_accounts, 1);
+  for (const [method, route] of [['GET', '/native-provider/accounts?workspace_id=team:example'], ['GET', `${account}?workspace_id=team:example`], ['PUT', account], ['DELETE', account], ['POST', `${account}/verify`], ['PUT', `/agents/${s.agent}/source/harness-account`], ['DELETE', `/agents/${s.agent}/source/harness-account`]]) {
+    assert.equal((await keyed(method, route, method === 'GET' ? undefined : {})).status, 403, 'scoped keys cannot enumerate or grant shared provider accounts');
+    assert.equal((await s.worker(method, route, method === 'GET' ? undefined : {})).status, 401, 'connectors have no account authority');
+    const answer = await call(s.port, { method, path: `/v2${route}`, headers: { ...headers, ...(method === 'GET' ? {} : { 'content-length': '2' }) }, ...(method === 'GET' ? {} : { body: {} }) });
+    assert.equal(answer.status, 403, 'a token-derived page cookie cannot manage shared accounts');
+  }
+});
+

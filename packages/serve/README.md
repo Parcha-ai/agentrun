@@ -19,6 +19,25 @@ from the same agent page, retaining its identity and history. Destination accoun
 appear as prerequisites. See [source sync and Move](../../docs/source-sync.md) for scope, project continuity,
 conflicts and current compatibility; `--no-sync` opts out when connecting.
 
+A host with `AGENTRUN_HOST_HARNESS_CREDENTIALS=1` and runtime accounts disabled can manage native provider accounts
+through its configured operator token. `source_deployment.harness_accounts: 1` advertises this private host contract.
+`/v2/native-provider/accounts` lists one explicit `workspace_id`; item PUT/DELETE use a host-chosen account UUID,
+the exact current generation and a unique request ID. Keys are write-only and sealed once per account generation.
+`PUT /v2/agents/{agent_id}/source/harness-account` explicitly grants one imported agent access with source/revision,
+binding and account-generation checks. Saving an account grants nothing automatically. DELETE on that agent route
+revokes its binding; account DELETE revokes all uses of that account generation. Revocation retains encrypted audit
+records and does not claim physical erasure.
+
+The host starts a shared-account run with `harness_credential: {binding_id, generation, account_id,
+account_generation}`. The sealed launch also binds its workspace, agent, source, model and installed harness. Old
+grants cannot continue after rotation or revocation. The standalone two-field agent credential carrier remains
+supported. Antigravity verification is a separate explicitly consented `/native-provider/accounts/{account_id}/verify`
+request for an authorized agent's exact model. Its result is reusable only for that account generation, installed
+harness and model. Lost responses are reconciled by metadata rather than repeating provider requests. Operator
+tokens, scoped API keys and browser sessions are distinct authorities: only the explicitly delegated operator can
+use shared-account routes. Configure production master-key custody, service transport, backup and retention before
+enabling this host contract; a private development key file is not production secret-management evidence.
+
 For a source on a different laptop, VM or container, choose **Connection setup → Another machine** and use the
 matching [Python source connector](../../connector/README.md). Remote execution currently needs the server and
 connector from the same reviewed development checkout; the published observation-only CLI does not include it.

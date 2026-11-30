@@ -133,6 +133,8 @@ export interface Held {
    *  recipe file the process loaded itself (a file swapped since the runner read its table never takes the first's).
    *  The process lays them on its adapter's environment alone. */
   harnessKeys(digest: string): Promise<Record<string, string>>;
+  /** The captured run's generation-bound native key; accepts no caller identity or key name. */
+  nativeHarnessCredential(): Promise<Record<string, string>>;
   /** The host's keys of the decision providers `providers` (claim-secrets.ts hostDecisionKeys): of the providers the
    *  claim's learned workflows' questions name, as the runner chose them (learnedFirst), alone. */
   decisionKeys(providers: readonly string[]): Promise<Record<string, string>>;

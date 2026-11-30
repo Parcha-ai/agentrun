@@ -96,6 +96,8 @@ import { holdStored, storeSecrets } from "./store-secrets.js";
 import { bashPolicyOf } from "../bash-read-only.js";
 import { monidForClaim, withMonid } from "./monid-run.js";
 import { verifyPlacedProject, movedSkillFiles } from "../source-sync/claim.js";
+import { claimNativeCredential } from "./harness-credential.js";
+import { NATIVE_CREDENTIAL_KEYS } from "../harness-credential.js";
 import { projectCheckpointForRun } from "./project-checkpoint.js";
 import { sourceAuxiliaryAdmitter } from "../source-sync/auxiliary.js";
 import { agentOfRun, routeTrace } from "../otel/genai.js";
@@ -571,6 +573,14 @@ async function cliSpec(launch: RunLaunch, run: AdapterRun, deps: CliSpecDeps, cl
   // key.
   const login = sendsNoModelKey(launch, deps.env ?? {}) ? undefined : await runLoginOf(deps, keyed, name, launch, hold);
   const env = withClaudeLogin(cliRunEnv(deps.env, deps.data, claimed, launch.plane, runKey, claim), login);
+  if (launch.harnessCredential) {
+    for (const key of [...Object.values(NATIVE_CREDENTIAL_KEYS), "GEMINI_API_KEY"]) delete env[key];
+    const opened = deps.sealKey
+      ? await claimNativeCredential(deps.store, claim, launch, { data: deps.data, env: deps.env, sealKey: deps.sealKey })
+      : await heldOrThrow("this run's native provider credential").nativeHarnessCredential();
+    hold(Object.values(opened));
+    layHarnessKeys(env, opened);
+  }
   // A plan-billed recipe's keys saved for its harness alone (harness-keys.ts), opened at each claim for this run's harness
   // and no other (a run's own process asks its runner, which opens its claim's own: held.ts harnessKeys), held by the
   // redactors, and laid on the adapter's environment alone, never enumerable (layHarnessKeys): the tools' plane copies
@@ -587,7 +597,7 @@ async function cliSpec(launch: RunLaunch, run: AdapterRun, deps: CliSpecDeps, cl
   const recipe = name === undefined ? undefined : planRecipeOf(deps.env ?? {}, name);
   const recipeKeys = recipe?.keys;
   let personOnly: string | undefined;
-  if (recipe !== undefined && recipeKeys?.length) {
+  if (recipe !== undefined && recipeKeys?.length && !launch.harnessCredential) {
     for (const key of recipeKeys) delete env[key];
     if (heldRefusal === undefined) {
       const opened = deps.sealKey ? await openHarnessKeys(deps.store, deps.sealKey, recipe) : ((await runnerSeam()?.harnessKeys(recipe.digest)) ?? {});

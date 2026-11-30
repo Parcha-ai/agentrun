@@ -1,7 +1,7 @@
 import {CLI_LEARNING_BINDING,CLI_LEARNING_RUN,CLI_LEARNING_PATHS} from "./cli-learning/schema.js";
 import { OBSERVATION_PATHS } from './observation/schema.js';
 import { SDK_BINDING, SDK_PATHS, SDK_RUN } from "./sdk/schema.js";
-import { NATIVE_BINDING, NATIVE_RUN, NATIVE_PATHS } from "./native/schema.js";
+import { NATIVE_BINDING, NATIVE_RUN, NATIVE_PATHS, HARNESS_CREDENTIAL_REFERENCE } from "./native/schema.js";
 import { SOURCE_RUNTIMES } from "./native/runtimes.js";
 import { SOURCE_NATIVE_EXCLUSIONS } from "./native/source-snapshot-types.js";
 import { SOURCE_DESTINATION_NATIVE_EXCLUSIONS } from "./source-sync/tool-selection.js";
@@ -523,15 +523,24 @@ const CREDIT_FIELDS = {
   credits_charged: { type: "integer", minimum: 0, description: "Set only on a run billed in credits, by a host that bills that way, whose dollar figures are then null: the credits the run's own charges count, a held charge at its hold, a settled one at what it settled, a released one at 0. Absent on this server, which bills in dollars.", "x-agentrun-serve": "credits/1" },
   credits_held: { type: "integer", minimum: 0, description: "Set only beside `credits_charged`: the part of it still held, which may settle lower. 0 once nothing is held. Absent on this server.", "x-agentrun-serve": "credits/1" },
 };
+
+const EXTERNAL_PLATFORM_COST_FIELDS = {
+  model_payment: { const: "external_provider", description: "The run's admitted private native credential grant assigns the native model bill to the customer's provider account. The model bill is outside these platform figures and this run's dollar cap.", "x-agentrun-serve": "externalmodel/1" },
+  platform_usd: { type: ["number", "null"], minimum: 0, description: "Platform usage measured in this read, excluding the native provider bill. Null when a platform charge is unknown or only bounded; never an estimate of provider model spend.", "x-agentrun-serve": "externalmodel/1" },
+  platform_billable_usd: { type: ["number", "null"], minimum: 0, description: "The platform lines marked billable, with infrastructure redo left out. Null when a billable platform charge is unknown or only bounded.", "x-agentrun-serve": "externalmodel/1" },
+  platform_unpriced: { type: "integer", minimum: 0, description: "Platform charges with no exact price, including those known only as a bound. No native provider-model charge is counted here.", "x-agentrun-serve": "externalmodel/1" },
+  platform_so_far_usd: { type: "number", minimum: 0, description: "The exact known part of platform usage; a held amount is excluded. This is not a known total when platform_usd is null.", "x-agentrun-serve": "externalmodel/1" },
+};
 const RUN_USAGE = {
   type: "object", additionalProperties: false, required: ["run_id", "ended_at", "currency", "total", "lines", "browser_sessions", "computer_intervals", "infra_usd", "reason"],
   properties: {
+    ...EXTERNAL_PLATFORM_COST_FIELDS,
     run_id: ref("schemas/Id"),
     ended_at: { type: ["string", "null"], format: "date-time", description: "When the run ended: the moment the lines cover. Null while it is at work. The lines change only while the run works, and a follow-up can open an ended run again (a trigger's often does); its next end is a later one. Keep `ended_at` beside the lines: a later read with another `ended_at`, or null, means the run moved since. `run.ended` fires at each end." },
     currency: { const: "USD" },
     total: {
       type: ["object", "null"], additionalProperties: false, required: ["usd"], description: "The run's cost, joined from its lines. Null with no lines.",
-      properties: { usd: { type: ["number", "null"], minimum: 0, description: "The run's booking joined by the rule `cost.usd` is: the run's `cost.usd` on GET /runs/{run_id}, always. Null when a charge of it is unknown. A `compute_time` line that is `unpriced`, and any line's `unheld_quantity`, ran outside the run's booking and are not in it." }, ...COST_WORDS },
+      properties: { usd: { type: ["number", "null"], minimum: 0, description: "The run's booking joined by the rule `cost.usd` uses. A run with `model_payment: external_provider` exposes platform booking here even while its provider model bill makes the aggregate `cost.usd` unknown. Null when a charge of it is unknown. A `compute_time` line that is `unpriced`, and any line's `unheld_quantity`, ran outside the run's booking and are not in it." }, ...COST_WORDS },
     },
     lines: { type: ["array", "null"], items: RUN_USAGE_LINE, description: "`tokens` lines first, then `tools`, then `browser_time`, then `compute_time`, each by its model, charger or provider (`compute_time` then by resource). A meter the run used nothing of has no line. Null when the server can't split the run (`reason`)." },
     browser_sessions: { type: ["array", "null"], items: BROWSER_SESSION, description: "One record per browser session the run opened, in the order it opened them, for matching `browser_time` to the provider's own records and invoice by its session id. Empty for a run that opened none. Null exactly when `lines` is. Its words are cut of this server's secrets and the run's sign-ins, as the lines' names are.", "x-agentrun-serve": "runusage/2" },
@@ -4334,6 +4343,7 @@ const FIELD_EXTENSIONS: Record<string, Record<string, Json>> = {
     free_model_requests: { type: "integer", minimum: 1, description: "The most requests on free models a run makes: a free model's catalog price is all zeros, so a dollar cap cannot stop it. AGENTRUN_FREE_MODEL_REQUESTS, else 60. The request after that many is not sent, and the run ends `failed`, its error `spend_cap_reached` with `limit` `requests`: \"Not sent: this run reached its 60-request limit for free models.\" (the number is this one). Every free model's request counts, the run's own, its subagents', its side calls and any cut by a crash, capped or not; a paid request, a paid tool call and a workflow decision never do. ChatGPT-plan requests don't count.", "x-agentrun-serve": "freerequests/1" },
   },
   MessageCreate: {
+    harness_credential: { ...HARNESS_CREDENTIAL_REFERENCE, description: "The exact current native provider binding and, for a shared account, its generation. Required for a delegated native follow-up; carries no provider key.", "x-agentrun-serve": "native/1" },
     // messagesaid/1: the person's own words beside a host's text, for learning.
     said: { type: "string", minLength: 1, maxLength: SAID_MAX, pattern: "\\S", description: `The person's own words, when \`content\` is a host's text around them (a preamble, an earlier report, turn instructions): what the run's learning keeps of this message (the one line it appends to the agent's corrections.md, and the follow-up in its compile turn's traces), in place of \`content\`. The model gets \`content\` only, never \`said\`; \`said\` need not appear inside it. Absent, learning keeps \`content\`, as before, or nothing with \`learn: false\`. 422 \`input_invalid\` at \`said\`, nothing written: reason \`wrong_type\` when it is not a string, \`empty\` when it is empty after trimming, \`too_long\` past ${SAID_MAX} characters, counted in Unicode code points (an emoji is one). Text shaped like a secret is not refused here: the learning's checks refuse its line, as any correction's. Offered where \`features.messages.said\` is true.`, "x-agentrun-serve": "messagesaid/1" },
     // messagelearn/1: a message the run's learning keeps nothing of, for a host that cannot send said.
@@ -4345,6 +4355,7 @@ const FIELD_EXTENSIONS: Record<string, Record<string, Json>> = {
   Cost: {
     ...SO_FAR,
     ...CREDIT_FIELDS,
+    ...EXTERNAL_PLATFORM_COST_FIELDS,
     // costunknown/1: why an ended run's cost is unknown when no charge it counts says so.
     unknown: { type: "string", enum: ["booking_unread"], description: "Set only on a run that has ended, beside a null `usd` that neither `unpriced` nor `upper_bound` explains: why its cost is unknown. `booking_unread`: its end could not read the run's booking within its bound and stored the cost unknown, and this read found no booked request to read it from. A reader that bills holds the run, as on any null. Absent whenever the booking reads: an end that stored its cost unknown while the booking is priced reads the booking's figure (and `unpriced` with `so_far_usd` beside a null for a charge of no known cost).", "x-agentrun-serve": "costunknown/1" },
     // costbasis/1: a run's tokens beside its cost.
@@ -4382,6 +4393,7 @@ const FIELD_EXTENSIONS: Record<string, Record<string, Json>> = {
     },
   },
   RunCreate: {
+    harness_credential: { ...HARNESS_CREDENTIAL_REFERENCE, description: "The exact current native provider binding and, for a shared account, its generation. Required for a delegated native run; carries no provider key.", "x-agentrun-serve": "native/1" },
     model_key: RUN_MODEL_KEY,
     keys: RUN_TOOL_KEYS,
     mcp_auth: { ...MCP_RUN_AUTH, description: `${MCP_RUN_AUTH.description as string} Each names a saved MCP server that takes that shape: headers for one whose \`auth.type\` is per_run, a binding for a per-run Composio server (422 at \`mcp_auth.<server>\` otherwise, and at the binding's field for a malformed user or account, no run made). Sealed into the run's launch for its life, read at each claim, and erased by the write that ends it; never in its saved body, its timeline, its view or an Idempotency-Key's fingerprint (a retry with a new credential answers the first request's run).` },
@@ -4882,7 +4894,7 @@ const FIELD_EXTENSIONS: Record<string, Record<string, Json>> = {
     },
     source_deployment: {
       oneOf: [{ const: false }, { type: "object", additionalProperties: false, required: ["version", "runtimes", "scopes"],
-        properties: { version: { const: 1 }, project_review: { const: 1, description: "Atomic acknowledgment of exact settled receipts under the reviewed saved setup and revision, with readable confirmation." }, tool_selection: { const: 1, description: "Revision-checked destination tool choices that preserve native permissions and immutable setup bytes." }, setup_restore: { const: 1, description: "Owner/operator restoration of the exact accepted setup cache, without changing source or managed project state." }, runtimes: { type: "array", items: { enum: [...SOURCE_RUNTIMES] } }, scopes: { type: "array", items: { const: "setup" } }, native_exclusions: { type: "array", items: { enum: [...SOURCE_NATIVE_EXCLUSIONS] } }, destination_native_exclusions: { type: "array", items: { enum: [...SOURCE_DESTINATION_NATIVE_EXCLUSIONS] } }, repository: { type: "object", additionalProperties: false, required: ["version", "provider", "access"], properties: { version: { const: 1 }, provider: { const: "github" }, access: { const: "read" } } } } }],
+        properties: { version: { const: 1 }, harness_credentials: { const: 1, description: "Delegated host agent-scoped native credential custody." }, harness_accounts: { const: 1, description: "Delegated host workspace provider accounts with explicit agent grants and pinned shared generations." }, project_review: { const: 1, description: "Atomic acknowledgment of exact settled receipts under the reviewed saved setup and revision, with readable confirmation." }, tool_selection: { const: 1, description: "Revision-checked destination tool choices that preserve native permissions and immutable setup bytes." }, setup_restore: { const: 1, description: "Owner/operator restoration of the exact accepted setup cache, without changing source or managed project state." }, runtimes: { type: "array", items: { enum: [...SOURCE_RUNTIMES] } }, scopes: { type: "array", items: { const: "setup" } }, native_exclusions: { type: "array", items: { enum: [...SOURCE_NATIVE_EXCLUSIONS] } }, destination_native_exclusions: { type: "array", items: { enum: [...SOURCE_DESTINATION_NATIVE_EXCLUSIONS] } }, repository: { type: "object", additionalProperties: false, required: ["version", "provider", "access"], properties: { version: { const: 1 }, provider: { const: "github" }, access: { const: "read" } } } } }],
       description: "Setup upload and deployment support, or false when this profile does not serve source routes. Setup captures instructions and skills without application files or Git history; Move enables managed execution after a complete validated upload.",
       "x-agentrun-serve": "sourcedeployment/1",
     },
@@ -5220,12 +5232,12 @@ export function openapiDocument(capabilityOf: (operationId: string) => string | 
   fields.push(...SCOPED_TOOLS.map((name) => `DefinitionInput.tool_settings.${name}.scope`));
   // agentjev/1: an agent's own Jev off on its web tools, inside its tool settings (AGENT_TOOL_SETTINGS).
   fields.push(...JEV_TOOLS.map((name) => `DefinitionInput.tool_settings.${name}.jev`));
-  // inlineagent/1: POST /runs' body, the run fields of POST /agents/{agent_id}/runs (RunCreate, as extended above) but a
-  // pinned revision and a trigger firing (an inline agent has no trigger), with the agent given inline as POST /agents takes
-  // one and its reference in the system that owns it.
+  // inlineagent/1: POST /runs' body, the run fields of POST /agents/{agent_id}/runs (RunCreate, as extended above) except a
+  // pinned revision, trigger firing or native credential grant, with the agent given inline as POST /agents takes one
+  // and its reference in the system that owns it. Native credential grants authorize stored agents alone.
   const runCreate = schemas.RunCreate as Json & { properties: Record<string, Json> };
   const agentCreate = schemas.AgentCreate as Json & { properties: Record<string, Json> };
-  const { revision: _pinned, trigger_firing: _firing, ...runFields } = runCreate.properties;
+  const { revision: _pinned, trigger_firing: _firing, harness_credential: _nativeGrant, ...runFields } = runCreate.properties;
   schemas.ExternalRef = { ...EXTERNAL_REF, "x-agentrun-serve": "inlineagent/1" };
   schemas.RunCreateInline = {
     type: "object", additionalProperties: false, required: ["external", "definition", "input"],

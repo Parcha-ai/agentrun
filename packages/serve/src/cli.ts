@@ -20,6 +20,7 @@ import type { LearningMode } from "./learning.js";
 import type { Serve, ServeOptions } from "./server.js";
 import { API_ONLY_ENV, HOST_APPROVALS_ENV, COMPOSIO_PER_RUN_BOOTSTRAP_ENV, API_ONLY_MCP_ORIGINS_ENV, apiOnlyMcpOriginsFrom, NO_COST_WORDS_ENV, RUN_KEYS_ENV, SHARE_HOST_ENV, switchFrom, WEB_JEV_OFF_ENV, WORKSPACE_MCP_PUBLIC_HTTPS_ENV } from "./env-switch.js";
 import { WORKSPACE_TOKENS_ENV, workspaceTokenIds } from "./workspace-scope.js";
+import { HOST_HARNESS_CREDENTIALS_ENV } from "./harness-credential.js";
 import { harnessModulesOf, harnessRecipesOf } from "./harness-table.js";
 import { hookOrigin, LAUNCH_HOOK_SECRET_ENV, LAUNCH_HOOK_URL_ENV, type LaunchHook, launchHookFrom } from "./trigger-launch-hook.js";
 import { surviveClosedPipes } from "./closed-pipes.js";
@@ -614,6 +615,7 @@ if (process.argv[2] === "eval-template") {
   // AGENTRUN_API_ONLY_MCP_ORIGINS: the MCP origins its token may save a per_run server at (api-only.ts), read with it alone.
   let apiOnly: boolean;
   let hostApprovals: boolean;
+  let hostHarnessCredentials: boolean;
   let runKeys: boolean;
   let noCostWords: boolean;
   // --share-host, or AGENTRUN_SHARE_HOST=1: shares under /r/ alone (share-host.ts), with no runner beside the server.
@@ -628,6 +630,8 @@ if (process.argv[2] === "eval-template") {
   try {
     apiOnly = switchFrom(API_ONLY_ENV);
     hostApprovals = switchFrom(HOST_APPROVALS_ENV);
+    hostHarnessCredentials = switchFrom(HOST_HARNESS_CREDENTIALS_ENV);
+    if (hostHarnessCredentials && process.env.AGENTRUN_ACCOUNTS !== "0") throw new TypeError(`${HOST_HARNESS_CREDENTIALS_ENV} requires AGENTRUN_ACCOUNTS=0.`);
     if (hostApprovals && !apiOnly && process.env.AGENTRUN_ACCOUNTS !== "0") throw new TypeError(`${HOST_APPROVALS_ENV} requires AGENTRUN_ACCOUNTS=0 or ${API_ONLY_ENV}=1.`);
     runKeys = switchFrom(RUN_KEYS_ENV);
     noCostWords = switchFrom(NO_COST_WORDS_ENV);
@@ -717,6 +721,7 @@ if (process.argv[2] === "eval-template") {
       ...(accounts ? { accounts, openSetup: !publicUrl, countSessions: true } : {}), ...(apiOnly ? { apiOnly } : {}), ...(shareHost ? { shareHost } : {}), ...(launchHook ? { launchHook } : {}), ...(runKeys ? { runKeys } : {}), ...(noCostWords ? { noCostWords } : {}),
       ...(apiOnlyMcpOrigins.length ? { apiOnlyMcpOrigins } : {}), ...(workspaceMcpPublicHttps ? { workspaceMcpPublicHttps } : {}),
       ...(hostApprovals ? { hostApprovals } : {}),
+      ...(hostHarnessCredentials ? { hostHarnessCredentials } : {}),
       ...(composioPerRunBootstrap ? { composioPerRunBootstrap } : {}),
       // The proxies whose X-Forwarded-For the sign-in limit reads (comma-separated); none unless set.
       ...(trustedProxies.length ? { trustedProxies } : {}),

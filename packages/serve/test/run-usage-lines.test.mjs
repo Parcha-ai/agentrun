@@ -245,6 +245,32 @@ function snapshotStore(run, { entries = [], submissions = [], launch, rounds = 0
 const ENDED = Date.UTC(2026, 10, 19, 10, 0, 0);
 const ended = (extra = {}) => ({ id: "run_1", state: "ended", endedAt: ENDED, importedFrom: null, ...extra });
 
+test("an externally billed native model leaves its measured platform usage visible, with unknown platform charges still unknown", async () => {
+  const { runUsageOverStore } = await import("../dist/run-usage.js");
+  const grant = {
+    version: 1, model_payment: "external_provider", binding_id: "11111111-1111-4111-8111-111111111111", generation: 1,
+    agentId: "agent-1", runId: "run_1", revision: "rev-1", sourceId: "a".repeat(64), snapshot: "b".repeat(64),
+    runtime: "cursor", fingerprint: "c".repeat(64), model: "native-model",
+  };
+  const launch = { input: {}, title: "t", place: { mode: "runner" }, harness: "cursor", harness_credential: grant };
+  for (const unknown of [false, true]) {
+    const entries = [...keys(), e(1, "agentrun.message", { role: "model", text: "Done." }), ...paid(1, "search", "parallel", 0.03),
+      ...(unknown ? paid(2, "search", "parallel", null) : [])];
+    const { store } = snapshotStore(ended(), { launch, entries });
+    const read = await runUsageOverStore(store, "run_1");
+    assert.equal(read.reason, null, "native model work without a gateway booking does not hide the paid tool ledger");
+    assert.equal(read.model_payment, "external_provider");
+    assert.equal(read.platform_usd, unknown ? null : 0.03);
+    assert.equal(read.platform_billable_usd, unknown ? null : 0.03);
+    assert.equal(read.platform_so_far_usd, 0.03);
+    assert.equal(read.platform_unpriced, unknown ? 1 : 0);
+    assert.deepEqual(read.lines.map(one => one.meter), ["tools"], "no fabricated zero-dollar model line");
+    const ordinary = await runUsageOverStore(snapshotStore(ended(), { entries, launch: { ...launch, harness_credential: undefined } }).store, "run_1");
+    assert.equal(ordinary.reason, "not_booked", "a harness name alone cannot claim externally billed model authority");
+    assert.equal(ordinary.model_payment, undefined);
+  }
+});
+
 test("an ended run's usage is read in one snapshot of the store, every read of it: its state, launch and journal (its rounds no longer decide whether it has lines)", async () => {
   const { runUsageOverStore } = await import("../dist/run-usage.js");
   const { store, reads } = snapshotStore(ended(), { entries: [...keys(), ...reported(7, 1, "m", 0.01, usage(10, 1))] });

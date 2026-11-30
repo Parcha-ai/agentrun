@@ -5,6 +5,8 @@
 export const API_ONLY_ENV = "AGENTRUN_API_ONLY";
 /** Delegate individual tool approvals to an accounts-off server's trusted backend. */
 export const HOST_APPROVALS_ENV = "AGENTRUN_HOST_APPROVALS";
+/** Delegate agent-specific native provider credentials to an accounts-off trusted host. */
+export const HOST_HARNESS_CREDENTIALS_ENV = "AGENTRUN_HOST_HARNESS_CREDENTIALS";
 /** Permit environment-backed per-run Composio provisioning by the API token on the full server. */
 export const COMPOSIO_PER_RUN_BOOTSTRAP_ENV = "AGENTRUN_COMPOSIO_PER_RUN_BOOTSTRAP";
 /** The run-keys setting (run-keys.ts). */
@@ -23,6 +25,7 @@ export const WORKSPACE_MCP_PUBLIC_HTTPS_ENV = "AGENTRUN_API_ONLY_WORKSPACE_MCP_P
 const MEANS = {
   [API_ONLY_ENV]: ["serve the run API only", "the whole server"],
   [HOST_APPROVALS_ENV]: ["allow the configured operator token to answer tool approvals with accounts off", "tool approvals require the owner's password session"],
+  [HOST_HARNESS_CREDENTIALS_ENV]: ["allow agent-specific native credentials through the configured operator token with accounts off", "native provider credentials use the server's ordinary local settings"],
   [COMPOSIO_PER_RUN_BOOTSTRAP_ENV]: ["allow environment-backed per-run Composio provisioning by the API token", "Composio provisioning requires the owner's session on the full server"],
   [RUN_KEYS_ENV]: ["each run brings the tool keys this server does not hold"],
   [SHARE_HOST_ENV]: ["serve shares under /r/ alone", "the whole server"],

@@ -44,6 +44,8 @@ import { sendCommand } from "./runner/commands.js";
 import { refuseLearnWhileEarlierRunner, refuseWhileNoRunner } from "./runner/presence.js";
 import { RevisionMoved, AgentDeleting, AgentPurged, AgentArchived, AnswerTaken, ExternalBodyConflict, FiringMoved, type LaunchSealed, type NewRevision, type RevisionRow, RunFinal, type RunOrigin, type RunRow, type Store, StoreConstraint, StoreLaunchMissing } from "./store/index.js";
 import { canonical } from "./store/agent-body.js";
+import type { HarnessCredentialGrant, HarnessCredentialReference } from "./harness-credential.js";
+import type { SettingsGuard } from "./store/store.js";
 import { sourceSyncOf } from "./source-sync/types.js";
 import { toolingOf } from "./tools.js";
 import { type Plane, planeFor, type ToolSettingsMap } from "./tool-plane.js";
@@ -433,6 +435,8 @@ type StartBody = { readonly maxCostUsd?: number; readonly place?: unknown; reado
  *  the per-server run choices (approvers, documents, box reach). The switch wires the server's own to each; a start calls
  *  them in the old order, with the old words. */
 export interface StartDeps {
+  /** A trusted host's native credential admission, pinned to this exact selected revision. */
+  nativeCredential?(entry: AgentEntry, revision: Revision, reference?: HarnessCredentialReference): Promise<NativeCredentialAdmission | undefined>;
   /** Read the pinned immutable source through the bounded, verified snapshot reader. Missing evidence refuses admission. */
   sourceSnapshot?(agentId: string, digest: string): Promise<import("./native/source-snapshot-types.js").SourceSnapshot>;
   /** A new run id; defaults to a UUIDv7. */
@@ -528,6 +532,7 @@ export interface StartDeps {
 /** How a run is asked to start, beyond its create body: a trigger and its firing, an idempotency or firing origin, whether
  *  it must have a cap (a trigger's), and who its first message is from when the person did not write it. */
 export interface StartOptions {
+  readonly harnessCredential?: HarnessCredentialReference;
   readonly trigger?: RunTrigger;
   /** The run's launch secrets, sealed for its id once it has one (the create body's mcp_auth and model_key, server.ts),
    *  given the launch the start prepared and where its model requests go (run-model-key.ts keyTargetOf), which the sealer
@@ -542,6 +547,12 @@ export interface StartOptions {
   readonly keys?: readonly string[];
   /** The firing the run starts, in the run's own write (store.runs.create `firing`): a launch hook's host's start. */
   readonly firing?: { triggerId: string; key: string };
+}
+
+export interface NativeCredentialAdmission {
+  runnable: StartDeps["runnable"];
+  modelOf: StartDeps["modelOf"];
+  bind(runId: string, launch: RunLaunch): Promise<{ grant: HarnessCredentialGrant; guards: SettingsGuard[]; seal(previous: Uint8Array | null): Uint8Array }>;
 }
 
 /** A no-op redactor, when the server gives none: no secret is cut (the switch wires the real shown for a learning run). */
@@ -685,7 +696,7 @@ async function reserveRunId(store: Pick<Store, "settings" | "runs" | "runOfOrigi
  *  (store.runs.create), which a runner reads at its claim. No process, no door, no setup file: where the run runs is the
  *  runner's. Under `origin`, a key that already started a run gets that run (the store's one-run-per-key), so a retry never
  *  starts a second. */
-export async function startRun(store: Store, deps: StartDeps, entry: AgentEntry, body: Json, { trigger, origin, capped = false, from, title, sealed, keys, firing }: StartOptions = {}): Promise<RunRow> {
+export async function startRun(store: Store, deps: StartDeps, entry: AgentEntry, body: Json, { trigger, origin, capped = false, from, title, sealed, keys, firing, harnessCredential }: StartOptions = {}): Promise<RunRow> {
   if (sourceSyncOf(entry.revision?.body)) {
     // Re-delivery of a firing that already admitted a run is not a new start and needs no new project preparation.
     if (origin) {
@@ -702,7 +713,9 @@ export async function startRun(store: Store, deps: StartDeps, entry: AgentEntry,
   }
   if ((entry.revision?.body as {cli_learning?:unknown})?.cli_learning) throw new ApiError("agent_not_runnable", "Start the next prompt in your existing CLI session. AgentRun records its learning; it does not launch this connection.");
   if ((entry.revision?.body as {sdk?:unknown})?.sdk) throw new ApiError("agent_not_runnable", "This agent runs in your backend SDK. Start it through its SDK learning wrapper; AgentRun does not launch its tools or credentials.");
-  const { launch, revision } = await prepareLaunch(deps, entry, body, { ...(trigger ? { trigger } : {}), capped, ...(from ? { from } : {}), ...(title !== undefined ? { title } : {}), ...(keys ? { keys } : {}) });
+  const prepared = await prepareLaunch(deps, entry, body, { ...(trigger ? { trigger } : {}), capped, ...(from ? { from } : {}), ...(title !== undefined ? { title } : {}), ...(keys ? { keys } : {}), ...(harnessCredential ? { harnessCredential } : {}) });
+  let { launch } = prepared;
+  const { revision, nativeCredential } = prepared;
   const repositoryGuards = sourceSyncOf(revision.body) ? [...await repositoryRunGuards(store, entry.agent.id, revision.body), ...await toolSelectionRunGuards(store, entry.agent.id, revision.body)] : [];
   const source = sourceSyncOf(revision.body);
   if (source && !deps.sourceSnapshot) throw new ApiError("agent_not_runnable", "Verify this source's current account requirements before starting a run.");
@@ -728,8 +741,13 @@ export async function startRun(store: Store, deps: StartDeps, entry: AgentEntry,
     throw error;
   }
   try {
+    const native = await nativeCredential?.bind(runId, launch);
+    if (native) { launch = { ...launch, harnessCredential: native.grant }; repositoryGuards.push(...native.guards); }
     const labels = labelsOf(body.labels);
-    return await withHeldFiles(store, deps, runId, entry.agent.id, revision, launch, (launch) => store.runs.create({ id: runId, agentId: entry.agent.id, revisionId: revision.id, expectedCurrent: entry.agent.currentRevision, ...(repositoryGuards.length ? { settingsGuards: repositoryGuards } : {}), ...(sourceTools.mcpGuards.length ? { mcpGuards: sourceTools.mcpGuards } : {}), ...(origin ? { origin } : {}), ...(labels ? { labels } : {}), ...(firing ? { firing } : {}) }, { body: launchBody(launch), ...(sealed ? { sealed: sealed(runId, launch, target) } : {}) }));
+    return await withHeldFiles(store, deps, runId, entry.agent.id, revision, launch, (launch) => {
+      const initial = sealed?.(runId, launch, target) ?? null;
+      return store.runs.create({ id: runId, agentId: entry.agent.id, revisionId: revision.id, expectedCurrent: entry.agent.currentRevision, ...(repositoryGuards.length ? { settingsGuards: repositoryGuards } : {}), ...(sourceTools.mcpGuards.length ? { mcpGuards: sourceTools.mcpGuards } : {}), ...(origin ? { origin } : {}), ...(labels ? { labels } : {}), ...(firing ? { firing } : {}) }, { body: launchBody(launch), ...((sealed || native) ? { sealed: native ? native.seal(initial) : initial } : {}) });
+    });
   } catch (error) {
     // A used origin key never makes a second run: the store refuses it (StoreConstraint) and writes nothing, so an
     // origin retry lands here too. Its name is taken back only when no run of this id was made (an answer lost after its
@@ -941,7 +959,7 @@ async function startInlineOnce(store: Pick<Store, "runs" | "runOfOrigin" | "agen
  *  caller INSERTs the run with it (startRun; an inline agent's run, which writes its agent and revision in the same
  *  transaction). `revision`: the revision the run starts on, given (an inline agent's, not yet stored), in place of the
  *  one the body pins or the agent's current (deps.pinnedOf). */
-export async function prepareLaunch(deps: StartDeps, entry: AgentEntry, body: Json, { trigger, capped = false, from, title: given, revision: onRevision, keys }: Omit<StartOptions, "origin"> & { readonly revision?: Revision } = {}): Promise<{ launch: RunLaunch; revision: Revision }> {
+export async function prepareLaunch(deps: StartDeps, entry: AgentEntry, body: Json, { trigger, capped = false, from, title: given, revision: onRevision, keys, harnessCredential }: Omit<StartOptions, "origin"> & { readonly revision?: Revision } = {}): Promise<{ launch: RunLaunch; revision: Revision; nativeCredential?: NativeCredentialAdmission }> {
   const pinnedOf = onRevision ? async () => ({ revision: onRevision, version: entry.version }) : () => deps.pinnedOf(entry, body);
   const issues = deps.runBodyIssues(body);
   if (issues.length) {
@@ -990,7 +1008,8 @@ export async function prepareLaunch(deps: StartDeps, entry: AgentEntry, body: Js
   // Checked as pinned: an earlier revision with no pin is pinned now, once (StartDeps.pinFirst); one that could not be, as
   // its server could not be listed, is refused with the rest (runnable). A held run kept from running by its model alone
   // is not refused: those words ride its hold, for its start to answer (computer-held.ts).
-  const modelRefused = await deps.runnable(deps.pinFirst ? await deps.pinFirst(revision, entry.agent.id) : revision, place, { capped: cap !== undefined, carried, held: hold !== undefined, agent: entry.agent.id });
+  const nativeCredential = await deps.nativeCredential?.(entry, revision, harnessCredential);
+  const modelRefused = await (nativeCredential?.runnable ?? deps.runnable)(deps.pinFirst ? await deps.pinFirst(revision, entry.agent.id) : revision, place, { capped: cap !== undefined, carried, held: hold !== undefined, agent: entry.agent.id });
   // The title shows on the run's page, the runs list and Mission Control: built from its input as shown, each held value
   // redacted before a long one is cut (a cut key could no longer be found). Read whole first (redactedOutputWhole): an input
   // a held value is split across two fields of is "[redacted]", so a workflow's title is made of none of it.
@@ -1004,7 +1023,7 @@ export async function prepareLaunch(deps: StartDeps, entry: AgentEntry, body: Js
   const plane: Plane = tooling ? planeFor(withCarried(deps.planeEnv(), carried), tooling, deps.toolSettings(), { capped: cap !== undefined, run: true }) : {};
   // The run's model, resolved once, at start (the runner reads launch.model only). None for a held run whose model was
   // refused: resolving it would throw those words, and its claim takes the stand-in on its revision's model (computer-held.ts).
-  const model = modelRefused ? undefined : await deps.modelOf(entry, revision);
+  const model = modelRefused ? undefined : await (nativeCredential?.modelOf ?? deps.modelOf)(entry, revision);
   // The run's Archil disk, chosen now and kept in its launch (run-launch.ts archilDisk): the one the body names (a disk per
   // customer), else its agent's when it has one; with neither, its claim makes the agent's.
   const named = isObject(body.archil_disk) && typeof body.archil_disk.disk_id === "string" ? body.archil_disk.disk_id : undefined;
@@ -1051,7 +1070,7 @@ export async function prepareLaunch(deps: StartDeps, entry: AgentEntry, body: Js
     ...(archilDisk ? { archilDisk } : {}),
     ...(hold ? { hold: modelRefused ? { ...hold, refused: modelRefused } : hold } : {}),
   };
-  return { launch, revision };
+  return { launch, revision, ...(nativeCredential ? { nativeCredential } : {}) };
 }
 
 /** For tests and the switch: the issue list an input refusal carries. */

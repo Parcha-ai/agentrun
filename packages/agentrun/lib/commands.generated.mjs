@@ -25,6 +25,82 @@ export const COMMANDS = [
   {
     "command": [
       "agents",
+      "bind-source-harness-account"
+    ],
+    "operationId": "bindSourceHarnessAccount",
+    "method": "PUT",
+    "path": "/agents/{agent_id}/source/harness-account",
+    "pathParams": [
+      "agent_id"
+    ],
+    "multiSegment": [],
+    "query": [],
+    "headers": [],
+    "bodyFlags": [
+      {
+        "name": "workspace_id",
+        "type": "string",
+        "required": true,
+        "description": ""
+      },
+      {
+        "name": "snapshot",
+        "type": "string",
+        "required": true,
+        "description": ""
+      },
+      {
+        "name": "revision",
+        "type": "string",
+        "required": true,
+        "description": ""
+      },
+      {
+        "name": "expected_binding_id",
+        "type": "string",
+        "required": true,
+        "description": ""
+      },
+      {
+        "name": "expected_generation",
+        "type": "integer",
+        "required": true,
+        "description": ""
+      },
+      {
+        "name": "request_id",
+        "type": "string",
+        "required": true,
+        "description": ""
+      },
+      {
+        "name": "account_id",
+        "type": "string",
+        "required": true,
+        "description": ""
+      },
+      {
+        "name": "account_generation",
+        "type": "integer",
+        "required": true,
+        "description": ""
+      }
+    ],
+    "bodyFill": {
+      "accept_external_provider_billing": true
+    },
+    "hasBody": true,
+    "bodyRequired": true,
+    "bodyTypes": [
+      "application/json"
+    ],
+    "secretBody": false,
+    "raw": false,
+    "summary": "Explicitly authorize this imported agent to use a shared account; no credential is copied"
+  },
+  {
+    "command": [
+      "agents",
       "bind-source-repository"
     ],
     "operationId": "bindSourceRepository",
@@ -394,6 +470,57 @@ export const COMMANDS = [
   {
     "command": [
       "agents",
+      "get-native-provider-account"
+    ],
+    "operationId": "getNativeProviderAccount",
+    "method": "GET",
+    "path": "/native-provider/accounts/{account_id}",
+    "pathParams": [
+      "account_id"
+    ],
+    "multiSegment": [],
+    "query": [
+      {
+        "name": "workspace_id",
+        "type": "string",
+        "required": true,
+        "description": ""
+      }
+    ],
+    "headers": [],
+    "bodyFlags": [],
+    "hasBody": false,
+    "bodyRequired": false,
+    "bodyTypes": [],
+    "secretBody": false,
+    "raw": false,
+    "summary": "Read nonsecret account generation, authorized agents and active-run impact"
+  },
+  {
+    "command": [
+      "agents",
+      "get-source-harness-credential"
+    ],
+    "operationId": "getSourceHarnessCredential",
+    "method": "GET",
+    "path": "/agents/{agent_id}/source/harness-credential",
+    "pathParams": [
+      "agent_id"
+    ],
+    "multiSegment": [],
+    "query": [],
+    "headers": [],
+    "bodyFlags": [],
+    "hasBody": false,
+    "bodyRequired": false,
+    "bodyTypes": [],
+    "secretBody": false,
+    "raw": false,
+    "summary": "Read agent-scoped native provider credential metadata through the delegated host"
+  },
+  {
+    "command": [
+      "agents",
       "get-source-sync"
     ],
     "operationId": "getSourceSync",
@@ -495,6 +622,33 @@ export const COMMANDS = [
     "secretBody": false,
     "raw": false,
     "summary": "Each learned workflow revision's promotion: its replay's numbers and whether it serves"
+  },
+  {
+    "command": [
+      "agents",
+      "list-native-provider-accounts"
+    ],
+    "operationId": "listNativeProviderAccounts",
+    "method": "GET",
+    "path": "/native-provider/accounts",
+    "pathParams": [],
+    "multiSegment": [],
+    "query": [
+      {
+        "name": "workspace_id",
+        "type": "string",
+        "required": true,
+        "description": ""
+      }
+    ],
+    "headers": [],
+    "bodyFlags": [],
+    "hasBody": false,
+    "bodyRequired": false,
+    "bodyTypes": [],
+    "secretBody": false,
+    "raw": false,
+    "summary": "List shared native provider accounts in one explicit workspace through the delegated host only"
   },
   {
     "command": [
@@ -637,6 +791,114 @@ export const COMMANDS = [
   {
     "command": [
       "agents",
+      "revoke-native-provider-account"
+    ],
+    "operationId": "revokeNativeProviderAccount",
+    "method": "DELETE",
+    "path": "/native-provider/accounts/{account_id}",
+    "pathParams": [
+      "account_id"
+    ],
+    "multiSegment": [],
+    "query": [],
+    "headers": [],
+    "bodyFlags": [
+      {
+        "name": "workspace_id",
+        "type": "string",
+        "required": true,
+        "description": ""
+      },
+      {
+        "name": "runtime",
+        "type": "string",
+        "enum": [
+          "cursor",
+          "antigravity"
+        ],
+        "required": true,
+        "description": ""
+      },
+      {
+        "name": "expected_generation",
+        "type": "integer",
+        "required": true,
+        "description": ""
+      },
+      {
+        "name": "request_id",
+        "type": "string",
+        "required": true,
+        "description": ""
+      }
+    ],
+    "hasBody": true,
+    "bodyRequired": true,
+    "bodyTypes": [
+      "application/json"
+    ],
+    "secretBody": false,
+    "raw": false,
+    "summary": "Revoke one shared account generation and fence its grants while retaining encrypted audit custody"
+  },
+  {
+    "command": [
+      "agents",
+      "revoke-source-harness-credential"
+    ],
+    "operationId": "revokeSourceHarnessCredential",
+    "method": "DELETE",
+    "path": "/agents/{agent_id}/source/harness-credential",
+    "pathParams": [
+      "agent_id"
+    ],
+    "multiSegment": [],
+    "query": [],
+    "headers": [],
+    "bodyFlags": [
+      {
+        "name": "snapshot",
+        "type": "string",
+        "required": true,
+        "description": ""
+      },
+      {
+        "name": "revision",
+        "type": "string",
+        "required": true,
+        "description": ""
+      },
+      {
+        "name": "expected_binding_id",
+        "type": "string",
+        "required": true,
+        "description": ""
+      },
+      {
+        "name": "expected_generation",
+        "type": "integer",
+        "required": true,
+        "description": ""
+      },
+      {
+        "name": "request_id",
+        "type": "string",
+        "required": true,
+        "description": ""
+      }
+    ],
+    "hasBody": true,
+    "bodyRequired": true,
+    "bodyTypes": [
+      "application/json"
+    ],
+    "secretBody": false,
+    "raw": false,
+    "summary": "Revoke this agent credential generation without removing its audit metadata"
+  },
+  {
+    "command": [
+      "agents",
       "runs"
     ],
     "operationId": "listRuns",
@@ -699,6 +961,66 @@ export const COMMANDS = [
     "secretBody": false,
     "raw": false,
     "summary": "The agent's runs index"
+  },
+  {
+    "command": [
+      "agents",
+      "set-native-provider-account"
+    ],
+    "operationId": "setNativeProviderAccount",
+    "method": "PUT",
+    "path": "/native-provider/accounts/{account_id}",
+    "pathParams": [
+      "account_id"
+    ],
+    "multiSegment": [],
+    "publicFields": [
+      "workspace_id",
+      "runtime",
+      "label",
+      "request_id"
+    ],
+    "query": [],
+    "headers": [],
+    "bodyFlags": [],
+    "hasBody": true,
+    "bodyRequired": true,
+    "bodyTypes": [
+      "application/json"
+    ],
+    "secretBody": true,
+    "raw": false,
+    "summary": "Create or rotate one sealed shared account generation without granting agents or calling a model"
+  },
+  {
+    "command": [
+      "agents",
+      "set-source-harness-credential"
+    ],
+    "operationId": "setSourceHarnessCredential",
+    "method": "PUT",
+    "path": "/agents/{agent_id}/source/harness-credential",
+    "pathParams": [
+      "agent_id"
+    ],
+    "multiSegment": [],
+    "publicFields": [
+      "snapshot",
+      "revision",
+      "expected_binding_id",
+      "request_id"
+    ],
+    "query": [],
+    "headers": [],
+    "bodyFlags": [],
+    "hasBody": true,
+    "bodyRequired": true,
+    "bodyTypes": [
+      "application/json"
+    ],
+    "secretBody": true,
+    "raw": false,
+    "summary": "Save a write-only native key with separate provider billing consent; does not verify or run the model"
   },
   {
     "command": [
@@ -836,6 +1158,67 @@ export const COMMANDS = [
   {
     "command": [
       "agents",
+      "unbind-source-harness-account"
+    ],
+    "operationId": "unbindSourceHarnessAccount",
+    "method": "DELETE",
+    "path": "/agents/{agent_id}/source/harness-account",
+    "pathParams": [
+      "agent_id"
+    ],
+    "multiSegment": [],
+    "query": [],
+    "headers": [],
+    "bodyFlags": [
+      {
+        "name": "workspace_id",
+        "type": "string",
+        "required": true,
+        "description": ""
+      },
+      {
+        "name": "snapshot",
+        "type": "string",
+        "required": true,
+        "description": ""
+      },
+      {
+        "name": "revision",
+        "type": "string",
+        "required": true,
+        "description": ""
+      },
+      {
+        "name": "expected_binding_id",
+        "type": "string",
+        "required": true,
+        "description": ""
+      },
+      {
+        "name": "expected_generation",
+        "type": "integer",
+        "required": true,
+        "description": ""
+      },
+      {
+        "name": "request_id",
+        "type": "string",
+        "required": true,
+        "description": ""
+      }
+    ],
+    "hasBody": true,
+    "bodyRequired": true,
+    "bodyTypes": [
+      "application/json"
+    ],
+    "secretBody": false,
+    "raw": false,
+    "summary": "Revoke only this agent authorization, retaining the shared account and other explicit grants"
+  },
+  {
+    "command": [
+      "agents",
       "update"
     ],
     "operationId": "updateDefinition",
@@ -909,6 +1292,146 @@ export const COMMANDS = [
     "secretBody": false,
     "raw": false,
     "summary": "Check native CLI and sign-in without a paid model call"
+  },
+  {
+    "command": [
+      "agents",
+      "verify-native-provider-account"
+    ],
+    "operationId": "verifyNativeProviderAccount",
+    "method": "POST",
+    "path": "/native-provider/accounts/{account_id}/verify",
+    "pathParams": [
+      "account_id"
+    ],
+    "multiSegment": [],
+    "query": [],
+    "headers": [],
+    "bodyFlags": [
+      {
+        "name": "workspace_id",
+        "type": "string",
+        "required": true,
+        "description": ""
+      },
+      {
+        "name": "expected_generation",
+        "type": "integer",
+        "required": true,
+        "description": ""
+      },
+      {
+        "name": "request_id",
+        "type": "string",
+        "required": true,
+        "description": ""
+      },
+      {
+        "name": "agent_id",
+        "type": "string",
+        "required": true,
+        "description": ""
+      },
+      {
+        "name": "snapshot",
+        "type": "string",
+        "required": true,
+        "description": ""
+      },
+      {
+        "name": "revision",
+        "type": "string",
+        "required": true,
+        "description": ""
+      },
+      {
+        "name": "expected_binding_id",
+        "type": "string",
+        "required": true,
+        "description": ""
+      },
+      {
+        "name": "expected_binding_generation",
+        "type": "integer",
+        "required": true,
+        "description": ""
+      },
+      {
+        "name": "model",
+        "type": "string",
+        "required": true,
+        "description": ""
+      }
+    ],
+    "bodyFill": {
+      "accept_external_provider_billing": true
+    },
+    "hasBody": true,
+    "bodyRequired": true,
+    "bodyTypes": [
+      "application/json"
+    ],
+    "secretBody": false,
+    "raw": false,
+    "summary": "Explicitly check an authorized agent native model on this account generation; may incur provider charges and never replays automatically"
+  },
+  {
+    "command": [
+      "agents",
+      "verify-source-harness-credential"
+    ],
+    "operationId": "verifySourceHarnessCredential",
+    "method": "POST",
+    "path": "/agents/{agent_id}/source/harness-credential/verify",
+    "pathParams": [
+      "agent_id"
+    ],
+    "multiSegment": [],
+    "query": [],
+    "headers": [],
+    "bodyFlags": [
+      {
+        "name": "snapshot",
+        "type": "string",
+        "required": true,
+        "description": ""
+      },
+      {
+        "name": "revision",
+        "type": "string",
+        "required": true,
+        "description": ""
+      },
+      {
+        "name": "expected_binding_id",
+        "type": "string",
+        "required": true,
+        "description": ""
+      },
+      {
+        "name": "expected_generation",
+        "type": "integer",
+        "required": true,
+        "description": ""
+      },
+      {
+        "name": "request_id",
+        "type": "string",
+        "required": true,
+        "description": ""
+      }
+    ],
+    "bodyFill": {
+      "accept_external_provider_billing": true
+    },
+    "hasBody": true,
+    "bodyRequired": true,
+    "bodyTypes": [
+      "application/json"
+    ],
+    "secretBody": false,
+    "raw": false,
+    "summary": "Explicitly verify one saved Antigravity credential generation on its selected model; may incur provider charges and is never automatically retried"
   },
   {
     "command": [
@@ -5517,6 +6040,28 @@ export const SECRET_ROUTES = [
     "method": "PUT",
     "path": "/settings/tool-keys/{key_id}",
     "publicFields": []
+  },
+  {
+    "operationId": "setNativeProviderAccount",
+    "method": "PUT",
+    "path": "/native-provider/accounts/{account_id}",
+    "publicFields": [
+      "workspace_id",
+      "runtime",
+      "label",
+      "request_id"
+    ]
+  },
+  {
+    "operationId": "setSourceHarnessCredential",
+    "method": "PUT",
+    "path": "/agents/{agent_id}/source/harness-credential",
+    "publicFields": [
+      "snapshot",
+      "revision",
+      "expected_binding_id",
+      "request_id"
+    ]
   },
   {
     "operationId": "startMcpOAuth",
