@@ -76,7 +76,7 @@ It prints the page's accessibility tree, the same text that `snapshot` gives a m
 
 ## Demos
 
-Two runnable demos live in `examples/` in the repository. They are not in the npm package. Build once with `npm ci && npm run build`, then run one from the repository root. Each needs Chrome or Chromium (`CHROME_PATH` names it) except where it says otherwise.
+Two runnable demos live in `examples/` in the repository. They are not in the npm package. Build once with `pnpm install --frozen-lockfile && pnpm run build`, then run one from the repository root. Each needs Chrome or Chromium (`CHROME_PATH` names it) except where it says otherwise.
 
 | Demo | Run | What it shows |
 |---|---|---|
@@ -268,7 +268,7 @@ The pi peers are `@earendil-works/pi-durable` and `chord` `1.5.2` exactly. CI te
 - `@parcha/pi-browser`: the host-neutral core. The model contract (tool names, descriptions, JSON schemas, effect and
   replay classes, the `browser` and `web` prompt sections), the typed failure envelope, the redactor, the screenshot
   budget, the repeat guard, evidence and decision-hook types, usage and prices, `find` (chunking and ranking a long page),
-  `browser_downloads`, the opt-in request observer, and the provider interface. The public-host guard is here too: `publicFetch(url, { lookup?, fetchImpl?, signal?, maxBytes? })`, its bytes
+  `browser_downloads`, the opt-in request observer, and the provider interface. The public-host guard is here too: `publicFetch(url, { lookup?, fetchImpl?, signal?, maxBytes?, cut? })` (a text body over `maxBytes` refused, or with `cut` answered as its first `maxBytes`, `cut: true`, the rest never read), its bytes
   variant `publicDownload(url, { lookup?, fetchImpl?, signal?, maxBytes? })` (one file of any type, `{ url, status,
   contentType, bytes }`, `bytes` null for a status that is not 2xx; the same hops, checks and pinned dial as
   `publicFetch`, a declared length over `maxBytes` refused before the body is read and a body over it refused as it is
@@ -417,9 +417,9 @@ Two things to know before you give a model a browser:
 ## Development
 
 ```sh
-npm run build -w @parcha/pi-browser
-npm test -w @parcha/pi-browser               # everything but the real-Chrome suites
-CHROME_PATH=/path/to/chrome npm run test:chrome -w @parcha/pi-browser
+pnpm --filter @parcha/pi-browser run build
+pnpm --filter @parcha/pi-browser test               # everything but the real-Chrome suites
+CHROME_PATH=/path/to/chrome pnpm --filter @parcha/pi-browser run test:chrome
 ```
 
 The real-Chrome suites (`stagehand_real_chrome`, `cdp_local_chrome`, `effects-chrome`, `screenshot_clip_real_chrome`,

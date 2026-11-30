@@ -25,6 +25,22 @@ test("claimMany claims up to k claimable runs, oldest first, in one transaction,
   assert.deepEqual((await store.runs.claimMany("runner-a", 5, { leaseMs: 30_000 })).map((c) => c.runId), ["run-d"], "fewer when fewer are claimable");
 });
 
+test("claimMany leaves out the runs it is told to (`except`): a run whose lease ran out while its runner still holds it, and a queued one", async (t) => {
+  const { store, clock } = await storeOn(t);
+  for (const id of ["run-a", "run-b", "run-c"]) {
+    await queued(store, id);
+    clock.now += 1_000;
+  }
+  const held = await store.claim("run-a", "runner-a", { leaseMs: 1_000 });
+  clock.now += 2_000;
+  assert.deepEqual(await store.runs.claimable(), ["run-a", "run-b", "run-c"], "run-a's lease ran out: claimable");
+  const claims = await store.runs.claimMany("runner-a", 5, { leaseMs: 30_000, except: ["run-a", "run-c"] });
+  assert.deepEqual(claims.map((c) => [c.runId, c.epoch]), [["run-b", 1]], "only the run not left out");
+  const row = await store.runs.get("run-a");
+  assert.deepEqual([row.epoch, row.runner], [held.epoch, "runner-a"], "run-a still at its claim's epoch");
+  assert.deepEqual((await store.runs.claimMany("runner-a", 5, { leaseMs: 30_000, except: [] })).map((c) => c.runId), ["run-a", "run-c"], "an empty list leaves nothing out");
+});
+
 test("two runners claiming batches at once never claim the same run, and together they claim every one", async (t) => {
   const { store, clock, file } = await storeOn(t);
   const ids = Array.from({ length: 40 }, (_, i) => `run-${String(i).padStart(2, "0")}`);

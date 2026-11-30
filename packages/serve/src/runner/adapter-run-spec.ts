@@ -17,7 +17,7 @@ import { BACKGROUND_CONTEXT } from "@earendil-works/chord/context";
 import { defineExtension, type Extension, ROOT_CONVERSATION_ID, type ToolExecutionApi, type ToolRegistration } from "@earendil-works/pi-durable";
 import { type CapModel, type CapRefused, checkRaise, followUpOf, freeRequestLimitOf, maxRequestsOf, parkOf, planCapModel } from "@parcha/agentrun-kernel/kernel/cap";
 import { inspectWorkflow, type Workflow } from "@parcha/agentrun-dsl";
-import type { AdapterFacts, BeforeRequest, HostTool, NestedCalls, Refusal, SessionSpec, Wire } from "@parcha/agentrun-kernel";
+import type { AdapterFacts, BeforeRequest, HostTool, JsonValue, NestedCalls, Refusal, SessionSpec, Wire } from "@parcha/agentrun-kernel";
 import { factsOf } from "../harness-table.js";
 import { decisionProvidersIn } from "../decisions.js";
 import type { Approvals } from "../approvals.js";
@@ -34,16 +34,17 @@ import { isWebHostTool } from "../tool-list.js";
 import { type ArgumentsOf, deniedText, noApproverText, type Permission, type RunFiles, runGate, type SettingFrom, type ToolEffect } from "../tool-gate.js";
 import { DECISION_PROVIDER_KEYS, loadToolSettings, recheckPlane, TOOL_PLANE_ENV } from "../tool-plane.js";
 import { readApprovers } from "../server-approvers.js";
-import { ASK_TOOL, askPerson, type EmailFake, type ToolEntry, type ToolHost, toolOf, webAnswerCut } from "../tools.js";
+import { ASK_TOOL, askPerson, cutAnswer, type EmailFake, type ToolEntry, type ToolHost, toolOf, webAnswerCut } from "../tools.js";
 import type { SaveSlots } from "../web-save.js";
+import { WEB_SAVE_TOOL } from "../web-save-path.js";
 import type { WebFake } from "../web-fake.js";
 import { type HostToolCtx, hostToolOf, RUNS_ONCE } from "../host-tools.js";
 import { WEB_FETCH_TOOL } from "../web-fetch.js";
 import { WEB_SEARCH_TOOL } from "../web-search.js";
 import { environmentLine, runZone } from "../environment.js";
 import { effortGuidance } from "../effort-guidance.js";
-import { outputContract } from "../answer-json.js";
-import { laidLearned, type LearnedWorkflow, secretsShown } from "../learning.js";
+import { type LearnedWorkflow, secretsShown } from "../learning.js";
+import { systemPrompt } from "./system-prompt.js";
 import { laidOf, layLearningSeed } from "./learning-seed.js";
 import { learningEndOfRun, spentBesideOf } from "./learning-end.js";
 import { type LearnedAction, learnedAskShown, LEARNED_WORKFLOW_TOOL, learnedMcpCalls, learnedWorkflowTool } from "../learned-workflow.js";
@@ -62,6 +63,7 @@ import { type ClaimModelKey, claimModelEnv, claimModelKey, claimSecrets, claimSp
 import { atRunEnd } from "../learning-work.js";
 import { compareEndOfRun, GRADER, withGrader } from "./compare-end.js";
 import { agreeOnOf } from "../learning-setting.js";
+import { childLearningOf } from "./child-learning.js";
 import { catalogSessionNames, claimMetering, type ClaimMcp, mcpWhereHeld } from "./mcp-run.js";
 import { held as runnerSeam, heldOrThrow, heldSignInReads } from "./held.js";
 import { type AdapterLoopOptions, type AdapterRun, type AdapterRunSpec, hostLifecycle, type RunCapConfig } from "./adapter-loop.js";
@@ -626,6 +628,10 @@ async function adapterSpec(launch: RunLaunch, run: AdapterRun, deps: AdapterSpec
   const mode: 1 | 2 = archilSettings === undefined ? 1 : 2;
   // Its region with no serverless exec, where it has none: a run with no computer that mounts its folder has no shell.
   const noExec = noExecRegionOf(archilSettings);
+  // Whether the claim's computer is one a lost claim may leave running for the runner's next claim (it keeps: a desktop,
+  // a phone or a sandbox), known once it is made: at a loss the runner goes on from (claimLost), its mount keeps the
+  // claim's credential (archil-claim.ts leftAtLoss), and what becomes of that computer removes it.
+  let leaves = false;
   const archil = archilSettings === undefined
     ? undefined
     // The run's mount credential is minted per run the first time a computer's mount asks (archil-mount-credential.ts), on
@@ -637,7 +643,7 @@ async function adapterSpec(launch: RunLaunch, run: AdapterRun, deps: AdapterSpec
     // test reaches the real control plane. MOUNT_TTL_MS is the credential's safety net (its computer's 24 h bound), not its lifetime.
     // The disk is the run's (run-disk.ts): its launch record's, else its agent's, made on its first run that needs one,
     // and read at Archil at every claim.
-    : await archilWhereHeld({ settings: archilSettings, keys: deps.store.sealedKeys, sealKey: deps.sealKey, signal: run.signal ?? new AbortController().signal, env: deps.env, mount: { runId: claim.runId, epoch: claim.epoch, ttlMs: MOUNT_TTL_MS }, ...(deps.mountControl ? { control: deps.mountControl } : {}), run: { agentId: runRow.agentId, ...(launch.archilDisk ? { launch: launch.archilDisk } : {}), store: deps.store }, ...(deps.makeArchilDisk ? { makeDisk: deps.makeArchilDisk } : {}) });
+    : await archilWhereHeld({ settings: archilSettings, keys: deps.store.sealedKeys, sealKey: deps.sealKey, signal: run.signal ?? new AbortController().signal, ...(run.claimLost ? { leftAtLoss: () => leaves && run.claimLost?.() === true } : {}), env: deps.env, mount: { runId: claim.runId, epoch: claim.epoch, ttlMs: MOUNT_TTL_MS }, ...(deps.mountControl ? { control: deps.mountControl } : {}), run: { agentId: runRow.agentId, ...(launch.archilDisk ? { launch: launch.archilDisk } : {}), store: deps.store }, ...(deps.makeArchilDisk ? { makeDisk: deps.makeArchilDisk } : {}) });
   // Each resource is held the moment it exists (spec-holds.ts): a throw after it lets it go.
   holds.hold({ archil });
   // The run's Workspace at the claim: Mode 1 the run's local folder (made here, the server's start made it before); Mode 2
@@ -735,6 +741,7 @@ async function adapterSpec(launch: RunLaunch, run: AdapterRun, deps: AdapterSpec
   // A desktop's or a phone's hold (the person's take-over) wraps its ports: a call made while the person holds it waits,
   // and the agent's hand-over (computer_request_handoff) asks the person through it.
   holds.hold({ computer });
+  leaves = computer.keeps !== undefined;
   const loopComputer = loopComputerOf(computer.computer, computer.held, computer.made);
   const heldComputer = heldSpecOf(launch, loopComputer);
   // Under the agent's bash policy, its shell's environment is the policy's too (bash-read-only.ts policyEnv).
@@ -742,12 +749,14 @@ async function adapterSpec(launch: RunLaunch, run: AdapterRun, deps: AdapterSpec
   // The computer's tools are the run's own host tools, as on every harness: the host's codemode (meta-tools.ts) calls them
   // as `tools.<name>`, each a nested call, gated and recorded as the model's own call is. A computer that replaced an
   // earlier claim's holds its acts to what it showed.
-  const tools = await runTools(ws.workspace, computer.computer, { mode, noExec, context, ...(run.signal ? { signal: run.signal } : {}), ...(computer.hold ? { hold: computer.hold } : {}), ...(bashPolicy === undefined ? {} : { bashPolicy }), ...(computer.replaced ? { replaced: true } : {}) });
+  const tools = await runTools(ws.workspace, computer.computer, { mode, noExec, context, ...(run.signal ? { signal: run.signal } : {}), ...(run.endCut ? { endCut: run.endCut } : {}), ...(computer.hold ? { hold: computer.hold } : {}), ...(bashPolicy === undefined ? {} : { bashPolicy }), ...(computer.replaced ? { replaced: true } : {}) });
   filedIn = tools.workspace;
   // The ToolHost's tools (web_save, uploads) and monid write in the run's files where the MCP files, for the same reason.
   const written = mode === 2 ? tools.workspace : ws.workspace;
   let remoteProjectCapture = false;
-  holds.hold({ tools: { end: () => remoteProjectCapture ? Promise.resolve() : tools.end() } });
+  // Its scratch swept at the end only while the runner's fence says the claim still holds; its computer left for this
+  // runner's next claim where the fence says the claim was lost with the runner going on (spec-holds.ts).
+  holds.hold({ tools: { end: (options) => remoteProjectCapture ? Promise.resolve() : tools.end(options) }, ...(run.stillHolds ? { stillHolds: run.stillHolds } : {}), ...(run.claimLost ? { lost: run.claimLost } : {}) });
   // On an Archil region with no serverless exec, the checkout now: in the computer that mounts the run's folder, through
   // its own exec, writing through its mount, where this claim started it (ClaimComputer.fresh); with none, or one an
   // earlier claim or another run had, the run is told why there is none (pr-checkout.ts).
@@ -950,7 +959,7 @@ async function adapterSpec(launch: RunLaunch, run: AdapterRun, deps: AdapterSpec
   // A replay run's or a shadow's grader (runner/compare-end.ts), on a route of its own beside the session's, on the
   // session's booking under the run's one cap. None: the pair is compared whole, in words saying so. None for a held run
   // its model kept from running, whose model runs nowhere.
-  const graderRoute = (launch.replay || launch.audit) && heldRefusal === undefined ? await graderRouteOf(body as RevisionBody & { learning?: unknown }, keyed, runKey, toolEnv, cut, log, { ...deps, handBack: run.handBack, signal: run.signal }, [cut], claim, modelAskOf(launch.model, body.model)) : undefined;
+  const graderRoute = (launch.replay || launch.audit) && heldRefusal === undefined ? await graderRouteOf({ ...(body as RevisionBody), learning: childLearningOf(launch, body) }, keyed, runKey, toolEnv, cut, log, { ...deps, handBack: run.handBack, signal: run.signal }, [cut], claim, modelAskOf(launch.model, body.model)) : undefined;
   if (graderRoute) tierRoutes.set(GRADER, graderRoute.route);
 
   // The tool host's install lifecycle: what a binding registers to run in each conversation's creating commit, once the
@@ -961,6 +970,9 @@ async function adapterSpec(launch: RunLaunch, run: AdapterRun, deps: AdapterSpec
   // cost holds it: the release that deletes them comes after the end.
   const settleComputers = computer.settle;
   if (settleComputers) life.register.beforeRelease(() => settleComputers());
+  // Each fal job a submit left running that no answer since said had ended booked at its hold, before the end or park is
+  // written, so the end's cost holds it (mcp-gateway.ts settleOpen); an answer in a later claim finds nothing open.
+  if (mcp) life.register.beforeRelease(() => mcp.settleOpen());
 
   // The ToolHost the non-hand tools (browser, web, MCP, decisions, monid) bind through (buildToolHost, the one the CLI
   // spec builds too), on the claim's keys and the run's one ledger and redactor.
@@ -986,17 +998,17 @@ async function adapterSpec(launch: RunLaunch, run: AdapterRun, deps: AdapterSpec
   const nonHandTools = (await bindNonHandTools(host, revision.kind, granted, run, context, results, root, launch.plane, workflows, native, gate.permissions, tiers, catalog, () => route.model, replay)).map((tool) => answersCut(tool, cut));
   const sessionTools = [...handTools, ...nonHandTools];
 
-  // The run's system prompt, as main's per-run process builds it (app.ts): the environment line first (environment.ts, as
-  // pi installs it before every other section), then the revision's instructions with what the agent learned laid in
-  // (learning.ts laidLearned, from the launch's learning start — the # Learned section decided once at launch, so the runner
-  // reads no learning rows), its own skills through skills.ts promptOf, the output schema it answers in (answer-json.ts
-  // outputContract, the CLI spec's too), then the effort guidance (the launch's effort, never this process's environment).
-  // The one path for every harness.
+  // The run's system prompt, as main's per-run process builds it (app.ts), in system-prompt.ts systemPrompt's order: the
+  // environment line first (environment.ts, as pi installs it before every other section), then the revision's
+  // instructions with its own skills through skills.ts promptOf, the output schema it answers in (answer-json.ts
+  // outputContract), what the agent learned (learning.ts learnedBlock, from the launch's learning start — the # Learned
+  // section decided once at launch, so the runner reads no learning rows), then the effort guidance (the launch's effort,
+  // never this process's environment). The one path for every harness.
   // A start whose seed failed tells the run nothing: it is never asked what to keep (learning-end.ts drops it).
-  const laid = start && !seedFailed(start) ? laidLearned(body.instructions ?? "", start.section) : (body.instructions ?? "");
+  const seeded = start && !seedFailed(start) ? { section: start.section } : undefined;
   // A computer the claim did not start (every tool of it set to deny: ClaimComputer.off) has its kind's skill named to no one.
   const skills = computer.off ? withoutKindSkill(currentSkills, body.skills ?? {}, settingOfDefinition(body)?.computer.kind) : currentSkills;
-  const instructions = await promptOf(laid, skills, ws.workspace, { onDemand: movedProject || readsFiles(granted) });
+  const instructions = await promptOf((body.instructions ?? "").trim(), skills, ws.workspace, { onDemand: movedProject || readsFiles(granted) });
   const guidance = effortGuidance(launch.effort);
   // The run's clock: a template eval case's (EvalFakes.now), else the real one.
   const now = fakes?.now;
@@ -1006,7 +1018,7 @@ async function adapterSpec(launch: RunLaunch, run: AdapterRun, deps: AdapterSpec
   // The folder is named by its absolute name in a computer (/workspace), whose shell's home is the computer's own: a local
   // folder's shell has the folder as its home, and its path, one per run, would split the prompt's cache across runs.
   const folder = tools.cwd === COMPUTER_ROOT ? COMPUTER_ROOT : undefined;
-  const system = [environmentLine(now, zone, folder), checkout?.note, instructions, outputContract(body.outputSchema), guidance].filter((line): line is string => Boolean(line));
+  const system = systemPrompt({ environment: environmentLine(now, zone, folder), note: checkout?.note, instructions, outputSchema: body.outputSchema, learned: seeded, guidance });
 
   // The subagent tool, one of the session's own tools (no extension of its own): a child's tools are a subset of the
   // revision's grants (each by its session name: an MCP tool's wire name, the browser's registrations), its model the
@@ -1177,6 +1189,8 @@ async function adapterSpec(launch: RunLaunch, run: AdapterRun, deps: AdapterSpec
     ...(movedProject ? { projectCheckpoint: projectCheckpointForRun({ store: deps.store, agentId: runRow.agentId, claim, launch, tools, computer,
       workspace: { data: deps.data, sealKey: deps.sealKey, env: deps.env, control: { ...deps.mountControl, ...(deps.makeArchilDisk ? { makeDisk: deps.makeArchilDisk } : {}) } },
       secrets: async () => runnerSecrets(deps.env, await storeSecrets(deps.store, deps.sealKey, deps.data)),
+      // Its settle sweeps the run's scratch only while the runner's fence (these holds') says the claim holds, asked at the sweep.
+      holds,
     }, () => { remoteProjectCapture = true; }) } : {}),
     endCheckout: () => holds.endCheckout(),
   };
@@ -1341,17 +1355,21 @@ export function liveViewersOf(store: LiveViewerStore, sealKey: Buffer | undefine
   };
 }
 
-/** `tool` with its answer's text, and a throw's message, cut by `cut` (the run's one redactor). A web call's answer is cut
- *  string by string inside its JSON (tools.ts webAnswerCut), so what the harness stores still parses and keeps its links
- *  whole for a grader's link check; one whose strings, read joined, hold a held value split across two of them is
- *  "[redacted]". */
+/** `tool` with its answer's text, its value for programs (`structured`: valueCut), and a throw's message, cut by `cut` (the
+ *  run's one redactor). A web call's answer is cut string by string inside its JSON (tools.ts webAnswerCut), so what the
+ *  harness stores still parses and keeps its links whole for a grader's link check; one whose strings, read joined, hold
+ *  a held value split across two of them is "[redacted]". */
 export function answersCut(tool: HostTool, cut: Redact): HostTool {
   return {
     ...tool,
     call: async (args, context) => {
       try {
         const answer = await tool.call(args, context);
-        return { ...answer, text: webAnswerCut(cut)(tool.name, answer.text) ?? cut(answer.text) };
+        const text = webAnswerCut(cut)(tool.name, answer.text) ?? cut(answer.text);
+        if (answer.structured === undefined) return { ...answer, text };
+        const { structured: _whole, ...rest } = answer;
+        const value = valueCut(tool.name, answer.structured, cut);
+        return { ...rest, text, ...(value !== undefined ? { structured: value } : {}) };
       } catch (error) {
         if (error instanceof Error) {
           error.message = cut(error.message);
@@ -1362,6 +1380,25 @@ export function answersCut(tool: HostTool, cut: Redact): HostTool {
       }
     },
   };
+}
+
+/** A tool's value for programs (`structured`, what a script's nested call reads) as `cut` serves it: a web call's (web_search's
+ *  Search, web_fetch's page) cut as its text's JSON is (webAnswerCut: each string in place, so a script still reads the
+ *  value), and none when that withholds it whole (a held value split across its strings); any other tool's whole when the
+ *  cut takes nothing from it, its strings or its JSON read whole, and none otherwise. With none, a script reads the
+ *  answer's cut text. */
+export function valueCut(tool: string, value: JsonValue, cut: Redact): JsonValue | undefined {
+  const json = JSON.stringify(value);
+  const web = webAnswerCut(cut)(tool, json);
+  if (web !== undefined) {
+    if (web === json) return value;
+    try {
+      return JSON.parse(web) as JsonValue;
+    } catch {
+      return undefined;
+    }
+  }
+  return cut(json) === json && JSON.stringify(cutAnswer(value, cut)) === json ? value : undefined;
 }
 
 /** The ToolHost a run's non-hand tools bind through, the one both the pi spec and the CLI spec build: the run's folder and
@@ -1461,7 +1498,8 @@ export async function webHostTools(host: ToolHost, granted: readonly string[], c
   for (const name of granted.filter(isWebHostTool)) {
     const entry = toolOf(name);
     if (!entry) continue;
-    const binding = await entry.bind(host);
+    // web_fetch names web_save on a page it can't read whole, where the run has it.
+    const binding = await entry.bind(name === WEB_FETCH_TOOL && granted.includes(WEB_SAVE_TOOL) ? { ...host, saves: WEB_SAVE_TOOL } : host);
     for (const registration of binding.tools) {
       const tool = hostToolOf(name, registration, ctx);
       if (tool) tools.push(tool);

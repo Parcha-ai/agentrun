@@ -18,12 +18,14 @@ import { flowAgent, follow } from "./support.mjs";
 import { unixHome } from "./scrub-positives.mjs";
 
 /** Fresh synthetic secrets of each kind: an sk- key (format), a value the server holds (an environment variable named
- *  as a key: held), a PGPASSWORD= value (label), a home path's user and an email (personal). */
+ *  as a key: held), a PGPASSWORD= value (label) the person types, so held for the run's reads, another only a file holds
+ *  (label), a home path's user and an email (personal). */
 function planted() {
   return {
     sk: `sk-proj-${randomBytes(24).toString("hex")}`,
     held: `sharetest${randomBytes(16).toString("hex")}`,
     pg: `Pw${randomBytes(9).toString("hex")}`,
+    filepg: `Pw${randomBytes(9).toString("hex")}`,
     user: `qa${randomBytes(3).toString("hex")}`,
     email: `qa.${randomBytes(4).toString("hex")}@mailbox-synthetic.zz`,
   };
@@ -102,7 +104,7 @@ test("GET /runs/{id}/export: an ended run's bundle, cut of every planted value; 
   const shareScrub = async (text, opts) => (failing ? { ok: false, counts: {} } : scrub(text, opts));
   const s = await server(t, { agentTools: [], env: { SHARETEST_API_KEY: p.held }, shareScrub });
   const said = `Connect with PGPASSWORD=${p.pg} psql -h db; key ${p.sk}; token ${p.held}; notes in ${unixHome(p.user)}/work; mail ${p.email}.`;
-  const notes = await uploaded(s, "notes.txt", `The notes: ${said}\n`);
+  const notes = await uploaded(s, "notes.txt", `The notes: ${said}\nAnd PGPASSWORD=${p.filepg} psql -h db2\n`);
   const { runId } = await ran(s, said, { files: [notes] });
 
   await t.test("an ended agentic run: 200, the bundle, its rows the served Timeline's, its file carried, no planted value in any form", async () => {
@@ -122,7 +124,10 @@ test("GET /runs/{id}/export: an ended run's bundle, cut of every planted value; 
     assert.deepEqual(doc.rows.map((row) => [row.id, row.kind]), timeline.body.rows.map((row) => [row.id, row.kind]), "the rows are the served Timeline's");
     const file = doc.files.find((each) => each.path === "inputs/notes.txt");
     assert.ok(file, JSON.stringify(doc.files.map((each) => each.path)));
-    assert.match(file.content, /^The notes: Connect with PGPASSWORD=\[redacted:secret-assign\]/);
+    // The PGPASSWORD= value the person typed is held for the run (person-text.ts): cut "[redacted]" before the scrubber
+    // reads the file. The one only the file holds is the scrubber's label cut.
+    assert.match(file.content, /^The notes: Connect with PGPASSWORD=\[redacted\] psql -h db;/);
+    assert.match(file.content, /\nAnd PGPASSWORD=\[redacted:secret-assign\] psql -h db2\n$/);
     // The file is cut as the server's own cut read cuts it (?cut=run: the held value and the key's shape "[redacted]"),
     // then by the scrubber (the label and personal cuts recorded).
     const served = await get(s, `/runs/${runId}/files/inputs/notes.txt?cut=run`);
@@ -142,22 +147,24 @@ test("GET /runs/{id}/export: an ended run's bundle, cut of every planted value; 
 
   await t.test("restore: a label cut comes back in place and moves to restored; an unknown or malformed id is a 400 that names no value", async () => {
     const doc = JSON.parse((await get(s, `/runs/${runId}/export`)).text);
-    const label = doc.cuts.find((cut) => cut.kind === "label" && cut.at === "/files/0/content");
+    // The one label cut: the value only the uploaded file holds (the person's own is held, no cut of it listed).
+    const notes = doc.files.findIndex((each) => each.path === "inputs/notes.txt");
+    const label = doc.cuts.find((cut) => cut.kind === "label" && cut.at === `/files/${notes}/content`);
     assert.ok(label, JSON.stringify(doc.cuts.map((cut) => [cut.at, cut.rule])));
     const restored = await get(s, `/runs/${runId}/export?restore=${label.id}`);
     assert.equal(restored.status, 200, restored.text.slice(0, 400));
     const back = JSON.parse(restored.text);
     assert.deepEqual(back.restored.map((each) => each.id), [label.id]);
     assert.ok(!back.cuts.some((cut) => cut.id === label.id));
-    const content = back.files[0].content;
-    assert.equal(content.slice(back.restored[0].start, back.restored[0].end), p.pg, "the value is back at its span");
-    holdsNoPlant(restored.text, p, "the restored bundle", ["pg"]);
-    assert.equal(restored.text.split(p.pg).length - 1, 1, "back in that one place alone");
+    const content = back.files[notes].content;
+    assert.equal(content.slice(back.restored[0].start, back.restored[0].end), p.filepg, "the value is back at its span");
+    holdsNoPlant(restored.text, p, "the restored bundle", ["filepg"]);
+    assert.equal(restored.text.split(p.filepg).length - 1, 1, "back in that one place alone");
     // Every value no restore may bring back (a held value, a key's shape) reaches the scrubber already "[redacted]" by the
     // served reads and the file cut: this bundle holds no cut of one to name. The unit tests pin a format, held or dump
     // cut's id as a 400.
     assert.ok(doc.cuts.every((cut) => cut.restorable), JSON.stringify(doc.cuts.map((cut) => [cut.kind, cut.restorable])));
-    for (const id of ["c_0123456789abcdef", "c_nothex", encodeURIComponent(p.pg)]) {
+    for (const id of ["c_0123456789abcdef", "c_nothex", encodeURIComponent(p.pg), encodeURIComponent(p.filepg)]) {
       const refused = await get(s, `/runs/${runId}/export?restore=${id}`);
       assert.equal(refused.status, 400, `${id}: ${refused.text}`);
       holdsNoPlant(refused.text, p, "the refusal");

@@ -26,18 +26,69 @@
 #
 # --documents takes no --gpu: the GPU snapshot is the box image's alone.
 #
-#   python3 packages/computer/box/build-daytona.py [--gpu H100 | --documents]
+# The box snapshot itself (no --gpu, no --documents) is made from the image the release published,
+# ghcr.io/parcha-ai/agentrun-box:<the recipe's hash>, by its linux/amd64 digest, not from this folder's Dockerfile: a
+# deploy that registers agentrun-box-<hash> from the published image reuses a snapshot of that name only when the
+# snapshot holds that image, and one built here from the Dockerfile has none, so it would hold the name and stop the
+# deploy. When the recipe's image is not published (a changed recipe no release has shipped), it refuses; with
+# --from-dockerfile it builds from the Dockerfile as before, for a recipe no release will publish or a target that
+# cannot pull from ghcr.io.
+#
+#   python3 packages/computer/box/build-daytona.py [--gpu H100 | --documents | --from-dockerfile]
 import hashlib
 import json
 import os
 import sys
+import urllib.error
+import urllib.request
 
 from daytona import CreateSnapshotParams, Daytona, GpuType, Image, Resources
 
 GPUS = {"H100": GpuType.H100}
 
+PUBLISHED = "ghcr.io/parcha-ai/agentrun-box"
+MANIFESTS = ", ".join([
+    "application/vnd.oci.image.index.v1+json",
+    "application/vnd.docker.distribution.manifest.list.v2+json",
+    "application/vnd.oci.image.manifest.v1+json",
+    "application/vnd.docker.distribution.manifest.v2+json",
+])
+
+
+def published_digest(tag):
+    """The linux/amd64 digest of PUBLISHED:tag, or None when ghcr.io has no such tag."""
+    registry, repository = PUBLISHED.split("/", 1)
+    try:
+        with urllib.request.urlopen(f"https://{registry}/token?scope=repository:{repository}:pull", timeout=30) as response:
+            token = json.load(response)["token"]
+        request = urllib.request.Request(
+            f"https://{registry}/v2/{repository}/manifests/{tag}",
+            headers={"Authorization": f"Bearer {token}", "Accept": MANIFESTS},
+        )
+        with urllib.request.urlopen(request, timeout=30) as response:
+            manifest = json.load(response)
+            digest = response.headers.get("Docker-Content-Digest")
+    except urllib.error.HTTPError as error:
+        if error.code == 404:
+            return None
+        sys.exit(f"build-daytona: reading {PUBLISHED}:{tag} from {registry} failed: HTTP {error.code}")
+    except (OSError, ValueError, KeyError) as error:
+        sys.exit(f"build-daytona: reading {PUBLISHED}:{tag} from {registry} failed: {error}")
+    if "manifests" not in manifest:
+        return digest
+    for entry in manifest["manifests"]:
+        if entry.get("platform", {}).get("os") == "linux" and entry.get("platform", {}).get("architecture") == "amd64":
+            return entry["digest"]
+    sys.exit(f"build-daytona: {PUBLISHED}:{tag} has no linux/amd64 image")
+
+
 args = sys.argv[1:]
-usage = f"usage: build-daytona.py [--gpu {'|'.join(GPUS)} | --documents]"
+usage = f"usage: build-daytona.py [--gpu {'|'.join(GPUS)} | --documents | --from-dockerfile]"
+from_dockerfile = "--from-dockerfile" in args
+if from_dockerfile:
+    args.remove("--from-dockerfile")
+    if args:
+        sys.exit("build-daytona.py: --from-dockerfile builds the box snapshot alone; drop --gpu and --documents")
 documents = "--documents" in args
 if documents:
     args.remove("--documents")
@@ -60,10 +111,20 @@ if documents:
 digest = hashlib.sha256(recipe).hexdigest()[:12]
 name = f"agentrun-archil-gpu-{gpu.lower()}-{digest}" if gpu else f"agentrun-documents-{digest}" if documents else f"agentrun-box-{digest}"
 image = Image.from_dockerfile(os.path.join(here, "Dockerfile"))
+if not (gpu or documents or from_dockerfile):
+    published = published_digest(digest)
+    if published is None:
+        sys.exit(
+            f"build-daytona: {PUBLISHED}:{digest} is not published. {name} is the name a release registers from that"
+            " image, and a deploy that finds a snapshot of that name built from the Dockerfile cannot adopt it. Build it"
+            " once the release has published the image, or pass --from-dockerfile for a recipe no release will publish"
+            " or a target that cannot pull from ghcr.io."
+        )
+    image = f"{PUBLISHED}@{published}"
 if documents:
     image = image.dockerfile_commands(["COPY documents.sh /tmp/agentrun-documents/documents.sh", "RUN sh /tmp/agentrun-documents/documents.sh && rm -rf /tmp/agentrun-documents"], context_dir=layer)
 cmd = [json.loads(line[4:]) for line in open(os.path.join(here, "Dockerfile")).read().splitlines() if line.startswith("CMD ")][-1]
-print(f"build-daytona: snapshot {name}", file=sys.stderr)
+print(f"build-daytona: snapshot {name} from {image if isinstance(image, str) else 'the Dockerfile'}", file=sys.stderr)
 Daytona().snapshot.create(
     CreateSnapshotParams(
         name=name,

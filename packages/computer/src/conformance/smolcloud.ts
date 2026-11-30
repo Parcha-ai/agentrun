@@ -1,4 +1,4 @@
-// smol cloud for the conformance CLI: `npm run conformance -w @parcha/agentrun-computer -- --provider smolcloud`. It
+// smol cloud for the conformance CLI: `pnpm --filter @parcha/agentrun-computer run conformance --provider smolcloud`. It
 // makes real machines, which bill until deleted, so it runs only with AGENTRUN_COMPUTER_LIVE_SMOLCLOUD=1 and your own
 // key, under COMPUTER_SMOLCLOUD_API_KEY (never SMOLCLOUD_API_KEY, which may hold another account's key). Every computer
 // of a run has a deadline of at most 30 minutes, and smol cloud's delete timer is set 5 minutes past it.

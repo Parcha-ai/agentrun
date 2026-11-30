@@ -16,7 +16,8 @@ import type { Context } from "@earendil-works/chord/context";
 import { withAbortSignal } from "@earendil-works/chord/context";
 import { createModels } from "@earendil-works/pi-ai/models";
 import { ROOT_CONVERSATION_ID, type ToolExecutionApi, type ToolRegistration } from "@earendil-works/pi-durable";
-import type { HostTool } from "@parcha/agentrun-kernel";
+import type { HostTool, JsonValue } from "@parcha/agentrun-kernel";
+import { TOOL_VALUE } from "./result.js";
 import { replayOf } from "./tool-list.js";
 import { realOf, workspaceRelative } from "./workspace-paths.js";
 import { bounded, imagesOf, textOf } from "./workspace/executors.js";
@@ -104,7 +105,8 @@ function callMemo(): ToolExecutionApi["memo"] {
 
 /** One pi ToolRegistration `tool` (named `name` by its catalog name) as the kernel's HostTool an adapter session takes:
  *  the paid-call seam, then the tool on the run's environment and harness, its answer the text a
- *  model reads (the output or the failure, a write's or an error's path named relative to the run's folder). Undefined when
+ *  model reads (the output or the failure, a write's or an error's path named relative to the run's folder) and, where the
+ *  tool's result sets one in its details, its value for programs (TOOL_VALUE) as `structured`. Undefined when
  *  `name` is not one a host runs (tool-list.ts `replay`) and its binding gives no `own` way to run it (RUNS_ONCE). */
 export function hostToolOf(name: string, tool: ToolRegistration, ctx: HostToolCtx, own?: typeof RUNS_ONCE): HostTool | undefined {
   const replay = own?.replay ?? replayOf(name);
@@ -141,7 +143,7 @@ export function hostToolOf(name: string, tool: ToolRegistration, ctx: HostToolCt
       // one that answers a failure as an error result is kept as it is.
       const result = await tool.execute(args as never, api, withAbortSignal(signal, ctx.context)).catch((error: Error) => ({ failed: error.message, isError: true }));
       // pi names a result's blocks `output`; its bash answers its exit as a result's diagnostic.
-      const given = result as unknown as { output?: unknown; isError?: boolean; failed?: string; diagnostics?: readonly { message: string }[] };
+      const given = result as unknown as { output?: unknown; isError?: boolean; failed?: string; diagnostics?: readonly { message: string }[]; details?: { [TOOL_VALUE]?: JsonValue } };
       const said = [textOf(given.output) || out.text(), given.failed, ...notes, ...(given.diagnostics ?? []).map((note) => note.message)].filter((part) => part).join("\n\n");
       const isError = given.isError === true;
       const work = (env as { cwd?: unknown }).cwd;
@@ -149,7 +151,10 @@ export function hostToolOf(name: string, tool: ToolRegistration, ctx: HostToolCt
       const answer = { text: isError || SAYS_PATH.has(name) ? workspaceRelative(said, works) : said, isError };
       ctx.results.set(callId, answer);
       const images = imagesOf(given.output);
-      return images.length ? { ...answer, images } : answer;
+      // The tool's value for programs (TOOL_VALUE: web_search's Search, web_fetch's page), never read by the model: what a
+      // script's or tools_call's nested call of it reads, its text where it set none.
+      const value = isError ? undefined : given.details?.[TOOL_VALUE];
+      return images.length || value !== undefined ? { ...answer, ...(images.length ? { images } : {}), ...(value !== undefined ? { structured: value } : {}) } : answer;
     },
   };
 }

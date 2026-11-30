@@ -45,12 +45,15 @@ function bodyProblem(kind: string, body: Record<string, unknown>): string | unde
       if (!text(body.text)) return "a steer needs its text";
       // The person's own words beside a host's text (runs-over-store.ts message `said`): text when there.
       if (body.said !== undefined && !text(body.said)) return "a steer's said is text";
+      // Learning keeps nothing of it (runs-over-store.ts message `learn`): false when there, and never beside said.
+      if (body.learn !== undefined && (body.learn !== false || body.said !== undefined)) return "a steer's learn is false when there, never beside said";
       // A trigger's message names who wrote it, as the Timeline shows it: never a person's.
       return body.origin === undefined || originOf(body.origin) !== undefined ? undefined : "a steer's origin is a message origin (a trigger's, or the server's)";
     case "approve":
     case "deny":
       if (!text(body.approval)) return `${kind === "approve" ? "an approve" : "a deny"} names its approval`;
       if (kind === "deny" && body.said !== undefined && !text(body.said)) return "a deny's said is text";
+      if (kind === "deny" && body.learn !== undefined && (body.learn !== false || body.said !== undefined)) return "a deny's learn is false when there, never beside said";
       return body.note === undefined || typeof body.note === "string" ? undefined : `${kind === "approve" ? "an approve" : "a deny"}'s note is text`;
     case "raise":
       return typeof body.capUsd === "number" && Number.isFinite(body.capUsd) && body.capUsd > 0

@@ -5,7 +5,7 @@
 import { DEFAULT_HARNESS } from "./harness.js";
 import { harnessOf } from "./harness-table.js";
 import { cutSecrets, endsInScheme, foldsHeld, redactSecrets, secretShapes, valueLeft, valueMatcher } from "./learn/secrets.js";
-import { hostModel, MODEL_KEYS } from "./model.js";
+import { hostModel, MODEL_KEYS, MODEL_PROVIDER } from "./model.js";
 import { modelWire, openRouterOnly, WIRES } from "./provider.js";
 import { type Marks, marksOf, privateKeyEnd, scanned, shortRun, shownIn, type Span } from "./redact/match.js";
 import { savedGatewayIn } from "./model-gateway.js";
@@ -31,6 +31,9 @@ export function runKeyOf(env: NodeJS.ProcessEnv, harness: string = DEFAULT_HARNE
   if (wire && !modelWire(wire)) return undefined;
   // Serve's gateway takes every request of the wire it serves, pi's too; a wire it does not serve never goes there.
   if (env.AGENT_MODEL_BASE_URL && (!wire || WIRES[wire].gateway)) return gateway;
+  // claude-agent's default behind the gateway is the gateway's Claude model (model.ts gatewayClaudeModel), on the
+  // gateway's key: named by its prefix, or the default where nothing else names one (no key of its own held).
+  if (env.AGENT_MODEL_BASE_URL && wire === "anthropic-messages" && (provider === MODEL_PROVIDER || (named === undefined && env.AGENT_MODEL))) return gateway;
   if (wire) return row(provider === "openrouter" || openRouterOnly(wire, env) ? "openrouter" : WIRES[wire].vendor);
   return provider === undefined ? undefined : row(provider);
 }

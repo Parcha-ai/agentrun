@@ -239,7 +239,7 @@ test("the runner process sweeps at its start when asked, with the computers its 
 // runner's Docker provider is made only where it is there. The fake docker never runs it.
 const DAEMON = fileURLToPath(new URL("../../computer/dist/computerd-linux-amd64", import.meta.url));
 
-test("the runner's own composition sweeps Docker past a labelled container made with no --mount: this server's late computer ends, the other is kept", { skip: !existsSync(DAEMON) && "no computerd-linux-amd64: run npm run build:daemon -w @parcha/agentrun-computer (CI's build job does)" }, async (t) => {
+test("the runner's own composition sweeps Docker past a labelled container made with no --mount: this server's late computer ends, the other is kept", { skip: !existsSync(DAEMON) && "no computerd-linux-amd64: run pnpm --filter @parcha/agentrun-computer run build:daemon (CI's build job does)" }, async (t) => {
   const dir = dataDir(t);
   const server = await openSqliteStore({ dataDir: dir, role: "server" });
   t.after(() => server.close());
@@ -262,7 +262,7 @@ test("the runner's own composition sweeps Docker past a labelled container made 
   assert.deepEqual(fake.names(), ["computer-0000000000dd"]);
 });
 
-test("the runner's start removes the egress proxies and volumes this server's runs left with no computer: never another server's, never a live computer's, never a held run's", { skip: !existsSync(DAEMON) && "no computerd-linux-amd64: run npm run build:daemon -w @parcha/agentrun-computer (CI's build job does)" }, async (t) => {
+test("the runner's start removes the egress proxies and volumes this server's runs left with no computer: never another server's, never a live computer's, never a held run's", { skip: !existsSync(DAEMON) && "no computerd-linux-amd64: run pnpm --filter @parcha/agentrun-computer run build:daemon (CI's build job does)" }, async (t) => {
   const dir = dataDir(t);
   const server = await openSqliteStore({ dataDir: dir, role: "server" });
   t.after(() => server.close());
@@ -356,7 +356,7 @@ const KEPT = ["computer-0000000000a1-egress", "computer-0000000000a2-egress", "c
 const goneFrom = (fake, name) => !fake.names().includes(`${name}-egress`) && !fake.volumeNames().includes(`${name}-egress`);
 const partsOfAll = (...sets) => ({ containers: sets.flatMap((one) => one.containers), volumes: sets.flatMap((one) => one.volumes) });
 
-test("what may be deleted (1, 2): the runner's start never removes a part with neither label, one named like a proxy without ours, another server's run, or this store's run under another server's owner", { skip: !existsSync(DAEMON) && "no computerd-linux-amd64: run npm run build:daemon -w @parcha/agentrun-computer (CI's build job does)" }, async (t) => {
+test("what may be deleted (1, 2): the runner's start never removes a part with neither label, one named like a proxy without ours, another server's run, or this store's run under another server's owner", { skip: !existsSync(DAEMON) && "no computerd-linux-amd64: run pnpm --filter @parcha/agentrun-computer run build:daemon (CI's build job does)" }, async (t) => {
   const dir = dataDir(t);
   const server = await openSqliteStore({ dataDir: dir, role: "server" });
   t.after(() => server.close());
@@ -375,7 +375,7 @@ test("what may be deleted (1, 2): the runner's start never removes a part with n
   assert.deepEqual(fake.volumeNames().sort(), KEPT);
 });
 
-test("what may be deleted (1, 2): the janitor's interval sweeps never remove them either", { skip: !existsSync(DAEMON) && "no computerd-linux-amd64: run npm run build:daemon -w @parcha/agentrun-computer (CI's build job does)" }, async (t) => {
+test("what may be deleted (1, 2): the janitor's interval sweeps never remove them either", { skip: !existsSync(DAEMON) && "no computerd-linux-amd64: run pnpm --filter @parcha/agentrun-computer run build:daemon (CI's build job does)" }, async (t) => {
   const fake = fakeDocker(partsOfAll(...Object.values(notMine("run-mine")), leftoverOf("computer-0000000000a5", labels("run-mine", 1))));
   const settings = { putIfAbsent: async () => ({ v: 1, id: "0123456789ab" }), get: async () => undefined, all: async () => [] };
   const agents = { get: async () => undefined, list: async () => [] };
@@ -409,7 +409,7 @@ async function sweptStore(t) {
 /** `target` with each method bound to it, and `over`'s in their place. */
 const over = (target, replaced) => new Proxy(target, { get: (into, key) => (Object.hasOwn(replaced, key) ? replaced[key] : typeof into[key] === "function" ? into[key].bind(into) : into[key]) });
 
-test("what may be deleted (3): a live claim's proxy is never a leftover while its computer is not made yet, however old the proxy", { skip: !existsSync(DAEMON) && "no computerd-linux-amd64: run npm run build:daemon -w @parcha/agentrun-computer (CI's build job does)" }, async (t) => {
+test("what may be deleted (3): a live claim's proxy is never a leftover while its computer is not made yet, however old the proxy", { skip: !existsSync(DAEMON) && "no computerd-linux-amd64: run pnpm --filter @parcha/agentrun-computer run build:daemon (CI's build job does)" }, async (t) => {
   const server = await sweptStore(t);
   await server.runs.create({ id: "run-1", agentId: "agent-1", revisionId: "rev-1" });
   // Another runner holds run-1 and is making its computer: the proxy is made, the computer not yet (a slow create).
@@ -425,7 +425,7 @@ test("what may be deleted (3): a live claim's proxy is never a leftover while it
   assert.deepEqual(fake.volumeNames(), ["computer-0000000000b1-egress"]);
 });
 
-test("what may be deleted (3): a create that finishes and parks (claim released, computer kept) just as the leftover sweep reads its run keeps its proxy: the claim is read before the computer", { skip: !existsSync(DAEMON) && "no computerd-linux-amd64: run npm run build:daemon -w @parcha/agentrun-computer (CI's build job does)" }, async (t) => {
+test("what may be deleted (3): a create that finishes and parks (claim released, computer kept) just as the leftover sweep reads its run keeps its proxy: the claim is read before the computer", { skip: !existsSync(DAEMON) && "no computerd-linux-amd64: run pnpm --filter @parcha/agentrun-computer run build:daemon (CI's build job does)" }, async (t) => {
   const server = await sweptStore(t);
   await server.runs.create({ id: "run-2", agentId: "agent-1", revisionId: "rev-1" });
   const [claim] = await server.runs.claimMany("runner-other", 1, { leaseMs: 600_000 });

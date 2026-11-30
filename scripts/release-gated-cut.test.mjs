@@ -41,6 +41,7 @@ test("a release's own files: version lines moved by its versions, changelogs tha
   assert.equal(own(change('packages/serve/package.json', 'M', pkg('0.1.0-beta.67', { '@parcha/agentrun-dsl': '0.1.0-beta.67' }), pkg('0.1.0-beta.68', { '@parcha/agentrun-dsl': '0.1.0-beta.68' }))), true);
   assert.equal(own(change('deploy/fly/fly.toml', 'M', 'image = "ghcr.io/parcha-ai/agentrun-server:v0.1.0-beta.67"\n', 'image = "ghcr.io/parcha-ai/agentrun-server:v0.1.0-beta.68"\n')), true);
   assert.equal(own(change('render.yaml', 'M', 'url: x:v0.1.0-beta.67\n', 'url: x:v0.1.0-beta.68\n')), true);
+  assert.equal(own(change('pnpm-lock.yaml', 'M', "importers:\n  packages/client:\n    devDependencies:\n      '@parcha/agentrun-dsl':\n        specifier: 0.1.0-beta.67\n        version: link:../dsl\n", "importers:\n  packages/client:\n    devDependencies:\n      '@parcha/agentrun-dsl':\n        specifier: 0.1.0-beta.68\n        version: link:../dsl\n")), true, 'the root lockfile names each workspace package at the workspace version');
   assert.equal(own(change('python/agentrun/__init__.py', 'M', '__version__ = "0.4.35"\n', '__version__ = "0.4.36"\n')), true);
   assert.equal(own(change('CHANGELOG.md', 'M', '# Changelog\n\n## Unreleased\n', '# Changelog\n\n## Unreleased\n\n## 0.1.0-beta.68 (2026-11-28)\n\n- A fix.\n')), true);
   assert.equal(own(change('packages/run-adapters/CHANGELOG.md', 'A', undefined, '# Changelog\n\n## 0.1.0-beta.68\n')), true, 'the fold may open a package changelog');
@@ -48,6 +49,7 @@ test("a release's own files: version lines moved by its versions, changelogs tha
 
   assert.equal(own(change('packages/serve/package.json', 'M', pkg('0.1.0-beta.68', { undici: '^8.12.3' }), pkg('0.1.0-beta.68', { undici: '^8.14.0' }))), false, 'a range of its own is not the release version');
   assert.equal(own(change('packages/serve/package.json', 'M', pkg('0.1.0-beta.68'), pkg('0.1.0-beta.68', { a: '1' }))), false, 'a line added');
+  assert.equal(own(change('pnpm-lock.yaml', 'M', "undici:\n  specifier: ^8.12.3\n  version: 8.12.3\n", "undici:\n  specifier: ^8.14.0\n  version: 8.14.0\n")), false, 'a locked version that is not the release version');
   assert.equal(own(change('package.json', 'M', pkg('0.1.0-beta.67'), pkg('0.1.0-beta.68'), ['100644', '100755'])), false, 'a mode change');
   assert.equal(own(change('packages/serve/src/version.ts', 'M', "export const v = '0.1.0-beta.67';\n", "export const v = '0.1.0-beta.68';\n")), false, 'not a version file, whatever its line says');
   assert.equal(own(change('scripts/upstream-attribution.mjs', 'M', 'a\n', 'a\nb\n')), false, "a fix in the release's own pull request is gated by gating that pull request's head");

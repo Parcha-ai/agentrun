@@ -31,6 +31,20 @@ export type ShareBundle = {
   restored: RestoredRecord[];
 };
 
+/** How many `[redacted]` marks the run's own parts of `bundle` hold (every part but its record of the export): values cut
+ *  where the run was stored or served (known key formats, held values, keys an import took out), before the export's
+ *  cuts, which `cuts` counts. Counted as serve's `scrub --count` (`already_redacted`) and the CLI's `share` count them. */
+export function alreadyRedacted(bundle: Pick<ShareBundle, "run" | "agent" | "rows" | "graph" | "files" | "omitted">): number {
+  let already = 0;
+  const walk = (value: unknown): void => {
+    if (typeof value === "string") already += value.split("[redacted]").length - 1;
+    else if (Array.isArray(value)) for (const item of value) walk(item);
+    else if (value !== null && typeof value === "object") for (const item of Object.values(value)) walk(item);
+  };
+  for (const part of [bundle.run, bundle.agent, bundle.rows, bundle.graph, bundle.files, bundle.omitted]) walk(part);
+  return already;
+}
+
 /** The kinds a preview may put back (the scrubber asks `keep` of these alone). Every other kind is locked. */
 export const RESTORABLE_KINDS: ReadonlySet<CutKind> = new Set(["label", "personal", "jev"]);
 /** Whether a cut gets a restore switch: the bundle says it is restorable and its kind is one that is. A bundle that says

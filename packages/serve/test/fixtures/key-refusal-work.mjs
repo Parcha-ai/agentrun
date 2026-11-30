@@ -51,11 +51,12 @@ export const VALUE = `${PY_HEAD}${PY_REST}`;
 // each of its reads at most READ_MOST, and its reads at most READS_PER_CHARACTER per character.
 // The matcher's own worst texts read no run and stop no read: DENSE (redact-work.mjs) is in for its total, and
 // k100 for its reads alone. k100 (prose's apostrophe, then JSON strings each holding 100 single-quoted strings joined by
-// "+") visits 1,453.7, 1,465.6 and 1,465.2 per character of an answer here, with no read, over WORK by the matcher's own
-// work: main (120f072308) visits the same. DENSE past a call's stop (after 200 characters of prose, so a call's stop
-// falls in it) puts the read past the stop on the characters the matcher costs most on: that read visits 31,180
-// characters, at 356 pieces as at 92. Written in a JSON string, an answer visits 972.1, 1,008.6 and 1,009.4 per
-// character, with no read, as main does.
+// "+") visits 1,453.7, 1,465.6 and 1,465.1 per character of an answer here, with no read, over WORK by the matcher's own
+// work: main (120f072308) visits the same, 1,465.2 at 512 KiB. DENSE past a call's stop (after 200 characters of prose,
+// so a call's stop falls in it) puts the read past the stop on the characters the matcher costs most on: that read
+// visits 31,163 characters, at 356 pieces as at 92. Written in a JSON string, an answer visits 975.1, 1,011.6 and
+// 1,012.5 per character, with no read: 972.1, 1,008.6 and 1,009.4 before the one-family JSON view read Python's escapes
+// too, as main did.
 const DENSE = ["q8Vx", "R2mT"].join("");
 const ALL_FAMILIES_STRING = String.raw`"%41+&#65;\"\\x41\\'",`;
 const K100 = `${ALL_FAMILIES_STRING}${`x's "{${"'q8VxR2mT'+".repeat(100)}}"+\\\n`.repeat(4)}`;

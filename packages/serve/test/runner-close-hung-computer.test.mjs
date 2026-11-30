@@ -26,7 +26,7 @@ const DAEMON = fileURLToPath(new URL("../../computer/dist/computerd-linux-amd64"
 const SEAL = Buffer.alloc(32, 7).toString("base64");
 const READY = /^Runner runner-hung ready: /;
 
-test("SIGTERM while a box-placed run's start waits on a computer that never answers: the runner closes well inside its bound, the run handed back (cut drain), its computer let go", { timeout: 60_000, skip: !existsSync(DAEMON) && "no computerd-linux-amd64: run npm run build:daemon -w @parcha/agentrun-computer (CI's build job does)" }, async (t) => {
+test("SIGTERM while a box-placed run's start waits on a computer that never answers: the runner closes well inside its bound, the run handed back (cut drain), its computer let go", { timeout: 60_000, skip: !existsSync(DAEMON) && "no computerd-linux-amd64: run pnpm --filter @parcha/agentrun-computer run build:daemon (CI's build job does)" }, async (t) => {
   const docker = dockerHost();
   const fake = await fakeAnthropic({ reply: () => ({ text: "Done." }) });
   t.after(() => fake.close());

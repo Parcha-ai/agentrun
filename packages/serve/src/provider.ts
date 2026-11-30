@@ -17,7 +17,7 @@
 import type { HarnessWire as Wire, Wire as ModelWire } from "@parcha/agentrun-kernel";
 import { CredentialUnavailable, ROUTE_ORIGIN } from "@parcha/agentrun-kernel/host";
 import { CLAUDE_LOGIN_PROVIDER, onClaudeLogin, claudeLoginOf, loginServes, type RunLogin } from "./claude-login.js";
-import { chooseModel, FAUX_ENV, harnessRuns, hostModel, MODEL_PROVIDER, type ModelNeeds, type ModelRef, ollamaWouldRun, START_OLLAMA } from "./model.js";
+import { chooseModel, FAUX_ENV, gatewayClaudeModel, harnessRuns, hostModel, MODEL_PROVIDER, type ModelNeeds, type ModelRef, ollamaWouldRun, START_OLLAMA } from "./model.js";
 import { modelWire, routed, routedId, translatesOnto, WIRES, wireOf } from "./wires.js";
 import { modelFormWhy } from "./model-form.js";
 import { gatewayHeadersOf } from "./request-metadata.js";
@@ -220,7 +220,8 @@ export function providerFor(wire: Wire, env: NodeJS.ProcessEnv, model: ModelRef,
   }
   if (wire === "anthropic-messages") {
     // A model of serve's gateway that the gateway takes on Messages (a Claude model, model.ts gatewayWire): the gateway's
-    // own route, as on Responses. No harness of this wire chooses one (claude-agent's model is never the gateway's).
+    // own route, as on Responses: claude-agent's default behind the gateway where no key of its own names one
+    // (gatewayClaudeModel).
     if (model.provider === MODEL_PROVIDER && env.AGENT_MODEL_BASE_URL) return gatewayProvider(env, model);
     // Claude Code's login on this machine, turned on here: a model it runs (loginServes: Anthropic's own) goes on it,
     // whatever key is set. Any other, Anthropic's through OpenRouter included, goes on its provider's key below. The
@@ -276,7 +277,8 @@ export type ModelChoice = { model: ModelRef; namedProvider?: string } | { why: s
 /**
  * The model a run on `wire` of `ref` (a revision's `provider/model-id`; none, the host's default for `harness`, whose
  * row's model it is) takes, where its model is chosen on the wire's own settings and not as pi's are (model.ts
- * chooseModel). Anthropic's Messages: never the gateway's model. An Anthropic model is Anthropic's own id, dots as dashes,
+ * chooseModel). Anthropic's Messages: the gateway's model only where no key names one and it is Claude's
+ * (model.ts gatewayClaudeModel). An Anthropic model is Anthropic's own id, dots as dashes,
  * except where the wire reaches Anthropic only through OpenRouter (openRouterOnly), where it keeps the name it was given
  * (OpenRouter's dotted one, as capabilities show it): providerFor names the id on the wire and the catalog entry that
  * prices it. OpenRouter's name for an Anthropic model (pi's, `openrouter/anthropic/<id>`) runs through OpenRouter.
@@ -303,7 +305,13 @@ export async function modelOn(wire: Wire, env: NodeJS.ProcessEnv, ref: string | 
     if (!builtinModels().getModel(vendor, modelId)) return { why: modelFormWhy(env, harness, named, ref === undefined), host: ref === undefined, needs: "model" };
     return { model: { provider: vendor, modelId } };
   }
-  if (!named) return { why: `No model yet for ${harness}: ${ollamaWouldRun(env, harness) ? START_OLLAMA : ""}add an OpenRouter or ${label} key in Settings → Model keys, or set OPENROUTER_API_KEY or ${WIRES[wire].key} where AgentRun starts.`, host: true };
+  if (!named) {
+    // Behind serve's gateway, with no key of its own naming one, the gateway's Claude model on Messages (model.ts
+    // gatewayClaudeModel), spent on the gateway's key as pi's and codex's are.
+    const gateway = wire === "anthropic-messages" ? await gatewayClaudeModel(env) : undefined;
+    if (gateway) return { model: gateway };
+    return { why: `No model yet for ${harness}: ${ollamaWouldRun(env, harness) ? START_OLLAMA : ""}add an OpenRouter or ${label} key in Settings → Model keys, or set OPENROUTER_API_KEY or ${WIRES[wire].key} where AgentRun starts.`, host: true };
+  }
   const slash = named.indexOf("/");
   if (slash < 1) return { why: modelFormWhy(env, harness, named, ref === undefined), host: ref === undefined };
   const [provider, modelId] = [named.slice(0, slash), named.slice(slash + 1)];

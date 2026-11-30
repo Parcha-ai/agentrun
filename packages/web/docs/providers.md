@@ -169,9 +169,10 @@ its results); the same searches without a scrape reported 2.
 | `formats` | markdown, summary, html, rawHtml, links, images, screenshot, json, changeTracking, branding, … (markdown) | fixed: markdown | markdown | json +4 credits |
 | `onlyMainContent` | true or false (true) | setting `onlyMainContent` | true | none |
 | `maxAge` | ms (172,800,000, two days); 0 is a fresh scrape | setting `maxAgeMs` | unset | none |
-| `parsers` | pdf (with `maxPages`, 1 to 10,000), image (pdf, all pages) | setting `pdfMaxPages`: `[{type: "pdf", maxPages}]` | unset: a PDF read whole | 1 credit per PDF page parsed; a cap bounds the fee and the hold |
+| `parsers` | pdf (with `maxPages`, 1 to 10,000), image (pdf, all pages) | setting `pdfMaxPages`: `[{type: "pdf", maxPages}]` | a PDF's first 200 pages, what Firecrawl reads within the timeout below | 1 credit per PDF page parsed; the pages asked bound the fee and the hold |
+| `timeout` | 1 to 300 s (60 s; sent none, a scrape has no limit) | fixed | 100 s, under the client's 120 s bound | none: a scrape refused for time or run out is not billed |
 | `proxy` | basic, enhanced, auto (auto) | fixed: basic | basic | basic is the one priced here; a body asking another is refused before it is sent |
-| `includeTags`, `excludeTags`, `waitFor`, `mobile`, `actions`, `location`, `headers`, `blockAds` (true), `removeBase64Images` (true), `timeout` (60 s), `storeInCache`, `lockdown`, `checkPromptInjection`, `redactPII`, `zeroDataRetention` | — | no | — | PDF: 1 credit per PDF page; checkPromptInjection +4; lockdown 5 on a hit, 1 on a miss |
+| `includeTags`, `excludeTags`, `waitFor`, `mobile`, `actions`, `location`, `headers`, `blockAds` (true), `removeBase64Images` (true), `storeInCache`, `lockdown`, `checkPromptInjection`, `redactPII`, `zeroDataRetention` | — | no | — | PDF: 1 credit per PDF page; checkPromptInjection +4; lockdown 5 on a hit, 1 on a miss |
 
 How Firecrawl answers a refusal, and how the library reads it:
 
@@ -181,11 +182,19 @@ How Firecrawl answers a refusal, and how the library reads it:
 | 402 (insufficient credits) | a quota: Firecrawl is off for the run |
 | 429 | a rate limit for its Retry-After |
 | 403 (`SCRAPE_PROMPT_INJECTION_DETECTED`, `THIRD_PARTY_DATA_TERMS_REQUIRED`) | one page's failure only; Firecrawl stays in |
+| 500 `SCRAPE_PDF_INSUFFICIENT_TIME_ERROR`, 408 `SCRAPE_TIMEOUT` | one page's failure, charged 0 credits (below) |
 | a non-2xx `metadata.statusCode` | no page |
 
-A PDF costs a credit a page, and the library cannot know a URL's page count before it asks, so a scrape is held at
-the most Firecrawl parses of one PDF: 10,000 credits, **$9.90**, or `pdfMaxPages` credits when that setting caps it (4
-more for JSON). It is charged the `data.metadata.creditsUsed` Firecrawl's answer reports: 1 credit for an HTML page, a
+A scrape gives Firecrawl a `timeout` of 100 s, under the client's own 120 s bound. Sent none, Firecrawl has no limit:
+it parses every PDF page asked, and bills them, after a client that stopped waiting has gone, so the run paid its
+whole hold for no text (an 841-page federal PDF: 505 pages billed at a $0.50 cap). With a timeout, Firecrawl refuses
+at once a PDF whose pages it reckons it cannot parse in the time left once it has the file (150 ms a page,
+`SCRAPE_PDF_INSUFFICIENT_TIME_ERROR`), and answers 408 when a scrape runs out; it bills neither.
+
+A PDF costs a credit a page, and the library cannot know a URL's page count before it asks, so a scrape asks a PDF's
+first 200 pages, what Firecrawl reads within its timeout (measured on 2026-11-29: that 841-page PDF took 46 s to
+fetch, then 0.22 s a page), and is held at them: 200 credits, **$0.198**, or `pdfMaxPages` credits when that setting
+sets the pages (4 more for JSON). A run whose cap has less left holds what it has and asks only the pages that buys. It is charged the `data.metadata.creditsUsed` Firecrawl's answer reports: 1 credit for an HTML page, a
 PDF's parsed pages for a PDF. Reported credits above the hold are charged at the hold, and the receipt line says
 Firecrawl reported more. A 2xx answer with no whole, non-negative `creditsUsed` (missing, fractional, negative, not a
 number, or not JSON) is charged the hold, never $0. The receipt line names the reported credits and the hold.
@@ -195,10 +204,10 @@ is charged 0 credits: Firecrawl's billing page says "A scrape that fails outrigh
 responded, is not charged." A request that fails after it may have left and gets no answer (a reset socket, a timeout)
 is charged the hold, since what Firecrawl billed is not known. Any other 4xx is charged nothing.
 
-**A run whose cap has less than $9.90 left cannot `web_fetch` through keyed Firecrawl** unless `pdfMaxPages` lowers
-the hold: the cap refuses the hold before the request is sent. Parallel, the default, is unaffected. With
-`pdfMaxPages` set, a PDF longer than the cap reaches the agent starting `[PDF: pages 1-100 of 128 were read; pages
-101-128 are not in this text]`.
+A PDF longer than the pages asked reaches the agent starting `[PDF: pages 1-200 of 841 were read; pages 201-841 are
+not in this text]`. A `pdfMaxPages` set past 200 is sent as set: a PDF Firecrawl cannot parse within its timeout is
+then a failed fetch, charged nothing. A run whose cap has less than one page's credit left cannot `web_fetch`
+through keyed Firecrawl: nothing is sent. Parallel, the default, is unaffected.
 
 ## Best and cheapest configurations
 
@@ -212,4 +221,4 @@ is the same in both.
 | Exa | search | `{type: "deep", snippet: "highlights"}` | `{type: "lite", snippet: "highlights"}` | $0.012 vs $0.004 |
 | Exa | fetch | no settings (compact, links kept) | no settings | $0.001 |
 | Firecrawl | search | no settings (highlights on) | no settings | $0.00198 (2 credits per 10 results) |
-| Firecrawl | fetch | no settings (`onlyMainContent: true`) | `pdfMaxPages` low | the credits reported: 1 ($0.00099) for a page, a PDF its pages; held at 10,000 ($9.90), or `pdfMaxPages` |
+| Firecrawl | fetch | no settings (`onlyMainContent: true`) | `pdfMaxPages` low | the credits reported: 1 ($0.00099) for a page, a PDF its pages; held at 200 ($0.198), or `pdfMaxPages` |

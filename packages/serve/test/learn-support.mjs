@@ -9,11 +9,33 @@ import { agent, follow } from "./support.mjs";
 
 /** The faux model and faux harness learning's tests run on (fixtures/faux-learn.mjs). */
 export const LEARN = new URL("./fixtures/faux-learn.mjs", import.meta.url).pathname;
-/** What every run whose owner corrected it is told first under `# Learned` (learning.ts laidLearned). */
+/** What every run whose owner corrected it is told first under `# Learned` (learning.ts learnedBlock). */
 export const CORRECTIONS_INTRO = "Your owner's standing corrections from earlier runs, one per line. Follow each one that applies.";
+/** What it is told after its corrections: they cover its whole answer, and an ending goes before the json block. */
+export const CORRECTIONS_REACH = "These corrections cover everything you hand back, files you write as your report included, and come before any output format above: where one asks for something at the end of your answer and your answer ends with a ```json block, put it just before that block.";
 /** What `# Learned` says when the owner corrected nothing yet. */
 export const NOTHING_YET = "Nothing learned yet.";
 export const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
+
+/** The runner beside a test's server (support.mjs serve) says LEARN_FLOOR on its presence row, so the server takes
+ *  `learn: false` (presence.ts knowsLearn) whatever this checkout's package.json says: between two releases main says the
+ *  last release's version, below the floor, and the server refuses the mark while that runner is there. Waits for the
+ *  row's first put (the runner's start), then writes it over in the test's own store, as a test writes an earlier
+ *  runner's row; the runner's renewals only mark it seen. Its name. */
+export async function runnerKnowsLearn(store) {
+  const { LEARN_FLOOR } = await import("../dist/runner/presence.js");
+  for (let i = 0; ; i++) {
+    const live = await store.runners.live(30_000);
+    if (live.length) {
+      assert.equal(live.length, 1, `the one runner beside the server: ${JSON.stringify(live)}`);
+      const { seenAt: _seen, ...row } = live[0];
+      await store.runners.put({ ...row, version: LEARN_FLOOR });
+      return row.runner;
+    }
+    assert.ok(i < 600, "the runner beside the server says it is there");
+    await sleep(50);
+  }
+}
 
 /** An agent with learning on (`learning`, true unless given) and no tool. */
 export const learner = (id, { instructions = "Answer the question.", learning = true, ...extra } = {}) => agent(id, { learning, instructions, ...extra });

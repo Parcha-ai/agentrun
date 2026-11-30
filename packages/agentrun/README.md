@@ -204,7 +204,11 @@ which would read the arguments again.
 a run and does the same. Its exit code says how it stopped: 0 completed, 1 failed or cancelled, 8 it waits on a person
 (a question, its spend cap, a stopped turn, a paused workflow run), with a line on stderr saying what to do next, such as
 `runs message RUN_ID --content "..."` to answer. `--timeout SECONDS` stops waiting after that long and exits 1; the run
-goes on. `runs timeline RUN_ID --follow` prints the timeline as it changes. On a terminal it prints one line per row
+goes on. `runs message RUN_ID --content "..." --wait` sends a message and waits for that message's own turn the same
+way: it reads the timeline before it sends, so the turn before the message never counts, even on a server that goes on
+answering the ended run for a few seconds after it takes a message. `runs wait RUN_ID --message MESSAGE_ID` waits for
+the turn of a message already sent (the `message_id` `runs message` answered): run right after the message, it skips
+the run's end as it finds it and waits for the message's row and the end after it. `runs timeline RUN_ID --follow` prints the timeline as it changes. On a terminal it prints one line per row
 (its time, kind and what it says, the run's text without control characters) and the run's status as it changes. Piped,
 it prints one page per line (NDJSON): upsert its `rows` by `id`, delete its `drop` ids, and drop everything first on a
 page with `reset: true`. It resumes a dropped connection where it left off and ends when the run ends, 0 completed, 1

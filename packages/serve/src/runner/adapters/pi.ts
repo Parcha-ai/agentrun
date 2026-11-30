@@ -16,7 +16,7 @@ import { clampThinkingLevel, createModels, getSupportedThinkingLevels } from "@e
 import { AgentDoc, AssistantEntry, type Conversation, type Cursor, defineExtension, type EntryRecord, defineTool, type Extension, GenerationTask, type Harness, hook, type JsonObject, ProviderDoc, type Registry, type Submission, type ToolExecutionApi, ToolResultEntry, ToolTask, type ToolRegistration } from "@earendil-works/pi-durable";
 import { anthropicPolicy, withWebSearches } from "@parcha/agentrun-harness-claude";
 import { type AdapterSession, type AgentAdapter, HOST_RESULT_MAX_CHARS, type HostTool, type NestedCalls, type SessionIO, type SessionSpec, type ToolImage, type TurnStatus, type Wire } from "@parcha/agentrun-kernel";
-import { conversationLabel, type ModelProxy, NATIVE_SEARCH_USD, type ProviderPolicy, startModelProxy } from "@parcha/agentrun-kernel/host";
+import { conversationLabel, LOCAL_MODEL_STALL_MS, type ModelProxy, NATIVE_SEARCH_USD, type ProviderPolicy, startModelProxy } from "@parcha/agentrun-kernel/host";
 import { INTERRUPTED_TEXT } from "@parcha/agentrun-kernel/kernel";
 import { boundTo, resultMaxChars, TurnBudget, type TurnRecord } from "@parcha/agentrun-kernel/process";
 import { randomBytes } from "node:crypto";
@@ -27,6 +27,7 @@ import { sessionProvider, type SessionLike, type SessionModelPort, tierProvider 
 import { type CallStatus, KINDS } from "../journal-kinds.js";
 import { CALL_REFUSED } from "../../timeline/index.js";
 import { type ComputerCallRecord, recordingCalls } from "../../computer-calls.js";
+import { TOOL_VALUE } from "../../result.js";
 import { type HeldRedact, mustHold } from "../redact.js";
 
 /** What the adapter loop lends pi for one claim: the run's Harness, its registry, and where pi's models go. */
@@ -125,6 +126,10 @@ export interface PiAdapterOptions {
   readonly price?: (model: string, usage: never) => number | null;
   /** The proxy's upstream fetch (a test's scripted origin). */
   readonly fetch?: typeof fetch;
+  /** How long the provider may send nothing on a request before the session's proxy stops it (ModelProxyOptions.stallMs).
+   *  Default the kernel's MODEL_STALL_MS. Given, pi's client waits on the proxy that long too (port-models.ts
+   *  sessionProvider's `wait`), past the transport's own 5 minutes. */
+  readonly stallMs?: number;
   /** The runner's one redactor, which a provider's error passes through in the session's proxy before pi has it
    *  (ModelProxyOptions.redact; the proxy's own cut of the credential comes first). */
   readonly redact: HeldRedact;
@@ -160,9 +165,6 @@ const PROVIDER = "agentrun-session";
  *  it (cap-short.ts). */
 export const PI_BASE_INPUT_TOKENS = 340;
 
-/** A host tool's value (HostTool's `structured`) in its pi result's details, which the model never reads: what a call
- *  nested in tools_call or a script reads (piNested). */
-const HOST_VALUE = "agentrun.value";
 const INPUT_REQUEST = "agentrun:input";
 
 /** pi as an AgentAdapter for one claim's run. */
@@ -205,9 +207,15 @@ async function openPi(options: PiAdapterOptions, spec: SessionSpec, io: PiSessio
   }
 }
 
-/** A tier's model as its proxy takes it: its route's provider, model, catalog entry, price and fetch (model-route.ts), and
- *  its catalog's context window, which a conversation on the tier holds each tool result to (boundPiResult). */
-export type TierModel = Pick<PiAdapterOptions, "provider" | "model" | "like" | "price" | "fetch"> & { readonly contextWindow?: number };
+/** A tier's model as its proxy takes it: its route's provider, model, catalog entry, price and fetch (model-route.ts), its
+ *  catalog's context window, which a conversation on the tier holds each tool result to (boundPiResult), and whether the
+ *  model is on the host's own machine (the route's `local`), which sets its stall bound (tierStallMs). */
+export type TierModel = Pick<PiAdapterOptions, "provider" | "model" | "like" | "price" | "fetch" | "stallMs"> & { readonly contextWindow?: number; readonly local?: boolean };
+
+/** How long a tier's provider may send nothing before its proxy stops the request: its own `stallMs`, else for a model on
+ *  the host's own machine (an Ollama tier, which says nothing while it loads) LOCAL_MODEL_STALL_MS, as the session's
+ *  (adapters/index.ts piOptionsOf); else the proxy's own bound. pi's client of the tier waits on its proxy as long. */
+export const tierStallMs = (route: TierModel): number | undefined => route.stallMs ?? (route.local ? LOCAL_MODEL_STALL_MS : undefined);
 
 /** The tier proxies a session holds (openTierProxies): each tier's port for a side request under `label`, and their close. */
 export interface TierProxies {
@@ -235,6 +243,7 @@ async function routeProxy(route: TierModel, hooks: SessionIO["models"], tools: r
     ...(price ? { price: price as never } : {}),
     ...(route.provider.headers ? { headers: route.provider.headers } : {}),
     ...(route.fetch ? { fetch: route.fetch } : {}),
+    ...(tierStallMs(route) === undefined ? {} : { stallMs: tierStallMs(route) }),
     redact,
   }, randomBytes(32).toString("base64url"));
 }
@@ -376,11 +385,12 @@ async function sessionOn(proxy: ModelProxy, options: PiAdapterOptions, spec: Ses
   const models = createModels();
   // pi-ai's client of the session's wire at its proxy (port-models.ts sessionProvider). pi prices nothing itself (the
   // proxy's booking does), so the model's cost stays $0. Image input on either wire (sessionModel): a host tool's images
-  // (a screenshot) reach the model in its tool result.
-  models.setProvider(sessionProvider(api, proxy, model, { provider: PROVIDER, keyName: "AGENTRUN_SESSION_KEY", ...(like ? { like } : {}), reasoning: false }));
+  // (a screenshot) reach the model in its tool result. A proxy given its own stall bound (a local model's) is waited on
+  // that long: the transport's 5 minutes would cut first.
+  models.setProvider(sessionProvider(api, proxy, model, { provider: PROVIDER, keyName: "AGENTRUN_SESSION_KEY", ...(like ? { like } : {}), reasoning: false, ...(options.stallMs === undefined ? {} : { wait: options.stallMs }) }));
   // Each tier's model at its own proxy, under its own provider id (tierProvider): a conversation whose agent names it
   // (a subagent's) is sent there, and booked as the session's own requests are.
-  for (const [tier, route, at] of tiers.each) models.setProvider(sessionProvider(route.provider.api, at, route.model, { provider: tierProvider(tier), keyName: "AGENTRUN_SESSION_KEY", ...(route.like ? { like: route.like } : {}), reasoning: false }));
+  for (const [tier, route, at] of tiers.each) models.setProvider(sessionProvider(route.provider.api, at, route.model, { provider: tierProvider(tier), keyName: "AGENTRUN_SESSION_KEY", ...(route.like ? { like: route.like } : {}), reasoning: false, ...(tierStallMs(route) === undefined ? {} : { wait: tierStallMs(route) }) }));
   // A child made on an earlier claim keeps the tier's model it was made on; when the tier's model has changed since (the
   // server's AGENT_MODEL_STRONG, say), that one is not here, and the child resumes on the tier's model now, as a new call
   // on the tier would run.
@@ -677,7 +687,7 @@ function piNested(api: ToolExecutionApi, context: Context, touched: ReadonlySet<
       const said = typeof value === "string" ? value : parts.map((part) => (part && typeof part === "object" && "text" in part ? String(part.text) : "")).join("");
       const images: ToolImage[] = parts.flatMap((part) => (part?.type === "image" && typeof part.data === "string" && typeof part.mimeType === "string" ? [{ data: part.data, mimeType: part.mimeType }] : []));
       // A host tool's value rides its result's details (piTool), recorded with it: a script's call is answered it.
-      const structured = (result.details as { [HOST_VALUE]?: JsonValue } | undefined)?.[HOST_VALUE];
+      const structured = (result.details as { [TOOL_VALUE]?: JsonValue } | undefined)?.[TOOL_VALUE];
       // A refusal in the gate's words (this session's), or, answered from an earlier session's record, said so.
       const words = refused ? (refusals.get(callId) ?? `${name} was refused (the run's tool settings or a person's answer), and it did not run.`) : undefined;
       // A call a crash cut off reads in the kernel's words for an outcome not known (INTERRUPTED_TEXT), as a CLI's call cut
@@ -856,7 +866,7 @@ export function piTool(tool: HostTool, io: PiSessionIO, attemptOf: (callId: stri
       // with it: what tools_call or a script reads (piNested). A call the model made itself keeps its result as it was.
       // A nesting tool that ended at a refused nested call (a script stopped there) carries the refusal mark, as the
       // nested call's result does (refusalWords): its rows read refused, never as a call that ran and failed.
-      const details = { ...(answer.structured !== undefined && api.callId.includes("/") ? { [HOST_VALUE]: answer.structured } : {}), ...(answer.refused && answer.isError ? { [CALL_REFUSED]: true } : {}) };
+      const details = { ...(answer.structured !== undefined && api.callId.includes("/") ? { [TOOL_VALUE]: answer.structured } : {}), ...(answer.refused && answer.isError ? { [CALL_REFUSED]: true } : {}) };
       return { output: [{ type: "text" as const, text }, ...images], ...(answer.isError ? { isError: true } : {}), ...(Object.keys(details).length ? { details } : {}) } as never;
     },
   });

@@ -1,4 +1,4 @@
-// Modal for the conformance CLI: `npm run conformance -w @parcha/agentrun-computer -- --provider modal`. It takes its
+// Modal for the conformance CLI: `pnpm --filter @parcha/agentrun-computer run conformance --provider modal`. It takes its
 // token from COMPUTER_MODAL_TOKEN_ID and COMPUTER_MODAL_TOKEN_SECRET alone (never MODAL_TOKEN_ID or MODAL_TOKEN_SECRET,
 // which may hold a production token); the provider gives the token to the client explicitly, pins the server it goes to
 // and refuses an ambient MODAL_SERVER_URL (see modalClient in ../modal.ts).
