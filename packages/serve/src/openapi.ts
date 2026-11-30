@@ -720,6 +720,19 @@ const TOOL_KEYS_VIEW = closed({
         ],
         description: "Whether the key (its first field) was checked against its provider, with one call that costs nothing: a key stored here when it was saved (`accepted`, or `not_checked` and why; a key the provider refuses is never saved, PUT's 422), a tool's key the server is started with once as it starts (`accepted`, `not_checked`, or `refused`). Null when the key is not set, or is the server's and its check has not answered yet.",
       },
+      run_refusal: {
+        anyOf: [
+          closed({
+            kind: { enum: ["refused", "no_credit"], description: "`refused`: the provider refused the key itself (401: revoked, or wrong); `no_credit`: it took the key and refused the request for its account's credit (Anthropic's 400 \"credit balance is too low\", OpenAI's 429 `insufficient_quota`, a 402)." },
+            status: { type: "integer", description: "The provider's status." },
+            words: { type: "string", maxLength: 300, description: "The provider's own words, as the run's harness was sent them: the key cut out, and the runner's redactor's." },
+            at: { type: "string", format: "date-time", description: "When the run's request heard it." },
+            run_id: { type: "string", description: "The run whose request it was." },
+          }),
+          { type: "null" },
+        ],
+        description: "What a run's model request last heard the provider say of the key in use, when the provider refused it or its account's credit: a check costs nothing, so it cannot see credit, and it is made only when the key is saved or the server starts. Kept from a run on the pi harness or a workflow's model node whose model's route sends the server's own key (an Anthropic model on its own key, never a run's model key or the model gateway's), since that key was saved, or since the server started with it; the key's next request its provider takes clears it. Null for a tool's key, and when no run has heard one.",
+      },
     }),
   },
   reenter: {

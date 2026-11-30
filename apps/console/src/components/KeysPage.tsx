@@ -32,6 +32,17 @@ function checkLine(label: string, check: ToolKeyCheck | null | undefined): strin
   return `Not checked: ${check.reason}${check.at ? ` · ${when(check.at)}` : ""}`;
 }
 
+/** What a run's request last heard the key's provider say of it (`run_refusal`): the provider's words and when, and what
+ *  to do. A check costs nothing, so it cannot see an account's credit, and it is made only when a key is saved: this is
+ *  how a key the check accepted reads once its account runs dry or the key is revoked. Null when no run has heard one. */
+function refusalLine(label: string, refusal: ToolKey["run_refusal"] | undefined): { said: string; todo: string } | null {
+  if (!refusal) return null;
+  return {
+    said: `${label} refused a run's request on this key · ${when(refusal.at)}: ${refusal.words}`,
+    todo: refusal.kind === "no_credit" ? "Its account is out of credit: add credit, or replace the key." : "The key itself was refused: replace it.",
+  };
+}
+
 /** A saved field that no longer opens, said at its row. */
 const UNREADABLE = "can't be opened: paste it again";
 
@@ -155,6 +166,7 @@ function KeyRow({ tool: k, writable, again, open, problem, onOpen, onSave, onRem
   // The fields this page may set: any not set in the environment, which wins.
   const own = k.fields.filter((f) => secretOf(f)?.source !== "env");
   const setCount = k.secrets.filter((s) => s.set).length;
+  const refusal = refusalLine(k.label, k.run_refusal);
   return (
     <li ref={row} className="border-b p-4 last:border-b-0">
       <div className="flex flex-wrap items-start gap-3">
@@ -172,6 +184,12 @@ function KeyRow({ tool: k, writable, again, open, problem, onOpen, onSave, onRem
           </p>
           {keyHelp(k.id)?.note && <p className="mt-1.5 text-small text-muted-foreground">{keyHelp(k.id)!.note}</p>}
           {checkLine(k.label, k.check) && <p className={`mt-1.5 text-small ${k.check?.state === "accepted" ? "text-success-text" : "text-muted-foreground"}`}>{checkLine(k.label, k.check)}</p>}
+          {refusal && k.run_refusal && (
+            <p role="status" className="mt-1.5 text-small text-warning-text">
+              {refusal.said} {refusal.todo}{" "}
+              <a href={`#/runs/${encodeURIComponent(k.run_refusal.run_id)}`} className="underline underline-offset-2">Open the run</a>
+            </p>
+          )}
           {/* Paste and Replace open the key's form (a key's fields go together); Remove asks to remove what is saved here.
               None while a form or a confirm is open. */}
           <ul className="mt-3 space-y-1.5">

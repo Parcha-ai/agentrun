@@ -61,6 +61,36 @@ describe("KeysPage, a saved key's check", () => {
     }
   });
 
+  // What a run's request last heard the key's provider say of it (`run_refusal`): the check, which costs nothing, cannot
+  // see an account's credit, so a key it accepted reads so once a run is refused on it.
+  const CREDIT = "Your credit balance is too low to access the Anthropic API. Please go to Plans & Billing to upgrade or purchase credits.";
+  const anthropic = (run_refusal: ToolKey["run_refusal"] | undefined): ToolKey =>
+    servedKey({ id: "anthropic", kind: "model", label: "Anthropic", fields: [{ name: "ANTHROPIC_API_KEY", set: true, source: "console", changed_at: "2026-11-30T20:01:00Z" }], unlocks: [], harnesses: ["pi"], check: { state: "accepted", at: AT }, ...(run_refusal === undefined ? {} : { run_refusal }) } as KeyIn);
+
+  it("a run refused for the key's credit: beside the check, the provider's words and when, what to do, and the run", async () => {
+    const page = await open(server(anthropic({ kind: "no_credit", status: 400, words: CREDIT, at: "2026-11-30T20:02:00.000Z", run_id: "01a22e0c-f804" })));
+    expect(page.text()).toContain(`Anthropic accepted this key · ${when(AT)}`);
+    const said = page.host.querySelector('[role="status"]')!;
+    expect(said.textContent).toBe(`Anthropic refused a run's request on this key · ${when("2026-11-30T20:02:00.000Z")}: ${CREDIT} Its account is out of credit: add credit, or replace the key. Open the run`);
+    expect(said.querySelector("a")!.getAttribute("href")).toBe("#/runs/01a22e0c-f804");
+  });
+
+  it("a run whose key itself was refused says to replace it", async () => {
+    const page = await open(server(anthropic({ kind: "refused", status: 401, words: "invalid x-api-key", at: "2026-11-30T19:58:00.000Z", run_id: "run-9" })));
+    expect(page.host.querySelector('[role="status"]')!.textContent).toContain(": invalid x-api-key The key itself was refused: replace it.");
+  });
+
+  it("no refusal, null or absent (a server that keeps none), says nothing of one", async () => {
+    for (const refusal of [null, undefined]) {
+      const key = anthropic(refusal);
+      if (refusal === undefined) delete (key as { run_refusal?: unknown }).run_refusal;
+      const page = await open(server(key));
+      expect(page.text()).not.toMatch(/refused a run's request/);
+      expect(page.host.querySelector('[role="status"]')).toBeNull();
+      act(() => root?.unmount()); document.body.innerHTML = "";
+    }
+  });
+
   it("a key its provider refuses is not saved: the 422's message is at the field, and the row stays not set", async () => {
     const message = "Monid refused this key (401: Invalid API key format)";
     const page = await open(server(monid(null, false), () => json(422, { error: { code: "input_invalid", message, retryable: false, fields: [{ field: "values.MONID_API_KEY", reason: "refused_by_provider", message }] } })));

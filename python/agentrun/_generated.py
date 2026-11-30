@@ -854,6 +854,7 @@ __all__ = [
     "ListToolKeysResponseKeysItemCheck2",
     "ListToolKeysResponseKeysItemCheck3",
     "ListToolKeysResponseKeysItemFieldsItem",
+    "ListToolKeysResponseKeysItemRunRefusal",
     "ListToolKeysResponseReenter",
     "ListTriggerFiringsResponse",
     "ListTriggerFiringsResponseFiringsItem",
@@ -10302,6 +10303,7 @@ class ListToolKeysResponseKeysItem(TypedDict):
     fields: list[ListToolKeysResponseKeysItemFieldsItem]
     secrets: list[SecretMeta]
     check: ListToolKeysResponseKeysItemCheck1 | ListToolKeysResponseKeysItemCheck2 | ListToolKeysResponseKeysItemCheck3 | None
+    run_refusal: ListToolKeysResponseKeysItemRunRefusal | None
 
 
 class _ListToolKeysResponseKeysItemFieldsItemRequired(TypedDict):
@@ -10332,6 +10334,14 @@ class _ListToolKeysResponseKeysItemCheck3Required(TypedDict):
 
 class ListToolKeysResponseKeysItemCheck3(_ListToolKeysResponseKeysItemCheck3Required, total=False):
     at: str
+
+
+class ListToolKeysResponseKeysItemRunRefusal(TypedDict):
+    kind: Literal["refused", "no_credit"]
+    status: int
+    words: str
+    at: str
+    run_id: str
 
 
 class ListToolKeysResponseReenter(TypedDict):

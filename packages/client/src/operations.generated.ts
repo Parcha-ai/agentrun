@@ -6447,6 +6447,13 @@ export type ListToolKeysResponse = {
       reason: string;
       at?: string;
     } | null;
+    run_refusal: {
+      kind: "refused" | "no_credit";
+      status: number;
+      words: string;
+      at: string;
+      run_id: string;
+    } | null;
   }>;
   reenter: {
     reason: "seal_key_changed" | "file_unreadable";

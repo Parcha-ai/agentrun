@@ -103,6 +103,7 @@ import { attachedIn, type RunComputer, runTools, type RunTools } from "../worksp
 import { ProjectHostGate } from "./project-host.js";
 import { runProjectCheckpoint } from "./project-checkpoint.js";
 import { reseededLaunchOf, roundWaitMsOf, runnerShown } from "./learning-reseed.js";
+import { heardOf, type KeyHeard, keyRefusalsWriter } from "../key-refusals.js";
 
 /** The image's helper that starts a run's process as its slot's uid (packages/serve/runas). */
 export const RUNAS_HELPER = "/usr/local/bin/agentrun-runas";
@@ -1481,6 +1482,7 @@ export function childLoop(options: ChildLoopsOptions, slots: Slots | undefined, 
             if (typeof fn !== "function") throw new ClaimRefused(`the runner holds no ${method} for a run`);
             return fn(...args);
           });
+          let keyHeard: KeyHeard | undefined;
           channel.expose("runner", async (method, args) => {
             switch (method) {
               case "flush":
@@ -1501,6 +1503,14 @@ export function childLoop(options: ChildLoopsOptions, slots: Slots | undefined, 
                 return void log(String(args[0]));
               case "webHold":
                 return void noteHold(args[0]);
+              case "keyHeard": {
+                // What the run's provider said of the server's own model key (key-refusals.ts): kept by this runner for
+                // the claim's own run, a known key's and in those fields alone (heardOf), never a row the process names.
+                const said = heardOf(args[0], args[1]);
+                if (!said) throw new ClaimRefused("a run's process told its runner a key's refusal it may not say");
+                keyHeard ??= keyRefusalsWriter(deps.store.settings, claim.runId, log);
+                return void keyHeard(said.key, said.heard);
+              }
               default:
                 throw new ClaimRefused(`the runner has no ${method} for a run`);
             }

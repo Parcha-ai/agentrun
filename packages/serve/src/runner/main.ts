@@ -59,6 +59,7 @@ import { createDispatchLoop } from "./dispatch.js";
 import { resolveRunnerLoop } from "./harness-loops.js";
 import type { LoopFactory } from "./loop-contract.js";
 import { routeOf } from "./model-route.js";
+import { keyRefusalsWriter } from "../key-refusals.js";
 import { RUN_PROCESS_MIB, runnerMemory } from "./memory-claim.js";
 import { childLoops, isolationLoops, type RunIsolation, RunIsolationRefused, runIsolationOf } from "./run-child-host.js";
 import { sweepEndedScratch } from "./scratch-sweep.js";
@@ -228,6 +229,8 @@ export function runnerLoop(store: Store, dataDir: string, env: NodeJS.ProcessEnv
     // A run's log lines (a sweep that failed) on the runner's stderr, as its
     // warnings are.
     log: (line: string) => errLine(`agentrun-serve runner: ${line}`),
+    // What a run's provider said of the server's own model key, kept for Settings (key-refusals.ts).
+    keyHeardFor: (runId: string) => keyRefusalsWriter(store.settings, runId, (line) => errLine(`agentrun-serve runner: ${line}`)),
     // An MCP server on loopback: reached only when this process's own operator set AGENTRUN_MCP_ALLOW_LOOPBACK=1
     // (runnerLoopback), never at a server's own port on it.
     // The server's own addresses, as it kept them in the store at its last start, are read at each claim beside these.

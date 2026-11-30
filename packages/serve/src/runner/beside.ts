@@ -54,6 +54,7 @@ export async function runnerBeside(dataDir: string, { loops, loopsTold, drainMs,
   const { runnerName, startRunner } = await import("./runner.js");
   const { dispatchRunner } = await import("./harness-loops.js");
   const { routeOf } = await import("./model-route.js");
+  const { keyRefusalsWriter } = await import("../key-refusals.js");
   const { openRunnerStore, runEnv, runnerComputers, troubleLine } = await import("./main.js");
   // The server's store, the runner's one way in (main.ts openRunnerStore, store/open.ts): Postgres when this process's
   // AGENTRUN_STORE_URL secret names one, else SQLite in the data directory; a schema it does not know is RunnerRefused.
@@ -95,7 +96,9 @@ export async function runnerBeside(dataDir: string, { loops, loopsTold, drainMs,
   // email and files), by the agent each of its runs is of; only the eval, in its own process, hands them. `harnessInstall`: what a
   // claim's first-use install installs with (the eval's sharedInstaller, which the server beside it takes too).
   const { installForClaim } = await import("../harness-install.js");
-  const deps = { env: runs, data: dataDir, journal: (claim: Parameters<typeof store.journal>[0]) => store.journal(claim), store, sealKey: seal.key, routeOf, computerForClaim: computers.computerForClaim, computerDeps: computers.computerDeps, ...(mcpLoopback ? { mcpLoopback: true } : {}), ...(mcpOwn ? { mcpOwn } : {}), ...(evalFakes ? { evalFakes } : {}), ...(harnessInstall ? { installForClaim: ((entry, dir, pins, given) => installForClaim(entry, dir, pins, { ...given, install: harnessInstall })) satisfies typeof installForClaim } : {}), log: runnerLog };
+  const deps = { env: runs, data: dataDir, journal: (claim: Parameters<typeof store.journal>[0]) => store.journal(claim), store, sealKey: seal.key, routeOf, computerForClaim: computers.computerForClaim, computerDeps: computers.computerDeps, ...(mcpLoopback ? { mcpLoopback: true } : {}), ...(mcpOwn ? { mcpOwn } : {}), ...(evalFakes ? { evalFakes } : {}), ...(harnessInstall ? { installForClaim: ((entry, dir, pins, given) => installForClaim(entry, dir, pins, { ...given, install: harnessInstall })) satisfies typeof installForClaim } : {}), log: runnerLog,
+    // What a run's provider said of the server's own model key, kept for Settings (key-refusals.ts).
+    keyHeardFor: (runId: string) => keyRefusalsWriter(store.settings, runId, runnerLog) };
   // `ownProcesses`: each run a process of its own (run-child-host.ts), as a user of its own where the image's helper can
   // switch, as the CLI's start runs them; a helper that cannot is refused in words naming the setting. The template eval's
   // runner (its fakes are functions of this process) runs its runs in this one.

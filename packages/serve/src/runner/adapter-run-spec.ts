@@ -82,7 +82,8 @@ import { servedOf, workflowDigest } from "./workflow-first.js";
 import { AUDIT_PARKED, withAudit } from "./audit.js";
 import { runPathMetricsOverStore } from "../store-reads/learning.js";
 import { type SpecHolds, specBuilt } from "./spec-holds.js";
-import type { ModelRoute, RouteCost } from "./model-route.js";
+import { type ModelRoute, type RouteCost, watchedRoute } from "./model-route.js";
+import type { KeyHeard } from "../key-refusals.js";
 import { archilClaim, archilWhereHeld, type ArchilClaimOptions, MOUNT_TTL_MS } from "../workspace/archil-claim.js";
 import { loadArchilSettings, noExecRegionOf } from "../archil-settings.js";
 import { settingOfDefinition } from "../computer-setting.js";
@@ -185,6 +186,10 @@ export interface AdapterSpecDeps {
   /** The run's model route (model-route.ts routeOf), the one route the pi adapter and the cap read, on a wire of `wires`
    *  (the caller's; pi speaks both of main's, PI_WIRES). */
   readonly routeOf: (model: string | PinnedModel | undefined, env: NodeJS.ProcessEnv, tier?: Tier, wires?: readonly Wire[], upstream?: typeof fetch, redact?: (text: string) => string) => Promise<ModelRoute>;
+  /** Where a claim's model proxies tell what a provider said of the server's own key a route sends (key-refusals.ts):
+   *  the runner's writer of the store's row for the run `runId`, or, in a run's own process, the post to its runner that
+   *  writes it. Absent: no route is watched. */
+  readonly keyHeardFor?: (runId: string) => KeyHeard;
   /** The run's log line (what its Workspace and computer have to say that is not a run failure). */
   readonly log?: (message: string) => void;
   /** For tests: a learning run's grade bound, as a signal (learning-dispatch.ts gradeBound). Default: GRADE_TIMEOUT_MS. */
@@ -598,7 +603,11 @@ export function adapterRunSpecFromLaunch(launch: RunLaunch, run: AdapterRun, dep
   return specBuilt((holds) => adapterSpec(launch, run, deps, claim, holds, runner));
 }
 
-async function adapterSpec(launch: RunLaunch, run: AdapterRun, deps: AdapterSpecDeps, claim: Claim, holds: SpecHolds, runner: RunnerHarness): Promise<AdapterRunSpec> {
+async function adapterSpec(launch: RunLaunch, run: AdapterRun, given: AdapterSpecDeps, claim: Claim, holds: SpecHolds, runner: RunnerHarness): Promise<AdapterRunSpec> {
+  // Every route the claim resolves (its session's, its tiers', its grader's) watched on the server's own key it sends:
+  // what its provider says of that key, the runner keeps (key-refusals.ts).
+  const heard = given.keyHeardFor?.(claim.runId);
+  const deps: AdapterSpecDeps = heard ? { ...given, routeOf: async (...args) => watchedRoute(await given.routeOf(...args), heard) } : given;
   mustHold(run.redact, "A pi run's spec");
   const context = BACKGROUND_CONTEXT;
   // What this claim may reach on loopback, read once for its MCP servers and its calendar_events alike (mcpReachOf).
