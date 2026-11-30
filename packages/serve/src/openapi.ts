@@ -5231,12 +5231,12 @@ export function openapiDocument(capabilityOf: (operationId: string) => string | 
   fields.push(...SCOPED_TOOLS.map((name) => `DefinitionInput.tool_settings.${name}.scope`));
   // agentjev/1: an agent's own Jev off on its web tools, inside its tool settings (AGENT_TOOL_SETTINGS).
   fields.push(...JEV_TOOLS.map((name) => `DefinitionInput.tool_settings.${name}.jev`));
-  // inlineagent/1: POST /runs' body, the run fields of POST /agents/{agent_id}/runs (RunCreate, as extended above) but a
-  // pinned revision and a trigger firing (an inline agent has no trigger), with the agent given inline as POST /agents takes
-  // one and its reference in the system that owns it.
+  // inlineagent/1: POST /runs' body, the run fields of POST /agents/{agent_id}/runs (RunCreate, as extended above) except a
+  // pinned revision, trigger firing or native credential grant, with the agent given inline as POST /agents takes one
+  // and its reference in the system that owns it. Native credential grants authorize stored agents alone.
   const runCreate = schemas.RunCreate as Json & { properties: Record<string, Json> };
   const agentCreate = schemas.AgentCreate as Json & { properties: Record<string, Json> };
-  const { revision: _pinned, trigger_firing: _firing, ...runFields } = runCreate.properties;
+  const { revision: _pinned, trigger_firing: _firing, harness_credential: _nativeGrant, ...runFields } = runCreate.properties;
   schemas.ExternalRef = { ...EXTERNAL_REF, "x-agentrun-serve": "inlineagent/1" };
   schemas.RunCreateInline = {
     type: "object", additionalProperties: false, required: ["external", "definition", "input"],

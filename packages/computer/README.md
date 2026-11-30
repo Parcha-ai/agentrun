@@ -55,12 +55,11 @@ open no connection and need no Docker daemon, provider account or running comput
 import assert from "node:assert/strict";
 import { proxyFor, proxyForDomain } from "@parcha/agentrun-computer/env-proxy";
 
-const env = { HTTPS_PROXY: "http://proxy.example:3128", NO_PROXY: ".internal.example" };
+const env = { HTTPS_PROXY: "http://proxy.example:3128", NO_PROXY: ".bypass.example.com" };
 assert.equal(proxyFor(new URL("https://api.example.com"), env)?.href, "http://proxy.example:3128/");
-assert.equal(proxyFor(new URL("https://service.internal.example"), env), undefined);
-assert.equal(proxyFor(new URL("https://127.0.0.1:8443"), env), undefined);
+assert.equal(proxyFor(new URL("https://service.bypass.example.com"), env), undefined);
 assert.equal(proxyForDomain("api.example.com", env)?.href, "http://proxy.example:3128/");
-assert.equal(proxyForDomain("internal.example", env), undefined);
+assert.equal(proxyForDomain("bypass.example.com", env), undefined);
 console.log("AgentRun computer env-proxy export passed. No connection was opened.");
 ```
 

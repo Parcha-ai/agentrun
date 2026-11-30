@@ -1282,8 +1282,6 @@ __all__ = [
     "RunCreateHarnessCredential2",
     "RunCreateInline",
     "RunCreateInlineArchilDisk",
-    "RunCreateInlineHarnessCredential1",
-    "RunCreateInlineHarnessCredential2",
     "RunCreateInlineMcpAuthValue",
     "RunCreateLearning",
     "RunCreateLearningSettings",
@@ -11538,7 +11536,6 @@ class RunCreateInline(_RunCreateInlineRequired, total=False):
     effort: Effort
     max_cost_usd: float
     quote_id: str
-    harness_credential: RunCreateInlineHarnessCredential1 | RunCreateInlineHarnessCredential2
     model_key: str
     keys: dict[str, str]
     mcp_auth: dict[str, RunCreateInlineMcpAuthValue | ComposioRunBinding]
@@ -11557,18 +11554,6 @@ class ExternalRef(TypedDict):
     kind: str
     id: str
     version: str | int
-
-
-class RunCreateInlineHarnessCredential1(TypedDict):
-    binding_id: str
-    generation: int
-
-
-class RunCreateInlineHarnessCredential2(TypedDict):
-    binding_id: str
-    generation: int
-    account_id: str
-    account_generation: int
 
 
 class RunCreateInlineMcpAuthValue(TypedDict):
