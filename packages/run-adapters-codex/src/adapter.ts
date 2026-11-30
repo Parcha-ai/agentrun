@@ -20,7 +20,7 @@ import { codexSchemaProblems, describedDescription } from "./schema.js";
 import { markParked } from "./scripts.js";
 import { withCheckedBinary } from "./host/sandbox.js";
 import { verifyCodex } from "./verify.js";
-import { codexHarness, type CodexHarnessOptions, owedSubmissions } from "./harness.js";
+import { type CodexAttach, codexHarness, type CodexHarnessOptions, owedSubmissions } from "./harness.js";
 import { isRolloutPath, isSessionMeta, rolloutStream, summarizeRollout, THREAD_STREAM } from "./rollout.js";
 import { type ConfineChild, localMachine, type MachineSeed, sessionDir } from "./host/machine.js";
 import { serialWriter, startModelProxy, type ModelProxyOptions } from "@parcha/agentrun-kernel/host";
@@ -65,6 +65,9 @@ export interface CodexAdapterOptions {
   /** The provider's model id, or one per tier (`default` when a node names none). */
   model: string | { default: string; fast?: string; strong?: string };
   provider: CodexProvider;
+  /** EXPERIMENTAL: the sessions a person's own Codex TUI may join, and how (CodexHarnessOptions.attach): asked once per
+   *  session opened; undefined keeps that session on stdio, with no way in. */
+  attach?: (spec: SessionSpec) => CodexAttach | undefined;
   /** Start Codex under the host's confinement (its own `confine()`, a `setpriv --no-new-privs` prefix, say). It may only
    *  add in front of the pinned binary and its arguments, and never touches its environment. */
   confine?: ConfineChild;
@@ -187,6 +190,7 @@ export function codexAdapter(options: CodexAdapterOptions): AgentAdapter {
       if (problems.length) throw new Error(`agentrun-harness-codex: ${problems.join("; ")}`);
       const dir = io.dir ?? (options.sessionsDir ? join(options.sessionsDir, createHash("sha256").update(spec.key).digest("hex").slice(0, 32)) : undefined);
       if (!dir) throw new Error("agentrun-harness-codex: a session needs a private directory: the host lends one (io.dir), or pass sessionsDir");
+      const attach = options.attach?.(spec);
 
       // With skills the model also reads their files (read_skill_file), from the session's own copy of them.
       const tools: HostTool[] = skills.length ? [...spec.tools, hostedTool(io, readSkillFileTool(join(sessionDir(dir, "codex-home"), SKILLS_DIR), skills.map((skill) => ({ name: skill.name, files: Object.keys(skill.files) }))))] : spec.tools;
@@ -222,6 +226,7 @@ export function codexAdapter(options: CodexAdapterOptions): AgentAdapter {
         ...(io.gate ? { gate: (call: GateCall) => io.gate!({ ...call, tool: hostName(call.tool) }) } : {}),
         // The host's record of a code-mode `exec`: its row, and its script's calls under it.
         ...(io.ownCalls ? { ownCalls: io.ownCalls } : {}),
+        ...(attach ? { attach } : {}),
         builtins: false,
         // Codex's bundled skills (imagegen, skill-installer, ...), which it writes under `$CODEX_HOME/skills/.system` at every
         // start, are off in every session, skills or not: the model is shown the host's skills and no others.
@@ -269,7 +274,11 @@ export function codexAdapter(options: CodexAdapterOptions): AgentAdapter {
       };
       const harness = checked === undefined ? codexHarness(harnessOptions) : withCheckedBinary(checked, () => codexHarness(harnessOptions));
 
+      // With a TUI's way in, the drive outlives its turns (it waits for the next while the TUI is attached): each turn
+      // ends at the harness's `idle`, the end it writes, and not at the drive's return.
+      let turnEnded: (() => void) | undefined;
       const live = (event: unknown) => {
+        if (attach && (event as { type?: unknown } | null)?.type === "idle") turnEnded?.();
         const mapped = adapterEvent(event, hostName);
         if (mapped) io.onEvent(mapped);
       };
@@ -286,11 +295,14 @@ export function codexAdapter(options: CodexAdapterOptions): AgentAdapter {
         : initial.submissions.length === 0 && turnsIn(drive).length === 0 ? "new" : "idle";
 
       let running: Promise<{ status: TurnStatus; error?: string }> | undefined;
+      /** The drive itself while it runs, when it outlives its turns (attach): a send while it waits is its next turn. */
+      let driving: Promise<void> | undefined;
       let closed = false;
       const run = () => {
         const before = turnsIn(drive).length;
         const current = drive;
         state = "idle";
+        if (attach) return turnOf(current, before);
         running = (async () => {
           let outcome: { status: TurnStatus; error?: string };
           // A turn whose answer the model cut at its output limit says so on its turn_end: stopReason "length", with the cut
@@ -315,12 +327,44 @@ export function codexAdapter(options: CodexAdapterOptions): AgentAdapter {
         })();
         return running;
       };
+      /** A turn of a drive that outlives its turns (attach): it ends at the drive's next `idle`, or with the drive. The
+       *  drive is started when none runs; one that waits for input takes the turn's submission through its hint. */
+      const turnOf = (current: Drive, before: number) => {
+        const ended = new Promise<void>((resolve) => (turnEnded = resolve));
+        if (!driving) {
+          driving = harness.drive(current).finally(() => {
+            driving = undefined;
+            turnEnded?.();
+          });
+          driving.catch(() => {});
+        }
+        const drove = driving;
+        running = (async () => {
+          let outcome: { status: TurnStatus; error?: string };
+          let stop: { stopReason?: "length"; outputTokens?: number; capCut?: CapCut } = {};
+          try {
+            await Promise.race([ended, drove]);
+            const turn = turnsIn(current).slice(before).at(-1)?.data as { status?: TurnStatus; error?: string; stopReason?: string; outputTokens?: unknown; capCut?: unknown } | undefined;
+            if (turn?.stopReason === "length") stop = { stopReason: "length", ...(typeof turn.outputTokens === "number" ? { outputTokens: turn.outputTokens } : {}), ...(capCutOf(turn.capCut) ?? {}) };
+            outcome = turn?.status ? { status: turn.status, ...(turn.error ? { error: turn.error } : {}) } : { status: "failed", error: "the turn ended with no outcome in the session's records" };
+          } catch (error) {
+            outcome = current.signal.aborted
+              ? abortedOutcome(current.signal, io.signal)
+              : { status: "failed", error: String((error as Error)?.message ?? error).slice(0, 500) };
+            if (current.signal.aborted) state = holdsTurn(current.state()) ? "open_turn" : "idle";
+          }
+          turnEnded = undefined;
+          io.onEvent({ type: "turn_end", status: outcome.status, ...stop });
+          return outcome;
+        })();
+        return running;
+      };
       // A drive that was halted (an interrupt) holds the session no more: the next turn opens a fresh one, on the same
       // writer (the adapter never opens the session itself).
       const ready = async () => {
         if (closed) throw new Error("agentrun-harness-codex: the session is closed");
         if (running) await running;
-        if (drive.signal.aborted && !io.signal.aborted) drive = await open();
+        if (drive.signal.aborted && !io.signal.aborted && !driving) drive = await open();
       };
 
       // The session's host port (AdapterSession.port): the host's own requests beside Codex's (a learned workflow's node)
@@ -393,6 +437,7 @@ export function codexAdapter(options: CodexAdapterOptions): AgentAdapter {
           closed = true;
           drive.halt?.(new SessionHalt("closed"));
           await running?.catch(() => {});
+          await driving?.catch(() => {});
           await closeHost();
         },
         // The session's one model route, for the host's own request beside Codex's: the session's host port, which never
