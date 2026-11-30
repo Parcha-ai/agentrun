@@ -124,6 +124,8 @@ test("DELETE /agents/{id} removes an external agent's runs, finished and running
   await store.settings.put(sourceMaterializationKey("another-run"), { version: 1, runId: "another-run" });
   await store.settings.put(`source-sync.tool-selection.${agentId}`, { selection: { added_tools: [] } });
   await store.settings.put(`source-sync.tool-selection.${agentId}.sibling`, { selection: { added_tools: [] } });
+  await store.settings.put(`source-sync.repository.${agentId}`, { state: 'bound', selection: { repo: 'private-fixture' } });
+  await store.settings.put(`source-sync.repository.${agentId}.sibling`, { state: 'pending' });
   const before = rowsOf(data, agentId, runs);
   assert.ok(before.agents === 1 && before.revisions === 1 && before.named === 2 && before.runs >= 2 && before.triggers === 1 && before.launches === 2 && before.journal > 0, JSON.stringify(before));
   assert.ok(existsSync(join(data, "disk", "agents", agentDir(agentId))), "the agent has a folder on the disk");
@@ -142,6 +144,9 @@ test("DELETE /agents/{id} removes an external agent's runs, finished and running
   assert.deepEqual(await store.settings.get(sourceMaterializationKey("another-run")), { version: 1, runId: "another-run" });
   assert.equal(await store.settings.get(`source-sync.tool-selection.${agentId}`), undefined);
   assert.deepEqual(await store.settings.get(`source-sync.tool-selection.${agentId}.sibling`), { selection: { added_tools: [] } });
+
+  assert.equal(await store.settings.get(`source-sync.repository.${agentId}`), undefined);
+  assert.deepEqual(await store.settings.get(`source-sync.repository.${agentId}.sibling`), { state: 'pending' });
 
   // The idempotency key its first run was made under answers nothing of it any more: the same key starts a new agent.
   const again = await api("POST", "/runs", inline("What is six times seven?"), { "idempotency-key": "delete-me-once" });

@@ -1092,3 +1092,56 @@ test("ArchilWorkspace: a file or folder that is not there stays NOT_FOUND in ser
   await layOwnSkills(workspace, { "triage/SKILL.md": "# triage\n" });
   assert.equal(text(await workspace.read(".agents/skills/triage/SKILL.md")), "# triage\n");
 });
+
+for (const phase of ['headers', 'body']) test(`archil SDK transport: a stalled ${phase} is aborted by its deadline without replaying exec`, async t => {
+  const { archilClient } = await import('../dist/workspace/archil-client.js');
+  const timeout = new AbortController(), entered = Promise.withResolvers();
+  let calls = 0;
+  t.mock.method(AbortSignal, 'timeout', milliseconds => { assert.ok(Number.isSafeInteger(milliseconds) && milliseconds > 0); return timeout.signal; });
+  t.mock.method(globalThis, 'fetch', async (_url, init) => {
+    calls++; entered.resolve();
+    assert.ok(init.signal, 'the transport must bind the request and its body to a deadline');
+    init.signal.throwIfAborted();
+    if (phase === 'headers') return new Promise((_resolve, reject) => init.signal.addEventListener('abort', () => reject(init.signal.reason), { once: true }));
+    return new Response(new ReadableStream({ start(controller) {
+      controller.enqueue(new TextEncoder().encode('{"success":true,"data":'));
+      init.signal.addEventListener('abort', () => controller.error(init.signal.reason), { once: true });
+    } }), { status: 200 });
+  });
+  const client = archilClient({ apiKey: 'not-a-secret', region: 'aws-us-east-1', s3BaseUrl: 'https://s3.us-east-1.aws.archil.com' });
+  const operation = client.exec({ command: 'true', disks: {} });
+  const result = assert.rejects(operation, error => error.name === 'TimeoutError');
+  await entered.promise;
+  timeout.abort(new DOMException('Fixture deadline', 'TimeoutError'));
+  await result; assert.equal(calls, 1, 'a timed-out execution retains an unknown outcome and is never replayed');
+});
+
+for (const operation of ['lookup', 'listing', 'write', 'cancel']) test(`archil SDK transport: ${operation} retains a bound request through body consumption`, async t => {
+  const { archilClient } = await import('../dist/workspace/archil-client.js');
+  const deadline = new AbortController(), owner = new AbortController(), entered = Promise.withResolvers();
+  const id = 'dsk-0000000000000001'; let started = 0;
+  t.mock.method(Math, 'random', () => 0);
+  t.mock.method(AbortSignal, 'timeout', milliseconds => { assert.equal(milliseconds, 60_000); return deadline.signal; });
+  t.mock.method(globalThis, 'fetch', async (url, init) => {
+    if (new URL(url).pathname === `/api/disks/${id}` && operation !== 'lookup')
+      return Response.json({ success: true, data: { id, name: 'fixture', status: 'available', region: 'aws-us-east-1' } });
+    started++; entered.resolve();
+    assert.ok(init.signal); init.signal.throwIfAborted();
+    if (operation === 'write') return new Promise((_resolve, reject) => init.signal.addEventListener('abort', () => reject(init.signal.reason), { once: true }));
+    return new Response(new ReadableStream({ start(controller) {
+      init.signal.addEventListener('abort', () => controller.error(init.signal.reason), { once: true });
+    } }), { status: 200 });
+  });
+  const client = archilClient({ apiKey: 'not-a-secret', region: 'aws-us-east-1', s3BaseUrl: 'https://s3.us-east-1.aws.archil.com', signal: owner.signal });
+  const pending = (async () => {
+    const disk = await client.disks.get(id);
+    if (operation === 'listing' || operation === 'cancel') return disk.listObjects('setup/');
+    if (operation === 'write') return disk.putObject('setup/file', Buffer.from('captured bytes'));
+  })();
+  const result = assert.rejects(pending, error => error.name === (operation === 'cancel' ? 'AbortError' : 'TimeoutError'));
+  await entered.promise;
+  if (operation === 'cancel') owner.abort(new DOMException('Fixture cancelled', 'AbortError'));
+  else deadline.abort(new DOMException('Fixture deadline', 'TimeoutError'));
+  await result;
+  assert.equal(started, 1, 'an already-aborted signal stops any SDK retry before a fresh request is sent');
+});

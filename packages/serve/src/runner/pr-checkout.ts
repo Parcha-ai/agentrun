@@ -311,13 +311,14 @@ export async function prCheckoutForClaim(
  *  (`mounted.fresh`: ClaimComputer.fresh; the header comment says why). The mount holds the disk's write delegation, and
  *  the fetch writes through it. With no computer that mounts the folder, or one this claim did not start, none is made
  *  and no token minted: the run is told why, and `say` puts it on its timeline (with no computer, the fix: a sandbox
- *  computer). With a computer this claim did not start, the run is also told that a repo/ there, if there is one, is
+ *  computer). An absent region selects the same fresh-computer rule for a staged source setup after physical verification.
+ *  With a computer this claim did not start, the run is also told that a repo/ there, if there is one, is
  *  not this claim's checkout (an earlier claim's, its removal failed) and may be stale. */
 export async function checkoutWhereNoExec(
   deps: Parameters<typeof prCheckoutForClaim>[0],
   run: string,
   mounted: { readonly workspace: Workspace; readonly fresh: boolean } | undefined,
-  region: string,
+  region: string | undefined,
   launch: Parameters<typeof prCheckoutForClaim>[3],
   redact: { hold(values: readonly string[]): void },
   signal: AbortSignal | undefined,
@@ -327,7 +328,9 @@ export async function checkoutWhereNoExec(
 ): Promise<PrCheckout> {
   if (mounted?.fresh) return prCheckoutForClaim(deps, run, mounted.workspace, launch, redact, signal, held, kind);
   const instead = kind === "pull_request" ? "Read the change through the GitHub tools if you have them." : "Read it through the GitHub tools if you have them, else say that you could not read it.";
-  const where = `${noExecWords(region)}, so the server checks a repository out only in a computer that mounts the run's folder`;
+  const where = region === undefined
+    ? "a synced source setup must be physically verified before its checkout is made in the run's computer"
+    : `${noExecWords(region)}, so the server checks a repository out only in a computer that mounts the run's folder`;
   if (mounted) {
     // The computer may have run the agent's code (a kept sandbox, the agent's own, a paired one): no token goes into it.
     const why = `${where}, and the run's computer is not one this claim started (a sandbox kept through a wait, the agent's own computer or a paired one): it may already have run the agent's code, so the server hands it no GitHub token`;

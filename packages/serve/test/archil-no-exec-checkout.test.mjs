@@ -171,11 +171,11 @@ test("checkoutWhereNoExec, a computer that mounts the run's folder but that the 
   const ran = [];
   const workspace = { exec: async (argv) => (ran.push(argv), { code: 0, signal: null, stdout: new Uint8Array(), stderr: "", timedOut: false, truncated: false }) };
   const named = pullRepo(join(await scratch(t), "gh"), "acme/widgets");
-  for (const kind of Object.keys(KINDS)) {
+  for (const region of [GCP, undefined]) for (const kind of Object.keys(KINDS)) {
     const { launch } = KINDS[kind](named);
     const said = [];
     const held = [];
-    const made = await checkoutWhereNoExec(deps, "run-1", { workspace, fresh: false }, GCP, launch, { hold: () => {} }, undefined, (part) => held.push(part), kind, (words) => void said.push(words));
+    const made = await checkoutWhereNoExec(deps, "run-1", { workspace, fresh: false }, region, launch, { hold: () => {} }, undefined, (part) => held.push(part), kind, (words) => void said.push(words));
     assert.deepEqual(asked, [], `${kind}: the App was never opened, so no token was minted`);
     assert.deepEqual(ran, [], `${kind}: nothing ran in the computer`);
     assert.deepEqual(held, [], `${kind}: no removal to hold`);

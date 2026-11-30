@@ -7,6 +7,7 @@ type ApiClient = ConstructorParameters<typeof Disks>[0];
 type Init = {
   params?: { path?: Record<string, unknown>; query?: Record<string, unknown>; header?: Record<string, string> };
   body?: unknown;
+  signal?: AbortSignal;
 };
 type ExecBody = {
   command: string;
@@ -18,12 +19,12 @@ type ExecBody = {
 
 /** The endpoints are selected and validated by the workspace; credentials may reach only these exact origins and
  * their base paths. Raw SDK object requests are limited to S3, and API requests to the control plane. */
-export function archilClient(options: { apiKey: string; region: string; s3BaseUrl: string; baseUrl?: string }) {
+export function archilClient(options: { apiKey: string; region: string; s3BaseUrl: string; baseUrl?: string; signal?: AbortSignal }) {
   const control = new URL(controlOf({ ...options, key: () => options.apiKey })), s3 = new URL(options.s3BaseUrl);
   for (const url of [control, s3]) if (url.username || url.password || url.search || url.hash)
     throw new Error("an Archil endpoint must not contain credentials, a query or a fragment");
   const base = control.href.replace(/\/+$/, "");
-  const send = (endpoint: URL, target: string, method: string, extra: Record<string, string> = {}, body?: string | Uint8Array | ArrayBuffer) => {
+  const send = (endpoint: URL, target: string, method: string, extra: Record<string, string> = {}, body?: string | Uint8Array | ArrayBuffer, timeoutMs = 60_000, callerSignal?: AbortSignal) => {
     const url = new URL(target), prefix = endpoint.pathname.replace(/\/+$/, "");
     if (url.origin !== endpoint.origin || url.username || url.password || url.hash ||
       (url.pathname !== prefix && !url.pathname.startsWith(`${prefix}/`)))
@@ -32,7 +33,10 @@ export function archilClient(options: { apiKey: string; region: string; s3BaseUr
     headers.delete("Proxy-Authorization");
     headers.set("Authorization", `Bearer ${options.apiKey}`);
     headers.set("User-Agent", USER_AGENT);
-    return fetch(url, { method, headers, redirect: "error", ...(body === undefined ? {} : { body: body instanceof Uint8Array ? Uint8Array.from(body) : body }) });
+    // The same signal governs response-body consumption after fetch has returned its headers.
+    const signal = AbortSignal.any([AbortSignal.timeout(timeoutMs), ...(options.signal ? [options.signal] : []), ...(callerSignal ? [callerSignal] : [])]);
+    signal.throwIfAborted();
+    return fetch(url, { method, headers, signal, redirect: "error", ...(body === undefined ? {} : { body: body instanceof Uint8Array ? Uint8Array.from(body) : body }) });
   };
   const call = async (method: string, path: string, init: Init = {}) => {
     if (!path.startsWith("/api/")) throw new Error("an Archil API request must name its control-plane API path");
@@ -46,7 +50,9 @@ export function archilClient(options: { apiKey: string; region: string; s3BaseUr
       for (const item of Array.isArray(value) ? value : [value]) if (item !== undefined && item !== null) query.append(name, String(item));
     const headers = { ...init.params?.header, ...(init.body === undefined ? {} : { "Content-Type": "application/json" }) };
     const response = await send(control, `${base}${rendered}${query.size ? `?${query}` : ""}`, method, headers,
-      init.body === undefined ? undefined : JSON.stringify(init.body));
+      init.body === undefined ? undefined : JSON.stringify(init.body),
+      // Exec may run for 300 seconds, in addition to its mount queue and response grace.
+      path === "/api/exec" ? 360_000 + Math.max(0, ...Object.values((init.body as ExecBody).disks).map(disk => disk.queueMs)) : 60_000, init.signal);
     if (response.status === 204 || response.headers.get("content-length") === "0") {
       await response.body?.cancel();
       return response.ok ? { data: undefined, response } : { error: undefined, response };
