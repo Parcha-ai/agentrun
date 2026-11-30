@@ -412,6 +412,8 @@ test("every route, called with no credential, enforces its public, owner, API or
   // dedicated scoped credential. A browser session or general API token cannot replace source publication authority.
   const scoped = new Set(["registerRemoteConnector", "importRemoteTarget", "importRemoteHistory", "pollRemoteConnector", "remoteCommandEvents", "completeRemoteCommand", "grantSourceSync", "checkSourceSync", "publishSourceSync", "sourceSyncFailure", "startCliLearningRun", "getCliLearningRun", "cliLearningEvents", "completeCliLearningRun", "getSdkRun", "sdkRunEvents", "completeSdkRun"]);
   for (const name of scoped) assert.ok(ROUTES.some(route => route.name === name), `${name} remains covered`);
+  const nativeHost = new Set(["getSourceHarnessCredential", "setSourceHarnessCredential", "revokeSourceHarnessCredential", "verifySourceHarnessCredential", "bindSourceHarnessAccount", "unbindSourceHarnessAccount", "listNativeProviderAccounts", "getNativeProviderAccount", "setNativeProviderAccount", "revokeNativeProviderAccount", "verifyNativeProviderAccount"]);
+  for (const name of nativeHost) assert.ok(ROUTES.some(route => route.name === name), `${name} remains covered`);
   for (const route of ROUTES) {
     const path = `/v2${route.pattern.source.replace(/^\^\\\//, "/").replace(/\$$/, "").replace(/\(\[\^\/\]\+\)/g, "x").replace(/\\\//g, "/").replace(/\\\./g, ".")}`;
     // A write goes as the page sends it (its Origin, JSON); a DELETE carries no body, as a browser's does: Node's client
@@ -433,6 +435,8 @@ test("every route, called with no credential, enforces its public, owner, API or
     for (const headers of [{ ...(writes ? page(server) : {}), cookie: server.cookie }, { ...(body ? json : {}), authorization: `Bearer ${server.token}` }]) {
       const res = await call(server.port, { method: route.method, path, headers, body });
       if (scoped.has(route.name)) assert.equal(res.status, 401, `${route.method} ${path} takes a dedicated scoped credential, not ${headers.cookie ? "the session" : "the token"}: ${res.status} ${res.text}`);
+      // Provider account custody belongs to an explicitly enabled host with accounts off.
+      else if (nativeHost.has(route.name)) assert.equal(res.status, 403, `${route.method} ${path} requires native host custody: ${res.status} ${res.text}`);
       else if (route.name === "callMcp" && headers.cookie) assert.equal(res.status, 401, `${route.method} ${path} with the session alone: ${res.status} ${res.text}`);
       // A webhook trigger's request is let in by its signature alone (standard-webhooks.ts): neither the session nor the
       // token stands for it.
