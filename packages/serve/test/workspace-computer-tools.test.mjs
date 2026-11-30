@@ -305,7 +305,7 @@ test("surface code: the run lists the hand-over alone, its per-step tools and co
   await none.end();
 });
 
-test("exec false: no bash family even on a desktop whose provider mounts, in either mode, no computer.shell or computer.processes on the script's card, computer_op refuses one in words, and nothing reaches the computer's exec", async () => {
+test("exec false on a desktop whose provider mounts: the run's folder is mounted (the computer's own hello has exec), yet no bash family in either mode, no computer.shell or computer.processes on the script's card, computer_op refuses one in words, and nothing of the agent's reaches the computer's exec", async () => {
   for (const mode of [1, 2]) {
     const root = scratch();
     const computer = fakeScreen(root);
@@ -313,15 +313,15 @@ test("exec false: no bash family even on a desktop whose provider mounts, in eit
     assert.deepEqual(names(run), [...FILES, ...TOOLS], `mode ${mode}: the file tools on the run's folder and the computer's tools, no bash`);
     assert.equal(run.shell, "none", `mode ${mode}`);
     assert.equal(run.hands.processes, undefined, `mode ${mode}: no background processes`);
-    assert.ok(!computer.methods().includes("readBack"), `mode ${mode}: the folder is not attached`);
+    assert.ok(computer.methods().includes("readBack"), `mode ${mode}: the folder is attached`);
+    computer.clear();
     assert.deepEqual(run.hands.computer.groups, ["files", "screen", "input.pointer", "input.keys"], "the computer's card has no exec or processes");
     assert.ok(!run.hostTools(["bash", "bash_background"]).length, "bash is not bound, granted or not");
     const tools = run.hostTools(run.kindTools);
     // A script's computer is bound to the agent's card: no exec, no processes (codemode-computer.test.mjs: its reach for
-    // computer.shell throws the words below).
-    // And apart: with exec off the run's folder is mounted nowhere, so a file a script writes there is told as on the
-    // desktop's own disk (meta-tools.ts ownDiskLine).
-    assert.deepEqual(run.computer, { card: { ...run.computer.card, groups: ["files", "screen", "input.pointer", "input.keys"] }, exec: false, apart: true });
+    // computer.shell throws the words below). Not apart: the folder is mounted in it, so a file a script writes at
+    // /workspace is in the run's files.
+    assert.deepEqual(run.computer, { card: { ...run.computer.card, groups: ["files", "screen", "input.pointer", "input.keys"] }, exec: false });
     const bound = scriptComputer(run, tools);
     assert.deepEqual(["shell" in bound, "processes" in bound], [false, false]);
     // computer_op called by hand with either: refused in words, before the computer is reached.
