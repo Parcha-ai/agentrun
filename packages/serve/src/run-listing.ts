@@ -32,12 +32,19 @@ const KEYS_LABEL = "agentrun run listing keys v1";
 /** What a failed run's error words read outside its run (run-cut.ts runErrorWordsOf: the server's secrets, the
  *  environment its key is read from, with the keys a person saved), as an HMAC under the server's seal key, which never
  *  lands in the store: the row holds no value, nor a plain hash a short secret could be found from offline (seal-key.ts
- *  keeps its own fingerprint so). Undefined with no seal key: every start then relists, as it did before this row. */
+ *  keeps its own fingerprint so). Undefined with no seal key: every start then relists, as it did before this row.
+ *  The environment is read whole, by every own property: a secret there does not enumerate (secrets.ts withSecrets,
+ *  model-gateway.ts withSavedGateway), and which name holds a key, and whether it was saved (a symbol's mark), decide
+ *  which key a refusal names. A Set (the saved names) is read as its names, sorted. */
 function keysOf(deps: ViewDeps): string | undefined {
   if (!deps.sealKey) return undefined;
-  const env = Object.entries((deps.keyEnv ?? (() => process.env))()).filter(([, value]) => value !== undefined);
-  env.sort(([a], [b]) => (a < b ? -1 : a > b ? 1 : 0));
-  return createHmac("sha256", deps.sealKey).update(`${KEYS_LABEL}\0`).update(JSON.stringify([...new Set(deps.serverSecrets())].sort())).update("\0").update(JSON.stringify(env)).digest("hex");
+  const env = (deps.keyEnv ?? (() => process.env))() as Record<PropertyKey, unknown>;
+  const read = Reflect.ownKeys(env).map((name): [string, unknown] => {
+    const value = env[name];
+    return [typeof name === "symbol" ? `symbol:${name.description ?? ""}` : name, value instanceof Set ? [...value].map(String).sort() : (value ?? null)];
+  });
+  read.sort(([a], [b]) => (a < b ? -1 : a > b ? 1 : 0));
+  return createHmac("sha256", deps.sealKey).update(`${KEYS_LABEL}\0`).update(JSON.stringify([...new Set(deps.serverSecrets())].sort())).update("\0").update(JSON.stringify(read)).digest("hex");
 }
 
 /** How often an idle lister looks again (ms). */
