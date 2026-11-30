@@ -10,7 +10,7 @@ import { chmodSync, closeSync, constants, existsSync, fsyncSync, mkdirSync, open
 import { homedir } from "node:os";
 import { dirname, join } from "node:path";
 import { SignInError, capabilitiesOf, deviceOffer, deviceSignIn } from "./device.mjs";
-import { CLOUD_URL, shareBase, toUrl } from "./target.mjs";
+import { CLOUD_URL, entitlementLine, shareBase, toUrl } from "./target.mjs";
 
 /** The config file `login` writes and every command reads (cli.mjs's targetOf, which refuses it unless it is a private
  *  file of this user's): $XDG_CONFIG_HOME/agentrun/config.json, else
@@ -130,9 +130,12 @@ function secretClient(clientOf, target, io, secrets, forbidden = secretWriteForb
       const code = error?.code;
       const named = typeof code === "string" && /^[a-z_]+$/.test(code) ? ` ${code}` : "";
       const what = response.status === 501 ? "The server does not offer it here" : "The server refused it";
-      // A 403 is said in this CLI's own words for the request it refused, since the server's are not shown.
-      const where = response.status === 403 ? forbidden(error, secrets) : "";
+      // A 403 is said in this CLI's own words for the request it refused, since the server's are not shown: a workspace
+      // that lacks an entitlement by that line alone, any other 403 by `forbidden`'s.
+      const unentitled = entitlementLine(target.base, error);
+      const where = response.status === 403 && !unentitled ? forbidden(error, secrets) : "";
       client.io.stderr.write(`${what}: ${response.status}${named}. Its answer is not shown, since it could quote the secret sent.${where}\n`);
+      if (unentitled) client.io.stderr.write(`${unentitled}\n`);
       return refusalExit(response.status);
     },
   };

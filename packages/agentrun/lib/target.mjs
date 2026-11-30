@@ -6,6 +6,22 @@ export const CLOUD_URL = "https://api.agentrun.ai";
 /** AgentRun cloud's console, where cloud's device sign-in page is. */
 export const CLOUD_CONSOLE = "https://console.agentrun.ai";
 
+/** The console of the server at `base`, where its workspaces are managed: AgentRun cloud's console for cloud's API
+ *  (CLOUD_URL), else the server's own origin, where a self-hosted server serves its console. */
+export function consoleOf(base) {
+  const origin = new URL(base).origin;
+  return origin === new URL(CLOUD_URL).origin ? CLOUD_CONSOLE : origin;
+}
+
+/** What this CLI says of a workspace refused for want of an entitlement: it needs a verified phone and a claimed offer,
+ *  or funds, before it can use the API (`use`), and the console `at` where either is added. */
+export const entitlementWords = (at, use = "use the API") =>
+  `This workspace needs a verified phone and a claimed offer, or funds, to ${use}. Verify a phone and claim an offer, or add funds, in the console at ${at}`;
+
+/** The line this CLI adds after a refusal from the server at `base` whose error's code is entitlement_required, else
+ *  undefined. */
+export const entitlementLine = (base, error) => (error?.code === "entitlement_required" ? `${entitlementWords(consoleOf(base))}, then run the command again.` : undefined);
+
 /** The API base of a server's address, the one rule every command takes it by: the address without its trailing
  *  slashes, with /v2 added when its path holds no v2 segment, so `https://host/prefix` is `https://host/prefix/v2` and
  *  `https://host/v2/` is `https://host/v2`. Only the path's end changes: the string is never re-serialized, so the

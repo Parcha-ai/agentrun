@@ -5,7 +5,7 @@
 // answer's size and shape are checked before any of it is used. The device code and the token are never printed, never
 // in an error and never in argv.
 import { OWN_VERSION } from "./own.mjs";
-import { CLOUD_CONSOLE, CLOUD_URL } from "./target.mjs";
+import { CLOUD_CONSOLE, CLOUD_URL, consoleOf, entitlementWords } from "./target.mjs";
 
 /** What each request of the flow names itself: this package and its version. */
 const USER_AGENT = `agentrun-cli/${OWN_VERSION}`;
@@ -24,6 +24,12 @@ const bad = (what) => refuse(1, `The server's device sign-in ${what}; ${NOTHING}
 /** access_denied, from the authorization endpoint or the poll. A team workspace's key is its team admins' to approve, so
  *  a member is pointed at them; the server's own description of the refusal is never printed. */
 const denied = () => refuse(4, `The sign-in was denied; ${NOTHING}. A team workspace takes a key only from a team admin: ask one to deploy for you, or sign in again and choose another workspace.`);
+/** The codes a server refuses a key with for a workspace that has neither a verified phone with a claimed offer nor
+ *  funds, from the authorization endpoint or the poll. */
+const UNENTITLED = new Set(["device_entitlement_required", "entitlement_required"]);
+/** Such a refusal, in this CLI's words, with the console where either is added: `address`'s origin (the page the code
+ *  is approved at, a console's) when the server named one, else the target's console (consoleOf). */
+const unentitled = (base, address) => refuse(4, `The sign-in was refused; ${NOTHING}. ${entitlementWords(address ? new URL(address).origin : consoleOf(base), "sign in for API use")}, then run agentrun login again.`);
 
 /** The most read of a capabilities answer, and of each answer of the device flow. */
 const CAPABILITIES_BYTES = 4 * 1024 * 1024;
@@ -197,6 +203,7 @@ export async function deviceSignIn(base, offer, io, { wait = sleep, now = Date.n
   if (granted.status !== 200 || g.error !== undefined) {
     const code = errorOf(g);
     if (code === "access_denied") throw denied();
+    if (UNENTITLED.has(code)) throw unentitled(base, m.verification_uri);
     throw refuse(1, `The server refused the device sign-in request: ${granted.status}${code ? ` ${code}` : ""}; ${NOTHING}.`);
   }
   const interval = g.interval === undefined ? INTERVAL_S : g.interval;
@@ -252,6 +259,7 @@ export async function deviceSignIn(base, offer, io, { wait = sleep, now = Date.n
       continue;
     }
     if (code === "access_denied") throw denied();
+    if (UNENTITLED.has(code)) throw unentitled(base, open);
     if (code === "expired_token") throw expired();
     throw refuse(1, `The server refused the sign-in: ${answer.status}${code ? ` ${code}` : ""}; ${NOTHING}.`);
   }

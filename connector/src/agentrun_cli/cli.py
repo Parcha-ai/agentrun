@@ -61,6 +61,7 @@ ERROR_MESSAGES = {
     "device_invalid_response": "Device sign-in returned invalid or untrusted data. Verify the API origin and retry, or use a private API key file.",
     "device_authorization_denied": "Device sign-in was denied. Run the command again and approve the displayed code to continue.",
     "device_authorization_expired": "The device sign-in code expired. Run the command again to obtain a new code.",
+    "device_entitlement_required": "This workspace needs a verified phone and a claimed offer, or funds, to sign in for API use. Verify a phone and claim an offer, or add funds, in the destination's console, then run the command again.",
     "device_authorization_cancelled": "Device sign-in was cancelled. Run the command again when you are ready to approve a new code.",
     "device_authorization_unavailable": "Device sign-in is unavailable for this destination. Ask its administrator to configure Descope device authorization, or use --credential-file.",
 }
