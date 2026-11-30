@@ -34,9 +34,9 @@ test('the floor is a manifest\'s agentrun.hostedServeFloor: a version, or null w
   for (const bad of ['beta.68', 'v0.1.0-beta.68', '', 68, null]) assert.throws(() => hostedServeFloor({ agentrun: { hostedServeFloor: bad } }), /hostedServeFloor/, String(bad));
 });
 
-test('the launcher names a floor, the serve version that first served GET /v2/computers in a workspace, no newer than the serve it pins', () => {
+test('the launcher requires its hosted source routes without a floor newer than the serve it pins', () => {
   const floor = hostedServeFloor(launcher);
-  assert.equal(floor, '0.1.0-beta.68');
+  assert.ok(compareVersions(floor, '0.1.0-beta.74') >= 0, 'the floor includes the hosted source setup routes');
   assert.ok(compareVersions(floor, serve.version) <= 0, `the floor ${floor} is above the serve on main, ${serve.version}`);
   assert.ok(compareVersions(floor, launcher.dependencies['@parcha/agentrun-serve']) <= 0, 'the floor is no newer than the serve the launcher installs');
 });
@@ -136,10 +136,10 @@ test('the command holds the launcher below its floor and passes it at the floor,
   assert.deepEqual(asked, ['GET /v2/capabilities'], 'one request, with no token');
 }));
 
-test('the command passes the launcher at its floor', () => hosted(json(200, { server: { version: '0.1.0-beta.68' } }), async url => {
+test('the command passes the launcher at its floor', () => hosted(json(200, { server: { version: hostedServeFloor(launcher) } }), async url => {
   const passed = await command(['--package', 'agentrun', '--hosted', url]);
   assert.equal(passed.status, 0, passed.stderr);
-  assert.match(passed.stdout, /hosted serves 0\.1\.0-beta\.68/);
+  assert.ok(passed.stdout.includes(`hosted serves ${hostedServeFloor(launcher)}`), passed.stdout);
 }));
 
 test('the command asks hosted nothing for a package that names no floor', () => hosted(json(500, {}), async (url, asked) => {
