@@ -45,6 +45,30 @@ The protocol is published as a spec, [`spec/computer/`](../../spec/computer/READ
 (`PROTOCOL_VERSION`, which `hello` carries as `protocol`). Its JSON Schema and constants are generated from
 `src/protocol.ts` by `node scripts/generate-computer-spec.mjs`, and a test fails when they drift.
 
+## Check the installation without credentials
+
+Save this as `check-computer.mjs` after installing the package, then run `node check-computer.mjs`.
+It exercises the published `env-proxy` export with explicit proxy settings. These URL decisions
+open no connection and need no Docker daemon, provider account or running computer.
+
+```js
+import assert from "node:assert/strict";
+import { proxyFor, proxyForDomain } from "@parcha/agentrun-computer/env-proxy";
+
+const env = { HTTPS_PROXY: "http://proxy.example:3128", NO_PROXY: ".bypass.example.com" };
+assert.equal(proxyFor(new URL("https://api.example.com"), env)?.href, "http://proxy.example:3128/");
+assert.equal(proxyFor(new URL("https://service.bypass.example.com"), env), undefined);
+assert.equal(proxyForDomain("api.example.com", env)?.href, "http://proxy.example:3128/");
+assert.equal(proxyForDomain("bypass.example.com", env), undefined);
+console.log("AgentRun computer env-proxy export passed. No connection was opened.");
+```
+
+Expected output:
+
+```text
+AgentRun computer env-proxy export passed. No connection was opened.
+```
+
 ## What it does today
 
 The daemon answers `hello`, `ping`, `exec.run`, the `files.*` methods, `tar.*`, the `process.*` methods and
@@ -722,6 +746,24 @@ A proxy isn't read from the environment either. E2B's SDK and Morph's SSH gatewa
 doesn't reach, follow the one the process installed into Node (`--use-env-proxy`, `NODE_USE_ENV_PROXY` or
 `http.setGlobalProxyFromEnv`, which serve calls at start), as `fetch` does: `src/env-proxy.ts` reads it from Node's
 `https.globalAgent`. A process that installed none has them go direct.
+
+`@parcha/agentrun-computer/env-proxy` exports `installedProxy`, `proxyFor`, `proxyForDomain`, `resolveThrough` and `tunnelThrough` for
+clients with their own transport. `tunnelThrough(proxy, checkedIP, port, {logicalHost})` sends CONNECT to exactly that
+IP (IPv6 bracketed), with `X-AgentRun-Target-Host` naming the original DNS hostname on the proxy hop only.
+The egress proxy checks the hostname's allowlist and every current DNS answer, then requires the requested IP among
+those answers and dials only that IP. A changed or split DNS view that no longer contains the pin is refused; the
+proxy never substitutes another address. Duplicate or malformed logical-host headers, headers on plain HTTP forwarding,
+and private or local answers are refused. The caller retains the original TLS hostname and certificate verification,
+owns cancellation, and never forwards the proxy header or proxy credentials to the destination.
+
+`resolveThrough(proxy, targetURL, signal?)` asks a compatible proxy for the complete DNS answer without dialing the
+destination. It sends `OPTIONS *` to the proxy with `X-AgentRun-Resolve: 1` and
+`X-AgentRun-Resolve-Target: hostname:port`; the origin path, query and credentials are absent. The egress proxy checks
+the hostname and port against its allowlist before DNS, checks every answer against its address policy, and returns
+`{version:1,addresses:[...]}` with `X-AgentRun-Resolve: 1`. Replies hold at most 64 addresses, 16 KiB of headers and
+16 KiB of JSON. Missing protocol support, malformed or incomplete replies, cancellation and the 10-second deadline
+refuse resolution. The client still checks the whole answer before selecting a CONNECT pin; no address is silently
+filtered or substituted. DNS resolution consumes the proxy's bounded request budget and an in-flight slot.
 
 `scripts/check-env.mjs` holds the library to this: it reads every file under `src/` outside `src/conformance/`, those
 in its directories (`src/docker/`) included, with TypeScript's parser and fails on any use of `process.env` (dotted,

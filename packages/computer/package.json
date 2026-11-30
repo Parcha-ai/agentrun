@@ -33,6 +33,10 @@
       "types": "./dist/mount.d.ts",
       "default": "./dist/mount.js"
     },
+    "./env-proxy": {
+      "types": "./dist/env-proxy.d.ts",
+      "default": "./dist/env-proxy.js"
+    },
     "./fake-ui-driver": {
       "types": "./dist/fake-ui-driver.d.ts",
       "default": "./dist/fake-ui-driver.js"
