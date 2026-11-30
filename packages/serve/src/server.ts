@@ -6409,10 +6409,15 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
           if (record.snapshot !== body.snapshot || entry.agent.currentRevision !== body.revision) throw new ApiError("precondition_failed", "The source or agent revision changed; review repository access again.");
           const moved = sourceSyncOf(entry.revision?.body);
           try {
-            await bindSourceRepository(store, id, choice, !byOwnerSession(req), moved ? async () => {
+            await bindSourceRepository(store, id, choice, !byOwnerSession(req), moved && !("pending" in choice) ? async () => {
               if (!record.enabled) throw new ApiError("agent_not_runnable", "Resume source sync before changing repository access.");
               if (await sources.sync.reconcile(id, { destination: true, snapshot: record.snapshot }) === "conflict") throw new ApiError("precondition_failed", "Resolve managed source changes before choosing repository access.");
-            } : undefined);
+            } : async guard => {
+              const previous = entry.revision!;
+              await store.agents.addRevision({ agentId: id, id: uuidv7(), kind: previous.kind, body: previous.body, skills: previous.skills,
+                ...(previous.mcpPin ? { mcpPin: previous.mcpPin } : {}), ...(previous.monidPin ? { monidPin: previous.monidPin } : {}),
+                ifCurrent: previous.id, settingsGuards: [guard, { key: sourceKey(id), fields: { id: record.id, generation: record.generation, snapshot: record.snapshot, sequence: record.sequence } }] });
+            }, { refreshPending: true });
           } catch (error) {
             if (error instanceof SourcePreparationError || error instanceof SnapshotError) throw new ApiError("agent_not_runnable", error.message);
             throw error;

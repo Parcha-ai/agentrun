@@ -165,11 +165,12 @@ function typesOf() {
       const preserve = node['x-agentrun-python-preserve-object'] === true;
       if (preserve && choices.some(choice => choice.name !== undefined || !choice.properties || choice.oneOf || choice.anyOf || choice.allOf))
         problems.push(`${hint} preserves an object constructor but has an alternative that is not an anonymous object`);
+      const preserveFirst = preserve || node['x-agentrun-python-preserve-first-object'] === true;
       let n = 0;
       parts.push(...choices.map((choice) => {
         const numbered = anonymous > 1 && choice.name === undefined && (choice.properties || choice.allOf || choice.oneOf || choice.anyOf);
         if (numbered) n++;
-        return py(choice, numbered && !(preserve && n === 1) ? `${hint}${n}` : hint);
+        return py(choice, numbered && !(preserveFirst && n === 1) ? `${hint}${n}` : hint);
       }));
     }
     return parts.length ? union(parts) : 'Any';

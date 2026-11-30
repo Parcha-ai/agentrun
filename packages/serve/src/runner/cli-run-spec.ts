@@ -26,7 +26,7 @@ import { confineOf, noNewPrivsPrefix, ownSearchRuns, standsIn, thinkingFor } fro
 import { claimSettled, claudeCliIn, installDirOf, installForClaim, installingWords } from "../harness-install.js";
 import { HarnessUnavailable } from "../provider.js";
 import type { Approvals } from "../approvals.js";
-import { SOURCE_CODEX_THINKING } from "../native/source-codex-config.js";
+import { sourceThinkingFor } from "../harness-table.js";
 import { effortGuidance } from "../effort-guidance.js";
 import { wireName } from "../catalog.js";
 import { environmentLine, runZone } from "../environment.js";
@@ -363,9 +363,9 @@ async function cliSpec(launch: RunLaunch, run: AdapterRun, deps: CliSpecDeps, cl
   const facts = entry.facts;
   // An imported Codex setup keeps its native effort only after private source placement has been verified.
   // Ordinary hosted runs retain the harness's normal ceiling; metrics name the level actually handed to it.
-  const sourceThinking = movedProject && name === "codex" && launch.effort !== undefined
-    && (SOURCE_CODEX_THINKING as readonly string[]).includes(launch.effort);
-  const thinking = launch.effort ? sourceThinking ? launch.effort as SessionSpec["thinking"] : thinkingFor(facts, launch.effort) : undefined;
+  const thinking = launch.effort
+    ? (movedProject ? sourceThinkingFor(name, launch.effort) : undefined) ?? thinkingFor(facts, launch.effort)
+    : undefined;
 
   // A harness that installs on first use (claude-agent, codex) and is not installed whole in this server's data: the claim
   // waits for the install running now (the server starts one at an agent's save), or, with none running (none started, or
