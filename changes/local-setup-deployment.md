@@ -13,3 +13,13 @@ MCP and OAuth requests honor the installed outbound proxy while retaining their 
 Discover and capture portable Claude Code, Codex and Pi setups through the public `deployment-source` export. Setup snapshots retain exact instructions, distinct skill identities and assets, model and reasoning settings, native policy evidence and explicit exclusions without copying application files or source credentials. Bounded POSIX file reads verify granted roots and refuse symlink escapes, concurrent changes and incomplete captures. Move refuses a destination that cannot preserve the captured reasoning setting exactly.
 
 Preserve imported Pi models, tool permissions and reasoning settings through ordinary destination preparation. Verified source-owned Codex runs retain the exact native reasoning effort, including max and ultra; ordinary hosted runs retain their existing adapter ceiling and public thinking choices. Unsupported models and reasoning settings remain explicit preparation blockers.
+
+Imported setups verify their sandbox against the actual workspace storage mode before activation and before each run. A remote sandbox that cannot access a local workspace is refused before project preparation or run admission; the uploaded setup remains available for a supported destination.
+
+Archil control and object calls use the server's installed proxy and TLS settings. Credentials stay on the configured endpoints, redirects are refused, and an execution with a lost response is not submitted again.
+
+Immutable setup caches verify and transfer blobs with bounded concurrent I/O. Every blob retains exact length and digest checks; all existing content is verified before any write, failed operations settle before return, and the complete manifest is published last.
+
+Setup-only synced computers stage file bytes and exact mode metadata without requiring storage-side execution. The first attached computer verifies the complete authored file inventory, bytes and physical modes before a claim-fenced proof permits native execution. Later claims retain their own edits without resetting the setup. Direct mounts and complete Git projects keep their verified preparation requirements.
+
+Isolated run processes ask their trusted runner to verify the private placement receipt for its captured claim. The runner checks the live claim and lease before and after verification, returning only the placement result while storage credentials remain on the host.

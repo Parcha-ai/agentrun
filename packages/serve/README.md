@@ -6428,3 +6428,15 @@ Only a token configured when the server starts has this delegated authority. Kee
 the backend, never in an agent's environment, tools or browser. Console cookies, API keys,
 connector credentials and run credentials cannot answer. Without this opt-in, the owner's
 password session remains the only way to answer approvals.
+
+Cache reads verify each blob’s exact length and SHA-256 using a bounded read. Blob verification and
+transfer use at most 32 concurrent operations; every started operation settles before return. All
+existing blobs are checked before any write, and the complete manifest is always published last.
+
+Setup-only source projects on a synced Mode 2 computer stage exact files and mode metadata through
+storage APIs. Their private launch receipt records `materialization: "sync"`; it does not claim
+physical mode verification. Before the first native session or task tool is available, the runner
+checks the attached synced computer's full inventory, file hashes and modes and durably records that
+proof under the live run claim. A later claim keeps managed edits. Direct mounts and complete Git
+projects still require verified storage-side preparation. Setup placement uses bounded concurrent
+file I/O after complete preflight, creates directories in parent order, and publishes its receipt last.

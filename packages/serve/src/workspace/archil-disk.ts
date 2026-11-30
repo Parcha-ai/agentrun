@@ -40,10 +40,13 @@
 //   checkoutPaths) it holds that folder for the line, waiting up to queueMs for another client's hold. `disks` is a map
 //   from mount name to a mount, so one disk can be mounted twice, each a different folder (the types allow it; the docs
 //   neither promise nor forbid it). It answers once the line ended, with stdout and stderr as text (cut by Archil
-//   somewhere below 14 MB, measured live) and the exit code. The SDK retries it only when the connection failed, so a
-//   line never runs twice. With no image, Archil's default exec image (measured live: git 2.34.1); serve's claim names
+//   somewhere below 14 MB, measured live) and the exit code. Serve submits it once; a lost answer never resends the
+//   command. With no image, Archil's default exec image (measured live: git 2.34.1); serve's claim names
 //   DEFAULT_ARCHIL_EXEC_IMAGE unless the owner saved another (archil-settings.ts).
-import type { Archil as ArchilClient, Disk as SdkDisk } from "disk";
+import type { Disk as SdkDisk } from "disk";
+import { archilClient } from "./archil-client.js";
+
+type ArchilClient = ReturnType<typeof archilClient>;
 
 /** One object of a listing: its whole key, its size in bytes, and its time (S3's lastModified, in ms) when the listing
  *  gives one. */
@@ -280,8 +283,7 @@ class SdkArchilDisk implements ArchilDisk {
     if (this.#ready !== undefined && this.#readyKey === apiKey) return this.#ready;
     const ready = (async () => {
       const { region, baseUrl } = this.#options;
-      const { Archil } = await import("disk");
-      const client = new Archil({ apiKey, region, s3BaseUrl: this.#s3, ...(baseUrl === undefined ? {} : { baseUrl }) });
+      const client = archilClient({ apiKey, region, s3BaseUrl: this.#s3, ...(baseUrl === undefined ? {} : { baseUrl }) });
       const disk = await client.disks.get(this.id).catch((error: unknown) => {
         if ((error as { status?: unknown } | null)?.status !== 404) throw error;
         throw new ArchilDiskMissing(this.id, region, String((error as Error)?.message ?? error), { cause: error });
@@ -515,7 +517,7 @@ class SdkArchilDisk implements ArchilDisk {
       // The network's one field, picked by name, as the image's are.
       ...(request.network === undefined ? {} : { network: { egress: { default: request.network.egress.default } } }),
       command: request.command,
-      disks: Object.fromEntries(Object.entries(request.mounts).map(([name, subdirectory]) => [name, { disk: this.id, subdirectory, queueMs: request.queueMs }])),
+      disks: Object.fromEntries(Object.entries(request.mounts).map(([name, subdirectory]) => [name, { disk: this.id, subdirectory, queueMs: request.queueMs, readOnly: false as const, conditional: false as const }])),
     }).catch((error: unknown) => this.#after(error));
     return { exitCode: answer.exitCode, stdout: answer.stdout, stderr: answer.stderr };
   }

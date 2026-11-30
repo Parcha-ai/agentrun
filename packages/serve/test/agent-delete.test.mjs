@@ -14,6 +14,7 @@ import { join } from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import { test } from "node:test";
 import { agentDiskKey, keepRunDisk, runDiskKey, saveArchilSettings, storeAgentDisk } from "../dist/archil-settings.js";
+import { sourceMaterializationKey } from "../dist/runner/source-materialization.js";
 import { LearningInFlight } from "../dist/learn/delete.js";
 import { saveSignIn } from "../dist/sign-ins-store.js";
 import { archilControlFetch } from "./archil-control-fake.mjs";
@@ -119,6 +120,8 @@ test("DELETE /agents/{id} removes an external agent's runs, finished and running
   const { agentId, runs, trigger } = await populated(api);
   // The disk its first run resolved to, as a run in Archil mode keeps it (archil-settings.ts keepRunDisk).
   await keepRunDisk(store, runs[0], "dsk-c0570000000000c1");
+  await store.settings.put(sourceMaterializationKey(runs[0]), { version: 1, runId: runs[0] });
+  await store.settings.put(sourceMaterializationKey("another-run"), { version: 1, runId: "another-run" });
   const before = rowsOf(data, agentId, runs);
   assert.ok(before.agents === 1 && before.revisions === 1 && before.named === 2 && before.runs >= 2 && before.triggers === 1 && before.launches === 2 && before.journal > 0, JSON.stringify(before));
   assert.ok(existsSync(join(data, "disk", "agents", agentDir(agentId))), "the agent has a folder on the disk");
@@ -133,6 +136,8 @@ test("DELETE /agents/{id} removes an external agent's runs, finished and running
   assert.ok(!existsSync(join(data, "disk", "agents", agentDir(agentId))), "its folder on the disk is gone");
   assert.ok(!existsSync(join(data, "scratch", agentDir(agentId))), "its scratch folders are gone");
   assert.equal(await store.settings.get(runDiskKey(runs[0])), undefined, "its run's disk setting is gone");
+  assert.equal(await store.settings.get(sourceMaterializationKey(runs[0])), undefined, "its private setup verification is gone");
+  assert.deepEqual(await store.settings.get(sourceMaterializationKey("another-run")), { version: 1, runId: "another-run" });
 
   // The idempotency key its first run was made under answers nothing of it any more: the same key starts a new agent.
   const again = await api("POST", "/runs", inline("What is six times seven?"), { "idempotency-key": "delete-me-once" });

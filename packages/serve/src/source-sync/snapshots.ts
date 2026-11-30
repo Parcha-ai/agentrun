@@ -9,7 +9,7 @@ import { sourceMcpSelection } from "../native/source-mcp-selection.js";
 import { sourceAccountMetadataValid } from "../native/source-account.js";
 import { SOURCE_NATIVE_CAPABILITIES, SOURCE_NATIVE_EXCLUSIONS, sourceSnapshotDigest, type SourceSnapshot, type SourceSnapshotEntry } from "../native/source-snapshot-types.js";
 import { relativeSegments } from "../workspace/paths.js";
-import { type Workspace } from "../workspace/workspace.js";
+import { isWorkspaceError, type Workspace } from "../workspace/workspace.js";
 
 export class SnapshotError extends Error {
   constructor(readonly code: "invalid" | "incomplete" | "missing" | "corrupt" | "limit" | "prerequisite" | "conflict" | "unsafe_resume", message: string) {
@@ -223,6 +223,36 @@ async function readBounded(work: Workspace, name: string, maximum: number): Prom
   if (bytes.length > maximum) throw new SnapshotError("limit", "A stored snapshot object exceeds its byte limit.");
   return bytes;
 }
+/** Workspace.read opens only regular files without following links. A known-size immutable object needs one
+ * bounded read, including the extra byte that distinguishes an exact match from an oversized object. */
+async function readBlob(work: Workspace, sha: string, expected: number): Promise<Uint8Array | undefined> {
+  let bytes: Uint8Array;
+  try { bytes = await work.read(blobPath(sha), { length: expected + 1 }); }
+  catch (error) {
+    if (isWorkspaceError(error, "NOT_FOUND")) return undefined;
+    if (isWorkspaceError(error, "REFUSED") || isWorkspaceError(error, "ESCAPE")) throw new SnapshotError("corrupt", "A snapshot object is not a regular file.");
+    throw error;
+  }
+  if (bytes.length > expected) throw new SnapshotError("limit", "A stored snapshot object exceeds its byte limit.");
+  if (bytes.length !== expected || hash(bytes) !== sha) throw new SnapshotError("corrupt", "Stored snapshot content no longer matches its digest.");
+  return bytes;
+}
+/** Stop starting work after a failure, but settle every started operation before the workspace can be closed or
+ * another phase can publish. The manifest/total-byte limits also bound the aggregate buffers held by these workers. */
+export async function eachSourceEntry<T>(items: Iterable<T>, visit: (item: T) => Promise<void>): Promise<void> {
+  const iterator = items[Symbol.iterator]();
+  let failure: { error: unknown } | undefined;
+  await Promise.all(Array.from({ length: 32 }, async () => {
+    while (!failure) {
+      try {
+        const next = iterator.next();
+        if (next.done) return;
+        await visit(next.value);
+      } catch (error) { failure ??= { error }; }
+    }
+  }));
+  if (failure) throw failure.error;
+}
 const manifestPath = (sha: string) => `manifests/${sha}.json`;
 const blobPath = (sha: string) => `blobs/${sha}`;
 
@@ -262,12 +292,11 @@ export async function commitSourceSnapshot(work: Workspace, snapshot: SourceSnap
   if (held !== undefined && Buffer.from(held).toString("utf8") !== encodedManifest) throw new SnapshotError("corrupt", "A committed snapshot manifest cannot be replaced.");
   // Validate every existing object before any writes, including on idempotent retries.
   const missing: [string, Uint8Array][] = [];
-  for (const [sha, body] of decoded) {
-    const saved = await readBounded(work, blobPath(sha), body.length);
+  await eachSourceEntry(decoded, async ([sha, body]) => {
+    const saved = await readBlob(work, sha, body.length);
     if (saved === undefined) { if (held !== undefined) throw new SnapshotError("corrupt", "A committed snapshot is missing content."); missing.push([sha, body]); }
-    else if (saved.length !== body.length || hash(saved) !== sha) throw new SnapshotError("corrupt", "Stored snapshot content no longer matches its digest.");
-  }
-  for (const [sha, body] of missing) await work.write(blobPath(sha), body);
+  });
+  await eachSourceEntry(missing, async ([sha, body]) => { await work.write(blobPath(sha), body); });
   if (held === undefined) await work.write(manifestPath(manifest.digest), encodedManifest);
   return manifest.digest;
 }
@@ -281,11 +310,11 @@ export async function readSourceSnapshot(work: Workspace, sha: string, given?: P
   if (!manifest.complete) throw new SnapshotError("incomplete", "The stored snapshot is not complete.");
   if (manifest.digest !== sha) throw new SnapshotError("corrupt", "The requested snapshot and stored manifest disagree.");
   const blobs: Record<string, string> = {};
-  for (const [id, expected] of blobSizes(manifest)) {
-    const body = await readBounded(work, blobPath(id), expected);
-    if (body === undefined || body.length !== expected || hash(body) !== id) throw new SnapshotError("corrupt", "Stored snapshot content is missing or does not match its digest.");
+  await eachSourceEntry(blobSizes(manifest), async ([id, expected]) => {
+    const body = await readBlob(work, id, expected);
+    if (body === undefined) throw new SnapshotError("corrupt", "Stored snapshot content is missing or does not match its digest.");
     blobs[id] = Buffer.from(body).toString("base64");
-  }
+  });
   const snapshot = { ...manifest, blobs };
   verifiedSnapshot(snapshot, given);
   return snapshot;
@@ -293,7 +322,9 @@ export async function readSourceSnapshot(work: Workspace, sha: string, given?: P
 
 export type SeedEntry = SourceSnapshotEntry & { path: string };
 export interface SeedPreparation {
-  /** Apply and verify exact modes durably through the destination's capabilities. No ambient host filesystem. */
+  /** Sync preparation verifies staged metadata; physical modes are verified on the first attached computer. */
+  readonly materialization?: "sync";
+  /** Apply and verify the exact durable mode representation through the destination's capabilities. */
   applyModes(work: Workspace, entries: readonly SeedEntry[]): Promise<void>;
   /** Restore Git metadata/index only, never checkout files or execute hooks, filters or network operations. Must be
    * idempotent before dispatch and return only when HEAD/branch/index match the supplied source metadata. */
@@ -331,48 +362,66 @@ export function seedEntries(snapshot: SourceSnapshot): SeedEntry[] {
 export async function seedSourceSnapshot(options: {
   snapshots: Workspace; destination: Workspace; control: Workspace; digest: string; beforeDispatch: boolean; exclusiveInitialization: boolean;
   preparation?: SeedPreparation; limits?: Partial<SnapshotLimits>;
-}): Promise<{ seeded: boolean }> {
+}): Promise<{ seeded: boolean; materialization?: "sync" }> {
   const { snapshots, destination, control, preparation } = options;
   if (destination === control) throw new SnapshotError("invalid", "Seed control must be private and separate from the project workspace.");
   const snapshot = await readSourceSnapshot(snapshots, options.digest, options.limits), entries = seedEntries(snapshot);
-  const markerPath = "source-seed.json", markerBytes = await readBounded(control, markerPath, 1024);
-  let marker: { version: 1; digest: string; phase: "writing" | "complete" } | undefined;
+  const materialization = preparation?.materialization;
+  if (materialization && (snapshot.scope !== "setup" || snapshot.project.git)) throw new SnapshotError("prerequisite", "Only an agent setup without Git can stage synced file modes.");
+  const staged = materialization ? { materialization } : {};
+  const markerPath = "source-seed.json", markerBytes = await readBounded(control, markerPath, 128 * 1024);
+  let marker: { version: 1; digest: string; phase: "writing" | "complete" | "staged"; materialization?: "sync"; inputs?: readonly string[] } | undefined;
   if (markerBytes !== undefined) {
     try { marker = JSON.parse(new TextDecoder("utf-8", { fatal: true }).decode(markerBytes)); } catch { throw new SnapshotError("corrupt", "The private seed marker is invalid."); }
-    if (!marker || marker.version !== 1 || marker.digest !== snapshot.digest || !["writing", "complete"].includes(marker.phase)) throw new SnapshotError("conflict", "The run's seed marker does not match its pinned snapshot.");
-    if (marker.phase === "complete") return { seeded: false };
+    if (!marker || Object.keys(marker).some(key => !["version", "digest", "phase", "materialization", "inputs"].includes(key))
+      || marker.version !== 1 || marker.digest !== snapshot.digest || marker.materialization !== materialization
+      || !["writing", materialization ? "staged" : "complete"].includes(marker.phase)
+      || marker.inputs !== undefined && (!Array.isArray(marker.inputs) || marker.phase === "writing")) throw new SnapshotError("conflict", "The run's seed marker does not match its pinned snapshot.");
+    if (marker.phase !== "writing") return { seeded: false, ...staged };
   }
   if (options.beforeDispatch !== true || options.exclusiveInitialization !== true) throw new SnapshotError("unsafe_resume", "An unfinished seed requires exclusive initialization before the first task starts.");
   if (!preparation?.applyModes || snapshot.project.git && !preparation.restoreGit) throw new SnapshotError("prerequisite", "The destination must support verified file modes and any required Git restoration before seeding.");
   const gitControl = await destination.stat(".git");
   if (gitControl && (!marker || !snapshot.project.git || gitControl.kind !== "dir")) throw new SnapshotError("conflict", "Seeding would replace existing Git metadata.");
   for (const deleted of snapshot.project.git?.deleted ?? []) if (await destination.stat(deleted)) throw new SnapshotError("conflict", "A path deleted in the source already exists in the destination; it was preserved.");
-  // Inspect every destination and parent before writing. Never follow a planted link or replace unrelated input.
+  // Inspect every unique destination and parent before writing. Never follow a planted link or replace unrelated
+  // input. Shared ancestors are checked once; file APIs still enforce their own no-follow path walk on every write.
+  const paths = new Set<string>();
   for (const entry of entries) {
+    paths.add(entry.path);
+    const parts = entry.path.split("/");
+    for (let n = 1; n < parts.length; n++) paths.add(parts.slice(0, n).join("/"));
+  }
+  const found = new Map<string, Awaited<ReturnType<Workspace["stat"]>>>();
+  await eachSourceEntry(paths, async path => { found.set(path, await destination.stat(path)); });
+  await eachSourceEntry(entries, async entry => {
     const parts = entry.path.split("/");
     for (let n = 1; n < parts.length; n++) {
-      const parent = await destination.stat(parts.slice(0, n).join("/"));
+      const parent = found.get(parts.slice(0, n).join("/"));
       if (parent && parent.kind !== "dir") throw new SnapshotError("conflict", "A seeded path has a non-directory parent.");
     }
-    const current = await destination.stat(entry.path);
-    if (!current) continue;
-    if (entry.type === "directory" && current.kind === "dir") continue;
+    const current = found.get(entry.path);
+    if (!current) return;
+    if (entry.type === "directory" && current.kind === "dir") return;
     if (!marker || entry.type !== "file" || current.kind !== "file" || current.size !== entry.bytes) throw new SnapshotError("conflict", "Seeding would replace an existing project file.");
     if (hash(await destination.read(entry.path, { length: entry.bytes + 1 })) !== entry.sha256) throw new SnapshotError("conflict", "An interrupted seed found a changed file; it was preserved.");
-  }
-  if (!marker) await control.write(markerPath, canonical({ version: 1, digest: snapshot.digest, phase: "writing" }));
+  });
+  if (!marker) await control.write(markerPath, canonical({ version: 1, digest: snapshot.digest, phase: "writing", ...staged }));
   if (snapshot.project.git) await preparation.restoreGit!(destination, snapshot.project.git, Buffer.from(snapshot.blobs[snapshot.project.git.bundle!.sha256]!, "base64"));
-  for (const entry of entries) {
-    if (entry.type === "directory") { if (entry.path !== "") await destination.mkdir(entry.path); }
-    else {
+  const directories = entries.filter(entry => entry.type === "directory" && entry.path !== "");
+  for (const depth of [...new Set(directories.map(entry => entry.path.split("/").length))].sort((a, b) => a - b))
+    await eachSourceEntry(directories.filter(entry => entry.path.split("/").length === depth), entry => destination.mkdir(entry.path));
+  await eachSourceEntry(entries.filter(entry => entry.type === "file"), async entry => {
       const existing = await destination.stat(entry.path);
       if (existing) {
         if (!marker || existing.kind !== "file" || existing.size !== entry.bytes || hash(await destination.read(entry.path, { length: entry.bytes + 1 })) !== entry.sha256) throw new SnapshotError("conflict", "A destination file changed during initialization; it was preserved.");
       } else await destination.write(entry.path, Buffer.from(snapshot.blobs[entry.sha256!]!, "base64"));
-    }
-  }
+  });
   await preparation.applyModes(destination, entries);
-  for (const entry of entries) if (entry.type === "file" && hash(await destination.read(entry.path, { length: entry.bytes + 1 })) !== entry.sha256) throw new SnapshotError("corrupt", "Seeded content changed before initialization completed.");
-  await control.write(markerPath, canonical({ version: 1, digest: snapshot.digest, phase: "complete" }));
-  return { seeded: true };
+  await eachSourceEntry(entries.filter(entry => entry.type === "file"), async entry => {
+    const bytes = await destination.read(entry.path, { length: entry.bytes + 1 });
+    if (bytes.length !== entry.bytes || hash(bytes) !== entry.sha256) throw new SnapshotError("corrupt", "Seeded content changed before initialization completed.");
+  });
+  await control.write(markerPath, canonical({ version: 1, digest: snapshot.digest, phase: materialization ? "staged" : "complete", ...staged }));
+  return { seeded: true, ...staged };
 }
