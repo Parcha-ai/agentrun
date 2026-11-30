@@ -146,7 +146,8 @@ export async function captureOpenCodeSetup(input: PortableSetupInput): Promise<s
       || raw.type === "local" && raw.headers !== undefined)
       block("tool_configuration", "This OpenCode MCP setting needs a verified destination equivalent.", `tools/${name}`);
     servers[name] = raw.type === "remote" ? { type: "http", url: raw.url, ...(raw.headers ? { headers: raw.headers } : {}) }
-      : { command: Array.isArray(raw.command) ? raw.command[0] : raw.command, ...(raw.environment ? { env: raw.environment } : {}) };
+      : { command: Array.isArray(raw.command) ? raw.command[0] : raw.command,
+        ...(Array.isArray(raw.command) ? { args: raw.command.slice(1) } : {}), ...(raw.environment ? { env: raw.environment } : {}) };
   }
   await tools(servers, "tools");
   for (const tool of result.configuration.tools) { tool.selection = { dialect: "exact", allow: permissions["*"] === "deny" ? [] : null, deny: [] }; tool.resources = []; }

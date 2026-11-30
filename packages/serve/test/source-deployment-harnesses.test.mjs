@@ -84,6 +84,20 @@ for (const runtime of ['pi', 'opencode', 'goose', 'cursor', 'antigravity']) test
     assert.equal(named.snapshot.complete, true, JSON.stringify(named.snapshot.blockers));
     assert.ok(named.snapshot.instructions.text.includes('Review security using the authored skill.'));
     assert.ok(!snapshot.instructions.text.includes('Review security using the authored skill.'));
+    const command = ['npx', '-y', 'mcp-remote@0.1.38', 'https://tools.example.com/mcp'];
+    for (const [name, connection, portable] of [
+      ['pinned remote wrapper', { type: 'local', command }, true],
+      ['extra transport flag', { type: 'local', command: [...command, '--transport', 'sse-only'] }, false],
+      ['local environment override', { type: 'local', command, environment: { MODE: 'required' } }, false],
+    ]) await t.test(name, async () => {
+      await put(join(project, 'opencode.json'), JSON.stringify({ model: 'openai/gpt-5.5', mcp: { docs: connection } }));
+      const captured = await deploymentSource({ project, runtime, environment });
+      assert.equal(captured.snapshot.complete, portable, JSON.stringify(captured.snapshot.blockers));
+      if (portable) {
+        assert.equal(captured.snapshot.configuration.tools[0].transport, 'http');
+        assert.equal(captured.snapshot.configuration.tools[0].url, command.at(-1));
+      } else assert.ok(captured.snapshot.blockers.some(item => item.code === 'stdio_tool'));
+    });
     await put(join(project, 'opencode.json'), '{"model":"openai/gpt-5.5","permission":"deny"}');
     const denied = await deploymentSource({ project, runtime, environment });
     assert.equal(denied.snapshot.complete, true, JSON.stringify(denied.snapshot.blockers));
