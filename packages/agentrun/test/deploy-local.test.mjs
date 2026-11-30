@@ -346,6 +346,8 @@ test("a missing or incompatible destination capability refuses before reading th
     [{ version: 1, runtimes: ["pi"] }], [{ version: 1, scopes: ["project"], runtimes: ["pi"] }],
     [{ version: 1, scopes: ["setup"], runtimes: ["pi"] }, { "exclude-native": ["planning"] }],
     [{ version: 1, scopes: ["setup"], runtimes: ["codex"], native_exclusions: [] }, { from: "codex", "exclude-native": ["plugins"] }],
+    [{ version: 1, scopes: ["setup"], runtimes: ["codex"] }, { from: "codex", "exclude-native": ["subagents"] }],
+    [{ version: 1, scopes: ["setup"], runtimes: ["codex"], native_exclusions: ["plugins"] }, { from: "codex", "exclude-native": ["subagents"] }],
   ]) {
     const local = setup(t), peer = destination({ capability: capability ?? null });
     local.ctx.values = { from: "pi", to: "cloud", yes: true, ...values };
@@ -443,19 +445,21 @@ test("native credential blockers direct the retained draft to model settings wit
   }
 });
 
-test("explicit exclusions reach capture and remain visible in a dry-run without uploads", async t => {
-  const local = setup(t), peer = destination();
-  local.ctx.values = { from: 'codex', to: 'cloud', yes: true, 'dry-run': true, 'exclude-tool': ['local-server'], 'exclude-native': ['plugins'], 'exclude-skill': [excludedSkill.name] };
+for (const nativeExclusion of ["plugins", "subagents"]) test(`explicit ${nativeExclusion} exclusions reach capture and remain visible in a dry-run without uploads`, async t => {
+  const local = setup(t), peer = destination({ capability: { version: 1, scopes: ["setup"], runtimes: ["codex"], native_exclusions: [nativeExclusion] } });
+  local.ctx.values = { from: 'codex', to: 'cloud', yes: true, 'dry-run': true, 'exclude-tool': ['local-server'], 'exclude-native': [nativeExclusion], 'exclude-skill': [excludedSkill.name] };
   local.ctx.args = ['/projects/example'];
   local.ctx.cli.targetOf = () => target; local.ctx.cli.baseOf = value => value;
-  const exclusions = [{ kind: 'tool', name: 'local-server' }, { kind: 'native', name: 'plugins' }, excludedSkill];
+  const exclusions = [{ kind: 'tool', name: 'local-server' }, { kind: 'native', name: nativeExclusion }, excludedSkill];
   assert.equal(await localSetup(local.ctx, { fetch: peer.fetch, capture: options => {
-    assert.deepEqual(options.excludeTools, ['local-server']); assert.deepEqual(options.excludeNative, ['plugins']);
+    assert.deepEqual(options.excludeTools, ['local-server']); assert.deepEqual(options.excludeNative, [nativeExclusion]);
     assert.deepEqual(options.excludeSkills, [excludedSkill.name]);
     const result = captured(); result.snapshot.exclusions = exclusions;
     result.snapshot.skills.push({ name: 'test', source: '/skills/project/test' }); return result;
   } }), 0);
   assert.deepEqual(JSON.parse(local.output().out).exclusions, exclusions);
+  const resume = JSON.parse(local.output().out).source_resume.args;
+  assert.equal(resume[resume.indexOf("--exclude-native") + 1], nativeExclusion, "recapture preserves the reviewed native exclusion");
   assert.deepEqual(JSON.parse(local.output().out).skill_selections, [
     { id: '87ebcbceffe84e3dcd0f773ae30987cf7c58da566470327c19aa44111e48bcb3', name: 'test', source: '/skills/user/test' },
     { id: '82cefcde0a56b608b47b28bd91352548d795b49cfc39a1a832aaf0b5e2f90bfa', name: 'test', source: '/skills/project/test' },
@@ -702,7 +706,11 @@ test("the public CLI uploads each named source setup and retries its same pendin
     const pendingRevision = (await destination.api("GET", `/agents/${id}`)).body.revision;
     assert.notEqual(pendingRevision, revision, "an explicit repository choice advances its CAS token");
     assert.equal((await destination.api("POST", `${path}/repository`, { snapshot: status.snapshot, revision, remove: true })).status, 412, "an older tab cannot overwrite the pending choice");
-    assert.ok(status.blockers.some(blocker => blocker.code === "repository_connection"));
+    const unsupportedNative = setup.runtime === "codex" ? "subagents" : setup.runtime === "antigravity" ? "apps" : undefined;
+    if (unsupportedNative) {
+      assert.deepEqual(status.blockers.map(blocker => blocker.code), ["native_capability"]);
+      assert.ok(status.blockers[0].message.includes(JSON.stringify(unsupportedNative)), "native incompatibility remains visible before repository setup");
+    } else assert.ok(status.blockers.some(blocker => blocker.code === "repository_connection"));
     assert.equal((await destination.api("POST", `${path}/move`, { snapshot: status.snapshot })).status, 409);
     const connected = await cli(env, ["deploy", "--connected", id, "--to", destination.base, "--yes"]);
     assert.equal(connected.code, 3, connected.err + connected.out);

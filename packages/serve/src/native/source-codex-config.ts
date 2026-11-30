@@ -41,7 +41,8 @@ export function sourceCodexNativeProjection(configuration: Record<string, unknow
   for (const name of ["apps", "plugins", "image_generation", "goals"]) if (excludeNative.includes(name)) features[name] = false;
   const cloud = record(configuration.cloud) ? configuration.cloud : {};
   return {
-    configuration: { ...configuration, features, ...(excludeNative.includes("cloud_skills")
+    configuration: { ...configuration, features, ...(excludeNative.includes("subagents")
+      ? { agents: { ...(record(configuration.agents) ? configuration.agents : {}), enabled: false } } : {}), ...(excludeNative.includes("cloud_skills")
       ? { cloud: { ...cloud, skills: { ...(record(cloud.skills) ? cloud.skills : {}), enabled: false } } } : {}) },
     permissions: { ...permissions, ...(excludeNative.includes("web_search") ? { web_search: "disabled" } : {}) },
   };

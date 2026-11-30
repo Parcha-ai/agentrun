@@ -20,13 +20,14 @@ test('Codex display projection refuses behavior settings and unknown or malforme
 });
 
 test('explicit native import exclusions affect only named integrations and never relax account or permission policy', () => {
-  const config = { features: { apps: true, plugins: true, goals: true }, cloud: { skills: { enabled: true } }, hooks: { policy: 'retained' } };
+  const config = { features: { apps: true, plugins: true, goals: true }, agents: { enabled: true }, cloud: { skills: { enabled: true } }, hooks: { policy: 'retained' } };
   const permissions = { sandbox_mode: 'workspace-write', approval_policy: 'on-request', project_trust: 'untrusted', web_search: 'cached' };
   const before = structuredClone({ config, permissions });
   assert.deepEqual(sourceCodexNativeProjection(config, permissions), { configuration: config, permissions });
-  const projected = sourceCodexNativeProjection(config, permissions, ['plugins', 'cloud_skills', 'web_search']);
+  const projected = sourceCodexNativeProjection(config, permissions, ['plugins', 'cloud_skills', 'web_search', 'subagents']);
   assert.deepEqual(projected.configuration.features, { apps: true, plugins: false, goals: true });
   assert.equal(projected.configuration.cloud.skills.enabled, false);
+  assert.deepEqual(projected.configuration.agents, { enabled: false });
   assert.deepEqual(projected.permissions, { ...permissions, web_search: 'disabled' });
   assert.deepEqual(projected.configuration.hooks, config.hooks);
   assert.deepEqual({ config, permissions }, before);

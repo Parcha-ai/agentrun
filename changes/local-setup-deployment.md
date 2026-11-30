@@ -90,3 +90,5 @@ Source deployments can add optional GitHub repository access through an existing
 Imported agents can select source MCP operations and add explicit destination catalogue tools without changing captured setup files, skills or native permission rules. Disabled source connections require no credentials; additional catalogue tools require approval. Draft and managed edits compare the reviewed snapshot and revision, preserve managed project checkpoints, and prevent new runs from restoring an older tool selection.
 
 A tool-only save reuses freshly verified immutable snapshot bytes within that request and checks current destination readiness without staging unchanged setup files. Changed setup, skill bytes or non-tool configuration retains full destination preparation; later requests and runs recheck their own storage and authority.
+
+Source status reports unsupported native capabilities before destination connection setup, using the same adapter tool mapping as final preparation. Explicit `--exclude-native subagents` captures a Cloud setup without delegated-agent tools while leaving the local source configuration unchanged.

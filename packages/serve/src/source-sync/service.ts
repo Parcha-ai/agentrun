@@ -7,7 +7,7 @@ import type { SourceSnapshot, SourceSnapshotBlocker } from "../native/source-sna
 import type { Store } from "../store/store.js";
 import { SourcePreparationError } from "./prepare.js";
 import { sourceRepository, type RepositoryStatus } from "./repository.js";
-import { sourceToolConnections, sourceToolSelectionStatus, validateSourceToolSelection } from "./destination.js";
+import { sourceNativeToolMapping, sourceToolConnections, sourceToolSelectionStatus, validateSourceToolSelection } from "./destination.js";
 import { readToolSelection, selectionForSnapshot, toolSelectionDigest, toolSelectionRefusal } from "./tool-selection.js";
 import { canonical } from "../store/agent-body.js";
 import { SourceSync, type SourcePreparation, type SourceSyncOptions } from "./registry.js";
@@ -117,9 +117,14 @@ export function sourceService(store: Store, workspace: SourceWorkspaceOptions,
       }
       const sizes = { files: snapshot.entries.filter(item => item.type === "file").length, bytes: snapshot.entries.reduce((sum, item) => sum + item.bytes, 0), skills: snapshot.skills.length, tools: snapshot.configuration.tools.length,
         tool_connections: await sourceToolConnections(store, agentId, snapshot) };
-      if (repository && repository.state !== "ready") return { ...common, ...sizes, state: "needs_attention", blockers: [{ code: "repository_connection", message: "Complete the optional repository connection you selected, or explicitly remove it before finishing setup." }] };
       try {
         await sync.options.authorize(agentId, "move");
+        // Known native incompatibilities remain visible while destination accounts still need setup.
+        if (snapshot.configuration.native_tools?.complete) {
+          const native = sourceNativeToolMapping(snapshot);
+          if ("blockers" in native) throw new SourcePreparationError(native.blockers);
+        }
+        if (repository && repository.state !== "ready") return { ...common, ...sizes, state: "needs_attention", blockers: [{ code: "repository_connection", message: "Complete the optional repository connection you selected, or explicitly remove it before finishing setup." }] };
         const selection = await readToolSelection(store, agentId);
         const choice = selectionForSnapshot(selection, snapshot);
         if (selection.stage) throw toolSelectionRefusal();

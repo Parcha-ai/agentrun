@@ -125,9 +125,12 @@ test('a source failure preserves last complete snapshot and only a later success
 });
 
 test('source tool binding checks the reviewed snapshot and limits token attestation to token-owned per-run connections', async t => {
+  withEnv(t, { OPENAI_API_KEY: 'fixture-key' });
   const s = await connected(t, true, 'codex');
   const grant = (await s.worker('POST', `${s.path}/grant`, {})).body;
   const snap = snapshot();
+  snap.configuration.model = 'gpt-5.5';
+  snap.configuration.native_tools = { version: '0.172.0', complete: true, source: 'versioned-runtime', capabilities: ['file_read', 'subagents'], disabled: [] };
   snap.configuration.tools = [{ name: 'docs', transport: 'http', url: 'https://docs.example.invalid/mcp', credentials: [], selection: { dialect: 'exact', allow: [], deny: [] }, resources: [] }];
   snap.digest = sourceSnapshotDigest(snap);
   assert.equal((await s.worker('POST', s.path, { generation: grant.generation, sequence: 0, snapshot: snap })).status, 200);
@@ -137,6 +140,9 @@ test('source tool binding checks the reviewed snapshot and limits token attestat
   await s.store.mcp.put({ name: 'destination', url: 'https://proxy.example.invalid/route/owned', auth: 'per_run', tools: [], sealed: null });
   const row = await s.store.mcp.server('destination');
   const state = await s.api('GET', `/agents/${s.agent}/source`);
+  assert.equal(state.body.blockers[0].code, 'native_capability', 'an unbound MCP connection cannot hide an unsupported native capability');
+  assert.match(state.body.blockers[0].message, /subagents/);
+  assert.equal(state.body.tool_connections[0].ready, false);
   assert.deepEqual(state.body.tool_connections[0].requirement, snap.configuration.tools[0]);
   assert.match(state.body.tool_connections[0].requirement_digest, /^[a-f0-9]{64}$/);
   const body = { tool: 'docs', server: 'destination', snapshot: snap.digest,
@@ -158,6 +164,8 @@ test('source tool binding checks the reviewed snapshot and limits token attestat
   const bound = await s.api('POST', path, body);
   assert.equal(bound.status, 200, JSON.stringify(bound.body));
   assert.equal(bound.body.tool_connections[0].ready, true);
+  assert.equal(bound.body.state, 'needs_attention');
+  assert.equal(bound.body.blockers[0].code, 'native_capability', 'connecting MCP cannot make unsupported source policy ready');
   await s.store.mcp.put({ ...row, url: 'https://proxy.example.invalid/route/changed-again' });
   assert.equal((await s.api('POST', path, body)).status, 412);
   assert.equal((await s.api('GET', `/agents/${s.agent}/source`)).body.tool_connections[0].ready, false, 'a raced replacement never reports a ready connection');

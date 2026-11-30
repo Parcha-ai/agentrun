@@ -353,6 +353,8 @@ transferable credential. Keep the selected harness and model when resolving thes
    Unsupported extensions, tools or policy are blockers. Show each one and its effect on the deployed agent.
    If the person explicitly chooses to leave an integration out, pass `--exclude-tool NAME` for that MCP or
    `--exclude-native CATEGORY` for a native integration named in the destination's `source_deployment.native_exclusions`.
+   For Codex, excluding `subagents` disables delegation only in the imported setup; it preserves every selected skill
+   and leaves the local configuration unchanged. The destination must advertise support for that exclusion.
    Explain the lost behavior before requesting that choice. Keep the exact selections on retries and show the returned `exclusions`.
    The dry-run's `skill_selections` lists each skill's name, canonical source directory and full ID. If the person
    chooses to omit a nonportable skill, pass `--exclude-skill ID` using that full ID, once per skill. This omits
