@@ -148,13 +148,19 @@ test("a late deadline's renew slow to answer: the runner's own poll leaves the r
 });
 
 // A poll already on its way when the late deadline fires: past the poll's first look for a renew on its way, it waits
-// in the claim gate (a batch claim's runner), or in the store's read of the runs it could claim (a runner that claims by
-// memory), while the deadline's renew goes out. Let go while that renew is still unanswered, it must not claim the run.
+// in the claim gate (a batch claim's runner), in the store's read of the runs it could claim (a runner that claims by
+// memory), or in its batch claim already sent, while the deadline's renew goes out. Let go while that renew is still
+// unanswered, it must not claim the run.
 const PARKED = [
   ["at the claim gate, before a batch claim", (parked) => ({ runner: { claimGate: async () => (await parked.at(), undefined) } })],
   ["in the read of the runs it could claim, before a claim by memory", (parked) => ({
     runner: { memory: { budgetMib: 1_000_000, weigh: async (runIds) => new Map(runIds.map((runId) => [runId, 1])) } },
     store: (store) => ({ ...store, runs: { ...store.runs, claimable: async (options) => (await parked.at(), store.runs.claimable(options)) } }),
+  })],
+  // Sent already: the batch claim's call was made, and its write waits (behind the store's lock, say) while the process is
+  // held and the deadline fires late; it lands after the run's lease ran out.
+  ["in its batch claim, already sent to the store", (parked) => ({
+    store: (store) => ({ ...store, runs: { ...store.runs, claimMany: async (runner, k, options) => (await parked.at(), store.runs.claimMany(runner, k, options)) } }),
   })],
 ];
 
