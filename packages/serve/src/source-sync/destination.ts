@@ -210,8 +210,6 @@ export function sourcePolicy(snapshot: SourceSnapshot, boxes: readonly BoxOffer[
   const policy = snapshot.configuration.permissions, evidence = snapshot.configuration.native_tools;
   const block = () => refused("policy_mapping", "This source permission policy needs a supported AgentRun equivalent before Move.", "configuration.permissions");
   if (!evidence?.complete) return refused("native_tool_closure", "Sync complete native tool requirements before Move.", "configuration.native_tools");
-  if (external.some(name => addedDenied(snapshot, name))) return refused("tool_selection",
-    "The original source policy denies a destination tool.", "configuration.permissions.disallowedTools");
   const capabilities = new Set(evidence.capabilities), tools = new Set<string>();
   const missing = (name: string) => refused("native_capability", `The source capability ${JSON.stringify(name)} needs a verified equivalent on this agent's destination harness.`, "configuration.native_tools");
   for (const capability of capabilities) {
@@ -405,7 +403,13 @@ export function destinationPreparation(store: Store, agentId: string, options: {
       source.credentials.forEach(name => authenticated.add(name));
       return { source, tools: names, mcpGuards: [{ name: row.name, url: row.url, auth: row.auth, credentialChangedAt: row.credentialChangedAt, tools: row.tools, sealed: row.sealed }], guards: [{ key, fields: { requirement: binding.requirement, server: binding.server, stamp: binding.stamp, ...(binding.pending ? { pending: binding.pending } : {}) } }, ...(binding.owner ? [binding.owner] : [])] };
     },
-    additions: () => repositoryAddition(store, agentId),
+    additions: async snapshot => {
+      const addition = await repositoryAddition(store, agentId);
+      if ("blockers" in addition) return addition;
+      if (addition.tools.some(name => addedDenied(snapshot, name))) return refused("tool_selection",
+        "The original source policy denies a destination tool.", "configuration.permissions.disallowedTools");
+      return addition;
+    },
     policy: async (snapshot, external) => {
       let execution: Awaited<ReturnType<typeof options.projectExecution>>;
       try { execution = await options.projectExecution(); }
