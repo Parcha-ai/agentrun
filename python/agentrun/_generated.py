@@ -3797,7 +3797,7 @@ class PersonAction(TypedDict):
 
 
 class RunErrorDetails(TypedDict):
-    reason: Literal["server_lost_at_launch", "server_lost_at_setup"]
+    reason: Literal["server_lost_at_launch", "server_lost_at_setup", "capacity", "output_limit"]
 
 
 class _RunSummaryLearningRequired(TypedDict):
