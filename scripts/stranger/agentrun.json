@@ -1,0 +1,49 @@
+{
+  "package": "@parcha/agentrun",
+  "install": [
+    "computer",
+    "decisions",
+    "dsl",
+    "run-adapters-acp",
+    "run-adapters-claude-agent",
+    "run-adapters-codex",
+    "import",
+    "jev",
+    "run-adapters",
+    "serve",
+    "web",
+    "pi-browser",
+    "agentrun"
+  ],
+  "companions": [
+    "@parcha/agentrun-computer",
+    "@parcha/agentrun-decisions",
+    "@parcha/agentrun-dsl",
+    "@parcha/agentrun-harness-acp",
+    "@parcha/agentrun-harness-claude",
+    "@parcha/agentrun-harness-codex",
+    "@parcha/agentrun-import",
+    "@parcha/agentrun-jev",
+    "@parcha/agentrun-kernel",
+    "@parcha/agentrun-serve",
+    "@parcha/agentrun-web",
+    "@parcha/pi-browser"
+  ],
+  "files": [
+    {
+      "name": "check-agentrun.mjs",
+      "readme": "packages/agentrun/README.md",
+      "heading": "Check the installation without credentials",
+      "fence": "js"
+    }
+  ],
+  "command": [
+    "node",
+    "check-agentrun.mjs"
+  ],
+  "expect": {
+    "exitCode": 0,
+    "pattern": "^(?<![\\s\\S])AgentRun CLI help and deployment commands passed\\. No server was contacted\\.\\r?\\n?(?![\\s\\S])"
+  },
+  "timeoutMs": 60000
+}
