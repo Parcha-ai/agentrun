@@ -51,7 +51,7 @@ import { API_ONLY_ROUTES, WORKSPACE_ROUTES, apiOnlyMcpPreview, apiOnlyMcpSave, a
 import { triggersInWorkspace } from "./trigger-scope.js";
 import { inWorkspace, outOfScope, outsideWorkspace, scopedSettings, scopedSlot, slotPath, WORKSPACE, WORKSPACE_HEADER, WORKSPACE_NAME, WORKSPACE_NO_GITHUB, WORKSPACE_TOKENS_ENV, workspaceNow, workspaceTokensFrom } from "./workspace-scope.js";
 import { mcpRowKey, mcpRowWorkspace, mcpView, requestNames } from "./mcp-workspace.js";
-import { API_ONLY_ENV, API_ONLY_MCP_ORIGINS_ENV, apiOnlyMcpOriginsFrom, HOST_APPROVALS_ENV, RUN_KEYS_ENV } from "./env-switch.js";
+import { API_ONLY_ENV, API_ONLY_MCP_ORIGINS_ENV, apiOnlyMcpOriginsFrom, HOST_APPROVALS_ENV, RUN_KEYS_ENV, switchFrom } from "./env-switch.js";
 import { pricesInForce } from "./prices.js";
 import { composioOutsideNamespaceServers, holdApiOnlyMcpOrigins, offApiOnlyMcpOrigins, offApiOnlyMcpServers } from "./mcp-api-only-origins.js";
 import { declaredKeys, keysOwed, keysOwedRefusal, type RunKeys, runKeysOf, runKeysTriggerSkipped, undeclaredKeys, withCarried } from "./run-keys.js";
@@ -657,6 +657,8 @@ const FAUX_SWITCHES = [["fauxBrowser", FAUX_BROWSER_ENV], ["fauxWeb", FAUX_WEB_E
 export function fauxEnvOf(options: ServeOptions): NodeJS.ProcessEnv {
   // The owner's harness modules too (not a test switch): a run's process reads the same table as the server.
   const env: NodeJS.ProcessEnv = { ...harnessModulesEnv(options.harnessModules ?? [], options.data), ...harnessRecipesEnv(options.harnessRecipes ?? [], options.data, { signIn: options.harnessSignIn === true }), ...(options.harnessTable ? { [HARNESS_TABLE_ENV]: resolve(options.harnessTable) } : {}) };
+  // The beside-runner takes the server's explicit native-credential decision, including when it overrides its shell.
+  env[HOST_HARNESS_CREDENTIALS_ENV] = options.hostHarnessCredentials === true ? "1" : "0";
   if (!options.faux) return env;
   env[FAUX_ENV] = resolve(options.faux);
   for (const [option, name] of FAUX_SWITCHES) if (options[option]) env[name] = resolve(options[option]);
@@ -1180,7 +1182,7 @@ type SwitchedOn = { apiOnly?: boolean; hostApprovals?: boolean; hostHarnessCrede
 const switchedOnBy = (env: NodeJS.ProcessEnv, options: { mcpLoopback?: boolean; webhookPrivateTargets?: boolean } = {}): SwitchedOn => ({
   apiOnly: env.AGENTRUN_API_ONLY === "1",
   hostApprovals: ["1", "true"].includes(env[HOST_APPROVALS_ENV]?.trim().toLowerCase() ?? "") && (env.AGENTRUN_API_ONLY === "1" || env.AGENTRUN_ACCOUNTS === "0"),
-  hostHarnessCredentials: env[HOST_HARNESS_CREDENTIALS_ENV] === "1" && env.AGENTRUN_ACCOUNTS === "0",
+  hostHarnessCredentials: switchFrom(HOST_HARNESS_CREDENTIALS_ENV, env) && env.AGENTRUN_ACCOUNTS === "0",
   mcpLoopback: options.mcpLoopback ?? env[MCP_ALLOW_LOOPBACK_ENV] === "1",
   webhookPrivateTargets: options.webhookPrivateTargets ?? env[WEBHOOK_PRIVATE_TARGETS_ENV] === "1",
 });

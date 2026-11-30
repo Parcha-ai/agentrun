@@ -1,7 +1,7 @@
 import {CLI_LEARNING_BINDING,CLI_LEARNING_RUN,CLI_LEARNING_PATHS} from "./cli-learning/schema.js";
 import { OBSERVATION_PATHS } from './observation/schema.js';
 import { SDK_BINDING, SDK_PATHS, SDK_RUN } from "./sdk/schema.js";
-import { NATIVE_BINDING, NATIVE_RUN, NATIVE_PATHS } from "./native/schema.js";
+import { NATIVE_BINDING, NATIVE_RUN, NATIVE_PATHS, HARNESS_CREDENTIAL_REFERENCE } from "./native/schema.js";
 import { SOURCE_RUNTIMES } from "./native/runtimes.js";
 import { SOURCE_NATIVE_EXCLUSIONS } from "./native/source-snapshot-types.js";
 // The OpenAPI document this server serves at GET /v2/openapi.json: the agentrun.v2/0 contract as vendored in
@@ -4342,6 +4342,7 @@ const FIELD_EXTENSIONS: Record<string, Record<string, Json>> = {
     free_model_requests: { type: "integer", minimum: 1, description: "The most requests on free models a run makes: a free model's catalog price is all zeros, so a dollar cap cannot stop it. AGENTRUN_FREE_MODEL_REQUESTS, else 60. The request after that many is not sent, and the run ends `failed`, its error `spend_cap_reached` with `limit` `requests`: \"Not sent: this run reached its 60-request limit for free models.\" (the number is this one). Every free model's request counts, the run's own, its subagents', its side calls and any cut by a crash, capped or not; a paid request, a paid tool call and a workflow decision never do. ChatGPT-plan requests don't count.", "x-agentrun-serve": "freerequests/1" },
   },
   MessageCreate: {
+    harness_credential: { ...HARNESS_CREDENTIAL_REFERENCE, description: "The exact current native provider binding and, for a shared account, its generation. Required for a delegated native follow-up; carries no provider key.", "x-agentrun-serve": "native/1" },
     // messagesaid/1: the person's own words beside a host's text, for learning.
     said: { type: "string", minLength: 1, maxLength: SAID_MAX, pattern: "\\S", description: `The person's own words, when \`content\` is a host's text around them (a preamble, an earlier report, turn instructions): what the run's learning keeps of this message (the one line it appends to the agent's corrections.md, and the follow-up in its compile turn's traces), in place of \`content\`. The model gets \`content\` only, never \`said\`; \`said\` need not appear inside it. Absent, learning keeps \`content\`, as before, or nothing with \`learn: false\`. 422 \`input_invalid\` at \`said\`, nothing written: reason \`wrong_type\` when it is not a string, \`empty\` when it is empty after trimming, \`too_long\` past ${SAID_MAX} characters, counted in Unicode code points (an emoji is one). Text shaped like a secret is not refused here: the learning's checks refuse its line, as any correction's. Offered where \`features.messages.said\` is true.`, "x-agentrun-serve": "messagesaid/1" },
     // messagelearn/1: a message the run's learning keeps nothing of, for a host that cannot send said.
@@ -4391,6 +4392,7 @@ const FIELD_EXTENSIONS: Record<string, Record<string, Json>> = {
     },
   },
   RunCreate: {
+    harness_credential: { ...HARNESS_CREDENTIAL_REFERENCE, description: "The exact current native provider binding and, for a shared account, its generation. Required for a delegated native run; carries no provider key.", "x-agentrun-serve": "native/1" },
     model_key: RUN_MODEL_KEY,
     keys: RUN_TOOL_KEYS,
     mcp_auth: { ...MCP_RUN_AUTH, description: `${MCP_RUN_AUTH.description as string} Each names a saved MCP server that takes that shape: headers for one whose \`auth.type\` is per_run, a binding for a per-run Composio server (422 at \`mcp_auth.<server>\` otherwise, and at the binding's field for a malformed user or account, no run made). Sealed into the run's launch for its life, read at each claim, and erased by the write that ends it; never in its saved body, its timeline, its view or an Idempotency-Key's fingerprint (a retry with a new credential answers the first request's run).` },

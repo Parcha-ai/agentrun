@@ -275,16 +275,8 @@ Create or rotate one sealed shared account generation without granting agents or
 
 Route: `PUT /native-provider/accounts/{account_id}`.
 
-- `--workspace-id STRING` (string, required)
-- `--runtime cursor|antigravity` (string, one of these, required)
-- `--expected-generation INTEGER` (integer, required)
-- `--request-id STRING` (string, required)
-- `--label STRING` (string, required)
-- `--key STRING` (string, required)
-- `--body JSON|@FILE|-` (application/json, required): The whole body: inline, from a file or from stdin. The flags above win over a JSON body's fields.
+- `--body JSON|@FILE|-` (application/json, required): The body, from stdin (-) or a file only: it holds a secret.
 - `--body-type TYPE` (string): The body's type, one of application/json; any other than JSON is sent as given.
-
-Built from flags alone, the body also has: `accept_external_provider_billing` `true`.
 
 ### `agentrun agents set-source-harness-credential AGENT_ID`
 
@@ -292,16 +284,8 @@ Save a write-only native key with separate provider billing consent; does not ve
 
 Route: `PUT /agents/{agent_id}/source/harness-credential`.
 
-- `--snapshot STRING` (string, required)
-- `--revision STRING` (string, required)
-- `--expected-binding-id STRING` (string, required)
-- `--expected-generation INTEGER` (integer, required)
-- `--request-id STRING` (string, required)
-- `--key STRING` (string, required)
-- `--body JSON|@FILE|-` (application/json, required): The whole body: inline, from a file or from stdin. The flags above win over a JSON body's fields.
+- `--body JSON|@FILE|-` (application/json, required): The body, from stdin (-) or a file only: it holds a secret.
 - `--body-type TYPE` (string): The body's type, one of application/json; any other than JSON is sent as given.
-
-Built from flags alone, the body also has: `accept_external_provider_billing` `true`.
 
 ### `agentrun agents set-source-sync AGENT_ID`
 
