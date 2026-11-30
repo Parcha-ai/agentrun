@@ -215,6 +215,8 @@ async function paneRun(t, { idleMs = 60_000 } = {}) {
   const gw = createServer(async (req, res) => {
     let body = "";
     for await (const chunk of req) body += chunk;
+    // Only the Responses requests count: something else on the machine may probe a new loopback port.
+    if (req.method !== "POST" || !req.url.endsWith("/responses")) return void res.writeHead(404).end();
     requests.push(`${req.method} ${req.url} ${body.length}`);
     const events = [
       { type: "response.created", response: { id: "r1", object: "response", status: "in_progress" } },
