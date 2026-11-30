@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+## 0.1.0-beta.75 (2026-11-30)
+
+- `@parcha/agentrun-harness-acp` no longer exports `STATE_BUDGET` or `stateBudgetPassed`; only its own tests read them. `FrameTooLarge` is a plain named `RangeError`: its message still names the size and the limit, and it no longer carries them as `bytes` and `limit` fields. <!-- changes/b33-state-mirror-cleanup.md -->
+
 ## 0.1.0-beta.70 (2026-11-29)
 
 - A run whose model provider takes a request and then sends nothing now ends failed, in words that name the stall, rather than staying working. Before, the session's model proxy waited on the transport. Node's fetch cut such a request after 5 minutes as "terminated", and every harness asked again. pi wrote a "Model request failed: terminated" row each time and retried up to 8 times. Codex retried with no row at all. claude-agent and goose each waited out two silent requests and then parked on a spend-cap refusal ("Waiting for you to raise the cap"), never naming the stall. pi's and Codex's runs showed working until they were cancelled. <!-- changes/model-stall-bound.md -->
