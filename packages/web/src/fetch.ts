@@ -3,7 +3,7 @@
 import type { FoundPage } from "./decide/fetch.js";
 import { unmetered } from "./fees.js";
 import type { Guard, GuardOptions } from "./guard.js";
-import { askedUrl, clip, HTML_READ_CHARS, PAGE_READ_MAX_CHARS, type Page, type Part, partOfRead, type Read, TIMEOUT_MS, type Unread, URL_MAX, withoutCredentials, withoutUserinfo } from "./page.js";
+import { askedUrl, clip, HTML_READ_CHARS, PAGE_MAX_BYTES, PAGE_READ_MAX_CHARS, type Page, type Part, partOfRead, type Read, TIMEOUT_MS, type Unread, URL_MAX, withoutCredentials, withoutUserinfo } from "./page.js";
 import { HELD_CODE, holdingWords, type Reader, type ReadOptions } from "./provider.js";
 import { AHEAD, type AheadProvider, type FetchProvider, providerName, providerOf } from "./providers/registry.js";
 import { type Failure, failure, type Limit, type Try } from "./search.js";
@@ -243,17 +243,35 @@ export async function webFetch(url: unknown, { offset, maxChars, ...options }: W
 /** What the part no part follows says of a page whose HTML readPage cut before it was read (html_chars). */
 const CUT_LINE = `The page was cut at ${HTML_READ_CHARS.toLocaleString("en-US")} characters of HTML before reading; the rest wasn't read.`;
 
+/** What the part no part follows says of a page whose body ran past the bytes the direct fetch reads (cut_bytes). */
+const BYTES_LINE = `The page is longer than the ${PAGE_MAX_BYTES / (1024 * 1024)} MiB web_fetch reads, so its text here is only the start; the rest wasn't read.`;
+/** Whether some of `page` is out of web_fetch's reach, as this part shows it: its body or its HTML cut before it was
+ *  read, its text past PAGE_READ_MAX_CHARS (the last part reached says so; any part, where the whole length is known). */
+const outOfReach = (page: Page): boolean => page.cut_bytes !== undefined || page.html_chars !== undefined || page.beyond_read === true || (page.original_chars ?? 0) > PAGE_READ_MAX_CHARS;
+
 /** Where a part of a page is in it, for the model: which characters of how many, and the call that reads on; the end of
  *  the page, or where it was cut before it was read; or that the offset is past it. Nothing for a page read whole, or
- *  one that was not read. */
-function partLine(page: Page, name: string): string | undefined {
+ *  one that was not read. Of a page some of which web_fetch can't reach, it says so on every part that shows it, and
+ *  names `save` (a tool that keeps a URL whole as a file) where one is given. */
+function partLine(page: Page, name: string, save?: string): string | undefined {
+  const line = placeLine(page, name);
+  if (line === undefined || !save || !outOfReach(page)) return line;
+  return `${line} To keep the whole page, save it as a file with ${save} (its url, and a path whose extension names its type, such as page.txt or page.html), then read that file.`;
+}
+
+/** partLine's place, before any word of `save`. */
+function placeLine(page: Page, name: string): string | undefined {
   if (!page.ok || page.chars === undefined) return undefined;
   const start = page.offset ?? 0;
   const end = start + page.chars;
-  if (page.truncated) return `Characters ${start}-${end} of ${page.original_chars ?? "a longer page"}: call ${name} again with offset=${page.next_offset ?? end} for the rest.`;
+  if (page.truncated) {
+    const reach = (page.original_chars ?? 0) > PAGE_READ_MAX_CHARS ? ` (web_fetch reads only its first ${PAGE_READ_MAX_CHARS.toLocaleString("en-US")})` : "";
+    return `Characters ${start}-${end} of ${page.original_chars ?? "a longer page"}${reach}: call ${name} again with offset=${page.next_offset ?? end} for the rest.`;
+  }
   // No part follows, and the page was cut before it was read: its text ends at the cut, not at the page's end.
   if (page.html_chars !== undefined) return CUT_LINE;
   if (page.beyond_read) return `Characters ${start}-${end}${page.original_chars === undefined ? "" : ` of ${page.original_chars}`}: the page goes on, but web_fetch reads only a page's first ${PAGE_READ_MAX_CHARS.toLocaleString("en-US")} characters.`;
+  if (page.cut_bytes !== undefined) return BYTES_LINE;
   if (page.original_chars === undefined) return undefined;
   if (page.chars === 0) return `Nothing at offset=${start}: the page has ${page.original_chars} characters.`;
   return `Characters ${start}-${end} of ${page.original_chars}: the end of the page.`;
@@ -267,14 +285,15 @@ function cameBy(page: { ok: boolean; via?: unknown }): string {
 }
 
 /** A page as the tool `name` answers the model: its JSON, then a line for each provider ahead that gave none saying why
- *  and what gave the page instead, and one saying where this part is in the page when it is not all of it. */
-export function webFetchText(page: WebPage | Page | FoundPage, name: string = "web_fetch"): string {
+ *  and what gave the page instead, and one saying where this part is in the page when it is not all of it: of a page
+ *  some of which web_fetch can't reach, naming `save`, a tool the run has that keeps a URL whole as a file, where given. */
+export function webFetchText(page: WebPage | Page | FoundPage, name: string = "web_fetch", save?: string): string {
   const lines = [JSON.stringify(page)];
   const came = cameBy(page as { ok: boolean; via?: unknown });
   for (const [id, why] of Object.entries(missesOf(page))) {
     if (why) lines.push(`${providerName(id)} gave no page (${why}); ${came}.`);
   }
-  const where = "found" in page ? undefined : partLine(page, name);
+  const where = "found" in page ? undefined : partLine(page, name, save);
   if (where) lines.push(where);
   return lines.join("\n");
 }

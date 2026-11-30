@@ -36,6 +36,7 @@ import { DECISION_PROVIDER_KEYS, loadToolSettings, recheckPlane, TOOL_PLANE_ENV 
 import { readApprovers } from "../server-approvers.js";
 import { ASK_TOOL, askPerson, cutAnswer, type EmailFake, type ToolEntry, type ToolHost, toolOf, webAnswerCut } from "../tools.js";
 import type { SaveSlots } from "../web-save.js";
+import { WEB_SAVE_TOOL } from "../web-save-path.js";
 import type { WebFake } from "../web-fake.js";
 import { type HostToolCtx, hostToolOf, RUNS_ONCE } from "../host-tools.js";
 import { WEB_FETCH_TOOL } from "../web-fetch.js";
@@ -1491,7 +1492,8 @@ export async function webHostTools(host: ToolHost, granted: readonly string[], c
   for (const name of granted.filter(isWebHostTool)) {
     const entry = toolOf(name);
     if (!entry) continue;
-    const binding = await entry.bind(host);
+    // web_fetch names web_save on a page it can't read whole, where the run has it.
+    const binding = await entry.bind(name === WEB_FETCH_TOOL && granted.includes(WEB_SAVE_TOOL) ? { ...host, saves: WEB_SAVE_TOOL } : host);
     for (const registration of binding.tools) {
       const tool = hostToolOf(name, registration, ctx);
       if (tool) tools.push(tool);
