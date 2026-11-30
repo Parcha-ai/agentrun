@@ -9,6 +9,10 @@ import { test } from "node:test";
 import { BACKGROUND_CONTEXT } from "@earendil-works/chord/context";
 import { commitWrites } from "@earendil-works/pi-durable/testing";
 import { agentWithRevision, storeOn } from "./store-helpers.mjs";
+import { mkdtemp, rm } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { FAUX, startServe } from "./support.mjs";
 
 const { createLister, KEYS_SETTING } = await import("../dist/run-listing.js");
 const { withSecrets } = await import("../dist/secrets.js");
@@ -108,4 +112,46 @@ test("a key moved to another name, or from the server's own to a saved one, its 
   assert.equal(await start(t, store, deps(savedUnder(second), [value])), 3, "the same value saved under another name: each failed run's");
   process.env[second] = value;
   assert.equal(await start(t, store, deps(withSecrets({ PATH: "/usr/bin" }, "all", () => undefined), [value])), 3, "the same value under the same name, now the server's own: each failed run's");
+});
+
+test("each start says once whether it relisted the failed runs' listings and how many rows it marked: a boolean and a count, no value", { timeout: 120_000 }, async (t) => {
+  const { store } = await storeOn(t);
+  await seed(store, { failed: 6, ended: 3 });
+  const env = { AGENTRUN_TEST_SETTING: "one" };
+  const told = async (d) => {
+    const seen = [];
+    const lister = createLister(store, () => d, { idleMs: Infinity, relisted: (fields) => seen.push(fields) });
+    t.after(() => lister.stop());
+    await lister.settled();
+    await lister.settled();
+    await lister.stop();
+    return seen;
+  };
+  assert.deepEqual(await told(deps(env)), [{ keyed: true, marked: 0 }], "the first start keeps no row yet: it relists, and no listing is built to mark");
+  assert.deepEqual(await told(deps(env)), [{ keyed: false, marked: 0 }], "a restart where nothing moved relists none");
+  assert.deepEqual(await told(deps({ ...env, AGENTRUN_TEST_SETTING: "two" })), [{ keyed: true, marked: 6 }], "a moved environment marks each failed run's row");
+  assert.deepEqual(await told({ ...deps(env), sealKey: undefined }), [{ keyed: true, marked: 6 }], "a server with no seal key relists at every start");
+});
+
+test("the server logs the start's relist as run_listing_relist with keyed and marked alone; a restart that moved nothing logs keyed=false", { timeout: 120_000 }, async (t) => {
+  const dir = await mkdtemp(join(process.env.TMPDIR ?? tmpdir(), "agentrun-relist-log-"));
+  t.after(() => rm(dir, { recursive: true, force: true }));
+  const data = join(dir, "agents");
+  const started = async () => {
+    const lines = [];
+    const server = await startServe({ data, port: 0, faux: FAUX, log: (line) => lines.push(line) });
+    try {
+      await server.listingSettled();
+    } finally {
+      await server.close();
+    }
+    return lines.filter((line) => line.includes("event=run_listing_relist"));
+  };
+  const fieldsOf = (line) => line.split(" ").filter((part) => !part.startsWith("at=")).sort();
+  const first = await started();
+  assert.equal(first.length, 1, "one line per start");
+  assert.deepEqual(fieldsOf(first[0]), ["event=run_listing_relist", "keyed=true", "marked=0"]);
+  const again = await started();
+  assert.equal(again.length, 1);
+  assert.deepEqual(fieldsOf(again[0]), ["event=run_listing_relist", "keyed=false", "marked=0"]);
 });
