@@ -35,6 +35,7 @@ import { droppedWords, mcpGrantNameProblem, mcpToolName } from "./tool-names.js"
 import { type McpCredential, type McpCredentialMark, type Mcp, type McpOauth, type McpOwnersMark, type McpServerRow, type Settings, type Store } from "./store/index.js";
 import { isObject, unknownFields } from "./validate.js";
 import { MCP_ALLOW_LOOPBACK_ENV, restartToAllow } from "./start-switches.js";
+import { mcpEndpointFingerprint } from "./seal-key.js";
 
 /** Stamped on each account row checkAccount writes: the row was read for the server's Composio user alone. A row without
  *  it predates that filter and is never shown. */
@@ -984,6 +985,7 @@ export class McpServersOverStore {
       name,
       // Its origin, the path and query held as a secret (shownUrl): the whole URL is only ever sent to the server itself.
       url: shownUrl(row.url),
+      endpoint_fingerprint: mcpEndpointFingerprint(this.sealKey, row),
       // Where its tools come from and the toolkit they are: what a template's MCP needs are matched on at apply.
       source,
       toolkit,
@@ -1006,6 +1008,7 @@ export class McpServersOverStore {
       secret: secretOf(row, keyEnv),
       // A Composio server's account as its last refresh read it: connected or not, and each connected one's label.
       ...(account ? { composio_account: account } : {}),
+      ...(made?.per_run && row.auth === "headers" ? { composio_per_run: true as const } : {}),
     };
   }
 

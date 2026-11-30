@@ -211,6 +211,7 @@ test("the save keeps no account: no user and no connected account in the stored 
   const url = new URL(row.url);
   assert.deepEqual([url.pathname, url.searchParams.has("user_id"), url.searchParams.has("connected_account_id")], [`/v3/mcp/${s.composio.mcpId}/mcp`, false, false], row.url);
   assert.equal(s.saved.connect_url, undefined, "no connect link");
+  assert.equal((await s.api("GET", "/settings/mcp-servers/mail")).body.composio_per_run, true, "callers can distinguish a per-run account carrier from a saved account");
   assert.equal(s.composio.to("/api/v3/connected_accounts").length + s.composio.to("/api/v3/connected_accounts/link").length, 0, "no account asked for or started at Composio");
   assert.deepEqual(row.auth, "headers", "the install's key stays a sealed header");
 });

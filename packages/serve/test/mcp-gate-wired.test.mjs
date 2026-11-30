@@ -86,7 +86,7 @@ async function callingGateway(t) {
 /** A server for `harness` with the fake MCP server saved, an owner who can answer approvals, and the run's prompt: its
  *  model calls the fake's `tool` (add by default; claude-agent and codex only for another) with `args`, directly or
  *  `via` tools_call (codex; with 21 more read-only tools granted, so it is offered) or a codemode script (claude-agent). */
-async function setup(t, harness, { tool = "add", args = { a: 2, b: 3 }, via } = {}) {
+async function setup(t, harness, { tool = "add", args = { a: 2, b: 3 }, via, hostApprovals = false } = {}) {
   const viaInput = via === "tools_call" ? { name: `mcp__fake__${tool}`, args } : via === "codemode" ? { script: `return await tools.mcp__fake__${tool}(${JSON.stringify(args)});` } : args;
   withEnv(t, { AGENTRUN_SEAL_KEY: randomBytes(32).toString("base64") });
   let extra;
@@ -143,7 +143,7 @@ async function setup(t, harness, { tool = "add", args = { a: 2, b: 3 }, via } = 
     extra = { harness: "opencode" };
     content = "Add 2 and 3 with the add tool.";
   }
-  const server = await serveOf(t, { faux: undefined, accounts: true, openSetup: true });
+  const server = await serveOf(t, { faux: undefined, accounts: !hostApprovals, hostApprovals, openSetup: !hostApprovals });
   const fake = await startFakeMcp({ token: TOKEN });
   t.after(() => fake.close());
   // tools_call is offered only past 20 catalog tools (#2759): 21 read-only ones beside the tool called, all granted.
@@ -153,7 +153,7 @@ async function setup(t, harness, { tool = "add", args = { a: 2, b: 3 }, via } = 
   assert.equal(saved.status, 200, JSON.stringify(saved.body));
   // The owner's session the test client holds (its one owner on this server), as the console sends an answer.
   const { cookie, origin } = await clientOwnerSession(server);
-  const answered = (runId, approvalId, body) => call(server.port, { method: "POST", path: `/v2/runs/${runId}/approvals/${encodeURIComponent(approvalId)}`, headers: { ...json, cookie, origin }, body });
+  const answered = (runId, approvalId, body) => call(server.port, { method: "POST", path: `/v2/runs/${runId}/approvals/${encodeURIComponent(approvalId)}`, headers: { ...json, ...(hostApprovals ? { authorization: `Bearer ${server.token}` } : { cookie, origin }) }, body });
   const answer = async (runId, approvalId, body) => (await answered(runId, approvalId, body)).status;
   const run = async (id) => {
     const made = await whenFree(() => server.api("POST", "/agents", agent(id, { tools: [`mcp:fake/${tool}`, ...idle.map((name) => `mcp:fake/${name}`)], ...extra })));
@@ -248,8 +248,8 @@ for (const harness of HARNESSES) {
   });
 
   // A destructive tool on a CLI harness (opencode's scripted model calls add alone; pi's row is mcp-allow-reads.test.mjs's).
-  if (harness !== "opencode") test(`${harness}: a destructive MCP tool (its pin's mark) parks with pending.destructive, an allow without confirm_destructive is 422 and sends nothing, and a confirmed allow runs it once`, { timeout: 240_000 }, async (t) => {
-    const { api, fake, answer, answered, run } = await setup(t, harness, { tool: "delete_thing", args: { id: "x1" } });
+  if (harness !== "opencode") for (const hostApprovals of [false, true]) test(`${harness} (${hostApprovals ? "delegated host" : "owner"}): a destructive MCP tool (its pin's mark) parks with pending.destructive, an allow without confirm_destructive is 422 and sends nothing, and a confirmed allow runs it once`, { timeout: 240_000 }, async (t) => {
+    const { api, fake, answer, answered, run } = await setup(t, harness, { tool: "delete_thing", args: { id: "x1" }, hostApprovals });
     // allow_reads lifts no destructive tool: it still asks.
     assert.equal((await api("PUT", "/settings/tools", { "mcp:fake/*": { allow_reads: true } })).status, 200);
     const runId = await run(`destructive-${harness}`);

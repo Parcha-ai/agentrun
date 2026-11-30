@@ -29,6 +29,18 @@ test("a given AGENTRUN_SEAL_KEY is the key; nothing is written", async (t) => {
   assert.throws(() => mod.ensureSealKey("not-base64-32", { dataDir: home }), mod.SealKeyRefused, "a key that isn't 32 bytes in base64 is refused");
 });
 
+test("MCP endpoint fingerprints distinguish names, same-origin routes and seal keys without revealing the URL", async () => {
+  const { mcpEndpointFingerprint } = await sealKey();
+  const key = Buffer.alloc(32, 1), row = { name: 'docs', url: 'https://tools.example.invalid/routes/private-path?revision=1' };
+  const fingerprint = mcpEndpointFingerprint(key, row);
+  assert.match(fingerprint, /^[A-Za-z0-9_-]{43}$/);
+  assert.equal(mcpEndpointFingerprint(key, { ...row }), fingerprint);
+  for (const changed of [{ ...row, name: 'other' }, { ...row, url: row.url.replace('private-path', 'different-path') }, { ...row, url: row.url.replace('revision=1', 'revision=2') }])
+    assert.notEqual(mcpEndpointFingerprint(key, changed), fingerprint);
+  assert.notEqual(mcpEndpointFingerprint(Buffer.alloc(32, 2), row), fingerprint, 'a URL guess alone cannot reproduce the commitment');
+  assert.equal(fingerprint.includes('private-path'), false);
+});
+
 test("with none given: made in the data directory at the first start, 0600 in a 0700 directory, path only; the same key read at the next", async (t) => {
   const mod = await sealKey();
   assert.ok(mod, "seal-key.js exists");

@@ -63,6 +63,7 @@ __all__ = [
     "CancelResult",
     "CancelRunResponse",
     "Capabilities",
+    "CapabilitiesApprovals",
     "CapabilitiesHarnessesItem",
     "CapabilitiesHarnessesItemFreeModelsItem",
     "CapabilitiesHarnessesItemPromises",
@@ -6758,6 +6759,7 @@ class SaveComposioServerResponse(_SaveComposioServerResponseRequired, total=Fals
 class _SaveComposioServerResponseServerRequired(TypedDict):
     name: str
     url: str
+    endpoint_fingerprint: str
     source: Literal["composio", "github", "url"]
     toolkit: str | None
     auth: SaveComposioServerResponseServerAuth
@@ -6775,6 +6777,7 @@ class SaveComposioServerResponseServer(_SaveComposioServerResponseServerRequired
     prices: dict[str, float]
     not_metered: list[str]
     secret: SecretMeta
+    composio_per_run: Literal[True]
     composio_account: SaveComposioServerResponseServerComposioAccount
 
 
@@ -7349,6 +7352,7 @@ class DeleteMcpServerResponseComposio(TypedDict):
 class _GetMcpServerResponseRequired(TypedDict):
     name: str
     url: str
+    endpoint_fingerprint: str
     source: Literal["composio", "github", "url"]
     toolkit: str | None
     auth: GetMcpServerResponseAuth
@@ -7366,6 +7370,7 @@ class GetMcpServerResponse(_GetMcpServerResponseRequired, total=False):
     prices: dict[str, float]
     not_metered: list[str]
     secret: SecretMeta
+    composio_per_run: Literal[True]
     composio_account: GetMcpServerResponseComposioAccount
 
 
@@ -7426,6 +7431,7 @@ class ListMcpServersResponse(TypedDict):
 class _ListMcpServersResponseServersItemRequired(TypedDict):
     name: str
     url: str
+    endpoint_fingerprint: str
     source: Literal["composio", "github", "url"]
     toolkit: str | None
     auth: ListMcpServersResponseServersItemAuth
@@ -7443,6 +7449,7 @@ class ListMcpServersResponseServersItem(_ListMcpServersResponseServersItemRequir
     prices: dict[str, float]
     not_metered: list[str]
     secret: SecretMeta
+    composio_per_run: Literal[True]
     composio_account: ListMcpServersResponseServersItemComposioAccount
 
 
@@ -7570,6 +7577,7 @@ class RefreshMcpServerResponse(TypedDict):
 class _RefreshMcpServerResponseServerRequired(TypedDict):
     name: str
     url: str
+    endpoint_fingerprint: str
     source: Literal["composio", "github", "url"]
     toolkit: str | None
     auth: RefreshMcpServerResponseServerAuth
@@ -7587,6 +7595,7 @@ class RefreshMcpServerResponseServer(_RefreshMcpServerResponseServerRequired, to
     prices: dict[str, float]
     not_metered: list[str]
     secret: SecretMeta
+    composio_per_run: Literal[True]
     composio_account: RefreshMcpServerResponseServerComposioAccount
 
 
@@ -7662,6 +7671,7 @@ class SaveMcpServerBodyAuth(_SaveMcpServerBodyAuthRequired, total=False):
 class _SaveMcpServerResponseRequired(TypedDict):
     name: str
     url: str
+    endpoint_fingerprint: str
     source: Literal["composio", "github", "url"]
     toolkit: str | None
     auth: SaveMcpServerResponseAuth
@@ -7679,6 +7689,7 @@ class SaveMcpServerResponse(_SaveMcpServerResponseRequired, total=False):
     prices: dict[str, float]
     not_metered: list[str]
     secret: SecretMeta
+    composio_per_run: Literal[True]
     composio_account: SaveMcpServerResponseComposioAccount
     composio: SaveMcpServerResponseComposio
 
@@ -8979,6 +8990,7 @@ class _CapabilitiesRequired(TypedDict):
 
 
 class Capabilities(_CapabilitiesRequired, total=False):
+    approvals: CapabilitiesApprovals
     store_schema: CapabilitiesStoreSchema
     workflows: CapabilitiesWorkflows
     links: CapabilitiesLinks
@@ -9232,6 +9244,10 @@ class LimitsMaxCostUsd(TypedDict):
 
 
 Usd: TypeAlias = "float"
+
+
+class CapabilitiesApprovals(TypedDict):
+    delegated: bool
 
 
 class CapabilitiesLearningModel(TypedDict):

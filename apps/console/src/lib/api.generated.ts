@@ -151,6 +151,9 @@ export interface components {
     features: components["Features"];
     regions: components["Region"][];
     limits: components["Limits"];
+    approvals?: {
+      delegated: boolean;
+    };
     learning_model: {
       location: "server" | "native";
       ready: boolean;
@@ -3283,6 +3286,7 @@ export interface operations {
     answer: {
       name: string;
       url: string;
+      endpoint_fingerprint: string;
       source: "composio" | "github" | "url";
       toolkit: string | null;
       auth: {
@@ -3323,6 +3327,7 @@ export interface operations {
       listed_at: string;
       updated_at: string;
       secret?: components["SecretMeta"];
+      composio_per_run?: true;
       composio_account?: {
         state: "connected" | "pending" | "expired" | "none" | "unknown";
         labels?: string[];
@@ -5507,6 +5512,7 @@ export interface operations {
       servers: {
         name: string;
         url: string;
+        endpoint_fingerprint: string;
         source: "composio" | "github" | "url";
         toolkit: string | null;
         auth: {
@@ -5547,6 +5553,7 @@ export interface operations {
         listed_at: string;
         updated_at: string;
         secret?: components["SecretMeta"];
+        composio_per_run?: true;
         composio_account?: {
           state: "connected" | "pending" | "expired" | "none" | "unknown";
           labels?: string[];
@@ -6637,6 +6644,7 @@ export interface operations {
       server: {
         name: string;
         url: string;
+        endpoint_fingerprint: string;
         source: "composio" | "github" | "url";
         toolkit: string | null;
         auth: {
@@ -6677,6 +6685,7 @@ export interface operations {
         listed_at: string;
         updated_at: string;
         secret?: components["SecretMeta"];
+        composio_per_run?: true;
         composio_account?: {
           state: "connected" | "pending" | "expired" | "none" | "unknown";
           labels?: string[];
@@ -7029,6 +7038,7 @@ export interface operations {
       server: {
         name: string;
         url: string;
+        endpoint_fingerprint: string;
         source: "composio" | "github" | "url";
         toolkit: string | null;
         auth: {
@@ -7069,6 +7079,7 @@ export interface operations {
         listed_at: string;
         updated_at: string;
         secret?: components["SecretMeta"];
+        composio_per_run?: true;
         composio_account?: {
           state: "connected" | "pending" | "expired" | "none" | "unknown";
           labels?: string[];
@@ -7178,6 +7189,7 @@ export interface operations {
     answer: {
       name: string;
       url: string;
+      endpoint_fingerprint: string;
       source: "composio" | "github" | "url";
       toolkit: string | null;
       auth: {
@@ -7218,6 +7230,7 @@ export interface operations {
       listed_at: string;
       updated_at: string;
       secret?: components["SecretMeta"];
+      composio_per_run?: true;
       composio_account?: {
         state: "connected" | "pending" | "expired" | "none" | "unknown";
         labels?: string[];
