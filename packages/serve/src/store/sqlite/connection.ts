@@ -314,10 +314,16 @@ export class Connection implements SqliteDatabase, StoreConnection {
     });
   }
 
-  /** A lease transaction (TransactionOptions.lease) on the lease connection, within SQLITE_LEASE_DEADLINE_MS of its call. */
+  /** A lease transaction (TransactionOptions.lease) on the lease connection, all of it within SQLITE_LEASE_DEADLINE_MS
+   *  (or its own shorter deadline) of its call: the lease connection's open, the wait for the lock, its statements and
+   *  its commit. An open still not answered then rejects StoreDeadline, nothing written, and lets this connection's queue
+   *  go on; an open that failed sends it to this connection's queue under the same deadline. */
   async #onLease<T>(callback: (transaction: Tx) => Promise<T>, options: TransactionOptions): Promise<T> {
     if (this.#lost) throw this.#lost;
     if (this.#closed) throw new StoreClosed();
+    const deadlineMs = Math.min(options.deadlineMs ?? SQLITE_LEASE_DEADLINE_MS, SQLITE_LEASE_DEADLINE_MS);
+    const until = Date.now() + deadlineMs;
+    const opened = new Error("a store transaction");
     // This connection's queue waits from the call, the lease connection's first open included: a claim queued here after
     // the renew never takes the lock first.
     let settle!: () => void;
@@ -327,14 +333,19 @@ export class Connection implements SqliteDatabase, StoreConnection {
       this.#leasing.delete(leasing);
       settle();
     };
+    let openTimer: NodeJS.Timeout | undefined;
     try {
-      const lease = await this.#leaseConnection();
-      if (!lease || this.#closed) {
-        done();
-        return await this.transaction(callback, { ...options, lease: false });
-      }
-      return await lease.transaction(callback, { ...options, lease: false, fromCall: true, deadlineMs: Math.min(options.deadlineMs ?? SQLITE_LEASE_DEADLINE_MS, SQLITE_LEASE_DEADLINE_MS) });
+      const lease = await Promise.race([
+        this.#leaseConnection(),
+        new Promise<never>((_, reject) => {
+          openTimer = setTimeout(() => reject(holderNamed(new StoreDeadline(deadlineMs, `the store's lease connection was not open ${deadlineMs} ms after the renew was asked, so nothing of it was written`), { opened })), Math.max(0, until - Date.now()));
+        }),
+      ]);
+      const on = lease && !this.#closed ? lease : this;
+      if (on === this) done();
+      return await on.#transaction(callback, { ...options, lease: false, deadlineMs }, until, opened);
     } finally {
+      clearTimeout(openTimer);
       done();
     }
   }
@@ -437,11 +448,14 @@ export class Connection implements SqliteDatabase, StoreConnection {
   transaction<T>(callback: (transaction: Tx) => Promise<T>, options: TransactionOptions = {}): Promise<T> {
     // A renew's (`lease`): on the lease connection, never behind this one's queue; an in-memory database has no second.
     if (options.lease && !this.#isLease && !inMemory(this.#file)) return this.#onLease(callback, options);
-    const { full = false, read = false, deadlineMs = DEFAULT_TRANSACTION_DEADLINE_MS, fromCall = false } = options;
     // `fromCall`: the deadline's end, counted from now (the queue's wait inside it); else counted from the begin.
-    const until = fromCall ? Date.now() + deadlineMs : undefined;
-    // Where it was asked for: a deadline or a busy begin names it (holderNamed).
-    const opened = new Error("a store transaction");
+    return this.#transaction(callback, options, options.fromCall ? Date.now() + (options.deadlineMs ?? DEFAULT_TRANSACTION_DEADLINE_MS) : undefined, new Error("a store transaction"));
+  }
+
+  /** transaction(), its deadline's end `until` given (a lease transaction's, set at its call: #onLease), else counted from
+   *  its begin; `opened`: where it was asked for, which a deadline or a busy begin names (holderNamed). */
+  #transaction<T>(callback: (transaction: Tx) => Promise<T>, options: TransactionOptions, until: number | undefined, opened: Error): Promise<T> {
+    const { full = false, read = false, deadlineMs = DEFAULT_TRANSACTION_DEADLINE_MS } = options;
     // Set when its deadline ran out while it still waited in the queue: its turn then begins nothing.
     let gaveUp = false;
     let started = false;
@@ -525,7 +539,7 @@ export class Connection implements SqliteDatabase, StoreConnection {
         if (started) return;
         gaveUp = true;
         reject(holderNamed(new StoreDeadline(deadlineMs), { opened }));
-      }, deadlineMs);
+      }, Math.max(0, until - Date.now()));
     });
     return Promise.race([run, queuedPast]).finally(() => clearTimeout(waitTimer));
   }
