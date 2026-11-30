@@ -2900,8 +2900,8 @@ const made = await phones.create({ image: "android", lifetimeMs: 10 * 60_000, ne
 ```
 
 `src/phone-harness.ts`, provider id `phone-harness`, rents a temporary cloud Android emulator from the phone harness
-(phone-harness.com). The phone harness bills it at 5 cents a minute from the account's credit. A cloud iPhone (driven by
-the API's control URL) is a later change: `platform: "ios"` is refused in words.
+(phone-harness.com). The phone harness bills it at 5 cents a minute from the account's credit. `platform: "ios"` drives
+one of the account's cloud iPhones instead (below); it is parked: proven on fakes, with no live run on a real iPhone yet.
 
 - **Apps.** `apks: [{ path, sha256 }]`, else `env.PHONE_HARNESS_APKS` (its descriptor's hostEnv, a comma list of
   `<absolute path>@sha256:<hex>`), names APK files on this machine that each phone installs (`pm install -r`) before
@@ -2991,7 +2991,7 @@ the API's control URL) is a later change: `platform: "ios"` is refused in words.
   reached.
 
 Conformance (`src/conformance/phone-harness.ts`) reads `COMPUTER_PHONE_HARNESS_API_KEY`,
-`COMPUTER_PHONE_HARNESS_PLATFORM`, `COMPUTER_PHONE_HARNESS_ADB`, `COMPUTER_PHONE_HARNESS_LEDGER` and
+`COMPUTER_PHONE_HARNESS_PLATFORM`, `COMPUTER_PHONE_HARNESS_DEVICE`, `COMPUTER_PHONE_HARNESS_ADB`, `COMPUTER_PHONE_HARNESS_LEDGER` and
 `AGENTRUN_COMPUTER_LIVE_PHONE_HARNESS`, never the bare
 `PHONE_HARNESS_API_KEY`. A run's phones live at most 10 min, and the run's computers ask for at most the provider's
 `maxLifetimeMs`.
@@ -3012,6 +3012,25 @@ through `ui.observe` (`src/conformance/cases/settings.ts`):
 - `ui.observe-shape`: the observation's shape, on the ui fixture where it is installed, else on Settings.
 
 `touch.pinch` skips in the provider's own refusal.
+
+### The cloud iPhone (kind ios, parked)
+
+`create({ apiKey, platform: "ios", deviceId? })` drives one of the account's iPhones. The descriptor parks it
+(`PHONE_PARKED`, image `ios`): no configuration offers it, and serve refuses a phone setting that names `ios` as parked.
+- **create** posts `{ platform: "ios", kind: "device", device_id?, timeout_seconds }` with the same Idempotency-Key,
+  ledger and recovery as Android. An iPhone is held by one session at a time: a create while another holds it answers
+  `limit` in the vendor's words (`profile_running`), after create asks `GET /sessions/requests/<key>` whether it was
+  made after all. A create first waits for this provider's earlier session on the iPhone to end.
+- **connect** speaks the protocol itself over the session's control URL and token (`src/phone-control.ts`), through
+  the shared REST client: the URL must be https on the API's own origin, and neither the token nor the grant's path is
+  ever in a result or an error. A grant that expires is read again from the session.
+- **Groups** `screen`, `input.touch` and `apps`; kind and os `ios`, user `501:501`, no image to choose. `apps.terminate`
+  is refused `unsupported` in words: the control API has no op that ends an app. `ui`, `exec`, files, processes, tar,
+  `apps.install` and `deadline.extend` are refused in words.
+- **Conformance** (`COMPUTER_PHONE_HARNESS_PLATFORM=ios`, `COMPUTER_PHONE_HARNESS_DEVICE`) only looks: it sends no tap,
+  no text and changes no setting on the owner's iPhone. On the fakes, Core fails: every case that makes a computer beside
+  the run's shared one meets `profile_running`, and touch and apps skip (no files or ui to see a tap by, no stock app
+  known for ios). `test/phone-ios-conformance.test.mjs` pins that result.
 
 ## boxd
 
