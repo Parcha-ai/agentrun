@@ -163,12 +163,12 @@ for (const when of ['placed', 'pending', 'during-approval']) {
   });
 }
 
-for (const completedBeforePark of [false, true]) test(`recovery retains the model result bound ${completedBeforePark ? 'already delivered before parking' : 'first delivered after approval'}`, async t => {
+for (const [completedBeforePark, directId] of [[false], [true], [true, 'call_0/read']]) test(`recovery retains the model result bound ${directId ? 'for a direct slash-ID call' : completedBeforePark ? 'already delivered before parking' : 'first delivered after approval'}`, async t => {
   const store = memorySessionStore();
-  const result = 'result-start ' + '.'.repeat(30_000) + 'outside-the-model-result-bound';
+  const result = JSON.stringify({ data: 'result-start ' + '.'.repeat(30_000) + 'outside-the-model-result-bound' });
   let calls = 0, waiting;
   const tools = [tool('lookup', () => (calls++, result)), tool('pause', () => 'continued')];
-  const recipe = fakeRecipe(scratch(), { script: [{ call: 'lookup' }, ...(completedBeforePark ? [{ call: 'pause' }] : []), { sayLastResult: true }] });
+  const recipe = fakeRecipe(scratch(), { script: [{ call: 'lookup', ...(directId ? { id: directId } : {}) }, ...(completedBeforePark ? [{ call: 'pause' }] : []), { sayLastResult: true }] });
   const first = await openSession(t, recipe, { store, tools, options: { contextWindow: 16_384 }, gate: async call => {
     if (completedBeforePark && call.tool === 'lookup') return 'allow';
     waiting = call; return { park: true };
@@ -189,4 +189,33 @@ for (const completedBeforePark of [false, true]) test(`recovery retains the mode
   const prompt = fakeEvents(recipe).filter(event => event.type === 'prompt').at(-1).text.join('\n');
   assert.ok(prompt.includes(handed.split('\n').map(line => `    ${line}`).join('\n')), 'recovery carries the same delivered text and cut marker');
   assert.equal(prompt.includes('outside-the-model-result-bound'), false, 'raw journal bytes cannot widen a delivered result');
+});
+
+test('recovery retains the nested JSON refusal without exposing an excerpt or repeating its tool', async t => {
+  const store = memorySessionStore();
+  const result = JSON.stringify({ privateExcerpt: 'nested-json-must-not-be-excerpted', data: '.'.repeat(30_000) });
+  let calls = 0, waiting, delivered;
+  const nested = { ...tool('codemode', async (_args, context) => {
+    delivered = (await context.nested.call('lookup', {}, 'read')).text;
+    return delivered;
+  }, 'safe'), nests: true };
+  const tools = [nested, tool('lookup', () => (calls++, result)), tool('pause', () => 'continued')];
+  const recipe = fakeRecipe(scratch(), { script: [{ call: 'codemode' }, { call: 'pause' }, { sayLastResult: true }] });
+  const first = await openSession(t, recipe, { store, tools, options: { contextWindow: 16_384 }, gate: async call => {
+    if (call.tool !== 'pause') return 'allow';
+    waiting = call; return { park: true };
+  } });
+  await first.session.send('Read the result once.');
+  await until(() => waiting, 'the later call to park');
+  assert.match(delivered, /none of it was handed/);
+  first.stop(new Error('the run parked'));
+  await first.session.turnEnd().catch(() => undefined);
+  const second = await openSession(t, recipe, { store, tools, options: { contextWindow: 1_000_000 }, gate: async () => 'allow' });
+  await second.session.recover();
+  assert.equal((await second.session.turnEnd()).status, 'completed');
+  assert.equal(calls, 1);
+  assert.equal((await toolEffects(store, 'lookup'))[0].output, result);
+  const prompt = fakeEvents(recipe).filter(event => event.type === 'prompt').at(-1).text.join('\n');
+  assert.ok(prompt.includes(delivered), 'the original JSON refusal reaches recovery intact');
+  assert.equal(prompt.includes('nested-json-must-not-be-excerpted'), false, 'the raw nested JSON cannot become a recovery excerpt');
 });

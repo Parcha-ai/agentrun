@@ -235,6 +235,13 @@ function recoveryInputs(state: SessionState, keys: readonly string[]): { state: 
   return { state: { ...state, submissions } };
 }
 
+/** Nested host calls extend a recorded outer MCP call's id; an agent's own recorded id remains a direct call. */
+function nestedHostCall(state: SessionState, callId: string): boolean {
+  if (!callId.includes("/")) return false;
+  const direct = journalRecords<CallRecord>(state, CALL_STREAM).filter(record => record.data?.type === "seen").map(record => record.data.callId);
+  return !direct.includes(callId) && direct.some(outer => callId.startsWith(`${outer}/`));
+}
+
 /** Current-turn results retain the bridge's delivered bound. A completed effect without a delivery record is
  *  memo-replayed through the bridge, which records its cut and settles the turn budget without running it again.
  *  Failures remain excerpts; only this prompt projection changes, never the durable tool output. */
@@ -260,7 +267,7 @@ async function recoveryWithResults(ctx: DriveContext, state: SessionState, bridg
     const bound = record?.status === "completed" ? record.output as Partial<ResultBound> | undefined : undefined;
     const max = bound && [bound.kept, bound.whole, bound.max].every(value => typeof value === "number" && Number.isSafeInteger(value) && value >= 0) ? bound.max : undefined;
     // Redact the complete text before applying its recorded limit, so a cut cannot expose a key prefix.
-    outputs.set(effect.key, max !== undefined ? boundTo(cutKeys(outputText(effect.output), keys), max).text : cutKeys(text, keys));
+    outputs.set(effect.key, max !== undefined ? boundTo(cutKeys(outputText(effect.output), keys), max, { script: nestedHostCall(state, callId) }).text : cutKeys(text, keys));
   }
   const effectOrder = state.effectOrder.map((effect) => {
     if (!calls.has(effect)) return effect;
@@ -1040,6 +1047,7 @@ export function acpHarness(options: AcpHarnessOptions, control?: (drive: DriveCo
     const bridge = toolBridge(ctx, options.tools, {
       ...(gate ? { gate: (call: GateCall) => gate("call", call, cur.turn?.stop.signal) } : {}),
       beforeNever: () => journal.flush(),
+      outsideTurn: callId => nestedHostCall(ctx.state(), callId),
       ...(options.resultBudget ? { budget: options.resultBudget } : {}),
     });
     const cur: Current = { ctx, journal, bridge, signal: ctx.signal, inflight: new Set(),

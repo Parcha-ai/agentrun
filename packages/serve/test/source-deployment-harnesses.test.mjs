@@ -140,6 +140,30 @@ for (const runtime of ['pi', 'opencode', 'goose', 'cursor', 'antigravity']) test
     });
   }
   if (runtime === 'cursor') {
+    await t.test('the selected external data directory preserves disabled MCP choices without exporting authentication', async () => {
+      const data = join(root, 'cursor-data'), alias = join(root, 'cursor-data-alias');
+      const key = project.replace(/[^a-zA-Z0-9]/g, '-').replace(/-+/g, '-').replace(/^-+|-+$/g, '');
+      const settings = join(data, 'projects', key);
+      await put(join(settings, 'mcp-disabled.json'), '["docs"]');
+      await put(join(settings, 'mcp-auth.json'), '{"private":"local-only-mcp-auth"}');
+      await symlink(data, alias, 'dir');
+      for (const selected of [data, alias]) {
+        const captured = await deploymentSource({ project, runtime, environment: { ...environment, CURSOR_DATA_DIR: selected }, excludeNative });
+        assert.equal(captured.snapshot.complete, true, JSON.stringify(captured.snapshot.blockers));
+        assert.deepEqual(captured.snapshot.configuration.tools, []);
+        assert.equal(captured.snapshot.entries.some(entry => entry.path.endsWith('mcp-auth.json')), false);
+        assert.equal(Object.values(captured.snapshot.blobs).some(value => Buffer.from(value, 'base64').toString().includes('local-only-mcp-auth')), false);
+      }
+      const ordinary = await deploymentSource({ project, runtime, environment, excludeNative });
+      assert.deepEqual(ordinary.snapshot.configuration.tools.map(tool => tool.name), ['docs']);
+      const outside = join(root, 'unselected', 'mcp-disabled.json');
+      await put(outside, '[]');
+      await rm(join(settings, 'mcp-disabled.json'));
+      await symlink(outside, join(settings, 'mcp-disabled.json'));
+      const escaped = await deploymentSource({ project, runtime, environment: { ...environment, CURSOR_DATA_DIR: data }, excludeNative });
+      assert.equal(escaped.snapshot.complete, false);
+      assert.ok(escaped.snapshot.blockers.some(blocker => blocker.code === 'source_unavailable' && blocker.path === 'tools/disabled'));
+    });
     const skillsRoot = join(dirs.cursor, 'skills');
     const definition = name => `---\nname: ${name}\ndescription: A discovered skill.\n---\nRead the authored instructions.\n`;
     for (const ignored of ['node_modules', '__pycache__', 'dist', 'build', '.hidden'])

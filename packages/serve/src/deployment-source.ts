@@ -43,6 +43,8 @@ export async function deploymentSource(options: DeploymentSourceOptions): Promis
   const facts = SOURCE_RUNTIME_FACTS[options.runtime], explicit = facts.homeEnvironment ? environment[facts.homeEnvironment] : undefined;
   const configHome = sourceConfigHome(options.runtime, home, environment);
   const extra = [configHome, ...(explicit && isAbsolute(explicit) ? [explicit] : [])];
+  const cursorData = sourceRuntimeProtocol(options.runtime) === "cursor-settings" ? environment.CURSOR_DATA_DIR : undefined;
+  if (cursorData) extra.push(cursorData);
   if (sourceRuntimeProtocol(options.runtime) === "opencode-settings") extra.push(join(environment.XDG_DATA_HOME || join(home, ".local", "share"), "opencode"), ...(environment.OPENCODE_CONFIG ? [dirname(resolve(project, environment.OPENCODE_CONFIG))] : []));
   if (sourceRuntimeProtocol(options.runtime) === "goose-settings") for (const path of environment.GOOSE_ADDITIONAL_CONFIG_FILES?.split(delimiter).filter(Boolean) ?? []) extra.push(dirname(resolve(project, path)));
   const paths = [project, home];
@@ -56,6 +58,7 @@ export async function deploymentSource(options: DeploymentSourceOptions): Promis
   }
   const sourceProject = roots[0]!.path, sourceHome = roots[1]!.path;
   environment.HOME = sourceHome;
+  if (cursorData) environment.CURSOR_DATA_DIR = await realpath(cursorData);
   if (explicit && facts.homeEnvironment && ["claude-json", "codex-json", "pi-settings", "cursor-settings"].includes(sourceRuntimeProtocol(options.runtime))) environment[facts.homeEnvironment] = await realpath(explicit);
   let captureHome = sourceConfigHome(options.runtime, sourceHome, environment);
   try { captureHome = await realpath(captureHome); } catch (error) { if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error; }
