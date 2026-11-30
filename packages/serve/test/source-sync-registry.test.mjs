@@ -7,7 +7,7 @@ import { commitAgent, getAgent } from "../dist/agents-store.js";
 import { prepareSource } from "../dist/source-sync/prepare.js";
 import { computerReadiness } from "../dist/workspace/resolve-computer.js";
 import { KINDS } from "./workspace-kinds-fixture.mjs";
-import { sourcePolicy } from "../dist/source-sync/destination.js";
+import { destinationPreparation, sourcePolicy } from "../dist/source-sync/destination.js";
 import { BACKGROUND_CONTEXT } from "@earendil-works/chord/context";
 import { commitWrites } from "@earendil-works/pi-durable/testing";
 import { unresolvedProjects } from "../dist/source-sync/checkpoint-gate.js";
@@ -367,6 +367,14 @@ test("destination repository rebind and later source sync retain original tools 
   await x.store.settings.put(composioMadeKey(row.name), storedMade({ user: 'per_run', auth_config: null, accounts: [], per_run: true, key_env: 'COMPOSIO_API_KEY' }, row));
   const choice = { server: 'github', owner: 'acme', repo: 'widgets', ref: 'a'.repeat(40) };
   await bindSourceRepository(x.store, 'agent-1', choice, true);
+  const repository = destinationPreparation(x.store, 'agent-1', { env: () => ({}), boxes: () => [],
+    check: async () => ({ warnings: [], stamp: {} }), projectExecution: async () => ({ storage: 'local', isolation: 'process' }) });
+  for (const disallowedTools of [['mcp__*'], 'Bash, mcp__*', ['mcp__github__GITHUB_GET_REPOSITORY_CONTENT']]) {
+    const denied = await repository.additions({ source: { runtime: 'claude-code' }, configuration: { permissions: { disallowedTools } } });
+    assert.equal(denied.blockers?.[0].code, 'tool_selection', 'a verified repository connection cannot bypass the source deny');
+  }
+  const allowed = await repository.additions({ source: { runtime: 'claude-code' }, configuration: { permissions: { disallowedTools: ['mcp__docs__*'] } } });
+  assert.deepEqual(allowed.tools, ['mcp:github/GITHUB_GET_REPOSITORY_CONTENT']);
   await x.push(snapshot('a')); const first = await x.sync.move('agent-1');
   const key = 'mcp:github/GITHUB_GET_REPOSITORY_CONTENT';
   assert.equal(first.revision.body.toolSettings[key].pin.ref, choice.ref);

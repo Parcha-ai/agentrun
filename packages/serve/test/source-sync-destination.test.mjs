@@ -19,19 +19,24 @@ function mcpFixture(tools) {
 const mcpTool = (name, resource) => resource ? resourceTools().find(tool => tool.name === name && tool.resource === resource)
   : { name, input_schema: { type: 'object', properties: {} } };
 
-test('MCP selection: destination grants only selected tools and resource operations, never a denied tool', async () => {
+test('MCP selection: renamed destinations retain source-name permissions and never grant a denied tool', async () => {
   const f = mcpFixture([mcpTool('read'), mcpTool('delete'), mcpTool('agentrun_list_resources', 'list'), mcpTool('agentrun_read_resource', 'read')]);
-  f.source.selection = { dialect: 'claude', allow: ['mcp__docs__v2__*'], deny: ['mcp__docs__v2__delete'] };
+  f.source.selection = { dialect: 'claude', allow: ['mcp__docs__v2__*'], deny: ['mcp__docs__v2__delete', 'mcp__destination__*'] };
   f.source.resources = ['read'];
   await f.bind();
   assert.deepEqual((await f.deps.tool(f.source)).tools, ['mcp:destination/read', 'mcp:destination/agentrun_read_resource']);
   assert.deepEqual((await f.deps.tool(f.source, undefined, ['read'])).tools, ['mcp:destination/read']);
   assert.equal((await f.deps.tool(f.source, undefined, ['delete'])).blockers[0].code, 'tool_selection');
-  const snapshot = { source: { runtime: 'claude-code' }, configuration: { tools: [f.source], permissions: {} } };
+  const captured = snapshot('claude-code');
+  captured.configuration.tools = [f.source];
+  captured.configuration.permissions.disallowedTools = f.source.selection.deny;
+  const policy = sourcePolicy(captured, boxes, (await f.deps.tool(f.source)).tools);
+  assert.equal(policy.blockers, undefined, 'destination labels cannot reinterpret a deny for another source connection');
+  assert.equal(policy.toolSettings['mcp:destination/read'].permission, 'ask');
   const choice = { source_tools: [{ name: f.source.name, selected: true, tools: ['read'] }], added_tools: [] };
-  await validateSourceToolSelection(f.store, 'source-agent', snapshot, choice);
-  await assert.rejects(validateSourceToolSelection(f.store, 'source-agent', snapshot, { ...choice, added_tools: ['mcp:destination/delete'] }), error => error.code === 'input_invalid');
-  await assert.rejects(validateSourceToolSelection(f.store, 'source-agent', snapshot, { ...choice, source_tools: [{ name: f.source.name, selected: true, tools: ['delete'] }] }), error => error.code === 'input_invalid');
+  await validateSourceToolSelection(f.store, 'source-agent', captured, choice);
+  await assert.rejects(validateSourceToolSelection(f.store, 'source-agent', captured, { ...choice, added_tools: ['mcp:destination/delete'] }), error => error.code === 'input_invalid');
+  await assert.rejects(validateSourceToolSelection(f.store, 'source-agent', captured, { ...choice, source_tools: [{ name: f.source.name, selected: true, tools: ['delete'] }] }), error => error.code === 'input_invalid');
 });
 
 test('additional catalogue tools cannot evade a broad source MCP deny', async () => {
@@ -43,12 +48,7 @@ test('additional catalogue tools cannot evade a broad source MCP deny', async ()
     const source = snapshot(runtime);
     Object.assign(source.configuration.permissions, permissions);
     await assert.rejects(validateSourceToolSelection(f.store, 'source-agent', source, { source_tools: [], added_tools: ['mcp:destination/read'] }), error => error.code === 'input_invalid');
-    assert.equal(sourcePolicy(source, boxes, ['mcp:github/GITHUB_GET_REPOSITORY_CONTENT']).blockers?.[0].code, 'tool_selection');
   }
-  const source = snapshot('claude-code');
-  source.configuration.permissions.disallowedTools = ['mcp__github__GITHUB_GET_REPOSITORY_CONTENT'];
-  assert.equal(sourcePolicy(source, boxes, ['mcp:github/GITHUB_GET_REPOSITORY_CONTENT']).blockers?.[0].code, 'tool_selection');
-  assert.equal(sourcePolicy(source, boxes, ['mcp:docs/read']).blockers, undefined);
 });
 
 test('MCP selection: empty allowlist cannot widen to every tool and resource-only binding works', async () => {
