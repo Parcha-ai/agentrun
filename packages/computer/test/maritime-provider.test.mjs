@@ -466,7 +466,6 @@ test("the provider's Core conformance cases pass through Maritime's REST calls a
 	// Not provider.deadline or drift.arch: they run programs, which the fake machine's daemon only echoes.
 	const cases = conformanceCases.filter((one) => ["provider", "health", "drift"].includes(one.group) && one.level === "core" && !["provider.deadline", "drift.arch"].includes(one.id));
 	const image = await prepared(provider);
-	assert.equal(image, IMAGE);
 	const report = await runConformance(provider, { image, cases, dial: dialKitOf(vendor, dial, options), caseTimeoutMs: 20_000, cleanupTimeoutMs: 5_000 });
 	assert.ok(report.results.length >= 3, report.results.map(({ id }) => id).join(" "));
 	assert.equal(report.results.find(({ id }) => id === "provider.dial-token")?.status, "pass", JSON.stringify(report.results.find(({ id }) => id === "provider.dial-token")));
@@ -475,7 +474,7 @@ test("the provider's Core conformance cases pass through Maritime's REST calls a
 		[],
 	);
 	assert.deepEqual(vendor.live(), [], "every VM made was ended");
-	assert.deepEqual(vendor.saved(), [IMAGE]);
+	assert.deepEqual([image, vendor.saved()], [IMAGE, [IMAGE]], "the run's image is the box snapshot, the one thing left");
 	assert.equal(PUBLIC_URL.startsWith("http://127.0.0.1"), true);
 });
 
