@@ -8,7 +8,7 @@ import { createHash } from "node:crypto";
 export type SourceTarget = Omit<NativeTarget, "runtime" | "state"> & { runtime: SourceRuntime; state: NativeTarget["state"] | "ready" };
 
 export type SourceSnapshotBlocker = { code: string; path?: string; message: string };
-export const SOURCE_NATIVE_EXCLUSIONS = ["apps", "plugins", "image_generation", "cloud_skills", "goals", "web_search"] as const;
+export const SOURCE_NATIVE_EXCLUSIONS = ["apps", "plugins", "image_generation", "cloud_skills", "goals", "web_search", "subagents"] as const;
 export type SourceNativeExclusion = typeof SOURCE_NATIVE_EXCLUSIONS[number];
 export type SourceExclusion = { kind: "native" | "tool"; name: string }
   | { kind: "skill"; name: string; source: string };

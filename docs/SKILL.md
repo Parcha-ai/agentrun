@@ -320,7 +320,9 @@ explain the prerequisite and install it only within the person's setup authoriza
    Unsupported extensions, tools or policy are blockers. Show each one and its effect on the deployed agent.
    If the person explicitly chooses to leave an integration out, pass `--exclude-tool NAME` for that MCP or
    `--exclude-native CATEGORY` for a supported Codex integration category (`apps`, `plugins`, `image_generation`,
-   `cloud_skills`, `goals`, `web_search`). Keep these exact selections on retries and show the returned `exclusions`.
+   `cloud_skills`, `goals`, `web_search`, `subagents`). Excluding `subagents` disables subagent delegation only in the
+   imported setup; it preserves every selected skill and leaves the local configuration unchanged. It requires
+   destination support for that exclusion. Keep these exact selections on retries and show the returned `exclusions`.
    The dry-run's `skill_selections` lists each skill's name, canonical source directory and full ID. If the person
    chooses to omit a nonportable skill, pass `--exclude-skill ID` using that full ID, once per skill. This omits
    that skill and all its assets; same-name skills from other directories remain selected. Show each excluded
