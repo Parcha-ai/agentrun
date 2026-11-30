@@ -16,6 +16,9 @@ import { waitRun } from "./follow.mjs";
 const REFUSED = 2;
 const RACE_KEY = "race";
 const LANE_KEY = "lane";
+// A run on a race that is not one of its lanes (its judges: the console's quick and deep judge) says what it is under this
+// key, beside the race's label. `race show` reads lanes only.
+const ROLE_KEY = "role";
 const MIN_LANES = 2;
 const MAX_LANES = 4;
 /** Every lane's instructions, as the console's: the task itself is the run's input, the same on every lane. */
@@ -334,8 +337,8 @@ export const RACE_SHOW = {
     const query = new URLSearchParams({ limit: String(RACE_READ), label: `${RACE_KEY}:${label}` });
     const read = await call(cli, target, io, "GET", `/runs?${query}`);
     if (read.refused) throw cli.fail(1, `GET /runs: ${read.refused.message}`);
-    const runs = Array.isArray(read.answer?.runs) ? read.answer.runs : [];
-    if (!runs.length) throw cli.fail(REFUSED, `No run carries the label ${RACE_KEY}:${label}.`);
+    const runs = (Array.isArray(read.answer?.runs) ? read.answer.runs : []).filter((run) => !run.labels?.[ROLE_KEY]);
+    if (!runs.length) throw cli.fail(REFUSED, `No lane carries the label ${RACE_KEY}:${label}.`);
     const now = Date.now();
     const lane = (run) => Number(run.labels?.[LANE_KEY]);
     const lanes = [...runs].sort((a, b) => (lane(a) || Infinity) - (lane(b) || Infinity) || String(a.created_at).localeCompare(String(b.created_at)))
