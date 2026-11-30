@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+## 0.1.0-beta.75 (2026-11-30)
+
+- A Claude Agent session resumed after a tool call waited for approval no longer tells the model the call's output is missing. The recovery note marks each completed or failed call whose result the resumed transcript already holds, including calls made inside codemode or tools_call, as being in the conversation above. Before, the note said the output of every call "is not shown here", so the model reported running the approved calls again. <!-- changes/claude-recovery-note-shown-results.md -->
+
 ## 0.1.0-beta.70 (2026-11-29)
 
 - A run whose model provider takes a request and then sends nothing now ends failed, in words that name the stall, rather than staying working. Before, the session's model proxy waited on the transport. Node's fetch cut such a request after 5 minutes as "terminated", and every harness asked again. pi wrote a "Model request failed: terminated" row each time and retried up to 8 times. Codex retried with no row at all. claude-agent and goose each waited out two silent requests and then parked on a spend-cap refusal ("Waiting for you to raise the cap"), never naming the stall. pi's and Codex's runs showed working until they were cancelled. <!-- changes/model-stall-bound.md -->
