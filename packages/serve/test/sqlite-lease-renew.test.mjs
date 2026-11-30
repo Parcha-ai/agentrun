@@ -67,6 +67,54 @@ test("a renew asked behind a long read on its connection is answered at once", a
   assert.equal((await db.get("SELECT claimed_until FROM runs")).claimed_until, 7);
 });
 
+// The renew's deadline counts from its call, whatever it waits for: the lease connection's first open (a worker and the
+// database file on a starved disk), and, where that open fails, its turn on the connection's own queue.
+const DEADLINE_MS = 600;
+
+/** Connection.open, for the lease connection's open only, held `stallMs` then answered by `outcome` ("open": opened as
+ *  ever, else refused). Put back at the test's end. */
+function leaseOpen(t, stallMs, outcome = "open") {
+  const open = Connection.open;
+  Connection.open = async (...args) => {
+    await sleep(stallMs);
+    if (outcome !== "open") throw new Error("the lease connection's worker could not start");
+    return open.apply(Connection, args);
+  };
+  t.after(() => { Connection.open = open; });
+}
+
+test("a renew whose lease connection's open stalls past the renew's deadline fails at that deadline, and the calls queued behind it go on", async (t) => {
+  const db = await connection(t);
+  leaseOpen(t, 4 * DEADLINE_MS);
+  const asked = performance.now();
+  const renewing = db.transaction(async (tx) => tx.run("UPDATE runs SET claimed_until = 5 WHERE id = 'run-1'"), { lease: true, deadlineMs: DEADLINE_MS })
+    .then(() => ({ renewed: performance.now() - asked }), (error) => ({ error, failed: performance.now() - asked }));
+  // A read on the connection's own queue, asked after the renew: it waits for the renew, and no longer.
+  const read = db.get("SELECT claimed_until FROM runs").then(() => performance.now() - asked);
+  const outcome = await renewing;
+  assert.equal(outcome.renewed, undefined, `the renew waited past its ${DEADLINE_MS} ms deadline for the lease connection's open and renewed after ${Math.round(outcome.renewed)} ms`);
+  assert.equal(outcome.error?.name, "StoreDeadline", String(outcome.error));
+  assert.ok(outcome.failed < DEADLINE_MS + 300, `the renew failed ${Math.round(outcome.failed)} ms after its call`);
+  const readMs = await read;
+  assert.ok(readMs < DEADLINE_MS + 300, `the read queued behind the renew waited ${Math.round(readMs)} ms: the queue was held past the renew's deadline`);
+  assert.equal((await db.get("SELECT claimed_until FROM runs")).claimed_until, 0, "nothing of the renew written");
+});
+
+test("a renew whose lease connection does not open takes its turn on the connection's queue within the same deadline from its call", async (t) => {
+  const db = await connection(t);
+  const writes = Array.from({ length: QUEUED }, (_, n) => slowWrite(db, n));
+  await sleep(50);
+  leaseOpen(t, DEADLINE_MS / 3, "refused");
+  const asked = performance.now();
+  const outcome = await db.transaction(async (tx) => tx.run("UPDATE runs SET claimed_until = 6 WHERE id = 'run-1'"), { lease: true, deadlineMs: DEADLINE_MS })
+    .then(() => ({ renewed: performance.now() - asked }), (error) => ({ error, failed: performance.now() - asked }));
+  assert.equal(outcome.renewed, undefined, `the renew renewed ${Math.round(outcome.renewed)} ms after its call, behind the ${QUEUED} writes queued before it, past its ${DEADLINE_MS} ms deadline`);
+  assert.equal(outcome.error?.name, "StoreDeadline", String(outcome.error));
+  assert.ok(outcome.failed < DEADLINE_MS + 300, `the renew failed ${Math.round(outcome.failed)} ms after its call`);
+  await Promise.all(writes);
+  assert.equal((await db.get("SELECT claimed_until FROM runs")).claimed_until, 0, "nothing of the renew written");
+});
+
 test("a renew on an in-memory database, which has one connection only, runs on it in its turn", async () => {
   const db = await Connection.open(":memory:");
   try {
