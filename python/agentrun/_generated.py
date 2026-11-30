@@ -1563,7 +1563,7 @@ class Definition(_DefinitionRequired, total=False):
     native: DefinitionNative
     model: str
     model_tiers: DefinitionModelTiers
-    thinking: Literal["low", "medium", "high", "xhigh", "max"]
+    thinking: Literal["low", "medium", "high", "xhigh", "max", "ultra"]
     harness: str
     place: DefinitionPlace1 | DefinitionPlace2
     computer: DefinitionComputer
@@ -2081,7 +2081,7 @@ class DefinitionInput(_DefinitionInputRequired, total=False):
     native: DefinitionInputNative
     model: str
     model_tiers: DefinitionInputModelTiers
-    thinking: Literal["low", "medium", "high", "xhigh", "max"]
+    thinking: Literal["low", "medium", "high", "xhigh", "max", "ultra"]
     harness: str
     place: DefinitionInputPlace1 | DefinitionInputPlace2
     computer: DefinitionInputComputer

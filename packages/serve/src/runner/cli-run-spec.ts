@@ -26,6 +26,7 @@ import { confineOf, noNewPrivsPrefix, ownSearchRuns, standsIn, thinkingFor } fro
 import { claimSettled, claudeCliIn, installDirOf, installForClaim, installingWords } from "../harness-install.js";
 import { HarnessUnavailable } from "../provider.js";
 import type { Approvals } from "../approvals.js";
+import { sourceThinkingFor } from "../harness-table.js";
 import { effortGuidance } from "../effort-guidance.js";
 import { wireName } from "../catalog.js";
 import { environmentLine, runZone } from "../environment.js";
@@ -355,9 +356,11 @@ async function cliSpec(launch: RunLaunch, run: AdapterRun, deps: CliSpecDeps, cl
   const runner = name === undefined ? undefined : resolveHarness(name, deps.env);
   if (!name || !entry?.facts || !entry.adapter || !runner) throw new Error(`run ${claim.runId}: ${JSON.stringify(name)} is not a CLI harness this runner runs`);
   const facts = entry.facts;
-  // The level the harness thinks at: the run's effort, else above its highest (codex stops at xhigh) its highest. The
-  // run's metrics name this level, the one it ran at, never a level the harness has not.
-  const thinking = launch.effort ? thinkingFor(facts, launch.effort) : undefined;
+  // An imported Codex setup keeps its native effort only after private source placement has been verified.
+  // Ordinary hosted runs retain the harness's normal ceiling; metrics name the level actually handed to it.
+  const thinking = launch.effort
+    ? (movedProject ? sourceThinkingFor(name, launch.effort) : undefined) ?? thinkingFor(facts, launch.effort)
+    : undefined;
 
   // A harness that installs on first use (claude-agent, codex) and is not installed whole in this server's data: the claim
   // waits for the install running now (the server starts one at an agent's save), or, with none running (none started, or

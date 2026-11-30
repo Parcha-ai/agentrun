@@ -1,5 +1,5 @@
 ---
-packages: @parcha/agentrun-client, @parcha/agentrun-computer, @parcha/agentrun-serve
+packages: @parcha/agentrun-client, @parcha/agentrun-computer, @parcha/agentrun-harness-codex, @parcha/agentrun-kernel, @parcha/agentrun-serve
 kind: fix
 ---
 Operators can enable environment-backed per-run Composio provisioning on the full server while retaining source deployment. The API token can save only the fixed environment-key reference and per-run mode, with existing toolkit, action, price and auth-config validation. Owner-owned rows and secrets remain protected. Token-owned per-run connectors verify each supplied account belongs to its user and is active before runs or follow-ups, including after provisioning is disabled.
@@ -15,3 +15,5 @@ Proxy resolution records one decision for each success, refusal or cancellation,
 Discover and capture portable Claude Code, Codex and Pi setups through the public `deployment-source` export. Setup snapshots retain exact instructions, distinct skill identities and assets, model and reasoning settings, native policy evidence and explicit exclusions without copying application files or source credentials. Bounded POSIX file reads verify granted roots and refuse symlink escapes, concurrent changes and incomplete captures. Move refuses a destination that cannot preserve the captured reasoning setting exactly.
 
 Capture retains a Codex skill whose declared name differs from its discovered folder, and resolves default profile directory aliases within the verified source roots before discovery. Missing skills and links outside those roots remain blockers.
+
+Preserve imported Pi models, tool permissions and reasoning settings through ordinary destination preparation. Verified source-owned Codex runs retain the exact native reasoning effort, including max and ultra; ordinary hosted runs retain their existing adapter ceiling and public thinking choices. Unsupported models and reasoning settings remain explicit preparation blockers.

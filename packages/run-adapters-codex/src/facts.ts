@@ -17,7 +17,7 @@ export const facts: AdapterFacts = Object.freeze<AdapterFacts>({
   recoversCutAnswers: 0,
   // One run's memory, measured with the server's (serve's host.ts): Codex's app-server beside the run's process.
   runMib: 192,
-  // OpenAI's reasoning efforts stop at xhigh.
+  // Ordinary hosted reasoning is bounded by the adapter's supported levels.
   thinking: Object.freeze(["low", "medium", "high", "xhigh"] as const),
   // Codex's own live search, booked per call.
   webSearch: "live",

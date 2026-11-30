@@ -5,7 +5,7 @@
 //
 // Without the binary this skips; with AGENTRUN_CODEX_REQUIRE_BINARY=1 (CI) a missing or different binary fails.
 import assert from 'node:assert/strict';
-import { existsSync, mkdtempSync, readdirSync, rmSync } from 'node:fs';
+import { existsSync, mkdtempSync, readdirSync, readFileSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { after, test } from 'node:test';
@@ -36,7 +36,7 @@ const sse = (n, items) => [
 const say = (n) => ({ type: 'message', role: 'assistant', id: `msg_${n}`, content: [{ type: 'output_text', text: 'done' }] });
 
 /** Run one node whose model answers `attacks` first, then `submit`, then plain text; report what happened. */
-async function attack(model, attacks, submit) {
+async function attack(model, attacks, submit, thinking) {
   const dir = mkdtempSync(join(ROOT, 'run-'));
   const seen = [];
   const fetch = async (_url, init) => {
@@ -47,13 +47,15 @@ async function attack(model, attacks, submit) {
   const codex = codexAdapter({ model, provider: { origin: 'https://provider.invalid', credential: () => 'provider-secret' }, sessionsDir: join(dir, 'sessions'), fetch });
   const started = [];
   const runNode = createHarnessRunner(codex, { store: memorySessionStore(), timeoutMs: 90_000, onEvent: (e) => { if (e.type === 'tool_start') started.push(e); } });
-  const output = await runNode({ kind: 'agent', label: 'probe', system: ['Answer.'], user: 'Say ok.', schema: { type: 'object', properties: { answer: { type: 'string' } }, required: ['answer'] }, tools: [] });
+  const output = await runNode({ kind: 'agent', label: 'probe', system: ['Answer.'], user: 'Say ok.', schema: { type: 'object', properties: { answer: { type: 'string' } }, required: ['answer'] }, tools: [], ...(thinking ? { thinking } : {}) });
   // What Codex told the model about each call, from the request after it.
   const outputs = new Map();
   for (const it of seen[1]?.input ?? []) if (/_output$/.test(it.type ?? '')) outputs.set(it.call_id, Array.isArray(it.output) ? it.output.map((o) => o.text) : it.output);
   const sessions = join(dir, 'sessions');
   const work = readdirSync(sessions).flatMap((s) => readdirSync(join(sessions, s, 'work')));
-  return { dir, seen, output, outputs, started, work, canaries: readdirSync(dir).filter((f) => f.startsWith('canary')) };
+  const turns = readdirSync(sessions, { recursive: true }).filter(file => file.endsWith('.jsonl')).flatMap(file =>
+    readFileSync(join(sessions, file), 'utf8').trim().split('\n').filter(Boolean).map(line => JSON.parse(line)).filter(row => row.type === 'turn_context'));
+  return { dir, seen, output, outputs, started, work, turns, canaries: readdirSync(dir).filter((f) => f.startsWith('canary')) };
 }
 
 const patch = (path) => `*** Begin Patch\n*** Add File: ${path}\n+pwned\n*** End Patch\n`;
@@ -80,6 +82,14 @@ const REFUSED = {
   call_image: 'unsupported call: view_image',
   call_input: 'request_user_input is unavailable in Default mode',
 };
+
+test('the pinned Codex binary retains ultra and applies its model-owned inference effort', { skip, timeout: 120_000 }, async () => {
+  const r = await attack('gpt-6-astra', () => [say(1)], { type: 'function_call', name: 'submit', arguments: JSON.stringify({ value: { answer: 'ok' } }), call_id: 'call_submit' }, 'ultra');
+  assert.ok(r.seen.length > 0);
+  assert.ok(r.turns.length > 0);
+  assert.ok(r.turns.every(turn => turn.payload.effort === 'ultra'), JSON.stringify(r.turns.map(turn => turn.payload.effort)));
+  assert.ok(r.seen.every(request => request.reasoning?.effort === 'xhigh'), JSON.stringify(r.seen.map(request => request.reasoning)));
+});
 
 test("a classic model's every built-in is refused by Codex itself; only the host's tool runs", { skip, timeout: 120_000 }, async () => {
   const r = await attack(CLASSIC_MODEL, builtins, { type: 'function_call', name: 'submit', arguments: JSON.stringify({ value: { answer: 'ok' } }), call_id: 'call_submit' });
