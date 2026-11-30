@@ -42,7 +42,7 @@ import { BASH_POLICIES, readOnlyReason, readOnlyText, readOnlyToolReason } from 
 import { formatToolName, isCatalogName, mcpNameOf, mcpToolName, monidNameOf } from "./tool-names.js";
 import { filedFolders } from "./filed-tool.js";
 import { foldName } from "./home-path.js";
-import { INPUTS_DIR } from "./uploads.js";
+import { INPUTS_DIR } from "./inputs-dir.js";
 import { savePath, WEB_SAVE_TOOL } from "./web-save-path.js";
 import { PDF_PAGES_TOOL, pdfWorkPath } from "./pdf-pages-path.js";
 
