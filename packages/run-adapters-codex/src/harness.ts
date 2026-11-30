@@ -37,7 +37,6 @@ import {
 import { acknowledgeInDrive, attachInDrive, cliPath, CODEX_CLI, DriveFiles, SANDBOX_DOC } from './host/sandbox.js';
 import { AppServer, type RpcNotification, type RpcServerRequest } from './app-server.js';
 import { codeMode } from './code-mode.js';
-import { socketChannel } from './socket-channel.js';
 import { NESTED_CALL } from './scripts.js';
 import { danglingCalls, nextRolloutOrdinal, settleCall } from './transcript.js';
 import { BUILTINS_ON, checkConfig, codexConfig, type TomlValue, toToml } from './config.js';
@@ -119,14 +118,6 @@ import {
  * points nowhere and no git config is read.
  */
 
-/** A TUI's way into a drive's Codex (CodexHarnessOptions.attach). */
-export interface CodexAttach {
-  opened(path: string): void;
-  closed(): void;
-  attached(): boolean;
-  onChange(listener: () => void): () => void;
-}
-
 export interface CodexHarnessOptions {
   /**
    * The app's tools, as app-server dynamic tools: each call a kernel effect
@@ -147,14 +138,6 @@ export interface CodexHarnessOptions {
    * under it. Default none.
    */
   ownCalls?: OwnCalls;
-  /**
-   * EXPERIMENTAL: a person's own Codex TUI may join the session (`codex --remote`). app-server listens on a unix socket
-   * in the session's home in place of its stdio, and the drive is one of its clients (socket-channel.ts); Codex serves
-   * the others. `opened` gets the socket's path once the drive's client is on it, and `closed` is called when the drive
-   * lets Codex go. While `attached()` is true, a drive whose input ran out waits for the next (or for `onChange`) in
-   * place of ending. Only on a machine of this host's own, where the path is a path of this process's.
-   */
-  attach?: CodexAttach;
   /**
    * Codex's own shell and `apply_patch` (and `view_image`), on `/workspace`
    * in the session's VM. Default false (tool-less: `tools` are its only
@@ -253,8 +236,6 @@ export const LAGGING_NOTE = "[harness] The previous tool call was not run: the s
 export const LAGGING_RESULT = "Not run: the session's log had not caught up with this call yet. Nothing happened; make the same call again.";
 /** A command still running this close to the invocation's end is stopped, with a definite outcome (the kernel's 15 s margin, and time to record it). */
 const COMMAND_MARGIN_MS = 25_000;
-/** An attached drive's wait ends this long before the invocation's deadline, so the drive lets go in time. */
-const ATTACH_DEADLINE_MARGIN_MS = COMMAND_MARGIN_MS;
 /** The kernel's own bound on an invocation when the World reports no deadline (`DriverOptions.maxInvocationMs`'s default). */
 const DEFAULT_INVOCATION_MS = 10 * 60_000;
 /** Re-attaches after a lost link within one invocation (the session factory has its own bound too). */
@@ -313,21 +294,6 @@ function testGuard(): void {
   if (process.env.AGENTRUN_CODEX_STANDIN !== '1') throw new TypeError('agentrun-harness-codex: a stand-in app-server needs AGENTRUN_CODEX_STANDIN=1');
   if (!process.env.NODE_TEST_CONTEXT) throw new TypeError('agentrun-harness-codex: a stand-in app-server runs only under a test runner');
   if (process.env.NODE_ENV === 'production') throw new TypeError('agentrun-harness-codex: a stand-in app-server refuses to run in production');
-}
-
-/** Resolves when new input may be waiting, the TUI's attachment changed, or the drive's deadline is near. */
-function nextInput(ctx: DriveContext, attach: CodexAttach, deadline: number): Promise<void> {
-  return new Promise<void>((resolve) => {
-    const offs: (() => void)[] = [];
-    const done = () => {
-      for (const off of offs.splice(0)) off();
-      resolve();
-    };
-    if (ctx.onHint) offs.push(ctx.onHint(done));
-    offs.push(attach.onChange(done));
-    const timer = setTimeout(done, Math.max(0, deadline - ATTACH_DEADLINE_MARGIN_MS - Date.now()));
-    offs.push(() => clearTimeout(timer));
-  });
 }
 
 /** When this invocation ends: the World's runtime deadline if it reports one, at most the kernel's default bound away. */
@@ -531,11 +497,9 @@ export function codexHarness(options: CodexHarnessOptions = {}): Harness {
         { path: 'config.toml', bytes: new TextEncoder().encode(toToml(config)) },
         ...(resume ? [{ path: resume.path, bytes: rolloutBytes }] : []),
       ]);
-      // With a TUI's way in, app-server listens on a socket of the session's home, which only this host's user reaches.
-      const socket = options.attach ? `${home}/app-server.sock` : undefined;
       proc = await machine.spawn({
         command: codex.command,
-        args: [...codex.args, 'app-server', ...(socket ? ['--listen', `unix://${socket}`] : ['--stdio'])],
+        args: [...codex.args, 'app-server', '--stdio'],
         cwd,
         signal: ctx.signal,
         env: {
@@ -563,7 +527,7 @@ export function codexHarness(options: CodexHarnessOptions = {}): Harness {
         // dumpable (its binary is execute-only in the base), never on a claim.
         ...(builtinsOn ? {} : { isolatedCommands: true }),
       });
-      const child = socket ? await socketChannel(proc, socket, ctx.signal) : proc;
+      const child = proc;
 
       // Everything the drive waits on also ends when the child dies, the link is lost or the drive stops.
       const stopped = new Promise<never>((_, reject) => {
@@ -931,7 +895,6 @@ export function codexHarness(options: CodexHarnessOptions = {}): Harness {
       const guard = <T>(p: Promise<T>): Promise<T> => Promise.race([p, stopped, lost, died]);
 
       const init = await guard(rpc.initialize());
-      if (socket) options.attach!.opened(socket);
       const homes = [codexHome, ...(typeof init?.codexHome === 'string' ? [init.codexHome] : [])];
       const threadParams = {
         model,
@@ -1128,17 +1091,11 @@ export function codexHarness(options: CodexHarnessOptions = {}): Harness {
         }
       }
 
-      // The inbox: one submission per turn, steers mid-turn. With a TUI attached, an empty inbox waits for the next
-      // submission (or the TUI leaving, or the drive's deadline) in place of ending: the person sees the session as theirs.
+      // The inbox: one submission per turn, steers mid-turn.
       for (;;) {
         await guard(ctx.refresh());
         const [s] = ctx.pending();
-        if (!s) {
-          if (!options.attach?.attached()) break;
-          await guard(nextInput(ctx, options.attach, deadline));
-          if (Date.now() >= deadline - ATTACH_DEADLINE_MARGIN_MS) break;
-          continue;
-        }
+        if (!s) break;
         await placeSubmissions(ctx, [s]);
         await turn(s.text ?? '', s.id);
       }
@@ -1170,7 +1127,6 @@ export function codexHarness(options: CodexHarnessOptions = {}): Harness {
       await steps.close();
       // Nothing the model started outlives the drive (§5.4 "Ending an invocation"): the session's processes are killed, the VM and the Drive stay.
       if (proc?.alive()) proc.kill('SIGKILL');
-      if (options.attach && proc) options.attach.closed();
       await machine.close().catch(() => {});
       // A command or patch Codex never reported (it died mid-call, the link
       // was lost, or the turn ended with a command still running):
