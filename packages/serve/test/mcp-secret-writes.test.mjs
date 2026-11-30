@@ -86,6 +86,7 @@ test("a save over a saved server is refused to the token unless the token saved 
   for (const [name, writes] of [["held", true], ["owners", true], ["stale", true], ["tokens", false], ["new-one", false]]) {
     assert.equal(await gate.writesSecretFor("saveComposioServer", composio, { params: [name], store, apiOnly: true }), writes, `API-only, Composio over ${name}`);
     assert.equal(await gate.writesSecretFor("saveComposioServer", composio, { params: [name], store, apiOnly: false }), true, `full, Composio over ${name}`);
+    assert.equal(await gate.writesSecretFor("saveComposioServer", { ...composio, user_id: "per_run", tools: ["read"] }, { params: [name], store, composioPerRunBootstrap: true }), writes, `full, operator-enabled per-run Composio over ${name}`);
   }
 });
 

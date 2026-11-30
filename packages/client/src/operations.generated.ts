@@ -1206,6 +1206,9 @@ export type Capabilities = {
   features: Features;
   regions: Array<Region>;
   limits: Limits;
+  approvals?: {
+    delegated: boolean;
+  };
   learning_model: {
     location: "server" | "native";
     ready: boolean;
@@ -4291,6 +4294,7 @@ export type SaveComposioServerResponse = {
   server: {
     name: string;
     url: string;
+    endpoint_fingerprint: string;
     source: "composio" | "github" | "url";
     toolkit: string | null;
     auth: {
@@ -4331,6 +4335,7 @@ export type SaveComposioServerResponse = {
     listed_at: string;
     updated_at: string;
     secret?: SecretMeta;
+    composio_per_run?: true;
     composio_account?: {
       state: "connected" | "pending" | "expired" | "none" | "unknown";
       labels?: Array<string>;
@@ -4723,6 +4728,7 @@ export type DeleteMcpServerResponse = {
 export type GetMcpServerResponse = {
   name: string;
   url: string;
+  endpoint_fingerprint: string;
   source: "composio" | "github" | "url";
   toolkit: string | null;
   auth: {
@@ -4763,6 +4769,7 @@ export type GetMcpServerResponse = {
   listed_at: string;
   updated_at: string;
   secret?: SecretMeta;
+  composio_per_run?: true;
   composio_account?: {
     state: "connected" | "pending" | "expired" | "none" | "unknown";
     labels?: Array<string>;
@@ -4775,6 +4782,7 @@ export type ListMcpServersResponse = {
   servers: Array<{
     name: string;
     url: string;
+    endpoint_fingerprint: string;
     source: "composio" | "github" | "url";
     toolkit: string | null;
     auth: {
@@ -4815,6 +4823,7 @@ export type ListMcpServersResponse = {
     listed_at: string;
     updated_at: string;
     secret?: SecretMeta;
+    composio_per_run?: true;
     composio_account?: {
       state: "connected" | "pending" | "expired" | "none" | "unknown";
       labels?: Array<string>;
@@ -4875,6 +4884,7 @@ export type RefreshMcpServerResponse = {
   server: {
     name: string;
     url: string;
+    endpoint_fingerprint: string;
     source: "composio" | "github" | "url";
     toolkit: string | null;
     auth: {
@@ -4915,6 +4925,7 @@ export type RefreshMcpServerResponse = {
     listed_at: string;
     updated_at: string;
     secret?: SecretMeta;
+    composio_per_run?: true;
     composio_account?: {
       state: "connected" | "pending" | "expired" | "none" | "unknown";
       labels?: Array<string>;
@@ -4937,6 +4948,7 @@ export type SaveMcpServerBody = {
 export type SaveMcpServerResponse = {
   name: string;
   url: string;
+  endpoint_fingerprint: string;
   source: "composio" | "github" | "url";
   toolkit: string | null;
   auth: {
@@ -4977,6 +4989,7 @@ export type SaveMcpServerResponse = {
   listed_at: string;
   updated_at: string;
   secret?: SecretMeta;
+  composio_per_run?: true;
   composio_account?: {
     state: "connected" | "pending" | "expired" | "none" | "unknown";
     labels?: Array<string>;

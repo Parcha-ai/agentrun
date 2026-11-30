@@ -212,14 +212,14 @@ const API_ONLY_MCP_ORIGIN_ROUTES: ReadonlySet<string> = new Set(["saveMcpServer"
 /** Whether an API-only server serves `method` on `raw` (the path as sent, its query cut): a /v2 path one of
  *  API_ONLY_ROUTES matches for that method (HEAD as GET), the generic MCP save and the preview when the operator names
  *  MCP origins (`mcpSave`, their bodies checked at the route: apiOnlyMcpSave), a POST to a trigger's own hook when the
- *  server has the launch hook (`hooks`: each firing goes to the backend), or a GET of a run's computer live view. */
-export function servedApiOnly(routes: readonly Route[], method: string | undefined, raw: string, mcpSave = false, hooks = false): boolean {
+ *  server has the launch hook (`hooks`: each firing goes to the backend), an explicitly delegated host approval, or a GET of a run's computer live view. */
+export function servedApiOnly(routes: readonly Route[], method: string | undefined, raw: string, mcpSave = false, hooks = false, hostApprovals = false): boolean {
   if (!raw.startsWith("/v2/")) return false;
   const path = raw.slice(3);
   const asked = method === "HEAD" ? "GET" : method;
   if (asked === "GET" && COMPUTER_LIVE.test(raw)) return true;
   if (hooks && asked === "POST" && TRIGGER_HOOK.test(raw)) return true;
-  const served = (name: string) => API_ONLY_ROUTES.has(name) || (mcpSave && API_ONLY_MCP_ORIGIN_ROUTES.has(name));
+  const served = (name: string) => API_ONLY_ROUTES.has(name) || (mcpSave && API_ONLY_MCP_ORIGIN_ROUTES.has(name)) || (name === "answerApproval" && hostApprovals);
   return routes.some((route) => served(route.name) && route.method === asked && route.pattern.test(path));
 }
 
@@ -238,8 +238,8 @@ export const apiOnlyRefusal = (raw: string): string => `this server serves the r
  *  reads are not in API_ONLY_ROUTES: an API-only server serves them to a scoped request alone (a new trigger under
  *  apiOnlyTriggerMade, a firing under apiOnlyTurnsOn, a webhook's new secret shown once to the backend, which decides who
  *  in the workspace sees it: trigger-secrets-shown.ts). Every run route here names its run first in its path, which the
- *  route's scope check reads as missing when it is another workspace's. answerApproval is not here: it takes the owner's
- *  session alone, never a token. Nor are the agent extras in API_ONLY_ROUTES; each names its agent first in its path, as
+ *  route's scope check reads as missing when it is another workspace's. answerApproval is served to a scoped token only
+ *  when the host explicitly delegates approval authority. Nor are the agent extras in API_ONLY_ROUTES; each names its agent first in its path, as
  *  the run routes name their run, and validateWorkflow names none. writeHomeFile is not here: nothing bounds a home's
  *  size on a disk the workspaces share. Nor is forgetSignIn: removing a secret takes the owner's console session, never a
  *  token (secret-writes.ts).
@@ -285,13 +285,13 @@ export const WORKSPACE_ROUTES: ReadonlySet<string> = new Set([
   "listComposioToolkits", "listComposioTools",
 ]);
 
-/** How a scoped request for `method` on `raw` is served: "served" for a /v2 path one of WORKSPACE_ROUTES matches,
+/** How a scoped request for `method` on `raw` is served: "served" for a /v2 path one of WORKSPACE_ROUTES matches or an explicitly delegated approval,
  *  "not_scoped" for one only another operation matches, "none" for a path no operation has. */
-export function servedScoped(routes: readonly Route[], method: string | undefined, raw: string): "served" | "not_scoped" | "none" {
+export function servedScoped(routes: readonly Route[], method: string | undefined, raw: string, hostApprovals = false): "served" | "not_scoped" | "none" {
   if (!raw.startsWith("/v2/")) return "none";
   const path = raw.slice(3);
   const asked = method === "HEAD" ? "GET" : method;
   const matched = routes.filter((route) => route.method === asked && route.pattern.test(path));
-  if (matched.some((route) => WORKSPACE_ROUTES.has(route.name))) return "served";
+  if (matched.some((route) => WORKSPACE_ROUTES.has(route.name) || hostApprovals && route.name === "answerApproval")) return "served";
   return matched.length || COMPUTER_LIVE.test(raw) ? "not_scoped" : "none";
 }

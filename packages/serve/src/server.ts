@@ -39,7 +39,7 @@ import { API_ONLY_ROUTES, WORKSPACE_ROUTES, apiOnlyMcpPreview, apiOnlyMcpSave, a
 import { triggersInWorkspace } from "./trigger-scope.js";
 import { inWorkspace, outOfScope, outsideWorkspace, scopedSettings, scopedSlot, slotPath, WORKSPACE, WORKSPACE_HEADER, WORKSPACE_NAME, WORKSPACE_NO_GITHUB, WORKSPACE_TOKENS_ENV, workspaceNow, workspaceTokensFrom } from "./workspace-scope.js";
 import { mcpRowKey, mcpRowWorkspace, mcpView, requestNames } from "./mcp-workspace.js";
-import { API_ONLY_ENV, API_ONLY_MCP_ORIGINS_ENV, apiOnlyMcpOriginsFrom, RUN_KEYS_ENV } from "./env-switch.js";
+import { API_ONLY_ENV, HOST_APPROVALS_ENV, API_ONLY_MCP_ORIGINS_ENV, apiOnlyMcpOriginsFrom, RUN_KEYS_ENV } from "./env-switch.js";
 import { pricesInForce } from "./prices.js";
 import { composioOutsideNamespaceServers, holdApiOnlyMcpOrigins, offApiOnlyMcpOrigins, offApiOnlyMcpServers } from "./mcp-api-only-origins.js";
 import { declaredKeys, keysOwed, keysOwedRefusal, type RunKeys, runKeysOf, runKeysTriggerSkipped, undeclaredKeys, withCarried } from "./run-keys.js";
@@ -194,7 +194,7 @@ import { COMPOSIO_PER_RUN, type ComposioControl, composioForget, composioNote, c
 import { ComposioTriggers, composioNoPublicUrl } from "./composio-triggers.js";
 import { type ComposioDropped, loopbackWords, mcpServersOverStore, type SaveGuard } from "./mcp-servers-store.js";
 import { MCP_ALLOW_LOOPBACK_ENV, startSwitches, WEBHOOK_PRIVATE_TARGETS_ENV } from "./start-switches.js";
-import type { SourceRecord } from "./mcp-sources.js";
+import { mcpSourceKey, savedByToken, type SourceRecord } from "./mcp-sources.js";
 import { getMcpServer, listMcpServers } from "./mcp-store.js";
 import { privateHostsRoute, saveServerOwn } from "./mcp-private-hosts.js";
 import { metaToolOf } from "./mcp-meta.js";
@@ -407,6 +407,8 @@ export type ServeOptions = {
    *  before anything reads the request. No runner beside it, no owner (accounts and open setup are off), and its share
    *  URLs on `publicUrl` (AGENTRUN_PUBLIC_URL): a start on an address other than loopback without one is refused. */
   shareHost?: boolean;
+  /** Explicit delegation of one-time tool approvals to configured operator tokens; requires accounts off. */
+  hostApprovals?: boolean;
   /** AGENTRUN_API_ONLY_MCP_ORIGINS, read as the environment's is (the serve README's API-only section); only with apiOnly. */
   apiOnlyMcpOrigins?: readonly string[];
   /** AGENTRUN_API_ONLY_WORKSPACE_MCP_PUBLIC_HTTPS=1 (env-switch.ts WORKSPACE_MCP_PUBLIC_HTTPS_ENV): a workspace saves a
@@ -415,6 +417,8 @@ export type ServeOptions = {
   /** AGENTRUN_WORKSPACE_TOKENS (workspace-scope.ts): the ids of the tokens whose every request must carry the
    *  AgentRun-Workspace header; only with apiOnly. */
   workspaceTokens?: readonly string[];
+  /** AGENTRUN_COMPOSIO_PER_RUN_BOOTSTRAP: permit only env-backed per-run Composio saves by the token on the full server. */
+  composioPerRunBootstrap?: boolean;
   /** The launch hook (AGENTRUN_LAUNCH_HOOK_URL and _SECRET, trigger-launch-hook.ts): each trigger firing that would start
    *  a run is handed to the host instead, which starts it through the API. None, firings start their runs here. */
   launchHook?: LaunchHook;
@@ -1140,9 +1144,11 @@ type Handed = { mcp?: RunMcpAuth; model?: string; keys?: RunKeys };
 
 /** The start-time switches a server takes as options (ServeOptions mcpLoopback, webhookPrivateTargets, and the API-only
  *  profile's MCP origins as the server holds them). */
-type SwitchedOn = { mcpLoopback: boolean; webhookPrivateTargets: boolean; apiOnlyMcpOrigins?: readonly string[]; workspaceMcpPublicHttps?: boolean };
+type SwitchedOn = { apiOnly?: boolean; hostApprovals?: boolean; mcpLoopback: boolean; webhookPrivateTargets: boolean; apiOnlyMcpOrigins?: readonly string[]; workspaceMcpPublicHttps?: boolean };
 /** Those switches as `env` sets them, the CLI's way, for a server whose options name neither. */
 const switchedOnBy = (env: NodeJS.ProcessEnv, options: { mcpLoopback?: boolean; webhookPrivateTargets?: boolean } = {}): SwitchedOn => ({
+  apiOnly: env.AGENTRUN_API_ONLY === "1",
+  hostApprovals: ["1", "true"].includes(env[HOST_APPROVALS_ENV]?.trim().toLowerCase() ?? "") && (env.AGENTRUN_API_ONLY === "1" || env.AGENTRUN_ACCOUNTS === "0"),
   mcpLoopback: options.mcpLoopback ?? env[MCP_ALLOW_LOOPBACK_ENV] === "1",
   webhookPrivateTargets: options.webhookPrivateTargets ?? env[WEBHOOK_PRIVATE_TARGETS_ENV] === "1",
 });
@@ -1179,6 +1185,7 @@ function capabilitiesWith(env: NodeJS.ProcessEnv, maxRuns: number, harnesses: Ha
     server: { name: "@parcha/agentrun-serve", version: VERSION, platform: process.platform },
     /** What runs a run here (the contract's `runtimes`, informational): this server's runners, over its one store. */
     runtimes: ["runner"],
+    approvals: { delegated: switched.hostApprovals === true },
     /** How a run is kept from another here (run-child-host.ts runIsolationOf): each a process of its own, and `uid`, each
      *  a user of its own too. */
     run_isolation: isolation,
@@ -1232,7 +1239,7 @@ function capabilitiesWith(env: NodeJS.ProcessEnv, maxRuns: number, harnesses: Ha
       /** Whether a request's workspace keeps it to its own agents, runs, imported packages and files (workspace-scope.ts):
        *  the header that names it, `enforced` on an API-only server alone and `required_for_tokens` when a token must send
        *  it (both set at the answer, as api_keys.routes is), and the operations a scoped request is served (WORKSPACE_ROUTES). */
-      workspaces: { header: WORKSPACE_NAME, enforced: false, required_for_tokens: false, routes: [...WORKSPACE_ROUTES].sort() },
+      workspaces: { header: WORKSPACE_NAME, enforced: false, required_for_tokens: false, routes: [...WORKSPACE_ROUTES, ...(switched.hostApprovals ? ["answerApproval"] : [])].sort() },
       quotes: false,
       usage: { basis: "estimate", meters: ["tokens", "tools", "browser_time", "learning"] },
       efforts: [...EFFORTS],
@@ -1391,6 +1398,7 @@ export function harnessSignInRefusal(options: Pick<ServeOptions, "host" | "publi
 // by the store itself when it opens (StoreFromEarlierVersion), in words, to start fresh: no pre-open scan, no migration.
 
 export async function startServe(options: ServeOptions): Promise<Serve> {
+  if (options.hostApprovals && options.accounts === true) throw new TypeError(`${HOST_APPROVALS_ENV} requires accounts off; the host authenticates and authorizes each individual approval.`);
   // API-only: no console, so no owner to sign in to it (and no setup code printed for a page that is refused).
   if (options.apiOnly) options = { ...options, accounts: false, openSetup: false };
   // The share host: no console, owner or runner either, and its share URLs on its public address alone.
@@ -1771,9 +1779,9 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
   // once here.
   const settings = toolSettingsOverStore(store);
   await settings.load();
-  // Whether anyone can answer an ask here (accounts on), for the runners, which read it from the store at each claim
+  // Whether an owner or delegated host can answer an ask here, for the runners, which read it from the store at each claim
   // (server-approvers.ts): the one way a runner learns it.
-  await writeApprovers(store.settings, options.accounts === true);
+  await writeApprovers(store.settings, options.accounts === true || options.hostApprovals === true);
   mcpServers.toolSettings = () => settings.get();
   // The server's reading, in parts: `env`, its environment with its secrets, saved keys among them (storedKeys);
   // `offers`, what each harness offers, probed from env without the tool keys (offersEnvOf), the one slow part (each
@@ -1845,7 +1853,7 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
   // The box offers are probed once, below, before the first reading is made.
   // With accounts off no one can answer an ask (the answer route takes the owner's session alone): each tool ask is
   // offered for says it needs the password sign-in, as learning's approve does.
-  const askNeeds = (made: ReturnType<typeof capabilitiesWith>) => (options.accounts ? made : { ...made, tools: made.tools.map((tool) => (tool.permissions.includes("ask") ? { ...tool, ask_needs: "password" as const } : tool)) });
+  const askNeeds = (made: ReturnType<typeof capabilitiesWith>) => (options.accounts || options.hostApprovals ? made : { ...made, tools: made.tools.map((tool) => (tool.permissions.includes("ask") ? { ...tool, ask_needs: "password" as const } : tool)) });
   // How this host keeps runs apart, as its runners decide it from the same setting and helper: `uid` where the helper can
   // switch and AGENTRUN_RUN_USER is not `same`. A helper that cannot switch is a runner that refuses to start, in words
   // naming the setting; no run here is then a user of its own, so `process`. Imported here, as the runner beside it
@@ -1854,7 +1862,7 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
   const isolation = await runIsolationOf(base, 1, () => {}).then(runIsolationName, () => "process" as const);
   // The start-time switches as this server was started: its options, else the CLI's variables. mcpLoopback is the
   // option alone, as everywhere it is read here (localInstall): the CLI sets it from AGENTRUN_MCP_ALLOW_LOOPBACK.
-  const switched: SwitchedOn = { mcpLoopback: options.mcpLoopback === true, webhookPrivateTargets: switchedOnBy(process.env, options).webhookPrivateTargets, apiOnlyMcpOrigins, workspaceMcpPublicHttps };
+  const switched: SwitchedOn = { apiOnly: options.apiOnly === true, hostApprovals: options.hostApprovals === true, mcpLoopback: options.mcpLoopback === true, webhookPrivateTargets: switchedOnBy(process.env, options).webhookPrivateTargets, apiOnlyMcpOrigins, workspaceMcpPublicHttps };
   const compose = (runner: RunnerShell = false) => askNeeds(capabilitiesWith(env, maxRuns, offers, learning, needs, settings.get(), boxOffers, toolKeys.refused(), runner, isolation, switched));
   const recompose = () => void (caps = compose());
   // What the offers held now were made from (offersInputs), and the latest probe: one a later probe overtook is dropped.
@@ -2696,7 +2704,7 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
     serverSecrets,
     toolSettings: () => settings.get(),
     planeEnv: () => env,
-    approvers: options.accounts === true,
+    approvers: options.accounts === true || options.hostApprovals === true,
     ...(documents ? { documents: resolve(documents) } : {}),
     ...(boxAllow !== undefined ? { boxAllow } : {}),
     // Whether that is the operator's own setting, not the default: a browser is held to an operator's list alone.
@@ -4784,10 +4792,10 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
         // A per-run Composio server takes a binding (its key is its own); a per_run server takes headers; no other takes either.
         const perRunComposio = composioPerRun(row, await reading(() => mcpStore.settings.get(composioMadeKey(server))));
         if ("composio" in entry) {
-          // A token's binding never calls as a user the owner calls as here (composio-owners.ts), one refusal per profile: on
-          // API-only, where every caller is the token, McpServersOverStore.tokenBinding (which also checks a named account
-          // is listed under the user); on the full profile, the token's binding here. The owner's session binds any user.
-          const refused = perRunComposio && options.apiOnly ? await reading(() => mcpServers.tokenBinding(server, row, entry.composio, field, options.composioControl ?? {}, stopping.signal)) : undefined;
+          // Token-owned per-run rows retain exact ACTIVE-account checks even after the operator disables provisioning.
+          // Every full-profile token also refuses owner users; owner sessions bind as before.
+          const checkAccount = options.apiOnly || (by === "token" && (options.composioPerRunBootstrap === true || savedByToken(await store.settings.get(mcpSourceKey(server)), row.createdAt)));
+          const refused = perRunComposio && checkAccount ? await reading(() => mcpServers.tokenBinding(server, row, entry.composio, field, options.composioControl ?? {}, stopping.signal)) : undefined;
           if (!perRunComposio) issues.push({ field, reason: "not_an_option", message: `The MCP server ${server} is not a per-run Composio server: only one saved through the Composio preset with user_id "${COMPOSIO_PER_RUN}" takes a Composio account from a run.` });
           else if (refused) issues.push(refused);
           else if (!options.apiOnly && by === "token" && ownersUser((owners ??= await ownersComposioUsers(store)), entry.composio.user_id)) issues.push({ field: `${field}.composio_user_id`, reason: "not_allowed", message: "That composio_user_id is a Composio user the owner connects on this install: a run the API token starts or messages binds its own person's Composio user, never the owner's." });
@@ -5783,9 +5791,9 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
       authFailed(`/v2${path}`, `${what}_without_session`);
       throw new ApiError("forbidden", owner ? `A run's live ${what} takes the owner's password sign-in in the console, never a token.` : `A run's live ${what} takes the owner's password sign-in, and this server has no accounts (AGENTRUN_ACCOUNTS=0).`);
     }
-    // Answering a tool call that waits for approval (tool-gate.ts) is the same: the owner's signed-in page alone, never a
-    // token, which the run's own process, an agent's MCP client or a script may hold.
-    if (found.name === "answerApproval" && !byOwnerSession(req) && req.headers.authorization !== undefined) {
+    // Tool approvals require the owner's password session, or an explicitly delegated operator token.
+    // A console cookie rewritten as a token, an API key, and a run credential never carry host authority.
+    if (found.name === "answerApproval" && !byOwnerSession(req) && req.headers.authorization !== undefined && !(options.hostApprovals && !byConsoleSession(req) && startToken(req.headers.authorization, req))) {
       authFailed(`/v2${path}`, "approve_without_session");
       throw new ApiError("forbidden", owner ? "Answering a tool call's approval takes the owner's password sign-in in the console, never a token." : "Answering a tool call's approval takes the owner's password sign-in, and this server has no accounts (AGENTRUN_ACCOUNTS=0).");
     }
@@ -5819,7 +5827,7 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
         }
       });
       // Read through the request's view: a scoped token's save or delete is judged on its workspace's row alone.
-      const checked: SecretRequest = { params, store: mcpStore, apiOnly: options.apiOnly === true, workspace: workspaceNow() };
+      const checked: SecretRequest = { params, store: mcpStore, apiOnly: options.apiOnly === true, workspace: workspaceNow(), composioPerRunBootstrap: options.composioPerRunBootstrap === true };
       if (await writesSecretFor(found.name, body, checked)) {
         authFailed(`/v2${path}`, "secret_without_session");
         // Where the person finishes it: the operation's console page, filled with what the request held that is no
@@ -6384,7 +6392,8 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
         return send(res, 202, { run_id: run.id, cancel_requested: requested, already_terminal: !requested, status: (await runStatusState(run.id)).status });
       }
       case "answerApproval": {
-        // The owner's answer to a tool call that waits for approval (tool-gate.ts): the first answer wins.
+        if (!byOwnerSession(req) && !(options.hostApprovals && tokenUsed.has(req) && !byConsoleSession(req))) throw new ApiError("forbidden", "Only the owner or explicitly delegated operator token can answer this approval.");
+        // The authorized answer to a tool call that waits for approval (tool-gate.ts): the first answer wins.
         const run = await needRun(id);
         const body = await bodyOf(req);
         const issues: InputIssue[] = Object.keys(body).filter((k) => k !== "decision" && k !== "note" && k !== "confirm_destructive").map((k) => ({ field: k, reason: "not_allowed", message: `The body keeps no field ${k}.` }));
@@ -7681,7 +7690,7 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
         if (req.headers.authorization !== undefined && !bearer(req.headers.authorization, req)) authFailed(raw, "wrong_token");
         return fail(new ApiError("bad_request", `The ${WORKSPACE_NAME} header is taken only on a request a server token (AGENTRUN_TOKENS) opens.`));
       }
-      const served = servedScoped(ROUTES, req.method, raw);
+      const served = servedScoped(ROUTES, req.method, raw, options.hostApprovals === true);
       if (served === "none") return fail(new ApiError("not_found", apiOnlyRefusal(raw)));
       if (served === "not_scoped") return fail(new ApiError("forbidden", `${raw} is not served to a request in a workspace (${WORKSPACE_NAME}).`, { details: { reason: "not_scoped" } }));
       return void inWorkspace(named, () => route(req, res, url, raw.slice(3))).catch(fail);
@@ -7692,7 +7701,7 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
     if (shareRoute) return void shareRoute(req, res, raw).catch(fail);
     // API-only (api-only.ts): any address but the run routes is refused here, before the page, the owner's routes, the
     // MCP endpoint, the token-less hooks or the token check read anything of the request.
-    if (options.apiOnly && !servedApiOnly(ROUTES, req.method, raw, apiOnlyMcpOrigins.length > 0, options.launchHook !== undefined)) return fail(new ApiError("not_found", apiOnlyRefusal(raw)));
+    if (options.apiOnly && !servedApiOnly(ROUTES, req.method, raw, apiOnlyMcpOrigins.length > 0, options.launchHook !== undefined, options.hostApprovals === true)) return fail(new ApiError("not_found", apiOnlyRefusal(raw)));
     // Before the page: its cookie must not stand in for the token on the owner's own routes, nor on the MCP endpoint.
     if (owner && (raw === "/v2/setup" || raw === "/v2/setup/import" || raw === "/v2/setup/code" || raw.startsWith("/v2/auth/"))) return void ownerRoute(req, res, raw.slice(3), owner).catch(fail);
     if (raw === MCP_PATH) return void mcp(req, res).catch(fail);

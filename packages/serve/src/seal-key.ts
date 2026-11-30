@@ -159,6 +159,13 @@ export const parametersDigest = (key: Buffer, text: string): string =>
 /** The fingerprint the store records of `key`: an HMAC of a fixed label under it. Neither the key nor a hash of it alone. */
 export const sealKeyFingerprint = (key: Buffer): string => createHmac("sha256", key).update(FINGERPRINT_LABEL).digest("base64url");
 
+/** An opaque commitment to a saved MCP server's name and complete canonical URL. A dedicated HMAC key keeps paths
+ *  and query values private, including values whose guesses a plain hash would let a reader verify. */
+export const mcpEndpointFingerprint = (key: Buffer, server: { readonly name: string; readonly url: string }): string =>
+  createHmac("sha256", createHmac("sha256", key).update("agentrun MCP endpoint fingerprint v1").digest())
+    .update(JSON.stringify([server.name, server.url])).digest("base64url");
+export const MCP_ENDPOINT_FINGERPRINT = /^[A-Za-z0-9_-]{43}$/;
+
 /** The fingerprint a store setting's value records: undefined with none, null for one that does not read. */
 function recordedIn(value: unknown): string | null | undefined {
   if (value === undefined) return undefined;

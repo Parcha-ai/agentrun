@@ -13,6 +13,8 @@ import { createServer } from "node:http";
 import { DatabaseSync } from "node:sqlite";
 import { join } from "node:path";
 import { test } from "node:test";
+import { BACKGROUND_CONTEXT } from "@earendil-works/chord/context";
+import { commitWrites } from "@earendil-works/pi-durable/testing";
 import { atTestEnd, client, dropSchema, freshSchema, onPostgres, PG_URL, postgresOnly, raw, sqliteOnly } from "./store-target.mjs";
 import { storeOn } from "./store-helpers.mjs";
 import { schemaProblems } from "./schema-support.mjs";
@@ -731,6 +733,44 @@ test("a run started unscoped on a workspace's agent reads as that workspace's", 
   assert.ok(TABLE.listAllRuns.list((await inW1(server, "GET", "/v2/runs")).body).includes(run), "W1 lists it");
   assert.equal((await inW2(server, "GET", `/v2/runs/${run}`)).status, 404, "W2 does not");
   assert.ok(!TABLE.listAllRuns.list((await inW2(server, "GET", "/v2/runs")).body).includes(run));
+});
+
+for (const hostApprovals of [false, true]) test(`workspace approval authority is ${hostApprovals ? "delegated to its server token" : "disabled"}, and never reaches another workspace's run`, async (t) => {
+  await serverStoreOnTarget();
+  const server = await scopedServer(t, { accounts: false, hostApprovals });
+  assert.equal((await server.store.schemaState()).version, onPostgres ? Math.max(...migrationsIn().map(one => one.version)) : SCHEMA_VERSION);
+  const { run } = await seedW1(server);
+  const claim = await server.store.claim(run, "approval-fixture", { leaseMs: 60_000 });
+  const journal = server.store.journal(claim);
+  const callId = "workspace-call";
+  const conversationId = await journal.mintId();
+  const askedAt = Date.parse("2026-11-08T05:00:00Z");
+  const user = { id: await journal.mintId(), conversationId, kind: "pi.user", model: [{ role: "user", content: "Fetch the page.", timestamp: askedAt }] };
+  const assistant = { id: await journal.mintId(), conversationId, kind: "pi.assistant", model: [{ role: "assistant", stopReason: "tool_use", content: [{ type: "toolCall", id: callId, name: "web_fetch", arguments: { url: "https://example.test" } }], timestamp: askedAt }] };
+  const entry = { id: await journal.mintId(), conversationId, kind: "agentrun.ask", data: { callId, tool: "web_fetch", args: { url: "https://example.test" }, requestedAt: "2026-11-08T05:00:00Z" } };
+  await commitWrites(journal, [{ type: "conversation", value: { id: conversationId } }, ...[user, assistant, entry].map(value => ({ type: "entry", value }))], BACKGROUND_CONTEXT);
+  await server.store.release(claim);
+  const path = `/v2/runs/${run}/approvals/${callId}`;
+  const body = { decision: "allow" };
+  const waiting = await inW1(server, "GET", `/v2/runs/${run}`);
+  assert.equal(waiting.body.pending?.id, callId, `the real run journal holds an unanswered approval: ${waiting.text}`);
+  assert.equal((await send(server, "POST", path, { body })).status, 403, "a workspace-required token cannot omit its workspace");
+  const other = await inW2(server, "POST", path, { body });
+  const missing = await inW2(server, "POST", path.replace(run, missingLike(run)), { body });
+  assert.equal(other.status, hostApprovals ? 404 : 403, other.text);
+  assert.equal(shape(other, run), shape(missing, missingLike(run)), "another workspace cannot discover or answer this approval");
+  assert.deepEqual(await server.store.commands(run, 0), [], "rejected requests write no answer");
+  const own = await inW1(server, "POST", path, { body });
+  assert.equal(own.status, hostApprovals ? 204 : 403, own.text);
+  assert.equal((await inW1(server, "GET", "/v2/capabilities")).body.features.workspaces.routes.includes("answerApproval"), hostApprovals, "the advertised workspace routes match the enabled authority");
+  if (!hostApprovals) {
+    assert.deepEqual(await server.store.commands(run, 0), []);
+    return;
+  }
+  assert.equal((await inW1(server, "POST", path, { body })).status, 204, "the same answer is idempotent");
+  const conflicting = await inW1(server, "POST", path, { body: { decision: "deny" } });
+  assert.equal(conflicting.status, 409, conflicting.text);
+  assert.deepEqual((await server.store.commands(run, 0)).map(({ kind, body }) => ({ kind, body })), [{ kind: "approve", body: { approval: callId } }]);
 });
 
 test("a run's file_ids naming a file out of its workspace reads as no file", { timeout: 120_000 }, async (t) => {

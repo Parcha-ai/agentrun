@@ -2947,7 +2947,7 @@ toolkits Composio offers (`{toolkits: [{slug, name}]}`, by name) for the console
 `PUT /v2/settings/mcp-servers/{name}/composio` `{api_key, toolkit, tools, user_id?, auth_config_id?, price_usd?}` makes
 and saves the server. In place of `api_key`, `"api_key_env":
 "COMPOSIO_API_KEY"` or `"AGENTRUN_COMPOSIO_API_KEY"` (in the save and both listings) reads the key from that variable, as the server and each runner were started with it, at each use and keeps no copy: the
-way an [API-only](#api-only) server's token saves one and lists the toolkits and their actions, scoped to a workspace or not. That key is only ever sent to Composio's own origin, fixed in
+way an [API-only](#api-only) server's token saves one and lists the toolkits and their actions, scoped to a workspace or not, or an operator-enabled [per-run bootstrap](#per-run-composio-bootstrap) on the full server. That key is only ever sent to Composio's own origin, fixed in
 code, so a server saved so whose address is anywhere else is refused by name and sent nothing. The body names no
 address or headers (`422 not_allowed`): Composio answers the address. When the toolkit needs your account and `user_id`
 (default `agentrun`) has none active, the answer's `connect_url` is Composio's page to connect it; nothing here signs
@@ -2959,7 +2959,33 @@ server. `price_usd` (0 or more, as a `prices` value) is what each call costs you
 price, so a call is held under its run's cap and booked as the run's tool cost (its trace span's `usd`, the run's
 `cost.usd`), as any priced MCP tool's. A re-save that names no price keeps the server's prices for the actions it still
 lists. Composio's server can leave out an action it was allowed (it did for `HACKERNEWS_GET_FRONTPAGE`), so the answer's
-`not_served` names any chosen action the saved server doesn't list. These routes are the owner's session alone.
+`not_served` names any chosen action the saved server doesn't list. Apart from the documented environment-backed
+provisioning exceptions, these routes are the owner's session alone.
+
+#### Per-run Composio bootstrap
+
+On a full server, the operator can set `AGENTRUN_COMPOSIO_PER_RUN_BOOTSTRAP=1` at startup
+(`ServeOptions.composioPerRunBootstrap` for an embedded server) to let its API token provision per-run Composio
+servers. This keeps source deployment and the console available; it does not enable the API-only profile.
+The operator supplies `COMPOSIO_API_KEY` to the server and each runner through the existing secret delivery path.
+The token's `PUT /v2/settings/mcp-servers/{name}/composio` body is:
+
+```json
+{"api_key_env":"COMPOSIO_API_KEY","toolkit":"github","tools":["GITHUB_GET_REPOSITORY_CONTENT"],"user_id":"per_run","auth_config_id":"ac_example","price_usd":0}
+```
+
+`auth_config_id` and `price_usd` are optional; use the platform's existing enabled auth config when its connected
+accounts depend on that integration. The preset validates the toolkit, actions and config. Literal keys, other
+environment names, fixed user or account identities, addresses, headers and unknown fields remain refused. A save
+can create a new row or replace only a token-owned row with no sealed credential. It cannot overwrite an owner's
+row or stand on an auth config an owner's saved server uses; the existing credential and ownership checks still
+guard concurrent saves. Listing toolkits or actions, OAuth setup and other secret writes still require the owner.
+
+Each token-started run or follow-up verifies a named connected account is ACTIVE under the exact supplied Composio
+user and toolkit, and refuses users the owner calls as here. These checks remain for token-owned per-run rows after
+the switch is disabled. As with API-only per-run servers, use a Composio project whose users belong to the calling
+backend: the runtime cannot distinguish a user connected only in Composio's dashboard from that backend's users.
+Owner-session behavior is unchanged. The switch is off by default; it never copies credentials into agent setups.
 
 A refresh of a saved Composio server also reads its account at Composio, and every read of the server then says it as
 `composio_account: {state, labels?, checked_at}`: `connected` with each account's label (its alias, else the name
@@ -3059,6 +3085,10 @@ letter, at most 32, with no underscores, so `mcp__<server>__<tool>` splits one w
 data directory's store, which holds no value in the clear. The server does not start without its seal key. A `PUT` that
 sends no `token` (or no `headers`) keeps the sealed credential, as long as the auth type and the URL's origin stay the
 same: a saved credential never goes to another origin unless you send it again.
+
+Authenticated saved-server responses include `endpoint_fingerprint`, an opaque commitment to the server's name and
+complete canonical URL under this install's seal key. The displayed URL still hides its path and query. A refresh
+keeps the fingerprint; changing the name, URL or seal key changes it.
 
 Each saved server records where its tools come from, `source` and `toolkit`, which a template's `mcp` needs are matched
 on at apply ([templates](templates/README.md#agentmd)). The source is what made the server, recorded when it is saved
@@ -4221,7 +4251,7 @@ serves these routes alone:
   generic save (`PUT /settings/mcp-servers/{name}`) is a `404` unless the operator names the MCP origins it may save at,
   so by default the token saves no server at an address or with headers of its own. The preview is a `404` on the same
   terms. The refresh, sign-in, Composio tool listing and every other MCP settings route stay refused. On the full server the token's `api_key_env`
-  is `403`, as `api_key` is: the owner's session saves a Composio server there either way;
+  is `403` unless the operator enables the narrower [per-run bootstrap](#per-run-composio-bootstrap); literal `api_key` remains owner-only;
 - a per_run MCP server's save at an origin the operator names: `AGENTRUN_API_ONLY_MCP_ORIGINS`, comma-separated
   http(s) origins (`https://mcp.example.com`), a plain setting. With it, the token's `PUT /settings/mcp-servers/{name}`
   saves `"auth": {"type": "per_run"}` at a listed origin, and each run hands its own credential in `mcp_auth`. Its
@@ -6379,3 +6409,22 @@ pnpm --filter @parcha/agentrun-serve test
 ```
 
 The tests start a real runner on the faux model, both kinds of run: no key, no network.
+
+### Hosted tool approvals
+
+An accounts-off server behind a trusted backend can enable `AGENTRUN_HOST_APPROVALS=1`
+(`hostApprovals: true` when embedded). This works with the full profile, including source
+deployments, or with `AGENTRUN_API_ONLY=1`. Enabling it with accounts on refuses startup.
+`GET /v2/capabilities` reports `approvals.delegated`.
+
+Tools set to `ask` park at each call. The backend reads the run's `pending` approval and,
+after authenticating the person and authorizing their workspace and exact run, sends
+`POST /v2/runs/{run_id}/approvals/{approval_id}` with `decision: "allow"` or `"deny"`.
+An allowed destructive call also requires `confirm_destructive: true`. An answer applies
+to that call alone; the same answer is idempotent and a conflicting answer is refused.
+The backend must keep approval waits alive and expose their decisions to the person.
+
+Only a token configured when the server starts has this delegated authority. Keep it in
+the backend, never in an agent's environment, tools or browser. Console cookies, API keys,
+connector credentials and run credentials cannot answer. Without this opt-in, the owner's
+password session remains the only way to answer approvals.
