@@ -3028,9 +3028,12 @@ through `ui.observe` (`src/conformance/cases/settings.ts`):
   is refused `unsupported` in words: the control API has no op that ends an app. `ui`, `exec`, files, processes, tar,
   `apps.install` and `deadline.extend` are refused in words.
 - **Conformance** (`COMPUTER_PHONE_HARNESS_PLATFORM=ios`, `COMPUTER_PHONE_HARNESS_DEVICE`) only looks: it sends no tap,
-  no text and changes no setting on the owner's iPhone. On the fakes, Core fails: every case that makes a computer beside
-  the run's shared one meets `profile_running`, and touch and apps skip (no files or ui to see a tap by, no stock app
-  known for ios). `test/phone-ios-conformance.test.mjs` pins that result.
+  no text and changes no setting on the owner's iPhone. An iPhone is one device, held by one session at a time, so its
+  run keeps one computer alive at once (`conformanceConcurrency`, 1 on ios): the run's iPhone is ended to make way for
+  each case that makes its own, and made again after. The 10 such cases pass on the fakes; `provider.attach` and
+  `provider.release-older`, which need two computers at once, skip as `single-device provider`, never a pass. On the
+  fakes Core still fails 20/24, on three skips of the iPhone's own: touch has no files or ui to see a tap by, and the
+  suite knows no stock app for ios. `test/phone-ios-conformance.test.mjs` pins that result.
 
 ## boxd
 
@@ -3595,12 +3598,15 @@ An id is resolved through the provider registry, and only there; the usage lists
 resolved from the directory npm was run in. It exits 0 when Core passes, 1 when it fails, 2 on a
 usage error, and 3 on a partial run; `--json` prints the report object (`{ provider, providerVersion, kind,
 daemonMode, image, daemons: [{ computer, role, version, os, arch, fence?, windowManager? }], only?, coreNotRun?, results: [{ id, level,
-group, status, reason?, undeclared? }], core, undeclared, cleanup, computers: { peak, cap? }, notes?, computerNotes? }`).
+group, status, reason?, undeclared?, capped? }], core, undeclared, cleanup, computers: { peak, cap? }, notes?, computerNotes? }`).
 `computers.peak` is the most computers the run had alive at once, each counted from its create's call until its release
 (the text report's `computers alive at once: <peak> at most` line). `--concurrency <n>` (`concurrency` in
 `runConformance`'s options, its `cap`) keeps it at `n` or under, for a vendor plan that keeps fewer: a create waits for a
 computer to be released, the run's computer is deleted while a case that doesn't use it needs room (and made again for
-the next case that does), and a case that needs more at once than `n` fails in words. A failure is listed under
+the next case that does). A case that needs more at once than `n` skips in words, its result's `capped` set to `n`
+(at 1, `single-device provider: this case needs more than 1 computer alive at once, and the run holds 1`): it is no
+pass, so `core` is `"partial"` when every other Core case passed, and the run exits 3. A conformance module's
+`conformanceConcurrency(options)` sets `n` for its own runs when `--concurrency` names none. A failure is listed under
 its line with what the case found. A computer's `role` is `"shared"` for the run's computer, which the cases that need
 none of their own share, else the id of the case that made it. `daemons` holds each computer's first `hello`, one entry
 per computer in the order they answered (empty when none did), so computers of one run that differ are kept apart: a GPU
@@ -3654,6 +3660,9 @@ provider, or a conformance module's:
   the run's clock, which the deadline case reads and waits on, so a 45 s lifetime is waited out on it rather than in
   real time. It reads no earlier than the clock the provider stamps a deadline with. A vendor's module exports none:
   its run waits on the wall clock. `packages/serve/scripts/dial-conformance.mjs` takes it the same way.
+- `export function conformanceConcurrency(options)`, for an account that holds fewer computers at once than the suite
+  makes: the run's cap when `--concurrency` names none, or `undefined` for none. The phone harness gives 1 for its
+  iPhone, which one session at a time holds. It is the test run's alone: the provider's own contract says nothing of it.
 
 Core and Full follow the Kubernetes agent-sandbox conformance levels (KEP-539.2):
 

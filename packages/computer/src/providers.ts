@@ -19,7 +19,8 @@ export type ProviderEnv = Readonly<Record<string, string | undefined>>;
 /**
  * What a conformance module exports, the CLI's contract for a module given by path too: createProvider(), and optionally
  * createDriftedProvider() for the drift case, conformanceImage() for a run that names no image, conformanceNotes for
- * the report, conformanceClock for a host that keeps its own time, mountFor() for the mount cases, dialKit() for a dial
+ * the report, conformanceConcurrency() for an account that holds fewer computers at once than the suite makes,
+ * conformanceClock for a host that keeps its own time, mountFor() for the mount cases, dialKit() for a dial
  * host, and settingsFromEnv(env), the provider's options it reads from the environment by its COMPUTER_<ID>_* names,
  * with ENV, those names by role. The CLI passes each function its options, which a module may ignore.
  */
@@ -31,6 +32,12 @@ export interface ConformanceModule {
 	/** The run's image when --image names none; `signal` is the run's own (Ctrl-C), for one that makes or registers it. */
 	conformanceImage?(options?: object, context?: { signal?: AbortSignal }): string | Promise<string>;
 	conformanceNotes?: string[];
+	/**
+	 * The most computers the run keeps alive at once when --concurrency names none, for the test run alone (a phone
+	 * account's one iPhone: 1); undefined for no cap. A case that needs more at once is skipped in words, and Core is then
+	 * partial, never pass.
+	 */
+	conformanceConcurrency?(options?: object): number | undefined;
 	/**
 	 * The clock the run reads and waits on, where the provider's timers run on one other than the wall clock (a fake
 	 * host's): the deadline case then waits on it rather than in real time. It reads no earlier than the clock the

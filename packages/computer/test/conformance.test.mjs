@@ -444,7 +444,7 @@ test("the CLI exits 2 on a usage error, and says what is wrong", async () => {
 	}
 });
 
-test("--concurrency N caps the computers alive at once: a vendor that keeps two passes at 2 and fails at the default, and the report says the peak", async () => {
+test("--concurrency N caps the computers alive at once: a vendor that keeps two passes at 2 and fails at the default, at 1 the case that needs two skips and Core is partial, and the report says the peak", async () => {
 	// The run's computer, then a case that makes two of its own at once, then the run's computer again.
 	const cases = [pass("health.ping"), pass("provider.two", { computer: "none", run: async (t) => void (await Promise.all([t.create(), t.create()])) }), pass("exec.after")];
 	const run = async (...argv) => {
@@ -460,12 +460,19 @@ test("--concurrency N caps the computers alive at once: a vendor that keeps two 
 	const two = await run("--concurrency", "2");
 	assert.equal(two.code, 0, two.text);
 	assert.match(two.text, /^computers alive at once: 2 at most \(--concurrency 2\)$/m);
-	// At 1 every case runs alone, and a case that needs two at once fails in words, with no create past the cap.
+	// At 1 every case runs alone, and a case that needs two at once skips in words as a single-device provider's, with no
+	// create past the cap: Core is partial, never a pass, and the run exits 3.
 	const one = await run("--concurrency=1");
-	assert.equal(one.code, 1, one.text);
-	assert.match(one.text, /✗ provider\.two: this case needs more than 1 computer alive at once, and --concurrency 1 caps them/);
+	assert.equal(one.code, 3, one.text);
+	assert.match(one.text, /^ {2}- provider\.two: single-device provider: this case needs more than 1 computer alive at once, and the run holds 1$/m);
 	assert.match(one.text, /^computers alive at once: 1 at most \(--concurrency 1\)$/m);
-	assert.match(one.text, /core FAIL 2\/3/);
+	assert.match(one.text, /core PARTIAL 2\/3/);
+	// At 2 with a case that needs three, the skip says the cap and nothing of a single device.
+	const three = [pass("health.ping"), pass("provider.three", { computer: "none", run: async (t) => void (await Promise.all([t.create(), t.create(), t.create()])) })];
+	const out = sink();
+	assert.equal(await main(["--provider", "./fixtures/capped-provider.mjs", "--concurrency", "2", "--json"], { stdout: out, cwd: HERE, cases: three }), 3);
+	const skipped = JSON.parse(out.text()).results.find((r) => r.id === "provider.three");
+	assert.deepEqual(skipped, { id: "provider.three", level: "core", group: "provider", status: "skip", reason: "this case needs more than 2 computers alive at once, and the run holds 2", capped: 2 });
 });
 
 test("--concurrency 1: retries of one request share its computer's room, and a computer whose delete failed is never counted gone", async () => {

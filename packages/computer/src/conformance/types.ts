@@ -218,6 +218,11 @@ export interface CaseResult {
 	 * for this is not this computer's to pass or fail, so it does not fail Core; its reason stays in the report.
 	 */
 	os?: readonly string[];
+	/**
+	 * On a skip: the run's cap (ConformanceOptions.concurrency), which the case needs more computers alive at once than (a
+	 * single-device provider's, at 1). A Core case skipped for this does not fail Core, and makes it partial, never pass.
+	 */
+	capped?: number;
 	/** What the case saw and recorded without asserting it (CaseContext.observe); absent when nothing. */
 	observed?: string[];
 }
@@ -246,7 +251,8 @@ export interface ConformanceReport {
 	/**
 	 * pass when every Core case ran and passed, but those skipped for an optional group the computer does not declare,
 	 * and the run left no computer behind. partial when only left Core cases out and every case that ran passed (a Core
-	 * case skipped for any other reason is not a pass), with nothing left behind: no Core verdict. fail otherwise.
+	 * case skipped for any other reason is not a pass), with nothing left behind: no Core verdict; partial too when every
+	 * Core case passed but those skipped for the run's cap (CaseResult.capped), at least one. fail otherwise.
 	 */
 	core: "pass" | "partial" | "fail";
 	/** What cases needed that the provider or the computer does not declare and its kind does not require. */
@@ -385,7 +391,8 @@ export interface ConformanceOptions {
 	/**
 	 * The most computers alive at once, for a vendor plan or rate limit that keeps fewer: a create waits for one to be
 	 * released, the run's computer is deleted while a case that doesn't use it needs room (and made again for the next
-	 * case that does), and a case that needs more at once than this fails in words. Default no cap.
+	 * case that does), and a case that needs more at once than this is skipped in words (CaseResult.capped). Default no
+	 * cap; the CLI takes a module's conformanceConcurrency when --concurrency is not given.
 	 */
 	concurrency?: number;
 	/**

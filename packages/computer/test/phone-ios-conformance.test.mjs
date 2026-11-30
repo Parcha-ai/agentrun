@@ -73,12 +73,17 @@ test("the phone module runs a cloud iPhone one computer at a time, and leaves An
 	assert.equal(phoneModule.conformanceConcurrency({ env: {} }), undefined);
 });
 
-test("a cloud iPhone, one session at a time: the run's iPhone makes way, 10 of the cases that make their own pass, the 2 that need two at once skip as a single-device provider's, and Core reads partial", { timeout: 120_000 }, async () => {
+test("a cloud iPhone, one session at a time: the run's iPhone makes way, 10 of the cases that make their own pass, the 2 that need two at once skip as a single-device provider's, and only touch and apps keep Core from partial", { timeout: 120_000 }, async () => {
 	const { code, report, fake } = await runCli("phone-harness");
 	const got = statuses(report);
 	const shown = formatReport(report);
-	assert.equal(report.core, "partial", shown);
-	assert.equal(code, 3, "a partial run exits 3: never read as a Core pass");
+	// Core fails on three skips of the iPhone's own, none of them the cap's: a tap or a swipe has nothing to be seen by,
+	// and the suite knows no stock app for ios. Every other Core case passes, or skips for the cap and is set apart.
+	assert.equal(report.core, "fail", shown);
+	assert.equal(code, 1);
+	const apart = (r) => r.status === "skip" && (r.undeclared !== undefined || r.os !== undefined || r.capped !== undefined);
+	assert.deepEqual(report.results.filter((r) => r.level === "core" && r.status !== "pass" && !apart(r)).map((r) => r.id), ["touch.tap", "touch.swipe", "apps.launch-terminate"], shown);
+	assert.match(shown, /^core FAIL 20\/24 /m);
 	assert.deepEqual(report.computers, { peak: 1, cap: 1 }, shown);
 	assert.deepEqual(report.results.filter((r) => r.status === "fail").map((r) => r.id), [], shown);
 	for (const id of OWN_COMPUTER.filter((id) => !TWO_AT_ONCE.includes(id))) assert.equal(got[id], "pass", `${id}: ${reasonOf(report, id)}`);

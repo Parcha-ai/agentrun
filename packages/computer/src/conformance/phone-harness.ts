@@ -263,6 +263,15 @@ export function conformanceImage({ env = process.env }: { env?: Env } = {}): str
 	return settingsFromEnv(env).platform === "ios" ? IOS_IMAGE : PHONE_IMAGE;
 }
 
+/**
+ * The run's cap on phones alive at once: 1 on an iPhone, which one session at a time holds, so the run's iPhone makes way
+ * for each case's own and a case that needs two at once skips as a single-device provider's. An Android run, whose
+ * emulators are made fresh, has none.
+ */
+export function conformanceConcurrency({ env = process.env }: { env?: Env } = {}): number | undefined {
+	return settingsFromEnv(env).platform === "ios" ? 1 : undefined;
+}
+
 export const conformanceNotes: string[] = [
 	"phone-harness: a temporary cloud Android emulator, driven over adb, or with platform ios the account's own cloud iPhone, driven by its control API; an Android is billed by the minute, and a run's phones live at most 10 min",
 	existsSync(UI_FIXTURE_APK)
