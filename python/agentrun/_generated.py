@@ -643,7 +643,7 @@ __all__ = [
     "GetTemplateResponseTemplateMcpItem",
     "GetTemplateResponseTemplateMcpItemToolsItem",
     "GetTemplateResponseTemplateMcpItemToolsItemFile",
-    "GetTemplateResponseTemplateMcpItemToolsItemPinValue1",
+    "GetTemplateResponseTemplateMcpItemToolsItemPinValue",
     "GetTemplateResponseTemplateMcpItemToolsItemPinValue2",
     "GetTemplateResponseTemplateModel",
     "GetTemplateResponseTemplateModelChoicesItem",
@@ -759,7 +759,7 @@ __all__ = [
     "ImportTemplateResponseTemplateMcpItem",
     "ImportTemplateResponseTemplateMcpItemToolsItem",
     "ImportTemplateResponseTemplateMcpItemToolsItemFile",
-    "ImportTemplateResponseTemplateMcpItemToolsItemPinValue1",
+    "ImportTemplateResponseTemplateMcpItemToolsItemPinValue",
     "ImportTemplateResponseTemplateMcpItemToolsItemPinValue2",
     "ImportTemplateResponseTemplateModel",
     "ImportTemplateResponseTemplateModelChoicesItem",
@@ -913,7 +913,7 @@ __all__ = [
     "ListTemplatesResponseTemplatesItemMcpItem",
     "ListTemplatesResponseTemplatesItemMcpItemToolsItem",
     "ListTemplatesResponseTemplatesItemMcpItemToolsItemFile",
-    "ListTemplatesResponseTemplatesItemMcpItemToolsItemPinValue1",
+    "ListTemplatesResponseTemplatesItemMcpItemToolsItemPinValue",
     "ListTemplatesResponseTemplatesItemMcpItemToolsItemPinValue2",
     "ListTemplatesResponseTemplatesItemModel",
     "ListTemplatesResponseTemplatesItemModelChoicesItem",
@@ -1136,12 +1136,11 @@ __all__ = [
     "RestoreSuggestionResponseScan",
     "ResumeRunResponse",
     "ReviewSourceProjectBody",
-    "ReviewSourceProjectBodyObject1",
-    "ReviewSourceProjectBodyObject1ReceiptsItem1",
-    "ReviewSourceProjectBodyObject1ReceiptsItem2",
-    "ReviewSourceProjectBodyObject2",
-    "ReviewSourceProjectBodyObject2ReceiptsItem1",
-    "ReviewSourceProjectBodyObject2ReceiptsItem2",
+    "ReviewSourceProjectBody2",
+    "ReviewSourceProjectBody2ReceiptsItem1",
+    "ReviewSourceProjectBody2ReceiptsItem2",
+    "ReviewSourceProjectBodyReceiptsItem1",
+    "ReviewSourceProjectBodyReceiptsItem2",
     "ReviewSourceProjectResponse",
     "ReviewSourceProjectResponseBlockersItem",
     "ReviewSourceProjectResponseConnection",
@@ -4303,38 +4302,35 @@ class RestoreSourceSetupResponse(TypedDict):
     restored: Literal[True]
 
 
-ReviewSourceProjectBody: TypeAlias = "ReviewSourceProjectBodyObject1 | ReviewSourceProjectBodyObject2"
+class ReviewSourceProjectBody(TypedDict):
+    receipts: list[ReviewSourceProjectBodyReceiptsItem1 | ReviewSourceProjectBodyReceiptsItem2]
 
 
-class ReviewSourceProjectBodyObject1(TypedDict):
-    receipts: list[ReviewSourceProjectBodyObject1ReceiptsItem1 | ReviewSourceProjectBodyObject1ReceiptsItem2]
-
-
-class ReviewSourceProjectBodyObject1ReceiptsItem1(TypedDict):
+class ReviewSourceProjectBodyReceiptsItem1(TypedDict):
     run_id: str
     entry_id: int
 
 
-class ReviewSourceProjectBodyObject1ReceiptsItem2(TypedDict):
+class ReviewSourceProjectBodyReceiptsItem2(TypedDict):
     run_id: str
     entry_id: None
     attempt_epoch: int
 
 
-class ReviewSourceProjectBodyObject2(TypedDict):
+class ReviewSourceProjectBody2(TypedDict):
     snapshot: str
     revision: str
     current_project: str
-    receipts: list[ReviewSourceProjectBodyObject2ReceiptsItem1 | ReviewSourceProjectBodyObject2ReceiptsItem2]
+    receipts: list[ReviewSourceProjectBody2ReceiptsItem1 | ReviewSourceProjectBody2ReceiptsItem2]
     request_id: str
 
 
-class ReviewSourceProjectBodyObject2ReceiptsItem1(TypedDict):
+class ReviewSourceProjectBody2ReceiptsItem1(TypedDict):
     run_id: str
     entry_id: int
 
 
-class ReviewSourceProjectBodyObject2ReceiptsItem2(TypedDict):
+class ReviewSourceProjectBody2ReceiptsItem2(TypedDict):
     run_id: str
     entry_id: None
     attempt_epoch: int
@@ -11486,11 +11482,11 @@ class _GetTemplateResponseTemplateMcpItemToolsItemRequired(TypedDict):
 
 
 class GetTemplateResponseTemplateMcpItemToolsItem(_GetTemplateResponseTemplateMcpItemToolsItemRequired, total=False):
-    pin: dict[str, str | float | bool | None | list[str | float | bool | None] | GetTemplateResponseTemplateMcpItemToolsItemPinValue1 | GetTemplateResponseTemplateMcpItemToolsItemPinValue2]
+    pin: dict[str, str | float | bool | None | list[str | float | bool | None] | GetTemplateResponseTemplateMcpItemToolsItemPinValue | GetTemplateResponseTemplateMcpItemToolsItemPinValue2]
     file: GetTemplateResponseTemplateMcpItemToolsItemFile
 
 
-class GetTemplateResponseTemplateMcpItemToolsItemPinValue1(TypedDict):
+class GetTemplateResponseTemplateMcpItemToolsItemPinValue(TypedDict):
     keys: list[str]
 
 
@@ -11650,11 +11646,11 @@ class _ImportTemplateResponseTemplateMcpItemToolsItemRequired(TypedDict):
 
 
 class ImportTemplateResponseTemplateMcpItemToolsItem(_ImportTemplateResponseTemplateMcpItemToolsItemRequired, total=False):
-    pin: dict[str, str | float | bool | None | list[str | float | bool | None] | ImportTemplateResponseTemplateMcpItemToolsItemPinValue1 | ImportTemplateResponseTemplateMcpItemToolsItemPinValue2]
+    pin: dict[str, str | float | bool | None | list[str | float | bool | None] | ImportTemplateResponseTemplateMcpItemToolsItemPinValue | ImportTemplateResponseTemplateMcpItemToolsItemPinValue2]
     file: ImportTemplateResponseTemplateMcpItemToolsItemFile
 
 
-class ImportTemplateResponseTemplateMcpItemToolsItemPinValue1(TypedDict):
+class ImportTemplateResponseTemplateMcpItemToolsItemPinValue(TypedDict):
     keys: list[str]
 
 
@@ -11795,11 +11791,11 @@ class _ListTemplatesResponseTemplatesItemMcpItemToolsItemRequired(TypedDict):
 
 
 class ListTemplatesResponseTemplatesItemMcpItemToolsItem(_ListTemplatesResponseTemplatesItemMcpItemToolsItemRequired, total=False):
-    pin: dict[str, str | float | bool | None | list[str | float | bool | None] | ListTemplatesResponseTemplatesItemMcpItemToolsItemPinValue1 | ListTemplatesResponseTemplatesItemMcpItemToolsItemPinValue2]
+    pin: dict[str, str | float | bool | None | list[str | float | bool | None] | ListTemplatesResponseTemplatesItemMcpItemToolsItemPinValue | ListTemplatesResponseTemplatesItemMcpItemToolsItemPinValue2]
     file: ListTemplatesResponseTemplatesItemMcpItemToolsItemFile
 
 
-class ListTemplatesResponseTemplatesItemMcpItemToolsItemPinValue1(TypedDict):
+class ListTemplatesResponseTemplatesItemMcpItemToolsItemPinValue(TypedDict):
     keys: list[str]
 
 
@@ -14331,7 +14327,7 @@ class AgentsResource(Group):
         """Restore only an exact accepted setup cache without changing agent or project state (POST /agents/{agent_id}/source/restore)."""
         return self._call("restoreSourceSetup", (agent_id,), body, None, timeout=timeout)
 
-    def review_source_project(self, agent_id: str, body: ReviewSourceProjectBody, *, timeout: float | None = None) -> ReviewSourceProjectResponse:
+    def review_source_project(self, agent_id: str, body: ReviewSourceProjectBody | ReviewSourceProjectBody2, *, timeout: float | None = None) -> ReviewSourceProjectResponse:
         """Acknowledge exact unresolved run receipts and allow later runs to use the saved project (POST /agents/{agent_id}/source/project-review)."""
         return self._call("reviewSourceProject", (agent_id,), body, None, timeout=timeout)
 
