@@ -4,6 +4,7 @@ import { uuidv7 } from "../ids.js";
 import { ApiError } from "../errors.js";
 import { factsOf, harnessForSourceProtocol } from "../harness-table.js";
 import { sourceRuntimeProtocol } from "../native/source-snapshot-types.js";
+import { SOURCE_CODEX_THINKING } from "../native/source-codex-config.js";
 import { chooseModel } from "../model.js";
 import { formOf, pickerCandidates } from "../model-form.js";
 import type { SourceSnapshot, SourceSnapshotTool } from "../native/source-snapshot-types.js";
@@ -292,6 +293,7 @@ export function destinationPreparation(store: Store, agentId: string, options: {
       // route preference, otherwise ask the registered source wire's vendor for the exact ID.
       const facts = factsOf(env, harness), vendor = facts && wireOf(facts.wire)?.vendor;
       if (snapshot.configuration.thinking && !(facts?.thinking as readonly string[] | undefined)?.includes(snapshot.configuration.thinking)
+        && !(sourceRuntimeProtocol(snapshot.source.runtime) === "codex-json" && (SOURCE_CODEX_THINKING as readonly string[]).includes(snapshot.configuration.thinking))
         && !(sourceRuntimeProtocol(snapshot.source.runtime) === "pi-settings" && ["low", "medium", "high", "xhigh", "max"].includes(snapshot.configuration.thinking)))
         return refused("reasoning_mapping", "The destination harness cannot preserve the source reasoning effort exactly.", "configuration.thinking");
       if (!matches.length && vendor && !env.AGENT_MODEL_BASE_URL && !source.includes("/")) matches.push(formOf(env, vendor, source));

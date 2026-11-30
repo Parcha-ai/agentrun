@@ -554,14 +554,14 @@ test("Mode 2 (the server's Archil settings saved): the CLI still works in the ru
   assert.deepEqual(outbound, [], "and nothing left this machine");
 });
 
-for (const harness of ["codex", "claude-agent"]) test(`a moved ${harness} claim discovers skills from the full seeded workspace and preserves task deletions`, async t => {
+for (const [harness, effort] of [["codex", "max"], ["codex", "ultra"], ["claude-agent", "max"]]) test(`a moved ${harness} claim preserves native ${effort} effort and seeded skills through task deletions`, async t => {
   const binding = { id: "a".repeat(64), snapshot: "b".repeat(64), project: "b".repeat(64), configuration: "c".repeat(64) };
   const marker = JSON.stringify({ version: 1, digest: binding.project, phase: "complete" });
   const sourceProject = { version: 1, sourceId: binding.id, baselineRevision: "rev-1", digest: binding.project, receipt: createHash("sha256").update(marker).digest("hex") };
   const authored = "---\nname: check\ndescription: Read the binary reference and execute its authored script.\n---\nUse assets/reference.bin and scripts/check.sh.\n";
   const { sourceRunControlFolder } = await import("../dist/workspace/paths.js");
   const { spec: built, dir } = await specOn(t, harness, { body: { sourceSync: binding, skills: { "check/SKILL.md": "ignored hash", "removed/SKILL.md": "ignored hash" } },
-    skills: { "check/SKILL.md": authored, "removed/SKILL.md": "Removed by the previous turn." }, launch: { sourceProject },
+    skills: { "check/SKILL.md": authored, "removed/SKILL.md": "Removed by the previous turn." }, launch: { sourceProject, effort },
     ...(harness === "claude-agent" ? { model: { provider: "anthropic", modelId: "claude-haiku-5-5" }, env: { ANTHROPIC_API_KEY: `not-a-secret-${"anthropic"}` } } : {}),
     prepare: async data => {
       await linkHarnesses(data);
@@ -571,6 +571,7 @@ for (const harness of ["codex", "claude-agent"]) test(`a moved ${harness} claim 
       writeFileSync(join(skill, "SKILL.md"), authored); writeFileSync(join(skill, "assets", "reference.bin"), Buffer.from([0, 255, 128]));
       writeFileSync(join(skill, "scripts", "check.sh"), "#!/bin/sh\nprintf checked\n", { mode: 0o755 });
     } });
+  assert.equal(built.session.thinking, effort, "verified source effort reaches the actual CLI session unchanged");
   assert.match(built.session.system.join("\n"), /\.agents\/skills\/check\/SKILL\.md/);
   assert.equal(existsSync(join(runFolder(dir, "agent-1", RUN), ".agents", "skills", "removed")), false, "claim must not resurrect a deleted authored skill");
   assert.deepEqual(readFileSync(join(runFolder(dir, "agent-1", RUN), ".agents", "skills", "check", "assets", "reference.bin")), Buffer.from([0, 255, 128]));
