@@ -145,6 +145,17 @@ test("a call made inside a call whose output the transcript holds is told as don
   assert.doesNotMatch(note, /toolu_script\/k1: completed\. Its result is in the conversation/, 'a script returns what it chooses, not each call\'s result');
 });
 
+test("a result before the last compaction is not in the conversation the CLI resumes: only results after its boundary count as shown", async () => {
+  const { answeredCalls } = await import('../dist/resume.js');
+  const result = (id) => ({ type: 'user', message: { role: 'user', content: [{ type: 'tool_result', tool_use_id: id, content: 'x' }] } });
+  const boundary = { type: 'system', subtype: 'compact_boundary', content: 'Conversation compacted' };
+  const summary = { type: 'user', isCompactSummary: true, message: { role: 'user', content: 'Summary of the conversation so far.' } };
+  const sidechain = { ...result('toolu_side'), isSidechain: true };
+  assert.deepEqual([...answeredCalls([result('toolu_a'), result('toolu_b'), sidechain])].sort(), ['toolu_a', 'toolu_b'], 'no compaction: every main-line result');
+  assert.deepEqual([...answeredCalls([result('toolu_a'), boundary, summary, result('toolu_b'), sidechain])], ['toolu_b'], 'after a compaction: only what follows its boundary');
+  assert.deepEqual([...answeredCalls([result('toolu_a'), boundary, summary, result('toolu_b'), boundary, summary])], [], 'only the last boundary counts');
+});
+
 test("the fake's snapshot rule is the real CLI's, case by case, as measured (Agent SDK 0.3.286)", () => {
   // Each case: the launches of one session, [append, snapshot], and the append each request carried on the wire.
   const cases = [
