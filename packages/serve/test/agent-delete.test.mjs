@@ -122,6 +122,8 @@ test("DELETE /agents/{id} removes an external agent's runs, finished and running
   await keepRunDisk(store, runs[0], "dsk-c0570000000000c1");
   await store.settings.put(sourceMaterializationKey(runs[0]), { version: 1, runId: runs[0] });
   await store.settings.put(sourceMaterializationKey("another-run"), { version: 1, runId: "another-run" });
+  await store.settings.put(`source-sync.tool-selection.${agentId}`, { selection: { added_tools: [] } });
+  await store.settings.put(`source-sync.tool-selection.${agentId}.sibling`, { selection: { added_tools: [] } });
   const before = rowsOf(data, agentId, runs);
   assert.ok(before.agents === 1 && before.revisions === 1 && before.named === 2 && before.runs >= 2 && before.triggers === 1 && before.launches === 2 && before.journal > 0, JSON.stringify(before));
   assert.ok(existsSync(join(data, "disk", "agents", agentDir(agentId))), "the agent has a folder on the disk");
@@ -138,6 +140,8 @@ test("DELETE /agents/{id} removes an external agent's runs, finished and running
   assert.equal(await store.settings.get(runDiskKey(runs[0])), undefined, "its run's disk setting is gone");
   assert.equal(await store.settings.get(sourceMaterializationKey(runs[0])), undefined, "its private setup verification is gone");
   assert.deepEqual(await store.settings.get(sourceMaterializationKey("another-run")), { version: 1, runId: "another-run" });
+  assert.equal(await store.settings.get(`source-sync.tool-selection.${agentId}`), undefined);
+  assert.deepEqual(await store.settings.get(`source-sync.tool-selection.${agentId}.sibling`), { selection: { added_tools: [] } });
 
   // The idempotency key its first run was made under answers nothing of it any more: the same key starts a new agent.
   const again = await api("POST", "/runs", inline("What is six times seven?"), { "idempotency-key": "delete-me-once" });

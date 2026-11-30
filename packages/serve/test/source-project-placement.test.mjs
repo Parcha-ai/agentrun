@@ -9,6 +9,7 @@ import { launchBody, readLaunchBody } from "../dist/run-launch.js";
 import { checkedSourcePreparation } from "../dist/source-sync/preparation-mode.js";
 import { ArchilExecUnsupported } from "../dist/workspace/archil-exec.js";
 import { WorkspaceError } from "../dist/workspace/workspace.js";
+import { toolSelectionDigest, toolSelectionKey } from "../dist/source-sync/tool-selection.js";
 
 const receipt = { version: 1, sourceId: "c".repeat(64), baselineRevision: "revision-1", digest: "a".repeat(64), receipt: "b".repeat(64) };
 const revision = { id: "revision-1", agentId: "agent-1", kind: "agentic", body: { instructions: "Answer.", tools: [], skills: {}, sourceSync: { id: "c".repeat(64), snapshot: "a".repeat(64), project: "a".repeat(64), configuration: "d".repeat(64) } }, createdAt: 0 };
@@ -52,6 +53,34 @@ test("an incomplete project refuses admission and rolls back already placed uplo
     order.push("upload"); return { launch: { ...launch, filesPlaced: true }, undo: async () => { order.push("undo-upload"); } };
   } }, project: { place: async () => { order.push("project"); throw error; } } }), entry, { ...body, file_ids: ["input-1"] }), actual => actual === error);
   assert.equal(await store.runs.get("run-1"), undefined); assert.deepEqual(order, ["upload", "project", "undo-upload"]);
+});
+
+test("source tool selection refuses old revisions and staged choices before project persistence, and fences changes during placement", async t => {
+  const store = await fixture(t), selection = { snapshot: receipt.digest, source_tools: [], added_tools: [], catalog_digest: 'e'.repeat(64), native_exclusions: ['subagents'] };
+  const record = { selection, catalog: {} }, selected = { ...revision, id: 'selected', body: { ...revision.body, sourceSync: { ...revision.body.sourceSync, toolSelection: toolSelectionDigest(record) } } };
+  await store.agents.addRevision({ agentId: entry.agent.id, ...selected, ifCurrent: revision.id });
+  await store.settings.put(toolSelectionKey(entry.agent.id), record);
+  let placements = 0, undone = 0;
+  const placed = launch => ({ ...launch, sourceProject: { ...receipt, baselineRevision: selected.id } });
+  const project = { place: async ({ launch }) => { placements++; return { launch: placed(launch), undo: async () => { undone++; } }; } };
+  await assert.rejects(startRun(store, deps({ project }), entry, body), error => error.code === 'agent_not_runnable');
+  assert.equal(placements, 0, 'an explicitly pinned pre-selection revision cannot recreate deselected grants');
+  await store.settings.put(toolSelectionKey(entry.agent.id), { ...record, stage: 'applying' });
+  const selectedDeps = deps({ pinnedOf: async () => ({ revision: selected, version: 2 }), project });
+  await assert.rejects(startRun(store, selectedDeps, entry, body), error => error.code === 'agent_not_runnable');
+  assert.equal(placements, 0);
+  await store.settings.put(toolSelectionKey(entry.agent.id), { ...record, selection: { ...selection, native_exclusions: [] } });
+  await assert.rejects(startRun(store, selectedDeps, entry, body), error => error.code === 'agent_not_runnable');
+  assert.equal(placements, 0, 'a revision accepted under different native consent cannot allocate project files');
+  await store.settings.put(toolSelectionKey(entry.agent.id), record);
+  await assert.rejects(startRun(store, { ...selectedDeps, project: { place: async ({ launch }) => {
+    placements++; await store.settings.put(toolSelectionKey(entry.agent.id), { ...record, stage: 'changed-after-admission-check' });
+    return { launch: placed(launch), undo: async () => { undone++; } };
+  } } }, entry, body), error => error instanceof StoreConstraint);
+  assert.equal(placements, 1); assert.equal(undone, 1);
+  assert.equal(await store.runs.get('run-1'), undefined, 'the final store transaction rejects a concurrent choice change');
+  await store.settings.put(toolSelectionKey(entry.agent.id), record);
+  assert.equal((await startRun(store, selectedDeps, entry, body)).revisionId, selected.id);
 });
 
 test("confirmed unsupported source preparation refuses admission without a retryable response; uncertain preparation stays uncertain", async t => {

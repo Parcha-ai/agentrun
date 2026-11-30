@@ -21,6 +21,8 @@ export interface SourceSyncBinding {
   readonly project: string;
   /** Hash of the last applied configuration. An ordinary edit retains this baseline, so a later sync detects it. */
   readonly configuration: string;
+  /** The destination-owned choice applied to this revision; source bytes remain immutable. */
+  readonly toolSelection?: string;
 }
 
 export function sourceSyncOf(body: unknown): SourceSyncBinding | undefined {
@@ -28,7 +30,9 @@ export function sourceSyncOf(body: unknown): SourceSyncBinding | undefined {
   const value = (body as { sourceSync?: unknown }).sourceSync;
   if (!value || typeof value !== "object") return undefined;
   const row = value as Record<string, unknown>;
-  if (Object.keys(row).length !== 4 || typeof row.id !== "string" || !/^[a-f0-9]{64}$/.test(row.id)) return undefined;
+  if (Object.keys(row).length !== (row.toolSelection === undefined ? 4 : 5) || Object.keys(row).some(key => !["id", "snapshot", "project", "configuration", "toolSelection"].includes(key))
+    || typeof row.id !== "string" || !/^[a-f0-9]{64}$/.test(row.id)
+    || row.toolSelection !== undefined && (typeof row.toolSelection !== "string" || !/^[a-f0-9]{64}$/.test(row.toolSelection))) return undefined;
   for (const key of ["snapshot", "project", "configuration"]) if (typeof row[key] !== "string" || !/^[a-f0-9]{64}$/.test(row[key])) return undefined;
   return value as SourceSyncBinding;
 }

@@ -3,6 +3,8 @@ import { CALLS_PAGE_ROWS } from "./timeline/index.js";
 import { prepareProjectSkillEdit } from "./source-sync/skill-edits.js";
 import { sourceSyncOf } from "./source-sync/types.js";
 import { assertSourceDeployed, SOURCE_DEPLOYMENT_CAPABILITY } from "./source-sync/deployment.js";
+import { guardedToolSelection, readToolSelection, saveToolSelection, sourceNativeExclusionChoice, sourceToolSelectionChoice } from "./source-sync/tool-selection.js";
+import { validateSourceToolSelection } from "./source-sync/destination.js";
 import { sourceService, SOURCE_BODY_BYTES } from "./source-sync/service.js";
 import { destinationPreparation, bindSourceTool } from "./source-sync/destination.js";
 import { prepareSource, SourcePreparationError } from "./source-sync/prepare.js";
@@ -12,7 +14,7 @@ import { projectPlacement } from "./source-sync/projects.js";
 import { checkedSourcePreparation, sourcePreparationMaterialization } from "./source-sync/preparation-mode.js";
 import { auxiliaryAdmitter } from "./source-sync/auxiliary.js";
 import { openRunPlacement, sourceSnapshotReader } from "./source-sync/workspace.js";
-import { SOURCE_FAILURES, configurationDigest, type SourceFailureCode } from "./source-sync/registry.js";
+import { SOURCE_FAILURES, configurationDigest, sourceKey, type SourceFailureCode } from "./source-sync/registry.js";
 import type { SourceSnapshot } from "./native/source-snapshot-types.js";
 import type {RunLaunch} from "./run-launch.js";
 import { CliLearningConnections } from "./cli-learning/connections.js";
@@ -758,6 +760,8 @@ export const ROUTES: readonly Route[] = [
   {method:"POST",pattern:/^\/agents\/([^/]+)\/source\/restore$/,name:"restoreSourceSetup"},
   {method:"PATCH",pattern:/^\/agents\/([^/]+)\/source$/,name:"setSourceSync"},
   {method:"POST",pattern:/^\/agents\/([^/]+)\/source\/move$/,name:"moveSourceAgent"},
+  {method:"PUT",pattern:/^\/agents\/([^/]+)\/source\/tool-selection$/,name:"setSourceToolSelection"},
+  {method:"PUT",pattern:/^\/agents\/([^/]+)\/source\/native-exclusions$/,name:"setSourceNativeExclusions"},
   {method:"POST",pattern:/^\/agents\/([^/]+)\/source\/tools$/,name:"bindSourceTool"},
   {method:"POST",pattern:/^\/agents\/([^/]+)\/source\/resolve$/,name:"resolveSourceSync"},
   {method:"POST",pattern:/^\/agents\/([^/]+)\/source\/project-review$/,name:"reviewSourceProject"},
@@ -2644,7 +2648,21 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
     const placed = await checkedSourcePreparation(() => sourceProjects.place({ agentId: entry.agent.id, runId: uuidv7(), revision,
       launch: { input: "", title: "Source preparation", place: resolvePlace((prepared.revision.body as AgenticBody).place as Place | undefined, { mode: "runner" }) } }));
     await placed?.undo();
-  }, agentId => localSources.authorize(agentId));
+  }, agentId => localSources.authorize(agentId), async (entry, snapshot) => {
+    const revision = entry.revision!;
+    if (revision.kind !== "agentic") throw new ApiError("agent_not_runnable", "An imported setup requires an agentic revision.");
+    const body = revision.body as AgenticBody;
+    const place = resolvePlace(body.place as Place | undefined, await fallbackPlace(revision.kind, body.tools ?? []));
+    const setting = body.computer ?? computerOfPlace(place);
+    const ready = await computerReady(setting);
+    if ("refused" in ready) throw new ApiError("agent_not_runnable", ready.refused);
+    if (!await loadArchilSettings(store, sourceWorkspaces.env)) {
+      if (!checkedIsolation.ok) throw new ApiError("agent_not_runnable", checkedIsolation.error instanceof Error ? checkedIsolation.error.message : "This runner cannot provide its configured run isolation.");
+      if (checkedIsolation.name === "uid") throw new SourcePreparationError([{ code: "project_mode_fidelity", message: "This runner rewrites local project file permissions for per-user isolation. Select a destination that preserves the imported file permissions." }]);
+    }
+    await sourcePreparationMaterialization(store, revision, snapshot, { place }, { env: sourceWorkspaces.env, sealKey,
+      kinds: claimRegistry(), ...(options.faux ? { keyTable: fauxOf().keyTable } : {}) });
+  });
   const sourceProjects = projectPlacement({ snapshots: agentId => sourceSnapshotReader(store, agentId, sourceWorkspaces),
     hold: ({ agentId }) => beginSourceIO(store, agentId, "placement"),
     destination: async target => {
@@ -3648,7 +3666,7 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
       await forgetRunLearning(store.settings, agentId);
       await rm(join(data, "scratch", agentDirName(agentId)), { recursive: true, force: true });
       // Private source metadata is owned by this exact agent. Prefix siblings with dotted IDs are left alone.
-      for (const key of [`source-sync.agent.${agentId}`, `source-sync.local.${agentId}`]) await store.settings.remove(key);
+      for (const key of [`source-sync.agent.${agentId}`, `source-sync.local.${agentId}`, `source-sync.tool-selection.${agentId}`]) await store.settings.remove(key);
       for (const prefix of [`source-sync.tool.${agentId}.`, `source-sync.checkpoint.${agentId}.`]) {
         for (const row of await store.settings.all({ prefix })) if (/^[a-f0-9]{64}$/.test(row.key.slice(prefix.length))) await store.settings.remove(row.key);
       }
@@ -6099,13 +6117,77 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
           throw error;
         }
       }
+      case "setSourceNativeExclusions":
+      case "setSourceToolSelection": {
+        const body = await bodyOf(req);
+        const nativeOnly = found.name === "setSourceNativeExclusions";
+        if (!byOwnerSession(req) && (!tokenUsed.has(req) || byConsoleSession(req))) throw new ApiError("forbidden", "Only the owner or server API token can change source tool choices.");
+        if (typeof body.snapshot !== "string" || !/^[a-f0-9]{64}$/.test(body.snapshot) || typeof body.revision !== "string")
+          throw new ApiError("input_invalid", "Choose the reviewed source snapshot and current agent revision.");
+        const updating = sources.sync.forRequest();
+        await agentWrite(id, async () => {
+          const record = await updating.get(id), entry = await needAgent(id);
+          if (!record?.snapshot) throw new ApiError("agent_not_runnable", "Upload the complete setup before choosing its tools.");
+          if (record.snapshot !== body.snapshot || entry.agent.currentRevision !== body.revision) throw new ApiError("precondition_failed", "The source or revision changed; review the tool choices again.");
+          const snapshot = await updating.options.read(id, record.snapshot), previousChoice = await readToolSelection(store, id);
+          const authority = nativeOnly ? await updating.options.authorize(id, "move") : undefined;
+          const choice = nativeOnly ? sourceNativeExclusionChoice(body, snapshot, previousChoice)
+            : sourceToolSelectionChoice(body, snapshot, previousChoice.selection);
+          const checked = nativeOnly ? { catalog: previousChoice.catalog ?? {} } : await validateSourceToolSelection(store, id, snapshot, choice);
+          // Catalogue availability is independent of a draft's unrelated model or source-account prerequisites.
+          const selected: NewRevision = { id: uuidv7(), kind: "agentic", body: { instructions: "", skills: {}, tools: choice.added_tools } };
+          if (!nativeOnly && choice.added_tools.length) { (await mcpListingOf(selected, entry.revision?.mcpPin, (await store.agents.workspace(id)) ?? null)).pin(); await monidPinOf(selected); }
+          const moved = sourceSyncOf(entry.revision?.body);
+          try {
+            await saveToolSelection(store, id, choice, checked.catalog, moved ? async () => {
+              if (!record.enabled) throw new ApiError("agent_not_runnable", "Resume source sync before changing its tools.");
+              if (await updating.reconcile(id, { destination: true, snapshot: record.snapshot, toolsOnly: true, ...(nativeOnly ? { ifNoActiveRuns: true } : {}) }) === "conflict")
+                throw new ApiError("precondition_failed", "Resolve managed configuration changes before choosing different tools.");
+            } : async () => {
+              const { guards } = await guardedToolSelection(store, id), previous = entry.revision!;
+              await store.agents.addRevision({ agentId: id, id: uuidv7(), kind: previous.kind, body: previous.body, skills: previous.skills,
+                ...(previous.mcpPin ? { mcpPin: previous.mcpPin } : {}), ...(previous.monidPin ? { monidPin: previous.monidPin } : {}),
+                ifCurrent: previous.id, ...(nativeOnly ? { ifNoActiveRuns: true } : {}), settingsGuards: [...guards, ...(authority?.guards ?? []), { key: sourceKey(id), fields: { id: record.id, generation: record.generation, snapshot: record.snapshot, sequence: record.sequence } }] });
+            }, previousChoice);
+          } catch (error) {
+            if (error instanceof SourcePreparationError || error instanceof SnapshotError) throw new ApiError("agent_not_runnable", error.message);
+            throw error;
+          }
+        });
+        return send(res, 200, await sources.status(id, updating.options.read));
+      }
       case "bindSourceTool": {
-        const body = await bodyOf(req), record = await sources.sync.get(id);
-        if (Object.keys(body).some(key => !["tool", "server"].includes(key)) || typeof body.tool !== "string" || typeof body.server !== "string") throw new ApiError("input_invalid", "Choose a source tool and its destination connection.");
-        if (!record?.snapshot) throw new ApiError("agent_not_runnable", "Sync the complete setup before choosing its tool connections.");
-        const snapshot = await sources.sync.options.read(id, record.snapshot), requirement = snapshot.configuration.tools.find(tool => tool.name === body.tool);
-        if (!requirement) throw new ApiError("input_invalid", "Choose a tool required by this source setup.");
-        await bindSourceTool(store, id, requirement, body.server);
+        const body = await bodyOf(req);
+        if (Object.keys(body).some(key => !["tool", "server", "snapshot", "equivalent"].includes(key)) || typeof body.tool !== "string" || typeof body.server !== "string"
+          || body.snapshot !== undefined && (typeof body.snapshot !== "string" || !/^[a-f0-9]{64}$/.test(body.snapshot))) throw new ApiError("input_invalid", "Choose a source tool and its destination connection.");
+        let equivalent: { source_url: string; requirement_digest: string; endpoint_fingerprint: string } | undefined;
+        if (body.equivalent !== undefined) {
+          if (!byOwnerSession(req) && !tokenUsed.has(req)) throw new ApiError("forbidden", "Only the owner or server API token can attest an equivalent source connection.");
+          const proof = body.equivalent;
+          if (!isObject(proof) || Object.keys(proof).some(key => !["source_url", "requirement_digest", "endpoint_fingerprint"].includes(key))
+            || typeof proof.source_url !== "string" || typeof proof.requirement_digest !== "string" || !/^[a-f0-9]{64}$/.test(proof.requirement_digest)
+            || typeof proof.endpoint_fingerprint !== "string" || !/^[A-Za-z0-9_-]{43}$/.test(proof.endpoint_fingerprint)
+            || body.snapshot === undefined) throw new ApiError("input_invalid", "Name the reviewed snapshot and exact source requirement for this equivalent connection.");
+          equivalent = { source_url: proof.source_url, requirement_digest: proof.requirement_digest, endpoint_fingerprint: proof.endpoint_fingerprint };
+        }
+        await agentWrite(id, async () => {
+          const record = await sources.sync.get(id);
+          if (!record?.snapshot) throw new ApiError("agent_not_runnable", "Sync the complete setup before choosing its tool connections.");
+          if (body.snapshot !== undefined && body.snapshot !== record.snapshot) throw new ApiError("precondition_failed", "The source snapshot changed; review it before choosing its tool connections.");
+          const snapshot = await sources.sync.options.read(id, record.snapshot), requirement = snapshot.configuration.tools.find(tool => tool.name === body.tool);
+          if (!requirement) throw new ApiError("input_invalid", "Choose a tool required by this source setup.");
+          const moved = sourceSyncOf((await needAgent(id)).revision?.body);
+          try {
+            await bindSourceTool(store, id, requirement, body.server as string, equivalent, !byOwnerSession(req), moved ? async () => {
+              if (!record.enabled) throw new ApiError("agent_not_runnable", "Resume source sync before changing the deployed connection.");
+              if (await sources.sync.reconcile(id, { destination: true, snapshot: record.snapshot }) === "conflict")
+                throw new ApiError("precondition_failed", "The managed agent has changed. Resolve its source configuration before choosing a different connection.");
+            } : undefined, sealKey);
+          } catch (error) {
+            if (error instanceof SourcePreparationError || error instanceof SnapshotError) throw new ApiError("agent_not_runnable", error.message);
+            throw error;
+          }
+        });
         return send(res, 200, await sources.status(id));
       }
       case "listRemoteConnectors": return send(res, 200, await new RemoteConnectors(store).list());

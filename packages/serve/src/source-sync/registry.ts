@@ -34,6 +34,7 @@ export interface SourceAuthority {
 }
 export interface SourcePreparation {
   readonly revision: NewRevision;
+  readonly toolSelection?: string;
   /** Destination credential/tool generations checked again in the cutover transaction. */
   readonly guards?: readonly SettingsGuard[];
   readonly mcpGuards?: readonly McpGuard[];
@@ -48,6 +49,8 @@ export interface SourceSyncOptions {
   prepare(entry: AgentEntry, snapshot: SourceSnapshot): Promise<SourcePreparation>;
   /** Exercise real destination file/Git/mode preparation before cutover, without admitting or running a task. */
   verifyDestination?(entry: AgentEntry, snapshot: SourceSnapshot, prepared: SourcePreparation): Promise<void>;
+  /** Read current computer/storage prerequisites without materializing an unchanged managed setup. */
+  verifyReadiness?(entry: AgentEntry, snapshot: SourceSnapshot): Promise<void>;
 }
 const hash = (value: unknown): string => createHash("sha256").update(canonical(value)).digest("hex");
 const generation = (): string => randomBytes(24).toString("base64url");
@@ -68,6 +71,11 @@ export function configurationDigest(body: unknown): string {
 }
 const projectDigest = (snapshot: SourceSnapshot): string => hash({ project: snapshot.project, skills: snapshot.skills,
   entries: snapshot.entries.filter(entry => entry.role === "project" || entry.role === "skill").sort((a, b) => a.path.localeCompare(b.path)) });
+function withoutToolChoices(body: AgenticBody): unknown {
+  const { sourceSync: _source, tools: _tools, toolSettings: _settings, ...other } = body;
+  return other;
+}
+
 type PublicationCursor = { generation: string; sequence: number; snapshot: string };
 function checkPublication(record: SourceRecord, input: PublicationCursor, source?: SourceIdentity): void {
   if (!record.enabled || record.generation !== input.generation) throw new ApiError("forbidden", "Source sync is off or its grant changed.");
@@ -77,6 +85,24 @@ function checkPublication(record: SourceRecord, input: PublicationCursor, source
 
 export class SourceSync {
   constructor(readonly store: Store, readonly options: SourceSyncOptions) {}
+
+  /** One request may reuse its freshly verified immutable bytes; later requests always reopen storage. Mutable
+   * source authority, selection, revision and destination rows are never cached. */
+  forRequest(): SourceSync {
+    const reads = new Map<string, Promise<SourceSnapshot>>();
+    return new SourceSync(this.store, { ...this.options, read: (agentId, digest) => {
+      const key = JSON.stringify([agentId, digest]);
+      let pending = reads.get(key);
+      if (!pending) {
+        pending = this.options.read(agentId, digest).then(snapshot => {
+          if (snapshot.digest !== digest) throw new SnapshotError("corrupt", "The stored snapshot does not match its requested digest.");
+          return snapshot;
+        });
+        reads.set(key, pending);
+      }
+      return pending;
+    } });
+  }
 
   async get(agentId: string): Promise<SourceRecord | undefined> {
     return await this.store.settings.get(sourceKey(agentId)) as SourceRecord | undefined;
@@ -245,21 +271,24 @@ export class SourceSync {
   }
 
   /** A source push only changes an already moved agent when its managed configuration still matches our baseline. */
-  async reconcile(agentId: string): Promise<"unchanged" | "applied" | "conflict"> {
+  async reconcile(agentId: string, options: { destination?: boolean; snapshot?: string; toolsOnly?: boolean; ifNoActiveRuns?: boolean } = {}): Promise<"unchanged" | "applied" | "conflict"> {
     const entry = await this.entry(agentId), record = await this.get(agentId), binding = sourceSyncOf(entry.revision!.body);
-    if (!record?.enabled || !binding || binding.id !== record.id || !record.snapshot || binding.snapshot === record.snapshot) return "unchanged";
-    if (await this.conflicts(entry, record)) return "conflict";
+    if (options.destination && (!record?.enabled || !binding || binding.id !== record.id || !record.snapshot
+      || options.snapshot !== undefined && record.snapshot !== options.snapshot)) throw busy();
+    if (!record?.enabled || !binding || binding.id !== record.id || !record.snapshot || binding.snapshot === record.snapshot && !options.destination) return "unchanged";
+    if (await this.conflicts(entry, record, options)) return "conflict";
     const authority = await this.authorized(agentId, "move", record);
-    await this.apply(entry, record, authority, false);
-    return "applied";
+    const updated = await this.apply(entry, record, authority, false, options.destination, options.toolsOnly, options.ifNoActiveRuns);
+    return updated.revision!.id === entry.revision!.id ? "unchanged" : "applied";
   }
 
   /** Project edits and their authored skill closure form one group. A source update cannot publish new skill metadata
    * while silently retaining older script bytes, nor replace the files a managed run changed. */
-  async conflicts(entry: AgentEntry, record: SourceRecord): Promise<boolean> {
+  async conflicts(entry: AgentEntry, record: SourceRecord, options: { destination?: boolean } = {}): Promise<boolean> {
     const binding = sourceSyncOf(entry.revision?.body);
-    if (!binding || !record.snapshot || binding.snapshot === record.snapshot) return false;
+    if (!binding || !record.snapshot || binding.snapshot === record.snapshot && !options.destination) return false;
     if (configurationDigest(entry.revision!.body) !== binding.configuration) return true;
+    if (binding.snapshot === record.snapshot) return false;
     if (binding.project === binding.snapshot) return false;
     const [before, after] = await Promise.all([this.options.read(entry.agent.id, binding.snapshot), this.options.read(entry.agent.id, record.snapshot)]);
     return projectDigest(before) !== projectDigest(after);
@@ -273,25 +302,38 @@ export class SourceSync {
     return this.apply(entry, record, await this.authorized(agentId, "move", record), true);
   }
 
-  private async apply(entry: AgentEntry, record: SourceRecord, authority: SourceAuthority, moving: boolean): Promise<AgentEntry> {
+  private async apply(entry: AgentEntry, record: SourceRecord, authority: SourceAuthority, moving: boolean, skipUnchanged = false, toolsOnly = false, ifNoActiveRuns = false): Promise<AgentEntry> {
     if (!record.enabled || !record.snapshot) throw new ApiError("agent_not_runnable", "Sync a complete setup before moving this agent.");
     if (record.attempt?.blockers.length) throw new ApiError("agent_not_runnable", record.attempt.blockers.map(item => item.message).join(" "));
     const snapshot = await this.options.read(entry.agent.id, record.snapshot);
     if (!snapshot.complete || snapshot.blockers.length || snapshot.digest !== record.snapshot || !matches(snapshot.source, record.source)) throw new ApiError("agent_not_runnable", "The source snapshot is incomplete or does not match its published manifest. Sync again.");
     const prepared = await this.options.prepare(entry, snapshot);
-    await this.options.verifyDestination?.(entry, snapshot, prepared);
     const body = prepared.revision.body as AgenticBody;
     if (prepared.revision.kind !== "agentic" || !isObject(body) || body.native || body.sdk || body.cli_learning) throw new TypeError("Move prepares an independent managed agentic revision");
+    if (skipUnchanged && sourceSyncOf(entry.revision!.body)?.snapshot === record.snapshot && configurationDigest(body) === configurationDigest(entry.revision!.body)
+      && sourceSyncOf(entry.revision!.body)?.toolSelection === prepared.toolSelection
+      && canonical(prepared.revision.mcpPin ?? null) === canonical(entry.revision!.mcpPin ?? null)
+      && canonical(prepared.revision.monidPin ?? null) === canonical(entry.revision!.monidPin ?? null)) {
+      const current = await this.entry(entry.agent.id);
+      if (current.revision!.id !== entry.revision!.id) throw busy();
+      return current;
+    }
     const previous = sourceSyncOf(entry.revision!.body);
+    const unchangedSetup = toolsOnly && !moving && snapshot.scope === "setup" && previous?.id === record.id && previous.snapshot === record.snapshot
+      && canonical(withoutToolChoices(body)) === canonical(withoutToolChoices(entry.revision!.body as AgenticBody))
+      && canonical(prepared.revision.skills ?? null) === canonical(entry.revision!.skills ?? null);
+    if (unchangedSetup && this.options.verifyReadiness) await this.options.verifyReadiness(entry, snapshot);
+    else await this.options.verifyDestination?.(entry, snapshot, prepared);
     const next: NewRevision = { ...prepared.revision, id: uuidv7(), body: { ...body, sourceSync: {
       id: record.id, snapshot: record.snapshot,
       // A separately published managed project checkpoint is a server edit. Configuration sync must not reset it.
       project: !moving && previous?.project !== previous?.snapshot ? previous!.project : record.snapshot,
       configuration: configurationDigest(body),
+      ...(prepared.toolSelection ? { toolSelection: prepared.toolSelection } : {}),
     } } };
     try {
       await this.store.agents.addRevision({ ...next, agentId: entry.agent.id, ifCurrent: entry.revision!.id,
-        ...(moving ? { ifNoActiveRuns: true as const } : {}), settingsGuards: [this.guard(record), ...authority.guards, ...(prepared.guards ?? [])], mcpGuards: prepared.mcpGuards });
+        ...(moving || ifNoActiveRuns ? { ifNoActiveRuns: true as const } : {}), settingsGuards: [this.guard(record), ...authority.guards, ...(prepared.guards ?? [])], mcpGuards: prepared.mcpGuards });
     } catch (error) {
       if (error instanceof ActiveRuns) throw new ApiError("agent_not_runnable", "Finish this agent's active runs before moving it to AgentRun.");
       if (error instanceof RevisionMoved) throw busy();

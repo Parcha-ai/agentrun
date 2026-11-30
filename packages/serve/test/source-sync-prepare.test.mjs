@@ -4,6 +4,7 @@ import { test } from "node:test";
 import { sourceSnapshotDigest } from "../dist/native/source-snapshot-types.js";
 import { prepareSource } from "../dist/source-sync/prepare.js";
 import { sourcePolicy } from "../dist/source-sync/destination.js";
+import { toolSelectionDigest } from "../dist/source-sync/tool-selection.js";
 import { seedEntries } from "../dist/source-sync/snapshots.js";
 
 const sign = value => ({ ...value, digest: sourceSnapshotDigest(value) });
@@ -111,4 +112,40 @@ test("verified empty MCP selection prepares no external grants while retaining a
   assert.ok(made.guards.some(item => item.key === guard.key));
   await refused(prepareSource(sign(source), destination({ tool: async requirement => ({ source: requirement, tools: [] }) })), "tool_identity");
   await refused(prepareSource(sign(source), destination({ tool: async requirement => ({ source: { ...requirement, name: "other" }, tools: [], guards: [guard] }) })), "tool_identity");
+});
+
+test("destination selection omits disabled source credentials and adds only approval-gated catalogue tools", async () => {
+  const s = snapshot(), before = structuredClone(s); let requested;
+  const made = await prepareSource(s, destination({
+    selection: async () => ({ source_tools: [{ name: 'tracker', selected: false }], added_tools: ['monid:apify/search'], digest: 'e'.repeat(64), guards: [guard] }),
+    tool: async () => { throw new Error('disabled source must not resolve or require its account'); },
+    credentials: async names => { requested = names; return { resolved: names }; },
+    policy: async source => ({ source: source.configuration.permissions, tools: ['read'], toolSettings: { 'monid:apify/search': { permission: 'allow' } } }),
+    check: async () => ({ warnings: [{ field: 'definition.tools[1]', reason: 'priced_by_usage', message: 'Usage pricing.' }], stamp: {} }),
+  }));
+  assert.deepEqual(requested, ['model-provider']);
+  assert.deepEqual(made.revision.body.tools, ['read', 'monid:apify/search']);
+  assert.equal(made.revision.body.toolSettings['monid:apify/search'].permission, 'ask');
+  assert.equal(made.toolSelection, 'e'.repeat(64));
+  assert.deepEqual(s, before, 'destination choices never rewrite captured settings or assets');
+});
+
+test("a destination native omission prepares the exact authored setup under its own authority digest", async () => {
+  const value = snapshot(); value.scope = 'setup'; value.entries = value.entries.filter(entry => entry.role !== 'project');
+  value.configuration.permissions = { approval_policy: 'never', sandbox_mode: 'danger-full-access', web_search: 'disabled' };
+  value.configuration.native_tools = { version: '0.172.0', complete: true, source: 'versioned-runtime', capabilities: ['file_read', 'subagents'], disabled: [] };
+  const s = sign(value), before = structuredClone(s), record = { selection: { snapshot: s.digest, source_tools: [{ name: 'tracker', selected: true }], added_tools: [], native_exclusions: ['subagents'] }, catalog: {} };
+  const deps = destination({ selection: async () => ({ ...record.selection, digest: toolSelectionDigest(record), guards: [guard] }),
+    model: async source => ({ sourceModel: source.configuration.model, model: 'openai/fixture-model', harness: 'codex' }),
+    policy: async (source, external, exclusions) => sourcePolicy(source, [{ id: 'docker', available: true, network: 'allowlist' }], external, exclusions) });
+  const made = await prepareSource(s, deps);
+  assert.deepEqual(made.revision.body.tools, ['read', 'mcp:tracker/read_issue']);
+  assert.equal(made.revision.body.harness, 'codex');
+  assert.equal(made.toolSelection, toolSelectionDigest(record));
+  assert.equal(made.revision.skills['inspect/SKILL.md'], Buffer.from(s.blobs[s.entries[0].sha256], 'base64').toString());
+  assert.deepEqual(seedEntries(s), seedEntries(before), 'materialization retains the exact authored bytes, paths and modes');
+  assert.deepEqual(s, before);
+  record.selection.native_exclusions = [];
+  assert.notEqual(made.toolSelection, toolSelectionDigest(record));
+  await refused(prepareSource(s, deps), 'native_capability');
 });

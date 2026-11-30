@@ -14,7 +14,14 @@ Python 3 for descriptor-relative reads; Linux retains its native reader.
 
 Python import calls keep their response type tied to the native or deployment request variant.
 
-Saved MCP server responses include an opaque `endpoint_fingerprint` without revealing the URL path or query.
+Credential-free per-run MCP equivalents require exact source evidence
+and owner or token-owned authority; changing account ownership invalidates the binding.
+
+Saved MCP server responses include an opaque `endpoint_fingerprint` without revealing the URL path or query. Clients
+attesting a per-run source equivalent must send the latest fingerprint in `equivalent.endpoint_fingerprint`; missing
+proof is refused, and an endpoint changed before or during binding must be read again before retrying. Existing
+equivalent bindings without this proof require a new explicit connection choice. Ordinary same-endpoint bindings
+keep their existing request shape.
 
 MCP and OAuth requests honor the installed outbound proxy while retaining their checked destination IP, original TLS hostname and private-network guards. CONNECT carries a proxy-only logical hostname that AgentRun's egress proxy validates against its allowlist and complete DNS answer before dialing the exact requested IP. A failed local DNS lookup can request a bounded complete answer from the selected proxy without opening a destination connection; both sides check every address before pinned CONNECT. Proxy refusal, changed DNS, malformed replies and cancellation fail closed without redirects, direct fallback or credential forwarding.
 
@@ -33,3 +40,13 @@ Immutable setup caches verify and transfer blobs with bounded concurrent I/O. Ev
 Setup-only synced computers stage file bytes and exact mode metadata without requiring storage-side execution. The first attached computer verifies the complete authored file inventory, bytes and physical modes before a claim-fenced proof permits native execution. Later claims retain their own edits without resetting the setup. Direct mounts and complete Git projects keep their verified preparation requirements.
 
 Isolated run processes ask their trusted runner to verify the private placement receipt for its captured claim. The runner checks the live claim and lease before and after verification, returning only the placement result while storage credentials remain on the host.
+
+Moved setups recheck the current managed computer and storage prerequisites without regenerating their configuration. A confirmed unsupported storage preparation is a non-retryable admission refusal; uncertain execution outcomes retain their existing recovery evidence.
+
+Imported agents can select source MCP operations and add explicit destination catalogue tools without changing captured setup files, skills or native permission rules. Disabled source connections require no credentials; additional catalogue tools require approval. Draft and managed edits compare the reviewed snapshot and revision, preserve managed project checkpoints, and prevent new runs from restoring an older tool selection.
+
+A tool-only save reuses freshly verified immutable snapshot bytes within that request and checks current destination readiness without staging unchanged setup files. Changed setup, skill bytes or non-tool configuration retains full destination preparation; later requests and runs recheck their own storage and authority.
+
+Source status reports unsupported native capabilities before destination connection setup, using the same adapter tool mapping as final preparation.
+
+Connected Codex setups can explicitly omit subagents only at the destination, under the reviewed snapshot and revision. The accepted choice is visible in source status and pinned into run admission while captured skills, assets, connection choices and repository bindings remain unchanged. A new source snapshot needs fresh consent, and an uncertain save is reconciled through status without automatically repeating it.

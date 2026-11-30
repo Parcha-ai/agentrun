@@ -1343,10 +1343,12 @@ export type Capabilities = {
   };
   source_deployment?: false | {
     version: 1;
+    tool_selection?: 1;
     setup_restore?: 1;
     runtimes: Array<"claude-code" | "codex" | "pi">;
     scopes: Array<"setup">;
     native_exclusions?: Array<"apps" | "plugins" | "image_generation" | "cloud_skills" | "goals" | "web_search" | "subagents">;
+    destination_native_exclusions?: Array<"subagents">;
   };
   run_isolation?: "uid" | "process";
   runner_refused?: string | null;
@@ -1556,8 +1558,30 @@ export type ArchiveAgentResponse = Record<string, unknown>;
 export type BindSourceToolBody = {
   tool: string;
   server: string;
+  snapshot?: string;
+  equivalent?: {
+    source_url: string;
+    requirement_digest: string;
+    endpoint_fingerprint: string;
+  };
 };
 export type BindSourceToolResponse = {
+  tool_selection?: {
+    native_exclusions?: Array<"subagents">;
+    catalog_digest?: string;
+    snapshot: string;
+    revision: string;
+    source_tools: Array<{
+      name: string;
+      selected: boolean;
+      tools?: Array<string>;
+      available_tools?: Array<{
+        name: string;
+        description?: string;
+      }>;
+    }>;
+    added_tools: Array<string>;
+  };
   project_issues?: Array<{
     run_id: string;
     entry_id: number;
@@ -1600,6 +1624,19 @@ export type BindSourceToolResponse = {
   tools?: number;
   tool_connections?: Array<{
     name: string;
+    requirement?: {
+      name: string;
+      transport: "http" | "stdio";
+      url?: string;
+      credentials: Array<string>;
+      selection?: {
+        dialect: "exact" | "claude";
+        allow: Array<string> | null;
+        deny: Array<string>;
+      };
+      resources?: Array<"list" | "templates" | "read">;
+    };
+    requirement_digest?: string;
     ready: boolean;
     selected?: string;
     candidates: Array<{
@@ -1846,6 +1883,22 @@ export type GetNativeResponse = {
 
 /** Read source sync and managed Move readiness (GET /agents/{agent_id}/source). */
 export type GetSourceSyncResponse = {
+  tool_selection?: {
+    native_exclusions?: Array<"subagents">;
+    catalog_digest?: string;
+    snapshot: string;
+    revision: string;
+    source_tools: Array<{
+      name: string;
+      selected: boolean;
+      tools?: Array<string>;
+      available_tools?: Array<{
+        name: string;
+        description?: string;
+      }>;
+    }>;
+    added_tools: Array<string>;
+  };
   project_issues?: Array<{
     run_id: string;
     entry_id: number;
@@ -1888,6 +1941,19 @@ export type GetSourceSyncResponse = {
   tools?: number;
   tool_connections?: Array<{
     name: string;
+    requirement?: {
+      name: string;
+      transport: "http" | "stdio";
+      url?: string;
+      credentials: Array<string>;
+      selection?: {
+        dialect: "exact" | "claude";
+        allow: Array<string> | null;
+        deny: Array<string>;
+      };
+      resources?: Array<"list" | "templates" | "read">;
+    };
+    requirement_digest?: string;
     ready: boolean;
     selected?: string;
     candidates: Array<{
@@ -2224,6 +2290,22 @@ export type MoveSourceAgentBody = {
 export type MoveSourceAgentResponse = {
   agent: Agent;
   source: {
+    tool_selection?: {
+      native_exclusions?: Array<"subagents">;
+      catalog_digest?: string;
+      snapshot: string;
+      revision: string;
+      source_tools: Array<{
+        name: string;
+        selected: boolean;
+        tools?: Array<string>;
+        available_tools?: Array<{
+          name: string;
+          description?: string;
+        }>;
+      }>;
+      added_tools: Array<string>;
+    };
     project_issues?: Array<{
       run_id: string;
       entry_id: number;
@@ -2266,6 +2348,19 @@ export type MoveSourceAgentResponse = {
     tools?: number;
     tool_connections?: Array<{
       name: string;
+      requirement?: {
+        name: string;
+        transport: "http" | "stdio";
+        url?: string;
+        credentials: Array<string>;
+        selection?: {
+          dialect: "exact" | "claude";
+          allow: Array<string> | null;
+          deny: Array<string>;
+        };
+        resources?: Array<"list" | "templates" | "read">;
+      };
+      requirement_digest?: string;
       ready: boolean;
       selected?: string;
       candidates: Array<{
@@ -2307,6 +2402,22 @@ export type ResolveSourceSyncBody = {
 export type ResolveSourceSyncResponse = {
   agent: Agent;
   source: {
+    tool_selection?: {
+      native_exclusions?: Array<"subagents">;
+      catalog_digest?: string;
+      snapshot: string;
+      revision: string;
+      source_tools: Array<{
+        name: string;
+        selected: boolean;
+        tools?: Array<string>;
+        available_tools?: Array<{
+          name: string;
+          description?: string;
+        }>;
+      }>;
+      added_tools: Array<string>;
+    };
     project_issues?: Array<{
       run_id: string;
       entry_id: number;
@@ -2349,6 +2460,19 @@ export type ResolveSourceSyncResponse = {
     tools?: number;
     tool_connections?: Array<{
       name: string;
+      requirement?: {
+        name: string;
+        transport: "http" | "stdio";
+        url?: string;
+        credentials: Array<string>;
+        selection?: {
+          dialect: "exact" | "claude";
+          allow: Array<string> | null;
+          deny: Array<string>;
+        };
+        resources?: Array<"list" | "templates" | "read">;
+      };
+      requirement_digest?: string;
       ready: boolean;
       selected?: string;
       candidates: Array<{
@@ -2381,6 +2505,22 @@ export type ReviewSourceProjectBody = {
   }>;
 };
 export type ReviewSourceProjectResponse = {
+  tool_selection?: {
+    native_exclusions?: Array<"subagents">;
+    catalog_digest?: string;
+    snapshot: string;
+    revision: string;
+    source_tools: Array<{
+      name: string;
+      selected: boolean;
+      tools?: Array<string>;
+      available_tools?: Array<{
+        name: string;
+        description?: string;
+      }>;
+    }>;
+    added_tools: Array<string>;
+  };
   project_issues?: Array<{
     run_id: string;
     entry_id: number;
@@ -2423,6 +2563,19 @@ export type ReviewSourceProjectResponse = {
   tools?: number;
   tool_connections?: Array<{
     name: string;
+    requirement?: {
+      name: string;
+      transport: "http" | "stdio";
+      url?: string;
+      credentials: Array<string>;
+      selection?: {
+        dialect: "exact" | "claude";
+        allow: Array<string> | null;
+        deny: Array<string>;
+      };
+      resources?: Array<"list" | "templates" | "read">;
+    };
+    requirement_digest?: string;
     ready: boolean;
     selected?: string;
     candidates: Array<{
@@ -2442,11 +2595,29 @@ export interface ListRunsParams {
 }
 export type ListRunsResponse = RunList;
 
-/** Enable or pause this agent’s source sync (PATCH /agents/{agent_id}/source). */
-export type SetSourceSyncBody = {
-  enabled: boolean;
+/** Omit explicitly selected native capabilities at the destination without recapturing source files (PUT /agents/{agent_id}/source/native-exclusions). */
+export type SetSourceNativeExclusionsBody = {
+  snapshot: string;
+  revision: string;
+  native_exclusions: Array<"subagents">;
 };
-export type SetSourceSyncResponse = {
+export type SetSourceNativeExclusionsResponse = {
+  tool_selection?: {
+    native_exclusions?: Array<"subagents">;
+    catalog_digest?: string;
+    snapshot: string;
+    revision: string;
+    source_tools: Array<{
+      name: string;
+      selected: boolean;
+      tools?: Array<string>;
+      available_tools?: Array<{
+        name: string;
+        description?: string;
+      }>;
+    }>;
+    added_tools: Array<string>;
+  };
   project_issues?: Array<{
     run_id: string;
     entry_id: number;
@@ -2489,6 +2660,197 @@ export type SetSourceSyncResponse = {
   tools?: number;
   tool_connections?: Array<{
     name: string;
+    requirement?: {
+      name: string;
+      transport: "http" | "stdio";
+      url?: string;
+      credentials: Array<string>;
+      selection?: {
+        dialect: "exact" | "claude";
+        allow: Array<string> | null;
+        deny: Array<string>;
+      };
+      resources?: Array<"list" | "templates" | "read">;
+    };
+    requirement_digest?: string;
+    ready: boolean;
+    selected?: string;
+    candidates: Array<{
+      name: string;
+      auth: string;
+    }>;
+  }>;
+};
+
+/** Enable or pause this agent’s source sync (PATCH /agents/{agent_id}/source). */
+export type SetSourceSyncBody = {
+  enabled: boolean;
+};
+export type SetSourceSyncResponse = {
+  tool_selection?: {
+    native_exclusions?: Array<"subagents">;
+    catalog_digest?: string;
+    snapshot: string;
+    revision: string;
+    source_tools: Array<{
+      name: string;
+      selected: boolean;
+      tools?: Array<string>;
+      available_tools?: Array<{
+        name: string;
+        description?: string;
+      }>;
+    }>;
+    added_tools: Array<string>;
+  };
+  project_issues?: Array<{
+    run_id: string;
+    entry_id: number;
+    status: "pending" | "conflict" | "uncertain";
+    reason?: string;
+  } | {
+    run_id: string;
+    entry_id: null;
+    attempt_epoch: number;
+    status: "pending" | "conflict" | "uncertain";
+    reason?: string;
+  }>;
+  enabled: boolean;
+  moved: boolean;
+  state: "needs_connection" | "paused" | "syncing" | "needs_attention" | "ready" | "moved" | "conflict";
+  blockers: Array<{
+    code: string;
+    message: string;
+    path?: string;
+  }>;
+  snapshot?: string;
+  scope?: "setup" | "project";
+  exclusions?: Array<{
+    kind: "native" | "tool";
+    name: string;
+  } | {
+    kind: "skill";
+    name: string;
+    source: string;
+  }>;
+  current_snapshot?: string;
+  current_project?: string;
+  connection?: {
+    connector_id: string;
+    target_id: string;
+  };
+  files?: number;
+  bytes?: number;
+  skills?: number;
+  tools?: number;
+  tool_connections?: Array<{
+    name: string;
+    requirement?: {
+      name: string;
+      transport: "http" | "stdio";
+      url?: string;
+      credentials: Array<string>;
+      selection?: {
+        dialect: "exact" | "claude";
+        allow: Array<string> | null;
+        deny: Array<string>;
+      };
+      resources?: Array<"list" | "templates" | "read">;
+    };
+    requirement_digest?: string;
+    ready: boolean;
+    selected?: string;
+    candidates: Array<{
+      name: string;
+      auth: string;
+    }>;
+  }>;
+};
+
+/** Select destination tools without changing the captured setup or widening native permission rules (PUT /agents/{agent_id}/source/tool-selection). */
+export type SetSourceToolSelectionBody = {
+  snapshot: string;
+  revision: string;
+  source_tools: Array<{
+    name: string;
+    selected: boolean;
+    tools?: Array<string>;
+  }>;
+  added_tools: Array<string>;
+  catalog_digest?: string;
+};
+export type SetSourceToolSelectionResponse = {
+  tool_selection?: {
+    native_exclusions?: Array<"subagents">;
+    catalog_digest?: string;
+    snapshot: string;
+    revision: string;
+    source_tools: Array<{
+      name: string;
+      selected: boolean;
+      tools?: Array<string>;
+      available_tools?: Array<{
+        name: string;
+        description?: string;
+      }>;
+    }>;
+    added_tools: Array<string>;
+  };
+  project_issues?: Array<{
+    run_id: string;
+    entry_id: number;
+    status: "pending" | "conflict" | "uncertain";
+    reason?: string;
+  } | {
+    run_id: string;
+    entry_id: null;
+    attempt_epoch: number;
+    status: "pending" | "conflict" | "uncertain";
+    reason?: string;
+  }>;
+  enabled: boolean;
+  moved: boolean;
+  state: "needs_connection" | "paused" | "syncing" | "needs_attention" | "ready" | "moved" | "conflict";
+  blockers: Array<{
+    code: string;
+    message: string;
+    path?: string;
+  }>;
+  snapshot?: string;
+  scope?: "setup" | "project";
+  exclusions?: Array<{
+    kind: "native" | "tool";
+    name: string;
+  } | {
+    kind: "skill";
+    name: string;
+    source: string;
+  }>;
+  current_snapshot?: string;
+  current_project?: string;
+  connection?: {
+    connector_id: string;
+    target_id: string;
+  };
+  files?: number;
+  bytes?: number;
+  skills?: number;
+  tools?: number;
+  tool_connections?: Array<{
+    name: string;
+    requirement?: {
+      name: string;
+      transport: "http" | "stdio";
+      url?: string;
+      credentials: Array<string>;
+      selection?: {
+        dialect: "exact" | "claude";
+        allow: Array<string> | null;
+        deny: Array<string>;
+      };
+      resources?: Array<"list" | "templates" | "read">;
+    };
+    requirement_digest?: string;
     ready: boolean;
     selected?: string;
     candidates: Array<{
@@ -8058,7 +8420,9 @@ export const OPERATIONS: Readonly<Record<string, Operation>> = {
   restoreSourceSetup: {"method":"POST","path":"/agents/{agent_id}/source/restore","pathParams":["agent_id"],"multiSegment":[],"query":[],"headers":[],"body":{"required":true,"types":["application/json"]},"answer":"json","secret":false,"publicFields":[],"tagged":false},
   reviewSourceProject: {"method":"POST","path":"/agents/{agent_id}/source/project-review","pathParams":["agent_id"],"multiSegment":[],"query":[],"headers":[],"body":{"required":true,"types":["application/json"]},"answer":"json","secret":false,"publicFields":[],"tagged":false},
   listRuns: {"method":"GET","path":"/agents/{agent_id}/runs","pathParams":["agent_id"],"multiSegment":[],"query":["limit","cursor","status","scope","label"],"headers":[],"body":null,"answer":"json","secret":false,"publicFields":[],"tagged":false},
+  setSourceNativeExclusions: {"method":"PUT","path":"/agents/{agent_id}/source/native-exclusions","pathParams":["agent_id"],"multiSegment":[],"query":[],"headers":[],"body":{"required":true,"types":["application/json"]},"answer":"json","secret":false,"publicFields":[],"tagged":false},
   setSourceSync: {"method":"PATCH","path":"/agents/{agent_id}/source","pathParams":["agent_id"],"multiSegment":[],"query":[],"headers":[],"body":{"required":true,"types":["application/json"]},"answer":"json","secret":false,"publicFields":[],"tagged":false},
+  setSourceToolSelection: {"method":"PUT","path":"/agents/{agent_id}/source/tool-selection","pathParams":["agent_id"],"multiSegment":[],"query":[],"headers":[],"body":{"required":true,"types":["application/json"]},"answer":"json","secret":false,"publicFields":[],"tagged":false},
   unarchiveAgent: {"method":"POST","path":"/agents/{agent_id}/unarchive","pathParams":["agent_id"],"multiSegment":[],"query":[],"headers":[],"body":null,"answer":"json","secret":false,"publicFields":[],"tagged":false},
   updateDefinition: {"method":"PUT","path":"/agents/{agent_id}/definition","pathParams":["agent_id"],"multiSegment":[],"query":[],"headers":["If-Match"],"body":{"required":true,"types":["application/json"]},"answer":"json","secret":false,"publicFields":[],"tagged":true},
   validateSourceSetup: {"method":"POST","path":"/agents/{agent_id}/source/validate","pathParams":["agent_id"],"multiSegment":[],"query":[],"headers":[],"body":{"required":true,"types":["application/json"]},"answer":"json","secret":false,"publicFields":[],"tagged":false},
@@ -8311,8 +8675,12 @@ export function resources(call: Call) {
       reviewSourceProject: (agentId: string, body: ReviewSourceProjectBody, options?: RequestOptions): Promise<ReviewSourceProjectResponse> => call("reviewSourceProject", [agentId], body, undefined, options),
       /** The agent's runs index (GET /agents/{agent_id}/runs). */
       runs: (agentId: string, params?: ListRunsParams, options?: RequestOptions): Promise<ListRunsResponse> => call("listRuns", [agentId], undefined, params, options),
+      /** Omit explicitly selected native capabilities at the destination without recapturing source files (PUT /agents/{agent_id}/source/native-exclusions). */
+      setSourceNativeExclusions: (agentId: string, body: SetSourceNativeExclusionsBody, options?: RequestOptions): Promise<SetSourceNativeExclusionsResponse> => call("setSourceNativeExclusions", [agentId], body, undefined, options),
       /** Enable or pause this agent’s source sync (PATCH /agents/{agent_id}/source). */
       setSourceSync: (agentId: string, body: SetSourceSyncBody, options?: RequestOptions): Promise<SetSourceSyncResponse> => call("setSourceSync", [agentId], body, undefined, options),
+      /** Select destination tools without changing the captured setup or widening native permission rules (PUT /agents/{agent_id}/source/tool-selection). */
+      setSourceToolSelection: (agentId: string, body: SetSourceToolSelectionBody, options?: RequestOptions): Promise<SetSourceToolSelectionResponse> => call("setSourceToolSelection", [agentId], body, undefined, options),
       /** Show the archived agent in the lists again (POST /agents/{agent_id}/unarchive). */
       unarchive: (agentId: string, options?: RequestOptions): Promise<UnarchiveAgentResponse> => call("unarchiveAgent", [agentId], undefined, undefined, options),
       /** Replace the agent's definition (PUT /agents/{agent_id}/definition). */
