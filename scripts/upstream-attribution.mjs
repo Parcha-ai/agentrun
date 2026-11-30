@@ -62,7 +62,7 @@ export const ALLOWED_MARKS = {
   // The Vercel Sandbox provider names the vendor it drives (nominative use): its own module, its descriptor and
   // conformance module, the label in the descriptors' type, and its README section.
   computer: [
-    [/^dist\/(?:conformance\/|descriptors\/)?vercel\.(?:js|d\.ts)$/, 'Vercel', 41, "the Vercel Sandbox provider's own modules: the vendor, its API and its docs"],
+    [/^dist\/(?:conformance\/|descriptors\/)?vercel\.(?:js|d\.ts)$/, 'Vercel', 45,"the Vercel Sandbox provider's own modules: the vendor, its API and its docs"],
     ['dist/descriptors/index.d.ts', 'Vercel Sandbox', 1, "the Vercel Sandbox provider's label"],
     ['README.md', 'Vercel', 12, "the Vercel Sandbox provider's section and its keys"],
   ],

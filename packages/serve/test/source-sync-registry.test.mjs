@@ -244,6 +244,30 @@ test("a run admitted during destination preparation refuses Move without sacrifi
   assert.equal((await x.store.agents.get("agent-1")).currentRevision, "rev-1");
 });
 
+test("native omission reconciliation refuses a concurrent run and cannot overwrite a newer tool selection", async t => {
+  let store, admit = async () => {};
+  const x = await setup(t, { prepare: async (_entry, value) => {
+    await admit();
+    const { record, guards } = await guardedToolSelection(store, 'agent-1');
+    return { revision: { id: 'prepared', kind: 'agentic', body: { instructions: value.instructions.text, tools: ['read'] } }, guards, toolSelection: toolSelectionDigest(record) };
+  } }); store = x.store;
+  const captured = snapshot('a', { scope: 'setup' }); await x.push(captured);
+  const moved = await x.sync.move('agent-1');
+  const choice = { snapshot: captured.digest, source_tools: [], added_tools: [], native_exclusions: ['subagents'] };
+  const before = await readToolSelection(store, 'agent-1');
+  admit = () => store.runs.create({ id: 'concurrent-native-run', agentId: 'agent-1', revisionId: moved.revision.id, expectedCurrent: moved.revision.id });
+  await assert.rejects(saveToolSelection(store, 'agent-1', choice, {}, () => x.sync.reconcile('agent-1', {
+    destination: true, snapshot: captured.digest, toolsOnly: true, ifNoActiveRuns: true,
+  }), before), error => error.code === 'agent_not_runnable');
+  assert.equal((await store.runs.get('concurrent-native-run')).state, 'queued');
+  assert.equal((await store.agents.get('agent-1')).currentRevision, moved.revision.id);
+  assert.deepEqual(await readToolSelection(store, 'agent-1'), before);
+  await saveToolSelection(store, 'agent-1', { ...choice, native_exclusions: [], added_tools: ['monid:apify/search'] }, {});
+  const newer = await readToolSelection(store, 'agent-1');
+  await assert.rejects(saveToolSelection(store, 'agent-1', choice, {}, undefined, before), error => error.code === 'precondition_failed');
+  assert.deepEqual(await readToolSelection(store, 'agent-1'), newer, 'a native-only edit cannot discard concurrently saved catalogue choices');
+});
+
 test("sync applies once after Move, and a managed edit pauses future setup changes", async (t) => {
   const x = await setup(t);
   await x.push(snapshot("a"));

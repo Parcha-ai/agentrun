@@ -56,7 +56,7 @@ test("an incomplete project refuses admission and rolls back already placed uplo
 });
 
 test("source tool selection refuses old revisions and staged choices before project persistence, and fences changes during placement", async t => {
-  const store = await fixture(t), selection = { snapshot: receipt.digest, source_tools: [], added_tools: [], catalog_digest: 'e'.repeat(64) };
+  const store = await fixture(t), selection = { snapshot: receipt.digest, source_tools: [], added_tools: [], catalog_digest: 'e'.repeat(64), native_exclusions: ['subagents'] };
   const record = { selection, catalog: {} }, selected = { ...revision, id: 'selected', body: { ...revision.body, sourceSync: { ...revision.body.sourceSync, toolSelection: toolSelectionDigest(record) } } };
   await store.agents.addRevision({ agentId: entry.agent.id, ...selected, ifCurrent: revision.id });
   await store.settings.put(toolSelectionKey(entry.agent.id), record);
@@ -69,6 +69,9 @@ test("source tool selection refuses old revisions and staged choices before proj
   const selectedDeps = deps({ pinnedOf: async () => ({ revision: selected, version: 2 }), project });
   await assert.rejects(startRun(store, selectedDeps, entry, body), error => error.code === 'agent_not_runnable');
   assert.equal(placements, 0);
+  await store.settings.put(toolSelectionKey(entry.agent.id), { ...record, selection: { ...selection, native_exclusions: [] } });
+  await assert.rejects(startRun(store, selectedDeps, entry, body), error => error.code === 'agent_not_runnable');
+  assert.equal(placements, 0, 'a revision accepted under different native consent cannot allocate project files');
   await store.settings.put(toolSelectionKey(entry.agent.id), record);
   await assert.rejects(startRun(store, { ...selectedDeps, project: { place: async ({ launch }) => {
     placements++; await store.settings.put(toolSelectionKey(entry.agent.id), { ...record, stage: 'changed-after-admission-check' });

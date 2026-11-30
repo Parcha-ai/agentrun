@@ -1,13 +1,14 @@
 // The Vercel Sandbox host: a Linux sandbox on a Firecracker microVM, over Vercel's REST API (a Bearer token, the team
 // as ?teamId=, the project in each call). Sources: D = vercel.com/docs/sandbox, S = @vercel/sandbox 5.0.0, Vercel's own
-// client, whose calls this host makes. A sandbox's native name is the request's, so the machine's id is its name. Made
-// with persistent false (D persistent-sandboxes), it has the one session create starts, which every command and the
-// timer go through. The exec is a detached command (S runCommand): its NDJSON log stream, stdin by offset, and a kill,
+// client, whose calls this host makes, M = @vercel/sandbox-mock 5.0.0, Vercel's stand-in for its API. A sandbox's native
+// name is the request's, so the machine's id is its name. Made with persistent false (D persistent-sandboxes), it has
+// the one session create starts, which every command and the timer go through. The exec is a detached command (S runCommand): its NDJSON log stream, stdin by offset, and a kill,
 // as framedExec's pieces. Tags are 5 at most (D tags), so the labels are packed.
 //
 // Unverified until the live run: root makes a network namespace in the microVM; the log stream keeps a character
 // written in two pieces whole and stays open through 75 s of silence; a create whose name the project holds answers
-// 409 (read as exists); a sandbox's end is its session's start plus its timeout; no vendor agent listens on TCP.
+// 409 (read as exists); a sandbox's end is its session's start plus its timeout; no vendor agent listens on TCP; a stdin
+// close on a command that has exited answers 404 command_not_found_or_exited (M's answer; D lists 404 with no words).
 import { boxRecipeHash } from "./box-image.js";
 import { VERCEL } from "./descriptors/vercel.js";
 import { DEFAULT_CPUS } from "./drift.js";
@@ -15,7 +16,7 @@ import { type HostCall, HostError, type HostFacts, type Machine, type MachineHos
 import { type FramedEvent, framedExec } from "./hosted/framed-exec.js";
 import { orThrow, pause } from "./hosted/process.js";
 import { HostedProvider, type HostedOptions } from "./hosted/provider.js";
-import { allPages, jsonOf, ndjson, type Rest, type RestInit, rest } from "./hosted/rest.js";
+import { allPages, jsonOf, ndjson, type Rest, type RestAnswer, type RestInit, rest } from "./hosted/rest.js";
 import { dateOf } from "./hosted/values.js";
 import type { ComputerSpec, Refusal } from "./provider.js";
 import { ok, type Result } from "./result.js";
@@ -46,6 +47,8 @@ const DAY_MS = 24 * 60 * 60_000;
 /** A stdin write's bytes: the SDK's own chunk (S, 512 KiB), its base64 under the API's 1 MB body. */
 const STDIN_BYTES = 512 * 1024;
 const CALL_MS = 30_000;
+/** A stdin call's refusal once its command has exited (404 with this code), as Vercel's own stand-in answers it (M). */
+const EXITED = "command_not_found_or_exited";
 /** Reads of a command's output that fail running, after which it is read no more: a control plane down that long is down. */
 const READ_TRIES = 10;
 /** The box image as the operator pushes it to the project's registry (PROVIDERS.md, "Your image"): a tag of its recipe. */
@@ -60,6 +63,18 @@ type VercelSession = { id: string; status: string; timeout: number; requestedAt?
 type LogLine = { stream: "stdout" | "stderr"; data: string } | { stream: "error"; data: { code?: string; message?: string } };
 /** A command as the exec pieces hold it: its session, its id, and the stdin bytes written so far (each write's offset). */
 type Command = { session: string; id: string; offset: number; killed: AbortController };
+
+/** A refusal's body, {error: {code, message}} (S base-client ErrorResponseBody); null where the body is not one. */
+function vendorError(bytes: Uint8Array): { code?: unknown; message?: unknown } | null {
+	return (jsonOf(bytes) as { error?: { code?: unknown; message?: unknown } } | null)?.error ?? null;
+}
+
+/** A refusal in Vercel's words. An image VCR is still preparing answers image_not_ready (D images): a wait, not a refusal. */
+function explain({ status, bytes, what }: { status: number; bytes: Uint8Array; what: string }): { code?: "timeout"; message: string } {
+	const error = vendorError(bytes);
+	const words = [error?.code, error?.message].filter((part) => typeof part === "string" && part !== "").join(": ");
+	return { ...(error?.code === "image_not_ready" ? { code: "timeout" as const } : {}), message: `${what} answered ${status}${words ? `: ${words}` : ""}` };
+}
 
 /** Vercel's statuses (S Session status) as the adapter's: a sandbox made non-persistent never runs again once it stops. */
 const STATES: Readonly<Record<string, Machine["state"]>> = { pending: "starting", running: "running", stopping: "gone", snapshotting: "gone", stopped: "gone", failed: "gone", aborted: "gone" };
@@ -99,19 +114,17 @@ class VercelHost implements MachineHost {
 			...(options.fetch ? { fetch: options.fetch } : {}),
 			timeoutMs: CALL_MS,
 			retry: { attempts: 3, baseMs: 500 },
-			// The error body is {error: {code, message}} (S base-client ErrorResponseBody). An image VCR is still preparing
-			// answers image_not_ready (D images): a wait, not a refusal.
-			explain: ({ status, bytes, what }) => {
-				const error = (jsonOf(bytes) as { error?: { code?: unknown; message?: unknown } } | null)?.error;
-				const words = [error?.code, error?.message].filter((part) => typeof part === "string" && part !== "").join(": ");
-				return { ...(error?.code === "image_not_ready" ? { code: "timeout" as const } : {}), message: `${what} answered ${status}${words ? `: ${words}` : ""}` };
-			},
+			explain,
 		});
 	}
 
-	async #call<T>(method: string, path: string, query: Record<string, string>, ctx: HostCall, init: RestInit = {}): Promise<T> {
+	async #answer(method: string, path: string, query: Record<string, string>, ctx: HostCall, init: RestInit = {}): Promise<RestAnswer> {
 		const url = `${this.#api.url(path)}?${new URLSearchParams({ teamId: this.#query.teamId, ...query })}`;
-		return jsonOf(orThrow(await this.#api.call(method, url, { timeoutMs: ctx.timeoutMs, ...init }, ctx.signal)).bytes) as T;
+		return orThrow(await this.#api.call(method, url, { timeoutMs: ctx.timeoutMs, ...init }, ctx.signal));
+	}
+
+	async #call<T>(method: string, path: string, query: Record<string, string>, ctx: HostCall, init: RestInit = {}): Promise<T> {
+		return jsonOf((await this.#answer(method, path, query, ctx, init)).bytes) as T;
 	}
 
 	#read(sandbox: VercelSandbox, session?: VercelSession): Machine {
@@ -190,7 +203,12 @@ class VercelHost implements MachineHost {
 						await stdin(cmd, { data: part.toString("base64") }, part.length);
 					}
 				},
-				end: (cmd) => stdin(cmd, { close: true }),
+				// A command that exited before its close came, as the upload's head does once it holds its bytes, has no stdin
+				// left to end: Vercel's answer to that close, 404 command_not_found_or_exited, is done. Any other refusal fails.
+				end: async (cmd) => {
+					const { status, bytes } = await this.#answer("POST", path(cmd, "/stdin"), {}, { timeoutMs: CALL_MS }, { json: { close: true, offset: cmd.offset }, retry: true, accept: (status) => status === 404 || (status >= 200 && status < 300) });
+					if (status === 404 && vendorError(bytes)?.code !== EXITED) throw new HostError("not_found", explain({ status, bytes, what: `POST ${path(cmd, "/stdin")}` }).message);
+				},
 				kill: async (cmd) => {
 					cmd.killed.abort();
 					await this.#call("POST", path(cmd, "/kill"), {}, { timeoutMs: CALL_MS }, { json: { signal: 9 } });

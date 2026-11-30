@@ -287,6 +287,17 @@ Route: `PUT /agents/{agent_id}/source/harness-credential`.
 - `--body JSON|@FILE|-` (application/json, required): The body, from stdin (-) or a file only: it holds a secret.
 - `--body-type TYPE` (string): The body's type, one of application/json; any other than JSON is sent as given.
 
+### `agentrun agents set-source-native-exclusions AGENT_ID`
+
+Omit explicitly selected native capabilities at the destination without recapturing source files.
+
+Route: `PUT /agents/{agent_id}/source/native-exclusions`.
+
+- `--snapshot STRING` (string, required)
+- `--revision STRING` (string, required)
+- `--body JSON|@FILE|-` (application/json, required): The whole body: inline, from a file or from stdin. The flags above win over a JSON body's fields.
+- `--body-type TYPE` (string): The body's type, one of application/json; any other than JSON is sent as given.
+
 ### `agentrun agents set-source-sync AGENT_ID`
 
 Enable or pause this agent’s source sync.
@@ -501,7 +512,7 @@ Route: `POST /connectors/enrollment`, `POST /connectors`, `POST /connectors/{con
 - `--name NAME` (string, this CLI's own): the console agent's name when first connected
 - `--dry-run` (boolean, this CLI's own): inspect a local setup or connected agent without uploading or deploying
 - `--exclude-tool NAME` (string, this CLI's own): explicitly omit this MCP requirement and report it in the import review; repeatable
-- `--exclude-native NAME` (string, this CLI's own): explicitly omit a native integration (apps, plugins, image_generation, cloud_skills, goals, web_search, planning, task_tracking, subagents, remote_tasks, remote_files, code_analysis, browser, context_management, artifact_publish); repeatable
+- `--exclude-native NAME` (string, this CLI's own): explicitly omit a native integration (apps, plugins, image_generation, cloud_skills, goals, web_search, planning, task_tracking, subagents, remote_tasks, remote_files, code_analysis, browser, context_management, artifact_publish); with --connected, only Codex subagents without recapturing; repeatable
 - `--exclude-skill ID` (string, this CLI's own): explicitly omit one skill and its assets using its full ID from dry-run skill_selections; repeatable
 - `--tool-connection NAME=ID` (string, this CLI's own): bind a source MCP to the reviewed destination connection; repeatable
 - `--to URL` (string, this CLI's own): cloud, or the selected AgentRun Console server's address
@@ -657,7 +668,7 @@ Route: `POST /templates/import`, `POST /templates/{template}/apply`.
 - `--name NAME` (string, this CLI's own): the console agent's name when first connected
 - `--dry-run` (boolean, this CLI's own): inspect a local setup or connected agent without uploading or deploying
 - `--exclude-tool NAME` (string, this CLI's own): explicitly omit this MCP requirement and report it in the import review; repeatable
-- `--exclude-native NAME` (string, this CLI's own): explicitly omit a native integration (apps, plugins, image_generation, cloud_skills, goals, web_search, planning, task_tracking, subagents, remote_tasks, remote_files, code_analysis, browser, context_management, artifact_publish); repeatable
+- `--exclude-native NAME` (string, this CLI's own): explicitly omit a native integration (apps, plugins, image_generation, cloud_skills, goals, web_search, planning, task_tracking, subagents, remote_tasks, remote_files, code_analysis, browser, context_management, artifact_publish); with --connected, only Codex subagents without recapturing; repeatable
 - `--exclude-skill ID` (string, this CLI's own): explicitly omit one skill and its assets using its full ID from dry-run skill_selections; repeatable
 - `--tool-connection NAME=ID` (string, this CLI's own): bind a source MCP to the reviewed destination connection; repeatable
 - `--connected ID` (string, this CLI's own): deploy an already connected console agent using its synchronized setup and preserve its identity

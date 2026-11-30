@@ -271,14 +271,14 @@ export class SourceSync {
   }
 
   /** A source push only changes an already moved agent when its managed configuration still matches our baseline. */
-  async reconcile(agentId: string, options: { destination?: boolean; snapshot?: string; toolsOnly?: boolean } = {}): Promise<"unchanged" | "applied" | "conflict"> {
+  async reconcile(agentId: string, options: { destination?: boolean; snapshot?: string; toolsOnly?: boolean; ifNoActiveRuns?: boolean } = {}): Promise<"unchanged" | "applied" | "conflict"> {
     const entry = await this.entry(agentId), record = await this.get(agentId), binding = sourceSyncOf(entry.revision!.body);
     if (options.destination && (!record?.enabled || !binding || binding.id !== record.id || !record.snapshot
       || options.snapshot !== undefined && record.snapshot !== options.snapshot)) throw busy();
     if (!record?.enabled || !binding || binding.id !== record.id || !record.snapshot || binding.snapshot === record.snapshot && !options.destination) return "unchanged";
     if (await this.conflicts(entry, record, options)) return "conflict";
     const authority = await this.authorized(agentId, "move", record);
-    const updated = await this.apply(entry, record, authority, false, options.destination, options.toolsOnly);
+    const updated = await this.apply(entry, record, authority, false, options.destination, options.toolsOnly, options.ifNoActiveRuns);
     return updated.revision!.id === entry.revision!.id ? "unchanged" : "applied";
   }
 
@@ -302,7 +302,7 @@ export class SourceSync {
     return this.apply(entry, record, await this.authorized(agentId, "move", record), true);
   }
 
-  private async apply(entry: AgentEntry, record: SourceRecord, authority: SourceAuthority, moving: boolean, skipUnchanged = false, toolsOnly = false): Promise<AgentEntry> {
+  private async apply(entry: AgentEntry, record: SourceRecord, authority: SourceAuthority, moving: boolean, skipUnchanged = false, toolsOnly = false, ifNoActiveRuns = false): Promise<AgentEntry> {
     if (!record.enabled || !record.snapshot) throw new ApiError("agent_not_runnable", "Sync a complete setup before moving this agent.");
     if (record.attempt?.blockers.length) throw new ApiError("agent_not_runnable", record.attempt.blockers.map(item => item.message).join(" "));
     const snapshot = await this.options.read(entry.agent.id, record.snapshot);
@@ -333,7 +333,7 @@ export class SourceSync {
     } } };
     try {
       await this.store.agents.addRevision({ ...next, agentId: entry.agent.id, ifCurrent: entry.revision!.id,
-        ...(moving ? { ifNoActiveRuns: true as const } : {}), settingsGuards: [this.guard(record), ...authority.guards, ...(prepared.guards ?? [])], mcpGuards: prepared.mcpGuards });
+        ...(moving || ifNoActiveRuns ? { ifNoActiveRuns: true as const } : {}), settingsGuards: [this.guard(record), ...authority.guards, ...(prepared.guards ?? [])], mcpGuards: prepared.mcpGuards });
     } catch (error) {
       if (error instanceof ActiveRuns) throw new ApiError("agent_not_runnable", "Finish this agent's active runs before moving it to AgentRun.");
       if (error instanceof RevisionMoved) throw busy();

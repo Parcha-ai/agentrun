@@ -12,6 +12,7 @@ import { commitWrites } from '@earendil-works/pi-durable/testing';
 import { sourceSnapshotDigest } from '../dist/native/source-snapshot-types.js';
 import { mcpSourceKey, storedSource } from '../dist/mcp-sources.js';
 import { composioMadeKey, storedMade } from '../dist/composio-made.js';
+import { readToolSelection, toolSelectionDigest } from '../dist/source-sync/tool-selection.js';
 
 const target = { runtime: 'codex', machine_id: 'fixture-machine', project: '/fixture/project', selector: { kind: 'project' },
   version: 'fixture', model: null, fingerprint: 'a'.repeat(64), configuration: [], skills: [], mcp_servers: [], connected: true,
@@ -312,6 +313,68 @@ test('draft tool choices require current snapshot and revision, preserve inherit
   assert.equal(review.tool_selection.snapshot, newer.digest);
   assert.deepEqual(review.tool_selection.source_tools, [{ name: 'docs', selected: false }, { name: 'new-source', selected: true }]);
   assert.deepEqual(review.tool_selection.added_tools, catalogue.added_tools);
+});
+
+test('destination native omissions preserve an uploaded setup and existing tool choices under revision CAS', async t => {
+  withEnv(t, { OPENAI_API_KEY: 'fake-test-key' });
+  const s = await connected(t, true, 'codex'), grant = (await s.worker('POST', `${s.path}/grant`, {})).body;
+  const snap = { ...snapshot(), scope: 'setup' };
+  snap.configuration.model = 'gpt-5.5';
+  snap.configuration.native_tools = { version: '0.172.0', complete: true, source: 'versioned-runtime', capabilities: ['file_read', 'subagents'], disabled: [] };
+  snap.configuration.tools = [{ name: 'docs', transport: 'http', url: 'https://docs.example.invalid/mcp', credentials: [], selection: { dialect: 'exact', allow: null, deny: [] }, resources: [] }];
+  const bytes = Buffer.from('---\nname: inspect\ndescription: Inspect the supplied input.\n---\nKeep these exact authored bytes.\n'), sha = createHash('sha256').update(bytes).digest('hex');
+  snap.entries = [{ path: 'skills/inspect/SKILL.md', role: 'skill', type: 'file', mode: 0o644, bytes: bytes.length, sha256: sha }];
+  snap.blobs = { [sha]: bytes.toString('base64') };
+  snap.skills = [{ name: 'inspect', path: 'skills/inspect', source: '/fixture/skills/inspect' }];
+  snap.digest = sourceSnapshotDigest(snap);
+  assert.equal((await s.worker('POST', s.path, { generation: grant.generation, sequence: 0, snapshot: snap })).status, 200);
+  const path = `/agents/${s.agent}/source/native-exclusions`, initial = (await s.api('GET', `/agents/${s.agent}/source`)).body;
+  const manifestPath = join(sourceSnapshotsFolder(s.data, s.agent), 'manifests', `${snap.digest}.json`), originalManifest = await readFile(manifestPath);
+  assert.deepEqual((await s.api('GET', '/capabilities')).body.source_deployment.destination_native_exclusions, ['subagents']);
+  const body = { snapshot: snap.digest, revision: initial.tool_selection.revision, native_exclusions: ['subagents'] };
+  const original = structuredClone(await s.store.settings.get(sourceKey(s.agent)));
+  const omitted = await s.api('PUT', path, body);
+  assert.equal(omitted.status, 200, JSON.stringify(omitted.body));
+  assert.deepEqual(omitted.body.tool_selection.native_exclusions, ['subagents']);
+  assert.notEqual(omitted.body.tool_selection.revision, body.revision);
+  assert.equal(omitted.body.blockers[0].code, 'tool_connection', 'explicit native consent reveals the still-unbound MCP requirement without granting it');
+  assert.deepEqual(await s.store.settings.get(sourceKey(s.agent)), original, 'source publication and immutable snapshot identity never change');
+  const accepted = await readToolSelection(s.store, s.agent), digest = toolSelectionDigest(accepted);
+  assert.equal((await s.api('PUT', path, body)).status, 412, 'an old revision cannot overwrite the accepted omission');
+  assert.equal((await s.worker('PUT', path, { ...body, revision: omitted.body.tool_selection.revision })).status, 401);
+  for (const native_exclusions of [['unknown'], ['subagents', 'subagents']])
+    assert.equal((await s.api('PUT', path, { ...body, revision: omitted.body.tool_selection.revision, native_exclusions })).status, 422);
+  const saved = await s.api('PUT', `/agents/${s.agent}/source/tool-selection`, { snapshot: snap.digest, revision: omitted.body.tool_selection.revision,
+    source_tools: [{ name: 'docs', selected: true }], added_tools: [] });
+  assert.equal(saved.status, 200, JSON.stringify(saved.body));
+  assert.deepEqual(saved.body.tool_selection.native_exclusions, ['subagents'], 'an older Tools client cannot silently restore native capabilities');
+  assert.equal(toolSelectionDigest(await readToolSelection(s.store, s.agent)), digest);
+  const cleared = await s.api('PUT', path, { ...body, revision: saved.body.tool_selection.revision, native_exclusions: [] });
+  assert.equal(cleared.status, 200, JSON.stringify(cleared.body));
+  assert.equal(cleared.body.tool_selection.native_exclusions, undefined);
+  assert.equal(cleared.body.blockers[0].code, 'native_capability');
+  assert.notEqual(toolSelectionDigest(await readToolSelection(s.store, s.agent)), digest);
+  assert.deepEqual(await s.store.settings.get(sourceKey(s.agent)), original);
+  assert.deepEqual(await readFile(manifestPath), originalManifest);
+  assert.deepEqual(await readFile(join(sourceSnapshotsFolder(s.data, s.agent), 'blobs', sha)), bytes);
+  const reapplied = await s.api('PUT', path, { ...body, revision: cleared.body.tool_selection.revision });
+  assert.equal(reapplied.status, 200, JSON.stringify(reapplied.body));
+  const newer = structuredClone(snap); newer.instructions.text += 'Updated source.'; newer.digest = sourceSnapshotDigest(newer);
+  assert.equal((await s.worker('POST', s.path, { generation: grant.generation, sequence: 1, snapshot: newer })).status, 200);
+  const review = (await s.api('GET', `/agents/${s.agent}/source`)).body;
+  assert.equal(review.tool_selection.native_exclusions, undefined, 'a new snapshot does not inherit accepted native consent');
+  assert.equal((await s.api('PUT', path, { ...body, snapshot: newer.digest, revision: review.tool_selection.revision })).status, 409, 'review stale tool choices before changing native consent');
+  const reviewed = await s.api('PUT', `/agents/${s.agent}/source/tool-selection`, { snapshot: newer.digest, revision: review.tool_selection.revision,
+    source_tools: [{ name: 'docs', selected: true }], added_tools: [], catalog_digest: 'e'.repeat(64) });
+  assert.equal(reviewed.status, 200, JSON.stringify(reviewed.body));
+  assert.equal(reviewed.body.tool_selection.native_exclusions, undefined);
+  const native = await s.api('PUT', path, { ...body, snapshot: newer.digest, revision: reviewed.body.tool_selection.revision });
+  assert.equal(native.status, 200, JSON.stringify(native.body));
+  assert.equal(native.body.tool_selection.catalog_digest, 'e'.repeat(64), 'a native-only edit retains broker catalogue identity');
+  const beforeActive = await readToolSelection(s.store, s.agent);
+  await s.store.runs.create({ id: 'active-native-choice', agentId: s.agent, revisionId: native.body.tool_selection.revision });
+  assert.equal((await s.api('PUT', path, { ...body, snapshot: newer.digest, revision: native.body.tool_selection.revision, native_exclusions: [] })).status, 409);
+  assert.deepEqual(await readToolSelection(s.store, s.agent), beforeActive, 'a running agent cannot partially publish a native omission change');
 });
 
 test('API-only capability does not advertise source deployment routes that the profile refuses', async t => {

@@ -9,7 +9,7 @@ import type { NewRevision, SettingsGuard, McpGuard } from "../store/store.js";
 import { canonicalToolSettings, settingsIssues, type ToolSettingsMap } from "../tool-plane.js";
 import type { SourcePreparation } from "./registry.js";
 import { validateSourceSnapshot } from "./snapshots.js";
-import type { SourceToolChoice } from "./tool-selection.js";
+import type { DestinationNativeExclusion, SourceToolChoice } from "./tool-selection.js";
 import { PRICED_BY_USAGE } from "../monid.js";
 
 export class SourcePreparationError extends Error {
@@ -35,12 +35,12 @@ export interface SourcePreparationDeps {
   /** Validate the complete capability and account identity against the authenticated destination tool registry.
    * Matching a source name or endpoint alone is insufficient. Credential generations become cutover guards. */
   tool(requirement: SourceSnapshotTool, snapshot: SourceSnapshot, selected?: readonly string[]): Promise<ResolvedTool | Refused>;
-  selection?(snapshot: SourceSnapshot): Promise<Guarded & { source_tools: readonly SourceToolChoice[]; added_tools: readonly string[]; digest?: string } | Refused>;
+  selection?(snapshot: SourceSnapshot): Promise<Guarded & { source_tools: readonly SourceToolChoice[]; added_tools: readonly string[]; native_exclusions?: readonly DestinationNativeExclusion[]; digest?: string } | Refused>;
   /** Translate all native restrictions, or refuse. For example, a native `never` approval policy does not establish
    * equivalence to the managed `never` setting, which automatically approves requests. */
   /** Explicit destination-owned grants, independently guarded against the source policy and outside immutable source bytes. */
   additions?(snapshot: SourceSnapshot): Promise<Guarded & { readonly tools: readonly string[]; readonly instructions?: string; readonly toolSettings?: ToolSettingsMap } | Refused>;
-  policy(snapshot: SourceSnapshot, externalTools: readonly string[]): Promise<ResolvedPolicy | Refused>;
+  policy(snapshot: SourceSnapshot, externalTools: readonly string[], nativeExclusions?: readonly DestinationNativeExclusion[]): Promise<ResolvedPolicy | Refused>;
   /** Check destination secret setup for every named source requirement. No native secret value is copied. */
   credentials(names: readonly string[], snapshot: SourceSnapshot): Promise<Guarded & { readonly resolved: readonly string[] } | Refused>;
   /** The server's ordinary saveable/runnable check, over the final definition. Unlike a normal save, Move rejects
@@ -94,7 +94,7 @@ export async function prepareSource(snapshot: SourceSnapshot, deps: SourcePrepar
   const selectedAdditions = selection?.added_tools ?? [];
   if (!names(selectedAdditions) || selectedAdditions.some(name => external.includes(name) || additions.tools.includes(name)))
     refuse("destination_tool_collision", "Choose source and repository operations through their own selection controls.");
-  const policy = resolved(await deps.policy(snapshot, [...external, ...additions.tools, ...selectedAdditions]));
+  const policy = resolved(await deps.policy(snapshot, [...external, ...additions.tools, ...selectedAdditions], selection?.native_exclusions));
   if (!same(policy.source, snapshot.configuration.permissions) || !names(policy.tools)) {
     refuse("policy_mapping", "Map every source permission and required built-in tool before moving this agent.", "configuration.permissions");
   }

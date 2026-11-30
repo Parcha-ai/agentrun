@@ -2,6 +2,11 @@
 
 ## [Unreleased]
 
+## 0.1.0-beta.76 (2026-11-30)
+
+- Each server start logs one `run_listing_relist` line: `keyed` says whether it rebuilt the failed runs' listings (their keys moved since the last start, or the server has no seal key), and `marked` says how many rows it marked for a rebuild. It holds a boolean and a count, never a value. <!-- changes/lister-relist-log.md -->
+- A server start no longer rebuilds the listing of every failed run when the server's secrets and key environment are the same as at the last start that rebuilt them. On a store with many failed runs, each start (a crash loop's too) used to build every failed run's view again, each one a read on the store's connection pool. The server keeps an HMAC of what those listings read, under its seal key, in the `run_listing_keys` setting. A server with no seal key rebuilds at every start as before, and saving a key still rebuilds at once. <!-- changes/lister-start-relist-keyed.md -->
+
 ## 0.1.0-beta.75 (2026-11-30)
 
 - `@parcha/agentrun-harness-acp` no longer exports `STATE_BUDGET` or `stateBudgetPassed`; only its own tests read them. `FrameTooLarge` is a plain named `RangeError`: its message still names the size and the limit, and it no longer carries them as `bytes` and `limit` fields. <!-- changes/b33-state-mirror-cleanup.md -->
