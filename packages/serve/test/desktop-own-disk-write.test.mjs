@@ -1,10 +1,13 @@
-// A desktop the run's folder is not mounted in (RunTools.apart): a hosted console run's desktop is launched with exec
-// off, so runTools takes exec and processes out of the agent's card (agentsOwn) and nothing mounts the folder there, while
-// the card keeps `files`. A file the computer writes then lands on the desktop's own disk, never in the run's files (what
-// the user gets), so its answer says so, in the words the model is told once in its run (computerFilesNote's): the
-// listed or nested computer_op's answer (bindTools), and a finished script's answer ahead of its own output, since a
-// script's computer.files.write answers nothing (codemode, JavaScript and Python). A desktop that mounts the folder (exec
-// on, its provider mounting it) answers as ever. Nothing is refused and no byte is moved: the file stays where it went.
+// A desktop the run's folder is not mounted in (RunTools.apart): one whose provider doesn't mount it (no mount check:
+// Orgo's), or whose own hello offers no exec. Its card keeps `files`, so a file the computer writes lands on the
+// desktop's own disk, never in the run's files (what the user gets), and its answer says so, in the words the model is
+// told once in its run (computerFilesNote's): the listed or nested computer_op's answer (bindTools), and a finished
+// script's answer ahead of its own output, since a script's computer.files.write answers nothing (codemode, JavaScript
+// and Python). Nothing is refused and no byte is moved: the file stays where it went.
+//
+// A desktop whose provider mounts the folder and whose own hello has files and exec gets it mounted, whatever its
+// agent's exec: a hosted console run's desktop is launched with exec off, which takes exec and processes out of the
+// agent's card and leaves the mount to serve's own calls. Its writes land in the run's files and answer as ever.
 //
 // The computer's files group has one op that makes or changes a file (the surface's files.write); files.read,
 // files.list and files.stat change nothing. The computer is a loopback fake whose /workspace is a host folder: nothing
@@ -19,6 +22,7 @@ import { readBackOf } from "@parcha/agentrun-computer";
 import { HOST_RESULT_MAX_CHARS } from "@parcha/agentrun-kernel";
 import { boundTo } from "@parcha/agentrun-kernel/process";
 import { localWorkspace, runTools } from "../dist/workspace/index.js";
+import { attachedIn } from "../dist/workspace/run-tools.js";
 import { fakeComputer } from "./workspace-fake-computer.mjs";
 
 const { metaTools } = await import("../dist/runner/meta-tools.js");
@@ -39,6 +43,14 @@ const op = (tools, name, args = {}) => call(tools, "computer_op", { op: name, ar
 // A Linux desktop's groups as its hello gives them; exec off takes exec and processes out of the agent's card.
 const DESKTOP_GROUPS = ["exec", "files", "processes", "screen", "input.pointer", "input.keys", "apps"];
 const hello = { protocol: "0.2", version: "0", os: "linux", kind: "desktop", arch: "amd64", groups: DESKTOP_GROUPS };
+/** The groups that run a program; a desktop whose own hello offers none of them. */
+const PROGRAMS = new Set(["exec", "processes"]);
+const noExecHello = { ...hello, groups: DESKTOP_GROUPS.filter((group) => !PROGRAMS.has(group)) };
+/** A mount check that keeps each spec it read back against. */
+function checking() {
+  const checked = [];
+  return { checked, check: { readBackOf: (spec, epoch) => (checked.push(spec), readBackOf(spec, epoch)) } };
+}
 const PNG = Buffer.from("iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNk+M9QDwADhgGAWjR9awAAAABJRU5ErkJggg==", "base64");
 /** A loopback desktop whose /workspace is the host folder `disk`, with a screen. */
 function desktop(disk) {
@@ -59,19 +71,27 @@ const NO_WRITE = "Screenshots can't be saved to the run's files here (write isn'
 /** Any of the words that say a file is not in the run's files. */
 const NOT_RUN_FILES = /own disk|not in this run's files|won't get it|not this run's files/;
 
-/** The run on a desktop that mounts its folder (exec on, its provider mounting it: the desktop's /workspace is the run's
- *  folder), and the run on a desktop with exec off, whose own disk is a folder of its own. */
-async function mounted() {
+/** The run on a desktop that mounts its folder (its provider mounting it: the desktop's /workspace is the run's folder),
+ *  with exec on or, `execOff`, off; `computer` its desktop, `attach` the desktop's calls the run's start made, and
+ *  `checked` each spec its mount check read back against. */
+async function mounted({ execOff = false } = {}) {
   const runFolder = scratch("mounted-run");
-  const run = await runTools(localWorkspace(runFolder), { kind: "desktop", computer: desktop(runFolder), hello, check: { readBackOf } }, { mode: 1, context: ctx });
+  const computer = desktop(runFolder);
+  const { checked, check } = checking();
+  const run = await runTools(localWorkspace(runFolder), { kind: "desktop", computer, hello, check, ...(execOff ? { exec: false } : {}) }, { mode: 1, context: ctx });
   assert.equal(run.apart, undefined, "the folder is mounted in the desktop");
-  return { run, runFolder };
+  const attach = computer.methods();
+  computer.clear();
+  return { run, runFolder, computer, attach, checked };
 }
-async function execOff() {
-  const runFolder = scratch("exec-off-run");
-  const desktopDisk = scratch("exec-off-desktop-disk");
-  const run = await runTools(localWorkspace(runFolder), { kind: "desktop", computer: desktop(desktopDisk), hello, check: { readBackOf }, exec: false }, { mode: 1, context: ctx });
-  assert.equal(run.apart?.kind, "desktop", "exec off: the run's folder is not mounted in the desktop");
+/** The run on a desktop with exec off the run's folder is not mounted in, whose own disk is a folder of its own: its own
+ *  hello offers no exec (its provider mounting), or, `unmounting`, its provider mounts none (its hello with exec). */
+async function apart({ unmounting = false } = {}) {
+  const runFolder = scratch("apart-run");
+  const desktopDisk = scratch("apart-desktop-disk");
+  const given = unmounting ? { hello } : { hello: noExecHello, check: { readBackOf } };
+  const run = await runTools(localWorkspace(runFolder), { kind: "desktop", computer: desktop(desktopDisk), ...given, exec: false }, { mode: 1, context: ctx });
+  assert.equal(run.apart?.kind, "desktop", "the run's folder is not mounted in the desktop");
   assert.ok(run.hands.computer.groups.includes("files"), "the agent's card still offers files, on the desktop's own disk");
   return { run, runFolder, desktopDisk };
 }
@@ -114,26 +134,90 @@ test("on a desktop that mounts the run's folder, a finished script that writes a
   await run.end();
 });
 
-test("on a desktop with exec off, computer_screenshot's save_as lands in the run's files", async () => {
-  const { run, runFolder } = await execOff();
+test("on a desktop with exec off whose own hello has files and exec and whose provider mounts, the run's folder is mounted: a file written at /workspace is in the run's files and answers as ever, while the agent's card has no exec or processes and its shell is still refused", async () => {
+  const { run, runFolder, computer, attach, checked } = await mounted({ execOff: true });
+  assert.ok(attach.includes("readBack") && checked.length > 0, `attached to this desktop, read back by its mount check: ${attach.join(" ")}`);
+  // The agent's own: no group that runs a program, no shell, no background processes, the same tools as on an exec-off
+  // desktop the folder is not mounted in.
+  assert.deepEqual(run.hands.computer.groups.filter((group) => PROGRAMS.has(group)), [], "the agent's card has no exec or processes");
+  assert.deepEqual(run.computer, { card: run.computer.card, exec: false }, "a script's computer: the agent's card, exec off, not apart");
+  assert.deepEqual(run.computer.card.groups.filter((group) => PROGRAMS.has(group)), []);
+  assert.equal(run.shell, "none");
+  assert.equal(run.hands.processes, undefined, "no background processes");
+  const { run: unmounted } = await apart({ unmounting: true });
+  assert.deepEqual(run.registry.list().map((def) => def.name), unmounted.registry.list().map((def) => def.name), "the tools listed are an exec-off desktop's");
+  await unmounted.end();
+  const tools = run.hostTools(run.kindTools, { writes: true });
+  const wrote = await op(tools, "files.write", { path: `/workspace/${NAME}`, data: DATA });
+  assert.equal(wrote.isError, false, wrote.text);
+  assert.equal(wrote.text, PLAIN);
+  assert.equal(readFileSync(join(runFolder, NAME), "utf8"), DATA, "the run's files hold it");
+  rmSync(join(runFolder, NAME));
+  const script = codemodeOver(run, tools);
+  const js = await script(JS_SCRIPT);
+  assert.equal(js.isError, undefined, js.text);
+  assert.equal(js.text, "saved");
+  rmSync(join(runFolder, NAME));
+  const py = await script(PY_SCRIPT, "python");
+  assert.equal(py.isError, undefined, py.text);
+  assert.equal(py.text, "saved");
+  assert.equal(readFileSync(join(runFolder, NAME), "utf8"), DATA, "the run's files hold it");
+  // A script's computer.shell, and computer_op's shell.run by hand: refused in words, before the computer is reached.
+  const shell = await script("try { await computer.shell.run('id'); return 'ran'; } catch (error) { return error.message; }");
+  assert.match(shell.text, /this agent's computer runs no programs: its exec setting is off/, shell.text);
+  const refused = await op(tools, "shell.run", { command: "id" });
+  assert.equal(refused.isError, true, refused.text);
+  assert.match(refused.text, /this agent's computer runs no programs: its exec setting is off/, refused.text);
+  assert.deepEqual(computer.calls.filter(([method]) => method === "exec.run" || method.startsWith("process.")), [], "nothing of the agent's ran on the desktop");
+  await run.end();
+});
+
+test("the runner's attach of a run's folder (attachedIn) takes the same rule: a desktop with exec off whose own hello has files and exec and whose provider mounts is attached; one whose hello has no exec, or whose provider mounts none, is not; exec on and a sandbox are attached as ever", async () => {
+  const runFolder = scratch("attached-run");
+  const computer = desktop(runFolder);
+  const { checked, check } = checking();
+  const attached = await attachedIn(localWorkspace(runFolder), { kind: "desktop", computer, hello, check, exec: false });
+  assert.notEqual(attached, undefined, "the folder is attached to the desktop");
+  assert.ok(computer.methods().includes("readBack") && checked.length > 0, "read back by its mount check");
+  computer.clear();
+  await attached.write(NAME, Buffer.from(DATA));
+  assert.ok(computer.methods().includes("files.write"), "written through the desktop");
+  assert.equal(readFileSync(join(runFolder, NAME), "utf8"), DATA, "the run's files hold it");
+  for (const [what, given] of [["its own hello has no exec", { hello: noExecHello, check: { readBackOf } }], ["its provider mounts none", { hello }]]) {
+    const other = desktop(scratch("unattached-desktop-disk"));
+    assert.equal(await attachedIn(localWorkspace(scratch("unattached-run")), { kind: "desktop", computer: other, ...given, exec: false }), undefined, what);
+    assert.ok(!other.methods().includes("readBack"), `${what}: never read back`);
+  }
+  for (const given of [{ kind: "desktop", hello }, { kind: "sandbox" }]) {
+    const folder = scratch(`attached-${given.kind}`);
+    const own = desktop(folder);
+    assert.notEqual(await attachedIn(localWorkspace(folder), { ...given, computer: own, check: { readBackOf } }), undefined, given.kind);
+    assert.ok(own.methods().includes("readBack"), given.kind);
+  }
+});
+
+test("on a desktop the run's folder is not mounted in, computer_screenshot's save_as lands in the run's files", async () => {
+  const { run, runFolder } = await apart();
   const shot = await call(run.hostTools(run.kindTools, { writes: true }), "computer_screenshot", { save_as: "report-desktop.png" });
   assert.equal(shot.isError, false, shot.text);
   assert.ok(existsSync(join(runFolder, "report-desktop.png")), "the png is in the run's files");
   await run.end();
 });
 
-test("on a desktop with exec off, computer_op's files.write lands on the desktop's own disk and says so: not in this run's files, and where the user's files go", async () => {
-  const { run, runFolder, desktopDisk } = await execOff();
-  const wrote = await op(run.hostTools(run.kindTools, { writes: true }), "files.write", { path: `/workspace/${NAME}`, data: DATA });
-  assert.equal(wrote.isError, false, wrote.text);
-  assert.equal(existsSync(join(runFolder, NAME)), false, "the run's files never get it");
-  assert.equal(readFileSync(join(desktopDisk, NAME), "utf8"), DATA, "it is on the desktop's own disk, as written");
-  assert.equal(wrote.text, `${OWN_DISK} ${KEEP}`);
-  await run.end();
+test("on a desktop with exec off the run's folder is not mounted in (its own hello with no exec, or its provider mounting none), computer_op's files.write lands on the desktop's own disk and says so: not in this run's files, and where the user's files go", async () => {
+  for (const unmounting of [false, true]) {
+    const { run, runFolder, desktopDisk } = await apart({ unmounting });
+    const wrote = await op(run.hostTools(run.kindTools, { writes: true }), "files.write", { path: `/workspace/${NAME}`, data: DATA });
+    assert.equal(wrote.isError, false, wrote.text);
+    assert.equal(existsSync(join(runFolder, NAME)), false, "the run's files never get it");
+    assert.equal(readFileSync(join(desktopDisk, NAME), "utf8"), DATA, "it is on the desktop's own disk, as written");
+    assert.equal(wrote.text, `${OWN_DISK} ${KEEP}`);
+    await run.end();
+  }
 });
 
-test("on a desktop with exec off, in a run that may not write a file, computer_op's files.write says it is not in this run's files, in computerFilesNote's words for a run with no write", async () => {
-  const { run, desktopDisk } = await execOff();
+test("on a desktop the run's folder is not mounted in, in a run that may not write a file, computer_op's files.write says it is not in this run's files, in computerFilesNote's words for a run with no write", async () => {
+  const { run, desktopDisk } = await apart();
   const wrote = await op(run.hostTools(run.kindTools), "files.write", { path: `/workspace/${NAME}`, data: DATA });
   assert.equal(wrote.isError, false, wrote.text);
   assert.ok(existsSync(join(desktopDisk, NAME)), "it is on the desktop's own disk");
@@ -141,8 +225,8 @@ test("on a desktop with exec off, in a run that may not write a file, computer_o
   await run.end();
 });
 
-test("on a desktop with exec off, computer_op's files.read, files.list and files.stat answer as ever: they change no file", async () => {
-  const { run } = await execOff();
+test("on a desktop the run's folder is not mounted in, computer_op's files.read, files.list and files.stat answer as ever: they change no file", async () => {
+  const { run } = await apart();
   const tools = run.hostTools(run.kindTools, { writes: true });
   await op(tools, "files.write", { path: `/workspace/${NAME}`, data: DATA });
   const read = await op(tools, "files.read", { path: `/workspace/${NAME}` });
@@ -155,8 +239,8 @@ test("on a desktop with exec off, computer_op's files.read, files.list and files
   await run.end();
 });
 
-test("on a desktop with exec off, a finished script's answer tells the file it wrote ahead of its own output, each path once, in JavaScript and in Python", async () => {
-  const { run, runFolder, desktopDisk } = await execOff();
+test("on a desktop the run's folder is not mounted in, a finished script's answer tells the file it wrote ahead of its own output, each path once, in JavaScript and in Python", async () => {
+  const { run, runFolder, desktopDisk } = await apart();
   const script = codemodeOver(run, run.hostTools(run.kindTools, { writes: true }));
   const write = `await computer.files.write('/workspace/${NAME}', ${JSON.stringify(DATA)});`;
   const js = await script(`${write}\n${write}\nreturn 'saved';`);
@@ -170,8 +254,8 @@ test("on a desktop with exec off, a finished script's answer tells the file it w
   await run.end();
 });
 
-test(`on a desktop with exec off, a script whose own output alone runs past the bound keeps the write's words through the cut, at ${HOST_RESULT_MAX_CHARS} characters and at a small window's bound, finished or failed, in JavaScript and in Python`, async () => {
-  const { run } = await execOff();
+test(`on a desktop the run's folder is not mounted in, a script whose own output alone runs past the bound keeps the write's words through the cut, at ${HOST_RESULT_MAX_CHARS} characters and at a small window's bound, finished or failed, in JavaScript and in Python`, async () => {
+  const { run } = await apart();
   const script = codemodeOver(run, run.hostTools(run.kindTools, { writes: true }));
   const write = `await computer.files.write('/workspace/${NAME}', ${JSON.stringify(DATA)});`;
   const pyWrite = PY_SCRIPT.replace('\nreturn "saved"', "");
@@ -198,8 +282,8 @@ test(`on a desktop with exec off, a script whose own output alone runs past the 
   await run.end();
 });
 
-test("on a desktop with exec off, a script that fails after writing a file tells the file ahead of its own output and its failure, in JavaScript and in Python", async () => {
-  const { run } = await execOff();
+test("on a desktop the run's folder is not mounted in, a script that fails after writing a file tells the file ahead of its own output and its failure, in JavaScript and in Python", async () => {
+  const { run } = await apart();
   const script = codemodeOver(run, run.hostTools(run.kindTools, { writes: true }));
   const js = await script(`console.log('writing');\nawait computer.files.write('/workspace/${NAME}', ${JSON.stringify(DATA)});\nthrow new Error('then it broke');`);
   assert.equal(js.isError, true, js.text);

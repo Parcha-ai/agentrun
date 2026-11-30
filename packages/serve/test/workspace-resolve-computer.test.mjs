@@ -148,6 +148,26 @@ test("start: a mounted desktop launches with the run's folder as its mount and o
   assert.deepEqual(modal.launched[0][1].keys, { MODAL_TOKEN_ID: "mi", MODAL_TOKEN_SECRET: "ms" });
 });
 
+test("start: a desktop whose agent has exec off still holds the run's folder where its provider mounts it, launched with it as its mount, and runTools mounts it while the agent gets no shell, no background tools and no exec on its card; a provider that mounts none holds none", async () => {
+  const root = scratch();
+  const side = claim(root);
+  const resolved = await resolveComputer({ kind: "desktop", provider: "docker", exec: false }, 1, KIND_REGISTRY, side);
+  assert.deepEqual(shape(resolved), { kind: "desktop", provider: "docker", mounts: true, ports: ["files", "exec", "processes", "screen", "input"] });
+  const started = await resolved.start({ workspace: localWorkspace(root), check: { readBackOf } });
+  assert.equal(side.launched[0][1].mount?.kind, "bind", "launched with the run's folder as its mount");
+  assert.ok(started.computer.check, "the run's desktop carries the mount check");
+  const run = await runTools(localWorkspace(root), started.computer, { mode: 1, context: ctx });
+  assert.equal(run.apart, undefined, "the run's folder is mounted in the desktop");
+  assert.equal(run.shell, "none");
+  assert.deepEqual(run.registry.list().map((def) => def.name), ["read", "write", "edit", ...run.kindTools], "the file tools and the desktop's, no bash family");
+  assert.ok(!run.hands.computer.groups.includes("exec") && !run.hands.computer.groups.includes("processes"), "the agent's card has no exec or processes");
+  await run.end();
+  await started.release();
+  for (const [setting, mode] of [[{ kind: "desktop", provider: "e2b" }, 2], [{ kind: "desktop", provider: "orgo" }, 2]]) {
+    assert.deepEqual(folderOf(await resolve({ ...setting, exec: false }, mode)), folderOf(await resolve(setting, mode)), `${setting.provider}: exec off holds the folder its provider does`);
+  }
+});
+
 test("a sandbox's GPUs: held to its provider's declared GPUs with the mode's folder as their mount, in checkGpu's words, and handed to the launch", async () => {
   const pick = "Change the GPUs or the provider for this agent's computer in Settings → Computers.";
   assert.deepEqual(await resolve({ kind: "sandbox", provider: "modal", gpu: { type: "V100", count: 1 } }, 2, scratch(), SAVED, GPU_ARCHIL_KINDS), {
@@ -246,7 +266,7 @@ test("runShellOf, read off the setting, is the shell runHands gives the run over
     [{ kind: "phone", provider: "phone-harness" }, 2, "local"],
     [{ kind: "browser", provider: "browserbase" }, 1, "none"],
     [{ kind: "browser", provider: "browserbase" }, 2, "local"],
-    // exec false: the agent gets no shell and starts no program, whether or not its desktop could mount the folder.
+    // exec false: the agent gets no shell and starts no program, whether or not its desktop mounts the folder.
     [{ kind: "desktop", provider: "docker", exec: false }, 1, "none"],
     [{ kind: "desktop", provider: "e2b", exec: false }, 2, "none"],
     [{ kind: "desktop", provider: "orgo", exec: false }, 2, "none"],
@@ -263,7 +283,7 @@ test("runShellOf, read off the setting, is the shell runHands gives the run over
     await started.release();
   }
   assert.deepEqual(new Set(table.map(([setting]) => setting.kind)), new Set(Object.keys(KIND_REGISTRY.SETTING_KINDS)), "every setting kind is in the table");
-  assert.equal((await resolve({ kind: "desktop", provider: "docker", exec: false }, 1)).folder, undefined, "a desktop whose agent has no exec is never given the run's folder");
+  assert.equal((await resolve({ kind: "desktop", provider: "docker", exec: false }, 1)).folder, "bind", "a desktop whose agent has no exec still holds the run's folder its provider mounts");
   for (const [setting, mode] of [[{ kind: "sandbox", provider: "daytona" }, 1], [{ kind: "sandbox", provider: "docker" }, 2], [{ kind: "laptop", provider: "docker" }, 1], [{ kind: "desktop" }, 2], [{ kind: "phone", provider: "nokia" }, 2]]) {
     assert.ok("refused" in (await resolve(setting, mode)), `${setting.kind} in Mode ${mode} is refused`);
     assert.equal(runShellOf(setting, mode, KIND_REGISTRY), "none", `a refused setting runs nothing: ${setting.kind} ${setting.provider ?? ""} in Mode ${mode}`);
