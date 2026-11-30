@@ -288,6 +288,7 @@ export interface components {
     };
     source_deployment?: false | {
       version: 1;
+      project_review?: 1;
       tool_selection?: 1;
       setup_restore?: 1;
       runtimes: ("claude-code" | "codex" | "pi")[];
@@ -1786,6 +1787,36 @@ export interface operations {
       ref: string;
     };
     answer: {
+      project_review?: {
+        snapshot: string;
+        revision: string;
+        current_project: string;
+        receipts: ({
+          run_id: string;
+          entry_id: number;
+        } | {
+          run_id: string;
+          entry_id: null;
+          attempt_epoch: number;
+        })[];
+        request_id?: string;
+        version: 1;
+        can_continue: boolean;
+        last_review?: {
+          snapshot: string;
+          revision: string;
+          current_project: string;
+          receipts: ({
+            run_id: string;
+            entry_id: number;
+          } | {
+            run_id: string;
+            entry_id: null;
+            attempt_epoch: number;
+          })[];
+          request_id: string;
+        };
+      };
       tool_selection?: {
         native_exclusions?: "subagents"[];
         catalog_digest?: string;
@@ -1887,6 +1918,36 @@ export interface operations {
       };
     };
     answer: {
+      project_review?: {
+        snapshot: string;
+        revision: string;
+        current_project: string;
+        receipts: ({
+          run_id: string;
+          entry_id: number;
+        } | {
+          run_id: string;
+          entry_id: null;
+          attempt_epoch: number;
+        })[];
+        request_id?: string;
+        version: 1;
+        can_continue: boolean;
+        last_review?: {
+          snapshot: string;
+          revision: string;
+          current_project: string;
+          receipts: ({
+            run_id: string;
+            entry_id: number;
+          } | {
+            run_id: string;
+            entry_id: null;
+            attempt_epoch: number;
+          })[];
+          request_id: string;
+        };
+      };
       tool_selection?: {
         native_exclusions?: "subagents"[];
         catalog_digest?: string;
@@ -4092,6 +4153,36 @@ export interface operations {
   getSourceSync: {
     body: never;
     answer: {
+      project_review?: {
+        snapshot: string;
+        revision: string;
+        current_project: string;
+        receipts: ({
+          run_id: string;
+          entry_id: number;
+        } | {
+          run_id: string;
+          entry_id: null;
+          attempt_epoch: number;
+        })[];
+        request_id?: string;
+        version: 1;
+        can_continue: boolean;
+        last_review?: {
+          snapshot: string;
+          revision: string;
+          current_project: string;
+          receipts: ({
+            run_id: string;
+            entry_id: number;
+          } | {
+            run_id: string;
+            entry_id: null;
+            attempt_epoch: number;
+          })[];
+          request_id: string;
+        };
+      };
       tool_selection?: {
         native_exclusions?: "subagents"[];
         catalog_digest?: string;
@@ -6412,6 +6503,36 @@ export interface operations {
     answer: {
       agent: components["Agent"];
       source: {
+        project_review?: {
+          snapshot: string;
+          revision: string;
+          current_project: string;
+          receipts: ({
+            run_id: string;
+            entry_id: number;
+          } | {
+            run_id: string;
+            entry_id: null;
+            attempt_epoch: number;
+          })[];
+          request_id?: string;
+          version: 1;
+          can_continue: boolean;
+          last_review?: {
+            snapshot: string;
+            revision: string;
+            current_project: string;
+            receipts: ({
+              run_id: string;
+              entry_id: number;
+            } | {
+              run_id: string;
+              entry_id: null;
+              attempt_epoch: number;
+            })[];
+            request_id: string;
+          };
+        };
         tool_selection?: {
           native_exclusions?: "subagents"[];
           catalog_digest?: string;
@@ -7134,6 +7255,36 @@ export interface operations {
     answer: {
       agent: components["Agent"];
       source: {
+        project_review?: {
+          snapshot: string;
+          revision: string;
+          current_project: string;
+          receipts: ({
+            run_id: string;
+            entry_id: number;
+          } | {
+            run_id: string;
+            entry_id: null;
+            attempt_epoch: number;
+          })[];
+          request_id?: string;
+          version: 1;
+          can_continue: boolean;
+          last_review?: {
+            snapshot: string;
+            revision: string;
+            current_project: string;
+            receipts: ({
+              run_id: string;
+              entry_id: number;
+            } | {
+              run_id: string;
+              entry_id: null;
+              attempt_epoch: number;
+            })[];
+            request_id: string;
+          };
+        };
         tool_selection?: {
           native_exclusions?: "subagents"[];
           catalog_digest?: string;
@@ -7324,8 +7475,51 @@ export interface operations {
         entry_id: null;
         attempt_epoch: number;
       })[];
+    } | {
+      snapshot: string;
+      revision: string;
+      current_project: string;
+      receipts: ({
+        run_id: string;
+        entry_id: number;
+      } | {
+        run_id: string;
+        entry_id: null;
+        attempt_epoch: number;
+      })[];
+      request_id: string;
     };
     answer: {
+      project_review?: {
+        snapshot: string;
+        revision: string;
+        current_project: string;
+        receipts: ({
+          run_id: string;
+          entry_id: number;
+        } | {
+          run_id: string;
+          entry_id: null;
+          attempt_epoch: number;
+        })[];
+        request_id?: string;
+        version: 1;
+        can_continue: boolean;
+        last_review?: {
+          snapshot: string;
+          revision: string;
+          current_project: string;
+          receipts: ({
+            run_id: string;
+            entry_id: number;
+          } | {
+            run_id: string;
+            entry_id: null;
+            attempt_epoch: number;
+          })[];
+          request_id: string;
+        };
+      };
       tool_selection?: {
         native_exclusions?: "subagents"[];
         catalog_digest?: string;
@@ -7892,6 +8086,36 @@ export interface operations {
       native_exclusions: "subagents"[];
     };
     answer: {
+      project_review?: {
+        snapshot: string;
+        revision: string;
+        current_project: string;
+        receipts: ({
+          run_id: string;
+          entry_id: number;
+        } | {
+          run_id: string;
+          entry_id: null;
+          attempt_epoch: number;
+        })[];
+        request_id?: string;
+        version: 1;
+        can_continue: boolean;
+        last_review?: {
+          snapshot: string;
+          revision: string;
+          current_project: string;
+          receipts: ({
+            run_id: string;
+            entry_id: number;
+          } | {
+            run_id: string;
+            entry_id: null;
+            attempt_epoch: number;
+          })[];
+          request_id: string;
+        };
+      };
       tool_selection?: {
         native_exclusions?: "subagents"[];
         catalog_digest?: string;
@@ -7986,6 +8210,36 @@ export interface operations {
       enabled: boolean;
     };
     answer: {
+      project_review?: {
+        snapshot: string;
+        revision: string;
+        current_project: string;
+        receipts: ({
+          run_id: string;
+          entry_id: number;
+        } | {
+          run_id: string;
+          entry_id: null;
+          attempt_epoch: number;
+        })[];
+        request_id?: string;
+        version: 1;
+        can_continue: boolean;
+        last_review?: {
+          snapshot: string;
+          revision: string;
+          current_project: string;
+          receipts: ({
+            run_id: string;
+            entry_id: number;
+          } | {
+            run_id: string;
+            entry_id: null;
+            attempt_epoch: number;
+          })[];
+          request_id: string;
+        };
+      };
       tool_selection?: {
         native_exclusions?: "subagents"[];
         catalog_digest?: string;
@@ -8088,6 +8342,36 @@ export interface operations {
       catalog_digest?: string;
     };
     answer: {
+      project_review?: {
+        snapshot: string;
+        revision: string;
+        current_project: string;
+        receipts: ({
+          run_id: string;
+          entry_id: number;
+        } | {
+          run_id: string;
+          entry_id: null;
+          attempt_epoch: number;
+        })[];
+        request_id?: string;
+        version: 1;
+        can_continue: boolean;
+        last_review?: {
+          snapshot: string;
+          revision: string;
+          current_project: string;
+          receipts: ({
+            run_id: string;
+            entry_id: number;
+          } | {
+            run_id: string;
+            entry_id: null;
+            attempt_epoch: number;
+          })[];
+          request_id: string;
+        };
+      };
       tool_selection?: {
         native_exclusions?: "subagents"[];
         catalog_digest?: string;

@@ -14,11 +14,13 @@ import { SourceSync, type SourcePreparation, type SourceSyncOptions } from "./re
 import { commitSourceSnapshot, readSourceSnapshot, validateSourceSnapshot, SnapshotError } from "./snapshots.js";
 import { sourceDeploymentOf, sourceSyncOf } from "./types.js";
 import { sourceSnapshotReader, sourceWorkspace, type SourceWorkspaceOptions } from "./workspace.js";
+import { projectReviewStatus, type ProjectReviewStatus } from "./project-review.js";
 import { unresolvedProjects, type ProjectIssue } from "./checkpoint-gate.js";
 import { withSourceIO } from "./io.js";
 
 export const SOURCE_BODY_BYTES = 128 * 1024 * 1024;
 export interface SourceStatus {
+  readonly project_review?: ProjectReviewStatus;
   readonly enabled: boolean;
   readonly moved: boolean;
   readonly state: "needs_connection" | "paused" | "syncing" | "needs_attention" | "ready" | "moved" | "conflict";
@@ -89,7 +91,7 @@ export function sourceService(store: Store, workspace: SourceWorkspaceOptions,
       const pendingConnection = sourceDeploymentOf(entry.revision.body) ?? nativeOf(entry.revision.body)?.remote;
       if (!record) return { enabled: false, moved: false, state: "needs_connection", ...(pendingConnection ? { connection: pendingConnection } : {}), blockers: [{ code: "source_consent", message: "Enable sync on this agent's source connection to bring its setup to AgentRun." }] };
       const moved = binding?.id === record.id;
-      let common: { tool_selection?: SourceStatus["tool_selection"]; repository?: RepositoryStatus; enabled: boolean; moved: boolean; snapshot?: string; scope?: "setup" | "project"; exclusions?: SourceSnapshot["exclusions"]; current_project?: string; current_snapshot?: string; connection?: { connector_id: string; target_id: string } } = { enabled: record.enabled, moved, ...(record.snapshot ? { snapshot: record.snapshot } : {}),
+      let common: { project_review?: ProjectReviewStatus; tool_selection?: SourceStatus["tool_selection"]; repository?: RepositoryStatus; enabled: boolean; moved: boolean; snapshot?: string; scope?: "setup" | "project"; exclusions?: SourceSnapshot["exclusions"]; current_project?: string; current_snapshot?: string; connection?: { connector_id: string; target_id: string } } = { enabled: record.enabled, moved, ...(record.snapshot ? { snapshot: record.snapshot } : {}),
         ...(binding ? { current_snapshot: binding.snapshot } : {}), ...(record.connection ? { connection: record.connection } : {}) };
       const repository = await sourceRepository(store, agentId);
       if (repository) common.repository = repository;
@@ -100,6 +102,7 @@ export function sourceService(store: Store, workspace: SourceWorkspaceOptions,
         throw error;
       }
       if (snapshot) common.tool_selection = await sourceToolSelectionStatus(store, agentId, snapshot, entry.revision.id);
+      if (moved && snapshot?.scope === "setup") common.project_review = await projectReviewStatus(store, agentId);
       const projectIssues = moved ? await unresolvedProjects(store, agentId) : [];
       if (projectIssues.length) return { ...common, tool_connections: snapshot ? await sourceToolConnections(store, agentId, snapshot) : [], state: "needs_attention", project_issues: projectIssues,
         blockers: [{ code: "project_not_saved", message: "A run’s project changes need review before another run can start. Its files and receipts are retained." }] };

@@ -113,6 +113,7 @@ import { approve, archiveRun, cancel, idempotencyMismatch, message, pause as pau
 import { builtOfNow, factsOverStore, keptFactory, listedItem, liveOf, lookingBackEnd, momentOverStore, billableUsdOf, runCostOverStore, runViewOverStore, summaryOverStore, timelineOverStore, type ViewDeps, viewOverStore, withheldOverStore } from "./store-view.js";
 import { healEndedCosts } from "./cost-heal.js";
 import { reconcileProjectCheckpoints } from "./source-sync/checkpoints.js";
+import { guardedProjectReview } from "./source-sync/project-review.js";
 import { acknowledgeProjects } from "./source-sync/checkpoint-gate.js";
 import { LocalSources } from "./source-sync/local.js";
 import { beginSourceIO } from "./source-sync/io.js";
@@ -3668,7 +3669,7 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
       await forgetRunLearning(store.settings, agentId);
       await rm(join(data, "scratch", agentDirName(agentId)), { recursive: true, force: true });
       // Private source metadata is owned by this exact agent. Prefix siblings with dotted IDs are left alone.
-      for (const key of [`source-sync.agent.${agentId}`, `source-sync.local.${agentId}`, `source-sync.tool-selection.${agentId}`]) await store.settings.remove(key);
+      for (const key of [`source-sync.agent.${agentId}`, `source-sync.local.${agentId}`, `source-sync.tool-selection.${agentId}`, `source-sync.project-review.${agentId}`]) await store.settings.remove(key);
       for (const prefix of [`source-sync.tool.${agentId}.`, `source-sync.checkpoint.${agentId}.`]) {
         for (const row of await store.settings.all({ prefix })) if (/^[a-f0-9]{64}$/.test(row.key.slice(prefix.length))) await store.settings.remove(row.key);
       }
@@ -6085,6 +6086,11 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
       case "reviewSourceProject": {
         const body = await bodyOf(req), entry = await needAgent(id);
         if (!sourceSyncOf(entry.revision?.body)) throw new ApiError("input_invalid", "This agent has no moved project to review.");
+        if (Object.hasOwn(body, "request_id")) {
+          if (!byOwnerSession(req) && (!tokenUsed.has(req) || byConsoleSession(req))) throw new ApiError("forbidden", "Use the owning session or trusted host to review this saved setup.");
+          await agentWrite(id, () => guardedProjectReview(store, id, body, sources.sync.options.read));
+          return send(res, 200, await sources.status(id));
+        }
         if (Object.keys(body).length !== 1 || !Object.hasOwn(body, "receipts")) throw new ApiError("input_invalid", "Choose the unresolved run receipts you reviewed.");
         await reconcileProjectCheckpoints(store, id);
         await acknowledgeProjects(store, id, body.receipts);

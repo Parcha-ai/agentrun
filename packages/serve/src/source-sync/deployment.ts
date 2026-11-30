@@ -6,7 +6,7 @@ import { isSourceRuntime, sourceSelectorValid, SOURCE_RUNTIMES } from "../native
 import { sourceDeploymentOf } from "./types.js";
 import { SOURCE_DESTINATION_NATIVE_EXCLUSIONS } from "./tool-selection.js";
 
-export const SOURCE_DEPLOYMENT_CAPABILITY = { version: 1, setup_restore: 1, tool_selection: 1, runtimes: SOURCE_RUNTIMES, scopes: ["setup"], native_exclusions: SOURCE_NATIVE_EXCLUSIONS, destination_native_exclusions: SOURCE_DESTINATION_NATIVE_EXCLUSIONS, repository: { version: 1, provider: "github", access: "read" } } as const;
+export const SOURCE_DEPLOYMENT_CAPABILITY = { version: 1, setup_restore: 1, tool_selection: 1, project_review: 1, runtimes: SOURCE_RUNTIMES, scopes: ["setup"], native_exclusions: SOURCE_NATIVE_EXCLUSIONS, destination_native_exclusions: SOURCE_DESTINATION_NATIVE_EXCLUSIONS, repository: { version: 1, provider: "github", access: "read" } } as const;
 
 export function assertSourceDeployed(body: unknown): void {
   if (sourceDeploymentOf(body)) throw new ApiError("agent_not_runnable", "Finish this agent's upload and required setup before starting runs or editing its setup.");

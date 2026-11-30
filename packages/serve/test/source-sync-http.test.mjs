@@ -481,3 +481,42 @@ test('only the owner or operator can restore an accepted setup cache, retaining 
   assert.equal((await keyed('POST', ownedPath, { snapshot: snap })).status, 403, 'an authenticated integration key cannot restore cache');
   assert.equal((await asOwner(owned)('POST', ownedPath, { snapshot: snap })).status, 200, 'the owner password session retains restore authority');
 });
+
+test('guarded saved-setup review returns its exact acknowledgment without publishing a pending checkpoint', async t => {
+  const s = await connected(t, true, 'pi'), agentPath = `/agents/${s.agent}`;
+  const grant = (await s.worker('POST', `${s.path}/grant`, {})).body;
+  const snap = { ...snapshot('pi'), scope: 'setup' }; snap.digest = sourceSnapshotDigest(snap);
+  assert.equal((await s.worker('POST', s.path, { generation: grant.generation, sequence: 0, snapshot: snap })).status, 200);
+  const record = await s.store.settings.get(sourceKey(s.agent));
+  const binding = { id: record.id, snapshot: snap.digest, project: snap.digest, configuration: 'c'.repeat(64) };
+  await s.store.agents.addRevision({ agentId: s.agent, id: 'reviewed-setup', kind: 'agentic', body: { instructions: 'Keep.', sourceSync: binding } });
+  async function ended(id, checkpoint) {
+    await s.store.runs.create({ id, agentId: s.agent, revisionId: 'reviewed-setup' }, { body: { input: { content: 'Read.' }, title: 'Read', place: { mode: 'runner' }, source_project: { version: 1, sourceId: record.id, baselineRevision: 'reviewed-setup', digest: snap.digest, receipt: 'd'.repeat(64) } } });
+    const claim = await s.store.claim(id, 'fixture-runner', { leaseMs: 60000 }), journal = s.store.journal(claim);
+    await commitWrites(journal, [{ type: 'conversation', value: { id: 1 } }], BACKGROUND_CONTEXT);
+    const entry = await journal.mintId(); journal.stage({ run: { state: 'ended' }, effect: entry });
+    await commitWrites(journal, [{ type: 'entry', value: { id: entry, conversationId: 1, kind: 'agentrun.end', data: { state: 'ended', projectCheckpoint: checkpoint } } }], BACKGROUND_CONTEXT);
+    await journal.close(); return { run_id: id, entry_id: entry };
+  }
+  const receipt = await ended('review-failed', { version: 1, status: 'uncertain', sourceId: record.id, runId: 'review-failed', epoch: 1, reason: 'project_not_settled' });
+  const path = `${agentPath}/source/project-review`, state = (await s.api('GET', `${agentPath}/source`)).body;
+  assert.deepEqual(state.tool_connections, []);
+  assert.equal(state.project_review.can_continue, true);
+  assert.deepEqual(state.project_review.receipts, [receipt]);
+  const body = { snapshot: snap.digest, current_project: snap.digest, revision: 'reviewed-setup', receipts: [receipt], request_id: randomUUID() };
+  assert.equal((await s.worker('POST', path, body)).status, 401, 'a source upload credential has no customer recovery authority');
+  assert.equal((await s.api('POST', path, { ...body, revision: 'stale' })).status, 412);
+  const reviewed = await s.api('POST', path, body);
+  assert.equal(reviewed.status, 200, JSON.stringify(reviewed.body));
+  assert.deepEqual(reviewed.body.project_review.last_review, body);
+  assert.deepEqual((await s.api('GET', `${agentPath}/source`)).body.project_review.last_review, body, 'a lost response has an exact positive read witness');
+  assert.equal((await s.store.agents.get(s.agent)).currentRevision, body.revision);
+  const { projectCandidate } = await import('../dist/source-sync/checkpoints.js');
+  const candidate = projectCandidate({ sourceId: record.id, runId: 'pending-review', epoch: 1, baselineRevision: body.revision, baselineDigest: snap.digest, digest: 'f'.repeat(64) });
+  const pending = await ended('pending-review', candidate);
+  const refusal = await s.api('POST', path, { ...body, request_id: randomUUID(), receipts: [pending] });
+  assert.equal(refusal.status, 412, JSON.stringify(refusal.body));
+  assert.equal((await s.store.agents.get(s.agent)).currentRevision, body.revision);
+  assert.equal(await s.store.agents.revision(candidate.revision), undefined, 'review never publishes a pending candidate');
+  assert.deepEqual((await s.api('GET', `${agentPath}/source`)).body.project_review.last_review, body);
+});
