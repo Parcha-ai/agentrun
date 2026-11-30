@@ -140,6 +140,10 @@ test("PROVIDERS is one entry per descriptor, in the registry's order, with the d
 	assert.deepEqual(extra.orgo.parked.map((one) => one.image), ["windows", "macos"]);
 	assert.ok(extra.orgo.parked.every((one) => /parked/.test(one.why)));
 	assert.deepEqual(PROVIDERS.find((one) => one.id === "orgo").capabilities.map((one) => one.image), ["linux"]);
+	// The phone harness offers its Android phone; its cloud iPhone is parked, with why, and offered by no configuration.
+	assert.deepEqual(extra["phone-harness"].parked.map((one) => [one.kind, one.image]), [["ios", "ios"]]);
+	assert.ok(extra["phone-harness"].parked.every((one) => /parked/.test(one.why)));
+	assert.deepEqual(PROVIDERS.find((one) => one.id === "phone-harness").capabilities.map((one) => one.kind), ["android"]);
 	// Who declares each of these, pinned once per field, in the registry's order: no other provider does.
 	const declaring = (field) => PROVIDERS.filter((entry) => entry[field] !== undefined).map((entry) => entry.id);
 	assert.deepEqual(declaring("settings"), ["daytona", "modal", "e2b"]);
@@ -152,7 +156,7 @@ test("PROVIDERS is one entry per descriptor, in the registry's order, with the d
 	assert.equal(extra.docker.local, true);
 	assert.deepEqual(declaring("ledger"), ["orgo", "phone-harness"]);
 	assert.deepEqual(declaring("hostEnv"), ["docker", "phone-harness", "browserbase", "kernel", "local-chrome"]);
-	assert.deepEqual(declaring("parked"), ["orgo"]);
+	assert.deepEqual(declaring("parked"), ["orgo", "phone-harness"]);
 	// The browsers that keep profiles (a server's saved sign-ins), with the settle window each declares.
 	assert.deepEqual(PROVIDERS.filter((entry) => entry.profiles).map((entry) => [entry.id, entry.profiles.settleMs]), [["browserbase", 10_000], ["kernel", 0]]);
 	// Kinds are derived by serves() (the test below); every kind but none has a provider that serves it.

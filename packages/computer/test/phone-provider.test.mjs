@@ -56,7 +56,8 @@ test("create(options) builds the phone-harness provider from its options alone: 
 	assert.deepEqual(kindRefusals(caps), []);
 	assert.equal(provider.extend, undefined, "the phone harness has no extend");
 	await assert.rejects(create({ fetch: () => assert.fail("no call") }), /options\.apiKey/);
-	await assert.rejects(create({ apiKey: KEY, platform: "ios" }), /^Error: platform "ios" is not offered yet: the phone-harness provider rents a cloud Android; an iPhone is a later change$/);
+	// platform "ios" builds the account's cloud iPhone (test/phone-ios-provider.test.mjs).
+	assert.equal((await create({ apiKey: KEY, platform: "ios" })).capabilities().kind, "ios");
 	await assert.rejects(create({ apiKey: KEY, platform: "windows" }), /platform "windows"/);
 });
 
