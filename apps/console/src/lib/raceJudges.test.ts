@@ -1,6 +1,6 @@
 import { describe, expect, it } from "vitest";
 import { lanesOf, readRace } from "./race";
-import { answerOf, blinded, judgeAgentId, DEEP_JUDGE, deepJudgeStart, judgePick, judgesOf, laneRecord, QUICK_JUDGE, quickJudgeStart, taskOf, unblind } from "./raceJudges";
+import { answerOf, blinded, judgeAgentId, DEEP_JUDGE, DEEP_JUDGE_CAP_USD, deepJudgeStart, judgePick, judgesOf, laneRecord, QUICK_JUDGE, QUICK_JUDGE_CAP_USD, quickJudgeStart, taskOf, unblind } from "./raceJudges";
 import type { Run } from "./v2";
 
 const TASK = "What is the highest point in Puerto Rico?";
@@ -50,6 +50,13 @@ describe("a race's judges", () => {
     for (const a of input.answers) expect(a.answer).toBe(`Answer of ${map.get(a.id)!.run_id}`);
   });
 
+  it("the quick judge's run is capped, at a few cents' worth of decisions and below the deep judge's cap", () => {
+    expect(QUICK_JUDGE_CAP_USD).toBe(0.25);
+    expect(QUICK_JUDGE_CAP_USD).toBeGreaterThan(0);
+    expect(QUICK_JUDGE_CAP_USD).toBeLessThan(DEEP_JUDGE_CAP_USD);
+    expect(quickJudgeStart("race-1", lanes).run.max_cost_usd).toBe(QUICK_JUDGE_CAP_USD);
+  });
+
   it("a lane with no answer is still judged, as one that gave none", () => {
     expect(answerOf(run("f", {}, { status: "failed", result: null }))).toBe("This lane gave no answer: its run failed.");
   });
@@ -59,6 +66,7 @@ describe("a race's judges", () => {
     expect(sent.agent).toMatchObject({ id: "race-race-1-judge-k2", harness: "claude-agent", model: "opus", tools: ["read"] });
     expect(sent.agent.output_schema).toMatchObject({ required: ["summary", "winner", "ranking", "entries"] });
     expect(sent.run.file_ids).toEqual(["f1", "f2", "f3", "f4"]);
+    expect(sent.run.max_cost_usd).toBe(DEEP_JUDGE_CAP_USD);
     expect(sent.run.labels).toMatchObject({ race: "race-1", role: DEEP_JUDGE, harness: "claude-agent", model: "opus", "blind.A": expect.any(String) });
     expect((sent.run.input as { content: string }).content).toContain("inputs/lane-A.json");
   });
