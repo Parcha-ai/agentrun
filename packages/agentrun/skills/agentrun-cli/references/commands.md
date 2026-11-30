@@ -20,6 +20,7 @@ Route: `POST /agents/{agent_id}/source/tools`.
 
 - `--tool STRING` (string, required)
 - `--server STRING` (string, required)
+- `--snapshot STRING` (string)
 - `--body JSON|@FILE|-` (application/json, required): The whole body: inline, from a file or from stdin. The flags above win over a JSON body's fields.
 - `--body-type TYPE` (string): The body's type, one of application/json; any other than JSON is sent as given.
 
@@ -191,6 +192,17 @@ Route: `GET /agents/{agent_id}/runs`.
 - `--label STRING` (string): Only runs holding this label: `<key>:<value>`, split at the first `:` (a key holds none). Once per request; a second `label`, or one that does not read as a label, is 400.
 - `--all` (boolean, this CLI's own): every page: follows next_cursor and prints one list, its next_cursor null; stops past 1000 pages, exit 1
 
+### `agentrun agents set-source-native-exclusions AGENT_ID`
+
+Omit explicitly selected native capabilities at the destination without recapturing source files.
+
+Route: `PUT /agents/{agent_id}/source/native-exclusions`.
+
+- `--snapshot STRING` (string, required)
+- `--revision STRING` (string, required)
+- `--body JSON|@FILE|-` (application/json, required): The whole body: inline, from a file or from stdin. The flags above win over a JSON body's fields.
+- `--body-type TYPE` (string): The body's type, one of application/json; any other than JSON is sent as given.
+
 ### `agentrun agents set-source-sync AGENT_ID`
 
 Enable or pause this agent’s source sync.
@@ -198,6 +210,18 @@ Enable or pause this agent’s source sync.
 Route: `PATCH /agents/{agent_id}/source`.
 
 - `--enabled` (boolean, required)
+- `--body JSON|@FILE|-` (application/json, required): The whole body: inline, from a file or from stdin. The flags above win over a JSON body's fields.
+- `--body-type TYPE` (string): The body's type, one of application/json; any other than JSON is sent as given.
+
+### `agentrun agents set-source-tool-selection AGENT_ID`
+
+Select destination tools without changing the captured setup or widening native permission rules.
+
+Route: `PUT /agents/{agent_id}/source/tool-selection`.
+
+- `--snapshot STRING` (string, required)
+- `--revision STRING` (string, required)
+- `--catalog-digest STRING` (string)
 - `--body JSON|@FILE|-` (application/json, required): The whole body: inline, from a file or from stdin. The flags above win over a JSON body's fields.
 - `--body-type TYPE` (string): The body's type, one of application/json; any other than JSON is sent as given.
 

@@ -48,6 +48,12 @@ export const COMMANDS = [
         "type": "string",
         "required": true,
         "description": ""
+      },
+      {
+        "name": "snapshot",
+        "type": "string",
+        "required": false,
+        "description": ""
       }
     ],
     "hasBody": true,
@@ -673,6 +679,43 @@ export const COMMANDS = [
   {
     "command": [
       "agents",
+      "set-source-native-exclusions"
+    ],
+    "operationId": "setSourceNativeExclusions",
+    "method": "PUT",
+    "path": "/agents/{agent_id}/source/native-exclusions",
+    "pathParams": [
+      "agent_id"
+    ],
+    "multiSegment": [],
+    "query": [],
+    "headers": [],
+    "bodyFlags": [
+      {
+        "name": "snapshot",
+        "type": "string",
+        "required": true,
+        "description": ""
+      },
+      {
+        "name": "revision",
+        "type": "string",
+        "required": true,
+        "description": ""
+      }
+    ],
+    "hasBody": true,
+    "bodyRequired": true,
+    "bodyTypes": [
+      "application/json"
+    ],
+    "secretBody": false,
+    "raw": false,
+    "summary": "Omit explicitly selected native capabilities at the destination without recapturing source files"
+  },
+  {
+    "command": [
+      "agents",
       "set-source-sync"
     ],
     "operationId": "setSourceSync",
@@ -700,6 +743,49 @@ export const COMMANDS = [
     "secretBody": false,
     "raw": false,
     "summary": "Enable or pause this agent’s source sync"
+  },
+  {
+    "command": [
+      "agents",
+      "set-source-tool-selection"
+    ],
+    "operationId": "setSourceToolSelection",
+    "method": "PUT",
+    "path": "/agents/{agent_id}/source/tool-selection",
+    "pathParams": [
+      "agent_id"
+    ],
+    "multiSegment": [],
+    "query": [],
+    "headers": [],
+    "bodyFlags": [
+      {
+        "name": "snapshot",
+        "type": "string",
+        "required": true,
+        "description": ""
+      },
+      {
+        "name": "revision",
+        "type": "string",
+        "required": true,
+        "description": ""
+      },
+      {
+        "name": "catalog_digest",
+        "type": "string",
+        "required": false,
+        "description": ""
+      }
+    ],
+    "hasBody": true,
+    "bodyRequired": true,
+    "bodyTypes": [
+      "application/json"
+    ],
+    "secretBody": false,
+    "raw": false,
+    "summary": "Select destination tools without changing the captured setup or widening native permission rules"
   },
   {
     "command": [

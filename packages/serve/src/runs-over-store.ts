@@ -1,3 +1,5 @@
+import { sourceToolRunGuards } from "./source-sync/destination.js";
+import { toolSelectionRunGuards } from "./source-sync/tool-selection.js";
 import { reconcileProjectCheckpoints } from "./source-sync/checkpoints.js";
 import { requireSavedProject } from "./source-sync/checkpoint-gate.js";
 import type { SourceIOReceipt } from "./source-sync/io.js";
@@ -430,6 +432,8 @@ type StartBody = { readonly maxCostUsd?: number; readonly place?: unknown; reado
  *  the per-server run choices (approvers, documents, box reach). The switch wires the server's own to each; a start calls
  *  them in the old order, with the old words. */
 export interface StartDeps {
+  /** Read the pinned immutable source through the bounded, verified snapshot reader. Missing evidence refuses admission. */
+  sourceSnapshot?(agentId: string, digest: string): Promise<import("./native/source-snapshot-types.js").SourceSnapshot>;
   /** A new run id; defaults to a UUIDv7. */
   readonly newRunId?: () => string;
   /** newRunId names an id the caller chose (a create's `run_id`), which another start may be asking for at once: the start
@@ -698,6 +702,12 @@ export async function startRun(store: Store, deps: StartDeps, entry: AgentEntry,
   if ((entry.revision?.body as {cli_learning?:unknown})?.cli_learning) throw new ApiError("agent_not_runnable", "Start the next prompt in your existing CLI session. AgentRun records its learning; it does not launch this connection.");
   if ((entry.revision?.body as {sdk?:unknown})?.sdk) throw new ApiError("agent_not_runnable", "This agent runs in your backend SDK. Start it through its SDK learning wrapper; AgentRun does not launch its tools or credentials.");
   const { launch, revision } = await prepareLaunch(deps, entry, body, { ...(trigger ? { trigger } : {}), capped, ...(from ? { from } : {}), ...(title !== undefined ? { title } : {}), ...(keys ? { keys } : {}) });
+  const repositoryGuards = sourceSyncOf(revision.body) ? await toolSelectionRunGuards(store, entry.agent.id, revision.body) : [];
+  const source = sourceSyncOf(revision.body);
+  if (source && !deps.sourceSnapshot) throw new ApiError("agent_not_runnable", "Verify this source's current account requirements before starting a run.");
+  const sourceTools = source ? await sourceToolRunGuards(store, entry.agent.id, revision.body, entry.revision?.body,
+    await deps.sourceSnapshot!(entry.agent.id, source.snapshot)) : { settingsGuards: [], mcpGuards: [] };
+  repositoryGuards.push(...sourceTools.settingsGuards);
   const target = keyTargetOf(launch, revision);
   keyedOrRefused(deps, target, sealed);
   const runId = (deps.newRunId ?? uuidv7)();
@@ -718,7 +728,7 @@ export async function startRun(store: Store, deps: StartDeps, entry: AgentEntry,
   }
   try {
     const labels = labelsOf(body.labels);
-    return await withHeldFiles(store, deps, runId, entry.agent.id, revision, launch, (launch) => store.runs.create({ id: runId, agentId: entry.agent.id, revisionId: revision.id, expectedCurrent: entry.agent.currentRevision, ...(origin ? { origin } : {}), ...(labels ? { labels } : {}), ...(firing ? { firing } : {}) }, { body: launchBody(launch), ...(sealed ? { sealed: sealed(runId, launch, target) } : {}) }));
+    return await withHeldFiles(store, deps, runId, entry.agent.id, revision, launch, (launch) => store.runs.create({ id: runId, agentId: entry.agent.id, revisionId: revision.id, expectedCurrent: entry.agent.currentRevision, ...(repositoryGuards.length ? { settingsGuards: repositoryGuards } : {}), ...(sourceTools.mcpGuards.length ? { mcpGuards: sourceTools.mcpGuards } : {}), ...(origin ? { origin } : {}), ...(labels ? { labels } : {}), ...(firing ? { firing } : {}) }, { body: launchBody(launch), ...(sealed ? { sealed: sealed(runId, launch, target) } : {}) }));
   } catch (error) {
     // A used origin key never makes a second run: the store refuses it (StoreConstraint) and writes nothing, so an
     // origin retry lands here too. Its name is taken back only when no run of this id was made (an answer lost after its

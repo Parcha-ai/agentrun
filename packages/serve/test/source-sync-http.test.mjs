@@ -11,6 +11,7 @@ import { BACKGROUND_CONTEXT } from '@earendil-works/chord/context';
 import { commitWrites } from '@earendil-works/pi-durable/testing';
 import { sourceSnapshotDigest } from '../dist/native/source-snapshot-types.js';
 import { mcpSourceKey, storedSource } from '../dist/mcp-sources.js';
+import { readToolSelection, toolSelectionDigest } from '../dist/source-sync/tool-selection.js';
 
 const target = { runtime: 'codex', machine_id: 'fixture-machine', project: '/fixture/project', selector: { kind: 'project' },
   version: 'fixture', model: null, fingerprint: 'a'.repeat(64), configuration: [], skills: [], mcp_servers: [], connected: true,
@@ -122,6 +123,57 @@ test('a source failure preserves last complete snapshot and only a later success
   assert.deepEqual(recovered.body.attempt.blockers, []);
 });
 
+test('source tool binding checks the reviewed snapshot and limits token attestation to token-owned per-run connections', async t => {
+  withEnv(t, { OPENAI_API_KEY: 'fake-test-key' });
+  const s = await connected(t, true, 'codex');
+  const grant = (await s.worker('POST', `${s.path}/grant`, {})).body;
+  const snap = snapshot();
+  snap.configuration.model = 'gpt-5.5';
+  snap.configuration.native_tools = { version: '0.172.0', complete: true, source: 'versioned-runtime', capabilities: ['file_read', 'subagents'], disabled: [] };
+  snap.configuration.tools = [{ name: 'docs', transport: 'http', url: 'https://docs.example.invalid/mcp', credentials: [], selection: { dialect: 'exact', allow: [], deny: [] }, resources: [] }];
+  snap.digest = sourceSnapshotDigest(snap);
+  assert.equal((await s.worker('POST', s.path, { generation: grant.generation, sequence: 0, snapshot: snap })).status, 200);
+  const path = `/agents/${s.agent}/source/tools`;
+  const stale = await s.api('POST', path, { tool: 'docs', server: 'destination', snapshot: 'f'.repeat(64) });
+  assert.equal(stale.status, 412, JSON.stringify(stale.body));
+  await s.store.mcp.put({ name: 'destination', url: 'https://proxy.example.invalid/route/owned', auth: 'per_run', tools: [], sealed: null });
+  const row = await s.store.mcp.server('destination');
+  const state = await s.api('GET', `/agents/${s.agent}/source`);
+  assert.equal(state.body.blockers[0].code, 'native_capability', 'an unbound MCP connection cannot hide an unsupported native capability');
+  assert.match(state.body.blockers[0].message, /subagents/);
+  assert.equal(state.body.tool_connections[0].ready, false);
+  assert.deepEqual(state.body.tool_connections[0].requirement, snap.configuration.tools[0]);
+  assert.match(state.body.tool_connections[0].requirement_digest, /^[a-f0-9]{64}$/);
+  const body = { tool: 'docs', server: 'destination', snapshot: snap.digest,
+    equivalent: { source_url: snap.configuration.tools[0].url, requirement_digest: state.body.tool_connections[0].requirement_digest,
+      endpoint_fingerprint: (await s.api('GET', '/settings/mcp-servers/destination')).body.endpoint_fingerprint } };
+  assert.match(body.equivalent.endpoint_fingerprint, /^[A-Za-z0-9_-]{43}$/);
+  const forbidden = await s.api('POST', path, body);
+  assert.equal(forbidden.status, 403, 'a server token cannot attest a connection saved by the console owner');
+  assert.equal((await s.worker('POST', path, body)).status, 401, 'source connector credentials never choose destination accounts');
+  await s.store.settings.put(mcpSourceKey(row.name), storedSource({ source: 'url', toolkit: null }, row, false, true));
+  const { endpoint_fingerprint: _, ...missingFingerprint } = body.equivalent;
+  assert.equal((await s.api('POST', path, { ...body, equivalent: missingFingerprint })).status, 422);
+  assert.equal((await s.api('POST', path, { ...body, equivalent: { ...body.equivalent, endpoint_fingerprint: 'x'.repeat(43) } })).status, 412);
+  await s.store.mcp.put({ ...row, url: 'https://proxy.example.invalid/route/changed' });
+  const raced = await s.api('POST', path, body);
+  assert.equal(raced.status, 412, JSON.stringify(raced.body));
+  assert.equal((await s.api('GET', `/agents/${s.agent}/source`)).body.tool_connections[0].ready, false, 'a changed endpoint cannot acquire a ready binding');
+  body.equivalent.endpoint_fingerprint = (await s.api('GET', '/settings/mcp-servers/destination')).body.endpoint_fingerprint;
+  const bound = await s.api('POST', path, body);
+  assert.equal(bound.status, 200, JSON.stringify(bound.body));
+  assert.equal(bound.body.tool_connections[0].ready, true);
+  assert.equal(bound.body.state, 'needs_attention');
+  assert.equal(bound.body.blockers[0].code, 'native_capability', 'connecting MCP cannot make unsupported source policy ready');
+  await s.store.mcp.put({ ...row, url: 'https://proxy.example.invalid/route/changed-again' });
+  assert.equal((await s.api('POST', path, body)).status, 412);
+  assert.equal((await s.api('GET', `/agents/${s.agent}/source`)).body.tool_connections[0].ready, false, 'a raced replacement never reports a ready connection');
+  body.equivalent.endpoint_fingerprint = (await s.api('GET', '/settings/mcp-servers/destination')).body.endpoint_fingerprint;
+  assert.equal((await s.api('POST', path, body)).status, 200);
+  await s.store.settings.put(mcpSourceKey(row.name), storedSource({ source: 'url', toolkit: null }, row));
+  assert.equal((await s.api('GET', `/agents/${s.agent}/source`)).body.tool_connections[0].ready, false, 'owner reclamation invalidates the token attestation');
+});
+
 test('owner pause and connector revocation cannot be undone by the source grant endpoint', async t => {
   const s = await connected(t), grant = (await s.worker('POST', `${s.path}/grant`, {})).body;
   const paused = await s.api('PATCH', `/agents/${s.agent}/source`, { enabled: false });
@@ -175,6 +227,152 @@ test('an accepted HTTP run stays replayable after an uncertain project receipt b
   assert.equal(next.status, 409, JSON.stringify(next.body));
   assert.equal(next.body.error.code, 'agent_not_runnable');
   assert.equal(next.body.error.details.project_issues[0].run_id, runId);
+});
+
+test('a moved-source rebind refuses incomplete destination preparation and restores the prior account selection', async t => {
+  const { configurationDigest, sourceKey } = await import('../dist/source-sync/registry.js');
+  const s = await connected(t, true, 'codex'), grant = (await s.worker('POST', `${s.path}/grant`, {})).body;
+  const snap = { ...snapshot(), scope: 'setup' };
+  snap.exclusions = [{ kind: 'skill', name: createHash('sha256').update('/fixture/excluded').digest('hex'), source: '/fixture/excluded' }];
+  snap.configuration.tools = [{ name: 'docs', transport: 'http', url: 'https://docs.example.invalid/mcp', credentials: [], selection: { dialect: 'exact', allow: null, deny: [] }, resources: [] }];
+  snap.digest = sourceSnapshotDigest(snap);
+  await s.worker('POST', s.path, { generation: grant.generation, sequence: 0, snapshot: snap });
+  for (const name of ['old', 'new']) await s.store.mcp.put({ name, url: snap.configuration.tools[0].url, auth: 'none', tools: [{ name: 'read', input_schema: { type: 'object', properties: {} } }], sealed: null });
+  const path = `/agents/${s.agent}/source/tools`;
+  assert.equal((await s.api('POST', path, { tool: 'docs', server: 'old', snapshot: snap.digest })).status, 200);
+  const row = await s.store.agents.get(s.agent), source = await s.store.settings.get(sourceKey(s.agent));
+  const body = { instructions: 'Managed.', tools: ['mcp:old/read'], skills: {}, harness: 'codex', learning: false };
+  await s.store.agents.addRevision({ agentId: s.agent, id: 'managed', kind: 'agentic', ifCurrent: row.currentRevision,
+    body: { ...body, sourceSync: { id: source.id, snapshot: snap.digest, project: 'd'.repeat(64), configuration: configurationDigest(body) } } });
+  const response = await s.api('POST', path, { tool: 'docs', server: 'new', snapshot: snap.digest });
+  assert.equal(response.status, 409, JSON.stringify(response.body));
+  assert.equal((await s.store.agents.get(s.agent)).currentRevision, 'managed');
+  const status = (await s.api('GET', `/agents/${s.agent}/source`)).body;
+  assert.equal(status.tool_connections[0].selected, 'old');
+  assert.equal(status.scope, 'setup'); assert.equal(status.current_project, 'd'.repeat(64));
+  assert.deepEqual(status.exclusions, snap.exclusions, 'connected resume retains the reviewed skill selection without the source machine');
+  assert.equal(status.current_snapshot, snap.digest, 'managed skill changes are visible separately from the imported setup identity');
+  assert.deepEqual((await s.store.agents.revision('managed')).body.tools, ['mcp:old/read']);
+  const { bindSourceTool } = await import('../dist/source-sync/destination.js');
+  await assert.rejects(bindSourceTool(s.store, s.agent, snap.configuration.tools[0], 'new', undefined, false, async () => {
+    const pending = (await s.api('GET', `/agents/${s.agent}/source`)).body;
+    assert.equal(pending.tool_connections[0].ready, false);
+    assert.equal(pending.state, 'needs_attention', 'self-hosted readiness must also fail closed during the staged binding');
+    assert.equal(pending.blockers[0].code, 'tool_connection');
+    throw new Error('fixture preparation refused');
+  }), /fixture preparation refused/);
+  await s.store.agents.addRevision({ agentId: s.agent, id: 'managed-edit', kind: 'agentic', ifCurrent: 'managed',
+    body: { ...(await s.store.agents.revision('managed')).body, instructions: 'Keep this managed edit.' } });
+  const conflict = await s.api('POST', path, { tool: 'docs', server: 'new', snapshot: snap.digest });
+  assert.equal(conflict.status, 412, JSON.stringify(conflict.body));
+  assert.equal((await s.store.agents.get(s.agent)).currentRevision, 'managed-edit');
+  assert.equal((await s.api('GET', `/agents/${s.agent}/source`)).body.tool_connections[0].selected, 'old');
+});
+
+
+test('draft tool choices require current snapshot and revision, preserve inherited pools, and never activate the source', async t => {
+  withEnv(t, { MONID_API_KEY: MONID_FIXTURE_KEY });
+  const s = await connected(t, true, 'codex', { fauxMonid: new URL('./fixtures/faux-monid.mjs', import.meta.url).pathname }), grant = (await s.worker('POST', `${s.path}/grant`, {})).body;
+  const snap = { ...snapshot(), scope: 'setup' };
+  snap.configuration.tools = [{ name: 'docs', transport: 'http', url: 'https://docs.example.invalid/mcp', credentials: ['docs-account'], selection: { dialect: 'exact', allow: null, deny: [] }, resources: [] }];
+  snap.digest = sourceSnapshotDigest(snap);
+  await s.worker('POST', s.path, { generation: grant.generation, sequence: 0, snapshot: snap });
+  const revision = (await s.store.agents.get(s.agent)).currentRevision, path = `/agents/${s.agent}/source/tool-selection`;
+  const body = { snapshot: snap.digest, revision, source_tools: [{ name: 'docs', selected: true }], added_tools: [] };
+  assert.equal((await s.worker('PUT', path, body)).status, 401);
+  assert.equal((await s.api('PUT', path, { ...body, revision: 'stale' })).status, 412);
+  const inherited = await s.api('PUT', path, body);
+  assert.equal(inherited.status, 200, JSON.stringify(inherited.body));
+  assert.deepEqual(inherited.body.tool_selection.source_tools, [{ name: 'docs', selected: true }]);
+  assert.equal(inherited.body.tool_connections.length, 1);
+  assert.notEqual(inherited.body.tool_selection.revision, revision, 'pending choices also advance the revision CAS token');
+  assert.equal((await s.api('PUT', path, body)).status, 412, 'a stale pending edit cannot overwrite a newer choice');
+  const disabled = await s.api('PUT', path, { ...body, revision: inherited.body.tool_selection.revision, source_tools: [{ name: 'docs', selected: true, tools: [] }] });
+  assert.equal(disabled.status, 200, JSON.stringify(disabled.body));
+  assert.deepEqual(disabled.body.tool_selection.source_tools, [{ name: 'docs', selected: false }]);
+  assert.deepEqual(disabled.body.tool_connections, []);
+  assert.equal(disabled.body.moved, false);
+  assert.equal((await s.store.agents.revision(disabled.body.tool_selection.revision)).body.sourceDeployment.target_id, 'project');
+  assert.equal((await s.api('GET', `/agents/${s.agent}/source`)).body.snapshot, snap.digest);
+  const catalogue = { ...body, revision: disabled.body.tool_selection.revision, source_tools: [{ name: 'docs', selected: false }], added_tools: ['monid:apollo/news_articles/search'], catalog_digest: 'e'.repeat(64) };
+  assert.equal((await s.api('PUT', path, { ...catalogue, added_tools: ['monid:apollo/not-listed'] })).status, 422);
+  assert.equal((await s.store.agents.get(s.agent)).currentRevision, catalogue.revision);
+  const added = await s.api('PUT', path, catalogue);
+  assert.equal(added.status, 200, JSON.stringify(added.body));
+  assert.deepEqual(added.body.tool_selection.added_tools, catalogue.added_tools);
+  assert.equal(added.body.tool_selection.catalog_digest, catalogue.catalog_digest);
+  assert.equal(added.body.moved, false);
+  const retry = await s.api('PUT', path, { ...catalogue, revision: added.body.tool_selection.revision });
+  assert.equal(retry.body.tool_selection.revision, added.body.tool_selection.revision);
+  const newer = structuredClone(snap); newer.configuration.tools.push({ ...newer.configuration.tools[0], name: 'new-source' }); newer.digest = sourceSnapshotDigest(newer);
+  assert.equal((await s.worker('POST', s.path, { generation: grant.generation, sequence: 1, snapshot: newer })).status, 200);
+  const review = (await s.api('GET', `/agents/${s.agent}/source`)).body;
+  assert.equal(review.state, 'needs_attention');
+  assert.equal(review.tool_selection.snapshot, newer.digest);
+  assert.deepEqual(review.tool_selection.source_tools, [{ name: 'docs', selected: false }, { name: 'new-source', selected: true }]);
+  assert.deepEqual(review.tool_selection.added_tools, catalogue.added_tools);
+});
+
+test('destination native omissions preserve an uploaded setup and existing tool choices under revision CAS', async t => {
+  withEnv(t, { OPENAI_API_KEY: 'fake-test-key' });
+  const s = await connected(t, true, 'codex'), grant = (await s.worker('POST', `${s.path}/grant`, {})).body;
+  const snap = { ...snapshot(), scope: 'setup' };
+  snap.configuration.model = 'gpt-5.5';
+  snap.configuration.native_tools = { version: '0.172.0', complete: true, source: 'versioned-runtime', capabilities: ['file_read', 'subagents'], disabled: [] };
+  snap.configuration.tools = [{ name: 'docs', transport: 'http', url: 'https://docs.example.invalid/mcp', credentials: [], selection: { dialect: 'exact', allow: null, deny: [] }, resources: [] }];
+  const bytes = Buffer.from('---\nname: inspect\ndescription: Inspect the supplied input.\n---\nKeep these exact authored bytes.\n'), sha = createHash('sha256').update(bytes).digest('hex');
+  snap.entries = [{ path: 'skills/inspect/SKILL.md', role: 'skill', type: 'file', mode: 0o644, bytes: bytes.length, sha256: sha }];
+  snap.blobs = { [sha]: bytes.toString('base64') };
+  snap.skills = [{ name: 'inspect', path: 'skills/inspect', source: '/fixture/skills/inspect' }];
+  snap.digest = sourceSnapshotDigest(snap);
+  assert.equal((await s.worker('POST', s.path, { generation: grant.generation, sequence: 0, snapshot: snap })).status, 200);
+  const path = `/agents/${s.agent}/source/native-exclusions`, initial = (await s.api('GET', `/agents/${s.agent}/source`)).body;
+  const manifestPath = join(sourceSnapshotsFolder(s.data, s.agent), 'manifests', `${snap.digest}.json`), originalManifest = await readFile(manifestPath);
+  assert.deepEqual((await s.api('GET', '/capabilities')).body.source_deployment.destination_native_exclusions, ['subagents']);
+  const body = { snapshot: snap.digest, revision: initial.tool_selection.revision, native_exclusions: ['subagents'] };
+  const original = structuredClone(await s.store.settings.get(sourceKey(s.agent)));
+  const omitted = await s.api('PUT', path, body);
+  assert.equal(omitted.status, 200, JSON.stringify(omitted.body));
+  assert.deepEqual(omitted.body.tool_selection.native_exclusions, ['subagents']);
+  assert.notEqual(omitted.body.tool_selection.revision, body.revision);
+  assert.equal(omitted.body.blockers[0].code, 'tool_connection', 'explicit native consent reveals the still-unbound MCP requirement without granting it');
+  assert.deepEqual(await s.store.settings.get(sourceKey(s.agent)), original, 'source publication and immutable snapshot identity never change');
+  const accepted = await readToolSelection(s.store, s.agent), digest = toolSelectionDigest(accepted);
+  assert.equal((await s.api('PUT', path, body)).status, 412, 'an old revision cannot overwrite the accepted omission');
+  assert.equal((await s.worker('PUT', path, { ...body, revision: omitted.body.tool_selection.revision })).status, 401);
+  for (const native_exclusions of [['unknown'], ['subagents', 'subagents']])
+    assert.equal((await s.api('PUT', path, { ...body, revision: omitted.body.tool_selection.revision, native_exclusions })).status, 422);
+  const saved = await s.api('PUT', `/agents/${s.agent}/source/tool-selection`, { snapshot: snap.digest, revision: omitted.body.tool_selection.revision,
+    source_tools: [{ name: 'docs', selected: true }], added_tools: [] });
+  assert.equal(saved.status, 200, JSON.stringify(saved.body));
+  assert.deepEqual(saved.body.tool_selection.native_exclusions, ['subagents'], 'an older Tools client cannot silently restore native capabilities');
+  assert.equal(toolSelectionDigest(await readToolSelection(s.store, s.agent)), digest);
+  const cleared = await s.api('PUT', path, { ...body, revision: saved.body.tool_selection.revision, native_exclusions: [] });
+  assert.equal(cleared.status, 200, JSON.stringify(cleared.body));
+  assert.equal(cleared.body.tool_selection.native_exclusions, undefined);
+  assert.equal(cleared.body.blockers[0].code, 'native_capability');
+  assert.notEqual(toolSelectionDigest(await readToolSelection(s.store, s.agent)), digest);
+  assert.deepEqual(await s.store.settings.get(sourceKey(s.agent)), original);
+  assert.deepEqual(await readFile(manifestPath), originalManifest);
+  assert.deepEqual(await readFile(join(sourceSnapshotsFolder(s.data, s.agent), 'blobs', sha)), bytes);
+  const reapplied = await s.api('PUT', path, { ...body, revision: cleared.body.tool_selection.revision });
+  assert.equal(reapplied.status, 200, JSON.stringify(reapplied.body));
+  const newer = structuredClone(snap); newer.instructions.text += 'Updated source.'; newer.digest = sourceSnapshotDigest(newer);
+  assert.equal((await s.worker('POST', s.path, { generation: grant.generation, sequence: 1, snapshot: newer })).status, 200);
+  const review = (await s.api('GET', `/agents/${s.agent}/source`)).body;
+  assert.equal(review.tool_selection.native_exclusions, undefined, 'a new snapshot does not inherit accepted native consent');
+  assert.equal((await s.api('PUT', path, { ...body, snapshot: newer.digest, revision: review.tool_selection.revision })).status, 409, 'review stale tool choices before changing native consent');
+  const reviewed = await s.api('PUT', `/agents/${s.agent}/source/tool-selection`, { snapshot: newer.digest, revision: review.tool_selection.revision,
+    source_tools: [{ name: 'docs', selected: true }], added_tools: [], catalog_digest: 'e'.repeat(64) });
+  assert.equal(reviewed.status, 200, JSON.stringify(reviewed.body));
+  assert.equal(reviewed.body.tool_selection.native_exclusions, undefined);
+  const native = await s.api('PUT', path, { ...body, snapshot: newer.digest, revision: reviewed.body.tool_selection.revision });
+  assert.equal(native.status, 200, JSON.stringify(native.body));
+  assert.equal(native.body.tool_selection.catalog_digest, 'e'.repeat(64), 'a native-only edit retains broker catalogue identity');
+  const beforeActive = await readToolSelection(s.store, s.agent);
+  await s.store.runs.create({ id: 'active-native-choice', agentId: s.agent, revisionId: native.body.tool_selection.revision });
+  assert.equal((await s.api('PUT', path, { ...body, snapshot: newer.digest, revision: native.body.tool_selection.revision, native_exclusions: [] })).status, 409);
+  assert.deepEqual(await readToolSelection(s.store, s.agent), beforeActive, 'a running agent cannot partially publish a native omission change');
 });
 
 test('API-only capability does not advertise source deployment routes that the profile refuses', async t => {

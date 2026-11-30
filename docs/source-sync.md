@@ -87,6 +87,42 @@ Codex's exact tool allow/deny lists and Claude's qualified MCP selectors, includ
 Disabled connections do not create sign-in requirements. A stdio tool, custom authentication helper or unsupported policy
 still needs a verified destination equivalent.
 
+Owners can edit destination tool choices with `PUT /v2/agents/:id/source/tool-selection` when
+`capabilities.source_deployment.tool_selection` is `1`. Send the reviewed `snapshot` and current
+`revision`, every source connection in `source_tools`, and exact additional catalogue grants in
+`added_tools`. A source row has `{ name, selected, tools? }`: omitted `tools` inherits the native-eligible
+pool, while `selected: false` or `tools: []` disables its tools, resources and account requirement.
+Explicit operation names must belong to the verified native-eligible pool; source denials always win.
+Additional `mcp:server/operation` or `monid:provider/endpoint` grants require approval and cannot alias
+an original source connection. Built-in and wildcard additions are refused.
+
+The returned `tool_selection` includes its revision, persisted choices and each connected source's
+`available_tools`. Draft choices advance the pending revision without activating it. Managed choices
+reconcile the configuration while retaining its separate project checkpoint; conflicting managed edits
+are refused. A host whose several catalogue choices share one broker grant supplies `catalog_digest`,
+the SHA-256 of its exact choices and verified account/catalogue mapping, and narrows the per-run broker
+token to that same scope. A changed digest advances the revision even when runtime grant names match.
+New runs cannot select an older revision to restore deselected operations. Already admitted runs retain
+their immutable scope. None of these edits replace captured instructions, skills or source settings.
+
+A copied Codex setup can omit supported native capabilities at the destination without reading the source
+machine again. Check `capabilities.source_deployment.destination_native_exclusions`, then send
+`PUT /v2/agents/:id/source/native-exclusions` with the reviewed `snapshot`, current `revision` and
+`native_exclusions: ["subagents"]`. An explicit empty array clears this choice; no other capability is
+accepted. The endpoint preserves all source connection choices and catalogue grants.
+It requires a complete setup and refuses a changed source, revision, stale selection or active run.
+Draft changes advance the revision without moving the agent. A moved setup uses ordinary destination
+reconciliation, which can refuse clearing an omission that its harness cannot support.
+
+The accepted omission is visible in `tool_selection.native_exclusions` and belongs to that snapshot only.
+Ordinary tool-selection saves preserve it for the same snapshot; a new source snapshot needs fresh consent.
+The selection digest pins this choice into the managed revision and run admission. Readiness and preparation
+use the same effective native capability mapping; all remaining native permissions and connection checks
+still apply. The managed Codex adapter disables both generations of native subagents in its private config.
+Materialization continues to verify and place the original captured skill bytes, assets and modes, with no
+new source manifest, source-file edit or recapture. After an uncertain write response, read source status
+and review the accepted snapshot, revision and omission before continuing; do not automatically repeat it.
+
 MCP resources use the same destination account, revision pin and permission checks as tools. Servers that advertise
 resources expose **List resources**, **List resource templates** and **Read resource** operations where the source
 allows them. Managed AgentRun supports resource-only servers. The native acceptance checks cover a tools-capable

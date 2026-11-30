@@ -13,6 +13,7 @@ import { commitWrites } from "@earendil-works/pi-durable/testing";
 import { unresolvedProjects } from "../dist/source-sync/checkpoint-gate.js";
 import { SnapshotError } from "../dist/source-sync/snapshots.js";
 import { sourceSnapshotDigest } from "../dist/native/source-snapshot-types.js";
+import { guardedToolSelection, saveToolSelection, toolSelectionDigest, readToolSelection } from "../dist/source-sync/tool-selection.js";
 
 const source = { runtime: "codex", machine_id: "fixture-machine", project: "/fixture/project", selector: { kind: "project" } };
 const snapshot = (digit, extra = {}) => ({ version: 1, digest: digit.repeat(64), complete: true, source,
@@ -50,6 +51,87 @@ test("a new export grant defaults on; Move is idempotent and preserves identity 
   assert.ok(await x.store.agents.revision("rev-1"));
   assert.equal((await x.sync.move("agent-1")).revision.id, moved.revision.id);
   assert.equal(x.preparations(), 1, "retry never provisions or cuts over twice");
+});
+
+test("destination tool choices reconcile the same snapshot, preserve managed project bytes and reject conflicting edits", async t => {
+  let store, probes = 0, readiness = 0, reads = 0, unavailable = false;
+  const x = await setup(t, { verifyDestination: async () => { probes++; }, verifyReadiness: async () => {
+    readiness++; if (unavailable) throw new Error('destination unavailable');
+  }, read: async (_id, digest) => { reads++; return structuredClone(x.saved.get(digest)); }, prepare: async (_entry, value) => {
+    const { record, guards } = await guardedToolSelection(store, 'agent-1');
+    return { revision: { id: 'prepared', kind: 'agentic', body: { instructions: value.instructions.text, skills: {}, tools: ['read', ...(record.selection?.added_tools ?? [])] } }, guards, toolSelection: toolSelectionDigest(record) };
+  } }); store = x.store;
+  const captured = snapshot('a', { scope: 'setup' }); await x.push(captured);
+  const original = await x.sync.move('agent-1');
+  assert.equal(probes, 1, 'initial activation still verifies destination file preparation');
+  await store.agents.addRevision({ agentId: 'agent-1', id: 'checkpoint', kind: 'agentic', ifCurrent: original.revision.id,
+    body: { ...original.revision.body, sourceSync: { ...original.revision.body.sourceSync, project: 'b'.repeat(64) } } });
+  const choice = { snapshot: captured.digest, source_tools: [], added_tools: ['monid:apify/search'], catalog_digest: 'c'.repeat(64) };
+  const request = x.sync.forRequest(); reads = 0;
+  assert.deepEqual(await request.options.read('agent-1', captured.digest), captured);
+  const refresh = async () => { if (await request.reconcile('agent-1', { destination: true, snapshot: captured.digest, toolsOnly: true }) === 'conflict') throw new Error('managed conflict'); };
+  await saveToolSelection(store, 'agent-1', choice, {}, refresh);
+  assert.deepEqual(await request.options.read('agent-1', captured.digest), captured);
+  assert.equal(reads, 1, 'preflight, apply and response may reuse one request\'s verified immutable snapshot');
+  assert.equal(probes, 1, 'changing tools must not stage and delete unchanged project files');
+  assert.equal(readiness, 1, 'configuration-only refresh still checks the current destination');
+  const selected = await getAgent(store, 'agent-1');
+  assert.deepEqual(selected.revision.body.tools, ['read', 'monid:apify/search']);
+  assert.equal(selected.revision.body.sourceSync.project, 'b'.repeat(64));
+  assert.equal(selected.revision.body.sourceSync.snapshot, captured.digest);
+  assert.equal(selected.revision.body.sourceSync.toolSelection, toolSelectionDigest(await readToolSelection(store, 'agent-1')));
+  await saveToolSelection(store, 'agent-1', choice, {}, refresh);
+  assert.equal((await getAgent(store, 'agent-1')).revision.id, selected.revision.id, 'retry creates no duplicate revision');
+  unavailable = true;
+  await assert.rejects(saveToolSelection(store, 'agent-1', { ...choice, added_tools: [] }, {}, refresh), /destination unavailable/);
+  assert.equal((await getAgent(store, 'agent-1')).revision.id, selected.revision.id);
+  assert.deepEqual((await readToolSelection(store, 'agent-1')).selection, choice, 'readiness refusal rolls back the staged choice');
+  unavailable = false;
+  await saveToolSelection(store, 'agent-1', { ...choice, catalog_digest: 'd'.repeat(64) }, {}, refresh);
+  const remapped = await getAgent(store, 'agent-1');
+  assert.notEqual(remapped.revision.id, selected.revision.id, 'two exact broker scopes with identical runtime grants still advance the choice token');
+  await store.agents.addRevision({ agentId: 'agent-1', id: 'managed-edit', kind: 'agentic', ifCurrent: remapped.revision.id, body: { ...remapped.revision.body, instructions: 'Retain my managed instruction.' } });
+  const before = await readToolSelection(store, 'agent-1');
+  await assert.rejects(saveToolSelection(store, 'agent-1', { ...choice, added_tools: [] }, {}, refresh), /managed conflict/);
+  assert.deepEqual(await readToolSelection(store, 'agent-1'), before, 'a refused reconciliation restores only its staged choice');
+  assert.equal((await getAgent(store, 'agent-1')).revision.id, 'managed-edit');
+  await assert.rejects(saveToolSelection(store, 'agent-1', { ...choice, added_tools: [] }, {}, async () => {
+    await store.agents.addRevision({ agentId: 'agent-1', id: 'raced', kind: 'agentic', body: remapped.revision.body, ifCurrent: 'managed-edit',
+      settingsGuards: [{ key: 'fixture-source', fields: { active: false } }] });
+  }), error => error.code === 'precondition_failed');
+  assert.deepEqual(await readToolSelection(store, 'agent-1'), before);
+});
+
+test('tools-only refresh still stages changed setup or non-tool configuration and never caches across requests or agents', async t => {
+  let probes = 0, readiness = 0, revision = 0, extra = {}, reads = [];
+  const x = await setup(t, {
+    verifyDestination: async () => { probes++; }, verifyReadiness: async () => { readiness++; },
+    read: async (id, digest) => { reads.push([id, digest]); return structuredClone(x.saved.get(digest)); },
+    prepare: async (_entry, value) => ({ revision: { id: 'prepared', kind: 'agentic',
+      body: { instructions: value.instructions.text, tools: [`mcp:fixture/tool${revision}`], skills: {}, ...extra } } }),
+  });
+  const first = snapshot('a', { scope: 'setup' }); await x.push(first); await x.sync.move('agent-1');
+  for (const changed of [{ instructions: 'new' }, { computer: { kind: 'sandbox', provider: 'changed' } }, { place: { mode: 'runner' } },
+    { model: 'other' }, { thinking: 'high' }, { harness: 'pi' }, { skills: { 'task/SKILL.md': 'a'.repeat(64) } }]) {
+    extra = changed; revision++;
+    const before = probes;
+    assert.equal(await x.sync.forRequest().reconcile('agent-1', { destination: true, snapshot: first.digest, toolsOnly: true }), 'applied');
+    assert.equal(probes, before + 1, 'a non-tool change retains full destination verification');
+  }
+  assert.equal(readiness, 0);
+  const later = snapshot('b', { scope: 'setup' }); await x.push(later, 1); revision++;
+  const before = probes;
+  await x.sync.forRequest().reconcile('agent-1', { destination: true, snapshot: later.digest, toolsOnly: true });
+  assert.equal(probes, before + 1, 'changed immutable setup cannot reuse physical preparation');
+  reads = [];
+  const request = x.sync.forRequest();
+  await Promise.all([request.options.read('agent-1', later.digest), request.options.read('agent-1', later.digest)]);
+  await request.options.read('agent-2', later.digest);
+  await request.options.read('agent-1', first.digest);
+  await x.sync.forRequest().options.read('agent-1', later.digest);
+  assert.deepEqual(reads, [['agent-1', later.digest], ['agent-2', later.digest], ['agent-1', first.digest], ['agent-1', later.digest]]);
+  x.saved.set(first.digest, later);
+  await assert.rejects(x.sync.forRequest().options.read('agent-1', first.digest), error => error instanceof SnapshotError && error.code === 'corrupt');
 });
 
 for (const [runtime, harness, permissions] of [
@@ -158,6 +240,30 @@ test("a run admitted during destination preparation refuses Move without sacrifi
   assert.equal((await x.store.agents.get("agent-1")).currentRevision, "rev-1");
 });
 
+test("native omission reconciliation refuses a concurrent run and cannot overwrite a newer tool selection", async t => {
+  let store, admit = async () => {};
+  const x = await setup(t, { prepare: async (_entry, value) => {
+    await admit();
+    const { record, guards } = await guardedToolSelection(store, 'agent-1');
+    return { revision: { id: 'prepared', kind: 'agentic', body: { instructions: value.instructions.text, tools: ['read'] } }, guards, toolSelection: toolSelectionDigest(record) };
+  } }); store = x.store;
+  const captured = snapshot('a', { scope: 'setup' }); await x.push(captured);
+  const moved = await x.sync.move('agent-1');
+  const choice = { snapshot: captured.digest, source_tools: [], added_tools: [], native_exclusions: ['subagents'] };
+  const before = await readToolSelection(store, 'agent-1');
+  admit = () => store.runs.create({ id: 'concurrent-native-run', agentId: 'agent-1', revisionId: moved.revision.id, expectedCurrent: moved.revision.id });
+  await assert.rejects(saveToolSelection(store, 'agent-1', choice, {}, () => x.sync.reconcile('agent-1', {
+    destination: true, snapshot: captured.digest, toolsOnly: true, ifNoActiveRuns: true,
+  }), before), error => error.code === 'agent_not_runnable');
+  assert.equal((await store.runs.get('concurrent-native-run')).state, 'queued');
+  assert.equal((await store.agents.get('agent-1')).currentRevision, moved.revision.id);
+  assert.deepEqual(await readToolSelection(store, 'agent-1'), before);
+  await saveToolSelection(store, 'agent-1', { ...choice, native_exclusions: [], added_tools: ['monid:apify/search'] }, {});
+  const newer = await readToolSelection(store, 'agent-1');
+  await assert.rejects(saveToolSelection(store, 'agent-1', choice, {}, undefined, before), error => error.code === 'precondition_failed');
+  assert.deepEqual(await readToolSelection(store, 'agent-1'), newer, 'a native-only edit cannot discard concurrently saved catalogue choices');
+});
+
 test("sync applies once after Move, and a managed edit pauses future setup changes", async (t) => {
   const x = await setup(t);
   await x.push(snapshot("a"));
@@ -197,6 +303,36 @@ test('source project and skill asset updates do not silently bypass a managed pr
   const chosen = await x.sync.useSource('agent-1', { revision: 'checkpoint', snapshot: 'b'.repeat(64) });
   assert.equal(chosen.revision.body.sourceSync.project, 'b'.repeat(64));
   assert.equal((await x.store.agents.revision('checkpoint')).body.sourceSync.project, 'd'.repeat(64), 'the managed version stays in history');
+});
+
+test('destination rebind applies the same snapshot once, keeps managed project checkpoints and refuses managed setting conflicts', async t => {
+  let server = 'old';
+  const x = await setup(t, { prepare: async (_entry, value) => ({ revision: { id: 'prepared', kind: 'agentic',
+    body: { instructions: value.instructions.text, tools: [`mcp:${server}/read`], skills: {}, harness: 'codex', learning: false } } }) });
+  await x.push(snapshot('a'));
+  const moved = await x.sync.move('agent-1');
+  await x.store.agents.addRevision({ agentId: 'agent-1', id: 'managed-checkpoint', kind: 'agentic', ifCurrent: moved.revision.id,
+    body: { ...moved.revision.body, sourceSync: { ...moved.revision.body.sourceSync, project: 'd'.repeat(64) } } });
+  server = 'new';
+  assert.equal(await x.sync.reconcile('agent-1', { destination: true }), 'applied');
+  const updated = await getAgent(x.store, 'agent-1');
+  assert.deepEqual(updated.revision.body.tools, ['mcp:new/read']);
+  assert.equal(updated.revision.body.sourceSync.snapshot, 'a'.repeat(64));
+  assert.equal(updated.revision.body.sourceSync.project, 'd'.repeat(64));
+  assert.equal(await x.sync.reconcile('agent-1', { destination: true }), 'unchanged');
+  assert.equal((await getAgent(x.store, 'agent-1')).revision.id, updated.revision.id);
+  const later = snapshot('b', { instructions: snapshot('a').instructions });
+  await x.push(later, 1);
+  assert.equal(await x.sync.reconcile('agent-1', { destination: true, snapshot: later.digest }), 'applied', 'new source provenance must advance even when prepared settings are identical');
+  const advanced = await getAgent(x.store, 'agent-1');
+  assert.equal(advanced.revision.body.sourceSync.snapshot, later.digest);
+  assert.equal(advanced.revision.body.sourceSync.project, 'd'.repeat(64));
+  await commitAgent(x.store, advanced, { definition: { instructions: 'Keep managed instructions.', tools: ['mcp:new/read'] } });
+  server = 'third';
+  assert.equal(await x.sync.reconcile('agent-1', { destination: true }), 'conflict');
+  const kept = await getAgent(x.store, 'agent-1');
+  assert.equal(kept.revision.body.instructions, 'Keep managed instructions.');
+  assert.deepEqual(kept.revision.body.tools, ['mcp:new/read']);
 });
 
 test('source publication preflight checks the same grant, sequence and digest without persisting or changing execution', async t => {
@@ -339,4 +475,48 @@ test('setup cache restoration refuses state drift during persistence and corrupt
     assert.equal((await x.sync.get('agent-1')).sequence, drift === 'source' ? -1 : before.sequence, 'only the concurrent explicit pause changes the cursor');
     assert.equal(x.preparations(), 0, 'cache restoration never prepares or activates execution');
   });
+});
+
+for (const replacing of [false, true]) test(`a ${replacing ? "replacement" : "first"} source account bind cannot overwrite a concurrent accepted choice`, async t => {
+  const { bindSourceTool, sourceToolConnections } = await import('../dist/source-sync/destination.js');
+  const first = await storeOn(t), { store: other } = await storeOn(t, { file: first.file, role: "runner", clock: first.clock });
+  const source = { name: 'docs', transport: 'http', url: 'https://docs.example.test/mcp', credentials: [],
+    selection: { dialect: 'exact', allow: ['read'], deny: [] }, resources: [] };
+  for (const name of ['old', 'accepted', 'late']) await first.store.mcp.put({ name, url: source.url, auth: 'none', sealed: null,
+    tools: [{ name: 'read', input_schema: { type: 'object', properties: {} } }] });
+  if (replacing) await bindSourceTool(first.store, 'agent-1', source, 'old');
+  const entered = Promise.withResolvers(), release = Promise.withResolvers();
+  t.after(() => release.resolve());
+  const get = first.store.settings.get.bind(first.store.settings); let waited = false;
+  const waiting = { ...first.store, settings: { ...first.store.settings, get: async key => {
+    const value = await get(key);
+    if (!waited && key.startsWith('source-sync.tool.agent-1.')) { waited = true; entered.resolve(); await release.promise; }
+    return value;
+  } } };
+  const late = bindSourceTool(waiting, 'agent-1', source, 'late');
+  await entered.promise;
+  await bindSourceTool(other, 'agent-1', source, 'accepted');
+  const rejected = assert.rejects(late, error => error.code === 'precondition_failed');
+  release.resolve(); await rejected;
+  const [status] = await sourceToolConnections(first.store, 'agent-1', { configuration: { tools: [source] } });
+  assert.equal(status.selected, 'accepted');
+});
+
+
+test('a source account rebind refuses malformed previous server identity without changing the record', async t => {
+  const { bindSourceTool } = await import('../dist/source-sync/destination.js');
+  const { store } = await storeOn(t);
+  const source = { name: 'docs', transport: 'http', url: 'https://docs.example.test/mcp', credentials: [],
+    selection: { dialect: 'exact', allow: ['read'], deny: [] }, resources: [] };
+  await store.mcp.put({ name: 'docs', url: source.url, auth: 'none', sealed: null,
+    tools: [{ name: 'read', input_schema: { type: 'object', properties: {} } }] });
+  await bindSourceTool(store, 'agent-1', source, 'docs');
+  const [row] = await store.settings.all({ prefix: 'source-sync.tool.agent-1.' });
+  for (const server of [undefined, null, '', 'bad/name']) {
+    const malformed = { ...row.value, server }; delete malformed.retired;
+    await store.settings.put(row.key, malformed);
+    const before = await store.settings.get(row.key);
+    await assert.rejects(bindSourceTool(store, 'agent-1', source, 'docs'), error => error.code === 'agent_not_runnable');
+    assert.deepEqual(await store.settings.get(row.key), before, 'a malformed prior identity is never extended or replaced');
+  }
 });

@@ -448,6 +448,8 @@ export interface ImportRunInput {
  *  or exposed to its readers. Exact bytes distinguish credential replacement within the same clock millisecond. */
 export interface McpGuard {
   readonly name: string;
+  /** When account ownership names a registry incarnation, replacement under the same name cannot inherit it. */
+  readonly createdAt?: number;
   readonly url: string;
   readonly auth: string;
   readonly credentialChangedAt: number | null;
@@ -1157,7 +1159,7 @@ export interface Runs {
    *  or nothing). A launch made from another run (its body's `replay.of`, `audit.of`) takes that run's row lock and
    *  reads it in the same transaction: made from a purged run, it is refused (RunPurged), nothing written.
    *  `expectedCurrent` checks the agent's current revision under its lock (RevisionMoved on mismatch); this is separate
-   *  from the pinned revisionId. Settings guards are locked before the agent. Refusal writes no run, origin or launch.
+   *  from the pinned revisionId. Settings guards and sorted MCP guards are locked before the agent. Refusal writes no run, origin or launch.
    *  `startedAt` (ms) is when the run began, for one reported after it began elsewhere (a backend SDK run's
    *  `started_at`); absent, now. With `firing` (a launch hook's host starting the firing it was handed), that firing is
    *  started with the run in the same transaction, its trigger's last run and failure streak as a started firing's
@@ -1165,7 +1167,7 @@ export interface Runs {
    *  refused (FiringMoved), and nothing is written. `workspace`: the run's own, written only when given. The server's
    *  start gives none: a run is its agent's workspace's (Runs.workspace), never the request's that started it. */
   create(run:{ id: string; agentId: string; revisionId: string; origin?: RunOrigin; labels?: RunLabels;
-    expectedCurrent?: string | null; settingsGuards?: readonly SettingsGuard[]; startedAt?: number; firing?: { triggerId: string; key: string }; workspace?: string }, launch?: RunLaunchInput): Promise<RunRow>;
+    expectedCurrent?: string | null; settingsGuards?: readonly SettingsGuard[]; mcpGuards?: readonly McpGuard[]; startedAt?: number; firing?: { triggerId: string; key: string }; workspace?: string }, launch?: RunLaunchInput): Promise<RunRow>;
   /** A run whose agent is given inline and mapped to a source system by `agent.ref` and `revision.version`. In one
    *  transaction: the agent (one per `ref`, written on its first run, its name and description brought up to the version
    *  whose first use this is) and the revision (one per `version`, made current on its first use) are written or read, then

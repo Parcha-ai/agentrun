@@ -45,6 +45,7 @@ __all__ = [
     "ArchiveAgentResponse",
     "ArchiveRunResponse",
     "BindSourceToolBody",
+    "BindSourceToolBodyEquivalent",
     "BindSourceToolResponse",
     "BindSourceToolResponseBlockersItem",
     "BindSourceToolResponseConnection",
@@ -54,6 +55,11 @@ __all__ = [
     "BindSourceToolResponseProjectIssuesItem2",
     "BindSourceToolResponseToolConnectionsItem",
     "BindSourceToolResponseToolConnectionsItemCandidatesItem",
+    "BindSourceToolResponseToolConnectionsItemRequirement",
+    "BindSourceToolResponseToolConnectionsItemRequirementSelection",
+    "BindSourceToolResponseToolSelection",
+    "BindSourceToolResponseToolSelectionSourceToolsItem",
+    "BindSourceToolResponseToolSelectionSourceToolsItemAvailableToolsItem",
     "CallMcpBody",
     "CallMcpResponse",
     "CallMcpResponseError",
@@ -554,6 +560,11 @@ __all__ = [
     "GetSourceSyncResponseProjectIssuesItem2",
     "GetSourceSyncResponseToolConnectionsItem",
     "GetSourceSyncResponseToolConnectionsItemCandidatesItem",
+    "GetSourceSyncResponseToolConnectionsItemRequirement",
+    "GetSourceSyncResponseToolConnectionsItemRequirementSelection",
+    "GetSourceSyncResponseToolSelection",
+    "GetSourceSyncResponseToolSelectionSourceToolsItem",
+    "GetSourceSyncResponseToolSelectionSourceToolsItemAvailableToolsItem",
     "GetStatsResponse",
     "GetStatsResponseAnalytics",
     "GetStatsResponseAnalyticsByDayItem",
@@ -937,6 +948,11 @@ __all__ = [
     "MoveSourceAgentResponseSourceProjectIssuesItem2",
     "MoveSourceAgentResponseSourceToolConnectionsItem",
     "MoveSourceAgentResponseSourceToolConnectionsItemCandidatesItem",
+    "MoveSourceAgentResponseSourceToolConnectionsItemRequirement",
+    "MoveSourceAgentResponseSourceToolConnectionsItemRequirementSelection",
+    "MoveSourceAgentResponseSourceToolSelection",
+    "MoveSourceAgentResponseSourceToolSelectionSourceToolsItem",
+    "MoveSourceAgentResponseSourceToolSelectionSourceToolsItemAvailableToolsItem",
     "NextAction",
     "OPERATIONS",
     "ObservationsResource",
@@ -1043,6 +1059,11 @@ __all__ = [
     "ResolveSourceSyncResponseSourceProjectIssuesItem2",
     "ResolveSourceSyncResponseSourceToolConnectionsItem",
     "ResolveSourceSyncResponseSourceToolConnectionsItemCandidatesItem",
+    "ResolveSourceSyncResponseSourceToolConnectionsItemRequirement",
+    "ResolveSourceSyncResponseSourceToolConnectionsItemRequirementSelection",
+    "ResolveSourceSyncResponseSourceToolSelection",
+    "ResolveSourceSyncResponseSourceToolSelectionSourceToolsItem",
+    "ResolveSourceSyncResponseSourceToolSelectionSourceToolsItemAvailableToolsItem",
     "Resources",
     "RestoreSourceSetupBody",
     "RestoreSourceSetupResponse",
@@ -1069,6 +1090,11 @@ __all__ = [
     "ReviewSourceProjectResponseProjectIssuesItem2",
     "ReviewSourceProjectResponseToolConnectionsItem",
     "ReviewSourceProjectResponseToolConnectionsItemCandidatesItem",
+    "ReviewSourceProjectResponseToolConnectionsItemRequirement",
+    "ReviewSourceProjectResponseToolConnectionsItemRequirementSelection",
+    "ReviewSourceProjectResponseToolSelection",
+    "ReviewSourceProjectResponseToolSelectionSourceToolsItem",
+    "ReviewSourceProjectResponseToolSelectionSourceToolsItemAvailableToolsItem",
     "RevisionsResource",
     "RevokeCliLearningResponse",
     "RevokeRemoteConnectorResponse",
@@ -1238,6 +1264,21 @@ __all__ = [
     "ServerResource",
     "SetCurrentBody",
     "SetCurrentResponse",
+    "SetSourceNativeExclusionsBody",
+    "SetSourceNativeExclusionsResponse",
+    "SetSourceNativeExclusionsResponseBlockersItem",
+    "SetSourceNativeExclusionsResponseConnection",
+    "SetSourceNativeExclusionsResponseExclusionsItem1",
+    "SetSourceNativeExclusionsResponseExclusionsItem2",
+    "SetSourceNativeExclusionsResponseProjectIssuesItem1",
+    "SetSourceNativeExclusionsResponseProjectIssuesItem2",
+    "SetSourceNativeExclusionsResponseToolConnectionsItem",
+    "SetSourceNativeExclusionsResponseToolConnectionsItemCandidatesItem",
+    "SetSourceNativeExclusionsResponseToolConnectionsItemRequirement",
+    "SetSourceNativeExclusionsResponseToolConnectionsItemRequirementSelection",
+    "SetSourceNativeExclusionsResponseToolSelection",
+    "SetSourceNativeExclusionsResponseToolSelectionSourceToolsItem",
+    "SetSourceNativeExclusionsResponseToolSelectionSourceToolsItemAvailableToolsItem",
     "SetSourceSyncBody",
     "SetSourceSyncResponse",
     "SetSourceSyncResponseBlockersItem",
@@ -1248,6 +1289,27 @@ __all__ = [
     "SetSourceSyncResponseProjectIssuesItem2",
     "SetSourceSyncResponseToolConnectionsItem",
     "SetSourceSyncResponseToolConnectionsItemCandidatesItem",
+    "SetSourceSyncResponseToolConnectionsItemRequirement",
+    "SetSourceSyncResponseToolConnectionsItemRequirementSelection",
+    "SetSourceSyncResponseToolSelection",
+    "SetSourceSyncResponseToolSelectionSourceToolsItem",
+    "SetSourceSyncResponseToolSelectionSourceToolsItemAvailableToolsItem",
+    "SetSourceToolSelectionBody",
+    "SetSourceToolSelectionBodySourceToolsItem",
+    "SetSourceToolSelectionResponse",
+    "SetSourceToolSelectionResponseBlockersItem",
+    "SetSourceToolSelectionResponseConnection",
+    "SetSourceToolSelectionResponseExclusionsItem1",
+    "SetSourceToolSelectionResponseExclusionsItem2",
+    "SetSourceToolSelectionResponseProjectIssuesItem1",
+    "SetSourceToolSelectionResponseProjectIssuesItem2",
+    "SetSourceToolSelectionResponseToolConnectionsItem",
+    "SetSourceToolSelectionResponseToolConnectionsItemCandidatesItem",
+    "SetSourceToolSelectionResponseToolConnectionsItemRequirement",
+    "SetSourceToolSelectionResponseToolConnectionsItemRequirementSelection",
+    "SetSourceToolSelectionResponseToolSelection",
+    "SetSourceToolSelectionResponseToolSelectionSourceToolsItem",
+    "SetSourceToolSelectionResponseToolSelectionSourceToolsItemAvailableToolsItem",
     "SignIn",
     "SignOutChatGPTResponse",
     "SignOutClaudeLoginResponse",
@@ -1436,9 +1498,20 @@ __all__ = [
 ArchiveAgentResponse: TypeAlias = "dict[str, Any]"
 
 
-class BindSourceToolBody(TypedDict):
+class _BindSourceToolBodyRequired(TypedDict):
     tool: str
     server: str
+
+
+class BindSourceToolBody(_BindSourceToolBodyRequired, total=False):
+    snapshot: str
+    equivalent: BindSourceToolBodyEquivalent
+
+
+class BindSourceToolBodyEquivalent(TypedDict):
+    source_url: str
+    requirement_digest: str
+    endpoint_fingerprint: str
 
 
 class _BindSourceToolResponseRequired(TypedDict):
@@ -1449,6 +1522,7 @@ class _BindSourceToolResponseRequired(TypedDict):
 
 
 class BindSourceToolResponse(_BindSourceToolResponseRequired, total=False):
+    tool_selection: BindSourceToolResponseToolSelection
     project_issues: list[BindSourceToolResponseProjectIssuesItem1 | BindSourceToolResponseProjectIssuesItem2]
     snapshot: str
     scope: Literal["setup", "project"]
@@ -1461,6 +1535,36 @@ class BindSourceToolResponse(_BindSourceToolResponseRequired, total=False):
     skills: int
     tools: int
     tool_connections: list[BindSourceToolResponseToolConnectionsItem]
+
+
+class _BindSourceToolResponseToolSelectionRequired(TypedDict):
+    snapshot: str
+    revision: str
+    source_tools: list[BindSourceToolResponseToolSelectionSourceToolsItem]
+    added_tools: list[str]
+
+
+class BindSourceToolResponseToolSelection(_BindSourceToolResponseToolSelectionRequired, total=False):
+    native_exclusions: list[Literal["subagents"]]
+    catalog_digest: str
+
+
+class _BindSourceToolResponseToolSelectionSourceToolsItemRequired(TypedDict):
+    name: str
+    selected: bool
+
+
+class BindSourceToolResponseToolSelectionSourceToolsItem(_BindSourceToolResponseToolSelectionSourceToolsItemRequired, total=False):
+    tools: list[str]
+    available_tools: list[BindSourceToolResponseToolSelectionSourceToolsItemAvailableToolsItem]
+
+
+class _BindSourceToolResponseToolSelectionSourceToolsItemAvailableToolsItemRequired(TypedDict):
+    name: str
+
+
+class BindSourceToolResponseToolSelectionSourceToolsItemAvailableToolsItem(_BindSourceToolResponseToolSelectionSourceToolsItemAvailableToolsItemRequired, total=False):
+    description: str
 
 
 class _BindSourceToolResponseProjectIssuesItem1Required(TypedDict):
@@ -1516,7 +1620,27 @@ class _BindSourceToolResponseToolConnectionsItemRequired(TypedDict):
 
 
 class BindSourceToolResponseToolConnectionsItem(_BindSourceToolResponseToolConnectionsItemRequired, total=False):
+    requirement: BindSourceToolResponseToolConnectionsItemRequirement
+    requirement_digest: str
     selected: str
+
+
+class _BindSourceToolResponseToolConnectionsItemRequirementRequired(TypedDict):
+    name: str
+    transport: Literal["http", "stdio"]
+    credentials: list[str]
+
+
+class BindSourceToolResponseToolConnectionsItemRequirement(_BindSourceToolResponseToolConnectionsItemRequirementRequired, total=False):
+    url: str
+    selection: BindSourceToolResponseToolConnectionsItemRequirementSelection
+    resources: list[Literal["list", "templates", "read"]]
+
+
+class BindSourceToolResponseToolConnectionsItemRequirementSelection(TypedDict):
+    dialect: Literal["exact", "claude"]
+    allow: list[str] | None
+    deny: list[str]
 
 
 class BindSourceToolResponseToolConnectionsItemCandidatesItem(TypedDict):
@@ -2769,6 +2893,7 @@ class _GetSourceSyncResponseRequired(TypedDict):
 
 
 class GetSourceSyncResponse(_GetSourceSyncResponseRequired, total=False):
+    tool_selection: GetSourceSyncResponseToolSelection
     project_issues: list[GetSourceSyncResponseProjectIssuesItem1 | GetSourceSyncResponseProjectIssuesItem2]
     snapshot: str
     scope: Literal["setup", "project"]
@@ -2781,6 +2906,36 @@ class GetSourceSyncResponse(_GetSourceSyncResponseRequired, total=False):
     skills: int
     tools: int
     tool_connections: list[GetSourceSyncResponseToolConnectionsItem]
+
+
+class _GetSourceSyncResponseToolSelectionRequired(TypedDict):
+    snapshot: str
+    revision: str
+    source_tools: list[GetSourceSyncResponseToolSelectionSourceToolsItem]
+    added_tools: list[str]
+
+
+class GetSourceSyncResponseToolSelection(_GetSourceSyncResponseToolSelectionRequired, total=False):
+    native_exclusions: list[Literal["subagents"]]
+    catalog_digest: str
+
+
+class _GetSourceSyncResponseToolSelectionSourceToolsItemRequired(TypedDict):
+    name: str
+    selected: bool
+
+
+class GetSourceSyncResponseToolSelectionSourceToolsItem(_GetSourceSyncResponseToolSelectionSourceToolsItemRequired, total=False):
+    tools: list[str]
+    available_tools: list[GetSourceSyncResponseToolSelectionSourceToolsItemAvailableToolsItem]
+
+
+class _GetSourceSyncResponseToolSelectionSourceToolsItemAvailableToolsItemRequired(TypedDict):
+    name: str
+
+
+class GetSourceSyncResponseToolSelectionSourceToolsItemAvailableToolsItem(_GetSourceSyncResponseToolSelectionSourceToolsItemAvailableToolsItemRequired, total=False):
+    description: str
 
 
 class _GetSourceSyncResponseProjectIssuesItem1Required(TypedDict):
@@ -2836,7 +2991,27 @@ class _GetSourceSyncResponseToolConnectionsItemRequired(TypedDict):
 
 
 class GetSourceSyncResponseToolConnectionsItem(_GetSourceSyncResponseToolConnectionsItemRequired, total=False):
+    requirement: GetSourceSyncResponseToolConnectionsItemRequirement
+    requirement_digest: str
     selected: str
+
+
+class _GetSourceSyncResponseToolConnectionsItemRequirementRequired(TypedDict):
+    name: str
+    transport: Literal["http", "stdio"]
+    credentials: list[str]
+
+
+class GetSourceSyncResponseToolConnectionsItemRequirement(_GetSourceSyncResponseToolConnectionsItemRequirementRequired, total=False):
+    url: str
+    selection: GetSourceSyncResponseToolConnectionsItemRequirementSelection
+    resources: list[Literal["list", "templates", "read"]]
+
+
+class GetSourceSyncResponseToolConnectionsItemRequirementSelection(TypedDict):
+    dialect: Literal["exact", "claude"]
+    allow: list[str] | None
+    deny: list[str]
 
 
 class GetSourceSyncResponseToolConnectionsItemCandidatesItem(TypedDict):
@@ -3303,6 +3478,7 @@ class _MoveSourceAgentResponseSourceRequired(TypedDict):
 
 
 class MoveSourceAgentResponseSource(_MoveSourceAgentResponseSourceRequired, total=False):
+    tool_selection: MoveSourceAgentResponseSourceToolSelection
     project_issues: list[MoveSourceAgentResponseSourceProjectIssuesItem1 | MoveSourceAgentResponseSourceProjectIssuesItem2]
     snapshot: str
     scope: Literal["setup", "project"]
@@ -3315,6 +3491,36 @@ class MoveSourceAgentResponseSource(_MoveSourceAgentResponseSourceRequired, tota
     skills: int
     tools: int
     tool_connections: list[MoveSourceAgentResponseSourceToolConnectionsItem]
+
+
+class _MoveSourceAgentResponseSourceToolSelectionRequired(TypedDict):
+    snapshot: str
+    revision: str
+    source_tools: list[MoveSourceAgentResponseSourceToolSelectionSourceToolsItem]
+    added_tools: list[str]
+
+
+class MoveSourceAgentResponseSourceToolSelection(_MoveSourceAgentResponseSourceToolSelectionRequired, total=False):
+    native_exclusions: list[Literal["subagents"]]
+    catalog_digest: str
+
+
+class _MoveSourceAgentResponseSourceToolSelectionSourceToolsItemRequired(TypedDict):
+    name: str
+    selected: bool
+
+
+class MoveSourceAgentResponseSourceToolSelectionSourceToolsItem(_MoveSourceAgentResponseSourceToolSelectionSourceToolsItemRequired, total=False):
+    tools: list[str]
+    available_tools: list[MoveSourceAgentResponseSourceToolSelectionSourceToolsItemAvailableToolsItem]
+
+
+class _MoveSourceAgentResponseSourceToolSelectionSourceToolsItemAvailableToolsItemRequired(TypedDict):
+    name: str
+
+
+class MoveSourceAgentResponseSourceToolSelectionSourceToolsItemAvailableToolsItem(_MoveSourceAgentResponseSourceToolSelectionSourceToolsItemAvailableToolsItemRequired, total=False):
+    description: str
 
 
 class _MoveSourceAgentResponseSourceProjectIssuesItem1Required(TypedDict):
@@ -3370,7 +3576,27 @@ class _MoveSourceAgentResponseSourceToolConnectionsItemRequired(TypedDict):
 
 
 class MoveSourceAgentResponseSourceToolConnectionsItem(_MoveSourceAgentResponseSourceToolConnectionsItemRequired, total=False):
+    requirement: MoveSourceAgentResponseSourceToolConnectionsItemRequirement
+    requirement_digest: str
     selected: str
+
+
+class _MoveSourceAgentResponseSourceToolConnectionsItemRequirementRequired(TypedDict):
+    name: str
+    transport: Literal["http", "stdio"]
+    credentials: list[str]
+
+
+class MoveSourceAgentResponseSourceToolConnectionsItemRequirement(_MoveSourceAgentResponseSourceToolConnectionsItemRequirementRequired, total=False):
+    url: str
+    selection: MoveSourceAgentResponseSourceToolConnectionsItemRequirementSelection
+    resources: list[Literal["list", "templates", "read"]]
+
+
+class MoveSourceAgentResponseSourceToolConnectionsItemRequirementSelection(TypedDict):
+    dialect: Literal["exact", "claude"]
+    allow: list[str] | None
+    deny: list[str]
 
 
 class MoveSourceAgentResponseSourceToolConnectionsItemCandidatesItem(TypedDict):
@@ -3426,6 +3652,7 @@ class _ResolveSourceSyncResponseSourceRequired(TypedDict):
 
 
 class ResolveSourceSyncResponseSource(_ResolveSourceSyncResponseSourceRequired, total=False):
+    tool_selection: ResolveSourceSyncResponseSourceToolSelection
     project_issues: list[ResolveSourceSyncResponseSourceProjectIssuesItem1 | ResolveSourceSyncResponseSourceProjectIssuesItem2]
     snapshot: str
     scope: Literal["setup", "project"]
@@ -3438,6 +3665,36 @@ class ResolveSourceSyncResponseSource(_ResolveSourceSyncResponseSourceRequired, 
     skills: int
     tools: int
     tool_connections: list[ResolveSourceSyncResponseSourceToolConnectionsItem]
+
+
+class _ResolveSourceSyncResponseSourceToolSelectionRequired(TypedDict):
+    snapshot: str
+    revision: str
+    source_tools: list[ResolveSourceSyncResponseSourceToolSelectionSourceToolsItem]
+    added_tools: list[str]
+
+
+class ResolveSourceSyncResponseSourceToolSelection(_ResolveSourceSyncResponseSourceToolSelectionRequired, total=False):
+    native_exclusions: list[Literal["subagents"]]
+    catalog_digest: str
+
+
+class _ResolveSourceSyncResponseSourceToolSelectionSourceToolsItemRequired(TypedDict):
+    name: str
+    selected: bool
+
+
+class ResolveSourceSyncResponseSourceToolSelectionSourceToolsItem(_ResolveSourceSyncResponseSourceToolSelectionSourceToolsItemRequired, total=False):
+    tools: list[str]
+    available_tools: list[ResolveSourceSyncResponseSourceToolSelectionSourceToolsItemAvailableToolsItem]
+
+
+class _ResolveSourceSyncResponseSourceToolSelectionSourceToolsItemAvailableToolsItemRequired(TypedDict):
+    name: str
+
+
+class ResolveSourceSyncResponseSourceToolSelectionSourceToolsItemAvailableToolsItem(_ResolveSourceSyncResponseSourceToolSelectionSourceToolsItemAvailableToolsItemRequired, total=False):
+    description: str
 
 
 class _ResolveSourceSyncResponseSourceProjectIssuesItem1Required(TypedDict):
@@ -3493,7 +3750,27 @@ class _ResolveSourceSyncResponseSourceToolConnectionsItemRequired(TypedDict):
 
 
 class ResolveSourceSyncResponseSourceToolConnectionsItem(_ResolveSourceSyncResponseSourceToolConnectionsItemRequired, total=False):
+    requirement: ResolveSourceSyncResponseSourceToolConnectionsItemRequirement
+    requirement_digest: str
     selected: str
+
+
+class _ResolveSourceSyncResponseSourceToolConnectionsItemRequirementRequired(TypedDict):
+    name: str
+    transport: Literal["http", "stdio"]
+    credentials: list[str]
+
+
+class ResolveSourceSyncResponseSourceToolConnectionsItemRequirement(_ResolveSourceSyncResponseSourceToolConnectionsItemRequirementRequired, total=False):
+    url: str
+    selection: ResolveSourceSyncResponseSourceToolConnectionsItemRequirementSelection
+    resources: list[Literal["list", "templates", "read"]]
+
+
+class ResolveSourceSyncResponseSourceToolConnectionsItemRequirementSelection(TypedDict):
+    dialect: Literal["exact", "claude"]
+    allow: list[str] | None
+    deny: list[str]
 
 
 class ResolveSourceSyncResponseSourceToolConnectionsItemCandidatesItem(TypedDict):
@@ -3534,6 +3811,7 @@ class _ReviewSourceProjectResponseRequired(TypedDict):
 
 
 class ReviewSourceProjectResponse(_ReviewSourceProjectResponseRequired, total=False):
+    tool_selection: ReviewSourceProjectResponseToolSelection
     project_issues: list[ReviewSourceProjectResponseProjectIssuesItem1 | ReviewSourceProjectResponseProjectIssuesItem2]
     snapshot: str
     scope: Literal["setup", "project"]
@@ -3546,6 +3824,36 @@ class ReviewSourceProjectResponse(_ReviewSourceProjectResponseRequired, total=Fa
     skills: int
     tools: int
     tool_connections: list[ReviewSourceProjectResponseToolConnectionsItem]
+
+
+class _ReviewSourceProjectResponseToolSelectionRequired(TypedDict):
+    snapshot: str
+    revision: str
+    source_tools: list[ReviewSourceProjectResponseToolSelectionSourceToolsItem]
+    added_tools: list[str]
+
+
+class ReviewSourceProjectResponseToolSelection(_ReviewSourceProjectResponseToolSelectionRequired, total=False):
+    native_exclusions: list[Literal["subagents"]]
+    catalog_digest: str
+
+
+class _ReviewSourceProjectResponseToolSelectionSourceToolsItemRequired(TypedDict):
+    name: str
+    selected: bool
+
+
+class ReviewSourceProjectResponseToolSelectionSourceToolsItem(_ReviewSourceProjectResponseToolSelectionSourceToolsItemRequired, total=False):
+    tools: list[str]
+    available_tools: list[ReviewSourceProjectResponseToolSelectionSourceToolsItemAvailableToolsItem]
+
+
+class _ReviewSourceProjectResponseToolSelectionSourceToolsItemAvailableToolsItemRequired(TypedDict):
+    name: str
+
+
+class ReviewSourceProjectResponseToolSelectionSourceToolsItemAvailableToolsItem(_ReviewSourceProjectResponseToolSelectionSourceToolsItemAvailableToolsItemRequired, total=False):
+    description: str
 
 
 class _ReviewSourceProjectResponseProjectIssuesItem1Required(TypedDict):
@@ -3601,7 +3909,27 @@ class _ReviewSourceProjectResponseToolConnectionsItemRequired(TypedDict):
 
 
 class ReviewSourceProjectResponseToolConnectionsItem(_ReviewSourceProjectResponseToolConnectionsItemRequired, total=False):
+    requirement: ReviewSourceProjectResponseToolConnectionsItemRequirement
+    requirement_digest: str
     selected: str
+
+
+class _ReviewSourceProjectResponseToolConnectionsItemRequirementRequired(TypedDict):
+    name: str
+    transport: Literal["http", "stdio"]
+    credentials: list[str]
+
+
+class ReviewSourceProjectResponseToolConnectionsItemRequirement(_ReviewSourceProjectResponseToolConnectionsItemRequirementRequired, total=False):
+    url: str
+    selection: ReviewSourceProjectResponseToolConnectionsItemRequirementSelection
+    resources: list[Literal["list", "templates", "read"]]
+
+
+class ReviewSourceProjectResponseToolConnectionsItemRequirementSelection(TypedDict):
+    dialect: Literal["exact", "claude"]
+    allow: list[str] | None
+    deny: list[str]
 
 
 class ReviewSourceProjectResponseToolConnectionsItemCandidatesItem(TypedDict):
@@ -4024,6 +4352,146 @@ class RunSummaryWorkflowCallsItem(TypedDict):
     usd: float | None
 
 
+class SetSourceNativeExclusionsBody(TypedDict):
+    snapshot: str
+    revision: str
+    native_exclusions: list[Literal["subagents"]]
+
+
+class _SetSourceNativeExclusionsResponseRequired(TypedDict):
+    enabled: bool
+    moved: bool
+    state: Literal["needs_connection", "paused", "syncing", "needs_attention", "ready", "moved", "conflict"]
+    blockers: list[SetSourceNativeExclusionsResponseBlockersItem]
+
+
+class SetSourceNativeExclusionsResponse(_SetSourceNativeExclusionsResponseRequired, total=False):
+    tool_selection: SetSourceNativeExclusionsResponseToolSelection
+    project_issues: list[SetSourceNativeExclusionsResponseProjectIssuesItem1 | SetSourceNativeExclusionsResponseProjectIssuesItem2]
+    snapshot: str
+    scope: Literal["setup", "project"]
+    exclusions: list[SetSourceNativeExclusionsResponseExclusionsItem1 | SetSourceNativeExclusionsResponseExclusionsItem2]
+    current_snapshot: str
+    current_project: str
+    connection: SetSourceNativeExclusionsResponseConnection
+    files: int
+    bytes: int
+    skills: int
+    tools: int
+    tool_connections: list[SetSourceNativeExclusionsResponseToolConnectionsItem]
+
+
+class _SetSourceNativeExclusionsResponseToolSelectionRequired(TypedDict):
+    snapshot: str
+    revision: str
+    source_tools: list[SetSourceNativeExclusionsResponseToolSelectionSourceToolsItem]
+    added_tools: list[str]
+
+
+class SetSourceNativeExclusionsResponseToolSelection(_SetSourceNativeExclusionsResponseToolSelectionRequired, total=False):
+    native_exclusions: list[Literal["subagents"]]
+    catalog_digest: str
+
+
+class _SetSourceNativeExclusionsResponseToolSelectionSourceToolsItemRequired(TypedDict):
+    name: str
+    selected: bool
+
+
+class SetSourceNativeExclusionsResponseToolSelectionSourceToolsItem(_SetSourceNativeExclusionsResponseToolSelectionSourceToolsItemRequired, total=False):
+    tools: list[str]
+    available_tools: list[SetSourceNativeExclusionsResponseToolSelectionSourceToolsItemAvailableToolsItem]
+
+
+class _SetSourceNativeExclusionsResponseToolSelectionSourceToolsItemAvailableToolsItemRequired(TypedDict):
+    name: str
+
+
+class SetSourceNativeExclusionsResponseToolSelectionSourceToolsItemAvailableToolsItem(_SetSourceNativeExclusionsResponseToolSelectionSourceToolsItemAvailableToolsItemRequired, total=False):
+    description: str
+
+
+class _SetSourceNativeExclusionsResponseProjectIssuesItem1Required(TypedDict):
+    run_id: str
+    entry_id: int
+    status: Literal["pending", "conflict", "uncertain"]
+
+
+class SetSourceNativeExclusionsResponseProjectIssuesItem1(_SetSourceNativeExclusionsResponseProjectIssuesItem1Required, total=False):
+    reason: str
+
+
+class _SetSourceNativeExclusionsResponseProjectIssuesItem2Required(TypedDict):
+    run_id: str
+    entry_id: None
+    attempt_epoch: int
+    status: Literal["pending", "conflict", "uncertain"]
+
+
+class SetSourceNativeExclusionsResponseProjectIssuesItem2(_SetSourceNativeExclusionsResponseProjectIssuesItem2Required, total=False):
+    reason: str
+
+
+class _SetSourceNativeExclusionsResponseBlockersItemRequired(TypedDict):
+    code: str
+    message: str
+
+
+class SetSourceNativeExclusionsResponseBlockersItem(_SetSourceNativeExclusionsResponseBlockersItemRequired, total=False):
+    path: str
+
+
+class SetSourceNativeExclusionsResponseExclusionsItem1(TypedDict):
+    kind: Literal["native", "tool"]
+    name: str
+
+
+class SetSourceNativeExclusionsResponseExclusionsItem2(TypedDict):
+    kind: Literal["skill"]
+    name: str
+    source: str
+
+
+class SetSourceNativeExclusionsResponseConnection(TypedDict):
+    connector_id: str
+    target_id: str
+
+
+class _SetSourceNativeExclusionsResponseToolConnectionsItemRequired(TypedDict):
+    name: str
+    ready: bool
+    candidates: list[SetSourceNativeExclusionsResponseToolConnectionsItemCandidatesItem]
+
+
+class SetSourceNativeExclusionsResponseToolConnectionsItem(_SetSourceNativeExclusionsResponseToolConnectionsItemRequired, total=False):
+    requirement: SetSourceNativeExclusionsResponseToolConnectionsItemRequirement
+    requirement_digest: str
+    selected: str
+
+
+class _SetSourceNativeExclusionsResponseToolConnectionsItemRequirementRequired(TypedDict):
+    name: str
+    transport: Literal["http", "stdio"]
+    credentials: list[str]
+
+
+class SetSourceNativeExclusionsResponseToolConnectionsItemRequirement(_SetSourceNativeExclusionsResponseToolConnectionsItemRequirementRequired, total=False):
+    url: str
+    selection: SetSourceNativeExclusionsResponseToolConnectionsItemRequirementSelection
+    resources: list[Literal["list", "templates", "read"]]
+
+
+class SetSourceNativeExclusionsResponseToolConnectionsItemRequirementSelection(TypedDict):
+    dialect: Literal["exact", "claude"]
+    allow: list[str] | None
+    deny: list[str]
+
+
+class SetSourceNativeExclusionsResponseToolConnectionsItemCandidatesItem(TypedDict):
+    name: str
+    auth: str
+
+
 class SetSourceSyncBody(TypedDict):
     enabled: bool
 
@@ -4036,6 +4504,7 @@ class _SetSourceSyncResponseRequired(TypedDict):
 
 
 class SetSourceSyncResponse(_SetSourceSyncResponseRequired, total=False):
+    tool_selection: SetSourceSyncResponseToolSelection
     project_issues: list[SetSourceSyncResponseProjectIssuesItem1 | SetSourceSyncResponseProjectIssuesItem2]
     snapshot: str
     scope: Literal["setup", "project"]
@@ -4048,6 +4517,36 @@ class SetSourceSyncResponse(_SetSourceSyncResponseRequired, total=False):
     skills: int
     tools: int
     tool_connections: list[SetSourceSyncResponseToolConnectionsItem]
+
+
+class _SetSourceSyncResponseToolSelectionRequired(TypedDict):
+    snapshot: str
+    revision: str
+    source_tools: list[SetSourceSyncResponseToolSelectionSourceToolsItem]
+    added_tools: list[str]
+
+
+class SetSourceSyncResponseToolSelection(_SetSourceSyncResponseToolSelectionRequired, total=False):
+    native_exclusions: list[Literal["subagents"]]
+    catalog_digest: str
+
+
+class _SetSourceSyncResponseToolSelectionSourceToolsItemRequired(TypedDict):
+    name: str
+    selected: bool
+
+
+class SetSourceSyncResponseToolSelectionSourceToolsItem(_SetSourceSyncResponseToolSelectionSourceToolsItemRequired, total=False):
+    tools: list[str]
+    available_tools: list[SetSourceSyncResponseToolSelectionSourceToolsItemAvailableToolsItem]
+
+
+class _SetSourceSyncResponseToolSelectionSourceToolsItemAvailableToolsItemRequired(TypedDict):
+    name: str
+
+
+class SetSourceSyncResponseToolSelectionSourceToolsItemAvailableToolsItem(_SetSourceSyncResponseToolSelectionSourceToolsItemAvailableToolsItemRequired, total=False):
+    description: str
 
 
 class _SetSourceSyncResponseProjectIssuesItem1Required(TypedDict):
@@ -4103,10 +4602,184 @@ class _SetSourceSyncResponseToolConnectionsItemRequired(TypedDict):
 
 
 class SetSourceSyncResponseToolConnectionsItem(_SetSourceSyncResponseToolConnectionsItemRequired, total=False):
+    requirement: SetSourceSyncResponseToolConnectionsItemRequirement
+    requirement_digest: str
     selected: str
 
 
+class _SetSourceSyncResponseToolConnectionsItemRequirementRequired(TypedDict):
+    name: str
+    transport: Literal["http", "stdio"]
+    credentials: list[str]
+
+
+class SetSourceSyncResponseToolConnectionsItemRequirement(_SetSourceSyncResponseToolConnectionsItemRequirementRequired, total=False):
+    url: str
+    selection: SetSourceSyncResponseToolConnectionsItemRequirementSelection
+    resources: list[Literal["list", "templates", "read"]]
+
+
+class SetSourceSyncResponseToolConnectionsItemRequirementSelection(TypedDict):
+    dialect: Literal["exact", "claude"]
+    allow: list[str] | None
+    deny: list[str]
+
+
 class SetSourceSyncResponseToolConnectionsItemCandidatesItem(TypedDict):
+    name: str
+    auth: str
+
+
+class _SetSourceToolSelectionBodyRequired(TypedDict):
+    snapshot: str
+    revision: str
+    source_tools: list[SetSourceToolSelectionBodySourceToolsItem]
+    added_tools: list[str]
+
+
+class SetSourceToolSelectionBody(_SetSourceToolSelectionBodyRequired, total=False):
+    catalog_digest: str
+
+
+class _SetSourceToolSelectionBodySourceToolsItemRequired(TypedDict):
+    name: str
+    selected: bool
+
+
+class SetSourceToolSelectionBodySourceToolsItem(_SetSourceToolSelectionBodySourceToolsItemRequired, total=False):
+    tools: list[str]
+
+
+class _SetSourceToolSelectionResponseRequired(TypedDict):
+    enabled: bool
+    moved: bool
+    state: Literal["needs_connection", "paused", "syncing", "needs_attention", "ready", "moved", "conflict"]
+    blockers: list[SetSourceToolSelectionResponseBlockersItem]
+
+
+class SetSourceToolSelectionResponse(_SetSourceToolSelectionResponseRequired, total=False):
+    tool_selection: SetSourceToolSelectionResponseToolSelection
+    project_issues: list[SetSourceToolSelectionResponseProjectIssuesItem1 | SetSourceToolSelectionResponseProjectIssuesItem2]
+    snapshot: str
+    scope: Literal["setup", "project"]
+    exclusions: list[SetSourceToolSelectionResponseExclusionsItem1 | SetSourceToolSelectionResponseExclusionsItem2]
+    current_snapshot: str
+    current_project: str
+    connection: SetSourceToolSelectionResponseConnection
+    files: int
+    bytes: int
+    skills: int
+    tools: int
+    tool_connections: list[SetSourceToolSelectionResponseToolConnectionsItem]
+
+
+class _SetSourceToolSelectionResponseToolSelectionRequired(TypedDict):
+    snapshot: str
+    revision: str
+    source_tools: list[SetSourceToolSelectionResponseToolSelectionSourceToolsItem]
+    added_tools: list[str]
+
+
+class SetSourceToolSelectionResponseToolSelection(_SetSourceToolSelectionResponseToolSelectionRequired, total=False):
+    native_exclusions: list[Literal["subagents"]]
+    catalog_digest: str
+
+
+class _SetSourceToolSelectionResponseToolSelectionSourceToolsItemRequired(TypedDict):
+    name: str
+    selected: bool
+
+
+class SetSourceToolSelectionResponseToolSelectionSourceToolsItem(_SetSourceToolSelectionResponseToolSelectionSourceToolsItemRequired, total=False):
+    tools: list[str]
+    available_tools: list[SetSourceToolSelectionResponseToolSelectionSourceToolsItemAvailableToolsItem]
+
+
+class _SetSourceToolSelectionResponseToolSelectionSourceToolsItemAvailableToolsItemRequired(TypedDict):
+    name: str
+
+
+class SetSourceToolSelectionResponseToolSelectionSourceToolsItemAvailableToolsItem(_SetSourceToolSelectionResponseToolSelectionSourceToolsItemAvailableToolsItemRequired, total=False):
+    description: str
+
+
+class _SetSourceToolSelectionResponseProjectIssuesItem1Required(TypedDict):
+    run_id: str
+    entry_id: int
+    status: Literal["pending", "conflict", "uncertain"]
+
+
+class SetSourceToolSelectionResponseProjectIssuesItem1(_SetSourceToolSelectionResponseProjectIssuesItem1Required, total=False):
+    reason: str
+
+
+class _SetSourceToolSelectionResponseProjectIssuesItem2Required(TypedDict):
+    run_id: str
+    entry_id: None
+    attempt_epoch: int
+    status: Literal["pending", "conflict", "uncertain"]
+
+
+class SetSourceToolSelectionResponseProjectIssuesItem2(_SetSourceToolSelectionResponseProjectIssuesItem2Required, total=False):
+    reason: str
+
+
+class _SetSourceToolSelectionResponseBlockersItemRequired(TypedDict):
+    code: str
+    message: str
+
+
+class SetSourceToolSelectionResponseBlockersItem(_SetSourceToolSelectionResponseBlockersItemRequired, total=False):
+    path: str
+
+
+class SetSourceToolSelectionResponseExclusionsItem1(TypedDict):
+    kind: Literal["native", "tool"]
+    name: str
+
+
+class SetSourceToolSelectionResponseExclusionsItem2(TypedDict):
+    kind: Literal["skill"]
+    name: str
+    source: str
+
+
+class SetSourceToolSelectionResponseConnection(TypedDict):
+    connector_id: str
+    target_id: str
+
+
+class _SetSourceToolSelectionResponseToolConnectionsItemRequired(TypedDict):
+    name: str
+    ready: bool
+    candidates: list[SetSourceToolSelectionResponseToolConnectionsItemCandidatesItem]
+
+
+class SetSourceToolSelectionResponseToolConnectionsItem(_SetSourceToolSelectionResponseToolConnectionsItemRequired, total=False):
+    requirement: SetSourceToolSelectionResponseToolConnectionsItemRequirement
+    requirement_digest: str
+    selected: str
+
+
+class _SetSourceToolSelectionResponseToolConnectionsItemRequirementRequired(TypedDict):
+    name: str
+    transport: Literal["http", "stdio"]
+    credentials: list[str]
+
+
+class SetSourceToolSelectionResponseToolConnectionsItemRequirement(_SetSourceToolSelectionResponseToolConnectionsItemRequirementRequired, total=False):
+    url: str
+    selection: SetSourceToolSelectionResponseToolConnectionsItemRequirementSelection
+    resources: list[Literal["list", "templates", "read"]]
+
+
+class SetSourceToolSelectionResponseToolConnectionsItemRequirementSelection(TypedDict):
+    dialect: Literal["exact", "claude"]
+    allow: list[str] | None
+    deny: list[str]
+
+
+class SetSourceToolSelectionResponseToolConnectionsItemCandidatesItem(TypedDict):
     name: str
     auth: str
 
@@ -9669,8 +10342,10 @@ class _CapabilitiesSourceDeploymentRequired(TypedDict):
 
 
 class CapabilitiesSourceDeployment(_CapabilitiesSourceDeploymentRequired, total=False):
+    tool_selection: Literal[1]
     setup_restore: Literal[1]
     native_exclusions: list[Literal["apps", "plugins", "image_generation", "cloud_skills", "goals", "web_search", "subagents"]]
+    destination_native_exclusions: list[Literal["subagents"]]
 
 
 class CapabilitiesSwitchesValue(TypedDict):
@@ -12776,7 +13451,9 @@ OPERATIONS: dict[str, Operation] = {
     "restoreSourceSetup": Operation(method="POST", path="/agents/{agent_id}/source/restore", path_params=("agent_id",), multi_segment=(), query=(), headers=(), body=OperationBody(required=True, types=("application/json",)), answer="json", secret=False, public_fields=(), tagged=False),
     "reviewSourceProject": Operation(method="POST", path="/agents/{agent_id}/source/project-review", path_params=("agent_id",), multi_segment=(), query=(), headers=(), body=OperationBody(required=True, types=("application/json",)), answer="json", secret=False, public_fields=(), tagged=False),
     "listRuns": Operation(method="GET", path="/agents/{agent_id}/runs", path_params=("agent_id",), multi_segment=(), query=("limit", "cursor", "status", "scope", "label"), headers=(), body=None, answer="json", secret=False, public_fields=(), tagged=False),
+    "setSourceNativeExclusions": Operation(method="PUT", path="/agents/{agent_id}/source/native-exclusions", path_params=("agent_id",), multi_segment=(), query=(), headers=(), body=OperationBody(required=True, types=("application/json",)), answer="json", secret=False, public_fields=(), tagged=False),
     "setSourceSync": Operation(method="PATCH", path="/agents/{agent_id}/source", path_params=("agent_id",), multi_segment=(), query=(), headers=(), body=OperationBody(required=True, types=("application/json",)), answer="json", secret=False, public_fields=(), tagged=False),
+    "setSourceToolSelection": Operation(method="PUT", path="/agents/{agent_id}/source/tool-selection", path_params=("agent_id",), multi_segment=(), query=(), headers=(), body=OperationBody(required=True, types=("application/json",)), answer="json", secret=False, public_fields=(), tagged=False),
     "unarchiveAgent": Operation(method="POST", path="/agents/{agent_id}/unarchive", path_params=("agent_id",), multi_segment=(), query=(), headers=(), body=None, answer="json", secret=False, public_fields=(), tagged=False),
     "updateDefinition": Operation(method="PUT", path="/agents/{agent_id}/definition", path_params=("agent_id",), multi_segment=(), query=(), headers=("If-Match",), body=OperationBody(required=True, types=("application/json",)), answer="json", secret=False, public_fields=(), tagged=True),
     "validateSourceSetup": Operation(method="POST", path="/agents/{agent_id}/source/validate", path_params=("agent_id",), multi_segment=(), query=(), headers=(), body=OperationBody(required=True, types=("application/json",)), answer="json", secret=False, public_fields=(), tagged=False),
@@ -13068,9 +13745,17 @@ class AgentsResource(Group):
         """The agent's runs index (GET /agents/{agent_id}/runs)."""
         return self._call("listRuns", (agent_id,), None, {"limit": limit, "cursor": cursor, "status": status, "scope": scope, "label": label}, timeout=timeout)
 
+    def set_source_native_exclusions(self, agent_id: str, body: SetSourceNativeExclusionsBody, *, timeout: float | None = None) -> SetSourceNativeExclusionsResponse:
+        """Omit explicitly selected native capabilities at the destination without recapturing source files (PUT /agents/{agent_id}/source/native-exclusions)."""
+        return self._call("setSourceNativeExclusions", (agent_id,), body, None, timeout=timeout)
+
     def set_source_sync(self, agent_id: str, body: SetSourceSyncBody, *, timeout: float | None = None) -> SetSourceSyncResponse:
         """Enable or pause this agent’s source sync (PATCH /agents/{agent_id}/source)."""
         return self._call("setSourceSync", (agent_id,), body, None, timeout=timeout)
+
+    def set_source_tool_selection(self, agent_id: str, body: SetSourceToolSelectionBody, *, timeout: float | None = None) -> SetSourceToolSelectionResponse:
+        """Select destination tools without changing the captured setup or widening native permission rules (PUT /agents/{agent_id}/source/tool-selection)."""
+        return self._call("setSourceToolSelection", (agent_id,), body, None, timeout=timeout)
 
     def unarchive(self, agent_id: str, *, timeout: float | None = None) -> UnarchiveAgentResponse:
         """Show the archived agent in the lists again (POST /agents/{agent_id}/unarchive)."""

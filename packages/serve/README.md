@@ -3088,7 +3088,11 @@ same: a saved credential never goes to another origin unless you send it again.
 
 Authenticated saved-server responses include `endpoint_fingerprint`, an opaque commitment to the server's name and
 complete canonical URL under this install's seal key. The displayed URL still hides its path and query. A refresh
-keeps the fingerprint; changing the name, URL or seal key changes it.
+keeps the fingerprint; changing the name, URL or seal key changes it. When choosing a verified per-run equivalent for
+an imported source tool, send the latest value as `equivalent.endpoint_fingerprint` with its `source_url`,
+`requirement_digest` and reviewed `snapshot` to `POST /agents/{id}/source/tools`. Missing proof is `422`; changed proof
+or a connection changed during binding is `412`. Read the connection again before retrying. A retained stale binding
+is not ready and cannot authorize activation or a run.
 
 Each saved server records where its tools come from, `source` and `toolkit`, which a template's `mcp` needs are matched
 on at apply ([templates](templates/README.md#agentmd)). The source is what made the server, recorded when it is saved
