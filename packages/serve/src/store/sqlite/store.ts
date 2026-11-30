@@ -4,8 +4,8 @@
 // with more than one statement is one transaction (connection.transaction, BEGIN IMMEDIATE): all of it or none of it.
 // The domain code below (the SqliteStore class, storeOver) is written once for SQLite and Postgres (a Postgres store opens
 // it on its own connection): what differs, and the locks Postgres's many writers take, is the connection's Dialect (store/dialect.ts).
-import { closeSync, existsSync, fsyncSync, mkdirSync, openSync, readdirSync, rmSync, statSync, writeSync } from "node:fs";
-import { dirname, join } from "node:path";
+import { closeSync, existsSync, fsyncSync, mkdirSync, openSync, readdirSync, rmSync, statSync, watch, writeSync } from "node:fs";
+import { basename, dirname, join } from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import { backfillNativeCommandOwners, nativeCommandOwner, validConnectorId } from '../native-command-owner.js';
 import { watchCommandsAt, wakeCommands } from "../command-wake.js";
@@ -724,8 +724,29 @@ export async function openSqliteStore(options: SqliteStoreOptions): Promise<Stor
     const version = await versionOf(connection);
     return { version, runnerFloor: version, known: SCHEMA_VERSION };
   };
-  if (role !== "server") return Object.assign(store, { schemaState });
-  return Object.assign(store, { schemaState, rerecordReopened: rerecord! });
+  // Another process's commit to the file (a later server's upgrade among them) is said at once (Store.watchSchema).
+  const watchSchema = inMemory(file) ? undefined : (hint: () => void) => watchFile(file, hint);
+  if (role !== "server") return Object.assign(store, { schemaState, ...(watchSchema ? { watchSchema } : {}) });
+  return Object.assign(store, { schemaState, ...(watchSchema ? { watchSchema } : {}), rerecordReopened: rerecord! });
+}
+
+/** Calls `hint` when the store's file at `file` or its write-ahead log (or rollback journal) changes: a write by any
+ *  process, this one's included, so a hint says only to read again. The watch never holds the process open; where the
+ *  file system cannot watch, or the watch fails later, it says nothing more and the reader's own timer goes on. Answers
+ *  the unsubscribe. */
+function watchFile(file: string, hint: () => void): () => void {
+  const name = basename(file);
+  const ours = new Set([name, `${name}-wal`, `${name}-journal`]);
+  let watcher: ReturnType<typeof watch> | undefined;
+  try {
+    watcher = watch(dirname(file), { persistent: false }, (_event, changed) => {
+      if (changed === null || ours.has(String(changed))) hint();
+    });
+    watcher.on("error", () => watcher?.close());
+  } catch {
+    return () => {};
+  }
+  return () => watcher?.close();
 }
 
 /** The runner floor of a SQLite store a server of this build opened: the version itself (a runner opens only its own). */
@@ -1975,7 +1996,7 @@ class SqliteStore implements Store {
         const rows = await db.all<{ id: string; epoch: number | string; claimed_until: number | string }>(`SELECT id, epoch, claimed_until FROM runs WHERE runner = ? AND claimed_until >= ${n.sql}`, runner, ...n.params);
         return rows.map((row) => ({ runId: row.id, runner, epoch: Number(row.epoch), until: Number(row.claimed_until), from: "running" as const }));
       },
-      claimMany: (runner, k,{ leaseMs = DEFAULT_LEASE_MS } = {}) => this.#claimRuns(runner, leaseMs, { k }),
+      claimMany: (runner, k, { leaseMs = DEFAULT_LEASE_MS, except = [] } = {}) => this.#claimRuns(runner, leaseMs, { k, except }),
       update: async (claim, patch, rows = {}) => {
         if (Array.isArray(rows) || typeof rows !== "object" || rows === null) throw new TypeError("runs.update's third argument is { also?, take?, signInSettleMs? }");
         const { also = [], take = [], signInSettleMs = 0 } = rows;
@@ -2995,8 +3016,8 @@ class SqliteStore implements Store {
 
   /** Claims, in one transaction, the run `runId` when it is claimable, or up to `k` claimable runs oldest first: each read
    *  with its state (the claim's `from`) and moved to its next epoch under the same BEGIN IMMEDIATE, so no other claimer
-   *  takes it between. */
-  async #claimRuns(runner: string, leaseMs: number, pick: { runId: string } | { k: number }): Promise<Claim[]> {
+   *  takes it between. `except`: runs a poll leaves out (claimMany's). */
+  async #claimRuns(runner: string, leaseMs: number, pick: { runId: string } | { k: number; except: readonly string[] }): Promise<Claim[]> {
     if ("k" in pick && !(Number.isSafeInteger(pick.k) && pick.k > 0)) return [];
     return this.#db.transaction(async (tx) => {
       // The clock is read once the transaction holds the writer lock: a claim that waited for another writer runs its
@@ -3010,9 +3031,10 @@ class SqliteStore implements Store {
       // claim of one named run waits for a write in flight on its row (Dialect.claimOneLock), then reads it as it is: a
       // run whose holder is merely writing is never answered held.
       const lock = "runId" in pick ? this.#db.dialect.claimOneLock : this.#db.dialect.claimLock;
+      const except = "except" in pick && pick.except.length > 0 ? ` AND id NOT IN (${pick.except.map(() => "?").join(", ")})` : "";
       const picked = "runId" in pick
         ? await tx.all<{ id: string; state: RunState; runner: string | null }>(`SELECT id, state, runner FROM runs WHERE id = ? AND ${claimable.sql}${lock}`, pick.runId, ...claimable.params)
-        : await tx.all<{ id: string; state: RunState; runner: string | null }>(`SELECT id, state, runner FROM runs WHERE ${claimable.sql} ORDER BY started_at, id LIMIT ?${lock}`, ...claimable.params, pick.k);
+        : await tx.all<{ id: string; state: RunState; runner: string | null }>(`SELECT id, state, runner FROM runs WHERE ${claimable.sql}${except} ORDER BY started_at, id LIMIT ?${lock}`, ...claimable.params, ...pick.except, pick.k);
       if (picked.length === 0) return [];
       const stamp = this.#clock();
       const rows = await tx.all<{ id: string; epoch: number; claimed_until: number }>(
@@ -3099,7 +3121,7 @@ class SqliteStore implements Store {
     return { ...claim, until };
   }
 
-  async renewMany(claims: readonly Claim[], { leaseMs = DEFAULT_LEASE_MS }: { leaseMs?: number } = {}): Promise<(Claim | Fenced)[]> {
+  async renewMany(claims: readonly Claim[], { leaseMs = DEFAULT_LEASE_MS, revive = false }: { leaseMs?: number; revive?: boolean } = {}): Promise<(Claim | Fenced)[]> {
     if (claims.length === 0) return [];
     // One transaction for every claim, in a few statements whatever their count: the rows held in one, then one update
     // for each RENEW_CHUNK claims, each claim under its own fence. A runner's 300 claims are never 300 round trips with
@@ -3114,7 +3136,8 @@ class SqliteStore implements Store {
         const chunk = claims.slice(at, at + RENEW_CHUNK);
         // The deadlines' clock (the database's on Postgres) judges each lease and stamps the next one.
         const now = this.#clock();
-        const fences = chunk.map((claim) => claimFence(claim, now));
+        // `revive`: a lease that ran out is renewed too, while the claim's epoch and runner still hold the run (fence.ts).
+        const fences = chunk.map((claim) => claimFence(claim, now, revive ? "revive" : "held"));
         const rows = await tx.all<{ id: string; epoch: number; runner: string; claimed_until: number }>(
           `UPDATE runs SET claimed_until = ${now.sql} + ? WHERE ${fences.map((fence) => `(${fence.where} AND runner = ?)`).join(" OR ")} RETURNING id, epoch, runner, claimed_until`,
           ...now.params, leaseMs, ...fences.flatMap((fence, i) => [...fence.params, chunk[i]!.runner]),

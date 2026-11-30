@@ -8,7 +8,7 @@ import { BACKGROUND_CONTEXT } from "@earendil-works/chord/context";
 import { currentLearning, holdsForOk, type ItemStatus, type Learning, LEARNING_REASONS, type Shown } from "../learning.js";
 import { runLearningBody } from "../learning-routes.js";
 import { learningStartOf, learningStartOfStored, readLaunchBody, type RunLaunch, seedFailed } from "../run-launch.js";
-import { said, seedStopped } from "../learning-words.js";
+import { appliesKept, said, seedStopped } from "../learning-words.js";
 import { type Impact, type ImpactLearning, learningImpact } from "../learning-run.js";
 import { type Bill, type BillHold, COST_WINDOW, type CostReplay, type CostRun, type CostSummary, JOB_PATHS, noiseOff, RUN_PATHS, type RunPath, SERVED_PATHS, type WorkflowCall, workflowCallsIn } from "../learning-cost.js";
 import { type Answered, answeredOf, figuresOf, type LedgerRead, type LedgerRow, ownCheck, record, type RevisionAt, roundsLooked, roundsSpentIn, type RunEnd, runEndOfLaunch, type RunFigures, type Shadow, shadowCostOf, type SpendRow, spendByRun, summarize, type Summarized } from "../learn/ledger.js";
@@ -38,7 +38,7 @@ export type RunLearningEnd = Learning;
 /** The kept row as the end-of-run hook writes it (runner/reflect-hook.ts), read as untrusted. */
 type KeptRow = {
   readonly state?: unknown; readonly reason?: unknown; readonly detail?: unknown; readonly problems?: Learning["problems"]; readonly merged?: unknown;
-  readonly workflows?: Learning["workflows"]; readonly corrections?: unknown; readonly dropped_lines?: unknown; readonly compiled?: unknown; readonly draft_errors?: unknown;
+  readonly workflows?: Learning["workflows"]; readonly corrections?: unknown; readonly dropped_lines?: unknown; readonly correction_applies?: unknown; readonly compiled?: unknown; readonly draft_errors?: unknown;
   readonly answered_at?: unknown; readonly job_cost_usd?: unknown; readonly look_back_usd?: unknown;
 };
 
@@ -121,7 +121,8 @@ function endOfKept(createdAt: number, row: KeptRow): RunLearningEnd {
     const corrections = typeof row.corrections === "number" && row.corrections > 0 ? { corrections: row.corrections } : {};
     const dropped = typeof row.dropped_lines === "number" && Number.isInteger(row.dropped_lines) && row.dropped_lines > 0 ? { dropped_lines: row.dropped_lines } : {};
     const workflows = Array.isArray(row.workflows) && row.workflows.length ? { workflows: row.workflows } : {};
-    return { state: "merged", reason: null, detail: textOrNull(row.detail), at, merged: row.merged, ...workflows, ...corrections, ...dropped, ...problems };
+    const applies = corrections.corrections ? appliesKept(row.correction_applies) : undefined;
+    return { state: "merged", reason: null, detail: textOrNull(row.detail), at, merged: row.merged, ...workflows, ...corrections, ...dropped, ...(applies ? { correction_applies: applies } : {}), ...problems };
   }
   return { state: "dropped", reason: textOrNull(row.reason) as Learning["reason"], detail: textOrNull(row.detail), at, ...problems };
 }

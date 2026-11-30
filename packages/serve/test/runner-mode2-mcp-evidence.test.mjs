@@ -4,7 +4,7 @@
 // its mount holds the disk's write delegation and a write over the disk's file API is refused (409): the gateway files
 // through the computer then, and a fal job's result is filed at evidence/fal/<request_id>.json (the attached Workspace
 // makes a file without the chance of replacing one). Where nothing mounts the folder, the gateway files over the disk's
-// file API, and a fal result is filed nowhere: that Workspace has no writeNew until Parcha-ai/agentrun#3777 (every claim
+// file API, and a fal result is filed there by the disk's create that never replaces, a conditional PUT (every claim
 // path, with no computer, below). An answer too long for the model is filed whole at evidence/mcp in both. The answer
 // the model reads is fal's, byte for byte.
 import assert from "node:assert/strict";
@@ -85,13 +85,16 @@ function assertFiledThroughTheComputer({ scratch, disk, ...answered }) {
   assert.deepEqual(JSON.parse(readFileSync(join(scratch, "evidence", "fal", `${ID}.json`), "utf8")), RESULT, "fal's completed result, filed");
 }
 
-/** Filed over the disk's file API (no computer mounts the folder): the long answer's put under the run's key, no fal
- *  result (no writeNew there, Parcha-ai/agentrun#3777). */
+/** Filed over the disk's file API (no computer mounts the folder): the long answer's put under the run's key, and fal's
+ *  completed result by the disk's create that never replaces (a conditional PUT), once: the second call finds it there. */
 function assertFiledOverTheDisk({ disk, key, ...answered }) {
   assertAnswered(answered);
   const puts = disk.calls.filter((call) => call.op === "putObject").map((call) => call.key);
   assert.ok(puts.some((at) => at.startsWith(`${key}/evidence/mcp/fal/`)), `the whole answer is on the run's disk: ${JSON.stringify(puts)}`);
-  assert.deepEqual(puts.filter((at) => at.includes("/evidence/fal/")), [], "no fal result on the disk: its Workspace has no writeNew (Parcha-ai/agentrun#3777)");
+  assert.deepEqual(puts.filter((at) => at.includes("/evidence/fal/")), [], "never a put that could replace a fal result");
+  const created = disk.calls.filter((call) => call.op === "createObject").map((call) => call.key);
+  assert.deepEqual(created, [`${key}/evidence/fal/${ID}.json`], "fal's result made once, by the disk's create");
+  assert.deepEqual(JSON.parse(Buffer.from(disk.files.get(`${key}/evidence/fal/${ID}.json`)).toString("utf8")), RESULT, "fal's completed result, filed on the run's disk");
 }
 
 const MCP = (fake, register) => ({ grants: GRANTS, pin: PIN(fake.url), before: register, deps: { mcpLoopback: true } });
@@ -112,7 +115,7 @@ for (const [name, harness, build] of [["pi's spec", undefined, adapterRunSpecFro
 }
 
 for (const [name, harness, build] of [["pi's spec", undefined, adapterRunSpecFromLaunch], ["the CLI spec (opencode)", "opencode", cliRunSpecFromLaunch]]) {
-  test(`Mode 2, ${name}, no computer: the MCP files over the disk's file API, no fal result (#3777), nothing in this machine's folder`, { timeout: 120_000 }, async (t) => {
+  test(`Mode 2, ${name}, no computer: the MCP files over the disk's file API, a fal result by its create, nothing in this machine's folder`, { timeout: 120_000 }, async (t) => {
     const { fake, register } = await fakeFal(t);
     const disk = new FakeArchilDisk();
     const run = await mode2Run(t, { harness, disk, mcp: MCP(fake, register), computer: false });
@@ -145,7 +148,7 @@ test("Mode 2, a run's own process (its runner's MCP, heldFor), its computer moun
   assertFiledThroughTheComputer({ data: run.data, agentId: AGENT, runId: RUN, scratch: run.scratch, disk, first, second });
 });
 
-test("Mode 2, a run's own process (its runner's MCP, heldFor), no computer: the MCP files over the disk's file API, no fal result (#3777), nothing in this machine's folder", { timeout: 120_000 }, async (t) => {
+test("Mode 2, a run's own process (its runner's MCP, heldFor), no computer: the MCP files over the disk's file API, a fal result by its create, nothing in this machine's folder", { timeout: 120_000 }, async (t) => {
   const { fake, register } = await fakeFal(t);
   const { store } = await storeOn(t);
   const data = mkdtempSync(join(process.env.TMPDIR ?? tmpdir(), "mode2-mcp-evidence-"));

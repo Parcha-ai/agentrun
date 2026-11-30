@@ -14,15 +14,17 @@ import { readJson, serialBy, tempOf, writeDurable } from "./files.js";
 import { ID, type Json, unknownFields } from "./validate.js";
 import { type Entry, isWorkspaceError, type Workspace, workspaceAt } from "./workspace/index.js";
 import { outOfScope, workspaceNow } from "./workspace-scope.js";
+import { INPUTS_DIR } from "./inputs-dir.js";
+
+export { INPUTS_DIR };
 
 /** `limits.max_upload_bytes`: the largest file a reservation names and a PUT sends. */
 export const MAX_UPLOAD_BYTES = 50 * 2 ** 20;
 /** `limits.max_files_per_run`: the most files one run names (the contract's `RunCreate.file_ids` takes at most 100). */
 export const MAX_FILES_PER_RUN = 20;
-/** Where a run finds its files: `work/inputs/<path>`, each file's `path` with its folders. */
-export const INPUTS_DIR = "inputs";
-/** The run's opening message as a file of its inputs/ (`inputs/message.md`): the start's text `content` byte for byte,
- *  so a long one (a pasted diff) is read by its path and named to a subagent, never copied into a call. The name is the
+/** The run's opening message as a file of its inputs/ (`inputs/message.md`): the start's text `content` byte for byte
+ *  (a lone surrogate, which UTF-8 has no bytes for, left out: messageBytes), so a long one (a pasted diff) is read by
+ *  its path and named to a subagent, never copied into a call. The name is the
  *  message's alone: an upload at that path takes the next free one (`message-2.md`), with a message or without, and a
  *  run with no text message has no such file. */
 export const MESSAGE_FILE = "message.md";
@@ -600,6 +602,15 @@ export const filesToCopy = (launch: { readonly files?: readonly string[]; readon
 /** The words a run fails in when its files cannot be copied into its workspace at its claim. */
 export const notCopied = (why: string): string => `The run's files could not be copied into its workspace: ${why}`;
 
+/** A lone surrogate: half of a pair with no other half. */
+const LONE_SURROGATE = /[\ud800-\udbff](?![\udc00-\udfff])|(?<![\ud800-\udbff])[\udc00-\udfff]/g;
+
+/** `message` as inputs/message.md holds it: its UTF-8, each lone surrogate left out. UTF-8 has no bytes for one, and
+ *  Buffer.from writes U+FFFD in its place, which shows; the matcher (redact/match.ts) reads a lone surrogate as nothing,
+ *  so a held value split by one reads whole in the message, and every surface of it withholds the value. Written as
+ *  U+FFFD, the file's cut read and a share's export showed both halves around a character the person never wrote. */
+export const messageBytes = (message: string): Buffer => Buffer.from(message.replace(LONE_SURROGATE, ""), "utf8");
+
 /** At a run's claim: its opening message (`message`, the start's text content) saved as inputs/message.md
  *  (MESSAGE_FILE) when it has one and the file is not there yet, then its uploaded files (`ids`) copied in as
  *  copyRunFiles copies them. Neither, and nothing is written. */
@@ -609,7 +620,7 @@ export async function placeRunInputs(data: string, runId: string, workspace: Wor
   const there = await workspace.list(INPUTS_DIR).then((entries) => entries.some((entry) => entry.name === MESSAGE_FILE), () => false);
   if (there) return;
   try {
-    await workspace.write(`${INPUTS_DIR}/${MESSAGE_FILE}`, Buffer.from(message, "utf8"));
+    await workspace.write(`${INPUTS_DIR}/${MESSAGE_FILE}`, messageBytes(message));
   } catch (error) {
     throw new Error(`The run's message could not be saved in its workspace as ${INPUTS_DIR}/${MESSAGE_FILE}: ${(error as Error).message}`, { cause: error });
   }

@@ -44,6 +44,8 @@ export interface HeldMcp {
   readonly unconnected?: readonly string[];
   /** ClaimMcp.fresh: the servers still handed no credential. */
   fresh(): Promise<readonly string[]>;
+  /** ClaimMcp.settleOpen: each paid step a call left open settled at its hold. */
+  settleOpen?(): Promise<void>;
   release(): Promise<void>;
 }
 

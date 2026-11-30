@@ -1,7 +1,7 @@
 import { Lock } from "lucide-react";
 import { Chip } from "@/components/ui/chip";
 import { Switch } from "@/components/ui/switch";
-import { KINDS, LOCKED_WHY, mayRestore, placeOf, type CutKind, type ShareBundle } from "./bundle";
+import { alreadyRedacted, KINDS, LOCKED_WHY, mayRestore, placeOf, type CutKind, type ShareBundle } from "./bundle";
 
 /** One cut as the panel lists it: still cut (with its shape), or restored by this preview. */
 type Item = { id: string; at: string; start: number; end: number; rule: string; kind: CutKind; shape?: string; restored: boolean; restorable?: boolean };
@@ -27,12 +27,19 @@ export function CutsPanel({ bundle, onToggle, pending }: { bundle: ShareBundle; 
     ...bundle.restored.map((r) => ({ id: r.id, at: r.at, start: r.start, end: r.end, rule: r.rule, kind: r.kind, restored: true })),
   ];
   const groups = KINDS.map((k) => ({ ...k, items: byValue(items.filter((i) => i.kind === k.kind)) })).filter((g) => g.items.length);
+  // Values cut where the run was stored are named first: "Nothing in this run needed a cut" over them would read as
+  // nothing sensitive found. The words are the CLI's (`agentrun share`).
+  const already = alreadyRedacted(bundle);
+  const before = already ? `${already} already redacted where the run was stored; ` : "";
+  const said = items.length
+    ? `${before}${items.length}${already ? " new" : ""} ${items.length === 1 ? "value" : "values"} cut from this run. A switch exports it again with that value put back.`
+    : already ? `${before}0 new cuts.` : "Nothing in this run needed a cut.";
   return (
     <section aria-label="Cuts" className="space-y-5">
       <div>
         <h2 className="caps text-small font-semibold text-muted-foreground">What the scrubber cut</h2>
         <p className="mt-1 text-body text-muted-foreground">
-          {items.length ? `${items.length} ${items.length === 1 ? "value" : "values"} cut from this run. A switch exports it again with that value put back.` : "Nothing in this run needed a cut."}
+          {said}
         </p>
       </div>
       {groups.map((g) => {

@@ -164,7 +164,7 @@ test("a run whose booked spend passes its cap shows by how much on its timeline,
   assert.deepEqual(over.map((row) => [row.kind, row.summary]), [["phase", "Spent $0.50, $0.20 over the run's cap of $0.30"]]);
   assert.equal(usageOf(rows).usd, 0.5, "the usage row it reads: the refused request cost nothing");
   const view = (await api("GET", `/runs/${run.body.run_id}`)).body;
-  assert.deepEqual([view.error.code, view.error.message], ["spend_cap_reached", "The run cost $0.50, $0.20 over its cap of $0.30."]);
+  assert.deepEqual([view.error.code, view.error.message, view.error.limit], ["spend_cap_reached", "The run cost $0.50, $0.20 over its cap of $0.30.", "usd"]);
 });
 
 test("a request admitted and cut by a crash is booked once, unknown: on resume the cost is unknown and every admitted request counts once", { timeout: 90_000 }, async (t) => {

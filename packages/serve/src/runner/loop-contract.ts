@@ -18,10 +18,23 @@ export type { AlsoRow, Claim, Command, Journal };
 export const cutAtLimit = (tokens?: number): string =>
   `the model stopped at its output limit${tokens !== undefined && Number.isSafeInteger(tokens) && tokens > 0 ? ` (${tokens} tokens)` : ""} before finishing its answer`;
 
+/** Why a run failed, kept on its end (EndData.stop) and served as its error's `details.reason`: the answer it would end on
+ *  was cut at the model's output limit (loop.ts cutOf `limit`), read from the answer's stop, never from the words. */
+export const OUTPUT_LIMIT = "output_limit";
+
 /** Why a run ends failed when the answer it would end on was cut at the output its cap limited it to (a CLI's turn_end
  *  capCut): the cap stopped it, not the model, so the words name the cap and the least cap that lets it finish. */
 export const cutByCap = (cut: { capUsd: number; raiseToUsd: number }, tokens?: number): string =>
   `the run's ${money(cut.capUsd)} cap stopped the model${tokens !== undefined && Number.isSafeInteger(tokens) && tokens > 0 ? ` at ${tokens} tokens` : ""} before it finished its answer: raise the cap to at least $${cut.raiseToUsd.toFixed(2)} to let it finish`;
+
+/** The words of a run cut at the model's output limit (cutAtLimit), and of one its cap cut (cutByCap, the cap as money
+ *  says it). */
+export const CUT_AT_LIMIT = /^the model stopped at its output limit( \(\d+ tokens\))? before finishing its answer$/;
+export const CUT_BY_CAP = /^the run's \$\d+(\.\d+)? cap stopped the model( at \d+ tokens)? before it finished its answer: raise the cap to at least \$\d+\.\d{2} to let it finish$/;
+
+/** Whether a failed run's summary says its answer was cut (cutAtLimit or cutByCap): the run ended on text the model wrote
+ *  and never finished, which its read serves as the answer, cut as it came. */
+export const cutAnswerEnd = (summary: string | null | undefined): boolean => typeof summary === "string" && (CUT_AT_LIMIT.test(summary) || CUT_BY_CAP.test(summary));
 
 /** What the step keeps with its end-of-run turn as the turn is first asked (EndOfRunTurn ask's `keep`): written with the
  *  turn's prompt, durable before the turn's first request leaves. */
@@ -148,20 +161,22 @@ export interface Loop {
   closing?(): void;
 }
 
-/** What a claim's tool hosts get beyond a provider's own cleanup bound to let the run go (RELEASE_MARGIN_MS). */
+/** What a claim's tool hosts get beyond a provider's own cleanup bound to let the run go, and what a cut's booking gets,
+ *  unless the runner is told otherwise (RunnerOptions.releaseMarginMs, LoopDeps.releaseMarginMs). */
 export const RELEASE_MARGIN_MS = 5_000;
 /** How long a loop waits for its claim's tool hosts to let the run go (their beforeRelease), at its end, park or shutdown:
  *  a computer provider's cleanup bound (`cleanupMs`, the providers' default RECOVER_MS: a lost create's recovery may take
- *  all of it) and RELEASE_MARGIN_MS. Past it the loop goes on without them and says so on the run (KINDS.releaseCut). */
-export const releaseBoundMs = (cleanupMs: number = RECOVER_MS): number => cleanupMs + RELEASE_MARGIN_MS;
+ *  all of it) and the release's margin (`marginMs`, default RELEASE_MARGIN_MS). Past it the loop goes on without them and
+ *  says so on the run (KINDS.releaseCut). */
+export const releaseBoundMs = (cleanupMs: number = RECOVER_MS, marginMs: number = RELEASE_MARGIN_MS): number => cleanupMs + marginMs;
 
 /** Waits for each lost create's recovery under way in this process (recoveriesInFlight) to end: until its own bound, or
- *  the close's drain from `closedAt` when that is later, and RELEASE_MARGIN_MS for the release it books, never past
- *  `stopBy`. One that has not ended by then is left to its own bound and the lease. */
-export async function recoveriesDone(closedAt: number, drainMs: number, stopBy: number): Promise<void> {
+ *  the close's drain from `closedAt` when that is later, and the release's margin (`marginMs`, default RELEASE_MARGIN_MS)
+ *  for the release it books, never past `stopBy`. One that has not ended by then is left to its own bound and the lease. */
+export async function recoveriesDone(closedAt: number, drainMs: number, stopBy: number, marginMs: number = RELEASE_MARGIN_MS): Promise<void> {
   await Promise.all(
     recoveriesInFlight().map(async (recovery) => {
-      const until = Math.min(Math.max(closedAt + drainMs, recovery.by) + RELEASE_MARGIN_MS, stopBy);
+      const until = Math.min(Math.max(closedAt + drainMs, recovery.by) + marginMs, stopBy);
       let timer: NodeJS.Timeout | undefined;
       await Promise.race([recovery.done, new Promise<void>((resolve) => (timer = setTimeout(resolve, Math.max(0, until - Date.now()))))]);
       clearTimeout(timer);
@@ -177,6 +192,15 @@ export interface LoopDeps {
   flush(): Promise<void>;
   /** Aborted on claim loss, self-stop or shutdown: in-flight model and tool calls are cut at once. */
   signal: AbortSignal;
+  /** Whether this runner still holds the claim, by its own fence (lost on a Fenced answer or at the claim's deadline
+   *  unrenewed, a shutdown's included): the run's end sweeps its scratch only while it does (spec-holds.ts), since a lost
+   *  claim's run folder may be a later claim's. Never the signal's reason, which a shutdown sets before a loss can.
+   *  Absent: unknown, and nothing is swept. */
+  stillHolds?: () => boolean | Promise<boolean>;
+  /** Whether this runner lost the claim (its fence, as stillHolds reads it) while it goes on claiming, never once it is
+   *  closing: its next poll may claim the run again, so the run's spec leaves its computer running for that claim
+   *  (spec-holds.ts, computer-left.ts). Absent: no, and a lost claim's computer goes as before. */
+  claimLost?: () => boolean;
   /** A learning child's (a check's replay run, an audit's shadow run): aborted at its deadline (runner.ts
    *  cancelOverdue), after which its loop sends no model request; the runner's cancel then stops it. Absent for any other
    *  run. */
@@ -214,6 +238,9 @@ export interface LoopDeps {
   incarnation?: string;
   /** How long the loop waits for its claim's tool hosts to let the run go (releaseBoundMs). Absent: releaseBoundMs(). */
   releaseBoundMs?: number;
+  /** How long a cut's booking (each host's releaseCut) may take before the cut is written, the margin releaseBoundMs
+   *  adds to the cleanup bound. Absent: RELEASE_MARGIN_MS. */
+  releaseMarginMs?: number;
   /** While its runner closes: when the loop's release must have ended (ms since the epoch), so the cut and its record land
    *  inside the close's window (Runner.close). Undefined: not closing, and the release has its own bound alone. */
   releaseBy?: () => number | undefined;

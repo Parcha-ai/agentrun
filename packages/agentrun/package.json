@@ -1,6 +1,6 @@
 {
   "name": "@parcha/agentrun",
-  "version": "0.4.36",
+  "version": "0.4.43",
   "description": "AgentRun, the open-source platform that supercharges your agents (self-improvement, durable execution and a control plane on top of your favorite agent harness), on this machine with one command: npx @parcha/agentrun",
   "type": "module",
   "license": "Apache-2.0",
@@ -17,7 +17,8 @@
     "NOTICE"
   ],
   "dependencies": {
-    "@parcha/agentrun-serve": "0.1.0-beta.68"
+    "@earendil-works/pi-ai": "1.5.2",
+    "@parcha/agentrun-serve": "0.1.0-beta.75"
   },
   "scripts": {
     "test": "node --test 'test/*.test.mjs'"
@@ -34,6 +35,31 @@
     "url": "https://github.com/Parcha-ai/agentrun/issues"
   },
   "homepage": "https://agentrun.ai",
+  "agentrun": {
+    "hostedServeFloor": "0.1.0-beta.68",
+    "hostedRoutes": [
+      "/agents",
+      "/agents/{agent_id}",
+      "/agents/{agent_id}/archive",
+      "/agents/{agent_id}/current",
+      "/agents/{agent_id}/package",
+      "/agents/{agent_id}/revisions",
+      "/agents/{agent_id}/runs",
+      "/capabilities",
+      "/computers",
+      "/health",
+      "/runs",
+      "/runs/{run_id}",
+      "/runs/{run_id}/cancel",
+      "/runs/{run_id}/export",
+      "/runs/{run_id}/timeline",
+      "/templates/import",
+      "/templates/{template}",
+      "/templates/{template}/apply",
+      "/triggers",
+      "/triggers/{trigger_id}"
+    ]
+  },
   "publishConfig": {
     "access": "public",
     "tag": "beta"

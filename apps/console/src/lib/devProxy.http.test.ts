@@ -100,7 +100,7 @@ it("the dev server refuses the older AGENTRUN_URL by name; a build and a test ru
   vi.stubEnv("AGENTRUN_URL", "https://agentrun.example.test");
   vi.stubEnv("AGENTRUN_TOKEN", "fake-test-dev-proxy");
   await expect(devServer()).rejects.toThrow("AGENTRUN_URL is no longer read. Name the server with AGENTRUN_BASE_URL");
-  // A variable left in a shell stops neither `npm test` (this run among them) nor `npm run build`.
+  // A variable left in a shell stops neither `pnpm test` (this run among them) nor `pnpm run build`.
   for (const env of [{ command: "serve", mode: "test" }, { command: "build", mode: "production" }] as const) {
     const loaded = await loadConfigFromFile(env, configFile, root, "silent");
     expect(loaded?.config.server?.proxy, `${env.command} in ${env.mode}`).toBeUndefined();

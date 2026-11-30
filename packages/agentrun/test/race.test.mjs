@@ -97,7 +97,7 @@ test("race show names a label no run carries", { timeout: 120_000 }, async (t) =
   const { agentrun } = await started(t);
   const out = await agentrun(["race", "show", "never-raced"]);
   assert.equal(out.code, 2, out.err);
-  assert.match(out.err, /No run carries the label race:never-raced/);
+  assert.match(out.err, /No lane carries the label race:never-raced/);
 });
 
 test("a lane's tools are a new agent's here: its harness's available tools, no call-only or host (meta) one, the browser only on the runner, bash on the runner only where its shell runs it", () => {
@@ -208,6 +208,47 @@ test("race start starts no lane when the server's computers do not read: a lane'
   assert.equal(seen.filter((r) => r.method === "POST").length, 0);
 });
 
+/** A host that does not serve GET /computers to a request in a workspace: a hosted install before it did. */
+const NOT_SCOPED = { status: 403, body: { error: { code: "forbidden", message: "/v2/computers is not served to a request in a workspace (AgentRun-Workspace).", retryable: false, details: { reason: "not_scoped" } } } };
+
+test("race start goes on where the server does not serve its computers to a workspace: the lanes get no runner shell", { timeout: 60_000 }, async (t) => {
+  const { seen, agentrun } = await fake(t, async (method, path, body) => {
+    if (path === "/capabilities") return { status: 200, body: CAPS };
+    if (path === "/computers") return NOT_SCOPED;
+    if (method === "POST" && path === "/agents") return { status: 201, body: { agent_id: body.definition.id, revision: "rv" } };
+    if (method === "POST" && path.endsWith("/runs")) return { status: 201, body: { run_id: `run-${path.split("-")[3]}`, status: "queued" } };
+    return { status: 404, body: {} };
+  });
+  const out = await agentrun(["race", "start", "--lane", "pi/a", "--lane", "pi/b", "--task", "x", "--label", "fake-4"]);
+  assert.equal(out.code, 0, out.err);
+  assert.doesNotMatch(out.err, /No lane was started/);
+  const printed = JSON.parse(out.out);
+  assert.deepEqual(printed.lanes.map((lane) => lane.run_id), ["run-1", "run-2"]);
+  const made = seen.filter((r) => r.method === "POST" && r.path === "/agents");
+  assert.equal(made.length, 2);
+  for (const r of made) assert.deepEqual(r.body.definition.tools, ["read"], "bash is box-only here: no runner shell runs it");
+});
+
+test("race start still starts no lane when the server refuses its computers for any other reason, in the server's words once", { timeout: 60_000 }, async (t) => {
+  const refusals = [
+    { status: 403, body: { error: { code: "forbidden", message: "This key may not read computers." } } },
+    { status: 503, body: { error: { code: "unavailable", message: "This key may not read computers.", details: { reason: "not_scoped" } } } },
+  ];
+  for (const [i, refusal] of refusals.entries()) {
+    const { seen, agentrun } = await fake(t, async (method, path) => (path === "/capabilities" ? { status: 200, body: CAPS } : path === "/computers" ? refusal : { status: 201, body: {} }));
+    const out = await agentrun(["race", "start", "--lane", "pi/a", "--lane", "pi/b", "--task", "x", "--label", `fake-5-${i}`]);
+    assert.equal(out.code, 1, `${refusal.status}: ${out.err}`);
+    assert.match(out.err, /^GET \/computers: This key may not read computers\. No lane was started\.$/m);
+    assert.equal(seen.filter((r) => r.method === "POST").length, 0);
+  }
+  // Only the computers read goes on without its answer: a lane's tools come from the capabilities.
+  const { seen, agentrun } = await fake(t, async (method, path) => (path === "/capabilities" ? NOT_SCOPED : path === "/computers" ? { status: 200, body: COMPUTERS } : { status: 201, body: {} }));
+  const out = await agentrun(["race", "start", "--lane", "pi/a", "--lane", "pi/b", "--task", "x", "--label", "fake-5-caps"]);
+  assert.equal(out.code, 1, out.err);
+  assert.match(out.err, /^GET \/capabilities: \/v2\/computers is not served to a request in a workspace \(AgentRun-Workspace\)\. No lane was started\.$/m);
+  assert.equal(seen.filter((r) => r.method === "POST").length, 0);
+});
+
 /** `--wait`'s fake runs: each run's timeline (long-polled, as `runs wait` reads it) and the run itself, from `runs`
  *  (run id -> the run as GET /runs/{id} answers it); a run whose status is not terminal answers an unchanged page. */
 const ENDED = new Set(["completed", "failed", "cancelled", "input_required", "paused"]);
@@ -310,6 +351,19 @@ test("race show LABEL --wait reads the race's runs once, follows each to its end
   assert.equal(seen.filter((r) => r.path.startsWith("/runs?")).length, 1);
 });
 
+test("race show leaves out a race's judges: a run with a role is on the race, not one of its lanes", { timeout: 60_000 }, async (t) => {
+  const runs = { "run-1": runOf("run-1", 1, "pi", "a", "completed", { result: { final_answer: "one" } }), "run-2": runOf("run-2", 2, "codex", "b", "completed", { result: { final_answer: "two" } }) };
+  const judge = { run_id: "judge-1", status: "completed", labels: { race: "w", role: "quick-judge", "blind.A": "1", "blind.B": "2" }, created_at: "2026-11-28T04:01:00.000Z" };
+  const wait = waited(runs);
+  const { agentrun } = await fake(t, async (method, path) => (path.startsWith("/runs?") ? { status: 200, body: { runs: [judge, runs["run-2"], runs["run-1"]] } } : (wait(method, path) ?? { status: 404, body: {} })));
+  const out = await agentrun(["race", "show", "w"]);
+  assert.equal(out.code, 0, out.err);
+  assert.deepEqual(JSON.parse(out.out).lanes.map((l) => l.run_id), ["run-1", "run-2"]);
+  const waitedOut = await agentrun(["race", "show", "w", "--wait"]);
+  assert.equal(waitedOut.code, 0, waitedOut.err);
+  assert.doesNotMatch(waitedOut.out, /judge-1|quick-judge/);
+});
+
 test("race start --wait: a lane completed whose timeline is not final yet (end-of-run work going on) at --timeout is not done: exit 1, named on stderr", { timeout: 60_000 }, async (t) => {
   const runs = { "run-1": runOf("run-1", 1, "pi", "a", "completed", { final: false, result: { final_answer: "done" } }), "run-2": runOf("run-2", 2, "pi", "b", "completed", { result: { final_answer: "done" } }) };
   const { agentrun } = await fake(t, starting(runs));
@@ -328,4 +382,37 @@ test("race show LABEL --wait with more runs than one page under the label never 
   assert.match(out.err, /^More than 50 runs carry the label race:w: only the first 50 were followed, so the race is not reported done\.$/m);
   const json = await agentrun(["race", "show", "w", "--wait", "--json"]);
   assert.equal(JSON.parse(json.out).more, true);
+});
+
+/** A hosted server's refusal of run-create fields it does not carry (its 422 field_not_carried, by field). */
+const NOT_CARRIED = { status: 422, body: { error: { code: "input_invalid", message: "This field is not carried here.", details: { reason: "field_not_carried" }, fields: [{ field: "labels", reason: "not_set_up_here", message: "This field is not carried here." }] } } };
+
+test("race start asks each lane's run on its agent's current revision, naming none: the agent was just made, and a server that carries no revision field still starts it", { timeout: 60_000 }, async (t) => {
+  const { seen, agentrun } = await fake(t, async (method, path, body) => {
+    const read = served(method, path);
+    if (read) return read;
+    if (method === "POST" && path === "/agents") return { status: 201, body: { agent_id: body.definition.id, revision: "rv" } };
+    if (method === "POST" && path.endsWith("/runs")) return "revision" in body ? { status: 422, body: { error: { code: "input_invalid", message: "This field is not carried here.", fields: [{ field: "revision", reason: "not_allowed" }] } } } : { status: 201, body: { run_id: `run-${path}`, status: "queued" } };
+    return { status: 404, body: {} };
+  });
+  const out = await agentrun(["race", "start", "--lane", "pi/a", "--lane", "pi/b", "--task", "x", "--label", "fake-rev"]);
+  assert.equal(out.code, 0, out.err);
+  const runs = seen.filter((r) => r.method === "POST" && r.path.endsWith("/runs"));
+  assert.equal(runs.length, 2);
+  for (const run of runs) assert.ok(!("revision" in run.body), JSON.stringify(run.body));
+});
+
+test("a lane's refusal names the fields the server refused, by name and reason, in the printed lane and on stderr", { timeout: 60_000 }, async (t) => {
+  const { agentrun } = await fake(t, async (method, path, body) => {
+    const read = served(method, path);
+    if (read) return read;
+    if (method === "POST" && path === "/agents") return { status: 201, body: { agent_id: body.definition.id, revision: "rv" } };
+    if (method === "POST" && path.endsWith("/runs")) return NOT_CARRIED;
+    return { status: 200, body: {} };
+  });
+  const out = await agentrun(["race", "start", "--lane", "pi/a", "--lane", "pi/b", "--task", "x", "--label", "fake-fields"]);
+  assert.equal(out.code, 1, out.err);
+  const printed = JSON.parse(out.out);
+  assert.equal(printed.lanes[0].error, "input_invalid: This field is not carried here. (labels: not_set_up_here)");
+  assert.match(out.err, /^Lane 1 \(pi\/a\) did not start: input_invalid: This field is not carried here\. \(labels: not_set_up_here\)$/m);
 });

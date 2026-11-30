@@ -18,7 +18,7 @@
 // transcript or a learned note would show one.
 import { createHmac, randomBytes, timingSafeEqual } from "node:crypto";
 import { ApiError, invalid } from "./errors.js";
-import { uuidv7 } from "./ids.js";
+import { UUIDV7, uuidv7 } from "./ids.js";
 import { registerSecretPage, registerSecretWrite, type SecretMeta, secretMeta, secretName } from "./secret-writes.js";
 import type { Settings } from "./store/index.js";
 import { isObject, unknownFields } from "./validate.js";
@@ -52,10 +52,9 @@ export type ApiKeyView = { id: string; name: string; created_at: string; last_us
  *  last started, kept or not, which paces the next one. */
 type Held = { row: Kept; mac: Buffer; usedAt: number | null; triedAt: number | null; saving: boolean };
 
-const ID = /^[0-9a-f]{8}-[0-9a-f]{4}-7[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/;
 const isDate = (value: unknown): value is string => typeof value === "string" && !Number.isNaN(Date.parse(value));
 const isKept = (value: unknown): value is Kept =>
-  isObject(value) && value.v === 1 && typeof value.id === "string" && ID.test(value.id) && typeof value.name === "string" && typeof value.mac === "string" && /^[0-9a-f]{64}$/.test(value.mac)
+  isObject(value) && value.v === 1 && typeof value.id === "string" && UUIDV7.test(value.id) && typeof value.name === "string" && typeof value.mac === "string" && /^[0-9a-f]{64}$/.test(value.mac)
   && isDate(value.created_at) && (value.last_used_at === null || isDate(value.last_used_at));
 
 /** A key's secret's metadata, named api-key:<id>: made by this server at the owner's request (source console). */

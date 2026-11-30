@@ -51,6 +51,9 @@ import { applyBodyOf, compiled, filledPins, filledSource, onServerName, onServer
 import { INPUTS_DIR } from "./uploads.js";
 import { inputIssues, inputSchemaOf, isObject, type Json, MODEL_REF } from "./validate.js";
 import { RUN_FILE_CUT_MAX } from "./run-files.js";
+import { errLine } from "./line-out.js";
+import { ON_DATA_WITH_SERVER } from "./template-eval-words.js";
+import { PATTERN_MS, PatternTimeout, testPattern } from "./pattern-bound.js";
 
 /** What a grader run is told, whatever the rubric: blind, strict, and its verdict as one JSON block. */
 export const GRADER_INSTRUCTIONS = `You grade one run of an AI agent against one rubric. You see the rubric, the task the agent was given, its answer, and the tool calls it made; nothing else, and nothing else matters.
@@ -63,24 +66,32 @@ End your reply with exactly one fenced json block and nothing after it:
 \`\`\``;
 /** Each grader run's cap, in dollars. */
 export const GRADER_CAP_USD = 0.5;
-/** The most characters an llm grader's prompt takes (about 30k tokens, under GRADER_CAP_USD at $15 per million input
- *  tokens): past it, the final files take room first, never so much that the calls' arguments get less than half of it,
+/** The most characters an llm grader's prompt takes (about 44k tokens: under GRADER_CAP_USD for a model up to about $11
+ *  per million input tokens; a live launch-video case's grader runs cost $0.103 to $0.110 each at 120k, so about $0.16
+ *  here). 176k is the least that showed a fetched page's middle to the graders of that case's two runs, each over 280k
+ *  characters of calls, once what they held twice was shown once (shownOnce). Past it, what the input would show twice
+ *  is shown once, then the final files take room first, never so much that the calls' arguments get less than half of it,
  *  the tool state's texts left out before a file of the run's own is cut (fitFiles); its calls and a fake MCP server's
  *  calls share what is left, each list cut in proportion to its size and the fake's given at least half, the middle of
  *  the longest results (or arguments) first, then the middle calls (fitCalls), and a <cuts> note counts it all. The rubric, the task
  *  and the answer are never cut: they are what the grader judges, so a prompt can pass the cap by what they hold alone,
  *  and then the calls are cut to a note that says so. */
-export const GRADER_PROMPT_MAX = 120_000;
+export const GRADER_PROMPT_MAX = 176_000;
 /** How long one run may take before the eval cancels it and fails it. */
 export const RUN_TIMEOUT_MS = 30 * 60_000;
 /** How long a run may stay queued, no runner holding it, before the eval stops waiting on it: it fails by that name,
  *  never by the run's whole timeout. 5 minutes: a busy machine's runner can be slow to make its first claim. */
 export const QUEUE_TIMEOUT_MS = 5 * 60_000;
 export const GRADER_NAME = "Template eval grader";
+/** How often the eval's own server's timeline long poll reads the store while a run's page waits (server.ts
+ *  timelinePollMs; its default is 1 s). Each run and each llm grade is waited on in turn, and its end is served only at
+ *  the next read, so the default's lag (half a second on average) is paid once per run, end to end; a read is one run's
+ *  view and rows from the local store, four a second. */
+export const EVAL_TIMELINE_POLL_MS = 250;
 /** The folder under TMPDIR where local evals keep the one install of each harness's pin they all share. */
 export const EVAL_HARNESSES = "agentrun-eval-harnesses";
-/** An owner's data folder is the eval's own server's to open (EvalOptions.data): a named server keeps its own. */
-export const ON_DATA_WITH_SERVER = "--on-data is the data folder of the eval's own server, and --server names another server: give one of them";
+export { ON_DATA_WITH_SERVER };
+export { PATTERN_MS };
 
 const PROMPT_FIELDS = ["description", "runs", "max_cost_usd", "input"];
 const CASE_FIELDS = ["parameters", "grants", "mcp", "web", "monid", "learning", "now", "email", "calendar", "feed", "previous", "files"];
@@ -121,9 +132,30 @@ export type Grader = (
  *  <regex>}`, is a string the regex matches whole; `when` a list, when any one of its entries does (one answer for each
  *  spelling of a call: a file by `sha` or by `ref`, say). */
 type Answer = { when: Json | Json[]; result: Json };
-/** The regex a `when` value matches by, when it is `{"$pattern": <regex>}` and nothing else: anchored here, so a key
- *  made of a run's random stem (ns-k7m2p9qa-voice-cold-open) matches whole, never by a prefix the author left open. */
-const patternOf = (value: unknown): RegExp | undefined => (isObject(value) && Object.keys(value).length === 1 && typeof value.$pattern === "string" ? new RegExp(`^(?:${value.$pattern})$`) : undefined);
+/** The regex source a `when` value matches by, when it is `{"$pattern": <regex>}` and nothing else. testPattern anchors
+ *  it, so a key made of a run's random stem (ns-k7m2p9qa-voice-cold-open) matches whole, never by a prefix the author
+ *  left open, and stops it at PATTERN_MS, so a pattern that backtracks without end never holds a fake or a grade. */
+const patternOf = (value: unknown): string | undefined => (isObject(value) && Object.keys(value).length === 1 && typeof value.$pattern === "string" ? value.$pattern : undefined);
+/** Why a value that names $pattern is no pattern: one that is no string, does not compile, or sits beside another key
+ *  would be compared by equality and match nothing, so it is refused when the case is read, not missed silently. */
+const patternProblem = (value: unknown): string | undefined => {
+  if (!isObject(value) || !Object.hasOwn(value, "$pattern")) return undefined;
+  const others = Object.keys(value).filter((name) => name !== "$pattern");
+  if (others.length) return `a {"$pattern": ...} value holds no other key, and this one holds ${others.join(", ")}`;
+  if (typeof value.$pattern !== "string") return `$pattern is a regular expression's source, a string`;
+  try {
+    new RegExp(value.$pattern);
+  } catch (error) {
+    return `its $pattern does not compile: ${(error as Error).message}`;
+  }
+  return undefined;
+};
+/** patternProblem for each value of a tool_used grader's args, an object's fields in turn, each by its path (args.a.b). */
+const argsPatternProblems = (value: unknown, at: string): string[] => {
+  const problem = patternProblem(value);
+  if (problem) return [`${at}: ${problem}`];
+  return isObject(value) && !Object.hasOwn(value, "$pattern") ? Object.entries(value).flatMap(([key, field]) => argsPatternProblems(field, `${at}.${key}`)) : [];
+};
 /** A fake code search: the call's `query` argument searched over `files` (GitHub's code search syntax, read loosely: bare
  *  and quoted terms every one of which a file holds, /.../ terms read as literal text (a backslash before punctuation
  *  dropped), never as a regular expression, so no query can stall the eval, NOT before a term or a qualifier, and the
@@ -240,18 +272,8 @@ function fixtureOf(text: string, name: string, at: string, bad: (message: string
       const whens = Array.isArray(answer.when) ? answer.when.map((when, j) => [`[${j}]`, when] as const) : [["", answer.when] as const];
       for (const [j, when] of whens) {
         for (const [key, value] of Object.entries(when as Json)) {
-          if (!isObject(value) || !Object.hasOwn(value, "$pattern")) continue;
-          const where = `${at}: tools.${tool}.answers[${i}].when${j}.${key}`;
-          const others = Object.keys(value).filter((name) => name !== "$pattern");
-          if (others.length) bad(`${where}: a {"$pattern": ...} value holds no other key, and this one holds ${others.join(", ")}`);
-          else if (typeof value.$pattern !== "string") bad(`${where}: $pattern is a regular expression's source, a string`);
-          else {
-            try {
-              new RegExp(value.$pattern);
-            } catch (error) {
-              bad(`${where}: its $pattern does not compile: ${(error as Error).message}`);
-            }
-          }
+          const problem = patternProblem(value);
+          if (problem) bad(`${at}: tools.${tool}.answers[${i}].when${j}.${key}: ${problem}`);
         }
       }
     }
@@ -339,6 +361,9 @@ function graderOfType(p: Package, file: string, text: string, bad: (message: str
       // Any call's arguments are known: a faked MCP tool's from its fake's log, any other's from the run's timeline read
       // with calls=whole (each string through the run's redaction and cut at CALL_RESULT_CHARS).
       if (data.args !== undefined && !isObject(data.args)) bad(`${file}: args is a mapping of the arguments a call must carry`);
+      // A value written {"$pattern": <regex>} matches a call's string the regex matches whole (carries), as a fixture's
+      // when does, and is refused here on the same terms.
+      if (isObject(data.args)) for (const problem of argsPatternProblems(data.args, "args")) bad(`${file}: ${problem}`);
       // args_file: a file the run writes, a JSON list of argument objects, each carried by its own call (the values a run
       // computes, which a grader can't hold as literals). Its number of calls is the list's length, or count.
       const argsFile = data.args_file;
@@ -658,8 +683,20 @@ function targetOf(answer: string, target: string): { text: string } | { why: str
 
 const same = (a: unknown, b: unknown): boolean => JSON.stringify(canonical(a)) === JSON.stringify(canonical(b));
 const canonical = (value: unknown): unknown => (Array.isArray(value) ? value.map(canonical) : isObject(value) ? Object.fromEntries(Object.keys(value).sort().map((key) => [key, canonical(value[key])])) : value);
-/** Whether `call` carries `args`: each key's value equal, an object's compared as a subset in turn. */
-const carries = (call: unknown, args: unknown): boolean => (isObject(args) ? isObject(call) && Object.entries(args).every(([key, value]) => Object.hasOwn(call, key) && carries(call[key], value)) : same(call, args));
+/** Whether `call` carries `args`: each key's value equal, an object's compared as a subset in turn, and a value written
+ *  `{"$pattern": <regex>}` a string the regex matches whole (patternOf, as a fixture's `when` reads it). */
+const carries = (call: unknown, args: unknown, at = "args"): boolean => {
+  const pattern = patternOf(args);
+  if (pattern !== undefined) {
+    if (typeof call !== "string") return false;
+    try {
+      return testPattern(pattern, call);
+    } catch (error) {
+      throw error instanceof PatternTimeout ? new PatternTimeout(`the $pattern at ${at} ${error.message}`) : error;
+    }
+  }
+  return isObject(args) ? isObject(call) && Object.entries(args).every(([key, value]) => Object.hasOwn(call, key) && carries(call[key], value, `${at}.${key}`)) : same(call, args);
+};
 
 /** What the run's cut writes in place of a secret's span in a file it serves (handed-values.ts). */
 const CUT_MARK = "[redacted]";
@@ -699,9 +736,15 @@ export function fakeAnswer(fixture: McpFixture, tool: string, args: Json): Json 
   const matches = (when: Json) => Object.entries(when).every(([key, value]) => {
     if (!Object.hasOwn(args, key)) return false;
     const pattern = patternOf(value);
-    return pattern ? typeof args[key] === "string" && pattern.test(args[key]) : same(args[key], value);
+    return pattern !== undefined ? typeof args[key] === "string" && testPattern(pattern, args[key]) : same(args[key], value);
   });
-  const hit = spec.answers.find((answer) => (Array.isArray(answer.when) ? answer.when.some(matches) : matches(answer.when)));
+  let hit: Answer | undefined;
+  try {
+    hit = spec.answers.find((answer) => (Array.isArray(answer.when) ? answer.when.some(matches) : matches(answer.when)));
+  } catch (error) {
+    if (!(error instanceof PatternTimeout)) throw error;
+    return { isError: true, content: [{ type: "text", text: `The fake ${fixture.server}'s ${tool}: a when $pattern ${error.message} on this call's arguments, so it gives no answer.` }] };
+  }
   if (hit) return hit.result;
   if (spec.search && typeof args[spec.search.query] === "string") return { content: [{ type: "text", text: searched(spec.search, args[spec.search.query] as string) }] };
   return spec.default ?? { isError: true, content: [{ type: "text", text: `The fake ${fixture.server}'s ${tool} has no answer for these arguments.` }] };
@@ -786,11 +829,19 @@ export function gradeDeterministic(grader: Exclude<Grader, { type: "llm" }>, run
     case "tool_used": {
       // A faked MCP tool's calls are its fake's log (each call that reached it, whole: fakeLog, never shown); any other
       // tool's, the timeline's, its arguments as the run's redaction shows them (callsOf).
-      const calls = grader.tools.flatMap((tool) => {
-        const server = mcpNameOf(tool)?.server;
-        const from = server !== undefined && faked.includes(server) ? run.fakeLog : run.calls;
-        return from.filter((call) => call.tool === tool && (!grader.args || carries(call.arguments, grader.args)));
-      });
+      // A $pattern stopped at its limit fails the grade: never a match or a miss it did not finish, which expect:
+      // not_called would read as a pass.
+      let calls: ToolCall[];
+      try {
+        calls = grader.tools.flatMap((tool) => {
+          const server = mcpNameOf(tool)?.server;
+          const from = server !== undefined && faked.includes(server) ? run.fakeLog : run.calls;
+          return from.filter((call) => call.tool === tool && (!grader.args || carries(call.arguments, grader.args)));
+        });
+      } catch (error) {
+        if (!(error instanceof PatternTimeout)) throw error;
+        return { pass: false, reason: `${error.message} on a call's value, so the grader can't say whether a call carries args: a pattern that can't backtrack without end (no quantifier inside a quantified group) can` };
+      }
       const what = `${grader.tools.join(" or ")}${grader.args ? ` with ${JSON.stringify(grader.args)}` : ""}`;
       const said = `${calls.length} call${calls.length === 1 ? "" : "s"} of ${what}`;
       if (grader.argsFile !== undefined) return argsFileVerdict(grader.argsFile, run.argsFiles?.[grader.argsFile], calls, said, grader.count);
@@ -860,6 +911,28 @@ export function outputVerdict(pkg: Package, result: unknown): GraderResult | und
  *  own run is on the real clock), the run's input, its answer (its target field marked when the grader names one), the
  *  files it left (fitFiles: whole ahead of its calls, which are cut first), its calls and, for a run that searched or fetched, the link check of its cited links (link-check.ts). Never another grader, the case's description or anything the case expects. */
 export function graderInput(grader: Extract<Grader, { type: "llm" }>, input: string, run: RunRecord, max = GRADER_PROMPT_MAX): string {
+  const plain = inputOf(grader, input, run, max);
+  if (plain.fits) return plain.text();
+  // Past the cap, what the input would show twice is shown once before anything is cut (shownOnce), each kind counted. A
+  // pointer stands only where the input still shows whole what it points at: one whose file or arguments the cut takes
+  // is undone and the input built again. Each pass undoes at least one pointer, so this ends.
+  const skip = { files: new Set<string>(), echoes: new Set<number>() };
+  for (;;) {
+    const once = shownOnce(run, skip);
+    if (!once) return plain.text();
+    const text = inputOf(grader, input, once.run, max, once.counts, run).text();
+    const lostFiles = [...once.shows.files].filter(([, whole]) => !text.includes(whole));
+    const lostEchoes = [...once.shows.echoes].filter(([, args]) => args.some((arg) => !text.includes(arg)));
+    if (!lostFiles.length && !lostEchoes.length) return text;
+    for (const [name] of lostFiles) skip.files.add(name);
+    for (const [call] of lostEchoes) skip.echoes.add(call);
+  }
+}
+
+/** graderInput for `run` as given (`once` absent) or as shownOnce made it (`once` its counts, the agent's skill copies
+ *  listed by name): whether it fits whole, and its text. The link check reads `source`'s calls, the run as it was: a
+ *  link a call's answer held is matched there, whatever pointer shows that answer once. */
+function inputOf(grader: Extract<Grader, { type: "llm" }>, input: string, run: RunRecord, max: number, once?: ShownOnce, source: RunRecord = run): { fits: boolean; text: () => string } {
   const target = grader.target ? targetOf(run.answer, grader.target) : undefined;
   const at = run.now === undefined ? undefined : instantOf(run.now);
   const before = [
@@ -876,7 +949,8 @@ export function graderInput(grader: Extract<Grader, { type: "llm" }>, input: str
   // where the timeline cuts it (its arguments' names and values at CALL_RESULT_CHARS in all, its output at as many), and
   // a cut call reads to a grader as a run that did less than its file holds.
   const files = run.finalFiles ?? [];
-  const texts = files.filter((file) => file.text !== undefined);
+  const byName = once ? skillCopy : undefined;
+  const texts = files.filter((file) => file.text !== undefined && !byName?.(file.name));
   // Each call with its arguments (else its input's preview), its status and its output's head; a call that names a file
   // says where it is. A string argument `held` names (a write's content that a file's text holds whole and whose head
   // and tail <files> shows: shows) is cut at FILE_ARG_CHARS there, so the grader's room never holds those bytes twice.
@@ -897,7 +971,7 @@ export function graderInput(grader: Extract<Grader, { type: "llm" }>, input: str
   const wrap = (text: string) => `<tool-calls untrusted>\n${text}\n</tool-calls>`;
   const wrapMcp = (text: string) => `<mcp-calls untrusted>\nThe calls the MCP servers received, with their arguments, in order:\n${text}\n</mcp-calls>`;
   // A run that searched or fetched: each link its answer cites, matched against its web calls' urls in code (link-check.ts).
-  const links = linkCheck(run.answer, run.calls);
+  const links = linkCheck(run.answer, source.calls);
   const linked = links === undefined ? [] : [`<link-check untrusted>\n${links}\n</link-check>`];
   const wrapFiles = (text: string) => `<files untrusted>\nThe files in the run's work folder when it ended, each text file whole unless marked cut (a call below that shows one only in part shows a cut of it):\n${text}\n</files>`;
   const wholeOf = (list: readonly { head: string; result: string }[]) => list.reduce((sum, one) => sum + one.head.length + one.result.length + 3, 0);
@@ -906,8 +980,11 @@ export function graderInput(grader: Extract<Grader, { type: "llm" }>, input: str
   const fixed = [...before, wrap(""), ...linked, ...(mcpLines.length ? [wrapMcp("")] : []), ...(files.length ? [wrapFiles("")] : [])].reduce((sum, part) => sum + part.length + 2, 0);
   // A prompt that is cut says what was (cutsNote), at the top of the evidence, in room it keeps for that note: built once
   // to count the cuts, then again with room for the note they make (a few characters more, for counts that grow).
-  const whole = fixed + (files.length ? fitFiles(files, Number.MAX_SAFE_INTEGER).length : 0) + wholeOf(linesOf(callsOf(() => false))) + mcpWhole;
-  if (whole <= max) return build(0).text;
+  const whole = fixed + (files.length ? fitFilesWith(files, Number.MAX_SAFE_INTEGER, byName).text.length : 0) + wholeOf(linesOf(callsOf(() => false))) + mcpWhole;
+  if (whole <= max && !once) return { fits: true, text: () => build(0).text };
+  return { fits: false, text: cut };
+
+  function cut(): string {
   const first = build(0);
   // Under a cap so tight the note would take more than a twentieth of it, the marks each cut leaves in place say it: the
   // room goes to the evidence (a web call's url list before a summary of what was cut).
@@ -915,6 +992,7 @@ export function graderInput(grader: Extract<Grader, { type: "llm" }>, input: str
   if (first.note.length > max / 20) return build(0, false).text;
   const second = build(first.note.length + 2 + 24);
   return second.text.length <= max ? second.text : build(CUTS_NOTE_ROOM + 2).text;
+  }
 
   function build(reserve: number, noted = true): { text: string; note: string | undefined } {
   const room = max - fixed - reserve;
@@ -926,7 +1004,7 @@ export function graderInput(grader: Extract<Grader, { type: "llm" }>, input: str
   const needLines = linesOf(callsOf(inText));
   const need = wholeOf(needLines);
   const argsFloor = Math.min(headsOf(needLines) + mcpWhole, Math.floor(room / 2));
-  const fittedFiles = files.length ? fitFilesWith(files, Math.max(0, room - Math.max(Math.min(need + mcpWhole, Math.floor(room / 4)), argsFloor))) : undefined;
+  const fittedFiles = files.length ? fitFilesWith(files, Math.max(0, room - Math.max(Math.min(need + mcpWhole, Math.floor(room / 4)), argsFloor)), byName) : undefined;
   const shownFiles = fittedFiles?.text;
   const showing = (name: string) => shownFiles !== undefined && shownFiles.includes(`<file path="${name}" `);
   // An argument is cut only when a file's text holds all of it and <files> as shown shows its head and tail. A write of a
@@ -955,20 +1033,153 @@ export function graderInput(grader: Extract<Grader, { type: "llm" }>, input: str
     files: fittedFiles,
     calls: callsFit && { args: kept === undefined ? 0 : kept.filter((shown, i) => shown !== calls[i]!.args).length, results: callsFit.cut, dropped: callsFit.dropped },
     mcp: mcpFit && { args: mcpFit.cut, dropped: mcpFit.dropped },
+    once,
   });
   return { text: [...before, ...(note && noted ? [note] : []), ...(shownFiles === undefined ? [] : [wrapFiles(shownFiles)]), wrap(callsFit ? callsFit.text : "(none)"), ...linked, ...(mcpFit ? [wrapMcp(mcpFit.text)] : [])].join("\n\n"), note };
   }
 }
 
-/** The most characters the note on what a grader's input cut takes (cutsNote). */
-const CUTS_NOTE_ROOM = 900;
+/** What a grader's input past its cap shows once that it would show twice (shownOnce), each kind counted for cutsNote:
+ *  the polls collapsed, the calls whose answers point at their own arguments, the files a call's answer points at, and the
+ *  agent's skill copies listed by name. */
+type ShownOnce = { polls: number; echoes: number; files: number; skills: number };
+
+/** The shortest value (a string, or an object or list as compact JSON) shownOnce replaces by a pointer: a shorter one is
+ *  about as long as its pointer. */
+const ONCE_MIN_CHARS = 200;
+
+/** Whether a final file is a copy of the agent's own skills, which serve copies under `.agents/skills/` when a run starts:
+ *  the package's text, not the run's work. */
+export function skillCopy(name: string | undefined): boolean {
+  return name !== undefined && name.startsWith(".agents/skills/");
+}
+
+/** `run` with what a grader's input would show twice shown once, each by exact equality, never by what a value means:
+ *  - a poll whose answer's every `status` (at any depth, at least one) is "pending", when the next call of the same tool
+ *    has the same arguments and answered the same way, keeps its number, tool and status, and its answer says it was
+ *    collapsed (the last such poll of each streak, and every other answer, stay whole);
+ *  - a value in a call's JSON answer that equals one of its own arguments (a string, or an object or list as canonical
+ *    JSON, of ONCE_MIN_CHARS or more) is a pointer to them;
+ *  - a value in a call's answer equal to a final file's whole content (its JSON, else its text), of ONCE_MIN_CHARS or
+ *    more, is a pointer to that file, which <files> shows: files come ahead of calls, so the bytes stay where a cut
+ *    reaches them last;
+ *  - the agent's skill copies (skillCopy) are listed by name (inputOf, once given).
+ *  `skip` names the files never pointed at and the calls (by index) whose answers never point at their arguments.
+ *  `shows` is what the pointers stand on: each pointed file's text, and each pointing call's echoed arguments as their
+ *  JSON in its arguments' JSON, which graderInput checks its input still shows whole. Undefined when there is nothing
+ *  to show once. */
+export function shownOnce(
+  run: RunRecord,
+  skip: { files?: ReadonlySet<string>; echoes?: ReadonlySet<number> } = {},
+): { run: RunRecord; counts: ShownOnce; shows: { files: Map<string, string>; echoes: Map<number, string[]> } } | undefined {
+  const counts: ShownOnce = { polls: 0, echoes: 0, files: 0, skills: 0 };
+  const shows = { files: new Map<string, string>(), echoes: new Map<number, string[]>() };
+  const parsed = run.calls.map((call) => jsonOf(call.result));
+  const pendingOnly = parsed.map((value) => {
+    const statuses: unknown[] = [];
+    walkJson(value, (key, item) => void (key === "status" && statuses.push(item)));
+    return statuses.length > 0 && statuses.every((status) => status === "pending");
+  });
+  const asked = run.calls.map((call) => keyOf(call.arguments ?? null));
+  const nextOf = (i: number) => run.calls.findIndex((call, j) => j > i && call.tool === run.calls[i]!.tool);
+  const shown = (run.finalFiles ?? []).filter((file) => file.text !== undefined && file.name !== undefined && !skillCopy(file.name) && !skip.files?.has(file.name) && file.text.length >= ONCE_MIN_CHARS);
+  const fileKeys = new Map<string, string>();
+  const textOf = new Map<string, string>();
+  for (const file of shown) {
+    const value = jsonOf(file.text);
+    const key = value === undefined ? JSON.stringify(file.text) : keyOf(value);
+    if (!fileKeys.has(key)) fileKeys.set(key, file.name!), textOf.set(file.name!, file.text!);
+  }
+  const pointed = new Set<string>();
+  const calls = run.calls.map((call, i) => {
+    const next = nextOf(i);
+    if (pendingOnly[i] && next >= 0 && pendingOnly[next] && asked[next] === asked[i]) {
+      counts.polls++;
+      return { tool: call.tool, ...(call.name !== undefined ? { name: call.name } : {}), ...(call.status != null ? { status: call.status } : {}), result: `[collapsed: every status in its answer was "pending", and call ${next + 1} asked the same again]` };
+    }
+    if (typeof call.result !== "string" || !call.result) return call;
+    // The whole answer a file holds (a read of the file, as text or JSON).
+    const fileOfAll = fileKeys.get(parsed[i] === undefined ? JSON.stringify(call.result) : keyOf(parsed[i]));
+    if (fileOfAll !== undefined && call.result.length >= ONCE_MIN_CHARS) {
+      pointed.add(fileOfAll);
+      return { ...call, result: `[the file ${fileOfAll} in <files>]` };
+    }
+    if (parsed[i] === undefined || typeof parsed[i] !== "object" || parsed[i] === null) return call;
+    const own = new Map<string, string>();
+    if (call.arguments !== undefined && !skip.echoes?.has(i)) walkJson(call.arguments, (_key, item) => void (sizeOf(item) >= ONCE_MIN_CHARS && !own.has(keyOf(item)) && own.set(keyOf(item), JSON.stringify(item))));
+    let echoed = false;
+    const args = new Set<string>();
+    const replace = (value: unknown, root: boolean): unknown => {
+      if (!root && sizeOf(value) >= ONCE_MIN_CHARS) {
+        const key = keyOf(value);
+        const file = fileKeys.get(key);
+        if (file !== undefined) return pointed.add(file), `[the file ${file} in <files>]`;
+        if (own.has(key)) return (echoed = true), args.add(own.get(key)!), "[the same as this call's arguments]";
+      }
+      if (Array.isArray(value)) return value.map((item) => replace(item, false));
+      if (value && typeof value === "object") return Object.fromEntries(Object.entries(value).map(([key, item]) => [key, replace(item, false)]));
+      return value;
+    };
+    const before = pointed.size;
+    const value = replace(parsed[i], true);
+    const changed = echoed || pointed.size !== before || JSON.stringify(value) !== JSON.stringify(parsed[i]);
+    if (echoed) counts.echoes++, shows.echoes.set(i, [...args]);
+    if (!changed) return call;
+    return { ...call, result: JSON.stringify(value, null, indentOf(call.result)) };
+  });
+  counts.files = pointed.size;
+  for (const name of pointed) shows.files.set(name, textOf.get(name)!);
+  counts.skills = (run.finalFiles ?? []).filter((file) => file.text !== undefined && skillCopy(file.name)).length;
+  if (!counts.polls && !counts.echoes && !counts.files && !counts.skills) return undefined;
+  return { run: { ...run, calls }, counts, shows };
+}
+
+/** A JSON value as one text whatever its objects' key order: equal values, equal keys. */
+const keyOf = (value: unknown): string => JSON.stringify(canonical(value ?? null));
+
+/** A text's JSON value, undefined when it is not JSON (or not text). */
+function jsonOf(text: string | null | undefined): unknown {
+  if (typeof text !== "string" || !/^\s*[[{]/.test(text)) return undefined;
+  try {
+    return JSON.parse(text);
+  } catch {
+    return undefined;
+  }
+}
+
+/** Each value of a JSON value at any depth, with its key (an index in a list, undefined at the root), parents first. */
+function walkJson(value: unknown, visit: (key: string | number | undefined, item: unknown) => void, key?: string | number): void {
+  visit(key, value);
+  if (Array.isArray(value)) value.forEach((item, i) => walkJson(item, visit, i));
+  else if (value && typeof value === "object") for (const [name, item] of Object.entries(value)) walkJson(item, visit, name);
+}
+
+/** A string's length, or an object's or list's as compact JSON; 0 for anything else. */
+function sizeOf(value: unknown): number {
+  return typeof value === "string" ? value.length : value && typeof value === "object" ? JSON.stringify(value).length : 0;
+}
+
+/** The indent a JSON text was written with (its second line's leading spaces), 0 for one written on one line. */
+function indentOf(text: string): number {
+  return /\n( +)/.exec(text)?.[1]?.length ?? 0;
+}
+
+/** The most characters the note on what a grader's input cut takes (cutsNote), its line on what was shown once included. */
+const CUTS_NOTE_ROOM = 1400;
 
 /** What a grader's input cut, said once ahead of the evidence, so a grader reads a condition only the cut part could show
  *  as unseen, never as consistent: each list's cuts, counted. Undefined when nothing was cut. */
-function cutsNote(cut: { files?: { cut: number; out: number; state: number }; calls?: { args: number; results: number; dropped: number }; mcp?: { args: number; dropped: number } }): string | undefined {
+function cutsNote(cut: { files?: { cut: number; out: number; state: number }; calls?: { args: number; results: number; dropped: number }; mcp?: { args: number; dropped: number }; once?: ShownOnce }): string | undefined {
   const n = (count: number, one: string) => `${count} ${count === 1 ? one : `${one}s`}`;
   const of = (count: number, one: string) => `${count} ${count === 1 ? `${one}'s` : `${one}s'`}`;
+  const once = cut.once;
   const lines = [
+    ...(once ? [`- Shown once: ${[
+      once.polls ? `${n(once.polls, "poll")} collapsed (each answered only "pending" and the next call of its tool asked the same again; the last such poll is kept)` : "",
+      once.echoes ? `${of(once.echoes, "call")} answers repeat values of their own arguments, shown as a pointer` : "",
+      once.files ? `${of(once.files, "file")} contents a call's answer also held, shown in <files> and pointed at from the call` : "",
+      once.skills ? `${once.skills} ${once.skills === 1 ? "copy" : "copies"} of the agent's own skills (under .agents/skills) listed by name` : "",
+    ].filter(Boolean).join("; ")}.`] : []),
     ...(cut.files && (cut.files.cut || cut.files.out || cut.files.state) ? [`- <files>: ${[cut.files.state ? `${n(cut.files.state, "file")} of tool state (under a folder whose name starts with ".") listed by name alone` : "", cut.files.cut ? `${of(cut.files.cut, "file")} text cut in the middle` : "", cut.files.out ? `${of(cut.files.out, "file")} text left out` : ""].filter(Boolean).join("; ")}.`] : []),
     ...(cut.calls && (cut.calls.args || cut.calls.results || cut.calls.dropped) ? [`- <tool-calls>: ${[cut.calls.args ? `${of(cut.calls.args, "call")} arguments cut in the middle` : "", cut.calls.results ? `${n(cut.calls.results, "result")} cut or left out` : "", cut.calls.dropped ? `${n(cut.calls.dropped, "call")} in the middle left out` : ""].filter(Boolean).join("; ")}.`] : []),
     ...(cut.mcp && (cut.mcp.args || cut.mcp.dropped) ? [`- <mcp-calls>: ${[cut.mcp.args ? `${of(cut.mcp.args, "call")} arguments cut or left out` : "", cut.mcp.dropped ? `${n(cut.mcp.dropped, "call")} in the middle left out` : ""].filter(Boolean).join("; ")}.`] : []),
@@ -1111,11 +1322,15 @@ export function toolState(name: string | undefined): boolean {
 /** fitFiles, with how many texts it cut in the middle (`cut`) or left out (`out`), and how many of tool state (toolState)
  *  it listed by name alone (`state`), for the note on what a grader's input cut (cutsNote). A run's own files come first:
  *  past the room, the tool state's texts are left out before any other file is cut. */
-function fitFilesWith(files: readonly FinalFile[], room: number): { text: string; cut: number; out: number; state: number } {
+function fitFilesWith(files: readonly FinalFile[], room: number, byName?: (name: string | undefined) => boolean): { text: string; cut: number; out: number; state: number } {
   const block = (file: FinalFile, text: string) => `<file${file.name === undefined ? "" : ` path="${file.name}"`} bytes="${file.bytes}">\n${text}\n</file>`;
-  const all = files.filter((file): file is FinalFile & { text: string } => file.text !== undefined);
+  const listedByName = files.filter((file) => file.text !== undefined && byName?.(file.name));
+  const all = files.filter((file): file is FinalFile & { text: string } => file.text !== undefined && !byName?.(file.name));
   const others = files.filter((file) => file.text === undefined);
-  const named = others.length ? [`Not shown (not text, or past what a grader is given), by path and size in bytes: ${namesOf(others)}`] : [];
+  const named = [
+    ...(others.length ? [`Not shown (not text, or past what a grader is given), by path and size in bytes: ${namesOf(others)}`] : []),
+    ...(listedByName.length ? [`Not shown (the agent's own skills, copied under .agents/skills when its run started), by path and size in bytes: ${namesOf(listedByName)}`] : []),
+  ];
   const whole = [...all.map((file) => block(file, file.text)), ...named].join("\n");
   if (whole.length <= room) return { text: whole, cut: 0, out: 0, state: 0 };
   const state = all.filter((file) => toolState(file.name));
@@ -1262,9 +1477,12 @@ const sleep = (ms: number) => new Promise((resolve) => setTimeout(resolve, ms));
 
 /** How long the run read that asks whether a runner holds a queued run may take. */
 export const CLAIM_READ_TIMEOUT_MS = 10_000;
-/** The least time between two of those reads of one run. */
+/** The most time between two of those reads of one run while its page says nothing changed: a server whose queued page
+ *  changes when a claim lapses or comes back (run-reads-over-store.ts) ends the page's wait for it, and one whose page
+ *  doesn't (an older server) is read again on this cadence. */
 export const CLAIM_READ_EVERY_MS = 5_000;
-/** How long a timeline page read asks the server to wait for a new row (its wait_ms). */
+/** How long a timeline page read asks the server to wait for a new row (its wait_ms) at most: less when the run's next
+ *  claim read falls due sooner, so the wait never runs past it. */
 const PAGE_WAIT_MS = 5_000;
 /** How long that read may take: its wait, and 10 s for the answer to arrive. */
 export const PAGE_READ_TIMEOUT_MS = PAGE_WAIT_MS + 10_000;
@@ -1307,14 +1525,27 @@ export async function waitRun(api: Api, runId: string, deadline: number, signal?
   const started = Date.now();
   // A run nobody takes stays queued: given up on once it has gone queueTimeoutMs with no runner holding it, by name, never
   // left to the whole deadline. A run's view reads queued until its first rows show, held or not (a slow start on a busy
-  // machine), so a queued page past the bound asks the run read whether a runner holds it now. Once one has, every queued
-  // page asks (at most one read in CLAIM_READ_EVERY_MS): a claim can lapse for a moment on a stalled machine (not renewed
-  // in time, then claimed again), so one read that finds none never ends the wait. The run is cancelled only when reads
-  // found no runner holding it from the first such read to one queueTimeoutMs later, none between them finding one. A read
-  // that doesn't answer (failed, stalled past its bound, or stopped) says neither.
+  // machine), so a queued page past the bound asks the run read whether a runner holds it now. Once one has, queued pages
+  // go on asking: a claim can lapse for a moment on a stalled machine (not renewed in time, then claimed again), so one
+  // read that finds none never ends the wait. The run is cancelled only when reads found no runner holding it from the
+  // first such read to one queueTimeoutMs later, none between them finding one. A read that doesn't answer (failed,
+  // stalled past its bound, or stopped) says neither.
+  //
+  // When it asks (readDue): just past the bound for its first read; then on a queued page that changed (a server's page
+  // changes when a claim lapses or comes back), else CLAIM_READ_EVERY_MS after the last read, or sooner, when a read that
+  // found none would have stood for queueTimeoutMs: the read that cancels the run comes as its bound ends, never up to
+  // a cadence later. A page read never waits past the next read due, so no fixed wait stands between the eval and it.
   let unheldSince: number | undefined = started;
   let everHeld = false;
   let askedAt = -Infinity;
+  // The latest claim read's answer: false (none held then) brings the next read to the end of the bound it counts toward.
+  let lastHeld: boolean | undefined;
+  const readDue = (): number => {
+    if (askedAt === -Infinity) return everHeld ? -Infinity : started + queueTimeoutMs + 1;
+    const next = askedAt + CLAIM_READ_EVERY_MS;
+    return lastHeld === false && unheldSince !== undefined ? Math.min(next, unheldSince + queueTimeoutMs) : next;
+  };
+  let queued = false;
   let rows: Json[] = [];
   let state: unknown;
   for (;;) {
@@ -1326,9 +1557,11 @@ export async function waitRun(api: Api, runId: string, deadline: number, signal?
     // CALLS_PAGE_ROWS rows a page, the most a calls=whole page holds (an older server's default is 500). A page its bound
     // cut (stalled past PAGE_READ_TIMEOUT_MS, run to the deadline, or stopped) is no page: it is asked again, unless the
     // stop or the deadline below ends the wait.
+    // A queued run's page waits no longer than its next claim read is due (readDue): 0 when it is due now.
+    const waitMs: number = queued ? Math.max(0, Math.min(PAGE_WAIT_MS, Math.ceil(readDue() - Date.now()))) : PAGE_WAIT_MS;
     const read = bounded(deadline, PAGE_READ_TIMEOUT_MS, signal);
     const answered = read.send
-      ? await api("GET", `/runs/${runId}/timeline?after=${after}&wait_ms=${PAGE_WAIT_MS}&calls=whole&limit=${CALLS_PAGE_ROWS}`, undefined, {}, { signal: read.signal }).catch((error: unknown) => {
+      ? await api("GET", `/runs/${runId}/timeline?after=${after}&wait_ms=${waitMs}&calls=whole&limit=${CALLS_PAGE_ROWS}`, undefined, {}, { signal: read.signal }).catch((error: unknown) => {
           if (read.signal.aborted) return undefined;
           throw error;
         })
@@ -1353,9 +1586,11 @@ export async function waitRun(api: Api, runId: string, deadline: number, signal?
         everHeld = true;
         unheldSince = undefined;
       }
-      if (status === "queued" && (everHeld || Date.now() - started > queueTimeoutMs) && Date.now() - askedAt >= CLAIM_READ_EVERY_MS) {
+      queued = status === "queued";
+      if (queued && (everHeld || Date.now() - started > queueTimeoutMs) && (page.unchanged !== true || Date.now() >= readDue())) {
         askedAt = Date.now();
         const held = await heldNow(api, runId, deadline, signal);
+        lastHeld = held === "deadline" ? undefined : held;
         if (held === "deadline") timedOut = true;
         else if (held === true) {
           everHeld = true;
@@ -1663,7 +1898,9 @@ export async function evalTemplate(options: EvalOptions): Promise<Report> {
     // A token of its own on a scratch folder. On the owner's folder none is given: a given token makes the server remove
     // the folder's .token (server.ts), the owner's saved API token, so the eval's server reads the one the folder keeps,
     // and a .token it had to make there (the folder had none) goes when it closes, the folder as it was.
-    const serve = await startServe({ mcpLoopback: true, mcpStandIns: true, data: data!, port: 0, ...(options.data === undefined ? { token: randomBytes(24).toString("base64url") } : {}), templates: join(scratch!, "templates"), drainTimeout: "5s", harnessInstall, feedsAt: (url: string) => feedRoutes.route?.(url) ?? null, ...(options.serve ?? {}), ...(clock ? { triggerClock: clock } : {}) }).catch((error: unknown) => {
+    // Its timeline long poll reads the store every EVAL_TIMELINE_POLL_MS, not the server's default second: the eval is its
+    // one reader and goes on only once a run's end is served, one run or grade at a time.
+    const serve = await startServe({ mcpLoopback: true, mcpStandIns: true, data: data!, port: 0, ...(options.data === undefined ? { token: randomBytes(24).toString("base64url") } : {}), templates: join(scratch!, "templates"), drainTimeout: "5s", timelinePollMs: EVAL_TIMELINE_POLL_MS, harnessInstall, feedsAt: (url: string) => feedRoutes.route?.(url) ?? null, ...(options.serve ?? {}), ...(clock ? { triggerClock: clock } : {}) }).catch((error: unknown) => {
       removeTree(scratch!);
       throw error;
     });
@@ -1678,8 +1915,9 @@ export async function evalTemplate(options: EvalOptions): Promise<Report> {
     const { fauxEnvOf } = await import("./server.js");
     const { withoutFaux } = await import("./model.js");
     const serveOptions = options.serve ?? {};
-    // Its run lines go to stderr: stdout is the eval's report.
-    const beside = await runnerBeside(data!, { mcpLoopback: serve.localInstall, mcpOwn: serve.own, ollamaHost: serve.ollamaHost, evalFakes: (agentId) => fakes.get(agentId), harnessInstall, onLine: (line) => console.error(line), ...(serveOptions.faux ? { env: { ...withoutFaux(process.env), ...fauxEnvOf({ data: data!, ...serveOptions } as Parameters<typeof fauxEnvOf>[0]) } } : {}) }).catch(async (error: unknown) => {
+    // Its run lines go to stderr: stdout is the eval's report. Off the event loop when stderr is a file (line-out.ts), so a
+    // disk that stalls never holds the runner's renews.
+    const beside = await runnerBeside(data!, { mcpLoopback: serve.localInstall, mcpOwn: serve.own, ollamaHost: serve.ollamaHost, evalFakes: (agentId) => fakes.get(agentId), harnessInstall, onLine: errLine, ...(serveOptions.faux ? { env: { ...withoutFaux(process.env), ...fauxEnvOf({ data: data!, ...serveOptions } as Parameters<typeof fauxEnvOf>[0]) } } : {}) }).catch(async (error: unknown) => {
       await closeServe();
       removeTree(scratch!);
       throw error;

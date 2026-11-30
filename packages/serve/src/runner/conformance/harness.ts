@@ -21,8 +21,9 @@ import { INTERRUPTED_TEXT } from "@parcha/agentrun-kernel/kernel";
 import { AnswerTaken, dropPostgresSchema, openPostgresStore, openStore, RunFinal, type RunRow, type Store, type StoreRole, storeTarget, Unanswered } from "../../store/index.js";
 import { sendCommand } from "../commands.js";
 import { callsOf, journalRecords, messagesOf, type CallRecord, type MessageRecord } from "../journal-reader.js";
-import { type AnswerData, KINDS, MESSAGE_SENT_AGAIN } from "../journal-kinds.js";
+import { type AnswerData, type EndData, KINDS, MESSAGE_SENT_AGAIN } from "../journal-kinds.js";
 import type { EndOfRunAnswer, EndOfRunTurn, LoopFactory } from "../loop-contract.js";
+import { CUT_AT_LIMIT, OUTPUT_LIMIT } from "../loop-contract.js";
 import { timelineReducer, type TimelineEvent } from "../../timeline/index.js";
 import { emptyState, translate } from "../../live/translate.js";
 import { servedTimelineRows } from "../../run-timeline-served.js";
@@ -1156,6 +1157,9 @@ const CASES: readonly Case[] = [
       const row = await settledRun(w);
       assert.equal(row.state, "failed", `the run ends failed, never ended: ${JSON.stringify({ state: row.state, summary: row.summary })}`);
       assert.match(row.summary ?? "", CUT_AT_LIMIT, "it says the model stopped at its output limit");
+      // Its end keeps why, typed, read from the answer's stop: the run's error names it (details.reason) without its words.
+      const { entries } = await journalRecords(w.server.journal({ runId: RUN, runner: "conformance-reader", epoch: row.epoch, until: 0, from: row.state }), BACKGROUND_CONTEXT);
+      assert.equal((entries.findLast((entry) => entry.kind === KINDS.end)?.data as EndData | undefined)?.stop, OUTPUT_LIMIT, "its end keeps the output limit as its stop");
       const { messages } = await w.read();
       assert.deepEqual(messages.filter((message) => message.role === "model").map((message) => message.text), ["The answer is"], "its cut answer is kept as it came");
     },
@@ -1329,8 +1333,6 @@ const OWN_CODEMODE = (id: string) => `${id} runs the model's scripts in its own 
 /** The cases of the host's tools over a session's tools (runner/meta-tools.ts), which only the adapter loop gives. */
 const META_CASES: ReadonlySet<ConformanceCase> = new Set(["meta-search", "meta-call-park", "meta-call-deny", "meta-codemode-park", "meta-codemode-stop", "meta-codemode-crash"]);
 
-/** What a run whose answer was cut at the model's output limit says (loop-contract.ts cutAtLimit). */
-const CUT_AT_LIMIT = /^the model stopped at its output limit( \(\d+ tokens\))? before finishing its answer$/;
 
 /** The run once it is released in a final state, whichever: a case reads which. */
 async function settledRun(w: { run(): Promise<RunRow> }): Promise<RunRow> {

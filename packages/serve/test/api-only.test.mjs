@@ -112,6 +112,7 @@ test("the profile serves a run's routes by method and path, and nothing else", (
     ["GET", "/v2/settings/mcp-servers"], ["GET", "/v2/settings/mcp-servers/x"], ["HEAD", "/v2/settings/mcp-servers/x"], ["PUT", "/v2/settings/mcp-servers/x"],
     ["POST", "/v2/mcp"], ["POST", "/v2/triggers"], ["POST", "/v2/hooks/trg_1"],
     ["GET", "/v2/agents"], ["POST", "/v2/agents"], ["POST", "/v2/runs/run_1/approvals/a"], ["GET", "/v2/runs/run_1/browser"], ["POST", "/v2/runs/run_1/kill"],
+    ["GET", "/v2/agents/a1/home"], ["PUT", "/v2/agents/a1/home"],
     ["GET", "/v2/runs/run_1/browser/live/v/x"], ["POST", "/v2/runs/run_1/computer/live/v/x"], ["POST", "/v2/runs/run_1/computer/call"], ["POST", "/v2/runs/run_1/computer/release"],
     ["GET", "/v2/openapi.json"], ["GET", "/v2/v2/runs"],
     ["GET", "/v2/templates"], ["DELETE", "/v2/templates/x"], ["PUT", "/v2/agents/a1/definition"],
@@ -168,6 +169,8 @@ test("an API-only server serves a run's routes with the token", async (t) => {
   assert.equal(capabilities.body.features.mcp_client.composio_per_run, true, "the per-run Composio binding is said");
   // A message's said (messagesaid/1), which the backend in front reads here before it sends one.
   assert.equal(capabilities.body.features.messages.said, true, "a message's said is offered");
+  // A message's learn: false (messagelearn/1), for a host that cannot send said.
+  assert.equal(capabilities.body.features.messages.learn, true, "a message's learn is offered");
   assert.equal((await send(server, "GET", "/v2/openapi.json")).status, 404, "the API document is not served here");
   const runs = await send(server, "GET", "/v2/runs");
   assert.equal(runs.status, 200, `the runs list: ${JSON.stringify(runs.body)}`);

@@ -1,7 +1,7 @@
 // A run's requests on free models stop at the server's limit of them (60, or AGENTRUN_FREE_MODEL_REQUESTS): the dollar
 // cap cannot stop a free model, every request costing $0 (ChatGPT-plan requests don't count: cap-chatgpt-plan.test.mjs). A free model stuck on a failing tool (fixtures/faux-loop.mjs, the
 // faux model at its $0 listing, calling a tool the run does not have) makes its 60th request and is refused its 61st: the
-// run ends failed as the cap ends one, error spend_cap_reached, in the limit's words. One that needs 60 requests finishes.
+// run ends failed as the cap ends one, error spend_cap_reached with `limit` `requests`, in the limit's words. One that needs 60 requests finishes.
 // The same loop on a paid model is not stopped by the limit: dollars govern it. The capabilities report the limit.
 import assert from "node:assert/strict";
 import { test } from "node:test";
@@ -35,7 +35,7 @@ test("a free model looping on a failing tool is refused its 61st request: the ru
   const { api, run } = await loopServer(t, FREE_LOOP);
   const stopped = await run("Loop 60");
   assert.equal(stopped.view.status, "failed", JSON.stringify(stopped.view));
-  assert.deepEqual(stopped.view.error && { code: stopped.view.error.code, message: stopped.view.error.message }, { code: "spend_cap_reached", message: words(60) });
+  assert.deepEqual(stopped.view.error && { code: stopped.view.error.code, message: stopped.view.error.message, limit: stopped.view.error.limit }, { code: "spend_cap_reached", message: words(60), limit: "requests" });
   assert.equal(stopped.requests.length, 60, "60 requests left; the 61st was refused before it was sent");
   assert.ok(stopped.requests.every((request) => request.freeRequest === true), "each is counted toward the limit");
 
@@ -59,7 +59,7 @@ test(`${ENV} moves the limit, and the capabilities say it`, { timeout: 120_000 }
   const { api, run } = await loopServer(t, FREE_LOOP);
   const stopped = await run("Loop 5");
   assert.equal(stopped.view.status, "failed", JSON.stringify(stopped.view));
-  assert.deepEqual(stopped.view.error && { code: stopped.view.error.code, message: stopped.view.error.message }, { code: "spend_cap_reached", message: words(3) });
+  assert.deepEqual(stopped.view.error && { code: stopped.view.error.code, message: stopped.view.error.message, limit: stopped.view.error.limit }, { code: "spend_cap_reached", message: words(3), limit: "requests" });
   assert.equal(stopped.requests.length, 3);
   assert.equal((await api("GET", "/capabilities")).body.limits.free_model_requests, 3);
 });
@@ -70,4 +70,54 @@ test(`${ENV} as no whole number above 0 refuses the server's start, naming it`, 
     process.env[ENV] = bad;
     await assert.rejects(serve(t, { faux: FREE_LOOP }), new RegExp(`${ENV} is a whole number of requests above 0, not ${bad}`), bad);
   }
+});
+
+test("a run error's limit names which limit ended a spend_cap_reached run (caplimit/1): its code stays the contract's, and the free limit's fields say it", async (t) => {
+  const { baseUrl } = await serve(t);
+  const doc = await (await fetch(`${baseUrl}/openapi.json`)).json();
+  const limit = doc.components.schemas.RunError.properties.limit;
+  assert.deepEqual(limit.enum, ["usd", "requests"]);
+  assert.equal(limit["x-agentrun-serve"], "caplimit/1");
+  assert.ok(!doc.components.schemas.RunError.required.includes("limit"), "optional: a run error without it reads as before");
+  assert.ok(doc.info["x-agentrun-serve"].fields.includes("RunError.limit"), JSON.stringify(doc.info["x-agentrun-serve"].fields.filter((f) => f.startsWith("Run"))));
+  const codes = doc.components.schemas.RunErrorCode.enum;
+  assert.ok(codes.includes("spend_cap_reached"), "both limits end with the contract's code");
+  assert.ok(!codes.includes("request_limit_reached"), "no code of its own: the code a client reads is unchanged");
+  for (const [schema, field] of [["Limits", "free_model_requests"], ["DefinitionInput", "max_requests"]]) {
+    const said = doc.components.schemas[schema].properties[field].description;
+    assert.match(said, /its error `spend_cap_reached` with `limit` `requests`/, `${schema}.${field}`);
+  }
+});
+
+test("a run error's details.reason names an answer cut at the model's output limit (outputlimit/1), and a computer its provider refused for capacity: optional, the code stays the contract's", async (t) => {
+  const { baseUrl } = await serve(t);
+  const doc = await (await fetch(`${baseUrl}/openapi.json`)).json();
+  const details = doc.components.schemas.RunError.properties.details;
+  assert.deepEqual(details.properties.reason.enum, ["server_lost_at_launch", "server_lost_at_setup", "capacity", "output_limit"]);
+  assert.equal(details["x-agentrun-serve"], "outputlimit/1");
+  assert.ok(!doc.components.schemas.RunError.required.includes("details"), "optional: a run error without it reads as before");
+  assert.ok(doc.components.schemas.RunErrorCode.enum.includes("run_failed"), "an output-limit cut keeps the code run_failed");
+});
+
+// A list item an earlier server saved for a run a limit ended carries spend_cap_reached without `limit` (caplimit/1). A list
+// builds it again before it shows it, once, so the list says what the run's own read says.
+test("a run's list item saved before `limit`, its error spend_cap_reached without it, is built again before a list shows it", { timeout: 120_000 }, async (t) => {
+  withEnv(t, { [ENV]: "3" });
+  const { builtOfNow, listingOverStore } = await import("../dist/store-view.js");
+  const { api, store } = await serve(t, { faux: FREE_LOOP });
+  assert.equal((await api("POST", "/agents", { definition: { id: "kept", version: 1, name: "kept", instructions: "Look it up.", skills: [], tools: [] } })).status, 201);
+  const started = await api("POST", "/agents/kept/runs", { input: { content: "Loop 5" } });
+  assert.equal(started.status, 202, JSON.stringify(started.body));
+  const runId = started.body.run_id;
+  await follow(api, runId, ["completed", "failed", "input_required"], { deadlineMs: 120_000 });
+  const built = await listingOverStore(store, runId, { origin: "http://127.0.0.1:7340", serverSecrets: () => [] });
+  assert.equal(built.item.error.limit, "requests");
+  const { limit: _limit, ...older } = built.item.error;
+  const earlier = { ...built, item: { ...built.item, error: older } };
+  assert.equal(builtOfNow(built, []), true);
+  assert.equal(builtOfNow(earlier, []), false, "an item whose cap's end names no limit is built again");
+  const { listMark } = (await store.runs.listed({ archived: false, limit: 50 })).rows.find((row) => row.row.id === runId);
+  assert.equal(await store.runs.putListing(runId, listMark, earlier), true);
+  const item = (await api("GET", "/runs")).body.runs.find((run) => run.run_id === runId);
+  assert.deepEqual(item.error && { code: item.error.code, limit: item.error.limit }, { code: "spend_cap_reached", limit: "requests" }, "the list built it again");
 });

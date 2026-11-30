@@ -256,10 +256,25 @@ export function endedAnswer(tool: string, end: { status: CallStatus; output?: un
 
 export type MessageRole = "person" | "steer" | "model";
 
-/** What a CLI turn's end (KINDS.turnEnd) says: how the adapter ended it, and its error when it failed with one. */
+/** Why a CLI turn stopped with no answer of its model's: the host refused the model's request. `kind` is the refusal's
+ *  code (a spend cap's `spend_cap_reached`; `refused` for one with none), with the cap's figures when it gave them:
+ *  fields only, never words. The sentence a person reads is the host's (a pause's, the run's end), and what the harness
+ *  wrote after the refusal (Claude Code's "API Error: 400 …") is no model's, so it is on no row. */
+export interface TurnStop {
+  readonly kind: string;
+  readonly spentUsd?: number;
+  readonly heldUsd?: number;
+  readonly needsUsd?: number;
+  readonly leastCapUsd?: number;
+}
+
+/** What a CLI turn's end (KINDS.turnEnd) says: how the adapter ended it, and its error when it failed with one. A turn the
+ *  host stopped by refusing its model's request carries `stop` in place of an error: the harness's error is its own words
+ *  for that refusal. */
 export interface TurnRecordData {
   readonly status: "completed" | "failed" | "interrupted";
   readonly error?: string;
+  readonly stop?: TurnStop;
 }
 
 export interface MessageData {
@@ -415,6 +430,9 @@ export interface EndData {
   readonly projectCheckpoint?: import("../source-sync/checkpoints.js").ProjectCheckpoint;
   readonly state: "ended" | "stopped" | "failed";
   readonly summary?: string;
+  /** Why a failed end failed, when its words alone would have to say it: `output_limit` (loop-contract's OUTPUT_LIMIT),
+   *  the answer it would end on was cut at the model's output limit (loop.ts cutOf). Absent on every other end. */
+  readonly stop?: "output_limit";
   /** How the run ended beside its state (the store's RunOutcome): an escalation's 'escalated'; a stopped end's 'stopped'
    *  (a person's stop: the turn is over, not the run) or 'cancelled' (stopEnd). */
   readonly outcome?: "completed" | "escalated" | "stopped" | "cancelled";

@@ -158,3 +158,14 @@ export async function resumeDanglingCalls(ctx: DriveContext, bridge: ToolBridge,
   });
   await store.flush();
 }
+
+/** The tool uses whose result the transcript holds, by id: what the model reads when the CLI loads it. A compaction
+ *  replaces everything before its boundary with a summary, so only the results after the last boundary count. */
+export function answeredCalls(lines: readonly TranscriptLine[]): Set<string> {
+  const main = lines.filter((line) => line.isSidechain !== true);
+  const from = main.findLastIndex(isCompactBoundary) + 1;
+  return new Set(main.slice(from).flatMap((line) => toolResultIds(line)));
+}
+
+/** The line the CLI writes where a compaction starts the conversation again from a summary. */
+const isCompactBoundary = (line: TranscriptLine): boolean => line.type === 'system' && line.subtype === 'compact_boundary';

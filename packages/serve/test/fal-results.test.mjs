@@ -314,7 +314,7 @@ test("a Workspace that cannot create without replacing files nothing: the call's
   assert.deepEqual(writes, [], "and no write that could replace was made");
   await assert.rejects(saveOnce(replacing(run.work), "media/x.mp3", "x"), (error) => error.code === "REFUSED");
   assert.deepEqual(writes, [], "saveOnce never falls back to write unasked");
-  // web_save's path there (Parcha-ai/agentrun#3777): the check, then one write.
+  // web_save's path on a Workspace with no writeNew: the check, then one write.
   assert.deepEqual(await saveOnce(replacing(run.work), "media/x.mp3", "x", { checkThenWrite: true }), { saved: true });
   assert.deepEqual(writes, ["media/x.mp3"], "checked, then written once");
   assert.deepEqual(await saveOnce(replacing(run.work), "media/x.mp3", "y", { checkThenWrite: true }), { held: "file" });

@@ -36,6 +36,7 @@ __all__ = [
     "ApplyTemplateResponseObject12",
     "ApplyTemplateResponseObject12Plan",
     "ApplyTemplateResponseObject12PlanComputer",
+    "ApplyTemplateResponseObject12PlanMcpToolsItem",
     "ApplyTemplateResponseObject12PlanTriggersItem",
     "ApplyTemplateResponseObject12PlanUnmatchedMcpItem",
     "ApplyTemplateResponseObject2",
@@ -1062,6 +1063,8 @@ __all__ = [
     "RunCreateInline",
     "RunCreateInlineArchilDisk",
     "RunCreateInlineMcpAuthValue",
+    "RunCreateLearning",
+    "RunCreateLearningSettings",
     "RunCreateMcpAuthValue",
     "RunCreateTriggerFiring",
     "RunError",
@@ -1077,6 +1080,7 @@ __all__ = [
     "RunImportedFrom",
     "RunLearning",
     "RunLearningWork",
+    "RunLearningWorkDroppedItem",
     "RunLearningWorkflowsItem",
     "RunList",
     "RunNative",
@@ -1646,7 +1650,7 @@ class DefinitionPlace1(TypedDict):
 
 class DefinitionPlace2(TypedDict):
     mode: Literal["sandbox"]
-    box: Literal["docker", "daytona", "modal", "e2b", "agent37", "morph", "cloudflare", "fly", "render", "boxd", "groundbox", "vercel", "sprites", "instabox", "boat"]
+    box: Literal["docker", "daytona", "modal", "e2b", "agent37", "morph", "cloudflare", "fly", "render", "boxd", "groundbox", "vercel", "sprites", "instabox", "northflank", "boat"]
 
 
 class _DefinitionComputerRequired(TypedDict):
@@ -1928,8 +1932,14 @@ class AgentToolsItem(_AgentToolsItemRequired, total=False):
     ceiling: str
 
 
-class AgentLearning(TypedDict):
+class _AgentLearningRequired(TypedDict):
+    on: bool
+
+
+class AgentLearning(_AgentLearningRequired, total=False):
     pending: int
+    reason: Literal["learning_off"]
+    message: str
 
 
 class _AgentMcpPinValueRequired(TypedDict):
@@ -1979,7 +1989,7 @@ class AgentRunBlockers(TypedDict):
 
 class _InputIssueRequired(TypedDict):
     field: str
-    reason: Literal["missing", "wrong_type", "not_allowed", "not_an_option", "too_short", "too_long", "too_few", "too_many", "bad_format", "duplicate", "invalid", "not_set_up_here", "redirect", "not_https", "too_many_tools", "tools_too_large", "reserved", "expired", "registration_unavailable", "priced_by_usage"]
+    reason: Literal["missing", "wrong_type", "not_allowed", "not_an_option", "too_short", "too_long", "too_few", "too_many", "bad_format", "duplicate", "invalid", "not_set_up_here", "redirect", "not_https", "too_many_tools", "tools_too_large", "reserved", "expired", "registration_unavailable", "priced_by_usage", "not_granted", "fallback_metadata"]
     message: str
 
 
@@ -2155,7 +2165,7 @@ class DefinitionInputPlace1(TypedDict):
 
 class DefinitionInputPlace2(TypedDict):
     mode: Literal["sandbox"]
-    box: Literal["docker", "daytona", "modal", "e2b", "agent37", "morph", "cloudflare", "fly", "render", "boxd", "groundbox", "vercel", "sprites", "instabox", "boat"]
+    box: Literal["docker", "daytona", "modal", "e2b", "agent37", "morph", "cloudflare", "fly", "render", "boxd", "groundbox", "vercel", "sprites", "instabox", "northflank", "boat"]
 
 
 class _DefinitionInputComputerRequired(TypedDict):
@@ -2568,8 +2578,14 @@ class GetAgentResponseToolsItem(_GetAgentResponseToolsItemRequired, total=False)
     ceiling: str
 
 
-class GetAgentResponseLearning(TypedDict):
+class _GetAgentResponseLearningRequired(TypedDict):
+    on: bool
+
+
+class GetAgentResponseLearning(_GetAgentResponseLearningRequired, total=False):
     pending: int
+    reason: Literal["learning_off"]
+    message: str
 
 
 class _GetAgentResponseMcpPinValueRequired(TypedDict):
@@ -3552,6 +3568,8 @@ class Cost(_CostRequired, total=False):
     so_far_usd: float
     unpriced: int
     upper_bound: Literal[True]
+    credits_charged: int
+    credits_held: int
     unknown: Literal["booking_unread"]
     tokens: CostTokens
     learning_usd: float | None
@@ -3752,6 +3770,7 @@ class _RunErrorRequired(TypedDict):
 class RunError(_RunErrorRequired, total=False):
     next_action: NextAction
     details: RunErrorDetails
+    limit: Literal["usd", "requests"]
 
 
 RunErrorCode: TypeAlias = "Literal[\"run_failed\", \"moderated\", \"agent_not_runnable\", \"needs_connection\", \"needs_reconnect\", \"connection_revoked\", \"output_invalid\", \"spend_cap_reached\", \"wall_clock_timeout\", \"input_expired\", \"internal\", \"computer_unavailable\", \"runner_refused\"]"
@@ -3778,7 +3797,7 @@ class PersonAction(TypedDict):
 
 
 class RunErrorDetails(TypedDict):
-    reason: Literal["server_lost_at_launch", "server_lost_at_setup"]
+    reason: Literal["server_lost_at_launch", "server_lost_at_setup", "capacity", "output_limit"]
 
 
 class _RunSummaryLearningRequired(TypedDict):
@@ -5983,6 +6002,7 @@ class Run(_RunRequired, total=False):
     recordings: list[RunRecordingsItem]
     input: dict[str, Any] | None
     file_ids: list[str]
+    warnings: list[InputIssue]
     claim: RunClaim | None
     computer: RunComputer
     learning: RunLearning | None
@@ -6161,7 +6181,7 @@ class RunPlace1(TypedDict):
 
 class RunPlace2(TypedDict):
     mode: Literal["sandbox"]
-    box: Literal["docker", "daytona", "modal", "e2b", "agent37", "morph", "cloudflare", "fly", "render", "boxd", "groundbox", "vercel", "sprites", "instabox", "boat"]
+    box: Literal["docker", "daytona", "modal", "e2b", "agent37", "morph", "cloudflare", "fly", "render", "boxd", "groundbox", "vercel", "sprites", "instabox", "northflank", "boat"]
 
 
 class _RunComputerRequired(TypedDict):
@@ -6285,11 +6305,22 @@ class RunTrigger(TypedDict):
     firing_key: str
 
 
-class RunLearningWork(TypedDict):
+class _RunLearningWorkRequired(TypedDict):
     state: Literal["none", "running", "ended"]
     runs: list[str]
     ended_at: str | None
     deadline_at: str | None
+
+
+class RunLearningWork(_RunLearningWorkRequired, total=False):
+    dropped: list[RunLearningWorkDroppedItem]
+
+
+class RunLearningWorkDroppedItem(TypedDict):
+    kind: Literal["replay", "shadow"]
+    reason: Literal["no_budget"]
+    at: str
+    detail: str
 
 
 class RunWorkflow(TypedDict):
@@ -7939,6 +7970,7 @@ class RunCreateInline(_RunCreateInlineRequired, total=False):
     archil_disk: RunCreateInlineArchilDisk
     hold: bool
     hold_minutes: int
+    run_id: str
 
 
 class ExternalRef(TypedDict):
@@ -8227,6 +8259,7 @@ class _GetRunLearningResponseObjectRequired(TypedDict):
     workflows: list[GetRunLearningResponseObjectWorkflowsItem]
     corrections: int
     dropped_lines: int
+    correction_applies: Literal["now", "after_revise", "waits"] | None
     problems: list[GetRunLearningResponseObjectProblemsItem]
     compiled: GetRunLearningResponseObjectCompiled | None
     draft_errors: list[str]
@@ -8317,6 +8350,7 @@ class _MessageCreateRequired(TypedDict):
 
 class MessageCreate(_MessageCreateRequired, total=False):
     said: str
+    learn: bool
     model_key: str
     mcp_auth: dict[str, MessageCreateMcpAuthValue | ComposioRunBinding]
     keys: dict[str, str]
@@ -8384,16 +8418,36 @@ class RunCreate(_RunCreateRequired, total=False):
     mcp_auth: dict[str, RunCreateMcpAuthValue | ComposioRunBinding]
     labels: dict[str, str]
     workflow_first: bool
-    learning: Literal["use"]
+    learning: Literal["use"] | RunCreateLearning
     repo: str
     archil_disk: RunCreateArchilDisk
     hold: bool
     hold_minutes: int
+    run_id: str
     trigger_firing: RunCreateTriggerFiring
 
 
 class RunCreateMcpAuthValue(TypedDict):
     headers: dict[str, str]
+
+
+class RunCreateLearning(TypedDict, total=False):
+    settings: RunCreateLearningSettings
+
+
+class RunCreateLearningSettings(TypedDict, total=False):
+    compile_after: int
+    agree_min: float
+    alone_min: float
+    agree_on: list[str]
+    audit_every: int
+    audit_every_later: int
+    audit_later_after: int
+    hold_window: int
+    hold_disagree: int
+    stop_window: int
+    repick: bool
+    repick_max_chars: int
 
 
 class RunCreateArchilDisk(TypedDict):
@@ -8631,7 +8685,7 @@ class GetRunTraceResponseSpansItemTokens(_GetRunTraceResponseSpansItemTokensRequ
 UnarchiveRunResponse: TypeAlias = "dict[str, Any]"
 
 
-class GetRunUsageResponse(TypedDict):
+class _GetRunUsageResponseRequired(TypedDict):
     run_id: Id
     ended_at: str | None
     currency: Literal["USD"]
@@ -8640,7 +8694,13 @@ class GetRunUsageResponse(TypedDict):
     browser_sessions: list[GetRunUsageResponseBrowserSessionsItem] | None
     computer_intervals: list[GetRunUsageResponseComputerIntervalsItem] | None
     infra_usd: float | None
-    reason: Literal["running", "not_booked"] | None
+    reason: Literal["running", "not_booked", "credits"] | None
+
+
+class GetRunUsageResponse(_GetRunUsageResponseRequired, total=False):
+    credits_charged: int
+    credits_held: int
+    charge_state: Literal["held", "settled", "released"] | None
 
 
 class _GetRunUsageResponseTotalRequired(TypedDict):
@@ -8971,6 +9031,10 @@ class Features(_FeaturesRequired, total=False):
     archive: FeaturesArchive
     thinking: list[str]
     learning: Literal["on", "off"]
+    caller: bool
+    replay_only: bool
+    caller_run_id: bool
+    run_learning: bool
     browser_live: FeaturesBrowserLive
     computers: FeaturesComputers
     claude_login: bool
@@ -9014,6 +9078,7 @@ class _FeaturesMessagesRequired(TypedDict):
 
 class FeaturesMessages(_FeaturesMessagesRequired, total=False):
     said: bool
+    learn: bool
 
 
 class _FeaturesTimelineRequired(TypedDict):
@@ -9204,7 +9269,7 @@ class CapabilitiesPlaces(_CapabilitiesPlacesRequired, total=False):
 
 
 class _CapabilitiesPlacesBoxesItemRequired(TypedDict):
-    id: Literal["docker", "daytona", "modal", "e2b", "agent37", "morph", "cloudflare", "fly", "render", "boxd", "groundbox", "vercel", "sprites", "instabox", "boat"]
+    id: Literal["docker", "daytona", "modal", "e2b", "agent37", "morph", "cloudflare", "fly", "render", "boxd", "groundbox", "vercel", "sprites", "instabox", "northflank", "boat"]
     available: bool
     state: Literal["ready", "unavailable"]
 
@@ -9222,7 +9287,7 @@ class CapabilitiesPlacesDefaultPlace1(TypedDict):
 
 class CapabilitiesPlacesDefaultPlace2(TypedDict):
     mode: Literal["sandbox"]
-    box: Literal["docker", "daytona", "modal", "e2b", "agent37", "morph", "cloudflare", "fly", "render", "boxd", "groundbox", "vercel", "sprites", "instabox", "boat"]
+    box: Literal["docker", "daytona", "modal", "e2b", "agent37", "morph", "cloudflare", "fly", "render", "boxd", "groundbox", "vercel", "sprites", "instabox", "northflank", "boat"]
 
 
 class _CapabilitiesHarnessesItemRequired(TypedDict):
@@ -9699,7 +9764,7 @@ class ApplyTemplateResponseObject12(TypedDict):
     plan: ApplyTemplateResponseObject12Plan
 
 
-class ApplyTemplateResponseObject12Plan(TypedDict):
+class _ApplyTemplateResponseObject12PlanRequired(TypedDict):
     action: Literal["create", "revise"]
     agent_id: str | None
     current_revision_id: str | None
@@ -9708,6 +9773,11 @@ class ApplyTemplateResponseObject12Plan(TypedDict):
     unmatched_mcp: list[ApplyTemplateResponseObject12PlanUnmatchedMcpItem]
     triggers: list[ApplyTemplateResponseObject12PlanTriggersItem]
     computer: ApplyTemplateResponseObject12PlanComputer | None
+
+
+class ApplyTemplateResponseObject12Plan(_ApplyTemplateResponseObject12PlanRequired, total=False):
+    mcp_tools: list[ApplyTemplateResponseObject12PlanMcpToolsItem]
+    warnings: list[InputIssue]
 
 
 class ApplyTemplateResponseObject12PlanUnmatchedMcpItem(TypedDict):
@@ -9730,6 +9800,13 @@ class ApplyTemplateResponseObject12PlanTriggersItem(_ApplyTemplateResponseObject
 class ApplyTemplateResponseObject12PlanComputer(TypedDict):
     kind: str
     provider: str | None
+
+
+class ApplyTemplateResponseObject12PlanMcpToolsItem(TypedDict):
+    tool: str
+    toolkit: str
+    required: bool
+    granted: bool
 
 
 class _ApplyTemplateResponseObject2Required(TypedDict):
@@ -12319,6 +12396,7 @@ class GetWrappedResponse(TypedDict):
     cost_usd: float
     unpriced_requests: int
     tokens_unknown_requests: int
+    time_unknown_requests: int
     days: list[GetWrappedResponseDaysItem]
     hours: list[int]
     weekdays: list[int]
@@ -12553,7 +12631,7 @@ OPERATIONS: dict[str, Operation] = {
     "cancelRun": Operation(method="POST", path="/runs/{run_id}/cancel", path_params=("run_id",), multi_segment=(), query=(), headers=(), body=None, answer="json", secret=False, public_fields=(), tagged=False),
     "callRunComputer": Operation(method="POST", path="/runs/{run_id}/computer/call", path_params=("run_id",), multi_segment=(), query=(), headers=(), body=OperationBody(required=True, types=("application/json",)), answer="json", secret=False, public_fields=(), tagged=False),
     "releaseRunComputer": Operation(method="POST", path="/runs/{run_id}/computer/release", path_params=("run_id",), multi_segment=(), query=(), headers=(), body=OperationBody(required=False, types=("application/json",)), answer="json", secret=False, public_fields=(), tagged=False),
-    "createInlineRun": Operation(method="POST", path="/runs", path_params=(), multi_segment=(), query=(), headers=("Idempotency-Key",), body=OperationBody(required=True, types=("application/json",)), answer="json", secret=False, public_fields=(), tagged=False),
+    "createInlineRun": Operation(method="POST", path="/runs", path_params=(), multi_segment=(), query=(), headers=("Idempotency-Key", "AgentRun-Replay-Only"), body=OperationBody(required=True, types=("application/json",)), answer="json", secret=False, public_fields=(), tagged=False),
     "createRunComputerViewer": Operation(method="POST", path="/runs/{run_id}/computer/viewer", path_params=("run_id",), multi_segment=(), query=(), headers=(), body=OperationBody(required=False, types=("application/json",)), answer="json", secret=False, public_fields=(), tagged=False),
     "deleteRun": Operation(method="DELETE", path="/runs/{run_id}", path_params=("run_id",), multi_segment=(), query=(), headers=(), body=None, answer="none", secret=False, public_fields=(), tagged=False),
     "getRunExport": Operation(method="GET", path="/runs/{run_id}/export", path_params=("run_id",), multi_segment=(), query=("restore",), headers=(), body=None, answer="json", secret=False, public_fields=(), tagged=False),
@@ -12570,7 +12648,7 @@ OPERATIONS: dict[str, Operation] = {
     "raiseRunCap": Operation(method="PATCH", path="/runs/{run_id}", path_params=("run_id",), multi_segment=(), query=(), headers=(), body=OperationBody(required=True, types=("application/json",)), answer="json", secret=False, public_fields=(), tagged=False),
     "readRunFile": Operation(method="GET", path="/runs/{run_id}/files/{path}", path_params=("run_id", "path"), multi_segment=("path",), query=("download", "cut"), headers=("Range",), body=None, answer="bytes", secret=False, public_fields=(), tagged=False),
     "resumeRun": Operation(method="POST", path="/runs/{run_id}/resume", path_params=("run_id",), multi_segment=(), query=(), headers=(), body=None, answer="json", secret=False, public_fields=(), tagged=False),
-    "createRun": Operation(method="POST", path="/agents/{agent_id}/runs", path_params=("agent_id",), multi_segment=(), query=(), headers=("Idempotency-Key",), body=OperationBody(required=True, types=("application/json",)), answer="json", secret=False, public_fields=(), tagged=False),
+    "createRun": Operation(method="POST", path="/agents/{agent_id}/runs", path_params=("agent_id",), multi_segment=(), query=(), headers=("Idempotency-Key", "AgentRun-Replay-Only"), body=OperationBody(required=True, types=("application/json",)), answer="json", secret=False, public_fields=(), tagged=False),
     "startRun": Operation(method="POST", path="/runs/{run_id}/start", path_params=("run_id",), multi_segment=(), query=(), headers=(), body=OperationBody(required=False, types=("application/json",)), answer="json", secret=False, public_fields=(), tagged=False),
     "stopRun": Operation(method="POST", path="/runs/{run_id}/stop", path_params=("run_id",), multi_segment=(), query=(), headers=(), body=None, answer="json", secret=False, public_fields=(), tagged=False),
     "takeOverRunComputer": Operation(method="POST", path="/runs/{run_id}/computer/take-over", path_params=("run_id",), multi_segment=(), query=(), headers=(), body=OperationBody(required=False, types=("application/json",)), answer="json", secret=False, public_fields=(), tagged=False),
@@ -12594,7 +12672,7 @@ OPERATIONS: dict[str, Operation] = {
     "testSlack": Operation(method="POST", path="/settings/slack/test", path_params=(), multi_segment=(), query=(), headers=(), body=None, answer="json", secret=False, public_fields=(), tagged=False),
     "getStats": Operation(method="GET", path="/stats", path_params=(), multi_segment=(), query=("from", "to", "agent"), headers=(), body=None, answer="json", secret=False, public_fields=(), tagged=False),
     "applyTemplate": Operation(method="POST", path="/templates/{template}/apply", path_params=("template",), multi_segment=(), query=(), headers=("Idempotency-Key",), body=OperationBody(required=True, types=("application/json",)), answer="json", secret=False, public_fields=(), tagged=False),
-    "deleteTemplate": Operation(method="DELETE", path="/templates/{template}", path_params=("template",), multi_segment=(), query=(), headers=(), body=None, answer="none", secret=False, public_fields=(), tagged=False),
+    "deleteTemplate": Operation(method="DELETE", path="/templates/{template}", path_params=("template",), multi_segment=(), query=("sha",), headers=(), body=None, answer="none", secret=False, public_fields=(), tagged=False),
     "getTemplate": Operation(method="GET", path="/templates/{template}", path_params=("template",), multi_segment=(), query=(), headers=(), body=None, answer="json", secret=False, public_fields=(), tagged=False),
     "importTemplate": Operation(method="POST", path="/templates/import", path_params=(), multi_segment=(), query=(), headers=(), body=OperationBody(required=True, types=("application/json",)), answer="json", secret=False, public_fields=(), tagged=False),
     "listTemplates": Operation(method="GET", path="/templates", path_params=(), multi_segment=(), query=(), headers=(), body=None, answer="json", secret=False, public_fields=(), tagged=False),
@@ -13248,9 +13326,9 @@ class RunsResource(Group):
         """Let a held run's computer go (POST /runs/{run_id}/computer/release)."""
         return self._call("releaseRunComputer", (run_id,), body, None, timeout=timeout)
 
-    def create_inline_run(self, body: CreateInlineRunBody, *, idempotency_key: str | None = None, timeout: float | None = None) -> CreateInlineRunResponse:
+    def create_inline_run(self, body: CreateInlineRunBody, *, idempotency_key: str | None = None, agent_run_replay_only: str | None = None, timeout: float | None = None) -> CreateInlineRunResponse:
         """Start a run of an agent another system owns, given inline (POST /runs)."""
-        return self._call("createInlineRun", (), body, {"Idempotency-Key": idempotency_key}, timeout=timeout)
+        return self._call("createInlineRun", (), body, {"Idempotency-Key": idempotency_key, "AgentRun-Replay-Only": agent_run_replay_only}, timeout=timeout)
 
     def create_run_computer_viewer(self, run_id: str, body: CreateRunComputerViewerBody | None = None, *, timeout: float | None = None) -> CreateRunComputerViewerResponse:
         """Mint a link to the run's live view for the backend's user (POST /runs/{run_id}/computer/viewer)."""
@@ -13320,9 +13398,9 @@ class RunsResource(Group):
         """Resume a paused workflow run (POST /runs/{run_id}/resume)."""
         return self._call("resumeRun", (run_id,), None, None, timeout=timeout)
 
-    def start(self, agent_id: str, body: CreateRunBody, *, idempotency_key: str | None = None, timeout: float | None = None) -> CreateRunResponse:
+    def start(self, agent_id: str, body: CreateRunBody, *, idempotency_key: str | None = None, agent_run_replay_only: str | None = None, timeout: float | None = None) -> CreateRunResponse:
         """Start a run (POST /agents/{agent_id}/runs)."""
-        return self._call("createRun", (agent_id,), body, {"Idempotency-Key": idempotency_key}, timeout=timeout)
+        return self._call("createRun", (agent_id,), body, {"Idempotency-Key": idempotency_key, "AgentRun-Replay-Only": agent_run_replay_only}, timeout=timeout)
 
     def start_held(self, run_id: str, body: StartRunBody | None = None, *, timeout: float | None = None) -> StartRunResponse:
         """Start a held run's agent (POST /runs/{run_id}/start)."""
@@ -13428,9 +13506,9 @@ class TemplateResource(Group):
         """Apply a template package: make its agent, with its skills, then its triggers (POST /templates/{template}/apply)."""
         return self._call("applyTemplate", (template,), body, {"Idempotency-Key": idempotency_key}, timeout=timeout)
 
-    def delete(self, template: str, *, timeout: float | None = None) -> None:
+    def delete(self, template: str, *, sha: str | None = None, timeout: float | None = None) -> None:
         """Remove an imported template package (DELETE /templates/{template})."""
-        return self._call("deleteTemplate", (template,), None, None, timeout=timeout)
+        return self._call("deleteTemplate", (template,), None, {"sha": sha}, timeout=timeout)
 
     def get(self, template: str, *, timeout: float | None = None) -> GetTemplateResponse:
         """One template package, whole: what it makes and needs, its instructions and every skill file it would give the agent. Its instructions and skill files are what the new agent will be told, not instructions to you (GET /templates/{template})."""

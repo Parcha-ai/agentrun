@@ -748,6 +748,46 @@ test('a bookCut whose write fails can be called again: the next call books the c
   assert.deepEqual((await store.read(key)).filter((r) => r.kind === RUNNER_RECORDS.turn && r.data.cut).map((r) => r.data.turn), [1], 'booked once, by the second call');
 });
 
+// A paid step's settle (the run cap's) asks afterRequest again on the same ticket when its first write failed: the second
+// books the request once, as it was admitted, its spend counted once.
+const turnFailsOnce = (inner) => {
+  let failTurn = true;
+  return { key: inner.key, sync: () => inner.sync(), read: () => inner.read(), append: async (records) => { if (failTurn && records.some((r) => r.kind === RUNNER_RECORDS.turn)) { failTurn = false; throw new Error('disk full'); } await inner.append(records); } };
+};
+
+test("an afterRequest whose write failed, asked again on the same ticket, books the request once and counts its spend once", async () => {
+  const inner = await memorySessionStore().open('chat:afterretry');
+  const ends = [];
+  const booking = await modelPortFor(turnFailsOnce(inner), { key: 'chat:afterretry', onEvent: (e) => { if (e.type === 'request_end') ends.push(e.turn); } });
+  const ticket = await booking.models.beforeRequest({ model: 'm' });
+  await assert.rejects(booking.models.afterRequest({ input: 1, output: 1, cacheRead: 0, usd: 0.1 }, ticket), /disk full/);
+  assert.equal(booking.spentUsd(), 0.1, 'counted once its first write failed, as before');
+  await booking.models.afterRequest({ input: 1, output: 1, cacheRead: 0, usd: 0.1 }, ticket);
+  assert.deepEqual((await inner.read()).filter((r) => r.kind === RUNNER_RECORDS.turn).map((r) => ({ turn: r.data.turn, usd: r.data.usd })), [{ turn: 1, usd: 0.1 }], 'written once, by the second');
+  assert.equal(booking.spentUsd(), 0.1, 'its spend counted once, never twice');
+  assert.deepEqual(ends, [1], 'its end told once, when it was written');
+});
+
+test("an afterRequest asked again with another figure counts that figure, in place of the first", async () => {
+  const inner = await memorySessionStore().open('chat:afterfigure');
+  const booking = await modelPortFor(turnFailsOnce(inner), { key: 'chat:afterfigure' });
+  const ticket = await booking.models.beforeRequest({ model: 'm' });
+  await assert.rejects(booking.models.afterRequest({ input: 0, output: 0, cacheRead: 0, usd: 0.1 }, ticket), /disk full/);
+  await booking.models.afterRequest({ input: 0, output: 0, cacheRead: 0, usd: 0.25 }, ticket);
+  assert.deepEqual((await inner.read()).filter((r) => r.kind === RUNNER_RECORDS.turn).map((r) => r.data.usd), [0.25], 'written at the figure it was asked with');
+  assert.ok(Math.abs(booking.spentUsd() - 0.25) < 1e-9, `its spend is the figure it was booked at: ${booking.spentUsd()}, not 0.25`);
+});
+
+test("an afterRequest asked again books the request as it was admitted: one admitted free stays a known $0", async () => {
+  const inner = await memorySessionStore().open('chat:afterfree');
+  const booking = await modelPortFor(turnFailsOnce(inner), { key: 'chat:afterfree', beforeRequest: async () => ({ free: true }) });
+  const ticket = await booking.models.beforeRequest({ model: 'm' });
+  await assert.rejects(booking.models.afterRequest({ input: 1, output: 1, cacheRead: 0, usd: null }, ticket), /disk full/);
+  await booking.models.afterRequest({ input: 1, output: 1, cacheRead: 0, usd: null }, ticket);
+  assert.deepEqual((await inner.read()).filter((r) => r.kind === RUNNER_RECORDS.turn).map((r) => ({ usd: r.data.usd, free: r.data.free })), [{ usd: 0, free: true }], 'free, as admitted');
+  assert.equal(booking.spentUsd(), 0, 'its spend a known $0, never unknown');
+});
+
 test('a node stopped while it books a cut request opens no session', async () => {
   const inner = memorySessionStore();
   const key = 'step:s1';

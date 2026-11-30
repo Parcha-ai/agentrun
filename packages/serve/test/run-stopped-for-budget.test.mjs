@@ -69,6 +69,15 @@ test("windDownOf: each refused call once, a wrap-up or a refusal under the cap t
   assert.deepEqual(windDownOf([refused(1, "c1", 1 + 1e-12)], 1), { refusedCalls: 1, woundDown: true }, "caps within 1e-9 are the same cap");
 });
 
+test("windDownOf: the budget a low cap is told before anything is priced (nonePriced) is no wind-down; a call refused under that cap after it still is", async () => {
+  const { windDownOf } = await import("../dist/run-view.js");
+  // AQ-54: told at the first request, nothing spent, so its leftUsd is the whole cap. Grep reads stopped_for "budget" as
+  // budget_exhausted, so a $1 MCP run that spent $0.155 reported budget_exhausted: true.
+  const told = { kind: "agentrun.cap_wrapup", id: 1, data: { words: "This run's budget is about $0.50, enough for little work: answer as soon as you can.", leftUsd: 0.5, capUsd: 0.5, nonePriced: true } };
+  assert.deepEqual(windDownOf([told, { kind: "pi.assistant", id: 2 }], 0.5), { refusedCalls: 0, woundDown: false }, "told the budget, finished under it");
+  assert.deepEqual(windDownOf([told, { kind: "agentrun.cap_refused", id: 3, data: { callId: "c1", capUsd: 0.5 } }], 0.5), { refusedCalls: 1, woundDown: true }, "a call refused under the cap after it");
+});
+
 test("a run listing kept by an earlier server, without the fields, is built again before a list shows it", { timeout: 240_000 }, async (t) => {
   const { builtOfNow, listingOverStore } = await import("../dist/store-view.js");
   const { api, store } = await serve(t, { faux: REFUSED });
