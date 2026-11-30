@@ -1507,7 +1507,7 @@ function holdNextClock(one) {
 // A park on a claim that lost the run: runner-a's park is held just before its keep writes (its clock read for the
 // keep's end), its lease lapses, and runner-b claims the run (the store's claim moves the epoch past runner-a's). Every
 // write of the keep is under runner-a's claim, so the store refuses it (Fenced): runner-a's keep writes and marks
-// nothing, and its timeline says no keep (keepRow false), as for any park that kept nothing.
+// nothing, and its timeline says no keep (keep: nothing), as for any park that kept nothing.
 test("a park on a claim that lost the run keeps nothing and marks nothing: runner-b's row, written by its own claim's park meanwhile, stays runner-b's and its resume gets the same sandbox; with no row there, none is written for runner-a", async () => {
   const key = keptKeyOf("run-1");
   const there = { live: async () => [{ ...RUNNER_A, refused: null }, { ...RUNNER_B, refused: null }] };
@@ -1537,7 +1537,7 @@ test("a park on a claim that lost the run keeps nothing and marks nothing: runne
   kept.held.release();
   assert.equal(await kept.parking, false, "runner-a's park keeps nothing");
   assert.equal(JSON.stringify(await kept.one.store.settings.get(key)), JSON.stringify(bRow), "runner-b's row untouched: pinned to runner-b, not ending");
-  assert.equal(await kept.a.keepRow(), false, "runner-a's timeline says no keep");
+  assert.equal(await kept.a.keep("approval"), "nothing", "runner-a's timeline says no keep");
   assert.deepEqual(deletes(kept.one.account), ["c1"], "runner-a's own sandbox went as at the run's end");
   const said = [];
   const resumed = await kept.one.claim(7, { hadComputer: async () => true, onConnected: (words) => void said.push(words) }, { holder: RUNNER_B }, there);
@@ -1554,7 +1554,7 @@ test("a park on a claim that lost the run keeps nothing and marks nothing: runne
   none.held.release();
   assert.equal(await none.parking, false, "runner-a's park keeps nothing");
   assert.equal(await none.one.store.settings.get(key), undefined, "no row written for runner-a");
-  assert.equal(await none.a.keepRow(), false, "runner-a's timeline says no keep");
+  assert.equal(await none.a.keep("approval"), "nothing", "runner-a's timeline says no keep");
   assert.deepEqual(deletes(none.one.account), ["c2", "c1"], "runner-b's sandbox at its release, runner-a's at its park");
 });
 
@@ -1599,13 +1599,13 @@ test("a keeper's end at its time finishes its row marked ending by another claim
   assert.equal((await readKept(over.settings, "run-1")).id, "c2", "that row stands");
 });
 
-// A keep row written ahead of the park's timeline line (keepRow), for a park that never followed (the line's commit
+// A keep row written ahead of the park's timeline line (keep), for a park that never followed (the line's commit
 // refused: a lost claim), goes at the claim's release with its machine, only while it reads as written.
 test("a keep row written for a park that never followed is taken off at the claim's release, with its machine; a row changed since is left", async () => {
   const key = keptKeyOf("run-1");
   const one = await server(SANDBOX);
   const a = await one.claim(3, {}, { holder: RUNNER_A });
-  assert.equal(await a.keepRow(), true, "the keep row written");
+  assert.equal(await a.keep("approval"), "kept-unheld", "the keep row written");
   assert.equal((await readKept(one.store.settings, "run-1"))?.id, "c1");
   await a.release();
   assert.equal(await one.store.settings.get(key), undefined, "its row taken off: no row names a machine that is gone");
@@ -1613,7 +1613,7 @@ test("a keep row written for a park that never followed is taken off at the clai
 
   const two = await server(SANDBOX);
   const b = await two.claim(3, {}, { holder: RUNNER_A });
-  assert.equal(await b.keepRow(), true);
+  assert.equal(await b.keep("approval"), "kept-unheld");
   const changed = { ...(await two.store.settings.get(key)), ending: true };
   await two.store.settings.put(key, changed);
   await b.release();
@@ -1985,12 +1985,16 @@ test("an interval that can't be written never fails the claim: it is said on the
 
 // A computer's time on the run's ledger (compute-cost.ts), priced by the operator's per-resource settings: its first
 // stretch held before its create, each stretch booked and the next held, the rest booked when it is let go. The ledger
-// here records each admit and settle; `refuse` refuses a hold (never an owed booking) in the cap's words.
-function ledgerOf({ refuse = () => false } = {}) {
+// here records each admit and settle; `refuse` refuses a hold (never an owed booking) in the cap's words. `room`: the
+// ledger's room for a step (the USD its budgets can still hold; undefined, no cap), each ask recorded; absent, the
+// ledger has none to ask.
+function ledgerOf({ refuse = () => false, room } = {}) {
   const admits = [];
   const settles = [];
   const pauses = [];
+  const rooms = [];
   const paid = {
+    ...(room ? { room: (request) => (rooms.push(request), room(request)) } : {}),
     async admit(request) {
       if (!request.owed && refuse(request)) throw Object.assign(new Error("spend_cap_reached: this run's cap of $0.01 has no room for the computer's next stretch"), { code: "spend_cap_reached", forGood: false });
       admits.push(request);
@@ -2001,7 +2005,7 @@ function ledgerOf({ refuse = () => false } = {}) {
       return usd;
     },
   };
-  return { admits, settles, pauses, ledger: { paid, pause: async (refusal) => void pauses.push(refusal) } };
+  return { admits, settles, pauses, rooms, ledger: { paid, pause: async (refusal) => void pauses.push(refusal) } };
 }
 /** $0.00001 a vCPU-second and $0.000002 a GiB-second on e2b: 2 vCPUs and 4 GiB cost $0.000028 a second, $0.0084 a stretch. */
 const PRICES = { AGENTRUN_COMPUTE_USD_PER_VCPU_SECOND_E2B: "0.00001", AGENTRUN_COMPUTE_USD_PER_GIB_SECOND_E2B: "0.000002" };
@@ -2328,4 +2332,119 @@ test("a claim not lost, or lost with no fence to say so, lets its sandbox go at 
     await holds.release();
     assert.deepEqual([deletes(one.account), ended], [["c1"], ["tools"]], "deleted, its processes ended");
   }
+});
+
+// A park's keep and the run's money (park-keep.ts): a park for money (the cap, a refusal of the cap's) keeps nothing, its
+// computer going as at the run's end with no row; any other park holds the keep's time (KEEP_MS at the computer's rate)
+// on the run's ledger first and keeps nothing where its budgets can't hold it; a run with no cap keeps it unheld, as
+// before. What a held keep ran is booked by the run's next claim, whether it takes the machine back or its keep's end
+// (its runner's timer or the janitor) deleted it first. 2 vCPUs and 4 GiB at PRICES are $0.000028 a second: a keep's
+// 600 s is $0.0168.
+const KEEP_HOLD = 0.0168;
+/** The claim's computer priced, its meter run by hand, on `ledger`. */
+const priced = (ledger) => ({ spec: SIZED, compute: { ledger, env: PRICES, every: ticker().every } });
+/** The keep holds a ledger was asked for, as [USD, by, tool, owed]. */
+const keepHolds = (admits) => admits.filter((one) => one.hold && String(one.id).includes("#kept")).map((one) => [Math.round(one.holdUsd * 1e9) / 1e9, one.chargedBy, one.tool, one.owed === true]);
+/** The kept time a ledger booked, as [tag, USD, ref]. */
+const keptBookings = (admits) => admits.filter((one) => one.owed && !one.hold && String(one.ref).includes("@kept-")).map((one) => [one.tag, Math.round(one.holdUsd * 1e9) / 1e9, one.ref]);
+const wait = () => new Promise((resolve) => setTimeout(resolve, 10));
+
+for (const cause of ["cap", "refusal"]) {
+  test(`a ${cause} park ends the computer and keeps no row: nothing held, nothing kept, its delete as at the run's end`, async () => {
+    for (const ledger of [ledgerOf({ room: () => 1 }), undefined]) {
+      const one = await server();
+      const first = await one.claim(3, ledger ? priced(ledger.ledger) : {});
+      assert.equal(await first.keep(cause), "ended-money");
+      assert.equal(await first.park(cause), false, "the park keeps nothing");
+      assert.deepEqual(deletes(one.account), ["c1"], "deleted at the park");
+      assert.equal(await readKept(one.store.settings, "run-1"), undefined, "no kept row");
+      assert.equal(one.mounts.revoked, 1, "its mount credential revoked, as at the run's end");
+      if (ledger) {
+        assert.deepEqual(ledger.rooms, [], "no room asked for a keep that is not made");
+        assert.deepEqual(keepHolds(ledger.admits), [], "nothing held for it");
+      }
+    }
+  });
+}
+
+test("an approval park whose keep's hold fits keeps the computer, its time held at the computer's rate; the resume books what the keep ran, once, and the parking claim never gives the hold back itself", async () => {
+  const one = await server();
+  const parking = ledgerOf({ room: () => 1 });
+  const first = await one.claim(3, priced(parking.ledger));
+  assert.equal(await first.keep("approval"), "kept-held");
+  assert.deepEqual(parking.rooms, [{ chargedBy: "e2b", tool: "compute" }], "the room asked of the computer's budgets");
+  assert.deepEqual(keepHolds(parking.admits), [[KEEP_HOLD, "e2b", "compute", false]], "KEEP_MS at its rate, held, never owed");
+  assert.equal(await first.park("approval"), true, "kept");
+  assert.deepEqual(deletes(one.account), [], "left running");
+  const row = await readKept(one.store.settings, "run-1");
+  assert.equal(row.heldUsd, KEEP_HOLD, "its row says the keep is held");
+  await first.release();
+  await wait();
+  const keepIds = parking.admits.filter((one) => String(one.id).includes("#kept")).map((one) => one.id);
+  assert.deepEqual(parking.settles.filter(([id]) => keepIds.includes(id)), [], "the hold stays while the run is parked: the ledger gives it back at the next claim");
+
+  one.clock.now = T0 + 240_000;
+  const resuming = ledgerOf({ room: () => 1 });
+  const resumed = await one.claim(5, { hadComputer: async () => true, ...priced(resuming.ledger) });
+  await wait();
+  assert.equal(resumed.replaced, undefined, "the same desktop");
+  // 240 s of 2 vCPUs at $0.00001 is $0.0048; of 4 GiB at $0.000002, $0.00192.
+  const ref = (tag) => `compute:e2b:c1:${tag}@kept-${T0 + KEEP_MS}`;
+  assert.deepEqual(keptBookings(resuming.admits), [["vcpu", 0.0048, ref("vcpu")], ["memory", 0.00192, ref("memory")]], "the kept time booked at the resume");
+  assert.ok(resuming.admits.filter((one) => String(one.ref).includes("@kept-")).every((one) => one.tool === "compute" && one.chargedBy === "e2b"));
+  assert.equal((await intervalsOf(one))[0].bookedMs, 240_000, "its interval says the kept time is booked");
+  await resumed.release();
+});
+
+test("an approval park whose keep's hold does not fit keeps nothing: no room for it, or a hold the ledger refuses", async () => {
+  for (const ledger of [ledgerOf({ room: () => 0.01 }), ledgerOf({ refuse: (request) => String(request.id).includes("#kept") })]) {
+    const one = await server();
+    const first = await one.claim(3, priced(ledger.ledger));
+    assert.equal(await first.keep("approval"), "ended-short");
+    assert.equal(await first.park("approval"), false, "the park keeps nothing");
+    assert.deepEqual(deletes(one.account), ["c1"], "deleted at the park");
+    assert.equal(await readKept(one.store.settings, "run-1"), undefined, "no kept row");
+    const held = ledger.admits.filter((one) => String(one.id).includes("#kept"));
+    assert.deepEqual(held.filter((one) => !ledger.settles.some(([id]) => id === one.id)), [], "no keep's hold left held");
+  }
+});
+
+test("a run with no cap keeps its computer at a park as before, unheld: nothing held, its row says no hold, and the resume books none of the kept time", async () => {
+  const one = await server();
+  const parking = ledgerOf({ room: () => undefined });
+  const first = await one.claim(3, priced(parking.ledger));
+  assert.equal(await first.keep("answer"), "kept-unheld");
+  assert.deepEqual(keepHolds(parking.admits), [], "nothing held");
+  assert.equal(await first.park("answer"), true, "kept");
+  assert.deepEqual(await readKept(one.store.settings, "run-1"), { provider: "e2b", kind: "desktop", id: "c1", name: "c1", epoch: 3, until: T0 + KEEP_MS }, "the row as before");
+  await first.release();
+  one.clock.now = T0 + 240_000;
+  const resuming = ledgerOf({ room: () => undefined });
+  const resumed = await one.claim(5, { hadComputer: async () => true, ...priced(resuming.ledger) });
+  await wait();
+  assert.equal(resumed.replaced, undefined, "the same desktop");
+  assert.deepEqual(keptBookings(resuming.admits), [], "the kept time booked by none, as before");
+  await resumed.release();
+});
+
+test("the janitor ending a held keep past its time records its end, and the run's next claim books what the keep ran up to that end", async () => {
+  const one = await server();
+  const parking = ledgerOf({ room: () => 1 });
+  const first = await one.claim(3, priced(parking.ledger));
+  assert.equal(await first.park("workflow"), true, "kept, held");
+  // The parking process is gone: its timer never fires, and a janitor ends the keep 5 minutes past its time.
+  one.clock.now = T0 + KEEP_MS + 300_000;
+  assert.deepEqual(await one.janitor(), { ended: ["c1"], failed: [] });
+  assert.equal((await intervalsOf(one))[0].endedAt, T0 + KEEP_MS + 300_000, "its end recorded");
+
+  one.clock.now = T0 + 30 * 60_000;
+  const resuming = ledgerOf({ room: () => 1 });
+  const late = await one.claim(5, { hadComputer: async () => true, ...priced(resuming.ledger) });
+  await wait();
+  assert.deepEqual(late.replaced, { kind: "desktop", folderKept: false, lapsed: true });
+  // 900 s of 2 vCPUs at $0.00001 is $0.018; of 4 GiB at $0.000002, $0.0072.
+  const ref = (tag) => `compute:e2b:c1:${tag}@kept-${T0 + KEEP_MS}`;
+  assert.deepEqual(keptBookings(resuming.admits), [["vcpu", 0.018, ref("vcpu")], ["memory", 0.0072, ref("memory")]], "booked up to the janitor's end, not the claim's time");
+  assert.equal((await intervalsOf(one)).find((row) => row.providerId === "c1").bookedMs, 900_000);
+  await late.release();
 });
