@@ -112,7 +112,7 @@ for (const runtime of ['codex', 'claude-code', 'pi']) test(`${runtime}: full aut
   await f.put(join(f.home, dir, instruction), 'Global source policy.', true);
   await f.put(join(f.project, instruction), 'Project source policy.', true);
   const skill = join(f.home, dir, 'skills', 'build');
-  await f.put(join(skill, 'SKILL.md'), (runtime === 'pi' ? '---\nname: build\ndescription: Build this project.\n---\n' : '') + 'Read refs/guide.txt and run scripts/check.sh.', true);
+  await f.put(join(skill, 'SKILL.md'), (runtime === 'pi' ? '---\nname: build\ndescription: Build this project.\n---\n' : runtime === 'codex' ? '---\nname: build-review\ndescription: Build this project.\n---\n' : '') + 'Read refs/guide.txt and run scripts/check.sh.', true);
   await f.put(join(skill, 'refs', 'guide.txt'), 'Authored reference one.');
   await f.put(join(skill, 'scripts', 'check.sh'), '#!/bin/sh\nexit 0\n', false, 0o755);
   await f.put(join(skill, 'image.bin'), Buffer.from([0, 255, 2, 128]));
@@ -123,6 +123,7 @@ for (const runtime of ['codex', 'claude-code', 'pi']) test(`${runtime}: full aut
   validateSourceSnapshot(first);
   assert.equal(first.instructions.text, 'Global source policy.\n\nProject source policy.');
   assert.ok(!first.instructions.text.includes('grader'));
+  assert.equal(first.skills[0].name, runtime === 'codex' ? 'build-review' : 'build', 'discovered folder identity may differ from the declared Codex skill name');
   const prefix = first.skills[0].path;
   assert.equal(content(first, `${prefix}/refs/guide.txt`).toString(), 'Authored reference one.');
   assert.equal(file(first, `${prefix}/scripts/check.sh`).mode, 0o755);
@@ -134,6 +135,10 @@ for (const runtime of ['codex', 'claude-code', 'pi']) test(`${runtime}: full aut
   await f.put(join(skill, 'refs', 'guide.txt'), 'Authored reference two.');
   const changed = await f.snapshot(); assert.notEqual(changed.digest, first.digest);
   assert.equal((await f.snapshot()).digest, changed.digest, 'a repeated export is a no-op');
+  f.target.skills.push('absent-skill');
+  const missing = await f.snapshot();
+  assert.equal(missing.complete, false);
+  assert.ok(missing.blockers.some(item => item.code === 'skill_missing' && item.path === 'skills/absent-skill'));
 });
 
 test('Pi setup preserves instruction precedence, model, thinking and tool selection', async t => {

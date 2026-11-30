@@ -223,3 +223,67 @@ for (const spec of ['adapter', 'cli']) test(`${spec} child preflight verifies th
     } finally { setHeld(undefined); child.close(); host.close(); await side.release(); }
   });
 });
+
+test('a refused auxiliary computer prerequisite releases its fixed placement receipt before storage dispatch', async t => {
+  const f = await fixture(t);
+  const { sourceAuxiliaryAdmitter } = await import('../dist/source-sync/auxiliary.js');
+  const { sourceIOPrefix } = await import('../dist/source-sync/io.js');
+  const { KINDS } = await import('./workspace-kinds-fixture.mjs');
+  const prior = await f.store.agents.revision('base');
+  await f.store.agents.addRevision({ agentId: 'agent', id: 'needs-key', kind: 'agentic', body: {
+    ...prior.body, computer: { kind: 'sandbox', provider: 'e2b' },
+  } });
+  const admit = sourceAuxiliaryAdmitter(f.store, { ...f.options, kinds: KINDS });
+  const request = { agentId: 'agent', runId: 'auxiliary', revisionId: 'needs-key', launch: {
+    input: { content: 'Read the reference.' }, title: 'Replay', place: { mode: 'runner' },
+    replay: { of: 'run', workflow: 'answer', digest: 'a'.repeat(64) },
+  } };
+  const disk = f.disks.get(f.runDiskId), before = disk.calls.length;
+  for (let attempt = 0; attempt < 2; attempt++) {
+    await assert.rejects(admit(request), error => error.code === 'agent_not_runnable' && /E2B_API_KEY/.test(error.message));
+    assert.equal((await f.store.settings.all({ prefix: sourceIOPrefix('agent') })).length, 0, 'a definite key refusal leaves no unresolved writer');
+    assert.equal(await f.store.runs.get('auxiliary'), undefined);
+  }
+  assert.deepEqual(disk.calls.slice(before).filter(call => ['putObject', 'createObject', 'appendObject', 'deleteObject', 'deleteObjects', 'exec'].includes(call.op)), [], 'read-only prerequisite refusal dispatches no storage mutation');
+});
+
+for (const [name, harness, build] of [['adapter', undefined, adapterRunSpecFromLaunch], ['cli', 'opencode', cliRunSpecFromLaunch]]) {
+  test(`${name} verifies staged setup before creating its repository checkout on the fresh synced computer`, async t => {
+    const { mode2Run, KEY, AGENT, RUN } = await import('./fixtures/mode2-mounted-run.mjs');
+    const { git, pullRepo } = await import('./fixtures/git-http.mjs');
+    const { mkdtemp } = await import('node:fs/promises');
+    const { tmpdir } = await import('node:os');
+    const { dirname } = await import('node:path');
+    const root = await mkdtemp(join(tmpdir(), 'source-checkout-')); t.after(() => rm(root, { recursive: true, force: true }));
+    const gh = join(root, 'gh'), named = pullRepo(gh, 'acme/widgets');
+    const body = { version: 1, scope: 'setup', complete: true,
+      source: { runtime: 'pi', machine_id: 'fixture', project: '/fixture/project', selector: { kind: 'project' } },
+      entries: [], blobs: {}, instructions: { text: '', layers: [] }, skills: [],
+      configuration: { model: null, tools: [], permissions: {}, credentials: [] }, project: { git: null }, blockers: [] };
+    const snapshot = { ...body, digest: sourceSnapshotDigest(body) };
+    const marker = JSON.stringify({ version: 1, digest: snapshot.digest, phase: 'staged', materialization: 'sync' });
+    const sourceSync = { id: 'a'.repeat(64), snapshot: snapshot.digest, project: snapshot.digest, configuration: 'b'.repeat(64) };
+    const disk = new FakeArchilDisk();
+    const run = await mode2Run(t, { harness, disk, body: { checkout: 'repository', sourceSync, skills: {} },
+      launch: { repo: 'acme/widgets', archilDisk: { diskId: 'dsk-0000000000000001', kind: 'agent' }, sourceProject: { version: 1, sourceId: sourceSync.id, baselineRevision: 'rev-1', digest: snapshot.digest, receipt: hash(marker), materialization: 'sync' } },
+      deps: { githubWeb: `file://${gh}` } });
+    await commitSourceSnapshot(archilWorkspace(disk, sourceSnapshotsKey(AGENT)), snapshot);
+    disk.files.set(`${sourceRunControlKey(AGENT, RUN)}/source-seed.json`, Buffer.from(marker));
+    run.deps.computerForClaim = async held => {
+      // The provider's sync copies the complete staged folder, including any host checkout already written.
+      for (const [key, bytes] of disk.files) if (key.startsWith(`${KEY}/`)) {
+        const target = join(run.scratch, key.slice(KEY.length + 1));
+        await mkdir(dirname(target), { recursive: true }); await writeFile(target, bytes);
+      }
+      const physical = realProcesses(fakeComputer(run.scratch, { readBack: readBackOf({ kind: 'sync' }, held.epoch) }), run.scratch);
+      return { folder: 'sync', fresh: true, computer: { kind: 'sandbox', computer: physical, check: { readBackOf, sync: true, epoch: held.epoch } }, release: async () => {} };
+    };
+    const { spec } = await run.claimNext(build);
+    assert.ok(await run.deps.store.settings.get(sourceMaterializationKey(RUN)), 'physical source verification is durably recorded');
+    assert.equal(git(join(run.scratch, 'repo'), 'rev-parse', 'HEAD'), named.base);
+    assert.ok(spec.session.system.some(line => /repository acme\/widgets is checked out in repo\//.test(line)));
+    assert.equal(disk.calls.filter(call => call.op === 'exec').length, 0, 'staged setup checkout never runs on the backing disk before verification');
+    await spec.release();
+    await assert.rejects(readFile(join(run.scratch, 'repo', '.git', 'HEAD')), { code: 'ENOENT' });
+  });
+}
