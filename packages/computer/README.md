@@ -3922,7 +3922,7 @@ pnpm --filter @parcha/agentrun-computer run build          # the TypeScript, int
 pnpm --filter @parcha/agentrun-computer run build:daemon   # dist/computerd-linux-amd64 and -arm64, and dist/computerd.json
 ```
 
-`build:daemon` builds the daemon with Go 1.24 or newer when Go is on PATH, and records the daemon source it came from in
+`build:daemon` builds the daemon with Go 1.26.11 or newer when Go is on PATH, and records the daemon source it came from in
 `dist/computerd.json`. Without Go, it takes both binaries from this version's package on npm, but only when that
 package's `computerd.json` names the same daemon source as the checkout (`scripts/daemon-source.mjs`); otherwise it
 stops and says to install Go. Each release carries the record, so a checkout of a released version needs no Go until

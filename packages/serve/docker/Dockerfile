@@ -22,6 +22,14 @@ RUN apt-get update -qq \
  && DEBIAN_FRONTEND=noninteractive apt-get install -y -qq --no-install-recommends ca-certificates curl gnupg xz-utils >/dev/null \
  && rm -rf /var/lib/apt/lists/* \
  && sh /usr/local/sbin/install-node.sh "$NODE_VERSION" "$NODE_SIGNER" "$NODE_RELEASE_KEYS" /opt/node
+# npm 11.21.3 in place of the 11.19.1 this Node ships: 11.19.1 bundles brace-expansion 5.0.9 and undici 6.28.0, each with
+# a published advisory; 11.21.3 bundles 5.0.12 and 6.29.1. The server's npm installs a harness on first use
+# (src/harness-install.ts), so it stays in the image. Its tarball is pinned by sha256 and bundles every dependency, so the
+# install fetches nothing (--offline).
+ADD --checksum=sha256:ee5fc68e724c4bdba38db9d96d9c661d4e736e4be7001ae44d2fbbaa52159514 https://registry.npmjs.org/npm/-/npm-11.21.3.tgz /tmp/npm.tgz
+RUN PATH="/opt/node/bin:$PATH" npm install --global --prefix /opt/node --offline --ignore-scripts --no-audit --no-fund /tmp/npm.tgz >/dev/null \
+ && rm /tmp/npm.tgz \
+ && [ "$(PATH="/opt/node/bin:$PATH" npm --version)" = 11.21.3 ]
 
 # The Android SDK files phoned's build reads, at the pin of packages/computer/scripts/android-sdk.mjs: the platform's
 # android.jar and core-for-system-modules.jar (platforms;android-35, r02), and d8 (build-tools;35.0.0), a jar the JDK
@@ -57,8 +65,9 @@ COPY . .
 # Go, for the computer daemon (computerd), built for both architectures after the workspace, into the computer package's
 # dist, where a computer finds it; and for agentrun-runas (packages/serve/runas), the helper that starts each run's
 # process as a uid of its own, built for this image's architecture alone into /opt/runas, which the final stage copies.
-# The toolchain stays in this stage; GOTOOLCHAIN=local fetches no other.
-COPY --from=golang:1.24.13-trixie@sha256:5835f052b784aa39f2fe9070def3568605c8bc3fcd810f10402066348b61e716 /usr/local/go /usr/local/go
+# Go 1.26.11, the version both go.mod files name, from the official image pinned by digest (a multi-arch index). The
+# toolchain stays in this stage; GOTOOLCHAIN=local fetches no other.
+COPY --from=golang:1.26.11-trixie@sha256:f9e99477a80ccd7adfb69780510b22c7249ce9169885f18aa762cd886e75e018 /usr/local/go /usr/local/go
 # A JDK 17 and the Android SDK's files (the android stage), for phoned, the phone's driver (dist/phoned.jar), which the
 # phone provider pushes to each phone: built after the daemon, the same way. Both stay in this stage.
 COPY --from=android /opt/jdk-17 /opt/jdk-17
@@ -99,6 +108,24 @@ RUN install -d /opt/adb \
       && unzip -q -j /tmp/platform-tools.zip platform-tools/adb -d /opt/adb \
       && /opt/adb/adb version | grep -q '^Version 35\.0\.2-'; \
     fi
+
+# The Docker client (the CLI alone, no daemon), for a run's Docker box: Docker's own static build of 29.10.1, its tarball
+# for each architecture pinned by sha256, and only its docker binary kept. Debian's docker-cli (26.1) was built with Go
+# 1.24, which gets no more security fixes; Docker builds this one with a supported Go (go1.27.4). Its API version
+# negotiation still reaches the Docker Engine 26 this image's compose.yaml asks of a host.
+FROM debian:trixie-slim@sha256:a72b4433de1cf7d6bae0c4cee74d0547f58601a643b3375f070c51600d63b6b2 AS docker
+ARG TARGETARCH
+ARG DOCKER_VERSION=29.10.1
+ARG DOCKER_SHA256_AMD64=061642059fa7f2ed9b2f04a327a951cff4249585cf04b2661c2a6539197c9962
+ARG DOCKER_SHA256_ARM64=a38c8a9ef6d17bce07499bfd3a3688542274769dc3b4f75c06ea2705fe65053e
+RUN case "$TARGETARCH" in amd64) a=x86_64 s="$DOCKER_SHA256_AMD64" ;; arm64) a=aarch64 s="$DOCKER_SHA256_ARM64" ;; *) echo "no Docker client for $TARGETARCH" >&2; exit 1 ;; esac \
+ && apt-get update -qq \
+ && DEBIAN_FRONTEND=noninteractive apt-get install -y -qq --no-install-recommends ca-certificates curl >/dev/null \
+ && curl -fsSL -o /tmp/docker.tgz "https://download.docker.com/linux/static/stable/$a/docker-$DOCKER_VERSION.tgz" \
+ && echo "$s  /tmp/docker.tgz" | sha256sum -c - \
+ && install -d /opt/docker \
+ && tar -xzf /tmp/docker.tgz -C /opt/docker --strip-components=1 docker/docker \
+ && /opt/docker/docker --version | grep -qF "Docker version $DOCKER_VERSION, "
 
 # ffmpeg, which records an agent's screen where its computer says record: true (src/computer-record.ts), built with only
 # what the recorder's arguments use: PNG and JPEG frames piped in (image2pipe), scaled, padded and turned into yuv420p,
@@ -156,13 +183,14 @@ RUN s=0 && while [ "$s" -lt 256 ]; do \
  && [ "$(id -G node)" = 1000 ] \
  && [ "$(id -G run-0)" = 1001 ] && [ "$(id -G run-255)" = 1256 ]
 # tini is PID 1, so the run processes the server starts are reaped and get its SIGTERM. git is for an agent's learning
-# folder, which needs 2.32 or newer; this image holds itself to 2.40 by its own choice: trixie's is 2.47. docker-cli (26.1) is the Docker client alone, no daemon:
-# with the host's Docker socket mounted (compose.yaml at the repository's root), a run's Docker box is a container beside this one.
+# folder, which needs 2.32 or newer; this image holds itself to 2.40 by its own choice: trixie's is 2.47. The Docker client
+# (the docker stage) is copied in below: with the host's Docker socket mounted (compose.yaml at the repository's root), a
+# run's Docker box is a container beside this one.
 # ca-certificates: git's HTTPS (a run's pull request checkout, runner/pr-checkout.ts) trusts nothing without them, and the
 # slim base purges them. libcap2-bin: setcap gives the run helper its capabilities below, and getcap checks them.
 # /data is the server's, and a run's process (another uid) crosses it to its own folders without listing it (0711).
 RUN apt-get update -qq \
- && DEBIAN_FRONTEND=noninteractive apt-get install -y -qq --no-install-recommends tini git ca-certificates docker-cli libcap2-bin >/dev/null \
+ && DEBIAN_FRONTEND=noninteractive apt-get install -y -qq --no-install-recommends tini git ca-certificates libcap2-bin >/dev/null \
  && rm -rf /var/lib/apt/lists/* \
  && install -d -o node -g node -m 0711 /data
 RUN v="$(git --version | cut -d' ' -f3)" && dpkg --compare-versions "$v" ge 2.40 \
@@ -198,6 +226,9 @@ RUN ln -s /opt/agentrun/packages/serve/launcher/agentrun-serve /usr/local/bin/ag
 # The phone provider's adb on PATH, on amd64 (the adb stage); the arm64 image has none.
 COPY --from=adb /opt/adb/ /usr/local/bin/
 RUN [ "$(dpkg --print-architecture)" != amd64 ] || [ "$(command -v adb)" = /usr/local/bin/adb ]
+# The Docker client on PATH (the docker stage), the one docker in the image.
+COPY --from=docker /opt/docker/docker /usr/local/bin/docker
+RUN [ "$(command -v docker)" = /usr/local/bin/docker ] && docker --version | grep -qF 'Docker version 29.10.1, '
 # The recorder's ffmpeg on PATH, with its licence files (the ffmpeg stage). The build fails unless the recorder, run on it,
 # turns PNG frames and then JPEG frames into H.264 files (docker/ffmpeg-check.mjs).
 COPY --from=ffmpeg /opt/ffmpeg/ /usr/local/
