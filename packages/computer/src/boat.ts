@@ -236,6 +236,10 @@ class BoatHost implements MachineHost {
 		// The sshd, and boat's agent (commands, snapshots, health) on 8911, which runs as `user` (docs: firewall, "What boat needs").
 		vendorAgentPorts: [22, 8911],
 		labels: { count: 20 },
+		// boat's image leaves /opt to `user` (drwxr-xr-x, owner 1000, read live), where boat installs its own tools
+		// (docs: "installed system-wide, in /usr/local and /opt"), and the daemon's path holds only when /opt is root's:
+		// no narrower path does. Its tools stay readable and runnable by every user; only their write goes to root.
+		rootOnly: ["/opt"],
 	};
 	readonly #client: Rest;
 	readonly #ssh: SshExec;
