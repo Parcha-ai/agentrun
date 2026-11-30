@@ -1,5 +1,5 @@
 ---
-packages: @parcha/agentrun-client, @parcha/agentrun-computer, @parcha/agentrun-serve
+packages: @parcha/agentrun-client, @parcha/agentrun-computer, @parcha/agentrun-harness-codex, @parcha/agentrun-kernel, @parcha/agentrun-serve
 kind: fix
 ---
 Operators can enable environment-backed per-run Composio provisioning on the full server while retaining source deployment. The API token can save only the fixed environment-key reference and per-run mode, with existing toolkit, action, price and auth-config validation. Owner-owned rows and secrets remain protected. Token-owned per-run connectors verify each supplied account belongs to its user and is active before runs or follow-ups, including after provisioning is disabled.
@@ -11,3 +11,5 @@ Saved MCP server responses include an opaque `endpoint_fingerprint` without reve
 MCP and OAuth requests honor the installed outbound proxy while retaining their checked destination IP, original TLS hostname and private-network guards. CONNECT carries a proxy-only logical hostname that AgentRun's egress proxy validates against its allowlist and complete DNS answer before dialing the exact requested IP. A failed local DNS lookup can request a bounded complete answer from the selected proxy without opening a destination connection; both sides check every address before pinned CONNECT. Proxy refusal, changed DNS, malformed replies and cancellation fail closed without redirects, direct fallback or credential forwarding.
 
 Discover and capture portable Claude Code, Codex and Pi setups through the public `deployment-source` export. Setup snapshots retain exact instructions, distinct skill identities and assets, model and reasoning settings, native policy evidence and explicit exclusions without copying application files or source credentials. Bounded POSIX file reads verify granted roots and refuse symlink escapes, concurrent changes and incomplete captures. Move refuses a destination that cannot preserve the captured reasoning setting exactly.
+
+Preserve imported Pi models, tool permissions and reasoning settings through ordinary destination preparation. Verified source-owned Codex runs retain the exact native reasoning effort, including max and ultra; ordinary hosted runs retain their existing adapter ceiling and public thinking choices. Unsupported models and reasoning settings remain explicit preparation blockers.

@@ -161,7 +161,7 @@ export interface CodexHarnessOptions {
   /** Replace Codex's own base instructions (they describe its built-in tools). */
   baseInstructions?: string;
   /** Reasoning effort per turn. Default Codex's. */
-  effort?: 'none' | 'minimal' | 'low' | 'medium' | 'high' | 'xhigh';
+  effort?: 'none' | 'minimal' | 'low' | 'medium' | 'high' | 'xhigh' | 'max' | 'ultra';
   credential?: () => Promise<string>;
   /** The Gateway's base URL. Default `gatewayUrl()`. */
   gatewayUrl?: string;

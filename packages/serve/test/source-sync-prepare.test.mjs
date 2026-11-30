@@ -29,11 +29,13 @@ function destination(overrides = {}) {
 const refused = (promise, code) => assert.rejects(promise, error => error.blockers?.some(b => b.code === code));
 
 test("prepare keeps original instructions, authored skill metadata and exact supported destination settings", async () => {
-  const s = snapshot(), before = structuredClone(s); let checked;
-  const made = await prepareSource(s, destination({ check: async revision => { checked = structuredClone(revision); return { warnings: [], stamp: { mcpPin: { fixture: "validated" } } }; } }));
+  const s = snapshot(); s.configuration.thinking = "ultra"; s.digest = sourceSnapshotDigest(s);
+  const before = structuredClone(s); let checked;
+  const made = await prepareSource(s, destination({ model: async source => ({ sourceModel: source.configuration.model, model: "openai/fixture-model", harness: "codex", thinking: source.configuration.thinking }), check: async revision => { checked = structuredClone(revision); return { warnings: [], stamp: { mcpPin: { fixture: "validated" } } }; } }));
   assert.equal(made.revision.kind, "agentic");
   assert.equal(made.revision.body.instructions, s.instructions.text);
   assert.equal(made.revision.body.model, "openai/fixture-model");
+  assert.equal(made.revision.body.thinking, "ultra");
   assert.deepEqual(made.revision.body.tools, ["read", "write", "edit", "bash", "mcp:tracker/read_issue"]);
   assert.deepEqual(made.revision.body.toolSettings, { bash: { permission: "ask" } });
   assert.deepEqual(made.revision.body.computer, { kind: "container" });

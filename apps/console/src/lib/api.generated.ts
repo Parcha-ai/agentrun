@@ -396,7 +396,7 @@ export interface components {
       fast?: string;
       strong?: string;
     };
-    thinking?: "low" | "medium" | "high" | "xhigh" | "max";
+    thinking?: "low" | "medium" | "high" | "xhigh" | "max" | "ultra";
     harness?: string;
     place?: {
       mode: "runner";
