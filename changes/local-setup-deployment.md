@@ -23,3 +23,5 @@ Immutable setup caches verify and transfer blobs with bounded concurrent I/O. Ev
 Setup-only synced computers stage file bytes and exact mode metadata without requiring storage-side execution. The first attached computer verifies the complete authored file inventory, bytes and physical modes before a claim-fenced proof permits native execution. Later claims retain their own edits without resetting the setup. Direct mounts and complete Git projects keep their verified preparation requirements.
 
 Isolated run processes ask their trusted runner to verify the private placement receipt for its captured claim. The runner checks the live claim and lease before and after verification, returning only the placement result while storage credentials remain on the host.
+
+Staged setup verification completes before repository checkout, which uses only a fresh synced computer. Read-only preparation refusals release their placement ownership before destination writes begin; uncertain dispatched writes remain held. Archil SDK transport deadlines cover response bodies, honor the caller's cancellation, and never repeat an uncertain execution request.

@@ -2640,11 +2640,9 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
   }, agentId => localSources.authorize(agentId));
   const sourceProjects = projectPlacement({ snapshots: agentId => sourceSnapshotReader(store, agentId, sourceWorkspaces),
     hold: ({ agentId }) => beginSourceIO(store, agentId, "placement"),
-    destination: async target => {
-      const materialization = await sourcePreparationMaterialization(store, target.revision, target.snapshot, target.launch,
-        { env: sourceWorkspaces.env, sealKey, kinds: claimRegistry(), ...(options.faux ? { keyTable: fauxOf().keyTable } : {}) });
-      return openRunPlacement(store, { ...target, ...(materialization ? { materialization } : {}) }, sourceWorkspaces);
-    },
+    prepare: target => sourcePreparationMaterialization(store, target.revision, target.snapshot, target.launch,
+      { env: sourceWorkspaces.env, sealKey, kinds: claimRegistry(), ...(options.faux ? { keyTable: fauxOf().keyTable } : {}) }),
+    destination: target => openRunPlacement(store, target, sourceWorkspaces),
     placeUploads: async ({ runId, launch, workspace }) => {
       const { files, bytesOf } = await uploads.heldFiles(runId, launch.files ?? []);
       await uploads.copyInto(workspace, files, bytesOf);
