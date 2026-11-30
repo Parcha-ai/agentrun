@@ -94,8 +94,11 @@ function sandboxOverArchil(disk, scratch, mounts, computer, providerAttach) {
  *  machine answers in place of `found` (a read that never answers). */
 export async function mode2Run(t, { harness, disk, learns = false, mcp, computer = true, region = ARCHIL_SETTINGS.region, body = {}, launch: given = {}, deps: more = {}, processes = false, revision = {}, env: moreEnv = {}, providerAttach }) {
   const dir = mkdtempSync(join(process.env.TMPDIR ?? tmpdir(), "runner-mode2-skills-"));
-  const server = await openSqliteStore({ dataDir: dir, role: "server" });
-  const store = await openSqliteStore({ dataDir: dir, role: "runner" });
+  // The store's clock, `skewMs` ahead of the wall clock: a test moves it past a claim's lease.
+  const time = { skewMs: 0 };
+  const now = () => Date.now() + time.skewMs;
+  const server = await openSqliteStore({ dataDir: dir, role: "server", now });
+  const store = await openSqliteStore({ dataDir: dir, role: "runner", now });
   const control = archilControlFetch({ region });
   const opened = [];
   t.after(async () => {
@@ -146,8 +149,13 @@ export async function mode2Run(t, { harness, disk, learns = false, mcp, computer
     scratch,
     /** The claim's deps, as either spec builder is given them (a run's own process's runner takes them too). */
     deps,
-    /** Claim the run (`leaseMs`: the claim's lease) and build its spec with `build`. */
-    async claimNext(build, { leaseMs = 60_000, stillHolds = () => true } = {}) {
+    /** The fake of Archil's control plane: the run's mount credentials (its token users) and the requests it saw. */
+    control,
+    /** The store's clock: `skewMs` moves it ahead of the wall clock. */
+    time,
+    /** Claim the run (`leaseMs`: the claim's lease) and build its spec with `build`. `run`: more of the claim's AdapterRun
+     *  (its signal, its runner's incarnation, its claimLost). */
+    async claimNext(build, { leaseMs = 60_000, stillHolds = () => true, run: moreRun = {} } = {}) {
       const [claim] = await store.runs.claimMany("runner-a", 1, { leaseMs });
       if (!claim) throw new Error("the run was not claimed");
       const registry = createRegistry();
@@ -155,7 +163,7 @@ export async function mode2Run(t, { harness, disk, learns = false, mcp, computer
       const harnessRun = await Harness.open(store.journal(claim), { models: () => models, registry, onReport: () => {} }, ctx);
       const entry = { harnessRun };
       opened.push(entry);
-      entry.spec = await build(launch, { redact: heldRedactor((text) => text), harness: harnessRun, registry, setModels: (given) => (models = given), phase: (words) => void said.push(words), stillHolds }, deps, claim);
+      entry.spec = await build(launch, { redact: heldRedactor((text) => text), harness: harnessRun, registry, setModels: (given) => (models = given), phase: (words) => void said.push(words), stillHolds, ...moreRun }, deps, claim);
       return { claim, spec: entry.spec };
     },
   };

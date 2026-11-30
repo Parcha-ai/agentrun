@@ -2,7 +2,9 @@
 // clock, the one that set it at claim and renew) is refused (Fenced) even while no one has taken the run and its epoch is
 // unchanged. A runner paused past its lease (a stopped process, a long GC) must never write as if it still held the run:
 // the store's statement is the only place the check and the write are one. A renew after the lease ran out is refused too:
-// the claim is gone, and its runner takes the run again at a new epoch with a fresh loop. A release after it is refused,
+// the claim is gone, and its runner takes the run again at a new epoch with a fresh loop, unless it is that runner's one
+// renew after its loss deadline fired late (renewMany's revive), which takes the claim back only while its epoch and
+// runner still hold the running run. A release after it is refused,
 // and the run is not stuck: running, its lease run out, it is claimable at once. And a write that makes the run final is
 // its release: no runner, no lease, the epoch moved on by one, so a final run never shows a holder and a later release is a
 // no-op.
@@ -104,6 +106,36 @@ test("a renew after the lease ran out is refused: the claim is gone, and only a 
   assert.ok(renewed instanceof Fenced, `renewMany answers it Fenced: ${renewed}`);
   const again = await store.claim("run-1", "runner-a", { leaseMs: 1_000 });
   assert.equal(again?.epoch, claim.epoch + 1, "taken again at a new epoch");
+});
+
+test("a late deadline's renew (renewMany revive) takes back a claim whose lease ran out while its epoch and runner still hold the running run, and nothing else", async (t) => {
+  const { store, clock } = await storeOn(t);
+  await queued(store);
+  await queued(store, "run-2");
+  const claim = await store.claim("run-1", "runner-a", { leaseMs: 1_000 });
+  clock.now += 5_000;
+  const [back] = await store.renewMany([claim], { leaseMs: 1_000, revive: true });
+  assert.ok(!(back instanceof Fenced), `the claim is renewed: ${back}`);
+  assert.deepEqual([back.epoch, back.until], [claim.epoch, clock.now + 1_000], "at its own epoch, with a lease from now");
+  const [named] = await store.renewMany([{ ...claim, runner: "runner-b" }], { leaseMs: 1_000, revive: true });
+  assert.ok(named instanceof Fenced, "another runner's name takes nothing");
+
+  // Another runner claims the run once the lease ran out again: the revive after it is refused, and that claim stands.
+  clock.now += 5_000;
+  const taken = await store.claim("run-1", "runner-b", { leaseMs: 1_000 });
+  assert.equal(taken?.epoch, claim.epoch + 1);
+  const [late] = await store.renewMany([back], { leaseMs: 1_000, revive: true });
+  assert.ok(late instanceof Fenced, "a claim the run moved past is never taken back");
+  const row = await store.runs.get("run-1");
+  assert.deepEqual([row.runner, row.epoch], ["runner-b", taken.epoch]);
+
+  // A run its claim ended (its epoch moved on) is never taken back either.
+  const ending = await store.claim("run-2", "runner-a", { leaseMs: 1_000 });
+  await store.runs.update(ending, { state: "ended" });
+  clock.now += 5_000;
+  const [ended] = await store.renewMany([ending], { leaseMs: 1_000, revive: true });
+  assert.ok(ended instanceof Fenced, "an ended run");
+  assert.equal((await store.runs.get("run-2")).state, "ended");
 });
 
 test("a release after the lease ran out is refused, and the run is not stuck: running, its lease run out, it is claimable at once", async (t) => {

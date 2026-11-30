@@ -618,8 +618,11 @@ runners by backlog, not by CPU. It gives:
 
 It names no run, agent or address. Each runner also prints metric lines in the server's log format, which a log-based
 metric counts: `runner_claimed` (`took_over=1` when it took over a run whose lease ran out), `runner_hand_back` with its
-`cause` (`drain`, `interrupted`, `end_retry`, `give_back`, or `claim_lost` with its `why`), `runner_drained` once per close
-that held a run (`ms`, `held`, `left`), and `runner_gauge` every minute (`active`, `slots`, `rss_mib`).
+`cause` (`drain`, `interrupted`, `end_retry`, `give_back`, or `claim_lost` with its `why`, and `late_ms` when its renew
+deadline passed: how late that deadline fired), `runner_claim_revived` (`late_ms`) when a deadline that fired late because
+the runner's process was held was followed by one renew that kept the claim, `runner_drained` once per close that held a
+run (`ms`, `held`, `left`), and `runner_gauge` every minute (`active`, `slots`, `rss_mib`, and `loop_delay_ms`, the
+longest its event loop was held that minute).
 
 `GET /v2/health`, with no credential like capabilities, answers `200 {status: "ok", checks: {store: "ok", disk: "ok"}}`
 when the agent store opens for a read and the data directory's disk has at least 64 MiB free (`AGENTRUN_MIN_FREE_MB`),
@@ -633,11 +636,20 @@ A run's runner renews its claim on the run every 10 s, for a claim of 30 s. A ru
 time, writes nothing more to the run, and the store refuses any write under a claim the run has moved past. On SQLite
 the runner counts a claim's 30 s from when the store granted it, not from when it asked, so a claim or renew that
 waited for a busy disk keeps the time the store gave it; the runner still stops 5 s before the store's claim runs out.
-On Postgres it counts from when it asked. A renew the store never answers in time still loses the run. Once the
+On Postgres it counts from when it asked. On SQLite a renew runs on a connection of its own, so it never waits behind
+the writes queued on the runner's. A claim's deadline that fires late (the runner's process was held: a stalled disk, a
+long pause) renews the claim once before giving it up: the renew is fenced on the claim's epoch and runner, so another
+runner that claimed the run meanwhile always wins, and the runner's own poll never claims a run it still holds. A
+commit on its way when the deadline fired, refused on the lease that ran out, is written under the claim the renew
+keeps. A renew
+the store never answers in time (on SQLite, 8 s from its call, its connection's open included) still loses the run. Once the
 claim lapses another runner claims the run and resumes it from its journal. A run's own computer doesn't survive a
 runner loss, a crash, a server stop or a park (the claim that resumes the run starts a new one, and says so on the
 timeline and, once, to the model as an "AgentRun server note"), and the agent's own computer, a persistent setting, does.
-The exception is a park's keep: a desktop, phone or sandbox a park keeps for 10 minutes comes back to the run's resume.
+The exceptions are a park's keep: a desktop, phone or sandbox a park keeps for 10 minutes comes back to the run's resume;
+and a runner taking back its own run: a claim lost while its runner goes on leaves that computer running for one minute,
+and the same runner's next claim of the run (same process) attaches it again, its files, processes and folder's mount
+(with its Archil credential) as they were.
 One that only its runner can reach (a Docker container, a machine that dials the server) brings the run back to that
 runner while it is up; a stop or cancel never waits for it, and the run's end deletes the machine. `agentrun-serve runner --check --data DIR --name N`
 (or `AGENTRUN_RUNNER_NAME=N` in place of `--name`) checks the runner's environment by name (its store, its seal key,
