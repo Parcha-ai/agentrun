@@ -57,7 +57,7 @@ export async function verifyPublicRecipeInstall(given: PublicRecipeInstall): Pro
     if (entry.isDirectory()) for (const name of await readdir(path)) await noSharedWrites(join(path, name));
   };
   await noSharedWrites(install.dir);
-  const off = await installHolds(install);
+  const off = await installHolds(install, { fresh: true });
   if (off) throw new Error(`${off.code}: The delegated public harness installation changed.`);
 }
 
@@ -80,7 +80,7 @@ export async function materializeKeyOnlyRecipeInstall(data: string, source: { re
   const release = releaseFor(loaded.recipe, install.platform);
   if (source.loaded.sha256 !== loaded.sha256 || install.platform !== archivePlatform() || !release
     || canonical(install.release) !== canonical(release) || install.binary !== join(install.dir, release.cmd)
-    || !SHA256.test(install.tree.sha256) || await installHolds(install)) throw refused();
+    || !SHA256.test(install.tree.sha256) || await installHolds(install, { fresh: true })) throw refused();
   const root = join(await realpath(data), "harness-public");
   await publicParent(root);
   const parent = join(root, `${loaded.sha256}-${install.platform}`);

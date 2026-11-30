@@ -54,6 +54,8 @@ export type AcpPackage = {
   verifyPinnedBinary(path: string, sha256: string): void;
   verifyPinnedBinaryAsync(path: string, sha256: string): Promise<void>;
   treeDigest(root: string): Promise<string>;
+  /** Present when the package supports uncached byte verification for delegated installations. */
+  treeDigestFresh?(root: string): Promise<string>;
   verifyPinnedTree(root: string, sha256: string): Promise<void>;
 };
 
