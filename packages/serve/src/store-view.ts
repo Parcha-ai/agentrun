@@ -621,7 +621,7 @@ async function storeRunIn(store: Store, runId: string, deps: ViewDeps, cut: Awai
       : undefined;
     const computers = store.computerIntervals ? await store.computerIntervals.forRun(runId) : [];
     const attempts = store.runAttempts ? await store.runAttempts.forRun(runId) : [];
-    externalPlatform = externalPlatformCost(usageLinesOf(entries as never, launch, receipts, { rows: computers, at: (deps.now ?? Date.now)() }, attempts).lines);
+    externalPlatform = externalPlatformCost(usageLinesOf(entries as never, launch, receipts, { rows: computers, at: (deps.now ?? Date.now)() }, attempts, records.entries as never).lines);
   }
   // An ended run's booking by the one rule its end stored its cost by (metrics.ts runCostOf), read in the same snapshot as
   // its state: its so-far figures beside a stored unknown (costOfView reads the figure itself from the stored column). A

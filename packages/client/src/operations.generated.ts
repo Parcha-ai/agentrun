@@ -598,6 +598,11 @@ export type Cost = {
   upper_bound?: true;
   credits_charged?: number;
   credits_held?: number;
+  model_payment?: "external_provider";
+  platform_usd?: number | null;
+  platform_billable_usd?: number | null;
+  platform_unpriced?: number;
+  platform_so_far_usd?: number;
   unknown?: "booking_unread";
   tokens?: {
     input: number;
@@ -1343,6 +1348,8 @@ export type Capabilities = {
   };
   source_deployment?: false | {
     version: 1;
+    harness_credentials?: 1;
+    harness_accounts?: 1;
     project_review?: 1;
     tool_selection?: 1;
     setup_restore?: 1;
@@ -1559,6 +1566,157 @@ export type UsageLine = {
 /** Archive the agent: hidden from the lists, kept with its history (POST /agents/{agent_id}/archive). */
 export type ArchiveAgentResponse = Record<string, unknown>;
 
+/** Explicitly authorize this imported agent to use a shared account; no credential is copied (PUT /agents/{agent_id}/source/harness-account). */
+export type BindSourceHarnessAccountBody = {
+  workspace_id: string;
+  snapshot: string;
+  revision: string;
+  expected_binding_id: string | null;
+  expected_generation: number | null;
+  request_id: string;
+  account_id: string;
+  account_generation: number;
+  accept_external_provider_billing: true;
+};
+export type BindSourceHarnessAccountResponse = {
+  project_review?: {
+    snapshot: string;
+    revision: string;
+    current_project: string;
+    receipts: Array<{
+      run_id: string;
+      entry_id: number;
+    } | {
+      run_id: string;
+      entry_id: null;
+      attempt_epoch: number;
+    }>;
+    request_id?: string;
+    version: 1;
+    can_continue: boolean;
+    last_review?: {
+      snapshot: string;
+      revision: string;
+      current_project: string;
+      receipts: Array<{
+        run_id: string;
+        entry_id: number;
+      } | {
+        run_id: string;
+        entry_id: null;
+        attempt_epoch: number;
+      }>;
+      request_id: string;
+    };
+  };
+  harness_credential?: {
+    version: 1;
+    runtime: "cursor" | "antigravity";
+    billing: "external_provider";
+    state: "missing" | "configured" | "revoked" | "requires_reentry" | "unavailable";
+    binding_id: string | null;
+    generation: number | null;
+    revision: string;
+    request_id?: string;
+    reason?: string;
+    account_id?: string;
+    account_generation?: number;
+    workspace_id?: string;
+    label?: string;
+    verification?: {
+      request_id: string;
+      state: "pending" | "passed" | "failed";
+      reason?: string;
+    };
+  };
+  tool_selection?: {
+    catalog_digest?: string;
+    snapshot: string;
+    revision: string;
+    source_tools: Array<{
+      name: string;
+      selected: boolean;
+      tools?: Array<string>;
+      available_tools?: Array<{
+        name: string;
+        description?: string;
+      }>;
+    }>;
+    added_tools: Array<string>;
+  };
+  repository?: {
+    provider: "github";
+    access: "read";
+    state: "pending" | "ready" | "needs_attention";
+    server?: string;
+    owner?: string;
+    repo?: string;
+    ref?: string;
+  };
+  project_issues?: Array<{
+    run_id: string;
+    entry_id: number;
+    status: "pending" | "conflict" | "uncertain";
+    reason?: string;
+  } | {
+    run_id: string;
+    entry_id: null;
+    attempt_epoch: number;
+    status: "pending" | "conflict" | "uncertain";
+    reason?: string;
+  }>;
+  enabled: boolean;
+  moved: boolean;
+  state: "needs_connection" | "paused" | "syncing" | "needs_attention" | "ready" | "moved" | "conflict";
+  blockers: Array<{
+    code: string;
+    message: string;
+    path?: string;
+  }>;
+  snapshot?: string;
+  scope?: "setup" | "project";
+  exclusions?: Array<{
+    kind: "native" | "tool";
+    name: string;
+  } | {
+    kind: "skill";
+    name: string;
+    source: string;
+  }>;
+  current_snapshot?: string;
+  current_project?: string;
+  connection?: {
+    connector_id: string;
+    target_id: string;
+  };
+  files?: number;
+  bytes?: number;
+  skills?: number;
+  tools?: number;
+  tool_connections?: Array<{
+    name: string;
+    requirement?: {
+      name: string;
+      transport: "http" | "stdio";
+      url?: string;
+      credentials: Array<string>;
+      selection?: {
+        dialect: "exact" | "claude";
+        allow: Array<string> | null;
+        deny: Array<string>;
+      };
+      resources?: Array<"list" | "templates" | "read">;
+    };
+    requirement_digest?: string;
+    ready: boolean;
+    selected?: string;
+    candidates: Array<{
+      name: string;
+      auth: string;
+    }>;
+  }>;
+};
+
 /** Choose optional read-only repository access separately from the source setup (POST /agents/{agent_id}/source/repository). */
 export type BindSourceRepositoryBody = {
   snapshot: string;
@@ -1605,6 +1763,26 @@ export type BindSourceRepositoryResponse = {
         attempt_epoch: number;
       }>;
       request_id: string;
+    };
+  };
+  harness_credential?: {
+    version: 1;
+    runtime: "cursor" | "antigravity";
+    billing: "external_provider";
+    state: "missing" | "configured" | "revoked" | "requires_reentry" | "unavailable";
+    binding_id: string | null;
+    generation: number | null;
+    revision: string;
+    request_id?: string;
+    reason?: string;
+    account_id?: string;
+    account_generation?: number;
+    workspace_id?: string;
+    label?: string;
+    verification?: {
+      request_id: string;
+      state: "pending" | "passed" | "failed";
+      reason?: string;
     };
   };
   tool_selection?: {
@@ -1735,6 +1913,26 @@ export type BindSourceToolResponse = {
         attempt_epoch: number;
       }>;
       request_id: string;
+    };
+  };
+  harness_credential?: {
+    version: 1;
+    runtime: "cursor" | "antigravity";
+    billing: "external_provider";
+    state: "missing" | "configured" | "revoked" | "requires_reentry" | "unavailable";
+    binding_id: string | null;
+    generation: number | null;
+    revision: string;
+    request_id?: string;
+    reason?: string;
+    account_id?: string;
+    account_generation?: number;
+    workspace_id?: string;
+    label?: string;
+    verification?: {
+      request_id: string;
+      state: "pending" | "passed" | "failed";
+      reason?: string;
     };
   };
   tool_selection?: {
@@ -2060,6 +2258,186 @@ export type GetNativeResponse = {
   } | null;
 };
 
+/** Read nonsecret account generation, authorized agents and active-run impact (GET /native-provider/accounts/{account_id}). */
+export interface GetNativeProviderAccountParams {
+  workspace_id: string;
+}
+export type GetNativeProviderAccountResponse = {
+  version: 1;
+  account_id: string;
+  workspace_id: string;
+  runtime: "cursor" | "antigravity";
+  label: string;
+  billing: "external_provider";
+  generation: number;
+  request_id: string;
+  state: "configured" | "revoked" | "requires_reentry";
+  reason?: string;
+  installation_fingerprint?: string;
+  verifications: Array<{
+    account_id: string;
+    workspace_id: string;
+    generation: number;
+    runtime: "cursor" | "antigravity";
+    installation_fingerprint: string;
+    model: string;
+    request_id: string;
+    state: "pending" | "passed" | "failed";
+    reason?: "verification_failed" | "verification_interrupted" | "credential_changed";
+  }>;
+  bindings: Array<{
+    agent_id: string;
+    binding_id: string;
+    generation: number;
+    revoked: boolean;
+  }>;
+  active_runs: Array<{
+    run_id: string;
+    agent_id: string;
+    status: string;
+  }>;
+};
+
+/** Read agent-scoped native provider credential metadata through the delegated host (GET /agents/{agent_id}/source/harness-credential). */
+export type GetSourceHarnessCredentialResponse = {
+  project_review?: {
+    snapshot: string;
+    revision: string;
+    current_project: string;
+    receipts: Array<{
+      run_id: string;
+      entry_id: number;
+    } | {
+      run_id: string;
+      entry_id: null;
+      attempt_epoch: number;
+    }>;
+    request_id?: string;
+    version: 1;
+    can_continue: boolean;
+    last_review?: {
+      snapshot: string;
+      revision: string;
+      current_project: string;
+      receipts: Array<{
+        run_id: string;
+        entry_id: number;
+      } | {
+        run_id: string;
+        entry_id: null;
+        attempt_epoch: number;
+      }>;
+      request_id: string;
+    };
+  };
+  harness_credential?: {
+    version: 1;
+    runtime: "cursor" | "antigravity";
+    billing: "external_provider";
+    state: "missing" | "configured" | "revoked" | "requires_reentry" | "unavailable";
+    binding_id: string | null;
+    generation: number | null;
+    revision: string;
+    request_id?: string;
+    reason?: string;
+    account_id?: string;
+    account_generation?: number;
+    workspace_id?: string;
+    label?: string;
+    verification?: {
+      request_id: string;
+      state: "pending" | "passed" | "failed";
+      reason?: string;
+    };
+  };
+  tool_selection?: {
+    catalog_digest?: string;
+    snapshot: string;
+    revision: string;
+    source_tools: Array<{
+      name: string;
+      selected: boolean;
+      tools?: Array<string>;
+      available_tools?: Array<{
+        name: string;
+        description?: string;
+      }>;
+    }>;
+    added_tools: Array<string>;
+  };
+  repository?: {
+    provider: "github";
+    access: "read";
+    state: "pending" | "ready" | "needs_attention";
+    server?: string;
+    owner?: string;
+    repo?: string;
+    ref?: string;
+  };
+  project_issues?: Array<{
+    run_id: string;
+    entry_id: number;
+    status: "pending" | "conflict" | "uncertain";
+    reason?: string;
+  } | {
+    run_id: string;
+    entry_id: null;
+    attempt_epoch: number;
+    status: "pending" | "conflict" | "uncertain";
+    reason?: string;
+  }>;
+  enabled: boolean;
+  moved: boolean;
+  state: "needs_connection" | "paused" | "syncing" | "needs_attention" | "ready" | "moved" | "conflict";
+  blockers: Array<{
+    code: string;
+    message: string;
+    path?: string;
+  }>;
+  snapshot?: string;
+  scope?: "setup" | "project";
+  exclusions?: Array<{
+    kind: "native" | "tool";
+    name: string;
+  } | {
+    kind: "skill";
+    name: string;
+    source: string;
+  }>;
+  current_snapshot?: string;
+  current_project?: string;
+  connection?: {
+    connector_id: string;
+    target_id: string;
+  };
+  files?: number;
+  bytes?: number;
+  skills?: number;
+  tools?: number;
+  tool_connections?: Array<{
+    name: string;
+    requirement?: {
+      name: string;
+      transport: "http" | "stdio";
+      url?: string;
+      credentials: Array<string>;
+      selection?: {
+        dialect: "exact" | "claude";
+        allow: Array<string> | null;
+        deny: Array<string>;
+      };
+      resources?: Array<"list" | "templates" | "read">;
+    };
+    requirement_digest?: string;
+    ready: boolean;
+    selected?: string;
+    candidates: Array<{
+      name: string;
+      auth: string;
+    }>;
+  }>;
+};
+
 /** Read source sync and managed Move readiness (GET /agents/{agent_id}/source). */
 export type GetSourceSyncResponse = {
   project_review?: {
@@ -2090,6 +2468,26 @@ export type GetSourceSyncResponse = {
         attempt_epoch: number;
       }>;
       request_id: string;
+    };
+  };
+  harness_credential?: {
+    version: 1;
+    runtime: "cursor" | "antigravity";
+    billing: "external_provider";
+    state: "missing" | "configured" | "revoked" | "requires_reentry" | "unavailable";
+    binding_id: string | null;
+    generation: number | null;
+    revision: string;
+    request_id?: string;
+    reason?: string;
+    account_id?: string;
+    account_generation?: number;
+    workspace_id?: string;
+    label?: string;
+    verification?: {
+      request_id: string;
+      state: "pending" | "passed" | "failed";
+      reason?: string;
     };
   };
   tool_selection?: {
@@ -2500,6 +2898,48 @@ export type ListLearningPromotionsResponse = {
   }>;
 };
 
+/** List shared native provider accounts in one explicit workspace through the delegated host only (GET /native-provider/accounts). */
+export interface ListNativeProviderAccountsParams {
+  workspace_id: string;
+}
+export type ListNativeProviderAccountsResponse = {
+  accounts: Array<{
+    version: 1;
+    account_id: string;
+    workspace_id: string;
+    runtime: "cursor" | "antigravity";
+    label: string;
+    billing: "external_provider";
+    generation: number;
+    request_id: string;
+    state: "configured" | "revoked" | "requires_reentry";
+    reason?: string;
+    installation_fingerprint?: string;
+    verifications: Array<{
+      account_id: string;
+      workspace_id: string;
+      generation: number;
+      runtime: "cursor" | "antigravity";
+      installation_fingerprint: string;
+      model: string;
+      request_id: string;
+      state: "pending" | "passed" | "failed";
+      reason?: "verification_failed" | "verification_interrupted" | "credential_changed";
+    }>;
+    bindings: Array<{
+      agent_id: string;
+      binding_id: string;
+      generation: number;
+      revoked: boolean;
+    }>;
+    active_runs: Array<{
+      run_id: string;
+      agent_id: string;
+      status: string;
+    }>;
+  }>;
+};
+
 /** Move the same agent to server-managed execution from its complete synchronized setup (POST /agents/{agent_id}/source/move). */
 export type MoveSourceAgentBody = {
   snapshot?: string;
@@ -2535,6 +2975,26 @@ export type MoveSourceAgentResponse = {
           attempt_epoch: number;
         }>;
         request_id: string;
+      };
+    };
+    harness_credential?: {
+      version: 1;
+      runtime: "cursor" | "antigravity";
+      billing: "external_provider";
+      state: "missing" | "configured" | "revoked" | "requires_reentry" | "unavailable";
+      binding_id: string | null;
+      generation: number | null;
+      revision: string;
+      request_id?: string;
+      reason?: string;
+      account_id?: string;
+      account_generation?: number;
+      workspace_id?: string;
+      label?: string;
+      verification?: {
+        request_id: string;
+        state: "pending" | "passed" | "failed";
+        reason?: string;
       };
     };
     tool_selection?: {
@@ -2685,6 +3145,26 @@ export type ResolveSourceSyncResponse = {
           attempt_epoch: number;
         }>;
         request_id: string;
+      };
+    };
+    harness_credential?: {
+      version: 1;
+      runtime: "cursor" | "antigravity";
+      billing: "external_provider";
+      state: "missing" | "configured" | "revoked" | "requires_reentry" | "unavailable";
+      binding_id: string | null;
+      generation: number | null;
+      revision: string;
+      request_id?: string;
+      reason?: string;
+      account_id?: string;
+      account_generation?: number;
+      workspace_id?: string;
+      label?: string;
+      verification?: {
+        request_id: string;
+        state: "pending" | "passed" | "failed";
+        reason?: string;
       };
     };
     tool_selection?: {
@@ -2841,6 +3321,216 @@ export type ReviewSourceProjectResponse = {
       request_id: string;
     };
   };
+  harness_credential?: {
+    version: 1;
+    runtime: "cursor" | "antigravity";
+    billing: "external_provider";
+    state: "missing" | "configured" | "revoked" | "requires_reentry" | "unavailable";
+    binding_id: string | null;
+    generation: number | null;
+    revision: string;
+    request_id?: string;
+    reason?: string;
+    account_id?: string;
+    account_generation?: number;
+    workspace_id?: string;
+    label?: string;
+    verification?: {
+      request_id: string;
+      state: "pending" | "passed" | "failed";
+      reason?: string;
+    };
+  };
+  tool_selection?: {
+    catalog_digest?: string;
+    snapshot: string;
+    revision: string;
+    source_tools: Array<{
+      name: string;
+      selected: boolean;
+      tools?: Array<string>;
+      available_tools?: Array<{
+        name: string;
+        description?: string;
+      }>;
+    }>;
+    added_tools: Array<string>;
+  };
+  repository?: {
+    provider: "github";
+    access: "read";
+    state: "pending" | "ready" | "needs_attention";
+    server?: string;
+    owner?: string;
+    repo?: string;
+    ref?: string;
+  };
+  project_issues?: Array<{
+    run_id: string;
+    entry_id: number;
+    status: "pending" | "conflict" | "uncertain";
+    reason?: string;
+  } | {
+    run_id: string;
+    entry_id: null;
+    attempt_epoch: number;
+    status: "pending" | "conflict" | "uncertain";
+    reason?: string;
+  }>;
+  enabled: boolean;
+  moved: boolean;
+  state: "needs_connection" | "paused" | "syncing" | "needs_attention" | "ready" | "moved" | "conflict";
+  blockers: Array<{
+    code: string;
+    message: string;
+    path?: string;
+  }>;
+  snapshot?: string;
+  scope?: "setup" | "project";
+  exclusions?: Array<{
+    kind: "native" | "tool";
+    name: string;
+  } | {
+    kind: "skill";
+    name: string;
+    source: string;
+  }>;
+  current_snapshot?: string;
+  current_project?: string;
+  connection?: {
+    connector_id: string;
+    target_id: string;
+  };
+  files?: number;
+  bytes?: number;
+  skills?: number;
+  tools?: number;
+  tool_connections?: Array<{
+    name: string;
+    requirement?: {
+      name: string;
+      transport: "http" | "stdio";
+      url?: string;
+      credentials: Array<string>;
+      selection?: {
+        dialect: "exact" | "claude";
+        allow: Array<string> | null;
+        deny: Array<string>;
+      };
+      resources?: Array<"list" | "templates" | "read">;
+    };
+    requirement_digest?: string;
+    ready: boolean;
+    selected?: string;
+    candidates: Array<{
+      name: string;
+      auth: string;
+    }>;
+  }>;
+};
+
+/** Revoke one shared account generation and fence its grants while retaining encrypted audit custody (DELETE /native-provider/accounts/{account_id}). */
+export type RevokeNativeProviderAccountBody = {
+  workspace_id: string;
+  runtime: "cursor" | "antigravity";
+  expected_generation: number | null;
+  request_id: string;
+};
+export type RevokeNativeProviderAccountResponse = {
+  version: 1;
+  account_id: string;
+  workspace_id: string;
+  runtime: "cursor" | "antigravity";
+  label: string;
+  billing: "external_provider";
+  generation: number;
+  request_id: string;
+  state: "configured" | "revoked" | "requires_reentry";
+  reason?: string;
+  installation_fingerprint?: string;
+  verifications: Array<{
+    account_id: string;
+    workspace_id: string;
+    generation: number;
+    runtime: "cursor" | "antigravity";
+    installation_fingerprint: string;
+    model: string;
+    request_id: string;
+    state: "pending" | "passed" | "failed";
+    reason?: "verification_failed" | "verification_interrupted" | "credential_changed";
+  }>;
+  bindings: Array<{
+    agent_id: string;
+    binding_id: string;
+    generation: number;
+    revoked: boolean;
+  }>;
+  active_runs: Array<{
+    run_id: string;
+    agent_id: string;
+    status: string;
+  }>;
+};
+
+/** Revoke this agent credential generation without removing its audit metadata (DELETE /agents/{agent_id}/source/harness-credential). */
+export type RevokeSourceHarnessCredentialBody = {
+  snapshot: string;
+  revision: string;
+  expected_binding_id: string | null;
+  expected_generation: number | null;
+  request_id: string;
+};
+export type RevokeSourceHarnessCredentialResponse = {
+  project_review?: {
+    snapshot: string;
+    revision: string;
+    current_project: string;
+    receipts: Array<{
+      run_id: string;
+      entry_id: number;
+    } | {
+      run_id: string;
+      entry_id: null;
+      attempt_epoch: number;
+    }>;
+    request_id?: string;
+    version: 1;
+    can_continue: boolean;
+    last_review?: {
+      snapshot: string;
+      revision: string;
+      current_project: string;
+      receipts: Array<{
+        run_id: string;
+        entry_id: number;
+      } | {
+        run_id: string;
+        entry_id: null;
+        attempt_epoch: number;
+      }>;
+      request_id: string;
+    };
+  };
+  harness_credential?: {
+    version: 1;
+    runtime: "cursor" | "antigravity";
+    billing: "external_provider";
+    state: "missing" | "configured" | "revoked" | "requires_reentry" | "unavailable";
+    binding_id: string | null;
+    generation: number | null;
+    revision: string;
+    request_id?: string;
+    reason?: string;
+    account_id?: string;
+    account_generation?: number;
+    workspace_id?: string;
+    label?: string;
+    verification?: {
+      request_id: string;
+      state: "pending" | "passed" | "failed";
+      reason?: string;
+    };
+  };
   tool_selection?: {
     catalog_digest?: string;
     snapshot: string;
@@ -2939,6 +3629,201 @@ export interface ListRunsParams {
 }
 export type ListRunsResponse = RunList;
 
+/** Create or rotate one sealed shared account generation without granting agents or calling a model (PUT /native-provider/accounts/{account_id}). */
+export type SetNativeProviderAccountBody = {
+  workspace_id: string;
+  runtime: "cursor" | "antigravity";
+  expected_generation: number | null;
+  request_id: string;
+  label: string;
+  key: string;
+  accept_external_provider_billing: true;
+};
+export type SetNativeProviderAccountResponse = {
+  version: 1;
+  account_id: string;
+  workspace_id: string;
+  runtime: "cursor" | "antigravity";
+  label: string;
+  billing: "external_provider";
+  generation: number;
+  request_id: string;
+  state: "configured" | "revoked" | "requires_reentry";
+  reason?: string;
+  installation_fingerprint?: string;
+  verifications: Array<{
+    account_id: string;
+    workspace_id: string;
+    generation: number;
+    runtime: "cursor" | "antigravity";
+    installation_fingerprint: string;
+    model: string;
+    request_id: string;
+    state: "pending" | "passed" | "failed";
+    reason?: "verification_failed" | "verification_interrupted" | "credential_changed";
+  }>;
+  bindings: Array<{
+    agent_id: string;
+    binding_id: string;
+    generation: number;
+    revoked: boolean;
+  }>;
+  active_runs: Array<{
+    run_id: string;
+    agent_id: string;
+    status: string;
+  }>;
+};
+
+/** Save a write-only native key with separate provider billing consent; does not verify or run the model (PUT /agents/{agent_id}/source/harness-credential). */
+export type SetSourceHarnessCredentialBody = {
+  snapshot: string;
+  revision: string;
+  expected_binding_id: string | null;
+  expected_generation: number | null;
+  request_id: string;
+  key: string;
+  accept_external_provider_billing: true;
+};
+export type SetSourceHarnessCredentialResponse = {
+  project_review?: {
+    snapshot: string;
+    revision: string;
+    current_project: string;
+    receipts: Array<{
+      run_id: string;
+      entry_id: number;
+    } | {
+      run_id: string;
+      entry_id: null;
+      attempt_epoch: number;
+    }>;
+    request_id?: string;
+    version: 1;
+    can_continue: boolean;
+    last_review?: {
+      snapshot: string;
+      revision: string;
+      current_project: string;
+      receipts: Array<{
+        run_id: string;
+        entry_id: number;
+      } | {
+        run_id: string;
+        entry_id: null;
+        attempt_epoch: number;
+      }>;
+      request_id: string;
+    };
+  };
+  harness_credential?: {
+    version: 1;
+    runtime: "cursor" | "antigravity";
+    billing: "external_provider";
+    state: "missing" | "configured" | "revoked" | "requires_reentry" | "unavailable";
+    binding_id: string | null;
+    generation: number | null;
+    revision: string;
+    request_id?: string;
+    reason?: string;
+    account_id?: string;
+    account_generation?: number;
+    workspace_id?: string;
+    label?: string;
+    verification?: {
+      request_id: string;
+      state: "pending" | "passed" | "failed";
+      reason?: string;
+    };
+  };
+  tool_selection?: {
+    catalog_digest?: string;
+    snapshot: string;
+    revision: string;
+    source_tools: Array<{
+      name: string;
+      selected: boolean;
+      tools?: Array<string>;
+      available_tools?: Array<{
+        name: string;
+        description?: string;
+      }>;
+    }>;
+    added_tools: Array<string>;
+  };
+  repository?: {
+    provider: "github";
+    access: "read";
+    state: "pending" | "ready" | "needs_attention";
+    server?: string;
+    owner?: string;
+    repo?: string;
+    ref?: string;
+  };
+  project_issues?: Array<{
+    run_id: string;
+    entry_id: number;
+    status: "pending" | "conflict" | "uncertain";
+    reason?: string;
+  } | {
+    run_id: string;
+    entry_id: null;
+    attempt_epoch: number;
+    status: "pending" | "conflict" | "uncertain";
+    reason?: string;
+  }>;
+  enabled: boolean;
+  moved: boolean;
+  state: "needs_connection" | "paused" | "syncing" | "needs_attention" | "ready" | "moved" | "conflict";
+  blockers: Array<{
+    code: string;
+    message: string;
+    path?: string;
+  }>;
+  snapshot?: string;
+  scope?: "setup" | "project";
+  exclusions?: Array<{
+    kind: "native" | "tool";
+    name: string;
+  } | {
+    kind: "skill";
+    name: string;
+    source: string;
+  }>;
+  current_snapshot?: string;
+  current_project?: string;
+  connection?: {
+    connector_id: string;
+    target_id: string;
+  };
+  files?: number;
+  bytes?: number;
+  skills?: number;
+  tools?: number;
+  tool_connections?: Array<{
+    name: string;
+    requirement?: {
+      name: string;
+      transport: "http" | "stdio";
+      url?: string;
+      credentials: Array<string>;
+      selection?: {
+        dialect: "exact" | "claude";
+        allow: Array<string> | null;
+        deny: Array<string>;
+      };
+      resources?: Array<"list" | "templates" | "read">;
+    };
+    requirement_digest?: string;
+    ready: boolean;
+    selected?: string;
+    candidates: Array<{
+      name: string;
+      auth: string;
+    }>;
+  }>;
+};
+
 /** Enable or pause this agent’s source sync (PATCH /agents/{agent_id}/source). */
 export type SetSourceSyncBody = {
   enabled: boolean;
@@ -2972,6 +3857,26 @@ export type SetSourceSyncResponse = {
         attempt_epoch: number;
       }>;
       request_id: string;
+    };
+  };
+  harness_credential?: {
+    version: 1;
+    runtime: "cursor" | "antigravity";
+    billing: "external_provider";
+    state: "missing" | "configured" | "revoked" | "requires_reentry" | "unavailable";
+    binding_id: string | null;
+    generation: number | null;
+    revision: string;
+    request_id?: string;
+    reason?: string;
+    account_id?: string;
+    account_generation?: number;
+    workspace_id?: string;
+    label?: string;
+    verification?: {
+      request_id: string;
+      state: "pending" | "passed" | "failed";
+      reason?: string;
     };
   };
   tool_selection?: {
@@ -3105,6 +4010,26 @@ export type SetSourceToolSelectionResponse = {
       request_id: string;
     };
   };
+  harness_credential?: {
+    version: 1;
+    runtime: "cursor" | "antigravity";
+    billing: "external_provider";
+    state: "missing" | "configured" | "revoked" | "requires_reentry" | "unavailable";
+    binding_id: string | null;
+    generation: number | null;
+    revision: string;
+    request_id?: string;
+    reason?: string;
+    account_id?: string;
+    account_generation?: number;
+    workspace_id?: string;
+    label?: string;
+    verification?: {
+      request_id: string;
+      state: "pending" | "passed" | "failed";
+      reason?: string;
+    };
+  };
   tool_selection?: {
     catalog_digest?: string;
     snapshot: string;
@@ -3196,6 +4121,154 @@ export type SetSourceToolSelectionResponse = {
 /** Show the archived agent in the lists again (POST /agents/{agent_id}/unarchive). */
 export type UnarchiveAgentResponse = Record<string, unknown>;
 
+/** Revoke only this agent authorization, retaining the shared account and other explicit grants (DELETE /agents/{agent_id}/source/harness-account). */
+export type UnbindSourceHarnessAccountBody = {
+  workspace_id: string;
+  snapshot: string;
+  revision: string;
+  expected_binding_id: string | null;
+  expected_generation: number | null;
+  request_id: string;
+};
+export type UnbindSourceHarnessAccountResponse = {
+  project_review?: {
+    snapshot: string;
+    revision: string;
+    current_project: string;
+    receipts: Array<{
+      run_id: string;
+      entry_id: number;
+    } | {
+      run_id: string;
+      entry_id: null;
+      attempt_epoch: number;
+    }>;
+    request_id?: string;
+    version: 1;
+    can_continue: boolean;
+    last_review?: {
+      snapshot: string;
+      revision: string;
+      current_project: string;
+      receipts: Array<{
+        run_id: string;
+        entry_id: number;
+      } | {
+        run_id: string;
+        entry_id: null;
+        attempt_epoch: number;
+      }>;
+      request_id: string;
+    };
+  };
+  harness_credential?: {
+    version: 1;
+    runtime: "cursor" | "antigravity";
+    billing: "external_provider";
+    state: "missing" | "configured" | "revoked" | "requires_reentry" | "unavailable";
+    binding_id: string | null;
+    generation: number | null;
+    revision: string;
+    request_id?: string;
+    reason?: string;
+    account_id?: string;
+    account_generation?: number;
+    workspace_id?: string;
+    label?: string;
+    verification?: {
+      request_id: string;
+      state: "pending" | "passed" | "failed";
+      reason?: string;
+    };
+  };
+  tool_selection?: {
+    catalog_digest?: string;
+    snapshot: string;
+    revision: string;
+    source_tools: Array<{
+      name: string;
+      selected: boolean;
+      tools?: Array<string>;
+      available_tools?: Array<{
+        name: string;
+        description?: string;
+      }>;
+    }>;
+    added_tools: Array<string>;
+  };
+  repository?: {
+    provider: "github";
+    access: "read";
+    state: "pending" | "ready" | "needs_attention";
+    server?: string;
+    owner?: string;
+    repo?: string;
+    ref?: string;
+  };
+  project_issues?: Array<{
+    run_id: string;
+    entry_id: number;
+    status: "pending" | "conflict" | "uncertain";
+    reason?: string;
+  } | {
+    run_id: string;
+    entry_id: null;
+    attempt_epoch: number;
+    status: "pending" | "conflict" | "uncertain";
+    reason?: string;
+  }>;
+  enabled: boolean;
+  moved: boolean;
+  state: "needs_connection" | "paused" | "syncing" | "needs_attention" | "ready" | "moved" | "conflict";
+  blockers: Array<{
+    code: string;
+    message: string;
+    path?: string;
+  }>;
+  snapshot?: string;
+  scope?: "setup" | "project";
+  exclusions?: Array<{
+    kind: "native" | "tool";
+    name: string;
+  } | {
+    kind: "skill";
+    name: string;
+    source: string;
+  }>;
+  current_snapshot?: string;
+  current_project?: string;
+  connection?: {
+    connector_id: string;
+    target_id: string;
+  };
+  files?: number;
+  bytes?: number;
+  skills?: number;
+  tools?: number;
+  tool_connections?: Array<{
+    name: string;
+    requirement?: {
+      name: string;
+      transport: "http" | "stdio";
+      url?: string;
+      credentials: Array<string>;
+      selection?: {
+        dialect: "exact" | "claude";
+        allow: Array<string> | null;
+        deny: Array<string>;
+      };
+      resources?: Array<"list" | "templates" | "read">;
+    };
+    requirement_digest?: string;
+    ready: boolean;
+    selected?: string;
+    candidates: Array<{
+      name: string;
+      auth: string;
+    }>;
+  }>;
+};
+
 /** Replace the agent's definition (PUT /agents/{agent_id}/definition). */
 export type UpdateDefinitionBody = DefinitionInput | AgentCreate;
 export interface UpdateDefinitionParams {
@@ -3248,6 +4321,203 @@ export type VerifyNativeResponse = {
       target_id: string;
     };
   };
+};
+
+/** Explicitly check an authorized agent native model on this account generation; may incur provider charges and never replays automatically (POST /native-provider/accounts/{account_id}/verify). */
+export type VerifyNativeProviderAccountBody = {
+  workspace_id: string;
+  expected_generation: number;
+  request_id: string;
+  agent_id: string;
+  snapshot: string;
+  revision: string;
+  expected_binding_id: string;
+  expected_binding_generation: number;
+  model: string;
+  accept_external_provider_billing: true;
+};
+export type VerifyNativeProviderAccountResponse = {
+  version: 1;
+  account_id: string;
+  workspace_id: string;
+  runtime: "cursor" | "antigravity";
+  label: string;
+  billing: "external_provider";
+  generation: number;
+  request_id: string;
+  state: "configured" | "revoked" | "requires_reentry";
+  reason?: string;
+  installation_fingerprint?: string;
+  verifications: Array<{
+    account_id: string;
+    workspace_id: string;
+    generation: number;
+    runtime: "cursor" | "antigravity";
+    installation_fingerprint: string;
+    model: string;
+    request_id: string;
+    state: "pending" | "passed" | "failed";
+    reason?: "verification_failed" | "verification_interrupted" | "credential_changed";
+  }>;
+  bindings: Array<{
+    agent_id: string;
+    binding_id: string;
+    generation: number;
+    revoked: boolean;
+  }>;
+  active_runs: Array<{
+    run_id: string;
+    agent_id: string;
+    status: string;
+  }>;
+};
+
+/** Explicitly verify one saved Antigravity credential generation on its selected model; may incur provider charges and is never automatically retried (POST /agents/{agent_id}/source/harness-credential/verify). */
+export type VerifySourceHarnessCredentialBody = {
+  snapshot: string;
+  revision: string;
+  expected_binding_id: string | null;
+  expected_generation: number | null;
+  request_id: string;
+  accept_external_provider_billing: true;
+};
+export type VerifySourceHarnessCredentialResponse = {
+  project_review?: {
+    snapshot: string;
+    revision: string;
+    current_project: string;
+    receipts: Array<{
+      run_id: string;
+      entry_id: number;
+    } | {
+      run_id: string;
+      entry_id: null;
+      attempt_epoch: number;
+    }>;
+    request_id?: string;
+    version: 1;
+    can_continue: boolean;
+    last_review?: {
+      snapshot: string;
+      revision: string;
+      current_project: string;
+      receipts: Array<{
+        run_id: string;
+        entry_id: number;
+      } | {
+        run_id: string;
+        entry_id: null;
+        attempt_epoch: number;
+      }>;
+      request_id: string;
+    };
+  };
+  harness_credential?: {
+    version: 1;
+    runtime: "cursor" | "antigravity";
+    billing: "external_provider";
+    state: "missing" | "configured" | "revoked" | "requires_reentry" | "unavailable";
+    binding_id: string | null;
+    generation: number | null;
+    revision: string;
+    request_id?: string;
+    reason?: string;
+    account_id?: string;
+    account_generation?: number;
+    workspace_id?: string;
+    label?: string;
+    verification?: {
+      request_id: string;
+      state: "pending" | "passed" | "failed";
+      reason?: string;
+    };
+  };
+  tool_selection?: {
+    catalog_digest?: string;
+    snapshot: string;
+    revision: string;
+    source_tools: Array<{
+      name: string;
+      selected: boolean;
+      tools?: Array<string>;
+      available_tools?: Array<{
+        name: string;
+        description?: string;
+      }>;
+    }>;
+    added_tools: Array<string>;
+  };
+  repository?: {
+    provider: "github";
+    access: "read";
+    state: "pending" | "ready" | "needs_attention";
+    server?: string;
+    owner?: string;
+    repo?: string;
+    ref?: string;
+  };
+  project_issues?: Array<{
+    run_id: string;
+    entry_id: number;
+    status: "pending" | "conflict" | "uncertain";
+    reason?: string;
+  } | {
+    run_id: string;
+    entry_id: null;
+    attempt_epoch: number;
+    status: "pending" | "conflict" | "uncertain";
+    reason?: string;
+  }>;
+  enabled: boolean;
+  moved: boolean;
+  state: "needs_connection" | "paused" | "syncing" | "needs_attention" | "ready" | "moved" | "conflict";
+  blockers: Array<{
+    code: string;
+    message: string;
+    path?: string;
+  }>;
+  snapshot?: string;
+  scope?: "setup" | "project";
+  exclusions?: Array<{
+    kind: "native" | "tool";
+    name: string;
+  } | {
+    kind: "skill";
+    name: string;
+    source: string;
+  }>;
+  current_snapshot?: string;
+  current_project?: string;
+  connection?: {
+    connector_id: string;
+    target_id: string;
+  };
+  files?: number;
+  bytes?: number;
+  skills?: number;
+  tools?: number;
+  tool_connections?: Array<{
+    name: string;
+    requirement?: {
+      name: string;
+      transport: "http" | "stdio";
+      url?: string;
+      credentials: Array<string>;
+      selection?: {
+        dialect: "exact" | "claude";
+        allow: Array<string> | null;
+        deny: Array<string>;
+      };
+      resources?: Array<"list" | "templates" | "read">;
+    };
+    requirement_digest?: string;
+    ready: boolean;
+    selected?: string;
+    candidates: Array<{
+      name: string;
+      auth: string;
+    }>;
+  }>;
 };
 
 /** The API keys made for this server's apps; never a key (GET /settings/api-keys). */
@@ -6406,6 +7676,11 @@ export type UnarchiveRunResponse = Record<string, unknown>;
 
 /** What a run cost, by model, by who charged for its tools, and by browser provider (GET /runs/{run_id}/usage). */
 export type GetRunUsageResponse = {
+  model_payment?: "external_provider";
+  platform_usd?: number | null;
+  platform_billable_usd?: number | null;
+  platform_unpriced?: number;
+  platform_so_far_usd?: number;
   run_id: Id;
   ended_at: string | null;
   currency: "USD";
@@ -8737,6 +10012,7 @@ export type GetWrappedResponse = {
 /** Each operation as the runtime sends it, by operationId. */
 export const OPERATIONS: Readonly<Record<string, Operation>> = {
   archiveAgent: {"method":"POST","path":"/agents/{agent_id}/archive","pathParams":["agent_id"],"multiSegment":[],"query":[],"headers":[],"body":null,"answer":"json","secret":false,"publicFields":[],"tagged":false},
+  bindSourceHarnessAccount: {"method":"PUT","path":"/agents/{agent_id}/source/harness-account","pathParams":["agent_id"],"multiSegment":[],"query":[],"headers":[],"body":{"required":true,"types":["application/json"]},"answer":"json","secret":false,"publicFields":[],"tagged":false},
   bindSourceRepository: {"method":"POST","path":"/agents/{agent_id}/source/repository","pathParams":["agent_id"],"multiSegment":[],"query":[],"headers":[],"body":{"required":true,"types":["application/json"]},"answer":"json","secret":false,"publicFields":[],"tagged":false},
   bindSourceTool: {"method":"POST","path":"/agents/{agent_id}/source/tools","pathParams":["agent_id"],"multiSegment":[],"query":[],"headers":[],"body":{"required":true,"types":["application/json"]},"answer":"json","secret":false,"publicFields":[],"tagged":false},
   connectNative: {"method":"POST","path":"/native/connect","pathParams":[],"multiSegment":[],"query":[],"headers":[],"body":{"required":true,"types":["application/json"]},"answer":"json","secret":false,"publicFields":[],"tagged":false},
@@ -8750,22 +10026,32 @@ export const OPERATIONS: Readonly<Record<string, Operation>> = {
   getAgentArchil: {"method":"GET","path":"/agents/{agent_id}/archil","pathParams":["agent_id"],"multiSegment":[],"query":[],"headers":[],"body":null,"answer":"json","secret":false,"publicFields":[],"tagged":false},
   getLearningLoop: {"method":"GET","path":"/agents/{agent_id}/learning/loop","pathParams":["agent_id"],"multiSegment":[],"query":[],"headers":[],"body":null,"answer":"json","secret":false,"publicFields":[],"tagged":false},
   getNative: {"method":"GET","path":"/agents/{agent_id}/native","pathParams":["agent_id"],"multiSegment":[],"query":[],"headers":[],"body":null,"answer":"json","secret":false,"publicFields":[],"tagged":false},
+  getNativeProviderAccount: {"method":"GET","path":"/native-provider/accounts/{account_id}","pathParams":["account_id"],"multiSegment":[],"query":["workspace_id"],"headers":[],"body":null,"answer":"json","secret":false,"publicFields":[],"tagged":false},
+  getSourceHarnessCredential: {"method":"GET","path":"/agents/{agent_id}/source/harness-credential","pathParams":["agent_id"],"multiSegment":[],"query":[],"headers":[],"body":null,"answer":"json","secret":false,"publicFields":[],"tagged":false},
   getSourceSync: {"method":"GET","path":"/agents/{agent_id}/source","pathParams":["agent_id"],"multiSegment":[],"query":[],"headers":[],"body":null,"answer":"json","secret":false,"publicFields":[],"tagged":false},
   listAgents: {"method":"GET","path":"/agents","pathParams":[],"multiSegment":[],"query":["limit","cursor","archived"],"headers":[],"body":null,"answer":"json","secret":false,"publicFields":[],"tagged":false},
   listLearningAudits: {"method":"GET","path":"/agents/{agent_id}/learning/audits","pathParams":["agent_id"],"multiSegment":[],"query":[],"headers":[],"body":null,"answer":"json","secret":false,"publicFields":[],"tagged":false},
   listLearningPromotions: {"method":"GET","path":"/agents/{agent_id}/learning/promotions","pathParams":["agent_id"],"multiSegment":[],"query":[],"headers":[],"body":null,"answer":"json","secret":false,"publicFields":[],"tagged":false},
+  listNativeProviderAccounts: {"method":"GET","path":"/native-provider/accounts","pathParams":[],"multiSegment":[],"query":["workspace_id"],"headers":[],"body":null,"answer":"json","secret":false,"publicFields":[],"tagged":false},
   moveSourceAgent: {"method":"POST","path":"/agents/{agent_id}/source/move","pathParams":["agent_id"],"multiSegment":[],"query":[],"headers":[],"body":{"required":true,"types":["application/json"]},"answer":"json","secret":false,"publicFields":[],"tagged":false},
   getAgentPackage: {"method":"GET","path":"/agents/{agent_id}/package","pathParams":["agent_id"],"multiSegment":[],"query":[],"headers":[],"body":null,"answer":"json","secret":false,"publicFields":[],"tagged":false},
   resolveSourceSync: {"method":"POST","path":"/agents/{agent_id}/source/resolve","pathParams":["agent_id"],"multiSegment":[],"query":[],"headers":[],"body":{"required":true,"types":["application/json"]},"answer":"json","secret":false,"publicFields":[],"tagged":false},
   restoreSourceSetup: {"method":"POST","path":"/agents/{agent_id}/source/restore","pathParams":["agent_id"],"multiSegment":[],"query":[],"headers":[],"body":{"required":true,"types":["application/json"]},"answer":"json","secret":false,"publicFields":[],"tagged":false},
   reviewSourceProject: {"method":"POST","path":"/agents/{agent_id}/source/project-review","pathParams":["agent_id"],"multiSegment":[],"query":[],"headers":[],"body":{"required":true,"types":["application/json"]},"answer":"json","secret":false,"publicFields":[],"tagged":false},
+  revokeNativeProviderAccount: {"method":"DELETE","path":"/native-provider/accounts/{account_id}","pathParams":["account_id"],"multiSegment":[],"query":[],"headers":[],"body":{"required":true,"types":["application/json"]},"answer":"json","secret":false,"publicFields":[],"tagged":false},
+  revokeSourceHarnessCredential: {"method":"DELETE","path":"/agents/{agent_id}/source/harness-credential","pathParams":["agent_id"],"multiSegment":[],"query":[],"headers":[],"body":{"required":true,"types":["application/json"]},"answer":"json","secret":false,"publicFields":[],"tagged":false},
   listRuns: {"method":"GET","path":"/agents/{agent_id}/runs","pathParams":["agent_id"],"multiSegment":[],"query":["limit","cursor","status","scope","label"],"headers":[],"body":null,"answer":"json","secret":false,"publicFields":[],"tagged":false},
+  setNativeProviderAccount: {"method":"PUT","path":"/native-provider/accounts/{account_id}","pathParams":["account_id"],"multiSegment":[],"query":[],"headers":[],"body":{"required":true,"types":["application/json"]},"answer":"json","secret":false,"publicFields":[],"tagged":false},
+  setSourceHarnessCredential: {"method":"PUT","path":"/agents/{agent_id}/source/harness-credential","pathParams":["agent_id"],"multiSegment":[],"query":[],"headers":[],"body":{"required":true,"types":["application/json"]},"answer":"json","secret":false,"publicFields":[],"tagged":false},
   setSourceSync: {"method":"PATCH","path":"/agents/{agent_id}/source","pathParams":["agent_id"],"multiSegment":[],"query":[],"headers":[],"body":{"required":true,"types":["application/json"]},"answer":"json","secret":false,"publicFields":[],"tagged":false},
   setSourceToolSelection: {"method":"PUT","path":"/agents/{agent_id}/source/tool-selection","pathParams":["agent_id"],"multiSegment":[],"query":[],"headers":[],"body":{"required":true,"types":["application/json"]},"answer":"json","secret":false,"publicFields":[],"tagged":false},
   unarchiveAgent: {"method":"POST","path":"/agents/{agent_id}/unarchive","pathParams":["agent_id"],"multiSegment":[],"query":[],"headers":[],"body":null,"answer":"json","secret":false,"publicFields":[],"tagged":false},
+  unbindSourceHarnessAccount: {"method":"DELETE","path":"/agents/{agent_id}/source/harness-account","pathParams":["agent_id"],"multiSegment":[],"query":[],"headers":[],"body":{"required":true,"types":["application/json"]},"answer":"json","secret":false,"publicFields":[],"tagged":false},
   updateDefinition: {"method":"PUT","path":"/agents/{agent_id}/definition","pathParams":["agent_id"],"multiSegment":[],"query":[],"headers":["If-Match"],"body":{"required":true,"types":["application/json"]},"answer":"json","secret":false,"publicFields":[],"tagged":true},
   validateSourceSetup: {"method":"POST","path":"/agents/{agent_id}/source/validate","pathParams":["agent_id"],"multiSegment":[],"query":[],"headers":[],"body":{"required":true,"types":["application/json"]},"answer":"json","secret":false,"publicFields":[],"tagged":false},
   verifyNative: {"method":"POST","path":"/agents/{agent_id}/native/verify","pathParams":["agent_id"],"multiSegment":[],"query":[],"headers":[],"body":null,"answer":"json","secret":false,"publicFields":[],"tagged":false},
+  verifyNativeProviderAccount: {"method":"POST","path":"/native-provider/accounts/{account_id}/verify","pathParams":["account_id"],"multiSegment":[],"query":[],"headers":[],"body":{"required":true,"types":["application/json"]},"answer":"json","secret":false,"publicFields":[],"tagged":false},
+  verifySourceHarnessCredential: {"method":"POST","path":"/agents/{agent_id}/source/harness-credential/verify","pathParams":["agent_id"],"multiSegment":[],"query":[],"headers":[],"body":{"required":true,"types":["application/json"]},"answer":"json","secret":false,"publicFields":[],"tagged":false},
   listApiKeys: {"method":"GET","path":"/settings/api-keys","pathParams":[],"multiSegment":[],"query":[],"headers":[],"body":null,"answer":"json","secret":false,"publicFields":[],"tagged":false},
   getCapacity: {"method":"GET","path":"/capacity","pathParams":[],"multiSegment":[],"query":["window"],"headers":[],"body":null,"answer":"json","secret":false,"publicFields":[],"tagged":false},
   completeCliLearningRun: {"method":"POST","path":"/cli-learning/runs/{run_id}/complete","pathParams":["run_id"],"multiSegment":[],"query":[],"headers":["Idempotency-Key"],"body":{"required":true,"types":["application/json"]},"answer":"json","secret":false,"publicFields":[],"tagged":false},
@@ -8970,6 +10256,8 @@ export function resources(call: Call) {
     agents: {
       /** Archive the agent: hidden from the lists, kept with its history (POST /agents/{agent_id}/archive). */
       archive: (agentId: string, options?: RequestOptions): Promise<ArchiveAgentResponse> => call("archiveAgent", [agentId], undefined, undefined, options),
+      /** Explicitly authorize this imported agent to use a shared account; no credential is copied (PUT /agents/{agent_id}/source/harness-account). */
+      bindSourceHarnessAccount: (agentId: string, body: BindSourceHarnessAccountBody, options?: RequestOptions): Promise<BindSourceHarnessAccountResponse> => call("bindSourceHarnessAccount", [agentId], body, undefined, options),
       /** Choose optional read-only repository access separately from the source setup (POST /agents/{agent_id}/source/repository). */
       bindSourceRepository: (agentId: string, body: BindSourceRepositoryBody, options?: RequestOptions): Promise<BindSourceRepositoryResponse> => call("bindSourceRepository", [agentId], body, undefined, options),
       /** Choose the existing destination account for a required source tool (POST /agents/{agent_id}/source/tools). */
@@ -8996,6 +10284,10 @@ export function resources(call: Call) {
       getLearningLoop: (agentId: string, options?: RequestOptions): Promise<GetLearningLoopResponse> => call("getLearningLoop", [agentId], undefined, undefined, options),
       /** Read a native connection (GET /agents/{agent_id}/native). */
       getNative: (agentId: string, options?: RequestOptions): Promise<GetNativeResponse> => call("getNative", [agentId], undefined, undefined, options),
+      /** Read nonsecret account generation, authorized agents and active-run impact (GET /native-provider/accounts/{account_id}). */
+      getNativeProviderAccount: (accountId: string, params: GetNativeProviderAccountParams, options?: RequestOptions): Promise<GetNativeProviderAccountResponse> => call("getNativeProviderAccount", [accountId], undefined, params, options),
+      /** Read agent-scoped native provider credential metadata through the delegated host (GET /agents/{agent_id}/source/harness-credential). */
+      getSourceHarnessCredential: (agentId: string, options?: RequestOptions): Promise<GetSourceHarnessCredentialResponse> => call("getSourceHarnessCredential", [agentId], undefined, undefined, options),
       /** Read source sync and managed Move readiness (GET /agents/{agent_id}/source). */
       getSourceSync: (agentId: string, options?: RequestOptions): Promise<GetSourceSyncResponse> => call("getSourceSync", [agentId], undefined, undefined, options),
       /** List agents (GET /agents). */
@@ -9004,6 +10296,8 @@ export function resources(call: Call) {
       listLearningAudits: (agentId: string, options?: RequestOptions): Promise<ListLearningAuditsResponse> => call("listLearningAudits", [agentId], undefined, undefined, options),
       /** Each learned workflow revision's promotion: its replay's numbers and whether it serves (GET /agents/{agent_id}/learning/promotions). */
       listLearningPromotions: (agentId: string, options?: RequestOptions): Promise<ListLearningPromotionsResponse> => call("listLearningPromotions", [agentId], undefined, undefined, options),
+      /** List shared native provider accounts in one explicit workspace through the delegated host only (GET /native-provider/accounts). */
+      listNativeProviderAccounts: (params: ListNativeProviderAccountsParams, options?: RequestOptions): Promise<ListNativeProviderAccountsResponse> => call("listNativeProviderAccounts", [], undefined, params, options),
       /** Move the same agent to server-managed execution from its complete synchronized setup (POST /agents/{agent_id}/source/move). */
       moveSourceAgent: (agentId: string, body: MoveSourceAgentBody, options?: RequestOptions): Promise<MoveSourceAgentResponse> => call("moveSourceAgent", [agentId], body, undefined, options),
       /** The agent's current revision as a template package (GET /agents/{agent_id}/package). */
@@ -9014,20 +10308,34 @@ export function resources(call: Call) {
       restoreSourceSetup: (agentId: string, body: RestoreSourceSetupBody, options?: RequestOptions): Promise<RestoreSourceSetupResponse> => call("restoreSourceSetup", [agentId], body, undefined, options),
       /** Acknowledge exact unresolved run receipts and allow later runs to use the saved project (POST /agents/{agent_id}/source/project-review). */
       reviewSourceProject: (agentId: string, body: ReviewSourceProjectBody, options?: RequestOptions): Promise<ReviewSourceProjectResponse> => call("reviewSourceProject", [agentId], body, undefined, options),
+      /** Revoke one shared account generation and fence its grants while retaining encrypted audit custody (DELETE /native-provider/accounts/{account_id}). */
+      revokeNativeProviderAccount: (accountId: string, body: RevokeNativeProviderAccountBody, options?: RequestOptions): Promise<RevokeNativeProviderAccountResponse> => call("revokeNativeProviderAccount", [accountId], body, undefined, options),
+      /** Revoke this agent credential generation without removing its audit metadata (DELETE /agents/{agent_id}/source/harness-credential). */
+      revokeSourceHarnessCredential: (agentId: string, body: RevokeSourceHarnessCredentialBody, options?: RequestOptions): Promise<RevokeSourceHarnessCredentialResponse> => call("revokeSourceHarnessCredential", [agentId], body, undefined, options),
       /** The agent's runs index (GET /agents/{agent_id}/runs). */
       runs: (agentId: string, params?: ListRunsParams, options?: RequestOptions): Promise<ListRunsResponse> => call("listRuns", [agentId], undefined, params, options),
+      /** Create or rotate one sealed shared account generation without granting agents or calling a model (PUT /native-provider/accounts/{account_id}). */
+      setNativeProviderAccount: (accountId: string, body: SetNativeProviderAccountBody, options?: RequestOptions): Promise<SetNativeProviderAccountResponse> => call("setNativeProviderAccount", [accountId], body, undefined, options),
+      /** Save a write-only native key with separate provider billing consent; does not verify or run the model (PUT /agents/{agent_id}/source/harness-credential). */
+      setSourceHarnessCredential: (agentId: string, body: SetSourceHarnessCredentialBody, options?: RequestOptions): Promise<SetSourceHarnessCredentialResponse> => call("setSourceHarnessCredential", [agentId], body, undefined, options),
       /** Enable or pause this agent’s source sync (PATCH /agents/{agent_id}/source). */
       setSourceSync: (agentId: string, body: SetSourceSyncBody, options?: RequestOptions): Promise<SetSourceSyncResponse> => call("setSourceSync", [agentId], body, undefined, options),
       /** Select destination tools without changing the captured setup or widening native permission rules (PUT /agents/{agent_id}/source/tool-selection). */
       setSourceToolSelection: (agentId: string, body: SetSourceToolSelectionBody, options?: RequestOptions): Promise<SetSourceToolSelectionResponse> => call("setSourceToolSelection", [agentId], body, undefined, options),
       /** Show the archived agent in the lists again (POST /agents/{agent_id}/unarchive). */
       unarchive: (agentId: string, options?: RequestOptions): Promise<UnarchiveAgentResponse> => call("unarchiveAgent", [agentId], undefined, undefined, options),
+      /** Revoke only this agent authorization, retaining the shared account and other explicit grants (DELETE /agents/{agent_id}/source/harness-account). */
+      unbindSourceHarnessAccount: (agentId: string, body: UnbindSourceHarnessAccountBody, options?: RequestOptions): Promise<UnbindSourceHarnessAccountResponse> => call("unbindSourceHarnessAccount", [agentId], body, undefined, options),
       /** Replace the agent's definition (PUT /agents/{agent_id}/definition). */
       update: (agentId: string, body: UpdateDefinitionBody, params?: UpdateDefinitionParams, options?: RequestOptions): Promise<Tagged<UpdateDefinitionResponse>> => call("updateDefinition", [agentId], body, params, options),
       /** Validate complete setup bytes without storing, publishing or moving the agent (POST /agents/{agent_id}/source/validate). */
       validateSourceSetup: (agentId: string, body: ValidateSourceSetupBody, options?: RequestOptions): Promise<ValidateSourceSetupResponse> => call("validateSourceSetup", [agentId], body, undefined, options),
       /** Check native CLI and sign-in without a paid model call (POST /agents/{agent_id}/native/verify). */
       verifyNative: (agentId: string, options?: RequestOptions): Promise<VerifyNativeResponse> => call("verifyNative", [agentId], undefined, undefined, options),
+      /** Explicitly check an authorized agent native model on this account generation; may incur provider charges and never replays automatically (POST /native-provider/accounts/{account_id}/verify). */
+      verifyNativeProviderAccount: (accountId: string, body: VerifyNativeProviderAccountBody, options?: RequestOptions): Promise<VerifyNativeProviderAccountResponse> => call("verifyNativeProviderAccount", [accountId], body, undefined, options),
+      /** Explicitly verify one saved Antigravity credential generation on its selected model; may incur provider charges and is never automatically retried (POST /agents/{agent_id}/source/harness-credential/verify). */
+      verifySourceHarnessCredential: (agentId: string, body: VerifySourceHarnessCredentialBody, options?: RequestOptions): Promise<VerifySourceHarnessCredentialResponse> => call("verifySourceHarnessCredential", [agentId], body, undefined, options),
     },
     apiKeys: {
       /** The API keys made for this server's apps; never a key (GET /settings/api-keys). */

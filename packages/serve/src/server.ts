@@ -2715,7 +2715,7 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
     return { ...context, status, model,
       open: async (reference: HarnessCredentialReference, checked = true) => {
       if (checked && context.target.runtime === "antigravity" && !await nativeCredentialVerified(store, context.target, reference, model ?? undefined))
-        throw new ApiError("agent_not_runnable", "Explicitly verify this agent's saved native provider key in Model & runtime before running it.");
+        throw new ApiError("agent_not_runnable", "Explicitly verify this agent's connected provider account before running it.");
       return context.open(reference, checked);
     } };
   }
@@ -2787,7 +2787,7 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
   });
   const startDeps: StartDeps = {
     nativeCredential: async (entry, revision, reference) => {
-      const credential = await credentialForAgent(entry.agent.id);
+      const credential = sourceSyncOf(revision.body) ? await credentialForAgent(entry.agent.id) : undefined;
       if (!credential) {
         if (reference) throw new ApiError("input_invalid", "This agent does not accept a native provider credential grant.");
         return undefined;

@@ -288,6 +288,8 @@ export interface components {
     };
     source_deployment?: false | {
       version: 1;
+      harness_credentials?: 1;
+      harness_accounts?: 1;
       project_review?: 1;
       tool_selection?: 1;
       setup_restore?: 1;
@@ -324,6 +326,11 @@ export interface components {
     upper_bound?: true;
     credits_charged?: number;
     credits_held?: number;
+    model_payment?: "external_provider";
+    platform_usd?: number | null;
+    platform_billable_usd?: number | null;
+    platform_unpriced?: number;
+    platform_so_far_usd?: number;
     unknown?: "booking_unread";
     tokens?: {
       input: number;
@@ -1768,6 +1775,157 @@ export interface operations {
     body: never;
     answer: never;
   };
+  bindSourceHarnessAccount: {
+    body: {
+      workspace_id: string;
+      snapshot: string;
+      revision: string;
+      expected_binding_id: string | null;
+      expected_generation: number | null;
+      request_id: string;
+      account_id: string;
+      account_generation: number;
+      accept_external_provider_billing: true;
+    };
+    answer: {
+      project_review?: {
+        snapshot: string;
+        revision: string;
+        current_project: string;
+        receipts: ({
+          run_id: string;
+          entry_id: number;
+        } | {
+          run_id: string;
+          entry_id: null;
+          attempt_epoch: number;
+        })[];
+        request_id?: string;
+        version: 1;
+        can_continue: boolean;
+        last_review?: {
+          snapshot: string;
+          revision: string;
+          current_project: string;
+          receipts: ({
+            run_id: string;
+            entry_id: number;
+          } | {
+            run_id: string;
+            entry_id: null;
+            attempt_epoch: number;
+          })[];
+          request_id: string;
+        };
+      };
+      harness_credential?: {
+        version: 1;
+        runtime: "cursor" | "antigravity";
+        billing: "external_provider";
+        state: "missing" | "configured" | "revoked" | "requires_reentry" | "unavailable";
+        binding_id: string | null;
+        generation: number | null;
+        revision: string;
+        request_id?: string;
+        reason?: string;
+        account_id?: string;
+        account_generation?: number;
+        workspace_id?: string;
+        label?: string;
+        verification?: {
+          request_id: string;
+          state: "pending" | "passed" | "failed";
+          reason?: string;
+        };
+      };
+      tool_selection?: {
+        catalog_digest?: string;
+        snapshot: string;
+        revision: string;
+        source_tools: {
+          name: string;
+          selected: boolean;
+          tools?: string[];
+          available_tools?: {
+            name: string;
+            description?: string;
+          }[];
+        }[];
+        added_tools: string[];
+      };
+      repository?: {
+        provider: "github";
+        access: "read";
+        state: "pending" | "ready" | "needs_attention";
+        server?: string;
+        owner?: string;
+        repo?: string;
+        ref?: string;
+      };
+      project_issues?: ({
+        run_id: string;
+        entry_id: number;
+        status: "pending" | "conflict" | "uncertain";
+        reason?: string;
+      } | {
+        run_id: string;
+        entry_id: null;
+        attempt_epoch: number;
+        status: "pending" | "conflict" | "uncertain";
+        reason?: string;
+      })[];
+      enabled: boolean;
+      moved: boolean;
+      state: "needs_connection" | "paused" | "syncing" | "needs_attention" | "ready" | "moved" | "conflict";
+      blockers: {
+        code: string;
+        message: string;
+        path?: string;
+      }[];
+      snapshot?: string;
+      scope?: "setup" | "project";
+      exclusions?: ({
+        kind: "native" | "tool";
+        name: string;
+      } | {
+        kind: "skill";
+        name: string;
+        source: string;
+      })[];
+      current_snapshot?: string;
+      current_project?: string;
+      connection?: {
+        connector_id: string;
+        target_id: string;
+      };
+      files?: number;
+      bytes?: number;
+      skills?: number;
+      tools?: number;
+      tool_connections?: {
+        name: string;
+        requirement?: {
+          name: string;
+          transport: "http" | "stdio";
+          url?: string;
+          credentials: string[];
+          selection?: {
+            dialect: "exact" | "claude";
+            allow: string[] | null;
+            deny: string[];
+          };
+          resources?: ("list" | "templates" | "read")[];
+        };
+        requirement_digest?: string;
+        ready: boolean;
+        selected?: string;
+        candidates: {
+          name: string;
+          auth: string;
+        }[];
+      }[];
+    };
+  };
   bindSourceRepository: {
     body: {
       snapshot: string;
@@ -1814,6 +1972,26 @@ export interface operations {
             attempt_epoch: number;
           })[];
           request_id: string;
+        };
+      };
+      harness_credential?: {
+        version: 1;
+        runtime: "cursor" | "antigravity";
+        billing: "external_provider";
+        state: "missing" | "configured" | "revoked" | "requires_reentry" | "unavailable";
+        binding_id: string | null;
+        generation: number | null;
+        revision: string;
+        request_id?: string;
+        reason?: string;
+        account_id?: string;
+        account_generation?: number;
+        workspace_id?: string;
+        label?: string;
+        verification?: {
+          request_id: string;
+          state: "pending" | "passed" | "failed";
+          reason?: string;
         };
       };
       tool_selection?: {
@@ -1944,6 +2122,26 @@ export interface operations {
             attempt_epoch: number;
           })[];
           request_id: string;
+        };
+      };
+      harness_credential?: {
+        version: 1;
+        runtime: "cursor" | "antigravity";
+        billing: "external_provider";
+        state: "missing" | "configured" | "revoked" | "requires_reentry" | "unavailable";
+        binding_id: string | null;
+        generation: number | null;
+        revision: string;
+        request_id?: string;
+        reason?: string;
+        account_id?: string;
+        account_generation?: number;
+        workspace_id?: string;
+        label?: string;
+        verification?: {
+          request_id: string;
+          state: "pending" | "passed" | "failed";
+          reason?: string;
         };
       };
       tool_selection?: {
@@ -3639,6 +3837,44 @@ export interface operations {
       } | null;
     };
   };
+  getNativeProviderAccount: {
+    body: never;
+    answer: {
+      version: 1;
+      account_id: string;
+      workspace_id: string;
+      runtime: "cursor" | "antigravity";
+      label: string;
+      billing: "external_provider";
+      generation: number;
+      request_id: string;
+      state: "configured" | "revoked" | "requires_reentry";
+      reason?: string;
+      installation_fingerprint?: string;
+      verifications: {
+        account_id: string;
+        workspace_id: string;
+        generation: number;
+        runtime: "cursor" | "antigravity";
+        installation_fingerprint: string;
+        model: string;
+        request_id: string;
+        state: "pending" | "passed" | "failed";
+        reason?: "verification_failed" | "verification_interrupted" | "credential_changed";
+      }[];
+      bindings: {
+        agent_id: string;
+        binding_id: string;
+        generation: number;
+        revoked: boolean;
+      }[];
+      active_runs: {
+        run_id: string;
+        agent_id: string;
+        status: string;
+      }[];
+    };
+  };
   getObservations: {
     body: never;
     answer: {
@@ -4030,6 +4266,11 @@ export interface operations {
   getRunUsage: {
     body: never;
     answer: {
+      model_payment?: "external_provider";
+      platform_usd?: number | null;
+      platform_billable_usd?: number | null;
+      platform_unpriced?: number;
+      platform_so_far_usd?: number;
       run_id: components["Id"];
       ended_at: string | null;
       currency: "USD";
@@ -4147,6 +4388,147 @@ export interface operations {
       updated_at: string;
     };
   };
+  getSourceHarnessCredential: {
+    body: never;
+    answer: {
+      project_review?: {
+        snapshot: string;
+        revision: string;
+        current_project: string;
+        receipts: ({
+          run_id: string;
+          entry_id: number;
+        } | {
+          run_id: string;
+          entry_id: null;
+          attempt_epoch: number;
+        })[];
+        request_id?: string;
+        version: 1;
+        can_continue: boolean;
+        last_review?: {
+          snapshot: string;
+          revision: string;
+          current_project: string;
+          receipts: ({
+            run_id: string;
+            entry_id: number;
+          } | {
+            run_id: string;
+            entry_id: null;
+            attempt_epoch: number;
+          })[];
+          request_id: string;
+        };
+      };
+      harness_credential?: {
+        version: 1;
+        runtime: "cursor" | "antigravity";
+        billing: "external_provider";
+        state: "missing" | "configured" | "revoked" | "requires_reentry" | "unavailable";
+        binding_id: string | null;
+        generation: number | null;
+        revision: string;
+        request_id?: string;
+        reason?: string;
+        account_id?: string;
+        account_generation?: number;
+        workspace_id?: string;
+        label?: string;
+        verification?: {
+          request_id: string;
+          state: "pending" | "passed" | "failed";
+          reason?: string;
+        };
+      };
+      tool_selection?: {
+        catalog_digest?: string;
+        snapshot: string;
+        revision: string;
+        source_tools: {
+          name: string;
+          selected: boolean;
+          tools?: string[];
+          available_tools?: {
+            name: string;
+            description?: string;
+          }[];
+        }[];
+        added_tools: string[];
+      };
+      repository?: {
+        provider: "github";
+        access: "read";
+        state: "pending" | "ready" | "needs_attention";
+        server?: string;
+        owner?: string;
+        repo?: string;
+        ref?: string;
+      };
+      project_issues?: ({
+        run_id: string;
+        entry_id: number;
+        status: "pending" | "conflict" | "uncertain";
+        reason?: string;
+      } | {
+        run_id: string;
+        entry_id: null;
+        attempt_epoch: number;
+        status: "pending" | "conflict" | "uncertain";
+        reason?: string;
+      })[];
+      enabled: boolean;
+      moved: boolean;
+      state: "needs_connection" | "paused" | "syncing" | "needs_attention" | "ready" | "moved" | "conflict";
+      blockers: {
+        code: string;
+        message: string;
+        path?: string;
+      }[];
+      snapshot?: string;
+      scope?: "setup" | "project";
+      exclusions?: ({
+        kind: "native" | "tool";
+        name: string;
+      } | {
+        kind: "skill";
+        name: string;
+        source: string;
+      })[];
+      current_snapshot?: string;
+      current_project?: string;
+      connection?: {
+        connector_id: string;
+        target_id: string;
+      };
+      files?: number;
+      bytes?: number;
+      skills?: number;
+      tools?: number;
+      tool_connections?: {
+        name: string;
+        requirement?: {
+          name: string;
+          transport: "http" | "stdio";
+          url?: string;
+          credentials: string[];
+          selection?: {
+            dialect: "exact" | "claude";
+            allow: string[] | null;
+            deny: string[];
+          };
+          resources?: ("list" | "templates" | "read")[];
+        };
+        requirement_digest?: string;
+        ready: boolean;
+        selected?: string;
+        candidates: {
+          name: string;
+          auth: string;
+        }[];
+      }[];
+    };
+  };
   getSourceSync: {
     body: never;
     answer: {
@@ -4178,6 +4560,26 @@ export interface operations {
             attempt_epoch: number;
           })[];
           request_id: string;
+        };
+      };
+      harness_credential?: {
+        version: 1;
+        runtime: "cursor" | "antigravity";
+        billing: "external_provider";
+        state: "missing" | "configured" | "revoked" | "requires_reentry" | "unavailable";
+        binding_id: string | null;
+        generation: number | null;
+        revision: string;
+        request_id?: string;
+        reason?: string;
+        account_id?: string;
+        account_generation?: number;
+        workspace_id?: string;
+        label?: string;
+        verification?: {
+          request_id: string;
+          state: "pending" | "passed" | "failed";
+          reason?: string;
         };
       };
       tool_selection?: {
@@ -5953,6 +6355,46 @@ export interface operations {
       }[];
     };
   };
+  listNativeProviderAccounts: {
+    body: never;
+    answer: {
+      accounts: {
+        version: 1;
+        account_id: string;
+        workspace_id: string;
+        runtime: "cursor" | "antigravity";
+        label: string;
+        billing: "external_provider";
+        generation: number;
+        request_id: string;
+        state: "configured" | "revoked" | "requires_reentry";
+        reason?: string;
+        installation_fingerprint?: string;
+        verifications: {
+          account_id: string;
+          workspace_id: string;
+          generation: number;
+          runtime: "cursor" | "antigravity";
+          installation_fingerprint: string;
+          model: string;
+          request_id: string;
+          state: "pending" | "passed" | "failed";
+          reason?: "verification_failed" | "verification_interrupted" | "credential_changed";
+        }[];
+        bindings: {
+          agent_id: string;
+          binding_id: string;
+          generation: number;
+          revoked: boolean;
+        }[];
+        active_runs: {
+          run_id: string;
+          agent_id: string;
+          status: string;
+        }[];
+      }[];
+    };
+  };
   listRemoteConnectors: {
     body: never;
     answer: {
@@ -6527,6 +6969,26 @@ export interface operations {
               attempt_epoch: number;
             })[];
             request_id: string;
+          };
+        };
+        harness_credential?: {
+          version: 1;
+          runtime: "cursor" | "antigravity";
+          billing: "external_provider";
+          state: "missing" | "configured" | "revoked" | "requires_reentry" | "unavailable";
+          binding_id: string | null;
+          generation: number | null;
+          revision: string;
+          request_id?: string;
+          reason?: string;
+          account_id?: string;
+          account_generation?: number;
+          workspace_id?: string;
+          label?: string;
+          verification?: {
+            request_id: string;
+            state: "pending" | "passed" | "failed";
+            reason?: string;
           };
         };
         tool_selection?: {
@@ -7280,6 +7742,26 @@ export interface operations {
             request_id: string;
           };
         };
+        harness_credential?: {
+          version: 1;
+          runtime: "cursor" | "antigravity";
+          billing: "external_provider";
+          state: "missing" | "configured" | "revoked" | "requires_reentry" | "unavailable";
+          binding_id: string | null;
+          generation: number | null;
+          revision: string;
+          request_id?: string;
+          reason?: string;
+          account_id?: string;
+          account_generation?: number;
+          workspace_id?: string;
+          label?: string;
+          verification?: {
+            request_id: string;
+            state: "pending" | "passed" | "failed";
+            reason?: string;
+          };
+        };
         tool_selection?: {
           catalog_digest?: string;
           snapshot: string;
@@ -7514,6 +7996,26 @@ export interface operations {
           request_id: string;
         };
       };
+      harness_credential?: {
+        version: 1;
+        runtime: "cursor" | "antigravity";
+        billing: "external_provider";
+        state: "missing" | "configured" | "revoked" | "requires_reentry" | "unavailable";
+        binding_id: string | null;
+        generation: number | null;
+        revision: string;
+        request_id?: string;
+        reason?: string;
+        account_id?: string;
+        account_generation?: number;
+        workspace_id?: string;
+        label?: string;
+        verification?: {
+          request_id: string;
+          state: "pending" | "passed" | "failed";
+          reason?: string;
+        };
+      };
       tool_selection?: {
         catalog_digest?: string;
         snapshot: string;
@@ -7618,6 +8120,49 @@ export interface operations {
       last_run_id?: string;
     };
   };
+  revokeNativeProviderAccount: {
+    body: {
+      workspace_id: string;
+      runtime: "cursor" | "antigravity";
+      expected_generation: number | null;
+      request_id: string;
+    };
+    answer: {
+      version: 1;
+      account_id: string;
+      workspace_id: string;
+      runtime: "cursor" | "antigravity";
+      label: string;
+      billing: "external_provider";
+      generation: number;
+      request_id: string;
+      state: "configured" | "revoked" | "requires_reentry";
+      reason?: string;
+      installation_fingerprint?: string;
+      verifications: {
+        account_id: string;
+        workspace_id: string;
+        generation: number;
+        runtime: "cursor" | "antigravity";
+        installation_fingerprint: string;
+        model: string;
+        request_id: string;
+        state: "pending" | "passed" | "failed";
+        reason?: "verification_failed" | "verification_interrupted" | "credential_changed";
+      }[];
+      bindings: {
+        agent_id: string;
+        binding_id: string;
+        generation: number;
+        revoked: boolean;
+      }[];
+      active_runs: {
+        run_id: string;
+        agent_id: string;
+        status: string;
+      }[];
+    };
+  };
   revokeRemoteConnector: {
     body: never;
     answer: {
@@ -7636,6 +8181,153 @@ export interface operations {
         };
         targets: Record<string, unknown>[];
       };
+    };
+  };
+  revokeSourceHarnessCredential: {
+    body: {
+      snapshot: string;
+      revision: string;
+      expected_binding_id: string | null;
+      expected_generation: number | null;
+      request_id: string;
+    };
+    answer: {
+      project_review?: {
+        snapshot: string;
+        revision: string;
+        current_project: string;
+        receipts: ({
+          run_id: string;
+          entry_id: number;
+        } | {
+          run_id: string;
+          entry_id: null;
+          attempt_epoch: number;
+        })[];
+        request_id?: string;
+        version: 1;
+        can_continue: boolean;
+        last_review?: {
+          snapshot: string;
+          revision: string;
+          current_project: string;
+          receipts: ({
+            run_id: string;
+            entry_id: number;
+          } | {
+            run_id: string;
+            entry_id: null;
+            attempt_epoch: number;
+          })[];
+          request_id: string;
+        };
+      };
+      harness_credential?: {
+        version: 1;
+        runtime: "cursor" | "antigravity";
+        billing: "external_provider";
+        state: "missing" | "configured" | "revoked" | "requires_reentry" | "unavailable";
+        binding_id: string | null;
+        generation: number | null;
+        revision: string;
+        request_id?: string;
+        reason?: string;
+        account_id?: string;
+        account_generation?: number;
+        workspace_id?: string;
+        label?: string;
+        verification?: {
+          request_id: string;
+          state: "pending" | "passed" | "failed";
+          reason?: string;
+        };
+      };
+      tool_selection?: {
+        catalog_digest?: string;
+        snapshot: string;
+        revision: string;
+        source_tools: {
+          name: string;
+          selected: boolean;
+          tools?: string[];
+          available_tools?: {
+            name: string;
+            description?: string;
+          }[];
+        }[];
+        added_tools: string[];
+      };
+      repository?: {
+        provider: "github";
+        access: "read";
+        state: "pending" | "ready" | "needs_attention";
+        server?: string;
+        owner?: string;
+        repo?: string;
+        ref?: string;
+      };
+      project_issues?: ({
+        run_id: string;
+        entry_id: number;
+        status: "pending" | "conflict" | "uncertain";
+        reason?: string;
+      } | {
+        run_id: string;
+        entry_id: null;
+        attempt_epoch: number;
+        status: "pending" | "conflict" | "uncertain";
+        reason?: string;
+      })[];
+      enabled: boolean;
+      moved: boolean;
+      state: "needs_connection" | "paused" | "syncing" | "needs_attention" | "ready" | "moved" | "conflict";
+      blockers: {
+        code: string;
+        message: string;
+        path?: string;
+      }[];
+      snapshot?: string;
+      scope?: "setup" | "project";
+      exclusions?: ({
+        kind: "native" | "tool";
+        name: string;
+      } | {
+        kind: "skill";
+        name: string;
+        source: string;
+      })[];
+      current_snapshot?: string;
+      current_project?: string;
+      connection?: {
+        connector_id: string;
+        target_id: string;
+      };
+      files?: number;
+      bytes?: number;
+      skills?: number;
+      tools?: number;
+      tool_connections?: {
+        name: string;
+        requirement?: {
+          name: string;
+          transport: "http" | "stdio";
+          url?: string;
+          credentials: string[];
+          selection?: {
+            dialect: "exact" | "claude";
+            allow: string[] | null;
+            deny: string[];
+          };
+          resources?: ("list" | "templates" | "read")[];
+        };
+        requirement_digest?: string;
+        ready: boolean;
+        selected?: string;
+        candidates: {
+          name: string;
+          auth: string;
+        }[];
+      }[];
     };
   };
   rotateComposioSecret: {
@@ -8072,6 +8764,201 @@ export interface operations {
     };
     answer: components["Agent"];
   };
+  setNativeProviderAccount: {
+    body: {
+      workspace_id: string;
+      runtime: "cursor" | "antigravity";
+      expected_generation: number | null;
+      request_id: string;
+      label: string;
+      key: string;
+      accept_external_provider_billing: true;
+    };
+    answer: {
+      version: 1;
+      account_id: string;
+      workspace_id: string;
+      runtime: "cursor" | "antigravity";
+      label: string;
+      billing: "external_provider";
+      generation: number;
+      request_id: string;
+      state: "configured" | "revoked" | "requires_reentry";
+      reason?: string;
+      installation_fingerprint?: string;
+      verifications: {
+        account_id: string;
+        workspace_id: string;
+        generation: number;
+        runtime: "cursor" | "antigravity";
+        installation_fingerprint: string;
+        model: string;
+        request_id: string;
+        state: "pending" | "passed" | "failed";
+        reason?: "verification_failed" | "verification_interrupted" | "credential_changed";
+      }[];
+      bindings: {
+        agent_id: string;
+        binding_id: string;
+        generation: number;
+        revoked: boolean;
+      }[];
+      active_runs: {
+        run_id: string;
+        agent_id: string;
+        status: string;
+      }[];
+    };
+  };
+  setSourceHarnessCredential: {
+    body: {
+      snapshot: string;
+      revision: string;
+      expected_binding_id: string | null;
+      expected_generation: number | null;
+      request_id: string;
+      key: string;
+      accept_external_provider_billing: true;
+    };
+    answer: {
+      project_review?: {
+        snapshot: string;
+        revision: string;
+        current_project: string;
+        receipts: ({
+          run_id: string;
+          entry_id: number;
+        } | {
+          run_id: string;
+          entry_id: null;
+          attempt_epoch: number;
+        })[];
+        request_id?: string;
+        version: 1;
+        can_continue: boolean;
+        last_review?: {
+          snapshot: string;
+          revision: string;
+          current_project: string;
+          receipts: ({
+            run_id: string;
+            entry_id: number;
+          } | {
+            run_id: string;
+            entry_id: null;
+            attempt_epoch: number;
+          })[];
+          request_id: string;
+        };
+      };
+      harness_credential?: {
+        version: 1;
+        runtime: "cursor" | "antigravity";
+        billing: "external_provider";
+        state: "missing" | "configured" | "revoked" | "requires_reentry" | "unavailable";
+        binding_id: string | null;
+        generation: number | null;
+        revision: string;
+        request_id?: string;
+        reason?: string;
+        account_id?: string;
+        account_generation?: number;
+        workspace_id?: string;
+        label?: string;
+        verification?: {
+          request_id: string;
+          state: "pending" | "passed" | "failed";
+          reason?: string;
+        };
+      };
+      tool_selection?: {
+        catalog_digest?: string;
+        snapshot: string;
+        revision: string;
+        source_tools: {
+          name: string;
+          selected: boolean;
+          tools?: string[];
+          available_tools?: {
+            name: string;
+            description?: string;
+          }[];
+        }[];
+        added_tools: string[];
+      };
+      repository?: {
+        provider: "github";
+        access: "read";
+        state: "pending" | "ready" | "needs_attention";
+        server?: string;
+        owner?: string;
+        repo?: string;
+        ref?: string;
+      };
+      project_issues?: ({
+        run_id: string;
+        entry_id: number;
+        status: "pending" | "conflict" | "uncertain";
+        reason?: string;
+      } | {
+        run_id: string;
+        entry_id: null;
+        attempt_epoch: number;
+        status: "pending" | "conflict" | "uncertain";
+        reason?: string;
+      })[];
+      enabled: boolean;
+      moved: boolean;
+      state: "needs_connection" | "paused" | "syncing" | "needs_attention" | "ready" | "moved" | "conflict";
+      blockers: {
+        code: string;
+        message: string;
+        path?: string;
+      }[];
+      snapshot?: string;
+      scope?: "setup" | "project";
+      exclusions?: ({
+        kind: "native" | "tool";
+        name: string;
+      } | {
+        kind: "skill";
+        name: string;
+        source: string;
+      })[];
+      current_snapshot?: string;
+      current_project?: string;
+      connection?: {
+        connector_id: string;
+        target_id: string;
+      };
+      files?: number;
+      bytes?: number;
+      skills?: number;
+      tools?: number;
+      tool_connections?: {
+        name: string;
+        requirement?: {
+          name: string;
+          transport: "http" | "stdio";
+          url?: string;
+          credentials: string[];
+          selection?: {
+            dialect: "exact" | "claude";
+            allow: string[] | null;
+            deny: string[];
+          };
+          resources?: ("list" | "templates" | "read")[];
+        };
+        requirement_digest?: string;
+        ready: boolean;
+        selected?: string;
+        candidates: {
+          name: string;
+          auth: string;
+        }[];
+      }[];
+    };
+  };
   setSourceSync: {
     body: {
       enabled: boolean;
@@ -8105,6 +8992,26 @@ export interface operations {
             attempt_epoch: number;
           })[];
           request_id: string;
+        };
+      };
+      harness_credential?: {
+        version: 1;
+        runtime: "cursor" | "antigravity";
+        billing: "external_provider";
+        state: "missing" | "configured" | "revoked" | "requires_reentry" | "unavailable";
+        binding_id: string | null;
+        generation: number | null;
+        revision: string;
+        request_id?: string;
+        reason?: string;
+        account_id?: string;
+        account_generation?: number;
+        workspace_id?: string;
+        label?: string;
+        verification?: {
+          request_id: string;
+          state: "pending" | "passed" | "failed";
+          reason?: string;
         };
       };
       tool_selection?: {
@@ -8236,6 +9143,26 @@ export interface operations {
             attempt_epoch: number;
           })[];
           request_id: string;
+        };
+      };
+      harness_credential?: {
+        version: 1;
+        runtime: "cursor" | "antigravity";
+        billing: "external_provider";
+        state: "missing" | "configured" | "revoked" | "requires_reentry" | "unavailable";
+        binding_id: string | null;
+        generation: number | null;
+        revision: string;
+        request_id?: string;
+        reason?: string;
+        account_id?: string;
+        account_generation?: number;
+        workspace_id?: string;
+        label?: string;
+        verification?: {
+          request_id: string;
+          state: "pending" | "passed" | "failed";
+          reason?: string;
         };
       };
       tool_selection?: {
@@ -8717,6 +9644,154 @@ export interface operations {
     body: never;
     answer: Record<string, unknown>;
   };
+  unbindSourceHarnessAccount: {
+    body: {
+      workspace_id: string;
+      snapshot: string;
+      revision: string;
+      expected_binding_id: string | null;
+      expected_generation: number | null;
+      request_id: string;
+    };
+    answer: {
+      project_review?: {
+        snapshot: string;
+        revision: string;
+        current_project: string;
+        receipts: ({
+          run_id: string;
+          entry_id: number;
+        } | {
+          run_id: string;
+          entry_id: null;
+          attempt_epoch: number;
+        })[];
+        request_id?: string;
+        version: 1;
+        can_continue: boolean;
+        last_review?: {
+          snapshot: string;
+          revision: string;
+          current_project: string;
+          receipts: ({
+            run_id: string;
+            entry_id: number;
+          } | {
+            run_id: string;
+            entry_id: null;
+            attempt_epoch: number;
+          })[];
+          request_id: string;
+        };
+      };
+      harness_credential?: {
+        version: 1;
+        runtime: "cursor" | "antigravity";
+        billing: "external_provider";
+        state: "missing" | "configured" | "revoked" | "requires_reentry" | "unavailable";
+        binding_id: string | null;
+        generation: number | null;
+        revision: string;
+        request_id?: string;
+        reason?: string;
+        account_id?: string;
+        account_generation?: number;
+        workspace_id?: string;
+        label?: string;
+        verification?: {
+          request_id: string;
+          state: "pending" | "passed" | "failed";
+          reason?: string;
+        };
+      };
+      tool_selection?: {
+        catalog_digest?: string;
+        snapshot: string;
+        revision: string;
+        source_tools: {
+          name: string;
+          selected: boolean;
+          tools?: string[];
+          available_tools?: {
+            name: string;
+            description?: string;
+          }[];
+        }[];
+        added_tools: string[];
+      };
+      repository?: {
+        provider: "github";
+        access: "read";
+        state: "pending" | "ready" | "needs_attention";
+        server?: string;
+        owner?: string;
+        repo?: string;
+        ref?: string;
+      };
+      project_issues?: ({
+        run_id: string;
+        entry_id: number;
+        status: "pending" | "conflict" | "uncertain";
+        reason?: string;
+      } | {
+        run_id: string;
+        entry_id: null;
+        attempt_epoch: number;
+        status: "pending" | "conflict" | "uncertain";
+        reason?: string;
+      })[];
+      enabled: boolean;
+      moved: boolean;
+      state: "needs_connection" | "paused" | "syncing" | "needs_attention" | "ready" | "moved" | "conflict";
+      blockers: {
+        code: string;
+        message: string;
+        path?: string;
+      }[];
+      snapshot?: string;
+      scope?: "setup" | "project";
+      exclusions?: ({
+        kind: "native" | "tool";
+        name: string;
+      } | {
+        kind: "skill";
+        name: string;
+        source: string;
+      })[];
+      current_snapshot?: string;
+      current_project?: string;
+      connection?: {
+        connector_id: string;
+        target_id: string;
+      };
+      files?: number;
+      bytes?: number;
+      skills?: number;
+      tools?: number;
+      tool_connections?: {
+        name: string;
+        requirement?: {
+          name: string;
+          transport: "http" | "stdio";
+          url?: string;
+          credentials: string[];
+          selection?: {
+            dialect: "exact" | "claude";
+            allow: string[] | null;
+            deny: string[];
+          };
+          resources?: ("list" | "templates" | "read")[];
+        };
+        requirement_digest?: string;
+        ready: boolean;
+        selected?: string;
+        candidates: {
+          name: string;
+          auth: string;
+        }[];
+      }[];
+    };
+  };
   updateDefinition: {
     body: components["DefinitionInput"] | components["AgentCreate"];
     answer: components["Agent"];
@@ -9100,6 +10175,203 @@ export interface operations {
           target_id: string;
         };
       };
+    };
+  };
+  verifyNativeProviderAccount: {
+    body: {
+      workspace_id: string;
+      expected_generation: number;
+      request_id: string;
+      agent_id: string;
+      snapshot: string;
+      revision: string;
+      expected_binding_id: string;
+      expected_binding_generation: number;
+      model: string;
+      accept_external_provider_billing: true;
+    };
+    answer: {
+      version: 1;
+      account_id: string;
+      workspace_id: string;
+      runtime: "cursor" | "antigravity";
+      label: string;
+      billing: "external_provider";
+      generation: number;
+      request_id: string;
+      state: "configured" | "revoked" | "requires_reentry";
+      reason?: string;
+      installation_fingerprint?: string;
+      verifications: {
+        account_id: string;
+        workspace_id: string;
+        generation: number;
+        runtime: "cursor" | "antigravity";
+        installation_fingerprint: string;
+        model: string;
+        request_id: string;
+        state: "pending" | "passed" | "failed";
+        reason?: "verification_failed" | "verification_interrupted" | "credential_changed";
+      }[];
+      bindings: {
+        agent_id: string;
+        binding_id: string;
+        generation: number;
+        revoked: boolean;
+      }[];
+      active_runs: {
+        run_id: string;
+        agent_id: string;
+        status: string;
+      }[];
+    };
+  };
+  verifySourceHarnessCredential: {
+    body: {
+      snapshot: string;
+      revision: string;
+      expected_binding_id: string | null;
+      expected_generation: number | null;
+      request_id: string;
+      accept_external_provider_billing: true;
+    };
+    answer: {
+      project_review?: {
+        snapshot: string;
+        revision: string;
+        current_project: string;
+        receipts: ({
+          run_id: string;
+          entry_id: number;
+        } | {
+          run_id: string;
+          entry_id: null;
+          attempt_epoch: number;
+        })[];
+        request_id?: string;
+        version: 1;
+        can_continue: boolean;
+        last_review?: {
+          snapshot: string;
+          revision: string;
+          current_project: string;
+          receipts: ({
+            run_id: string;
+            entry_id: number;
+          } | {
+            run_id: string;
+            entry_id: null;
+            attempt_epoch: number;
+          })[];
+          request_id: string;
+        };
+      };
+      harness_credential?: {
+        version: 1;
+        runtime: "cursor" | "antigravity";
+        billing: "external_provider";
+        state: "missing" | "configured" | "revoked" | "requires_reentry" | "unavailable";
+        binding_id: string | null;
+        generation: number | null;
+        revision: string;
+        request_id?: string;
+        reason?: string;
+        account_id?: string;
+        account_generation?: number;
+        workspace_id?: string;
+        label?: string;
+        verification?: {
+          request_id: string;
+          state: "pending" | "passed" | "failed";
+          reason?: string;
+        };
+      };
+      tool_selection?: {
+        catalog_digest?: string;
+        snapshot: string;
+        revision: string;
+        source_tools: {
+          name: string;
+          selected: boolean;
+          tools?: string[];
+          available_tools?: {
+            name: string;
+            description?: string;
+          }[];
+        }[];
+        added_tools: string[];
+      };
+      repository?: {
+        provider: "github";
+        access: "read";
+        state: "pending" | "ready" | "needs_attention";
+        server?: string;
+        owner?: string;
+        repo?: string;
+        ref?: string;
+      };
+      project_issues?: ({
+        run_id: string;
+        entry_id: number;
+        status: "pending" | "conflict" | "uncertain";
+        reason?: string;
+      } | {
+        run_id: string;
+        entry_id: null;
+        attempt_epoch: number;
+        status: "pending" | "conflict" | "uncertain";
+        reason?: string;
+      })[];
+      enabled: boolean;
+      moved: boolean;
+      state: "needs_connection" | "paused" | "syncing" | "needs_attention" | "ready" | "moved" | "conflict";
+      blockers: {
+        code: string;
+        message: string;
+        path?: string;
+      }[];
+      snapshot?: string;
+      scope?: "setup" | "project";
+      exclusions?: ({
+        kind: "native" | "tool";
+        name: string;
+      } | {
+        kind: "skill";
+        name: string;
+        source: string;
+      })[];
+      current_snapshot?: string;
+      current_project?: string;
+      connection?: {
+        connector_id: string;
+        target_id: string;
+      };
+      files?: number;
+      bytes?: number;
+      skills?: number;
+      tools?: number;
+      tool_connections?: {
+        name: string;
+        requirement?: {
+          name: string;
+          transport: "http" | "stdio";
+          url?: string;
+          credentials: string[];
+          selection?: {
+            dialect: "exact" | "claude";
+            allow: string[] | null;
+            deny: string[];
+          };
+          resources?: ("list" | "templates" | "read")[];
+        };
+        requirement_digest?: string;
+        ready: boolean;
+        selected?: string;
+        candidates: {
+          name: string;
+          auth: string;
+        }[];
+      }[];
     };
   };
   writeHomeFile: {

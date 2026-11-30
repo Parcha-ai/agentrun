@@ -435,6 +435,13 @@ test('agent native credential authority is explicitly delegated: ordinary bearer
   await assert.rejects(serve(t, { runner: false, hostHarnessCredentials: true, accounts: true }), /requires accounts off/);
   const s = await connected(t, true, 'pi', { hostHarnessCredentials: true }), path = `/agents/${s.agent}/source/harness-credential`;
   assert.equal((await s.api('GET', '/capabilities')).body.source_deployment.harness_credentials, 1);
+  const inlineRun = await s.api('POST', '/runs', {
+    external: { source: 'host', kind: 'expert', id: 'inline-provider-free', version: 1 },
+    definition: { name: 'Inline agent', instructions: 'Answer.', tools: [], skills: [] },
+    input: { content: 'Explain setup.' },
+  });
+  assert.equal(inlineRun.status, 202, 'an inline agent without imported source state needs no native account');
+
   assert.equal((await s.api('GET', path)).status, 200);
   assert.equal((await s.worker('GET', path)).status, 401);
   const launched = await call(s.port, { path: `/?launch=${s.launchCode}` });

@@ -12,6 +12,25 @@ Archive the agent: hidden from the lists, kept with its history.
 
 Route: `POST /agents/{agent_id}/archive`.
 
+### `agentrun agents bind-source-harness-account AGENT_ID`
+
+Explicitly authorize this imported agent to use a shared account; no credential is copied.
+
+Route: `PUT /agents/{agent_id}/source/harness-account`.
+
+- `--workspace-id STRING` (string, required)
+- `--snapshot STRING` (string, required)
+- `--revision STRING` (string, required)
+- `--expected-binding-id STRING` (string, required)
+- `--expected-generation INTEGER` (integer, required)
+- `--request-id STRING` (string, required)
+- `--account-id STRING` (string, required)
+- `--account-generation INTEGER` (integer, required)
+- `--body JSON|@FILE|-` (application/json, required): The whole body: inline, from a file or from stdin. The flags above win over a JSON body's fields.
+- `--body-type TYPE` (string): The body's type, one of application/json; any other than JSON is sent as given.
+
+Built from flags alone, the body also has: `accept_external_provider_billing` `true`.
+
 ### `agentrun agents bind-source-repository AGENT_ID`
 
 Choose optional read-only repository access separately from the source setup.
@@ -114,6 +133,20 @@ Read a native connection.
 
 Route: `GET /agents/{agent_id}/native`.
 
+### `agentrun agents get-native-provider-account ACCOUNT_ID`
+
+Read nonsecret account generation, authorized agents and active-run impact.
+
+Route: `GET /native-provider/accounts/{account_id}`.
+
+- `--workspace-id STRING` (string, required)
+
+### `agentrun agents get-source-harness-credential AGENT_ID`
+
+Read agent-scoped native provider credential metadata through the delegated host.
+
+Route: `GET /agents/{agent_id}/source/harness-credential`.
+
 ### `agentrun agents get-source-sync AGENT_ID`
 
 Read source sync and managed Move readiness.
@@ -142,6 +175,14 @@ Route: `GET /agents/{agent_id}/learning/audits`.
 Each learned workflow revision's promotion: its replay's numbers and whether it serves.
 
 Route: `GET /agents/{agent_id}/learning/promotions`.
+
+### `agentrun agents list-native-provider-accounts`
+
+List shared native provider accounts in one explicit workspace through the delegated host only.
+
+Route: `GET /native-provider/accounts`.
+
+- `--workspace-id STRING` (string, required)
 
 ### `agentrun agents move-source-agent AGENT_ID`
 
@@ -188,6 +229,33 @@ Route: `POST /agents/{agent_id}/source/project-review`.
 - `--body JSON|@FILE|-` (application/json, required): The whole body: inline, from a file or from stdin. The flags above win over a JSON body's fields.
 - `--body-type TYPE` (string): The body's type, one of application/json; any other than JSON is sent as given.
 
+### `agentrun agents revoke-native-provider-account ACCOUNT_ID`
+
+Revoke one shared account generation and fence its grants while retaining encrypted audit custody.
+
+Route: `DELETE /native-provider/accounts/{account_id}`.
+
+- `--workspace-id STRING` (string, required)
+- `--runtime cursor|antigravity` (string, one of these, required)
+- `--expected-generation INTEGER` (integer, required)
+- `--request-id STRING` (string, required)
+- `--body JSON|@FILE|-` (application/json, required): The whole body: inline, from a file or from stdin. The flags above win over a JSON body's fields.
+- `--body-type TYPE` (string): The body's type, one of application/json; any other than JSON is sent as given.
+
+### `agentrun agents revoke-source-harness-credential AGENT_ID`
+
+Revoke this agent credential generation without removing its audit metadata.
+
+Route: `DELETE /agents/{agent_id}/source/harness-credential`.
+
+- `--snapshot STRING` (string, required)
+- `--revision STRING` (string, required)
+- `--expected-binding-id STRING` (string, required)
+- `--expected-generation INTEGER` (integer, required)
+- `--request-id STRING` (string, required)
+- `--body JSON|@FILE|-` (application/json, required): The whole body: inline, from a file or from stdin. The flags above win over a JSON body's fields.
+- `--body-type TYPE` (string): The body's type, one of application/json; any other than JSON is sent as given.
+
 ### `agentrun agents runs AGENT_ID`
 
 The agent's runs index.
@@ -200,6 +268,40 @@ Route: `GET /agents/{agent_id}/runs`.
 - `--scope active|review` (string, one of these): Factory active executions (including archived) or unarchived terminal escalations and failures for this agent, excluding imports. Uses keyset cursors bound to filters; incompatible with status and archived. Default scoped page size 50, maximum 100.
 - `--label STRING` (string): Only runs holding this label: `<key>:<value>`, split at the first `:` (a key holds none). Once per request; a second `label`, or one that does not read as a label, is 400.
 - `--all` (boolean, this CLI's own): every page: follows next_cursor and prints one list, its next_cursor null; stops past 1000 pages, exit 1
+
+### `agentrun agents set-native-provider-account ACCOUNT_ID`
+
+Create or rotate one sealed shared account generation without granting agents or calling a model.
+
+Route: `PUT /native-provider/accounts/{account_id}`.
+
+- `--workspace-id STRING` (string, required)
+- `--runtime cursor|antigravity` (string, one of these, required)
+- `--expected-generation INTEGER` (integer, required)
+- `--request-id STRING` (string, required)
+- `--label STRING` (string, required)
+- `--key STRING` (string, required)
+- `--body JSON|@FILE|-` (application/json, required): The whole body: inline, from a file or from stdin. The flags above win over a JSON body's fields.
+- `--body-type TYPE` (string): The body's type, one of application/json; any other than JSON is sent as given.
+
+Built from flags alone, the body also has: `accept_external_provider_billing` `true`.
+
+### `agentrun agents set-source-harness-credential AGENT_ID`
+
+Save a write-only native key with separate provider billing consent; does not verify or run the model.
+
+Route: `PUT /agents/{agent_id}/source/harness-credential`.
+
+- `--snapshot STRING` (string, required)
+- `--revision STRING` (string, required)
+- `--expected-binding-id STRING` (string, required)
+- `--expected-generation INTEGER` (integer, required)
+- `--request-id STRING` (string, required)
+- `--key STRING` (string, required)
+- `--body JSON|@FILE|-` (application/json, required): The whole body: inline, from a file or from stdin. The flags above win over a JSON body's fields.
+- `--body-type TYPE` (string): The body's type, one of application/json; any other than JSON is sent as given.
+
+Built from flags alone, the body also has: `accept_external_provider_billing` `true`.
 
 ### `agentrun agents set-source-sync AGENT_ID`
 
@@ -229,6 +331,21 @@ Show the archived agent in the lists again.
 
 Route: `POST /agents/{agent_id}/unarchive`.
 
+### `agentrun agents unbind-source-harness-account AGENT_ID`
+
+Revoke only this agent authorization, retaining the shared account and other explicit grants.
+
+Route: `DELETE /agents/{agent_id}/source/harness-account`.
+
+- `--workspace-id STRING` (string, required)
+- `--snapshot STRING` (string, required)
+- `--revision STRING` (string, required)
+- `--expected-binding-id STRING` (string, required)
+- `--expected-generation INTEGER` (integer, required)
+- `--request-id STRING` (string, required)
+- `--body JSON|@FILE|-` (application/json, required): The whole body: inline, from a file or from stdin. The flags above win over a JSON body's fields.
+- `--body-type TYPE` (string): The body's type, one of application/json; any other than JSON is sent as given.
+
 ### `agentrun agents update AGENT_ID`
 
 Replace the agent's definition.
@@ -253,6 +370,42 @@ Route: `POST /agents/{agent_id}/source/validate`.
 Check native CLI and sign-in without a paid model call.
 
 Route: `POST /agents/{agent_id}/native/verify`.
+
+### `agentrun agents verify-native-provider-account ACCOUNT_ID`
+
+Explicitly check an authorized agent native model on this account generation; may incur provider charges and never replays automatically.
+
+Route: `POST /native-provider/accounts/{account_id}/verify`.
+
+- `--workspace-id STRING` (string, required)
+- `--expected-generation INTEGER` (integer, required)
+- `--request-id STRING` (string, required)
+- `--agent-id STRING` (string, required)
+- `--snapshot STRING` (string, required)
+- `--revision STRING` (string, required)
+- `--expected-binding-id STRING` (string, required)
+- `--expected-binding-generation INTEGER` (integer, required)
+- `--model STRING` (string, required)
+- `--body JSON|@FILE|-` (application/json, required): The whole body: inline, from a file or from stdin. The flags above win over a JSON body's fields.
+- `--body-type TYPE` (string): The body's type, one of application/json; any other than JSON is sent as given.
+
+Built from flags alone, the body also has: `accept_external_provider_billing` `true`.
+
+### `agentrun agents verify-source-harness-credential AGENT_ID`
+
+Explicitly verify one saved Antigravity credential generation on its selected model; may incur provider charges and is never automatically retried.
+
+Route: `POST /agents/{agent_id}/source/harness-credential/verify`.
+
+- `--snapshot STRING` (string, required)
+- `--revision STRING` (string, required)
+- `--expected-binding-id STRING` (string, required)
+- `--expected-generation INTEGER` (integer, required)
+- `--request-id STRING` (string, required)
+- `--body JSON|@FILE|-` (application/json, required): The whole body: inline, from a file or from stdin. The flags above win over a JSON body's fields.
+- `--body-type TYPE` (string): The body's type, one of application/json; any other than JSON is sent as given.
+
+Built from flags alone, the body also has: `accept_external_provider_billing` `true`.
 
 ## api-keys
 

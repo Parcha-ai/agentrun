@@ -44,6 +44,30 @@ __all__ = [
     "ApplyTemplateResponseObject2WebhookSecretsItem",
     "ArchiveAgentResponse",
     "ArchiveRunResponse",
+    "BindSourceHarnessAccountBody",
+    "BindSourceHarnessAccountResponse",
+    "BindSourceHarnessAccountResponseBlockersItem",
+    "BindSourceHarnessAccountResponseConnection",
+    "BindSourceHarnessAccountResponseExclusionsItem1",
+    "BindSourceHarnessAccountResponseExclusionsItem2",
+    "BindSourceHarnessAccountResponseHarnessCredential",
+    "BindSourceHarnessAccountResponseHarnessCredentialVerification",
+    "BindSourceHarnessAccountResponseProjectIssuesItem1",
+    "BindSourceHarnessAccountResponseProjectIssuesItem2",
+    "BindSourceHarnessAccountResponseProjectReview",
+    "BindSourceHarnessAccountResponseProjectReviewLastReview",
+    "BindSourceHarnessAccountResponseProjectReviewLastReviewReceiptsItem1",
+    "BindSourceHarnessAccountResponseProjectReviewLastReviewReceiptsItem2",
+    "BindSourceHarnessAccountResponseProjectReviewReceiptsItem1",
+    "BindSourceHarnessAccountResponseProjectReviewReceiptsItem2",
+    "BindSourceHarnessAccountResponseRepository",
+    "BindSourceHarnessAccountResponseToolConnectionsItem",
+    "BindSourceHarnessAccountResponseToolConnectionsItemCandidatesItem",
+    "BindSourceHarnessAccountResponseToolConnectionsItemRequirement",
+    "BindSourceHarnessAccountResponseToolConnectionsItemRequirementSelection",
+    "BindSourceHarnessAccountResponseToolSelection",
+    "BindSourceHarnessAccountResponseToolSelectionSourceToolsItem",
+    "BindSourceHarnessAccountResponseToolSelectionSourceToolsItemAvailableToolsItem",
     "BindSourceRepositoryBody",
     "BindSourceRepositoryBodyObject1",
     "BindSourceRepositoryBodyObject2",
@@ -53,6 +77,8 @@ __all__ = [
     "BindSourceRepositoryResponseConnection",
     "BindSourceRepositoryResponseExclusionsItem1",
     "BindSourceRepositoryResponseExclusionsItem2",
+    "BindSourceRepositoryResponseHarnessCredential",
+    "BindSourceRepositoryResponseHarnessCredentialVerification",
     "BindSourceRepositoryResponseProjectIssuesItem1",
     "BindSourceRepositoryResponseProjectIssuesItem2",
     "BindSourceRepositoryResponseProjectReview",
@@ -76,6 +102,8 @@ __all__ = [
     "BindSourceToolResponseConnection",
     "BindSourceToolResponseExclusionsItem1",
     "BindSourceToolResponseExclusionsItem2",
+    "BindSourceToolResponseHarnessCredential",
+    "BindSourceToolResponseHarnessCredentialVerification",
     "BindSourceToolResponseProjectIssuesItem1",
     "BindSourceToolResponseProjectIssuesItem2",
     "BindSourceToolResponseProjectReview",
@@ -517,6 +545,10 @@ __all__ = [
     "GetModelGatewayResponse",
     "GetModelGatewayResponseModels",
     "GetModelGatewayResponseSecret",
+    "GetNativeProviderAccountResponse",
+    "GetNativeProviderAccountResponseActiveRunsItem",
+    "GetNativeProviderAccountResponseBindingsItem",
+    "GetNativeProviderAccountResponseVerificationsItem",
     "GetNativeResponse",
     "GetNativeResponseNative",
     "GetNativeResponseNativeCapabilities",
@@ -584,11 +616,36 @@ __all__ = [
     "GetSlackResponseObject2",
     "GetSlackResponseObject2Disabled",
     "GetSlackResponseObject2Events",
+    "GetSourceHarnessCredentialResponse",
+    "GetSourceHarnessCredentialResponseBlockersItem",
+    "GetSourceHarnessCredentialResponseConnection",
+    "GetSourceHarnessCredentialResponseExclusionsItem1",
+    "GetSourceHarnessCredentialResponseExclusionsItem2",
+    "GetSourceHarnessCredentialResponseHarnessCredential",
+    "GetSourceHarnessCredentialResponseHarnessCredentialVerification",
+    "GetSourceHarnessCredentialResponseProjectIssuesItem1",
+    "GetSourceHarnessCredentialResponseProjectIssuesItem2",
+    "GetSourceHarnessCredentialResponseProjectReview",
+    "GetSourceHarnessCredentialResponseProjectReviewLastReview",
+    "GetSourceHarnessCredentialResponseProjectReviewLastReviewReceiptsItem1",
+    "GetSourceHarnessCredentialResponseProjectReviewLastReviewReceiptsItem2",
+    "GetSourceHarnessCredentialResponseProjectReviewReceiptsItem1",
+    "GetSourceHarnessCredentialResponseProjectReviewReceiptsItem2",
+    "GetSourceHarnessCredentialResponseRepository",
+    "GetSourceHarnessCredentialResponseToolConnectionsItem",
+    "GetSourceHarnessCredentialResponseToolConnectionsItemCandidatesItem",
+    "GetSourceHarnessCredentialResponseToolConnectionsItemRequirement",
+    "GetSourceHarnessCredentialResponseToolConnectionsItemRequirementSelection",
+    "GetSourceHarnessCredentialResponseToolSelection",
+    "GetSourceHarnessCredentialResponseToolSelectionSourceToolsItem",
+    "GetSourceHarnessCredentialResponseToolSelectionSourceToolsItemAvailableToolsItem",
     "GetSourceSyncResponse",
     "GetSourceSyncResponseBlockersItem",
     "GetSourceSyncResponseConnection",
     "GetSourceSyncResponseExclusionsItem1",
     "GetSourceSyncResponseExclusionsItem2",
+    "GetSourceSyncResponseHarnessCredential",
+    "GetSourceSyncResponseHarnessCredentialVerification",
     "GetSourceSyncResponseProjectIssuesItem1",
     "GetSourceSyncResponseProjectIssuesItem2",
     "GetSourceSyncResponseProjectReview",
@@ -876,6 +933,11 @@ __all__ = [
     "ListMcpServersResponseServersItemComposioAccount",
     "ListMcpServersResponseServersItemOauth",
     "ListMcpServersResponseServersItemToolsItem",
+    "ListNativeProviderAccountsResponse",
+    "ListNativeProviderAccountsResponseAccountsItem",
+    "ListNativeProviderAccountsResponseAccountsItemActiveRunsItem",
+    "ListNativeProviderAccountsResponseAccountsItemBindingsItem",
+    "ListNativeProviderAccountsResponseAccountsItemVerificationsItem",
     "ListRemoteConnectorsResponse",
     "ListRemoteConnectorsResponseConnectorsItem",
     "ListRemoteConnectorsResponseConnectorsItemCapabilities",
@@ -987,6 +1049,8 @@ __all__ = [
     "MoveSourceAgentResponseSourceConnection",
     "MoveSourceAgentResponseSourceExclusionsItem1",
     "MoveSourceAgentResponseSourceExclusionsItem2",
+    "MoveSourceAgentResponseSourceHarnessCredential",
+    "MoveSourceAgentResponseSourceHarnessCredentialVerification",
     "MoveSourceAgentResponseSourceProjectIssuesItem1",
     "MoveSourceAgentResponseSourceProjectIssuesItem2",
     "MoveSourceAgentResponseSourceProjectReview",
@@ -1105,6 +1169,8 @@ __all__ = [
     "ResolveSourceSyncResponseSourceConnection",
     "ResolveSourceSyncResponseSourceExclusionsItem1",
     "ResolveSourceSyncResponseSourceExclusionsItem2",
+    "ResolveSourceSyncResponseSourceHarnessCredential",
+    "ResolveSourceSyncResponseSourceHarnessCredentialVerification",
     "ResolveSourceSyncResponseSourceProjectIssuesItem1",
     "ResolveSourceSyncResponseSourceProjectIssuesItem2",
     "ResolveSourceSyncResponseSourceProjectReview",
@@ -1147,6 +1213,8 @@ __all__ = [
     "ReviewSourceProjectResponseConnection",
     "ReviewSourceProjectResponseExclusionsItem1",
     "ReviewSourceProjectResponseExclusionsItem2",
+    "ReviewSourceProjectResponseHarnessCredential",
+    "ReviewSourceProjectResponseHarnessCredentialVerification",
     "ReviewSourceProjectResponseProjectIssuesItem1",
     "ReviewSourceProjectResponseProjectIssuesItem2",
     "ReviewSourceProjectResponseProjectReview",
@@ -1165,9 +1233,38 @@ __all__ = [
     "ReviewSourceProjectResponseToolSelectionSourceToolsItemAvailableToolsItem",
     "RevisionsResource",
     "RevokeCliLearningResponse",
+    "RevokeNativeProviderAccountBody",
+    "RevokeNativeProviderAccountResponse",
+    "RevokeNativeProviderAccountResponseActiveRunsItem",
+    "RevokeNativeProviderAccountResponseBindingsItem",
+    "RevokeNativeProviderAccountResponseVerificationsItem",
     "RevokeRemoteConnectorResponse",
     "RevokeRemoteConnectorResponseConnector",
     "RevokeRemoteConnectorResponseConnectorCapabilities",
+    "RevokeSourceHarnessCredentialBody",
+    "RevokeSourceHarnessCredentialResponse",
+    "RevokeSourceHarnessCredentialResponseBlockersItem",
+    "RevokeSourceHarnessCredentialResponseConnection",
+    "RevokeSourceHarnessCredentialResponseExclusionsItem1",
+    "RevokeSourceHarnessCredentialResponseExclusionsItem2",
+    "RevokeSourceHarnessCredentialResponseHarnessCredential",
+    "RevokeSourceHarnessCredentialResponseHarnessCredentialVerification",
+    "RevokeSourceHarnessCredentialResponseProjectIssuesItem1",
+    "RevokeSourceHarnessCredentialResponseProjectIssuesItem2",
+    "RevokeSourceHarnessCredentialResponseProjectReview",
+    "RevokeSourceHarnessCredentialResponseProjectReviewLastReview",
+    "RevokeSourceHarnessCredentialResponseProjectReviewLastReviewReceiptsItem1",
+    "RevokeSourceHarnessCredentialResponseProjectReviewLastReviewReceiptsItem2",
+    "RevokeSourceHarnessCredentialResponseProjectReviewReceiptsItem1",
+    "RevokeSourceHarnessCredentialResponseProjectReviewReceiptsItem2",
+    "RevokeSourceHarnessCredentialResponseRepository",
+    "RevokeSourceHarnessCredentialResponseToolConnectionsItem",
+    "RevokeSourceHarnessCredentialResponseToolConnectionsItemCandidatesItem",
+    "RevokeSourceHarnessCredentialResponseToolConnectionsItemRequirement",
+    "RevokeSourceHarnessCredentialResponseToolConnectionsItemRequirementSelection",
+    "RevokeSourceHarnessCredentialResponseToolSelection",
+    "RevokeSourceHarnessCredentialResponseToolSelectionSourceToolsItem",
+    "RevokeSourceHarnessCredentialResponseToolSelectionSourceToolsItemAvailableToolsItem",
     "RotateComposioSecretResponse",
     "RotateTriggerSecretResponse",
     "RotateWebhookSecretResponse",
@@ -1332,12 +1429,43 @@ __all__ = [
     "ServerResource",
     "SetCurrentBody",
     "SetCurrentResponse",
+    "SetNativeProviderAccountBody",
+    "SetNativeProviderAccountResponse",
+    "SetNativeProviderAccountResponseActiveRunsItem",
+    "SetNativeProviderAccountResponseBindingsItem",
+    "SetNativeProviderAccountResponseVerificationsItem",
+    "SetSourceHarnessCredentialBody",
+    "SetSourceHarnessCredentialResponse",
+    "SetSourceHarnessCredentialResponseBlockersItem",
+    "SetSourceHarnessCredentialResponseConnection",
+    "SetSourceHarnessCredentialResponseExclusionsItem1",
+    "SetSourceHarnessCredentialResponseExclusionsItem2",
+    "SetSourceHarnessCredentialResponseHarnessCredential",
+    "SetSourceHarnessCredentialResponseHarnessCredentialVerification",
+    "SetSourceHarnessCredentialResponseProjectIssuesItem1",
+    "SetSourceHarnessCredentialResponseProjectIssuesItem2",
+    "SetSourceHarnessCredentialResponseProjectReview",
+    "SetSourceHarnessCredentialResponseProjectReviewLastReview",
+    "SetSourceHarnessCredentialResponseProjectReviewLastReviewReceiptsItem1",
+    "SetSourceHarnessCredentialResponseProjectReviewLastReviewReceiptsItem2",
+    "SetSourceHarnessCredentialResponseProjectReviewReceiptsItem1",
+    "SetSourceHarnessCredentialResponseProjectReviewReceiptsItem2",
+    "SetSourceHarnessCredentialResponseRepository",
+    "SetSourceHarnessCredentialResponseToolConnectionsItem",
+    "SetSourceHarnessCredentialResponseToolConnectionsItemCandidatesItem",
+    "SetSourceHarnessCredentialResponseToolConnectionsItemRequirement",
+    "SetSourceHarnessCredentialResponseToolConnectionsItemRequirementSelection",
+    "SetSourceHarnessCredentialResponseToolSelection",
+    "SetSourceHarnessCredentialResponseToolSelectionSourceToolsItem",
+    "SetSourceHarnessCredentialResponseToolSelectionSourceToolsItemAvailableToolsItem",
     "SetSourceSyncBody",
     "SetSourceSyncResponse",
     "SetSourceSyncResponseBlockersItem",
     "SetSourceSyncResponseConnection",
     "SetSourceSyncResponseExclusionsItem1",
     "SetSourceSyncResponseExclusionsItem2",
+    "SetSourceSyncResponseHarnessCredential",
+    "SetSourceSyncResponseHarnessCredentialVerification",
     "SetSourceSyncResponseProjectIssuesItem1",
     "SetSourceSyncResponseProjectIssuesItem2",
     "SetSourceSyncResponseProjectReview",
@@ -1361,6 +1489,8 @@ __all__ = [
     "SetSourceToolSelectionResponseConnection",
     "SetSourceToolSelectionResponseExclusionsItem1",
     "SetSourceToolSelectionResponseExclusionsItem2",
+    "SetSourceToolSelectionResponseHarnessCredential",
+    "SetSourceToolSelectionResponseHarnessCredentialVerification",
     "SetSourceToolSelectionResponseProjectIssuesItem1",
     "SetSourceToolSelectionResponseProjectIssuesItem2",
     "SetSourceToolSelectionResponseProjectReview",
@@ -1465,6 +1595,30 @@ __all__ = [
     "TurnOnClaudeLoginResponseSignIn",
     "UnarchiveAgentResponse",
     "UnarchiveRunResponse",
+    "UnbindSourceHarnessAccountBody",
+    "UnbindSourceHarnessAccountResponse",
+    "UnbindSourceHarnessAccountResponseBlockersItem",
+    "UnbindSourceHarnessAccountResponseConnection",
+    "UnbindSourceHarnessAccountResponseExclusionsItem1",
+    "UnbindSourceHarnessAccountResponseExclusionsItem2",
+    "UnbindSourceHarnessAccountResponseHarnessCredential",
+    "UnbindSourceHarnessAccountResponseHarnessCredentialVerification",
+    "UnbindSourceHarnessAccountResponseProjectIssuesItem1",
+    "UnbindSourceHarnessAccountResponseProjectIssuesItem2",
+    "UnbindSourceHarnessAccountResponseProjectReview",
+    "UnbindSourceHarnessAccountResponseProjectReviewLastReview",
+    "UnbindSourceHarnessAccountResponseProjectReviewLastReviewReceiptsItem1",
+    "UnbindSourceHarnessAccountResponseProjectReviewLastReviewReceiptsItem2",
+    "UnbindSourceHarnessAccountResponseProjectReviewReceiptsItem1",
+    "UnbindSourceHarnessAccountResponseProjectReviewReceiptsItem2",
+    "UnbindSourceHarnessAccountResponseRepository",
+    "UnbindSourceHarnessAccountResponseToolConnectionsItem",
+    "UnbindSourceHarnessAccountResponseToolConnectionsItemCandidatesItem",
+    "UnbindSourceHarnessAccountResponseToolConnectionsItemRequirement",
+    "UnbindSourceHarnessAccountResponseToolConnectionsItemRequirementSelection",
+    "UnbindSourceHarnessAccountResponseToolSelection",
+    "UnbindSourceHarnessAccountResponseToolSelectionSourceToolsItem",
+    "UnbindSourceHarnessAccountResponseToolSelectionSourceToolsItemAvailableToolsItem",
     "UpdateDefinitionBody",
     "UpdateDefinitionResponse",
     "UpdateTriggerBody",
@@ -1550,12 +1704,41 @@ __all__ = [
     "ValidateWorkflowBody",
     "ValidateWorkflowResponse",
     "ValidateWorkflowResponseIssuesItem",
+    "VerifyNativeProviderAccountBody",
+    "VerifyNativeProviderAccountResponse",
+    "VerifyNativeProviderAccountResponseActiveRunsItem",
+    "VerifyNativeProviderAccountResponseBindingsItem",
+    "VerifyNativeProviderAccountResponseVerificationsItem",
     "VerifyNativeResponse",
     "VerifyNativeResponseNative",
     "VerifyNativeResponseNativeCapabilities",
     "VerifyNativeResponseNativeConfigurationItem",
     "VerifyNativeResponseNativeRemote",
     "VerifyNativeResponseNativeSelector",
+    "VerifySourceHarnessCredentialBody",
+    "VerifySourceHarnessCredentialResponse",
+    "VerifySourceHarnessCredentialResponseBlockersItem",
+    "VerifySourceHarnessCredentialResponseConnection",
+    "VerifySourceHarnessCredentialResponseExclusionsItem1",
+    "VerifySourceHarnessCredentialResponseExclusionsItem2",
+    "VerifySourceHarnessCredentialResponseHarnessCredential",
+    "VerifySourceHarnessCredentialResponseHarnessCredentialVerification",
+    "VerifySourceHarnessCredentialResponseProjectIssuesItem1",
+    "VerifySourceHarnessCredentialResponseProjectIssuesItem2",
+    "VerifySourceHarnessCredentialResponseProjectReview",
+    "VerifySourceHarnessCredentialResponseProjectReviewLastReview",
+    "VerifySourceHarnessCredentialResponseProjectReviewLastReviewReceiptsItem1",
+    "VerifySourceHarnessCredentialResponseProjectReviewLastReviewReceiptsItem2",
+    "VerifySourceHarnessCredentialResponseProjectReviewReceiptsItem1",
+    "VerifySourceHarnessCredentialResponseProjectReviewReceiptsItem2",
+    "VerifySourceHarnessCredentialResponseRepository",
+    "VerifySourceHarnessCredentialResponseToolConnectionsItem",
+    "VerifySourceHarnessCredentialResponseToolConnectionsItemCandidatesItem",
+    "VerifySourceHarnessCredentialResponseToolConnectionsItemRequirement",
+    "VerifySourceHarnessCredentialResponseToolConnectionsItemRequirementSelection",
+    "VerifySourceHarnessCredentialResponseToolSelection",
+    "VerifySourceHarnessCredentialResponseToolSelectionSourceToolsItem",
+    "VerifySourceHarnessCredentialResponseToolSelectionSourceToolsItemAvailableToolsItem",
     "WebhookResource",
     "WorkflowsResource",
     "WriteHomeFileResponse",
@@ -1563,6 +1746,240 @@ __all__ = [
 
 
 ArchiveAgentResponse: TypeAlias = "dict[str, Any]"
+
+
+class BindSourceHarnessAccountBody(TypedDict):
+    workspace_id: str
+    snapshot: str
+    revision: str
+    expected_binding_id: str | None
+    expected_generation: int | None
+    request_id: str
+    account_id: str
+    account_generation: int
+    accept_external_provider_billing: Literal[True]
+
+
+class _BindSourceHarnessAccountResponseRequired(TypedDict):
+    enabled: bool
+    moved: bool
+    state: Literal["needs_connection", "paused", "syncing", "needs_attention", "ready", "moved", "conflict"]
+    blockers: list[BindSourceHarnessAccountResponseBlockersItem]
+
+
+class BindSourceHarnessAccountResponse(_BindSourceHarnessAccountResponseRequired, total=False):
+    project_review: BindSourceHarnessAccountResponseProjectReview
+    harness_credential: BindSourceHarnessAccountResponseHarnessCredential
+    tool_selection: BindSourceHarnessAccountResponseToolSelection
+    repository: BindSourceHarnessAccountResponseRepository
+    project_issues: list[BindSourceHarnessAccountResponseProjectIssuesItem1 | BindSourceHarnessAccountResponseProjectIssuesItem2]
+    snapshot: str
+    scope: Literal["setup", "project"]
+    exclusions: list[BindSourceHarnessAccountResponseExclusionsItem1 | BindSourceHarnessAccountResponseExclusionsItem2]
+    current_snapshot: str
+    current_project: str
+    connection: BindSourceHarnessAccountResponseConnection
+    files: int
+    bytes: int
+    skills: int
+    tools: int
+    tool_connections: list[BindSourceHarnessAccountResponseToolConnectionsItem]
+
+
+class _BindSourceHarnessAccountResponseProjectReviewRequired(TypedDict):
+    snapshot: str
+    revision: str
+    current_project: str
+    receipts: list[BindSourceHarnessAccountResponseProjectReviewReceiptsItem1 | BindSourceHarnessAccountResponseProjectReviewReceiptsItem2]
+    version: Literal[1]
+    can_continue: bool
+
+
+class BindSourceHarnessAccountResponseProjectReview(_BindSourceHarnessAccountResponseProjectReviewRequired, total=False):
+    request_id: str
+    last_review: BindSourceHarnessAccountResponseProjectReviewLastReview
+
+
+class BindSourceHarnessAccountResponseProjectReviewReceiptsItem1(TypedDict):
+    run_id: str
+    entry_id: int
+
+
+class BindSourceHarnessAccountResponseProjectReviewReceiptsItem2(TypedDict):
+    run_id: str
+    entry_id: None
+    attempt_epoch: int
+
+
+class BindSourceHarnessAccountResponseProjectReviewLastReview(TypedDict):
+    snapshot: str
+    revision: str
+    current_project: str
+    receipts: list[BindSourceHarnessAccountResponseProjectReviewLastReviewReceiptsItem1 | BindSourceHarnessAccountResponseProjectReviewLastReviewReceiptsItem2]
+    request_id: str
+
+
+class BindSourceHarnessAccountResponseProjectReviewLastReviewReceiptsItem1(TypedDict):
+    run_id: str
+    entry_id: int
+
+
+class BindSourceHarnessAccountResponseProjectReviewLastReviewReceiptsItem2(TypedDict):
+    run_id: str
+    entry_id: None
+    attempt_epoch: int
+
+
+class _BindSourceHarnessAccountResponseHarnessCredentialRequired(TypedDict):
+    version: Literal[1]
+    runtime: Literal["cursor", "antigravity"]
+    billing: Literal["external_provider"]
+    state: Literal["missing", "configured", "revoked", "requires_reentry", "unavailable"]
+    binding_id: str | None
+    generation: int | None
+    revision: str
+
+
+class BindSourceHarnessAccountResponseHarnessCredential(_BindSourceHarnessAccountResponseHarnessCredentialRequired, total=False):
+    request_id: str
+    reason: str
+    account_id: str
+    account_generation: int
+    workspace_id: str
+    label: str
+    verification: BindSourceHarnessAccountResponseHarnessCredentialVerification
+
+
+class _BindSourceHarnessAccountResponseHarnessCredentialVerificationRequired(TypedDict):
+    request_id: str
+    state: Literal["pending", "passed", "failed"]
+
+
+class BindSourceHarnessAccountResponseHarnessCredentialVerification(_BindSourceHarnessAccountResponseHarnessCredentialVerificationRequired, total=False):
+    reason: str
+
+
+class _BindSourceHarnessAccountResponseToolSelectionRequired(TypedDict):
+    snapshot: str
+    revision: str
+    source_tools: list[BindSourceHarnessAccountResponseToolSelectionSourceToolsItem]
+    added_tools: list[str]
+
+
+class BindSourceHarnessAccountResponseToolSelection(_BindSourceHarnessAccountResponseToolSelectionRequired, total=False):
+    catalog_digest: str
+
+
+class _BindSourceHarnessAccountResponseToolSelectionSourceToolsItemRequired(TypedDict):
+    name: str
+    selected: bool
+
+
+class BindSourceHarnessAccountResponseToolSelectionSourceToolsItem(_BindSourceHarnessAccountResponseToolSelectionSourceToolsItemRequired, total=False):
+    tools: list[str]
+    available_tools: list[BindSourceHarnessAccountResponseToolSelectionSourceToolsItemAvailableToolsItem]
+
+
+class _BindSourceHarnessAccountResponseToolSelectionSourceToolsItemAvailableToolsItemRequired(TypedDict):
+    name: str
+
+
+class BindSourceHarnessAccountResponseToolSelectionSourceToolsItemAvailableToolsItem(_BindSourceHarnessAccountResponseToolSelectionSourceToolsItemAvailableToolsItemRequired, total=False):
+    description: str
+
+
+class _BindSourceHarnessAccountResponseRepositoryRequired(TypedDict):
+    provider: Literal["github"]
+    access: Literal["read"]
+    state: Literal["pending", "ready", "needs_attention"]
+
+
+class BindSourceHarnessAccountResponseRepository(_BindSourceHarnessAccountResponseRepositoryRequired, total=False):
+    server: str
+    owner: str
+    repo: str
+    ref: str
+
+
+class _BindSourceHarnessAccountResponseProjectIssuesItem1Required(TypedDict):
+    run_id: str
+    entry_id: int
+    status: Literal["pending", "conflict", "uncertain"]
+
+
+class BindSourceHarnessAccountResponseProjectIssuesItem1(_BindSourceHarnessAccountResponseProjectIssuesItem1Required, total=False):
+    reason: str
+
+
+class _BindSourceHarnessAccountResponseProjectIssuesItem2Required(TypedDict):
+    run_id: str
+    entry_id: None
+    attempt_epoch: int
+    status: Literal["pending", "conflict", "uncertain"]
+
+
+class BindSourceHarnessAccountResponseProjectIssuesItem2(_BindSourceHarnessAccountResponseProjectIssuesItem2Required, total=False):
+    reason: str
+
+
+class _BindSourceHarnessAccountResponseBlockersItemRequired(TypedDict):
+    code: str
+    message: str
+
+
+class BindSourceHarnessAccountResponseBlockersItem(_BindSourceHarnessAccountResponseBlockersItemRequired, total=False):
+    path: str
+
+
+class BindSourceHarnessAccountResponseExclusionsItem1(TypedDict):
+    kind: Literal["native", "tool"]
+    name: str
+
+
+class BindSourceHarnessAccountResponseExclusionsItem2(TypedDict):
+    kind: Literal["skill"]
+    name: str
+    source: str
+
+
+class BindSourceHarnessAccountResponseConnection(TypedDict):
+    connector_id: str
+    target_id: str
+
+
+class _BindSourceHarnessAccountResponseToolConnectionsItemRequired(TypedDict):
+    name: str
+    ready: bool
+    candidates: list[BindSourceHarnessAccountResponseToolConnectionsItemCandidatesItem]
+
+
+class BindSourceHarnessAccountResponseToolConnectionsItem(_BindSourceHarnessAccountResponseToolConnectionsItemRequired, total=False):
+    requirement: BindSourceHarnessAccountResponseToolConnectionsItemRequirement
+    requirement_digest: str
+    selected: str
+
+
+class _BindSourceHarnessAccountResponseToolConnectionsItemRequirementRequired(TypedDict):
+    name: str
+    transport: Literal["http", "stdio"]
+    credentials: list[str]
+
+
+class BindSourceHarnessAccountResponseToolConnectionsItemRequirement(_BindSourceHarnessAccountResponseToolConnectionsItemRequirementRequired, total=False):
+    url: str
+    selection: BindSourceHarnessAccountResponseToolConnectionsItemRequirementSelection
+    resources: list[Literal["list", "templates", "read"]]
+
+
+class BindSourceHarnessAccountResponseToolConnectionsItemRequirementSelection(TypedDict):
+    dialect: Literal["exact", "claude"]
+    allow: list[str] | None
+    deny: list[str]
+
+
+class BindSourceHarnessAccountResponseToolConnectionsItemCandidatesItem(TypedDict):
+    name: str
+    auth: str
 
 
 BindSourceRepositoryBody: TypeAlias = "BindSourceRepositoryBodyObject1 | BindSourceRepositoryBodyObject2 | BindSourceRepositoryBodyObject3"
@@ -1598,6 +2015,7 @@ class _BindSourceRepositoryResponseRequired(TypedDict):
 
 class BindSourceRepositoryResponse(_BindSourceRepositoryResponseRequired, total=False):
     project_review: BindSourceRepositoryResponseProjectReview
+    harness_credential: BindSourceRepositoryResponseHarnessCredential
     tool_selection: BindSourceRepositoryResponseToolSelection
     repository: BindSourceRepositoryResponseRepository
     project_issues: list[BindSourceRepositoryResponseProjectIssuesItem1 | BindSourceRepositoryResponseProjectIssuesItem2]
@@ -1656,6 +2074,35 @@ class BindSourceRepositoryResponseProjectReviewLastReviewReceiptsItem2(TypedDict
     run_id: str
     entry_id: None
     attempt_epoch: int
+
+
+class _BindSourceRepositoryResponseHarnessCredentialRequired(TypedDict):
+    version: Literal[1]
+    runtime: Literal["cursor", "antigravity"]
+    billing: Literal["external_provider"]
+    state: Literal["missing", "configured", "revoked", "requires_reentry", "unavailable"]
+    binding_id: str | None
+    generation: int | None
+    revision: str
+
+
+class BindSourceRepositoryResponseHarnessCredential(_BindSourceRepositoryResponseHarnessCredentialRequired, total=False):
+    request_id: str
+    reason: str
+    account_id: str
+    account_generation: int
+    workspace_id: str
+    label: str
+    verification: BindSourceRepositoryResponseHarnessCredentialVerification
+
+
+class _BindSourceRepositoryResponseHarnessCredentialVerificationRequired(TypedDict):
+    request_id: str
+    state: Literal["pending", "passed", "failed"]
+
+
+class BindSourceRepositoryResponseHarnessCredentialVerification(_BindSourceRepositoryResponseHarnessCredentialVerificationRequired, total=False):
+    reason: str
 
 
 class _BindSourceRepositoryResponseToolSelectionRequired(TypedDict):
@@ -1806,6 +2253,7 @@ class _BindSourceToolResponseRequired(TypedDict):
 
 class BindSourceToolResponse(_BindSourceToolResponseRequired, total=False):
     project_review: BindSourceToolResponseProjectReview
+    harness_credential: BindSourceToolResponseHarnessCredential
     tool_selection: BindSourceToolResponseToolSelection
     repository: BindSourceToolResponseRepository
     project_issues: list[BindSourceToolResponseProjectIssuesItem1 | BindSourceToolResponseProjectIssuesItem2]
@@ -1864,6 +2312,35 @@ class BindSourceToolResponseProjectReviewLastReviewReceiptsItem2(TypedDict):
     run_id: str
     entry_id: None
     attempt_epoch: int
+
+
+class _BindSourceToolResponseHarnessCredentialRequired(TypedDict):
+    version: Literal[1]
+    runtime: Literal["cursor", "antigravity"]
+    billing: Literal["external_provider"]
+    state: Literal["missing", "configured", "revoked", "requires_reentry", "unavailable"]
+    binding_id: str | None
+    generation: int | None
+    revision: str
+
+
+class BindSourceToolResponseHarnessCredential(_BindSourceToolResponseHarnessCredentialRequired, total=False):
+    request_id: str
+    reason: str
+    account_id: str
+    account_generation: int
+    workspace_id: str
+    label: str
+    verification: BindSourceToolResponseHarnessCredentialVerification
+
+
+class _BindSourceToolResponseHarnessCredentialVerificationRequired(TypedDict):
+    request_id: str
+    state: Literal["pending", "passed", "failed"]
+
+
+class BindSourceToolResponseHarnessCredentialVerification(_BindSourceToolResponseHarnessCredentialVerificationRequired, total=False):
+    reason: str
 
 
 class _BindSourceToolResponseToolSelectionRequired(TypedDict):
@@ -3226,6 +3703,276 @@ class GetNativeResponseNativeRemote(TypedDict):
     target_id: str
 
 
+class _GetNativeProviderAccountResponseRequired(TypedDict):
+    version: Literal[1]
+    account_id: str
+    workspace_id: str
+    runtime: Literal["cursor", "antigravity"]
+    label: str
+    billing: Literal["external_provider"]
+    generation: int
+    request_id: str
+    state: Literal["configured", "revoked", "requires_reentry"]
+    verifications: list[GetNativeProviderAccountResponseVerificationsItem]
+    bindings: list[GetNativeProviderAccountResponseBindingsItem]
+    active_runs: list[GetNativeProviderAccountResponseActiveRunsItem]
+
+
+class GetNativeProviderAccountResponse(_GetNativeProviderAccountResponseRequired, total=False):
+    reason: str
+    installation_fingerprint: str
+
+
+class _GetNativeProviderAccountResponseVerificationsItemRequired(TypedDict):
+    account_id: str
+    workspace_id: str
+    generation: int
+    runtime: Literal["cursor", "antigravity"]
+    installation_fingerprint: str
+    model: str
+    request_id: str
+    state: Literal["pending", "passed", "failed"]
+
+
+class GetNativeProviderAccountResponseVerificationsItem(_GetNativeProviderAccountResponseVerificationsItemRequired, total=False):
+    reason: Literal["verification_failed", "verification_interrupted", "credential_changed"]
+
+
+class GetNativeProviderAccountResponseBindingsItem(TypedDict):
+    agent_id: str
+    binding_id: str
+    generation: int
+    revoked: bool
+
+
+class GetNativeProviderAccountResponseActiveRunsItem(TypedDict):
+    run_id: str
+    agent_id: str
+    status: str
+
+
+class _GetSourceHarnessCredentialResponseRequired(TypedDict):
+    enabled: bool
+    moved: bool
+    state: Literal["needs_connection", "paused", "syncing", "needs_attention", "ready", "moved", "conflict"]
+    blockers: list[GetSourceHarnessCredentialResponseBlockersItem]
+
+
+class GetSourceHarnessCredentialResponse(_GetSourceHarnessCredentialResponseRequired, total=False):
+    project_review: GetSourceHarnessCredentialResponseProjectReview
+    harness_credential: GetSourceHarnessCredentialResponseHarnessCredential
+    tool_selection: GetSourceHarnessCredentialResponseToolSelection
+    repository: GetSourceHarnessCredentialResponseRepository
+    project_issues: list[GetSourceHarnessCredentialResponseProjectIssuesItem1 | GetSourceHarnessCredentialResponseProjectIssuesItem2]
+    snapshot: str
+    scope: Literal["setup", "project"]
+    exclusions: list[GetSourceHarnessCredentialResponseExclusionsItem1 | GetSourceHarnessCredentialResponseExclusionsItem2]
+    current_snapshot: str
+    current_project: str
+    connection: GetSourceHarnessCredentialResponseConnection
+    files: int
+    bytes: int
+    skills: int
+    tools: int
+    tool_connections: list[GetSourceHarnessCredentialResponseToolConnectionsItem]
+
+
+class _GetSourceHarnessCredentialResponseProjectReviewRequired(TypedDict):
+    snapshot: str
+    revision: str
+    current_project: str
+    receipts: list[GetSourceHarnessCredentialResponseProjectReviewReceiptsItem1 | GetSourceHarnessCredentialResponseProjectReviewReceiptsItem2]
+    version: Literal[1]
+    can_continue: bool
+
+
+class GetSourceHarnessCredentialResponseProjectReview(_GetSourceHarnessCredentialResponseProjectReviewRequired, total=False):
+    request_id: str
+    last_review: GetSourceHarnessCredentialResponseProjectReviewLastReview
+
+
+class GetSourceHarnessCredentialResponseProjectReviewReceiptsItem1(TypedDict):
+    run_id: str
+    entry_id: int
+
+
+class GetSourceHarnessCredentialResponseProjectReviewReceiptsItem2(TypedDict):
+    run_id: str
+    entry_id: None
+    attempt_epoch: int
+
+
+class GetSourceHarnessCredentialResponseProjectReviewLastReview(TypedDict):
+    snapshot: str
+    revision: str
+    current_project: str
+    receipts: list[GetSourceHarnessCredentialResponseProjectReviewLastReviewReceiptsItem1 | GetSourceHarnessCredentialResponseProjectReviewLastReviewReceiptsItem2]
+    request_id: str
+
+
+class GetSourceHarnessCredentialResponseProjectReviewLastReviewReceiptsItem1(TypedDict):
+    run_id: str
+    entry_id: int
+
+
+class GetSourceHarnessCredentialResponseProjectReviewLastReviewReceiptsItem2(TypedDict):
+    run_id: str
+    entry_id: None
+    attempt_epoch: int
+
+
+class _GetSourceHarnessCredentialResponseHarnessCredentialRequired(TypedDict):
+    version: Literal[1]
+    runtime: Literal["cursor", "antigravity"]
+    billing: Literal["external_provider"]
+    state: Literal["missing", "configured", "revoked", "requires_reentry", "unavailable"]
+    binding_id: str | None
+    generation: int | None
+    revision: str
+
+
+class GetSourceHarnessCredentialResponseHarnessCredential(_GetSourceHarnessCredentialResponseHarnessCredentialRequired, total=False):
+    request_id: str
+    reason: str
+    account_id: str
+    account_generation: int
+    workspace_id: str
+    label: str
+    verification: GetSourceHarnessCredentialResponseHarnessCredentialVerification
+
+
+class _GetSourceHarnessCredentialResponseHarnessCredentialVerificationRequired(TypedDict):
+    request_id: str
+    state: Literal["pending", "passed", "failed"]
+
+
+class GetSourceHarnessCredentialResponseHarnessCredentialVerification(_GetSourceHarnessCredentialResponseHarnessCredentialVerificationRequired, total=False):
+    reason: str
+
+
+class _GetSourceHarnessCredentialResponseToolSelectionRequired(TypedDict):
+    snapshot: str
+    revision: str
+    source_tools: list[GetSourceHarnessCredentialResponseToolSelectionSourceToolsItem]
+    added_tools: list[str]
+
+
+class GetSourceHarnessCredentialResponseToolSelection(_GetSourceHarnessCredentialResponseToolSelectionRequired, total=False):
+    catalog_digest: str
+
+
+class _GetSourceHarnessCredentialResponseToolSelectionSourceToolsItemRequired(TypedDict):
+    name: str
+    selected: bool
+
+
+class GetSourceHarnessCredentialResponseToolSelectionSourceToolsItem(_GetSourceHarnessCredentialResponseToolSelectionSourceToolsItemRequired, total=False):
+    tools: list[str]
+    available_tools: list[GetSourceHarnessCredentialResponseToolSelectionSourceToolsItemAvailableToolsItem]
+
+
+class _GetSourceHarnessCredentialResponseToolSelectionSourceToolsItemAvailableToolsItemRequired(TypedDict):
+    name: str
+
+
+class GetSourceHarnessCredentialResponseToolSelectionSourceToolsItemAvailableToolsItem(_GetSourceHarnessCredentialResponseToolSelectionSourceToolsItemAvailableToolsItemRequired, total=False):
+    description: str
+
+
+class _GetSourceHarnessCredentialResponseRepositoryRequired(TypedDict):
+    provider: Literal["github"]
+    access: Literal["read"]
+    state: Literal["pending", "ready", "needs_attention"]
+
+
+class GetSourceHarnessCredentialResponseRepository(_GetSourceHarnessCredentialResponseRepositoryRequired, total=False):
+    server: str
+    owner: str
+    repo: str
+    ref: str
+
+
+class _GetSourceHarnessCredentialResponseProjectIssuesItem1Required(TypedDict):
+    run_id: str
+    entry_id: int
+    status: Literal["pending", "conflict", "uncertain"]
+
+
+class GetSourceHarnessCredentialResponseProjectIssuesItem1(_GetSourceHarnessCredentialResponseProjectIssuesItem1Required, total=False):
+    reason: str
+
+
+class _GetSourceHarnessCredentialResponseProjectIssuesItem2Required(TypedDict):
+    run_id: str
+    entry_id: None
+    attempt_epoch: int
+    status: Literal["pending", "conflict", "uncertain"]
+
+
+class GetSourceHarnessCredentialResponseProjectIssuesItem2(_GetSourceHarnessCredentialResponseProjectIssuesItem2Required, total=False):
+    reason: str
+
+
+class _GetSourceHarnessCredentialResponseBlockersItemRequired(TypedDict):
+    code: str
+    message: str
+
+
+class GetSourceHarnessCredentialResponseBlockersItem(_GetSourceHarnessCredentialResponseBlockersItemRequired, total=False):
+    path: str
+
+
+class GetSourceHarnessCredentialResponseExclusionsItem1(TypedDict):
+    kind: Literal["native", "tool"]
+    name: str
+
+
+class GetSourceHarnessCredentialResponseExclusionsItem2(TypedDict):
+    kind: Literal["skill"]
+    name: str
+    source: str
+
+
+class GetSourceHarnessCredentialResponseConnection(TypedDict):
+    connector_id: str
+    target_id: str
+
+
+class _GetSourceHarnessCredentialResponseToolConnectionsItemRequired(TypedDict):
+    name: str
+    ready: bool
+    candidates: list[GetSourceHarnessCredentialResponseToolConnectionsItemCandidatesItem]
+
+
+class GetSourceHarnessCredentialResponseToolConnectionsItem(_GetSourceHarnessCredentialResponseToolConnectionsItemRequired, total=False):
+    requirement: GetSourceHarnessCredentialResponseToolConnectionsItemRequirement
+    requirement_digest: str
+    selected: str
+
+
+class _GetSourceHarnessCredentialResponseToolConnectionsItemRequirementRequired(TypedDict):
+    name: str
+    transport: Literal["http", "stdio"]
+    credentials: list[str]
+
+
+class GetSourceHarnessCredentialResponseToolConnectionsItemRequirement(_GetSourceHarnessCredentialResponseToolConnectionsItemRequirementRequired, total=False):
+    url: str
+    selection: GetSourceHarnessCredentialResponseToolConnectionsItemRequirementSelection
+    resources: list[Literal["list", "templates", "read"]]
+
+
+class GetSourceHarnessCredentialResponseToolConnectionsItemRequirementSelection(TypedDict):
+    dialect: Literal["exact", "claude"]
+    allow: list[str] | None
+    deny: list[str]
+
+
+class GetSourceHarnessCredentialResponseToolConnectionsItemCandidatesItem(TypedDict):
+    name: str
+    auth: str
+
+
 class _GetSourceSyncResponseRequired(TypedDict):
     enabled: bool
     moved: bool
@@ -3235,6 +3982,7 @@ class _GetSourceSyncResponseRequired(TypedDict):
 
 class GetSourceSyncResponse(_GetSourceSyncResponseRequired, total=False):
     project_review: GetSourceSyncResponseProjectReview
+    harness_credential: GetSourceSyncResponseHarnessCredential
     tool_selection: GetSourceSyncResponseToolSelection
     repository: GetSourceSyncResponseRepository
     project_issues: list[GetSourceSyncResponseProjectIssuesItem1 | GetSourceSyncResponseProjectIssuesItem2]
@@ -3293,6 +4041,35 @@ class GetSourceSyncResponseProjectReviewLastReviewReceiptsItem2(TypedDict):
     run_id: str
     entry_id: None
     attempt_epoch: int
+
+
+class _GetSourceSyncResponseHarnessCredentialRequired(TypedDict):
+    version: Literal[1]
+    runtime: Literal["cursor", "antigravity"]
+    billing: Literal["external_provider"]
+    state: Literal["missing", "configured", "revoked", "requires_reentry", "unavailable"]
+    binding_id: str | None
+    generation: int | None
+    revision: str
+
+
+class GetSourceSyncResponseHarnessCredential(_GetSourceSyncResponseHarnessCredentialRequired, total=False):
+    request_id: str
+    reason: str
+    account_id: str
+    account_generation: int
+    workspace_id: str
+    label: str
+    verification: GetSourceSyncResponseHarnessCredentialVerification
+
+
+class _GetSourceSyncResponseHarnessCredentialVerificationRequired(TypedDict):
+    request_id: str
+    state: Literal["pending", "passed", "failed"]
+
+
+class GetSourceSyncResponseHarnessCredentialVerification(_GetSourceSyncResponseHarnessCredentialVerificationRequired, total=False):
+    reason: str
 
 
 class _GetSourceSyncResponseToolSelectionRequired(TypedDict):
@@ -3860,6 +4637,58 @@ class ListLearningPromotionsResponseServingItemChampionCheckTurnsDisagreementsIt
     value: str
 
 
+class ListNativeProviderAccountsResponse(TypedDict):
+    accounts: list[ListNativeProviderAccountsResponseAccountsItem]
+
+
+class _ListNativeProviderAccountsResponseAccountsItemRequired(TypedDict):
+    version: Literal[1]
+    account_id: str
+    workspace_id: str
+    runtime: Literal["cursor", "antigravity"]
+    label: str
+    billing: Literal["external_provider"]
+    generation: int
+    request_id: str
+    state: Literal["configured", "revoked", "requires_reentry"]
+    verifications: list[ListNativeProviderAccountsResponseAccountsItemVerificationsItem]
+    bindings: list[ListNativeProviderAccountsResponseAccountsItemBindingsItem]
+    active_runs: list[ListNativeProviderAccountsResponseAccountsItemActiveRunsItem]
+
+
+class ListNativeProviderAccountsResponseAccountsItem(_ListNativeProviderAccountsResponseAccountsItemRequired, total=False):
+    reason: str
+    installation_fingerprint: str
+
+
+class _ListNativeProviderAccountsResponseAccountsItemVerificationsItemRequired(TypedDict):
+    account_id: str
+    workspace_id: str
+    generation: int
+    runtime: Literal["cursor", "antigravity"]
+    installation_fingerprint: str
+    model: str
+    request_id: str
+    state: Literal["pending", "passed", "failed"]
+
+
+class ListNativeProviderAccountsResponseAccountsItemVerificationsItem(_ListNativeProviderAccountsResponseAccountsItemVerificationsItemRequired, total=False):
+    reason: Literal["verification_failed", "verification_interrupted", "credential_changed"]
+
+
+class ListNativeProviderAccountsResponseAccountsItemBindingsItem(TypedDict):
+    agent_id: str
+    binding_id: str
+    generation: int
+    revoked: bool
+
+
+class ListNativeProviderAccountsResponseAccountsItemActiveRunsItem(TypedDict):
+    run_id: str
+    agent_id: str
+    status: str
+
+
 class MoveSourceAgentBody(TypedDict, total=False):
     snapshot: str
 
@@ -3878,6 +4707,7 @@ class _MoveSourceAgentResponseSourceRequired(TypedDict):
 
 class MoveSourceAgentResponseSource(_MoveSourceAgentResponseSourceRequired, total=False):
     project_review: MoveSourceAgentResponseSourceProjectReview
+    harness_credential: MoveSourceAgentResponseSourceHarnessCredential
     tool_selection: MoveSourceAgentResponseSourceToolSelection
     repository: MoveSourceAgentResponseSourceRepository
     project_issues: list[MoveSourceAgentResponseSourceProjectIssuesItem1 | MoveSourceAgentResponseSourceProjectIssuesItem2]
@@ -3936,6 +4766,35 @@ class MoveSourceAgentResponseSourceProjectReviewLastReviewReceiptsItem2(TypedDic
     run_id: str
     entry_id: None
     attempt_epoch: int
+
+
+class _MoveSourceAgentResponseSourceHarnessCredentialRequired(TypedDict):
+    version: Literal[1]
+    runtime: Literal["cursor", "antigravity"]
+    billing: Literal["external_provider"]
+    state: Literal["missing", "configured", "revoked", "requires_reentry", "unavailable"]
+    binding_id: str | None
+    generation: int | None
+    revision: str
+
+
+class MoveSourceAgentResponseSourceHarnessCredential(_MoveSourceAgentResponseSourceHarnessCredentialRequired, total=False):
+    request_id: str
+    reason: str
+    account_id: str
+    account_generation: int
+    workspace_id: str
+    label: str
+    verification: MoveSourceAgentResponseSourceHarnessCredentialVerification
+
+
+class _MoveSourceAgentResponseSourceHarnessCredentialVerificationRequired(TypedDict):
+    request_id: str
+    state: Literal["pending", "passed", "failed"]
+
+
+class MoveSourceAgentResponseSourceHarnessCredentialVerification(_MoveSourceAgentResponseSourceHarnessCredentialVerificationRequired, total=False):
+    reason: str
 
 
 class _MoveSourceAgentResponseSourceToolSelectionRequired(TypedDict):
@@ -4110,6 +4969,7 @@ class _ResolveSourceSyncResponseSourceRequired(TypedDict):
 
 class ResolveSourceSyncResponseSource(_ResolveSourceSyncResponseSourceRequired, total=False):
     project_review: ResolveSourceSyncResponseSourceProjectReview
+    harness_credential: ResolveSourceSyncResponseSourceHarnessCredential
     tool_selection: ResolveSourceSyncResponseSourceToolSelection
     repository: ResolveSourceSyncResponseSourceRepository
     project_issues: list[ResolveSourceSyncResponseSourceProjectIssuesItem1 | ResolveSourceSyncResponseSourceProjectIssuesItem2]
@@ -4168,6 +5028,35 @@ class ResolveSourceSyncResponseSourceProjectReviewLastReviewReceiptsItem2(TypedD
     run_id: str
     entry_id: None
     attempt_epoch: int
+
+
+class _ResolveSourceSyncResponseSourceHarnessCredentialRequired(TypedDict):
+    version: Literal[1]
+    runtime: Literal["cursor", "antigravity"]
+    billing: Literal["external_provider"]
+    state: Literal["missing", "configured", "revoked", "requires_reentry", "unavailable"]
+    binding_id: str | None
+    generation: int | None
+    revision: str
+
+
+class ResolveSourceSyncResponseSourceHarnessCredential(_ResolveSourceSyncResponseSourceHarnessCredentialRequired, total=False):
+    request_id: str
+    reason: str
+    account_id: str
+    account_generation: int
+    workspace_id: str
+    label: str
+    verification: ResolveSourceSyncResponseSourceHarnessCredentialVerification
+
+
+class _ResolveSourceSyncResponseSourceHarnessCredentialVerificationRequired(TypedDict):
+    request_id: str
+    state: Literal["pending", "passed", "failed"]
+
+
+class ResolveSourceSyncResponseSourceHarnessCredentialVerification(_ResolveSourceSyncResponseSourceHarnessCredentialVerificationRequired, total=False):
+    reason: str
 
 
 class _ResolveSourceSyncResponseSourceToolSelectionRequired(TypedDict):
@@ -4349,6 +5238,7 @@ class _ReviewSourceProjectResponseRequired(TypedDict):
 
 class ReviewSourceProjectResponse(_ReviewSourceProjectResponseRequired, total=False):
     project_review: ReviewSourceProjectResponseProjectReview
+    harness_credential: ReviewSourceProjectResponseHarnessCredential
     tool_selection: ReviewSourceProjectResponseToolSelection
     repository: ReviewSourceProjectResponseRepository
     project_issues: list[ReviewSourceProjectResponseProjectIssuesItem1 | ReviewSourceProjectResponseProjectIssuesItem2]
@@ -4407,6 +5297,35 @@ class ReviewSourceProjectResponseProjectReviewLastReviewReceiptsItem2(TypedDict)
     run_id: str
     entry_id: None
     attempt_epoch: int
+
+
+class _ReviewSourceProjectResponseHarnessCredentialRequired(TypedDict):
+    version: Literal[1]
+    runtime: Literal["cursor", "antigravity"]
+    billing: Literal["external_provider"]
+    state: Literal["missing", "configured", "revoked", "requires_reentry", "unavailable"]
+    binding_id: str | None
+    generation: int | None
+    revision: str
+
+
+class ReviewSourceProjectResponseHarnessCredential(_ReviewSourceProjectResponseHarnessCredentialRequired, total=False):
+    request_id: str
+    reason: str
+    account_id: str
+    account_generation: int
+    workspace_id: str
+    label: str
+    verification: ReviewSourceProjectResponseHarnessCredentialVerification
+
+
+class _ReviewSourceProjectResponseHarnessCredentialVerificationRequired(TypedDict):
+    request_id: str
+    state: Literal["pending", "passed", "failed"]
+
+
+class ReviewSourceProjectResponseHarnessCredentialVerification(_ReviewSourceProjectResponseHarnessCredentialVerificationRequired, total=False):
+    reason: str
 
 
 class _ReviewSourceProjectResponseToolSelectionRequired(TypedDict):
@@ -4532,6 +5451,291 @@ class ReviewSourceProjectResponseToolConnectionsItemCandidatesItem(TypedDict):
     auth: str
 
 
+class RevokeNativeProviderAccountBody(TypedDict):
+    workspace_id: str
+    runtime: Literal["cursor", "antigravity"]
+    expected_generation: int | None
+    request_id: str
+
+
+class _RevokeNativeProviderAccountResponseRequired(TypedDict):
+    version: Literal[1]
+    account_id: str
+    workspace_id: str
+    runtime: Literal["cursor", "antigravity"]
+    label: str
+    billing: Literal["external_provider"]
+    generation: int
+    request_id: str
+    state: Literal["configured", "revoked", "requires_reentry"]
+    verifications: list[RevokeNativeProviderAccountResponseVerificationsItem]
+    bindings: list[RevokeNativeProviderAccountResponseBindingsItem]
+    active_runs: list[RevokeNativeProviderAccountResponseActiveRunsItem]
+
+
+class RevokeNativeProviderAccountResponse(_RevokeNativeProviderAccountResponseRequired, total=False):
+    reason: str
+    installation_fingerprint: str
+
+
+class _RevokeNativeProviderAccountResponseVerificationsItemRequired(TypedDict):
+    account_id: str
+    workspace_id: str
+    generation: int
+    runtime: Literal["cursor", "antigravity"]
+    installation_fingerprint: str
+    model: str
+    request_id: str
+    state: Literal["pending", "passed", "failed"]
+
+
+class RevokeNativeProviderAccountResponseVerificationsItem(_RevokeNativeProviderAccountResponseVerificationsItemRequired, total=False):
+    reason: Literal["verification_failed", "verification_interrupted", "credential_changed"]
+
+
+class RevokeNativeProviderAccountResponseBindingsItem(TypedDict):
+    agent_id: str
+    binding_id: str
+    generation: int
+    revoked: bool
+
+
+class RevokeNativeProviderAccountResponseActiveRunsItem(TypedDict):
+    run_id: str
+    agent_id: str
+    status: str
+
+
+class RevokeSourceHarnessCredentialBody(TypedDict):
+    snapshot: str
+    revision: str
+    expected_binding_id: str | None
+    expected_generation: int | None
+    request_id: str
+
+
+class _RevokeSourceHarnessCredentialResponseRequired(TypedDict):
+    enabled: bool
+    moved: bool
+    state: Literal["needs_connection", "paused", "syncing", "needs_attention", "ready", "moved", "conflict"]
+    blockers: list[RevokeSourceHarnessCredentialResponseBlockersItem]
+
+
+class RevokeSourceHarnessCredentialResponse(_RevokeSourceHarnessCredentialResponseRequired, total=False):
+    project_review: RevokeSourceHarnessCredentialResponseProjectReview
+    harness_credential: RevokeSourceHarnessCredentialResponseHarnessCredential
+    tool_selection: RevokeSourceHarnessCredentialResponseToolSelection
+    repository: RevokeSourceHarnessCredentialResponseRepository
+    project_issues: list[RevokeSourceHarnessCredentialResponseProjectIssuesItem1 | RevokeSourceHarnessCredentialResponseProjectIssuesItem2]
+    snapshot: str
+    scope: Literal["setup", "project"]
+    exclusions: list[RevokeSourceHarnessCredentialResponseExclusionsItem1 | RevokeSourceHarnessCredentialResponseExclusionsItem2]
+    current_snapshot: str
+    current_project: str
+    connection: RevokeSourceHarnessCredentialResponseConnection
+    files: int
+    bytes: int
+    skills: int
+    tools: int
+    tool_connections: list[RevokeSourceHarnessCredentialResponseToolConnectionsItem]
+
+
+class _RevokeSourceHarnessCredentialResponseProjectReviewRequired(TypedDict):
+    snapshot: str
+    revision: str
+    current_project: str
+    receipts: list[RevokeSourceHarnessCredentialResponseProjectReviewReceiptsItem1 | RevokeSourceHarnessCredentialResponseProjectReviewReceiptsItem2]
+    version: Literal[1]
+    can_continue: bool
+
+
+class RevokeSourceHarnessCredentialResponseProjectReview(_RevokeSourceHarnessCredentialResponseProjectReviewRequired, total=False):
+    request_id: str
+    last_review: RevokeSourceHarnessCredentialResponseProjectReviewLastReview
+
+
+class RevokeSourceHarnessCredentialResponseProjectReviewReceiptsItem1(TypedDict):
+    run_id: str
+    entry_id: int
+
+
+class RevokeSourceHarnessCredentialResponseProjectReviewReceiptsItem2(TypedDict):
+    run_id: str
+    entry_id: None
+    attempt_epoch: int
+
+
+class RevokeSourceHarnessCredentialResponseProjectReviewLastReview(TypedDict):
+    snapshot: str
+    revision: str
+    current_project: str
+    receipts: list[RevokeSourceHarnessCredentialResponseProjectReviewLastReviewReceiptsItem1 | RevokeSourceHarnessCredentialResponseProjectReviewLastReviewReceiptsItem2]
+    request_id: str
+
+
+class RevokeSourceHarnessCredentialResponseProjectReviewLastReviewReceiptsItem1(TypedDict):
+    run_id: str
+    entry_id: int
+
+
+class RevokeSourceHarnessCredentialResponseProjectReviewLastReviewReceiptsItem2(TypedDict):
+    run_id: str
+    entry_id: None
+    attempt_epoch: int
+
+
+class _RevokeSourceHarnessCredentialResponseHarnessCredentialRequired(TypedDict):
+    version: Literal[1]
+    runtime: Literal["cursor", "antigravity"]
+    billing: Literal["external_provider"]
+    state: Literal["missing", "configured", "revoked", "requires_reentry", "unavailable"]
+    binding_id: str | None
+    generation: int | None
+    revision: str
+
+
+class RevokeSourceHarnessCredentialResponseHarnessCredential(_RevokeSourceHarnessCredentialResponseHarnessCredentialRequired, total=False):
+    request_id: str
+    reason: str
+    account_id: str
+    account_generation: int
+    workspace_id: str
+    label: str
+    verification: RevokeSourceHarnessCredentialResponseHarnessCredentialVerification
+
+
+class _RevokeSourceHarnessCredentialResponseHarnessCredentialVerificationRequired(TypedDict):
+    request_id: str
+    state: Literal["pending", "passed", "failed"]
+
+
+class RevokeSourceHarnessCredentialResponseHarnessCredentialVerification(_RevokeSourceHarnessCredentialResponseHarnessCredentialVerificationRequired, total=False):
+    reason: str
+
+
+class _RevokeSourceHarnessCredentialResponseToolSelectionRequired(TypedDict):
+    snapshot: str
+    revision: str
+    source_tools: list[RevokeSourceHarnessCredentialResponseToolSelectionSourceToolsItem]
+    added_tools: list[str]
+
+
+class RevokeSourceHarnessCredentialResponseToolSelection(_RevokeSourceHarnessCredentialResponseToolSelectionRequired, total=False):
+    catalog_digest: str
+
+
+class _RevokeSourceHarnessCredentialResponseToolSelectionSourceToolsItemRequired(TypedDict):
+    name: str
+    selected: bool
+
+
+class RevokeSourceHarnessCredentialResponseToolSelectionSourceToolsItem(_RevokeSourceHarnessCredentialResponseToolSelectionSourceToolsItemRequired, total=False):
+    tools: list[str]
+    available_tools: list[RevokeSourceHarnessCredentialResponseToolSelectionSourceToolsItemAvailableToolsItem]
+
+
+class _RevokeSourceHarnessCredentialResponseToolSelectionSourceToolsItemAvailableToolsItemRequired(TypedDict):
+    name: str
+
+
+class RevokeSourceHarnessCredentialResponseToolSelectionSourceToolsItemAvailableToolsItem(_RevokeSourceHarnessCredentialResponseToolSelectionSourceToolsItemAvailableToolsItemRequired, total=False):
+    description: str
+
+
+class _RevokeSourceHarnessCredentialResponseRepositoryRequired(TypedDict):
+    provider: Literal["github"]
+    access: Literal["read"]
+    state: Literal["pending", "ready", "needs_attention"]
+
+
+class RevokeSourceHarnessCredentialResponseRepository(_RevokeSourceHarnessCredentialResponseRepositoryRequired, total=False):
+    server: str
+    owner: str
+    repo: str
+    ref: str
+
+
+class _RevokeSourceHarnessCredentialResponseProjectIssuesItem1Required(TypedDict):
+    run_id: str
+    entry_id: int
+    status: Literal["pending", "conflict", "uncertain"]
+
+
+class RevokeSourceHarnessCredentialResponseProjectIssuesItem1(_RevokeSourceHarnessCredentialResponseProjectIssuesItem1Required, total=False):
+    reason: str
+
+
+class _RevokeSourceHarnessCredentialResponseProjectIssuesItem2Required(TypedDict):
+    run_id: str
+    entry_id: None
+    attempt_epoch: int
+    status: Literal["pending", "conflict", "uncertain"]
+
+
+class RevokeSourceHarnessCredentialResponseProjectIssuesItem2(_RevokeSourceHarnessCredentialResponseProjectIssuesItem2Required, total=False):
+    reason: str
+
+
+class _RevokeSourceHarnessCredentialResponseBlockersItemRequired(TypedDict):
+    code: str
+    message: str
+
+
+class RevokeSourceHarnessCredentialResponseBlockersItem(_RevokeSourceHarnessCredentialResponseBlockersItemRequired, total=False):
+    path: str
+
+
+class RevokeSourceHarnessCredentialResponseExclusionsItem1(TypedDict):
+    kind: Literal["native", "tool"]
+    name: str
+
+
+class RevokeSourceHarnessCredentialResponseExclusionsItem2(TypedDict):
+    kind: Literal["skill"]
+    name: str
+    source: str
+
+
+class RevokeSourceHarnessCredentialResponseConnection(TypedDict):
+    connector_id: str
+    target_id: str
+
+
+class _RevokeSourceHarnessCredentialResponseToolConnectionsItemRequired(TypedDict):
+    name: str
+    ready: bool
+    candidates: list[RevokeSourceHarnessCredentialResponseToolConnectionsItemCandidatesItem]
+
+
+class RevokeSourceHarnessCredentialResponseToolConnectionsItem(_RevokeSourceHarnessCredentialResponseToolConnectionsItemRequired, total=False):
+    requirement: RevokeSourceHarnessCredentialResponseToolConnectionsItemRequirement
+    requirement_digest: str
+    selected: str
+
+
+class _RevokeSourceHarnessCredentialResponseToolConnectionsItemRequirementRequired(TypedDict):
+    name: str
+    transport: Literal["http", "stdio"]
+    credentials: list[str]
+
+
+class RevokeSourceHarnessCredentialResponseToolConnectionsItemRequirement(_RevokeSourceHarnessCredentialResponseToolConnectionsItemRequirementRequired, total=False):
+    url: str
+    selection: RevokeSourceHarnessCredentialResponseToolConnectionsItemRequirementSelection
+    resources: list[Literal["list", "templates", "read"]]
+
+
+class RevokeSourceHarnessCredentialResponseToolConnectionsItemRequirementSelection(TypedDict):
+    dialect: Literal["exact", "claude"]
+    allow: list[str] | None
+    deny: list[str]
+
+
+class RevokeSourceHarnessCredentialResponseToolConnectionsItemCandidatesItem(TypedDict):
+    name: str
+    auth: str
+
+
 ListRunsResponse: TypeAlias = "RunList"
 
 
@@ -4604,6 +5808,11 @@ class Cost(_CostRequired, total=False):
     upper_bound: Literal[True]
     credits_charged: int
     credits_held: int
+    model_payment: Literal["external_provider"]
+    platform_usd: float | None
+    platform_billable_usd: float | None
+    platform_unpriced: int
+    platform_so_far_usd: float
     unknown: Literal["booking_unread"]
     tokens: CostTokens
     learning_usd: float | None
@@ -4947,6 +6156,296 @@ class RunSummaryWorkflowCallsItem(TypedDict):
     usd: float | None
 
 
+class SetNativeProviderAccountBody(TypedDict):
+    workspace_id: str
+    runtime: Literal["cursor", "antigravity"]
+    expected_generation: int | None
+    request_id: str
+    label: str
+    key: str
+    accept_external_provider_billing: Literal[True]
+
+
+class _SetNativeProviderAccountResponseRequired(TypedDict):
+    version: Literal[1]
+    account_id: str
+    workspace_id: str
+    runtime: Literal["cursor", "antigravity"]
+    label: str
+    billing: Literal["external_provider"]
+    generation: int
+    request_id: str
+    state: Literal["configured", "revoked", "requires_reentry"]
+    verifications: list[SetNativeProviderAccountResponseVerificationsItem]
+    bindings: list[SetNativeProviderAccountResponseBindingsItem]
+    active_runs: list[SetNativeProviderAccountResponseActiveRunsItem]
+
+
+class SetNativeProviderAccountResponse(_SetNativeProviderAccountResponseRequired, total=False):
+    reason: str
+    installation_fingerprint: str
+
+
+class _SetNativeProviderAccountResponseVerificationsItemRequired(TypedDict):
+    account_id: str
+    workspace_id: str
+    generation: int
+    runtime: Literal["cursor", "antigravity"]
+    installation_fingerprint: str
+    model: str
+    request_id: str
+    state: Literal["pending", "passed", "failed"]
+
+
+class SetNativeProviderAccountResponseVerificationsItem(_SetNativeProviderAccountResponseVerificationsItemRequired, total=False):
+    reason: Literal["verification_failed", "verification_interrupted", "credential_changed"]
+
+
+class SetNativeProviderAccountResponseBindingsItem(TypedDict):
+    agent_id: str
+    binding_id: str
+    generation: int
+    revoked: bool
+
+
+class SetNativeProviderAccountResponseActiveRunsItem(TypedDict):
+    run_id: str
+    agent_id: str
+    status: str
+
+
+class SetSourceHarnessCredentialBody(TypedDict):
+    snapshot: str
+    revision: str
+    expected_binding_id: str | None
+    expected_generation: int | None
+    request_id: str
+    key: str
+    accept_external_provider_billing: Literal[True]
+
+
+class _SetSourceHarnessCredentialResponseRequired(TypedDict):
+    enabled: bool
+    moved: bool
+    state: Literal["needs_connection", "paused", "syncing", "needs_attention", "ready", "moved", "conflict"]
+    blockers: list[SetSourceHarnessCredentialResponseBlockersItem]
+
+
+class SetSourceHarnessCredentialResponse(_SetSourceHarnessCredentialResponseRequired, total=False):
+    project_review: SetSourceHarnessCredentialResponseProjectReview
+    harness_credential: SetSourceHarnessCredentialResponseHarnessCredential
+    tool_selection: SetSourceHarnessCredentialResponseToolSelection
+    repository: SetSourceHarnessCredentialResponseRepository
+    project_issues: list[SetSourceHarnessCredentialResponseProjectIssuesItem1 | SetSourceHarnessCredentialResponseProjectIssuesItem2]
+    snapshot: str
+    scope: Literal["setup", "project"]
+    exclusions: list[SetSourceHarnessCredentialResponseExclusionsItem1 | SetSourceHarnessCredentialResponseExclusionsItem2]
+    current_snapshot: str
+    current_project: str
+    connection: SetSourceHarnessCredentialResponseConnection
+    files: int
+    bytes: int
+    skills: int
+    tools: int
+    tool_connections: list[SetSourceHarnessCredentialResponseToolConnectionsItem]
+
+
+class _SetSourceHarnessCredentialResponseProjectReviewRequired(TypedDict):
+    snapshot: str
+    revision: str
+    current_project: str
+    receipts: list[SetSourceHarnessCredentialResponseProjectReviewReceiptsItem1 | SetSourceHarnessCredentialResponseProjectReviewReceiptsItem2]
+    version: Literal[1]
+    can_continue: bool
+
+
+class SetSourceHarnessCredentialResponseProjectReview(_SetSourceHarnessCredentialResponseProjectReviewRequired, total=False):
+    request_id: str
+    last_review: SetSourceHarnessCredentialResponseProjectReviewLastReview
+
+
+class SetSourceHarnessCredentialResponseProjectReviewReceiptsItem1(TypedDict):
+    run_id: str
+    entry_id: int
+
+
+class SetSourceHarnessCredentialResponseProjectReviewReceiptsItem2(TypedDict):
+    run_id: str
+    entry_id: None
+    attempt_epoch: int
+
+
+class SetSourceHarnessCredentialResponseProjectReviewLastReview(TypedDict):
+    snapshot: str
+    revision: str
+    current_project: str
+    receipts: list[SetSourceHarnessCredentialResponseProjectReviewLastReviewReceiptsItem1 | SetSourceHarnessCredentialResponseProjectReviewLastReviewReceiptsItem2]
+    request_id: str
+
+
+class SetSourceHarnessCredentialResponseProjectReviewLastReviewReceiptsItem1(TypedDict):
+    run_id: str
+    entry_id: int
+
+
+class SetSourceHarnessCredentialResponseProjectReviewLastReviewReceiptsItem2(TypedDict):
+    run_id: str
+    entry_id: None
+    attempt_epoch: int
+
+
+class _SetSourceHarnessCredentialResponseHarnessCredentialRequired(TypedDict):
+    version: Literal[1]
+    runtime: Literal["cursor", "antigravity"]
+    billing: Literal["external_provider"]
+    state: Literal["missing", "configured", "revoked", "requires_reentry", "unavailable"]
+    binding_id: str | None
+    generation: int | None
+    revision: str
+
+
+class SetSourceHarnessCredentialResponseHarnessCredential(_SetSourceHarnessCredentialResponseHarnessCredentialRequired, total=False):
+    request_id: str
+    reason: str
+    account_id: str
+    account_generation: int
+    workspace_id: str
+    label: str
+    verification: SetSourceHarnessCredentialResponseHarnessCredentialVerification
+
+
+class _SetSourceHarnessCredentialResponseHarnessCredentialVerificationRequired(TypedDict):
+    request_id: str
+    state: Literal["pending", "passed", "failed"]
+
+
+class SetSourceHarnessCredentialResponseHarnessCredentialVerification(_SetSourceHarnessCredentialResponseHarnessCredentialVerificationRequired, total=False):
+    reason: str
+
+
+class _SetSourceHarnessCredentialResponseToolSelectionRequired(TypedDict):
+    snapshot: str
+    revision: str
+    source_tools: list[SetSourceHarnessCredentialResponseToolSelectionSourceToolsItem]
+    added_tools: list[str]
+
+
+class SetSourceHarnessCredentialResponseToolSelection(_SetSourceHarnessCredentialResponseToolSelectionRequired, total=False):
+    catalog_digest: str
+
+
+class _SetSourceHarnessCredentialResponseToolSelectionSourceToolsItemRequired(TypedDict):
+    name: str
+    selected: bool
+
+
+class SetSourceHarnessCredentialResponseToolSelectionSourceToolsItem(_SetSourceHarnessCredentialResponseToolSelectionSourceToolsItemRequired, total=False):
+    tools: list[str]
+    available_tools: list[SetSourceHarnessCredentialResponseToolSelectionSourceToolsItemAvailableToolsItem]
+
+
+class _SetSourceHarnessCredentialResponseToolSelectionSourceToolsItemAvailableToolsItemRequired(TypedDict):
+    name: str
+
+
+class SetSourceHarnessCredentialResponseToolSelectionSourceToolsItemAvailableToolsItem(_SetSourceHarnessCredentialResponseToolSelectionSourceToolsItemAvailableToolsItemRequired, total=False):
+    description: str
+
+
+class _SetSourceHarnessCredentialResponseRepositoryRequired(TypedDict):
+    provider: Literal["github"]
+    access: Literal["read"]
+    state: Literal["pending", "ready", "needs_attention"]
+
+
+class SetSourceHarnessCredentialResponseRepository(_SetSourceHarnessCredentialResponseRepositoryRequired, total=False):
+    server: str
+    owner: str
+    repo: str
+    ref: str
+
+
+class _SetSourceHarnessCredentialResponseProjectIssuesItem1Required(TypedDict):
+    run_id: str
+    entry_id: int
+    status: Literal["pending", "conflict", "uncertain"]
+
+
+class SetSourceHarnessCredentialResponseProjectIssuesItem1(_SetSourceHarnessCredentialResponseProjectIssuesItem1Required, total=False):
+    reason: str
+
+
+class _SetSourceHarnessCredentialResponseProjectIssuesItem2Required(TypedDict):
+    run_id: str
+    entry_id: None
+    attempt_epoch: int
+    status: Literal["pending", "conflict", "uncertain"]
+
+
+class SetSourceHarnessCredentialResponseProjectIssuesItem2(_SetSourceHarnessCredentialResponseProjectIssuesItem2Required, total=False):
+    reason: str
+
+
+class _SetSourceHarnessCredentialResponseBlockersItemRequired(TypedDict):
+    code: str
+    message: str
+
+
+class SetSourceHarnessCredentialResponseBlockersItem(_SetSourceHarnessCredentialResponseBlockersItemRequired, total=False):
+    path: str
+
+
+class SetSourceHarnessCredentialResponseExclusionsItem1(TypedDict):
+    kind: Literal["native", "tool"]
+    name: str
+
+
+class SetSourceHarnessCredentialResponseExclusionsItem2(TypedDict):
+    kind: Literal["skill"]
+    name: str
+    source: str
+
+
+class SetSourceHarnessCredentialResponseConnection(TypedDict):
+    connector_id: str
+    target_id: str
+
+
+class _SetSourceHarnessCredentialResponseToolConnectionsItemRequired(TypedDict):
+    name: str
+    ready: bool
+    candidates: list[SetSourceHarnessCredentialResponseToolConnectionsItemCandidatesItem]
+
+
+class SetSourceHarnessCredentialResponseToolConnectionsItem(_SetSourceHarnessCredentialResponseToolConnectionsItemRequired, total=False):
+    requirement: SetSourceHarnessCredentialResponseToolConnectionsItemRequirement
+    requirement_digest: str
+    selected: str
+
+
+class _SetSourceHarnessCredentialResponseToolConnectionsItemRequirementRequired(TypedDict):
+    name: str
+    transport: Literal["http", "stdio"]
+    credentials: list[str]
+
+
+class SetSourceHarnessCredentialResponseToolConnectionsItemRequirement(_SetSourceHarnessCredentialResponseToolConnectionsItemRequirementRequired, total=False):
+    url: str
+    selection: SetSourceHarnessCredentialResponseToolConnectionsItemRequirementSelection
+    resources: list[Literal["list", "templates", "read"]]
+
+
+class SetSourceHarnessCredentialResponseToolConnectionsItemRequirementSelection(TypedDict):
+    dialect: Literal["exact", "claude"]
+    allow: list[str] | None
+    deny: list[str]
+
+
+class SetSourceHarnessCredentialResponseToolConnectionsItemCandidatesItem(TypedDict):
+    name: str
+    auth: str
+
+
 class SetSourceSyncBody(TypedDict):
     enabled: bool
 
@@ -4960,6 +6459,7 @@ class _SetSourceSyncResponseRequired(TypedDict):
 
 class SetSourceSyncResponse(_SetSourceSyncResponseRequired, total=False):
     project_review: SetSourceSyncResponseProjectReview
+    harness_credential: SetSourceSyncResponseHarnessCredential
     tool_selection: SetSourceSyncResponseToolSelection
     repository: SetSourceSyncResponseRepository
     project_issues: list[SetSourceSyncResponseProjectIssuesItem1 | SetSourceSyncResponseProjectIssuesItem2]
@@ -5018,6 +6518,35 @@ class SetSourceSyncResponseProjectReviewLastReviewReceiptsItem2(TypedDict):
     run_id: str
     entry_id: None
     attempt_epoch: int
+
+
+class _SetSourceSyncResponseHarnessCredentialRequired(TypedDict):
+    version: Literal[1]
+    runtime: Literal["cursor", "antigravity"]
+    billing: Literal["external_provider"]
+    state: Literal["missing", "configured", "revoked", "requires_reentry", "unavailable"]
+    binding_id: str | None
+    generation: int | None
+    revision: str
+
+
+class SetSourceSyncResponseHarnessCredential(_SetSourceSyncResponseHarnessCredentialRequired, total=False):
+    request_id: str
+    reason: str
+    account_id: str
+    account_generation: int
+    workspace_id: str
+    label: str
+    verification: SetSourceSyncResponseHarnessCredentialVerification
+
+
+class _SetSourceSyncResponseHarnessCredentialVerificationRequired(TypedDict):
+    request_id: str
+    state: Literal["pending", "passed", "failed"]
+
+
+class SetSourceSyncResponseHarnessCredentialVerification(_SetSourceSyncResponseHarnessCredentialVerificationRequired, total=False):
+    reason: str
 
 
 class _SetSourceSyncResponseToolSelectionRequired(TypedDict):
@@ -5172,6 +6701,7 @@ class _SetSourceToolSelectionResponseRequired(TypedDict):
 
 class SetSourceToolSelectionResponse(_SetSourceToolSelectionResponseRequired, total=False):
     project_review: SetSourceToolSelectionResponseProjectReview
+    harness_credential: SetSourceToolSelectionResponseHarnessCredential
     tool_selection: SetSourceToolSelectionResponseToolSelection
     repository: SetSourceToolSelectionResponseRepository
     project_issues: list[SetSourceToolSelectionResponseProjectIssuesItem1 | SetSourceToolSelectionResponseProjectIssuesItem2]
@@ -5230,6 +6760,35 @@ class SetSourceToolSelectionResponseProjectReviewLastReviewReceiptsItem2(TypedDi
     run_id: str
     entry_id: None
     attempt_epoch: int
+
+
+class _SetSourceToolSelectionResponseHarnessCredentialRequired(TypedDict):
+    version: Literal[1]
+    runtime: Literal["cursor", "antigravity"]
+    billing: Literal["external_provider"]
+    state: Literal["missing", "configured", "revoked", "requires_reentry", "unavailable"]
+    binding_id: str | None
+    generation: int | None
+    revision: str
+
+
+class SetSourceToolSelectionResponseHarnessCredential(_SetSourceToolSelectionResponseHarnessCredentialRequired, total=False):
+    request_id: str
+    reason: str
+    account_id: str
+    account_generation: int
+    workspace_id: str
+    label: str
+    verification: SetSourceToolSelectionResponseHarnessCredentialVerification
+
+
+class _SetSourceToolSelectionResponseHarnessCredentialVerificationRequired(TypedDict):
+    request_id: str
+    state: Literal["pending", "passed", "failed"]
+
+
+class SetSourceToolSelectionResponseHarnessCredentialVerification(_SetSourceToolSelectionResponseHarnessCredentialVerificationRequired, total=False):
+    reason: str
 
 
 class _SetSourceToolSelectionResponseToolSelectionRequired(TypedDict):
@@ -5358,6 +6917,237 @@ class SetSourceToolSelectionResponseToolConnectionsItemCandidatesItem(TypedDict)
 UnarchiveAgentResponse: TypeAlias = "dict[str, Any]"
 
 
+class UnbindSourceHarnessAccountBody(TypedDict):
+    workspace_id: str
+    snapshot: str
+    revision: str
+    expected_binding_id: str | None
+    expected_generation: int | None
+    request_id: str
+
+
+class _UnbindSourceHarnessAccountResponseRequired(TypedDict):
+    enabled: bool
+    moved: bool
+    state: Literal["needs_connection", "paused", "syncing", "needs_attention", "ready", "moved", "conflict"]
+    blockers: list[UnbindSourceHarnessAccountResponseBlockersItem]
+
+
+class UnbindSourceHarnessAccountResponse(_UnbindSourceHarnessAccountResponseRequired, total=False):
+    project_review: UnbindSourceHarnessAccountResponseProjectReview
+    harness_credential: UnbindSourceHarnessAccountResponseHarnessCredential
+    tool_selection: UnbindSourceHarnessAccountResponseToolSelection
+    repository: UnbindSourceHarnessAccountResponseRepository
+    project_issues: list[UnbindSourceHarnessAccountResponseProjectIssuesItem1 | UnbindSourceHarnessAccountResponseProjectIssuesItem2]
+    snapshot: str
+    scope: Literal["setup", "project"]
+    exclusions: list[UnbindSourceHarnessAccountResponseExclusionsItem1 | UnbindSourceHarnessAccountResponseExclusionsItem2]
+    current_snapshot: str
+    current_project: str
+    connection: UnbindSourceHarnessAccountResponseConnection
+    files: int
+    bytes: int
+    skills: int
+    tools: int
+    tool_connections: list[UnbindSourceHarnessAccountResponseToolConnectionsItem]
+
+
+class _UnbindSourceHarnessAccountResponseProjectReviewRequired(TypedDict):
+    snapshot: str
+    revision: str
+    current_project: str
+    receipts: list[UnbindSourceHarnessAccountResponseProjectReviewReceiptsItem1 | UnbindSourceHarnessAccountResponseProjectReviewReceiptsItem2]
+    version: Literal[1]
+    can_continue: bool
+
+
+class UnbindSourceHarnessAccountResponseProjectReview(_UnbindSourceHarnessAccountResponseProjectReviewRequired, total=False):
+    request_id: str
+    last_review: UnbindSourceHarnessAccountResponseProjectReviewLastReview
+
+
+class UnbindSourceHarnessAccountResponseProjectReviewReceiptsItem1(TypedDict):
+    run_id: str
+    entry_id: int
+
+
+class UnbindSourceHarnessAccountResponseProjectReviewReceiptsItem2(TypedDict):
+    run_id: str
+    entry_id: None
+    attempt_epoch: int
+
+
+class UnbindSourceHarnessAccountResponseProjectReviewLastReview(TypedDict):
+    snapshot: str
+    revision: str
+    current_project: str
+    receipts: list[UnbindSourceHarnessAccountResponseProjectReviewLastReviewReceiptsItem1 | UnbindSourceHarnessAccountResponseProjectReviewLastReviewReceiptsItem2]
+    request_id: str
+
+
+class UnbindSourceHarnessAccountResponseProjectReviewLastReviewReceiptsItem1(TypedDict):
+    run_id: str
+    entry_id: int
+
+
+class UnbindSourceHarnessAccountResponseProjectReviewLastReviewReceiptsItem2(TypedDict):
+    run_id: str
+    entry_id: None
+    attempt_epoch: int
+
+
+class _UnbindSourceHarnessAccountResponseHarnessCredentialRequired(TypedDict):
+    version: Literal[1]
+    runtime: Literal["cursor", "antigravity"]
+    billing: Literal["external_provider"]
+    state: Literal["missing", "configured", "revoked", "requires_reentry", "unavailable"]
+    binding_id: str | None
+    generation: int | None
+    revision: str
+
+
+class UnbindSourceHarnessAccountResponseHarnessCredential(_UnbindSourceHarnessAccountResponseHarnessCredentialRequired, total=False):
+    request_id: str
+    reason: str
+    account_id: str
+    account_generation: int
+    workspace_id: str
+    label: str
+    verification: UnbindSourceHarnessAccountResponseHarnessCredentialVerification
+
+
+class _UnbindSourceHarnessAccountResponseHarnessCredentialVerificationRequired(TypedDict):
+    request_id: str
+    state: Literal["pending", "passed", "failed"]
+
+
+class UnbindSourceHarnessAccountResponseHarnessCredentialVerification(_UnbindSourceHarnessAccountResponseHarnessCredentialVerificationRequired, total=False):
+    reason: str
+
+
+class _UnbindSourceHarnessAccountResponseToolSelectionRequired(TypedDict):
+    snapshot: str
+    revision: str
+    source_tools: list[UnbindSourceHarnessAccountResponseToolSelectionSourceToolsItem]
+    added_tools: list[str]
+
+
+class UnbindSourceHarnessAccountResponseToolSelection(_UnbindSourceHarnessAccountResponseToolSelectionRequired, total=False):
+    catalog_digest: str
+
+
+class _UnbindSourceHarnessAccountResponseToolSelectionSourceToolsItemRequired(TypedDict):
+    name: str
+    selected: bool
+
+
+class UnbindSourceHarnessAccountResponseToolSelectionSourceToolsItem(_UnbindSourceHarnessAccountResponseToolSelectionSourceToolsItemRequired, total=False):
+    tools: list[str]
+    available_tools: list[UnbindSourceHarnessAccountResponseToolSelectionSourceToolsItemAvailableToolsItem]
+
+
+class _UnbindSourceHarnessAccountResponseToolSelectionSourceToolsItemAvailableToolsItemRequired(TypedDict):
+    name: str
+
+
+class UnbindSourceHarnessAccountResponseToolSelectionSourceToolsItemAvailableToolsItem(_UnbindSourceHarnessAccountResponseToolSelectionSourceToolsItemAvailableToolsItemRequired, total=False):
+    description: str
+
+
+class _UnbindSourceHarnessAccountResponseRepositoryRequired(TypedDict):
+    provider: Literal["github"]
+    access: Literal["read"]
+    state: Literal["pending", "ready", "needs_attention"]
+
+
+class UnbindSourceHarnessAccountResponseRepository(_UnbindSourceHarnessAccountResponseRepositoryRequired, total=False):
+    server: str
+    owner: str
+    repo: str
+    ref: str
+
+
+class _UnbindSourceHarnessAccountResponseProjectIssuesItem1Required(TypedDict):
+    run_id: str
+    entry_id: int
+    status: Literal["pending", "conflict", "uncertain"]
+
+
+class UnbindSourceHarnessAccountResponseProjectIssuesItem1(_UnbindSourceHarnessAccountResponseProjectIssuesItem1Required, total=False):
+    reason: str
+
+
+class _UnbindSourceHarnessAccountResponseProjectIssuesItem2Required(TypedDict):
+    run_id: str
+    entry_id: None
+    attempt_epoch: int
+    status: Literal["pending", "conflict", "uncertain"]
+
+
+class UnbindSourceHarnessAccountResponseProjectIssuesItem2(_UnbindSourceHarnessAccountResponseProjectIssuesItem2Required, total=False):
+    reason: str
+
+
+class _UnbindSourceHarnessAccountResponseBlockersItemRequired(TypedDict):
+    code: str
+    message: str
+
+
+class UnbindSourceHarnessAccountResponseBlockersItem(_UnbindSourceHarnessAccountResponseBlockersItemRequired, total=False):
+    path: str
+
+
+class UnbindSourceHarnessAccountResponseExclusionsItem1(TypedDict):
+    kind: Literal["native", "tool"]
+    name: str
+
+
+class UnbindSourceHarnessAccountResponseExclusionsItem2(TypedDict):
+    kind: Literal["skill"]
+    name: str
+    source: str
+
+
+class UnbindSourceHarnessAccountResponseConnection(TypedDict):
+    connector_id: str
+    target_id: str
+
+
+class _UnbindSourceHarnessAccountResponseToolConnectionsItemRequired(TypedDict):
+    name: str
+    ready: bool
+    candidates: list[UnbindSourceHarnessAccountResponseToolConnectionsItemCandidatesItem]
+
+
+class UnbindSourceHarnessAccountResponseToolConnectionsItem(_UnbindSourceHarnessAccountResponseToolConnectionsItemRequired, total=False):
+    requirement: UnbindSourceHarnessAccountResponseToolConnectionsItemRequirement
+    requirement_digest: str
+    selected: str
+
+
+class _UnbindSourceHarnessAccountResponseToolConnectionsItemRequirementRequired(TypedDict):
+    name: str
+    transport: Literal["http", "stdio"]
+    credentials: list[str]
+
+
+class UnbindSourceHarnessAccountResponseToolConnectionsItemRequirement(_UnbindSourceHarnessAccountResponseToolConnectionsItemRequirementRequired, total=False):
+    url: str
+    selection: UnbindSourceHarnessAccountResponseToolConnectionsItemRequirementSelection
+    resources: list[Literal["list", "templates", "read"]]
+
+
+class UnbindSourceHarnessAccountResponseToolConnectionsItemRequirementSelection(TypedDict):
+    dialect: Literal["exact", "claude"]
+    allow: list[str] | None
+    deny: list[str]
+
+
+class UnbindSourceHarnessAccountResponseToolConnectionsItemCandidatesItem(TypedDict):
+    name: str
+    auth: str
+
+
 UpdateDefinitionBody: TypeAlias = "DefinitionInput | AgentCreate"
 
 
@@ -5424,6 +7214,298 @@ class VerifyNativeResponseNativeCapabilities(TypedDict):
 class VerifyNativeResponseNativeRemote(TypedDict):
     connector_id: str
     target_id: str
+
+
+class VerifyNativeProviderAccountBody(TypedDict):
+    workspace_id: str
+    expected_generation: int
+    request_id: str
+    agent_id: str
+    snapshot: str
+    revision: str
+    expected_binding_id: str
+    expected_binding_generation: int
+    model: str
+    accept_external_provider_billing: Literal[True]
+
+
+class _VerifyNativeProviderAccountResponseRequired(TypedDict):
+    version: Literal[1]
+    account_id: str
+    workspace_id: str
+    runtime: Literal["cursor", "antigravity"]
+    label: str
+    billing: Literal["external_provider"]
+    generation: int
+    request_id: str
+    state: Literal["configured", "revoked", "requires_reentry"]
+    verifications: list[VerifyNativeProviderAccountResponseVerificationsItem]
+    bindings: list[VerifyNativeProviderAccountResponseBindingsItem]
+    active_runs: list[VerifyNativeProviderAccountResponseActiveRunsItem]
+
+
+class VerifyNativeProviderAccountResponse(_VerifyNativeProviderAccountResponseRequired, total=False):
+    reason: str
+    installation_fingerprint: str
+
+
+class _VerifyNativeProviderAccountResponseVerificationsItemRequired(TypedDict):
+    account_id: str
+    workspace_id: str
+    generation: int
+    runtime: Literal["cursor", "antigravity"]
+    installation_fingerprint: str
+    model: str
+    request_id: str
+    state: Literal["pending", "passed", "failed"]
+
+
+class VerifyNativeProviderAccountResponseVerificationsItem(_VerifyNativeProviderAccountResponseVerificationsItemRequired, total=False):
+    reason: Literal["verification_failed", "verification_interrupted", "credential_changed"]
+
+
+class VerifyNativeProviderAccountResponseBindingsItem(TypedDict):
+    agent_id: str
+    binding_id: str
+    generation: int
+    revoked: bool
+
+
+class VerifyNativeProviderAccountResponseActiveRunsItem(TypedDict):
+    run_id: str
+    agent_id: str
+    status: str
+
+
+class VerifySourceHarnessCredentialBody(TypedDict):
+    snapshot: str
+    revision: str
+    expected_binding_id: str | None
+    expected_generation: int | None
+    request_id: str
+    accept_external_provider_billing: Literal[True]
+
+
+class _VerifySourceHarnessCredentialResponseRequired(TypedDict):
+    enabled: bool
+    moved: bool
+    state: Literal["needs_connection", "paused", "syncing", "needs_attention", "ready", "moved", "conflict"]
+    blockers: list[VerifySourceHarnessCredentialResponseBlockersItem]
+
+
+class VerifySourceHarnessCredentialResponse(_VerifySourceHarnessCredentialResponseRequired, total=False):
+    project_review: VerifySourceHarnessCredentialResponseProjectReview
+    harness_credential: VerifySourceHarnessCredentialResponseHarnessCredential
+    tool_selection: VerifySourceHarnessCredentialResponseToolSelection
+    repository: VerifySourceHarnessCredentialResponseRepository
+    project_issues: list[VerifySourceHarnessCredentialResponseProjectIssuesItem1 | VerifySourceHarnessCredentialResponseProjectIssuesItem2]
+    snapshot: str
+    scope: Literal["setup", "project"]
+    exclusions: list[VerifySourceHarnessCredentialResponseExclusionsItem1 | VerifySourceHarnessCredentialResponseExclusionsItem2]
+    current_snapshot: str
+    current_project: str
+    connection: VerifySourceHarnessCredentialResponseConnection
+    files: int
+    bytes: int
+    skills: int
+    tools: int
+    tool_connections: list[VerifySourceHarnessCredentialResponseToolConnectionsItem]
+
+
+class _VerifySourceHarnessCredentialResponseProjectReviewRequired(TypedDict):
+    snapshot: str
+    revision: str
+    current_project: str
+    receipts: list[VerifySourceHarnessCredentialResponseProjectReviewReceiptsItem1 | VerifySourceHarnessCredentialResponseProjectReviewReceiptsItem2]
+    version: Literal[1]
+    can_continue: bool
+
+
+class VerifySourceHarnessCredentialResponseProjectReview(_VerifySourceHarnessCredentialResponseProjectReviewRequired, total=False):
+    request_id: str
+    last_review: VerifySourceHarnessCredentialResponseProjectReviewLastReview
+
+
+class VerifySourceHarnessCredentialResponseProjectReviewReceiptsItem1(TypedDict):
+    run_id: str
+    entry_id: int
+
+
+class VerifySourceHarnessCredentialResponseProjectReviewReceiptsItem2(TypedDict):
+    run_id: str
+    entry_id: None
+    attempt_epoch: int
+
+
+class VerifySourceHarnessCredentialResponseProjectReviewLastReview(TypedDict):
+    snapshot: str
+    revision: str
+    current_project: str
+    receipts: list[VerifySourceHarnessCredentialResponseProjectReviewLastReviewReceiptsItem1 | VerifySourceHarnessCredentialResponseProjectReviewLastReviewReceiptsItem2]
+    request_id: str
+
+
+class VerifySourceHarnessCredentialResponseProjectReviewLastReviewReceiptsItem1(TypedDict):
+    run_id: str
+    entry_id: int
+
+
+class VerifySourceHarnessCredentialResponseProjectReviewLastReviewReceiptsItem2(TypedDict):
+    run_id: str
+    entry_id: None
+    attempt_epoch: int
+
+
+class _VerifySourceHarnessCredentialResponseHarnessCredentialRequired(TypedDict):
+    version: Literal[1]
+    runtime: Literal["cursor", "antigravity"]
+    billing: Literal["external_provider"]
+    state: Literal["missing", "configured", "revoked", "requires_reentry", "unavailable"]
+    binding_id: str | None
+    generation: int | None
+    revision: str
+
+
+class VerifySourceHarnessCredentialResponseHarnessCredential(_VerifySourceHarnessCredentialResponseHarnessCredentialRequired, total=False):
+    request_id: str
+    reason: str
+    account_id: str
+    account_generation: int
+    workspace_id: str
+    label: str
+    verification: VerifySourceHarnessCredentialResponseHarnessCredentialVerification
+
+
+class _VerifySourceHarnessCredentialResponseHarnessCredentialVerificationRequired(TypedDict):
+    request_id: str
+    state: Literal["pending", "passed", "failed"]
+
+
+class VerifySourceHarnessCredentialResponseHarnessCredentialVerification(_VerifySourceHarnessCredentialResponseHarnessCredentialVerificationRequired, total=False):
+    reason: str
+
+
+class _VerifySourceHarnessCredentialResponseToolSelectionRequired(TypedDict):
+    snapshot: str
+    revision: str
+    source_tools: list[VerifySourceHarnessCredentialResponseToolSelectionSourceToolsItem]
+    added_tools: list[str]
+
+
+class VerifySourceHarnessCredentialResponseToolSelection(_VerifySourceHarnessCredentialResponseToolSelectionRequired, total=False):
+    catalog_digest: str
+
+
+class _VerifySourceHarnessCredentialResponseToolSelectionSourceToolsItemRequired(TypedDict):
+    name: str
+    selected: bool
+
+
+class VerifySourceHarnessCredentialResponseToolSelectionSourceToolsItem(_VerifySourceHarnessCredentialResponseToolSelectionSourceToolsItemRequired, total=False):
+    tools: list[str]
+    available_tools: list[VerifySourceHarnessCredentialResponseToolSelectionSourceToolsItemAvailableToolsItem]
+
+
+class _VerifySourceHarnessCredentialResponseToolSelectionSourceToolsItemAvailableToolsItemRequired(TypedDict):
+    name: str
+
+
+class VerifySourceHarnessCredentialResponseToolSelectionSourceToolsItemAvailableToolsItem(_VerifySourceHarnessCredentialResponseToolSelectionSourceToolsItemAvailableToolsItemRequired, total=False):
+    description: str
+
+
+class _VerifySourceHarnessCredentialResponseRepositoryRequired(TypedDict):
+    provider: Literal["github"]
+    access: Literal["read"]
+    state: Literal["pending", "ready", "needs_attention"]
+
+
+class VerifySourceHarnessCredentialResponseRepository(_VerifySourceHarnessCredentialResponseRepositoryRequired, total=False):
+    server: str
+    owner: str
+    repo: str
+    ref: str
+
+
+class _VerifySourceHarnessCredentialResponseProjectIssuesItem1Required(TypedDict):
+    run_id: str
+    entry_id: int
+    status: Literal["pending", "conflict", "uncertain"]
+
+
+class VerifySourceHarnessCredentialResponseProjectIssuesItem1(_VerifySourceHarnessCredentialResponseProjectIssuesItem1Required, total=False):
+    reason: str
+
+
+class _VerifySourceHarnessCredentialResponseProjectIssuesItem2Required(TypedDict):
+    run_id: str
+    entry_id: None
+    attempt_epoch: int
+    status: Literal["pending", "conflict", "uncertain"]
+
+
+class VerifySourceHarnessCredentialResponseProjectIssuesItem2(_VerifySourceHarnessCredentialResponseProjectIssuesItem2Required, total=False):
+    reason: str
+
+
+class _VerifySourceHarnessCredentialResponseBlockersItemRequired(TypedDict):
+    code: str
+    message: str
+
+
+class VerifySourceHarnessCredentialResponseBlockersItem(_VerifySourceHarnessCredentialResponseBlockersItemRequired, total=False):
+    path: str
+
+
+class VerifySourceHarnessCredentialResponseExclusionsItem1(TypedDict):
+    kind: Literal["native", "tool"]
+    name: str
+
+
+class VerifySourceHarnessCredentialResponseExclusionsItem2(TypedDict):
+    kind: Literal["skill"]
+    name: str
+    source: str
+
+
+class VerifySourceHarnessCredentialResponseConnection(TypedDict):
+    connector_id: str
+    target_id: str
+
+
+class _VerifySourceHarnessCredentialResponseToolConnectionsItemRequired(TypedDict):
+    name: str
+    ready: bool
+    candidates: list[VerifySourceHarnessCredentialResponseToolConnectionsItemCandidatesItem]
+
+
+class VerifySourceHarnessCredentialResponseToolConnectionsItem(_VerifySourceHarnessCredentialResponseToolConnectionsItemRequired, total=False):
+    requirement: VerifySourceHarnessCredentialResponseToolConnectionsItemRequirement
+    requirement_digest: str
+    selected: str
+
+
+class _VerifySourceHarnessCredentialResponseToolConnectionsItemRequirementRequired(TypedDict):
+    name: str
+    transport: Literal["http", "stdio"]
+    credentials: list[str]
+
+
+class VerifySourceHarnessCredentialResponseToolConnectionsItemRequirement(_VerifySourceHarnessCredentialResponseToolConnectionsItemRequirementRequired, total=False):
+    url: str
+    selection: VerifySourceHarnessCredentialResponseToolConnectionsItemRequirementSelection
+    resources: list[Literal["list", "templates", "read"]]
+
+
+class VerifySourceHarnessCredentialResponseToolConnectionsItemRequirementSelection(TypedDict):
+    dialect: Literal["exact", "claude"]
+    allow: list[str] | None
+    deny: list[str]
+
+
+class VerifySourceHarnessCredentialResponseToolConnectionsItemCandidatesItem(TypedDict):
+    name: str
+    auth: str
 
 
 class _ListApiKeysResponseRequired(TypedDict):
@@ -10192,6 +12274,11 @@ class _GetRunUsageResponseRequired(TypedDict):
 
 
 class GetRunUsageResponse(_GetRunUsageResponseRequired, total=False):
+    model_payment: Literal["external_provider"]
+    platform_usd: float | None
+    platform_billable_usd: float | None
+    platform_unpriced: int
+    platform_so_far_usd: float
     credits_charged: int
     credits_held: int
     charge_state: Literal["held", "settled", "released"] | None
@@ -10913,6 +13000,8 @@ class _CapabilitiesSourceDeploymentRequired(TypedDict):
 
 
 class CapabilitiesSourceDeployment(_CapabilitiesSourceDeploymentRequired, total=False):
+    harness_credentials: Literal[1]
+    harness_accounts: Literal[1]
     project_review: Literal[1]
     tool_selection: Literal[1]
     setup_restore: Literal[1]
@@ -14019,6 +16108,7 @@ class GetWrappedResponseSecrets(TypedDict):
 # Each operation as the runtime sends it, by operationId.
 OPERATIONS: dict[str, Operation] = {
     "archiveAgent": Operation(method="POST", path="/agents/{agent_id}/archive", path_params=("agent_id",), multi_segment=(), query=(), headers=(), body=None, answer="json", secret=False, public_fields=(), tagged=False),
+    "bindSourceHarnessAccount": Operation(method="PUT", path="/agents/{agent_id}/source/harness-account", path_params=("agent_id",), multi_segment=(), query=(), headers=(), body=OperationBody(required=True, types=("application/json",)), answer="json", secret=False, public_fields=(), tagged=False),
     "bindSourceRepository": Operation(method="POST", path="/agents/{agent_id}/source/repository", path_params=("agent_id",), multi_segment=(), query=(), headers=(), body=OperationBody(required=True, types=("application/json",)), answer="json", secret=False, public_fields=(), tagged=False),
     "bindSourceTool": Operation(method="POST", path="/agents/{agent_id}/source/tools", path_params=("agent_id",), multi_segment=(), query=(), headers=(), body=OperationBody(required=True, types=("application/json",)), answer="json", secret=False, public_fields=(), tagged=False),
     "connectNative": Operation(method="POST", path="/native/connect", path_params=(), multi_segment=(), query=(), headers=(), body=OperationBody(required=True, types=("application/json",)), answer="json", secret=False, public_fields=(), tagged=False),
@@ -14032,22 +16122,32 @@ OPERATIONS: dict[str, Operation] = {
     "getAgentArchil": Operation(method="GET", path="/agents/{agent_id}/archil", path_params=("agent_id",), multi_segment=(), query=(), headers=(), body=None, answer="json", secret=False, public_fields=(), tagged=False),
     "getLearningLoop": Operation(method="GET", path="/agents/{agent_id}/learning/loop", path_params=("agent_id",), multi_segment=(), query=(), headers=(), body=None, answer="json", secret=False, public_fields=(), tagged=False),
     "getNative": Operation(method="GET", path="/agents/{agent_id}/native", path_params=("agent_id",), multi_segment=(), query=(), headers=(), body=None, answer="json", secret=False, public_fields=(), tagged=False),
+    "getNativeProviderAccount": Operation(method="GET", path="/native-provider/accounts/{account_id}", path_params=("account_id",), multi_segment=(), query=("workspace_id",), headers=(), body=None, answer="json", secret=False, public_fields=(), tagged=False),
+    "getSourceHarnessCredential": Operation(method="GET", path="/agents/{agent_id}/source/harness-credential", path_params=("agent_id",), multi_segment=(), query=(), headers=(), body=None, answer="json", secret=False, public_fields=(), tagged=False),
     "getSourceSync": Operation(method="GET", path="/agents/{agent_id}/source", path_params=("agent_id",), multi_segment=(), query=(), headers=(), body=None, answer="json", secret=False, public_fields=(), tagged=False),
     "listAgents": Operation(method="GET", path="/agents", path_params=(), multi_segment=(), query=("limit", "cursor", "archived"), headers=(), body=None, answer="json", secret=False, public_fields=(), tagged=False),
     "listLearningAudits": Operation(method="GET", path="/agents/{agent_id}/learning/audits", path_params=("agent_id",), multi_segment=(), query=(), headers=(), body=None, answer="json", secret=False, public_fields=(), tagged=False),
     "listLearningPromotions": Operation(method="GET", path="/agents/{agent_id}/learning/promotions", path_params=("agent_id",), multi_segment=(), query=(), headers=(), body=None, answer="json", secret=False, public_fields=(), tagged=False),
+    "listNativeProviderAccounts": Operation(method="GET", path="/native-provider/accounts", path_params=(), multi_segment=(), query=("workspace_id",), headers=(), body=None, answer="json", secret=False, public_fields=(), tagged=False),
     "moveSourceAgent": Operation(method="POST", path="/agents/{agent_id}/source/move", path_params=("agent_id",), multi_segment=(), query=(), headers=(), body=OperationBody(required=True, types=("application/json",)), answer="json", secret=False, public_fields=(), tagged=False),
     "getAgentPackage": Operation(method="GET", path="/agents/{agent_id}/package", path_params=("agent_id",), multi_segment=(), query=(), headers=(), body=None, answer="json", secret=False, public_fields=(), tagged=False),
     "resolveSourceSync": Operation(method="POST", path="/agents/{agent_id}/source/resolve", path_params=("agent_id",), multi_segment=(), query=(), headers=(), body=OperationBody(required=True, types=("application/json",)), answer="json", secret=False, public_fields=(), tagged=False),
     "restoreSourceSetup": Operation(method="POST", path="/agents/{agent_id}/source/restore", path_params=("agent_id",), multi_segment=(), query=(), headers=(), body=OperationBody(required=True, types=("application/json",)), answer="json", secret=False, public_fields=(), tagged=False),
     "reviewSourceProject": Operation(method="POST", path="/agents/{agent_id}/source/project-review", path_params=("agent_id",), multi_segment=(), query=(), headers=(), body=OperationBody(required=True, types=("application/json",)), answer="json", secret=False, public_fields=(), tagged=False),
+    "revokeNativeProviderAccount": Operation(method="DELETE", path="/native-provider/accounts/{account_id}", path_params=("account_id",), multi_segment=(), query=(), headers=(), body=OperationBody(required=True, types=("application/json",)), answer="json", secret=False, public_fields=(), tagged=False),
+    "revokeSourceHarnessCredential": Operation(method="DELETE", path="/agents/{agent_id}/source/harness-credential", path_params=("agent_id",), multi_segment=(), query=(), headers=(), body=OperationBody(required=True, types=("application/json",)), answer="json", secret=False, public_fields=(), tagged=False),
     "listRuns": Operation(method="GET", path="/agents/{agent_id}/runs", path_params=("agent_id",), multi_segment=(), query=("limit", "cursor", "status", "scope", "label"), headers=(), body=None, answer="json", secret=False, public_fields=(), tagged=False),
+    "setNativeProviderAccount": Operation(method="PUT", path="/native-provider/accounts/{account_id}", path_params=("account_id",), multi_segment=(), query=(), headers=(), body=OperationBody(required=True, types=("application/json",)), answer="json", secret=False, public_fields=(), tagged=False),
+    "setSourceHarnessCredential": Operation(method="PUT", path="/agents/{agent_id}/source/harness-credential", path_params=("agent_id",), multi_segment=(), query=(), headers=(), body=OperationBody(required=True, types=("application/json",)), answer="json", secret=False, public_fields=(), tagged=False),
     "setSourceSync": Operation(method="PATCH", path="/agents/{agent_id}/source", path_params=("agent_id",), multi_segment=(), query=(), headers=(), body=OperationBody(required=True, types=("application/json",)), answer="json", secret=False, public_fields=(), tagged=False),
     "setSourceToolSelection": Operation(method="PUT", path="/agents/{agent_id}/source/tool-selection", path_params=("agent_id",), multi_segment=(), query=(), headers=(), body=OperationBody(required=True, types=("application/json",)), answer="json", secret=False, public_fields=(), tagged=False),
     "unarchiveAgent": Operation(method="POST", path="/agents/{agent_id}/unarchive", path_params=("agent_id",), multi_segment=(), query=(), headers=(), body=None, answer="json", secret=False, public_fields=(), tagged=False),
+    "unbindSourceHarnessAccount": Operation(method="DELETE", path="/agents/{agent_id}/source/harness-account", path_params=("agent_id",), multi_segment=(), query=(), headers=(), body=OperationBody(required=True, types=("application/json",)), answer="json", secret=False, public_fields=(), tagged=False),
     "updateDefinition": Operation(method="PUT", path="/agents/{agent_id}/definition", path_params=("agent_id",), multi_segment=(), query=(), headers=("If-Match",), body=OperationBody(required=True, types=("application/json",)), answer="json", secret=False, public_fields=(), tagged=True),
     "validateSourceSetup": Operation(method="POST", path="/agents/{agent_id}/source/validate", path_params=("agent_id",), multi_segment=(), query=(), headers=(), body=OperationBody(required=True, types=("application/json",)), answer="json", secret=False, public_fields=(), tagged=False),
     "verifyNative": Operation(method="POST", path="/agents/{agent_id}/native/verify", path_params=("agent_id",), multi_segment=(), query=(), headers=(), body=None, answer="json", secret=False, public_fields=(), tagged=False),
+    "verifyNativeProviderAccount": Operation(method="POST", path="/native-provider/accounts/{account_id}/verify", path_params=("account_id",), multi_segment=(), query=(), headers=(), body=OperationBody(required=True, types=("application/json",)), answer="json", secret=False, public_fields=(), tagged=False),
+    "verifySourceHarnessCredential": Operation(method="POST", path="/agents/{agent_id}/source/harness-credential/verify", path_params=("agent_id",), multi_segment=(), query=(), headers=(), body=OperationBody(required=True, types=("application/json",)), answer="json", secret=False, public_fields=(), tagged=False),
     "listApiKeys": Operation(method="GET", path="/settings/api-keys", path_params=(), multi_segment=(), query=(), headers=(), body=None, answer="json", secret=False, public_fields=(), tagged=False),
     "getCapacity": Operation(method="GET", path="/capacity", path_params=(), multi_segment=(), query=("window",), headers=(), body=None, answer="json", secret=False, public_fields=(), tagged=False),
     "completeCliLearningRun": Operation(method="POST", path="/cli-learning/runs/{run_id}/complete", path_params=("run_id",), multi_segment=(), query=(), headers=("Idempotency-Key",), body=OperationBody(required=True, types=("application/json",)), answer="json", secret=False, public_fields=(), tagged=False),
@@ -14247,6 +16347,10 @@ class AgentsResource(Group):
         """Archive the agent: hidden from the lists, kept with its history (POST /agents/{agent_id}/archive)."""
         return self._call("archiveAgent", (agent_id,), None, None, timeout=timeout)
 
+    def bind_source_harness_account(self, agent_id: str, body: BindSourceHarnessAccountBody, *, timeout: float | None = None) -> BindSourceHarnessAccountResponse:
+        """Explicitly authorize this imported agent to use a shared account; no credential is copied (PUT /agents/{agent_id}/source/harness-account)."""
+        return self._call("bindSourceHarnessAccount", (agent_id,), body, None, timeout=timeout)
+
     def bind_source_repository(self, agent_id: str, body: BindSourceRepositoryBody, *, timeout: float | None = None) -> BindSourceRepositoryResponse:
         """Choose optional read-only repository access separately from the source setup (POST /agents/{agent_id}/source/repository)."""
         return self._call("bindSourceRepository", (agent_id,), body, None, timeout=timeout)
@@ -14299,6 +16403,14 @@ class AgentsResource(Group):
         """Read a native connection (GET /agents/{agent_id}/native)."""
         return self._call("getNative", (agent_id,), None, None, timeout=timeout)
 
+    def get_native_provider_account(self, account_id: str, *, workspace_id: str | None = None, timeout: float | None = None) -> GetNativeProviderAccountResponse:
+        """Read nonsecret account generation, authorized agents and active-run impact (GET /native-provider/accounts/{account_id})."""
+        return self._call("getNativeProviderAccount", (account_id,), None, {"workspace_id": workspace_id}, timeout=timeout)
+
+    def get_source_harness_credential(self, agent_id: str, *, timeout: float | None = None) -> GetSourceHarnessCredentialResponse:
+        """Read agent-scoped native provider credential metadata through the delegated host (GET /agents/{agent_id}/source/harness-credential)."""
+        return self._call("getSourceHarnessCredential", (agent_id,), None, None, timeout=timeout)
+
     def get_source_sync(self, agent_id: str, *, timeout: float | None = None) -> GetSourceSyncResponse:
         """Read source sync and managed Move readiness (GET /agents/{agent_id}/source)."""
         return self._call("getSourceSync", (agent_id,), None, None, timeout=timeout)
@@ -14314,6 +16426,10 @@ class AgentsResource(Group):
     def list_learning_promotions(self, agent_id: str, *, timeout: float | None = None) -> ListLearningPromotionsResponse:
         """Each learned workflow revision's promotion: its replay's numbers and whether it serves (GET /agents/{agent_id}/learning/promotions)."""
         return self._call("listLearningPromotions", (agent_id,), None, None, timeout=timeout)
+
+    def list_native_provider_accounts(self, *, workspace_id: str | None = None, timeout: float | None = None) -> ListNativeProviderAccountsResponse:
+        """List shared native provider accounts in one explicit workspace through the delegated host only (GET /native-provider/accounts)."""
+        return self._call("listNativeProviderAccounts", (), None, {"workspace_id": workspace_id}, timeout=timeout)
 
     def move_source_agent(self, agent_id: str, body: MoveSourceAgentBody, *, timeout: float | None = None) -> MoveSourceAgentResponse:
         """Move the same agent to server-managed execution from its complete synchronized setup (POST /agents/{agent_id}/source/move)."""
@@ -14335,9 +16451,25 @@ class AgentsResource(Group):
         """Acknowledge exact unresolved run receipts and allow later runs to use the saved project (POST /agents/{agent_id}/source/project-review)."""
         return self._call("reviewSourceProject", (agent_id,), body, None, timeout=timeout)
 
+    def revoke_native_provider_account(self, account_id: str, body: RevokeNativeProviderAccountBody, *, timeout: float | None = None) -> RevokeNativeProviderAccountResponse:
+        """Revoke one shared account generation and fence its grants while retaining encrypted audit custody (DELETE /native-provider/accounts/{account_id})."""
+        return self._call("revokeNativeProviderAccount", (account_id,), body, None, timeout=timeout)
+
+    def revoke_source_harness_credential(self, agent_id: str, body: RevokeSourceHarnessCredentialBody, *, timeout: float | None = None) -> RevokeSourceHarnessCredentialResponse:
+        """Revoke this agent credential generation without removing its audit metadata (DELETE /agents/{agent_id}/source/harness-credential)."""
+        return self._call("revokeSourceHarnessCredential", (agent_id,), body, None, timeout=timeout)
+
     def runs(self, agent_id: str, *, limit: int | None = None, cursor: str | None = None, status: Literal["queued", "working", "paused", "input_required", "completed", "failed", "cancelled"] | None = None, scope: Literal["active", "review"] | None = None, label: str | None = None, timeout: float | None = None) -> ListRunsResponse:
         """The agent's runs index (GET /agents/{agent_id}/runs)."""
         return self._call("listRuns", (agent_id,), None, {"limit": limit, "cursor": cursor, "status": status, "scope": scope, "label": label}, timeout=timeout)
+
+    def set_native_provider_account(self, account_id: str, body: SetNativeProviderAccountBody, *, timeout: float | None = None) -> SetNativeProviderAccountResponse:
+        """Create or rotate one sealed shared account generation without granting agents or calling a model (PUT /native-provider/accounts/{account_id})."""
+        return self._call("setNativeProviderAccount", (account_id,), body, None, timeout=timeout)
+
+    def set_source_harness_credential(self, agent_id: str, body: SetSourceHarnessCredentialBody, *, timeout: float | None = None) -> SetSourceHarnessCredentialResponse:
+        """Save a write-only native key with separate provider billing consent; does not verify or run the model (PUT /agents/{agent_id}/source/harness-credential)."""
+        return self._call("setSourceHarnessCredential", (agent_id,), body, None, timeout=timeout)
 
     def set_source_sync(self, agent_id: str, body: SetSourceSyncBody, *, timeout: float | None = None) -> SetSourceSyncResponse:
         """Enable or pause this agent’s source sync (PATCH /agents/{agent_id}/source)."""
@@ -14351,6 +16483,10 @@ class AgentsResource(Group):
         """Show the archived agent in the lists again (POST /agents/{agent_id}/unarchive)."""
         return self._call("unarchiveAgent", (agent_id,), None, None, timeout=timeout)
 
+    def unbind_source_harness_account(self, agent_id: str, body: UnbindSourceHarnessAccountBody, *, timeout: float | None = None) -> UnbindSourceHarnessAccountResponse:
+        """Revoke only this agent authorization, retaining the shared account and other explicit grants (DELETE /agents/{agent_id}/source/harness-account)."""
+        return self._call("unbindSourceHarnessAccount", (agent_id,), body, None, timeout=timeout)
+
     def update(self, agent_id: str, body: UpdateDefinitionBody, *, if_match: str | None = None, timeout: float | None = None) -> Tagged[UpdateDefinitionResponse]:
         """Replace the agent's definition (PUT /agents/{agent_id}/definition)."""
         return self._call("updateDefinition", (agent_id,), body, {"If-Match": if_match}, timeout=timeout)
@@ -14362,6 +16498,14 @@ class AgentsResource(Group):
     def verify_native(self, agent_id: str, *, timeout: float | None = None) -> VerifyNativeResponse:
         """Check native CLI and sign-in without a paid model call (POST /agents/{agent_id}/native/verify)."""
         return self._call("verifyNative", (agent_id,), None, None, timeout=timeout)
+
+    def verify_native_provider_account(self, account_id: str, body: VerifyNativeProviderAccountBody, *, timeout: float | None = None) -> VerifyNativeProviderAccountResponse:
+        """Explicitly check an authorized agent native model on this account generation; may incur provider charges and never replays automatically (POST /native-provider/accounts/{account_id}/verify)."""
+        return self._call("verifyNativeProviderAccount", (account_id,), body, None, timeout=timeout)
+
+    def verify_source_harness_credential(self, agent_id: str, body: VerifySourceHarnessCredentialBody, *, timeout: float | None = None) -> VerifySourceHarnessCredentialResponse:
+        """Explicitly verify one saved Antigravity credential generation on its selected model; may incur provider charges and is never automatically retried (POST /agents/{agent_id}/source/harness-credential/verify)."""
+        return self._call("verifySourceHarnessCredential", (agent_id,), body, None, timeout=timeout)
 
 
 class ApiKeysResource(Group):

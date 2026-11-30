@@ -36,7 +36,7 @@ export async function sourceCredentialContext(store: Store, sync: SourceSync, en
       throw new ApiError("precondition_failed", "This agent or its imported setup changed. Read the current setup before continuing.");
   };
   return { target, installation, status, fence, open: async (reference, checked = true) => {
-    if (!installation || checked && !installation.checked) throw new ApiError("agent_not_runnable", "Finish this agent's native installation verification in Model & runtime before running it.");
+    if (!installation || checked && !installation.checked) throw new ApiError("agent_not_runnable", "Complete this agent's native harness installation verification before running it.");
     const { key, guards } = await keys.open(target, reference, fence);
     const env = { ...options.env };
     for (const name of [...Object.values(NATIVE_CREDENTIAL_KEYS), "GEMINI_API_KEY"]) delete env[name];
