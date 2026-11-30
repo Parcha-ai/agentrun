@@ -8,13 +8,25 @@ Operators can enable environment-backed per-run Composio provisioning on the ful
 
 Accounts-off servers can explicitly delegate individual tool approval decisions to a trusted backend with `AGENTRUN_HOST_APPROVALS=1`; configured operator tokens can answer each parked call once, while console cookies, API keys and run credentials retain no approval authority. Workspace-required tokens answer only their named workspace's runs, and the workspace capability advertises the route only while delegation is enabled.
 
+Deploy selected local Claude Code, Codex and Pi setups with `agentrun deploy PROJECT --from RUNTIME --to DESTINATION`.
+The hosted compatibility manifest names every route used during upload, including connector import and source sync.
+
+The CLI previews and uploads agent instructions, complete authored skill assets and supported configuration,
+then moves the same agent into managed execution. Application files and Git history stay in a separate Git-provider
+connection; the selected source folder supplies configuration context. `connect --from` stops after upload; `deploy --connected` preserves
+an existing connection's identity. Private journals preserve upload bytes and identifiers across retries, and Cloud
+workspace checks prevent reusing a connection in a different workspace.
+`deploy --connected` uses a saved connector credential only when its private journal matches the selected base URL
+and workspace as well as the agent, connector and target IDs.
+
 Destinations advertise agent-only setup support in the versioned source-deployment capability. Legacy project
 snapshots and journals require an explicit migration and cannot be replayed by the agent-only CLI. Pending imports cannot run or be edited until
 Move succeeds. Missing model or tool accounts, unsupported source extensions or policies, and incomplete snapshots
 remain explicit blockers; source credentials and conversation history are not uploaded. macOS capture requires
 Python 3 for descriptor-relative reads; Linux retains its native reader.
 
-An in-place Codex model-cache refresh is accepted only when stable reads retain identical content,
+Incomplete local captures report the affected paths and captured file, skill and tool counts without exposing held
+credentials. An in-place Codex model-cache refresh is accepted only when stable reads retain identical content,
 file identity and permissions; source policy and account changes still require a fresh capture.
 The selected Codex metadata directory may refresh its timestamps only while its identity, size, permissions and exact
 entry inventory remain unchanged; selected child files and account policy retain their independent checks.
@@ -34,8 +46,13 @@ read-only native configuration and account queries. Matching account custody and
 required; nonempty, unknown or changing policy remains blocked, and native credentials are never exported.
 Verified remote MCP wrappers retain endpoint and tool selection, while explicit integration exclusions remain visible
 in the snapshot. Linked authored skills and distinct same-name skills retain their assets and source identity.
-Credential-free per-run MCP equivalents require exact source evidence
+Connection onboarding returns an agent-specific setup link and workspace-bound resume arguments, preserving the
+pending upload while accounts are connected. Credential-free per-run MCP equivalents require exact source evidence
 and owner or token-owned authority; changing account ownership invalidates the binding.
+
+Setup previews list each skill's canonical source and full stable ID. Explicit skill exclusions omit its complete
+asset directory and retain readable source receipts through connected-agent resume. Recapture commands preserve
+the reviewed selection, and a pending upload with different exclusions remains untouched until resolved.
 
 Saved MCP server responses include an opaque `endpoint_fingerprint` without revealing the URL path or query. Clients
 attesting a per-run source equivalent must send the latest fingerprint in `equivalent.endpoint_fingerprint`; missing
@@ -45,7 +62,7 @@ keep their existing request shape.
 
 MCP and OAuth requests honor the installed outbound proxy while retaining their checked destination IP, original TLS hostname and private-network guards. CONNECT carries a proxy-only logical hostname that AgentRun's egress proxy validates against its allowlist and complete DNS answer before dialing the exact requested IP. A failed local DNS lookup can request a bounded complete answer from the selected proxy without opening a destination connection; both sides check every address before pinned CONNECT. Proxy refusal, changed DNS, malformed replies and cancellation fail closed without redirects, direct fallback or credential forwarding.
 
-Native setup discovery drains its JSON output before exiting, including when a coding agent reads a large inventory through a pipe.
+Native setup discovery drains its JSON output before exiting, including when a coding agent reads a large inventory through a pipe. Local deployment reports known fixed capture-limit and source-change explanations while withholding arbitrary exception details.
 
 Proxy resolution records one decision for each success, refusal or cancellation, including checked addresses when available. Logs omit request paths, headers and malformed target text.
 

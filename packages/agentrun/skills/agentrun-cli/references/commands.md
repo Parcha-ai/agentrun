@@ -360,6 +360,27 @@ Route: `POST /cli-learning/connections/{connection_id}/runs`.
 - `--body JSON|@FILE|-` (application/json, required): The whole body: inline, from a file or from stdin. The flags above win over a JSON body's fields.
 - `--body-type TYPE` (string): The body's type, one of application/json; any other than JSON is sent as given.
 
+## connect
+
+### `agentrun connect PROJECT`
+
+Connect and copy a selected local agent setup into AgentRun Console, ready for deployment.
+
+Route: `POST /connectors/enrollment`, `POST /connectors`, `POST /connectors/{connector_id}/import`, `POST /connectors/{connector_id}/targets/{target_id}/sync`.
+
+- `--workspace ID` (string, this CLI's own): require the authenticated destination to be this workspace; sign in there first
+- `--from HARNESS` (string, this CLI's own): deploy agent settings and skills from claude-code, codex or pi; SOURCE selects its configuration folder, without uploading application code or Git history
+- `--source-agent NAME` (string, this CLI's own): the selected named Claude Code agent
+- `--profile NAME` (string, this CLI's own): the selected Codex profile
+- `--name NAME` (string, this CLI's own): the console agent's name when first connected
+- `--dry-run` (boolean, this CLI's own): inspect a local setup or connected agent without uploading or deploying
+- `--exclude-tool NAME` (string, this CLI's own): explicitly omit this MCP requirement and report it in the import review; repeatable
+- `--exclude-native NAME` (string, this CLI's own): explicitly omit a Codex integration (apps, plugins, image_generation, cloud_skills, goals, web_search, subagents); with --connected, only subagents without recapturing; repeatable
+- `--exclude-skill ID` (string, this CLI's own): explicitly omit one skill and its assets using its full ID from dry-run skill_selections; repeatable
+- `--tool-connection NAME=ID` (string, this CLI's own): bind a source MCP to the reviewed destination connection; repeatable
+- `--to URL` (string, this CLI's own): cloud, or the selected AgentRun Console server's address
+- `--yes` (boolean, this CLI's own): copy the selected setup without an interactive confirmation
+
 ## connectors
 
 ### `agentrun connectors check-source-sync CONNECTOR_ID TARGET_ID`
@@ -498,11 +519,22 @@ Route: `POST /connectors/{connector_id}/targets/{target_id}/sync/status`.
 
 ### `agentrun deploy SOURCE`
 
-Deploy an agent's package to another AgentRun: upload, plan, apply, lock (deploy rollback, deploy delete).
+Deploy a local harness setup, a connected agent, or an agent package into AgentRun Console.
 
 Route: `POST /templates/import`, `POST /templates/{template}/apply`.
 
 - `--to URL` (string, this CLI's own): where: cloud (the hosted AgentRun; AGENTRUN_CLOUD_URL overrides its address), or an AgentRun's address; left out after the first deploy, the lock's target (a folder's, only where this CLI deployed it, or cloud)
+- `--workspace ID` (string, this CLI's own): require the authenticated destination to be this workspace; sign in there first
+- `--from HARNESS` (string, this CLI's own): deploy agent settings and skills from claude-code, codex or pi; SOURCE selects its configuration folder, without uploading application code or Git history
+- `--source-agent NAME` (string, this CLI's own): the selected named Claude Code agent
+- `--profile NAME` (string, this CLI's own): the selected Codex profile
+- `--name NAME` (string, this CLI's own): the console agent's name when first connected
+- `--dry-run` (boolean, this CLI's own): inspect a local setup or connected agent without uploading or deploying
+- `--exclude-tool NAME` (string, this CLI's own): explicitly omit this MCP requirement and report it in the import review; repeatable
+- `--exclude-native NAME` (string, this CLI's own): explicitly omit a Codex integration (apps, plugins, image_generation, cloud_skills, goals, web_search, subagents); with --connected, only subagents without recapturing; repeatable
+- `--exclude-skill ID` (string, this CLI's own): explicitly omit one skill and its assets using its full ID from dry-run skill_selections; repeatable
+- `--tool-connection NAME=ID` (string, this CLI's own): bind a source MCP to the reviewed destination connection; repeatable
+- `--connected ID` (string, this CLI's own): deploy an already connected console agent using its synchronized setup and preserve its identity
 - `--yes` (boolean, this CLI's own): apply without asking (needed off a terminal)
 - `--force` (boolean, this CLI's own): replace an agent edited on the target since the last deploy
 - `--params FILE` (string, this CLI's own): the package's parameters, a JSON object

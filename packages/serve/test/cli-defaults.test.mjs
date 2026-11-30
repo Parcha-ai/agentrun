@@ -10,6 +10,7 @@ import { createServer } from "node:net";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
+import { pathToFileURL } from "node:url";
 import * as host from "../dist/host.js";
 import * as model from "../dist/model.js";
 import { startServe } from "./support.mjs";
@@ -57,15 +58,6 @@ async function held(t, port = 0) {
   return server.address().port;
 }
 
-/** The first port from `from` this test can hold: the one a server with no --port would take next. */
-async function heldFirstFree(t, from = 7340) {
-  for (let port = from; port < from + 100; port++) {
-    try {
-      return await held(t, port);
-    } catch {}
-  }
-  throw new Error(`no free port from ${from}`);
-}
 const MODEL_KEYS = ["ANTHROPIC_API_KEY", "OPENAI_API_KEY", "OPENROUTER_API_KEY", "AGENT_MODEL", "AGENT_MODEL_FAST", "AGENT_MODEL_STRONG", "AGENT_MODEL_BASE_URL", "AGENT_MODEL_API_KEY", "AGENTRUN_TOKEN", "CI", "DISPLAY", "WAYLAND_DISPLAY"];
 
 test("--faux-browser goes with --faux alone: given without it, the server does not start", () => {
@@ -122,10 +114,29 @@ test("with accounts off (AGENTRUN_ACCOUNTS=0), the AGENTRUN_PUBLIC_URL name is s
 });
 
 test("demo: with no --port the server takes the first free port from its default", { timeout: 120_000 }, async (t) => {
-  const busy = await heldFirstFree(t);
-  const { base } = await serve(t, []);
-  const port = Number(new URL(base).port);
-  assert.ok(port > busy, `${port} passes over ${busy}, which is in use`);
+  const fixture = mkdtempSync(join(tmpdir(), "serve-default-port-"));
+  t.after(() => rmSync(fixture, { recursive: true, force: true }));
+  const attempts = join(fixture, "attempts.jsonl"), preload = join(fixture, "listen.mjs");
+  // Only this child's socket boundary is controlled. The first logical port is busy; the next binds an OS-assigned
+  // port, so another test releasing the default port cannot change this fixture's meaning.
+  writeFileSync(preload, `import { Server } from "node:net";
+import { appendFileSync } from "node:fs";
+const listen = Server.prototype.listen;
+Server.prototype.listen = function(port, ...args) {
+  if (port === 7340 || port === 7341) {
+    appendFileSync(${JSON.stringify(attempts)}, JSON.stringify(port) + "\\n");
+    if (port === 7340) {
+      process.nextTick(() => this.emit("error", Object.assign(new Error("port is held"), { code: "EADDRINUSE" })));
+      return this;
+    }
+    return listen.call(this, 0, ...args);
+  }
+  return listen.call(this, port, ...args);
+};
+`);
+  const { base } = await serve(t, [], { NODE_OPTIONS: `--import=${pathToFileURL(preload).href}` });
+  assert.deepEqual([...new Set(readFileSync(attempts, "utf8").trim().split("\n").map(JSON.parse))], [7340, 7341], "default port, then its immediate successor");
+  assert.equal((await fetch(`${base}/v2/health`)).status, 200);
 });
 
 // The default model is the server's reading of its keys (model.ts' hostModel), never fixed at its start: a key saved in
