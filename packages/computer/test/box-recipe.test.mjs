@@ -68,8 +68,37 @@ test("install.sh is POSIX shell that stops at the first failure, runs its steps 
   assert.match(step("packages"), /id -u agentrun-tool >\/dev\/null 2>&1 \|\| useradd /);
   assert.match(step("packages"), /if \[ "\$\(dpkg-query -W -f '\$\{Version\}' archil 2>\/dev\/null\)" != "\$ARCHIL_VERSION" \]; then/, "the archil client is fetched only when another version, or none, is installed");
   assert.match(step("checked"), /if dpkg -s sudo >\/dev\/null 2>&1; then /, "sudo is purged only where it is installed");
-  // It reads no network beyond what the Dockerfile read: Debian's mirrors through apt, and Archil's package.
-  assert.deepEqual([...INSTALL.matchAll(/https?:\/\/[^\s"']+/g)].map((match) => match[0]), ["https://s3.amazonaws.com/archil-client/pkg/archil_${ARCHIL_VERSION}_${arch}.deb"]);
+  assert.match(step("packages"), /if \[ "\$\(\/usr\/local\/bin\/node --version 2>\/dev\/null\)" != "v\$NODE_VERSION" \]; then/, "Node is fetched only when another version, or none, is installed");
+  // It reads no network beyond the base's mirrors through apt, Archil's package and Node's release, and, where the
+  // base's apt has no firefox-esr, Mozilla's APT repository and its signing key (test/box-firefox-esr.test.mjs).
+  assert.deepEqual([...INSTALL.matchAll(/https?:\/\/[^\s"']+/g)].map((match) => match[0]), [
+    "https://nodejs.org/dist/v${NODE_VERSION}/node-v${NODE_VERSION}-linux-${node_arch}.tar.xz",
+    "https://s3.amazonaws.com/archil-client/pkg/archil_${ARCHIL_VERSION}_${arch}.deb",
+    "https://packages.mozilla.org/apt/repo-signing-key.gpg",
+    "https://packages.mozilla.org/apt",
+  ]);
+});
+
+test("the image's Node is the server image's release from nodejs.org, pinned by sha256 for each architecture, not Debian's nodejs and npm", () => {
+  const serve = readFileSync(new URL("../../serve/docker/Dockerfile", import.meta.url), "utf8");
+  const version = serve.match(/^ARG NODE_VERSION=(\S+)$/m)?.[1];
+  assert.ok(version, "the server image pins a Node version");
+  assert.match(INSTALL, new RegExp(`^NODE_VERSION=${version.replace(/\./g, "\\.")}$`, "m"), "the same Node as the server's image");
+  for (const arch of ["AMD64", "ARM64"]) assert.match(INSTALL, new RegExp(`^NODE_SHA256_${arch}=[0-9a-f]{64}$`, "m"), arch);
+  const packages = step("packages");
+  assert.ok(packages.includes('amd64) sum="$ARCHIL_SHA256_AMD64"; node_arch=x64; node_sum="$NODE_SHA256_AMD64" ;;'), "x64's tarball on amd64");
+  assert.ok(packages.includes('arm64) sum="$ARCHIL_SHA256_ARM64"; node_arch=arm64; node_sum="$NODE_SHA256_ARM64" ;;'), "arm64's on arm64");
+  const fetched = packages.indexOf('curl -fsSL -o /tmp/node.tar.xz');
+  const summed = packages.indexOf('echo "$node_sum  /tmp/node.tar.xz" | sha256sum -c -');
+  const unpacked = packages.indexOf("tar -xJf /tmp/node.tar.xz -C /usr/local --strip-components=1 --no-same-owner");
+  assert.ok(fetched > 0 && fetched < summed && summed < unpacked, "the tarball is checked before it is unpacked");
+  const installed = packages.match(/apt-get install -y -qq --no-install-recommends (.*?) >\/dev\/null/)?.[1].split(/\s+/) ?? [];
+  assert.ok(installed.includes("xz-utils"), "tar reads the .tar.xz with xz");
+  assert.ok(!installed.includes("nodejs") && !installed.includes("npm"), "no Debian nodejs or npm beside it");
+  assert.ok(packages.includes("rm -rf /var/lib/apt/lists/* /tmp/archil.deb /tmp/node.tar.xz"), "the tarball is not left in the image");
+  const checked = step("checked");
+  assert.ok(checked.includes('[ "$(/usr/local/bin/node --version)" = "v$NODE_VERSION" ] || { echo "the image\'s node is not $NODE_VERSION" >&2; exit 1; }'), "the build reads the version back");
+  assert.ok(checked.includes('for x in npm npx; do [ -x "/usr/local/bin/$x" ]'), "and finds npm and npx beside node");
 });
 
 test("the image pins the archil client the live checks ran, by version and sha256, and refuses to build, in words, while a sum is unpinned", () => {
@@ -330,7 +359,9 @@ test("box/ holds no file named like a key or a credential and no key material, a
   // agentrun-dial, which the build only writes, reads the machine's token at boot (test/agentrun-dial.test.mjs).
   const build = INSTALL.replace(/<<'EOF'\n[^]*?\nEOF\n/, "");
   assert.ok(build.length < INSTALL.length && build.includes("dial() {"), "the build without agentrun-dial's text");
-  assert.doesNotMatch(build, /\$\{?[A-Z_]*(KEY|TOKEN|SECRET|PASS|CRED|AUTH|PRIVATE)/, "install.sh reads no variable named like a secret");
+  // MOZILLA_KEY is the path install.sh itself gives Mozilla's public APT signing key (test/box-firefox-esr.test.mjs).
+  assert.ok(INSTALL.includes("\nMOZILLA_KEY=/etc/apt/keyrings/packages.mozilla.org.asc\n"));
+  assert.doesNotMatch(build.replace(/\$\{?MOZILLA_KEY\b/g, ""), /\$\{?[A-Z_]*(KEY|TOKEN|SECRET|PASS|CRED|AUTH|PRIVATE)/, "install.sh reads no variable named like a secret");
   // The patterns catch what they are for.
   assert.match("id_ed25519", CREDENTIAL_NAME);
   assert.match("deploy.pem", CREDENTIAL_NAME);
@@ -377,15 +408,17 @@ test("the release publishes the box image beside agentrun-server, amd64, by the 
   const at = (pattern) => job.steps.findIndex((step) => pattern.test(step.run ?? step.uses ?? ""));
   const key = at(/\[ -n "\$E2B_API_KEY" \] \|\| \{ echo "::error::needs secret E2B_API_KEY in the npm-release environment/);
   assert.ok(key > at(/^docker\/build-push-action@/) && key > at(/imagetools create --tag/), "a missing key stops the template, in words, after the box image is published");
-  assert.ok(key < at(/manifests/) && at(/manifests/) < at(/build-e2b\.mjs/), "then the image is checked public before E2B is asked to pull it");
+  assert.ok(key < at(/ghcr-published\.mjs/) && at(/ghcr-published\.mjs/) < at(/build-e2b\.mjs/), "then the image is checked public before E2B is asked to pull it");
   const template = job.steps[at(/build-e2b\.mjs/)];
   assert.equal(template.run, 'node packages/computer/box/build-e2b.mjs --image "$BOX_IMAGE" --public');
-  for (const step of [job.steps[at(/manifests/)], template]) assert.equal(step.env.BOX_IMAGE, "${{ env.IMAGE }}:${{ steps.recipe.outputs.hash }}", "the image this job published, by its recipe's tag");
+  for (const step of [job.steps[at(/ghcr-published\.mjs/)], template]) assert.equal(step.env.BOX_IMAGE, "${{ env.IMAGE }}:${{ steps.recipe.outputs.hash }}", "the image this job published, by its recipe's tag");
+  assert.match(job.steps[at(/ghcr-published\.mjs/)].run, /^node scripts\/ghcr-published\.mjs "\$BOX_IMAGE" \|\| \{ echo "::error::[^\n]*; exit 1; \}$/m, "anything but an anonymous pull's 200 stops the job");
   assert.equal(template.env.E2B_API_KEY, "${{ secrets.E2B_API_KEY }}");
 });
 
 test("the image carries a desktop, nothing started: Xvfb, xfwm4 and the apps, each checked, with no sudo", async () => {
-  const { WINDOW_MANAGER } = await import("../dist/desktop.js");
+  // The script computerd's window-manager start becomes (daemon/internal/windowmanager).
+  const script = readFileSync(new URL("../daemon/internal/windowmanager/windowmanager.go", import.meta.url), "utf8").match(/^const script = `([^`]*)`$/m)?.[1] ?? "";
   const { DESKTOP_APPS } = await import("../dist/conformance/cases/apps.js");
   const desktop = step("desktop");
   const packages = desktop.match(/apt-get install -y -qq --no-install-recommends (.*?) >\/dev\/null\n/)?.[1].trim().split(/\s+/) ?? [];
@@ -395,15 +428,40 @@ test("the image carries a desktop, nothing started: Xvfb, xfwm4 and the apps, ea
   assert.ok(INSTALL.indexOf("desktop() {") < INSTALL.indexOf("checked() {") && /packages; desktop; helper; dial; checked/.test(INSTALL), "the sudo guard runs after the desktop's packages");
   const programs = desktop.match(/for x in ([^;]*); do command -v "\$x"/)?.[1].split(" ") ?? [];
   assert.ok(programs.includes("Xvfb"), "the build checks the X server is there");
-  // The window manager's programs beyond Debian's essential ones (unshare, util-linux's, and sh).
-  assert.equal(WINDOW_MANAGER[0], "unshare");
-  // xsetroot paints the desktop's background before xfwm4 starts, so a desktop with no window open is not a black screen.
+  // The window manager's programs beyond Debian's essential ones (sh). xsetroot paints the desktop's background before
+  // xfwm4 starts, so a desktop with no window open is not a black screen.
   for (const program of ["dbus-run-session", "xfwm4", "xsetroot"]) {
-    assert.ok(WINDOW_MANAGER.some((arg) => arg.includes(`${program} `)), `the window manager runs ${program}`);
+    assert.ok(script.includes(`${program} `), `the window manager runs ${program}`);
     assert.ok(programs.includes(program), `the build checks the window manager's ${program} is there`);
   }
   const apps = desktop.match(/for app in ([^;]*); do/)?.[1].split(" ") ?? [];
   assert.ok(apps.some((app) => DESKTOP_APPS.includes(app)), "the build checks a desktop file the conformance apps case opens");
   // E2B's builder adds sudo before the recipe's steps: a sudo check here would refuse its build before the guard takes it away.
   assert.doesNotMatch(desktop, /command -v sudo/, "the desktop's no-sudo check is the guard's, after it");
+});
+
+test("the desktop step installs and checks every app the linux-desktop suite opens: Mousepad, xfce4-terminal, Firefox ESR and Thunar, each program and its desktop file", () => {
+  const desktop = step("desktop");
+  const installed = desktop.match(/apt-get install -y -qq --no-install-recommends ([^>]*)>/)?.[1].trim().split(/\s+/) ?? [];
+  const programs = desktop.match(/for x in ([^;]*); do command -v "\$x"/)?.[1].split(" ") ?? [];
+  const apps = desktop.match(/for app in ([^;]*); do/)?.[1].split(" ") ?? [];
+  // Package, program and desktop file id (Debian's: Thunar's is thunar.desktop on bookworm and trixie alike).
+  for (const [name, program, app] of [
+    ["mousepad", "mousepad", "org.xfce.mousepad"],
+    ["xfce4-terminal", "xfce4-terminal", "xfce4-terminal"],
+    ["firefox-esr", "firefox-esr", "firefox-esr"],
+    ["thunar", "thunar", "thunar"],
+  ]) {
+    assert.ok(installed.includes(name), `the desktop step installs ${name}`);
+    assert.ok(programs.includes(program), `the build checks ${program} is there`);
+    assert.ok(apps.includes(app), `the build checks the desktop file ${app}.desktop`);
+  }
+});
+
+test("the default box recipe's hash is 91bc4d1eed97: a recipe change is a box bump, a new image and snapshot of that name", async () => {
+  // Another image (media/, documents/) is a recipe of its own; nothing it adds moves this one. A change here names a new
+  // ghcr.io/parcha-ai/agentrun-box:<hash> (the release's box job publishes it), a new Daytona snapshot
+  // agentrun-box-<hash> (box/build-daytona.py) for AGENTRUN_DAYTONA_SNAPSHOT, and relays/cloudflare/wrangler.json's image.
+  const { recipeHash } = await import("../box/recipe.mjs");
+  assert.equal(recipeHash(), "91bc4d1eed97");
 });

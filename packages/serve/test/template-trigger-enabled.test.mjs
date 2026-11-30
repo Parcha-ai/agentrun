@@ -13,6 +13,7 @@ const manifest = ({ weekly = "{ type: boolean, required: false, default: false, 
 name: inbox
 version: 1.0.0
 description: Sorts an inbox and writes a digest.
+tools: []
 parameters:
   weekly: ${weekly}
   timezone: { type: string, format: timezone, required: false, default: UTC }
@@ -62,7 +63,7 @@ test("apply makes a trigger whose enabled is a parameter on or off by its value:
   const made = async (parameters) => {
     const applied = await api("POST", "/templates/inbox/apply", { parameters });
     assert.equal(applied.status, 201, JSON.stringify(applied.body));
-    const triggers = await Promise.all(applied.body.trigger_ids.map(async (id) => (await api("GET", `/triggers/${id}`)).body));
+    const triggers = await Promise.all(applied.body.triggers.map(async ({ trigger_id: id }) => (await api("GET", `/triggers/${id}`)).body));
     return Object.fromEntries(triggers.map((one) => [one.name, one]));
   };
   const off = await made({ weekly: false });

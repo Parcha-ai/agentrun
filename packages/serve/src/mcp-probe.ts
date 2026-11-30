@@ -5,12 +5,13 @@
 // Nothing here opens a credential or touches a store: listServer connects to a URL with the official SDK client, agrees a
 // protocol revision and lists every tool (all pages, under caps); the validation turns a request body into a URL, auth and
 // prices, or a 422; no redirect is followed, so a credential goes only where the owner sends it.
-import { COMPOSIO_ACCOUNT_ID, COMPOSIO_USER, COMPOSIO_USER_ID } from "./composio-preset.js";
+import { COMPOSIO_ACCOUNT_ID, COMPOSIO_USER, COMPOSIO_USER_ID, COMPOSIO_USER_ID_WORDS } from "./composio-preset.js";
 import { ApiError, invalid, type InputIssue } from "./errors.js";
 import type { ComposioBinding } from "./store/seal.js";
 import { metaToolOf } from "./mcp-meta.js";
 import { SIGN_IN_AGAIN } from "./mcp-oauth.js";
 import { capped, MAX_RESPONSE, mcpClient, scrub } from "./mcp-wire.js";
+import { reservedResourceName, resourceTools, type ResourceOperation } from "./mcp-resources.js";
 import { MCP_SERVER_NAME } from "./tool-names.js";
 import { isObject, unknownFields } from "./validate.js";
 
@@ -34,7 +35,19 @@ export const UNUSABLE = {
   blocked: "its sign-in server's address is refused here",
   /** A per_run server's run that was handed no credential for it (mcp_auth), or whose credential was erased at its end. */
   perRunMissing: "this server takes its credential from each run, and this run was handed none: its caller sends one as mcp_auth when it starts the run or sends it a message",
+  /** A per-run Composio server's binding of a Composio user the owner connects here (composio-owners.ts), which the API
+   *  token handed, or which was sealed before the seal marked who handed it. */
+  composioOwnersUser: "the Composio user this run is bound to is one the owner connects on this install, and nothing marks the binding as the owner's: hand mcp_auth again on a message, or start a new run",
 } as const;
+/** What a run's timeline says of a server whose credential comes from each run when the run was handed none: its tools
+ *  were left out of the run's (mcp-run.ts mcpForClaim), so the model is never offered a tool every call of which is
+ *  refused. */
+export const unconnectedWords = (server: string): string => `The MCP server ${server}'s tools were left out of this run: ${UNUSABLE.perRunMissing}.`;
+
+/** The run's timeline note when a message hands the credential of servers whose tools its claim left out
+ *  (unconnectedWords) while a turn is going: that turn's tools stay as they are, so the message waits for the next. */
+export const connectedLaterWords = (servers: readonly string[]): string =>
+  `The MCP server${servers.length > 1 ? "s" : ""} ${servers.join(", ")} ${servers.length > 1 ? "were" : "was"} handed ${servers.length > 1 ? "their credentials" : "its credential"} by a message while this turn was going without ${servers.length > 1 ? "their" : "its"} tools: the message runs as the run's next turn, which has them.`;
 export const REFRESH_MARGIN_MS = 5 * 60_000;
 /** How long an access token given with no expiry is taken to last: it is refreshed within the margin of then. */
 export const UNKNOWN_EXPIRY_MS = 60 * 60_000;
@@ -68,11 +81,11 @@ const LOOPBACK_NAMES = ["localhost", "[::1]"]; // key-gate: loopback-rule plain 
 const LOOPBACK = (host: string) => LOOPBACK_NAMES.includes(host) || LOOPBACK_V4.test(host);
 
 export type AuthType = (typeof MCP_AUTH_TYPES)[number];
-export type McpTool = { name: string; title?: string; description?: string; input_schema: unknown; output_schema?: unknown; annotations?: unknown };
+export type McpTool = { name: string; title?: string; description?: string; input_schema: unknown; output_schema?: unknown; annotations?: unknown; resource?: ResourceOperation };
 /** A registry tool (input_schema, as the server listed it) in the harnesses' shape (the kernel's McpTool: inputSchema),
  *  as a run is pinned to it and a session binds it. */
-export function boundTool(tool: McpTool): { name: string; title?: string; description?: string; inputSchema: Record<string, unknown>; annotations?: Record<string, unknown> } {
-  return { name: tool.name, ...(tool.title ? { title: tool.title } : {}), ...(tool.description ? { description: tool.description } : {}), inputSchema: (tool.input_schema ?? {}) as Record<string, unknown>, ...(tool.annotations ? { annotations: tool.annotations as Record<string, unknown> } : {}) };
+export function boundTool(tool: McpTool): { name: string; title?: string; description?: string; inputSchema: Record<string, unknown>; annotations?: Record<string, unknown>; resource?: ResourceOperation } {
+  return { name: tool.name, ...(tool.title ? { title: tool.title } : {}), ...(tool.description ? { description: tool.description } : {}), inputSchema: (tool.input_schema ?? {}) as Record<string, unknown>, ...(tool.annotations ? { annotations: tool.annotations as Record<string, unknown> } : {}), ...(tool.resource !== undefined ? { resource: tool.resource } : {}) };
 }
 export type Listed = { protocol: string; server_info: unknown; instructions?: string; tools: McpTool[] };
 /** A tool's declared price in USD a call, by its name: what a run's cap holds and books for each call (mcp-gateway.ts). */
@@ -270,7 +283,7 @@ function composioBindingOf(field: string, entry: Record<string, unknown>, issues
   issues.push(...unknownFields(entry, ["composio_user_id", "connected_account_id", "headers"]).map((issue) => ({ ...issue, field: `${field}.${issue.field}` })));
   const user = entry.composio_user_id;
   const account = entry.connected_account_id;
-  if (typeof user !== "string" || !COMPOSIO_USER_ID.test(user)) issues.push({ field: `${field}.composio_user_id`, reason: "invalid", message: "composio_user_id is the Composio user this run's calls run as: letters, digits and . _ @ - (1 to 128)." });
+  if (typeof user !== "string" || !COMPOSIO_USER_ID.test(user)) issues.push({ field: `${field}.composio_user_id`, reason: "invalid", message: `composio_user_id is the Composio user this run's calls run as: ${COMPOSIO_USER_ID_WORDS}.` });
   // The preset's default user is the one single-user preset servers call as: a run that forgot to name its own never lands there.
   else if (user === COMPOSIO_USER) issues.push({ field: `${field}.composio_user_id`, reason: "not_allowed", message: "That composio_user_id is the Composio preset's shared default user, the one single-user preset servers call as: bind the run to its own person's Composio user." });
   if (account !== undefined && (typeof account !== "string" || !COMPOSIO_ACCOUNT_ID.test(account))) issues.push({ field: `${field}.connected_account_id`, reason: "invalid", message: "connected_account_id is a Composio connected account's id: ca_ and 5 to 64 letters, digits, _ or -." });
@@ -316,6 +329,7 @@ export async function listServer(url: URL, headers: HeaderMap, version: string, 
       for (let cursor: string | undefined, pages = 0; ; ) {
         const page = await client.request({ method: "tools/list", ...(cursor !== undefined ? { params: { cursor } } : {}) }, { timeout: PREVIEW_MS, signal: deadline });
         for (const tool of page.tools) {
+          if (reservedResourceName(tool.name)) throw invalid([{ field: "url", reason: "reserved", message: `The tool name ${tool.name} is reserved for AgentRun's resource operations.` }]);
           const kept: McpTool = {
             name: tool.name,
             ...(tool.title ? { title: tool.title } : {}),
@@ -334,6 +348,7 @@ export async function listServer(url: URL, headers: HeaderMap, version: string, 
         cursor = page.nextCursor;
       }
     }
+    if (client.getServerCapabilities()?.resources) tools.push(...resourceTools());
     const instructions = client.getInstructions();
     return {
       protocol: client.getNegotiatedProtocolVersion() ?? "unknown",

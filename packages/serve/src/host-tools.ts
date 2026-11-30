@@ -16,7 +16,8 @@ import type { Context } from "@earendil-works/chord/context";
 import { withAbortSignal } from "@earendil-works/chord/context";
 import { createModels } from "@earendil-works/pi-ai/models";
 import { ROOT_CONVERSATION_ID, type ToolExecutionApi, type ToolRegistration } from "@earendil-works/pi-durable";
-import type { HostTool } from "@parcha/agentrun-kernel";
+import type { HostTool, JsonValue } from "@parcha/agentrun-kernel";
+import { TOOL_VALUE } from "./result.js";
 import { replayOf } from "./tool-list.js";
 import { realOf, workspaceRelative } from "./workspace-paths.js";
 import { bounded, imagesOf, textOf } from "./workspace/executors.js";
@@ -42,11 +43,12 @@ export type ToolResults = Map<string, { text: string; isError: boolean }>;
  *  `waitForTask` are the run's own Harness's (run.harness, the claim's journal on the runner), as `commit` is: a
  *  document or a task of this run, never another's. A remote executor (workspace/executors.ts
  *  piExecutor) has no run Harness and gives none of these three (RUN_ONLY_MEMBERS); the coding tools it runs read none.
- *  `memo` and `taskId` are a pi tool task's own, which a host tool runs in none of: they are not given here. */
+ *  `memo` and `taskId` are a pi tool task's own, which a host tool runs in none of: they are not given here, but to a tool
+ *  whose binding runs each call once (RUNS_ONCE), whose `memo` is the call's own. */
 export const HOST_API_MEMBERS = ["env", "callId", "commit", "output", "outputWindow", "retainedOutput", "diagnostic", "agent", "models", "conversationId", "snapshot", "waitForTask"] as const;
 /** The members a host tool's api gives only on a run's Harness: a remote executor's api has none of them. */
 export const RUN_ONLY_MEMBERS = ["conversationId", "snapshot", "waitForTask"] as const;
-type HostApi = Pick<ToolExecutionApi, (typeof HOST_API_MEMBERS)[number]>;
+type HostApi = Pick<ToolExecutionApi, (typeof HOST_API_MEMBERS)[number]> & Partial<Pick<ToolExecutionApi, "memo">>;
 const hostApi = (given: HostApi): ToolExecutionApi =>
   new Proxy(given, {
     get: (target, key) => {
@@ -79,12 +81,35 @@ export interface HostToolCtx {
   settle?(name: string, args: unknown, callId: string): { refused: string } | undefined;
 }
 
+/** How a tool with no host row (tool-list.ts `replay`) runs as a host tool, given by its own binding: the browser on a
+ *  harness other than pi (runner/adapter-run-spec.ts browserHostTools). It is never replay-safe, so its call's intent is
+ *  flushed before it acts (runner/side-effects.ts) and a crash at any point leaves the call's start on the record. Each
+ *  call runs once, and its api's `memo` is the call's own, empty at its start and gone at its end: no other call, before,
+ *  after or beside it, reads it. pi's memo is a tool task's, durable across that task's invocations, which lets pi run a
+ *  cut call again from what it kept; a call that runs once has one invocation. So a run that resumes with such a call in
+ *  flight (its runner stopped or crashed) has that call ended interrupted by the record's open ("may or may not have
+ *  taken effect", runner/adapter-loop.ts openCliRecord), never runs it again, and the model goes on from that answer.
+ *  After a crash the session it drove is the binding's reconcile's to take back on the next claim; a runner's own stop
+ *  lets it go (the loop's beforeRelease on a shutdown). */
+export const RUNS_ONCE = { replay: "never", memo: "call" } as const;
+
+/** One call's memo, as pi's tool task's reads: `memo(name, context)` reads it, `memo(name, candidate, context)` stores the
+ *  candidate unless one is stored and answers the one stored. */
+function callMemo(): ToolExecutionApi["memo"] {
+  const kept = new Map<string, unknown>();
+  return (async (name: string, ...rest: unknown[]) => {
+    if (rest.length >= 2 && !kept.has(name)) kept.set(name, rest[0]);
+    return kept.get(name);
+  }) as ToolExecutionApi["memo"];
+}
+
 /** One pi ToolRegistration `tool` (named `name` by its catalog name) as the kernel's HostTool an adapter session takes:
  *  the paid-call seam, then the tool on the run's environment and harness, its answer the text a
- *  model reads (the output or the failure, a write's or an error's path named relative to the run's folder). Undefined when
- *  `name` is not one a host runs (tool-list.ts `replay`). */
-export function hostToolOf(name: string, tool: ToolRegistration, ctx: HostToolCtx): HostTool | undefined {
-  const replay = replayOf(name);
+ *  model reads (the output or the failure, a write's or an error's path named relative to the run's folder) and, where the
+ *  tool's result sets one in its details, its value for programs (TOOL_VALUE) as `structured`. Undefined when
+ *  `name` is not one a host runs (tool-list.ts `replay`) and its binding gives no `own` way to run it (RUNS_ONCE). */
+export function hostToolOf(name: string, tool: ToolRegistration, ctx: HostToolCtx, own?: typeof RUNS_ONCE): HostTool | undefined {
+  const replay = own?.replay ?? replayOf(name);
   if (!replay) return undefined;
   return {
     name: tool.name,
@@ -112,12 +137,13 @@ export function hostToolOf(name: string, tool: ToolRegistration, ctx: HostToolCt
         models: createModels(),
         conversationId: ROOT_CONVERSATION_ID,
         snapshot: ctx.snapshot, waitForTask: ctx.waitForTask,
+        ...(own ? { memo: callMemo() } : {}),
       });
       // A tool that throws (bash on a non-zero exit or a timeout) still answers with its output, as pi's harness does;
       // one that answers a failure as an error result is kept as it is.
       const result = await tool.execute(args as never, api, withAbortSignal(signal, ctx.context)).catch((error: Error) => ({ failed: error.message, isError: true }));
       // pi names a result's blocks `output`; its bash answers its exit as a result's diagnostic.
-      const given = result as unknown as { output?: unknown; isError?: boolean; failed?: string; diagnostics?: readonly { message: string }[] };
+      const given = result as unknown as { output?: unknown; isError?: boolean; failed?: string; diagnostics?: readonly { message: string }[]; details?: { [TOOL_VALUE]?: JsonValue } };
       const said = [textOf(given.output) || out.text(), given.failed, ...notes, ...(given.diagnostics ?? []).map((note) => note.message)].filter((part) => part).join("\n\n");
       const isError = given.isError === true;
       const work = (env as { cwd?: unknown }).cwd;
@@ -125,7 +151,10 @@ export function hostToolOf(name: string, tool: ToolRegistration, ctx: HostToolCt
       const answer = { text: isError || SAYS_PATH.has(name) ? workspaceRelative(said, works) : said, isError };
       ctx.results.set(callId, answer);
       const images = imagesOf(given.output);
-      return images.length ? { ...answer, images } : answer;
+      // The tool's value for programs (TOOL_VALUE: web_search's Search, web_fetch's page), never read by the model: what a
+      // script's or tools_call's nested call of it reads, its text where it set none.
+      const value = isError ? undefined : given.details?.[TOOL_VALUE];
+      return images.length || value !== undefined ? { ...answer, ...(images.length ? { images } : {}), ...(value !== undefined ? { structured: value } : {}) } : answer;
     },
   };
 }

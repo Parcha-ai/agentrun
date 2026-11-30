@@ -38,6 +38,11 @@ control plane on top of your favorite agent harness. Your agents become smarter,
 tokens with every run.
 
 <p align="center">
+  <a href="https://discord.gg/qj6AqruHEn"><img alt="Join our Discord" src="https://img.shields.io/badge/Join%20our%20Discord-5865F2?style=for-the-badge&logo=discord&logoColor=white"></a>
+  <br>Show what you’re building, swap workflows, and get help debugging a run.
+</p>
+
+<p align="center">
   <a href="https://agentrun.ai"><img alt="An agent's Learning tab in the AgentRun console: since it learned, answers take 2 seconds instead of 10 and a run costs $0.0077 instead of $0.05, with the two notes it kept" src="docs/assets/readme/learning.png" width="100%"></a>
   <br><sub>An agent's Learning tab: what it kept, and what changed since. Demo data from the console's recorded fixtures.</sub>
 </p>
@@ -82,8 +87,12 @@ create an account or sign in. For help setting up your team's workflows,
 [talk to us](https://calendly.com/d/dtwn-dsp-nx5/agentrun).
 
 Prefer your own machine or infrastructure? Have your coding agent set it up below, or
-[self-host on Railway, Render, a VPS, Kubernetes, Coolify, Dokploy or Docker](#deploy-it) yourself. The
-[getting-started guide](docs/getting-started.md) explains the three options.
+[self-host on Railway, Render, Northflank, a VPS, Kubernetes, Coolify, Dokploy or Docker](#deploy-it) yourself. The
+[getting-started guide](docs/getting-started.md) explains the three options. Wherever it runs, AgentRun counts itself
+anonymously; `AGENTRUN_TELEMETRY=0` or `DO_NOT_TRACK=1` turns that off ([anonymous usage counts](docs/telemetry.md)).
+
+Ready-made agent templates are at [marketplace.agentrun.ai](https://marketplace.agentrun.ai). Pick one and run it on
+your own AgentRun server.
 
 <a id="start-in-three-steps"></a>
 <a id="run-locally-in-three-steps"></a>
@@ -116,7 +125,8 @@ start a new agent from a template.
    npx @parcha/agentrun
    ```
 
-   It starts the server and one runner on port 7340 (or the next free one), keeps everything in `~/.agentrun`, and
+   It starts the server and one runner on port 7340 (or the next free one), keeps everything in `~/.agentrun` (not the
+   folder you run it in: `--data DIR` names another, and a new folder alone is not a new install), and
    opens the console in your browser. It runs in that terminal until you press Ctrl-C there, which stops it.
 
 2. **Continue with ChatGPT, or add a model key.** In the console, set a password, then press **Continue with ChatGPT**
@@ -167,15 +177,19 @@ reviewed checkout. The published observation-only CLI does not include this remo
    source CLI's secure prompt. Your native credentials stay on that machine; the worker connects outbound.
 3. **See the result.** For **History only**, open Runs and check the imported conversations and counts; no worker
    or model job is started. For a **live connection** or **Both**, open the connected agent, verify its setup, and
-   start a job. Keep a remote source worker online. Optionally turn **Self-improving** On to let completed jobs
-   propose notes and skills. Inspect what passes checking and grading in Learning Dojo, then start a fresh run to
-   use it. Reflection and grading add model usage.
+   start a job. Keep a remote source worker online. Turn **Self-improving** On to give future native runs your
+   standing corrections, which you can inspect and edit in Learning. Native connections do not compile or run
+   learned workflows; those require managed execution or a compatible backend workflow bridge.
 
 History import brings selected completed conversations into Runs without executing them or automatically training
 the agent. A live connection starts new CLI sessions; it does not attach to a desktop conversation already in
 progress. You can connect first and import history later with an explicitly approved history scope.
 
 [Connection and history guide](docs/native-agents.md) · [Remote CLI installation and commands](connector/README.md)
+
+Already use Codex CLI or Claude Code directly? [Connect its existing sessions for learning](docs/tutorials/existing-cli-learning.md)
+with project-scoped hooks that capture completed prompts and deliver explicit owner corrections. Keep starting
+the agent normally; no SDK wrapper or AgentRun task launcher is needed.
 
 Already run an agent inside your backend with an SDK? The development build can add checked learning around its
 existing call site. Your backend keeps its job queue, tools, model credentials and cancellation; AgentRun records
@@ -185,9 +199,11 @@ the run and supplies accepted learning to the next fresh task. Use the matching 
 | --- | --- |
 | Claude Agent SDK | [Wrap your existing query and custom tools](docs/tutorials/claude-sdk-learning.md) |
 | Codex SDK | [Wrap your existing Codex client and fresh threads](docs/tutorials/codex-sdk-learning.md) |
+| External platforms, including OpenClaw and Capy | [Report agents, scheduled jobs and threads from their platform](docs/tutorials/platform-sdk-runs.md) |
 
-The [live examples](examples/sdk-learning/README.md) verify native tool execution, an accepted note or skill, fresh-run reuse,
-and a learning-Off control. Reflection and independent grading run on the server and add model usage.
+The [live examples](examples/sdk-learning/README.md) verify native tool execution, owner-correction delivery in a fresh
+session, and a learning-Off control. Separate workflow examples verify compilation, an independent check, and reuse
+through the backend's tool bridge. Workflow compilation adds server model usage.
 
 ## Take the tour
 
@@ -239,7 +255,9 @@ flowchart LR
   once on those runs' inputs and serves only when it answers enough of them alone and agrees with the agent's answers.
 
 The agent's **Learning** tab shows its corrections, its workflows and the log of changes. Edit the corrections there,
-or with `PUT /v2/agents/{id}/learning/corrections`. Git keeps the history.
+or with `PUT /v2/agents/{id}/learning/corrections`. Git keeps the history. `DELETE /v2/agents/{id}/learning` resets
+it: everything the agent learned is deleted, history included, and the agent and its runs stay. Learning starts over
+from the runs after it: `compile_after` counts from the reset.
 
 <details>
 <summary>What gets kept, and what gets refused</summary>
@@ -314,13 +332,15 @@ step is never run again; a write a crash cut off mid-call is marked interrupted 
 
 ## Templates
 
-Five ready-made agents. Apply one in one screen, make it yours, and measure it with its own eval cases. Each template is
+Six ready-made agents. Apply one in one screen, make it yours, and measure it with its own eval cases. Each template is
 one folder: the agent's instructions, its skills, its rules and its eval cases. **Templates → Apply** grants nothing
 until you tick each MCP tool yourself.
 
 | Template | What it does |
 | --- | --- |
+| `agent-scout` | Reads a GitHub repository on a read-only checkout and suggests up to five agents its app could call, each with the lines of code that show why. The **Suggested agents** page shows them: Create opens a pull request that adds the agent and a client to your repository; Discard hides it for good |
 | `code-review` | Reviews a pull request with eight independent reviewers on a read-only checkout (or a pasted diff), merges and verifies their findings, quotes the line behind each, and returns them as JSON. It sets up its own GitHub trigger |
+| `code-review-composio` | code-review for a server that reaches GitHub through Composio: the same eight reviewers and findings, no checkout or shell. It posts one COMMENT review with a comment on each finding's line, and sets up its own Composio trigger on each new pull request |
 | `kyb` | Due diligence on one company: registries, owners, sanctions lists, dated adverse media, and a verdict with every claim cited |
 | `market-monitor` | Every Monday, a digest of what changed at the companies you watch, each item dated and linked |
 | `inbound-lead` | Researches each lead a webhook sends and scores it 0 to 100 against your ideal customer profile |
@@ -328,6 +348,10 @@ until you tick each MCP tool yourself.
 
 `npx @parcha/agentrun template eval DIR` runs a template's eval cases as real runs on a throwaway server and grades
 them. [Template packages](packages/serve/templates/README.md) has the folder format.
+
+**Agents → Suggested** connects a repository and runs `agent-scout` for you. A scan reads with a token for that one
+repository, contents read-only. Opening a pull request needs the GitHub App's Contents write, asked for only when you
+tick it at Connect GitHub ([Suggested agents](packages/serve/README.md#suggested-agents)).
 
 Want a template to know your code? [Tune a template on your own code](docs/tutorials/tune-a-template.md) walks
 through the loop we ran on `code-review`.
@@ -400,7 +424,7 @@ computer:
 | --- | --- | --- |
 | `none` | Read and write files in its run folder; no shell (with Archil, commands run on Archil's exec) | none needed |
 | `sandbox` | Run code, install packages, keep processes in the background, on Linux | Docker, Daytona, Modal, E2B, Cloudflare (through a relay Worker you deploy) |
-| `desktop` | See a Linux screen, move the mouse, type | Orgo, E2B, Docker (your own image with an X server), and on dial Modal, Cloudflare and Fly Machines (the box image's desktop) |
+| `desktop` | See a Linux screen, move the mouse, type | Orgo, E2B, Docker (your own image with an X server), and on dial Daytona, Modal, Cloudflare and Fly Machines (the box image's desktop) |
 | `phone` | Tap, swipe, type, open apps and read the screen on Android | phone harness (a rented cloud Android) |
 | `browser` | Browse the web, and hand the controls to you at any point | Browserbase, Kernel |
 
@@ -471,8 +495,7 @@ npx @parcha/agentrun runs start notes --max-cost-usd 1 --wait \
 
 # 3. Answer, wait for it to finish, and read what it wrote.
 run=$(node -p 'require("./out.json").run_id')
-npx @parcha/agentrun runs message "$run" --content "Europe"
-npx @parcha/agentrun runs wait "$run" > out.json
+npx @parcha/agentrun runs message "$run" --content "Europe" --wait > out.json
 npx @parcha/agentrun runs read-file "$run" region.md
 ```
 
@@ -530,6 +553,10 @@ its domain and paste `AGENTRUN_TOKEN` from the service's Variables tab as the se
 add a model key, and run your first agent. Walked from click to a finished first run in 46 seconds. Details:
 [deploy/README.md](deploy/README.md).
 
+The published template is being republished: today it deploys without one variable. Once the service is live, open its
+Variables tab, set `RAILWAY_DEPLOYMENT_DRAINING_SECONDS` to `45`, and redeploy. Without it, a redeploy stops the server
+at once, which cuts short the end of a run and can lose a ChatGPT sign-in that is renewing.
+
 **Self-host on Render.**
 
 <a href="https://render.com/deploy?repo=https://github.com/Parcha-ai/agentrun"><img alt="Deploy to Render" src="docs/assets/readme/pill-render.png" height="44"></a>
@@ -575,6 +602,12 @@ One pod on a 10 GiB volume, from the release's image; agents get file tools and 
 the domain made by the platform; agents get file tools and `web_fetch`, no shell. The templates and their steps:
 [deploy/README.md](deploy/README.md#on-coolify-or-dokploy).
 
+**Self-host on Northflank.** A template you paste into Northflank and run: one 1 vCPU / 2 GB service from the release's
+image on a 10 GB volume, with the token and seal key made by Northflank and its own HTTPS domain; agents get file tools
+and `web_fetch`, no shell. About $25 a month, on Pay as you go. Not walked on a real account yet: it is built from
+Northflank's docs and checked by tests. The template and its steps:
+[deploy/README.md](deploy/README.md#on-northflank).
+
 <details>
 <summary>Docker Compose: a server and two runners</summary>
 
@@ -593,8 +626,10 @@ your first agent. Or add a model key in the console, or in `.env` before `docker
 
 The port is published on this machine's loopback only; put a TLS proxy in front before you open it to anyone else.
 This compose file has no Docker socket, so its agents get file tools and `web_fetch` but no shell. For a Docker
-sandbox, use the single-server `compose.yaml` at the repository's root (Docker Engine 26 or later), run the server on
-the host.
+sandbox, use the single-server `compose.yaml` at the repository's root (Docker Engine 26 or later), which gives the
+server the host's Docker socket (that socket is root on the host: give it only where you would give AgentRun root), or
+run the server on the host with `npx @parcha/agentrun`. The start's `Boxes:` line
+and the agent editor's place say which one a container lacks: the socket, or its group (`DOCKER_GID`).
 
 </details>
 
@@ -635,6 +670,7 @@ The server counts itself anonymously (a random id, its version, its platform): n
 - [Deploying](deploy/README.md), [computers](packages/computer/README.md), [templates](packages/serve/templates/README.md)
 - [Give an agent tools](docs/connect-tools.md): Sentry, GitHub, Slack and other services as MCP servers, with no token in the box
 - [Connect Composio tools and triggers](docs/tutorials/composio.md)
+- [Send run traces to Sentry or any OpenTelemetry backend](docs/traces.md)
 - [The workflow language](packages/dsl/README.md), [authoring](docs/authoring.md), [the guide](docs/guide.md)
 - [Changelog](CHANGELOG.md) and [contributing](CONTRIBUTING.md)
 

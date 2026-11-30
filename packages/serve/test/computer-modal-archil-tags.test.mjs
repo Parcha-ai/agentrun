@@ -11,6 +11,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
 import { recordedMount } from "../../computer/dist/index.js";
+import { unpackLabels } from "../../computer/dist/hosted/values.js";
 import { ModalProvider } from "../../computer/dist/modal.js";
 import { putSealedKey } from "../dist/server-keys.js";
 import { archilWorkspace, computerForClaim } from "../dist/workspace/index.js";
@@ -59,20 +60,26 @@ test("a Modal sandbox with the run's Archil folder, for the longest agent id, is
   const disk = new FakeArchilDisk();
   const workspace = archilWorkspace(disk, `agents/${AGENT}/runs/${RUN}/work`, { region: "aws-us-east-1", mountToken: async () => TOKEN });
   // The recorder refuses the create, as Modal refuses one, so the claim gets no computer: what was asked is the point.
+  // The run reads serve's words; the recorder's are on the runner log line.
+  const lines = [];
   await assert.rejects(
     computerForClaim({ runId: RUN, epoch: 1, computer: { kind: "sandbox", provider: "modal" } }, store, {
       mode: 2, kinds: KINDS, sealKey,
       providers: { modal: async ({ app }) => new ModalProvider({ sdk: sdk.sdk, app, daemonPath: DAEMON_PATH }) },
       spec: computerSpecOf({}),
-      workspace, check: { readBackOf, epoch: 1 },
+      workspace, check: { readBackOf, epoch: 1 }, log: (line) => lines.push(line),
     }),
-    (error) => /refused by the test's recorder/.test(error.message) && !error.message.includes(TOKEN),
+    (error) => error.message === "Modal could not start a sandbox computer: Modal answered with an error. The server log has the details.",
   );
+  assert.equal(lines.filter((line) => /refused by the test's recorder/.test(line)).length, 1, "the recorder's words on one runner log line");
+  assert.ok(lines.every((line) => !line.includes(TOKEN)), "no mount token on the log");
   assert.equal(sdk.created.length, 1, "the provider asked Modal for one sandbox");
   const [{ tags }] = sdk.created;
   const bytes = Object.entries(tags).reduce((sum, [key, value]) => sum + Buffer.byteLength(key) + Buffer.byteLength(value), 0);
   assert.ok(bytes <= 512, `${bytes} bytes of tags`);
-  assert.equal(tags["agentrun.run"], RUN);
-  assert.equal(recordedMount(tags).folder, `agents/${AGENT}/runs/${RUN}/work`, "the run's folder, as the tags record it");
+  // Modal keeps its tags packed: the labels are the map the tags hold.
+  const labels = unpackLabels(tags);
+  assert.equal(labels["agentrun.run"], RUN);
+  assert.equal(recordedMount(labels).folder, `agents/${AGENT}/runs/${RUN}/work`, "the run's folder, as the tags record it");
   assert.ok(!JSON.stringify(tags).includes(TOKEN), "no tag holds the token");
 });

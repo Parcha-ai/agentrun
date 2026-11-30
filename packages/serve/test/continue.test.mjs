@@ -6,7 +6,8 @@ import { writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import { test } from "node:test";
-import { agent, follow, scratch, serve, startRun, storeRun } from "./support.mjs";
+import { raw } from "./store-target.mjs";
+import { agent, FAST_BEATS, follow, scratch, serve, startRun, storeRun } from "./support.mjs";
 
 test("a failed run takes no follow-up, and archiving closes a completed one: an archived run, or a run of an archived agent, is 409 not_continuable", async (t) => {
   const { api, data } = await serve(t);
@@ -45,7 +46,7 @@ function claimed(data) {
 // The run cap queues, as it does a new start (admission.test.mjs): nothing is refused for a place, a run past the cap waits.
 test("a completed run's follow-up takes a place under the run cap: with every place taken it is taken (202) and waits unclaimed, the run goes on when a place is free; a message to the run holding the place takes none", { timeout: 60_000 }, async (t) => {
   const dir = await scratch(t);
-  const { api, data, runnerBeats } = await serve(t, { maxRuns: 1 });
+  const { api, data, runnerBeats } = await serve(t, { maxRuns: 1, runnerTiming: FAST_BEATS });
   const done = await startRun(api, "calc", "What is six times seven?");
   await follow(api, done.run_id, ["completed"]);
   const busy = await startRun(api, "slow", `Answer once ${join(dir, "go")} exists.`);
@@ -69,7 +70,7 @@ test("a completed run's follow-up takes a place under the run cap: with every pl
 
 test("a follow-up to a completed run and new starts sent together under one place: all are taken, exactly one holds the place at a time, never two, and each runs in its turn", { timeout: 90_000 }, async (t) => {
   const dir = await scratch(t);
-  const { api, data, runnerBeats } = await serve(t, { maxRuns: 1 });
+  const { api, data, runnerBeats } = await serve(t, { maxRuns: 1, runnerTiming: FAST_BEATS });
   // The first turn answers at once; the follow-up's turn holds on the gate, as each new start does.
   const done = await startRun(api, "calc", `Hold the follow-up until ${join(dir, "go")}.`);
   await follow(api, done.run_id, ["completed"]);
@@ -104,9 +105,9 @@ test.skip("a follow-up sent while a completed run's end is still being written w
   const { api, data } = await serve(t);
   const { run_id } = await startRun(api, "calc", "What is six times seven?");
   // Another writer holds the agent store, so the run's carry back waits: it reads completed before its end is written.
-  const store = new DatabaseSync(join(data, "store.sqlite"), { timeout: 0 });
-  t.after(() => store.isOpen && store.close());
-  store.exec("BEGIN IMMEDIATE");
+  const store = await raw(join(data, "store.sqlite"));
+  t.after(() => store.close().catch(() => {}));
+  await store.exec("BEGIN IMMEDIATE");
   for (let i = 0; (await api("GET", `/runs/${run_id}`)).body.status !== "completed"; i++) {
     assert.ok(i < 300, "the run answers");
     await new Promise((resolve) => setTimeout(resolve, 20));
@@ -121,8 +122,8 @@ test.skip("a follow-up sent while a completed run's end is still being written w
     await new Promise((resolve) => setTimeout(resolve, 25));
   }
   assert.equal(answered, false, "it waits for the run's end to be written");
-  store.exec("ROLLBACK");
-  store.close();
+  await store.exec("ROLLBACK");
+  await store.close();
   const answer = await sent;
   assert.equal(answer.status, 202, JSON.stringify(answer.body));
   assert.equal(answer.body.mode, "follow_up");
@@ -135,12 +136,12 @@ test.skip("a follow-up to a completed run whose end the store has not taken yet 
   // One carry back try, then a try every 2 s: with the store held, the run ends here before its row does.
   const { api, data } = await serve(t);
   const { run_id } = await startRun(api, "calc", "What is six times seven?");
-  const store = new DatabaseSync(join(data, "store.sqlite"), { timeout: 0 });
-  t.after(() => store.isOpen && store.close());
-  store.exec("BEGIN IMMEDIATE");
+  const store = await raw(join(data, "store.sqlite"));
+  t.after(() => store.close().catch(() => {}));
+  await store.exec("BEGIN IMMEDIATE");
   await follow(api, run_id, ["completed"]);
-  store.exec("ROLLBACK");
-  store.close();
+  await store.exec("ROLLBACK");
+  await store.close();
   assert.equal(storeRun(data, run_id).state, "running", "its end is not in the store yet");
   const early = await api("POST", `/runs/${run_id}/messages`, { content: "go on" });
   assert.deepEqual([early.status, early.body.error?.code, early.body.error?.retryable], [503, "unavailable", true], JSON.stringify(early.body));

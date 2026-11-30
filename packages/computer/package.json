@@ -1,6 +1,6 @@
 {
   "name": "@parcha/agentrun-computer",
-  "version": "0.1.0-beta.47",
+  "version": "0.1.0-beta.73",
   "description": "The open platform's computer protocol: a daemon in every computer, and one provisioner per vendor, starting with Docker.",
   "keywords": [
     "agentrun",
@@ -9,7 +9,12 @@
     "docker",
     "daytona",
     "boxd",
-    "smolcloud"
+    "smolcloud",
+    "groundbox",
+    "vercel",
+    "sprites",
+    "instabox",
+    "northflank"
   ],
   "type": "module",
   "license": "Apache-2.0",
@@ -56,6 +61,10 @@
       "types": "./dist/fly.d.ts",
       "default": "./dist/fly.js"
     },
+    "./render": {
+      "types": "./dist/render.d.ts",
+      "default": "./dist/render.js"
+    },
     "./cloudflare": {
       "types": "./dist/cloudflare.d.ts",
       "default": "./dist/cloudflare.js"
@@ -71,6 +80,26 @@
     "./boxd": {
       "types": "./dist/boxd.d.ts",
       "default": "./dist/boxd.js"
+    },
+    "./groundbox": {
+      "types": "./dist/groundbox.d.ts",
+      "default": "./dist/groundbox.js"
+    },
+    "./vercel": {
+      "types": "./dist/vercel.d.ts",
+      "default": "./dist/vercel.js"
+    },
+    "./sprites": {
+      "types": "./dist/sprites.d.ts",
+      "default": "./dist/sprites.js"
+    },
+    "./instabox": {
+      "types": "./dist/instabox.d.ts",
+      "default": "./dist/instabox.js"
+    },
+    "./northflank": {
+      "types": "./dist/northflank.d.ts",
+      "default": "./dist/northflank.js"
     },
     "./orgo": {
       "types": "./dist/orgo.d.ts",
@@ -105,11 +134,20 @@
   "files": [
     "dist",
     "box",
+    "media",
+    "documents",
     "README.md",
     "LICENSE",
     "NOTICE"
   ],
   "sideEffects": false,
+  "optionalDependencies": {
+    "@boxd-sh/sdk": "0.3.1",
+    "disk": "1.12.0",
+    "e2b": "2.63.0",
+    "modal": "0.11.1",
+    "ssh2": "1.17.0"
+  },
   "scripts": {
     "build": "tsc -p tsconfig.json",
     "build:daemon": "node scripts/build-daemon.mjs",
@@ -124,6 +162,7 @@
     "test:modal": "node --test --test-timeout=1800000 test/modal/*.test.mjs",
     "test:e2b": "node --test --test-timeout=1800000 test/e2b/*.test.mjs",
     "test:boxd": "node --test --test-timeout=1800000 test/boxd/*.test.mjs",
+    "test:groundbox": "node --test --test-timeout=1800000 test/groundbox/*.test.mjs",
     "conformance": "node dist/conformance/cli.js"
   },
   "repository": {

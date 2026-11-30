@@ -22,7 +22,8 @@ once: your previous findings are your own comments ending in `<!-- fp: <fingerpr
 `<!-- code-review ... head:<sha> -->`.
 
 A diff pasted in the message with no PR number is the whole change (AgentRun saved the run's first message as
-`inputs/message.md`): skip to step 3, run no command.
+`inputs/message.md`): skip to step 3, run no command. Its `head_sha` is the head commit the message names, in full; when
+it names none, `head_sha` is null. Never make one up: a diff's `index` line holds blob hashes, not a commit.
 
 ## 2. Checkout
 
@@ -55,7 +56,7 @@ owner: <the repository's owner, as your instructions name it>
 repo: <the repository's name alone, as your instructions name it>
 pr: <number>
 base_sha: <sha>
-head_sha: <sha>
+head_sha: <sha, or none>
 merge_base: <sha>
 checkout: repo/   (or: none)
 last_reviewed_sha: <sha, or none>
@@ -76,7 +77,8 @@ no answer. With no answer at all, say so in `summary` and post no finding.
 
 - **Same finding**: same `path`, `line` within 10 of each other, and the same failure (the same input breaks the same
   thing; a shared title is not enough). Keep one: the one whose `Evidence:` quotes the most lines, with the highest
-  priority any reviewer gave it. It was raised by as many reviewers as gave it.
+  priority any reviewer gave it, but P2 at most when its `failure` says `Not shown:`. It was raised by as many
+  reviewers as gave it.
 - **Verify**, in at most 8 calls, then post: print a kept finding's cited lines in the head or in the whole change,
   `git diff pr/merge-base pr/head`. Never add a finding. Your only drops are `duplicate` (the merge above), `limit`
   (the cap) and `unverified`, which needs a line you printed that contradicts the failure, quoted in its `note`. Never
@@ -114,4 +116,4 @@ A pending review in the way: `delete_pending`, then `create` once more. Never `A
 ## 6. Return
 
 Exactly one fenced `json` block that meets `findings.schema.json` (beside this file): the merged review, `head_sha`
-the full 40-character sha reviewed. Nothing after it.
+the full 40-character sha reviewed (null for a pasted diff that names no head commit). Nothing after it.

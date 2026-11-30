@@ -22,11 +22,22 @@
 //
 // A per_run server keeps no credential: the run's caller hands one with the run or a message (mcp_auth), sealed in the
 // run's launch row for the run's life (store/seal.ts sealRunMcpAuth) and erased by the write that ends it. Each fresh()
-// opens it again, so a message's new credential reaches the run's next model request; a run handed none gets its calls
-// refused unsent (UNUSABLE.perRunMissing).
+// opens it again, so a message's new credential reaches the run's next model request; a run handed none has the server's
+// tools left out of its own (mcp-run.ts mcpForClaim), and a call that still names it is refused unsent
+// (UNUSABLE.perRunMissing).
 //
 // A per-run Composio server (composio-made.ts composioPerRun) is bound by each run's caller ({composio_user_id,
-// connected_account_id?} in mcp_auth, sealed in its launch): its entry carries them as `query` (mcp-gateway.ts).
+// connected_account_id?} in mcp_auth, sealed in its launch): its entry carries them as `query` (mcp-gateway.ts). Each
+// open reads the owner's Composio users again (composio-owners.ts): a binding of one that the owner's session didn't hand
+// (the token's, or one sealed before the seal marked who handed it) is refused unsent (UNUSABLE.composioOwnersUser); on
+// an API-only store, any binding of one is (COMPOSIO_OWNERS_USER_WORDS).
+// A Composio server saved with api_key_env (composio-made.ts key_env) seals no key: each open reads the variable's value
+// as the runner was handed it at its start (secrets.ts secret, never its environment), for an address on Composio's origin
+// alone (composioEnvKey), and only for a server the run is granted: the run's process never holds it. Unset, or a row at
+// another address, the claim is refused before the loop starts (pinOf), in words naming it, and nothing is sent.
+// A per_run server the API token saved at an origin off the API-only list (mcp-api-only-origins.ts), or a workspace's own
+// server whose credential the token sealed there, is refused at the claim (pinOf) and at each call after it (check): its
+// entry holds only those words, so nothing goes to that origin.
 //
 // fresh(). After the pin check and before the loop, and again on a command-row resume: an OAuth access token past its
 // expiry is refreshed, bounded (the call within MCP_REFRESH_CALL_MS; a request not yet dialled within 4 s, and tried again
@@ -49,14 +60,19 @@
 // the next call sends the new one (or is refused for the move); and an OAuth access token within REFRESH_MARGIN_MS of its
 // end is refreshed through open's lease path: behind the call while the token is still valid (the call goes at once on
 // it), waited on only when it has run out. Concurrent calls to one server share one such open.
+import { composioOutsideNamespace, heldApiOnlyMcpOrigins, offApiOnlyMcpOrigins, TOKEN_SAVED_MCP_AUTHS } from "../mcp-api-only-origins.js";
+import { bindingRuns, ownersComposioUsers, ownersUser } from "../composio-owners.js";
 import { randomUUID } from "node:crypto";
 import { EndpointRefused, REFRESH_REQUEST_MS, refreshed, refused, RequestUnsent, type Seen, systemNetwork, type OAuthNetwork, type TokenSet } from "../mcp-oauth.js";
 import { type McpCredentials, type McpPin } from "../mcp-gateway.js";
 import { type PinListing, pinFirst } from "../mcp-pin-first.js";
 import { mcpNameOf } from "../tool-names.js";
-import { composioMadeKey, composioPerRun } from "../composio-made.js";
-import { composioRunQuery } from "../composio-preset.js";
+import { runMcp } from "../mcp-workspace.js";
+import { outsideWorkspace } from "../workspace-scope.js";
+import { composioEnvKey, composioMadeKey, composioPerRun, recordedMade } from "../composio-made.js";
+import { COMPOSIO_OWNERS_USER_WORDS, composioRunQuery } from "../composio-preset.js";
 import { META_REASON, metaToolOf } from "../mcp-meta.js";
+import { resourceToolProblem } from "../mcp-resources.js";
 import { credentialInQuery, credentialInQueryWords, shownUrl } from "../mcp-probe.js";
 import { privateOAuthHosts } from "../mcp-private-hosts.js";
 import { GITHUB_MCP_ONLY, GITHUB_MCP_ORIGIN, githubMcpUrl } from "../github.js";
@@ -112,6 +128,9 @@ export interface McpClaimOptions {
   /** For tests only (no environment or CLI flag maps onto it): the one origin a github_app server may have, a fake for
    *  GitHub's hosted MCP (GITHUB_MCP_ORIGIN). */
   githubMcpOrigin?: string;
+  /** For tests only (no environment or CLI flag maps onto it): the one origin a key read from the environment is sent to,
+   *  a fake for Composio's (COMPOSIO_ORIGIN; composioEnvKey). */
+  composioMcpOrigin?: string;
   /** The run's redactors (runner/redact.ts, the spec's `cut`): every credential value this step hands the gateway (each
    *  header's value and a Bearer's bare token: a saved one, a refreshed OAuth token, a minted GitHub App token, a per_run
    *  server's handed one at the claim and at each fresh()) is held by them as it is handed over, before any call carries
@@ -145,7 +164,13 @@ export interface McpClaimStep {
 type OAuthCredential = McpCredential & { type: "oauth"; set: TokenSet; expired?: true };
 
 /** The MCP step of `options.claim`: its pin made or read and checked, its credentials opened (refreshed as due). */
-export async function mcpClaim(options: McpClaimOptions): Promise<McpClaimStep> {
+export async function mcpClaim(given: McpClaimOptions): Promise<McpClaimStep> {
+  // Each server its tools name is read from its run's workspace's own row when it has one, else from the shared row of
+  // that name (mcp-workspace.ts runMcp): a workspace's run never reads another's.
+  const granted = [...new Set(given.grants.flatMap((name) => mcpNameOf(name)?.server ?? []))];
+  const options: McpClaimOptions = { ...given, store: await runMcp(given.store, await given.store.runs.workspace(given.claim.runId), granted) };
+  /** The registry as stored, every row under its row key: what the owner saved is read here, never through the run's view. */
+  const registry = given.store;
   const { store, claim, sealKey, signal } = options;
   const now = options.now ?? Date.now;
   const timer = options.timer ?? systemTimer;
@@ -168,6 +193,9 @@ export async function mcpClaim(options: McpClaimOptions): Promise<McpClaimStep> 
   const stamps = new Map<string, { url: string; auth: string; changedAt: number | null; end?: number; until?: number | null }>();
   /** The servers check() found removed: nothing (a github_app token's refresh among it) puts their entry back. */
   const gone = new Set<string>();
+  /** The servers the API-only origin list refused when last opened (offApiOnlyMcpOrigins: per_run, or a sealed credential
+   *  the token saved): check() opens one again when the list says otherwise now. */
+  const offList = new Set<string>();
   /** The opens check() started, by server: concurrent calls share one. */
   const reopening = new Map<string, Promise<unknown>>();
   // Servers whose refresh behind a still-valid token is going: one at a time per server from this claim.
@@ -273,13 +301,30 @@ export async function mcpClaim(options: McpClaimOptions): Promise<McpClaimStep> 
     // A GitHub App's server keeps no credential: its token is minted for this run (awaited, so the claim is confirmed
     // after it), kept fresh mid-run, and never stored.
     if (row.auth === "github_app") return await github.open(name, entry), { awaited: true };
+    // A per_run server the API token saved, or a workspace's own credential the token sealed, at an origin no longer on
+    // the API-only list: no entry but those words, nothing opened (pinOf refuses the same at the claim). Only the auth
+    // types the token saves are read for it, as check() reads them.
+    const off = TOKEN_SAVED_MCP_AUTHS.includes(row.auth) ? await offApiOnlyMcpOrigins(store, name, row) : undefined;
+    if (off) offList.add(name);
+    else offList.delete(name);
+    if (off) return entry({ unopened: off }), { awaited: false };
     // A per_run server keeps none either: its credential is the one the run's caller handed it (mcp_auth), sealed in the
     // run's launch, read again at every fresh() so a message's new one reaches the run's next request.
     if (row.auth === "per_run") return entry(await perRun(name, row.url)), { awaited: false };
     // A per-run Composio server: the run's account, or its calls refused unsent; its key is opened below as any server's.
     const account = row.auth === "headers" ? await composioAccount(name, row) : undefined;
     if (account && "unopened" in account) return entry({ unopened: account.unopened }), { awaited: false };
+    // One the API token saved calling as a user outside its namespace (saved before it): refused unsent, as said at start.
+    const outside = account ? undefined : await composioOutsideNamespace(store, name, row);
+    if (outside) return entry({ unopened: outside }), { awaited: false };
     const query = account?.query;
+    // Its key named by api_key_env: the value the runner was handed at its start, for an address on Composio's origin
+    // alone; else its calls refused unsent, naming why (composioEnvKey).
+    const keyEnv = await keyEnvOf(store, name, row);
+    if (keyEnv) {
+      const got = composioEnvKey(name, row.url, keyEnv, options.composioMcpOrigin);
+      return entry("key" in got ? { headers: { "x-api-key": got.key }, ...(query ? { query } : {}) } : { unopened: got.refused }), { awaited: false };
+    }
     if (row.sealed === null) return entry({ ...(query ? { query } : {}) }), { awaited: false };
     // A seal problem first: no refresh is ever sent for a credential this runner cannot open.
     const opened = openMcpRow(sealKey, row);
@@ -418,11 +463,20 @@ export async function mcpClaim(options: McpClaimOptions): Promise<McpClaimStep> 
 
   /** A per-run Composio server's account for this run, as the query its requests add (composio-preset.ts
    *  composioRunQuery); or why there is none. Undefined: `row` is no per-run Composio server (its own record says so:
-   *  composioPerRun). */
+   *  composioPerRun). A binding of a user the owner calls as (composio-owners.ts ownersComposioUsers, the start's own
+   *  check, read again: one sealed before the check, or before the owner's server was saved) is refused unsent: on an
+   *  API-only store whoever handed it, on a full one unless the owner's session did (bindingRuns). */
   const composioAccount = async (name: string, row: McpServerRow): Promise<{ query: Record<string, string> } | { unopened: string } | undefined> => {
     if (!composioPerRun(row, await store.settings.get(composioMadeKey(name)))) return undefined;
     const given = await handed(name, row.url, "composio");
-    return "unopened" in given ? given : { query: composioRunQuery(given.composio) };
+    if ("unopened" in given) return given;
+    // Every server the owner saved, read from the registry as the start's check reads it (outside any workspace), never
+    // from the run's view: there a shared one under the name of the run's workspace's own server is hidden behind it, and
+    // its user is the owner's all the same.
+    const owners = await outsideWorkspace(() => ownersComposioUsers(registry));
+    const apiOnly = (await heldApiOnlyMcpOrigins(store)) !== undefined;
+    if (apiOnly ? ownersUser(owners, given.composio.user_id) : !bindingRuns(given.composio, owners)) return { unopened: apiOnly ? COMPOSIO_OWNERS_USER_WORDS : UNUSABLE.composioOwnersUser };
+    return { query: composioRunQuery(given.composio) };
   };
 
   const fresh = async () => {
@@ -445,8 +499,19 @@ export async function mcpClaim(options: McpClaimOptions): Promise<McpClaimStep> 
       delete credentials[name];
       return;
     }
+    // A server of an auth type the API token saves (per_run, or a workspace's own headers or bearer credential): the
+    // API-only origin list read at every call, not only at the claim, since a runner of its own holds its runs past a
+    // server's restart with the list changed. Refused or let in since its last open: opened again. The list is read
+    // first: with none held (a full server's store) the row is not read, and nothing is refused.
+    let listMoved = false;
+    if (TOKEN_SAVED_MCP_AUTHS.includes(stamp.auth)) {
+      const held = await heldApiOnlyMcpOrigins(store);
+      const row = held ? await getMcpServer(store, name) : undefined;
+      listMoved = (row !== undefined && (await offApiOnlyMcpOrigins(store, name, row, held)) !== undefined) !== offList.has(name);
+      if (released) return;
+    }
     const was = stamps.get(name);
-    const changed = !was || gone.has(name) || was.url !== stamp.url || was.auth !== stamp.auth || was.changedAt !== stamp.credentialChangedAt;
+    const changed = !was || gone.has(name) || listMoved || was.url !== stamp.url || was.auth !== stamp.auth || was.changedAt !== stamp.credentialChangedAt;
     // The token's end by the store's clock (tokenLeftMs), else as this claim opened it.
     const left = stamp.tokenLeftMs ?? (was?.end !== undefined ? was.end - now() : null);
     // And whether the row still holds the token this claim opened: another claim's refresh moves the row's token end (not
@@ -481,7 +546,7 @@ export async function mcpClaim(options: McpClaimOptions): Promise<McpClaimStep> 
 
 /** The run's pin: its revision's, as its save made it, held to the run's grants and checked against the meta tools known
  *  now; undefined when it grants no MCP tool. A granted tool the pin does not hold refuses the claim in words. */
-async function pinOf({ store, claim, grants, githubMcpOrigin = GITHUB_MCP_ORIGIN, pinListing, signal }: McpClaimOptions): Promise<McpPin | undefined> {
+async function pinOf({ store, claim, grants, githubMcpOrigin = GITHUB_MCP_ORIGIN, composioMcpOrigin, pinListing, signal }: McpClaimOptions): Promise<McpPin | undefined> {
   // A github_app server anywhere but GitHub's hosted MCP ends the run here, before any token is minted or anything sent:
   // the App's tokens go to GitHub alone (github.ts githubMcpUrl, the one check).
   const offGithub = (server: string, url: string, auth: string | undefined) => {
@@ -506,7 +571,11 @@ async function pinOf({ store, claim, grants, githubMcpOrigin = GITHUB_MCP_ORIGIN
   const saved = (found ?? {}) as McpPin;
   // Every tool the revision pinned, granted or not, against the meta tools known now (the list grows after a save).
   for (const [server, { url, tools }] of Object.entries(saved)) {
-    for (const tool of tools) if (metaToolOf(url, tool.name)) throw new McpClaimRefused(`mcp:${server}/${tool.name} can't be granted: ${META_REASON}`);
+    for (const tool of tools) {
+      if (metaToolOf(url, tool.name)) throw new McpClaimRefused(`mcp:${server}/${tool.name} can't be granted: ${META_REASON}`);
+      const problem = resourceToolProblem(tool);
+      if (problem) throw new McpClaimRefused(`mcp:${server}/${tool.name} can't be granted: ${problem}. Save the agent again. Nothing was sent.`);
+    }
   }
   // The granted tools alone, keyed by server with no prototype (a server named `constructor` is a server like any other).
   const pinned: McpPin = Object.create(null);
@@ -514,7 +583,7 @@ async function pinOf({ store, claim, grants, githubMcpOrigin = GITHUB_MCP_ORIGIN
     const at = Object.hasOwn(saved, server) ? saved[server]! : undefined;
     const listed = at?.tools.find((one) => one.name === tool);
     if (!at || !listed) throw new McpClaimRefused(`The MCP tool ${name} was not pinned when this agent's revision was saved, so this run cannot call it. Save the agent again to pin it. Nothing was sent.`);
-    const kept = (pinned[server] ??= { url: at.url, tools: [] });
+    const kept = (pinned[server] ??= { url: at.url, tools: [], ...(at.meter ? { meter: at.meter } : {}) });
     if (!kept.tools.some((one) => one.name === listed.name)) kept.tools.push(listed);
     const price = at.prices && Object.hasOwn(at.prices, listed.name) ? at.prices[listed.name] : undefined;
     if (price !== undefined) (kept.prices ??= Object.create(null) as Record<string, number>)[listed.name] = price;
@@ -524,9 +593,24 @@ async function pinOf({ store, claim, grants, githubMcpOrigin = GITHUB_MCP_ORIGIN
     // A server moved to a provider's host since the save: its pinned tool is a meta tool there.
     for (const tool of tools) if (row && metaToolOf(row.url, tool.name)) throw new McpClaimRefused(`mcp:${server}/${tool.name} can't be granted: ${META_REASON}`);
     offGithub(server, url, row?.auth);
+    // A Composio server whose key variable is unset, or whose address is off Composio's origin: the run never starts
+    // without its tools, and nothing is sent.
+    const keyEnv = row ? await keyEnvOf(store, server, row) : undefined;
+    const got = row && keyEnv ? composioEnvKey(server, row.url, keyEnv, composioMcpOrigin) : undefined;
+    if (got && "refused" in got) throw new McpClaimRefused(`${got.refused} Nothing was sent.`);
+    // A per_run server the API token saved at an origin no longer on the API-only list: the run never starts, nothing sent.
+    const off = row ? await offApiOnlyMcpOrigins(store, server, row) : undefined;
+    if (off) throw new McpClaimRefused(off);
   }
   // As plain JSON, as the stored pin reads (the harnesses and the run's directory take it as such).
   return JSON.parse(JSON.stringify(pinned)) as McpPin;
+}
+
+/** The variable a Composio server saved with api_key_env reads its key from (its record's key_env): a headers row that
+ *  seals none. None for every other row. */
+async function keyEnvOf(store: Pick<Store, "settings">, name: string, row: Pick<McpServerRow, "auth" | "sealed" | "createdAt">) {
+  if (row.auth !== "headers" || row.sealed !== null) return undefined;
+  return recordedMade(await store.settings.get(composioMadeKey(name)), row.createdAt)?.key_env;
 }
 
 /** The claim still the run's: its epoch unchanged, else Fenced. */

@@ -18,7 +18,15 @@
 // The template packages imported from GitHub (imported_templates) are a table of their own that nothing
 // else reads, so it needs no version: the server adds it at its open to a store an earlier build of this version made
 // (IMPORTED_TEMPLATES), as it does the one-answer index. A hosted machine's minted token (minted_tokens, MINTED_TOKENS) is
-// added the same way, and so is each runner's word that it is there and whether it refused to claim (runners, RUNNERS).
+// added the same way, and so is each runner's word that it is there and whether it refused to claim (runners, RUNNERS),
+// and each computer a run made, from its create to its proven delete (computer_intervals, COMPUTER_INTERVALS). Each runner's
+// version and slots (runners.version, .slots: RUNNERS_ADDED), each hand-back (hand_backs, HAND_BACKS) and each claim of a
+// run with the turn it works and its attempt at it (run_attempts, RUN_ATTEMPTS) are added the same way, and so is the
+// learning ledger (learning_ledger, learning_spend: LEARNING_LEDGER, LEARNING_SPEND), and each agent's, run's and imported
+// package's workspace (WORKSPACE_ADDED), and what the launch hook told a firing's host (trigger_firings.hooked,
+// TRIGGER_FIRINGS_HOOKED). Each imported package is keyed by its workspace and id (IMPORTED_TEMPLATES_KEYS), so each
+// workspace's package name is its own: the server makes the table again without the key on its id alone, at its open to
+// a store an earlier build of this version made (uploadKeysUpgrade). No runner reads or writes the table.
 // Conventions: every time is INTEGER epoch milliseconds; JSON is TEXT checked by json_valid; money is REAL US dollars;
 // sealed columns hold ciphertext only (sealed with the server's key outside the store), so the store never sees a secret
 // in the clear. Foreign keys are on (the connection's pragma).
@@ -33,8 +41,22 @@
 // Version 12 keeps each run's listing on its row (RUN_LISTING_COLUMNS): what a runs list shows of it, so a list reads rows
 // alone. Version 13 names the runner in a process of its own that minted a hosted machine's token (minted_tokens.runner,
 // .incarnation), the run the machine works for (.run), why the server refused to relay its dial (.refused), and where each
-// such runner takes the dials the server relays to it (runners.host and .port, dial-relay.ts). The server upgrades these two in place at its open (listingUpgrade from 11, then relayUpgrade from 12); a runner waits for it.
-export const SCHEMA_VERSION = 13;
+// such runner takes the dials the server relays to it (runners.host and .port, dial-relay.ts). Version 14 keeps when a run or
+// an agent was purged (runs.purged_at, agents.purged_at; DELETE /runs/{id} and /agents/{id}, agent-delete.ts): its row is
+// then a tombstone, its content gone and its cost kept. Version 15 keeps the disk a run's launch named as its own
+// (runs.disk; a run on one learns nothing, learn/learning-of.ts). Version 16 keeps no epoch on a learning ledger row
+// (learning_ledger; 15 kept one, which a runner of 15 writes at each end and this build's end does not). Version 17 keeps
+// each agent's learning as rows (LEARNING_ROWS) in place of a git folder and settings keys: a runner of an earlier build
+// would still write learning where this server neither reads nor purges it, so it must not open the store (it opens only
+// its own version). Version 18 keeps whether the server has recorded again each ledger row a build before the follow-up
+// split wrote (store_meta.ledger_rerecorded, run-patch.ts backfillLedger): a runner of 17 still writes a reopened run's
+// row with its job at the first round's figure, after the pass that records it again, so it must not open the store;
+// and each runner's row says the version its build knows (runners.knows), so the server marks that pass done only once
+// none of 17 is there.
+// The server upgrades these in place at its open (listingUpgrade from 11, relayUpgrade from 12, purgeUpgrade from 13,
+// diskUpgrade from 14, ledgerUpgrade from 15, learningRowsUpgrade from 16, then splitUpgrade from 17); a runner of this
+// build waits for it.
+export const SCHEMA_VERSION = 18;
 
 /** One answer per approval of a run: a second approve or deny command naming the same approval is refused
  *  (StoreConstraint), so the first answer a person gives wins from the moment it is written, before the runner takes it
@@ -64,24 +86,107 @@ export const RUNS_COST_UPPER_BOUND = `ALTER TABLE runs ADD COLUMN ${COST_UPPER_B
 /** A run's labels (JSON, null for none): in STORE_DDL, and added at a server open to a store an earlier build of this version
  *  made, as RUNS_COST_UPPER_BOUND is (a run started before reads as given none). */
 export const RUNS_LABELS = `ALTER TABLE runs ADD COLUMN ${json("labels", true)}`;
+/** Version 14 → 15 on SQLite (the server's open, sqlite/store.ts), given the runs' columns now: each run's disk
+ *  (RunRow.disk), written for every run already there from its launch body, as a new run's is at its create, and the
+ *  version, in one durable write. A run whose launch named no disk of its own reads as the default disk's, and so does a
+ *  run purged before (its launch body gone): nothing of it is left to learn from. */
+export function diskUpgrade(runColumns: ReadonlySet<string>): readonly string[] {
+  return [
+    ...(runColumns.has("disk") ? [] : ["ALTER TABLE runs ADD COLUMN disk TEXT"]),
+    "UPDATE runs SET disk = (SELECT json_extract(body, '$.archil_disk.disk_id') FROM run_launch WHERE run_launch.run_id = runs.id AND json_extract(body, '$.archil_disk.kind') = 'launch')",
+    "UPDATE store_meta SET schema_version = 15 WHERE singleton = 1",
+  ];
+}
+/** Version 16 → 17 on SQLite (the server's open, sqlite/store.ts, after ledgerUpgrade, which writes 16): each agent's
+ *  learning as rows (LEARNING_ROWS, made at the same open) and the version, so no runner of an earlier build (which knows
+ *  16 or before) opens the store again. */
+export function learningRowsUpgrade(): readonly string[] {
+  return [...LEARNING_ROWS, "UPDATE store_meta SET schema_version = 17 WHERE singleton = 1"];
+}
+/** Version 17 → 18 on SQLite (the server's open, sqlite/store.ts, last), given the runners' columns now: the version
+ *  each runner's build knows (runners.knows, RUNNERS) where missing, every row there null (a runner of 17's), and the
+ *  version; its mark (STORE_META_LEDGER_RERECORDED) added at the same open. No runner of 17, whose end writes a reopened
+ *  run's ledger row under the split before (its job the first round's figure), opens the store again; one still there
+ *  holds the mark until its row goes stale and its claims are handed back (run-patch.ts backfillLedger). */
+export function splitUpgrade(runnerColumns: ReadonlySet<string>): readonly string[] {
+  return [...(runnerColumns.has("knows") ? [] : ["ALTER TABLE runners ADD COLUMN knows INTEGER"]), "UPDATE store_meta SET schema_version = 18 WHERE singleton = 1"];
+}
 /** A trigger's package mark (TriggerRow.templateId): the id of the template package whose apply made or last kept it, null
  *  for one a person made. In STORE_DDL, and added at a server open to a store an earlier build of this version made, as
  *  RUNS_LABELS is (a trigger made before reads as no package's). */
 export const TRIGGERS_TEMPLATE_ID = "ALTER TABLE triggers ADD COLUMN template_id TEXT";
+/** What the launch hook told the host of a firing's run (FiringRow.hooked). In STORE_DDL, and added at a server open to a
+ *  store an earlier build of this version made, as TRIGGERS_TEMPLATE_ID is (a firing handed before reads as told nothing).
+ *  No runner reads firings, so none waits for it. */
+export const TRIGGER_FIRINGS_HOOKED = `ALTER TABLE trigger_firings ADD COLUMN ${json("hooked", true)}`;
+/** A run's census (RunLaunchRow.census, run-census.ts): in STORE_DDL, and added at a server open to a store an earlier
+ *  build of this version made, as RUNS_LABELS is (a run ended before reads as never handed a secret). */
+export const RUN_LAUNCH_CENSUS = `ALTER TABLE run_launch ADD COLUMN ${json("census", true)}`;
+/** The census "pending" of 0.1.0-beta.57, which marked a launch holding sealed bytes until an end counted them. This build
+ *  keeps no such state: the server open that makes RUN_LAUNCH_CENSUS_ERASED settles each one left as this build reads it,
+ *  as Postgres migration 0029 does. A launch still holding its sealed bytes gets null (its end counts them), and one an
+ *  end erased gets "unscanned" (nothing counted them, so its files are withheld). */
+export const RUN_LAUNCH_CENSUS_SETTLE = `UPDATE run_launch SET census = CASE WHEN sealed IS NULL THEN '"unscanned"' ELSE NULL END WHERE census = '"pending"'`;
+/** An update that erases a launch's sealed bytes and leaves its census null writes "unscanned", as Postgres migration 0029's
+ *  trigger does. This build's end always names a census when it erases them, so only an end by a runner of
+ *  0.1.0-beta.56 or earlier, still live beside this server, does that: its run's files are withheld, never read cut of
+ *  the server's values alone. */
+export const RUN_LAUNCH_CENSUS_ERASED = `CREATE TRIGGER IF NOT EXISTS run_launch_census_erased AFTER UPDATE OF sealed ON run_launch
+  WHEN OLD.sealed IS NOT NULL AND NEW.sealed IS NULL AND OLD.census IS NULL AND NEW.census IS NULL
+  BEGIN UPDATE run_launch SET census = '"unscanned"' WHERE run_id = NEW.run_id; END`;
+/** Whether the store holds RUN_LAUNCH_CENSUS_ERASED: a store no server of this build opened yet holds none. */
+export const RUN_LAUNCH_CENSUS_ERASED_MADE = `SELECT 1 AS found FROM sqlite_master WHERE type = 'trigger' AND name = 'run_launch_census_erased'`;
 
-/** A template package imported from GitHub (POST /v2/templates/import), by its id (`github:<owner>/<repo>[/<path>]`): its
- *  source as given (ref and all), the full commit SHA read, the GitHub account that publishes it, and its files as read
- *  (`files`, a JSON object of path to base64). A re-import of the id replaces the row. The server checks the files again
- *  as it loads them at its start (templates.ts readPackage); nothing in them runs. In STORE_DDL, and added at a server
- *  open to a store an earlier build of this version made. */
-export const IMPORTED_TEMPLATES = `CREATE TABLE IF NOT EXISTS imported_templates (
-    id TEXT PRIMARY KEY,
+/** The table of the template packages imported (POST /v2/templates/import), named `table`: each one's id
+ *  (`github:<owner>/<repo>[/<path>]`, or `upload:<name>`), its source as given (ref and all), the full commit SHA read,
+ *  the GitHub account that publishes it, its files as read (`files`, a JSON object of path to base64) and its workspace.
+ *  Keyed by workspace and id (IMPORTED_TEMPLATES_KEYS): a re-import of the id in its workspace replaces the row. */
+const importedTemplatesTable = (table: string) => `CREATE TABLE IF NOT EXISTS ${table} (
+    id TEXT NOT NULL,
     source TEXT NOT NULL,
     sha TEXT NOT NULL,
     publisher TEXT NOT NULL,
     ${json("files")},
-    imported_at INTEGER NOT NULL
+    imported_at INTEGER NOT NULL,
+    workspace TEXT
   ) STRICT`;
+/** The imported template packages (importedTemplatesTable). The server checks the files again as it loads them at its
+ *  start (templates.ts readPackage); nothing in them runs. In STORE_DDL, and added at a server open to a store an earlier
+ *  build of this version made. */
+export const IMPORTED_TEMPLATES = importedTemplatesTable("imported_templates");
+/** An imported package's key: its workspace and id, or its id alone among those of no workspace (workspace null). */
+export const IMPORTED_TEMPLATES_KEYS: readonly string[] = [
+  "CREATE UNIQUE INDEX IF NOT EXISTS imported_templates_in_workspace ON imported_templates (workspace, id) WHERE workspace IS NOT NULL",
+  "CREATE UNIQUE INDEX IF NOT EXISTS imported_templates_of_none ON imported_templates (id) WHERE workspace IS NULL",
+];
+/** An imported_templates an earlier build of this version made, keyed by its id alone (`id TEXT PRIMARY KEY`), made again
+ *  at a server's open (sqlite/store.ts addWorkspaceColumns): each row copied in the workspace it had (the column is there
+ *  by then: WORKSPACE_ADDED), keyed by IMPORTED_TEMPLATES_KEYS. The version stays, as no runner reads the table. */
+export function uploadKeysUpgrade(): readonly string[] {
+  return [
+    "DROP TABLE IF EXISTS imported_templates_keyed",
+    importedTemplatesTable("imported_templates_keyed"),
+    "INSERT INTO imported_templates_keyed (id, source, sha, publisher, files, imported_at, workspace) SELECT id, source, sha, publisher, files, imported_at, workspace FROM imported_templates",
+    "DROP TABLE imported_templates",
+    "ALTER TABLE imported_templates_keyed RENAME TO imported_templates",
+    ...IMPORTED_TEMPLATES_KEYS,
+  ];
+}
+
+/** The workspace of each agent, run and imported template package (workspace-scope.ts): the opaque name a scoped request
+ *  made the row in, null for one made unscoped (every row before it). A run with none reads as its agent's. In STORE_DDL,
+ *  and added where missing at a server open to a store an earlier build of this version made, with its indexes
+ *  (WORKSPACE_INDEXES), as LEARNING_LEDGER_ADDED is. No runner reads or writes it, so a runner waits for nothing. */
+export const WORKSPACE_ADDED: Readonly<Record<"agents" | "runs" | "imported_templates", string>> = {
+  agents: "ALTER TABLE agents ADD COLUMN workspace TEXT",
+  runs: "ALTER TABLE runs ADD COLUMN workspace TEXT",
+  imported_templates: "ALTER TABLE imported_templates ADD COLUMN workspace TEXT",
+};
+/** A workspace's agents and runs in the lists' order (Agents.list, Runs.listed with a workspace). */
+export const WORKSPACE_INDEXES: readonly string[] = [
+  "CREATE INDEX IF NOT EXISTS agents_by_workspace ON agents (workspace, created_at)",
+  "CREATE INDEX IF NOT EXISTS runs_by_workspace ON runs (workspace, started_at)",
+];
 
 /** A hosted machine's minted token (a dial provider's create, spec/computer/attach.md): its computerd dials the attach
  *  socket and fetches the daemon with it. By the machine (its name, from its create's request id): the token's SHA-256
@@ -108,6 +213,41 @@ export const MINTED_TOKENS = `CREATE TABLE IF NOT EXISTS minted_tokens (
     refused TEXT
   ) STRICT`;
 
+/** Each computer a run's claim made through its provider (a sandbox, a desktop, a phone), by the provider's own id for it:
+ *  so an operator can see how long each lived for its run, find one left running after its run, and match the provider's
+ *  invoice by its id. `kind`, and what it was made with (`gpu_type` and `gpu_count`, `cpus`, `memory_mb`, `disk_gb`): the
+ *  provider's own figures where its answer gave them (CreatedComputer.resources), else what its create asked, null where
+ *  neither says (a hosted vendor that sizes its own machines and says nothing): never a guess. `booked_ms`: how much of
+ *  its time a claim of its run booked on the run's ledger (compute-cost.ts), the rest being time no claim held. `kept`: 1 once
+ *  the run's park kept it past the claim (computer-kept.ts). `ended_at`: written once, only when the provider's delete of
+ *  it answered ok; null while none did (still running, or its delete failed or was never asked), never a guessed end. Not
+ *  the agent's own computer (it outlives every run), a paired one or --faux's. In STORE_DDL, and added at a server open to
+ *  a store an earlier build of this version made, as MINTED_TOKENS is. */
+export const COMPUTER_INTERVALS = `CREATE TABLE IF NOT EXISTS computer_intervals (
+    provider TEXT NOT NULL,
+    provider_id TEXT NOT NULL,
+    run_id TEXT NOT NULL,
+    kind TEXT,
+    gpu_type TEXT,
+    gpu_count INTEGER,
+    cpus REAL,
+    memory_mb INTEGER,
+    disk_gb REAL,
+    started_at INTEGER NOT NULL,
+    kept INTEGER NOT NULL DEFAULT 0 CHECK (kept IN (0, 1)),
+    ended_at INTEGER,
+    booked_ms INTEGER NOT NULL DEFAULT 0 CHECK (booked_ms >= 0),
+    PRIMARY KEY (provider, provider_id)
+  ) STRICT`;
+/** The columns a computer_intervals an earlier build of this version made lacks (its disk and its booked time), each
+ *  added at a server open where missing (sqlite/store.ts). */
+export const COMPUTER_INTERVALS_ADDED: Readonly<Record<string, string>> = {
+  disk_gb: "ALTER TABLE computer_intervals ADD COLUMN disk_gb REAL",
+  booked_ms: "ALTER TABLE computer_intervals ADD COLUMN booked_ms INTEGER NOT NULL DEFAULT 0 CHECK (booked_ms >= 0)",
+};
+/** A run's computers, read by its run (store.computerIntervals.forRun). */
+export const COMPUTER_INTERVALS_RUN = "CREATE INDEX IF NOT EXISTS computer_intervals_run ON computer_intervals (run_id, started_at)";
+
 /** Each runner's word that it is there (runner/presence.ts), every runner's, beside a server or in a process of its own:
  *  its name, its incarnation (its process since its start, the one its relay's minted tokens and proofs name), why it
  *  refused to claim any run (`refused`, its words; null for one that claims), where its relay's attach listener takes the
@@ -116,15 +256,234 @@ export const MINTED_TOKENS = `CREATE TABLE IF NOT EXISTS minted_tokens (
  *  capabilities' runner_refused, health's runner check) and where to relay a dial (computer-attach.ts liveRelays). In
  *  STORE_DDL. A store an earlier build of version 13 made kept the relays in a table of their own (runner_relays): the
  *  server's open drops it and makes this one (sqlite/store.ts), as it drops browser_viewers, with no version: the rows
- *  are heartbeats renewed every 10 s, so none is copied, and a runner waits for that server (StoreAwaitsServer). */
+ *  are heartbeats renewed every 10 s, so none is copied, and a runner waits for that server (StoreAwaitsServer).
+ *  `knows`: the store's schema version the runner's build knows (RunnerRow.knows), null on a row a runner of 17 wrote:
+ *  added where missing by the split's step (splitUpgrade). */
 export const RUNNERS = `CREATE TABLE IF NOT EXISTS runners (
     runner TEXT PRIMARY KEY,
     incarnation TEXT NOT NULL,
     refused TEXT,
     host TEXT,
     port INTEGER,
-    seen_at INTEGER NOT NULL
+    seen_at INTEGER NOT NULL,
+    version TEXT,
+    slots INTEGER,
+    knows INTEGER
   ) STRICT`;
+/** What a runner says of itself for the server's capacity read (GET /v2/capacity, capacity.ts): its build's version
+ *  (`version`) and the most runs it holds at once (`slots`), each null on a row an earlier build wrote. In RUNNERS, and
+ *  added where missing at a server open to a runners table an earlier build of this version made, as
+ *  COMPUTER_INTERVALS_ADDED is: nullable, so nothing is copied and no row is refused. */
+export const RUNNERS_ADDED: Readonly<Record<string, string>> = {
+  version: "ALTER TABLE runners ADD COLUMN version TEXT",
+  slots: "ALTER TABLE runners ADD COLUMN slots INTEGER",
+};
+/** Each hand-back (store.release that leaves its run running: a runner's drain, a loop that closed itself, a claim given
+ *  back): the run, the runner that let it go, the epoch it let go of and when, on the deadlines' clock. Counts and ids
+ *  only; the capacity read (capacity.ts) counts the rows within its window. A release's own write keeps it, in the same
+ *  transaction, and removes the rows older than HAND_BACKS_KEPT_MS. In STORE_DDL, and made at a server open on a store an
+ *  earlier build of this version made. */
+export const HAND_BACKS = `CREATE TABLE IF NOT EXISTS hand_backs (
+    run_id TEXT NOT NULL,
+    runner TEXT NOT NULL,
+    epoch INTEGER NOT NULL,
+    at INTEGER NOT NULL
+  ) STRICT`;
+/** The hand-backs by time, for the capacity read's window and the release's prune. */
+export const HAND_BACKS_AT = "CREATE INDEX IF NOT EXISTS hand_backs_at ON hand_backs (at)";
+/** A run's hand-backs, for its purge and its delete (dropRunContent), so neither scans every hand-back kept. */
+export const HAND_BACKS_RUN = "CREATE INDEX IF NOT EXISTS hand_backs_run ON hand_backs (run_id)";
+/** How long a hand-back's row is kept: the longest window the capacity read takes. */
+export const HAND_BACKS_KEPT_MS = 24 * 60 * 60_000;
+
+/** An agent's learning as versioned rows (store.learning: seed, itemsAt, save, purgeRun, reset, erase, diff).
+ *  - learning_saves: each save of the agent's learning, one version (1, 2, ...), its id (40 hex, random: what a run's
+ *    seed and the log name), its kind (`init`, the empty first one a run's seed makes; a `run`'s merge; a `person`'s
+ *    change; `purged`, a purged run's), who saved it and why (`change`: its reason and the paths it changed), and a
+ *    run's merge key (one merge a run's round). A purged run's save keeps its version, id and merge key (a seed read
+ *    from it stays held, and the round never merges again) and loses its words (`by_run`, `change`).
+ *  - learning_items: each item's versions, never updated by a save (a run's purge rewrites the workflow versions that
+ *    held its files): a note (one line of corrections.md, `pos` its place) or a
+ *    workflow (its folder's files as one JSON object of path to text, `digest` its workflow.json's). The item at a
+ *    version is its newest row at or before it; a null body is gone. A workflow's `writers`: each file's writer, the run
+ *    whose merge changed it to its text (a merge that gives a file unchanged, and a person's edit of it, keep the writer
+ *    before; null: a person's own file), so a run's purge takes each file it wrote back to its text before, file by
+ *    file. `by_run`: a note's run; a workflow's, its workflow.json's writer (what its promotions are of).
+ *  - learning_records: the agent's promotion records, grades and audit rows, each its data whole, never trimmed; its
+ *    run, workflow and digest read out for a purge.
+ *  The CHECKs also allow kinds no code writes yet: a `label` item, and `lifecycle` and `note` records (the follow-up
+ *  PRs write them; Postgres 0032_learning_rows.sql has the same CHECKs). A run's purge deletes every item of
+ *  the run's but a workflow, a label too, and every record whose run is the run (learning-rows.ts dropRunLearning). A PR
+ *  that first writes a lifecycle or note record whose data names another run extends the purge's scrub
+ *  (learning-rows.ts forgetRunRecords) in the same PR.
+ *  In STORE_DDL, and made at a server open on a store an earlier build of this version made. */
+export const LEARNING_ROWS: readonly string[] = [
+  `CREATE TABLE IF NOT EXISTS learning_saves (
+    agent_id TEXT NOT NULL,
+    version INTEGER NOT NULL,
+    id TEXT NOT NULL,
+    at INTEGER NOT NULL,
+    kind TEXT NOT NULL CHECK (kind IN ('init', 'run', 'person', 'purged')),
+    by_run TEXT,
+    merge_key TEXT,
+    ${json("change")},
+    PRIMARY KEY (agent_id, version)
+  ) STRICT`,
+  "CREATE UNIQUE INDEX IF NOT EXISTS learning_saves_id ON learning_saves (agent_id, id)",
+  "CREATE UNIQUE INDEX IF NOT EXISTS learning_saves_merge ON learning_saves (agent_id, merge_key)",
+  "CREATE INDEX IF NOT EXISTS learning_saves_run ON learning_saves (by_run)",
+  `CREATE TABLE IF NOT EXISTS learning_items (
+    agent_id TEXT NOT NULL,
+    kind TEXT NOT NULL CHECK (kind IN ('note', 'workflow', 'label')),
+    name TEXT NOT NULL,
+    version INTEGER NOT NULL,
+    body TEXT,
+    by_run TEXT,
+    change TEXT NOT NULL,
+    person INTEGER NOT NULL,
+    pos INTEGER NOT NULL,
+    digest TEXT,
+    writers TEXT,
+    at INTEGER NOT NULL,
+    PRIMARY KEY (agent_id, kind, name, version)
+  ) STRICT`,
+  "CREATE INDEX IF NOT EXISTS learning_items_version ON learning_items (agent_id, version)",
+  "CREATE INDEX IF NOT EXISTS learning_items_run ON learning_items (by_run)",
+  `CREATE TABLE IF NOT EXISTS learning_records (
+    agent_id TEXT NOT NULL,
+    kind TEXT NOT NULL CHECK (kind IN ('promotion', 'grade', 'audit', 'lifecycle', 'note')),
+    seq INTEGER NOT NULL,
+    run_id TEXT,
+    workflow TEXT,
+    digest TEXT,
+    ${json("data")},
+    at INTEGER NOT NULL,
+    PRIMARY KEY (agent_id, kind, seq)
+  ) STRICT`,
+  "CREATE INDEX IF NOT EXISTS learning_records_run ON learning_records (run_id)",
+];
+
+/** Each claim of a run (store.runAttempts, RunAttemptRow): the turn it works and its attempt at it, why the attempt before
+ *  was cut (`cause`: drain, crash, lease_lapse, retry; null on a turn's first), why this one let the run go unfinished
+ *  (`cut`), its runner, the run's state it took the run from, the first journal entry id it could write
+ *  (`journal_from`) and when it claimed. Written in the claim's own transaction, its cut in its release's. Data only:
+ *  the usage read (run-usage.ts) splits a run's cost by it; source-project recovery uses the actual claim and journal
+ *  boundary to report a terminal attempt with no checkpoint, never to replay work or invent a capture. In STORE_DDL, and
+ *  added at a server open to a store an earlier build of this version made, as COMPUTER_INTERVALS is: a claim made before
+ *  it has no row. */
+export const RUN_ATTEMPTS = `CREATE TABLE IF NOT EXISTS run_attempts (
+    run_id TEXT NOT NULL,
+    epoch INTEGER NOT NULL,
+    turn INTEGER NOT NULL CHECK (turn >= 1),
+    attempt INTEGER NOT NULL CHECK (attempt >= 1),
+    cause TEXT CHECK (cause IS NULL OR cause IN ('drain', 'crash', 'lease_lapse', 'retry')),
+    cut TEXT CHECK (cut IS NULL OR cut IN ('drain', 'lease_lapse', 'retry')),
+    runner TEXT NOT NULL,
+    from_state TEXT NOT NULL,
+    journal_from INTEGER NOT NULL,
+    claimed_at INTEGER NOT NULL,
+    PRIMARY KEY (run_id, epoch)
+  ) STRICT`;
+
+/** The learning ledger (learn/ledger.ts): one row a run, written by each patch that leaves the run ended (applyRunPatch,
+ *  in that patch's transaction) and by a healed cost: who answered it (`path`, null when its end named none), the
+ *  revision that ran it, why it was not served alone, the job's own $ and its rounds' look-back, and whether its cost is
+ *  known (`cost`). Gone with the run's purge or delete (its cost stays on the run's tombstone). Figures only, no run
+ *  text. In STORE_DDL, and made at a server open on a store an earlier build of this version made, which drops the
+ *  `epoch` an earlier build kept on it (LEARNING_LEDGER_EPOCH). `workflow_calls`: its learned workflow calls
+ *  (LedgerRow.workflowCalls) as JSON, `[]` for none; added where missing at a server open (LEARNING_LEDGER_ADDED), before
+ *  the open's backfill records rows (run-patch.ts backfillLedger). */
+export const LEARNING_LEDGER = `CREATE TABLE IF NOT EXISTS learning_ledger (
+    run_id TEXT PRIMARY KEY,
+    agent_id TEXT NOT NULL,
+    started_at INTEGER NOT NULL,
+    path TEXT CHECK (path IS NULL OR path IN ('agent', 'handed_back', 'workflow', 'replay', 'audit')),
+    workflow TEXT,
+    digest TEXT,
+    not_served TEXT CHECK (not_served IS NULL OR not_served IN ('cost_stop', 'cut')),
+    job_usd REAL,
+    look_back_usd REAL,
+    cost TEXT NOT NULL CHECK (cost IN ('known', 'unknown', 'at_most')),
+    workflow_calls TEXT NOT NULL DEFAULT '[]' CHECK (json_valid(workflow_calls))
+  ) STRICT`;
+/** The columns a learning_ledger an earlier build of this version made lacks, each added at a server open where missing:
+ *  its rows' calls none (`[]`) until their run's next end writes them. */
+export const LEARNING_LEDGER_ADDED: Readonly<Record<string, string>> = {
+  workflow_calls: "ALTER TABLE learning_ledger ADD COLUMN workflow_calls TEXT NOT NULL DEFAULT '[]' CHECK (json_valid(workflow_calls))",
+};
+export const LEARNING_LEDGER_AGENT = "CREATE INDEX IF NOT EXISTS learning_ledger_agent ON learning_ledger (agent_id)";
+/** The agent's rows by path, newest first: what the read before the money rule's window walks (run-patch.ts
+ *  BY_HAND_BEFORE), a few rows whatever the agent's history. In STORE_DDL, and made at every server open. */
+export const LEARNING_LEDGER_BY_HAND = "CREATE INDEX IF NOT EXISTS learning_ledger_by_hand ON learning_ledger (agent_id, path, started_at, run_id)";
+/** The `epoch` version 15 kept on each ledger row (the run's epoch at the end that wrote it), dropped at the server open
+ *  that brings the store to 16 (ledgerUpgrade; postgres 0030_learning_ledger_epoch.sql). */
+const LEARNING_LEDGER_EPOCH = "ALTER TABLE learning_ledger DROP COLUMN epoch";
+/** The rows the ledger's first release (the build with LEARNING_LEDGER_EPOCH) could leave wrong once no reader corrects
+ *  them: a row whose end named no path (a run by hand it left null, a shadow that failed first, with no audit spend), one
+ *  behind its run's epoch (an end of an earlier runner after it), an unknown cost its run has now, and an audit's shadow
+ *  on another path. Their rows and spend rows are deleted, before the epoch is, and the open's backfill records them
+ *  again from their runs (run-patch.ts backfillLedger). The same statements as postgres 0030_learning_ledger_epoch.sql. */
+const WRONG_LEDGER_ROWS = `SELECT l.run_id FROM learning_ledger l JOIN runs ON runs.id = l.run_id
+    WHERE l.path IS NULL OR l.epoch <> runs.epoch OR (l.cost = 'unknown' AND runs.cost_usd IS NOT NULL)
+      OR (substr(l.run_id, 1, 6) = 'audit.' AND l.path <> 'audit')`;
+export const LEARNING_LEDGER_REPAIR: readonly string[] = [
+  `DELETE FROM learning_spend WHERE run_id IN (${WRONG_LEDGER_ROWS})`,
+  `DELETE FROM learning_ledger WHERE run_id IN (${WRONG_LEDGER_ROWS})`,
+];
+/** Version 15 → 16 on SQLite (the server's open, sqlite/store.ts), given the ledger's columns now, after the open's DDL
+ *  write (the mark's column, STORE_META_LEDGER_BACKFILLED, among it): where the ledger still has its epoch (one 15 kept),
+ *  the rows that release could leave wrong deleted (LEARNING_LEDGER_REPAIR), the mark set back to 0 so the open's
+ *  backfill records them again, and the epoch dropped; then the version, in one durable write. A store from 14 or before
+ *  has a ledger made at this open, with no epoch: the version alone. */
+export function ledgerUpgrade(ledgerColumns: ReadonlySet<string>): readonly string[] {
+  return [
+    ...(ledgerColumns.has("epoch") ? [...LEARNING_LEDGER_REPAIR, "UPDATE store_meta SET ledger_backfilled = 0 WHERE singleton = 1", LEARNING_LEDGER_EPOCH] : []),
+    "UPDATE store_meta SET schema_version = 16 WHERE singleton = 1",
+  ];
+}
+/** Whether every final run not purged has its ledger row (1), which backfillLedger writes once it has recorded the last:
+ *  no later open reads the runs again. 0 on a store with runs no server recorded yet. In STORE_DDL, and added at a server
+ *  open to a store an earlier build of this version made. */
+const LEDGER_BACKFILLED = "ledger_backfilled INTEGER NOT NULL DEFAULT 0 CHECK (ledger_backfilled IN (0, 1))";
+export const STORE_META_LEDGER_BACKFILLED = `ALTER TABLE store_meta ADD COLUMN ${LEDGER_BACKFILLED}`;
+/** Whether every final run not purged whose learning kept more than one round (a follow-up opened it again) has had its
+ *  ledger row recorded again under this build's split (learn/ledger.ts roundsLooked: its job the row less every round's
+ *  look-back), which backfillLedger writes once it has recorded the last in a pass that started with no runner of an
+ *  earlier build there (RunnerRow.knows) and no run held by a claim taken before the server's open and RUNNER_STALE_MS:
+ *  a build before wrote such a row with its job at its first round's figure, and
+ *  the row is the journal's, so it is recorded again, never read two ways. 0 on a store no server of this build marked
+ *  yet. In STORE_DDL, and added at the server open that brings a store to 18. */
+const LEDGER_RERECORDED = "ledger_rerecorded INTEGER NOT NULL DEFAULT 0 CHECK (ledger_rerecorded IN (0, 1))";
+export const STORE_META_LEDGER_RERECORDED = `ALTER TABLE store_meta ADD COLUMN ${LEDGER_RERECORDED}`;
+/** Each learning cost, by the revision it is for (learn/ledger.ts SpendRow): a compile turn (`round`, the round that asked
+ *  it), a check's replay run or an audit's shadow run (round 0, `of_run` the run it audits or whose key paid it), with its
+ *  $ (null: unknown). Written with its run's ledger row, replaced whole each time; gone with its run's delete, and with
+ *  the purge or delete of its `of_run`; its run's purge takes it, but one with an `of_run`, kept as that run's figure with
+ *  no revision named (workflow, digest null: sqlite/store.ts dropLedger). */
+export const LEARNING_SPEND = `CREATE TABLE IF NOT EXISTS learning_spend (
+    run_id TEXT NOT NULL,
+    kind TEXT NOT NULL CHECK (kind IN ('compile', 'check', 'audit')),
+    round INTEGER NOT NULL CHECK (round >= 0),
+    agent_id TEXT NOT NULL,
+    of_run TEXT,
+    workflow TEXT,
+    digest TEXT,
+    usd REAL,
+    at INTEGER NOT NULL,
+    PRIMARY KEY (run_id, kind, round)
+  ) STRICT`;
+export const LEARNING_SPEND_AGENT = "CREATE INDEX IF NOT EXISTS learning_spend_agent ON learning_spend (agent_id)";
+export const LEARNING_SPEND_OF_RUN = "CREATE INDEX IF NOT EXISTS learning_spend_of_run ON learning_spend (of_run) WHERE of_run IS NOT NULL";
+
+/** Version 13 → 14 on SQLite (the server's open, sqlite/store.ts), given the runs' and the agents' columns now: when each
+ *  run and each agent was purged (null: none was), and the version, in one durable write. */
+export function purgeUpgrade(runColumns: ReadonlySet<string>, agentColumns: ReadonlySet<string>): readonly string[] {
+  return [
+    ...(runColumns.has("purged_at") ? [] : ["ALTER TABLE runs ADD COLUMN purged_at INTEGER"]),
+    ...(agentColumns.has("purged_at") ? [] : ["ALTER TABLE agents ADD COLUMN purged_at INTEGER"]),
+    "UPDATE store_meta SET schema_version = 14 WHERE singleton = 1",
+  ];
+}
 
 /** Version 12 → 13 on SQLite (the server's open, sqlite/store.ts), given minted_tokens' columns now: the minting runner,
  *  its incarnation, the machine's run and a refused relay's words on each token's row (none of the rows there has one: the
@@ -147,7 +506,7 @@ export function relayUpgrade(mintedColumns: ReadonlySet<string>): readonly strin
  *  that lands meanwhile keeps the row as it left it (its list_status too), behind (listing_mark < list_mark), and it is
  *  built again: a crash between a write and its listing leaves a row that says
  *  it is behind, never one that says it is current. `listing` is the list item without the parts read when it is listed
- *  (console_url, archived_at), with the secrets it was cut of (a list builds one cut of other secrets again: store-view.ts builtOfNow); `list_status` its status, which a status filter reads in SQL; `listing_live` whether a runner
+ *  (console_url, archived_at), with the secrets it was cut of (a list builds one cut of other secrets again: store-view.ts builtOfNow) and, beside the item, what the same build kept for the Agent Factory's scoped lists (store-view.ts KeptFactory); `list_status` its status, which a status filter reads in SQL; `listing_live` whether a runner
  *  held the run when it was built (its status reads otherwise once that claim runs out); `listing_until` when it goes stale
  *  by the clock alone (an ask that expires, or the retry of a build that withheld the run for a sign-in it could not read
  *  back); `listing_flags` what outside the run it read (LISTING_HELD: learning held for
@@ -232,7 +591,9 @@ export const STORE_DDL: readonly string[] = [
   `CREATE TABLE IF NOT EXISTS store_meta (
     singleton INTEGER PRIMARY KEY CHECK (singleton = 1),
     schema_version INTEGER NOT NULL,
-    flushes INTEGER NOT NULL DEFAULT 0
+    flushes INTEGER NOT NULL DEFAULT 0,
+    ${LEDGER_BACKFILLED},
+    ${LEDGER_RERECORDED}
   ) STRICT`,
 
   // Agents and their revisions. A revision made from a template keeps its package: {name, version (SemVer), source
@@ -247,7 +608,12 @@ export const STORE_DDL: readonly string[] = [
     current_revision TEXT,
     created_at INTEGER NOT NULL,
     archived_at INTEGER,
-    external_ref TEXT
+    external_ref TEXT,
+    -- When the agent was purged (DELETE /agents/{id} of an archived agent made here): its row is then a tombstone, its
+    -- name, description and revisions' content blanked, kept for its runs' tombstones and their cost. Null: not purged.
+    purged_at INTEGER,
+    -- WORKSPACE_ADDED.
+    workspace TEXT
   ) STRICT`,
   `CREATE UNIQUE INDEX IF NOT EXISTS agents_external ON agents (external_ref) WHERE external_ref IS NOT NULL`,
   // A revision's skills (the P4 fold of the old agent store's skill table): the revision's own skill files, a JSON object
@@ -318,10 +684,19 @@ export const STORE_DDL: readonly string[] = [
     -- server and only filtered on (runs.list). Null when it was given none. Added at a server open to a store an earlier
     -- build of this version made (RUNS_LABELS), its runs reading as given none.
     ${json("labels", true)},
+    -- The disk the run's launch named as its own (RunRow.disk: a customer's Archil disk, by its id), set once with the queued
+    -- run from its launch body; null for the default disk's. Learning reads an agent's runs on one disk alone. Version 15
+    -- (diskUpgrade): added then and written from each run's launch. A purge keeps it on the run's tombstone.
+    disk TEXT,
     started_at INTEGER NOT NULL,
     ended_at INTEGER,
     -- The run's listing (RUN_LISTING_COLUMNS): what a runs list shows of it, kept on its row so a list reads rows alone.
-    ${RUN_LISTING_COLUMNS.join(",\n    ")}
+    ${RUN_LISTING_COLUMNS.join(",\n    ")},
+    -- When the run was purged (DELETE /runs/{id}, Runs.purge): its row is then a tombstone, every record of what it was
+    -- given or did gone and its cost kept, which no list shows and every total still sums. Null: not purged.
+    purged_at INTEGER,
+    -- WORKSPACE_ADDED.
+    workspace TEXT
   ) STRICT`,
   `CREATE INDEX IF NOT EXISTS runs_by_agent ON runs (agent_id, started_at)`,
   `CREATE INDEX IF NOT EXISTS runs_by_revision ON runs (revision_id, started_at)`,
@@ -388,8 +763,11 @@ export const STORE_DDL: readonly string[] = [
   // Triggers (module E's), their scopes (rows only while enabled), firings, conversations and adapter settings. A trigger's
   // firings are one table: its history (shown 1, the newest HISTORY_KEPT), the due queue, and the keys kept only for their
   // day (shown 0: a run now's or a delivery's, an ignored delivery's included). A due firing keeps its next try in
-  // retry_at under the engine's one backoff table, or waits for its trigger's room (waits_on: the run it waits behind).
-  // max_active_runs: the most of the trigger's started runs not yet ended (a JOIN on runs), none past it.
+  // retry_at under the engine's one backoff table, or waits for its trigger's room (waits_on: what it waits behind, a run's
+  // id, or a firing's key while the trigger has no run yet and a firing its launch hook's host took, or one mid-hand,
+  // holds the room). retry_at also keeps a sent firing's start_by: the time until which that host may start its run.
+  // max_active_runs: the most of the trigger's runs in progress (started and not yet ended, a JOIN on runs, or a sent
+  // firing with no run inside its start_by), none past it.
   `CREATE TABLE IF NOT EXISTS triggers (
     id TEXT PRIMARY KEY,
     agent_id TEXT NOT NULL REFERENCES agents (id),
@@ -438,6 +816,10 @@ export const STORE_DDL: readonly string[] = [
     ${json("attrs", true)},
     shown INTEGER,
     waits_on TEXT,
+    -- What the launch hook told the host of the firing's run (FiringRow.hooked): the lowest cap any hand of it told, so
+    -- the host's start never runs past it. Added at a server open to a store an earlier build of this version made
+    -- (TRIGGER_FIRINGS_HOOKED).
+    ${json("hooked", true)},
     PRIMARY KEY (trigger_id, key)
   ) STRICT`,
   `CREATE INDEX IF NOT EXISTS trigger_firings_retry ON trigger_firings (status, retry_at)`,
@@ -568,9 +950,24 @@ export const STORE_DDL: readonly string[] = [
     updated_at INTEGER NOT NULL,
     PRIMARY KEY (agent_id, key)
   ) STRICT`,
+  ...LEARNING_ROWS,
   IMPORTED_TEMPLATES,
+  ...IMPORTED_TEMPLATES_KEYS,
+  ...WORKSPACE_INDEXES,
   MINTED_TOKENS,
   RUNNERS,
+  HAND_BACKS,
+  HAND_BACKS_AT,
+  HAND_BACKS_RUN,
+  COMPUTER_INTERVALS,
+  COMPUTER_INTERVALS_RUN,
+  RUN_ATTEMPTS,
+  LEARNING_LEDGER,
+  LEARNING_LEDGER_AGENT,
+  LEARNING_LEDGER_BY_HAND,
+  LEARNING_SPEND,
+  LEARNING_SPEND_AGENT,
+  LEARNING_SPEND_OF_RUN,
 
   // An agent's saved browser sign-ins (design 2.1, the browser sign-in rules): one live row per agent and browser provider, its
   // pointer (the vendor's context or profile id) sealed with the store's one rule (store/seal.ts, AAD
@@ -647,11 +1044,15 @@ export const STORE_DDL: readonly string[] = [
   // its claim to build the run's spec. It replaces the per-run serve.json the old per-run process read: one row per run,
   // written in the same transaction as the queued run, never after. `body` is the launch JSON (run-launch.ts: the first
   // input, title, place, effort, cap, and the trigger and origin that started it); `sealed` holds any secret sealed with
-  // the server's key outside the store (AAD run_launch|<run_id>|sealed), or null when the launch holds none.
+  // the server's key outside the store (AAD run_launch|<run_id>|sealed), or null when the launch holds none. `census` is
+  // null until an end erases what the launch holds; then where in the run's files they sat when that end erased them
+  // (run-census.ts), never the secrets, or "unscanned" when it erased them with no census made under them (store.ts
+  // CENSUS_UNSCANNED).
   `CREATE TABLE IF NOT EXISTS run_launch (
     run_id TEXT PRIMARY KEY REFERENCES runs (id),
     ${json("body")},
     sealed BLOB,
+    ${json("census", true)},
     created_at INTEGER NOT NULL
   ) STRICT`,
 

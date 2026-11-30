@@ -9,12 +9,13 @@
 // servedTriggerRow): its name read by its id from the store at each read, never one the run's launch froze, cut as the
 // row's words are; a trigger gone keeps the id the journal wrote.
 import type { Context } from "@earendil-works/chord/context";
-import { CALL_RESULT_CHARS, TRIGGER_LABELS, type TimelineEvent } from "./timeline/index.js";
+import { CALL_RESULT_CHARS, scrubUrls, TRIGGER_LABELS, type TimelineEvent } from "./timeline/index.js";
 import { withDecisions } from "./decision-rows.js";
 import { currentLearning, holdsForOk, type ItemStatus, type Learning, secretsShown } from "./learning.js";
-import { withLearning } from "./learning-run.js";
+import { withDroppedWork, withLearning } from "./learning-run.js";
+import { droppedWorkOf, learningChildrenOf } from "./learning-work.js";
 import { runLearningEnd } from "./store-reads/learning.js";
-import { heldNumber, redacted } from "./key-refusal.js";
+import { heldNumber, redactedCall } from "./key-refusal.js";
 import { runCutValues, runErrorWordsOf, underCut } from "./run-cut.js";
 import { answersOf, asksOf, type SignInReader, shownOf, stopAsked, withApprovalRows, withAsks, withBudgetRows, withOverCap } from "./run-view.js";
 import { launchOf } from "./handed-values.js";
@@ -22,31 +23,38 @@ import { capNowOf } from "./runner/journal-kinds.js";
 import { journalRecords } from "./runner/journal-reader.js";
 import { decisionsOverStore } from "./store-reads/decisions.js";
 import { readRun } from "./store-reads/runs.js";
-import { runTimeline, wholeAnswerFor, wholeAnswers } from "./store-reads/journal.js";
+import { rowCutsOnce, runTimeline, servedSince, wholeAnswerFor, wholeAnswers } from "./store-reads/journal.js";
 import { FINAL_STATES, type Store } from "./store/store.js";
 
 export type ServedTimelineDeps = {
   readonly serverSecrets: () => string[];
   readonly signIns?: SignInReader;
+  /** The server's seal key (ViewDeps.sealKey). */
+  readonly sealKey: Buffer | undefined;
   /** The environment a run's model key is read from, with the keys a person saved (withSecrets, as main's plainKey). */
   readonly keyEnv: () => NodeJS.ProcessEnv;
-  /** Each learned item's status on an agent's learning folder's main (learning-routes.ts statusesOf): what a run held for
+  /** Each learned item's status on an agent's newest learning save (learning-routes.ts statusesOf): what a run held for
    *  its owner's OK reads as it stands there. None: as the merge wrote it. */
   readonly statuses?: (agentId: string) => Promise<ReadonlyMap<string, ItemStatus> | undefined>;
+  /** False: no row's words say a cost; its usage alone carries it (TimelineOptions.costWords). */
+  readonly costWords?: boolean;
 };
 
 /** Run `runId`'s Timeline rows as served: cut by its one cut set, its decision rows among them, its error rows in the
- *  run's error's words; none for a run withheld. `calls`: each call's arguments whole and its output's head to
+ *  run's error's words; none for a run withheld. `calls`: each call's arguments whole and its output whole to
  *  CALL_RESULT_CHARS too (TimelineOptions.calls), through the same cut, for a reader that grades the run. */
 export async function servedTimelineRows(deps: ServedTimelineDeps, store: Store, runId: string, context: Context, calls = false): Promise<TimelineEvent[]> {
   // The run's rows, its decisions, its learning end and the triggers' names, all read in one snapshot of the store (one
   // moment, whatever the run's runner writes meanwhile): a row from before an answer never sits beside one from after it.
   // They are rendered under the run's cut, which is read before the snapshot and again after it (underCut): the cut only
-  // grows, so a cut that is the same after holds every value saved before the rows were read.
+  // grows, so a cut that is the same after holds every value saved before the rows were read. Its whole answers are kept
+  // only while no run's text was forgotten since it began (servedSince: a purge it overtook).
+  const since = servedSince(store);
   const read = await underCut(() => runCutValues(deps, store, runId), async (cut) => {
     if (cut === "unreadable") return undefined;
     const { values } = cut;
-    const redact = (text: string) => redacted(text, values);
+    // Each text cut once per held value set (rowCutsOnce): a reader that follows the run cuts only what an earlier read had not.
+    const { redact, holds } = rowCutsOnce(store, runId, cut, since);
     return { values, redact, ...(await store.snapshot(async (snapshot) => {
       // The rows a person reads: each call that waited for approval in order (held, your approval, what came of it), its
       // arguments and the person's notes through the cut (run-view.ts withApprovalRows), as main's served Timeline read them.
@@ -67,30 +75,35 @@ export async function servedTimelineRows(deps: ServedTimelineDeps, store: Store,
       // And every call still waiting once a stop is asked and not yet taken, as the run's view reads it (stopAsked).
       const final = run?.state === "stopped" || run?.state === "failed" ? run.state
         : stopAsked(view, run, await snapshot.commands(runId, 0)) ? "stopped" as const : undefined;
-      const options = { redact, settled: ended, ended: view ? view.state !== "running" : false, ...(calls ? { calls: { result: CALL_RESULT_CHARS, redact: (text: string) => redacted(text, values, CALL_RESULT_CHARS), held: (value: number | bigint) => heldNumber(value, values) } } : {}) };
-      const timeline = await wholeAnswers(snapshot, runId, context, await runTimeline(snapshot, runId, context, options), options, wholeAnswerFor(values));
+      // A call's arguments, or a web call's output, split across two strings are withheld whole in every read, with calls
+      // or without (TimelineOptions.holds).
+      const costWords = deps.costWords !== false;
+      const options = { redact, holds, settled: ended, ended: view ? view.state !== "running" : false, ...(costWords ? {} : { costWords }), ...(calls ? { calls: { result: CALL_RESULT_CHARS, redact: (text: string) => redactedCall(text, values, CALL_RESULT_CHARS, scrubUrls), input: (text: string, shown: number) => redactedCall(text, values, shown), held: (value: number | bigint) => heldNumber(value, values) } } : {}) };
+      const timeline = await wholeAnswers(snapshot, runId, context, await runTimeline(snapshot, runId, context, options), options, wholeAnswerFor(values), since);
       // A run whose booked spend passed its cap says so, by how much, after its usage row (run-view.ts withOverCap, as main's
       // served Timeline did): at the cap as it stands (a raise taken counts, capNowOf).
       const capNow = capNowOf((await launchOf(snapshot, runId))?.maxCostUsd, records.entries);
-      const overCap = capNow === undefined ? timeline : withOverCap(timeline, capNow);
+      const overCap = capNow === undefined ? timeline : withOverCap(timeline, capNow, { costWords });
       // Each pause at its cap shown as the server's row, and the one it stands at now as its waiting row (withBudgetRows).
       const capped = withBudgetRows(overCap, records.entries as never, { ended });
       const rows = withApprovalRows(withAsks(capped), asksOf(records.entries), answersOf(records.entries, { final }), redact);
       // A workflow's decisions: their rows among the model nodes' by time, each text shown through the cut set, with as many
       // characters held back from a text stored cut as a held value takes in its widest form (main's decisionShown).
       const receipts = await decisionsOverStore(snapshot, runId, context).catch(() => null);
-      const decisionShown = { redact: (text: string) => redacted(text, values), hold: 6 * values.reduce((most, value) => Math.max(most, value.length), 0) + 16 };
-      const own = receipts === null || receipts.length ? withDecisions(rows, receipts, decisionShown, { ended }) : rows;
-      // The run's learning end, once its learning merged or dropped (runLearningEnd).
+      const decisionShown = { redact, hold: 6 * values.reduce((most, value) => Math.max(most, value.length), 0) + 16 };
+      const own = receipts === null || receipts.length ? withDecisions(rows, receipts, decisionShown, { ended, costWords }) : rows;
+      // The run's learning end, once its learning merged or dropped (runLearningEnd), and each piece of its learning work
+      // that dropped before it started (learning-work.ts: its cap left too little for it).
       const end = await runLearningEnd(snapshot, runId);
+      const dropped = droppedWorkOf(await learningChildrenOf(snapshot.settings, runId));
       // Each trigger the rows name, read once for this read: its name now, or none for one gone.
       const names = new Map<string, string | undefined>();
       for (const row of own) if (row.trigger && !names.has(row.trigger.id)) names.set(row.trigger.id, (await snapshot.triggers.get(row.trigger.id))?.name);
-      return { run, own, end, names };
+      return { run, own, end, dropped, names };
     })) };
   });
   if (!read) return [];
-  const { values, redact, run, own, end, names } = read;
+  const { values, redact, run, own, end, dropped, names } = read;
   // An error row reads as the run's error does (run-cut.ts runErrorWordsOf, main's errorWords): a refused key in plain
   // words, else no held value and no loopback address. Read after the snapshot, through the server's own handles (the
   // agent's sign-ins), which the snapshot's connection would hold up.
@@ -100,7 +113,7 @@ export async function servedTimelineRows(deps: ServedTimelineDeps, store: Store,
   // The run's learning row (learning-run.ts withLearning, main's row): what the end held for the owner's OK read as the run's
   // view reads it (on its agent's folder's main), its words cut by the same set.
   const learning = end ? (holdsForOk(end as Learning) && run && deps.statuses ? currentLearning(end as Learning, await deps.statuses(run.agentId)) : (end as Learning)) : undefined;
-  const learned = withLearning(own, learning, secretsShown(values));
+  const learned = withDroppedWork(withLearning(own, learning, secretsShown(values)), dropped);
   // A refused key's plain words are its summary and its text alike; any other error keeps each in the one rule.
   const shown = shownOf(values);
   return learned.map((row) => {

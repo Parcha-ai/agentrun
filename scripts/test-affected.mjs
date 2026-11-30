@@ -1,5 +1,6 @@
 // The tests a change reaches: `node scripts/test-affected.mjs` maps the paths changed since a base to the test files they
-// reach and prints a command per suite that runs only those. A round runs these; CI on the pushed head runs every suite.
+// reach and prints a command per suite that runs only those. A round runs these, and a pull request's CI runs them in its
+// any shards (scripts/ci-affected.mjs); the merge queue and main run every suite.
 //   node scripts/test-affected.mjs [--base <ref>] [--stdin] [<path>...] [--list | --json | --run] [--concurrency <n>] [--no-smoke]
 // - The changed paths: those given on argv, or one per line on stdin with --stdin; with neither, every file changed since
 //   the merge base of HEAD and <ref> (default origin/untangle/cutover, else origin/main), committed, staged, unstaged and
@@ -10,32 +11,37 @@
 //   test      a test file of a suite picks itself.
 //   import    a file a test imports, directly or through other files, picks that test. Imports are read from each file's
 //             parse tree: import and export from (not a type-only one: it is erased before the code runs), require(),
-//             import(), require.resolve(), import.meta.resolve() and new URL('<relative path>', import.meta.url). A
+//             import(), require.resolve(), import.meta.resolve(), new URL('<relative path>', import.meta.url) and
+//             node:module's register('<relative path>', import.meta.url). A
 //             relative path, a workspace package's name (through its "exports", the "source" condition first) and a
 //             tsconfig "paths" alias resolve to a file in the repository, and a built file maps back to its source by the
 //             outDir and rootDir of the tsconfig its package's build compiles (dist/x.js to src/x.ts).
-//   package   a package's package.json, tsconfig*.json, vite or vitest config, or a file its build or test script names,
-//             picks every test file of the package.
+//   package   a package's package.json, tsconfig*.json, vite or vitest config, a file its build or test script names (a
+//             --flag=value word's value too, as a test script's --import=<preload>), or a file one of those reaches by
+//             import, picks every test file of the package: a preload runs in every test process.
 //   fallback  where the parse tree cannot be sure (a computed import(), a path built from strings, a fixture read by path),
-//             a file of the path's package that names the path's file (its basename; for a source file its path under
-//             src/, as .ts or .js) picks the tests that are or import that file; for a code file, only a file outside the
-//             package's source counts. A code file no test reaches either way
+//             a file of the path's package that names the path's file (its basename, alone or after folders that could be
+//             its own; for a source file its path under src/, as .ts or .js) picks the tests that are or import that
+//             file; for a code file, only a file outside the package's source counts. A code file no test reaches either way
 //             picks its package's test files that import by a computed path themselves.
 //   smoke     SMOKE below, a fast file per package, always (--no-smoke drops it), so a round catches a gross break.
+//   tree      TREE_WIDE below, a test that reads every tracked file of a kind (git ls-files), for any change at all: any
+//             path may break it, and no import or name says so.
 //   A shared root (SHARED_ROOTS: the root manifests, lockfile, scripts/, .github/) picks the tests that import it and the
-//   smoke set only, not every suite, and says so: CI runs every suite on the pushed head.
+//   smoke set only, not every suite, and says so: CI runs every test for it (scripts/ci-affected.mjs).
 // - Output: by default a shell command per suite, run from the root, on stdout, and what each changed path picked on stderr.
 //   --list prints the picked test files, one per line, from the root. --json prints { base, changed, paths, suites }, with
 //   each picked file's reasons: `{ kind, changed, chain }`, the chain running from the test to the changed path. --run runs
 //   the commands, one suite at a time. --concurrency <n> caps the test files at once in each command: a `node --test`'s
 //   --test-concurrency (lowered, never raised), and TEST_CONCURRENCY and VITEST_MAX_WORKERS for the others.
 // Exit: 0, or with --run every command passed; 1 a command failed; 2 a usage error.
-import { execFileSync, spawnSync } from 'node:child_process';
+import { execFileSync } from 'node:child_process';
 import { existsSync, globSync, readFileSync, statSync } from 'node:fs';
 import { basename, dirname, join, posix, relative, resolve, sep } from 'node:path';
 import ts from 'typescript';
 import { readConfig, readSuites } from './ci-plan.mjs';
 import { isMain } from './is-main.mjs';
+import { npmSpawnSync, spawnArgvSync } from './npm-command.mjs';
 
 /** A fast test file per suite, run on every round: suite name to its file, relative to the suite's directory. */
 export const SMOKE = {
@@ -44,13 +50,24 @@ export const SMOKE = {
   '@parcha/agentrun-computer': 'test/entry.test.mjs',
   '@parcha/agentrun-decisions': 'test/parallel.test.mjs',
   '@parcha/agentrun-dsl': 'test/job.test.mjs',
+  '@parcha/agentrun-import': 'test/usage.test.mjs',
   '@parcha/agentrun-jev': 'test/adapter.test.mjs',
+  '@parcha/agentrun-web': 'test/fees.test.mjs',
   '@parcha/pi-browser': 'test/dial.test.mjs',
   '@parcha/agentrun-kernel': 'test/kernel.test.mjs',
   '@parcha/agentrun-harness-claude': 'test/names.test.mjs',
   '@parcha/agentrun-harness-codex': 'test/machine.test.mjs',
   '@parcha/agentrun-serve': 'test/harness-default-model.test.mjs',
   'agentrun-console': 'src/App.setup.test.tsx',
+};
+
+/** The tests that read every tracked file of a kind (`git ls-files`, a listing of every package), so any change may break
+ *  them and no import or name says which: suite name to its files, relative to the suite's directory. Each runs for any
+ *  change. A pull request's CI that skipped entry-points.test.mjs let #3689 break its policy in the merge queue. */
+export const TREE_WIDE = {
+  // Every tracked script's entry check; every tracked TypeScript's TypeBox use; every package source's doc
+  // checkpoints; every tracked Markdown link.
+  'test:release': ['scripts/entry-points.test.mjs', 'scripts/typebox-out.test.mjs', 'scripts/doc-checkpoint.test.mjs', 'scripts/check-doc-anchors.test.mjs'],
 };
 
 /** Paths outside the packages that every suite may read: a change to one picks its importers and the smoke set only. */
@@ -81,8 +98,10 @@ export function readPackages(root) {
     const own = compilerOptions(join(root, dir, 'tsconfig.json'));
     const base = own.baseUrl ? posix.join(dir, toPosix(own.baseUrl)) : dir;
     const aliases = Object.entries(own.paths ?? {}).map(([pattern, targets]) => ({ pattern, targets: targets.map((target) => posix.join(base, toPosix(target))) }));
-    // The files the build and test scripts name (`node scripts/copy-page.mjs`, `tsc -p tsconfig.build.json`).
-    const named = [...new Set(scripts.split(/\s+/).map((word) => word.replace(/^['"]|['"]$/g, ''))
+    // The files the build and test scripts name (`node scripts/copy-page.mjs`, `tsc -p tsconfig.build.json`), a
+    // --flag=value word's value among them (`--import=./test/fixtures/register.mjs`, a preload every test process runs).
+    // The word after --import, --require or --loader is a plain word already.
+    const named = [...new Set(scripts.split(/\s+/).map((word) => word.replace(/^--[\w-]+=/, '').replace(/^['"]|['"]$/g, ''))
       .filter((word) => /^[\w./-]+\.\w+$/.test(word))
       .map((word) => posix.normalize(posix.join(dir, word)))
       .filter((path) => !path.startsWith('..') && isFile(root, path)))];
@@ -109,7 +128,10 @@ function isFile(root, path) {
   return fileCache.get(key);
 }
 
-/** The suites: `{ name, dir, files, command(files, { concurrency }) }`, `dir` and `files` relative to the root and `dir`. */
+/**
+ * The suites: `{ name, dir, files, whole, command(files, { concurrency }) }`, `dir` and `files` relative to the root and
+ * `dir`; `whole` marks a suite CI runs as one unit (ci-shards.json's `whole`), which still runs the files it is given here.
+ */
 export function readTestSets(root) {
   const config = existsSync(join(root, 'scripts', 'ci-shards.json')) ? readConfig(root).config : { rootSuites: [], whole: {} };
   const sets = readSuites(root, { config }).map((suite) => {
@@ -127,10 +149,10 @@ export function readTestSets(root) {
     // A whole suite's runner lists the files it runs with --list, and runs only the files it is given.
     const script = suite.workspace ? JSON.parse(readFileSync(join(root, suite.cwd, 'package.json'), 'utf8')).scripts.test : config.whole[suite.name];
     const where = suite.workspace ? ['-w', suite.workspace] : [];
-    const listed = spawnSync('npm', ['exec', ...where, '-c', `${script} --list`], { cwd: root, encoding: 'utf8' });
+    const listed = npmSpawnSync(['exec', ...where, '-c', `${script} --list`], { cwd: root, encoding: 'utf8' });
     if (listed.status !== 0) throw new Error(`${suite.name}: \`${script} --list\` exited ${listed.status ?? listed.signal}: ${(listed.stderr || '').trim().split('\n').slice(-2).join(' / ')}`);
     const files = [...new Set(listed.stdout.split('\n').map((line) => line.trim()).filter(Boolean))].sort();
-    return { name: suite.name, dir: suite.cwd, files, command: (some, { concurrency } = {}) => ({
+    return { name: suite.name, dir: suite.cwd, files, whole: true, command: (some, { concurrency } = {}) => ({
       argv: ['npm', 'exec', ...where, '-c', [script, ...some].join(' ')], env: concurrency ? knobs(concurrency) : {},
     }) };
   });
@@ -172,9 +194,15 @@ export function scan(text, file) {
       const callee = node.expression;
       const loads = callee.kind === ts.SyntaxKind.ImportKeyword || (ts.isIdentifier(callee) && callee.text === 'require')
         || (ts.isPropertyAccessExpression(callee) && callee.name.text === 'resolve' && ((ts.isIdentifier(callee.expression) && callee.expression.text === 'require') || ts.isMetaProperty(callee.expression)));
+      // node:module's register('<relative>', import.meta.url), bare or as module.register: the hooks it loads run in
+      // every process that runs this file.
+      const registers = (ts.isIdentifier(callee) && callee.text === 'register') || (ts.isPropertyAccessExpression(callee) && callee.name.text === 'register' && ts.isIdentifier(callee.expression));
       if (loads && node.arguments.length) {
         specifier = literal(node.arguments[0]);
         if (specifier === undefined) computed = true;
+      } else if (registers && isImportMetaUrl(node.arguments[1])) {
+        const path = literal(node.arguments[0]);
+        if (path !== undefined && path.startsWith('.')) specifier = path;
       }
     } else if (ts.isNewExpression(node) && ts.isIdentifier(node.expression) && node.expression.text === 'URL' && isImportMetaUrl(node.arguments?.[1])) {
       const path = literal(node.arguments[0]);
@@ -307,29 +335,73 @@ function reachers(reverse, tests, start) {
 // What names a file where a test reads it by path. A file of a package's source goes by its path under the source folder,
 // as source or built (src/store/runs.ts: store/runs.ts or store/runs.js), right after the source or built folder's name or
 // standing alone; a bare basename would match every same-named file (dist/runs.js is not src/store/runs.ts). Any other
-// file goes by its basename.
+// file goes by its basename, standing alone or after folders that could be its own (ownFolders below): many folders hold a
+// file of one name (each package's readme, say), and a path written through other folders names another of them. Returns
+// whether a text names the file.
 function mentionOf(path, pkg) {
   const escape = (text) => text.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
-  if (!pkg || !path.startsWith(`${pkg.rootDir}/`)) return new RegExp(`(?<![\\w.-])${escape(basename(path))}(?![\\w-])`);
+  if (!pkg || !path.startsWith(`${pkg.rootDir}/`)) {
+    const named = new RegExp(`(?<![\\w.-])${escape(basename(path))}(?![\\w-])`, 'g');
+    const folders = posix.dirname(path).split('/').filter((folder) => folder !== '.');
+    return (text) => text.matchAll(named).some((match) => ownFolders(text.slice(Math.max(0, match.index - 400), match.index), folders));
+  }
   const under = path.slice(pkg.rootDir.length + 1);
   const forms = [under];
   if (/\.(?:tsx?|mts|cts)$/.test(under) && !/\.d\.[cm]?ts$/.test(under)) forms.push(under.replace(/\.tsx?$/, '.js').replace(/\.mts$/, '.mjs').replace(/\.cts$/, '.cjs'));
   const folders = [basename(pkg.rootDir), ...(pkg.outDir ? [basename(pkg.outDir)] : [])];
   const either = forms.map(escape).join('|');
-  return new RegExp(`(?:(?<![\\w.-])(?:${folders.map(escape).join('|')})/|(?<![\\w./-]))(?:${either})(?![\\w-])`);
+  const named = new RegExp(`(?:(?<![\\w.-])(?:${folders.map(escape).join('|')})/|(?<![\\w./-]))(?:${either})(?![\\w-])`);
+  return (text) => named.test(text);
+}
+
+/**
+ * Whether the folders written right before a file's basename (`before` ends where the basename starts) could be the file's
+ * own, `folders` from the root. Read from the basename backwards, each is the file's next folder up, a part the text
+ * computes (`${dir}`, `*`), or a step that cannot be placed (`.`, `..`), which ends the reading. A computed part stands for
+ * one folder or several (`dir` may be `nested/deep`), so the folders written above it may sit at any depth that leaves it
+ * at least one; they must still be the file's own. A folder of another name means another file. No folder written, or
+ * more of them than the file has, could be it.
+ */
+export function ownFolders(before, folders) {
+  const written = /(?:[\w.@$*{}-]+\/)+$/.exec(before)?.[0].split('/').filter(Boolean) ?? [];
+  // Whether the first `w` written parts can be the file's first `f` folders.
+  const fits = (w, f) => {
+    if (w === 0) return true;
+    const part = written[w - 1];
+    if (part === '.' || part === '..') return true;
+    if (f === 0) return true;
+    if (/[$*{}]/.test(part)) {
+      if (w === 1) return true;
+      for (let span = 1; span < f; span++) if (fits(w - 1, f - span)) return true;
+      return false;
+    }
+    return part === folders[f - 1] && fits(w - 1, f - 1);
+  };
+  return fits(written.length, folders.length);
 }
 
 /**
  * What the changed paths pick: `{ suites: [{ name, dir, files, why }], paths: [{ path, kinds, note }], warnings }`.
  * `files` are relative to the suite's `dir`; `why` maps each to its reasons, `{ kind, changed, chain }` (paths from the root).
  */
-export function select(root, changed, { sets = readTestSets(root), packages = readPackages(root), smoke = SMOKE } = {}) {
+export function select(root, changed, { sets = readTestSets(root), packages = readPackages(root), smoke = SMOKE, treeWide = TREE_WIDE } = {}) {
   const tests = new Map();
   for (const set of sets) for (const file of set.files) tests.set(set.dir === '.' ? file : `${set.dir}/${file}`, set);
   const resolve = resolver(root, packages);
-  const graph = buildGraph(root, [...tests.keys()], resolve);
+  // The files the packages' scripts name are roots too: a test script's preload imports and registers what every test runs.
+  const graph = buildGraph(root, [...tests.keys(), ...packages.flatMap((pkg) => pkg.named)], resolve);
   const reverse = new Map();
   for (const [from, targets] of graph.edges) for (const to of targets) { if (!reverse.has(to)) reverse.set(to, []); reverse.get(to).push(from); }
+  // Each package's named files and every file they reach, each with its chain from the named file: a change to any of them
+  // picks every test of the package.
+  const reached = new Map(packages.map((pkg) => {
+    const chains = new Map(pkg.named.map((file) => [file, [file]]));
+    const queue = [...pkg.named];
+    for (let i = 0; i < queue.length; i++) {
+      for (const next of graph.edges.get(queue[i]) ?? []) if (!chains.has(next)) { chains.set(next, [...chains.get(queue[i]), next]); queue.push(next); }
+    }
+    return [pkg, chains];
+  }));
   const inside = (path, dir) => path === dir || path.startsWith(`${dir}/`);
   const ownerOf = (path) => packages.filter((pkg) => inside(path, pkg.dir)).sort((a, b) => b.dir.length - a.dir.length)[0];
   const setOf = (pkg) => sets.find((set) => set.dir === pkg.dir);
@@ -356,12 +428,13 @@ export function select(root, changed, { sets = readTestSets(root), packages = re
     }
     let config = false;
     for (const owner of packages) {
-      if (!(dirname(path) === owner.dir && CONFIG.test(basename(path))) && !owner.named.includes(path)) continue;
+      const chain = dirname(path) === owner.dir && CONFIG.test(basename(path)) ? [path] : reached.get(owner).get(path);
+      if (!chain) continue;
       config = true;
       const set = setOf(owner);
       for (const file of set?.files ?? []) {
         const test = set.dir === '.' ? file : `${set.dir}/${file}`;
-        add(test, { kind: 'package', changed: path, chain: [path] });
+        add(test, { kind: 'package', changed: path, chain });
         count('package', test);
       }
     }
@@ -376,7 +449,7 @@ export function select(root, changed, { sets = readTestSets(root), packages = re
       const code = CODE.test(path);
       const scope = (file) => (pkg ? inside(file, pkg.dir) && !(code && inside(file, pkg.rootDir)) : !ownerOf(file));
       for (const [file, text] of graph.texts) {
-        if (file === path || !scope(file) || !named.test(text)) continue;
+        if (file === path || !scope(file) || !named(text)) continue;
         for (const { test, chain } of reachers(reverse, tests, file)) {
           if (byImport.has(test) || test === path) continue;
           add(test, { kind: 'fallback', changed: path, chain: [...chain, path] });
@@ -391,7 +464,7 @@ export function select(root, changed, { sets = readTestSets(root), packages = re
         }
       }
     }
-    if (shared) note = 'a shared root: its importers and the smoke set only; CI runs every suite on the pushed head';
+    if (shared) note = 'a shared root: its importers and the smoke set only; CI runs every test for it';
     else if (!Object.keys(picked).length && !note) note = exists ? 'no test imports or names it' : 'deleted; no test names it';
     const kinds = Object.fromEntries(Object.entries(picked).map(([kind, set]) => [kind, set.size]));
     paths.push({ path, kinds, ...(note ? { note } : {}) });
@@ -401,6 +474,13 @@ export function select(root, changed, { sets = readTestSets(root), packages = re
     const set = sets.find((s) => s.name === name);
     if (!set || !set.files.includes(file)) { warnings.push(`SMOKE names ${name} ${file}, which is not one of its test files here; update SMOKE in scripts/test-affected.mjs`); continue; }
     add(set.dir === '.' ? file : `${set.dir}/${file}`, { kind: 'smoke', changed: null, chain: [] });
+  }
+  for (const [name, files] of Object.entries(treeWide ?? {})) {
+    for (const file of files) {
+      const set = sets.find((s) => s.name === name);
+      if (!set || !set.files.includes(file)) { warnings.push(`TREE_WIDE names ${name} ${file}, which is not one of its test files here; update TREE_WIDE in scripts/test-affected.mjs`); continue; }
+      if (changed.length) add(set.dir === '.' ? file : `${set.dir}/${file}`, { kind: 'tree', changed: null, chain: [] });
+    }
   }
   const suites = sets.filter((set) => picks.has(set)).map((set) => {
     const mine = picks.get(set);
@@ -490,7 +570,7 @@ function main(args) {
     const command = suite.command({ concurrency });
     console.error(`test-affected: ${suite.name}, ${suite.files.length} file${suite.files.length === 1 ? '' : 's'}: ${shellLine(command)}`);
     const started = Date.now();
-    const run = spawnSync(command.argv[0], command.argv.slice(1), { cwd: join(root, command.cwd ?? '.'), stdio: 'inherit', env: { ...env, ...command.env } });
+    const run = spawnArgvSync(command.argv, { cwd: join(root, command.cwd ?? '.'), stdio: 'inherit', env: { ...env, ...command.env } });
     const seconds = ((Date.now() - started) / 1000).toFixed(1);
     console.error(`test-affected: ${suite.name} ${run.status === 0 ? 'passed' : `failed (exit ${run.status ?? run.signal})`} in ${seconds} s`);
     if (run.status !== 0) failed.push(`${suite.name} (exit ${run.status ?? run.signal})`);

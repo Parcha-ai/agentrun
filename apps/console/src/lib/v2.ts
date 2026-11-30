@@ -21,8 +21,8 @@ export type ApiError = Omit<components["ErrorBody"], "code"> & { code: component
 export type Permission = AgentTool["permission"];
 /** One tool's setting, read by any settings key: a provider where the tool has a choice (web_search, web_fetch, browser),
  *  and a permission; on an MCP server's wildcard in the server's settings, `allow_reads` (its read-only tools run with no
- *  one asked). */
-export type ToolSetting = { provider?: NonNullable<Body<"putToolSettings">["web_search" | "web_fetch" | "browser"]>["provider"]; permission?: Permission; pin?: ToolPin; pin_broken?: true; allow_reads?: true };
+ *  one asked); on web_search or web_fetch in an agent's own, `jev: "off"` (Jev off for both its web tools). */
+export type ToolSetting = { provider?: NonNullable<Body<"putToolSettings">["web_search" | "web_fetch" | "browser"]>["provider"]; permission?: Permission; pin?: ToolPin; pin_broken?: true; allow_reads?: true; jev?: "off" };
 /** A tool setting that can carry a pin (an MCP tool's): the server's read gives `pin_broken` for one that doesn't read. */
 type PinnedSetting = Extract<NonNullable<Body<"putToolSettings">[string]>, { pin?: unknown }>;
 /** A tool's pin: each argument fixed to one value, or one of a list (null: left out). A call outside it is refused. */
@@ -33,6 +33,8 @@ export type ToolSettings = Record<string, ToolSetting>;
 /** The private-network hosts an MCP server's authorization server may be on (none by default): GET and PUT
  *  /v2/settings/mcp-servers/oauth/private-hosts. Only the owner's password session writes it. */
 export type McpPrivateHosts = Answer<"getMcpPrivateHosts">;
+/** A year of the work under the machine the server runs on (GET /v2/wrapped): numbers and names only. */
+export type Wrapped = Answer<"getWrapped">;
 /** GET /v2/agents/{id}'s `tools`: each tool the agent grants, with its permission and provider in force. */
 export type AgentTool = NonNullable<components["Agent"]["tools"]>[number];
 /** The computer an agent's runs are given (definition.computer): its kind and the provider that serves it, absent for
@@ -53,16 +55,24 @@ export type InputIssue = components["InputIssue"];
 export type TemplateView = Answer<"listTemplates">["templates"][number];
 /** Applying a template (POST /v2/templates/{name}/apply): its parameters, and the gate names of the tools the owner grants. */
 export type TemplateApply = Body<"applyTemplate">;
-/** What an apply made: the agent, its triggers, and its warnings. */
-export type TemplateApplied = Answer<"applyTemplate">;
-/** A package read from GitHub (POST /v2/templates/import): checked, and shown whole (its instructions, every skill file). */
+/** What an apply made: the agent, its triggers, and its warnings. The console sends no dry_run, so never the plan answer. */
+export type TemplateApplied = Exclude<Answer<"applyTemplate">, { plan: unknown }>;
+/** A package read from GitHub or uploaded (POST /v2/templates/import): checked, and shown whole (its instructions, every skill file). */
 export type TemplateImported = Answer<"importTemplate">;
+/** The marketplace's list as the server read it (GET /v2/marketplace/templates, serve's marketplace/1): its state, and
+ *  each template with the package here that it is. */
+export type MarketplaceList = Answer<"listMarketplaceTemplates">;
+export type MarketplaceTemplate = MarketplaceList["templates"][number];
 
 /** `so_far_usd` and `unpriced` (serve's costsofar/1), present while `usd` is null, and beside `upper_bound` (its exact
  *  part and held count); `usd` is said first whenever it is known (format.ts chargeWords, soFar). */
 export type Cost = components["Cost"];
 
 export type Run = components["Run"];
+/** Active and ended-needs-review projections over the same run identities. */
+export type FactoryRunPage = components["RunList"];
+export type FactoryRun = FactoryRunPage["runs"][number];
+export type FactoryScope = NonNullable<FactoryRunPage["scope"]>;
 
 /** A trigger of any kind (GET /v2/triggers/{id}): a schedule or a webhook. */
 export type Trigger = Answer<"getTrigger">;
@@ -139,6 +149,10 @@ export type TimelinePage = components["TimelinePage"];
 /** GET /v2/runs/{id}/trace's answer: each model request and tool call of a run as a span (the Dev tools tab). */
 export type RunTrace = Answer<"getRunTrace">;
 export type TraceSpan = RunTrace["spans"][number];
+/** GET /v2/runs/{id}/usage's answer: the run's cost line by line, from the server's booking (a line for each model, each
+ *  vendor that charged for a tool, each browser provider), or none and why (`reason`). */
+export type RunUsage = Answer<"getRunUsage">;
+export type UsageLine = NonNullable<RunUsage["lines"]>[number];
 
 export type RunFile = components["RunFile"];
 export type RunFiles = components["RunFileList"];
@@ -168,6 +182,9 @@ type ServedToolKeys = Answer<"listToolKeys">;
 /** A key with its secrets (`secrets`, "tool:<KEY>"/"model:<KEY>"); `fields` as served, for the paste form. */
 export type ToolKey = ServedToolKeys["keys"][number];
 export type ToolKeys = ServedToolKeys;
+/** Settings → Harness keys: each plan-billed recipe's harness, its keys as SecretMeta ("harness:<id>:<KEY>"), never a value. */
+export type HarnessKeys = Answer<"listHarnessKeys">;
+export type HarnessKeysEntry = HarnessKeys["harnesses"][number];
 export type ToolKeyField = ToolKey["fields"][number];
 
 /** A saved key's check with its provider. Null, or absent from a server that does not check, says nothing. */
@@ -180,6 +197,14 @@ export type ToolKeysFeature = NonNullable<components["Features"]["tool_keys"]>;
 /** Claude Code's login on this machine (GET /v2/settings/claude-login, a serve extension): on or off, and what the CLI
  *  says of its login, never a token. */
 export type ClaudeLoginView = Answer<"getClaudeLogin">;
+/** A free local model (GET /v2/settings/local-model, a serve extension): this machine, its Ollama, the model recommended
+ *  for them and the pull here with its progress. */
+export type LocalModel = Answer<"getLocalModel">;
+/** POST /v2/settings/claude-login/sign-out's answer: `confirmed`, whether all of the login is gone (false where the CLI
+ *  didn't confirm its own sign-out, a removal failed, or, with the CLI confirmed, an older Keychain item of the login
+ *  under the account "unknown" may remain on macOS), its words saying what may remain when it isn't, and the login's
+ *  view after it (off). */
+export type ClaudeLoginSignOut = Answer<"signOutClaudeLogin">;
 /** The model gateway in force (GET /v2/settings/model-gateway, a serve extension): the environment's, the one saved in the
  *  console, or none; its address, id style and models, and its key as a SecretMeta, never a value. */
 export type ModelGateway = Answer<"getModelGateway">;
@@ -194,6 +219,12 @@ export type ChatGPTView = Answer<"getChatGPTSignIn">;
 export type ChatGPTStart = Answer<"startChatGPTSignIn">;
 /** DELETE /v2/settings/chatgpt's answer: whether OpenAI confirmed the revocation, and with `revoked` false, what to do. */
 export type ChatGPTSignOut = Answer<"signOutChatGPT">;
+
+/** The API keys made for this server's apps (GET /v2/settings/api-keys, a serve extension). Never a key. */
+export type ApiKeys = Answer<"listApiKeys">;
+export type ApiKey = ApiKeys["keys"][number];
+/** A create's answer (POST /v2/settings/api-keys): the key, with its value as `api_key`, shown this once. */
+export type ApiKeyMade = Answer<"createApiKey">;
 
 /** The webhook (GET /v2/settings/webhook, a serve extension). Never the secret. */
 export type Webhook = Answer<"getWebhook">;
@@ -233,6 +264,24 @@ export type GitHubConnectStart = Answer<"connectGitHub">;
 /** DELETE /v2/integrations/github's answer: how many GitHub triggers went off, and what to delete on GitHub. */
 export type GitHubDisconnected = Answer<"disconnectGitHub">;
 
+/** GET /v2/integrations/github/repositories: the repositories the App's installations cover. */
+export type GitHubRepositories = Answer<"listGitHubRepositories">;
+export type GitHubRepository = GitHubRepositories["repositories"][number];
+/** GET /v2/suggestions: GitHub's state, each scanned repository (its newest scan) and the suggested agents. */
+export type SuggestionsList = Answer<"listSuggestions">;
+export type ScannedRepository = SuggestionsList["repositories"][number];
+/** One suggested agent, as the list shows it (no instructions). */
+export type Suggestion = SuggestionsList["suggestions"][number];
+/** GET /v2/suggestions/{id}: the suggestion whole, the files a create adds, and whether GitHub lets it now. */
+export type SuggestionDetail = Answer<"getSuggestion">;
+/** Whether this server's GitHub App can open the pull request, and what to fix where it can't. */
+export type SuggestionReadiness = SuggestionDetail["github"];
+/** POST /v2/suggestions/{id}/create's answer: the suggestion with its agent, branch and pull request. */
+export type SuggestionCreated = Answer<"createSuggestedAgent">;
+/** POST /v2/suggestions/scans's answer to a scan sent with `repo` alone, as the console sends it: the scan's run. A host's
+ *  reservation and its release answer without one. */
+export type ScanStarted = Extract<Answer<"scanForSuggestions">, { run_id: string }>;
+
 /** PATCH /v2/runs/{id} {max_cost_usd}'s answer: the cap now. */
 export type RaiseAnswer = Answer<"raiseRunCap">;
 /** PUT /v2/runs/{id}/grade: right or wrong, the reviewer's words (`label`), and the fields a right answer holds
@@ -250,6 +299,10 @@ export type Recorded<T> = { request: { method: string; path: string }; status: n
 // Computers (Settings → Computers) and Archil (Settings → Workspace).
 /** GET /v2/computers: each kind, whether this server offers it, and its providers. */
 export type Computers = Answer<"listComputers">;
+/** GET /v2/computers/running: each run still going whose agent has a computer, as GET /v2/runs/{run_id} answers it, so
+ *  each carries its `computer`. */
+export type RunningRun = Run & { computer: RunMachine };
+export type RunningComputers = Answer<"listRunningComputers"> & { runs: RunningRun[] };
 export type ComputerKindView = Computers["kinds"][number];
 /** A person's own computer paired with this server: its name, what it paired as, its driver's build, whether it is
  *  attached now, and the run that holds it. */

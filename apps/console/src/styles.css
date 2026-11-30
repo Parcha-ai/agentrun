@@ -37,6 +37,9 @@
 @layer components {
   /* Mono caps: buttons, tabs, chips and small labels. */
   .caps { @apply font-mono uppercase tracking-[0.06em]; }
+  /* A cut value's marker (the scrubber's `[redacted:<rule>]`, lib/redaction.tsx): a muted chip in the line, its words
+     kept, so it reads as a cut and never as words the run wrote. */
+  .redaction { @apply whitespace-nowrap border border-dashed border-border-strong px-1 font-mono text-[0.85em] text-muted-foreground; box-decoration-break: clone; }
   .report h1 { @apply mb-10 border-b-[3px] border-foreground pb-5 text-display font-semibold leading-tight; }
   .report h2 { @apply mb-4 mt-10 border-b pb-3 text-xl font-semibold; }
   .report h3 { @apply mb-2 mt-6 text-base font-semibold; }
@@ -51,6 +54,10 @@
   .report table { @apply mb-4 w-full border-collapse text-lead leading-5; }
   .report th, .report td { @apply border px-3 py-2 text-left align-top; }
   .report th { @apply caps text-label text-muted-foreground; }
+  /* A short note's Markdown (an app event's description under its picker): the report's marks at small text, tighter. */
+  .report.report-sm p, .report.report-sm li { @apply text-small leading-[1.6]; }
+  .report.report-sm p, .report.report-sm ul, .report.report-sm ol { @apply mb-2; }
+  .report.report-sm code { @apply text-small; }
   .report a, .report button[data-run-file] { @apply text-primary-text underline underline-offset-2; }
   /* A run file the answer links (format.ts markdown): a button that opens it in the viewer, read as a link. */
   .report button[data-run-file] { @apply cursor-pointer text-left; font: inherit; }

@@ -15,8 +15,12 @@
 // to spend is 422 model_key_required, never a failure at the first model call. Spend after a run's turn ended (its key
 // erased with that end, and revoked by its caller) or tied to no run, with no key to spend, is skipped or refused in words.
 import { ApiError, type InputIssue } from "./errors.js";
+import { handedSecretOf } from "./handed-secret.js";
+import { isLoopbackName } from "./host-check.js";
+import { OLLAMA_DEFAULT_HOST, OLLAMA_PORT } from "./ollama-provider.js";
 import { FAUX_ENV, GATEWAY_KEY_ENV, MODEL_PROVIDER, PROVIDER_KEYS } from "./model.js";
 import { gatewayBase } from "./provider.js";
+import type { RunLaunch } from "./run-launch.js";
 
 /** The longest model key a run takes: a header value, never a document. */
 export const MAX_MODEL_KEY_CHARS = 4096;
@@ -52,21 +56,51 @@ export function runKeyNames(env: NodeJS.ProcessEnv, origin: string): string[] {
 /** Every model key a model route reads by name: each of pi-ai's providers' and the gateway's. */
 const MODEL_KEY_NAMES: ReadonlySet<string> = new Set([...Object.values(PROVIDER_KEYS).flat(), GATEWAY_KEY_ENV]);
 
-/** A model key `body` hands, checked: text of 1 to MAX_MODEL_KEY_CHARS characters with no whitespace or control character
- *  (it goes in a header). Issues are pushed at `model_key`. */
+/** A model key `body` hands, checked as every handed key is (handed-secret.ts), up to MAX_MODEL_KEY_CHARS. Issues are
+ *  pushed at `model_key`. */
 export function modelKeyOf(value: unknown, issues: InputIssue[]): string | undefined {
   if (typeof value !== "string") return void issues.push({ field: "model_key", reason: "wrong_type", message: "model_key is the run's model key as text, such as a LiteLLM virtual key minted for this run." });
-  if (!value.length || value.length > MAX_MODEL_KEY_CHARS || /[\s\x00-\x1f\x7f]/.test(value)) return void issues.push({ field: "model_key", reason: "invalid", message: `model_key is 1 to ${MAX_MODEL_KEY_CHARS} characters with no space or control character.` });
-  return value;
+  const wrong = handedSecretOf(value, "model_key", MAX_MODEL_KEY_CHARS);
+  return wrong ? void issues.push(wrong) : value;
+}
+
+/** Whether the model gateway `env` names (AGENT_MODEL_BASE_URL) is on this machine: maybe an Ollama reached as a gateway,
+ *  which AgentRun lists itself with no key once the gateway is removed. */
+export function gatewayOnThisMachine(env: NodeJS.ProcessEnv): boolean {
+  const origin = runModelOrigin(env);
+  return origin !== undefined && isLoopbackName(new URL(origin).hostname);
+}
+
+/** The move off a gateway on this machine (`env`), in words, or "" where the gateway is elsewhere or there is none.
+ *  `env` is the server's: its OLLAMA_HOST is the Ollama it lists (server.ts sets the default address there on one owner's
+ *  own machine), so where it is unset (a shared server naming none) or is the default while the gateway is on another
+ *  port (an Ollama on a port of its own), the move adds OLLAMA_HOST, or Ollama is lost with the gateway. */
+export function gatewayMove(env: NodeJS.ProcessEnv): string {
+  if (!gatewayOnThisMachine(env)) return "";
+  const origin = new URL(runModelOrigin(env)!);
+  const port = origin.port || (origin.protocol === "https:" ? "443" : "80");
+  const ollamaHost = env.OLLAMA_HOST?.trim();
+  const host = !ollamaHost || (ollamaHost === OLLAMA_DEFAULT_HOST && port !== OLLAMA_PORT);
+  return ` The model gateway at AGENT_MODEL_BASE_URL is on this machine: if it is Ollama, remove AGENT_MODEL_BASE_URL${host ? " and set OLLAMA_HOST=<host:port> (Ollama's address)" : ""}; AgentRun lists Ollama itself, and the model is picked as ollama/<tag>.`;
 }
 
 /** 422 model_key_required: a run start, or a message that would start a turn, with no model key to spend: none handed,
- *  none the run holds, and none the server holds for its route. */
-export const modelKeyRequired = (message: boolean): ApiError =>
-  new ApiError("model_key_required", `This server holds no model key for this run's model (AGENT_MODEL_API_KEY is not set and none is saved in Settings → Model keys), so each run's caller brings its own: send model_key with ${message ? "a message that starts a turn" : "the run"}, a key for the model gateway at AGENT_MODEL_BASE_URL (such as a LiteLLM virtual key) minted for ${message ? "that turn" : "this run"}.`, { fields: [{ field: "model_key", reason: "missing", message: "model_key is required here: the server holds no model key for this run's model." }] });
+ *  none the run holds, and none the server holds for its route. Where the gateway is on this machine (`env`), the words
+ *  name the move off it as well (gatewayMove): a service that reached Ollama through AGENT_MODEL_BASE_URL with
+ *  AGENT_MODEL_API_KEY=none gets this once that key is gone. */
+export const modelKeyRequired = (message: boolean, env?: NodeJS.ProcessEnv): ApiError =>
+  new ApiError("model_key_required", `This server holds no model key for this run's model (AGENT_MODEL_API_KEY is not set and none is saved in Settings → Model keys), so each run's caller brings its own: send model_key with ${message ? "a message that starts a turn" : "the run"}, a key for the model gateway at AGENT_MODEL_BASE_URL (such as a LiteLLM virtual key) minted for ${message ? "that turn" : "this run"}.${env ? gatewayMove(env) : ""}`, { fields: [{ field: "model_key", reason: "missing", message: "model_key is required here: the server holds no model key for this run's model." }] });
 
 /** What of a run says where its model requests go: its kind and its launch's pinned model. */
 export type ModelKeyTarget = { readonly kind: "agentic" | "workflow" | string; readonly model?: { readonly provider: string; readonly modelId: string } | undefined; readonly native?: boolean };
+
+/** A created run's ModelKeyTarget: its revision's kind and its launch's pinned model. A held run its model kept from
+ *  running (run-launch.ts hold.refused) pins none and makes no model call: no key is required for it, and one handed
+ *  with it is refused as never used (modelKeyMisfit). So its create asks no key (serverKeyMissing is false for it): a
+ *  change that lets such a hold become an agent turn must check the run's model key at that turn. */
+export function keyTargetOf(launch: Pick<RunLaunch, "model" | "native">, revision: { readonly kind: string }): ModelKeyTarget {
+  return { kind: revision.kind, ...(launch.model ? { model: launch.model } : {}), native: Boolean(launch.native) };
+}
 
 /** The variables a run's model route reads its key from when that route goes to the model gateway (a workflow's model
  *  nodes, pi's and codex's models, a CLI harness on Anthropic's wire where ANTHROPIC_BASE_URL is the gateway's origin);

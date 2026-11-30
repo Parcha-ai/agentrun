@@ -131,7 +131,9 @@ test("a module that names an id the runner or serve keeps for its own runs (lear
   ]);
   // The names serve's own runs carry as a launch's harness or a run's harness in analytics: `learning` (the stores'
   // learning queries match it), an SDK run's, a workflow revision's, and each SDK runtime's.
-  for (const id of ["learning", "sdk", "workflow", ...SDK_BINDING.properties.runtime.enum]) assert.ok(RESERVED_HARNESS_IDS.includes(id), id);
+  const runtimeIds = SDK_BINDING.oneOf.flatMap(({ properties: { runtime } }) => runtime.enum ?? [runtime.const]);
+  for (const id of ["learning", "sdk", "workflow", ...runtimeIds]) assert.ok(RESERVED_HARNESS_IDS.includes(id), id);
+  assert.ok(RESERVED_HARNESS_IDS.includes("external"), "reporting sources cannot be replaced by a managed harness");
   const dir = await scratch(t);
   for (const id of RESERVED_HARNESS_IDS) {
     const path = ownModule(dir, id);
@@ -158,6 +160,6 @@ test("capabilities offer a module's harness every tool pi runs, the meta tools a
   assert.ok(onPi.includes("browser") && onPi.includes("read"), onPi.join(", "));
   assert.deepEqual(onOwn, onPi, "a module's harness runs on the general spec, with pi's tools");
   const onClaude = caps.tools.filter((tool) => tool.harnesses.includes("claude-agent")).map((tool) => tool.name);
-  assert.ok(onClaude.includes("read") && !onClaude.includes("browser"), "claude-agent keeps the host tools only");
+  assert.ok(onClaude.includes("read") && onClaude.includes("browser") && !onClaude.includes("subagent"), "claude-agent keeps the tools its adapter binds: the host tools and the browser");
   assert.ok(caps.features.mcp_client.harnesses.includes("own"), "MCP grants run on it, as the save check takes them");
 });

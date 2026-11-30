@@ -43,7 +43,8 @@ A computer with the `ui` group also says its screen and its features:
  "features":{"ui.tree":true,"ui.image":true,"ui.background":true,"ui.foreground":true,"ui.page":{"off":"Safari's automation is off in its Develop menu"},"ui.nav":{"off":"a Mac has no system back, home or app switch"},"apps.background":true}}
 ```
 
-- `protocol`: the version of this protocol the computer speaks. A caller refuses a computer that speaks another.
+- `protocol`: the version of this protocol the computer speaks, `<major>.<minor>`. A caller takes 0.2 or a later 0.x,
+  and refuses 0.1, another major, or another shape ([Versioning](README.md#versioning)).
 - `version`: the daemon's own version, or with daemon `none` the provider's. A provider refuses a daemon of a version
   other than its own (a drifted daemon is never handed out).
 - `os`, `kind`, `arch`: what the computer is (see [`kinds.md`](kinds.md)). `arch` is Go's name: `amd64`, `arm64`.
@@ -53,6 +54,11 @@ A computer with the `ui` group also says its screen and its features:
   whatever else it offers. `kindServed(hello)` names the ones missing, the case `health.kind-served` fails a computer
   that lacks one, and an attached computer that lacks one is closed at connect ([`attach.md`](attach.md)).
 - `display`: a desktop's X display, such as `":99"`; absent elsewhere.
+- `windowManager`: the window manager `computerd` starts itself on the display, present only when its init was asked to
+  (`init --window-manager`): `{"state": "starting"}` until the display answers and for a second after the manager
+  starts, then `{"state": "running"}`; once it ends, whenever that is, `{"state": "ended", "why": "<words>"}`, with
+  its exit and its last lines of stderr. It runs as the computer's user, in a network namespace root made, on a session bus of its own. A client that
+  sees the field waits for `running`; `ended` fails its create in `why`. A computer that omits it starts none.
 - `fence`: how init holds its programs off the computer's network when it gave them one of their own
   (`init --own-network`): `"netns"`, a network namespace root made, or `"userns-netns"`, one made inside a user
   namespace of its own where root may not make one. Absent when its programs have no network of their own. A provider
@@ -155,7 +161,8 @@ batch with nothing run. A batch that fails partway answers how many actions ran.
 that window. A launch that only asks the OS to open the app and answers at once races every caller. An app that shows
 no window within `launchWindowMs` (10 s) fails the launch with kind `timeout`, in words naming the app. An app already
 running with a window answers at once. The core case `apps.launch-window` observes the app right after its launch
-answers.
+answers. A Linux computerd answers `denied`, naming the file, for an app whose desktop file its own user could change,
+and `apps.list` leaves such an app out.
 
 ## The ui group
 

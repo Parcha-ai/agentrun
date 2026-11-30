@@ -1,8 +1,9 @@
-// A web tool's request to Parallel (its search, web-search.ts; its extract, web-fetch.ts), booked as a monid endpoint's
+// A web tool's request to Parallel (its search and its extract, @parcha/agentrun-web), booked as a monid endpoint's
 // call is (monid.ts): on the run's one ledger (the kernel cap's paid tool calls, RunTools), admitted at the request's price
 // before it is sent (refused unsent in the cap's words when the cap does not hold it) and settled after at what it
 // charged. A charge is the run's cost, a line of its own on its timeline and /usage's `tools` meter. Every request goes
-// through the run's one Parallel client's `post` (web-fetch.ts), which books it here by the endpoint it asks.
+// through the run's one Parallel client's `post` (the run's Web, web-run.ts webOf), which books it here at the fee web's
+// fees.ts prices it at. PaidRefused is web's, so web's client reads a refusal as its own.
 // Parallel's answers report what they used as SKU counts, never an amount, so each request is booked at Parallel's
 // published price, an estimate: its price on a 2xx; nothing on a 4xx other than a 408 (Parallel refused it before any
 // work); and its price on a 408, a 5xx or a request that failed or was stopped after it was sent, which Parallel may
@@ -17,44 +18,8 @@ import { AsyncLocalStorage } from "node:async_hooks";
 import type { Context } from "@earendil-works/chord/context";
 import type { Refusal } from "@parcha/agentrun-kernel";
 import type { ToolExecutionApi, ToolRegistration } from "@earendil-works/pi-durable";
+import { type Fee, PaidRefused } from "@parcha/agentrun-web";
 import { SPEND_CAP_REACHED } from "./cap.js";
-
-/** Parallel's published prices (https://docs.parallel.ai/getting-started/pricing, read 2026-11-03): a `fast` search
- *  $1 per 1,000 requests for up to 10 results, each further result $1 per 1,000; an extract $1 per 1,000 URLs. */
-export const PARALLEL_SEARCH_USD = 0.001;
-export const PARALLEL_SEARCH_RESULT_USD = 0.001;
-export const PARALLEL_SEARCH_INCLUDED = 10;
-export const PARALLEL_EXTRACT_USD = 0.001;
-
-/** One paid request: `name` in the cap's refusal, `tool` and `by` on its records, `usd` its price, `basis` why. */
-export type Fee = { name: string; by: string; usd: number; basis: string };
-
-/** In whole millionths of a dollar, so a sum of prices is the price. */
-const usd = (dollars: number) => Math.round(dollars * 1e6) / 1e6;
-
-/** A fast search for `n` results: $0.001, and $0.001 for each past the 10 it includes. */
-export const parallelSearchFee = (n: number): Fee => {
-  const more = Math.max(0, n - PARALLEL_SEARCH_INCLUDED);
-  return { name: "Parallel's search", by: "parallel", usd: usd(PARALLEL_SEARCH_USD + PARALLEL_SEARCH_RESULT_USD * more), basis: more ? `Parallel's list price for a fast search of ${n} results` : "Parallel's list price for a fast search" };
-};
-/** An extract of `urls` URLs (the web tools ask one at a time). */
-export const parallelExtractFee = (urls = 1): Fee => ({ name: "Parallel's extract", by: "parallel", usd: usd(PARALLEL_EXTRACT_USD * urls), basis: urls === 1 ? "Parallel's list price for one URL" : `Parallel's list price for ${urls} URLs` });
-
-/** The fee of a request to Parallel's `url` with `body`: its search's, by the results it asks for (10 by default), or its
- *  extract's, by the URLs; undefined for an endpoint the web tools do not ask. */
-export function parallelFeeOf(url: string, body: unknown): Fee | undefined {
-  const path = URL.parse(url)?.pathname;
-  const asked = (body ?? {}) as { advanced_settings?: { max_results?: unknown }; urls?: unknown };
-  if (path === "/v1/search") return parallelSearchFee(typeof asked.advanced_settings?.max_results === "number" ? asked.advanced_settings.max_results : PARALLEL_SEARCH_INCLUDED);
-  if (path === "/v1/extract") return parallelExtractFee(Array.isArray(asked.urls) ? Math.max(1, asked.urls.length) : 1);
-  return undefined;
-}
-
-/** A paid request the run's cap refused, whose hold could not be kept, or that has no run's ledger to book it on:
- *  nothing was sent. Its message is the refusal, in the cap's words. */
-export class PaidRefused extends Error {
-  override readonly name = "PaidRefused";
-}
 
 /** Where a paid request is booked: the call it is booked under, and the run's one ledger. */
 export type Ledger = {
@@ -88,8 +53,13 @@ const pauseOn = async (error: unknown, pause: Ledger["pause"] = ledgers.getStore
 export type PaidBooking = {
   /** `chargedBy`: who charges for it (the charge's `charged_by` on main's records: parallel, monid, an MCP server, a
    *  browser vendor), named on its runner.request. `under`: the model session whose tool call it runs in (RunTools.admit),
-   *  whose requests in flight it is judged beside and never waits on. */
-  admit(request: { id: string; name: string; holdUsd: number; basis: string; call?: string; chargedBy?: string; tool?: string; tag?: string; owed?: true; hold?: true; ref?: string; under?: string }): Promise<unknown>;
+   *  whose requests in flight it is judged beside and never waits on. `reported`: it settles at the provider's own figure
+   *  for the call, written on its runner.request (GET /runs/{run_id}/usage says a `tools` line's basis by it). `pending`:
+   *  it may settle after its call returns (RunTools.admit's `pending`: a fal job its submit left running, settled by a
+   *  later call that names it), judged by the cap like any paid step and never waited on while open. `least`:
+   *  the least it can be sent at (Fee.least): a cap that does not hold `holdUsd` but holds that holds what it has left,
+   *  and its answer's `fitUsd` says what it held (Admission.fitUsd); absent, it was held at its price or not at all. */
+  admit(request: { id: string; name: string; holdUsd: number; basis: string; call?: string; chargedBy?: string; tool?: string; tag?: string; owed?: true; hold?: true; pending?: true; ref?: string; under?: string; reported?: true; least?: { usd: number; basis: string } }): Promise<unknown>;
   /** `givenBack`: the hold let go unused, nothing sent (RunTools.settle). */
   settle(id: string, usd: number | null, options?: { readonly givenBack?: true }): Promise<unknown>;
 };
@@ -122,20 +92,35 @@ export const bookedIn = <T>(ledger: Ledger | undefined, work: () => Promise<T>):
 const billed = (status: number) => (status >= 200 && status < 300) || status === 408 || status >= 500;
 
 /** `send`, one request to a paid provider at `fee`, on the run's one ledger under the call it runs in (Ledger.paid):
- *  admitted at the fee's price, then sent, then settled at what it may have charged (its price on a 2xx, a 408 or a 5xx
- *  or when it threw after it was sent; $0 on another 4xx); a settle that cannot be written leaves it at its hold, never
- *  less. It throws PaidRefused, in the cap's words, when the cap does not hold its price, when its hold could not be kept,
+ *  admitted at the fee's price (or, for a fee with a `least`, at what the cap has left when that holds the least: `send`
+ *  is told the hold, and sends no more than it buys), then sent, then settled at what it may have charged (its hold on a
+ *  2xx, a 408 or a 5xx or when it threw after it was sent, or what `charged` says it cost, never above its hold; $0 on
+ *  another 4xx); a
+ *  settle that cannot be written leaves it at its hold, never less, and `settled` hears which. It throws PaidRefused, in the cap's words, when the cap does not hold its price, when its hold could not be kept,
  *  or when the call has no run's ledger, and then nothing is sent. A request that throws throws, settled at its price. */
-export async function paidRequest(fee: Fee, send: () => Promise<Response>): Promise<Response> {
+export async function paidRequest(fee: Fee, send: (heldUsd?: number) => Promise<Response>, charged?: () => number, settled?: (booked: boolean) => void): Promise<Response> {
   const ledger = ledgers.getStore();
   if (!ledger?.paid) throw new PaidRefused(unbookedRefusal(fee.name));
-  const stepped = await paidStep(ledger.paid, ledger.call, { name: fee.name, holdUsd: fee.usd, basis: fee.basis, by: fee.by }, send, (outcome) => ("thrown" in outcome || billed(outcome.result.status) ? fee.usd : 0));
+  // What the cap held: the fee's price, or less for a fee with a `least` (paidStep's `run` is told it).
+  let held = fee.usd;
+  const said = (): number => {
+    // `charged` may be the provider's estimate (Jev's, where it reports no cost): booked on purpose, as nearer the real
+    // charge than the hold, and never above the hold (Math.min below).
+    const usd = charged?.();
+    return typeof usd === "number" && Number.isFinite(usd) && usd >= 0 ? Math.min(usd, held) : held;
+  };
+  const stepped = await paidStep(ledger.paid, ledger.call, { name: fee.name, holdUsd: fee.usd, basis: fee.basis, by: fee.by, ...(fee.least ? { least: fee.least } : {}) }, (heldUsd) => send((held = heldUsd)), (outcome) => ("thrown" in outcome ? held : billed(outcome.result.status) ? said() : 0));
   if ("refused" in stepped) throw new PaidRefused(stepped.refused);
+  settled?.(stepped.unsettled !== true);
   return stepped.result;
 }
 
 /** paidStep's chargeOf for a step that charged nothing and is given back: its mark settled with no charge row. */
 export const GIVEN_BACK = "given back";
+/** paidStep's chargeOf for a step its call left open (one admitted `pending`): nothing is settled, and paidStep answers
+ *  the step's id (`open`), which its caller settles later on the same booking (PaidBooking.settle). A step not admitted
+ *  pending is never left open: it is settled at its hold (null). */
+export const LEFT_OPEN = "left open";
 
 /** Each paid request of this process on the run's one ledger, numbered within its call (one call may make several). */
 let paidSeq = 0;
@@ -183,30 +168,40 @@ export const stopRunWith = (pause: NonNullable<Ledger["pause"]>) => async (words
 };
 
 /** One paid step on the run's one ledger `paid`, under call `call`: admitted at `holdUsd` (refused unsent: the cap's words,
- *  or why its hold could not be kept), then `run`, then settled at `chargeOf` its outcome (null: at its hold; GIVEN_BACK:
- *  given back, nothing charged, as a hold-only step's: a request its provider refused unrun leaves no charge row). One refused
+ *  or why its hold could not be kept; with a `least`, held at what the cap has left when that holds the least), then
+ *  `run`, told what was held, then settled at `chargeOf` its outcome (null: at its hold; GIVEN_BACK:
+ *  given back, nothing charged, as a hold-only step's: a request its provider refused unrun leaves no charge row;
+ *  LEFT_OPEN, for a step admitted `pending`: not settled here, its id answered as `open` for its caller to settle). One refused
  *  for room pauses the run through `pause`, else through the ledger of the call it runs in (bookedIn's), as main's
- *  paidCall pauses: a step outside any host tool call (a pi-native tool's, the browser's) passes the run's own. */
-export async function paidStep<T>(paid: PaidBooking, call: string | undefined, fee: { name: string; holdUsd: number; basis: string; by: string; tool?: string; tag?: string; owed?: true; hold?: true; ref?: string }, run: () => Promise<T>, chargeOf: (outcome: { result: T } | { thrown: unknown }) => number | null | typeof GIVEN_BACK, pause?: Ledger["pause"]): Promise<{ refused: string } | { result: T }> {
+ *  paidCall pauses: a step outside any host tool call (a pi-native tool's, the browser's) passes the run's own. A settle
+ *  that could not be written leaves the step at its hold, and its result says so (`unsettled`). */
+export async function paidStep<T>(paid: PaidBooking, call: string | undefined, fee: { name: string; holdUsd: number; basis: string; by: string; tool?: string; tag?: string; owed?: true; hold?: true; pending?: true; ref?: string; reported?: true; least?: { usd: number; basis: string } }, run: (heldUsd: number) => Promise<T>, chargeOf: (outcome: { result: T } | { thrown: unknown }) => number | null | typeof GIVEN_BACK | typeof LEFT_OPEN, pause?: Ledger["pause"]): Promise<{ refused: string } | { result: T; unsettled?: true; open?: string }> {
   const id = `${call ?? fee.ref ?? fee.name}#${(paidSeq += 1)}`;
   let admitted: unknown;
   try {
-    admitted = await paid.admit({ id, name: fee.name, holdUsd: fee.holdUsd, basis: fee.basis, ...(call === undefined ? {} : { call }), chargedBy: fee.by, ...(fee.tool ? { tool: fee.tool } : {}), ...(fee.tag ? { tag: fee.tag } : {}), ...(fee.owed ? { owed: true as const } : {}), ...(fee.hold ? { hold: true as const } : {}), ...(fee.ref === undefined ? {} : { ref: fee.ref }) });
+    admitted = await paid.admit({ id, name: fee.name, holdUsd: fee.holdUsd, basis: fee.basis, ...(call === undefined ? {} : { call }), chargedBy: fee.by, ...(fee.tool ? { tool: fee.tool } : {}), ...(fee.tag ? { tag: fee.tag } : {}), ...(fee.owed ? { owed: true as const } : {}), ...(fee.hold ? { hold: true as const } : {}), ...(fee.pending ? { pending: true as const } : {}), ...(fee.ref === undefined ? {} : { ref: fee.ref }), ...(fee.reported ? { reported: true as const } : {}), ...(fee.least ? { least: fee.least } : {}) });
   } catch (error) {
     await pauseOn(error, pause);
     return { refused: (error as { code?: unknown })?.code === "spend_cap_reached" ? String((error as Error).message) : holdRefusal(fee.name, error) };
   }
   // Its ref booked already (by this claim or an earlier one): no step was opened, so nothing is settled.
-  if ((admitted as { booked?: unknown } | undefined)?.booked === true) return { result: await run() };
+  if ((admitted as { booked?: unknown } | undefined)?.booked === true) return { result: await run(fee.holdUsd) };
+  // What it may be sent for: the price, or what the cap held below it for a step with a `least` (the admission's fitUsd).
+  // A run with no cap holds nothing and says no fit: sent at its price.
+  const fit = (admitted as { fitUsd?: unknown } | undefined)?.fitUsd;
+  const heldUsd = typeof fit === "number" && Number.isFinite(fit) && fit >= 0 ? Math.min(fit, fee.holdUsd) : fee.holdUsd;
   let outcome: { result: T } | { thrown: unknown };
   try {
-    outcome = { result: await run() };
+    outcome = { result: await run(heldUsd) };
   } catch (thrown) {
     outcome = { thrown };
   }
   // A hold-only step (`hold`) is given back, never a charge: its money is booked by its own charges' steps.
   const charge = fee.hold ? GIVEN_BACK : chargeOf(outcome);
-  await (charge === GIVEN_BACK ? paid.settle(id, 0, { givenBack: true }) : paid.settle(id, charge)).catch(() => undefined);
+  // Left open by its call: its caller settles it (a pending step's, PaidBooking.settle with this id). A run that threw
+  // answers no caller who could: settled here, at its hold.
+  if (charge === LEFT_OPEN && fee.pending && !("thrown" in outcome)) return { ...outcome, open: id };
+  const landed = await (charge === GIVEN_BACK ? paid.settle(id, 0, { givenBack: true }) : paid.settle(id, charge === LEFT_OPEN ? null : charge)).then(() => true, () => false);
   if ("thrown" in outcome) throw outcome.thrown;
-  return outcome;
+  return landed ? outcome : { ...outcome, unsettled: true as const };
 }

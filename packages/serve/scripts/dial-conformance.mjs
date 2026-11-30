@@ -7,7 +7,9 @@
 // /v2/health is answered by this process (reachesThisRun), as a host swapping instances answers from the old one first.
 // Then it runs Core, provider.deadline and drift.arch
 // among it, and prints the report as JSON between two marker lines, DIAL-CONFORMANCE-REPORT-BEGIN and
-// DIAL-CONFORMANCE-REPORT-END, so a log that holds other lines still yields it. Then it idles, /v2/health still
+// DIAL-CONFORMANCE-REPORT-END, so a log that holds other lines still yields it. A run whose screen case read a whole
+// screenshot (the suite's onScreenshot) first prints it, as base64 lines between DIAL-CONFORMANCE-FRAME-BEGIN <sha256>
+// <bytes> and DIAL-CONFORMANCE-FRAME-END (frameLines). Then it idles, /v2/health still
 // answered, until SIGTERM or SIGINT ends it with the run's status: a host that restarts an exited process (Render's)
 // would start a second run. With --exit it exits instead: 0 when Core passes, else 1. A refusal before the server
 // listens (a usage error, no AGENTRUN_PUBLIC_URL or PORT) exits 1 either way.
@@ -15,7 +17,12 @@
 //   node packages/serve/scripts/dial-conformance.mjs --provider fly
 //
 // reads its settings from its own environment: the provider module's names (Fly's COMPUTER_FLY_API_TOKEN and
-// COMPUTER_FLY_APP), AGENTRUN_PUBLIC_URL (the https address the internet reaches this process at) and PORT. --provider
+// COMPUTER_FLY_APP), AGENTRUN_PUBLIC_URL (the https address the internet reaches this process at) and PORT.
+// AGENTRUN_BIND_HOST optionally restricts the listening interface (127.0.0.1 for a local fixture); unset, it listens
+// on all interfaces so remote machines can dial it. AGENTRUN_REACH_EVERY_MS optionally sets the ms between
+// reachesThisRun's asks (default 1000, for a host swapping instances; a local fixture with nothing to swap needs no
+// second). A module that exports conformanceClock (a fake host keeping its own time) runs on that clock, so the
+// deadline case waits on it; any other runs on the wall clock. --provider
 // takes a registry id or a conformance module's path. --only (the conformance CLI's) narrows the run to groups and case
 // ids, for a test over a fake host whose daemon answers some of them; such a run is partial at best, and exits 0 when
 // every case it ran passed. No token or key is printed: every value of the module's secret names, and every machine
@@ -46,13 +53,27 @@ import { createAttachRoutes, sha256Hex } from "../dist/computer-attach.js";
 
 const BEGIN = "DIAL-CONFORMANCE-REPORT-BEGIN";
 const END = "DIAL-CONFORMANCE-REPORT-END";
-const USAGE = "usage: node dial-conformance.mjs --provider <registry id or module path> [--only <groups and case ids>] [--exit], with AGENTRUN_PUBLIC_URL and PORT set";
+const FRAME_BEGIN = "DIAL-CONFORMANCE-FRAME-BEGIN";
+const FRAME_END = "DIAL-CONFORMANCE-FRAME-END";
+const USAGE = "usage: node dial-conformance.mjs --provider <registry id or module path> [--only <groups and case ids>] [--exit], with AGENTRUN_PUBLIC_URL and PORT set (AGENTRUN_BIND_HOST and AGENTRUN_REACH_EVERY_MS optional)";
 /** A name of a module's ENV that holds a secret (the conformance CLI's rule). */
 const SECRET_NAME = /(^|_)(KEY|TOKEN|SECRET)(_|$)/;
 /** `text` with every machine token in it redacted by its shape, whether or not this run minted it. */
 export const scrubMachineTokens = (text) => text.replace(new RegExp(MACHINE_TOKEN_SOURCE, "g"), "art_[redacted]");
 
 const say = (line) => process.stderr.write(`dial-conformance: ${line}\n`);
+
+/** Bind the actual listener. Omitting host preserves Node's public-listener default; local callers can explicitly
+ *  restrict it without changing the public address the provider's machines are told to dial. */
+export function listenConformance(server, port, host) {
+	return new Promise((done, fail) => {
+		const failed = (error) => { server.off("listening", listening); fail(error); };
+		const listening = () => { server.off("error", failed); done(); };
+		server.once("error", failed);
+		server.once("listening", listening);
+		server.listen({ port, ...(host === undefined ? {} : { host }) });
+	});
+}
 
 /** --provider's value, --only's groups and case ids when it is given, and --exit; anything else is a usage error. */
 function argsOf(argv) {
@@ -71,12 +92,17 @@ function argsOf(argv) {
 	return args;
 }
 
-/** The conformance module for a registry id or a path, and what a registry provider declares of itself. */
+/**
+ * The conformance module for a registry id or a path, what a registry provider declares of itself, and the clock the
+ * module's provider runs on (conformanceClock, as the conformance CLI takes it) when it exports one.
+ */
 async function moduleOf(name) {
 	const file = isProviderId(name) ? await providerModule(name) : await import(pathToFileURL(resolve(name)).href);
 	const module = typeof file.conformance === "function" ? await file.conformance() : file;
 	if (typeof module.createProvider !== "function") throw new Error(`${name}: its conformance module exports no createProvider()`);
-	return { module, declared: isProviderId(name) ? descriptorOf(name)?.capabilities : undefined };
+	const clock = module.conformanceClock;
+	if (clock !== undefined && (typeof clock?.now !== "function" || typeof clock?.sleep !== "function")) throw new Error(`${name}: conformanceClock is not a clock: it has no now() and sleep(ms)`);
+	return { module, declared: isProviderId(name) ? descriptorOf(name)?.capabilities : undefined, clock };
 }
 
 /**
@@ -142,6 +168,14 @@ export const FIXTURE_PATH = fileURLToPath(new URL("../../computer/dist/computerd
  *  Core cannot pass), none otherwise. */
 export const fixtureFor = (kind, path = FIXTURE_PATH) => (kind === "desktop" ? path : undefined);
 
+/** The lines a frame is printed as: its sha256 and size after the begin marker, its base64 in lines of `width`. */
+export function frameLines(png, width = 512) {
+	const data = Buffer.from(png).toString("base64");
+	const lines = [];
+	for (let at = 0; at < data.length; at += width) lines.push(data.slice(at, at + width));
+	return [`${FRAME_BEGIN} ${createHash("sha256").update(png).digest("hex")} ${png.length}`, ...lines, FRAME_END];
+}
+
 /** The version a drifted daemon reports: the provider's, its last character changed, so the bytes keep their length. */
 export const driftedVersion = (version) => `${version.slice(0, -1)}${version.endsWith("x") ? "y" : "x"}`;
 
@@ -152,17 +186,19 @@ const HERE = { x64: "amd64", arm64: "arm64" }[process.arch];
 const VERSION_DRIFT = /hello: the daemon reports version (\S+), expected (\S+)/;
 
 /**
- * `bytes` with the one `from` in them written over with `to`: the same length, printable ASCII. Refused unless `from`
- * occurs exactly once, so nothing but the version string the build stamped (-X main.version) changes.
+ * `bytes` with the one stamped `from` in them written over with `to`: the same length, printable ASCII. A `from` right
+ * after a `v` is the Go build info's copy of the module version (a daemon built at a release tag carries it, as
+ * `v<from>`, twice) and is left alone. Refused unless the stamped `from` occurs exactly once, so nothing but the version
+ * string the build stamped (-X main.version) changes.
  */
 export function patchVersion(bytes, from, to) {
 	if (to.length !== from.length || !/^[\x21-\x7e]+$/.test(to)) throw new Error(`the drifted version ${JSON.stringify(to)} is not ${from.length} printable characters, as ${from} is`);
 	const was = Buffer.from(from);
-	const at = bytes.indexOf(was);
-	const again = at === -1 ? -1 : bytes.indexOf(was, at + 1);
-	if (at === -1 || again !== -1) throw new Error(`the daemon holds the version string ${from} ${at === -1 ? "nowhere" : "more than once"}: the drift case changes it only where it occurs exactly once`);
+	const stamped = [];
+	for (let at = bytes.indexOf(was); at !== -1; at = bytes.indexOf(was, at + 1)) if (at === 0 || bytes[at - 1] !== 0x76) stamped.push(at);
+	if (stamped.length !== 1) throw new Error(`the daemon holds the version string ${from} ${stamped.length === 0 ? "nowhere" : "more than once"} outside its build info: the drift case changes it only where it occurs exactly once`);
 	const patched = Buffer.from(bytes);
-	Buffer.from(to).copy(patched, at);
+	Buffer.from(to).copy(patched, stamped[0]);
 	return patched;
 }
 
@@ -249,7 +285,9 @@ async function main({ provider: name, only, exit }, env, state) {
 	if (!publicUrl) throw new Error(`AGENTRUN_PUBLIC_URL is not set: the provider's machines dial it, so it is the https address the internet reaches this process at\n${USAGE}`);
 	const port = Number(env.PORT);
 	if (!env.PORT || !Number.isInteger(port) || port < 0 || port > 65_535) throw new Error(`PORT is the port this process listens on, not ${JSON.stringify(env.PORT ?? "")}\n${USAGE}`);
-	const { module, declared } = await moduleOf(name);
+	const every = env.AGENTRUN_REACH_EVERY_MS ? Number(env.AGENTRUN_REACH_EVERY_MS) : 1_000;
+	if (!Number.isSafeInteger(every) || every < 1) throw new Error(`AGENTRUN_REACH_EVERY_MS is the ms between asks of the public address, a whole number from 1, not ${JSON.stringify(env.AGENTRUN_REACH_EVERY_MS)}\n${USAGE}`);
+	const { module, declared, clock } = await moduleOf(name);
 	const run = randomUUID();
 
 	const store = memoryMintedTokens();
@@ -316,9 +354,11 @@ async function main({ provider: name, only, exit }, env, state) {
 		if (targetOf(req).path !== ATTACH_PATH) return deny("404 Not Found");
 		attach.upgrade(req, socket, head, deny);
 	});
-	await new Promise((done, fail) => server.once("error", fail).listen(port, () => done()));
+	await listenConformance(server, port, env.AGENTRUN_BIND_HOST || undefined);
 	state.listening = true;
-	const local = `ws://127.0.0.1:${server.address().port}${ATTACH_PATH}`;
+	const address = server.address();
+	const localHost = address.address === "::" || address.address === "0.0.0.0" ? "127.0.0.1" : address.address.includes(":") ? `[${address.address}]` : address.address;
+	const local = `ws://${localHost}:${address.port}${ATTACH_PATH}`;
 	say(`listening on port ${server.address().port}; the machines dial ${publicUrl}`);
 
 	const controller = new AbortController();
@@ -329,6 +369,8 @@ async function main({ provider: name, only, exit }, env, state) {
 	const options = { env, dial: { url: publicUrl, tokens: minting(), hub }, onNote: (note) => notes.push({ computer: note.computer, note: note.note }) };
 	try {
 		const provider = await module.createProvider(options);
+		// The screen case's last whole screenshot, printed before the report: what the computer showed.
+		let frame;
 		// The same provider with no public address, its host's creates counted: provider.dial-token's unreachable().
 		const bare = await module.createProvider({ ...options, dial: { tokens: minting(), hub } });
 		let creates = 0;
@@ -375,7 +417,7 @@ async function main({ provider: name, only, exit }, env, state) {
 			if (unknown.length > 0) throw new Error(`--only: ${unknown.join(", ")} is neither a group nor a case id of the provider's suite\n${USAGE}`);
 		}
 		// Nothing is created until the public address reaches this process: a machine dials it, with a token minted here.
-		await reachesThisRun(publicUrl, run, controller.signal);
+		await reachesThisRun(publicUrl, run, controller.signal, { every });
 		const report = await runConformance(provider, {
 			image,
 			cases,
@@ -383,6 +425,7 @@ async function main({ provider: name, only, exit }, env, state) {
 			...(only === undefined ? {} : { only }),
 			long: true,
 			signal: controller.signal,
+			...(clock === undefined ? {} : { clock }),
 			dial: () => kit,
 			drifted: async () => {
 				const arch = provider.host?.facts?.arch ?? "amd64";
@@ -413,6 +456,9 @@ async function main({ provider: name, only, exit }, env, state) {
 					}),
 			...(Array.isArray(module.conformanceNotes) ? { notes: module.conformanceNotes } : {}),
 			onResult: (result) => say(scrub(`${result.status} ${result.id}${result.reason ? `: ${result.reason}` : ""}`)),
+			onScreenshot: (png) => {
+				frame = png;
+			},
 		});
 		if (notes.length > 0) report.providerNotes = notes;
 		// The daemon copy the drifted twin's machines were served, by its sha256 and the version it reports, and the
@@ -421,6 +467,7 @@ async function main({ provider: name, only, exit }, env, state) {
 		const hellos = [...new Set(drift.hellos)];
 		const helloOk = hellos.every((said) => copies.some((copy) => copy.version === said));
 		if (copies.length > 0) report.driftedDaemon = { copies, hellos, matches: helloOk };
+		if (frame !== undefined) process.stdout.write(`${frameLines(frame).join("\n")}\n`);
 		process.stdout.write(`${BEGIN}\n${scrub(JSON.stringify(report, null, 2))}\n${END}\n`);
 		say(`Core ${report.core}`);
 		if (!helloOk) say(`the drifted twin's hellos reported ${hellos.join(", ")}, not the daemon copy's ${copies.map((copy) => copy.version).join(", ")}`);

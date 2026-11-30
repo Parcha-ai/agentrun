@@ -6,6 +6,7 @@ import { Shell } from "@/components/Shell";
 import { editorCaps, recorded } from "@/fixtures";
 import type { Run } from "@/lib/v2";
 import { type Analytics, type MissionView, rangeFrom } from "@/lib/mission";
+import type { ObservationRead, ObservedSession } from "@/lib/observations";
 
 // Mission Control, the console's first page, on the recorded runs (src/fixtures).
 const meta: Meta = { title: "Mission Control" };
@@ -42,6 +43,13 @@ export const CostUnknown: Story = { render: () => <Shell active="mission"><Missi
 export const EmptyStore: Story = { render: () => <Shell active="mission"><MissionControl view={{ agents: 0, runs: { total: 0, active: 0, needsInput: 0, failed: 0, statusUnknown: 0, needsReview: 0 }, perAgent: [], cost: { usd: null, basis: null, unknownRuns: 0 }, recent: [], analytics: quiet }} /></Shell> };
 export const Phone: Story = { render: () => <Shell active="mission"><MissionControl view={view({ usd: 1.25, basis: "estimate", unknownRuns: 0 })} /></Shell>, globals: { viewport: { value: "mobile1" } } };
 
+// A server observing two existing agents: no registered definitions or hosted jobs are needed for the inventory.
+const unknownUsage = { input_tokens: null, output_tokens: null, cache_read_tokens: null, cache_write_tokens: null, total_tokens: null, cache_hit_rate: null };
+const observedSession = (id: string, activity: string): ObservedSession => ({ id, connector_id: "local", source_id: "project", external_session_id: id, harness: "codex", activity, reported_activity: activity, connection_state: "online", selection_active: true, occurred_at: new Date(today).toISOString(), received_at: new Date(today).toISOString(), created_at: new Date(today).toISOString(), updated_at: new Date(today).toISOString(), sequence: 1, display_name: id, models: [], usage: unknownUsage, observation_only: true });
+const observed: ObservationRead = { data: { sessions: [observedSession("Frontend agent", "working"), observedSession("Review agent", "idle")], connectors: [], usage: { ...unknownUsage, models: [], daily: [], status: "unavailable" } }, loading: false, error: null, refresh: () => {} };
+export const ConnectedAgents: Story = { render: () => <Shell active="mission"><MissionControl view={{ agents: 0, runs: { total: 0, active: 0, needsInput: 0, failed: 0, statusUnknown: 0, needsReview: 0 }, perAgent: [], cost: { usd: null, basis: null, unknownRuns: 0 }, recent: [], analytics: quiet }} observed={observed} /></Shell> };
+export const MixedAgents: Story = { render: () => <Shell active="mission"><MissionControl view={view({ usd: null, basis: null, unknownRuns: 32 })} observed={observed} /></Shell> };
+
 const scope = { range: "30d" as const, onRange: () => {}, agent: null, onAgent: () => {} };
 export const WithAnalytics: Story = { render: () => <Shell active="mission"><MissionControl view={{ ...view({ usd: 1.6381, basis: "estimate", unknownRuns: 7 }), analytics }} scope={scope} /></Shell> };
 export const AnalyticsNoRuns: Story = { render: () => <Shell active="mission"><MissionControl view={{ ...view({ usd: null, basis: null, unknownRuns: 0 }), analytics: quiet }} scope={{ ...scope, range: "7d" }} /></Shell> };
@@ -49,16 +57,18 @@ export const AnalyticsNoRuns: Story = { render: () => <Shell active="mission"><M
 // What needs a person, first: two questions (one with the choices it offers), two runs stopped by the same error and one
 // by its own, and a run at work.
 const ago = (minutes: number) => new Date(Date.now() - minutes * 60_000).toISOString();
-const needRun = (id: string, agent: string, over: Partial<Run>): Run => ({ sha: null, updated_at: "2026-11-04T00:00:00Z", poll_after_ms: 0, place: { mode: "runner" },
+const needRun = (id: string, agent: string, over: Partial<Run>): Run => ({ sha: null, updated_at: "2026-11-04T00:00:00Z", poll_after_ms: 0, place: { mode: "runner" }, learning_work: { state: "none", runs: [], ended_at: null, deadline_at: null },
   run_id: id, agent_id: agent, agent_version: 1, revision: "r1", kind: "agentic", status: "completed", state: "idle", title: id, created_at: ago(12),
   ended_at: null, result: null, error: null, cost: { usd: null, basis: "estimate", charge_state: null, cap_usd: null }, archived_at: null, ...over,
 });
 const overloaded = { code: "run_failed" as const, message: "529 overloaded: the provider is over capacity, try again shortly", retryable: false };
-const names: Record<string, string> = { "invoice-checker": "Invoice checker", "support-triage": "Support triage", "lead-scorer": "Lead scorer", "meeting-notes": "Meeting notes" };
+const names: Record<string, string> = { "invoice-checker": "Invoice checker", "support-triage": "Support triage", "lead-scorer": "Lead scorer", "meeting-notes": "Meeting notes", "release-notes": "Release notes" };
 const strip = (
   <NeedsYouStrip agentName={(id) => names[id] ?? id} onAnswer={async () => null} onRunAgain={async (runs) => ({ started: runs.map((r) => r.run_id), problem: null })} onStop={async () => null}
     asking={[
       needRun("q1", "invoice-checker", { status: "input_required", state: "waiting", title: "Check invoice INV-2310 from Contoso Freight, a new vendor.", pending: { kind: "question", question: "Contoso Freight isn't on the vendor list yet. Which approval limit applies: the $5,000 standard or the $25,000 preferred tier?", asked_at: ago(9) } }),
+      // A tall card between two short ones: the second question packs in under the first, beside the approval.
+      needRun("a1", "release-notes", { status: "input_required", state: "waiting", title: "Publish the changelog for this week.", pending: { kind: "approval", id: "ap_1", tool: "write", call_id: "call_1", args_preview: JSON.stringify({ path: "CHANGELOG.md", content: "## Week 47\n\n- Refunds retry with backoff.\n- The run timeline takes keyboard shortcuts." }), requested_at: ago(6) } }),
       needRun("q2", "support-triage", { status: "input_required", state: "waiting", title: "Triage ticket #4427: refund request over the policy limit.", pending: { kind: "question", question: "Which product or plan was charged twice?", asked_at: ago(3) } }),
     ]}
     failed={[

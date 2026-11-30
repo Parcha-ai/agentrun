@@ -14,9 +14,10 @@
 #     computer user's, 0700, before init (by the provider's install, or by agentrun-dial on a machine that dials);
 #   - a desktop, with nothing started: Xvfb and xfwm4 (with dbus-run-session, which xfconf's packages bring) and
 #     xsetroot (x11-xserver-utils, the desktop's background), which the provider starts through computerd as the tool
-#     user on :0 (src/desktop.ts), and the apps E2B Desktop has that are cheap to carry: Xfce's terminal and text editor,
-#     Firefox ESR, and xdotool. computerd's apps group lists and opens them by their desktop files. No VNC server comes
-#     with it. One image serves a sandbox and a desktop (an Agent37 desktop starts from it too).
+#     user on :0 (src/desktop.ts), and the apps E2B Desktop has that are cheap to carry: Xfce's terminal, text editor
+#     and file manager (Thunar), Firefox ESR, and xdotool. computerd's apps group lists and opens them by their desktop
+#     files. No VNC server comes with it. One image serves a sandbox and a desktop (an Agent37 desktop starts from it
+#     too).
 #
 # No sudo and no sudoers file: the image's user is root, so the provider's own exec (Daytona's toolbox, Modal's exec,
 # E2B's commands as root) runs the helper as root, and the tool user has no way to root. The build fails if the base
@@ -36,7 +37,7 @@ COPY agentrun-archil /tmp/agentrun-box/agentrun-archil
 RUN sh /tmp/agentrun-box/install.sh && rm -rf /tmp/agentrun-box
 
 USER root
-# A computer's first process is its provider's own (Daytona's runs this when a snapshot names no entrypoint; Modal's and
-# E2B's are their own): never the base image's python. A machine whose create set AGENTRUN_ATTACH_URL dials the server
-# instead (install.sh's agentrun-dial).
+# A computer's first process is its provider's own (Daytona's toolbox, Modal's and E2B's own), never the base image's
+# python. Daytona never runs an image's CMD, only a snapshot's entrypoint, so box/build-daytona.py names this CMD as
+# the snapshot's. A machine whose create set AGENTRUN_ATTACH_URL dials the server instead (install.sh's agentrun-dial).
 CMD ["sh", "-c", "[ -z \"${AGENTRUN_ATTACH_URL-}\" ] || exec agentrun-dial; exec sleep infinity"]

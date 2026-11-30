@@ -26,7 +26,7 @@ const entryOf = (id) => FAUX.kinds.PROVIDERS.find((one) => one.id === id);
 test("under --faux, Settings → Computers lists the four faux providers and nothing else", async (t) => {
   const view = await (await routes(t)).view();
   assert.deepEqual(providersOf(view), [["sandbox", "faux-sandbox"], ["sandbox", "faux-broken"], ["desktop", "faux-desktop"], ["desktop", "faux-dial"]]);
-  assert.deepEqual(providerOf(view, "sandbox", "faux-sandbox"), { id: "faux-sandbox", name: "Faux sandbox", metered: false, secrets: [{ name: "computer:faux-sandbox:FAUX_SANDBOX_KEY", set: false, source: null, changed_at: null }], required: ["computer:faux-sandbox:FAUX_SANDBOX_KEY"], ready: false, why: "Faux sandbox needs FAUX_SANDBOX_KEY saved: save it in Settings → Computers", runs_refused: null, shell: "computer", host_tools: hostToolsOf("computer") });
+  assert.deepEqual(providerOf(view, "sandbox", "faux-sandbox"), { id: "faux-sandbox", name: "Faux sandbox", metered: false, secrets: [{ name: "computer:faux-sandbox:FAUX_SANDBOX_KEY", set: false, source: null, changed_at: null }], required: ["computer:faux-sandbox:FAUX_SANDBOX_KEY"], ready: false, why: "Faux sandbox needs FAUX_SANDBOX_KEY saved: save it in Settings → Computers", runs_refused: null, folder: "bind", shell: "computer", host_tools: hostToolsOf("computer") });
   assert.deepEqual(view.kinds.map((kind) => [kind.kind, kind.offered]), [["none", true], ["sandbox", true], ["desktop", true], ["phone", false], ["browser", false]]);
 });
 
@@ -77,7 +77,7 @@ test("faux-sandbox and faux-broken start no computer, in words", async () => {
 test("faux-dial's machines dial the server: its descriptor says so, its test answers, and with no dial (a runner apart with no relay) or no public address its launch refuses in the computer package's words", async (t) => {
   assert.equal(entryOf("faux-dial").connect, "dial");
   assert.deepEqual(await (await routes(t)).test("faux-dial"), { ok: true, detail: "Faux dial: the faux account answered (no computer was made)" });
-  await assert.rejects(FAUX.launch(entryOf("faux-dial"), { kind: "desktop", keys: {} }), { message: "Faux dial machines dial in to this server, and this runner runs in a process of its own, with no attach hub to take their socket: start the image with the server options alone, without server-and-runner (outside the image: agentrun-serve without --no-runner)" });
+  await assert.rejects(FAUX.launch(entryOf("faux-dial"), { kind: "desktop", keys: {} }), { message: "Faux dial machines dial in to this server, and this runner runs in a process of its own and relays no machine's socket: give the runner AGENTRUN_PUBLIC_URL (this server's public address), or start the image with the server options alone, without server-and-runner (outside the image: agentrun-serve without --no-runner)" });
   const nowhere = { tokens: { mint: async () => assert.fail("no token is minted"), revoke: async () => undefined }, hub: { online: () => false, connection: () => undefined, revoke: () => undefined } };
   await assert.rejects(FAUX.launch(entryOf("faux-dial"), { kind: "desktop", keys: {} }, { dial: nowhere }), /which has no public address: set AGENTRUN_PUBLIC_URL/);
 });

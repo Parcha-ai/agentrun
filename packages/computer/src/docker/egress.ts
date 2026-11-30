@@ -8,10 +8,15 @@
 //  - The volume `<computer>-egress`: a tmpfs of 1 MiB, mode 0700, owned by the computer's uid:gid. The proxy's Unix
 //    socket is made in it; the computer mounts it read-only at EGRESS_MOUNT.
 //  - The proxy container `<computer>-egress`: this package's own proxy (egress-main.ts, egress-proxy.ts, egress-table.ts,
-//    bound read-only from dist/docker with the package's package.json), in a pinned Node image, on Docker's default
-//    bridge alone, publishing no port, as the computer's uid:gid, with a read-only root, no capability, no privilege to
-//    gain, and bounded memory, pids and log. Its argv holds the list (or `--open public`), the computer's deadline (it ends itself then), the
-//    Docker host's own public addresses (refused as this host's) and the hint. It holds no key.
+//    bound read-only from dist/docker with the package's package.json), in a pinned Node image, on the provider's own
+//    bridge alone (EGRESS_NETWORK), publishing no port, as the computer's uid:gid, with a read-only root, no capability,
+//    no privilege to gain, and bounded memory, pids and log. Its argv holds the list (or `--open public`), the computer's deadline (it ends itself then), the
+//    Docker host's own public addresses (refused as this host's), the hint, and the operator's cap on its connections open
+//    at once when one is set. It holds no key.
+//  - The network EGRESS_NETWORK: one user-defined bridge every proxy of every provider on this Docker host shares, made
+//    by the first create that needs it and never removed. Inter-container traffic on it is off (enable_icc=false), and
+//    no other workload's container is on it: on Docker's default bridge, one with NET_RAW could ARP-spoof the gateway
+//    every proxy goes out through. Each proxy holds no capability, NET_RAW included.
 //  - The computer: init gets `--egress <socket>` and relays its loopback port 3128 to the socket, and tells every program
 //    it starts that port is its HTTP and HTTPS proxy. A program that ignores that reaches nothing: there is no route.
 //  - Both carry the label EGRESS_LABEL=<computer>; release finds the proxy and the volume by it, never by name alone.
@@ -21,7 +26,7 @@ import { fileURLToPath } from "node:url";
 import { DEADLINE_LABEL } from "../drift.js";
 import type { DockerInspect } from "./inspect.js";
 import type { NetworkPolicy } from "../provider.js";
-import { LISTED_PORTS, parseAllow } from "./egress-proxy.js";
+import { LISTED_PORTS, maxTunnelsOf, parseAllow } from "./egress-proxy.js";
 import { checkAddress } from "./egress-table.js";
 
 /** The proxy container's image: node:22.23.5-trixie-slim (Node 22's November 2026 security release), pinned to its
@@ -34,6 +39,16 @@ export const EGRESS_LABEL = "agentrun.computer.egress";
 /** Where the computer mounts the volume, read-only, and the proxy's socket in it: what init's relay connects to. */
 export const EGRESS_MOUNT = "/opt/agentrun/egress";
 export const EGRESS_SOCKET = `${EGRESS_MOUNT}/egress.sock`;
+
+/**
+ * `docker run`'s `--env` for the proxy variables, each set empty: the docker CLI fills in each one a run does not set
+ * itself from config.json's `proxies` (DOCKER_CONFIG, else HOME's .docker), so without these a computer, and its
+ * proxy, would hold the host's docker proxy, a credential in its URL included. A fenced computer's programs get their
+ * proxy from init's relay alone.
+ */
+export const NO_CONFIG_PROXY: readonly string[] = Object.freeze(
+	["HTTP_PROXY", "http_proxy", "HTTPS_PROXY", "https_proxy", "FTP_PROXY", "ftp_proxy", "NO_PROXY", "no_proxy", "ALL_PROXY", "all_proxy"].flatMap((name) => ["--env", `${name}=`]),
+);
 /** Init's flag for the relay: computerd init --egress <socket>. */
 export const RELAY_FLAG = "--egress";
 /** The most entries of each kind an allowlist holds: Docker's own bound, so the list fits one argv element. */
@@ -54,6 +69,37 @@ const EXAMPLE = '["pypi.org", "*.pythonhosted.org", "93.184.215.0/24"]';
 
 /** The proxy container's name, and the volume's, for computer `name`. */
 export const egressNameOf = (name: string): string => `${name}-egress`;
+
+/** The bridge every egress proxy is on, and the label and option it is made with (egressNetworkArgs). */
+export const EGRESS_NETWORK = "agentrun-egress";
+export const EGRESS_NETWORK_LABEL = "agentrun.computer.egress-network";
+const NO_ICC = "com.docker.network.bridge.enable_icc";
+
+/** `docker network create` of EGRESS_NETWORK: a local bridge with inter-container traffic off, carrying its label. */
+export function egressNetworkArgs(): string[] {
+	return ["network", "create", "--driver", "bridge", "--opt", `${NO_ICC}=false`, "--label", `${EGRESS_NETWORK_LABEL}=1`, EGRESS_NETWORK];
+}
+
+/** What `docker network inspect` reports of a network that egressNetworkProblem reads. */
+export interface DockerNetworkInspect {
+	Name?: string;
+	Driver?: string;
+	Scope?: string;
+	Internal?: boolean;
+	Options?: Record<string, string> | null;
+	Labels?: Record<string, string> | null;
+}
+
+/** Why the network named EGRESS_NETWORK is not one egressNetworkArgs makes, in words, or undefined when it is. */
+export function egressNetworkProblem(network: DockerNetworkInspect): string | undefined {
+	const found: string[] = [];
+	if (network.Name !== EGRESS_NETWORK) found.push(`is named ${show(network.Name)}`);
+	if (network.Driver !== "bridge" || network.Scope !== "local") found.push(`has driver ${show(network.Driver)} and scope ${show(network.Scope)}, not a local bridge`);
+	if (network.Internal === true) found.push("is internal, so no proxy on it reaches the internet");
+	if (network.Options?.[NO_ICC] !== "false") found.push(`has ${NO_ICC} ${show(network.Options?.[NO_ICC])}, not "false"`);
+	if (network.Labels?.[EGRESS_NETWORK_LABEL] !== "1") found.push(`does not carry the label ${EGRESS_NETWORK_LABEL}=1`);
+	return found.length === 0 ? undefined : `the Docker network ${EGRESS_NETWORK} ${found.join(", ")}: it is not the one this provider makes for its egress proxies; remove it (docker network rm ${EGRESS_NETWORK}) and create again`;
+}
 
 /** Where the proxy's code is on this machine: this package's dist/docker, and its package.json, which makes Node read
  *  the files as modules. */
@@ -178,6 +224,8 @@ export interface EgressRun {
 	deadline: string;
 	code: EgressCode;
 	hint?: string;
+	/** The operator's cap on the proxy's connections open at once (`--max-tunnels`); the proxy's default without one. */
+	maxTunnels?: number;
 	/** The spec's labels, which the proxy container carries too. */
 	labels?: Record<string, string>;
 }
@@ -193,17 +241,18 @@ const PROXY_NOFILE = 1024;
 const PROXY_LOG = { driver: "json-file", options: { "max-size": "1m", "max-file": "2" } } as const;
 
 /** `docker run` of a computer's proxy container (see the head of this file). Pinned by a golden test. */
-export function egressRunArgs({ name, user, image, allow, local, deadline, code, hint, labels = {} }: EgressRun): string[] {
+export function egressRunArgs({ name, user, image, allow, local, deadline, code, hint, maxTunnels, labels = {} }: EgressRun): string[] {
 	const proxy = egressNameOf(name);
 	const args = ["run", "--detach", "--name", proxy, "--label", `${EGRESS_LABEL}=${name}`, "--label", `${DEADLINE_LABEL}=${deadline}`];
 	for (const [key, value] of Object.entries(labels)) args.push("--label", `${key}=${value}`);
 	args.push("--user", user, "--read-only", "--cap-drop", "ALL", "--security-opt", "no-new-privileges", "--ipc", "private", "--cgroupns", "private");
+	args.push(...NO_CONFIG_PROXY);
 	const memory = `${PROXY_MEMORY_MB}m`;
 	args.push("--pids-limit", String(PROXY_PIDS), "--memory", memory, "--memory-swap", memory);
 	args.push("--cpu-period", String(PROXY_CPU_PERIOD_US), "--cpu-quota", String(PROXY_CPU_QUOTA_US), "--ulimit", `nofile=${PROXY_NOFILE}:${PROXY_NOFILE}`);
 	args.push("--log-driver", PROXY_LOG.driver);
 	for (const [key, value] of Object.entries(PROXY_LOG.options)) args.push("--log-opt", `${key}=${value}`);
-	args.push("--network", "bridge");
+	args.push("--network", EGRESS_NETWORK);
 	args.push("--mount", `type=volume,src=${proxy},dst=${PROXY_VOLUME}`);
 	if (code.volume === undefined) {
 		args.push("--mount", `type=bind,src=${code.dir},dst=${PROXY_CODE},readonly`, "--mount", `type=bind,src=${code.packageJson},dst=${PROXY_PACKAGE},readonly`);
@@ -217,6 +266,7 @@ export function egressRunArgs({ name, user, image, allow, local, deadline, code,
 	args.push("--entrypoint", "node", image, PROXY_MAIN, "--socket", PROXY_SOCKET, "--deadline", deadline, ...(allow === "open" ? ["--open", "public"] : ["--allow", allow.join(",")]));
 	if (local.length > 0) args.push("--local", local.join(","));
 	if (hint !== undefined) args.push("--hint", hint);
+	if (maxTunnels !== undefined) args.push("--max-tunnels", String(maxTunnels));
 	return args;
 }
 
@@ -237,8 +287,8 @@ export interface EgressOwner {
 /**
  * A computer's network through its proxy, read back from the proxy container's inspect: "open" where its argv holds
  * `--open public`, else the list its argv holds, when the container is
- * the computer's own (its label and deadline), running while the computer runs, and as create makes one (Docker's
- * default bridge alone, no port, the computer's user, a read-only root, no capability or privilege, exactly its volume
+ * the computer's own (its label and deadline), running while the computer runs, and as create makes one (the
+ * provider's bridge EGRESS_NETWORK alone, no port, the computer's user, a read-only root, no capability or privilege, exactly its volume
  * and its code, `code`'s when given), refusing every one of `local`, the Docker host's own addresses the provider
  * requires now (more is fine). Anything less is `{ other }` in words, never an allowlist. A host whose addresses
  * changed since the proxy was made reads as other: fail closed.
@@ -258,7 +308,15 @@ export function egressOf(proxy: DockerInspect | null | undefined, owner: EgressO
 	if (labels[DEADLINE_LABEL] !== owner.deadline) return other(`has the deadline label ${show(labels[DEADLINE_LABEL])}, not the computer's ${show(owner.deadline)}`);
 	if (owner.running && proxy.State?.Running !== true) return other(`is not running (exit code ${show(proxy.State?.ExitCode)}): the computer reaches nothing`);
 	const networks = Object.keys(proxy.NetworkSettings?.Networks ?? {});
-	if (host.NetworkMode !== "bridge" || networks.length !== 1 || networks[0] !== "bridge") return other(`is on network mode ${String(host.NetworkMode)} and networks ${networks.join(", ") || "none"}, not Docker's default bridge alone`);
+	// The network by name: create checked it is the provider's bridge (egressNetworkProblem) before the proxy joined it,
+	// and Docker removes no network a running container is on, nor changes a network's options.
+	if (host.NetworkMode !== EGRESS_NETWORK || networks.length !== 1 || networks[0] !== EGRESS_NETWORK) {
+		// Docker's default bridge alone: where this provider put every proxy before the egress bridge.
+		if (host.NetworkMode === "bridge" && networks.length === 1 && networks[0] === "bridge") {
+			return other(`is on Docker's default bridge: an earlier release of this provider made it there, before the egress bridge ${EGRESS_NETWORK}; delete the computer and create it again`);
+		}
+		return other(`is on network mode ${String(host.NetworkMode)} and networks ${networks.join(", ") || "none"}, not the provider's bridge ${EGRESS_NETWORK} alone`);
+	}
 	if (host.Privileged !== false) return other("is privileged");
 	const capDrop = host.CapDrop;
 	if (!Array.isArray(capDrop) || capDrop.length !== 1 || capDrop[0] !== "ALL" || !blank(host.CapAdd)) return other(`keeps capabilities (CapDrop ${show(capDrop)}, CapAdd ${show(host.CapAdd)})`);
@@ -318,8 +376,11 @@ export function egressOf(proxy: DockerInspect | null | undefined, owner: EgressO
 	if (form === "allow" && !flags.has("--allow")) return other("has no host list in its command");
 	if (flags.get("--socket") !== PROXY_SOCKET) return other(`listens on ${show(flags.get("--socket"))}, not ${PROXY_SOCKET}`);
 	if (flags.get("--deadline") !== owner.deadline) return other(`ends at ${show(flags.get("--deadline"))}, not the computer's deadline ${show(owner.deadline)}`);
-	const unknown = [...flags.keys()].filter((flag) => !["--socket", "--deadline", "--allow", "--open", "--local", "--hint"].includes(flag));
+	const unknown = [...flags.keys()].filter((flag) => !["--socket", "--deadline", "--allow", "--open", "--local", "--hint", "--max-tunnels"].includes(flag));
 	if (unknown.length > 0) return other(`runs with flags ${unknown.join(", ")}, which create never gives`);
+	// A cap the operator set when the proxy was made holds for its life: any the proxy would start with is the
+	// provider's, whatever the setting reads now.
+	if (flags.has("--max-tunnels") && maxTunnelsOf(flags.get("--max-tunnels")!) === undefined) return other(`runs with --max-tunnels ${show(flags.get("--max-tunnels"))}, a cap create never gives`);
 	const read = form === "open" ? undefined : allowOf((flags.get("--allow") ?? "").split(","));
 	if (read !== undefined && "problem" in read) return other(`holds a list this provider never makes: ${read.problem}`);
 	// The host block: a --local removed or shortened lets the computer reach the Docker host's own addresses.

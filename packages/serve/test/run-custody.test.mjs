@@ -1,8 +1,9 @@
-// A run's code reaches its own model's key and nothing else the server holds. The server is started by its launcher with
-// every secret it names set to a canary (the seal key a key it takes, the token list an id and a 32-character secret);
-// a pi run on an OpenAI model answers, through the faux model (fixtures/faux-custody.mjs), which secrets the process its
-// loop runs in answers secret(name) for. Its process answers OpenAI's key alone: never the server's token, its token
-// list, its API key or its seal key, nor another provider's key or a box's.
+// A run's code reaches the key of the tool it is given and nothing else the server holds. The server is started by its
+// launcher with every secret it names set to a canary (the seal key a key it takes, the token list an id and a
+// 32-character secret); a pi run of a revision on an OpenAI model that names web_search answers, through the faux model
+// (fixtures/faux-custody.mjs), which secrets the process its loop runs in answers secret(name) for. Its process answers
+// Parallel's key alone, the one its web_search runs on: no model provider's key (the faux model it runs on sends none, so
+// not its revision's model's either), never the server's token, its token list, its API key or its seal key, nor a box's.
 import assert from "node:assert/strict";
 import { spawn } from "node:child_process";
 import { randomBytes } from "node:crypto";
@@ -11,8 +12,9 @@ import { rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
+import { MODEL_KEY_NAMES } from "../dist/runner/claim-secrets.js";
 import { SECRET_NAMES } from "../dist/secrets.js";
-import { client, printed } from "./support.mjs";
+import { client, LAUNCH_HOOK_URL, launchHookCanary, printed } from "./support.mjs";
 
 const LAUNCHER = new URL("../launcher/agentrun-serve", import.meta.url).pathname;
 const CUSTODY = new URL("./fixtures/faux-custody.mjs", import.meta.url).pathname;
@@ -27,10 +29,10 @@ async function launched(t) {
   const secrets = Object.fromEntries(
     SECRET_NAMES.map((name, i) => [
       name,
-      name === "AGENTRUN_TOKEN" ? `${canary}-token-0123456789abcdef` : name === "AGENTRUN_TOKENS" ? `custody:${canary}-tokens-0123456789abcdef0123456789` : name === "AGENTRUN_SEAL_KEY" ? randomBytes(32).toString("base64") : name === "AGENTRUN_STORE_URL" ? undefined : `${canary}-${i}`,
+      name === "AGENTRUN_TOKEN" ? `${canary}-token-0123456789abcdef` : name === "AGENTRUN_TOKENS" ? `custody:${canary}-tokens-0123456789abcdef0123456789` : name === "AGENTRUN_SEAL_KEY" ? randomBytes(32).toString("base64") : name === "AGENTRUN_LAUNCH_HOOK_SECRET" ? launchHookCanary(`${canary}-${i}`) : name === "AGENTRUN_STORE_URL" ? undefined : `${canary}-${i}`,
     ]),
   );
-  const env = { ...process.env, ...secrets, XDG_CONFIG_HOME: join(dir, "config"), TMPDIR: dir };
+  const env = { ...process.env, ...LAUNCH_HOOK_URL, ...secrets, XDG_CONFIG_HOME: join(dir, "config"), TMPDIR: dir };
   for (const [name, value] of Object.entries(env)) if (value === undefined) delete env[name];
   const child = spawn(LAUNCHER, ["--data", join(dir, "data"), "--port", "0", "--faux", CUSTODY], { detached: true, stdio: ["ignore", "pipe", "pipe"], env });
   let alive = true;
@@ -48,9 +50,9 @@ async function launched(t) {
   return client(/AGENTRUN_BASE_URL=(\S+)/.exec(out)[1], secrets.AGENTRUN_TOKEN);
 }
 
-test("a run's process answers secret(name) for its model's key alone: never the server's token, token list, API key or seal key, nor another provider's or a box's key", { timeout: 120_000 }, async (t) => {
+test("a faux run's process answers secret(name) for its tool's key alone: no model provider's key, never the server's token, token list, API key or seal key, nor a box's key", { timeout: 120_000 }, async (t) => {
   const api = await launched(t);
-  assert.equal((await api("POST", "/agents", { definition: { id: "custody", version: 1, name: "custody", instructions: "Answer.", skills: [], tools: [], model: "openai/gpt-6.1-sol" } })).status, 201);
+  assert.equal((await api("POST", "/agents", { definition: { id: "custody", version: 1, name: "custody", instructions: "Answer.", skills: [], tools: ["web_search"], model: "openai/gpt-6.1-sol" } })).status, 201);
   const { status, body: run } = await api("POST", "/agents/custody/runs", { input: { content: "Report." } });
   assert.equal(status, 202, JSON.stringify(run));
   let view;
@@ -59,7 +61,8 @@ test("a run's process answers secret(name) for its model's key alone: never the 
   }
   const { handed } = JSON.parse(view.result.final_answer);
   const held = Object.entries(handed).filter(([, digest]) => digest !== "none").map(([name]) => name);
-  assert.ok(held.includes("OPENAI_API_KEY"), "the run's process holds its model's key");
+  assert.ok(held.includes("PARALLEL_API_KEY"), "the run's process holds the key of the tool it is given");
+  assert.deepEqual(held.filter((name) => MODEL_KEY_NAMES.includes(name)), [], "a faux run's process holds a model provider's key, which its model never sends");
   assert.deepEqual(held.filter((name) => SERVER_ONLY.includes(name)), [], "a run's code reads the server's own secrets through secret()");
-  assert.deepEqual(held, ["OPENAI_API_KEY"], "a run's process holds its model's key alone");
+  assert.deepEqual(held, ["PARALLEL_API_KEY"], "a faux run's process holds its tool's key alone");
 });

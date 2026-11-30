@@ -1,10 +1,14 @@
 // computerd is the open platform's computer daemon: one static program in every computer.
 //
-//	computerd init --deadline <RFC 3339 time> [--max-deadline <RFC 3339 time>] [--user <uid:gid>] [--own-network [--network open|allow:<list>]] [--egress <socket>]
+//	computerd init --deadline <RFC 3339 time> [--max-deadline <RFC 3339 time>] [--user <uid:gid>] [--own-network [--network open|allow:<list> [--public-egress <IPv4>:<port>]]] [--egress <socket>] [--window-manager]
 //	                    run as the computer's first process: hold every process and serve the protocol on a unix socket
 //	                    (AGENTRUN_COMPUTERD_SOCKET, default /run/agentrun/computerd.sock) until SIGTERM or the deadline;
 //	                    deadline.extend moves the deadline up to --max-deadline, and not at all without it. With DISPLAY
 //	                    set, the screen and input methods drive that X display.
+//	                    With --window-manager (and DISPLAY), for a desktop whose host runs one, init, still root, forks
+//	                    the window manager's start as the user its programs run as, in a network namespace it makes, and
+//	                    starts xfwm4 there once the display answers (internal/windowmanager); hello says how it goes
+//	                    (windowManager: starting, running, or ended with why)
 //	                    With --user, init starts as root, gives HOME and the socket's directory to uid:gid and becomes
 //	                    it: for a vendor that runs every computer as root (Modal), or whose images' privilege tools
 //	                    cannot be relied on (Daytona). As any user, root included, init first leaves every thread no
@@ -25,6 +29,9 @@
 //	                    to /opt/agentrun/egress/policy and serves as `computerd egress-proxy`, nobody, in a session of
 //	                    its own, to the public internet only (and with a list, its hosts alone), until the latest
 //	                    deadline or init is gone. Init then relays as --egress does, to that socket
+//	                    With --public-egress (the operator's <IPv4>:<port>, for a vendor whose machines reach only the
+//	                    addresses the operator allows), that proxy opens each tunnel to port 443 whose checks pass to
+//	                    that address instead of the checked one, the program's TLS carried unchanged
 //	                    With --egress, for a computer whose network is an allowlist, init relays its loopback port 3128
 //	                    to the egress proxy's unix socket and tells every program it starts that port is its proxy
 //	computerd stdio     bridge stdin and stdout to init's socket (stdout carries protocol lines only; stderr is the log)
@@ -47,7 +54,9 @@
 //	                    init's socket is gone, 2 with no URL or token or a malformed one, 3 when the server refuses the
 //	                    token (401 at the upgrade, or 4401), 4 when its hello is not what the token was minted for
 //	                    (4400), 5 for another protocol version or a hello its kind does not serve (426, or 4426). No
-//	                    line it logs holds the token
+//	                    line it logs holds the token. With AGENTRUN_ATTACH_EGRESS (<IPv4>:<port>, the operator's relay),
+//	                    each dial opens TCP to the relay and speaks TLS and HTTP to the URL's host over it as it would
+//	                    directly; a malformed one exits 2
 //	computerd probe [--sockets] [--connect <host:port>[/udp]]...
 //	                    print one JSON line: this process's uid and gid, the kernel's release, the network interfaces
 //	                    it sees (interfaces, live; quiet; raised), with --sockets the unix sockets it can connect to
@@ -93,6 +102,7 @@ import (
 	"io/fs"
 	"log"
 	"net"
+	"net/netip"
 	"os"
 	"os/signal"
 	"path/filepath"
@@ -112,6 +122,7 @@ import (
 	"github.com/Parcha-ai/agentrun/packages/computer/daemon/internal/methods"
 	"github.com/Parcha-ai/agentrun/packages/computer/daemon/internal/probe"
 	"github.com/Parcha-ai/agentrun/packages/computer/daemon/internal/rpc"
+	"github.com/Parcha-ai/agentrun/packages/computer/daemon/internal/windowmanager"
 )
 
 var version = "0.0.0-dev"
@@ -204,6 +215,8 @@ func main() {
 		}
 	case execrun.GuardCommand:
 		os.Exit(execrun.Guard())
+	case windowmanager.ChildArg:
+		os.Exit(windowmanager.Child())
 	default:
 		usage()
 	}
@@ -232,7 +245,7 @@ func runInit(opts initOptions, isolation daemon.Isolation, args []string, logger
 		if isolation.StartedIn == "" && os.Geteuid() == 0 {
 			self, err := os.Executable()
 			if err == nil {
-				relay.Proxy, err = egress.StartProxy(self, *opts.network, opts.latest, opts.user.gid)
+				relay.Proxy, err = egress.StartProxy(self, opts.proxyConfig(), opts.user.gid)
 			}
 			if err != nil {
 				logger.Printf("init refuses to start: its egress proxy (the network %s): %v", opts.network, err)
@@ -243,10 +256,18 @@ func runInit(opts initOptions, isolation daemon.Isolation, args []string, logger
 	} else if opts.egress != "" {
 		relay = daemon.Egress{Listen: egress.Address, Socket: opts.egress}
 	}
+	// The desktop's window manager, forked while init is still root (the drop below), as the user its programs run as.
+	if opts.windowManager {
+		uid, gid := 0, 0
+		if opts.user != nil {
+			uid, gid = opts.user.uid, opts.user.gid
+		}
+		isolation.WindowManager = windowmanager.New(os.Getenv("DISPLAY"), os.Getenv("HOME"), opts.user != nil, uid, gid)
+	}
 	if opts.user != nil {
 		dropped = daemon.Become(opts.user.uid, opts.user.gid, os.Getenv("HOME"), daemon.SocketPath(), isolation)
 	} else {
-		dropped = daemon.Unprivileged()
+		dropped = daemon.Unprivileged(isolation.WindowManager)
 	}
 	if dropped != nil && !errors.Is(dropped, isolate.ErrNoNetworkNamespace) && relay.Proxy != 0 {
 		_ = syscall.Kill(relay.Proxy, syscall.SIGKILL)
@@ -264,7 +285,13 @@ func runInit(opts initOptions, isolation daemon.Isolation, args []string, logger
 		logger.Printf("init refuses to start: %v", dropped)
 		return 1
 	}
-	return daemon.Init(version, daemon.SocketPath(), opts.deadline, relay, fenceOf(isolation), logger)
+	return daemon.Init(version, daemon.SocketPath(), opts.deadline, relay, fenceOf(isolation), isolation.WindowManager, logger)
+}
+
+// proxyConfig is the egress proxy init starts for opts, with a network: its form, its public egress, and the latest end.
+// StartProxy names init its parent.
+func (opts initOptions) proxyConfig() egress.ProxyConfig {
+	return egress.ProxyConfig{Network: *opts.network, Until: opts.latest, PublicEgress: opts.publicEgress}
 }
 
 // fenceOf is how init fences its programs off the computer's network, as hello says it: "netns", a network namespace of
@@ -520,7 +547,7 @@ func unpair(logger *log.Logger) int {
 }
 
 func usage() {
-	fmt.Fprintln(os.Stderr, "usage: computerd init --deadline <RFC 3339 time> [--max-deadline <RFC 3339 time>] [--user <uid:gid>] [--own-network [--network open|allow:<list>]] [--egress <socket>] | stdio | pair <server URL> [--name <name>] | unpair | attach | probe [--sockets] [--connect <host:port>[/udp]]... | probe --diagnose | sync-serve --socket <path> --mountpoint <path> --mounts <path> --archil <path> --gid <gid> | archil-relay --gateway <IPv4 address> --mount-lane <port> --data-lane <port> | version")
+	fmt.Fprintln(os.Stderr, "usage: computerd init --deadline <RFC 3339 time> [--max-deadline <RFC 3339 time>] [--user <uid:gid>] [--own-network [--network open|allow:<list> [--public-egress <IPv4>:<port>]]] [--egress <socket>] [--window-manager] | stdio | pair <server URL> [--name <name>] | unpair | attach | probe [--sockets] [--connect <host:port>[/udp]]... | probe --diagnose | sync-serve --socket <path> --mountpoint <path> --mounts <path> --archil <path> --gid <gid> | archil-relay --gateway <IPv4 address> --mount-lane <port> --data-lane <port> | version")
 	os.Exit(2)
 }
 
@@ -539,13 +566,18 @@ type initOptions struct {
 	ownNetwork bool
 	// network is the form the egress proxy init starts serves (with ownNetwork); nil is none: no proxy, no way out.
 	network *egress.Network
+	// publicEgress is where that proxy sends a tunnel to port 443 once its checks pass (with network); invalid is none.
+	publicEgress netip.AddrPort
+	// windowManager: init starts the desktop's window manager on DISPLAY once it answers (internal/windowmanager).
+	windowManager bool
 }
 
-const deadlineWords = "--deadline <time> is required, in RFC 3339 such as 2026-01-02T15:04:05Z: the computer ends then; --max-deadline <time> (the most deadline.extend may move it to), --user <uid:gid>, --egress <socket> and --network <form> may follow, each once"
+const deadlineWords = "--deadline <time> is required, in RFC 3339 such as 2026-01-02T15:04:05Z: the computer ends then; --max-deadline <time> (the most deadline.extend may move it to), --user <uid:gid>, --egress <socket>, --network <form> and --public-egress <IPv4>:<port> may follow, each once"
 const userWords = "--user takes uid:gid in numbers, such as 1000:1000"
 const egressWords = "--egress takes the egress proxy's socket, one absolute path, given once"
 const ownNetworkWords = "--own-network takes no value, given once, with --user (init starts as root to give itself and its programs a network of their own, their loopback alone) and with no --egress (their way out, if any, is the proxy --network has init start)"
 const networkWords = "--network is given once, with --own-network: init, still root, starts the egress proxy that form names, and relays its programs' loopback port 3128 to it"
+const windowManagerWords = "--window-manager takes no value, given once, with DISPLAY set: init, as root, starts the desktop's window manager on that display once it answers"
 
 // initOptionsOf reads init's `--deadline <time>`, `--max-deadline <time>`, `--user <uid:gid>`, `--egress <socket>` and
 // `--network <form>`, in any order, each at most once. With no deadline, a time that is not RFC 3339, or a maximum
@@ -566,6 +598,15 @@ func initOptionsOf(logger *log.Logger, args []string) (initOptions, bool) {
 			i-- // a flag with no value
 			continue
 		}
+		if flag == "--window-manager" {
+			if opts.windowManager || os.Getenv("DISPLAY") == "" {
+				logger.Printf("init: %s", windowManagerWords)
+				return opts, false
+			}
+			opts.windowManager = true
+			i-- // a flag with no value
+			continue
+		}
 		if i+1 >= len(args) {
 			switch flag {
 			case "--user":
@@ -574,6 +615,8 @@ func initOptionsOf(logger *log.Logger, args []string) (initOptions, bool) {
 				logger.Printf("init: %s", egressWords)
 			case "--network":
 				logger.Printf("init: %s", egress.NetworkWords)
+			case "--public-egress":
+				logger.Printf("init: %s", egress.PublicEgressWords)
 			default:
 				logger.Printf("init: %s", deadlineWords)
 			}
@@ -628,6 +671,16 @@ func initOptionsOf(logger *log.Logger, args []string) (initOptions, bool) {
 		case flag == "--network":
 			logger.Printf("init: %s", networkWords)
 			return opts, false
+		case flag == "--public-egress" && !opts.publicEgress.IsValid():
+			address, err := egress.PublicEgressOf(value)
+			if err != nil {
+				logger.Printf("init: %s, not %q", egress.PublicEgressWords, value)
+				return opts, false
+			}
+			opts.publicEgress = address
+		case flag == "--public-egress":
+			logger.Printf("init: %s", egress.PublicEgressWords)
+			return opts, false
 		default:
 			logger.Printf("init: %s; %q is none of them", deadlineWords, flag)
 			return opts, false
@@ -643,6 +696,10 @@ func initOptionsOf(logger *log.Logger, args []string) (initOptions, bool) {
 	}
 	if opts.network != nil && !opts.ownNetwork {
 		logger.Printf("init: %s", networkWords)
+		return opts, false
+	}
+	if opts.publicEgress.IsValid() && opts.network == nil {
+		logger.Printf("init: %s", egress.PublicEgressWords)
 		return opts, false
 	}
 	// The proxy runs as ProxyUser so its programs' user can't signal it: a user who is that uid, or in that group, could.

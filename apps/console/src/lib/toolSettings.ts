@@ -75,13 +75,22 @@ export function toolGates(raw: unknown): ToolGate[] {
   return ((raw ?? []) as ToolGate[]).map(({ name, permission, default_permission, permissions, ask_needs }) => ({ name, permission, default_permission, permissions, ...(ask_needs === "password" ? { ask_needs } : {}) }));
 }
 
-const PROVIDER: Record<string, string> = { auto: "auto", native: "native", kernel: "kernel fetch", "exa-keyless": "Exa keyless", parallel: "Parallel" };
-/** The browser's own names and help: its providers are another set from search's and fetch's, and two of its ids
+const PROVIDER: Record<string, string> = { auto: "auto", native: "native", kernel: "kernel fetch", "firecrawl-keyless": "Firecrawl keyless", "exa-keyless": "Exa keyless", parallel: "Parallel" };
+/** web_fetch's own help, where its ids mean another thing than search's (tool-plane.ts explainCapability): its auto
+ *  sends no URL to a third party where the server holds a Parallel key, and keyless Firecrawl sends each URL it reads.
+ *  The browser's own names and help: its providers are another set from search's and fetch's, and two of its ids
  *  ("auto", "kernel") mean other things there. The ids and the auto rule are the server's: packages/serve/src/tool-plane.ts
  *  PROVIDERS.browser (auto, browserbase, kernel, chrome) and browserBy (auto is Browserbase where its keys are set or
  *  saved, else Kernel where its key is, else unavailable; chrome is not set up on any server yet); the keys are
  *  tool-keys.ts' browserbase and kernel rows. */
 const BY_TOOL: Record<string, { label: Record<string, string>; help: Record<string, string> }> = {
+  web_fetch: {
+    label: {},
+    help: {
+      auto: "This server's own fetch where it holds a Parallel key; else keyless Firecrawl, which is sent each URL read.",
+      "firecrawl-keyless": "Firecrawl's keyless fetch: no key, a third party, sent each URL read (never a private or local one). This server's own fetch is behind it.",
+    },
+  },
   browser: {
     label: { auto: "Auto (Browserbase where its key is saved, else Kernel)", browserbase: "Browserbase", kernel: "Kernel", chrome: "Local Chrome" },
     help: {
@@ -97,8 +106,9 @@ const BY_TOOL: Record<string, { label: Record<string, string>; help: Record<stri
 export const providerLabel = (provider: string, tool?: string) => (tool && BY_TOOL[tool]?.label[provider]) ?? PROVIDER[provider] ?? provider;
 
 const HELP: Record<string, string> = {
-  auto: "The harness's own search, or the model provider's hosted one; else Parallel where this server holds its key; else keyless Exa.",
+  auto: "Parallel where this server holds its key; else keyless Firecrawl, with keyless Exa behind it. The harness's own search, or the model provider's hosted one, only as native.",
   native: "The harness's own search, or the model provider's hosted one, never a third party: unavailable where there is none.",
+  "firecrawl-keyless": "Firecrawl's keyless search: no key, a third party, with keyless Exa behind it.",
   "exa-keyless": "Exa's keyless search: no key, a third party.",
   parallel: "Parallel: needs the Parallel key.",
   kernel: "This server's own fetch, guarded against private addresses.",
@@ -126,6 +136,21 @@ function withField<K extends "provider" | "permission">(settings: ToolSettings, 
  *  layer sets none: the built-in default for the server's, the server's for an agent's), or undefined, is no setting: the
  *  row takes its default again. Never changes `settings`. */
 export const withProvider = (settings: ToolSettings, tool: string, provider: ToolSetting["provider"], fallback: string): ToolSettings => withField(settings, tool, "provider", provider, fallback);
+
+/** The web tools an agent's own Jev switch is on: `jev: "off"` on either turns Jev off for both. */
+export const JEV_TOOLS = ["web_search", "web_fetch"] as const;
+/** Whether an agent's own `settings` leave Jev on for its web tools: neither carries `jev: "off"`. */
+export const jevOn = (settings: ToolSettings): boolean => !JEV_TOOLS.some((name) => settings[name]?.jev === "off");
+/** `settings` with the agent's Jev switch `on`: off writes `jev: "off"` on web_search; on takes `jev` off both web tools, a
+ *  tool left with no setting gone. Every other key and field is kept. Never changes `settings`. */
+export function withJev(settings: ToolSettings, on: boolean): ToolSettings {
+  if (!on) return { ...settings, web_search: { ...settings.web_search, jev: "off" } };
+  return Object.fromEntries(Object.entries(settings).flatMap(([name, setting]): [string, ToolSetting][] => {
+    if (!(JEV_TOOLS as readonly string[]).includes(name) || setting.jev === undefined) return [[name, setting]];
+    const { jev: _off, ...kept } = setting;
+    return Object.keys(kept).length ? [[name, kept]] : [];
+  }));
+}
 
 /** `settings` with `tool`'s permission set to `permission`, its provider kept. One equal to `fallback` (the owner's default
  *  for the server's, the server's for an agent's), or undefined, is no setting. Never changes `settings`. */

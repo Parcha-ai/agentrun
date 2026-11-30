@@ -48,7 +48,7 @@ async function fixture(t) {
   await write('scripts/machine-path.mjs', machinePathRule);
   await write('package.json', JSON.stringify({ name: 'fixture', private: true }));
   await write('package-lock.json', JSON.stringify({ lockfileVersion: 3, packages: {
-    '': {}, 'packages/dsl': {}, 'packages/jev': {}, 'packages/pi-browser': {}, 'packages/serve': {}, 'packages/decisions': {}, 'packages/computer': {}, 'packages/client': {}, 'packages/run-adapters': {}, 'packages/run-adapters-claude-agent': {}, 'packages/run-adapters-codex': {}, 'packages/run-adapters-acp': {}, 'packages/agentrun': {},
+    '': {}, 'packages/dsl': {}, 'packages/jev': {}, 'packages/pi-browser': {}, 'packages/import': {}, 'packages/web': {}, 'packages/serve': {}, 'packages/decisions': {}, 'packages/computer': {}, 'packages/client': {}, 'packages/run-adapters': {}, 'packages/run-adapters-claude-agent': {}, 'packages/run-adapters-codex': {}, 'packages/run-adapters-acp': {}, 'packages/agentrun': {},
   } }));
   await write('docs/guide.md', '# Public fixture\n');
   await write('packages/dsl/schema/workflow.schema.json', '{}\n');
@@ -104,6 +104,18 @@ test('a *.local.* file is excluded and a source file named local.ts is archived'
   assert.ok(receipt.exclusions.includes('*.local.*'));
 });
 
+test('a .parcha/ directory anywhere in the tree is left out, and its extensionless files do not stop the export', async t => {
+  const f = await fixture(t);
+  // A session hook on a developer machine writes .parcha/checkpoint-counter in whatever directory a command runs from.
+  const excluded = ['apps/console/.parcha/checkpoint-counter', 'packages/serve/.parcha/checkpoint-counter', 'docs/.parcha/state.json'];
+  for (const path of excluded) await f.write(path, '7\n');
+  await f.write('packages/dsl/src/parcha.mjs', 'export const name = 1;\n');
+  await f.run();
+  const listing = await f.listing();
+  for (const path of excluded) assert.ok(!listing.includes(`agentrun-dsl-source/${path}`), `${path} is excluded`);
+  assert.ok(listing.includes('agentrun-dsl-source/packages/dsl/src/parcha.mjs'), 'a source file named parcha is archived');
+});
+
 test('a review file (*.review.*) is excluded and source named review is archived', async t => {
   const f = await fixture(t);
   // A review file is a file named `<name>.review.<ext>`, like the author's `<n>.review.json` beside each candidate; it and the
@@ -151,7 +163,7 @@ test('the removed website output flag is rejected before writing artifacts', asy
 
 test('root and package license notices are scanned and retained byte-for-byte', async t => {
   const f = await fixture(t);
-  const notices = ['LICENSE', 'NOTICE'].flatMap(name => [name, ...['dsl', 'jev', 'serve', 'run-adapters-acp'].map(pkg => `packages/${pkg}/${name}`)]);
+  const notices = ['LICENSE', 'NOTICE'].flatMap(name => [name, ...['dsl', 'jev', 'import', 'web', 'serve', 'run-adapters-acp'].map(pkg => `packages/${pkg}/${name}`)]);
   for (const path of notices) await f.write(path, `Notice fixture: ${path}\n`);
   await f.run();
   for (const path of notices) {
@@ -313,6 +325,29 @@ test('the computer image recipe (the root helper, its Dockerfile and its two bui
   await assert.rejects(f.run(), /Unreviewed source-export file type: packages\/computer\/box\/agentrun-other/);
 });
 
+test('the media image recipe (packages/computer/media/Dockerfile) is archived and scanned as text; another file there still stops the export', async t => {
+  const f = await fixture(t);
+  await f.write('packages/computer/media/Dockerfile', '# fixture\n');
+  await f.run();
+  const receipt = JSON.parse(await readFile(join(f.root, '.release/source-export-receipt.json'), 'utf8'));
+  assert.ok((await f.listing()).includes('agentrun-dsl-source/packages/computer/media/Dockerfile\n'));
+  assert.equal(receipt.files.find(file => file.path === 'packages/computer/media/Dockerfile')?.kind, 'text');
+  await f.write('packages/computer/media/Containerfile', '# fixture\n');
+  await assert.rejects(f.run(), /Unreviewed source-export file type: packages\/computer\/media\/Containerfile/);
+});
+
+test('the documents image recipe (packages/computer/documents: its Dockerfile and documents.sh) is archived and scanned as text', async t => {
+  const f = await fixture(t);
+  await f.write('packages/computer/documents/Dockerfile', '# fixture\n');
+  await f.write('packages/computer/documents/documents.sh', '#!/bin/sh\n');
+  await f.run();
+  const receipt = JSON.parse(await readFile(join(f.root, '.release/source-export-receipt.json'), 'utf8'));
+  for (const path of ['packages/computer/documents/Dockerfile', 'packages/computer/documents/documents.sh']) {
+    assert.ok((await f.listing()).includes(`agentrun-dsl-source/${path}\n`), path);
+    assert.equal(receipt.files.find(file => file.path === path)?.kind, 'text', path);
+  }
+});
+
 test('inventory generation works without build output and does not produce an archive', async t => {
   const f = await fixture(t);
   await f.run('--inventory-only');
@@ -325,7 +360,7 @@ test('inventory generation works without build output and does not produce an ar
 
 test('the dependency inventory follows the runtime graph only: a lock that changes a dev-only entry gives the same bytes, a runtime dependency changes them', async t => {
   const f = await fixture(t);
-  const workspaces = Object.fromEntries(['dsl', 'jev', 'pi-browser', 'serve', 'decisions', 'computer', 'client', 'run-adapters', 'run-adapters-claude-agent', 'run-adapters-codex', 'run-adapters-acp', 'agentrun'].map(name => [`packages/${name}`, {}]));
+  const workspaces = Object.fromEntries(['dsl', 'jev', 'pi-browser', 'import', 'web', 'serve', 'decisions', 'computer', 'client', 'run-adapters', 'run-adapters-claude-agent', 'run-adapters-codex', 'run-adapters-acp', 'agentrun'].map(name => [`packages/${name}`, {}]));
   const lock = ({ dev, runtime } = {}) => JSON.stringify({ lockfileVersion: 3, packages: {
     '': dev ? { devDependencies: { 'dev-tool': dev } } : {},
     ...workspaces,
@@ -347,7 +382,7 @@ test('the dependency inventory follows the runtime graph only: a lock that chang
 
 test('the ACP harness package is an inventory root: its runtime dependency ships in the source archive and is listed for it', async t => {
   const f = await fixture(t);
-  const workspaces = Object.fromEntries(['dsl', 'jev', 'pi-browser', 'serve', 'decisions', 'computer', 'client', 'run-adapters', 'run-adapters-claude-agent', 'run-adapters-codex', 'run-adapters-acp', 'agentrun'].map(name => [`packages/${name}`, {}]));
+  const workspaces = Object.fromEntries(['dsl', 'jev', 'pi-browser', 'import', 'web', 'serve', 'decisions', 'computer', 'client', 'run-adapters', 'run-adapters-claude-agent', 'run-adapters-codex', 'run-adapters-acp', 'agentrun'].map(name => [`packages/${name}`, {}]));
   await f.write('package-lock.json', JSON.stringify({ lockfileVersion: 3, packages: {
     '': {},
     ...workspaces,
@@ -364,7 +399,7 @@ test('the ACP harness package is an inventory root: its runtime dependency ships
 // version is read as its manifest says again (UNKNOWN until it is checked), never carried over.
 test('the inventory reads the pinned OpenCode binaries as MIT, flags nothing for them, and reads a bumped one as its manifest says', async t => {
   const f = await fixture(t);
-  const workspaces = Object.fromEntries(['dsl', 'jev', 'pi-browser', 'serve', 'decisions', 'computer', 'client', 'run-adapters', 'run-adapters-claude-agent', 'run-adapters-codex', 'run-adapters-acp', 'agentrun'].map(name => [`packages/${name}`, {}]));
+  const workspaces = Object.fromEntries(['dsl', 'jev', 'pi-browser', 'import', 'web', 'serve', 'decisions', 'computer', 'client', 'run-adapters', 'run-adapters-claude-agent', 'run-adapters-codex', 'run-adapters-acp', 'agentrun'].map(name => [`packages/${name}`, {}]));
   const lock = version => JSON.stringify({ lockfileVersion: 3, packages: {
     '': {},
     ...workspaces,
@@ -391,7 +426,7 @@ test('the inventory reads the pinned OpenCode binaries as MIT, flags nothing for
 // package names the host it runs in as an optional peer, which the inventory keeps.
 const optionalPeerLock = ({ requiredBy } = {}) => JSON.stringify({ lockfileVersion: 3, packages: {
   '': { devDependencies: { 'test-runner': '1.0.0', 'host-agent': '1.0.0' } },
-  ...Object.fromEntries(['dsl', 'jev', 'pi-browser', 'serve', 'decisions', 'computer', 'client', 'run-adapters', 'run-adapters-claude-agent', 'run-adapters-codex', 'run-adapters-acp', 'agentrun'].map(name => [`packages/${name}`, {}])),
+  ...Object.fromEntries(['dsl', 'jev', 'pi-browser', 'import', 'web', 'serve', 'decisions', 'computer', 'client', 'run-adapters', 'run-adapters-claude-agent', 'run-adapters-codex', 'run-adapters-acp', 'agentrun'].map(name => [`packages/${name}`, {}])),
   'packages/serve': { dependencies: { 'auth-lib': '1.0.0' } },
   'packages/pi-browser': { peerDependencies: { 'host-agent': '*', 'absent-host': '*' }, peerDependenciesMeta: { 'host-agent': { optional: true }, 'absent-host': { optional: true } } },
   'node_modules/host-agent': { version: '1.0.0', license: 'MIT', dev: true },
@@ -453,31 +488,60 @@ test('the scan stays linear on a long line of host characters and still finds an
   assert.ok(receipt.findings.some(finding => finding.path === 'docs/host.md' && finding.rule === 'internal_domain'));
 });
 
-test('a Northflank docs URL in the provider scorecard is a reviewed citation; the domain anywhere else still blocks', async t => {
+test('Northflank\'s public API host, docs and pricing are reviewed in the Northflank provider\'s own files; any other form, or any other file, still blocks', async t => {
   const f = await fixture(t);
   // Built from parts so this file carries none of the internal domains it tests.
   const northflank = ['northflank', 'com'].join('.');
+  const codeRun = ['code', 'run'].join('.');
+  const tsNet = ['ts', 'net'].join('.');
   const scorecard = 'packages/computer/SCORECARD.md';
-  await f.write(scorecard, `exec ([execute command](https://${northflank}/docs/v1/api/execute-command.md)), sandboxes ([cloud](https://${northflank}/docs/v1/application/sandboxes))\n`);
-  await f.run();
-  const passed = JSON.parse(await readFile(join(f.root, '.release/source-export-receipt.json'), 'utf8'));
-  assert.deepEqual(passed.findings, []);
-  assert.deepEqual(passed.reviewedFindings.map(finding => [finding.path, finding.rule, finding.reason]), [[scorecard, 'internal_domain', 'public vendor documentation citation']]);
+  const own = [
+    'packages/computer/src/northflank.ts',
+    'packages/computer/src/conformance/northflank.ts',
+    'packages/computer/test/northflank-provider.test.mjs',
+    'packages/computer/test/fake-northflank.mjs',
+    'packages/computer/README.md',
+    scorecard,
+    'packages/computer/PROVIDERS.md',
+  ];
+  const publicUrls = [
+    `the API (https://api.${northflank}/v1, a Bearer token)\n`,
+    `export const DEFAULT_API_URL = "https://api.${northflank}";\n`,
+    `the exec socket (\`wss://api.${northflank}/v1/command-exec/projects/{project}/services/{service}\`)\n`,
+    `[sandboxes](https://${northflank}/docs/v1/application/sandboxes) and [exec](https://${northflank}/docs/v1/api/execute-command.md)\n`,
+    `plans: https://${northflank}/pricing.\n`,
+  ];
+  const receipt = async () => JSON.parse(await readFile(join(f.root, '.release/source-export-receipt.json'), 'utf8'));
+  for (const path of own) {
+    for (const text of publicUrls) {
+      await f.write(path, text);
+      await f.run();
+      const passed = await receipt();
+      assert.deepEqual(passed.findings, [], `${path}: ${text}`);
+      assert.deepEqual(passed.reviewedFindings.map(finding => [finding.path, finding.rule]), [[path, 'internal_domain']], `${path}: ${text}`);
+      await rm(join(f.root, path));
+    }
+  }
   const blocking = [
-    [scorecard, `pricing: https://${northflank}/pricing\n`],
-    [scorecard, `an app URL: https://app.${northflank}/docs/v1/api\n`],
-    [scorecard, `[docs](https://${northflank}/docs/v1/api) and the console at ${northflank}\n`],
-    [scorecard, `a service at build-box.${['code', 'run'].join('.')}\n`],
-    [scorecard, `a box at build-box.example.${['ts', 'net'].join('.')}\n`],
-    ['packages/computer/PROVIDERS.md', `see https://${northflank}/docs/v1/api/execute-command.md\n`],
+    ...own.flatMap(path => [
+      [path, `a service at build-box.${codeRun}\n`],
+      [path, `the console: https://app.${northflank}/t/my-team/project/sandboxes\n`],
+      [path, `the console at app.${northflank}/t/my-team\n`],
+      [path, `[docs](https://${northflank}/docs/v1/api) and the console at ${northflank}\n`],
+      [path, `the API at https://api.${northflank}.example.test/v1\n`],
+      [path, `an api host by plain http: http://api.${northflank}\n`],
+      [path, `the blog: https://${northflank}/blog/sandboxes\n`],
+      [path, `a box at build-box.example.${tsNet}\n`],
+    ]),
+    ['packages/computer/src/e2b.ts', `const API = "https://api.${northflank}";\n`],
+    ['packages/serve/src/computer-keys.ts', `// https://api.${northflank}/v1\n`],
     ['docs/vendors.md', `see https://${northflank}/docs/v1/application/sandboxes\n`],
   ];
   for (const [path, text] of blocking) {
-    await f.write(scorecard, '# Provider scorecard\n');
     await f.write(path, text);
-    await assert.rejects(f.run(), /Source export blocked/, text);
-    const blocked = JSON.parse(await readFile(join(f.root, '.release/source-export-receipt.json'), 'utf8'));
-    assert.deepEqual(blocked.findings.map(finding => [finding.path, finding.rule]), [[path, 'internal_domain']], text);
+    await assert.rejects(f.run(), /Source export blocked/, `${path}: ${text}`);
+    const blocked = await receipt();
+    assert.deepEqual([...new Set(blocked.findings.map(finding => `${finding.path} ${finding.rule}`))], [`${path} internal_domain`], `${path}: ${text}`);
     await rm(join(f.root, path));
   }
 });

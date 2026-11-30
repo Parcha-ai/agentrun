@@ -6,7 +6,7 @@ import { join } from "node:path";
 import { test } from "node:test";
 import { capabilities, ERROR_STATUS } from "../dist/index.js";
 import { thinkingLevel } from "../dist/model.js";
-import { agent, answerFlow, client, flowAgent, scratch, serve, startServe, withEnv } from "./support.mjs";
+import { agent, answerFlow, client, flowAgent, follow, scratch, serve, startRun, startServe, withEnv } from "./support.mjs";
 
 test("capabilities answer without a credential and say what this server offers: local, no quotes, no home moves, uploads up to their limits", async (t) => {
   withEnv(t, {}, ["TYPESAFE_API_KEY", "OPENROUTER_API_KEY", "AGENT_MODEL_BASE_URL", "AGENT_MODEL_API_KEY", "PARALLEL_API_KEY"]);
@@ -26,7 +26,7 @@ test("capabilities answer without a credential and say what this server offers: 
   assert.equal(body.features.timeline.live_workflow_rows, false);
   assert.equal(body.features.tool_permissions, true, "a tool setting carries a permission, which the tool gate holds every call to");
   const keyed = ["BROWSERBASE_API_KEY", "BROWSERBASE_PROJECT_ID"].filter((name) => !process.env[name]).length === 0 || !!process.env.KERNEL_API_KEY;
-  assert.deepEqual(body.tools.map((t) => [t.name, t.available, t.nodes, t.calls]), [["read", true, true, false], ["write", true, true, false], ["edit", true, true, false], ["bash", false, false, false], ["bash_background", false, false, false], ["bash_output", false, false, false], ["bash_input", false, false, false], ["bash_signal", false, false, false], ["bash_list", false, false, false], ["ask_person", true, false, false], ["web_fetch", true, true, true], ["web_search", true, true, true], ["email_search", true, false, false], ["email_read", true, false, false], ["email_draft", true, false, false], ["email_send", true, false, false], ["email_file", true, false, false], ["calendar_events", true, false, false], ["browser", keyed, false, false], ["subagent", true, false, false], ["pdf_pages", true, false, true], ["llm", true, false, true], ["tools_search", true, false, false], ["tools_call", true, false, false], ["codemode", true, false, false]], "the table, in order: what a revision may name, what a workflow's model node may, and what its call node may run; bash and the background tools run in no box on a server that has none");
+  assert.deepEqual(body.tools.map((t) => [t.name, t.available, t.nodes, t.calls]), [["read", true, true, false], ["write", true, true, false], ["edit", true, true, false], ["bash", false, false, false], ["bash_background", false, false, false], ["bash_output", false, false, false], ["bash_input", false, false, false], ["bash_signal", false, false, false], ["bash_list", false, false, false], ["ask_person", true, false, false], ["web_fetch", true, true, true], ["web_search", true, true, true], ["web_save", true, false, false], ["email_search", true, false, false], ["email_read", true, false, false], ["email_draft", true, false, false], ["email_send", true, false, false], ["email_file", true, false, false], ["calendar_events", true, false, false], ["browser", keyed, false, false], ["subagent", true, false, false], ["pdf_pages", true, false, true], ["llm", true, false, true], ["tools_search", true, false, false], ["tools_call", true, false, false], ["codemode", true, false, false]], "the table, in order: what a revision may name, what a workflow's model node may, and what its call node may run; bash and the background tools run in no box on a server that has none");
   assert.ok(body.tools.every((t) => typeof t.summary === "string" && t.summary));
   // The browser runs on either vendor's keys, which no one list of variables says: its reason names both (tool-plane.ts).
   assert.match(body.tools.find((t) => t.name === "browser").reason ?? "", keyed ? /^$/ : /BROWSERBASE_API_KEY and BROWSERBASE_PROJECT_ID.*KERNEL_API_KEY/, "what browser lacks here, by name");
@@ -54,7 +54,7 @@ test("without a default model a revision that names none is refused before it st
   assert.equal(refused.status, 409);
   assert.equal(refused.body.error.code, "agent_not_runnable");
   // A server that signs in with ChatGPT says so too: pi runs on the plan.
-  assert.match(refused.body.error.message, /No model yet: add a model key in Settings → Model keys, or set OPENROUTER_API_KEY, ANTHROPIC_API_KEY, OPENAI_API_KEY or PARTICLE_API_KEY where AgentRun starts; or sign in with ChatGPT \(Settings → Model keys\) to run it on your ChatGPT plan\./);
+  assert.match(refused.body.error.message, /No model yet: start Ollama and pull a model with tools, or add a model key in Settings → Model keys, or set OPENROUTER_API_KEY, ANTHROPIC_API_KEY, OPENAI_API_KEY or PARTICLE_API_KEY where AgentRun starts; or sign in with ChatGPT \(Settings → Model keys\) to run it on your ChatGPT plan\./);
   assert.doesNotMatch(refused.body.error.message, /--faux|AGENT_MODEL/, "a person's words: no operator flags");
   assert.equal((await api("POST", "/agents", agent("keyless", { model: "openai/gpt-6.1-sol" }))).status, 201);
   const keyless = await api("POST", "/agents/keyless/runs", { input: { content: "hi" } });
@@ -264,24 +264,61 @@ test("the error envelope: each code with its one status, 405 with Allow, 404 out
   check(await api("GET", "/agents?limit=0"), "bad_request");
 });
 
-test("quotes, declared off, answer 501 unsupported_here naming it, before any lookup; the contract's routes this server does not serve are 404 and declared off", async (t) => {
+test("quotes, declared off, answer 501 unsupported_here naming it, before any lookup", async (t) => {
   const { api, baseUrl } = await serve(t);
   const caps = (await client(baseUrl)("GET", "/capabilities")).body;
   assert.equal(caps.features.quotes, false, "quotes are declared off");
   const quote = await api("POST", "/quotes", { agent_id: "x" });
   assert.equal(quote.status, 501);
   assert.deepEqual([quote.body.error.code, quote.body.error.capability], ["unsupported_here", "quotes"]);
-  const gone = [
-    ["runs.kill", "POST", "/runs/x/kill", {}],
-    ["home.export", "GET", "/agents/x/home", undefined, { accept: "application/json" }],
-    ["home.import", "PUT", "/agents/x/home", {}],
+});
+
+// The contract's packed home (exportHome, importHome) and a run's kill (killRun): declared off, and each answered as the
+// contract answers a feature a backend does not offer, 501 unsupported_here naming its capability. Before any lookup: an
+// agent or run that is here, one that is not, and a purged one get the same answer, so the route tells nothing of which ids
+// exist. The token is checked first, as on every route.
+const NOT_OFFERED = {
+  "home.export": "This server packs no home: an agent's home is read file by file, with GET /agents/{id}/home/files.",
+  "home.import": "This server takes no packed home: an agent's home is written file by file, with PUT /agents/{id}/home/files/{path}.",
+  "runs.kill": "This server does not kill and restart a run: POST /runs/{id}/stop ends its turn, and POST /runs/{id}/cancel ends the run.",
+};
+
+test("the contract's packed home and a run's kill, declared off, answer 501 unsupported_here naming the capability in its words, for an agent or run here, a missing one and a purged one alike; 401 without the token", async (t) => {
+  const { api, baseUrl } = await serve(t);
+  const { run_id: here } = await startRun(api, "keeper", "hi");
+  const { run_id: purged } = await startRun(api, "gone", "hi");
+  await follow(api, purged, ["completed", "failed", "cancelled"]);
+  const purge = await api("DELETE", `/runs/${purged}`);
+  assert.ok(purge.status < 300, JSON.stringify(purge.body));
+  assert.equal((await api("POST", "/agents/gone/archive")).status, 200);
+  const drop = await api("DELETE", "/agents/gone");
+  assert.ok(drop.status < 300, JSON.stringify(drop.body));
+  assert.deepEqual([(await api("GET", `/runs/${purged}`)).status >= 400, (await api("GET", "/agents/gone")).status >= 400], [true, true], "the purged run and the deleted agent are no longer served");
+  const asked = [
+    ["home.export", "GET", (agent) => `/agents/${agent}/home`, undefined, { accept: "application/json" }],
+    ["home.export", "GET", (agent) => `/agents/${agent}/home`, undefined, { accept: "application/vnd.agentrun.home+tar" }],
+    ["home.import", "PUT", (agent) => `/agents/${agent}/home`, {}],
+    ["home.import", "PUT", (agent) => `/agents/${agent}/home?check=1`, {}],
+    ["runs.kill", "POST", (run) => `/runs/${run}/kill`, {}],
   ];
-  for (const [capability, method, path, body, headers] of gone) {
-    const [group, name] = capability.split(".");
-    assert.equal(caps.features[group][name], false, `${capability} is declared off`);
-    const res = await api(method, path, body, headers);
-    assert.deepEqual([res.status, res.body.error.code], [404, "not_found"], `${method} ${path}`);
+  for (const [capability, method, path, body, headers] of asked) {
+    const ids = capability === "runs.kill" ? [here, "run_nobody", purged, "not an id"] : ["keeper", "nobody", "gone", "not an id"];
+    const answers = [];
+    for (const id of ids) {
+      const res = await api(method, path(encodeURIComponent(id)), body, headers);
+      assert.equal(res.status, 501, `${method} ${path(id)}: ${JSON.stringify(res.body)}`);
+      const { request_id: _, ...error } = res.body.error;
+      assert.deepEqual(error, { code: "unsupported_here", message: NOT_OFFERED[capability], retryable: false, capability }, `${method} ${path(id)}`);
+      answers.push(JSON.stringify(error));
+    }
+    assert.equal(new Set(answers).size, 1, `${method}: the same answer whatever the id`);
+    const anon = await client(baseUrl)(method, path(capability === "runs.kill" ? here : "keeper"), body);
+    assert.deepEqual([anon.status, anon.body.error.code], [401, "unauthenticated"], `${method} without the token`);
   }
+  const caps = (await client(baseUrl)("GET", "/capabilities")).body;
+  assert.deepEqual([caps.features.home.export, caps.features.home.import, caps.features.runs.kill], [false, false, false], "still declared off");
+  assert.equal((await api("GET", "/agents/keeper")).status, 200, "the agent is still here");
+  assert.equal((await api("GET", `/runs/${here}`)).status, 200, "and its run");
 });
 
 test("a run's input is checked against the default schema {content: string} before anything starts, and an agent's tools against what is bound when it is saved", async (t) => {
@@ -292,7 +329,7 @@ test("a run's input is checked against the default schema {content: string} befo
   assert.deepEqual(noContent.body.error.fields.map((f) => [f.field, f.reason]), [["input.content", "missing"]]);
   const quote = await api("POST", "/agents/plain/runs", { input: { content: "x" }, quote_id: "q" });
   assert.deepEqual([quote.status, quote.body.error.capability], [501, "quotes"]);
-  const unbound = await api("POST", "/agents", agent("shell", { tools: ["read", "bash"] }));
+  const unbound = await api("POST", "/agents", agent("shell", { tools: ["read", "bash"], place: { mode: "runner" } }));
   assert.deepEqual([unbound.status, unbound.body.error.fields.map((f) => f.field)], [422, ["definition.tools[1]"]]);
   assert.deepEqual((await api("GET", "/agents/plain/runs")).body, { runs: [], next_cursor: null });
 });
@@ -305,11 +342,10 @@ test("a thinking level is one of the levels, exactly; never off", () => {
 test("a tool's missing variables are named, never their values", async () => {
   const { toolsView, TOOLS } = await import("../dist/tools.js");
   assert.ok(Object.isFrozen(TOOLS));
-  assert.deepEqual(toolsView({}).map((t) => [t.name, t.missing]), [["read", undefined], ["write", undefined], ["edit", undefined], ["bash", undefined], ["bash_background", undefined], ["bash_output", undefined], ["bash_input", undefined], ["bash_signal", undefined], ["bash_list", undefined], ["ask_person", undefined], ["web_fetch", undefined], ["web_search", undefined], ["email_search", undefined], ["email_read", undefined], ["email_draft", undefined], ["email_send", undefined], ["email_file", undefined], ["calendar_events", undefined], ["browser", undefined], ["subagent", undefined], ["pdf_pages", undefined], ["llm", undefined], ["tools_search", undefined], ["tools_call", undefined], ["codemode", undefined]]);
-  // web_search needs no key: Codex's own search; claude-agent on auto and pi with no model named, Exa's keyless search
-  // (Claude's own search is an explicit pick); Parallel picked
-  // without its key, missing.
-  assert.deepEqual(toolsView({}).find((t) => t.name === "web_search").resolves, { pi: "exa-keyless", "claude-agent": "exa-keyless", codex: "native", opencode: "exa-keyless" });
+  assert.deepEqual(toolsView({}).map((t) => [t.name, t.missing]), [["read", undefined], ["write", undefined], ["edit", undefined], ["bash", undefined], ["bash_background", undefined], ["bash_output", undefined], ["bash_input", undefined], ["bash_signal", undefined], ["bash_list", undefined], ["ask_person", undefined], ["web_fetch", undefined], ["web_search", undefined], ["web_save", undefined], ["email_search", undefined], ["email_read", undefined], ["email_draft", undefined], ["email_send", undefined], ["email_file", undefined], ["calendar_events", undefined], ["browser", undefined], ["subagent", undefined], ["pdf_pages", undefined], ["llm", undefined], ["tools_search", undefined], ["tools_call", undefined], ["codemode", undefined]]);
+  // web_search needs no key: on auto every harness searches keylessly (a harness's own search is an explicit pick);
+  // Parallel picked without its key, missing.
+  assert.deepEqual(toolsView({}).find((t) => t.name === "web_search").resolves, { pi: "firecrawl-keyless", "claude-agent": "firecrawl-keyless", codex: "firecrawl-keyless", opencode: "firecrawl-keyless" });
   assert.deepEqual(toolsView({}, { web_search: { provider: "parallel" } }).filter((t) => t.resolves && t.name !== "browser").map((t) => [t.name, t.available, t.missing]), [["web_fetch", true, undefined], ["web_search", false, ["PARALLEL_API_KEY"]]]);
   // An unavailable tool always says why: a provider pick's own words, or the variables it needs.
   const off = toolsView({}, { web_search: { provider: "off" } }).find((t) => t.name === "web_search");

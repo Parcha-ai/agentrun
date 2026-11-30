@@ -28,12 +28,14 @@ const V1 = { version: "0.1.0", triggers: [NEW_PR(), SCHEDULE("daily", "0 9 * * *
 /** digest 0.2.0: the feed trigger's input changed, the daily schedule dropped, a weekly one added. */
 const V2 = { version: "0.2.0", instructions: "Write a short piece about ${parameters.topic}.", triggers: [NEW_PR("Say who opened it, and what it changes."), SCHEDULE("weekly", "0 9 * * 1")] };
 
-const manifest = ({ name = "digest", version, instructions = "Write about ${parameters.topic}.", triggers = [] }) => `---
+// Each names its tools (none, `tools: []`), unless `tools` is null: a package that names none is given Docker's box, and
+// where these servers have none (AGENTRUN_BOXES=none, the runner with no shell) its apply is refused.
+const manifest = ({ name = "digest", version, instructions = "Write about ${parameters.topic}.", triggers = [], tools = [] }) => `---
 name: ${name}
 version: ${version}
 description: Writes about a topic and watches a repository.
 budget: { per_run_usd: 0.25 }
-parameters:
+${tools ? `tools: [${tools.join(", ")}]\n` : ""}parameters:
   topic: { type: string, description: "the topic" }
   owner: { type: string, required: false, default: acme, description: "the repository's owner" }
   repo: { type: string, required: false, default: web, description: "the repository" }
@@ -61,6 +63,7 @@ const KEYED = `---
 name: keyed
 version: 1.0.0
 description: Calls a service with the owner's token.
+tools: []
 parameters:
   api_token: { type: string, description: "the service's token" }
 ---
@@ -71,6 +74,7 @@ const shaped = (v1) => `---
 name: shaped
 version: ${v1 ? "1.0.0" : "2.0.0"}
 description: Answers about a project.
+tools: []
 ${v1 ? `inputs:
   project: { type: string, description: "the project" }
 budget: { per_run_usd: 0.40 }
@@ -80,10 +84,10 @@ Answer about the project.
 `;
 
 /** A templates folder holding digest at `digest`, the plain package `other`, keyed, shaped (1.0.0, or 2.0.0 with `v1`
- *  false), bare, and each of `extra` (its name, its agent.md). */
+ *  false), bare, unnamed (other's, naming no tools), and each of `extra` (its name, its agent.md). */
 async function templates(t, digest, { v1 = true, extra = {} } = {}) {
   const root = join(await scratch(t), "templates");
-  for (const [name, text] of [["digest", manifest(digest)], ["other", manifest({ name: "other", version: "1.0.0" })], ["keyed", KEYED], ["shaped", shaped(v1)], ["bare", BARE], ...Object.entries(extra)]) {
+  for (const [name, text] of [["digest", manifest(digest)], ["other", manifest({ name: "other", version: "1.0.0" })], ["keyed", KEYED], ["shaped", shaped(v1)], ["bare", BARE], ["unnamed", manifest({ name: "unnamed", version: "1.0.0", tools: null })], ...Object.entries(extra)]) {
     mkdirSync(join(root, name), { recursive: true });
     writeFileSync(join(root, name, "agent.md"), text);
   }
@@ -147,10 +151,13 @@ test("an apply with agent_id writes a new revision of that agent: the same id, i
   assert.equal(run.status, 202, JSON.stringify(run.body));
   assert.equal((await api("GET", `/agents/${first.agent_id}`)).body.revisions, 1);
 
+  assert.equal(first.revision_version, 1, "a fresh apply names the revision it wrote: the agent's first");
   const again = await updated(api, "digest", { parameters: { topic: "dogs" }, agent_id: first.agent_id }, "an apply with agent_id updates that agent in place");
   assert.equal(again.agent_id, first.agent_id, "the same agent");
   const read = (await api("GET", `/agents/${first.agent_id}`)).body;
   assert.equal(read.revisions, 2, "a new revision of it");
+  assert.equal(again.revision_version, read.definition.version, "the update names the revision it wrote, the agent's current one");
+  assert.equal(again.revision_version, 2);
   assert.match(read.definition.instructions, /dogs/, "the new revision is the package with the new parameters");
   assert.equal(read.template?.id, "digest");
   assert.deepEqual((await api("GET", "/agents")).body.agents.map((one) => one.agent_id), [first.agent_id], "no second agent");
@@ -210,7 +217,7 @@ test("an update reconciles triggers by name: the same name changed in place (a f
   assert.equal(after["new-pr"].id, before["new-pr"].id, "new-pr is the same trigger, changed in place");
   assert.equal(after["new-pr"].target.input.content, "Say who opened it, and what it changes.", "new-pr has 0.2.0's input");
   assert.equal((await second.api("GET", `/triggers/${before.daily.id}`)).status, 404, "daily is gone");
-  assert.deepEqual(again.trigger_ids, [after["new-pr"].id, after.weekly.id], "the answer lists its triggers in the package's order");
+  assert.deepEqual(again.triggers.map((one) => one.trigger_id), [after["new-pr"].id, after.weekly.id], "the answer lists its triggers in the package's order");
   // Its source unchanged, the update leaves its next poll where it was (never one at once): at that time, its seen items
   // held, the one new pull request fires, and there is no second "watching from now".
   assert.equal(after["new-pr"].next_at, before["new-pr"].next_at, "new-pr's next poll as it was");
@@ -231,6 +238,18 @@ test("an update keeps the agent's learned corrections", { timeout: 60_000 }, asy
   assert.equal((await api("GET", `/agents/${first.agent_id}/learning/corrections`)).body.text, text, "the owner's corrections are kept");
 });
 
+test("each apply answer says what it did to the agent: made (rev 1), updated (rev 2), and an update that changes nothing unchanged at the same rev 2, no revision written", { timeout: 60_000 }, async (t) => {
+  const { api } = await served(t);
+  const first = await applied(api, "digest", { parameters: { topic: "cats" } });
+  assert.deepEqual([first.agent_change, first.revision_version], ["made", 1]);
+  const again = await updated(api, "digest", { parameters: { topic: "dogs" }, agent_id: first.agent_id }, "an update that changes the parameters");
+  assert.deepEqual([again.agent_change, again.revision_version], ["updated", 2]);
+  const same = await updated(api, "digest", { parameters: { topic: "dogs" }, agent_id: first.agent_id }, "the same update again");
+  assert.deepEqual([same.agent_change, same.revision_version], ["unchanged", 2], `nothing to update: ${JSON.stringify(same)}`);
+  const read = (await api("GET", `/agents/${first.agent_id}`)).body;
+  assert.deepEqual([read.revisions, read.definition.version], [2, 2], "no revision written");
+});
+
 test("a fresh apply of a template whose same parameters already made a live agent still makes one, with a warning naming the agent there", { timeout: 60_000 }, async (t) => {
   const { api } = await served(t);
   const first = await applied(api, "digest", { parameters: { topic: "cats" } });
@@ -247,6 +266,25 @@ test("a fresh apply of a template whose same parameters already made a live agen
   const third = await applied(api, "digest", { parameters: { topic: "cats" } });
   const named = third.warnings.filter((w) => w.field === "agent_id").map((w) => [w.message.includes(first.agent_id), w.message.includes(second.agent_id)]);
   assert.deepEqual(named, [[false, true]], "an archived one is not live: only the second is named");
+});
+
+test("a fresh apply's plan names its twins, each live agent the template made with the same parameters, by the apply's own rule; a plan onto an agent names none", { timeout: 60_000 }, async (t) => {
+  const { api } = await served(t);
+  const twins = async (body) => {
+    const answer = await api("POST", "/templates/digest/apply", { ...body, dry_run: true });
+    assert.equal(answer.status, 200, JSON.stringify(answer.body));
+    assert.ok(Array.isArray(answer.body.plan.twins), `the plan lists its twins: ${JSON.stringify(answer.body.plan)}`);
+    return [...answer.body.plan.twins].sort();
+  };
+  assert.deepEqual(await twins({ parameters: { topic: "cats" } }), [], "none made yet");
+  const first = await applied(api, "digest", { parameters: { topic: "cats" } });
+  assert.deepEqual(await twins({ parameters: { topic: "cats" } }), [first.agent_id]);
+  assert.deepEqual(await twins({ parameters: { topic: "dogs" } }), [], "other parameters: none");
+  assert.deepEqual(await twins({ parameters: { topic: "cats" }, agent_id: first.agent_id }), [], "onto an agent: none");
+  const second = await applied(api, "digest", { parameters: { topic: "cats" } });
+  assert.deepEqual(await twins({ parameters: { topic: "cats" } }), [first.agent_id, second.agent_id].sort());
+  assert.equal((await api("POST", `/agents/${first.agent_id}/archive`)).status, 200);
+  assert.deepEqual(await twins({ parameters: { topic: "cats" } }), [second.agent_id], "an archived one is not live");
 });
 
 test("an apply keeps no parameter in the store, only a keyed digest of them, and the duplicate warning still tells equal parameters from different ones", { timeout: 60_000 }, async (t) => {
@@ -345,6 +383,30 @@ test("an update whose read of the agent went stale before it wrote answers 412 a
   assert.equal((await triggersOf(api, made.agent_id)).daily.target.input.content, "Today's note on cats.", "no trigger changed");
 });
 
+test("an update whose agent was archived and purged after it read it answers 410 purged and writes nothing of the package", { timeout: 90_000 }, async (t) => {
+  const hold = readHold();
+  const { api, data } = await served(t, { templateApplyRead: hold.seam });
+  const made = await applied(api, "digest", { parameters: { topic: "cats" } });
+  const LATE = "zebras-applied-after-the-purge";
+  const update = api("POST", "/templates/digest/apply", { parameters: { topic: LATE }, agent_id: made.agent_id });
+  await Promise.race([hold.reached, update]);
+  assert.equal((await api("POST", `/agents/${made.agent_id}/archive`)).status, 200);
+  const deleted = await api("DELETE", `/agents/${made.agent_id}`);
+  assert.equal(deleted.status, 204, JSON.stringify(deleted.body));
+  hold.release();
+  const refused = await update;
+  assert.deepEqual([refused.status, refused.body.error?.code], [410, "purged"], JSON.stringify(refused.body));
+  // No row of the store holds what the update was given: no revision, description or trigger of it.
+  const db = new DatabaseSync(join(data, "store.sqlite"), { readOnly: true });
+  try {
+    const found = db.prepare("SELECT name FROM sqlite_master WHERE type = 'table' AND name NOT LIKE 'sqlite_%'").all()
+      .flatMap(({ name }) => db.prepare(`SELECT * FROM "${name}"`).all().flatMap((row) => Object.entries(row).filter(([, value]) => String(value instanceof Uint8Array ? Buffer.from(value) : value).includes(LATE)).map(([column]) => `${name}.${column}`)));
+    assert.deepEqual(found, [], "nothing of the update is in the store");
+  } finally {
+    db.close();
+  }
+});
+
 test("a trigger made again for a kind change keeps the owner's off: the package's daily, a schedule the owner turned off, made again as a feed, is off", { timeout: 120_000 }, async (t) => {
   const quiet = await feed(t, { format: "json-list", items: [] });
   const first = await serve(t, { templates: await templates(t, V1), runner: false, feedsAt: () => quiet.url });
@@ -368,7 +430,8 @@ async function fakeDocker(t) {
   const state = join(dir, "state");
   mkdirSync(bin);
   mkdirSync(state);
-  writeFileSync(join(bin, "docker"), `#!/bin/sh\nexec '${process.execPath}' '${new URL("./fixtures/fake-docker.mjs", import.meta.url).pathname}' "$@"\n`, { mode: 0o755 });
+  // Its state is set in its own program: the Docker provider hands docker only the names docker reads.
+  writeFileSync(join(bin, "docker"), `#!/bin/sh\nexport FAKE_DOCKER_STATE='${state}'\nexec '${process.execPath}' '${new URL("./fixtures/fake-docker.mjs", import.meta.url).pathname}' "$@"\n`, { mode: 0o755 });
   withEnv(t, { PATH: `${bin}:${process.env.PATH}`, FAKE_DOCKER_STATE: state, AGENTRUN_BOXES: "docker" }, ["AGENTRUN_DOCKER_IMAGE", "AGENTRUN_BOX_ALLOW"]);
   assert.equal(spawnSync("sh", ["-c", "command -v docker"], { encoding: "utf8" }).stdout.trim(), join(bin, "docker"), "the fake is the docker on PATH");
 }
@@ -377,10 +440,10 @@ test("an update of a package that names no tools keeps the shell tools a fresh a
   await fakeDocker(t);
   const { NEW_AGENT_TOOLS } = await import("../dist/place.js");
   const { api } = await served(t);
-  const made = await applied(api, "other", { parameters: { topic: "cats" } });
+  const made = await applied(api, "unnamed", { parameters: { topic: "cats" } });
   const fresh = (await api("GET", `/agents/${made.agent_id}`)).body.definition;
   assert.deepEqual([fresh.place, fresh.tools], [{ mode: "sandbox", box: "docker" }, [...NEW_AGENT_TOOLS]], "a fresh apply puts the agent in the box, with its shell tools");
-  await updated(api, "other", { parameters: { topic: "dogs" }, agent_id: made.agent_id }, "the same package again");
+  await updated(api, "unnamed", { parameters: { topic: "dogs" }, agent_id: made.agent_id }, "the same package again");
   const after = (await api("GET", `/agents/${made.agent_id}`)).body.definition;
   assert.deepEqual([after.place, after.tools], [fresh.place, fresh.tools], "the update keeps them, as a fresh apply would give them");
   const bare = await applied(api, "bare", {});
@@ -395,6 +458,7 @@ const WATCH = `---
 name: watch
 version: 1.0.0
 description: Watches vendors' status feeds.
+tools: []
 budget: { per_run_usd: 0.25 }
 parameters:
   status_feeds: { type: array, items: { type: string }, required: false, default: [], description: "each vendor's status feed" }
@@ -496,7 +560,7 @@ test("a trigger moved to another agent while an update holds its read of the age
 test("a feed trigger an apply skipped (its feeds left empty) is no trigger of the package's: one the owner then makes by that name outlives the next update", { timeout: 90_000 }, async (t) => {
   const server = await served(t, { templates: await templates(t, V1, { extra: { watch: WATCH } }) });
   const made = await applied(server.api, "watch", {});
-  assert.deepEqual(made.trigger_ids, [], "status, its feeds left empty, was skipped");
+  assert.deepEqual(made.triggers, [], "status, its feeds left empty, was skipped");
   const mine = await server.api("POST", "/triggers", ownerTrigger("status", made.agent_id));
   assert.equal(mine.status, 201, JSON.stringify(mine.body));
   await updated(server.api, "watch", { agent_id: made.agent_id }, "watch again, its feeds still empty");

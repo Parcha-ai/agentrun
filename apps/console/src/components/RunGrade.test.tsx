@@ -21,7 +21,7 @@ const run = (over: Partial<Run> = {}): Run => ({ sha: null, updated_at: "2026-11
   created_at: "2026-11-14T10:00:00Z", ended_at: "2026-11-14T10:00:09Z", result: { final_answer: "6100" }, error: null, cost: { usd: null, basis: "estimate", charge_state: null, cap_usd: null }, archived_at: null, learning: LEARNS, ...over,
 } as Run);
 const read = (graded?: RunGraded): RunLearningRead => ({
-  run: "run-g", state: "dropped", reason: "empty", detail: null, at: "2026-11-14T10:00:09Z", seed: "c1", merged: null, workflows: [], corrections: 0, problems: [], compiled: null, draft_errors: [],
+  run: "run-g", state: "dropped", reason: "empty", detail: null, at: "2026-11-14T10:00:09Z", seed: "c1", seed_failed: null, seed_waited: null, learned_chars: 0, merged: null, workflows: [], corrections: 0, dropped_lines: 0, correction_applies: null, problems: [], compiled: null, draft_errors: [],
   used: { workflows: [] }, ...(graded ? { graded } : {}),
 });
 const answer = (body: GradeBody, feedback: GradeAnswer["feedback"]): GradeAnswer => ({ run_id: "run-g", correct: body.correct, source: "feedback", graded_at: "2026-11-14T10:05:00.000Z", path: "agent", workflow: null, workflow_digest: null, feedback });
@@ -389,6 +389,25 @@ describe("a run's page, the Grade control", () => {
     const t = await open(run(), { grade: async () => { throw new ClientError(422, "invalid_input", "A replay run is never graded: its answer is scored against the run it replays."); } });
     await t.click("Right");
     expect(t.section()!.querySelector('[role="alert"]')?.textContent).toContain("A replay run is never graded");
+    expect(t.button("Right")).toBeTruthy();
+  });
+
+  // One rule for when a grade is refused, the server's: a run whose row has ended can still read `reflecting` while what
+  // it wrote is checked, and the server takes its grade. Only the server knows when it refuses one (409 run_learning).
+  const REFLECTING: Run["learning"] = { detail: null, at: "2026-11-14T10:00:09Z", state: "reflecting", reason: null };
+  const LEARNING_409 = "The run is still learning from its answer: grade it once that ends.";
+
+  it("offers the grade on an ended run that reads reflecting, and sends it", async () => {
+    const t = await open(run({ learning: REFLECTING }));
+    expect(t.section()!.textContent).toContain("Was the answer right?");
+    await t.click("Right");
+    expect(t.sent).toEqual([{ correct: true }]);
+  });
+
+  it("says a 409 run_learning in the server's words and keeps the choice", async () => {
+    const t = await open(run({ poll_after_ms: 1000, learning: REFLECTING }), { grade: async () => { throw new ClientError(409, "run_learning", LEARNING_409); } });
+    await t.click("Right");
+    expect(t.section()!.querySelector('[role="alert"]')?.textContent).toBe(`Your grade wasn't taken: ${LEARNING_409}`);
     expect(t.button("Right")).toBeTruthy();
   });
 

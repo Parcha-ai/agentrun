@@ -3,11 +3,12 @@
 // the machine's sshd (Agent37's WebSocket tunnel) and as the login the host gives (Agent37's root and key). Every error it throws or
 // rejects with is redacted of the login's secrets. The host's own ssh2 package does the protocol; this package names
 // only the slice it uses (Ssh2Module) and imports nothing at load.
-import { createPrivateKey, type KeyObject, randomBytes } from "node:crypto";
+import { createHash, createPrivateKey, type KeyObject, randomBytes } from "node:crypto";
 import { Duplex, PassThrough } from "node:stream";
-import type { HostCall, MachineProcess } from "../host.js";
+import { type HostCall, HostError, type MachineProcess } from "../host.js";
 import { boundOf, redact } from "./process.js";
 import { PID_WRAPPER, pidKill, pidStderr, shellLine } from "./scripts.js";
+import { sshString } from "./ssh-key.js";
 
 /** A readable side of an ssh2 channel, as this provider uses it: piped, or drained. */
 export interface Ssh2Readable {
@@ -40,6 +41,8 @@ export interface Ssh2ConnectConfig {
 	readyTimeout: number;
 	keepaliveInterval: number;
 	keepaliveCountMax: number;
+	/** Given the server's host key (its SSH wire blob), whether to go on: false ends the handshake before any login. */
+	hostVerifier?: (key: Buffer) => boolean;
 }
 
 /** The slice of an ssh2 Client this provider uses. */
@@ -142,7 +145,19 @@ export interface SshLogin {
 	password?: string;
 	/** What no error may carry, beside the key and the password, which never do: a key inside the username (Morph's). */
 	secrets?: readonly string[];
+	/**
+	 * The sshd's host key, as OpenSSH's sha256 fingerprint (SHA256: and unpadded base64): a server with another key ends
+	 * the handshake before the login is sent, and is not tried again. For a login that carries a credential (InstaBox's
+	 * token as the username), which a host posing as the gateway would otherwise read.
+	 */
+	hostKey?: string;
 }
+
+/** OpenSSH's sha256 fingerprint of a host key's wire blob. */
+const fingerprintOf = (key: Buffer): string => `SHA256:${createHash("sha256").update(key).digest("base64").replace(/=+$/, "")}`;
+
+/** A host key pin's form, OpenSSH's sha256 fingerprint: SHA256: and 43 characters of unpadded base64. */
+export const HOST_KEY_PIN = /^SHA256:[A-Za-z0-9+/]{43}$/;
 
 export interface SshExecOptions {
 	/** The host's own ssh2 package, or anything with the same slice. */
@@ -150,23 +165,41 @@ export interface SshExecOptions {
 	/** The login to machine id. */
 	loginOf: (id: string) => SshLogin;
 	tunnelOf: SshTunnelOf;
+	/**
+	 * Until when (ms since the epoch) a login machine id's sshd refuses is tried again, every DENIED_RETRY_MS within the
+	 * call's bound: a key the vendor is still handing its machines (Agent37's, minutes after its registration). Absent,
+	 * or past: a refused login fails at once.
+	 */
+	deniedUntil?: (id: string) => number;
+	/**
+	 * Every login must carry hostKey of HOST_KEY_PIN's form: one without is refused (vendor) before its tunnel opens, so
+	 * its credential never leaves. For a host whose login is itself a credential (InstaBox's token as the username).
+	 */
+	pinned?: boolean;
 }
+
+/** The pause between two logins an sshd refused, while deniedUntil says the key may still reach it. */
+const DENIED_RETRY_MS = 2_000;
 
 /** MachineHost.exec over SSH: argv as the host's login, as channels on one connection per machine, shared by its execs. */
 export class SshExec {
 	readonly #ssh2: Ssh2Module;
 	readonly #loginOf: (id: string) => SshLogin;
 	readonly #tunnelOf: SshTunnelOf;
+	readonly #deniedUntil: ((id: string) => number) | undefined;
+	readonly #pinned: boolean;
 	/**
 	 * The SSH connections to each machine, opening, open, or done and still held, until each ends: one, and a second
 	 * past CHANNELS_PER_CONNECTION channels. A done one takes no new channel; closeAll ends them all.
 	 */
 	readonly #links = new Map<string, Link[]>();
 
-	constructor({ ssh2, loginOf, tunnelOf }: SshExecOptions) {
+	constructor({ ssh2, loginOf, tunnelOf, deniedUntil, pinned = false }: SshExecOptions) {
 		this.#ssh2 = ssh2;
 		this.#loginOf = loginOf;
 		this.#tunnelOf = tunnelOf;
+		this.#deniedUntil = deniedUntil;
+		this.#pinned = pinned;
 	}
 
 	/** Ends every connection to machine id, channels and all: the vendor calls it once the machine is deleted. */
@@ -178,22 +211,27 @@ export class SshExec {
 	 * An SSH session as the host's login over the machine's tunnel, its handshake within ctx. A tunnel that fails to
 	 * open, or closes before the SSH handshake, is opened again after a pause, TUNNEL_TRIES times in all within ctx: an
 	 * instance fresh from its create can refuse the first (seen live once in eight creates, the daemon's upload
-	 * refused). Nothing has run before a handshake, so a retry repeats nothing. A refused key or a handshake past its
-	 * bound is not retried.
+	 * refused). Nothing has run before a handshake, so a retry repeats nothing. A refused key is tried again only while
+	 * deniedUntil says it may still reach the machine; a handshake past its bound is not retried.
 	 */
 	async #ssh(id: string, ctx: HostCall): Promise<Ssh2Client> {
 		const bound = boundOf(ctx.timeoutMs, ctx.signal, `the SSH connection to ${id}`);
 		// Ends the handshake in flight when this call gives up on it (its bound passed, or the caller aborted).
 		const givenUp = new AbortController();
 		try {
-			for (let attempt = 1; ; attempt++) {
+			for (let attempt = 1; ; ) {
+				let pause: number;
 				try {
 					return await Promise.race([this.#handshake(id, ctx.timeoutMs, givenUp.signal), bound.promise]);
 				} catch (error) {
-					const early = error instanceof SshTunnelError || (error as { level?: unknown }).level === "client-socket";
-					if (!early || attempt >= TUNNEL_TRIES) throw error;
+					const level = (error as { level?: unknown }).level;
+					const left = level === "client-authentication" ? (this.#deniedUntil?.(id) ?? 0) - Date.now() : 0;
+					const early = error instanceof SshTunnelError || level === "client-socket";
+					if (left > 0) pause = Math.min(DENIED_RETRY_MS, left);
+					else if (early && attempt < TUNNEL_TRIES) pause = TUNNEL_RETRY_MS * 2 ** (attempt++ - 1);
+					else throw error;
 				}
-				await Promise.race([new Promise((resolve) => setTimeout(resolve, TUNNEL_RETRY_MS * 2 ** (attempt - 1))), bound.promise]);
+				await Promise.race([new Promise((resolve) => setTimeout(resolve, pause)), bound.promise]);
 			}
 		} catch (error) {
 			givenUp.abort();
@@ -204,10 +242,15 @@ export class SshExec {
 	}
 
 	/**
-	 * One tunnel and one SSH handshake over it. On a failure, or once stop aborts before the handshake is done, the
-	 * WebSocket (opening or open), the stream and the client are dropped.
+	 * One tunnel and one SSH handshake over it, the login had first: a pinned exec's login with no pin opens no tunnel.
+	 * On a failure, or once stop aborts before the handshake is done, the WebSocket (opening or open), the stream and the
+	 * client are dropped.
 	 */
 	async #handshake(id: string, timeoutMs: number, stop: AbortSignal): Promise<Ssh2Client> {
+		const { username, privateKey, password, hostKey } = this.#loginOf(id);
+		if (this.#pinned && !(typeof hostKey === "string" && HOST_KEY_PIN.test(hostKey))) {
+			throw new HostError("vendor", `the SSH login to ${id} names no host key (SHA256:...) to pin its sshd by, and this host pins every login: no connection was made`);
+		}
 		const { duplex, opened, host } = this.#tunnelOf(id);
 		const client = new this.#ssh2.Client();
 		const givenUp = () => new SshTunnelError(`the SSH tunnel to ${host} was given up on`);
@@ -222,14 +265,13 @@ export class SshExec {
 			quit(givenUp());
 		};
 		stop.addEventListener("abort", drop, { once: true });
-		const { username, privateKey, password } = this.#loginOf(id);
 		try {
 			await Promise.race([opened, quitted]);
 			await Promise.race([
 				new Promise<void>((resolve, reject) => {
 					client.once("ready", resolve);
 					client.once("error", reject);
-					client.connect({ sock: duplex, username, privateKey, password, readyTimeout: timeoutMs, keepaliveInterval: KEEPALIVE_MS, keepaliveCountMax: KEEPALIVE_COUNT_MAX });
+					client.connect({ sock: duplex, username, privateKey, password, readyTimeout: timeoutMs, keepaliveInterval: KEEPALIVE_MS, keepaliveCountMax: KEEPALIVE_COUNT_MAX, ...(hostKey === undefined ? {} : { hostVerifier: (key: Buffer) => fingerprintOf(key) === hostKey }) });
 				}),
 				quitted,
 			]);
@@ -556,14 +598,6 @@ function fromPkcs8(pem: string): string | undefined {
 	if (key.asymmetricKeyType === "ed25519") return openSshEd25519(key);
 	return undefined;
 }
-
-/** An SSH string (RFC 4251 §5): its uint32 length, then its bytes. */
-const sshString = (bytes: Uint8Array | string): Buffer => {
-	const body = Buffer.from(bytes);
-	const length = Buffer.alloc(4);
-	length.writeUInt32BE(body.length);
-	return Buffer.concat([length, body]);
-};
 
 /**
  * An Ed25519 private key in OpenSSH's own format, unencrypted (openssh-portable PROTOCOL.key; sshkey.c writes it so):

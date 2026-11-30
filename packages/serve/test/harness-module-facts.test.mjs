@@ -111,7 +111,8 @@ test("a module's adapter harness is offered its wire's vendor's models only, nam
   assert.ok(onAnthropic.length > 0 && onAnthropic.every((id) => id.startsWith("anthropic/")), onAnthropic.join(", "));
   const onOpenAI = modelForm.pickerCandidates({ ...openai, ...keys }, "acme-oai");
   assert.ok(onOpenAI.length > 0 && onOpenAI.every((id) => id.startsWith("openai/")), onOpenAI.join(", "));
-  assert.deepEqual(await modelForm.freeCandidates({ ...anthropic, ...keys }, "acme"), [], "an adapter harness runs its wire's vendor's models, never pi's free ones");
+  assert.deepEqual(await modelForm.freeCandidates({ ...anthropic, ...keys }, "acme"), [], "an adapter harness is never offered pi's free models on OpenRouter: on Messages, only the Ollama here's (none in the suites, which turn Ollama off)");
+  assert.deepEqual(await modelForm.freeCandidates({ ...openai, ...keys }, "acme-oai"), [], "nor on Responses: only the Ollama here's, none in the suites");
 
   const rowsOf = (env, id) => model.MODEL_KEYS.filter((row) => model.keyHarnesses(row, env).includes(id)).map((row) => row.id);
   assert.deepEqual(rowsOf(anthropic, "acme"), ["anthropic", "openrouter"]);
@@ -131,4 +132,26 @@ test("a module's adapter harness is gated and searched by its own facts: its nat
   assert.match(plane.web_search, /^unavailable: no native search for acme, whose model requests carry no provider-hosted tool/, "read off its own facts, not pi's hosted search");
   const pi = toolPlane.planeFor(env, { tools: ["web_search"], model: "anthropic/claude-sonnet-5-5" }, { web_search: { provider: "native" } });
   assert.equal(pi.web_search, "native", "pi on the same model has Anthropic's hosted search");
+});
+
+test("a module's adapter harness is refused with its facts' install fix, as the built-in Goose is: an error from `missing` or its adapter whose code its facts name is a HarnessUnavailable with that fix, said at the start with the restart", async (t) => {
+  const { HarnessUnavailable } = await import("../dist/provider.js");
+  const dir = await scratch(t);
+  const path = join(dir, "acme-fix-module.mjs");
+  writeFileSync(path, `const coded = (code, words) => Object.assign(new Error(code + ": " + words), { code });
+export const entries = (_builtins, kit) => ({ acme: kit.adapterEntry({
+  id: "acme", label: "Acme", wire: "anthropic-messages", steer: false, rerunsStarted: false, recoversCutAnswers: 0,
+  runMib: 64, thinking: ["high"], ownModel: false,
+  install: { npmLine: "acme install", spec: "acme@1.0.0", codes: { install: "ACME_MISSING", pins: "ACME_PINS" } },
+  policy: () => ({ route: () => undefined }),
+}, () => { throw coded("ACME_PINS", "acme's binary is not the pinned one. Install acme 1.0.0 again with: acme install"); }, {
+  missing: (env) => { if (env.ACME_GONE) throw coded("ACME_MISSING", "acme is not installed. Install it with: acme install"); },
+}) });\n`);
+  const env = { [HARNESS_MODULES_ENV]: JSON.stringify([path]), ANTHROPIC_API_KEY: "fake-test-key" };
+  const acme = harnessOf(env, "acme");
+  const needs = { model: { provider: "anthropic", modelId: "claude-sonnet-5-5" }, models: { getModel: () => undefined } };
+  const gone = { ...env, ACME_GONE: "1" };
+  await assert.rejects(acme.adapter(gone, needs), (error) => error instanceof HarnessUnavailable && error.fix === "install" && /^ACME_MISSING: /.test(error.message), "missing's coded error: the install fix");
+  assert.match((await acme.refusal(gone, needs, { atStart: true }))?.reason ?? "", /^ACME_MISSING: .*restart AgentRun to pick it up\.$/, "said at the start with the restart");
+  await assert.rejects(acme.adapter(env, needs), (error) => error instanceof HarnessUnavailable && error.fix === "pins" && /^ACME_PINS: /.test(error.message), "the adapter's coded error: the pins fix");
 });

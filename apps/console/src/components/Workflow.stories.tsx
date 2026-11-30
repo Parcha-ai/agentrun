@@ -6,19 +6,19 @@ import { RunDetail } from "@/components/RunDetail";
 import { RunGraphView } from "@/components/RunGraphView";
 import { Shell } from "@/components/Shell";
 import { editorCaps, messageFeatures } from "@/fixtures";
-import { BATCH_DURATION, BATCH_MID, batchDoneRun, batchMidRun, batchPausedRun, batchRunAt, fixtureFileUrl, juryRun, kybRun } from "@/fixtures/dwf/runs";
-import { batchWorkflow, kybWorkflow } from "@/fixtures/dwf/workflows";
+import { BATCH_DURATION, BATCH_MID, batchDoneRun, batchMidRun, batchPausedRun, batchRunAt, fixtureFileUrl, juryRun, kybRun } from "@/demo/dwf/runs";
+import { batchWorkflow, kybWorkflow } from "@/demo/dwf/workflows";
 import type { Agent } from "@/lib/agentForm";
 import { SERVED_AGENT } from "@/test/agent";
 import type { RunGraph, Selection } from "@/lib/runGraph";
 import type { Run } from "@/lib/v2";
 
-// The decision-workflow views over the C4 fixtures (src/fixtures/dwf): synthetic runs, invented companies.
+// The decision-workflow views over the C4 fixtures (src/demo/dwf): synthetic runs, invented companies.
 const meta: Meta = { title: "Workflow" };
 export default meta;
 type Story = StoryObj;
 
-const runOf = (g: RunGraph, title: string): Run => ({ sha: null, updated_at: "2026-11-04T00:00:00Z", poll_after_ms: 0, place: { mode: "runner" },
+const runOf = (g: RunGraph, title: string): Run => ({ sha: null, updated_at: "2026-11-04T00:00:00Z", poll_after_ms: 0, place: { mode: "runner" }, learning_work: { state: "none", runs: [], ended_at: null, deadline_at: null },
   run_id: g.run.id, agent_id: g.run.agent, agent_version: Number(g.run.revision.replace(/\D/g, "")) || 1, revision: g.run.revision, kind: "workflow",
   status: g.run.status === "working" ? "working" : g.run.status === "completed" ? "completed" : "failed", state: g.run.status === "working" ? "working" : "idle",
   title, created_at: g.run.startedAt, ended_at: g.run.endedAt, result: null, error: null,

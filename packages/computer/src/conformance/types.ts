@@ -1,6 +1,6 @@
 // The conformance suite's shapes: a case is data that names its level, its group and the capabilities it needs.
 import type { MountKind, MountSpec } from "../mount.js";
-import type { ComputerClient, ComputerKind, ComputerOs, DaemonMethod, DaemonMethods, ExecRunParams, Group, HelloResult, NetworkFence } from "../protocol.js";
+import type { ComputerClient, ComputerKind, ComputerOs, DaemonMethod, DaemonMethods, ExecRunParams, Group, HelloResult, NetworkFence, WindowManagerFact } from "../protocol.js";
 import type { ComputerConnection, ComputerProvider, ComputerRef, ComputerSpec, DaemonMode, GpuSpec } from "../provider.js";
 import type { ComputerError, ComputerErrorCode, Result } from "../result.js";
 import type { KindCapabilities } from "../kinds.js";
@@ -12,7 +12,7 @@ import type { KindVerdict } from "./kind.js";
 /** Core: what a computer of its kind must do. Full: an optional capability, tested only where it is declared. */
 export type Level = "core" | "full";
 /** The suite's own grouping of its cases, the first part of each case id; not the protocol's Group. */
-export type CaseGroup = "health" | "exec" | "files" | "process" | "provider" | "drift" | "isolation" | "mount" | "screen" | "input" | "touch" | "apps" | "ui" | "lifetime" | "browser" | "gpu";
+export type CaseGroup = "health" | "exec" | "files" | "process" | "provider" | "drift" | "isolation" | "mount" | "screen" | "input" | "touch" | "apps" | "ui" | "lifetime" | "browser" | "gpu" | "tti";
 
 /**
  * What a case needs: a group (declared by both the provider's capabilities().groups and the computer's hello), a
@@ -105,7 +105,7 @@ export interface CaseContext {
 	/** A connection of the case's own to that computer, after hello: computerd, or the provider itself (daemon none). */
 	readonly client: ComputerClient;
 	readonly hello: HelloResult;
-	/** The label every computer of this run carries. */
+	/** The labels every computer of this runner carries: the run's id (agentrun.conformance) and the runner's own. */
 	readonly runLabels: Record<string, string>;
 	/** How long a case waits on a program before it fails: a bound, never a claim about speed. */
 	readonly patience: number;
@@ -171,6 +171,8 @@ export interface CaseContext {
 	skip(reason: string): never;
 	/** Records what the case saw without asserting it (its result's observed), for a fact not yet known either way. */
 	observe(words: string): void;
+	/** Hands a whole screenshot, its PNG's bytes, to the run's onScreenshot (ConformanceOptions), when it has one. */
+	onScreenshot(png: Uint8Array): void;
 }
 
 export interface Case {
@@ -293,7 +295,10 @@ export interface CreatedNote extends ComputerNote {
 	role: ComputerRole;
 }
 
-/** What one computer's first hello said: the computer, its role, and the fence when it names one. */
+/**
+ * What one computer's first hello said: the computer, its role, the fence when it names one, and the window manager
+ * computerd started when it says one (a live run's evidence that computerd, not create, started it).
+ */
 export interface ComputerDaemon {
 	computer: string;
 	role: ComputerRole;
@@ -301,6 +306,7 @@ export interface ComputerDaemon {
 	os: string;
 	arch: string;
 	fence?: NetworkFence;
+	windowManager?: WindowManagerFact;
 }
 
 /**
@@ -334,6 +340,13 @@ export interface ConformanceOptions {
 	 * computer, is refused, in words.
 	 */
 	kind?: ComputerSettingKind;
+	/**
+	 * The run's id, which every computer it makes carries as agentrun.conformance: the one the live sweep's --before
+	 * minted, so its --after deletes this run's computers and no other's (12 hex characters). Default a fresh one. Several
+	 * runners may share one: each also labels its computers with an id of its own (agentrun.conformance.runner), and its
+	 * end-of-run sweeps go by that too, so the first to end never deletes another's.
+	 */
+	run?: string;
 	signal?: AbortSignal;
 	/** The cases to run; default casesFor the provider's machine kind: a browser's own cases, else every case of the suite. */
 	cases?: Case[];
@@ -358,6 +371,9 @@ export interface ConformanceOptions {
 	mountFor?: (kind: MountKind) => Promise<RunFolder | undefined> | RunFolder | undefined;
 	/** Called as each case ends. */
 	onResult?: (result: CaseResult) => void;
+	/** Called once with the last whole screenshot screen.screenshot-size read, its PNG's bytes, whether the case passes or
+	 *  fails after it: a frame of what the screen showed. */
+	onScreenshot?: (png: Uint8Array) => void;
 	/** Notes the provider module gives for the report, printed before the verdict. */
 	notes?: string[];
 	/** The longest one case may run; default 180 s. */

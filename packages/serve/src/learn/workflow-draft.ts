@@ -1,4 +1,4 @@
-// A learned workflow draft: `workflows/<name>/workflow.json` with its `README.md`, their place in the learning folder, the
+// A learned workflow draft: `workflows/<name>/workflow.json` with its `README.md`, their place in the learning, the
 // shape each file must have, and what its dry run reads. check.ts checks a draft; nothing here reads a file, runs a draft
 // or calls a model.
 import { mcpNameOf } from "../tool-names.js";
@@ -9,6 +9,16 @@ import type { assertWorkflowCapabilities, desugarWorkflow, dryRunWorkflow, inspe
 export const WORKFLOWS_DIR = "workflows";
 /** A workflow's name: lowercase letters, digits, dashes and underscores, at most 64, starting with a letter or digit. */
 export const WORKFLOW_NAME = /^[a-z0-9][a-z0-9_-]{0,63}$/;
+
+/** A learned workflow's run (Store LearningItem.byRun) from its files' writers (LearningItem.writers): its
+ *  workflow.json's (what its promotions are of), else its README.md's, else none. */
+export function workflowRunOf(name: string, writers: Readonly<Record<string, string | null>>): string | null {
+  for (const file of ["workflow.json", "README.md"]) {
+    const path = `${WORKFLOWS_DIR}/${name}/${file}`;
+    if (Object.hasOwn(writers, path)) return writers[path] ?? null;
+  }
+  return null;
+}
 
 /** A workflow's `workflow.json` or its `README.md`, by the folder it names. */
 export type LearnedPlace = { readonly kind: "workflow" | "readme"; readonly name: string };
@@ -373,7 +383,7 @@ function frontLine(key: string, value: string): string {
  *  README with no description, which the checker refuses; what the JSON holds is the checker's to judge. `example`, its
  *  `example:` front matter line as written (the run's own input to the workflow, one JSON object): what its dry run runs
  *  on (draftDryRun), and never a file's: the README holds its name and description alone, so the run's input, which can
- *  be a customer's data, is never kept in the learning folder. */
+ *  be a customer's data, is never kept in the learning. */
 export function draftFiles(name: string, block: string): { json: string; readme: string; example?: string } {
   const front = frontOf(block);
   if (typeof front === "string") return { json: block, readme: readmeOf(name, "") };
@@ -467,7 +477,10 @@ function synthesized(schema: unknown, definitions: Readonly<Record<string, unkno
 /** What the DSL's synthesizeInstance would build of `schema` over `definitions`, counted without building it. */
 export const synthesizedSize = (schema: unknown, definitions: Readonly<Record<string, unknown>> = {}): Synthesized => synthesized(schema, definitions, 0, new Map());
 
-const isRecord = (value: unknown): value is Record<string, unknown> => value !== null && typeof value === "object" && !Array.isArray(value);
+/** A JSON object (no array, no null). */
+export const isObject = (value: unknown): value is Record<string, unknown> => value !== null && typeof value === "object" && !Array.isArray(value);
+/** A workflow node: an object naming its `node` kind. */
+export const isNode = (value: unknown): value is Record<string, unknown> => isObject(value) && typeof value.node === "string";
 
 /** The nodes directly inside `node`, as the DSL reads them (recovery/execution-path.ts childrenOf): a chain's steps, a
  *  parallel's branches, a map's or a loop's body, a route's branch bodies. A composed workflow node's child is a
@@ -478,7 +491,7 @@ export function childNodes(node: Record<string, unknown>): unknown[] {
     case "chain": return Array.isArray(node.steps) ? node.steps : [];
     case "parallel": return Array.isArray(node.branches) ? node.branches : [];
     case "map": case "loop": return [node.body];
-    case "route": return isRecord(node.branches) ? Object.values(node.branches).map((branch) => (isRecord(branch) ? branch.body : undefined)) : [];
+    case "route": return isObject(node.branches) ? Object.values(node.branches).map((branch) => (isObject(branch) ? branch.body : undefined)) : [];
     default: return [];
   }
 }
@@ -487,13 +500,13 @@ export function childNodes(node: Record<string, unknown>): unknown[] {
  *  around it (their maxIters multiplied), and each node of it at a node position with the loops around that node. */
 function eachWorkflow(doc: unknown, visit: { workflow?: (workflow: Record<string, unknown>) => void; node?: (node: Record<string, unknown>, around: number) => number }): void {
   const walkNode = (value: unknown, around: number): void => {
-    if (!isRecord(value)) return;
+    if (!isObject(value)) return;
     const within = visit.node ? visit.node(value, around) : around;
     if (value.node === "workflow") return walkWorkflow(value.workflow, within);
     for (const child of childNodes(value)) walkNode(child, within);
   };
   const walkWorkflow = (value: unknown, around: number): void => {
-    if (!isRecord(value)) return;
+    if (!isObject(value)) return;
     visit.workflow?.(value);
     walkNode(value.root, around);
   };
@@ -515,10 +528,10 @@ const SCHEMA_ONES = ["items", "additionalItems", "additionalProperties", "contai
 
 /** Each schema in `schema`, itself first, at schema positions only (each once). */
 function eachSchema(schema: unknown, visit: (spec: Record<string, unknown>) => void, seen = new Set<unknown>()): void {
-  if (!isRecord(schema) || seen.has(schema)) return;
+  if (!isObject(schema) || seen.has(schema)) return;
   seen.add(schema);
   visit(schema);
-  for (const key of SCHEMA_MAPS) if (isRecord(schema[key])) for (const sub of Object.values(schema[key] as Record<string, unknown>)) eachSchema(sub, visit, seen);
+  for (const key of SCHEMA_MAPS) if (isObject(schema[key])) for (const sub of Object.values(schema[key] as Record<string, unknown>)) eachSchema(sub, visit, seen);
   for (const key of SCHEMA_LISTS) if (Array.isArray(schema[key])) for (const sub of schema[key] as unknown[]) eachSchema(sub, visit, seen);
   for (const key of SCHEMA_ONES) for (const sub of Array.isArray(schema[key]) ? (schema[key] as unknown[]) : [schema[key]]) eachSchema(sub, visit, seen);
 }
@@ -614,7 +627,7 @@ function shapeOf(schema: unknown, depth = 0): unknown {
     if (VALUE_KEYWORDS.has(key)) continue;
     if (key === "oneOf") oneOf = shapeOf(value, depth + 1);
     else if (key === "type") out.type = Array.isArray(value) ? [...new Set(value.map((one) => (one === "integer" ? "number" : one)))] : value === "integer" ? "number" : value;
-    else if (MAP_KEYWORDS.has(key) && isRecord(value)) out[key] = Object.fromEntries(Object.entries(value).map(([name, sub]) => [name, shapeOf(sub, depth + 1)]));
+    else if (MAP_KEYWORDS.has(key) && isObject(value)) out[key] = Object.fromEntries(Object.entries(value).map(([name, sub]) => [name, shapeOf(sub, depth + 1)]));
     else if (SUB_KEYWORDS.has(key)) out[key] = shapeOf(value, depth + 1);
     else out[key] = value;
   }

@@ -5,7 +5,7 @@ import { RunHeader } from "./RunHeader";
 import type { Cost, Run } from "@/lib/v2";
 
 // The run page's cost says "est." and carries the estimate disclaimer for the same reason: its basis.
-const runWith = (c: Cost): Run => ({ sha: null, updated_at: "2026-11-04T00:00:00Z", poll_after_ms: 0, place: { mode: "runner" },
+const runWith = (c: Cost): Run => ({ sha: null, updated_at: "2026-11-04T00:00:00Z", poll_after_ms: 0, place: { mode: "runner" }, learning_work: { state: "none", runs: [], ended_at: null, deadline_at: null },
   run_id: "r1", agent_id: "calc", agent_version: 1, revision: "rv1", kind: "agentic", status: "completed", state: "idle", title: "Q",
   created_at: "2026-10-30T06:00:00Z", ended_at: "2026-10-30T06:00:03Z", result: null, error: null, cost: c, archived_at: null,
 });
@@ -64,4 +64,13 @@ describe("RunHeader's cost when some charges have no price", () => {
     expect(html).toContain("Unknown");
     expect(html).not.toContain("so far");
   });
+});
+
+it.each(["codex-cli", "claude-code-cli"] as const)("keeps %s execution in the original CLI", (runtime) => {
+  const run = { ...runWith({ usd: null, basis: "estimate", charge_state: null, cap_usd: null }), status: "working", state: "working",
+    cli_learning: { runtime, session_id: "source-session", turn_id: "source-turn", model: "source-model", learning_revision: null, seed_observed: false, policy_complete: true, evidence_complete: false, usage: null } } as Run;
+  const html = renderToStaticMarkup(createElement(RunHeader, { run, agentName: "Coding", actions: { onStop() {}, onCancel() {} } }));
+  expect(html).toContain("your CLI");
+  expect(html).toContain("source-model");
+  expect(html).not.toMatch(/>Stop<|Cancel run/);
 });

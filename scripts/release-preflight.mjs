@@ -5,7 +5,7 @@ import { execFile } from 'node:child_process';
 import { promisify } from 'node:util';
 import { mkdir, mkdtemp, readFile, readdir, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
-import { readFileSync } from 'node:fs';
+import { existsSync, readFileSync } from 'node:fs';
 import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { auditBlockers } from './audit-exceptions.mjs';
@@ -14,17 +14,17 @@ import { isMain } from './is-main.mjs';
 
 const exec = promisify(execFile);
 // The packages a release may publish, by directory, in publication order: dependencies first (dsl, then jev, which uses it), the
-// packages after them that depend on none of them (pi-browser; the computer protocol, computer, and the TypeScript client, client, depend on no package at all), serve (@parcha/agentrun-serve), which uses the packages before it,
+// packages after them that depend on none of them (pi-browser; import, the session readers behind serve's import; web, serve's web_search and web_fetch machinery; the computer protocol, computer, and the TypeScript client, client, depend on no package at all), serve (@parcha/agentrun-serve), which uses the packages before it,
 // and agentrun (`npx @parcha/agentrun`, on its own version line), which depends on serve at its exact version, last. This list is the gate for a new package: a workspace package that is not private and not
 // named here fails the preflight, so a package is never published (or half-released, on a missing trusted publisher) by accident.
-export const releasePackageNames = { dsl: '@parcha/agentrun-dsl', jev: '@parcha/agentrun-jev', 'pi-browser': '@parcha/pi-browser', decisions: '@parcha/agentrun-decisions', computer: '@parcha/agentrun-computer', client: '@parcha/agentrun-client', eve: '@parcha/agentrun-eve', 'run-adapters': '@parcha/agentrun-kernel', 'run-adapters-claude-agent': '@parcha/agentrun-harness-claude', 'run-adapters-codex': '@parcha/agentrun-harness-codex', 'run-adapters-acp': '@parcha/agentrun-harness-acp', serve: '@parcha/agentrun-serve', agentrun: '@parcha/agentrun' };
+export const releasePackageNames = { dsl: '@parcha/agentrun-dsl', jev: '@parcha/agentrun-jev', 'pi-browser': '@parcha/pi-browser', import: '@parcha/agentrun-import', web: '@parcha/agentrun-web', decisions: '@parcha/agentrun-decisions', computer: '@parcha/agentrun-computer', client: '@parcha/agentrun-client', eve: '@parcha/agentrun-eve', 'run-adapters': '@parcha/agentrun-kernel', 'run-adapters-claude-agent': '@parcha/agentrun-harness-claude', 'run-adapters-codex': '@parcha/agentrun-harness-codex', 'run-adapters-acp': '@parcha/agentrun-harness-acp', serve: '@parcha/agentrun-serve', agentrun: '@parcha/agentrun' };
 export const listedPackages = Object.keys(releasePackageNames);
 // The packages on a version line of their own (changes.mjs says why), checked and named at their manifest's version.
 export { ownVersionPackages };
 const releaseVersion = (directory, manifest, workspaceVersion) => (ownVersionPackages.includes(directory) ? manifest.version : workspaceVersion);
 // The clean consumer's runtime smoke in verify-packages, one key per installed package it runs: verify-packages asserts its
 // smoke against this set and the preflight requires a receipt that says exactly it, so the two cannot disagree.
-export const runtimeSmokeChecks = { core: true, jev: true, browser: true, serve: true, decisions: true, adapters: true, computer: true, client: true, eve: true, network: 'prohibited' };
+export const runtimeSmokeChecks = { core: true, jev: true, browser: true, serve: true, decisions: true, adapters: true, computer: true, import: true, web: true, client: true, eve: true, network: 'prohibited' };
 // A package whose own manifest says "private": true is held: it is built, tested, typechecked, verified and checked to be at the workspace
 // version like every package, and it is never published. Lifting a hold removes that one flag; the publish set below follows it.
 const here = dirname(fileURLToPath(import.meta.url));
@@ -58,7 +58,7 @@ export function releaseLayers(directories, root = join(here, '..')) {
  * reviewed line here, never a copy into every package.
  */
 export const noticeAppendices = {
-  'pi-browser': "Stagehand's Chrome flags and facade and code adapted from Browser Use Pi (MIT, each text in full)",
+  'pi-browser': "Stagehand's Chrome flags, facade and extension-worker rewrite, and code adapted from Browser Use Pi (MIT, each text in full)",
   computer: 'code from E2B envd, Kubernetes sandboxd and scrcpy (Apache-2.0)',
   'run-adapters': 'code from vercel-labs/durable-harness (Apache-2.0) and the o200k vocabulary (MIT)',
   'run-adapters-claude-agent': 'code from vercel-labs/durable-harness (Apache-2.0)',
@@ -86,7 +86,57 @@ async function command(file, args, cwd) {
   return (await exec(file, args, { cwd, timeout: 60_000, maxBuffer: 16 * 1024 * 1024 })).stdout.trim();
 }
 
-export function checkManifest(manifest, directory, version, license, workspaceVersion = version) {
+/** `npm view <name> version` on the registry the release publishes to: what npm prints, or execFile's rejection (npm's exit
+ *  status in `code`, its output in `stderr`). */
+export const npmView = name => command('npm', ['view', name, 'version', '--registry=https://registry.npmjs.org/'], tmpdir());
+
+/** npm's answer that a package is not in the registry at all (E404), as opposed to one it could not give. */
+const notOnNpm = error => /\bE404\b|\b404 Not Found\b/.test(`${error?.stderr ?? ''}\n${error?.stdout ?? ''}`);
+const listed = names => (names.length === 1 ? names[0] : `${names.slice(0, -1).join(', ')} and ${names.at(-1)}`);
+
+/** The gate for a package's first release: every package of the publish set exists on npm already, as a trusted publisher
+ *  can only be set up on a package that exists (docs/releasing.md, "Prepare publication"). A release that reached a missing
+ *  one would stop there, its earlier layers published. Fails closed: an npm failure that is not a 404 (network, auth) is
+ *  never taken for published. `view` is npmView, or a test's. */
+export async function checkPublished(names, view = npmView) {
+  const missing = [];
+  const failed = [];
+  for (const name of names) {
+    try {
+      await view(name);
+    } catch (error) {
+      if (notOnNpm(error)) missing.push(name);
+      else failed.push({ name, error });
+    }
+  }
+  const problems = [];
+  if (failed.length) {
+    const why = failed.map(({ name, error }) => `${name}: ${String(error?.stderr || error?.message || error).trim().split('\n')[0]}`).join('; ');
+    problems.push(`npm could not say whether ${listed(failed.map(({ name }) => name))} ${failed.length === 1 ? 'is' : 'are'} published (${why}); the release stops rather than take ${failed.length === 1 ? 'it' : 'them'} for published.`);
+  }
+  if (missing.length === 1) problems.push(`${missing[0]} is not on npm yet. Bootstrap it before releasing: publish a first version by hand and set up its trusted publisher (docs/releasing.md).`);
+  else if (missing.length) problems.push(`${listed(missing)} are not on npm yet. Bootstrap them before releasing: publish a first version of each by hand and set up its trusted publisher (docs/releasing.md).`);
+  if (problems.length) throw new Error(problems.join('\n'));
+}
+
+/** What `npx @parcha/agentrun` pins beside the server: each @earendil-works peer the server takes by a range rather than
+ *  an exact version (pi-ai's is `*`, as Pi's package guidance asks: a package takes pi as a peer, the application chooses
+ *  its version), at the version this repository's lockfile installs (`lock` is its `packages`). The command is that
+ *  application. Unpinned, npm installs the newest release for the peer while the pi packages pin the tested one exactly,
+ *  and nests a copy of that under each of them: five pi-ai copies, each with its own provider SDKs, and the server on a
+ *  pi-ai it was never tested with. */
+export function launcherPins(serve, lock) {
+  const pins = {};
+  for (const [name, range] of Object.entries(serve.peerDependencies ?? {})) {
+    if (!name.startsWith('@earendil-works/') || /^\d+\.\d+\.\d+$/.test(range)) continue;
+    const version = lock?.[`node_modules/${name}`]?.version;
+    assert.ok(version, `${name} is a peer of @parcha/agentrun-serve at ${range}, and package-lock.json installs no ${name}: @parcha/agentrun pins it at the version the lockfile installs`);
+    pins[name] = version;
+  }
+  return pins;
+}
+
+export function checkManifest(manifest, directory, version, license, workspaceVersion = version, launcher = {}) {
   assert.equal(manifest.name, releasePackageNames[directory], 'Unexpected package name');
   assert.equal(manifest.version, version, 'Package versions must match the workspace version');
   assert.equal(manifest.license, license, 'Every package must use the approved root license');
@@ -101,8 +151,10 @@ export function checkManifest(manifest, directory, version, license, workspaceVe
   if (directory === 'eve') for (const dependency of ['@parcha/agentrun-client', '@parcha/agentrun-dsl']) {
     assert.equal(manifest.dependencies?.[dependency], version, `eve must pin ${dependency} to the exact release version`);
   }
-  // `npx @parcha/agentrun` installs the server it was released with: its one dependency, at this release's exact version.
-  if (directory === 'agentrun') assert.deepEqual(manifest.dependencies, { '@parcha/agentrun-serve': workspaceVersion }, `@parcha/agentrun must depend on @parcha/agentrun-serve at the release version ${workspaceVersion}, and on nothing else`);
+  // `npx @parcha/agentrun` installs the server it was released with, at this release's exact version, and the pi packages
+  // the server takes by a range at the versions this repository installs (launcherPins): nothing else.
+  const pinned = Object.entries(launcher).map(([name, at]) => ` and on ${name} at ${at}`).join('');
+  if (directory === 'agentrun') assert.deepEqual(manifest.dependencies, { '@parcha/agentrun-serve': workspaceVersion, ...launcher }, `@parcha/agentrun must depend on @parcha/agentrun-serve at the release version ${workspaceVersion}${pinned}, and on nothing else`);
 }
 
 // A high or critical advisory blocks publication unless a scoped, expiring exception in
@@ -158,7 +210,8 @@ export async function checkReleaseTree(root, tag, version) {
   } finally { await rm(scratch, { recursive: true, force: true }); }
 }
 
-export async function releasePreflight(root, tag, { checkGit = true } = {}) {
+/** `npmView` asks npm whether a package exists (default: the registry's own answer; a test hands in its own). */
+export async function releasePreflight(root, tag, { checkGit = true, npmView: view = npmView } = {}) {
   const workspace = await json(join(root, 'package.json'));
   assert.match(workspace.version, /^\d+\.\d+\.\d+-beta\.\d+$/, 'Only an explicit beta version can be released');
   assert.equal(tag, `v${workspace.version}`, 'Tag must match the exact workspace version');
@@ -202,17 +255,23 @@ export async function releasePreflight(root, tag, { checkGit = true } = {}) {
     const log = await readFile(join(root, 'packages', directory, 'CHANGELOG.md'), 'utf8').catch(error => { if (error.code === 'ENOENT') return null; throw error; });
     if (log !== null) assert.ok(!unreleasedSection(log).split('\n').slice(1).some(line => line.trim()), `${releasePackageNames[directory]}'s CHANGELOG.md still has entries under Unreleased; run node scripts/changes.mjs --fold`);
   }
+  // Every package this release publishes is on npm already, before an archive is checked: a first publication and its
+  // trusted publisher are set up by hand, and a release that reached a package without them would stop halfway through.
+  await checkPublished(releaseHere.map(directory => releasePackageNames[directory]), view);
   // A held package is bumped with the workspace like the rest and skipped only at publication.
   for (const directory of heldHere) {
     const held = await json(join(root, 'packages', directory, 'package.json'));
     assert.equal(held.version, workspace.version, `Held package ${releasePackageNames[directory]} must be at the workspace version ${workspace.version}, found ${held.version}`);
   }
+  // The pi packages the command pins beside the server: the server's ranged @earendil-works peers, at the lockfile's versions.
+  const lockPath = join(root, 'package-lock.json');
+  const launcher = launcherPins(await json(join(root, 'packages', 'serve', 'package.json')), existsSync(lockPath) ? (await json(lockPath)).packages : undefined);
   const temporary = await mkdtemp(join(tmpdir(), 'agentrun-release-preflight-'));
   const packages = [];
   try {
     for (const directory of releaseHere) {
       const manifest = await json(join(root, 'packages', directory, 'package.json'));
-      checkManifest(manifest, directory, releaseVersion(directory, manifest, workspace.version), workspace.license, workspace.version);
+      checkManifest(manifest, directory, releaseVersion(directory, manifest, workspace.version), workspace.license, workspace.version, launcher);
       if (ownVersionPackages.includes(directory)) assert.match(manifest.version, /^\d+\.\d+\.\d+$/, `${manifest.name} is on its own version line, x.y.z; found ${manifest.version}`);
       const verified = receipt.packages.find(entry => entry.name === manifest.name);
       assert.ok(verified, `Missing verification receipt for ${manifest.name}`);

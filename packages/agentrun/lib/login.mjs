@@ -1,5 +1,6 @@
 // The commands that take a secret, from stdin and never from the command line: `login` (the token for a server, checked
-// and kept in the config file) and `logout`. No command writes a key or any other secret to the server: those are set in
+// and kept in the config file, or one a device sign-in ends with: device.mjs; with --share, the token for a share host,
+// kept in the file's own `share` entry, which no other command reads) and `logout`. No command writes a key or any other secret to the server: those are set in
 // the console, signed in, and the server refuses the token on them (secret-writes.ts). A secret is never in argv, so
 // never in shell history or `ps`, and never in any output or error. Each command is `{ command, pathParams, summary,
 // route?, help, options, run }`; cli.mjs runs it with `{ values, args, env, io, cli }`, where `cli` is its own
@@ -8,6 +9,8 @@ import { randomBytes } from "node:crypto";
 import { chmodSync, closeSync, constants, existsSync, fsyncSync, mkdirSync, openSync, renameSync, rmSync, writeSync } from "node:fs";
 import { homedir } from "node:os";
 import { dirname, join } from "node:path";
+import { SignInError, capabilitiesOf, deviceOffer, deviceSignIn } from "./device.mjs";
+import { CLOUD_URL, shareBase, toUrl } from "./target.mjs";
 
 /** The config file `login` writes and every command reads (cli.mjs's targetOf, which refuses it unless it is a private
  *  file of this user's): $XDG_CONFIG_HOME/agentrun/config.json, else
@@ -76,28 +79,60 @@ function secretsOf(body, publicFields = []) {
 
 /** A refusal's exit code: 4 for the token refused (401, 403), 5 for an operation the server does not offer here (501),
  *  1 for any other. */
-export const refusalExit = (status) => (status === 401 || status === 403 ? 4 : status === 501 ? 5 : 1);
+/** Whether `bytes` is an agents list (GET /agents' answer: `agents` an array, `next_cursor` there): the only 200 that
+ *  shows a key was checked (login's token check, whoami). */
+export function isAgentsList(bytes) {
+  try {
+    const list = JSON.parse(bytes.toString("utf8"));
+    return Array.isArray(list?.agents) && "next_cursor" in list;
+  } catch {
+    return false;
+  }
+}
+
+export const refusalExit =(status) => (status === 401 || status === 403 ? 4 : status === 501 ? 5 : 1);
+
+/** A secret write refused 403 is the token refused one (the server's secret-writes.ts): say where one is made. */
+const secretWriteForbidden = () => " A secret is saved, replaced or removed only from the owner's signed-in session in the console; the API token can't write one.";
+
+/** Login's check of a token refused 403: the server knows the token but does not allow it the check. Where the refusal
+ *  names the scopes the check needs (`details.required_scope`, as a hosted install names them: one, or several joined by
+ *  " or " or commas), they are named, each only when it is plain (letters, digits and `_.:*-`, at most 64) and holds no
+ *  6 characters of the token (an escaped or encoded form of it holds `%` or `\`, which no scope does); else none is. */
+function checkForbidden(error, secrets) {
+  const wanted = error?.details?.required_scope;
+  const scopes = typeof wanted === "string" ? wanted.trim().split(/\s+or\s+|\s*,\s*/) : [];
+  const quotes = (scope) => [...Array(Math.max(scope.length - 5, 0)).keys()].some((i) => secrets.some((secret) => secret?.includes(scope.slice(i, i + 6))));
+  const plain = scopes.length > 0 && scopes.length <= 8 && scopes.every((scope) => /^[A-Za-z0-9_.:*-]{1,64}$/.test(scope) && !quotes(scope));
+  if (!plain) return " The token is not allowed this check, and the server named no scope that can be shown.";
+  const named = scopes.length === 1 ? `the scope ${scopes[0]}` : `one of the scopes ${scopes.join(", ")}`;
+  return ` The token lacks the scope this check needs: it must hold ${named}. Make a key that holds it, or sign in with a device code (agentrun login --to URL) where the server offers one.`;
+}
 
 /** A client for a request that carries a secret: a refusal prints the status, the error's code when it is one, and a
  *  message of this CLI's own, never the server's answer, which could quote the secret. What it does print has every
  *  copy of `secrets` cut: `scrub`, which cli.mjs's send applies to a JSON answer's value before it prints it, and to a
- *  text answer's text. */
-function secretClient(clientOf, target, io, secrets) {
+ *  text answer's text. `forbidden(error, secrets)` is what a 403 adds, in this CLI's words for the request refused: by
+ *  default a secret write's. */
+function secretClient(clientOf, target, io, secrets, forbidden = secretWriteForbidden) {
   const scrub = scrubberOf(secrets);
   const client = clientOf(target, quietStderr(io, scrub));
   return {
     ...client,
     scrub,
     refused(response, bytes) {
-      let code;
+      let error;
       try {
-        code = JSON.parse(bytes.toString("utf8"))?.error?.code;
+        error = JSON.parse(bytes.toString("utf8"))?.error;
       } catch {
-        code = undefined;
+        error = undefined;
       }
+      const code = error?.code;
       const named = typeof code === "string" && /^[a-z_]+$/.test(code) ? ` ${code}` : "";
       const what = response.status === 501 ? "The server does not offer it here" : "The server refused it";
-      client.io.stderr.write(`${what}: ${response.status}${named}. Its answer is not shown, since it could quote the secret sent.\n`);
+      // A 403 is said in this CLI's own words for the request it refused, since the server's are not shown.
+      const where = response.status === 403 ? forbidden(error, secrets) : "";
+      client.io.stderr.write(`${what}: ${response.status}${named}. Its answer is not shown, since it could quote the secret sent.${where}\n`);
       return refusalExit(response.status);
     },
   };
@@ -122,87 +157,201 @@ function syncFolder(dir) {
 
 const print = (io, value) => io.stdout.write(`${io.stdout.isTTY ? JSON.stringify(value, null, 2) : JSON.stringify(value)}\n`);
 
+/** The config file's object as it is, for a login to write its own entry into and keep the rest: `{}` when there is none,
+ *  or one that is not a private file of this user's or not a JSON object (no command takes such a file: a login writes
+ *  it whole, as it always has). */
+function configNow(file, cli) {
+  try {
+    const value = JSON.parse(cli.privateFile(file) ?? "{}");
+    return value !== null && typeof value === "object" && !Array.isArray(value) ? value : {};
+  } catch {
+    return {};
+  }
+}
+
+/** The share host's entry of the config file (`agentrun login --share`): `{ base_url, api_key }` under `share`, beside
+ *  the server's base_url and api_key. Only share.mjs reads it, and its token goes only to the address it was kept with,
+ *  so a share host's login never repoints another command and a server's token never reaches a share host. */
+const SHARE_ENTRY = "share";
+
+/** The share host's target for `base` (target.mjs shareBase): its API, `<base>/r/v2`, and the token the share entry keeps
+ *  for that same address. Refused, exit 4, with the command that signs in, when the entry is for another address or
+ *  there is none; `nothing` ends the refusal (what was not done). */
+export function shareTargetOf(base, env, cli, nothing) {
+  const file = configFileOf(env);
+  const how = `agentrun login --share ${base} < TOKEN_FILE`;
+  const text = cli.privateFile(file);
+  let config;
+  try {
+    config = text === undefined ? {} : JSON.parse(text);
+  } catch {
+    throw cli.fail(4, `${file} is not valid JSON; refusing it. ${nothing}`);
+  }
+  const entry = config?.[SHARE_ENTRY];
+  if (entry === null || typeof entry !== "object" || typeof entry.base_url !== "string" || shareBase(entry.base_url) !== base) {
+    throw cli.fail(4, `No share host login for ${base}: sign in to it once with \`${how}\` (its token goes in the config file's own share entry, which no other command reads). ${nothing}`);
+  }
+  if (typeof entry.api_key !== "string" || !entry.api_key || cli.BAD_HEADER.test(entry.api_key) || /\s/.test(entry.api_key)) {
+    throw cli.fail(4, `The share entry in ${file} holds no usable token; sign in again with \`${how}\`. ${nothing}`);
+  }
+  return { base: `${base}/r/v2`, token: entry.api_key };
+}
+
+/** `config` written as the config file, whole: beside it under a name no one could have planted (random, opened only if
+ *  it is new, through no link), then moved over it, so a reader never sees half a file, and it is never wider than
+ *  0600. Any failure is said plainly, its code alone, and leaves nothing behind. */
+function writeConfig(file, config, cli) {
+  const temp = join(dirname(file), `.config.json.${randomBytes(8).toString("hex")}.tmp`);
+  let made = false;
+  try {
+    mkdirSync(dirname(file), { recursive: true, mode: 0o700 });
+    chmodSync(dirname(file), 0o700);
+    const fd = openSync(temp, constants.O_WRONLY | constants.O_CREAT | constants.O_EXCL | constants.O_NOFOLLOW, 0o600);
+    made = true;
+    try {
+      // Every byte, however few one write takes (a full disk, a quota), and on the disk before it takes the old one's
+      // place: the rename never puts half a config where a whole one was.
+      const bytes = Buffer.from(`${JSON.stringify(config, null, 2)}\n`);
+      for (let at = 0; at < bytes.length; ) {
+        const wrote = writeSync(fd, bytes, at, bytes.length - at);
+        if (!(wrote > 0)) throw Object.assign(new Error("a write wrote nothing"), { code: "EIO" });
+        at += wrote;
+      }
+      fsyncSync(fd);
+    } finally {
+      closeSync(fd);
+    }
+    renameSync(temp, file);
+    made = false;
+    syncFolder(dirname(file));
+  } catch (error) {
+    throw cli.fail(4, `Cannot write the config file ${file} (${/^E[A-Z]+$/.test(error?.code ?? "") ? error.code : "an error"}); nothing was written.`);
+  } finally {
+    if (made) rmSync(temp, { force: true });
+  }
+}
+
+/** `{ base_url, api_key }` in the config file (under `entry`, the share host's, when given), every other entry of it
+ *  kept, then its path printed: what every login ends with, whichever way the token came. */
+function keep(base, token, env, io, cli, entry) {
+  const file = configFileOf(env);
+  const login = { base_url: base, api_key: token };
+  writeConfig(file, { ...configNow(file, cli), ...(entry ? { [entry]: login } : login) }, cli);
+  print(io, entry ? { [entry]: { base_url: base }, config_file: file } : { base_url: base, config_file: file });
+  return 0;
+}
+
+/** `agentrun login --share URL < FILE`: a share host's token, read from stdin (a share host offers no device sign-in),
+ *  checked against its own list of the token's shares (GET <URL>/r/v2/shares), and kept in the share entry. */
+async function shareLogin(given, env, io, cli) {
+  const base = shareBase(given);
+  if (base === undefined) throw cli.fail(2, "--share must be a share host's http or https address with no query, fragment, user or password (an agentrun-serve --share-host).");
+  const token = (await readSecret(io, cli.fail, "The share host's token", `agentrun login --share ${base} < FILE`)).trim();
+  if (!token) throw cli.fail(2, "stdin holds no token: one line, the token alone.");
+  if (cli.BAD_HEADER.test(token) || /\s/.test(token)) throw cli.fail(4, "The token is not a valid header value (it holds a space, a line break, a control character or a character outside Latin-1); nothing was written.");
+  const client = secretClient(cli.clientOf, { base: `${base}/r/v2`, token }, io, [token], checkForbidden);
+  client.unreachable = (error) => cli.fail(3, `Cannot reach the share host at ${base} (${error?.cause?.code ?? error?.name}); nothing was written.`);
+  const checked = await cli.request(client, { method: "GET", path: "/shares", headers: {} });
+  if (checked.code !== undefined) {
+    client.io.stderr.write(`${checked.code === 4 ? `The share host at ${base} refused the token` : `The share host at ${base} did not take the check`}; nothing was written.\n`);
+    return checked.code;
+  }
+  // The answer must be the token's own list of shares: a 200 from another route or another kind of server checks nothing.
+  let list;
+  try {
+    list = JSON.parse(checked.bytes.toString("utf8"));
+  } catch {
+    list = undefined;
+  }
+  if (!Array.isArray(list?.shares) || list.quota === null || typeof list.quota !== "object") {
+    client.io.stderr.write(`${base} answered the check with ${checked.response.status}, not a share host's list of shares; nothing was written.\n`);
+    return 1;
+  }
+  return keep(base, token, env, io, cli, SHARE_ENTRY);
+}
+
 export const LOGIN = {
   command: ["login"],
   pathParams: [],
-  summary: "Check a server's token, read from stdin, and keep it with the server's address in the config file",
-  route: "GET /agents?limit=1, to check the token",
+  summary: "Sign in to a server, with a device code when it offers one, else a token read from stdin, and keep the token with the server's address in the config file",
+  route: "GET /capabilities, then its device sign-in; else GET /agents?limit=1, to check a token from stdin",
   help: [
-    ["--base-url URL", "the server's API, ending /v2 (default AGENTRUN_BASE_URL)"],
+    ["--to URL|cloud", `the server, /v2 added when its address's path holds none; cloud is AgentRun cloud (AGENTRUN_CLOUD_URL, else ${CLOUD_URL}). When its capabilities offer a device sign-in, prints an address and a code to approve there, else reads the token from stdin`],
+    ["--base-url URL", "the server, /v2 added as for --to (default AGENTRUN_BASE_URL); the token from stdin, or on a terminal a device sign-in when the server offers one"],
+    ["--share URL", "a share host (agentrun share RUN --to URL publishes there): its token from stdin, checked at URL/r/v2/shares and kept in the config file's own share entry; the server's address and token stay as they are"],
     ["(stdin)", "the token: agentrun login --base-url URL < FILE"],
   ],
-  options: {},
+  options: { to: { type: "string" }, share: { type: "string" } },
   async run({ values, env, io, cli }) {
+    if (values.share !== undefined) {
+      if (values.to !== undefined || values["base-url"] !== undefined) throw cli.fail(2, "agentrun login --share signs in to a share host alone: --share, or --to / --base-url for a server, not both.");
+      return shareLogin(values.share, env, io, cli);
+    }
+    if (values.to !== undefined && values["base-url"] !== undefined) throw cli.fail(2, "agentrun login takes the server once: --to or --base-url, not both.");
+    const named = values.to !== undefined;
     const flagged = values["base-url"] !== undefined;
-    const given = flagged ? values["base-url"] : env.AGENTRUN_BASE_URL;
-    if (given === undefined) throw cli.fail(2, "agentrun login needs the server: --base-url URL (its API, ending /v2) or AGENTRUN_BASE_URL.");
-    const base = cli.baseOf(given, flagged ? "--base-url" : "AGENTRUN_BASE_URL");
+    const given = named ? toUrl(values.to, env) : flagged ? values["base-url"] : env.AGENTRUN_BASE_URL;
+    if (given === undefined) throw cli.fail(2, "agentrun login needs the server: --to URL, --base-url URL or AGENTRUN_BASE_URL.");
+    const base = cli.baseOf(given, named ? "--to" : flagged ? "--base-url" : "AGENTRUN_BASE_URL");
+    // The device sign-in for --to, or when stdin is a terminal, which can hold no token.
+    if (named || io.stdin.isTTY) {
+      try {
+        const offer = deviceOffer(await capabilitiesOf(base), base);
+        if (offer) return keep(base, await deviceSignIn(base, offer, io), env, io, cli);
+      } catch (error) {
+        if (error instanceof SignInError) throw cli.fail(error.code, error.message);
+        throw error;
+      }
+    }
     const token = (await readSecret(io, cli.fail, "The token", "agentrun login --base-url URL < FILE")).trim();
     if (!token) throw cli.fail(2, "stdin holds no token: one line, the token alone.");
     // Refused before it is sent, as every command refuses one: fetch would quote a bad header value in its error.
     if (cli.BAD_HEADER.test(token) || /\s/.test(token)) throw cli.fail(4, "The token is not a valid header value (it holds a space, a line break, a control character or a character outside Latin-1); nothing was written.");
-    const client = secretClient(cli.clientOf, { base, token }, io, [token]);
+    const client = secretClient(cli.clientOf, { base, token }, io, [token], checkForbidden);
     const checked = await cli.request(client, { method: "GET", path: "/agents?limit=1", headers: {} });
     if (checked.code !== undefined) {
       client.io.stderr.write(`${checked.code === 4 ? `The server at ${base} refused the token` : `The server at ${base} did not take the check`}; nothing was written.\n`);
       return checked.code;
     }
     // A 200 from another route or another server would save a token nothing checked: the answer must be the agents list.
-    let list;
-    try {
-      list = JSON.parse(checked.bytes.toString("utf8"));
-    } catch {
-      list = undefined;
-    }
-    if (!Array.isArray(list?.agents) || !("next_cursor" in list)) {
+    if (!isAgentsList(checked.bytes)) {
       client.io.stderr.write(`The server at ${base} answered the check with ${checked.response.status}, not an agents list; nothing was written.\n`);
       return 1;
     }
-    const file = configFileOf(env);
-    // Written whole beside it under a name no one could have planted (random, opened only if it is new, through no
-    // link), then moved over it: a reader never sees half a file, and it is never wider than 0600. Any failure is said
-    // plainly, its code alone, and leaves nothing behind.
-    const temp = join(dirname(file), `.config.json.${randomBytes(8).toString("hex")}.tmp`);
-    let made = false;
-    try {
-      mkdirSync(dirname(file), { recursive: true, mode: 0o700 });
-      chmodSync(dirname(file), 0o700);
-      const fd = openSync(temp, constants.O_WRONLY | constants.O_CREAT | constants.O_EXCL | constants.O_NOFOLLOW, 0o600);
-      made = true;
-      try {
-        // Every byte, however few one write takes (a full disk, a quota), and on the disk before it takes the old one's
-        // place: the rename never puts half a config where a whole one was.
-        const bytes = Buffer.from(`${JSON.stringify({ base_url: base, api_key: token }, null, 2)}\n`);
-        for (let at = 0; at < bytes.length; ) {
-          const wrote = writeSync(fd, bytes, at, bytes.length - at);
-          if (!(wrote > 0)) throw Object.assign(new Error("a write wrote nothing"), { code: "EIO" });
-          at += wrote;
-        }
-        fsyncSync(fd);
-      } finally {
-        closeSync(fd);
-      }
-      renameSync(temp, file);
-      made = false;
-      syncFolder(dirname(file));
-    } catch (error) {
-      throw cli.fail(4, `Cannot write the config file ${file} (${/^E[A-Z]+$/.test(error?.code ?? "") ? error.code : "an error"}); nothing was written.`);
-    } finally {
-      if (made) rmSync(temp, { force: true });
-    }
-    print(io, { base_url: base, config_file: file });
-    return 0;
+    return keep(base, token, env, io, cli);
   },
 };
 
 export const LOGOUT = {
   command: ["logout"],
   pathParams: [],
-  summary: "Remove the config file login wrote, its address and token",
-  help: [],
-  options: {},
-  async run({ env, io }) {
+  summary: "Remove the config file login wrote, its address and token (with --share, the share host's entry alone)",
+  help: [["--share", "remove the share host's entry alone (agentrun login --share); the server's address and token stay"]],
+  options: { share: { type: "boolean" } },
+  async run({ values, env, io, cli }) {
     const file = configFileOf(env);
+    if (values.share) {
+      // Read strictly: a file refused or unreadable as a config may still hold the share token, so it is said, never
+      // taken for an empty one.
+      const text = cli.privateFile(file);
+      let config;
+      try {
+        config = JSON.parse(text ?? "{}");
+      } catch {
+        config = undefined;
+      }
+      if (config === null || typeof config !== "object" || Array.isArray(config)) throw cli.fail(4, `${file} is not a config file login writes (a JSON object); refusing it. Nothing was removed.`);
+      const removed = Object.hasOwn(config, SHARE_ENTRY);
+      if (removed) {
+        delete config[SHARE_ENTRY];
+        // The rest written back as a login writes it; nothing left, no file.
+        const { base_url: base, api_key: token, ...rest } = config;
+        if (base === undefined && token === undefined && !Object.keys(rest).length) rmSync(file, { force: true });
+        else writeConfig(file, config, cli);
+      }
+      print(io, { config_file: file, share: { removed } });
+      return 0;
+    }
     const removed = existsSync(file);
     rmSync(file, { force: true });
     print(io, { config_file: file, removed });
@@ -211,3 +360,82 @@ export const LOGOUT = {
 };
 
 export const SECRETS = [LOGIN, LOGOUT];
+
+/** The kinds GET /caller answers (caller/1). */
+const CALLER_KINDS = new Set(["workspace_key", "personal_key", "session", "server_token", "oauth_grant"]);
+
+/** A caller's `key` or `workspace` as caller/1 gives it: `{id, name}` (strings, nothing else kept), null, else undefined. */
+const callerRefOf = (value) => (value === null ? null : typeof value?.id === "string" && typeof value?.name === "string" ? { id: value.id, name: value.name } : undefined);
+
+/** GET /caller's answer (caller/1) as `{kind, key, workspace}`, only the fields the contract names; undefined for any
+ *  other body, which checked no key. */
+export function callerOf(bytes) {
+  let body;
+  try {
+    body = JSON.parse(bytes.toString("utf8"));
+  } catch {
+    return undefined;
+  }
+  return callerIn(body);
+}
+
+/** callerOf for a body already parsed. */
+export function callerIn(body) {
+  if (body === null || typeof body !== "object" || Array.isArray(body) || !CALLER_KINDS.has(body.kind)) return undefined;
+  const key = callerRefOf(body.key);
+  const workspace = callerRefOf(body.workspace);
+  return key === undefined || workspace === undefined ? undefined : { kind: body.kind, key, workspace };
+}
+
+/** Whether the server says it serves GET /caller (`features.caller: true` in its capabilities, read with no key). A
+ *  capabilities read that fails in any way says no: the key check that follows then reports the server as it finds it. */
+export async function servesCaller(base) {
+  try {
+    return (await capabilitiesOf(base))?.features?.caller === true;
+  } catch {
+    return false;
+  }
+}
+
+// `agentrun whoami`: the server every command here talks to, and where the key it sends comes from, once that server has
+// taken the key. Where the server's capabilities say it serves GET /caller (features.caller), that is the check, and its
+// answer, the credential's kind, its key's id and name and the workspace the request acts in (caller/1), is printed as
+// `caller`. Else the check is GET /agents?limit=1, the read `agentrun login` checks a token with, and `caller` is null.
+// Capabilities answers anyone, with no key or a revoked one, so a 200 there proves nothing about the key; it is read with
+// no key. The key is named by its source alone (AGENTRUN_API_KEY, the config `agentrun login` wrote, AGENTRUN_TOKEN, or
+// this machine's server token) and the file that holds it, never by any part of it. The address and the key are chosen
+// as every command chooses them (cli.mjs targetOf), so this machine's server token goes only to this machine's server.
+// A refused key, a server not reached and no key end as every command's do: 4, 3 and 4.
+export const WHOAMI = {
+  command: ["whoami"],
+  pathParams: [],
+  summary: "Say which server the CLI talks to, where its key comes from and, where the server says, who that key is, once the server takes it",
+  route: "GET /caller where capabilities.features.caller says the server serves it, else GET /agents?limit=1, to check the key",
+  help: [],
+  options: {},
+  async run({ values, env, io, cli }) {
+    const target = cli.targetOf(values, env);
+    const client = cli.clientOf(target, io);
+    const named = { base_url: target.base, key: target.source.key, key_file: target.source.file, accepted: true };
+    if (await servesCaller(target.base)) {
+      const asked = await cli.request(client, { method: "GET", path: "/caller", headers: {} });
+      if (asked.code !== undefined) return asked.code;
+      const caller = callerOf(asked.bytes);
+      if (caller === undefined) {
+        io.stderr.write(`The server at ${target.base} answered GET /v2/caller with ${asked.response.status}, not a caller: its capabilities say it serves the route, but its answer is not one.\n`);
+        return 1;
+      }
+      client.print({ ...named, caller });
+      return 0;
+    }
+    const read = await cli.request(client, { method: "GET", path: "/agents?limit=1", headers: {} });
+    if (read.code !== undefined) return read.code;
+    // Only the agents list counts: a 200 from another route or another kind of server checked no key.
+    if (!isAgentsList(read.bytes)) {
+      io.stderr.write(`The server at ${target.base} answered the key check with ${read.response.status}, not an agents list; it is not an AgentRun API, or not at that address.\n`);
+      return 1;
+    }
+    client.print({ ...named, caller: null });
+    return 0;
+  },
+};

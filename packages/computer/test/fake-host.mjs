@@ -5,10 +5,12 @@
 // as the real one does), an Archil computer's root steps by verb, and a pid1 machine's entrypoint. Nothing reaches the
 // network, and no vendor SDK is loaded.
 import { createHash } from "node:crypto";
+import { posix } from "node:path";
 import { DEADLINE_LABEL } from "../dist/drift.js";
 import { HostError } from "../dist/host.js";
 import { EGRESS_POLICY as POLICY, EGRESS_RELAY as RELAY } from "../dist/hosted/network.js";
-import { PROTOCOL_VERSION } from "../dist/protocol.js";
+import { MAX_CHUNK_BYTES, PROTOCOL_VERSION } from "../dist/protocol.js";
+import { tarOf } from "../dist/tar.js";
 import { GOOD_PREFLIGHT, mountsOf, rootVerb } from "./fake-archil.mjs";
 import { scriptOfWords } from "./fake-shell.mjs";
 import { netDevText } from "./net-dev.mjs";
@@ -59,6 +61,23 @@ export function deferred() {
 	return { promise, resolve, reject };
 }
 
+/**
+ * The file the kernel opens for path in m: a component at a time, a symlinked directory in m.links followed as it is
+ * met, so a ".." after one leaves its target, not the directory that holds the link.
+ */
+function opened(m, path) {
+	let at = "";
+	for (const part of path.split("/")) {
+		if (part === "" || part === ".") continue;
+		at = part === ".." ? at.slice(0, Math.max(0, at.lastIndexOf("/"))) : `${at}/${part}`;
+		at = m.links?.get(at) ?? at;
+	}
+	return at || "/";
+}
+
+/** The file computerd's files.read opens for path in m: the path cleaned (filepath.Clean), then opened. */
+const daemonOpens = (m, path) => (path.startsWith("/") ? opened(m, posix.normalize(path)) : path);
+
 /** A stream an exec'd process writes, read as an async iterable until it ends. */
 function feed() {
 	const queue = [];
@@ -107,10 +126,17 @@ const START = Date.now();
  *  - notListening: how many bridges find no daemon before one does;
  *  - box: what the daemon reports (hello patch, uid, gid, status, interfaces, reached, accepted, quiet, raised, and
  *    workspace, the stat of a synced folder's directory: { path, type, owner "uid:gid", mode }, else install's);
- *  - display: "ok", "never", "dies", or, with the display up, "manager missing" (the window manager does not start) or
- *    "manager dies" (it ends at once);
+ *  - display: "ok", "never", "dies", or, with the display up, "manager missing" (the window manager computerd starts
+ *    finds no dbus-run-session) or "manager dies" (it ends at once);
  *  - lingers: { reads, lists, state } after a delete, a lingering read in state (running unless given); fileApi: false
  *    for a host with no upload;
+ *  - download: true for a host with download (src/host.ts), which reads a machine's files as root; stage: how the
+ *    read-stage script copies a file as the daemon's user, "ok", "fail" (it reads none) or "short" (its copy one byte
+ *    short, as a file that changed since the daemon read it); a test may give a machine links (m.links, a Map of a
+ *    symlinked directory's path to its target), which a file's open follows (opened): the daemon's, after it cleans the
+ *    path as computerd does, and read-stage's cat, which opens the path as given; treeStage: how tree-stage makes a
+ *    pull's tar as the daemon's user, "ok" (the daemon's own tar), "fail" (it makes none) or "big" (cut off at its
+ *    file-size limit); the daemon's tar.pull and tree-stage both give tarOfPath's archive;
  *  - timer: "ok" (extend moves the end and the deadline label: the vendor's timer, or with lifetime janitor the label
  *    alone, rounded up to a whole second), "limit" (extend throws a HostError limit, nothing moves), or "none" (a host
  *    with no extend);
@@ -144,6 +170,9 @@ export function fakeHost({
 	display = "ok",
 	lingers,
 	fileApi = true,
+	download = false,
+	stage = "ok",
+	treeStage = "ok",
 	onStep = () => {},
 	archil = {},
 	timer = "ok",
@@ -161,7 +190,7 @@ export function fakeHost({
 } = {}) {
 	const machines = new Map();
 	const held = [];
-	const fake = { machines, calls: [], events: [], requests: [], rootRuns: [], syncs: [], uploads: [] };
+	const fake = { machines, calls: [], events: [], requests: [], rootRuns: [], syncs: [], uploads: [], stages: [], treeStages: [], downloads: [] };
 	let waitingBridges = notListening;
 	const step = async (name, ctx, machine) => {
 		fake.calls.push([name, machine?.id]);
@@ -232,7 +261,8 @@ export function fakeHost({
 		if (method === "hello") {
 			const groups = displayUp ? [...DESKTOP_GROUPS] : [...LINUX_GROUPS];
 			if (m.xvfb && (display === "ok" || display.startsWith("manager "))) m.displayUp = true;
-			return result({ ...m.box.hello, groups, kind: displayUp ? "desktop" : "linux", ...(m.box.helloPatch ?? {}) });
+			const windowManager = windowManagerOf(m, displayUp);
+			return result({ ...m.box.hello, groups, kind: displayUp ? "desktop" : "linux", ...(windowManager ? { windowManager } : {}), ...(m.box.helloPatch ?? {}) });
 		}
 		if (method === "ping") return result({});
 		if (method === "files.read" && params.path === "/proc/self/mounts") return result({ data: Buffer.from(mountsOf(m.box)).toString("base64"), size: 0, eof: true });
@@ -256,6 +286,35 @@ export function fakeHost({
 		if (method === "files.read" && params.path === "/proc/self/net/dev") {
 			const text = netDevText(m.box.interfaces);
 			return result({ data: Buffer.from(text).toString("base64"), size: text.length, eof: true });
+		}
+		if (method === "files.read" && m.files.has(daemonOpens(m, params.path))) {
+			// A regular file, as computerd reads one: at most one chunk from the offset, eof once the read reaches its size.
+			const bytes = m.files.get(daemonOpens(m, params.path));
+			const offset = params.offset ?? 0;
+			const length = params.length ?? MAX_CHUNK_BYTES;
+			const data = bytes.subarray(offset, offset + length);
+			return result({ data: data.toString("base64"), eof: data.length < length || offset + data.length >= bytes.length, size: bytes.length });
+		}
+		if (method === "tar.pull.begin") {
+			const tar = tarOfPath(m, params.path);
+			if (tar === undefined) return error("not_found", `${params.path}: no such file or directory`);
+			m.pulls ??= new Map();
+			m.pullCount = (m.pullCount ?? 0) + 1;
+			const id = `pull-${m.pullCount}`;
+			m.pulls.set(id, { tar, read: 0 });
+			return result({ id });
+		}
+		if (method === "tar.pull.read") {
+			const pull = m.pulls?.get(params.id);
+			if (pull === undefined) return error("not_found", `no pull "${params.id}" on this connection: it ended, or was never begun`);
+			const size = params.maxBytes ?? MAX_CHUNK_BYTES;
+			const data = pull.tar.subarray(pull.read, pull.read + size);
+			pull.read += data.length;
+			return result({ data: data.toString("base64"), eof: data.length < size });
+		}
+		if (method === "tar.pull.end") {
+			m.pulls?.delete(params.id);
+			return result({});
 		}
 		if (method === "files.stat") {
 			if (params.path === "/proc/self/cwd") return result({ path: params.path, type: "symlink", target: m.box.cwd });
@@ -293,15 +352,11 @@ export function fakeHost({
 			return result({ exitCode: 0, stdout: Buffer.from(`${argv.join(" ")}\n`).toString("base64"), stderr: "", timedOut: false, truncated: false });
 		}
 		if (method === "process.start") {
-			const manager = params.argv.some((arg) => arg.includes("xfwm4"));
-			if (manager && display === "manager missing") return error("not_found", `${params.argv[0]}: executable file not found in $PATH`);
 			const entry = { id: `p${m.processes.length + 1}`, pid: 100 + m.processes.length, argv: params.argv, running: true, exitCode: null, signal: null, stderr: "" };
 			if (params.argv[0] === "Xvfb") {
 				m.xvfb = entry;
 				if (display === "dies") Object.assign(entry, { running: false, exitCode: 1, stderr: "(EE) Fatal server error:\n(EE) Cannot establish any listening sockets\n" });
 			}
-			// A window manager that starts and ends at once, as xfwm4 does with no session bus.
-			if (manager && display === "manager dies") Object.assign(entry, { running: false, exitCode: 1, stderr: "Xfconf could not be initialized\n" });
 			m.processes.push(entry);
 			return result({ id: entry.id, pid: entry.pid });
 		}
@@ -371,14 +426,29 @@ export function fakeHost({
 	}
 
 	/** init, once the daemon is in place: what start (child) or the entrypoint (pid1) runs. */
-	function startInit(m, { deadline, user, display: shown = "", max = "", network = "" }) {
+	function startInit(m, { deadline, user, display: shown = "", max = "", network = "", windowManager = false, publicEgress = "" }) {
 		if (initFails !== undefined || m.daemon === undefined) {
 			m.initLog = `${initFails ?? `sh: ${DAEMON}: not found`}\n`;
 			return;
 		}
 		const [uid, gid] = user.split(":").map(Number);
 		Object.assign(m.box, { uid, gid });
-		m.init = { deadline, user, display: shown, max, network };
+		m.init = { deadline, user, display: shown, max, network, windowManager, publicEgress };
+	}
+
+	/**
+	 * hello's windowManager where init was given --window-manager: starting until the display is up and on the first hello
+	 * after, then running, or with display "manager missing" or "manager dies", ended in computerd's words.
+	 */
+	function windowManagerOf(m, displayUp) {
+		if (!m.init?.windowManager) return undefined;
+		const words = "the window manager computerd started (dbus-run-session -- xfwm4 --compositor=off --sm-client-disable)";
+		if (!displayUp) return { state: "starting" };
+		m.managerHellos = (m.managerHellos ?? 0) + 1;
+		if (m.managerHellos === 1) return { state: "starting" };
+		if (display === "manager missing") return { state: "ended", why: `${words} ended with exit code 127 within 1 s of starting on ${m.init.display}: sh: 1: exec: dbus-run-session: not found` };
+		if (display === "manager dies") return { state: "ended", why: `${words} ended with exit code 1 within 1 s of starting on ${m.init.display}: Xfconf could not be initialized` };
+		return { state: "running" };
 	}
 
 	/** Runs one argv as the machine's root shell would. */
@@ -454,10 +524,10 @@ export function fakeHost({
 			return proc;
 		}
 		if (kind === "start") {
-			// start: [log, "sh", "-c", INIT, "sh", d, t, w, h, r, v?, m?, n?]
-			const [, , , , , , deadline, user, , , shown = "", max = "", network = ""] = script.args;
+			// start: [log, "sh", "-c", INIT, "sh", d, t, w, h, r, v?, m?, n?, g?, e?]
+			const [, , , , , , deadline, user, , , shown = "", max = "", network = "", manager = "", publicEgress = ""] = script.args;
 			queueMicrotask(() => {
-				startInit(m, { deadline, user, display: shown, max, network });
+				startInit(m, { deadline, user, display: shown, max, network, windowManager: manager !== "", publicEgress });
 				proc.exit(0);
 			});
 			return proc;
@@ -483,6 +553,39 @@ export function fakeHost({
 					return proc.exit(5);
 				}
 				m.rootOnly = [...script.args];
+				proc.exit(0);
+			});
+			return proc;
+		}
+		if (kind === "read-stage") {
+			// read-stage: [uid, gid, path, copy]: the file as the daemon's user reads it, copied to a path of root's.
+			const [uid, gid, path, copy] = script.args;
+			queueMicrotask(() => {
+				fake.stages.push({ machine: m.id, uid, gid, path, copy });
+				const bytes = m.files.get(opened(m, path));
+				if (stage === "fail" || bytes === undefined) return proc.exit(1, `cat: ${path}: Permission denied\n`);
+				m.files.set(copy, Buffer.from(stage === "short" ? bytes.subarray(0, -1) : bytes));
+				proc.exit(0);
+			});
+			return proc;
+		}
+		if (kind === "tree-stage") {
+			// tree-stage: [uid, gid, path, copy, blocks]: the pull's tar as the daemon's user makes it, written to a path of root's.
+			const [uid, gid, path, copy, blocks] = script.args;
+			queueMicrotask(() => {
+				fake.treeStages.push({ machine: m.id, uid, gid, path, copy, blocks: Number(blocks) });
+				const tar = tarOfPath(m, path);
+				if (treeStage === "fail" || tar === undefined) return proc.exit(1, `find: '${path}': Permission denied\n`);
+				// Its file-size limit, as ulimit -f holds tar to it: a tar past `blocks` 512-byte blocks fails.
+				if (treeStage === "big" || tar.length > Number(blocks) * 512) return proc.exit(1, "File size limit exceeded\n");
+				m.files.set(copy, tar);
+				proc.exit(0);
+			});
+			return proc;
+		}
+		if (kind === "read-unstage") {
+			queueMicrotask(() => {
+				m.files.delete(script.args[0]);
 				proc.exit(0);
 			});
 			return proc;
@@ -540,6 +643,8 @@ export function fakeHost({
 			display: m.pid1.display,
 			max: args.includes("--max-deadline") ? flag("--max-deadline") : "",
 			network: args.includes("--network") ? flag("--network") : "",
+			windowManager: args.includes("--window-manager"),
+			publicEgress: args.includes("--public-egress") ? flag("--public-egress") : "",
 		});
 	}
 	const chunks = (proc) => (proc.chunks.length === 0 ? undefined : Buffer.concat(proc.chunks).toString("utf8"));
@@ -581,7 +686,7 @@ export function fakeHost({
 					const args = m.boot.AGENTRUN_INIT_ARGS.split(" ");
 					const flag = (name) => (args.includes(name) ? args[args.indexOf(name) + 1] : "");
 					m.daemon = { path: DAEMON, sha256: m.boot.AGENTRUN_DAEMON_SHA256 };
-					startInit(m, { deadline: flag("--deadline"), user: flag("--user"), display: m.boot.DISPLAY ?? "", max: flag("--max-deadline"), network: flag("--network") });
+					startInit(m, { deadline: flag("--deadline"), user: flag("--user"), display: m.boot.DISPLAY ?? "", max: flag("--max-deadline"), network: flag("--network"), windowManager: args.includes("--window-manager"), publicEgress: args.includes("--public-egress") ? flag("--public-egress") : "" });
 					queueMicrotask(() => onBoot(m));
 				}
 				if (req.command) {
@@ -671,6 +776,19 @@ export function fakeHost({
 					},
 				}
 			: {}),
+		...(download && facts.connect !== "dial"
+			? {
+					async download(id, path, ctx) {
+						const m = machines.get(id);
+						await step("download", ctx, m);
+						if (gone(m)) throw new NotFound(`machine ${id} not found`);
+						const bytes = m.files.get(path);
+						if (bytes === undefined) throw new HostError("not_found", `${path}: no such file`);
+						fake.downloads.push({ machine: id, path });
+						return new Uint8Array(bytes);
+					},
+				}
+			: {}),
 		...(timer === "none"
 			? {}
 			: {
@@ -720,4 +838,34 @@ export function fakeHost({
 	fake.live = () => [...machines.values()].filter((m) => !m.deleted);
 	fake.creates = () => fake.calls.filter(([name]) => name === "create").length;
 	return fake;
+}
+
+/**
+ * The tar computerd's tar.pull gives of path in m: a file one entry named for it; a directory (a path some file of m is
+ * under) its entries named relative to it, each directory before what it holds; else undefined. Read-stage copies are
+ * not the machine's files.
+ */
+/** The mtime of every entry tarOfPath writes: one fixed second, so an archive made twice is the same bytes. */
+const FAKE_MTIME = 1_700_000_000;
+
+export function tarOfPath(m, path) {
+	const bytes = m.files.get(path);
+	if (bytes !== undefined) return tarOf([{ name: posix.basename(path), type: "file", mode: 0o644, body: bytes, mtime: FAKE_MTIME }]);
+	const below = [...m.files.keys()].filter((each) => each.startsWith(`${path}/`)).sort();
+	if (below.length === 0) return undefined;
+	const entries = [];
+	const dirs = new Set();
+	for (const each of below) {
+		const rel = each.slice(path.length + 1);
+		const parts = rel.split("/");
+		for (let depth = 1; depth < parts.length; depth++) {
+			const dir = parts.slice(0, depth).join("/");
+			if (!dirs.has(dir)) {
+				dirs.add(dir);
+				entries.push({ name: `${dir}/`, type: "dir", mode: 0o755, mtime: FAKE_MTIME });
+			}
+		}
+		entries.push({ name: rel, type: "file", mode: 0o644, body: m.files.get(each), mtime: FAKE_MTIME });
+	}
+	return tarOf(entries);
 }
