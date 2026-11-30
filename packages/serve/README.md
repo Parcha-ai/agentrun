@@ -2899,6 +2899,17 @@ Add a remote MCP server once, with its credential, and see its tools before you 
 its tools calls it on pi and on claude-agent ([below](#agents-call-a-servers-tools)). Which kind of server to choose for a
 service's CLI, and why its token never goes in the box: [Give an agent tools](../../docs/connect-tools.md).
 
+MCP and OAuth requests use the process's installed `HTTP_PROXY`/`HTTPS_PROXY` settings and `NO_PROXY` while keeping
+the address that passed the network check. Through a proxy, CONNECT names that checked IP and carries the original
+DNS hostname in the proxy-only `X-AgentRun-Target-Host` header; TLS verifies the original hostname. AgentRun's egress
+proxy independently checks the allowed name and its DNS answers and refuses a pin it cannot confirm. A proxy failure
+does not fall back to direct access. Redirects are not followed, and private-target checks remain in force.
+If the local resolver fails, the proxy selected for that URL may supply the complete answer through AgentRun's
+versioned `OPTIONS *` resolution extension. The proxy checks its allowlist and every address without connecting to the
+destination; the server then applies its own full address check before pinned CONNECT. A successful local DNS answer,
+including one refused as private, is never retried through another resolver. `NO_PROXY` keeps resolution local, and
+an unsupported proxy or invalid reply fails closed.
+
 ```sh
 curl -X POST "$BASE/v2/settings/mcp-servers/preview" -H "authorization: Bearer $TOKEN" -H 'content-type: application/json' \
   -d '{"url": "https://mcp.example.com/mcp", "auth": {"type": "bearer", "token": "..."}}'
