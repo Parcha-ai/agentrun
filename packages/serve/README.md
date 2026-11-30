@@ -45,7 +45,7 @@ subagents report `unsupported`. Observing a session never enrolls its project or
 Node 24.22.3 or later. In a checkout of this repository:
 
 ```sh
-npm ci --ignore-scripts && npm run build
+pnpm install --frozen-lockfile && pnpm run build
 cat > faux.mjs <<'JS'
 export default (context, faux) => faux.message("The answer is 42.");
 JS
@@ -618,8 +618,11 @@ runners by backlog, not by CPU. It gives:
 
 It names no run, agent or address. Each runner also prints metric lines in the server's log format, which a log-based
 metric counts: `runner_claimed` (`took_over=1` when it took over a run whose lease ran out), `runner_hand_back` with its
-`cause` (`drain`, `interrupted`, `end_retry`, `give_back`, or `claim_lost` with its `why`), `runner_drained` once per close
-that held a run (`ms`, `held`, `left`), and `runner_gauge` every minute (`active`, `slots`, `rss_mib`).
+`cause` (`drain`, `interrupted`, `end_retry`, `give_back`, or `claim_lost` with its `why`, and `late_ms` when its renew
+deadline passed: how late that deadline fired), `runner_claim_revived` (`late_ms`) when a deadline that fired late because
+the runner's process was held was followed by one renew that kept the claim, `runner_drained` once per close that held a
+run (`ms`, `held`, `left`), and `runner_gauge` every minute (`active`, `slots`, `rss_mib`, and `loop_delay_ms`, the
+longest its event loop was held that minute).
 
 `GET /v2/health`, with no credential like capabilities, answers `200 {status: "ok", checks: {store: "ok", disk: "ok"}}`
 when the agent store opens for a read and the data directory's disk has at least 64 MiB free (`AGENTRUN_MIN_FREE_MB`),
@@ -633,11 +636,20 @@ A run's runner renews its claim on the run every 10 s, for a claim of 30 s. A ru
 time, writes nothing more to the run, and the store refuses any write under a claim the run has moved past. On SQLite
 the runner counts a claim's 30 s from when the store granted it, not from when it asked, so a claim or renew that
 waited for a busy disk keeps the time the store gave it; the runner still stops 5 s before the store's claim runs out.
-On Postgres it counts from when it asked. A renew the store never answers in time still loses the run. Once the
+On Postgres it counts from when it asked. On SQLite a renew runs on a connection of its own, so it never waits behind
+the writes queued on the runner's. A claim's deadline that fires late (the runner's process was held: a stalled disk, a
+long pause) renews the claim once before giving it up: the renew is fenced on the claim's epoch and runner, so another
+runner that claimed the run meanwhile always wins, and the runner's own poll never claims a run it still holds. A
+commit on its way when the deadline fired, refused on the lease that ran out, is written under the claim the renew
+keeps. A renew
+the store never answers in time (on SQLite, 8 s from its call, its connection's open included) still loses the run. Once the
 claim lapses another runner claims the run and resumes it from its journal. A run's own computer doesn't survive a
 runner loss, a crash, a server stop or a park (the claim that resumes the run starts a new one, and says so on the
 timeline and, once, to the model as an "AgentRun server note"), and the agent's own computer, a persistent setting, does.
-The exception is a park's keep: a desktop, phone or sandbox a park keeps for 10 minutes comes back to the run's resume.
+The exceptions are a park's keep: a desktop, phone or sandbox a park keeps for 10 minutes comes back to the run's resume;
+and a runner taking back its own run: a claim lost while its runner goes on leaves that computer running for one minute,
+and the same runner's next claim of the run (same process) attaches it again, its files, processes and folder's mount
+(with its Archil credential) as they were.
 One that only its runner can reach (a Docker container, a machine that dials the server) brings the run back to that
 runner while it is up; a stop or cancel never waits for it, and the run's end deletes the machine. `agentrun-serve runner --check --data DIR --name N`
 (or `AGENTRUN_RUNNER_NAME=N` in place of `--name`) checks the runner's environment by name (its store, its seal key,
@@ -1132,8 +1144,9 @@ ask puts it to a person); one with no `save_as` is held to the kind's setting al
 agent's tools: an agent not given `write` is not offered it, and the gate refuses one anyway whatever `write`'s setting
 says, as a script's `computer.files.write` does. `save_as` is offered only
 where the gate would let a save through: not with `write` set to deny, nor set to ask on a server where no one can
-approve. On a desktop or a phone the run's folder is not mounted in (one with `exec: false`, or a provider that mounts
-none), the model is told this once in the run, as the server's note, after a due cap wrap-up; a run whose saves the
+approve. On a desktop or a phone the run's folder is not mounted in (a provider that mounts none, or a desktop whose
+machine runs no programs; a desktop whose agent has `exec: false` is mounted where its provider mounts), the model is
+told this once in the run, as the server's note, after a due cap wrap-up; a run whose saves the
 gate would refuse is told instead that screenshots can't be saved to the run's files.
 
 A kind with no provider, a provider that does not serve the kind, or a provider whose required keys are not saved is
@@ -2176,7 +2189,7 @@ agent_not_runnable`, with `details.unbound` and `details.missing`).
 | `bash_signal` | Send a background process's group `TERM`, `INT` or `KILL`: `{id, signal}` | an agentic definition whose place is a sandbox | no, no |
 | `bash_list` | List the run's background processes: id, state or exit code, output size, start time and command | an agentic definition whose place is a sandbox | no, no |
 | `ask_person` | Ask the person who started the run; the turn ends until a message answers | nothing | no, no |
-| `web_fetch` | Read one web page from a public host through Parallel's extract where the server holds a Parallel key (the default, `auto`), else keyless Firecrawl, with the guarded direct fetch behind either, or the guarded direct fetch alone where `kernel` is picked ([search and fetch](#search-and-fetch)), a part at a time: `{url, offset?, max_chars?, objective?}` in (`objective`, what the page is read for, is passed to the run's Web; with no classifier in the run it changes nothing), a Page out, `{ok, url, status, title, text, chars, truncated?, original_chars?, beyond_read?, offset?, next_offset?, html_chars?, converted?, links, links_omitted?, via, parallel?, refused?, error?}` | nothing (`PARALLEL_API_KEY` for Parallel, one billed extract a page a run) | yes, yes |
+| `web_fetch` | Read one web page from a public host through Parallel's extract where the server holds a Parallel key (the default, `auto`), else keyless Firecrawl, with the guarded direct fetch behind either, or the guarded direct fetch alone where `kernel` is picked ([search and fetch](#search-and-fetch)), a part at a time: `{url, offset?, max_chars?, objective?}` in (`objective`, what the page is read for, is passed to the run's Web; with no classifier in the run it changes nothing), a Page out, `{ok, url, status, title, text, chars, truncated?, original_chars?, beyond_read?, offset?, next_offset?, html_chars?, cut_bytes?, converted?, links, links_omitted?, via, parallel?, refused?, error?}` | nothing (`PARALLEL_API_KEY` for Parallel, one billed extract a page a run) | yes, yes |
 | `web_search` | Search the web, natively where the harness or the model's provider can, else through Parallel where the server holds its key, else keyless through Exa, or through the provider picked ([search and fetch](#search-and-fetch)): `{objective, queries?, n?}` in (`query` is deprecated: a model's call must give `objective`, which the schema requires; a workflow call node's `{query}` alone is still searched as the objective and its one query), `{provider, objective, queries, results: [{url, title, snippet, published?}], text?}` or `{error}` out | nothing (`PARALLEL_API_KEY` for Parallel) | yes, yes |
 | `web_save` | Download one file from a public URL into the run's `work/` and keep it there, for a link that expires (a generated image, audio or video): `{url, path}` in, `path` relative to `work/` and a bare name under `media/`; `{ok: true, path, bytes, content_type, duration_s?, url}` or `{ok: false, url, refused \| error}` out, `duration_s` its length in seconds when it is audio or video whose bytes give it (below). Never overwrites | nothing | no, no |
 | `browser` | A hosted browser, Browserbase's or Kernel's, on pi-browser's durable adapter: `snapshot`, `run`, `screenshot`, `browser_read`, `browser_release`, `browser_relaunch`, `browser_downloads` and `browser_upload` (into and from the run's `work/`); Kernel keeps no downloads, so a run on Kernel has no `browser_downloads` | `BROWSERBASE_API_KEY` and `BROWSERBASE_PROJECT_ID`, or `KERNEL_API_KEY` | yes, no |
@@ -2207,7 +2220,11 @@ characters (scripts and styles aside) is cut before it is read: every part gives
 length, and no `original_chars`, its text is the start of the page, and the last part's line says `The page was cut at
 1,000,000 characters of HTML before reading; the rest wasn't read.` `converted: "text"` says the text is the page's
 plain text, its conversion to markdown having run out of time. A page is read to its first 1,000,000 characters: an
-`offset` at or past them is refused, and the last part a read reaches of a longer page has `beyond_read`. The links,
+`offset` at or past them is refused, and the last part a read reaches of a longer page has `beyond_read`. A page
+fetched directly whose body is over 5 MiB is read to its first 5 MiB, never refused for its size: every part gives
+`cut_bytes`, its text is the start of the page, and the last part's line says the rest wasn't read. Of a page some of
+which web_fetch can't reach (its body or HTML cut, its text past 1,000,000 characters), each part that shows it says
+so, and on a run granted `web_save` the line says to save the whole page as a file with it and read that file. The links,
 absolute http(s) only, each once without its fragment, are the page's link targets and the URLs written out in its
 text (a JSON body's: those of its string values, so an API's `url` or `shortlink` field is one; an XML body's, an Atom
 or RSS feed's, read with its entities undone, so an entry's `<link href>` is one); an HTML page fetched
@@ -5012,7 +5029,7 @@ says to open the link. Either cookie takes the place of `Authorization: Bearer` 
 and its body is `application/json`, or, on a `PUT` or `POST` to a route that takes bytes (`PUT /v2/files/{id}`,
 `POST /v2/files`), of any content type. A request that sends an `Authorization` header is checked on that header alone.
 
-The repository's `npm ci && npm run build` builds the console (`apps/console`) first, and the server's build copies it
+The repository's `pnpm install --frozen-lockfile && pnpm run build` builds the console (`apps/console`) first, and the server's build copies it
 into `dist/console`; the image always carries it. A server built without it answers `/` with a 404 that says so. `/console/`
 (the console's address before) and `/setup` and `/sign-in` (the old page's, which the printed setup link still names)
 send the browser to `/`, which keeps a link's `#code`.
@@ -5125,6 +5142,13 @@ left out: 2 sessions still being written: they come in next time
    (retryable) under the first's key and body, `idempotency_mismatch` under its key with another body, `run_exists`
    otherwise. A reservation a server left when it went down mid-create is taken over after 10 minutes.
    `GET /capabilities` says the server takes the field (`features.caller_run_id`).
+   A caller that lost a create's answer reads what its `Idempotency-Key` holds without sending the create again: the
+   same route with `AgentRun-Replay-Only: true` and the key (`features.replay_only`). It reads no body and starts
+   nothing: `202` with the kept answer or the run the store started under the key (`input` null, and none of the
+   create's launch secrets), else `409 idempotency_in_progress` while a create under the key is at work on any server on
+   the store (each keyed create marks itself in the store's settings from before its body is read until it answers), else
+   `404`. A mark the store refuses to write is logged and the create goes on unmarked; one it refuses to remove counts
+   for 10 minutes at most.
 2. A runner (by default the one beside the server) claims the `queued` run for 30 s and renews the claim every 10 s. At
    the claim it opens the run's folder (`DIR/disk/agents/<agent>/runs/<id>/work`), reads the launch record and picks
    the run's loop: a workflow revision runs on the workflow loop, a learning run on the learning loop, and every
@@ -6339,8 +6363,8 @@ carries no cost at all, as from a provider that does not price the model. The te
 ## Test
 
 ```sh
-npm run build
-npm test -w @parcha/agentrun-serve
+pnpm run build
+pnpm --filter @parcha/agentrun-serve test
 ```
 
 The tests start a real runner on the faux model, both kinds of run: no key, no network.

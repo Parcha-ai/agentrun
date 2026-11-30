@@ -430,7 +430,7 @@ test("a call or an answer past the channel's cap fails as FrameTooLarge on the c
   const child = new Channel(b, { maxFrame: 4096 });
   child.expose("big", () => "y".repeat(8192));
   child.expose("echo", (_method, args) => args[0]);
-  const named = (error) => error instanceof FrameTooLarge && error.limit === 4096 && error.bytes > 8192 && error.message.includes(String(error.bytes)) && error.message.includes("4096");
+  const named = (error) => error instanceof FrameTooLarge && Number(/(\d+) bytes/.exec(error.message)?.[1]) > 8192 && error.message.includes("past the channel's 4096");
   // The answer is refused on the child's side and crosses back as an error: still a FrameTooLarge here.
   await assert.rejects(runner.call("big", "it", []), named, "an answer");
   await assert.rejects(runner.call("echo", "it", ["x".repeat(8192)]), named, "a call");
@@ -447,7 +447,7 @@ test("a call past the channel's cap names what it called, even when the call has
   child.expose("echo", (_method, args) => args[0]);
   child.expose("tools", () => ({ save: (value) => value.length }));
   const big = "x".repeat(8192);
-  const says = (what) => (error) => error instanceof FrameTooLarge && error.message.startsWith(`${what} is ${error.bytes} bytes, past the channel's 4096`);
+  const says = (what) => (error) => error instanceof FrameTooLarge && new RegExp(`^${what} is \\d+ bytes, past the channel's 4096`).test(error.message);
   // A function handed across is called with no method name; a stand-in called at its root, likewise.
   const handed = await runner.call("tools", "", []);
   await assert.rejects(handed.save(big), says("a call of a handed function"), "a handed function");

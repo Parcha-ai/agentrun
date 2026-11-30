@@ -77,8 +77,9 @@ export type PublicFetchOptions = {
   maxRedirects?: number;
 };
 
-/** The answer that ended the redirects: its URL, status and type, and its body when it is a 2xx text answer. */
-export type PublicAnswer = { url: string; status: number; contentType: string; body: string | null };
+/** The answer that ended the redirects: its URL, status and type, and its body when it is a 2xx text answer. `cut` when
+ *  that body is only its first `maxBytes` (publicFetch's `cut`): the rest was not read. */
+export type PublicAnswer = { url: string; status: number; contentType: string; body: string | null; cut?: true };
 
 /** The content types read as text: any text/*, application/json and application/xml, and any application/<name>+xml
  *  or application/<name>+json (atom, rss, xhtml, ld+json), so a site's feed reads like its pages. Anything else (a PDF,
@@ -133,11 +134,12 @@ function bomEncoding(bytes: Uint8Array): string | undefined {
 
 /** A text page's `bytes` as text, decoded as a browser decodes it: by its byte order mark, else its Content-Type's
  *  `charset`, else (an HTML page) its <meta> charset in the first 1024 bytes, else UTF-8. A label no encoding goes by is
- *  passed over for the next. The mark itself is not kept. Bytes the charset cannot read become U+FFFD. */
-function pageText(bytes: Uint8Array, contentType: string): string {
+ *  passed over for the next. The mark itself is not kept. Bytes the charset cannot read become U+FFFD. Of a body `cut`
+ *  short, a character the cut splits is left out, never decoded as U+FFFD: the decoder is not flushed at the end. */
+function pageText(bytes: Uint8Array, contentType: string, cut = false): string {
   const bom = bomEncoding(bytes);
   const decoder = (bom ? new TextDecoder(bom) : undefined) ?? decoderFor(charsetParam(contentType), false) ?? (HTML_TYPE.test(contentType) ? metaDecoder(bytes) : undefined) ?? new TextDecoder("utf-8");
-  return decoder.decode(bytes);
+  return cut ? decoder.decode(bytes, { stream: true }) : decoder.decode(bytes);
 }
 
 /** The answer that ended the redirects, as `publicDownload` gives it: its URL, status and type, and its bytes when it is a
@@ -237,10 +239,30 @@ async function readCapped(body: ReadableStream<Uint8Array>, maxBytes: number, ov
   for (const reader = body.getReader(); ; ) {
     const { done, value } = await nextChunk(reader, signal);
     if (done) break;
+    // Refused as it passes the cap, before anything read is joined: a refused body is never copied.
     if ((size += value.length) > maxBytes) { await reader.cancel(); throw refusedError(over); }
     chunks.push(value);
   }
   return Buffer.concat(chunks);
+}
+
+/** `body`'s first `maxBytes`, and whether it went on past them (`cut`): read until it ends or passes them, then the rest
+ *  cancelled unread (publicFetch's `cut`; readCapped refuses instead). `signal` as readCapped's. */
+async function readUpTo(body: ReadableStream<Uint8Array>, maxBytes: number, signal?: AbortSignal): Promise<{ bytes: Buffer; cut: boolean }> {
+  const chunks: Uint8Array[] = [];
+  let size = 0;
+  for (const reader = body.getReader(); ; ) {
+    const { done, value } = await nextChunk(reader, signal);
+    if (done) break;
+    if (size + value.length > maxBytes) {
+      chunks.push(value.subarray(0, maxBytes - size));
+      await reader.cancel();
+      return { bytes: Buffer.concat(chunks), cut: true };
+    }
+    size += value.length;
+    chunks.push(value);
+  }
+  return { bytes: Buffer.concat(chunks), cut: false };
 }
 
 /** `body`, whose host stated it is `length` bytes, read into one buffer of that length, allocated before the first chunk:
@@ -278,10 +300,12 @@ function statedLength(headers: Headers): number | undefined {
  * body. Refused (`BrowserFailureError` `refused`), on the first hop or a redirect: a scheme other than http(s) (other
  * than https, with `httpsOnly`); a URL holding a user name or password; a host that is local by name or resolves to any
  * private address; a port other than 80
- * or 443; too many redirects (any, with `maxRedirects` 0); a 2xx body that is not text or is over the cap. `signal` ends the fetch at any point, a
+ * or 443; too many redirects (any, with `maxRedirects` 0); a 2xx body that is not text or is over the cap. With `cut`, a
+ * body over the cap is not refused: its first `maxBytes` are read and decoded (a character the cut splits dropped), the
+ * rest is never read, and the answer says `cut`. `signal` ends the fetch at any point, a
  * hop's name lookup included (it rejects with the signal's reason), and an aborted hop is never dialled.
  */
-export async function publicFetch(url: string, options: PublicFetchOptions = {}): Promise<PublicAnswer> {
+export async function publicFetch(url: string, options: PublicFetchOptions & { cut?: boolean } = {}): Promise<PublicAnswer> {
   const maxBytes = capOf(options);
   return publicHops(url, options, "text/html,text/plain;q=0.9,*/*;q=0.1", async (res, target) => {
     const contentType = res.headers.get("content-type") ?? "";
@@ -289,6 +313,11 @@ export async function publicFetch(url: string, options: PublicFetchOptions = {})
     // A 2xx with no body at all (204, 205) is an empty page, whatever type it names.
     if (!res.body) return { url: target.href, status: res.status, contentType, body: "" };
     if (!TEXT_TYPE.test(contentType)) throw refusedError(`refused: ${contentType || "an unknown content type"} is not text`);
+    if (options.cut) {
+      const { bytes, cut } = await readUpTo(res.body, maxBytes);
+      if (!cut) return { url: target.href, status: res.status, contentType, body: pageText(bytes, contentType) };
+      return { url: target.href, status: res.status, contentType, body: pageText(bytes, contentType, true), cut: true };
+    }
     const body = await readCapped(res.body, maxBytes, `refused: the page is over ${maxBytes === PUBLIC_MAX_BYTES ? "5 MiB" : `${maxBytes} bytes`}`);
     return { url: target.href, status: res.status, contentType, body: pageText(body, contentType) };
   });

@@ -2240,3 +2240,92 @@ test("a follow-up whose take-back a stopped run's end beat (the end marked the k
   assert.equal(computerReadyWords(said[0]), "The sandbox is ready: Linux (amd64), from Docker. It's a new sandbox: the one before is gone, with what was on it.");
   await resumed.release();
 });
+
+// A claim this runner lost while the runner goes on (its process held past the claim's lease, say), and the run's next
+// claim. The lost claim's loop lets its spec go as a loss does: SpecHolds' release, the runner's fence saying the claim
+// was lost (`lost`). A computer left so waits one minute for the same runner's next claim.
+const LEFT_MS = 60_000;
+
+/** Claim `epoch` of run-1 by `holder`, then its loss: the spec's release with the claim lost, its tools' end recorded. */
+async function lostClaim(one, epoch, holder) {
+  const claimed = await one.claim(epoch, {}, { holder });
+  one.account.computers.get("c1").outside = "/tmp/render-in-progress";
+  const ended = [];
+  const holds = new SpecHolds();
+  holds.hold({ computer: claimed, tools: { end: async () => void ended.push("tools") }, stillHolds: () => false, lost: () => true });
+  await holds.release();
+  return { claimed, ended };
+}
+
+/** `check` once it holds, turning the event loop (setImmediate: a test's mocked setTimeout does not stop it). */
+async function settled(check, what) {
+  for (let turn = 0; turn < 200; turn += 1) {
+    if (await check()) return;
+    await new Promise((resolve) => setImmediate(resolve));
+  }
+  assert.fail(`never: ${what}`);
+}
+
+const intervalOf = async (one, id) => (await one.store.computerIntervals.forRun("run-1")).find((row) => row.providerId === id);
+
+test("a sandbox whose claim this runner lost is the same sandbox at the same runner's next claim: nothing deleted, its background processes not ended, never called a new one", async () => {
+  const one = await server(SANDBOX);
+  const { ended } = await lostClaim(one, 1, RUNNER_A);
+  assert.deepEqual(deletes(one.account), [], "the lost claim's release deletes nothing");
+  assert.deepEqual(ended, [], "the run's background processes are not ended: they run on in the sandbox");
+  assert.equal(one.mounts.revoked, 0, "its mount credential is left in place");
+
+  const said = [];
+  const again = await one.claim(2, { hadComputer: async () => true, onConnected: (words) => void said.push(words) }, { holder: RUNNER_A });
+  assert.deepEqual(creates(one.account), ["c1"], "no create");
+  assert.deepEqual(deletes(one.account), [], "nothing deleted at the next claim");
+  assert.equal(again.computer.kind, "sandbox");
+  assert.deepEqual([again.replaced, again.keeps], [undefined, "sandbox"], "not replaced (no replaced line, no note); kept at a later park");
+  assert.equal(again.fresh, undefined, "not one this claim started: what the lost claim left in it may still run");
+  assert.equal(one.account.computers.get("c1").outside, "/tmp/render-in-progress", "what ran in it is still there");
+  assert.equal(said.length, 1);
+  assert.equal(computerReadyWords(said[0]), "The sandbox is ready: Linux (amd64), from Docker.");
+  assert.equal(one.mounts.inherited, 1, "the lost claim's mount credential is this claim's");
+  assert.equal((await intervalOf(one, "c1"))?.endedAt, null, "its interval goes on");
+  await again.release();
+  assert.deepEqual(deletes(one.account), ["c1"], "the run's end lets it go");
+});
+
+test("a sandbox whose claim this runner lost, claimed next by another runner or by this runner's name in a new process: a new sandbox, the lost one deleted", async () => {
+  for (const [who, holder] of [["another runner", RUNNER_B], ["a new process of the runner", { ...RUNNER_A, incarnation: "inc-a-2" }]]) {
+    const one = await server(SANDBOX);
+    await lostClaim(one, 1, RUNNER_A);
+    const said = [];
+    const again = await one.claim(2, { hadComputer: async () => true, onConnected: (words) => void said.push(words) }, { holder });
+    assert.deepEqual(creates(one.account), ["c1", "c2"], `${who}: a new sandbox`);
+    assert.deepEqual(deletes(one.account), ["c1"], `${who}: the lost one deleted before it`);
+    assert.deepEqual(again.replaced, { kind: "sandbox", folderKept: false }, who);
+    assert.equal(computerReadyWords(said[0]), "The sandbox is ready: Linux (amd64), from Docker. It's a new sandbox: the one before is gone, with what was on it.", who);
+    assert.notEqual((await intervalOf(one, "c1"))?.endedAt, null, `${who}: the lost one's interval ended`);
+    await again.release();
+  }
+});
+
+test("a sandbox whose claim this runner lost, never claimed again by this runner: deleted after LEFT_MS, its interval ended and its mount credential revoked", async (t) => {
+  const one = await server(SANDBOX);
+  t.mock.timers.enable({ apis: ["setTimeout"] });
+  await lostClaim(one, 1, RUNNER_A);
+  assert.deepEqual(deletes(one.account), [], "left running at the loss");
+  t.mock.timers.tick(LEFT_MS - 1);
+  assert.deepEqual(deletes(one.account), [], "still left just before LEFT_MS");
+  t.mock.timers.tick(1);
+  await settled(async () => deletes(one.account).length > 0 && (await intervalOf(one, "c1"))?.endedAt != null && one.mounts.revoked === 1, "the left sandbox deleted, its interval ended, its mount credential revoked");
+  assert.deepEqual(deletes(one.account), ["c1"], "deleted at LEFT_MS");
+});
+
+test("a claim not lost, or lost with no fence to say so, lets its sandbox go at the release as before", async () => {
+  for (const lost of [undefined, () => false]) {
+    const one = await server(SANDBOX);
+    const claimed = await one.claim(1, {}, { holder: RUNNER_A });
+    const ended = [];
+    const holds = new SpecHolds();
+    holds.hold({ computer: claimed, tools: { end: async () => void ended.push("tools") }, stillHolds: () => true, ...(lost ? { lost } : {}) });
+    await holds.release();
+    assert.deepEqual([deletes(one.account), ended], [["c1"], ["tools"]], "deleted, its processes ended");
+  }
+});

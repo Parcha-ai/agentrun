@@ -633,6 +633,7 @@ export interface components {
     thinking?: string[];
     learning?: "on" | "off";
     caller?: boolean;
+    replay_only?: boolean;
     caller_run_id?: boolean;
     run_learning?: boolean;
     browser_live?: {
@@ -1219,7 +1220,7 @@ export interface components {
     retryable: boolean;
     next_action?: components["NextAction"];
     details?: {
-      reason: "server_lost_at_launch" | "server_lost_at_setup";
+      reason: "server_lost_at_launch" | "server_lost_at_setup" | "capacity" | "output_limit";
     };
     limit?: "usd" | "requests";
   };

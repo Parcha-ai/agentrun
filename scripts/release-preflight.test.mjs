@@ -8,6 +8,7 @@ import { availableParallelism, tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { readFileSync, readdirSync } from 'node:fs';
+import { npmTree } from './pnpm-lock.mjs';
 import { fold } from './changes.mjs';
 import { checkManifest, launcherPins, checkNotice, checkPublished, noticeAppendices, checkReleaseAudit, checkReleaseDispatch, checkReleaseTree, heldPackages, listedPackages, ownVersionPackages, releaseLayers, releasePackages, releasePackageNames, releasePreflight } from './release-preflight.mjs';
 
@@ -437,9 +438,12 @@ test('npx @parcha/agentrun installs the server it was released with: @parcha/age
   // This repository's own command pins its own server, and the pi packages the server takes by a range at the versions
   // this repository installs.
   const workspace = JSON.parse(readFileSync(new URL('../package.json', import.meta.url), 'utf8'));
-  const lock = JSON.parse(readFileSync(new URL('../package-lock.json', import.meta.url), 'utf8')).packages;
+  const lock = npmTree(fileURLToPath(new URL('..', import.meta.url)));
   checkManifest(repoManifest('agentrun'), 'agentrun', repoManifest('agentrun').version, workspace.license, workspace.version, launcherPins(repoManifest('serve'), lock));
 }));
+
+/** A pnpm-lock.yaml whose root installs pi-ai at `version`, and nothing else. */
+const piAiLock = (version) => `lockfileVersion: '9.0'\n\nimporters:\n\n  .:\n    devDependencies:\n      '@earendil-works/pi-ai':\n        specifier: '*'\n        version: ${version}\n\npackages:\n\n  '@earendil-works/pi-ai@${version}':\n    resolution: {integrity: sha512-AAAA}\n\nsnapshots:\n\n  '@earendil-works/pi-ai@${version}': {}\n`;
 
 test('npx @parcha/agentrun pins each pi package the server takes by a range, at the version the lockfile installs', () => fixture(async root => {
   const lock = { 'node_modules/@earendil-works/pi-ai': { version: '1.5.2' }, 'node_modules/@earendil-works/pi-durable': { version: '1.5.2' } };
@@ -448,8 +452,8 @@ test('npx @parcha/agentrun pins each pi package the server takes by a range, at 
   assert.deepEqual(launcherPins({ peerDependencies: peers }, lock), { '@earendil-works/pi-ai': '1.5.2' });
   assert.deepEqual(launcherPins({ peerDependencies: { ...peers, '@earendil-works/pi-ai': '^1.5.0' } }, lock), { '@earendil-works/pi-ai': '1.5.2' });
   assert.deepEqual(launcherPins({}, lock), {});
-  assert.throws(() => launcherPins({ peerDependencies: peers }, {}), /@earendil-works\/pi-ai is a peer of @parcha\/agentrun-serve at \*, and package-lock\.json installs no @earendil-works\/pi-ai/);
-  assert.throws(() => launcherPins({ peerDependencies: peers }, undefined), /package-lock\.json installs no @earendil-works\/pi-ai/);
+  assert.throws(() => launcherPins({ peerDependencies: peers }, {}), /@earendil-works\/pi-ai is a peer of @parcha\/agentrun-serve at \*, and pnpm-lock\.yaml installs no @earendil-works\/pi-ai/);
+  assert.throws(() => launcherPins({ peerDependencies: peers }, undefined), /pnpm-lock\.yaml installs no @earendil-works\/pi-ai/);
 
   const pins = { '@earendil-works/pi-ai': '1.5.2' };
   const pinned = { ...manifest('agentrun'), dependencies: { '@parcha/agentrun-serve': version, ...pins } };
@@ -464,12 +468,12 @@ test('npx @parcha/agentrun pins each pi package the server takes by a range, at 
   // On the tree: the server takes pi-ai at "*", the lockfile installs 1.5.2, and the command pins another: the release stops.
   const serve = JSON.parse(await readFile(join(root, 'packages', 'serve', 'package.json'), 'utf8'));
   await putJson(join(root, 'packages', 'serve', 'package.json'), { ...serve, peerDependencies: { '@earendil-works/pi-ai': '*' } });
-  await putJson(join(root, 'package-lock.json'), { lockfileVersion: 3, packages: { 'node_modules/@earendil-works/pi-ai': { version: '1.5.2' } } });
+  await writeFile(join(root, 'pnpm-lock.yaml'), piAiLock('1.5.2'));
   await putJson(join(root, 'packages', 'agentrun', 'package.json'), { ...pinned, dependencies: { '@parcha/agentrun-serve': version, '@earendil-works/pi-ai': '1.7.0' } });
   await recordPackages(root);
   await assert.rejects(preflight(root), /@parcha\/agentrun must depend on @parcha\/agentrun-serve at the release version 0\.1\.0-beta\.1 and on @earendil-works\/pi-ai at 1\.5\.2, and on nothing else/);
   // The lockfile moved to 1.7.0 and the command did not: refused the same way, naming the lock's version.
-  await putJson(join(root, 'package-lock.json'), { lockfileVersion: 3, packages: { 'node_modules/@earendil-works/pi-ai': { version: '1.7.0' } } });
+  await writeFile(join(root, 'pnpm-lock.yaml'), piAiLock('1.7.0'));
   await putJson(join(root, 'packages', 'agentrun', 'package.json'), pinned);
   await recordPackages(root);
   await assert.rejects(preflight(root), /and on @earendil-works\/pi-ai at 1\.7\.0, and on nothing else/);
@@ -593,10 +597,10 @@ test('the release workflow folds what its tag carries after the daemon is built 
   const foldStep = at('run: node scripts/changes.mjs --fold "${RELEASE_TAG#v}"');
   assert.ok(at('run: node scripts/release-ci-gate.mjs') < foldStep, 'after the tagged commit is known to have passed CI');
   // Go writes a modified tree into a binary's build info (vcs.modified, a "+dirty" version): the daemon is built before the fold.
-  assert.ok(at('- run: npm run build:daemon -w @parcha/agentrun-computer') < foldStep, 'after the daemon is built');
-  assert.ok(foldStep < at('- run: npm run export:source'), 'before the source is exported');
-  assert.ok(foldStep < at('- run: npm run verify:packages -- --console'), 'before the archives are packed and verified');
-  assert.ok(at('- run: npm run verify:packages -- --console') < at('- run: node scripts/release-preflight.mjs --tag "$RELEASE_TAG"'), 'the preflight reads the folded tree');
+  assert.ok(at('- run: pnpm --filter @parcha/agentrun-computer run build:daemon') < foldStep, 'after the daemon is built');
+  assert.ok(foldStep < at('- run: pnpm run export:source'), 'before the source is exported');
+  assert.ok(foldStep < at('- run: pnpm run verify:packages --console'), 'before the archives are packed and verified');
+  assert.ok(at('- run: pnpm run verify:packages --console') < at('- run: node scripts/release-preflight.mjs --tag "$RELEASE_TAG"'), 'the preflight reads the folded tree');
 });
 
 test("a release is refused while a published package's own changelog still has entries under Unreleased; a held package's may keep them", () => fixture(async root => {

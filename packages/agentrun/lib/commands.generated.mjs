@@ -3094,6 +3094,15 @@ export const COMMANDS = [
         "type": "string",
         "required": false,
         "description": "Makes a create safe to retry. The same key and body within `limits.idempotency_ttl_s` replays the first answer with `Idempotent-Replayed: true`; another body is `409 idempotency_mismatch`; a retry while the first is in flight is `409 idempotency_in_progress`. Keys are scoped to the credential's account and the route."
+      },
+      {
+        "name": "AgentRun-Replay-Only",
+        "type": "string",
+        "enum": [
+          "true"
+        ],
+        "required": false,
+        "description": "`true`: read the answer this route's `Idempotency-Key` holds, and start nothing. The body is not read (send `{}`) and nothing is checked, saved, held or started: no agent, revision, run, computer or folder. The answer is the one a retry under the key with the first body would get, as the key holds it now: its kept answer, or the run the store started under the key as it reads now, `202` with `Idempotent-Replayed: true` and `input` null; with no run in the store under the key, `409 idempotency_in_progress` (retryable) while a create under the key is at work on any server on the store, from before its body is read until it answers, else `404 not_found`. The body is the run's read (`GET /runs/{run_id}`): it holds none of the launch secrets the create was handed (`mcp_auth`, `model_key`, `keys`). The key is the route's and the workspace's (`AgentRun-Workspace`), as the create's: a key sent to the other create route, or in another workspace, holds nothing here. A create that reaches the server after the read is not seen by it. `Idempotency-Key` is required with it (400 without), and any value but `true` is 400. A server without `capabilities.features.replay_only` ignores the header and creates."
       }
     ],
     "bodyFlags": [
@@ -3782,6 +3791,15 @@ export const COMMANDS = [
         "type": "string",
         "required": false,
         "description": "Makes a create safe to retry. The same key and body within `limits.idempotency_ttl_s` replays the first answer with `Idempotent-Replayed: true`; another body is `409 idempotency_mismatch`; a retry while the first is in flight is `409 idempotency_in_progress`. Keys are scoped to the credential's account and the route."
+      },
+      {
+        "name": "AgentRun-Replay-Only",
+        "type": "string",
+        "enum": [
+          "true"
+        ],
+        "required": false,
+        "description": "`true`: read the answer this route's `Idempotency-Key` holds, and start nothing. The body is not read (send `{}`) and nothing is checked, saved, held or started: no agent, revision, run, computer or folder. The answer is the one a retry under the key with the first body would get, as the key holds it now: its kept answer, or the run the store started under the key as it reads now, `202` with `Idempotent-Replayed: true` and `input` null; with no run in the store under the key, `409 idempotency_in_progress` (retryable) while a create under the key is at work on any server on the store, from before its body is read until it answers, else `404 not_found`. The body is the run's read (`GET /runs/{run_id}`): it holds none of the launch secrets the create was handed (`mcp_auth`, `model_key`, `keys`). The key is the route's and the workspace's (`AgentRun-Workspace`), as the create's: a key sent to the other create route, or in another workspace, holds nothing here. A create that reaches the server after the read is not seen by it. `Idempotency-Key` is required with it (400 without), and any value but `true` is 400. A server without `capabilities.features.replay_only` ignores the header and creates."
       }
     ],
     "bodyFlags": [

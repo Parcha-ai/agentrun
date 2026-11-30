@@ -86,6 +86,7 @@ jobs:
       - uses: actions/checkout@v4
         with:
           ref: ${{ inputs.ref || github.event.workflow_run.head_sha }}
+      - uses: pnpm/action-setup@73e46992e05b19abd31f2f3c20e0e7370d762115 # v6.1.1
       - uses: actions/setup-node@v4
         with:
           node-version: '24.22.3'
@@ -108,7 +109,7 @@ jobs:
             need=$(node packages/agentrun/test/walk-unpublished.mjs plan "launcher/$package")
             if [ -n "$need" ]; then
               echo "npm lacks: $need"
-              npm ci --no-audit --no-fund
+              pnpm install --frozen-lockfile --ignore-scripts
               # It builds them first (the console before the server), packs them, and refuses a server with no console.
               note=$(node packages/agentrun/test/walk-unpublished.mjs pack "launcher/$package" launcher /tmp/launcher)
               echo "serve=$note" >> "$GITHUB_OUTPUT"

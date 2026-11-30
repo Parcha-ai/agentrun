@@ -16,6 +16,7 @@ import { chosenPublicUrl, publicUrlOf } from "../lib/public-url.mjs";
 import { tailnetHint, tailnetNameOf } from "../lib/tailscale.mjs";
 import { removeAtEnd } from "./support.mjs";
 import { launcherPins } from "../../../scripts/release-preflight.mjs";
+import { npmTree } from "../../../scripts/pnpm-lock.mjs";
 
 const PACKAGE = new URL("..", import.meta.url).pathname;
 const BIN = join(PACKAGE, "bin", "agentrun.mjs");
@@ -158,7 +159,7 @@ test("npm exec of the packed package runs this package's own agentrun bin", { ti
 
 test("the server is this package's dependency at the exact version of the server in this repository, beside the pi packages it takes by a range at the versions this repository installs: npx installs them together", () => {
   const serve = JSON.parse(readFileSync(new URL("../../serve/package.json", import.meta.url), "utf8"));
-  const lock = JSON.parse(readFileSync(new URL("../../../package-lock.json", import.meta.url), "utf8")).packages;
+  const lock = npmTree(new URL("../../..", import.meta.url).pathname);
   const pins = launcherPins(serve, lock);
   // pi-ai is the server's peer at "*": the one pin today, at the version the repository tests on.
   assert.deepEqual(Object.keys(pins), ["@earendil-works/pi-ai"]);
@@ -1078,7 +1079,7 @@ esac`,
 });
 test("the source-server skill's start step reports failure promptly and preserves its error in a private log", { timeout: 30_000 }, (t) => {
     const log = "serve.log";
-    const commands = { npm: "exit 0", node: "echo 'launch failed; credential: private-fixture-value' >&2\nexit 1" };
+    const commands = { pnpm: "exit 0", node: "echo 'launch failed; credential: private-fixture-value' >&2\nexit 1" };
     const f = setupFixture(t, commands);
     const run = f.run(setupRecipe());
     assert.notEqual(run.signal, "SIGTERM", `the step ended on its own: ${run.stdout}${run.stderr}`);
@@ -1089,8 +1090,8 @@ test("the source-server skill's start step reports failure promptly and preserve
     assert.equal(statSync(join(f.dir, log)).mode & 0o777, 0o600, "the launch log is private");
 });
 test("the source-server setup recipe stops on failed installation or build before launching a server", (t) => {
-  for (const phase of ["ci", "run"]) {
-    const f = setupFixture(t, { npm: `test "$1" != "${phase}"`, node: "touch launched\nexit 1" });
+  for (const phase of ["install", "run"]) {
+    const f = setupFixture(t, { pnpm: `test "$1" != "${phase}"`, node: "touch launched\nexit 1" });
     assert.equal(f.run(setupRecipe()).status, 1);
     assert.equal(existsSync(join(f.dir, "launched")), false, `${phase} failure never launches stale output`);
   }
@@ -1098,7 +1099,7 @@ test("the source-server setup recipe stops on failed installation or build befor
 test("the source-server setup recipe bounds startup and health waits while the child remains alive", { timeout: 30_000 }, (t) => {
   for (const announce of [false, true]) {
     const f = setupFixture(t, {
-      npm: "exit 0",
+      pnpm: "exit 0",
       node: `echo $$ > child.pid\n${announce ? "echo AGENTRUN_BASE_URL=http://127.0.0.1:1/v2\n" : ""}exec /bin/sleep 30`,
       sleep: "exit 0",
       curl: "echo attempt >> health-attempts\nexit 1",

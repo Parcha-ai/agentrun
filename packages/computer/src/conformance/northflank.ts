@@ -1,4 +1,4 @@
-// Northflank for the conformance CLI: `npm run conformance -w @parcha/agentrun-computer -- --provider northflank`. It
+// Northflank for the conformance CLI: `pnpm --filter @parcha/agentrun-computer run conformance --provider northflank`. It
 // makes real services, which bill while they run, so it runs only with AGENTRUN_COMPUTER_LIVE_NORTHFLANK=1 and your own
 // token, under COMPUTER_NORTHFLANK_TOKEN (never NORTHFLANK_API_TOKEN or NF_API_TOKEN, which may hold another team's),
 // with your project under COMPUTER_NORTHFLANK_PROJECT_ID (never NF_PROJECT_ID, which Northflank injects into its own

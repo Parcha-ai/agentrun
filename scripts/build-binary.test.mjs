@@ -81,7 +81,7 @@ test("this machine's target is Bun's name for its platform and architecture, and
 
 const key = (path) => createHash('sha256').update(path).digest('hex');
 const run = (args, options = {}) => spawnSync(BINARY, args, { encoding: 'utf8', cwd: scratch, env: { PATH: process.env.PATH ?? '' }, ...options });
-/** The import CLI as Node runs it: the build in packages/import/dist (npm run build -w packages/import). */
+/** The import CLI as Node runs it: the build in packages/import/dist (pnpm --filter @parcha/agentrun-import run build). */
 const NODE_CLI = fileURLToPath(new URL('../packages/import/dist/cli.js', import.meta.url));
 /** The CLI's usage line, whatever its sources and options are now: the binary's output is checked against Node's. */
 const USAGE = /^(.*\n)?usage: agentrun-import <home> /;
@@ -89,7 +89,7 @@ const USAGE = /^(.*\n)?usage: agentrun-import <home> /;
 const node = (args) => spawnSync(process.execPath, [NODE_CLI, ...args], { encoding: 'utf8', cwd: scratch, env: { PATH: process.env.PATH ?? '' } });
 const same = (result, args) => {
   const want = node(args);
-  assert.deepEqual([result.status, result.stdout, result.stderr], [want.status, want.stdout, want.stderr], `${args.join(' ')}: as Node prints it (npm run build -w packages/import builds ${NODE_CLI})`);
+  assert.deepEqual([result.status, result.stdout, result.stderr], [want.status, want.stdout, want.stderr], `${args.join(' ')}: as Node prints it (pnpm --filter @parcha/agentrun-import run build builds ${NODE_CLI})`);
 };
 const tokens = (input, output, cacheRead, cacheWrite) => ({ input, output, cacheRead, cacheWrite, cacheWrite1h: 0 });
 // What the home holds, a line per session sorted by key: the resumed copy counts once, in the file that held it first,
@@ -112,7 +112,7 @@ test("the binary prints each session's known answer under a home, byte for byte 
   assert.equal(result.status, 0, result.stderr);
   assert.deepEqual(result.stdout.trim().split('\n').map((line) => JSON.parse(line)), EXPECTED);
   const node = spawnSync(process.execPath, [NODE_CLI, dir, '--known-answer'], { encoding: 'utf8', cwd: scratch, env: { PATH: process.env.PATH ?? '' } });
-  assert.equal(node.status, 0, `${node.stderr} (npm run build -w packages/import builds ${NODE_CLI})`);
+  assert.equal(node.status, 0, `${node.stderr} (pnpm --filter @parcha/agentrun-import run build builds ${NODE_CLI})`);
   assert.equal(result.stdout, node.stdout);
 });
 

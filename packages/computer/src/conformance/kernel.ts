@@ -1,4 +1,4 @@
-// Kernel for the conformance CLI: `npm run conformance -w @parcha/agentrun-computer -- --provider kernel`. It makes a
+// Kernel for the conformance CLI: `pnpm --filter @parcha/agentrun-computer run conformance --provider kernel`. It makes a
 // real, billed Kernel browser, under COMPUTER_KERNEL_API_KEY (never KERNEL_API_KEY, which may hold another organization's key).
 import { BROWSER_IMAGE } from "../descriptors/shared.js";
 import { create, type KernelProvider, type KernelProviderOptions } from "../kernel.js";
