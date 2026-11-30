@@ -92,28 +92,46 @@ export function isAgentsList(bytes) {
 
 export const refusalExit =(status) => (status === 401 || status === 403 ? 4 : status === 501 ? 5 : 1);
 
+/** A secret write refused 403 is the token refused one (the server's secret-writes.ts): say where one is made. */
+const secretWriteForbidden = () => " A secret is saved, replaced or removed only from the owner's signed-in session in the console; the API token can't write one.";
+
+/** Login's check of a token refused 403: the server knows the token but does not allow it the check. Where the refusal
+ *  names the scopes the check needs (`details.required_scope`, as a hosted install names them: one, or several joined by
+ *  " or " or commas), they are named, each only when it is plain (letters, digits and `_.:*-`, at most 64) and holds no
+ *  6 characters of the token (an escaped or encoded form of it holds `%` or `\`, which no scope does); else none is. */
+function checkForbidden(error, secrets) {
+  const wanted = error?.details?.required_scope;
+  const scopes = typeof wanted === "string" ? wanted.trim().split(/\s+or\s+|\s*,\s*/) : [];
+  const quotes = (scope) => [...Array(Math.max(scope.length - 5, 0)).keys()].some((i) => secrets.some((secret) => secret?.includes(scope.slice(i, i + 6))));
+  const plain = scopes.length > 0 && scopes.length <= 8 && scopes.every((scope) => /^[A-Za-z0-9_.:*-]{1,64}$/.test(scope) && !quotes(scope));
+  if (!plain) return " The token is not allowed this check, and the server named no scope that can be shown.";
+  const named = scopes.length === 1 ? `the scope ${scopes[0]}` : `one of the scopes ${scopes.join(", ")}`;
+  return ` The token lacks the scope this check needs: it must hold ${named}. Make a key that holds it, or sign in with a device code (agentrun login --to URL) where the server offers one.`;
+}
+
 /** A client for a request that carries a secret: a refusal prints the status, the error's code when it is one, and a
  *  message of this CLI's own, never the server's answer, which could quote the secret. What it does print has every
  *  copy of `secrets` cut: `scrub`, which cli.mjs's send applies to a JSON answer's value before it prints it, and to a
- *  text answer's text. */
-function secretClient(clientOf, target, io, secrets) {
+ *  text answer's text. `forbidden(error, secrets)` is what a 403 adds, in this CLI's words for the request refused: by
+ *  default a secret write's. */
+function secretClient(clientOf, target, io, secrets, forbidden = secretWriteForbidden) {
   const scrub = scrubberOf(secrets);
   const client = clientOf(target, quietStderr(io, scrub));
   return {
     ...client,
     scrub,
     refused(response, bytes) {
-      let code;
+      let error;
       try {
-        code = JSON.parse(bytes.toString("utf8"))?.error?.code;
+        error = JSON.parse(bytes.toString("utf8"))?.error;
       } catch {
-        code = undefined;
+        error = undefined;
       }
+      const code = error?.code;
       const named = typeof code === "string" && /^[a-z_]+$/.test(code) ? ` ${code}` : "";
       const what = response.status === 501 ? "The server does not offer it here" : "The server refused it";
-      // A 403 is the token refused a secret write (the server's secret-writes.ts): say where one is made, in this CLI's
-      // own words, since the server's are not shown.
-      const where = response.status === 403 ? " A secret is saved, replaced or removed only from the owner's signed-in session in the console; the API token can't write one." : "";
+      // A 403 is said in this CLI's own words for the request it refused, since the server's are not shown.
+      const where = response.status === 403 ? forbidden(error, secrets) : "";
       client.io.stderr.write(`${what}: ${response.status}${named}. Its answer is not shown, since it could quote the secret sent.${where}\n`);
       return refusalExit(response.status);
     },
@@ -231,7 +249,7 @@ async function shareLogin(given, env, io, cli) {
   const token = (await readSecret(io, cli.fail, "The share host's token", `agentrun login --share ${base} < FILE`)).trim();
   if (!token) throw cli.fail(2, "stdin holds no token: one line, the token alone.");
   if (cli.BAD_HEADER.test(token) || /\s/.test(token)) throw cli.fail(4, "The token is not a valid header value (it holds a space, a line break, a control character or a character outside Latin-1); nothing was written.");
-  const client = secretClient(cli.clientOf, { base: `${base}/r/v2`, token }, io, [token]);
+  const client = secretClient(cli.clientOf, { base: `${base}/r/v2`, token }, io, [token], checkForbidden);
   client.unreachable = (error) => cli.fail(3, `Cannot reach the share host at ${base} (${error?.cause?.code ?? error?.name}); nothing was written.`);
   const checked = await cli.request(client, { method: "GET", path: "/shares", headers: {} });
   if (checked.code !== undefined) {
@@ -289,7 +307,7 @@ export const LOGIN = {
     if (!token) throw cli.fail(2, "stdin holds no token: one line, the token alone.");
     // Refused before it is sent, as every command refuses one: fetch would quote a bad header value in its error.
     if (cli.BAD_HEADER.test(token) || /\s/.test(token)) throw cli.fail(4, "The token is not a valid header value (it holds a space, a line break, a control character or a character outside Latin-1); nothing was written.");
-    const client = secretClient(cli.clientOf, { base, token }, io, [token]);
+    const client = secretClient(cli.clientOf, { base, token }, io, [token], checkForbidden);
     const checked = await cli.request(client, { method: "GET", path: "/agents?limit=1", headers: {} });
     if (checked.code !== undefined) {
       client.io.stderr.write(`${checked.code === 4 ? `The server at ${base} refused the token` : `The server at ${base} did not take the check`}; nothing was written.\n`);

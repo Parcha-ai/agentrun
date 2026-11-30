@@ -482,9 +482,9 @@ const hostJson = (res, status, body) => res.writeHead(status, { "content-type": 
 const hostError = (status, code, message, details) => (res) => hostJson(res, status, { error: { code, message, retryable: false, request_id: "req_test", ...(details ? { details } : {}) } });
 
 /** A share host on loopback. Its own routes alone are kept, in `got` by method: GET /r/v2/shares (the login's check,
- *  answered for `token` alone), POST /r/v2/shares (answered by `post`, else 201 with a new id) and DELETE
+ *  answered for `token` alone, or by `get`), POST /r/v2/shares (answered by `post`, else 201 with a new id) and DELETE
  *  /r/v2/shares/<id> (answered by `del`, else 204). */
-async function fakeHost(t, { token, post, del } = {}) {
+async function fakeHost(t, { token, post, del, get } = {}) {
   const got = { GET: [], POST: [], DELETE: [] };
   let base;
   const server = createServer((req, res) => {
@@ -499,6 +499,7 @@ async function fakeHost(t, { token, post, del } = {}) {
     req.on("end", () => {
       const seen = { path: pathname, authorization: req.headers.authorization, type: req.headers["content-type"], body: Buffer.concat(chunks) };
       got[req.method].push(seen);
+      if (req.method === "GET" && get) return get(res, seen);
       if (req.method === "GET") return req.headers.authorization === `Bearer ${token}` ? hostJson(res, 200, { shares: [], quota: { limit: 100, used: 0 } }) : hostError(401, "unauthenticated", "the share host's API takes one of its tokens as a Bearer header")(res);
       if (req.method === "POST") {
         if (post) return post(res, seen);
@@ -541,6 +542,21 @@ async function fakeAgents(t, token) {
   t.after(() => new Promise((done) => (server.closeAllConnections(), server.close(() => done()))));
   return `http://${HOST}:${server.address().port}`;
 }
+
+test("login --share with a token the share host knows but does not allow its list (403): names the scope the host says it lacks, never the secret-store words; nothing is written; exit 4", async (t) => {
+  const token = shareToken();
+  const host = await fakeHost(t, { token, get: hostError(403, "forbidden", token, { reason: "scope_denied", required_scope: "shares:read" }) });
+  const server = { base_url: "http://127.0.0.1:1/v2", api_key: CANARY };
+  const { home, file } = configHome(server);
+  const said = await agentrun(["login", "--share", host.base], { XDG_CONFIG_HOME: home }, `${token}\n`);
+  assert.equal(said.code, 4, said.err);
+  assert.match(said.err, /403 forbidden/, said.err);
+  assert.match(said.err, /lacks the scope this check needs: it must hold the scope shares:read/, said.err);
+  assert.doesNotMatch(said.err, /secret is saved|signed-in session in the console/, said.err);
+  assert.match(said.err, /refused the token; nothing was written/, said.err);
+  assert.deepEqual(JSON.parse(readFileSync(file, "utf8")), server, "nothing written");
+  assert.ok(![said.out, said.err].some((text) => text.includes(token) || text.includes(CANARY)), "no token printed");
+});
 
 test("login --share checks a token from stdin at the share host and keeps it in a share entry; the server's entry is untouched, and a later login keeps it", async (t) => {
   const token = shareToken();
