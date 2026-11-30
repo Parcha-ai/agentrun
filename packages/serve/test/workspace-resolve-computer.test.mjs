@@ -200,10 +200,13 @@ test("start: an unmounted desktop, a phone and a browser launch with no mount; t
   assert.deepEqual(side.launched[0], ["browserbase", { kind: "browser", keys: { BROWSERBASE_API_KEY: "bk", BROWSERBASE_PROJECT_ID: "bp" }, configuration: browserbase }]);
 });
 
-test("start: a computer that cannot be had fails as computer_unavailable, in the provider's words", async () => {
+test("start: a computer that cannot be had fails as computer_unavailable, in serve's words, the provider's on one runner log line", async () => {
   const side = { keysOf: async () => SAVED.e2b, launch: async () => { throw new Error("E2B answered 503: no capacity"); } };
   const resolved = await resolveComputer({ kind: "desktop", provider: "e2b" }, 2, KIND_REGISTRY, side);
-  await assert.rejects(resolved.start({ workspace: localWorkspace(scratch()), check: { readBackOf } }), (error) => error.code === "computer_unavailable" && error.message === "E2B could not start a desktop computer: E2B answered 503: no capacity");
+  const lines = [];
+  const tell = { runId: "run-1", log: (line) => lines.push(line) };
+  await assert.rejects(resolved.start({ workspace: localWorkspace(scratch()), check: { readBackOf }, held: {}, tell }), (error) => error.code === "computer_unavailable" && error.message === "E2B could not start a desktop computer: E2B couldn't be reached. Try again, or pick another place in Settings.");
+  assert.deepEqual(lines, ["run run-1 claim: down: E2B answered 503: no capacity"]);
 });
 
 test("start: a desktop launched with no hello is refused and released: its ports are filled from what it said at connect", async () => {
@@ -216,13 +219,15 @@ test("start: a desktop launched with no hello is refused and released: its ports
   assert.deepEqual(released, [computer.id]);
 });
 
-test("start: a Docker launch that fails where no daemon answers is refused in the one wording (as Settings → Computers and the run's start say); with a daemon, in the launch's own words", async () => {
+test("start: a Docker launch that fails where no daemon answers is refused in the one wording (as Settings → Computers and the run's start say); with a daemon, in serve's sentence for the launch's failure", async () => {
   const NO_DOCKER = "No Docker on this server: Render and most hosted services run none. A vendor sandbox (Modal, E2B or Agent37) needs Archil turned on in Settings → Workspace.";
   const failing = (daemon) => ({ keysOf: async () => ({}), answers: async () => false, daemon, launch: async () => { throw new Error("cannot ask Docker its architecture (docker version): Cannot connect to the Docker daemon"); } });
   const start = async (side) => (await resolveComputer({ kind: "sandbox", provider: "docker" }, 1, KINDS, side)).start({ workspace: localWorkspace(scratch()), check: { readBackOf } });
   await assert.rejects(start(failing(async () => ({ up: false, absent: true, reason: "exit 1" }))), (error) => error.code === "computer_unavailable" && error.message === NO_DOCKER);
-  await assert.rejects(start(failing(async () => ({ up: true }))), (error) => error.code === "computer_unavailable" && error.message.startsWith("Docker could not start a sandbox computer: cannot ask Docker its architecture"));
-  await assert.rejects(start(failing(undefined)), (error) => error.message.startsWith("Docker could not start a sandbox computer:"), "no daemon check: the launch's words");
+  // "Cannot connect to the Docker daemon", by the one text table: down.
+  const DOWN = "Docker could not start a sandbox computer: Docker couldn't be reached. Try again, or pick another place in Settings.";
+  await assert.rejects(start(failing(async () => ({ up: true }))), (error) => error.code === "computer_unavailable" && error.message === DOWN);
+  await assert.rejects(start(failing(undefined)), (error) => error.message === DOWN, "no daemon check: serve's sentence for the launch's failure");
 });
 
 test("runShellOf, read off the setting, is the shell runHands gives the run over the computer started, for every kind in both modes; a refused setting has none", async () => {
@@ -323,7 +328,7 @@ test("registryHere: Daytona mounts Archil only where DAYTONA_ARCHIL_EGRESS has a
   const daytona = (registry) => registry.PROVIDERS.find((one) => one.id === "daytona");
   const hosted = await here({});
   assert.deepEqual([daytona(hosted).mounts, daytona(hosted).imageNamed], [["sync"], undefined]);
-  assert.deepEqual([...new Set(read)].sort(), ["AGENTRUN_DAYTONA_SNAPSHOT", "DAYTONA_ARCHIL_EGRESS"], "only the names an entry's mountsWith or imageEnv names are read");
+  assert.deepEqual([...new Set(read)].sort(), ["AGENTRUN_DAYTONA_SNAPSHOT", "AGENTRUN_E2B_TEMPLATE", "DAYTONA_ARCHIL_EGRESS"], "only the names an entry's mountsWith or imageEnv names are read");
   assert.deepEqual(daytona(await here({ DAYTONA_ARCHIL_EGRESS: "  " })).mounts, ["sync"], "a value of whitespace alone is none");
   const relayed = await here({ DAYTONA_ARCHIL_EGRESS: "192.0.2.40:18100:42050", AGENTRUN_DAYTONA_SNAPSHOT: "agentrun-archil-0123456789ab" });
   assert.deepEqual([daytona(relayed).mounts, daytona(relayed).unmounted, daytona(relayed).imageNamed], [["sync", "archil"], {}, true]);
@@ -332,7 +337,7 @@ test("registryHere: Daytona mounts Archil only where DAYTONA_ARCHIL_EGRESS has a
     const kept = relayed.PROVIDERS.find((one) => one.id === entry.id);
     if (kept !== entry) assert.deepEqual(kept, { ...entry, unmounted: mountsOf(entry, () => false, true).unmounted }, entry.id);
   }
-  assert.deepEqual(relayed.PROVIDERS.filter((one, at) => one !== REAL[at]).map((one) => one.id).sort(), ["cloudflare", "daytona", "fly"]);
+  assert.deepEqual(relayed.PROVIDERS.filter((one, at) => one !== REAL[at]).map((one) => one.id).sort(), ["cloudflare", "daytona", "fly", "render"]);
   // A Mode 2 Daytona sandbox has its computer's shell either way: with the egress and its image named, its folder an
   // Archil mount; without, a synced folder.
   const { resolveComputer: resolveHere } = await import("../dist/workspace/index.js");
@@ -341,6 +346,28 @@ test("registryHere: Daytona mounts Archil only where DAYTONA_ARCHIL_EGRESS has a
     assert.equal(shellOf({ kind: "sandbox", provider: "daytona" }, 2, registry), "computer");
     assert.equal((await resolveHere({ kind: "sandbox", provider: "daytona" }, 2, registry, side)).folder, folder);
   }
+});
+
+test("registryHere: with AGENTRUN_E2B_TEMPLATE set, an E2B computer.image that names that template is taken, as one that names none; another is refused naming it; unset, E2B offers no image to name", async () => {
+  const { PROVIDERS: REAL, SETTING_KINDS, servingRefusals } = await import("@parcha/agentrun-computer");
+  const { registryHere, resolveComputer: resolveHere, runShellOf: shellOf } = await import("../dist/workspace/index.js");
+  const real = { SETTING_KINDS, PROVIDERS: REAL, servingRefusals };
+  const side = { keysOf: async () => ({ E2B_API_KEY: "fake-test-key" }), launch: async () => assert.fail("nothing starts") };
+  const named = await registryHere(real, async (name) => ({ AGENTRUN_E2B_TEMPLATE: " osworld-ubuntu " })[name]);
+  const e2b = named.PROVIDERS.find((one) => one.id === "e2b");
+  assert.deepEqual([e2b.imageNamed, e2b.namedImage], [true, "osworld-ubuntu"], "the value, trimmed");
+  for (const [kind, mode, folder] of [["sandbox", 2, "archil"], ["desktop", 2, "archil"], ["desktop", 1, undefined]]) {
+    const resolved = await resolveHere({ kind, provider: "e2b", image: "osworld-ubuntu" }, mode, named, side);
+    assert.equal(resolved.refused, undefined, `${kind}, Mode ${mode}: ${resolved.refused}`);
+    assert.equal(resolved.folder, folder, `${kind}, Mode ${mode}`);
+    assert.deepEqual(resolved.folder, (await resolveHere({ kind, provider: "e2b" }, mode, named, side)).folder, "as the setting that names none");
+  }
+  assert.equal(shellOf({ kind: "sandbox", provider: "e2b", image: "osworld-ubuntu" }, 2, named), "computer");
+  assert.deepEqual(await resolveHere({ kind: "sandbox", provider: "e2b", image: "windows" }, 2, named, side), { refused: 'E2B has no sandbox image "windows". It offers the sandbox image osworld-ubuntu: pick one for this agent\'s computer in Settings → Computers.' });
+  const unset = await registryHere(real, async () => undefined);
+  assert.equal(unset.PROVIDERS.find((one) => one.id === "e2b"), REAL.find((one) => one.id === "e2b"), "E2B as it is");
+  assert.deepEqual(await resolveHere({ kind: "sandbox", provider: "e2b", image: "osworld-ubuntu" }, 2, unset, side), { refused: 'E2B has no sandbox image "osworld-ubuntu". It offers no sandbox image to choose: remove the image for this agent\'s computer in Settings → Computers.' });
+  assert.equal(shellOf({ kind: "sandbox", provider: "e2b", image: "osworld-ubuntu" }, 2, unset), "none", "a refused setting runs nothing");
 });
 
 test("registryHere: a connect setting no provider knows leaves that provider on exec, for it to refuse when made, and every other provider as it is", async () => {

@@ -8,9 +8,9 @@ const hsl = (name: string) => `hsl(var(--${name}) / <alpha-value>)`;
 
 export default {
   darkMode: ["class"],
-  content: ["./index.html", "./src/**/*.{ts,tsx}"],
+  content: ["./index.html", "./share.html", "./src/**/*.{ts,tsx}"],
   theme: {
-    borderRadius: { none: "0", DEFAULT: "var(--radius)", composer: "var(--radius-composer)", action: "var(--radius-action)" },
+    borderRadius: { none: "0", DEFAULT: "var(--radius)", action: "var(--radius-action)" },
     // The type scale. The six small steps carry no line height: text takes its parent's (1.5 from the page) or a
     // `leading-*` class. Sizes are px on purpose: the console is a dense tool and its text does not scale with a root size.
     fontSize: {
@@ -38,7 +38,7 @@ export default {
       popover: "var(--layer-popover)",
       toast: "var(--layer-toast)",
     },
-    boxShadow: { none: "none", float: "var(--shadow-float)" },
+    boxShadow: { none: "none", float: "var(--shadow-float)", drawer: "var(--shadow-drawer)" },
     transitionDuration: { DEFAULT: "var(--duration-fast)", fast: "var(--duration-fast)", base: "var(--duration-base)", slow: "var(--duration-slow)" },
     transitionTimingFunction: { DEFAULT: "var(--ease-standard)", standard: "var(--ease-standard)", linear: "linear" },
     extend: {

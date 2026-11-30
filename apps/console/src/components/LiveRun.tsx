@@ -2,6 +2,7 @@ import { useEffect, useRef, useState } from "react";
 import { useResumed } from "@/components/Connection";
 import { NotHere, ProblemCard } from "@/components/Problem";
 import { RunDetail } from "@/components/RunDetail";
+import type { InFlightItem } from "@/components/InFlight";
 import { RunError } from "@/components/RunError";
 import { type GraphActions, GraphUnavailable, isPermanent, RunGraphView, useRunGraph } from "@/components/RunGraphView";
 import { RunSkeleton } from "@/components/Skeleton";
@@ -30,12 +31,17 @@ const failure = (e: unknown): Failure => ({ api: asApiError(e), title: refusalTi
 const RECORDING_REREAD_MS = 3_000;
 
 /** A run from the live server: its record, its timeline followed from the cursor, its files, and stop, cancel and
- *  messages. A write's acceptance is not its effect: the page shows what the run and its timeline say afterwards. */
-export function LiveRun({ v2, runId, caps, agentName }: { v2: Client; runId: string; caps: MessageCaps | null; agentName: (id: string) => string }) {
+ *  messages. A write's acceptance is not its effect: the page shows what the run and its timeline say afterwards.
+ *  `embedded`: the run beside another page (Agent Factory's panel), which has its own way back, so the header has none
+ *  and its title is a section's heading. `onChanged`: something a person did here has been read back (a message, an
+ *  answer, a stop), or the run itself moved (it started, waits or ended), so a list beside it reads again at once. */
+export function LiveRun({ v2, runId, caps, agentName, embedded, onChanged }: { v2: Client; runId: string; caps: MessageCaps | null; agentName: (id: string) => string; embedded?: boolean; onChanged?: () => void }) {
   const [run, setRun] = useState<Run | null>(null);
   // The newest timeline page's cost: each page carries the run's cost as it stands, so while the run works the header
   // follows it (the first read of the run can be older than every priced request); once it ends, the run's own read has it.
   const [pageCost, setPageCost] = useState<Run["cost"] | null>(null);
+  // What the run waits on now, as the newest page says (its `in_flight`): shown while it is live (GRE-4835).
+  const [inFlight, setInFlight] = useState<InFlightItem[]>([]);
   const [rows, setRows] = useState<TimelineRow[]>([]);
   const [files, setFiles] = useState<RunFile[]>([]);
   const [error, setError] = useState<Failure | null>(null);
@@ -43,6 +49,9 @@ export function LiveRun({ v2, runId, caps, agentName }: { v2: Client; runId: str
   const [follows, setFollows] = useState(0);
 
   const status = useRef<string>("");
+  // The holder's `onChanged` as this render has it, for the timeline's follow, which outlives the render that started it.
+  const changed = useRef(onChanged);
+  changed.current = onChanged;
   // Only the newest read of the run and of its files lands: an older one finishing last never puts back an old state.
   const runReads = useRef(latest()).current;
   const messageKeys = useRef(keeper()).current;
@@ -81,6 +90,7 @@ export function LiveRun({ v2, runId, caps, agentName }: { v2: Client; runId: str
   useEffect(() => {
     const ctl = new AbortController();
     setPageCost(null);
+    setInFlight([]);
     follow(v2, runId, {
       signal: ctl.signal,
       // A tool round can write files, and start a recording of its computer's screen, while the run stays working: re-read
@@ -91,15 +101,24 @@ export function LiveRun({ v2, runId, caps, agentName }: { v2: Client; runId: str
       // answers the agent's browser ask and it asks its question at once, between two timeline reads, which sample the run
       // about once a second): while it waits, a page that brings anything new reads the run again, so its `pending` (the
       // card the person answers) is never an earlier wait's.
-      onPage: (p) => { if (p.cost) setPageCost(p.cost); const s = `${p.status}/${p.state}`; if (s !== status.current || (p.status === "input_required" && !p.unchanged)) { status.current = s; void refresh(); } },
+      // A move of the run's own (it started, waits, or ended; not the first look at it) is told to whoever holds this view
+      // too, once the run is read back, as a person's act here is: the board beside it shows the move, not 10 s later.
+      onPage: (p) => {
+        if (p.cost) setPageCost(p.cost); setInFlight(p.final ? [] : [...(p.in_flight ?? [])]);
+        const s = `${p.status}/${p.state}`, moved = status.current !== "" && s !== status.current;
+        if (s !== status.current || (p.status === "input_required" && !p.unchanged)) { status.current = s; void refresh().then(() => { if (moved) changed.current?.(); }); }
+      },
     }).catch((e) => { if (!ctl.signal.aborted) setError(failure(e)); });
     return () => ctl.abort();
   }, [runId, follows]); // eslint-disable-line react-hooks/exhaustive-deps
 
+  // A read that follows something a person did here, which nothing waits for: whoever holds this view (the Agent
+  // Factory's board) is told once it has landed, so the run's card is read anew at once, not at the board's next read.
+  const rereadAndTell = () => { void refresh().then(() => onChanged?.()); };
   const act = async (what: "stop" | "cancel") => {
     setBusy(what);
     try { await v2[what](runId); setError(null); } catch (e) { setError(failure(e)); }
-    setBusy(null); await refresh(); setFollows((n) => n + 1);
+    setBusy(null); await refresh(); setFollows((n) => n + 1); onChanged?.();
   };
   // Only the archive's own effect is taken from its answer, at once: the run may have moved on since it was read (a final
   // timeline page's read can land first). The run and its files are read again after it, and that read is the newest.
@@ -110,13 +129,13 @@ export function LiveRun({ v2, runId, caps, agentName }: { v2: Client; runId: str
       const r = await (run.archived_at ? v2.unarchiveRun(runId) : v2.archiveRun(runId));
       setRun((cur) => (cur ? { ...cur, archived_at: r.archived_at } : r)); setError(null);
     } catch (e) { setError(failure(e)); }
-    setBusy(null); void refresh();
+    setBusy(null); rereadAndTell();
   };
   // A raise is taken from its answer only by reading the run again (the pause gives way), and the timeline is followed
   // anew; a refusal goes back to the raise control, which says it there.
   const thenReread = async <A,>(call: () => Promise<A>) => {
     const answer = await call();
-    await refresh(); setFollows((n) => n + 1);
+    await refresh(); setFollows((n) => n + 1); onChanged?.();
     return answer;
   };
   const raiseCap = (usd: number) => thenReread(() => v2.raiseCap(runId, usd));
@@ -127,7 +146,7 @@ export function LiveRun({ v2, runId, caps, agentName }: { v2: Client; runId: str
     let ok = true;
     // The same text sent again after a lost or refused answer goes under the same key: the server never takes it twice.
     try { await sendOnce(messageKeys, runId, text, v2.sendMessage); setError(null); } catch (e) { setError(failure(e)); ok = false; }
-    await refresh(); setFollows((n) => n + 1);
+    await refresh(); setFollows((n) => n + 1); onChanged?.();
     return ok;
   };
 
@@ -136,7 +155,7 @@ export function LiveRun({ v2, runId, caps, agentName }: { v2: Client; runId: str
   const approve = async (approvalId: string, decision: "allow" | "deny", note?: string, confirmed?: true) => {
     let refused: string | null = null;
     try { await v2.answerApproval(runId, approvalId, decision, note, confirmed); } catch (e) { refused = approvalRefusal(e); }
-    await refresh(); setFollows((n) => n + 1);
+    await refresh(); setFollows((n) => n + 1); onChanged?.();
     return refused;
   };
 
@@ -144,7 +163,7 @@ export function LiveRun({ v2, runId, caps, agentName }: { v2: Client; runId: str
   // (who drives, or the refusal) as soon as it comes, and the run and its timeline are read again after it either way (an
   // answered ask moves the run on), without the tab waiting for that read.
   const computerMove = async <T,>(go: () => Promise<T>): Promise<T> => {
-    try { return await go(); } finally { void refresh(); setFollows((n) => n + 1); }
+    try { return await go(); } finally { rereadAndTell(); setFollows((n) => n + 1); }
   };
 
   // A workflow run's graph is read here, outside the tabs, so the header's cost (its totals) stays current whichever tab is
@@ -163,11 +182,11 @@ export function LiveRun({ v2, runId, caps, agentName }: { v2: Client; runId: str
   return (
     <div className="flex h-full min-h-0 flex-col short:h-auto">
       {error && <div className="border-b p-3"><RunError title={error.title} error={error.api} /></div>}
-      <RunDetail key={run.run_id} run={shown} agentName={agentName(run.agent_id)} messages={offer.messages} harnessSteers={offer.steers}
-        graphView={run.kind === "workflow" && !noGraph ? <LiveGraph v2={v2} runId={runId} graph={graph} onMoved={() => { void refresh(); }} /> : undefined}
+      <RunDetail key={run.run_id} run={shown} agentName={agentName(run.agent_id)} embedded={embedded} inFlight={FINAL_RUN.has(run.status) ? [] : inFlight} messages={offer.messages} harnessSteers={offer.steers}
+        graphView={run.kind === "workflow" && !noGraph ? <LiveGraph v2={v2} runId={runId} graph={graph} onMoved={rereadAndTell} /> : undefined}
         costText={run.kind === "workflow" && !FINAL_RUN.has(run.status) && graph.data ? graphCostText(graph.data) : undefined}
         outputSchema={harness.state === "read" ? harness.outputSchema : undefined}
-        rows={rows} files={files} readFile={(f) => v2.readFile(runId, f.path)} fileUrl={(path) => v2.fileUrl(runId, path)} readTrace={() => v2.runTrace(runId)} readUsage={() => v2.runUsage(runId)} readLearningDiff={() => v2.runLearningDiff(runId)} readLearning={() => v2.runLearning(runId)} readLearningResult={() => v2.runLearningResult(runId)} readComputer={() => v2.runComputer(runId)} onTakeOver={() => computerMove(() => v2.takeOverComputer(runId))} onHandBack={(outcome) => computerMove(() => v2.handBackComputer(runId, outcome))} readComputers={() => v2.computers()} onMessage={message} onApprove={approve} onGrade={grade}
+        rows={rows} files={files} readFile={(f) => v2.readFile(runId, f.path)} fileUrl={(path) => v2.fileUrl(runId, path)} readTrace={() => v2.runTrace(runId)} readUsage={() => v2.runUsage(runId)} freeRequests={caps?.limits?.free_model_requests} readLearningDiff={() => v2.runLearningDiff(runId)} readLearning={() => v2.runLearning(runId)} readLearningResult={() => v2.runLearningResult(runId)} readComputer={() => v2.runComputer(runId)} onTakeOver={() => computerMove(() => v2.takeOverComputer(runId))} onHandBack={(outcome) => computerMove(() => v2.handBackComputer(runId, outcome))} readComputers={() => v2.computers()} onMessage={message} onApprove={approve} onGrade={grade}
         actions={{ onStop: () => void act("stop"), onCancel: () => void act("cancel"), onArchive: () => void archive(), onRaiseCap: raiseCap, busy }} />
     </div>
   );

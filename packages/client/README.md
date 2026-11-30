@@ -47,7 +47,11 @@ import { AgentRun } from "@parcha/agentrun-client";
 const client = new AgentRun({ baseUrl: "https://agentrun.example.com/v2", apiKey: process.env.AGENTRUN_API_KEY });
 ```
 
-`baseUrl` defaults to `AGENTRUN_BASE_URL` and `apiKey` to `AGENTRUN_API_KEY`. The base URL must be http or https with no
+`baseUrl` defaults to `AGENTRUN_BASE_URL` and `apiKey` to `AGENTRUN_API_KEY`, else `AGENTRUN_TOKEN`. `AGENTRUN_TOKEN` is the
+name the local server gives its token, so the client sends it only to a server on this machine (`localhost`, `127.0.0.1` or
+`[::1]`, as the CLI); any other address takes `AGENTRUN_API_KEY` or `apiKey`, and with neither is refused. The base URL is the
+server's address with or without `/v2`: as the CLI takes it, `/v2` is added when its path holds no `v2` segment, a path
+prefix kept. It must be http or https with no
 query, fragment, user or password, and the key must be a valid header value; both are checked here, before any request. The
 client reads no file: finding the server started on this machine (its data directory and the address it records there) is
 the CLI's job (`npx @parcha/agentrun`), not this package's. Other options: `timeoutMs` for one try of a request (default
@@ -188,7 +192,10 @@ body (a tool key, an MCP server's credentials) has each of its values cut from t
 it keeps only its code.
 
 A GET, or a request that carries an `Idempotency-Key`, is tried again after a 429, a 5xx or a dropped connection, with
-backoff and never sooner than the server's `Retry-After`. Any other request is sent once. A server no connection reaches
+backoff and never sooner than the server's `Retry-After`, at most `maxRetries` times. A server restarting (or a gateway in
+front of it) answers 503 with `details.reason` `server_unavailable`: that answer is tried again by time instead, for up
+to two minutes from the first, each wait at most 5 s unless the `Retry-After` asks more, and those tries are not counted
+against `maxRetries`; `runs.follow` reconnects through it the same way. Any other request is sent once. A server no connection reaches
 (refused, unknown name, unreachable host) and a certificate the client refuses are unreachable at once.
 
 The methods and types are generated from the server's OpenAPI document by `node scripts/generate-clients.mjs`, from the

@@ -70,6 +70,11 @@ export type PublicFetchOptions = {
   signal?: AbortSignal;
   /** Default 5 MiB. */
   maxBytes?: number;
+  /** Refuse http as well, on the first hop and at every redirect: https only. Default false. */
+  httpsOnly?: boolean;
+  /** The most redirects followed, a whole number from 0 to 5; with 0 any redirect is refused before its target is
+   *  dialled. Default 5. */
+  maxRedirects?: number;
 };
 
 /** The answer that ended the redirects: its URL, status and type, and its body when it is a 2xx text answer. */
@@ -79,6 +84,61 @@ export type PublicAnswer = { url: string; status: number; contentType: string; b
  *  or application/<name>+json (atom, rss, xhtml, ld+json), so a site's feed reads like its pages. Anything else (a PDF,
  *  a zip, octet-stream, an image/svg+xml) is refused. */
 const TEXT_TYPE = /^(text\/|application\/(json|xml|[\w.!#$&^-]+\+(xml|json)\b))/i;
+/** The types whose own <meta> may name their charset: HTML and XHTML. */
+const HTML_TYPE = /^(text\/html|application\/xhtml\+xml)\s*(;|$)/i;
+/** How far into a page a <meta> charset counts: the first 1024 bytes, as a browser's prescan reads. */
+const PRESCAN_BYTES = 1024;
+
+/** The charset a `charset=` parameter in `words` names (a Content-Type, or a <meta http-equiv> tag's content), quotes
+ *  taken off; undefined when there is none. */
+const charsetParam = (words: string): string | undefined => /(?:^|[;\s])charset\s*=\s*["']?([^"';\s]+)/i.exec(words)?.[1];
+
+/** A decoder for `label`, or undefined when no encoding goes by it. A page's <meta> naming UTF-16 is read as UTF-8, as a
+ *  browser does: a page whose bytes are UTF-16 could not have spelled the tag in ASCII. */
+function decoderFor(label: string | undefined, fromMeta: boolean): TextDecoder | undefined {
+  if (label === undefined) return undefined;
+  let decoder: TextDecoder;
+  try { decoder = new TextDecoder(label); } catch { return undefined; }
+  return fromMeta && decoder.encoding.startsWith("utf-16") ? new TextDecoder("utf-8") : decoder;
+}
+
+/** A decoder for the charset an HTML page's own <meta> names in its first 1024 bytes: the first `<meta charset>` or
+ *  `<meta http-equiv="Content-Type" content="...; charset=...">` whose label an encoding goes by, as a browser's
+ *  prescan takes it. A tag inside a comment is not read. Undefined when none does. */
+function metaDecoder(bytes: Uint8Array): TextDecoder | undefined {
+  // latin1 maps each byte to one char: an ASCII tag reads the same whatever the page's charset. A comment, and one left
+  // open at the scan's end, is dropped first.
+  const head = Buffer.from(bytes.buffer, bytes.byteOffset, Math.min(bytes.byteLength, PRESCAN_BYTES)).toString("latin1").replace(/<!--[\s\S]*?(?:-->|$)/g, "");
+  for (const [tag] of head.matchAll(/<meta\b[^>]*>/gi)) {
+    const attributes = new Map<string, string>();
+    for (const [, name, double, single, bare] of tag.slice(5).matchAll(/([^\s"'>/=]+)\s*=\s*(?:"([^"]*)"|'([^']*)'|([^\s"'>]+))/g)) {
+      const key = name!.toLowerCase();
+      if (!attributes.has(key)) attributes.set(key, (double ?? single ?? bare ?? "").trim());
+    }
+    const charset = attributes.get("charset");
+    const said = charset ? charset : attributes.get("http-equiv")?.toLowerCase() === "content-type" ? charsetParam(attributes.get("content") ?? "") : undefined;
+    const decoder = decoderFor(said, true);
+    if (decoder) return decoder;
+  }
+  return undefined;
+}
+
+/** The encoding a page's byte order mark names (UTF-8, UTF-16LE, UTF-16BE), or undefined with none. */
+function bomEncoding(bytes: Uint8Array): string | undefined {
+  if (bytes[0] === 0xef && bytes[1] === 0xbb && bytes[2] === 0xbf) return "utf-8";
+  if (bytes[0] === 0xff && bytes[1] === 0xfe) return "utf-16le";
+  if (bytes[0] === 0xfe && bytes[1] === 0xff) return "utf-16be";
+  return undefined;
+}
+
+/** A text page's `bytes` as text, decoded as a browser decodes it: by its byte order mark, else its Content-Type's
+ *  `charset`, else (an HTML page) its <meta> charset in the first 1024 bytes, else UTF-8. A label no encoding goes by is
+ *  passed over for the next. The mark itself is not kept. Bytes the charset cannot read become U+FFFD. */
+function pageText(bytes: Uint8Array, contentType: string): string {
+  const bom = bomEncoding(bytes);
+  const decoder = (bom ? new TextDecoder(bom) : undefined) ?? decoderFor(charsetParam(contentType), false) ?? (HTML_TYPE.test(contentType) ? metaDecoder(bytes) : undefined) ?? new TextDecoder("utf-8");
+  return decoder.decode(bytes);
+}
 
 /** The answer that ended the redirects, as `publicDownload` gives it: its URL, status and type, and its bytes when it is a
  *  2xx answer (an empty array for a 2xx with no body). */
@@ -86,39 +146,71 @@ export type PublicFile = { url: string; status: number; contentType: string; byt
 
 const MIB = 1024 * 1024;
 
-/** The options checked before any lookup: `maxBytes` (default 5 MiB) a whole number of bytes above 0. */
+/** The options checked before any lookup: `maxBytes` (default 5 MiB) a whole number of bytes above 0, and
+ *  `maxRedirects` a whole number from 0 to 5. */
 function capOf(options: PublicFetchOptions): number {
   const maxBytes = options.maxBytes ?? PUBLIC_MAX_BYTES;
   if (!Number.isSafeInteger(maxBytes) || maxBytes < 1) throw new RangeError(`maxBytes must be a whole number of bytes above 0, not ${maxBytes}`);
+  const redirects = options.maxRedirects ?? MAX_REDIRECTS;
+  if (!Number.isSafeInteger(redirects) || redirects < 0 || redirects > MAX_REDIRECTS) throw new RangeError(`maxRedirects must be a whole number from 0 to ${MAX_REDIRECTS}, not ${redirects}`);
   return maxBytes;
 }
 
+type Lookup = (host: string) => Promise<string[]>;
+const systemLookup: Lookup = async (host) => (await dns.lookup(host, { all: true })).map((a) => a.address);
+
+/** One hop's checks before it is dialled: its name is not a local one, every address it resolves to is public, and its
+ *  port is 80 or 443. Answers the addresses, the first of which the hop dials; throws the refusal otherwise. */
+async function hopAddresses(target: URL, lookup: Lookup, signal: AbortSignal | undefined): Promise<string[]> {
+  const host = target.hostname.replace(/^\[|\]$/g, "");
+  // Trailing dots name the same host (WHATWG keeps them): the name checks read the host without any.
+  const name = host.replace(/\.+$/, "");
+  if (name === "localhost" || name.endsWith(".localhost") || name.endsWith(".local") || name.endsWith(".internal")) throw refusedError(`refused: ${host} is not a public host`);
+  const addresses = net.isIP(host) ? [host] : await untilAborted(() => lookup(host), signal);
+  if (!addresses.length || addresses.some(isPrivateAddress)) throw refusedError(`refused: ${host} is not a public host`);
+  if (!PORTS.has(target.port)) throw refusedError(`refused: port ${target.port} is not 80 or 443`);
+  signal?.throwIfAborted();
+  return addresses;
+}
+
+/** One hop's URL checks, before its name is resolved: its scheme matches `scheme`, and it holds no user name or password
+ *  (no credentials go out, and undici's own refusal of such a URL quotes it whole). `redirected` when the hop is a
+ *  redirect's target. The refusal never quotes the URL. */
+function hopUrl(target: URL, [scheme, schemeName]: readonly [RegExp, string], redirected: boolean): void {
+  if (!scheme.test(target.protocol)) throw refusedError(redirected ? `refused: a redirect left ${schemeName}` : `refused: ${target.protocol} is not ${schemeName}`);
+  if (target.username || target.password) throw refusedError(`refused: ${redirected ? "a redirect to a URL holding" : "the URL holds"} a user name or password`);
+}
+
+/** Whether publicFetch's first hop would be dialled for `url`: hopUrl's and hopAddresses' checks, http(s), with nothing
+ *  sent. Resolves when it passes; throws publicFetch's own refusal when it does not. */
+export async function publicCheck(url: string, options: { lookup?: Lookup; signal?: AbortSignal } = {}): Promise<void> {
+  const target = new URL(url);
+  hopUrl(target, [/^https?:$/, "http(s)"], false);
+  await hopAddresses(target, options.lookup ?? systemLookup, options.signal);
+}
+
 /**
- * The hop loop both answers share: `url` fetched from a public host, following at most 5 redirects, each hop resolved,
- * checked and dialled at the address checked, asking for `accept`. The answer that ends the redirects goes to `answer`,
- * which reads what it needs of it; whatever it leaves unread is cancelled, and the hop's connection closed, once it
- * returns or throws.
+ * The hop loop both answers share: `url` fetched from a public host, following at most 5 redirects, each hop, the first
+ * and every redirect's alike, checked (hopUrl, then hopAddresses) and dialled at the address checked, asking for
+ * `accept`. The answer that ends the redirects goes to `answer`, which reads what it needs of it; whatever it leaves
+ * unread is cancelled, and the hop's connection closed, once it returns or throws.
  */
 async function publicHops<T>(url: string, options: PublicFetchOptions, accept: string, answer: (res: Response, target: URL) => Promise<T>): Promise<T> {
-  const lookup = options.lookup ?? (async (host: string) => (await dns.lookup(host, { all: true })).map((a) => a.address));
+  const lookup = options.lookup ?? systemLookup;
   const request = options.fetchImpl ?? ((target, init) => undiciFetch(target, init as never) as unknown as Promise<Response>);
+  const scheme = options.httpsOnly ? ([/^https:$/, "https"] as const) : ([/^https?:$/, "http(s)"] as const);
+  const most = options.maxRedirects ?? MAX_REDIRECTS;
   let target = new URL(url);
-  if (!/^https?:$/.test(target.protocol)) throw refusedError(`refused: ${target.protocol} is not http(s)`);
   for (let hop = 0; ; hop += 1) {
-    const host = target.hostname.replace(/^\[|\]$/g, "");
-    if (host === "localhost" || host.endsWith(".localhost") || host.endsWith(".local") || host.endsWith(".internal")) throw refusedError(`refused: ${host} is not a public host`);
-    const addresses = net.isIP(host) ? [host] : await untilAborted(() => lookup(host), options.signal);
-    if (!addresses.length || addresses.some(isPrivateAddress)) throw refusedError(`refused: ${host} is not a public host`);
-    if (!PORTS.has(target.port)) throw refusedError(`refused: port ${target.port} is not 80 or 443`);
-    options.signal?.throwIfAborted();
+    hopUrl(target, scheme, hop > 0);
+    const addresses = await hopAddresses(target, lookup, options.signal);
     const dispatcher = new Agent({ connect: { lookup: pinnedLookup(addresses[0]!) } });
     let res: Response | undefined;
     try {
       res = await request(target, { redirect: "manual", signal: options.signal, dispatcher, headers: { accept, "user-agent": "pi-browser" } });
       if (res.status >= 300 && res.status < 400 && res.headers.get("location")) {
-        if (hop >= MAX_REDIRECTS) throw refusedError("refused: too many redirects");
+        if (hop >= most) throw refusedError(most === 0 ? "refused: a redirect, and this download follows none" : "refused: too many redirects");
         target = new URL(res.headers.get("location")!, target);
-        if (!/^https?:$/.test(target.protocol)) throw refusedError("refused: a redirect left http(s)");
         continue;
       }
       return await answer(res, target);
@@ -180,12 +272,14 @@ function statedLength(headers: Headers): number | undefined {
 }
 
 /**
- * Fetches `url` from a public host, following at most 5 redirects, each hop resolved, checked and dialled at the
- * address checked. A 2xx answer of a text type is read whole, up to `maxBytes`; another status comes back without its
- * body. Refused (`BrowserFailureError` `refused`), on the first hop or a redirect: a scheme other than http(s); a host
- * that is local by name or resolves to any private address; a port other than 80 or 443; too many redirects; a 2xx body
- * that is not text or is over the cap. `signal` ends the fetch at any point, a hop's name lookup included (it rejects
- * with the signal's reason), and an aborted hop is never dialled.
+ * Fetches `url` from a public host, following at most 5 redirects (or `maxRedirects`), each hop resolved, checked and dialled at the
+ * address checked. A 2xx answer of a text type is read whole, up to `maxBytes`, and
+ * decoded by the charset it declares (pageText); another status comes back without its
+ * body. Refused (`BrowserFailureError` `refused`), on the first hop or a redirect: a scheme other than http(s) (other
+ * than https, with `httpsOnly`); a URL holding a user name or password; a host that is local by name or resolves to any
+ * private address; a port other than 80
+ * or 443; too many redirects (any, with `maxRedirects` 0); a 2xx body that is not text or is over the cap. `signal` ends the fetch at any point, a
+ * hop's name lookup included (it rejects with the signal's reason), and an aborted hop is never dialled.
  */
 export async function publicFetch(url: string, options: PublicFetchOptions = {}): Promise<PublicAnswer> {
   const maxBytes = capOf(options);
@@ -196,12 +290,12 @@ export async function publicFetch(url: string, options: PublicFetchOptions = {})
     if (!res.body) return { url: target.href, status: res.status, contentType, body: "" };
     if (!TEXT_TYPE.test(contentType)) throw refusedError(`refused: ${contentType || "an unknown content type"} is not text`);
     const body = await readCapped(res.body, maxBytes, `refused: the page is over ${maxBytes === PUBLIC_MAX_BYTES ? "5 MiB" : `${maxBytes} bytes`}`);
-    return { url: target.href, status: res.status, contentType, body: body.toString("utf8") };
+    return { url: target.href, status: res.status, contentType, body: pageText(body, contentType) };
   });
 }
 
 /**
- * Downloads `url` from a public host: publicFetch's hops and refusals (scheme, local or private host, port, redirects,
+ * Downloads `url` from a public host: publicFetch's hops and refusals (scheme, user name or password, local or private host, port, redirects,
  * the signal), with any content type accepted and the body kept as bytes, up to `maxBytes` (default 5 MiB). A 2xx answer
  * is read whole; another status comes back with `bytes` null. A body over the cap is refused (`refused: the file is over
  * <cap>`): before a byte is read when its content-length says so, else as soon as it passes it. A body whose length its

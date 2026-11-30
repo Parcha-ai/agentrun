@@ -2,6 +2,8 @@ import { Copy, Download, FileText, Folder, X } from "lucide-react";
 import { useEffect, useRef, useState } from "react";
 import { Button, buttonVariants } from "@/components/ui/button";
 import { bytes, markdown, openLinkedFile, when } from "@/lib/format";
+import { problemOf } from "@/lib/client";
+import { ClientError } from "@/lib/clientError";
 import { cn } from "@/lib/utils";
 import type { RunFile } from "@/lib/v2";
 import { hiddenFile, isMedia, viewKind } from "@/lib/viewing";
@@ -68,7 +70,19 @@ export function RunFiles({ files, onOpen, showHidden, onShowHidden }: { files: R
  *  opens that one with `onOpen`. An image, a video or a sound shows from `src`, the file's URL on the run's file route
  *  (never read as text), and Download fetches that URL as an attachment. Anything else, and media with no `src`, is
  *  offered as a download only. */
-export function ArtifactViewer({ file, text, onClose, files = [], onOpen, src }: { file: RunFile; text: string | null; onClose: () => void; files?: RunFile[]; onOpen?: (file: RunFile) => void; src?: string }) {
+/** Why the viewer shows no text of a run's file its read refused (RunDetail's readFile, the run's cut read: run-reads-over-store
+ *  cutRunFile). 403: the file holds a value the run's cut withholds whole (or the run is withheld), and the viewer says so
+ *  and no more: it never points at the raw bytes as a way round. 413 (over the cut read's size), 415 (not UTF-8 text) or
+ *  503 (the cut took too long): the file is not shown here, and its Download gives its raw bytes. Anything else: the
+ *  read's own words. */
+export function unshownFile(error: unknown): string {
+  const status = error instanceof ClientError ? error.status : undefined;
+  if (status === 403) return "This file holds a value that is withheld, so it is not shown.";
+  if (status === 413 || status === 415 || status === 503) return "This file isn't shown here: it can't be read with this run's secrets cut. Download gives its raw bytes.";
+  return `This file could not be read: ${problemOf(error)}`;
+}
+
+export function ArtifactViewer({ file, text, notice, onClose, files = [], onOpen, src }: { file: RunFile; text: string | null; notice?: string; onClose: () => void; files?: RunFile[]; onOpen?: (file: RunFile) => void; src?: string }) {
   const [copied, setCopied] = useState(false);
   const dialog = useRef<HTMLDialogElement>(null);
   // A native modal dialog: focus moves in and stays in, the page behind is inert, Escape closes it, and focus goes back
@@ -113,13 +127,15 @@ export function ArtifactViewer({ file, text, onClose, files = [], onOpen, src }:
           <span className="min-w-0 flex-1 truncate font-mono text-body">{file.path}</span>
           {textual && <div className="order-last basis-full sm:order-none sm:basis-auto"><ViewToggle view={view} onView={setView} /></div>}
           <Button size="sm" disabled={text === null || media !== undefined} onClick={async () => { if (text !== null) { await navigator.clipboard?.writeText(text); setCopied(true); } }}><Copy aria-hidden /> {copied ? "Copied" : "Copy"}</Button>
-          {media ? <a href={`${src}?download=1`} download={file.path.split("/").pop()} className={buttonVariants({ size: "sm" })}><Download aria-hidden /> Download</a>
+          {/* The file's own route, its raw bytes: the viewer shows it cut (the run's cut read), the download is the owner's act. */}
+          {src !== undefined ? <a href={`${src}?download=1`} download={file.path.split("/").pop()} className={buttonVariants({ size: "sm" })}><Download aria-hidden /> Download</a>
             : <Button size="sm" disabled={text === null} onClick={download}><Download aria-hidden /> Download</Button>}
         </header>
         <div className="min-h-0 flex-1 overflow-auto px-6 py-8 md:px-16">
           {media === "image" ? <img src={src} alt={file.path} className="mx-auto max-h-full max-w-full object-contain" />
             : media === "video" ? <video src={src} controls playsInline preload="metadata" aria-label={file.path} className="mx-auto max-h-full max-w-full" />
             : media === "audio" ? <audio src={src} controls preload="metadata" aria-label={file.path} className="mx-auto w-full max-w-xl" />
+            : notice !== undefined ? <p className="font-mono text-body text-muted-foreground">{notice}</p>
             : text === null ? <p className="font-mono text-body text-muted-foreground">Loading the file...</p>
             : !textual ? <p className="font-mono text-body text-muted-foreground">This file type is not shown here. Download it to open it.</p>
             : view === "rendered" ? <article className="report mx-auto max-w-3xl" onClick={open}

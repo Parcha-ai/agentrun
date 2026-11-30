@@ -17,11 +17,16 @@
 // its declarations in codemode's description): each of its calls is a nested call of the run's computer tools
 // (computer_observe, computer_act, computer_screenshot, computer_op), so the gate holds a command it runs to bash's
 // setting and a file it touches to write's or read's (tool-gate.ts heldAs), and a rerun answers it from its record.
+// Where the run's folder is not mounted in that computer, a finished script's answer tells each file it wrote there
+// ahead of its own output, in the write's own words (ownDiskLine): the script itself reads nothing of a write.
+//
+// A script is JavaScript unless its call says `language: "python"`: then codemode-python.ts runs it in Monty, by the same
+// rules (its calls nested, gated, recorded and replayed, its answer worded the same), without `computer`.
 import { randomBytes } from "node:crypto";
 import { CodemodeSandbox, type CodemodeHostCall, type CodemodeOutcome, type CodemodeOutputItem, toCodemodeIdentifier } from "@earendil-works/pi-codemode";
 import { computerOver, withoutImageData } from "@parcha/agentrun-computer/surface";
 import type { HostTool, JsonValue, NestedCalls, NestedResult, ToolImage } from "@parcha/agentrun-kernel";
-import { COMPUTER_OP_TOOL, computerDeclarations, STEP_TOOL_OPS } from "@parcha/agentrun-kernel/kernel";
+import { COMPUTER_OP_TOOL, computerDeclarations, GUI_REACH, STEP_TOOL_OPS } from "@parcha/agentrun-kernel/kernel";
 
 import { CODEMODE, META_TOOLS, TOOLS_CALL, TOOLS_SEARCH } from "../meta-tool-names.js";
 import { NO_PROGRAMS_WORDS } from "../workspace/computer-ports.js";
@@ -34,7 +39,12 @@ export const SEARCH_DEFAULT_LIMIT = 8;
 export const SEARCH_MAX_LIMIT = 25;
 /** A script's whole run, its nested calls' time included, and the memory its VM may take. */
 export const CODEMODE_MS = 600_000;
-const CODEMODE_MEMORY_BYTES = 256 * 1024 * 1024;
+export const CODEMODE_MEMORY_BYTES = 256 * 1024 * 1024;
+/** The languages a script may be written in, the first the default. */
+export const CODEMODE_LANGUAGES = ["javascript", "python"] as const;
+
+/** What a script's call answers. */
+export type ScriptAnswer = { text: string; isError?: boolean; images?: readonly ToolImage[]; structured?: JsonValue; refused?: true };
 
 type SearchDocument = { readonly name: string; readonly text: string };
 type Rank = (query: string, documents: readonly SearchDocument[], limit: number) => string[];
@@ -86,7 +96,7 @@ export function refusedName(caller: string, name: string, tools: readonly HostTo
 const NO_NESTED = (caller: string) => `${caller} can't run here: this harness gives it no way to call the run's tools. Nothing was run.`;
 
 /** A nested answer as a tool's answer. */
-const answered = (result: NestedResult) => ({ text: result.text, ...(result.isError ? { isError: true } : {}), ...(result.images?.length ? { images: result.images } : {}), ...(result.structured !== undefined ? { structured: result.structured } : {}) });
+const answered = (result: NestedResult) => ({ text: result.text, ...(result.isError ? { isError: true } : {}), ...(result.images?.length ? { images: result.images } : {}), ...(result.structured !== undefined ? { structured: result.structured } : {}), ...(result.refused ? { refused: true as const } : {}) });
 
 export interface MetaToolsOptions {
   /** The run's tools as the session gives them, the three left out (each call reads them now). */
@@ -118,11 +128,11 @@ function scriptComputer(computer: ScriptComputer, tools: string): string {
 }
 
 /** What codemode's description adds for a run with a computer: the script's `computer`, and the declarations of what its
- *  card offers. */
+ *  card offers, less the ops the run's gate refuses whatever their arguments (opsRefused). */
 function computerWords(computer: ScriptComputer): string {
   return [
-    `The script has this run's computer as \`computer\`, typed by the declarations below. Each of its calls is a call of the run's own computer tools, asked about and recorded as that tool's: a command it runs is held to bash's setting, a file it writes to write's, a file it reads, lists or stats to read's.`,
-    computerDeclarations(computer.card.groups),
+    `A JavaScript script has this run's computer as \`computer\`, typed by the declarations below. Each of its calls is a call of the run's own computer tools, asked about and recorded as that tool's: a command it runs is held to bash's setting; a file it writes needs write among this agent's tools, and a file it reads, lists or stats needs read among this agent's tools, each then held to that tool's setting. ${GUI_REACH}`,
+    computerDeclarations(computer.card.groups, computer.opsRefused),
   ].join("\n");
 }
 
@@ -168,19 +178,45 @@ export function metaTools(options: MetaToolsOptions): HostTool[] {
       `Run a JavaScript script (the body of an async function: top-level await and return work) that calls this run's tools as \`await tools.<name>(args)\`; ${options.discovery.search ? `find them with ${TOOLS_SEARCH}, and ` : ""}\`ALL_TOOLS\` lists them. A call answers its value, and a call that fails throws. A tool is called by its own name, exactly as \`ALL_TOOLS\`${options.discovery.search ? ` and ${TOOLS_SEARCH}` : ""} give it${examples.length ? ` (here: ${examples.join(", ")})` : ""}, never by the name your own tool list may show for it with a harness's prefix (\`hands_\`, \`mcp__hands__\`): leave the prefix off.`,
       "The script's text(...) and console output, and its returned value, are the answer. It has no timers, network or files of its own: only the tools.",
       "Each call is asked about and recorded as that tool's own. A call that needs a person's approval stops the script: once they answer, that call runs (or is refused), its outcome is the answer, and the rest of the script does not run. A refused call ends the script with the refusal.",
+      `With \`language: "python"\` it is Python (Monty's subset, no packages): \`await tools.<name>(...)\` takes a dict or keyword arguments, and print() output and the returned or last value are the answer.`,
     ].join(" ") + (options.computer ? `\n${computerWords(options.computer)}` : ""),
-    inputSchema: { type: "object", properties: { script: { type: "string", description: "The script: the body of an async function." } }, required: ["script"], additionalProperties: false },
+    inputSchema: {
+      type: "object",
+      properties: {
+        script: { type: "string", description: "The script: the body of an async function." },
+        language: { type: "string", enum: [...CODEMODE_LANGUAGES] },
+      },
+      required: ["script"],
+      additionalProperties: false,
+    },
     replay: "safe",
     nests: true,
     call: async (args, context) => {
-      const { script } = (args ?? {}) as { script?: unknown };
-      if (typeof script !== "string" || script.trim() === "") return { text: `${CODEMODE} needs a script: the body of an async function.`, isError: true };
+      const { script, language } = (args ?? {}) as { script?: unknown; language?: unknown };
+      if (language !== undefined && !CODEMODE_LANGUAGES.includes(language as (typeof CODEMODE_LANGUAGES)[number])) return { text: `${CODEMODE}'s language is javascript (the default) or python. Nothing was run.`, isError: true };
+      if (typeof script !== "string" || script.trim() === "") return { text: `${CODEMODE} needs a script: ${language === "python" ? "Python" : "the body of an async function"}.`, isError: true };
       if (!context.nested) return { text: NO_NESTED(CODEMODE), isError: true };
+      if (language === "python") return (await import("./codemode-python.js")).runPython(script, own(), context.nested, context.signal, { ...(options.computer ? { computer: options.computer } : {}) });
       return runScript(script, own(), context.nested, context.signal, options.hostName, options.computer);
     },
   };
   return [...(options.discovery.search ? [search] : []), ...(options.discovery.call ? [call] : []), ...(options.codemode ? [codemode] : [])];
 }
+
+/** A nested call's answer a finished script tells ahead of its own output, or undefined: on a desktop or a phone the run's
+ *  folder is not mounted in (ScriptComputer.apart), a file the script wrote there (computer_op's files.write), in its
+ *  answer's words, which say where the file went (run-tools.ts bindTools). The script reads nothing of it
+ *  (computer.files.write answers none), so the model would read only what the script showed. A stopped script tells each
+ *  call's answer already (lineOf), so only a finished one adds these. */
+export function ownDiskLine(computer: ScriptComputer | undefined, name: string, args: Readonly<Record<string, unknown>>, result: NestedResult): string | undefined {
+  if (computer?.apart !== true || name !== COMPUTER_OP_TOOL || args.op !== "files.write") return undefined;
+  if (result.isError || result.refused || result.interrupted) return undefined;
+  return result.text;
+}
+
+/** A finished script's `text` with ownDiskLine's `lines` ahead of it, each once: a result past its bound keeps its start
+ *  (boundTo), so a long output is what a cut drops, never where the files went. */
+export const withOwnDisk = (text: string, lines: readonly string[]): string => [...new Set(lines), text].filter((line) => line !== "").join("\n");
 
 /** One nested call's line in a script's stopped answer, as Codex's code mode words its recovered calls. A completed call's
  *  result is its value as the script read it (scriptValue): JSON as itself where it parsed, so it reads as the object it
@@ -203,7 +239,7 @@ function lineOf(index: number, name: string, result: NestedResult): string {
 
 /** The script's output and value, as the model reads them, and the images: the returned value's own first, then the ones
  *  it showed with image(...). The text names an image without its data. */
-function shownOf(output: readonly CodemodeOutputItem[], value: unknown): { text: string; images: ToolImage[] } {
+export function shownOf(output: readonly CodemodeOutputItem[], value: unknown): { text: string; images: ToolImage[] } {
   const words: string[] = [];
   const shown: ToolImage[] = [];
   for (const item of output) {
@@ -215,7 +251,7 @@ function shownOf(output: readonly CodemodeOutputItem[], value: unknown): { text:
 }
 
 /** Every image in `value` (`{ type: "image", data }`), in order. */
-function imagesIn(value: unknown): ToolImage[] {
+export function imagesIn(value: unknown): ToolImage[] {
   if (Array.isArray(value)) return value.flatMap(imagesIn);
   if (value === null || typeof value !== "object") return [];
   const record = value as Record<string, unknown>;
@@ -255,27 +291,37 @@ function scriptBody(script: string, toolNames: readonly string[], computer?: Scr
 }
 
 /**
+ * A script's start, memoized by the call's first run: its clock, its seed and its tools by the names it gave them. `rerun`:
+ * this is a later run of the call (after a park or a crash). `kept`: the tools the first run declared that this run still
+ * has, each by the name the script calls it (`jsName`).
+ */
+export async function scriptStart(tools: readonly HostTool[], nested: NestedCalls): Promise<{ start: { startedAt: number; seed: number }; rerun: boolean; kept: { name: string; jsName: string; description: string }[] }> {
+  const nonce = randomBytes(8).toString("hex");
+  const first = await nested.memo("start", { startedAt: Date.now(), seed: randomBytes(4).readUInt32BE(0), nonce, tools: tools.map((tool) => [tool.name, toCodemodeIdentifier(tool.name)]) } as unknown as JsonValue);
+  const start = first as unknown as { startedAt: number; seed: number; nonce: string; tools: [string, string][] };
+  const declared = new Map(tools.map((tool) => [tool.name, tool]));
+  const kept = start.tools.filter(([name]) => declared.has(name)).map(([name, jsName]) => ({ name, jsName, description: declared.get(name)!.description }));
+  return { start, rerun: start.nonce !== nonce, kept };
+}
+
+/**
  * Run `script` deterministically (pi-codemode's `start`: its clock, its randomness and its tools fixed by the call's first
  * run, memoized), each of its tool calls a nested call, answered one at a time in the order the script made them. A rerun
  * of the call (after a park or a crash) makes the same calls: the recorded ones are answered from their records, and the
  * first one that runs now ends the script with its outcome (Codex's rule), as does any refusal or interrupted call.
  */
-async function runScript(script: string, tools: readonly HostTool[], nested: NestedCalls, signal: AbortSignal, hostName?: (given: string) => string, computer?: ScriptComputer): Promise<{ text: string; isError?: boolean; images?: readonly ToolImage[]; structured?: JsonValue }> {
-  const nonce = randomBytes(8).toString("hex");
-  const first = await nested.memo("start", { startedAt: Date.now(), seed: randomBytes(4).readUInt32BE(0), nonce, tools: tools.map((tool) => [tool.name, toCodemodeIdentifier(tool.name)]) } as unknown as JsonValue);
-  const start = first as unknown as { startedAt: number; seed: number; nonce: string; tools: [string, string][] };
-  const rerun = start.nonce !== nonce;
-  const declared = new Map(tools.map((tool) => [tool.name, tool]));
+async function runScript(script: string, tools: readonly HostTool[], nested: NestedCalls, signal: AbortSignal, hostName?: (given: string) => string, computer?: ScriptComputer): Promise<ScriptAnswer> {
+  const { start, rerun, kept } = await scriptStart(tools, nested);
   const stop = new AbortController();
   const sandbox = new CodemodeSandbox({ memoryLimitBytes: CODEMODE_MEMORY_BYTES });
   const calls: CodemodeHostCall[] = [];
   const told: { name: string; result: NestedResult }[] = [];
+  // The files it wrote on a computer the run's folder is not mounted in, told once it finishes (ownDiskLine).
+  const ownDisk: string[] = [];
   let ended: { text: string; isError: boolean; images?: readonly ToolImage[] } | undefined;
   let failed: unknown;
   let wake: () => void = () => {};
   try {
-    // The tools the first run declared, by the names it gave them, that this run still has.
-    const kept = start.tools.filter(([name]) => declared.has(name)).map(([name, jsName]) => ({ name, jsName, description: declared.get(name)!.description }));
     const run = sandbox.start(scriptBody(script, kept.map((tool) => tool.jsName), computer), {
       startedAt: start.startedAt,
       seed: start.seed,
@@ -304,6 +350,8 @@ async function runScript(script: string, tools: readonly HostTool[], nested: Nes
         const args = call.args && typeof call.args === "object" && !Array.isArray(call.args) ? (call.args as Record<string, unknown>) : {};
         const result: NestedResult = refused || !tool ? { text: refused ?? `${call.name} is no tool of this run.`, isError: true, refused: true, fresh: true } : await nested.call(tool.name, args, `s${call.id}`);
         told.push({ name: tool?.name ?? call.name, result });
+        const line = ownDiskLine(computer, tool?.name ?? call.name, args, result);
+        if (line !== undefined) ownDisk.push(line);
         // A refusal, a call cut by a crash, or (in a rerun) the first call that ran now: the script ends with it.
         if (result.refused || result.interrupted || (rerun && result.fresh)) {
           ended = endedWith(told, result, rerun && result.fresh && !result.refused);
@@ -325,11 +373,13 @@ async function runScript(script: string, tools: readonly HostTool[], nested: Nes
     if (signal.aborted) throw signal.reason ?? new Error(`${CODEMODE} was stopped`);
     if (ended) return ended;
     const shown = shownOf(result.output, result.ok ? result.value : undefined);
+    // The files it wrote on a computer's own disk, then what it showed.
+    const text = withOwnDisk(shown.text, ownDisk);
     if (!result.ok) {
       const why = result.error.kind === "timeout" ? `the script ran past ${CODEMODE_MS} ms: ${result.error.message}` : result.error.message;
-      return { text: [shown.text, `The script failed: ${why}`].filter(Boolean).join("\n"), isError: true, ...(shown.images.length ? { images: shown.images } : {}) };
+      return { text: [text, `The script failed: ${why}`].filter(Boolean).join("\n"), isError: true, ...(shown.images.length ? { images: shown.images } : {}) };
     }
-    return { text: shown.text || "(the script returned nothing and showed nothing)", ...(shown.images.length ? { images: shown.images } : {}), ...(result.value !== undefined ? { structured: withoutImageData(result.value) as JsonValue } : {}) };
+    return { text: text || "(the script returned nothing and showed nothing)", ...(shown.images.length ? { images: shown.images } : {}), ...(result.value !== undefined ? { structured: withoutImageData(result.value) as JsonValue } : {}) };
   } finally {
     await sandbox.close();
   }
@@ -339,7 +389,7 @@ async function runScript(script: string, tools: readonly HostTool[], nested: Nes
  *  when it has one, each image in it given its data back from the answer's images, so a screenshot is pixels the script
  *  can show; else, when its answer is one text part (no image beside it) whose text parses as a JSON object or array,
  *  that value (a Composio answer comes as one); else its text. The text the model reads of the call is its text either way. */
-function scriptValue(result: NestedResult): unknown {
+export function scriptValue(result: NestedResult): unknown {
   if (result.structured !== undefined) return result.images?.length ? withImageData(result.structured, result.images) : result.structured;
   const text = result.text.trim();
   if (result.images?.length || !(text.startsWith("{") || text.startsWith("["))) return result.text;
@@ -353,9 +403,10 @@ function scriptValue(result: NestedResult): unknown {
 
 /** The answer of a script that ended at `last`: a refusal's words, or (`ranNow`: the first call that ran on the script's
  *  rerun, after a person's answer or a crash) that call's outcome, with every call before it as recorded. */
-function endedWith(told: readonly { name: string; result: NestedResult }[], last: NestedResult, ranNow: boolean): { text: string; isError: boolean; images?: readonly ToolImage[] } {
+export function endedWith(told: readonly { name: string; result: NestedResult }[], last: NestedResult, ranNow: boolean): { text: string; isError: boolean; images?: readonly ToolImage[]; refused?: true } {
   const lines = told.map(({ name, result }, i) => lineOf(i + 1, name, result));
-  if (last.refused) return { text: `${last.text}\nThe script stopped at this refused call, and nothing after it ran. Its calls, in order:\n${lines.join("\n")}`, isError: true };
+  // Marked refused: the script's own row reads Refused, as the call it stopped at does, never a red Error.
+  if (last.refused) return { text: `${last.text}\nThe script stopped at this refused call, and nothing after it ran. Its calls, in order:\n${lines.join("\n")}`, isError: true, refused: true };
   if (!ranNow) return { text: `The script stopped at a call cut off before it reported a result, and nothing after it ran. Its calls, in order:\n${lines.join("\n")}`, isError: true };
   const head = `The script was stopped (it waited for a person's answer, or the session stopped), and run again only as far as its next call, which ran once: ${last.isError ? "it failed" : "its outcome is below"}. The rest of the script did not run; run what is still needed again.`;
   return { text: `${head}\nIts calls, in order:\n${lines.join("\n")}`, isError: Boolean(last.isError), ...(last.images?.length ? { images: last.images } : {}) };

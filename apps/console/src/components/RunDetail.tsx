@@ -1,12 +1,13 @@
+import { InFlight, type InFlightItem } from "@/components/InFlight";
 import { CliLearningRun } from "@/components/CliLearningRun";
 import { cliRunOf, cliRunLabel } from "@/lib/cliLearning";
-import { useEffect, useRef, useState } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
 import { ApprovalCard } from "@/components/ApprovalCard";
 import { Composer } from "@/components/Composer";
 import { BudgetPaused, capWords, leastCap, NeedsYou, RaiseCap, suggestedCap } from "@/components/NeedsYou";
 import { type RunActions, RunHeader } from "@/components/RunHeader";
 import { RunError } from "@/components/RunError";
-import { ArtifactViewer, listedFiles, RunFiles } from "@/components/RunFiles";
+import { ArtifactViewer, listedFiles, RunFiles, unshownFile } from "@/components/RunFiles";
 import { RunResult } from "@/components/RunResult";
 import { RunTrace } from "@/components/RunTrace";
 import { NativeRun } from "@/components/NativeRun";
@@ -17,11 +18,14 @@ import { Button } from "@/components/ui/button";
 import { RunChanges, useRunChanges } from "@/components/RunChanges";
 import { RunGrade } from "@/components/RunGrade";
 import { RunUsed, useRunLearning } from "@/components/RunUsed";
+import { RunReceipt } from "@/components/RunReceipt";
 import { Timeline, Working } from "@/components/Timeline";
 import { tabPanelProps, Tabs } from "@/components/ui/tabs";
 import { APPROVAL_ROW, approvalOf } from "@/lib/approval";
 import { askedAt, askOf, computerRefusal } from "@/lib/computerAsk";
 import { runEnded } from "@/lib/format";
+import { stepCall, videoSteps } from "@/lib/runVideo";
+import { callSpanIds } from "@/lib/trace";
 import { BY_THE_MINUTE, providerOf } from "@/lib/computers";
 import { type LearningDiff, type RunLearningResultData, learningSteps } from "@/lib/learning";
 import { isEscalated, type MessageFeatures, type RunView, runState } from "@/lib/runState";
@@ -31,6 +35,8 @@ import { isMedia, latest, NO_ANSWER, pendingQuestion, viewKind } from "@/lib/vie
 import type { ComputerHoldAnswer, Computers, GradeAnswer, GradeBody, HandBackOutcome, Run, RunComputer, RunFile, RunLearningRead, RunTrace as RunTraceData, RunUsage, TimelineRow } from "@/lib/v2";
 
 export type RunDetailProps = {
+  /** What the run waits on now (the timeline page's `in_flight`), shown under its header while it is live (GRE-4835). */
+  inFlight?: readonly InFlightItem[];
   run: Run;
   agentName: string;
   /** The server's `features.messages` from GET /v2/capabilities: the composer offers only the modes it takes. */
@@ -47,6 +53,8 @@ export type RunDetailProps = {
   fileUrl?: (path: string) => string;
   openFile?: RunFile | null;
   actions?: RunActions;
+  /** The run beside another page, which has its own way back: the header has no breadcrumb and its title is a section's. */
+  embedded?: boolean;
   /** Sends a message; resolves false when it failed, so the composer keeps the draft. */
   onMessage?: (text: string) => void | boolean | Promise<void | boolean>;
   /** Answers the tool call the run waits on the owner's approval of (`pending.id`): resolves with the refusal to show,
@@ -85,6 +93,8 @@ export type RunDetailProps = {
   /** How the Dev tools tab opens, for a story or a test: its clock (a span still going is drawn to it), the span open and
    *  the view shown. */
   traceAt?: { now?: number; open?: string; view?: "calls" | "breakdown" };
+  /** The server's free-model request limit a run (capabilities' `limits.free_model_requests`), said on a free run's receipt. */
+  freeRequests?: number;
 };
 type Tab = "graph" | "report" | "timeline" | "trace" | "files" | "screen" | "learning";
 
@@ -125,7 +135,7 @@ function beforeAnswer(run: Pick<Run, "status" | "state" | "pending">, view: RunV
 }
 
 /** The run page: Report / Timeline / Files tabs over AgentRun Server's run, timeline and files. */
-export function RunDetail({ run, agentName, messages, harnessSteers, rows, files, outputSchema, readFile, fileUrl, openFile = null, actions, onMessage, onApprove, tab: initial, graphView, costText, readLearningDiff, readLearning, readLearningResult, readComputer, computerEvery, onTakeOver, onHandBack, readComputers, onGrade, readTrace, readUsage, traceAt }: RunDetailProps) {
+export function RunDetail({ run, agentName, inFlight = [], messages, harnessSteers, rows, files, outputSchema, readFile, fileUrl, openFile = null, actions, embedded, onMessage, onApprove, tab: initial, graphView, costText, readLearningDiff, readLearning, readLearningResult, readComputer, computerEvery, onTakeOver, onHandBack, readComputers, onGrade, readTrace, readUsage, traceAt, freeRequests }: RunDetailProps) {
   // A run paused at its spend cap takes no message until its cap is raised (409 budget_reached): no composer for it.
   const native = run.native;
   const sdk = backendSdkOf(run);
@@ -142,7 +152,7 @@ export function RunDetail({ run, agentName, messages, harnessSteers, rows, files
   const tab = picked === "graph" && !graphView ? defaultTab : picked;
   // Files in hidden folders (.git, __pycache__…) show on asking; the Files tab and its count in the tab bar share this.
   const [showHidden, setShowHidden] = useState(false);
-  const [open, setOpen] = useState<{ file: RunFile; text: string | null } | null>(openFile ? { file: openFile, text: null } : null);
+  const [open, setOpen] = useState<{ file: RunFile; text: string | null; notice?: string } | null>(openFile ? { file: openFile, text: null } : null);
   // A tool call waiting on the owner's approval takes the question's place: an earlier question, answered, may still be
   // the newest waiting row, and is no question now.
   const approval = approvalOf(run);
@@ -167,8 +177,9 @@ export function RunDetail({ run, agentName, messages, harnessSteers, rows, files
     if (fileUrl && isMedia(viewKind(file))) return setOpen({ file, text: "" });
     setOpen({ file, text: null });
     if (!readFile) return;
-    const text = await readFile(file);
-    if (reads.current(token)) setOpen({ file, text });
+    // The read is the run's cut read (client.ts readFile): a file it refuses says why, in the viewer's words (unshownFile).
+    const read = await readFile(file).then((text) => ({ text }), (error: unknown) => ({ text: null, notice: unshownFile(error) }));
+    if (reads.current(token)) setOpen({ file, ...read });
   };
   const close = () => { reads.cancel(); setOpen(null); };
   // What the run's learning changed: read once, shown under the report and under the timeline's look-back.
@@ -242,6 +253,29 @@ export function RunDetail({ run, agentName, messages, harnessSteers, rows, files
 
   // The run moved: its rows as held are another array each time a page added, dropped or changed one (a charge folded
   // into a call's own row changes it and adds none), so the Dev tools tab reads its trace again by that, never by a count.
+  // A call and the recording made while it ran name each other. From a recording's step, the Dev tools tab opens the call.
+  // From a call's panel, the Screen tab plays the recording from the call's time: offered once the run is over, when its
+  // Screen tab plays its recordings (while it can open its computer the tab shows that live), and for a call that is a
+  // step of a finished recording (lib/runVideo's videoSteps, the steps the recording lists). A call is known by its span
+  // in the trace, never by its call id alone, which two conversations may share and one may use twice (callSpanIds).
+  const [openCall, setOpenCall] = useState<{ span: string; n: number } | undefined>(undefined);
+  const [seek, setSeek] = useState<{ path: string; at: number; n: number } | undefined>(undefined);
+  const spanOf = useMemo(() => callSpanIds(rows), [rows]);
+  const onVideo = useMemo(() => {
+    const places = new Map<string, { path: string; at: number }>();
+    if (!view.final || !fileUrl) return places;
+    for (const recording of run.recordings ?? []) {
+      if (!recording.finished) continue;
+      for (const { step, at } of videoSteps(rows, recording)) { const span = stepCall(step) ? spanOf.get(step.row.id) : undefined; if (span && !places.has(span)) places.set(span, { path: recording.path, at }); }
+    }
+    return places;
+  }, [rows, spanOf, run.recordings, view.final, fileUrl]);
+  const recorded = (spanId: string) => {
+    const place = onVideo.get(spanId);
+    return place && hasScreen ? () => { setSeek((last) => ({ ...place, n: (last?.n ?? 0) + 1 })); setTab("screen"); } : undefined;
+  };
+  const openInTrace = readTrace ? (rowId: string) => { const span = spanOf.get(rowId); if (!span) return; setOpenCall((last) => ({ span, n: (last?.n ?? 0) + 1 })); setTab("trace"); } : undefined;
+
   const moved = useRef({ rows, times: 0 });
   if (moved.current.rows !== rows) moved.current = { rows, times: moved.current.times + 1 };
   // A run paused at its cap shows its raise form under the banner; the header's Raise the cap goes there (one form, not two).
@@ -264,11 +298,13 @@ export function RunDetail({ run, agentName, messages, harnessSteers, rows, files
     // On a short screen (a phone on its side) the page scrolls as a whole, in <main>: the header, the tabs and the composer
     // keep their own heights and the tab body takes what it needs, instead of what is left of 390 px (nothing).
     <div className="flex h-full min-h-0 flex-col short:h-auto">
-      <RunHeader run={run} agentName={agentName} actions={actions} costText={costText} raiseBelow={bannerRaise ? toBannerRaise : undefined} />
+      <RunHeader run={run} agentName={agentName} embedded={embedded} actions={actions} costText={costText} raiseBelow={bannerRaise ? toBannerRaise : undefined} readUsage={readUsage} />
+      {/* What it waits on now, each with how long: under the header, whatever tab is open (GRE-4835). */}
+      <InFlight items={inFlight} />
       <Tabs id="run-views" label="Run views" value={tab} onChange={(value) => setTab(value as Tab)} tabs={tabs.map(([id, label]) => ({ id, label }))} />
       {tab === "graph" ? <div {...tabPanelProps("run-views", tab)} className="min-h-0 flex-1 short:min-h-96">{graphView}</div>
         // The Dev tools tab is a page of data: it fills the width and scrolls in its own panes.
-        : tab === "trace" && readTrace ? <RunTrace run={run} read={readTrace} readUsage={readUsage} version={`${moved.current.times}:${run.status}:${run.ended_at ?? ""}`} live={view.live} panel={tabPanelProps("run-views", tab)} {...traceAt} />
+        : tab === "trace" && readTrace ? <RunTrace run={run} read={readTrace} readUsage={readUsage} version={`${moved.current.times}:${run.status}:${run.ended_at ?? ""}`} live={view.live} panel={tabPanelProps("run-views", tab)} openCall={openCall} recorded={recorded} {...traceAt} />
         : <div {...tabPanelProps("run-views", tab)} data-scroll-pane className="min-h-0 flex-1 overflow-auto short:flex-none short:overflow-visible">
         {/* The reading column, then the Screen tab's panel in a box of its own: it is wider than the column when the
             run's steps sit beside its screen. A column with nothing in it takes no room above the panel. */}
@@ -301,13 +337,14 @@ export function RunDetail({ run, agentName, messages, harnessSteers, rows, files
           )}
           {tab === "timeline" && <Timeline rows={learningSteps(rows, run.learning)} live={view.live} ended={runEnded(run.status)} asking={approvalRow?.id ?? (view.needsYou && !budget ? waiting?.id : undefined)} waitingOn={run.status === "input_required" ? run.pending?.kind : undefined} files={files} onOpen={show} />}
           {(tab === "report" || tab === "timeline") && <RunGrade run={run} graded={runGrade} onGrade={grade} onOpenTimeline={tab === "timeline" ? undefined : () => setTab("timeline")} />}
+          {(tab === "report" || tab === "timeline") && <RunReceipt run={run} agentName={agentName} readUsage={readUsage} readTrace={readTrace} freeRequests={freeRequests} />}
           {(tab === "report" || tab === "timeline") && <RunUsed used={learning?.used ?? null} agentId={run.agent_id} />}
           {(tab === "report" || tab === "timeline") && changes && <RunChanges got={changes.got} retry={changes.retry} />}
           {tab === "learning" && <RunLearningResult key={run.run_id} run={run} read={readLearningResult} onViewChanges={changes ? () => setTab("report") : undefined} />}
           {tab === "files" && <RunFiles files={files} onOpen={show} showHidden={showHidden} onShowHidden={setShowHidden} />}
         </div>
           {tab === "screen" && hasScreen && <ScreenPanel runId={run.run_id} screen={screen} machine={machine} opens={screenOpens} followUp={view.canMessage && view.messageMode === "follow_up"} metered={metered} waitsFor={run.status === "input_required" && run.pending?.kind !== "stopped" ? run.pending?.kind : undefined} keptUntil={run.status === "input_required" ? keptUntil : undefined}
-            onTake={onTakeOver ? take : undefined} onHand={onHandBack ? () => hand() : undefined} recordings={run.recordings} fileUrl={fileUrl} rows={rows} working={view.live} />}
+            onTake={onTakeOver ? take : undefined} onHand={onHandBack ? () => hand() : undefined} recordings={run.recordings} fileUrl={fileUrl} rows={rows} working={view.live} onOpenCall={openInTrace} seek={seek} />}
         </div>
       </div>}
       {native && <p className="border-t px-5 py-4 text-small text-muted-foreground md:px-8">Native sessions cannot receive steering or follow-up messages. <a href={`#/playground?agent=${encodeURIComponent(run.agent_id)}`} className="underline underline-offset-2">Start a new native run</a> for another task.</p>}
@@ -317,7 +354,7 @@ export function RunDetail({ run, agentName, messages, harnessSteers, rows, files
       {view.canMessage && (
         <div className="border-t px-5 py-4 md:px-8"><div className="mx-auto max-w-4xl"><Composer mode={view.messageMode!} onSend={onMessage} purpose={approval ? DECLINES : ask && askMode ? NOT_THE_ASK[askMode] : undefined} /></div></div>
       )}
-      {open && <ArtifactViewer file={open.file} text={open.text} onClose={close} files={files} onOpen={show} src={fileUrl?.(open.file.path)} />}
+      {open && <ArtifactViewer file={open.file} text={open.text} notice={open.notice} onClose={close} files={files} onOpen={show} src={fileUrl?.(open.file.path)} />}
     </div>
   );
 }

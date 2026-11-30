@@ -89,6 +89,10 @@ const own = (target: Record<string, unknown>, key: string, value: unknown): void
 /** Whether `value` holds a function anywhere (itself, or a member): it then crosses as a handle. */
 const hasMethods = (value: object): boolean => methodsOf(value).length > 0;
 
+/** What a call names in its errors: its method, else its target's name, else a function handed across (no name at all). */
+const calledName = (message: { to: string | number; m: string }): string =>
+  message.m || (typeof message.to === "string" ? message.to : "a handed function");
+
 export interface ChannelOptions {
   /** The most a frame may hold (MAX_FRAME). */
   readonly maxFrame?: number;
@@ -219,7 +223,7 @@ export class Channel {
       if (message.t === "call") {
         const pending = this.#pending.get(message.id);
         this.#pending.delete(message.id);
-        pending?.reject(new TypeError(`a value of ${String(message.m)} cannot cross to the other process: ${(error as Error).message}`));
+        pending?.reject(new TypeError(`a value of ${calledName(message)} cannot cross to the other process: ${(error as Error).message}`));
         return;
       }
       if (message.t === "ok") return this.#send({ t: "err", id: message.id, e: this.#encode(new TypeError(`an answer cannot cross to the other process: ${(error as Error).message}`)) });
@@ -229,7 +233,7 @@ export class Channel {
       if (message.t === "call") {
         const pending = this.#pending.get(message.id);
         this.#pending.delete(message.id);
-        pending?.reject(new FrameTooLarge(`a call of ${String(message.m)} is ${body.length} bytes, past the channel's ${this.#maxFrame}`));
+        pending?.reject(new FrameTooLarge(`a call of ${calledName(message)} is ${body.length} bytes, past the channel's ${this.#maxFrame}`));
         return;
       }
       if (message.t === "ok") return this.#send({ t: "err", id: message.id, e: this.#encode(new FrameTooLarge(`an answer of ${body.length} bytes is past the channel's ${this.#maxFrame}`)) });

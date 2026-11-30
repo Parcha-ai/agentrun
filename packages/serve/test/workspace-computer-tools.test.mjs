@@ -319,7 +319,9 @@ test("exec false: no bash family even on a desktop whose provider mounts, in eit
     const tools = run.hostTools(run.kindTools);
     // A script's computer is bound to the agent's card: no exec, no processes (codemode-computer.test.mjs: its reach for
     // computer.shell throws the words below).
-    assert.deepEqual(run.computer, { card: { ...run.computer.card, groups: ["files", "screen", "input.pointer", "input.keys"] }, exec: false });
+    // And apart: with exec off the run's folder is mounted nowhere, so a file a script writes there is told as on the
+    // desktop's own disk (meta-tools.ts ownDiskLine).
+    assert.deepEqual(run.computer, { card: { ...run.computer.card, groups: ["files", "screen", "input.pointer", "input.keys"] }, exec: false, apart: true });
     const bound = scriptComputer(run, tools);
     assert.deepEqual(["shell" in bound, "processes" in bound], [false, false]);
     // computer_op called by hand with either: refused in words, before the computer is reached.

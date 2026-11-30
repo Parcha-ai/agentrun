@@ -5,15 +5,28 @@
 //   exec) and to the disk's S3-compatible endpoint (objects). The key is an option, a function asked on every call
 //   (serve keeps keys in its sealed store); nothing here reads the environment, and every setting is passed to the SDK
 //   so it reads none of its own either. The key is never logged, returned or put in an error.
-// - Endpoints: the region names the control plane. The S3 endpoint is given here explicitly (the setting
-//   AGENTRUN_ARCHIL_S3_URL): the SDK derives it from the region internally, and no exported part of it says which it
-//   is. The same URL goes to the SDK's public `s3BaseUrl` option and to the ranged read below, so both talk to one
+// - Endpoints: the region names the control plane. The S3 endpoint is given here explicitly (the settings' s3Url: the
+//   one the owner gave, else the region's, archil-settings.ts ARCHIL_S3_URLS): the SDK derives it from the region
+//   internally, and no exported part of it says which it is. The same URL goes to the SDK's public `s3BaseUrl` option and to the ranged read below, so both talk to one
 //   endpoint. Since the account key goes to it, it must be https on an Archil host for the disk's region (the live one:
 //   s3.green.us-east-1.aws.prod.archil.com for aws-us-east-1); plain http only to this machine's loopback, in tests.
 // - Objects: putObject is one PUT up to 16 MiB, above it a multipart upload that appears whole when it completes;
 //   appendObject takes at most 1 MiB a call and the SDK never retries it (a retry could append twice); deleteObject is
 //   idempotent; listObjects is ListObjectsV2, one level under a "/" delimiter unless recursive, in pages. The disk is a
 //   filesystem, so "a/" is a directory: putting an empty "a/" makes one. There is no rename, copy or link call.
+// - A create that never replaces (createObject) is S3's `If-None-Match: *`, which the SDK has no option for, and which a
+//   live probe showed Archil honour: a second conditional PUT of a key answers 412 PreconditionFailed and keeps the
+//   first object, two at once leave one 200 and one 412, and a conditional CompleteMultipartUpload over a key that is
+//   there answers 412 and keeps it. So up to 16 MiB it is one plain PUT of this module's own, to the same URL as the
+//   ranged read below, with the same Bearer key and no redirect followed, tried again as the SDK tries its puts. A 412
+//   on a later try is not taken as held: a try that committed and lost its answer also answers 412 then, so the object
+//   is read back, and it is this create's when it is these bytes; so is it when the last try fails (a lost connection,
+//   a 429 or a 5xx), since that try may have landed too. Above 16 MiB the SDK's multipart upload stages the
+//   parts and this module's own conditional complete, tried once (the SDK does not retry a complete either: a complete
+//   that landed is not there to complete again), finishes it; a complete whose answer was lost, or that answered 200
+//   with an <Error> body (S3 sends the status before the complete is done), is read back the same way, and one whose
+//   body is PreconditionFailed is held. An upload that made nothing is aborted. Whether a folder at the key fails a conditional PUT was not probed:
+//   the Workspace looks for one first (archil.ts writeNew).
 // - A ranged read is the S3 Range header, which the SDK has no option for: it is a plain GET of
 //   <S3 endpoint>/<disk>/<key> with the same Bearer key and a Range header, tried again on a 429, a 5xx or a failed
 //   connection, as the SDK does its own reads. A redirect is never followed (the key would go with it), and each try
@@ -110,6 +123,9 @@ export interface ArchilDisk {
   getRange(key: string, range: string): Promise<{ readonly status: number; readonly body: Uint8Array }>;
   /** Resolves once the disk answered 200: the object is committed. */
   putObject(key: string, body: Uint8Array): Promise<void>;
+  /** `key` made with `body` only where nothing is (If-None-Match: *): true once the disk committed it, false when
+   *  something was there (Archil's 412), which is kept. */
+  createObject(key: string, body: Uint8Array): Promise<boolean>;
   /** At most 1 MiB. Resolves once the disk answered 200. */
   appendObject(key: string, body: Uint8Array): Promise<void>;
   deleteObject(key: string): Promise<void>;
@@ -164,14 +180,14 @@ function checkS3Url(s3BaseUrl: unknown, region: string, baseUrl: string | undefi
   return url;
 }
 
-/** A failed ranged read: the status, and the gateway's code. */
-class RangeReadError extends Error {
+/** A failed call of this module's own (a ranged read, a conditional create): the status, and the gateway's code. */
+class S3CallError extends Error {
   readonly status: number;
   readonly code: string | undefined;
-  constructor(status: number, statusText: string, body: string) {
+  constructor(operation: string, status: number, statusText: string, body: string) {
     const code = /<Code>([^<]*)<\/Code>/.exec(body)?.[1];
-    super(`S3 GetObject (ranged) failed: ${status}${code === undefined ? "" : ` ${code}`} ${statusText}`.trim());
-    this.name = "RangeReadError";
+    super(`S3 ${operation} failed: ${status}${code === undefined ? "" : ` ${code}`} ${statusText}`.trim());
+    this.name = "S3CallError";
     this.status = status;
     this.code = code;
   }
@@ -179,8 +195,22 @@ class RangeReadError extends Error {
 
 const RANGE_TRIES = 3;
 const READ_TIMEOUT_MS = 60_000;
+/** The most bytes a create sends as one PUT (the SDK's putObject switches to multipart above it too); above it, the
+ *  size of each part. */
+const ONE_PUT_MAX = 16 * 1024 * 1024;
+const PUT_TRIES = 3;
+/** How long one try of a create's PUT or complete may take. */
+const WRITE_TIMEOUT_MS = 300_000;
 const transient = (status: number): boolean => status === 429 || status >= 500;
 const pause = (ms: number): Promise<void> => new Promise((resolve) => setTimeout(resolve, ms));
+/** A fetch failure's words when it was a redirect, which is never followed (the key would go with it). */
+const redirectOf = (error: unknown): string | undefined => {
+  const why = String((error as { cause?: { message?: unknown } })?.cause?.message ?? (error as Error)?.message ?? error);
+  return /redirect/i.test(why) ? why : undefined;
+};
+/** A redirect a create was answered with, not followed. */
+class RedirectRefused extends Error {}
+const escapeXml = (text: string): string => text.replace(/[&<>"']/g, (c) => `&#${c.charCodeAt(0)};`);
 
 /** At most `limit` bytes of `response`'s body after its first `skip` bytes, which are dropped as they stream; once
  *  `limit` is reached the rest is not read (the stream is cancelled). Only the bytes kept are held, in a buffer of
@@ -286,8 +316,13 @@ class SdkArchilDisk implements ArchilDisk {
     await this.#sdk();
   }
 
+  /** <S3 endpoint>/<disk>/<key>, each segment encoded: where this module's own calls go. */
+  #url(key: string): string {
+    return `${this.#s3}/${encodeURIComponent(this.id)}/${key.replace(/^\//, "").split("/").map(encodeURIComponent).join("/")}`;
+  }
+
   async getRange(key: string, range: string): Promise<{ readonly status: number; readonly body: Uint8Array }> {
-    const url = `${this.#s3}/${encodeURIComponent(this.id)}/${key.replace(/^\//, "").split("/").map(encodeURIComponent).join("/")}`;
+    const url = this.#url(key);
     const asked = /^bytes=(\d+)-(\d+)$/.exec(range);
     if (asked === null) throw new Error(`a ranged read asks for "bytes=<first>-<last>", not ${JSON.stringify(range)}`);
     const start = Number(asked[1]);
@@ -299,8 +334,8 @@ class SdkArchilDisk implements ArchilDisk {
         // No redirect is followed: the key would go with it.
         response = await fetch(url, { method: "GET", headers, redirect: "error", signal: AbortSignal.timeout(this.#options.readTimeoutMs ?? READ_TIMEOUT_MS) });
       } catch (error) {
-        const why = String((error as { cause?: { message?: unknown } })?.cause?.message ?? (error as Error)?.message ?? error);
-        if (/redirect/i.test(why)) throw new Error(`the Archil S3 endpoint answered a ranged read with a redirect, which is not followed: ${why}`);
+        const redirected = redirectOf(error);
+        if (redirected !== undefined) throw new Error(`the Archil S3 endpoint answered a ranged read with a redirect, which is not followed: ${redirected}`);
         if (attempt >= RANGE_TRIES) throw error;
         await pause(100 * 2 ** attempt);
         continue;
@@ -322,12 +357,114 @@ class SdkArchilDisk implements ArchilDisk {
         await pause(100 * 2 ** attempt);
         continue;
       }
-      return this.#after(new RangeReadError(response.status, response.statusText, body));
+      return this.#after(new S3CallError("GetObject (ranged)", response.status, response.statusText, body));
     }
   }
 
   async putObject(key: string, body: Uint8Array): Promise<void> {
     await this.#call(({ disk }) => disk.putObject(key, body));
+  }
+
+  async createObject(key: string, body: Uint8Array): Promise<boolean> {
+    return body.length <= ONE_PUT_MAX ? this.#putNew(key, body) : this.#putNewInParts(key, body);
+  }
+
+  /** A conditional call of this module's own to `url` (`method`, `body`, `contentType`). A redirect is never followed:
+   *  it fails RedirectRefused, which no caller tries again. */
+  async #conditional(url: string, method: "PUT" | "POST", body: Uint8Array<ArrayBuffer> | string, contentType: string): Promise<Response> {
+    const headers = { Authorization: `Bearer ${await this.#key()}`, "Content-Type": contentType, "If-None-Match": "*" };
+    try {
+      return await fetch(url, { method, headers, body, redirect: "error", signal: AbortSignal.timeout(WRITE_TIMEOUT_MS) });
+    } catch (error) {
+      const redirected = redirectOf(error);
+      if (redirected !== undefined) throw new RedirectRefused(`the Archil S3 endpoint answered a create with a redirect, which is not followed: ${redirected}`);
+      throw error;
+    }
+  }
+
+  /** One conditional PUT, tried again on a failed connection, a 429 or a 5xx. A 412 on the first try is held; on a later
+   *  one the object is read back (#holds), since a try that committed and lost its answer answers 412 too. So is the
+   *  object when the last try fails that way: made when it is these bytes, else that try's failure. A redirect is never
+   *  tried again or read back. */
+  async #putNew(key: string, body: Uint8Array): Promise<boolean> {
+    const url = this.#url(key);
+    // A copy fetch takes as a body (at most ONE_PUT_MAX): the bytes handed in may be a view of any buffer.
+    const sent = Uint8Array.from(body);
+    for (let attempt = 1; ; attempt++) {
+      let response: Response;
+      try {
+        response = await this.#conditional(url, "PUT", sent, "application/octet-stream");
+      } catch (error) {
+        if (error instanceof RedirectRefused) throw error;
+        if (attempt >= PUT_TRIES) {
+          if (await this.#holds(key, body).catch(() => false)) return true;
+          throw error;
+        }
+        await pause(100 * 2 ** attempt);
+        continue;
+      }
+      const words = await response.text().catch(() => "");
+      if (response.ok) return true;
+      if (response.status === 412) return attempt === 1 ? false : this.#holds(key, body);
+      if (transient(response.status) && attempt < PUT_TRIES) {
+        await pause(100 * 2 ** attempt);
+        continue;
+      }
+      if (transient(response.status) && (await this.#holds(key, body).catch(() => false))) return true;
+      return this.#after(new S3CallError("PutObject (If-None-Match: *)", response.status, response.statusText, words));
+    }
+  }
+
+  /** The SDK's multipart upload of `body` in parts of ONE_PUT_MAX, finished by a conditional complete (#completeNew); an
+   *  upload that made nothing is aborted. */
+  async #putNewInParts(key: string, body: Uint8Array): Promise<boolean> {
+    const { uploadId } = await this.#call(({ disk }) => disk.multipart.create(key, "application/octet-stream"));
+    let made = false;
+    try {
+      const parts: { readonly partNumber: number; readonly etag: string }[] = [];
+      for (let at = 0; at < body.length; at += ONE_PUT_MAX) {
+        const part = body.subarray(at, at + ONE_PUT_MAX);
+        const partNumber = parts.length + 1;
+        parts.push(await this.#call(({ disk }) => disk.multipart.uploadPart(key, uploadId, partNumber, part)));
+      }
+      made = await this.#completeNew(key, uploadId, parts, body);
+      return made;
+    } finally {
+      if (!made) await this.#call(({ disk }) => disk.multipart.abort(key, uploadId)).catch(() => undefined);
+    }
+  }
+
+  /** CompleteMultipartUpload with If-None-Match: *, tried once: a complete that landed is not there to complete again. One
+   *  whose answer was lost (a failed connection, a 5xx) is read back: made when the object is these bytes. S3 can answer
+   *  a complete 200 with its error in the body: a PreconditionFailed body is held, any other is read back like a 5xx. */
+  async #completeNew(key: string, uploadId: string, parts: readonly { readonly partNumber: number; readonly etag: string }[], body: Uint8Array): Promise<boolean> {
+    const xml = `<?xml version="1.0" encoding="UTF-8"?><CompleteMultipartUpload>${parts.map(({ partNumber, etag }) => `<Part><PartNumber>${partNumber}</PartNumber><ETag>${escapeXml(etag)}</ETag></Part>`).join("")}</CompleteMultipartUpload>`;
+    let response: Response;
+    try {
+      response = await this.#conditional(`${this.#url(key)}?uploadId=${encodeURIComponent(uploadId)}`, "POST", xml, "application/xml");
+    } catch (error) {
+      if (!(error instanceof RedirectRefused) && (await this.#holds(key, body).catch(() => false))) return true;
+      throw error;
+    }
+    // A 200 whose body was cut off is a lost answer too: S3 sends the status before it knows how the complete went.
+    const words = await response.text().catch(() => undefined);
+    const failedIn200 = response.ok && (words === undefined || /<Error[\s>]/.test(words));
+    if (response.ok && !failedIn200) return true;
+    if (response.status === 412 || (failedIn200 && /<Code>PreconditionFailed<\/Code>/.test(words ?? ""))) return false;
+    if ((failedIn200 || transient(response.status)) && (await this.#holds(key, body).catch(() => false))) return true;
+    return this.#after(new S3CallError("CompleteMultipartUpload (If-None-Match: *)", response.status, response.statusText, words ?? ""));
+  }
+
+  /** Whether the object at `key` is `body`, byte for byte: one byte past its length is asked for, so a longer object is
+   *  not. Nothing there is false. */
+  async #holds(key: string, body: Uint8Array): Promise<boolean> {
+    const got = await this.getRange(key, `bytes=0-${body.length}`).catch((error: unknown) => {
+      if ((error as { status?: unknown } | null)?.status === 404) return undefined;
+      throw error;
+    });
+    if (got === undefined) return false;
+    const there = got.status === 416 ? new Uint8Array(0) : got.body;
+    return Buffer.compare(there, body) === 0;
   }
 
   async appendObject(key: string, body: Uint8Array): Promise<void> {

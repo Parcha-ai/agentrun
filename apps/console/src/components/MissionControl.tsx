@@ -25,7 +25,9 @@ function MissionFrame({ actions, children }: { actions?: React.ReactNode; childr
   return <div className="flex h-full min-h-0 flex-col">
     <header className={cn(pageToolbarClass, "flex-wrap justify-between gap-2 px-5 md:px-6")}>
       <h1 className={pageTitleClass}><LayoutGrid className="size-4" aria-hidden />Mission Control</h1>
-      {actions && <div className="ml-auto flex flex-wrap items-center justify-end gap-2">{actions}</div>}
+      <div className="ml-auto flex flex-wrap items-center justify-end gap-2">
+        {actions}
+      </div>
     </header>
     <div className="min-h-0 flex-1 overflow-auto">{children}</div>
   </div>;

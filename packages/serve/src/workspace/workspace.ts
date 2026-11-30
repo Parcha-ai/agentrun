@@ -1,4 +1,4 @@
-// The Workspace: the one way serve touches a run's files, or an agent's learning folder. One Workspace is scoped to ONE
+// The Workspace: the one way serve touches a run's files. One Workspace is scoped to ONE
 // root folder and takes paths relative to it only (paths.ts). Two backends answer it: Local (a folder on this machine,
 // local.ts) and, next, Archil (the owner's disk through its file API and serverless exec). Nothing on main uses it yet:
 // the writers move onto it in one cutover.
@@ -39,11 +39,15 @@ export class WorkspaceError extends Error {
   readonly code: WorkspaceErrorCode;
   /** The relative path the call was about, when there is one. */
   readonly path: string | undefined;
-  constructor(code: WorkspaceErrorCode, message: string, options?: { path?: string; cause?: unknown }) {
+  /** What happened, naming no path, when the code's line (WORKSPACE_ERRORS) would say less or say wrong: what
+   *  workspaceErrorWords gives after the code. */
+  readonly words: string | undefined;
+  constructor(code: WorkspaceErrorCode, message: string, options?: { path?: string; cause?: unknown; words?: string }) {
     super(message, options?.cause === undefined ? undefined : { cause: options.cause });
     this.name = "WorkspaceError";
     this.code = code;
     this.path = options?.path;
+    this.words = options?.words;
   }
 }
 
@@ -66,10 +70,10 @@ export const WORKSPACE_ERRORS: Readonly<Record<WorkspaceErrorCode, string>> = {
   EXISTS: "something is in the way: a file where a directory has to be made",
 };
 
-/** A failed call as words that name no path: a WorkspaceError's code and its line ("ESCAPE: the path would leave the
- *  root: …"), else undefined. */
+/** A failed call as words that name no path: a WorkspaceError's code and its own words, else its code's line ("ESCAPE:
+ *  the path would leave the root: …"); undefined for any other error. */
 export const workspaceErrorWords = (error: unknown): string | undefined =>
-  isWorkspaceError(error) ? `${error.code}: ${WORKSPACE_ERRORS[error.code]}` : undefined;
+  isWorkspaceError(error) ? `${error.code}: ${error.words ?? WORKSPACE_ERRORS[error.code]}` : undefined;
 
 /** One entry of a directory. Only files and directories are listed: a pipe or a socket is left out. A symbolic link is
  *  left out by a backend that can tell (Local); a backend that can't tell a link from a file (Archil's file API) lists
@@ -159,13 +163,19 @@ export const GREP_LINE_MAX = 500;
 /** exec's default cap on stdout, and on stderr, each. */
 export const EXEC_OUTPUT_MAX = 16 * 1024 * 1024;
 
-/** A run's folder, or an agent's learning folder: every path is relative to its root. */
+/** A run's folder: every path is relative to its root. */
 export interface Workspace {
   /** The bytes of file `path`, or `length` of them from `offset` (a range past the end gives what is there). */
   read(path: string, range?: { readonly offset?: number; readonly length?: number }): Promise<Uint8Array>;
   /** File `path` replaced by `data` (a string is UTF-8), atomically and durably; its parent directories made. An
    *  existing file keeps its mode. */
   write(path: string, data: Uint8Array | string): Promise<void>;
+  /** File `path` made with `data` only when nothing is at it, in one step: true when made, false when something (a file,
+   *  a folder, a link) is already there, which is kept and never followed. Its parent directories made. Durable as
+   *  write. The local Workspace links a temporary file in; an attached one moves it without overwrite; an Archil one
+   *  makes a conditional PUT (If-None-Match: *). A Workspace that cannot make a file without the chance of replacing
+   *  one leaves this out, so a caller that must never replace refuses there (save-once.ts). */
+  writeNew?(path: string, data: Uint8Array | string): Promise<boolean>;
   /** `data` added at the end of file `path`, durably; the file and its parents made when absent. A backend may split
    *  a large append into several (a disk API that takes a bounded size per call), so a reader during it can see part
    *  of `data` at the end; once it returns, all of it is there, in order. */
