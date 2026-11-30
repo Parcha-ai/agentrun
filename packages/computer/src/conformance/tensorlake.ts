@@ -1,4 +1,4 @@
-// Tensorlake for the conformance CLI: `npm run conformance -w @parcha/agentrun-computer -- --provider tensorlake`. It
+// Tensorlake for the conformance CLI: `pnpm --filter @parcha/agentrun-computer run conformance --provider tensorlake`. It
 // makes real sandboxes, which bill while they run, so it runs only with AGENTRUN_COMPUTER_LIVE_TENSORLAKE=1 and a key for
 // a project you can bill, under COMPUTER_TENSORLAKE_API_KEY (never TENSORLAKE_API_KEY, which may hold another project's
 // key). Every computer of a run has a deadline of at most 30 minutes, which the janitor keeps, and an idle threshold at
