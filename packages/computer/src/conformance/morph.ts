@@ -1,4 +1,4 @@
-// Morph for the conformance CLI: `npm run conformance -w @parcha/agentrun-computer -- --provider morph`. It makes real
+// Morph for the conformance CLI: `pnpm --filter @parcha/agentrun-computer run conformance --provider morph`. It makes real
 // instances, which bill until deleted, so it runs only with AGENTRUN_COMPUTER_LIVE_MORPH=1 and a key for an account you
 // can bill, under COMPUTER_MORPH_API_KEY (never MORPH_API_KEY, which may hold another team's key). The box snapshot's
 // first build in an account takes minutes. Every computer of a run lives at most 30 minutes, by Morph's TTL and init's

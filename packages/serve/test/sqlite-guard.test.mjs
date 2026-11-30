@@ -12,7 +12,7 @@ import { raw } from "./store-target.mjs";
 
 const refused = (error) => error.message.startsWith(GUARD_MESSAGE) && /raw\(\) \(store-target\.mjs\)/.test(error.message);
 
-test("the guard is installed in this process: node:sqlite in a test is the guarded one (run the suite with npm test, or node --import=./test/fixtures/sqlite-guard-register.mjs --test)", () => {
+test("the guard is installed in this process: node:sqlite in a test is the guarded one (run the suite with pnpm test, or node --import=./test/fixtures/sqlite-guard-register.mjs --test)", () => {
   assert.equal(DatabaseSync.guarded, true);
 });
 

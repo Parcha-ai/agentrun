@@ -2,8 +2,8 @@
 // The docker CLI fills in each proxy variable a `docker run` does not set itself from config.json's `proxies`, so a
 // computer made under a DOCKER_CONFIG that names one would hold it, and any credential in its URL with it. Here the
 // provider runs under a DOCKER_CONFIG of this file's own whose config.json names a proxy, and the computer's
-// environment, as Docker holds it, has every proxy variable empty. Needs `npm run build` and
-// `npm run build:daemon` first, and alpine:3.20 pulled. The computer is removed by its exact name in the after hook.
+// environment, as Docker holds it, has every proxy variable empty. Needs `pnpm run build` and
+// `pnpm run build:daemon` first, and alpine:3.20 pulled. The computer is removed by its exact name in the after hook.
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
 import { existsSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
@@ -38,7 +38,7 @@ describe("a computer made under a docker config.json that names a proxy", { skip
 	it("holds every proxy variable empty: config.json's proxy never reaches it", async () => {
 		const arch = docker("version", "--format", "{{.Server.Arch}}").trim();
 		const daemonPath = fileURLToPath(new URL(`../../dist/computerd-linux-${arch}`, import.meta.url));
-		assert.ok(existsSync(daemonPath), `no daemon for Docker's arch at ${daemonPath}: run npm run build:daemon`);
+		assert.ok(existsSync(daemonPath), `no daemon for Docker's arch at ${daemonPath}: run pnpm run build:daemon`);
 		const proxies = { httpProxy: PROXY, httpsProxy: PROXY, ftpProxy: PROXY, allProxy: PROXY, noProxy: "elsewhere.invalid" };
 		writeFileSync(join(config, "config.json"), JSON.stringify({ proxies: { default: proxies } }));
 		const provider = new DockerProvider({ env: { ...process.env, DOCKER_CONFIG: config }, daemonPath });
