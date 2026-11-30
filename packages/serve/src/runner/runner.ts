@@ -1356,16 +1356,14 @@ export function startRunner(options: RunnerOptions): Runner {
     try {
       const free = loops - runs.size - replaced.size;
       if (free <= 0) return;
-      // A late deadline's renew on its way (revive): its run's lease ran out, so this poll could claim it (and give it back
-      // as a run this runner holds, moving its epoch past the renew's). The next poll, after the answer, claims.
-      if ([...runs.values()].some((held) => held.fence.reviving)) return;
       if (!(await gateOpen(false))) return;
       // By count alone, one store call claims the batch, each run at its own epoch + 1 (store.runs.claimMany): filling 300
       // loops, or taking a dead runner's runs over, is one transaction, not 300. By memory, each run that fits is claimed
       // on its own (claimByMemory).
-      // Neither ever claims a run this runner still holds, read at the claim's send: a poll that passed the look above
-      // and waited (on the gate, a read, the store's lock) while this process was held may find such a run's lease run out
-      // with its late deadline's renew still to go out or on its way, and a claim would move the epoch past that renew's.
+      // Neither ever claims a run this runner still holds, read at the claim's send: a poll (one begun before, or one
+      // that waited on the gate, a read or the store's lock while this process was held) may find such a run's lease run
+      // out with its late deadline's renew still to go out or on its way, and a claim would move the epoch past that
+      // renew's. Every other run stays claimable meanwhile.
       const sentAt = clock.now();
       const weights = new Map<string, number>();
       let claims: Claim[];
