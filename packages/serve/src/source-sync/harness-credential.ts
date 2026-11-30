@@ -1,12 +1,30 @@
 /** An imported agent's native credential context is derived entirely from owned source state. */
 import { getAgent, type AgentEntry } from "../agents-store.js";
 import { ApiError } from "../errors.js";
-import { credentialHarness, NativeHarnessCredentials, NATIVE_CREDENTIAL_KEYS, type HarnessCredentialReference, type HarnessCredentialStatus, type HarnessCredentialTarget } from "../harness-credential.js";
+import { credentialHarness, NativeHarnessCredentials, NATIVE_CREDENTIAL_KEYS, type CredentialHarness, type HarnessCredentialReference, type HarnessCredentialStatus, type HarnessCredentialTarget } from "../harness-credential.js";
 import { nativeCredentialInstallation, type NativeCredentialInstall } from "../harness-credential-install.js";
 import { layHarnessKeys } from "../harness-keys.js";
 import type { SourceSnapshot } from "../native/source-snapshot-types.js";
 import type { Store } from "../store/store.js";
+import type { AgenticBody } from "../store/agent-body.js";
 import type { SourceSync } from "./registry.js";
+import { sourceSyncOf } from "./types.js";
+
+/** The host's tool environment with only the selected agent's native provider key. */
+export function nativeCredentialEnvironment(env: NodeJS.ProcessEnv, runtime: CredentialHarness, key: string): NodeJS.ProcessEnv {
+  const descriptors = Object.getOwnPropertyDescriptors(env);
+  for (const name of [...Object.values(NATIVE_CREDENTIAL_KEYS), "GEMINI_API_KEY"]) delete descriptors[name];
+  const scoped: NodeJS.ProcessEnv = Object.create(Object.getPrototypeOf(env), descriptors);
+  layHarnessKeys(scoped, { [NATIVE_CREDENTIAL_KEYS[runtime]]: key });
+  return scoped;
+}
+
+/** The model checked for this source operation, qualified as the native launch names it. */
+export function sourceCredentialModel(entry: AgentEntry, snapshot: SourceSnapshot, runtime: CredentialHarness, preparing = false): string | null {
+  const body = entry.revision?.kind === "agentic" ? entry.revision.body as AgenticBody : undefined;
+  const nativeModel = !preparing && sourceSyncOf(body)?.snapshot === snapshot.digest ? body?.model ?? null : snapshot.configuration.model;
+  return nativeModel && runtime === "antigravity" && !nativeModel.includes("/") ? `antigravity/${nativeModel}` : nativeModel;
+}
 
 export interface SourceCredentialContext {
   readonly target: HarnessCredentialTarget;
@@ -38,9 +56,6 @@ export async function sourceCredentialContext(store: Store, sync: SourceSync, en
   return { target, installation, status, fence, open: async (reference, checked = true) => {
     if (!installation || checked && !installation.checked) throw new ApiError("agent_not_runnable", "Complete this agent's native harness installation verification before running it.");
     const { key, guards } = await keys.open(target, reference, fence);
-    const env = { ...options.env };
-    for (const name of [...Object.values(NATIVE_CREDENTIAL_KEYS), "GEMINI_API_KEY"]) delete env[name];
-    layHarnessKeys(env, { [NATIVE_CREDENTIAL_KEYS[runtime]]: key });
-    return { env, guards };
+    return { env: nativeCredentialEnvironment(options.env, runtime, key), guards };
   } };
 }

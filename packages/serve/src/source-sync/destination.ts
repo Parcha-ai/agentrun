@@ -210,6 +210,8 @@ export function sourcePolicy(snapshot: SourceSnapshot, boxes: readonly BoxOffer[
   const policy = snapshot.configuration.permissions, evidence = snapshot.configuration.native_tools;
   const block = () => refused("policy_mapping", "This source permission policy needs a supported AgentRun equivalent before Move.", "configuration.permissions");
   if (!evidence?.complete) return refused("native_tool_closure", "Sync complete native tool requirements before Move.", "configuration.native_tools");
+  if (external.some(name => addedDenied(snapshot, name))) return refused("tool_selection",
+    "The original source policy denies a destination tool.", "configuration.permissions.disallowedTools");
   const capabilities = new Set(evidence.capabilities), tools = new Set<string>();
   const missing = (name: string) => refused("native_capability", `The source capability ${JSON.stringify(name)} needs a verified equivalent on this agent's destination harness.`, "configuration.native_tools");
   for (const capability of capabilities) {
