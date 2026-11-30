@@ -1,7 +1,7 @@
 {
   "name": "agentrun-dsl-workspace",
   "private": true,
-  "version": "0.1.0-beta.74",
+  "version": "0.1.0-beta.75",
   "type": "module",
   "packageManager": "pnpm@12.22.0",
   "workspaces": [
