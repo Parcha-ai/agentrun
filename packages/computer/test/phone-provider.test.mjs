@@ -1423,6 +1423,7 @@ test("the conformance module reads its own COMPUTER_PHONE_HARNESS_* names, never
 	assert.deepEqual(conformance.PHONE_ENV, {
 		key: "COMPUTER_PHONE_HARNESS_API_KEY",
 		platform: "COMPUTER_PHONE_HARNESS_PLATFORM",
+		device: "COMPUTER_PHONE_HARNESS_DEVICE",
 		adb: "COMPUTER_PHONE_HARNESS_ADB",
 		ledger: "COMPUTER_PHONE_HARNESS_LEDGER",
 		live: "AGENTRUN_COMPUTER_LIVE_PHONE_HARNESS",
@@ -1436,6 +1437,7 @@ test("the conformance module reads its own COMPUTER_PHONE_HARNESS_* names, never
 		adb: "/opt/adb",
 		ledgerPath: path,
 	});
+	assert.deepEqual(conformance.settingsFromEnv({ COMPUTER_PHONE_HARNESS_API_KEY: KEY, COMPUTER_PHONE_HARNESS_PLATFORM: "ios", COMPUTER_PHONE_HARNESS_DEVICE: "iph-1" }), { apiKey: KEY, platform: "ios", deviceId: "iph-1" });
 	await assert.rejects(conformance.createProvider({ env: { COMPUTER_PHONE_HARNESS_API_KEY: KEY } }), /set AGENTRUN_COMPUTER_LIVE_PHONE_HARNESS=1/);
 
 	const ledger = conformance.fileLedger(path);
