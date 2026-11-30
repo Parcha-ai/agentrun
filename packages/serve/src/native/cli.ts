@@ -3,7 +3,8 @@ import { keyBase } from '@parcha/agentrun-computer';
 import { readFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import { defaultData } from '../server-fs.js';
-import { discoverNative } from './discovery.js';
+import { discoverSources } from './source-discovery.js';
+import { isNativeRuntime, isSourceRuntime, SOURCE_RUNTIMES, type SourceRuntime } from './runtimes.js';
 import { nativeEnvironment } from './environment.js';
 import { secret } from '../secrets.js';
 import { selectedNative } from './connection.js';
@@ -16,9 +17,9 @@ export async function nativeMain(argv:string[],usage:string):Promise<number>{
  const {values,positionals}=parseArgs({args:argv,allowPositionals:true,options:{project:{type:'string'},runtime:{type:'string'},agent:{type:'string'},profile:{type:'string'},url:{type:'string'},data:{type:'string'},'no-sync':{type:'boolean'}}});
  const operation=positionals[0];
  if(!values.project||!['discover','connect'].includes(operation??''))throw new Error(usage);
- if(values.runtime!==undefined&&!['claude-code','codex'].includes(values.runtime))throw new Error('runtime must be claude-code or codex');
- if(operation==='discover'){console.log(JSON.stringify(await discoverNative({project:values.project,runtime:values.runtime as 'claude-code'|'codex'|undefined,env:nativeEnvironment()}),null,2));return 0;}
- if(!values.runtime)throw new Error('connect requires --runtime claude-code or codex');
+ if(values.runtime!==undefined&&!isSourceRuntime(values.runtime))throw new Error(`runtime must be one of ${SOURCE_RUNTIMES.join(', ')}`);
+ if(operation==='discover'){const report=await discoverSources({project:values.project,runtime:values.runtime as SourceRuntime|undefined,env:nativeEnvironment()});await new Promise<void>((resolve,reject)=>process.stdout.write(`${JSON.stringify(report,null,2)}\n`,error=>error?reject(error):resolve()));return 0;}
+ if(!isNativeRuntime(values.runtime))throw new Error('native connect requires --runtime claude-code or codex; use deploy --from HARNESS for portable setup deployment');
  if(values.agent&&values.profile)throw new Error('Choose --agent or --profile, never both.');
  const data=values.data??defaultData();let recorded:string|undefined;
  try{const record=JSON.parse(await readFile(join(data,'.server.json'),'utf8'));if(typeof record.base_url==='string')recorded=record.base_url;}catch{/* explicit/default URL below */}

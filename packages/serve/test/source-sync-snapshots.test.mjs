@@ -11,6 +11,36 @@ import { commitSourceSnapshot, readSourceSnapshot, seedSourceSnapshot, validateS
 
 const sha = bytes => createHash("sha256").update(bytes).digest("hex");
 const signed = snapshot => ({ ...snapshot, digest: sourceSnapshotDigest(snapshot) });
+test('skill exclusion receipts pin canonical source identity and cannot also retain the excluded skill', () => {
+  const setup = () => {
+    const snapshot = fixture(); snapshot.scope = 'setup';
+    snapshot.entries = snapshot.entries.filter(entry => entry.role !== 'project');
+    const used = new Set(snapshot.entries.filter(entry => entry.type === 'file').map(entry => entry.sha256));
+    snapshot.blobs = Object.fromEntries(Object.entries(snapshot.blobs).filter(([id]) => used.has(id)));
+    snapshot.skills[0].source = '/fixture/retained';
+    return snapshot;
+  };
+  const receipt = { kind: 'skill', name: sha('/fixture/excluded'), source: '/fixture/excluded' };
+  const valid = setup(); valid.exclusions = [receipt]; validateSourceSnapshot(signed(valid));
+  for (const scope of [undefined, 'project']) {
+    const invalid = setup(); invalid.scope = scope; if (scope === undefined) delete invalid.scope;
+    invalid.exclusions = [receipt];
+    assert.throws(() => validateSourceSnapshot(signed(invalid)), error => error.code === 'invalid');
+  }
+  for (const source of ['/fixture/retained/../excluded', 'relative', '/fixture/retained/', '/fixture/retained\u0000']) {
+    const invalid = setup(); invalid.exclusions = [receipt]; invalid.skills[0].source = source;
+    assert.throws(() => validateSourceSnapshot(signed(invalid)), error => error.code === 'invalid');
+  }
+  for (const change of [{ name: '' }, { name: 'excluded' }, { name: 'b'.repeat(64) },
+    { source: '/fixture/../excluded', name: sha('/fixture/../excluded') }, { source: 'relative', name: sha('relative') },
+    { source: '/fixture/excluded/', name: sha('/fixture/excluded/') }, { source: '/', name: sha('/') },
+    { source: '/fixture/retained', name: sha('/fixture/retained') },
+    { source: '/fixture/retained/child', name: sha('/fixture/retained/child') }, { source: '/fixture', name: sha('/fixture') },
+    { display: 'extra field' }]) {
+    const invalid = setup(); invalid.exclusions = [{ ...receipt, ...change }];
+    assert.throws(() => validateSourceSnapshot(signed(invalid)), error => error.code === 'invalid');
+  }
+});
 test('MCP selection: malformed selection and resource grants are refused before storage', () => {
   const source = { name: 'docs', transport: 'http', url: 'https://tools.example.invalid/mcp', credentials: [],
     selection: { dialect: 'exact', allow: [], deny: [] }, resources: ['read'] };
@@ -274,4 +304,27 @@ test('native capability evidence rejects unknown, duplicate, overlapping or inco
     const snapshot = fixture(); snapshot.configuration.native_tools = native_tools;
     assert.throws(() => validateSourceSnapshot(signed(snapshot)), error => error.code === 'invalid');
   }
+});
+
+test('setup scope explicitly excludes project entries and Git history while legacy manifests keep full project meaning', () => {
+  const original = fixture({ git: true });
+  validateSourceSnapshot(original);
+  assert.throws(() => validateSourceSnapshot(signed({ ...original, scope: 'setup' })), error => error.code === 'invalid');
+  const scoped = fixture(); scoped.scope = 'setup';
+  scoped.entries = scoped.entries.filter(entry => entry.role !== 'project');
+  const kept = new Set(scoped.entries.filter(entry => entry.sha256).map(entry => entry.sha256));
+  scoped.blobs = Object.fromEntries(Object.entries(scoped.blobs).filter(([sha]) => kept.has(sha)));
+  validateSourceSnapshot(signed(scoped));
+  assert.throws(() => validateSourceSnapshot(signed({ ...scoped, scope: 'anything' })), error => error.code === 'invalid');
+});
+
+
+test('setup scope refuses surplus blobs even with a valid manifest digest', () => {
+  const original = fixture();
+  const entries = original.entries.filter(entry => entry.role !== 'project');
+  const referenced = new Set(entries.filter(entry => entry.type === 'file').map(entry => entry.sha256));
+  const snapshot = signed({ ...original, scope: 'setup', entries, project: { git: null }, blobs: Object.fromEntries(Object.entries(original.blobs).filter(([sha]) => referenced.has(sha))) });
+  validateSourceSnapshot(snapshot);
+  const application = Buffer.from('Application source must remain outside the setup bundle.');
+  assert.throws(() => validateSourceSnapshot(signed({ ...snapshot, blobs: { ...snapshot.blobs, [sha(application)]: application.toString('base64') } })), error => error.code === 'invalid');
 });

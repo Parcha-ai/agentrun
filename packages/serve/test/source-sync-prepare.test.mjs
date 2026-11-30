@@ -65,6 +65,10 @@ test("unsupported permissions, unresolved aliases and missing destination creden
   await refused(prepareSource(sign(unknown), destination()), "model_mapping");
   await refused(prepareSource(snapshot(), destination({ credentials: async () => ({ resolved: ["model-provider"] }) })), "credentials_missing");
   await refused(prepareSource(snapshot(), destination({ policy: async () => ({ blockers: [{ code: "unsupported_policy", path: "approval_policy", message: "Select an equivalent destination approval policy." }] }) })), "unsupported_policy");
+  const thinking = snapshot(); thinking.configuration.thinking = "ultra";
+  for (const downgraded of [undefined, "xhigh"]) await refused(prepareSource(sign(thinking), destination({
+    model: async s => ({ sourceModel: s.configuration.model, model: "openai/fixture-model", harness: "codex", thinking: downgraded }),
+  })), "reasoning_mapping");
 });
 
 test("Move treats ordinary host setup warnings as blockers and preserves their actionable field", async () => {

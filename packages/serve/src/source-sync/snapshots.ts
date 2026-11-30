@@ -1,11 +1,13 @@
 // Immutable source bundles and first-task seeding over Workspace. Authority/current pointers belong to the caller's
 // store transaction. This layer neither chooses a current snapshot nor proves project continuity between runs.
 import { createHash } from "node:crypto";
-import { isNativeRuntime, NATIVE_RUNTIME_FACTS } from "../native/runtimes.js";
+import { posix } from "node:path";
+import { isSourceRuntime, sourceRuntimeProtocol, sourceSkillId, sourceSkillKey } from "../native/source-snapshot-types.js";
+import { isNativeRuntime, sourceSelectorValid } from "../native/runtimes.js";
 import { removeOwnedCaptureHooks } from "../native/source-capture-hooks.js";
 import { sourceMcpSelection } from "../native/source-mcp-selection.js";
 import { sourceAccountMetadataValid } from "../native/source-account.js";
-import { SOURCE_NATIVE_CAPABILITIES, sourceSnapshotDigest, type SourceSnapshot, type SourceSnapshotEntry } from "../native/source-snapshot-types.js";
+import { SOURCE_NATIVE_CAPABILITIES, SOURCE_NATIVE_EXCLUSIONS, sourceSnapshotDigest, type SourceSnapshot, type SourceSnapshotEntry } from "../native/source-snapshot-types.js";
 import { relativeSegments } from "../workspace/paths.js";
 import { type Workspace } from "../workspace/workspace.js";
 
@@ -31,6 +33,10 @@ function limits(given: Partial<SnapshotLimits> = {}): SnapshotLimits {
   return result;
 }
 function digest(value: unknown): asserts value is string { if (typeof value !== "string" || !digestPattern.test(value)) fail("A snapshot digest must be a SHA-256 hex value."); }
+function canonicalSourcePath(value: unknown): value is string {
+  return typeof value === "string" && Buffer.byteLength(value) <= 4096 && posix.isAbsolute(value) && posix.normalize(value) === value
+    && (value === "/" || !value.endsWith("/")) && !/[\\\x00-\x1f\x7f]/.test(value);
+}
 function path(value: unknown): asserts value is string {
   if (typeof value !== "string" || Buffer.byteLength(value) > 4096 || /[\x00-\x1f\x7f]/.test(value)) fail("A snapshot path is invalid.");
   try { if (relativeSegments(value).length === 0) fail("A snapshot entry must name a path below its root."); }
@@ -60,15 +66,35 @@ function manifestOf(snapshot: SourceSnapshot): Manifest { return { ...snapshot, 
 function validateManifest(value: unknown, cap: SnapshotLimits): Manifest {
   jsonTree(value, cap.manifestBytes);
   if (!record(value) || value.version !== 1 || typeof value.complete !== "boolean" || !strings(value.blobs) || !Array.isArray(value.entries) || !Array.isArray(value.blockers)) fail("The source snapshot manifest is invalid.");
+  if (value.scope !== undefined && value.scope !== "setup" && value.scope !== "project") fail("The source snapshot scope is invalid.");
   digest(value.digest);
   if (value.complete !== (value.blockers.length === 0)) fail("Snapshot completeness must agree with its blockers.");
+  const excludedSkills = new Set<string>(), excludedSkillSources: string[] = [];
+  if (value.exclusions !== undefined) {
+    if (!Array.isArray(value.exclusions) || value.exclusions.length > 256) fail("Snapshot exclusions are invalid.");
+    const selections = new Set<string>();
+    for (const item of value.exclusions) {
+      if (!record(item) || !["native", "tool", "skill"].includes(item.kind)
+        || typeof item.name !== "string" || !item.name || item.name.length > 160 || /[\x00-\x1f\x7f]/.test(item.name)
+        || item.kind === "native" && !(SOURCE_NATIVE_EXCLUSIONS as readonly string[]).includes(item.name)) fail("Snapshot exclusion is invalid.");
+      if (item.kind === "skill") {
+        if (value.scope !== "setup" || Object.keys(item).some(key => !["kind", "name", "source"].includes(key))
+          || !canonicalSourcePath(item.source)
+          || sourceSkillId(item.source) !== item.name) fail("A skill exclusion must identify its canonical source directory.");
+        excludedSkills.add(item.name); excludedSkillSources.push(item.source);
+      } else if (Object.keys(item).some(key => !["kind", "name"].includes(key))) fail("Snapshot exclusion is invalid.");
+      const key = `${item.kind}:${item.name}`;
+      if (selections.has(key)) fail("Snapshot exclusions must be unique.");
+      selections.add(key);
+    }
+  }
   for (const blocker of value.blockers) if (!record(blocker) || typeof blocker.code !== "string" || typeof blocker.message !== "string" || blocker.path !== undefined && typeof blocker.path !== "string") fail("Snapshot diagnostics are invalid.");
   if (value.entries.length > cap.files || value.blobs.length > cap.files * 2 + 1) throw new SnapshotError("limit", "The source snapshot has too many entries.");
   if (new Set(value.blobs).size !== value.blobs.length) fail("Snapshot blob identities must be unique.");
   value.blobs.forEach(digest);
   const source = value.source;
-  if (!record(source) || !isNativeRuntime(source.runtime) || typeof source.machine_id !== "string" || typeof source.project !== "string" || !record(source.selector)
-    || !["project", "profile", "agent"].includes(source.selector.kind) || source.selector.kind !== "project" && typeof source.selector.name !== "string") fail("Snapshot source identity is invalid.");
+  if (!record(source) || !isSourceRuntime(source.runtime) || typeof source.machine_id !== "string" || typeof source.project !== "string" || !record(source.selector)
+    || !sourceSelectorValid(source.runtime, source.selector)) fail("Snapshot source identity is invalid.");
   const entries = new Map<string, SourceSnapshotEntry>(), references = new Map<string, number>();
   const reference = (sha: unknown, bytes: unknown, maximum: number) => {
     digest(sha); if (!size(bytes)) fail("A snapshot byte count is invalid.");
@@ -80,6 +106,7 @@ function validateManifest(value: unknown, cap: SnapshotLimits): Manifest {
     if (!record(entry)) fail("A snapshot entry is invalid.");
     path(entry.path);
     if (!["project", "instruction", "skill"].includes(entry.role) || !["file", "directory"].includes(entry.type) || !size(entry.mode) || entry.mode > 0o777 || !size(entry.bytes)) fail("A snapshot entry has invalid metadata.");
+    if (value.scope === "setup" && entry.role === "project") fail("A setup snapshot cannot contain application project entries.");
     const prefix = entry.role === "instruction" ? "instructions" : entry.role === "skill" ? "skills" : "project";
     if (entry.path !== prefix && !entry.path.startsWith(`${prefix}/`)) fail("A snapshot entry is outside its declared namespace.");
     if (entry.path === prefix && entry.type !== "directory") fail("A snapshot namespace root must be a directory.");
@@ -94,26 +121,46 @@ function validateManifest(value: unknown, cap: SnapshotLimits): Manifest {
     for (let n = 1; n < parts.length; n++) if (entries.get(parts.slice(0, n).join("/"))?.type === "file") fail("A snapshot file cannot contain another entry.");
   }
   const instructions = value.instructions;
+  if (value.omissions !== undefined) {
+    if (!Array.isArray(value.omissions) || value.omissions.length > cap.files) fail("Snapshot packaging omissions are invalid.");
+    const omitted = new Set<string>();
+    for (const item of value.omissions) {
+      if (!record(item) || item.reason !== "python-bytecode") fail("Snapshot packaging omissions are invalid.");
+      path(item.path);
+      const cache = item.path.match(/^(skills\/.*)\/__pycache__\/([A-Za-z_][A-Za-z_0-9]*)\.cpython-\d+(?:\.opt-\d+)?\.pyc$/);
+      if (!cache || entries.has(item.path) || omitted.has(item.path) || entries.get(`${cache[1]}/${cache[2]}.py`)?.type !== "file") fail("A Python cache omission requires its captured authored source.");
+      omitted.add(item.path);
+    }
+  }
   if (!record(instructions) || typeof instructions.text !== "string" || !Array.isArray(instructions.layers)) fail("Snapshot instructions are invalid.");
   for (const layer of instructions.layers) if (!record(layer) || typeof layer.source !== "string" || !size(layer.precedence) || entries.get(layer.path)?.role !== "instruction" || entries.get(layer.path)?.type !== "file") fail("An instruction layer has no captured file.");
   if (!Array.isArray(value.skills)) fail("Snapshot skills are invalid.");
   const skillNames = new Set<string>(), skillPaths: string[] = [];
   for (const skill of value.skills) {
     if (!record(skill) || typeof skill.source !== "string") fail("Snapshot skill identity is invalid.");
-    path(skill.name); path(skill.path);
-    if (skill.name.includes("/") || !skill.path.startsWith("skills/") || value.complete && (skillNames.has(skill.name) || entries.get(`${skill.path}/SKILL.md`)?.type !== "file")) fail("A complete selected skill must have one unique name and captured SKILL.md.");
+    if (excludedSkills.size && !canonicalSourcePath(skill.source)) fail("A skill selection must identify its canonical source directory.");
+    if (excludedSkills.has(sourceSkillId(skill.source)) || excludedSkillSources.some(source => skill.source.startsWith(source.endsWith("/") ? source : `${source}/`)
+      || source.startsWith(skill.source.endsWith("/") ? skill.source : `${skill.source}/`))) fail("An excluded skill cannot overlap the selected skill closure.");
+    path(skill.name); path(skill.path); if (skill.key !== undefined) path(skill.key);
+    const key = sourceSkillKey(skill as SourceSnapshot["skills"][number]);
+    if (skill.name.includes("/") || key.includes("/") || !skill.path.startsWith("skills/") || value.complete && (skillNames.has(key) || entries.get(`${skill.path}/SKILL.md`)?.type !== "file")) fail("A complete selected skill must have one unique destination key and captured SKILL.md.");
     if (skillPaths.some(p => skill.path.startsWith(`${p}/`) || p.startsWith(`${skill.path}/`) || p === skill.path)) fail("Selected skill roots must not overlap.");
-    skillNames.add(skill.name); skillPaths.push(skill.path);
+    skillNames.add(key); skillPaths.push(skill.path);
   }
   for (const entry of entries.values()) if (entry.role === "skill" && !skillPaths.some(p => entry.path === p || entry.path.startsWith(`${p}/`))) fail("A skill asset is outside the selected skill closure.");
   const config = value.configuration;
-  if (!record(config) || !(config.model === null || typeof config.model === "string") || !Array.isArray(config.tools) || !record(config.permissions) || !strings(config.credentials)) fail("Snapshot configuration is invalid.");
+  if (!record(config) || config.thinking !== undefined && (typeof config.thinking !== "string" || !["low", "medium", "high", "xhigh", "max", "ultra"].includes(config.thinking)) || !(config.model === null || typeof config.model === "string") || !Array.isArray(config.tools) || !record(config.permissions) || !strings(config.credentials)) fail("Snapshot configuration is invalid.");
   for (const tool of config.tools) if (!record(tool) || typeof tool.name !== "string" || !["http", "stdio"].includes(tool.transport) || !strings(tool.credentials) || tool.url !== undefined && typeof tool.url !== "string"
     || tool.selection !== undefined && !sourceMcpSelection(tool.selection)
     || tool.resources !== undefined && (!strings(tool.resources) || tool.resources.length > 3 || new Set(tool.resources).size !== tool.resources.length || tool.resources.some((op: string) => !["list", "templates", "read"].includes(op)))) fail("Snapshot tool requirements are invalid.");
   const nativeTools = config.native_tools;
+  const nativePolicy = config.native_policy;
+  if (nativePolicy !== undefined && (!record(nativePolicy) || Object.keys(nativePolicy).length !== 4
+    || nativePolicy.source !== "codex-app-server" || nativePolicy.version !== 1 || nativePolicy.requirements !== "none" || nativePolicy.managed_layers !== "none"
+    || sourceRuntimeProtocol(value.source.runtime) !== "codex-json" || nativeTools?.version !== "0.172.0"
+    || config.native_account?.mode !== "chatgpt" || config.native_account?.plan !== "managed")) fail("Snapshot native policy evidence is invalid.");
   if (config.native_account !== undefined && (!sourceAccountMetadataValid(config.native_account)
-    || value.complete && ["managed", "unknown"].includes(config.native_account.plan ?? ""))) fail("Snapshot native account policy evidence is invalid or incomplete.");
+    || value.complete && (config.native_account.plan === "unknown" || config.native_account.plan === "managed" && nativePolicy === undefined))) fail("Snapshot native account policy evidence is invalid or incomplete.");
   if (nativeTools !== undefined) {
     const known = new Set<string>(SOURCE_NATIVE_CAPABILITIES);
     if (!record(nativeTools) || !(nativeTools.version === null || typeof nativeTools.version === "string") || typeof nativeTools.complete !== "boolean"
@@ -124,6 +171,7 @@ function validateManifest(value: unknown, cap: SnapshotLimits): Manifest {
   }
   if (!record(value.project)) fail("Snapshot project metadata is invalid.");
   const git = value.project.git;
+  if (value.scope === "setup" && git !== null) fail("A setup snapshot cannot contain Git metadata or history.");
   if (git !== null) {
     if (!record(git) || !(git.head === null || typeof git.head === "string" && /^(?:[a-f0-9]{40}|[a-f0-9]{64})$/.test(git.head)) || !(git.branch === null || typeof git.branch === "string") || typeof git.dirty !== "boolean" || !strings(git.deleted) || !["complete", "unavailable"].includes(git.history)) fail("Git project metadata is invalid.");
     if (value.complete && (git.history !== "complete" || !git.head || !record(git.bundle))) fail("A complete Git project needs restorable history.");
@@ -135,13 +183,17 @@ function validateManifest(value: unknown, cap: SnapshotLimits): Manifest {
   for (const transform of value.transforms ?? []) {
     if (!record(transform) || transform.kind !== "agentrun-capture-hooks" || typeof transform.path !== "string" || transformed.has(transform.path)
       || !record(transform.receipt)) fail("A capture-hook transform is invalid or duplicated.");
+    if (!isNativeRuntime(source.runtime)) fail("Only a native connection snapshot can rewrite owned capture hooks.");
     const original = entries.get(transform.path), receipt = entries.get(transform.receipt.path);
-    const projectPath = NATIVE_RUNTIME_FACTS[source.runtime].protocol === "codex-json" ? "project/.codex/hooks.json" : "project/.claude/settings.local.json";
-    const external = /^instructions\/capture-hooks\/[a-f0-9]{12}\/hooks\.json$/.test(transform.path) && NATIVE_RUNTIME_FACTS[source.runtime].protocol === "codex-json";
+    const projectPath = sourceRuntimeProtocol(source.runtime) === "codex-json" ? "project/.codex/hooks.json" : "project/.claude/settings.local.json";
+    const setup = value.scope === "setup";
+    const externalName = sourceRuntimeProtocol(source.runtime) === "codex-json" ? "hooks.json" : "settings.local.json";
+    const external = /^instructions\/capture-hooks\/[a-f0-9]{12}\/[^/]+$/.test(transform.path) && transform.path.endsWith(`/${externalName}`)
+      && (setup || sourceRuntimeProtocol(source.runtime) === "codex-json");
     if (!original || original.type !== "file" || original.sha256 !== transform.original_sha256 || original.bytes !== transform.original_bytes
       || (transform.path !== projectPath && !external) || original.role !== (external ? "instruction" : "project")
-      || transform.receipt.path !== `project/.agentrun/cli-learning/${source.runtime}.json`
-      || !receipt || receipt.type !== "file" || receipt.role !== "project" || receipt.sha256 !== transform.receipt.sha256) fail("A capture-hook transform does not match its source and installer receipt.");
+      || transform.receipt.path !== (setup ? `instructions/capture-receipts/${source.runtime}.json` : `project/.agentrun/cli-learning/${source.runtime}.json`)
+      || !receipt || receipt.type !== "file" || receipt.role !== (setup ? "instruction" : "project") || receipt.sha256 !== transform.receipt.sha256) fail("A capture-hook transform does not match its source and installer receipt.");
     reference(transform.destination_sha256, transform.destination_bytes, cap.fileBytes);
     transformed.add(transform.path);
   }
@@ -189,7 +241,7 @@ function verifiedSnapshot(snapshot: SourceSnapshot, given?: Partial<SnapshotLimi
     let reproduced: ReturnType<typeof removeOwnedCaptureHooks>;
     try { reproduced = removeOwnedCaptureHooks(decoded.get(transform.original_sha256)!, decoded.get(transform.receipt.sha256)!, manifest.source); }
     catch { throw new SnapshotError("invalid", "A capture-hook transform has no verified installer ownership."); }
-    if (transform.path.startsWith("project/") !== (reproduced.configRoot === manifest.source.project)
+    if (manifest.scope !== "setup" && transform.path.startsWith("project/") !== (reproduced.configRoot === manifest.source.project)
       || !reproduced.bytes.equals(Buffer.from(decoded.get(transform.destination_sha256)!))) throw new SnapshotError("invalid", "A capture-hook transform changes more than the verified owned handlers.");
   }
   return { cap, manifest, decoded };
@@ -255,7 +307,7 @@ export function seedEntries(snapshot: SourceSnapshot): SeedEntry[] {
     if (source.role === "project") target = source.path === "project" ? "" : source.path.slice("project/".length);
     else if (source.role === "skill") {
       const skill = snapshot.skills.find(skill => source.path === skill.path || source.path.startsWith(`${skill.path}/`))!;
-      target = `.agents/skills/${skill.name}${source.path.slice(skill.path.length)}`;
+      target = `.agents/skills/${sourceSkillKey(skill)}${source.path.slice(skill.path.length)}`;
     }
     if (target === undefined) continue; // Instruction layers are managed configuration, not another ambient file copy.
     if (target !== "") path(target);

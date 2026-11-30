@@ -2,7 +2,7 @@
 import { createHash } from "node:crypto";
 import { ApiError } from "../errors.js";
 import { factsOf, harnessForSourceProtocol } from "../harness-table.js";
-import { NATIVE_RUNTIME_FACTS } from "../native/runtimes.js";
+import { sourceRuntimeProtocol } from "../native/runtimes.js";
 import { chooseModel } from "../model.js";
 import { formOf, pickerCandidates } from "../model-form.js";
 import type { SourceSnapshot, SourceSnapshotTool } from "../native/source-snapshot-types.js";
@@ -105,7 +105,7 @@ export function sourcePolicy(snapshot: SourceSnapshot, boxes: readonly BoxOffer[
     }
   }
   let shellPermission: "allow" | "ask", externalPermission: "allow" | "ask";
-  if (NATIVE_RUNTIME_FACTS[snapshot.source.runtime].protocol === "codex-json") {
+  if (sourceRuntimeProtocol(snapshot.source.runtime) === "codex-json") {
     if (Object.keys(policy).some(key => !["approval_policy", "sandbox_mode", "sandbox_workspace_write", "web_search", "project_trust"].includes(key))) return block();
     if (policy.project_trust !== undefined && policy.project_trust !== "trusted") return block();
     // Codex workspace-write protects .git/.codex/.agents even inside writable roots. Our host
@@ -140,7 +140,7 @@ export function destinationPreparation(store: Store, agentId: string, options: {
   const authenticated = new Set<string>();
   return {
     model: async snapshot => {
-      const source = snapshot.configuration.model, harness = harnessForSourceProtocol(NATIVE_RUNTIME_FACTS[snapshot.source.runtime].protocol);
+      const source = snapshot.configuration.model, harness = harnessForSourceProtocol(sourceRuntimeProtocol(snapshot.source.runtime));
       if (!source) return refused("model_mapping", "Sync the source's effective model before Move.");
       const env = options.env(), candidates = pickerCandidates(env, harness);
       // Exact catalog IDs only; an alias such as `sonnet` cannot be guessed into a different model version.
