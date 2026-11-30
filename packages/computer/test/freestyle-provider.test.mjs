@@ -352,6 +352,12 @@ test("the dial token travels in exec-await's env alone: never in a URL, a header
 	assert.equal(again.code, "vendor");
 	assert.equal(again.message.includes(TOKEN), false, again.message);
 	assert.match(again.message, /exited 2: agentrun-dial: refused <AGENTRUN_ATTACH_TOKEN>/);
+	// A redial whose command printed the token and then hit exec-await's timeout: the error's words hide it too.
+	answers.push(json(200, { stdout: "", stderr: `agentrun-dial: dialing with ${TOKEN}`, statusCode: null }));
+	const killed = await host.redial(id, CTX).catch((caught) => caught);
+	assert.equal(killed.code, "timeout");
+	assert.equal(killed.message.includes(TOKEN), false, killed.message);
+	assert.match(killed.message, /its timeout killed the command \(agentrun-dial: dialing with <AGENTRUN_ATTACH_TOKEN>\)/);
 	const vm = fake.vms.get(id);
 	assert.equal(JSON.stringify(vm.record).includes(TOKEN), false, "the VM's record and metadata");
 	for (const [path, text] of vm.files) assert.equal(String(text).includes(TOKEN), false, `${path} holds no token`);
@@ -362,7 +368,7 @@ test("the dial token travels in exec-await's env alone: never in a URL, a header
 	assert.equal(failed.message.includes(TOKEN), false, failed.message);
 	assert.match(failed.message, /exited 1: dial failed with <AGENTRUN_ATTACH_TOKEN>/);
 	for (const [one, launches] of [
-		[fake, 3],
+		[fake, 4],
 		[echoing, 1],
 	]) {
 		const carried = [];
