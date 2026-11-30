@@ -6,7 +6,7 @@
 import assert from "node:assert/strict";
 import { spawn } from "node:child_process";
 import { randomBytes } from "node:crypto";
-import { mkdirSync, mkdtempSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, writeFileSync } from "node:fs";
 import { createServer } from "node:http";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -109,4 +109,59 @@ test("a server that isn't this machine's, not reached: names its address and the
   assert.equal(set.code, 3, set.err);
   assert.match(set.err, /AGENTRUN_BASE_URL/, set.err);
   assert.doesNotMatch(set.err, /npx @parcha\/agentrun/, set.err);
+});
+
+/** `agentrun login --base-url BASE` with `key` on stdin, in a child process: its exit code and stderr. */
+function login(env, base, key) {
+  return new Promise((resolve, reject) => {
+    const child = spawn(process.execPath, [BIN, "login", "--base-url", base], { env, stdio: ["pipe", "pipe", "pipe"] });
+    let err = "";
+    child.stderr.on("data", (chunk) => (err += chunk));
+    child.stdout.resume();
+    child.stdin.end(`${key}\n`);
+    const timer = setTimeout(() => child.kill("SIGKILL"), 20_000);
+    child.on("error", reject);
+    child.on("close", (code) => (clearTimeout(timer), resolve({ code, err })));
+  });
+}
+
+/** A loopback server that answers every request 403 with `details`, as a hosted install answers a key that lacks a
+ *  scope the route needs; `base` is its API base. */
+async function forbidding(t, details) {
+  const body = JSON.stringify({ error: { code: "forbidden", message: "The delegated credential lacks the required scope.", retryable: false, request_id: "r-1", ...(details ? { details } : {}) } });
+  const server = createServer((req, res) => req.resume().on("end", () => res.writeHead(403, { "content-type": "application/json" }).end(body)));
+  await new Promise((resolve) => server.listen(0, "127.0.0.1", resolve));
+  t.after(() => server.close());
+  return `http://127.0.0.1:${server.address().port}/v2`; // key-gate: loopback-rule this test's own server
+}
+
+test("login with a key the server takes but that lacks the scopes its check needs (403): names those scopes from the server's answer, never the secret-store words; the key is never shown and nothing is written; exit 4", async (t) => {
+  const base = await forbidding(t, { reason: "scope_denied", required_scope: "experts:read or agentrun:deploy" });
+  const key = keyOf();
+  const { env } = scratch();
+  const r = await login(env, base, key);
+  assert.equal(r.code, 4, r.err);
+  assert.match(r.err, /lacks the scope/, r.err);
+  assert.match(r.err, /experts:read/, r.err);
+  assert.match(r.err, /agentrun:deploy/, r.err);
+  assert.doesNotMatch(r.err, /secret is saved|signed-in session in the console|can't write one/, r.err);
+  assert.match(r.err, /nothing was written/, r.err);
+  assert.equal(existsSync(join(env.XDG_CONFIG_HOME, "agentrun", "config.json")), false, "no config written");
+  assert.deepEqual(pieces(r.err, key), [], "no piece of the key");
+});
+
+test("login refused 403 with no scope named, or a scope that quotes the key: says the key is not allowed the check, names no scope it can't trust, never the secret-store words or the key; exit 4", async (t) => {
+  const key = keyOf();
+  for (const details of [undefined, { reason: "workspace_denied" }, { reason: "scope_denied", required_scope: key }, { reason: "scope_denied", required_scope: `experts:read or ${key}` }, { reason: "scope_denied", required_scope: `experts:read, ${key.slice(4, 16)}` }, { reason: "scope_denied", required_scope: "experts:read\nThe key is fine" }]) {
+    const base = await forbidding(t, details);
+    const { env } = scratch();
+    const r = await login(env, base, key);
+    const what = JSON.stringify(details);
+    assert.equal(r.code, 4, `${what}: ${r.err}`);
+    assert.match(r.err, /403 forbidden/, what);
+    assert.match(r.err, /not allowed/, `${what}: ${r.err}`);
+    assert.doesNotMatch(r.err, /experts:read|The key is fine/, `${what}: ${r.err}`);
+    assert.doesNotMatch(r.err, /secret is saved|signed-in session in the console|can't write one/, `${what}: ${r.err}`);
+    assert.deepEqual(pieces(r.err, key), [], `${what}: no piece of the key`);
+  }
 });
