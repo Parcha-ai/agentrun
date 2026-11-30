@@ -519,11 +519,23 @@ labels: a sandbox's name gives the computer's own two, and `get` and `list` read
 (`agentrun-box-<tag>`), which `prepareImage()` imports once.
 
 Maritime ([`src/maritime.ts`](src/maritime.ts)) dials alone too: a command's stdin is one string given at its start.
-Once the VM reads `running`, create starts `agentrun-dial` as root (`sudo -n`, since every data-plane command runs as
-the VM's `user`) in a background command on the VM's own data plane, the boot env as that command's env, and keeps the
-command's id; `dialLog` reads its stdout and stderr, `dialExit` its exit code (a killed one 128 and its signal), and
-`redial` starts the same command again. Maritime boots no OCI image, so the image is the box snapshot
-(`agentrun-box-<recipe hash>`), which `prepareImage()` finds in the account's snapshots or builds once on `base`.
+Once the VM reads `running`, create runs `sudo -n /usr/local/sbin/agentrun-maritime-dial` in a background command on
+the VM's own data plane, the boot env as that command's env, and keeps the command's id; `dialLog` reads its stdout and
+stderr, `dialExit` its exit code (a killed one 128 and its signal), and `redial` starts the same command again.
+Maritime boots no OCI image, so the image is the box snapshot (`agentrun-box-<recipe hash>-<build hash>`), which
+`prepareImage()` finds in the account's snapshots or builds once on `base`.
+
+Why sudo, on Maritime alone: every data-plane command runs as the VM's `user` (uid 1000) and a command has no user
+field (maritime-sdk 0.13.0 `RunParams`, `dist/index.d.ts:338-348`; its body, `dist/index.js:2877-2886`, sends `cmd`,
+`cwd`, `env`, `stdin`, `background` and `timeoutSeconds` alone), so agentrun-dial gets root through sudo. `install.sh`
+purges sudo and every sudoers file and checks they are gone; that stays as it is for every other image. The Maritime
+build alone, in the same root shell and only once `install.sh` exited 0, puts sudo back narrowed to one command: `user`
+leaves the groups `sudo` and `admin` (the build fails if either keeps a member), the launcher
+`/usr/local/sbin/agentrun-maritime-dial` (root:root 0755, `#!/bin/sh` and the `dialLaunch()` line) is written, and
+`/etc/sudoers.d/agentrun-maritime-dial` (root:root 0440, checked by `visudo -cqf` before it moves into place) holds
+`env_keep` of the six `AGENTRUN_*` boot names and `user ALL=(root) NOPASSWD: /usr/local/sbin/agentrun-maritime-dial ""`,
+nothing else. The tool user (agentrun-tool, uid 2510) has no line and is in no group of one, and init runs it with
+no_new_privs. On `base`, uid 1000 already holds sudo for every command; the build narrows it to that one.
 
 Gap, docs only: a host whose vendor keeps a started process by an id the host was answered (Maritime's command id) holds
 that id in memory, so `dialLog`, `dialExit` and `redial` answer nothing for a machine made by an earlier process of the

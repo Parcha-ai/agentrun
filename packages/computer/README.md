@@ -3496,12 +3496,13 @@ if (image?.ok) await maritime.create({ image: image.value, lifetimeMs: 600_000, 
 A Maritime computer is a [Maritime](https://maritime.sh/docs) VM: an isolated Linux micro-VM with its own kernel,
 started from the box snapshot. Maritime's create takes a stock template or a snapshot the account saved, and refuses an
 OCI reference (`404 snapshot_not_found`, whatever its docs say), so `prepareImage()` looks for
-`agentrun-box-<recipe hash>` in `GET /v1/snapshots` and builds it when the account has none: a VM of `base` (Ubuntu
-24.04), the recipe written to it, `box/install.sh` run as root through `sudo -n`, then `sudo` given back to the
-data plane's `user` alone with the boot env's names kept (`install.sh` purges it), the VM saved with
-`POST /v1/sandboxes/{id}/save` and deleted on every path. The build is bounded at 45 minutes and its VM's time limit is
-2 hours (`BUILD_MS` and `BUILD_TTL_S` in `src/maritime.ts`); a new recipe is a new snapshot. It is a sandbox alone: no
-desktop and no Archil mount. Maritime runs on the shared machine-host adapter
+`agentrun-box-<recipe hash>-<build hash>` in `GET /v1/snapshots` and builds it when the account has none: a VM of
+`base` (Ubuntu 24.04), the recipe written to it, `box/install.sh` run as root through `sudo -n`, then, once its own
+check passed, `sudo` given back to the data plane's `user` for one command alone, the dial launcher
+`/usr/local/sbin/agentrun-maritime-dial`, with the boot env's names kept ([PROVIDERS.md](PROVIDERS.md#machines-that-dial-in)
+says why and how), the VM saved with `POST /v1/sandboxes/{id}/save` and deleted on every path. The build is bounded at
+45 minutes and its VM's time limit is 2 hours (`BUILD_MS` and `BUILD_TTL_S` in `src/maritime.ts`); a new recipe or
+launcher is a new snapshot. It is a sandbox alone: no desktop and no Archil mount. Maritime runs on the shared machine-host adapter
 ([PROVIDERS.md](PROVIDERS.md)) as a [dial](PROVIDERS.md#machines-that-dial-in) host: a command's stdin is one string
 given at its start, which can't carry the daemon's stdio, so the VM dials the server. `src/maritime.ts` is its
 `MachineHost`, over Maritime's REST API with `fetch` and the shared REST client (no SDK): the control plane
@@ -3510,7 +3511,7 @@ given at its start, which can't carry the daemon's stdio, so the VM dials the se
 
 | MachineHost | Maritime |
 | --- | --- |
-| `create` | `POST /v1/sandboxes` with the request's name, the image as `from`, the labels as `metadata`, egress `all`, `keepAwake` and the backstop as `timeLimitSeconds`; a `200` (the live VM of that name) is `exists`. Once the VM reads `running`, `POST {dataPlaneUrl}/commands` starts `sudo -n sh -c` agentrun-dial's launch line in the background, the boot env as the command's env: every data-plane command runs as the VM's `user` (uid 1000) and a command has no user field (maritime-sdk 0.13.0 `RunParams`), so root comes from `sudo` |
+| `create` | `POST /v1/sandboxes` with the request's name, the image as `from`, the labels as `metadata`, egress `all`, `keepAwake` and the backstop as `timeLimitSeconds`; a `200` (the live VM of that name) is `exists`. Once the VM reads `running`, `POST {dataPlaneUrl}/commands` starts `sudo -n /usr/local/sbin/agentrun-maritime-dial` in the background, the boot env as the command's env: every data-plane command runs as the VM's `user` (uid 1000) and a command has no user field (maritime-sdk 0.13.0 `RunParams`), so root comes from `sudo`, which the box snapshot grants for that one command |
 | `get` | `GET /v1/sandboxes/{id}`: `starting` and `resuming` are starting, `pausing` and `paused` stopped, `error` stopped with Maritime's reason; `ended` and a 404 are none |
 | `list` | `GET /v1/sandboxes?namePrefix=computer-&limit=100`, every page by cursor, ended VMs left out, then the asked labels matched here |
 | `delete` | `DELETE /v1/sandboxes/{id}` (repeatable), a 404 done |
@@ -3525,7 +3526,8 @@ or one saved from a VM of it. It refuses an OCI reference and the stock template
 Measured live on `base`: amd64, Ubuntu 24.04 with systemd as PID 1 and apt, 12 GiB of disk; data-plane commands run as
 uid 1000 with passwordless `sudo`, and root makes a network namespace; a snapshot saved from a running VM boots
 running; `DELETE` takes the id alone. Unverified until the live run: no vendor agent on TCP; a background command's env
-reaching its process through `sudo`'s kept names; the box build's time on `base`; a VM from the snapshot at another
+reaching its process through `sudo`'s kept names; the data plane running commands once `user` has left the group
+`sudo`; the box build's time on `base`; a VM from the snapshot at another
 size than the build VM's; metadata taking the dotted label names with room for all of them; and a name reused once its
 VM ended making a new VM.
 

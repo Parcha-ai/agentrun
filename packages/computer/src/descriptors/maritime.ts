@@ -2,7 +2,8 @@
 // the box snapshot, which prepareImage() builds once in the key's account on Maritime's `base` (its create refuses an
 // OCI reference). Its machines dial the server (MachineHost facts.connect "dial"): Maritime's own commands take stdin as
 // one string given at the start, which can't carry the stdio bridge, so a background command starts agentrun-dial as
-// root through sudo -n and computerd dials the server's attach route.
+// root (sudo -n its launcher, the one command the box snapshot grants the data plane's user) and computerd dials the
+// server's attach route.
 // One key, under the name Maritime's own SDK reads (maritime-sdk dist/index.js: process.env.MARITIME_API_KEY).
 import { defineProvider } from "../descriptor.js";
 import { SANDBOX } from "./shared.js";
@@ -26,7 +27,7 @@ export const MARITIME = defineProvider({
 	// A linux computer alone: no desktop until the live run.
 	capabilities: [SANDBOX],
 	// No default image: Maritime's templates have no agentrun-dial, so every computer starts from the box snapshot its
-	// prepareImage() answers (agentrun-box-<recipe hash>, found in the account's snapshots or built there).
+	// prepareImage() answers (agentrun-box-<recipe hash>-<build hash>, found in the account's snapshots or built there).
 	prepareImage: true,
 	load: () => import("../maritime.js"),
 });

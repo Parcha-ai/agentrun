@@ -6,13 +6,13 @@
 // A command's stdin is one string given at its start (S RunParams.stdin), which can't carry the stdio bridge, so this
 // host has no exec: its VMs dial the server (facts.connect "dial"). A VM's `from` is a stock template or a snapshot the
 // account saved: an OCI reference, the box image's public tag too, is 404 snapshot_not_found (L, whatever D images
-// says). So a VM boots the box snapshot, which prepareImage() finds in the account by the recipe's hash or builds once
-// on `base` (MaritimeHost.boxSnapshot); it is named as the request's name with the labels as its metadata, as they are.
+// says). So a VM boots the box snapshot, which prepareImage() finds in the account by its hashes or builds once on
+// `base` (MaritimeHost.boxSnapshot); it is named as the request's name with the labels as its metadata, as they are.
 // Every data-plane command runs as the VM's `user`, uid 1000 (L), and RunParams has no user field (S), so a command
-// that needs root runs through `sudo -n`, which `base` gives `user` (L). box/install.sh purges sudo, so the build gives
-// it back to `user` alone (ROOT_GRANT). Once the VM reads running, create starts agentrun-dial as root in a background
-// command with the whole boot env as that command's env, and keeps the command's id here for dialLog, dialExit and
-// redial. A VM keeps awake (keepAwake: Maritime counts no background command and no outbound call as activity, D; the
+// that needs root runs through `sudo -n`, which `base` gives `user` for every command (L). box/install.sh purges sudo,
+// so the build gives `user` back one command alone, agentrun-dial's launcher (ROOT_GRANT, which says why). Once the VM
+// reads running, create starts `sudo -n` that launcher in a background command with the whole boot env as that
+// command's env, and keeps the command's id here for dialLog, dialExit and redial. A VM keeps awake (keepAwake: Maritime counts no background command and no outbound call as activity, D; the
 // default is a pause after 120 s idle, L) and ends at the request's backstop (timeLimitSeconds); the janitor ends it at
 // its deadline first. The rest of the computer is the shared machine-host adapter's (./hosted/provider.ts).
 //
@@ -20,10 +20,10 @@
 // works, so root makes a network namespace; a snapshot saved from a running VM boots running, and DELETE takes a VM's id
 // alone. Unverified until the live run: no vendor agent on a TCP port inside the VM; a background command's env reaches
 // its process, and sudo keeps the boot env the grant names; install.sh's run under sudo, which it purges as it ends,
-// answers install.sh's own exit; a VM from the snapshot at another size than the build VM's; metadata takes the
+// answers install.sh's own exit; Maritime's data plane runs commands once `user` has left the group sudo; a VM from the snapshot at another size than the build VM's; metadata takes the
 // adapter's keys (dots) and values as they are, with room for all of them; a name reused once its VM ended makes a new
 // VM.
-import { randomBytes } from "node:crypto";
+import { createHash, randomBytes } from "node:crypto";
 import { readFile } from "node:fs/promises";
 import { boxRecipeHash } from "./box-image.js";
 import { MARITIME } from "./descriptors/maritime.js";
@@ -55,8 +55,12 @@ export const conformance = () => import("./conformance/maritime.js");
 
 export const DEFAULT_API_URL = "https://api.maritime.sh";
 
-/** The box image's snapshot name in the key's account: agentrun-box-<recipe hash>, so a new recipe is a new snapshot. */
-export const boxMaritimeSnapshot = (): string => `agentrun-box-${boxRecipeHash()}`;
+/**
+ * The box image's snapshot name in the key's account: agentrun-box-<recipe hash>-<build hash>, the second the hash of
+ * this build's own root step (BUILD_INSTALL: the grant and the dial launcher it bakes in), so a new recipe or a new
+ * launch line is a new snapshot, never a stale one found by its name.
+ */
+export const boxMaritimeSnapshot = (): string => `agentrun-box-${boxRecipeHash()}-${createHash("sha256").update(BUILD_INSTALL.join("\0")).digest("hex").slice(0, 8)}`;
 
 const fail = failFor(MARITIME.id);
 /** Every computer's name starts with this (MachineRequest.name), so a listing asks for computers alone. */
@@ -100,24 +104,47 @@ const BUILD_WORDS = 300;
  * command's env by default (env_reset), and the token never goes on a command line, which every user may read in /proc.
  */
 const BOOT_ENV = ["AGENTRUN_ATTACH_URL", "AGENTRUN_ATTACH_TOKEN", "AGENTRUN_ATTACH_EGRESS", "AGENTRUN_DAEMON_URL", "AGENTRUN_DAEMON_SHA256", "AGENTRUN_INIT_ARGS"];
-/** The sudoers file the build writes for the data plane's `user`. */
-const GRANT_FILE = "/etc/sudoers.d/agentrun-maritime";
 /**
- * What runs as root after install.sh in the build, which purges sudo and every sudoers file as it ends: sudo again, from
- * apt, and one sudoers file that gives the data plane's `user` (uid 1000, Maritime's alone) passwordless root with the
- * boot env kept, checked by visudo. The box image's tool user, agentrun-tool, has no line, and init runs it with
- * no_new_privs, so it has no way to root. The VM's other sudoers grants went with install.sh's purge.
+ * The one command the data plane's `user` may run as root: agentrun-dial's launch line (dialLaunch), no argument, in a
+ * root-owned file. Create and redial run it as `sudo -n` it, the boot env as the command's env.
+ */
+const DIAL_LAUNCHER = "/usr/local/sbin/agentrun-maritime-dial";
+const DIAL_LAUNCHER_TEXT = `#!/bin/sh\n${dialLaunch()}\n`;
+/** The sudoers file the build writes: that one command for `user` alone, the boot env's names kept one by one. */
+const GRANT_FILE = "/etc/sudoers.d/agentrun-maritime-dial";
+const GRANT_TEXT = `Defaults:user env_keep += "${BOOT_ENV.join(" ")}"\nuser ALL=(root) NOPASSWD: ${DIAL_LAUNCHER} ""\n`;
+/** A file's text as a root shell writes it: base64, which holds no quote, decoded into place. */
+const written = (path: string, text: string): string => `printf %s '${Buffer.from(text).toString("base64")}' | base64 -d > ${path}.new && chown root:root ${path}.new`;
+/**
+ * Why root needs a grant at all: every data-plane command runs as the VM's `user`, uid 1000, and a command has no user
+ * field (S RunParams, maritime-sdk 0.13.0 dist/index.d.ts:338-348; its body, dist/index.js:2877-2886, sends cmd, cwd,
+ * env, stdin, background and timeoutSeconds alone), so agentrun-dial, which makes the network namespace and becomes
+ * agentrun-tool, gets root through sudo. install.sh purges sudo and every sudoers file, and its last step checks they
+ * are gone; that stays as it is for every other image. In this build alone, in the same root shell and only once
+ * install.sh has exited 0 (its check passed), this puts sudo back from apt, then narrows it to one command:
+ * - `user` leaves the groups sudo and admin, whose lines in the package's /etc/sudoers would give it every command with
+ *   a password, and the build fails if any user is left in either;
+ * - /usr, /usr/local and /usr/local/sbin are root's and written by no one else, or the build fails;
+ * - the launcher, root:root 0755; then the grant file, root:root 0440, checked by visudo before it moves into place.
+ * The box image's tool user, agentrun-tool (uid 2510), has no line and is in no group of a line, and init runs it with
+ * no_new_privs.
  */
 const ROOT_GRANT = [
 	"apt-get update -qq",
 	"DEBIAN_FRONTEND=noninteractive apt-get install -y -qq --no-install-recommends sudo >/dev/null",
 	"rm -rf /var/lib/apt/lists/*",
-	`printf '%s\\n' 'Defaults:user env_keep += "${BOOT_ENV.join(" ")}"' 'user ALL=(root) NOPASSWD: ALL' > ${GRANT_FILE}.new`,
+	"for group in sudo admin; do if id -nG user | tr ' ' '\\n' | grep -qx $group; then gpasswd -d user $group >/dev/null; fi; done",
+	`[ -z "$(getent group sudo admin | cut -d: -f4 | tr -d '\\n')" ]`,
+	`[ -z "$(find /usr /usr/local ${DIAL_LAUNCHER.slice(0, DIAL_LAUNCHER.lastIndexOf("/"))} -maxdepth 0 \\( ! -user root -o ! -group root -o -perm /022 \\))" ]`,
+	written(DIAL_LAUNCHER, DIAL_LAUNCHER_TEXT),
+	`chmod 0755 ${DIAL_LAUNCHER}.new`,
+	`mv -f ${DIAL_LAUNCHER}.new ${DIAL_LAUNCHER}`,
+	written(GRANT_FILE, GRANT_TEXT),
 	`chmod 0440 ${GRANT_FILE}.new`,
 	`visudo -cqf ${GRANT_FILE}.new`,
 	`mv -f ${GRANT_FILE}.new ${GRANT_FILE}`,
 ].join(" && ");
-/** The build's root command: install.sh, the grant, the build folder removed. */
+/** The build's root command: install.sh, which ends with its own check; the grant only once that passed; the build folder removed. */
 const BUILD_INSTALL = ["sudo", "-n", "sh", "-c", `sh ${BUILD_DIR}/install.sh && ${ROOT_GRANT} && rm -rf ${BUILD_DIR}`];
 
 /** A VM as Maritime answers one (S SandboxData), as far as this host reads it. */
@@ -306,9 +333,9 @@ class MaritimeHost implements MachineHost {
 	}
 
 	/**
-	 * POST {dataPlaneUrl}/commands: agentrun-dial's launch line (dialLaunch) as root, `sudo -n sh -c`, the boot env as
-	 * the command's env, which sudo keeps (ROOT_GRANT), in the background (S RunParams: no timeout). Sent once: a start
-	 * with no answer may have run.
+	 * POST {dataPlaneUrl}/commands: agentrun-dial's launcher (DIAL_LAUNCHER, the dialLaunch line) as root, `sudo -n` it
+	 * with no argument, the one command the grant gives `user`, the boot env as the command's env, whose names the grant
+	 * keeps, in the background (S RunParams: no timeout). Sent once: a start with no answer may have run.
 	 */
 	async #startDial(sandbox: Sandbox, env: Record<string, string>, ctx: HostCall): Promise<void> {
 		const plane = this.#planeOf(sandbox, "agentrun-dial was not started");
@@ -318,7 +345,7 @@ class MaritimeHost implements MachineHost {
 
 	/** The background command that runs agentrun-dial as root: its id. */
 	async #run(plane: Rest, id: string, env: Record<string, string>, ctx: HostCall): Promise<string> {
-		return this.#background(plane, id, { cmd: ["sudo", "-n", "sh", "-c", dialLaunch()], env }, ctx);
+		return this.#background(plane, id, { cmd: ["sudo", "-n", DIAL_LAUNCHER], env }, ctx);
 	}
 
 	/** A background command started on a VM's data plane, sent again only on a 429: its id. */
@@ -427,10 +454,10 @@ class MaritimeHost implements MachineHost {
 	}
 
 	/**
-	 * The box image as a snapshot of the key's account, its name agentrun-box-<recipe hash>: found in GET /v1/snapshots,
+	 * The box image as a snapshot of the key's account, its name boxMaritimeSnapshot(): found in GET /v1/snapshots,
 	 * or built once (`building` told first), as Morph's and Freestyle's box snapshots are. A build makes a VM of `base`
 	 * (labelled BUILD_LABEL, awake, its time limit BUILD_TTL_S, so one a crash left ends), writes the recipe's files as the
-	 * data plane's user, runs install.sh as root through `sudo -n` and ROOT_GRANT after it, and saves the VM under the name
+	 * data plane's user, runs install.sh as root through `sudo -n` and ROOT_GRANT once it passed, and saves the VM under the name
 	 * (POST /v1/sandboxes/{id}/save: its disk and memory, S). The build VM is deleted on every path, on its own bound. A
 	 * save that finds the name taken (409) is another build's of the same recipe, which every caller answers once the
 	 * account lists it. The VM's create is never signalled, only bounded: a cancel mid-call would lose the id of what
@@ -490,7 +517,8 @@ class MaritimeHost implements MachineHost {
 export class MaritimeProvider extends HostedProvider {
 	/**
 	 * The provider contract's prepareImage (its descriptor declares it): the box image as a snapshot of the key's account,
-	 * its name agentrun-box-<recipe hash>, found or built (MaritimeHost.boxSnapshot), so a new recipe is a new snapshot.
+	 * its name agentrun-box-<recipe hash>-<build hash> (boxMaritimeSnapshot), found or built (MaritimeHost.boxSnapshot),
+	 * so a new recipe or launcher is a new snapshot.
 	 * ok with the snapshot's name; onWait is told "build" once, before a build, never when the account has one.
 	 */
 	async prepareImage(context: CallContext & { onWait?: (making: "build" | "pull", tag: string) => void } = {}): Promise<Result<string>> {
