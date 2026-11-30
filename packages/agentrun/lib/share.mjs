@@ -1,11 +1,12 @@
 // `agentrun share RUN --dry-run`: what sharing a run would send, shown and sent nowhere. The run's share bundle (GET
 // /runs/{run_id}/export: one agentrun.share/1 document, every string of it cut by the server's scrubber) is fetched from
 // the server this CLI talks to, checked against the sha256 it names, summed up (its cuts by kind, how many a preview may
-// restore, its sha256 and size, what it left out), and the server's preview page, <origin>/share/RUN, is opened in this
+// restore, the values its text held already cut where the run was stored, its sha256 and size, what it left out), and the server's preview page, <origin>/share/RUN, is opened in this
 // machine's browser as `agentrun open` opens the console (or its link printed where none opens). On the server
 // `agentrun start` started with no accounts, the opener alone gets the start's launch code with it, so the browser has the
-// console session the page asks for. Nothing of the run's words is printed, nor the code: counts, kinds and the paths
-// the bundle already cut, no more.
+// console session the page asks for. A server that serves no preview page (a hosted API) gets none named or opened: the
+// summary is the review there, and --out's `page` is null. Nothing of the run's words is printed, nor the code: counts,
+// kinds and the paths the bundle already cut, no more.
 // `--out FILE` writes the bundle's bytes as the server sent them (0600, never over a file); `--restore` asks the server to
 // keep restorable cuts in place (a stateless re-export); `--expect SHA` refuses a bundle whose sha256 is another, the
 // guard the page's publish command carries.
@@ -69,6 +70,19 @@ const REFUSALS = {
 
 const SIGN_IN_HINT = "Open the console's link from `agentrun start` first if the page asks you to sign in.";
 
+/** Whether the server at `origin` serves `run`'s share preview: its page answers 200, or 401 to a browser without the
+ *  server's session (serve's page.ts). A hosted API serves no pages, so a run there has none: the CLI names no page
+ *  rather than a dead link. Asked with no token, as a browser asks it; nothing of the run is sent. */
+async function servesPreview(origin, run) {
+  try {
+    const response = await fetch(`${origin}/share/${encodeURIComponent(run)}`, { redirect: "manual", signal: AbortSignal.timeout(5000) });
+    await response.body?.cancel();
+    return response.status === 200 || response.status === 401;
+  } catch {
+    return false;
+  }
+}
+
 /** The launch code of the console's link `agentrun start` saved for the server in `data` (its start log, START_LOG: the
  *  server's output up to its "Open " line, `Open <origin>/?launch=<code>` on a server with no accounts), when that link is
  *  at `origin`, the target's; else undefined: no start log (or one that is not a private file of this user's), a link
@@ -97,8 +111,25 @@ function masked(text, at, restored) {
   return out;
 }
 
-/** The summary of a bundle: counts and kinds, the paths it left out (already cut, and any restored value in one cut
- *  again), never a word of the run. */
+/** The parts of a bundle that carry the run (every part but its record of the export: source, cuts, restored, sha256). */
+const RUN_PARTS = ["run", "agent", "rows", "graph", "files", "omitted"];
+
+/** How many `[redacted]` marks the run's own parts of `bundle` hold: values cut where the run was stored or served
+ *  (known key formats, held values, keys an import took out), before the export's cuts, which it writes as
+ *  `[redacted:<rule>]` and counts in `cuts`. Counted as serve's `scrub --count` counts them (`already_redacted`). */
+function alreadyRedacted(bundle) {
+  let already = 0;
+  const walk = (value) => {
+    if (typeof value === "string") already += value.split("[redacted]").length - 1;
+    else if (Array.isArray(value)) for (const item of value) walk(item);
+    else if (value !== null && typeof value === "object") for (const item of Object.values(value)) walk(item);
+  };
+  for (const part of RUN_PARTS) walk(bundle[part]);
+  return already;
+}
+
+/** The summary of a bundle: counts and kinds, the marks its text held before the export cut it, the paths it left out
+ *  (already cut, and any restored value in one cut again), never a word of the run. */
 function summaryOf(run, bundle, bytes) {
   const cuts = Array.isArray(bundle.cuts) ? bundle.cuts : [];
   const restored = Array.isArray(bundle.restored) ? bundle.restored : [];
@@ -110,16 +141,20 @@ function summaryOf(run, bundle, bytes) {
     sha256: bundle.sha256,
     bytes: bytes.length,
     cuts: { total: cuts.length, restorable: cuts.filter((cut) => cut?.restorable === true).length, by_kind: Object.fromEntries([...counts].sort(([a], [b]) => (a < b ? -1 : 1))) },
+    already_redacted: alreadyRedacted(bundle),
     restored: restored.length,
     omitted: (Array.isArray(bundle.omitted) ? bundle.omitted : []).map((entry, index) => ({ what: entry?.what, ...(typeof entry?.path === "string" ? { path: masked(entry.path, `/omitted/${index}/path`, restored) } : {}), why: entry?.why })),
   };
 }
 
 /** The lines a person reads on stderr. */
-function linesOf({ cuts, restored, omitted, sha256, bytes }) {
+function linesOf({ cuts, already_redacted: already, restored, omitted, sha256, bytes }) {
   const rank = (kind) => (KINDS.includes(kind) ? KINDS.indexOf(kind) : KINDS.length);
   const byKind = Object.keys(cuts.by_kind).sort((a, b) => rank(a) - rank(b) || (a < b ? -1 : 1)).map((kind) => `${cuts.by_kind[kind]} ${kind}`).join(", ");
-  const lines = [`${cuts.total} cut${cuts.total === 1 ? "" : "s"}${cuts.total ? `: ${byKind}` : ""}; ${cuts.restorable} restorable, ${restored} restored.`];
+  // Values cut before the export are named first: "0 cuts" alone would read as nothing sensitive found.
+  const before = already ? `${already} already redacted where the run was stored; ` : "";
+  const made = `${cuts.total}${already ? " new" : ""} cut${cuts.total === 1 ? "" : "s"}`;
+  const lines = [`${before}${made}${cuts.total ? `: ${byKind}` : ""}; ${cuts.restorable} restorable, ${restored} restored.`];
   if (omitted.length) lines.push(`Omitted: ${omitted.map((entry) => `${entry.path ?? entry.what} (${entry.why})`).join(", ")}.`);
   lines.push(`Bundle: sha256 ${sha256}, ${bytes} bytes.`);
   return lines;
@@ -384,8 +419,9 @@ export function shareOf({ launch = launchOpener, platform = process.platform, fi
       const summary = summaryOf(run, bundle, bytes);
       if (publish) return publishTo(cli, io, { host, target: hostTarget, bytes, bundle, summary });
       const origin = new URL(target.base).origin;
-      // The page opens with the same restores, so its first read is this bundle.
-      const page = `${origin}/share/${encodeURIComponent(run)}${query}`;
+      // The page opens with the same restores, so its first read is this bundle. A server that serves no preview (a
+      // hosted API) has no page to name.
+      const page = (await servesPreview(origin, run)) ? `${origin}/share/${encodeURIComponent(run)}${query}` : null;
       if (out !== undefined) {
         try {
           writeNew(out, bytes, files);
@@ -397,7 +433,9 @@ export function shareOf({ launch = launchOpener, platform = process.platform, fi
       const lines = linesOf(summary);
       if (out !== undefined) lines.push(`Wrote ${out}.`);
       let opened = false;
-      if (values["dry-run"]) {
+      if (values["dry-run"] && page === null) {
+        lines.push(`The share preview is local-only: ${origin} serves no preview page (a hosted API serves none), so the summary above is this run's review here. Nothing was sent anywhere.`);
+      } else if (values["dry-run"]) {
         // On the server `agentrun start` started with no accounts, the browser opens the page with the start's launch
         // code, which signs it in to the console as the start's link does; the link printed never carries it.
         const code = launchCodeOf(cli, resolve(values.data ?? join(homedir(), ".agentrun")), origin);

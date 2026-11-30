@@ -590,6 +590,9 @@ describe("the Dev tools tab", () => {
     act(() => root?.unmount());
     const cli = await open(TRACE_CLI, { readUsage: async () => ({ ...running, reason: "not_booked" as const }), view: "breakdown" });
     expect(cli.querySelector("section[aria-label='Where the cost went']")!.textContent).toContain("This run's cost is its harness's own figure, so it can't be split by line.");
+    act(() => root?.unmount());
+    const credit = await open(TRACE_CLI, { readUsage: async () => ({ ...running, reason: "credits" as const, credits_charged: 43, credits_held: 3, charge_state: "held" as const }), view: "breakdown" });
+    expect(credit.querySelector("section[aria-label='Where the cost went']")!.textContent).toContain("This run is billed in credits, so it has no dollar figure to split by line.");
   });
 
   it("a usage read that fails leaves the trace's own split, and no error", async () => {

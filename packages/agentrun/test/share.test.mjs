@@ -35,19 +35,19 @@ const cutId = (n) => `c_${sha256Of(`cut-${n}`).slice(0, 16)}`;
 
 /** A synthetic agentrun.share/1 bundle of run `run`. `planted` stands in for a run's words: the CLI prints none of the
  *  bundle's text, so it must show up in no output. Its body as served and its sha256. */
-function bundleOf(run, planted, { tamper = false, restored = [], omitted = [{ what: "file", path: "out/shot.png", why: "binary" }, { what: "recordings", why: "never" }] } = {}) {
+function bundleOf(run, planted, { tamper = false, restored = [], omitted = [{ what: "file", path: "out/shot.png", why: "binary" }, { what: "recordings", why: "never" }], rows, cuts, output } = {}) {
   const content = `# Report\n\n${planted}\n`;
   const cut = (n, kind, rule, restorable) => ({ id: cutId(n), at: "/rows/0/text", start: 4 * n, end: 4 * n + 3, rule, kind, restorable, shape: `${planted}[3]` });
   const doc = {
     format: "agentrun.share/1",
     source: { agentrun: "0.0.0-test", scrubber: { version: 1, rules: "0".repeat(64) } },
     agent: { name: `Agent ${planted}`, kind: "agentic" },
-    run: { status: "completed", kind: "agentic", output: `Done: ${planted}` },
-    rows: [{ kind: "message", text: `The report says ${planted}.` }],
+    run: { status: "completed", kind: "agentic", output: output ?? `Done: ${planted}` },
+    rows: rows ?? [{ kind: "message", text: `The report says ${planted}.` }],
     graph: null,
     files: [{ path: "out/report.md", bytes: Buffer.byteLength(content), sha256: sha256Of(content), encoding: "utf8", content }],
     omitted,
-    cuts: [cut(1, "label", "pg-password", true), cut(2, "label", "pg-password", true), cut(3, "personal", "home-path", true), cut(4, "format", "anthropic-key", false), cut(5, "held", "held-value", false)],
+    cuts: cuts ?? [cut(1, "label", "pg-password", true), cut(2, "label", "pg-password", true), cut(3, "personal", "home-path", true), cut(4, "format", "anthropic-key", false), cut(5, "held", "held-value", false)],
     restored,
   };
   const sha256 = sha256Of(stable(doc));
@@ -56,13 +56,21 @@ function bundleOf(run, planted, { tamper = false, restored = [], omitted = [{ wh
 }
 
 /** The server the CLI resolves, on loopback: only GET /v2/runs/RUN/export is its own, kept in `got` (its query and
- *  token) and answered by `answer(res, query)`. Anything else (the GET / a tool on this box sends to each new loopback
- *  listener among it) is answered 404 and neither read nor kept. A data directory whose record and token name it. */
-async function fakeServer(t, run, answer) {
+ *  token) and answered by `answer(res, query)`. Its share preview, GET /share/RUN, answers 401 as a serve's does to a
+ *  browser without its session, each ask kept in `previews` (its token); with `pages: false` it is a hosted API's, which
+ *  serves no page (404). Anything else (the GET / a tool on this box sends to each new loopback listener among it) is
+ *  answered 404 and neither read nor kept. A data directory whose record and token name it. */
+async function fakeServer(t, run, answer, { pages = true } = {}) {
   const got = [];
+  const previews = [];
   const path = `/v2/runs/${encodeURIComponent(run)}/export`;
   const server = createServer((req, res) => {
     const url = new URL(req.url, "http://h");
+    if (req.method === "GET" && url.pathname === `/share/${encodeURIComponent(run)}`) {
+      req.resume();
+      previews.push({ authorization: req.headers.authorization });
+      return void (pages ? res.writeHead(401, { "content-type": "text/html" }).end("<h1>Sign in to this server first</h1>") : res.writeHead(404, { "content-type": "application/json" }).end('{"detail":"Not Found"}'));
+    }
     if (req.method !== "GET" || url.pathname !== path) {
       req.resume();
       return void res.writeHead(404).end();
@@ -76,7 +84,7 @@ async function fakeServer(t, run, answer) {
   const data = fresh();
   writeFileSync(join(data, ".server.json"), `${JSON.stringify({ base_url: `http://${HOST}:${port}/v2`, pid: process.pid, token_file: join(data, ".token") })}\n`, { mode: 0o600 });
   writeFileSync(join(data, ".token"), `${CANARY}\n`, { mode: 0o600 });
-  return { got, data, port, page: `http://${HOST}:${port}/share/${encodeURIComponent(run)}` };
+  return { got, previews, data, port, page: `http://${HOST}:${port}/share/${encodeURIComponent(run)}` };
 }
 
 /** A port probe: the GET / another process on the machine may send to any new loopback listener. Its status. */
@@ -128,6 +136,7 @@ test("share --dry-run fetches the run's export, prints its summary (and no word 
   assert.equal(summary.sha256, sha256);
   assert.equal(summary.bytes, Buffer.byteLength(body));
   assert.deepEqual(summary.cuts, { total: 5, restorable: 3, by_kind: { format: 1, held: 1, label: 2, personal: 1 } });
+  assert.equal(summary.already_redacted, 0);
   assert.equal(summary.restored, 0);
   assert.deepEqual(summary.omitted, [{ what: "file", path: "out/shot.png", why: "binary" }, { what: "recordings", why: "never" }]);
   assert.equal(summary.page, fake.page);
@@ -139,6 +148,30 @@ test("share --dry-run fetches the run's export, prints its summary (and no word 
   assert.match(result.err, /Omitted: out\/shot\.png \(binary\), recordings \(never\)/);
   assert.match(result.err, /Nothing was sent anywhere/);
   assert.ok(result.err.includes(fake.page), "the link is printed for when no browser opens");
+  silent(result, planted);
+});
+
+test("share names the values its run's text held already redacted, so a bundle the export cut nothing more of never reads as nothing found", async (t) => {
+  const run = `run_share_${nonce()}`;
+  const planted = `planted-share-value-${nonce()}`;
+  // Cut where the run was stored: nine [redacted] marks across rows, the run's output, a file and an omitted path. The
+  // export's own [redacted:<rule>] form is not one of them.
+  const rows = [
+    { kind: "user_message", text: `export AWS_SECRET_ACCESS_KEY=[redacted]\nSTRIPE_KEY=[redacted]\npassword: [redacted] ${planted}` },
+    { kind: "message", text: "password=[redacted]; again [redacted] and [redacted]:pg-password, not [redacted:pg-password]" },
+  ];
+  const omitted = [{ what: "file", path: "keys/[redacted].txt", why: "binary" }];
+  const { body } = bundleOf(run, planted, { cuts: [], rows, omitted, output: "Done: [redacted] [redacted]" });
+  const fake = await fakeServer(t, run, sendBundle(body));
+
+  const result = await share([run, "--dry-run", "--no-open"], { data: fake.data });
+
+  assert.equal(result.code, 0, result.err);
+  const summary = JSON.parse(result.out);
+  assert.equal(summary.already_redacted, 9);
+  assert.deepEqual(summary.cuts, { total: 0, restorable: 0, by_kind: {} });
+  assert.match(result.err, /^9 already redacted where the run was stored; 0 new cuts; 0 restorable, 0 restored\.$/m);
+  assert.doesNotMatch(result.err, /^0 cuts/m);
   silent(result, planted);
 });
 
@@ -449,9 +482,9 @@ const hostJson = (res, status, body) => res.writeHead(status, { "content-type": 
 const hostError = (status, code, message, details) => (res) => hostJson(res, status, { error: { code, message, retryable: false, request_id: "req_test", ...(details ? { details } : {}) } });
 
 /** A share host on loopback. Its own routes alone are kept, in `got` by method: GET /r/v2/shares (the login's check,
- *  answered for `token` alone), POST /r/v2/shares (answered by `post`, else 201 with a new id) and DELETE
+ *  answered for `token` alone, or by `get`), POST /r/v2/shares (answered by `post`, else 201 with a new id) and DELETE
  *  /r/v2/shares/<id> (answered by `del`, else 204). */
-async function fakeHost(t, { token, post, del } = {}) {
+async function fakeHost(t, { token, post, del, get } = {}) {
   const got = { GET: [], POST: [], DELETE: [] };
   let base;
   const server = createServer((req, res) => {
@@ -466,6 +499,7 @@ async function fakeHost(t, { token, post, del } = {}) {
     req.on("end", () => {
       const seen = { path: pathname, authorization: req.headers.authorization, type: req.headers["content-type"], body: Buffer.concat(chunks) };
       got[req.method].push(seen);
+      if (req.method === "GET" && get) return get(res, seen);
       if (req.method === "GET") return req.headers.authorization === `Bearer ${token}` ? hostJson(res, 200, { shares: [], quota: { limit: 100, used: 0 } }) : hostError(401, "unauthenticated", "the share host's API takes one of its tokens as a Bearer header")(res);
       if (req.method === "POST") {
         if (post) return post(res, seen);
@@ -508,6 +542,21 @@ async function fakeAgents(t, token) {
   t.after(() => new Promise((done) => (server.closeAllConnections(), server.close(() => done()))));
   return `http://${HOST}:${server.address().port}`;
 }
+
+test("login --share with a token the share host knows but does not allow its list (403): names the scope the host says it lacks, never the secret-store words; nothing is written; exit 4", async (t) => {
+  const token = shareToken();
+  const host = await fakeHost(t, { token, get: hostError(403, "forbidden", token, { reason: "scope_denied", required_scope: "shares:read" }) });
+  const server = { base_url: "http://127.0.0.1:1/v2", api_key: CANARY };
+  const { home, file } = configHome(server);
+  const said = await agentrun(["login", "--share", host.base], { XDG_CONFIG_HOME: home }, `${token}\n`);
+  assert.equal(said.code, 4, said.err);
+  assert.match(said.err, /403 forbidden/, said.err);
+  assert.match(said.err, /lacks the scope this check needs: it must hold the scope shares:read/, said.err);
+  assert.doesNotMatch(said.err, /secret is saved|signed-in session in the console/, said.err);
+  assert.match(said.err, /refused the token; nothing was written/, said.err);
+  assert.deepEqual(JSON.parse(readFileSync(file, "utf8")), server, "nothing written");
+  assert.ok(![said.out, said.err].some((text) => text.includes(token) || text.includes(CANARY)), "no token printed");
+});
 
 test("login --share checks a token from stdin at the share host and keeps it in a share entry; the server's entry is untouched, and a later login keeps it", async (t) => {
   const token = shareToken();
@@ -789,4 +838,36 @@ test("share --to and share delete against a real share host: 201, the stored byt
   }
   silent(shared, token);
   silent(deleted, token);
+});
+
+test("share on a server that serves no preview page (a hosted API) names no page, opens nothing and says the preview is local-only", async (t) => {
+  const run = `run_${nonce()}`;
+  const { body } = bundleOf(run, `planted_${nonce()}`);
+  const fake = await fakeServer(t, run, sendBundle(body), { pages: false });
+
+  const result = await share([run, "--dry-run"], { data: fake.data });
+
+  assert.equal(result.code, 0, result.err);
+  assert.deepEqual(result.opened, [], "no dead link is opened");
+  assert.equal(JSON.parse(result.out).page, null);
+  assert.ok(!result.err.includes("/share/"), result.err);
+  assert.match(result.err, /The share preview is local-only: http:\/\/[^ ]+ serves no preview page \(a hosted API serves none\), so the summary above is this run's review here\. Nothing was sent anywhere\./);
+  assert.deepEqual(fake.previews, [{ authorization: undefined }], "the page is asked for once, with no token");
+  silent(result);
+
+  const dir = fresh();
+  const written = await share([run, "--out", join(dir, "bundle.json")], { data: fake.data });
+  assert.equal(written.code, 0, written.err);
+  assert.equal(JSON.parse(written.out).page, null, "--out names no page either");
+});
+
+test("share asks a serve for its preview page with no token before naming it", async (t) => {
+  const run = `run_${nonce()}`;
+  const { body } = bundleOf(run, `planted_${nonce()}`);
+  const fake = await fakeServer(t, run, sendBundle(body));
+
+  const result = await share([run, "--dry-run", "--no-open"], { data: fake.data });
+
+  assert.equal(JSON.parse(result.out).page, fake.page);
+  assert.deepEqual(fake.previews, [{ authorization: undefined }]);
 });

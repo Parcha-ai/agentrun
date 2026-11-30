@@ -8,7 +8,7 @@ import type { ToolOffer } from "@/lib/agentForm";
 import { type Client, ClientError } from "@/lib/client";
 import { keepersByRun } from "@/lib/idempotency";
 import type { Places } from "@/lib/place";
-import { type LaneChoice, laneKit, type LaneStart, laneStart, MAX_LANES, MIN_LANES, newRaceLabel, raceFilter } from "@/lib/race";
+import { firstRevision, type LaneChoice, laneKit, type LaneStart, laneStart, MAX_LANES, MIN_LANES, newRaceLabel, raceFilter } from "@/lib/race";
 import { cn } from "@/lib/utils";
 import type { ComputerKindView, Run } from "@/lib/v2";
 
@@ -40,25 +40,6 @@ function firstPick(runnable: RaceHarness[], i: number): LaneChoice {
  *  answer, a timeout or a 5xx may have started the run too. */
 const refused = (e: unknown): e is ClientError =>
   e instanceof ClientError && e.status >= 400 && e.status < 500 && e.code !== "http_error" && !e.retryable && !e.code.startsWith("idempotency_");
-
-/** Makes a lane's agent, or finds it made, and answers its first revision, the one the lane's run runs. Its id is already
- *  here only when an earlier send of this same lane made it (laneStart), so its version 1 is that send's definition,
- *  whatever an edit in the Agents list made current since. */
-async function laneAgent(v2: Pick<Client, "createAgent" | "listRevisions">, agent: LaneStart["agent"]): Promise<string> {
-  try {
-    return (await v2.createAgent({ definition: agent })).revision;
-  } catch (e) {
-    if (!(e instanceof ClientError && e.code === "agent_exists")) throw e;
-  }
-  let cursor: string | null = null;
-  do {
-    const page: Awaited<ReturnType<Client["listRevisions"]>> = await v2.listRevisions(agent.id, cursor);
-    const first = page.revisions.find((r) => r.version === 1);
-    if (first) return first.revision;
-    cursor = page.next_cursor;
-  } while (cursor);
-  throw new Error(`${agent.id} lists no first revision`);
-}
 
 /** A lane's pick as the form numbers it: its lane, harness, model and tools. */
 const pickKey = (n: number, agent: Pick<LaneStart["agent"], "harness" | "model" | "tools">) => JSON.stringify([n, agent.harness, agent.model, agent.tools]);
@@ -172,7 +153,7 @@ export function RaceStart({ v2, harnesses, tools, places, go, label: given }: { 
       const was = outcomes[i];
       const sent = was && "unsure" in was ? was.unsure : fresh(i);
       try {
-        const revision = await laneAgent(v2, sent.agent);
+        const revision = await firstRevision(v2, sent.agent);
         idle.set(i, { id: sent.agent.id, key: pickKey(i + 1, sent.agent) });
         // Its first revision, by id: an edit made in the Agents list meanwhile never changes what this lane runs.
         const body = { ...sent.run, revision };

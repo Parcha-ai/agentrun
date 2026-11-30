@@ -143,6 +143,22 @@ describe("Triggers: schedules and webhooks", () => {
     expect(t.text()).toContain("The agent triage is archived: unarchive it to make a trigger of it.");
   });
 
+  it("a webhook whose read serves the server's public hook_url shows and copies that address, not the page's own", async () => {
+    const PUBLIC = "https://agents.example.test/v2/hooks/trg_w";
+    const t = await open(server({ triggers: [{ ...HOOK, hook_url: PUBLIC }] }).v2, { trigger: "trg_w" });
+    expect(t.text()).toContain(PUBLIC);
+    expect(t.text()).not.toContain(`${location.origin}/v2/hooks/trg_w`);
+    expect(t.text()).not.toContain("This server's address as this page sees it");
+    await t.click(/^Copy URL$/);
+    expect(writes).toEqual([PUBLIC]);
+  });
+
+  it("a hook_url that is a path alone (no public URL set) is put on the page's own address, which the page says", async () => {
+    const t = await open(server({ triggers: [{ ...HOOK, hook_url: "/v2/hooks/trg_w" }] }).v2, { trigger: "trg_w" });
+    expect(t.text()).toContain(`${location.origin}/v2/hooks/trg_w`);
+    expect(t.text()).toContain("This server's address as this page sees it");
+  });
+
   it("a webhook's page shows its URL and firings; Rotate secret shows the new one once; Pause and Delete act on it", async () => {
     const s = server();
     const t = await open(s.v2, { trigger: "trg_w" });
@@ -259,7 +275,7 @@ describe("Triggers: a webhook is signed the standard way, GitHub's or Sandbar St
     await t.set("maxCost", "1");
     await t.click(/^Create webhook$/);
     expect(t.text()).toContain("Stream makes this webhook's secret.");
-    expect(t.text()).toContain("turn on Sign requests");
+    expect(t.text()).toContain("turn on Send interactions and Sign requests");
     expect(t.text()).toContain("Until then every request is refused");
   });
 

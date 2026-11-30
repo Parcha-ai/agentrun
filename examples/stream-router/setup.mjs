@@ -77,6 +77,6 @@ const page = new URL(`/#/triggers/${trigger.id}`, base).href;
 console.log(`
 Paste this URL into Stream (iPhone: Stream's Developer (Webhook) screen, under Other Tools in its settings):
   ${read.body.hook_url ?? `${base}/hooks/${trigger.id}`}
-Turn on Sign requests there, copy the secret Stream shows, and give it to the trigger with Set secret on its page:
+Turn on Send interactions and Sign requests there, copy the secret Stream shows, and give it to the trigger with Set secret on its page:
   ${page}
 ${read.body.secret?.set ? "The trigger already holds a secret: Set secret replaces it." : "Until then every note to the URL is refused."}`);

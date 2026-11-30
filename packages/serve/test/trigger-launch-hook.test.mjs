@@ -1110,7 +1110,7 @@ test("without max_active_runs, a firing handed to its host is the trigger's run 
   assert.deepEqual(w.handed(), [a, d]);
 });
 
-test("the host's start for a firing takes no revision, hold or hold_minutes: it runs on its trigger's target, so each is 422 not_allowed by name, no run starts, and the firing still takes a start without them", { timeout: 120_000 }, async (t) => {
+test("the host's start for a firing takes no revision, hold, hold_minutes or run_id: it runs on its trigger's target under an id the server makes, so each is 422 not_allowed by name, no run starts, and the firing still takes a start without them", { timeout: 120_000 }, async (t) => {
   const clock = fakeClock("2026-06-01T00:00:00Z");
   const hook = await hookServer(t, (res) => answerJson(res, 200, {}));
   const { api, store } = await serve(t, { triggerClock: clock, runner: false, launchHook: { url: hook.url, secret: mintSecret() } });
@@ -1122,10 +1122,11 @@ test("the host's start for a firing takes no revision, hold or hold_minutes: it 
   const [sent] = await firings(api, id, 1);
   assert.equal(sent.status, "sent", JSON.stringify(sent));
   const revision = (await store.agents.get("nightly")).currentRevision;
-  for (const [extra, field] of [[{ revision }, "revision"], [{ hold: true }, "hold"], [{ hold_minutes: 30 }, "hold_minutes"]]) {
+  for (const [extra, field] of [[{ revision }, "revision"], [{ hold: true }, "hold"], [{ hold_minutes: 30 }, "hold_minutes"], [{ run_id: uuidv7() }, "run_id"]]) {
     const refused = await api("POST", "/agents/nightly/runs", { input: { content: "Late." }, max_cost_usd: 0.5, trigger_firing: { trigger_id: id, firing_id: sent.key }, ...extra });
     assert.equal(refused.status, 422, `${field}: ${JSON.stringify(refused.body)}`);
     assert.deepEqual(refused.body.error.fields.map((f) => [f.field, f.reason]), [[field, "not_allowed"]], JSON.stringify(refused.body));
+    assert.match(refused.body.error.fields[0].message, /^A run for a trigger firing starts on its trigger's target/, `${field}: refused as a firing's fixed field, not as one the body never takes`);
   }
   assert.deepEqual(await runsOf(api, "nightly"), [], "no run started");
   const taken = await hostStart(api, "nightly", id, sent.key);

@@ -496,8 +496,7 @@ npx @parcha/agentrun runs start notes --max-cost-usd 1 --wait \
 
 # 3. Answer, wait for it to finish, and read what it wrote.
 run=$(node -p 'require("./out.json").run_id')
-npx @parcha/agentrun runs message "$run" --content "Europe"
-npx @parcha/agentrun runs wait "$run" > out.json
+npx @parcha/agentrun runs message "$run" --content "Europe" --wait > out.json
 npx @parcha/agentrun runs read-file "$run" region.md
 ```
 

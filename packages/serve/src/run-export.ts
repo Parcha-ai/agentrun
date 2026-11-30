@@ -4,9 +4,9 @@
 // (the run view, its served Timeline rows, a workflow's graph, its files) and the run's cut, read last.
 //
 // Every string the bundle carries from the run is cut by the scrubber (secret-cut.ts scrub, cut mode) with the run's held
-// values; object keys are structure and are not cut. The document is then read back: a count-mode scrub of its own bytes
-// that finds a value no restore declared fails the export closed. So does any scrub that answers `{ok:false}` or throws:
-// `ExportFailed`, which the route answers 500 with no body.
+// values, and again holding what a dump it cut printed (dumpedValues); object keys are structure and are not cut. The
+// document is then read back: a count-mode scrub of its own bytes that finds a value no restore declared fails the export
+// closed. So does any scrub that answers `{ok:false}` or throws: `ExportFailed`, which the route answers 500 with no body.
 //
 // A cut record carries where the cut is (an RFC 6901 pointer, the span in the cut string), its rule, kind, whether it may
 // be restored and its shape, and an id made of the run, the pointer, the rule and its ordinal there: never of the value.
@@ -16,10 +16,11 @@ import { createHash } from "node:crypto";
 import { packageSha256 } from "./agent-package.js";
 import { ApiError } from "./errors.js";
 import { type Cut, SCRUB_RULES, scrub, type ScrubOptions, type ScrubResult } from "./secret-cut.js";
-import { type CommandFacts, commandFacts } from "./secret-rules.js";
+import { type CommandFacts, commandFacts, isPlaceholder } from "./secret-rules.js";
 import { type CallContext, callContexts, effectContext, rowOutput } from "./share-context.js";
 import { WITHHELD_SIGN_IN } from "./run-view.js";
 import { cutFileText } from "./run-file-cut.js";
+import { keyShaped } from "./secret-name.js";
 import { stable } from "./validate.js";
 
 /** The run view's fields a share carries (share-design §1, the `run` allowlist, store-view.ts viewOfRun); every other
@@ -179,6 +180,33 @@ async function filesOf(files: readonly ExportFile[], truncated: boolean, uncount
   return { carried, omitted };
 }
 
+/** A NAME=value a dump printed, its value quoted or bare, read two ways, and both held: bare to the end of its line, its
+ *  trailing blanks left out (an env listing prints a value with spaces as it is: APP_TOKEN=abc def=ghi), and bare to the
+ *  next blank and NAME= on the line (a process listing, `ps eww`, and a listing flattened onto one line, a run's title,
+ *  print their assignments one after another). Holding both only holds more. */
+const ASSIGNMENTS = [
+  /(?<![A-Za-z0-9_$])([A-Za-z_][A-Za-z0-9_]{0,127})=("[^"\n]*"|'[^'\n]*'|[^\s"'](?:[^\n]*\S)?)/g,
+  /(?<![A-Za-z0-9_$])([A-Za-z_][A-Za-z0-9_]{0,127})=("[^"\n]*"|'[^'\n]*'|[^\s"'](?:[^\n]*?\S)??(?=\s+[A-Za-z_][A-Za-z0-9_]{0,127}=|[^\S\n]*(?:\n|$)))/g,
+] as const;
+const QUOTED = /^(["'])([^]*)\1$/;
+
+/** What the dumps a pass cut held, to hold when the bundle is cut again: each assignment whole, as it was printed, and its
+ *  value alone where its name is a key's (secret-name.ts keyShaped) and the value is no placeholder (isPlaceholder, a
+ *  value in no code). The scrubber drops a held value under MIN_SECRET, as it drops any. */
+function dumpedValues(dumped: readonly string[]): string[] {
+  const values = new Set<string>();
+  for (const text of dumped) {
+    for (const assignment of ASSIGNMENTS) {
+      for (const [whole, name, printed] of text.matchAll(assignment)) {
+        values.add(whole);
+        const value = QUOTED.exec(printed!)?.[2] ?? printed!;
+        if (keyShaped(name!) && !isPlaceholder(value, { name: name!, code: false })) values.add(value);
+      }
+    }
+  }
+  return [...values];
+}
+
 /** The bundle of one ended run: its body (canonical JSON, byte-identical for the same run) and its sha256. Throws
  *  ExportFailed when any scrub fails or the read-back finds a value, ApiError 400 for a restore id it can't honour, and
  *  ApiError 413 for a document over its cap. */
@@ -190,155 +218,190 @@ export async function exportBundle(input: ExportInput): Promise<{ body: string; 
   // before the scrubber reads them: a held value the scrubber's own reading misses (wrapped over line breaks, re-encoded)
   // is withheld there. A census-cut run carries no file at all (filesOf), so no census applies here.
   const listed = await filesOf(input.files, input.filesTruncated, input.filesUncounted === true, caps);
-  // `source` is the path as the run wrote it, never written into the bundle: the scrubber reads a file's content knowing
-  // it (a `.env.<held value>` file is still an env file, cut whole), and the bundle carries the cut path alone.
-  const carried = listed.carried.map((file) => ({ path: cutFileText(file.path, input.held), source: file.path, content: cutFileText(file.content, input.held) }));
-  const omitted = listed.omitted.map((one) => (one.what === "file" ? { ...one, path: cutFileText(one.path, input.held) } : one));
-  const kind = String(input.view.kind);
-  // What is cut: everything that came from the run. The format and source are this server's own words.
-  const parts: Record<string, unknown> = {
-    agent: { name: input.agent.name, kind },
-    run: runOf(input.view),
-    rows: input.rows,
-    graph: graphOf(input.graph),
-    files: carried.map((file) => ({ path: file.path, content: file.content })),
-    omitted,
-  };
-
-  const cuts: CutRecord[] = [];
-  const restored: RestoredRecord[] = [];
-  const seen = new Map<string, boolean>(); // every cut's id: whether it is restorable
-  // `restoring` false: every cut stays cut, whatever the restore names (the files' choice, below).
+  // One pass cuts every string the bundle carries with the run's held values and `more`. A dump's cut (an env listing, a
+  // .env file's text) drops its output whole by its command, so the values it held are known only once it fires: each
+  // NAME=value it printed, and the bare value where the name is a key's (dumpedValues). Those values said again elsewhere
+  // (the answer that quotes them, the message that wrote them, a file) are cut only by holding them, so a pass that found a
+  // dump is run again holding them too, from the start: what comes before the dump in the body is cut as what comes after
+  // it. A run with no dump is cut once. A string the first pass found a dump in holds, the second time, only those of them it
+  // says outside its dumps (`outside`, by pointer, found as the read-back finds them: saidOutside): a held value inside a
+  // dump would name the dump's cut held (ruling C), and the dump is still cut whole by its command.
   // A call's command read once (commandFacts) for every string of its output: each row's or effect's context is one
-  // object for all of its strings, and this export's alone, so its facts go when the export does.
+  // object for all of its strings, and this export's alone, so its facts go when the export does (both passes share it).
   const facts = new WeakMap<CutContext, CommandFacts>();
   const factsOf = (context: CutContext, command: string): CommandFacts => {
     let made = facts.get(context);
     if (made === undefined) facts.set(context, (made = commandFacts(command)));
     return made;
   };
-  const cutString = async (text: string, at: string, context?: CutContext, restoring = true): Promise<string> => {
-    // keep() is asked of restorable cuts alone, in the order of the string's cuts; a rule's cuts are all of one kind, so
-    // counting a rule's cuts here gives the ordinals the records below are named by.
-    const asked = new Map<string, number>();
-    const keep = (cut: Readonly<Cut>): boolean => {
-      const ordinal = asked.get(cut.rule) ?? 0;
-      asked.set(cut.rule, ordinal + 1);
-      return restoring && restore.has(cutId(input.runId, at, cut.rule, ordinal));
+  const cutWith = async (more: readonly string[], outside?: ReadonlyMap<string, readonly string[]>) => {
+    const held = [...input.held, ...more];
+    const dumped: string[] = [];
+    const outsides = new Map<string, string[]>();
+    // `source` is the path as the run wrote it, never written into the bundle: the scrubber reads a file's content knowing
+    // it (a `.env.<held value>` file is still an env file, cut whole), and the bundle carries the cut path alone.
+    const carried = listed.carried.map((file) => ({ path: cutFileText(file.path, held), source: file.path, content: cutFileText(file.content, held) }));
+    const omitted = listed.omitted.map((one) => (one.what === "file" ? { ...one, path: cutFileText(one.path, held) } : one));
+    const kind = String(input.view.kind);
+    // What is cut: everything that came from the run. The format and source are this server's own words.
+    const parts: Record<string, unknown> = {
+      agent: { name: input.agent.name, kind },
+      run: runOf(input.view),
+      rows: input.rows,
+      graph: graphOf(input.graph),
+      files: carried.map((file) => ({ path: file.path, content: file.content })),
+      omitted,
     };
-    let result: ScrubResult;
-    try {
-      result = await cutPass(text, { mode: "cut", held: input.held, keep, ...(context?.path !== undefined ? { path: context.path } : {}), ...(context?.command !== undefined ? { command: context.command, commandFacts: factsOf(context, context.command) } : {}), ...(context?.flattened ? { flattened: true } : {}) });
-    } catch {
-      throw new ExportFailed("a scrub threw");
-    }
-    if (!result.ok) throw new ExportFailed("a scrub failed");
-    const ordinals = new Map<string, number>();
-    for (const cut of result.cuts) {
-      const ordinal = ordinals.get(cut.rule) ?? 0;
-      ordinals.set(cut.rule, ordinal + 1);
-      const id = cutId(input.runId, at, cut.rule, ordinal);
-      if (cut.outStart === undefined || cut.outEnd === undefined) throw new ExportFailed("a cut has no span in its output");
-      seen.set(id, cut.restorable);
-      if (cut.kept) {
-        if (!cut.restorable || !restore.has(id)) throw new ExportFailed("a cut was kept that no restore named");
-        restored.push({ id, at, start: cut.outStart, end: cut.outEnd, rule: cut.rule, kind: cut.kind });
-      } else cuts.push({ id, at, start: cut.outStart, end: cut.outEnd, rule: cut.rule, kind: cut.kind, restorable: cut.restorable, shape: cut.shape });
-    }
-    return result.text;
-  };
-  // Every string, keys in sorted order (the canonical order the body is written in), each scrubbed once. `context` is the
-  // call's whose output the value is (ruling LVI): every string inside it is cut with it.
-  const walk = async (value: unknown, at: string, context?: CallContext): Promise<unknown> =>
-    typeof value === "string" ? cutString(value, at, context) : each(value, at, (item, here) => walk(item, here, context));
-  // An array's items or an object's fields, each walked by `child` with its key; anything else as walk takes it.
-  const each = async (value: unknown, at: string, child: (item: unknown, at: string, key: string) => Promise<unknown>): Promise<unknown> => {
-    if (Array.isArray(value)) {
-      const out: unknown[] = [];
-      for (const [index, item] of value.entries()) out.push(await child(item, `${at}/${index}`, String(index)));
-      return out;
-    }
-    if (value !== null && typeof value === "object") {
-      const out: Record<string, unknown> = {};
-      for (const key of Object.keys(value).sort()) out[key] = await child((value as Record<string, unknown>)[key], `${at}/${token(key)}`, key);
-      return out;
-    }
-    return typeof value === "string" ? walk(value, at) : value;
-  };
-  // A row whose fields hold a call's output (a result's preview and summary, an approval outcome's text: share-context.ts
-  // rowOutput): those fields cut with the call's context, its other fields without. The pointers are the same either way.
-  const contexts = input.contexts ?? new Map<string, CallContext>();
-  const walkRow = (row: unknown, at: string): Promise<unknown> => {
-    const output = rowOutput(row, contexts);
-    return output === undefined ? walk(row, at) : each(row, at, (item, here, key) => walk(item, here, (output.fields as readonly string[]).includes(key) ? output.context : undefined));
-  };
-  // A workflow's call (graph `effects[i]`): its output cut with its own tool's and input's context, the rest without.
-  const walkEffect = (effect: unknown, at: string): Promise<unknown> => {
-    const context = effectContext(effect);
-    return context === undefined ? walk(effect, at) : each(effect, at, (item, here, key) => walk(item, here, key === "output" ? context : undefined));
-  };
-  // The run's title is its first message flattened onto one line (runs-over-store.ts prepareLaunch): it is cut as such,
-  // so a transcript's env command and its output, one line there, is still a dump (secret-cut.ts ScrubOptions.flattened).
-  const walkPart = (key: string, value: unknown, at: string): Promise<unknown> =>
-    key === "run" ? each(value, at, (item, here, field) => (field === "title" && typeof item === "string" ? cutString(item, here, { flattened: true }) : walk(item, here)))
-      : key === "rows" ? each(value, at, walkRow)
-      : key === "graph" ? each(value, at, (item, here, field) => (field === "effects" ? each(item, here, walkEffect) : walk(item, here)))
-      : walk(value, at);
-  // A file's content is cut knowing its path (a .env* file or one under ~/.ssh is dropped whole); then its bytes and digest
-  // are the carried text's. The caps hold for those bytes, as a share host checks them: a cut can make a file longer than it
-  // was read (a marker longer than the value), so one whose cut text is over the file cap, or the files' total, is left out
-  // as filesOf leaves one out, its cuts with it. Which files are carried, and so each one's index (in its cut ids), is
-  // decided with every cut in place, never with a restore: a restore can make a file shorter or longer, and if it moved a
-  // file in or out, a cut id the owner picked would name another file's value. A restore that then puts a carried file
-  // over a cap is refused. Files are cut first so their omissions are cut with the rest of `omitted`; their records still
-  // follow every other part's, in the order the body is written in.
-  const cutFile = async (file: { path: string; source: string; content: string }, index: number, restoring: boolean) => {
-    const before = { cuts: cuts.length, restored: restored.length, seen: new Set(seen.keys()) };
-    const path = await cutString(file.path, `/files/${index}/path`, undefined, restoring);
-    const content = await cutString(file.content, `/files/${index}/content`, { path: file.source }, restoring);
-    const undo = () => {
-      cuts.splice(before.cuts);
-      restored.splice(before.restored);
-      for (const id of [...seen.keys()]) if (!before.seen.has(id)) seen.delete(id);
+
+    const cuts: CutRecord[] = [];
+    const restored: RestoredRecord[] = [];
+    const seen = new Map<string, boolean>(); // every cut's id: whether it is restorable
+    // `restoring` false: every cut stays cut, whatever the restore names (the files' choice, below).
+    const cutString = async (text: string, at: string, context?: CutContext, restoring = true): Promise<string> => {
+      // keep() is asked of restorable cuts alone, in the order of the string's cuts; a rule's cuts are all of one kind, so
+      // counting a rule's cuts here gives the ordinals the records below are named by.
+      const asked = new Map<string, number>();
+      const keep = (cut: Readonly<Cut>): boolean => {
+        const ordinal = asked.get(cut.rule) ?? 0;
+        asked.set(cut.rule, ordinal + 1);
+        return restoring && restore.has(cutId(input.runId, at, cut.rule, ordinal));
+      };
+      let result: ScrubResult;
+      try {
+        const said = outside?.get(at);
+        const heldHere = said === undefined ? held : [...input.held, ...(await saidOutside(said, more))];
+        result = await cutPass(text, { mode: "cut", held: heldHere, keep, ...(context?.path !== undefined ? { path: context.path } : {}), ...(context?.command !== undefined ? { command: context.command, commandFacts: factsOf(context, context.command) } : {}), ...(context?.flattened ? { flattened: true } : {}) });
+      } catch {
+        throw new ExportFailed("a scrub threw");
+      }
+      if (!result.ok) throw new ExportFailed("a scrub failed");
+      // The dumps the scrubber found, whatever kind names the cut each falls in: a held value printed in a listing names
+      // its cut held (ruling C), and its other assignments are still dumped values to hold.
+      const { dumps } = result;
+      if (dumps.length) {
+        dumped.push(...dumps.map((span) => text.slice(span.start, span.end)));
+        // The string's text between its dumps (in order and apart), each piece on its own.
+        const pieces: string[] = [];
+        let from = 0;
+        for (const span of dumps) {
+          pieces.push(text.slice(from, span.start));
+          from = span.end;
+        }
+        outsides.set(at, [...pieces, text.slice(from)]);
+      }
+      const ordinals = new Map<string, number>();
+      for (const cut of result.cuts) {
+        const ordinal = ordinals.get(cut.rule) ?? 0;
+        ordinals.set(cut.rule, ordinal + 1);
+        const id = cutId(input.runId, at, cut.rule, ordinal);
+        if (cut.outStart === undefined || cut.outEnd === undefined) throw new ExportFailed("a cut has no span in its output");
+        seen.set(id, cut.restorable);
+        if (cut.kept) {
+          if (!cut.restorable || !restore.has(id)) throw new ExportFailed("a cut was kept that no restore named");
+          restored.push({ id, at, start: cut.outStart, end: cut.outEnd, rule: cut.rule, kind: cut.kind });
+        } else cuts.push({ id, at, start: cut.outStart, end: cut.outEnd, rule: cut.rule, kind: cut.kind, restorable: cut.restorable, shape: cut.shape });
+      }
+      return result.text;
     };
-    return { path, content, bytes: Buffer.byteLength(content), undo };
-  };
-  const files: Record<string, unknown>[] = [];
-  const fileOf = (cut: { path: string; content: string; bytes: number }) => ({ path: cut.path, bytes: cut.bytes, sha256: packageSha256([{ path: cut.path, encoding: "utf8", content: cut.content }]), encoding: "utf8", content: cut.content });
-  const chosen: { path: string; source: string; content: string }[] = [];
-  let total = 0;
-  for (const file of carried) {
-    const cut = await cutFile(file, chosen.length, false);
-    const over = cut.bytes > caps.fileBytes ? "too_large" : total + cut.bytes > caps.filesBytes ? "over_total" : undefined;
-    if (over || restore.size) cut.undo();
-    if (over) {
-      omitted.push({ what: "file", path: file.path, why: over });
-      continue;
-    }
-    total += cut.bytes;
-    chosen.push(file);
-    if (!restore.size) files.push(fileOf(cut));
-  }
-  if (restore.size) {
-    total = 0;
-    for (const [index, file] of chosen.entries()) {
-      const cut = await cutFile(file, index, true);
+    // Every string, keys in sorted order (the canonical order the body is written in), each scrubbed once. `context` is the
+    // call's whose output the value is (ruling LVI): every string inside it is cut with it.
+    const walk = async (value: unknown, at: string, context?: CallContext): Promise<unknown> =>
+      typeof value === "string" ? cutString(value, at, context) : each(value, at, (item, here) => walk(item, here, context));
+    // An array's items or an object's fields, each walked by `child` with its key; anything else as walk takes it.
+    const each = async (value: unknown, at: string, child: (item: unknown, at: string, key: string) => Promise<unknown>): Promise<unknown> => {
+      if (Array.isArray(value)) {
+        const out: unknown[] = [];
+        for (const [index, item] of value.entries()) out.push(await child(item, `${at}/${index}`, String(index)));
+        return out;
+      }
+      if (value !== null && typeof value === "object") {
+        const out: Record<string, unknown> = {};
+        for (const key of Object.keys(value).sort()) out[key] = await child((value as Record<string, unknown>)[key], `${at}/${token(key)}`, key);
+        return out;
+      }
+      return typeof value === "string" ? walk(value, at) : value;
+    };
+    // A row whose fields hold a call's output (a result's preview and summary, an approval outcome's text: share-context.ts
+    // rowOutput): those fields cut with the call's context, its other fields without. The pointers are the same either way.
+    const contexts = input.contexts ?? new Map<string, CallContext>();
+    const walkRow = (row: unknown, at: string): Promise<unknown> => {
+      const output = rowOutput(row, contexts);
+      return output === undefined ? walk(row, at) : each(row, at, (item, here, key) => walk(item, here, (output.fields as readonly string[]).includes(key) ? output.context : undefined));
+    };
+    // A workflow's call (graph `effects[i]`): its output cut with its own tool's and input's context, the rest without.
+    const walkEffect = (effect: unknown, at: string): Promise<unknown> => {
+      const context = effectContext(effect);
+      return context === undefined ? walk(effect, at) : each(effect, at, (item, here, key) => walk(item, here, key === "output" ? context : undefined));
+    };
+    // The run's title is its first message flattened onto one line (runs-over-store.ts prepareLaunch): it is cut as such,
+    // so a transcript's env command and its output, one line there, is still a dump (secret-cut.ts ScrubOptions.flattened).
+    const walkPart = (key: string, value: unknown, at: string): Promise<unknown> =>
+      key === "run" ? each(value, at, (item, here, field) => (field === "title" && typeof item === "string" ? cutString(item, here, { flattened: true }) : walk(item, here)))
+        : key === "rows" ? each(value, at, walkRow)
+        : key === "graph" ? each(value, at, (item, here, field) => (field === "effects" ? each(item, here, walkEffect) : walk(item, here)))
+        : walk(value, at);
+    // A file's content is cut knowing its path (a .env* file or one under ~/.ssh is dropped whole); then its bytes and digest
+    // are the carried text's. The caps hold for those bytes, as a share host checks them: a cut can make a file longer than it
+    // was read (a marker longer than the value), so one whose cut text is over the file cap, or the files' total, is left out
+    // as filesOf leaves one out, its cuts with it. Which files are carried, and so each one's index (in its cut ids), is
+    // decided with every cut in place, never with a restore: a restore can make a file shorter or longer, and if it moved a
+    // file in or out, a cut id the owner picked would name another file's value. A restore that then puts a carried file
+    // over a cap is refused. Files are cut first so their omissions are cut with the rest of `omitted`; their records still
+    // follow every other part's, in the order the body is written in.
+    const cutFile = async (file: { path: string; source: string; content: string }, index: number, restoring: boolean) => {
+      const before = { cuts: cuts.length, restored: restored.length, seen: new Set(seen.keys()) };
+      const path = await cutString(file.path, `/files/${index}/path`, undefined, restoring);
+      const content = await cutString(file.content, `/files/${index}/content`, { path: file.source }, restoring);
+      const undo = () => {
+        cuts.splice(before.cuts);
+        restored.splice(before.restored);
+        for (const id of [...seen.keys()]) if (!before.seen.has(id)) seen.delete(id);
+      };
+      return { path, content, bytes: Buffer.byteLength(content), undo };
+    };
+    const files: Record<string, unknown>[] = [];
+    const fileOf = (cut: { path: string; content: string; bytes: number }) => ({ path: cut.path, bytes: cut.bytes, sha256: packageSha256([{ path: cut.path, encoding: "utf8", content: cut.content }]), encoding: "utf8", content: cut.content });
+    const chosen: { path: string; source: string; content: string }[] = [];
+    let total = 0;
+    for (const file of carried) {
+      const cut = await cutFile(file, chosen.length, false);
+      const over = cut.bytes > caps.fileBytes ? "too_large" : total + cut.bytes > caps.filesBytes ? "over_total" : undefined;
+      if (over || restore.size) cut.undo();
+      if (over) {
+        omitted.push({ what: "file", path: file.path, why: over });
+        continue;
+      }
       total += cut.bytes;
-      if (cut.bytes > caps.fileBytes || total > caps.filesBytes) throw new ApiError("bad_request", `With these cuts restored, a file this run's bundle carries is over the share caps (${caps.fileBytes} bytes a file, ${caps.filesBytes} in all). Nothing was restored.`);
-      files.push(fileOf(cut));
+      chosen.push(file);
+      if (!restore.size) files.push(fileOf(cut));
     }
-  }
-  const fileCuts = cuts.splice(0);
-  const fileRestored = restored.splice(0);
-  // The omissions in their order: files by path, then the listing's and the recordings'.
-  const byPath = (a: Omitted, b: Omitted) => (a.what !== "file" || b.what !== "file" ? 0 : a.path < b.path ? -1 : a.path > b.path ? 1 : 0);
-  parts.omitted = [...omitted.filter((one) => one.what === "file").sort(byPath), ...omitted.filter((one) => one.what !== "file")];
-  const cutParts: Record<string, unknown> = {};
-  for (const key of Object.keys(parts).sort()) {
-    if (key !== "files") cutParts[key] = await walkPart(key, parts[key], `/${key}`);
-  }
-  cuts.push(...fileCuts);
-  restored.push(...fileRestored);
+    if (restore.size) {
+      total = 0;
+      for (const [index, file] of chosen.entries()) {
+        const cut = await cutFile(file, index, true);
+        total += cut.bytes;
+        if (cut.bytes > caps.fileBytes || total > caps.filesBytes) throw new ApiError("bad_request", `With these cuts restored, a file this run's bundle carries is over the share caps (${caps.fileBytes} bytes a file, ${caps.filesBytes} in all). Nothing was restored.`);
+        files.push(fileOf(cut));
+      }
+    }
+    const fileCuts = cuts.splice(0);
+    const fileRestored = restored.splice(0);
+    // The omissions in their order: files by path, then the listing's and the recordings'.
+    const byPath = (a: Omitted, b: Omitted) => (a.what !== "file" || b.what !== "file" ? 0 : a.path < b.path ? -1 : a.path > b.path ? 1 : 0);
+    parts.omitted = [...omitted.filter((one) => one.what === "file").sort(byPath), ...omitted.filter((one) => one.what !== "file")];
+    const cutParts: Record<string, unknown> = {};
+    for (const key of Object.keys(parts).sort()) {
+      if (key !== "files") cutParts[key] = await walkPart(key, parts[key], `/${key}`);
+    }
+    cuts.push(...fileCuts);
+    restored.push(...fileRestored);
+    return { cutParts, files, cuts, restored, seen, dumped, outsides };
+  };
+  let pass = await cutWith([]);
+  const more = dumpedValues(pass.dumped).filter((value) => !input.held.includes(value));
+  if (more.length) pass = await cutWith(more, pass.outsides);
+  const holding = [...input.held, ...more];
+  const { cutParts, files, cuts, restored, seen } = pass;
 
   // Every id the restore named must be a restorable cut's: the scrubber kept those, and only those.
   const refused = input.restore.filter((id) => seen.get(id) !== true);
@@ -360,7 +423,7 @@ export async function exportBundle(input: ExportInput): Promise<{ body: string; 
   const sha256 = createHash("sha256").update(stable(doc)).digest("hex");
   const body = stable({ ...doc, sha256 });
   if (Buffer.byteLength(body) > caps.documentBytes) throw new ApiError("export_too_large", `This run's bundle is over ${caps.documentBytes} bytes; nothing of it is cut short, so it does not export.`);
-  await readBack(restored.length ? stable(maskedOf(doc, restored)) : body, input.held);
+  await readBack(restored.length ? stable(maskedOf(doc, restored)) : body, holding);
   return { body, sha256 };
 }
 
@@ -386,6 +449,19 @@ function maskedOf(doc: Record<string, unknown>, restored: readonly RestoredRecor
     parent[last] = masked;
   }
   return copy;
+}
+
+/** Which of `values` a string says in `pieces` (its text between its dumps, each read on its own), found as the
+ *  read-back finds a value: the scrubber's count holding it, so a value said split by a blank, or written in an escape,
+ *  is said. A piece that holds none of them is read once. */
+async function saidOutside(pieces: readonly string[], values: readonly string[]): Promise<string[]> {
+  const heldIn = async (text: string, held: readonly string[]) => (await scrub(text, { mode: "count", held })).cuts.some((cut) => cut.kind === "held");
+  const said = new Set<string>();
+  for (const piece of pieces) {
+    if (!(await heldIn(piece, values))) continue;
+    for (const value of values) if (!said.has(value) && (await heldIn(piece, [value]))) said.add(value);
+  }
+  return values.filter((value) => said.has(value));
 }
 
 /** The bundle read back as a host reads it: the scrubber's count over its whole text, each restored value masked again

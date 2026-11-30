@@ -1,6 +1,6 @@
 // Parallel on the run's key: Extract for web_fetch, Search for web_search. Every request is paid through the injected
 // Pay at its endpoint's price, and a 401 or 403 stops both for the client's life. Nothing is retried; each ends at 60 s.
-import { type ParallelSearchMode, PARALLEL_SEARCH_MODE_USD, type Pay, PaidRefused, parallelFeeOf, unmetered } from "../fees.js";
+import { type ParallelSearchMode, PARALLEL_SEARCH_MODE_USD, type Pay, PaidRefused, parallelChargeOf, parallelFeeOf, unmetered } from "../fees.js";
 import { clip, cutAt, markdownRead, PAGE_READ_MAX_CHARS, type Read, TITLE_CAP } from "../page.js";
 import { type Failed, failed, failure, type Hit, keyWide, type Search, type SearchAsk, type Searched, searchArgs, searchFailed, snippetOf } from "../search.js";
 import { defineProvider, type ProviderRun, settingsOf, type WebClient } from "../provider.js";
@@ -55,14 +55,15 @@ const clientFields = (client: WebClient): Record<string, string> => ({
   ...(client.session ? { session_id: client.session.slice(0, SESSION_MAX) } : {}),
 });
 
-/** Parallel's extract on `apiKey`: one URL a request, each a billed extract, its full content to the most of a page
+/** Parallel's extract on `apiKey`: one URL a request, each billed as its usage says, its full content to the most of a page
  *  web_fetch reads as the page's text (markdown), its links read from it, status 200 (Parallel answers a page it could
  *  not read in `errors`, with no content), told the read's client (clientFields). */
 export function parallelExtract(apiKey: string, send: typeof fetch = fetch, pay: Pay = unmetered, settings: ParallelSettings = {}): Extract {
   // One keyed client for both tools (keyed.ts keyedClient): each request paid through `pay` at its endpoint's price
   // (fees.ts; serve's paid-calls.ts holds it to the run's cap), one with no price, or one the cap refuses, not sent
-  // (PaidRefused), a stopped call sending nothing and one that never left not billed (paidSend).
-  const client = keyedClient({ who: "Parallel", base: PARALLEL_API_URL, headers: { "x-api-key": apiKey }, feeOf: (path, body) => parallelFeeOf(`${PARALLEL_API_URL}${path}`, body), timeoutMs: PARALLEL_TIMEOUT_MS, refuseOn: [401, 403] }, send, pay);
+  // (PaidRefused), a stopped call sending nothing and one that never left not billed (paidSend). An extract is charged
+  // the URLs Parallel's usage says it billed (parallelChargeOf): none for a URL it lists in errors.
+  const client = keyedClient({ who: "Parallel", base: PARALLEL_API_URL, headers: { "x-api-key": apiKey }, feeOf: (path, body) => parallelFeeOf(`${PARALLEL_API_URL}${path}`, body), chargeOf: parallelChargeOf, timeoutMs: PARALLEL_TIMEOUT_MS, refuseOn: [401, 403] }, send, pay);
   const post: Extract["post"] = async (url, body, signal) => {
     // It carries the key: a URL not below Parallel's API is never sent, as a request with no price here.
     if (!url.startsWith(`${PARALLEL_API_URL}/`)) throw new PaidRefused(`Parallel's ${URL.parse(url)?.pathname ?? url} was not sent: it has no price here`);

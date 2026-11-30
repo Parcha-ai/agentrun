@@ -73,7 +73,7 @@ export const API_ONLY_ROUTES: ReadonlySet<string> = new Set([
   "sendMessage", "stopRun", "cancelRun", "raiseRunCap", "gradeRun",
   "listRunFiles", "readRunFile", "getRunExport",
   "createFile", "listFiles", "getFile", "uploadFile", "deleteFile",
-  "getCapabilities", "getHealth", "getUsage", "getCapacity", "listMcpServerNames", "getPrices",
+  "getCapabilities", "getCaller", "getHealth", "getUsage", "getCapacity", "listMcpServerNames", "getPrices",
   "importTemplate", "applyTemplate", "getAgent", "listRevisions", "setCurrent", "archiveAgent", "unarchiveAgent",
   "saveComposioServer", "deleteMcpServer", "releaseTriggerFiring",
   "listComposioToolkits", "listComposioTools",
@@ -228,8 +228,8 @@ export const apiOnlyRefusal = (raw: string): string => `this server serves the r
 
 /** The operations a scoped request (the AgentRun-Workspace header, workspace-scope.ts) is served: its own agents, runs,
  *  imported template packages, uploaded files, the triggers on its own agents and its own MCP servers, its agents' Archil
- *  disks and the runs of its own computers going now, the computers this server offers (never the operator's paired
- *  ones), the marketplace's list (its `here` naming only a package the workspace sees), its own suggested agents (with
+ *  disks and the runs of its own computers going now, four reads of what its agents learned (below), the computers this
+ *  server offers (never the operator's paired ones), the marketplace's list (its `here` naming only a package the workspace sees), its own suggested agents (with
  *  GitHub read as not connected: the server's App is the operator's), and the server's description. Every other is
  *  refused with 403 not_scoped, whatever API_ONLY_ROUTES serves an unscoped request. listAgents, createAgent,
  *  updateDefinition, getTemplate, listTemplates, deleteTemplate, listMarketplaceTemplates, getOpenapi, getRunGraph,
@@ -244,6 +244,19 @@ export const apiOnlyRefusal = (raw: string): string => `this server serves the r
  *  size on a disk the workspaces share. Nor is forgetSignIn: removing a secret takes the owner's console session, never a
  *  token (secret-writes.ts).
  *
+ *  What its agents learned is read through four routes, so a backend shows a workspace what its agent learned and that
+ *  a reset or a run's purge took it: the agent's view (getAgentLearning), its log (listLearningLog), a workflow draft's
+ *  file (readLearningFile) and a run's learning (getRunLearning). Each names its agent or its run first in its path, and
+ *  its handler's scope check (needAgent, needRun) reads another workspace's as missing, in the words an unknown id gets,
+ *  before it reads a learning row, which is keyed by that agent alone. A file is named inside the agent's own learning, a
+ *  workflow's workflow.json or README.md and never a path (learning-routes.ts fileOf: anything else is 400), so no name
+ *  reaches another agent's. Three of them serve the learning's own text, which an unscoped request is not served here
+ *  (API_ONLY_ROUTES): in a workspace it is the workspace's own agent's, cut as every learning read cuts it (the host's
+ *  secrets and the agent's sign-in pointers). getRunLearning is in API_ONLY_ROUTES too, which an unscoped request alone
+ *  reads; a scoped one is served by this set and nothing else. Every other learning route stays out: its writes (the
+ *  reset, a workflow's approve, retire and restore, the corrections' save, a replay's start) and its other reads (the
+ *  cost, promotions, audits, loop and corrections, a workflow's revisions and replay, a run's diff).
+ *
  *  A workspace's MCP servers are its own rows (mcp-workspace.ts): it lists, reads, saves, refreshes and deletes those
  *  alone, another workspace's name reading as an unknown one, and its agents grant its own server of a name before the
  *  shared one. Its saves are of an address at the operator's MCP origins (apiOnlyMcpSave): per_run, or headers or a
@@ -251,14 +264,15 @@ export const apiOnlyRefusal = (raw: string): string => `this server serves the r
  *  servers' names and the shared ones'. A preview is of its own server by name, or of an address at the operator's MCP
  *  origins (apiOnlyMcpPreview). */
 export const WORKSPACE_ROUTES: ReadonlySet<string> = new Set([
-  "listAllRuns", "listRuns", "getRun", "getTimeline", "listRunFiles", "readRunFile", "getRunExport",
+  "getCaller", "listAllRuns", "listRuns", "getRun", "getTimeline", "listRunFiles", "readRunFile", "getRunExport",
   "listAgents", "getAgent", "listRevisions", "createAgent", "updateDefinition", "setCurrent",
   "archiveAgent", "unarchiveAgent", "deleteAgent",
   "getAgentArchil", "deleteAgentArchil", "listComputers", "listRunningComputers",
   "getAgentPackage", "getRevisionSkills", "validateWorkflow", "listHomeFiles", "readHomeFile", "deleteHomeFile",
+  "getAgentLearning", "listLearningLog", "readLearningFile", "getRunLearning",
   "importTemplate", "applyTemplate", "getTemplate", "listTemplates", "deleteTemplate", "listMarketplaceTemplates",
   "createRun", "sendMessage", "stopRun", "cancelRun",
-  "deleteRun", "raiseRunCap", "getRunGraph", "getRunTrace", "pauseRun", "resumeRun", "archiveRun", "unarchiveRun", "gradeRun", "startRun",
+  "deleteRun", "raiseRunCap", "getRunGraph", "getRunTrace", "getRunUsage", "pauseRun", "resumeRun", "archiveRun", "unarchiveRun", "gradeRun", "startRun",
   "createFile", "listFiles", "getFile", "uploadFile", "deleteFile",
   "listMcpServerNames", "listMcpServers", "getMcpServer", "previewMcpServer", "saveMcpServer", "saveComposioServer", "refreshMcpServer", "deleteMcpServer",
   "listTriggers", "getTrigger", "listTriggerFirings", "createTrigger", "updateTrigger", "deleteTrigger", "fireTrigger",

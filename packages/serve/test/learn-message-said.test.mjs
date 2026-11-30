@@ -4,12 +4,14 @@
 // person's short lines, never the host's text, and the agent's next run is told each under # Learned. A message with no
 // `said` keeps its whole `content`, as before. A `said` that is not a string, is empty after trimming, or is past 4,000
 // characters is refused, 422 input_invalid on the field `said`, and nothing is written. GET /capabilities says the server
-// takes it: features.messages.said.
+// takes it: features.messages.said. A host that cannot send `said` sends `learn: false` instead: learning keeps nothing of
+// that message (no corrections.md line, no follow-up in a compile's traces), the model still gets `content`; `learn: false`
+// with `said` is refused, 422 input_invalid not_allowed at `learn`. GET /capabilities: features.messages.learn.
 import assert from "node:assert/strict";
 import { existsSync } from "node:fs";
 import { test } from "node:test";
 import { fakeAnthropic } from "@parcha/agentrun-harness-claude/testing";
-import { ended, LEARN, learner, learningAt, made, started } from "./learn-support.mjs";
+import { ended, LEARN, learner, learningAt, made, runnerKnowsLearn, started } from "./learn-support.mjs";
 import { serve, withEnv } from "./support.mjs";
 
 const MODEL = "claude-haiku-5-5";
@@ -27,7 +29,8 @@ const userTexts = ({ body }) => (body.messages ?? []).filter((m) => m.role === "
 const SKIP = { timeout: 300_000, skip: !existsSync("/usr/bin/setpriv") && "no setpriv here" };
 
 /** An agent that learns on claude-agent behind a fake Anthropic (compile_after 3: no round here compiles, each
- *  follow-up's round is a correction alone), its first run ended. */
+ *  follow-up's round is a correction alone), the runner beside its server at LEARN_FLOOR (runnerKnowsLearn), its first
+ *  run ended. */
 async function learning(t) {
   const requests = [];
   const fake = await fakeAnthropic({
@@ -40,6 +43,7 @@ async function learning(t) {
   t.after(() => fake.close());
   withEnv(t, { ANTHROPIC_API_KEY: "fake-test-key", ANTHROPIC_BASE_URL: fake.url, AGENT_MODEL: `anthropic/${MODEL}` }, ["AGENT_MODEL_BASE_URL", "AGENT_MODEL_STRONG"]);
   const { api, store } = await serve(t, { learning: "on", faux: undefined });
+  await runnerKnowsLearn(store);
   await made(api, learner("walk", { harness: "claude-agent", model: `anthropic/${MODEL}`, learning: { compile_after: 3 } }));
   const runId = await started(api, "walk", ASK);
   await ended(api, runId);
@@ -104,7 +108,7 @@ test("a follow-up with no said: its whole content is the correction, as before",
 test("the server says it takes said (features.messages.said); a said that is not a string, empty after trimming or past 4,000 characters is refused, 422 input_invalid on said, nothing written; one of 4,000 that content does not hold is taken", { timeout: 120_000 }, async (t) => {
   const { api, store } = await serve(t, { learning: "on", faux: LEARN });
   const caps = (await api("GET", "/capabilities")).body;
-  assert.deepEqual(caps.features.messages, { steer: true, answer: true, follow_up: true, steer_workflow_runs: false, said: true }, JSON.stringify(caps.features.messages));
+  assert.deepEqual(caps.features.messages, { steer: true, answer: true, follow_up: true, steer_workflow_runs: false, said: true, learn: true }, JSON.stringify(caps.features.messages));
   await made(api, learner("refused"));
   const runId = await started(api, "refused", "Classify Acme Diner.");
   await ended(api, runId);
@@ -130,4 +134,73 @@ test("the server says it takes said (features.messages.said); a said that is not
   assert.equal(over.status, 422, JSON.stringify(over.body).slice(0, 300));
   assert.deepEqual(over.body.error?.fields?.map((issue) => [issue.field, issue.reason]), [["said", "too_long"]], JSON.stringify(over.body).slice(0, 300));
   assert.equal(await steers(), before + 2, "the 4,001-code-point message was not written");
+});
+
+// A host that wraps the person's words in its own text but cannot send `said` (their words are past 4,000 characters, or
+// it cannot tell them apart) sends `learn: false`: learning keeps nothing of that message. With no mark, its whole content
+// would be the correction line: ~8 KB of host text here, inside the 8 KB cap alone, so the newest-line-wins rule would drop
+// the person's earlier correction to make room for it.
+const longWords = (size) => `${SECOND} ${"lorem ".repeat(2_000)}`.slice(0, size);
+
+test("a ~8 KB follow-up sent with learn: false (the person's words past said's 4,000): corrections.md keeps the person's earlier line, byte for byte, and no host text; the model got the content whole", SKIP, async (t) => {
+  const { api, store, runId, requests } = await learning(t);
+  const first = await api("POST", `/runs/${runId}/messages`, { content: host(FIRST), said: FIRST });
+  assert.equal(first.status, 202, JSON.stringify(first.body));
+  await ended(api, runId);
+  assert.equal((await learningAt(store, "walk")).text("corrections.md"), line(FIRST));
+  // Sized so its line fits the 8 KB cap alone but not beside the person's first line: kept, it would drop that line.
+  const room = 8_192 - Buffer.byteLength(line(FIRST));
+  let size = 4_500;
+  while (Buffer.byteLength(line(host(longWords(size)))) <= room) size += 1;
+  const content = host(longWords(size));
+  assert.ok(size > 4_000 && Buffer.byteLength(line(content)) <= 8_192, `past said's 4,000 (${size}), inside the cap alone (${Buffer.byteLength(line(content))})`);
+  const sent = await api("POST", `/runs/${runId}/messages`, { content, learn: false });
+  assert.equal(sent.status, 202, JSON.stringify(sent.body).slice(0, 300));
+  await ended(api, runId);
+  const kept = (await learningAt(store, "walk")).text("corrections.md");
+  t.diagnostic(`corrections.md ${Buffer.byteLength(kept)} bytes, first line kept: ${kept.includes(FIRST)}, host text: ${kept.includes("Previous report")}`);
+  assert.equal(kept, line(FIRST), "the person's earlier line alone, byte for byte");
+  assert.ok(requests.some((request) => userTexts(request).some((text) => text.includes(content))), "the model got the message's content whole");
+});
+
+test("a short follow-up sent with learn: false: nothing of it is kept, the model got its content, and a later one with said is kept as before", SKIP, async (t) => {
+  const { api, store, runId, requests } = await learning(t);
+  const content = host(FIRST);
+  const sent = await api("POST", `/runs/${runId}/messages`, { content, learn: false });
+  assert.equal(sent.status, 202, JSON.stringify(sent.body).slice(0, 300));
+  await ended(api, runId);
+  assert.ok(requests.some((request) => userTexts(request).some((text) => text.includes(content))), "the model got the message's content whole");
+  assert.ok(!(await learningAt(store, "walk")).text("corrections.md")?.includes(FIRST), "nothing of the marked message is kept");
+  const next = await api("POST", `/runs/${runId}/messages`, { content: host(SECOND), said: SECOND, learn: true });
+  assert.equal(next.status, 202, JSON.stringify(next.body).slice(0, 300));
+  await ended(api, runId);
+  assert.equal((await learningAt(store, "walk")).text("corrections.md"), line(SECOND), "the later message's said alone");
+});
+
+test("learn: false with said is refused, 422 input_invalid not_allowed at learn, nothing written; learn that is not a boolean is wrong_type; the server says it takes learn (features.messages.learn)", { timeout: 120_000 }, async (t) => {
+  const { api, store } = await serve(t, { learning: "on", faux: LEARN });
+  await runnerKnowsLearn(store);
+  const caps = (await api("GET", "/capabilities")).body;
+  assert.equal(caps.features.messages.learn, true, JSON.stringify(caps.features.messages));
+  await made(api, learner("marked"));
+  const runId = await started(api, "marked", "Classify Acme Diner.");
+  await ended(api, runId);
+  const steers = async () => (await store.commands(runId, 0)).filter((command) => command.kind === "steer").length;
+  const before = await steers();
+  const both = await api("POST", `/runs/${runId}/messages`, { content: host(FIRST), said: FIRST, learn: false });
+  assert.equal(both.status, 422, JSON.stringify(both.body).slice(0, 300));
+  assert.equal(both.body.error?.code, "input_invalid", JSON.stringify(both.body).slice(0, 300));
+  assert.deepEqual(both.body.error?.fields?.map((issue) => [issue.field, issue.reason]), [["learn", "not_allowed"]], JSON.stringify(both.body).slice(0, 300));
+  assert.match(both.body.error.fields[0].message, /said/, "its words name said");
+  for (const learn of ["false", 0, null, []]) {
+    const sent = await api("POST", `/runs/${runId}/messages`, { content: host(FIRST), learn });
+    assert.equal(sent.status, 422, `${JSON.stringify(learn)}: ${JSON.stringify(sent.body).slice(0, 300)}`);
+    assert.deepEqual(sent.body.error?.fields?.map((issue) => [issue.field, issue.reason]), [["learn", "wrong_type"]], JSON.stringify(sent.body).slice(0, 300));
+  }
+  assert.equal(await steers(), before, "no refused message was written");
+  const taken = await api("POST", `/runs/${runId}/messages`, { content: host(FIRST), learn: false });
+  assert.equal(taken.status, 202, JSON.stringify(taken.body).slice(0, 300));
+  const rows = (await store.commands(runId, 0)).filter((command) => command.kind === "steer");
+  assert.equal(rows.length, before + 1, "the marked message was written");
+  assert.equal(rows.at(-1).body.learn, false, "its row carries the mark for the run's learning");
 });

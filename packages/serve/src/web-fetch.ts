@@ -7,7 +7,7 @@ import { defineTool, type ToolRegistration } from "@earendil-works/pi-durable";
 import { askedUrl, type FetchOptions, type FoundPage, type Page, type Part, partProblem, WEB_FETCH_DESCRIPTION, WEB_FETCH_PARAMETERS, webFetchText, type WebPage } from "@parcha/agentrun-web";
 import { fetchOptions, logReceipt, webOf } from "./web-run.js";
 import { FAUX_ENV } from "./model.js";
-import { forModel } from "./result.js";
+import { forModel, valueDetails } from "./result.js";
 import { isUnavailable, planeOf, whyUnavailable } from "./tool-plane.js";
 
 export const WEB_FETCH_TOOL = "web_fetch";
@@ -37,7 +37,8 @@ export function webFetchTool(env: NodeJS.ProcessEnv, name = WEB_FETCH_TOOL, fake
       const { url, offset, max_chars, objective } = args as { url?: unknown; offset?: number; max_chars?: number; objective?: unknown };
       const signal = context?.abortSignal ? { signal: context.abortSignal } : {};
       const page = fake ? await fake(url, { offset, maxChars: max_chars, ...signal }) : await fetchFor(env, url, { ...(await fetchOptions(env, FAUX_ENV)), offset, maxChars: max_chars, ...(typeof objective === "string" ? { objective } : {}), ...signal });
-      return forModel(webFetchText(page, name), { details: page });
+      // The model reads the text; a script's nested call reads the page itself (TOOL_VALUE, hostToolOf).
+      return forModel(webFetchText(page, name), { details: valueDetails(page) });
     },
   });
 }

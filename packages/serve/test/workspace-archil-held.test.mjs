@@ -1,6 +1,7 @@
 // A folder another client holds (a computer's mount of it takes Archil's write delegation; an exec checks it out) past
 // the workspace's wait: the failure says so, in its message and in the path-free words a tool's answer carries, and not
-// that the disk is full or read-only.
+// that the disk is full or read-only. Archil's own message names the disk's keys: it goes to the runner log, and the
+// message keeps only its status and code. Any other refusal is said in serve's words (provider-error-words.ts).
 
 import assert from "node:assert/strict";
 import { test } from "node:test";
@@ -13,14 +14,16 @@ const ROOT = "agents/acme-0123456789abcdef/runs/r1/work";
 const QUEUE_MS = 150;
 const HELD = /held by another client \(a computer's mount of it, or a command running in it\)/;
 
-/** A workspace over a disk whose run folder a computer's mount holds, the file "a.txt" written before it took hold. */
+/** A workspace over a disk whose run folder a computer's mount holds, the file "a.txt" written before it took hold; the
+ *  runner log lines it writes in `lines`. */
 async function held() {
   const disk = new FakeArchilDisk();
-  const workspace = archilWorkspace(disk, ROOT, { queueMs: QUEUE_MS });
+  const lines = [];
+  const workspace = archilWorkspace(disk, ROOT, { queueMs: QUEUE_MS, tell: { runId: "r1", log: (line) => void lines.push(line) } });
   await workspace.write("a.txt", "before");
   await workspace.mkdir("kept");
   const release = disk.delegate(ROOT);
-  return { disk, workspace, release };
+  return { disk, workspace, release, lines };
 }
 
 const rejectsHeld = async (call, what) => {
@@ -30,7 +33,8 @@ const rejectsHeld = async (call, what) => {
   assert.equal(error.code, "UNAVAILABLE", `${what}: ${error.message}`);
   assert.ok(Date.now() - started >= QUEUE_MS, `${what} waited the queue out first`);
   assert.match(error.message, HELD, what);
-  assert.match(error.message, /OperationAborted/, `${what} keeps Archil's own words in the message`);
+  assert.match(error.message, /OperationAborted/, `${what} keeps Archil's code in the message`);
+  assert.doesNotMatch(error.message, /acme|write delegation|checked out/, `${what}: Archil's own message, which names the disk's keys, is not in the message`);
   const words = workspaceErrorWords(error);
   assert.match(words, /^UNAVAILABLE: /, what);
   assert.match(words, HELD, what);
@@ -41,11 +45,14 @@ const rejectsHeld = async (call, what) => {
 };
 
 test("a write, an append, a mkdir and a remove past the wait for a held folder fail UNAVAILABLE in the hold's words", async () => {
-  const { workspace } = await held();
+  const { workspace, lines } = await held();
   await rejectsHeld(() => workspace.write("b.txt", "x"), "write");
   await rejectsHeld(() => workspace.append("a.txt", "more"), "append");
   await rejectsHeld(() => workspace.mkdir("new"), "mkdir");
   await rejectsHeld(() => workspace.remove("a.txt"), "remove");
+  const said = lines.filter((line) => line.startsWith("run r1 files: held: "));
+  assert.equal(said.length, 4, `one runner log line per hold, Archil's own message on it: ${JSON.stringify(lines)}`);
+  for (const line of said) assert.match(line, /write delegation/, line);
 });
 
 test("a multi-chunk append that meets a hold keeps the hold's words beside what landed", async () => {
@@ -61,7 +68,10 @@ test("once the hold is let go within the wait, the write lands", async () => {
   assert.equal(new TextDecoder().decode(await workspace.read("b.txt")), "after");
 });
 
-test("web_save into a held folder answers the hold's words, not a full or read-only disk", async () => {
+// A run never hands web_save this Workspace while its computer mounts the folder: it writes through the computer then
+// (runner-mode2-host-writes-mount.test.mjs). This pins the words a write gets if it ever reaches the disk's file API
+// under a mount's hold all the same.
+test("web_save that reaches the disk's file API while a mount holds the folder answers the hold's words, not a full or read-only disk", async () => {
   const { workspace } = await held();
   const net = {
     lookup: async () => ["93.184.216.34"],
@@ -87,7 +97,7 @@ test("a write or an append to a link an exec made is refused in the way at once,
     assert.equal(error.name, "WorkspaceError", `${what}: ${error}`);
     assert.equal(error.code, "EXISTS", `${what}: ${error.message}`);
     assert.match(error.message, /symbolic link/, what);
-    assert.match(error.message, /blocks the path/, `${what} keeps Archil's own words`);
+    assert.doesNotMatch(error.message, /blocks the path/, `${what}: serve's words alone, never Archil's own`);
     const words = workspaceErrorWords(error);
     assert.doesNotMatch(words, /held by another client/, what);
     assert.match(words, /symbolic link/, what);
@@ -106,9 +116,10 @@ test("a recursive remove of a held folder, whose bulk delete lists each file ref
   assert.equal(error.path, "tree");
 });
 
-test("a bulk delete's refusal that is no hold keeps its own words", async () => {
+test("a bulk delete's refusal that is no hold is said in serve's words for its class, Archil's own on the runner log", async () => {
   const disk = new FakeArchilDisk();
-  const workspace = archilWorkspace(disk, ROOT, { queueMs: QUEUE_MS });
+  const lines = [];
+  const workspace = archilWorkspace(disk, ROOT, { queueMs: QUEUE_MS, tell: { runId: "r1", log: (line) => void lines.push(line) } });
   await workspace.write("tree/one.txt", "1");
   const deleteObject = disk.deleteObject.bind(disk);
   disk.deleteObject = async (key) => {
@@ -117,8 +128,12 @@ test("a bulk delete's refusal that is no hold keeps its own words", async () => 
   };
   const error = await workspace.remove("tree", { recursive: true }).then(() => assert.fail("removed"), (e) => e);
   assert.equal(error.code, "UNAVAILABLE", error.message);
-  assert.match(error.message, /AccessDenied/);
+  assert.match(error.message, /Archil refused its key\. Check the Archil key in Settings\.$/, error.message);
+  assert.doesNotMatch(error.message, /AccessDenied|not yours/);
   assert.doesNotMatch(workspaceErrorWords(error), /held by another client/);
+  const said = lines.filter((line) => line.includes("AccessDenied"));
+  assert.equal(said.length, 1, JSON.stringify(lines));
+  assert.ok(said[0].startsWith("run r1 files: key: "), said[0]);
 });
 
 test("a remove of a link in a held folder waits for the hold as any remove does: it lands once the hold is let go, and past the wait it fails in the hold's words", async () => {

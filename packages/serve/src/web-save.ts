@@ -168,9 +168,10 @@ export async function webSave(args: unknown, work: Workspace, options: SaveOptio
     const typed = typeFor(file.bytes, file.contentType, at);
     if ("refused" in typed) return { ok: false, url: final, path: at, refused: clip(typed.refused, WORDS_MAX_CHARS) };
     try {
-      // Again with the write: a file made at the path while the download ran is kept, not replaced. Where the Workspace
-      // has writeNew (local, attached) so is one made after this check; where it doesn't (an Archil run disk) web_save
-      // keeps its check then a write, follow-up Parcha-ai/agentrun#3777.
+      // Again with the write: a file made at the path while the download ran is kept, not replaced, and of this run's
+      // saves of one path at once one saves and the rest are held (saveOnce takes them one at a time). Where the
+      // Workspace has writeNew (local, attached, an Archil run disk) a file another writer makes after this check is kept
+      // too; where it doesn't, web_save keeps its check then a write.
       const saved = await saveOnce(work, at, file.bytes, { checkThenWrite: true });
       if ("held" in saved) return { ...heldWords(saved.held), url: final };
     } catch (error) {

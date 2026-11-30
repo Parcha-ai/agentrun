@@ -332,12 +332,14 @@ async function keptAndApplied<T>(
  *  read here. The store's delete is of the row read here alone: one an import of the id replaced since (another
  *  process's, on a shared store) stands, kept, and a workspace's delete that lost to it is 404. In this process the
  *  delete holds the package's name in its workspace (TemplateNames) from its first read to the registry's change, so an
- *  import here keeps its row and serves its package wholly before or after it. */
-export async function deleteTemplate(deps: Pick<TemplateImportDeps, "registry" | "store">, id: string): Promise<void> {
-  await templateNames(deps.registry).hold(id, () => deleted(deps, id));
+ *  import here keeps its row and serves its package wholly before or after it. With `sha`, the delete takes the package
+ *  of that sha256 alone: another stored under the id (here or on a shared store) is 412 and stays, so a caller deleting
+ *  its own upload never removes a newer one. */
+export async function deleteTemplate(deps: Pick<TemplateImportDeps, "registry" | "store">, id: string, sha?: string): Promise<void> {
+  await templateNames(deps.registry).hold(id, () => deleted(deps, id, sha));
 }
 
-async function deleted(deps: Pick<TemplateImportDeps, "registry" | "store">, id: string): Promise<void> {
+async function deleted(deps: Pick<TemplateImportDeps, "registry" | "store">, id: string, sha?: string): Promise<void> {
   const pkg = deps.registry.get(id);
   if (!pkg) throw new ApiError("not_found", `no template ${id}: GET /v2/templates lists them`);
   if (pkg.origin === null) throw new ApiError("forbidden", `${id} ships with this server, so it can't be removed.`);
@@ -345,7 +347,14 @@ async function deleted(deps: Pick<TemplateImportDeps, "registry" | "store">, id:
   // The row as read here: the store's delete takes it only while it is still this one, so an import of the id that
   // replaced it since (and puts its package in the registry after) is kept in both.
   const row = await deps.store.importedTemplates.stamp(id, workspace);
+  const other = (stored: string) => new ApiError("precondition_failed", `The template stored under ${id} is not the package of sha ${sha} (another was stored since, sha ${stored}): nothing was removed.`);
+  // The store's row is the package under the id (unscoped, the registry's when the store keeps none; a workspace's
+  // without one is 404, below). One stored over it between this read and the delete fails the delete: 412 too.
+  const stored = row ? row.sha : workspace === undefined ? pkg.origin.sha : undefined;
+  if (sha !== undefined && stored !== undefined && stored !== sha) throw other(stored);
   const removed = row !== undefined && (await deps.store.importedTemplates.remove(id, workspace, row));
+  const since = sha !== undefined && row !== undefined && !removed ? await deps.store.importedTemplates.stamp(id, workspace) : undefined;
+  if (since !== undefined) throw other(since.sha);
   if (workspace !== undefined && !removed) throw new ApiError("not_found", `no template ${id}: GET /v2/templates lists them`);
   if (deps.registry.get(id) === pkg) deps.registry.remove(id);
 }

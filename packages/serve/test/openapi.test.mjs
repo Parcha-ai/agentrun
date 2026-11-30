@@ -774,6 +774,29 @@ test("the not-metered counts are this server's own fields: TimelineUsage.not_met
   assert.equal(doc.components.schemas.UsageLine.properties.unpriced_runs?.type, "integer");
 });
 
+test("a run billed in credits is in the document as credits/1, for a host that bills that way: optional on Cost and the run's usage, beside a `credits` reason, and a dollar answer meets it as before", async (t) => {
+  const { baseUrl } = await serve(t);
+  const doc = await (await fetch(`${baseUrl}/openapi.json`)).json();
+  const cost = doc.components.schemas.Cost;
+  const usage = doc.paths["/runs/{run_id}/usage"].get.responses["200"].content["application/json"].schema;
+  for (const field of ["credits_charged", "credits_held"]) {
+    for (const [name, schema] of [["Cost", cost], ["usage", usage]]) {
+      assert.deepEqual([schema.properties[field]?.type, schema.properties[field]?.minimum, schema.properties[field]?.["x-agentrun-serve"]], ["integer", 0, "credits/1"], `${name}.${field}`);
+      assert.ok(!schema.required.includes(field), `${name}.${field} is optional`);
+    }
+    assert.ok(doc.info["x-agentrun-serve"].fields.includes(`Cost.${field}`), `info lists Cost.${field}`);
+  }
+  assert.deepEqual(usage.properties.charge_state.enum, ["held", "settled", "released", null]);
+  assert.ok(!usage.required.includes("charge_state"));
+  assert.deepEqual(usage.properties.reason.enum, ["running", "not_booked", "credits", null]);
+  const credit = { usd: null, basis: "charge", charge_state: "held", cap_usd: null, credits_charged: 43, credits_held: 3 };
+  const dollar = { usd: 0.25, basis: "charge", charge_state: "settled", cap_usd: 1 };
+  for (const answer of [credit, dollar]) assert.deepEqual(schemaProblems(doc, { $ref: "#/components/schemas/Cost" }, answer), [], JSON.stringify(answer));
+  assert.notDeepEqual(schemaProblems(doc, { $ref: "#/components/schemas/Cost" }, { ...credit, credits_held: -1 }), [], "a negative figure is refused");
+  const unbooked = { run_id: "01a00000-0000-7000-8000-000000000000", ended_at: "2026-01-01T00:00:00.000Z", currency: "USD", total: null, lines: null, browser_sessions: null, computer_intervals: null, infra_usd: null, reason: "not_booked" };
+  for (const answer of [unbooked, { ...unbooked, reason: "credits", credits_charged: 43, credits_held: 3, charge_state: "held" }]) assert.deepEqual(schemaProblems(doc, usage, answer), [], JSON.stringify(answer));
+});
+
 test("what /usage and an agentic run's pause answer is in the document: the report's unpriced_runs, and 501 on pause and resume", async (t) => {
   const { api, baseUrl } = await serve(t);
   const doc = await (await fetch(`${baseUrl}/openapi.json`)).json();

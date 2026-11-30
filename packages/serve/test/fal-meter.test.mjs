@@ -59,8 +59,12 @@ const reply = (args, { status = "completed", result, replayed = false } = {}) =>
 
 /** A fake fal server, a gateway pinned to it and the run's ledger. `capUsd`: the run's cap (null: none). `entry`:
  *  what the pin holds of the server beside its URL and tools. `run`: what a job answers. `pricing`: what get_pricing
- *  answers (a function of its arguments), by default PRICES. `gate`: the fake's own (a transport failure). */
-async function setup(t, { capUsd = 1, entry = { meter: "fal" }, run, pricing, gate, media, now = () => T0, url, ledger = true } = {}) {
+ *  answers (a function of its arguments), by default PRICES. `gate`: the fake's own (a transport failure). `ends`: what
+ *  wait_for_jobs and get_submission answer (a function of their arguments and the tool), by default no job.
+ *  `settleRefusals`: how many of the first settles of each step the ledger refuses (its write failed), the later ones
+ *  booked. `turnWriteFailures`: how many of the ledger's first writes of a settled step (its runner.turn) its store
+ *  refuses, inside the run's own ledger, the later ones written. */
+async function setup(t, { capUsd = 1, entry = { meter: "fal" }, run, pricing, gate, media, now = () => T0, url, ledger = true, ends, settleRefusals = 0, turnWriteFailures = 0 } = {}) {
   const fake = await startFakeMcp({ token: TOKEN, ...(gate ? { gate } : {}) });
   t.after(() => fake.close());
   const asked = { pricing: [], jobs: [], media: [], reads: [] };
@@ -77,17 +81,43 @@ async function setup(t, { capUsd = 1, entry = { meter: "fal" }, run, pricing, ga
   for (const tool of ["run_model", "submit_job", "submit_jobs", "get_model_schema"]) {
     fake.tools[tool] = { description: tool, input: { type: "object", properties: {} }, run: (args) => (asked.jobs.push({ tool, args }), run ? run(args, tool) : reply(args)) };
   }
+  for (const tool of ["wait_for_jobs", "get_submission"]) {
+    fake.tools[tool] = { description: tool, input: { type: "object", properties: {} }, run: (args) => (ends ? ends(args, tool) : { content: [{ type: "text", text: JSON.stringify({ status: "resolved", all_terminal: true, jobs: [] }) }] }) };
+  }
   const work = await mkdtemp(join(tmpdir(), "fal-meter-"));
   t.after(() => rm(work, { recursive: true, force: true }));
   const store = memorySessionStore();
-  const tools = await cap.runCap({ sessions: store, capUsd: () => capUsd ?? undefined, now: () => T0, modelOf: () => undefined }).tools(await store.open(cap.TOOL_SESSION));
+  const inner = await store.open(cap.TOOL_SESSION);
+  let turnWritesLeft = turnWriteFailures;
+  const writer = { key: inner.key, sync: () => inner.sync(), read: () => inner.read(), append: async (records) => {
+    if (turnWritesLeft > 0 && records.some((r) => r.kind === "runner.turn")) {
+      turnWritesLeft -= 1;
+      throw new Error("the store could not write the step's turn");
+    }
+    await inner.append(records);
+  } };
+  const tools = await cap.runCap({ sessions: store, capUsd: () => capUsd ?? undefined, now: () => T0, modelOf: () => undefined }).tools(writer);
   const admits = [];
-  const paid = { admit: (request) => (admits.push(request), tools.admit(request)), settle: (id, usd, options) => tools.settle(id, usd, options) };
+  // Each settle the gateway asks, by its step's id: a second for one step is never asked (the ledger refuses it anyway).
+  const settles = [];
+  const refused = new Map();
+  const paid = {
+    admit: (request) => (admits.push(request), tools.admit(request)),
+    settle: (id, usd, options) => {
+      settles.push(id);
+      const left = refused.get(id) ?? settleRefusals;
+      if (left > 0) {
+        refused.set(id, left - 1);
+        return Promise.reject(new Error("the ledger could not write the settle"));
+      }
+      return tools.settle(id, usd, options);
+    },
+  };
   const root = [];
   const pinned = url ?? fake.url;
   const gateway = mcpGateway({
     redact: keepText,
-    pin: { fal: { url: pinned, tools: ["run_model", "submit_job", "submit_jobs", "get_model_schema"].map((name) => ({ name, inputSchema: { type: "object" } })), ...entry } },
+    pin: { fal: { url: pinned, tools: ["run_model", "submit_job", "submit_jobs", "get_model_schema", "wait_for_jobs", "get_submission"].map((name) => ({ name, inputSchema: { type: "object" } })), ...entry } },
     credentials: { fal: { url: pinned, headers: { authorization: `Bearer ${TOKEN}` } } },
     work: () => work,
     commit: () => async (change) => change({ appendEntry: async (_conversation, value) => void root.push(value) }),
@@ -111,7 +141,10 @@ async function setup(t, { capUsd = 1, entry = { meter: "fal" }, run, pricing, ga
   const records = async () => store.read(cap.TOOL_SESSION);
   const turns = async () => (await records()).filter((r) => r.kind === "runner.turn").map((r) => r.data.usd ?? null);
   const received = (tool) => fake.log.filter((one) => one.method === "tools/call" && one.tool === tool).length;
-  return { fake, call, asked, admits, root, records, turns, received, spent: () => tools.spentUsd(), cost: async () => sessionSpendOf(await records()).cost };
+  // The claim letting the run go (the spec's beforeRelease): each job a submit left running settled at its hold. A
+  // gateway with no such hook settled each submit at its reply already.
+  const settleOpen = async () => gateway.settleOpen?.();
+  return { fake, call, asked, admits, settles, root, records, turns, received, settleOpen, spent: () => tools.spentUsd(), cost: async () => sessionSpendOf(await records()).cost };
 }
 const textOf = (result) => result.content.map((block) => block.text).join("");
 
@@ -232,6 +265,8 @@ test("a video job is held at its input's duration; still processing, it is booke
   const run = await setup(t, { run: (args) => reply(args, { status: "processing" }) });
   for (const tool of ["run_model", "submit_job"]) await run.call(tool, { endpoint_id: KLING, input: { prompt: "a wave", duration: "5" } });
   assert.deepEqual(run.admits.map((one) => one.holdUsd), [0.35, 0.35], "5 s at $0.07 a second, each");
+  // The submitted job is settled by the answer that says how it ended; none came, so at the claim's release.
+  await run.settleOpen();
   assert.deepEqual(await run.turns(), [0.35, 0.35], "booked at the hold: fal's reply states no units");
 });
 
@@ -508,6 +543,7 @@ test("submit_jobs is held at the sum of its jobs; one job that can't be priced r
   ];
   await run.call("submit_jobs", { requests });
   near(run.admits[0].holdUsd, 0.03 + 0.1 + 0.7 + 0.06, "the sum of its four jobs");
+  await run.settleOpen();
   near(run.spent(), 0.89, "booked at the sum");
   assert.deepEqual(run.asked.pricing, [{ endpoint_id: "fal-ai/ideogram/v3" }, { endpoint_id: TTS }, { endpoint_id: KLING }], "each endpoint's price read once, one endpoint a call");
   assert.match(run.admits[0].basis, /^fal's price for fal-ai\/ideogram\/v3: \$0\.03 per image × 1 \(num_images\); fal's price for fal-ai\/elevenlabs\/tts\/eleven-v3: /);
@@ -521,6 +557,7 @@ test("submit_jobs books each job by its own outcome: a replayed or rejected one 
   const run = await setup(t, { run: (args) => ({ content: [{ type: "text", text: JSON.stringify({ results: [{ index: 0, endpoint_id: "fal-ai/ideogram/v3", status: "submitted", request_id: "r0", submission_replayed: false }, { index: 1, endpoint_id: TTS, status: "submitted", request_id: "r1", submission_replayed: true }, { index: 2, endpoint_id: KLING, status: "rejected", error: { type: "validation_error" } }] }) }] }) });
   await run.call("submit_jobs", { requests: [{ index: 0, endpoint_id: "fal-ai/ideogram/v3", input: { rendering_speed: "TURBO", prompt: "x" } }, { index: 1, endpoint_id: TTS, input: { text: "a".repeat(1000) } }, { index: 2, endpoint_id: KLING, input: { prompt: "w", duration: "10" } }] });
   near(run.admits[0].holdUsd, 0.03 + 0.1 + 0.7, "held at the sum");
+  await run.settleOpen();
   assert.deepEqual(await run.turns(), [0.03], "only the job fal accepted anew");
 });
 
@@ -585,4 +622,241 @@ test("a save pins a fal server as metered: by the toolkit its owner gave it, or 
   const pin = mcpPinOf(Object.keys(servers).map((name) => `mcp:${name}/run_model`), { server: (name) => servers[name] });
   assert.deepEqual(Object.fromEntries(Object.entries(pin).map(([name, entry]) => [name, entry.meter])), { key: "fal", named: "fal", linear: undefined, carried: "fal" });
   assert.deepEqual(Object.keys(pin.linear), ["url", "tools"], "a server that is not fal's is pinned as before");
+});
+
+// fal's submit_job and submit_jobs accept a job and answer before it runs ("submitted", its request_id, no result):
+// that reply is no charge. The job is held from its submit and booked by the later wait_for_jobs or get_submission
+// answer that says how it ended: completed at the units it states (else its hold), refused on its input naming the job
+// $0, refused by fal's content policy at the job's price, any other failure at its hold. A job no answer says ended is
+// booked at its hold when the claim lets the run go (settleOpen), once.
+const NANO = "fal-ai/nano-banana-pro";
+/** A nano-banana-pro job of 2 images: held at $0.30. */
+const NANO_JOB = { endpoint_id: NANO, input: { prompt: "a poster", num_images: 2 } };
+const asText = (body) => ({ content: [{ type: "text", text: JSON.stringify(body) }] });
+/** submit_job's reply, as fal's reads: accepted, not run. */
+const submittedReply = (request_id, endpoint_id = NANO) => asText({ status: "submitted", endpoint_id, request_id, has_result: false, submission_replayed: false, next_action: "call wait_for_jobs with this request_id" });
+/** wait_for_jobs' answer, as fal's reads, with its `jobs` entries. */
+const waitedReply = (...jobs) => asText({ status: "resolved", all_terminal: jobs.every((job) => job.terminal === true), jobs });
+const completedEntry = (request_id, images, index = 0) => ({ index, endpoint_id: NANO, request_id, status: "completed", terminal: true, job_outcome: "completed", has_result: true, result: { images: Array.from({ length: images }, (_, at) => ({ url: `https://v3.fal.media/${request_id}-${at}.png` })) } });
+/** A job fal's content policy refused, as fal's wait_for_jobs entry reads (its field errors beside its status). */
+const contentPolicyEntry = (request_id, index = 0) => ({ index, endpoint_id: NANO, request_id, status: "failed", terminal: true, job_outcome: "failed", rejection: "content_policy", http_status: 422, field_errors: [{ path: ["body", "prompt"], message: "The content could not be processed because it contained material flagged by a content checker.", type: "content_policy_violation" }], field_error_codes: ["content_policy_violation"], error: "No output was produced." });
+/** A job fal failed on its input's validation, naming the job. */
+const validationEntry = (request_id, index = 0) => ({ index, endpoint_id: NANO, request_id, status: "failed", terminal: true, job_outcome: "failed", http_status: 422, field_errors: [{ path: ["body", "aspect_ratio"], message: "Input should be '1:1', '16:9' or '9:16'", type: "literal_error" }], field_error_codes: ["literal_error"], error: "Input validation failed." });
+/** A job that failed after it ran, for no reason of its input. */
+const failedEntry = (request_id, index = 0) => ({ index, endpoint_id: NANO, request_id, status: "failed", terminal: true, job_outcome: "failed", http_status: 500, error: "Internal server error." });
+const runningEntry = (request_id, index = 0) => ({ index, endpoint_id: NANO, request_id, status: "in_progress", terminal: false, job_outcome: "pending" });
+/** `promise`, or a failure after `ms`: a call left waiting on a step that never settles fails the test, never hangs it. */
+const within = (promise, ms = 30_000, what = "the call") => Promise.race([promise, new Promise((_, reject) => setTimeout(() => reject(new Error(`${what} still waiting after ${ms} ms`)), ms).unref())]);
+
+test("a submitted job that completed with fewer units than it was held at is charged the units it states, not its hold", async (t) => {
+  // 2 images asked for, held at $0.30; fal's wait says the job completed with 1.
+  const run = await setup(t, { run: () => submittedReply("req-1"), ends: () => waitedReply(completedEntry("req-1", 1)) });
+  await run.call("submit_job", NANO_JOB);
+  await run.call("wait_for_jobs", { request_ids: ["req-1"] });
+  assert.deepEqual(await run.turns(), [0.15], "charged the 1 image it made at $0.15, not the $0.30 hold for 2");
+  near(run.spent(), 0.15, "the run's spend");
+});
+
+test("a submitted job is booked when wait_for_jobs says it completed, at the units it states, not at its submit", async (t) => {
+  const run = await setup(t, { run: () => submittedReply("req-1"), ends: () => waitedReply(completedEntry("req-1", 1)) });
+  const result = await run.call("submit_job", NANO_JOB);
+  assert.equal(JSON.parse(textOf(result)).status, "submitted", "the model reads fal's reply");
+  near(run.admits[0].holdUsd, 0.3, "held at 2 images");
+  assert.equal(run.admits[0].pending, true, "admitted pending: its charge waits for the answer that says how it ended");
+  assert.deepEqual(await run.turns(), [], "a submit's reply is no charge: nothing booked yet");
+  await run.call("wait_for_jobs", { request_ids: ["req-1"] });
+  assert.deepEqual(await run.turns(), [0.15], "booked at the 1 image it made, on the wait");
+  near(run.spent(), 0.15, "the run's spend");
+  await run.settleOpen();
+  assert.deepEqual(await run.turns(), [0.15], "the claim's release books it no more");
+});
+
+test("get_submission's answer for a submitted job settles it as wait_for_jobs' would", async (t) => {
+  const run = await setup(t, { run: () => submittedReply("req-1"), ends: (_args, tool) => (tool === "get_submission" ? asText(completedEntry("req-1", 2)) : waitedReply()) });
+  await run.call("submit_job", NANO_JOB);
+  assert.deepEqual(await run.turns(), [], "nothing booked at its submit");
+  await run.call("get_submission", { request_id: "req-1" });
+  assert.deepEqual(await run.turns(), [0.3], "booked at the 2 images it made");
+});
+
+test("a submitted job fal's content policy refused is billed at the job's price, on the wait", async (t) => {
+  const run = await setup(t, { run: () => submittedReply("req-1"), ends: () => waitedReply(contentPolicyEntry("req-1")) });
+  await run.call("submit_job", NANO_JOB);
+  assert.deepEqual(await run.turns(), [], "nothing booked at its submit");
+  await run.call("wait_for_jobs", { request_ids: ["req-1"] });
+  // A content policy refusal is billed at the job's price: the 2 images it was priced at, $0.15 each.
+  assert.deepEqual(await run.turns(), [0.3], "the job's price, never $0");
+});
+
+test("a submitted job fal refused on its input, its entry naming the job, is booked $0", async (t) => {
+  const run = await setup(t, { run: () => submittedReply("req-1"), ends: () => waitedReply(validationEntry("req-1")) });
+  await run.call("submit_job", NANO_JOB);
+  await run.call("wait_for_jobs", { request_ids: ["req-1"] });
+  assert.deepEqual(await run.turns(), [0], "fal refused its input: nothing billed");
+});
+
+test("a submitted job that failed for another reason is booked at its hold", async (t) => {
+  const run = await setup(t, { run: () => submittedReply("req-1"), ends: () => waitedReply(failedEntry("req-1")) });
+  await run.call("submit_job", NANO_JOB);
+  assert.deepEqual(await run.turns(), [], "nothing booked at its submit");
+  await run.call("wait_for_jobs", { request_ids: ["req-1"] });
+  assert.deepEqual(await run.turns(), [0.3], "at its hold: fal may have billed it");
+});
+
+test("a submitted job never waited on is booked at its hold when the claim lets the run go, a known figure, once", async (t) => {
+  const run = await setup(t, { run: () => submittedReply("req-1"), ends: () => waitedReply(completedEntry("req-1", 1)) });
+  await run.call("submit_job", NANO_JOB);
+  assert.deepEqual(await run.turns(), [], "nothing booked at its submit");
+  await run.settleOpen();
+  assert.deepEqual(await run.turns(), [0.3], "at its hold");
+  near((await run.cost()).usd, 0.3, "the run's tool cost holds it, never unknown");
+  await run.settleOpen();
+  await run.call("wait_for_jobs", { request_ids: ["req-1"] });
+  assert.deepEqual(await run.turns(), [0.3], "booked once: a second release, and an answer after it, book nothing more");
+  assert.equal((await run.records()).filter((r) => r.kind === "runner.turn").length, 1, "one charge row");
+  assert.deepEqual(run.settles, [run.admits[0].id], "its step settled once");
+});
+
+test("submit_jobs is booked once, when each of its jobs has ended or the claim lets the run go, at the sum of each job's own charge", async (t) => {
+  const requests = [
+    { index: 0, ...NANO_JOB },
+    { index: 1, endpoint_id: NANO, input: { prompt: "a second poster", num_images: 1 } },
+    { index: 2, endpoint_id: KLING, input: { prompt: "a wave", duration: "5" } },
+  ];
+  const run = await setup(t, {
+    capUsd: 2,
+    run: (args) => asText({ results: args.requests.map((one) => ({ index: one.index, endpoint_id: one.endpoint_id, status: "submitted", request_id: `req-${one.index}`, submission_replayed: false })) }),
+    ends: () => waitedReply(completedEntry("req-0", 1, 0), contentPolicyEntry("req-1", 1), runningEntry("req-2", 2)),
+  });
+  await run.call("submit_jobs", { requests });
+  near(run.admits[0].holdUsd, 0.3 + 0.15 + 0.35, "held at the sum of its jobs");
+  assert.equal(run.admits[0].pending, true, "admitted pending");
+  await run.call("wait_for_jobs", { request_ids: ["req-0", "req-1", "req-2"] });
+  assert.deepEqual(await run.turns(), [], "one job still running: the call is not settled yet");
+  await run.settleOpen();
+  const turns = await run.turns();
+  assert.equal(turns.length, 1, "settled once");
+  near(turns[0], 0.15 + 0.15 + 0.35, "the completed job's 1 image, the content policy refused one at its price (1 image), the one still running at its hold");
+  await run.call("wait_for_jobs", { request_ids: ["req-2"] });
+  await run.settleOpen();
+  assert.equal((await run.turns()).length, 1, "nothing more");
+});
+
+test("an open submit's hold counts against the cap: a submit that does not fit beside it is refused unsent, never left waiting", async (t) => {
+  let n = 0;
+  const run = await setup(t, { capUsd: 0.5, run: () => submittedReply(`req-${(n += 1)}`), ends: () => waitedReply(completedEntry("req-1", 1)) });
+  await run.call("submit_job", NANO_JOB);
+  const refused = await within(run.call("submit_job", NANO_JOB), 30_000, "a submit beside an open one");
+  assert.equal(refused.isError, true, textOf(refused));
+  assert.match(textOf(refused), /^spend_cap_reached: Not sent: this run has spent \$0 and holds \$0\.30 for steps still running, of its \$0\.50 cap/, "the cap's words: the open job held, not spent");
+  assert.equal(run.received("submit_job"), 1, "fal never received the second");
+  // The first ends at 1 image: $0.15 booked, its hold let go, and the second fits.
+  await run.call("wait_for_jobs", { request_ids: ["req-1"] });
+  const sent = await within(run.call("submit_job", NANO_JOB), 30_000, "a submit after the first settled");
+  assert.equal(sent.isError, undefined, textOf(sent));
+  assert.equal(run.received("submit_job"), 2, "fal received it");
+  // A submit whose own hold passes the cap is refused before it is sent.
+  const small = await setup(t, { capUsd: 0.2, run: () => submittedReply("req-1") });
+  const over = await small.call("submit_job", NANO_JOB);
+  assert.match(textOf(over), /^spend_cap_reached: Not sent: this run has spent \$0 of its \$0\.20 cap, and the next step, mcp:fal\/submit_job, could cost up to \$0\.30/);
+  assert.equal(small.received("submit_job"), 0, "never sent");
+  assert.deepEqual(await small.records(), [], "nothing booked");
+});
+
+const ascending = (list) => [...list].sort((a, b) => a - b);
+
+for (const [tool, savedUsd, args] of [["wait_for_jobs", 0, { request_ids: ["req-1"] }], ["get_submission", 0.01, { request_id: "req-1" }]]) {
+  test(`a ${tool} answer settles a submitted job when the pin carries a saved price for ${tool}, booked at its own saved price beside it`, async (t) => {
+    const run = await setup(t, {
+      entry: { meter: "fal", prices: { [tool]: savedUsd } },
+      run: () => submittedReply("req-1"),
+      ends: (_args, asked) => (asked === "get_submission" ? asText(completedEntry("req-1", 1)) : waitedReply(completedEntry("req-1", 1))),
+    });
+    await run.call("submit_job", NANO_JOB);
+    near(run.admits[0].holdUsd, 0.3, "held at 2 images");
+    await run.call(tool, args);
+    await run.settleOpen();
+    // The submit's step at the 1 image the answer states, never its $0.30 hold; the answering call at its saved price.
+    assert.deepEqual(ascending(await run.turns()), ascending([savedUsd, 0.15]), `the job at $0.15 and ${tool} at its saved $${savedUsd}`);
+    near(run.spent(), savedUsd + 0.15, "the run's spend");
+  });
+}
+
+test("a submit's own reply never settles the step it leaves open, even one that names its job completed", async (t) => {
+  // A reply that, read as an ending, would say the job completed with 1 image.
+  const run = await setup(t, { run: () => asText({ status: "submitted", endpoint_id: NANO, request_id: "req-1", has_result: false, submission_replayed: false, jobs: [completedEntry("req-1", 1)] }) });
+  await run.call("submit_job", NANO_JOB);
+  assert.deepEqual(await run.turns(), [], "left open by its submit, not settled by its own reply");
+  await run.settleOpen();
+  assert.deepEqual(await run.turns(), [0.3], "no answer said it ended: at its hold");
+});
+
+test("a submitted job whose settle on the wait the ledger refuses stays open, and is booked when the claim lets the run go at the charge the wait stated, once", async (t) => {
+  const run = await setup(t, { run: () => submittedReply("req-1"), ends: () => waitedReply(completedEntry("req-1", 1)), settleRefusals: 1 });
+  await run.call("submit_job", NANO_JOB);
+  await run.call("wait_for_jobs", { request_ids: ["req-1"] });
+  assert.deepEqual(await run.turns(), [], "the ledger refused the wait's settle: nothing booked yet");
+  await run.settleOpen();
+  // Booked at the 1 image the wait stated: the refusal was the ledger's, and fal had already said what the job made.
+  near((await run.cost()).usd, 0.15, "the run's cost holds the job at the charge the wait stated, never $0 and never unbooked");
+  assert.deepEqual(await run.turns(), [0.15], "booked when the claim lets the run go");
+  assert.deepEqual(run.settles, [run.admits[0].id, run.admits[0].id], "asked twice: the refused settle, then the one that landed");
+  await run.settleOpen();
+  await run.call("wait_for_jobs", { request_ids: ["req-1"] });
+  assert.deepEqual(await run.turns(), [0.15], "booked once");
+  assert.equal(run.settles.length, 2, "no settle asked after one landed");
+});
+
+test("a submitted job never waited on whose settle at the claim's release the ledger refuses once is booked at its hold, once", async (t) => {
+  const run = await setup(t, { run: () => submittedReply("req-1"), settleRefusals: 1 });
+  await run.call("submit_job", NANO_JOB);
+  await run.settleOpen();
+  near((await run.cost()).usd, 0.3, "the run's cost holds the job at its hold, never $0 and never unbooked");
+  assert.deepEqual(await run.turns(), [0.3], "at its hold");
+  assert.deepEqual(run.settles, [run.admits[0].id, run.admits[0].id], "asked twice: the refused settle, then the one that landed");
+  await run.settleOpen();
+  assert.deepEqual(await run.turns(), [0.3], "booked once");
+  assert.equal(run.settles.length, 2, "no settle asked after one landed");
+});
+
+test("a submitted job whose settle on the wait the ledger's store fails to write stays open, and is booked when the claim lets the run go at the charge the wait stated, once", async (t) => {
+  const run = await setup(t, { run: () => submittedReply("req-1"), ends: () => waitedReply(completedEntry("req-1", 1)), turnWriteFailures: 1 });
+  await run.call("submit_job", NANO_JOB);
+  await run.call("wait_for_jobs", { request_ids: ["req-1"] });
+  assert.deepEqual(await run.turns(), [], "the store refused the wait's settle: nothing booked yet");
+  await run.settleOpen();
+  near((await run.cost()).usd, 0.15, "the run's cost holds the job at the charge the wait stated, never unbooked");
+  assert.deepEqual(await run.turns(), [0.15], "booked when the claim lets the run go");
+  near(run.spent(), 0.15, "the run's spend counts it once");
+  await run.settleOpen();
+  await run.call("wait_for_jobs", { request_ids: ["req-1"] });
+  assert.deepEqual(await run.turns(), [0.15], "booked once");
+  near(run.spent(), 0.15, "still once");
+});
+
+test("a submitted job never waited on whose settle at the claim's release the ledger's store fails to write once is booked at its hold, once", async (t) => {
+  const run = await setup(t, { run: () => submittedReply("req-1"), turnWriteFailures: 1 });
+  await run.call("submit_job", NANO_JOB);
+  await run.settleOpen();
+  near((await run.cost()).usd, 0.3, "the run's cost holds the job at its hold, never unbooked");
+  assert.deepEqual(await run.turns(), [0.3], "at its hold");
+  near(run.spent(), 0.3, "the run's spend counts it once");
+  await run.settleOpen();
+  assert.deepEqual(await run.turns(), [0.3], "booked once");
+});
+
+test("a job's second answer that it ended books nothing more; an answer naming no open job, or one still running, books nothing", async (t) => {
+  const run = await setup(t, {
+    run: () => submittedReply("req-1"),
+    ends: (args, tool) => (tool === "get_submission" ? asText(completedEntry("req-1", 2)) : waitedReply(...args.request_ids.map((id) => (id === "req-1" ? completedEntry(id, 1) : id === "req-run" ? runningEntry(id) : completedEntry(id, 2))))),
+  });
+  await run.call("submit_job", NANO_JOB);
+  await run.call("wait_for_jobs", { request_ids: ["req-other", "req-run"] });
+  assert.deepEqual(await run.turns(), [], "an unknown id and a running one settle nothing");
+  await run.call("wait_for_jobs", { request_ids: ["req-1"] });
+  await run.call("wait_for_jobs", { request_ids: ["req-1"] });
+  await run.call("get_submission", { request_id: "req-1" });
+  assert.deepEqual(await run.turns(), [0.15], "booked at its first answer, once");
+  assert.deepEqual(run.settles, [run.admits[0].id], "its step settled once: a later answer asks no second settle");
+  near(run.spent(), 0.15, "the run's spend");
 });

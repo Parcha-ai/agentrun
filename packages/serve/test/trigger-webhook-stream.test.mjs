@@ -39,7 +39,7 @@ test("a stream trigger starts with no secret and refuses every request; once the
   const { id } = created.body;
   assert.equal(created.body.signing_secret, undefined, "none is made for it");
   assert.equal(created.body.secret.set, false, JSON.stringify(created.body.secret));
-  assert.match(created.body.note, /Stream makes this trigger's secret: give it with PUT \/v2\/triggers\/.+\/secret/);
+  assert.match(created.body.note, /^Stream makes this trigger's secret: give it on the trigger's page in the console \(Set secret\), or with PUT \/v2\/triggers\/.+\/secret .*from the owner's signed-in session: the API token can't write a secret\./);
 
   const first = note("Arun, remind me to check the article tomorrow.", "72358766-2B3E-420B-955F-9680F869EBEB");
   assert.equal((await post(baseUrl, id, first, { "x-stream-signature": streamSignature(secret, first) })).status, 401, "no secret yet: refused");
@@ -61,7 +61,7 @@ test("a stream trigger starts with no secret and refuses every request; once the
   const rotate = await api("POST", `/triggers/${id}/secret`);
   assert.equal(rotate.status, 422, JSON.stringify(rotate.body));
   assert.equal(rotate.body.error.fields[0].field, "source.signature");
-  assert.match(rotate.body.error.fields[0].message, /give it with PUT \/v2\/triggers\/.+\/secret/);
+  assert.match(rotate.body.error.fields[0].message, /give it on the trigger's page in the console \(Set secret\), or with PUT \/v2\/triggers\/.+\/secret .*from the owner's signed-in session: the API token can't write a secret\./);
   assert.equal((await api("GET", `/triggers/${id}`)).body.secret.set, false);
 
   const given = await api("PUT", `/triggers/${id}/secret`, { secret });

@@ -11,7 +11,7 @@ Stream ring ─▶ iPhone ─▶ POST /v2/hooks/{trigger}   webhook trigger, sig
                          │  verify X-Stream-Signature (5 min), one firing per interaction_id
                          ▼
                  stream-router (workflow agent)
-                         │  route: Jev picks none, arun, research or code; unsure (< 0.7) is none
+                         │  route: Jev picks none, arun, research or code; unsure (< 0.5) is none
           ┌──────────────┼──────────────┬──────────────┐
          none           arun         research          code
    (Stream keeps it)  agent step     agent step     agent step

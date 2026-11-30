@@ -3,7 +3,7 @@ import { createRoot } from "react-dom/client";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { golden, HOME_ROOT } from "./fixtures/golden";
 import { ShareView } from "./ShareView";
-import { publishCommand, placeOf, type ShareBundle } from "./bundle";
+import { alreadyRedacted, publishCommand, placeOf, type ShareBundle } from "./bundle";
 
 (globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
 let root: ReturnType<typeof createRoot> | undefined;
@@ -158,6 +158,42 @@ describe("ShareView over the golden bundle", () => {
     expect(host.querySelector('[role="switch"]')).toBeNull();
     expect(host.textContent).not.toContain("agentrun share");
     expect(host.querySelector("h1")?.textContent).toBe(bundle.run.title);
+  });
+});
+
+describe("the cuts panel names what the run's stored text held redacted, first", () => {
+  const said = (host: HTMLElement) => host.querySelector<HTMLElement>('[aria-label="Cuts"] p')!.textContent;
+  // Values cut where the run was stored, before the export: [redacted] in a row's text and an omitted path. The export's
+  // own [redacted:<rule>] form is a cut it counts, never one of these.
+  const stored = (from: ShareBundle): ShareBundle => ({
+    ...from,
+    rows: from.rows.map((row, i) => (i === 0 ? { ...row, text: `key=[redacted] pw=[redacted] then [redacted:pg-password]` } : row)),
+    omitted: [...from.omitted, { what: "file", path: "keys/[redacted].txt", why: "binary" }],
+  });
+
+  it("counts the [redacted] marks in the run's own parts alone, as serve's scrub --count and the CLI's share do", () => {
+    // The golden run's two files were read through the run's own cut, so each holds one.
+    expect(alreadyRedacted(bundle)).toBe(2);
+    expect(alreadyRedacted(stored(bundle))).toBe(5);
+    expect(alreadyRedacted({ ...bundle, files: [] })).toBe(0);
+  });
+
+  it("a bundle the export cut nothing more of says how many were cut before it, never that nothing needed a cut", () => {
+    const { host } = mount({ bundle: stored({ ...bundle, files: [], cuts: [], restored: [] }) });
+    expect(said(host)).toBe("3 already redacted where the run was stored; 0 new cuts.");
+    expect(host.textContent).not.toContain("Nothing in this run needed a cut");
+  });
+
+  it("with cuts of its own, the stored ones come first and the export's are the new ones", () => {
+    const { host } = mount();
+    expect(said(host)).toBe(`2 already redacted where the run was stored; ${bundle.cuts.length} new values cut from this run. A switch exports it again with that value put back.`);
+  });
+
+  it("a run with nothing stored redacted reads as before", () => {
+    const { host } = mount({ bundle: { ...bundle, files: [] } });
+    expect(said(host)).toBe(`${bundle.cuts.length} values cut from this run. A switch exports it again with that value put back.`);
+    act(() => root!.render(createElement(ShareView, { bundle: { ...bundle, files: [], cuts: [], restored: [] }, preview: { runId: "run_golden", onToggle: vi.fn(), pending: false } })));
+    expect(said(host)).toBe("Nothing in this run needed a cut.");
   });
 });
 

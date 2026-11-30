@@ -111,7 +111,8 @@ const USAGE = `usage: agentrun-serve [--data DIR] [--listen ADDR] [--port N] [--
                     runner beside it can use one: separate runners refuse a run whose agent names one
 
 Without --faux, a revision's model ("provider/model-id", or AGENT_MODEL when it names none; a workflow node's tier maps
-to AGENT_MODEL_FAST or AGENT_MODEL_STRONG, each falling back to AGENT_MODEL) is served by pi-ai's providers with their
+to AGENT_MODEL_FAST or AGENT_MODEL_STRONG, each falling back to AGENT_MODEL; a codex agent's to AGENT_MODEL_CODEX, when
+set) is served by pi-ai's providers with their
 keys from the environment, or, with AGENT_MODEL_BASE_URL, by that one OpenAI Responses gateway (AGENT_MODEL_API_KEY when
 it needs a key). AGENTRUN_TOKEN, when set, is the token in place of DIR/.token's (a DIR/.token from an earlier start is removed), and is never printed; DIR/.token's is
 printed only by the start that made it. AGENTRUN_TOKENS, when set, holds more tokens as id:secret entries separated by
@@ -120,7 +121,7 @@ commas or whitespace (each secret 32 characters or more): every one opens what t
 AGENTRUN_PUBLIC_URL, when set, is the address people open (a container's
 published port, or a proxy's URL), and the link printed uses it; with none, Render's RENDER_EXTERNAL_URL is.
 AGENTRUN_FREE_MODEL_REQUESTS (default 60) is the most requests on free models ($0 in the catalog) a run makes, capped
-or not (ChatGPT-plan requests don't count): the next is not sent and the run fails, spend_cap_reached. stdout gets one line per request, per run start and
+or not (ChatGPT-plan requests don't count): the next is not sent and the run fails, spend_cap_reached with limit requests. stdout gets one line per request, per run start and
 end, and per refused credential; AGENTRUN_LOG=quiet leaves out the request lines. AGENTRUN_LOG=debug keeps them and
 also writes into a run's log one line per call an ACP agent announces, on a recipe that declares announces: its
 toolCallId, kind and the tool name the recipe's field holds when it names an AgentRun tool ("native" for
@@ -587,15 +588,16 @@ if (process.argv[2] === "eval-template") {
   // moment the banner shows) is kept, never the default end by signal that cuts what the start began. Once the start has
   // what a stop closes, the stop below takes over (stopOnSignals), and a stop asked meanwhile runs it, through the same
   // drain. A second signal a while after the first, still during the start, is a person who wants out now: exit 130.
-  let stopping: (() => void) | undefined;
-  let askedAt: number | undefined;
-  const signalled = () => {
-    if (stopping) return stopping();
-    if (askedAt === undefined) askedAt = Date.now();
-    else if (Date.now() - askedAt >= REPEAT_MS) process.exit(130);
+  // The signal is kept by name with its time: the stop's line names it once the stop begins.
+  let stopping: ((signal: NodeJS.Signals) => void) | undefined;
+  let kept: { signal: NodeJS.Signals; at: number } | undefined;
+  const signalled = (signal: NodeJS.Signals) => {
+    if (stopping) return stopping(signal);
+    if (kept === undefined) kept = { signal, at: Date.now() };
+    else if (Date.now() - kept.at >= REPEAT_MS) process.exit(130);
   };
-  process.on("SIGINT", signalled);
-  process.on("SIGTERM", signalled);
+  process.on("SIGINT", () => signalled("SIGINT"));
+  process.on("SIGTERM", () => signalled("SIGTERM"));
   // AGENTRUN_API_ONLY=1: the run routes alone (api-only.ts), and no owner; a value that is neither on nor off stops here.
   // AGENTRUN_RUN_KEYS=1: each run brings the tool keys this server does not hold (run-keys.ts), read the same way.
   // AGENTRUN_NO_COST_WORDS=1: a served Timeline row's words say no cost; its usage alone carries it (timeline.ts costWords).
@@ -726,7 +728,7 @@ if (process.argv[2] === "eval-template") {
   used = telemetry.used;
   const { loops, loopsTold, drainMs } = besideRunnerOptions(serveOptions, process.env);
   // A stop asked during the server's start starts no runner: nothing is claimed for the stop to cut.
-  if (!noRunner && askedAt === undefined) {
+  if (!noRunner && kept === undefined) {
     try {
       // The beside-runner sees the server's test switches (server.ts fauxEnvOf: --faux and its modules), which the CLI hands
       // the server as options, never through this process's environment: without them a --faux start's runner looks its faux
@@ -797,5 +799,5 @@ if (process.argv[2] === "eval-template") {
   writeDurableSync(record, `${JSON.stringify({ base_url: serve.baseUrl, pid: process.pid, ...(serve.tokenFile ? { token_file: serve.tokenFile } : {}) })}\n`);
   chmodSync(record, 0o600);
   // A stop asked during the start runs now, as one asked from here on would.
-  if (askedAt !== undefined) stop(askedAt);
+  if (kept !== undefined) stop(kept.signal, kept.at);
 }

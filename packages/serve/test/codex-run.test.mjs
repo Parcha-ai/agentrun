@@ -53,7 +53,7 @@ async function processOf(path) {
 const field = (status, name) => new RegExp(`^${name}:\\s+(.*)$`, "m").exec(status)?.[1]?.trim();
 
 /** serve with codex on a copy of the stand-in (its process found by that copy's path), its model through `gw`. */
-async function codexServe(t, gw, model = "gpt-test") {
+async function codexServe(t, gw, model = "gpt-test", more = {}) {
   const dir = await scratch(t);
   const standIn = join(dir, "codex-stand-in.mjs");
   await copyStandIn(standIn);
@@ -69,6 +69,7 @@ async function codexServe(t, gw, model = "gpt-test") {
     AGENT_MODEL: model,
     AGENT_MODEL_API_KEY: GATEWAY_KEY,
     AGENT_MODEL_PRICE: "1,2,0.5",
+    ...more,
   });
   const { api, data } = await serve(t, { faux: undefined });
   assert.equal((await api("POST", "/agents", agent("coder", { harness: "codex" }))).status, 201);
@@ -150,6 +151,31 @@ test("behind a gateway, a codex agent naming no model runs on AGENT_MODEL as the
   gw.release();
   await follow(api, run.body.run_id, ["completed"], { deadlineMs: 60_000 });
   assert.equal(gw.seen[0].body.model, "team/model", "the gateway gets its own id, as configured");
+});
+
+test("behind a gateway, AGENT_MODEL_CODEX names codex's own default: a codex agent naming no model is sent that id, priced at its own price, while pi stays on AGENT_MODEL", { timeout: 90_000 }, async (t) => {
+  const gw = await gateway(t);
+  // The gateway's default is a Claude model, which codex's catalog does not list; the operator names codex's own. The
+  // gateway takes bare ids, and codex's goes as configured all the same, never cut at its slash.
+  const { api } = await codexServe(t, gw, "claude-test", { AGENT_MODEL_CODEX: "team/gpt-test-codex", AGENT_MODEL_CODEX_PRICE: "3,4", AGENT_MODEL_GATEWAY_IDS: "bare" });
+  const harnesses = (await api("GET", "/capabilities")).body.harnesses;
+  const offer = (id) => harnesses.find((h) => h.id === id);
+  assert.equal(offer("codex").default_model, "agent-model/team/gpt-test-codex");
+  assert.ok(offer("codex").models.includes("team/gpt-test-codex"), `the picker offers it: ${offer("codex").models}`);
+  assert.ok(!offer("pi").models.includes("team/gpt-test-codex"), `codex's alone: ${offer("pi").models}`);
+  assert.equal(offer("codex").available, true, JSON.stringify(offer("codex")));
+  assert.equal(offer("pi").default_model, "agent-model/claude-test", "pi keeps the gateway's default");
+  const run = await api("POST", "/agents/coder/runs", { input: { content: "Say what you did." } });
+  assert.equal(run.status, 202, JSON.stringify(run.body));
+  for (let i = 0; gw.seen.length === 0; i++) {
+    assert.ok(i < 300, "the turn's model request reaches the gateway");
+    await new Promise((resolve) => setTimeout(resolve, 100));
+  }
+  gw.release();
+  const { rows } = await follow(api, run.body.run_id, ["completed"], { deadlineMs: 60_000 });
+  assert.equal(gw.seen[0].body.model, "team/gpt-test-codex", "the gateway gets codex's id, as configured");
+  const usage = rows.findLast((r) => r.kind === "usage")?.usage;
+  assert.deepEqual(usage, { usd: 0.0034, requests: 1 }, "1000 in at $3 and 100 out at $4 per million: its own price, never AGENT_MODEL_PRICE's");
 });
 
 /** This test's own caller, by its user-agent. */

@@ -161,6 +161,9 @@ const PLAN_LIMIT_CODE = "plan_limit_reached";
 /** The code of the model proxy's answer to a request it stopped because the provider sent nothing for its stall bound (the
  *  kernel's MODEL_STALLED): its words are the run's error as they are. */
 const MODEL_STALLED_CODE = "model_stalled";
+/** The code of the model proxy's answer to a request whose provider refused its model (the kernel's MODEL_REFUSED): its
+ *  words, which name the model and never carry the provider's body, are the run's error as they are. */
+const MODEL_REFUSED_CODE = "model_refused";
 
 /** The model proxy's own answer in pi's error for a request (`type` "agentrun_proxy"), its code and words, read by its
  *  fields after the HTTP status pi-ai puts first (proxyCapRefusal says the two forms), or as the whole error when it came
@@ -923,6 +926,21 @@ function createProjector(options: TimelineOptions) {
   const endedWithRun = (view: { isError: boolean; details?: unknown }) => view.isError && obj(view.details)?.[CALL_ENDED_WITH_RUN] === true;
   /** A call's name on its rows: a refused one's in plain words (refusedLabel), else its label. */
   const nameFor = (tool: string, args: Obj, view: ToolResultView, result: ToolResultView) => (refused(view) ? refusedLabel(labelled(tool), shown(args)) : label(tool, args, result));
+  /** The tools each codemode call's script has called so far, each once in first-call order. */
+  const scriptCalls = new Map<TimelineEvent, string[]>();
+  /** A call nested under a codemode call names its tool in that call's preview (`tools.web_search, tools.web_fetch`):
+   *  the row shows what the script did, read from the calls it made, never from its text, which can hold what a computer
+   *  act types. Returns the script's row when its preview changed. */
+  const scriptCalled = (conv: number, parent: string, name: string): TimelineEvent | undefined => {
+    const script = calls.get(`${conv}:${parent}`);
+    if (script?.name !== "codemode" || script.use.tool_input_preview === "[redacted]") return undefined;
+    const called = scriptCalls.get(script.use) ?? [];
+    if (called.includes(name)) return undefined;
+    called.push(name);
+    scriptCalls.set(script.use, called);
+    script.use.tool_input_preview = cut(called.map((tool) => `tools.${tool}`).join(", "), caps.preview);
+    return script.use;
+  };
   /** The `tool_use` row of a call: its summary and preview from `args`, as its rows show them (argsOf), and a `calls`
    *  read's `tool_input` from `raw`, the arguments as the call came; `fields` is what differs between a stored call and
    *  a nested one. Arguments argsOf withholds whole preview as "[redacted]". */
@@ -1075,10 +1093,10 @@ function createProjector(options: TimelineOptions) {
       const round = metered === "continued" && answers.has(conv) ? answers.get(conv) : entry.id;
       if (metered !== "continued") answers.set(conv, entry.id);
       if (message.stopReason === "error") {
-        // A ChatGPT plan's limit reached, or a request stopped for its provider's silence (the model proxy's own answer, by
-        // its code), reads in its own words alone.
+        // A ChatGPT plan's limit reached, a request stopped for its provider's silence, or one whose model its provider
+        // refused (the model proxy's own answer, by its code), reads in its own words alone.
         const proxied = proxyAnswerOf(message.errorMessage);
-        const own = proxied?.code === PLAN_LIMIT_CODE || proxied?.code === MODEL_STALLED_CODE ? proxied.message : undefined;
+        const own = proxied?.code === PLAN_LIMIT_CODE || proxied?.code === MODEL_STALLED_CODE || proxied?.code === MODEL_REFUSED_CODE ? proxied.message : undefined;
         const why = redactedWhy(own || (str(message.errorMessage) ?? "unknown error"));
         // One with no price of its own (a provider's refusal sends none) is a cost unknown, never $0: the provider may
         // still bill it (run-adapters answeredUnpriced). Its row says so, as the usage row counts it "not priced".
@@ -1136,6 +1154,8 @@ function createProjector(options: TimelineOptions) {
           calls.set(`${conv}:${id}`, opened);
           if (BROWSER_STEPS.has(name)) browserCalls.set(conv, opened);
           add(use);
+          const script = nesting ? scriptCalled(conv, nesting, name) : undefined;
+          if (script) touch(script);
           // Its result came first: it is this call's, so it reads with the call's label and sits right after it.
           if (before) {
             early.delete(`${conv}:${id}`);
@@ -1266,6 +1286,7 @@ function createProjector(options: TimelineOptions) {
     const use = useRow(conv, `${conv}:n:${id}`, id, name, args, raw, { round, parent_tool_use_id: parent });
     calls.set(`${conv}:${id}`, { conv, name, args, round, use, done: false });
     rows.push(use);
+    scriptCalled(conv, parent, name);
     return use;
   }
 
@@ -1549,7 +1570,11 @@ export function timelineReducer(options: TimelineOptions = {}) {
     const wait = (slot: string, summary: string | undefined) => live("waiting", `${conv()}:waiting:${slot}`, summary);
     const seconds = (at: unknown) => Math.max(0, Math.round(((typeof at === "number" ? at : now()) - now()) / 1000));
     const nestedStart = (id: string, parent: string, name: string, args: Obj) => {
-      if (!projector.call(conv(), id)) put(projector.nested(conv(), id, parent, name, args));
+      if (projector.call(conv(), id)) return;
+      put(projector.nested(conv(), id, parent, name, args));
+      // The script's row, whose preview now names this call's tool.
+      const script = projector.call(conv(), parent);
+      if (script?.name === "codemode") put(script.use);
     };
     for (const event of events) {
       switch (event.type) {

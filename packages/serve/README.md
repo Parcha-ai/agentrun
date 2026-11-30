@@ -1216,15 +1216,18 @@ refuses where the shell here is no sandbox.
 
 **A lost sandbox.** A run's sandbox can be lost mid-run: its vendor deleted it (from its own console or API), or no
 longer has it. The tool call in flight when the loss is confirmed fails with code `gone`: `the computer <name> was lost
-while this call ran, and it was not run again: <the provider's words>. A new computer starts at the next call.` It is
+while this call ran, and it was not run again: <Provider> refused the sandbox, or no longer has it. Try again, and a new
+one starts.` It is
 never sent again, to the new sandbox or anywhere, so a command that is not safe to repeat runs at most once. Whatever it
 wrote to the run's folder before the loss stays there. The run's next tool call starts a new
 sandbox under the same claim and runs there, also when the lost one was kept through a park. A start that fails is
 tried again at the next tool call, under the same request, and does not count. In Mode 2 the new sandbox mounts the run's folder again with a new mount
 credential, and the lost one's credential is removed. The run's folder is kept; what was on the lost sandbox outside it
 (its processes, `/tmp`) is gone. The timeline says `Its computer was lost; started a new one (<name>).` A claim starts
-at most 2 new sandboxes. The loss after that fails the run at once, whichever call finds it with error code `computer_unavailable`, in the provider's
-words. A provider error that does not show the sandbox gone (a 5xx, a timeout, its read of the machine failing) starts
+at most 2 new sandboxes. The loss after that fails the run at once, whichever call finds it with error code `computer_unavailable`, in serve's
+words. A provider's failure reaches a person only as one of five sentences (its key refused, its account out of quota
+or credit, the provider not reached, the machine refused or gone, anything else), each naming the provider and what to
+do; the provider's own words go to one runner log line, `run <id> <site>: <class>: <words>`, secrets cut. A provider error that does not show the sandbox gone (a 5xx, a timeout, its read of the machine failing) starts
 nothing. A desktop, a phone, a paired computer and an agent's own computer are never started again this way.
 
 **A phone's apps.** A phone has its stock apps. To give every phone more, the operator names APK files on the machine
@@ -1578,7 +1581,10 @@ model with no price set that the catalog does not list in any form; null while `
   `<base>/v1/responses`. A model is Claude's when its id names Anthropic as its vendor (`anthropic/claude-sonnet-5.5`)
   or names none and pi-ai's catalog lists it under Anthropic (`claude-opus-5-5`); the gateway serves both APIs, as
   LiteLLM's proxy and OpenRouter do, with `AGENT_MODEL_API_KEY` as a bearer token on either. A revision's `provider/model-id` is sent whole, as a gateway like OpenRouter names its
-  models `vendor/model`, and `AGENT_MODEL`, `AGENT_MODEL_FAST` and `AGENT_MODEL_STRONG` are sent as they are. For a
+  models `vendor/model`, and `AGENT_MODEL`, `AGENT_MODEL_FAST` and `AGENT_MODEL_STRONG` are sent as they are. Codex runs
+  only the models its own catalog lists (OpenAI's): where `AGENT_MODEL` is a Claude model, `AGENT_MODEL_CODEX` names
+  codex's own default, which a codex agent that names no model runs on (other harnesses keep `AGENT_MODEL`), sent as it
+  is and priced by `AGENT_MODEL_CODEX_PRICE`, else as `AGENT_MODEL` is. Unset, codex runs on `AGENT_MODEL`. For a
   gateway that wants the id alone, `AGENT_MODEL_GATEWAY_IDS=bare` sends a revision's model without its provider. `AGENT_MODEL_API_KEY` is its key when it needs one. `AGENT_MODEL_PRICE` is `input,output,cacheRead[,cacheWrite]`
   in USD per million tokens, so a run's cost estimate has a price; `AGENT_MODEL_FAST_PRICE` and `AGENT_MODEL_STRONG_PRICE`
   price their tier's model, and default to it. With no price set, a model id pi-ai's catalog knows (`gpt-6-luna`, say)
@@ -1635,10 +1641,12 @@ it starts:
   "not_set_up_here", message}]`, empty when there is none): no key for the model's provider, no default model for a
   revision that names none, no model for a tier a workflow's nodes name, no key for the decision provider a workflow's
   typed questions name ([decision workflows](#decision-workflows)). A decision provider this server does not have
-  refuses the save.
+  refuses the save. A definition that asks to learn on a server whose learning is off (`--learning off`) saves too,
+  with a warning at `definition.learning` (reason `not_allowed`): its runs start and learn nothing
+  ([learning](#learning)).
 
 A run is refused before it starts, `409 agent_not_runnable`, saying which, for any of these: a warning the host has not
-fixed yet, or a revision saved before these checks. A run needs only the tiers it uses: an agentic one its model or the default, a workflow the tiers its nodes name, so a
+fixed yet (never the learning one: that run starts), or a revision saved before these checks. A run needs only the tiers it uses: an agentic one its model or the default, a workflow the tiers its nodes name, so a
 workflow of fast nodes runs with `AGENT_MODEL_FAST` and no `AGENT_MODEL`. A run thinks at its `effort` (`low`, `medium`,
 `high`), else at its agentic revision's `thinking` (`low` to `max`), else at the host's `AGENT_THINKING` (one of those
 levels exactly), else at its harness's own default; it is never off (pi never asks a model the catalog does not list,
@@ -1720,6 +1728,8 @@ with too little left they are dropped and spend nothing. GET `/v2/runs/{run_id}`
   child counts as ended.
 - Revoke the key once the run is terminal and `learning_work.state` is not `running`. No request of the run or its
   children answers 401 for it then.
+- `dropped`, when any piece dropped before it started: each one's `kind` (`replay` or `shadow`), `reason`
+  (`no_budget`), `at` and `detail` in words. The run's timeline has a `learning` row for each, saying the same.
 - `deadline_at`, while `running`: the latest instant that work may still spend on the key. It is the later of the
   compile turn's start plus its 10 minute timeout and each child's start plus 30 minutes, and it only moves later. The
   server cancels a child still at work at its 30 minutes, as a person's cancel is, and it then counts as ended. Set
@@ -3945,10 +3955,10 @@ failed, 2 when nothing ran. The runner, the graders and the report are in
 | `DELETE /runs/{id}` | This server's own route (`x-agentrun-serve: "purge/1"`): [purges](#purging-a-run-or-an-agent-made-here) a run that is not live, its cost kept in every total. `204`, again on a second `DELETE`; a live run is `409 run_not_final`, and every route of a purged run is `410 purged`. |
 | `DELETE /agents/{id}/sign-ins/{key}` | This server's own route (`x-agentrun-serve: "signins/1"`): forgets one of the agent's [saved sign-ins](#saved-sign-ins), at its vendor and here. `409 sign_in_held` while a run holds its save lease, or while a run it was handed is still going. |
 | `POST /agents/{id}/runs`, `GET /agents/{id}/runs` | A run of the current revision, or of `revision`. An agentic run's input is `{content: string}`; a workflow run's is what its workflow's input schema takes. `file_ids` names [uploaded](#uploads) files, copied into the run's `work/inputs/` before it starts and named in its first message. `labels` (this server's own, `runlabels/1`) is the caller's map of its own strings for the run: at most 16 keys, each 1 to 63 letters, digits, `.`, `_`, `-` or `/` starting with a letter or a digit, each value 1 to 256 characters with no control character; kept as given, served as `labels` on every read of the run (`{}` when none), never read by the server otherwise, so no place for a secret. The agent's runs, newest first; `label` filters them as `GET /runs` does. |
-| `GET /runs` | Every agent's runs, newest first, a page of at most 100; `agent`, `revision` and `status` narrow it, `label=<key>:<value>` (`runlabels/1`, split at the first `:`, once per request) keeps the runs holding that label, `source=<name>` (`runsource/1`, once per request) keeps the runs imported from that source (its name as `imported_from.source` holds it: `claude-code`, `codex`, ...) and `source=live` the runs made here, not imported, `from` and `to` (`runwindow/1`, RFC 3339 date-times with their zone, each once) keep the runs started in [from, to), `model=<provider/model>` (`runmodel/1`, once) the runs that sent at least one request to that model (its exact name as their metrics hold it; a run counts from its first finished turn, as its metrics are written each time a turn ends), and `archived=true` lists only archived ones. A failed run's summary carries its `error`, and a waiting run's its `pending`. |
+| `GET /runs` | Every agent's runs, newest first, a page of at most 100; `agent`, `revision` and `status` narrow it, `label=<key>:<value>` (`runlabels/1`, split at the first `:`, once per request) keeps the runs holding that label, `source=<name>` (`runsource/1`, once per request) keeps the runs imported from that source (its name as `imported_from.source` holds it: `claude-code`, `codex`, ...) and `source=live` the runs made here, not imported, `from` and `to` (`runwindow/1`, RFC 3339 date-times with their zone, each once) keep the runs started in [from, to), `model=<provider/model>` (`runmodel/1`, once) the runs that sent at least one request to that model (its exact name as their metrics hold it; a run counts from its first finished turn, as its metrics are written each time a turn ends), and `archived=true` lists only archived ones. A failed run's summary carries its `error`, and a waiting run's its `pending`. Without `scope`, here and on an agent's runs, `cursor` and `next_cursor` are the base64url, unpadded, of a decimal offset into the newest-first list (`MjA` reads from row 20); a host that merges this list with runs of its own may compute one from its offset. |
 | `GET /runs/{id}` | The run: its revision, kind, status, state, result, error, `pending` (this server's own, `pending/1`: what a waiting run waits on, by `kind`: `{kind: "question", question, asked_at}` for a question it asked a person (a backend that sets the question a deadline adds `expires_at`; this server sets none); `approval` for a tool call held for a person's approval, with the tool, its arguments and its price; `budget` for a run paused at its cap ([a run paused at its cap](#a-run-paused-at-its-cap)); `{kind: "browser", instruction, completion_condition, asked_at, expires_at}` for its agent's ask for the owner in its browser; or `{kind: "computer", computer: "desktop" \| "phone", instruction, completion_condition, asked_at, expires_at}` for its agent's ask for the owner on its desktop or phone; else null, a stopped turn's included) and cost (`basis` `reported`, `estimate` or `unpriced`, with its model requests' `tokens`: [A run's cost](#a-runs-cost-its-tokens-and-its-basis); $0 before its first model request, a cancelled run's included). |
 | `GET /runs/{id}/timeline` | JSON pages with the change-number cursor (`after`, `next_after`, `reset`, `drop`, `has_more`, `final`, `wait_ms` long poll, and this server's own `limit`, 1 to 500 rows a page, default 500), or server-sent events with `Accept: text/event-stream` (`id` is the cursor, `Last-Event-ID` resumes). Rows sort by `seq`; the usage row (`Cost so far`), the run's running total, is always the last row, and moves to the end when a row comes after it. Beside the rows, `in_flight`: what a live run waits on now, each model request sent and not answered (from its booking's `runner.request`, stamped `at` when it left) and each tool call not returned, from when it was sent; empty once the run is final. A request sent or answered is a change of the page, as a row is. |
-| `POST /runs/{id}/messages` | To an agentic run: `steer` while the agent works, `answer` when it asked the person, `follow_up` after a stop or after it completed: a completed run opens again, the same run on its own session and store, takes a place under `--max-runs` (it waits for one when none is free), and completes again. A failed or cancelled run, an archived run and a run of an archived agent are `409 not_continuable` (a run of an agent [being deleted](#deleting-an-agent-another-system-owns), `409 agent_not_runnable`); a workflow run takes none (`501`). The model gets `content`; a host that wraps the person's words in its own text (an earlier report, turn instructions) sends their words alone as `said` (`messagesaid/1`), which the run's [learning](#learning) keeps in place of `content` (at most 4,000 characters, not empty after trimming, else `422 input_invalid` at `said`; `features.messages.said` says a server takes it). |
+| `POST /runs/{id}/messages` | To an agentic run: `steer` while the agent works, `answer` when it asked the person, `follow_up` after a stop or after it completed: a completed run opens again, the same run on its own session and store, takes a place under `--max-runs` (it waits for one when none is free), and completes again. A failed or cancelled run, an archived run and a run of an archived agent are `409 not_continuable` (a run of an agent [being deleted](#deleting-an-agent-another-system-owns), `409 agent_not_runnable`); a workflow run takes none (`501`). The model gets `content`; a host that wraps the person's words in its own text (an earlier report, turn instructions) sends their words alone as `said` (`messagesaid/1`), which the run's [learning](#learning) keeps in place of `content` (at most 4,000 characters, not empty after trimming, else `422 input_invalid` at `said`; `features.messages.said` says a server takes it). A host that cannot send `said` (the person's words past 4,000 characters, or not told apart from its own) sends `learn: false` (`messagelearn/1`) instead: the model still gets `content`, and the run's learning keeps nothing of the message, no correction line and no trace; `learn: false` with `said` is `422 input_invalid` `not_allowed` at `learn`; while a runner that does not know `learn` is there (a deploy that rolls the server before its runners: any runner but a release of 0.1.0-beta.70 or later or a canary of the server's own build; a server built from main between releases refuses it until 0.1.0-beta.70), `learn: false` is `503 unavailable`, retryable, nothing written, as that runner would keep the message's content: send it again once every runner has rolled; `features.messages.learn` says a server takes it. |
 | `POST /runs/{id}/stop`, `POST /runs/{id}/cancel` | Stop ends an agentic run's turn and leaves the run `input_required` and idle. Cancel ends a run `cancelled` once its process has exited. |
 | `POST /runs/{id}/archive`, `POST /runs/{id}/unarchive` | [Archiving](#archiving) one run. Answers the run, with `archived_at`. |
 | `GET /runs/{id}/files`, `GET /runs/{id}/files/{path}` | The files under the run's `work/`, raw, one byte range at a time on asking (`Range`, `206`); and its screen recordings under `recordings/` ([A video of each run](#computers)). |
@@ -4270,18 +4280,21 @@ backend that forgot the header is refused rather than handed every tenant's rows
 as before.
 
 A request in a workspace is served only: the runs' reads and lists (`GET /runs`, `/runs/{id}`, its timeline, files,
-export, graph and trace), a run's message, stop, cancel, cap raise, pause, resume, archive, unarchive, grade, held start
+export, usage, graph and trace), a run's message, stop, cancel, cap raise, pause, resume, archive, unarchive, grade, held start
 and purge (`DELETE /runs/{id}`); the agents' list, read, create, revisions, definition and current revision,
 archive, unarchive, delete and package, a revision's skills, its home's list, reads and removals (not a write: nothing
 bounds a home's size on a disk the workspaces share), a run started on one, and its Archil disk (`/agents/{id}/archil`,
-read and removed); the computers this server offers (`GET /computers`, never a paired computer of the operator's) and the
+read and removed); what an agent learned (`GET /agents/{id}/learning`, its log `/learning/log` and a workflow draft's
+file `/learning/files/{file}`) and a run's learning (`GET /runs/{id}/learning`), each answered as a server that is not
+API-only answers them (with no header, an API-only server serves only the run's learning of the four); the computers this server offers (`GET /computers`, never a paired computer of the operator's) and the
 runs of the workspace's own going on one (`GET /computers/running`); a workflow's check (`POST /workflows/validate`); the
 templates' list, read, import, apply and delete (a bundled package stays `403`); the marketplace's list
 (`/marketplace/templates`, each entry's `here` naming only a package the workspace sees); the uploaded files' create,
 upload, list, read and delete (`/files`); the triggers' list, read, firings, create, edit, delete, run now and a
 webhook's new secret (`/triggers`); the MCP servers' list, names, read, preview, save, Composio save, refresh and delete
 (`/settings/mcp-servers`); and `/capabilities`, `/health` and `/openapi.json`. Every other route is `403 forbidden` with
-`details.reason: "not_scoped"`, a sign-in's removal among them (removing a secret takes the owner's session). An agent's
+`details.reason: "not_scoped"`, a sign-in's removal among them (removing a secret takes the owner's session), and so is
+every other learning route: its writes (the reset `DELETE /agents/{id}/learning` among them) and its other reads. An agent's
 package in a workspace reads the workspace's own MCP servers alone: a shared one is not the workspace's to read, so a
 granted tool of one is blocked as a server saved nowhere. In it, an agent, run, imported template package or file of
 another workspace (or of none)
@@ -4355,6 +4368,10 @@ Known limits:
 - Agent ids are the server's, not a workspace's. `createAgent` with a `definition.id` another workspace holds is
   `409 agent_exists`, so a caller-picked id tells a tenant that some workspace has it. Ids the server makes (UUIDv7) never
   collide; a backend that lets its tenants pick ids prefixes them with the workspace.
+- Run ids are the server's, not a workspace's. A run create with a `run_id` another workspace's run has is
+  `409 run_exists`, so a caller-picked run id tells a tenant that some run has it. A UUIDv7 minted at the request carries
+  74 random bits, so ids that tenants mint for themselves do not meet; a backend that takes a run id from its tenants
+  mints it itself or refuses one it did not mint.
 - Publisher trust is the server's. Once any workspace imports from a GitHub publisher with `trust_publisher`, every
   workspace imports from it without, and a dry run's `trusted: true` tells a workspace that some workspace trusted it.
 - `workspace-backfill` maps agents alone. A template package imported before the backend sent the header stays in no
@@ -4457,8 +4474,8 @@ the firing, except for its cap:
   the target has gained since when that is lower, which the host's may lower the same way: on an agent with a $5
   default, the host's 500 runs at 5 and its 1 at 1, and a target capped at 2 after the hand runs at 2.
 - Its effort is the target's when the target sets one, else the host's `effort`, else the agent's.
-- It runs on the agent's current revision and holds no computer: `revision`, `hold` or `hold_minutes` in the host's
-  body is refused with 422 `not_allowed`, naming the field.
+- It runs on the agent's current revision, holds no computer and gets a run id the server makes: `revision`, `hold`,
+  `hold_minutes` or `run_id` in the host's body is refused with 422 `not_allowed`, naming the field.
 - The rest of the host's body is taken as on any start: its `model_key`, `keys` and `mcp_auth` are sealed for the run.
 - Its input is the host's, followed by the trigger's last completed result when its source hands one on (a schedule
   does), as a run this server starts for it is.
@@ -5125,7 +5142,18 @@ left out: 2 sessions still being written: they come in next time
 
 1. `POST /agents/{id}/runs` starts the run in the store (`startRun`): one transaction writes a `queued` run, pinned to the
    agent's revision, with its launch record (the request, checked and resolved once, its model included). No process
-   starts for it.
+   starts for it. The run's id is the request's `run_id` when it sends one, else a UUIDv7 the server makes.
+   A caller that needs the id before the run exists (a host that queues runs and
+   records the id before the launch) mints a UUIDv7 and sends it as `run_id` on `POST /agents/{id}/runs` or `POST /runs`.
+   It is lowercase hex, version 7, variant `10`, its time any time in the past and at most 5 minutes ahead of the
+   server's clock; anything else is `422 input_invalid` at `run_id`, and nothing is made. An id a run already has is
+   `409 run_exists`, unless the same `Idempotency-Key` and body ask again, which answers the first create; the same key
+   with another `run_id` is `409 idempotency_mismatch`. The id is reserved in the store before anything is prepared
+   under it (its held files, its Mode 2 folder), so a second create asking for it while the first is still being made,
+   on this server or another on the store, is refused before it prepares anything: `409 idempotency_in_progress`
+   (retryable) under the first's key and body, `idempotency_mismatch` under its key with another body, `run_exists`
+   otherwise. A reservation a server left when it went down mid-create is taken over after 10 minutes.
+   `GET /capabilities` says the server takes the field (`features.caller_run_id`).
 2. A runner (by default the one beside the server) claims the `queued` run for 30 s and renews the claim every 10 s. At
    the claim it opens the run's folder (`DIR/disk/agents/<agent>/runs/<id>/work`), reads the launch record and picks
    the run's loop: a workflow revision runs on the workflow loop, a learning run on the learning loop, and every
@@ -5189,7 +5217,43 @@ A completed agentic run's `result` is `{output: null, final_answer}`; a complete
 Learning is off unless an agent's definition says `learning: true` (an agentic one: a workflow refuses the field). A
 definition that sets it keeps it on its revision, `false` included, and an edit that leaves it out keeps the agent's; one
 that never sets it stores nothing, so its revision id is the one it had before the switch. The server's `--learning off`
-turns learning off for every run it starts, whatever the agent says.
+turns learning off for every run it starts, whatever the agent says. A save there of a definition that asks to learn
+(`learning: true` or the loop's object, on any kind of agent) is not refused: it answers `201` (an edit `200`) with the
+learning kept as given and a warning in `warnings`, `{field: "definition.learning", reason: "not_allowed", message}`,
+saying the server's learning is off (`--learning`, `AGENTRUN_SERVE_LEARNING`) and its runs learn nothing until it is on.
+
+An agentic agent that asks to learn says so on its view (`GET /v2/agents`, `GET /v2/agents/{id}`), in `learning`, while
+`definition.learning` stays as saved: with the server's learning on, `{on: true, pending}`, `pending` how many of its
+learned workflow drafts wait for its owner's OK (left out when the count can't be read); off, `{on: false, reason:
+"learning_off", message}`, the message the save's warning words. An agent that doesn't ask to learn has no `learning`.
+
+A run can also ask for it at its start (`POST /v2/agents/{id}/runs`, the field `learning`):
+
+- `"use"`: the run starts from what its agent learned and keeps nothing (a held-out evaluation).
+- `{"settings": {...}}` (`capabilities.features.run_learning`): the run learns for its agent with those loop numbers,
+  whatever its revision's `learning` says, one that says none included. `settings` takes what a definition's `learning`
+  object takes (`compile_after`, `agree_min`, `audit_every`, ...), each left out at its default. The numbers stand for
+  that run: when its job compiles, the bar its check passes, how often its served answer is audited. The start must
+  bring its own `model_key` and `max_cost_usd`, else `400 learning_needs_cap` and nothing starts or is stored, since all
+  of its learning work spends that key inside that cap: the compile turn inside its claim, a check's replay runs on
+  their share of what the cap leaves, and an audit's shadow on what is left after that. A replay or a shadow that does
+  not fit is dropped before it starts, nothing spent, and says so in words in the run's `learning_work.dropped` and in a
+  `learning` row of its timeline. A follow-up keeps the numbers and spends its own key alone: once the run's turn ended
+  (which erases its key), a message to it must bring `model_key` (the run's `max_cost_usd` still caps it), else
+  `400 learning_needs_cap` and nothing is written, whatever key the server holds; a grade's words open no feedback round
+  on it. On a server whose learning is off the object is
+  `400 learning_off` ("Learning is off on this server."), nothing stored, and `features.run_learning` is `false`. Once
+  a run asked, its agent's own learning reads take the newer of its newest run that asked (from its start) and its
+  current revision (from its save): the agent's `learning.pending`, its learning loop and promotions reads, an owner's
+  replay and an audit's hold. So an agent whose definition has no learning reads as learning while its runs learn, a
+  revision saved after that run wins (one saying `learning: false` reads as not learning), and the next run that asks
+  wins again. The ask is recorded for the agent before the run is made: if that write fails the start is refused with a
+  5xx and nothing is made. Each ask is recorded on its own, so starts never wait on each other: however many asking
+  runs an agent has, any number of starts at once are each recorded and none is refused. Of starts that overlap, the
+  agent reads the newest whose run was made; one that makes no run never hides the one before it. A purged run (`DELETE /v2/runs/{run_id}`) no longer counts: the agent reads the newest
+  asking run still there. An inline run (`POST /v2/runs`) takes `"use"` alone. The object on a start a trigger
+  makes (a launch hook host's `trigger_firing`) or on a workflow revision's is `422` at `learning`, nothing stored: a
+  run a trigger starts keeps its revision's learning, and a workflow's run learns nothing.
 
 An agent learns two things. Its owner's corrections: the words they give after a run (a grade's, or a message after
 the job's first) become one line of the agent's `corrections.md`, and every later run reads the file whole. And its
@@ -5243,10 +5307,12 @@ Each run of an agent that learns starts from the agent's newest save when the ru
 
 - The run's launch record pins that save's id (`learning.seed`). It is written once: a resume or a follow-up reads the
   same save, however the agent's learning moves on.
-- The agent's corrections go into the run's instructions after the agent's, under `# Learned`, so a run reads them
-  whatever its tools: `corrections.md` whole, after one line that says they are its owner's standing corrections, to
-  follow each one that applies. Nothing picks, ranks or summarizes them: the file's cap keeps it whole. A run with no
-  corrections yet reads "Nothing learned yet." there; a run that does not learn gets no `# Learned`. The text is cut of the server's secrets as they are when the run is made, as a person's reads are. That is
+- The agent's corrections go into the run's system prompt after the agent's instructions and its output contract (the
+  schema its answer ends with), under `# Learned`, so a run reads them whatever its tools: `corrections.md` whole, after
+  one line that says they are its owner's standing corrections, to follow each one that applies, and before one that
+  says they cover everything the run hands back, files it writes as its report included, with an ending a correction
+  asks for going just before the answer's closing json block. Nothing picks, ranks or summarizes them: the file's cap
+  keeps it whole. A run with no corrections yet reads "Nothing learned yet." there; a run that does not learn gets no `# Learned`. The text is cut of the server's secrets as they are when the run is made, as a person's reads are. That is
   pi's system prompt and claude-agent's and codex's instructions: the same channel `CLAUDE.md` and `AGENTS.md` travel
   in. No file is written into the run's work. The pin keeps the section the run reads (`section`), so a resume or a
   follow-up reads the same.
@@ -5292,7 +5358,7 @@ agent's learning cannot be read, the run starts with nothing learned (`seed_fail
 When a run that learns answers or fails, its end step (`src/runner/reflect-hook.ts`) keeps two things, one save a
 round on the agent's learning, whatever its harness:
 
-- Its owner's words. A grade's words, or a message they sent after the job's first (its `said` when sent), become one line of
+- Its owner's words. A grade's words, or a message they sent after the job's first (its `said` when sent; nothing of one sent with `learn: false`), become one line of
   `corrections.md`, with no model turn: `- ` and the words, whitespace folded. A line that holds one of the server's
   secrets, text shaped like a secret or a hidden character, or that is past 8192 bytes alone, is refused whole,
   nothing of it written, and the run's learning says why (`problems`). A line that would take the file past 8192
@@ -5301,7 +5367,17 @@ round on the agent's learning, whatever its harness:
   promotion check judges a replay of the run against its recorded answer as the correction changes it, the agent's
   answer counted wrong: only the fast model's verdict, asked with the correction, says a draft agrees, never equal
   answers alone. With no such verdict (no fast model, or its request failed) that input is unjudged, since a message may
-  be a question or thanks rather than a correction.
+  be a question or thanks rather than a correction. A correction merged after a learned workflow was promoted holds it:
+  the next run it would serve goes to the agent, which reads the correction, and that run's end asks the workflow's one
+  revise under the run's own cap (none when the cap can't cover it; the next run tries again). The revision serves once
+  its replay check passes. Once one claim holds it, no claim serves it, two claims at once included. A run launched
+  before a correction merged and not started yet reads the agent's learning again at its first claim, so its
+  `# Learned` and the revise it asks carry the correction. The run that kept the correction says when it applies
+  (`correction_applies`), about the revision a run of its job would be served and the one a revise would rewrite (the
+  workflow's newest revision that takes the run's input): `now`, from the next run, when no learned workflow answers the
+  job, or only an older revision does in place of a newest one that does not take the input, which no revise reaches;
+  `after_revise`, when the newest revision is the one serving, or is held at its check with its revise not asked yet;
+  or `waits`, when the workflow's one revise was asked already or a revision of it is still in its check.
 - Its job, when a compile is due: once the agent has its `learning.compile_after` completed runs (20 by default) and no
   learned workflow, or once per hold of one its promotion held, the server asks the same session one more turn, under
   the fixed request id `learn-reflect-<run id>` and the origin `reflect`, so a server that restarts mid-turn asks again
@@ -5581,6 +5657,8 @@ were reached. Nothing is priced here, and nothing is rounded to a billing increm
   fires at each end. A later read with another `ended_at`, or null, means the run moved since.
 - `lines` and `total` are null, with `reason`, while the run is at work (`running`), for a run whose figure is not its
   booking's (`not_booked`: an imported, native or SDK run, or a CLI run whose model requests went past its proxy). A
+  host that bills in credits answers `credits` (`credits/1`) for a run it billed that way, with `credits_charged`,
+  `credits_held` and `charge_state` beside it, as on the run's `cost`; this server bills in dollars and never does. A
   learning run a follow-up opened again has lines (`runusage/6`; before, `reopened` and none): its job's and every
   follow-up turn's up to its latest end, each round's end-of-run turn left out. Each end's lines hold the last end's and
   what the follow-up added, so a reader that bills each end bills the difference.
@@ -5779,8 +5857,8 @@ after a restart alike. A run whose requests read the cache spends less than its 
 spent its whole cap; output is clamped to what is left after the input (below), so a run is parked only when what is
 left cannot pay its next request's whole input and a least answer.
 
-Near its cap, a run's model is told once to finish: when what is left (the cap less what was spent and what requests
-in flight are held at) is under three times the run's typical request, the next request of the run's own model carries
+Near its cap, a run's model is told once to finish: when what is left (the cap less what was spent and what is still out,
+counted as the wrap-up below counts it) is under three times the run's typical request, the next request of the run's own model carries
 "About $X left of this run's budget: finish now with your answer." at its end, and the Timeline shows it as the server's
 row ("AgentRun: About $X left …"). The typical request is the median of the run's own model's priced requests after the
 first (the first writes the cache), else that one, else, while nothing is priced, the next request at its input and a
@@ -5796,8 +5874,11 @@ back to answer), so the note tells the model what is left no later than its tool
 
 A capped run also stops calling tools before its cap stops it. It keeps back enough to answer: one typical step (its own
 answers' typical cost) and one final answer at its least, as the cap prices the main model's next request. Once what it
-has spent, plus what its requests and paid steps still out are held at (their worst case, as the cap counts them, a
-browser session's open reserve included), leaves less than that, the run's tool gate
+has spent, plus what is still out (each request in flight in any of the run's sessions, its own model's, a paid tool
+call's or a decision's, at the lesser of its hold and one typical step + the least answer, plus, while any is out, one
+typical step + the least answer for the conversation waiting on it, never more than their holds at worst case; a step
+that stays held at its hold: a browser session's open reserve, and a pending paid step, such as a queued job whose call
+has returned and whose quoted hold is close to what it bills), leaves less than that, the run's tool gate
 refuses every call a model makes, in every conversation of the run, on every harness, before any setting or approval
 is read, with one fixed text: "Budget nearly spent: stop calling tools and answer now from what you have." A call that
 would open a child conversation is refused the same way, so no new one starts. Nothing in flight is cut: a child still
@@ -5805,9 +5886,12 @@ working gets the same refusal on its next call and answers, a call a running too
 model requests are judged by the cap as before, so the run's final answer still lands. The cap stays the last line: a
 request that does not fit what is left is refused as above. The figure is read from the run's booking records at each
 call, never kept in memory, so a restart or a claim moved to another runner holds the same line, and a raise moves it.
-Several requests out at once hold far more than they cost, which is why a fan-out of children used to end a small cap
-with no answer at all: their holds count as taken, so the run stops calling tools while each of them, and the parent,
-still has room to answer. A simple run, with nothing else out, uses its cap up to its last step and answer. The run is
+Several requests out at once hold far more than they cost: a fan-out of children each streaming at once keeps room for
+each of them to take one more step and answer, and for the conversation waiting on them to answer after, never for the
+whole room the cap holds for each, so a child's reads
+beside its siblings' requests go on while the run has spent a fraction of its cap. The cap still holds each of those
+requests at its worst case: if they do spend it all, the next request that does not fit waits for them, then is refused
+as above, and the run pauses for a raise. A simple run, with nothing else out, uses its cap up to its last step and answer. The run is
 told what is left (its wrap-up note, above) no later than its first refused call. Its one known miss: a request that
 writes to its max output can still leave no room for the answer; then the run pauses for a raise rather than overspend.
 
@@ -5991,8 +6075,8 @@ burns. So a run has a limit on those requests: 60, or `AGENTRUN_FREE_MODEL_REQUE
 else refuses the server's start and the runner's). ChatGPT-plan requests and [Ollama's](#on-this-machines-ollama) don't count. Capabilities'
 `limits.free_model_requests` says it, and the console says "free model: up to 60 requests" beside the cap of an agent
 on a free model. A run may make that many; the next is not sent, and the run ends `failed` as one its
-cap ends, its error `spend_cap_reached`: "Not sent: this run reached its 60-request limit for free models." (the number
-is the limit). No raise lifts it, and it holds capped or not, on every harness: pi, claude-agent, codex, opencode and a
+cap ends, its error `spend_cap_reached`, `limit` `requests` (a dollar cap's end says `limit` `usd`): "Not sent: this run
+reached its 60-request limit for free models." (the number is the limit). No raise lifts it, and it holds capped or not, on every harness: pi, claude-agent, codex, opencode and a
 workflow's agent nodes. Every such request of the run counts, its own model's, its subagents', its side calls' (a
 compaction, a title), and one a crash cut, which is booked at $0, a known cost; a paid request, a paid tool call and a
 workflow's decision never count, and are never refused by it. The count is read from the run's booking records at each

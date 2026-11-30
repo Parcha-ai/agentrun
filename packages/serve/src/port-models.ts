@@ -38,8 +38,10 @@ export type ThinkingLevelMap = NonNullable<Model<Api>["thinkingLevelMap"]>;
  *  which takes no system message). `adaptiveThinking`: on Messages, the session asks its thinking level as an adaptive
  *  effort (pi-ai's `forceAdaptiveThinking`), never a token budget: the route's own translation reads that level back
  *  (model-route.ts LEVELS_BY_NAME). `translatedChatCompletions`: the Messages hop carries native Chat Completions
- *  reasoning and a conversation cache key; its thinking blocks may have no signature. */
-export type SessionLike = Partial<Pick<Model<Api>, "reasoning" | "cost" | "contextWindow" | "maxTokens" | "thinkingLevelMap">> & { readonly input?: readonly string[]; readonly inputLimits?: unknown; readonly developerRole?: boolean; readonly adaptiveThinking?: boolean; readonly translatedChatCompletions?: boolean };
+ *  reasoning and a conversation cache key; its thinking blocks may have no signature. `unsignedThinking`: the route
+ *  streams thinking with no signature, so the session sends it back as thinking (pi-ai's `allowEmptySignature`), which
+ *  the route drops, never as the assistant's text, pi-ai's choice for an unsigned block otherwise. */
+export type SessionLike = Partial<Pick<Model<Api>, "reasoning" | "cost" | "contextWindow" | "maxTokens" | "thinkingLevelMap">> & { readonly input?: readonly string[]; readonly inputLimits?: unknown; readonly developerRole?: boolean; readonly adaptiveThinking?: boolean; readonly translatedChatCompletions?: boolean; readonly unsignedThinking?: boolean };
 
 /** Pi's side port with its route's catalog metadata. A plain harness port remains valid; the kernel needs only the
  *  proxy coordinates, while the host's model client also keeps its reasoning, limits and translation settings. */
@@ -66,7 +68,7 @@ export function sessionModel(api: SessionPort["api"], url: string, model: string
     cost: like?.cost ?? { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
     contextWindow: like?.contextWindow ?? 200_000, maxTokens: like?.maxTokens ?? 32_000,
     ...(api === "openai-responses" ? { compat: { supportsDeveloperRole: like?.developerRole === true } } : {}),
-    ...(api === "anthropic-messages" && (like?.adaptiveThinking || like?.translatedChatCompletions) ? { compat: { forceAdaptiveThinking: true, ...(like.translatedChatCompletions ? { allowEmptySignature: true } : {}) } } : {}),
+    ...(api === "anthropic-messages" && (like?.adaptiveThinking || like?.translatedChatCompletions || like?.unsignedThinking) ? { compat: { ...(like.adaptiveThinking || like.translatedChatCompletions ? { forceAdaptiveThinking: true } : {}), ...(like.translatedChatCompletions || like.unsignedThinking ? { allowEmptySignature: true } : {}) } } : {}),
   } as unknown as Model<Api>;
 }
 
