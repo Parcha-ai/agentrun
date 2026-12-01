@@ -223,7 +223,9 @@ test("a runner told nothing of its server refuses it too: it fails closed", { ti
 test("a runner in a process of its own (agentrun-serve runner) refuses the claim of an opencode run before OpenCode starts", { timeout: 120_000 }, async (t) => {
   const queued = await queuedOpenCodeRun(t);
   const home = mkdtempSync(join(process.env.TMPDIR ?? tmpdir(), "agentrun-opencode-off-home-"));
-  const env = { PATH: `${dirname(process.execPath)}:/usr/bin:/bin`, HOME: home, XDG_CONFIG_HOME: home, TMPDIR: process.env.TMPDIR ?? tmpdir(), AGENTRUN_TELEMETRY: "0", AGENTRUN_ACCOUNTS: "0", AGENTRUN_RUN_USER: "same", ...queued.env };
+  // NODE_TEST_CONTEXT: the stand-in's own guard (a test runner's) holds in the runner's process too, so a runner that
+  // took the claim would start the fake OpenCode there.
+  const env = { PATH: `${dirname(process.execPath)}:/usr/bin:/bin`, HOME: home, XDG_CONFIG_HOME: home, TMPDIR: process.env.TMPDIR ?? tmpdir(), AGENTRUN_TELEMETRY: "0", AGENTRUN_ACCOUNTS: "0", AGENTRUN_RUN_USER: "same", NODE_TEST_CONTEXT: process.env.NODE_TEST_CONTEXT, ...queued.env };
   const child = spawn(process.execPath, [CLI, "runner", "--data", queued.server.data, "--name", "apart-1"], { env, stdio: ["ignore", "pipe", "pipe"] });
   const said = { out: "", err: "" };
   child.stdout.on("data", (chunk) => void (said.out += chunk));
