@@ -640,16 +640,24 @@ export interface ModelProxyHooks {
   cutRequest?(text: string): string;
 }
 
-/** The text block an image whose data holds a value the cut changes is sent as, in its place. */
+/** The text block an image whose data holds a value the cut changes is sent as, in its place; a document's, a file's
+ *  and an audio clip's, each named for what it was; and the one a turn whose every block was dropped keeps (blockOf). */
 export const IMAGE_REMOVED = "[an image was removed here: it held a secret the runner holds]";
+export const DOCUMENT_REMOVED = "[a document was removed here: it held a secret the runner holds]";
+export const FILE_REMOVED = "[a file was removed here: it held a secret the runner holds]";
+export const AUDIO_REMOVED = "[an audio clip was removed here: it held a secret the runner holds]";
+export const THINKING_REMOVED = "[a thinking block was removed here: it held a secret the runner holds]";
 
 /** What cutBody sends for a content block it reads whole (`block` as it came, `walked` each of its strings cut), or
  *  undefined for any other object, which is sent as walked:
- *  - an image or a document whose base64 the cut changes (Messages' `source.data`, Responses' `input_image` data URL,
- *    Chat Completions' `image_url.url`): a text block in its place, IMAGE_REMOVED, since "[redacted]" inside base64 is no
- *    image and its conversation fails at every later turn;
- *  - a thinking block (Messages' `thinking` with its `signature`) or a reasoning item (Responses' `reasoning`) whose text
- *    the cut changes: DROPPED with its signature, since its text may not change under the signature it was signed with.
+ *  - an image, a document, a file or an audio clip whose base64 the cut changes (Messages' `source.data`; Responses'
+ *    `input_image` data URL and `input_file` `file_data`; Chat Completions' `image_url.url`, `file.file_data` and
+ *    `input_audio.data`): a text block in its place, named for what it was, since "[redacted]" inside base64 is no
+ *    image or file and its conversation fails at every later turn;
+ *  - a thinking block (Messages' `thinking` with its `signature`) whose text or signature the cut changes, a
+ *    `redacted_thinking` block whose data it changes, or a reasoning item (Responses' `reasoning`) whose summary,
+ *    content or encrypted content it changes: DROPPED whole, since none may change under the signature it was signed
+ *    with. A turn left with no block keeps THINKING_REMOVED (cutBody), as no API takes an empty content array.
  *  A block whose data or text the cut keeps is sent as it came. */
 function blockOf(block: Record<string, unknown>, walked: Record<string, unknown>): unknown {
   const changed = (path: string[]): boolean => {
@@ -663,16 +671,25 @@ function blockOf(block: Record<string, unknown>, walked: Record<string, unknown>
   };
   switch (block.type) {
     case "image":
-    case "document":
       return changed(["source", "data"]) ? { type: "text", text: IMAGE_REMOVED } : undefined;
+    case "document":
+      return changed(["source", "data"]) ? { type: "text", text: DOCUMENT_REMOVED } : undefined;
     case "input_image":
       return changed(["image_url"]) ? { type: "input_text", text: IMAGE_REMOVED } : undefined;
+    case "input_file":
+      return changed(["file_data"]) ? { type: "input_text", text: FILE_REMOVED } : undefined;
     case "image_url":
       return changed(["image_url", "url"]) ? { type: "text", text: IMAGE_REMOVED } : undefined;
+    case "file":
+      return changed(["file", "file_data"]) ? { type: "text", text: FILE_REMOVED } : undefined;
+    case "input_audio":
+      return changed(["input_audio", "data"]) ? { type: "text", text: AUDIO_REMOVED } : undefined;
     case "thinking":
-      return typeof block.signature === "string" && changed(["thinking"]) ? DROPPED : undefined;
+      return typeof block.signature === "string" && (changed(["thinking"]) || changed(["signature"])) ? DROPPED : undefined;
+    case "redacted_thinking":
+      return changed(["data"]) ? DROPPED : undefined;
     case "reasoning":
-      return JSON.stringify(block.summary) !== JSON.stringify(walked.summary) || JSON.stringify(block.content) !== JSON.stringify(walked.content) ? DROPPED : undefined;
+      return JSON.stringify(block.summary) !== JSON.stringify(walked.summary) || JSON.stringify(block.content) !== JSON.stringify(walked.content) || changed(["encrypted_content"]) ? DROPPED : undefined;
     default:
       return undefined;
   }
@@ -684,8 +701,8 @@ const DROPPED = Symbol("dropped");
 /** `body` with every string in it given to `cut` and sent as it returns it: each value, and each object's name (two
  *  names cut to one are both kept, the later ones numbered " (2)", " (3)"). A number whose digits `cut` changes is sent
  *  as REDACTED, a string (a held value of digits alone, written as a JSON number). A content block that cannot be sent
- *  cut (an image's base64, a thinking block's signed text) is sent in another form, or left out (blockOf). Everything
- *  else is as it was. */
+ *  cut (an image's base64, a thinking block's signed text) is sent in another form, or left out (blockOf); a `content`
+ *  array left with no block that had some keeps one text block, THINKING_REMOVED. Everything else is as it was. */
 export function cutBody(body: unknown, cut: (text: string) => string): unknown {
   const walk = (one: unknown): unknown => {
     if (typeof one === "string") return cut(one);
@@ -700,8 +717,12 @@ export function cutBody(body: unknown, cut: (text: string) => string): unknown {
       const once = cut(key);
       let name = once;
       for (let n = 2; Object.hasOwn(out, name); n++) name = `${once} (${n})`;
+      const value = (one as Record<string, unknown>)[key];
+      let walked = walk(value);
+      // Every block of a turn dropped (a thinking block alone): one text block, as no API takes an empty content array.
+      if (key === "content" && Array.isArray(value) && value.length > 0 && Array.isArray(walked) && walked.length === 0) walked = [{ type: "text", text: THINKING_REMOVED }];
       // Defined, not assigned: a name such as `__proto__` stays a name of the body's.
-      Object.defineProperty(out, name, { value: walk((one as Record<string, unknown>)[key]), enumerable: true, writable: true, configurable: true });
+      Object.defineProperty(out, name, { value: walked, enumerable: true, writable: true, configurable: true });
     }
     const block = typeof (one as Record<string, unknown>).type === "string" ? blockOf(one as Record<string, unknown>, out) : undefined;
     return block === undefined ? out : block;

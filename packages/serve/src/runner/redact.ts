@@ -3,6 +3,7 @@
 // loop's failed end), the runner's events, and the model route's error text that pi records. Each passes through the one
 // function made here, which puts "[redacted]" in place of every secret value the runner holds, in every form a value
 // can take in text (key-refusal.ts redactedAnswer: as written, JSON-escaped, base64, hex and percent-encoded).
+import { isUtf8 } from "node:buffer";
 import { heldNumber, redactedAnswer } from "../key-refusal.js";
 import { heldNeedles, MIN_SECRET, valueMatcher } from "../learn/secrets.js";
 import { cutAt, merged } from "../redact/match.js";
@@ -91,9 +92,11 @@ export function mustSeed(redact: Redact): void {
  *  as it was, so a request stays the request it was (an image's base64, a tool's arguments) less the secrets in it. A
  *  text that still holds a held value after those cuts, in a form no cut in place covers (a value some of whose letters
  *  are percent-encoded, as a URL may carry it: valueMatcher reads it decoded), is put as "[redacted]" whole, as the
- *  answer redactor puts a text it cannot cut. So is a text whose decodings hold one (decodedReads: a value percent-encoded
- *  twice or three times, base64 of a percent-encoded value, base64 of its base64). Its forms are found again only when
- *  the values change (a claim holds more). A redactor that does not know its values cuts `text` with itself, whole. */
+ *  answer redactor puts a text it cannot cut. So is a text whose decodings hold one, read with the same matcher
+ *  (decodedReads: percent and base64 decoded again and again, a value percent-encoded four times, base64 of a form the
+ *  matcher reads), and a text it does not read at all, at once: one with more than PERCENT_CAP percent escapes, or whose
+ *  decodings come to more than READ_BUDGET characters. Its forms are found again only when the values change (a claim
+ *  holds more). A redactor that does not know its values cuts `text` with itself, whole. */
 export function requestCut(redact: Redact): (text: string) => string {
   let values: readonly string[] = [];
   let shortest = Infinity;
@@ -120,9 +123,7 @@ export function requestCut(redact: Redact): (text: string) => string {
     if (values.length === 0 || text.length < shortest) return text;
     const known = kept.get(text);
     if (known !== undefined) return known;
-    const spans = merged(heldSpans(text, values));
-    const cut = spans.length ? cutAt(text, spans) : text;
-    const out = left(cut) || decodedReads(cut).some((read) => values.some((value) => read.includes(value))) ? "[redacted]" : cut;
+    const out = cutOf(text, values, left);
     if (text.length >= CUT_KEPT_MIN && text.length <= CUT_KEPT_CHARS) {
       kept.set(text, out);
       keptChars += text.length;
@@ -136,35 +137,165 @@ export function requestCut(redact: Redact): (text: string) => string {
   };
 }
 
-/** How many times decodedReads decodes a text again. */
-const DECODE_DEPTH = 3;
-/** A run of percent-encoded bytes, and a run a base64 or base64url decoder reads (12 characters or more: 9 bytes). */
-const PERCENT_RUN = /(?:%[0-9A-Fa-f]{2})+/g;
-const BASE64_RUN = /[A-Za-z0-9+/_-]{12,}={0,2}/g;
+/** `text` as requestCut sends it, over `values` and their whole-text matcher `left`: "[redacted]" whole when it holds
+ *  more percent escapes than PERCENT_CAP (read before anything else, so a text of millions is never read), when a held
+ *  value stands in it after its in-place cuts, when a decoding of it holds one (decodedReads, each read with `left`),
+ *  or when its decodings come to more than READ_BUDGET characters; else its in-place cut. */
+function cutOf(text: string, values: readonly string[], left: (text: string) => boolean): string {
+  if (escapesOver(text, PERCENT_CAP)) return "[redacted]";
+  const spans = merged(heldSpans(text, values));
+  const cut = spans.length ? cutAt(text, spans) : text;
+  if (left(cut)) return "[redacted]";
+  const reads = decodedReads(cut);
+  return reads === undefined || reads.some(left) ? "[redacted]" : cut;
+}
 
-/** `text` with each run of percent-encoded bytes decoded as UTF-8; undefined when it holds none. */
-const percentDecoded = (text: string): string | undefined =>
-  /%[0-9A-Fa-f]{2}/.test(text) ? text.replace(PERCENT_RUN, (run) => Buffer.from(run.replaceAll("%", ""), "hex").toString("utf8")) : undefined;
+/** The most percent escapes requestCut reads in one text: the whole-text matcher reads each one decoded (~2.5 s for a
+ *  million), so a text with more is sent as "[redacted]" whole, unread. */
+export const PERCENT_CAP = 262_144;
+/** The most characters of decodings requestCut reads for one text (decodedReads): past it the text is "[redacted]". */
+export const READ_BUDGET = 1_000_000;
+/** The shortest piece of decoded text read: a held value is MIN_SECRET characters or more in every form. */
+const PIECE_MIN = MIN_SECRET;
+/** The shortest run of printable ASCII read from decoded binary bytes: random bytes (an image's) seldom hold one. */
+const BINARY_PIECE_MIN = 16;
+/** The shortest run a base64 or base64url decoder reads (12 characters: 9 bytes). */
+const BASE64_MIN = 12;
 
-/** Each run of `text` a base64 or base64url decoder reads, decoded as UTF-8, one to a line; undefined when it holds none. */
-const base64Decoded = (text: string): string | undefined => {
-  const runs = text.match(BASE64_RUN);
-  return runs ? runs.map((run) => Buffer.from(run.replaceAll("-", "+").replaceAll("_", "/"), "base64").toString("utf8")).join("\n") : undefined;
-};
+/** Whether `text` holds more than `cap` percent escapes ("%" and two hex digits), counted until it does. */
+function escapesOver(text: string, cap: number): boolean {
+  let count = 0;
+  for (let at = text.indexOf("%"); at !== -1; at = text.indexOf("%", at + 1)) {
+    if (hexDigit(text.charCodeAt(at + 1)) >= 0 && hexDigit(text.charCodeAt(at + 2)) >= 0 && ++count > cap) return true;
+  }
+  return false;
+}
 
-/** What a reader gets back from `text` by decoding it again and again, up to `depth` times: its percent-encoded runs
- *  decoded, and its base64 runs decoded, each of those decoded the same way in turn (`%256E` read as `%6E`, then `n`;
- *  base64 of `%6E...` read as `%6E...`; base64 of base64). `text` itself is not among them. A matcher that reads one
- *  level of each encoding (valueMatcher) reads `text`; each of these is read for a held value as it stands, which costs
- *  little on a large one (an image's base64 decoded is its bytes). */
-export function decodedReads(text: string, depth = DECODE_DEPTH): string[] {
+/** A hex digit's value, or -1 (NaN, past a text's end, too). */
+function hexDigit(code: number): number {
+  if (code >= 48 && code <= 57) return code - 48;
+  if (code >= 65 && code <= 70) return code - 55;
+  if (code >= 97 && code <= 102) return code - 87;
+  return -1;
+}
+
+/** A character a base64 or base64url decoder reads. */
+const base64Char = (code: number): boolean => (code >= 65 && code <= 90) || (code >= 97 && code <= 122) || (code >= 48 && code <= 57) || code === 43 || code === 47 || code === 45 || code === 95;
+
+/** `text` with each run of percent-encoded bytes decoded: as UTF-8 when it is, else its runs of printable ASCII on lines
+ *  of their own (asciiRuns); undefined when it holds none. Found by a scan, not a regular expression, so a text of any
+ *  length is read. */
+function percentDecoded(text: string): string | undefined {
+  const parts: string[] = [];
+  let from = 0;
+  for (let at = text.indexOf("%"); at !== -1; ) {
+    const bytes: number[] = [];
+    let end = at;
+    for (;;) {
+      if (text.charCodeAt(end) !== 37) break;
+      const high = hexDigit(text.charCodeAt(end + 1));
+      const low = hexDigit(text.charCodeAt(end + 2));
+      if (high < 0 || low < 0) break;
+      bytes.push(high * 16 + low);
+      end += 3;
+    }
+    if (bytes.length) {
+      const run = Buffer.from(bytes);
+      parts.push(text.slice(from, at), isUtf8(run) ? run.toString("utf8") : `\n${asciiRuns(run, PIECE_MIN)}\n`);
+      from = end;
+    }
+    at = text.indexOf("%", Math.max(end, at + 1));
+  }
+  if (!parts.length) return undefined;
+  parts.push(text.slice(from));
+  return parts.join("");
+}
+
+/** Each run of `text` a base64 or base64url decoder reads (BASE64_MIN characters or more; a run wrapped onto lines, as
+ *  MIME and PEM write one, is one run), decoded at each of its 4 alignments, since a run glued to a path or a word
+ *  (`/files/<base64>`, `Bearer<base64>`) starts off its own; of each decoding, its text alone (readable). Undefined when
+ *  `text` holds no run. Found by a scan, not a regular expression, so a run of any length (an image's) is read. */
+function base64Decoded(text: string): string | undefined {
+  const out: string[] = [];
+  const { length } = text;
+  let at = 0;
+  while (at < length) {
+    if (!base64Char(text.charCodeAt(at))) {
+      at++;
+      continue;
+    }
+    let end = at;
+    let wrapped = false;
+    for (;;) {
+      while (end < length && base64Char(text.charCodeAt(end))) end++;
+      const next = text.charCodeAt(end) === 13 && text.charCodeAt(end + 1) === 10 ? end + 2 : text.charCodeAt(end) === 10 ? end + 1 : -1;
+      if (next === -1 || !base64Char(text.charCodeAt(next))) break;
+      wrapped = true;
+      end = next;
+    }
+    if (end - at >= BASE64_MIN) {
+      const run = wrapped ? text.slice(at, end).replace(/[\r\n]/g, "") : text.slice(at, end);
+      for (let offset = 0; offset < 4; offset++) {
+        const piece = readable(Buffer.from(offset ? run.slice(offset) : run, "base64"));
+        if (piece) out.push(piece);
+      }
+    }
+    at = end;
+  }
+  return out.length ? out.join("\n") : undefined;
+}
+
+/** The text of decoded `bytes`. Text (UTF-8 throughout) is itself, cut at each control character (tab and line
+ *  breaks aside) into pieces of PIECE_MIN characters or more; binary bytes (an image's, compressed, so read as random)
+ *  give only their runs of printable ASCII of BINARY_PIECE_MIN bytes or more (a PNG's text chunk, a PDF's strings).
+ *  One piece to a line. */
+function readable(bytes: Buffer): string {
+  return isUtf8(bytes) ? piecesOf(bytes.toString("utf8")) : asciiRuns(bytes, BINARY_PIECE_MIN);
+}
+
+/** Each run of `min` or more printable ASCII bytes of `bytes` (tab and line breaks among them), one to a line. */
+function asciiRuns(bytes: Buffer, min: number): string {
+  const pieces: string[] = [];
+  let from = 0;
+  for (let at = 0; at <= bytes.length; at++) {
+    const byte = at < bytes.length ? bytes[at]! : 0;
+    if (byte === 9 || byte === 10 || byte === 13 || (byte >= 32 && byte < 127)) continue;
+    if (at - from >= min) pieces.push(bytes.toString("latin1", from, at));
+    from = at + 1;
+  }
+  return pieces.join("\n");
+}
+
+/** `text` cut at each control character (tab and line breaks aside) into pieces of PIECE_MIN characters or more, one to
+ *  a line: `text` itself when it holds none. */
+function piecesOf(text: string): string {
+  const pieces: string[] = [];
+  let from = 0;
+  for (let at = 0; at <= text.length; at++) {
+    const code = at < text.length ? text.charCodeAt(at) : 0;
+    if (code === 9 || code === 10 || code === 13 || (code >= 32 && code !== 127)) continue;
+    if (at - from >= PIECE_MIN) pieces.push(from === 0 && at === text.length ? text : text.slice(from, at));
+    from = at + 1;
+  }
+  return pieces.join("\n");
+}
+
+/** What a reader gets back from `text` by decoding it again and again: its percent-encoded runs decoded, and its base64
+ *  runs decoded at each alignment (base64Decoded), each of those decoded the same way in turn (`%256E` read as `%6E`,
+ *  then `n`; base64 of `%6E...` read as `%6E...`; base64 of base64), until nothing new comes back. `text` itself is not
+ *  among them. Undefined when they come to more than `budget` characters: a text that costs more to read than that is
+ *  not read. Each decoding is shorter than what it was read from, or a few alignments of it, so the reads end. */
+export function decodedReads(text: string, budget = READ_BUDGET): string[] | undefined {
   const seen = new Set<string>([text]);
+  let spent = 0;
   let level = [text];
-  for (let round = 0; round < depth && level.length > 0; round++) {
+  while (level.length > 0) {
     const next: string[] = [];
     for (const read of level) {
       for (const decoded of [percentDecoded(read), base64Decoded(read)]) {
         if (decoded === undefined || seen.has(decoded)) continue;
+        spent += decoded.length;
+        if (spent > budget) return undefined;
         seen.add(decoded);
         next.push(decoded);
       }

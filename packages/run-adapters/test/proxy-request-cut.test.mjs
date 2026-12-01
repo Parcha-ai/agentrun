@@ -142,3 +142,52 @@ test('an image whose data holds a held value is sent as a text block in its plac
   assert.equal(sent.input[1].content[0].type, 'text');
   for (const block of JSON.stringify(sent).match(/"data":"[^"]*"/g) ?? []) assert.match(block, /^"data":"[A-Za-z0-9+/]*={0,2}"$/, 'no base64 is cut inside');
 });
+
+test('a file, an audio clip or a document whose data holds a held value is sent as a text block naming what was removed; a thinking block whose signature or a redacted_thinking block whose data holds one is dropped whole; a turn left with no block keeps a text block', async (t) => {
+  // MUTATION: blockOf without input_file, file or input_audio cuts "[redacted]" into their base64; a turn whose only
+  // block is dropped is sent with an empty content array; a signature or redacted_thinking data is cut inside.
+  const b64 = (text) => Buffer.from(text).toString('base64');
+  const both = (text) => cut(text).replaceAll(b64(CANARY), '[redacted]');
+  const data = b64(`${CANARY}-and-the-rest-of-the-file`);
+  const SIG = 'EqQBCkYIBxgCKkBfakeSignatureForTests';
+  const body = {
+    model: 'm',
+    messages: [
+      { role: 'user', content: [{ type: 'document', source: { type: 'base64', media_type: 'application/pdf', data } }, { type: 'text', text: 'read it' }] },
+      { role: 'assistant', content: [{ type: 'thinking', thinking: `I saw ${CANARY}.`, signature: SIG }] },
+      { role: 'user', content: 'go on' },
+      { role: 'assistant', content: [{ type: 'thinking', thinking: 'fine', signature: `${SIG}${CANARY}` }, { type: 'redacted_thinking', data: `opaque${CANARY}opaque` }, { type: 'redacted_thinking', data: 'EmwKAhgBEgyOpaqueAndClean' }, { type: 'text', text: 'ok' }] },
+    ],
+    input: [
+      { role: 'user', content: [{ type: 'input_file', filename: 'a.pdf', file_data: `data:application/pdf;base64,${data}` }, { type: 'input_text', text: 'read it' }] },
+      { type: 'reasoning', id: 'rs_1', summary: [], encrypted_content: `gAAAA${CANARY}` },
+      { role: 'user', content: [{ type: 'file', file: { filename: 'a.pdf', file_data: `data:application/pdf;base64,${data}` } }, { type: 'input_audio', input_audio: { format: 'wav', data } }] },
+    ],
+  };
+  const hooks = { beforeRequest: async () => undefined, afterRequest: async () => {}, cutRequest: both };
+  const got = await asked(t, hooks, body);
+  assert.equal(got.status, 200, got.text);
+  const [raw] = got.sent;
+  assert.ok(!raw.includes(CANARY) && !raw.includes(b64(CANARY)), raw);
+  const sent = JSON.parse(raw);
+  const [document, read] = sent.messages[0].content;
+  assert.equal(document.type, 'text');
+  assert.match(document.text, /^\[a document was removed here/, 'a document is named a document');
+  assert.equal(read.text, 'read it');
+  assert.equal(sent.messages[1].content.length, 1, 'a turn whose only block was dropped keeps one block');
+  assert.equal(sent.messages[1].content[0].type, 'text');
+  assert.match(sent.messages[1].content[0].text, /^\[a thinking block was removed here/);
+  assert.deepEqual(sent.messages[3].content, [{ type: 'redacted_thinking', data: 'EmwKAhgBEgyOpaqueAndClean' }, { type: 'text', text: 'ok' }], 'the signed and the redacted thinking that held a value are dropped whole; the clean one is kept as it came');
+  assert.deepEqual(sent.input.map((item) => item.type ?? item.role), ['user', 'user'], 'the reasoning item whose encrypted content held a value is dropped');
+  const [file, text] = sent.input[0].content;
+  assert.deepEqual([file.type, text.type], ['input_text', 'input_text']);
+  assert.match(file.text, /^\[a file was removed here/);
+  const [chatFile, audio] = sent.input[1].content;
+  assert.deepEqual([chatFile.type, audio.type], ['text', 'text']);
+  assert.match(chatFile.text, /^\[a file was removed here/);
+  assert.match(audio.text, /^\[an audio clip was removed here/);
+  const blocks = JSON.stringify(sent);
+  for (const field of blocks.match(/"(data|file_data)":"[^"]*"/g) ?? []) assert.match(field, /^"(data|file_data)":"(data:[^,"]*;base64,)?[A-Za-z0-9+/]*={0,2}"$/, 'no base64 is cut inside');
+  assert.ok(!/"content":\[\]/.test(blocks), 'no content array is empty');
+  assert.ok(!/"text":""/.test(blocks), 'no text block is empty');
+});
