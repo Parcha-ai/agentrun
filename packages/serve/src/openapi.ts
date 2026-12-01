@@ -4292,8 +4292,8 @@ const RUN_PLACE: Json = {
 };
 /** inlineagent/1: an agent's reference in the system that owns it, as POST /runs names it. */
 const EXTERNAL_REF = closed({
-  source: { type: "string", pattern: EXTERNAL_NAME.source, description: "The system that owns the agent, such as `grep`. No colon." },
-  kind: { type: "string", pattern: EXTERNAL_NAME.source, description: "What the agent is there, such as `expert`. No colon." },
+  source: { type: "string", pattern: EXTERNAL_NAME.source, description: "The system that owns the agent, such as `acme`. No colon." },
+  kind: { type: "string", pattern: EXTERNAL_NAME.source, description: "What the agent is there, such as `agent` or `playbook`. No colon." },
   id: { type: "string", minLength: 1, maxLength: 255, description: "The agent's id there." },
   version: { oneOf: [{ type: "string", minLength: 1, maxLength: 128 }, { type: "integer", minimum: 0 }], description: "The version there of the definition sent: one revision here per version, kept as text (7 and \"7\" are one version). A version's definition never changes: another under a version already run is 409 external_body_conflict." },
 }, "The agent's reference in the system that owns it: one agent here per source, kind and id; one revision per version.") as Json & { properties: Record<string, Json> };
@@ -5128,7 +5128,7 @@ export const REQUEST_EXAMPLES: Record<string, Record<string, { summary: string; 
     agentic: {
       summary: "A run, capped at $1, of version 3 of an agent another system owns, given inline",
       value: {
-        external: { source: "grep", kind: "expert", id: "due-diligence", version: 3 },
+        external: { source: "acme", kind: "agent", id: "due-diligence", version: 3 },
         definition: { name: "Due diligence", instructions: "Research the company you are given on the web and write a short brief: what it does, who runs it, red flags, and the sources you read.", tools: ["web_search", "web_fetch"] },
         input: { content: "Research https://stripe.com and write the brief." },
         max_cost_usd: 1,
