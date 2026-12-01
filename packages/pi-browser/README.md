@@ -272,7 +272,8 @@ The pi peers are `@earendil-works/pi-durable` and `chord` `1.5.2` exactly. CI te
   variant `publicDownload(url, { lookup?, fetchImpl?, signal?, maxBytes? })` (one file of any type, `{ url, status,
   contentType, bytes }`, `bytes` null for a status that is not 2xx; the same hops, checks and pinned dial as
   `publicFetch`, a declared length over `maxBytes` refused before the body is read and a body over it refused as it is
-  read), and `readPage(html, url, { deadlineMs?, signal? })`, with `isPrivateAddress` and `pinnedLookup`. `readPage` never holds
+  read), and `readPage(html, url, { deadlineMs?, signal? })`, with `isPrivateAddress` (which also counts the ranges in `CLUSTER_INTERNAL_CIDRS` as private, GKE's Service range
+  `34.118.224.0/20` when it is unset or blank) and `pinnedLookup`. `readPage` never holds
   the event loop: it drops a page's script, style, svg, noscript and template blocks, cuts what is left at
   `READ_MAX_CHARS` (`truncated`, with the page's length in `html_chars`), and converts it to markdown in a worker thread
   within `READ_DEADLINE_MS`, falling back to the page's plain text (`converted: "text"`). `browser_read`'s markdown goes
