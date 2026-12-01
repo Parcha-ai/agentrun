@@ -4339,6 +4339,13 @@ it. A request with no header has no workspace to bind: it names a disk no worksp
 none. A run in a workspace names no agent's own disk (`GET /agents/{id}/archil`) outside its workspace either, in the
 same words; an agent's own disk binds nothing.
 
+"First" counts the runs that named the disk before the server kept its binding (a store from an earlier version), each
+in its own workspace, else its agent's: a disk only one workspace's runs named is bound to that workspace at the next
+start or claim that names it, and one only runs in no workspace named is no workspace's to bind. A disk runs of two
+workspaces named, or of a workspace and of none, is refused to every caller: `422` at `archil_disk.disk_id`, reason
+`disk_shared`, naming no workspace. Each claim of a run on a launch disk checks the binding again, so a run queued or
+reopened on a disk another workspace holds fails at its claim, before any mount credential is minted.
+
 A computer paired with the server is the operator's own machine, never a workspace's. An agent create or definition edit
 in a workspace that names one as its computer's provider (or its place's box) is `422` at `definition.computer` (or
 `definition.place`), nothing written; a run of an agent in a workspace whose revision names one fails its claim with

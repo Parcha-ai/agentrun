@@ -19,7 +19,7 @@ import { SnapshotError, type SeedEntry, type SeedPreparation } from "./snapshots
 import { captureProject, type ProjectCaptureOptions } from "./capture-project.js";
 import { captureGit } from "./capture-git.js";
 
-type SourceStore = Pick<Store, "settings" | "sealedKeys">;
+type SourceStore = Pick<Store, "settings" | "sealedKeys" | "runs" | "agents">;
 export interface SourceWorkspaceOptions {
   readonly data: string;
   readonly sealKey: Buffer | undefined;
