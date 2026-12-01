@@ -4,7 +4,7 @@
 // function made here, which puts "[redacted]" in place of every secret value the runner holds, in every form a value
 // can take in text (key-refusal.ts redactedAnswer: as written, JSON-escaped, base64, hex and percent-encoded).
 import { heldNumber, redactedAnswer } from "../key-refusal.js";
-import { heldNeedles, MIN_SECRET } from "../learn/secrets.js";
+import { heldNeedles, MIN_SECRET, valueMatcher } from "../learn/secrets.js";
 import { cutAt, merged } from "../redact/match.js";
 import { heldSpans } from "../secret-rules.js";
 import { hostSecrets, keptSecrets, offeredHostSecrets, SECRET_NAMES } from "../secrets.js";
@@ -83,12 +83,15 @@ export function mustSeed(redact: Redact): void {
 /** The cut of a run's model requests (ModelPort.cutRequest): `text` with every place a value `redact` holds stands, in
  *  each form its held rule finds in place (secret-rules.ts heldSpans: as written, JSON-escaped, base64 and base64url at
  *  each offset, percent-encoded, hex, folded, split by one run of blanks), put as "[redacted]", and the rest of the text
- *  as it was, so a request stays the request it was (an image's base64, a tool's arguments) less the secrets in it. Its
- *  forms are found again only when the values change (a claim holds more). A redactor that does not know its values
- *  cuts `text` with itself, whole. */
+ *  as it was, so a request stays the request it was (an image's base64, a tool's arguments) less the secrets in it. A
+ *  text that still holds a held value after those cuts, in a form no cut in place covers (a value some of whose letters
+ *  are percent-encoded, as a URL may carry it: valueMatcher reads it decoded), is put as "[redacted]" whole, as the
+ *  answer redactor puts a text it cannot cut. Its forms are found again only when the values change (a claim holds
+ *  more). A redactor that does not know its values cuts `text` with itself, whole. */
 export function requestCut(redact: Redact): (text: string) => string {
   let values: readonly string[] = [];
   let shortest = Infinity;
+  let left: (text: string) => boolean = () => false;
   /** Each text of CUT_KEPT_MIN characters or more cut since the values last changed, and its cut: a conversation's
    *  every request carries its history again, which is cut once. At most CUT_KEPT_CHARS characters of texts, the
    *  oldest let go first. */
@@ -100,6 +103,7 @@ export function requestCut(redact: Redact): (text: string) => string {
     kept.clear();
     keptChars = 0;
     const needles = heldNeedles(values);
+    left = valueMatcher(values);
     shortest = Math.min(...[...needles.forms, ...needles.hexes, ...needles.folds].filter(Boolean).map((form) => form.length));
   };
   return (text) => {
@@ -111,7 +115,8 @@ export function requestCut(redact: Redact): (text: string) => string {
     const known = kept.get(text);
     if (known !== undefined) return known;
     const spans = merged(heldSpans(text, values));
-    const out = spans.length ? cutAt(text, spans) : text;
+    const cut = spans.length ? cutAt(text, spans) : text;
+    const out = left(cut) ? "[redacted]" : cut;
     if (text.length >= CUT_KEPT_MIN && text.length <= CUT_KEPT_CHARS) {
       kept.set(text, out);
       keptChars += text.length;
