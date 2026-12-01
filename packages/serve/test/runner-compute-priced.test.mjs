@@ -222,20 +222,28 @@ test("a run on an Agent37 computer whose create asks no size is priced at the si
 /** A stretch of the meter's clock (compute-cost.ts COMPUTE_STRETCH_S, in ms). */
 const STRETCH_MS = 300_000;
 
-/** The meter's clock and its stretches, the test's: `pass(ms)` moves the clock on and runs each stretch's tick. */
+/** The meter's clock and its stretches, the test's: `pass(ms)` moves the clock on and runs each tick that falls due, at
+ *  its own moment (a stretch cut to its budget's room ticks where it ends). */
 function testClock() {
   let at = Date.now();
   const ticks = new Set();
   return {
     now: () => at,
-    every: (tick) => {
-      const one = { tick };
+    every: (tick, ms) => {
+      const one = { tick, ms, due: at + ms };
       ticks.add(one);
       return () => ticks.delete(one);
     },
     pass(ms) {
-      at += ms;
-      for (const one of [...ticks]) one.tick();
+      const to = at + ms;
+      for (;;) {
+        const next = [...ticks].filter((one) => one.due <= to).sort((a, b) => a.due - b.due)[0];
+        if (!next) break;
+        at = Math.max(at, next.due);
+        next.due += Math.max(1, next.ms);
+        next.tick();
+      }
+      at = to;
     },
   };
 }
@@ -260,8 +268,14 @@ async function stretchRun(t, { where, capUsd }) {
     text: "done",
     wait: async (request) => {
       if (!request.path.endsWith("/v1/messages") || (asked += 1) !== 1) return;
-      clock.pass(STRETCH_MS);
-      await within(async () => (capUsd === undefined ? (await interval())?.bookedMs >= STRETCH_MS : paused.length > 0), 15_000);
+      if (capUsd === undefined) {
+        clock.pass(STRETCH_MS);
+        await within(async () => (await interval())?.bookedMs >= STRETCH_MS, 15_000);
+        return;
+      }
+      // Under a cap, a second at a time: each stretch is cut to its budget's room and ticks where it ends, so the clock
+      // never runs past a tick before its booking and next hold land. The request answers once the cap paused the run.
+      await within(async () => paused.length > 0 || (clock.pass(1_000), false), 15_000);
     },
   });
   let runner;
@@ -309,9 +323,32 @@ for (const where of ["runner", "process"]) {
     assert.ok(Math.abs(row.costUsd - usage.total.usd) < 1e-9 && row.costUsd >= 2 * 0.01 * 300 + 4 * 0.001 * 300, `the run's cost holds the stretch: ${row.costUsd}`);
   });
 
+  // A stretch is $7.20 (300 s of 2 vCPUs at $0.01 and 4 GiB at $0.001): the first is held and booked under $10.
+  if (where === "runner") {
+    test(`${on}: under a $10 cap the stretch after a whole one is cut to the room the cap has left and booked where it ends, the next refused at once beside the request in flight, the run within its cap`, { timeout: 120_000 }, async (t) => {
+      const { server, row, paused, interval } = await stretchRun(t, { where, capUsd: 10 });
+      // Its next second fits only once the model request in flight books: a computer's time never waits for it, so it is
+      // refused at once and the run paused. That request booked for less than it held, so at the next request the pause
+      // lands as none (the refused second would fit now), and the run ends.
+      assert.equal(paused.length, 1, `the cap paused the run once: ${JSON.stringify(paused)}`);
+      assert.equal(paused[0].code, "spend_cap_reached");
+      assert.equal(paused[0].forGood, false, "a raise lets it go on");
+      assert.equal(row.state, "ended", `the run ended once the request booked: ${JSON.stringify(row)}`);
+      assert.ok(row.costUsd <= 10 + 1e-9, `within the cap: ${row.costUsd}`);
+      assert.ok(interval?.bookedMs > STRETCH_MS && interval.bookedMs < 2 * STRETCH_MS, `a whole stretch and one cut to the room booked: ${interval?.bookedMs} ms`);
+      const records = await journalRecords(server.journal({ runId: RUN, runner: "reader", epoch: row.epoch, until: 0, from: row.state }), ctx);
+      const holds = records.entries.filter((entry) => entry.kind === "runner.request" && entry.data?.tool === "compute" && entry.data.hold === true);
+      // Held at a whole stretch, then at one cut to whole seconds under the room ($0.024 a second), and no more.
+      const held = holds.map((entry) => entry.data.heldUsd);
+      assert.equal(held.length, 2, JSON.stringify(held));
+      assert.equal(held[0], 7.2, JSON.stringify(held));
+      assert.ok(held[1] > 0.024 && held[1] < 7.2 && Number.isInteger(Math.round((held[1] / 0.024) * 1e6) / 1e6), `the next cut to the room: ${JSON.stringify(held)}`);
+    });
+    continue;
+  }
+
   test(`${on}: a run whose cap has no room for its computer's next stretch is paused in the cap's words, the stretch it ran booked`, { timeout: 120_000 }, async (t) => {
-    // A stretch is $7.20 (300 s of 2 vCPUs at $0.01 and 4 GiB at $0.001): the first is held and booked under $10, the
-    // second has no room.
+    // A run's own process has no room to read across its channel yet: its second whole stretch has no room.
     const { server, row, paused, interval } = await stretchRun(t, { where, capUsd: 10 });
     assert.equal(paused.length, 1, `the cap paused the run once: ${JSON.stringify(paused)}`);
     assert.equal(paused[0].code, "spend_cap_reached");

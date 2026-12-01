@@ -60,20 +60,28 @@ const until = async (done, what, ms = 60_000) => {
 /** Whether `done` holds within `ms`: a bounded wait that never throws, so the assertions after it say what was missed. */
 const within = (done, ms) => until(done, "", ms).then(() => true, () => false);
 
-/** The meter's clock and its stretches, the test's: `pass(ms)` moves the clock on and runs each stretch's tick. */
+/** The meter's clock and its stretches, the test's: `pass(ms)` moves the clock on and runs each tick that falls due, at
+ *  its own moment (a stretch cut to its budget's room ticks where it ends). */
 function testClock() {
   let at = Date.now();
   const ticks = new Set();
   return {
     now: () => at,
-    every: (tick) => {
-      const one = { tick };
+    every: (tick, ms) => {
+      const one = { tick, ms, due: at + ms };
       ticks.add(one);
       return () => ticks.delete(one);
     },
     pass(ms) {
-      at += ms;
-      for (const one of [...ticks]) one.tick();
+      const to = at + ms;
+      for (;;) {
+        const next = [...ticks].filter((one) => one.due <= to).sort((a, b) => a.due - b.due)[0];
+        if (!next) break;
+        at = Math.max(at, next.due);
+        next.due += Math.max(1, next.ms);
+        next.tick();
+      }
+      at = to;
     },
   };
 }
@@ -133,8 +141,8 @@ function daytona(dir) {
 }
 
 /** run-1 on a Daytona desktop under a $1 Daytona allowance, its model asking for a 10-minute command and then saying
- *  done. Once the command runs, the meter's clock passes one stretch: the stretch it ran is booked, and the next one,
- *  which the allowance can't hold, is refused. Its row once it rests (or once `restMs` passed), the vendor, the
+ *  done. Once the command runs, the meter's clock passes a second at a time: each stretch it ran is booked, the one
+ *  after a whole stretch cut to the allowance's room, and the next one, which the allowance can't hold, is refused. Its row once it rests (or once `restMs` passed), the vendor, the
  *  pauses and the interval. */
 async function longCommandRun(t, { restMs = 30_000 } = {}) {
   const dir = mkdtempSync(join(process.env.TMPDIR ?? tmpdir(), "runner-time-pause-"));
@@ -175,12 +183,10 @@ async function longCommandRun(t, { restMs = 30_000 } = {}) {
   await Promise.race([vendor.started, until(async () => ["ended", "failed", "stopped", "parked"].includes((await server.runs.get(RUN)).state), "the command starts", 60_000).then(async () => { const row = await server.runs.get(RUN); const records = await journalRecords(server.journal({ runId: RUN, runner: "reader", epoch: row.epoch, until: 0, from: row.state }), ctx); assert.fail(`the run rested before its command started: ${JSON.stringify(row)} ${JSON.stringify(records.entries.filter((e) => /tool|result/i.test(e.kind) || /bash/.test(JSON.stringify(e.data ?? "").slice(0, 2000))).map((e) => [e.kind, JSON.stringify(e.data).slice(0, 600)]))}`); })]);
   // The command runs: stretches pass on the meter's clock, each tick booking what ran and asking for the next, until the
   // allowance refuses one, at most the command's 10 minutes.
+  // A second at a time, as runner-compute-priced passes it: a stretch cut to its budget's room ticks where it ends, so the
+  // clock never runs past a tick before its booking and its next hold land. At most the command's 10 minutes.
   let passed = 0;
-  while (paused.length === 0 && passed < COMMAND_MS) {
-    clock.pass(STRETCH_MS);
-    passed += STRETCH_MS;
-    await within(async () => paused.length > 0 || (await interval())?.bookedMs >= passed, 15_000);
-  }
+  await within(async () => paused.length > 0 || passed >= COMMAND_MS || (clock.pass(1_000), (passed += 1_000), false), 60_000);
   await within(async () => {
     const now = await server.runs.get(RUN);
     return ["ended", "failed", "stopped", "parked"].includes(now.state) && now.runner === null;

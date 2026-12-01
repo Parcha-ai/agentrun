@@ -2350,19 +2350,26 @@ const keepHolds = (admits) => admits.filter((one) => one.hold && String(one.id).
 /** The kept time a ledger booked, as [tag, USD, ref]. */
 const keptBookings = (admits) => admits.filter((one) => one.owed && !one.hold && String(one.ref).includes("@kept-")).map((one) => [one.tag, Math.round(one.holdUsd * 1e9) / 1e9, one.ref]);
 const wait = () => new Promise((resolve) => setTimeout(resolve, 10));
+/** The room the meter asks of the computer's budgets for its first stretch of a claim's computer (compute-cost.ts aheadOf):
+ *  three asks, the keep's own after them. */
+const METER_ASKS = 3;
 
 for (const cause of ["cap", "refusal"]) {
   test(`a ${cause} park ends the computer and keeps no row: nothing held, nothing kept, its delete as at the run's end`, async () => {
     for (const ledger of [ledgerOf({ room: () => 1 }), undefined]) {
       const one = await server();
       const first = await one.claim(3, ledger ? priced(ledger.ledger) : {});
+      // The meter's own asks for the computer's first stretch (compute-cost.ts), all in before the park: the keep's are any
+      // after them.
+      if (ledger) await until(() => ledger.rooms.length >= METER_ASKS, "the meter's asks");
+      const metered = ledger?.rooms.length ?? 0;
       assert.equal(await first.keep(cause), "ended-money");
       assert.equal(await first.park(cause), false, "the park keeps nothing");
       assert.deepEqual(deletes(one.account), ["c1"], "deleted at the park");
       assert.equal(await readKept(one.store.settings, "run-1"), undefined, "no kept row");
       assert.equal(one.mounts.revoked, 1, "its mount credential revoked, as at the run's end");
       if (ledger) {
-        assert.deepEqual(ledger.rooms, [], "no room asked for a keep that is not made");
+        assert.deepEqual(ledger.rooms.slice(metered), [], "no room asked for a keep that is not made");
         assert.deepEqual(keepHolds(ledger.admits), [], "nothing held for it");
       }
     }
@@ -2373,8 +2380,10 @@ test("an approval park whose keep's hold fits keeps the computer, its time held 
   const one = await server();
   const parking = ledgerOf({ room: () => 1 });
   const first = await one.claim(3, priced(parking.ledger));
+  await until(() => parking.rooms.length >= METER_ASKS, "the meter's asks");
+  const metered = parking.rooms.length;
   assert.equal(await first.keep("approval"), "kept-held");
-  assert.deepEqual(parking.rooms, [{ chargedBy: "e2b", tool: "compute" }], "the room asked of the computer's budgets");
+  assert.deepEqual(parking.rooms.slice(metered), [{ chargedBy: "e2b", tool: "compute" }], "the room asked of the computer's budgets");
   assert.deepEqual(keepHolds(parking.admits), [[KEEP_HOLD, "e2b", "compute", false]], "KEEP_MS at its rate, held, never owed");
   assert.equal(await first.park("approval"), true, "kept");
   assert.deepEqual(deletes(one.account), [], "left running");
