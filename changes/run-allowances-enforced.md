@@ -1,0 +1,6 @@
+---
+packages: @parcha/agentrun-kernel, @parcha/agentrun-serve
+kind: feature
+---
+A run's per-provider allowances (`limits.allowances`) are now enforced, and `capabilities.budgets.allowances` is true. A charge draws the allowance of the provider that charges it first (a paid call's `charged_by`; a model request's model provider, the vendor behind the gateway on a gateway route), then the run's pool: the cap minus every allowance, `time_usd` plus `other_usd`. Spend over an allowance spills into the pool, a provider with no allowance draws the pool only, and one provider's allowance never pays another's charge. A hold counts against the allowance it will draw, so calls at once cannot overdraw it.
+A model request or paid call that neither covers is refused before it is sent, in the cap's code (`spend_cap_reached`), with words that name the provider, what its allowance and the pool have left, and the least cap that sends it ("Raise the cap to at least $X"). Computer or browser time that neither covers winds the run down, as the cap does. A raise of a run's budgets (PATCH /runs/{run_id} with `limits`) is drawn at its new figures. The pool's split between `time_usd` and `other_usd` is not enforced (`capabilities.budgets.limits` stays false). A run with no allowances is judged as before, word for word.

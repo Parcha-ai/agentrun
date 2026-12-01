@@ -35,10 +35,11 @@ import { secretsShown } from "../learning.js";
 import { systemPrompt } from "./system-prompt.js";
 import { laidOf, layLearningSeed } from "./learning-seed.js";
 import { learningEndOfRun, spentBesideOf } from "./learning-end.js";
-import { type ModelRef, type PinnedModel, runModels, type Tier, wireModels } from "../model.js";
+import { modelChargerOf, type ModelRef, type PinnedModel, runModels, type Tier, wireModels } from "../model.js";
 import { OLLAMA_PROVIDER } from "../ollama-provider.js";
 import { firstMessage, inputMessage, messageText, opensFiles } from "../run-manifest.js";
 import { learningStartOf, personStarted, seedFailed, type RunLaunch } from "../run-launch.js";
+import { launchAllowancesOf } from "../run-limits.js";
 import { readsSkills, systemOf } from "../skills.js";
 import { DATA_ENV } from "../server-fs.js";
 import { filesToCopy, placeRunInputs } from "../uploads.js";
@@ -164,14 +165,17 @@ type CapPrice = { input: number; output: number; cacheRead: number; cacheWrite: 
 
 /** The model a CLI run of `entry` on `chosen` (modelsOf) is capped at, on its `wire`: the catalog entry that bills it
  *  (its entry's priceModel), priced by capModelOf. A harness its vendor bills to its owner's plan (no model wire of ours:
- *  modelWire, Cursor's) is the plan rule's, as a ChatGPT plan's model is. */
-function chosenCapModel(entry: HarnessEntry, env: NodeJS.ProcessEnv, chosen: Awaited<ReturnType<typeof modelsOf>>, wire: HarnessWire): CapModel {
+ *  modelWire, Cursor's) is the plan rule's, as a ChatGPT plan's model is. Its charge names the provider of the chosen
+ *  model's key or gateway vendor (modelChargerOf), whose allowance it draws first; a plan's names none. */
+async function chosenCapModel(entry: HarnessEntry, env: NodeJS.ProcessEnv, chosen: Awaited<ReturnType<typeof modelsOf>>, wire: HarnessWire): Promise<CapModel> {
   const priced = entry.priceModel(env, chosen.model);
   const listed = chosen.models.getModel(priced.provider, priced.modelId) as { cost?: Partial<CapPrice>; maxTokens?: number } | undefined;
   const capped = capModelOf(priced.modelId, wire, listed, chosen.unpriced.has(priced.modelId) || listed === undefined, priced.provider === PLAN_PROVIDER || priced.provider === CLAUDE_LOGIN_PROVIDER || !modelWire(wire));
+  const chargedBy = capped.plan ? undefined : await modelChargerOf(chosen.model);
+  const charged = chargedBy === undefined ? capped : { ...capped, chargedBy };
   // A model of this machine's own Ollama (the route's translation, provider.ts routedProvider): its requests never count
   // toward the run's free-model limit, as pi's on the same route do (model-route.ts ModelRoute.local).
-  return priced.provider === OLLAMA_PROVIDER ? { ...capped, local: true } : capped;
+  return priced.provider === OLLAMA_PROVIDER ? { ...charged, local: true } : charged;
 }
 
 /** The context window of the run's model (modelsOf), in tokens, from its catalog entry, or the entry that bills it (its
@@ -675,7 +679,7 @@ async function cliSpec(launch: RunLaunch, run: AdapterRun, deps: CliSpecDeps, cl
 
   // The run's cap (its launch's maxCostUsd): the kernel's check before each paid request, at the catalog price of the
   // model that bills the run, and what a refusal does to the run, with the kernel's raise rule.
-  const capModel = chosenCapModel(entry, env, chosen, facts.wire);
+  const capModel = await chosenCapModel(entry, env, chosen, facts.wire);
   const capUsd = launch.maxCostUsd;
   // The run's one cap, as the loop's runCap reads it (adapter-loop.ts RunCapConfig): the launch's cap figure (undefined
   // uncapped), the model that bills this CLI run priced WITH tiers, strict where the launch says. The loop builds the
@@ -697,6 +701,8 @@ async function cliSpec(launch: RunLaunch, run: AdapterRun, deps: CliSpecDeps, cl
     freeRequests: freeRequestLimitOf(deps.env, body.maxRequests),
     // The agent's own limit alone, which a local model's requests count toward too (run-cap.ts maxRequests).
     ...(maxRequestsOf(body.maxRequests) === undefined ? {} : { maxRequests: maxRequestsOf(body.maxRequests) }),
+    // Its launch's per-provider allowances, each drawn first by its own provider's charges (a raise's are the loop's).
+    ...launchAllowancesOf(launch),
   };
   const cap = capUsd === undefined
     ? undefined

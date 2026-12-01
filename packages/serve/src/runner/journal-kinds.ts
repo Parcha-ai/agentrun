@@ -176,10 +176,21 @@ export interface HandoverAnswered {
   readonly reason?: string;
 }
 
-/** A raise taken (KINDS.raise): the cap the run goes on under, and the raise rows taken with it. */
+/** A raise taken (KINDS.raise): the cap the run goes on under, and the raise rows taken with it. `allowances`: a raise of a
+ *  run's budgets that names allowances, those it goes on under (each provider's at its raised figure): absent for a run
+ *  with none. */
 export interface RaiseData {
   readonly capUsd: number;
   readonly takes: readonly number[];
+  readonly allowances?: readonly { readonly provider: string; readonly usd: number }[];
+}
+
+/** The allowances a run goes on under from its journal: its newest raise's (allowancesOf a KINDS.raise entry above 0),
+ *  else none (its launch's hold, from its spec). Read beside capNowOf, from the same raise. */
+export function allowancesNowOf(entries: readonly { readonly kind: string; readonly data?: unknown }[]): RaiseData["allowances"] {
+  const raised = entries.findLast((entry) => entry.kind === KINDS.raise && typeof (entry.data as { capUsd?: unknown } | undefined)?.capUsd === "number" && (entry.data as RaiseData).capUsd > 0);
+  const given = (raised?.data as RaiseData | undefined)?.allowances;
+  return Array.isArray(given) && given.length > 0 ? given : undefined;
 }
 
 /** The cap a run is held to now, from its journal: its newest raise's (a KINDS.raise entry above 0), else its launch's;
