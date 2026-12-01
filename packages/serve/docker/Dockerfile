@@ -90,6 +90,16 @@ RUN npm install --global --ignore-scripts --no-audit --no-fund "pnpm@$(node -p "
       node_modules/@anthropic-ai/claude-code node_modules/.bin/claude \
       node_modules/@openai/codex node_modules/@openai/codex-* node_modules/.bin/codex \
  && chmod -R a+rX,go-w /src
+# The CLI harnesses this image runs without fetching them, when the build names them (AGENTRUN_BAKE_HARNESSES, say
+# claude-agent,codex; none by default, so the image ships no coding-agent CLI): each laid by the first use's own `npm ci`
+# from the lock serve ships, at its adapter's pin, every package held to its sha512, into /opt/harnesses (outside the
+# tree image-check.sh reads), root's and read-only. The server links its data's harness folder to the one at its pin
+# (AGENTRUN_BAKED_HARNESSES, below). An API-only server fetches no harness at run time: one this image lacks fails on first
+# use, and OpenCode, which installs its plugin from npm each time it starts, is off there.
+ARG AGENTRUN_BAKE_HARNESSES=""
+RUN install -d -m 0755 /opt/harnesses \
+ && if [ -n "$AGENTRUN_BAKE_HARNESSES" ]; then node packages/serve/scripts/bake-harnesses.mjs /opt/harnesses "$AGENTRUN_BAKE_HARNESSES"; fi \
+ && chmod -R a+rX,go-w /opt/harnesses
 
 # adb (Android platform-tools), which the phone provider drives its phone with from this machine: r35.0.2, its zip
 # pinned by sha256. Google builds platform-tools for x86-64 Linux alone, so the arm64 image carries no adb, and the
@@ -196,6 +206,7 @@ RUN apt-get update -qq \
 RUN v="$(git --version | cut -d' ' -f3)" && dpkg --compare-versions "$v" ge 2.40 \
  || { echo "git $v is older than 2.40" >&2; exit 1; }
 COPY --from=build --chown=root:root /src /opt/agentrun
+COPY --from=build --chown=root:root /opt/harnesses /opt/harnesses
 # The run helper (packages/serve/runas): root:node 0750, so only the server's user starts it, with the file capabilities
 # it switches to a slot's uid by (setuid, setgid), empties the run's bounding set with (setpcap) and gives a run's folders
 # to its slot and back with (chown, kept alone while it does), each set here in the
@@ -236,7 +247,8 @@ RUN [ "$(command -v ffmpeg)" = /usr/local/bin/ffmpeg ] && node /opt/agentrun/pac
 WORKDIR /opt/agentrun
 USER node
 # AGENTRUN_IN_IMAGE: this image says it is itself (place-offers.ts containerOf), where Kubernetes and containerd mark nothing.
-ENV NODE_ENV=production AGENTRUN_IN_IMAGE=1
+# AGENTRUN_BAKED_HARNESSES: where the harnesses the build laid are (none unless AGENTRUN_BAKE_HARNESSES named them).
+ENV NODE_ENV=production AGENTRUN_IN_IMAGE=1 AGENTRUN_BAKED_HARNESSES=/opt/harnesses
 EXPOSE 7340
 VOLUME ["/data"]
 # The launcher hands the secrets over its pipe; tini is PID 1; docker/start.sh runs the command. `server-and-runner` and

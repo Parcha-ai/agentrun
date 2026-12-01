@@ -20,15 +20,20 @@
 // that directory, never a half install, which the next install removes, or, when it can't be removed then (a crashed
 // server's npm still writing in it), the next look at the installed harness (HarnessInstall); a tree that is not whole
 // (an install by hand cut short) is never loaded, and the next install replaces it.
+//
+// An image may hold its own installs (BAKED_HARNESSES_ENV, laid at its build from the same locks): a first use then links
+// the data's harness folder to the one at its pin and fetches nothing. An API-only server never fetches a harness at run
+// time: with no install of the pin in its image, a first use fails, and says how the image is built with one.
 import { spawn } from "node:child_process";
 import { randomUUID } from "node:crypto";
-import { existsSync, readFileSync, readlinkSync, realpathSync, statSync } from "node:fs";
+import { existsSync, lstatSync, readFileSync, readlinkSync, realpathSync, statSync } from "node:fs";
 import { chmod, copyFile, link, lstat, mkdir, mkdtemp, readdir, readFile, realpath, rename, rm, symlink, writeFile } from "node:fs/promises";
 import { hostname } from "node:os";
-import { basename, dirname, join, resolve, sep } from "node:path";
+import { basename, dirname, isAbsolute, join, resolve, sep } from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import { facts as claudeFacts } from "@parcha/agentrun-harness-claude/facts";
 import { facts as codexFacts } from "@parcha/agentrun-harness-codex/facts";
+import { API_ONLY_ENV, switchFrom } from "./env-switch.js";
 import { withoutSecrets } from "./secrets.js";
 
 /** The data's directory the first-use installs go into, one directory each. */
@@ -257,6 +262,63 @@ function npmCommand(env: NodeJS.ProcessEnv): { command: string; args: string[] }
   return { command: "npm", args: [] };
 }
 
+/** Where an image keeps the harness installs it was built with (the Dockerfile's AGENTRUN_BAKE_HARNESSES): one folder
+ *  each, `<root>/<harness>@<version>-<platform>` (bakedDirOf), laid at the image's build by npmInstall from the lock serve
+ *  ships, as a first use would lay it. Unset: the image holds none. */
+export const BAKED_HARNESSES_ENV = "AGENTRUN_BAKED_HARNESSES";
+/** The folder an image's install of harness `id` at `pins` is in, under `root`. */
+export const bakedDirOf = (root: string, id: string, pins: HarnessPins): string => join(root, `${id}@${pins.version}-${pins.platform}`);
+
+/** Whether a harness may be fetched from npm at run time under `env`: never on an API-only server (AGENTRUN_API_ONLY
+ *  on), which runs only the installs its image holds. A value that is neither on nor off counts as on, so a typo never
+ *  turns a fetch back on. */
+export function runtimeFetchRefused(env: NodeJS.ProcessEnv): boolean {
+  try {
+    return switchFrom(API_ONLY_ENV, env);
+  } catch {
+    return true;
+  }
+}
+
+/** A folder only root or this user can write to (no link, no group or world write), else false. */
+function heldAlone(path: string): boolean {
+  try {
+    const st = lstatSync(path);
+    const uid = process.getuid?.();
+    return st.isDirectory() && (uid === undefined || st.uid === 0 || st.uid === uid) && (st.mode & 0o022) === 0;
+  } catch {
+    return false;
+  }
+}
+
+/** The image's own install of `entry` at `pins` (BAKED_HARNESSES_ENV), when there is one whole in folders no one else
+ *  can write to: undefined otherwise. */
+export function bakedInstall(entry: HarnessInstallEntry, pins: HarnessPins, env: NodeJS.ProcessEnv): string | undefined {
+  const root = env[BAKED_HARNESSES_ENV];
+  if (!root || !isAbsolute(root)) return undefined;
+  const at = bakedDirOf(root, entry.id, pins);
+  return heldAlone(root) && heldAlone(at) && entry.lacking(at, pins) === undefined ? at : undefined;
+}
+
+/** `dir` made a link to the image's install at `baked`: the link made beside it, then renamed over it, so a look at
+ *  `dir` finds an install or nothing. A folder there (an install from npm, or one cut short) goes aside first, then away. */
+async function linkBaked(baked: string, dir: string): Promise<void> {
+  await mkdir(dirname(dir), { recursive: true });
+  await sweepLeftovers(dir);
+  const next = join(dirname(dir), `${leftoverPrefix(dir)}link-${randomUUID()}`);
+  await symlink(baked, next, "dir");
+  const st = await lstat(dir).catch(() => undefined);
+  const old = st && !st.isSymbolicLink() ? `${next}-old` : undefined;
+  try {
+    if (old) await rename(dir, old);
+    await rename(next, dir);
+  } catch (error) {
+    await rm(next, { force: true });
+    throw error;
+  }
+  if (old) await removeLeftover(old);
+}
+
 /** Installs `entry`'s package at `pins.version` into `dir` by `lock` (default the one AgentRun ships) and the package.json
  *  beside it: `npm ci` in a fresh directory beside `dir`, with no key of this server's in its environment, no package's
  *  install script and the optional platform package included; checked whole there (its `lacking`), then renamed into
@@ -265,6 +327,11 @@ function npmCommand(env: NodeJS.ProcessEnv): { command: string; args: string[] }
 export async function npmInstall(entry: HarnessInstallEntry, dir: string, pins: HarnessPins, { lock = entry.lock, env = process.env, timeoutMs = INSTALL_TIMEOUT_MS, signal, onKilled }: { lock?: string; env?: NodeJS.ProcessEnv; timeoutMs?: number; signal?: AbortSignal; onKilled?: () => void } = {}): Promise<void> {
   const { version } = pins;
   const fail = (why: string) => new HarnessNotInstalled(entry, dir, version, `Couldn't install ${entry.label} (${entry.package}@${version}) from npm: ${why}`, lock);
+  // The image's own install, when it has one at this pin: linked, and nothing is fetched. Else an API-only server stops
+  // here: it fetches no harness at run time (runtimeFetchRefused).
+  const baked = bakedInstall(entry, pins, env);
+  if (baked) return linkBaked(baked, dir);
+  if (runtimeFetchRefused(env) || runtimeFetchRefused(process.env)) throw fail(`this server is API-only (${API_ONLY_ENV}), and fetches no harness at run time; its image holds no install of ${entry.package}@${version} for ${pins.platform} (built with AGENTRUN_BAKE_HARNESSES=${entry.id}, it would)`);
   const manifest = join(dirname(lock), "package.json");
   const root = (JSON.parse(await readFile(lock, "utf8")) as { packages?: Record<string, { dependencies?: Record<string, string> }> }).packages?.[""];
   const named = (JSON.parse(await readFile(manifest, "utf8")) as { dependencies?: Record<string, string> }).dependencies;
