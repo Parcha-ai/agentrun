@@ -1,0 +1,84 @@
+{
+  "description": "A via-tool call with no out of its own, after the host's declaration of the tool's result schema was applied (withToolResults): out is tool:orders.get, the result is held to the declared schema, and it lands at as.",
+  "workflow": {
+    "v": 2,
+    "name": "declared-tool-result",
+    "schemas": {
+      "In": {
+        "type": "object",
+        "required": ["order_id"],
+        "properties": {
+          "order_id": {
+            "type": "string"
+          }
+        }
+      },
+      "tool:orders.get": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["customer_id", "total"],
+        "properties": {
+          "customer_id": {
+            "type": "string"
+          },
+          "total": {
+            "type": "number"
+          }
+        }
+      }
+    },
+    "input": {
+      "schemaId": "In"
+    },
+    "output": {
+      "schemaId": "tool:orders.get",
+      "path": "order"
+    },
+    "root": {
+      "node": "call",
+      "label": "lookup",
+      "via": "tool",
+      "tool": "orders.get",
+      "args": {
+        "id": "{order_id}"
+      },
+      "as": "order",
+      "deadline_s": 5,
+      "out": "tool:orders.get"
+    }
+  },
+  "input": {
+    "order_id": "o-1"
+  },
+  "script": {
+    "effect": {
+      "/root": {
+        "result": {
+          "customer_id": "c-9",
+          "total": 12.5
+        }
+      }
+    }
+  },
+  "expected": {
+    "valid": true,
+    "outcome": "complete",
+    "state": {
+      "order_id": "o-1",
+      "order": {
+        "customer_id": "c-9",
+        "total": 12.5
+      }
+    },
+    "output": {
+      "customer_id": "c-9",
+      "total": 12.5
+    },
+    "events": {
+      "/root": [
+        "node.start:lookup",
+        "node.end:lookup:ok"
+      ]
+    }
+  }
+}

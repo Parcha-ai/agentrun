@@ -3,7 +3,7 @@ import { readFileSync, readdirSync } from "node:fs";
 import { mkdir, writeFile } from "node:fs/promises";
 import { fileURLToPath } from "node:url";
 import { join, resolve } from "node:path";
-import { validateWorkflow, type Workflow, type WorkflowDeps, type WorkflowNode } from "./workflow.js";
+import { validateWorkflow, withToolResults, type HostTools, type Workflow, type WorkflowDeps, type WorkflowNode } from "./workflow.js";
 import { SYSTEM_ONE_LIMITS } from "./system-one.js";
 import {
   WORKFLOW_NODE_KINDS, NODE_FIELDS, WORKFLOW_PREDICATES, PREDICATE_FIELDS, MECHANICAL_PREDICATES, FIELD_TYPES,
@@ -127,7 +127,7 @@ Typed questions answered by the host's judge in one request each: no tools, no s
 - ${code("workflow")}: ${code("label")}, ${code("workflow")} (a complete inline child), ${code("input")} (an object, interpolated, the child's entire initial state), ${code("out")} (a parent schema checked against the child's output) and ${code("as")}. The child declares ${code("input.schemaId")} in its own schemas and contains no report or artifact.
 - ${code("code")}: ${code("code")} is one synchronous function expression such as "(s) => ({ total: s.items.length })". It receives the full state; return new values and never mutate it. ${code("Date")}, ${code("Promise")}, timers, ${code("fetch")}, ${code("require")}, ${code("process")}, ${code("Function")} and ${code("globalThis")} are unavailable. It is trusted host JavaScript, not a sandbox. Use code for typed-state mechanics, never to read meaning from prose.
 - ${code("call")}: one side effect with no model in the loop. ${code("via")} is ${alternatives(CALL_TRANSPORTS)}; ${code("as")} and ${code("deadline_s")} (a finite number greater than 0, no maximum) are required — an unbounded effect is how a stalled provider becomes a stalled job.
-  - ${code("via: tool")} takes ${code("tool")} (a host tool address), ${code("args")} (an object) and ${code("out")} (the tool's result schema).
+  - ${code("via: tool")} takes ${code("tool")} (a host tool address), ${code("args")} (an object) and ${code("out")} (the tool's result schema). ${code("out")} may be left off when the host declares the tool's result schema (${code("{ name, outputSchema }")} in its tools); the call then uses that schema, as schema ${code("tool:<name>")}.
   - ${code("via: executor")} takes ${code("code")} (a body that returns its JSON result and uses only ${code("tools")} and ${code("input")}), ${code("input")} and ${code("out")}.
   - ${code("via: shell")} takes ${code("command")} (literal) and ${code("env")} (UPPER_CASE names to strings, interpolated by value; the way long values reach a command). Its result has the fixed shape {code, stdout, stderr, truncated?}: no ${code("out")}. Only a shell call may declare ${code("produces")} (workspace-relative files, checked after the effect).
   - ${code("retry")} {attempts: an integer >= 1, backoff_s?: a number >= 0, on?: [${[...CALL_RETRY_CLASSES, ...EFFECT_FAILURE_CODES].join(", ")}]}. ${code("where")} accepts only "sandbox".
@@ -279,11 +279,16 @@ export interface AuthorWorkflowOptions {
   /** Keys available to a candidate without an input schema; defaults to the host's initial state keys. */
   inputKeys?: string[];
   rubricSections?: Record<string, string>;
+  /** The host's tools, as `validateWorkflow` takes them. A candidate naming another tool is rejected, and a tool call
+   *  may leave off `out` when its tool is declared with an `outputSchema`. Run the accepted workflow with the same
+   *  `tools` in `runWorkflow`'s deps. */
+  tools?: HostTools;
   /** Admits code, call and artifact nodes. A candidate's code is syntax-checked before acceptance and run only after
    *  its host accepts it; in-process code is not a sandbox (see the README's `code` node note). */
   allowExecutableCandidates?: boolean;
   maxCandidates?: number;
-  /** Host acceptance over a structurally valid candidate, in the interpreter's view (`applyHostOutputTypes`):
+  /** Host acceptance over a structurally valid candidate, in the interpreter's view (`applyHostOutputTypes`, then
+   *  `withToolResults` when `tools` declare results):
    *  diagnostics, or [] to accept. */
   acceptance?: (candidate: Workflow) => Promise<string[]> | string[];
   signal?: AbortSignal;
@@ -332,11 +337,11 @@ export async function authorWorkflow(options: AuthorWorkflowOptions): Promise<Au
           try {
             // executeCode: false — a candidate's code is syntax-checked here, never run, so a candidate runs nothing
             // until its host accepts it. Runs and dry runs after acceptance still probe the code.
-            const verdict = validateWorkflow(applyHostOutputTypes(value as Workflow, options.host), { inputKeys, executeCode: false });
+            const verdict = validateWorkflow(applyHostOutputTypes(value as Workflow, options.host), { inputKeys, executeCode: false, ...(options.tools ? { tools: options.tools } : {}) });
             if (!verdict.ok) errors.push(...verdict.errors);
           } catch (error) { errors.push(`Invalid workflow: ${error instanceof Error ? error.message : String(error)}`); }
         }
-        if (!errors.length && options.acceptance) errors.push(...await options.acceptance(applyHostOutputTypes(structuredClone(value) as Workflow, options.host)));
+        if (!errors.length && options.acceptance) errors.push(...await options.acceptance(withToolResults(applyHostOutputTypes(structuredClone(value) as Workflow, options.host), options.tools)));
         await writeFile(join(directory, `${number}.review.json`), JSON.stringify({ accepted: !errors.length, checks, errors }, null, 2), { flag: "wx" });
         if (errors.length) return { accepted: false, message: errors.join("\n") };
         acceptedPath = candidatePath;

@@ -19,7 +19,7 @@ export type {
   LlmNode, JudgeNode, PickNode, SiftNode, RouteNode, RouteByJudgmentNode, RouteByValueNode, WorkflowInvocation,
   ArtifactNode, ArtifactState, CallNode, CodeNode, CallRetryClass, EffectFailureCode, CallPredicate, PollClause,
   ModelTier, AgentContext, WorkflowEffort, WorkflowThinking, VerifyClause,
-  AskPredicate, DecisionEvidenceMode, DecisionImages, MechanicalPredicate, Predicate, ValidationCode, ValidationIssue, ValidateWorkflowOptions,
+  AskPredicate, DecisionEvidenceMode, DecisionImages, MechanicalPredicate, Predicate, ValidationCode, ValidationIssue, ValidateWorkflowOptions, ToolDeclaration, HostTools,
 } from "./workflow.js";
 export { dryRunWorkflow, SYNTHESIS_BUDGET, SynthesisTooLarge, synthesizeInstance, type SynthesisBudget } from "./dry-run.js";
 export type { DryRunOptions, DryRunResult } from "./dry-run.js";
@@ -45,6 +45,8 @@ export { inspectWorkflow, formatWorkflowTree } from "./inspection.js";
 export type { WorkflowInspection, WorkflowInspectionNode } from "./inspection.js";
 export {
   runWorkflowSlice, assertWorkflowCapabilities, desugarWorkflow,
+  // A host's declared tool results standing in for a tool call's `out`.
+  withToolResults, toolResultSchemaId, hostToolNames,
   stageSchemaForNode, submissionSchemaForNode, mergeStageDelta,
   REPORT_SCHEMA, SHELL_RESULT_SCHEMA,
   // Document helpers a host facade needs to speak about a workflow without re-implementing the walk.
