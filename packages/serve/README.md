@@ -634,6 +634,15 @@ with `status: "warming"` and `store: "opening"`.
 It names no path, size or version. One route serves as both liveness and readiness: any answer says the server is up,
 and a 200 says it can work, and the platforms here take one path.
 
+Every read of a run (a request, the run lister, a webhook's follower) serves its words with held values cut out, and
+the server keeps what it cut so each text is cut once, not on every read. `AGENTRUN_CUT_CACHE_MB` (default 128, read at
+start) bounds what it keeps, in MiB: past it the runs read longest ago are cut again when next read. It is bounded by
+bytes, not by a count of runs, so runs read in turn stay kept however many there are while they fit. A run of 60 web
+searches keeps about 300 KiB, so the default keeps about 440 such runs; the whole answers a run's view serves are kept
+in two more memos of an eighth of the bound each. What is kept is counted at 2 bytes a character, more than it costs the
+heap. Set it lower on a host with little memory; `0` keeps nothing (every read cuts again), and a value past 4096 reads
+as 4096. A value that is not a number reads as the default.
+
 A run's runner renews its claim on the run every 10 s, for a claim of 30 s. A runner that stops, or cannot renew in
 time, writes nothing more to the run, and the store refuses any write under a claim the run has moved past. On SQLite
 the runner counts a claim's 30 s from when the store granted it, not from when it asked, so a claim or renew that
