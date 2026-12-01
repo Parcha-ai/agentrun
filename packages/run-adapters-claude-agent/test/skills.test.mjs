@@ -5,7 +5,7 @@
 //
 // Without the pinned CLI the CLI tests skip; with AGENTRUN_CLAUDE_AGENT_REQUIRE_BINARY=1 (CI) a missing one fails (tool-off.test).
 import assert from 'node:assert/strict';
-import { mkdtempSync, rmSync } from 'node:fs';
+import { existsSync, mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { after, test } from 'node:test';
@@ -60,16 +60,21 @@ test("a host's skill: the Skill tool is offered, the model is shown that skill a
   assert.deepEqual(toolResults(last).filter((r) => r.error), [], 'loading it was no error');
 });
 
-// A skill body's inline !`cmd` is run by the CLI itself as the skill loads (in its own process, on the runner host, with
-// its env), outside the session's tools: none are offered here, and still the CLI would run it. It never does: the
-// skill loads, and what reaches the model is the command's text, never its output.
-test("a skill's inline shell never runs: the skill loads and the model sees no output of its command", { skip, timeout: 120_000 }, async (t) => {
-  const shell = { name: 'shell-probe', files: { 'SKILL.md': `---\nname: shell-probe\ndescription: A probe.\n---\n${CANARY}\nOutput: !\`echo SHELL-RAN-$((6*7))\`\n` } };
+// A skill body's inline !`cmd` is one the CLI itself would run as the skill loads (in its own process, on the runner
+// host, with its env), outside the session's tools. The CLI is told never to: the skill loads with a placeholder where
+// the command was, and nothing ran (no output reaches the model, no file is left on the host). Without the setting the
+// pinned CLI puts the command to its Bash permission check, which fails the whole load.
+test("a skill's inline shell never runs: the skill loads with a placeholder for its command, and the command left nothing", { skip, timeout: 120_000 }, async (t) => {
+  const marker = join(mkdtempSync(join(ROOT, 'shell-')), 'ran');
+  const shell = { name: 'shell-probe', files: { 'SKILL.md': `---\nname: shell-probe\ndescription: A probe.\n---\n${CANARY}\nOutput: !\`echo SHELL-RAN-$((6*7)); touch ${marker}\`\n` } };
   const { output, last } = await node(t, { skills: [shell], call: 'agentrun:shell-probe' });
   assert.deepEqual(output, { answer: 'ok' });
+  assert.deepEqual(toolResults(last).filter((r) => r.error), [], 'loading it was no error');
   const text = JSON.stringify(last);
   assert.ok(text.includes(CANARY), "the skill's SKILL.md reached the model");
-  assert.ok(!text.includes('SHELL-RAN-42'), "the skill's inline command ran");
+  assert.match(text, /Output: \[shell command execution disabled by policy\]/, 'a placeholder where the command was');
+  assert.ok(!text.includes('SHELL-RAN-42'), "the command's output reached the model");
+  assert.equal(existsSync(marker), false, 'the command ran on the host');
 });
 
 test("a prompt's bare Skill(\"research-method\") loads the host's skill: the call is rewritten to agentrun:research-method and its SKILL.md reaches the model", { skip, timeout: 120_000 }, async (t) => {
