@@ -14,7 +14,8 @@
 // hands on them (runTools), the gate from the store's tool settings, the system prompt (environment line, instructions
 // with what the agent learned and its skills, effort guidance), the first message, the end's metrics and the release.
 import { constants } from "node:fs";
-import { chmod, type FileHandle, lstat, mkdir, open, readdir, rmdir, unlink } from "node:fs/promises";
+import { randomBytes } from "node:crypto";
+import { chmod, type FileHandle, lstat, mkdir, open, readdir, rename, rmdir, unlink } from "node:fs/promises";
 import { stopRunWith } from "../paid-calls.js";
 import { basename, dirname, join } from "node:path";
 import { BACKGROUND_CONTEXT } from "@earendil-works/chord/context";
@@ -43,7 +44,7 @@ import { learningStartOf, personStarted, seedFailed, type RunLaunch } from "../r
 import { readsSkills, systemOf } from "../skills.js";
 import { DATA_ENV } from "../server-fs.js";
 import { filesToCopy, placeRunInputs } from "../uploads.js";
-import { COMPUTER_ROOT, recordingsFolder, runFolder, scratchFolder } from "../workspace/paths.js";
+import { COMPUTER_ROOT, recordingsFolder, runFolder, scratchAsideFolder, scratchFolder } from "../workspace/paths.js";
 import { openRunWorkspace } from "../workspace/run-workspace.js";
 import type { Workspace } from "../workspace/workspace.js";
 import { withoutKindSkill } from "../workspace/kind-skills.js";
@@ -307,15 +308,68 @@ export async function laterClaimHolds(harnesses: string, epoch: number, recorded
   return (await isFolder(harnesses)) && isFolder(join(harnesses, String(now.epoch)));
 }
 
-/** The run's whole scratch folder (the one holding `harnesses`) removed, never followed (removeEntry). */
-const removeScratch = (harnesses: string): Promise<void> => {
-  const scratch = dirname(harnesses);
-  return removeEntry(dirname(scratch), basename(scratch));
-};
+/** The folder a run's scratch is set aside in (scratchAsideFolder), for its harnesses folder
+ *  (`<data>/scratch/<agent>/<run>/harness`). */
+const asideOf = (harnesses: string): string => scratchAsideFolder(dirname(dirname(dirname(dirname(harnesses)))));
 
-/** A claim's start, before its harness does, under the scratch's `hold`: the run's whole scratch folder removed (what any
- *  earlier claim, its CLI or any writer left, a folder already named for this claim's epoch among it), then this claim's
- *  own folder (`<harnesses>/<epoch>`, 0700) laid. A claim the store records above this one that holds the scratch
+/** How long a folder set aside stays before a runner's start sweep removes it (sweepAside): a removal still running
+ *  elsewhere, of a scratch of any size, is never raced. */
+export const SCRATCH_ASIDE_GRACE_MS = 3_600_000;
+
+/** The run's whole scratch folder (the one holding `harnesses`) moved aside in one rename, to
+ *  `<data>/scratch-aside/<run>.<epoch>.<ms>.<hex>`: its name, or undefined when there is no scratch. Done under the
+ *  scratch's hold, which it keeps for that one rename whatever the scratch holds; the folder set aside is removed
+ *  (removeEntry) once the hold is let go. A rename moves a link at the scratch's name itself, never what it points at.
+ *  A scratch folder its writer left closed to its owner (0555: a folder moved to another folder needs its own `..`
+ *  changed) is opened without following a link (openFolder) and made its owner's to change through that handle first. */
+async function setAside(harnesses: string, epoch: number): Promise<string | undefined> {
+  const scratch = dirname(harnesses), aside = asideOf(harnesses);
+  await mkdir(aside, { recursive: true, mode: 0o700 });
+  if (!(await lstat(aside)).isDirectory()) throw new Error(`${aside} is not a folder (a link or a file in its place); no scratch is set aside through it`);
+  const name = `${basename(scratch)}.${epoch}.${Date.now()}.${randomBytes(4).toString("hex")}`;
+  const moved = (): Promise<string | undefined> => rename(scratch, join(aside, name)).then(() => name, (error: unknown) => (errno(error) === "ENOENT" ? undefined : Promise.reject(error)));
+  try {
+    return await moved();
+  } catch (error) {
+    if (errno(error) !== "EACCES" && errno(error) !== "EPERM") throw error;
+  }
+  const held = await openFolder(scratch);
+  try {
+    await held.chmod(((await held.stat()).mode & 0o7777) | 0o700);
+  } finally {
+    await held.close();
+  }
+  return moved();
+}
+
+/** A folder `setAside` named, removed whatever it holds (removeEntry), outside the scratch's hold. */
+const removeAside = (harnesses: string, name: string | undefined): Promise<void> => (name === undefined ? Promise.resolve() : removeEntry(asideOf(harnesses), name));
+
+/** At a runner's start: each folder set aside in `<data>/scratch-aside` more than `graceMs` ago (by the time in its name)
+ *  removed, one whose removal was cut off (its runner killed while it removed). A younger one stays: its removal may
+ *  still be running. Returns what was removed and what failed, each failure in words. */
+export async function sweepAside(dataDir: string, graceMs: number = SCRATCH_ASIDE_GRACE_MS, now: number = Date.now()): Promise<{ removed: number; failures: string[] }> {
+  const aside = scratchAsideFolder(dataDir);
+  const names = await readdir(aside).catch((error: unknown) => (errno(error) === "ENOENT" ? [] : Promise.reject(error)));
+  let removed = 0;
+  const failures: string[] = [];
+  for (const name of names) {
+    const at = Number(name.split(".").at(-2));
+    if (Number.isFinite(at) && now - at < graceMs) continue;
+    try {
+      await removeEntry(aside, name);
+      removed += 1;
+    } catch (error) {
+      failures.push(`${name}: ${(error as Error)?.message ?? String(error)}`);
+    }
+  }
+  return { removed, failures };
+}
+
+/** A claim's start, before its harness does, under the scratch's `hold`: the run's whole scratch folder set aside in one
+ *  rename (setAside: what any earlier claim, its CLI or any writer left, a folder already named for this claim's epoch
+ *  among it), then this claim's own folder (`<harnesses>/<epoch>`, 0700) laid; the folder set aside is removed once the
+ *  hold is let go, so the hold lasts one rename whatever the scratch holds. A claim the store records above this one that holds the scratch
  *  (laterClaimHolds) keeps it all, and this claim is refused: it is superseded. A hold not had within its wait, or
  *  something that could not be removed, refuses the claim for good (ClaimRefused: the run fails in these words, never
  *  tried again unseen): a harness never starts on what an earlier claim left. */
@@ -323,9 +377,10 @@ export async function sweepAtStart(harnesses: string, epoch: number, recorded: R
   const refused = (error: unknown): never => {
     throw new ClaimRefused(`the run's scratch folder could not be swept before its harness started: ${(error as Error)?.message ?? String(error)}`, { cause: error });
   };
+  let aside: string | undefined;
   await hold(async () => {
     if (await laterClaimHolds(harnesses, epoch, recorded)) throw new Error("a later claim of the run holds its scratch folder");
-    await removeScratch(harnesses).catch(refused);
+    aside = await setAside(harnesses, epoch).catch(refused);
     // Made again if a parent went as it was made (another run's sweep removing the then empty agent folder).
     for (let tries = 1; ; tries += 1) {
       try {
@@ -336,20 +391,26 @@ export async function sweepAtStart(harnesses: string, epoch: number, recorded: R
       }
     }
   }).catch((error: unknown) => (error instanceof ScratchHeld ? refused(error) : Promise.reject(error)));
+  // Outside the hold: the folder set aside is no claim's, and nothing else reaches it by name.
+  await removeAside(harnesses, aside).catch(refused);
 }
 
-/** A claim's end, under the scratch's `hold`: the run's whole scratch folder removed (this claim's own folder, every
- *  earlier claim's, and whatever the CLI or any writer left in its working directory), unless a later claim holds it
+/** A claim's end, under the scratch's `hold`: the run's whole scratch folder set aside in one rename (setAside: this
+ *  claim's own folder, every earlier claim's, and whatever the CLI or any writer left in its working directory), and
+ *  removed once the hold is let go, unless a later claim holds it
  *  (laterClaimHolds: a follow-up's, claimed while this one let go), whose working directory it then is, swept at that
  *  claim's own end. Which claim is later is the store's word, read under the hold, never a folder's name. Then each of
  *  `parents` in order while it is empty. Run again over what a cut-off sweep left, it finishes it. */
 export async function sweepScratch(harnesses: string, epoch: number, parents: readonly string[], recorded: Recorded, hold: ScratchHold): Promise<void> {
+  const failures: unknown[] = [];
+  let aside: string | undefined;
   await hold(async () => {
-    const failures: unknown[] = [];
-    if (!(await laterClaimHolds(harnesses, epoch, recorded))) await removeScratch(harnesses).catch((error: unknown) => { failures.push(error); });
+    if (!(await laterClaimHolds(harnesses, epoch, recorded))) aside = await setAside(harnesses, epoch).catch((error: unknown) => { failures.push(error); return undefined; });
     await rmEmptyParents(parents).catch((error: unknown) => { failures.push(error); });
-    thrown(failures);
-  });
+  }).catch((error: unknown) => { failures.push(error); });
+  // Outside the hold: the folder set aside is no claim's, and nothing else reaches it by name.
+  await removeAside(harnesses, aside).catch((error: unknown) => { failures.push(error); });
+  thrown(failures);
 }
 
 async function rmEmptyParents(parents: readonly string[]): Promise<void> {

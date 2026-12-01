@@ -1,7 +1,10 @@
 // The hold on a run's scratch folder (`<data>/scratch/<agent>/<run>`) that a claim's start and every sweep of the folder
 // take, across every runner on the data directory. A claim's start reads the store and lays its own folder under it; a
-// sweep reads the store and removes under it. So a sweep's reading that no claim holds the scratch is still true when it
-// removes: a claim made after that reading lays its folder only once the sweep has let go.
+// sweep reads the store and moves the scratch aside under it, in one rename, then removes what it set aside once it has
+// let go (cli-run-spec.ts setAside), so a hold lasts that one rename however much the scratch holds: a lock file is
+// shared by 1 in 256 runs, and a claim that waits past SCRATCH_HOLD_WAIT_MS for one is refused for good. A sweep's
+// reading that no claim holds the scratch is still true when it moves it: a claim made after that reading lays its
+// folder only once the sweep has let go.
 //
 // The hold is SQLite's EXCLUSIVE lock, as the data root's server lock is (server-lock.ts): one connection holds it, the
 // kernel drops it when the process dies, and a second connection is refused it whether it is in another process or in

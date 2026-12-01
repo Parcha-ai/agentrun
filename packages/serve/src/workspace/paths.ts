@@ -9,6 +9,10 @@
 //                                                no Workspace: a harness's working directory, and its private files
 //                                                in harness/<claim's epoch>, swept at that claim's end
 //                                                (runner/cli-run-spec.ts)
+//   <data>/scratch-aside/<run>.<epoch>.<ms>.<hex>
+//                                                a run's scratch folder moved aside whole, in one rename under the
+//                                                scratch's hold, and removed after the hold is let go
+//                                                (scratchAsideFolder; runner/cli-run-spec.ts setAside)
 //   <data>/disk/agents/<agent>/runs/<run>/recordings
 //                                                a run's screen recordings (recordingsFolder): beside work/, never in
 //                                                its Workspace, so the agent neither reads nor changes them; on this
@@ -73,6 +77,10 @@ export const sourceRunControlFolder = (dataDir: string, agentId: string, runId: 
  *  holds it, in either mode. */
 export const scratchFolder = (dataDir: string, agentId: string, runId: string): string =>
   join(dataDir, "scratch", agentDirName(agentId), checkId(runId, "run"));
+
+/** Where a run's scratch folder goes, whole, in one rename under the scratch's hold, to be removed once the hold is let
+ *  go: `<data>/scratch-aside` (0700). Beside `<data>/scratch`, on the same file system, so the move is one rename. */
+export const scratchAsideFolder = (dataDir: string): string => join(dataDir, "scratch-aside");
 
 /**
  * The segments of relative path `path`: "" and "." are the root itself (no segments). Anything that could name a place

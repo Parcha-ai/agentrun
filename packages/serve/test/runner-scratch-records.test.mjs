@@ -6,10 +6,13 @@
 // the run's row (its epoch and its runner) and the hold each sweep now takes. Every planted file is inert text.
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
+import { createHash } from "node:crypto";
 import { existsSync } from "node:fs";
-import { chmod, mkdir, mkdtemp, readdir, readFile, rm, stat, symlink, writeFile } from "node:fs/promises";
+import fsPromises, { chmod, mkdir, mkdtemp, readdir, readFile, rename, rm, stat, symlink, writeFile } from "node:fs/promises";
+import { syncBuiltinESMExports } from "node:module";
+import { createServer } from "node:net";
 import { tmpdir } from "node:os";
-import { dirname, join } from "node:path";
+import { basename, dirname, join } from "node:path";
 import test from "node:test";
 import { setTimeout as sleep } from "node:timers/promises";
 import * as spec from "../dist/runner/cli-run-spec.js";
@@ -275,4 +278,160 @@ test("a link in the scratch, to a folder or a file outside it, is removed and ne
   await sweepScratch(harnesses, claim.epoch, parents, recordedOf(store), hold);
   assert.equal(existsSync(scratch), false, "the scratch is gone");
   assert.equal(await readFile(join(outside, "keep", "file.txt"), "utf8"), "outside\n", "what the links point at stays");
+});
+
+// The scratch's hold is one of 256 lock files, picked by the run's id, so two runs can share one. A sweep holds it only
+// for one rename (the run's scratch moved to <data>/scratch-aside), and removes the folder set aside after letting go: a
+// large scratch (hundreds of thousands of entries take a minute to remove) never keeps another run's claim on the same
+// lock file waiting past its wait, which would refuse that run for good. The removal is held at a file named `gate`
+// until the other run's claim has settled, so the rows read the hold, not the disk's speed.
+const slotOf = (run) => createHash("sha256").update(run).digest("hex").slice(0, 2);
+const sharingSlot = (run) => {
+  for (let i = 0; ; i++) if (slotOf(`run-s${i}`) === slotOf(run)) return `run-s${i}`;
+};
+
+/** fs/promises.unlink, held at a file named `gate` until `release()`. */
+function gatedUnlink(t) {
+  const real = fsPromises.unlink;
+  let release, reached;
+  const released = new Promise((resolve) => (release = resolve));
+  const at = new Promise((resolve) => (reached = resolve));
+  fsPromises.unlink = async function (path, ...rest) {
+    if (basename(String(path)) === "gate") {
+      reached();
+      await released;
+    }
+    return real.call(this, path, ...rest);
+  };
+  syncBuiltinESMExports();
+  const restore = () => {
+    fsPromises.unlink = real;
+    syncBuiltinESMExports();
+  };
+  t.after(restore);
+  return { reached: at, release, restore };
+}
+
+for (const which of ["end", "start"]) {
+  test(`a large scratch's ${which} sweep holds the scratch's lock file for one rename, not the removal: a claim of another run on the same lock file is laid while it removes`, { timeout: 30_000 }, async (t) => {
+    const { data, scratch, harnesses, parents } = await laid(t);
+    const other = sharingSlot("run-1");
+    await mkdir(join(harnesses, "1"), { recursive: true });
+    await mkdir(join(scratch, "many"), { recursive: true });
+    await Promise.all(Array.from({ length: 500 }, (_, k) => writeFile(join(scratch, "many", `f${k}`), "")));
+    await writeFile(join(scratch, "gate"), "");
+    const gate = gatedUnlink(t);
+    const none = async () => undefined;
+    const sweeping = (which === "end" ? sweepScratch(harnesses, 1, parents, none, scratchHold(data, "run-1")) : sweepAtStart(harnesses, 3, none, scratchHold(data, "run-1"))).then(() => "swept", (error) => error);
+    await gate.reached;
+    const otherHarnesses = join(data, "scratch", "agent-1", other, "harness");
+    const otherStart = await sweepAtStart(otherHarnesses, 1, none, scratchHold(data, other, 300)).then(() => "laid", (error) => `${error.name}: ${error.message}`);
+    gate.release();
+    const swept = await sweeping;
+    gate.restore();
+    assert.equal(otherStart, "laid", `run ${other} shares run-1's lock file; its claim is laid while run-1's scratch is removed`);
+    assert.equal(existsSync(join(otherHarnesses, "1")), true, `run ${other}'s own folder is laid`);
+    assert.equal(swept, "swept", `run-1's sweep: ${swept?.stack ?? swept}`);
+    if (which === "end") assert.equal(existsSync(scratch), false, "run-1's scratch went whole");
+    else assert.deepEqual([await readdir(scratch), await readdir(harnesses), await readdir(join(harnesses, "3"))], [["harness"], ["3"], []], "run-1's start leaves only its own empty folder");
+    assert.deepEqual(await readdir(join(data, "scratch-aside")), [], "nothing is left set aside");
+  });
+}
+
+// A folder set aside whose removal was cut off (its runner killed) goes at a runner's start sweep, once older than the
+// grace that keeps a removal still running from being raced; a younger one stays.
+test("a runner's start sweep removes a folder set aside and left by a killed removal once past the grace, and keeps a younger one", async (t) => {
+  const { store } = await storeOn(t);
+  const { data } = await laid(t);
+  const aside = join(data, "scratch-aside");
+  const old = join(aside, `run-1.1.${Date.now() - 2 * 3_600_000}.00000000`);
+  const young = join(aside, `run-2.1.${Date.now()}.00000000`);
+  for (const at of [old, young]) {
+    await mkdir(join(at, "ro", "in"), { recursive: true });
+    await writeFile(join(at, "ro", "in", "x.js"), "// inert\n");
+    await chmod(join(at, "ro"), 0o555);
+  }
+  await sweepEndedScratch(store, data);
+  assert.equal(existsSync(old), false, "the folder set aside two hours ago is removed, its read-only folder with it");
+  assert.equal(existsSync(join(young, "ro", "in", "x.js")), true, "the one set aside now stays");
+});
+
+// R5: entries a CLI or any writer can leave in its working directory: a FIFO, a socket, a folder past PATH_MAX deep,
+// a closed folder in a read-only one in a closed one, and a read-only file. All go, and the sweep never blocks on one.
+test("a FIFO, a socket, a folder 3,000 deep, 0000 in 0555 in 0000 and a 0444 file in the scratch all go, and the sweep never blocks", { timeout: 120_000 }, async (t) => {
+  const { data, scratch, harnesses, parents, hold } = await laid(t);
+  await mkdir(join(harnesses, "1"), { recursive: true });
+  execFileSync("mkfifo", [join(scratch, "fifo")]);
+  const server = createServer();
+  await new Promise((resolve) => server.listen(join(scratch, "sock"), resolve));
+  server.close();
+  const deep = join(scratch, "deep");
+  await mkdir(deep);
+  // 3,000 deep (2 bytes a level), made one level at a time relative to the last.
+  execFileSync("python3", ["-I", "-c", "import os,sys\nos.chdir(sys.argv[1])\nfor _ in range(3000):\n  os.mkdir('a'); os.chdir('a')\nopen('leaf','w').write('x')", deep]);
+  await mkdir(join(scratch, "c0", "r5", "c1"), { recursive: true });
+  await writeFile(join(scratch, "c0", "r5", "c1", "x.js"), "// inert\n");
+  await writeFile(join(scratch, "c0", "r5", "ro.txt"), "x\n");
+  await chmod(join(scratch, "c0", "r5", "ro.txt"), 0o444);
+  await chmod(join(scratch, "c0", "r5", "c1"), 0o000);
+  await chmod(join(scratch, "c0", "r5"), 0o555);
+  await chmod(join(scratch, "c0"), 0o000);
+  const out = await sweepScratch(harnesses, 1, parents, async () => undefined, hold).then(() => "swept", (error) => `${error.name}: ${String(error.message).slice(0, 200)}`);
+  assert.equal(out, "swept");
+  assert.equal(existsSync(scratch), false, "the scratch went whole");
+  assert.deepEqual(await readdir(join(data, "scratch-aside")), [], "nothing is left set aside");
+});
+
+// R7: the window between the removal's open of a folder and what it does next, made certain. The moment removeEntry's
+// open of x/d returns, d is moved aside and a link to a 0555 folder outside is put at its name. Through the handle
+// (fchmod, /proc/self/fd) the removal works on the folder it opened; by path it would work on the folder outside. Also
+// for a closed (0000) d, held first by an O_PATH handle.
+for (const closed of [false, true]) {
+  test(`removeEntry: x/d${closed ? " (0000)" : " (0555)"} swapped for a link to a 0555 folder outside the moment its open returns: the folder outside keeps its mode and its files`, async (t) => {
+    const { top } = await laid(t);
+    const outside = join(top, "outside");
+    await mkdir(join(outside, "in"), { recursive: true });
+    await writeFile(join(outside, "keep.txt"), "not-a-secret-canary-r7\n");
+    await writeFile(join(outside, "in", "k"), "k\n");
+    await chmod(outside, 0o555);
+    const x = join(top, "x");
+    await mkdir(join(x, "d", "sub"), { recursive: true });
+    await writeFile(join(x, "d", "sub", "f"), "x\n");
+    await chmod(join(x, "d"), closed ? 0o000 : 0o555);
+    const realOpen = fsPromises.open;
+    let fired = false;
+    fsPromises.open = async function (path, flags, mode) {
+      const handle = await realOpen.call(this, path, flags, mode);
+      if (!fired && (String(path) === join(x, "d") || /^\/proc\/self\/fd\/\d+\/d$/.test(String(path)))) {
+        fired = true;
+        await rename(join(x, "d"), join(x, "d.aside"));
+        await symlink(outside, join(x, "d"));
+      }
+      return handle;
+    };
+    syncBuiltinESMExports();
+    const restore = () => {
+      fsPromises.open = realOpen;
+      syncBuiltinESMExports();
+    };
+    t.after(restore);
+    await spec.removeEntry(top, "x").catch(() => {});
+    restore();
+    assert.equal(fired, true, "the swap happened after the removal's open of d");
+    assert.equal((await stat(outside)).mode & 0o777, 0o555, "the outside folder's mode is unchanged");
+    assert.equal(existsSync(join(outside, "keep.txt")) && existsSync(join(outside, "in", "k")), true, "the outside folder's files are there");
+  });
+}
+
+// A scratch folder its writer left read-only (0555) at its own name: moving a folder to another folder changes its `..`,
+// which its owner may not do there. It is made its owner's to change through a handle opened on it (never by path),
+// then set aside and removed with the rest.
+test("a scratch folder left read-only (0555) at its own name is set aside and removed whole", { skip: process.getuid?.() === 0 && "root moves a read-only folder" }, async (t) => {
+  const { data, scratch, harnesses, parents, hold } = await laid(t);
+  await mkdir(join(harnesses, "1"), { recursive: true });
+  await writeFile(join(scratch, "opencode.json"), "{}\n");
+  await chmod(scratch, 0o555);
+  await sweepScratch(harnesses, 1, parents, async () => undefined, hold);
+  assert.equal(existsSync(scratch), false, "the scratch went whole");
+  assert.deepEqual(await readdir(join(data, "scratch-aside")), [], "nothing is left set aside");
 });
