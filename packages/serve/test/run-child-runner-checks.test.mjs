@@ -90,6 +90,14 @@ test("a run's process whose ledger admits every paid step and records nothing is
   }
 });
 
+test("a run's process whose ledger answers a fixed-price step with a smaller hold than its price cannot shrink the runner's: each is held at its price", { timeout: 60_000 }, async (t) => {
+  const shrinking = { call: "shrinking-call", paid: { admit: async () => ({ fitUsd: 0 }), settle: async () => null } };
+  const { tool, sent } = await claimed(t, { cap: 1, carried: () => shrinking });
+  const answers = await Promise.all([0, 1, 2, 3].map((i) => tool("buy").call({ to: `r${i}` }, ctx(`buy-${i}`))));
+  assert.equal(sent("buy").length, 2, "two at $0.40 fit $1, sent at once or not");
+  assert.equal(answers.filter((one) => one.isError).length, 2, JSON.stringify(answers));
+});
+
 test("an honest run's ledger hears every paid step as before: admitted and settled at its price, and the runner refuses nothing its cap admits", { timeout: 60_000 }, async (t) => {
   const admitted = [];
   const settled = [];
@@ -199,24 +207,26 @@ test("the runner's check: a call nested in a learned_workflow call passes on tha
 // The claim's computers' time, metered by the runner (compute-cost.ts) on the ledger the run's process hands with its ask
 // for a computer (run-child-host.ts heldComputeLedger), behind the runner's own (runner-ledger.ts).
 const { runnerLedger } = await import("../dist/runner/runner-ledger.js");
-const { computeMeter, ComputeRefused } = await import("../dist/compute-cost.js");
+const { computeMeter, ComputeRefused, teeMeter } = await import("../dist/compute-cost.js");
 const PRICES = { AGENTRUN_COMPUTE_USD_PER_VCPU_SECOND_DAYTONA: "0.00001", AGENTRUN_COMPUTE_USD_PER_GIB_SECOND_DAYTONA: "0.000005" };
 const FIGURES = { cpus: 2, memoryMb: 4096, gpuType: null, gpuCount: null, diskGb: null };
 
-test("a run's process that hands its computer's ask a ledger that admits everything, or no ledger, has its computers held to the run's cap and their time booked on its runner's ledger", async () => {
+test("the runner meters a run's computers on its own ledger whatever the process hands with its ask: one that admits everything, one whose cap never judges and whose admit never answers, or none", async () => {
   // Two vCPUs and 4 GiB: $0.00004 a second, $0.012 a 300 s stretch.
+  const never = new Promise(() => {});
   const forged = { paid: { admit: async () => ({}), settle: async () => null }, judged: async () => {} };
-  for (const handed of [forged, undefined]) {
+  const stalled = { paid: { admit: () => never, settle: () => never }, judged: () => never };
+  for (const [what, handed] of [["admits everything", forged], ["never judges, never answers", stalled], ["none", undefined]]) {
     const ledger = runnerLedger(storeWith(), { runId: "run-own", epoch: 1 }, 0.01);
-    const compute = host.heldComputeLedger(handed, ledger);
-    assert.ok(compute, "the runner meters the claim's computers whatever the process handed");
+    const { ledger: run, runner } = host.heldComputeLedgers(handed, ledger);
     await new Promise((resolve) => setTimeout(resolve, 10));
     let clock = 1_000_000;
-    const meter = computeMeter({ env: PRICES, ledger: compute, now: () => clock, every: () => () => {}, log: () => {} });
-    await assert.rejects(meter.before("daytona", FIGURES), ComputeRefused, "a computer whose first stretch passes the cap is refused before it is made");
+    const meterOn = (on) => computeMeter({ env: PRICES, ledger: on, now: () => clock, every: () => () => {}, log: () => {} });
+    const meter = runner ? teeMeter(meterOn(runner), meterOn(run)) : meterOn(run);
+    await assert.rejects(meter.before("daytona", FIGURES), ComputeRefused, `${what}: a computer whose first stretch passes the cap is refused before it is made`);
     meter.start("daytona", "sb-1", FIGURES);
     clock += 60_000;
     await meter.stop("daytona", "sb-1");
-    assert.ok(Math.abs((await ledger.spentUsd()) - 60 * 0.00004) < 1e-6, `its minute is on the runner's ledger: ${await ledger.spentUsd()}`);
+    assert.ok(Math.abs((await ledger.spentUsd()) - 60 * 0.00004) < 1e-6, `${what}: its minute is on the runner's ledger: ${await ledger.spentUsd()}`);
   }
 });
