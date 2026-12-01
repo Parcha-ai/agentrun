@@ -36,7 +36,7 @@ function sources() {
  *  browser-cost.ts: the charge under no call (a release, its top-up), the reserve held from a reopen, that reserve held
  *  again at one stretch, a delayed release, a person's carried time. compute-cost.ts (#3338), money its provider is owed
  *  once the computer is made: the time it ran, booked each stretch and at its settle, and the first stretch of a computer
- *  already made. A computer not yet made is never held owed: the hold before its create is the cap's to refuse. */
+ *  already made, up to the room its budget has left. A computer not yet made is never held owed: the hold before its create is the cap's to refuse. */
 const OWED_STEPS = {
   "serve/src/browser-cost.ts": {
     charge: /name: "this browser session's time"/,
@@ -47,7 +47,7 @@ const OWED_STEPS = {
   },
   "serve/src/compute-cost.ts": {
     bookedTime: /name: `\$\{one\.provider\}'s computer time \(\$\{tag\}\)`/,
-    madeFirstStretch: /holdOf\(provider, stretchUsd\(priced\), basisOf\(provider, priced\), OWED\.madeFirstStretch\)/,
+    madeFirstStretch: /holdOf\(one\.provider, ahead, basisOf\(one\.provider, one\.priced, ahead\.seconds\), ahead\.fits === "short" \? \{\} : OWED\.madeFirstStretch\)/,
   },
 };
 /** A source line with its comments' lines left out (a comment may name OWED and sets nothing). */

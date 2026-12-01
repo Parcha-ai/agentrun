@@ -26,7 +26,7 @@ import { type Harness, ROOT_CONVERSATION_ID, type Conversation, type Session, ty
 import { PROVIDERS } from "@parcha/agentrun-computer";
 import type { SessionCharge } from "@parcha/pi-browser";
 import type { BeforeCreate } from "@parcha/pi-browser/durable";
-import { BROWSER_CHARGED, browserChargeRef, SPEND_CAP_REACHED, UNHELD_BROWSER_TAG, unheldBrowserTag } from "./cap.js";
+import { BROWSER_CHARGED, browserChargeRef, money, SPEND_CAP_REACHED, UNHELD_BROWSER_TAG, unheldBrowserTag } from "./cap.js";
 import { BROWSERS_UNHELD } from "./timeline/index.js";
 import type { ClaimBrowser, UnheldOptions, UnheldSession, UnheldSessions } from "./workspace/resolve-computer.js";
 import { type PaidBooking, paidStep, unbookedRefusal } from "./paid-calls.js";
@@ -79,6 +79,10 @@ type Hold = { usd: number; drop(): Promise<void> | void };
 type LedgerRefusal = Refusal;
 /** Up to the millionth of a dollar, so the cap's words name a figure never below the hold. */
 const microUsd = (usd: number) => Math.ceil(Math.round(usd * 1e12) / 1e6) / 1e6;
+/** The ledger's room for a step (RunLedger.paid room): the USD the budgets it draws on can still hold (NaN: unknown),
+ *  undefined when the run has no cap. A run's process gets it across the run's channel, so it may answer with a promise.
+ *  A ledger without it has no budget a reserve can be judged within. */
+type Room = { room?(request: { chargedBy?: string; tool?: string }): number | undefined | Promise<number | undefined> };
 /** A browser charge as its BROWSER_CHARGED record holds it. */
 type Booked = { tool: "browser"; charged_by: string; call: string | null; usd: number | null; seconds: number; tag: string; conversation: number; at: string; final: boolean; overbooked_s?: number };
 /** An open session: its conversation, its reserve, the through of its last charge and its last call. `refused`: the cap
@@ -91,9 +95,11 @@ export { BROWSER_CHARGED };
 const OWED = {
   /** A charge's time, as charged (bookOnLedger): under no call too (a release, its top-up). */
   charge: { owed: true },
-  /** A kept session's reserve, held from the reopen (its time since its last charge and its next stretch). */
+  /** A kept session's reserve, held from the reopen (its time since its last charge and its next stretch). Past its
+   *  budget's room it is held all the same, and the run paused (pastRoom). */
   reopenReserve: { owed: true },
-  /** That reserve held again at one stretch once its charge booked the time before it. */
+  /** That reserve held again at one stretch once its charge booked the time before it; past its budget's room, held and
+   *  the run paused (pastRoom). */
   reserveAgain: { owed: true },
   /** A delayed release's hold, until its release is billed. */
   delayedRelease: { owed: true },
@@ -150,14 +156,25 @@ export function browserSpend(provider: string, price: { usdPerHour: number | nul
    *  outside any call (a person's carried time, a session held from a reopen, a delayed release): never refused. A fresh
    *  session's reserve and a person's time to come (personTime) are not owed: the cap may refuse them. `after`: the hold
    *  this one takes the place of, given back (its drop's promise): this one is asked only once that has landed, so the
-   *  ledger never judges the two side by side, whatever order it books them in. */
-  const holdOf = (name: string, usd: number, basis: string, options: { owed?: true; tag?: string; after?: Promise<void> | void } = {}): { hold: Hold; admitted: Promise<{ refused?: string; refusal?: LedgerRefusal }> } => {
+   *  ledger never judges the two side by side, whatever order it books them in. `room`: the room its budget had left just
+   *  before it was asked (once `after` landed), answered with it (`roomUsd`; none with no cap). */
+  const holdOf = (name: string, usd: number, basis: string, options: { owed?: true; tag?: string; after?: Promise<void> | void; room?: true } = {}): { hold: Hold; admitted: Promise<{ refused?: string; refusal?: LedgerRefusal; roomUsd?: number }> } => {
     if (!paid) return { hold: { usd, drop: () => {} }, admitted: Promise.resolve({ refused: unbookedRefusal(name) }) };
     const booking = paid;
     const id = `browser:${name}#${(ledgerSeq += 1)}`;
-    const ask = () => booking.admit({ id, name, holdUsd: usd, basis, chargedBy: provider, tool: BROWSER_TOOL, hold: true, ...(options.tag ? { tag: options.tag } : {}), ...(options.owed ? { owed: true as const } : {}) });
-    const admitted: Promise<{ refused?: string; refusal?: LedgerRefusal }> = (options.after ? options.after.then(ask, ask) : ask()).then(
-      () => ({}),
+    let roomUsd: number | undefined;
+    const admit = () => booking.admit({ id, name, holdUsd: usd, basis, chargedBy: provider, tool: BROWSER_TOOL, hold: true, ...(options.tag ? { tag: options.tag } : {}), ...(options.owed ? { owed: true as const } : {}) });
+    const room = options.room ? (booking as PaidBooking & Room).room : undefined;
+    // Its room read just before it is asked; an ask of it that fails is no room.
+    const ask = () =>
+      room
+        ? Promise.resolve()
+            .then(() => room.call(booking, { chargedBy: provider, tool: BROWSER_TOOL }))
+            .catch(() => 0)
+            .then((left) => ((roomUsd = left), admit()))
+        : admit();
+    const admitted: Promise<{ refused?: string; refusal?: LedgerRefusal; roomUsd?: number }> = (options.after ? options.after.then(ask, ask) : ask()).then(
+      () => (roomUsd === undefined ? {} : { roomUsd }),
       (error: unknown) => {
         const capped = (error as { code?: unknown })?.code === "spend_cap_reached";
         const refused = capped ? String((error as Error).message) : `${name} could not be held: ${String((error as Error)?.message ?? error)}`;
@@ -256,6 +273,23 @@ export function browserSpend(provider: string, price: { usdPerHour: number | nul
     return reserve.hold;
   };
 
+  /** A kept session's owed reserve `held` (asked with its room): held in full, as its provider bills the session's time
+   *  whatever the cap says, and when it did not fit in the room its budget had left, the run paused now in money's words,
+   *  so it parks and its session goes with it, never running on past its budget. With no cap, nothing. */
+  const pastRoom = (tag: string, held: ReturnType<typeof holdOf>): Hold => {
+    const acted = held.admitted.then(async (answer) => {
+      // An unknown room (NaN) holds nothing: paused as one that does not hold it.
+      if (answer.refused !== undefined || answer.roomUsd === undefined || held.hold.usd <= answer.roomUsd + 1e-9) return;
+      const left = Number.isNaN(answer.roomUsd) ? "unknown" : money(answer.roomUsd);
+      const refuse = `${SPEND_CAP_REACHED}: Browser session ${tag} is open, and the room its budget has left (${left}) does not hold its next stretch (${money(held.hold.usd)}): the run is out of budget.`;
+      log(logLine("browser_reserve_past_room", { said: `the reserve of browser session ${tag} (${money(held.hold.usd)}) is held past its budget's room (${left}): the run is paused` }));
+      if (ledger.pause) await ledger.pause({ refuse, code: SPEND_CAP_REACHED, forGood: false });
+    }).catch((error: unknown) => void log(logLine("browser_reserve_past_room", { said: `the run could not be paused on the reserve of browser session ${tag} held past its budget's room (${String((error as Error)?.message ?? error).slice(0, 200)})` })));
+    pending.add(acted);
+    void acted.finally(() => pending.delete(acted));
+    return held.hold;
+  };
+
   /** Recorded in the commit that bills it: a BROWSER_CHARGED under the call that ran it (a release's, under its session's
    *  last call), its money the ledger step's (booked), what it cost or null when its time has no price, and the seconds it
    *  was for, with what `booked` needs. A free provider's time books nothing and holds nothing. */
@@ -291,7 +325,7 @@ export function browserSpend(provider: string, price: { usdPerHour: number | nul
   /** A charge whose commit is in (watch): booked on the ledger, and it moves the holds. Never inside the commit, so one
    *  that fails changes neither. */
   function booked(data: Booked): void {
-    if (paid) bookOnLedger(paid, data);
+    const charged = paid ? bookOnLedger(paid, data) : undefined;
     const usd = data.usd ?? 0;
     const session = sessions.get(data.tag);
     const through = Date.parse(data.at);
@@ -324,8 +358,9 @@ export function browserSpend(provider: string, price: { usdPerHour: number | nul
         session.refused = false;
         session.reserve = askReserve(data.tag, `${provider}'s next stretch of session time, asked again once the cap refused it`, data.call === null ? undefined : calls.get(data.call));
       } else if (session.reserve.usd !== stretch) {
-        const givenBack = session.reserve.drop();
-        session.reserve = holdOf("this browser session's reserve", stretch, `${provider}'s next stretch of session time, held again once its charge booked the time before it`, { ...OWED.reserveAgain, tag: data.tag, after: givenBack }).hold;
+        // Asked once this charge is on the ledger too, so the room its budget has left counts the time it booked.
+        const givenBack = Promise.all([session.reserve.drop(), charged]).then(() => undefined);
+        session.reserve = pastRoom(data.tag, holdOf("this browser session's reserve", stretch, `${provider}'s next stretch of session time, held again once its charge booked the time before it`, { ...OWED.reserveAgain, tag: data.tag, after: givenBack, room: true }));
       }
       Object.assign(session, { at: through, call: data.call ?? session.call });
     } else {
@@ -377,7 +412,7 @@ export function browserSpend(provider: string, price: { usdPerHour: number | nul
       if (!Number.isFinite(at) || record?.spent.final) continue;
       // Its reserve carries the down time, so its calls count what it runs from here (`at` now), not the down time again.
       const now = Date.now();
-      sessions.set(row.tag, { cid: row.conversationId, reserve: holdOf("this browser session's reserve", stretch + usdOf(Math.max(0, now - at) / 1000), `${provider}'s session time since its last charge and its next stretch, held from the reopen`, { ...OWED.reopenReserve, tag: row.tag }).hold, at: now, call: null });
+      sessions.set(row.tag, { cid: row.conversationId, reserve: pastRoom(row.tag, holdOf("this browser session's reserve", stretch + usdOf(Math.max(0, now - at) / 1000), `${provider}'s session time since its last charge and its next stretch, held from the reopen`, { ...OWED.reopenReserve, tag: row.tag, room: true })), at: now, call: null });
     }
   }
 
