@@ -175,10 +175,21 @@ export function withToolResults(workflow: Workflow, tools: HostTools | undefined
         added[id] = declared.get(node.tool)!;
         return { ...node, out: id };
       }
-      if (node.node === "chain") return { ...node, steps: (node.steps || []).map(visit) };
-      if (node.node === "parallel") return { ...node, branches: (node.branches || []).map(visit) };
-      if (node.node === "map" || node.node === "loop") return { ...node, body: visit(node.body) };
-      if (node.node === "route") return { ...node, branches: Object.fromEntries(Object.entries(node.branches || {}).map(([k, b]) => [k, { ...b, body: visit(b?.body) }])) };
+      // A container is copied only when a node under it changed, so an unchanged workflow comes back as the same object.
+      const each = (nodes: WorkflowNode[] | undefined): WorkflowNode[] | undefined => {
+        if (!Array.isArray(nodes)) return nodes;
+        const next = nodes.map(visit);
+        return next.some((child, i) => child !== nodes[i]) ? next : nodes;
+      };
+      if (node.node === "chain") { const steps = each(node.steps); return steps === node.steps ? node : { ...node, steps: steps! }; }
+      if (node.node === "parallel") { const branches = each(node.branches); return branches === node.branches ? node : { ...node, branches: branches! }; }
+      if (node.node === "map" || node.node === "loop") { const body = visit(node.body); return body === node.body ? node : { ...node, body }; }
+      if (node.node === "route") {
+        const entries = Object.entries(node.branches || {});
+        const bodies = entries.map(([, b]) => visit(b?.body));
+        if (bodies.every((body, i) => body === entries[i][1]?.body)) return node;
+        return { ...node, branches: Object.fromEntries(entries.map(([k, b], i) => [k, { ...b, body: bodies[i] }])) } as WorkflowNode;
+      }
       if (node.node === "workflow" && node.workflow && typeof node.workflow === "object") {
         const child = resolve(node.workflow);
         return child === node.workflow ? node : { ...node, workflow: child };
@@ -189,8 +200,7 @@ export function withToolResults(workflow: Workflow, tools: HostTools | undefined
     if (!Object.keys(added).length && root === plan.root) return plan;
     return { ...plan, schemas: { ...own, ...added }, root };
   };
-  const resolved = resolve(workflow);
-  return resolved;
+  return resolve(workflow);
 }
 
 export function desugarWorkflow(workflow: Workflow): Workflow {
@@ -3320,9 +3330,9 @@ export async function runWorkflowSlice(
   focus: { from: string; to?: string; seed?: Record<string, unknown> },
   deps: WorkflowDeps,
 ): Promise<{ status: "complete"; state: Record<string, unknown>; focus: { from: string; to: string } } | { status: "escalated"; state: Record<string, unknown>; escalation: Escalation }> {
-  const valid = validateWorkflow(workflow, { executeCode: deps.runCode ? false : undefined });
+  const valid = validateWorkflow(workflow, { executeCode: deps.runCode ? false : undefined, ...(deps.tools ? { tools: deps.tools } : {}) });
   if (!valid.ok) throw new WorkflowInvalidError(String(workflow?.name), valid.errors, valid.issues);
-  const desugared = desugarWorkflow(workflow);
+  const desugared = desugarWorkflow(withToolResults(workflow, deps.tools));
   const root = desugared.root.node === "chain" ? desugared.root.steps : [desugared.root];
   const labels = root.map((n) => (n as { label?: string }).label ?? "");
   const find = (want: string) => { const exact = labels.indexOf(want); return exact >= 0 ? exact : labels.findIndex((l) => l.startsWith(want)); };

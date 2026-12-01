@@ -3,7 +3,7 @@ import { readFileSync, readdirSync } from "node:fs";
 import { mkdir, writeFile } from "node:fs/promises";
 import { fileURLToPath } from "node:url";
 import { join, resolve } from "node:path";
-import { validateWorkflow, type Workflow, type WorkflowDeps, type WorkflowNode } from "./workflow.js";
+import { validateWorkflow, withToolResults, type HostTools, type Workflow, type WorkflowDeps, type WorkflowNode } from "./workflow.js";
 import { SYSTEM_ONE_LIMITS } from "./system-one.js";
 import {
   WORKFLOW_NODE_KINDS, NODE_FIELDS, WORKFLOW_PREDICATES, PREDICATE_FIELDS, MECHANICAL_PREDICATES, FIELD_TYPES,
@@ -279,11 +279,16 @@ export interface AuthorWorkflowOptions {
   /** Keys available to a candidate without an input schema; defaults to the host's initial state keys. */
   inputKeys?: string[];
   rubricSections?: Record<string, string>;
+  /** The host's tools, as `validateWorkflow` takes them. A candidate naming another tool is rejected, and a tool call
+   *  may leave off `out` when its tool is declared with an `outputSchema`. Run the accepted workflow with the same
+   *  `tools` in `runWorkflow`'s deps. */
+  tools?: HostTools;
   /** Admits code, call and artifact nodes. A candidate's code is syntax-checked before acceptance and run only after
    *  its host accepts it; in-process code is not a sandbox (see the README's `code` node note). */
   allowExecutableCandidates?: boolean;
   maxCandidates?: number;
-  /** Host acceptance over a structurally valid candidate, in the interpreter's view (`applyHostOutputTypes`):
+  /** Host acceptance over a structurally valid candidate, in the interpreter's view (`applyHostOutputTypes`, then
+   *  `withToolResults` when `tools` declare results):
    *  diagnostics, or [] to accept. */
   acceptance?: (candidate: Workflow) => Promise<string[]> | string[];
   signal?: AbortSignal;
@@ -332,11 +337,11 @@ export async function authorWorkflow(options: AuthorWorkflowOptions): Promise<Au
           try {
             // executeCode: false — a candidate's code is syntax-checked here, never run, so a candidate runs nothing
             // until its host accepts it. Runs and dry runs after acceptance still probe the code.
-            const verdict = validateWorkflow(applyHostOutputTypes(value as Workflow, options.host), { inputKeys, executeCode: false });
+            const verdict = validateWorkflow(applyHostOutputTypes(value as Workflow, options.host), { inputKeys, executeCode: false, ...(options.tools ? { tools: options.tools } : {}) });
             if (!verdict.ok) errors.push(...verdict.errors);
           } catch (error) { errors.push(`Invalid workflow: ${error instanceof Error ? error.message : String(error)}`); }
         }
-        if (!errors.length && options.acceptance) errors.push(...await options.acceptance(applyHostOutputTypes(structuredClone(value) as Workflow, options.host)));
+        if (!errors.length && options.acceptance) errors.push(...await options.acceptance(withToolResults(applyHostOutputTypes(structuredClone(value) as Workflow, options.host), options.tools)));
         await writeFile(join(directory, `${number}.review.json`), JSON.stringify({ accepted: !errors.length, checks, errors }, null, 2), { flag: "wx" });
         if (errors.length) return { accepted: false, message: errors.join("\n") };
         acceptedPath = candidatePath;

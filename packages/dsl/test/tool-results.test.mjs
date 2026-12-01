@@ -1,7 +1,10 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
-import { dryRunWorkflow, runWorkflow, validateWorkflow, withToolResults } from '../dist/index.js';
+import { mkdtemp, rm } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { authorWorkflow, dryRunWorkflow, runWorkflow, runWorkflowSlice, validateWorkflow, withToolResults } from '../dist/index.js';
 
 // A host may declare a tool's result schema once, as `{ name, outputSchema }` in its tools (MCP's field name). A `call`
 // via that tool may then leave off `out`: validation, the dry run and the run use the declared schema as if the
@@ -109,4 +112,45 @@ test('the shared Lean conformance case holds the resolved document: the declarat
   };
   assert.deepEqual(withToolResults(written, [{ name: 'orders.get', outputSchema: declared }]), shared.workflow);
   assert.deepEqual(validateWorkflow(written, { tools: [{ name: 'orders.get', outputSchema: declared }] }), { ok: true });
+});
+
+test('a slice of the workflow uses the declarations too: it validates, and the effect is held to the declared result', async () => {
+  const runEffect = async () => ({ customer_id: 'c-9', total: 12.5 });
+  const slice = await runWorkflowSlice(WORKFLOW, INPUT, { from: 'look up order', to: 'summarize' }, { tools: TOOLS, runEffect });
+  assert.equal(slice.status, 'complete');
+  assert.deepEqual(slice.state.result, { customer: 'c-9', total: 12.5 });
+  await assert.rejects(runWorkflowSlice(WORKFLOW, INPUT, { from: 'look up order' }, { tools: TOOLS, runEffect: async () => ({ customer_id: 'c-9' }) }), /total/);
+  await assert.rejects(runWorkflowSlice(WORKFLOW, INPUT, { from: 'look up order' }, { runEffect }), /out schema required for a tool call/);
+});
+
+test('the author accepts a candidate that leaves out off a declared tool call, and acceptance sees the resolved workflow', async () => {
+  const dir = await mkdtemp(join(tmpdir(), 'agentrun-tool-results-'));
+  try {
+    const runNode = async (request) => {
+      const verdict = await request.review(structuredClone(WORKFLOW));
+      if (!verdict.accepted) throw new Error(verdict.message);
+      return WORKFLOW;
+    };
+    let seen;
+    const acceptance = (candidate) => { seen = candidate; return []; };
+    const authored = await authorWorkflow({ request: 'Summarize an order', outputDir: dir, runNode, inputKeys: ['order_id'], allowExecutableCandidates: true, tools: TOOLS, acceptance });
+    assert.deepEqual(authored.workflow, WORKFLOW, 'the result is the candidate as authored');
+    assert.equal(seen.root.steps[0].out, 'tool:orders.get');
+    assert.deepEqual(seen.schemas['tool:orders.get'], ORDER);
+    await assert.rejects(authorWorkflow({ request: 'Summarize an order', outputDir: dir, runNode, inputKeys: ['order_id'], allowExecutableCandidates: true }), /out schema required for a tool call/);
+  } finally { await rm(dir, { recursive: true, force: true }); }
+});
+
+test('withToolResults returns the same object when nothing changes, and copies only the path to a changed call', () => {
+  const named = lookup({ out: 'Out' });
+  const untouched = doc([{ node: 'parallel', label: 'p', branches: [named, summarize] }, { node: 'map', label: 'm', itemsPath: 'xs', body: named },
+    { node: 'route', label: 'r', valuePath: 'k', branches: { a: { body: summarize }, b: { body: named } } }]);
+  assert.equal(withToolResults(untouched, TOOLS), untouched);
+  const unrelated = doc([lookup({ tool: 'orders.find' }), summarize]);
+  assert.equal(withToolResults(unrelated, TOOLS), unrelated);
+  const mixed = doc([{ node: 'parallel', label: 'p', branches: [named, summarize] }, { node: 'chain', steps: [lookup()] }]);
+  const resolved = withToolResults(mixed, TOOLS);
+  assert.notEqual(resolved, mixed);
+  assert.equal(resolved.root.steps[0], mixed.root.steps[0], 'an unchanged branch keeps its identity');
+  assert.equal(resolved.root.steps[1].steps[0].out, 'tool:orders.get');
 });
