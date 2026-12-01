@@ -204,9 +204,28 @@ class CallIds {
   }
 }
 
-/** The session's mirrored OpenCode events, as `/sync/replay` takes them back. */
-function replayEvents(events: readonly SyncEvent[]): { id: string; aggregateID: string; seq: number; type: string; data: Record<string, unknown> }[] {
-  return events.map((e) => ({ id: e.id, aggregateID: e.aggregate_id, seq: e.seq, type: e.type, data: e.data }));
+/** The session's mirrored OpenCode events, as `/sync/replay` takes them back, each folder an earlier drive ran OpenCode in
+ *  (the session's and its messages' directories) named as this drive's own, `dir`: OpenCode runs a session's requests in
+ *  the directory its records hold (opencode/src/server/routes/instance/httpapi/middleware/workspace-routing.ts:182), and
+ *  an earlier drive's folder is gone, so from there its walks would reach every folder above (./project-root.ts). */
+function replayEvents(events: readonly SyncEvent[], dir: string): { id: string; aggregateID: string; seq: number; type: string; data: Record<string, unknown> }[] {
+  const earlier = new Set<string>();
+  for (const e of events) {
+    const info = e.data.info;
+    if (!isPlain(info)) continue;
+    const path = isPlain(info.path) ? info.path : {};
+    for (const at of [info.directory, path.cwd, path.root]) if (typeof at === "string" && at !== "/" && at !== dir) earlier.add(at);
+  }
+  const moved = (value: unknown): unknown => {
+    if (typeof value === "string") {
+      for (const from of earlier) if (value === from || value.startsWith(`${from}/`)) return dir + value.slice(from.length);
+      return value;
+    }
+    if (Array.isArray(value)) return value.map(moved);
+    if (isPlain(value)) return Object.fromEntries(Object.entries(value).map(([key, inner]) => [key, moved(inner)]));
+    return value;
+  };
+  return events.map((e) => ({ id: e.id, aggregateID: e.aggregate_id, seq: e.seq, type: e.type, data: moved(e.data) as Record<string, unknown> }));
 }
 
 const isSyncEvent = (value: unknown): value is SyncEvent =>
@@ -586,9 +605,13 @@ export function openCodeHarness(options: OpenCodeHarnessOptions, control?: (driv
 
       // The session: given back from the log, or new.
       if (mirrored.length) {
-        const answer = await live.request("POST", "/sync/replay", { directory: driveDir, events: replayEvents(mirrored) }, signal);
+        const answer = await live.request("POST", "/sync/replay", { directory: driveDir, events: replayEvents(mirrored, driveDir) }, signal);
         const id = isPlain(answer.body) ? answer.body.sessionID : undefined;
         if (answer.status !== 200 || id !== sessionID) throw new Error(`opencode: OpenCode did not take its session back from the log (${answer.status}): ${answer.text.slice(0, 300)}`);
+        // The session runs in the drive's folder, as OpenCode itself says, or the drive stops before any prompt.
+        const session = await live.request("GET", `/session/${encodeURIComponent(sessionID)}`, undefined, signal);
+        const at = isPlain(session.body) ? session.body.directory : undefined;
+        if (session.status !== 200 || at !== driveDir) throw new Error(`opencode: OpenCode took its session back in ${JSON.stringify(at)} (${session.status}), not in the drive's folder ${driveDir}, so the drive stops before any prompt`);
       } else {
         // A title of its own: OpenCode asks the model for none.
         const answer = await live.request("POST", "/session", { title: "AgentRun session" }, signal);

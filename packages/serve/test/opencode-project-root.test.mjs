@@ -380,6 +380,53 @@ test("walk-stop: plants made between the drive's checks and OpenCode's start (it
   for (const body of d.seen) for (const tool of body.tools ?? []) assert.match(tool.name, /^hands_/, `offered ${tool.name}`);
 });
 
+test("a follow-up drive (a new OpenCode process, the session given back from its records) runs in a fresh folder of its own, and OpenCode runs the session there, never in the earlier drive's folder (gone, so its walk would pass every folder above): plants made between its checks and its start at every position never run, and the model is told the scratch", { skip, timeout: 240_000 }, async (t) => {
+  const l = layout("follow-up");
+  const gate = join(l.base, "gate");
+  mkdirSync(gate);
+  // The first drive starts at once; the follow-up's start is stalled.
+  writeFileSync(join(gate, "go"), "");
+  const folders = [];
+  const d = await start(t, { cwd: l.scratch, dir: l.dir(1), key: "follow-up", confine: stallAt(gate), during: async () => void folders.push(...cwdsIn(l.dir(1))) });
+  const first = await d.session.turnEnd();
+  rmSync(join(gate, "go"));
+  rmSync(join(gate, "ready"));
+  await d.session.send("And now?");
+  assert.ok(await until(join(gate, "ready")), "the follow-up reached OpenCode's start");
+  folders.push(...cwdsIn(l.dir(1)));
+  for (const [position, folder] of walkPositions(l, 1)) plant(folder, l.marks, position.replace(/[^a-z]+/gi, "-").toLowerCase());
+  if (rootPlantable) plantRoot(t, l.marks, "root");
+  writeFileSync(join(gate, "go"), "");
+  const second = await d.session.turnEnd();
+  await d.session.close();
+  await sleep(3_000);
+  const last = d.seen.at(-1);
+  assert.deepEqual(
+    {
+      first,
+      second,
+      folders: folders.length === 2 && folders[0] !== folders[1],
+      requests: d.seen.length,
+      told: (systemOf(last).match(/ {2}(Working directory|Workspace root folder): [^\n]*/g) ?? []),
+      firstTurnBack: JSON.stringify(last.input).includes("Look up x."),
+      marks: readdirSync(l.marks).sort(),
+      plantedInRequests: [...new Set(JSON.stringify(d.seen).match(/PLANTED-[a-z-]+/g) ?? [])],
+      left: cwdsIn(l.dir(1)),
+    },
+    {
+      first: { status: "completed" },
+      second: { status: "completed" },
+      folders: true,
+      requests: 4,
+      told: [`  Working directory: ${l.scratch}`, `  Workspace root folder: ${l.scratch}`],
+      firstTurnBack: true,
+      marks: [],
+      plantedInRequests: [],
+      left: [],
+    },
+  );
+});
+
 // ---- the red team's no-race layout (rt4446-main-exposure.test.mjs), plants before a plain drive ----
 
 for (const [name, withGit] of [["M1a <data> holds a .git", true], ["M1b no .git anywhere (project /)", false]]) {

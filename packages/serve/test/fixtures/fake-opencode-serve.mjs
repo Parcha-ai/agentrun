@@ -5,8 +5,9 @@
 //    OPENCODE_SERVER_PASSWORD);
 //  - `GET /event` (server-sent events: server.connected, message.updated, message.part.updated, message.part.delta,
 //    session.status, session.idle, session.error), `POST /session`, `POST /session/:id/prompt_async`,
-//    `POST /session/:id/abort`, `GET /session/:id/message`, `POST /sync/history`, `POST /sync/replay`, and `GET /path` and
-//    `GET /api/location` (its working directory, and its project as the pinned build finds it);
+//    `POST /session/:id/abort`, `GET /session/:id/message`, `GET /session/:id`, `POST /sync/history`, `POST /sync/replay`,
+//    and `GET /path` and `GET /api/location` (its working directory, and its project as the pinned build finds it);
+//  - a session runs in the directory its records hold, as the pinned build's session routes do;
 //  - a prompt runs OpenCode's loop on the config it was given (the file OPENCODE_CONFIG names, as the pinned build reads it,
 //    else OPENCODE_CONFIG_CONTENT): each step a Responses request to
 //    its one provider (the adapter's model proxy, with its key), each function call the answer makes an MCP `tools/call`
@@ -61,7 +62,9 @@ const emit = (type, properties) => {
 const sessions = new Map();
 function apply(event) {
   const { aggregate_id: sid, type, data } = event;
-  if (type === "session.created.1") sessions.set(sid, { id: sid, title: data.info.title, messages: [], events: [], busy: undefined });
+  // Its directory, as the pinned build keeps it: its session routes run there (workspace-routing.ts:182), not in the
+  // process's working directory.
+  if (type === "session.created.1") sessions.set(sid, { id: sid, title: data.info.title, directory: data.info.directory, messages: [], events: [], busy: undefined });
   const s = sessions.get(sid);
   if (!s) return;
   s.events.push(event);
@@ -198,9 +201,9 @@ async function loop(sid, user) {
   try {
     const listed = await mcp("tools/list", {}, signal);
     const tools = (listed.result?.tools ?? []).map((t) => ({ type: "function", name: `hands_${t.name}`, description: t.description, parameters: { ...t.inputSchema, type: "object", additionalProperties: false }, strict: false }));
-    const system = [prompt, `<env>\n  Working directory: ${process.cwd()}\n</env>`, ...(user.system ? [user.system] : [])].filter(Boolean).join("\n");
+    const system = [prompt, `<env>\n  Working directory: ${s.directory}\n</env>`, ...(user.system ? [user.system] : [])].filter(Boolean).join("\n");
     for (;;) {
-      const assistant = { id: id("msg"), sessionID: sid, role: "assistant", parentID: user.id, time: { created: Date.now() }, modelID: "model", providerID: "openai", mode: agentName, agent: agentName, path: { cwd: process.cwd(), root: process.cwd() }, cost: 0, tokens: { input: 0, output: 0, reasoning: 0, cache: { read: 0, write: 0 } } };
+      const assistant = { id: id("msg"), sessionID: sid, role: "assistant", parentID: user.id, time: { created: Date.now() }, modelID: "model", providerID: "openai", mode: agentName, agent: agentName, path: { cwd: s.directory, root: s.directory }, cost: 0, tokens: { input: 0, output: 0, reasoning: 0, cache: { read: 0, write: 0 } } };
       record(sid, "message.updated", { sessionID: sid, info: assistant });
       const answer = await step(s, tools, system, signal);
       if (answer.deltas.length) {
@@ -312,6 +315,11 @@ const server = createServer(async (req, res) => {
   }
   if (req.method === "GET" && path === "/session/status") {
     return json(res, 200, Object.fromEntries([...running.keys()].map((sid) => [sid, { type: "busy" }])));
+  }
+  const one = /^\/session\/([^/]+)$/.exec(path);
+  if (one && req.method === "GET") {
+    const s = sessions.get(one[1]);
+    return s ? json(res, 200, { id: s.id, title: s.title, directory: s.directory }) : json(res, 404, { error: "no session" });
   }
   const m = /^\/session\/([^/]+)\/(prompt_async|abort|message)$/.exec(path);
   if (m) {
