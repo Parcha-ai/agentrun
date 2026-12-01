@@ -5,7 +5,8 @@
 // at once, in money's words, so it parks and its session goes with it. One that fits pauses nothing; a run with no cap,
 // or a ledger with no room, is unchanged. A browser call keeps its whole hold (what ran and two stretches): one the room
 // holds only in part is refused, never sent at a part. Past the budget, a session runs at most the stretch held for it.
-// The ledger is a real kernel cap (support.mjs toolLedger), its room the cap less what it spent and holds.
+// The ledger is a real kernel cap (support.mjs toolLedger), its room the cap less what it spent and holds, answered as a
+// run's process gets it, across its channel: a promise (a sync answer, an unknown one and a failed ask are pinned too).
 import assert from "node:assert/strict";
 import { test } from "node:test";
 import { browserSpend } from "../dist/browser-cost.js";
@@ -18,12 +19,22 @@ const STRETCH = 0.009;
 const STRETCH_S = 270;
 const near = (a, b) => Math.abs(a - b) < 1e-9;
 
-/** A kernel cap of `cap` (none: no cap) with `spent` booked before, and its room (none with `roomless`). */
-async function ledgerOf(cap, spent, { roomless = false } = {}) {
+/** A kernel cap of `cap` (none: no cap) with `spent` booked before, and its room (none with `roomless`), answered as
+ *  `answers` says: "promise" (across a run's channel), "sync", "nan" (unknown) or "throws". */
+async function ledgerOf(cap, spent, { roomless = false, answers = "promise" } = {}) {
   const paid = await toolLedger(cap);
   if (spent) await paid.spend(spent);
   paid.asked = [];
-  if (!roomless) paid.room = (request) => (paid.asked.push(request), cap === undefined ? undefined : cap - paid.spentUsd() - paid.heldUsd());
+  const left = () => (cap === undefined ? undefined : cap - paid.spentUsd() - paid.heldUsd());
+  const room = {
+    promise: async () => left(),
+    sync: () => left(),
+    nan: async () => Number.NaN,
+    throws: async () => {
+      throw new Error("the run's channel is closed");
+    },
+  }[answers];
+  if (!roomless) paid.room = (request) => (paid.asked.push(request), room());
   return paid;
 }
 
@@ -76,6 +87,29 @@ test("a reopen's reserve past its budget's room is held in full and owed, and th
   assert.match(paused[0].refuse, /^spend_cap_reached: Browser session ar-kept is open, and the room its budget has left \(\$0\.005\) does not hold its next stretch \(\$0\.039\): the run is out of budget\.$/);
   assert.ok(logs.some((line) => line.includes("event=browser_reserve_past_room") && line.includes("ar-kept")), JSON.stringify(logs));
 });
+
+test("a room answered at once (a ledger in the run's own process) pauses the same on a reopen past it", async (t) => {
+  t.mock.timers.enable({ apis: ["Date"], now: T0 + 900_000 });
+  const paid = await ledgerOf(0.1, 0.095, { answers: "sync" });
+  const { spend, paused } = spendOn(paid);
+  await reopenKept(spend);
+  assert.ok(near(paid.heldUsd(), 0.039), `held in full, owed: ${paid.heldUsd()}`);
+  assert.equal(paused.length, 1);
+  assert.match(paused[0].refuse, /room its budget has left \(\$0\.005\) does not hold its next stretch \(\$0\.039\)/);
+});
+
+for (const [answers, words] of [["nan", "unknown"], ["throws", "$0"]]) {
+  test(`a room that ${answers === "nan" ? "is unknown (NaN)" : "could not be asked (counted as none)"} holds a reopen's reserve in full and pauses the run`, async (t) => {
+    t.mock.timers.enable({ apis: ["Date"], now: T0 + 900_000 });
+    const paid = await ledgerOf(1, 0.5, { answers });
+    const { spend, paused } = spendOn(paid);
+    await reopenKept(spend);
+    assert.ok(near(paid.heldUsd(), 0.039), `held in full, owed: ${paid.heldUsd()}`);
+    assert.equal(paused.length, 1, JSON.stringify(paused));
+    assert.equal(paused[0].code, "spend_cap_reached");
+    assert.ok(paused[0].refuse.includes(`the room its budget has left (${words}) does not hold its next stretch ($0.039)`), paused[0].refuse);
+  });
+}
 
 test("a kept session's reserve held again past its budget's room (its charge counted) is held in full and owed, and the run paused; past the budget the session books at most that stretch", async (t) => {
   // $0.061 spent of a $0.10 cap: the reopen's $0.039 fits exactly. Its charge (903 s, $0.0301) books the time it held,

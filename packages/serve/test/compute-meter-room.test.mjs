@@ -3,7 +3,8 @@
 // compute tool): a whole stretch when it fits, else a partial one cut to the room, whose next tick comes when it ends.
 // That tick books what ran, the next hold is refused, and the run pauses. A made computer's first stretch is owed only
 // up to the room; a computer whose budget has no billable second left is never made. A run with no cap is unchanged.
-// The meter's clock and its ticks are the test's; the ledger is a fake cap over one budget.
+// The meter's clock and its ticks are the test's; the ledger is a fake cap over one budget, whose room answers as a
+// run's process gets it, across its channel: a promise (a sync answer, an unknown one and a failed ask are pinned too).
 import assert from "node:assert/strict";
 import { test } from "node:test";
 
@@ -51,8 +52,9 @@ function clockOf(start = 1_000_000, { lagMs = 0 } = {}) {
 
 /** A fake cap over one budget of `capUsd` (none: no cap, room undefined): every step held at its hold until settled,
  *  booked at its settle unless given back; a step not owed past the room is refused in the cap's words. `judges` false
- *  until `build()`: admits wait for it, and room is unknown until then. `roomless`: a ledger with no room at all. */
-function capLedger({ capUsd, judging = true, roomless = false } = {}) {
+ *  until `build()`: admits wait for it, and room is unknown until then. `roomless`: a ledger with no room at all.
+ *  `answers`: how its room answers: "promise" (across a run's channel), "sync", "nan" (unknown) or "throws". */
+function capLedger({ capUsd, judging = true, roomless = false, answers = "promise" } = {}) {
   const held = new Map();
   const admitted = [];
   const paused = [];
@@ -61,7 +63,15 @@ function capLedger({ capUsd, judging = true, roomless = false } = {}) {
   let built;
   const ready = judging ? Promise.resolve() : new Promise((resolve) => (built = resolve));
   const used = () => spent + [...held.values()].reduce((sum, usd) => sum + usd, 0);
-  const room = () => (capUsd === undefined || !judges ? undefined : capUsd - used());
+  const left = () => (capUsd === undefined || !judges ? undefined : capUsd - used());
+  const room = {
+    promise: async () => left(),
+    sync: () => left(),
+    nan: async () => Number.NaN,
+    throws: async () => {
+      throw new Error("the run's channel is closed");
+    },
+  }[answers];
   const paid = {
     admit: async (request) => {
       await ready;
@@ -170,6 +180,38 @@ test("a made computer's first stretch is owed only up to its room: cut to 285 s 
   assert.equal(cap.paused.length, 1, "then the run paused");
   await meter.stopAll();
 });
+
+test("a room answered at once (a ledger in the meter's own process) cuts the first stretch the same: 285 s on a $1 cap", async () => {
+  const clock = clockOf();
+  const cap = capLedger({ capUsd: 1, answers: "sync" });
+  const meter = meterOf(cap.ledger, clock);
+  meter.start("daytona", "sb-8", FIGURES);
+  await settle();
+  assert.ok(near(cap.holds()[0].holdUsd, 0.9975), JSON.stringify(cap.holds()));
+  await clock.pass(285_000);
+  assert.ok(near(cap.spent(), 0.9975));
+  assert.equal(cap.paused.length, 1);
+  await meter.stopAll();
+});
+
+for (const answers of ["nan", "throws"]) {
+  test(`a room that is unknown (${answers === "nan" ? "NaN" : "its ask failed"}) counts as none: one billable second is asked, the cap's to refuse, never a whole stretch or one owed`, async () => {
+    const clock = clockOf();
+    const cap = capLedger({ capUsd: 5, answers });
+    const meter = meterOf(cap.ledger, clock);
+    const ahead = await meter.before("daytona", FIGURES);
+    assert.ok(ahead && near(ahead.usd, RATE) && ahead.seconds === COMPUTE_UNIT_S, `one second ahead of the create: ${JSON.stringify(ahead)}`);
+    meter.start("daytona", "sb-9", FIGURES, ahead);
+    await settle();
+    const first = cap.holds()[1];
+    assert.ok(first && near(first.holdUsd, RATE), `one second held: ${JSON.stringify(first)}`);
+    assert.equal(first.owed, undefined, "never owed on an unknown room");
+    assert.ok(cap.holds().every((one) => one.holdUsd < STRETCH_USD), JSON.stringify(cap.holds().map((one) => one.holdUsd)));
+    await clock.pass(1_000);
+    assert.ok(near(cap.spent(), RATE), `its second booked at its end: ${cap.spent()}`);
+    await meter.stopAll();
+  });
+}
 
 test("the hold before a create on a $1 room is cut to the room, and the made computer's first stretch takes that room again", async () => {
   const clock = clockOf();
