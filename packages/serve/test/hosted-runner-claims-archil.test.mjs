@@ -38,7 +38,7 @@ const RUNNER = "runner-hosted";
 const ARCHIL_ENV = {
   [ARCHIL_SETTINGS_ENV.region]: "aws-us-east-1",
   [ARCHIL_SETTINGS_ENV.s3Url]: "https://s3.green.us-east-1.aws.prod.archil.com",
-  ARCHIL_API_KEY: "not-a-secret-canary-archil-1",
+  ARCHIL_API_KEY: "not-a-secret",
 };
 const WRITTEN = "hosted-note.txt";
 const scratchDir = (t, name) => {

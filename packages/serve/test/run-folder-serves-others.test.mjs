@@ -20,7 +20,7 @@ import { anthropicPolicy } from "@parcha/agentrun-harness-claude";
 import { agent, FAUX, follow, serve, startRun, startServe, withEnv } from "./support.mjs";
 
 const { ARCHIL_SETTINGS_KEY, ARCHIL_SETTINGS_ENV, loadArchilSettings } = await import("../dist/archil-settings.js");
-const { DATA_ROOT_FILE, DATA_ROOT_KEY, diskFreeRefusal } = await import("../dist/runner/disk-free.js");
+const { DATA_ROOT_FILE, DATA_ROOT_KEY, DISK_FREE_MODE_1, diskFreeRefusal } = await import("../dist/runner/disk-free.js");
 const { TOOLS } = await import("../dist/tools.js");
 const { localWorkspace } = await import("../dist/workspace/index.js");
 const { openSqliteStore } = await import("../dist/store/index.js");
@@ -207,6 +207,14 @@ test("a runner of an API-only server, with no Archil settings, claims nothing: o
     assert.equal(await diskFreeRefusal(own, runnerData(t, true), {}, "postgres"), undefined, `serves others: ${servesOthers}, shared disk`);
     assert.equal(await diskFreeRefusal(own, runnerData(t, false), {}, "sqlite"), undefined, `serves others: ${servesOthers}, SQLite`);
   }
+});
+
+// The claim's pick reads api_only alone: a server that serves others and is not API-only keeps Mode 1 on its own disk.
+// A runner on a disk of its own is held by the claim gate instead, so no run of such a server lands on another host.
+test("a runner on a disk of its own, for a server that serves others, is not API-only and has no Archil settings, claims nothing on Postgres", async (t) => {
+  const servesOthers = storeSaying({ [SERVES_OTHERS]: said(true, false) });
+  assert.equal(await diskFreeRefusal(servesOthers, runnerData(t, false), {}, "postgres"), DISK_FREE_MODE_1, "a runner apart from the server's disk is refused");
+  assert.equal(await diskFreeRefusal(servesOthers, runnerData(t, true), {}, "postgres"), undefined, "the runner on the server's own disk keeps Mode 1");
 });
 
 /** A one-page PDF reading `title`. */
