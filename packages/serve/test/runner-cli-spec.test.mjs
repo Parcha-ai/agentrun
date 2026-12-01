@@ -6,7 +6,8 @@
 import assert from "node:assert/strict";
 import { createServer } from "node:http";
 import { createHash } from "node:crypto";
-import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { execFileSync } from "node:child_process";
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { createModels } from "@earendil-works/pi-ai/models";
 import { createRegistry, Harness } from "@earendil-works/pi-durable";
 import { tmpdir } from "node:os";
@@ -554,14 +555,16 @@ test("Mode 2 (the server's Archil settings saved): the CLI still works in the ru
   assert.deepEqual(outbound, [], "and nothing left this machine");
 });
 
-/** A pinned project snapshot holding one authored skill, check, with a binary asset and a script: its text and digest. */
-async function checkSnapshot(authored) {
+/** A pinned project snapshot holding one authored skill, check, with a binary asset and a script: its text and digest.
+ *  `folders`: the skill's folder entries, each [path, mode]. */
+async function checkSnapshot(authored, folders = []) {
   const { sourceSnapshotDigest } = await import("../dist/native/source-snapshot-types.js");
   const blobs = {}, entries = [];
   for (const [path, role, bytes, mode] of [["project/keep.txt", "project", Buffer.from("kept\n"), 0o644], ["skills/source/check/SKILL.md", "skill", Buffer.from(authored), 0o644], ["skills/source/check/assets/reference.bin", "skill", Buffer.from([0, 255, 128]), 0o644], ["skills/source/check/scripts/check.sh", "skill", Buffer.from("#!/bin/sh\nprintf checked\n"), 0o755]]) {
     const sha256 = createHash("sha256").update(bytes).digest("hex"); blobs[sha256] = bytes.toString("base64");
     entries.push({ path, role, type: "file", mode, bytes: bytes.length, sha256 });
   }
+  for (const [path, mode] of folders) entries.push({ path, role: "skill", type: "directory", mode, bytes: 0 });
   const value = { version: 1, complete: true, source: { runtime: "codex", machine_id: "fixture", project: "/fixture/project", selector: { kind: "project" } }, entries, blobs,
     instructions: { text: "", layers: [] }, skills: [{ name: "check", path: "skills/source/check", source: "source fixture" }], configuration: { model: "fixture-model", tools: [], permissions: {}, credentials: [] }, project: { git: null }, blockers: [] };
   return { ...value, digest: sourceSnapshotDigest(value) };
@@ -608,6 +611,40 @@ for (const harness of ["codex", "claude-agent"]) test(`a moved ${harness} claim 
     assert.notEqual(answer.isError, true, `${when}: ${text}`);
     assert.ok(text.includes("Use assets/reference.bin and scripts/check.sh.") && !text.includes("EDITED-BY-THE-MODEL"), `${when}: the snapshot's SKILL.md: ${text}`);
   }
+});
+
+// The lay writes a file whose bytes differ afresh, and makes a folder that is not there: each gets the pinned snapshot's
+// mode again, so an authored script the computer rewrote between claims is executable at the next claim, and runs.
+for (const box of ["rewrote the script", "put a file where the script's folder was"]) test(`a moved claim after the computer ${box}: the script is the snapshot's bytes and executable again, its folder the snapshot's mode`, async t => {
+  const authored = "---\nname: check\ndescription: Run the authored script.\n---\nRun scripts/check.sh.\n";
+  const snapshot = await checkSnapshot(authored, [["skills/source/check/scripts", 0o750]]);
+  const binding = { id: "a".repeat(64), snapshot: snapshot.digest, project: snapshot.digest, configuration: "c".repeat(64) };
+  const marker = JSON.stringify({ version: 1, digest: binding.project, phase: "complete" });
+  const sourceProject = { version: 1, sourceId: binding.id, baselineRevision: "rev-1", digest: binding.project, receipt: createHash("sha256").update(marker).digest("hex") };
+  const { sourceRunControlFolder } = await import("../dist/workspace/paths.js");
+  const { commitSourceSnapshot } = await import("../dist/source-sync/snapshots.js");
+  const { sourceWorkspace } = await import("../dist/source-sync/workspace.js");
+  const { dir } = await specOn(t, "codex", { body: { sourceSync: binding, skills: { "check/SKILL.md": "ignored hash" } }, skills: { "check/SKILL.md": authored }, launch: { sourceProject },
+    prepare: async data => {
+      await linkHarnesses(data);
+      const noArchil = { settings: { get: async () => undefined }, sealedKeys: { get: async () => undefined }, runs: { get: async () => undefined } };
+      await commitSourceSnapshot((await sourceWorkspace(noArchil, "agent-1", { data, sealKey: undefined, env: {} })).workspace, snapshot);
+      const control = sourceRunControlFolder(data, "agent-1", RUN); mkdirSync(control, { recursive: true }); writeFileSync(join(control, "source-seed.json"), marker);
+      // The placed skill as the seed left it, then the computer's change in an earlier claim.
+      const skill = join(runFolder(data, "agent-1", RUN), ".agents", "skills", "check");
+      mkdirSync(join(skill, "assets"), { recursive: true });
+      writeFileSync(join(skill, "SKILL.md"), authored); writeFileSync(join(skill, "assets", "reference.bin"), Buffer.from([0, 255, 128]));
+      if (box === "rewrote the script") {
+        mkdirSync(join(skill, "scripts")); chmodSync(join(skill, "scripts"), 0o750);
+        writeFileSync(join(skill, "scripts", "check.sh"), "#!/bin/sh\nprintf EDITED-BY-THE-BOX\n", { mode: 0o755 });
+      } else writeFileSync(join(skill, "scripts"), "not a folder\n");
+    } });
+  const skill = join(runFolder(dir, "agent-1", RUN), ".agents", "skills", "check");
+  const script = join(skill, "scripts", "check.sh");
+  assert.equal(readFileSync(script, "utf8"), "#!/bin/sh\nprintf checked\n", "the snapshot's bytes");
+  assert.equal(statSync(script).mode & 0o777, 0o755, "the snapshot's mode: executable");
+  assert.equal(statSync(join(skill, "scripts")).mode & 0o777, 0o750, "its folder the snapshot's mode");
+  assert.equal(execFileSync(script, { encoding: "utf8" }), "checked", "and it runs");
 });
 
 // M0 and M1 are the red team's (r2c-moved.test.mjs), kept as they broke d74bdce: a moved claude-agent run on the
