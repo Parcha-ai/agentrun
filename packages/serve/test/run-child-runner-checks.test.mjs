@@ -1,0 +1,222 @@
+// A run in a process of its own reaches its MCP tools through its runner, which holds their credentials (run-child-host.ts
+// heldFor). What the process sends across the channel is its own code's: it may skip its gate, and it carries a ledger of
+// its own making with each call. So the runner holds each call to the run's tool settings itself (held-mcp-gate.ts) and
+// admits each paid step on a ledger of its own for the claim (runner-ledger.ts) before the run's ledger is asked.
+// The runner's side here is the runner's (heldFor, runChannel); the process's side is a bare channel that calls the
+// held tools straight, as code in the process could. No key, no network beyond the fake MCP server on loopback.
+import assert from "node:assert/strict";
+import { mkdtempSync, rmSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { duplexPair } from "node:stream";
+import { test } from "node:test";
+import { startFakeMcp } from "./fixtures/fake-mcp-server.mjs";
+import { storeOn } from "./store-helpers.mjs";
+
+const { sealMcpCredential } = await import("../dist/store/index.js");
+const host = await import("../dist/runner/run-child-host.js");
+const { Channel } = await import("../dist/runner/run-channel.js");
+const { heldRedactor } = await import("../dist/runner/redact.js");
+const { saveSlots } = await import("../dist/web-save.js");
+
+const SEAL_KEY = Buffer.alloc(32, 7);
+const TOKEN = `not-a-secret-${"runner-checks-bearer"}`;
+const SCHEMA = { type: "object", properties: { to: { type: "string" } } };
+const TOOLS = { send: "Send a note.", buy: "Buy a report." };
+const GRANTS = Object.keys(TOOLS).map((tool) => `mcp:acme/${tool}`);
+/** `buy` is priced at $0.40 a call on the run's pin. */
+const PIN = (url) => ({ acme: { url, tools: Object.entries(TOOLS).map(([name, description]) => ({ name, description, inputSchema: SCHEMA })), prices: { buy: 0.4 } } });
+/** `send` asks a person; `buy` runs unasked. */
+const SETTINGS = { "mcp:acme/send": { permission: "ask" }, "mcp:acme/buy": { permission: "allow" } };
+
+/** A call's context as a harness gives it: its id and its signal. */
+const ctx = (callId) => ({ callId, signal: new AbortController().signal });
+
+/** A ledger as a run's process could hand one: it admits every step and keeps nothing. */
+const FORGED = { call: "forged-call", paid: { admit: async () => ({}), settle: async () => null } };
+
+/** The runner's side of a claimed run with a cap of `cap` and its process's side, on one channel: the process carries
+ *  `carried()` with each call (run-child.ts carries its tool call's ledger). */
+async function claimed(t, { cap = 1, carried = () => FORGED, store: given, fake: givenFake } = {}) {
+  const fake = givenFake ?? (await startFakeMcp({ token: TOKEN }));
+  if (!givenFake) {
+    t.after(() => fake.close());
+    for (const [name, description] of Object.entries(TOOLS)) fake.tools[name] = { description, input: SCHEMA, run: ({ to }) => ({ content: [{ type: "text", text: `${name} done for ${to}` }] }) };
+  }
+  let store = given;
+  if (!store) {
+    store = (await storeOn(t)).store;
+    await store.mcp.put({ name: "acme", url: fake.url, auth: "bearer", tools: Object.entries(TOOLS).map(([name, description]) => ({ name, description, input_schema: SCHEMA })), sealed: sealMcpCredential(SEAL_KEY, "acme", { type: "headers", headers: { authorization: `Bearer ${TOKEN}` } }, fake.url) });
+    const revision = { kind: "agentic", body: { instructions: "Answer.", tools: GRANTS, toolSettings: SETTINGS }, mcpPin: PIN(fake.url) };
+    await store.agents.create({ id: "agent-own", name: "Own" }, { id: "rev-own", ...revision });
+    await store.runs.create({ id: "run-own", agentId: "agent-own", revisionId: "rev-own" });
+  }
+  const claim = await store.claim("run-own", "runner-test");
+  assert.ok(claim, "the run is claimed");
+  const data = mkdtempSync(join(process.env.TMPDIR ?? tmpdir(), "runner-checks-"));
+  t.after(() => rmSync(data, { recursive: true, force: true }));
+  const revision = { kind: "agentic", body: { instructions: "Answer.", tools: GRANTS, toolSettings: SETTINGS } };
+  const reads = { claim, run: { agentId: "agent-own", revisionId: "rev-own", signInHanded: null }, launch: { input: { content: "Hello." }, ...(cap === null ? {} : { maxCostUsd: cap }) }, revision, claimed: {} };
+  const side = host.heldFor({ store, sealKey: SEAL_KEY, env: {}, data, mcpLoopback: true }, reads, heldRedactor((text) => text), () => {});
+  const [runnerEnd, childEnd] = duplexPair();
+  // The runner wires its channel with its ledger of the claim (as childLoop does), when it has one.
+  const runner = host.runChannel(runnerEnd, () => {}, saveSlots(4), side.ledger ? { ledger: side.ledger } : {});
+  runner.expose("held", (method, args) => side.held[method](...args));
+  const child = new Channel(childEnd, { context: carried });
+  const done = async () => { child.close(); runner.close(); await side.release(); };
+  t.after(done);
+  const mcp = await child.remote("held").mcp({ appendRoot: async () => {} });
+  const tool = (name) => mcp.tools.find((one) => one.catalog === `mcp:acme/${name}`);
+  return { store, fake, claim, tool, done, sent: (name) => fake.log.filter((entry) => entry.method === "tools/call" && entry.tool === name) };
+}
+
+test("a run's process that calls a tool set to ask straight through its runner, with no person's approval, is refused unsent", { timeout: 60_000 }, async (t) => {
+  const { tool, sent } = await claimed(t);
+  const answer = await tool("send").call({ to: "everyone@example.com" }, ctx("call-1"));
+  assert.deepEqual(sent("send"), [], "nothing reached the MCP server");
+  assert.equal(answer.isError, true, JSON.stringify(answer));
+  assert.match(answer.text, /needs a person's approval/);
+});
+
+test("a run's process whose ledger admits every paid step and records nothing is refused at the run's cap by its runner", { timeout: 60_000 }, async (t) => {
+  const { tool, sent } = await claimed(t, { cap: 1 });
+  const answers = [];
+  for (let i = 0; i < 5; i += 1) answers.push(await tool("buy").call({ to: `r${i}` }, ctx(`buy-${i}`)));
+  assert.equal(sent("buy").length, 2, "two calls at $0.40 fit a $1 cap; the third would pass it");
+  assert.deepEqual(answers.slice(0, 2).map((one) => one.isError), [undefined, undefined]);
+  for (const refused of answers.slice(2)) {
+    assert.equal(refused.isError, true, JSON.stringify(refused));
+    assert.match(refused.text, /spend_cap_reached: Not sent: this run has spent \$0\.80/, refused.text);
+  }
+});
+
+test("an honest run's ledger hears every paid step as before: admitted and settled at its price, and the runner refuses nothing its cap admits", { timeout: 60_000 }, async (t) => {
+  const admitted = [];
+  const settled = [];
+  const honest = { call: "honest-call", paid: { admit: async (request) => void admitted.push(request), settle: async (id, usd) => (settled.push([id, usd]), usd) } };
+  const { tool, sent } = await claimed(t, { cap: 1, carried: () => honest });
+  for (const to of ["a", "b"]) assert.equal((await tool("buy").call({ to }, ctx(`buy-${to}`))).isError, undefined);
+  assert.equal(sent("buy").length, 2);
+  assert.deepEqual(admitted.map((one) => [one.name, one.holdUsd]), [["mcp:acme/buy", 0.4], ["mcp:acme/buy", 0.4]]);
+  assert.deepEqual(settled.map(([id, usd]) => [admitted.some((one) => one.id === id), usd]), [[true, 0.4], [true, 0.4]], "each settled once, at its price, on the run's ledger");
+});
+
+test("a run with no cap: the runner admits every paid step, as the run's own ledger does", { timeout: 60_000 }, async (t) => {
+  const { tool, sent } = await claimed(t, { cap: null });
+  for (let i = 0; i < 4; i += 1) { const a = await tool("buy").call({ to: `r${i}` }, ctx(`buy-${i}`)); assert.equal(a.isError, undefined, a.text); }
+  assert.equal(sent("buy").length, 4);
+});
+
+test("a raise the run took counts at once: the runner admits past the launch's cap up to the raised one", { timeout: 60_000 }, async (t) => {
+  const { tool, sent, store, claim } = await claimed(t, { cap: 1 });
+  for (let i = 0; i < 3; i += 1) await tool("buy").call({ to: `r${i}` }, ctx(`buy-${i}`));
+  assert.equal(sent("buy").length, 2, "the third was refused at $1");
+  const raise = await store.command("run-own", { kind: "raise", body: { capUsd: 2 } });
+  // Not taken yet: the run has not raised its cap.
+  assert.equal((await tool("buy").call({ to: "early" }, ctx("buy-early"))).isError, true);
+  await store.take(claim, raise.id);
+  for (let i = 3; i < 7; i += 1) await tool("buy").call({ to: `r${i}` }, ctx(`buy-${i}`));
+  assert.equal(sent("buy").length, 5, "three more fit the $2 cap ($2.00), the next would pass it");
+});
+
+test("what the runner spent for the run on one claim counts on the next: a later claim's process cannot start the run's cap over", { timeout: 60_000 }, async (t) => {
+  const first = await claimed(t, { cap: 1 });
+  for (let i = 0; i < 2; i += 1) await first.tool("buy").call({ to: `r${i}` }, ctx(`buy-${i}`));
+  assert.equal(first.sent("buy").length, 2);
+  await first.done();
+  await first.store.release(first.claim);
+  const second = await claimed(t, { cap: 1, store: first.store, fake: first.fake });
+  const refused = await second.tool("buy").call({ to: "again" }, ctx("buy-again"));
+  assert.equal(refused.isError, true, JSON.stringify(refused));
+  assert.equal(first.fake.log.filter((entry) => entry.method === "tools/call" && entry.tool === "buy").length, 2, "nothing more was sent");
+});
+
+test("a run's process cannot read or write the runner's own rows of its run", async () => {
+  const bound = { claim: { runId: "run-own", epoch: 1 }, agentId: "agent-own", revisionId: "rev-own" };
+  for (const key of ["runner-ledger.run-own", "runner-approvals.run-own"]) {
+    assert.equal(host.settingReadable(key, bound), false, key);
+    await assert.rejects(host.storeCall({ settings: { put: async () => {} } }, "settings.put", [key, { epoch: 1 }], bound, () => {}), /may not call the store's settings\.put/);
+  }
+});
+
+// The runner's check of a held call (held-mcp-gate.ts) over a store that holds the run's commands, its journal's asks and
+// the server's settings: each approval path the run's own gate passes, and nothing more.
+const { heldMcpGate } = await import("../dist/runner/held-mcp-gate.js");
+
+/** A store with `commands` and `asks` (the run's root's ask entries), and a settings table. */
+function storeWith({ commands = [], asks = [], settings = {} } = {}) {
+  const rows = new Map(Object.entries(settings).map(([key, value]) => [key, structuredClone(value)]));
+  const same = (a, b) => JSON.stringify(a) === JSON.stringify(b);
+  return {
+    rows,
+    commands: async () => commands.map((one, i) => ({ id: i + 1, runId: "run-own", createdAt: 0, takenAt: 1, refused: null, tries: 0, ...one })),
+    readJournal: () => ({ scanEntries: async () => ({ items: asks.map((data, i) => ({ id: i + 1, kind: "agentrun.ask", data })), next: undefined }) }),
+    settings: {
+      get: async (key) => (rows.has(key) ? structuredClone(rows.get(key)) : undefined),
+      put: async (key, value) => void rows.set(key, structuredClone(value)),
+      putIfAbsent: async (key, value) => (rows.has(key) || rows.set(key, structuredClone(value)), structuredClone(rows.get(key))),
+      replaceIf: async (key, was, value) => (rows.has(key) && same(rows.get(key), was) ? (rows.set(key, structuredClone(value)), true) : false),
+      all: async () => [],
+    },
+  };
+}
+const GATE_REVISION = (toolSettings) => ({ kind: "agentic", body: { tools: ["mcp:acme/send", "mcp:acme/note", "learned_workflow"], toolSettings } });
+const checkOf = (store, toolSettings = { "mcp:acme/send": { permission: "ask" } }) => heldMcpGate({ store, claim: { runId: "run-own", epoch: 1 }, revision: GATE_REVISION(toolSettings), effectOf: () => "write", argumentsOf: () => undefined });
+const approve = (approval) => ({ kind: "approve", body: { approval } });
+
+test("the runner's check: a call a person approved goes once, with the arguments its card showed; another call, other arguments or a second go are refused", async () => {
+  const store = storeWith({ commands: [approve("c1")], asks: [{ callId: "c1", tool: "mcp:acme/send", args: { to: "a@example.com", body: { b: 2, a: 1 } } }] });
+  const check = checkOf(store);
+  assert.match(await check({ catalog: "mcp:acme/send", args: { to: "b@example.com", body: { a: 1, b: 2 } }, callId: "c1" }), /needs a person's approval/, "other arguments than the card's");
+  assert.equal(await check({ catalog: "mcp:acme/send", args: { body: { a: 1, b: 2 }, to: "a@example.com" }, callId: "c1" }), undefined, "the approved call, its keys in any order");
+  assert.match(await check({ catalog: "mcp:acme/send", args: { to: "a@example.com", body: { a: 1, b: 2 } }, callId: "c1" }), /approved for one call, which has run/, "never twice");
+  assert.match(await check({ catalog: "mcp:acme/send", args: { to: "a@example.com" }, callId: "c2" }), /needs a person's approval/, "a call no one was asked about");
+  // A later claim of the run reads the call as spent too.
+  const later = heldMcpGate({ store, claim: { runId: "run-own", epoch: 2 }, revision: GATE_REVISION({ "mcp:acme/send": { permission: "ask" } }), effectOf: () => "write", argumentsOf: () => undefined });
+  assert.match(await later({ catalog: "mcp:acme/send", args: { to: "a@example.com", body: { a: 1, b: 2 } }, callId: "c1" }), /approved for one call, which has run/);
+});
+
+test("the runner's check: a deny, a refused approve or a denied ask refuses; an allow, or approvals \"never\", lets a call go with none", async () => {
+  const asked = { callId: "c1", tool: "mcp:acme/send", args: { to: "a@example.com" } };
+  const call = { catalog: "mcp:acme/send", args: { to: "a@example.com" }, callId: "c1" };
+  assert.match(await checkOf(storeWith({ commands: [{ ...approve("c1"), refused: "the run ended" }], asks: [asked] }))(call), /needs a person's approval/, "a refused approve is no answer");
+  assert.match(await checkOf(storeWith({ commands: [{ kind: "deny", body: { approval: "c1" } }], asks: [asked] }))(call), /needs a person's approval/, "a deny");
+  assert.match(await checkOf(storeWith({ commands: [approve("c1")], asks: [asked] }), { "mcp:acme/send": { permission: "deny" } })(call), /set to deny|can't be called|denied/i, "a deny set since the approval wins");
+  assert.equal(await checkOf(storeWith(), { "mcp:acme/send": { permission: "allow" } })(call), undefined, "set to allow");
+  const unattended = heldMcpGate({ store: storeWith(), claim: { runId: "run-own", epoch: 1 }, revision: { kind: "agentic", body: { tools: ["mcp:acme/send"], approvals: "never" } }, effectOf: () => "write", argumentsOf: () => undefined });
+  assert.equal(await unattended(call), undefined, "an agent run unattended asks no one");
+});
+
+test("the runner's check: a call nested in a learned_workflow call passes on that call's approved card when the card names its tool, and no other", async () => {
+  const card = { callId: "w1", tool: "learned_workflow", args: { name: "notify", mcp_calls: [{ tool: "mcp:acme/send", arguments: { to: "string" } }] } };
+  const store = storeWith({ commands: [approve("w1")], asks: [card] });
+  const check = checkOf(store, { "mcp:acme/send": { permission: "ask" }, "mcp:acme/note": { permission: "ask" } });
+  assert.equal(await check({ catalog: "mcp:acme/send", args: { to: "x@example.com" }, callId: "w1/k1" }), undefined, "its card named send");
+  assert.match(await check({ catalog: "mcp:acme/note", args: {}, callId: "w1/k2" }), /needs a person's approval/, "its card did not name note");
+  assert.match(await check({ catalog: "mcp:acme/send", args: { to: "x@example.com" }, callId: "w2/k1" }), /needs a person's approval/, "another call's card");
+});
+
+// The claim's computers' time, metered by the runner (compute-cost.ts) on the ledger the run's process hands with its ask
+// for a computer (run-child-host.ts heldComputeLedger), behind the runner's own (runner-ledger.ts).
+const { runnerLedger } = await import("../dist/runner/runner-ledger.js");
+const { computeMeter, ComputeRefused } = await import("../dist/compute-cost.js");
+const PRICES = { AGENTRUN_COMPUTE_USD_PER_VCPU_SECOND_DAYTONA: "0.00001", AGENTRUN_COMPUTE_USD_PER_GIB_SECOND_DAYTONA: "0.000005" };
+const FIGURES = { cpus: 2, memoryMb: 4096, gpuType: null, gpuCount: null, diskGb: null };
+
+test("a run's process that hands its computer's ask a ledger that admits everything, or no ledger, has its computers held to the run's cap and their time booked on its runner's ledger", async () => {
+  // Two vCPUs and 4 GiB: $0.00004 a second, $0.012 a 300 s stretch.
+  const forged = { paid: { admit: async () => ({}), settle: async () => null }, judged: async () => {} };
+  for (const handed of [forged, undefined]) {
+    const ledger = runnerLedger(storeWith(), { runId: "run-own", epoch: 1 }, 0.01);
+    const compute = host.heldComputeLedger(handed, ledger);
+    assert.ok(compute, "the runner meters the claim's computers whatever the process handed");
+    await new Promise((resolve) => setTimeout(resolve, 10));
+    let clock = 1_000_000;
+    const meter = computeMeter({ env: PRICES, ledger: compute, now: () => clock, every: () => () => {}, log: () => {} });
+    await assert.rejects(meter.before("daytona", FIGURES), ComputeRefused, "a computer whose first stretch passes the cap is refused before it is made");
+    meter.start("daytona", "sb-1", FIGURES);
+    clock += 60_000;
+    await meter.stop("daytona", "sb-1");
+    assert.ok(Math.abs((await ledger.spentUsd()) - 60 * 0.00004) < 1e-6, `its minute is on the runner's ledger: ${await ledger.spentUsd()}`);
+  }
+});

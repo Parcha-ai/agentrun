@@ -42,6 +42,8 @@ import { storeSecrets } from "./store-secrets.js";
 import { GATEWAY_KEY_ENV } from "../model.js";
 import { SAVED_GATEWAY_ENV, savedGatewayIn } from "../model-gateway.js";
 import { type PaidBooking, withinCarried } from "../paid-calls.js";
+import { type RunnerLedger, runnerLedger } from "./runner-ledger.js";
+import { heldMcpGate } from "./held-mcp-gate.js";
 import type { ComputeLedger } from "../compute-cost.js";
 import type { Refusal } from "@parcha/agentrun-kernel";
 import { sealHandedLaunch } from "../store/seal.js";
@@ -676,8 +678,11 @@ export type RunnerCut = HeldRedact;
 /** Held (held.ts) for one claim, on the runner: each answer the claim's own, read with the runner's seal key from the
  *  runner's own reads of the claim; every argument from the run's process is checked or ignored. `bigs`: the run's pieced
  *  writes (big-writes.ts), let go at the claim's release and, by the caller, when the run's channel ends. */
-export function heldFor(deps: AdapterSpecDeps & { readonly sealKey: Buffer }, reads: ClaimReads, cut: RunnerCut, log: (line: string) => void, bigs: RunBigWrites = runBigWrites()): { held: Held; inputs(): Promise<void>; release(): Promise<void>; projectEnd?(): Promise<void> } {
+export function heldFor(deps: AdapterSpecDeps & { readonly sealKey: Buffer }, reads: ClaimReads, cut: RunnerCut, log: (line: string) => void, bigs: RunBigWrites = runBigWrites()): { held: Held; ledger: RunnerLedger; inputs(): Promise<void>; release(): Promise<void>; projectEnd?(): Promise<void> } {
   const { claim, run, launch, revision, claimed } = reads;
+  // The runner's own ledger of the paid steps it makes for the claim (runner-ledger.ts): every booking the run's process
+  // hands (with a channel call, with its computer's ask) is used only behind it.
+  const ledger = runnerLedger(deps.store, claim, launch.maxCostUsd, log);
   // The plan as the run asks for it: a renewal refused because the runner is closing hands the run back (handingBack).
   const handed = (plan: PlanReader): PlanReader => (reads.handBack && reads.signal ? handingBack(plan, reads.handBack, reads.signal) : plan);
   const sealKey = deps.sealKey;
@@ -897,7 +902,9 @@ export function heldFor(deps: AdapterSpecDeps & { readonly sealKey: Buffer }, re
       const made = await mcpForClaim({ claim, store, sealKey, grants: granted, harness: harness as never, toolSettings: revision.body.toolSettings, work: filed, launchInput: launch.input, hold, redact: cut, githubAppAccess: () => github(), ...(deps.githubMcpOrigin ? { githubMcpOrigin: deps.githubMcpOrigin } : {}), ...(deps.composioMcpOrigin ? { composioMcpOrigin: deps.composioMcpOrigin } : {}), ...reach, ...claimMetering(deps, undefined, launch) });
       if (!made) return undefined;
       releases.push(() => made.release());
-      const exposed = heldMcpOf(made, cut);
+      // Each call the run's process makes is held to the run's tool settings here too (held-mcp-gate.ts): a deny or a pin
+      // refuses it, and an ask needs a person's approval of that very call in the store, whatever the process says.
+      const exposed = heldMcpOf(made, cut, heldMcpGate({ store, claim, revision, effectOf: (name) => made.effectOf(name), argumentsOf: (name) => made.argumentsOf(name), log }));
       return projectGate ? projectGate.capability(exposed) : exposed;
     }),
     githubAppAccess: async () => {
@@ -1007,7 +1014,7 @@ export function heldFor(deps: AdapterSpecDeps & { readonly sealKey: Buffer }, re
         ? await openRunWorkspace({ mode: 1, agentId: run.agentId, runId: claim.runId, data: deps.data, log })
         : await openRunWorkspace({ mode: 2, agentId: run.agentId, runId: claim.runId, archil: made, log });
       const say = typeof ask.say === "function" ? ask.say : undefined;
-      const computeLedger = heldComputeLedger(ask.compute);
+      const computeLedger = heldComputeLedger(ask.compute, ledger);
       const got = await deps.computerForClaim(
         { runId: claim.runId, epoch: claim.epoch, claim, agentId: run.agentId, revisionId: run.revisionId, place: launch.place, ...(reads.incarnation ? { holder: { runner: claim.runner, incarnation: reads.incarnation } } : {}) } as never,
         store,
@@ -1015,7 +1022,8 @@ export function heldFor(deps: AdapterSpecDeps & { readonly sealKey: Buffer }, re
           ...deps.computerDeps, mode, noExec, workspace: ws.workspace, sealKey,
           recordings: { folder: recordingsFolder(deps.data, run.agentId, claim.runId), say: (words: string) => say?.(cut(words)) },
           hadComputer: async () => (await ask.hadComputer()) === true,
-          // The run's ledger, in its process: the claim's computers' time metered on it, priced by this runner's settings.
+          // The claim's computers' time metered by this runner's settings, on the runner's ledger of the claim, then on the
+          // run's ledger in its process (heldComputeLedger).
           ...(computeLedger ? { compute: { ledger: computeLedger, env: deps.env ?? {} } } : {}),
           ...(typeof ask.stopRun === "function" ? { stopRun: async (words: string) => void (await ask.stopRun!(String(words))) } : {}),
           ...(typeof ask.turnedOff === "string" ? { turnedOff: ask.turnedOff } : {}),
@@ -1138,6 +1146,7 @@ export function heldFor(deps: AdapterSpecDeps & { readonly sealKey: Buffer }, re
   };
   return {
     held,
+    ledger,
     inputs: () => projectCall(async () => {
       // The run's uploads and its opening message (uploads.ts placeRunInputs), placed by this runner before the run's
       // process starts: their hold is the server's alone.
@@ -1287,11 +1296,14 @@ function withGatewayKey(claimed: NodeJS.ProcessEnv, key: string): NodeJS.Process
 /** The run's ledger a run's process handed with its ask for its computer (HeldComputerAsk.compute), as the runner's meter
  *  books on it (compute-cost.ts ComputeLedger): its admit, settle and pause called across the channel, and `judges` read
  *  here at once, false until the process says its cap can judge (`judged`), and false for good when its spec's build
- *  failed, as the process's own reads it. None when the process handed none, or what it handed is not one. */
-export function heldComputeLedger(given: unknown): ComputeLedger | undefined {
+ *  failed, as the process's own reads it. `own`: the runner's ledger of the claim (runner-ledger.ts), which admits and
+ *  records each step first; with it, the claim's computers are metered whatever the process handed (with none, or what
+ *  is not one, on the runner's ledger alone, which judges at once). None with no `own` when the process handed none, or
+ *  what it handed is not one. */
+export function heldComputeLedger(given: unknown, own?: RunnerLedger): ComputeLedger | undefined {
   const handed = given as { paid?: { admit?: unknown; settle?: unknown }; pause?: unknown; judged?: unknown } | null | undefined;
-  if (!handed || typeof handed !== "object" || !handed.paid || typeof handed.paid.admit !== "function" || typeof handed.paid.settle !== "function" || typeof handed.judged !== "function") return undefined;
-  const paid = handed.paid as PaidBooking;
+  if (!handed || typeof handed !== "object" || !handed.paid || typeof handed.paid.admit !== "function" || typeof handed.paid.settle !== "function" || typeof handed.judged !== "function") return own ? { paid: own.over(undefined), judges: () => true } : undefined;
+  const paid = own ? own.over(handed.paid as PaidBooking) : (handed.paid as PaidBooking);
   const pause = typeof handed.pause === "function" ? (handed.pause as (refusal: Refusal) => Promise<void>) : undefined;
   let judges = false;
   void Promise.resolve()
@@ -1311,12 +1323,14 @@ function childEnv(base: NodeJS.ProcessEnv, keys: Buffer, extra: Record<string, s
 }
 
 /** The runner's side of a run's channel over `socket`. Each call of the run's process runs inside the ledger of the tool
- *  call it was made in (paid-calls.ts). web_save's slots are `gate`, this runner's one (save-slots.ts); the channel's end
+ *  call it was made in (paid-calls.ts), its booking behind `ledger`, the runner's own of the claim (runner-ledger.ts):
+ *  with none, a booking the process carries is not used. web_save's slots are `gate`, this runner's one (save-slots.ts); the channel's end
  *  (the run's end, or its process gone) gives back every slot the run held or waited for, and lets go of every pieced write
  *  of the run's `bigs` (big-writes.ts), held or waiting. `maxFrame`: the channel's (a test's), default MAX_FRAME. */
-export function runChannel(socket: Duplex, onClose: (why: Error) => void, gate: SaveSlots = SERVER_SLOTS, more: { readonly bigs?: RunBigWrites; readonly maxFrame?: number } = {}): Channel {
+export function runChannel(socket: Duplex, onClose: (why: Error) => void, gate: SaveSlots = SERVER_SLOTS, more: { readonly bigs?: RunBigWrites; readonly maxFrame?: number; readonly ledger?: RunnerLedger } = {}): Channel {
   let saves: (() => void) | undefined;
-  const channel = new Channel(socket, { onClose: (why) => { onClose(why); saves?.(); more.bigs?.close(); }, within: withinCarried, ...(more.maxFrame ? { maxFrame: more.maxFrame } : {}) });
+  const own = more.ledger;
+  const channel = new Channel(socket, { onClose: (why) => { onClose(why); saves?.(); more.bigs?.close(); }, within: (carried, run) => withinCarried(carried, run, own), ...(more.maxFrame ? { maxFrame: more.maxFrame } : {}) });
   saves = exposeSaveSlots(channel, gate);
   return channel;
 }
@@ -1486,7 +1500,7 @@ export function childLoop(options: ChildLoopsOptions, slots: Slots | undefined, 
           keyPipe.end(keys);
           const socket = child.stdio[4] as Socket;
           let broke: Error | undefined;
-          channel = runChannel(socket, (why) => void (broke ??= why), SERVER_SLOTS, { bigs });
+          channel = runChannel(socket, (why) => void (broke ??= why), SERVER_SLOTS, { bigs, ledger: heldSide.ledger });
           const bound: Bound = { claim, agentId: runRow.agentId, revisionId: runRow.revisionId };
           channel.expose("store", (method, args) => storeCall(deps.store, method, args, bound, log));
           channel.expose("journal", journalTarget(loopDeps.journal(claim), cut));

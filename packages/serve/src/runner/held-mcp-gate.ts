@@ -1,0 +1,115 @@
+// The run's tool settings, held by the runner over each MCP call a run's own process makes through it (mcp-run.ts
+// heldMcpOf). The run's gate (tool-gate.ts RunGate, its asks parked and answered by the adapter loop) runs in the run's
+// process, and the runner holds the servers' credentials: a call the process sends straight to the runner's tool would
+// otherwise skip a deny, a pin or a person's approval. So the runner asks the same gate here, over the run's revision
+// and the server's settings as it reads them from the store, before the call goes:
+// - a deny, a pin or a refusal of the gate's refuses the call unsent, in the gate's words;
+// - an allow lets it go;
+// - an ask lets it go only on a person's approval of that very call: an approve command for the call's id in the store
+//   (not refused), the ask the run journaled under that id naming the tool and the arguments the call is sent with; or,
+//   for a call nested in a learned_workflow call, the approved card of that outer call naming the tool, as the adapter
+//   loop passes it (adapter-loop.ts approvedCardOver). Each approved call goes once: the runner keeps the calls it let
+//   through on approvals in a store row of its own (runnerApprovalsKey), which the run's process can neither read nor
+//   write, so neither another call nor a later claim spends one again.
+import { BACKGROUND_CONTEXT } from "@earendil-works/chord/context";
+import { ROOT_CONVERSATION_ID } from "@earendil-works/pi-durable";
+import { LEARNED_WORKFLOW_TOOL, learnedApprovedTools } from "../learned-workflow.js";
+import { readApprovers } from "../server-approvers.js";
+import type { Store } from "../store/store.js";
+import { type ArgumentsOf, type RunGate, runGate, type ToolEffect } from "../tool-gate.js";
+import { COMPUTER_ROOT } from "../workspace/paths.js";
+import { storeSettings } from "./adapter-run-spec.js";
+import { type AskData, KINDS } from "./journal-kinds.js";
+import type { Claim } from "./loop-contract.js";
+import { approvalOf, entriesOf } from "./loop.js";
+
+/** The store row of the calls the runner let through for run `runId` on a person's approval. */
+export const runnerApprovalsKey = (runId: string): string => `runner-approvals.${runId}`;
+
+/** Why the runner refuses a held MCP call of the run's process, or undefined when it may go. */
+export type HeldCallCheck = (call: { readonly catalog: string; readonly args: unknown; readonly callId?: string }) => Promise<string | undefined>;
+
+/** The words of an asked call that no person approved. */
+export const unapprovedText = (tool: string): string => `${tool} needs a person's approval for this call, and none was given for it; it was not run.`;
+
+/** `value` as JSON with each object's keys in order, so two readings of one input compare equal. */
+function canonical(value: unknown): string {
+  const sorted = (one: unknown): unknown => {
+    if (Array.isArray(one)) return one.map(sorted);
+    if (one && typeof one === "object") return Object.fromEntries(Object.keys(one).sort().map((key) => [key, sorted((one as Record<string, unknown>)[key])]));
+    return one;
+  };
+  const plain = JSON.stringify(value ?? {});
+  return JSON.stringify(sorted(JSON.parse(plain === undefined || plain === "null" ? "{}" : plain)));
+}
+
+export function heldMcpGate(options: { readonly store: Pick<Store, "settings" | "commands" | "readJournal">; readonly claim: Claim; readonly revision: { readonly kind: string; readonly body: Record<string, unknown> }; readonly effectOf: (name: string) => ToolEffect | undefined; readonly argumentsOf: ArgumentsOf; readonly log?: (line: string) => void }): HeldCallCheck {
+  const { store, claim, revision } = options;
+  const key = runnerApprovalsKey(claim.runId);
+  let current: Awaited<ReturnType<typeof storeSettings>> = { settings: {}, problems: [], unreadable: true };
+  let gate: Promise<RunGate> | undefined;
+  const gateOf = () => (gate ??= readApprovers(store.settings).then((approvers) => runGate({ root: COMPUTER_ROOT, work: COMPUTER_ROOT, effectOf: options.effectOf, argumentsOf: options.argumentsOf, facts: undefined }, claim.runId, revision as never, () => current, approvers))).catch((error: unknown) => {
+    gate = undefined;
+    throw error;
+  });
+  /** Each spend of an approval (spend) runs in turn after the one before. */
+  let spending: Promise<unknown> = Promise.resolve();
+
+  /** Whether a person approved `callId` (a call of `tool` with `args`), as the run's journal and the store read now. */
+  const approved = async (run: RunGate, catalog: string, args: unknown, callId: string): Promise<boolean> => {
+    const commands = await store.commands(claim.runId, 0);
+    const answerOf = (id: string) => commands.find((command) => (command.kind === "approve" || command.kind === "deny") && command.refused === null && approvalOf(command) === id);
+    // A run with no root yet asked nothing.
+    const entries = await entriesOf(store.readJournal(claim.runId) as never, ROOT_CONVERSATION_ID, BACKGROUND_CONTEXT).catch(() => []);
+    const asks = entries.filter((entry) => entry.kind === KINDS.ask).map((entry) => entry.data as unknown as AskData);
+    const askOf = (id: string) => asks.find((ask) => ask?.callId === id);
+    if (answerOf(callId)?.kind === "approve") {
+      const ask = askOf(callId);
+      if (ask && ask.tool === run.askedAs(catalog) && canonical(ask.args) === canonical(args)) return true;
+    }
+    const at = callId.lastIndexOf("/");
+    if (at <= 0) return false;
+    const outer = callId.slice(0, at);
+    if (answerOf(outer)?.kind !== "approve") return false;
+    const card = askOf(outer);
+    return card?.tool === run.askedAs(LEARNED_WORKFLOW_TOOL) && learnedApprovedTools(card.args).has(catalog);
+  };
+
+  /** Keeps `callId` as let through on its approval, once: false when it was let through already. Written under the claim. */
+  const spend = (callId: string): Promise<boolean> => {
+    const turn = spending.then(async () => {
+      const was = (await store.settings.get(key)) as { calls?: unknown } | undefined;
+      const calls = Array.isArray(was?.calls) ? (was.calls as unknown[]).filter((one): one is string => typeof one === "string") : [];
+      if (calls.includes(callId)) return false;
+      const next = { calls: [...calls, callId] };
+      const landed = was === undefined ? JSON.stringify(await store.settings.putIfAbsent(key, next, undefined, claim)) === JSON.stringify(next) : await store.settings.replaceIf(key, was, next, claim);
+      if (!landed) throw new Error("the record of its approval was written meanwhile");
+      return true;
+    });
+    spending = turn.catch(() => undefined);
+    return turn;
+  };
+
+  return async ({ catalog, args, callId }) => {
+    current = await storeSettings(store);
+    const run = await gateOf();
+    const decision = await run.decide(catalog, args ?? {});
+    if (typeof decision === "object") return decision.deny;
+    if (decision === "allow") return undefined;
+    const asked = run.askedAs(catalog);
+    let given: boolean;
+    try {
+      given = callId !== undefined && (await approved(run, catalog, args, callId));
+    } catch (error) {
+      options.log?.(`run ${claim.runId}: the approval of a call could not be read (${String((error as Error)?.message ?? error).slice(0, 200)})`);
+      return `${asked} needs a person's approval for this call, which could not be read just now; it was not run.`;
+    }
+    if (!given || callId === undefined) return unapprovedText(asked);
+    try {
+      return (await spend(callId)) ? undefined : `${asked} was approved for one call, which has run; it was not run again.`;
+    } catch (error) {
+      options.log?.(`run ${claim.runId}: the approval of call ${callId} could not be recorded (${String((error as Error)?.message ?? error).slice(0, 200)})`);
+      return `${asked} was approved, but its approval could not be recorded just now; it was not run.`;
+    }
+  };
+}
