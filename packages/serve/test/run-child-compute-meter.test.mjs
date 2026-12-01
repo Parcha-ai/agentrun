@@ -16,7 +16,7 @@ import { storeOn } from "./store-helpers.mjs";
 const host = await import("../dist/runner/run-child-host.js");
 const { childDeps } = await import("../dist/runner/run-child-deps.js");
 const { Channel } = await import("../dist/runner/run-channel.js");
-const { withinCarried } = await import("../dist/paid-calls.js");
+const { carriedLedger, paidLedger, withinCarried } = await import("../dist/paid-calls.js");
 const { heldRedactor } = await import("../dist/runner/redact.js");
 const { computeMeter } = await import("../dist/compute-cost.js");
 
@@ -181,4 +181,44 @@ test("the runner's side of the ledger takes only what reads as one: a process th
   assert.equal(host.heldComputeLedger({ paid: { admit: () => {} } }), undefined, "no settle");
   assert.equal(host.heldComputeLedger({ paid: { admit: () => {}, settle: () => {} } }), undefined, "no judged");
   assert.equal(typeof host.heldComputeLedger({ paid: { admit: async () => {}, settle: async () => {} }, judged: async () => {} })?.judges, "function");
+});
+
+// The run's ledger's room (what the budgets a step draws on can still hold; undefined: the run has no cap; NaN: unknown),
+// asked of it where it lives: in the run's own process. The runner's meter and a park's keep ask it before they hold,
+// awaited, so across the channel it answers the same as in the run's process, for the computer's ask (Held.computer)
+// and for a tool call the run's process makes (its carried ledger) alike.
+/** A room by who charges: Daytona's allowance with $0.50 left, e2b's figures unknown, no cap for the rest. */
+const ROOM = (request) => (request.chargedBy === "daytona" ? 0.5 : request.chargedBy === "e2b" ? Number.NaN : undefined);
+const ASKED = [{ chargedBy: "daytona", tool: "compute" }, { chargedBy: "e2b", tool: "compute" }, { chargedBy: "modal", tool: "compute" }];
+
+test("a run's own process hands its ledger's room to its runner with its computer's ask: asked there, it answers as in the run's process", async (t) => {
+  const { handed, runProcess } = await pairOn(t);
+  const run = ledgerOf();
+  run.ledger.paid.room = ROOM;
+  await runProcess.computerForClaim({}, {}, { hadComputer: async () => false, compute: { ledger: run.ledger, env: {} } });
+  const room = handed[0].compute.ledger.paid.room;
+  assert.equal(typeof room, "function", "the runner's meter has the run's room to ask");
+  for (const request of ASKED) assert.deepEqual(await room(request), ROOM(request), JSON.stringify(request));
+});
+
+test("a ledger with no room hands none: the runner's side asks the hold alone", async (t) => {
+  const { handed, runProcess } = await pairOn(t);
+  const run = ledgerOf();
+  await runProcess.computerForClaim({}, {}, { hadComputer: async () => false, compute: { ledger: run.ledger, env: {} } });
+  assert.equal(handed[0].compute.ledger.paid.room, undefined);
+  assert.equal(host.heldComputeLedger({ paid: { admit: async () => {}, settle: async () => {} }, judged: async () => {} }).paid.room, undefined);
+});
+
+test("a tool call's carried ledger takes the run's room across the channel: the runner's work inside the call asks it as the run's process would", async (t) => {
+  const [a, b] = duplexPair();
+  const runner = new Channel(a, { within: withinCarried });
+  const child = new Channel(b, { context: carriedLedger });
+  t.after(() => (runner.close(), child.close()));
+  runner.expose("probe", async (_method, [request]) => paidLedger()?.room?.(request));
+  const paid = { admit: async () => ({}), settle: async () => 0, room: ROOM };
+  const probe = child.remote("probe");
+  for (const request of ASKED) {
+    const answer = await withinCarried({ call: "call-1", paid }, () => probe.room(request));
+    assert.deepEqual(answer, ROOM(request), JSON.stringify(request));
+  }
 });

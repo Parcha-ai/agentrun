@@ -2465,7 +2465,7 @@ test("a run with no cap keeps its computer at a park as before, unheld: nothing 
   await resumed.release();
 });
 
-test("the janitor ending a held keep past its time records its end, and the run's next claim books what the keep ran up to that end", async () => {
+test("the janitor ending a held keep past its time records its end, and the run's next claim books what the keep ran up to the keep's end, the earlier of the two", async () => {
   const one = await server();
   const parking = ledgerOf({ room: () => 1 });
   const first = await one.claim(3, priced(parking.ledger));
@@ -2480,9 +2480,34 @@ test("the janitor ending a held keep past its time records its end, and the run'
   const late = await one.claim(5, { hadComputer: async () => true, ...priced(resuming.ledger) });
   await wait();
   assert.deepEqual(late.replaced, { kind: "desktop", folderKept: false, lapsed: true });
-  // 900 s of 2 vCPUs at $0.00001 is $0.018; of 4 GiB at $0.000002, $0.0072.
+  // Up to the keep's end, the earlier of it and the janitor's: 600 s of 2 vCPUs at $0.00001 is $0.012; of 4 GiB at
+  // $0.000002, $0.0048. What the janitor's lag ran past the keep is never the run's.
   const ref = (tag) => `compute:e2b:c1:${tag}@kept-${T0 + KEEP_MS}`;
-  assert.deepEqual(keptBookings(resuming.admits), [["vcpu", 0.018, ref("vcpu")], ["memory", 0.0072, ref("memory")]], "booked up to the janitor's end, not the claim's time");
-  assert.equal((await intervalsOf(one)).find((row) => row.providerId === "c1").bookedMs, 900_000);
+  assert.deepEqual(keptBookings(resuming.admits), [["vcpu", 0.012, ref("vcpu")], ["memory", 0.0048, ref("memory")]], "booked up to the keep's end, the earlier of it and the janitor's, never the claim's time");
+  assert.equal((await intervalsOf(one)).find((row) => row.providerId === "c1").bookedMs, KEEP_MS);
   await late.release();
+});
+
+test("a run that ends while parked (its stop's claim) books its held keep before its end is written: the claim's settle, run before the end's commit, waits for the kept time's booking", async () => {
+  const one = await server();
+  const parking = ledgerOf({ room: () => 1 });
+  const first = await one.claim(3, priced(parking.ledger));
+  assert.equal(await first.park("approval"), true, "kept, held");
+  one.clock.now = T0 + 240_000;
+  // The claim that ends the run (a stop or a cancel that woke it): its kept time's steps wait at the ledger until let go.
+  const ending = ledgerOf({ room: () => 1 });
+  let letGo;
+  const gate = new Promise((resolve) => (letGo = resolve));
+  const admit = ending.ledger.paid.admit;
+  ending.ledger.paid.admit = async (request) => (String(request.ref).includes("@kept-") ? (await gate, admit(request)) : admit(request));
+  const stopping = await one.claim(5, { hadComputer: async () => true, ...priced(ending.ledger) });
+  let settled = false;
+  const settling = stopping.settle().then(() => (settled = true));
+  await wait();
+  assert.equal(settled, false, "the end's settle waits for the kept time's booking");
+  letGo();
+  await settling;
+  const ref = (tag) => `compute:e2b:c1:${tag}@kept-${T0 + KEEP_MS}`;
+  assert.deepEqual(keptBookings(ending.admits), [["vcpu", 0.0048, ref("vcpu")], ["memory", 0.00192, ref("memory")]], "240 s booked before the end is written");
+  await stopping.release();
 });
