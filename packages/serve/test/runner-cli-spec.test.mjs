@@ -494,7 +494,7 @@ test("a CLI claim's release reads the store at its end: a follow-up claimed sinc
 // good: the run fails in words that say so, its harness never started, and the runner does not take it up again unseen.
 test("a CLI claim whose scratch hold stays taken past its wait is refused: the run fails in words, its harness never started", async (t) => {
   const { scratchHold } = await import("../dist/runner/scratch-hold.js");
-  const gateway = await responsesGateway(t, "Hello from OpenCode.");
+  const gateway = await responsesGateway(t, "Never asked.");
   const env = { AGENT_MODEL_BASE_URL: gateway.origin, AGENT_MODEL_API_KEY: `not-a-secret-${"gateway"}`, [OPENCODE_STANDIN_ENV]: JSON.stringify({ command: process.execPath, args: [STAND_IN] }) };
   let letGo;
   const keeping = new Promise((resolve) => (letGo = resolve));
