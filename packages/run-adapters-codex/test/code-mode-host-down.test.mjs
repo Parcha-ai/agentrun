@@ -206,9 +206,10 @@ function binDir(name, host) {
 }
 
 /** One turn of a code-mode model whose first answer is an `exec` of `script`; then, if `waitOn` is set, a `wait` on the cell
- *  Codex said the script yielded on; then "done". How it ended, the tool's runs, what Codex told the model of each call, and the
- *  session's events. `run`: the adapter's own options (the binary, or the stand-in). */
-async function turn({ model, script, run, waitOn }) {
+ *  Codex said the script yielded on; then "done". How it ended, the tool's runs, what Codex told the model of each call, the
+ *  session's events and the model's request bodies. `run`: the adapter's own options (the binary, or the stand-in). `steer`:
+ *  a person's steer, in the log beside the prompt's placement; the model's first answer is held until the harness sent it. */
+async function turn({ model, script, run, waitOn, steer }) {
   const ran = [];
   const told = [];
   const lookup = { name: 'lookup', description: 'Look a thing up.', inputSchema: { type: 'object', properties: { q: { type: 'string' } } }, replay: 'safe', call: async (args) => {
@@ -218,8 +219,14 @@ async function turn({ model, script, run, waitOn }) {
   } };
   let n = 0;
   let waited = false;
+  const asked = [];
   const fetch = async (_url, init) => {
     n += 1;
+    asked.push(String(init?.body ?? ''));
+    if (n === 1 && steer) {
+      // Held past the harness's inbox poll (5 s), so the steer is sent while Codex's turn runs.
+      await new Promise((r) => setTimeout(r, 6_000));
+    }
     let input = [];
     try { input = JSON.parse(String(init?.body ?? '{}')).input ?? []; } catch {}
     const outputs = input.filter((it) => it.type === 'custom_tool_call_output' || it.type === 'function_call_output').map((it) => (typeof it.output === 'string' ? it.output : (it.output ?? []).map((p) => p.text ?? '').join('\n')));
@@ -239,11 +246,22 @@ async function turn({ model, script, run, waitOn }) {
   const spec = { key: 'step:host-down', label: 'boot', system: [], tools: [lookup], context: 'fresh' };
   const store = memorySessionStore();
   const events = [];
-  const session = await adapter.open(spec, { writer: await store.open(spec.key), models: MODELS, signal: new AbortController().signal, onEvent: (e) => events.push(e) });
+  const inner = await store.open(spec.key);
+  // A person's steer, as the host places one: a submission in the session's log, recorded with the prompt's placement so
+  // it waits for the harness to send it into the turn.
+  let steered = false;
+  const writer = !steer ? inner : { key: inner.key, sync: () => inner.sync(), read: () => inner.read(), append: (records) => {
+    if (!steered && records.some((r) => r.kind === 'kernel.start' && Array.isArray(r.data?.placed) && r.data.placed.length)) {
+      steered = true;
+      records.push({ kind: 'kernel.submission', data: { id: 'steer-1', kind: 'steer', text: steer, receivedAt: new Date().toISOString() } });
+    }
+    return inner.append(records);
+  } };
+  const session = await adapter.open(spec, { writer, models: MODELS, signal: new AbortController().signal, onEvent: (e) => events.push(e) });
   try {
     await session.send('Look one thing up, then say done.');
     const end = await session.turnEnd();
-    return { ...end, ran, told, events };
+    return { ...end, ran, told, events, asked };
   } finally {
     await session.close();
   }
@@ -453,6 +471,14 @@ describe('live', { concurrency: true }, () => {
 
     test('an answer with no script status to an exec whose nested call ran: the script lost its host part way, and the turn fails', { timeout: 60_000 }, async () => {
       failedForTheHost(await turn({ model: 'luna-test', script: JSON.stringify([{ tool: 'lookup', args: { q: 'ran' } }, { answer: 'code-mode host closed its stdout' }]), run: STAND_IN }), /code-mode host closed its stdout/, ['ran']);
+    });
+
+    // A steer Codex refuses (its turn ended first) runs as one more Codex turn of the same session turn. That turn completing
+    // does not end the session turn completed: its earlier script never ran.
+    test('a steer Codex refused, carried into a Codex turn that completes after the unrun script: the turn still fails, naming the host', { timeout: 60_000 }, async () => {
+      const r = await turn({ model: 'luna-test', script: JSON.stringify([{ answer: 'code-mode host is disabled' }]), run: { standIn: { ...STAND_IN.standIn, env: { ...STAND_IN.standIn.env, FAKE_CODEX_STEER: 'reject' } } }, steer: 'and one more thing' });
+      assert.ok(r.asked.slice(1).some((body) => body.includes('and one more thing')), 'setup: the refused steer ran as a Codex turn of its own');
+      failedForTheHost(r, /code-mode host is disabled/);
     });
 
     // Codex can end its turn completed before the harness's interrupt reaches it (the stand-in app-server does: it calls the

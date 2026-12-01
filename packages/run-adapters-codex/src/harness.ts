@@ -268,7 +268,13 @@ interface TurnOutcome {
 }
 
 /** The end of a turn whose script the code-mode host did not run (CodeModeDeps.hostFailed; after a crash, unrunInLastTurn). */
-const hostFailedEnd = (said: string): TurnOutcome => ({ status: 'failed', error: `codex-code-mode-host did not run the model's script: ${said}`.slice(0, 500) });
+/** The outcomes hostFailedEnd made: a session turn keeps one across the Codex turns its carried steers run (`turn`). */
+const hostFailures = new WeakSet<TurnOutcome>();
+const hostFailedEnd = (said: string): TurnOutcome => {
+  const outcome: TurnOutcome = { status: 'failed', error: `codex-code-mode-host did not run the model's script: ${said}`.slice(0, 500) };
+  hostFailures.add(outcome);
+  return outcome;
+};
 
 interface ActiveTurn {
   id?: string;
@@ -1028,8 +1034,14 @@ export function codexHarness(options: CodexHarnessOptions = {}): Harness {
        */
       const turn = async (text: string, clientId: string) => {
         let outcome = await codexTurn(text, clientId);
-        for (let s = carry.shift(); s; s = carry.shift()) outcome = await codexTurn(s.text ?? '', s.id);
-        await endTurn(outcome);
+        // A script the code-mode host did not run fails the whole session turn: a carried steer's Codex turn that completes
+        // after it does not end the turn completed.
+        let hostFailure = hostFailures.has(outcome) ? outcome : undefined;
+        for (let s = carry.shift(); s; s = carry.shift()) {
+          outcome = await codexTurn(s.text ?? '', s.id);
+          if (!hostFailure && hostFailures.has(outcome)) hostFailure = outcome;
+        }
+        await endTurn(hostFailure ?? outcome);
       };
 
       // Steers that arrive while a turn runs go into it (`turn/steer`).
