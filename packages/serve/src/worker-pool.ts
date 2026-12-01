@@ -1,0 +1,117 @@
+// Work off the server's event loop: one worker thread, kept for the next job, that runs one job at a time (a run file's
+// cut, cut-pool.ts; a feed's parse, feed/parse-pool.ts). A job waits for its answer at most its deadline, counted from
+// its call, its wait behind another job included. Past it the job is refused (its pool's error), never answered some
+// other way: a job still queued is dropped, and a job running is stopped by terminating its worker, which the next job
+// makes anew. A worker that fails or stops refuses the job it held. It never holds a process open: it is unref'd, and a
+// job waiting on it is held by its own timer.
+import { Worker, type ResourceLimits } from "node:worker_threads";
+
+/** A worker's answer read: its value, or the name of what failed (never words that may quote the job's text). */
+export type PoolAnswer<Value> = { value: Value } | { failed: string };
+
+export type PoolOptions<Value> = {
+  /** The job's noun in a refusal's words ("cut": "the cut did not finish within 300 ms"). */
+  noun: string;
+  /** The error a job not served is refused with, from its words. */
+  unserved: (why: string) => Error;
+  /** A reply the worker posted (one that carries its job's `id`) read as its answer. */
+  answer: (reply: { id: number }) => PoolAnswer<Value>;
+  /** The worker's heap limits, when it has any: past them it fails and refuses the job it held. */
+  resourceLimits?: ResourceLimits;
+};
+
+type Pending<Value> = {
+  readonly job: { id: number };
+  readonly resolve: (value: Value) => void;
+  readonly reject: (error: Error) => void;
+  timer?: NodeJS.Timeout;
+};
+
+export class WorkerPool<Job extends object, Value> {
+  readonly #url: URL;
+  readonly #options: PoolOptions<Value>;
+  #worker: Worker | undefined;
+  #running: Pending<Value> | undefined;
+  readonly #queue: Pending<Value>[] = [];
+  #next = 1;
+
+  constructor(url: URL, options: PoolOptions<Value>) {
+    this.#url = url;
+    this.#options = options;
+  }
+
+  /** `job` run in the worker (posted with an `id` its reply names), or refused past `timeMs`. */
+  run(job: Job, timeMs: number): Promise<Value> {
+    return new Promise<Value>((resolve, reject) => {
+      const pending: Pending<Value> = { job: { ...job, id: this.#next++ }, resolve, reject };
+      pending.timer = setTimeout(() => this.#late(pending, timeMs), timeMs);
+      this.#queue.push(pending);
+      this.#pump();
+    });
+  }
+
+  #late(pending: Pending<Value>, timeMs: number): void {
+    const at = this.#queue.indexOf(pending);
+    if (at >= 0) this.#queue.splice(at, 1);
+    else if (this.#running === pending) {
+      // The only way to stop a job mid-run: the worker goes with it, and the next job makes a new one.
+      this.#running = undefined;
+      const stopped = this.#worker;
+      this.#worker = undefined;
+      void stopped?.terminate();
+    } else return;
+    pending.reject(this.#options.unserved(`the ${this.#options.noun} did not finish within ${timeMs} ms`));
+    this.#pump();
+  }
+
+  #pump(): void {
+    if (this.#running || this.#queue.length === 0) return;
+    const pending = this.#queue.shift()!;
+    this.#running = pending;
+    try {
+      this.#worker ??= this.#make();
+      this.#worker.postMessage(pending.job);
+    } catch (error) {
+      // A worker that can't be made (no thread left to start one), or a job it can't be handed: the job is refused now,
+      // never left to its deadline, and never thrown out of the timer or message that pumped it, where it would end the
+      // server.
+      this.#settle({ failed: `its worker could not take the ${this.#options.noun} (${error instanceof Error ? error.name : "error"})` });
+    }
+  }
+
+  /** The running job settled: its value, or refused with `failed`'s words. */
+  #settle(answer: { value: Value } | { failed: string }): void {
+    const done = this.#running!;
+    this.#running = undefined;
+    clearTimeout(done.timer);
+    if ("failed" in answer) done.reject(this.#options.unserved(answer.failed));
+    else done.resolve(answer.value);
+    this.#pump();
+  }
+
+  #make(): Worker {
+    // No process flags: the worker needs none, and some it would inherit refuse a worker started from a file.
+    const made = new Worker(this.#url, { execArgv: [], ...(this.#options.resourceLimits ? { resourceLimits: this.#options.resourceLimits } : {}) });
+    made.on("message", (reply: { id: number }) => {
+      if (made !== this.#worker || this.#running?.job.id !== reply.id) return;
+      const answer = this.#options.answer(reply);
+      this.#settle("failed" in answer ? { failed: `the ${this.#options.noun} failed (${answer.failed})` } : answer);
+    });
+    const lost = (why: string) => {
+      // A worker this pool already let go (terminated at a deadline) says nothing of the jobs after it.
+      if (made !== this.#worker) return;
+      this.#worker = undefined;
+      if (this.#running) this.#settle({ failed: why });
+    };
+    // Named by its code when it has one (ERR_WORKER_OUT_OF_MEMORY past its heap limits), else by its name: never its message.
+    made.on("error", (error) => {
+      const code = (error as Error & { code?: unknown }).code;
+      lost(`its worker failed (${typeof code === "string" ? code : error.name})`);
+    });
+    made.on("exit", () => lost("its worker stopped"));
+    // Unref'd after its listeners: a "message" listener refs the worker again, and one unref'd before it held the process
+    // open for good. A job waiting on it is held by its own deadline timer.
+    made.unref();
+    return made;
+  }
+}

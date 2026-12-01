@@ -1,0 +1,8 @@
+---
+packages: @parcha/agentrun-serve
+kind: fix
+---
+A feed trigger's read no longer holds the server. Before, a feed was parsed on the server's own thread, and the HTML in an item was read as text with patterns that backtrack: a summary of many unclosed tags (`<script `, `<!-- `, `<p `), or one `<` followed by many spaces, took time quadratic in its length. About 300 KB of such HTML held every other API request for over 10 s, and a body at the 5 MB limit for hours. Now each step of reading HTML as text is one pass over the text, so its time is linear in the length whatever the HTML holds, and a feed reads to the same items and text as before. Each feed's body is parsed in a worker thread the server keeps, under a deadline of 10 s (`PARSE_MS`) and a heap of 512 MiB (`PARSE_HEAP_MB`), so a large body holds no other request.
+- A parse past its deadline, or one whose worker fails (its heap full among the ways), is said in the trigger's check (`Couldn't read <url>: the parse did not finish within 10000 ms.`) and the feed is tried at the next check, as any feed that can't be read is. A body that is a JSON list of more than a million small items can fill that heap and is refused this way; before, it was read on the server's own heap.
+- `parseFeed` refuses a body longer than `FEED_MAX_CHARS` (5 Mi characters, what the largest body a read takes decodes to) before parsing any of it.
+- A run file's cut read and a feed's parse share one worker pool implementation (`worker-pool.ts`), each with its own worker. A cut refused because its worker failed now names the error's code when it has one (`its worker failed (ERR_WORKER_OUT_OF_MEMORY)`), else its name as before.
