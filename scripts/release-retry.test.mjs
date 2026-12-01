@@ -130,6 +130,7 @@ const npmJob = (status, conclusion = null, startedMinutesAgo = 19) => job('publi
 const published = (startedMinutesAgo = 19) => npmJob('completed', 'success', startedMinutesAgo);
 const IMAGE_ARM = 'image (linux/arm64, arm64, ubuntu-24.04-arm)';
 const rest = () => ['gate', 'box', 'image (linux/amd64, amd64, ubuntu-24.04)', IMAGE_ARM, 'image-release', 'chart', 'chart-public']
+  .concat('prepare')
   .map(name => job(name, 'completed', 'success'));
 const writesNpm = () => Object.entries(release.jobs).filter(([, j]) => (j.steps ?? []).some(step => /\bnpm (publish|dist-tag|deprecate|unpublish)\b/.test(step.run ?? ''))).map(([name]) => name);
 
@@ -197,6 +198,7 @@ test('a cancel stops pypi alone: while any other job has not finished, the watch
   const keeps = {
     'image-release is running': without('image-release', job('image-release', 'in_progress')),
     'chart is not listed yet': without('chart'),
+    'prepare is running': without('prepare', job('prepare', 'in_progress')),
     'chart-public is queued': without('chart-public', job('chart-public', 'queued')),
     'box waits for the approval': without('box', job('box', 'waiting')),
     'one image leg is running': without(IMAGE_ARM, job(IMAGE_ARM, 'in_progress')),
