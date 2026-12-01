@@ -2,6 +2,11 @@
 
 ## [Unreleased]
 
+## 0.1.0-beta.79 (2026-12-01)
+
+- A skill whose files hold two paths that differ only in case (`SKILL.md` and `skill.md`, `reference/Notes.md` and `Reference/notes.md`) is refused by every adapter's skill check. On a case-insensitive filesystem (macOS, Windows) the two are one file and the later write replaced the earlier, so a skill could be served a `SKILL.md` holding another file's raw text. A file and a folder that differ only in case (`Reference` and `reference/sources.md`) are refused the same way. A file named `SKILL.md` in any case anywhere but the skill's top folder (`sub/SKILL.md`, `a/b/skill.md`) is refused too: it has no use in a skill, and is the shape a loader could take for a skill of its own. A file or folder name ending in a dot (`SKILL.md.`, `ref./a.md`) is refused as well: Windows drops the dot when a path is opened without the `\\?\` prefix, so `SKILL.md.` there is `SKILL.md`. <!-- changes/refuse-casefold-skill-paths.md -->
+  - Breaking: a skill with two such paths, with a nested `SKILL.md` in any case, or with a file or folder name ending in a dot, taken before, is now refused; rename or drop the file.
+
 ## 0.1.0-beta.77 (2026-11-30)
 
 - A host that closes its model proxy while a provider never ends a stopped answer no longer stays alive for up to four minutes. The proxy's stall bound and its keepalive each ran on a timer that held the process open after `close()`, until the timer ran out. Neither timer holds a process open now: the proxy's server does while it listens, and a closed proxy leaves nothing behind. <!-- changes/proxy-timers-hold-no-process.md -->
