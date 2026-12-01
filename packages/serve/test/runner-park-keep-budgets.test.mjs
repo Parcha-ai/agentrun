@@ -255,6 +255,8 @@ test("a held keep whose resume's spec is refused books the minute it was kept, o
   const view = await one.read();
   assert.equal(view.status, "failed");
   const kept = (await computeBooked(one.server)) - atPark;
+  // The stores' clock is the real clock plus the test's offset, so the kept time is the offset's minute plus the real
+  // time the park and the resume took: up to about 30 s more, never less than the minute.
   assert.ok(kept >= 59 * RATE - 1e-9 && kept <= 90 * RATE, `the minute it was kept is booked: $${kept}`);
   const time = view.cost.budgets?.find((line) => line.budget === "time")?.used_usd;
   assert.ok(Math.abs(time - (atPark + kept)) < 1e-6, `the time budget holds the keep: ${JSON.stringify(view.cost.budgets)}`);
