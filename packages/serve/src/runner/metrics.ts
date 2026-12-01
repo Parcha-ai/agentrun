@@ -9,7 +9,7 @@
 // revision named — both as storedMetrics added them, resolved by the caller from the run's launch and harness.
 import { type DecisionLike, type EntryLike, runMetricsWithDecisions, type RunMetrics, timelineOf } from "../timeline/index.js";
 import { billedToPlan, costOfParts, type CostParts, rebooked, RUNNER_RECORDS, type SessionRecord, sessionSpendOf, turnCostOf } from "@parcha/agentrun-kernel";
-import { DECISION_SESSION, TOOL_SESSION } from "@parcha/agentrun-kernel/kernel/cap";
+import { type Budget, BudgetBook, type BudgetLimits, budgetLinesOf, DECISION_SESSION, TOOL_SESSION } from "@parcha/agentrun-kernel/kernel/cap";
 import { KINDS, WORKFLOW_SESSION } from "./journal-kinds.js";
 import { anthropicModelId } from "../provider.js";
 import { WORKFLOW_FIRST, WORKFLOW_FIRST_CALL } from "./workflow-first.js";
@@ -166,6 +166,31 @@ export function bookedSpend(entries: readonly EntryLike[], which: "model" | "pai
     }
   }
   return { usd: unpriced ? null : known + bounded, known, bounded, unpriced, atMost, requests, unmetered, models, tokens, priced: { reported, estimated }, plan, ...(requests > 0 && free === requests ? { free: true as const } : {}) };
+}
+
+/** One of a run's budgets as its read reports it (`cost.budgets`): its limit and what the run used of it (null: unknown). */
+export type BudgetUsed = { readonly budget: Budget; readonly limit_usd: number; readonly used_usd: number | null };
+
+/** A run's budgets as its read reports them, in the cap's order (each allowance, time, other): each one's limit and what
+ *  the run's booked requests used of it, each routed as its cap routed it (its record's `charged_by` and `tool`, the
+ *  kernel's drawsOf: its provider's allowance first, then time for a computer's or a browser's, else other), in the
+ *  journal's order, each request once at its own cost (turnCostOf) as bookedSpend counts it. A hold given back is no use.
+ *  A budget a request with no figure drew on reads unknown. */
+export function budgetsUsedOf(entries: readonly EntryLike[], limits: BudgetLimits): BudgetUsed[] {
+  const routes = new Map(entries.filter((e) => e.kind === RUNNER_RECORDS.request).map((e) => [turnOf(e), (e.data ?? {}) as { charged_by?: unknown; tool?: unknown }]));
+  const capUsd = (limits.allowances ?? []).reduce((sum, one) => sum + one.usd, limits.timeUsd + limits.otherUsd);
+  const book = new BudgetBook(budgetLinesOf(limits, capUsd));
+  const booked = new Set<string>();
+  for (const e of entries) {
+    if (e.kind !== RUNNER_RECORDS.turn) continue;
+    if (rebooked(booked, typeof (e.data as { turn?: unknown } | undefined)?.turn === "number" ? turnOf(e) : undefined)) continue;
+    const d = (e.data ?? {}) as { givenBack?: unknown; unsent?: unknown };
+    if (d.givenBack === true || d.unsent === true) continue;
+    const route = routes.get(turnOf(e));
+    const usd = turnCostOf(d as Parameters<typeof turnCostOf>[0]).usd;
+    book.owed({ ...(typeof route?.charged_by === "string" ? { chargedBy: route.charged_by } : {}), ...(typeof route?.tool === "string" ? { tool: route.tool } : {}) }, usd ?? Number.NaN);
+  }
+  return book.lines().map((line) => ({ budget: line.budget, limit_usd: line.limitUsd, used_usd: line.spentUsd === null ? null : floatNoiseOff(line.spentUsd) }));
 }
 
 /** The run's decisions whose ids are in `ids` (each booked as `decision:<id>`), as bookedSpend reads its decisions, with

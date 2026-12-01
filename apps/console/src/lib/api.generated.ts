@@ -318,6 +318,13 @@ export interface components {
         usd: number;
       }[];
     };
+    budgets?: {
+      budget: "time" | "other" | {
+        allowance: string;
+      };
+      limit_usd: number;
+      used_usd: number | null;
+    }[];
     unknown?: "booking_unread";
     tokens?: {
       input: number;
@@ -1104,6 +1111,20 @@ export interface components {
       least_cap_usd?: number;
       suggested_cap_usd?: number;
       said: string;
+      budgets?: {
+        budget: "time" | "other" | {
+          allowance: string;
+        };
+        limit_usd: number;
+        spent_usd: number | null;
+        held_usd: number | null;
+      }[];
+      raise?: {
+        budget: "time" | "other" | {
+          allowance: string;
+        };
+        to_usd: number;
+      };
       at: string;
       node?: string | null;
     } | {
@@ -1456,6 +1477,20 @@ export interface components {
       least_cap_usd?: number;
       suggested_cap_usd?: number;
       said: string;
+      budgets?: {
+        budget: "time" | "other" | {
+          allowance: string;
+        };
+        limit_usd: number;
+        spent_usd: number | null;
+        held_usd: number | null;
+      }[];
+      raise?: {
+        budget: "time" | "other" | {
+          allowance: string;
+        };
+        to_usd: number;
+      };
       at: string;
       node?: string | null;
     } | {

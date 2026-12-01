@@ -8,6 +8,8 @@
 // runner.accepted, …): the reader skips every one of them, whatever its kind, and never reads it as a call or a message.
 import type { MessageOrigin } from "../timeline/index.js";
 import { INTERRUPTED_TEXT } from "@parcha/agentrun-kernel/kernel";
+import { runLimitsOf, type RunLimits } from "../run-limits.js";
+import type { Json } from "../validate.js";
 
 /** The session (sessions.ts journalSessions) a workflow run's call nodes log their effects on (KINDS.nodeEffect). */
 export const NODE_LOG_SESSION = "node-log";
@@ -180,6 +182,16 @@ export interface HandoverAnswered {
 export interface RaiseData {
   readonly capUsd: number;
   readonly takes: readonly number[];
+  /** The budgets the run goes on under, when the raise named them (run-limits.ts limitsBody), which add up to `capUsd`. */
+  readonly limits?: Json;
+}
+
+/** The budgets a run is held to now, from its journal: its newest raise's that named them, else `launched` (its launch's);
+ *  none for a run launched without them. Read beside capNowOf, the cap the same raise set. */
+export function limitsNowOfEntries<L>(launched: L | undefined, entries: readonly { readonly kind: string; readonly data?: unknown }[]): L | RunLimits | undefined {
+  if (launched === undefined) return undefined;
+  const raised = entries.findLast((entry) => entry.kind === KINDS.raise && runLimitsOf((entry.data as { limits?: unknown } | undefined)?.limits) !== undefined);
+  return raised ? runLimitsOf((raised.data as RaiseData).limits) : launched;
 }
 
 /** The cap a run is held to now, from its journal: its newest raise's (a KINDS.raise entry above 0), else its launch's;

@@ -1,0 +1,9 @@
+---
+packages: @parcha/agentrun-serve
+kind: feature
+---
+A run's budgets (`limits`) are now enforced, each one: `capabilities.budgets.limits` is `true`. A model request draws on its provider's allowance first, then `other_usd`; a computer's or a browser's time on its provider's allowance first, then `time_usd`; any other paid step on `other_usd`. A run without `limits` is capped as before, in the same words.
+- A step a budget can't hold pauses the run as its cap does, and the pause names the budget: its `said` reads, for example, "Daytona's $1.00 allowance and the $0.50 time budget are used up" and "Raise the time budget to at least $0.75 to continue." A paused run's `pending` (kind `budget`) gains `budgets`, each budget the refused step draws on with its `limit_usd`, `spent_usd` and `held_usd`, and `raise`, the budget to raise and the least figure (`to_usd`) that sends the step. `PATCH /v2/runs/{run_id}` with `limits` raises it and resumes the run.
+- A run's read gains `cost.budgets`: each budget's `limit_usd` and `used_usd`, each allowance first, then `time`, then `other`.
+- A computer's time is held a stretch at a time, and its last stretch is only what its budgets have left, booked when that runs out, so a computer stops within one tick of its budgets (and of the cap, on a run without `limits`). A computer made before the cap could judge has its first stretch held only up to what its budgets hold.
+- A run parked for money (at its cap or a budget, or at a paid call's refusal) no longer keeps its computer: the computer ends at the park. A run parked for anything else (an approval, an answer) keeps its computer only when its budgets hold the keep's 10 minutes of time; the time it was kept is booked when the run takes the computer back or when the keep ends. When they can't hold it, the computer ends at the park.

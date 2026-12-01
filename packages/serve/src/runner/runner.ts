@@ -21,7 +21,8 @@ import { KINDS, withdrawnAnswers } from "./journal-kinds.js";
 import { journalEntries } from "./journal-reader.js";
 import { cliModelWorked, type EndCost, endCostOf, runCostOf } from "./metrics.js";
 import { inLogOrder, isCliRecord } from "../store-reads/journal.js";
-import { bookCutRequests } from "./book-cut.js";
+import { bookCutRequests, bookOnTools } from "./book-cut.js";
+import type { PaidBooking } from "../paid-calls.js";
 import { type BoundTimer, REAL_TIMER } from "./loop.js";
 import { type Claim, ClaimRefused, type Command, type Journal, type Loop, type LoopEnd, type LoopFactory, RELEASE_MARGIN_MS, recoveriesDone, releaseBoundMs, stopEnd, type StopReason } from "./loop-contract.js";
 import { FrameTooLarge } from "./run-channel.js";
@@ -203,6 +204,11 @@ export interface RunnerOptions {
   census?: (runId: string) => Promise<RunPatch["census"] | undefined>;
   /** The most a run's end waits for its census. Default CENSUS_MS. */
   censusMs?: number;
+  /** For a parked run a claim ends with no loop (endRetried): the booking of what its park's held keep ran
+   *  (workspace/park-keep.ts keptAtEnd), run on the run's paid tools before its end is written, so its end's cost holds
+   *  it; undefined when its park held none. A throw is said as an error event (step "kept"); the end goes on. Absent:
+   *  nothing is booked there (a loop's claim books it: computer-for-claim.ts). */
+  keptAtEnd?: (runId: string) => Promise<((paid: PaidBooking) => Promise<unknown>) | undefined>;
   /** A refused stopped end that withdraws a call (endRefused): the first wait, its cap, and the tries at the cap before
    *  the run ends on its row alone. Defaults END_RETRY_BACKOFF_MS, END_RETRY_CAP_MS, END_RETRY_AT_CAP. */
   endRetryBackoffMs?: number;
@@ -394,6 +400,7 @@ export function startRunner(options: RunnerOptions): Runner {
     memory,
     census,
     censusMs = CENSUS_MS,
+    keptAtEnd,
     endRetryBackoffMs = END_RETRY_BACKOFF_MS,
     endRetryCapMs = END_RETRY_CAP_MS,
     endRetryAtCap = END_RETRY_AT_CAP,
@@ -1013,7 +1020,10 @@ export function startRunner(options: RunnerOptions): Runner {
     try {
       // A run stopped before any loop started still has its one start line, ahead of its end.
       await announceStart(claim);
-      const cost = booked ? await bookedOf(claim) : undefined;
+      // A parked run's held keep, booked up to now or its end, once (its ref), before the end that stores its cost.
+      const keep = claim.from === "parked" ? await keptAtEnd?.(claim.runId).catch(() => undefined) : undefined;
+      if (keep) await bookOnTools(store.journal(claim), BACKGROUND_CONTEXT, () => store.flush(), keep).catch((error: unknown) => emit({ type: "error", runId: claim.runId, step: "kept", message: message(error) }));
+      const cost = booked || keep ? await bookedOf(claim) : undefined;
       if (await endStopped(claim, stop, () => (only.landed = true), cost)) await releaseStopped(claim, stop);
     } catch (error) {
       emit({ type: "error", runId: claim.runId, step: isFenced(error) ? "end (fenced)" : "end", message: message(error) });
@@ -1182,6 +1192,7 @@ export function startRunner(options: RunnerOptions): Runner {
     // only this runner can reach again pins it to this runner and this incarnation (computer-kept.ts pinnedOf).
     const loop = loopsOf({
       ...(incarnation ? { incarnation } : {}),
+      ...(claim.from === "parked" && keptAtEnd ? { keptAtEnd: () => keptAtEnd(claim.runId) } : {}),
       journal: (forClaim) => fenced(store.journal(forClaim), fence, forClaim.runId, () => ending()),
       flush: () => store.flush(),
       signal: abort.signal,

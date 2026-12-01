@@ -11,7 +11,7 @@ import { BACKGROUND_CONTEXT, withAbortSignal } from "@earendil-works/chord/conte
 import { createModels } from "@earendil-works/pi-ai/models";
 import { createRegistry, Harness } from "@earendil-works/pi-durable";
 import { modelPortFor, type Refusal, type Wire } from "@parcha/agentrun-kernel";
-import { runCap } from "@parcha/agentrun-kernel/kernel/cap";
+import { type BudgetLimits, runCap } from "@parcha/agentrun-kernel/kernel/cap";
 import { LOCAL_MODEL_STALL_MS, startModelProxy } from "@parcha/agentrun-kernel/host";
 import type { Journal } from "./loop-contract.js";
 import { FAUX_ENV } from "../model.js";
@@ -21,6 +21,7 @@ import { capModelOf } from "./adapter-run-spec.js";
 import { policyFor } from "./adapters/pi.js";
 import type { RouteCost } from "./model-route.js";
 import { journalSessions } from "./sessions.js";
+import { billedByOf } from "../run-limits.js";
 
 /** How long the ask waits, once it answered, for the proxy to book its request: the proxy books a request after its
  *  client has the whole answer, so the spend is read once it is booked. One booked later than this reads unknown. */
@@ -45,13 +46,22 @@ export interface AskRoute {
   readonly outputCeiling?: number | null;
   /** A model on the host's own machine (the route's `local`): its proxy waits LOCAL_MODEL_STALL_MS on a silent model. */
   readonly local?: boolean;
+  /** The route as the run names it (`provider/model-id`, ModelRoute.named): the provider whose key it is sent on first,
+   *  who charges for the ask (askChargedBy). */
+  readonly named?: string;
 }
+
+/** Who charges for an ask on `route`, for its allowance: the provider it is sent through (run-limits.ts billedByOf). */
+export const askChargedBy = (route: AskRoute): string | undefined => billedByOf(route);
 
 /** The run's cap the ask is held to: its figure now (a raise's, else its launch's; undefined: none, and only the run's
  *  limit of requests on free models holds), what the run spent outside its sessions (null: unknown, which a cap refuses
  *  on), and that limit (`freeRequests`). */
 export interface AskCap {
   readonly capUsd: number | undefined;
+  /** The run's budgets now (a raise's, else its launch's), which split `capUsd`; absent for a run without them. The ask
+   *  draws on other, the allowance of the provider it is sent through first (askChargedBy). */
+  readonly limits?: BudgetLimits;
   beside(): Promise<number | null>;
   readonly freeRequests: number;
 }
@@ -93,6 +103,7 @@ export function bookedAsk(route: AskRoute, cap: AskCap): (request: { prompt: str
         sessions: { keys: () => sessions.keys(), read: (key) => sessions.read(key), beside: () => cap.beside() },
         capUsd: () => cap.capUsd,
         modelOf: (id) => (id === model ? capModel : undefined),
+        ...(cap.limits ? { budgets: { limits: () => cap.limits, chargedByOf: () => askChargedBy(route) } } : {}),
         freeRequests: cap.freeRequests,
         stopped: signal,
       });
@@ -174,7 +185,7 @@ export async function askRouteOf(model: string | undefined, env: NodeJS.ProcessE
     const sent = providerFor("anthropic-messages", env, { provider: "anthropic", modelId: id }, "the SDK run's learning");
     const priced = await routeOf(`${sent.priceModel.provider}/${sent.priceModel.modelId}`);
     const capped = { ...(priced.cost ? { cost: priced.cost } : {}), ...(priced.unpriced ? { unpriced: true } : {}), ...(priced.outputCeiling !== undefined ? { outputCeiling: priced.outputCeiling } : {}) };
-    return { model: sent.modelId, provider: { api: "anthropic-messages", origin: sent.origin, credential: sent.credential, auth: sent.auth }, ...(priced.like ? { like: priced.like } : {}), ...(priced.price ? { price: priced.price } : {}), ...capped };
+    return { model: sent.modelId, named: `${sent.priceModel.provider}/${sent.priceModel.modelId}`, provider: { api: "anthropic-messages", origin: sent.origin, credential: sent.credential, auth: sent.auth }, ...(priced.like ? { like: priced.like } : {}), ...(priced.price ? { price: priced.price } : {}), ...capped };
   }
   if (vendor === "openai" && openRouterOnly("openai-responses", env)) return routeOf(`openrouter/openai/${id}`);
   if (vendor === "anthropic") return routeOf(`anthropic/${anthropicModelId({ provider: "anthropic", modelId: id })}`);

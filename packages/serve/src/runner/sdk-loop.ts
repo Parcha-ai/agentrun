@@ -17,7 +17,7 @@ import { capSpendOf, learningEndOfRun } from "./learning-end.js";
 import { AskOverCap, type AskRoute, bookedAsk } from "./sdk-ask.js";
 import { reflectRequestId, reflectRoundId } from "./end-of-run.js";
 import { journalEntries } from "./journal-reader.js";
-import { capNowOf, KINDS } from "./journal-kinds.js";
+import { capNowOf, KINDS, limitsNowOfEntries } from "./journal-kinds.js";
 import { bookedSpend } from "./metrics.js";
 import { stopEnd, type AlsoRow, type Claim, type EndOfRunAnswer, type EndOfRunKept, type LoopFactory, type StopReason } from "./loop-contract.js";
 import { END_PATCH_MS, END_PATCH_UNKNOWN, REAL_TIMER } from "./loop.js";
@@ -378,6 +378,7 @@ export function createSdkLoop(
                         // audit's shadow. The ask's own sessions are the cap's to sum (bookedAsk).
                         const cap = {
                           capUsd: capNowOf(launch.maxCostUsd, recorded),
+                          ...(launch.limits ? { limits: limitsNowOfEntries(launch.limits, recorded) } : {}),
                           beside: async () => capSpendOf(host.store, claim.runId, (await journalEntries(journal, ctx)).filter((entry) => Number(entry.conversationId) === Number(ROOT)).map(({ kind, conversationId, data }) => ({ kind, conversationId, data }))),
                           freeRequests: freeRequestLimitOf(host.env ?? process.env, ((await host.store.agents.revision(source.revisionId))?.body as { maxRequests?: unknown } | undefined)?.maxRequests),
                         };

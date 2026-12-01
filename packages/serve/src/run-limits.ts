@@ -1,8 +1,9 @@
 // A run's budgets: how its cap (`max_cost_usd`) is split between computer and browser time (`time_usd`), everything else
 // (`other_usd`), and what each provider's own allowance pays (`allowances`, one per provider). A run body, a trigger's
 // target and a raise (PATCH /runs/{run_id}) carry them as `limits`; the run's launch keeps them beside its cap
-// (run-launch.ts), and its reads show them as given. This server keeps and reports them, and enforces only the cap they
-// add up to (capabilities `budgets.limits` false says so).
+// (run-launch.ts), and its reads show them as given, with what the run used of each. The run's cap judges each step on
+// the budgets it draws on (the kernel's kernel/cap budgets.ts): a provider's charges on its allowance first, then computer
+// and browser time on the time budget and everything else on other (capabilities `budgets.limits` true says so).
 import type { InputIssue } from "./errors.js";
 import { CAP_TOLERANCE, money } from "./cap.js";
 import { isObject, type Json } from "./validate.js";
@@ -21,6 +22,19 @@ export type KnownProviders = () => ReadonlySet<string>;
 /** The keys `limits` takes, and those of one allowance. */
 const LIMITS_KEYS = ["time_usd", "other_usd", "allowances"] as const;
 const ALLOWANCE_KEYS = ["provider", "usd"] as const;
+
+/** Who charges for a model request on a route the run names `provider/model-id` (ModelRoute.named): the provider, whose
+ *  allowance it draws first. None for a name with no provider. */
+export const providerOfNamed = (named: string | undefined): string | undefined => {
+  const at = named?.indexOf("/") ?? -1;
+  return named !== undefined && at > 0 ? named.slice(0, at) : undefined;
+};
+
+/** THE answer to who charges for a model request, for its allowance: the provider of the route it is sent on, as the
+ *  route names it (`named`: the provider whose key or plan bills it, never the model's maker). pi's, a CLI harness's, a
+ *  workflow's and an SDK ask's model steps all read it here, so they never differ. None for a route with no name: the
+ *  request draws on no allowance. A plan sign-in's provider is no allowance's (prices.ts budgetProviders). */
+export const billedByOf = (route: { readonly named?: string } | undefined): string | undefined => providerOfNamed(route?.named);
 
 /** The dollars `limits` add up to: the cap they split. */
 export const limitsSumUsd = (limits: RunLimits): number => limits.allowances.reduce((sum, one) => sum + one.usd, limits.timeUsd + limits.otherUsd);

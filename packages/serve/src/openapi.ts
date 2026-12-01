@@ -1567,8 +1567,16 @@ const RUN_LIMITS = {
     ...RUN_LIMITS_FIGURES,
     allowances: { type: "array", items: RUN_LIMITS_ALLOWANCE, description: "What each provider's own allowance pays: each provider at most once (422 `duplicate` at its `provider`). Absent: none. Always sent on a read, `[]` for none." },
   },
-  description: "The run's budgets: its cap split into `time_usd`, `other_usd` and each provider's allowance, which add up to `max_cost_usd` within 1e-9 (422 `invalid` at `limits` otherwise); with no `max_cost_usd`, the cap is their sum, and $0 in all is 422. Kept with the run and shown on its `cost.limits`. This server enforces only the cap they add up to: `capabilities.budgets.limits` is false while it does, and turns true once it enforces each budget.",
+  description: "The run's budgets: its cap split into `time_usd`, `other_usd` and each provider's allowance, which add up to `max_cost_usd` within 1e-9 (422 `invalid` at `limits` otherwise); with no `max_cost_usd`, the cap is their sum, and $0 in all is 422. Kept with the run and shown on its `cost.limits`. Each is enforced (`capabilities.budgets.limits` true): a model request draws on its provider's allowance first, then `other_usd`; a computer's or a browser's time on its provider's allowance first, then `time_usd`; any other paid step on `other_usd`. A step a budget can't hold pauses the run, as its cap does, and the pause names the budget (`pending.budgets`, `pending.raise`). A computer's time is held a stretch at a time, its last stretch only what its budgets have left, so it stops within one tick of them. A park that is not for money keeps the run's computer only when its budgets hold the keep's time; a park for money (the cap's, or a paid call's refusal) ends it.",
   "x-agentrun-serve": "budgets/1",
+};
+/** budgets/1: one budget, as a pause and a run's cost name it: `time`, `other`, or one provider's allowance. */
+const BUDGET_NAME = {
+  oneOf: [
+    { enum: ["time", "other"] },
+    { type: "object", additionalProperties: false, required: ["allowance"], properties: { allowance: { type: "string", minLength: 1, description: "The provider whose allowance it is, as `limits.allowances` names it." } } },
+  ],
+  description: "A budget: `time` (`limits.time_usd`), `other` (`limits.other_usd`), or `{allowance: <provider>}`, that provider's allowance.",
 };
 const START_RUN = closedWith(
   {
@@ -4233,9 +4241,21 @@ const PENDING: Json = {
         spent_usd: { type: "number", minimum: 0, description: "What the run had spent when the cap refused: its requests that answered, at what each cost, and any a crash or lost claim cut, at what was held for it. Never the hold of a request still answering (`held_usd`). Absent for a refusal written before the figures were kept." },
         held_usd: { type: "number", minimum: 0, description: "What the cap held, when it refused, for steps still running: a hold is the worst a step can cost, never spend; each settles at what it cost. A request that does not fit only because of other requests' holds waits for them to settle and is not refused, so this is mostly 0. Absent with `spent_usd`." },
         needs_usd: { type: "number", minimum: 0, description: "The least the refused request needs, at its worst case: every input token priced uncached (at the cache-write rate when that is dearer) and its least output. A cap above `spent_usd` + `held_usd` + `needs_usd` sends it. Absent with `spent_usd`." },
-        least_cap_usd: { type: "number", exclusiveMinimum: 0, description: "The least cap that sends the refused request: the figure `said` names (\"Raise the cap to at least $X\"), carried from the refusal that wrote those words, so the two never differ. Whole cents, always above `cap_usd`. Absent with `spent_usd`." },
+        least_cap_usd: { type: "number", exclusiveMinimum: 0, description: "The least cap that sends the refused request: the figure `said` names (\"Raise the cap to at least $X\"), carried from the refusal that wrote those words, so the two never differ. On a run with `limits`, `said` names the budget's raise (`raise`) in place of the cap's, and this is the cap that raise makes. Whole cents, always above `cap_usd`. Absent with `spent_usd`." },
         suggested_cap_usd: { type: "number", exclusiveMinimum: 0, description: "The raise this run is offered: `spent_usd` + `held_usd` + 10 × `needs_usd`, rounded up to a whole dollar, and always above `cap_usd`, so `PATCH /runs/{run_id}` with it as `max_cost_usd` is a raise that resumes the run. Absent with `spent_usd`." },
-        said: { type: "string", description: "The cap's refusal, in its words: what was spent, what the refused request needs at the least, and the cap that would run it. At most 2000 characters." },
+        said: { type: "string", description: "The cap's refusal, in its words: what was spent, what the refused request needs at the least, and the cap that would run it. At most 2000 characters. On a run with `limits`, the budgets the refused step draws on in place of the cap, and the raise of its general budget (`time` or `other`) that would run it, such as \"Daytona's $1.00 allowance and the $0.50 time budget are used up\" and \"Raise the time budget to at least $0.75 to continue.\"" },
+        budgets: {
+          type: "array",
+          items: { type: "object", additionalProperties: false, required: ["budget", "limit_usd", "spent_usd", "held_usd"], properties: { budget: BUDGET_NAME, limit_usd: { type: "number", minimum: 0, description: "Its figure in `limits`, its raises included." }, spent_usd: { type: ["number", "null"], minimum: 0, description: "What the run had spent of it; null when a step that drew on it has no known cost." }, held_usd: { type: ["number", "null"], minimum: 0, description: "What it held for steps still running; null as `spent_usd`." } } },
+          description: "On a run with `limits`: the budgets the refused step draws on, its provider's allowance first and its general budget last, as they stood when it was refused. Absent on a run without them.",
+          "x-agentrun-serve": "budgets/1",
+        },
+        raise: {
+          type: "object", additionalProperties: false, required: ["budget", "to_usd"],
+          properties: { budget: BUDGET_NAME, to_usd: { type: "number", exclusiveMinimum: 0, description: "The least figure for it that sends the refused step: the one `said` names, whole cents." } },
+          description: "On a run with `limits`: the budget to raise and the least it takes (`PATCH /runs/{run_id}` with `limits`), always the general budget (`time` or `other`), never an allowance. Absent on a run without them.",
+          "x-agentrun-serve": "budgets/1",
+        },
         at: { type: "string", format: "date-time", description: "When the request was refused." },
         node: { type: ["string", "null"], description: "A workflow run's: the label of the node whose step waits at the cap (a model node's request, a call node's call, a decision); null when it is not known. Absent on an agentic run.", "x-agentrun-serve": "workflowcap/1" },
       },
@@ -4366,7 +4386,13 @@ const FIELD_EXTENSIONS: Record<string, Record<string, Json>> = {
   Cost: {
     ...SO_FAR,
     ...CREDIT_FIELDS,
-    limits: { ...RUN_LIMITS, description: "The budgets `cap_usd` is split into, as the run's start named them and its newest raise its runner took left them (`allowances` always sent, `[]` for none). Absent on a run started without them. What each has used is not said here: this server enforces only `cap_usd` (`capabilities.budgets.limits` false)." },
+    limits: { ...RUN_LIMITS, description: "The budgets `cap_usd` is split into, as the run's start named them and its newest raise its runner took left them (`allowances` always sent, `[]` for none). Absent on a run started without them. What each has used is `budgets`." },
+    budgets: {
+      type: "array",
+      items: { type: "object", additionalProperties: false, required: ["budget", "limit_usd", "used_usd"], properties: { budget: BUDGET_NAME, limit_usd: { type: "number", minimum: 0, description: "Its figure in `limits`." }, used_usd: { type: ["number", "null"], minimum: 0, description: "What the run's booked steps used of it, each routed as its cap routed it: its provider's allowance first, then time for a computer's or a browser's time, else other. A hold given back is none. Null when a step that drew on it has no known cost." } } },
+      description: "Each of the run's budgets, each allowance first, then `time`, then `other`: its limit and what the run used of it. Absent on a run started without `limits`.",
+      "x-agentrun-serve": "budgets/1",
+    },
     // costunknown/1: why an ended run's cost is unknown when no charge it counts says so.
     unknown: { type: "string", enum: ["booking_unread"], description: "Set only on a run that has ended, beside a null `usd` that neither `unpriced` nor `upper_bound` explains: why its cost is unknown. `booking_unread`: its end could not read the run's booking within its bound and stored the cost unknown, and this read found no booked request to read it from. A reader that bills holds the run, as on any null. Absent whenever the booking reads: an end that stored its cost unknown while the booking is priced reads the booking's figure (and `unpriced` with `so_far_usd` beside a null for a charge of no known cost).", "x-agentrun-serve": "costunknown/1" },
     // costbasis/1: a run's tokens beside its cost.
@@ -4803,7 +4829,7 @@ const FIELD_EXTENSIONS: Record<string, Record<string, Json>> = {
   Capabilities: {
     budgets: {
       type: "object", additionalProperties: false, required: ["limits"],
-      properties: { limits: { type: "boolean", description: "Whether this server enforces each of a run's budgets (`limits` on a run create, a trigger's target and PATCH /runs/{run_id}). False: it takes, keeps, shows and raises them, and enforces only the cap they add up to, so a caller that needs each budget held sends none." } },
+      properties: { limits: { type: "boolean", description: "Whether this server enforces each of a run's budgets (`limits` on a run create, a trigger's target and PATCH /runs/{run_id}). True here: each budget holds the steps that draw on it, a step one can't hold pauses the run at it, and its pause names it." } },
       description: "What this server does with a run's budgets.",
       "x-agentrun-serve": "budgets/1",
     },

@@ -194,3 +194,38 @@ test("a priced MCP call the run's cap has no room for parks the run at its next 
   const run = await paidRun(t, 0.1, call);
   assertParked(run, 0.1, 0.5, /mcp:fake\/paid, could cost up to \$0\.50/);
 });
+
+test("a paid call refused for room while another call of its round is in flight cuts nothing: the other call runs to its end, unaborted (only a pause for a machine's time cuts the call under way: runner-time-pause-cuts-call)", async (t) => {
+  // The paid call's refusal answered: its pause has landed (paidStep pauses before it answers), while `slow` is still out.
+  let refusedNow;
+  const refusedYet = new Promise((resolve) => (refusedNow = resolve));
+  const answered = {};
+  let slowCut;
+  const script = [{ calls: [{ call: "slow" }, { call: "pay" }] }, { say: "done" }];
+  const tools = {
+    slow: { name: "slow", replaySafe: false, run: async (_args, signal) => {
+      await refusedYet;
+      slowCut = signal?.aborted ?? false;
+      answered.slow = "slow ran to its end";
+      return answered.slow;
+    } },
+    pay: { name: "pay", replaySafe: false, run: async () => {
+      try {
+        await paidRequest(parallelSearchFee(10), async () => new Response("{}", { status: 200 }));
+        answered.pay = "searched";
+      } catch (error) {
+        answered.pay = String(error?.message ?? error);
+      }
+      refusedNow();
+      return answered.pay;
+    } },
+  };
+  const specOf = (sent) => async (claim, run) => piAdapterSpec({ script, tools, hooks: quiet }, { fetch: scriptedOrigin(script, sent) })(claim, run);
+  const runCap = { capUsd: 0.0005, park: (refusal) => cap.parkOf(refusal, 0.0005), checkRaise: cap.checkRaise, followUpOf: cap.followUpOf };
+  const run = await capRun(t, { script, specOf, cap: runCap, runCap: { capUsd: () => 0.0005, modelOf: () => FREE } });
+  assert.match(answered.pay ?? "", /could cost up to \$0\.001/, `the paid call was refused for room: ${JSON.stringify(answered)}`);
+  assert.equal(slowCut, false, "the call in flight was not cut by the paid call's pause");
+  assert.equal(answered.slow, "slow ran to its end");
+  assert.equal(run.row.state, "parked", `the run parked on the refusal: ${JSON.stringify({ state: run.row.state, summary: run.row.summary })}`);
+  assert.equal((await rootEntries(run.server, "agentrun.budget")).length, 1, "with one pause");
+});
