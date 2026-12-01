@@ -5,11 +5,12 @@
 // S3 and S4 were first written in this sweep's security review; they are kept as written there, but for recorded() reading
 // the run's row (its epoch and its runner) and the hold each sweep now takes. Every planted file is inert text.
 import assert from "node:assert/strict";
-import { execFileSync } from "node:child_process";
+import { execFile, execFileSync } from "node:child_process";
 import { createHash } from "node:crypto";
 import { existsSync } from "node:fs";
 import fsPromises, { chmod, mkdir, mkdtemp, readdir, readFile, rename, rm, stat, symlink, writeFile } from "node:fs/promises";
 import { syncBuiltinESMExports } from "node:module";
+import { promisify } from "node:util";
 import { createServer } from "node:net";
 import { tmpdir } from "node:os";
 import { basename, dirname, join } from "node:path";
@@ -434,4 +435,54 @@ test("a scratch folder left read-only (0555) at its own name is set aside and re
   await sweepScratch(harnesses, 1, parents, async () => undefined, hold);
   assert.equal(existsSync(scratch), false, "the scratch went whole");
   assert.deepEqual(await readdir(join(data, "scratch-aside")), [], "nothing is left set aside");
+});
+
+// The kernel's locks SQLite takes on a lock file are the process's: closing any descriptor of the file drops them all.
+// A second call in this process on a lock file another call holds waits its turn before it opens the file to check it,
+// so another process (another runner on the data directory) is still refused the hold.
+test("a second call in this process on a lock file another call holds never lets another process have it", { timeout: 30_000 }, async (t) => {
+  const { data } = await laid(t);
+  const other = sharingSlot("run-1");
+  let letGo, taken;
+  const keeping = new Promise((resolve) => (letGo = resolve));
+  const tookIt = new Promise((resolve) => (taken = resolve));
+  const first = scratchHold(data, "run-1")(async () => {
+    taken();
+    await keeping;
+  });
+  await tookIt;
+  const second = scratchHold(data, other, 5_000)(async () => "had").catch((error) => error.name);
+  await sleep(100);
+  const holdUrl = new URL("../dist/runner/scratch-hold.js", import.meta.url).href;
+  const { stdout } = await promisify(execFile)(process.execPath, ["--input-type=module", "-e", `const { scratchHold } = await import(${JSON.stringify(holdUrl)}); process.stdout.write(await scratchHold(${JSON.stringify(data)}, "run-1", 300)(async () => "had").catch((error) => error.name));`]);
+  letGo();
+  await first;
+  assert.equal(stdout, "ScratchHeld", "another process is refused the hold while a call here holds it");
+  assert.equal(await second, "had", "the second call here has it once the first lets go");
+});
+
+// A claim's start that fails anywhere but on a later claim's hold is refused for good, in words: a link at the hold's
+// folder among them, so a parked run's resume fails rather than being tried again and staying parked.
+test("a claim's start refused the hold at a link fails as ClaimRefused", async (t) => {
+  const { top, data, harnesses } = await laid(t);
+  await mkdir(join(top, "outside"), { recursive: true });
+  await mkdir(data, { recursive: true });
+  await symlink(join(top, "outside"), join(data, "scratch-holds"));
+  const refused = await sweepAtStart(harnesses, 1, async () => undefined, scratchHold(data, "run-1")).then(() => undefined, (error) => error);
+  assert.equal(refused?.name, "ClaimRefused", `refused for good: ${refused?.stack ?? refused}`);
+  assert.match(refused.message, /is not a folder/);
+});
+
+// removeEntry keeps one descriptor open a level, to a bounded depth: a folder 3,000 deep goes under an open-file limit
+// of 128, as a runner started with a low limit would remove it.
+test("a folder 3,000 deep is removed under an open-file limit of 128", { timeout: 120_000 }, async (t) => {
+  const { top } = await laid(t);
+  const deep = join(top, "deep");
+  await mkdir(deep);
+  execFileSync("python3", ["-I", "-c", "import os,sys\nos.chdir(sys.argv[1])\nfor _ in range(3000):\n  os.mkdir('a'); os.chdir('a')\nopen('leaf','w').write('x')", deep]);
+  const specUrl = new URL("../dist/runner/cli-run-spec.js", import.meta.url).href;
+  const script = `const { removeEntry } = await import(${JSON.stringify(specUrl)}); await removeEntry(${JSON.stringify(top)}, "deep").then(() => process.stdout.write("removed"), (error) => process.stdout.write(String(error.code ?? error.message)));`;
+  const { stdout } = await promisify(execFile)("sh", ["-c", 'ulimit -n 128 && exec "$0" --input-type=module -e "$1"', process.execPath, script], { maxBuffer: 1 << 20 });
+  assert.equal(stdout, "removed");
+  assert.equal(existsSync(deep), false, "the folder is gone");
 });

@@ -70,7 +70,7 @@ import { atRunEnd } from "../learning-work.js";
 import { claimMetering, mcpWhereHeld } from "./mcp-run.js";
 import { claimPlaneBrowsers } from "./plane-browser.js";
 import { held as runnerSeam, heldSignInReads } from "./held.js";
-import { type ScratchHold, ScratchHeld, scratchHold } from "./scratch-hold.js";
+import { type ScratchHold, scratchHold } from "./scratch-hold.js";
 import { DECISION_PROVIDER_KEYS, TOOL_PLANE_ENV } from "../tool-plane.js";
 import { decisionProvidersIn } from "../decisions.js";
 import { resolveHarness } from "./adapters/index.js";
@@ -272,6 +272,17 @@ async function openFolder(at: string): Promise<FileHandle> {
  *  left goes with what is in it. An entry that cannot be removed never keeps the others: each is tried, and what failed
  *  is thrown after. */
 export async function removeEntry(parent: string, name: string): Promise<void> {
+  return removeAt(parent, name, undefined, 0);
+}
+
+/** How deep removeEntry goes below the folder it was asked to remove, each level one open descriptor, before it moves a
+ *  folder up to that top folder to remove it from there: a folder of any depth costs at most this many at once. */
+const REMOVE_DEPTH = 64;
+
+/** removeEntry at `depth` below `top`, the top folder's handle path (undefined at the top itself). A folder at
+ *  REMOVE_DEPTH, once opened and made its owner's through its handle, is moved up into `top` (one rename: a link put at
+ *  its name since is moved itself, never followed), and the top folder is read again until a pass moves nothing up. */
+async function removeAt(parent: string, name: string, top: string | undefined, depth: number): Promise<void> {
   const at = join(parent, name);
   let held: FileHandle;
   try {
@@ -282,12 +293,23 @@ export async function removeEntry(parent: string, name: string): Promise<void> {
     if (code === "ENOTDIR" || code === "ELOOP") return unlink(at).catch(unlessGone);
     throw error;
   }
-  const failures: unknown[] = [];
+  let failures: unknown[] = [];
   try {
     const { mode } = await held.stat();
     if ((mode & 0o700) !== 0o700) await held.chmod((mode & 0o7777) | 0o700);
+    if (top !== undefined && depth >= REMOVE_DEPTH) {
+      await rename(at, join(top, `.deep-${randomBytes(6).toString("hex")}`));
+      return;
+    }
     const self = LINUX ? `/proc/self/fd/${held.fd}` : at;
-    for (const inner of await readdir(self)) await removeEntry(self, inner).catch((error: unknown) => { failures.push(error); });
+    // Below the top, one pass. At the top, passes until one moves nothing up: what a pass moved up is removed by the
+    // next, and the failures thrown are the last pass's alone.
+    for (;;) {
+      const names = await readdir(self);
+      failures = [];
+      for (const inner of names) await removeAt(self, inner, top ?? self, depth + 1).catch((error: unknown) => { failures.push(error); });
+      if (top !== undefined || names.length === 0 || failures.length >= names.length) break;
+    }
   } finally {
     await held.close();
   }
@@ -369,17 +391,19 @@ export async function sweepAside(dataDir: string, graceMs: number = SCRATCH_ASID
 /** A claim's start, before its harness does, under the scratch's `hold`: the run's whole scratch folder set aside in one
  *  rename (setAside: what any earlier claim, its CLI or any writer left, a folder already named for this claim's epoch
  *  among it), then this claim's own folder (`<harnesses>/<epoch>`, 0700) laid; the folder set aside is removed once the
- *  hold is let go, so the hold lasts one rename whatever the scratch holds. A claim the store records above this one that holds the scratch
- *  (laterClaimHolds) keeps it all, and this claim is refused: it is superseded. A hold not had within its wait, or
- *  something that could not be removed, refuses the claim for good (ClaimRefused: the run fails in these words, never
- *  tried again unseen): a harness never starts on what an earlier claim left. */
+ *  hold is let go, so the hold lasts one rename whatever the scratch holds. A claim the store records above this one
+ *  that holds the scratch (laterClaimHolds) keeps it all, and this claim is refused: it is superseded. Anything else
+ *  that fails (a hold not had within its wait or refused at a link, the scratch not set aside, this claim's folder not
+ *  laid, what was set aside not removed) refuses the claim for good (ClaimRefused: the run fails in these words, never
+ *  tried again unseen, a parked run's resume included): a harness never starts on what an earlier claim left. */
 export async function sweepAtStart(harnesses: string, epoch: number, recorded: Recorded, hold: ScratchHold): Promise<void> {
   const refused = (error: unknown): never => {
     throw new ClaimRefused(`the run's scratch folder could not be swept before its harness started: ${(error as Error)?.message ?? String(error)}`, { cause: error });
   };
   let aside: string | undefined;
+  const superseded = new Error("a later claim of the run holds its scratch folder");
   await hold(async () => {
-    if (await laterClaimHolds(harnesses, epoch, recorded)) throw new Error("a later claim of the run holds its scratch folder");
+    if (await laterClaimHolds(harnesses, epoch, recorded)) throw superseded;
     aside = await setAside(harnesses, epoch).catch(refused);
     // Made again if a parent went as it was made (another run's sweep removing the then empty agent folder).
     for (let tries = 1; ; tries += 1) {
@@ -390,7 +414,7 @@ export async function sweepAtStart(harnesses: string, epoch: number, recorded: R
         if (errno(error) !== "ENOENT" || tries === 3) throw error;
       }
     }
-  }).catch((error: unknown) => (error instanceof ScratchHeld ? refused(error) : Promise.reject(error)));
+  }).catch((error: unknown) => (error === superseded || error instanceof ClaimRefused ? Promise.reject(error) : refused(error)));
   // Outside the hold: the folder set aside is no claim's, and nothing else reaches it by name.
   await removeAside(harnesses, aside).catch(refused);
 }

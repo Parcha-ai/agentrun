@@ -39,15 +39,42 @@ export const scratchHolds = (data: string): string => join(data, "scratch-holds"
 export function scratchHold(data: string, runId: string, waitMs: number = SCRATCH_HOLD_WAIT_MS): ScratchHold {
   const folder = scratchHolds(data);
   const file = join(folder, `${createHash("sha256").update(runId).digest("hex").slice(0, 2)}.lock`);
-  return async (body) => {
-    await laid(folder, file);
-    const held = await take(file, waitMs, runId);
-    try {
-      return await body();
-    } finally {
-      held.close();
-    }
-  };
+  return (body) =>
+    inTurn(file, waitMs, runId, async (left) => {
+      await laid(folder, file);
+      const held = await take(file, left, runId, waitMs);
+      try {
+        return await body();
+      } finally {
+        held.close();
+      }
+    });
+}
+
+/** Each lock file's last turn in this process. */
+const turns = new Map<string, Promise<void>>();
+
+/** `body` run once every earlier call in this process on lock `file` has settled, within `waitMs` (ScratchHeld past it),
+ *  with what is left of the wait. One process's calls on a file take turns, because the kernel's locks SQLite takes are
+ *  the process's, not a descriptor's: closing any descriptor of the file (laid's check of it) drops every lock this
+ *  process holds on it, so laid never runs while another call here holds the file. */
+async function inTurn<T>(file: string, waitMs: number, runId: string, body: (left: number) => Promise<T>): Promise<T> {
+  const started = Date.now();
+  const before = turns.get(file) ?? Promise.resolve();
+  let done!: () => void;
+  const mine = before.then(() => new Promise<void>((resolve) => (done = resolve)));
+  turns.set(file, mine);
+  const stop = new AbortController();
+  const ours = await Promise.race([before.then(() => true), sleep(waitMs, false, { signal: stop.signal }).catch(() => false)]);
+  stop.abort();
+  try {
+    if (!ours) throw new ScratchHeld(`run ${runId}: its scratch folder stayed held by another claim or sweep for ${waitMs} ms`);
+    return await body(Math.max(0, waitMs - (Date.now() - started)));
+  } finally {
+    void mine.then(() => (turns.get(file) === mine ? turns.delete(file) : undefined));
+    // Let the next call have its turn once this one's has come (at once when this one gave up waiting for it).
+    void before.then(() => done());
+  }
 }
 
 /** The holds' folder (0700) and the lock `file` in it (0600), each made if missing and refused when it is a link or not
@@ -72,8 +99,9 @@ async function laid(folder: string, file: string): Promise<void> {
 }
 
 /** The lock on `file`, taken: tried at once, then again after a pause that doubles up to 200 ms, until `waitMs` has
- *  passed. Never a busy wait inside SQLite: a refused try costs the event loop nothing while it pauses. */
-async function take(file: string, waitMs: number, runId: string): Promise<DatabaseSync> {
+ *  passed (`saidMs`: the whole wait, in the words of a refusal). Never a busy wait inside SQLite: a refused try costs
+ *  the event loop nothing while it pauses. */
+async function take(file: string, waitMs: number, runId: string, saidMs: number = waitMs): Promise<DatabaseSync> {
   const until = Date.now() + waitMs;
   for (let pause = 5; ; pause = Math.min(pause * 2, 200)) {
     const db = new DatabaseSync(file, { timeout: 0 });
@@ -86,7 +114,7 @@ async function take(file: string, waitMs: number, runId: string): Promise<Databa
     } catch (error) {
       db.close();
       if (!sqliteBusy(error)) throw error;
-      if (Date.now() >= until) throw new ScratchHeld(`run ${runId}: its scratch folder stayed held by another claim or sweep for ${waitMs} ms`, { cause: error });
+      if (Date.now() >= until) throw new ScratchHeld(`run ${runId}: its scratch folder stayed held by another claim or sweep for ${saidMs} ms`, { cause: error });
     }
     await sleep(pause);
   }
