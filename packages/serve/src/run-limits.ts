@@ -105,6 +105,7 @@ export function limitsIssues(body: { readonly limits?: unknown; readonly max_cos
   const limits = runLimitsOf(body.limits)!;
   const sum = limitsSumUsd(limits);
   if (!(sum > 0)) return [{ field: at, reason: "invalid", message: `${at} adds up to $0: a run's budgets add up to its cap, above 0` }];
+  if (!Number.isFinite(sum)) return [beyondIssue(at)];
   const cap = body.max_cost_usd;
   // A cap that is no cap is refused at its own field, never here as well.
   if (typeof cap === "number" && cap > 0 && Number.isFinite(cap) && Math.abs(cap - sum) > CAP_TOLERANCE) {
@@ -112,6 +113,9 @@ export function limitsIssues(body: { readonly limits?: unknown; readonly max_cos
   }
   return [];
 }
+
+/** The issue of budgets each finite whose sum is not: kept, that cap would read back as none. */
+const beyondIssue = (at: string): InputIssue => ({ field: at, reason: "invalid", message: `${at} adds up to more than a number holds: a run's budgets add up to its cap, a finite number of dollars`, fix: "Send smaller figures." });
 
 /** The cap a run body names: its `max_cost_usd`, else what its `limits` add up to, else none (the caller's default). */
 export function capOfBody(body: { readonly limits?: unknown; readonly max_cost_usd?: unknown }): number | undefined {
@@ -147,6 +151,7 @@ export function raisedLimits(from: RunLimits, body: { readonly limits?: unknown;
   if (issues.length) return { issues };
   const limits: RunLimits = { timeUsd, otherUsd, allowances };
   const capUsd = limitsSumUsd(limits);
+  if (!Number.isFinite(capUsd)) return { issues: [beyondIssue("limits")] };
   const cap = body.max_cost_usd;
   if (cap !== undefined && !(typeof cap === "number" && Math.abs(cap - capUsd) <= CAP_TOLERANCE)) {
     return { issues: [{ field: "max_cost_usd", reason: "invalid", message: `The raised budgets add up to ${money(capUsd)}, and max_cost_usd is ${typeof cap === "number" ? money(cap) : "not a number"}: a run's cap is what its budgets add up to.`, fix: `Send max_cost_usd ${capUsd}, or leave it out.` }] };
@@ -157,8 +162,24 @@ export function raisedLimits(from: RunLimits, body: { readonly limits?: unknown;
 /** The budgets a run stands under now: those of its newest raise its runner took (a raise row's `limits`), else its
  *  launch's; none for a run launched without them. Read beside capNowOf (runner/journal-kinds.ts), which reads the cap the
  *  same raise set. */
-export function limitsNowOf(launched: RunLimits | undefined, commands: readonly { readonly kind: string; readonly body: unknown; readonly takenAt: number | null; readonly refused?: string | null }[]): RunLimits | undefined {
+export function limitsNowOf(launched: RunLimits | undefined, commands: readonly RaiseRow[]): RunLimits | undefined {
+  return newestRaised(launched, commands, true);
+}
+
+/** The budgets a raise starts from (raisedLimits' `from`): those of the newest raise written, taken or not, else
+ *  `launched`, the run's own now. A raise its runner has not taken yet is still the run's next budgets, so the raise after
+ *  it builds on it, never on what it raised from; a refused raise is none. */
+export function limitsAfterRaisesOf(launched: RunLimits, commands: readonly RaiseRow[]): RunLimits {
+  return newestRaised(launched, commands, false)!;
+}
+
+/** A command row as the raise reads read it. */
+type RaiseRow = { readonly kind: string; readonly body: unknown; readonly takenAt: number | null; readonly refused?: string | null };
+
+/** The budgets of the newest raise among `commands` (only those taken, with `taken`) that was not refused, else
+ *  `launched`. */
+function newestRaised(launched: RunLimits | undefined, commands: readonly RaiseRow[], taken: boolean): RunLimits | undefined {
   if (launched === undefined) return undefined;
-  const raised = commands.findLast((command) => command.kind === "raise" && command.takenAt !== null && !command.refused && runLimitsOf((command.body as { limits?: unknown } | null)?.limits) !== undefined);
+  const raised = commands.findLast((command) => command.kind === "raise" && (!taken || command.takenAt !== null) && !command.refused && runLimitsOf((command.body as { limits?: unknown } | null)?.limits) !== undefined);
   return raised ? runLimitsOf((raised.body as { limits: unknown }).limits) : launched;
 }

@@ -19,7 +19,7 @@ import type { Revision } from "./agent-rows.js";
 import type { MessageOrigin } from "./timeline/index.js";
 import { type AgentEntry, type ExternalRef, externalKey, getAgent, ownedElsewhere } from "./agents-store.js";
 import { CAP_TOLERANCE, money } from "./cap.js";
-import { capOfBody, type KnownProviders, limitsBody, raisedLimits, runLimitsOf, type RunLimits } from "./run-limits.js";
+import { capOfBody, type KnownProviders, limitsAfterRaisesOf, limitsBody, raisedLimits, runLimitsOf, type RunLimits } from "./run-limits.js";
 import { heldRefused, holdOf } from "./computer-held.js";
 import { computerOfPlace, settingOfDefinition } from "./computer-setting.js";
 import { ApiError, type InputIssue, invalid, unsupported } from "./errors.js";
@@ -40,7 +40,7 @@ import { keyTargetOf, type ModelKeyTarget, modelKeyRequired, serverKeyMissing } 
 import { type ApprovalDecision, raiseFollowUpId, type RunMoment } from "./run-view.js";
 import { sendCommand } from "./runner/commands.js";
 import { refuseLearnWhileEarlierRunner, refuseWhileNoRunner } from "./runner/presence.js";
-import { RevisionMoved, AgentDeleting, AgentPurged, AgentArchived, AnswerTaken, ExternalBodyConflict, FiringMoved, type LaunchSealed, type NewRevision, type RevisionRow, RunFinal, type RunOrigin, type RunRow, type Store, StoreConstraint, StoreLaunchMissing } from "./store/index.js";
+import { RevisionMoved, AgentDeleting, AgentPurged, AgentArchived, AnswerTaken, CommandRaced, ExternalBodyConflict, FiringMoved, type LaunchSealed, type NewRevision, type RevisionRow, RunFinal, type RunOrigin, type RunRow, type Store, StoreConstraint, StoreLaunchMissing } from "./store/index.js";
 import { canonical } from "./store/agent-body.js";
 import { sourceSyncOf } from "./source-sync/types.js";
 import { toolingOf } from "./tools.js";
@@ -303,8 +303,9 @@ async function raiseRows(store: RunsStore, runId: string): Promise<{ capUsd: num
 /** Raises the cap of an agentic or workflow run that names one, to `cap`: above its own (by more than CAP_TOLERANCE), or the
  *  same as its newest raise (a retry, which changes nothing). A raise command row the run's runner reads: it resumes a run
  *  paused at its cap and sends its continuation, or (for a run working now) holds the raised cap from the run's next
- *  step. The answer reports whether the run resumed; the runner owns the resume itself. */
-export async function raiseCap(store: RunsStore, moment: RunMoment, cap: number, limits?: RunLimits): Promise<{ resumed: boolean; messageId?: string; note?: string }> {
+ *  step. The answer reports whether the run resumed; the runner owns the resume itself. `after`: the id of the newest raise
+ *  row `limits` were built on (0: none), the row written only while it is still the newest (CommandRaced). */
+export async function raiseCap(store: RunsStore, moment: RunMoment, cap: number, limits?: RunLimits, after?: number): Promise<{ resumed: boolean; messageId?: string; note?: string }> {
   if (moment.importedSource !== undefined) throw importedRefusal(moment);
   if (moment.cancelled || moment.terminal) throw finished(moment);
   const from = moment.maxCostUsd;
@@ -331,7 +332,7 @@ export async function raiseCap(store: RunsStore, moment: RunMoment, cap: number,
   }
   if (!(cap > from + CAP_TOLERANCE)) throw invalid([limits ? { field: "limits", reason: "invalid", message: `A raise raises a budget: the run's budgets add up to ${money(from)}, and these to no more.`, fix: "Send a higher figure for at least one budget." } : { field: "max_cost_usd", reason: "invalid", message: `A cap is only raised: name more than the run's ${money(from)}.` }]);
   try {
-    await sendCommand(store, moment.id, { kind: "raise", body: { capUsd: cap, ...(limits ? { limits: limitsBody(limits) } : {}) } });
+    await sendCommand(store, moment.id, { kind: "raise", body: { capUsd: cap, ...(limits ? { limits: limitsBody(limits) } : {}) } }, after === undefined ? undefined : { after: { kind: "raise", id: after } });
   } catch (error) {
     // A run a person stopped reads waiting on its next message (its moment is not terminal), but its row takes no command
     // until a message reopens it: refused in words, nothing written. (Main took the raise and held it for the run's next
@@ -346,16 +347,31 @@ export async function raiseCap(store: RunsStore, moment: RunMoment, cap: number,
   return { resumed: false, ...(moment.live ? { note: `The ${money(cap)} cap holds from the run's next step; a step already under way keeps the ${money(from)} cap it was admitted at.` } : {}) };
 }
 
+/** How many times a raise of budgets is built and written when other raises of the run keep landing between its read and
+ *  its write (CommandRaced): each try reads the newest again. */
+const RAISE_TRIES = 3;
+
 /** Raises the budgets of a run started with them (PATCH /runs/{run_id} `limits`, raisedLimits): each figure only rises,
- *  and the cap rises to their new sum, as raiseCap raises it, the budgets on its raise row. A run started without budgets
- *  gains none. `known`: the providers an allowance may name. */
+ *  and the cap rises to their new sum, as raiseCap raises it, the budgets on its raise row. Built on the newest raise
+ *  written, taken or not (limitsAfterRaisesOf), and written only while that raise is still the newest, so a raise its
+ *  runner has not taken yet, or one written at the same moment, is never lost. A run started without budgets gains none.
+ *  `known`: the providers an allowance may name. */
 export async function raiseBudgets(store: RunsStore, moment: RunMoment, body: { readonly limits?: unknown; readonly max_cost_usd?: unknown }, known: KnownProviders): Promise<{ resumed: boolean; messageId?: string; note?: string; capUsd: number; limits: RunLimits }> {
   if (moment.importedSource !== undefined) throw importedRefusal(moment);
   if (moment.cancelled || moment.terminal) throw finished(moment);
   if (moment.limits === undefined) throw invalid([{ field: "limits", reason: "not_allowed", message: "This run was started without budgets: a raise names none.", fix: moment.maxCostUsd === undefined ? "Remove limits." : "Send max_cost_usd alone, the cap to raise." }]);
-  const raised = raisedLimits(moment.limits, body, known);
-  if ("issues" in raised) throw invalid(raised.issues);
-  return { ...(await raiseCap(store, moment, raised.capUsd, raised.limits)), capUsd: raised.capUsd, limits: raised.limits };
+  for (let tries = 1; ; tries++) {
+    const commands = await store.commands(moment.id, 0);
+    const newest = commands.findLast((command) => command.kind === "raise")?.id ?? 0;
+    const raised = raisedLimits(limitsAfterRaisesOf(moment.limits, commands), body, known);
+    if ("issues" in raised) throw invalid(raised.issues);
+    try {
+      return { ...(await raiseCap(store, moment, raised.capUsd, raised.limits, newest)), capUsd: raised.capUsd, limits: raised.limits };
+    } catch (error) {
+      if (!(error instanceof CommandRaced)) throw error;
+      if (tries >= RAISE_TRIES) throw new ApiError("precondition_failed", "Other raises of this run kept landing while this one was written, so it was not: read the run's limits and send it again.");
+    }
+  }
 }
 
 /** The refusal for a tool call already answered, in the old runs.ts words, by how it was answered; a withdrawal by a run
