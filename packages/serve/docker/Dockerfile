@@ -98,11 +98,13 @@ RUN npm install --global --ignore-scripts --no-audit --no-fund "pnpm@$(node -p "
 # matches its seal, looked at again at every claim (AGENTRUN_BAKED_HARNESSES, below), and a run loads it from here, never
 # through that link; one here that no longer matches is refused, never replaced from npm. An API-only server fetches no
 # harness at run time: one this image lacks fails on first use, and OpenCode, which installs its plugin from npm each time
-# it starts, is off there.
+# it starts, is off there. Each harness's programs (Codex and the programs it starts, the Claude CLI) are left 0711, so a
+# process the server's user starts from one is not dumpable; the seal holds their sha256, mode and size, which the server
+# checks without reading them. Nothing after the seal adds read back: only group and other write come off.
 ARG AGENTRUN_BAKE_HARNESSES=""
 RUN install -d -m 0755 /opt/harnesses \
  && if [ -n "$AGENTRUN_BAKE_HARNESSES" ]; then node packages/serve/scripts/bake-harnesses.mjs /opt/harnesses "$AGENTRUN_BAKE_HARNESSES"; fi \
- && chmod -R a+rX,go-w /opt/harnesses
+ && chmod -R go-w /opt/harnesses
 
 # adb (Android platform-tools), which the phone provider drives its phone with from this machine: r35.0.2, its zip
 # pinned by sha256. Google builds platform-tools for x86-64 Linux alone, so the arm64 image carries no adb, and the
@@ -210,6 +212,11 @@ RUN v="$(git --version | cut -d' ' -f3)" && dpkg --compare-versions "$v" ge 2.40
  || { echo "git $v is older than 2.40" >&2; exit 1; }
 COPY --from=build --chown=root:root /src /opt/agentrun
 COPY --from=build --chown=root:root /opt/harnesses /opt/harnesses
+# The one root the server takes the image's installs from (sealedExecOnly, harness-install.ts bakedLook): written here, as
+# root, read-only, never from the environment or a run's input.
+RUN install -d -o root -g root -m 0755 /etc/agentrun \
+ && printf '/opt/harnesses\n' > /etc/agentrun/baked-harnesses \
+ && chown root:root /etc/agentrun/baked-harnesses && chmod 0444 /etc/agentrun/baked-harnesses
 # The run helper (packages/serve/runas): root:node 0750, so only the server's user starts it, with the file capabilities
 # it switches to a slot's uid by (setuid, setgid), empties the run's bounding set with (setpcap) and gives a run's folders
 # to its slot and back with (chown, kept alone while it does), each set here in the

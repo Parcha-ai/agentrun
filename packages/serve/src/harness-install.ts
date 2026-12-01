@@ -27,11 +27,12 @@
 import { spawn } from "node:child_process";
 import { createHash, randomUUID } from "node:crypto";
 import { type BigIntStats, createReadStream, existsSync, lstatSync, readdirSync, readFileSync, readlinkSync, realpathSync, statSync } from "node:fs";
-import { chmod, copyFile, link, lstat, mkdir, mkdtemp, readdir, readFile, readlink, realpath, rename, rm, symlink, writeFile } from "node:fs/promises";
+import { chmod, copyFile, link, lstat, mkdir, mkdtemp, open, readdir, readFile, readlink, realpath, rename, rm, symlink, writeFile } from "node:fs/promises";
 import { hostname } from "node:os";
 import { basename, dirname, isAbsolute, join, resolve, sep } from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import { facts as claudeFacts } from "@parcha/agentrun-harness-claude/facts";
+import { BAKED_ROOT_FILE, bakedRoot, type SealedExecOnly, sealedExecOnly } from "@parcha/agentrun-kernel/host";
 import { facts as codexFacts } from "@parcha/agentrun-harness-codex/facts";
 import { API_ONLY_ENV, switchFrom } from "./env-switch.js";
 import { withoutSecrets } from "./secrets.js";
@@ -47,8 +48,17 @@ export const INSTALL_TIMEOUT_MS = 10 * 60_000;
 export type HarnessPins = { version: string; platform: string; target?: string };
 
 /** One harness that installs on first use: its name for people, the package an install names (at its pin), the lock
- *  AgentRun ships for it, and what an install in a directory lacks of a whole one (undefined when it is whole). */
-export type HarnessInstallEntry = { id: string; label: string; package: string; lock: string; lacking(dir: string, pins: HarnessPins): string | undefined };
+ *  AgentRun ships for it, what an install in a directory lacks of a whole one (undefined when it is whole), and the
+ *  executables in it that an image's build leaves exec-only (execOnly: each path inside the install, with "/", that is
+ *  there; sealBake makes each root's 0711 and seals it). */
+export type HarnessInstallEntry = {
+  id: string;
+  label: string;
+  package: string;
+  lock: string;
+  lacking(dir: string, pins: HarnessPins): string | undefined;
+  execOnly?(dir: string, pins: HarnessPins): string[];
+};
 
 /** The data's harnesses directory, and the one a harness installs into. */
 export const harnessesOf = (data: string): string => join(data, HARNESSES_DIR);
@@ -95,6 +105,15 @@ export function inTree(dir: string, specifier: string): string | undefined {
     return undefined;
   }
 }
+
+/** Whether `path` is a file itself (no link). */
+const isFileAt = (path: string): boolean => {
+  try {
+    return lstatSync(path).isFile();
+  } catch {
+    return false;
+  }
+};
 
 /** Whether `path` is a file (a link to one counts). */
 const statFile = (path: string): boolean => {
@@ -197,6 +216,18 @@ const CLAUDE: HarnessInstallEntry = {
   lock: fileURLToPath(new URL("../harnesses/claude-agent/package-lock.json", import.meta.url)),
   // The SDK at the pin and its entry, this platform's CLI, and the MCP library (its server and its types).
   lacking: (dir, { version, platform }) => (!installedSdk(dir, version) ? `${CLAUDE_SDK}@${version}` : !claudeCliIn(dir, platform) ? `its CLI for ${platform}` : MCP_PARTS.find((part) => !inTree(dir, part))),
+  // The CLI of each platform package the install holds (npm lays every libc variant of this platform it can).
+  execOnly: (dir) => {
+    const scope = join(dir, "node_modules", "@anthropic-ai");
+    let names: string[];
+    try {
+      names = readdirSync(scope);
+    } catch {
+      return [];
+    }
+    const cli = process.platform === "win32" ? "claude.exe" : "claude";
+    return names.filter((name) => name.startsWith("claude-agent-sdk-") && isFileAt(join(scope, name, cli))).map((name) => `node_modules/@anthropic-ai/${name}/${cli}`);
+  },
 };
 
 /** What claude-agent's adapter takes from an install (its `sdk`, `sdkVersion`, `cliPath` and `mcp`). */
@@ -236,7 +267,16 @@ const CODEX: HarnessInstallEntry = {
   lock: fileURLToPath(new URL("../harnesses/codex/package-lock.json", import.meta.url)),
   // The launcher at the pin, and this platform's package at the pin with its binary.
   lacking: (dir, pins) => (versionIn(dir, CODEX_PACKAGE) !== pins.version ? `${CODEX_PACKAGE}@${pins.version}` : !codexBinaryIn(dir, pins) ? `its binary for ${pins.platform}` : undefined),
+  // Codex, and every program it starts from its platform package: its code-mode and voice hosts, its sandbox and its rg.
+  execOnly: (dir, { platform, target }) => {
+    if (!target) return [];
+    const home = `node_modules/${codexPlatform(platform)}/vendor/${target}`;
+    return CODEX_EXEC_ONLY.map((rel) => `${home}/${rel}`).filter((rel) => isFileAt(join(dir, ...rel.split("/"))));
+  },
 };
+
+/** The programs in Codex's platform package (under vendor/<target>) that an image leaves exec-only. */
+const CODEX_EXEC_ONLY = ["bin/codex", "bin/codex-code-mode-host", "codex-resources/voice/bin/codex-voice-host", "codex-resources/bwrap", "codex-path/rg"] as const;
 
 /** The Codex binary an install in `dir` holds, with its platform package's version, as the Codex adapter takes it
  *  (its `binary`): undefined when that package is not this platform's at the pin, or has no binary of its own. */
@@ -343,7 +383,15 @@ async function fileSha256(path: string, st: BigIntStats): Promise<string> {
   const known = fileDigests.get(path);
   if (known?.key === key) return known.sha256;
   const hash = createHash("sha256");
-  for await (const chunk of createReadStream(path)) hash.update(chunk as Buffer);
+  try {
+    for await (const chunk of createReadStream(path)) hash.update(chunk as Buffer);
+  } catch (error) {
+    // An image's exec-only program (0711, root's): its sha256 as the build sealed it, only where it still holds to that
+    // seal unread (sealedExecOnly). Anything else this server's user can't read is no digest.
+    const sealed = sealedExecOnly(path, error);
+    if (!sealed) throw error;
+    return sealed.sha256;
+  }
   const sha256 = hash.digest("hex");
   const after = await lstat(path, { bigint: true }).catch(() => undefined);
   if (after && statKey(after) === key) fileDigests.set(path, { key, sha256 });
@@ -353,7 +401,9 @@ async function fileSha256(path: string, st: BigIntStats): Promise<string> {
 /** The digest of everything under `at` when all of it is held alone, else undefined: each entry root's or this user's
  *  (heldBy), no file or folder writable by group or others, nothing but files, folders and links, and every link
  *  resolving inside `at` (npm's own bin links do). The digest is over each entry's path, kind and bytes (a link's target
- *  as written), in one order, never its mode or owner (an image's build sets those after the seal). */
+ *  as written), in one order, never its mode or owner (an image's build sets those after the seal). A file this user
+ *  can't read counts by the sha256 its install's seal names only when it is an image's exec-only program that still holds
+ *  to that seal (sealedExecOnly); else there is no digest. */
 async function heldTreeDigest(at: string): Promise<string | undefined> {
   let top: string;
   try {
@@ -416,10 +466,60 @@ async function heldTreeDigest(at: string): Promise<string | undefined> {
   return createHash("sha256").update(lines.join("\n")).digest("hex");
 }
 
-/** The seal an image's build writes beside each install it lays (sealBake): the digest of its tree and the sha256 of the
- *  lock it was laid from. A file in the image's root, beside `<harness>@<version>-<platform>`. */
+/** The seal an image's build writes beside each install it lays (sealBake): the digest of its tree, the sha256 of the
+ *  lock it was laid from, and each exec-only program's sha256, mode and size, by its path inside the install (what
+ *  sealedExecOnly holds such a file to, unread). A file in the image's root, beside `<harness>@<version>-<platform>`. */
 export const bakedSealOf = (at: string): string => `${at}.seal.json`;
-type BakeSeal = { tree: string; lock: string };
+type BakeSeal = { tree: string; lock: string; execOnly?: Record<string, SealedExecOnly> };
+
+/** An ELF file's first four bytes. */
+const ELF_MAGIC = Buffer.from([0x7f, 0x45, 0x4c, 0x46]);
+/** A shared library's name (`libfoo.so`, `libfoo.so.1.2`): loaded by a program, never run, so left readable. */
+const SHARED_OBJECT = /\.so(\.\d+)*$/;
+
+/** The first program under `at` (an ELF file anyone may run, not a shared library) that is not in `set`, by its path
+ *  inside `at`; undefined when there is none. */
+async function strayProgram(at: string, set: ReadonlySet<string>): Promise<string | undefined> {
+  const walk = async (path: string, rel: string): Promise<string | undefined> => {
+    const st = await lstat(path);
+    if (st.isDirectory()) {
+      for (const name of (await readdir(path)).sort()) {
+        const found = await walk(join(path, name), rel === "" ? name : `${rel}/${name}`);
+        if (found) return found;
+      }
+      return undefined;
+    }
+    if (!st.isFile() || (st.mode & 0o111) === 0 || set.has(rel) || SHARED_OBJECT.test(rel)) return undefined;
+    const handle = await open(path, "r");
+    try {
+      const head = Buffer.alloc(4);
+      const { bytesRead } = await handle.read(head, 0, 4, 0);
+      return bytesRead === 4 && head.equals(ELF_MAGIC) ? rel : undefined;
+    } finally {
+      await handle.close();
+    }
+  };
+  return walk(at, "");
+}
+
+/** Makes each of `entry`'s exec-only programs in the install at `at` (entry.execOnly) mode 0711 and says what the seal
+ *  holds it to: its sha256 (read here, by the build's user), mode and size. Throws when the install holds a program
+ *  outside that set, so a harness that grows one fails the build until its set names it. */
+async function sealExecOnly(entry: HarnessInstallEntry, at: string, pins: HarnessPins): Promise<Record<string, SealedExecOnly>> {
+  const set = new Set(entry.execOnly?.(at, pins) ?? []);
+  const stray = await strayProgram(at, set);
+  if (stray) throw new Error(`the install of ${entry.id} at ${at} holds a program its exec-only set does not name: ${stray}`);
+  const sealed: Record<string, SealedExecOnly> = {};
+  for (const rel of [...set].sort()) {
+    const path = join(at, ...rel.split("/"));
+    await chmod(path, 0o711);
+    const sha256 = await sha256Of(path);
+    const st = await lstat(path);
+    if (!st.isFile() || (st.mode & 0o7777) !== 0o711) throw new Error(`the install of ${entry.id} at ${at} could not make ${rel} exec-only`);
+    sealed[rel] = { sha256, mode: st.mode & 0o7777, size: st.size };
+  }
+  return sealed;
+}
 
 const sha256Of = async (path: string): Promise<string> => createHash("sha256").update(await readFile(path)).digest("hex");
 
@@ -454,17 +554,18 @@ async function treeAgainstLock(at: string): Promise<string | undefined> {
 }
 
 /** Seals the install npmInstall laid at `at` for an image (scripts/bake-harnesses.mjs): checked whole and held alone, its
- *  packages the lock's, at its versions, the lock the one `lock` is (entry.lock: the one serve ships), then the seal
- *  written beside it. A first use links only an install whose tree and lock still match its seal (bakedInstall). */
+ *  packages the lock's, at its versions, the lock the one `lock` is (entry.lock: the one serve ships), its programs made
+ *  exec-only (sealExecOnly), then the seal written beside it. A first use links only an install whose tree and lock still match its seal (bakedInstall). */
 export async function sealBake(entry: HarnessInstallEntry, at: string, pins: HarnessPins, lock: string = entry.lock): Promise<void> {
   const missing = entry.lacking(at, pins);
   if (missing) throw new Error(`the install of ${entry.id} at ${at} lacks ${missing}`);
   if (!(await readFile(join(at, "package-lock.json")).then(async (laid) => laid.equals(await readFile(lock)), () => false))) throw new Error(`the install of ${entry.id} at ${at} was not laid from ${lock}`);
   const off = await treeAgainstLock(at);
   if (off) throw new Error(`the install of ${entry.id} at ${at} is not its lock's: ${off}`);
+  const execOnly = await sealExecOnly(entry, at, pins);
   const tree = await heldTreeDigest(at);
   if (tree === undefined) throw new Error(`the install of ${entry.id} at ${at} is not held alone (someone other than root or this user can write to it, or it holds a link out of it)`);
-  const seal: BakeSeal = { tree, lock: await sha256Of(lock) };
+  const seal: BakeSeal = { tree, lock: await sha256Of(lock), execOnly };
   await rm(bakedSealOf(at), { force: true });
   await writeFile(bakedSealOf(at), `${JSON.stringify(seal)}\n`, { mode: 0o444, flag: "wx" });
 }
@@ -477,11 +578,28 @@ async function readSeal(path: string): Promise<BakeSeal | undefined> {
   return typeof seal?.tree === "string" && typeof seal.lock === "string" ? { tree: seal.tree, lock: seal.lock } : undefined;
 }
 
+/** Where the image keeps its installs: the one root its build wrote into BAKED_ROOT_FILE (root's alone, bakedRoot), when
+ *  that file is there, whatever the environment says; why not, when that file is there and does not hold; else
+ *  BAKED_HARNESSES_ENV (an image built before that file, whose programs are readable). */
+function bakedRootOf(env: NodeJS.ProcessEnv): { root: string } | { why: string } | undefined {
+  try {
+    lstatSync(BAKED_ROOT_FILE);
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code !== "ENOENT") return { why: "the image's file naming its root can't be read" };
+    const root = env[BAKED_HARNESSES_ENV];
+    return root ? { root } : undefined;
+  }
+  const baked = bakedRoot();
+  return baked ? { root: baked.root } : { why: "the image's file naming its root is not root's alone, or names no one root" };
+}
+
 /** What a look at the image's install of `entry` at `pins` (BAKED_HARNESSES_ENV) finds: none when the image names no root
  *  or holds no folder at the pin; else the folder, when it is whole, held alone (it, its root and every folder above),
  *  laid from `lock` and unchanged since its seal; else why not, in words that name no path. */
 async function bakedLook(entry: HarnessInstallEntry, pins: HarnessPins, env: NodeJS.ProcessEnv, lock: string = entry.lock): Promise<{ at: string } | { why: string } | undefined> {
-  const root = env[BAKED_HARNESSES_ENV];
+  const named = bakedRootOf(env);
+  if (named && "why" in named) return named;
+  const root = named?.root;
   if (!root || !isAbsolute(root)) return undefined;
   const at = bakedDirOf(root, entry.id, pins);
   if (!(await lstat(at).catch(() => undefined))) return undefined;
