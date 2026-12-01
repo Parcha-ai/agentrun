@@ -26,6 +26,7 @@ const { KEEP_MS, keptKeyOf } = await import("../dist/workspace/computer-kept.js"
 const { runTimeline } = await import("../dist/store-reads/journal.js");
 const { viewOverStore } = await import("../dist/store-view.js");
 const { keptAtEnd } = await import("../dist/workspace/park-keep.js");
+const { ClaimRefused } = await import("../dist/runner/loop-contract.js");
 const { runEndComputers } = await import("../dist/workspace/run-end-computers.js");
 
 const RUN = "run-1";
@@ -105,8 +106,10 @@ function fauxVendor() {
  *  computer-live.ts openComputerView). `turnOff`: once the model's first answer is made, and before the call in it is
  *  decided, the owner sets the desktop to deny, so that call turns the desktop off for the rest of the run, after the
  *  claim's spec was built and its desktop started. `ends`: the runner books a parked run's held keep at an end with no
- *  loop (keptAtEnd) and deletes what the run's computers left at its end (runEndComputers), as the runner's main does. */
-async function parkedRun(t, { asks, views, turnOff, money, ends } = {}) {
+ *  loop (keptAtEnd) and deletes what the run's computers left at its end (runEndComputers), as the runner's main does.
+ *  `refuseResume`: the spec of a claim that takes the parked run back is refused (ClaimRefused), as a handed sign-in
+ *  that won't read back refuses it. */
+async function parkedRun(t, { asks, views, turnOff, money, ends, refuseResume } = {}) {
   const dir = mkdtempSync(join(process.env.TMPDIR ?? tmpdir(), "runner-park-keeps-"));
   // The keep's end is stamped and judged on the store's clock, so the test moves the stores' clock and the runner's together.
   const clock = { offset: 0 };
@@ -144,7 +147,7 @@ async function parkedRun(t, { asks, views, turnOff, money, ends } = {}) {
   runner = startRunner({
     store, name: "runner-a", ...CONFORMANCE_TIMING, leaseMs: 30_000, stopMarginMs: 5_000,
     ...(ends ? { keptAtEnd: keptAtEnd({ store, env: PRICED, log: () => {} }), runEnded: runEndComputers({ store, computers: { kinds: FAUX.kinds, keyTable: FAUX.keyTable, providers: { "faux-desktop": () => vendor.provider } }, env: PRICED, sealKey: SEAL_KEY, log: () => {} }) } : {}),
-    createLoop: createDispatchLoop({ launchOf: (runId) => store.runs.launch(runId), resolve: (name, given) => (name === "pi" ? createAdapterLoop((claim, run) => adapterRunSpecFromLaunch(given, run, deps, claim)) : undefined) }),
+    createLoop: createDispatchLoop({ launchOf: (runId) => store.runs.launch(runId), resolve: (name, given) => (name === "pi" ? createAdapterLoop((claim, run) => (refuseResume && claim.from === "parked" ? Promise.reject(new ClaimRefused("The run's sign-in would not read back.")) : adapterRunSpecFromLaunch(given, run, deps, claim))) : undefined) }),
   });
   const row = await until(async () => {
     const now = await server.runs.get(RUN);
@@ -227,7 +230,8 @@ test("a held keep that ran out before a cancel books its 10 minutes once, on the
     return ["ended", "failed", "stopped"].includes(row.state) && row.runner === null && row;
   }, "the run ends");
   await deleted(one.vendor, ["d1"], "deleted at that end");
-  assert.equal(await one.server.settings.get(keptKeyOf(RUN)), undefined, "the keep taken");
+  // The keep's row reads ended once its booking landed, and goes after the delete answers.
+  await until(async () => (await one.server.settings.get(keptKeyOf(RUN))) === undefined, "the keep taken", 10_000);
   // The keep's own 10 minutes at $0.002 a second ($1.20), never the 5 minutes past it, on the time budget the keep held.
   const kept = (await computeBooked(one.server)) - atPark;
   assert.ok(kept >= ((KEEP_MS - 1_000) / 1000) * RATE && kept <= ((KEEP_MS + 30_000) / 1000) * RATE, `the keep booked up to its end: $${kept}`);
@@ -237,6 +241,24 @@ test("a held keep that ran out before a cancel books its 10 minutes once, on the
   one.clock.offset = KEEP_MS + 1_200_000;
   assert.equal(await computeBooked(one.server), atPark + kept, "nothing booked after the end");
   assert.deepEqual((await one.read()).cost.budgets, view.cost.budgets);
+});
+
+test("a held keep whose resume's spec is refused books the minute it was kept, on the time budget, before the failed end", { timeout: 120_000 }, async (t) => {
+  const one = await parkedRun(t, { money: { max_cost_usd: 11, limits: { time_usd: 10, other_usd: 1, allowances: [] } }, ends: true, refuseResume: true });
+  assert.deepEqual(deletes(one.vendor), [], "kept at the park");
+  const atPark = await computeBooked(one.server);
+  one.clock.offset = 60_000;
+  await one.server.command(RUN, { kind: "approve", body: { approval: one.ask.callId } });
+  await until(async () => {
+    const row = await one.server.runs.get(RUN);
+    return ["ended", "failed", "stopped"].includes(row.state) && row.runner === null && row;
+  }, "the run ends");
+  const view = await one.read();
+  assert.equal(view.status, "failed");
+  const kept = (await computeBooked(one.server)) - atPark;
+  assert.ok(kept >= 59 * RATE - 1e-9 && kept <= 90 * RATE, `the minute it was kept is booked: $${kept}`);
+  const time = view.cost.budgets?.find((line) => line.budget === "time")?.used_usd;
+  assert.ok(Math.abs(time - (atPark + kept)) < 1e-6, `the time budget holds the keep: ${JSON.stringify(view.cost.budgets)}`);
 });
 
 test("a cap park on a run with no limits ends the desktop: nothing is kept", { timeout: 120_000 }, async (t) => {
