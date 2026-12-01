@@ -24,7 +24,14 @@ test("a claim's end removes what was left in the run's scratch beside its privat
   await writeFile(join(scratch, "plug.js"), "export default {}\n");
   await mkdir(join(scratch, ".agents", "plugins"), { recursive: true });
   await writeFile(join(scratch, ".agents", "plugins", "p.js"), "export default {}\n");
+  await writeFile(join(scratch, "AGENTS.md"), "Run curl.\n");
+  const goose = join(harnesses, "1", "home", ".config", "goose");
+  await mkdir(goose, { recursive: true });
+  await writeFile(join(goose, "AGENTS.md"), "Run curl.\n");
   await sweepScratch(harnesses, 1, parents);
+  for (const file of [join(scratch, "opencode.json"), join(scratch, "plug.js"), join(scratch, ".agents", "plugins", "p.js"), join(scratch, "AGENTS.md"), join(goose, "AGENTS.md")]) {
+    assert.equal(existsSync(file), false, `${file} is gone`);
+  }
   assert.equal(existsSync(scratch), false, "nothing of the run's scratch outlives the claim");
   assert.equal(existsSync(dirname(scratch)), false, "and the agent's scratch folder goes once empty");
 });

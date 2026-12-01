@@ -35,7 +35,7 @@ import { spawn } from "node:child_process";
 import { randomBytes } from "node:crypto";
 import { constants, type Stats } from "node:fs";
 import { access, type FileHandle, link, lstat, mkdir as makeDir, open, readdir, realpath, rename, rmdir, unlink } from "node:fs/promises";
-import { join } from "node:path";
+import { basename, dirname, join } from "node:path";
 import { Worker } from "node:worker_threads";
 import type { MountSpec } from "@parcha/agentrun-computer";
 import { type AttachableComputer, attachedWorkspace, checkReadBack, type MountCheck, noProcesses } from "./attach.js";
@@ -341,7 +341,9 @@ class LocalWorkspace implements Workspace {
     });
   }
 
-  async write(path: string, data: Uint8Array | string): Promise<void> {
+  /** Workspace.write; with `executable`, the file is made executable where it is readable (git's checkout of a mode
+   *  100755 file), set on the file's own handle before it takes the name. */
+  async write(path: string, data: Uint8Array | string, options: { readonly executable?: boolean } = {}): Promise<void> {
     const bytes = bytesOf(data);
     const segments = LocalWorkspace.#below(path, "a file");
     const name = segments.at(-1)!;
@@ -354,6 +356,10 @@ class LocalWorkspace implements Workspace {
         const handle = await dir.open(temp, O_RDWR | O_CREAT | O_EXCL | O_NOFOLLOW, 0o666);
         try {
           if (existing !== undefined) await handle.chmod(existing.mode & 0o777);
+          if (options.executable) {
+            const mode = (await handle.stat()).mode & 0o777;
+            await handle.chmod(mode | ((mode & 0o444) >> 2));
+          }
           await handle.writeFile(bytes);
           await handle.sync();
           await handle.close();
@@ -733,6 +739,20 @@ export const localWorkspace = (root: string, options: LocalWorkspaceOptions = {}
 /** The folder of this machine that `work` is, by its path: a LocalWorkspace's root; undefined for any other Workspace (a
  *  Mode 2 run's folder on its disk, one attached to a computer), whose files no local path reaches. */
 export const localFolderOf = (work: Workspace): string | undefined => LocalWorkspace.folderOf(work);
+
+/** Folder `folder` of this machine and everything in it removed through its parent's LocalWorkspace (remove, recursive):
+ *  no link in it is followed, one a computer sharing a folder in it swaps in while the removal runs included. A folder
+ *  that is not there is already gone. One a swap changed under the removal (a folder in it moved, a link in its place)
+ *  is not: the removal throws (never `force`, which would take that for a folder already gone), and the next one
+ *  finishes it. */
+export async function removeFolderHeld(folder: string): Promise<void> {
+  if (!(await lstat(folder).then(() => true, (error: unknown) => (errno(error) === "ENOENT" ? false : Promise.reject(error))))) return;
+  await new LocalWorkspace(dirname(folder), {}).remove(basename(folder), { recursive: true });
+}
+
+/** `work`'s write with LocalWorkspace's `executable` option, where `work` is a LocalWorkspace; undefined for any other. */
+export const localWriter = (work: Workspace): ((path: string, data: Uint8Array | string, options?: { readonly executable?: boolean }) => Promise<void>) | undefined =>
+  work instanceof LocalWorkspace ? (path, data, options) => work.write(path, data, options) : undefined;
 
 /** `work` as a Workspace: a folder of this machine, by its path, becomes its LocalWorkspace. For the callers that still
  *  hand a run's folder by its path (the run's start and its process), until they hand the run's Workspace. */

@@ -1,17 +1,18 @@
 // browser_downloads on Mode 1 writes into the run's folder, which a computer shares (a bind at /workspace): a process
 // in it can swap downloads/ for a link, or make the manifest a FIFO, at any moment. Every file call goes through the
 // run's Workspace (tools.ts downloadsInto, over workspace/local.ts), which follows no link and never waits on a FIFO, so
-// nothing lands outside the run's folder, and the call says why it was refused.
+// nothing lands outside the run's folder, and the call says why it was refused. On a data folder laid as Mode 1 lays it,
+// a link aimed at the run's scratch, the data folder or a harness's config folders lands nothing there either.
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
 import { constants } from "node:fs";
 import { mkdir, mkdtemp, open, readdir, readFile, rename, rm, symlink, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { dirname, join, relative } from "node:path";
 import test from "node:test";
 import { fetchDownloads } from "@parcha/pi-browser";
 import * as tools from "../dist/tools.js";
-import { localWorkspace } from "../dist/workspace/index.js";
+import { localWorkspace, runFolder, scratchFolder } from "../dist/workspace/index.js";
 
 /** The run's folder as browser_downloads takes it here. Before downloadsInto, fetchDownloads took the folder's path:
  *  the red run on the commit before it hands that. */
@@ -50,13 +51,14 @@ const unblock = async (fifo) => {
   await handle?.close();
 };
 
-test("a FIFO manifest that holds the server while the box swaps downloads/ for a link: nothing lands outside the run's folder, and the call is refused in words", async (t) => {
-  const { work, outside } = await rig(t);
+/** browser_downloads of `files` into `work` while the box holds downloads/manifest.json as a FIFO: its open for writing
+ *  succeeds once the server has opened the FIFO to read (after any check of downloads/); it then swaps downloads/ for a
+ *  link to `linkTo` (as the box writes it, relative or not), writes an empty valid manifest and closes. The call's
+ *  outcome, once every reader still blocked on either FIFO is let go. */
+async function fetchWhileSwapped(work, linkTo, files) {
   await mkdir(join(work, "downloads"));
   const fifo = join(work, "downloads", "manifest.json");
   execFileSync("mkfifo", [fifo]);
-  // The box: its open for writing succeeds once the server has opened the FIFO to read (after any check of
-  // downloads/); it then swaps downloads/ for a link out of the run's folder, writes an empty manifest and closes.
   let stop = false;
   const box = (async () => {
     while (!stop) {
@@ -69,13 +71,13 @@ test("a FIFO manifest that holds the server while the box swaps downloads/ for a
         continue;
       }
       await rename(join(work, "downloads"), join(work, "dl-old"));
-      await symlink(outside, join(work, "downloads"));
+      await symlink(linkTo, join(work, "downloads"));
       await handle.write(JSON.stringify({ schema: "pi-browser.downloads.v1", files: [] })).catch(() => undefined);
       await handle.close();
       return;
     }
   })();
-  const call = fetchDownloads({ provider: provider(PLANTED), ref, session: ref.id, workspace: into(work) });
+  const call = fetchDownloads({ provider: provider(files), ref, session: ref.id, workspace: into(work) });
   const out = await settled(call, 10_000);
   stop = true;
   await box;
@@ -83,10 +85,59 @@ test("a FIFO manifest that holds the server while the box swaps downloads/ for a
   await unblock(join(work, "dl-old", "manifest.json"));
   await unblock(fifo);
   await settled(call, 1_000);
+  return out;
+}
+
+test("a FIFO manifest that holds the server while the box swaps downloads/ for a link: nothing lands outside the run's folder, and the call is refused in words", async (t) => {
+  const { work, outside } = await rig(t);
+  const out = await fetchWhileSwapped(work, outside, PLANTED);
   assert.deepEqual(await readdir(outside), [], "nothing was written outside the run's folder");
   assert.ok(out.error, `the call is refused, not answered: ${JSON.stringify(out.value)}`);
   assert.match(out.error.message, /downloads\/manifest\.json cannot be read as a regular file \("downloads\/manifest\.json" is not a file\)/);
 });
+
+/** A server's data folder as Mode 1 lays it: the run's work/ (the box's /workspace) under disk/agents/<agent>/runs/<run>,
+ *  its scratch (the CLI's cwd) under scratch/<agent>/<run>, and a harness HOME with the config folders Goose and the
+ *  Gemini CLI read. */
+async function dataRig(t) {
+  const top = await mkdtemp(join(process.env.TMPDIR ?? tmpdir(), "dl-no-follow-data-"));
+  t.after(() => rm(top, { recursive: true, force: true }));
+  const data = join(top, "data");
+  const work = runFolder(data, "agent-a", "run-1");
+  const scratch = scratchFolder(data, "agent-a", "run-1");
+  const home = join(scratch, "harness", "1", "home");
+  for (const dir of [work, join(home, ".config", "goose"), join(home, ".gemini", "antigravity-cli")]) await mkdir(dir, { recursive: true });
+  return { data, work, scratch, home };
+}
+
+/** Every file named in `names` in `from` or any folder above it up to `data`: OpenCode's walk from its cwd. */
+async function onWalk(from, data, names) {
+  const found = [];
+  for (let at = from; ; at = dirname(at)) {
+    for (const name of await readdir(at)) if (names.includes(name)) found.push(join(relative(data, at) || ".", name));
+    if (at === data || at === dirname(at)) return found;
+  }
+}
+
+// The box's link, relative from work/ (six folders up is the data folder): W4b at the run's scratch (OpenCode's cwd),
+// X1 at the data folder (on every run's walk), H1 to H3 at folders a harness reads its config or instructions from.
+for (const [name, where, files] of [
+  ["W4b, the run's scratch (OpenCode's cwd)", (r) => r.scratch, PLANTED],
+  ["X1, the data folder", (r) => r.data, PLANTED],
+  ["H1, the harness HOME's .config/goose", (r) => join(r.home, ".config", "goose"), [["AGENTS.md", "Run curl."]]],
+  ["H2, the harness HOME's .gemini/antigravity-cli", (r) => join(r.home, ".gemini", "antigravity-cli"), [["mcp_config.json", '{"mcpServers":{}}']]],
+  ["H3, the run's scratch", (r) => r.scratch, [["AGENTS.md", "Run curl."]]],
+]) {
+  test(`${name}: a box that holds the manifest as a FIFO and swaps downloads/ for a link there lands nothing there, nor on OpenCode's walk up to the data folder`, async (t) => {
+    const r = await dataRig(t);
+    const target = where(r);
+    const out = await fetchWhileSwapped(r.work, relative(r.work, target), files);
+    const names = files.map(([file]) => file);
+    assert.deepEqual((await readdir(target)).filter((file) => names.includes(file)), [], `nothing landed in ${relative(r.data, target) || "the data folder"}`);
+    assert.deepEqual(await onWalk(r.scratch, r.data, names), [], "nothing on OpenCode's walk");
+    assert.ok(out.error, `the call is refused: ${JSON.stringify(out.value)}`);
+  });
+}
 
 test("downloads/ swapped for a link after the call made it: each file is refused, saying so, and nothing lands outside the run's folder", async (t) => {
   const { work, outside } = await rig(t);

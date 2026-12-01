@@ -271,7 +271,7 @@ import { agentComputerHoldKey } from "./workspace/agent-computer.js";
 import { sdkRunKey } from "./sdk/runs.js";
 import { waitEndedKey } from "./browser-wait-ended.js";
 import { browserHoldKey } from "./browser-hold.js";
-import { agentComputerOf, agentComputerView, agentDirName, agentFolder, agentHomeFolder, claimKinds, runFolder, scratchFolder, computerProviderFactories, computerProviderMakers, boxMaxTunnelsOf, computerReadiness, dockerHostAddressesOf, isWorkspaceError, localWorkspace, reconcileAgentComputer, registryHere, runShellOf, serverRunWorkspace, type ShellPlace, storeLedger, type Workspace } from "./workspace/index.js";
+import { agentComputerOf, agentComputerView, agentDirName, agentFolder, agentHomeFolder, claimKinds, runFolder, scratchFolder, computerProviderFactories, computerProviderMakers, boxMaxTunnelsOf, computerReadiness, dockerHostAddressesOf, isWorkspaceError, localWorkspace, reconcileAgentComputer, removeFolderHeld, registryHere, runShellOf, serverRunWorkspace, type ShellPlace, storeLedger, type Workspace } from "./workspace/index.js";
 import { keyReader } from "./key-meta.js";
 import { redacted } from "./key-refusal.js";
 
@@ -3554,6 +3554,17 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
       throw new ApiError("unavailable", `${error.message.replace(/[.\s]*$/, "")}. ${again}`, { retry_after_ms: 5_000 });
     }
   };
+  /** A deleted agent's or run's folder on this machine removed through a held folder (removeFolderHeld), which follows no
+   *  link: one a computer still sharing it changes meanwhile (a folder swapped for a link) is refused, 503 as notYetWith's,
+   *  and the next DELETE finishes it. */
+  const removeHeld = async (folder: string, again: string): Promise<void> => {
+    try {
+      await removeFolderHeld(folder);
+    } catch (error) {
+      if (!isWorkspaceError(error)) throw error;
+      throw new ApiError("unavailable", `A folder of it could not be removed (${error.message.replace(/[.\s]*$/, "")}), a computer still sharing it may be changing it. ${again}`, { retry_after_ms: 5_000 });
+    }
+  };
   /** Step 2 of DELETE /agents/{id}, and DELETE /agents/{id}/learning: the learning module's delete of the agent's
    *  learning rows (learn/delete.ts). */
   const learningDelete: DeleteLearning = options.deleteLearning ?? ((given, agentId, options) => deleteLearning(given, agentId, options));
@@ -3611,8 +3622,10 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
         const own = launched?.diskId ?? (await runDiskKept(store, runId));
         if (own) await notYetWith(() => archil.removeRunFolder(agentId, runId, own, "agent"), ["unavailable", "upstream_failed"], again);
       }
-      // The run's folder (its work and what sits beside it), its scratch and its native context, on this machine.
-      for (const folder of [dirname(runFolder(data, agentId, runId)), scratchFolder(data, agentId, runId), join(data, "native-context", runId)]) await rm(folder, { recursive: true, force: true });
+      // The run's folder (its work and what sits beside it), its scratch and its native context, on this machine, each
+      // removed through a held folder (removeFolderHeld): a computer kept for the run may still share work/ and swap a
+      // folder in it for a link while this runs, and the removal follows none.
+      for (const folder of [dirname(runFolder(data, agentId, runId)), scratchFolder(data, agentId, runId), join(data, "native-context", runId)]) await removeHeld(folder, again);
       // Its settings: an SDK run's row, its browser wait's end and take, the Archil disk it resolved to, the learning work it
       // started (learning-work.ts: child run ids; each child keeps its own row, one still going cancelled with its sealed
       // key copy erased before this, agent-delete.ts endLearningWork).
@@ -3628,11 +3641,12 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
     forgetAgent: async (agentId) => {
       // The agent's folder (its runs' folders, its home, the learning folder kept from before the store's rows) and its
       // scratch folder, and the old learning settings keys (learn/legacy/scrub.ts), as the agent's purge took them before.
-      await rm(agentFolder(data, agentId), { recursive: true, force: true });
+      // Through a held folder, as forgetRun's: its runs' work/ folders may still be shared with a kept computer.
+      await removeHeld(agentFolder(data, agentId), AGAIN);
       for (const key of [legacyGradesKey(agentId), legacyPromotionsKey(agentId)]) await store.settings.remove(key);
       // The keys naming its runs that asked to learn, its own alone: a dotted id's (`a.b` of `a`) left (agent-run-learning.ts).
       await forgetRunLearning(store.settings, agentId);
-      await rm(join(data, "scratch", agentDirName(agentId)), { recursive: true, force: true });
+      await removeHeld(join(data, "scratch", agentDirName(agentId)), AGAIN);
       // Private source metadata is owned by this exact agent. Prefix siblings with dotted IDs are left alone.
       for (const key of [`source-sync.agent.${agentId}`, `source-sync.local.${agentId}`]) await store.settings.remove(key);
       for (const prefix of [`source-sync.tool.${agentId}.`, `source-sync.checkpoint.${agentId}.`]) {

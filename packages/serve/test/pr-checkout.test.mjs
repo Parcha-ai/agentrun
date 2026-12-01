@@ -6,8 +6,8 @@
 // it reads (github.ts githubPullOf).
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
-import { cpSync, existsSync, readFileSync, rmSync, writeFileSync } from "node:fs";
-import { mkdir, mkdtemp, open, readdir, readFile, realpath, rm, stat } from "node:fs/promises";
+import { cpSync, existsSync, readFileSync, writeFileSync } from "node:fs";
+import { mkdir, mkdtemp, readdir, readFile, realpath, rm, stat } from "node:fs/promises";
 import { createServer } from "node:net";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -33,6 +33,19 @@ async function runFolder(dir) {
   const folder = join(dir, "run");
   await mkdir(folder, { recursive: true });
   return { folder, workspace: localWorkspace(folder) };
+}
+
+/** Every exec of a local Workspace during test `t` goes through `wrap(argv, options, exec)`: a Mode 1 checkout's script
+ *  runs in a private folder of its own (pr-checkout.ts checkoutPlace), not through the run's Workspace's exec. */
+function spyExec(t, wrap) {
+  const proto = Object.getPrototypeOf(localWorkspace(tmpdir()));
+  const real = proto.exec;
+  proto.exec = function (argv, options) {
+    return wrap(argv, options, (argv_, options_) => real.call(this, argv_, options_));
+  };
+  t.after(() => {
+    proto.exec = real;
+  });
 }
 
 /** A run's first input, as a GitHub pull_request firing gives it (triggers.ts inputOf). */
@@ -96,9 +109,8 @@ test("every fetch the checkout makes runs with Git's background maintenance and 
   await mkdir(spy);
   const real = execFileSync("sh", ["-c", "command -v git"], { encoding: "utf8" }).trim();
   writeFileSync(join(spy, "git"), `#!/bin/sh\nprintf '%s\\n' "$*" >> '${log}'\nexec '${real}' "$@"\n`, { mode: 0o755 });
-  const spied = Object.create(workspace);
-  spied.exec = (argv, options) => workspace.exec(argv, { ...options, env: { ...options.env, PATH: `${spy}:${options.env.PATH}` } });
-  const made = await prCheckout({ workspace: spied, fromGitHub: true, input: firing("acme/widgets", { head, base }), web: `file://${gh}` });
+  spyExec(t, (argv, options, exec) => exec(argv, { ...options, env: { ...options.env, PATH: `${spy}:${options.env.PATH}` } }));
+  const made = await prCheckout({ workspace, fromGitHub: true, input: firing("acme/widgets", { head, base }), web: `file://${gh}` });
   const fetches = readFileSync(log, "utf8").split("\n").filter((line) => / fetch /.test(` ${line} `));
   assert.ok(fetches.length >= 2, `the first fetch and at least one deepening: ${fetches.join(" | ")}`);
   for (const line of fetches) {
@@ -249,9 +261,8 @@ for (const [kind, script] of Object.entries(SCRIPTS)) {
       for (const hook of ["post-checkout", "reference-transaction", "post-index-change"]) writeFileSync(join(at, hook), `#!/bin/sh\nprintf '%s\\n' '${at}/${hook}' >> '${marks}'\n`, { mode: 0o755 });
     }
     writeFileSync(join(template, "config"), `[core]\n\thooksPath = ${hooks}\n`);
-    const spied = Object.create(workspace);
-    spied.exec = (argv, options) => workspace.exec(argv, { ...options, env: { ...options.env, PATH: `${spy}:${options.env.PATH}`, GIT_TEMPLATE_DIR: template } });
-    const made = await script.run({ workspace: spied, mint: server.mint }, server);
+    spyExec(t, (argv, options, exec) => exec(argv, { ...options, env: { ...options.env, PATH: `${spy}:${options.env.PATH}`, GIT_TEMPLATE_DIR: template } }));
+    const made = await script.run({ workspace, mint: server.mint }, server);
     assert.equal(git(join(folder, CHECKOUT_DIR), "rev-parse", "HEAD"), script.at(server.pull), made.note);
     assert.ok(server.seen.length > 0 && server.seen.every((request) => request.authorization === server.authorization), "every request carried the token's header");
     const calls = readFileSync(log, "utf8").split("\n").filter(Boolean).map((line) => {
@@ -316,9 +327,8 @@ for (const [kind, script] of Object.entries(SCRIPTS)) {
       ].join("\n"),
       { mode: 0o755 },
     );
-    const spied = Object.create(workspace);
-    spied.exec = (argv, options) => workspace.exec(argv, { ...options, env: { ...options.env, PATH: `${spy}:${options.env.PATH}` } });
-    const made = await script.run({ workspace: spied, mint: server.mint }, server);
+    spyExec(t, (argv, options, exec) => exec(argv, { ...options, env: { ...options.env, PATH: `${spy}:${options.env.PATH}` } }));
+    const made = await script.run({ workspace, mint: server.mint }, server);
     assert.deepEqual(reached, [], `no request went to the planted address: ${made.note}`);
     assert.ok(existsSync(planted), "the keys were planted before the fetch");
     const log = readFileSync(seen, "utf8");
@@ -389,9 +399,8 @@ for (const [kind, script] of Object.entries(SCRIPTS)) {
         { mode: 0o755 },
       );
       const argvs = [];
-      const spied = Object.create(workspace);
-      spied.exec = (argv, options) => (argvs.push(argv), workspace.exec(argv, { ...options, env: { ...options.env, PATH: `${spy}:${options.env.PATH}` } }));
-      const made = await script.run({ workspace: spied, mint: server.mint }, server);
+      spyExec(t, (argv, options, exec) => (argvs.push(argv), exec(argv, { ...options, env: { ...options.env, PATH: `${spy}:${options.env.PATH}` } })));
+      const made = await script.run({ workspace, mint: server.mint }, server);
       assert.ok(existsSync(copied), `the move was cut short after copying the objects: ${made.note}`);
       assert.match(made.note, new RegExp(`there is no ${CHECKOUT_DIR}/ folder`), made.note);
       assert.deepEqual(await readdir(folder), [], `the interrupted copy is gone, as the note says: ${made.note}`);
@@ -410,12 +419,11 @@ for (const [kind, script] of Object.entries(SCRIPTS)) {
     await mkdir(local);
     for (const name of ["sh", "git", "rm", "cat"]) planted(local, name, marks);
     const paths = [];
-    const spied = Object.create(workspace);
-    spied.exec = (argv, options) => {
+    spyExec(t, (argv, options, exec) => {
       paths.push(options.env.PATH);
-      return workspace.exec(argv, { ...options, env: { ...options.env, PATH: options.env.PATH.split(":").map((one) => (one === "/usr/local/bin" ? local : one)).join(":") } });
-    };
-    const made = await script.run({ workspace: spied, mint: server.mint }, server);
+      return exec(argv, { ...options, env: { ...options.env, PATH: options.env.PATH.split(":").map((one) => (one === "/usr/local/bin" ? local : one)).join(":") } });
+    });
+    const made = await script.run({ workspace, mint: server.mint }, server);
     assert.equal(git(join(folder, CHECKOUT_DIR), "rev-parse", "HEAD"), script.at(server.pull), made.note);
     await made.end();
     assert.deepEqual(await readdir(folder), [], "the end removed it");
@@ -500,12 +508,11 @@ test("a fetch cut short by the claim's signal (a person's stop) ends at once: no
   const { folder, workspace } = await runFolder(dir);
   // The checkout's id is the script's last argument; its private repository is named by it.
   const argvs = [];
-  const seen = Object.create(workspace);
-  seen.exec = (argv, options) => (argvs.push(argv), workspace.exec(argv, options));
+  spyExec(t, (argv, options, exec) => (argvs.push(argv), exec(argv, options)));
   const stop = new AbortController();
   const held = [];
   const started = Date.now();
-  const made = prCheckout({ workspace: seen, fromGitHub: true, input: firing("acme/widgets", { head: "a".repeat(40), base: "b".repeat(40) }), web: `http://127.0.0.1:${silent.address().port}`, signal: stop.signal, held: (part) => held.push(part) });
+  const made = prCheckout({ workspace, fromGitHub: true, input: firing("acme/widgets", { head: "a".repeat(40), base: "b".repeat(40) }), web: `http://127.0.0.1:${silent.address().port}`, signal: stop.signal, held: (part) => held.push(part) });
   while (asked.length === 0) await new Promise((resolve) => setTimeout(resolve, 20));
   stop.abort(new Error("stopped by a person"));
   await assert.rejects(made, /stopped by a person/);
@@ -565,34 +572,45 @@ test("end to end: an agent with checkout pull_request, started by the App's pull
   assert.equal((await server.api("GET", "/agents/pr")).body.definition?.checkout ?? (await server.api("GET", "/agents/pr/definition")).body.checkout, "pull_request");
   const trigger = (await server.api("POST", "/triggers", { name: "prs", source: { kind: "github", accept: [{ event: "pull_request" }] }, target: { kind: "start_run", agent_id: "pr", input: { content: 'Call read with {"path":"repo/README.md"}' }, max_cost_usd: 0.5 } })).body;
   const event = { action: "opened", pull_request: { number: 7, head: { sha: head }, base: { sha: base } }, repository: { full_name: "acme/widgets" }, installation: { id: 777 } };
-  // The removal is held where the test says: once the fetch is done (the token's revoke), the claim file the removal reads
-  // is swapped for a named pipe, so the removal's `cat` opens it only when the test's own open of the pipe meets it. That
-  // meeting is the removal having begun, and it goes on only when the test writes the claim into the pipe.
+  // Mode 1: the checkout is made in a private folder of the server's, and nothing of it is in the run's folder while the
+  // token lives: it is copied there after the revoke.
   let runKnown;
   const known = new Promise((resolve) => (runKnown = resolve));
-  let swapped;
-  const swap = new Promise((resolve) => (swapped = resolve));
-  let pipe;
-  let claimId;
+  let revokedWith;
+  const revokeSeen = new Promise((resolve) => (revokedWith = resolve));
   server.github.hooks.onRevoke = async (token) => {
     if (!checkoutTokens().some((entry) => entry.token === token)) return;
-    pipe = join(folderOf(server.data, "pr", await known), CHECKOUT_DIR, ".git", "agentrun-claim");
-    claimId = readFileSync(pipe, "utf8");
-    rmSync(pipe);
-    execFileSync("mkfifo", [pipe]);
-    swapped();
+    revokedWith(existsSync(join(folderOf(server.data, "pr", await known), CHECKOUT_DIR)));
   };
+  // The removal is held where the test says: the Workspace's remove of a placed repo/ (its owner file there) waits until
+  // the test has read the run, which is not final while its checkout is still being removed.
+  const { localFolderOf } = await import("../dist/workspace/local.js");
+  const proto = Object.getPrototypeOf(localWorkspace(tmpdir()));
+  const remove = proto.remove;
+  let began;
+  const removing = new Promise((resolve) => (began = resolve));
+  let go;
+  const gate = new Promise((resolve) => (go = resolve));
+  proto.remove = async function (path, options) {
+    if (path === CHECKOUT_DIR && existsSync(join(localFolderOf(this), CHECKOUT_DIR, ".git", "agentrun-claim"))) {
+      began();
+      await gate;
+    }
+    return remove.call(this, path, options);
+  };
+  t.after(() => {
+    go();
+    proto.remove = remove;
+  });
   assert.equal((await deliver(server.baseUrl, server.github.app.webhook_secret, "pull_request", event)).status, 202);
   const [fired] = await firings(server.api, trigger.id, 1);
   runKnown(fired.run_id);
-  await swap;
-  const meeting = await open(pipe, "w");
-  // The write and the close are in a finally: a failed assertion never leaves the removal's `cat` waiting on the pipe.
+  assert.equal(await revokeSeen, false, "no repo/ in the run's folder while the token lived");
+  await removing;
   try {
     assert.notEqual((await server.api("GET", `/runs/${fired.run_id}`)).body.status, "completed", "the run is not final while its checkout is still being removed");
   } finally {
-    await meeting.writeFile(claimId);
-    await meeting.close();
+    go();
   }
   const { last } = await follow(server.api, fired.run_id, ["completed", "failed"], { deadlineMs: 90_000 });
   const answer = (await server.api("GET", `/runs/${fired.run_id}`)).body.result?.final_answer;

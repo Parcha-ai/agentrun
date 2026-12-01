@@ -1,8 +1,10 @@
 // A run's checkout of the pull request it was started for, made by the server before the first turn when the agent's
 // definition says `checkout: pull_request` (a template's manifest sets it). The agent then starts with the repository at
 // the pull request's head in `repo/` of its folder, its base and their merge base fetched beside it, and never holds a
-// GitHub token: the fetch is the server's own, one exec on the run's Workspace (Mode 1 a process on this machine, Mode 2
-// Archil's serverless exec over the run's folder), never a command of the agent's. On an Archil region with no serverless
+// GitHub token: the fetch is the server's own, never a command of the agent's. Mode 2: one exec on the run's Workspace,
+// Archil's serverless exec over the run's folder. Mode 1: a process on this machine in a private folder of its own, the
+// repository then copied into the run's folder through its Workspace, so no command takes a path a computer sharing the
+// folder could turn through a link (checkoutPlace). On an Archil region with no serverless
 // exec (archil-settings.ts noExecRegionOf) the disk runs no command: the fetch runs in the run's computer, through its
 // own exec, once it has mounted the run's folder (checkoutWhereNoExec), and a run with no such computer has none.
 //
@@ -30,7 +32,8 @@
 // no template at its init (an image's template hooks and config), runs no hook (core.hooksPath=/dev/null), fetches no
 // tags and no submodules. Its fetches run in a repository it makes in this machine's own /tmp, never in the run's
 // folder, so the one repository config they read is the one this exec wrote, and they verify TLS and go through no
-// proxy; the repository moves into the run's folder once the header is gone (GIT_PRELUDE). sh, git and the rest are
+// proxy; the repository moves into the run's folder once the header is gone (GIT_PRELUDE; in Mode 1 into the private
+// folder, then copied, checkoutPlace). sh, git and the rest are
 // found in /usr/bin and /bin first (checkoutEnv).
 //
 // What the run is told: one line in its system prompt, the checkout's facts, or why there is none and that the GitHub
@@ -38,12 +41,16 @@
 // the next claim of the same run where that claim may make one: on a region with no exec, a claim that takes back a
 // kept sandbox gets none, and a repo/ an earlier claim's removal left there is named as not its checkout.
 import { randomUUID } from "node:crypto";
+import { appendFile, lstat, mkdtemp, readdir, readFile, readlink, rm } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import { noExecWords } from "../archil-settings.js";
 import { GITHUB_WEB, type GithubPull, githubPullOf, githubTargetOf } from "../github.js";
 import { isObject } from "../validate.js";
 import { COMMAND_MAX_MS } from "../workspace/archil-exec.js";
 import { shellEnv } from "../workspace/hands.js";
-import type { Workspace } from "../workspace/workspace.js";
+import { localFolderOf, localWorkspace, localWriter } from "../workspace/local.js";
+import { type ExecOptions, type ExecResult, isWorkspaceError, type Workspace } from "../workspace/workspace.js";
 import { githubAppAccess } from "./github-app.js";
 import type { GithubAppMint } from "./mcp-github.js";
 import type { AdapterSpecDeps } from "./adapter-run-spec.js";
@@ -204,6 +211,103 @@ const tail = (text: string, secrets: readonly string[]): string => {
   return lines.slice(-3).join(" / ").slice(0, 400);
 };
 
+/** Where a claim's checkout script runs, and how its repository reaches the run's folder and leaves it.
+ *
+ *  Mode 2 (the run's folder on a disk, its exec Archil's or a fresh computer's): the script runs in the run's folder, and
+ *  its removal is REMOVAL_SCRIPT, both through the Workspace's exec, as before.
+ *
+ *  Mode 1 (the run's folder on this machine, which a computer the claim did not start may share and change while the
+ *  checkout runs: a sandbox kept through a wait is a normal resume): no command takes a path under the run's folder. The
+ *  script runs whole (its fetches, its land and checkout) in a private folder of this machine's own (mkdtemp, mode 0700,
+ *  the server's user's). Then `place` copies it into `repo/` through the run's Workspace, which follows no link
+ *  (workspace/local.ts): the owner file first, then .git, then the tree, each file a regular one (executable where git
+ *  made it so, a link of the tree as a file of its target's words, with core.symlinks false in the copied config so git
+ *  reads it as git on a machine with no links would), and the private folder goes. Its removal reads the owner file and
+ *  removes `repo/` through the Workspace too. */
+type CheckoutPlace = {
+  run(argv: readonly string[], options: ExecOptions): Promise<ExecResult>;
+  place(): Promise<void>;
+  removal(): Promise<void>;
+};
+
+function checkoutPlace(workspace: Workspace, claim: string, secrets: readonly string[]): CheckoutPlace {
+  const folder = localFolderOf(workspace);
+  const write = localWriter(workspace);
+  if (folder === undefined || write === undefined) {
+    return {
+      run: (argv, options) => workspace.exec(argv, options),
+      place: async () => {},
+      removal: async () => {
+        const result = await workspace.exec(["sh", "-c", REMOVAL_SCRIPT, "sh", CHECKOUT_DIR, claim], { env: checkoutEnv(), timeoutMs: CHECKOUT_MS });
+        if (result.code !== 0) throw new Error(`the run's ${CHECKOUT_DIR}/ checkout could not be removed (exit ${result.code ?? result.signal}): ${tail(result.stderr, secrets)}`);
+      },
+    };
+  }
+  let made: string | undefined;
+  const privateGone = async (): Promise<void> => {
+    if (made !== undefined) await rm(made, { recursive: true, force: true });
+    // The script's own private repository ($P), which its trap removes unless a stop killed it first.
+    await rm(`${PRIVATE_DIR}${claim}`, { recursive: true, force: true });
+  };
+  const copy = async (from: string, rel: string): Promise<void> => {
+    const names = (await readdir(join(from, rel))).sort((a, b) => (a === ".git" ? -1 : b === ".git" ? 1 : a < b ? -1 : a > b ? 1 : 0));
+    for (const name of names) {
+      const child = rel === "" ? name : `${rel}/${name}`;
+      if (child === `.git/${OWNER_FILE}`) continue;
+      const at = await lstat(join(from, child));
+      if (at.isDirectory()) {
+        await workspace.mkdir(`${CHECKOUT_DIR}/${child}`);
+        await copy(from, child);
+      } else if (at.isFile()) await write(`${CHECKOUT_DIR}/${child}`, await readFile(join(from, child)), { executable: (at.mode & 0o100) !== 0 });
+      // A link the tree holds lands as a plain file of its target's words, as git's core.symlinks false checks one out.
+      else if (at.isSymbolicLink()) await write(`${CHECKOUT_DIR}/${child}`, await readlink(join(from, child)));
+      else throw new Error(`${child} in the checkout is neither a file nor a folder`);
+    }
+  };
+  return {
+    run: async (argv, options) => {
+      made = await mkdtemp(join(tmpdir(), "agentrun-checkout-"));
+      return localWorkspace(made).exec(argv, options);
+    },
+    place: async () => {
+      if (made === undefined) throw new Error("the checkout made no repository to place");
+      const from = join(made, CHECKOUT_DIR);
+      try {
+        // The copied repository keeps checking symlinks out as plain files, as its tree was.
+        await appendFile(join(from, ".git", "config"), "[core]\n\tsymlinks = false\n");
+        await workspace.remove(CHECKOUT_DIR, { recursive: true, force: true });
+        await workspace.mkdir(`${CHECKOUT_DIR}/.git`);
+        // The owner file before anything else: a copy cut short leaves a folder the removal still knows as this claim's.
+        await workspace.write(`${CHECKOUT_DIR}/.git/${OWNER_FILE}`, `${claim}\n`);
+        await copy(from, "");
+      } finally {
+        await privateGone();
+      }
+    },
+    removal: async () => {
+      await privateGone();
+      // Only this claim's checkout: an owner file that is not there, not a file, behind a link or naming another claim
+      // leaves the folder as it is.
+      const owner = await workspace.read(`${CHECKOUT_DIR}/.git/${OWNER_FILE}`).then((bytes) => Buffer.from(bytes).toString("utf8").trim(), (error: unknown) => {
+        if (isWorkspaceError(error) && error.code !== "UNAVAILABLE" && error.code !== "TIMEOUT") return undefined;
+        throw error;
+      });
+      if (owner === claim) await workspace.remove(CHECKOUT_DIR, { recursive: true, force: true });
+    },
+  };
+}
+
+/** The checkout placed in the run's folder (CheckoutPlace.place), or why it could not be: a stop's throw goes on. */
+async function placedOr(where: CheckoutPlace, signal: AbortSignal | undefined, secrets: readonly string[]): Promise<string | undefined> {
+  try {
+    await where.place();
+    return undefined;
+  } catch (error) {
+    if (signal?.aborted) throw error;
+    return `it could not be copied into the run's ${CHECKOUT_DIR}/ folder: ${tail(String((error as Error)?.message ?? error), secrets)}`;
+  }
+}
+
 /** The pull request `options.input` names, checked out in the run's folder at its head. Never throws for a checkout that
  *  could not be made: the run is told why, and reads the change some other way. */
 export async function prCheckout(options: PrCheckoutOptions): Promise<PrCheckout> {
@@ -233,10 +337,8 @@ export async function prCheckout(options: PrCheckoutOptions): Promise<PrCheckout
   // This claim's checkout, by an id of its own: a claim that lost its lease and lets go late removes only the folder it
   // made, never the one a later claim of the run is fetching or reading (that claim's fetch replaces a stale one itself).
   const claim = randomUUID();
-  const removal = async (): Promise<void> => {
-    const result = await workspace.exec(["sh", "-c", REMOVAL_SCRIPT, "sh", CHECKOUT_DIR, claim], { env: checkoutEnv(), timeoutMs: CHECKOUT_MS });
-    if (result.code !== 0) throw new Error(`the run's ${CHECKOUT_DIR}/ checkout could not be removed (exit ${result.code ?? result.signal}): ${tail(result.stderr, secrets)}`);
-  };
+  const where = checkoutPlace(workspace, claim, secrets);
+  const removal = where.removal;
   const failed = async (why: string): Promise<PrCheckout> => {
     // What a failed fetch left (a half folder) goes now: the run is told there is none.
     await removal().catch(() => {});
@@ -247,7 +349,7 @@ export async function prCheckout(options: PrCheckoutOptions): Promise<PrCheckout
   options.held?.({ end: removal });
   let result;
   try {
-    result = await workspace.exec(
+    result = await where.run(
       ["sh", "-c", SCRIPT, "sh", `${web}/${pull.repo}.git`, pull.head, pull.base ?? "", CHECKOUT_DIR, `${web}/`, claim],
       { env: checkoutEnv(), stdin: Buffer.from(`${header}\n`, "utf8"), timeoutMs: options.timeoutMs ?? CHECKOUT_MS, ...(options.signal ? { signal: options.signal } : {}) },
     );
@@ -267,6 +369,8 @@ export async function prCheckout(options: PrCheckoutOptions): Promise<PrCheckout
     const said = tail(result.stderr, secrets);
     return failed(said ? `${step}: ${said}` : step);
   }
+  const placed = await placedOr(where, options.signal, secrets);
+  if (placed !== undefined) return failed(placed);
   const mergeBase = Buffer.from(result.stdout).toString("utf8").trim();
   return { note: checkoutNote(pull, /^[0-9a-f]{40}$/.test(mergeBase) ? mergeBase : undefined), end: removal };
 }
@@ -397,10 +501,8 @@ export async function repoCheckout(options: RepoCheckoutOptions): Promise<PrChec
   if (secrets.length) options.hold?.(secrets);
 
   const claim = randomUUID();
-  const removal = async (): Promise<void> => {
-    const result = await workspace.exec(["sh", "-c", REMOVAL_SCRIPT, "sh", CHECKOUT_DIR, claim], { env: checkoutEnv(), timeoutMs: CHECKOUT_MS });
-    if (result.code !== 0) throw new Error(`the run's ${CHECKOUT_DIR}/ checkout could not be removed (exit ${result.code ?? result.signal}): ${tail(result.stderr, secrets)}`);
-  };
+  const where = checkoutPlace(workspace, claim, secrets);
+  const removal = where.removal;
   const failed = async (why: string): Promise<PrCheckout> => {
     await removal().catch(() => {});
     return noCheckout(`The repository ${repo} could not be checked out (${why}), so there is no ${CHECKOUT_DIR}/ folder: read it through the GitHub tools if you have them, else say that you could not read it.`);
@@ -409,7 +511,7 @@ export async function repoCheckout(options: RepoCheckoutOptions): Promise<PrChec
   options.held?.({ end: removal });
   let result;
   try {
-    result = await workspace.exec(
+    result = await where.run(
       ["sh", "-c", REPO_SCRIPT, "sh", `${web}/${repo}.git`, CHECKOUT_DIR, `${web}/`, claim],
       { env: checkoutEnv(), stdin: Buffer.from(`${header}\n`, "utf8"), timeoutMs: options.timeoutMs ?? CHECKOUT_MS, ...(options.signal ? { signal: options.signal } : {}) },
     );
@@ -426,6 +528,8 @@ export async function repoCheckout(options: RepoCheckoutOptions): Promise<PrChec
     const said = tail(result.stderr, secrets);
     return failed(said ? `${step}: ${said}` : step);
   }
+  const placed = await placedOr(where, options.signal, secrets);
+  if (placed !== undefined) return failed(placed);
   const [sha = "", count = "", branch = ""] = Buffer.from(result.stdout).toString("utf8").trim().split(/\s+/);
   const at = /^[0-9a-f]{40}$/.test(sha) ? sha : "its head";
   const named_ = /^[A-Za-z0-9._\/-]{1,255}$/.test(branch) ? ` ${branch}` : "";
