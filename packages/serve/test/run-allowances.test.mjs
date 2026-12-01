@@ -267,6 +267,10 @@ test("a CLI run is held against the account its route sends to: Codex on openai/
   assert.equal(await heldFor({ OPENROUTER_API_KEY: "fake-test-key" }), "openrouter", "OpenRouter invoices a request it is sent");
   assert.equal(await heldFor({ OPENAI_API_KEY: "fake-test-key" }), "openai");
   assert.equal(await heldFor({ OPENAI_API_KEY: "fake-test-key", OPENROUTER_API_KEY: "fake-test-key" }), "openai", "OpenAI's own key goes first");
+  // claude-agent on Anthropic's Messages: the same rule.
+  const claudeFor = async (env) => (await cliCapModel(harnessOf(env, "claude-agent"), env, "anthropic/claude-sonnet-5-5")).chargedBy;
+  assert.equal(await claudeFor({ OPENROUTER_API_KEY: "fake-test-key" }), "openrouter");
+  assert.equal(await claudeFor({ ANTHROPIC_API_KEY: "fake-test-key" }), "anthropic");
 });
 
 test("a workflow decision is held against the account that pays it: under openrouter's $1 and no pool, an OpenRouter decision is admitted and booked to openrouter; one naming no account has only the pool", async () => {
