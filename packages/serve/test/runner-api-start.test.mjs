@@ -44,7 +44,8 @@ test("a server started with AGENTRUN_RUNNER_API on serves the runner API on its 
   const hello = await fetch(`https://127.0.0.1:${server.runnerApi.port}/v2/runner/hello`, { method: "POST", headers: { authorization: `Bearer ${key}`, "agentrun-runner": "runner-1", "content-type": "application/json" }, body: "{}", dispatcher: agent });
   assert.equal(hello.status, 200);
   const body = await hello.json();
-  assert.equal(body.store.kind, process.env.AGENTRUN_TEST_PG_URL ? "postgres" : "sqlite");
+  // This helper's server keeps its store in its data directory (no AGENTRUN_STORE_URL).
+  assert.equal(body.store.kind, "sqlite");
   assert.equal(body.leaseMs, 30_000);
   // The server's own API is no runner API: a runner key is no token there.
   assert.equal((await fetch(`${server.baseUrl}/runs`, { headers: { authorization: `Bearer ${key}` } })).status, 401);
