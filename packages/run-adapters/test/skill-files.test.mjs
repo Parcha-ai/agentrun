@@ -127,7 +127,15 @@ for (const [why, files, problem] of casefoldRefused) {
   });
 }
 
-test('skillProblems takes SKILL.md alone, a nested sub/skill.md, and folders that differ only in case holding different files', async () => {
+// A SKILL.md anywhere but the skill's top folder has no use in a skill, and is the shape a loader could take for a skill
+// of its own: refused in any case, beside a top-level SKILL.md that is fine.
+for (const nested of ['sub/SKILL.md', 'sub/skill.md', 'a/b/Skill.md', 'a/b/skill.md']) {
+  test(`skillProblems refuses a nested ${nested}, beside the top-level SKILL.md`, async () => {
+    assert.match(await casefoldProblems({ 'SKILL.md': casefoldMd, [nested]: 'raw' }), new RegExp(`"${nested.replaceAll('.', '\\.')}" is named SKILL\\.md, which only the skill's top folder holds`));
+  });
+}
+
+test('skillProblems takes SKILL.md alone, and folders that differ only in case holding different files', async () => {
   assert.equal(await casefoldProblems({ 'SKILL.md': casefoldMd }), '');
-  assert.equal(await casefoldProblems({ 'SKILL.md': casefoldMd, 'sub/skill.md': 'x', 'Reference/a.md': 'x', 'reference/b.md': 'y' }), '');
+  assert.equal(await casefoldProblems({ 'SKILL.md': casefoldMd, 'Reference/a.md': 'x', 'reference/b.md': 'y', 'reference/skill-notes.md': 'z' }), '');
 });
