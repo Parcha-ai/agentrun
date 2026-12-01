@@ -153,7 +153,7 @@ function claimScoped(browser: ClaimBrowser, vendor: string, provider: ComputerPr
   const notTheRuns = () => providerError({ code: "not_found", message: NOT_THE_RUNS });
   return {
     ...browser,
-    async open(tag, lifetimeS, spec, signal) {
+    async open(tag, lifetimeS, spec, signal, endS) {
       const profile = spec?.profile;
       if (profile && signIn) {
         const handed = signIn(vendor);
@@ -162,7 +162,7 @@ function claimScoped(browser: ClaimBrowser, vendor: string, provider: ComputerPr
           throw new BrowserFailureError(browserFailure("refused", "browser profile: the profile asked for is not the sign-in this run was handed. No session was started."));
         }
       }
-      const id = await browser.open(tag, lifetimeS, spec, signal);
+      const id = await browser.open(tag, lifetimeS, spec, signal, endS);
       sessions.known.add(id);
       sessions.open.set(id, browser);
       return id;
