@@ -3189,8 +3189,8 @@ export const COMMANDS = [
     "secretBody": false,
     "example": {
       "external": {
-        "source": "grep",
-        "kind": "expert",
+        "source": "acme",
+        "kind": "agent",
         "id": "due-diligence",
         "version": 3
       },
