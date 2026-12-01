@@ -55,6 +55,8 @@ export {
   placeholderValue, placeholdersOf,
 } from "./workflow.js";
 export { compileTransform, compileTransformSyntax, deniedGlobalReferences } from "./code-exec.js";
+export { CODE_HELPERS_SOURCE, CODE_HELPER_NAMES } from "./code-helpers.js";
+export type { CodeDates } from "./code-helpers.js";
 export { resolveSchemaForWorkflow } from "./schema-references.js";
 export { submitParameters } from "./submit-envelope.js";
 export { getPath, predicateMatches } from "./predicates.js";

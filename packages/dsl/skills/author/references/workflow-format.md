@@ -117,7 +117,7 @@ The code node's fields, its `as` versus patch semantics and the `$ref` form are 
 
 Tool-host inspection uses nonexecuting syntax/mechanical validation, equivalent to SDK `validateWorkflow(workflow, {executeCode: false})`. It neither evaluates code factories nor probes their outputs. The ordinary SDK validation default is for trusted code and may execute factories/probes. Neither mode is a sandbox or a proof that the eventual result will satisfy the output schema.
 
-Use synchronous data operations such as `Math`, `JSON`, `Array`, `Object`, `Map`, and `Set`. The current executor shadows `Date`, `Promise`, timers, host/network globals, and `Function`; they are unavailable even in a trusted run. For example, derive calendar-month sequences from integer year/month pairs rather than `new Date(...)`. This catches accidental host dependencies; it is not an isolation or security boundary.
+Use synchronous data operations such as `Math`, `JSON`, `Array`, `Object`, `Map`, and `Set`. The current executor shadows `Date`, `Promise`, timers, host/network globals, and `Function`; they are unavailable even in a trusted run. For calendar dates, use `dates`: `dates.daysBetween('2026-11-15', '2026-12-01')` is 16, `dates.addDays(d, 30)`, `dates.compare(a, b)`, `dates.weekday(d)` (1 Monday to 7 Sunday) and `dates.isDate(v)`. They take YYYY-MM-DD strings, read no clock and throw on anything else; pass today's date in as input. Declare date fields with `format: "date"` so a dry run synthesizes real dates. This catches accidental host dependencies; it is not an isolation or security boundary.
 
 ### Gate the raw probability, not the decoded boolean
 
