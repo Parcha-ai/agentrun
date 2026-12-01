@@ -32,6 +32,9 @@
 //   they are `stays`: held beside it, never waited on. It fits beside them or is refused now (a raise sends it), never
 //   admitted past the cap. It still waits on every other step, which settles without it (another session's requests
 //   included: pi's children, each booked before its own calls run).
+// - A computer's or a browser's time (a hold of the compute or browser tool) never waits: every step in flight is held
+//   beside it and none waited on, so it fits now or is refused now, the run paused. Waiting, its computer or session
+//   would run with nothing held.
 // - A paid call whose own session has a request in flight goes ahead of the line's steps that are not such calls (after
 //   any that are, in the order they came): a step waiting for room may wait on that request, which cannot settle until
 //   the call is done, so behind it the call would wait on its own request too.
@@ -50,6 +53,7 @@
 //   already owed (`paid.owed`) is the run's stop's exception: nothing starts with it, and the run books it as it lets go.
 import { type BeforeRequest, type InFlight, sessionSpendOf, type SpentStep, stepRoutesOf } from "./runner.js";
 import { freeRequestsIn, localRequestsIn } from "./kernel/cap/free.js";
+import { TIME_TOOLS } from "./kernel/cap/budgets.js";
 import type { SessionRecord } from "./types.js";
 
 /** The run's sessions: every key it has, and each one's records. */
@@ -90,6 +94,10 @@ export const WAIT_STALL_MS = 10 * 60_000;
  *  so one missing this long never will be (its write refused, its booking stopped). It is still held, never freed. */
 export const RECORD_WAIT_MS = 30_000;
 
+/** A computer's or a browser's time (TIME_TOOLS): its hold never waits for a step in flight. Waiting, the computer or
+ *  the session would run with nothing held; refused, the run pauses and its time ends. */
+const timeStep = (request: Parameters<BeforeRequest>[0]): boolean => request.paid?.tool !== undefined && TIME_TOOLS.includes(request.paid.tool);
+
 const idOf = (key: string, turn: number) => `${key}\u0000${turn}`;
 
 /** The error a waiter leaves with when its client goes. */
@@ -111,8 +119,9 @@ export function runBooking(sessions: RunSessions, before: BeforeRequest, options
   const stallMs = options.stallMs ?? WAIT_STALL_MS;
 
   /** The run's totals now (above), as a step is judged beside them; `under`, the session a paid call runs in (its
-   *  requests in flight stay). `settling`: the steps in flight that settle on their own. Read in the line's turn only. */
-  const totalsNow = async (under: string | undefined) => {
+   *  requests in flight stay); `timed`, a time step (every step in flight stays). `settling`: the steps in flight that
+   *  settle on their own. Read in the line's turn only. */
+  const totalsNow = async (under: string | undefined, timed = false) => {
     let spentUsd: number | null = 0;
     // The same figures routed, each with who charged for it and what it was (its runner.request's), for the budgets.
     const spentSteps: SpentStep[] = [];
@@ -155,7 +164,7 @@ export function runBooking(sessions: RunSessions, before: BeforeRequest, options
       // One that may never settle by itself (a hold-only step, an admission whose record never landed) stays: held, and
       // never waited on. So does, for a paid call, a request of the session it runs in: it may be the one that asked
       // for the call, which settles only once the call is done.
-      const stays = flight.stays === true || (!recorded.has(id) && now - at > RECORD_WAIT_MS) || (under !== undefined && key === under);
+      const stays = timed || flight.stays === true || (!recorded.has(id) && now - at > RECORD_WAIT_MS) || (under !== undefined && key === under);
       if (!stays) settling.add(id);
       inFlight.push(stays ? { ...flight, stays: true } : flight);
     }
@@ -169,7 +178,7 @@ export function runBooking(sessions: RunSessions, before: BeforeRequest, options
       // A step whose client went, or whose run stopped, while it waited its turn here is never admitted: nothing is held,
       // recorded or charged for it, and the next one asks.
       if (signal?.aborted) throw gone(signal);
-      const { totals, settling } = await totalsNow(request.paid?.under);
+      const { totals, settling } = await totalsNow(request.paid?.under, timeStep(request));
       const verdict = await before({ ...request, ...totals });
       if (!(verdict && "refuse" in verdict)) {
         const holdUsd = verdict && "holdUsd" in verdict ? verdict.holdUsd : undefined;
