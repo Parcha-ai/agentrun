@@ -136,7 +136,7 @@ export function fakeArchil({ region = REGION, host: hostOptions = {}, others = [
 			rmSync(dir, { recursive: true, force: true });
 		}
 	};
-	const fake = fakeHost({ run: runInWorkspace, ...hostOptions });
+	const fake = fakeHost({ execRun: runInWorkspace, ...hostOptions });
 	/** What the sandbox wrote at /workspace, put on its disk's subdirectory (none where the fake loses it). */
 	const flush = (rec) => {
 		const m = fake.machines.get(rec.machine);
