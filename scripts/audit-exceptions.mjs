@@ -8,6 +8,15 @@ export const AUDIT_EXCEPTIONS = [
   // exactly (through pi 1.7.0), and npm hoists that copy to the consumer's top level, so no `under` parent names it. Taken
   // out when pi drops the exact pin.
   { package: 'cross-spawn', requiredBy: { '@earendil-works/pi-coding-agent': '1.5.2', '@earendil-works/pi-mcp': '1.5.2' }, advisories: ['GHSA-ghv9-86vm-4v8m'], expires: '2026-12-15' },
+  // minimatch 11.0.0 through 11.0.6 compiles a long wildcard pattern in quadratic time, and through 11.0.7 keeps large
+  // expansions in its global cache and escapes some literals wrongly. pi-coding-agent pins 11.0.3 exactly (through pi
+  // 1.7.0), so a consumer installs that copy whatever this repository resolves elsewhere (its other copy is 11.0.9).
+  // Taken out when pi drops the exact pin.
+  { package: 'minimatch', requiredBy: { '@earendil-works/pi-coding-agent': '1.5.2' }, advisories: ['GHSA-cf2h-pxjq-68xw', 'GHSA-hqmv-qgp3-jx75', 'GHSA-c859-jr93-m5j4'], expires: '2026-12-31' },
+  // ws before 8.23.0 answers every ping with a pong without bound, so a peer can exhaust its memory. The server's own ws is
+  // 8.23.1, but chord 1.5.2 names ws 8.21.0 exactly as an optional peer, and npm installs that copy beside the server's for
+  // it. Taken out when chord's peer range admits a fixed ws.
+  { package: 'ws', requiredBy: { '@earendil-works/chord': '1.5.2' }, advisories: ['GHSA-37g9-w4hg-h9qr'], expires: '2026-12-31' },
 ];
 
 const advisoryId = via => typeof via === 'object' && via !== null ? String(via.url ?? '').match(/GHSA(?:-[a-z0-9]{4}){3}$/)?.[0] : undefined;
