@@ -211,22 +211,21 @@ test("a paid call its other budget refused stays paused as it lands, though the 
   assert.match(budgets[0].words, /other budget/, budgets[0].words);
 });
 
-test("a paid call its other budget refused while a call beside it held some is let go as it lands, once that call settled for less and it fits other", async (t) => {
-  // Other holds $0.0005. "cheap" is a step left open by its call (a job its submit left running), held at $0.0003 and
-  // never waited on, so "dear" ($0.0003), judged beside it, is refused at once. cheap's call then settles it for $0.0001,
-  // and dear fits other at the model's next request: no pause, and the run goes on.
-  const answered = {};
+/** Two paid calls in one round, both by a provider with no allowance (on other): "cheap", a step left open by its call (a
+ *  job its submit left running), held at $0.0003 and never waited on, so "dear" ($0.0003), judged beside it, is refused
+ *  at once if other has no room for both; then cheap's call settles it for `settleUsd`. Each call's words in `answered`. */
+const openBeside = (answered, settleUsd) => {
   let cheapOpened;
   const opened = new Promise((resolve) => (cheapOpened = resolve));
   let dearAnswered;
   const answeredDear = new Promise((resolve) => (dearAnswered = resolve));
-  const tools = {
+  return {
     cheap: { name: "cheap", replaySafe: false, run: async () => {
       const { call, paid } = carriedLedger();
       const stepped = await paidStep(paid, call, { name: "cheap", holdUsd: 0.0003, basis: "a test's price", by: "parallel", tool: "web_search", pending: true }, async () => "submitted", () => LEFT_OPEN);
       cheapOpened();
       await answeredDear;
-      await paid.settle(stepped.open, 0.0001);
+      await paid.settle(stepped.open, settleUsd);
       return (answered.cheap = `${stepped.result}, settled`);
     } },
     dear: { name: "dear", replaySafe: false, run: async () => {
@@ -238,10 +237,30 @@ test("a paid call its other budget refused while a call beside it held some is l
       }
     } },
   };
-  const { row, budgets } = await budgetedRun(t, { timeUsd: 10, otherUsd: 0.0005, allowances: [] }, tools);
+};
+
+test("a paid call its other budget refused while a call beside it held some is let go as it lands, once that call settled for less and it fits other", async (t) => {
+  // Other holds $0.0005: dear is refused beside cheap's $0.0003; cheap settles for $0.0001, and dear fits other at the
+  // model's next request: no pause, and the run goes on.
+  const answered = {};
+  const { row, budgets } = await budgetedRun(t, { timeUsd: 10, otherUsd: 0.0005, allowances: [] }, openBeside(answered, 0.0001));
   assert.match(answered.dear ?? "", /could cost up to \$0\.0003/, `dear refused while cheap held: ${JSON.stringify(answered)}`);
   assert.equal(answered.cheap, "submitted, settled");
   assert.deepEqual([row.state, budgets.length], ["ended", 0], `dear fits other at landing: no pause: ${JSON.stringify({ row: [row.state, row.summary], budgets })}`);
+});
+
+test("a paid call its other budget refused, still past other as it lands, is said again with other's figures then: what the call beside it settled for, nothing held", async (t) => {
+  // Other holds $0.0005: cheap settles for $0.00025, so dear ($0.0003) is still $0.00005 past it at the model's next
+  // request. The pause names other as it is then, not as it was at the refusal ($0 spent, cheap's $0.0003 held).
+  const answered = {};
+  const { row, budgets } = await budgetedRun(t, { timeUsd: 10, otherUsd: 0.0005, allowances: [] }, openBeside(answered, 0.00025));
+  assert.match(answered.dear ?? "", /could cost up to \$0\.0003/, `dear refused while cheap held: ${JSON.stringify(answered)}`);
+  assert.equal(row.state, "parked");
+  assert.equal(budgets.length, 1, JSON.stringify(budgets));
+  const { pending } = budgets[0];
+  assert.deepEqual(pending.budgets?.map((line) => [line.budget, line.spent_usd, line.held_usd]), [["other", 0.00025, 0]], `other as it is at landing: ${JSON.stringify(pending)}`);
+  assert.equal(pending.raise?.budget, "other", JSON.stringify(pending));
+  assert.match(budgets[0].words, /the next step, dear, could cost up to \$0\.0003/, budgets[0].words);
 });
 
 test("a priced MCP call the run's cap has no room for parks the run at its next request with the cap's figures, nothing sent", async (t) => {
