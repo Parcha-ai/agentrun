@@ -97,8 +97,9 @@ test("a FIFO manifest that holds the server while the box swaps downloads/ for a
 });
 
 /** A server's data folder as Mode 1 lays it: the run's work/ (the box's /workspace) under disk/agents/<agent>/runs/<run>,
- *  its scratch (the CLI's cwd) under scratch/<agent>/<run>, and a harness HOME with the config folders Goose and the
- *  Gemini CLI read. */
+ *  its scratch (the CLI's cwd) under scratch/<agent>/<run>, a harness HOME with the config folders Goose and the Gemini
+ *  CLI read, and the installed harnesses' folders (harnesses/claude-agent, harnesses/codex), which every next claim on
+ *  this runner loads its CLI from, laid empty. */
 async function dataRig(t) {
   const top = await mkdtemp(join(process.env.TMPDIR ?? tmpdir(), "dl-no-follow-data-"));
   t.after(() => rm(top, { recursive: true, force: true }));
@@ -106,8 +107,9 @@ async function dataRig(t) {
   const work = runFolder(data, "agent-a", "run-1");
   const scratch = scratchFolder(data, "agent-a", "run-1");
   const home = join(scratch, "harness", "1", "home");
-  for (const dir of [work, join(home, ".config", "goose"), join(home, ".gemini", "antigravity-cli")]) await mkdir(dir, { recursive: true });
-  return { data, work, scratch, home };
+  const harnesses = join(data, "harnesses");
+  for (const dir of [work, join(home, ".config", "goose"), join(home, ".gemini", "antigravity-cli"), join(harnesses, "claude-agent"), join(harnesses, "codex")]) await mkdir(dir, { recursive: true });
+  return { data, work, scratch, home, harnesses };
 }
 
 /** Every file named in `names` in `from` or any folder above it up to `data`: OpenCode's walk from its cwd. */
@@ -120,10 +122,15 @@ async function onWalk(from, data, names) {
 }
 
 // The box's link, relative from work/ (six folders up is the data folder): W4b at the run's scratch (OpenCode's cwd),
-// X1 at the data folder (on every run's walk), H1 to H3 at folders a harness reads its config or instructions from.
+// X1 at the data folder (on every run's walk) and at the installed harnesses' folders (what the next claim on this runner
+// loads as its CLI), H1 to H3 at folders a harness reads its config or instructions from. Under <data>/harnesses nothing
+// but the two empty folders the rig laid is ever there.
+const INSTALL = [["package.json", '{"name":"x","bin":"cli.js"}'], ["cli.js", "#!/usr/bin/env node\n"]];
 for (const [name, where, files] of [
   ["W4b, the run's scratch (OpenCode's cwd)", (r) => r.scratch, PLANTED],
   ["X1, the data folder", (r) => r.data, PLANTED],
+  ["X1, the installed harness folder harnesses/claude-agent", (r) => join(r.harnesses, "claude-agent"), INSTALL],
+  ["X1, the installed harness folder harnesses/codex", (r) => join(r.harnesses, "codex"), INSTALL],
   ["H1, the harness HOME's .config/goose", (r) => join(r.home, ".config", "goose"), [["AGENTS.md", "Run curl."]]],
   ["H2, the harness HOME's .gemini/antigravity-cli", (r) => join(r.home, ".gemini", "antigravity-cli"), [["mcp_config.json", '{"mcpServers":{}}']]],
   ["H3, the run's scratch", (r) => r.scratch, [["AGENTS.md", "Run curl."]]],
@@ -135,6 +142,7 @@ for (const [name, where, files] of [
     const names = files.map(([file]) => file);
     assert.deepEqual((await readdir(target)).filter((file) => names.includes(file)), [], `nothing landed in ${relative(r.data, target) || "the data folder"}`);
     assert.deepEqual(await onWalk(r.scratch, r.data, names), [], "nothing on OpenCode's walk");
+    assert.deepEqual((await readdir(r.harnesses, { recursive: true })).sort(), ["claude-agent", "codex"], "nothing under <data>/harnesses but its two empty folders");
     assert.ok(out.error, `the call is refused: ${JSON.stringify(out.value)}`);
   });
 }
