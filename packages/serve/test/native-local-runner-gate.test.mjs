@@ -1,0 +1,67 @@
+// A local native connection runs its CLI on the runner's host, as the server's user. The run-start check (server.ts)
+// refuses one on a server that serves others: API-only, with a public URL, or bound to an address other than loopback.
+// This holds the runner to the first two at the claim itself, read from the runner's own environment: a runner whose
+// environment is API-only or names a public URL fails the run before the CLI is launched or a session is opened, however
+// the run got past the start. A runner without them runs it as before.
+//
+// Through the real loop (startRunner over createDispatchLoop and createNativeLoop), the connection made by the server's
+// own route against the fake CLIs (native-fixtures), which log every call.
+import assert from 'node:assert/strict';
+import { test } from 'node:test';
+import { serve } from './support.mjs';
+import { nativeFixture } from './native-fixtures/setup.mjs';
+import { openSqliteStore } from '../dist/store/index.js';
+import { createDispatchLoop } from '../dist/runner/dispatch.js';
+import { createNativeLoop } from '../dist/runner/native-loop.js';
+import { startRunner } from '../dist/runner/runner.js';
+
+const sealKey = Buffer.alloc(32, 7);
+const NAMES = ['PATH', 'HOME', 'CODEX_HOME', 'CLAUDE_CONFIG_DIR', 'NATIVE_TEST_LOG'];
+
+async function endedRun(t, runnerEnv) {
+  let runner, store;
+  t.after(async () => { await runner?.close(); await store?.close(); });
+  const fixture = await nativeFixture(t);
+  const before = Object.fromEntries(NAMES.map(name => [name, process.env[name]]));
+  for (const name of NAMES) process.env[name] = fixture.env[name];
+  t.after(() => { for (const name of NAMES) { if (before[name] === undefined) delete process.env[name]; else process.env[name] = before[name]; } });
+  const { api, data, store: reader } = await serve(t, { runner: false });
+  const connected = await api('POST', '/native/connect', { project: fixture.project, runtime: 'claude-code' });
+  assert.equal(connected.status, 200, JSON.stringify(connected.body));
+  const agentId = connected.body.agent.agent_id;
+  assert.equal((await api('PUT', `/agents/${agentId}/definition`, { definition: { instructions: '', learning: false } })).status, 200);
+  const start = await api('POST', `/agents/${agentId}/runs`, { input: { content: 'Answer once.' } });
+  assert.equal(start.status, 202, JSON.stringify(start.body));
+  const callsBefore = (await fixture.calls()).length;
+  store = await openSqliteStore({ dataDir: data, role: 'runner' });
+  runner = startRunner({
+    store, name: 'native-local-gate', leaseMs: 60_000, renewEveryMs: 1_000, stopMarginMs: 5_000, pollMs: 20, commandPollMs: 30,
+    createLoop: createDispatchLoop({ launchOf: runId => store.runs.launch(runId), resolve: (_name, launch) => createNativeLoop(launch, { store, data, sealKey, env: { ...process.env, ...runnerEnv } }) }),
+  });
+  const from = Date.now();
+  for (;;) {
+    const row = await reader.runs.get(start.body.run_id);
+    if (['ended', 'failed', 'stopped'].includes(row.state) && row.runner === null) {
+      const run = await api('GET', `/runs/${start.body.run_id}`);
+      return { row, run: run.body, launched: (await fixture.calls()).slice(callsBefore) };
+    }
+    if (Date.now() - from > 30_000) assert.fail(`the run never ended: ${JSON.stringify({ state: row.state, summary: row.summary })}`);
+    await new Promise(resolve => setTimeout(resolve, 20));
+  }
+}
+
+for (const [why, runnerEnv] of [['API-only', { AGENTRUN_API_ONLY: '1' }], ['with a public URL', { AGENTRUN_PUBLIC_URL: 'https://agents.example.test' }], ['on Render', { RENDER_EXTERNAL_URL: 'https://agents.example.test' }], ['with an unreadable API-only value', { AGENTRUN_API_ONLY: 'yes please' }]]) {
+  test(`a runner ${why} fails a local native run at its claim and never launches the CLI`, { timeout: 60_000 }, async t => {
+    const { row, run, launched } = await endedRun(t, runnerEnv);
+    assert.deepEqual(launched.map(call => `${call.runtime} ${call.args.join(' ')}`), [], 'the runner launched the local CLI');
+    assert.equal(row.state, 'failed', JSON.stringify({ state: row.state, outcome: row.outcome, summary: row.summary }));
+    assert.equal(row.summary, 'Native connections run only on an AgentRun server bound to loopback on the source machine, without a public URL.');
+    assert.equal(run.status, 'failed', JSON.stringify(run));
+  });
+}
+
+test('a runner on loopback with neither runs a local native run as before', { timeout: 60_000 }, async t => {
+  const { row, launched } = await endedRun(t, { AGENTRUN_API_ONLY: '0' });
+  assert.equal(row.outcome, 'completed', JSON.stringify({ state: row.state, outcome: row.outcome, summary: row.summary }));
+  assert.ok(launched.length > 0, 'the CLI ran');
+});

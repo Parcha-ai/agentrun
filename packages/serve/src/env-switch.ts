@@ -36,6 +36,22 @@ export function switchFrom(name: keyof typeof MEANS, env: NodeJS.ProcessEnv = pr
   throw new TypeError(`${name} is 1 (${on}) or 0${off === undefined ? "" : ` (${off})`}, not ${JSON.stringify(env[name])}`);
 }
 
+/** Where a server says it is reached at a public URL: AGENTRUN_PUBLIC_URL, else Render's RENDER_EXTERNAL_URL (cli.ts). */
+export const PUBLIC_URL_ENVS = ["AGENTRUN_PUBLIC_URL", "RENDER_EXTERNAL_URL"] as const;
+
+/** Whether `env` says its server serves others: API-only (AGENTRUN_API_ONLY on), or reached at a public URL
+ *  (PUBLIC_URL_ENVS). Read where the person's own machine is reached as the server's user (a local native run at its
+ *  claim, a local source's capture), in the process that does it, whatever the run's start or a route checked. An
+ *  API-only value that is neither on nor off reads as on. */
+export function servesOthersByEnv(env: NodeJS.ProcessEnv): boolean {
+  try {
+    if (switchFrom(API_ONLY_ENV, env)) return true;
+  } catch {
+    return true;
+  }
+  return PUBLIC_URL_ENVS.some((name) => (env[name]?.trim() ?? "") !== "");
+}
+
 /** Whether Jev is off for the web tools under `env`: AGENTRUN_WEB_JEV_OFF on. The CLI refuses any other value at start;
  *  one met later (a runner's claim) reads as off, so a typo never turns Jev on. */
 export function webJevOff(env: NodeJS.ProcessEnv): boolean {
