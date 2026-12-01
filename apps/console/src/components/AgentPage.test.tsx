@@ -140,7 +140,7 @@ describe("AgentPage overview and run workspace", () => {
     expect(page.fact("Revision")?.textContent).toBe("rev 3 of 3");
     expect(page.fact("Model")?.textContent).toBe(`${editorCaps.harnesses.find((h) => h.id === "pi")!.default_model} (default)`);
     expect(page.fact("Status")?.textContent).toBe("Active");
-    // Run it here (GRE-4832): the run box heads the workspace, over the tabs; nothing starts until Run.
+    // Run it here: the run box heads the workspace, over the tabs; nothing starts until Run.
     const box = page.host.querySelector('[aria-label="Agent workspace"] [data-run-here] section[aria-label="Start a run"]');
     expect(box).toBeTruthy();
     expect(box!.compareDocumentPosition(page.host.querySelector('[aria-label="Agent workspace"] table[aria-label="Runs"]')!) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
@@ -168,7 +168,7 @@ describe("AgentPage overview and run workspace", () => {
     expect(location.hash).toBe("#/agents");
   });
 
-  it("runs an existing agent from its own page in one action: type, Run, and its run's page opens (GRE-4832)", async () => {
+  it("runs an existing agent from its own page in one action: type, Run, and its run's page opens", async () => {
     const page = await open(agentFixture("invoice-checker"));
     page.starts.mockResolvedValue({ status: 201, run: { run_id: "run_here_1" } });
     const box = page.host.querySelector<HTMLElement>("[data-run-here]")!;

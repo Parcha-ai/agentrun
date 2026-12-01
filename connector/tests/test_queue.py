@@ -8,7 +8,7 @@ import threading
 from types import SimpleNamespace
 import unittest
 
-from agentrun_cli.queue import Queue
+from agentrun_connector.queue import Queue
 
 MAX_WIRE_SEQUENCE = (1 << 53) - 1
 

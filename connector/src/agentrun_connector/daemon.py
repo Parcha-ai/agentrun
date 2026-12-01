@@ -198,7 +198,7 @@ def start(state, interval=30):
     log_fd = os.open(state.directory / "daemon.log", os.O_APPEND | os.O_CREAT | os.O_WRONLY | os.O_NOFOLLOW, 0o600)
     child = None
     try:
-        child = subprocess.Popen([sys.executable, "-I", "-m", "agentrun_cli", "daemon", "start", "--foreground",
+        child = subprocess.Popen([sys.executable, "-I", "-m", "agentrun_connector", "daemon", "start", "--foreground",
                                   "--state-dir", str(state.directory), "--interval", str(interval), "--ready-fd", str(write_fd)],
                                  stdin=subprocess.DEVNULL, stdout=log_fd, stderr=log_fd, start_new_session=True,
                                  pass_fds=(write_fd,))

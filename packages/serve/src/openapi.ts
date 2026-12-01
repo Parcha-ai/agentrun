@@ -1560,13 +1560,35 @@ const TRIGGER_SOURCE = sourceSchemaOf(TRIGGER_ADAPTERS);
  *  signature and accept, absent when the write left them out). */
 const sentOf = (adapters: readonly TriggerAdapter[]) => ({ ...sourceSchemaOf(adapters), oneOf: adapters.flatMap((a) => a.sent ?? a.schemas) });
 const TRIGGER_SOURCE_SENT = sentOf(TRIGGER_ADAPTERS);
+/** budgets/1: a run's budgets (run-limits.ts), as a run body, a trigger's target, a raise's answer and a run's cost carry
+ *  them. */
+const RUN_LIMITS_FIGURES = {
+  time_usd: { type: "number", minimum: 0, description: "The dollars of computer and browser time the run may spend beyond its providers' allowances. 0 or more." },
+  other_usd: { type: "number", minimum: 0, description: "The dollars of everything else (model requests, paid tool calls) the run may spend beyond its providers' allowances. 0 or more." },
+};
+const RUN_LIMITS_ALLOWANCE = {
+  type: "object", additionalProperties: false, required: ["provider", "usd"],
+  properties: {
+    provider: { type: "string", minLength: 1, description: "The provider whose charges it pays, named letter for letter as its charges name it: a computer or browser provider GET /v2/settings/prices lists, or a model provider whose key this server takes (anthropic, openai, particle, openrouter). Any other name, another case among them, is `422 not_an_option`." },
+    usd: { type: "number", exclusiveMinimum: 0, description: "Its dollars, above 0." },
+  },
+};
+const RUN_LIMITS = {
+  type: "object", additionalProperties: false, required: ["time_usd", "other_usd"],
+  properties: {
+    ...RUN_LIMITS_FIGURES,
+    allowances: { type: "array", items: RUN_LIMITS_ALLOWANCE, description: "What each provider's own allowance pays: each provider at most once (422 `duplicate` at its `provider`). Absent: none. Always sent on a read, `[]` for none." },
+  },
+  description: "The run's budgets: its cap split into `time_usd`, `other_usd` and each provider's allowance, which add up to `max_cost_usd` within 1e-9 (422 `invalid` at `limits` otherwise); with no `max_cost_usd`, the cap is their sum, and $0 in all is 422. Kept with the run and shown on its `cost.limits`. This server enforces only the cap they add up to: `capabilities.budgets.limits` is false while it does, and turns true once it enforces each budget.",
+  "x-agentrun-serve": "budgets/1",
+};
 const START_RUN = closedWith(
   {
     kind: { const: "start_run" },
     agent_id: { type: "string", description: "The agent whose run each firing starts, an agentic agent or a workflow: capped either way." },
     input: { type: "object", description: "The run's input, as POST /agents/{agent_id}/runs takes it: `{content}`. Each run's content ends with a line naming the trigger and the time it fired for, in its zone." },
   },
-  { effort: { $ref: "#/components/schemas/Effort" }, max_cost_usd: { type: "number", exclusiveMinimum: 0, description: "Each run's spend cap. Absent, the agent's default (its definition's `max_cost_usd`) as it stands when the firing starts; one of the two is required, so every run a trigger starts is capped: a target with neither is 422, and a firing that finds neither (the agent's default removed since) fails. The exception is a connected (native) agent, whose own CLI keeps its own limits: its target takes no max_cost_usd and no effort (422 not_allowed), and its runs start uncapped." } },
+  { limits: { ...RUN_LIMITS, description: "Each run's budgets, as POST /agents/{agent_id}/runs takes them: they split `max_cost_usd`, and with no `max_cost_usd` the target's cap is their sum (read back as its `max_cost_usd`). A connected (native) agent's target takes none (422 `not_allowed`)." }, effort: { $ref: "#/components/schemas/Effort" }, max_cost_usd: { type: "number", exclusiveMinimum: 0, description: "Each run's spend cap. Absent, the agent's default (its definition's `max_cost_usd`) as it stands when the firing starts; one of the two is required, so every run a trigger starts is capped: a target with neither is 422, and a firing that finds neither (the agent's default removed since) fails. The exception is a connected (native) agent, whose own CLI keeps its own limits: its target takes no max_cost_usd and no effort (422 not_allowed), and its runs start uncapped." } },
 );
 const TRIGGER_TARGET = {
   oneOf: [
@@ -2900,16 +2922,19 @@ const EXTENSIONS: Record<string, Record<string, Json>> = {
     },
     patch: {
       operationId: "raiseRunCap", tags: ["runs"], summary: "Raise a run's spend cap",
-      description: "Raises `max_cost_usd` of a run that named one, agentic or workflow; only a raise: the new cap is above the run's current cap, its last raise included (422 otherwise, and for a run with no cap); the same raise sent again (a retry) changes nothing and answers as the first did. The run's serve.json keeps it before anything else, so its next process and a server started again run under it. A run paused at its cap (`pending.kind` budget) goes on: the answer comes at once (`resumed` true, its `message_id`), and once its process has been let go the server sends it one follow-up turn under that id, \"The cap was raised to $X; continue the task.\", which runs under the new cap; it is sent once, by a server started again if this one stopped before it went. A second raise before it goes answers the same `message_id`; one that cannot be sent is tried again, then the run ends failed, saying why. Caps within 1e-9 are the same cap. A run working holds the new cap from its next step; a step already under way keeps the cap it was admitted at (`note` says so). A workflow run takes no follow-up: paused at its cap, the step that waits there is judged again under the new cap in its process, or, once the pause let its process go (10 minutes on), the run is opened again under it and resumes from its journal, sending no completed node again (`resumed` true, no `message_id`); a working one's process holds the new cap from its next check. 409 not_continuable for an ended run, and for a run a person stopped (send it a message to go on, then raise its cap).",
+      description: "Raises `max_cost_usd` of a run that named one, agentic or workflow; only a raise: the new cap is above the run's current cap, its last raise included (422 otherwise, and for a run with no cap); the same raise sent again (a retry) changes nothing and answers as the first did. The run's serve.json keeps it before anything else, so its next process and a server started again run under it. A run paused at its cap (`pending.kind` budget) goes on: the answer comes at once (`resumed` true, its `message_id`), and once its process has been let go the server sends it one follow-up turn under that id, \"The cap was raised to $X; continue the task.\", which runs under the new cap; it is sent once, by a server started again if this one stopped before it went. A second raise before it goes answers the same `message_id`; one that cannot be sent is tried again, then the run ends failed, saying why. Caps within 1e-9 are the same cap. A run working holds the new cap from its next step; a step already under way keeps the cap it was admitted at (`note` says so). A workflow run takes no follow-up: paused at its cap, the step that waits there is judged again under the new cap in its process, or, once the pause let its process go (10 minutes on), the run is opened again under it and resumes from its journal, sending no completed node again (`resumed` true, no `message_id`); a working one's process holds the new cap from its next check. 409 not_continuable for an ended run, and for a run a person stopped (send it a message to go on, then raise its cap). A run started with budgets (`limits`) is raised by them: send `limits`, and the cap rises to their new sum. Each raise of budgets builds on the newest one sent, taken by the run yet or not, so two sent close together keep both; 412 precondition_failed when other raises kept landing while it was written (read the run and send it again).",
       parameters: [ref("parameters/RunId")],
-      requestBody: { required: true, content: { "application/json": { schema: { type: "object", additionalProperties: false, required: ["max_cost_usd"], properties: { max_cost_usd: { type: "number", exclusiveMinimum: 0, description: "The new cap, above the run's current cap." } } } } } },
+      requestBody: { required: true, content: { "application/json": { schema: { type: "object", additionalProperties: false, properties: {
+        max_cost_usd: { type: "number", exclusiveMinimum: 0, description: "The new cap, above the run's current cap. Required without `limits`; beside them, their new sum (422 `invalid` otherwise). A run started with budgets takes no cap alone (422 `not_allowed`: send `limits`)." },
+        limits: { type: "object", additionalProperties: false, properties: { ...RUN_LIMITS_FIGURES, allowances: { type: "array", items: RUN_LIMITS_ALLOWANCE, description: "The allowances to raise or add, each provider at most once: one the run has is raised to this figure, a new one is added, and one left out keeps its own." } }, description: "A run started with budgets (`limits`) raises them: every figure given is at least the run's own (422 `invalid` at it otherwise), a figure left out keeps its own, and the run's cap is raised to their new sum, as a raise of `max_cost_usd` is; a raise that raises none is 422 `invalid` at `limits`. A run started without budgets gains none (422 `not_allowed`).", "x-agentrun-serve": "budgets/1" },
+      } } } } },
       responses: {
         "200": json({ type: "object", additionalProperties: false, required: ["run_id", "max_cost_usd", "resumed", "status", "state"], properties: {
-          run_id: { type: "string" }, max_cost_usd: { type: "number" }, resumed: { type: "boolean", description: "A run paused at its cap goes on: its follow-up turn is sent once its process has been let go." },
+          run_id: { type: "string" }, max_cost_usd: { type: "number" }, limits: { ...RUN_LIMITS, description: "On a raise of budgets: the run's budgets as raised, `max_cost_usd` their sum." }, resumed: { type: "boolean", description: "A run paused at its cap goes on: its follow-up turn is sent once its process has been let go." },
           message_id: { type: "string", description: "That follow-up's id, when `resumed`." }, note: { type: "string", description: "Said when the run is working: the raised cap holds from its next step, and a step already under way keeps the cap it was admitted at." },
           status: ref("schemas/RunStatus"), state: ref("schemas/RunState"),
         } }, "The run, its cap raised."),
-        ...errors(401, 404, 409, 422, 429, 500),
+        ...errors(401, 404, 409, 412, 422, 429, 500),
       },
       "x-agentrun-serve": "cappause/1",
     },
@@ -4132,7 +4157,7 @@ const CONSOLE_URL = (what: string): Json => ({ type: "string", format: "uri", de
 /** The RUN_FIELDS every run's view and summary hold (runs.ts): required, beside the contract's. */
 export const RUN_FIELDS_SENT = ["revision", "kind", "archived_at"];
 /** The capabilities every answer carries beside the contract's required ones (server.ts capabilitiesWith). */
-export const CAPABILITIES_SENT = ["learning_model", "models", "places", "tools", "learning", "switches", "harnesses"];
+export const CAPABILITIES_SENT = ["learning_model", "models", "places", "tools", "learning", "switches", "harnesses", "budgets"];
 /** This server's own agent fields every agent answer carries (agents-store.ts agentView): required, beside the contract's. */
 export const AGENT_FIELDS_SENT = ["kind", "revision", "revisions", "archived_at"];
 /** The field every saved sign-in is sent with beside the contract's, required: `secret`, its one secret's metadata
@@ -4280,8 +4305,8 @@ const RUN_PLACE: Json = {
 };
 /** inlineagent/1: an agent's reference in the system that owns it, as POST /runs names it. */
 const EXTERNAL_REF = closed({
-  source: { type: "string", pattern: EXTERNAL_NAME.source, description: "The system that owns the agent, such as `grep`. No colon." },
-  kind: { type: "string", pattern: EXTERNAL_NAME.source, description: "What the agent is there, such as `expert`. No colon." },
+  source: { type: "string", pattern: EXTERNAL_NAME.source, description: "The system that owns the agent, such as `acme`. No colon." },
+  kind: { type: "string", pattern: EXTERNAL_NAME.source, description: "What the agent is there, such as `agent` or `playbook`. No colon." },
   id: { type: "string", minLength: 1, maxLength: 255, description: "The agent's id there." },
   version: { oneOf: [{ type: "string", minLength: 1, maxLength: 128 }, { type: "integer", minimum: 0 }], description: "The version there of the definition sent: one revision here per version, kept as text (7 and \"7\" are one version). A version's definition never changes: another under a version already run is 409 external_body_conflict." },
 }, "The agent's reference in the system that owns it: one agent here per source, kind and id; one revision per version.") as Json & { properties: Record<string, Json> };
@@ -4353,6 +4378,7 @@ const FIELD_EXTENSIONS: Record<string, Record<string, Json>> = {
   Cost: {
     ...SO_FAR,
     ...CREDIT_FIELDS,
+    limits: { ...RUN_LIMITS, description: "The budgets `cap_usd` is split into, as the run's start named them and its newest raise its runner took left them (`allowances` always sent, `[]` for none). Absent on a run started without them. What each has used is not said here: this server enforces only `cap_usd` (`capabilities.budgets.limits` false)." },
     // costunknown/1: why an ended run's cost is unknown when no charge it counts says so.
     unknown: { type: "string", enum: ["booking_unread"], description: "Set only on a run that has ended, beside a null `usd` that neither `unpriced` nor `upper_bound` explains: why its cost is unknown. `booking_unread`: its end could not read the run's booking within its bound and stored the cost unknown, and this read found no booked request to read it from. A reader that bills holds the run, as on any null. Absent whenever the booking reads: an end that stored its cost unknown while the booking is priced reads the booking's figure (and `unpriced` with `so_far_usd` beside a null for a charge of no known cost).", "x-agentrun-serve": "costunknown/1" },
     // costbasis/1: a run's tokens beside its cost.
@@ -4390,6 +4416,7 @@ const FIELD_EXTENSIONS: Record<string, Record<string, Json>> = {
     },
   },
   RunCreate: {
+    limits: RUN_LIMITS,
     model_key: RUN_MODEL_KEY,
     keys: RUN_TOOL_KEYS,
     mcp_auth: { ...MCP_RUN_AUTH, description: `${MCP_RUN_AUTH.description as string} Each names a saved MCP server that takes that shape: headers for one whose \`auth.type\` is per_run, a binding for a per-run Composio server (422 at \`mcp_auth.<server>\` otherwise, and at the binding's field for a malformed user or account, no run made). Sealed into the run's launch for its life, read at each claim, and erased by the write that ends it; never in its saved body, its timeline, its view or an Idempotency-Key's fingerprint (a retry with a new credential answers the first request's run).` },
@@ -4428,7 +4455,7 @@ const FIELD_EXTENSIONS: Record<string, Record<string, Json>> = {
       "x-agentrun-serve": "launchhook/1",
     },
   },
-  // inflight/1: what a live run waits on now, beside its page's rows (in-flight.ts, GRE-4835).
+  // inflight/1: what a live run waits on now, beside its page's rows (in-flight.ts).
   TimelinePage: {
     in_flight: {
       type: "array",
@@ -4786,6 +4813,12 @@ const FIELD_EXTENSIONS: Record<string, Record<string, Json>> = {
     warnings: { type: "array", items: ref("schemas/InputIssue"), description: "What this host still lacks for the agent to run, as a create (POST /agents) or a commit (PUT .../definition) answers it, the same shape apply's warnings take. Absent from every other answer (GET and list never send it).", "x-agentrun-serve": "warnings/1" },
   },
   Capabilities: {
+    budgets: {
+      type: "object", additionalProperties: false, required: ["limits"],
+      properties: { limits: { type: "boolean", description: "Whether this server enforces each of a run's budgets (`limits` on a run create, a trigger's target and PATCH /runs/{run_id}). False: it takes, keeps, shows and raises them, and enforces only the cap they add up to, so a caller that needs each budget held sends none." } },
+      description: "What this server does with a run's budgets.",
+      "x-agentrun-serve": "budgets/1",
+    },
     learning_model: { ...LEARNING_MODEL, "x-agentrun-serve": "learningmodel/1" },
     store_schema: {
       type: "object", additionalProperties: false, required: ["version", "runner_floor", "known"],
@@ -5108,7 +5141,7 @@ export const REQUEST_EXAMPLES: Record<string, Record<string, { summary: string; 
     agentic: {
       summary: "A run, capped at $1, of version 3 of an agent another system owns, given inline",
       value: {
-        external: { source: "grep", kind: "expert", id: "due-diligence", version: 3 },
+        external: { source: "acme", kind: "agent", id: "due-diligence", version: 3 },
         definition: { name: "Due diligence", instructions: "Research the company you are given on the web and write a short brief: what it does, who runs it, red flags, and the sources you read.", tools: ["web_search", "web_fetch"] },
         input: { content: "Research https://stripe.com and write the brief." },
         max_cost_usd: 1,

@@ -9,6 +9,10 @@ import { test } from "node:test";
 import { BACKGROUND_CONTEXT } from "@earendil-works/chord/context";
 import { commitWrites } from "@earendil-works/pi-durable/testing";
 import { agentWithRevision, storeOn } from "./store-helpers.mjs";
+import { mkdtemp, rm } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { FAUX, startServe } from "./support.mjs";
 
 const { createLister, KEYS_SETTING } = await import("../dist/run-listing.js");
 const { withSecrets } = await import("../dist/secrets.js");
@@ -41,16 +45,38 @@ async function start(t, store, deps) {
 const SEAL = randomBytes(32);
 const deps = (env, secrets = ["Zq8VbN3xLmT6pR2wYk9HsD4f"], sealKey = SEAL) => ({ origin: "http://127.0.0.1:7340", serverSecrets: () => secrets, sealKey, keyEnv: () => env });
 
+// A gateway set where AgentRun starts: every refused key a failed run's words name becomes the gateway's (key-refusal.ts
+// runKeyOf), so the words move.
+const GATEWAY = { AGENT_MODEL_BASE_URL: "http://127.0.0.1:9/v1" };
+
 test("a start with the same secrets and key environment as the last one rebuilds no failed run's listing; one where either moved rebuilds each failed run's, and no other", { timeout: 120_000 }, async (t) => {
   const { store } = await storeOn(t);
   await seed(store, { failed: 6, ended: 3 });
-  const env = { AGENTRUN_TEST_SETTING: "one", PATH: "/usr/bin" };
+  const env = { PATH: "/usr/bin" };
   assert.equal(await start(t, store, deps(env)), 9, "the first start builds every listing");
   assert.equal(await start(t, store, deps({ ...env })), 0, "a restart where nothing those words read moved builds none");
-  assert.equal(await start(t, store, deps({ ...env, AGENTRUN_TEST_SETTING: "two" })), 6, "a moved environment rebuilds each failed run's listing");
-  assert.equal(await start(t, store, deps({ ...env, AGENTRUN_TEST_SETTING: "two" })), 0, "and the start after it, nothing moved, none");
-  assert.equal(await start(t, store, deps({ ...env, AGENTRUN_TEST_SETTING: "two" }, ["Zq8VbN3xLmT6pR2wYk9HsD4f", "Hn7cWq2LpX9mRt4VzK8sB3dJ"])), 6, "a new secret rebuilds each failed run's listing");
-  assert.equal(await start(t, store, deps({ ...env, AGENTRUN_TEST_SETTING: "two" }, ["Hn7cWq2LpX9mRt4VzK8sB3dJ", "Zq8VbN3xLmT6pR2wYk9HsD4f"])), 0, "the same secrets in another order are the same secrets");
+  assert.equal(await start(t, store, deps({ ...env, ...GATEWAY })), 6, "a moved environment rebuilds each failed run's listing");
+  assert.equal(await start(t, store, deps({ ...env, ...GATEWAY })), 0, "and the start after it, nothing moved, none");
+  assert.equal(await start(t, store, deps({ ...env, ...GATEWAY }, ["Zq8VbN3xLmT6pR2wYk9HsD4f", "Hn7cWq2LpX9mRt4VzK8sB3dJ"])), 6, "a new secret rebuilds each failed run's listing");
+  assert.equal(await start(t, store, deps({ ...env, ...GATEWAY }, ["Hn7cWq2LpX9mRt4VzK8sB3dJ", "Zq8VbN3xLmT6pR2wYk9HsD4f"])), 0, "the same secrets in another order are the same secrets");
+});
+
+test("a start whose environment moved only where no error word reads (each pod's own HOSTNAME, a deploy's own variables) rebuilds no failed run's listing", { timeout: 120_000 }, async (t) => {
+  const { store } = await storeOn(t);
+  await seed(store, { failed: 6, ended: 3 });
+  const pod = (name, deploy) => ({ PATH: "/usr/bin", HOSTNAME: name, KUBERNETES_SERVICE_PORT: "443", AGENTRUN_TEST_DEPLOY: deploy });
+  assert.equal(await start(t, store, deps(pod("agentrun-7d9f8c6b5-x2k4q", "one"))), 9);
+  assert.equal(await start(t, store, deps(pod("agentrun-5c4b7f9d8-m8z1w", "two"))), 0, "a new pod, a new deploy: the words read the same keys, none rebuilt");
+});
+
+test("a start whose environment moved only what another harness's error words read (not the default harness's) rebuilds each failed run's listing", { timeout: 120_000 }, async (t) => {
+  const { store } = await storeOn(t);
+  await seed(store, { failed: 6, ended: 3 });
+  // With only an OpenRouter key, a run on claude-agent (or goose) is refused that key; with Anthropic's own endpoint set
+  // beside it, the run is refused Anthropic's key instead. A pi run's words name OpenRouter's key either way.
+  const env = { PATH: "/usr/bin", OPENROUTER_API_KEY: "o".repeat(20) };
+  assert.equal(await start(t, store, deps(env)), 9);
+  assert.equal(await start(t, store, deps({ ...env, ANTHROPIC_BASE_URL: "http://127.0.0.1:9" })), 6, "another harness's refused key moved: each failed run's listing is rebuilt");
 });
 
 test("a key saved while the server runs still rebuilds each failed run's listing at once (Lister.keysChanged)", { timeout: 120_000 }, async (t) => {
@@ -91,7 +117,7 @@ test("a server with no seal key rebuilds each failed run's listing at every star
   assert.equal(await store.settings.get(KEYS_SETTING), undefined);
 });
 
-test("a key moved to another name, or from the server's own to a saved one, its value the same, rebuilds each failed run's listing: the server's keys do not enumerate (withSecrets), and the name decides which key a refusal names", { timeout: 120_000 }, async (t) => {
+test("a key moved to another name, its value the same, rebuilds each failed run's listing: the server's keys do not enumerate (withSecrets), and the name decides which key a refusal names; the same key turned from saved to the server's own names the same key, and rebuilds none", { timeout: 120_000 }, async (t) => {
   const { store } = await storeOn(t);
   await seed(store, { failed: 3, ended: 1 });
   const [first, second] = ["OPENAI_API_KEY", "OPENROUTER_API_KEY"];
@@ -107,5 +133,49 @@ test("a key moved to another name, or from the server's own to a saved one, its 
   assert.equal(await start(t, store, deps(savedUnder(first), [value])), 0, "the same key saved under the same name: none");
   assert.equal(await start(t, store, deps(savedUnder(second), [value])), 3, "the same value saved under another name: each failed run's");
   process.env[second] = value;
-  assert.equal(await start(t, store, deps(withSecrets({ PATH: "/usr/bin" }, "all", () => undefined), [value])), 3, "the same value under the same name, now the server's own: each failed run's");
+  // A provider's key reads the same in a refusal wherever it was set (key-refusal.ts: its row, set where AgentRun starts
+  // or saved in Settings), so the words don't move.
+  assert.equal(await start(t, store, deps(withSecrets({ PATH: "/usr/bin" }, "all", () => undefined), [value])), 0, "the same value under the same name, now the server's own: the words name the same key, none");
+});
+
+test("each start says once whether it relisted the failed runs' listings and how many rows it marked: a boolean and a count, no value", { timeout: 120_000 }, async (t) => {
+  const { store } = await storeOn(t);
+  await seed(store, { failed: 6, ended: 3 });
+  const env = { AGENTRUN_TEST_SETTING: "one" };
+  const told = async (d) => {
+    const seen = [];
+    const lister = createLister(store, () => d, { idleMs: Infinity, relisted: (fields) => seen.push(fields) });
+    t.after(() => lister.stop());
+    await lister.settled();
+    await lister.settled();
+    await lister.stop();
+    return seen;
+  };
+  assert.deepEqual(await told(deps(env)), [{ keyed: true, marked: 0 }], "the first start keeps no row yet: it relists, and no listing is built to mark");
+  assert.deepEqual(await told(deps(env)), [{ keyed: false, marked: 0 }], "a restart where nothing moved relists none");
+  assert.deepEqual(await told(deps({ ...env, ...GATEWAY })), [{ keyed: true, marked: 6 }], "a moved environment marks each failed run's row");
+  assert.deepEqual(await told({ ...deps(env), sealKey: undefined }), [{ keyed: true, marked: 6 }], "a server with no seal key relists at every start");
+});
+
+test("the server logs the start's relist as run_listing_relist with keyed and marked alone; a restart that moved nothing logs keyed=false", { timeout: 120_000 }, async (t) => {
+  const dir = await mkdtemp(join(process.env.TMPDIR ?? tmpdir(), "agentrun-relist-log-"));
+  t.after(() => rm(dir, { recursive: true, force: true }));
+  const data = join(dir, "agents");
+  const started = async () => {
+    const lines = [];
+    const server = await startServe({ data, port: 0, faux: FAUX, log: (line) => lines.push(line) });
+    try {
+      await server.listingSettled();
+    } finally {
+      await server.close();
+    }
+    return lines.filter((line) => line.includes("event=run_listing_relist"));
+  };
+  const fieldsOf = (line) => line.split(" ").filter((part) => !part.startsWith("at=")).sort();
+  const first = await started();
+  assert.equal(first.length, 1, "one line per start");
+  assert.deepEqual(fieldsOf(first[0]), ["event=run_listing_relist", "keyed=true", "marked=0"]);
+  const again = await started();
+  assert.equal(again.length, 1);
+  assert.deepEqual(fieldsOf(again[0]), ["event=run_listing_relist", "keyed=false", "marked=0"]);
 });

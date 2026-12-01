@@ -66,8 +66,8 @@ export const SMOKE = {
  *  change. A pull request's CI that skipped entry-points.test.mjs let #3689 break its policy in the merge queue. */
 export const TREE_WIDE = {
   // Every tracked script's entry check; every tracked TypeScript's TypeBox use; every package source's doc
-  // checkpoints; every tracked Markdown link.
-  'test:release': ['scripts/entry-points.test.mjs', 'scripts/typebox-out.test.mjs', 'scripts/doc-checkpoint.test.mjs', 'scripts/check-doc-anchors.test.mjs'],
+  // checkpoints; every tracked Markdown link; every tracked text file's published-text findings.
+  'test:release': ['scripts/entry-points.test.mjs', 'scripts/typebox-out.test.mjs', 'scripts/doc-checkpoint.test.mjs', 'scripts/check-doc-anchors.test.mjs', 'scripts/published-text.test.mjs'],
 };
 
 /** Paths outside the packages that every suite may read: a change to one picks its importers and the smoke set only. */

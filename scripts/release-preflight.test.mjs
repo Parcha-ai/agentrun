@@ -212,7 +212,7 @@ test('a high advisory blocks publication, with no exception to admit it: missing
   const report = vulnerabilities => putJson(join(root, '.release/npm-audit.json'), { vulnerabilities, metadata: { vulnerabilities: counts } });
   const before = Date.parse('2026-10-02T00:00:00Z');
   await assert.rejects(checkReleaseAudit(root, counts, before), /High dependency advisories block publication; .release\/npm-audit.json is missing/);
-  // The real list holds no exception (audit-exceptions.mjs): the copy an expired one named blocks.
+  // The real list holds no brace-expansion exception (audit-exceptions.mjs): the copy an expired one named blocks.
   await report({ 'brace-expansion': entry() });
   await assert.rejects(checkReleaseAudit(root, counts, before), /High dependency advisories/);
   await report({ 'brace-expansion': entry({ nodes: ['node_modules/brace-expansion'] }) });
@@ -220,6 +220,18 @@ test('a high advisory blocks publication, with no exception to admit it: missing
   await assert.rejects(checkReleaseAudit(root, { ...counts, high: 2, total: 2 }, before), /differs from the verification receipt/);
   await report({});
   await assert.rejects(checkReleaseAudit(root, counts, before), /npm audit counts high or critical advisories it does not list/);
+}));
+
+test("publication reads the consumer's installed versions from the receipt for a requiredBy exception", () => fixture(async root => {
+  const crossSpawn = { severity: 'critical', isDirect: false, effects: ['@earendil-works/pi-mcp'], nodes: ['node_modules/cross-spawn'],
+    via: [{ url: 'https://github.com/advisories/GHSA-ghv9-86vm-4v8m', severity: 'critical' }] };
+  const piMcp = { severity: 'critical', isDirect: false, effects: [], nodes: ['node_modules/@earendil-works/pi-mcp'], via: ['cross-spawn'] };
+  const counts = { info: 0, low: 0, moderate: 0, high: 0, critical: 2, total: 2 };
+  await putJson(join(root, '.release/npm-audit.json'), { vulnerabilities: { 'cross-spawn': crossSpawn, '@earendil-works/pi-mcp': piMcp }, metadata: { vulnerabilities: counts } });
+  const now = Date.parse('2026-12-01T12:00:00Z');
+  await checkReleaseAudit(root, counts, now, { 'node_modules/cross-spawn': '7.0.6', 'node_modules/@earendil-works/pi-mcp': '1.5.2' });
+  await assert.rejects(checkReleaseAudit(root, counts, now), /Critical dependency advisories block publication/, 'no installed versions, no exception');
+  await assert.rejects(checkReleaseAudit(root, counts, now, { 'node_modules/@earendil-works/pi-mcp': '1.6.0' }), /Critical dependency advisories block publication/);
 }));
 
 test('the release path runs the audit check on the receipt it publishes', () => fixture(async root => {

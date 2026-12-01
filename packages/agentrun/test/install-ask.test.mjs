@@ -1,4 +1,4 @@
-// install.sh asks before it makes AgentRun a service of the user (GRE-4837): want_service, run on its own with the
+// install.sh asks before it makes AgentRun a service of the user: want_service, run on its own with the
 // terminal it asks on standing in as a file. Yes only for y or yes; No for anything else, and always under --no-service;
 // with no terminal to ask in, yes, as the installer did before it asked.
 import assert from "node:assert/strict";

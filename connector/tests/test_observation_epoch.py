@@ -9,9 +9,9 @@ import threading
 import unittest
 from unittest.mock import patch
 
-from agentrun_cli import daemon
-from agentrun_cli.network import APIError
-from agentrun_cli.state import State
+from agentrun_connector import daemon
+from agentrun_connector.network import APIError
+from agentrun_connector.state import State
 import test_cli_process as fixtures
 import test_consent_lifecycle as consent
 import test_heartbeat_epoch as heartbeat

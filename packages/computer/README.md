@@ -16,7 +16,7 @@ import { checkMount, readBackOf, WORKSPACE, type MountSpec } from "@parcha/agent
 
 The package root holds the protocol, the registry and the descriptors, and loads no provider: a provider loads by its
 id (`providerFor(id, options)`, which imports that one provider's file), or from its subpath (`/docker`, `/daytona`,
-`/modal`, `/e2b`, `/orgo`, `/orgo-desktop`, `/phone-harness`, `/browserbase`, `/kernel`, `/local-chrome`, `/boxd`, `/smolcloud`, `/groundbox`, `/vercel`, `/sprites`, `/instabox`, `/northflank`). A provider's
+`/modal`, `/e2b`, `/orgo`, `/orgo-desktop`, `/phone-harness`, `/browserbase`, `/kernel`, `/local-chrome`, `/boxd`, `/smolcloud`, `/groundbox`, `/vercel`, `/sprites`, `/instabox`, `/northflank`, `/maritime`, `/freestyle`). A provider's
 option types (`DockerProviderOptions`, `ModalProviderOptions` and the like) come from its subpath too, not the root.
 
 The package carries the daemon for Linux amd64 and arm64 in `dist/`, so a provider runs it with no Go on the host. A
@@ -699,6 +699,8 @@ live under:
   | `SPRITES_TOKEN` | Fly Sprites' `token`: the name Fly's own CLI reads |
   | `INSTABOX_API_KEY` | InstaBox's `apiKey`: the name InstaBox's own CLI and SDK read |
   | `NORTHFLANK_API_TOKEN`, `NORTHFLANK_COMPUTER_PROJECT_ID`, `NORTHFLANK_COMPUTER_TEAM_ID` | Northflank's `token` (the name Northflank's own client reads), `projectId` (required, no default) and `teamId` (an organisation token's alone) |
+  | `MARITIME_API_KEY` | Maritime's `apiKey`: the name Maritime's own SDK reads |
+  | `FREESTYLE_API_KEY` | Freestyle's `apiKey`: the name Freestyle's own SDK and CLI read |
 
 - **the conformance CLI and the live harness** (`src/conformance/`: the CLI, each provider's conformance module and the
   sweeps) read their own `COMPUTER_<ID>_*` names, the ones the live scripts set, through each module's
@@ -3481,6 +3483,110 @@ ssh2 verifies, whose sha256 is `hostKeyFingerprint`; a taken name answering 409;
 `deleted` record; sshd's port 22 being the one vendor listener; `minimal` being on every paid plan; the 8 KiB metadata
 bound counting compact JSON; a silent SSH channel holding 75 s; and root making a network namespace.
 
+## Freestyle
+
+```ts
+import { providerFor } from "@parcha/agentrun-computer";
+
+// The key is the caller's to pass (serve's FREESTYLE_API_KEY); the machines dial the server's public address.
+const freestyle = await providerFor("freestyle", { apiKey, dial: { url: publicUrl, tokens, hub } });
+const image = await freestyle.prepareImage(); // the sh- id of agentrun-box-<recipe hash>, found or built in the account
+```
+
+A Freestyle computer is a [Freestyle](https://www.freestyle.sh/docs/vms.md) VM with a kernel of its own. It starts from
+one of:
+- the box image's snapshot in the key's account, slug `agentrun-box-<recipe hash>`;
+- another snapshot, by its `sh-` id or its slug;
+- a public snapshot, as `{owner}/{slug}`.
+
+Freestyle's base snapshots (`freestyle/...`) have no `agentrun-dial`, so they're refused. `prepareImage()` finds the box
+snapshot, or builds it once on `freestyle/ubuntu`, as [PROVIDERS.md](PROVIDERS.md#machines-that-dial-in) says. It is a sandbox alone, and its machines dial the server (facts.connect `"dial"`): Freestyle's exec answers once
+the command ends, and its SSH gateway publishes no host key to pin. Freestyle runs on the shared machine-host adapter:
+`src/freestyle.ts` is its `MachineHost`, over the Freestyle API (`https://api.freestyle.sh/v5`, `Authorization: Bearer
+<key>`) with `fetch` and the shared REST client, no SDK.
+
+| MachineHost | Freestyle |
+| --- | --- |
+| `create` | `POST /v5/vms` with the request's name as `slug`, the snapshot as `snapshotId`, the packed labels as `metadata`, `ttlSeconds` at the backstop, `autoDeleteSeconds: 0`, `automaticRestart: false` and a firewall that allows public egress; a 409 is a taken slug where the slug reads a VM (`exists`), else no capacity (`limit`). Then `GET /v5/vms/{id}` until it reads `running`, and one `POST /v5/vms/{id}/exec-await` as root that writes the launch script and starts `agentrun-dial` under `setsid`, with the boot env as the command's env, never sent again once it may have run. A create that fails after the POST deletes the VM by its id, and its error is never a refusal |
+| `get` | `GET /v5/vms/{id}`: starting is starting, running is running, pausing, paused and stopped are stopped, another state stopped with a why; a 404 is none |
+| `list` | `GET /v5/vms?metadata=<name>:<value>,...`, every page by `offset`, then the asked labels kept here |
+| `delete` | `DELETE /v5/vms/{id}`, a 404 done |
+| `dialLog`, `dialExit`, `redial` | `exec-await` reads of `agentrun-dial`'s log and exit, and its start again with create's env, from the creating process alone |
+
+No `exec` or `upload` (the machine dials) and no `extend` (the janitor moves the deadline label). `check()` takes a
+snapshot by id or slug or a public `{owner}/{slug}` and no size (a VM has its snapshot's). `LIMIT_EXCEEDED` is a
+`limit`; `UNAUTHORIZED` and `FORBIDDEN` are `denied`. The daemon user can't be uid 1000, the VM user's. Every call,
+retries included, ends at its caller's bound or abort. Output that echoes the dial token never reaches an error: it's
+shown as `<AGENTRUN_ATTACH_TOKEN>`.
+
+`install.sh` builds on Freestyle's Ubuntu 24.04 base. Ubuntu has no `firefox-esr`, so its `desktop` step takes it from
+Mozilla's APT repository.
+
+Unverified until the live run:
+- exec-await's env reaches its command, run as root;
+- a process exec-await detached with `setsid` lives on after the call;
+- a call that asks for no background request is answered inline;
+- a taken slug answers 409, and a 409 with no VM under the slug means no capacity;
+- a deleted VM reads 404;
+- the metadata filter matches every pair, and metadata keys take the packed names;
+- the VM is amd64 with its own kernel, where root makes a network namespace;
+- the public-egress rule lets the VM resolve names;
+- a command of some 20 KB is taken whole;
+- a VM booted from a snapshot of a running VM starts `agentrun-dial` cleanly;
+- a snapshot found by its slug is ready to boot.
+
+## Maritime
+
+```ts
+import { providerFor } from "@parcha/agentrun-computer";
+
+// The key is the caller's to pass (serve's MARITIME_API_KEY); the server needs a public https address, which the VM dials.
+const maritime = await providerFor("maritime", { apiKey, dial: { url: "https://agentrun.example.com", tokens, hub } });
+const image = await maritime.prepareImage?.(); // the box snapshot, found in the account or built there once
+if (image?.ok) await maritime.create({ image: image.value, lifetimeMs: 600_000, network: "none" }, { requestId: "r1#3" });
+```
+
+A Maritime computer is a [Maritime](https://maritime.sh/docs) VM: an isolated Linux micro-VM with its own kernel,
+started from the box snapshot. Maritime's create takes a stock template or a snapshot the account saved, and refuses an
+OCI reference (`404 snapshot_not_found`, whatever its docs say), so `prepareImage()` looks for
+`agentrun-box-<recipe hash>-<build hash>` in `GET /v1/snapshots` and builds it when the account has none: a VM of
+`base` (Ubuntu 24.04), the recipe written to it, `box/install.sh` run as root through `sudo -n`, then, once its own
+check passed, `sudo` given back to the data plane's `user` for one command alone, the dial launcher
+`/usr/local/sbin/agentrun-maritime-dial`, with the boot env's names kept ([PROVIDERS.md](PROVIDERS.md#machines-that-dial-in)
+says why and how), the VM saved with `POST /v1/sandboxes/{id}/save` and deleted on every path. One deadline of 45
+minutes bounds the whole build, every listing page, command and save with their retries; the build VM's delete has 60 s
+of its own, and its time limit is 2 hours (`BUILD_MS`, `CLEANUP_MS` and `BUILD_TTL_S` in `src/maritime.ts`). A delete
+that fails names the VM in the failed build's error, or in a note (`onNote`) when the snapshot was saved. Build VMs are
+named `agentrun-box-build-` and labelled `agentrun-box-build`, so no computer listing or janitor sees them; each
+`prepareImage()` deletes the ones older than a build and its delete. A new recipe or launcher is a new snapshot. It is a sandbox alone: no desktop and no Archil mount. Maritime runs on the shared machine-host adapter
+([PROVIDERS.md](PROVIDERS.md)) as a [dial](PROVIDERS.md#machines-that-dial-in) host: a command's stdin is one string
+given at its start, which can't carry the daemon's stdio, so the VM dials the server. `src/maritime.ts` is its
+`MachineHost`, over Maritime's REST API with `fetch` and the shared REST client (no SDK): the control plane
+(`https://api.maritime.sh/v1`, `Authorization: Bearer <key>`) and each VM's data plane (its `dataPlaneUrl`, its
+`secret` in `X-Maritime-Token`).
+
+| MachineHost | Maritime |
+| --- | --- |
+| `create` | `POST /v1/sandboxes` with the request's name, the image as `from`, the labels as `metadata`, egress `all`, `keepAwake` and the backstop as `timeLimitSeconds`; a `200` (the live VM of that name) is `exists`. Once the VM reads `running`, `POST {dataPlaneUrl}/commands` starts `sudo -n /usr/local/sbin/agentrun-maritime-dial` in the background, the boot env as the command's env: every data-plane command runs as the VM's `user` (uid 1000) and a command has no user field (maritime-sdk 0.13.0 `RunParams`), so root comes from `sudo`, which the box snapshot grants for that one command |
+| `get` | `GET /v1/sandboxes/{id}`: `starting` and `resuming` are starting, `pausing` and `paused` stopped, `error` stopped with Maritime's reason; `ended` and a 404 are none |
+| `list` | `GET /v1/sandboxes?namePrefix=computer-&limit=100`, every page by cursor, ended VMs left out, then the asked labels matched here |
+| `delete` | `DELETE /v1/sandboxes/{id}` (repeatable), a 404 done |
+| `dialLog`, `dialExit`, `redial` | `GET {dataPlaneUrl}/commands/{id}` of agentrun-dial's command: its stdout and stderr, its exit code (a killed one 128 and its signal), and the same command started again; the id is kept in the process that made the VM |
+
+No `exec`, `upload` or `extend` (the janitor ends a VM at its deadline, Maritime at its time limit). `check()` takes 1
+to 16 vCPUs and 1 to 64 GiB in whole GiB, and an image that is a snapshot of the account by its name: the box snapshot,
+or one saved from a VM of it. It refuses an OCI reference and the stock templates (`base`, `code-interpreter`,
+`desktop-linux`), which hold no `agentrun-dial`. A 401 or 403 is `denied`, a 402 (a trial's size or spend cap) or 429
+`limit`, and every refusal carries Maritime's error code.
+
+Measured live on `base`: amd64, Ubuntu 24.04 with systemd as PID 1 and apt, 12 GiB of disk; data-plane commands run as
+uid 1000 with passwordless `sudo`, and root makes a network namespace; a snapshot saved from a running VM boots
+running; `DELETE` takes the id alone. Unverified until the live run: no vendor agent on TCP; a background command's env
+reaching its process through `sudo`'s kept names; the data plane running commands once `user` has left the group
+`sudo`; the box build's time on `base`; a VM from the snapshot at another
+size than the build VM's; metadata taking the dotted label names with room for all of them; and a name reused once its
+VM ended making a new VM.
+
 ## Northflank
 
 ```ts
@@ -3922,7 +4028,7 @@ pnpm --filter @parcha/agentrun-computer run build          # the TypeScript, int
 pnpm --filter @parcha/agentrun-computer run build:daemon   # dist/computerd-linux-amd64 and -arm64, and dist/computerd.json
 ```
 
-`build:daemon` builds the daemon with Go 1.24 or newer when Go is on PATH, and records the daemon source it came from in
+`build:daemon` builds the daemon with Go 1.26.11 or newer when Go is on PATH, and records the daemon source it came from in
 `dist/computerd.json`. Without Go, it takes both binaries from this version's package on npm, but only when that
 package's `computerd.json` names the same daemon source as the checkout (`scripts/daemon-source.mjs`); otherwise it
 stops and says to install Go. Each release carries the record, so a checkout of a released version needs no Go until

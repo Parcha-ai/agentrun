@@ -1,4 +1,4 @@
-// What a live run is waiting on now (GRE-4835): every request it has sent and not had back, from the moment it was sent,
+// What a live run is waiting on now: every request it has sent and not had back, from the moment it was sent,
 // on every harness. A model request is its booking's record (the kernel's `runner.request`, written and stamped `at`
 // before the request leaves) with no `runner.turn` yet: the booking writes both for pi and for every CLI harness, in each
 // model session's conversation. A tool call (MCP, web, a subagent's, a sandbox command, one held for approval) is its

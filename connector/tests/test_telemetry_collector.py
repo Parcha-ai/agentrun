@@ -46,7 +46,7 @@ class CollectorWireTests(unittest.TestCase):
             environment = {**os.environ, "PYTHONPATH": str(Path(__file__).resolve().parents[1] / "src"),
                            "ENROLLMENT_KEY": "private-test-enrollment"}
             connected = subprocess.run([
-                sys.executable, "-m", "agentrun_cli", "connect", "--telemetry", "--state-dir", str(directory / "state"),
+                sys.executable, "-m", "agentrun_connector", "connect", "--telemetry", "--state-dir", str(directory / "state"),
                 "--origin", peer.origin, "--workspace-id", "personal:test", "--subscribe-harness", "claude",
                 "--subscribe-harness", "codex", "--credential-env", "ENROLLMENT_KEY", "--yes",
             ], env=environment, capture_output=True, text=True, timeout=15)

@@ -10,9 +10,9 @@ import sys
 import unittest
 from unittest.mock import patch
 
-from agentrun_cli import daemon
-from agentrun_cli.queue import Queue, destination
-from agentrun_cli.state import State
+from agentrun_connector import daemon
+from agentrun_connector.queue import Queue, destination
+from agentrun_connector.state import State
 import test_cli_process as fixtures
 import test_consent_lifecycle as consent
 
@@ -33,7 +33,7 @@ class DaemonStartEpochTests(unittest.TestCase):
         gate, release = os.pipe()
         # Pause the real installed CLI after State construction but before lock acquisition.
         code = """import os,sys
-from agentrun_cli import cli,daemon
+from agentrun_connector import cli,daemon
 original = daemon.lock
 def delayed(directory):
     os.write(int(sys.argv[2]), b'1')

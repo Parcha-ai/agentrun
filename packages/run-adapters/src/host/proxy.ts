@@ -1682,7 +1682,8 @@ export async function startModelProxy(options: ModelProxyOptions, key: string): 
     let writing = false;
     /** Starts the keepalive again: after KEEPALIVE_MS with nothing written to the client of an event stream, it is
      *  written a keepalive comment, only between two events (eventClose: nothing to close) and never during a write, and
-     *  again each KEEPALIVE_MS on. */
+     *  again each KEEPALIVE_MS on. The timer holds no process open: the proxy's server does while it listens, and a
+     *  closed proxy has no client left to write to. */
     const keepAlive = (): void => {
       clearTimeout(keepaliveTimer);
       if (!eventStream) return;
@@ -1691,11 +1692,14 @@ export async function startModelProxy(options: ModelProxyOptions, key: string): 
         if (!writing && eventClose(sentEnd) === "") res.write(KEEPALIVE);
         keepAlive();
       }, KEEPALIVE_MS);
+      keepaliveTimer.unref();
     };
     /** Whether the bound runs: from the request's leaving to its answer's end, but for each wait on its client. */
     let stallRuns = false;
     /** Starts the stall bound again: as the request leaves, as its answer's headers come, and after each piece of the
-     *  answer the client has taken. A wait on a client that reads slowly is the client's, never counted. */
+     *  answer the client has taken. A wait on a client that reads slowly is the client's, never counted. The timer holds
+     *  no process open: the proxy's server does while it listens, and close() has already stopped every request, so a
+     *  provider that never ends a stopped answer delays its host's exit by nothing. */
     const waitProvider = (): void => {
       clearTimeout(stallTimer);
       stallRuns = true;
@@ -1703,6 +1707,7 @@ export async function startModelProxy(options: ModelProxyOptions, key: string): 
         stalled = true;
         controller.abort(new Error(stalledWords(stallMs)));
       }, stallMs);
+      stallTimer.unref();
     };
     /** Stops the bound while the client is written a piece (its wait is its own), or at the answer's end. */
     const holdStall = (): void => {

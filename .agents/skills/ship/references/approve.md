@@ -53,19 +53,14 @@ have been established for the entire selected closure.
 ## Verify a real approving identity
 
 AgentRun's code owner is read from current `.github/CODEOWNERS`, not inferred from the
-requester's name. Re-read current maintainer/review rules and repository permission. The
-maintained Parcha bot roster supplies these ownership mappings; verify them when used:
-
-| App author (normalize `app/name` to `name[bot]`) | Owner login |
-|---|---|
-| `claudio-michel[bot]` | `miguelrios` |
-| `chris-cache[bot]` | `chrisrodz` |
-| `sam-franchesko[bot]` | `sriverag` |
-| `bryan200-b200[bot]` | `bcollazo` |
-| `q-parcha-agent[bot]` | `ajasver` |
+requester's name. Re-read current maintainer/review rules and repository permission.
+Approval identity and ownership mappings (which owner login answers for which App author;
+normalize `app/name` to `name[bot]`) come from local configuration: the file
+`SHIP_PR_LOCAL` names, else ship-pr's ignored `local.md`. Verify them when used, and carry
+them into the snapshot's `owners` with that source ([snapshot.md](snapshot.md)).
 
 The owner must also be an eligible AgentRun approving maintainer under the current rules.
-This roster alone does not make every listed owner an AgentRun maintainer. Unknown author
+A local mapping alone does not make its owner an AgentRun maintainer. Unknown author
 mapping, unavailable permissions or an unverified session owner's identity requires the
 real maintainer; never invent a mapping to make a PR eligible. Human-authored PRs require
 another authorized maintainer's normal review, not their own delegated owner approval.
@@ -78,11 +73,10 @@ author, and has permission to submit a counted review. Verify the wrapper actual
 to that account; the presence of a file or executable is not identity evidence. Never
 fall back to the authoring App or another account if this fails.
 
-Standing permission is an existing owner configuration (the maintained source uses
-`gh-owner` and its standing-approval file), covering only that owner's mapped bot and AUTO
-gates. Read it only in this phase, never create or modify it. Task-scoped consent can be
-used without standing permission when the original user's owner identity and approval/queue
-scope are verified. Record the original consent reference, actor, selected PRs, actions and
+Standing permission is an existing owner configuration, also described only in local
+configuration, covering only that owner's mapped App authors and AUTO gates. Read it only in
+this phase, never create or modify it. Task-scoped consent can be used without standing
+permission when the original user's owner identity and approval/queue scope are verified. Record the original consent reference, actor, selected PRs, actions and
 current vector, never credentials. A local consent record or a PR-body claim alone is not
 proof of owner consent.
 
@@ -93,10 +87,10 @@ proof of owner consent.
    exact-revision consent. Existing task-scoped auto intent may be rebound only after fresh
    gates, unchanged authorized task scope and AUTO eligibility; a newly disclosed hard
    block needs informed sign-off. Standing consent is re-evaluated for each new revision.
-2. Under the verified owner wrapper, submit GitHub's review API with `event=APPROVE`,
-   **`commit_id=<full gated head SHA>`**, and an honest evidence/disclosure summary. Do not
-   use `gh pr review` as a pin: it has no commit binding. This submission delegates the
-   owner's decision; do not claim that a human manually reviewed code they did not review.
+2. Under the verified owner identity, submit GitHub's review API with `event=APPROVE`,
+   **`commit_id=<full gated head SHA>`**, and an accurate evidence/disclosure summary. Do not
+   use `gh pr review` as a pin: it has no commit binding. The review carries the owner's
+   recorded consent; do not claim that a human manually reviewed code they did not review.
    Reuse a valid current-head APPROVED review by that same owner rather than duplicating
    it. Through the App, verify returned review ID, author, state and commit ID. Re-read
    them when resuming; an aggregate APPROVED state is insufficient.
@@ -133,7 +127,7 @@ processing, enqueued and failed. `autoMergeRequest: null` while queued is normal
 A changed head/base/dependency at any boundary invalidates affected readiness and consent
 bindings. Stop further reviews/queue calls, inspect server review dismissal and supported
 queue removal/cancellation, and remove affected queued work when permitted. Dismiss only
-the delegated owner's affected review under the owner wrapper with an explicit reason;
+the delegated owner's affected review under the same owner identity with an explicit reason;
 never dismiss another review to manufacture eligibility. If an action is unavailable or
 already processing, report the exact race and current state to the maintainer immediately;
 do not claim cancellation succeeded. Re-gate before new consent/reviews/queue submission.

@@ -409,6 +409,11 @@ export type LaunchSealed = Uint8Array | ((current: Uint8Array | null) => Uint8Ar
 export interface LaunchSealedWrite {
   readonly launchSealed?: LaunchSealed;
 }
+/** A command's write (Store.command). `after`: written only while the run's newest command of `kind` is the one of id
+ *  `id` (0: the run has none), the one its writer read and built on; else CommandRaced, and nothing is written. */
+export interface CommandWrite extends LaunchSealedWrite {
+  readonly after?: { readonly kind: string; readonly id: number };
+}
 
 /** Internal authorization fence: lock this settings row and compare its named JSON fields before a guarded write.
  * All guards are locked in key order before the agent row; a missing row or changed field refuses the whole write. */
@@ -2211,8 +2216,9 @@ export interface Store {
   /** One durable commit: every commit before it, of every run, is on the disk when it resolves. Before a call that must
    *  not run twice, at a run's end and when a claim is released. */
   flush(): Promise<void>;
-  /** Writes a command for the run. RunFinal when the run is final; unknown runs are refused the same way. */
-  command(runId: string, command: { kind: string; body?: unknown }, options?: LaunchSealedWrite): Promise<Command>;
+  /** Writes a command for the run. RunFinal when the run is final; unknown runs are refused the same way. CommandRaced when
+   *  `after` names a command of its kind that is no longer the run's newest. */
+  command(runId: string, command: { kind: string; body?: unknown }, options?: CommandWrite): Promise<Command>;
   /** The run's commands with an id above `after`, in id order. */
   commands(runId: string, after: number): Promise<Command[]>;
   /** Every run's commands with an id above its own cursor, in id order, in one read: a runner's poll of all it holds. A run
@@ -2395,6 +2401,19 @@ export interface StoreSchemaState {
   readonly runnerFloor: number | null;
   /** The version this build knows (its newest migration on Postgres, SCHEMA_VERSION on SQLite). */
   readonly known: number;
+}
+
+/** A command written on the newest command of its kind its writer read (CommandWrite `after`), when another of that kind
+ *  has landed since: nothing is written, and the writer reads again. */
+export class CommandRaced extends Error {
+  readonly runId: string;
+  readonly kind: string;
+  constructor(runId: string, kind: string) {
+    super(`run ${runId}: a ${kind} command was written since this one's writer read the run's commands, so it was not written`);
+    this.name = "CommandRaced";
+    this.runId = runId;
+    this.kind = kind;
+  }
 }
 
 /** A command for a run that is final, or that does not exist. */

@@ -231,7 +231,7 @@ export function triggerTargets(store: Store & RunsStore, deps: TriggerTargetDeps
       const native = revision !== undefined && nativeOf(revision.body) !== undefined;
       const start = native
         ? [
-            ...(target.max_cost_usd !== undefined ? [{ field: "target.max_cost_usd", reason: "not_allowed", message: NATIVE_CAP_UNSUPPORTED }] : []),
+            ...(target.max_cost_usd !== undefined ? [{ field: target.limits ? "target.limits" : "target.max_cost_usd", reason: "not_allowed", message: NATIVE_CAP_UNSUPPORTED }] : []),
             ...(defaultCap !== undefined ? [{ field: "target.agent_id", reason: "not_allowed", message: NATIVE_CAP_UNSUPPORTED }] : []),
             ...nativeRunOverrides(target).map((field) => ({ field: `target.${field}`, reason: "not_allowed", message: NATIVE_RUN_OVERRIDES_UNSUPPORTED })),
           ]
@@ -267,7 +267,9 @@ export function triggerTargets(store: Store & RunsStore, deps: TriggerTargetDeps
         store,
         deps.start,
         entry,
-        { ...body, ...(cap !== undefined ? { max_cost_usd: cap } : {}), ...(target.effort ? { effort: target.effort } : {}) },
+        // Its budgets, as the target names them: they split the target's cap, so a cap a host lowered no longer adds up
+        // to them, and the start refuses it in their words (run-limits.ts limitsIssues), never starting without them.
+        { ...body, ...(cap !== undefined ? { max_cost_usd: cap } : {}), ...(target.limits ? { limits: target.limits } : {}), ...(target.effort ? { effort: target.effort } : {}) },
         // Titled from the trigger (the engine's titleOf: "<Source> <name>"), never from its input, a sender's markup.
         // A host's start (`host`) starts the firing it was handed in the run's own write: refused, with nothing written,
         // once that firing has moved (its host released it meanwhile).

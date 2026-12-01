@@ -185,7 +185,7 @@ export type DefinitionInput = {
     mode: "runner";
   } | {
     mode: "sandbox";
-    box: "docker" | "daytona" | "modal" | "e2b" | "agent37" | "morph" | "cloudflare" | "fly" | "render" | "boxd" | "groundbox" | "vercel" | "sprites" | "instabox" | "northflank";
+    box: "docker" | "daytona" | "modal" | "e2b" | "agent37" | "morph" | "cloudflare" | "fly" | "render" | "boxd" | "groundbox" | "vercel" | "sprites" | "instabox" | "northflank" | "maritime" | "freestyle";
   };
   computer?: {
     kind: "none" | "sandbox" | "desktop" | "phone" | "browser";
@@ -598,6 +598,14 @@ export type Cost = {
   upper_bound?: true;
   credits_charged?: number;
   credits_held?: number;
+  limits?: {
+    time_usd: number;
+    other_usd: number;
+    allowances?: Array<{
+      provider: string;
+      usd: number;
+    }>;
+  };
   unknown?: "booking_unread";
   tokens?: {
     input: number;
@@ -832,7 +840,7 @@ export type Run = {
     mode: "runner";
   } | {
     mode: "sandbox";
-    box: "docker" | "daytona" | "modal" | "e2b" | "agent37" | "morph" | "cloudflare" | "fly" | "render" | "boxd" | "groundbox" | "vercel" | "sprites" | "instabox" | "northflank";
+    box: "docker" | "daytona" | "modal" | "e2b" | "agent37" | "morph" | "cloudflare" | "fly" | "render" | "boxd" | "groundbox" | "vercel" | "sprites" | "instabox" | "northflank" | "maritime" | "freestyle";
   };
   computer?: {
     kind: "sandbox" | "desktop" | "phone" | "browser";
@@ -966,6 +974,14 @@ export type RunCreateInline = {
   effort?: Effort;
   max_cost_usd?: number;
   quote_id?: string;
+  limits?: {
+    time_usd: number;
+    other_usd: number;
+    allowances?: Array<{
+      provider: string;
+      usd: number;
+    }>;
+  };
   model_key?: string;
   keys?: Record<string, string>;
   mcp_auth?: Record<string, {
@@ -1037,6 +1053,14 @@ export type RunCreate = {
   effort?: Effort;
   max_cost_usd?: number;
   quote_id?: string;
+  limits?: {
+    time_usd: number;
+    other_usd: number;
+    allowances?: Array<{
+      provider: string;
+      usd: number;
+    }>;
+  };
   model_key?: string;
   keys?: Record<string, string>;
   mcp_auth?: Record<string, {
@@ -1206,6 +1230,9 @@ export type Capabilities = {
   features: Features;
   regions: Array<Region>;
   limits: Limits;
+  budgets: {
+    limits: boolean;
+  };
   learning_model: {
     location: "server" | "native";
     ready: boolean;
@@ -1226,7 +1253,7 @@ export type Capabilities = {
   places: {
     modes: Array<"runner" | "sandbox">;
     boxes: Array<{
-      id: "docker" | "daytona" | "modal" | "e2b" | "agent37" | "morph" | "cloudflare" | "fly" | "render" | "boxd" | "groundbox" | "vercel" | "sprites" | "instabox" | "northflank";
+      id: "docker" | "daytona" | "modal" | "e2b" | "agent37" | "morph" | "cloudflare" | "fly" | "render" | "boxd" | "groundbox" | "vercel" | "sprites" | "instabox" | "northflank" | "maritime" | "freestyle";
       available: boolean;
       state: "ready" | "unavailable";
       reason?: string;
@@ -1238,7 +1265,7 @@ export type Capabilities = {
       mode: "runner";
     } | {
       mode: "sandbox";
-      box: "docker" | "daytona" | "modal" | "e2b" | "agent37" | "morph" | "cloudflare" | "fly" | "render" | "boxd" | "groundbox" | "vercel" | "sprites" | "instabox" | "northflank";
+      box: "docker" | "daytona" | "modal" | "e2b" | "agent37" | "morph" | "cloudflare" | "fly" | "render" | "boxd" | "groundbox" | "vercel" | "sprites" | "instabox" | "northflank" | "maritime" | "freestyle";
     } | null;
     default_reason?: string;
     allow: Array<string>;
@@ -5436,11 +5463,27 @@ export type PauseRunResponse = {
 
 /** Raise a run's spend cap (PATCH /runs/{run_id}). */
 export type RaiseRunCapBody = {
-  max_cost_usd: number;
+  max_cost_usd?: number;
+  limits?: {
+    time_usd?: number;
+    other_usd?: number;
+    allowances?: Array<{
+      provider: string;
+      usd: number;
+    }>;
+  };
 };
 export type RaiseRunCapResponse = {
   run_id: string;
   max_cost_usd: number;
+  limits?: {
+    time_usd: number;
+    other_usd: number;
+    allowances?: Array<{
+      provider: string;
+      usd: number;
+    }>;
+  };
   resumed: boolean;
   message_id?: string;
   note?: string;
@@ -6692,6 +6735,14 @@ export type CreateTriggerBody = {
     kind: "start_run";
     agent_id: string;
     input: Record<string, unknown>;
+    limits?: {
+      time_usd: number;
+      other_usd: number;
+      allowances?: Array<{
+        provider: string;
+        usd: number;
+      }>;
+    };
     effort?: Effort;
     max_cost_usd?: number;
   } | {
@@ -6824,6 +6875,14 @@ export type CreateTriggerResponse = {
     kind: "start_run";
     agent_id: string;
     input: Record<string, unknown>;
+    limits?: {
+      time_usd: number;
+      other_usd: number;
+      allowances?: Array<{
+        provider: string;
+        usd: number;
+      }>;
+    };
     effort?: Effort;
     max_cost_usd?: number;
   } | {
@@ -7062,6 +7121,14 @@ export type GetTriggerResponse = {
     kind: "start_run";
     agent_id: string;
     input: Record<string, unknown>;
+    limits?: {
+      time_usd: number;
+      other_usd: number;
+      allowances?: Array<{
+        provider: string;
+        usd: number;
+      }>;
+    };
     effort?: Effort;
     max_cost_usd?: number;
   } | {
@@ -7245,6 +7312,14 @@ export type ListTriggersResponse = {
       kind: "start_run";
       agent_id: string;
       input: Record<string, unknown>;
+      limits?: {
+        time_usd: number;
+        other_usd: number;
+        allowances?: Array<{
+          provider: string;
+          usd: number;
+        }>;
+      };
       effort?: Effort;
       max_cost_usd?: number;
     } | {
@@ -7456,6 +7531,14 @@ export type UpdateTriggerBody = {
     kind: "start_run";
     agent_id: string;
     input: Record<string, unknown>;
+    limits?: {
+      time_usd: number;
+      other_usd: number;
+      allowances?: Array<{
+        provider: string;
+        usd: number;
+      }>;
+    };
     effort?: Effort;
     max_cost_usd?: number;
   } | {
@@ -7585,6 +7668,14 @@ export type UpdateTriggerResponse = {
     kind: "start_run";
     agent_id: string;
     input: Record<string, unknown>;
+    limits?: {
+      time_usd: number;
+      other_usd: number;
+      allowances?: Array<{
+        provider: string;
+        usd: number;
+      }>;
+    };
     effort?: Effort;
     max_cost_usd?: number;
   } | {
