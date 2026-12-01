@@ -115,3 +115,26 @@ test("the agent's browser computer still reaches the run's own sessions: one it 
   assert.match(await browser.url(OLDER), /signed-own-listed/);
   assert.equal(await browser.running(OLDER), true);
 });
+
+test("another run's id is refused even when its session carries every label the run's own sessions carry but the run's, and the run's own lookup finds its own", async () => {
+  const { provider, byId, sessions } = vendor();
+  const browser = await claimed(provider);
+  const own = await browser.open("ar-run-own-1", 600);
+  // Another run's session made under the same vendor account with this run's labels (its epoch, its tag, the module's
+  // own) and another run's: what a leaked id from a run of another owner looks like at the vendor.
+  const LEAKED = "sess-leaked-same-labels";
+  sessions.set(LEAKED, { labels: { ...sessions.get(own).labels, [RUN_LABEL]: "run-someone-else" }, url: "wss://browser.example.test/?signingKey=signed-leaked" });
+  assert.deepEqual(Object.keys(sessions.get(LEAKED).labels).sort(), Object.keys(sessions.get(own).labels).sort(), "the leaked session carries the same label keys");
+  // The run's own lookup by its labels lists its own sessions, never the leaked one.
+  assert.deepEqual((await provider.list({ [RUN_LABEL]: RUN })).value.map((one) => one.ref.id).sort(), [OLDER, own].sort());
+  assert.deepEqual(await browser.find("ar-run-own-1"), [own], "a find by the same tag finds the run's own alone");
+  const url = await browser.url(LEAKED).then((u) => `URL ${u}`, (error) => `ERR ${error.message}`);
+  assert.doesNotMatch(url, /signed-leaked/);
+  assert.match(url, /no session of this run has that id/);
+  assert.equal(await browser.running(LEAKED), false);
+  assert.equal(await browser.usage(LEAKED), undefined);
+  await browser.close(LEAKED);
+  assert.ok(sessions.has(LEAKED), "the leaked session is not ended");
+  assert.deepEqual(byId.filter((one) => one.id === LEAKED), [], "the vendor is never asked about the leaked id");
+  assert.match(await browser.url(own), new RegExp(`signed-${own}`), "the run's own session still answers");
+});
