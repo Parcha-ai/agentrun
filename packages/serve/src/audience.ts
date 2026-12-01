@@ -1,0 +1,92 @@
+// Who each operation of the served document is for: its x-agentrun-audience, stamped by openapiDocument on every
+// operation (openapi.test.mjs checks that each has one, and scripts/generate-clients.mjs refuses a document with an
+// operation it cannot place).
+//   customer  an API user's key or the owner's token, from code: runs, agents, files, triggers and the rest of the API
+//   owner     the owner running this server: its settings, keys, connections and the console's own reads
+//   machine   another program's protocol: the source connector, the SDK's and CLI learning's run reports, computers'
+//             drivers, webhooks a sender signs, OAuth and GitHub returns, the health probe
+//   operator  whoever runs a hosted deployment; no operation of this server's document is one
+// The clients and the CLI are generated for customer and owner operations, and for the machine operations they had
+// before the audiences were stamped (scripts/clients/resources.json machineKept), until a breaking release drops them.
+
+export const AUDIENCES = ["customer", "owner", "machine", "operator"] as const;
+export type Audience = (typeof AUDIENCES)[number];
+
+const CUSTOMER = [
+  "applyTemplate", "archiveAgent", "archiveRun", "bindSourceTool", "callMcp", "callRunComputer", "cancelRun",
+  "connectNative", "createAgent", "createFile", "createInlineRun", "createQuote", "createRun",
+  "createRunComputerViewer", "createSuggestedAgent", "createTrigger", "deleteAgent", "deleteAgentArchil",
+  "deleteAgentLearning", "deleteFile", "deleteHomeFile", "deleteRun", "deleteTemplate", "deleteTrigger",
+  "discardSuggestion", "disconnectNative", "discoverNative", "fireTrigger", "forgetSignIn", "getAgent",
+  "getAgentArchil", "getAgentLearning", "getCaller", "getCapabilities", "getCapacity", "getFile",
+  "getLearnedWorkflowReplay", "getLearningCorrections", "getLearningCost", "getLearningLoop", "getNative",
+  "getObservations", "getOpenapi", "getRevisionSkills", "getRun", "getRunExport", "getRunGraph", "getRunLearning",
+  "getRunLearningDiff", "getRunTrace", "getRunUsage", "getSdkRun", "getSourceSync", "getStats", "getSuggestion",
+  "getTemplate", "getTimeline", "getTrigger", "getUsage", "getWrapped", "gradeRun", "handBackRunComputer",
+  "importTemplate", "listAgents", "listAllRuns", "listFiles", "listHomeFiles", "listLearnedWorkflowRevisions",
+  "listLearningAudits", "listLearningLog", "listLearningPromotions", "listMarketplaceTemplates", "listRevisions",
+  "listRunFiles", "listRuns", "listSuggestions", "listTemplates", "listTriggerFirings", "listTriggers",
+  "moveSourceAgent", "pauseRun", "putLearningCorrections", "raiseRunCap", "readHomeFile", "readLearningFile",
+  "readRunFile", "releaseRunComputer", "releaseTriggerFiring", "resolveSourceSync", "restoreSuggestion", "resumeRun",
+  "retireLearningFile", "reviewSourceProject", "rotateTriggerSecret", "scanForSuggestions", "sendMessage",
+  "setCurrent", "setSourceSync", "startRun", "startSdkRun", "stopRun", "takeOverRunComputer", "unarchiveAgent",
+  "unarchiveRun", "updateDefinition", "updateTrigger", "uploadFile", "validateWorkflow", "verifyNative",
+  "writeHomeFile",
+];
+
+const OWNER = [
+  "answerApproval", "approveLearningFile", "connectGitHub", "createApiKey", "createPairing", "deleteCalendar",
+  "deleteComposioSubscription", "deleteComputer", "deleteEmailAccount", "deleteHarnessKey", "deleteMcpServer",
+  "deleteModelGateway", "deleteSlack", "deleteToolKey", "deleteWebhook", "deleteWorkspaceArchil", "disconnectGitHub",
+  "enrollCliLearning", "enrollRemoteConnector", "finishChatGPTSignIn", "getAgentPackage", "getAuthSession",
+  "getCalendar", "getChatGPTSignIn", "getClaudeLogin", "getEmailAccount", "getGitHubConnection", "getLocalModel",
+  "getMcpPrivateHosts", "getMcpServer", "getModelGateway", "getPrices", "getRunBrowser", "getRunComputer", "getSlack",
+  "getToolSettings", "getWebhook", "getWorkspaceArchil", "handBackRunBrowser", "listApiKeys", "listCliLearning",
+  "listComposioEvents", "listComposioToolkits", "listComposioTools", "listComposioTriggers", "listComputerChoices",
+  "listComputers", "listGitHubRepositories", "listHarnessKeys", "listMcpServerNames", "listMcpServers",
+  "listRemoteConnectors", "listRunningComputers", "listSlackDeliveries", "listToolKeys", "listWebhookDeliveries",
+  "mcpOAuthClient", "previewMcpServer", "pullLocalModel", "putMcpPrivateHosts", "putToolSettings",
+  "putWorkspaceArchil", "redeliverSlack", "redeliverWebhook", "refreshMcpServer", "restoreLearningFile",
+  "revokeApiKey", "revokeCliLearning", "revokeRemoteConnector", "rotateComposioSecret", "rotateWebhookSecret",
+  "saveCalendar", "saveComposioServer", "saveComputerKeys", "saveEmailAccount", "saveHarnessKey", "saveMcpServer",
+  "saveModelGateway", "saveSlack", "saveToolKey", "saveWebhook", "signOutChatGPT", "signOutClaudeLogin",
+  "startChatGPTSignIn", "startClaudeLogin", "startLearnedWorkflowReplay", "startMcpOAuth", "testCalendar",
+  "testComputer", "testEmailAccount", "testModelGateway", "testSlack", "testWebhook", "testWorkspaceArchil",
+  "turnOffClaudeLogin", "turnOnClaudeLogin",
+];
+
+const MACHINE = [
+  "attachComputer", "cliLearningEvents", "completeCliLearningRun", "completeRemoteCommand", "completeSdkRun",
+  "getCliLearningRun", "getComputerDaemon", "getHealth", "gitHubCallback", "gitHubInstalled", "grantSourceSync",
+  "importRemoteHistory", "importRemoteTarget", "mcpOAuthCallback", "pairComputer", "pollRemoteConnector",
+  "publishSourceSync", "receiveHook", "receiveHook_composio", "receiveHook_github", "registerRemoteConnector",
+  "remoteCommandEvents", "sdkRunEvents", "sourceSyncFailure", "startCliLearningRun",
+];
+
+/** Each operation's audience, by operationId. */
+export const AUDIENCE: Readonly<Record<string, Audience>> = Object.freeze(Object.fromEntries([
+  ...CUSTOMER.map((id) => [id, "customer"] as const),
+  ...OWNER.map((id) => [id, "owner"] as const),
+  ...MACHINE.map((id) => [id, "machine"] as const),
+]));
+
+/** An operation's audience: the table's, and machine for each pushed source's hook (receiveHook_<source>), which its
+ *  sender signs and no token calls, whichever sources this server is built with. */
+export function audienceOf(operationId: string): Audience | undefined {
+  return AUDIENCE[operationId] ?? (operationId.startsWith("receiveHook_") ? "machine" : undefined);
+}
+
+/** The owner's operations that only the console's password session may make, each with why: the server refuses every
+ *  token on them, so no client method or command is made for one (x-agentrun-browser-only), and each stays in the
+ *  clients' tables, so a raw call to one is still sent as the document says. */
+export const BROWSER_ONLY: Readonly<Record<string, string>> = {
+  getAuthSession: "The console reads it for its own browser: whether it is signed in and may save a secret. With the token, the CLI's only credential, it says only that the token can't.",
+  putMcpPrivateHosts: "Allowing private-network hosts for MCP servers' sign-ins takes the owner's password session in the console; the server refuses every token on it.",
+  answerApproval: "Only the owner's password session answers a tool call's approval, on the console's own origin; the server refuses every token on it.",
+  approveLearningFile: "It takes the owner's password session in the console; the server refuses every token on it.",
+  restoreLearningFile: "Restoring a retired learning file takes the owner's password session in the console, as an approval does; the server refuses every token on it.",
+  startLearnedWorkflowReplay: "Replaying a learned workflow's revision takes the owner's password session, as an approval does; the server refuses every token on it.",
+  getRunBrowser: "A run's live browser view is a full-control credential for its session; only the owner's password session reads it, in the console. The server refuses every token on it.",
+  getRunComputer: "A run's live computer view is a full-control credential for its session; only the owner's password session reads it, in the console. The server refuses every token on it.",
+  handBackRunBrowser: "Handing a run's browser back answers its agent's ask; only the owner's password session does it, in the console. The server refuses every token on it.",
+};
