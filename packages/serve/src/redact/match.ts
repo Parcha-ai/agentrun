@@ -1661,6 +1661,24 @@ function partsFor(text: string, kind: Exclude<JoinKind, "both">, main = false): 
   return { parts, differs };
 }
 
+/** Each JSON property name in `text`, with JSON's escapes decoded. */
+export function propertyNames(text: string): string[] {
+  const parts: Part[] = [];
+  partsOf(text, 0, text.length, 0, parts, "quoted");
+  return parts.filter((part) => part.name).map((part) => {
+    let name = "";
+    for (let at = part.from; at < part.to; ) {
+      const unit = unitAt(text, at, part.to, 1);
+      name += unit.char;
+      at = unit.end;
+    }
+    return name;
+  });
+}
+
+/** Whether `text` holds a JSON property name. */
+export const holdsPropertyName = (text: string): boolean => propertyNames(text).length > 0;
+
 /** One pass of the join of `parts` of `text`, written as joinOf writes each (each part followed by a space, SEPARATOR
  *  last): of each part `keep` keeps; and the place in `text` after what each of its characters comes from (a part's
  *  space: the part's end). */
@@ -1722,19 +1740,23 @@ const OPENERS: readonly (readonly [number, string])[] = [
  *  is one a needle is read against: never a join's SEPARATOR, nor, with `fold`, a separator the fold view drops
  *  (flatOf). Every view of VIEWS is read, whether or not the text holds what its `when` asks for: a view the matcher
  *  would not read only adds a reading another view makes too. A join view reads the stretch's join (partsFor) from each
- *  place it can start at (STARTS), of all its parts, and, where the stretch holds a property name or an operator that
- *  joins two strings ("+"), of its values alone, those operators left out (joinOf's passes); and where main's reading
- *  pairs the stretch's quotes otherwise, main's join of it too (holds reads both); a `both` view reads its quoted join
- *  and then its again join, each built where its first reading is read. A reading with a terminal
+ *  place it can start at (STARTS), of all its parts, of its property names alone (`names` says a name may stand beyond
+ *  this stretch), and, where the stretch holds a property name or an operator that joins two strings ("+"), of its
+ *  values alone, those operators left out (joinOf's passes); and where main's reading pairs the stretch's quotes
+ *  otherwise, main's join of it too (holds reads both); a `both` view reads its quoted join and then its again join,
+ *  each built where its first reading is read. A reading with a terminal
  *  control in it is read as readingsOf reads it, twice, as a terminal shows it first, where a sequence the stretch ends
  *  inside hides all that follows (screenOf's `cut`): it could end past the stretch. Where the stretch may start inside
  *  a terminal sequence (`open`, OPEN_OSC and the rest), each view also reads it as a terminal shows it after that
  *  sequence's opener, so what the sequence would hide counts as nothing (the opener's own characters never count).
  *  Undefined in place of a reading in which a terminal's backspace strikes out what stands before the stretch
  *  (screenOf's `struckBefore`): what that reading shows is not the stretch's to count. Two readings that decode and
- *  join alike are read once. `walked` gets the index in VIEWS of each view whose readings were read (or, alike, for
- *  another view); `hidden`, from each reading of the text from its start (no join's start or opener written before
- *  it), the place after each character its terminal reading hides that its reading with controls dropped keeps. */
+ *  join alike are read once. A names-only reading does not count toward `enough`; its text and last place are recorded in
+ *  `nameReach` so a caller that has otherwise read enough can tell whether a held value may continue past a later
+ *  property name. `walked` gets the index in VIEWS of each view whose readings were read (or, alike, for another view);
+ *  `hidden`, from each reading of the text
+ *  from its start (no join's start or opener written before it), the place after each character its terminal reading
+ *  hides that its reading with controls dropped keeps. */
 export function* shownIn(
   text: string,
   fold: boolean,
@@ -1742,26 +1764,28 @@ export function* shownIn(
   enough = Number.POSITIVE_INFINITY,
   open = 0,
   hidden?: Set<number>,
+  names = false,
+  nameReach?: { end: number; texts?: string[] },
 ): Generator<number[] | undefined> {
   const limit = fold ? Number.POSITIVE_INFINITY : enough;
   // `skip`: characters written before the stretch (a join's start, an opener), whose places come out as 0; `hide`:
   // where an opener is written there, those characters, which are never kept, and the input is read as a terminal
   // shows it only.
-  type Input = { readonly id: number; readonly text: string; readonly ends?: readonly number[]; readonly skip: number; readonly hide: number };
+  type Input = { readonly id: number; readonly text: string; readonly ends?: readonly number[]; readonly skip: number; readonly hide: number; readonly nameOnly?: true };
   // Each text read, by its text: one written twice (two starts a join reads alike) is read once where its characters
   // come from the same places.
   const inputs = new Map<string, Input[]>();
   let ids = 0;
-  const inputOf = (read: string, ends?: readonly number[], skip = 0, hide = 0): Input => {
+  const inputOf = (read: string, ends?: readonly number[], skip = 0, hide = 0, nameOnly = false): Input => {
     scanned.chars += read.length;
     const same = inputs.get(read) ?? [];
     for (const one of same) {
       scanned.chars += read.length;
-      let alike = one.skip === skip && one.hide === hide;
+      let alike = one.skip === skip && one.hide === hide && one.nameOnly === (nameOnly || undefined);
       for (let k = 0; ends && one.ends && k < ends.length && alike; k++) alike = ends[k] === one.ends[k];
       if (alike) return one;
     }
-    const one = { id: ids++, text: read, ...(ends ? { ends } : {}), skip, hide };
+    const one = { id: ids++, text: read, ...(ends ? { ends } : {}), skip, hide, ...(nameOnly ? { nameOnly: true as const } : {}) };
     inputs.set(read, [...same, one]);
     return one;
   };
@@ -1785,13 +1809,15 @@ export function* shownIn(
           const ours = partsFor(written, kind);
           // Where main's reading pairs the stretch's quotes otherwise (PAIRS), its parts too, as holds reads that join.
           for (const { parts } of ours.differs & PAIRS ? [ours, partsFor(written, kind, true)] : [ours]) {
-            // joinOf's passes of every part and of the values, the operators that join two strings left out. Its other
-            // passes read a part of these, so they show no fewer characters: the read reaches as far for them.
-            const passes: ((part: Part) => boolean)[] = [() => true];
-            if (parts.some((part) => part.name || part.joins)) passes.push((part) => !part.name && !part.joins);
-            for (const keep of passes) {
+            // joinOf's passes: every part, the property names alone, and the values with the operators that join two
+            // strings left out. A names-only pass can show fewer characters than every part, so a short stretch may
+            // stop before the next name. Keep it a reading when one stands here or in the piece beyond.
+            const passes: { keep: (part: Part) => boolean; nameOnly?: true }[] = [{ keep: () => true }];
+            if (names) passes.push({ keep: (part) => part.name, nameOnly: true });
+            if (parts.some((part) => part.name || part.joins)) passes.push({ keep: (part) => !part.name && !part.joins });
+            for (const { keep, nameOnly } of passes) {
               const pass = passOf(written, parts, keep);
-              found.push(inputOf(pass.text, pass.ends, start.length + opener.length, opener ? start.length + opener.length : 0));
+              found.push(inputOf(pass.text, pass.ends, start.length + opener.length, opener ? start.length + opener.length : 0, nameOnly));
             }
           }
         }
@@ -1819,6 +1845,16 @@ export function* shownIn(
     scanned.chars += view.length;
     return out;
   };
+  // Names can stand far apart, so a names-only pass may show fewer than `enough` characters while still reaching far
+  // through the text. It reaches the read onward; it does not satisfy another view's shorter reading.
+  const recordNameReach = (reading: readonly number[], input: Input, text: string): boolean => {
+    if (!input.nameOnly) return false;
+    if (nameReach) {
+      if (reading.length > 0) nameReach.end = Math.max(nameReach.end, reading.at(-1)!);
+      nameReach.texts?.push(text);
+    }
+    return true;
+  };
   const read = new Set<string>();
   for (const [index, spec] of VIEWS.entries()) {
     for (const input of inputsOf(spec.join)) {
@@ -1844,10 +1880,13 @@ export function* shownIn(
           const on = new Set(reading);
           for (const end of kept(dropped.text, ends, input)) if (!on.has(end)) hidden.add(end);
         }
-        yield terminal.struckBefore ? undefined : reading;
+        if (!recordNameReach(reading, input, screen.text)) yield terminal.struckBefore ? undefined : reading;
       }
       // An opener's reading counts only as a terminal shows it: dropped, its controls are no sequence's.
-      if (input.hide === 0) yield kept(dropped.text, ends, input);
+      if (input.hide === 0) {
+        const reading = kept(dropped.text, ends, input);
+        if (!recordNameReach(reading, input, dropped.text)) yield reading;
+      }
     }
   }
 }
