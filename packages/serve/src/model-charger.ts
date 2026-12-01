@@ -6,6 +6,7 @@
 // marked a fallback, so a reader can tell a guess from a fact.
 import { servedHostOf } from "@parcha/agentrun-kernel/host";
 import { MODEL_KEYS, MODEL_PROVIDER } from "./model.js";
+import { OPENROUTER_BASE, type Provider } from "./provider.js";
 
 /** The deployments a gateway can name, by the host of their api_base: an exact host, or a suffix after a label of the
  *  account's own (`<resource>.openai.azure.com`). The provider is the one a charge names and an allowance is kept under. */
@@ -56,6 +57,14 @@ export function primaryModelProvider(model: string): string | undefined {
   if (rest.length > 1) return rest.at(-2) || undefined;
   const id = rest[0] ?? "";
   return VENDOR_IDS.find((row) => row.pattern.test(id))?.vendor;
+}
+
+/** Who a request on `route` (provider.ts providerFor's, for the model `named` `provider/model-id`) is held against before
+ *  it is sent: OpenRouter's account where the route sends it to OpenRouter, whatever vendor made the model (a run naming
+ *  `openai/<id>` on OpenRouter's key alone); else the model's primary provider. None for a plan's route. */
+export function routeChargedBy(route: Pick<Provider, "origin" | "billing">, named: string): string | undefined {
+  if (route.billing === "plan") return undefined;
+  return route.origin === OPENROUTER_BASE ? "openrouter" : primaryModelProvider(named);
 }
 
 /** Who a `model` request's charge is made out to: the provider of the deployment its gateway says served it (the host

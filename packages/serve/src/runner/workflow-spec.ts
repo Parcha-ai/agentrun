@@ -163,10 +163,12 @@ export interface WorkflowSpecDeps {
   readonly loadImage?: LoadImage;
 }
 
-/** The run's decision providers, by id, and the one a node that names none is answered by (decisions.ts). */
+/** The run's decision providers, by id, the one a node that names none is answered by, and who each one's requests are
+ *  charged to (`chargedBy`, by id: decisions.ts DecisionRegistry). A provider it names none for draws the pool alone. */
 interface DecisionProviders {
   readonly providers: Readonly<Record<string, DecisionProvider>>;
   readonly default: string;
+  readonly chargedBy?: Readonly<Record<string, string>>;
 }
 
 /** A claimed run's revision and launch, as the builder reads them. */
@@ -962,7 +964,7 @@ function decisionJudging(deps: { getCap: () => RunDecisions | undefined; provide
         if (!provider) return judge(params);
         // The cap is wired at harnessReady, before any node runs; a decision reaching here without it is a bug.
         if (!deps.getCap()) throw new Error(`decision "${params.label}": the run's decision cap was not wired before the workflow ran`);
-        priced.set(params, await decisionRequestOf(provider, params));
+        priced.set(params, chargedTo(await decisionRequestOf(provider, params), Object.hasOwn(deps.providers.chargedBy ?? {}, id) ? deps.providers.chargedBy![id] : undefined));
         try {
           return await judge(params);
         } catch (error) {
@@ -1056,6 +1058,12 @@ async function decisionRequestOf(provider: DecisionProvider, params: JudgeParams
   if (!price) return { ...base, model: openrouterModel(model, null, null) };
   return { ...base, model: openrouterModel(model, { input: price.promptUsd * 1e6, output: price.completionUsd * 1e6 }, price.maxCompletionTokens), requestUsd: price.requestUsd, imageUsd: price.imageUsd };
 }
+
+/** A decision's `request` held against `by`, the account its provider's route charges (DecisionProviders.chargedBy): its
+ *  model names it (CapModel.chargedBy), so on a run with allowances the cap draws that account's allowance before the pool
+ *  and books the decision to it. */
+const chargedTo = (request: DecisionCapRequest, by: string | undefined): DecisionCapRequest =>
+  by === undefined || request.model === "unreadable" ? request : { ...request, model: { ...request.model, chargedBy: by } };
 
 /** An OpenRouter-API model as the kernel cap prices it: a null price is refused as having no price. */
 const openrouterModel = (id: string, price: { input: number; output: number } | null, outputCeiling: number | null): CapModel => ({ id, api: "openrouter", price, outputCeiling });
