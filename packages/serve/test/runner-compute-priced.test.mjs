@@ -39,6 +39,7 @@ const { runUsageOverStore } = await import("../dist/run-usage.js");
 const { childLoops } = await import("../dist/runner/run-child-host.js");
 const { routeOf } = await import("../dist/runner/model-route.js");
 const { putSealedKey } = await import("../dist/server-keys.js");
+const { keptKeyOf } = await import("../dist/workspace/computer-kept.js");
 
 const RUN = "run-1";
 const SEAL_KEY = Buffer.alloc(32, 7);
@@ -62,6 +63,7 @@ const until = async (done, what, ms = 60_000) => {
 function fauxVendor() {
   const entry = FAUX.kinds.PROVIDERS.find((one) => one.id === "faux-desktop");
   const computers = new Map();
+  const released = [];
   let made = 0;
   const provider = {
     id: "faux-desktop",
@@ -90,6 +92,7 @@ function fauxVendor() {
       return { ok: true, value: { input: async () => ({ ok: true, value: { done: 0 } }), close: async () => {} } };
     },
     async release(ref, how) {
+      released.push([ref.id, how]);
       if (how === "delete") {
         await computers.get(ref.id)?.desk.release().catch(() => {});
         computers.delete(ref.id);
@@ -97,7 +100,7 @@ function fauxVendor() {
       return { ok: true, value: undefined };
     },
   };
-  return { provider, computers };
+  return { provider, computers, released };
 }
 
 /** run-1 on a priced faux desktop, run by a runner on the pi spec with a scripted model that answers at once, until it
@@ -307,7 +310,7 @@ async function stretchRun(t, { where, capUsd }) {
     const now = await server.runs.get(RUN);
     return ["ended", "failed", "stopped", "parked"].includes(now.state) && now.runner === null && now;
   }, "the run rests", 60_000);
-  return { server, row, paused, interval: await interval() };
+  return { server, row, paused, vendor, interval: await interval() };
 }
 
 for (const where of ["runner", "process"]) {
@@ -323,43 +326,40 @@ for (const where of ["runner", "process"]) {
     assert.ok(Math.abs(row.costUsd - usage.total.usd) < 1e-9 && row.costUsd >= 2 * 0.01 * 300 + 4 * 0.001 * 300, `the run's cost holds the stretch: ${row.costUsd}`);
   });
 
-  // A stretch is $7.20 (300 s of 2 vCPUs at $0.01 and 4 GiB at $0.001): the first is held and booked under $10.
-  if (where === "runner") {
-    test(`${on}: under a $10 cap the stretch after a whole one is cut to the room the cap has left and booked where it ends, the next refused at once beside the request in flight, the run within its cap`, { timeout: 120_000 }, async (t) => {
-      const { server, row, paused, interval } = await stretchRun(t, { where, capUsd: 10 });
-      // Its next second fits only once the model request in flight books: a computer's time never waits for it, so it is
-      // refused at once and the run paused. That request booked for less than it held, so at the next request the pause
-      // lands as none (the refused second would fit now), and the run ends.
-      assert.equal(paused.length, 1, `the cap paused the run once: ${JSON.stringify(paused)}`);
-      assert.equal(paused[0].code, "spend_cap_reached");
-      assert.equal(paused[0].forGood, false, "a raise lets it go on");
-      assert.equal(row.state, "ended", `the run ended once the request booked: ${JSON.stringify(row)}`);
-      assert.ok(row.costUsd <= 10 + 1e-9, `within the cap: ${row.costUsd}`);
-      assert.ok(interval?.bookedMs > STRETCH_MS && interval.bookedMs < 2 * STRETCH_MS, `a whole stretch and one cut to the room booked: ${interval?.bookedMs} ms`);
-      const records = await journalRecords(server.journal({ runId: RUN, runner: "reader", epoch: row.epoch, until: 0, from: row.state }), ctx);
-      const holds = records.entries.filter((entry) => entry.kind === "runner.request" && entry.data?.tool === "compute" && entry.data.hold === true);
-      // Held at a whole stretch, then at one cut to whole seconds under the room ($0.024 a second), and no more.
-      const held = holds.map((entry) => entry.data.heldUsd);
-      assert.equal(held.length, 2, JSON.stringify(held));
-      assert.equal(held[0], 7.2, JSON.stringify(held));
-      assert.ok(held[1] > 0.024 && held[1] < 7.2 && Number.isInteger(Math.round((held[1] / 0.024) * 1e6) / 1e6), `the next cut to the room: ${JSON.stringify(held)}`);
-    });
-    continue;
-  }
-
-  test(`${on}: a run whose cap has no room for its computer's next stretch is paused in the cap's words, the stretch it ran booked`, { timeout: 120_000 }, async (t) => {
-    // A run's own process has no room to read across its channel yet: its second whole stretch has no room.
-    const { server, row, paused, interval } = await stretchRun(t, { where, capUsd: 10 });
+  // A stretch is $7.20 (300 s of 2 vCPUs at $0.01 and 4 GiB at $0.001): the first is held and booked under $10. On the
+  // runner's own loop and in a process of its own alike (its room asked across the run's channel).
+  test(`${on}: under a $10 cap the stretch after a whole one is cut to the room the cap has left and booked where it ends; the next, refused at once beside the request in flight, parks the run for money though that request books for less, its desktop deleted and nothing kept`, { timeout: 120_000 }, async (t) => {
+    const { server, row, paused, vendor, interval } = await stretchRun(t, { where, capUsd: 10 });
+    // Its next second fits only once the model request in flight books: a computer's time never waits for it, so it is
+    // refused at once, and the run pauses for the computer's time. That request books for less than it held, but the
+    // pause stays: a pause for a machine's time is a park for money, never lifted when a request frees room.
     assert.equal(paused.length, 1, `the cap paused the run once: ${JSON.stringify(paused)}`);
     assert.equal(paused[0].code, "spend_cap_reached");
     assert.equal(paused[0].forGood, false, "a raise lets it go on");
-    assert.equal(row.state, "parked", `the run parked at its cap: ${JSON.stringify(row)}`);
-    assert.ok(interval?.bookedMs >= STRETCH_MS, `the stretch it ran is booked: ${interval?.bookedMs} ms`);
-    // Parked, the run's usage read waits for its end: its journal holds the stretch's bookings, by resource.
+    assert.equal(row.state, "parked", `the run parked for money: ${JSON.stringify(row)}`);
+    // A park for money keeps nothing: the desktop deleted at the park, no kept row.
+    assert.deepEqual(vendor.released.filter(([, how]) => how === "delete").map(([id]) => id), ["d1"], `the desktop deleted at the park: ${JSON.stringify(vendor.released)}`);
+    assert.equal(vendor.computers.size, 0, "nothing left running");
+    assert.equal(await server.settings.get(keptKeyOf(RUN)), undefined, "no kept row");
+    assert.ok(interval?.bookedMs > STRETCH_MS && interval.bookedMs < 2 * STRETCH_MS, `a whole stretch and one cut to the room booked: ${interval?.bookedMs} ms`);
     const records = await journalRecords(server.journal({ runId: RUN, runner: "reader", epoch: row.epoch, until: 0, from: row.state }), ctx);
-    const booked = records.entries.filter((entry) => entry.kind === "runner.request" && entry.data?.tool === "compute" && entry.data.hold !== true);
-    assert.deepEqual([...new Set(booked.map((entry) => entry.data.tag))].sort(), ["memory", "vcpu"], "its time booked by resource");
+    // Within the cap and one tick (a second, $0.024) of the computer's time.
+    const booked = bookedComputeUsd(records);
+    assert.ok(booked <= 10 + 0.024 + 1e-9 && booked > 7.2, `the computer's time booked within its cap and a tick: ${booked}`);
+    const holds = records.entries.filter((entry) => entry.kind === "runner.request" && entry.data?.tool === "compute" && entry.data.hold === true);
+    // Held at a whole stretch, then at one cut to whole seconds under the room ($0.024 a second), and no more.
+    const held = holds.map((entry) => entry.data.heldUsd);
+    assert.equal(held.length, 2, JSON.stringify(held));
+    assert.equal(held[0], 7.2, JSON.stringify(held));
+    assert.ok(held[1] > 0.024 && held[1] < 7.2 && Number.isInteger(Math.round((held[1] / 0.024) * 1e6) / 1e6), `the next cut to the room: ${JSON.stringify(held)}`);
   });
+}
+
+/** What a run's journal booked of its computer's time, in USD: its compute steps' settled charges (no hold-only step). */
+function bookedComputeUsd(records) {
+  const requests = records.entries.filter((entry) => entry.kind === "runner.request" && entry.data?.tool === "compute" && entry.data.hold !== true);
+  const turns = records.entries.filter((entry) => entry.kind === "runner.turn");
+  return requests.reduce((sum, request) => sum + (turns.find((turn) => turn.conversationId === request.conversationId && turn.data?.turn === request.data.turn)?.data?.usd ?? 0), 0);
 }
 
 test("the same run books the same seconds and the same money on the runner's own loop and in a process of its own", { timeout: 240_000 }, async (t) => {
