@@ -36,7 +36,10 @@ install line. `OPENCODE_BIN` names a binary in place of the platform package's.
   project-config switch says; with no git repository that root is `/`. Each drive lays an empty repository at the
   working directory (its `.git`, taken away when the drive ends) and checks with git that the folder is that repository's
   top, so OpenCode's project is the working directory and no folder above it is read. A drive needs git on `PATH`, and
-  refuses to start in a folder whose `.git` is not one a drive laid.
+  refuses to start in a folder whose `.git` is not one a drive laid. The repository is the drive's lock on the folder: its
+  mark names the drive (a random id, its process, when), a drive takes away only its own, and a drive that finds one a
+  running drive holds (a lost claim's, still ending) waits up to a minute for it, then refuses; a dead drive's is laid
+  fresh. A stop ends the wait and kills git's check.
 - **The host's tools only.** Every OpenCode tool is denied, and the host's tools reach it as one MCP server of the
   adapter's own on the loopback interface, behind a key of the session's. OpenCode names them `hands_<tool>` to the
   model; every event the adapter reports uses the host's own names. Each call is a kernel effect, whose intent is

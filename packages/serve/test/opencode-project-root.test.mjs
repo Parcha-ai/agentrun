@@ -7,21 +7,46 @@
 // Agents, commands and skills planted there must be in none of OpenCode's lists (its v1 /agent, /command, /skill and the
 // v2 /api/* registries the walk fills), and git, from the working directory, must find the drive's own repository, never
 // one above it (whose fsmonitor and hooks write markers). With no git on PATH a drive refuses to start.
+// Two drives on one working directory (a lost claim's, still ending, and the next claim's): the second waits for the
+// first to end, and neither takes away the other's repository. A stop while git's check stalls ends the drive at once.
 //
-// Without the pinned binary this skips; with AGENTRUN_OPENCODE_REQUIRE_BINARY=1 (CI) it fails.
+// Without the pinned binary the tests that run OpenCode skip; with AGENTRUN_OPENCODE_REQUIRE_BINARY=1 (CI) they fail.
 import assert from "node:assert/strict";
-import { execFileSync } from "node:child_process";
+import { execFileSync, spawn } from "node:child_process";
+import { once } from "node:events";
 import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { after, test } from "node:test";
+import { fileURLToPath } from "node:url";
 import { memorySessionStore } from "@parcha/agentrun-kernel/testing";
 import { openCodeAdapter } from "../dist/harness-opencode/index.js";
 import { findOpenCode } from "../dist/harness-opencode/binary.js";
+import * as projectRoot from "../dist/harness-opencode/project-root.js";
 import { verifyOpenCodeBinary } from "../dist/harness-opencode/verify.js";
 
-/** The mark a drive's repository carries (project-root.ts ROOT_MARK). */
+/** The first line of the mark a drive's repository carries (project-root.ts ROOT_MARK); its owner follows. */
 const ROOT_MARK = "AgentRun: OpenCode's project root, laid for one drive\n";
+const STAND_IN = fileURLToPath(new URL("./fixtures/fake-opencode-serve.mjs", import.meta.url));
+const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
+
+/** The mark of the repository at `cwd`, as its description holds it (undefined: none there). */
+const markText = (cwd) => (existsSync(join(cwd, ".git", "description")) ? readFileSync(join(cwd, ".git", "description"), "utf8") : undefined);
+
+/** A process of this test's that runs until killed. */
+async function liveProcess(t) {
+  const child = spawn(process.execPath, ["-e", "setInterval(() => {}, 1000)"], { stdio: "ignore" });
+  await once(child, "spawn");
+  t.after(() => child.kill("SIGKILL"));
+  return child;
+}
+
+/** The id of a process of this test's that has ended. */
+async function deadPid() {
+  const child = spawn(process.execPath, ["-e", ""], { stdio: "ignore" });
+  await once(child, "exit");
+  return child.pid;
+}
 
 const pinned = verifyOpenCodeBinary(findOpenCode());
 const skip = pinned instanceof Error && process.env.AGENTRUN_OPENCODE_REQUIRE_BINARY !== "1" ? pinned.message : false;
@@ -72,10 +97,10 @@ async function openCodeLists(url, passwordFile) {
   return lists;
 }
 
-/** A drive of a fresh session on the pinned OpenCode: the model calls the host's tool, reads the skill, then answers.
- *  `during` runs inside the host tool's call, while OpenCode runs, with the URL it listens on and the file its password
- *  is recorded in. */
-async function drive(t, { cwd, dir, key, during }) {
+/** A drive of a fresh session on the pinned OpenCode (or `standIn`), started and not awaited: the model calls the host's
+ *  tool, reads the skill, then answers. `during` runs inside the host tool's call, while OpenCode runs, with the URL it
+ *  listens on and the file its password is recorded in; `confine`, given that file, is the adapter's confinement. */
+async function start(t, { cwd, dir, key, during, confine, standIn }) {
   const script = [{ call: "hands_lookup", args: { q: "x" } }, { call: "hands_read_skill_file", args: { skill: "refunds", path: "SKILL.md" } }, { text: "Done." }];
   const seen = [];
   const fetch = async (_url, init) => {
@@ -93,16 +118,22 @@ async function drive(t, { cwd, dir, key, during }) {
     if (during) observed = await during(url, passwordFile).catch((error) => error);
     return { text: "found: x" };
   } };
-  const a = openCodeAdapter({ model: "gpt-test", provider: { origin: "https://provider.invalid", credential: () => "provider-secret" }, price: () => 0.001, skills: [{ name: "refunds", files: { "SKILL.md": SKILL } }], fetch, log, ...(during ? { confine: recordPassword(passwordFile) } : {}) });
+  const a = openCodeAdapter({ model: "gpt-test", provider: { origin: "https://provider.invalid", credential: () => "provider-secret" }, price: () => 0.001, skills: [{ name: "refunds", files: { "SKILL.md": SKILL } }], fetch, log, ...(confine ? { confine: confine(passwordFile) } : {}), ...(standIn ? { standIn: { command: process.execPath, args: [STAND_IN] } } : {}) });
   const store = memorySessionStore();
   const events = [];
   const io = { writer: await store.open(key), models: { beforeRequest: async () => {}, afterRequest: async () => {} }, signal: new AbortController().signal, dir, cwd, onEvent: (e) => events.push(e) };
   const session = await a.open({ key, label: "task", system: ["You look things up."], tools: [lookup], context: "fresh" }, io);
   t.after(() => session.close().catch(() => {}));
   await session.send("Look up x.");
+  return { session, seen, events, observed: () => observed };
+}
+
+/** A drive, as start() starts it, to its turn's end. */
+async function drive(t, options) {
+  const { session, seen, events, observed } = await start(t, options);
   const end = await session.turnEnd();
   await session.close();
-  return { seen, events, end, observed };
+  return { seen, events, end, observed: observed() };
 }
 
 /** Code that writes `<marks>/<tag>` when it runs, as a plugin module or as a local MCP server's command. */
@@ -161,7 +192,7 @@ test("on the pinned OpenCode, no plugin, plugin entry or local MCP server laid a
   }
 
   // While OpenCode runs: its own lists of agents, commands and skills, and the repository git finds from the cwd.
-  const r = await drive(t, { cwd, dir, key: "ancestors", during: async (url, passwordFile) => ({ lists: await openCodeLists(url, passwordFile), top: execFileSync("git", ["rev-parse", "--show-toplevel"], { cwd, encoding: "utf8" }).trim() }) });
+  const r = await drive(t, { cwd, dir, key: "ancestors", confine: recordPassword, during: async (url, passwordFile) => ({ lists: await openCodeLists(url, passwordFile), top: execFileSync("git", ["rev-parse", "--show-toplevel"], { cwd, encoding: "utf8" }).trim() }) });
   // A plugin is imported at the location's open, which a turn waits for; a local MCP server is spawned beside it.
   await new Promise((resolve) => setTimeout(resolve, 3000));
   assert.ok(!(r.observed instanceof Error), String(r.observed?.stack ?? r.observed));
@@ -225,8 +256,9 @@ test("a repository a killed drive left is laid fresh: what was put in it is gone
   const cwd = join(base, "data", "scratch", "agent-x", "run-y");
   mkdirSync(marks, { recursive: true });
   mkdirSync(join(cwd, ".git"), { recursive: true });
-  // A left repository with the mark, given a worktree of "/" since: laid as it was, OpenCode's project would be "/".
-  writeFileSync(join(cwd, ".git", "description"), ROOT_MARK);
+  // A left repository with the mark of a drive whose process is gone, given a worktree of "/" since: laid as it was,
+  // OpenCode's project would be "/".
+  writeFileSync(join(cwd, ".git", "description"), `${ROOT_MARK}${JSON.stringify({ id: "killed", pid: await deadPid(), started: new Date().toISOString() })}\n`);
   writeFileSync(join(cwd, ".git", "HEAD"), "ref: refs/heads/main\n");
   mkdirSync(join(cwd, ".git", "objects"));
   mkdirSync(join(cwd, ".git", "refs"));
@@ -237,4 +269,137 @@ test("a repository a killed drive left is laid fresh: what was put in it is gone
   assert.deepEqual(readdirSync(marks), [], "nothing planted ran");
   assert.deepEqual(r.end, { status: "completed" });
   assert.equal(existsSync(join(cwd, ".git")), false);
+});
+
+test("two drives on one working directory (a lost claim's, still running, and the next claim's): the second waits for the first to end, then lays its own; a third, stopped while it waits, leaves the first's repository; the first's end leaves the second's; both complete", { skip, timeout: 240_000 }, async (t) => {
+  const cwd = join(ROOT, "shared", "data", "scratch", "agent-x", "run-y");
+  mkdirSync(cwd, { recursive: true });
+  const gate = () => {
+    let open;
+    const opened = new Promise((resolve) => (open = resolve));
+    let reach;
+    const reached = new Promise((resolve) => (reach = resolve));
+    return { open, opened, reach, reached };
+  };
+  const top = () => {
+    try {
+      return execFileSync("git", ["rev-parse", "--show-toplevel"], { cwd, encoding: "utf8", stdio: ["ignore", "pipe", "ignore"] }).trim();
+    } catch {
+      return "no repository";
+    }
+  };
+  const seen = {};
+  // A, mid-run: held in its tool call until let go.
+  const inA = gate();
+  const a = await start(t, { cwd, dir: join(cwd, "harness", "1"), key: "shared-a", during: async () => {
+    inA.reach(markText(cwd));
+    await inA.opened;
+  } });
+  const markA = await inA.reached;
+  // B, the next claim's drive on the same folder: in its tool call it reads the repository it runs in, held until let go.
+  const inB = gate();
+  const b = await start(t, { cwd, dir: join(cwd, "harness", "2"), key: "shared-b", during: async () => {
+    inB.reach();
+    await inB.opened;
+    return { mine: markText(cwd), top: top() };
+  } });
+  // C on the same folder too, stopped while it waits.
+  const c = await start(t, { cwd, dir: join(cwd, "harness", "3"), key: "shared-c" });
+  await sleep(2_000);
+  seen.whileARuns = { aHolds: markText(cwd) === markA, bRequests: b.seen.length, cRequests: c.seen.length };
+  await c.session.interrupt();
+  seen.cEnd = (await c.session.turnEnd()).status;
+  seen.afterCStopped = { aHolds: markText(cwd) === markA, top: top() };
+  // A ends while B is waiting (round 1: while B ran on a repository A then took away).
+  inA.open();
+  seen.aEnd = await a.session.turnEnd();
+  await inB.reached;
+  inB.open();
+  seen.bEnd = await b.session.turnEnd();
+  const inside = b.observed();
+  seen.bRan = { ownRepository: typeof inside?.mine === "string" && inside.mine.startsWith(ROOT_MARK) && inside.mine !== markA, top: inside?.top };
+  await Promise.all([a.session.close(), b.session.close(), c.session.close()]);
+  seen.left = readdirSync(cwd).filter((name) => name.startsWith(".git"));
+  assert.ok(markA?.startsWith(ROOT_MARK), "A ran in a repository a drive laid");
+  assert.deepEqual(seen, {
+    whileARuns: { aHolds: true, bRequests: 0, cRequests: 0 },
+    cEnd: "interrupted",
+    afterCStopped: { aHolds: true, top: realpathSync(cwd) },
+    aEnd: { status: "completed" },
+    bEnd: { status: "completed" },
+    bRan: { ownRepository: true, top: realpathSync(cwd) },
+    left: [],
+  });
+});
+
+test("the repository is the drive's lock: one a running process's drive holds is waited on, then refused and left as it was, and no other drive takes it away; once that process is gone it is laid fresh; a drive of this process that holds one is waited on until its stop; one an earlier drive of this process left is laid fresh", { timeout: 60_000 }, async (t) => {
+  const { clearProjectRoot, layProjectRoot, rootOwner } = projectRoot;
+  const cwd = join(ROOT, "lock");
+  mkdirSync(join(cwd, ".git"), { recursive: true });
+  const running = await liveProcess(t);
+  const theirs = `${ROOT_MARK}${JSON.stringify({ id: "theirs", pid: running.pid, started: new Date().toISOString() })}\n`;
+  writeFileSync(join(cwd, ".git", "description"), theirs);
+  const b = rootOwner();
+  const live = new AbortController().signal;
+  await assert.rejects(layProjectRoot(cwd, b, live, 1_000), new RegExp(`held by another drive that still runs \\(process ${running.pid},`));
+  assert.equal(markText(cwd), theirs, "the running drive's repository is as it was");
+  clearProjectRoot(cwd, b);
+  assert.equal(markText(cwd), theirs, "a drive that did not lay it does not take it away");
+  running.kill("SIGKILL");
+  await once(running, "exit");
+  await layProjectRoot(cwd, b, live, 1_000);
+  assert.match(markText(cwd), new RegExp(`"id":"${b.id}"`), "laid fresh for the drive, once the process that held it is gone");
+  clearProjectRoot(cwd, { id: "theirs", pid: running.pid, started: "" });
+  assert.match(markText(cwd), new RegExp(`"id":"${b.id}"`), "the gone drive's end does not take the new one's");
+
+  // A drive of this process holds it: another of this process waits, and its stop ends the wait with the stop's reason.
+  const c = rootOwner();
+  const stop = new AbortController();
+  setTimeout(() => stop.abort(new Error("stopped while it waits")), 500);
+  await assert.rejects(layProjectRoot(cwd, c, stop.signal, 30_000), /stopped while it waits/);
+  clearProjectRoot(cwd, c);
+  assert.match(markText(cwd), new RegExp(`"id":"${b.id}"`), "the stopped drive's end leaves the holder's repository");
+  clearProjectRoot(cwd, b);
+  assert.equal(existsSync(join(cwd, ".git")), false, "its own drive takes it away");
+
+  // An earlier drive of this process left it (its end never took it away): laid fresh.
+  mkdirSync(join(cwd, ".git"));
+  writeFileSync(join(cwd, ".git", "description"), `${ROOT_MARK}${JSON.stringify({ id: "earlier", pid: process.pid, started: new Date().toISOString() })}\n`);
+  const d = rootOwner();
+  await layProjectRoot(cwd, d, live, 1_000);
+  assert.match(markText(cwd), new RegExp(`"id":"${d.id}"`));
+  clearProjectRoot(cwd, d);
+  assert.deepEqual(readdirSync(cwd), [], "nothing is left in the folder");
+});
+
+test("a drive stopped while git's check stalls (its host confinement sleeping) ends at once: the check's processes are killed, and the turn reads interrupted", { timeout: 120_000 }, async (t) => {
+  const cwd = join(ROOT, "stalled");
+  mkdirSync(cwd, { recursive: true });
+  const pidFile = join(ROOT, "stalled-pid");
+  // The host's confinement, which records its process (its group's leader) and then sleeps before it runs the child.
+  const sleeper = () => (child) => ({ command: "/bin/sh", args: ["-c", 'echo $$ > "$0"; sleep 60; exec "$@"', pidFile, child.command, ...child.args] });
+  // The drive never reaches OpenCode's start: the stand-in, so this runs without the pinned binary.
+  const was = process.env.AGENTRUN_OPENCODE_STANDIN;
+  process.env.AGENTRUN_OPENCODE_STANDIN = "1";
+  t.after(() => (was === undefined ? delete process.env.AGENTRUN_OPENCODE_STANDIN : (process.env.AGENTRUN_OPENCODE_STANDIN = was)));
+  const { session, seen } = await start(t, { cwd, dir: join(ROOT, "stalled-session"), key: "stalled", confine: sleeper, standIn: true });
+  for (let i = 0; i < 200 && !existsSync(pidFile); i++) await sleep(50);
+  const group = Number(readFileSync(pidFile, "utf8"));
+  assert.ok(group > 0, "the check runs under the confinement");
+  const from = Date.now();
+  await session.interrupt();
+  const end = await session.turnEnd();
+  const tookMs = Date.now() - from;
+  let gone = false;
+  for (let i = 0; i < 100 && !gone; i++) {
+    try {
+      process.kill(-group, 0);
+      await sleep(50);
+    } catch (error) {
+      gone = error.code === "ESRCH";
+    }
+  }
+  await session.close();
+  t.diagnostic(`the stop took ${tookMs} ms`);
+  assert.deepEqual({ status: end.status, within10s: tookMs < 10_000, checkKilled: gone, requests: seen.length, left: existsSync(join(cwd, ".git")) }, { status: "interrupted", within10s: true, checkKilled: true, requests: 0, left: false }, `the stop took ${tookMs} ms`);
 });

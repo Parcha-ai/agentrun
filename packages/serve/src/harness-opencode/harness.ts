@@ -27,7 +27,7 @@ import { danglingCalls, settleCall } from "./transcript.js";
 import { startMcpServer } from "./host/mcp.js";
 import { openCodePolicy, TOOL_PREFIX, type WatchedCall } from "./host/policy.js";
 import { childEnv, startOpenCodeServer, type ConfineChild, type OpenCodeServer } from "./host/server.js";
-import { checkProjectRoot, clearProjectRoot, layProjectRoot } from "./project-root.js";
+import { checkProjectRoot, clearProjectRoot, layProjectRoot, rootOwner } from "./project-root.js";
 
 /** The journal stream that holds OpenCode's own events for the session, as `/sync/history` gives them. */
 export const SYNC_STREAM = "opencode.sync";
@@ -254,6 +254,8 @@ export function openCodeHarness(options: OpenCodeHarnessOptions, control?: (driv
     let lastSeq = mirrored.reduce((max, e) => Math.max(max, e.seq), -1);
 
     const calls = new CallIds();
+    // The drive its repository at the working directory is laid for (./project-root.ts).
+    const owner = rootOwner();
     const stopped = new AbortController();
     const signal = AbortSignal.any([ctx.signal, stopped.signal]);
     let server: OpenCodeServer | undefined;
@@ -444,9 +446,10 @@ export function openCodeHarness(options: OpenCodeHarnessOptions, control?: (driv
         OPENCODE_DISABLE_EXTERNAL_SKILLS: "1",
         OPENCODE_DISABLE_PROJECT_CONFIG: "1",
       };
-      // OpenCode's project is its working directory (./project-root.ts): it reads config from no folder above it.
-      layProjectRoot(root);
-      await checkProjectRoot(root, childEnv(options.env ?? process.env, env), options.confine);
+      // OpenCode's project is its working directory (./project-root.ts): it reads config from no folder above it. A drive
+      // still running in the same folder (a lost claim's, ending) is waited on; the drive's stop ends the wait and the check.
+      await layProjectRoot(root, owner, signal);
+      await checkProjectRoot(root, childEnv(options.env ?? process.env, env), options.confine, signal);
       server = await startOpenCodeServer({
         command: options.command.command,
         args: options.command.args,
@@ -675,7 +678,8 @@ export function openCodeHarness(options: OpenCodeHarnessOptions, control?: (driv
       await proxy.close().catch(() => {});
       // The config held the drive's keys: it goes with the drive.
       rmSync(configFile, { force: true });
-      clearProjectRoot(root);
+      // Only this drive's own repository: another drive's in the same folder stays.
+      clearProjectRoot(root, owner);
     }
   }
 }
