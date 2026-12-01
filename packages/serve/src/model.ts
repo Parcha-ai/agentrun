@@ -302,7 +302,10 @@ async function choose(env: NodeJS.ProcessEnv, ref: string | PinnedModel | undefi
     const id = ref ?? (configured ? undefined : named);
     const slash = id?.indexOf("/") ?? -1;
     const sent = id && !configured && env.AGENT_MODEL_GATEWAY_IDS === "bare" ? id.slice(slash + 1) : named;
-    return { model: { provider: MODEL_PROVIDER, modelId: sent }, ...(id && slash > 0 ? { namedProvider: id.slice(0, slash) } : {}) };
+    // The gateway's own provider (`agent-model/<id>`, as capabilities' models.default names a model) is serve's routing
+    // prefix, not a vendor: the model's wire and price are read from its id (gatewayWire, catalogPrice), as AGENT_MODEL's.
+    const vendor = id && slash > 0 ? id.slice(0, slash) : undefined;
+    return { model: { provider: MODEL_PROVIDER, modelId: sent }, ...(vendor && vendor !== MODEL_PROVIDER ? { namedProvider: vendor } : {}) };
   }
   if (!named) return { why: withPlanWords(env, harness, `${none}: ${ollamaWouldRun(env, harness) ? START_OLLAMA : ""}${ADD_A_KEY}`), host: true, needs: "key" };
   const slash = named.indexOf("/");
