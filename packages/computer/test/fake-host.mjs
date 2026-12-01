@@ -295,6 +295,12 @@ export function fakeHost({
 			const data = bytes.subarray(offset, offset + length);
 			return result({ data: data.toString("base64"), eof: data.length < length || offset + data.length >= bytes.length, size: bytes.length });
 		}
+		if (method === "files.write" && params.offset === undefined && !params.append) {
+			// A whole file, replaced, as computerd writes one with neither offset nor append.
+			const bytes = Buffer.from(params.data, "base64");
+			m.files.set(daemonOpens(m, params.path), bytes);
+			return result({ size: bytes.length });
+		}
 		if (method === "tar.pull.begin") {
 			const tar = tarOfPath(m, params.path);
 			if (tar === undefined) return error("not_found", `${params.path}: no such file or directory`);
