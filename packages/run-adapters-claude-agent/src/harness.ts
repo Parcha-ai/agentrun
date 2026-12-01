@@ -117,6 +117,19 @@ import { assertAgentSdkVersion, CLAUDE_VM_EXECUTABLE } from './versions.js';
 export type ClaudeAgentSdk = Pick<typeof import('@anthropic-ai/claude-agent-sdk'), 'query'>;
 type QueryOptions = NonNullable<Parameters<ClaudeAgentSdk['query']>[0]['options']>;
 type UserMessage = import('@anthropic-ai/claude-agent-sdk').SDKUserMessage;
+/**
+ * A user message as the harness hands it to the CLI: always `client_composed`, so the CLI delivers its text as written.
+ * Without it the CLI reads a message that starts with "/" as one of its own commands (`/heapdump` writes its heap, env
+ * and all, into HOME; `/plugin-types` writes into the run folder) and expands an `@path` in it into that file, wherever
+ * it is: each in the CLI's own process, outside the session's tools. The input takes no other kind of message, so a new
+ * way of sending can't leave the flag off.
+ */
+type CliUserMessage = UserMessage & { client_composed: true };
+
+/** `text` as the user message the CLI is handed (CliUserMessage): delivered as written, under `uuid`. */
+function cliUserMessage(text: string, uuid: string, priority?: 'next' | 'later'): CliUserMessage {
+  return { type: 'user', message: { role: 'user', content: text }, parent_tool_use_id: null, uuid: uuid as UserMessage['uuid'], client_composed: true, ...(priority ? { priority } : {}) };
+}
 
 /** The VM's network, as `sandbox({ network })` says it (durable-harness's `SandboxNetwork`). */
 export type ClaudeSandboxNetwork = 'allow-all' | 'deny-all' | { readonly allow: readonly string[] };
@@ -578,7 +591,7 @@ export function claudeCodeHarness(options: ClaudeCodeHarnessOptions = {}): Harne
          * delivery reads the log.
          */
         const calls = new Set<Promise<unknown>>();
-        const input = new MessageQueue<UserMessage>();
+        const input = new MessageQueue<CliUserMessage>();
         /** User messages sent and not yet consumed by a turn (by `uuid`). */
         const outstanding = new Set<string>();
         const transcript = new TranscriptBuilder({
@@ -929,13 +942,7 @@ export function claudeCodeHarness(options: ClaudeCodeHarnessOptions = {}): Harne
           // On a login, the request this message makes is admitted before the CLI has it (loginBooking).
           await booking?.sending();
           outstanding.add(uuid);
-          input.push({
-            type: 'user',
-            message: { role: 'user', content: text },
-            parent_tool_use_id: null,
-            uuid: uuid as UserMessage['uuid'],
-            ...(how.priority ? { priority: how.priority } : {}),
-          });
+          input.push(cliUserMessage(text, uuid, how.priority));
           // The CLI has the message now: a steer() waiting on it returns (the session keeps this to itself).
           if (placed.length) ctx.live({ type: 'message_sent', ids: placed.map((p) => p.id) });
         };

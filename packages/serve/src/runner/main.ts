@@ -77,9 +77,9 @@ import { listedHarnesses } from "../harness-allow.js";
 const SUPERVISOR_ROLE_ENV = "AGENTRUN_SUPERVISOR_ROLE";
 
 /** Whom a runner in its own process counts its server as serving (serves-others.ts), for the harnesses its claims take
- *  (harness-allow.ts): `env`'s own words (API-only, a public URL), and its position: apart from the server, with no answer
- *  from it, the store URL it holds (this process's secret) and its supervisor role. Told nothing of whom its server
- *  serves, it counts as serving others whatever `env` says. */
+ *  (harness-allow.ts) and claude-agent's skills (claude-skills-off.ts): `env`'s own words (API-only, a public URL), and its
+ *  position: apart from the server, with no answer from it, the store URL it holds (this process's secret) and its
+ *  supervisor role. Told nothing of whom its server serves, it counts as serving others whatever `env` says. */
 export const runnerFacts = (env: NodeJS.ProcessEnv): ServesOthersFacts => ({ env, storeUrl: secret(STORE_URL_ENV), supervisorRole: env[SUPERVISOR_ROLE_ENV], runner: { placement: "separate" } });
 
 export { RUNNER_RENEW_EVERY_MS } from "./runner.js";
@@ -243,6 +243,8 @@ export function runnerLoop(store: Store, dataDir: string, env: NodeJS.ProcessEnv
     // (runnerLoopback), never at a server's own port on it.
     // The server's own addresses, as it kept them in the store at its last start, are read at each claim beside these.
     ...(loopback ? { mcpLoopback: true, mcpOwn: loopback.own, mcpOwnOf: () => serverOwn(store) } : {}),
+    // Whom its server serves (runnerFacts), for the harnesses its claims take and claude-agent's skills: told nothing of
+    // whom its server serves, it counts as serving others whatever its environment says.
     serverFacts: () => runnerFacts(env),
   };
   // A list of the harnesses it offers that names none refuses the runner's start, as it refuses its server's.

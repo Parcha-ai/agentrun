@@ -106,3 +106,55 @@ test("skillProblems, the check every adapter runs on a host's skills: a plain na
   assert.match(skillProblems([{ name: 'a', files: { 'SKILL.md': md('a') } }, { name: 'a', files: { 'SKILL.md': md('a') } }]).join(';'), /given twice/);
   assert.match(wrong({ name: 'a', files: { 'SKILL.md': md('a'), 'big.md': 'x'.repeat(1024 * 1024) } }), /more than 1048576/);
 });
+
+// A case-insensitive filesystem (macOS, Windows) takes two paths that differ only in case for one file: the later write
+// replaces the earlier, so a skill's SKILL.md could be served with another file's text.
+const casefoldMd = '---\nname: a\ndescription: d\n---\nbody\n';
+const casefoldProblems = async (files) => (await import('@parcha/agentrun-kernel')).skillProblems([{ name: 'a', files }]).join('; ');
+const casefoldRefused = [
+  ['SKILL.md, then skill.md', { 'SKILL.md': casefoldMd, 'skill.md': 'raw' }, /"SKILL\.md" and "skill\.md" differ only in case/],
+  ['skill.md, then SKILL.md', { 'skill.md': 'raw', 'SKILL.md': casefoldMd }, /"skill\.md" and "SKILL\.md" differ only in case/],
+  ['SKILL.md, then Skill.md', { 'SKILL.md': casefoldMd, 'Skill.md': 'raw' }, /"SKILL\.md" and "Skill\.md" differ only in case/],
+  ['Skill.md, then SKILL.md', { 'Skill.md': 'raw', 'SKILL.md': casefoldMd }, /"Skill\.md" and "SKILL\.md" differ only in case/],
+  ['SKILL.md, then SKILL.MD', { 'SKILL.md': casefoldMd, 'SKILL.MD': 'raw' }, /"SKILL\.md" and "SKILL\.MD" differ only in case/],
+  ['SKILL.MD, then SKILL.md', { 'SKILL.MD': 'raw', 'SKILL.md': casefoldMd }, /"SKILL\.MD" and "SKILL\.md" differ only in case/],
+  ['any two paths, not only SKILL.md', { 'SKILL.md': casefoldMd, 'reference/Notes.md': 'x', 'Reference/notes.md': 'y' }, /"reference\/Notes\.md" and "Reference\/notes\.md" differ only in case/],
+  ['a file and a folder that differ only in case', { 'SKILL.md': casefoldMd, Reference: 'x', 'reference/sources.md': 'y' }, /Reference is both a file and a folder/],
+  ['a file and a folder that differ only in case, a folder down', { 'SKILL.md': casefoldMd, 'a/REF': 'x', 'a/ref/y.md': 'y' }, /a\/REF is both a file and a folder/],
+];
+for (const [why, files, problem] of casefoldRefused) {
+  test(`skillProblems refuses two paths that differ only in case: ${why}`, async () => {
+    assert.match(await casefoldProblems(files), problem);
+  });
+}
+
+// A SKILL.md anywhere but the skill's top folder has no use in a skill, and is the shape a loader could take for a skill
+// of its own: refused in any case, beside a top-level SKILL.md that is fine.
+for (const nested of ['sub/SKILL.md', 'sub/skill.md', 'a/b/Skill.md', 'a/b/skill.md']) {
+  test(`skillProblems refuses a nested ${nested}, beside the top-level SKILL.md`, async () => {
+    assert.match(await casefoldProblems({ 'SKILL.md': casefoldMd, [nested]: 'raw' }), new RegExp(`"${nested.replaceAll('.', '\\.')}" is named SKILL\\.md, which only the skill's top folder holds`));
+  });
+}
+
+test('skillProblems takes SKILL.md alone, and folders that differ only in case holding different files', async () => {
+  assert.equal(await casefoldProblems({ 'SKILL.md': casefoldMd }), '');
+  assert.equal(await casefoldProblems({ 'SKILL.md': casefoldMd, 'Reference/a.md': 'x', 'reference/b.md': 'y', 'reference/skill-notes.md': 'z' }), '');
+});
+
+test('skillProblems takes two files of one name in different folders', async () => {
+  assert.equal(await casefoldProblems({ 'SKILL.md': casefoldMd, 'a/x.md': '1', 'b/x.md': '2' }), '');
+});
+
+// Windows drops the dots at the end of a file or folder name when a path is opened without the \\?\ prefix, so
+// SKILL.md. there is SKILL.md, and ref./a.md is ref/a.md: refused, whatever writes the files.
+for (const dotted of ['SKILL.md.', 'skill.md..', 'ref.md.', 'ref./a.md']) {
+  test(`skillProblems refuses ${dotted}, a name that ends in a dot`, async () => {
+    assert.match(await casefoldProblems({ 'SKILL.md': casefoldMd, 'ref.md': 'x', [dotted]: 'raw' }), new RegExp(`"${dotted.replaceAll('.', '\\.')}" has a file or folder name ending in "\\.", which Windows drops`));
+  });
+}
+
+test('skillProblems refuses . and .. parts as not a plain relative path, and as nothing else', async () => {
+  for (const path of ['.', '..', './a.md', 'a/./b.md', 'a/../b.md', '../escape.md']) {
+    assert.equal(await casefoldProblems({ 'SKILL.md': casefoldMd, [path]: 'raw' }), `the skill a's file ${JSON.stringify(path)} is not a plain relative path`);
+  }
+});

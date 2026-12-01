@@ -18,7 +18,9 @@ import { harnessKeysSaved, RECIPE_SIGN_IN_PERSON_ONLY } from "../harness-keys.js
 import type { SealedKeys, Settings } from "../store/index.js";
 import { hostMemory, neverFits } from "../host.js";
 import { harnessAllow, HarnessListInvalid, harnessRefusal, notAllowedEnd } from "../harness-allow.js";
-import { servesOthers, type ServesOthersFacts } from "../serves-others.js";
+import { servesOthers } from "../serves-others.js";
+// A runner told nothing of its server (AdapterSpecDeps.serverFacts absent) knows only that it is apart: serving others.
+import { KNOWS_NOTHING } from "../claude-skills-off.js";
 import { personStarted, type RunLaunch } from "../run-launch.js";
 import { resolveHarness } from "./adapters/index.js";
 import { adapterRunSpecFromLaunch, type AdapterSpecDeps, PI_WIRES } from "./adapter-run-spec.js";
@@ -58,10 +60,6 @@ export async function refuseRecipeTriggerRun(deps: { readonly env?: NodeJS.Proce
   const recipe = planRecipeOf(deps.env ?? {}, harness);
   if (recipe !== undefined && !(await harnessKeysSaved(deps.store, recipe))) throw new ClaimRefused(RECIPE_SIGN_IN_PERSON_ONLY);
 }
-
-/** What a runner told nothing of its server knows (AdapterSpecDeps.serverFacts absent): that it is apart from it, with no
- *  answer from it. Serving others (serves-others.ts runnerUnproven). */
-const KNOWS_NOTHING: ServesOthersFacts = { runner: { placement: "separate" } };
 
 /** Refuses at its claim a run of a harness this runner does not offer (harness-allow.ts): by its own environment's
  *  AGENTRUN_SERVE_HARNESSES, else, unset, by whether its server serves others or it can't prove it doesn't

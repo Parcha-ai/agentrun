@@ -15,6 +15,7 @@ import type { ClaimComputer } from "../workspace/computer-for-claim.js";
 import type { AdapterSpecDeps } from "./adapter-run-spec.js";
 import type { Store } from "../store/store.js";
 import { postedTracing } from "../otel/tracer.js";
+import { KNOWS_NOTHING } from "../claude-skills-off.js";
 
 /** What the runner hands the run's process at the start (run-child-host.ts): the claim, the data directory, the claim's
  *  abort and the options of the runner's own deps. */
@@ -39,6 +40,9 @@ export interface ChildInit {
   readonly releaseMarginMs?: number;
   /** The plane the runner capped and chose this process's keys by (run-child-host.ts): the claim's, as it is. */
   readonly plane?: AdapterSpecDeps["claimedPlane"];
+  /** The runner found that its server serves its owner alone (serves-others.ts, from its AdapterSpecDeps.serverFacts).
+   *  Absent, this process counts it as serving others (claude-skills-off.ts KNOWS_NOTHING). */
+  readonly servesOwner?: true;
 }
 
 /** The person's hold on the claim's computer (computer-hold.ts), as the run's loop reads it here: the runner's hold, where
@@ -168,6 +172,9 @@ export function childDeps(init: ChildInit, store: Store, journal: Journal, held:
     ...(init.githubMcpOrigin ? { githubMcpOrigin: init.githubMcpOrigin } : {}),
     ...(init.composioMcpOrigin ? { composioMcpOrigin: init.composioMcpOrigin } : {}),
     ...(init.mcpLoopback ? { mcpLoopback: true, mcpOwn: init.mcpOwn ?? [] } : {}),
+    // Whom its server serves, as its runner found (ChildInit.servesOwner): no fact (servesOthers answers false for none)
+    // where it serves its owner alone; else a runner apart that knows nothing, serving others.
+    serverFacts: () => (init.servesOwner ? {} : KNOWS_NOTHING),
     // The run's trace, posted to the runner, which exports it: never one of this process's own (no OTLP setting reaches
     // it, and nothing here flushes).
     tracing: Promise.resolve(init.traced ? postedTracing((method, args) => channel.post("trace", method, args)) : undefined),
