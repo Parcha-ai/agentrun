@@ -12,7 +12,7 @@ import { after, test } from "node:test";
 import { cap, capRun, rootEntries } from "./adapter-pi-cap-support.mjs";
 import { closeOpenSessions, piAdapterSpec, scriptedOrigin } from "./conformance-pi-adapter.mjs";
 
-const { paidRequest } = await import("../dist/paid-calls.js");
+const { paidRequest, paidStep, carriedLedger, LEFT_OPEN } = await import("../dist/paid-calls.js");
 const { parallelSearchFee } = await import("@parcha/agentrun-web");
 const { timelineOf } = await import("../dist/timeline/index.js");
 const { mcpGateway } = await import("../dist/mcp-gateway.js");
@@ -176,6 +176,72 @@ test("a refused paid call's pause, landing at the next request, counts what a ca
   assert.equal(budgets.length, 1, JSON.stringify(budgets));
   assert.equal(budgets[0].pending.spent_usd, 0.0003, `the card counts cheap's charge, settled after dear's refusal: ${JSON.stringify(budgets[0])}`);
   assert.match(budgets[0].words, /the next step, dear, could cost up to \$0\.001/, "in the refused call's words");
+});
+
+/** A run under `limits` (its cap their sum) whose model, free, makes the paid calls of `tools` in one round, then answers:
+ *  its row and its budget entries. */
+async function budgetedRun(t, limits, tools) {
+  const capUsd = limits.allowances.reduce((sum, one) => sum + one.usd, limits.timeUsd + limits.otherUsd);
+  const script = [{ calls: Object.keys(tools).map((name) => ({ call: name })) }, { say: "done" }];
+  const specOf = (sent) => async (claim, run) => piAdapterSpec({ script, tools, hooks: quiet }, { fetch: scriptedOrigin(script, sent) })(claim, run);
+  const run = await capRun(t, { script, specOf, cap: { capUsd, park: (r) => cap.parkOf(r, capUsd), checkRaise: cap.checkRaise, followUpOf: cap.followUpOf }, runCap: { capUsd: () => capUsd, modelOf: () => FREE, budgets: { limits: () => limits } } });
+  return { row: run.row, budgets: await rootEntries(run.server, "agentrun.budget") };
+}
+/** One paid call by a provider with no allowance (its charge draws on other): its words, sent or refused. */
+const paidOn = async (name, usd, send = async () => new Response("{}", { status: 200 }), charged) => {
+  try {
+    return `sent (${(await paidRequest({ name, tool: "web_search", by: "parallel", usd, basis: "a test's price" }, send, charged)).status})`;
+  } catch (error) {
+    return String(error?.message ?? error);
+  }
+};
+
+test("a paid call its other budget refused stays paused as it lands, though the time budget beside it has room: its pause names the budget and its raise", async (t) => {
+  // $10 of time and $0 of other: the search draws on other alone, so the run's cap ($10) has room it can't use.
+  const answered = {};
+  const tools = { search: { name: "search", replaySafe: false, run: async () => (answered.search = await paidOn("search", 0.001)) } };
+  const { row, budgets } = await budgetedRun(t, { timeUsd: 10, otherUsd: 0, allowances: [] }, tools);
+  assert.match(answered.search ?? "", /could cost up to \$0\.001/, `refused on other: ${JSON.stringify(answered)}`);
+  assert.equal(row.state, "parked", `the free model's next request never went on unraised: ${JSON.stringify({ state: row.state, summary: row.summary })}`);
+  assert.equal(budgets.length, 1, JSON.stringify(budgets));
+  const { pending } = budgets[0];
+  assert.deepEqual(pending.budgets?.map((line) => [line.budget, line.limit_usd]), [["other", 0]], `the budget that refused it: ${JSON.stringify(pending)}`);
+  assert.equal(pending.raise?.budget, "other", JSON.stringify(pending));
+  assert.ok(pending.raise.to_usd >= 0.001, `a raise of other that sends it: ${JSON.stringify(pending.raise)}`);
+  assert.match(budgets[0].words, /other budget/, budgets[0].words);
+});
+
+test("a paid call its other budget refused while a call beside it held some is let go as it lands, once that call settled for less and it fits other", async (t) => {
+  // Other holds $0.0005. "cheap" is a step left open by its call (a job its submit left running), held at $0.0003 and
+  // never waited on, so "dear" ($0.0003), judged beside it, is refused at once. cheap's call then settles it for $0.0001,
+  // and dear fits other at the model's next request: no pause, and the run goes on.
+  const answered = {};
+  let cheapOpened;
+  const opened = new Promise((resolve) => (cheapOpened = resolve));
+  let dearAnswered;
+  const answeredDear = new Promise((resolve) => (dearAnswered = resolve));
+  const tools = {
+    cheap: { name: "cheap", replaySafe: false, run: async () => {
+      const { call, paid } = carriedLedger();
+      const stepped = await paidStep(paid, call, { name: "cheap", holdUsd: 0.0003, basis: "a test's price", by: "parallel", tool: "web_search", pending: true }, async () => "submitted", () => LEFT_OPEN);
+      cheapOpened();
+      await answeredDear;
+      await paid.settle(stepped.open, 0.0001);
+      return (answered.cheap = `${stepped.result}, settled`);
+    } },
+    dear: { name: "dear", replaySafe: false, run: async () => {
+      await opened;
+      try {
+        return (answered.dear = await paidOn("dear", 0.0003));
+      } finally {
+        dearAnswered();
+      }
+    } },
+  };
+  const { row, budgets } = await budgetedRun(t, { timeUsd: 10, otherUsd: 0.0005, allowances: [] }, tools);
+  assert.match(answered.dear ?? "", /could cost up to \$0\.0003/, `dear refused while cheap held: ${JSON.stringify(answered)}`);
+  assert.equal(answered.cheap, "submitted, settled");
+  assert.deepEqual([row.state, budgets.length], ["ended", 0], `dear fits other at landing: no pause: ${JSON.stringify({ row: [row.state, row.summary], budgets })}`);
 });
 
 test("a priced MCP call the run's cap has no room for parks the run at its next request with the cap's figures, nothing sent", async (t) => {
