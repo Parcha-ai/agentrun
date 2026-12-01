@@ -70,22 +70,21 @@ export const MODEL_NODES = ["agent", "decide", "extract", "report"] as const;
 
 /** The model providers whose key a person may save here (tool-keys.ts' `model` rows), in the order a default is taken
  *  from, each with the model a run gets on its key when neither its revision nor the host names one: the provider's
- *  capable everyday model, not its dearest (Claude Sonnet 5.5 and GPT-6.1 Sol, each $2 in and $10 out per million
- *  tokens). `harnesses`: those that run on the key, pi on any model of it and the harnesses that talk to that
+ *  capable everyday model, not its dearest (Claude Sonnet 5.5, $2 in and $10 out per million tokens, and GPT-6.1 Terra,
+ *  $1 in and $5 out). `harnesses`: those that run on the key, pi on any model of it and the harnesses that talk to that
  *  provider's own API (OpenAI's: codex and opencode); OpenRouter's runs them all. `models`: a harness's own default on the
  *  key where it is not `model`. On OpenRouter:
- *  pi's is GPT-6 Sol on pi-ai's openrouter provider (/chat/completions, the key as a bearer token, as OpenRouter's docs
+ *  pi's is GPT-6.1 Terra on pi-ai's openrouter provider (/chat/completions, the key as a bearer token, as OpenRouter's docs
  *  name it; its Anthropic models go to /v1/messages with the key in x-api-key, which the docs do not), claude-agent's
- *  Claude Sonnet 5.5 and codex's and opencode's GPT-6 Sol, each through OpenRouter's own endpoint for the harness (adapters.ts), the ids
- *  a live run took through OpenRouter on 2026-10-29. The row order is the order a default is taken in: a direct
- *  provider's key wins over OpenRouter's. */
+ *  Claude Sonnet 5.5 and codex's and opencode's GPT-6.1 Terra, each through OpenRouter's own endpoint for the harness
+ *  (adapters.ts). The row order is the order a default is taken in: a direct provider's key wins over OpenRouter's. */
 export const MODEL_KEYS: readonly { id: string; label: string; field: string; model: string; harnesses: readonly string[]; byVendor?: Readonly<Record<string, string>> }[] = Object.freeze([
   { id: "anthropic", label: "Anthropic", field: "ANTHROPIC_API_KEY", model: "anthropic/claude-sonnet-5-5", harnesses: onVendor("anthropic") },
-  { id: "openai", label: "OpenAI", field: "OPENAI_API_KEY", model: "openai/gpt-6.1-sol", harnesses: onVendor("openai") },
+  { id: "openai", label: "OpenAI", field: "OPENAI_API_KEY", model: "openai/gpt-6.1-terra", harnesses: onVendor("openai") },
   // Particle's direct API is Chat Completions; the adapter harnesses need Messages or HTTP Responses.
   { id: "particle", label: "Particle", field: "PARTICLE_API_KEY", model: "particle/particle-1", harnesses: [DEFAULT_HARNESS] },
   // OpenRouter serves both wires: every harness runs on its key, an adapter harness on its wire's vendor's model there.
-  { id: "openrouter", label: "OpenRouter", field: "OPENROUTER_API_KEY", model: "openrouter/openai/gpt-6.1-sol", harnesses: [DEFAULT_HARNESS, ...ADAPTER_FACTS.map((facts) => facts.id)], byVendor: { anthropic: "anthropic/claude-sonnet-5.5", openai: "openai/gpt-6.1-sol" } },
+  { id: "openrouter", label: "OpenRouter", field: "OPENROUTER_API_KEY", model: "openrouter/openai/gpt-6.1-terra", harnesses: [DEFAULT_HARNESS, ...ADAPTER_FACTS.map((facts) => facts.id)], byVendor: { anthropic: "anthropic/claude-sonnet-5.5", openai: "openai/gpt-6.1-terra" } },
 ]);
 
 /** pi, and the built-in adapter harnesses whose wire (their facts') runs `vendor`'s models: those that talk to its own API. */
@@ -191,7 +190,7 @@ function localDefault(env: NodeJS.ProcessEnv, harness: string): string | undefin
   const model = ollamaToolsModel(env);
   return model && harnessRuns(env, model, harness) ? model : undefined;
 }
-/** The plan's model a run that names none takes: GPT-6.1 Sol where the plan lists it, else the plan's first. */
+/** The plan's model a run that names none takes: GPT-6.1 Terra where the plan lists it, else the plan's first. */
 const planModel = (env: NodeJS.ProcessEnv): string => {
   const models = planOf(env)?.models ?? [];
   return models.includes(PLAN_DEFAULT_MODEL) ? PLAN_DEFAULT_MODEL : (models[0] ?? PLAN_DEFAULT_MODEL);

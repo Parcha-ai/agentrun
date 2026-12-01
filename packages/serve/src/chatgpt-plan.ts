@@ -34,7 +34,7 @@ export const PLAN_ORIGIN = "https://api.openai.com";
 /** The models listed when OpenAI's list can't be read at sign-in. */
 export const PLAN_FALLBACK_MODELS: readonly string[] = Object.freeze(["gpt-6.1-sol", "gpt-6.1-terra", "gpt-6-luna"]);
 /** The model a run on the plan gets when it names none. */
-export const PLAN_DEFAULT_MODEL = "gpt-6.1-sol";
+export const PLAN_DEFAULT_MODEL = "gpt-6.1-terra";
 
 const OPENID_CONFIGURATION = "https://auth.openai.com/.well-known/openid-configuration";
 const DIRECT_SCOPE = "chatgpt.tokens.use.direct";

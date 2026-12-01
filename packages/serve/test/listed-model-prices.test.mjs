@@ -20,6 +20,9 @@ const FABLE = price(8, 40, 0.2, 10);
 const SOL = price(2, 10, 0.1, 2.5, above(272_000, 4, 15, 0.2, 5));
 const TERRA = price(1, 5, 0.05, 1.25, above(272_000, 2, 7.5, 0.1, 2.5));
 const LUNA = price(0.1, 0.5, 0.01, 0.125, above(272_000, 0.2, 0.75, 0.02, 0.25));
+// GPT-6.2, serve's own entries (local-models.ts ADDED_MODELS) at OpenAI's list price.
+const SOL_6_2 = price(2, 10, 0.1, 2.5, above(272_000, 4, 15, 0.2, 5));
+const ASTRA_6_2 = price(8, 40, 0.4, 10, above(272_000, 16, 60, 0.8, 20));
 // Particle's list price (particle-provider.ts PARTICLE_1_PRICE), never OpenRouter's promotional one in pi-ai's catalog.
 const PARTICLE = price(0.25, 1, 0.03, 0);
 const FREE = price(0, 0, 0, 0);
@@ -27,7 +30,7 @@ const FREE = price(0, 0, 0, 0);
 /** Each listed model's price, by the vendor's own id. */
 const BY_ID = {
   "claude-sonnet-5-5": SONNET, "claude-opus-5-5": OPUS, "claude-haiku-5-5": HAIKU, "claude-fable-5-2": FABLE,
-  "gpt-6.1-sol": SOL, "gpt-6.1-terra": TERRA, "gpt-6-luna": LUNA,
+  "gpt-6.2-sol": SOL_6_2, "gpt-6.2-astra": ASTRA_6_2, "gpt-6.1-sol": SOL, "gpt-6.1-terra": TERRA, "gpt-6-luna": LUNA,
   "particle-1": PARTICLE,
 };
 /** Each form a run takes a listed model in, as serve names it there, with the key it runs on. */
