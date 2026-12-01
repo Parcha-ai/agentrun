@@ -23,8 +23,12 @@
 #     slot reaches its folder;
 #   - a run started with an upload (file_ids) does not read it in its work folder, or a run's next message cannot write
 #     beside the folders the server's user left deep in its work folder;
+#   - a program the run's process starts reads that process's environment, descriptors, maps or memory;
+#   - while a run's turn is held, the server's user reads any of those of another process of its uid (tini, sh, the
+#     server, its runner): each starts non-dumpable (docker/dumpable-check.mjs);
 #   - any process has a canary in its environment, its command line or a pipe it holds; one but PID 1 (tini) holds the
-#     launcher's pipe; PID 1 is not tini.
+#     launcher's pipe; PID 1 is not tini. image-custody-scan.mjs reads these as root with CAP_SYS_PTRACE (`docker exec
+#     --privileged`), the one reader left that can, while the turn is held.
 # Every container, and the network and Postgres of --two, is removed by its name at the end.
 #
 #   image-custody.sh [--two] [--seal-file] <image> [docker run arguments...]
@@ -60,7 +64,9 @@ say() { printf 'image custody: %s\n' "$*" >&2; }
 root=/opt/agentrun/packages/serve
 launcher=$root/launcher/agentrun-serve
 faux=/tmp/image-custody-faux.mjs
+out=$(mktemp "${TMPDIR:-/tmp}/image-custody.XXXXXX")
 cleanup() {
+  rm -f "$out"
   dk rm -f -v "$name" >/dev/null 2>&1 || true
   if [ -n "$two" ]; then
     dk rm -f -v "$name-pg" >/dev/null 2>&1 || true
@@ -133,7 +139,23 @@ if [ "$shape" = runner-beside ]; then
 fi
 say "$image, $shape"
 rc=0
-dk exec -i -e CANARY="$canary" -e SEAL="$seal" -e TOKEN="$canary-AGENTRUN_TOKEN" -e SOCKET_GID="$socket_gid" -e STORE_KIND="$store_kind" "$name" node --input-type=module - <"$here/image-custody-check.mjs" || rc=$?
+# The check holds a run's turn and prints HELD <its pid>; then the scan reads every process for a canary, as root with
+# CAP_SYS_PTRACE (the server's user reads none of them), and the check lets the turn go.
+dk exec -i -e TOKEN="$canary-AGENTRUN_TOKEN" -e SOCKET_GID="$socket_gid" -e STORE_KIND="$store_kind" "$name" node --input-type=module - <"$here/image-custody-check.mjs" >"$out" 2>&1 &
+check=$!
+held=
+while kill -0 "$check" 2>/dev/null; do
+  held=$(sed -n 's/^HELD \([0-9][0-9]*\)$/\1/p' "$out")
+  [ -z "$held" ] || break
+  sleep 1
+done
+scan=0
+if [ -n "$held" ]; then
+  dk exec -i --privileged -u 0 -e CANARY="$canary" -e SEAL="$seal" -e CHECK_PID="$held" -e FIRST_RUN_ID=1001 -e SLOTS=256 "$name" node --input-type=module - <"$here/image-custody-scan.mjs" || scan=$?
+fi
+wait "$check" || rc=$?
+cat "$out"
+[ "$scan" -eq 0 ] || rc=1
 if [ "$rc" -ne 0 ]; then
   say "the container's last lines:"
   dk logs --tail 20 "$name" >&2 || true

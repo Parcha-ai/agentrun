@@ -254,6 +254,16 @@ RUN [ "$(command -v docker)" = /usr/local/bin/docker ] && docker --version | gre
 # turns PNG frames and then JPEG frames into H.264 files (docker/ffmpeg-check.mjs).
 COPY --from=ffmpeg /opt/ffmpeg/ /usr/local/
 RUN [ "$(command -v ffmpeg)" = /usr/local/bin/ffmpeg ] && node /opt/agentrun/packages/serve/docker/ffmpeg-check.mjs
+# The programs that hold a secret while they run are root's and 0711: their users may execute them, not read them.
+# node is the server, its runner and each run's process; sh is the launcher and docker/start.sh; tini is PID 1, which
+# keeps the launcher's pipe. The kernel starts a program its user cannot read non-dumpable, so another process of the
+# same uid opens none of its environment, descriptors, maps or memory, at any ptrace_scope: neither a run's own tool (the
+# run's process holds the run's keys) nor a program of the server's user (the server holds them all). This is the last
+# change to the three files, and the build fails unless docker/dumpable-check.mjs, run as node, finds each one refused.
+RUN chown root:root /usr/local/bin/node /usr/bin/dash /usr/bin/tini \
+ && chmod 0711 /usr/local/bin/node /usr/bin/dash /usr/bin/tini \
+ && [ "$(readlink -f /bin/sh)" = /usr/bin/dash ] \
+ && setpriv --reuid=node --regid=node --init-groups node /opt/agentrun/packages/serve/docker/dumpable-check.mjs
 WORKDIR /opt/agentrun
 USER node
 # AGENTRUN_IN_IMAGE: this image says it is itself (place-offers.ts containerOf), where Kubernetes and containerd mark nothing.
