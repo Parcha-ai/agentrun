@@ -8,6 +8,7 @@
 // Two tier rules, binding and the same as pi's: the cap prices a model at the catalog's cost as given, tiers included
 // (CapModel.price = model.cost), and the proxy books an answered request at pi-ai's calculateCost, tiered (the provider's
 // `price`). So a hold and a booking past a model's tier threshold are never under what the provider bills.
+import { providerOfNamed, runLimitsOf, type RunLimits } from "../run-limits.js";
 import { randomBytes } from "node:crypto";
 import type { Context } from "@earendil-works/chord/context";
 import { BACKGROUND_CONTEXT } from "@earendil-works/chord/context";
@@ -175,6 +176,8 @@ interface Claimed {
   readonly workflow: Workflow;
   readonly input: Record<string, unknown>;
   readonly capUsd: number | undefined;
+  /** The budgets the launch split its cap into (run-limits.ts); absent for a run started without them. */
+  readonly limits: RunLimits | undefined;
   readonly workRoot: string;
   /** The launch's tool plane (which web tools resolve to Parallel), for scoping the run's decision keys. */
   readonly plane: RunLaunch["plane"];
@@ -184,19 +187,25 @@ interface Claimed {
   readonly hold: RunLaunch["hold"];
 }
 
-/** The newest raise's cap on the run's root, else none: the effective cap after takeRaises wrote this claim's raise, read
- *  once the Harness is open. One root scan, oldest-to-newest; the latest `agentrun.raise` entry's capUsd wins. */
-async function raisedCapOf(harness: Harness, context: Context): Promise<number | undefined> {
+/** The newest raise's cap on the run's root, else none, and the newest raise's budgets that named them, else none: the
+ *  effective cap and budgets after takeRaises wrote this claim's raise, read once the Harness is open. One root scan,
+ *  oldest-to-newest; the latest `agentrun.raise` entry's capUsd wins, and the latest one's limits. */
+async function raisedOf(harness: Harness, context: Context): Promise<{ capUsd?: number; limits?: RunLimits }> {
   const root = await harness.conversation(ROOT_CONVERSATION_ID, context);
-  if (!root) return undefined;
+  if (!root) return {};
   let capUsd: number | undefined;
+  let limits: RunLimits | undefined;
   for (let cursor: unknown = undefined; ; ) {
     const page = await root.entries({ order: "ascending" }, 500, cursor as never, context);
-    for (const entry of page.items) if (entry.kind === KINDS.raise) capUsd = (entry.data as unknown as RaiseData).capUsd;
+    for (const entry of page.items) {
+      if (entry.kind !== KINDS.raise) continue;
+      capUsd = (entry.data as unknown as RaiseData).capUsd;
+      limits = runLimitsOf((entry.data as unknown as RaiseData).limits) ?? limits;
+    }
     if (page.next === undefined) break;
     cursor = page.next;
   }
-  return capUsd;
+  return { ...(capUsd === undefined ? {} : { capUsd }), ...(limits ? { limits } : {}) };
 }
 
 /** The run's cap rule, handed to the loop so it parks and takes raises by the kernel cap without importing it. A park
@@ -330,8 +339,14 @@ export function workflowSpecOf(deps: WorkflowSpecDeps): (claim: { runId: string;
       return plan;
     };
 
-    // The cap read against every request: the run's cap, raised in place once harnessReady reads this claim's raise.
+    // The cap read against every request: the run's cap, raised in place once harnessReady reads this claim's raise. And
+    // its budgets, the same way.
     let effectiveCapUsd = claimed.capUsd;
+    let effectiveLimits = claimed.limits;
+    // Who charges for a model node's request, for its allowance: its tier's named provider (the default tier's for a
+    // request read with no route).
+    const chargedByOf = (_id: string, route?: string): string | undefined =>
+      providerOfNamed(route === undefined ? providers.get("default")?.named : [...providers].find(([tier]) => providerId(tier) === route)?.[1].named);
 
     // The run's decision providers, when its workflow has a decision node: the scripted resolver a test gives, else built
     // on the run's own keys (decisionProvidersIn). The decisions book on the run's ONE cap (runCap), created with the model
@@ -431,8 +446,9 @@ export function workflowSpecOf(deps: WorkflowSpecDeps): (claim: { runId: string;
       },
       harnessReady: async (harness, context) => {
         // The raise this claim took (takeRaises wrote it before the workflow ran) moves the cap in place.
-        const raised = await raisedCapOf(harness, context);
-        if (raised !== undefined && (effectiveCapUsd === undefined || raised > effectiveCapUsd)) effectiveCapUsd = raised;
+        const raised = await raisedOf(harness, context);
+        if (raised.capUsd !== undefined && (effectiveCapUsd === undefined || raised.capUsd > effectiveCapUsd)) effectiveCapUsd = raised.capUsd;
+        if (raised.limits && claimed.limits) effectiveLimits = raised.limits;
         // The run's ONE cap over the journal's sessions: its model requests and its decisions admit by the one rule and
         // book on one ledger (runCap's runBooking over the sessions), so each is judged on the run's whole spend and a
         // refusal's figures are the run's. Wired now the Harness is open; the proxies' hooks forward to the model booking.
@@ -440,7 +456,7 @@ export function workflowSpecOf(deps: WorkflowSpecDeps): (claim: { runId: string;
         const writer = await sessions.open(SESSION);
         // Its model nodes' requests on free models count toward the run's limit of them, capped or not. A step waiting for
         // room under it (a map's branch, beside its siblings' holds) leaves at the run's stop or park, unsent.
-        const run = runCap({ sessions: sessions as unknown as RunSessions, capUsd: () => effectiveCapUsd, modelOf: capModelOf, freeRequests: freeRequestLimitOf(deps.env ?? process.env, (claimed.revision.body as WorkflowBody).maxRequests), ...(maxRequestsOf((claimed.revision.body as WorkflowBody).maxRequests) === undefined ? {} : { maxRequests: maxRequestsOf((claimed.revision.body as WorkflowBody).maxRequests) }), ...(context.abortSignal ? { stopped: context.abortSignal } : {}) });
+        const run = runCap({ sessions: sessions as unknown as RunSessions, capUsd: () => effectiveCapUsd, modelOf: capModelOf, ...(claimed.limits ? { budgets: { limits: () => effectiveLimits, chargedByOf } } : {}), freeRequests: freeRequestLimitOf(deps.env ?? process.env, (claimed.revision.body as WorkflowBody).maxRequests), ...(maxRequestsOf((claimed.revision.body as WorkflowBody).maxRequests) === undefined ? {} : { maxRequests: maxRequestsOf((claimed.revision.body as WorkflowBody).maxRequests) }), ...(context.abortSignal ? { stopped: context.abortSignal } : {}) });
         booking = await modelPortFor(writer, {
           key: SESSION,
           label: SESSION,
@@ -1154,7 +1170,7 @@ async function readClaim(deps: WorkflowSpecDeps, runId: string): Promise<Claimed
   const workRoot = typeof launch?.documents === "string" ? launch.documents : "/tmp";
   // The hold as every reader of a launch reads it (a hold whose refusal does not read is still a refusal).
   const read = readLaunchBody(launchRow.body);
-  return { agentId: run.agentId, revisionId: run.revisionId, revision: revision as unknown as Revision, workflow: (revision.body as { workflow: Workflow }).workflow, input, capUsd, workRoot, plane: deps.plane ?? (launch?.plane as RunLaunch["plane"]), hold: read?.hold };
+  return { agentId: run.agentId, revisionId: run.revisionId, revision: revision as unknown as Revision, workflow: (revision.body as { workflow: Workflow }).workflow, input, capUsd, limits: read?.limits, workRoot, plane: deps.plane ?? (launch?.plane as RunLaunch["plane"]), hold: read?.hold };
 }
 
 export { BACKGROUND_CONTEXT };

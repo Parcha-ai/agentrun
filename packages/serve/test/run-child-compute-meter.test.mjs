@@ -95,7 +95,8 @@ test("a run's own process hands its ledger to its runner, whose meter books the 
   assert.ok(booked.every((one) => one.owed === true && one.ref.startsWith("compute:daytona:sb-1:")), "booked owed, named by the computer");
   const vcpu = run.settled.find((one) => one.id === booked.find((b) => b.tag === "vcpu").id);
   assert.ok(Math.abs(vcpu.usd - 2 * 60 * 0.00001) < 1e-12, `two vCPUs for 60 s at the runner's price: ${vcpu?.usd}`);
-  assert.ok(run.admitted.some((one) => one.tool === "compute" && one.hold === true && one.owed === true), "its first stretch was held, owed");
+  // Held on the cap's judgment, never owed: a cap that holds less holds part of it, and one with nothing left pauses the run.
+  assert.ok(run.admitted.some((one) => one.tool === "compute" && one.hold === true && one.owed !== true && one.least?.usd > 0), "its first stretch was held, judged, at the least a second of it");
 
   // A lost sandbox past its bound ends the run in its process, from outside any tool call.
   await given.stopRun("the computer was lost");

@@ -222,21 +222,26 @@ test("a run on an Agent37 computer whose create asks no size is priced at the si
 /** A stretch of the meter's clock (compute-cost.ts COMPUTE_STRETCH_S, in ms). */
 const STRETCH_MS = 300_000;
 
-/** The meter's clock and its stretches, the test's: `pass(ms)` moves the clock on and runs each stretch's tick. */
+/** The meter's clock and its stretches, the test's: `pass(ms)` moves the clock on and runs each stretch's tick;
+ *  `next()` is the next tick's period (a partial last stretch's is shorter than a stretch); `passNext()` moves the
+ *  clock on to that moment and runs it. */
 function testClock() {
   let at = Date.now();
   const ticks = new Set();
+  const pass = (ms) => {
+    at += ms;
+    for (const one of [...ticks]) one.tick();
+  };
   return {
     now: () => at,
-    every: (tick) => {
-      const one = { tick };
+    every: (tick, ms) => {
+      const one = { tick, ms };
       ticks.add(one);
       return () => ticks.delete(one);
     },
-    pass(ms) {
-      at += ms;
-      for (const one of [...ticks]) one.tick();
-    },
+    pass,
+    next: () => Math.min(...[...ticks].map((one) => one.ms)),
+    passNext: () => pass(Math.min(...[...ticks].map((one) => one.ms))),
   };
 }
 
@@ -246,7 +251,8 @@ const within = (done, ms) => until(done, "", ms).then(() => true, () => false);
 /** run-1 on a priced faux desktop, its model a loopback gateway that answers a `read` call first and then "done", run by a
  *  runner on its own loop (`where`: "runner") or in a process of its own ("process"), under `capUsd` when given. While
  *  the first model request waits, a stretch passes on the meter's clock, and the request is answered once that stretch
- *  is booked, or once the cap paused the run for the next one. Its row, the store, the pauses and its interval. */
+ *  is booked; under a cap, the partial last stretch the cap held then passes too, and the request is answered once that
+ *  is booked. Its row, the store, the pauses and its interval. */
 async function stretchRun(t, { where, capUsd }) {
   const dir = mkdtempSync(join(process.env.TMPDIR ?? tmpdir(), "runner-compute-stretch-"));
   const server = await openSqliteStore({ dataDir: dir, role: "server" });
@@ -261,7 +267,11 @@ async function stretchRun(t, { where, capUsd }) {
     wait: async (request) => {
       if (!request.path.endsWith("/v1/messages") || (asked += 1) !== 1) return;
       clock.pass(STRETCH_MS);
-      await within(async () => (capUsd === undefined ? (await interval())?.bookedMs >= STRETCH_MS : paused.length > 0), 15_000);
+      await within(async () => (await interval())?.bookedMs >= STRETCH_MS, 15_000);
+      if (capUsd === undefined) return;
+      await within(async () => clock.next() < STRETCH_MS, 15_000);
+      clock.passNext();
+      await within(async () => (await interval())?.bookedMs > STRETCH_MS, 15_000);
     },
   });
   let runner;
@@ -309,15 +319,16 @@ for (const where of ["runner", "process"]) {
     assert.ok(Math.abs(row.costUsd - usage.total.usd) < 1e-9 && row.costUsd >= 2 * 0.01 * 300 + 4 * 0.001 * 300, `the run's cost holds the stretch: ${row.costUsd}`);
   });
 
-  test(`${on}: a run whose cap has no room for its computer's next stretch is paused in the cap's words, the stretch it ran booked`, { timeout: 120_000 }, async (t) => {
+  test(`${on}: a run whose cap has no room for its computer's next whole stretch holds what is left, and parks at its cap once that is used, the time it ran booked and never past its cap`, { timeout: 120_000 }, async (t) => {
     // A stretch is $7.20 (300 s of 2 vCPUs at $0.01 and 4 GiB at $0.001): the first is held and booked under $10, the
-    // second has no room.
+    // second is held at what the cap has left beside the model request in flight, and booked when that runs out; the
+    // run's next step (the computer's, or its model's) then has no room, and the run parks at its cap.
     const { server, row, paused, interval } = await stretchRun(t, { where, capUsd: 10 });
-    assert.equal(paused.length, 1, `the cap paused the run once: ${JSON.stringify(paused)}`);
-    assert.equal(paused[0].code, "spend_cap_reached");
-    assert.equal(paused[0].forGood, false, "a raise lets it go on");
+    assert.ok(paused.length <= 1, `the cap paused the run at most once: ${JSON.stringify(paused)}`);
+    assert.ok(paused.every((one) => one.code === "spend_cap_reached" && one.forGood === false), `in the cap's words, a raise lets it go on: ${JSON.stringify(paused)}`);
     assert.equal(row.state, "parked", `the run parked at its cap: ${JSON.stringify(row)}`);
-    assert.ok(interval?.bookedMs >= STRETCH_MS, `the stretch it ran is booked: ${interval?.bookedMs} ms`);
+    assert.ok(interval?.bookedMs > STRETCH_MS, `the stretch it ran and its partial last one are booked: ${interval?.bookedMs} ms`);
+    assert.ok(row.costUsd <= 10 + 1e-6, `its time booked to its cap, not past it: ${row.costUsd}`);
     // Parked, the run's usage read waits for its end: its journal holds the stretch's bookings, by resource.
     const records = await journalRecords(server.journal({ runId: RUN, runner: "reader", epoch: row.epoch, until: 0, from: row.state }), ctx);
     const booked = records.entries.filter((entry) => entry.kind === "runner.request" && entry.data?.tool === "compute" && entry.data.hold !== true);

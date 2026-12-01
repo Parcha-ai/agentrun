@@ -1,5 +1,5 @@
 // `owed` (kernel/cap port.ts) is a refusal bypass by design: a paid step marked owed is booked and held without the cap's
-// rule. So it is set only in the OWED tables of browser-cost.ts (five steps) and compute-cost.ts (two), each step by its
+// rule. So it is set only in the OWED tables of browser-cost.ts (five steps) and compute-cost.ts (one), each step by its
 // name and each name used once, all for money its provider is already owed outside any call. Everywhere else it is only
 // passed on as given (`...(x.owed ? { owed: true as const } : {})`) or read. A new setter anywhere in the repo's sources
 // fails here, until it is reviewed and named in this pin.
@@ -35,8 +35,9 @@ function sources() {
  *  sets owed, each with the words of the one step that uses it: a name moved onto another step fails here.
  *  browser-cost.ts: the charge under no call (a release, its top-up), the reserve held from a reopen, that reserve held
  *  again at one stretch, a delayed release, a person's carried time. compute-cost.ts (#3338), money its provider is owed
- *  once the computer is made: the time it ran, booked each stretch and at its settle, and the first stretch of a computer
- *  already made. A computer not yet made is never held owed: the hold before its create is the cap's to refuse. */
+ *  once the computer is made: the time it ran, booked each stretch and at its settle. Every hold of a computer's time is
+ *  the cap's to judge: the one before its create, a made computer's first stretch (held only up to what its budgets hold,
+ *  so a computer made before its cap could judge never holds past them), each next stretch and a park's keep. */
 const OWED_STEPS = {
   "serve/src/browser-cost.ts": {
     charge: /name: "this browser session's time"/,
@@ -47,7 +48,6 @@ const OWED_STEPS = {
   },
   "serve/src/compute-cost.ts": {
     bookedTime: /name: `\$\{one\.provider\}'s computer time \(\$\{tag\}\)`/,
-    madeFirstStretch: /holdOf\(provider, stretchUsd\(priced\), basisOf\(provider, priced\), OWED\.madeFirstStretch\)/,
   },
 };
 /** A source line with its comments' lines left out (a comment may name OWED and sets nothing). */
@@ -91,8 +91,8 @@ test("owed is set only in the OWED tables of browser-cost.ts and compute-cost.ts
 // body, asking for a held computer) are other words for other things. Words in a string (a held computer's "a run
 // started with hold: true", computer-held.ts) set nothing: strings are read as empty.
 const STRINGS = /"(?:[^"\\]|\\.)*"|'(?:[^'\\]|\\.)*'|`(?:[^`\\]|\\.)*`/g;
-// And a computer's stretch ahead (compute-cost.ts holdOf, #3338): money reserved for time it may run, given back at each
-// stretch's booking and at its settle, never booked.
+// And a computer's stretch ahead or a park's keep of it (compute-cost.ts holdOf, #3338): money reserved for time it may
+// run, given back at each stretch's booking, at its settle, or at the claim after the keep, never booked.
 test("hold is set in exactly two places in browser-cost.ts and one in compute-cost.ts, on hold-only steps; elsewhere only passed on", () => {
   const setters = [];
   const passes = [];

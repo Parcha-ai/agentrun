@@ -63,7 +63,7 @@ import type { MountCheck } from "./attach.js";
 import { type AttachedComputers, namesPaired, pairedProvider, scopedPairedWords, withPaired } from "./attached-computers.js";
 import { computerHold, type HeldComputer, heldHands } from "./computer-hold.js";
 import { endingDeletes, figuresOf, type IntervalWrites, intervalWrites, stderrLog } from "./computer-intervals.js";
-import { type ComputeLedger, type ComputeMeter, computeMeter, type ComputeMeterOptions } from "../compute-cost.js";
+import { type ComputeLedger, type ComputeMeter, computeMeter, type ComputeMeterOptions, type KeepHold } from "../compute-cost.js";
 import { bounded, deleteKept, dropKept, endKept, finishedKept, heldElsewhere, keepKept, KEEP_MS, KEPT_DELETE_MS, type Kept, keptBy, type KeptHolder, keptTaken, type ParkCause, type ParkedEnd, pinnedOf, readKept, restoreKept, takeKept } from "./computer-kept.js";
 import { type ProviderLedger, storeLedger } from "./computer-ledger.js";
 import { type Left, leaveComputer, takeLeft } from "./computer-left.js";
@@ -311,6 +311,10 @@ export interface ClaimComputer {
    *  there, a write that failed), and nothing should say it is kept. The park uses this row; a `release` with no park
    *  after it takes the row off. Absent: the park writes the row itself. */
   keepRow?(): Promise<boolean>;
+  /** The park's keep held on the run's ledger before its row is written (adapter-loop.ts keepAtPark, computer-kept.ts
+   *  parkKeepOf): KEEP_MS of the computer's time, on the budgets its time draws on (compute-cost.ts ComputeMeter.keep).
+   *  Not held: the park keeps nothing. A computer nothing meters holds nothing and is held. */
+  keepHold?(): Promise<KeepHold>;
 }
 
 /** Where a computer reaches, where that is less than the internet: "none", nowhere; a list, those hosts alone. */
@@ -1321,6 +1325,14 @@ export async function computerForClaim(
         const there = await heldElsewhere({ ...(store.runners ? { runners: store.runners } : {}), ...(launch.holder ? { self: launch.holder } : {}) })(record);
         return there ? (restored ? true : undefined) : false;
       };
+      // A keep that ran out (its keeper ended it at its time) is booked here, all of KEEP_MS (compute-cost.ts bookKept): the
+      // park held it, and no claim took it back to book what it used. Never waited for: the run's cap judges it once the
+      // run's spec, which waits for this computer, is built.
+      const bookLapsed = async (): Promise<void> => {
+        if (!lapsed || !meter) return;
+        const row = (await store.computerIntervals?.forRun(launch.runId).catch(() => undefined))?.find((one) => one.provider === entry.id && one.providerId === record.id);
+        if (row) void meter.bookKept(entry.id, record.id, row, record.until - KEEP_MS, KEEP_MS).catch(() => undefined);
+      };
       try {
         // Its end begun before its time: a claim that could not reach it went on on a new machine and gave its row back so,
         // or a park that kept nothing or a stop marked it so (restoreKept, keepKept, endingKept); or another claim is
@@ -1366,9 +1378,14 @@ export async function computerForClaim(
           lapsed = await storeClock().then((at) => at >= record.until, () => true);
           return undefined;
         }
-        // Metered again from here, with what its interval says it was made with: the time it was kept is no claim's.
+        // Metered again from here, with what its interval says it was made with, and from the keep's start: the time it
+        // was kept (on the store's clock, which stamped its end; all of KEEP_MS when that can't be read) is booked as its
+        // own, on the keep's hold, which this claim gave back as it opened.
         const row = meter ? (await store.computerIntervals?.forRun(launch.runId).catch(() => undefined))?.find((one) => one.provider === entry.id && one.providerId === record.id) : undefined;
-        if (row) meter?.start(entry.id, record.id, row);
+        if (row) {
+          const keptMs = await storeClock().then((at) => Math.min(KEEP_MS, Math.max(0, at - (record.until - KEEP_MS))), () => KEEP_MS);
+          meter?.start(entry.id, record.id, row, undefined, keptMs);
+        }
         deps.inheritMount?.();
         // A sandbox taken back is started again when it is lost as one this claim made (lostAware): the new one is this
         // claim's, made from this claim's spec, its folder mounted.
@@ -1391,6 +1408,8 @@ export async function computerForClaim(
         heldThere = there === true;
         lost = there === false && !lapsed;
         return undefined;
+      } finally {
+        await bookLapsed();
       }
     },
     async launch(entry, { kind, keys, configuration, mount, gpu, persistent, signal }) {
@@ -1695,6 +1714,7 @@ export async function computerForClaim(
     async keepRow(): Promise<boolean> {
       return (await keepRow()) !== undefined;
     },
+    ...(keeps ? { keepHold: (): Promise<KeepHold> => (meter ? meter.keep(keeps.entry, keeps.computer.ref.id, KEEP_MS) : Promise.resolve({ held: true as const, drop: async () => {} })) } : {}),
     async leave(): Promise<boolean> {
       const holder = launch.holder;
       if (!keeps || !holder || released) {

@@ -694,11 +694,17 @@ async function ownerSessionOf(baseUrl, token) {
 
 /** A guard on every pause a test reads: a run paused at its cap that serves its figures serves `least_cap_usd` with them,
  *  the very cap its words name ("Raise the cap to at least $X", runs.ts budgetPending), so the figure and the sentence are
- *  never apart. A pause serves its figures whole or not at all (no refusal mark: none). */
+ *  never apart. A run with limits names the budget to raise instead ("Raise the other budget to at least $X"), the very
+ *  figure its `raise` serves. A pause serves its figures whole or not at all (no refusal mark: none). */
 function budgetSaysItsLeast(body, where) {
   const pendings = [body?.pending, ...(Array.isArray(body?.runs) ? body.runs.map((run) => run?.pending) : [])];
   for (const pending of pendings) {
     if (pending?.kind !== "budget" || pending.spent_usd === undefined) continue;
+    if (pending.raise !== undefined) {
+      const named = Number(/Raise (?:the \w+ budget|\S+'s allowance) to at least \$(\d+\.\d\d)\b/.exec(pending.said ?? "")?.[1]);
+      assert.equal(pending.raise.to_usd, named, `${where}: raise.to_usd is the figure its words name: ${JSON.stringify(pending)}`);
+      continue;
+    }
     const named = Number(/Raise the cap to at least \$(\d+\.\d\d)\b/.exec(pending.said ?? "")?.[1]);
     assert.equal(pending.least_cap_usd, named, `${where}: least_cap_usd is the cap its words name: ${JSON.stringify(pending)}`);
   }

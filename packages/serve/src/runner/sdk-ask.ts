@@ -11,7 +11,7 @@ import { BACKGROUND_CONTEXT, withAbortSignal } from "@earendil-works/chord/conte
 import { createModels } from "@earendil-works/pi-ai/models";
 import { createRegistry, Harness } from "@earendil-works/pi-durable";
 import { modelPortFor, type Refusal, type Wire } from "@parcha/agentrun-kernel";
-import { runCap } from "@parcha/agentrun-kernel/kernel/cap";
+import { type BudgetLimits, runCap } from "@parcha/agentrun-kernel/kernel/cap";
 import { LOCAL_MODEL_STALL_MS, startModelProxy } from "@parcha/agentrun-kernel/host";
 import type { Journal } from "./loop-contract.js";
 import { FAUX_ENV } from "../model.js";
@@ -52,6 +52,10 @@ export interface AskRoute {
  *  on), and that limit (`freeRequests`). */
 export interface AskCap {
   readonly capUsd: number | undefined;
+  /** The run's budgets now (a raise's, else its launch's), which split `capUsd`; absent for a run without them. The ask
+   *  draws on other (its model's provider's allowance first, where the run names its provider in `chargedBy`). */
+  readonly limits?: BudgetLimits;
+  readonly chargedBy?: string;
   beside(): Promise<number | null>;
   readonly freeRequests: number;
 }
@@ -93,6 +97,7 @@ export function bookedAsk(route: AskRoute, cap: AskCap): (request: { prompt: str
         sessions: { keys: () => sessions.keys(), read: (key) => sessions.read(key), beside: () => cap.beside() },
         capUsd: () => cap.capUsd,
         modelOf: (id) => (id === model ? capModel : undefined),
+        ...(cap.limits ? { budgets: { limits: () => cap.limits, chargedByOf: () => cap.chargedBy } } : {}),
         freeRequests: cap.freeRequests,
         stopped: signal,
       });

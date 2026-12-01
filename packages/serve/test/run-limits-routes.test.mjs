@@ -1,6 +1,6 @@
 // A run's budgets (`limits`) through the API: a run create (an agent's, and an inline one) and a trigger's target take
 // them, the run's launch keeps them beside its cap, the run read shows them as given, and PATCH /runs/{run_id} raises
-// them, never lowers them. This server enforces only the cap they add up to, and its capabilities say so.
+// them, never lowers them. What each budget holds is enforced and reported in run-budgets-used.test.mjs.
 import assert from "node:assert/strict";
 import { test } from "node:test";
 import { launchOf } from "../dist/handed-values.js";
@@ -93,12 +93,6 @@ test("a trigger's target takes limits: its runs start with them, capped at their
   assert.deepEqual([run.cost.cap_usd, run.cost.limits], [2, LIMITS], JSON.stringify(run.cost));
   assert.deepEqual((await launchOf(store, first.run_id)).limits?.timeUsd, 0.5);
   await follow(api, first.run_id, ["completed"]);
-});
-
-test("capabilities say this server keeps a run's budgets and enforces none of them yet", async (t) => {
-  const { api } = await serve(t, { runner: false });
-  const caps = (await api("GET", "/capabilities")).body;
-  assert.deepEqual(caps.budgets, { limits: false });
 });
 
 /** A run of `id` under budgets of $0.05 in all, paused at that cap: its first request (least $0.1024) is refused. */

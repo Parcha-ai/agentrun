@@ -2029,7 +2029,7 @@ test("a priced computer's time is booked each stretch, the next held; the rest i
   const held = await one.claim(3, { spec: SIZED, compute: { ledger, env: PRICES, every: clock.every } });
   await clock.settle();
   const holds = () => admits.filter((one) => one.hold).map((one) => [one.holdUsd, one.owed === true]);
-  assert.deepEqual(holds(), [[0.0084, false], [0.0084, true]], "a stretch held before the create, then one owed for the computer made");
+  assert.deepEqual(holds(), [[0.0084, false]], "a stretch held before the create, the made computer's first stretch: never owed, never held twice");
   one.clock.now = T0 + 300_000;
   await clock.tick();
   // 300 s of 2 vCPUs at $0.00001 is $0.006; of 4 GiB at $0.000002, $0.0024.

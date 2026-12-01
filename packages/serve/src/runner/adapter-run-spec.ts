@@ -10,8 +10,10 @@
 // tools are the kernel registry's hands on the run's Workspace (runTools), and — once built through the ToolHost below —
 // tools.ts's full set (browser, web, MCP, decisions, monid) by their own names. The gate before a call's intent is the
 // run's revision's tool settings, read through runGate (approvals "never" among them), the adapter loop asking it.
+import type { KeepHold } from "../compute-cost.js";
 import { dirname, join } from "node:path";
 import type { Context } from "@earendil-works/chord/context";
+import { providerOfNamed } from "../run-limits.js";
 import { stopRunWith } from "../paid-calls.js";
 import { BACKGROUND_CONTEXT } from "@earendil-works/chord/context";
 import { defineExtension, type Extension, ROOT_CONVERSATION_ID, type ToolExecutionApi, type ToolRegistration } from "@earendil-works/pi-durable";
@@ -143,6 +145,8 @@ export interface ClaimComputer {
   park?(): Promise<boolean>;
   /** The park's keep written before the run's timeline says it (computer-for-claim.ts ClaimComputer.keepRow). */
   keepRow?(): Promise<boolean>;
+  /** The park's keep held before its row is written (computer-for-claim.ts ClaimComputer.keepHold). */
+  keepHold?(): Promise<KeepHold>;
 }
 /** The one shared claim-time computer every spec takes (computer-for-claim.ts), passed in by the runner: the composer's
  *  (workspace/computer-deps.ts computerDepsFrom), or a test's stand-in. */
@@ -890,6 +894,11 @@ async function adapterSpec(launch: RunLaunch, run: AdapterRun, deps: AdapterSpec
     freeRequests: freeRequestLimitOf(deps.env, body.maxRequests),
     // The agent's own limit alone, which a local model's requests count toward too (run-cap.ts maxRequests).
     ...(maxRequestsOf(body.maxRequests) === undefined ? {} : { maxRequests: maxRequestsOf(body.maxRequests) }),
+
+    // The run's budgets, when its launch split its cap (run-limits.ts): each step judged on those it draws on, a model
+    // request on its provider's allowance first (its route's named provider, else the launch's), then other. The loop
+    // reads a raise's over these (adapter-loop.ts raisedLimits).
+    ...(launch.limits ? { budgets: { limits: () => launch.limits, chargedByOf: (_id: string, by?: string) => (by === undefined ? providerOfNamed(route.named) ?? launch.model?.provider : providerOfNamed(tierRoutes.get(by)?.named)) } } : {}),
   };
   // The run's cap figure and what a refusal does to it (parkOf, with the kernel's raise rule): present only when the run
   // has a cap. A park names the cap the loop holds the run to then (a raise's, else this one).
@@ -1185,6 +1194,7 @@ async function adapterSpec(launch: RunLaunch, run: AdapterRun, deps: AdapterSpec
     // timeline says nothing of keeping it and no row is written.
     keptWords: () => (computer.keeps === undefined || gate.computerOff() ? undefined : computerKeptWords(computer.keeps)),
     ...(computer.keeps && computer.keepRow ? { keep: () => computer.keepRow!() } : {}),
+    ...(computer.keeps && computer.keepHold ? { keepHold: () => computer.keepHold!() } : {}),
     release: (how) => holds.release(how),
     ...(movedProject ? { projectCheckpoint: projectCheckpointForRun({ store: deps.store, agentId: runRow.agentId, claim, launch, tools, computer,
       workspace: { data: deps.data, sealKey: deps.sealKey, env: deps.env, control: { ...deps.mountControl, ...(deps.makeArchilDisk ? { makeDisk: deps.makeArchilDisk } : {}) } },

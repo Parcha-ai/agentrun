@@ -62,6 +62,38 @@ export const KEEP_WORDS = `${KEEP_MS / 60_000} minutes`;
  *  ended at a refusal of the cap's (paused there), or its learned workflow's call's approval. */
 export type ParkCause = "approval" | "answer" | "cap" | "refusal" | "workflow";
 
+/** The parks for money: the cap's and a paid call's refusal. One ends the run's computer, on every capped run, with
+ *  limits or not: keeping it would spend past the budget the run just ran out of. */
+export const MONEY_PARKS: readonly ParkCause[] = ["cap", "refusal"];
+
+/** What a park did with the run's computer, written by parkKeepOf alone: `kept` for the resume (its keep held on the
+ *  budgets its time draws on, its row and line landed); `ended-money`, a money park, so it goes; `ended-unheld`, the
+ *  keep's hold was not held, so it goes; `nothing`, no computer to keep, or a keep whose row or line did not land (its
+ *  hold given back), so it goes as at the run's end. Only `kept` keeps it. */
+export type ParkKeep = "kept" | "ended-money" | "ended-unheld" | "nothing";
+
+/** A park's steps for its computer: whether the pass has one to keep (`keeps`), the keep's hold on the run's ledger
+ *  (compute-cost.ts ComputeMeter.keep: KEEP_MS of its time), and the keep itself (its row and the run's line saying it),
+ *  true once both landed. */
+export type ParkKeepSteps = {
+  readonly keeps: boolean;
+  hold(): Promise<{ readonly held: true; drop(): Promise<void> } | { readonly held: false }>;
+  keep(): Promise<boolean>;
+};
+
+/** What a park for `cause` does with the run's computer (ParkKeep), its steps asked in order: nothing to keep asks none;
+ *  a money park asks none and ends it; any other holds the keep first, and keeps only once that is held and the keep
+ *  landed, giving the hold back when the keep did not. A step that throws is one that said no. */
+export async function parkKeepOf(cause: ParkCause, steps: ParkKeepSteps): Promise<ParkKeep> {
+  if (!steps.keeps) return "nothing";
+  if (MONEY_PARKS.includes(cause)) return "ended-money";
+  const hold = await steps.hold().catch(() => ({ held: false }) as const);
+  if (!hold.held) return "ended-unheld";
+  if (await steps.keep().catch(() => false)) return "kept";
+  await hold.drop().catch(() => undefined);
+  return "nothing";
+}
+
 /** The live view's end at a park: why it parked, and the time its computer is kept until (ms), on the parking process's
  *  own clock (the viewer counts down from it there), not the row's store-clock `until`. */
 export type ParkedEnd = { readonly parked: ParkCause; readonly until: number };
