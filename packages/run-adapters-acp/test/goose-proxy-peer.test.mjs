@@ -1,7 +1,8 @@
 // Goose's model proxy admits the session's key only from the Goose process the harness names to it (`admit`, once it has
-// spawned it) and its descendants (Goose's tools). The key is in Goose's environment, which another process of the same
-// user can read; that process, with the right key, is refused, and the provider is never asked. Each caller is a node
-// process (fixtures/peer-caller.cjs) sending Goose's own request. The provider is the fake origin.
+// spawned it), never from its children (Goose's tools). The key is in Goose's environment, which another process of the
+// same user can read; that process, with the right key, is refused, and the provider is never asked. Enforced here by the
+// host's switch (PEER_CHECK_ENV). Each caller is a node process (fixtures/peer-caller.cjs) sending Goose's own request.
+// The provider is the fake origin.
 import assert from 'node:assert/strict';
 import { spawn } from 'node:child_process';
 import { readFileSync } from 'node:fs';
@@ -11,7 +12,10 @@ import { modelPortFor } from '@parcha/agentrun-kernel';
 import { memorySessionStore } from '@parcha/agentrun-kernel/testing';
 import { GOOSE_BETAS, gooseProxy } from '@parcha/agentrun-harness-acp';
 import { fakeAnthropic } from './fake-anthropic.mjs';
+// The host's switch, by the name a deployment sets (the kernel's PEER_CHECK_ENV).
+const PEER_CHECK_ENV = 'AGENTRUN_MODEL_PROXY_PEER_CHECK';
 
+process.env[PEER_CHECK_ENV] = 'enforce';
 const MODEL = 'claude-sonnet-5-5';
 const BETA = [...GOOSE_BETAS][0];
 const CALLER = fileURLToPath(new URL('./fixtures/peer-caller.cjs', import.meta.url));
@@ -76,10 +80,12 @@ test("another process of the session's user, with the session's key, is refused,
   assert.equal(await goose.go(), '200', 'the Goose process it named still passes');
 });
 
-test("a tool Goose started (its child's child), with the session's key, is admitted", { skip, timeout: 60_000 }, async (t) => {
+test("a child of the Goose process, and its child's child (Goose's tools), with the session's key, are refused", { skip, timeout: 60_000 }, async (t) => {
   const { origin, proxy } = await started(t);
-  const goose = caller(proxy, 2);
-  proxy.admit(goose.pid);
-  assert.equal(await goose.go(), '200');
-  assert.equal(origin.requests.length, 1);
+  for (const depth of [1, 2]) {
+    const goose = caller(proxy, depth);
+    proxy.admit(goose.pid);
+    assert.equal(await goose.go(), '403', `depth ${depth}`);
+  }
+  assert.equal(origin.requests.length, 0);
 });

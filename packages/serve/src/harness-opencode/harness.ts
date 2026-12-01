@@ -20,7 +20,7 @@ import { isAbsolute, join, normalize } from "node:path";
 import type { GateAnswer, GateCall } from "@parcha/agentrun-kernel";
 import type { DriveContext, HostTool, SessionState } from "@parcha/agentrun-kernel/kernel";
 import { journalRecords, journalTurn, NativeJournal, placeSubmissions, recoveryNote, resumeUnstartedCalls, toolBridge, transcriptOf, type ResultBudget, type TranscriptEntry } from "@parcha/agentrun-kernel/process";
-import { startModelProxy, type ModelProxyHooks, type ModelProxyOptions, type ParentWatch } from "@parcha/agentrun-kernel/host";
+import { peerModeOf, startModelProxy, type ModelProxyHooks, type ModelProxyOptions, type ParentWatch } from "@parcha/agentrun-kernel/host";
 import { openCodeConfig } from "./config.js";
 import { danglingCalls, settleCall } from "./transcript.js";
 import { startMcpServer } from "./host/mcp.js";
@@ -324,8 +324,9 @@ export function openCodeHarness(options: OpenCodeHarnessOptions, control?: (driv
       onFiltered: (message) => ctx.halt?.(new Error(message)),
       // The proxy stopped a request the provider sent nothing on for its stall bound: the turn ends in its words.
       onFinal: (message) => ctx.halt?.(new Error(message)),
-      // Its key admits only OpenCode and its descendants (onSpawn, below).
-      peers: true,
+      // Its key is checked to come from OpenCode's own process (onSpawn, below), never from its children. Logged only,
+      // unless the host's environment asks to enforce it (PEER_CHECK_ENV).
+      peers: { mode: peerModeOf(process.env), session: ctx.runId },
     }, proxyKey);
     const mcpKey = randomBytes(32).toString("base64url");
     // A start that fails here closes the model proxy it opened: the drive's own close is the finally below.
@@ -434,8 +435,8 @@ export function openCodeHarness(options: OpenCodeHarnessOptions, control?: (driv
         ...(options.env ? { from: options.env } : {}),
         ...(options.confine ? { confine: options.confine } : {}),
         ...(options.parentWatch ? { parentWatch: options.parentWatch } : {}),
-        // The model proxy's key is in a file of this user's, which every process of its user can read: the proxy admits it
-        // only from this OpenCode and its descendants.
+        // The model proxy's key is in a file of this user's, which every process of its user can read: the proxy checks
+        // that it comes from this OpenCode's own process.
         onSpawn: (pid) => proxy.admitProcess(pid),
         env: {
           ...(options.command.env ?? {}),

@@ -10,13 +10,13 @@
 //    with a watch on its parent (./host's parentWatched, inside the host's confinement), so a host that is SIGKILLed,
 //    and runs no close, leaves no CLI behind;
 //  - the model proxy (@parcha/agentrun-kernel/host, with the Anthropic policy) starts with the machine and stops with it,
-//    and admits the session's key only from the processes this machine starts and their descendants;
+//    and checks that the session's key comes from a process this machine started, not from one of its children;
 //    a machine whose CLI runs on a person's own login (login.ts) has none.
 import { spawn as spawnChild, type ChildProcess } from "node:child_process";
 import { randomBytes } from "node:crypto";
 import { mkdirSync } from "node:fs";
 import { dirname, isAbsolute, join, normalize, sep } from "node:path";
-import { parentWatched, startModelProxy, type ModelProxyHooks, type ModelProxyOptions, type ParentWatch } from "@parcha/agentrun-kernel/host";
+import { parentWatched, peerModeOf, startModelProxy, type ModelProxyHooks, type ModelProxyOptions, type ParentWatch } from "@parcha/agentrun-kernel/host";
 import type { AcquireMachine, CacheDir, KillSignal, MachineSpawn, SessionMachine, SessionProcess } from "./process.js";
 import { brandMachine } from "./process.js";
 import { anthropicPolicy, type AnthropicPolicyOptions, withWebSearches } from "./policy.js";
@@ -234,9 +234,10 @@ export function localMachine(options: LocalMachineOptions): AcquireMachine {
         }
         return answer;
       },
-      // The key is in the CLI's environment, which every process of its user can read: the proxy admits it only from the
-      // processes this machine starts and theirs.
-      peers: true,
+      // The key is in the CLI's environment, which every process of its user can read: the proxy checks that it comes from
+      // a process this machine started (the CLI, through the SDK's spawn hook), never from that process's children or from
+      // the host that runs the SDK. Logged only, unless the host's environment asks to enforce it (PEER_CHECK_ENV).
+      peers: { mode: peerModeOf(from), session: ctx.runId },
     }, key);
     const lost = new AbortController();
     const children = new Set<MachineChild>();

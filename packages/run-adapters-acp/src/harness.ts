@@ -100,7 +100,7 @@ export interface AcpHarnessOptions {
   resultBudget?: ResultBudget;
   /** Proxy billing: what each agent process gets to reach the host's model proxy (its variables), closed with it.
    *  `halt` ends the drive the process serves. */
-  proxy?: (drive: { halt(reason: unknown): void; server: string }) => Promise<{ env: Record<string, string>; close(): Promise<void>; admit?(pid: number): void }>;
+  proxy?: (drive: { halt(reason: unknown): void; server: string; runId?: string }) => Promise<{ env: Record<string, string>; close(): Promise<void>; admit?(pid: number): void }>;
   /** Run before every start of the agent's process, a restart included: the host's check of the binary it runs. A throw
    *  refuses that start, so a binary replaced after the adapter was made is checked before it ever runs. */
   beforeStart?: (command: string) => Promise<void>;
@@ -748,7 +748,7 @@ export function acpHarness(options: AcpHarnessOptions, control?: (drive: DriveCo
       if (options.beforeStart) await unlessAborted(options.beforeStart(recipe.command), signal);
       if (recipe.billing.kind === "proxy") {
         if (!options.proxy) throw new Error("acp: proxy billing needs the adapter's proxy option");
-        proxy = await options.proxy({ halt: (reason) => ctx.halt?.(reason), server: serverName });
+        proxy = await options.proxy({ halt: (reason) => ctx.halt?.(reason), server: serverName, runId: ctx.runId });
         // A stop while the proxy started: the drive's end ran before there was a proxy to close. It is closed here, and
         // the agent is never started.
         if (signal.aborted) {

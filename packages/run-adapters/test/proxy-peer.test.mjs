@@ -1,19 +1,25 @@
-// The model proxy admits the session's key only from the session's own processes (ModelProxyOptions.peers): the process
-// the host started (admitProcess) and its descendants. Another process of the same user that holds the key (it can read
-// the harness's environment) is refused. Each caller here is a real process of this test's user, on Linux's /proc. No
-// network: the provider is a fake fetch.
+// The model proxy's check of who sends the session's key (ModelProxyOptions.peers): only the exact processes the host
+// named (admitProcess, by pid and start time) may hold the client's socket. Their children, the host itself, any other
+// process of the same user (which can read the key in the harness's environment), a pin of another session, and a socket
+// with no holder are refused under `enforce`, and only logged under `log`. Each caller is a real process of this test's
+// user on Linux's /proc: a node script, or fixtures/peer-proc.py where a process has to do what node can't (hide its open
+// files, fork, hand its socket over SCM_RIGHTS, close with a reset). No network: the provider is a fake fetch.
 import assert from 'node:assert/strict';
-import { spawn } from 'node:child_process';
-import { createConnection } from 'node:net';
-import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { execFileSync, spawn } from 'node:child_process';
+import { createConnection, createServer } from 'node:net';
+import { mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { test } from 'node:test';
+import { fileURLToPath } from 'node:url';
 import * as host from '@parcha/agentrun-kernel/host';
-import { addressBytes, peerOf, pinOf } from '../dist/host/peer.js';
+import { addressBytes, peerModeOf, peerOf, pinOf, socketInodeNow, PEER_CHECK_ENV } from '../dist/host/peer.js';
 
 const { startModelProxy } = host;
-const KEY = 'not-a-secret';
+// Fake canaries, made here so no literal of them sits in the source: the session's key, another session's, the provider's.
+const KEY = ['not', 'a', 'secret', 'canary', '1'].join('-');
+const PROVIDER = ['not', 'a', 'secret', 'canary', '2'].join('-');
+const OTHER_KEY = ['not', 'a', 'secret', 'canary', '3'].join('-');
 const linux = (() => {
   try {
     readFileSync('/proc/self/net/tcp', 'utf8');
@@ -23,6 +29,43 @@ const linux = (() => {
   }
 })();
 const skip = linux ? false : 'reads Linux /proc';
+const python = (() => {
+  try {
+    return /^Python 3\.(9|1\d)\b/.test(execFileSync('python3', ['--version'], { encoding: 'utf8' }));
+  } catch {
+    return false;
+  }
+})();
+const skipPy = skip || (python ? false : 'needs python3 3.9+ (prctl, SCM_RIGHTS)');
+const uid = process.getuid?.();
+
+/** Processes of this user, other than this one and its parents, whose open files this test can't read: on a host with
+ *  any, the rule that refuses when a hidden process could hold the socket refuses every hidden pin too. */
+function hiddenHere() {
+  const mine = new Set();
+  for (let at = process.pid; at > 0; ) {
+    mine.add(at);
+    try {
+      at = Number(readFileSync(`/proc/${at}/stat`, 'utf8').split(')').at(-1).trim().split(' ')[1]);
+    } catch {
+      break;
+    }
+  }
+  const hidden = [];
+  for (const name of readdirSync('/proc').filter((n) => /^\d+$/.test(n))) {
+    if (mine.has(Number(name))) continue;
+    try {
+      const ids = /^Uid:\s+(.*)$/m.exec(readFileSync(`/proc/${name}/status`, 'utf8'))?.[1].split(/\s+/).map(Number) ?? [];
+      if (!ids.includes(uid)) continue;
+      readdirSync(`/proc/${name}/fd`);
+    } catch (error) {
+      if (error.code === 'EACCES' || error.code === 'EPERM') hidden.push(Number(name));
+    }
+  }
+  return hidden;
+}
+const skipHidden = skipPy || (hiddenHere().length > 0 ? 'this host runs processes of this user that hide their open files (run it in a user and pid namespace of its own)' : false);
+
 const policy = {
   id: 'test',
   routes: [{ method: 'POST', path: '/v1/test' }],
@@ -32,24 +75,27 @@ const policy = {
   usageOf: () => undefined,
 };
 
-async function proxyFor(t, extra = {}) {
+/** A proxy for one session: `mode` enforce unless asked; every line it logs, as raw text; every request it sent on. */
+async function proxyFor(t, { mode = 'enforce', key = KEY, session = 'session-a', peers } = {}) {
   const sent = [];
+  const logs = [];
   const p = await startModelProxy({
-    policy, model: 'session-model', origin: 'https://provider.invalid', credential: () => 'fake', price: () => 0, log: () => {},
+    policy, model: 'session-model', origin: 'https://provider.invalid', credential: () => PROVIDER, price: () => 0,
+    log: (message, detail) => logs.push(JSON.stringify([message, detail ?? null])),
     hooks: { beforeRequest: async () => ({}), afterRequest: async () => {} },
     fetch: async () => {
       sent.push(1);
       return Response.json({ ok: true });
     },
-    peers: true,
-    ...extra,
-  }, KEY);
+    ...(peers === null ? {} : { peers: peers ?? { mode, session } }),
+  }, key);
   t.after(() => p.close());
-  return { p, sent };
+  const peerLines = () => logs.filter((line) => line.includes('model_proxy.peer')).map((line) => JSON.parse(line));
+  return { p, sent, logs, peerLines, port: Number(new URL(p.url).port) };
 }
 
-/** A caller: a node process that waits for a line on stdin, then asks the proxy with `key` and prints the status. With
- *  `depth` it starts a child of its own instead (and that one its own, ...), and the deepest asks: a harness's tool's tool. */
+/** A node caller: waits for a line on stdin, then asks the proxy with `key` and prints the status. With `depth` it starts a
+ *  child of its own instead (and that one its own, ...), and the deepest asks: a harness's child, or its child's child. */
 const CALLER = `
 const { spawn } = require('node:child_process');
 const [url, key, depth] = process.argv.slice(2);
@@ -64,57 +110,13 @@ process.stdin.once('data', () => {
     .then((res) => { process.stdout.write(String(res.status)); process.exit(0); }, (e) => { process.stderr.write(String(e)); process.exit(1); });
 });
 `;
-/** A caller on a socket of its own: it connects from `<address>:<port>` (port 0: any), prints `PORT <its port>`, waits for a
- *  line on stdin, then sends one request with `key` and prints `STATUS <code>`. */
-const RAW = `
-const { connect } = require('node:net');
-const [port, key, localAddress, localPort] = process.argv.slice(2);
-const socket = connect({ host: '127.0.0.1', port: Number(port), localAddress, ...(Number(localPort) ? { localPort: Number(localPort) } : {}) });
-socket.on('error', (e) => { process.stdout.write('ERROR ' + e.code + '\\n'); process.exit(1); });
-socket.once('connect', () => {
-  process.stdout.write('PORT ' + socket.localPort + '\\n');
-  process.stdin.once('data', () => {
-    let answer = '';
-    socket.on('data', (chunk) => {
-      answer += chunk;
-      const status = /^HTTP\\/1\\.1 (\\d{3})/.exec(answer);
-      if (status) { process.stdout.write('STATUS ' + status[1] + '\\n'); process.exit(0); }
-    });
-    socket.write('POST /v1/test HTTP/1.1\\r\\nhost: 127.0.0.1\\r\\ncontent-type: application/json\\r\\nauthorization: Bearer ' + key + '\\r\\ncontent-length: 2\\r\\n\\r\\n{}');
-  });
-});
-`;
 const dir = mkdtempSync(join(tmpdir(), 'proxy-peer-'));
 const callerFile = join(dir, 'caller.cjs');
 writeFileSync(callerFile, CALLER);
-const rawFile = join(dir, 'raw.cjs');
-writeFileSync(rawFile, RAW);
+const PROC = fileURLToPath(new URL('./fixtures/peer-proc.py', import.meta.url));
 process.on('exit', () => rmSync(dir, { recursive: true, force: true }));
 
-/** Starts a raw caller from `address` (`port`: its source port, 0 for any): its pid, its source port once connected, and
- *  `go`, which sends its request and resolves to the status. */
-function rawCaller(proxyPort, key, address, port = 0) {
-  const child = spawn(process.execPath, [rawFile, String(proxyPort), key, address, String(port)], { stdio: ['pipe', 'pipe', 'inherit'] });
-  let out = '';
-  const waiters = [];
-  child.stdout.setEncoding('utf8');
-  child.stdout.on('data', (chunk) => {
-    out += chunk;
-    for (const w of waiters.splice(0)) w();
-  });
-  const line = (prefix) => new Promise((resolve, reject) => {
-    const look = () => {
-      const found = out.split('\n').find((l) => l.startsWith(prefix) || l.startsWith('ERROR'));
-      if (found?.startsWith('ERROR')) return reject(new Error(`${address}:${port}: ${found}`));
-      if (found) return resolve(found.slice(prefix.length));
-      waiters.push(look);
-    };
-    look();
-  });
-  return { pid: child.pid, port: line('PORT ').then(Number), go: () => (child.stdin.end('go\n'), line('STATUS ')), kill: () => child.kill() };
-}
-
-/** Starts a caller process and returns it, and `go`, which lets it ask and resolves to what it printed. */
+/** Starts a node caller and returns it, and `go`, which lets it ask and resolves to what it printed. */
 function caller(url, key, depth = 0) {
   const child = spawn(process.execPath, [callerFile, url, key, String(depth)], { stdio: ['pipe', 'pipe', 'inherit'] });
   let out = '';
@@ -127,51 +129,131 @@ function caller(url, key, depth = 0) {
   return { child, go: () => (child.stdin.end('go\n'), answered) };
 }
 
-test("the session's harness, with the session's key, is admitted", { skip }, async (t) => {
-  const { p, sent } = await proxyFor(t);
-  const harness = caller(p.url, KEY);
-  p.admitProcess(harness.child.pid);
-  assert.equal(await harness.go(), '200');
-  assert.equal(sent.length, 1);
-});
+/** Starts fixtures/peer-proc.py: its pid, and `run(line)`, which sends one command and resolves to the next line it
+ *  answers (rejecting on an ERROR line). `next()` waits for a line without sending anything. */
+function proc(t, { pipe = false } = {}) {
+  // With `pipe`, its stdin is a pipe (from cat), not the unix socket node gives a child.
+  const child = pipe
+    ? spawn('sh', ['-c', 'cat | exec python3 "$0"', PROC], { stdio: ['pipe', 'pipe', 'inherit'], detached: true })
+    : spawn('python3', [PROC], { stdio: ['pipe', 'pipe', 'inherit'] });
+  if (pipe) t.after(() => { try { process.kill(-child.pid, 'SIGKILL'); } catch {} });
+  t.after(() => child.kill('SIGKILL'));
+  let out = '';
+  const waiting = [];
+  const drain = () => {
+    let at;
+    while (waiting.length > 0 && (at = out.indexOf('\n')) >= 0) {
+      const line = out.slice(0, at);
+      out = out.slice(at + 1);
+      const { resolve, reject } = waiting.shift();
+      if (line.startsWith('ERROR')) reject(new Error(line));
+      else resolve(line);
+    }
+  };
+  child.stdout.setEncoding('utf8');
+  child.stdout.on('data', (chunk) => {
+    out += chunk;
+    drain();
+  });
+  const next = () => new Promise((resolve, reject) => {
+    waiting.push({ resolve, reject });
+    drain();
+  });
+  const run = (line) => {
+    const answer = next();
+    child.stdin.write(`${line}\n`);
+    return answer;
+  };
+  return { pid: child.pid, run, next };
+}
 
-test("a tool the harness started (its child's child), with the session's key, is admitted", { skip }, async (t) => {
-  const { p, sent } = await proxyFor(t);
-  const harness = caller(p.url, KEY, 2);
-  p.admitProcess(harness.child.pid);
-  assert.equal(await harness.go(), '200');
-  assert.equal(sent.length, 1);
-});
+/** fixtures/peer-proc.py connected to `port` (from `address:local`, when given): the process and its source port. */
+async function connected(t, port, address, local) {
+  const p = proc(t);
+  const answer = await p.run(address ? `connect ${port} ${address} ${local}` : `connect ${port}`);
+  return { ...p, local: Number(answer.split(' ')[1]) };
+}
 
-test("another process of the same user, with the session's key, is refused and nothing is sent", { skip }, async (t) => {
-  const { p, sent } = await proxyFor(t);
-  const harness = caller(p.url, KEY);
-  p.admitProcess(harness.child.pid);
-  const outsider = caller(p.url, KEY);
-  assert.equal(outsider.child.pid !== harness.child.pid, true);
-  assert.equal(await outsider.go(), '403', 'the same user and the right key, but not a process of the session');
-  assert.equal(sent.length, 0, 'the provider was never reached');
-  assert.equal(await harness.go(), '200', "the session's own still passes beside it");
-});
+const status = async (p, key = KEY) => (await p.run(`request ${key}`)).split(' ')[1];
 
-test("another process on another loopback address, on the harness's own source port, with the session's key, is refused: the connection is matched by both ends, not by ports alone", { skip }, async (t) => {
-  const { p, sent } = await proxyFor(t);
-  const proxyPort = Number(new URL(p.url).port);
-  const harness = rawCaller(proxyPort, KEY, '127.0.0.1');
-  t.after(() => harness.kill());
+/** One test server of this process's, each accepted socket kept with its inode (as the proxy reads it) and its ends. */
+async function serverFor(t) {
+  const accepted = [];
+  const server = createServer((socket) => {
+    accepted.push({ socket, inode: socketInodeNow(socket), ends: { proxy: { address: socket.localAddress, port: socket.localPort }, client: { address: socket.remoteAddress, port: socket.remotePort } } });
+    socket.on('error', () => {});
+  });
+  await new Promise((resolve) => server.listen(0, '127.0.0.1', resolve));
+  t.after(() => new Promise((resolve) => { for (const a of accepted) a.socket.destroy(); server.close(resolve); }));
+  const next = async (count) => {
+    while (accepted.length < count) await new Promise((resolve) => setTimeout(resolve, 10));
+    return accepted[count - 1];
+  };
+  return { port: server.address().port, next };
+}
+
+const pinned = async (pid) => {
+  const pin = await pinOf(pid);
+  assert.ok(pin, `${pid} is running`);
+  return pin;
+};
+
+/** No line the proxy logged holds a key: the session's, another session's, or the provider's. */
+function noKeyIn(logs) {
+  const raw = logs.join('\n');
+  for (const secret of [KEY, OTHER_KEY, PROVIDER]) assert.equal(raw.includes(secret), false, 'a key in the log');
+}
+
+test("the pinned process, with the session's key, is admitted: over several connections, each checked", { skip: skipPy }, async (t) => {
+  const { p, port, sent, peerLines } = await proxyFor(t);
+  const harness = proc(t);
   p.admitProcess(harness.pid);
-  const shared = await harness.port;
-  // Several addresses: which of two rows sharing the ports /proc lists first depends on the connection's hash, so a check
-  // by ports alone would meet the harness's row first for some of them.
-  for (let last = 2; last <= 9; last += 1) {
-    const outsider = rawCaller(proxyPort, KEY, `127.0.0.${last}`, shared);
-    t.after(() => outsider.kill());
-    assert.equal(await outsider.port, shared, 'the outsider holds the same source port, on another address');
-    assert.equal(await outsider.go(), '403', `127.0.0.${last}:${shared}, beside the harness's 127.0.0.1:${shared}`);
+  for (let i = 0; i < 3; i += 1) {
+    await harness.run(`connect ${port}`);
+    assert.equal(await status(harness), '200', `connection ${i + 1}`);
+    assert.equal(await status(harness), '200', `connection ${i + 1}, its second request`);
   }
-  assert.equal(sent.length, 0, 'nothing reached the provider');
-  assert.equal(await harness.go(), '200', "the harness's own connection still passes");
-  assert.equal(sent.length, 1);
+  assert.equal(sent.length, 6);
+  assert.deepEqual(peerLines(), [], 'nothing to log');
+});
+
+test("another process of the same user, with the session's key, is refused, nothing is sent, and one line says why without the key", { skip: skipPy }, async (t) => {
+  const { p, port, sent, logs, peerLines } = await proxyFor(t);
+  const harness = await connected(t, port);
+  p.admitProcess(harness.pid);
+  const outsider = await connected(t, port);
+  assert.equal(await status(outsider), '403');
+  assert.equal(sent.length, 0, 'the provider was never asked');
+  const lines = peerLines();
+  assert.equal(lines.length, 1, 'one line for the connection');
+  const [, detail] = lines[0];
+  assert.equal(detail.verdict, 'refused');
+  assert.equal(detail.reason, 'pid-chain');
+  assert.equal(detail.session, 'session-a');
+  assert.equal(detail.uid, uid);
+  assert.match(detail.inode, /^\d+$/);
+  assert.deepEqual(detail.holders.map((h) => h.pid), [outsider.pid]);
+  assert.match(detail.holders[0].start, /^\d+$/);
+  noKeyIn(logs);
+  assert.equal(await status(harness), '200', "the session's own still passes beside it");
+});
+
+test("a child of the pinned process (a code-mode host, a CLI's own re-exec), and its child, with the session's key, are refused", { skip }, async (t) => {
+  const { p, sent } = await proxyFor(t);
+  for (const depth of [1, 2]) {
+    const harness = caller(p.url, KEY, depth);
+    p.admitProcess(harness.child.pid);
+    assert.equal(await harness.go(), '403', `depth ${depth}`);
+  }
+  assert.equal(sent.length, 0);
+});
+
+test("the host that runs the proxy (and an SDK in it), with the session's key, is refused: it is not the session's process", { skip }, async (t) => {
+  const { p, sent, peerLines } = await proxyFor(t);
+  const res = await fetch(`${p.url}/v1/test`, { method: 'POST', headers: { 'content-type': 'application/json', authorization: `Bearer ${KEY}` }, body: '{}' });
+  assert.equal(res.status, 403);
+  assert.equal(sent.length, 0);
+  assert.deepEqual(peerLines()[0][1].holders.map((h) => h.pid), [process.pid]);
 });
 
 test("before any process of the session is named, the session's key admits no one", { skip }, async (t) => {
@@ -180,7 +262,7 @@ test("before any process of the session is named, the session's key admits no on
   assert.equal(sent.length, 0);
 });
 
-test("the session's harness without the session's key is refused: the key is still required", { skip }, async (t) => {
+test("the pinned process without the session's key is refused: the key is still required", { skip }, async (t) => {
   const { p, sent } = await proxyFor(t);
   const harness = caller(p.url, 'fake-test-key');
   p.admitProcess(harness.child.pid);
@@ -188,29 +270,200 @@ test("the session's harness without the session's key is refused: the key is sti
   assert.equal(sent.length, 0);
 });
 
-test("a pin is the process's pid and start time: the same pid, started at another time, is not it", { skip }, async (t) => {
-  const { p } = await proxyFor(t, { peers: false });
-  // The connection is this test's own: its holder is this process, pinned right, then as a process that had this pid
-  // before (another start time).
-  const port = Number(new URL(p.url).port);
-  const socket = createConnection({ host: '127.0.0.1', port });
-  await new Promise((resolve) => socket.once('connect', resolve));
-  t.after(() => socket.destroy());
-  const self = await pinOf(process.pid);
-  assert.ok(self && /^\d+$/.test(self.start), 'a running process is pinned');
-  const uid = process.getuid();
-  // The proxy's own process is named apart (`host`, the last argument): none here, so only the pin can admit it.
-  const NO_HOST = -1;
-  const ends = [{ address: '127.0.0.1', port }, { address: socket.localAddress, port: socket.localPort }];
-  assert.deepEqual(await peerOf(...ends, [self], uid, NO_HOST), { ok: true, by: 'lineage' });
-  const earlier = { pid: self.pid, start: String(Number(self.start) - 1) };
-  assert.equal((await peerOf(...ends, [earlier], uid, NO_HOST)).ok, false, 'the same pid, started at another time, is another process');
+test("a pin is a pid and a start time: the same pid, started at another time, holds nothing of the session's", { skip: skipPy }, async (t) => {
+  const server = await serverFor(t);
+  const harness = await connected(t, server.port);
+  const { inode, ends } = await server.next(1);
+  const pin = await pinned(harness.pid);
+  assert.equal((await peerOf({ socket: inode, ...ends }, [pin], [], uid)).step, 'pinned');
+  const earlier = { pid: pin.pid, start: String(Number(pin.start) - 1) };
+  const verdict = await peerOf({ socket: inode, ...ends }, [earlier], [], uid);
+  assert.deepEqual([verdict.ok, verdict.step], [false, 'pid-chain'], 'the same pid, started at another time, is another process');
 });
 
-test("the proxy's own process, with the session's key, is admitted: it holds the provider's credential already", { skip }, async (t) => {
-  const { p, sent } = await proxyFor(t);
-  const res = await fetch(`${p.url}/v1/test`, { method: 'POST', headers: { 'content-type': 'application/json', authorization: `Bearer ${KEY}` }, body: '{}' });
-  assert.equal(res.status, 200);
+test("each session's key is checked against that session's pins: one session's process with another's key is refused; both sessions' own pass", { skip: skipPy }, async (t) => {
+  const a = await proxyFor(t, { session: 'session-a' });
+  const b = await proxyFor(t, { key: OTHER_KEY, session: 'session-b' });
+  const harnessA = proc(t);
+  const harnessB = proc(t);
+  a.p.admitProcess(harnessA.pid);
+  b.p.admitProcess(harnessB.pid);
+  await harnessA.run(`connect ${b.port}`);
+  assert.equal(await status(harnessA, OTHER_KEY), '403', "session a's process, with session b's key, at b's proxy");
+  assert.equal(b.sent.length, 0);
+  assert.equal(b.peerLines()[0][1].session, 'session-b');
+  await harnessA.run(`connect ${a.port}`);
+  await harnessB.run(`connect ${b.port}`);
+  assert.equal(await status(harnessA), '200');
+  assert.equal(await status(harnessB, OTHER_KEY), '200');
+  noKeyIn([...a.logs, ...b.logs]);
+});
+
+test("another process on another loopback address, on the pinned process's own source port, with the session's key, is refused: the connection is matched by both ends", { skip: skipPy }, async (t) => {
+  const { p, port, sent } = await proxyFor(t);
+  const harness = await connected(t, port, '127.0.0.1', 0);
+  p.admitProcess(harness.pid);
+  // Several addresses: which of two rows sharing the ports /proc lists first depends on the connection's hash, so a check
+  // by ports alone would meet the harness's row first for some of them.
+  for (let last = 2; last <= 9; last += 1) {
+    const outsider = await connected(t, port, `127.0.0.${last}`, harness.local);
+    assert.equal(outsider.local, harness.local, 'the outsider holds the same source port, on another address');
+    assert.equal(await status(outsider), '403', `127.0.0.${last}:${harness.local}`);
+  }
+  assert.equal(sent.length, 0);
+  assert.equal(await status(harness), '200');
+});
+
+test("a socket the pinned process shares with its forked child is refused: every holder must be a pin", { skip: skipPy }, async (t) => {
+  const { p, port, sent, peerLines } = await proxyFor(t);
+  const harness = proc(t);
+  p.admitProcess(harness.pid);
+  await harness.run(`connect ${port}`);
+  const child = Number((await harness.run('fork')).split(' ')[1]);
+  t.after(() => { try { process.kill(child, 'SIGKILL'); } catch {} });
+  assert.equal(await status(harness), '403', 'the pinned process asks, but its child holds the socket too');
+  assert.equal(sent.length, 0);
+  assert.deepEqual(peerLines()[0][1].holders.map((h) => h.pid).sort(), [harness.pid, child].sort());
+});
+
+test("a socket the pinned process hands to another process (SCM_RIGHTS) is refused from it", { skip: skipPy }, async (t) => {
+  const { p, port, sent } = await proxyFor(t);
+  const harness = proc(t);
+  p.admitProcess(harness.pid);
+  await harness.run(`connect ${port}`);
+  const path = join(dir, `hand-${process.hrtime.bigint()}.sock`);
+  assert.equal(await harness.run(`give ${path}`), 'LISTENING');
+  const gave = harness.next();
+  const outsider = proc(t);
+  assert.equal(await outsider.run(`take ${path}`), 'TOOK');
+  assert.equal(await gave, 'GAVE');
+  assert.equal(await status(outsider), '403');
+  assert.equal(sent.length, 0);
+});
+
+test("a connection whose client reset it, and whose ends a pinned process then took, is not the pinned process's: the match is on the proxy's own socket", { skip: skipPy }, async (t) => {
+  const server = await serverFor(t);
+  const outsider = await connected(t, server.port, '127.0.0.1', 0);
+  const first = await server.next(1);
+  assert.equal(await outsider.run('rst'), 'OK');
+  // The proxy's side of it, closed by the reset.
+  await new Promise((resolve) => (first.socket.destroyed ? resolve() : first.socket.once('close', resolve)));
+  const vanished = await peerOf({ socket: first.inode, ...first.ends }, [], [], uid);
+  assert.deepEqual([vanished.ok, vanished.step], [false, 'inode-not-found'], 'a connection that is gone refuses; it never admits');
+  const harness = await connected(t, server.port, '127.0.0.1', outsider.local);
+  assert.equal(harness.local, outsider.local, 'the same ends, taken again');
+  const second = await server.next(2);
+  assert.notEqual(second.inode, first.inode, 'another socket');
+  const pin = await pinned(harness.pid);
+  assert.equal((await peerOf({ socket: second.inode, ...second.ends }, [pin], [], uid)).step, 'pinned', 'its own connection is the pinned process');
+  const old = await peerOf({ socket: first.inode, ...first.ends }, [pin], [], uid);
+  assert.deepEqual([old.ok, old.step], [false, 'inode-not-found'], "the reset connection's request is not the pinned process's");
+});
+
+test("a socket no process holds (in flight on a unix socket) is refused: there must be a holder", { skip: skipPy }, async (t) => {
+  const server = await serverFor(t);
+  const harness = proc(t);
+  const outsider = await connected(t, server.port);
+  const { inode, ends } = await server.next(1);
+  assert.equal(await outsider.run('stash'), 'STASHED');
+  const verdict = await peerOf({ socket: inode, ...ends }, [await pinned(harness.pid)], [], uid);
+  assert.deepEqual([verdict.ok, verdict.step, verdict.holders], [false, 'no-holder', []]);
+});
+
+test("a process that hides its open files and calls with the session's key is refused while the session's pin hides its own, and the line names it", { skip: skipHidden }, async (t) => {
+  const { p, port, sent, logs, peerLines } = await proxyFor(t);
+  const harness = proc(t);
+  p.admitProcess(harness.pid);
+  assert.equal(await harness.run('nodump'), 'OK', 'a pin from an unreadable binary');
+  const outsider = proc(t);
+  assert.equal(await outsider.run('nodump'), 'OK');
+  await outsider.run(`connect ${port}`);
+  assert.equal(await status(outsider), '403');
+  assert.equal(sent.length, 0);
+  const [, detail] = peerLines()[0];
+  assert.equal(detail.reason, 'unreadable-unknown-pid');
+  assert.deepEqual(detail.unknown.map((u) => u.pid), [outsider.pid]);
+  noKeyIn(logs);
+});
+
+test("a pin that hides its open files (an unreadable binary) is admitted when no other process of the user hides its own", { skip: skipHidden }, async (t) => {
+  const { p, port, sent, peerLines } = await proxyFor(t);
+  const harness = proc(t);
+  p.admitProcess(harness.pid);
+  assert.equal(await harness.run('nodump'), 'OK');
+  await harness.run(`connect ${port}`);
+  assert.equal(await status(harness), '200');
+  assert.equal(sent.length, 1);
+  assert.deepEqual(peerLines(), []);
+});
+
+test("a process that hides its open files is refused when the session's pin can be read: the pin doesn't hold its socket", { skip: skipPy }, async (t) => {
+  const { p, port, sent, peerLines } = await proxyFor(t);
+  const harness = proc(t);
+  p.admitProcess(harness.pid);
+  const outsider = proc(t);
+  assert.equal(await outsider.run('nodump'), 'OK');
+  await outsider.run(`connect ${port}`);
+  assert.equal(await status(outsider), '403');
+  assert.equal(sent.length, 0);
+  assert.equal(peerLines()[0][1].reason, 'no-holder');
+});
+
+test("an outsider can make a pinned process ask for it by writing into a pipe it reads, through /proc/<pid>/fd (the Known gap): not a node child's stdin, and not a pin that hides its files", { skip: skipPy }, async (t) => {
+  // What it takes to make a pinned process send a request of the outsider's: write into a pipe it reads through
+  // /proc/<pid>/fd/<n>, which the kernel opens for a process of the same user while the pin is dumpable; or trace it.
+  const { p, port, sent } = await proxyFor(t);
+  // A process started as a session machine starts one (node's stdio): its stdin is a unix socket, which /proc won't open.
+  const spawned = proc(t);
+  p.admitProcess(spawned.pid);
+  assert.throws(() => writeFileSync(`/proc/${spawned.pid}/fd/0`, `request ${KEY}\n`), (error) => error.code === 'ENXIO');
+  // A pinned process that reads a pipe.
+  const reader = proc(t, { pipe: true });
+  const pid = Number((await reader.run('pid')).split(' ')[1]);
+  p.admitProcess(pid);
+  await reader.run(`connect ${port}`);
+  writeFileSync(`/proc/${pid}/fd/0`, `request ${KEY}\n`);
+  assert.equal(await reader.next(), 'STATUS 200', 'the line the outsider wrote was read, and the pinned process asked');
+  assert.equal(sent.length, 1, 'the peer check does not stop this route');
+  assert.equal(await reader.run('nodump'), 'OK');
+  assert.throws(() => writeFileSync(`/proc/${pid}/fd/0`, 'exit\n'), (error) => error.code === 'EACCES' || error.code === 'EPERM', 'once it hides its files, the route is closed');
+});
+
+test("a socket of another user is admitted on its key alone: its holders can't be read from here (split run users)", { skip: skipPy }, async (t) => {
+  // Pinned as it is, so a change to it shows up here. Under one run user (hosted), every caller is this user's.
+  const server = await serverFor(t);
+  await connected(t, server.port);
+  const { inode, ends } = await server.next(1);
+  const asAnother = await peerOf({ socket: inode, ...ends }, [], [], uid + 1);
+  assert.deepEqual([asAnother.ok, asAnother.step, asAnother.holders], [true, 'other-user', []]);
+});
+
+test("log-only (the default) admits every connection enforce refuses, and logs exactly those as would_refuse, without a key", { skip: skipPy }, async (t) => {
+  assert.equal(PEER_CHECK_ENV, 'AGENTRUN_MODEL_PROXY_PEER_CHECK', 'the name a deployment sets');
+  assert.equal(peerModeOf({}), 'log', 'no switch: log only');
+  assert.equal(peerModeOf({ [PEER_CHECK_ENV]: 'enforce' }), 'enforce');
+  assert.equal(peerModeOf({ [PEER_CHECK_ENV]: 'ENFORCE' }), 'log', 'only the exact word enforces');
+  const seen = {};
+  for (const mode of ['enforce', 'log']) {
+    const { p, port, sent, logs, peerLines } = await proxyFor(t, { mode });
+    const harness = proc(t);
+    p.admitProcess(harness.pid);
+    const outsider = await connected(t, port);
+    await harness.run(`connect ${port}`);
+    const statuses = [await status(harness), await status(outsider), (await caller(p.url, KEY, 1).go())];
+    seen[mode] = { statuses, sent: sent.length, lines: peerLines().map(([, d]) => [d.verdict, d.reason, d.holders.length]) };
+    noKeyIn(logs);
+  }
+  assert.deepEqual(seen.enforce.statuses, ['200', '403', '403']);
+  assert.deepEqual(seen.log.statuses, ['200', '200', '200'], 'log-only never refuses');
+  assert.equal(seen.log.sent, 3);
+  assert.deepEqual(seen.enforce.lines.map(([verdict]) => verdict), ['refused', 'refused']);
+  assert.deepEqual(seen.log.lines, seen.enforce.lines.map(([, reason, n]) => ['would_refuse', reason, n]), 'it logs what enforce refused, and only that');
+});
+
+test('without peers the key alone admits, as before', { skip }, async (t) => {
+  const { p, sent } = await proxyFor(t, { peers: null });
+  assert.equal(await caller(p.url, KEY).go(), '200');
   assert.equal(sent.length, 1);
 });
 
@@ -223,8 +476,11 @@ test('an address reads as its 16 bytes, an IPv4 one and its IPv4-mapped IPv6 for
   for (const wrong of ['', '127.0.0.256', '1::2::3', 'not-an-address']) assert.equal(addressBytes(wrong), undefined, wrong);
 });
 
-test('without peers the key alone admits, as before', { skip }, async (t) => {
-  const { p, sent } = await proxyFor(t, { peers: false });
-  assert.equal(await caller(p.url, KEY).go(), '200');
-  assert.equal(sent.length, 1);
+test('a socket of this process reads as its inode as it is accepted', { skip }, async (t) => {
+  const server = await serverFor(t);
+  const socket = createConnection({ host: '127.0.0.1', port: server.port });
+  t.after(() => socket.destroy());
+  const { inode } = await server.next(1);
+  assert.match(inode, /^\d+$/);
+  assert.equal(socketInodeNow(undefined), undefined);
 });

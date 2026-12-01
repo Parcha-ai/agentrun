@@ -21,7 +21,7 @@
 // once it answers, priced by the host's `price`: the same hooks every proxy-billed harness's proxy takes, so the run's
 // cap and books hold for Goose as for the others.
 import { randomBytes } from "node:crypto";
-import { messagesImagesIn, messagesInputAfter, messagesLocalInputTokens, providerInputOverhead, ProxyRefusal, startModelProxy, type BilledRequest, type InputShape, type ModelProxyOptions, type ProviderPolicy, type ProxyRoute, type ProxyUsage } from "@parcha/agentrun-kernel/host";
+import { peerModeOf, messagesImagesIn, messagesInputAfter, messagesLocalInputTokens, providerInputOverhead, ProxyRefusal, startModelProxy, type BilledRequest, type InputShape, type ModelProxyOptions, type ProviderPolicy, type ProxyRoute, type ProxyUsage } from "@parcha/agentrun-kernel/host";
 import { MCP_SERVER } from "../calls.js";
 import type { AcpProxy } from "../adapter.js";
 
@@ -354,9 +354,10 @@ export function gooseProxy(options: GooseProxyOptions): AcpProxy {
       onFiltered: (message) => session.halt(new Error(message)),
       // The proxy stopped a request the provider sent nothing on for its stall bound: the turn ends in its words.
       onFinal: (message) => session.halt(new Error(message)),
-      // The key is in Goose's environment, which every process of its user can read: the proxy admits it only from the
-      // Goose process (admit) and its descendants.
-      peers: true,
+      // The key is in Goose's environment, which every process of its user can read: the proxy checks that it comes from
+      // the Goose process (admit), never from its children. Logged only, unless the host's environment asks to enforce it
+      // (PEER_CHECK_ENV).
+      peers: { mode: peerModeOf(process.env), ...(session.runId !== undefined ? { session: session.runId } : {}) },
     }, randomBytes(32).toString("base64url"));
     return { env: { ANTHROPIC_HOST: proxy.url, ANTHROPIC_API_KEY: proxy.key }, close: () => proxy.close(), admit: (pid) => proxy.admitProcess(pid) };
   };

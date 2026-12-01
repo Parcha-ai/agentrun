@@ -65,6 +65,8 @@ export interface AcpProxySession {
   halt(reason: unknown): void;
   /** The session's turn budget (ResultBudget.turn): a proxy opens it with each answer's facts (ModelProxyOptions.turn). */
   readonly turn?: TurnBudget;
+  /** The session's run, for the proxy's log. */
+  readonly runId?: string;
 }
 
 /** A proxy for one agent process: the variables that point it at the proxy, and the proxy's close. `admit`, when the proxy
@@ -130,7 +132,7 @@ export function acpAdapter(options: AcpAdapterOptions): AgentAdapter {
         ...(options.confine ? { confine: options.confine } : {}),
         ...(options.parentWatch ? { parentWatch: options.parentWatch } : {}),
         ...(options.env ? { env: options.env } : {}),
-        ...(options.proxy ? { proxy: (drive: { halt(reason: unknown): void; server: string }) => options.proxy!({ models: io.models, tools: spec.tools.map((tool) => tool.name), server: drive.server, halt: drive.halt, ...(turn ? { turn } : {}) }) } : {}),
+        ...(options.proxy ? { proxy: (drive: { halt(reason: unknown): void; server: string; runId?: string }) => options.proxy!({ models: io.models, tools: spec.tools.map((tool) => tool.name), server: drive.server, halt: drive.halt, ...(turn ? { turn } : {}), ...(drive.runId !== undefined ? { runId: drive.runId } : {}) }) } : {}),
         ...(options.beforeStart ? { beforeStart: options.beforeStart } : {}),
         ...(options.callIdWaitMs !== undefined ? { callIdWaitMs: options.callIdWaitMs } : {}),
         ...(options.startMs !== undefined ? { startMs: options.startMs } : {}),

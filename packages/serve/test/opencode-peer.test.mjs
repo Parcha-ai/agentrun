@@ -1,4 +1,5 @@
-// OpenCode's model proxy admits its key only from the OpenCode process the adapter starts and its descendants. The key
+// OpenCode's model proxy admits its key only from the OpenCode process the adapter starts (the host's switch,
+// PEER_CHECK_ENV, enforces it here). The key
 // is in OpenCode's config file, which another process of the same user can read. Here that process reads it while a
 // turn is held, and its request is refused before it reaches the provider. OpenCode's own requests (the stand-in's)
 // pass. No binary, no model: the stand-in, and a fake fetch as the provider.
@@ -14,6 +15,7 @@ import { memorySessionStore } from "@parcha/agentrun-kernel/testing";
 import { openCodeAdapter } from "../dist/harness-opencode/index.js";
 
 process.env.AGENTRUN_OPENCODE_STANDIN = "1";
+process.env.AGENTRUN_MODEL_PROXY_PEER_CHECK = "enforce";
 const STAND_IN = fileURLToPath(new URL("./fixtures/fake-opencode-serve.mjs", import.meta.url));
 const ROOT = mkdtempSync(join(tmpdir(), "agentrun-opencode-peer-"));
 after(() => rmSync(ROOT, { recursive: true, force: true }));
@@ -47,7 +49,7 @@ fetch(baseURL + "/responses", { method: "POST", headers: { authorization: "Beare
   .then((res) => { process.stdout.write(String(res.status)); process.exit(0); }, (error) => { process.stderr.write(String(error)); process.exit(1); });
 `;
 
-test("another process of the user, with the key from OpenCode's config, is refused by its proxy; OpenCode's own requests pass", { skip, timeout: 60_000 }, async () => {
+test("another process of the user, with the key from OpenCode's config, is refused by its proxy; OpenCode's own requests pass", { skip, timeout: 60_000 }, async (t) => {
   const started = Promise.withResolvers();
   const release = Promise.withResolvers();
   const hold = { name: "hold", description: "Waits.", inputSchema: { type: "object", properties: {} }, replay: "safe", call: async () => { started.resolve(); await release.promise; return { text: "released" }; } };
@@ -68,12 +70,13 @@ test("another process of the user, with the key from OpenCode's config, is refus
   const store = memorySessionStore();
   const io = { writer: await store.open("peer"), models: { beforeRequest: async () => {}, afterRequest: async () => {} }, signal: new AbortController().signal, cwd: mkdtempSync(join(ROOT, "w-")), onEvent: () => {} };
   const session = await a.open({ key: "peer", label: "task", system: ["You answer."], tools: [hold], context: "fresh" }, io);
+  // Closed however the test ends, so a failed assertion fails the test instead of leaving OpenCode's turn held open.
+  t.after(async () => { release.resolve(); await session.close(); });
   await session.send("Hold.");
   // OpenCode's own first request passes, and its answer holds the turn in the tool. A turn that ends first never got there.
   const ended = session.turnEnd();
   const held = await Promise.race([started.promise.then(() => true), ended.then(() => false, () => false)]);
   if (!held) {
-    await session.close();
     assert.fail(`OpenCode's own request did not pass: the turn ended ${JSON.stringify(await ended.catch((error) => String(error)))}`);
   }
   try {
@@ -87,5 +90,4 @@ test("another process of the user, with the key from OpenCode's config, is refus
   }
   assert.deepEqual(await ended, { status: "completed" }, "OpenCode's own requests pass");
   assert.equal(seen.length, 2);
-  await session.close();
 });

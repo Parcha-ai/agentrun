@@ -13,7 +13,8 @@
 //    with a watch on its parent (./host's parentWatched, inside the host's confinement), so a host that is SIGKILLed,
 //    and runs no close, leaves no Codex behind.
 //  - The model proxy (@parcha/agentrun-kernel/host, with the Codex policy) starts with the machine and stops with it. It
-//    admits the session's key only from the processes this machine starts and their descendants (ModelProxyOptions.peers).
+//    checks that the session's key comes from a process this machine spawned, not from one of its children
+//    (ModelProxyOptions.peers).
 import { spawn as spawnChild } from "node:child_process";
 import { randomBytes } from "node:crypto";
 import { lstatSync, mkdirSync, rmSync, writeFileSync } from "node:fs";
@@ -22,7 +23,7 @@ import { createInterface } from "node:readline";
 import { FileTail } from "@parcha/agentrun-kernel/process";
 import type { AcquireMachine, CacheDir, CacheFile, KillSignal, MachineSpawn, MachineTail, SessionMachine, SessionProcess } from "./process.js";
 import { brandMachine } from "./process.js";
-import { parentWatched, startModelProxy, type ModelProxyHooks, type ModelProxyOptions, type ParentWatch } from "@parcha/agentrun-kernel/host";
+import { parentWatched, peerModeOf, startModelProxy, type ModelProxyHooks, type ModelProxyOptions, type ParentWatch } from "@parcha/agentrun-kernel/host";
 import type { CapCut } from "@parcha/agentrun-kernel";
 import { codexPolicy, withWebSearches } from "./policy.js";
 import type { TomlValue } from "../config.js";
@@ -311,9 +312,10 @@ export function localMachine(options: LocalMachineOptions): AcquireMachine {
       onCut: (stop) => {
         for (const listener of cutListeners) listener(stop);
       },
-      // The key is in app-server's environment, which every process of its user can read: the proxy admits it only from
-      // the processes this machine starts (spawn) and theirs.
-      peers: true,
+      // The key is in app-server's environment, which every process of its user can read: the proxy checks that it comes
+      // from a process this machine spawned (app-server), never from that process's children (its code-mode host, a
+      // tool). Logged only, unless the host's environment asks to enforce it (PEER_CHECK_ENV).
+      peers: { mode: peerModeOf(from), session: ctx.runId },
     }, key);
     const lost = new AbortController();
     const children = new Set<SessionProcess>();

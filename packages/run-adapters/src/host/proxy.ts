@@ -22,7 +22,7 @@ import { type Ended, isConnectCode, isGatewayTimeout, rejectionCode } from "../b
 import { SPEND_CAP_REACHED } from "../kernel/cap/words.js";
 import type { BilledRequest } from "./overhead.js";
 import { onOpenRouter, openRouterAttribution } from "./openrouter-attribution.js";
-import { peerCheckable, peerOf, pinOf, type PeerVerdict, type ProcessPin } from "./peer.js";
+import { peerCheckable, peerOf, pinOf, socketInodeNow, type PeerMode, type PeerVerdict, type ProcessPin } from "./peer.js";
 import { toolCallsIn, toolCallsInBody, type TurnBudget, type TurnSpan } from "../process/turn-budget.js";
 
 /** Whether a request's admission refused it for the run's spend cap, read from the error's fields alone: the cap's own
@@ -696,18 +696,26 @@ export interface ModelProxyOptions {
   /** How long a forwarded request may go with nothing from the provider, before its answer begins or between two pieces
    *  of it, before this proxy stops it (MODEL_STALLED). Default MODEL_STALL_MS. */
   stallMs?: number;
-  /** Admit the session's key only from the session's own processes: the ones the host names (`ModelProxy.admitProcess`,
-   *  the harness it starts) and their descendants (the harness's tools), each read from Linux's /proc by the connection's
-   *  socket (peer.ts). The key alone can't tell them apart from another process of the same user, which can read the
-   *  harness's environment. A host without /proc logs that and admits on the key alone. Side keys are the host's own,
-   *  never in a child's environment, and are not checked. */
-  peers?: boolean;
+  /** Check who sends the session's key: only the exact processes the host names (`ModelProxy.admitProcess`, the harness
+   *  process that calls the provider), read from Linux's /proc by the connection's socket (peer.ts). The key alone can't
+   *  tell them from another process of the same user, which can read the harness's environment. `mode`: `log` (the
+   *  default, peerModeOf) admits and logs each connection it would refuse (`would_refuse`); `enforce` refuses it with a
+   *  403. Either way each such connection is logged once, with `session`, and never with a key. A host without /proc logs
+   *  that once and admits on the key alone. Side keys are the host's own, never in a child's environment: not checked. */
+  peers?: { mode: PeerMode; session?: string };
 }
 
 /** How long the provider may send nothing on a request before the proxy stops it: 4 minutes, under the 5 minutes Node's
  *  fetch waits for headers and between body pieces, so the proxy, not the transport, ends a stalled request and names
  *  it. A transport's cut reads as "terminated", which every client retries; a stall the proxy names ends the turn. */
 export const MODEL_STALL_MS = 240_000;
+
+/** Every open proxy's pins in this process: a pin of another session may hide its open files without that being a
+ *  refusal here (peerOf's `known`). It is still not this session's: only a proxy's own pins admit its key. */
+const sessionPins = new Set<Promise<ProcessPin | undefined>[]>();
+
+/** What a client the peer check refuses is told: no step, no pid (those are in the host's log). */
+const NOT_THE_SESSION = "the session's key is admitted only from the session's own process";
 /** The stall bound for a model on the host's own machine (an Ollama model), which says nothing while it loads or reads a
  *  long prompt: 30 minutes, as long as the CLIs wait on one (their LOCAL_STREAM_IDLE_MS). Its route's own fetch must not
  *  cut it sooner. */
@@ -827,9 +835,10 @@ export interface ModelProxy {
    *  it is never the turn's answer request (a content-filter stop on it never halts the turn) and never watched. It opens
    *  the model routes only. */
   sideKey(label: string): string;
-  /** A process of the session's (the harness the host started): with `peers`, a request under the session's key is admitted
-   *  only from it or a descendant. Pinned by its start time when called, so a later process that takes its pid is not it.
-   *  Call it as soon as the process is spawned, before it can connect: a check waits for every pin asked before it. */
+  /** A process of the session's that calls the provider (the harness process the host started): with `peers`, a request
+   *  under the session's key is admitted only from such processes, never from their children. Pinned by its start time
+   *  when called, so a later process that takes its pid is not it. Call it as soon as the process is spawned, before it can
+   *  connect: a check waits for every pin asked before it. */
   admitProcess(pid: number): void;
   /** The harness opened its next turn: once the proxy has told it a turn's answer stopped (onCut, onFiltered), it refuses
    *  the session's answer requests, unsent and unbooked, until this is called. */
@@ -1301,24 +1310,41 @@ export async function startModelProxy(options: ModelProxyOptions, key: string): 
   };
 
   /** With `peers`: the session's processes (admitProcess), each pinned once read, and the connections already checked. */
-  const peerCheck = options.peers === true && (await peerCheckable());
+  const peerCheck = options.peers !== undefined && (await peerCheckable());
   const pins: Promise<ProcessPin | undefined>[] = [];
-  const checked = new WeakMap<Socket, Promise<PeerVerdict>>();
+  sessionPins.add(pins);
+  const checked = new WeakMap<Socket, Promise<boolean>>();
+  const accepted = new WeakMap<Socket, string | undefined>();
   const uid = process.getuid?.() ?? -1;
-  /** Whether the client of `req` is one of the session's processes: checked once per connection. */
-  const fromSession = async (req: IncomingMessage): Promise<PeerVerdict> => {
-    if (!peerCheck) return { ok: true, by: "lineage" };
+  /** Whether the client of `req` may send the session's key: checked, and a refusal logged, once per connection. Under
+   *  `log` a connection the check would refuse is admitted. */
+  const fromSession = async (req: IncomingMessage): Promise<boolean> => {
+    if (!peerCheck || !options.peers) return true;
+    const { mode, session } = options.peers;
     const socket = req.socket;
-    let verdict = checked.get(socket);
-    if (!verdict) {
-      verdict = (async () => {
-        const roots = (await Promise.all(pins)).filter((pin): pin is ProcessPin => pin !== undefined);
-        if (socket.localPort === undefined || socket.remotePort === undefined || !socket.localAddress || !socket.remoteAddress) return { ok: false, why: "the connection has no ends" } as const;
-        return peerOf({ address: socket.localAddress, port: socket.localPort }, { address: socket.remoteAddress, port: socket.remotePort }, roots, uid);
-      })().catch((error: unknown) => ({ ok: false, why: `the check failed: ${String((error as Error)?.message ?? error).slice(0, 120)}` }) as const);
-      checked.set(socket, verdict);
+    let admitted = checked.get(socket);
+    if (!admitted) {
+      admitted = (async () => {
+        const own = (await Promise.all(pins)).filter((pin): pin is ProcessPin => pin !== undefined);
+        const known = (await Promise.all([...sessionPins].flat())).filter((pin): pin is ProcessPin => pin !== undefined);
+        const verdict: PeerVerdict = socket.localPort === undefined || socket.remotePort === undefined || !socket.localAddress || !socket.remoteAddress
+          ? { ok: false, step: "inode-not-found", holders: [], unknown: [] }
+          : await peerOf({ socket: accepted.get(socket), proxy: { address: socket.localAddress, port: socket.localPort }, client: { address: socket.remoteAddress, port: socket.remotePort } }, own, known, uid)
+            .catch((): PeerVerdict => ({ ok: false, step: "inode-not-found", holders: [], unknown: [] }));
+        if (verdict.ok) return true;
+        // One line per connection: the session, the step that refused it, and what /proc said. No key, no header, no body.
+        say(`model proxy (${policy.id}): ${mode === "enforce" ? "refused" : "would refuse"} the session's key from a process that is not the session's (${verdict.step})`, {
+          event: "model_proxy.peer", verdict: mode === "enforce" ? "refused" : "would_refuse", reason: verdict.step,
+          ...(session !== undefined ? { session } : {}),
+          ...(verdict.inode !== undefined ? { inode: verdict.inode } : {}), ...(verdict.uid !== undefined ? { uid: verdict.uid } : {}),
+          holders: verdict.holders.map((pin) => ({ pid: pin.pid, start: pin.start })),
+          ...(verdict.unknown.length > 0 ? { unknown: verdict.unknown.map((pin) => ({ pid: pin.pid, start: pin.start })) } : {}),
+        });
+        return mode !== "enforce";
+      })();
+      checked.set(socket, admitted);
     }
-    return verdict;
+    return admitted;
   };
 
   /** The host's log, which must never break a request (a throw from it is dropped). */
@@ -1381,10 +1407,7 @@ export async function startModelProxy(options: ModelProxyOptions, key: string): 
       }
       const sent = policy.keyOf(req.headers);
       if (!sameKey(sent, key) && sideOf(sent) === undefined) return refuse(res, 401, "this session's key is required", req);
-      if (sameKey(sent, key)) {
-        const peer = await fromSession(req);
-        if (!peer.ok) return refuse(res, 403, `the session's key is admitted only from the session's processes (${peer.why})`, req);
-      }
+      if (sameKey(sent, key) && !(await fromSession(req))) return refuse(res, 403, NOT_THE_SESSION, req);
       res.writeHead(route.local, { "content-type": "application/json", "content-length": String(Buffer.byteLength(route.localJson)) });
       return res.end(route.localJson);
     }
@@ -1394,10 +1417,7 @@ export async function startModelProxy(options: ModelProxyOptions, key: string): 
     if (host === undefined && !sameKey(sentKey, key)) return refuse(res, 401, "this session's key is required", req);
     // The session's key, from a process of the session's: another process of the same user can read it in the harness's
     // environment, so the key alone is not the session.
-    if (host === undefined) {
-      const peer = await fromSession(req);
-      if (!peer.ok) return refuse(res, 403, `the session's key is admitted only from the session's processes (${peer.why})`, req);
-    }
+    if (host === undefined && !(await fromSession(req))) return refuse(res, 403, NOT_THE_SESSION, req);
     // The conversation its client names for it, told to the host with its admission; no header sent on carries it.
     const conversation = conversationLabel(req.headers[CONVERSATION_HEADER]);
     const chunks: Buffer[] = [];
@@ -2218,13 +2238,16 @@ export async function startModelProxy(options: ModelProxyOptions, key: string): 
   };
 
   const server = createServer((req, res) => { void serve(req, res).catch(() => { if (!res.headersSent) refuse(res, 500, "the proxy failed", req); else res.destroy(); }); });
+  // Each connection's own socket, read as it is accepted: a later read by its fd could meet another connection that took
+  // the closed fd's number and the same ends.
+  if (peerCheck) server.on("connection", (socket: Socket) => accepted.set(socket, socketInodeNow(socket)));
   await new Promise<void>((resolve, reject) => {
     server.once("error", reject);
     server.listen(0, "127.0.0.1", () => resolve());
   });
   const address = server.address();
   if (!address || typeof address === "string") throw new Error("agentrun-kernel: the model proxy has no port");
-  if (options.peers === true && !peerCheck) say(`model proxy (${policy.id}): this host has no /proc to read a caller from; the session's key alone admits`);
+  if (options.peers !== undefined && !peerCheck) say(`model proxy (${policy.id}): this host has no /proc to read a caller from; the session's key alone admits`);
   return {
     url: `http://127.0.0.1:${address.port}`,
     key,
@@ -2242,6 +2265,7 @@ export async function startModelProxy(options: ModelProxyOptions, key: string): 
     },
     close: async () => {
       closing = true;
+      sessionPins.delete(pins);
       for (const c of inflight) if (!draining.has(c)) c.abort();
       // An answer the provider stopped on its content filter is read on to its end and booked first, for FILTERED_DRAIN_MS.
       if (draining.size) {

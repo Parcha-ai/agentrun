@@ -5,6 +5,8 @@ export { O200K_SHA256, O200K_VOCABULARY, o200kModel, o200kTokens } from "./o200k
 export { CONVERSATION_HEADER, conversationLabel, COUNT_TIMEOUT_MS, countedInputOf, CredentialUnavailable, localInputOf, hostHeaderProblems, lastObjectOf, KEEPALIVE_MS, LOCAL_MODEL_STALL_MS, MODEL_REFUSED, MODEL_STALL_MS, MODEL_STALLED, modelRefusalOf, modelRefusedWords, NATIVE_SEARCH_USD, ProxyRefusal, ROUTE_ORIGIN, sameKey, stalledWords, startModelProxy, statesUsageCost, streamErrorOf, usageCostOf } from "./proxy.js";
 export { OPENROUTER_APP, OPENROUTER_ATTRIBUTION_ENV, onOpenRouter, openRouterApp, openRouterAttribution } from "./openrouter-attribution.js";
 export type { InputCounter, ModelProxy, ModelProxyHooks, ModelProxyOptions, ModelUsageReport, ProviderHeard, ProviderPolicy, ProxyRequest, ProxyRequestContext, ProxyRoute, ProxyUsage, ReasoningSeen, StreamError } from "./proxy.js";
+export { PEER_CHECK_ENV, peerModeOf } from "./peer.js";
+export type { PeerMode } from "./peer.js";
 export { processAlive } from "./alive.js";
 export { serialWriter } from "./serial.js";
 export { PARENT_WATCH_SHIM, parentWatched, parentWatchHere, SETPRIV } from "./parent-death.js";
