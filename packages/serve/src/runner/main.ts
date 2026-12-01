@@ -36,7 +36,7 @@ import { errLine, flushLines, LINES_FLUSH_MS, outLine } from "../line-out.js";
 import { captureCrash } from "../sentry.js";
 import { durationMs, logLine, runLine } from "../print.js";
 import { bootSealKey } from "../seal-key.js";
-import { handedSecret, secret, withSecrets } from "../secrets.js";
+import { handedSecret, secret, shortSecretNames, shortSecretRefusal, withSecrets } from "../secrets.js";
 import { migrationsIn, openStore, RunnerBelowFloor, SchemaVersionUnknown, type Store, StoreAwaitsServer, storePlace, storeTarget } from "../store/index.js";
 import { SCHEMA_VERSION } from "../store/schema.js";
 import { SEAL_KEY_ENV, sealKeyIn } from "../tool-keys.js";
@@ -77,6 +77,7 @@ import { cgroupFields, cgroupReport } from "./cgroup-report.js";
 import { type ContainerMemory, containerMemory, memoryGate, startMemoryEnder } from "./memory-pressure.js";
 import { reseededLaunchOf, roundWaitMsOf, runnerShown } from "./learning-reseed.js";
 import type { ServesOthersFacts } from "../serves-others.js";
+import { servesOthersRefusal } from "../serves-others-refusal.js";
 import { listedHarnesses } from "../harness-allow.js";
 import { serveVersion } from "../otel/tracer.js";
 
@@ -88,6 +89,14 @@ const SUPERVISOR_ROLE_ENV = "AGENTRUN_SUPERVISOR_ROLE";
  *  URL), and its position: apart from the server, with no answer from it, the store URL it holds (this process's secret)
  *  and its supervisor role. Told nothing of whom its server serves, it counts as serving others whatever `env` says. */
 export const runnerFacts = (env: NodeJS.ProcessEnv): ServesOthersFacts => ({ env, storeUrl: secret(STORE_URL_ENV), supervisorRole: env[SUPERVISOR_ROLE_ENV], runner: { placement: "separate" } });
+
+/** Why a runner in a process of its own counts its server as serving others, by the shared rule (serves-others.ts, as
+ *  serves-others-refusal.ts words it): `facts` are what it knows of its server (runnerFacts). Apart from its server, it
+ *  serves others unless an answer from its server proves the server serves its owner alone, the same as a runner told
+ *  nothing (KNOWS_NOTHING); its environment alone never proves it. Undefined only when the facts prove it. */
+export async function runnerServesOthers(facts: ServesOthersFacts): Promise<string | undefined> {
+  return (await servesOthersRefusal(() => facts))?.why;
+}
 
 export { RUNNER_RENEW_EVERY_MS } from "./runner.js";
 
@@ -118,6 +127,10 @@ export interface RunnerProcessOptions {
   /** Run the computer janitor (workspace/computer-janitor.ts) over the computers createLoop composed: at the start, then
    *  on its interval. Only the runner subcommand asks for it; a test that does not ask runs none. */
   janitor?: boolean;
+  /** Refuse to start, before it claims, while it holds a secret shorter than 8 characters and it counts its server as
+   *  serving others (runnerServesOthers, secrets.ts shortSecretRefusal). Only the runner subcommand asks: a runner beside
+   *  its server is checked by the server's start. */
+  shortSecrets?: boolean;
   onEvent?: (event: RunnerEvent) => void;
   /** For tests: the clock the heartbeat is written by. Default Date.now. */
   now?: () => number;
@@ -346,6 +359,14 @@ export async function startRunnerProcess(options: RunnerProcessOptions): Promise
     // (another machine's key on a shared Postgres, a lost key file) is refused in the server's words; a runner never makes
     // or records a key.
     seal = await bootSealKey(store, options.dataDir, { given: handedSecret(SEAL_KEY_ENV) ?? env[SEAL_KEY_ENV], role: "runner" });
+    // A secret its redactor cuts from nothing, on a runner that counts its server as serving others (runnerServesOthers):
+    // refused before its presence, its relay or a claim, in words naming the variable, never its value.
+    if (options.shortSecrets) {
+      const short = shortSecretNames(env);
+      const why = short.length === 0 ? undefined : await runnerServesOthers(runnerFacts(env));
+      const refused = why === undefined ? undefined : shortSecretRefusal(short, [`counts its server as serving others (${why})`], "this runner");
+      if (refused) throw new RunnerRefused(refused);
+    }
     const name = options.name ?? runnerName();
     // One incarnation for this process: its word in the store that it is there (presence.ts) and its relay's minted
     // tokens and proofs name the same one, so the server's "restarted since" and the runner's row speak of one process.
@@ -805,6 +826,8 @@ export async function runnerMain(argv: readonly string[], given: NodeJS.ProcessE
       processMib: RUN_PROCESS_MIB,
       // The runner subcommand ends what a crashed runner of this server left (never under --faux).
       janitor: true,
+      // And refuses a secret too short to cut while it counts its server as serving others (runnerServesOthers).
+      shortSecrets: true,
       onEvent: (event) => {
         // Off the event loop when stdout or stderr is a file (line-out.ts): a disk that stalls never holds its renews.
         // Each a log record too (line-out.ts): an error at `error`, a refusal and a lost claim at `warn`.

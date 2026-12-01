@@ -185,7 +185,7 @@ import { type HostRead, hostAddressesOnce, noHostAddresses, retryHostAddresses, 
 import { DOCUMENTS_ENV } from "./pdf-pages.js";
 import { type Blocker, blockersOf, deniedComputer, issueOf, NOT_SET_UP, type RevisionShape } from "./runnable.js";
 import { computerDeniedWords, learningOffWords } from "./refusal-words.js";
-import { hostSecrets, SECRET_NAMES, secret, shortSecretNames, type StoredKeys, withSecrets } from "./secrets.js";
+import { addressSaid, hostSecrets, SECRET_NAMES, secret, shortSecretNames, shortSecretRefusal, type StoredKeys, withSecrets } from "./secrets.js";
 import { isSecretWriteOperation, type SecretRequest, secretPageFor, secretRefusalWords, secretsWritableFields, secretWriteRefusal, secretWriterFacts, writesSecretFor, writesSecretsAllowed } from "./secret-writes.js";
 import { ChatGPTPlan, planOf, PlanSignInRefused, RENEWAL_DRAIN_MS, SIGN_OUT_UNCONFIRMED, stopRenewals, withPlan } from "./chatgpt-plan.js";
 import { modelGatewayRoute, readSavedGateway, type SavedGateway, withSavedGateway } from "./model-gateway.js";
@@ -1471,7 +1471,7 @@ export function whyNotOwnersServer(options: Pick<ServeOptions, "host" | "publicU
   const tokens = (options.token === undefined ? 0 : 1) + (options.tokens?.length ?? 0);
   return [
     ...(loopback(host) ? [] : [`listens on ${host}, past loopback`]),
-    ...(options.publicUrl ? [`has a public address (${options.publicUrl})`] : []),
+    ...(options.publicUrl ? [`has a public address (${addressSaid(options.publicUrl)})`] : []),
     ...(options.apiOnly ? ["has no owner (the API-only profile), so anyone with its token starts runs"] : []),
     ...(tokens > 1 ? [`takes ${tokens} API tokens (AGENTRUN_TOKEN and AGENTRUN_TOKENS together), so more than one person starts runs`] : []),
     ...(keys > 0 ? [`has ${keys === 1 ? "an API key" : `${keys} API keys`} made for apps (Settings → AgentRun API keys), so more than one caller reaches it`] : []),
@@ -1489,18 +1489,6 @@ export function harnessSignInRefusal(options: Pick<ServeOptions, "host" | "publi
 
 /** Why a key made for an app is refused while a launcher secret is short (shortSecretRefusal), in the reasons' words. */
 export const API_KEY_MAKES_A_CALLER = "would make an API key for an app, so more than one caller would reach it";
-
-/** Why a server that more than one caller reaches (`reaches`: whyNotOwnersServer's reasons) does not start while it holds
- *  a launcher secret shorter than 8 characters (`short`: secrets.ts shortSecretNames), in words naming each variable and
- *  never its value; undefined when it starts. Its redactor cuts no value that short (it would match too much text by
- *  chance), so such a secret would go uncut from its runs' model requests, files and records. One owner's own server on
- *  their own machine starts as before; its runner refuses a claim only when every secret it holds is that short
- *  (runner/redact.ts mustSeed). */
-export function shortSecretRefusal(short: readonly string[], reaches: readonly string[]): string | undefined {
-  if (short.length === 0 || reaches.length === 0) return undefined;
-  const one = short.length === 1;
-  return `${short.join(", ")} ${one ? "is" : "are"} shorter than 8 characters, and this server ${reaches.join("; ")}: its redactor cuts no secret that short from what its runs send and write. Give ${one ? "it" : "each"} in full, or unset ${one ? "it" : "them"}.`;
-}
 
 // A data directory an earlier version wrote (old agent homes, an old runs/ layout, or an earlier store version) is refused
 // by the store itself when it opens (StoreFromEarlierVersion), in words, to start fresh: no pre-open scan, no migration.
