@@ -45,7 +45,7 @@ import { GATEWAY_KEY_ENV } from "../model.js";
 import { SAVED_GATEWAY_ENV, savedGatewayIn } from "../model-gateway.js";
 import { type PaidBooking, withinCarried } from "../paid-calls.js";
 import { type RunnerLedger, runnerLedger } from "./runner-ledger.js";
-import { heldMcpGate } from "./held-mcp-gate.js";
+import { type HeldCallCheck, heldMcpGate } from "./held-mcp-gate.js";
 import type { ComputeLedger } from "../compute-cost.js";
 import type { Refusal } from "@parcha/agentrun-kernel";
 import { sealHandedLaunch } from "../store/seal.js";
@@ -98,6 +98,7 @@ import { holdsEnv, noteHold } from "../web-holds.js";
 import { launchOnItsDisk, readLaunchBody, type RunLaunch } from "../run-launch.js";
 import { routedSubagentTiers, SUBAGENT_TOOL } from "./subagent.js";
 import type { AlsoRow, JournalReads, Store } from "../store/store.js";
+import type { MonidPinBody } from "../store/index.js";
 import type { Tier } from "../model.js";
 import { sourceSyncOf } from "../source-sync/types.js";
 import { sourceAuxiliaryAdmitter } from "../source-sync/auxiliary.js";
@@ -788,6 +789,10 @@ export function heldFor(deps: AdapterSpecDeps & { readonly sealKey: Buffer }, re
   const atEnd = atRunEnd(log);
   /** The claim's monid calls (monid-run.ts monidCaller), made at the first the run's process asks for. */
   let monid: Promise<MonidCall | undefined> | undefined;
+  /** The claim's revision's monid pin, read once. */
+  let monidPin: Promise<MonidPinBody | undefined> | undefined;
+  /** The run's tool settings over its monid calls, as the runner holds them (held-mcp-gate.ts). */
+  let monidGate: HeldCallCheck | undefined;
   const held: Held = {
     projectCheckpoint: (...args: [AbortSignal?]) => {
       if (args.length > 1 || args[0] !== undefined && !(args[0] instanceof AbortSignal)) throw new ClaimRefused("A project checkpoint accepts only its cancellation signal.");
@@ -925,10 +930,17 @@ export function heldFor(deps: AdapterSpecDeps & { readonly sealKey: Buffer }, re
       // process names an endpoint and its input, and nothing else it says is trusted. No key crosses: only the answer,
       // cut by the runner's redactor. A held run its model kept from running calls no tool.
       if (modelRefused) throw refusedSpend();
-      const call = await (monid ??= (async () => monidCaller((await store.agents.revision(run.revisionId))?.monidPin ?? undefined, claimed, claim.runId, () => launch.maxCostUsd !== undefined, deps.evalFakes?.(run.agentId)?.monid))());
+      const pinOf = () => (monidPin ??= store.agents.revision(run.revisionId).then((read) => read?.monidPin ?? undefined));
+      const call = await (monid ??= (async () => monidCaller(await pinOf(), claimed, claim.runId, () => launch.maxCostUsd !== undefined, deps.evalFakes?.(run.agentId)?.monid))());
       if (!call) throw new ClaimRefused("this run's revision grants no monid endpoint");
       const ask = isObject(context) ? context : {};
-      const answer = await call(String(name), dataOnly(input), { ...(ask.signal instanceof AbortSignal ? { signal: ask.signal } : {}), ...(typeof ask.callId === "string" ? { callId: ask.callId } : {}) });
+      // Held to the run's tool settings here, as each MCP call is (held-mcp-gate.ts): a deny refuses it unsent, and an
+      // ask needs a person's approval of that very call, spent only as the call leaves.
+      // An endpoint the pin does not hold is refused by the call itself, in its own words.
+      const pinned = Object.hasOwn((await pinOf()) ?? {}, String(name));
+      const checked = !pinned ? {} : await (monidGate ??= heldMcpGate({ store, claim, revision, effectOf: () => undefined, argumentsOf: () => undefined, log }))({ catalog: String(name), args: dataOnly(input) ?? {}, ...(typeof ask.callId === "string" ? { callId: ask.callId } : {}) });
+      if ("refused" in checked) return { json: JSON.stringify({ error: cut(checked.refused) }) };
+      const answer = await call(String(name), dataOnly(input), { ...(ask.signal instanceof AbortSignal ? { signal: ask.signal } : {}), ...(typeof ask.callId === "string" ? { callId: ask.callId } : {}), ...(checked.spend ? { sending: checked.spend } : {}) });
       // As JSON text, in pieces when it is long: a paid answer bigger than one channel message still reaches the run, which
       // files it whole (monid.ts monidText). The text is let go once its last piece is read.
       let text: string | undefined = JSON.stringify(cutDeep(dataOnly(answer), cut));
