@@ -1271,9 +1271,10 @@ function unitAt(text: string, at: number, to: number, level: 0 | 1): { char: str
  *  u8'x', #13'...') opens a string all the same. At level 0, with `written`, the span of each value written in quotes is added
  *  to it (the again join reads it one level down). With `main`, the text is read as main read it (at 712b392): every
  *  apostrophe opens a string, closed by the next one only, and no operator `joins`. Returns how main's reading reads it
- *  otherwise (OPERATES, PAIRS; 0 with `main`). Each character is read at most three times (at level 0, at level 1, and
- *  in the whitespace after a string looking for a ":"). */
-function partsOf(text: string, from: number, to: number, level: 0 | 1, out: Part[], kind: JoinKind = "nested", written?: Span[], main = false): number {
+ *  otherwise (OPERATES, PAIRS; 0 with `main`). `boundaries` marks controls a caller put between pieces: they are read
+ *  as no character only there, so a NUL the text brought keeps its own reading. Each character is read at most three
+ *  times (at level 0, at level 1, and in the whitespace after a string looking for a ":"). */
+function partsOf(text: string, from: number, to: number, level: 0 | 1, out: Part[], kind: JoinKind = "nested", written?: Span[], main = false, boundaries?: ReadonlySet<number>): number {
   let bare = -1;
   // How main's reading would read this text otherwise (OPERATES, PAIRS).
   let differs = 0;
@@ -1299,6 +1300,10 @@ function partsOf(text: string, from: number, to: number, level: 0 | 1, out: Part
     bare = -1;
   };
   for (let at = from; at < to; ) {
+    if (boundaries?.has(at)) {
+      at++;
+      continue;
+    }
     const { char, end } = unitAt(text, at, to, level);
     const code = char.charCodeAt(0);
     let quote = char === '"';
@@ -1342,28 +1347,48 @@ function partsOf(text: string, from: number, to: number, level: 0 | 1, out: Part
     // A string at level 0, where each unit is the character itself: read to its closing quote as the loop below does.
     if (level === 0 && char === '"') {
       while (close < to) {
+        if (boundaries?.has(close)) {
+          scanned.chars++;
+          close++;
+          continue;
+        }
         const unit = text.charCodeAt(close);
         scanned.chars++;
         if (unit === 0x22) break;
         if (unit === 0x5c && close + 1 < to) {
           scanned.chars++;
-          close += 2;
+          let after = close + 2;
+          while (boundaries?.has(after)) {
+            scanned.chars++;
+            after++;
+          }
+          close = after;
         } else close++;
       }
     } else while (close < to) {
+      if (boundaries?.has(close)) {
+        close++;
+        continue;
+      }
       const inner = unitAt(text, close, to, level);
       if (inner.char === char) break;
       if (char === "'" && !main && (inner.char === "\n" || inner.char === "\r")) {
         differs |= PAIRS;
         break;
       }
-      close = inner.char === "\\" && inner.end < to ? unitAt(text, inner.end, to, level).end : inner.end;
+      let after = inner.end;
+      while (boundaries?.has(after)) after++;
+      close = inner.char === "\\" && after < to ? unitAt(text, after, to, level).end : inner.end;
     }
     const after = close < to ? unitAt(text, close, to, level).end : to;
     // A name, when the next character past whitespace is a ":".
     let ahead = after;
     let next = "";
     while (ahead < to) {
+      if (boundaries?.has(ahead)) {
+        ahead++;
+        continue;
+      }
       const unit = unitAt(text, ahead, to, level);
       if (!isSpace(unit.char.charCodeAt(0))) {
         next = unit.char;
@@ -1377,7 +1402,7 @@ function partsOf(text: string, from: number, to: number, level: 0 | 1, out: Part
       differs |= OPERATES;
     }
     if (next === ":") out.push({ from: end, to: close, name: true });
-    else if (level === 0 && kind === "nested") differs |= partsOf(text, end, close, 1, out, kind, undefined, main);
+    else if (level === 0 && kind === "nested") differs |= partsOf(text, end, close, 1, out, kind, undefined, main, boundaries);
     else {
       out.push({ from: end, to: close, name: false });
       if (level === 0 && char === '"') written?.push([end, close]);
@@ -1399,15 +1424,15 @@ function partsOf(text: string, from: number, to: number, level: 0 | 1, out: Part
  *  string is covered there too. The cuts' cursor only goes forward within a pass: each cut is passed once a pass. A
  *  join is the same for every view that reads it: holds builds each kind once per text. With `main`, its parts are read
  *  as main's reading reads them (partsOf); its `differs`, how main's reading reads the text otherwise. */
-function joinOf(text: string, kind: Exclude<JoinKind, "both">, cuts?: readonly Span[], main = false, propertyNamesOnly = false): Join {
+function joinOf(text: string, kind: Exclude<JoinKind, "both">, cuts?: readonly Span[], main = false, propertyNamesOnly = false, boundaries?: ReadonlySet<number>): Join {
   const parts: Part[] = [];
   let differs: number;
   if (kind === "again") {
     // The quoted join's values written in quotes, each read one level down, in the text's order.
     const written: Span[] = [];
-    differs = partsOf(text, 0, text.length, 0, [], "quoted", written, main);
-    for (const [start, end] of written) differs |= partsOf(text, start, end, 1, parts, "quoted", undefined, main);
-  } else differs = partsOf(text, 0, text.length, 0, parts, kind, undefined, main);
+    differs = partsOf(text, 0, text.length, 0, [], "quoted", written, main, boundaries);
+    for (const [start, end] of written) differs |= partsOf(text, start, end, 1, parts, "quoted", undefined, main, boundaries);
+  } else differs = partsOf(text, 0, text.length, 0, parts, kind, undefined, main, boundaries);
   const pieces: string[] = [];
   const moved: Span[] = [];
   let length = 0;
@@ -1923,16 +1948,16 @@ const STARTS: Readonly<Record<Exclude<JoinKind, "both">, readonly string[]>> = {
  *  main's reading reads them otherwise (partsOf's OPERATES, PAIRS). With `again`, each value written in quotes is read
  *  one level down, as joinOf's again join reads it, and each other part of the quoted join as it stands, where the
  *  again join reads none: a stretch that leaves a value written in quotes counts what follows as the quoted join does. */
-function partsFor(text: string, kind: Exclude<JoinKind, "both">, main = false): { parts: Part[]; differs: number } {
+function partsFor(text: string, kind: Exclude<JoinKind, "both">, main = false, boundaries?: ReadonlySet<number>): { parts: Part[]; differs: number } {
   const parts: Part[] = [];
-  if (kind !== "again") return { parts, differs: partsOf(text, 0, text.length, 0, parts, kind, undefined, main) };
+  if (kind !== "again") return { parts, differs: partsOf(text, 0, text.length, 0, parts, kind, undefined, main, boundaries) };
   const outer: Part[] = [];
   const written: Span[] = [];
-  let differs = partsOf(text, 0, text.length, 0, outer, "quoted", written, main);
+  let differs = partsOf(text, 0, text.length, 0, outer, "quoted", written, main, boundaries);
   let next = 0;
   for (const part of outer) {
     if (written[next]?.[0] === part.from && written[next]?.[1] === part.to) {
-      differs |= partsOf(text, part.from, part.to, 1, parts, "quoted", undefined, main);
+      differs |= partsOf(text, part.from, part.to, 1, parts, "quoted", undefined, main, boundaries);
       next++;
     } else parts.push(part);
   }
@@ -2474,9 +2499,10 @@ function holdsIn(view: string, covered: readonly Span[] | undefined, needles: re
  *  JSON text (joinOf; a "+" after its head or a quote of its own in it too), or split there at its own "," or ":"
  *  (`joined`). With `cuts`, a value whose every character the view read comes from inside the cuts is not held: it is
  *  cut in place. `propertyNamesOnly` reads the property-name pass of each join. A U+FFFF in `text` is nothing to the
- *  views (SEPARATOR); with `separated`, each one is the caller's
- *  mark and separates there in every view. */
-export function holds(text: string, needles: Needles, { fold = true, cuts, separated = false, propertyNamesOnly = false }: { fold?: boolean; cuts?: readonly Span[]; separated?: boolean; propertyNamesOnly?: boolean } = {}): boolean {
+ *  views (SEPARATOR); with `separated`, each one is the caller's mark and separates there in every view. `boundaries`
+ *  marks controls a caller put between pieces: the joins read those as no character without dropping a control the text
+ *  brought. */
+export function holds(text: string, needles: Needles, { fold = true, cuts, separated = false, propertyNamesOnly = false, boundaries }: { fold?: boolean; cuts?: readonly Span[]; separated?: boolean; propertyNamesOnly?: boolean; boundaries?: ReadonlySet<number> } = {}): boolean {
   const folds = fold ? needles.folds : [];
   if (!needles.plain.length && !needles.hexes.length && !folds.length) return false;
   const has = familiesOf(text, needles);
@@ -2494,7 +2520,7 @@ export function holds(text: string, needles: Needles, { fold = true, cuts, separ
   const joinFor = (kind: JoinKind, main = false): Join => {
     const key = main ? `${kind} main` : kind;
     let join = joins.get(key);
-    if (!join) joins.set(key, (join = kind === "both" ? bothOf(joinFor("quoted", main), joinFor("again", main)) : joinOf(joinText(), kind, cuts, main, propertyNamesOnly)));
+    if (!join) joins.set(key, (join = kind === "both" ? bothOf(joinFor("quoted", main), joinFor("again", main)) : joinOf(joinText(), kind, cuts, main, propertyNamesOnly, boundaries)));
     return join;
   };
   // Whether a view's text is read before the view (textOf): until one does not settle it (a terminal control, a value a

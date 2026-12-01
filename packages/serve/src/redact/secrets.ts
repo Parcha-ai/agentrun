@@ -65,10 +65,11 @@ export function cutSecrets(text: string, values: readonly string[], max = PRINT_
 /** Whether `text` holds one of `values` in a form valueMatcher finds, a character of which no cut covers: what
  *  a reader that cut `text` there would still show of it. The cuts are `cuts` (merged spans of `text`, in order: where a
  *  reader that cut it in pieces cut each), or else those redactSecrets makes of `text` whole (its values' forms, hexes
- *  and folded identifiers, and the secret shapes, found as they stand). */
-export function valueLeft(text: string, values: readonly string[], cuts?: readonly Span[]): boolean {
+ *  and folded identifiers, and the secret shapes, found as they stand). `boundaries` marks controls a caller inserted
+ *  between pieces: every matcher view drops those without dropping a control the text brought. */
+export function valueLeft(text: string, values: readonly string[], cuts?: readonly Span[], boundaries?: ReadonlySet<number>): boolean {
   const needles = derivedOf(values);
-  return holds(text, needles, { cuts: cuts ?? cutSpans(text, needles, SECRET_SHAPES) });
+  return holds(text, needles, { cuts: cuts ?? cutSpans(text, needles, SECRET_SHAPES), boundaries });
 }
 
 /** Whether any of `values` holds a hex identifier the matcher finds folded (its separators "-", "_", ":" and "."
