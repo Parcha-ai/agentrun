@@ -1393,6 +1393,9 @@ export function harnessSignInRefusal(options: Pick<ServeOptions, "host" | "publi
   return why.length ? `${HARNESS_SIGN_IN_NOT_LOCAL}: --harness-sign-in runs a recipe on its owner's own sign-in on one owner's own machine alone, and this server ${why.join("; ")}. Start it without --harness-sign-in: its plan-billed recipes run on keys.` : undefined;
 }
 
+/** Why a key made for an app is refused while a launcher secret is short (shortSecretRefusal), in the reasons' words. */
+export const API_KEY_MAKES_A_CALLER = "would make an API key for an app, so more than one caller would reach it";
+
 /** Why a server that more than one caller reaches (`reaches`: whyNotOwnersServer's reasons) does not start while it holds
  *  a launcher secret shorter than 8 characters (`short`: secrets.ts shortSecretNames), in words naming each variable and
  *  never its value; undefined when it starts. Its redactor cuts no value that short (it would match too much text by
@@ -1829,6 +1832,10 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
   });
   stops.push(() => apiKeys.close());
   await apiKeys.load();
+  // Each live key is one more caller (whyNotOwnersServer's `keys`): one owner's server on loopback with a key made for an
+  // app holds no secret its redactor cuts from nothing either (shortSecretRefusal, checked first above without keys).
+  const keysShortRefused = shortSecretRefusal(shortSecretNames(), whyNotOwnersServer(options, data, options.apiOnly === true || options.harnessSignIn === true ? 0 : apiKeys.count));
+  if (keysShortRefused) throw new Error(keysShortRefused);
   // A key is one more caller that starts runs, as a second token is: counted each time the login's refusal is asked,
   // since keys are made and revoked while the server runs, and the login's turn-on takes the keys' turn (oneOwnerDeps).
   const oneOwner = oneOwnerDeps({ apiOnly: options.apiOnly === true, tokens: tokens.length, keysDormant: options.harnessSignIn === true }, apiKeys);
@@ -1837,7 +1844,7 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
    *  login kept while its folders are refused (the view's `refused`) counts as on: a mended folder brings it back with
    *  no turn-on, so a key made meanwhile would open the person's plan to an app. Its turn-off removes it, and a key then. */
   const apiKeysRefused = async (): Promise<string | undefined> =>
-    options.harnessSignIn ? HARNESS_SIGN_IN_REFUSES_API_KEYS : (await claudeLoginSetting(store.settings)) ? LOGIN_REFUSES_API_KEYS : undefined;
+    options.harnessSignIn ? HARNESS_SIGN_IN_REFUSES_API_KEYS : (await claudeLoginSetting(store.settings)) ? LOGIN_REFUSES_API_KEYS : shortSecretRefusal(shortSecretNames(), [API_KEY_MAKES_A_CALLER]);
   // Making a key, revoking one and turning the login on each take a turn (ApiKeys.inTurn; the login's is taken in
   // turnOnClaudeLogin, through oneOwnerDeps' `turn`), one at a time: each decides by what the others left once their writes
   // landed or were undone, never by a key taken out for a removal that then fails.
