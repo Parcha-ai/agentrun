@@ -172,6 +172,27 @@ test("the agent's next run attaches the same computer under its claim, and says 
   await second.release();
 });
 
+test("a vendor whose list ignores the owner filter: the agent's claim never attaches another agent's computer, nor another server's agent's of the same id, and makes its own", async () => {
+  const { store, computers, calls, claim, provider } = await setup();
+  const server = await serverIdOf(store);
+  const other = "ba9876543210";
+  computers.set("c-a", { id: "c-a", name: "computer-c-a", labels: { ...ownerLabels({ agent: "agent-0", server }) }, state: "stopped", owned: true });
+  computers.set("c-b", { id: "c-b", name: "computer-c-b", labels: { ...ownerLabels({ agent: "agent-1", server: other }) }, state: "stopped", owned: true });
+  computers.set("c-x", { id: "c-x", name: "computer-c-x", labels: { "agentrun.run": "run-0", "agentrun.epoch": "1", "agentrun.server": server }, state: "running" });
+  const ignoring = { ...provider, list: async () => provider.list({}) };
+  const first = await claim("run-1", 1, { providers: { orgo: () => ignoring } });
+  assert.deepEqual(calls.filter(([verb]) => verb === "attach"), [], "no other owner's computer is attached");
+  assert.equal(calls.filter(([verb]) => verb === "create").length, 1, "the agent's own is made");
+  const record = await agentComputerOf(store, "agent-1");
+  assert.ok(!["c-a", "c-b", "c-x"].includes(record.id), `the record names the one made: ${record.id}`);
+  await first.release();
+  assert.deepEqual(["c-a", "c-b", "c-x"].map((id) => computers.get(id)?.state), ["stopped", "stopped", "running"], "the others are left as they were");
+  // Its next run attaches its own, through the same list.
+  const second = await claim("run-2", 1, { providers: { orgo: () => ignoring } });
+  assert.deepEqual(calls.filter(([verb]) => verb === "attach").map(([, id]) => id), [record.id]);
+  await second.release();
+});
+
 test("the agent's own computer is not kept by a run's park (computer-kept.ts): its park detaches it as the run's end does, with no kept row", async () => {
   const { store, computers, calls, claim } = await setup();
   const first = await claim("run-1", 2);

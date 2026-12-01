@@ -47,8 +47,8 @@
 // id and the agent's), found again by its owner at each later claim and attached under the new claim, and detached, not
 // deleted, at the run's end. A run that finds it held by another run still going is refused, naming that run.
 import { randomUUID } from "node:crypto";
-import type { BrowserComputerProvider, BrowserSpec, ComputerClient, ComputerConnection, ComputerError, ComputerOwner, ComputerProvider, ComputerRef, ComputerSpec, DaemonMethod, DaemonMethods, HelloResult, MountKind, MountReadBack, Result, ScreenWatch, ScreenWatchHandlers, WatchOptions } from "@parcha/agentrun-computer";
-import { epochOf, isBrowserProvider, ownerFilter, releaseOlder, releaseUnheld, RUN_LABEL, runLabels, SERVER_LABEL } from "@parcha/agentrun-computer";
+import type { BrowserComputerProvider, BrowserSpec, ComputerClient, ComputerConnection, ComputerError, ComputerInfo, ComputerOwner, ComputerProvider, ComputerRef, ComputerSpec, DaemonMethod, DaemonMethods, HelloResult, MountKind, MountReadBack, Result, ScreenWatch, ScreenWatchHandlers, WatchOptions } from "@parcha/agentrun-computer";
+import { epochOf, isBrowserProvider, ownerFilter, ownerOf, releaseOlder, releaseUnheld, RUN_LABEL, runLabels, SERVER_LABEL } from "@parcha/agentrun-computer";
 import { type RecordInput, type Recording, type RecordWatch, startRecording } from "../computer-record.js";
 import { computerOfPlace, type ComputerSetting as RevisionComputer, type PlaceView } from "../computer-setting.js";
 import { KEY_TABLE, type KeyTable, type ProviderSettings, providerOptions, settingOptions } from "../computer-keys.js";
@@ -944,6 +944,14 @@ async function ownedLaunch(
   };
 }
 
+/** Whether a listed computer is `owner`'s: its owner (the provider's own read, else its owner labels) names the same
+ *  agent and the same server. One with no owner, or labels that don't read as one, is no agent's. */
+function ownedBy(info: ComputerInfo, owner: ComputerOwner): boolean {
+  const label = ownerOf(info.labels);
+  const read = info.owner ?? (label.ok ? label.value : undefined);
+  return read !== undefined && read.agent === owner.agent && read.server === owner.server;
+}
+
 /** The owned launch once the run holds the agent's computer (ownedLaunch): found and attached, or made; connected. */
 async function ownedStart(
   provider: ComputerProvider,
@@ -958,8 +966,10 @@ async function ownedStart(
   await releaseOlderClaims(provider, claim, signal);
   const listed = await provider.list(ownerFilter(context.owner), call);
   if (!listed.ok) throw failed(listed.error);
+  // The vendor's filter is not trusted: a list that ignores it answers other agents' computers, and other servers'.
+  const mine = listed.value.filter((info) => ownedBy(info, context.owner));
   const record = await agentComputerOf(store, agentId);
-  const found = listed.value.find((info) => info.ref.id === record?.id) ?? listed.value[0];
+  const found = mine.find((info) => info.ref.id === record?.id) ?? mine[0];
   let ref: { readonly id: string; readonly name: string };
   /** Whether this claim made the computer, or attached the one the agent had. */
   let made: boolean;

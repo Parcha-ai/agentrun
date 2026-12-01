@@ -190,10 +190,11 @@ async function server({ setting = E2B_DESKTOP, mode = 1, groups = DESKTOP_GROUPS
   // run row's start.
   const whose = { server: await serverIdOf(store), startedAt: STARTED };
   const deps = { mode, kinds: KINDS, sealKey, providers, spec: SPEC, workspace: workspace ?? localWorkspace(root), revokeMount: async () => void (mounts.revoked += 1, mounts.steps.push("revoke")), inheritMount: () => void (mounts.inherited += 1, mounts.steps.push("inherit")), ...(archil ? { mountDisk: () => DISK } : {}), now: () => clock.now };
-  // `launch`: more of the claim's launch (its `holder`: the runner that claims and its incarnation). `runners`: who is
-  // there, as the claim reads it (its give-back of a kept row, its park's keep); absent, none is read.
+  // `launch`: more of the claim's launch (its `holder`: the runner that claims and its incarnation; another run's id, or
+  // another start of run-1). `runners`: who is there, as the claim reads it (its give-back of a kept row, its park's
+  // keep); absent, none is read.
   const claim = (epoch, extra = {}, launch = {}, runners = undefined) => {
-    store.runs.take("run-1", epoch);
+    store.runs.take(launch.runId ?? "run-1", epoch);
     return computerForClaim({ runId: "run-1", epoch, ...whose, computer: setting, ...launch }, runners ? { ...store, runners } : store, { ...deps, check: { readBackOf, epoch }, ...extra });
   };
   // `self` and `runners`: the janitor of a runner (its name and incarnation), reading which runners are there. `now`: its
@@ -686,6 +687,35 @@ test("a desktop resumed after 10 minutes is a new one: the kept one let go, said
   assert.equal(computerReadyWords(said[0]), "The desktop is ready: Linux (amd64), from E2B. The desktop wasn't kept: 10 minutes passed. It's a new desktop: the one before is gone, with what was on it.");
   assert.equal(said.length, 1, "said once");
   await resumed.release();
+});
+
+test("a claim of another run never takes run-1's kept desktop: it makes its own, and run-1's row and machine are left as its park kept them", async () => {
+  const one = await server();
+  await (await one.claim(3)).park();
+  const row = await readKept(one.store.settings, "run-1");
+  one.store.runs.set("run-2", "parked");
+  const other = await one.claim(3, {}, { runId: "run-2" });
+  assert.deepEqual(creates(one.account), ["c1", "c2"], "run-2's own desktop");
+  assert.ok(!one.account.calls.some(([verb, id]) => verb === "attach" && id === "c1"), "run-1's kept desktop is never attached");
+  assert.deepEqual(deletes(one.account), [], "nor let go");
+  assert.equal(one.account.computers.get("c2").labels["agentrun.run"], "run-2");
+  assert.deepEqual(await readKept(one.store.settings, "run-1"), row, "run-1's row as its park wrote it");
+  assert.equal(await readKept(one.store.settings, "run-2"), undefined);
+  await other.release();
+  assert.deepEqual(deletes(one.account), ["c2"], "run-2's end lets go of its own alone");
+});
+
+test("a run made again under run-1's id (another start) never takes the kept desktop of the run-1 before it: it makes its own", async () => {
+  const one = await server();
+  await (await one.claim(3)).park();
+  const row = await readKept(one.store.settings, "run-1");
+  assert.equal(row.started, STARTED);
+  // The new run's first claim: epoch 1 again, as the run before it had.
+  const again = await one.claim(1, {}, { startedAt: STARTED + 1 });
+  assert.deepEqual(creates(one.account), ["c1", "c2"], "a desktop of its own");
+  assert.ok(!one.account.calls.some(([verb, id]) => verb === "attach" && id === "c1"), "the earlier run's kept desktop is never attached");
+  assert.deepEqual(again.replaced, undefined, "nothing of this run's was kept, so nothing was replaced");
+  await again.release();
 });
 
 test("the park's hold words and the timeout words name the kind and the 10 minutes", () => {
