@@ -86,9 +86,13 @@ const PRIVATE_DIR = "/tmp/agentrun-checkout-";
 const REMOVAL_SCRIPT = `rm -rf -- "${PRIVATE_DIR}\${2:?}" || exit 1; [ "$(cat "\${1:?}/.git/${OWNER_FILE}" 2>/dev/null)" = "$2" ] || exit 0; rm -rf -- "\${1:?}"`;
 
 /** What both scripts run once they have read the header: git with no system or global config and no prompt, and two ways
- *  to call it. `g`, every git call, with hooks off (core.hooksPath=/dev/null, as source-sync's git runs). `net`, a call
- *  that reaches GitHub (a fetch, ls-remote): `g` with the Authorization header in that one git's environment
- *  (GIT_CONFIG_COUNT, as prefix assignments). The header itself is a variable of the script's ($auth), never exported, so
+ *  to call it. `g`, every git call, pinned as source-sync's git is (source-sync/workspace.ts GIT): hooks off
+ *  (core.hooksPath=/dev/null), no fsmonitor (core.fsmonitor=false: one a .git/config names runs at the checkout), no
+ *  attributes file (core.attributesFile=/dev/null) and no transport (protocol.allow=never). Git's search for a
+ *  repository stops at the folder the script started in (GIT_CEILING_DIRECTORIES), so no .git above it is read. `net`,
+ *  a call that reaches GitHub (a fetch, ls-remote): `g`'s pins with the remote URL's own scheme allowed (GitHub's https)
+ *  and no other, and the Authorization header in that one git's environment (GIT_CONFIG_COUNT, as prefix assignments
+ *  to git itself, never to a function, where a shell may keep them). The header itself is a variable of the script's ($auth), never exported, so
  *  no other git call and nothing else the script runs carries it; the script empties it after its last fetch. An empty
  *  one: an anonymous fetch, no header at all. Every `net` call verifies TLS and goes through no proxy
  *  (http.sslVerify=true, and an empty http.proxy, which turns the proxy variables off too).
@@ -104,13 +108,14 @@ const REMOVAL_SCRIPT = `rm -rf -- "${PRIVATE_DIR}\${2:?}" || exit 1; [ "$(cat "\
  *  folder's .git before anything is moved: between two filesystems (/tmp and the run's mount) mv copies, then removes,
  *  and a copy cut short (a stop, the deadline, a full disk) leaves a folder the checkout's removal still knows as this
  *  claim's. */
-const GIT_PRELUDE = `export GIT_TERMINAL_PROMPT=0 GIT_CONFIG_NOSYSTEM=1 GIT_CONFIG_GLOBAL=/dev/null
-g() { git -c core.hooksPath=/dev/null "$@"; }
+const GIT_PRELUDE = `export GIT_TERMINAL_PROMPT=0 GIT_CONFIG_NOSYSTEM=1 GIT_CONFIG_GLOBAL=/dev/null GIT_ATTR_NOSYSTEM=1
+g() { git -c core.hooksPath=/dev/null -c core.fsmonitor=false -c core.attributesFile=/dev/null -c protocol.allow=never "$@"; }
 net() {
-  if [ -n "\${auth:-}" ]; then GIT_CONFIG_COUNT=1 GIT_CONFIG_KEY_0="http.$scope.extraheader" GIT_CONFIG_VALUE_0="$auth" git -c core.hooksPath=/dev/null -c http.sslVerify=true -c http.proxy= "$@"
-  else g -c http.sslVerify=true -c http.proxy= "$@"; fi
+  if [ -n "\${auth:-}" ]; then GIT_CONFIG_COUNT=1 GIT_CONFIG_KEY_0="http.$scope.extraheader" GIT_CONFIG_VALUE_0="$auth" git -c core.hooksPath=/dev/null -c core.fsmonitor=false -c core.attributesFile=/dev/null -c protocol.allow=never -c "protocol.\${url%%:*}.allow=always" -c http.sslVerify=true -c http.proxy= "$@"
+  else g -c "protocol.\${url%%:*}.allow=always" -c http.sslVerify=true -c http.proxy= "$@"; fi
 }
 here=$(pwd) || exit 10
+export GIT_CEILING_DIRECTORIES="$here"
 rm -rf "\${dir:?}" || exit 10
 P=${PRIVATE_DIR}$claim
 mkdir -m 700 "$P" || exit 10

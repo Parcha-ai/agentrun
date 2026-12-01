@@ -120,6 +120,39 @@ test("every fetch the checkout makes runs with Git's background maintenance and 
   await made.end();
 });
 
+// A writer that reaches the checkout's repository between its land and its checkout (a computer sharing the folder in
+// Mode 2) and names an fsmonitor in its .git/config: git would run it at the checkout. Every git of the checkout is
+// pinned as source-sync's is (core.fsmonitor=false), so it never runs.
+for (const [kind, check] of [
+  ["a pull request's", (options) => prCheckout(options)],
+  ["a repository's", (options) => repoCheckout({ ...options, repo: "acme/widgets" })],
+]) {
+  test(`${kind} checkout never runs an fsmonitor a .git/config planted before its checkout names, and stops git's search for a repository at its own folder`, { timeout: 120_000 }, async (t) => {
+    const dir = await scratch(t);
+    const gh = join(dir, "gh");
+    const { head, base } = pullRepo(gh, "acme/widgets");
+    const { folder, workspace } = await runFolder(dir);
+    const marks = join(dir, "fsmonitor-ran");
+    const monitor = join(dir, "monitor.sh");
+    writeFileSync(monitor, `#!/bin/sh\nprintf '%s\\n' "$PWD" >> '${marks}'\n`, { mode: 0o755 });
+    // A `git` in front of the system's: before a checkout, it plants the fsmonitor in the repository's config (the land
+    // is done, the checkout not yet), and it records each call's GIT_CEILING_DIRECTORIES.
+    const spy = join(dir, "spy");
+    const ceilings = join(dir, "ceilings.log");
+    await mkdir(spy);
+    const real = execFileSync("sh", ["-c", "command -v git"], { encoding: "utf8", env: { PATH: "/usr/bin:/bin" } }).trim();
+    writeFileSync(join(spy, "git"), `#!/bin/sh\nprintf '%s\\n' "\${GIT_CEILING_DIRECTORIES-unset}" >> '${ceilings}'\ncase " $* " in *" checkout "*) printf '[core]\\n\\tfsmonitor = %s\\n' '${monitor}' >> .git/config ;; esac\nexec '${real}' "$@"\n`, { mode: 0o755 });
+    spyExec(t, (argv, options, exec) => exec(argv, { ...options, env: { ...options.env, PATH: `${spy}:${options.env.PATH}` } }));
+    const made = await check({ workspace, fromGitHub: true, input: firing("acme/widgets", { head, base }), web: `file://${gh}` });
+    assert.match(made.note, / is checked out in repo\//, made.note);
+    assert.match(readFileSync(join(folder, CHECKOUT_DIR, ".git", "config"), "utf8"), /fsmonitor = /, "the planted fsmonitor reached the copied config");
+    assert.equal(existsSync(marks), false, `the fsmonitor never ran: ${existsSync(marks) ? readFileSync(marks, "utf8") : ""}`);
+    const seen = readFileSync(ceilings, "utf8").trim().split("\n");
+    assert.ok(seen.length > 0 && seen.every((one) => one !== "unset" && one !== ""), `every git call has a ceiling: ${seen.join(" | ")}`);
+    await made.end();
+  });
+}
+
 test("a merge base the shallow fetch shows through an old side branch is not taken while a newer one is cut off: the checkout deepens to the true merge base", { timeout: 120_000 }, async (t) => {
   const dir = await scratch(t);
   const gh = join(dir, "gh");
