@@ -8,9 +8,10 @@
 // - an ask lets it go only on a person's approval of that very call: an approve command for the call's id in the store
 //   (not refused), the ask the run journaled under that id naming the tool and the arguments the call is sent with; or,
 //   for a call nested in a learned_workflow call, the approved card of that outer call naming the tool, as the adapter
-//   loop passes it (adapter-loop.ts approvedCardOver). Each approved call goes once: the runner keeps the calls it let
-//   through on approvals in a store row of its own (runnerApprovalsKey), which the run's process can neither read nor
-//   write, so neither another call nor a later claim spends one again.
+//   loop passes it (adapter-loop.ts approvedCardOver). Each approved call goes once, its approval spent right before it
+//   leaves (mcp-gateway.ts `sending`), so a call the gateway refuses unsent first (its price past the cap) keeps it: the
+//   runner keeps the calls it let go on approvals in a store row of its own (runnerApprovalsKey), which the run's process
+//   can neither read nor write, so neither another call nor a later claim spends one again.
 import { randomUUID } from "node:crypto";
 import { BACKGROUND_CONTEXT } from "@earendil-works/chord/context";
 import { ROOT_CONVERSATION_ID } from "@earendil-works/pi-durable";
@@ -27,8 +28,11 @@ import { approvalOf, entriesOf } from "./loop.js";
 /** The store row of the calls the runner let through for run `runId` on a person's approval. */
 export const runnerApprovalsKey = (runId: string): string => `runner-approvals.${runId}`;
 
-/** Why the runner refuses a held MCP call of the run's process, or undefined when it may go. */
-export type HeldCallCheck = (call: { readonly catalog: string; readonly args: unknown; readonly callId?: string }) => Promise<string | undefined>;
+/** The runner's answer for a held MCP call of the run's process: refused in words; or let go, on a person's approval
+ *  when `spend` is given, which is run right before the call leaves (mcp-gateway.ts `sending`) and answers the words of a
+ *  refusal when the approval was spent already (by another call, or on an earlier claim) or could not be recorded. A
+ *  call refused before it would leave never spends its approval. */
+export type HeldCallCheck = (call: { readonly catalog: string; readonly args: unknown; readonly callId?: string }) => Promise<{ readonly refused: string } | { readonly spend?: () => Promise<string | undefined> }>;
 
 /** The words of an asked call that no person approved. */
 export const unapprovedText = (tool: string): string => `${tool} needs a person's approval for this call, and none was given for it; it was not run.`;
@@ -98,22 +102,26 @@ export function heldMcpGate(options: { readonly store: Pick<Store, "settings" | 
     current = await storeSettings(store);
     const run = await gateOf();
     const decision = await run.decide(catalog, args ?? {});
-    if (typeof decision === "object") return decision.deny;
-    if (decision === "allow") return undefined;
+    if (typeof decision === "object") return { refused: decision.deny };
+    if (decision === "allow") return {};
     const asked = run.askedAs(catalog);
     let given: boolean;
     try {
       given = callId !== undefined && (await approved(run, catalog, args, callId));
     } catch (error) {
       options.log?.(`run ${claim.runId}: the approval of a call could not be read (${String((error as Error)?.message ?? error).slice(0, 200)})`);
-      return `${asked} needs a person's approval for this call, which could not be read just now; it was not run.`;
+      return { refused: `${asked} needs a person's approval for this call, which could not be read just now; it was not run.` };
     }
-    if (!given || callId === undefined) return unapprovedText(asked);
-    try {
-      return (await spend(callId)) ? undefined : `${asked} was approved for one call, which has run; it was not run again.`;
-    } catch (error) {
-      options.log?.(`run ${claim.runId}: the approval of call ${callId} could not be recorded (${String((error as Error)?.message ?? error).slice(0, 200)})`);
-      return `${asked} was approved, but its approval could not be recorded just now; it was not run.`;
-    }
+    if (!given || callId === undefined) return { refused: unapprovedText(asked) };
+    return {
+      spend: async () => {
+        try {
+          return (await spend(callId)) ? undefined : `${asked} was approved for one call, which has run; it was not run again.`;
+        } catch (error) {
+          options.log?.(`run ${claim.runId}: the approval of call ${callId} could not be recorded (${String((error as Error)?.message ?? error).slice(0, 200)})`);
+          return `${asked} was approved, but its approval could not be recorded just now; it was not run.`;
+        }
+      },
+    };
   };
 }

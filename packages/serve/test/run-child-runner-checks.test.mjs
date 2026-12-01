@@ -169,7 +169,15 @@ function storeWith({ commands = [], asks = [], settings = {} } = {}) {
   };
 }
 const GATE_REVISION = (toolSettings) => ({ kind: "agentic", body: { tools: ["mcp:acme/send", "mcp:acme/note", "learned_workflow"], toolSettings } });
-const checkOf = (store, toolSettings = { "mcp:acme/send": { permission: "ask" } }) => heldMcpGate({ store, claim: { runId: "run-own", epoch: 1 }, revision: GATE_REVISION(toolSettings), effectOf: () => "write", argumentsOf: () => undefined });
+/** The check's answer as a call that leaves at once reads it: its refusal's words, or undefined when it goes (an
+ *  approval spent as it leaves). */
+const asWords = (check) => async (call) => {
+  const answer = await check(call);
+  if ("refused" in answer) return answer.refused;
+  return answer.spend ? await answer.spend() : undefined;
+};
+const gateOf = (store, toolSettings = { "mcp:acme/send": { permission: "ask" } }, epoch = 1) => heldMcpGate({ store, claim: { runId: "run-own", epoch }, revision: GATE_REVISION(toolSettings), effectOf: () => "write", argumentsOf: () => undefined });
+const checkOf = (store, toolSettings, epoch) => asWords(gateOf(store, toolSettings, epoch));
 const approve = (approval) => ({ kind: "approve", body: { approval } });
 
 test("the runner's check: a call a person approved goes once, with the arguments its card showed; another call, other arguments or a second go are refused", async () => {
@@ -180,8 +188,20 @@ test("the runner's check: a call a person approved goes once, with the arguments
   assert.match(await check({ catalog: "mcp:acme/send", args: { to: "a@example.com", body: { a: 1, b: 2 } }, callId: "c1" }), /approved for one call, which has run/, "never twice");
   assert.match(await check({ catalog: "mcp:acme/send", args: { to: "a@example.com" }, callId: "c2" }), /needs a person's approval/, "a call no one was asked about");
   // A later claim of the run reads the call as spent too.
-  const later = heldMcpGate({ store, claim: { runId: "run-own", epoch: 2 }, revision: GATE_REVISION({ "mcp:acme/send": { permission: "ask" } }), effectOf: () => "write", argumentsOf: () => undefined });
+  const later = checkOf(store, { "mcp:acme/send": { permission: "ask" } }, 2);
   assert.match(await later({ catalog: "mcp:acme/send", args: { to: "a@example.com", body: { a: 1, b: 2 } }, callId: "c1" }), /approved for one call, which has run/);
+});
+
+test("the runner's check: an approved call the gateway refuses before it leaves (its price past the cap) keeps its approval, spent only once it goes", async () => {
+  const store = storeWith({ commands: [approve("c1")], asks: [{ callId: "c1", tool: "mcp:acme/send", args: { to: "a@example.com" } }] });
+  const gate = gateOf(store);
+  const call = { catalog: "mcp:acme/send", args: { to: "a@example.com" }, callId: "c1" };
+  const first = await gate(call);
+  assert.equal(typeof first.spend, "function", "let go on its approval, to be spent as it leaves");
+  // Refused before it left: `spend` never ran.
+  const again = await gate(call);
+  assert.equal(await again.spend(), undefined, "after a raise, the same call still goes on its approval");
+  assert.match(await (await gate(call)).spend(), /approved for one call, which has run/, "once it went, never again");
 });
 
 test("the runner's check: two of the claim's MCP handles spending one approval at once send it once", async () => {
@@ -209,7 +229,7 @@ test("the runner's check: a deny, a refused approve or a denied ask refuses; an 
   assert.match(await checkOf(storeWith({ commands: [{ kind: "deny", body: { approval: "c1" } }], asks: [asked] }))(call), /needs a person's approval/, "a deny");
   assert.match(await checkOf(storeWith({ commands: [approve("c1")], asks: [asked] }), { "mcp:acme/send": { permission: "deny" } })(call), /set to deny|can't be called|denied/i, "a deny set since the approval wins");
   assert.equal(await checkOf(storeWith(), { "mcp:acme/send": { permission: "allow" } })(call), undefined, "set to allow");
-  const unattended = heldMcpGate({ store: storeWith(), claim: { runId: "run-own", epoch: 1 }, revision: { kind: "agentic", body: { tools: ["mcp:acme/send"], approvals: "never" } }, effectOf: () => "write", argumentsOf: () => undefined });
+  const unattended = asWords(heldMcpGate({ store: storeWith(), claim: { runId: "run-own", epoch: 1 }, revision: { kind: "agentic", body: { tools: ["mcp:acme/send"], approvals: "never" } }, effectOf: () => "write", argumentsOf: () => undefined }));
   assert.equal(await unattended(call), undefined, "an agent run unattended asks no one");
 });
 

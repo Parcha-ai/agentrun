@@ -289,7 +289,9 @@ export async function mcpForClaim(options: McpForClaimOptions): Promise<ClaimMcp
         // Never sent twice: a call a crash cut off is answered interrupted, never run again.
         replay: "never",
         call: async (args, context) => {
-          const result = await gateway.call(server, tool.name, (args ?? {}) as Record<string, unknown>, { signal: context.signal, callId: context.callId });
+          // What runs right before the call leaves (heldMcpOf: a person's approval of it, spent only then).
+          const sending = (context as { sending?: () => Promise<string | undefined> }).sending;
+          const result = await gateway.call(server, tool.name, (args ?? {}) as Record<string, unknown>, { signal: context.signal, callId: context.callId, ...(sending ? { sending } : {}) });
           return { text: result.content.map((block) => block.text).join("\n\n"), ...(result.isError ? { isError: true } : {}) };
         },
       });
@@ -321,7 +323,8 @@ export async function mcpForClaim(options: McpForClaimOptions): Promise<ClaimMcp
 /** A claim's MCP as the runner hands it to the run's own process (held.ts HeldMcp): what the gate reads of each tool,
  *  read now, and each call made here, its answer and its error cut by `cut` (the runner's redactor) before they cross.
  *  `check`: the run's tool settings as the runner holds them (held-mcp-gate.ts), asked before each call; a call it
- *  refuses is answered in its words, unsent. */
+ *  refuses is answered in its words, unsent, and one it lets go on a person's approval spends that approval as it
+ *  leaves. */
 export function heldMcpOf(mcp: ClaimMcp, cut: (text: string) => string, check?: HeldCallCheck): HeldMcp {
   return {
     tools: mcp.tools.map((tool): HeldMcpTool => {
@@ -339,9 +342,12 @@ export function heldMcpOf(mcp: ClaimMcp, cut: (text: string) => string, check?: 
         ...(effect !== undefined ? { effect } : {}),
         call: async (args, context) => {
           try {
-            const refused = check ? await check({ catalog, args: args ?? {}, ...(context.callId ? { callId: context.callId } : {}) }) : undefined;
-            if (refused !== undefined) return { text: cut(refused), isError: true as const };
-            const answer = await tool.call(args, { ...(context.signal ? { signal: context.signal } : {}), ...(context.callId ? { callId: context.callId } : {}) } as never);
+            const checked = check ? await check({ catalog, args: args ?? {}, ...(context.callId ? { callId: context.callId } : {}) }) : undefined;
+            if (checked && "refused" in checked) return { text: cut(checked.refused), isError: true as const };
+            // A person's approval is spent only as the call leaves (`sending`): a call the gateway refuses before that
+            // (its price past the cap, its credential, its address) keeps it.
+            const sending = checked && "spend" in checked ? checked.spend : undefined;
+            const answer = await tool.call(args, { ...(context.signal ? { signal: context.signal } : {}), ...(context.callId ? { callId: context.callId } : {}), ...(sending ? { sending } : {}) } as never);
             return { text: cut(answer.text), ...(answer.isError ? { isError: true as const } : {}) };
           } catch (error) {
             throw Object.assign(new Error(cut(error instanceof Error ? error.message : String(error))), { name: error instanceof Error ? error.name : "Error" });
