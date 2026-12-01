@@ -4,8 +4,9 @@
 //
 // A drive:
 //  1. makes the session's private directories fresh (HOME, XDG config, data, cache and state, tmp): what OpenCode starts
-//     with is never an earlier drive's, only what the session's records hold; and lays an empty repository at its working
-//     directory, OpenCode's project root for the drive, so it reads config from no folder above it (./project-root.ts);
+//     with is never an earlier drive's, only what the session's records hold; and makes OpenCode's working directory, a
+//     fresh folder of the drive's own with an empty repository in it, OpenCode's project root for the drive, so it reads
+//     config from no folder above it (./project-root.ts); the model is told the host's working directory in its place;
 //  2. starts the session's model proxy (the OpenCode policy) and its MCP server (the host's tools), then OpenCode, whose
 //     config (a 0600 file OPENCODE_CONFIG names) points its one provider at the proxy and its one MCP server at the adapter's, turns
 //     every one of its own tools, agents and side requests off, and gives it the session's instructions as its agent's
@@ -16,7 +17,7 @@
 //  5. mirrors OpenCode's events into the session's records (`/sync/history`) before every paid model request, before every
 //     `never` tool call, and at each turn's end: no paid request and no call that may not run twice runs ahead of the log.
 import { createHash, randomBytes } from "node:crypto";
-import { mkdirSync, realpathSync, rmSync, writeFileSync } from "node:fs";
+import { mkdirSync, rmSync, writeFileSync } from "node:fs";
 import { dirname, isAbsolute, join, normalize } from "node:path";
 import type { GateAnswer, GateCall } from "@parcha/agentrun-kernel";
 import type { DriveContext, HostTool, SessionState } from "@parcha/agentrun-kernel/kernel";
@@ -27,7 +28,7 @@ import { danglingCalls, settleCall } from "./transcript.js";
 import { startMcpServer } from "./host/mcp.js";
 import { openCodePolicy, TOOL_PREFIX, type WatchedCall } from "./host/policy.js";
 import { childEnv, startOpenCodeServer, type ConfineChild, type OpenCodeServer } from "./host/server.js";
-import { checkProjectRoot, clearProjectRoot, layProjectRoot, rootOwner, watchProjectRoot } from "./project-root.js";
+import { checkProjectRoot, layProjectRoot, onlyRepository, refuseConfigAbove, removeProjectRoot } from "./project-root.js";
 
 /** The journal stream that holds OpenCode's own events for the session, as `/sync/history` gives them. */
 export const SYNC_STREAM = "opencode.sync";
@@ -62,9 +63,10 @@ export interface OpenCodeHarnessOptions {
   instructions?: string;
   /** The reasoning effort, when the session names one. */
   effort?: string;
-  /** The session's own directory: its private directories are made in it. */
+  /** The session's own directory: its private directories, and each drive's working directory, are made in it. */
   dir: string;
-  /** The workspace OpenCode runs in (absolute), or `<dir>/work`. */
+  /** The host's workspace (absolute), which the model is told OpenCode works in: OpenCode itself works in a folder of
+   *  each drive's own (./project-root.ts). */
   cwd?: string;
   /** OpenCode, or a test's stand-in for it. */
   command: { command: string; args: string[]; env?: Record<string, string> };
@@ -234,7 +236,9 @@ export function openCodeHarness(options: OpenCodeHarnessOptions, control?: (driv
     const base = normalize(options.dir);
     if (!isAbsolute(base)) throw new Error("opencode: the session directory must be an absolute path");
     if (options.cwd !== undefined && !isAbsolute(options.cwd)) throw new Error("opencode: the working directory must be an absolute path");
-    const root = options.cwd === undefined ? join(base, "work") : normalize(options.cwd);
+    // The host's working directory: what the model is told OpenCode works in. OpenCode itself works in a folder of the
+    // drive's own (`driveDir`), made below.
+    const shown = options.cwd === undefined ? undefined : normalize(options.cwd);
     mkdirSync(base, { recursive: true, mode: 0o700 });
     const dirs = Object.fromEntries(PRIVATE_DIRS.map((d) => [d, join(base, d)])) as Record<(typeof PRIVATE_DIRS)[number], string>;
     // Everything OpenCode kept goes: what it starts with is the session's records, never an earlier drive's files.
@@ -242,7 +246,6 @@ export function openCodeHarness(options: OpenCodeHarnessOptions, control?: (driv
       rmSync(dir, { recursive: true, force: true });
       mkdirSync(dir, { recursive: true, mode: 0o700 });
     }
-    mkdirSync(root, { recursive: true, mode: 0o700 });
     const configFile = join(dirs.config, "agentrun-opencode.json");
 
     const journal = new NativeJournal(ctx);
@@ -254,9 +257,8 @@ export function openCodeHarness(options: OpenCodeHarnessOptions, control?: (driv
     let lastSeq = mirrored.reduce((max, e) => Math.max(max, e.seq), -1);
 
     const calls = new CallIds();
-    // The drive its repository at the working directory is laid for (./project-root.ts).
-    const owner = rootOwner();
-    let unwatchRoot: (() => void) | undefined;
+    // OpenCode's working directory, the drive's own folder (./project-root.ts), once it is made.
+    let driveDir: string | undefined;
     const stopped = new AbortController();
     const signal = AbortSignal.any([ctx.signal, stopped.signal]);
     let server: OpenCodeServer | undefined;
@@ -315,7 +317,7 @@ export function openCodeHarness(options: OpenCodeHarnessOptions, control?: (driv
     };
     const proxyKey = randomBytes(32).toString("base64url");
     const proxy = await startModelProxy({
-      policy: openCodePolicy({ model: options.model, tools: options.tools.map((t) => t.name), ...(options.maxOutputTokens ? { maxOutputTokens: options.maxOutputTokens } : {}), onCall: (call) => calls.add(call) }),
+      policy: openCodePolicy({ model: options.model, tools: options.tools.map((t) => t.name), ...(options.maxOutputTokens ? { maxOutputTokens: options.maxOutputTokens } : {}), ...(shown === undefined ? {} : { directory: { opened: () => driveDir, shown } }), onCall: (call) => calls.add(call) }),
       hooks,
       // The turn budget the bridge's calls share: the proxy opens it with each answer's facts.
       ...(options.resultBudget?.turn ? { turn: options.resultBudget.turn } : {}),
@@ -427,6 +429,11 @@ export function openCodeHarness(options: OpenCodeHarnessOptions, control?: (driv
       // 128 KiB on Linux (a longer one fails the spawn with E2BIG), and a process's environment is readable in
       // /proc/<pid>/environ.
       writeFileSync(configFile, JSON.stringify(config), { mode: 0o600, flag: "wx" });
+      // OpenCode's working directory: a fresh folder of the drive's own with an empty repository in it, OpenCode's project
+      // root, so none of its walks reaches a folder above it; and no folder above it may hold OpenCode config
+      // (./project-root.ts).
+      driveDir = layProjectRoot(base);
+      refuseConfigAbove(driveDir);
       const env = {
         ...(options.command.env ?? {}),
         HOME: dirs.home,
@@ -435,8 +442,9 @@ export function openCodeHarness(options: OpenCodeHarnessOptions, control?: (driv
         XDG_CACHE_HOME: dirs.cache,
         XDG_STATE_HOME: dirs.state,
         TMPDIR: dirs.tmp,
-        // git never looks for a repository above the working directory: the one it finds there is the drive's own.
-        GIT_CEILING_DIRECTORIES: dirname(realpathSync(root)),
+        // git (the drive's check, and each git OpenCode runs) looks for no repository above the working directory. It does
+        // not bound OpenCode's own walk for a `.git` (core/src/git.ts:185): the drive's repository in the folder stops that.
+        GIT_CEILING_DIRECTORIES: dirname(driveDir),
         OPENCODE_SERVER_PASSWORD: password,
         OPENCODE_CONFIG: configFile,
         OPENCODE_DISABLE_AUTOUPDATE: "1",
@@ -447,22 +455,14 @@ export function openCodeHarness(options: OpenCodeHarnessOptions, control?: (driv
         OPENCODE_DISABLE_EXTERNAL_SKILLS: "1",
         OPENCODE_DISABLE_PROJECT_CONFIG: "1",
       };
-      // OpenCode's project is its working directory (./project-root.ts): it reads config from no folder above it. A drive
-      // still running in the same folder (a lost claim's, ending) is waited on; the drive's stop ends the wait and the check.
-      await layProjectRoot(root, owner, signal);
-      await checkProjectRoot(root, childEnv(options.env ?? process.env, env), options.confine, signal);
-      // Its repository gone while the drive runs, for any reason: OpenCode could take a folder above as its project, so it
-      // is killed at once and the turn fails, in these words.
-      unwatchRoot = watchProjectRoot(root, owner, (why) => {
-        const error = new Error(`opencode: ${why}, so OpenCode was stopped: it would take a folder above the working directory as its project`);
-        server?.kill();
-        stopped.abort(error);
-        ctx.halt?.(error);
-      });
+      // git, as OpenCode will run it, takes the folder as its repository's top (the drive's stop ends the check), and the
+      // folder holds only that repository.
+      await checkProjectRoot(driveDir, childEnv(options.env ?? process.env, env), options.confine, signal);
+      onlyRepository(driveDir);
       server = await startOpenCodeServer({
         command: options.command.command,
         args: options.command.args,
-        cwd: root,
+        cwd: driveDir,
         password,
         signal,
         log,
@@ -473,10 +473,11 @@ export function openCodeHarness(options: OpenCodeHarnessOptions, control?: (driv
       });
       const live = server;
       log("opencode: OpenCode listens", { url: live.url, mcp: mcp.url });
-      // OpenCode resolves its v2 routes' (`/api/*`) project at their first request, and keeps it: asked here, while the
-      // drive's repository is there, so no later request resolves it from a folder above (./project-root.ts). Its answer
-      // is not read.
-      await live.request("GET", "/api/agent", undefined, signal).catch(() => undefined);
+      // Before any prompt, OpenCode's own word on the project it opened, from its v1 routes (`/path`) and its v2 routes
+      // (`/api/location`, which resolve their project at their first request and keep it): the drive's folder, which still
+      // holds only its repository; else the drive stops here.
+      await openedAt(live, driveDir, signal);
+      onlyRepository(driveDir);
 
       // The event stream, open before anything is asked of the session (no event of a turn is missed): each try gets
       // `connectMs` to say `server.connected`, and a stream that does not, or that ends while OpenCode still runs, is
@@ -585,7 +586,7 @@ export function openCodeHarness(options: OpenCodeHarnessOptions, control?: (driv
 
       // The session: given back from the log, or new.
       if (mirrored.length) {
-        const answer = await live.request("POST", "/sync/replay", { directory: root, events: replayEvents(mirrored) }, signal);
+        const answer = await live.request("POST", "/sync/replay", { directory: driveDir, events: replayEvents(mirrored) }, signal);
         const id = isPlain(answer.body) ? answer.body.sessionID : undefined;
         if (answer.status !== 200 || id !== sessionID) throw new Error(`opencode: OpenCode did not take its session back from the log (${answer.status}): ${answer.text.slice(0, 300)}`);
       } else {
@@ -691,10 +692,25 @@ export function openCodeHarness(options: OpenCodeHarnessOptions, control?: (driv
       await proxy.close().catch(() => {});
       // The config held the drive's keys: it goes with the drive.
       rmSync(configFile, { force: true });
-      // Only this drive's own repository: another drive's in the same folder stays.
-      unwatchRoot?.();
-      clearProjectRoot(root, owner);
+      // OpenCode's working directory goes whole with the drive.
+      if (driveDir !== undefined) removeProjectRoot(driveDir);
     }
+  }
+}
+
+/** Refuse the drive unless OpenCode says its working directory and its project's root are both `dir`: `/path` for its v1
+ *  routes, `/api/location` for its v2 routes. */
+async function openedAt(server: OpenCodeServer, dir: string, signal: AbortSignal): Promise<void> {
+  const path = await server.request("GET", "/path", undefined, signal);
+  const location = await server.request("GET", "/api/location", undefined, signal);
+  const said = {
+    worktree: isPlain(path.body) ? path.body.worktree : undefined,
+    directory: isPlain(path.body) ? path.body.directory : undefined,
+    project: isPlain(location.body) && isPlain(location.body.project) ? location.body.project.directory : undefined,
+    location: isPlain(location.body) ? location.body.directory : undefined,
+  };
+  if (path.status !== 200 || location.status !== 200 || Object.values(said).some((value) => value !== dir)) {
+    throw new Error(`opencode: OpenCode did not open its working directory ${dir} as its project (${path.status}, ${location.status}: ${JSON.stringify(said).slice(0, 600)}), so the drive stops before any prompt`);
   }
 }
 

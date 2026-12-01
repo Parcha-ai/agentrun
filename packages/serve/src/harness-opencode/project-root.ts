@@ -1,204 +1,82 @@
-// OpenCode's project root, laid at its working directory for one drive. Written for AgentRun.
+// OpenCode's working directory for one drive: a folder of the drive's own, OpenCode's project root. Written for AgentRun.
 //
 // The pinned build (1.19.5) reads config from every folder between its working directory and its project's root, whatever
-// OPENCODE_DISABLE_PROJECT_CONFIG says: its v2 loader (core/src/config.ts) walks up for `.opencode/` and
-// `opencode.json(c)`, and imports into its own process every plugin they name or hold (core/src/config/plugin/external.ts:
-// `.opencode/{plugin,plugins}/*.{js,ts}`, and each `plugin` entry, a file or an npm package it fetches). The same walk
-// gives it agents, commands, skills, references, providers and permission rules. Its project root is the top of the git
-// repository holding its working directory (the nearest `.git` above it, core/src/git.ts), and "/" when there is none
-// (core/src/project.ts), so with no repository it reads every folder up to "/".
+// OPENCODE_DISABLE_PROJECT_CONFIG says: its v2 loader walks up for `.opencode/` and `opencode.json(c)` and stops at the
+// project's root (core/src/config.ts:177-184), and imports into its own process every plugin they name or hold
+// (core/src/config/plugin/external.ts: `.opencode/{plugin,plugins}/*.{js,ts}`, and each `plugin` entry). Its other walks,
+// for instructions, skills and the v1 config's paths, stop there too (core/src/instruction-context.ts:42-50,
+// opencode/src/skill/index.ts:197, opencode/src/config/paths.ts:16-34). That root is the top of the git repository found by
+// walking up from the working directory for a `.git` (core/src/git.ts:184-200, core/src/project.ts:110-121), and "/" when
+// there is none. Nothing else sets it: no switch or variable of the build's (core/src/flag/flag.ts) names a project root
+// or stops a walk.
 //
-// So each drive lays an empty repository of its own at the working directory, checks with git, as OpenCode will ask it,
-// that the working directory is its top, and takes it away when the drive ends: OpenCode's project is the working
-// directory, and no folder above it is read.
+// So each drive runs OpenCode in a folder made for it alone (layProjectRoot): a fresh name no one else knows (mkdtemp,
+// 0700) in the session's own folder, with an empty repository laid in it. OpenCode's project is that folder, and none of
+// its walks reaches a folder above it. Nothing else is in the folder and no other drive or writer can name it, so its
+// repository stays until the drive takes the folder away whole (removeProjectRoot). Each folder above it may be shared:
+// every run's scratch folders are under one data folder, and its walk would pass them all with no repository there.
 //
-// Two drives can hold one working directory at once: a run's working directory is its scratch folder, the same for every
-// claim of the run (runner/cli-run-spec.ts), and a runner that lost its claim (its process stalled past the lease, or a
-// drain that gave a loop up) can still be ending its drive when another runner on the same data directory takes the run
-// over. So the repository is the drive's lock on the folder. It is laid whole under a name of its own and renamed into
-// place, which only one drive can do; its mark names the drive that laid it (a random id, its process, and when); a drive
-// takes away only the repository its own mark names; and a drive that finds one a running drive holds waits for it to
-// end, then refuses: a running drive's repository is never removed by another. One whose drive is gone (its process ended,
-// or a drive of this process that never took it away) is laid fresh. A drive whose repository goes away while it runs, for
-// any reason, is stopped at once (watchProjectRoot).
-//
-// Not a working directory of each drive's own: the run's scratch folder is what the run's file tools take as an alias of
-// the run's folder (runner/cli-run-spec.ts runTools `aliases`), so a path the model builds from OpenCode's working
-// directory lands in the run's folder; a folder of the drive's own would be outside that alias.
+// Backstops, each refusing the drive: git, run as OpenCode will run it, must take the folder as its repository's top
+// (checkProjectRoot); no folder above it may hold OpenCode config (refuseConfigAbove), so a fault in the above never
+// loads a plant; and the folder must hold only its repository (onlyRepository), before OpenCode starts and again before
+// the first prompt, when the drive also asks OpenCode itself which project it opened (harness.ts).
 import { spawn } from "node:child_process";
-import { randomUUID } from "node:crypto";
-import { type FSWatcher, lstatSync, mkdirSync, readFileSync, realpathSync, renameSync, rmSync, watch, writeFileSync } from "node:fs";
-import { join } from "node:path";
+import { lstatSync, mkdirSync, mkdtempSync, readdirSync, realpathSync, rmSync, writeFileSync } from "node:fs";
+import { dirname, join } from "node:path";
 import { confined, type ConfineChild } from "./host/server.js";
 
-/** The first line of the repository's `description`: how a drive knows a `.git` is one a drive laid. The drive that laid
- *  it follows on the next line (its RootOwner, as JSON). */
-export const ROOT_MARK = "AgentRun: OpenCode's project root, laid for one drive\n";
-
-/** How long a drive waits for another running drive that holds its working directory before it refuses. A drive whose
- *  claim was lost is stopped by its runner and ends in seconds. */
-export const HOLD_WAIT_MS = 60_000;
-const HOLD_POLL_MS = 200;
-/** How often a running drive reads its repository again, beside the folder's watch (a watch can miss an event). */
-const WATCH_POLL_MS = 1_000;
+/** What OpenCode reads config from in a folder (core/src/config.ts:142, :181). */
+export const CONFIG_NAMES: readonly string[] = [".opencode", "opencode.json", "opencode.jsonc"];
 /** How long git may take to answer the check. */
 const CHECK_MS = 30_000;
 
-/** The drive a repository was laid for. */
-export interface RootOwner {
-  readonly id: string;
-  readonly pid: number;
-  /** When it was laid (ISO). */
-  readonly started: string;
-}
-
-/** The ids of this process's drives that hold a repository now. */
-const held = new Set<string>();
-
-/** A new drive's owner. */
-export function rootOwner(): RootOwner {
-  return { id: randomUUID(), pid: process.pid, started: new Date().toISOString() };
-}
-
-/** `git` as it is: absent; not one a drive laid (a link, a file, a folder without the mark); or laid, with the owner its
- *  mark names (none when that line does not read as one). */
-function found(git: string): "absent" | "foreign" | { owner?: RootOwner } {
-  let folder: boolean;
-  try {
-    folder = lstatSync(git).isDirectory();
-  } catch {
-    return "absent";
-  }
-  if (!folder) return "foreign";
-  let text: string;
-  try {
-    text = readFileSync(join(git, "description"), "utf8");
-  } catch {
-    return "foreign";
-  }
-  if (!text.startsWith(ROOT_MARK)) return "foreign";
-  try {
-    const owner = JSON.parse(text.slice(ROOT_MARK.length)) as RootOwner;
-    if (typeof owner?.id === "string" && Number.isInteger(owner.pid) && owner.pid > 0 && typeof owner.started === "string") return { owner };
-  } catch {}
-  return {};
-}
-
-/** Whether the drive `owner` names still runs, read without /proc: one of this process's drives that holds its
- *  repository, or a process of another's that is still there (signal 0: ESRCH says it is gone; EPERM, another user's
- *  process, is there). A process id another process took after the drive's process died reads as running: the drive
- *  waits and refuses, and never takes that repository. */
-function running(owner: RootOwner): boolean {
-  if (owner.pid === process.pid) return held.has(owner.id);
-  try {
-    process.kill(owner.pid, 0);
-    return true;
-  } catch (error) {
-    return (error as NodeJS.ErrnoException).code !== "ESRCH";
-  }
-}
-
-/** `owner`'s repository laid whole under a name of its own in `dir`, then renamed to `git`. False when another drive's
- *  got there first. */
-function place(dir: string, git: string, owner: RootOwner): boolean {
-  const laying = join(dir, `.git-${owner.id}`);
-  mkdirSync(laying, { mode: 0o700 });
-  try {
-    writeFileSync(join(laying, "description"), `${ROOT_MARK}${JSON.stringify(owner)}\n`, { mode: 0o600 });
-    mkdirSync(join(laying, "objects"), { mode: 0o700 });
-    mkdirSync(join(laying, "refs"), { mode: 0o700 });
-    writeFileSync(join(laying, "HEAD"), "ref: refs/heads/main\n", { mode: 0o600 });
-    renameSync(laying, git);
-    return true;
-  } catch (error) {
-    const code = (error as NodeJS.ErrnoException).code;
-    if (code === "EEXIST" || code === "ENOTEMPTY" || code === "ENOTDIR") return false;
-    throw error;
-  } finally {
-    rmSync(laying, { recursive: true, force: true });
-  }
-}
-
-/** Lay `owner`'s empty repository at `dir`. One whose drive is gone (its process killed before the drive's end) is laid
- *  fresh. One a running drive holds is waited on, up to `waitMs`, then refused: two drives would share one project root,
- *  and the first to end would take it from the other. Any other `.git` there is never touched, and the drive does not
- *  start: OpenCode would read config from that repository's top down. The drive's stop ends the wait with its reason. */
-export async function layProjectRoot(dir: string, owner: RootOwner, signal: AbortSignal, waitMs = HOLD_WAIT_MS): Promise<void> {
+/** A fresh folder of the drive's own in `parent` (its real path), with an empty repository laid in it. */
+export function layProjectRoot(parent: string): string {
+  const dir = realpathSync(mkdtempSync(join(parent, "opencode-cwd-")));
   const git = join(dir, ".git");
-  const until = Date.now() + waitMs;
-  for (;;) {
-    signal.throwIfAborted();
-    const there = found(git);
-    if (there === "absent") {
-      if (place(dir, git, owner)) {
-        held.add(owner.id);
-        return;
-      }
-      continue;
+  mkdirSync(git, { mode: 0o700 });
+  mkdirSync(join(git, "objects"), { mode: 0o700 });
+  mkdirSync(join(git, "refs"), { mode: 0o700 });
+  writeFileSync(join(git, "HEAD"), "ref: refs/heads/main\n", { mode: 0o600 });
+  return dir;
+}
+
+/** Refuse the drive unless `dir` holds only its repository, a folder. */
+export function onlyRepository(dir: string): void {
+  const names = readdirSync(dir);
+  const repository = names.length === 1 && names[0] === ".git" && lstatSync(join(dir, ".git")).isDirectory();
+  if (!repository) throw new Error(`opencode: ${dir}, OpenCode's working directory for the drive, holds something the drive did not lay there (${names.join(", ")}), so OpenCode does not start in it`);
+}
+
+/** Refuse the drive when a folder above `dir`, up to "/", holds a `.opencode`, `opencode.json` or `opencode.jsonc` of any
+ *  kind (a link too, never followed), in any case. Each folder's names are listed; one that cannot be listed is asked by
+ *  lstat for the names as OpenCode looks them up, and anything but "not there" counts as there. */
+export function refuseConfigAbove(dir: string): void {
+  const wanted = new Set(CONFIG_NAMES);
+  for (let at = dirname(dir); ; at = dirname(at)) {
+    let held: string[];
+    try {
+      held = readdirSync(at).filter((name) => wanted.has(name.toLowerCase()));
+    } catch {
+      held = CONFIG_NAMES.filter((name) => {
+        try {
+          lstatSync(join(at, name));
+          return true;
+        } catch (error) {
+          return (error as NodeJS.ErrnoException).code !== "ENOENT";
+        }
+      });
     }
-    if (there === "foreign") throw new Error(`opencode: ${git} is there and no drive laid it: OpenCode's project would be that repository, and it reads config from its top down`);
-    const other = there.owner;
-    if (!other || !running(other)) {
-      rmSync(git, { recursive: true, force: true });
-      continue;
+    if (held.length > 0) {
+      throw new Error(`opencode: ${at} holds ${held.join(", ")}, OpenCode config in a folder above its working directory, so no OpenCode drive starts under it: take ${held.length === 1 ? "it" : "them"} away`);
     }
-    if (Date.now() >= until) {
-      throw new Error(`opencode: ${git} is held by another drive that still runs (process ${other.pid}, since ${other.started}), which did not end within ${Math.round(waitMs / 1000)} s: two drives in one working directory would share one project root`);
-    }
-    await new Promise<void>((resolve) => {
-      const done = () => {
-        clearTimeout(timer);
-        signal.removeEventListener("abort", done);
-        resolve();
-      };
-      const timer = setTimeout(done, HOLD_POLL_MS);
-      signal.addEventListener("abort", done, { once: true });
-    });
+    if (dirname(at) === at) return;
   }
 }
 
-/** Take away `owner`'s repository at `dir`; anything else there, another drive's repository among it, stays. */
-export function clearProjectRoot(dir: string, owner: RootOwner): void {
-  const git = join(dir, ".git");
-  try {
-    const there = found(git);
-    if (typeof there === "object" && there.owner?.id === owner.id) rmSync(git, { recursive: true, force: true });
-  } finally {
-    held.delete(owner.id);
-  }
-}
-
-/** Watch `owner`'s repository at `dir` while the drive runs: `lost` is called once, at once, when it is no longer there as
- *  the drive laid it (taken away, replaced, its mark changed). The pinned build resolves a location's project once, at
- *  its first request, and keeps it; but a location first asked after the repository went (its v2 `/api/*` routes, with no
- *  directory) is resolved from a folder above, and that folder's plugins run in OpenCode's process. So the drive does not
- *  run on: `lost` stops it. The folder is watched, and read again each second too. Returns the watch's end. */
-export function watchProjectRoot(dir: string, owner: RootOwner, lost: (why: string) => void): () => void {
-  const git = join(dir, ".git");
-  let ended = false;
-  let watcher: FSWatcher | undefined;
-  const end = () => {
-    ended = true;
-    clearInterval(timer);
-    watcher?.close();
-  };
-  const check = () => {
-    if (ended) return;
-    const there = found(git);
-    if (typeof there === "object" && there.owner?.id === owner.id) return;
-    end();
-    lost(`${git}, the drive's project root, is ${there === "absent" ? "gone" : "no longer the repository the drive laid"}`);
-  };
-  const timer = setInterval(check, WATCH_POLL_MS);
-  timer.unref();
-  try {
-    watcher = watch(dir, check);
-    watcher.on("error", check);
-  } catch {
-    // No watch on this folder: the poll alone.
-  }
-  check();
-  return end;
+/** Take away the drive's folder whole; a link in it is removed, never followed. */
+export function removeProjectRoot(dir: string): void {
+  rmSync(dir, { recursive: true, force: true });
 }
 
 /** Refuse the drive unless git, run as OpenCode will run it (its environment, under the host's confinement), says `dir`

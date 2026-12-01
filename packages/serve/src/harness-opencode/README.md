@@ -27,22 +27,22 @@ install line. `OPENCODE_BIN` names a binary in place of the platform package's.
 
 - **One `opencode serve` per drive.** Each drive of a session starts the pinned `opencode serve` on the loopback
   interface, with a password of its own, in fresh private directories (its HOME and XDG config, data, cache and state).
-  It runs in the host's workspace when the host names one (`io.cwd`), else in an empty directory of the session's. Its
-  environment is an allowlist: `PATH`, `LANG`, `TZ`, its own directories, its config and OpenCode's own switches (no
+  It runs in a fresh folder of the drive's own (below); the model is told the host's workspace (`io.cwd`) is its
+  working directory, which the host's file tools take as the run's folder. Its environment is an allowlist: `PATH`, `LANG`, `TZ`, its own directories, its config and OpenCode's own switches (no
   autoupdate, no model list fetch, no language server download, no default plugins, no `~/.claude`, no external skills,
   no project config). Nothing else of the host's reaches it, and its process group ends with the drive.
 - **No config from above its working directory.** The pinned build reads `.opencode/` and `opencode.json` from every
   folder between its working directory and its project's root, and imports the plugins they name, whatever its
-  project-config switch says; with no git repository that root is `/`. Each drive lays an empty repository at the
-  working directory (its `.git`, taken away when the drive ends) and checks with git that the folder is that repository's
-  top, so OpenCode's project is the working directory and no folder above it is read. A drive needs git on `PATH`, and
-  refuses to start in a folder whose `.git` is not one a drive laid. The repository is the drive's lock on the folder: its
-  mark names the drive (a random id, its process, when), a drive takes away only its own, and a drive that finds one a
-  running drive holds (a lost claim's, still ending) waits up to a minute for it, then refuses; a dead drive's is laid
-  fresh. A stop ends the wait and kills git's check. Once OpenCode listens the drive asks its v2 routes once, so their
-  project is resolved while the repository is there. A drive whose repository goes away or changes while it runs, for any
-  reason, is stopped at once and its turn fails: a v2 route first asked after that would take a folder above as its
-  project and import that folder's plugins.
+  project-config switch says. Its project's root is the nearest folder up with a `.git` (`/` with none), and no switch
+  of the build's names another. So each drive runs OpenCode in a folder made for it alone: a fresh, unpredictable name
+  (`mkdtemp`, 0700) in the session's folder, holding nothing but an empty repository. OpenCode's project is that folder,
+  and its walks stop there, whatever any folder above it holds or comes to hold. The folder goes, whole, with the drive.
+  Backstops, each refusing the drive before OpenCode starts: no folder above the drive's, up to `/`, may hold
+  `.opencode`, `opencode.json` or `opencode.jsonc` in any case and of any kind (a link is never followed), and the
+  refusal names the folder; git must take the folder as its repository's top (a drive needs git on `PATH`); and the
+  folder must hold only its repository. Once OpenCode listens, and before any prompt, OpenCode itself must say that
+  folder is both its working directory and its project (`/path`, `/api/location`), or the drive stops. A stop kills
+  git's check.
 - **The host's tools only.** Every OpenCode tool is denied, and the host's tools reach it as one MCP server of the
   adapter's own on the loopback interface, behind a key of the session's. OpenCode names them `hands_<tool>` to the
   model; every event the adapter reports uses the host's own names. Each call is a kernel effect, whose intent is

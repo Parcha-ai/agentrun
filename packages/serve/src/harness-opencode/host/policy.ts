@@ -50,9 +50,33 @@ export interface OpenCodePolicyOptions {
   maxOutputTokens?: number;
   /** Told of each function call an answer carries, before OpenCode has that part of the answer. */
   onCall?: (call: WatchedCall) => void;
+  /** OpenCode's working directory for the drive (`opened`, once laid) and the folder the model is told of in its place
+   *  (`shown`, the host's working directory, which the session's tools take as the run's folder): the system prompt's
+   *  `<env>` lines (opencode/src/session/system.ts:76-84) name `shown`, and say no repository, as before the drive had
+   *  a folder of its own. */
+  directory?: { opened: () => string | undefined; shown: string };
 }
 
 const isPlain = (value: unknown): value is Record<string, unknown> => typeof value === "object" && value !== null && !Array.isArray(value);
+
+/** The input with each system or developer message's `<env>` lines naming `shown` where OpenCode wrote `opened`. */
+function shownDirectory(input: unknown, opened: string, shown: string): unknown {
+  if (!Array.isArray(input)) return input;
+  const rewrite = (text: string): string => {
+    const working = `\n  Working directory: ${opened}\n`;
+    if (!text.includes(working)) return text;
+    return text
+      .split(working).join(`\n  Working directory: ${shown}\n`)
+      .split(`\n  Workspace root folder: ${opened}\n`).join(`\n  Workspace root folder: ${shown}\n`)
+      .split("\n  Is directory a git repo: yes\n").join("\n  Is directory a git repo: no\n");
+  };
+  return input.map((item) => {
+    if (!isPlain(item) || (item.role !== "system" && item.role !== "developer")) return item;
+    if (typeof item.content === "string") return { ...item, content: rewrite(item.content) };
+    if (!Array.isArray(item.content)) return item;
+    return { ...item, content: item.content.map((part) => (isPlain(part) && typeof part.text === "string" ? { ...part, text: rewrite(part.text) } : part)) };
+  });
+}
 
 /** The session's own function tools, every other function dropped; a tool of any other kind is refused. */
 function ownTools(tools: unknown, allowed: ReadonlySet<string>): unknown[] {
@@ -398,6 +422,8 @@ export function openCodePolicy(options: OpenCodePolicyOptions): ProviderPolicy {
         delete out.tool_choice;
       }
       if (out.tool_choice !== undefined) out.tool_choice = toolChoice(out.tool_choice, own);
+      const opened = context?.host === undefined ? options.directory?.opened() : undefined;
+      if (opened !== undefined) out.input = shownDirectory(out.input, opened, options.directory!.shown);
       const asked = typeof out.max_output_tokens === "number" && out.max_output_tokens > 0 ? out.max_output_tokens : maxOutputTokens;
       return { ...out, model: options.model, store: false, max_output_tokens: Math.min(asked, maxOutputTokens) };
     },
