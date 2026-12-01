@@ -19,6 +19,7 @@ import { COMPUTER_UNAVAILABLE_CODE } from "./computer-lost.js";
 import { CAP_LIMITS } from "./cap.js";
 import { MAX_NEEDS, NEED_NAME } from "./computer-needs.js";
 import { LEARN_FLOOR, RUNNER_REFUSED_CODE } from "./runner/presence.js";
+import { CODE_NODES_OFF_CODE } from "./runner/code-nodes-off.js";
 import { TAKE_OVER_MINUTES } from "./computer-routes.js";
 import { VIEWER_CREDENTIAL_MS } from "./viewer-credential.js";
 import { HOLD_MAX_MINUTES, HOLD_MINUTES } from "./computer-held.js";
@@ -5590,9 +5591,9 @@ export function openapiDocument(capabilityOf: (operationId: string) => string | 
   noted.push("ErrorBody.code");
   // A failed run's own codes beside the contract's (store-view.ts errorOfRow): a run whose sandbox was lost more times than
   // its claim starts new ones (computer-lost.ts), and a run still queued while every runner here refused to claim
-  // (runner/presence.ts).
+  // (runner/presence.ts), and a workflow run that reached a code node on a runner that runs none (runner/code-nodes-off.ts).
   const runErrorCode = schemas.RunErrorCode as Json & { enum?: string[] };
-  const runOwn = [COMPUTER_UNAVAILABLE_CODE, RUNNER_REFUSED_CODE].filter((code) => Array.isArray(runErrorCode.enum) && !runErrorCode.enum.includes(code));
+  const runOwn = [COMPUTER_UNAVAILABLE_CODE, RUNNER_REFUSED_CODE, CODE_NODES_OFF_CODE].filter((code) => Array.isArray(runErrorCode.enum) && !runErrorCode.enum.includes(code));
   if (runOwn.length) {
     runErrorCode.enum = [...runErrorCode.enum!, ...runOwn];
     runErrorCode["x-agentrun-serve"] = "runners/1";
