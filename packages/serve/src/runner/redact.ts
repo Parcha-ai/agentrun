@@ -4,16 +4,19 @@
 // function made here, which puts "[redacted]" in place of every secret value the runner holds, in every form a value
 // can take in text (key-refusal.ts redactedAnswer: as written, JSON-escaped, base64, hex and percent-encoded).
 import { heldNumber, redactedAnswer } from "../key-refusal.js";
-import { MIN_SECRET } from "../learn/secrets.js";
-import { hostSecrets, keptSecrets, SECRET_NAMES } from "../secrets.js";
+import { heldNeedles, MIN_SECRET } from "../learn/secrets.js";
+import { cutAt, merged } from "../redact/match.js";
+import { heldSpans } from "../secret-rules.js";
+import { hostSecrets, keptSecrets, offeredHostSecrets, SECRET_NAMES } from "../secrets.js";
 import { planOf } from "../chatgpt-plan.js";
+import { ClaimRefused } from "./loop-contract.js";
 
 /** Text with every secret value the redactor holds cut out. `heldValues()`, when the redactor knows them: every value it
  *  cuts, for the live ticker alone (live-ticker.ts), which must cut what is not whole text (a value still streaming, whose
  *  tail is held back; a number; an object's names). A redactor without it cuts text only. The values are raw secrets: only
  *  ever a function's answer, never a field, and the function itself is not enumerable (withHeldValues), so a redactor or
  *  anything holding one that is logged, put on a run or serialized shows none of them. */
-export type Redact = ((text: string) => string) & { readonly heldValues?: () => readonly string[] };
+export type Redact = ((text: string) => string) & { readonly heldValues?: () => readonly string[]; readonly offered?: () => number };
 
 /** `cut` answering `heldValues()`, the function defined not enumerable: JSON.stringify and util.inspect of the redactor,
  *  or of an object holding it, show no value it holds. */
@@ -21,8 +24,17 @@ function withHeldValues(cut: (text: string) => string, heldValues: () => readonl
   return Object.defineProperty(cut, "heldValues", { value: heldValues, enumerable: false });
 }
 
+/** `cut` answering `offered()`: how many values it was handed, those it left out (shorter than MIN_SECRET) included. Not
+ *  enumerable, as heldValues. */
+function withOffered<R extends Redact>(cut: R, offered: () => number): R {
+  return Object.defineProperty(cut, "offered", { value: offered, enumerable: false });
+}
+
 /** What leaves text as it is: a runner given no secrets to cut. */
 export const keepText: Redact = withHeldValues((text) => text, () => []);
+
+/** How many values `values` holds that are any secret at all: whitespace alone is none. */
+const offeredOf = (values: readonly string[]): number => new Set(values.filter((value) => value.trim() !== "")).size;
 
 /** Every secret value `env` holds for the runner: the server's held secrets, the MCP credentials and every key-, token-,
  *  secret- or password-named value (secrets.ts hostSecrets), and the value `env` itself gives each launcher name (a
@@ -35,17 +47,87 @@ export function runnerSecrets(env: NodeJS.ProcessEnv, extra: readonly string[] =
   return keptSecrets([...hostSecrets(env), ...own, ...extra], env);
 }
 
-/** The redactor over `values`: each one, in every form, replaced with "[redacted]". With none, text is left as it is. */
-export function secretRedactor(values: readonly string[]): Redact {
-  const kept = [...new Set(values.filter((value) => value.replace(/\s+/g, "").length >= MIN_SECRET))];
-  if (kept.length === 0) return keepText;
-  return withHeldValues((text) => (text ? redactedAnswer(text, kept) : text), () => kept);
+/** Every secret value `env` holds for the runner as runnerSecrets reads them, each one shorter than MIN_SECRET among
+ *  them (whitespace alone is none): what the runner's redactor is offered, which leaves the short ones out and counts
+ *  them (Redact.offered, mustSeed). */
+export function offeredSecrets(env: NodeJS.ProcessEnv, extra: readonly string[] = []): string[] {
+  return offeredHostSecrets(env, [...SECRET_NAMES.map((name) => env[name] ?? ""), ...extra]);
 }
 
-/** The redactor over every secret this process's environment holds (runnerSecrets): a runner's default when it is
+/** The redactor over `values`: each one, in every form, replaced with "[redacted]". With none, text is left as it is.
+ *  It counts every value it was handed (`offered`), one it leaves out (shorter than MIN_SECRET) too. */
+export function secretRedactor(values: readonly string[]): Redact {
+  const kept = [...new Set(values.filter((value) => value.replace(/\s+/g, "").length >= MIN_SECRET))];
+  const offered = offeredOf(values);
+  if (kept.length === 0) return offered === 0 ? keepText : withOffered(withHeldValues((text) => text, () => []), () => offered);
+  return withOffered(withHeldValues((text) => (text ? redactedAnswer(text, kept) : text), () => kept), () => offered);
+}
+
+/** The redactor over every secret this process's environment holds (offeredSecrets): a runner's default when it is
  *  handed none, so a runner started with none still cuts the keys it was started with. The one place the runner's
  *  redactor reads the environment; runner.ts reads no environment or argv itself. */
-export const processSecretRedactor = (): Redact => secretRedactor(runnerSecrets(process.env));
+export const processSecretRedactor = (): Redact => secretRedactor(offeredSecrets(process.env));
+
+/** The words a claim is refused in when the runner holds a secret its redactor cuts none of (mustSeed). */
+export const UNSEEDED_WORDS = "This run did not start: the runner holds secrets, but each one is shorter than 8 characters, so its redactor would cut none of them from the run's model requests and records. Give the runner its secrets in full, or remove the short ones.";
+
+/** A throw (ClaimRefused, in UNSEEDED_WORDS) when `redact` holds no value to cut while it was handed one or more (each
+ *  shorter than MIN_SECRET, so left out): a runner that holds a secret never runs a claim with a redactor that cuts
+ *  nothing. A redactor that knows neither its values nor what it was handed (a caller's own) is its caller's to vouch for. */
+export function mustSeed(redact: Redact): void {
+  const values = redact.heldValues?.();
+  if (values === undefined || values.length > 0) return;
+  if ((redact.offered?.() ?? 0) > 0) throw new ClaimRefused(UNSEEDED_WORDS);
+}
+
+/** The cut of a run's model requests (ModelPort.cutRequest): `text` with every place a value `redact` holds stands, in
+ *  each form its held rule finds in place (secret-rules.ts heldSpans: as written, JSON-escaped, base64 and base64url at
+ *  each offset, percent-encoded, hex, folded, split by one run of blanks), put as "[redacted]", and the rest of the text
+ *  as it was, so a request stays the request it was (an image's base64, a tool's arguments) less the secrets in it. Its
+ *  forms are found again only when the values change (a claim holds more). A redactor that does not know its values
+ *  cuts `text` with itself, whole. */
+export function requestCut(redact: Redact): (text: string) => string {
+  let values: readonly string[] = [];
+  let shortest = Infinity;
+  /** Each text of CUT_KEPT_MIN characters or more cut since the values last changed, and its cut: a conversation's
+   *  every request carries its history again, which is cut once. At most CUT_KEPT_CHARS characters of texts, the
+   *  oldest let go first. */
+  const kept = new Map<string, string>();
+  let keptChars = 0;
+  const ready = (now: readonly string[]): void => {
+    if (now.length === values.length && now.every((value, at) => value === values[at])) return;
+    values = [...now];
+    kept.clear();
+    keptChars = 0;
+    const needles = heldNeedles(values);
+    shortest = Math.min(...[...needles.forms, ...needles.hexes, ...needles.folds].filter(Boolean).map((form) => form.length));
+  };
+  return (text) => {
+    if (!text) return text;
+    const now = redact.heldValues?.();
+    if (now === undefined) return redact(text);
+    ready(now);
+    if (values.length === 0 || text.length < shortest) return text;
+    const known = kept.get(text);
+    if (known !== undefined) return known;
+    const spans = merged(heldSpans(text, values));
+    const out = spans.length ? cutAt(text, spans) : text;
+    if (text.length >= CUT_KEPT_MIN && text.length <= CUT_KEPT_CHARS) {
+      kept.set(text, out);
+      keptChars += text.length;
+      for (const [old] of kept) {
+        if (keptChars <= CUT_KEPT_CHARS) break;
+        kept.delete(old);
+        keptChars -= old.length;
+      }
+    }
+    return out;
+  };
+}
+
+/** The shortest text requestCut keeps its cut of, and how many characters of texts it keeps at most. */
+const CUT_KEPT_MIN = 64;
+const CUT_KEPT_CHARS = 8_000_000;
 
 /** A redactor that takes more values as the runner opens them (`hold`): the runner's one is this, so a key a claim opens
  *  from the store (claim-secrets.ts) is cut everywhere the runner's redactor reaches, as a key in its environment is. */
@@ -81,8 +163,13 @@ export function heldRedactor(base: Redact): HeldRedact {
     const once = base(text);
     return once && held.size ? redactedAnswer(once, [...held]) : once;
   }) as HeldRedact;
+  /** Every value handed to `hold`, kept or left out. */
+  const offered = new Set<string>();
   cut.hold = (values) => {
-    for (const value of values) if (value.replace(/\s+/g, "").length >= MIN_SECRET) held.add(value);
+    for (const value of values) {
+      if (value.trim() !== "") offered.add(value);
+      if (value.replace(/\s+/g, "").length >= MIN_SECRET) held.add(value);
+    }
   };
   cut.carry = (runId, values) => {
     cut.hold(values);
@@ -100,6 +187,7 @@ export function heldRedactor(base: Redact): HeldRedact {
   // Its values are the base's and every one held since; a base that does not know its own leaves them unknown.
   const known = base.heldValues;
   if (known) withHeldValues(cut, () => [...new Set([...known(), ...held])]);
+  withOffered(cut, () => (base.offered?.() ?? 0) + offered.size);
   return cut;
 }
 
@@ -145,7 +233,9 @@ export function cutDeep<T>(value: T, cut: Redact, names = false): T {
 /** The secrets a claim opened from the store (`env`, claimSecrets' environment for the run) held by `redact`, the run's
  *  one redactor, so a host tool's or a provider's error that echoes one is cut in the run's record, its end and its logs. */
 export function holdClaimed(redact: HeldRedact, env: NodeJS.ProcessEnv): void {
-  redact.hold(runnerSecrets(env));
+  redact.hold(offeredSecrets(env));
+  // A claim that opened secrets its redactor cuts none of is refused before anything of the run runs.
+  mustSeed(redact);
   // A ChatGPT plan's tokens, each one as the claim reads or renews it.
   planOf(env)?.watch((tokens) => redact.hold(tokens));
 }

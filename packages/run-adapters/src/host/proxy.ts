@@ -633,6 +633,36 @@ export interface ModelProxyHooks {
   note?(model: string, request?: NoteRequest): string | undefined;
   /** The note `note` gave back (ModelPort.noteReturned): the request that took it left before `beforeRequest`. */
   noteReturned?(note: string): void;
+  /** The host's cut of what a request carries (ModelPort.cutRequest): every string of the body its policy shaped (each
+   *  value, each object's name, and a number's digits) passes through it before anything reads the body (cutBody), so
+   *  the provider is sent, and the request is measured, counted and booked on, the cut body alone. A cut that throws
+   *  refuses the request unsent: a body is never sent uncut. Absent: the body goes as its policy shaped it. */
+  cutRequest?(text: string): string;
+}
+
+/** `body` with every string in it given to `cut` and sent as it returns it: each value, and each object's name (two
+ *  names cut to one are both kept, the later ones numbered " (2)", " (3)"). A number whose digits `cut` changes is sent
+ *  as REDACTED (a held value of digits alone, written as a JSON number). Everything else is as it was. */
+export function cutBody(body: unknown, cut: (text: string) => string): unknown {
+  const walk = (one: unknown): unknown => {
+    if (typeof one === "string") return cut(one);
+    if (typeof one === "number") {
+      const digits = String(one);
+      return cut(digits) === digits ? one : REDACTED;
+    }
+    if (Array.isArray(one)) return one.map(walk);
+    if (one === null || typeof one !== "object") return one;
+    const out: Record<string, unknown> = {};
+    for (const key of Object.keys(one)) {
+      const once = cut(key);
+      let name = once;
+      for (let n = 2; Object.hasOwn(out, name); n++) name = `${once} (${n})`;
+      // Defined, not assigned: a name such as `__proto__` stays a name of the body's.
+      Object.defineProperty(out, name, { value: walk((one as Record<string, unknown>)[key]), enumerable: true, writable: true, configurable: true });
+    }
+    return out;
+  };
+  return walk(body);
 }
 
 export interface ModelProxyOptions {
@@ -1377,6 +1407,16 @@ export async function startModelProxy(options: ModelProxyOptions, key: string): 
     } catch (error) {
       const e = error as ProxyRefusal;
       return refuse(res, e instanceof ProxyRefusal ? e.status : 400, e instanceof ProxyRefusal ? e.message : "the body was refused", req);
+    }
+    // The body cut by the host (ModelProxyHooks.cutRequest) before anything reads it: what it is measured, counted, noted
+    // and booked on below is what is sent. A cut that fails refuses the request unsent, in words that carry none of it.
+    if (hooks.cutRequest) {
+      try {
+        body = cutBody(body, hooks.cutRequest) as Record<string, unknown>;
+      } catch (error) {
+        say(`model proxy (${policy.id}): the host could not cut the request's body; it was not sent`, { error: String((error as Error)?.name ?? "Error") });
+        return refuse(res, refusedStatus, "refused before it was sent: the runner could not cut its secrets from the request", req);
+      }
     }
     // The model this request is for, as the policy read it from the body it checked: the runner is asked about it, and
     // it is priced at its rate.

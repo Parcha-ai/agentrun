@@ -49,7 +49,7 @@ import type { NodeLine } from "../pause.js";
 import { cutStrings } from "../key-refusal.js";
 import { CLOSE_MS } from "./loop.js";
 import { type CapRefusal, PAUSED_WORDS, type WorkflowCapRule, type WorkflowHostHooks, type WorkflowRunSpec, type WorkflowSpecRun } from "./workflow-loop.js";
-import { holdClaimed, mustHold } from "./redact.js";
+import { holdClaimed, mustHold, requestCut } from "./redact.js";
 import { holdStored } from "./store-secrets.js";
 import { type DecisionDriver, type NodeToolBinding, type PollDriver, type WorkflowCap, workflowHost, type WorkflowHostDeps } from "./workflow-host.js";
 import type { Journal, Store } from "../store/store.js";
@@ -446,6 +446,8 @@ export function workflowSpecOf(deps: WorkflowSpecDeps): (claim: { runId: string;
           label: SESSION,
           // The model booking is the run's rule itself (no second booking); a refusal parks the run through the loop's hook.
           beforeRequest: parkOnRefusal(run.before, hooks, flight, steps),
+          // Every request its model nodes' proxies forward, cut of every secret the runner holds before it leaves.
+          cutRequest: requestCut(redact),
           // A model node's request billed past the bound its hold was priced on: the cap's warn line (print.ts warnHoldShort).
           onEvent: async (event) => {
             if (event.type === "request_start") await deps.store.flush();
@@ -566,7 +568,7 @@ export function pauseAtEffects(cap: WorkflowCap, hooks: Pick<WorkflowHostHooks, 
  *  stop cut short is booked only once its proxy sees the provider's side end, which can be after its node ended, and the
  *  run's end waits for it (bookingsSettled), as the pi adapter's loop does. */
 function deferredHooks() {
-  let port: { beforeRequest(r: unknown): Promise<unknown>; afterRequest(u: unknown, t?: unknown, e?: unknown): Promise<void>; responded?(ids: unknown, t?: unknown): Promise<void>; note?(m: string, r?: unknown): string | undefined; noteReturned?(n: string): void } | undefined;
+  let port: { beforeRequest(r: unknown): Promise<unknown>; afterRequest(u: unknown, t?: unknown, e?: unknown): Promise<void>; responded?(ids: unknown, t?: unknown): Promise<void>; note?(m: string, r?: unknown): string | undefined; noteReturned?(n: string): void; cutRequest?(text: string): string } | undefined;
   let loop: WorkflowHostHooks | undefined;
   let unbooked = 0;
   const bookedAll: (() => void)[] = [];
@@ -588,6 +590,12 @@ function deferredHooks() {
       responded: (ids: never, ticket?: never) => (port ?? missing()).responded?.(ids, ticket) ?? Promise.resolve(),
       note: (model: never, request?: never) => (port ?? missing()).note?.(model, request),
       noteReturned: (note: never) => (port ?? missing()).noteReturned?.(note),
+      // A booking with no cut throws, and the proxy refuses the request unsent: a model node's body never leaves uncut.
+      cutRequest: (text: string): string => {
+        const cut = (port ?? missing()).cutRequest;
+        if (!cut) throw new Error("a workflow model request's booking has no cut of the runner's secrets");
+        return cut(text);
+      },
     },
     setPort: (p: typeof port) => { port = p; },
     /** Waits, at most CLOSE_MS, until every request admitted is booked, and says how many are still not. Past the bound

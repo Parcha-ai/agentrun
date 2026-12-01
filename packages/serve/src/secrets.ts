@@ -115,12 +115,24 @@ const SECRET_NAME = /(?:^|_)(?:KEY|TOKEN|SECRET|PASSWORD)$/i;
  *  every other key, token, secret or password `env` names, and each OTLP header value and endpoint credential
  *  (keptSecrets). One shorter than the checker's MIN_SECRET, whitespace aside, matches too much text by chance to be
  *  refused, and is left out, an OTLP header value's too. */
-export const hostSecrets = (env: NodeJS.ProcessEnv, stored?: StoredKeys): string[] => {
+export const hostSecrets = (env: NodeJS.ProcessEnv, stored?: StoredKeys): string[] => keptSecrets(secretsRead(env, stored), env);
+
+/** Every value hostSecrets reads, before the MIN_SECRET floor: each launcher name's as this process holds it (and the key
+ *  `stored` reads under it), each MCP credential, seal key and held token, and every key-, token-, secret- or
+ *  password-named value of `env`. Empty ones included; the OTLP ones are keptSecrets'. */
+function secretsRead(env: NodeJS.ProcessEnv, stored?: StoredKeys): string[] {
   // AGENTRUN_TOKENS's each secret too, not only the list whole (api-token.ts secretValues).
   const held = [...SECRET_NAMES.flatMap((name) => [...secretValues(name, secret(name) ?? ""), stored?.(name) ?? ""]), ...mcpSecretValues(mcpCredentials()), ...sealKeys.keys(), ...heldTokens];
   const named = Object.entries(env).filter(([name]) => SECRET_NAME.test(name) && !SECRET_NAMES.includes(name)).map(([, value]) => value ?? "");
-  return keptSecrets([...held, ...named], env);
-};
+  return [...held, ...named];
+}
+
+/** Every secret value hostSecrets reads of `env` with `extra`, and each OTLP header value and endpoint credential, at any
+ *  length (whitespace alone is none): what the runner's redactor is offered (runner/redact.ts offeredSecrets), the ones
+ *  shorter than MIN_SECRET among them, which it leaves out, so it can tell a runner that holds secrets it cuts none of
+ *  (runner/redact.ts mustSeed). */
+export const offeredHostSecrets = (env: NodeJS.ProcessEnv, extra: readonly string[] = []): string[] =>
+  [...new Set([...secretsRead(env), ...extra, ...otlpValues(env, true)])].filter((value) => value.trim() !== "");
 
 /** The seal keys this process's open stores were booted with (seal-key.ts bootSealKey), by how many hold each: several
  *  data directories in one process each keep their own. Never read as a secret by name (each holder passes its own key
