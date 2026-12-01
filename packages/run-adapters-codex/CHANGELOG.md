@@ -2,6 +2,13 @@
 
 ## [Unreleased]
 
+## 0.1.0-beta.80 (2026-12-01)
+
+**Breaking:**
+
+- The adapter now checks Codex's code-mode host (`codex-code-mode-host`, the binary a code-mode model's `exec` runs in) against a pinned sha256 per target, as it checks Codex's own binary. It looks for the host where Codex does, from the real path of Codex's binary (a link to Codex leads to the folder of the file it links to). In a package's layout (a `codex-package.json` in the folder above `bin/`), that is the package's `codex-resources/` when the host is there, and otherwise the host beside Codex. A host in the other place is checked too. A host that is not the pinned build is refused with `CodexPinMismatch` (pin `code_mode_host_sha256`), and a missing one with `CodexNotInstalled`, before any run starts. A check that passed is kept for the process only while the binary and each host stay the same files, unchanged. `codexPins()` now includes `hostSha256`, and `CODE_MODE_HOST_SHA256` is exported. <!-- changes/codex-code-mode-host-pin.md -->
+  A platform the pins list no host for is refused with `CodexPinMismatch` (pin `code_mode_host_sha256`). Pins of a caller's own that leave out `hostSha256` are refused the same way; set `hostSha256: null` to leave the host unchecked, for example for a binary that runs no code-mode model.
+
 ## 0.1.0-beta.75 (2026-11-30)
 
 - On Codex, a call a person denied is no longer made again. When an `exec` waited for a person's approval, the model was told afterwards that its script "was cut short (the session stopped)". It read the denial as a crash to retry past, and asked the person the same question until they cancelled. The output now says the script stopped at a call that waited for approval. When the call was refused, because the person declined it or because the tool was set to deny while the call waited, the output adds that the refusal is an answer: the model should finish without the call or say what it needed it for. <!-- changes/codex-declined-call-not-retried.md -->
