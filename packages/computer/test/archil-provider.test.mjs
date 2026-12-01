@@ -542,30 +542,39 @@ test("the conformance CLI runs a module's own cases beside the suite's: --only n
 	assert.equal(code, 3, "a run of one case leaves Core out: partial");
 });
 
-test("on the fake, the module's own cases, the provider group's Core cases and the disk cases that need no disk pass, and nothing is left", async () => {
+/** The suite's disk cases: each run folder case, durability, the region refusal, and the undeclared kinds' case. */
+const DISK_CASES = ["mount.run-folder-disk", "mount.disk-durable", "mount.disk-region", "mount.undeclared-kind"];
+
+/** The suite's cases of `ids`, each found. */
+async function casesOf(ids) {
+	const { conformanceCases } = await import("../dist/conformance/index.js");
+	const found = conformanceCases.filter((one) => ids.includes(one.id));
+	assert.deepEqual(found.map(({ id }) => id).sort(), [...ids].sort(), "the suite holds each case");
+	return found;
+}
+
+test("on the fake, the module's own cases, the provider group's Core cases and the disk cases pass, the disk's folders read outside through the disk, and nothing is left", async () => {
 	const { conformanceCases, runConformance } = await import("../dist/conformance/index.js");
 	const { cases } = await sandboxModule();
 	const { vendor, provider } = await setup();
 	const core = conformanceCases.filter((one) => one.group === "provider" && one.level === "core" && one.id !== "provider.deadline");
-	const disk = conformanceCases.filter((one) => ["mount.disk-region", "mount.undeclared-kind"].includes(one.id));
-	assert.equal(disk.length, 2, "the disk region case and the undeclared kinds' case");
-	// A disk run folder whose outside is a map: the region case needs its mount alone.
-	const outside = new Map();
-	const mountFor = (kind) =>
-		kind !== "disk"
-			? undefined
-			: {
-					mount: { kind: "disk", disk: DISK, region: REGION, folder: "agents/conformance/runs/c0123456789ab/work" },
-					run: "c0123456789ab",
-					read: async (path) => outside.get(path),
-					write: async (path, data) => void outside.set(path, data),
-					close: async () => outside.clear(),
-				};
+	const disk = await casesOf(DISK_CASES);
+	const mountFor = (kind) => (kind === "disk" ? vendor.diskFolder() : undefined);
 	const report = await runConformance(provider, { image: IMAGE, cases: [...core, ...disk, ...cases], mountFor, caseTimeoutMs: 20_000, cleanupTimeoutMs: 5_000 });
 	assert.deepEqual(
 		report.results.filter(({ status }) => status !== "pass").map(({ id, status, reason }) => `${id} ${status}: ${reason}`),
 		[],
 	);
 	assert.deepEqual(report.cleanup.sweep.stillThere, []);
+	assert.deepEqual([...vendor.records.values()].filter((rec) => rec.status !== "deleted").map((rec) => rec.name), [], "every sandbox made was deleted");
+});
+
+test("mount.disk-durable fails on a fake whose delete loses what the sandbox wrote at /workspace, naming the file files.write made", async () => {
+	const { runConformance } = await import("../dist/conformance/index.js");
+	const { vendor, provider } = await setup({}, { loses: true });
+	const report = await runConformance(provider, { image: IMAGE, cases: await casesOf(["mount.disk-durable"]), mountFor: (kind) => (kind === "disk" ? vendor.diskFolder() : undefined), caseTimeoutMs: 20_000, cleanupTimeoutMs: 5_000 });
+	const [result] = report.results;
+	assert.equal(result.status, "fail", JSON.stringify(result));
+	assert.match(result.reason, /durable-[0-9a-f]{12}\.txt, written by files\.write, read outside once the computer is released: expected "written inside, then the computer released [0-9a-f]{12}\\n", got undefined/);
 	assert.deepEqual([...vendor.records.values()].filter((rec) => rec.status !== "deleted").map((rec) => rec.name), [], "every sandbox made was deleted");
 });

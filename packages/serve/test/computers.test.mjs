@@ -381,6 +381,35 @@ test("each provider's folder is the one a run's claim holds for its computer, pe
   assert.deepEqual([...seen].sort(), ["archil", "bind", "sync", null].sort(), "every kind is reached");
 });
 
+/** Why Archil's sandbox holds no run's folder on this server, in either mode's words: its folder is a disk mount. */
+const ARCHIL_DISK_WHY = "Archil holds the run's folder on an Archil disk it mounts itself, and this server makes no such mount yet";
+
+test("a provider whose required setting this server names no value for is not ready, in words naming the setting, its key saved or not and in either mode (Archil's archilRegion); a save of its key answers so too", async (t) => {
+  const UNSET = "Archil needs its archilRegion setting, and this server names none";
+  for (const mode of ["local", "disk"]) {
+    for (const env of [undefined, { ARCHIL_API_KEY: "fake-test-key" }]) {
+      const row = providerOf(await (await setup(t, { mode, ...(env ? { env } : {}) })).routes.view(), "sandbox", "archil");
+      assert.deepEqual([row.ready, row.why], [false, UNSET], `${mode}, its key ${env ? "set" : "not saved"}`);
+    }
+    const saved = await (await setup(t, { mode })).routes.saveKeys("archil", { ARCHIL_API_KEY: "fake-test-key" });
+    assert.deepEqual([saved.secrets[0].set, saved.ready, saved.why], [true, false, UNSET], `${mode}: the key saved, the region still named by none`);
+  }
+});
+
+test("Archil's sandbox never holds a synced folder: with its key saved and its region named, the view says no folder and not ready, and the claim refuses it, in words naming the disk mount", async (t) => {
+  const env = { ARCHIL_API_KEY: "fake-test-key" };
+  const settings = { archilRegion: "aws-us-east-1" };
+  const registry = await registryHere(KINDS, async (name) => env[name], (id) => settingOptions(id, settings, KEY_TABLE));
+  const keysOf = async (id) => (id === "archil" ? env : {});
+  const view = await (await setup(t, { mode: "disk", env, settings })).routes.view();
+  const row = providerOf(view, "sandbox", "archil");
+  assert.deepEqual([row.folder, row.ready, row.why, row.shell], [null, false, `Archil can't mount the owner's disk this server keeps run folders on (${ARCHIL_DISK_WHY}): set this agent's computer to a sandbox that mounts it, or none (Settings → Computers)`, "none"]);
+  const resolved = await resolveComputer({ kind: "sandbox", provider: "archil" }, 2, registry, { keysOf, settings, answers: async () => true, launch: async () => { throw new Error("nothing starts"); } });
+  assert.deepEqual(resolved, { refused: `An Archil sandbox can't hold the run's folder from Archil (${ARCHIL_DISK_WHY}): pick another sandbox for this agent's computer in Settings → Computers.` });
+  const local = providerOf(await (await setup(t, { mode: "local", env, settings })).routes.view(), "sandbox", "archil");
+  assert.deepEqual([local.folder, local.ready, local.why], [null, false, "Archil can't mount this server's run folders (they are on its own disk): set this agent's computer to sandbox on Docker, or none (Settings → Computers)"], "Mode 1: no Archil hint, as Archil on would not seat it either");
+});
+
 /** The words a person reads when no Docker daemon answers here, over the fixture registry: a Mode 1 sandbox (its vendors
  *  need Archil first) and a desktop in either mode. */
 const NO_DOCKER_SANDBOX = "No Docker on this server: Render and most hosted services run none. A vendor sandbox (Modal, E2B or Agent37) needs Archil turned on in Settings → Workspace.";

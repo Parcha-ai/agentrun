@@ -43,6 +43,7 @@ test("the mount group: one case per mount kind, the Archil contract's four, and 
 			["mount.archil-isolated-durable", "full", ["mount:archil", "exec", "files"]],
 			["mount.archil-loop-tool-edit", "full", ["mount:archil", "exec", "files"]],
 			["mount.run-folder-disk", "full", ["mount:disk", "exec", "files"]],
+			["mount.disk-durable", "full", ["mount:disk", "exec", "files"]],
 			["mount.disk-region", "full", ["mount:disk"]],
 			["mount.sync-durable", "full", ["mount:sync", "exec", "files"]],
 			["mount.sync-push", "full", ["mount:sync", "exec", "files"]],
@@ -237,7 +238,7 @@ test("the CLI passes a provider module's mountFor to the run: --only mount runs 
 	const report = JSON.parse(text);
 	assert.deepEqual(
 		statuses(report),
-		{ "mount.run-folder-bind": "pass", "mount.run-folder-archil": "skip", "mount.archil-durable": "skip", "mount.archil-takeover": "skip", "mount.archil-token": "skip", "mount.archil-isolated-durable": "skip", "mount.archil-loop-tool-edit": "skip", "mount.run-folder-disk": "skip", "mount.disk-region": "skip", "mount.sync-durable": "skip", "mount.sync-push": "skip", "mount.sync-delete": "skip", "mount.sync-cap": "skip", "mount.undeclared-kind": "pass" },
+		{ "mount.run-folder-bind": "pass", "mount.run-folder-archil": "skip", "mount.archil-durable": "skip", "mount.archil-takeover": "skip", "mount.archil-token": "skip", "mount.archil-isolated-durable": "skip", "mount.archil-loop-tool-edit": "skip", "mount.run-folder-disk": "skip", "mount.disk-durable": "skip", "mount.disk-region": "skip", "mount.sync-durable": "skip", "mount.sync-push": "skip", "mount.sync-delete": "skip", "mount.sync-cap": "skip", "mount.undeclared-kind": "pass" },
 		JSON.stringify(reasons(report)),
 	);
 	assert.equal(code, 3, "a run of the mount group alone leaves Core out: partial");

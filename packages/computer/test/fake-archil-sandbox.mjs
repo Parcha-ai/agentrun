@@ -9,8 +9,16 @@
 // What it holds to, as the SDK's docs say (FACTS: the vendor facts, from disk 1.15.1): a process runs only in a running
 // sandbox; pause keeps every process and closes the attached connections; stop ends every process and keeps the files;
 // start boots a stopped one with its mounts unless given others; a missing sandbox is ArchilApiError 404.
-import { spawn } from "node:child_process";
-import { randomUUID } from "node:crypto";
+//
+// Its disks are maps of key to bytes, read and written from outside by diskFolder(), as the disk's file API does. A
+// sandbox made with a disk's subdirectory at /workspace starts with that subdirectory's files there; what it writes there
+// (by files.write, or by a program run with its cwd in /workspace, which runs for real on a copy of the folder) reaches
+// the disk when the sandbox stops or is deleted, unless the fake is made to lose it (`loses`).
+import { spawn, spawnSync } from "node:child_process";
+import { randomBytes, randomUUID } from "node:crypto";
+import { mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { dirname, join } from "node:path";
 import { fakeHost } from "./fake-host.mjs";
 import { rootVerb } from "./fake-archil.mjs";
 import { scriptOfWords } from "./fake-shell.mjs";
@@ -18,6 +26,8 @@ import { scriptOfWords } from "./fake-shell.mjs";
 export const REGION = "aws-us-east-1";
 export const DISK = "dsk-00000000000baf76";
 export const KEY = "fake-test-key";
+/** Where Archil mounts the run's folder in a sandbox. */
+const WORKSPACE = "/workspace";
 
 /** The SDK's error for an API answer that is not ok: its HTTP status and Archil's code. */
 export class ArchilApiError extends Error {
@@ -82,17 +92,58 @@ function merged(stdout, stderr) {
 /**
  * The fake SDK. Options: region, the one the account's key is for (a client made for another is refused at its first
  * call, as Archil's per-region keys are); host, the fake host's options (fake-host.mjs); others, sandboxes of the
- * account this provider never made ({ name, labels, status }), which the listing shows.
+ * account this provider never made ({ name, labels, status }), which the listing shows; loses, true for a vendor whose
+ * sandboxes' writes at /workspace never reach the disk: its stop and delete drop them.
  * The answer: Archil (the client class), calls (every client made and every call, in order: ["new", options],
  * ["create", request, options], ["get", id], ["list", options], ["run", id, command, options], ["stop", id],
  * ["start", id, options], ["pause", id], ["resume", id], ["delete", id]), records (each sandbox by id), fake (the fake
- * host), spawned (the real processes it started), and machineOf(id).
+ * host), spawned (the real processes it started), machineOf(id), and diskFolder(), a fresh run folder on a disk.
  */
-export function fakeArchil({ region = REGION, host: hostOptions = {}, others = [] } = {}) {
-	const fake = fakeHost(hostOptions);
+export function fakeArchil({ region = REGION, host: hostOptions = {}, others = [], loses = false } = {}) {
+	const disks = new Map();
+	/** Disk `id`'s files, by key. */
+	const diskOf = (id) => disks.get(id) ?? disks.set(id, new Map()).get(id);
 	const calls = [];
 	const records = new Map();
 	const spawned = new Set();
+	/** The disk mount of the sandbox whose machine is m, or undefined. */
+	const mountIn = (m) => [...records.values()].find((rec) => rec.machine === m.id)?.disk;
+	/**
+	 * A program run with its cwd in /workspace, on a machine that mounts a disk there: run for real in a copy of the
+	 * machine's /workspace, whose files then replace the machine's (a file it removed is removed). Any other exec.run is
+	 * the fake host's.
+	 */
+	const runInWorkspace = (m, { argv, cwd }) => {
+		if (typeof cwd !== "string" || (cwd !== WORKSPACE && !cwd.startsWith(`${WORKSPACE}/`)) || mountIn(m) === undefined) return undefined;
+		const dir = mkdtempSync(join(tmpdir(), "fake-archil-workspace-"));
+		try {
+			for (const [path, bytes] of m.files) {
+				if (!path.startsWith(`${WORKSPACE}/`)) continue;
+				const to = join(dir, path.slice(WORKSPACE.length + 1));
+				// A key ending in / is a folder made from outside.
+				mkdirSync(path.endsWith("/") ? to : dirname(to), { recursive: true });
+				if (!path.endsWith("/")) writeFileSync(to, bytes);
+			}
+			const ran = spawnSync(argv[0], argv.slice(1), { cwd: join(dir, cwd.slice(WORKSPACE.length)), timeout: 10_000 });
+			for (const path of [...m.files.keys()]) if (path.startsWith(`${WORKSPACE}/`)) m.files.delete(path);
+			for (const name of readdirSync(dir, { recursive: true })) {
+				const at = join(dir, name);
+				if (statSync(at).isFile()) m.files.set(`${WORKSPACE}/${name}`, readFileSync(at));
+			}
+			const b64 = (bytes) => Buffer.from(bytes ?? []).toString("base64");
+			return { exitCode: ran.status ?? 1, stdout: b64(ran.stdout), stderr: b64(ran.error ? ran.error.message : ran.stderr), timedOut: false, truncated: false };
+		} finally {
+			rmSync(dir, { recursive: true, force: true });
+		}
+	};
+	const fake = fakeHost({ run: runInWorkspace, ...hostOptions });
+	/** What the sandbox wrote at /workspace, put on its disk's subdirectory (none where the fake loses it). */
+	const flush = (rec) => {
+		const m = fake.machines.get(rec.machine);
+		if (rec.disk === undefined || m === undefined || loses) return;
+		const disk = diskOf(rec.disk.disk);
+		for (const [path, bytes] of m.files) if (path.startsWith(`${WORKSPACE}/`)) disk.set(`${rec.disk.folder}/${path.slice(WORKSPACE.length + 1)}`, bytes);
+	};
 	const now = () => new Date();
 	const missing = (id) => new ArchilApiError(404, "sandbox_not_found", `Sandbox ${id} not found`);
 	const record = (id) => {
@@ -212,6 +263,7 @@ export function fakeArchil({ region = REGION, host: hostOptions = {}, others = [
 				calls.push(["stop", rec.id]);
 				const now = record(rec.id);
 				if (now.status === "pausing") throw new ArchilApiError(409, "sandbox_pausing", "a pause is in progress");
+				flush(now);
 				endProcesses(now);
 				now.status = "stopped";
 				return sandboxOf(now);
@@ -246,6 +298,7 @@ export function fakeArchil({ region = REGION, host: hostOptions = {}, others = [
 			async delete() {
 				calls.push(["delete", rec.id]);
 				const now = record(rec.id);
+				flush(now);
 				endProcesses(now);
 				now.status = "deleted";
 				const m = fake.machines.get(now.machine);
@@ -262,9 +315,12 @@ export function fakeArchil({ region = REGION, host: hostOptions = {}, others = [
 			const m = fake.add({ labels: request.labels ?? {}, image: request.baseImage, network: request.network?.egress?.default === "deny" ? "none" : "open" });
 			const mounts = (request.mounts ?? []).map((mount) => ({ diskId: mount.disk, path: mount.path ?? "/mnt/archil", ...(mount.subdirectory === undefined ? {} : { subdirectory: mount.subdirectory }), readOnly: Boolean(mount.readOnly), conditional: Boolean(mount.conditional) }));
 			// Archil mounts the disk's subdirectory at its path: the machine's mount table shows it there.
-			const at = mounts.find((mount) => mount.path === "/workspace");
+			const at = mounts.find((mount) => mount.path === WORKSPACE);
 			if (at) m.box.mounted = { disk: at.diskId, region, folder: at.subdirectory ?? "" };
-			const rec = { id, name: request.name, labels: { ...(request.labels ?? {}) }, status: "running", vcpuCount: request.vcpuCount ?? 1, memSizeMiB: request.memSizeMiB ?? 2048, mounts, createdAt: now(), children: new Set(), machine: m.id, network: request.network, maxTtlSeconds: request.maxTtlSeconds, baseImage: request.baseImage };
+			// The disk's subdirectory, as the sandbox finds it at /workspace from its first boot.
+			const disk = at === undefined ? undefined : { disk: at.diskId, folder: at.subdirectory ?? "" };
+			for (const [key, bytes] of disk === undefined ? [] : diskOf(disk.disk)) if (key.startsWith(`${disk.folder}/`)) m.files.set(`${WORKSPACE}/${key.slice(disk.folder.length + 1)}`, bytes);
+			const rec = { id, name: request.name, labels: { ...(request.labels ?? {}) }, status: "running", vcpuCount: request.vcpuCount ?? 1, memSizeMiB: request.memSizeMiB ?? 2048, mounts, createdAt: now(), children: new Set(), machine: m.id, network: request.network, maxTtlSeconds: request.maxTtlSeconds, baseImage: request.baseImage, disk };
 			records.set(id, rec);
 			return sandboxOf(rec);
 		},
@@ -293,6 +349,24 @@ export function fakeArchil({ region = REGION, host: hostOptions = {}, others = [
 		fake,
 		spawned,
 		machineOf,
+		/**
+		 * A fresh run folder, agents/conformance/runs/<run>/work on disk `disk` (DISK by default), and the disk mount that
+		 * reaches it: read and written from outside through the disk, as the disk's file API does (conformance RunFolder).
+		 */
+		diskFolder({ disk = DISK } = {}) {
+			const run = `c${randomBytes(6).toString("hex")}`;
+			const folder = `agents/conformance/runs/${run}/work`;
+			const files = diskOf(disk);
+			return {
+				mount: { kind: "disk", disk, region, folder },
+				run,
+				read: async (path) => files.get(`${folder}/${path}`),
+				write: async (path, data) => void files.set(`${folder}/${path}`, data),
+				close: async () => {
+					for (const key of [...files.keys()]) if (key.startsWith(`${folder}/`)) files.delete(key);
+				},
+			};
+		},
 		/** Every call of a name, as recorded. */
 		named: (name) => calls.filter(([what]) => what === name),
 		/** Every real process this fake started, ended. */

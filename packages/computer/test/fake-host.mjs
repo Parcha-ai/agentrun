@@ -152,6 +152,9 @@ const START = Date.now();
  *    there.
  *  - onBoot(m): with facts.connect "dial" (no exec, no upload), called once a create's machine has started init from its
  *    boot env (MachineRequest.boot): the dialer (fake-dial-host.mjs).
+ *  - run(m, params): the daemon's answer to an exec.run in machine m ({ exitCode, stdout, stderr, timedOut, truncated },
+ *    base64 streams), or undefined for the default, which echoes the argv (fake-archil-sandbox.mjs runs a program in
+ *    /workspace on the machine's files).
  * fake.events records every exec by script or verb, every daemon method and every delete, per machine.
  */
 export function fakeHost({
@@ -187,6 +190,7 @@ export function fakeHost({
 	idle,
 	backstop = false,
 	onBoot = () => {},
+	run,
 } = {}) {
 	const machines = new Map();
 	const held = [];
@@ -353,6 +357,8 @@ export function fakeHost({
 				if (m.box.probe === "no-accepted") delete report.accepted;
 				return result({ exitCode: 0, stdout: Buffer.from(`${JSON.stringify(report)}\n`).toString("base64"), stderr: "", timedOut: false, truncated: false });
 			}
+			const ran = run?.(m, params);
+			if (ran !== undefined) return result(ran);
 			// A command still running: its answer comes once it ends, which a test never lets it.
 			if (argv[0] === "sleep") return undefined;
 			return result({ exitCode: 0, stdout: Buffer.from(`${argv.join(" ")}\n`).toString("base64"), stderr: "", timedOut: false, truncated: false });
