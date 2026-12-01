@@ -191,3 +191,23 @@ test('a file, an audio clip or a document whose data holds a held value is sent 
   assert.ok(!/"content":\[\]/.test(blocks), 'no content array is empty');
   assert.ok(!/"text":""/.test(blocks), 'no text block is empty');
 });
+
+test('a tool call\'s arguments keep their shape: an argument shaped like a content block is not read as one, and only its held strings are cut', async (t) => {
+  // MUTATION: blockOf read inside a tool_use's input drops the reasoning-shaped argument (and its count) and puts a text
+  // block in place of the image-shaped one.
+  const b64 = (text) => Buffer.from(text).toString('base64');
+  const both = (text) => cut(text).replaceAll(b64(CANARY), '[redacted]');
+  const data = b64(`${CANARY}-and-the-rest`);
+  const input = { note: { type: 'reasoning', summary: `key ${CANARY}`, count: 3 }, items: [{ type: 'image', source: { type: 'base64', data } }, { type: 'thinking', thinking: `saw ${CANARY}`, signature: 'sig' }], content: [{ type: 'thinking', thinking: CANARY, signature: 'sig' }] };
+  const body = { model: 'm', messages: [{ role: 'assistant', content: [{ type: 'tool_use', id: 'toolu_0', name: 'save', input }] }, { role: 'user', content: [{ type: 'tool_result', tool_use_id: 'toolu_0', content: 'ok' }] }] };
+  const hooks = { beforeRequest: async () => undefined, afterRequest: async () => {}, cutRequest: both };
+  const got = await asked(t, hooks, body);
+  assert.equal(got.status, 200, got.text);
+  assert.ok(!got.sent[0].includes(CANARY), got.sent[0]);
+  const sent = JSON.parse(got.sent[0]).messages[0].content[0].input;
+  assert.deepEqual(sent, {
+    note: { type: 'reasoning', summary: 'key [redacted]', count: 3 },
+    items: [{ type: 'image', source: { type: 'base64', data: `[redacted]${data.slice(b64(CANARY).length)}` } }, { type: 'thinking', thinking: 'saw [redacted]', signature: 'sig' }],
+    content: [{ type: 'thinking', thinking: '[redacted]', signature: 'sig' }],
+  });
+});

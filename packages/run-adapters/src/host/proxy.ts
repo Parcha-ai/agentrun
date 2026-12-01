@@ -702,32 +702,36 @@ const DROPPED = Symbol("dropped");
  *  names cut to one are both kept, the later ones numbered " (2)", " (3)"). A number whose digits `cut` changes is sent
  *  as REDACTED, a string (a held value of digits alone, written as a JSON number). A content block that cannot be sent
  *  cut (an image's base64, a thinking block's signed text) is sent in another form, or left out (blockOf); a `content`
- *  array left with no block that had some keeps one text block, THINKING_REMOVED. Everything else is as it was. */
+ *  array left with no block that had some keeps one text block, THINKING_REMOVED. A tool call's arguments (`tool_use`,
+ *  `server_tool_use` and `mcp_tool_use` blocks' `input`) are never read as blocks. Everything else is as it was. */
 export function cutBody(body: unknown, cut: (text: string) => string): unknown {
-  const walk = (one: unknown): unknown => {
+  // `args`: inside a tool call's arguments (a `tool_use` block's `input`), which are the model's own data, not content
+  // blocks: an argument shaped like one keeps its shape, and only its strings are cut.
+  const walk = (one: unknown, args: boolean): unknown => {
     if (typeof one === "string") return cut(one);
     if (typeof one === "number") {
       const digits = String(one);
       return cut(digits) === digits ? one : REDACTED;
     }
-    if (Array.isArray(one)) return one.map(walk).filter((item) => item !== DROPPED);
+    if (Array.isArray(one)) return one.map((item) => walk(item, args)).filter((item) => item !== DROPPED);
     if (one === null || typeof one !== "object") return one;
+    const type = (one as Record<string, unknown>).type;
     const out: Record<string, unknown> = {};
     for (const key of Object.keys(one)) {
       const once = cut(key);
       let name = once;
       for (let n = 2; Object.hasOwn(out, name); n++) name = `${once} (${n})`;
       const value = (one as Record<string, unknown>)[key];
-      let walked = walk(value);
+      let walked = walk(value, args || (key === "input" && typeof type === "string" && type.endsWith("tool_use")));
       // Every block of a turn dropped (a thinking block alone): one text block, as no API takes an empty content array.
-      if (key === "content" && Array.isArray(value) && value.length > 0 && Array.isArray(walked) && walked.length === 0) walked = [{ type: "text", text: THINKING_REMOVED }];
+      if (!args && key === "content" && Array.isArray(value) && value.length > 0 && Array.isArray(walked) && walked.length === 0) walked = [{ type: "text", text: THINKING_REMOVED }];
       // Defined, not assigned: a name such as `__proto__` stays a name of the body's.
       Object.defineProperty(out, name, { value: walked, enumerable: true, writable: true, configurable: true });
     }
-    const block = typeof (one as Record<string, unknown>).type === "string" ? blockOf(one as Record<string, unknown>, out) : undefined;
+    const block = !args && typeof type === "string" ? blockOf(one as Record<string, unknown>, out) : undefined;
     return block === undefined ? out : block;
   };
-  return walk(body);
+  return walk(body, false);
 }
 
 export interface ModelProxyOptions {
