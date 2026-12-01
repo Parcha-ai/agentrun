@@ -115,7 +115,7 @@ import { reconcileProjectCheckpoints } from "./source-sync/checkpoints.js";
 import { acknowledgeProjects } from "./source-sync/checkpoint-gate.js";
 import { LocalSources } from "./source-sync/local.js";
 import { beginSourceIO } from "./source-sync/io.js";
-import { createLister } from "./run-listing.js";
+import { createLister, listerTimesOf } from "./run-listing.js";
 import { HELD_WAITS } from "./runner/journal-kinds.js";
 import { type ServedTimelineDeps, servedTimelineRows } from "./run-timeline-served.js";
 import { servedRunTrace } from "./run-trace.js";
@@ -1483,6 +1483,10 @@ export async function startServe(options: ServeOptions): Promise<Serve> {
   const minFreeMib = minFreeMibOf(process.env);
   if (minFreeMib === undefined) throw new Error("AGENTRUN_MIN_FREE_MB is a number of MiB, 0 or more");
   const minFreeBytes = options.minFreeBytes ?? minFreeMib * 2 ** 20;
+  // How often the lister rebuilds a working run's listing, and how long one pass of it builds (run-listing.ts): a value
+  // that is no number of ms stops the start, naming its variable.
+  const listerTimes = listerTimesOf(process.env);
+  if (typeof listerTimes === "string") throw new Error(listerTimes);
   // The template packages, each checked whole (templates.ts readPackage): a broken one stops the start.
   const templates = readPackages(options.templates);
   // One server per data root: the store's owner lock (StoreOwned), then the data root's own (server-lock.ts), both taken
@@ -1493,7 +1497,7 @@ export async function startServe(options: ServeOptions): Promise<Serve> {
   // would write the next server's outbox.
   const stops: Array<() => Promise<void>> = [];
   try {
-    return await startHolding(options, data, { maxRuns, minFreeBytes, learning, boxAllow, templates, ollamaHost, notOwn, lookup, boundLoopback }, stops);
+    return await startHolding(options, data, { maxRuns, minFreeBytes, listerTimes, learning, boxAllow, templates, ollamaHost, notOwn, lookup, boundLoopback }, stops);
   } catch (error) {
     for (const stop of stops) await stop().catch(() => undefined);
     throw error;
@@ -1520,7 +1524,7 @@ async function whileReplaced<T>(take: () => Promise<T> | T, held: (error: unknow
   }
 }
 
-async function startHolding(options: ServeOptions, data: string, checked: { maxRuns: number; minFreeBytes: number; learning: LearningMode; boxAllow: readonly string[] | "none"; templates: Package[]; ollamaHost: string | undefined; notOwn: readonly string[]; lookup: Lookup; boundLoopback: boolean }, stops: Array<() => Promise<void>>): Promise<Serve> {
+async function startHolding(options: ServeOptions, data: string, checked: { maxRuns: number; minFreeBytes: number; listerTimes: { minMs: number; passMs: number }; learning: LearningMode; boxAllow: readonly string[] | "none"; templates: Package[]; ollamaHost: string | undefined; notOwn: readonly string[]; lookup: Lookup; boundLoopback: boolean }, stops: Array<() => Promise<void>>): Promise<Serve> {
   const { maxRuns, minFreeBytes, learning, boxAllow, templates, ollamaHost, notOwn, lookup } = checked;
   // Read again once it listens, from the address it is bound to.
   let boundLoopback = checked.boundLoopback;
@@ -1978,6 +1982,8 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
     // Once per start: whether it relisted the failed runs' listings, and how many rows it marked (run-listing.ts).
     relisted: ({ keyed, marked }) => log?.(logLine("run_listing_relist", { keyed: String(keyed), marked })),
     ...(options.listerIdleMs !== undefined ? { idleMs: options.listerIdleMs } : {}),
+    minMs: checked.listerTimes.minMs,
+    passMs: checked.listerTimes.passMs,
   });
   /** Whether the offers held now were made from `inputs` (offersInputs). */
   const offersMadeFrom = (inputs: readonly (string | undefined)[]): boolean => offersFrom !== undefined && sameInputs(inputs, offersFrom);

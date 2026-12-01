@@ -601,6 +601,12 @@ entry (`max_concurrent_runs`, beside `run_memory_mib`).
 A data directory serves one AgentRun Server at a time: a second server on the same data root is refused at start
 (`server.lock`).
 
+A runs list reads each run's listing from the run's row. The server rebuilds a working run's listing at most once per
+`AGENTRUN_LISTING_MIN_MS` (default 2000 ms), and each pass of that rebuild stops once its builds took
+`AGENTRUN_LISTER_PASS_MS` (default 50 ms), so it never takes the server's CPU by itself, however many runs work at once.
+A list that finds a listing behind builds it before answering. `GET /v2/runs/{id}` and the timeline read the run itself.
+A run that ends gets its final listing in the next pass.
+
 `GET /v2/capacity`, with the token, says how much room the runners have, read from the store alone. A server with no
 runner beside it (`--no-runner`, `AGENTRUN_API_ONLY=1`) answers it for every runner on its store. Read it to size the
 runners by backlog, not by CPU. It gives:
