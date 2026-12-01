@@ -39,7 +39,7 @@ import { type ModelRef, type PinnedModel, runModels, type Tier, wireModels } fro
 import { OLLAMA_PROVIDER } from "../ollama-provider.js";
 import { firstMessage, inputMessage, messageText, opensFiles } from "../run-manifest.js";
 import { learningStartOf, personStarted, seedFailed, type RunLaunch } from "../run-launch.js";
-import { readsFiles, systemOf } from "../skills.js";
+import { readsSkills, systemOf } from "../skills.js";
 import { DATA_ENV } from "../server-fs.js";
 import { filesToCopy, placeRunInputs } from "../uploads.js";
 import { COMPUTER_ROOT, recordingsFolder, runFolder, scratchFolder } from "../workspace/paths.js";
@@ -66,12 +66,14 @@ import { fakedPlane } from "../web-fake.js";
 import { type ClaimModelKey, claimModelEnv, claimModelKey, claimSecrets, claimSpendOff, holdRunKey, keyedAtClaim, keyedNow, hostDecisionKeys, layJevRunKey, learnedDecisionKeys, sendsNoModelKey, tierModelKeys, underClaimed, withoutModelKeys } from "./claim-secrets.js";
 import { atRunEnd } from "../learning-work.js";
 import { claimMetering, mcpWhereHeld } from "./mcp-run.js";
+import { claimPlaneBrowsers } from "./plane-browser.js";
 import { held as runnerSeam, heldSignInReads } from "./held.js";
 import { DECISION_PROVIDER_KEYS, TOOL_PLANE_ENV } from "../tool-plane.js";
 import { decisionProvidersIn } from "../decisions.js";
 import { resolveHarness } from "./adapters/index.js";
 import { entriesOf } from "./loop.js";
 import { type Claim, ClaimRefused } from "./loop-contract.js";
+import { CLAUDE_SKILLS_OFF, claudeSkillArgs, claudeSkillsOff, KNOWS_NOTHING, skillsCarried } from "../claude-skills-off.js";
 import { bookedSpend, cliModelWorked, cliRunMetrics, costBasisOf, endCostOf, runCostOf } from "./metrics.js";
 import { journalEntries } from "./journal-reader.js";
 import { hashedMcpOf, piShaped } from "../store-reads/journal.js";
@@ -93,7 +95,7 @@ import type { AgenticBody } from "../store/agent-body.js";
 import { holdStored, storeSecrets } from "./store-secrets.js";
 import { bashPolicyOf } from "../bash-read-only.js";
 import { monidForClaim, withMonid } from "./monid-run.js";
-import { verifyPlacedProject, movedSkillFiles } from "../source-sync/claim.js";
+import { verifyPlacedProject, movedSkills } from "../source-sync/claim.js";
 import { projectCheckpointForRun } from "./project-checkpoint.js";
 import { sourceAuxiliaryAdmitter } from "../source-sync/auxiliary.js";
 import { agentOfRun, routeTrace } from "../otel/genai.js";
@@ -343,7 +345,16 @@ async function cliSpec(launch: RunLaunch, run: AdapterRun, deps: CliSpecDeps, cl
   const revisionRow = await deps.store.agents.revision(runRow.revisionId);
   if (!revisionRow) throw new Error(`run ${claim.runId}: its revision ${runRow.revisionId} is gone from the store`);
   const body = (revisionRow.body ?? {}) as RevisionBody;
-  const movedProject = await verifyPlacedProject(deps.store, runRow, revisionRow, launch, { data: deps.data, sealKey: deps.sealKey, env: deps.env, ...(run.signal ? { signal: run.signal } : {}), control: { ...deps.mountControl, ...(deps.makeArchilDisk ? { makeDisk: deps.makeArchilDisk } : {}) } });
+  // claude-agent on a server that serves others, or on a runner that can't prove it doesn't (claude-skills-off.ts): its CLI
+  // is handed no skill, and a run whose agent carries skills of its own is refused here, before anything of the run is
+  // laid, an agent saved before the rule and a run queued before it included.
+  const skillsOff = await claudeSkillsOff(launch.harness ?? body.harness, deps.serverFacts?.() ?? KNOWS_NOTHING, deps.env);
+  // claude-agent hands a skill the model's Skill arguments only where its server serves its owner alone (the same facts):
+  // a runner apart from its server that can't prove it, and a server that serves others, drop them.
+  const skillArgs = await claudeSkillArgs(deps.serverFacts?.() ?? KNOWS_NOTHING);
+  if (skillsOff && skillsCarried(body, revisionRow.skills) > 0) throw new ClaimRefused(CLAUDE_SKILLS_OFF);
+  const sourceOptions = { data: deps.data, sealKey: deps.sealKey, env: deps.env, ...(run.signal ? { signal: run.signal } : {}), control: { ...deps.mountControl, ...(deps.makeArchilDisk ? { makeDisk: deps.makeArchilDisk } : {}) } };
+  const movedProject = await verifyPlacedProject(deps.store, runRow, revisionRow, launch, sourceOptions);
   const revision = { kind: revisionRow.kind, body } as { kind: string; body: { tools?: readonly string[]; toolSettings?: unknown; harness?: string; approvals?: Approvals } };
   const granted = body.tools ?? [];
 
@@ -432,12 +443,13 @@ async function cliSpec(launch: RunLaunch, run: AdapterRun, deps: CliSpecDeps, cl
   // folder on this machine (ws.workspace below, the folder a box bind-mounts). In Mode 2 it is the run's Archil disk:
   // through the run's computer once it mounts the folder (filedIn, set at runTools), since the mount holds the disk's
   // write delegation and a write over the disk's file API is refused (409) while it does; over that file API (ws.workspace)
-  // when no computer mounts it. The gateway reads work() only when a call is answered (mcp-gateway.ts textOf, fileResults),
-  // and a call reaches it only through the session this spec returns, after `tools` is made. After the run's Workspace,
-  // as the pi spec makes it: a refusal lets the Workspace and the Archil claim go (holds above).
+  // when no computer mounts it. Never under .agents/ in either mode: it is the run's tools' `filed` (run-tools.ts). The
+  // gateway reads work() only when a call is answered (mcp-gateway.ts textOf, fileResults), and a call reaches it only
+  // through the session this spec returns, after `tools` is made. After the run's Workspace, as the pi spec makes it: a
+  // refusal lets the Workspace and the Archil claim go (holds above).
   let filedIn: Workspace | undefined;
   const hold = (values: string[]) => { for (const redact of [run.redact, cut]) redact.hold(values); };
-  const mcp = heldRefusal !== undefined ? undefined : await mcpWhereHeld({ claim, store: deps.store, sealKey: deps.sealKey, grants: granted, harness: run.harness, toolSettings: body.toolSettings, work: () => (mode === 2 ? filedIn ?? ws.workspace : ws.workspace), launchInput: launch.input, hold, redact: run.redact, githubAppAccess: (store, key, input) => githubAppAccess(store, key, input, { run: claim.runId, ...(deps.githubApi ? { api: deps.githubApi } : {}), fromGitHub: launch.inputOrigin?.kind === "trigger" && launch.inputOrigin.source === "github", hold, ...(launch.repo !== undefined ? { repo: launch.repo } : {}) }), ...(deps.githubMcpOrigin ? { githubMcpOrigin: deps.githubMcpOrigin } : {}), ...(deps.composioMcpOrigin ? { composioMcpOrigin: deps.composioMcpOrigin } : {}), ...reach, say: (words) => run.phase?.(words), ...(facts.toolsFixedAtStart ? { toolsFixedAtStart: true } : {}), ...claimMetering(deps, web, launch) });
+  const mcp = heldRefusal !== undefined ? undefined : await mcpWhereHeld({ claim, store: deps.store, sealKey: deps.sealKey, grants: granted, harness: run.harness, toolSettings: body.toolSettings, work: () => filedIn ?? Promise.reject(new Error("the run's MCP filed before its tools were made")), launchInput: launch.input, hold, redact: run.redact, githubAppAccess: (store, key, input) => githubAppAccess(store, key, input, { run: claim.runId, ...(deps.githubApi ? { api: deps.githubApi } : {}), fromGitHub: launch.inputOrigin?.kind === "trigger" && launch.inputOrigin.source === "github", hold, ...(launch.repo !== undefined ? { repo: launch.repo } : {}) }), ...(deps.githubMcpOrigin ? { githubMcpOrigin: deps.githubMcpOrigin } : {}), ...(deps.composioMcpOrigin ? { composioMcpOrigin: deps.composioMcpOrigin } : {}), ...reach, say: (words) => run.phase?.(words), ...(facts.toolsFixedAtStart ? { toolsFixedAtStart: true } : {}), ...claimMetering(deps, web, launch) });
   // The claim's MCP goes to the loop, which lets it go; a build that throws lets it go itself.
   holds.hold({ passed: mcp });
   // The pull request's checkout, when the revision asks for one, as the pi spec makes it (pr-checkout.ts): on an Archil
@@ -452,10 +464,14 @@ async function cliSpec(launch: RunLaunch, run: AdapterRun, deps: CliSpecDeps, cl
   // refused (409) while the mount holds it.
   // The launch's learning start (none: the run does not learn), decided once at launch.
   const start = learningStartOf(launch);
-  // The revision's own skills laid before they are read, as the pi spec lays them (adapter-run-spec.ts), with the kind's
-  // skill of a desktop or a phone (the revision's computer setting), in the harness's skill list beside the revision's.
-  const kindSkills = movedProject ? [] : await layOwnSkills(ws.workspace, (revisionRow.skills ?? {}) as Record<string, string>, { computer: settingOfDefinition(body)?.computer.kind });
-  const currentSkills = movedProject ? await movedSkillFiles(ws.workspace, body.skills ?? {}, settingOfDefinition(body)?.computer.kind) : [...Object.keys(body.skills ?? {}), ...kindSkills];
+  // The revision's own skills laid, as the pi spec lays them (adapter-run-spec.ts), with the kind's skill of a desktop or
+  // a phone (the revision's computer setting), in the harness's skill list beside the revision's, exactly: nothing else
+  // stays there. The texts the harness gets are the revision's (a moved project's pinned snapshot's), never the run
+  // folder's.
+  const skillTexts = movedProject
+    ? await movedSkills(deps.store, runRow, launch, ws.workspace, sourceOptions, settingOfDefinition(body)?.computer.kind)
+    : await layOwnSkills(ws.workspace, (revisionRow.skills ?? {}) as Record<string, string>, { computer: settingOfDefinition(body)?.computer.kind });
+  const currentSkills = Object.keys(skillTexts);
   // A learning run's seed read as the pi spec reads it (runner/learning-seed.ts): its learned workflows, the ones
   // learned_workflow runs.
   const shown = async () => secretsShown(runnerSecrets(deps.env, await storeSecrets(deps.store, deps.sealKey, deps.data)), { local: true });
@@ -506,11 +522,13 @@ async function cliSpec(launch: RunLaunch, run: AdapterRun, deps: CliSpecDeps, cl
   // (295 s), and in Mode 1 none at all: no bash family, its folder being one of this server's own (run-tools.ts).
   // Under the agent's bash policy, its shell's environment is the policy's too (bash-read-only.ts policyEnv), as the pi spec does.
   const bashPolicy = bashPolicyOf(body.toolSettings);
-  // A computer that replaced an earlier claim's holds its acts to what it showed, as the pi spec's does.
-  const tools = await runTools(ws.workspace, computer.computer, { mode, noExec, context, ...(run.signal ? { signal: run.signal } : {}), ...(run.endCut ? { endCut: run.endCut } : {}), aliases: [scratch], ...(computer.hold ? { hold: computer.hold } : {}), ...(bashPolicy === undefined ? {} : { bashPolicy }), ...(computer.replaced ? { replaced: true } : {}) });
-  filedIn = tools.workspace;
-  // The ToolHost's tools (web_save, uploads) and monid write in the run's files where the MCP files, for the same reason.
-  const written = mode === 2 ? tools.workspace : ws.workspace;
+  // A computer that replaced an earlier claim's holds its acts to what it showed, as the pi spec's does. Its read answers a
+  // path under .agents/skills/ from the claim's skills, as the pi spec's does.
+  const tools = await runTools(ws.workspace, computer.computer, { mode, noExec, context, skills: skillTexts, ...(run.signal ? { signal: run.signal } : {}), ...(run.endCut ? { endCut: run.endCut } : {}), aliases: [scratch], ...(computer.hold ? { hold: computer.hold } : {}), ...(bashPolicy === undefined ? {} : { bashPolicy }), ...(computer.replaced ? { replaced: true } : {}) });
+  filedIn = tools.filed;
+  // The ToolHost's tools (web_save, the browser's evidence and save_as) and monid write in the run's files where the MCP
+  // files, for the same reason.
+  const written = tools.filed;
   let remoteProjectCapture = false;
   // Its scratch swept at the end only while the runner's fence says the claim still holds; its computer left for this
   // runner's next claim where the fence says the claim was lost with the runner going on (spec-holds.ts).
@@ -529,10 +547,12 @@ async function cliSpec(launch: RunLaunch, run: AdapterRun, deps: CliSpecDeps, cl
   // launch's learning start, so the runner reads no learning rows), then the effort guidance.
   // A start whose seed failed tells the run nothing: it is never asked what to keep (learning-end.ts drops it).
   const seeded = start && !seedFailed(start) ? { section: start.section } : undefined;
-  const check = movedProject ? undefined : await entry.skillCheck?.();
+  // With claude-agent's skills off, no check: what skills the run has (its computer kind's own, the host's) stay in its
+  // prompt, and its adapter is handed none, so the CLI keeps its Skill tool off.
+  const check = movedProject || skillsOff ? undefined : await entry.skillCheck?.();
   // A computer the claim did not start (every tool of it set to deny: ClaimComputer.off) has its kind's skill named to no one.
   const skills = computer.off ? withoutKindSkill(currentSkills, body.skills ?? {}, settingOfDefinition(body)?.computer.kind) : currentSkills;
-  const { system: instructions, native } = await systemOf((body.instructions ?? "").trim(), skills, ws.workspace, check, { onDemand: movedProject || readsFiles(granted) });
+  const { system: instructions, native } = systemOf((body.instructions ?? "").trim(), skills, skillTexts, check, { onDemand: movedProject || readsSkills(granted) });
   const guidance = effortGuidance(launch.effort);
 
   // The run's model (the launch's, pinned at start, else the revision's) and its adapter, as main builds them, on the
@@ -617,7 +637,7 @@ async function cliSpec(launch: RunLaunch, run: AdapterRun, deps: CliSpecDeps, cl
   // A run's own process reads no trigger's row: its runner answers the zone (held.ts runZone).
   const seam = deps.sealKey ? undefined : runnerSeam();
   const zone = seam ? await seam.runZone() : await runZone(deps.store, launch.inputOrigin);
-  const built =await entry.adapter(env, { zone, model: chosen.model, models: chosen.models, unpriced: chosen.unpriced, ...(heldRefusal !== undefined ? { heldRefusal } : {}), ...(confine ? { confine } : {}), ...(native.length ? { skills: native } : {}), ...(now ? { now: () => now } : {}) });
+  const built =await entry.adapter(env, { zone, model: chosen.model, models: chosen.models, unpriced: chosen.unpriced, ...(heldRefusal !== undefined ? { heldRefusal } : {}), ...(confine ? { confine } : {}), ...(native.length ? { skills: native } : {}), ...(skillArgs ? { skillArgs } : {}), ...(now ? { now: () => now } : {}) });
   // The harness's own session options, its private directory and its working directory (SessionIO's dir and cwd, which
   // every CLI adapter reads), set on its open here, so the loop lends the session nothing of its own. A turn that ends on
   // the CLI's own error names the harness first, as main words it (harness-app.ts: `<harness>: <error>`), so the run's
@@ -799,7 +819,10 @@ async function cliSpec(launch: RunLaunch, run: AdapterRun, deps: CliSpecDeps, cl
     if (webNames.length || browsing) {
       life ??= hostLifecycle();
       const liveAt = await claimLiveAt(deps, claim.runId);
-      const host: ToolHost = { ...buildToolHost({ root, workspace: written, claim, env: toolEnv, run, store: deps.store, sealKey: deps.sealKey, life, redact: held, launch, toolSettings: body.toolSettings, ...(fakes ? { fakes } : {}), ...reach, ...(liveAt ? { liveAt } : {}), ...(deps.saveSlots ? { saveSlots: deps.saveSlots } : {}) }), ...(claimBrowser ? { browserComputer: claimBrowser } : {}) };
+      // The plane's browser, held by the runner: the run is handed no vendor's key (run-secrets.ts SERVER_ONLY), so its
+  // browser tool opens its sessions through the runner's (runner/plane-browser.ts), in a run's own process over its channel.
+  const planeBrowsers = granted.includes(BROWSER_TOOL) && !claimBrowser ? await claimPlaneBrowsers({ store: deps.store, sealKey: deps.sealKey, env: deps.env, redact: held }, revisionRow as unknown as Parameters<typeof claimPlaneBrowsers>[1], claim, toolEnv) : undefined;
+  const host: ToolHost = { ...buildToolHost({ root, workspace: written, claim, env: toolEnv, run, store: deps.store, sealKey: deps.sealKey, life, redact: held, launch, toolSettings: body.toolSettings, ...(fakes ? { fakes } : {}), ...reach, ...(liveAt ? { liveAt } : {}), ...(deps.saveSlots ? { saveSlots: deps.saveSlots } : {}) }), ...(claimBrowser ? { browserComputer: claimBrowser } : planeBrowsers ? { planeBrowsers } : {}) };
       gate.askedOn(host);
       webTools = await webHostTools(host, webGranted, ctx);
       browserTools = await browserHostTools(host, granted, launch.plane, ctx);
@@ -824,7 +847,7 @@ async function cliSpec(launch: RunLaunch, run: AdapterRun, deps: CliSpecDeps, cl
       // The gate asks a learned_workflow call about its workflow's MCP nodes (adapterRunGate); they run through the run's
       // own MCP as the loop wraps it. Its model nodes run on the session's one model: what each node's trace says it ran on.
       gate.learn(workflows);
-      learnedTool = await learnedWorkflowHostTool({ run, kind: revision.kind, granted, plane: launch.plane, env: toolEnv, work: root, workflows, permissions: gate.permissions, ctx, tiers, ...(catalog ? { mcp: catalog } : {}), workspace: ws.workspace, modelName: () => chosen.model.modelId, ...(replay ? { replay } : {}) });
+      learnedTool = await learnedWorkflowHostTool({ run, kind: revision.kind, granted, plane: launch.plane, env: toolEnv, work: root, workflows, permissions: gate.permissions, ctx, tiers, ...(catalog ? { mcp: catalog } : {}), workspace: written, modelName: () => chosen.model.modelId, ...(replay ? { replay } : {}) });
     }
   }
   // ask_person, when granted: pi's own tool (tools.ts askPerson), bound as a host tool the way the web tools are. Its call

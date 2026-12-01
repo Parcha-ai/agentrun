@@ -1,8 +1,8 @@
 // A run whose computer is a desktop or a phone gets that kind's skill (desktop-computer, phone-computer: how to look, act,
 // check and recover on it) in its .agents/skills/, laid at the claim with the agent's own skills through the run's
-// Workspace (layOwnSkills, the one writer). An agent skill of the same name is the agent's and stays as it is; a skill
-// already there (a learned one, an earlier claim's kind skill) is never removed or written over; another kind, or none,
-// gets no kind skill.
+// Workspace (layOwnSkills, the one writer). An agent skill of the same name is the agent's and stays as it is; at a later
+// claim the folder is made these exactly again (a skill the run added goes, a rewritten kind skill is written back);
+// another kind, or none, gets no kind skill.
 import assert from "node:assert/strict";
 import { mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
@@ -96,17 +96,17 @@ test("an agent skill of the kind skill's name is the agent's: it stays, and the 
   assert.equal(readFileSync(join(work, ".agents", "skills", "phone-computer", "SKILL.md"), "utf8"), "# Our own phone notes\n");
 });
 
-test("at a later claim, a learned skill survives and the kind's folder already there is left as it is", async () => {
+test("at a later claim, a skill folder the run added goes and the kind's skill the run rewrote is the kind's again", async () => {
   const work = scratch();
   const ws = localWorkspace(work);
   await layOwnSkills(ws, { "cite/SKILL.md": "# Cite\n" }, { computer: "desktop" });
-  mkdirSync(join(work, ".agents", "skills", "learned-one"), { recursive: true });
-  writeFileSync(join(work, ".agents", "skills", "learned-one", "SKILL.md"), "# Learned\n");
+  const kind = readFileSync(join(work, ".agents", "skills", "desktop-computer", "SKILL.md"), "utf8");
+  mkdirSync(join(work, ".agents", "skills", "added-by-the-run"), { recursive: true });
+  writeFileSync(join(work, ".agents", "skills", "added-by-the-run", "SKILL.md"), "# Added\n");
   writeFileSync(join(work, ".agents", "skills", "desktop-computer", "SKILL.md"), "# Desktop, as the run left it\n");
   await layOwnSkills(ws, { "cite/SKILL.md": "# Cite\n" }, { computer: "desktop" });
-  assert.deepEqual(skillsIn(work), ["cite", "desktop-computer", "learned-one"]);
-  assert.equal(readFileSync(join(work, ".agents", "skills", "learned-one", "SKILL.md"), "utf8"), "# Learned\n", "the learned skill survives the claim");
-  assert.equal(readFileSync(join(work, ".agents", "skills", "desktop-computer", "SKILL.md"), "utf8"), "# Desktop, as the run left it\n", "not written over");
+  assert.deepEqual(skillsIn(work), ["cite", "desktop-computer"], "the run's added skill is gone");
+  assert.equal(readFileSync(join(work, ".agents", "skills", "desktop-computer", "SKILL.md"), "utf8"), kind, "the kind's text, written back");
 });
 
 test("any other computer, or none, gets no kind skill", async () => {

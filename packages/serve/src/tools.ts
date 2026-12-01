@@ -20,12 +20,14 @@ import type { Revision } from "./agent-rows.js";
 import { registerTurnEnding, webCut } from "./timeline/index.js";
 import { BACKGROUND_LOG_BYTES, BACKGROUND_MAX, BACKGROUND_PAGE_BYTES } from "./background.js";
 import { isWorkspaceError, localWorkspace, type Workspace } from "./workspace/index.js";
+import type { PlaneBrowsers } from "./runner/plane-browser.js";
 import type { ClaimBrowser } from "./workspace/resolve-computer.js";
 import { HTML_READ_CHARS, PAGE_MAX_BYTES, TEXT_CAP } from "@parcha/agentrun-web";
 import { fetchOptions } from "./web-run.js";
 import { harnessIds, onAdapter } from "./harness-table.js";
 import { META_TOOLS } from "./meta-tool-names.js";
 import { localFolderOf } from "./workspace/local.js";
+import type { DownloadsWorkspace } from "@parcha/pi-browser";
 import { type Complete, LLM_TOOL } from "./llm.js";
 import { DOCUMENTS_ENV, PDF_PAGES_TOOL, pdfPages } from "./pdf-pages.js";
 import { FAUX_ENV, workflowNodes } from "./model.js";
@@ -165,6 +167,10 @@ export type ToolHost = {
    *  claim's provider, whatever the tool plane picked. Absent: the plane's vendor, opened the same way (browser-computer.ts
    *  planeBrowser). */
   browserComputer?: ClaimBrowser;
+  /** The plane's browser, held by the run's runner (runner/plane-browser.ts): the run is handed no vendor's key, so the
+   *  browser tool opens its vendor's sessions through it, and the plane's vendor is checked against the keys it holds.
+   *  Absent (a host built outside a claim): the vendor's provider made from `env`. */
+  planeBrowsers?: PlaneBrowsers;
   /** The run's own models a native web_search goes through (hosted-search.ts), asked as a search runs: on the runner, the
    *  session's port (its proxy, policy, key, price and cap), this run's alone. Absent: a native search has no model. */
   search?: SearchOn;
@@ -326,6 +332,24 @@ export const evidenceIn = (work: Workspace) => {
         return { path: `${EVIDENCE}/${name}.json`, bodyPath: `${EVIDENCE}/${name}.${record.ext ?? "bin"}` };
       }
     },
+  };
+};
+
+/** The run's Workspace as browser_downloads writes into it (pi-browser's DownloadsWorkspace): its own calls, which follow
+ *  no link on the way to a path or at its end (workspace/local.ts walks each by handles opened O_NOFOLLOW, and its read
+ *  opens a file O_NONBLOCK and refuses anything but a regular one), so a folder of the run's that a computer sharing it
+ *  swaps for a link leads no write outside the run's folder. Undefined for a Workspace that cannot make a file without
+ *  the chance of replacing one (no writeNew). */
+export const downloadsInto = (work: Workspace): DownloadsWorkspace | undefined => {
+  const writeNew = work.writeNew?.bind(work);
+  if (writeNew === undefined) return undefined;
+  return {
+    read: (path, range) => work.read(path, range),
+    stat: (path) => work.stat(path),
+    mkdir: (path) => work.mkdir(path),
+    write: (path, data) => work.write(path, data),
+    writeNew,
+    remove: (path, options) => work.remove(path, options),
   };
 };
 
@@ -492,7 +516,7 @@ const browserTool: ToolEntry = {
   // (its reconcile, its release and drain, its live view hang off that run's lifecycle). A node naming it is refused when
   // its definition is saved (runnable.ts), never accepted and then failed at its run.
   nodes: false,
-  // Its downloads go into work/ by path (pi-browser), which a box's command could turn through a link.
+  // It saves files into work/ from this server (its downloads, its evidence), outside any box.
   runnerOnly: true,
   bind: async (host) => {
     const [{ BACKGROUND_CONTEXT: context }, { createBrowserExtension }, { DEFAULT_BROWSER_POLICY, BrowserFailureError, browserFailure, MAX_UPLOAD_BYTES, uploadMime }, { createDrivingGates, createLiveView, liveViewProvider }, live, person, { claimBrowserProvider, closeHeldSockets, openPlaneBrowser, planeBrowser, planeComputer, raceReleasedSessions, releaseUnheldBrowsers }, { cdpDriver }] = await Promise.all([
@@ -513,31 +537,37 @@ const browserTool: ToolEntry = {
     const planeRefused = !computer && isUnavailable(planeVendor as Resolution) ? new BrowserFailureError(browserFailure("browser_unavailable", `The browser does not run here: ${whyUnavailable(planeVendor)}.`)) : undefined;
     // The run's saved sign-in: on the runner (one process, many claims) read from the store under this run's own claim
     // (sign-ins-store.ts runSignIn), never from the process; on the old per-run process, over its own secrets' pipe.
-    // An agent with none saved has its first made at the vendor now, over this run's own claim keys (host.env), as main's
-    // launch makes it: never the process's environment, so one run's keys never make another's.
+    // An agent with none saved has its first made at the vendor now, over this run's own claim keys (the runner's for the
+    // claim, host.planeBrowsers; host.env where none is held), as main's launch makes it: never the process's environment,
+    // so one run's keys never make another's.
     const runLog = (line: string) => void process.stderr.write(`agentrun-serve: run ${host.where.ref.id}: ${line}\n`);
     const vendorFetch = async () => (host.env[FAUX_ENV] ? fauxFetch(host.env, FAUX_VENDOR_API_ENV) : fetch);
     // A run's own process holds no seal key: its runner opens the run's sign-in under the claim (held.ts runSignIn).
     const atRunner = held();
-    const handed = computer ? undefined : host.claim ? (planeRefused || !host.store ? undefined : host.sealKey ? await runSignIn(host.store, host.sealKey, host.claim, vendor, { vendors: vendorsOver(() => host.env, vendorFetch), log: runLog }) : await atRunner?.runSignIn(vendor)) : handedSignIn();
+    const handed = computer ? undefined : host.claim ? (planeRefused || !host.store ? undefined : host.sealKey ? await runSignIn(host.store, host.sealKey, host.claim, vendor, { vendors: host.planeBrowsers?.vendors ?? vendorsOver(() => host.env, vendorFetch), log: runLog }) : await atRunner?.runSignIn(vendor)) : handedSignIn();
     const kept = !planeRefused && handed?.provider === vendor ? handed : undefined;
     // Tests only (--faux): the faux browser's computer provider and driver stand in for the plane vendor's and the raw-CDP
     // driver. The agent's browser computer is still the claim's, so a test hands the claim a faux provider of its own.
     const faux = !computer && host.env[FAUX_ENV] ? host.env[FAUX_BROWSER_ENV] : undefined;
-    const stand = faux ? ((await import(pathToFileURL(faux).href)) as { default: (env: NodeJS.ProcessEnv, vendor: string, signIn?: typeof kept) => { computer: unknown; driver: unknown } }).default(host.env, vendor, kept) : undefined;
-    // The session's browser: the claim's (the agent's computer), else the plane's vendor on the run's tool keys, opened
-    // the same way under the run's labels. One that cannot be made refuses each call, in its words.
+    const stand = faux ? ((await import(pathToFileURL(faux).href)) as { default: (env: NodeJS.ProcessEnv, vendor: string, signIn?: typeof kept) => { computer: unknown; driver: unknown } }).default(host.planeBrowsers?.vendorEnv?.() ?? host.env, vendor, kept) : undefined;
+    // The session's browser: the claim's (the agent's computer), else the plane's vendor, opened by the runner on the keys
+    // it holds for the claim (host.planeBrowsers: the run holds none), under the run's labels. One that cannot be made
+    // refuses each call, in its words.
     const made = planeRefused
       ? { refused: planeRefused }
       : await (async (): Promise<{ browser: ClaimBrowser } | { refused: InstanceType<typeof BrowserFailureError> }> => {
           try {
             if (computer) return { browser: computer };
-            const provider = stand ? (stand.computer as Parameters<typeof planeBrowser>[0]) : await planeComputer(vendor, host.env);
+            if (stand) return { browser: await openPlaneBrowser(stand.computer as Parameters<typeof planeBrowser>[0], host.claim, { sweep: false }) };
             // The run's older-epoch sessions released first; the ones released ride on the browser (sweptOlder), so an owed one
             // is charged to when the sweep answered (recoverOwed).
-            return { browser: await openPlaneBrowser(provider, host.claim, { sweep: !stand }) };
+            if (host.planeBrowsers) return { browser: await host.planeBrowsers.open(vendor) };
+            return { browser: await openPlaneBrowser(await planeComputer(vendor, host.env), host.claim, { sweep: true }) };
           } catch (error) {
             if (error instanceof BrowserFailureError) return { refused: error };
+            // A refusal made on the runner crosses a run's channel as its name and fields (run-channel.ts): made again here.
+            const failure = error instanceof Error && error.name === "BrowserFailureError" ? (error as { failure?: unknown }).failure : undefined;
+            if (failure && typeof failure === "object") return { refused: new BrowserFailureError(failure as ConstructorParameters<typeof BrowserFailureError>[0]) };
             return { refused: new BrowserFailureError(browserFailure("browser_unavailable", `The browser does not run here: ${error instanceof Error ? error.message : String(error)}.`)) };
           }
         })();
@@ -566,6 +596,10 @@ const browserTool: ToolEntry = {
         cursor = page.next;
       }
     }, context)) ?? [];
+    // The values the browser's own words and records are cut of, beside the run's cut (host.redact): the secrets its env
+    // holds (runnerSecrets: hostSecrets and every launcher name's value), the plane's browser keys where the runner holds
+    // them in this process (host.planeBrowsers.vendorEnv), and its sign-in's pointer.
+    const heldHere = (): string[] => [...runnerSecrets(host.env), ...runnerSecrets(host.planeBrowsers?.vendorEnv?.() ?? {}), ...(kept ? [kept.ref] : [])];
     // The browser's take as the server reads it: written in order, and none from an earlier process of the run kept.
     const holdWriter = host.store && host.claim ? browserHoldWriter(host.store.settings, host.claim.runId, host.claim.epoch) : undefined;
     const hands = person.personHands({
@@ -573,9 +607,8 @@ const browserTool: ToolEntry = {
       personTime: (what, seconds, options) => spend.personTime(what, seconds, options),
       carry: (tag, seconds) => spend.carry(tag, seconds),
       // The model's words for the person, with every value this run holds cut, whole, before they are cut to their bound:
-      // the run's own cut on the runner (host.redact: the claim's keys too, every tool's, in every form), and the secrets
-      // its env holds (runnerSecrets: hostSecrets and every launcher name's value) with its sign-in's pointer.
-      redact: (text) => redactedAnswer(host.redact(text), [...runnerSecrets(host.env), ...(kept ? [kept.ref] : [])]),
+      // the run's own cut on the runner (host.redact: the claim's keys too, every tool's, in every form), then heldHere.
+      redact: (text) => redactedAnswer(host.redact(text), heldHere()),
       // The Screen tab's ended state, one settings row the server reads per poll (browser-wait-ended.ts); cleared as a
       // session opens (onSessions, below).
       waitEnded: (at, why) => {
@@ -641,12 +674,12 @@ const browserTool: ToolEntry = {
     // The run's own Workspace, the one its read opens (on the runner: Mode 1's local folder, Mode 2's folder on the run's
     // disk): the browser files its evidence there, and browser_upload chooses from it.
     const work = host.workspace ?? localWorkspace(host.where.work);
-    // browser_downloads copies into a folder by its local path (pi-browser fetchDownloads), so it is listed only where the
-    // run's Workspace is a folder of this machine (never on Mode 2's disk, where the run's read would not find what it
-    // copied), and only for a provider that keeps a session's downloads (Browserbase's; Kernel's keeps none).
-    const folder = localFolderOf(work);
+    // browser_downloads copies through that Workspace's own calls (downloadsInto), never by a path of this machine. It is
+    // listed only where the run's Workspace is a folder of this machine (Mode 1), and only for a provider that keeps a
+    // session's downloads (Browserbase's; Kernel's keeps none).
+    const into = localFolderOf(work) === undefined ? undefined : downloadsInto(work);
     const keepsDownloads = typeof (parts.provider as { downloads?: unknown } | undefined)?.downloads === "object";
-    const files = { files: uploadsFrom(work, MAX_UPLOAD_BYTES, uploadMime), ...(folder !== undefined && keepsDownloads ? { workspace: () => folder } : {}) };
+    const files = { files: uploadsFrom(work, MAX_UPLOAD_BYTES, uploadMime), ...(into !== undefined && keepsDownloads ? { workspace: () => into } : {}) };
     // A session that saved to the sign-in, let go: its time, for the sign-in's verified_at when the run's lease ends.
     // On the runner, the store's verified_at under the run's claim (runSignInSaved), never a mark in the run's directory.
     const verify = kept?.save && host.claim && host.store && (host.sealKey || held()) ? runSignInSaved(host.store, host.sealKey, host.claim, kept as RunSignIn) : undefined;
@@ -688,7 +721,7 @@ const browserTool: ToolEntry = {
     // vendor's refusal can quote it, as pi-browser's one-saver rule names Kernel's profile.
     // A run handed its agent's sign-in tells the model its browser keeps it (`run`'s description): one with none claims
     // cookies across pages only.
-    const browser = createBrowserExtension({ provider, driver: parts.driver as never, evidence: evidenceIn(work) as never, ...files, gates, handoff: hands.handoff, onSession: onSessions as never, signIns: kept !== undefined, beforeCreate: spend.opening, redact: { values: () => [...runnerSecrets(host.env), ...(kept ? [kept.ref] : [])] }, prices: { sessionUsdPerHour: price.usdPerHour, sessionMinimumS: price.minimumS }, onCharge: spend.onCharge, onRaceReleased: raceReleased });
+    const browser = createBrowserExtension({ provider, driver: parts.driver as never, evidence: evidenceIn(work) as never, ...files, gates, handoff: hands.handoff, onSession: onSessions as never, signIns: kept !== undefined, beforeCreate: spend.opening, redact: { values: heldHere }, prices: { sessionUsdPerHour: price.usdPerHour, sessionMinimumS: price.minimumS }, onCharge: spend.onCharge, onRaceReleased: raceReleased });
     // On the runner, every answer the browser's tools give passes the run's one redactor inside the call, so what pi stores
     // (its result record) and what the model reads hold no value the runner or the claim holds.
     const tools = (browser.tools as unknown as ToolRegistration[]).map(spend.capped).map((tool) => answersCutInside(tool, host.redact));

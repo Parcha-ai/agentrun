@@ -25,6 +25,7 @@ import { createHash } from "node:crypto";
 import { realpathSync } from "node:fs";
 import { dirname, join, posix } from "node:path";
 import { ID } from "../validate.js";
+import { foldedName } from "./folded.js";
 import { WorkspaceError } from "./workspace.js";
 
 /** The disk's folder under the data directory: everything the agents make. */
@@ -95,6 +96,16 @@ export function relativeSegments(path: string): string[] {
 
 /** `path` checked by relativeSegments and joined again: "" for the root. */
 export const relativePath = (path: string): string => relativeSegments(path).join("/");
+
+/** The agent's own configuration in a run's folder, its skills among it: only the server lays it, from the revision.
+ *  A run's tools never write it, and a moved project never carries a run's copy of it into later runs. */
+export const AGENTS_DIR = ".agents";
+
+/** Whether the relative path `path` is AGENTS_DIR or under it, as a filesystem that folds case or Unicode
+ *  compatibility forms, or drops trailing dots and spaces (".AGENTS", ".agents."), would resolve it. */
+export function underAgents(path: string): boolean {
+  return foldedName(path.split("/")[0] ?? "") === AGENTS_DIR;
+}
 
 /**
  * `text` with the folder's absolute names taken out: `<work>/notes/a.md` reads `notes/a.md`, the folder itself `.`, a

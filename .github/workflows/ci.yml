@@ -165,6 +165,20 @@ jobs:
       # TypeScript 5.4.5, the consumers' TypeScript floor.
       - if: matrix.shard == 'checks'
         run: node scripts/check-typescript-floor.mjs
+      # The Codex pins for every platform, not only this runner's: each platform package fetched from the registry at its
+      # pinned integrity, and its binary and code-mode host hashed against the pins. The adapter checks both at every Codex
+      # start, so a wrong pin refuses every Codex start on its platform. Run when a change reaches the pins or the check;
+      # the release runs it on every tag.
+      - name: Does this change reach the Codex pins?
+        if: matrix.shard == 'checks'
+        id: codex-pins
+        uses: ./.github/actions/changed-paths
+        with:
+          paths: packages/run-adapters-codex/src/versions.ts packages/run-adapters-codex/src/binary.ts scripts/check-codex-pins.mjs scripts/check-codex-pins.test.mjs scripts/is-main.mjs
+          what: Codex pin
+      - name: The Codex pins are the published packages' builds, on every platform
+        if: matrix.shard == 'checks' && steps.codex-pins.outputs.run == 'true'
+        run: node scripts/check-codex-pins.mjs
       # verify-packages --console then checks the packed server carries the console, its files scanned like every packed file.
       - if: matrix.shard == 'packages'
         run: node scripts/verify-packages.mjs --console

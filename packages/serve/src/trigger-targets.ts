@@ -16,6 +16,7 @@ import { firingsOwe, keysOwedRefusal } from "./run-keys.js";
 import type { MessageOrigin } from "./timeline/index.js";
 import { isObject, type Json } from "./validate.js";
 import type { RunTrigger, Target } from "./triggers.js";
+import { DEFAULT_HARNESS } from "./harness.js";
 
 /** Why a trigger may not message a run with no cap (server.ts NO_CAP). */
 const NO_CAP = "The run has no spend cap: a trigger only messages a run with one, as every turn it drives is capped.";
@@ -43,6 +44,9 @@ export interface TriggerTargetDeps {
   /** Whether `harness` is a harness recipe billed to its vendor's plan in this server's table (harness-table.ts
    *  recipeHarness) whose keys are not all saved (harness-keys.ts): a trigger never messages a run on one. Absent: none is. */
   planRecipe?(harness: string): boolean;
+  /** Refuses a harness this server does not offer (harness-allow.ts): 409 harness_not_allowed, before a firing's message
+   *  is queued. Absent: every one is offered. */
+  refuseHarness?(harness: string): Promise<void>;
   /** `work`, a write that may open run `runId` of agent `agentId` again, done in the agent's delete turn (server.ts
    *  runWrite): never under a purge of the run, and 410 purged after one. */
   runWrite<T>(agentId: string, runId: string, work: () => Promise<T>): Promise<T>;
@@ -281,6 +285,8 @@ export function triggerTargets(store: Store & RunsStore, deps: TriggerTargetDeps
       const run = await deps.momentOf(target.run_id);
       if (!run) throw new ApiError("not_found", `There is no run ${target.run_id}.`);
       if (run.kind === "workflow") throw unsupported("messages.steer_workflow_runs", "A workflow run takes no messages here.");
+      // Never a turn on a harness this server does not offer (harness-allow.ts): refused at each firing, never queued.
+      await deps.refuseHarness?.(run.harness ?? DEFAULT_HARNESS);
       // Never a turn on a plan-billed recipe (its owner's own sign-in, a person's alone): checked again at each firing, as
       // the server may since have been started with that recipe; skipped in words, never queued.
       if (run.harness !== undefined && deps.planRecipe?.(run.harness)) return { skipped: RECIPE_MESSAGE_PERSON_ONLY };

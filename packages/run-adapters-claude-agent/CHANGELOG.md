@@ -2,6 +2,12 @@
 
 ## [Unreleased]
 
+## 0.1.0-beta.79 (2026-12-01)
+
+- The claude-agent harness hands the CLI every user message as written: a run's prompt, a follow-up, a steer and a recovery's turn. A message that starts with "/" is no longer run as one of the CLI's own commands, and an "@" mention in it is no longer expanded by the CLI. The model receives the text as the run sent it. <!-- changes/claude-agent-verbatim-input.md -->
+  - The CLI adds no per-turn context of its own at a follow-up's start (its token-budget line). The session's first request still carries the CLI's environment note, and the host's skills are listed to the model on its first step.
+  - One test now pins the options the harness hands the SDK's `query()`: no built-in tools, `permissionMode: 'dontAsk'`, `allowedTools` limited to the session's bridged tools, `settingSources: []`, `strictMcpConfig`, hooks and skill shell commands off, the CLI's environment built from the harness's list, a fresh 0700 config directory per drive, and the model reached through the session's proxy.
+
 ## 0.1.0-beta.78 (2026-12-01)
 
 - The Claude CLI never runs a skill's own commands on the host. A skill's inline `` !`command` `` and a command hook in its front matter would each run in the CLI's own process, outside the session's tools, and a model that edits its run's skills could write either. <!-- changes/claude-skill-shell-off.md -->

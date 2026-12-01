@@ -63,7 +63,7 @@ function localFolder(data: string, key: string): Workspace {
     mkdir: async path => { await ensure(); await base.mkdir(at(path)); },
     remove: (path, options) => base.remove(at(path), options),
     grep: async (pattern, options) => {
-      const result = await base.grep(pattern, { ...options, path: at(options?.path) });
+      const result = await base.grep(pattern, { ...options, path: at(options?.path), ...(options?.skip === undefined ? {} : { skip: at(options.skip) }) });
       return { ...result, matches: result.matches.map(match => ({ ...match, path: match.path.slice(prefix.length + 1) })) };
     },
     exec: async (argv, options) => { await ensure(); return base.exec(argv, { ...options, cwd: at(options.cwd) }); },
@@ -204,6 +204,11 @@ while IFS="$tab" read -r mode kind path; do
 done
 sync -f .
 `;
+/** Setting exact modes in run `runId`'s own folder, as its seed set them (preparation's applyModes): on this machine
+ *  beneath the data root, on Archil through the run's Workspace's exec. A moved claim gives a skill file its lay wrote
+ *  afresh its snapshot's mode again with it (claim.ts movedSkills). */
+export const runModes = (mode: "local" | "archil", options: SourceWorkspaceOptions, agentId: string, runId: string): SeedPreparation["applyModes"] =>
+  preparation(mode, options.data, runKey(agentId, runId), options.signal).applyModes;
 function preparation(mode: "local" | "archil", data: string, key: string, signal?: AbortSignal): SeedPreparation {
   return {
     restoreGit: gitPreparation(signal),

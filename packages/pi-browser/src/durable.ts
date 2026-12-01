@@ -11,7 +11,7 @@ import type { Decisions } from "./core/decisions.js";
 import type { EvidenceSink } from "./core/evidence.js";
 import { EffectObserver, effectDecider, observerFailure } from "./core/effects.js";
 import { browserFailure, classifyBrowserError, isRefusal } from "./core/failures.js";
-import { workspaceFiles } from "./core/files.js";
+import type { DownloadsWorkspace } from "./core/downloads.js";
 import type { RepeatGuard } from "./core/guard.js";
 import { drivingGuarded } from "./core/driving-guard.js";
 import { drivingGates, keptFor, keptReason, personOn, rearmWhenLeft, type DrivingGate } from "./core/driving.js";
@@ -47,11 +47,12 @@ export type BrowserExtensionOptions<D extends PageDriver = PageDriver> = VaultOp
   /** Implementations by contract name, over the package's own; a contract tool with no implementation is not listed. */
   tools?: Partial<BrowserToolImpls<D>>;
   evidence: EvidenceSink;
-  /** Where `browser_downloads` writes files and, without `files`, where `browser_upload` reads them; absent, neither is listed. */
-  workspace?: (conversationId: ConversationId) => string;
+  /** The workspace `browser_downloads` writes files into, through the host's own file calls, which follow no link
+   *  (DownloadsWorkspace); absent, it is not listed. */
+  workspace?: (conversationId: ConversationId) => DownloadsWorkspace;
   /** Reaches a person for `browser_request_handoff`; absent, the tool is not listed. */
   handoff?: HandoffPort;
-  /** Resolves `browser_upload` paths; defaults to files under `workspace`. */
+  /** Resolves `browser_upload` paths (workspaceFiles over a folder is one); absent, it is not listed. */
   files?: WorkspaceFiles;
   /** Live view and session status; a throw here never fails a call. */
   onSession?: (row: SessionRow, change: SessionChange) => void | Promise<void>;
@@ -824,7 +825,7 @@ const withSessionTime = (own: ToolOutput["usage"], charged: ToolUsage | null): T
 
 function toolsFor<D extends PageDriver>(c: Custody<D>, impls: Partial<Record<string, ToolImpl<D>>>): ToolRegistration[] {
   return browserToolsFor(c.options.signIns ?? !!c.options.sessionVault)
-    .filter((contract) => impls[contract.name] && listedFor(contract, { downloads: !!c.options.workspace, upload: !!(c.options.files || c.options.workspace), handoff: !!c.options.handoff }))
+    .filter((contract) => impls[contract.name] && listedFor(contract, { downloads: !!c.options.workspace, upload: !!c.options.files, handoff: !!c.options.handoff }))
     .map((contract) => defineTool({
       name: contract.name,
       description: contract.description,
@@ -836,8 +837,7 @@ function toolsFor<D extends PageDriver>(c: Custody<D>, impls: Partial<Record<str
         c.idle.activity(api.conversationId, +1, (config?.policy.idleReleaseS ?? 0) * 1000);
         try {
           const workspace = c.options.workspace?.(api.conversationId);
-          const files = c.options.files ?? (workspace === undefined ? undefined : workspaceFiles(workspace));
-          const call = { callId: api.callId, conversationId: api.conversationId, signal: context.abortSignal, label: config?.label ?? "", redact: c.redact, evidence: c.options.evidence, classifyPage: c.options.decisions?.classifyPage, workspace, files };
+          const call = { callId: api.callId, conversationId: api.conversationId, signal: context.abortSignal, label: config?.label ?? "", redact: c.redact, evidence: c.options.evidence, classifyPage: c.options.decisions?.classifyPage, workspace, files: c.options.files };
           // Inside an async function, so a host tool that throws before it returns a promise is caught too.
           const out = await (async () => impls[contract.name]!(args, portFor(c, api, context), call))().catch((error): ToolOutput => {
             // A throw would reach pi's diagnostic unscrubbed: every failure comes back as the typed envelope, redacted.

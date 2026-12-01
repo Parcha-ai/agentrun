@@ -512,8 +512,14 @@ function withJevSwitch(plane: Plane, env: NodeJS.ProcessEnv, keptOff = false): P
  *  holds its key, which is unavailable, never another provider; and, given `now` (the Plane it would get today and each
  *  capability's permission today), a capability set to ask or deny, or kept denied, as it resolves today: a harness's
  *  own search cannot wait for a person, and a deny that was lifted is lifted. The browser keeps its vendor, whose
- *  sessions it has: only a deny it was kept with is lifted. */
-export function recheckPlane(plane: Plane, env: NodeJS.ProcessEnv, now?: { fresh: Plane; permission: (name: Pickable) => Permission }): Plane {
+ *  sessions it has: only a deny it was kept with is lifted. `browserKeys` is which vendors' keys are held: `env`'s by
+ *  default; a run's, which is handed none, passes its runner's (runner/plane-browser.ts PlaneBrowsers.held). */
+export function recheckPlane(
+  plane: Plane,
+  env: NodeJS.ProcessEnv,
+  now?: { fresh: Plane; permission: (name: Pickable) => Permission },
+  browserKeys: Readonly<Record<string, boolean>> = browserKeysOf(env),
+): Plane {
   const keyed = served(env).parallelKey;
   const { jev: kept, ...resolved } = plane;
   // Jev off is read when the run is created (planeFor) and is never lifted here: `env`'s switch (a runner's own) can add
@@ -521,7 +527,7 @@ export function recheckPlane(plane: Plane, env: NodeJS.ProcessEnv, now?: { fresh
   return withJevSwitch(Object.fromEntries(Object.entries(resolved).map(([name, value]) => {
     const fresh = name === "model" ? undefined : now?.fresh[name as Pickable];
     if (fresh !== undefined && (value === DENIED || (name !== "browser" && now!.permission(name as Pickable) !== "allow"))) return [name, fresh];
-    return [name, name === "browser" && isVendor(value) && !browserKeysOf(env)[value] ? noBrowserKey(value) : value === "parallel" && !keyed ? NO_PARALLEL_KEY : value];
+    return [name, name === "browser" && isVendor(value) && !browserKeys[value] ? noBrowserKey(value) : value === "parallel" && !keyed ? NO_PARALLEL_KEY : value];
   })) as Plane, env, kept === "off");
 }
 
