@@ -2,6 +2,13 @@
 
 ## Unreleased
 
+## 0.1.0-beta.81 (2026-12-01)
+
+- When a GitHub release's notes open with the packages' Breaking entries, the root `CHANGELOG.md` section that follows them now gets a **Changes:** label if it starts with bare bullets, so its entries no longer read as more breaking changes. A section that starts with its own label (the fold's **Breaking:**) is left as it is, and a release with no package Breaking entries gets the same notes as before. <!-- changes/release-notes-changes-label.md -->
+- The store guard reads a PRAGMA only as a statement (a pragma name that is set, called or ends the statement), so a message quoting the word, such as Codex's `exec pragma must be valid JSON` errors, is no longer taken for SQL outside the store. <!-- changes/store-guard-pragma-statement.md -->
+- Cloud setup now signs into the Console and confirms account funding or a free-credit claim before starting CLI device authorization. It links to Billing and Partner credits, reuses an already funded workspace, and waits for confirmation before generating a device code. <!-- changes/setup-cloud-credits-before-device-auth.md -->
+- Clarify that deploying an agent to Cloud only makes it available in AgentRun and starts no run. Require a clickable public Console link after verifying the saved agent, with the first run left to a separate request. <!-- changes/setup-deployment-handoff.md -->
+
 ## 0.1.0-beta.80 (2026-12-01)
 
 - A browser vendor's account keys (`BROWSERBASE_API_KEY`, `BROWSERBASE_PROJECT_ID`, `KERNEL_API_KEY`) now stay with the runner. A run that grants `browser` is no longer handed them in its environment or its process's keys, and that includes a run that carries its own browser key. The runner opens the vendor's sessions on those keys for the run, and the run's browser tool reaches them through it. The run gets each session's CDP URL, never the key. A first saved sign-in is made at the vendor on the runner's keys too. <!-- changes/browser-keys-stay-on-runner.md -->
