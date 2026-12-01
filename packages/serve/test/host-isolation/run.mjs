@@ -9,7 +9,7 @@
 // to each folder between it and the test's root, and listed for the suite; elsewhere those are left alone, as another
 // process on a shared machine could load them.
 import { spawnSync } from "node:child_process";
-import { closeSync, existsSync, mkdirSync, mkdtempSync, openSync, readFileSync, realpathSync, writeFileSync } from "node:fs";
+import { closeSync, existsSync, mkdirSync, mkdtempSync, openSync, readFileSync, realpathSync, statSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join, parse } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -19,9 +19,12 @@ import { projectPlants, writeMark } from "./plants.mjs";
 const HERE = dirname(fileURLToPath(import.meta.url));
 const TRACED = "execve,execveat,open,openat,openat2,clone,clone3,fork,vfork";
 
+/** `path`'s mode and owner, as `mode uid:gid`. */
+const statMode = (path) => { const s = statSync(path); return `${(s.mode & 0o7777).toString(8)} ${s.uid}:${s.gid}`; };
+
 /** Writes the catalogue to "/" and each folder above `base` with sudo; returns the file listing the plants and the
  *  folder their markers go to. */
-function plantSystem(base, out) {
+export function plantSystem(base, out) {
   const { mark, markers } = writeMark(mkdtempSync(join(base, "host-iso-system-")));
   const dirs = [];
   for (let d = dirname(base); ; d = dirname(d)) {
@@ -39,8 +42,16 @@ function plantSystem(base, out) {
       plants.push({ ...p, path: join(dir, p.path) });
     }
   }
-  const copied = spawnSync("sudo", ["cp", "-a", "--no-preserve=ownership", `${staging}/.`, "/"], { stdio: "inherit" });
-  if (copied.status !== 0) throw new Error("could not plant above the test's root with sudo");
+  // Each plant installed alone, its missing folders made 0755: no folder that is already there, "/" first, takes the
+  // staging copy's mode or owner (a copy of the staging folder onto "/" would make it 0700 and lock the runner out).
+  const before = dirs.map((d) => statMode(d));
+  for (const p of plants) {
+    const put = spawnSync("sudo", ["install", "-D", "-m", "0644", join(staging, p.path), p.path], { stdio: "inherit" });
+    if (put.status !== 0) throw new Error(`could not plant ${p.path} with sudo`);
+  }
+  const after = dirs.map((d) => statMode(d));
+  const moved = dirs.map((d, i) => before[i] === after[i] ? "" : `${d}: ${before[i]} -> ${after[i]}`).filter(Boolean);
+  if (moved.length) throw new Error(`planting changed a folder above the test's root: ${moved.join(", ")}`);
   const listed = join(out, "system-plants.json");
   writeFileSync(listed, JSON.stringify(plants));
   return { listed, markers };

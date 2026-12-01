@@ -749,6 +749,7 @@ jobs:
           (cd packages/agentrun && node --test --test-name-pattern=Goose test/harness.test.mjs)
       - name: The run, its positive control, the oracles' mutants and the no-plants mutant
         shell: bash
+        timeout-minutes: 35
         working-directory: packages/serve
         env:
           HOST_ISO_SYSTEM: '1'
@@ -766,6 +767,7 @@ jobs:
           test "$run" = 0 && test "$control" = 0 && test "$mutants" = 0 && test "$noplants" != 0
       - name: The traces compressed, and the system plants' staging copy left out
         if: always()
+        timeout-minutes: 5
         run: |
           out="$RUNNER_TEMP/host-isolation"
           rm -rf "$out"/system-* "$out"/no-plants/system-*
