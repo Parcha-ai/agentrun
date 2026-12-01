@@ -101,3 +101,26 @@ for (const [why, limits, capUsd] of [["one budget", undefined, 1], ["an allowanc
     near(await tools.room(COMPUTE), 0, "none left");
   });
 }
+
+test("a time step's hold that fits only once a streaming model request books is refused at once, never waits; a paid call still waits for it", { timeout: 10_000 }, async () => {
+  // A step that waits gives up after a minute here (not the run's ten): a time step that waits fails on the test's timeout.
+  const { tools, booking, judged } = await runUnder(undefined, 1, { waitStallMs: 60_000 });
+  await tools.admit(search("s0", 0.9));
+  await tools.settle("s0", 0.9);
+  // A model request streaming, held at what the cap held for it.
+  const ticket = await booking.models.beforeRequest({ model: SONNET.id, inputTokensMax: 10_000, outputTokensAsked: 4_096 });
+  const modelHold = judged.at(-1).holdUsd;
+  const room = await tools.room(COMPUTE);
+  near(room, 0.1 - modelHold, "the room beside the request");
+  // Half the request's hold past the room: it fits once the request books (at $0), not beside it.
+  const usd = room + modelHold / 2;
+  for (const tool of ["compute", "browser"]) {
+    const refusal = await refused(tools.admit(compute(`t-${tool}`, usd, { tool })));
+    assert.equal(refusal.code, "spend_cap_reached", refusal.message);
+  }
+  near(await tools.room(COMPUTE), room, "nothing held past the room");
+  // A paid call that is no time waits for the request, and is admitted once it books.
+  const waiting = tools.admit(search("s1", usd));
+  await booking.models.afterRequest({ input: 10_000, output: 0, cacheRead: 0, usd: 0 }, ticket);
+  near((await waiting).heldUsd, usd, "admitted once the request booked");
+});
