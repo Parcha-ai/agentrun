@@ -230,7 +230,7 @@ export function runnerLoop(store: Store, dataDir: string, env: NodeJS.ProcessEnv
     // warnings are.
     log: (line: string) => errLine(`agentrun-serve runner: ${line}`),
     // What a run's provider said of the server's own model key, kept for Settings (key-refusals.ts).
-    keyHeardFor: (runId: string) => keyRefusalsWriter(store.settings, runId, (line) => errLine(`agentrun-serve runner: ${line}`)),
+    keyHeardFor: (runId: string) => keyRefusalsWriter(store, runs, runId, (line) => errLine(`agentrun-serve runner: ${line}`)),
     // An MCP server on loopback: reached only when this process's own operator set AGENTRUN_MCP_ALLOW_LOOPBACK=1
     // (runnerLoopback), never at a server's own port on it.
     // The server's own addresses, as it kept them in the store at its last start, are read at each claim beside these.

@@ -10,7 +10,7 @@
 import { decisionsOf } from "./decisions.js";
 import { ApiError, invalid } from "./errors.js";
 import { checkKey, type KeyCheck } from "./key-check.js";
-import type { KeyRefusal } from "./key-refusals.js";
+import { type KeptRefusal, keyVersion } from "./key-refusals.js";
 import { type Opened, openSealed, putSealedKey, removeSealedKey, sealFingerprint, UNREADABLE, type Unreadable } from "./server-keys.js";
 import { rowSecrets, rowUnlocks, SEAL_KEY_ENV, sealKeyIn, type StartCheck, TOOL_KEYS } from "./tool-keys.js";
 import { toolsView } from "./tools.js";
@@ -59,7 +59,8 @@ class ToolKeysOverStore {
   private snapshot: Snapshot = { fields: new Map(), checks: new Map(), seals: new Map(), changed: new Map() };
   /** The checks of the keys the server was started with, by key id, each once it answered (checkServer). In memory only. */
   private readonly started: Record<string, StartCheck> = {};
-  /** When this server began: a key it was started with is the one a refusal heard since was of (view's run_refusal). */
+  /** When this server began: a refusal of the key it was started with is of this start's key once heard since (view's
+   *  run_refusal). */
   private readonly startedAt = Date.now();
 
   constructor(private readonly store: ToolKeysStore, private readonly env: NodeJS.ProcessEnv, private readonly say: (fields: Record<string, string>) => void) {
@@ -111,9 +112,10 @@ class ToolKeysOverStore {
   }
 
   /** GET: each key's fields, whether set and where from (never a value), what it unlocks, its check, what a run last heard
-   *  its provider say of it (`run_refusal`: the store row's refusal, `refusals`, made since the key in use was saved, or
-   *  since this server started with it; key-refusals.ts), and what to enter again, with why. Over the snapshot. */
-  view(offers: Parameters<typeof rowUnlocks>[3] = [], refusals: ReadonlyMap<string, KeyRefusal> = new Map()) {
+   *  its provider say of it (`run_refusal`: the store row's refusal, `refusals`, of the key in use by its version, and for
+   *  the key this server was started with, heard since it started; key-refusals.ts), and what to enter again, with why.
+   *  Over the snapshot. */
+  view(offers: Parameters<typeof rowUnlocks>[3] = [], refusals: ReadonlyMap<string, KeptRefusal> = new Map()) {
     const again: { name: string; why: Unreadable }[] = [];
     const tools = toolsView(this.env);
     const providers = decisionsOf(this.env);
@@ -130,10 +132,13 @@ class ToolKeysOverStore {
         const at = this.snapshot.changed.get(name);
         return at === undefined ? null : new Date(at).toISOString();
       });
-      // A refusal of the key in use alone: one heard before it was saved (or before the server started with it) was of another.
-      const since = fields[0].source === "stored" ? this.snapshot.changed.get(row.fields[0]) : fields[0].source === "server" ? this.startedAt : undefined;
+      // A refusal of the key in use alone, by its version (key-refusals.ts keyVersion, as a claim's runner read it): one of
+      // a key it replaced, or of a key a runner's own environment holds, is another key's; one of the key the server was
+      // started with, heard before this start, may have been of another key started with before.
+      const version = keyVersion(fields[0].source === "server", fields[0].source === "stored" ? this.snapshot.changed.get(row.fields[0]) : undefined);
       const refusal = refusals.get(row.id);
-      const run_refusal = refusal && since !== undefined && Date.parse(refusal.at) > since ? refusal : null;
+      const ours = refusal && version !== undefined && refusal.key_version === version && (version !== "env" || Date.parse(refusal.at) > this.startedAt);
+      const run_refusal = ours ? { kind: refusal.kind, status: refusal.status, words: refusal.words, at: refusal.at, run_id: refusal.run_id } : null;
       return { id: row.id, kind: row.kind, label: row.label, ...rowUnlocks(row, tools, providers, offers), fields, secrets, check, run_refusal };
     });
     const reason = UNREADABLE.find((why) => again.some((field) => field.why === why));

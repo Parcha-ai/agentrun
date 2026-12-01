@@ -98,7 +98,7 @@ export async function runnerBeside(dataDir: string, { loops, loopsTold, drainMs,
   const { installForClaim } = await import("../harness-install.js");
   const deps = { env: runs, data: dataDir, journal: (claim: Parameters<typeof store.journal>[0]) => store.journal(claim), store, sealKey: seal.key, routeOf, computerForClaim: computers.computerForClaim, computerDeps: computers.computerDeps, ...(mcpLoopback ? { mcpLoopback: true } : {}), ...(mcpOwn ? { mcpOwn } : {}), ...(evalFakes ? { evalFakes } : {}), ...(harnessInstall ? { installForClaim: ((entry, dir, pins, given) => installForClaim(entry, dir, pins, { ...given, install: harnessInstall })) satisfies typeof installForClaim } : {}), log: runnerLog,
     // What a run's provider said of the server's own model key, kept for Settings (key-refusals.ts).
-    keyHeardFor: (runId: string) => keyRefusalsWriter(store.settings, runId, runnerLog) };
+    keyHeardFor: (runId: string) => keyRefusalsWriter(store, runs, runId, runnerLog) };
   // `ownProcesses`: each run a process of its own (run-child-host.ts), as a user of its own where the image's helper can
   // switch, as the CLI's start runs them; a helper that cannot is refused in words naming the setting. The template eval's
   // runner (its fakes are functions of this process) runs its runs in this one.

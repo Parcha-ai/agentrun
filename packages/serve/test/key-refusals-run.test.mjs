@@ -2,11 +2,12 @@
 // on a run's request (its account out of credit, or the key revoked since) reads so on GET /v2/settings/tool-keys:
 // `run_refusal`, the provider's words as the run's harness was sent them (the key cut), its status, when, and the run.
 // Heard by a pi run's and a workflow model node's proxy, in the runner's process or in a run's own; the key's next
-// request the provider takes clears it, and a key saved again hides one heard before. No network: Anthropic's Messages
-// API on loopback.
+// request the provider takes clears it, a key saved again hides one heard before, and a run still on the key it replaced
+// never marks the new one. No network: Anthropic's Messages API on loopback.
 import assert from "node:assert/strict";
 import { createServer } from "node:http";
 import { test } from "node:test";
+import { KEY_REFUSALS_KEY, keyRefusalsOf } from "../dist/key-refusals.js";
 import { PROVIDER_KEYS } from "../dist/model.js";
 import { agent, answered, answerFlow, flowAgent, follow, serve, withEnv } from "./support.mjs";
 
@@ -16,7 +17,9 @@ const MODEL_ENV = [
 const CREDIT = "Your credit balance is too low to access the Anthropic API. Please go to Plans & Billing to upgrade or purchase credits.";
 
 /** Anthropic on loopback: its key check (GET /v1/models) always 200; a message answers as `mode.now` says: `credit` (the
- *  400 Anthropic gives an organization out of credit), `revoked` (a 401 that echoes the key back), or `ok` (a text). */
+ *  400 Anthropic gives an organization out of credit), `revoked` (a 401 that echoes the key back), `held` (the credit 400
+ *  once `mode.held.released` settles, each key it was sent kept in `mode.held.sent`, `mode.held.arrived` called as each
+ *  comes), or `ok` (a text). */
 async function anthropic(t) {
   const mode = { now: "ok" };
   const server = createServer((req, res) => {
@@ -27,7 +30,13 @@ async function anthropic(t) {
       const json = (status, body) => { res.writeHead(status, { "content-type": "application/json" }); res.end(JSON.stringify(body)); };
       if (req.method === "GET" && url.pathname === "/v1/models") return json(200, { data: [{ type: "model", id: "claude-sonnet-5-5", display_name: "Claude", created_at: "2026-01-01T00:00:00Z" }], has_more: false, first_id: null, last_id: null });
       if (req.method !== "POST" || url.pathname !== "/v1/messages") return json(404, { type: "error", error: { type: "not_found_error", message: "no such route" } });
-      if (mode.now === "credit") return json(400, { type: "error", error: { type: "invalid_request_error", message: CREDIT }, request_id: "req_stand_in" });
+      const credit = () => json(400, { type: "error", error: { type: "invalid_request_error", message: CREDIT }, request_id: "req_stand_in" });
+      if (mode.now === "held") {
+        mode.held.sent.push(req.headers["x-api-key"]);
+        mode.held.arrived();
+        return void mode.held.released.then(credit);
+      }
+      if (mode.now === "credit") return credit();
       if (mode.now === "revoked") return json(401, { type: "error", error: { type: "authentication_error", message: `invalid x-api-key ${req.headers["x-api-key"]}` } });
       let body = {};
       try { body = JSON.parse(Buffer.concat(chunks).toString("utf8") || "{}"); } catch {}
@@ -68,6 +77,18 @@ async function anthropicRow(api, done = () => true) {
     await new Promise((resolve) => setTimeout(resolve, 50));
   }
   return row;
+}
+
+/** The runner's kept refusal of the Anthropic key, as its store row holds it (its key version with it), read until `done`
+ *  holds of it. */
+async function keptRefusal(store, done) {
+  let kept;
+  for (let i = 0; i < 100; i++) {
+    kept = keyRefusalsOf(await store.settings.get(KEY_REFUSALS_KEY)).get("anthropic");
+    if (done(kept)) return kept;
+    await new Promise((resolve) => setTimeout(resolve, 50));
+  }
+  return kept;
 }
 
 /** A server on Anthropic's stand-in with no model key where it starts, a key saved in Settings, and a pi agent and a
@@ -134,4 +155,35 @@ test("a workflow's model node on the saved key, and a pi run in a run's own proc
     const refusal = (await anthropicRow(api, (row) => row.run_refusal !== null)).run_refusal;
     assert.deepEqual([refusal?.kind, refusal?.status, refusal?.words, refusal?.run_id], ["no_credit", 400, CREDIT, drained.runId], JSON.stringify(refusal));
   });
+});
+
+test("a run claimed before its key was saved again keeps sending the key it opened: its refusal is of that key and never shows on the new one, and a run claimed after the save is shown", { timeout: 180_000 }, async (t) => {
+  const { api, store, standIn, key } = await onSavedKey(t);
+  let arrived;
+  const came = new Promise((resolve) => (arrived = resolve));
+  let release;
+  const released = new Promise((resolve) => (release = resolve));
+  Object.assign(standIn.mode, { now: "held", held: { arrived, released, sent: [] } });
+  const started = await api("POST", "/agents/on-key/runs", { input: { content: "Report." } });
+  assert.ok(started.status === 201 || started.status === 202, `the run starts: ${started.status} ${JSON.stringify(started.body)}`);
+  await came;
+  // Saved again while the run's request is with its provider.
+  await answered(api("PUT", "/settings/tool-keys/anthropic", { values: { ANTHROPIC_API_KEY: `${key}-new` } }), 204);
+  release();
+  const { last } = await follow(api, started.body.run_id, ["completed", "failed", "cancelled", "input_required"], { deadlineMs: 60_000 });
+  assert.equal(last.status, "failed");
+  assert.ok(standIn.mode.held.sent.length > 0 && standIn.mode.held.sent.every((sent) => sent === key), "the run sent the key its claim opened, and only it");
+  const kept = await keptRefusal(store, (refusal) => refusal?.run_id === started.body.run_id);
+  assert.equal(kept?.run_id, started.body.run_id, "its runner kept the refusal");
+  assert.match(kept.key_version, /^saved:\d+$/);
+  const row = await anthropicRow(api);
+  assert.equal(row.run_refusal, null, "of the key it replaced: Settings shows none on the key in use");
+  assert.equal(Object.hasOwn(row, "key_version"), false);
+
+  standIn.mode.now = "credit";
+  const after = await ran(api, "on-key", { content: "Report again." });
+  assert.equal(after.status, "failed");
+  const shown = (await anthropicRow(api, (one) => one.run_refusal?.run_id === after.runId)).run_refusal;
+  assert.deepEqual(Object.keys(shown).sort(), ["at", "kind", "run_id", "status", "words"], "the version is the runner's, never the API's");
+  assert.deepEqual([shown.kind, shown.run_id], ["no_credit", after.runId], "a run claimed after the save is of the key in use");
 });
