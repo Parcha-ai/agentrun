@@ -1,12 +1,13 @@
 // Who is at the other end of a loopback connection to the model proxy, read from Linux's /proc. The session's key alone
 // can't tell the session's harness from another process of the same user: such a process can read the harness's
 // environment (/proc/<pid>/environ), where the key is. So the proxy also checks the caller. The client's socket is found
-// in /proc/net/tcp (and tcp6) by the connection's two ports, and must be held by a process the host admitted, or a
-// descendant of one (each root pinned by its pid and start time, so a reused pid doesn't pass).
+// in /proc/net/tcp (and tcp6) by the connection's two ends, address and port each. It must be held by a process the
+// host admitted, or a descendant of one (each root pinned by its pid and start time, so a reused pid doesn't pass).
 //
 // A socket of another user is beyond that user's reach anyway: a process can't read the environment of another user's
 // process, so it can't have the key. Its holders are not readable here either, so its key alone admits it, as before.
 import { readdir, readFile, readlink } from "node:fs/promises";
+import { endianness } from "node:os";
 
 /** A process, pinned: its pid and its start time (in clock ticks since boot, /proc/<pid>/stat field 22), which a later
  *  process that takes the same pid doesn't share. */
@@ -50,13 +51,64 @@ export async function peerCheckable(): Promise<boolean> {
   }
 }
 
-/** The port of a /proc/net/tcp address (`0100007F:1F90`, the port in hex). */
-const portOf = (address: string): number => Number.parseInt(address.slice(address.lastIndexOf(":") + 1), 16);
+/** One end of a TCP connection: its address as Node gives it (`127.0.0.1`, `::1`, `::ffff:127.0.0.1`) and its port. */
+export interface Endpoint {
+  readonly address: string;
+  readonly port: number;
+}
 
-/** The socket of the client side of a loopback TCP connection, from the proxy's view of it: the client's port
- *  (`remotePort`) is its local port, and the proxy's (`localPort`) its remote one. Only an established connection is
- *  read. Undefined when no such socket is listed. */
-async function clientSocket(localPort: number, remotePort: number): Promise<{ inode: string; uid: number } | undefined> {
+/** The 16 bytes of an IP address as Node writes it, an IPv4 one as its IPv4-mapped IPv6 form; undefined when it does not
+ *  read as one. */
+export function addressBytes(address: string): number[] | undefined {
+  const v4 = /^(\d{1,3})\.(\d{1,3})\.(\d{1,3})\.(\d{1,3})$/.exec(address);
+  if (v4) {
+    const octets = v4.slice(1).map(Number);
+    return octets.every((o) => o <= 255) ? [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0xff, 0xff, ...octets] : undefined;
+  }
+  let text = address.toLowerCase().replace(/%.*$/, "");
+  // An IPv4 tail (`::ffff:127.0.0.1`) as its two groups.
+  const tail = /(\d{1,3})\.(\d{1,3})\.(\d{1,3})\.(\d{1,3})$/.exec(text);
+  if (tail) {
+    const o = tail.slice(1).map(Number);
+    if (!o.every((x) => x <= 255)) return undefined;
+    text = `${text.slice(0, tail.index)}${((o[0]! << 8) | o[1]!).toString(16)}:${((o[2]! << 8) | o[3]!).toString(16)}`;
+  }
+  const halves = text.split("::");
+  if (halves.length > 2) return undefined;
+  const groupsOf = (part: string) => (part === "" ? [] : part.split(":"));
+  const head = groupsOf(halves[0]!);
+  const rest = halves.length === 2 ? groupsOf(halves[1]!) : [];
+  const fill = halves.length === 2 ? 8 - head.length - rest.length : 0;
+  const groups = [...head, ...Array<string>(Math.max(fill, 0)).fill("0"), ...rest];
+  if (groups.length !== 8 || fill < 0 || !groups.every((g) => /^[0-9a-f]{1,4}$/.test(g))) return undefined;
+  return groups.flatMap((g) => [Number.parseInt(g, 16) >> 8, Number.parseInt(g, 16) & 0xff]);
+}
+
+/** The endpoint of a /proc/net/tcp{,6} address (`0100007F:1F90`): the address is its bytes in network order, written as
+ *  32-bit words in this host's byte order, and the port is in hex. Its address as 16 bytes, an IPv4 one IPv4-mapped. */
+function endpointOf(field: string, little: boolean): { bytes: number[]; port: number } | undefined {
+  const [hex, portHex] = field.split(":");
+  if (!hex || !portHex || (hex.length !== 8 && hex.length !== 32) || !/^[0-9A-Fa-f]+$/.test(hex)) return undefined;
+  const bytes: number[] = [];
+  for (let word = 0; word < hex.length; word += 8) {
+    const four = [0, 2, 4, 6].map((i) => Number.parseInt(hex.slice(word + i, word + i + 2), 16));
+    bytes.push(...(little ? four.reverse() : four));
+  }
+  return { bytes: bytes.length === 4 ? [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0xff, 0xff, ...bytes] : bytes, port: Number.parseInt(portHex, 16) };
+}
+
+const sameEnd = (row: { bytes: number[]; port: number } | undefined, end: { bytes: number[]; port: number }): boolean =>
+  row !== undefined && row.port === end.port && row.bytes.length === 16 && row.bytes.every((b, i) => b === end.bytes[i]);
+
+/** The socket of the client side of a loopback TCP connection, from the proxy's view of it (`proxy`, its own end; `client`,
+ *  the other): the row whose local end is the client's and whose remote end is the proxy's, both addresses and both ports.
+ *  The four together name one connection; two ports alone don't (a client on 127.0.0.2 can take the port another holds on
+ *  127.0.0.1). Only an established connection is read. Undefined when no such socket is listed. */
+async function clientSocket(proxy: Endpoint, client: Endpoint): Promise<{ inode: string; uid: number } | undefined> {
+  const proxyBytes = addressBytes(proxy.address);
+  const clientBytes = addressBytes(client.address);
+  if (!proxyBytes || !clientBytes) return undefined;
+  const little = endianness() === "LE";
   for (const table of ["/proc/self/net/tcp", "/proc/self/net/tcp6"]) {
     let text: string;
     try {
@@ -68,7 +120,8 @@ async function clientSocket(localPort: number, remotePort: number): Promise<{ in
       // sl local_address rem_address st tx:rx tr:when retrnsmt uid timeout inode ...
       const f = line.trim().split(/\s+/);
       if (f.length < 10 || f[3] !== "01") continue;
-      if (portOf(f[1]!) !== remotePort || portOf(f[2]!) !== localPort) continue;
+      if (!sameEnd(endpointOf(f[1]!, little), { bytes: clientBytes, port: client.port })) continue;
+      if (!sameEnd(endpointOf(f[2]!, little), { bytes: proxyBytes, port: proxy.port })) continue;
       const uid = Number(f[7]);
       const inode = f[9]!;
       if (!/^\d+$/.test(inode) || inode === "0" || !Number.isSafeInteger(uid)) continue;
@@ -174,7 +227,7 @@ async function descendsFrom(pid: number, roots: readonly ProcessPin[]): Promise<
 export type PeerVerdict = { readonly ok: true; readonly by: "lineage" | "host" | "other-user" } | { readonly ok: false; readonly why: string };
 
 /**
- * Whether the client of a loopback connection (the proxy's `localPort`, the client's `remotePort`) is one of `roots` or
+ * Whether the client of a loopback connection (`proxy`, the proxy's end of it; `client`, the client's) is one of `roots` or
  * a descendant of one: whether a process of the session's holds the client's socket, its parents read up from it to a
  * root again once found (a pid that ended and was taken while the tree was read is not the session's). Only the session's
  * processes are read, so the check costs what the session's tree holds, not the host's. Another process of the same user
@@ -183,8 +236,8 @@ export type PeerVerdict = { readonly ok: true; readonly by: "lineage" | "host" |
  * header). The proxy's own process (`host`, itself only, none of its other children) passes too: it holds the provider's
  * credential already, and asks on the host's behalf. A socket that can't be found, or that neither holds, is refused.
  */
-export async function peerOf(localPort: number, remotePort: number, roots: readonly ProcessPin[], uid: number, host: number = process.pid): Promise<PeerVerdict> {
-  const socket = await clientSocket(localPort, remotePort);
+export async function peerOf(proxy: Endpoint, client: Endpoint, roots: readonly ProcessPin[], uid: number, host: number = process.pid): Promise<PeerVerdict> {
+  const socket = await clientSocket(proxy, client);
   if (!socket) return { ok: false, why: "the client's socket is not listed" };
   if (socket.uid !== uid) return { ok: true, by: "other-user" };
   for (const pid of await lineageOf(roots)) {

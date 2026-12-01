@@ -1313,8 +1313,8 @@ export async function startModelProxy(options: ModelProxyOptions, key: string): 
     if (!verdict) {
       verdict = (async () => {
         const roots = (await Promise.all(pins)).filter((pin): pin is ProcessPin => pin !== undefined);
-        if (socket.localPort === undefined || socket.remotePort === undefined) return { ok: false, why: "the connection has no ports" } as const;
-        return peerOf(socket.localPort, socket.remotePort, roots, uid);
+        if (socket.localPort === undefined || socket.remotePort === undefined || !socket.localAddress || !socket.remoteAddress) return { ok: false, why: "the connection has no ends" } as const;
+        return peerOf({ address: socket.localAddress, port: socket.localPort }, { address: socket.remoteAddress, port: socket.remotePort }, roots, uid);
       })().catch((error: unknown) => ({ ok: false, why: `the check failed: ${String((error as Error)?.message ?? error).slice(0, 120)}` }) as const);
       checked.set(socket, verdict);
     }
