@@ -116,6 +116,31 @@ test("the claim's backstop: a launch's disk in another region, or one removed si
   assert.equal(posts(env.control, `/api/disks/${ELSEWHERE}/users`).length, 0, "nothing minted");
 });
 
+test("a claim checks its launch disk's workspace: a queued run of W2 on W1's disk is refused before any mount credential, W1's run claims it, and a disk runs of two workspaces used is refused to both", async (t) => {
+  const SHARED = "dsk-5a4ed00000000001";
+  const env = await setup(t, { disks: [...SEEDED, { id: SHARED, name: "customer-shared" }] });
+  for (const [agent, workspace] of [["agent-w1", "w1"], ["agent-w2", "w2"]]) await env.store.agents.create({ id: agent, name: agent, workspace }, { id: `rev-${agent}`, kind: "agentic", body: { instructions: "Answer." } });
+  /** Run `id` of `agent` queued on launch disk `disk`, its launch record as the server writes it. */
+  const queuedOn = async (id, agent, disk) => {
+    const launch = { diskId: disk, kind: "launch" };
+    await env.store.runs.create({ id, agentId: agent, revisionId: `rev-${agent}` }, { body: launchBody({ input: {}, title: "t", place: { mode: "runner" }, archilDisk: launch }) });
+    return { agentId: agent, runId: id, launch };
+  };
+  // A run of each workspace queued on CUSTOMER, and the disk bound to W1 (its run named it first).
+  const w1 = await queuedOn("run-w1", "agent-w1", CUSTOMER);
+  const w2 = await queuedOn("run-w2", "agent-w2", CUSTOMER);
+  await env.store.settings.put(`${ARCHIL_SETTINGS_KEY}.launch.${CUSTOMER}`, { workspace: "w1" });
+  await assert.rejects(claimOf(env, w2), (error) => error instanceof ArchilClaimRefused && error.message.includes(`no disk ${CUSTOMER} in region ${REGION}`) && !error.message.includes("w1"), "W2's queued run is refused at its claim, in a missing disk's words");
+  const ok = await claimOf(env, w1);
+  assert.equal(ok.disk, CUSTOMER, "W1's run claims it");
+  await ok.claim.token();
+  assert.deepEqual(posts(env.control, `/api/disks/${CUSTOMER}/users`).map((one) => one.body.nickname), ["agentrun:run-w1:1"], "only W1's run is minted a credential on it");
+  // Runs of both workspaces queued on a disk with no binding row (a store from before it was kept): refused to both.
+  const both = [await queuedOn("run-w1-s", "agent-w1", SHARED), await queuedOn("run-w2-s", "agent-w2", SHARED)];
+  for (const run of both) await assert.rejects(claimOf(env, run), (error) => error instanceof ArchilClaimRefused && /runs of more than one workspace/.test(error.message), run.runId);
+  assert.equal(posts(env.control, `/api/disks/${SHARED}/users`).length, 0, "nothing minted on the shared disk");
+});
+
 test("a restart keeps the run's disk: its launch record names it, and the reclaim and revoke act on it", async (t) => {
   const env = await setup(t);
   // The launch record as the server writes it and a runner reads it back.
