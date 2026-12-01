@@ -22,6 +22,7 @@ import type { RunRow, Store } from "../store/store.js";
 import { costOfRun } from "./runs.js";
 import { mcpNameOf, mcpToolName } from "../tool-names.js";
 import { Turns } from "../turns.js";
+import { ByteLru } from "../byte-lru.js";
 
 /** A run's entries from the one store, in log order (by id across every conversation), as the old "SELECT record FROM
  *  entries ORDER BY id" read them for a settled run. A run with no journal reads as none. */
@@ -443,9 +444,10 @@ export const wholeAnswerFor = (values: readonly string[]): WholeAnswer => ({
 
 /** What each store's readers last served of a cut answer row, by run, row and held value set: a console polls a run's
  *  view and its Timeline, and an answer a run was made to write can be large (main's runs.ts servedOnce). A row is an
- *  entry's, whose words never change. Kept by store, the newest ANSWERS_KEPT of each. */
-const answersServed = new WeakMap<Store, Map<string, string>>();
-const ANSWERS_KEPT = 32;
+ *  entry's, whose words never change. Kept by store, bounded in bytes (answerBudget), the least recently used first:
+ *  every reader of a store reads its runs in turn, so a bound by count would drop each run's answer before it came
+ *  round again once more runs were read than it counted. */
+const answersServed = new WeakMap<Store, ByteLru<string>>();
 
 /** How many times the readers of each store were told to forget a run's text (forgetServedAnswers). A read takes it
  *  before it reads anything (servedSince) and keeps what it made only while it is the same, so a read begun before a
@@ -480,19 +482,37 @@ export function forgetServedAnswers(store: Store, runId: string): string[] {
  *  whole text (a tool output of megabytes, and any held value in it past the cut's window) alive with it.
  *
  *  Bounded in bytes, per store: each kept text costs CUT_ENTRY plus 2 bytes per UTF-16 unit of its slot and of what was
- *  made of it, and once a store's texts cost more than CUT_BYTES the least recently used go first (the run and value set
- *  read or written longest ago, its text read or written longest ago first). A text that alone costs more than CUT_BYTES is not kept. At most CUT_SETS run
- *  and value set pairs a store. So the worst case is CUT_BYTES (32 MiB) of kept cuts per open store, whatever a run
+ *  made of it, and once a store's texts cost more than their bound (cutBudget) the least recently used go first (the run and value set
+ *  read or written longest ago, its text read or written longest ago first). A text that alone costs more than the bound is
+ *  not kept. Bounded by bytes alone, never by a count of runs: every reader of a store (a request, the run lister, a
+ *  webhook follower) reads its runs in turn, and a bound of n runs would drop each run's cuts before it came round again
+ *  once more than n were read, so every read would cut every text again. So the worst case is the bound
+ *  (AGENTRUN_CUT_CACHE_MB, CUT_CACHE_MIB by default) of kept cuts per open store (a server opens one), whatever a run
  *  wrote: a made text is at most redacted's head (SHOWN plus 6 times the longest held value, and 16), most rows far
  *  less, and a run of 60 web searches keeps about 280 KB. */
 type CutsOf = { readonly sets: Map<string, { readonly texts: Map<string, string | boolean>; bytes: number }>; bytes: number };
 const cutsKept = new WeakMap<Store, CutsOf>();
-const CUT_SETS = 16;
-const CUT_BYTES = 32 * 1024 * 1024;
-/** The bound in force (CUT_BYTES): a test sets a smaller one to see the oldest go. */
-export const cutBudget = { bytes: CUT_BYTES };
+/** The cut memo's bound when AGENTRUN_CUT_CACHE_MB does not say, in MiB: a run of 60 web searches of five results each
+ *  keeps about 300 KiB (scripts/cut-memo-bench.mjs), so 128 MiB keeps about 440 such runs, read in turn, each cut once. */
+export const CUT_CACHE_MIB = 128;
+/** The most AGENTRUN_CUT_CACHE_MB sets, in MiB: a larger value reads as this. */
+export const MAX_CUT_CACHE_MIB = 4096;
+/** The cut memo's bound in bytes from `env`: AGENTRUN_CUT_CACHE_MB in MiB (a fraction allowed), clamped to 0 (keep
+ *  nothing) through MAX_CUT_CACHE_MIB; unset, empty or not a number, CUT_CACHE_MIB. */
+export function cutCacheBytesOf(env: NodeJS.ProcessEnv): number {
+  const said = env.AGENTRUN_CUT_CACHE_MB?.trim();
+  const mib = said ? Number(said) : Number.NaN;
+  const clamped = Number.isNaN(mib) ? CUT_CACHE_MIB : Math.min(Math.max(mib, 0), MAX_CUT_CACHE_MIB);
+  return Math.floor(clamped * 1024 * 1024);
+}
+/** The bound in force, read from this process's environment at start (cutCacheBytesOf): a test sets a smaller one to
+ *  see the oldest go. */
+export const cutBudget = { bytes: cutCacheBytesOf(process.env) };
+/** The bound of each whole-answer memo (answersServed here, store-view.ts keptOnce): an eighth of the cut memo's, read
+ *  at start. A served answer costs 2 bytes per UTF-16 unit of it and of its key, and CUT_ENTRY. */
+export const answerBudget = { bytes: Math.floor(cutBudget.bytes / 8) };
 /** What one kept text costs beyond its characters: the Map entry and the boolean or string header, as counted. */
-const CUT_ENTRY = 64;
+export const CUT_ENTRY = 64;
 const cutCost = (slot: string, made: string | boolean): number => CUT_ENTRY + 2 * (slot.length + (typeof made === "string" ? made.length : 0));
 /** A cut as kept: a string copied into one of its own, unit for unit (lone surrogates as written), so it holds no
  *  reference to the text it was sliced from; a boolean as it is. */
@@ -548,14 +568,9 @@ export function rowCutsOnce(store: Store, runId: string, cut: RowCut, since: num
     texts.bytes += cost;
     cuts.bytes += cost;
     // The least recently used go first: the set read or written longest ago, its oldest texts (this set is the newest),
-    // a set left empty with them, and a set past CUT_SETS whole.
+    // and a set left empty with them.
     for (const [oldSet, old] of cuts.sets) {
-      if (cuts.bytes <= cutBudget.bytes && cuts.sets.size <= CUT_SETS) break;
-      if (cuts.sets.size > CUT_SETS) {
-        cuts.sets.delete(oldSet);
-        cuts.bytes -= old.bytes;
-        continue;
-      }
+      if (cuts.bytes <= cutBudget.bytes) break;
       for (const [oldSlot, oldMade] of old.texts) {
         if (cuts.bytes <= cutBudget.bytes) break;
         const freed = cutCost(oldSlot, oldMade);
@@ -596,7 +611,7 @@ export async function wholeAnswers(store: Store, runId: string, context: Context
   if (!rows.some(cut)) return rows;
   // Kept by the store a snapshot was taken of: each snapshot's own store is a new object, and would never hit.
   let kept = answersServed.get(store.origin);
-  if (!kept) answersServed.set(store.origin, (kept = new Map()));
+  if (!kept) answersServed.set(store.origin, (kept = new ByteLru<string>(() => answerBudget.bytes, (key, served) => CUT_ENTRY + 2 * (key.length + served.length))));
   const keyOf = (row: TimelineEvent) => `${runId}\0${row.id}\0${whole.key}`;
   let uncut: Map<string, string | null> | undefined;
   const out: TimelineEvent[] = [];
@@ -615,14 +630,7 @@ export async function wholeAnswers(store: Store, runId: string, context: Context
         continue;
       }
       served = whole.serve(text);
-      if (servedSince(store) === since) {
-        kept.delete(key);
-        kept.set(key, served);
-        for (const oldest of kept.keys()) {
-          if (kept.size <= ANSWERS_KEPT) break;
-          kept.delete(oldest);
-        }
-      }
+      if (servedSince(store) === since) kept.set(key, served);
     }
     out.push({ ...row, text: served });
   }

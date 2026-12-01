@@ -9,12 +9,12 @@ import { promisify } from "node:util";
 import { test } from "node:test";
 import { BACKGROUND_CONTEXT } from "@earendil-works/chord/context";
 import { commitWrites } from "@earendil-works/pi-durable/testing";
-import { cutPasses, withheldWhole } from "../dist/key-refusal.js";
+import { answerPasses, cutPasses, withheldWhole } from "../dist/key-refusal.js";
 import { storeOn, T0 } from "./store-helpers.mjs";
 
 const { servedTimelineRows } = await import("../dist/run-timeline-served.js");
-const { timelineOverStore } = await import("../dist/store-view.js");
-const { cutBudget, cutsKeptOf, forgetServedAnswers, rowCutsOnce, servedSince } = await import("../dist/store-reads/journal.js");
+const { forgetServed, runViewOverStore, timelineOverStore } = await import("../dist/store-view.js");
+const { answerBudget, CUT_CACHE_MIB, cutBudget, cutCacheBytesOf, cutsKeptOf, forgetServedAnswers, MAX_CUT_CACHE_MIB, rowCutsOnce, servedSince } = await import("../dist/store-reads/journal.js");
 
 // Held values of 24 characters in no secret's shape, made at runtime.
 const KEY = ["Zq8V", "bN3x", "LmT6", "pR2w", "Yk9H", "sD4f"].join("");
@@ -34,7 +34,8 @@ async function searchRun(store, runId) {
   // The agent, once per store (a second run's create finds it there).
   await store.agents.create({ id: "agent-1", name: "Agent" }, { id: "rev-1", kind: "agentic", body: { instructions: "Search." } }).catch(() => {});
   await store.runs.create({ id: runId, agentId: "agent-1", revisionId: "rev-1" }, { body: { input: { message: "Search." }, title: "Search", place: { mode: "runner" } } });
-  const journal = store.journal(await store.claim(runId, "runner-a", { leaseMs: 600_000 }));
+  const claim = await store.claim(runId, "runner-a", { leaseMs: 600_000 });
+  const journal = store.journal(claim);
   const entry = async (kind, model) => ({ type: "entry", value: { id: await journal.mintId(), conversationId: 1, kind, model: [{ ...model, timestamp: T0 }] } });
   const writes = [{ type: "conversation", value: { id: 1 } }, await entry("pi.user", { role: "user", content: "Search." })];
   for (let n = 1; n <= SEARCHES; n++) {
@@ -42,6 +43,7 @@ async function searchRun(store, runId) {
     writes.push(await entry("pi.tool-result", { role: "toolResult", toolCallId: `c${n}`, toolName: "web_search", content: [{ type: "text", text: searchOf(n) }], isError: false }));
   }
   await commitWrites(journal, writes, BACKGROUND_CONTEXT);
+  return { claim, journal };
 }
 
 /** A page's two reads of `runId` (its view, then its served rows), the server holding `held`; and the texts they cut. */
@@ -221,4 +223,160 @@ test("past the bound the least recently used cut goes first: a cut read again is
   assert.equal(passesOf([KEY, LATER], texts[4]), 1, "a third set: one text must go");
   assert.equal(passesOf([KEY], texts[0]), 0, "the first set, read since the second was written, keeps its row");
   assert.equal(passesOf([LATER], texts[2]), 1, "the second set, the least recently used, lost its oldest row");
+});
+
+// More runs than any count of sets: the readers of a store (a request, the lister, a follower) read each run in turn, and
+// each is read from what was kept once it was cut, for as long as the bytes it keeps fit the bound.
+const RUNS = 40;
+const STEADY = 1;
+const ANSWER = `${"The widgets are made of parts, and each part is listed. ".repeat(60)}Done.`;
+/** `runId` in `store`: searchRun's searches, then a long answer (past a row's text cap) holding KEY, and the run ended. */
+async function answeredRun(store, runId) {
+  const { claim, journal } = await searchRun(store, runId);
+  const id = await journal.mintId();
+  const said = { role: "assistant", stopReason: "stop", content: [{ type: "text", text: `${ANSWER} ${KEY}` }], timestamp: T0 };
+  await commitWrites(journal, [{ type: "entry", value: { id, conversationId: 1, kind: "pi.assistant", model: [said] } }], BACKGROUND_CONTEXT);
+  await store.runs.update(claim, { state: "ended" });
+}
+/** Run `runId` read as a console reads it (its view, its Timeline's view and its served rows): the texts and answers cut.
+ *  The view cuts its title on every read (store-view.ts shownWords: a short text at most RUN_TITLE_CHARS long, kept by
+ *  no memo), so a read that finds everything else kept still cuts that one: STEADY. */
+async function readRun(store, runId, held) {
+  const [cuts, answers] = [cutPasses.count, answerPasses.count];
+  const deps = { origin: "https://run.test", serverSecrets: () => held, sealKey: undefined, keyEnv: () => ({}) };
+  const run = await runViewOverStore(store, runId, deps);
+  const view = await timelineOverStore(store, runId, deps);
+  const rows = await servedTimelineRows(deps, store, runId, BACKGROUND_CONTEXT);
+  return { bytes: JSON.stringify([run, view, rows]), cuts: cutPasses.count - cuts, answers: answerPasses.count - answers };
+}
+
+test(`${RUNS} runs read in turn: after the first round every text and answer is read from what was kept`, async (t) => {
+  const { store } = await storeOn(t);
+  const ids = Array.from({ length: RUNS }, (_, i) => `run-${i}`);
+  for (const id of ids) await answeredRun(store, id);
+  const first = [];
+  for (const id of ids) first.push(await readRun(store, id, [KEY]));
+  assert.ok(first.every((one) => one.cuts > STEADY && one.answers > 0), "the first round cuts every run's texts and answer");
+  // What one run read twice in a row cuts the second time: its title alone.
+  assert.equal((await readRun(store, ids.at(-1), [KEY])).cuts, STEADY);
+  for (const one of first) assert.ok(!one.bytes.includes(KEY) && one.bytes.includes("[redacted]"));
+  for (let round = 2; round <= 3; round++) {
+    for (const [i, id] of ids.entries()) {
+      const again = await readRun(store, id, [KEY]);
+      assert.equal(again.cuts, STEADY, `round ${round}, ${id}: no row's text cut again (only the view's title)`);
+      assert.equal(again.answers, 0, `round ${round}, ${id}: no answer cut again`);
+      assert.equal(again.bytes, first[i].bytes, `round ${round}, ${id}: served as the first round served it`);
+    }
+  }
+  assert.equal(cutsKeptOf(store).sets, RUNS, "a set kept for each run");
+  t.diagnostic(`round 1 cut ${first.reduce((n, one) => n + one.cuts, 0)} texts and ${first.reduce((n, one) => n + one.answers, 0)} answers; rounds 2 and 3 cut ${STEADY} (the title) a read and no answer`);
+});
+
+test(`${RUNS} runs' cuts read in turn by rowCutsOnce: all kept, and every read after the first round is a hit`, () => {
+  const store = {};
+  store.origin = store;
+  const texts = Array.from({ length: 20 }, (_, i) => `row ${i} ${i % 3 === 0 ? KEY : "plain words"} ${"of a row ".repeat(30)}`);
+  const round = () => {
+    const before = cutPasses.count;
+    for (let r = 0; r < RUNS; r++) {
+      const { redact, holds } = rowCutsOnce(store, `run-${r}`, { values: [KEY] }, servedSince(store));
+      for (const text of texts) (redact(text), holds(text));
+    }
+    return cutPasses.count - before;
+  };
+  assert.equal(round(), RUNS * texts.length * 2, "the first round cuts every text of every run");
+  assert.equal(round(), 0, "the second round: every text read from what was kept");
+  assert.equal(round(), 0, "the third round too");
+  assert.equal(cutsKeptOf(store).sets, RUNS);
+});
+
+test("past the byte bound across runs the least recently read run's texts go first, and the bound always holds", (t) => {
+  const store = {};
+  store.origin = store;
+  const budget = cutBudget.bytes;
+  t.after(() => { cutBudget.bytes = budget; });
+  const texts = Array.from({ length: 5 }, (_, i) => `row ${i} plain words of a row`);
+  const passesOf = (runId) => {
+    const before = cutPasses.count;
+    const { redact } = rowCutsOnce(store, runId, { values: [KEY] }, servedSince(store));
+    for (const text of texts) redact(text);
+    assert.ok(cutsKeptOf(store).bytes <= cutBudget.bytes, `kept ${cutsKeptOf(store).bytes} bytes, over ${cutBudget.bytes}`);
+    return cutPasses.count - before;
+  };
+  assert.equal(passesOf("run-0"), texts.length);
+  const each = cutsKeptOf(store).bytes;
+  // Room for four runs' texts.
+  cutBudget.bytes = 4 * each;
+  for (const id of ["run-1", "run-2", "run-3"]) assert.equal(passesOf(id), texts.length);
+  assert.equal(passesOf("run-0"), 0, "run-0 read again, from what was kept");
+  assert.equal(passesOf("run-4"), texts.length, "a fifth run: one run's texts must go");
+  assert.equal(cutsKeptOf(store).sets, 4);
+  assert.equal(passesOf("run-0"), 0, "run-0, written first but read since, stays");
+  assert.equal(passesOf("run-2"), 0, "run-2 stays");
+  assert.equal(passesOf("run-1"), texts.length, "run-1, the least recently read, went first");
+});
+
+test("a purged run's texts and answers are kept nowhere, and the bytes they cost are given back", async (t) => {
+  const { store } = await storeOn(t);
+  for (const id of ["run-0", "run-1", "run-2"]) await answeredRun(store, id);
+  for (const id of ["run-0", "run-1", "run-2"]) await readRun(store, id, [KEY]);
+  const before = cutsKeptOf(store);
+  const purgedTexts = before.kept.filter(({ set }) => set.startsWith("run-1\0")).length;
+  assert.ok(purgedTexts > 0, "run-1 had texts kept");
+  const dropped = forgetServed(store, "run-1");
+  assert.ok(dropped.some((key) => key.startsWith("answer run-1")), `its view's answer dropped: ${dropped.join(", ")}`);
+  const after = cutsKeptOf(store);
+  assert.ok(after.kept.every(({ set }) => !set.startsWith("run-1\0")), "no text of run-1 kept");
+  assert.equal(after.sets, before.sets - 1);
+  assert.ok(after.bytes < before.bytes, "its bytes given back");
+  // run-1 read again is cut again; the others are still read from what was kept.
+  const again = await readRun(store, "run-1", [KEY]);
+  assert.ok(again.cuts > 0 && again.answers > 0, "run-1 cut again");
+  for (const id of ["run-0", "run-2"]) {
+    const kept = await readRun(store, id, [KEY]);
+    assert.deepEqual([kept.cuts, kept.answers], [STEADY, 0], `${id} still kept`);
+  }
+});
+
+test("AGENTRUN_CUT_CACHE_MB sets the bound in MiB: unset or not a number reads the default, and it is clamped", async () => {
+  const MiB = 1024 * 1024;
+  const fallback = cutCacheBytesOf({});
+  assert.equal(fallback, CUT_CACHE_MIB * MiB);
+  assert.equal(cutCacheBytesOf({ AGENTRUN_CUT_CACHE_MB: "" }), fallback);
+  assert.equal(cutCacheBytesOf({ AGENTRUN_CUT_CACHE_MB: "lots" }), fallback);
+  assert.equal(cutCacheBytesOf({ AGENTRUN_CUT_CACHE_MB: "256" }), 256 * MiB);
+  assert.equal(cutCacheBytesOf({ AGENTRUN_CUT_CACHE_MB: " 48 " }), 48 * MiB);
+  assert.equal(cutCacheBytesOf({ AGENTRUN_CUT_CACHE_MB: "0.5" }), MiB / 2);
+  assert.equal(cutCacheBytesOf({ AGENTRUN_CUT_CACHE_MB: "0" }), 0, "0 keeps nothing");
+  assert.equal(cutCacheBytesOf({ AGENTRUN_CUT_CACHE_MB: "-3" }), 0, "below 0 is 0");
+  assert.equal(cutCacheBytesOf({ AGENTRUN_CUT_CACHE_MB: "1e9" }), MAX_CUT_CACHE_MIB * MiB, "past the most, the most");
+  assert.equal(cutCacheBytesOf({ AGENTRUN_CUT_CACHE_MB: "Infinity" }), MAX_CUT_CACHE_MIB * MiB);
+  // A server reads it from its environment at start.
+  const journal = new URL("../dist/store-reads/journal.js", import.meta.url).href;
+  const child = (env) => promisify(execFile)(process.execPath, ["--input-type=module", "-e", `const m = await import(${JSON.stringify(journal)}); console.log(JSON.stringify([m.cutBudget.bytes, m.answerBudget.bytes]))`], { env: { ...process.env, ...env } });
+  assert.deepEqual(JSON.parse((await child({ AGENTRUN_CUT_CACHE_MB: "3" })).stdout), [3 * MiB, (3 * MiB) / 8]);
+  const unset = { ...process.env };
+  delete unset.AGENTRUN_CUT_CACHE_MB;
+  assert.deepEqual(JSON.parse((await promisify(execFile)(process.execPath, ["--input-type=module", "-e", `const m = await import(${JSON.stringify(journal)}); console.log(JSON.stringify([m.cutBudget.bytes, m.answerBudget.bytes]))`], { env: unset })).stdout), [fallback, fallback / 8]);
+});
+
+test("the answer memos are bounded in bytes too: past the bound the least recently read run's answer goes first", async (t) => {
+  const { store } = await storeOn(t);
+  const budget = answerBudget.bytes;
+  t.after(() => { answerBudget.bytes = budget; });
+  const ids = ["run-0", "run-1", "run-2", "run-3"];
+  for (const id of ids) await answeredRun(store, id);
+  // Each memo has the bound to itself. A run's view keeps its answer as written and as served (keptOnce), at 2 bytes a
+  // character each, about 4 bytes a character of the answer: room for two runs and a half of those.
+  answerBudget.bytes = Math.floor(2.5 * 4 * (ANSWER.length + 40));
+  for (const id of ids.slice(0, 2)) assert.ok((await readRun(store, id, [KEY])).answers > 0);
+  assert.equal((await readRun(store, "run-0", [KEY])).answers, 0, "run-0 read again, from what was kept");
+  assert.ok((await readRun(store, "run-2", [KEY])).answers > 0, "a third run: one run's answers must go");
+  assert.equal((await readRun(store, "run-0", [KEY])).answers, 0, "run-0, read since run-1, stays");
+  assert.ok((await readRun(store, "run-1", [KEY])).answers > 0, "run-1, the least recently read, went first");
+  // An answer that alone costs more than the bound is cut on every read and kept never; what is served is the same.
+  answerBudget.bytes = 1024;
+  const [a, b] = [await readRun(store, "run-3", [KEY]), await readRun(store, "run-3", [KEY])];
+  assert.ok(a.answers > 0 && b.answers > 0, "over the bound: cut each read");
+  assert.equal(a.bytes, b.bytes);
 });

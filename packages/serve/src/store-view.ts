@@ -68,7 +68,7 @@ import { capNowOf, type EndData, KINDS } from "./runner/journal-kinds.js";
 import { laidOf, pathViewOf, type RunAllIn, runAllInOf, runLearningEnd, runOwnOverStore, usedOnly } from "./store-reads/learning.js";
 import { inReflect, reflectRanges } from "./runner/end-of-run.js";
 import { correctionCount } from "./learn/corrections.js";
-import { forgetServedAnswers, isCliRecord, rowCutsOnce, servedSince, runReflect, runTimeline, wholeAnswerFor, wholeAnswers, withoutFeedbackRounds } from "./store-reads/journal.js";
+import { answerBudget, CUT_ENTRY, forgetServedAnswers, isCliRecord, rowCutsOnce, servedSince, runReflect, runTimeline, wholeAnswerFor, wholeAnswers, withoutFeedbackRounds } from "./store-reads/journal.js";
 import { costOfRun, type RunReadState, readRun, runReadState } from "./store-reads/runs.js";
 import { feedbackOf, type KeptEnd, keptEndOf } from "./runner/feedback-round.js";
 import { runCutValues, runErrorWordsOf, underCut } from "./run-cut.js";
@@ -86,6 +86,7 @@ import type { RecordingView } from "./run-recordings.js";
 import { learningWorkOf, type OwnLearning } from "./learning-work.js";
 import { COMPILE_TIMEOUT_MS } from "./learn/compile.js";
 import { factoryChildren, factoryGithub, factoryLastActivity, factoryObservation, factoryObserved, factorySource, type FactoryActivity, type FactoryObserved } from "./factory-activity.js";
+import { ByteLru } from "./byte-lru.js";
 
 /** What the store-backed view needs beside the store: where its console lives, every secret it never shows (read now, so
  *  one rotated is cut at once), and the agents' saved sign-ins (for the handed-pointer cut). The server passes the same it
@@ -135,24 +136,23 @@ const iso = (ms: number): string => new Date(ms).toISOString();
 /** What a view last made of a run's text, by store and slot (a run's answer, or its input): the text it read (`input`),
  *  the digest of the values it was redacted of (`key`) and what that gave (`out`), so a second view of the same text and
  *  values reads nothing again (main's runs.ts servedOnce: a console polls a run's view, and an answer or an input can be
- *  large). Newest SERVED_KEPT slots of each store. What a read made is kept only while no run's text was forgotten since
- *  `since` (servedSince, taken before the read began), so a read a purge overtook never keeps the purged text. */
-const servedByStore = new WeakMap<Store, Map<string, { input: string; key: string; out: unknown }>>();
-const SERVED_KEPT = 64;
+ *  large). Kept by store, bounded in bytes (answerBudget), the least recently used first: each run takes two slots and
+ *  every reader of a store reads its runs in turn, so a bound by count would drop each run's slots before it came round
+ *  again. A slot costs 2 bytes per UTF-16 unit of its name, its text, its key and a string it made, and CUT_ENTRY. What a
+ *  read made is kept only while no run's text was forgotten since `since` (servedSince, taken before the read began), so
+ *  a read a purge overtook never keeps the purged text. */
+type Served = { readonly input: string; readonly key: string; readonly out: unknown };
+const servedByStore = new WeakMap<Store, ByteLru<Served>>();
+const servedCost = (slot: string, { input, key, out }: Served): number => CUT_ENTRY + 2 * (slot.length + input.length + key.length + (typeof out === "string" ? out.length : 0));
 function keptOnce<T>(store: Store, slot: string, input: string, values: readonly string[], since: number, make: () => T): T {
   let served = servedByStore.get(store.origin);
-  if (!served) servedByStore.set(store.origin, (served = new Map()));
+  if (!served) servedByStore.set(store.origin, (served = new ByteLru<Served>(() => answerBudget.bytes, servedCost)));
   const key = wholeAnswerFor(values).key;
   const last = served.get(slot);
   if (last && last.key === key && last.input === input) return last.out as T;
   const out = make();
   if (servedSince(store) !== since) return out;
-  served.delete(slot);
   served.set(slot, { input, key, out });
-  for (const oldest of served.keys()) {
-    if (served.size <= SERVED_KEPT) break;
-    served.delete(oldest);
-  }
   return out;
 }
 /** Run `runId`'s text dropped from what the readers of `store` last served: its view's slots (its answer's, its input's)
