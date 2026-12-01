@@ -3,7 +3,7 @@ import { useEffect, useState } from "react";
 import type { TimelinePage } from "@/lib/v2";
 
 /** One thing a live run waits on now: a model request sent and not answered, or a tool call not returned (the timeline
- *  page's `in_flight`, GRE-4835). */
+ *  page's `in_flight`). */
 export type InFlightItem = NonNullable<TimelinePage["in_flight"]>[number];
 
 /** How long since `iso`, as a clock reads it: 0:07, 2:13, 1:04:09. Null for no start. */

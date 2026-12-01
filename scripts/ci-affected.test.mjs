@@ -122,7 +122,7 @@ test('a test that reads the whole tree runs for any change: a new test file in a
 test("this tree's whole-tree tests are listed, and each is a file here", () => {
   const repo = join(dirname(fileURLToPath(import.meta.url)), '..');
   const listed = testAffected.TREE_WIDE?.['test:release'] ?? [];
-  for (const file of ['scripts/entry-points.test.mjs', 'scripts/typebox-out.test.mjs', 'scripts/doc-checkpoint.test.mjs', 'scripts/check-doc-anchors.test.mjs']) {
+  for (const file of ['scripts/entry-points.test.mjs', 'scripts/typebox-out.test.mjs', 'scripts/doc-checkpoint.test.mjs', 'scripts/check-doc-anchors.test.mjs', 'scripts/published-text.test.mjs']) {
     assert.ok(listed.includes(file), `${file} reads every tracked file of its kind: TREE_WIDE in scripts/test-affected.mjs runs it for any change`);
   }
   for (const [name, files] of Object.entries(testAffected.TREE_WIDE ?? {})) for (const file of files) assert.ok(existsSync(join(repo, file)), `${name} ${file} is not a file here`);
