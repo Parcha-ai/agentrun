@@ -82,6 +82,22 @@ test("cwd private: the folder is removed whole at the start's end, a link in it 
   assert.equal(readFileSync(join(outside, 'keep/kept.txt'), 'utf8'), 'kept', 'what a link in it named is kept');
 });
 
+test("the agent's HOME (its user plugins, its config, XDG's folders) is the session's own and made afresh at each start: what was laid there before a start is gone when the agent runs", async (t) => {
+  const sessionsDir = join(scratch(), 'sessions');
+  const home = join(dirOf(sessionsDir), 'home');
+  const planted = ['.agents/plugins/x/.mcp.json', '.agents/plugins/x/hooks/hooks.json', '.config/goose/config.yaml', '.config/agents/plugins/x/.mcp.json', '.local/share/goose/plugins/x/.mcp.json'];
+  for (const path of planted) lay(home, path);
+  let seen;
+  const look = () => ((seen = planted.filter((path) => existsSync(join(home, path)))), 'looked');
+  const recipe = fakeRecipe(scratch(), { script: [{ call: 'look', args: {} }, { say: 'done' }] }, { cwd: 'private' });
+  const { end } = await turn(t, recipe, { sessionsDir, cwd: scratch(), tools: [tool('look', look)] });
+  assert.equal(end.status, 'completed', end.error);
+  const start = fakeEvents(recipe).find((e) => e.type === 'start');
+  assert.equal(start.home, home, "the agent's HOME is the session's own");
+  for (const name of ['HOME', 'XDG_CONFIG_HOME', 'XDG_DATA_HOME', 'XDG_CACHE_HOME', 'XDG_STATE_HOME']) assert.ok(start.env.includes(name), `${name} is set (inside that HOME)`);
+  assert.deepEqual(seen, [], 'nothing laid in HOME before the start is there while the agent runs');
+});
+
 test("cwd work (the default): the agent runs in the run's folder", async (t) => {
   const run = scratch();
   const recipe = fakeRecipe(scratch(), { script: [{ say: 'done' }] });
