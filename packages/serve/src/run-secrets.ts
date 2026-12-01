@@ -10,22 +10,24 @@ import { harnessOfBody } from "./harness.js";
 import { BUILTIN_OWN_KEYS, builtinOwns, harnessOf } from "./harness-table.js";
 import { GATEWAY_KEY_ENV, llmTiers, modelKeys, nodeTiers, PROVIDER_KEYS, type Tier, workflowNodes } from "./model.js";
 import { DECISION_KEYS, SECRET_NAMES } from "./secrets.js";
-import { TOOL_FIELDS, TOOL_KEYS, unlocksTool } from "./tool-keys.js";
+import { TOOL_KEYS, unlocksTool } from "./tool-keys.js";
 import { workflowTools } from "./tools.js";
 import { LAUNCH_HOOK_SECRET_ENV } from "./trigger-launch-hook.js";
 import { ARCHIL_API_KEY_ENV } from "./workspace/archil-key.js";
 
-/** The computer providers' account keys a run never gets: every computer key (computer-keys.ts COMPUTER_KEY_NAMES) but
- *  a tool key's field (Browserbase's and Kernel's, which a run's `browser` tool takes when its revision binds it). Only
- *  the server's and the runner's computer providers read one, at a claim or a Settings test. */
-const COMPUTER_ACCOUNT_KEYS = COMPUTER_KEY_NAMES.filter((name) => !TOOL_FIELDS.includes(name));
+/** The browser vendors' fields (Browserbase's key and project, Kernel's key: the `tool` rows that unlock `browser`). A run
+ *  is handed none of them: its runner holds them and opens the vendor's browser for it (runner/plane-browser.ts), as it
+ *  opens an agent's browser computer. */
+export const BROWSER_FIELDS: readonly string[] = TOOL_KEYS.filter((row) => row.kind === "tool" && (row.unlocks as readonly string[]).includes("browser")).flatMap((row) => row.fields);
 /** The server's own secrets, which a run never gets: the API token, by name or by value, the seal key the tool keys are
  *  kept under (tool-keys.ts), the store's URL (it may hold the database's password), every computer provider's account
- *  key, a vendor's box's among them, which only the server's and the runner's computer providers use, the Archil account key (archil-key.ts), from which the claim mints each run's own mount
- *  credential, the launch hook's signing secret (trigger-launch-hook.ts), and the Composio account key a Composio MCP
- *  server saved with api_key_env reads (composio-made.ts), which reaches a run only as the MCP header of a Composio
- *  server its revision is granted, sent by the runner. */
-const SERVER_ONLY: ReadonlySet<string> = new Set(["AGENTRUN_TOKEN", "AGENTRUN_TOKENS", "AGENTRUN_API_KEY", "AGENTRUN_SEAL_KEY", "AGENTRUN_STORE_URL", ...COMPUTER_ACCOUNT_KEYS, ARCHIL_API_KEY_ENV, LAUNCH_HOOK_SECRET_ENV, ...COMPOSIO_KEY_ENVS]);
+ *  key (computer-keys.ts COMPUTER_KEY_NAMES), a vendor's box's and a browser vendor's among them, which only the server's
+ *  and the runner's computer providers use, the browser vendors' fields (BROWSER_FIELDS), the Archil account key
+ *  (archil-key.ts), from which the claim mints each run's own mount credential, the launch hook's signing secret
+ *  (trigger-launch-hook.ts), and the Composio account key a Composio MCP server saved with api_key_env reads
+ *  (composio-made.ts), which reaches a run only as the MCP header of a Composio server its revision is granted, sent by
+ *  the runner. */
+const SERVER_ONLY: ReadonlySet<string> = new Set(["AGENTRUN_TOKEN", "AGENTRUN_TOKENS", "AGENTRUN_API_KEY", "AGENTRUN_SEAL_KEY", "AGENTRUN_STORE_URL", ...COMPUTER_KEY_NAMES, ...BROWSER_FIELDS, ARCHIL_API_KEY_ENV, LAUNCH_HOOK_SECRET_ENV, ...COMPOSIO_KEY_ENVS]);
 /** The secrets a run may be handed: every one but the server's own and the decision keys, which go apart. */
 export const RUN_SECRETS = SECRET_NAMES.filter((name) => !SERVER_ONLY.has(name) && !DECISION_KEYS.includes(name));
 type KeyRow = { kind: string; fields: readonly string[]; unlocks: readonly string[] };
