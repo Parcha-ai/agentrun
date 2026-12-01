@@ -18,7 +18,7 @@ import unittest
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from urllib.parse import parse_qs
-from agentrun_cli.state import State
+from agentrun_connector.state import State
 
 import pyte
 from websockets.sync.server import unix_serve
@@ -368,14 +368,14 @@ class CliProcessTests(unittest.TestCase):
         file.chmod(0o700)
 
     def cli(self, *args, input="", timeout=15):
-        return subprocess.run([sys.executable, "-I", "-m", "agentrun_cli", *args, "--state-dir", str(self.state_dir)],
+        return subprocess.run([sys.executable, "-I", "-m", "agentrun_connector", *args, "--state-dir", str(self.state_dir)],
                               input=input, capture_output=True, text=True, env=self.env, timeout=timeout)
 
     def hostile_pythonpath(self):
         directory = self.home / "untrusted-imports"
         directory.mkdir()
         marker = self.home / "untrusted-module-executed"
-        (directory / "agentrun_cli.py").write_text(
+        (directory / "agentrun_connector.py").write_text(
             f"from pathlib import Path\nPath({str(marker)!r}).touch()\nraise SystemExit(97)\n"
         )
         self.env["PYTHONPATH"] = str(directory)
@@ -405,7 +405,7 @@ class CliProcessTests(unittest.TestCase):
         return selected
 
     def terminal_connect(self, peer, **environment):
-        command = [sys.executable, "-m", "agentrun_cli", "connect", "--origin", peer.origin,
+        command = [sys.executable, "-m", "agentrun_connector", "connect", "--origin", peer.origin,
                    "--workspace-id", "personal:test", "--credential-file", self.credential(peer.origin),
                    "--no-start", "--state-dir", str(self.state_dir)]
         terminal = TerminalProcess(command, {**self.env, "TERM": "xterm-256color", **environment})
@@ -454,7 +454,7 @@ class CliProcessTests(unittest.TestCase):
         runtime = self.home / "runtime with 'quotes'"
         runtime.symlink_to(Path(sys.executable).parent.parent, target_is_directory=True)
         connected = subprocess.run([
-            str(runtime / "bin" / Path(sys.executable).name), "-I", "-m", "agentrun_cli",
+            str(runtime / "bin" / Path(sys.executable).name), "-I", "-m", "agentrun_connector",
             "connect", "--telemetry", "--origin", peer.origin, "--workspace-id", "personal:test",
             "--credential-env", "DEPLOYMENT_KEY", "--subscribe-harness", "claude", "--yes",
             "--state-dir", str(self.state_dir),
@@ -926,7 +926,7 @@ class CliProcessTests(unittest.TestCase):
         peer.token_gate = threading.Event()
         peer.token_responses = [(400, {"error": "authorization_pending"}), (200, {"error": "slow_down"}),
                                 (200, {"error": "authorization_pending"})]
-        process = subprocess.Popen([sys.executable, "-m", "agentrun_cli", "connect", "--state-dir", str(self.state_dir),
+        process = subprocess.Popen([sys.executable, "-m", "agentrun_connector", "connect", "--state-dir", str(self.state_dir),
                                     "--origin", peer.origin, "--workspace-id", "personal:test", "--device-auth",
                                     "--select", selected["id"], "--yes", "--no-start"],
                                    stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
@@ -1033,7 +1033,7 @@ class CliProcessTests(unittest.TestCase):
                     self.assertFalse(any(row[1] == "/oauth/token" for row in peer.requests))
         peer.auth_responses = {}
         peer.requests.clear()
-        process = subprocess.Popen([sys.executable, "-m", "agentrun_cli", *args, "--state-dir", str(self.state_dir)],
+        process = subprocess.Popen([sys.executable, "-m", "agentrun_connector", *args, "--state-dir", str(self.state_dir)],
                                    stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
                                    text=True, env=self.env)
         lines = queue.Queue()
@@ -1194,7 +1194,7 @@ class CliProcessTests(unittest.TestCase):
         self.assertEqual(json.loads(self.cli("status").stdout)["queued_events"], 0)
 
     def competing_cli(self, *args):
-        process = subprocess.Popen([sys.executable, "-I", "-m", "agentrun_cli", *args,
+        process = subprocess.Popen([sys.executable, "-I", "-m", "agentrun_connector", *args,
                                     "--state-dir", str(self.state_dir)], stdout=subprocess.PIPE,
                                    stderr=subprocess.PIPE, text=True, env=self.env)
         def close():
@@ -1447,7 +1447,7 @@ class CliProcessTests(unittest.TestCase):
         peer.truncated_response = (route, 200)
         if route == "/heartbeat":
             peer.selection_override = []  # This valid JSON must not revoke consent from an incomplete message.
-        command = [sys.executable, "-I", "-m", "agentrun_cli", "daemon", "start", "--foreground",
+        command = [sys.executable, "-I", "-m", "agentrun_connector", "daemon", "start", "--foreground",
                    "--interval", "1", "--state-dir", str(self.state_dir)]
         process = subprocess.Popen(command, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, env=self.env)
         try:

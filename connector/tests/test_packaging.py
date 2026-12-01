@@ -16,12 +16,16 @@ class Packaging(unittest.TestCase):
         with tempfile.TemporaryDirectory() as temp:
             name=backend.build_wheel(temp)
             with zipfile.ZipFile(Path(temp)/name) as wheel:
-                prefix='agentrun_cli-0.1.11.dev0.dist-info/'
+                prefix='parcha_agentrun_connector-0.1.11.dev0.dist-info/'
                 self.assertIn('Apache License',wheel.read(prefix+'licenses/LICENSE').decode())
                 self.assertIn('Parcha',wheel.read(prefix+'licenses/NOTICE').decode())
                 self.assertIn('0.1.10',wheel.read(prefix+'PROVENANCE.md').decode())
-                self.assertIn('agentrun = agentrun_cli.cli:main',wheel.read(prefix+'entry_points.txt').decode())
-                self.assertIn('agentrun_cli/remote.py',wheel.namelist())
+                self.assertIn('agentrun-connector = agentrun_connector.cli:main',wheel.read(prefix+'entry_points.txt').decode())
+                metadata=wheel.read(prefix+'METADATA').decode()
+                self.assertIn('Name: parcha-agentrun-connector\n',metadata)
+                self.assertIn('Project-URL: Source, https://github.com/Parcha-ai/agentrun/tree/main/connector\n',metadata)
+                self.assertIn('# AgentRun source connector',metadata.split('\n\n',1)[1])
+                self.assertIn('agentrun_connector/remote.py',wheel.namelist())
                 self.assertFalse(any('/tests/' in item or '__pycache__' in item for item in wheel.namelist()))
     def test_sdist_excludes_private_states_venv_and_arbitrary_root_files(self):
         original=backend.ROOT
@@ -34,6 +38,8 @@ class Packaging(unittest.TestCase):
                 name=backend.build_sdist(str(Path(temp)/'out'))
                 with tarfile.open(Path(temp)/'out'/name) as archive:
                     names=archive.getnames()
-                    self.assertTrue(any(item.endswith('/src/agentrun_cli/remote.py') for item in names))
+                    self.assertEqual(name,'parcha_agentrun_connector-0.1.11.dev0.tar.gz')
+                    self.assertTrue(any(item.endswith('/src/agentrun_connector/remote.py') for item in names))
+                    self.assertIn('Name: parcha-agentrun-connector\n',archive.extractfile('parcha_agentrun_connector-0.1.11.dev0/PKG-INFO').read().decode())
                     self.assertFalse(any('private' in item or '.venv/' in item or '.agentrun/' in item for item in names))
             finally:backend.ROOT=original

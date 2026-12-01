@@ -8,8 +8,8 @@ import time
 import unittest
 from unittest import mock
 
-from agentrun_cli import remote
-from agentrun_cli.state import State
+from agentrun_connector import remote
+from agentrun_connector.state import State
 import test_remote as fixtures
 import test_remote_bridge_reader as reader_fixtures
 
@@ -63,7 +63,7 @@ class FinalEventDelivery(unittest.TestCase):
 
         if reject_events:
             self.peer.on_request = lambda path, _body: (413, {'error': {'code': 'event_capacity'}}) if path.endswith('/events') else None
-        with mock.patch('agentrun_cli.remote.ThreadPoolExecutor', executor):
+        with mock.patch('agentrun_connector.remote.ThreadPoolExecutor', executor):
             result, _, cancelled, closed = self.run_controlled_worker(call)
         self.assertEqual(result['status'], 'stopped')
         self.assertEqual(dispatched, [command['command_id']])
@@ -215,7 +215,7 @@ for(;;){
                 held_lock.set()
                 raise queue.Empty
         try:
-            with mock.patch('agentrun_cli.remote.queue.Queue', TimedOut):
+            with mock.patch('agentrun_connector.remote.queue.Queue', TimedOut):
                 call = pool.submit(bridge.call, {'type': 'hold'}, .2)
                 self.assertTrue(held_lock.wait(2))
                 with self.assertRaisesRegex(ValueError, 'source bridge timed out'):
