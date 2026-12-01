@@ -354,7 +354,7 @@ Optional peer/dependency names absent from this lockfile: `encoding`, `react`, `
 | mime-types | 2.1.35 | MIT | agentrun, pi-browser, serve | no | 1 |
 | mime-types | 3.0.2 | MIT | agentrun, client, eve, run-adapters-claude-agent, serve | no | 1 |
 | minimatch | 11.0.3 | BlueOak-1.0.0 | agentrun, serve | no | 1 |
-| minimatch | 11.0.5 | BlueOak-1.0.0 | agentrun, computer, serve | no | 1 |
+| minimatch | 11.0.9 | BlueOak-1.0.0 | agentrun, computer, serve | no | 1 |
 | minipass | 7.1.3 | BlueOak-1.0.0 | agentrun, computer, serve | no | 1 |
 | minizlib | 3.1.0 | MIT | agentrun, computer, serve | no | 1 |
 | modal | 0.11.1 | Apache-2.0 | agentrun, computer, serve | no | 1 |
@@ -494,7 +494,7 @@ Optional peer/dependency names absent from this lockfile: `encoding`, `react`, `
 | which | 2.0.2 | ISC | agentrun, client, eve, run-adapters-claude-agent, serve | no | 1 |
 | wrap-ansi | 7.0.0 | MIT | agentrun, computer, serve | no | 1 |
 | wrappy | 1.0.2 | ISC | agentrun, client, eve, run-adapters-claude-agent, serve | no | 1 |
-| ws | 8.21.0 | MIT | agentrun, import, pi-browser, serve | no | 1 |
+| ws | 8.23.1 | MIT | agentrun, import, pi-browser, serve | no | 1 |
 | xtend | 4.0.2 | MIT | agentrun, serve | no | 1 |
 | y18n | 5.0.8 | ISC | agentrun, computer, serve | no | 1 |
 | yallist | 5.0.0 | BlueOak-1.0.0 | agentrun, computer, serve | no | 1 |
