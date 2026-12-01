@@ -1,8 +1,9 @@
 // A run's budgets: how its cap (`max_cost_usd`) is split between computer and browser time (`time_usd`), everything else
 // (`other_usd`), and what each provider's own allowance pays (`allowances`, one per provider). A run body, a trigger's
 // target and a raise (PATCH /runs/{run_id}) carry them as `limits`; the run's launch keeps them beside its cap
-// (run-launch.ts), and its reads show them as given. This server keeps and reports them, and enforces only the cap they
-// add up to (capabilities `budgets.limits` false says so).
+// (run-launch.ts), and its reads show them as given. This server enforces each provider's allowance: a charge draws the
+// allowance of the provider it names first, then the rest of the cap. The rest, `time_usd` and `other_usd`, is one pool:
+// their split is kept and shown, never enforced (capabilities `budgets.allowances` true, `budgets.limits` false).
 import type { InputIssue } from "./errors.js";
 import { CAP_TOLERANCE, money } from "./cap.js";
 import { isObject, type Json } from "./validate.js";

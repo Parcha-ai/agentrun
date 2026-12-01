@@ -153,6 +153,7 @@ export interface components {
     limits: components["Limits"];
     budgets: {
       limits: boolean;
+      allowances: boolean;
     };
     learning_model: {
       location: "server" | "native";

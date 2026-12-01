@@ -9332,6 +9332,7 @@ Usd: TypeAlias = "float"
 
 class CapabilitiesBudgets(TypedDict):
     limits: bool
+    allowances: bool
 
 
 class CapabilitiesLearningModel(TypedDict):

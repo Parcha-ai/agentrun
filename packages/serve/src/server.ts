@@ -1309,9 +1309,10 @@ function capabilitiesWith(env: NodeJS.ProcessEnv, maxRuns: number, harnesses: Ha
       sdk_runs: { started_at: true, title: true, labels: true, max_open_s: SDK_MAX_OPEN_MS / 1000 },
       triggers: { routes: true, sources: [...SOURCE_KINDS], targets: [...TARGET_KINDS], min_every_s: MIN_EVERY_S, history_kept: HISTORY_KEPT, catchup_window_s: CATCHUP_WINDOW_S, failures_to_pause: FAILURES_TO_PAUSE, webhook: { signing: "standard-webhooks/v1", signatures: [...SCHEME_NAMES], tolerance_s: HOOK_TOLERANCE_S, max_body_bytes: webhook.push!.maxBodyBytes, payload_kept_bytes: PAYLOAD_KEPT_BYTES, at_rest: "sealed" } },
     },
-    /** A run's budgets (run-limits.ts): kept, shown and raised, never enforced yet; `limits` turns true once the server
-     *  enforces each budget, and a caller sends them only then. */
-    budgets: { limits: false },
+    /** A run's budgets (run-limits.ts): kept, shown and raised. `allowances`: each provider's allowance is enforced (a
+     *  charge draws its provider's allowance first, then the rest of the cap). `limits` stays false: the rest, time_usd
+     *  and other_usd, is one pool whose split is not enforced. */
+    budgets: { limits: false, allowances: true },
     regions: [{ id: "local", jurisdiction: null, state: "live" }],
     /** This server's own: where its OpenAPI document is, beside this one. */
     links: { openapi: "/v2/openapi.json" },

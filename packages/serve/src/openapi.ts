@@ -1552,14 +1552,14 @@ const TRIGGER_SOURCE_SENT = sentOf(TRIGGER_ADAPTERS);
 /** budgets/1: a run's budgets (run-limits.ts), as a run body, a trigger's target, a raise's answer and a run's cost carry
  *  them. */
 const RUN_LIMITS_FIGURES = {
-  time_usd: { type: "number", minimum: 0, description: "The dollars of computer and browser time the run may spend beyond its providers' allowances. 0 or more." },
-  other_usd: { type: "number", minimum: 0, description: "The dollars of everything else (model requests, paid tool calls) the run may spend beyond its providers' allowances. 0 or more." },
+  time_usd: { type: "number", minimum: 0, description: "The dollars of computer and browser time the run may spend beyond its providers' allowances. 0 or more. With `other_usd`, one pool every charge its provider's allowance does not cover draws: the split between them is kept and shown, not enforced (`capabilities.budgets.limits` false)." },
+  other_usd: { type: "number", minimum: 0, description: "The dollars of everything else (model requests, paid tool calls) the run may spend beyond its providers' allowances. 0 or more. With `time_usd`, one pool every charge its provider's allowance does not cover draws: the split between them is kept and shown, not enforced (`capabilities.budgets.limits` false)." },
 };
 const RUN_LIMITS_ALLOWANCE = {
   type: "object", additionalProperties: false, required: ["provider", "usd"],
   properties: {
-    provider: { type: "string", minLength: 1, description: "The provider whose charges it pays, named letter for letter as its charges name it: a computer or browser provider GET /v2/settings/prices lists, or a model provider whose key this server takes (anthropic, openai, particle, openrouter). Any other name, another case among them, is `422 not_an_option`." },
-    usd: { type: "number", exclusiveMinimum: 0, description: "Its dollars, above 0." },
+    provider: { type: "string", minLength: 1, description: "The provider whose charges it pays, named letter for letter as its charges name it: a computer or browser provider GET /v2/settings/prices lists, or a model provider (anthropic, openai, azure, particle, openrouter). A model request's charge names the provider that served it, as the model gateway's answer says (the deployment it was routed to), else the model's own provider, marked as a fallback. Any other name, another case among them, is `422 not_an_option`." },
+    usd: { type: "number", exclusiveMinimum: 0, description: "Its dollars, above 0: what only this provider's charges draw, before the rest of the cap." },
   },
 };
 const RUN_LIMITS = {
@@ -1568,7 +1568,7 @@ const RUN_LIMITS = {
     ...RUN_LIMITS_FIGURES,
     allowances: { type: "array", items: RUN_LIMITS_ALLOWANCE, description: "What each provider's own allowance pays: each provider at most once (422 `duplicate` at its `provider`). Absent: none. Always sent on a read, `[]` for none." },
   },
-  description: "The run's budgets: its cap split into `time_usd`, `other_usd` and each provider's allowance, which add up to `max_cost_usd` within 1e-9 (422 `invalid` at `limits` otherwise); with no `max_cost_usd`, the cap is their sum, and $0 in all is 422. Kept with the run and shown on its `cost.limits`. This server enforces only the cap they add up to: `capabilities.budgets.limits` is false while it does, and turns true once it enforces each budget.",
+  description: "The run's budgets: its cap split into `time_usd`, `other_usd` and each provider's allowance, which add up to `max_cost_usd` within 1e-9 (422 `invalid` at `limits` otherwise); with no `max_cost_usd`, the cap is their sum, and $0 in all is 422. Kept with the run and shown on its `cost.limits`. Each provider's allowance is enforced: a charge draws the allowance of the provider it names first, then the pool `time_usd` and `other_usd` add up to. A model request or paid tool call that neither covers is refused before it is sent (`spend_cap_reached`, naming the provider); computer or browser time that neither covers winds the run down, as its cap does. The split of the pool between `time_usd` and `other_usd` is not enforced (`capabilities.budgets.allowances` true, `capabilities.budgets.limits` false). A run without allowances is held to its cap alone, as before.",
   "x-agentrun-serve": "budgets/1",
 };
 const START_RUN = closedWith(
@@ -4367,7 +4367,7 @@ const FIELD_EXTENSIONS: Record<string, Record<string, Json>> = {
   Cost: {
     ...SO_FAR,
     ...CREDIT_FIELDS,
-    limits: { ...RUN_LIMITS, description: "The budgets `cap_usd` is split into, as the run's start named them and its newest raise its runner took left them (`allowances` always sent, `[]` for none). Absent on a run started without them. What each has used is not said here: this server enforces only `cap_usd` (`capabilities.budgets.limits` false)." },
+    limits: { ...RUN_LIMITS, description: "The budgets `cap_usd` is split into, as the run's start named them and its newest raise its runner took left them (`allowances` always sent, `[]` for none). Absent on a run started without them. What each has used is not said here. Each provider's allowance is enforced beside `cap_usd`; the split of the rest between `time_usd` and `other_usd` is not (`capabilities.budgets.allowances` true, `capabilities.budgets.limits` false)." },
     // costunknown/1: why an ended run's cost is unknown when no charge it counts says so.
     unknown: { type: "string", enum: ["booking_unread"], description: "Set only on a run that has ended, beside a null `usd` that neither `unpriced` nor `upper_bound` explains: why its cost is unknown. `booking_unread`: its end could not read the run's booking within its bound and stored the cost unknown, and this read found no booked request to read it from. A reader that bills holds the run, as on any null. Absent whenever the booking reads: an end that stored its cost unknown while the booking is priced reads the booking's figure (and `unpriced` with `so_far_usd` beside a null for a charge of no known cost).", "x-agentrun-serve": "costunknown/1" },
     // costbasis/1: a run's tokens beside its cost.
@@ -4803,8 +4803,11 @@ const FIELD_EXTENSIONS: Record<string, Record<string, Json>> = {
   },
   Capabilities: {
     budgets: {
-      type: "object", additionalProperties: false, required: ["limits"],
-      properties: { limits: { type: "boolean", description: "Whether this server enforces each of a run's budgets (`limits` on a run create, a trigger's target and PATCH /runs/{run_id}). False: it takes, keeps, shows and raises them, and enforces only the cap they add up to, so a caller that needs each budget held sends none." } },
+      type: "object", additionalProperties: false, required: ["limits", "allowances"],
+      properties: {
+        limits: { type: "boolean", description: "Whether this server enforces each of a run's budgets (`limits` on a run create, a trigger's target and PATCH /runs/{run_id}), the split of the pool between `time_usd` and `other_usd` included. False: it takes, keeps, shows and raises them, and enforces each provider's allowance (`allowances`) and the cap they add up to, never the split of the pool." },
+        allowances: { type: "boolean", description: "Whether this server enforces each provider's allowance (`limits.allowances`). True: a charge draws the allowance of the provider it names first, then the pool `time_usd` and `other_usd` add up to; a model request or paid tool call that neither covers is refused before it is sent (`spend_cap_reached`, naming the provider), and computer or browser time that neither covers winds the run down, as the cap does. A model request's charge names the provider that served it, as the model gateway's answer says, else the model's own provider, marked as a fallback." },
+      },
       description: "What this server does with a run's budgets.",
       "x-agentrun-serve": "budgets/1",
     },
