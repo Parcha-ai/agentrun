@@ -4727,6 +4727,12 @@ system prompt; so do all of them when together they hold more than 1 MiB. On `pi
 `.agents/skills/`, and reads the file when the skill fits the step it is on; a run with neither gets every `SKILL.md`
 inlined in its system prompt.
 
+Every claim of a run, a follow-up's included, takes its skills from the revision (a moved project's from its pinned
+snapshot), never from the run's folder: the server lays them there add-only, and what is in `.agents/` at a later claim
+is never handed to the harness as a skill. A run's file tools (`write`, `edit`, and each harness's bridged file tool)
+refuse a path under `.agents/`, in any case or through `..`, and a moved project's checkpoint keeps the baseline's
+`.agents/` and never carries a run's.
+
 `definition.harness` and `capabilities.harnesses` are this server's, outside the `agentrun.v2/0` contract:
 `GET /v2/openapi.json` marks each `x-agentrun-serve: "harness/1"`, beside the other properties it adds (`model/1`,
 `serve/1`), and lists them in `info.x-agentrun-serve.fields`.

@@ -1,14 +1,16 @@
 /** Claim-time moved-project checks. No seeding, no restoration of task edits, and no private control handle reaches
  * the harness. A missing placement refuses before inputs, skills, computer allocation or model dispatch. */
+import type { SourceSnapshot } from "../native/source-snapshot-types.js";
 import type { RunLaunch } from "../run-launch.js";
+import type { SkillTexts } from "../skills.js";
 import type { RevisionRow, RunRow, Store } from "../store/store.js";
 import { kindSkillOf } from "../workspace/kind-skills.js";
-import { layOwnSkills } from "../workspace/revision-skills.js";
+import { layOwnSkills, RUN_SKILLS_DIR } from "../workspace/revision-skills.js";
 import type { Workspace } from "../workspace/workspace.js";
 import { verifySourceProject } from "./projects.js";
-import { SnapshotError } from "./snapshots.js";
+import { readSourceSnapshot, seedEntries, SnapshotError } from "./snapshots.js";
 import { sourceSyncOf } from "./types.js";
-import { sourceRunControl, type SourceWorkspaceOptions } from "./workspace.js";
+import { sourceRunControl, sourceSnapshotReader, type SourceWorkspaceOptions } from "./workspace.js";
 
 export async function verifyPlacedProject(store: Store, run: RunRow, revision: RevisionRow, launch: RunLaunch, options: SourceWorkspaceOptions): Promise<boolean> {
   const binding = sourceSyncOf(revision.body), placed = launch.sourceProject;
@@ -20,24 +22,18 @@ export async function verifyPlacedProject(store: Store, run: RunRow, revision: R
   return true;
 }
 
-/** Full authored assets already exist in the seeded workspace. Only discover their current SKILL.md files; stale
- * revision text must never recreate a directory the task removed. The host's computer-kind guidance remains its own
- * add-only asset, unless an authored skill selected that name. */
-export async function movedSkillFiles(work: Workspace, authored: Readonly<Record<string, unknown>>, computer?: string): Promise<readonly string[]> {
-  const kind = kindSkillOf(computer), authoredNames = new Set(Object.keys(authored).map(path => path.split("/")[0]));
-  if (kind && !authoredNames.has(kind.name)) await layOwnSkills(work, {}, { computer });
-  const root = ".agents/skills", stat = await work.stat(root);
-  if (!stat) return [];
-  if (stat.kind !== "dir") throw new SnapshotError("conflict", "The moved project's skills directory is not a directory.");
-  const entries = await work.list(root);
-  if (entries.length > 10_000) throw new SnapshotError("limit", "The moved project has too many skill entries.");
-  // Ordinary owner-authored skill paths may be nested. Keep those exact paths discoverable as well as current
-  // top-level skills, without recreating any missing file from the revision text.
-  const candidates = new Set([...Object.keys(authored).filter(path => path.endsWith("/SKILL.md")), ...entries.map(entry => `${entry.name}/SKILL.md`)]);
-  if (candidates.size > 10_000) throw new SnapshotError("limit", "The moved project has too many skill entries.");
-  const paths: string[] = [];
-  for (const file of candidates) {
-    if ((await work.stat(`${root}/${file}`))?.kind === "file") paths.push(file);
-  }
-  return paths.sort();
+/** A moved project's skills at a claim, by path under .agents/skills/: each SKILL.md its pinned snapshot seeds there,
+ * read from the immutable, digest-checked snapshot store, never from the run's folder, which the run's computer can
+ * write. A moved run reads its skills on demand, so its prompt names each by its SKILL.md alone. The host's
+ * computer-kind guidance is laid add-only beside them and held with them, unless an authored skill took that name. */
+export async function movedSkills(store: Store, run: RunRow, launch: RunLaunch, work: Workspace, options: SourceWorkspaceOptions, computer?: string): Promise<SkillTexts> {
+  const reader = await sourceSnapshotReader(store, run.agentId, options);
+  let snapshot: SourceSnapshot;
+  try { snapshot = await readSourceSnapshot(reader.workspace, launch.sourceProject!.digest); } finally { await reader.end(); }
+  const root = `${RUN_SKILLS_DIR}/`;
+  const files = seedEntries(snapshot).filter(entry => entry.type === "file" && entry.path.startsWith(root) && entry.path.endsWith("/SKILL.md"))
+    .map(entry => [entry.path.slice(root.length), Buffer.from(snapshot.blobs[entry.sha256!]!, "base64").toString("utf8")] as const);
+  const kind = kindSkillOf(computer), authoredNames = new Set(files.map(([path]) => path.split("/")[0]));
+  const laid = kind && !authoredNames.has(kind.name) ? await layOwnSkills(work, {}, { computer }) : {};
+  return { ...Object.fromEntries(files), ...laid };
 }

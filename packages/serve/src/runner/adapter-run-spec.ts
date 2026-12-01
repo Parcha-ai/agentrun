@@ -102,7 +102,7 @@ import type { AgenticBody } from "../store/agent-body.js";
 import { holdStored, storeSecrets } from "./store-secrets.js";
 import { bashPolicyOf } from "../bash-read-only.js";
 import { monidForClaim, type MonidFake, withMonid } from "./monid-run.js";
-import { verifyPlacedProject, movedSkillFiles } from "../source-sync/claim.js";
+import { verifyPlacedProject, movedSkills } from "../source-sync/claim.js";
 import { projectCheckpointForRun } from "./project-checkpoint.js";
 import { sourceAuxiliaryAdmitter } from "../source-sync/auxiliary.js";
 import { agentOfRun, routeTrace } from "../otel/genai.js";
@@ -617,7 +617,8 @@ async function adapterSpec(launch: RunLaunch, run: AdapterRun, deps: AdapterSpec
   const revisionRow = await deps.store.agents.revision(runRow.revisionId);
   if (!revisionRow) throw new Error(`run ${claim.runId}: its revision ${runRow.revisionId} is gone from the store`);
   const body = (revisionRow.body ?? {}) as RevisionBody;
-  const movedProject = await verifyPlacedProject(deps.store, runRow, revisionRow, launch, { data: deps.data, sealKey: deps.sealKey, env: deps.env, ...(run.signal ? { signal: run.signal } : {}), control: { ...deps.mountControl, ...(deps.makeArchilDisk ? { makeDisk: deps.makeArchilDisk } : {}) } });
+  const sourceOptions = { data: deps.data, sealKey: deps.sealKey, env: deps.env, ...(run.signal ? { signal: run.signal } : {}), control: { ...deps.mountControl, ...(deps.makeArchilDisk ? { makeDisk: deps.makeArchilDisk } : {}) } };
+  const movedProject = await verifyPlacedProject(deps.store, runRow, revisionRow, launch, sourceOptions);
   const revision = { kind: revisionRow.kind, body } as { kind: string; body: { tools?: readonly string[]; toolSettings?: unknown; harness?: string; approvals?: Approvals } };
   const granted = body.tools ?? [];
 
@@ -677,12 +678,15 @@ async function adapterSpec(launch: RunLaunch, run: AdapterRun, deps: AdapterSpec
   // is not there yet (layOwnSkills keeps every folder an earlier claim laid).
   // The launch's learning start (none: the run does not learn), decided once at launch.
   const start = learningStartOf(launch);
-  // The revision's own skills are laid in the run's .agents/skills/ before they are read (main's server start laid them;
-  // on the one store the claim does), from the revision row's texts (the body keeps only each file's SHA-256): each
-  // folder not there yet, never over an earlier claim's. A desktop or a phone (the revision's computer
-  // setting, the one computerForClaim starts) brings its kind's skill, named in the prompt beside the revision's own.
-  const kindSkills = movedProject ? [] : await layOwnSkills(ws.workspace, (revisionRow.skills ?? {}) as Record<string, string>, { computer: settingOfDefinition(body)?.computer.kind });
-  const currentSkills = movedProject ? await movedSkillFiles(ws.workspace, body.skills ?? {}, settingOfDefinition(body)?.computer.kind) : [...Object.keys(body.skills ?? {}), ...kindSkills];
+  // The revision's own skills are laid in the run's .agents/skills/ (main's server start laid them; on the one store the
+  // claim does), from the revision row's texts (the body keeps only each file's SHA-256): each folder not there yet,
+  // never over an earlier claim's. A desktop or a phone (the revision's computer setting, the one computerForClaim
+  // starts) brings its kind's skill, named in the prompt beside the revision's own. The prompt is made from those texts
+  // (a moved project's from its pinned snapshot), never read back from the run's folder.
+  const skillTexts = movedProject
+    ? await movedSkills(deps.store, runRow, launch, ws.workspace, sourceOptions, settingOfDefinition(body)?.computer.kind)
+    : await layOwnSkills(ws.workspace, (revisionRow.skills ?? {}) as Record<string, string>, { computer: settingOfDefinition(body)?.computer.kind });
+  const currentSkills = Object.keys(skillTexts);
   // A learning run's seed, read once from its agent's learning rows (runner/learning-seed.ts): its learned workflows,
   // cut of the server's secrets, the ones its learned_workflow tool runs. Read before the run's tools are bound. A
   // learning fault, or a seed that failed (seedFailed), gives none.
@@ -1008,7 +1012,7 @@ async function adapterSpec(launch: RunLaunch, run: AdapterRun, deps: AdapterSpec
   const seeded = start && !seedFailed(start) ? { section: start.section } : undefined;
   // A computer the claim did not start (every tool of it set to deny: ClaimComputer.off) has its kind's skill named to no one.
   const skills = computer.off ? withoutKindSkill(currentSkills, body.skills ?? {}, settingOfDefinition(body)?.computer.kind) : currentSkills;
-  const instructions = await promptOf((body.instructions ?? "").trim(), skills, ws.workspace, { onDemand: movedProject || readsFiles(granted) });
+  const instructions = promptOf((body.instructions ?? "").trim(), skills, skillTexts, { onDemand: movedProject || readsFiles(granted) });
   const guidance = effortGuidance(launch.effort);
   // The run's clock: a template eval case's (EvalFakes.now), else the real one.
   const now = fakes?.now;

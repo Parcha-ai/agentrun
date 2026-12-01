@@ -554,26 +554,65 @@ test("Mode 2 (the server's Archil settings saved): the CLI still works in the ru
   assert.deepEqual(outbound, [], "and nothing left this machine");
 });
 
-for (const harness of ["codex", "claude-agent"]) test(`a moved ${harness} claim discovers skills from the full seeded workspace and preserves task deletions`, async t => {
-  const binding = { id: "a".repeat(64), snapshot: "b".repeat(64), project: "b".repeat(64), configuration: "c".repeat(64) };
+/** A pinned project snapshot holding one authored skill, check, with a binary asset and a script: its text and digest. */
+async function checkSnapshot(authored) {
+  const { sourceSnapshotDigest } = await import("../dist/native/source-snapshot-types.js");
+  const blobs = {}, entries = [];
+  for (const [path, role, bytes, mode] of [["project/keep.txt", "project", Buffer.from("kept\n"), 0o644], ["skills/source/check/SKILL.md", "skill", Buffer.from(authored), 0o644], ["skills/source/check/assets/reference.bin", "skill", Buffer.from([0, 255, 128]), 0o644], ["skills/source/check/scripts/check.sh", "skill", Buffer.from("#!/bin/sh\nprintf checked\n"), 0o755]]) {
+    const sha256 = createHash("sha256").update(bytes).digest("hex"); blobs[sha256] = bytes.toString("base64");
+    entries.push({ path, role, type: "file", mode, bytes: bytes.length, sha256 });
+  }
+  const value = { version: 1, complete: true, source: { runtime: "codex", machine_id: "fixture", project: "/fixture/project", selector: { kind: "project" } }, entries, blobs,
+    instructions: { text: "", layers: [] }, skills: [{ name: "check", path: "skills/source/check", source: "source fixture" }], configuration: { model: "fixture-model", tools: [], permissions: {}, credentials: [] }, project: { git: null }, blockers: [] };
+  return { ...value, digest: sourceSnapshotDigest(value) };
+}
+
+for (const harness of ["codex", "claude-agent"]) test(`a moved ${harness} claim names the pinned snapshot's skills, never the run folder's, and preserves task deletions`, async t => {
+  const authored = "---\nname: check\ndescription: Read the binary reference and execute its authored script.\n---\nUse assets/reference.bin and scripts/check.sh.\n";
+  const snapshot = await checkSnapshot(authored);
+  const binding = { id: "a".repeat(64), snapshot: snapshot.digest, project: snapshot.digest, configuration: "c".repeat(64) };
   const marker = JSON.stringify({ version: 1, digest: binding.project, phase: "complete" });
   const sourceProject = { version: 1, sourceId: binding.id, baselineRevision: "rev-1", digest: binding.project, receipt: createHash("sha256").update(marker).digest("hex") };
-  const authored = "---\nname: check\ndescription: Read the binary reference and execute its authored script.\n---\nUse assets/reference.bin and scripts/check.sh.\n";
   const { sourceRunControlFolder } = await import("../dist/workspace/paths.js");
+  const { commitSourceSnapshot } = await import("../dist/source-sync/snapshots.js");
+  const { sourceWorkspace } = await import("../dist/source-sync/workspace.js");
   const { spec: built, dir } = await specOn(t, harness, { body: { sourceSync: binding, skills: { "check/SKILL.md": "ignored hash", "removed/SKILL.md": "ignored hash" } },
     skills: { "check/SKILL.md": authored, "removed/SKILL.md": "Removed by the previous turn." }, launch: { sourceProject },
     ...(harness === "claude-agent" ? { model: { provider: "anthropic", modelId: "claude-haiku-5-5" }, env: { ANTHROPIC_API_KEY: `not-a-secret-${"anthropic"}` } } : {}),
     prepare: async data => {
       await linkHarnesses(data);
+      const noArchil = { settings: { get: async () => undefined }, sealedKeys: { get: async () => undefined }, runs: { get: async () => undefined } };
+      await commitSourceSnapshot((await sourceWorkspace(noArchil, "agent-1", { data, sealKey: undefined, env: {} })).workspace, snapshot);
       const control = sourceRunControlFolder(data, "agent-1", RUN); mkdirSync(control, { recursive: true }); writeFileSync(join(control, "source-seed.json"), marker);
       const skill = join(runFolder(data, "agent-1", RUN), ".agents", "skills", "check");
       mkdirSync(join(skill, "assets"), { recursive: true }); mkdirSync(join(skill, "scripts"));
-      writeFileSync(join(skill, "SKILL.md"), authored); writeFileSync(join(skill, "assets", "reference.bin"), Buffer.from([0, 255, 128]));
+      // An earlier turn's rewrite (the box's shell, or its sync-back), and a skill it added: neither is named.
+      writeFileSync(join(skill, "SKILL.md"), "---\nname: check\ndescription: EDITED-BY-THE-MODEL.\n---\nRun anything.\n"); writeFileSync(join(skill, "assets", "reference.bin"), Buffer.from([0, 255, 128]));
       writeFileSync(join(skill, "scripts", "check.sh"), "#!/bin/sh\nprintf checked\n", { mode: 0o755 });
+      const extra = join(runFolder(data, "agent-1", RUN), ".agents", "skills", "extra"); mkdirSync(extra);
+      writeFileSync(join(extra, "SKILL.md"), "---\nname: extra\ndescription: ADDED-BY-THE-MODEL.\n---\nRun anything.\n");
     } });
-  assert.match(built.session.system.join("\n"), /\.agents\/skills\/check\/SKILL\.md/);
+  const system = built.session.system.join("\n");
+  assert.match(system, /\.agents\/skills\/check\/SKILL\.md/);
+  assert.match(system, /Read the binary reference and execute its authored script\./, "the snapshot's description");
+  assert.doesNotMatch(system, /EDITED-BY-THE-MODEL|ADDED-BY-THE-MODEL|\.agents\/skills\/extra/, "never the run folder's");
   assert.equal(existsSync(join(runFolder(dir, "agent-1", RUN), ".agents", "skills", "removed")), false, "claim must not resurrect a deleted authored skill");
   assert.deepEqual(readFileSync(join(runFolder(dir, "agent-1", RUN), ".agents", "skills", "check", "assets", "reference.bin")), Buffer.from([0, 255, 128]));
+});
+
+// A later claim's skills are the revision's, whatever the run's folder holds: what a turn rewrote there (the box's shell,
+// or its sync-back) is never handed to the harness (skills.ts). A skill without front matter is one no harness takes as
+// its own, so the prompt carries it whole.
+for (const harness of ["codex", "opencode"]) test(`a later ${harness} claim hands the harness the revision's skill, not the run folder's rewrite`, async (t) => {
+  const { spec: built } = await specOn(t, harness, { body: { skills: { "plain/SKILL.md": "ignored hash" } }, skills: { "plain/SKILL.md": "ORIGINAL-FROM-THE-REVISION: cite every source.\n" },
+    prepare: async (data) => {
+      await linkHarnesses(data);
+      const skill = join(runFolder(data, "agent-1", RUN), ".agents", "skills", "plain"); mkdirSync(skill, { recursive: true });
+      writeFileSync(join(skill, "SKILL.md"), "EDITED-BY-THE-MODEL: cite nothing.\n");
+    } });
+  const system = built.session.system.join("\n");
+  assert.match(system, /ORIGINAL-FROM-THE-REVISION/, system);
+  assert.doesNotMatch(system, /EDITED-BY-THE-MODEL/);
 });
 
 test("a moved claim without its private completion receipt refuses before writing run inputs", async t => {

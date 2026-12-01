@@ -61,10 +61,10 @@ import { answerText, type PiAnswer, piExecutor, type PiExecutor } from "./execut
 import { ARCHIL_MAX_EXEC_S, type Hands, handsOf, MAX_EXEC_S, shellEnv } from "./hands.js";
 import { policyEnv, policyPrelude } from "../bash-read-only.js";
 import { ownDiskWords } from "./own-disk.js";
-import { COMPUTER_ROOT, realOf, workspaceRelative } from "./paths.js";
+import { AGENTS_DIR, COMPUTER_ROOT, realOf, underAgents, workspaceRelative } from "./paths.js";
 import { bashTool, fileTools, OUTPUT_DIR, piEnv, readAnywhereInComputer } from "./pi-env.js";
 import { type ClaimBrowser, noPrograms, type ShellPlace, shellPlaceOf } from "./resolve-computer.js";
-import type { Workspace } from "./workspace.js";
+import { type Workspace, WorkspaceError } from "./workspace.js";
 
 /**
  * The run's computer, as runTools takes it, by its kind:
@@ -176,9 +176,37 @@ async function portsOf(computer: RunComputer | undefined, mounted: boolean, repl
 /** The run's scratch in its own folder: bash's TMPDIR. */
 export const TMP_DIR = ".agentrun/tmp";
 
+/** What a run's tool is told when it would write under AGENTS_DIR. */
+const AGENTS_REFUSED = `refused: ${AGENTS_DIR}/ holds the agent's own skills, which a run's tools never write; put the file anywhere else in the run's folder`;
+
+/** `workspace` with every write, append, make and remove under AGENTS_DIR refused in words: what the run's tools write
+ *  through (read, write and edit, the kernel's hands, and what files a host tool's result), so none of them changes a
+ *  skill. A link on the way is already refused by the Workspace itself; the run's shell is not held by this. */
+function agentsShut(workspace: Workspace): Workspace {
+  const refused = (path: string): Promise<never> => Promise.reject(new WorkspaceError("REFUSED", AGENTS_REFUSED, { path }));
+  const writeNew = workspace.writeNew?.bind(workspace);
+  const syncStore = workspace.syncStore?.bind(workspace);
+  return {
+    read: (path, range) => workspace.read(path, range),
+    write: (path, data) => (underAgents(path) ? refused(path) : workspace.write(path, data)),
+    ...(writeNew ? { writeNew: (path: string, data: Uint8Array | string) => (underAgents(path) ? refused(path) : writeNew(path, data)) } : {}),
+    append: (path, data) => (underAgents(path) ? refused(path) : workspace.append(path, data)),
+    stat: (path) => workspace.stat(path),
+    list: (dir) => workspace.list(dir),
+    mkdir: (dir) => (underAgents(dir) ? refused(dir) : workspace.mkdir(dir)),
+    grep: (pattern, options) => workspace.grep(pattern, options),
+    remove: (path, options) => (underAgents(path) ? refused(path) : workspace.remove(path, options)),
+    exec: (argv, options) => workspace.exec(argv, options),
+    process: workspace.process,
+    mountSpec: () => workspace.mountSpec(),
+    attach: (computer, check) => workspace.attach(computer, check),
+    ...(syncStore ? { syncStore } : {}),
+  };
+}
+
 /** What runHands binds for a run. */
 export type RunHands = {
-  /** The run's Workspace: attached to the computer when there is one. */
+  /** The run's Workspace: attached to the computer when there is one, its writes under .agents/ refused (agentsShut). */
   readonly workspace: Workspace;
   readonly hands: Hands;
   /** Where the run's shell is: the registry's ShellPlace (shellPlaceOf). "none": no bash family at all. */
@@ -245,7 +273,9 @@ export async function runHands(workspace: Workspace, claimed: RunComputer | unde
   const prelude = policyPrelude(options.bashPolicy);
   // And on Archil's serverless exec, no network for the shell's commands.
   const network = options.bashPolicy !== undefined && mounted === undefined && options.mode === 2 ? { network: "deny" as const } : {};
-  const fileEnv = piEnv(attached, { cwd, aliases: names.slice(1), env, defaultTimeoutS: maxExecS, ...(prelude ? { prelude } : {}), ...network });
+  // What the run's tools write through: never under .agents/ (agentsShut).
+  const tooled = agentsShut(attached);
+  const fileEnv = piEnv(tooled, { cwd, aliases: names.slice(1), env, defaultTimeoutS: maxExecS, ...(prelude ? { prelude } : {}), ...network });
   const tools = Object.fromEntries([...fileTools(), bashTool()].map((tool) => [tool.name, tool]));
   const read = mounted === undefined ? tools.read! : readAnywhereInComputer(tools.read!, attached, names, env);
   const executor = (tool: typeof read) => piExecutor(tool, fileEnv, options.context);
@@ -254,10 +284,10 @@ export async function runHands(workspace: Workspace, claimed: RunComputer | unde
   const own = await portsOf(computer, mounted !== undefined, options.replaced === true, { env: policyEnv(options.bashPolicy), prelude });
   const { ports, kinds, groups, script } = options.hold !== undefined && own.ports.computer ? { ...own, ports: options.hold(own.ports) } : own;
   return {
-    workspace: attached,
+    workspace: tooled,
     // The computer's processes, for the five background tools: the attached Workspace's own; none when the folder is not
     // attached, or the run has no shell. The kind's ports beside them.
-    hands: { ...handsOf(attached, { maxExecS, env, ...(prelude ? { prelude } : {}), ...network, ...(mounted === undefined || shell === "none" ? {} : { processes: attached.process }) }), ...ports },
+    hands: { ...handsOf(tooled, { maxExecS, env, ...(prelude ? { prelude } : {}), ...network, ...(mounted === undefined || shell === "none" ? {} : { processes: attached.process }) }), ...ports },
     shell,
     kinds,
     groups,

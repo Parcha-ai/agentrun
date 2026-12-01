@@ -64,7 +64,7 @@ test("a run with no skill of its own but a desktop computer (a general-expert on
   disk.files.set(`${runKey(AGENT, "01a1d0b9-0000-7000-8000-000000000001")}/.agents/skills/old/SKILL.md`, new TextEncoder().encode("# Old\n"));
   const held = runOver(t, disk);
   const { workspace } = await held.archil();
-  assert.deepEqual(await layOwnSkills(workspace, {}, { computer: "desktop" }), ["desktop-computer/SKILL.md"]);
+  assert.deepEqual(Object.keys(await layOwnSkills(workspace, {}, { computer: "desktop" })), ["desktop-computer/SKILL.md"]);
   assert.ok(disk.files.has(`${ROOT}/.agents/skills/desktop-computer/SKILL.md`), "the kind's skill is in the new run's folder");
 });
 
@@ -75,7 +75,7 @@ test("a second claim of the run lays nothing again, and keeps what the first lai
   await layOwnSkills(workspace, { "cite/SKILL.md": "# Cite\n" });
   disk.files.set(`${ROOT}/.agents/skills/cite/SKILL.md`, new TextEncoder().encode("# Cite, edited by the run\n"));
   const puts = disk.calls.filter((call) => call.op === "putObject").length;
-  await layOwnSkills(workspace, { "cite/SKILL.md": "# Cite\n" });
+  assert.deepEqual(await layOwnSkills(workspace, { "cite/SKILL.md": "# Cite\n" }), { "cite/SKILL.md": "# Cite\n" }, "the claim's skills are the revision's text, never the folder's");
   assert.equal(disk.calls.filter((call) => call.op === "putObject").length, puts, "nothing was put");
   assert.equal(new TextDecoder().decode(disk.files.get(`${ROOT}/.agents/skills/cite/SKILL.md`)), "# Cite, edited by the run\n");
 });
