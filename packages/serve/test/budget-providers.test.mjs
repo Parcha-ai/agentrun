@@ -8,11 +8,14 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
 import { PROVIDERS } from "@parcha/agentrun-computer";
+import { budgetLinesOf, drawsOf } from "@parcha/agentrun-kernel/kernel/cap";
 
 const { budgetProviders } = await import("../dist/prices.js");
 const { BROWSER_VENDOR_IDS } = await import("../dist/tool-plane.js");
 const { MODEL_KEYS, chooseModel } = await import("../dist/model.js");
 const { providerOfNamed } = await import("../dist/run-limits.js");
+const { PLAN_PROVIDER } = await import("../dist/chatgpt-plan.js");
+const { CLAUDE_LOGIN_PROVIDER } = await import("../dist/claude-login.js");
 
 const known = budgetProviders({});
 
@@ -44,4 +47,23 @@ test("a model another provider makes, sent on a router's key, is charged by the 
   const maker = router.model.split("/")[1];
   assert.ok(MODEL_KEYS.some((key) => key.id === maker), `${router.model} is a model another key's provider makes`);
   assert.equal(providerOfNamed(`${chosen.model.provider}/${chosen.model.modelId}`), router.id);
+});
+
+test("a plan sign-in bills its owner's plan: its provider is no allowance, so its requests draw on none", () => {
+  for (const plan of [PLAN_PROVIDER, CLAUDE_LOGIN_PROVIDER]) assert.equal(known.has(plan), false, `${plan} is a plan, not a provider an allowance takes`);
+});
+
+test("a Claude model sent through a router charges the router, and never draws on its maker's allowance", async () => {
+  const router = MODEL_KEYS.find((key) => key.byVendor);
+  const maker = MODEL_KEYS.find((key) => key.id !== router.id && router.byVendor[key.id] && key.harnesses.includes("claude-agent"));
+  assert.ok(maker, "a maker whose models the router serves, Claude's");
+  // Asked for on the router by name, on a server with both keys: it goes through the router, on the router's key.
+  const ref = `${router.id}/${router.byVendor[maker.id]}`;
+  const chosen = await chooseModel({ [router.field]: "sk-test", [maker.field]: "sk-test" }, ref);
+  assert.ok(!("why" in chosen), `${ref}: ${chosen.why}`);
+  const chargedBy = providerOfNamed(`${chosen.model.provider}/${chosen.model.modelId}`);
+  assert.equal(chargedBy, router.id, `${ref} goes through ${chosen.model.provider}`);
+  // A run with an allowance for the maker and one for the router: the request draws on the router's, never the maker's.
+  const lines = budgetLinesOf({ timeUsd: 0, otherUsd: 1, allowances: [{ provider: maker.id, usd: 1 }, { provider: router.id, usd: 1 }] }, 3);
+  assert.deepEqual(drawsOf(lines, { chargedBy }, 0.5), [{ budget: { allowance: router.id }, usd: 0.5 }], `${ref}'s draws`);
 });
