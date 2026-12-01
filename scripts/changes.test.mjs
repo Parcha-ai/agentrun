@@ -1085,3 +1085,39 @@ test("--check passes a late fragment the tag carried only where that release's s
     });
   }
 });
+
+/** What `--check` (no base) says on a fixture holding the one fragment `file` with `text`. */
+const checkFragment = async (file, text) => {
+  let run;
+  await repo(async root => {
+    await writeFile(join(root, 'changes', file), text);
+    run = await checkAt(root);
+  });
+  return run;
+};
+const refusedAsBreaking = (run, file) => {
+  assert.equal(run.status, 1, run.stdout);
+  assert.match(run.stderr, new RegExp(`^changes/${file.replace('.', '\\.')}: .*set kind: breaking`, 'm'));
+};
+
+test('--check refuses a kind: fix fragment whose nested bullet opens with "- Breaking:", and names the file', async () => {
+  const file = 'fix-with-breaking.md';
+  refusedAsBreaking(await checkFragment(file, fragment('repo', 'fix', 'Skills are refused on a shared server.\n  - Breaking: an agent with skills stops running there.')), file);
+});
+
+test('--check refuses a kind: feature fragment with a top-level "Breaking:" line', async () => {
+  const file = 'feature-with-breaking.md';
+  refusedAsBreaking(await checkFragment(file, fragment('repo', 'feature', 'A new setting.\n\nBreaking: the old default is gone.')), file);
+});
+
+test('--check passes a kind: breaking fragment with a "- Breaking:" line', async () => {
+  const run = await checkFragment('breaking-with-breaking.md', fragment('repo', 'breaking', 'A server drops four harnesses.\n- Breaking: set the list to keep them.'));
+  assert.equal(run.status, 0, run.stderr);
+  assert.match(run.stdout, /1 fragment\(s\) valid/);
+});
+
+test('--check passes a fragment that only mentions breaking mid-sentence', async () => {
+  const run = await checkFragment('mentions-breaking.md', fragment('repo', 'fix', 'A non-breaking fix: nothing here is Breaking: for anyone.\n- Callers see no breaking change.'));
+  assert.equal(run.status, 0, run.stderr);
+  assert.match(run.stdout, /1 fragment\(s\) valid/);
+});
