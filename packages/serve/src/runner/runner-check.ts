@@ -318,8 +318,8 @@ function liveHostRow(env: NodeJS.ProcessEnv, interfaces?: Interfaces): CheckRow 
   const name = "AGENTRUN_RUNNER_LIVE_HOST";
   if (!env[name]?.trim()) return undefined;
   try {
-    // The keys are not read here (the public key has its own row): the host alone is.
-    const live = runnerLiveOf({ ...env, [RELAY_PUBLIC_KEY_ENV]: undefined }, Buffer.alloc(32), interfaces);
+    // The keys are not read here (the public key has its own row): the host and bind alone are handed over.
+    const live = runnerLiveOf({ AGENTRUN_RUNNER_LIVE_HOST: env.AGENTRUN_RUNNER_LIVE_HOST, AGENTRUN_RUNNER_LIVE_BIND: env.AGENTRUN_RUNNER_LIVE_BIND }, Buffer.alloc(32), interfaces);
     return live
       ? { state: "ok", name, why: `the server reaches this runner's relay and viewers at ${live.host}` }
       : { state: "warn", name, why: "not a host name, an IPv4 address or an IPv4 block other than loopback: this runner's relay and viewers stay on loopback, where a server on another host cannot reach them" };
