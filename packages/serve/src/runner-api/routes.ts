@@ -15,6 +15,9 @@ import { RUNNER_VERSION } from "../runner/presence.js";
 import type { Staged } from "../store/store.js";
 import { type Bound, readOf, RUNNER_CALLS, storeCall } from "./claim-scope.js";
 import { decodeWire, encodeWire } from "./wire.js";
+import { type EnvelopeDeps, envelopeFor, ServedHelds } from "./envelope.js";
+import { cutDeep, runnerSecrets, secretRedactor } from "../runner/redact.js";
+import { storeSecrets } from "../runner/store-secrets.js";
 import { type Claim, CommandTaken, Fenced, type ReleasedState, RUNNER_STALE_MS, type Store, StoreConstraint } from "../store/store.js";
 import { isClaimToken, mintClaimToken, type RunnerSources, runnerKeyOf, sha256Hex } from "./auth.js";
 import { CLAIM_TOKEN_HEADER, RUNNER_API_PREFIX, RUNNER_NAME_HEADER } from "./names.js";
@@ -85,7 +88,13 @@ export interface RunnerApiDeps {
   readonly waitMaxMs?: number;
   /** Where each refusal is counted, by its code. */
   readonly refusals?: Refusals;
+  /** What the server opens a claim's material with (envelope.ts): its seal key, its run environment, its data directory.
+   *  Without it the envelope and Held routes answer that this server opens nothing for a runner. */
+  readonly opens?: Omit<EnvelopeDeps, "store" | "log">;
 }
+
+/** How long the server's whole secret set, which its second pass cuts a runner's staged writes with, is kept (ms). */
+const SECOND_PASS_MS = 60_000;
 
 /** Counts of the refusals, by code, for the operator's alerts and the tests. */
 export type Refusals = Map<string, number>;
@@ -142,6 +151,21 @@ export function runnerRoutes(deps: RunnerApiDeps): { readonly routes: readonly R
     }
     for (const wake of watching.get(runId) ?? []) wake(runId);
   });
+  const opens = deps.opens ? { ...deps.opens, store, log: deps.log } : undefined;
+  const helds = opens ? new ServedHelds(opens) : undefined;
+  const opening = (): EnvelopeDeps => {
+    if (!opens) throw new RunnerApiError(503, "no_opener", "this server opens no claim's material for a runner: start it with its seal key");
+    return opens;
+  };
+  /** The server's second pass (design 4.5): every secret it holds, the store's sealed rows opened with its seal key and its
+   *  own environment's, which a runner's staged writes (a run's row, its summary, the rows beside it) are cut with before
+   *  they are stored. Kept for SECOND_PASS_MS. */
+  let secondPass: { at: number; cut: Promise<(text: string) => string> } | undefined;
+  const serverCut = (): Promise<(text: string) => string> => {
+    if (!opens) return Promise.resolve((text: string) => text);
+    if (!secondPass || Date.now() - secondPass.at > SECOND_PASS_MS) secondPass = { at: Date.now(), cut: storeSecrets(store, opens.sealKey, opens.data).then((stored) => secretRedactor(runnerSecrets(opens.env, stored))) };
+    return secondPass.cut;
+  };
   /** The claim a route of one run proved it holds, as the store's calls take it. */
   const claimOf = (request: RouteRequest): Claim => ({ ...request.claim!, until: 0, from: "running" });
   /** The claim's run's agent and revision: what binds a call of it (claim-scope.ts). */
@@ -314,7 +338,8 @@ export function runnerRoutes(deps: RunnerApiDeps): { readonly routes: readonly R
       const batches = decodeWire(request.body.batches);
       if (!Array.isArray(staged) || !Array.isArray(batches)) throw new RunnerApiError(400, "bad_request", "journal:commit takes { staged: [...], batches: [[...]] }");
       const journal = store.journal(claimOf(request));
-      for (const one of staged) journal.stage(one as Staged);
+      const cut = await serverCut();
+      for (const one of staged) journal.stage(cutDeep(one as Staged, cut));
       const seqs: [number, unknown][] = [];
       const result = await journal.commit(batches as never, (index, seq) => void seqs.push([index, seq]), BACKGROUND_CONTEXT);
       return { result: encodeWire(result), seqs: encodeWire(seqs) };
@@ -355,7 +380,19 @@ export function runnerRoutes(deps: RunnerApiDeps): { readonly routes: readonly R
       if (cut !== undefined && cut !== "drain" && cut !== "retry") throw new RunnerApiError(400, "bad_request", "a release's cut is drain or retry");
       const claim = { ...request.claim!, until: 0, from: "running" as const };
       await store.release(claim, { ...(state !== undefined ? { state: state as ReleasedState } : {}), wakeAt, backoffUntil, ...(cut !== undefined ? { cut } : {}) });
+      helds?.forget(claim.runId);
       return {};
+    }),
+    // The claim's envelope (envelope.ts): its run's own keys, opened by the server, and what the runner's redactor holds.
+    route("POST", "/claims/{run}/envelope", "claim", async (request) => ({ envelope: encodeWire(await envelopeFor(opening(), claimOf(request))) })),
+    // One Held call of the claim's run's process, answered by the server's Held for the claim (envelope.ts ServedHelds): a
+    // sealed read or write of the claim's own rows alone.
+    route("POST", "/claims/{run}/held/{call}", "claim", async (request) => {
+      opening();
+      const method = request.params.call!;
+      const args = decodeWire(request.body.args ?? []);
+      if (!CALL.test(method) || !Array.isArray(args)) throw new RunnerApiError(400, "bad_request", "a Held call is named, with { args: [...] }");
+      return { answer: encodeWire(await helds!.call(claimOf(request), method, args)) };
     }),
   ];
   return { routes, close: () => unwatch() };

@@ -240,6 +240,10 @@ export class RemoteRunnerPort {
     const level = (path: string): unknown => new Proxy(function stub() {}, {
       get: (_target, prop) => {
         if (typeof prop !== "string" || prop === "then") return undefined;
+        // A method called the long way round (fn.apply, fn.call, fn.bind) is still that method.
+        if (path !== "" && prop === "apply") return (_this: unknown, args: unknown[] = []) => call(path, [...args]);
+        if (path !== "" && prop === "call") return (_this: unknown, ...args: unknown[]) => call(path, args);
+        if (path !== "" && prop === "bind") return () => (...args: unknown[]) => call(path, args);
         if (path === "" && prop === "journal") return (claim: Claim) => this.journal(claim);
         if (path === "" && prop === "readJournal") return undefined;
         return level(path ? `${path}.${prop}` : prop);
