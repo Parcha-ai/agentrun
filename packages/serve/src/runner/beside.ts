@@ -144,7 +144,10 @@ export async function runnerBeside(dataDir: string, { loops, loopsTold, drainMs,
   const { projectRunEnded } = await import("../source-sync/checkpoints.js");
   const { runCensus } = await import("../run-census.js");
   const runEnded = projectRunEnded(store, runEndComputers({ store, computers: computers.computerDeps, log: runnerLog, env: runs, sealKey: seal.key }));
-  const runner = startRunner({ store, name, ...(beside ? { incarnation: beside.incarnation } : {}), createLoop, census: runCensus(store, { data: dataDir, sealKey: seal.key, env: runs }), memory: runnerMemory(store, undefined, runs, isolation ? RUN_PROCESS_MIB : 0), onEvent: said, runEnded, ...(held !== undefined ? { loops: held } : {}), ...(drainMs !== undefined ? { drainMs } : {}) });
+  // It claims nothing while a claim would be refused a local run folder (local-run-folders.ts: a server that serves others
+  // with no Archil settings, or settings that don't load), and says why on its presence row, as a runner apart does.
+  const { localRunFolderGate } = await import("./disk-free.js");
+  const runner = startRunner({ store, name, ...(beside ? { incarnation: beside.incarnation } : {}), createLoop, census: runCensus(store, { data: dataDir, sealKey: seal.key, env: runs }), memory: runnerMemory(store, undefined, runs, isolation ? RUN_PROCESS_MIB : 0), onEvent: said, runEnded, claimGate: localRunFolderGate(store, runs), ...(held !== undefined ? { loops: held } : {}), ...(drainMs !== undefined ? { drainMs } : {}) });
   // The computer janitor over the same computers, when the start asks for it: never under --faux. Its lines are the
   // runner's, on stderr (a stderr whose reader closed loses them, never the process: cli.ts).
   const { startJanitor } = await import("../workspace/computer-janitor.js");

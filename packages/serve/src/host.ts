@@ -75,7 +75,7 @@ export function maxRunsOf(env: NodeJS.ProcessEnv, given?: number): number {
  *  `runner_refused` their words, runner/presence.ts); answered 200 like ok, since a platform whose health check restarts a
  *  service it reads as down would restart it in a loop, and a restart changes no runner's setting. `failing` (503) is the
  *  store or the disk. */
-export type Health = { status: "ok" | "degraded" | "failing"; checks: { store: "ok" | "does_not_open"; disk: "ok" | "below_floor" | "cannot_check"; runner?: "refused" }; runner_refused?: string };
+export type Health = { status: "ok" | "degraded" | "failing"; checks: { store: "ok" | "does_not_open"; disk: "ok" | "below_floor" | "cannot_check"; runner?: "refused" }; runner_refused?: string; run_folders?: "local" };
 
 /** How long health waits for the store's one read before it reads as failing (ms). */
 export const HEALTH_STORE_MS = 2_000;
@@ -84,8 +84,10 @@ export const HEALTH_STORE_MS = 2_000;
  *  AGENTRUN_STORE_URL names one) answers one read within HEALTH_STORE_MS, and the data directory's disk has
  *  `minFreeBytes` free; a disk it cannot measure fails. Says no path and no number. `fsStat` is node's statfs unless a
  *  test gives another. `refused`: why no runner here can take a run (runner/presence.ts runnersRefused), read only when
- *  the store answered; health is then degraded, with a runner check that says so and their words. */
-export async function healthOf(store: Pick<Store, "agents">, data: string, minFreeBytes: number, fsStat: typeof statfs = statfs, refused?: () => Promise<string | undefined>): Promise<Health> {
+ *  the store answered; health is then degraded, with a runner check that says so and their words. `localRunFolders`: on a
+ *  server that serves others, whether its runs' files are on its own disk now (runner/local-run-folders.ts), read only
+ *  when the store answered; `run_folders` "local" while they are. */
+export async function healthOf(store: Pick<Store, "agents">, data: string, minFreeBytes: number, fsStat: typeof statfs = statfs, refused?: () => Promise<string | undefined>, localRunFolders?: () => Promise<boolean>): Promise<Health> {
   let answered: Health["checks"]["store"] = "ok";
   let timer: NodeJS.Timeout | undefined;
   const deadline = Date.now() + HEALTH_STORE_MS;
@@ -106,15 +108,15 @@ export async function healthOf(store: Pick<Store, "agents">, data: string, minFr
   if (answered !== "ok" || disk !== "ok") return { status: "failing", checks: { store: answered, disk } };
   // The runners' read within what is left of the same HEALTH_STORE_MS: one that does not answer in time is not read (ok),
   // so health never waits on a store that answered once and is now slow (a pool filled between the two reads).
-  let words: string | undefined;
-  if (refused) {
-    const read = refused();
+  const inTime = async <T>(read: Promise<T>): Promise<T | undefined> => {
     read.catch(() => undefined);
-    words = await Promise.race([read, new Promise<undefined>((resolve) => {
+    return Promise.race([read, new Promise<undefined>((resolve) => {
       timer = setTimeout(resolve, Math.max(0, deadline - Date.now()), undefined);
     })]).catch(() => undefined).finally(() => clearTimeout(timer));
-  }
-  return words === undefined ? { status: "ok", checks: { store: answered, disk } } : { status: "degraded", checks: { store: answered, disk, runner: "refused" }, runner_refused: words };
+  };
+  const words = refused ? await inTime(refused()) : undefined;
+  const local = localRunFolders && (await inTime(localRunFolders())) === true ? { run_folders: "local" as const } : {};
+  return words === undefined ? { status: "ok", checks: { store: answered, disk }, ...local } : { status: "degraded", checks: { store: answered, disk, runner: "refused" }, runner_refused: words, ...local };
 }
 
 /** Whether `--open` opens a browser here: not in CI, and on Linux or FreeBSD only with a display. */

@@ -2,7 +2,8 @@
 // A claim only verifies the completed receipt. It never invokes this preparer or re-seeds a running project.
 import { constants } from "node:fs";
 import { randomUUID } from "node:crypto";
-import { agentDiskOf, loadArchilSettings, DEFAULT_ARCHIL_EXEC_IMAGE } from "../archil-settings.js";
+import { agentDiskOf, DEFAULT_ARCHIL_EXEC_IMAGE } from "../archil-settings.js";
+import { LocalRunFolderRefused, runArchilSettings } from "../runner/local-run-folders.js";
 import type { KeyEnv } from "../key-meta.js";
 import type { LaunchDisk, RunLaunch } from "../run-launch.js";
 import type { Store } from "../store/store.js";
@@ -76,7 +77,10 @@ function localFolder(data: string, key: string): Workspace {
 async function backend(store: SourceStore, agentId: string, options: SourceWorkspaceOptions, target: RunTarget) {
   // Validate IDs even when no filesystem call is made (including a malformed Mode 2 target).
   sourceSnapshotsKey(agentId); if (target.runId !== undefined) runKey(agentId, target.runId);
-  const settings = await loadArchilSettings(store, options.env);
+  // Mode 1 (local) only where the server serves one owner (local-run-folders.ts), refused in its words otherwise.
+  const settings = await runArchilSettings(store, options.env).catch((error: unknown) => {
+    throw error instanceof LocalRunFolderRefused ? new SnapshotError("prerequisite", error.message) : error;
+  });
   if (!settings) {
     if (target.launch?.archilDisk) throw new SnapshotError("prerequisite", "Restore this run's Archil configuration before opening its pinned project.");
     return { mode: "local" as const, open: (key: string) => localFolder(options.data, key), end: async () => {}, launchDisk: undefined };

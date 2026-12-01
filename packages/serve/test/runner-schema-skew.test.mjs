@@ -22,6 +22,7 @@ import { startRunnerProcess } from "../dist/runner/main.js";
 import { LAST_UNMARKED, migrate, Unanswered, migrationsIn, openPostgresStore, openSqliteStore, RunnerBelowFloor, runnerFloorOf, runnerOn, StoreAwaitsServer } from "../dist/store/index.js";
 import { refuseBelowFloor } from "../dist/store/postgres/migrate.js";
 import { SCHEMA_VERSION } from "../dist/store/schema.js";
+import { recordServesOthers } from "../dist/runner/local-run-folders.js";
 import { readStoreSchema, STORE_SCHEMA_LOCK_MS } from "../dist/store/store-schema.js";
 import { SCHEMA_STATE_MS } from "../dist/store/postgres/store.js";
 import { fauxLoops, until } from "./runner-support.mjs";
@@ -63,10 +64,12 @@ async function schemaFor(t) {
 /** The later release's server migrates `schema` to this build's migrations and `more`. */
 const migrateTo = (sql, schema, more) => migrate(sql, schema, Date.now(), [...migrationsIn(), ...more]);
 
-/** agent-1 and `runs` queued, made by this build's server, which then closes. */
+/** agent-1 and `runs` queued, made by this build's server, which then closes. Its start says it is not API-only
+ *  (server.ts recordServesOthers), so a runner's claim keeps the run's local folder (local-run-folders.ts). */
 async function setUp(schema, runs) {
   const server = await openPostgresStore({ url: PG_URL, schema });
   try {
+    await recordServesOthers(server, false, false);
     await server.agents.create({ id: "agent-1", name: "Agent one" }, { id: "rev-1", kind: "agentic", body: { instructions: "Answer." } });
     for (const id of runs) await server.runs.create({ id, agentId: "agent-1", revisionId: "rev-1" });
   } finally {

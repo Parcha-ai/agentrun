@@ -73,6 +73,34 @@ export function openedAtUse(open: () => Promise<RunWorkspace>): { workspace(): P
   };
 }
 
+/** The file calls of a Workspace opened at its first use (openedAtUse's `workspace`): read, write, list and the rest wait
+ *  for the open and go to it; a command, a background program, a mount and an attach are refused (REFUSED), since what
+ *  uses it (a workflow run's call nodes and decisions) runs no command in it. */
+export function filesAtUse(opened: { workspace(): Promise<Workspace> }): Workspace {
+  const refuse = async (): Promise<never> => {
+    throw new WorkspaceError("REFUSED", "this run's Workspace here holds its files alone: it runs no command and mounts in no computer");
+  };
+  const at = <T>(call: (workspace: Workspace) => Promise<T>): Promise<T> => opened.workspace().then(call);
+  return {
+    read: (path, range) => at((ws) => ws.read(path, range)),
+    write: (path, data) => at((ws) => ws.write(path, data)),
+    writeNew: (path, data) => at(async (ws) => {
+      if (!ws.writeNew) throw new WorkspaceError("REFUSED", "this run's Workspace cannot make a file without the chance of replacing one");
+      return ws.writeNew(path, data);
+    }),
+    append: (path, data) => at((ws) => ws.append(path, data)),
+    stat: (path) => at((ws) => ws.stat(path)),
+    list: (dir) => at((ws) => ws.list(dir)),
+    mkdir: (dir) => at((ws) => ws.mkdir(dir)),
+    grep: (pattern, options) => at((ws) => ws.grep(pattern, options)),
+    remove: (path, options) => at((ws) => ws.remove(path, options)),
+    exec: refuse,
+    process: { start: refuse, read: refuse, write: refuse, signal: refuse, wait: refuse, list: refuse },
+    mountSpec: refuse,
+    attach: refuse,
+  };
+}
+
 /** The Workspace of run `runId` of agent `agentId` for this claim: Mode 2's spill folder swept first, unless `sweep` is false. */
 export async function openRunWorkspace(options: RunWorkspaceOptions): Promise<RunWorkspace> {
   const { agentId, runId, log } = options;

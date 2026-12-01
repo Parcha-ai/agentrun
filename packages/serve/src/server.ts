@@ -173,6 +173,7 @@ import { ClaudeSignIns } from "./claude-sign-in.js";
 import { bootSealKey, parametersDigest, withSealKey } from "./seal-key.js";
 import { ServerLockHeldError, takeServerLock } from "./server-lock.js";
 import { recordDataRoot } from "./runner/disk-free.js";
+import { apiOnlyStartRefusal, LOCAL_RUN_FOLDERS_WARNING, recordServesOthers, runFoldersLocal } from "./runner/local-run-folders.js";
 import { recordRunEnv, runFacingNames } from "./runner/runner-check.js";
 import { DRAIN_TIMEOUT } from "./runner/beside.js";
 import { runnerName } from "./runner/runner.js";
@@ -405,6 +406,10 @@ export type ServeOptions = {
    *  (the console, sign-in, setup, settings, MCP, triggers, hooks, ...) with a 404 before anything reads the request.
    *  It has no owner: accounts and open setup are off, there being no page to sign in to. */
   apiOnly?: boolean;
+  /** For tests alone, never the CLI's or the environment's: with `apiOnly`, start without the Archil settings and keep run
+   *  folders on this server's disk (Mode 1), saying in the store that it is not API-only, as a server that is not API-only
+   *  does. An API-only server otherwise never starts without them (runner/local-run-folders.ts). */
+  apiOnlyLocalRunFoldersForTests?: boolean;
   /** The share host (`--share-host`, AGENTRUN_SHARE_HOST=1, share-host.ts): serve shares under /r/ alone (a share's page,
    *  its stored bundle, the page's assets, /r/v2/shares and /r/v2/health) and refuse every other address with a 404
    *  before anything reads the request. No runner beside it, no owner (accounts and open setup are off), and its share
@@ -1385,6 +1390,13 @@ export function whyNotOwnersServer(options: Pick<ServeOptions, "host" | "publicU
   ];
 }
 
+/** Whether a server started with `options` serves others, not one owner on their own machine: API-only, with a public URL,
+ *  or bound to an address other than loopback (the native gate's test, below). Such a server keeps every run's files on
+ *  its agent's Archil workspace (runner/local-run-folders.ts), and says so in the store at each start for its runners. */
+export function servesOthersOf(options: Pick<ServeOptions, "apiOnly" | "publicUrl" | "host">): boolean {
+  return Boolean(options.apiOnly || options.publicUrl) || !isLoopback(options.host ?? DEFAULT_HOST);
+}
+
 /** Why `options` on `data` may not run a recipe on its owner's own sign-in (--harness-sign-in), in words; undefined when
  *  it may: one owner's own server on their own machine alone (whyNotOwnMachine). A check, a schedule and a shared server
  *  run on a key (HARNESS.md#sign-in). */
@@ -1601,6 +1613,17 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
   // runner/runner-check.ts): this data root's id, and the names (never the values) of the run-facing environment this
   // server holds, each said in the store at every start, replacing the last start's.
   await recordDataRoot(store, data);
+  // Where its runs' files may be (runner/local-run-folders.ts). An API-only server, the hosted one, keeps them on Archil and
+  // does not start without the Archil settings: none set, a variable set blank, or a saved row that does not read. A share
+  // host runs no run. Any other server keeps local run folders as its default, and one that serves others says so on its
+  // log (and GET /health says run_folders "local"). Said in the store for its runners, which read it at every claim.
+  const servesOthers = servesOthersOf(options);
+  const apiOnly = Boolean(options.apiOnly && !options.shareHost && !options.apiOnlyLocalRunFoldersForTests);
+  if (apiOnly) {
+    const refused = await apiOnlyStartRefusal(store, process.env);
+    if (refused !== undefined) throw new Error(refused);
+  } else if (servesOthers && !options.shareHost && await runFoldersLocal(store, process.env)) noticeOf(options)(LOCAL_RUN_FOLDERS_WARNING);
+  await recordServesOthers(store, servesOthers, apiOnly);
   // Harness modules and recipes this start was given as options (--harness-module, --harness-recipe) are said under the
   // setting a runner apart reads them from, as an exported setting is: a runner without them would claim their runs and
   // have no harness to run them on.
@@ -2563,6 +2586,9 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
   // store at each start, capabilities and health answer, so a runner in another process (or on another host over one
   // Postgres) counts as the one beside this server does, and a runner that can claim, once there, clears it at once.
   const refusedNow = () => runnersRefused(store.runners);
+  // Whether the runs of a server that serves others keep their files on its own disk now (runner/local-run-folders.ts):
+  // GET /health says run_folders "local" while it holds, read at each answer, so saved Archil settings clear it at once.
+  const localRunFoldersNow = servesOthersOf(options) && !options.shareHost ? () => runFoldersLocal(store, process.env) : undefined;
   // While it holds, the runs still queued fail in those words (Runs.failUnclaimed), every REFUSED_SWEEP_MS: a run queued
   // before the refusal was known never waits for good. A run a runner claimed is not one of them.
   let refusedSweep: Promise<void> = Promise.resolve();
@@ -5761,7 +5787,7 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
     if (found.name === "getHealth") {
       // The store this server opened (SQLite or Postgres), never a second open of the data directory's file.
       // Degraded (every runner here refused to claim) is 200: a platform's health check never restarts it over a setting.
-      const health = await healthOf(store, data, minFreeBytes, undefined, refusedNow);
+      const health = await healthOf(store, data, minFreeBytes, undefined, refusedNow, localRunFoldersNow);
       return send(res, health.status === "failing" ? 503 : 200, health);
     }
     // Approving a learned workflow held for its owner's OK (a step calls a tool with no price) takes the owner's

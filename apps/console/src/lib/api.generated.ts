@@ -3103,6 +3103,7 @@ export interface operations {
         runner?: "refused";
       };
       runner_refused?: string;
+      run_folders?: "local";
     };
   };
   getLearnedWorkflowReplay: {

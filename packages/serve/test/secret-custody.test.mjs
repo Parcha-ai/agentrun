@@ -392,12 +392,13 @@ test(`${keyEnv} stays with the server and runner: no run receives either project
 
 const FAUX_MCP = new URL("./fixtures/faux-mcp.mjs", import.meta.url).pathname;
 /** A hosted API-only install's server, under its launcher: API-only on the faux MCP model, its Composio a fake (the
- *  composioControl and composioMcpOrigin seams, a test's alone, set in the script). It prints its own addresses (Serve.own)
- *  for the runner beside it. */
+ *  composioControl and composioMcpOrigin seams, a test's alone, set in the script), its runs' folders on its disk
+ *  (apiOnlyLocalRunFoldersForTests, a test's alone: an API-only server otherwise keeps them on Archil). It prints its own
+ *  addresses (Serve.own) for the runner beside it. */
 const COMPOSIO_SERVER = `const { secret } = await import(${JSON.stringify(new URL("../dist/secrets.js", import.meta.url).href)});
 const { startServe } = await import(${JSON.stringify(new URL("../dist/index.js", import.meta.url).href)});
 const [data, control, origin] = process.argv.slice(1);
-const server = await startServe({ data, port: 0, token: secret("AGENTRUN_TOKEN"), faux: ${JSON.stringify(FAUX_MCP)}, apiOnly: true, composioControl: { baseUrl: control }, composioMcpOrigin: origin, mcpLoopback: true });
+const server = await startServe({ data, port: 0, token: secret("AGENTRUN_TOKEN"), faux: ${JSON.stringify(FAUX_MCP)}, apiOnly: true, apiOnlyLocalRunFoldersForTests: true, composioControl: { baseUrl: control }, composioMcpOrigin: origin, mcpLoopback: true });
 process.stdout.write("AGENTRUN_OWN=" + JSON.stringify(server.own) + "\\nAGENTRUN_BASE_URL=" + server.baseUrl + "\\n");`;
 /** Its runner, under a launcher of its own, a process of its own on the same data: each run a process of its own of the
  *  same user (support.mjs startInProcessRunner's childRuns, run-child-host.ts), as AGENTRUN_RUN_USER=same runs them. Its

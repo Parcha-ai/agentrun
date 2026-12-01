@@ -1,0 +1,5 @@
+---
+packages: @parcha/agentrun-serve
+kind: fix
+---
+An API-only server keeps every run's files on its agent's Archil workspace and never on a local disk. Without the Archil settings it does not start (`API_ONLY_NO_ARCHIL`): none set, an `AGENTRUN_ARCHIL_*` variable set blank, or a saved row that does not read. The server says at each start, in the store, whether it serves others and whether it is API-only, and every claim path reads it through one pick of the run's mode: on an API-only server's store a claim with no settings is refused in words before any run folder is made, and the runner's claim gate refuses on SQLite and on the server's own disk too. A saved Archil settings row that does not read is an error on any server, never Mode 1. Any other server keeps local run folders as its default; one that serves others (a public URL, or an address past loopback) warns at its start and `GET /v2/health` says `run_folders: "local"`. `pdf_pages` reads and draws in the run's own Workspace, a workflow run gets a folder of its own instead of a shared temp directory, and `web_save` and the browser refuse with no Workspace instead of falling back to a local folder.

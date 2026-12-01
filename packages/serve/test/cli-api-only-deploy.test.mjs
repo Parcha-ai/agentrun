@@ -12,7 +12,9 @@ const TOKEN = `ar_test_${"d".repeat(40)}`;
 
 test("AGENTRUN_API_ONLY=1 reaches the started server: its start says so, and making a trigger answers the profile's 404", { timeout: 60_000 }, async (t) => {
   const data = join(await scratch(t), "agents");
-  const child = spawn(process.execPath, [CLI, "--data", data, "--port", "0", "--faux", FAUX], { env: { ...process.env, AGENTRUN_API_ONLY: "1", AGENTRUN_TOKEN: TOKEN }, stdio: ["ignore", "pipe", "pipe"] });
+  // An API-only server keeps its runs' files on Archil and does not start without the settings (runner/local-run-folders.ts):
+  // a region serve knows is enough to start, and this test runs no run.
+  const child = spawn(process.execPath, [CLI, "--data", data, "--port", "0", "--faux", FAUX], { env: { ...process.env, AGENTRUN_API_ONLY: "1", AGENTRUN_TOKEN: TOKEN, AGENTRUN_ARCHIL_REGION: "aws-us-east-1" }, stdio: ["ignore", "pipe", "pipe"] });
   const exited = new Promise((resolve) => child.once("exit", resolve));
   t.after(async () => {
     if (child.exitCode !== null || child.signalCode !== null) return;

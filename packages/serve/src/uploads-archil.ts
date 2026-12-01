@@ -19,7 +19,8 @@
 //   starting now, its row not yet written.
 //
 // Mode 1 is uploads.ts alone, unchanged.
-import { type ArchilSettings, loadArchilSettings, serverIdOf } from "./archil-settings.js";
+import { type ArchilSettings, serverIdOf } from "./archil-settings.js";
+import { LocalRunFolderRefused, runArchilSettings } from "./runner/local-run-folders.js";
 import { ApiError, invalid } from "./errors.js";
 import type { KeyEnv } from "./key-meta.js";
 import type { LaunchDisk, RunLaunch } from "./run-launch.js";
@@ -317,7 +318,11 @@ export function archilUploads(options: ArchilUploadsOptions) {
   /** The settings and the account key, or undefined in Mode 1. A key that can't be read is 503 in words naming what to
    *  save, never a value. */
   async function opened(): Promise<{ settings: ArchilSettings; key: string; control: ArchilControlOptions } | undefined> {
-    const settings = await loadArchilSettings(store, env);
+    // Mode 1 (uploads on this machine's disk) only where the server serves one owner (local-run-folders.ts): 503 in its
+    // words otherwise.
+    const settings = await runArchilSettings(store, env).catch((error: unknown) => {
+      throw error instanceof LocalRunFolderRefused ? new ApiError("unavailable", error.message) : error;
+    });
     if (settings === undefined) return undefined;
     let key: string;
     try {
