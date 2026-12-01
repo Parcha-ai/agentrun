@@ -45,7 +45,8 @@ const FAILED = /^Script failed\b/;
  * Codex ends that turn completed; the session fails it (CodeModeDeps.hostDown). Codex 0.164.0's words, the one place they
  * live: an output that starts with one of them is the host's failure, and nothing else is. A Codex release may reword them:
  * test/code-mode-host-down.test.mjs, which CI runs on the pinned binary under AGENTRUN_CODEX_REQUIRE_BINARY=1, finds each
- * in the pinned binary and runs each failed start end to end, so a pin bump that rewords one fails the build there.
+ * in the pinned binary and runs each failed start it can cause end to end, so a pin bump that rewords one fails the build
+ * there.
  */
 export const CODE_MODE_HOST_FAILURES: readonly string[] = Object.freeze([
   "code-mode host is disabled",
@@ -54,6 +55,12 @@ export const CODE_MODE_HOST_FAILURES: readonly string[] = Object.freeze([
   "failed to write code-mode host hello",
   "failed to read code-mode host hello",
   "timed out negotiating with the code-mode host",
+  // Also failed starts, found in the pinned binary but not run end to end (no stand-in host reaches them): the pin test
+  // alone holds them.
+  "code-mode host rejected the handshake",
+  "code-mode host returned an invalid handshake response",
+  "code-mode host has no stdin",
+  "code-mode host has no stdout",
 ]);
 
 const textOf = (output: unknown): string =>

@@ -4,6 +4,8 @@
 //  - Pure: an exec's output that starts with one of Codex's host-failure texts (scripts.ts CODE_MODE_HOST_FAILURES) is read
 //    as the host's failure; a script's output, and Codex's answer to the model's own mistake, are not.
 //  - The pinned binary holds every one of those texts, so a Codex release that rewords one fails here, at its pin bump.
+//    Four of them (a rejected or invalid handshake, a host with no stdin or stdout) are held here only: no stand-in host
+//    reaches them end to end.
 //  - The pinned binary, through the adapter, with a scripted provider behind the session's proxy, and a host beside it that
 //    cannot start: none there, one that exits 1, one that answers bytes that are not the protocol, one that never answers
 //    (past Codex's bootstrap timeout). The control has the real host and runs the tool. Codex starts
@@ -43,6 +45,11 @@ const HOST_DOWN = [
   'failed to write code-mode host hello: Broken pipe (os error 32)',
   'timed out negotiating with the code-mode host',
   'failed to read code-mode host hello: code-mode IPC frame length 1701080931 exceeds 67108864 bytes',
+  // Worded as the binary words them; no stand-in host here reaches them, so these are read and pinned, not run.
+  'code-mode host rejected the handshake: unsupported version',
+  'code-mode host returned an invalid handshake response: missing capabilities',
+  'code-mode host has no stdin',
+  'code-mode host has no stdout',
 ];
 /** A script's outputs (each under Codex's status header, whatever it printed), and Codex's answer to an empty exec (the
  *  model's own mistake, which the model is told). */
