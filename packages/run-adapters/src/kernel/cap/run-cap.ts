@@ -13,7 +13,7 @@ import { aloneRefusal, overCapEnd, SPEND_CAP_REACHED } from "./words.js";
 import { freeCeilingEnd, freeRequest, limitedFree } from "./free.js";
 import { decisionAsk } from "./admit.js";
 import { CapRefused, DecisionPriceUnreadable } from "./errors.js";
-import { beforeRequestOf, capRequestOf, type PricedRequest } from "./port.js";
+import { type Allowance, beforeRequestOf, capRequestOf, type PricedRequest } from "./port.js";
 import type { Admission, CapModel, DecisionCapRequest, ModelCapRequest, RefusalFigures, Settled } from "./types.js";
 
 /** A verdict of the run's rule, as a decision's admission reads it. */
@@ -54,6 +54,11 @@ export interface RunCapOptions {
   waitStallMs?: number;
   /** The run's stop: a step waiting for room (a paid call's or a decision's as a model request's) leaves at it, unsent. */
   stopped?: AbortSignal;
+  /** The run's per-provider allowances now (a raise's, else its launch's), read before every check
+   *  (BeforeRequestOptions.allowances): a step draws its own provider's first, then the pool, and never another's. Each
+   *  model request is then booked with its model's provider (`charged_by` on its runner.request). None or empty: the
+   *  cap alone, every refusal and record as without this option. */
+  allowances?(): readonly Allowance[] | undefined;
 }
 
 /** A run's decisions on its one cap: each admitted before it is sent and settled once it answered. */
@@ -137,7 +142,10 @@ export function runCap(options: RunCapOptions): RunCap {
     ...(options.spentUsd ? { spentUsd: options.spentUsd } : {}),
     ...(options.heldUsd ? { heldUsd: options.heldUsd } : {}),
     ...(options.keepBackUsd ? { keepBackUsd: options.keepBackUsd } : {}),
+    ...(options.allowances ? { allowances: options.allowances } : {}),
   });
+  /** Whether the run has allowances now: its charges are then told apart by provider. */
+  const charges = () => (options.allowances?.()?.length ?? 0) > 0;
   // A request on a free model (freeRequest), under a cap or none. The dollar cap cannot stop such requests, so a model
   // request of the run's own sessions past the run's limit of them (`freeRequests`) is refused for good, before the
   // dollar rule; one within it goes to the rule, and its admission says it counts (`freeRequest`, written on its
@@ -161,8 +169,12 @@ export function runCap(options: RunCapOptions): RunCap {
     const answer = await rule(request);
     if (answer && "refuse" in answer) return await roomOf(request, answer);
     if (!request.paid && pricing.modelOf(request.model, request.route)?.plan) return { ...answer, plan: true };
-    if (!free) return answer;
-    return { ...(answer ?? {}), ...(counted ? { freeRequest: true as const } : {}), ...(local ? { localRequest: true as const } : {}), free: true as const };
+    // On a run with allowances, a model request is booked with who charges for it (its model's provider), so every later
+    // check counts it against that provider's allowance.
+    const by = !request.paid && charges() ? pricing.modelOf(request.model, request.route)?.chargedBy : undefined;
+    const charged = by === undefined ? answer : { ...(answer ?? {}), chargedBy: by };
+    if (!free) return charged;
+    return { ...(charged ?? {}), ...(counted ? { freeRequest: true as const } : {}), ...(local ? { localRequest: true as const } : {}), free: true as const };
   };
   // A step (a model request, a decision, a paid tool call) refused for room while steps in flight hold some of it: judged
   // again by the same rule as if none of the steps that settle on their own were out (a hold-only step, one the booking
@@ -179,6 +191,9 @@ export function runCap(options: RunCapOptions): RunCap {
     const capUsd = options.capUsd();
     if (alone.forGood !== false || !alone.figures || capUsd === undefined) return alone;
     const figures = { ...alone.figures, heldUsd: refused.figures.heldUsd ?? 0 };
+    // Refused under the run's allowances: in their words, which say what its provider's allowance and the pool leave it
+    // once the steps still running settle.
+    if (figures.allowance) return { ...alone, figures };
     return { ...alone, refuse: aloneRefusal(capUsd, figures), figures };
   };
   const before = runBooking(options.sessions, options.judged ? async (request) => {
@@ -186,7 +201,7 @@ export function runCap(options: RunCapOptions): RunCap {
     // An observer sees each verdict the run goes by: a refusal that waits is asked again, its verdict told then.
     if (!(answer && "refuse" in answer && answer.waits)) options.judged!(request, answer);
     return answer;
-  } : judge, { ...(options.parked ? { parked: options.parked } : {}), ...(options.waitStallMs === undefined ? {} : { stallMs: options.waitStallMs }), ...(options.stopped ? { stopped: options.stopped } : {}) });
+  } : judge, { ...(options.parked ? { parked: options.parked } : {}), ...(options.waitStallMs === undefined ? {} : { stallMs: options.waitStallMs }), ...(options.stopped ? { stopped: options.stopped } : {}), ...(options.allowances ? { charges } : {}) });
 
   const forget = (key: string) => void deciding.delete(key);
   return {

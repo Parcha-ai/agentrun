@@ -1,8 +1,10 @@
 // A run's budgets: how its cap (`max_cost_usd`) is split between computer and browser time (`time_usd`), everything else
 // (`other_usd`), and what each provider's own allowance pays (`allowances`, one per provider). A run body, a trigger's
 // target and a raise (PATCH /runs/{run_id}) carry them as `limits`; the run's launch keeps them beside its cap
-// (run-launch.ts), and its reads show them as given. This server keeps and reports them, and enforces only the cap they
-// add up to (capabilities `budgets.limits` false says so).
+// (run-launch.ts), and its reads show them as given. This server enforces the cap and each allowance: a charge draws the
+// allowance of the provider that charges it first, then the run's pool (the cap minus every allowance, `time_usd` plus
+// `other_usd`), and one provider's allowance never pays another's. The pool's split between time and other is not
+// enforced (capabilities `budgets.allowances` true, `budgets.limits` false).
 import type { InputIssue } from "./errors.js";
 import { CAP_TOLERANCE, money } from "./cap.js";
 import { isObject, type Json } from "./validate.js";
@@ -172,6 +174,20 @@ export function limitsNowOf(launched: RunLimits | undefined, commands: readonly 
 export function limitsAfterRaisesOf(launched: RunLimits, commands: readonly RaiseRow[]): RunLimits {
   return newestRaised(launched, commands, false)!;
 }
+
+/** A launch's allowances as the run's cap reads them (the kernel runCap's `allowances`), spread into its config: none for
+ *  a run launched without any, whose cap is then the cap alone. A raise's are the adapter loop's (raisedAllowancesOf). */
+export const launchAllowancesOf = (launch: { readonly limits?: RunLimits }): { allowances?: () => readonly Allowance[] } => {
+  const allowances = launch.limits?.allowances;
+  return allowances?.length ? { allowances: () => allowances } : {};
+};
+
+/** The allowances a raise row's body carries (its `limits`, limitsBody), when it names any: what a raise entry keeps
+ *  (RaiseData.allowances), so the run's cap draws them at their new figures. */
+export const raisedAllowancesOf = (body: unknown): readonly Allowance[] | undefined => {
+  const allowances = runLimitsOf((body as { limits?: unknown } | null)?.limits)?.allowances;
+  return allowances?.length ? allowances.map((one) => ({ provider: one.provider, usd: one.usd })) : undefined;
+};
 
 /** A command row as the raise reads read it. */
 type RaiseRow = { readonly kind: string; readonly body: unknown; readonly takenAt: number | null; readonly refused?: string | null };

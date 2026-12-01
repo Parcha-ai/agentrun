@@ -1568,7 +1568,7 @@ const RUN_LIMITS = {
     ...RUN_LIMITS_FIGURES,
     allowances: { type: "array", items: RUN_LIMITS_ALLOWANCE, description: "What each provider's own allowance pays: each provider at most once (422 `duplicate` at its `provider`). Absent: none. Always sent on a read, `[]` for none." },
   },
-  description: "The run's budgets: its cap split into `time_usd`, `other_usd` and each provider's allowance, which add up to `max_cost_usd` within 1e-9 (422 `invalid` at `limits` otherwise); with no `max_cost_usd`, the cap is their sum, and $0 in all is 422. Kept with the run and shown on its `cost.limits`. This server enforces only the cap they add up to: `capabilities.budgets.limits` is false while it does, and turns true once it enforces each budget.",
+  description: "The run's budgets: its cap split into `time_usd`, `other_usd` and each provider's allowance, which add up to `max_cost_usd` within 1e-9 (422 `invalid` at `limits` otherwise); with no `max_cost_usd`, the cap is their sum, and $0 in all is 422. Kept with the run and shown on its `cost.limits`. This server enforces the cap and each provider's allowance: a charge draws its own provider's allowance first, then the pool (`time_usd` plus `other_usd`), and one provider's allowance never pays another's (`capabilities.budgets.allowances` true). The pool's split between `time_usd` and `other_usd` is not enforced: `capabilities.budgets.limits` is false while it is not, and turns true once it is.",
   "x-agentrun-serve": "budgets/1",
 };
 const START_RUN = closedWith(
@@ -4367,7 +4367,7 @@ const FIELD_EXTENSIONS: Record<string, Record<string, Json>> = {
   Cost: {
     ...SO_FAR,
     ...CREDIT_FIELDS,
-    limits: { ...RUN_LIMITS, description: "The budgets `cap_usd` is split into, as the run's start named them and its newest raise its runner took left them (`allowances` always sent, `[]` for none). Absent on a run started without them. What each has used is not said here: this server enforces only `cap_usd` (`capabilities.budgets.limits` false)." },
+    limits: { ...RUN_LIMITS, description: "The budgets `cap_usd` is split into, as the run's start named them and its newest raise its runner took left them (`allowances` always sent, `[]` for none). Absent on a run started without them. What each has used is not said here: this server enforces `cap_usd` and each allowance (`capabilities.budgets.allowances` true), not the split between `time_usd` and `other_usd` (`capabilities.budgets.limits` false)." },
     // costunknown/1: why an ended run's cost is unknown when no charge it counts says so.
     unknown: { type: "string", enum: ["booking_unread"], description: "Set only on a run that has ended, beside a null `usd` that neither `unpriced` nor `upper_bound` explains: why its cost is unknown. `booking_unread`: its end could not read the run's booking within its bound and stored the cost unknown, and this read found no booked request to read it from. A reader that bills holds the run, as on any null. Absent whenever the booking reads: an end that stored its cost unknown while the booking is priced reads the booking's figure (and `unpriced` with `so_far_usd` beside a null for a charge of no known cost).", "x-agentrun-serve": "costunknown/1" },
     // costbasis/1: a run's tokens beside its cost.
@@ -4803,8 +4803,11 @@ const FIELD_EXTENSIONS: Record<string, Record<string, Json>> = {
   },
   Capabilities: {
     budgets: {
-      type: "object", additionalProperties: false, required: ["limits"],
-      properties: { limits: { type: "boolean", description: "Whether this server enforces each of a run's budgets (`limits` on a run create, a trigger's target and PATCH /runs/{run_id}). False: it takes, keeps, shows and raises them, and enforces only the cap they add up to, so a caller that needs each budget held sends none." } },
+      type: "object", additionalProperties: false, required: ["limits", "allowances"],
+      properties: {
+        limits: { type: "boolean", description: "Whether this server enforces each of a run's budgets (`limits` on a run create, a trigger's target and PATCH /runs/{run_id}). False: it takes, keeps, shows and raises them, and enforces the cap they add up to and each provider's allowance (`allowances`), but not the split of the rest between `time_usd` and `other_usd`, so a caller that needs that split held sends none." },
+        allowances: { type: "boolean", description: "Whether this server enforces each provider's allowance. True: a charge draws the allowance of the provider that charges it first, then the run's pool (the cap minus every allowance); spend over an allowance spills into the pool, a provider with no allowance draws the pool only, and one provider's allowance never pays another's. A model request or paid call that neither covers is refused before it is sent (`spend_cap_reached`), and computer or browser time that neither covers winds the run down, as the cap does." },
+      },
       description: "What this server does with a run's budgets.",
       "x-agentrun-serve": "budgets/1",
     },

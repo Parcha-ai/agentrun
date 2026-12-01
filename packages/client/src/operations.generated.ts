@@ -1232,6 +1232,7 @@ export type Capabilities = {
   limits: Limits;
   budgets: {
     limits: boolean;
+    allowances: boolean;
   };
   learning_model: {
     location: "server" | "native";
