@@ -108,6 +108,11 @@ export interface Held {
   verifySignIn(kept: RunSignIn, at: number): Promise<boolean>;
   /** The claim's MCP (mcp-run.ts mcpForClaim); none when its revision grants no MCP tool. */
   mcp(ask: HeldMcpAsk): Promise<HeldMcp | undefined>;
+  /** One call of the claim's monid endpoint `name` (its catalog name, `monid:<provider>/<endpoint>`) with `input`, made by
+   *  the runner on the monid key it holds (monid-run.ts monidCaller), which no run's process is handed: a paid step on the
+   *  run's one ledger, which the call carries. Only an endpoint of the pin the runner reads from the claim's revision is
+   *  sent; any other name is refused unsent. monid's answer, as data, cut by the runner's redactor. */
+  monidCall(name: string, input: unknown, context: { readonly signal?: AbortSignal; readonly callId?: string }): Promise<unknown>;
   /** The GitHub App's access for the run's pull-request checkout (pr-checkout.ts): none unless its revision checks one
    *  out and its launch's payload names the pull request. Its mint makes a token of that repository alone, contents
    *  read, whatever the process names; its MCP mints on the runner (mcp). */
