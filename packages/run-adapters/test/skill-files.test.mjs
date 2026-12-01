@@ -107,16 +107,27 @@ test("skillProblems, the check every adapter runs on a host's skills: a plain na
   assert.match(wrong({ name: 'a', files: { 'SKILL.md': md('a'), 'big.md': 'x'.repeat(1024 * 1024) } }), /more than 1048576/);
 });
 
-test("skillProblems refuses two paths a case-insensitive filesystem (macOS, Windows) takes for one file, in either order: the later write would replace the earlier, a SKILL.md with another file's text", async () => {
-  const { skillProblems } = await import('@parcha/agentrun-kernel');
-  const md = '---\nname: a\ndescription: d\n---\nbody\n';
-  const wrong = (files) => skillProblems([{ name: 'a', files }]).join('; ');
-  for (const other of ['skill.md', 'Skill.md', 'SKILL.MD']) {
-    assert.match(wrong({ 'SKILL.md': md, [other]: 'raw' }), new RegExp(`"SKILL\\.md" and "${other.replace('.', '\\.')}" differ only in case`), `SKILL.md, then ${other}`);
-    assert.match(wrong({ [other]: 'raw', 'SKILL.md': md }), new RegExp(`"${other.replace('.', '\\.')}" and "SKILL\\.md" differ only in case`), `${other}, then SKILL.md`);
-  }
-  assert.match(wrong({ 'SKILL.md': md, 'reference/Notes.md': 'x', 'Reference/notes.md': 'y' }), /"reference\/Notes\.md" and "Reference\/notes\.md" differ only in case/, 'any two paths, not only SKILL.md');
-  assert.match(wrong({ 'SKILL.md': md, Reference: 'x', 'reference/sources.md': 'y' }), /Reference is both a file and a folder/, 'a file and a folder that differ only in case');
-  assert.deepEqual(skillProblems([{ name: 'a', files: { 'SKILL.md': md } }]), [], 'SKILL.md alone is taken');
-  assert.deepEqual(skillProblems([{ name: 'a', files: { 'SKILL.md': md, 'sub/skill.md': 'x', 'Reference/a.md': 'x', 'reference/b.md': 'y' } }]), [], 'a nested skill.md, and folders that differ only in case holding different files, are taken');
+// A case-insensitive filesystem (macOS, Windows) takes two paths that differ only in case for one file: the later write
+// replaces the earlier, so a skill's SKILL.md could be served with another file's text.
+const casefoldMd = '---\nname: a\ndescription: d\n---\nbody\n';
+const casefoldProblems = async (files) => (await import('@parcha/agentrun-kernel')).skillProblems([{ name: 'a', files }]).join('; ');
+const casefoldRefused = [
+  ['SKILL.md, then skill.md', { 'SKILL.md': casefoldMd, 'skill.md': 'raw' }, /"SKILL\.md" and "skill\.md" differ only in case/],
+  ['skill.md, then SKILL.md', { 'skill.md': 'raw', 'SKILL.md': casefoldMd }, /"skill\.md" and "SKILL\.md" differ only in case/],
+  ['SKILL.md, then Skill.md', { 'SKILL.md': casefoldMd, 'Skill.md': 'raw' }, /"SKILL\.md" and "Skill\.md" differ only in case/],
+  ['Skill.md, then SKILL.md', { 'Skill.md': 'raw', 'SKILL.md': casefoldMd }, /"Skill\.md" and "SKILL\.md" differ only in case/],
+  ['SKILL.md, then SKILL.MD', { 'SKILL.md': casefoldMd, 'SKILL.MD': 'raw' }, /"SKILL\.md" and "SKILL\.MD" differ only in case/],
+  ['SKILL.MD, then SKILL.md', { 'SKILL.MD': 'raw', 'SKILL.md': casefoldMd }, /"SKILL\.MD" and "SKILL\.md" differ only in case/],
+  ['any two paths, not only SKILL.md', { 'SKILL.md': casefoldMd, 'reference/Notes.md': 'x', 'Reference/notes.md': 'y' }, /"reference\/Notes\.md" and "Reference\/notes\.md" differ only in case/],
+  ['a file and a folder that differ only in case', { 'SKILL.md': casefoldMd, Reference: 'x', 'reference/sources.md': 'y' }, /Reference is both a file and a folder/],
+];
+for (const [why, files, problem] of casefoldRefused) {
+  test(`skillProblems refuses two paths that differ only in case: ${why}`, async () => {
+    assert.match(await casefoldProblems(files), problem);
+  });
+}
+
+test('skillProblems takes SKILL.md alone, a nested sub/skill.md, and folders that differ only in case holding different files', async () => {
+  assert.equal(await casefoldProblems({ 'SKILL.md': casefoldMd }), '');
+  assert.equal(await casefoldProblems({ 'SKILL.md': casefoldMd, 'sub/skill.md': 'x', 'Reference/a.md': 'x', 'reference/b.md': 'y' }), '');
 });
