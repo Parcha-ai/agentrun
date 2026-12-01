@@ -44,7 +44,7 @@
  * tool calls (`[{ "tool", "args" }]`), all at once as `Promise.allSettled`
  * does, each a nested call under an id of Codex's own (`exec-<uuid>`) whose
  * `DynamicToolCall` completion line is written as it answers, then the exec's
- * output (each call's outcome, as JSON), or an `{ "answer" }` entry's text in its place, as Codex
+ * output (under Codex's "Script completed" header, each call's outcome, as JSON), or an `{ "answer" }` entry's text in its place, as Codex
  * answers an exec itself when its code-mode host is off or could not be started. An answer that ends
  * `response.incomplete` is a stream error retried after a backoff, as
  * Codex 0.164's is ("Incomplete response returned, reason: ...").
@@ -318,13 +318,14 @@ async function modelTurn(turnId) {
 
 /** A code-mode `exec` of the model's: its line, then its script, a JSON list of host tool calls (`[{ tool, args }]`) made all
  *  at once (`Promise.allSettled`), each a nested call (`item/tool/call` under `exec-<uuid>`, no rollout line of its own until
- *  Codex writes its `DynamicToolCall` completion, once answered), then the exec's output: each call's outcome, in order, as
- *  JSON. A call the host never answers (it parked, and the session stopped) leaves the exec with no output. */
+ *  Codex writes its `DynamicToolCall` completion, once answered), then the exec's output: Codex's "Script completed" header,
+ *  then each call's outcome, in order, as JSON. A call the host never answers (it parked, and the session stopped) leaves the exec with no output. */
 async function runScript(turnId, exec) {
   write('response_item', { type: 'custom_tool_call', name: 'exec', input: exec.input ?? '', call_id: exec.call_id });
   let script = [];
   try {
-    script = JSON.parse(exec.input ?? '[]');
+    // A first-line pragma (`// @exec: {...}`) is Codex's, not the script's.
+    script = JSON.parse((exec.input ?? '[]').replace(/^\s*\/\/\s*@exec:[^\n]*\n/, ''));
   } catch {}
   // A `{ throw }` entry: the script throws once its calls are answered, and Codex's output says it failed, as its code mode does.
   const thrown = script.find((entry) => typeof entry?.throw === 'string')?.throw;
@@ -345,7 +346,8 @@ async function runScript(turnId, exec) {
   const output = JSON.stringify(outcomes.map((o) => (o.status === 'fulfilled' ? o.value : { ok: false, text: String(o.reason?.message ?? o.reason) })));
   if (answered !== undefined) write('response_item', { type: 'custom_tool_call_output', call_id: exec.call_id, output: answered });
   else if (thrown !== undefined) write('response_item', { type: 'custom_tool_call_output', call_id: exec.call_id, output: [{ type: 'input_text', text: `Script failed\nWall time 0.0 seconds\nScript error:\n${thrown}` }] });
-  else write('response_item', { type: 'custom_tool_call_output', call_id: exec.call_id, output });
+  // Under Codex's status header, as its code mode puts it before what the script printed.
+  else write('response_item', { type: 'custom_tool_call_output', call_id: exec.call_id, output: [{ type: 'input_text', text: 'Script completed\nWall time 0.0 seconds\nOutput:\n' }, { type: 'input_text', text: output }] });
 }
 
 async function say(turnId, text) {
