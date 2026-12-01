@@ -194,6 +194,14 @@ export function createLister(
       folders.set(agentId, read.get(agentId));
     }
     const written = listing ? await store.runs.putListing(id, mark, listing) : false;
+    // A held listing written over statuses that moved since this build read them (an approval that landed meanwhile) is
+    // relisted at once. A pass that saw the move first relisted only the listings already written held, so it missed this
+    // one, and kept the new fingerprint (FOLDERS_SETTING), so no later start would relist it either. A move after this
+    // read finds the listing written held, and the pass that sees it relists it.
+    if (written && listing && listing.flags & LISTING_HELD && statuses) {
+      const now = await statuses(agentId);
+      if (foldersOf(now) !== foldersOf(read.get(agentId) as ReadonlyMap<string, ItemStatus> | undefined)) await store.runs.relist({ flags: LISTING_HELD, agentId });
+    }
     return { listing, written };
   }
 

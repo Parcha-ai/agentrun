@@ -329,3 +329,44 @@ test("a pass budget of 0 still builds one listing each pass", { timeout: 120_000
   }
   assert.equal(timers.yields, 0, "one build a pass: no yield inside a pass");
 });
+
+test("a held listing whose agent's learning moves while it is built is left behind for the next build, never kept over the statuses it read: not by a pass, not after a restart", { timeout: 120_000 }, async (t) => {
+  const { store } = await storeOn(t);
+  await heldRuns(store, 1);
+  const sealKey = Buffer.alloc(32, 7);
+  let status = "pending";
+  const d = deps({ sealKey, statuses: async () => statusesAt(status) });
+  // A first start builds held-0, so the lister follows the agent's learning.
+  await start(t, store, d);
+  // A new run held for its owner's OK, built by a list. While the list's build writes it, the workflow is approved and a
+  // pass sees that first: it relists the agent's held listings (not this one, none written yet) and keeps the new
+  // fingerprint.
+  let lister;
+  let moved = false;
+  const runs = new Proxy(store.runs, { get: (target, key) => (key === "putListing" ? async (id, ...rest) => {
+    if (id === "held-new" && !moved) {
+      moved = true;
+      status = "active";
+      await lister.settled();
+    }
+    return target.putListing(id, ...rest);
+  } : typeof target[key] === "function" ? target[key].bind(target) : Reflect.get(target, key)) });
+  const racing = new Proxy(store, { get: (target, key) => (key === "runs" ? runs : typeof target[key] === "function" ? target[key].bind(target) : Reflect.get(target, key)) });
+  lister = createLister(racing, () => d, { idleMs: Infinity });
+  t.after(() => lister.stop());
+  await lister.settled();
+  // That pass follows the agent at "pending". The new run comes after it, so a list builds it first.
+  await store.runs.create({ id: "held-new", agentId: "agent-1", revisionId: "rev-1" }, { body: { input: { content: "File it." }, title: "t", place: { mode: "runner" } } });
+  const claim = await store.claim("held-new", "runner-a", { leaseMs: 60_000 });
+  const kept = { state: "merged", merged: "b".repeat(40), detail: "Waiting for your OK: workflow file-ticket.", workflows: [{ file: FLOW, name: "file-ticket", pending: true }] };
+  await store.runs.update(claim, { state: "ended" }, { also: [{ table: "learning_proposals", row: { turn: {}, proposal: kept } }] });
+  // The list's build reads "pending", and the approval lands as it writes.
+  const mark = await store.runs.listMark("held-new");
+  const built = await lister.build("held-new", mark, d);
+  assert.equal(built.written, true, "the list's build wrote the listing it read");
+  assert.equal((await store.runs.listings(["held-new"]))[0].behind, true, "and left it behind: it read statuses that moved before it was written");
+  await lister.settled();
+  await lister.stop();
+  assert.equal((await store.runs.listings(["held-new"]))[0].behind, false, "the next pass built it again");
+  assert.deepEqual(await start(t, store, d), { marked: 0, written: 0 }, "a restart finds every listing over the statuses it reads");
+});
