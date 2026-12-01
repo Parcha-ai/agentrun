@@ -13,7 +13,7 @@ import { aloneRefusal, overCapEnd, SPEND_CAP_REACHED } from "./words.js";
 import { freeCeilingEnd, freeRequest, limitedFree } from "./free.js";
 import { decisionAsk } from "./admit.js";
 import { CapRefused, DecisionPriceUnreadable } from "./errors.js";
-import { beforeRequestOf, capRequestOf, type PricedRequest, type RunBudgets } from "./port.js";
+import { beforeRequestOf, capRequestOf, type PricedRequest, budgetRoom, type RoomAsk, type RunBudgets } from "./port.js";
 import type { Admission, CapModel, DecisionCapRequest, ModelCapRequest, RefusalFigures, Settled } from "./types.js";
 
 /** A verdict of the run's rule, as a decision's admission reads it. */
@@ -111,6 +111,10 @@ export interface RunTools {
    *  holds (default: their sum), as ModelBooking.heldUsd takes it; a step that stays held (a hold-only or pending step)
    *  counts at its hold whatever `flying` says. */
   heldUsd(flying?: (holdsUsd: readonly number[]) => number): number;
+  /** The USD a step routed as `ask` (who charges for it, the tool it is) can still be held at under the run's cap, beside
+   *  what the run spent and holds now: an admit at that figure is admitted, past it refused. Undefined with no cap; NaN
+   *  when a figure it reads is unknown. None on a booking with no budgets to read (paidCalls with no room). */
+  room?(ask: RoomAsk): Promise<number | undefined>;
 }
 
 /** The session a run's paid tool calls book under. */
@@ -133,14 +137,15 @@ export function runCap(options: RunCapOptions): RunCap {
   // id (a CLI session's one model), which would mark an uncapped decision the plan's or a free model's: $0 to the run
   // whatever its provider charged, or a known $0 for one whose charge was lost.
   const pricing = { modelOf: (id: string, route?: string) => deciding.get(id) ?? (id.startsWith(DECISION_KEY) ? undefined : options.modelOf(id, route)) };
-  const rule = beforeRequestOf({
+  const ruleOptions = {
     capUsd: options.capUsd,
     ...pricing,
     ...(options.spentUsd ? { spentUsd: options.spentUsd } : {}),
     ...(options.heldUsd ? { heldUsd: options.heldUsd } : {}),
     ...(options.keepBackUsd ? { keepBackUsd: options.keepBackUsd } : {}),
     ...(options.budgets ? { budgets: options.budgets } : {}),
-  });
+  };
+  const rule = beforeRequestOf(ruleOptions);
   // A request on a free model (freeRequest), under a cap or none. The dollar cap cannot stop such requests, so a model
   // request of the run's own sessions past the run's limit of them (`freeRequests`) is refused for good, before the
   // dollar rule; one within it goes to the rule, and its admission says it counts (`freeRequest`, written on its
@@ -213,14 +218,15 @@ export function runCap(options: RunCapOptions): RunCap {
         heldUsd: steps.heldUsd,
       };
     },
-    tools: (writer, toolOptions = {}) => paidCalls(writer, before, toolOptions),
+    // A step's room, read from the same book and totals its admission is judged on (port.ts budgetRoom).
+    tools: (writer, toolOptions = {}) => paidCalls(writer, before, { ...toolOptions, room: (ask) => before.totals((totals) => budgetRoom(ruleOptions, totals, ask)) }),
   };
 }
 
 /** A run's paid tool calls booked on `writer` (its TOOL_SESSION) under `before`, the run's one rule (runCap's, or the
  *  adapter loop's runBooking over its spec's check): each held at its price before it is sent (main's paidCall, by the
  *  rule's tool judgement), flushed first when `flush` is given, and settled at what it charged. */
-export async function paidCalls(writer: SessionWriter, before: BeforeRequest, options: { flush?: () => Promise<void> } = {}): Promise<RunTools> {
+export async function paidCalls(writer: SessionWriter, before: BeforeRequest, options: { flush?: () => Promise<void>; room?: RunTools["room"] } = {}): Promise<RunTools> {
   const steps = await stepsOn(writer, before, options.flush, "paid call", () => {});
   // Each `ref` the run's paid steps have booked (on its records, or admitted on this claim): a ref names one booking, so a
   // second admit of it books nothing (`booked`) and opens no step.
@@ -245,6 +251,7 @@ export async function paidCalls(writer: SessionWriter, before: BeforeRequest, op
     settle: (id, usd, options) => steps.settle(id, options?.givenBack ? 0 : usd, options),
     spentUsd: steps.spentUsd,
     heldUsd: steps.heldUsd,
+    ...(options.room ? { room: options.room } : {}),
   };
 }
 

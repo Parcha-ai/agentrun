@@ -15,7 +15,8 @@
     "sprites",
     "instabox",
     "northflank",
-    "maritime"
+    "maritime",
+    "freestyle"
   ],
   "type": "module",
   "license": "Apache-2.0",
@@ -97,6 +98,10 @@
     "./instabox": {
       "types": "./dist/instabox.d.ts",
       "default": "./dist/instabox.js"
+    },
+    "./freestyle": {
+      "types": "./dist/freestyle.d.ts",
+      "default": "./dist/freestyle.js"
     },
     "./maritime": {
       "types": "./dist/maritime.d.ts",

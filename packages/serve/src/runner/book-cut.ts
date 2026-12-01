@@ -6,7 +6,7 @@ import type { Context } from "@earendil-works/chord/context";
 import { createModels } from "@earendil-works/pi-ai/models";
 import { createRegistry, Harness } from "@earendil-works/pi-durable";
 import { modelPortFor } from "@parcha/agentrun-kernel";
-import { DECISION_SESSION, TOOL_SESSION } from "@parcha/agentrun-kernel/kernel/cap";
+import { DECISION_SESSION, runCap, type RunTools, TOOL_SESSION } from "@parcha/agentrun-kernel/kernel/cap";
 import type { Journal } from "./loop-contract.js";
 import { journalSessions } from "./sessions.js";
 
@@ -33,6 +33,23 @@ export async function bookCutRequests(journal: Journal, context: Context, flush:
       const writer = await sessions.open(key);
       await (await modelPortFor(writer, { key })).bookCut();
     }
+    await flush();
+  } finally {
+    await harness.close(context).catch(() => undefined);
+  }
+}
+
+/** Runs `book` on the paid tools of the run whose claim holds `journal` (its TOOL_SESSION, the kernel's RunTools), with
+ *  no loop: what a run that ends with none still owes is booked on its records as a loop's paid step is (a parked run's
+ *  held keep: park-keep.ts keptAtEnd), its hold-only steps given back first (RunTools' bookCut). Under no cap: what it
+ *  books is owed or nothing, and the run is ending, so there is nothing left for a cap to judge. */
+export async function bookOnTools(journal: Journal, context: Context, flush: () => Promise<void>, book: (paid: Pick<RunTools, "admit" | "settle">) => Promise<unknown>): Promise<void> {
+  const harness = await Harness.open(unclosed(journal), { models: createModels(), registry: createRegistry(), onReport: () => {} }, context);
+  try {
+    const sessions = journalSessions(harness, context, { flush });
+    const cap = runCap({ sessions: { keys: () => sessions.keys(), read: (key) => sessions.read(key) }, capUsd: () => undefined, modelOf: () => undefined });
+    const tools = await cap.tools(await sessions.open(TOOL_SESSION), { flush });
+    await book({ admit: (request) => tools.admit(request), settle: (id, usd, options) => tools.settle(id, usd, options) });
     await flush();
   } finally {
     await harness.close(context).catch(() => undefined);

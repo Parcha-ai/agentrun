@@ -62,38 +62,6 @@ export const KEEP_WORDS = `${KEEP_MS / 60_000} minutes`;
  *  ended at a refusal of the cap's (paused there), or its learned workflow's call's approval. */
 export type ParkCause = "approval" | "answer" | "cap" | "refusal" | "workflow";
 
-/** The parks for money: the cap's and a paid call's refusal. One ends the run's computer, on every capped run, with
- *  limits or not: keeping it would spend past the budget the run just ran out of. */
-export const MONEY_PARKS: readonly ParkCause[] = ["cap", "refusal"];
-
-/** What a park did with the run's computer, written by parkKeepOf alone: `kept` for the resume (its keep held on the
- *  budgets its time draws on, its row and line landed); `ended-money`, a money park, so it goes; `ended-unheld`, the
- *  keep's hold was not held, so it goes; `nothing`, no computer to keep, or a keep whose row or line did not land (its
- *  hold given back), so it goes as at the run's end. Only `kept` keeps it. */
-export type ParkKeep = "kept" | "ended-money" | "ended-unheld" | "nothing";
-
-/** A park's steps for its computer: whether the pass has one to keep (`keeps`), the keep's hold on the run's ledger
- *  (compute-cost.ts ComputeMeter.keep: KEEP_MS of its time), and the keep itself (its row and the run's line saying it),
- *  true once both landed. */
-export type ParkKeepSteps = {
-  readonly keeps: boolean;
-  hold(): Promise<{ readonly held: true; drop(): Promise<void> } | { readonly held: false }>;
-  keep(): Promise<boolean>;
-};
-
-/** What a park for `cause` does with the run's computer (ParkKeep), its steps asked in order: nothing to keep asks none;
- *  a money park asks none and ends it; any other holds the keep first, and keeps only once that is held and the keep
- *  landed, giving the hold back when the keep did not. A step that throws is one that said no. */
-export async function parkKeepOf(cause: ParkCause, steps: ParkKeepSteps): Promise<ParkKeep> {
-  if (!steps.keeps) return "nothing";
-  if (MONEY_PARKS.includes(cause)) return "ended-money";
-  const hold = await steps.hold().catch(() => ({ held: false }) as const);
-  if (!hold.held) return "ended-unheld";
-  if (await steps.keep().catch(() => false)) return "kept";
-  await hold.drop().catch(() => undefined);
-  return "nothing";
-}
-
 /** The live view's end at a park: why it parked, and the time its computer is kept until (ms), on the parking process's
  *  own clock (the viewer counts down from it there), not the row's store-clock `until`. */
 export type ParkedEnd = { readonly parked: ParkCause; readonly until: number };
@@ -166,6 +134,10 @@ export type Kept = {
    *  again (pinnedOf): both or neither. Absent: any runner takes it back. */
   readonly runner?: string;
   readonly incarnation?: string;
+  /** The keep's time held on the run's ledger at its park (park-keep.ts keepFit): KEEP_MS at the computer's rate, in USD.
+   *  What the keep ran is booked by the run's next claim (bookKept). Absent: its time is booked by none (a run with no
+   *  cap, or a computer whose time is unpriced). */
+  readonly heldUsd?: number;
   /** The epoch of the claim taking it back (takeKept): that claim is reaching it, or could not write what came of that.
    *  No claim takes it, no park writes over it, and at its time it is ended as any row (endKept, sweepKept), so a
    *  take-back that never wrote its end (its process died, the store failed it) leaves the machine a row to end it. */
@@ -231,7 +203,7 @@ export type KeptSettings = Pick<Settings, "get" | "put" | "putIfAbsent" | "repla
 /** A row's value as a Kept, or undefined for anything else. */
 export function keptOf(value: unknown): Kept | undefined {
   if (!value || typeof value !== "object") return undefined;
-  const { provider, kind, id, name, epoch, until, folder, disk, runner, incarnation, taking, ending, ended } = value as Record<string, unknown>;
+  const { provider, kind, id, name, epoch, until, folder, disk, runner, incarnation, heldUsd, taking, ending, ended } = value as Record<string, unknown>;
   if (typeof provider !== "string" || (kind !== "desktop" && kind !== "phone" && kind !== "sandbox") || typeof id !== "string" || typeof name !== "string") return undefined;
   if (typeof epoch !== "number" || !Number.isSafeInteger(epoch) || typeof until !== "number" || !Number.isFinite(until)) return undefined;
   if (folder !== undefined && folder !== "bind" && folder !== "archil" && folder !== "sync") return undefined;
@@ -240,7 +212,8 @@ export function keptOf(value: unknown): Kept | undefined {
   if ((runner === undefined) !== (incarnation === undefined)) return undefined;
   if (runner !== undefined && (typeof runner !== "string" || typeof incarnation !== "string")) return undefined;
   if (taking !== undefined && (typeof taking !== "number" || !Number.isSafeInteger(taking))) return undefined;
-  const held = { ...(folder === undefined ? {} : { folder: folder as MountKind }), ...(typeof disk === "string" ? { disk } : {}), ...(typeof runner === "string" && typeof incarnation === "string" ? { runner, incarnation } : {}) };
+  if (heldUsd !== undefined && (typeof heldUsd !== "number" || !Number.isFinite(heldUsd) || heldUsd <= 0)) return undefined;
+  const held = { ...(folder === undefined ? {} : { folder: folder as MountKind }), ...(typeof disk === "string" ? { disk } : {}), ...(typeof runner === "string" && typeof incarnation === "string" ? { runner, incarnation } : {}), ...(typeof heldUsd === "number" ? { heldUsd } : {}) };
   if (ended === true) return { provider, kind, id, name, epoch, until, ...held, ended: true };
   if (ending === true) return { provider, kind, id, name, epoch, until, ...held, ending: true };
   return { provider, kind, id, name, epoch, until, ...held, ...(typeof taking === "number" ? { taking } : {}) };
@@ -253,6 +226,7 @@ const rowOf = (kept: Kept, state?: "ending" | "ended"): Kept => ({
   ...(kept.folder === undefined ? {} : { folder: kept.folder }),
   ...(kept.disk === undefined ? {} : { disk: kept.disk }),
   ...(kept.runner === undefined || kept.incarnation === undefined ? {} : { runner: kept.runner, incarnation: kept.incarnation }),
+  ...(kept.heldUsd === undefined ? {} : { heldUsd: kept.heldUsd }),
   ...(state === undefined && kept.taking !== undefined ? { taking: kept.taking } : {}),
   ...(state === "ending" ? { ending: true as const } : state === "ended" ? { ended: true as const } : {}),
 });

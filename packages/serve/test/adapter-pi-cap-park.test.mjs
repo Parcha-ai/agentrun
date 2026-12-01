@@ -39,24 +39,39 @@ test("with a cap in the spec, a refusal no raise could fix (the run's spend unkn
   assert.deepEqual(await rootEntries(store, "agentrun.budget"), [], "no budget entry");
 });
 
-test("a refusal's park ends the run's computer: a park for money keeps nothing, its spec's release told no park cause, and says nothing of keeping it", async (t) => {
+test("a refusal's park keeps nothing: a run out of money has no machine to keep, so its spec's release is told no park cause and its timeline says nothing of a keep", async (t) => {
   const script = [{ say: "never sent" }];
   const releases = [];
-  const asked = [];
   const KEPT = "The desktop is kept for 10 minutes while you decide.";
   const specOf = (sent) => {
     const base = piAdapterSpec({ script, tools: {}, hooks: quiet }, { fetch: scriptedOrigin(script, sent) });
     return async (claim, run) => {
       const spec = await base(claim, run);
-      return { ...spec, keptWords: () => KEPT, keepHold: async () => (asked.push("hold"), { held: true, drop: async () => {} }), keep: async () => (asked.push("keep"), true), release: async (how) => { releases.push(how); await spec.release?.(how); } };
+      return { ...spec, keptWords: () => KEPT, release: async (how) => { releases.push(how); await spec.release?.(how); } };
     };
   };
   const { row, store } = await capRun(t, { script, specOf, cap: specCap(CAP), runCap: ({ capUsd: () => CAP, modelOf: () => SONNET }) });
   assert.equal(row.state, "parked", JSON.stringify(row));
   assert.deepEqual(releases, [{}], "released with no park cause: the computer goes, as at the run's end");
-  assert.deepEqual(asked, [], "no keep held, no keep row written");
   const rows = timelineOf(await rootEntries(store), { settled: true });
   assert.equal(rows.some((r) => String(r.summary ?? "").includes(KEPT)), false, JSON.stringify(rows.map((r) => [r.kind, r.summary])));
+});
+
+test("a refusal's park whose spec decides the keep asks it with the park's cause, and keeps nothing on its answer", async (t) => {
+  const script = [{ say: "never sent" }];
+  const releases = [];
+  const asked = [];
+  const specOf = (sent) => {
+    const base = piAdapterSpec({ script, tools: {}, hooks: quiet }, { fetch: scriptedOrigin(script, sent) });
+    return async (claim, run) => {
+      const spec = await base(claim, run);
+      return { ...spec, keptWords: () => "The desktop is kept for 10 minutes while you decide.", keep: async (cause) => (asked.push(cause), "ended-money"), release: async (how) => { releases.push(how); await spec.release?.(how); } };
+    };
+  };
+  const { row } = await capRun(t, { script, specOf, cap: specCap(CAP), runCap: ({ capUsd: () => CAP, modelOf: () => SONNET }) });
+  assert.equal(row.state, "parked", JSON.stringify(row));
+  assert.deepEqual(asked, ["refusal"], "the keep decided for the park's cause");
+  assert.deepEqual(releases, [{}], "released with no park cause");
 });
 
 test("a park whose computer was turned off by then keeps nothing, and says nothing of keeping it: its kept words read undefined at the park", async (t) => {
@@ -75,4 +90,23 @@ test("a park whose computer was turned off by then keeps nothing, and says nothi
   assert.deepEqual(releases, [{}], "released with no park cause: the computer goes, as at the run's end");
   const rows = timelineOf(await rootEntries(store), { settled: true });
   assert.equal(rows.some((r) => String(r.summary ?? "").includes(KEPT)), false, JSON.stringify(rows.map((r) => [r.kind, r.summary])));
+});
+
+test("a refusal's park lets the tool hosts go before the computer: the browser's sessions are closed (its beforeRelease) at a money park as at the run's end, none kept", async (t) => {
+  const script = [{ say: "never sent" }];
+  const order = [];
+  const specOf = (sent) => {
+    const base = piAdapterSpec({ script, tools: {}, hooks: quiet }, { fetch: scriptedOrigin(script, sent) });
+    return async (claim, run) => {
+      const spec = await base(claim, run);
+      const lifecycle = spec.lifecycle ?? { onConversation: [], beforeResume: [], beforeRelease: [] };
+      return { ...spec,
+        lifecycle: { ...lifecycle, beforeRelease: [...lifecycle.beforeRelease, () => void order.push("browser let go")] },
+        keptWords: () => "The desktop is kept for 10 minutes while you decide.",
+        release: async (how) => { order.push(["release", how]); await spec.release?.(how); } };
+    };
+  };
+  const { row } = await capRun(t, { script, specOf, cap: specCap(CAP), runCap: ({ capUsd: () => CAP, modelOf: () => SONNET }) });
+  assert.equal(row.state, "parked", JSON.stringify(row));
+  assert.deepEqual(order, ["browser let go", ["release", {}]], "the tool hosts let go once, then the claim released with no park cause");
 });

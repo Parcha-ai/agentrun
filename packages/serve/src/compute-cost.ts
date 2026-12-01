@@ -17,36 +17,37 @@
 // outside the cap, as a tool call with no price does (TOOL_UNMETERED): nothing of it is held or booked, and its usage line
 // says `unpriced`.
 //
-// The cap (computeMeter): a priced computer's time is held on the run's one ledger, under the run's max_cost_usd (or,
-// with limits, on its provider's allowance and then the time budget), one stretch ahead, as browser time is. A claim's
-// first computer is made while the run's spec is built, before its cap can judge: its first stretch is held once the cap
-// can, so the run's first request is judged beside it, but only up to what the cap holds (a partial stretch, below),
-// and a cap with no room pauses the run there. A computer made once the cap judges (a lost sandbox's new one) has one
-// whole stretch at what its create asks for held first (a refusal makes nothing, in the cap's words), and that hold is
-// its first stretch's. Each stretch it ran is then booked (owed: its provider is owed it, so the cap never refuses it)
-// and the next stretch held, a refusal of which pauses the run as a browser call's does. The last stretch is partial:
-// a cap that does not hold a whole stretch but holds a second of it holds what it has left (the kernel's `least`), and
-// the next booking is set at the moment that runs out, so the computer's time stops within one stretch's booking of
-// what the cap holds. A park that keeps the computer holds the keep's most first (keep), and a computer taken back
-// after its keep books the time it was kept from the keep's start (start's `keptMs`). Before the run's end or park is written (the spec's beforeRelease: settle),
+// The cap (computeMeter): a priced computer's time is held on the run's one ledger, under the run's max_cost_usd, one
+// stretch ahead, as browser time is. A claim's first computer is made while the run's spec is built, before its cap can
+// judge: its first stretch is held once the cap can (owed: it is made), so the run's first request is judged beside it,
+// and a cap with no room parks the run there. A computer made once the cap judges (a lost sandbox's new one) has one
+// stretch at what its create asks for held first (a refusal makes nothing, in the cap's words). Each stretch it ran is
+// then booked (owed: its provider is owed it, so the cap never refuses it) and the next stretch held, a refusal of which
+// pauses the run as a browser call's does. Before the run's end or park is written (the spec's beforeRelease: settle),
 // what it ran since is booked and its hold let go, so the end's cost holds it; the moments between that and its delete
-// are no claim's. A computer let go while the run's spec is still built has its time booked once the cap can judge,
+// are no claim's. Every stretch held is cut to the room the budget its time draws on has left (the ledger's room, by its
+// provider and the compute tool; none: no cap, a whole stretch): a cut stretch's next tick comes where it ends, so a
+// computer runs at most one tick past its budget. A made computer's first stretch is owed only up to that room, and a
+// computer whose budget has not one billable second of room is never made (its hold before the create is refused).
+// A computer let go while the run's spec is still built has its time booked once the cap can judge,
 // never waited for there (the build may be what lets it go); a spec that never gets built books none, said on the log.
 // Time no claim holds (a computer kept
 // past its claim for a follow-up, one deleted after its run ended, one whose delete failed) is booked by none: it is on the
 // usage read (`unheld_quantity`) and in no cap.
 import { PROVIDERS } from "@parcha/agentrun-computer";
 import type { Refusal } from "@parcha/agentrun-kernel";
+import type { RunTools } from "@parcha/agentrun-kernel/kernel/cap";
 import { type PaidBooking, paidStep } from "./paid-calls.js";
 import { logLine } from "./print.js";
 
 /** Each computer step that is owed, by name: booked and held past the cap's rule (kernel/cap port.ts), for money its
  *  provider is owed once the computer is made. The one place this file sets owed (owed-pin.test.mjs pins the list and
- *  each name's one use). Every hold is the cap's to judge: the one before a create, a made computer's first stretch (held
- *  only up to what its budgets hold), each next stretch and a keep. */
+ *  each name's one use). A computer not yet made is never held owed: the hold before its create is the cap's to refuse. */
 const OWED = {
   /** The time it ran, booked each stretch and at its settle. */
   bookedTime: { owed: true },
+  /** The first stretch of a computer already made, up to the room its budget has left (never past it). */
+  madeFirstStretch: { owed: true },
 } as const;
 
 /** The resources computer time is priced by. */
@@ -121,6 +122,9 @@ export function pricedOf(provider: string, figures: ComputeFigures, env: NodeJS.
 
 /** How long a stretch is: what the claim holds ahead, and how often it books what ran. */
 export const COMPUTE_STRETCH_S = 300;
+/** The least a stretch holds, in seconds: providers bill a computer's time by the second, so a budget with room for less
+ *  than one second of it has no room for a computer. */
+export const COMPUTE_UNIT_S = 1;
 /** The tool a computer's time names on the run's ledger (GET /runs/{run_id}/usage reads its bookings as compute lines). */
 export const COMPUTE_TOOL = "compute";
 /** The tag of a booking of one resource: its resource, and a GPU's type. */
@@ -128,6 +132,25 @@ export const computeTag = (one: Pick<ResourceOf, "resource" | "gpuType">): strin
 
 /** Up to the millionth of a dollar, so the cap's words name a figure never below the hold. */
 const microUsd = (usd: number) => Math.ceil(Math.round(usd * 1e12) / 1e6) / 1e6;
+/** Down to the millionth of a dollar, so a stretch cut to a budget's room never holds past it. */
+const microUsdDown = (usd: number) => Math.floor(Math.round(usd * 1e12) / 1e6) / 1e6;
+
+/** The stretch held ahead of a computer, given what a second of it costs and the room its budget has left (undefined: the
+ *  run has no cap). `full`: a whole stretch fits. `partial`: only `seconds` fit, so its hold is cut there and its next
+ *  booking comes at that moment. `short`: not one billable second fits, so one is asked as any step is, never owed, and the
+ *  cap refuses it in its own words. */
+export type StretchAhead = { readonly fits: "full" | "partial" | "short"; readonly seconds: number; readonly usd: number };
+export function stretchAhead(usdPerSecond: number, room: number | undefined): StretchAhead {
+  const full = microUsd(usdPerSecond * COMPUTE_STRETCH_S);
+  if (room === undefined || full === 0 || full <= room) return { fits: "full", seconds: COMPUTE_STRETCH_S, usd: full };
+  const seconds = Math.floor(microUsdDown(Math.max(0, room)) / usdPerSecond);
+  if (!(seconds >= COMPUTE_UNIT_S)) return { fits: "short", seconds: COMPUTE_UNIT_S, usd: microUsd(usdPerSecond * COMPUTE_UNIT_S) };
+  return { fits: "partial", seconds, usd: microUsd(usdPerSecond * seconds) };
+}
+
+/** The ledger's room for a step (RunTools.room, as RunLedger.paid carries it): the USD the budgets it draws on can still
+ *  hold (NaN: unknown), undefined when the run has no cap. A ledger without it has no budget the meter can read, so every stretch is a whole one. */
+type Room = Pick<RunTools, "room">;
 
 /** The run's ledger as the meter books on it, the run's pause for a refusal of the next stretch, and whether its cap can
  *  judge a step now (`judges`, RunLedger.judges: false while the run's spec, whose cap it is, is still built). `judged`
@@ -135,16 +158,14 @@ const microUsd = (usd: number) => Math.ceil(Math.round(usd * 1e12) / 1e6) / 1e6;
  *  runner, whose meter can't ask `judges` across the channel at once (run-child-host.ts heldComputeLedger). */
 export type ComputeLedger = { readonly paid?: PaidBooking; readonly pause?: (refusal: Refusal) => Promise<void>; readonly judges?: () => boolean; readonly judged?: () => Promise<void> };
 
-/** A hold-only step on the ledger, given back by `drop` (answered once the ledger has it back). */
-type Hold = { drop(): Promise<void> };
+/** A hold-only step on the ledger: `usd` held for the next `seconds` of a computer's time, given back by `drop`
+ *  (answered once the ledger has it back). */
+type Hold = { readonly usd: number; readonly seconds: number; drop(): Promise<void> };
 
 /** A computer the claim refused to create: the cap had no room for its first stretch. Its words are the cap's. */
 export class ComputeRefused extends Error {
   readonly code = "spend_cap_reached";
 }
-
-/** A keep's hold (ComputeMeter.keep): held, with its give-back, or not held (refused, in the cap's words). */
-export type KeepHold = { readonly held: true; drop(): Promise<void> } | { readonly held: false; readonly refusal?: Refusal };
 
 export interface ComputeMeter {
   /** Before the claim creates a computer of `provider` asking for `figures`: one stretch of its priced resources held on
@@ -152,17 +173,8 @@ export interface ComputeMeter {
    *  the cap's words, and nothing should be made. The hold answered is the caller's to hand to `start` (or `drop`). */
   before(provider: string, figures: ComputeFigures): Promise<Hold | undefined>;
   /** The claim holds computer `providerId` of `provider` from now, with `figures` (its provider's where it said them):
-   *  its time is booked each stretch, the next one held. `ahead` (before's hold) is its first stretch's hold; without
-   *  one, the first stretch is held up to what the cap holds. `keptMs`: it was kept that long before (a park's keep, taken
-   *  back): its first booking starts that far back, so the time it was kept is booked as its own. */
-  start(provider: string, providerId: string, figures: ComputeFigures, ahead?: Hold, keptMs?: number): void;
-  /** The keep of computer `providerId` at a park, `ms` of its time at most, held on the run's ledger (hold-only, judged:
-   *  never past the cap) before it is kept; a computer with nothing priced, or no ledger, holds nothing and is held. The
-   *  hold stays over the park: the next claim gives it back as it books the time kept (start's `keptMs`). */
-  keep(provider: string, providerId: string, ms: number): Promise<KeepHold>;
-  /** Computer `providerId`'s keep that ran out before any claim took it back: its `ms` from `from` booked (owed: its
-   *  provider is owed it), with `figures`, named by that time so a second claim that finds it books nothing. */
-  bookKept(provider: string, providerId: string, figures: ComputeFigures, from: number, ms: number): Promise<void>;
+   *  its time is booked each stretch, the next one held; `ahead` (before's hold) is let go once the first is. */
+  start(provider: string, providerId: string, figures: ComputeFigures, ahead?: Hold): void;
   /** The claim lets the computer go (its delete answered ok, or its run's park kept it): the time since its last
    *  booking booked, its hold let go. Once; one the meter never started is nothing. */
   stop(provider: string, providerId: string): Promise<void>;
@@ -194,18 +206,16 @@ export function computeMeter(options: ComputeMeterOptions): ComputeMeter {
   const every = options.every ?? everyDefault;
   const log = options.log ?? ((line: string) => void process.stderr.write(`agentrun-serve runner: ${line}\n`));
   let seq = 0;
-  /** A hold of `usd` for `provider`'s time: admitted (refused in the cap's words, with its refusal). `least`: what a
-   *  second of it costs, so a cap that does not hold `usd` but holds that holds what it has left (`fitUsd`). */
-  const holdOf = async (provider: string, usd: number, basis: string, given: { readonly least?: { readonly usd: number; readonly basis: string }; readonly name?: string } = {}): Promise<{ hold: Hold; fitUsd?: number } | { refused: string; refusal?: Refusal }> => {
+  /** A hold of `ahead` for `provider`'s next stretch: admitted (refused in the cap's words, with its refusal); `owed`,
+   *  time its provider is already owed (a computer already made), never refused. */
+  const holdOf = async (provider: string, ahead: StretchAhead, basis: string, given: { readonly owed?: true } = {}): Promise<{ hold: Hold } | { refused: string; refusal?: Refusal }> => {
     const paid = ledger.paid;
+    const { usd, seconds } = ahead;
     // Nothing to hold: no ledger, or a stretch of resources whose operator set them at $0.
-    if (!paid || usd === 0) return { hold: { drop: async () => {} } };
+    if (!paid || usd === 0) return { hold: { usd, seconds, drop: async () => {} } };
     const id = `compute:${provider}#hold-${(seq += 1)}`;
-    let fitUsd: number | undefined;
     try {
-      const admitted = await paid.admit({ id, name: given.name ?? `${provider}'s computer time`, holdUsd: usd, basis, chargedBy: provider, tool: COMPUTE_TOOL, hold: true, ...(given.least && given.least.usd < usd ? { least: given.least } : {}) });
-      const fit = (admitted as { fitUsd?: unknown } | undefined)?.fitUsd;
-      if (typeof fit === "number" && Number.isFinite(fit) && fit < usd) fitUsd = fit;
+      await paid.admit({ id, name: `${provider}'s computer time`, holdUsd: usd, basis, chargedBy: provider, tool: COMPUTE_TOOL, hold: true, ...(given.owed ? { owed: true as const } : {}) });
     } catch (error) {
       const capped = (error as { code?: unknown })?.code === "spend_cap_reached";
       const given = error as { forGood?: boolean; figures?: Refusal["figures"] };
@@ -213,58 +223,28 @@ export function computeMeter(options: ComputeMeterOptions): ComputeMeter {
       return { refused, ...(capped ? { refusal: { refuse: refused, code: "spend_cap_reached", forGood: given.forGood ?? true, ...(given.figures ? { figures: given.figures } : {}) } } : {}) };
     }
     let dropped: Promise<void> | undefined;
-    return { hold: { drop: () => (dropped ??= paid.settle(id, 0, { givenBack: true }).then(() => undefined, () => undefined)) }, ...(fitUsd === undefined ? {} : { fitUsd }) };
+    return { hold: { usd, seconds, drop: () => (dropped ??= paid.settle(id, 0, { givenBack: true }).then(() => undefined, () => undefined)) } };
+  };
+  /** The stretch ahead of `priced` of `provider`, within the room its budget has left; `mine`, a hold of this computer's
+   *  own the ledger still counts, is room it may take again. */
+  const aheadOf = async (provider: string, priced: readonly Priced[], mine = 0): Promise<StretchAhead> => {
+    const paid = ledger.paid as (PaidBooking & Room) | undefined;
+    // An ask that fails is no room (a stretch the cap's to refuse); an unknown one (NaN) is no room either (stretchAhead).
+    const room = paid?.room ? await Promise.resolve().then(() => paid.room!({ chargedBy: provider, tool: COMPUTE_TOOL })).catch(() => 0) : undefined;
+    return stretchAhead(priced.reduce((sum, one) => sum + one.usdPerSecond, 0), room === undefined ? undefined : room + mine);
   };
   /** Whether the run's cap can judge a step now: false while the run's spec, whose cap it is, is built. */
   const judging = () => ledger.judges?.() !== false;
-  const perSecond = (priced: readonly Priced[]) => priced.reduce((sum, one) => sum + one.usdPerSecond, 0);
-  const stretchUsd = (priced: readonly Priced[]) => microUsd(perSecond(priced) * COMPUTE_STRETCH_S);
-  /** A stretch's least: one second of its time. */
-  const leastOf = (provider: string, priced: readonly Priced[]) => ({ usd: microUsd(perSecond(priced)), basis: `${provider}'s computer time for one second` });
-  /** How long a stretch held at `fitUsd` (all its cap had left) lasts, in whole ms (past a float's tail): at least a
-   *  second; a whole stretch held lasts a whole stretch. */
-  const stretchMs = (priced: readonly Priced[], fitUsd: number | undefined) =>
-    fitUsd === undefined ? COMPUTE_STRETCH_S * 1000 : Math.min(COMPUTE_STRETCH_S * 1000, Math.max(1000, Math.floor((fitUsd / perSecond(priced)) * 1000 + 1e-6)));
-  const basisOf = (provider: string, priced: readonly Priced[]) =>
-    `${provider}'s computer time for its next ${COMPUTE_STRETCH_S} s: ${priced.map((one) => `${one.perSecond} ${COMPUTE_UNITS[one.resource].replace("_second", "")}${one.gpuType ? ` ${one.gpuType}` : ""} at $${one.rate} a ${COMPUTE_UNITS[one.resource].replace(/^[a-z]+_/, "")}`).join(", ")}`;
+  const stretchUsd = (priced: readonly Priced[]) => microUsd(priced.reduce((sum, one) => sum + one.usdPerSecond, 0) * COMPUTE_STRETCH_S);
+  const basisOf = (provider: string, priced: readonly Priced[], seconds: number) =>
+    `${provider}'s computer time for its next ${seconds} s: ${priced.map((one) => `${one.perSecond} ${COMPUTE_UNITS[one.resource].replace("_second", "")}${one.gpuType ? ` ${one.gpuType}` : ""} at $${one.rate} a ${COMPUTE_UNITS[one.resource].replace(/^[a-z]+_/, "")}`).join(", ")}`;
 
   /** A computer the claim holds: its priced resources, where its next booking starts (`from`), its hold for the next
-   *  stretch, its timer, the tick under way (`ticking`), whether a refusal paused the run, and its stop once asked. */
-  type Held = { provider: string; providerId: string; priced: Priced[]; from: number; hold: Hold | undefined; cancel: () => void; period: number; ticking: Promise<void>; paused: boolean; stopped?: Promise<void> };
+   *  stretch, its ticks (every `everyMs`, and their cancel), the tick under way (`ticking`), whether a refusal paused the run, and its stop once
+   *  asked. */
+  type Held = { provider: string; providerId: string; priced: Priced[]; from: number; hold: Hold | undefined; everyMs: number; cancel: () => void; ticking: Promise<void>; paused: boolean; stopped?: Promise<void> };
   const held = new Map<string, Held>();
   const key = (provider: string, providerId: string) => `${provider}\u0000${providerId}`;
-  /** Each computer's priced resources, kept past its stop: a park's keep is held after the claim's settle let it go. */
-  const pricedBy = new Map<string, Priced[]>();
-  /** `one`'s next booking `ms` from now, and every `ms` after: its timer set again only when that changes. */
-  const arm = (one: Held, ms: number): void => {
-    if (one.stopped || one.period === ms) return;
-    one.cancel();
-    one.period = ms;
-    const cancel = every(() => {
-      one.ticking = one.ticking.then(() => (one.stopped ? undefined : tick(one))).catch(() => undefined);
-    }, ms);
-    one.cancel = () => {
-      cancel();
-      one.cancel = () => {};
-    };
-  };
-  /** The next stretch's hold, as the cap holds it (a partial one when that is all it has), or its refusal: the run
-   *  paused at it once, until a hold is taken again. */
-  const holdNext = async (one: Held): Promise<void> => {
-    const next = await holdOf(one.provider, stretchUsd(one.priced), basisOf(one.provider, one.priced), { least: leastOf(one.provider, one.priced) });
-    if ("hold" in next) {
-      if (one.stopped) await next.hold.drop();
-      else one.hold = next.hold;
-      // Held again (the run's cap was raised, or room came back): a later refusal pauses the run again.
-      one.paused = false;
-      arm(one, stretchMs(one.priced, next.fitUsd));
-      return;
-    }
-    if (!one.paused && next.refusal && ledger.pause) {
-      one.paused = true;
-      await ledger.pause(next.refusal).catch(() => undefined);
-    }
-  };
 
   /** The time `one` ran since its last booking, up to `to`, booked on the ledger: one owed step per priced resource, each
    *  named by its computer, resource and time (ref), so it is booked once; then its interval's booked time, once every
@@ -290,7 +270,37 @@ export function computeMeter(options: ComputeMeterOptions): ComputeMeter {
     await options.booked?.(one.provider, one.providerId, ms).catch(() => undefined);
   };
 
-  /** Each stretch: what ran booked, the next stretch held (a refusal pauses the run, once until a hold is taken again). */
+  /** `one`'s ticks, every `ms` from now (in place of the ones before). */
+  const tickEvery = (one: Held, ms: number): void => {
+    one.cancel();
+    if (one.stopped) return;
+    const cancel = every(() => {
+      one.ticking = one.ticking.then(() => (one.stopped ? undefined : tick(one))).catch(() => undefined);
+    }, ms);
+    one.everyMs = ms;
+    one.cancel = () => {
+      cancel();
+      one.cancel = () => {};
+    };
+  };
+  /** Its next tick where the stretch its hold covers ends, from its last booking: a cut stretch's comes early (one already
+   *  past, within a billable second). A whole stretch's, or none held (refused), is the next of its ticks every stretch,
+   *  set again only after a cut one. */
+  const tickAtHoldEnd = (one: Held): void => {
+    const seconds = one.hold?.seconds ?? COMPUTE_STRETCH_S;
+    if (seconds < COMPUTE_STRETCH_S) tickEvery(one, Math.max(COMPUTE_UNIT_S * 1000, one.from + seconds * 1000 - now()));
+    else if (one.everyMs !== COMPUTE_STRETCH_S * 1000) tickEvery(one, COMPUTE_STRETCH_S * 1000);
+  };
+
+  /** A stretch the cap refused pauses the run, once until a hold is taken again. */
+  const pauseFor = async (one: Held, refused: { refusal?: Refusal }): Promise<void> => {
+    if (one.paused || !refused.refusal || !ledger.pause) return;
+    one.paused = true;
+    await ledger.pause(refused.refusal).catch(() => undefined);
+  };
+
+  /** Each stretch: what ran booked, the next stretch held within its budget's room (a partial one ticks again where it
+   *  ends; a refusal pauses the run). */
   const tick = async (one: Held): Promise<void> => {
     // A stretch that passes while the run's spec is still built (a long image build) waits for the next: what ran is
     // booked from where it was then.
@@ -302,7 +312,43 @@ export function computeMeter(options: ComputeMeterOptions): ComputeMeter {
     const last = one.hold;
     one.hold = undefined;
     await last?.drop();
-    await holdNext(one);
+    const ahead = await aheadOf(one.provider, one.priced);
+    const next = await holdOf(one.provider, ahead, basisOf(one.provider, one.priced, ahead.seconds));
+    if ("hold" in next) {
+      if (one.stopped) await next.hold.drop();
+      else one.hold = next.hold;
+      // Held again (the run's cap was raised, or room came back): a later refusal pauses the run again.
+      one.paused = false;
+      tickAtHoldEnd(one);
+      return;
+    }
+    await pauseFor(one, next);
+    tickAtHoldEnd(one);
+  };
+
+  /** A made computer's first stretch: held owed within its budget's room, as `ahead` says (one with no room is asked as
+   *  any step, so the cap refuses it in its words). */
+  const holdMade = (one: Held, ahead: StretchAhead) => holdOf(one.provider, ahead, basisOf(one.provider, one.priced, ahead.seconds), ahead.fits === "short" ? {} : OWED.madeFirstStretch);
+
+  /** Once the first stretch of `one` is answered and the hold before its create let go: a refusal pauses the run; a
+   *  hold asked before the cap could judge (a whole stretch) is cut to its budget's room once it can, the cut one held
+   *  before the whole one is let go; and its next tick set where the stretch it holds ends. */
+  const firstLanded = async (one: Held, answer: Awaited<ReturnType<typeof holdOf>>): Promise<void> => {
+    if (one.stopped) return;
+    if (!("hold" in answer)) return pauseFor(one, answer);
+    const whole = one.hold;
+    if (whole && judging()) {
+      const fit = await aheadOf(one.provider, one.priced, whole.usd);
+      if (fit.usd < whole.usd) {
+        const cut = await holdMade(one, fit);
+        if ("hold" in cut) {
+          if (one.stopped) await cut.hold.drop();
+          else one.hold = cut.hold;
+          await whole.drop();
+        } else await pauseFor(one, cut);
+      }
+    }
+    tickAtHoldEnd(one);
   };
 
   const stop = (provider: string, providerId: string): Promise<void> => {
@@ -330,14 +376,15 @@ export function computeMeter(options: ComputeMeterOptions): ComputeMeter {
       // A cap that can't judge yet (the claim's first computer, made while the run's spec is built) holds nothing ahead:
       // the computer's first stretch is held, owed, once it can (start), before the run's first request is judged.
       if (!ledger.paid || usd === 0 || ledger.judges?.() === false) return undefined;
-      const held = await holdOf(provider, usd, basisOf(provider, priced));
+      // Within its budget's room: a stretch cut to it, or, with no billable second of room, a refusal, and no computer.
+      const ahead = await aheadOf(provider, priced);
+      const held = await holdOf(provider, ahead, basisOf(provider, priced, ahead.seconds));
       if ("refused" in held) throw new ComputeRefused(held.refused);
       return held.hold;
     },
-    start(provider, providerId, figures, ahead, keptMs) {
+    start(provider, providerId, figures, ahead) {
       const priced = pricedOf(provider, figures, env);
       const k = key(provider, providerId);
-      if (priced.length > 0) pricedBy.set(k, priced);
       // A computer with nothing priced is held and booked by nothing (its time unpriced), as is a provider that bills
       // nothing. One whose resources the operator priced at $0 is booked at $0 each stretch, so its usage read says $0
       // (never `unpriced`): nothing of it is held.
@@ -345,35 +392,25 @@ export function computeMeter(options: ComputeMeterOptions): ComputeMeter {
         void ahead?.drop();
         return;
       }
-      const one: Held = { provider, providerId, priced, from: now() - Math.max(0, keptMs ?? 0), hold: undefined, cancel: () => {}, period: 0, ticking: Promise.resolve(), paused: false };
+      const one: Held = { provider, providerId, priced, from: now(), hold: undefined, everyMs: 0, cancel: () => {}, ticking: Promise.resolve(), paused: false };
       held.set(k, one);
-      arm(one, COMPUTE_STRETCH_S * 1000);
-      // The hold taken before its create (a whole stretch the cap judged) is its first stretch's.
-      if (ahead) {
-        one.hold = ahead;
-        return;
-      }
-      // Made before the cap could judge: its first stretch held up to what the cap holds (judged, never owed: what the
-      // cap does not hold pauses the run). The stretch's ticks wait for it, so a tick never drops a hold this has not set
-      // yet. Made while the run's spec is built, the hold waits for the spec's cap: then nothing waits on it (a stop
-      // while the spec fails would wait forever), and the hold, once the cap can judge, is let go at once if the
-      // computer was stopped.
-      const first = holdNext(one);
-      if (judging()) one.ticking = first;
-      else void first.catch(() => undefined);
-    },
-    async keep(provider, providerId, ms) {
-      const priced = pricedBy.get(key(provider, providerId));
-      if (!priced || unmetered(provider)) return { held: true, drop: async () => {} };
-      const seconds = Math.max(0, ms) / 1000;
-      const kept = await holdOf(provider, microUsd(perSecond(priced) * seconds), `${provider}'s computer time while it is kept: at most ${seconds} s`, { name: `${provider}'s computer kept` });
-      if ("hold" in kept) return { held: true, drop: () => kept.hold.drop() };
-      return { held: false, ...(kept.refusal ? { refusal: kept.refusal } : {}) };
-    },
-    async bookKept(provider, providerId, figures, from, ms) {
-      const priced = pricedOf(provider, figures, env);
-      if (priced.length === 0 || unmetered(provider)) return;
-      await book({ provider, providerId, priced, from, hold: undefined, cancel: () => {}, period: 0, ticking: Promise.resolve(), paused: false }, from + ms);
+      tickEvery(one, COMPUTE_STRETCH_S * 1000);
+      // Its first stretch held at what it was made with, within its budget's room (owed: it is made, so never refused, but
+      // never past the room either; the hold before its create is room it takes again), then that hold let go. The
+      // stretch's ticks wait for it, so a tick never drops a hold this has not set yet. Made while the run's spec is
+      // built, the hold waits for the spec's cap, at a whole stretch (no room is known yet), and is cut to the room once
+      // it lands: nothing waits on it until then (a stop while the spec fails would wait forever), and the hold, once the
+      // cap can judge, is let go at once if the computer was stopped.
+      const first = aheadOf(provider, priced, ahead?.usd ?? 0).then((fit) => holdMade(one, fit)).then(async (answer) => {
+        if ("hold" in answer) {
+          if (one.stopped) void answer.hold.drop();
+          else one.hold = answer.hold;
+        }
+        await ahead?.drop();
+        return answer;
+      });
+      if (judging()) one.ticking = first.then((answer) => firstLanded(one, answer)).catch(() => undefined);
+      else void first.then((answer) => void (one.ticking = one.ticking.then(() => firstLanded(one, answer)).catch(() => undefined)), () => undefined);
     },
     stop,
     async stopAll() {
