@@ -121,6 +121,9 @@ async function pausedWith(api, id, limits = { time_usd: 0.01, other_usd: 0.04 })
 test("PATCH raises a run's budgets: a figure left out keeps its own, a new provider is added, the cap is the new sum, and a paused run goes on", { timeout: 120_000 }, async (t) => {
   const { api } = await serve(t, { faux: OUTPUT_PRICED });
   const runId = await pausedWith(api, "raised", { time_usd: 0.01, other_usd: 0.03, allowances: [{ provider: "daytona", usd: 0.01 }] });
+  // Judged under its launch's allowances: the faux model's charge names no provider, so it draws the $0.04 pool alone.
+  const paused = (await api("GET", `/runs/${runId}`)).body.pending;
+  assert.match(paused.said ?? "", /^Not sent: the run's remaining budget can't cover this request: it has \$0\.04 left/, JSON.stringify(paused));
   const raised = await api("PATCH", `/runs/${runId}`, { limits: { other_usd: 1, allowances: [{ provider: "e2b", usd: 0.5 }] } });
   const expected = { time_usd: 0.01, other_usd: 1, allowances: [{ provider: "daytona", usd: 0.01 }, { provider: "e2b", usd: 0.5 }] };
   assert.deepEqual([raised.status, raised.body.max_cost_usd, raised.body.limits, raised.body.resumed], [200, 1.52, expected, true], JSON.stringify(raised.body));

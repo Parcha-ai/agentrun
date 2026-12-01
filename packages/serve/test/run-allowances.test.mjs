@@ -114,15 +114,37 @@ test("a paid tool call is refused the same way: parallel, with no allowance and 
   assert.ok(Math.abs(held.heldUsd - 0.01) < TOL, JSON.stringify(held));
 });
 
-test("concurrent holds can't overdraw one allowance: daytona's $1 takes one $0.60 hold, refuses the second, and openai's $5 still holds its own", async () => {
+test("concurrent holds can't overdraw one allowance: daytona's $1 takes one $0.60 hold, refuses the second, and openai's $5 still holds all of its own", async () => {
   const { tools } = await capOn({ capUsd: 6, allowances: [allowance("daytona", 1), allowance("openai", 5)] });
   const paid = await tools();
-  const stretch = (id, by) => paid.admit({ id, name: `${by}'s computer time`, holdUsd: 0.6, basis: "its next stretch", chargedBy: by, tool: "compute", hold: true });
+  const stretch = (id, by, holdUsd = 0.6) => paid.admit({ id, name: `${by}'s computer time`, holdUsd, basis: "its next stretch", chargedBy: by, tool: "compute", hold: true });
   const [first, second] = await Promise.allSettled([stretch("h1", "daytona"), stretch("h2", "daytona")]);
   assert.equal(first.status, "fulfilled", JSON.stringify(first.reason?.message));
   assert.equal(second.status, "rejected", "the second hold would overdraw daytona's allowance");
   assert.match(second.reason.message, /daytona's allowance and the run's remaining budget can't cover this request/);
-  await stretch("h3", "openai");
+  // Daytona's hold drew daytona's allowance, never the (empty) pool: openai's whole $5 is still its own.
+  await stretch("h3", "openai", 5);
+});
+
+test("a step in flight within its own allowance leaves the pool to the others: parallel's $0.50 call out, anthropic's request still draws the whole pool", async () => {
+  const { tools, ask } = await capOn({ capUsd: 1.5, allowances: [allowance("parallel", 0.5)], chargedBy: "anthropic" });
+  const paid = await tools();
+  await paid.admit({ id: "c1", name: "web_search", holdUsd: 0.5, basis: "its price", chargedBy: "parallel" });
+  const answer = await ask();
+  assert.ok(answer && !("refuse" in answer), `admitted: ${JSON.stringify(answer)}`);
+  assert.ok(answer.holdUsd > 1 - TOL && answer.holdUsd <= 1 + TOL, `held at the pool's whole $1, none of it parallel's: ${answer.holdUsd}`);
+  assert.equal(answer.chargedBy, "anthropic", "its admission names who charges for it, so its record does");
+});
+
+test("a refusal with a step still in flight keeps the allowance words: anthropic's spent allowance is not the cap's to word", async () => {
+  const { tools, ask } = await capOn({ capUsd: 0.55, allowances: [allowance("anthropic", 0.05), allowance("parallel", 0.5)], spent: [{ usd: 0.05, by: "anthropic" }], chargedBy: "anthropic" });
+  const paid = await tools();
+  await paid.admit({ id: "c1", name: "web_search", holdUsd: 0.5, basis: "its price", chargedBy: "parallel" });
+  const answer = await ask();
+  assert.ok(answer && "refuse" in answer, `refused: ${JSON.stringify(answer)}`);
+  assert.ok(answer.refuse.startsWith(ROOM_CODE), answer.refuse);
+  assert.match(answer.refuse, /anthropic's allowance and the run's remaining budget can't cover this request/);
+  assert.ok(answer.figures?.allowance, `its figures carry what the allowance left: ${JSON.stringify(answer.figures)}`);
 });
 
 test("computer time that neither its allowance nor the pool covers winds the run down: the next stretch is refused and the run pauses in the cap's words", async () => {
@@ -183,6 +205,7 @@ test("a run with no allowances is the cap alone, word for word: no allowances op
     }
     assert.deepEqual(verdicts[1], verdicts[0], `no allowances given: the same verdicts (cap ${capUsd})`);
     assert.deepEqual(verdicts[2], verdicts[0], `an empty list: the same verdicts (cap ${capUsd})`);
+    assert.ok(!("chargedBy" in (verdicts[0].model ?? {})), `a run with no allowances names no model charger: ${JSON.stringify(verdicts[0].model)}`);
   }
   // The words as they stand: a request past a $0.05 cap, and a paid call past what a $1 cap leaves.
   const small = await capOn({ capUsd: 0.05, allowances: [], chargedBy: "anthropic" });
@@ -278,4 +301,27 @@ test("pi through the adapter: a run parked at anthropic's spent allowance, raise
   assert.ok(sent.length >= 1, "the request went once anthropic's allowance was raised");
   const raises = await rootEntries(store, "agentrun.raise");
   assert.deepEqual(raises.map((data) => [data.capUsd, data.allowances]), [[6, limits.allowances]], `the raise entry keeps the raised allowances: ${JSON.stringify(raises)}`);
+  // The request it sent is booked to anthropic: every later check counts it against anthropic's allowance.
+  const requests = await modelRequestsOf(store);
+  assert.ok(requests.length >= 1 && requests.every((data) => data.charged_by === "anthropic"), `each model request's record names anthropic: ${JSON.stringify(requests)}`);
 });
+
+/** Each model request's runner.request in run-1's records (none of a paid call), every session read. */
+async function modelRequestsOf(store) {
+  const { BACKGROUND_CONTEXT: ctx } = await import("@earendil-works/chord/context");
+  const { createModels } = await import("@earendil-works/pi-ai/models");
+  const { createRegistry, Harness } = await import("@earendil-works/pi-durable");
+  const { journalSessions } = await import("../dist/runner/sessions.js");
+  const row = await store.runs.get("run-1");
+  const harness = await Harness.open(store.journal({ runId: "run-1", runner: "test-reader", epoch: row.epoch, until: 0, from: row.state }), { models: createModels(), registry: createRegistry(), onReport: () => {} }, ctx);
+  try {
+    const sessions = journalSessions(harness, ctx, store);
+    const out = [];
+    for (const key of await sessions.keys()) {
+      for (const record of await sessions.read(key)) if (record.kind === "runner.request" && !record.data?.paid) out.push(record.data);
+    }
+    return out;
+  } finally {
+    await harness.close(ctx);
+  }
+}
