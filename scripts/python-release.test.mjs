@@ -143,23 +143,26 @@ test('release.yml builds and checks the Python archives with hash-pinned tools a
   assert.match(made, /^python -m build --no-isolation --sdist --wheel --outdir "\$RUNNER_TEMP\/pypi-dist\/python-dist" python$/m, 'the client, with setuptools from the pinned set');
   assert.match(made, /^python -m build --no-isolation --sdist --wheel --outdir "\$RUNNER_TEMP\/pypi-dist\/connector-dist" connector$/m);
   const sums = at(build.steps, /sha256sum -- python-dist\/\* connector-dist\/\* > SHA256SUMS/);
-  const kept = build.steps.findIndex((step) => /^actions\/upload-artifact@/.test(step.uses ?? '') && step.with.name === 'pypi-dist-${{ github.run_id }}');
+  const kept = build.steps.findIndex((step) => /^actions\/upload-artifact@/.test(step.uses ?? '') && step.with.name === 'pypi-dist-${{ github.run_id }}-${{ github.run_attempt }}');
+  assert.equal(build.outputs.dist, build.steps[kept]?.with.name, 'the jobs after it are told the name of this attempt\'s artifact, so a re-run of this job never uploads over the first\'s');
   assert.equal(build.steps[kept].with.path, '${{ runner.temp }}/pypi-dist');
-  assert.match(build.steps[sums].run, /cp -- "\$GITHUB_WORKSPACE\/scripts\/python-release-smoke\.mjs" "\$GITHUB_WORKSPACE\/scripts\/python-release\/connector-smoke-requirements\.txt" smoke\//, 'the smoke\'s script and dependency set travel with the archives');
+  assert.match(build.steps[sums].run, /cp -- "\$GITHUB_WORKSPACE\/scripts\/python-release-smoke\.mjs" "\$GITHUB_WORKSPACE\/scripts\/is-main\.mjs" "\$GITHUB_WORKSPACE\/scripts\/python-release\/connector-smoke-requirements\.txt" smoke\//, 'the smoke\'s script and dependency set travel with the archives');
   const [check, checkConnector] = [at(build.steps, /python-release\.mjs --check "\$RUNNER_TEMP\/pypi-dist\/python-dist" --python python/), at(build.steps, /python-release\.mjs --project connector --check "\$RUNNER_TEMP\/pypi-dist\/connector-dist" --python python/)];
   const [probe, probeConnector] = [at(build.steps, /python-release\.mjs --on-pypi "\$RUNNER_TEMP\/pypi-dist\/python-dist" --python python/), at(build.steps, /python-release\.mjs --project connector --on-pypi "\$RUNNER_TEMP\/pypi-dist\/connector-dist" --python python/)];
   assert.ok(tools < at(build.steps, /python -m build /) && at(build.steps, /python -m build /) < sums && sums < kept && kept < check && kept < checkConnector && check < probe && checkConnector < probeConnector, 'tools, builds, manifest, kept, then twine and the checks, then the probes');
-  assert.deepEqual(build.outputs, { client: '${{ steps.pypi.outputs.publish }}', connector: '${{ steps.connector.outputs.publish }}' }, 'each probe decides for its own project');
+  assert.deepEqual(build.outputs, { client: '${{ steps.pypi.outputs.publish }}', connector: '${{ steps.connector.outputs.publish }}', dist: build.steps[kept].with.name }, 'each probe decides for its own project');
   assert.equal(build.steps[probe].id, 'pypi');
   assert.equal(build.steps[probeConnector].id, 'connector');
   const plans = build.steps.find((step) => /^actions\/upload-artifact@/.test(step.uses ?? '') && /plan/.test(step.with.name));
   assert.equal(plans.if, 'always()', 'the plans are kept whether the job passed or not');
+  assert.equal(plans.with.name, 'pypi-plan-${{ github.run_id }}-${{ github.run_attempt }}', 'each attempt\'s own');
   assert.match(plans.with.path, /\.release\/python-plan\.json/);
   assert.match(plans.with.path, /\.release\/connector-plan\.json/);
   assert.equal(plans.with['include-hidden-files'], true, 'the plans sit under the hidden .release/, which upload-artifact leaves out unless told');
   // pypi-smoke: the kept artifact, and the kept script, with no checkout.
   assert.deepEqual(smoke.needs, 'pypi-build');
-  assert.equal(smoke.steps[0].with.name, 'pypi-dist-${{ github.run_id }}');
+  assert.equal(smoke.steps[0].with.name, '${{ needs.pypi-build.outputs.dist }}');
+  assert.equal(job.steps.find((step) => /^actions\/download-artifact@/.test(step.uses ?? '')).with.name, '${{ needs.pypi-build.outputs.dist }}', 'pypi checks and uploads the archives pypi-build kept and smoked');
   const runs = smoke.steps.filter((step) => step.run).map((step) => step.run);
   assert.deepEqual(runs, [
     'node smoke/python-release-smoke.mjs --dist python-dist --sums SHA256SUMS --python python',

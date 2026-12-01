@@ -6,8 +6,8 @@
 //   node scripts/python-release-smoke.mjs [--project python|connector] --dist DIR --sums FILE [--requirements FILE] [--python PYTHON]
 //       DIR's one wheel, at the SHA-256 FILE (sha256sum's format) names for it; FILE's paths may be relative, only the wheel's
 //       name is matched. --requirements is the connector's dependency set (default: this tree's file beside this script).
-// Node's built-ins only: the release's pypi-smoke job runs this file from the build job's artifact, with no checkout and no
-// token, and python-release.mjs --verify runs it on a local build.
+// Node's built-ins and scripts/is-main.mjs only: the release's pypi-smoke job runs this file from the build job's artifact
+// (is-main.mjs copied beside it), with no checkout and no token, and python-release.mjs --verify runs it on a local build.
 import assert from 'node:assert/strict';
 import { execFile } from 'node:child_process';
 import { mkdtemp, readdir, readFile, rm, writeFile } from 'node:fs/promises';
@@ -15,6 +15,7 @@ import { tmpdir } from 'node:os';
 import { basename, dirname, join, resolve } from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { parseArgs, promisify } from 'node:util';
+import { isMain } from './is-main.mjs';
 
 const exec = promisify(execFile);
 
@@ -121,4 +122,4 @@ async function main() {
   console.log(`Clean venv, ${basename(found.wheel)} at ${found.sha256}: ${JSON.stringify(result)}`);
 }
 
-if (process.argv[1] && resolve(process.argv[1]) === fileURLToPath(import.meta.url)) await main();
+if (isMain(import.meta)) await main();

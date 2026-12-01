@@ -290,9 +290,12 @@ jobs:
     timeout-minutes: 20
     permissions:
       contents: read
+    # The artifact is this attempt's: a re-run of this job uploads its own, never over the first's, and the jobs after it
+    # download the one their run's successful pypi-build named (a re-run of pypi alone keeps the first attempt's).
     outputs:
       client: ${{ steps.pypi.outputs.publish }}
       connector: ${{ steps.connector.outputs.publish }}
+      dist: pypi-dist-${{ github.run_id }}-${{ github.run_attempt }}
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
@@ -321,12 +324,12 @@ jobs:
           cd "$RUNNER_TEMP/pypi-dist"
           sha256sum -- python-dist/* connector-dist/* > SHA256SUMS
           mkdir smoke
-          cp -- "$GITHUB_WORKSPACE/scripts/python-release-smoke.mjs" "$GITHUB_WORKSPACE/scripts/python-release/connector-smoke-requirements.txt" smoke/
+          cp -- "$GITHUB_WORKSPACE/scripts/python-release-smoke.mjs" "$GITHUB_WORKSPACE/scripts/is-main.mjs" "$GITHUB_WORKSPACE/scripts/python-release/connector-smoke-requirements.txt" smoke/
           cat SHA256SUMS
       - name: Keep the archives and their manifest
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
-          name: pypi-dist-${{ github.run_id }}
+          name: pypi-dist-${{ github.run_id }}-${{ github.run_attempt }}
           path: ${{ runner.temp }}/pypi-dist
           if-no-files-found: error
       # Each project, its archives against this tree's directory file for file, and twine check.
@@ -343,7 +346,7 @@ jobs:
         if: always()
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
-          name: pypi-plan-${{ github.run_id }}
+          name: pypi-plan-${{ github.run_id }}-${{ github.run_attempt }}
           path: |
             .release/python-plan.json
             .release/connector-plan.json
@@ -362,7 +365,7 @@ jobs:
     steps:
       - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
         with:
-          name: pypi-dist-${{ github.run_id }}
+          name: ${{ needs.pypi-build.outputs.dist }}
           path: ${{ runner.temp }}/pypi-dist
       - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
         with:
@@ -388,7 +391,7 @@ jobs:
     steps:
       - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
         with:
-          name: pypi-dist-${{ github.run_id }}
+          name: ${{ needs.pypi-build.outputs.dist }}
           path: ${{ runner.temp }}/pypi-dist
       # Every archive is one the manifest names, at its SHA-256; then the archives to upload: each project's whose version
       # PyPI does not hold, as pypi-build's probes found. publish=true when there is any.
