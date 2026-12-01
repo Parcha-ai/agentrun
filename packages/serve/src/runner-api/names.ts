@@ -1,5 +1,4 @@
-// The runner API's settings, by the names every deployment sets them by (docs/design/runner-holds-no-tenant-secrets.md,
-// section 0). The server serves the API (runner-api/routes.ts) when AGENTRUN_RUNNER_API is `on`; a runner whose
+// The runner API's settings, by the names every deployment sets them by. The server serves the API (runner-api/routes.ts) when AGENTRUN_RUNNER_API is `on`; a runner whose
 // environment names AGENTRUN_RUNNER_SERVER_URL runs in remote mode (runner/remote-mode.ts) and holds no store URL, no
 // seal key and no Archil key.
 

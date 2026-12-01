@@ -1,6 +1,5 @@
 #!/usr/bin/env node
-// Mutation check for the runner API (packages/serve/src/runner-api, docs/design/runner-holds-no-tenant-secrets.md section
-// 9): each mutant drops one guard a remote runner's custody rests on, in serve's built output, and the test named here
+// Mutation check for the runner API (packages/serve/src/runner-api): each mutant drops one guard a remote runner's custody rests on, in serve's built output, and the test named here
 // must fail on it. A guard no test fails without is a guard the suite does not hold; a test no mutant fails proves less
 // than its name says. Each mutant runs on a copy of serve's dist and tests (under packages/serve/.mutants, so the copy
 // resolves the workspace's node_modules as the original does), never on the build in place. CI's checks shard runs it
