@@ -71,6 +71,8 @@ const SQL_FORMS = {
   "a PRAGMA on a schema": `const q = "pragma main.user_version = 3";`,
   "a PRAGMA that reads": `const q = "PRAGMA foreign_keys";`,
   "a PRAGMA before another statement": `const q = "PRAGMA foreign_keys;\nSELECT 1";`,
+  "a PRAGMA before a line comment": `const q = "PRAGMA foreign_keys -- read the current setting";`,
+  "a PRAGMA before a block comment": `const q = "PRAGMA foreign_keys /* read it */";`,
 };
 for (const [form, source] of Object.entries(SQL_FORMS)) {
   test(`the guard sees SQL written with ${form}`, () => {
