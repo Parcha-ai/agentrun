@@ -32,14 +32,17 @@ const bytesOf = (file: string | Uint8Array): Uint8Array => (typeof file === "str
  *  laid as `<name>/SKILL.md` beside the agent's own, unless one of the agent's skills has that name (the agent's stays,
  *  and the kind's is not laid).
  *
+ *  A file whose name folds to SKILL.md but is not exactly SKILL.md (`cite/skill.md`, `cite/SKILL.md.`) is skipped
+ *  (shadowsSkillFile): it is never laid, and never in what this returns.
+ *
  *  Returns the run's skill files by path: the revision's, and the kind's `<name>/SKILL.md` where the kind brings one, so
  *  the run's skill list (the prompt's, or a harness's own) names it as it names the revision's. These, never the
  *  folder's files, are what the run's harness, its prompt and its read get at every claim. */
 export async function layOwnSkills(work: Workspace, skills: SkillTexts, options: { readonly computer?: string } = {}): Promise<SkillTexts> {
-  const files = Object.entries(skills);
-  for (const [path] of files) {
+  for (const path of Object.keys(skills)) {
     if (relativeSegments(path).length === 0) throw new WorkspaceError("ESCAPE", `the skill path ${JSON.stringify(path)} names no file under ${RUN_SKILLS_DIR}/`, { path });
   }
+  const files = Object.entries(skills).filter(([path]) => !shadowsSkillFile(path));
   const kind = kindSkillOf(options.computer);
   const own = new Set(files.map(([path]) => relativeSegments(path)[0]));
   if (kind !== undefined && !own.has(kind.name)) files.push([`${kind.name}/SKILL.md`, kind.text]);
@@ -51,6 +54,15 @@ export async function layOwnSkills(work: Workspace, skills: SkillTexts, options:
     throw laidFailed(error);
   }
   return texts;
+}
+
+/** Whether skill path `path` ends in a name a filesystem that folds names reads as SKILL.md (paths.ts foldedName:
+ *  `skill.md`, `Skill.MD`, `SKILL.md.`) and is not exactly SKILL.md. On a server whose disk folds names it is the
+ *  SKILL.md beside it (the later write replaces the other), so it is never laid, listed or read. A skill is each
+ *  exact `<name>/SKILL.md` (validate.ts skillNames), so `team/review/SKILL.md` is the skill team/review's. */
+function shadowsSkillFile(path: string): boolean {
+  const name = path.slice(path.lastIndexOf("/") + 1);
+  return name !== "SKILL.md" && foldedName(name) === "skill.md";
 }
 
 /** `.agents/skills/` in `work` made `texts` exactly (layOwnSkills). What is there is asked with stat, which answers a

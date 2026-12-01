@@ -4733,7 +4733,10 @@ snapshot), never from the run's folder. At every claim the server makes `.agents
 whose bytes differ is written again, a file or skill folder the revision lacks is removed, and a link or a folder at a
 revision file's path is replaced. During the claim, the run's `read` (and its other reads through the server: `stat`,
 `list`, `grep`) answers every path under `.agents/skills/` from the claim's skills, never from the folder, so a rewrite
-the run's computer makes mid-claim is not what the model reads, and a path the revision lacks reads as not found. A
+the run's computer makes mid-claim is not what the model reads, and a path the revision lacks reads as not found. The
+same holds for every harness that reads its skills on demand (pi, an ACP harness, a moved project on any harness) and
+for a desktop's or a phone's own skill. A file whose name a disk that folds case reads as `SKILL.md`, but is not exactly
+`SKILL.md` (`cite/skill.md`, `cite/SKILL.md.`), is never laid, listed or read. A
 template eval case's `files:` never name a path under `.agents/` or `.claude/`. A run's file tools (`write`, `edit`, and each harness's bridged file tool),
 and what files for it (`web_save`, a browser screenshot's `save_as`, the MCP's filed answers), refuse a path under
 `.agents/`, in any case or through `..`, in both modes, and a moved project's checkpoint keeps the baseline's `.agents/`

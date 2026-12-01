@@ -31,7 +31,7 @@ type Manifest = { schema: "pi-browser.downloads.v1"; files: ManifestRow[] };
 
 /** A name that stays inside `downloads/`: the last path segment, no control characters, not hidden, not the manifest. */
 export function safeDownloadName(remote: string): string {
-  const base = (remote.split(/[\\/]/).pop() ?? "").replace(/[\u0000-\u001f\u007f]/g, "").replace(/^\.+/, "").trim().slice(0, 200);
+  const base = (remote.split(/[\\/]/).pop() ?? "").replace(/[\u0000-\u001f\u007f]/g, "").replace(/^[\s.]+/, "").trim().slice(0, 200);
   return !base || base === "manifest.json" ? "download" : base;
 }
 

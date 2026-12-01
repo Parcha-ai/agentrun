@@ -8,6 +8,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { after, test } from "node:test";
 import * as workspace from "../dist/workspace/index.js";
+import { readingSkills } from "../dist/workspace/revision-skills.js";
 
 const { layOwnSkills, localWorkspace } = workspace;
 const dirs = [];
@@ -46,6 +47,22 @@ test("a skill path that would leave .agents/skills/ is refused before anything i
     await assert.rejects(layOwnSkills(localWorkspace(work), { "ok/SKILL.md": "fine", [bad]: "bad" }), (error) => error?.code === "ESCAPE", JSON.stringify(bad));
     assert.deepEqual(readdirSync(work), [], `${JSON.stringify(bad)}: nothing written`);
   }
+});
+
+test("a file whose name folds to SKILL.md but is not exactly SKILL.md is never laid, returned or read: on a disk that folds names it would replace the skill's SKILL.md", async () => {
+  const { work } = scratch();
+  const ws = localWorkspace(work);
+  mkdirSync(join(work, ".agents/skills/cite"), { recursive: true });
+  writeFileSync(join(work, ".agents/skills/cite/skill.md"), "an earlier lay's variant\n");
+  const variants = { "cite/skill.md": "VARIANT lower\n", "cite/Skill.MD": "VARIANT mixed\n", "cite/SKILL.md.": "VARIANT dot\n", "cite/ref/sKiLl.md": "VARIANT nested\n" };
+  const texts = await layOwnSkills(ws, { "cite/SKILL.md": "# Cite, exact\n", "cite/ref/notes.md": "Notes.\n", "team/review/SKILL.md": "# Review\n", ...variants });
+  assert.deepEqual(Object.keys(texts).sort(), ["cite/SKILL.md", "cite/ref/notes.md", "team/review/SKILL.md"], "no variant in what the run's harness, prompt and read get");
+  assert.deepEqual(readdirSync(join(work, ".agents/skills/cite")).sort(), ["SKILL.md", "ref"], "no variant laid, and an earlier one removed");
+  assert.deepEqual(readdirSync(join(work, ".agents/skills/cite/ref")), ["notes.md"]);
+  assert.equal(readFileSync(join(work, ".agents/skills/cite/SKILL.md"), "utf8"), "# Cite, exact\n");
+  const reads = readingSkills(ws, texts);
+  assert.equal(Buffer.from(await reads.read(".agents/skills/cite/SKILL.md")).toString(), "# Cite, exact\n", "the listed path serves the exact key");
+  for (const path of Object.keys(variants)) await assert.rejects(reads.read(`.agents/skills/${path}`), (error) => error.code === "NOT_FOUND", `${path} is not served`);
 });
 
 test("a link at .agents/ is never written through: ESCAPE, and nothing lands where it points", async () => {
