@@ -8796,6 +8796,8 @@ class GetRunUsageResponse(_GetRunUsageResponseRequired, total=False):
     credits_charged: int
     credits_held: int
     charge_state: Literal["held", "settled", "released"] | None
+    purged: Literal[True]
+    purged_at: str
 
 
 class _GetRunUsageResponseTotalRequired(TypedDict):
