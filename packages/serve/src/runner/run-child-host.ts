@@ -32,15 +32,15 @@ import { installDirOf, installForClaim, shareInstall } from "../harness-install.
 import { loadArchilSettings, noExecRegionOf } from "../archil-settings.js";
 import { handingBack, type PlanReader, planOf } from "../chatgpt-plan.js";
 import { forgottenSignIns, handedSignInReadsBack, peekSignIn, runSignIn, signInReads, verifyRunSignIn } from "../sign-ins-store.js";
-import { vendorsOver } from "../sign-ins.js";
-import { decisionProvidersIn, fauxFetch } from "../decisions.js";
+import { planeBrowserKeys, type PlaneBrowsers, planeBrowsersOn } from "./plane-browser.js";
+import type { Revision } from "../agent-rows.js";
+import { decisionProvidersIn } from "../decisions.js";
 import { DECISION_PROVIDER_KEYS } from "../tool-plane.js";
 import { learningEndOfRun } from "./learning-end.js";
 import { cutDeep, type HeldRedact, mustHold, runnerSecrets } from "./redact.js";
 import { storeSecrets } from "./store-secrets.js";
-import { FAUX_ENV, GATEWAY_KEY_ENV } from "../model.js";
+import { GATEWAY_KEY_ENV } from "../model.js";
 import { SAVED_GATEWAY_ENV, savedGatewayIn } from "../model-gateway.js";
-import { FAUX_VENDOR_API_ENV } from "../tools.js";
 import { type PaidBooking, withinCarried } from "../paid-calls.js";
 import type { ComputeLedger } from "../compute-cost.js";
 import type { Refusal } from "@parcha/agentrun-kernel";
@@ -688,6 +688,9 @@ export function heldFor(deps: AdapterSpecDeps & { readonly sealKey: Buffer }, re
   const admitAuxiliary = sourceAuxiliaryAdmitter(store, { data: deps.data, sealKey, env: deps.env, control: { ...deps.mountControl, ...(deps.makeArchilDisk ? { makeDisk: deps.makeArchilDisk } : {}) } });
   // No hand-back on these readers: a plan they give the run's process is wrapped as it crosses (handed, below).
   const keys = { store, sealKey, env: deps.env, handBack: undefined, signal: undefined };
+  // The plane's browser for the claim (plane-browser.ts): its vendors' keys read here, once, and never handed to the run.
+  let planes: Promise<PlaneBrowsers> | undefined;
+  const claimPlanes = (): Promise<PlaneBrowsers> => (planes ??= planeBrowserKeys({ store, sealKey, env: deps.env, redact: cut }, revision as unknown as Revision, claim.runId).then((read) => planeBrowsersOn(read, claimed, claim)));
   const releases: (() => Promise<void> | void)[] = [() => bigs.close()];
   const source = sourceSyncOf(revision.body), placed = launch.sourceProject;
   const moved = !!source && !!placed && source.id === placed.sourceId && source.project === placed.digest && placed.baselineRevision === run.revisionId;
@@ -858,9 +861,14 @@ export function heldFor(deps: AdapterSpecDeps & { readonly sealKey: Buffer }, re
       };
     },
     signInReadsBack: () => handedSignInReadsBack(store, sealKey, run),
-    runSignIn: (resolution) => {
-      const vendorFetch = async () => (claimed[FAUX_ENV] ? fauxFetch(claimed, FAUX_VENDOR_API_ENV) : fetch);
-      return runSignIn(store, sealKey, claim, String(resolution), { vendors: vendorsOver(() => claimed, vendorFetch), log });
+    planeBrowsers: async () => {
+      const planes = await claimPlanes();
+      // Its keys stay here: the run's process gets which vendors are held, and the browsers the runner opens.
+      return { held: planes.held, open: (vendor: string) => planes.open(String(vendor)) };
+    },
+    runSignIn: async (resolution) => {
+      // A sign-in made at the vendor is made on the keys the runner holds for the claim (claimPlanes), never on the run's.
+      return runSignIn(store, sealKey, claim, String(resolution), { vendors: (await claimPlanes()).vendors!, log });
     },
     verifySignIn: (kept, at) => verifyRunSignIn(store, sealKey, claim, kept, Number(at)),
     // None for a held run its model kept from running: nothing can call it, so no credential of it is opened.

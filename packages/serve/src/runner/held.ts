@@ -8,6 +8,7 @@
 import type { PlanReader } from "../chatgpt-plan.js";
 import type { Tier } from "../model.js";
 import type { RunSignIn } from "../sign-ins-store.js";
+import type { PlaneBrowsers } from "./plane-browser.js";
 import type { LiveHandover } from "../browser-live.js";
 import type { ComputerHoldChange } from "./computer-journal.js";
 import type { ApprovalPrice, ToolEffect } from "../tool-gate.js";
@@ -99,6 +100,10 @@ export interface Held {
   signInReadsBack(): Promise<boolean>;
   /** The run's browser sign-in for vendor `resolution` (sign-ins-store.ts runSignIn). */
   runSignIn(resolution: string): Promise<RunSignIn | undefined>;
+  /** The plane's browser for the claim (plane-browser.ts PlaneBrowsers): which vendors' keys the runner holds for it, and
+   *  each vendor's browser the runner opens on them. The run's process is handed no vendor key (run-secrets.ts
+   *  SERVER_ONLY); a session's CDP URL, bytes and usage are what it gets, through the runner's calls. */
+  planeBrowsers(): Promise<PlaneBrowsers>;
   /** The run's kept sign-in marked verified at `at` (sign-ins-store.ts verifyRunSignIn). */
   verifySignIn(kept: RunSignIn, at: number): Promise<boolean>;
   /** The claim's MCP (mcp-run.ts mcpForClaim); none when its revision grants no MCP tool. */

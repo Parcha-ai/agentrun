@@ -16,7 +16,6 @@ import { keyShaped } from "../dist/secret-cut.js";
 import { BOX_IDS } from "../dist/place-offers.js";
 import { providerOptions } from "../dist/computer-keys.js";
 import { computerProviderMakers } from "../dist/workspace/computer-providers.js";
-import { TOOL_FIELDS } from "../dist/tool-keys.js";
 import { toolKeysOverStore } from "../dist/tool-keys-store.js";
 import { ARCHIL_API_KEY_ENV } from "../dist/workspace/archil-key.js";
 import { PROVIDERS as COMPUTER_PROVIDERS } from "@parcha/agentrun-computer";
@@ -292,14 +291,15 @@ test("the boxes' keys read from the descriptors hold Daytona's and both of Modal
 
 // A key the launcher does not name stays in the server's environment, where any process of its user reads it and any
 // child spawned with process.env inherits it: every account key serve reads is on the list, and only the server's and the
-// runner's own code reads one, so no run is handed one but a key a run's `browser` tool takes (Browserbase's, Kernel's).
-test("every computer provider's key and Archil's account key is on the launcher's list, and no run is handed one but a browser tool's", async (t) => {
+// runner's own code reads one, so no run is handed one: a browser vendor's (Browserbase's, Kernel's) neither, since the
+// runner opens the run's browser on it (runner/plane-browser.ts).
+test("every computer provider's key and Archil's account key is on the launcher's list, and no run is handed one, a browser vendor's included", async (t) => {
   const { RUN_SECRETS } = await import("../dist/run-secrets.js");
   for (const name of ACCOUNT_KEYS) assert.ok(SECRET_NAMES.includes(name), `${name} is on the launcher's list of secrets`);
-  const serverOnly = ACCOUNT_KEYS.filter((one) => !TOOL_FIELDS.includes(one));
+  const serverOnly = ACCOUNT_KEYS;
   for (const name of serverOnly) assert.ok(!RUN_SECRETS.includes(name), `${name} is the server's own: no run is handed it`);
   // A run's environment as its claim builds it, with every account key both saved in the store and in the runner's own
-  // environment, for a run that binds the browser tool: it gets the browser tool's keys and no other account key.
+  // environment, for a run that binds the browser tool: it gets no account key, the browser vendor's included.
   const { claimSecrets } = await import("../dist/runner/claim-secrets.js");
   const { putSealedKey } = await import("../dist/server-keys.js");
   const dir = mkdtempSync(join(process.env.TMPDIR ?? tmpdir(), "account-keys-"));
@@ -312,7 +312,6 @@ test("every computer provider's key and Archil's account key is on the launcher'
   const valueOf = (name) => `not-a-secret-${name.toLowerCase()}`;
   for (const name of ACCOUNT_KEYS) await putSealedKey(store, sealKey, name, valueOf(name));
   const env = await claimSecrets({ store, sealKey, env: Object.fromEntries(ACCOUNT_KEYS.map((name) => [name, valueOf(name)])) }, { kind: "agentic", body: { tools: ["browser"] } }, {});
-  assert.equal(env.BROWSERBASE_API_KEY, valueOf("BROWSERBASE_API_KEY"), "a browser run gets the browser tool's key");
   for (const name of serverOnly) {
     assert.equal(env[name], undefined, `a run's environment has no ${name}`);
     assert.ok(!Object.values(env).includes(valueOf(name)), `no value in a run's environment is ${name}'s`);
@@ -539,7 +538,9 @@ test("secretsFor: a tool key's fields only for a revision naming a tool its row 
   const agentic = (tools) => revision("agentic", { instructions: "Answer.", tools });
   const workflow = (flow, tools = []) => revision("workflow", { workflow: flow, tools });
   const without = (...names) => RUN_SECRETS.filter((name) => !names.includes(name) && !MODEL_KEYS.includes(name) && !OWN_KEYS.includes(name));
-  for (const name of [...TOOL_KEYS, ...MODEL_KEYS]) assert.ok(RUN_SECRETS.includes(name), `${name} is among a run's secrets`);
+  for (const name of [...TOOL_KEYS, ...MODEL_KEYS].filter((one) => !BROWSER.includes(one))) assert.ok(RUN_SECRETS.includes(name), `${name} is among a run's secrets`);
+  // A browser vendor's keys are its runner's alone (runner/plane-browser.ts): never a run's, whatever its tools.
+  for (const name of BROWSER) assert.ok(!RUN_SECRETS.includes(name), `${name} is no run's secret`);
 
   // A monid endpoint, or a provider's every endpoint, is unlocked by monid's key (its row's monid:*).
   assert.deepEqual(await secretsOf(agentic(["monid:faux/person/enrich"])), without(...BROWSER));

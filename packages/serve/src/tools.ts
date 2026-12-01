@@ -20,6 +20,7 @@ import type { Revision } from "./agent-rows.js";
 import { registerTurnEnding, webCut } from "./timeline/index.js";
 import { BACKGROUND_LOG_BYTES, BACKGROUND_MAX, BACKGROUND_PAGE_BYTES } from "./background.js";
 import { isWorkspaceError, localWorkspace, type Workspace } from "./workspace/index.js";
+import type { PlaneBrowsers } from "./runner/plane-browser.js";
 import type { ClaimBrowser } from "./workspace/resolve-computer.js";
 import { HTML_READ_CHARS, PAGE_MAX_BYTES, TEXT_CAP } from "@parcha/agentrun-web";
 import { fetchOptions } from "./web-run.js";
@@ -165,6 +166,10 @@ export type ToolHost = {
    *  claim's provider, whatever the tool plane picked. Absent: the plane's vendor, opened the same way (browser-computer.ts
    *  planeBrowser). */
   browserComputer?: ClaimBrowser;
+  /** The plane's browser, held by the run's runner (runner/plane-browser.ts): the run is handed no vendor's key, so the
+   *  browser tool opens its vendor's sessions through it, and the plane's vendor is checked against the keys it holds.
+   *  Absent (a host built outside a claim): the vendor's provider made from `env`. */
+  planeBrowsers?: PlaneBrowsers;
   /** The run's own models a native web_search goes through (hosted-search.ts), asked as a search runs: on the runner, the
    *  session's port (its proxy, policy, key, price and cap), this run's alone. Absent: a native search has no model. */
   search?: SearchOn;
@@ -513,31 +518,37 @@ const browserTool: ToolEntry = {
     const planeRefused = !computer && isUnavailable(planeVendor as Resolution) ? new BrowserFailureError(browserFailure("browser_unavailable", `The browser does not run here: ${whyUnavailable(planeVendor)}.`)) : undefined;
     // The run's saved sign-in: on the runner (one process, many claims) read from the store under this run's own claim
     // (sign-ins-store.ts runSignIn), never from the process; on the old per-run process, over its own secrets' pipe.
-    // An agent with none saved has its first made at the vendor now, over this run's own claim keys (host.env), as main's
-    // launch makes it: never the process's environment, so one run's keys never make another's.
+    // An agent with none saved has its first made at the vendor now, over this run's own claim keys (the runner's for the
+    // claim, host.planeBrowsers; host.env where none is held), as main's launch makes it: never the process's environment,
+    // so one run's keys never make another's.
     const runLog = (line: string) => void process.stderr.write(`agentrun-serve: run ${host.where.ref.id}: ${line}\n`);
     const vendorFetch = async () => (host.env[FAUX_ENV] ? fauxFetch(host.env, FAUX_VENDOR_API_ENV) : fetch);
     // A run's own process holds no seal key: its runner opens the run's sign-in under the claim (held.ts runSignIn).
     const atRunner = held();
-    const handed = computer ? undefined : host.claim ? (planeRefused || !host.store ? undefined : host.sealKey ? await runSignIn(host.store, host.sealKey, host.claim, vendor, { vendors: vendorsOver(() => host.env, vendorFetch), log: runLog }) : await atRunner?.runSignIn(vendor)) : handedSignIn();
+    const handed = computer ? undefined : host.claim ? (planeRefused || !host.store ? undefined : host.sealKey ? await runSignIn(host.store, host.sealKey, host.claim, vendor, { vendors: host.planeBrowsers?.vendors ?? vendorsOver(() => host.env, vendorFetch), log: runLog }) : await atRunner?.runSignIn(vendor)) : handedSignIn();
     const kept = !planeRefused && handed?.provider === vendor ? handed : undefined;
     // Tests only (--faux): the faux browser's computer provider and driver stand in for the plane vendor's and the raw-CDP
     // driver. The agent's browser computer is still the claim's, so a test hands the claim a faux provider of its own.
     const faux = !computer && host.env[FAUX_ENV] ? host.env[FAUX_BROWSER_ENV] : undefined;
-    const stand = faux ? ((await import(pathToFileURL(faux).href)) as { default: (env: NodeJS.ProcessEnv, vendor: string, signIn?: typeof kept) => { computer: unknown; driver: unknown } }).default(host.env, vendor, kept) : undefined;
-    // The session's browser: the claim's (the agent's computer), else the plane's vendor on the run's tool keys, opened
-    // the same way under the run's labels. One that cannot be made refuses each call, in its words.
+    const stand = faux ? ((await import(pathToFileURL(faux).href)) as { default: (env: NodeJS.ProcessEnv, vendor: string, signIn?: typeof kept) => { computer: unknown; driver: unknown } }).default(host.planeBrowsers?.vendorEnv?.() ?? host.env, vendor, kept) : undefined;
+    // The session's browser: the claim's (the agent's computer), else the plane's vendor, opened by the runner on the keys
+    // it holds for the claim (host.planeBrowsers: the run holds none), under the run's labels. One that cannot be made
+    // refuses each call, in its words.
     const made = planeRefused
       ? { refused: planeRefused }
       : await (async (): Promise<{ browser: ClaimBrowser } | { refused: InstanceType<typeof BrowserFailureError> }> => {
           try {
             if (computer) return { browser: computer };
-            const provider = stand ? (stand.computer as Parameters<typeof planeBrowser>[0]) : await planeComputer(vendor, host.env);
+            if (stand) return { browser: await openPlaneBrowser(stand.computer as Parameters<typeof planeBrowser>[0], host.claim, { sweep: false }) };
             // The run's older-epoch sessions released first; the ones released ride on the browser (sweptOlder), so an owed one
             // is charged to when the sweep answered (recoverOwed).
-            return { browser: await openPlaneBrowser(provider, host.claim, { sweep: !stand }) };
+            if (host.planeBrowsers) return { browser: await host.planeBrowsers.open(vendor) };
+            return { browser: await openPlaneBrowser(await planeComputer(vendor, host.env), host.claim, { sweep: true }) };
           } catch (error) {
             if (error instanceof BrowserFailureError) return { refused: error };
+            // A refusal made on the runner crosses a run's channel as its name and fields (run-channel.ts): made again here.
+            const failure = error instanceof Error && error.name === "BrowserFailureError" ? (error as { failure?: unknown }).failure : undefined;
+            if (failure && typeof failure === "object") return { refused: new BrowserFailureError(failure as ConstructorParameters<typeof BrowserFailureError>[0]) };
             return { refused: new BrowserFailureError(browserFailure("browser_unavailable", `The browser does not run here: ${error instanceof Error ? error.message : String(error)}.`)) };
           }
         })();
@@ -575,7 +586,7 @@ const browserTool: ToolEntry = {
       // The model's words for the person, with every value this run holds cut, whole, before they are cut to their bound:
       // the run's own cut on the runner (host.redact: the claim's keys too, every tool's, in every form), and the secrets
       // its env holds (runnerSecrets: hostSecrets and every launcher name's value) with its sign-in's pointer.
-      redact: (text) => redactedAnswer(host.redact(text), [...runnerSecrets(host.env), ...(kept ? [kept.ref] : [])]),
+      redact: (text) => redactedAnswer(host.redact(text), [...runnerSecrets(host.env), ...runnerSecrets(host.planeBrowsers?.vendorEnv?.() ?? {}), ...(kept ? [kept.ref] : [])]),
       // The Screen tab's ended state, one settings row the server reads per poll (browser-wait-ended.ts); cleared as a
       // session opens (onSessions, below).
       waitEnded: (at, why) => {
@@ -688,7 +699,7 @@ const browserTool: ToolEntry = {
     // vendor's refusal can quote it, as pi-browser's one-saver rule names Kernel's profile.
     // A run handed its agent's sign-in tells the model its browser keeps it (`run`'s description): one with none claims
     // cookies across pages only.
-    const browser = createBrowserExtension({ provider, driver: parts.driver as never, evidence: evidenceIn(work) as never, ...files, gates, handoff: hands.handoff, onSession: onSessions as never, signIns: kept !== undefined, beforeCreate: spend.opening, redact: { values: () => [...runnerSecrets(host.env), ...(kept ? [kept.ref] : [])] }, prices: { sessionUsdPerHour: price.usdPerHour, sessionMinimumS: price.minimumS }, onCharge: spend.onCharge, onRaceReleased: raceReleased });
+    const browser = createBrowserExtension({ provider, driver: parts.driver as never, evidence: evidenceIn(work) as never, ...files, gates, handoff: hands.handoff, onSession: onSessions as never, signIns: kept !== undefined, beforeCreate: spend.opening, redact: { values: () => [...runnerSecrets(host.env), ...runnerSecrets(host.planeBrowsers?.vendorEnv?.() ?? {}), ...(kept ? [kept.ref] : [])] }, prices: { sessionUsdPerHour: price.usdPerHour, sessionMinimumS: price.minimumS }, onCharge: spend.onCharge, onRaceReleased: raceReleased });
     // On the runner, every answer the browser's tools give passes the run's one redactor inside the call, so what pi stores
     // (its result record) and what the model reads hold no value the runner or the claim holds.
     const tools = (browser.tools as unknown as ToolRegistration[]).map(spend.capped).map((tool) => answersCutInside(tool, host.redact));

@@ -10,7 +10,7 @@ import { decisionKeysFor, decisionsUseGatewayKey, JEV_GATEWAY_KEY_ENV, JEV_KEY_E
 import type { LearnedWorkflow } from "../learning.js";
 import { FAUX_ENV, FAUX_PROVIDER, GATEWAY_KEY_ENV, hostModel, modelKeys, PROVIDER_KEYS, type Tier, tierModelOf, TIERS, workflowNodes } from "../model.js";
 import { readLaunchBody, type RunLaunch } from "../run-launch.js";
-import { keysFor, needsOf, RUN_SECRETS, type RunNeeds } from "../run-secrets.js";
+import { BROWSER_FIELDS, keysFor, needsOf, RUN_SECRETS, type RunNeeds } from "../run-secrets.js";
 import { BUILTIN_OWN_KEYS } from "../harness-table.js";
 import { DECISION_KEYS, withoutSecrets } from "../secrets.js";
 import { getSealedKey } from "../server-keys.js";
@@ -124,7 +124,9 @@ export async function claimSecrets(deps: ClaimSecretsDeps & PlanHandBack & { rea
       if (!deps.redact) throw new Error(`Run ${runId} carries its own tool keys (${laid.map(([name]) => name).join(", ")}), and this claim has no redactor to cut them from what the run writes: none is laid.`);
       deps.redact.carry(runId, laid.map(([, value]) => value));
     }
-    for (const [name, value] of laid) env[name] = value;
+    // A browser vendor's field (run-secrets.ts BROWSER_FIELDS) the run carries is cut by its redactor, and never laid: its
+    // runner opens the vendor's browser on it (runner/plane-browser.ts planeBrowserKeys).
+    for (const [name, value] of laid) if (!BROWSER_FIELDS.includes(name)) env[name] = value;
   }
   // The server's ChatGPT sign-in, read from the store for this claim: its token is asked at each request the run's model
   // proxy sends (chatgpt-plan.ts), never put on the environment its tools run under (a symbol no spawn copies). Only for
