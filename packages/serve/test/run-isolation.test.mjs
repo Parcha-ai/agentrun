@@ -25,6 +25,7 @@ import { agent, client, printed } from "./support.mjs";
 
 const LAUNCHER = new URL("../launcher/agentrun-serve", import.meta.url).pathname;
 const BREAKER = new URL("./fixtures/faux-channel.mjs", import.meta.url).pathname;
+const RUN_LISTER = new URL("./fixtures/faux-run-list.mjs", import.meta.url).pathname;
 const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
 const readFileSafe = (file) => {
   try {
@@ -356,6 +357,26 @@ test("a run's process removes its own browser rows only as its claim's: a row a 
   assert.equal(rows.size, 0);
 });
 
+test("a run's process lists no runs: another caller's run of the same agent, its summary and labels, is never handed to it", async () => {
+  const called = [];
+  // Two callers' runs of one agent, as the store lists them: the one the process runs (labels `caller: b`) and another's.
+  const rows = [
+    { id: "run-own", agentId: "agent-own", state: "running", summary: null, labels: { caller: "b" } },
+    { id: "run-a", agentId: "agent-own", state: "ended", summary: "caller a's answer", labels: { caller: "a" } },
+  ];
+  const store = { runs: { list: async (filter) => (called.push(`runs.list ${JSON.stringify(filter)}`), rows.filter((row) => row.agentId === filter.agentId)) } };
+  const bound = { claim: { runId: "run-own", epoch: 1 }, agentId: "agent-own", revisionId: "rev-own" };
+  const lines = [];
+  const call = (method, args) => storeCall(store, method, args, bound, (line) => void lines.push(line));
+  // Its own agent's runs, filtered or not (the learning reads' shapes), and any other agent's: each refused unread.
+  for (const filter of [{ agentId: "agent-own" }, { agentId: "agent-own", disk: null, limit: 200 }, { agentId: "agent-own", labels: { caller: "a" } }, { agentId: "agent-other" }, {}]) {
+    const listed = await call("runs.list", [filter]).then((answer) => answer, (error) => error);
+    assert.ok(listed instanceof Error && /may not call the store's runs\.list/.test(listed.message), `runs.list ${JSON.stringify(filter)} answered ${JSON.stringify(listed)}`);
+  }
+  assert.deepEqual(called, [], "a refused list reached the store");
+  assert.ok(lines.every((line) => /asked the store for runs\.list/.test(line)) && lines.length === 5, lines.join("\n"));
+});
+
 test("a capped run's process reads what was spent beside it, its own learning grades and its own audit's shadow run, and no other run's", async () => {
   const called = [];
   const store = {
@@ -513,6 +534,30 @@ test("a run a schedule trigger started is told its trigger's zone in its own pro
   assert.equal(view.status, "completed", `${JSON.stringify(view)}\nthe server said: ${lines.join("\n").slice(-3000)}`);
   assert.match(view.result.final_answer, new RegExp(`^Today is .*\\(${zone.replace("/", "\\/")}\\)\\.`));
   assert.deepEqual(lines.filter((line) => /which a run's process may not/.test(line)), [], "the run's process asked the store for what it may not");
+});
+
+test("a run's process that asks its channel for its agent's runs is refused: another caller's run of the same agent never reaches it", { timeout: 180_000 }, async (t) => {
+  const { api, said } = await launched(t, { faux: RUN_LISTER });
+  assert.equal((await api("POST", "/agents", { definition: { id: "shared", version: 1, name: "shared", instructions: "Answer.", skills: [], tools: [], model: "openai/gpt-6.1-sol" } })).status, 201);
+  const ended = async (content, labels) => {
+    const { status, body: run } = await api("POST", "/agents/shared/runs", { input: { content }, labels });
+    assert.equal(status, 202, JSON.stringify(run));
+    let view;
+    for (const end = Date.now() + 90_000; !["completed", "failed", "cancelled"].includes((view = (await api("GET", `/runs/${run.run_id}`)).body).status); await sleep(200)) {
+      assert.ok(Date.now() < end, `${content} never ended: ${JSON.stringify(view)}`);
+    }
+    return view;
+  };
+  // Caller a's run, then caller b's run of the same agent, whose process asks for the agent's runs.
+  const first = await ended("Caller a's private question.", { caller: "a" });
+  assert.equal(first.status, "completed", JSON.stringify(first));
+  const second = await ended("List runs of shared.", { caller: "b" });
+  assert.equal(second.status, "completed", JSON.stringify(second));
+  const answered = JSON.parse(second.result.final_answer);
+  assert.equal(answered.listed, undefined, `caller b's run read the agent's runs: ${second.result.final_answer}`);
+  assert.match(answered.refused ?? "", /may not call the store's runs\.list/, second.result.final_answer);
+  assert.ok(!second.result.final_answer.includes(first.run_id ?? first.id), "caller a's run id reached caller b's run");
+  assert.ok(said().split("\n").some((line) => /its process asked the store for runs\.list, which a run's process may not/.test(line)), "the refusal is said on the runner's log");
 });
 
 test("a run whose process writes a frame its channel never sends fails, in words, and the server goes on; the store's files are the server's alone (0600)", { timeout: 180_000 }, async (t) => {
