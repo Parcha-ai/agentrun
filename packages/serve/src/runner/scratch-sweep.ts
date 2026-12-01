@@ -12,7 +12,7 @@ import { readdir } from "node:fs/promises";
 import { join } from "node:path";
 import { FINAL_STATES, type Store } from "../store/index.js";
 import { sweepAside, sweepScratch } from "./cli-run-spec.js";
-import { scratchHold } from "./scratch-hold.js";
+import { scratchHold } from "../store/scratch-hold.js";
 
 /** Most run folders one start sweeps (kept folders do not count): what is left past it is swept at the next start. */
 export const SCRATCH_SWEEP_LIMIT = 500;

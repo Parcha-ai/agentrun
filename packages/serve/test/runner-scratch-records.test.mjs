@@ -1,5 +1,5 @@
 // A run's scratch folder (its CLI's working directory) swept on the real store's word, under the scratch's hold
-// (runner/cli-run-spec.ts sweepScratch and sweepAtStart, runner/scratch-hold.ts, runner/scratch-sweep.ts). The store moves
+// (runner/cli-run-spec.ts sweepScratch and sweepAtStart, store/scratch-hold.ts, runner/scratch-sweep.ts). The store moves
 // a run's epoch on by one when the run ends or parks, before the claim's release sweeps, so an epoch above the claim's says
 // no later claim holds the scratch: only a runner on the row at that epoch, with its folder laid, does. Rows S1, S1b, S2,
 // S3 and S4 were first written in this sweep's security review; they are kept as written there, but for recorded() reading
@@ -22,7 +22,7 @@ import { queued, storeOn } from "./store-helpers.mjs";
 
 // Read by name, so the file loads and each row fails on its own on a build before the hold (the rows' red run on main).
 const { sweepAtStart, sweepScratch } = spec;
-const scratchHold = (await import("../dist/runner/scratch-hold.js").catch(() => ({ scratchHold: () => undefined }))).scratchHold;
+const scratchHold = (await import("../dist/store/scratch-hold.js").catch(() => ({ scratchHold: () => undefined }))).scratchHold;
 
 async function laid(t) {
   const top = await mkdtemp(join(process.env.TMPDIR ?? tmpdir(), "scratch-records-"));
@@ -453,7 +453,7 @@ test("a second call in this process on a lock file another call holds never lets
   await tookIt;
   const second = scratchHold(data, other, 5_000)(async () => "had").catch((error) => error.name);
   await sleep(100);
-  const holdUrl = new URL("../dist/runner/scratch-hold.js", import.meta.url).href;
+  const holdUrl = new URL("../dist/store/scratch-hold.js", import.meta.url).href;
   const { stdout } = await promisify(execFile)(process.execPath, ["--input-type=module", "-e", `const { scratchHold } = await import(${JSON.stringify(holdUrl)}); process.stdout.write(await scratchHold(${JSON.stringify(data)}, "run-1", 300)(async () => "had").catch((error) => error.name));`]);
   letGo();
   await first;

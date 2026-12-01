@@ -1,18 +1,22 @@
-// The hold on a run's scratch folder (`<data>/scratch/<agent>/<run>`) that a claim's start and every sweep of the folder
-// take, across every runner on the data directory. A claim's start reads the store and lays its own folder under it; a
-// sweep reads the store and moves the scratch aside under it, in one rename, then removes what it set aside once it has
-// let go (cli-run-spec.ts setAside), so a hold lasts that one rename however much the scratch holds: a lock file is
-// shared by 1 in 256 runs, and a claim that waits past SCRATCH_HOLD_WAIT_MS for one is refused for good. A sweep's
-// reading that no claim holds the scratch is still true when it moves it: a claim made after that reading lays its
-// folder only once the sweep has let go.
+// The hold on a run's scratch folder (`<data>/scratch/<agent>/<run>`) that a claim's start and every sweep of the
+// folder take, across every runner on the data directory. A claim's start reads the store and lays its own folder under
+// it; a sweep reads the store and moves the scratch aside under it, in one rename, then removes what it set aside once
+// it has let go (runner/cli-run-spec.ts setAside), so a hold lasts that one rename however much the scratch holds: a
+// lock file is shared by 1 in 256 runs, and a claim that waits past SCRATCH_HOLD_WAIT_MS for one is refused for good. A
+// sweep's reading that no claim holds the scratch is still true when it moves it: a claim made after that reading lays
+// its folder only once the sweep has let go.
 //
 // The hold is SQLite's EXCLUSIVE lock, as the data root's server lock is (server-lock.ts): one connection holds it, the
 // kernel drops it when the process dies, and a second connection is refused it whether it is in another process or in
 // this one. A run's id picks one of 256 lock files under `<data>/scratch-holds` (0700, the server's alone: a run's own
-// process on a slot never takes it, its runner takes it for it), so the files never pile up and two runs rarely share one.
-// Each lock file is 0600 and never removed, so no take races an unlink. Neither the folder nor a lock file is ever
-// followed through a link: a link at either refuses the hold. Linux only, as the sweep it guards is (cli-run-spec.ts
-// removeEntry, on Mode 1's no-follow Workspace, beneath.ts): nothing here is made for another system.
+// process on a slot never takes it, its runner takes it for it), so the files never pile up and two runs rarely share
+// one. Each lock file is 0600 and never removed, so no take races an unlink. Neither the folder nor a lock file is ever
+// followed through a link: a link at either refuses the hold. Linux only, as the sweep it guards is
+// (runner/cli-run-spec.ts removeEntry, on Mode 1's no-follow Workspace, workspace/beneath.ts): nothing here is made for
+// another system.
+//
+// It lives in the store, not beside the runner that takes it, because only the store takes a SQLite driver or runs a
+// PRAGMA (scripts/store-sql-guard.test.mjs): the lock files hold no state, but the lock is SQLite's.
 import { createHash } from "node:crypto";
 import { constants } from "node:fs";
 import { lstat, mkdir, open } from "node:fs/promises";

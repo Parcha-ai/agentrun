@@ -100,7 +100,7 @@ test("a data directory with no scratch folder, or a store that fails on a row, n
 
 test("an earlier claim's folder its CLI left read-only (0500) is swept with the rest, never kept", { skip: process.getuid?.() === 0 && "root can remove read-only folders" }, async (t) => {
   const { sweepScratch } = await import("../dist/runner/cli-run-spec.js");
-  const { scratchHold } = await import("../dist/runner/scratch-hold.js");
+  const { scratchHold } = await import("../dist/store/scratch-hold.js");
   const { dir, lay } = laid(t);
   lay("agent-a", "run-x", 1);
   lay("agent-a", "run-x", 2);

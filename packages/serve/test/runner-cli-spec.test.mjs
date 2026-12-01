@@ -425,7 +425,7 @@ const recordedAt = (epoch, runner = null) => async () => ({ epoch, runner });
 
 test("a claim's end sweep keeps the scratch for a later claim the store records holding it, else takes it whole, and the agent's folder once no run's is in it", async (t) => {
   assert.equal(typeof spec.sweepScratch, "function", "runner/cli-run-spec.js exports sweepScratch");
-  const { scratchHold } = await import("../dist/runner/scratch-hold.js");
+  const { scratchHold } = await import("../dist/store/scratch-hold.js");
   const dir = mkdtempSync(join(process.env.TMPDIR ?? tmpdir(), "runner-cli-sweep-"));
   t.after(() => rmSync(dir, { recursive: true, force: true }));
   const hold = scratchHold(dir, "run-1");
@@ -453,7 +453,7 @@ test("a claim's end sweep keeps the scratch for a later claim the store records 
 // state does nothing more.
 test("a sweep cut off partway is finished by the run's next sweep, and an earlier claim's leftovers never outlive the run", async (t) => {
   assert.equal(typeof spec.sweepAtStart, "function", "runner/cli-run-spec.js exports sweepAtStart");
-  const { scratchHold } = await import("../dist/runner/scratch-hold.js");
+  const { scratchHold } = await import("../dist/store/scratch-hold.js");
   const dir = mkdtempSync(join(process.env.TMPDIR ?? tmpdir(), "runner-cli-sweep-"));
   t.after(() => rmSync(dir, { recursive: true, force: true }));
   const hold = scratchHold(dir, "run-1");
@@ -493,7 +493,7 @@ test("a CLI claim's release reads the store at its end: a follow-up claimed sinc
 // A claim whose start cannot have its run's scratch hold within the wait (another claim or sweep keeps it) is refused for
 // good: the run fails in words that say so, its harness never started, and the runner does not take it up again unseen.
 test("a CLI claim whose scratch hold stays taken past its wait is refused: the run fails in words, its harness never started", async (t) => {
-  const { scratchHold } = await import("../dist/runner/scratch-hold.js");
+  const { scratchHold } = await import("../dist/store/scratch-hold.js");
   const gateway = await responsesGateway(t, "Never asked.");
   const env = { AGENT_MODEL_BASE_URL: gateway.origin, AGENT_MODEL_API_KEY: `not-a-secret-${"gateway"}`, [OPENCODE_STANDIN_ENV]: JSON.stringify({ command: process.execPath, args: [STAND_IN] }) };
   let letGo;
