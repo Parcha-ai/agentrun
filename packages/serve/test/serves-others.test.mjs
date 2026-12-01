@@ -84,7 +84,7 @@ test("the runner leg: a runner apart serves others unless its server's answer wa
   const proven = { reach: "ok", verified: true, fresh: true, servesOthers: false };
   assert.equal(await mod.servesOthers({ runner: { placement: "separate" } }), true, "no server facts at all");
   // The hosted runner's shape: a store URL and nothing else of whom its server serves (none of the three names).
-  assert.equal(await mod.servesOthers({ env: { NODE_ENV: "production", AGENTRUN_IN_IMAGE: "1", AGENTRUN_STORE_URL: "postgres://runner:not-a-secret@db.example.test/agents" }, runner: { placement: "separate" } }), true, "a runner apart on a store's URL");
+  assert.equal(await mod.servesOthers({ env: { NODE_ENV: "production", AGENTRUN_IN_IMAGE: "1", AGENTRUN_STORE_URL: "postgres://db.example.test/agents" }, runner: { placement: "separate" } }), true, "a runner apart on a store's URL");
   for (const [field, value] of [["reach", "unreachable"], ["verified", false], ["fresh", false], ["servesOthers", true], ["servesOthers", undefined]]) {
     assert.equal(await mod.servesOthers({ runner: { placement: "separate", server: { ...proven, [field]: value } } }), true, `${field}: ${value}`);
   }
