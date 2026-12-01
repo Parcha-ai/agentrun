@@ -199,7 +199,7 @@ test("a run that sends no model key (held, on a --faux runner, faux-pinned) gran
           const row = `${where}, ${name}${parallel ? " + Parallel" : ""}, ${pick}`;
           got[row] = await claim(server, parallel, pick, env, own);
           // native: pi has no own search; a faux model has no hosted one, nor does a run behind a gateway, nor OpenRouter's default model.
-          const noNative = name === "gateway" ? "unavailable: no native search for pi behind a gateway" : own.model ? "unavailable: no native search for faux/faux-1" : "unavailable: no native search for openrouter/openai/gpt-6.1-terra";
+          const noNative = name === "gateway" ? "unavailable: no native search for pi behind a gateway" : own.model ? "unavailable: no native search for faux/faux-1" : "unavailable: no native search for openrouter/particle-ai/particle-1";
           want[row] = pick === "native" ? { web_search: noNative, laid: [] } : parallel ? { web_search: "parallel", laid: ["PARALLEL_API_KEY"] } : { web_search: "firecrawl-keyless", laid: [] };
         }
       }

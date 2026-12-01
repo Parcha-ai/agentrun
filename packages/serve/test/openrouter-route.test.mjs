@@ -111,14 +111,14 @@ test("or-7: a claude-agent run through OpenRouter is priced by OpenRouter's cata
   if (cacheRead("openrouter", "anthropic/claude-sonnet-5.5") === 0.1 && cacheRead("anthropic", "claude-sonnet-5-5") === 0.2) assert.notEqual(viaOpenRouter, direct);
 });
 
-test("or-8: no model here names OpenRouter's key first, and claude-agent's names it too; a direct provider's key still wins the default", async () => {
+test("or-8: no model here names OpenRouter's key first, and claude-agent's names it too; a direct provider's key still wins the default, but pi's Particle-1", async () => {
   const { ADD_A_KEY, hostModel } = await import("../dist/model.js");
   assert.equal(ADD_A_KEY, "add a model key in Settings → Model keys, or set OPENROUTER_API_KEY, ANTHROPIC_API_KEY, OPENAI_API_KEY or PARTICLE_API_KEY where AgentRun starts.");
   assert.equal((await modelOn("anthropic-messages", {}, undefined, "claude-agent")).why, "No model yet for claude-agent: add an OpenRouter or Anthropic key in Settings → Model keys, or set OPENROUTER_API_KEY or ANTHROPIC_API_KEY where AgentRun starts.");
   // OpenRouter alone: a default for every harness.
-  assert.deepEqual(["pi", "claude-agent", "codex"].map((h) => hostModel(ONLY, "default", h)), ["openrouter/openai/gpt-6.1-terra", "anthropic/claude-sonnet-5.5", "openai/gpt-6.1-terra"]);
-  // Beside Anthropic's key: Anthropic's for pi and claude-agent, OpenRouter's for codex.
-  assert.deepEqual(["pi", "claude-agent", "codex"].map((h) => hostModel({ ...ONLY, ANTHROPIC_API_KEY: OWN }, "default", h)), ["anthropic/claude-sonnet-5-5", "anthropic/claude-sonnet-5-5", "openai/gpt-6.1-terra"]);
+  assert.deepEqual(["pi", "claude-agent", "codex"].map((h) => hostModel(ONLY, "default", h)), ["openrouter/particle-ai/particle-1", "anthropic/claude-sonnet-5.5", "openai/gpt-6.1-terra"]);
+  // Beside Anthropic's key: Anthropic's for claude-agent, OpenRouter's for codex, and pi keeps OpenRouter's Particle-1.
+  assert.deepEqual(["pi", "claude-agent", "codex"].map((h) => hostModel({ ...ONLY, ANTHROPIC_API_KEY: OWN }, "default", h)), ["openrouter/particle-ai/particle-1", "anthropic/claude-sonnet-5-5", "openai/gpt-6.1-terra"]);
 });
 
 test("or-4: claude-agent on OpenRouter alone: each request through its proxy to https://openrouter.ai/api/v1/messages, the key as a bearer token and no x-api-key, Anthropic's own id on the wire", { timeout: 60_000 }, async (t) => {
@@ -179,7 +179,7 @@ test("or-6: a server with only OPENROUTER_API_KEY runs every harness, each with 
   const harnesses = (await api("GET", "/capabilities")).body.harnesses;
   // How many fit at once is this host's memory (admission.test.mjs); the memory a run takes is the harness's own.
   const row = (id) => { const { max_concurrent_runs, models: _models, ready_models: _ready, free_models: _free, label: _label, promises: _promises, ...offer } = harnesses.find((h) => h.id === id); return offer; };
-  assert.deepEqual(row("pi"), { id: "pi", available: true, steer: true, default_model: "openrouter/openai/gpt-6.1-terra", run_memory_mib: 128 });
+  assert.deepEqual(row("pi"), { id: "pi", available: true, steer: true, default_model: "openrouter/particle-ai/particle-1", run_memory_mib: 128 });
   assert.deepEqual(row("claude-agent"), { id: "claude-agent", available: true, steer: true, default_model: "anthropic/claude-sonnet-5.5", run_memory_mib: 288 });
   assert.deepEqual(row("codex"), { id: "codex", available: true, steer: false, default_model: "openai/gpt-6.1-terra", run_memory_mib: 192 });
   for (const [id, definition] of [

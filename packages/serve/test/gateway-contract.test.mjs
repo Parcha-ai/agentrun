@@ -216,7 +216,7 @@ for (const [harness, model] of [["claude-agent", CLAUDE_OR_MODEL], ["codex", COD
 }
 
 /** pi's default on OpenRouter alone (capabilities' `provider/model-id`): undefined until it is set. */
-const PI_OR_DEFAULT = "openrouter/openai/gpt-6.1-terra";
+const PI_OR_DEFAULT = "openrouter/particle-ai/particle-1";
 
 test("pi on OPENROUTER_API_KEY alone: its default model, on pi-ai's own openrouter provider, keyed by OPENROUTER_API_KEY and priced (red on main: pi has no default)", { timeout: 60_000, skip: !PI_OR_DEFAULT && "pi's default id on OpenRouter alone is not set yet" }, async (t) => {
   withEnv(t, { OPENROUTER_API_KEY: OR_KEY }, NAMES);

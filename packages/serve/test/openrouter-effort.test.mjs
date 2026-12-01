@@ -2,7 +2,7 @@
 // as each harness's route sends it to OpenRouter. Each request is sent to https://openrouter.ai as serve builds the
 // route, through a fetch that records it and hands it to a loopback gateway (fixtures/faux-gateway.mjs) to answer: no
 // real key, no network.
-//   - pi, on pi-ai's openrouter provider for its default (openrouter/openai/gpt-6.1-sol): POST /api/v1/chat/completions
+//   - pi, on pi-ai's openrouter provider for its default (openrouter/particle-ai/particle-1): POST /api/v1/chat/completions
 //     with OpenRouter's `reasoning: { effort }`;
 //   - claude-agent, on the pinned Agent SDK and CLI: POST /api/v1/messages with adaptive thinking and
 //     `output_config.effort`;
@@ -57,7 +57,7 @@ async function turn(t, adapter, level) {
 
 test("pi on OpenRouter alone: its default's request carries OpenRouter's reasoning effort at each level, to /api/v1/chat/completions with the key as a bearer token", { timeout: 60_000 }, async (t) => {
   const { models, model } = await runModels(ONLY, undefined);
-  assert.equal(`${model.provider}/${model.modelId}`, "openrouter/openai/gpt-6.1-terra");
+  assert.equal(`${model.provider}/${model.modelId}`, "openrouter/particle-ai/particle-1");
   const full = models.getModel(model.provider, model.modelId);
   const provider = models.getProvider(model.provider);
   for (const level of LEVELS) {

@@ -72,19 +72,21 @@ export const MODEL_NODES = ["agent", "decide", "extract", "report"] as const;
  *  from, each with the model a run gets on its key when neither its revision nor the host names one: the provider's
  *  capable everyday model, not its dearest (Claude Sonnet 5.5, $2 in and $10 out per million tokens, and GPT-6.1 Terra,
  *  $1 in and $5 out). `harnesses`: those that run on the key, pi on any model of it and the harnesses that talk to that
- *  provider's own API (OpenAI's: codex and opencode); OpenRouter's runs them all. `models`: a harness's own default on the
- *  key where it is not `model`. On OpenRouter:
- *  pi's is GPT-6.1 Terra on pi-ai's openrouter provider (/chat/completions, the key as a bearer token, as OpenRouter's docs
+ *  provider's own API (OpenAI's: codex and opencode); OpenRouter's runs them all. `byVendor`: an adapter harness's own
+ *  default on the key, by its wire's vendor, where it is not `model`. On OpenRouter:
+ *  pi's is Particle-1 on pi-ai's openrouter provider (/chat/completions, the key as a bearer token, as OpenRouter's docs
  *  name it; its Anthropic models go to /v1/messages with the key in x-api-key, which the docs do not), claude-agent's
  *  Claude Sonnet 5.5 and codex's and opencode's GPT-6.1 Terra, each through OpenRouter's own endpoint for the harness
- *  (adapters.ts). The row order is the order a default is taken in: a direct provider's key wins over OpenRouter's. */
-export const MODEL_KEYS: readonly { id: string; label: string; field: string; model: string; harnesses: readonly string[]; byVendor?: Readonly<Record<string, string>> }[] = Object.freeze([
+ *  (adapters.ts). The row order is the order a default is taken in: a direct provider's key wins over OpenRouter's. A row
+ *  that gives a harness Particle-1 (`particle`: Particle's, then OpenRouter's) wins for it over any other (keyRow), so pi
+ *  runs Particle-1 wherever a key here reaches it. */
+export const MODEL_KEYS: readonly { id: string; label: string; field: string; model: string; harnesses: readonly string[]; byVendor?: Readonly<Record<string, string>>; particle?: true }[] = Object.freeze([
   { id: "anthropic", label: "Anthropic", field: "ANTHROPIC_API_KEY", model: "anthropic/claude-sonnet-5-5", harnesses: onVendor("anthropic") },
   { id: "openai", label: "OpenAI", field: "OPENAI_API_KEY", model: "openai/gpt-6.1-terra", harnesses: onVendor("openai") },
   // Particle's direct API is Chat Completions; the adapter harnesses need Messages or HTTP Responses.
-  { id: "particle", label: "Particle", field: "PARTICLE_API_KEY", model: "particle/particle-1", harnesses: [DEFAULT_HARNESS] },
+  { id: "particle", label: "Particle", field: "PARTICLE_API_KEY", model: "particle/particle-1", harnesses: [DEFAULT_HARNESS], particle: true },
   // OpenRouter serves both wires: every harness runs on its key, an adapter harness on its wire's vendor's model there.
-  { id: "openrouter", label: "OpenRouter", field: "OPENROUTER_API_KEY", model: "openrouter/openai/gpt-6.1-terra", harnesses: [DEFAULT_HARNESS, ...ADAPTER_FACTS.map((facts) => facts.id)], byVendor: { anthropic: "anthropic/claude-sonnet-5.5", openai: "openai/gpt-6.1-terra" } },
+  { id: "openrouter", label: "OpenRouter", field: "OPENROUTER_API_KEY", model: "openrouter/particle-ai/particle-1", harnesses: [DEFAULT_HARNESS, ...ADAPTER_FACTS.map((facts) => facts.id)], byVendor: { anthropic: "anthropic/claude-sonnet-5.5", openai: "openai/gpt-6.1-terra" }, particle: true },
 ]);
 
 /** pi, and the built-in adapter harnesses whose wire (their facts') runs `vendor`'s models: those that talk to its own API. */
@@ -115,6 +117,15 @@ const rowModel = (row: (typeof MODEL_KEYS)[number], harness: string, env: NodeJS
   const vendor = facts && wireOf(facts.wire)?.vendor;
   return (vendor ? row.byVendor?.[vendor] : undefined) ?? row.model;
 };
+
+/** The key row whose default `harness` takes on `env`: the first of MODEL_KEYS whose key is here (a placeholder behind a
+ *  base URL counts) and that runs `harness`, but one that gives it Particle-1 ahead of any (`particle`, where the harness
+ *  takes the row's own model, as pi does, never a vendor's: Particle's, then OpenRouter's), so pi runs Particle-1 wherever
+ *  a key here reaches it, beside Anthropic's or OpenAI's. */
+function keyRow(env: NodeJS.ProcessEnv, harness: string): (typeof MODEL_KEYS)[number] | undefined {
+  const held = MODEL_KEYS.filter((row) => env[row.field] && (row.harnesses.includes(harness) || keyHarnesses(row, env).includes(harness)));
+  return held.find((row) => row.particle && rowModel(row, harness, env) === row.model) ?? held[0];
+}
 
 /** What a person does when no model runs here: add a model provider's key in the console, or set one where AgentRun
  *  starts (MODEL_KEYS' fields), OpenRouter's named first, as its one key runs every harness. The order a default is
@@ -160,7 +171,7 @@ export const harnessRuns = (env: NodeJS.ProcessEnv, id: string, harness: string)
 /** The model a revision that names none runs on with `harness`, for `tier`: the tier's own variable, else the harness's
  *  own (harnessModelOf: AGENT_MODEL_CODEX), else AGENT_MODEL,
  *  each only when `harness` runs it (harnessRuns; one it can't is skipped, never an error), else that of the first of
- *  MODEL_KEYS whose key is here (a placeholder behind a base URL counts) and that `harness` runs on, else, in a run's
+ *  MODEL_KEYS whose key is here and that `harness` runs on, one that gives it Particle-1 first (keyRow), else, in a run's
  *  process that holds none of those keys, the one the server's keys gave it (DEFAULT_MODEL_ENV), else, where `harness`
  *  runs it (pi, a harness on a wire the route translates it onto), the first model of the Ollama here that calls tools
  *  (localDefault). Undefined when none is: the harness has no default here. */
@@ -176,7 +187,7 @@ function settingsModel(env: NodeJS.ProcessEnv, tier: Tier, harness: string): str
   if (PLAN_HARNESSES.includes(harness) && signedIn(env) && !env.AGENT_MODEL_BASE_URL) return `${PLAN_PROVIDER}/${planModel(env)}`;
   // On Claude Code's login on this machine, claude-agent runs Anthropic's model on it by default (provider.ts).
   if (onClaudeLogin(env, harness)) return LOGIN_DEFAULT_MODEL;
-  const row = MODEL_KEYS.find((row) => env[row.field] && (row.harnesses.includes(harness) || keyHarnesses(row, env).includes(harness)));
+  const row = keyRow(env, harness);
   return row ? rowModel(row, harness, env) : env[DEFAULT_MODEL_ENV] || undefined;
 }
 
