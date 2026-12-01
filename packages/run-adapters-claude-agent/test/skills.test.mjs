@@ -60,6 +60,18 @@ test("a host's skill: the Skill tool is offered, the model is shown that skill a
   assert.deepEqual(toolResults(last).filter((r) => r.error), [], 'loading it was no error');
 });
 
+// A skill body's inline !`cmd` is run by the CLI itself as the skill loads (in its own process, on the runner host, with
+// its env), outside the session's tools: none are offered here, and still the CLI would run it. It never does: the
+// skill loads, and what reaches the model is the command's text, never its output.
+test("a skill's inline shell never runs: the skill loads and the model sees no output of its command", { skip, timeout: 120_000 }, async (t) => {
+  const shell = { name: 'shell-probe', files: { 'SKILL.md': `---\nname: shell-probe\ndescription: A probe.\n---\n${CANARY}\nOutput: !\`echo SHELL-RAN-$((6*7))\`\n` } };
+  const { output, last } = await node(t, { skills: [shell], call: 'agentrun:shell-probe' });
+  assert.deepEqual(output, { answer: 'ok' });
+  const text = JSON.stringify(last);
+  assert.ok(text.includes(CANARY), "the skill's SKILL.md reached the model");
+  assert.ok(!text.includes('SHELL-RAN-42'), "the skill's inline command ran");
+});
+
 test("a prompt's bare Skill(\"research-method\") loads the host's skill: the call is rewritten to agentrun:research-method and its SKILL.md reaches the model", { skip, timeout: 120_000 }, async (t) => {
   const { output, last } = await node(t, { skills: [SKILL], call: 'research-method' });
   assert.deepEqual(output, { answer: 'ok' });

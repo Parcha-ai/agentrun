@@ -105,6 +105,22 @@ test("the CLI is started with the host's tools only, no settings, no sign-in and
   assert.equal(env.CLAUDE_AGENT_SDK_CLIENT_APP, 'agentrun-claude-agent');
 });
 
+// A skill's inline `!`cmd`` would be run by the CLI itself as the skill loads: on the runner host, with the CLI's env,
+// outside the session's tools and its box. The CLI is told never to, as a --settings setting (the SDK's `settings`), with
+// skills or without.
+test("the CLI never runs a skill's inline shell: its settings carry disableSkillShellExecution, with skills and without", async (t) => {
+  const skill = { name: 'research-method', files: { 'SKILL.md': '---\nname: research-method\ndescription: d\n---\nbody\n' } };
+  for (const skills of [undefined, [skill]]) {
+    const seen = [];
+    const { adapter } = await claude(t, { ...(skills ? { skills } : {}), script: ['call submit {"value":{"answer":"ok"}}'], sdk: { onQuery: (options) => seen.push(options) } });
+    const runNode = createHarnessRunner(adapter, { store: memorySessionStore() });
+    assert.deepEqual(await runNode({ kind: 'agent', label: 'q', system: [], user: 'Go.', schema: SCHEMAS.Out, tools: [] }), { answer: 'ok' });
+    const [options] = seen;
+    assert.equal(options.plugins !== undefined, skills !== undefined, 'the skills plugin is loaded with skills only');
+    assert.equal(options.settings?.disableSkillShellExecution, true, `skills: ${skills ? 'yes' : 'no'}; settings: ${JSON.stringify(options.settings)}`);
+  }
+});
+
 // A host tool the host marks deferred (its catalog past the threshold, found by the host's tools_search and run by its
 // tools_call) is never listed to the CLI, as no harness lists one (the kernel's tool bridge): a run whose own tool search
 // is off (a model the host's route translates) keeps its context for the tools it lists.
