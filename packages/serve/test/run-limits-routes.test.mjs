@@ -102,10 +102,10 @@ test("a trigger's target takes limits: its runs start with them, capped at their
   await follow(api, first.run_id, ["completed"]);
 });
 
-test("capabilities say this server keeps a run's budgets and enforces none of them yet", async (t) => {
+test("capabilities say this server enforces a run's per-provider allowances, and not its time/other split", async (t) => {
   const { api } = await serve(t, { runner: false });
   const caps = (await api("GET", "/capabilities")).body;
-  assert.deepEqual(caps.budgets, { limits: false });
+  assert.deepEqual(caps.budgets, { limits: false, allowances: true });
 });
 
 /** A run of `id` under budgets of $0.05 in all, paused at that cap: its first request (least $0.1024) is refused. */
