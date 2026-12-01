@@ -8493,6 +8493,7 @@ class RunCreate(_RunCreateRequired, total=False):
     effort: Effort
     max_cost_usd: float
     quote_id: str
+    revision: str
     limits: RunCreateLimits
     model_key: str
     keys: dict[str, str]

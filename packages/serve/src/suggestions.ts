@@ -27,6 +27,7 @@ import type { Settings } from "./store/index.js";
 import type { UsageEventName } from "./telemetry.js";
 import { memoryFiles, PackageError, readPackage } from "./templates.js";
 import { isObject, type Json, unknownFields } from "./validate.js";
+import { BODY_FIELDS } from "./body-fields.js";
 
 /** The bundled template a scan runs. */
 export const SCOUT_TEMPLATE = "agent-scout";
@@ -768,7 +769,7 @@ export class Suggestions {
    *  row is reserved and the scout and its run's input answered, with nothing started: the host starts that run and
    *  binds it, sending `run_id` with the reservation's `scan`, or releases it, sending the `scan` alone. */
   async scan(body: Json): Promise<{ status: 200 | 202; body: Json }> {
-    const issues = unknownFields(body, ["repo", "start", "run_id", "scan"]);
+    const issues = unknownFields(body, BODY_FIELDS.scanForSuggestions);
     if (issues.length) throw invalid(issues);
     const repo = repoOf(body.repo);
     const host = body.start !== undefined;
@@ -934,7 +935,7 @@ export class Suggestions {
   /** POST /v2/suggestions/{id}/create: the agent made here and its pull request opened (or what is missing to). A
    *  suggestion created already answers as it is; one whose agent was made but whose pull request failed opens only that. */
   async create(id: string, body: Json, signal?: AbortSignal): Promise<{ status: 200 | 201; body: Json }> {
-    const issues = unknownFields(body, ["name"]);
+    const issues = unknownFields(body, BODY_FIELDS.createSuggestedAgent);
     if (body.name !== undefined && !(typeof body.name === "string" && body.name.trim().length >= 3 && body.name.trim().length <= 60)) issues.push({ field: "name", reason: "invalid", message: "name is the agent's name: 3 to 60 characters" });
     if (issues.length) throw invalid(issues);
     const item = await this.need(id);

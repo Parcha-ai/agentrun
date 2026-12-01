@@ -9,7 +9,8 @@ import { appJwt, GITHUB_FIELDS, GITHUB_SCOPE, GITHUB_WEB, githubCall, githubTarg
 import type { SealedSettingsOverStore } from "./sealed-settings-store.js";
 import { registerSecretPage, registerSecretWrite } from "./secret-writes.js";
 import type { Held } from "./template-github-permissions.js";
-import { isObject, type Json } from "./validate.js";
+import { isObject, unknownFields, type Json } from "./validate.js";
+import { BODY_FIELDS } from "./body-fields.js";
 
 // Connecting a GitHub App seals its key and webhook secret (the webhook secret signs every GitHub delivery this server
 // takes), and disconnecting drops them: each a secret write, from the owner's session alone, whatever its request.
@@ -210,7 +211,7 @@ export class GitHubConnect {
   /** POST /integrations/github/connect: the form the console posts to GitHub (its action, with the state, and the
    *  manifest), refused while GitHub could not reach this server, nothing could be kept, or an App is connected. */
   start(body: Json, origin: string): { action: string; manifest: Json; state: string } {
-    const issues = Object.keys(body).filter((key) => key !== "org" && key !== "contents").map((key) => ({ field: key, reason: "not_allowed", message: `The body keeps no field ${key}.` }));
+    const issues = unknownFields(body, BODY_FIELDS.connectGitHub);
     if (body.org !== undefined && !(typeof body.org === "string" && LOGIN.test(body.org))) issues.push({ field: "org", reason: "invalid", message: "org is a GitHub organization's login: the App is made under it (absent: under the signed-in GitHub user)" });
     if (body.contents !== undefined && body.contents !== "read" && body.contents !== "write") issues.push({ field: "contents", reason: "not_an_option", message: "contents is read (the default) or write: write lets suggested agents open pull requests that add files" });
     if (issues.length) throw invalid(issues);

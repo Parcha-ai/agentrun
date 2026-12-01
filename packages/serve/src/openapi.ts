@@ -4403,6 +4403,7 @@ const FIELD_EXTENSIONS: Record<string, Record<string, Json>> = {
     },
   },
   RunCreate: {
+    revision: { type: "string", description: "The agent's revision the run starts on: one of its revisions' ids (GET /agents/{agent_id}/revisions `revisions[].revision`), an older one or the current. Default the agent's current revision (GET /agents/{agent_id} `revision`). An id that is not one of the agent's revisions is 422 not_an_option under `revision`, nothing started." },
     limits: RUN_LIMITS,
     model_key: RUN_MODEL_KEY,
     keys: RUN_TOOL_KEYS,

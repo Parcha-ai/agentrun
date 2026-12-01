@@ -15,6 +15,7 @@ import { ID, type Json, unknownFields } from "./validate.js";
 import { type Entry, isWorkspaceError, type Workspace, workspaceAt } from "./workspace/index.js";
 import { outOfScope, workspaceNow } from "./workspace-scope.js";
 import { INPUTS_DIR } from "./inputs-dir.js";
+import { BODY_FIELDS } from "./body-fields.js";
 
 export { INPUTS_DIR };
 
@@ -53,7 +54,7 @@ const SHA256 = /^[0-9a-f]{64}$/;
  *  sent in one call, as its bytes arrive, under the root; a PUT's bytes, in its file's folder. */
 const INCOMING_TEMP = /^\.incoming\.\d+\.[0-9a-f]{12}\.tmp$/;
 const BYTES_TEMP = /^bytes\.\d+\.[0-9a-f]{12}\.tmp$/;
-const FIELDS = ["path", "size_bytes", "content_type", "sha256"];
+const FIELDS = BODY_FIELDS.createFile;
 /** What a file sent in one call takes in the query: its path, and when given its type and the hash its bytes must have. */
 const QUERY = ["path", "content_type", "sha256"];
 /** A request's types that say only "bytes", never the file's own: curl's `--data-binary` default and octet-stream. */

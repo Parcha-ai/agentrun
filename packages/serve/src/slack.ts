@@ -36,6 +36,7 @@ registerNotSecretWrite("testSlack", "A test send posts to the saved URL and writ
 registerNotSecretWrite("redeliverSlack", "A redelivery posts a logged message to the saved URL again and writes none.");
 
 import { SLACK_CHANNEL, slackUrlForms } from "./slack-url.js";
+import { BODY_FIELDS } from "./body-fields.js";
 export { SLACK_CHANNEL, slackUrlForms };
 /** The store setting that holds Slack's shortened URL, its events, when it was set, and why it is off. */
 export const SLACK_SETTING = "slack-out";
@@ -130,7 +131,7 @@ export class SlackPosts extends Webhooks {
    *  URL is sealed under a scope of its own before the setting that names it is written, and the one it replaces goes,
    *  retired (still cut from what runs say). */
   async saveSlack(body: Record<string, unknown>): Promise<{ created: boolean; view: SlackView }> {
-    const issues = unknownFields(body, ["url", "events"]);
+    const issues = unknownFields(body, BODY_FIELDS.saveSlack);
     let href: string | undefined;
     if (body.url !== undefined) {
       const url = typeof body.url === "string" && body.url.length <= MAX_URL ? URL.parse(body.url.trim()) : null;

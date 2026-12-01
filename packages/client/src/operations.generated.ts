@@ -1053,6 +1053,7 @@ export type RunCreate = {
   effort?: Effort;
   max_cost_usd?: number;
   quote_id?: string;
+  revision?: string;
   limits?: {
     time_usd: number;
     other_usd: number;

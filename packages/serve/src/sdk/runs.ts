@@ -29,6 +29,7 @@ import { championTextOf, releaseSdkCheck, reserveSdkCheck, type SdkWorkflowCheck
 import { sdkTakes, workflowDigest } from "../runner/workflow-first.js";
 
 import { SDK_WORKFLOW_RUNTIMES, sdkBindingOf, type SdkBinding } from "./runtimes.js";
+import { BODY_FIELDS } from "../body-fields.js";
 export { SDK_RUNTIMES, isSdkRuntime, type SdkRuntime } from "./runtimes.js";
 export type SdkUsage = {
   input_tokens: number | null;
@@ -340,7 +341,7 @@ export class SdkRuns {
     cli?: NonNullable<RunLaunch["cli_learning"]>,
   ) {
     if (this.lane !== (cli ? "cli" : "sdk")) refuse("The run must use its enrolled credential lane.");
-    only(body, cli ? ["runtime", "input", "instructions", "model"] : ["runtime", "platform", "input", "instructions", "model", "workflow_tools", "workflow_adapters", "started_at", "title", "labels"]);
+    only(body, cli ? ["runtime", "input", "instructions", "model"] : BODY_FIELDS.startSdkRun);
     const source = cli ? undefined : sdkBindingOf(body) ?? refuse("The SDK source needs a supported runtime; external requires a platform label of 1–80 characters without surrounding whitespace, controls or lone surrogates. Other runtimes do not take platform.");
     if (source && !SDK_WORKFLOW_RUNTIMES.includes(source.runtime) && (body.workflow_tools !== undefined || body.workflow_adapters !== undefined))
       refuse("External runs receive owner corrections; workflow_tools and workflow_adapters require a backend workflow bridge.");
@@ -623,7 +624,7 @@ export class SdkRuns {
       throw new ApiError("not_continuable", "This SDK run expired.");
   }
   async events(runId: string, body: Record<string, unknown>) {
-    only(body, ["sequence", "events"]);
+    only(body, BODY_FIELDS.sdkRunEvents);
     if (
       !Number.isSafeInteger(body.sequence) ||
       (body.sequence as number) < 1 ||

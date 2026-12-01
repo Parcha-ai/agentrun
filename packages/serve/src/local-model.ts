@@ -14,6 +14,7 @@ import { ollamaBase, ollamaModels, ollamaPull, type OllamaPullLine, ollamaVersio
 import { logLine } from "./print.js";
 import { registerSecretPage, registerSecretWrite } from "./secret-writes.js";
 import { isObject, unknownFields } from "./validate.js";
+import { BODY_FIELDS } from "./body-fields.js";
 
 // Owner-only: the machine's facts are the owner's, and a pull spends their disk and bandwidth.
 for (const operation of ["getLocalModel", "pullLocalModel"]) registerSecretWrite(operation, () => true);
@@ -226,7 +227,7 @@ export async function localModelView({ env, notOwn, machine, pulls }: LocalModel
  *  words otherwise), none under way (409 local_model_pulling). Answers the read surface with the pull started. */
 export async function pullLocalModel(deps: LocalModelDeps, body: unknown) {
   if (!isObject(body) || typeof body.tag !== "string") throw new ApiError("input_invalid", "Name the tag to pull: { \"tag\": \"<tag>\" }.", { fields: [{ field: "tag", reason: "missing", message: "required, a string" }] });
-  const extra = unknownFields(body, ["tag"]);
+  const extra = unknownFields(body, BODY_FIELDS.pullLocalModel);
   if (extra.length) throw new ApiError("input_invalid", extra.map((issue) => issue.message).join(" "), { fields: extra });
   if (!LOCAL_MODEL_TAGS.includes(body.tag)) throw new ApiError("input_invalid", `Only the tags this server recommends are pulled from here: ${LOCAL_MODEL_TAGS.join(", ")}.`, { fields: [{ field: "tag", reason: "not_an_option", message: `one of ${LOCAL_MODEL_TAGS.join(", ")}` }] });
   const refused = pullRefusal(deps.env, deps.notOwn);
