@@ -1615,7 +1615,8 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
   // GET /v2/live's measure of the event loop (liveness.ts), started once this server answers requests: a start's own
   // holds (loading, the store's open) are no stall of a server that serves.
   const loopWatch = options.loopWatch ?? new LoopWatch({ stallMs: liveStallMsOf(process.env) });
-  stops.push(async () => loopWatch.stop());
+  // A start that fails stops it first, before the store closes, as every timer it set is.
+  stops.unshift(async () => loopWatch.stop());
   // The packages served: the bundled ones, read and checked before the start, and those imported here, which the store
   // keeps and are checked again as they load (template-import.ts). One that no longer checks is left out, said in the log.
   const registry = new TemplateRegistry(templates);
