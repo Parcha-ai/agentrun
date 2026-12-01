@@ -1,4 +1,5 @@
 import { readFileSync } from 'node:fs';
+import { blockLabel } from './changes.mjs';
 import { isMain } from './is-main.mjs';
 import { getJson } from './release-ci-gate.mjs';
 
@@ -14,7 +15,8 @@ export function releaseEmbed({ tag, url, notes }) {
   }
   const [intro, upgrade] = notes.replace(/<!--[^]*?-->/g, '').trim()
     .split(/^\*\*Upgrading and going back:\*\*\s*$/m);
-  const summary = intro.split(/\n\s*\n/, 1)[0].replace(/\s+/g, ' ').trim();
+  // The first paragraph that is not only a block heading ("**Breaking:**", "**Breaking, by package:**"): the notes can open with one.
+  const summary = (intro.split(/\n\s*\n/).find(paragraph => !blockLabel.test(paragraph.trim())) ?? '').replace(/\s+/g, ' ').trim();
   const upgradeSection = upgrade?.trimStart().split(/^(?:#{1,6} +|\*\*[^*\n]+:\*\*[ \t]*$)/m, 1)[0];
   const upgradeNote = upgradeSection?.split(/\n(?:[ \t]*\n|(?=[-*] ))/, 1)[0]
     .replace(/^[-*] /, '').replace(/\s+/g, ' ').trim();
