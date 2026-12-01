@@ -2,7 +2,10 @@
 // raise), its sum against the cap, a raise that only raises, and the budgets a run stands under after its raises.
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import { budgetProviders } from "../dist/prices.js";
+import { CLAUDE_LOGIN_PROVIDER } from "../dist/claude-login.js";
+import { PLAN_PROVIDER } from "../dist/chatgpt-plan.js";
+import { MODEL_KEYS } from "../dist/model.js";
+import { budgetProviders, pricesInForce } from "../dist/prices.js";
 import { capOfBody, limitsBody, limitsIssues as issuesOf, limitsNowOf, limitsSumUsd, raisedLimits as raisedOf, runLimitsOf } from "../dist/run-limits.js";
 
 const fields = (issues) => issues.map((issue) => [issue.field, issue.reason]);
@@ -89,9 +92,16 @@ test("an allowance names a provider this server prices, as its charges name it: 
 });
 
 test("the providers an allowance may name: each GET /settings/prices lists, and each model provider whose key this server takes", () => {
-  const known = budgetProviders({ AGENTRUN_BROWSER_USD_PER_HOUR_NEWBROWSER: "1" });
-  for (const provider of ["daytona", "e2b", "modal", "browserbase", "kernel", "newbrowser", "anthropic", "openai", "openrouter"]) assert.ok(known.has(provider), provider);
-  for (const provider of ["Daytona", "ANTHROPIC", "chatgpt", "claude-login", ""]) assert.ok(!known.has(provider), provider);
+  const env = { AGENTRUN_BROWSER_USD_PER_HOUR_NEWBROWSER: "1" };
+  const known = budgetProviders(env);
+  // Read from the server's own price table and model keys, so the list can't drift from what it prices.
+  const prices = pricesInForce(env);
+  const listed = [...prices.compute, ...prices.browser].map((row) => row.provider);
+  assert.ok(listed.includes("daytona") && listed.includes("newbrowser"), JSON.stringify(listed));
+  assert.deepEqual([...known].sort(), [...new Set([...listed, ...MODEL_KEYS.map((key) => key.id)])].sort());
+  assert.ok(known.has("anthropic"));
+  // Never another case, nor a plan's sign-in, which bills its owner's plan and never a run.
+  for (const provider of ["Daytona", "ANTHROPIC", PLAN_PROVIDER, CLAUDE_LOGIN_PROVIDER, ""]) assert.ok(!known.has(provider), provider);
 });
 
 test("a raise of a run's budgets: every figure may rise and none may fall; one left out keeps its own; a new provider is added; the cap is the new sum", () => {

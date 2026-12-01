@@ -145,7 +145,8 @@ test("PATCH refuses a raise that lowers a budget, a cap beside budgets that is n
     assert.deepEqual([answer.status, ...fields(answer)], [422, ...expected], JSON.stringify([body, answer.body]));
   }
   const alone = await api("PATCH", `/runs/${runId}`, { max_cost_usd: 2 });
-  assert.match(alone.body.error.fields[0].fix, /limits/);
+  // The refusal says what to send: the same cap, as a raise of the run's other budget (its 0.03 and the 1.95 more).
+  assert.match(alone.body.error.fields[0].fix, /\{"limits":\{"other_usd":1\.98\}\}/, alone.body.error.fields[0].fix);
   const run = (await api("GET", `/runs/${runId}`)).body;
   assert.deepEqual([run.pending?.kind, run.cost.cap_usd], ["budget", 0.05], "a refused raise changes nothing");
   // A run started without budgets gains none by a raise; its cap alone is raised as before.
