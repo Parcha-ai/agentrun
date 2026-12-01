@@ -127,23 +127,35 @@ export function jevWebOf(env: NodeJS.ProcessEnv): ReturnType<typeof jevWebDecide
   const base = jevGatewayBase(env);
   const read = jevRunKeyOf(env);
   const now = read?.();
-  if (base === undefined || read === undefined || typeof now !== "string" || now.trim() === "") return jevWebDecider(null);
+  if (base === undefined || read === undefined || !hasKey(now)) return jevWebDecider(null);
   return jevWebDecider({ key: now, jevProvider: (options) => gatewayJevProvider(jevProvider, base, read, options.fetch), price: JEV_PUBLISHED_PRICING, fetch: send });
 }
 
 /** One Web for each environment a run's calls are given (main's run process hands process.env; the runner hands each
  *  claim its own), so one run's key, client, pages and breakers never serve another. */
-const webs = new WeakMap<NodeJS.ProcessEnv, Web>();
+const webs = new WeakMap<NodeJS.ProcessEnv, { web: Web; waitsOnRunKey: boolean }>();
+
+/** Whether `env`'s Web, made now, would rank on the gateway route but for the run's own model key, which it does not hold
+ *  yet (a run whose first key a message hands later): Jev on, no TypeSafe key handed, a gateway, a key reader laid, and no
+ *  key read from it. webOf makes that Web again, once, when the key comes. */
+function waitsOnRunKey(env: NodeJS.ProcessEnv): boolean {
+  if (planeOf(env).jev === "off" || webJevOff(env) || handedKeyOf(env, JEV_KEY_ENV) !== undefined || jevGatewayBase(env) === undefined) return false;
+  const read = jevRunKeyOf(env);
+  return read !== undefined && !hasKey(read());
+}
+const hasKey = (key: string | undefined): key is string => typeof key === "string" && key.trim() !== "";
 
 /** The run's Web. Each keyed provider either web tool asks has its key read here, once, from the variable its registry
  *  entry names. It starts with the server's keyless holds (web-holds.ts: its spawn environment's, and the server's own
  *  where it runs in the server), and hands each hold it meets back (reportHold), each logged as web_provider_held. Made,
  *  it writes the run's one start line, web_destinations: each tool's order, keyed or keyless, any hold known then,
  *  and its classifier (Jev's model and policy, or off); never a key. A search's deadlines are its call's
- *  (web-search.ts), never the Web's. */
+ *  (web-search.ts), never the Web's. On the gateway route a Web made before the run held its own key is made again when
+ *  the key comes (waitsOnRunKey), so a run handed its first key by a message has its later searches ranked. */
 export function webOf(env: NodeJS.ProcessEnv): Web {
-  let web = webs.get(env);
-  if (web) return web;
+  const made = webs.get(env);
+  // A Web made unranked while the run held no key of its own is made again, ranked, once the key has come.
+  if (made && !(made.waitsOnRunKey && !waitsOnRunKey(env))) return made.web;
   const order = ordersOf(env);
   const keys: Partial<Record<KeyedProvider, string>> = {};
   for (const id of new Set([...order.search, ...order.fetch])) {
@@ -153,7 +165,7 @@ export function webOf(env: NodeJS.ProcessEnv): Web {
   }
   const fakeFirecrawl = env[FAUX_ENV] ? env[FAUX_FIRECRAWL_ENV] : undefined;
   const jev = jevWebOf(env);
-  web = createWeb({
+  const web = createWeb({
     order,
     ...(jev ? { decider: jev.decider, policy: jev.policy } : {}),
     ...(Object.keys(keys).length ? { keys } : {}),
@@ -174,7 +186,7 @@ export function webOf(env: NodeJS.ProcessEnv): Web {
       reportHold(hold);
     },
   });
-  webs.set(env, web);
+  webs.set(env, { web, waitsOnRunKey: !jev && waitsOnRunKey(env) });
   serverLog(logLine("web_destinations", { ...destinationsWords(web.destinations()), classifier: jev ? `jev ${jev.model} ${jev.policy}` : "off" }));
   return web;
 }

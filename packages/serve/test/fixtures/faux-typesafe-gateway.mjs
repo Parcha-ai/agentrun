@@ -5,7 +5,8 @@
 // other path is recorded and answered 404, so a request sent to the wrong place shows in `requests`. `hold`: a request it
 // keeps unanswered until `release()` is called, when it returns true, so a test can have two runs' requests in flight
 // at once. `exhausted`: keys whose budget is spent, answered as LiteLLM answers one (`exhaustedStatus`, 400 by default;
-// its budget_exceeded error body), before any upstream call.
+// its budget_exceeded error body), before any upstream call. `redirectTo`: a URL every TypeSafe request is answered with a
+// 307 to, so a test can see whether a client follows it.
 //
 //   const gateway = await startTypesafeGateway({ keys: ["not-a-secret-canary-jev-1"] });
 //   gateway.requests[0] // { method: "POST", path: "/typesafe/v1/systemone", bearer: "not-a-secret-canary-jev-1", doc }
@@ -30,7 +31,7 @@ function answersOf(questions) {
 }
 
 /**
- * @param {{ keys?: string[], exhausted?: string[], exhaustedStatus?: number, hold?: (request: { path: string, bearer: string | undefined, doc: unknown }) => boolean }} [options]
+ * @param {{ keys?: string[], exhausted?: string[], exhaustedStatus?: number, redirectTo?: string, hold?: (request: { path: string, bearer: string | undefined, doc: unknown }) => boolean }} [options]
  * @returns {Promise<{ url: string, requests: { method: string, path: string, bearer: string | undefined, doc: unknown }[], release(): void, close(): Promise<void> }>}
  */
 export async function startTypesafeGateway(options = {}) {
@@ -54,6 +55,7 @@ export async function startTypesafeGateway(options = {}) {
       requests.push(request);
       const json = (status, value) => res.writeHead(status, { "content-type": "application/json" }).end(JSON.stringify(value));
       if (req.method !== "POST" || path !== SYSTEMONE_PATH) return json(404, { error: { message: `no route ${path}` } });
+      if (options.redirectTo) return res.writeHead(307, { location: options.redirectTo }).end();
       if (options.exhausted?.includes(bearer)) return json(options.exhaustedStatus ?? 400, { ...BUDGET_EXCEEDED, error: { ...BUDGET_EXCEEDED.error, code: String(options.exhaustedStatus ?? 400) } });
       if (options.keys && !options.keys.includes(bearer)) return json(401, { error: { message: "invalid key" } });
       if (options.hold?.(request)) await released;

@@ -171,7 +171,8 @@ export function gatewayJevProvider(make: JevFactory, base: string, read: RunKeyR
       let spent: number | undefined;
       const send: typeof fetch = async (input, init) => {
         if (spent !== undefined) throw new DecisionProviderError("payment_required", jevRunKeyBudgetSpent, { status: spent });
-        const response = await (fetcher ?? fetch)(input, init);
+        // The request carries the run's key and its state: a redirect is an error and is never followed (as Jev's own fetch).
+        const response = await (fetcher ?? fetch)(input, { ...init, redirect: "error" });
         if (await budgetSpent(response)) spent = response.status;
         return response;
       };

@@ -257,3 +257,37 @@ test("7. a run whose own model key has no budget left at the gateway: its Jev de
     assert.deepEqual(asked, [`${spentGw.url}${SYSTEMONE_PATH}`], `${status}: no request to TypeSafe's API, OpenRouter or any other host`);
   }
 });
+
+test("8. a gateway's redirect is never followed: the run's key and the decision's state go to no other host", async (t) => {
+  clearEnv(t);
+  // Another host, as a redirect could name one: it must hear nothing.
+  const elsewhere = await gatewayFor(t);
+  const gw = await gatewayFor(t, { redirectTo: `${elsewhere.url}${SYSTEMONE_PATH}` });
+  const env = layJevRunKey({ AGENT_MODEL_BASE_URL: `${gw.url}/v1` }, { origin: gw.url, key: () => RUN_KEY });
+  const built = await decisionProvidersIn(env);
+  await assert.rejects(built.providers.jev.decide({ label: "x", kind: "judge", state: { doc: "the run's state" }, questions: QUESTION }, CTX()), "the decision fails on the redirect");
+  assert.deepEqual(gw.requests.map((r) => [r.path, r.bearer]), [[SYSTEMONE_PATH, RUN_KEY]], "the gateway was asked once");
+  assert.deepEqual(elsewhere.requests, [], "the host the redirect named heard nothing: no key, no state");
+});
+
+test("9. a run handed its first model key after its web tools were made has its later searches ranked by Jev through the gateway", async (t) => {
+  clearEnv(t);
+  const gw = await gatewayFor(t, { keys: [RUN_KEY] });
+  let now;
+  const env = layJevRunKey({
+    AGENT_MODEL_BASE_URL: `${gw.url}/v1`,
+    [FAUX_ENV]: "1", [FAUX_JEV_ENV]: LOOPBACK_ONLY, AGENTRUN_SERVE_FAUX_PARALLEL: FAUX_PARALLEL, AGENTRUN_SERVE_FAUX_WEB: FAUX_WEB,
+    PARALLEL_API_KEY: PARALLEL_KEY,
+    [TOOL_PLANE_ENV]: JSON.stringify({ web_search: "parallel", web_fetch: "parallel" }),
+  }, { origin: gw.url, key: () => now });
+  const ledger = await toolLedger();
+  const search = () => bookedIn({ call: "test-call", paid: ledger }, () => searchFor(env, { query: "widgets delaware", n: 4 }));
+  const before = await search();
+  assert.equal(before.error, undefined, JSON.stringify(before).slice(0, 300));
+  assert.doesNotMatch(before.sift ?? "", /^jev /, "no key yet: the results are not ranked by Jev");
+  assert.deepEqual(gw.requests, [], "and nothing was sent to the gateway");
+  now = RUN_KEY; // a message hands the run its first key
+  const after = await search();
+  assert.match(after.sift ?? "", /^jev ordered \d+ results by relevance/, `ranked once the key came: sift ${JSON.stringify(after.sift)}`);
+  assert.deepEqual([...new Set(gw.requests.map((r) => `${r.path} ${r.bearer}`))], [`${SYSTEMONE_PATH} ${RUN_KEY}`], "on the run's own key");
+});
