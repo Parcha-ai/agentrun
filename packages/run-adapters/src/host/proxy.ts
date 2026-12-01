@@ -710,10 +710,6 @@ export interface ModelProxyOptions {
  *  it. A transport's cut reads as "terminated", which every client retries; a stall the proxy names ends the turn. */
 export const MODEL_STALL_MS = 240_000;
 
-/** Every open proxy's pins in this process: a pin of another session may hide its open files without that being a
- *  refusal here (peerOf's `known`). It is still not this session's: only a proxy's own pins admit its key. */
-const sessionPins = new Set<Promise<ProcessPin | undefined>[]>();
-
 /** What a client the peer check refuses is told: no step, no pid (those are in the host's log). */
 const NOT_THE_SESSION = "the session's key is admitted only from the session's own process";
 /** The stall bound for a model on the host's own machine (an Ollama model), which says nothing while it loads or reads a
@@ -1312,7 +1308,6 @@ export async function startModelProxy(options: ModelProxyOptions, key: string): 
   /** With `peers`: the session's processes (admitProcess), each pinned once read, and the connections already checked. */
   const peerCheck = options.peers !== undefined && (await peerCheckable());
   const pins: Promise<ProcessPin | undefined>[] = [];
-  sessionPins.add(pins);
   const checked = new WeakMap<Socket, Promise<boolean>>();
   const accepted = new WeakMap<Socket, string | undefined>();
   const uid = process.getuid?.() ?? -1;
@@ -1326,10 +1321,9 @@ export async function startModelProxy(options: ModelProxyOptions, key: string): 
     if (!admitted) {
       admitted = (async () => {
         const own = (await Promise.all(pins)).filter((pin): pin is ProcessPin => pin !== undefined);
-        const known = (await Promise.all([...sessionPins].flat())).filter((pin): pin is ProcessPin => pin !== undefined);
         const verdict: PeerVerdict = socket.localPort === undefined || socket.remotePort === undefined || !socket.localAddress || !socket.remoteAddress
           ? { ok: false, step: "inode-not-found", holders: [], unknown: [] }
-          : await peerOf({ socket: accepted.get(socket), proxy: { address: socket.localAddress, port: socket.localPort }, client: { address: socket.remoteAddress, port: socket.remotePort } }, own, known, uid)
+          : await peerOf({ socket: accepted.get(socket), proxy: { address: socket.localAddress, port: socket.localPort }, client: { address: socket.remoteAddress, port: socket.remotePort } }, own, uid)
             .catch((): PeerVerdict => ({ ok: false, step: "inode-not-found", holders: [], unknown: [] }));
         if (verdict.ok) return true;
         // One line per connection: the session, the step that refused it, and what /proc said. No key, no header, no body.
@@ -2265,7 +2259,6 @@ export async function startModelProxy(options: ModelProxyOptions, key: string): 
     },
     close: async () => {
       closing = true;
-      sessionPins.delete(pins);
       for (const c of inflight) if (!draining.has(c)) c.abort();
       // An answer the provider stopped on its content filter is read on to its end and booked first, for FILTERED_DRAIN_MS.
       if (draining.size) {

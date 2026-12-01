@@ -8,7 +8,8 @@
 //    named (its pid and its start time, /proc/<pid>/stat field 22, so a later process with the same pid is not it). A
 //    child of a pin is not a pin: the harness's own tools don't call the provider with the session's key.
 //  - A process can hide its open files (not dumpable: an unreadable binary, or prctl). When no holder can be read, the
-//    socket can only be a pin's that can't be read either, and only while no other process of the user hides its files.
+//    socket can only be a pin's that can't be read either, and only while no other process of the user hides its files
+//    (this process and its parents aside). A pin of another session that hides its files counts: it could be the caller.
 //  - No holder at all is a refusal.
 //
 // A socket of another user is admitted on its key alone: its holders can't be read from here (the open files of another
@@ -312,10 +313,11 @@ const samePin = (a: ProcessPin, b: ProcessPin): boolean => a.pid === b.pid && a.
 
 /**
  * Whether the client of `conn` is the session's: see the header. `pins`: the session's own processes, the exact ones that
- * call the proxy. `known`: processes that may hide their files without that being a refusal (every session's pins in this
- * host; this process and its parents are added here). `uid`: the user the proxy runs as.
+ * call the proxy. `uid`: the user the proxy runs as. The only processes that may hide their files without that being a
+ * refusal are the session's own pins and this process and its parents. Another session's pin is not one of them: it could
+ * hold this session's key as well as its own.
  */
-export async function peerOf(conn: ProxyConnection, pins: readonly ProcessPin[], known: readonly ProcessPin[], uid: number): Promise<PeerVerdict> {
+export async function peerOf(conn: ProxyConnection, pins: readonly ProcessPin[], uid: number): Promise<PeerVerdict> {
   const socket = await clientSocket(conn);
   if (!socket) return { ok: false, step: "inode-not-found", holders: [], unknown: [] };
   const { inode } = socket;
@@ -340,7 +342,7 @@ export async function peerOf(conn: ProxyConnection, pins: readonly ProcessPin[],
   ({ held, stranger } = await judge(close.holders));
   if (stranger) return { ok: false, step: "pid-chain", inode, uid, holders: held, unknown: [] };
   if (held.length > 0) return { ok: true, step: "pinned", inode, uid, holders: held, unknown: [] };
-  const trusted = [...live, ...known, ...(await hostChain())];
+  const trusted = [...live, ...(await hostChain())];
   const unknown = (await Promise.all(close.unreadable.map(pinOf))).filter((pin): pin is ProcessPin => pin !== undefined && !trusted.some((ok) => samePin(ok, pin)));
   if (unknown.length > 0) return { ok: false, step: "unreadable-unknown-pid", inode, uid, holders: [], unknown };
   return { ok: true, step: "pinned-unreadable", inode, uid, holders: [], unknown: [] };

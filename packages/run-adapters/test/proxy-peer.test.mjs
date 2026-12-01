@@ -275,9 +275,9 @@ test("a pin is a pid and a start time: the same pid, started at another time, ho
   const harness = await connected(t, server.port);
   const { inode, ends } = await server.next(1);
   const pin = await pinned(harness.pid);
-  assert.equal((await peerOf({ socket: inode, ...ends }, [pin], [], uid)).step, 'pinned');
+  assert.equal((await peerOf({ socket: inode, ...ends }, [pin], uid)).step, 'pinned');
   const earlier = { pid: pin.pid, start: String(Number(pin.start) - 1) };
-  const verdict = await peerOf({ socket: inode, ...ends }, [earlier], [], uid);
+  const verdict = await peerOf({ socket: inode, ...ends }, [earlier], uid);
   assert.deepEqual([verdict.ok, verdict.step], [false, 'pid-chain'], 'the same pid, started at another time, is another process');
 });
 
@@ -348,15 +348,15 @@ test("a connection whose client reset it, and whose ends a pinned process then t
   assert.equal(await outsider.run('rst'), 'OK');
   // The proxy's side of it, closed by the reset.
   await new Promise((resolve) => (first.socket.destroyed ? resolve() : first.socket.once('close', resolve)));
-  const vanished = await peerOf({ socket: first.inode, ...first.ends }, [], [], uid);
+  const vanished = await peerOf({ socket: first.inode, ...first.ends }, [], uid);
   assert.deepEqual([vanished.ok, vanished.step], [false, 'inode-not-found'], 'a connection that is gone refuses; it never admits');
   const harness = await connected(t, server.port, '127.0.0.1', outsider.local);
   assert.equal(harness.local, outsider.local, 'the same ends, taken again');
   const second = await server.next(2);
   assert.notEqual(second.inode, first.inode, 'another socket');
   const pin = await pinned(harness.pid);
-  assert.equal((await peerOf({ socket: second.inode, ...second.ends }, [pin], [], uid)).step, 'pinned', 'its own connection is the pinned process');
-  const old = await peerOf({ socket: first.inode, ...first.ends }, [pin], [], uid);
+  assert.equal((await peerOf({ socket: second.inode, ...second.ends }, [pin], uid)).step, 'pinned', 'its own connection is the pinned process');
+  const old = await peerOf({ socket: first.inode, ...first.ends }, [pin], uid);
   assert.deepEqual([old.ok, old.step], [false, 'inode-not-found'], "the reset connection's request is not the pinned process's");
 });
 
@@ -366,7 +366,7 @@ test("a socket no process holds (in flight on a unix socket) is refused: there m
   const outsider = await connected(t, server.port);
   const { inode, ends } = await server.next(1);
   assert.equal(await outsider.run('stash'), 'STASHED');
-  const verdict = await peerOf({ socket: inode, ...ends }, [await pinned(harness.pid)], [], uid);
+  const verdict = await peerOf({ socket: inode, ...ends }, [await pinned(harness.pid)], uid);
   assert.deepEqual([verdict.ok, verdict.step, verdict.holders], [false, 'no-holder', []]);
 });
 
@@ -384,6 +384,24 @@ test("a process that hides its open files and calls with the session's key is re
   assert.equal(detail.reason, 'unreadable-unknown-pid');
   assert.deepEqual(detail.unknown.map((u) => u.pid), [outsider.pid]);
   noKeyIn(logs);
+});
+
+test("two sessions whose pins both hide their open files: one session's pin, with the other's key, is refused, and the line names it", { skip: skipHidden }, async (t) => {
+  const a = await proxyFor(t, { session: 'session-a' });
+  const b = await proxyFor(t, { key: OTHER_KEY, session: 'session-b' });
+  const harnessA = proc(t);
+  const harnessB = proc(t);
+  a.p.admitProcess(harnessA.pid);
+  b.p.admitProcess(harnessB.pid);
+  assert.equal(await harnessA.run('nodump'), 'OK');
+  assert.equal(await harnessB.run('nodump'), 'OK');
+  await harnessB.run(`connect ${a.port}`);
+  assert.equal(await status(harnessB), '403', "session b's pin, with session a's key, at a's proxy");
+  assert.equal(a.sent.length, 0);
+  const [, detail] = a.peerLines()[0];
+  assert.deepEqual([detail.session, detail.reason], ['session-a', 'unreadable-unknown-pid']);
+  assert.deepEqual(detail.unknown.map((u) => u.pid), [harnessB.pid]);
+  noKeyIn([...a.logs, ...b.logs]);
 });
 
 test("a pin that hides its open files (an unreadable binary) is admitted when no other process of the user hides its own", { skip: skipHidden }, async (t) => {
@@ -434,7 +452,7 @@ test("a socket of another user is admitted on its key alone: its holders can't b
   const server = await serverFor(t);
   await connected(t, server.port);
   const { inode, ends } = await server.next(1);
-  const asAnother = await peerOf({ socket: inode, ...ends }, [], [], uid + 1);
+  const asAnother = await peerOf({ socket: inode, ...ends }, [], uid + 1);
   assert.deepEqual([asAnother.ok, asAnother.step, asAnother.holders], [true, 'other-user', []]);
 });
 
