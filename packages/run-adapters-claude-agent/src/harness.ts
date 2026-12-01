@@ -523,7 +523,7 @@ export function claudeCodeHarness(options: ClaudeCodeHarnessOptions = {}): Harne
       // The turn's budget kept on this drive's journal: a resume answers the calls it left on its answer's facts.
       journalTurn(options.resultBudget?.turn, journal);
       const records = await journal.read();
-      const store = new JournalSessionStore(journal, { records, coalesceMs: options.coalesceMs ?? 150, ...(options.barrierTimers ? { timers: options.barrierTimers } : {}), ...(options.cut ? { cut: options.cut } : {}) });
+      const store = new JournalSessionStore(journal, { records, coalesceMs: options.coalesceMs ?? 150, ...(options.barrierTimers ? { timers: options.barrierTimers } : {}), ...(options.cut ? { cut: options.cut, onFailure: (error: Error) => ctx.halt?.(error) } : {}) });
       // The handler reads the credential per request, in the drive's async
       // context: on a serverless function the OIDC token comes from the request
       // that started the drive.

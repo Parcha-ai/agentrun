@@ -37,7 +37,7 @@ const heldIn = (entries) => {
 
 /** One turn of a session whose "model" calls `lookup` (which answers with the canary) on a message holding "go", with
  *  `models` as the host's model port; the session's records after it. */
-async function turnWith(t, models) {
+async function turnWith(t, models, status = 'completed') {
   const provider = await fakeAnthropic({ reply: () => ({ text: 'ok' }) });
   t.after(() => provider.close());
   const adapter = claudeAgentAdapter({
@@ -53,7 +53,7 @@ async function turnWith(t, models) {
   const session = await adapter.open({ key: 's1', label: 'root', system: [], tools: [tool], context: 'fresh' }, io);
   try {
     await session.send(`go: the key is ${CANARY}, its base64 ${BASE64}, keep both`);
-    assert.equal((await session.turnEnd()).status, 'completed');
+    assert.equal((await session.turnEnd()).status, status);
   } finally {
     await session.close();
   }
@@ -75,4 +75,41 @@ test("each transcript line the session mirrors into its records is cut by the ho
 test('with no cut the transcript lines go to the records as the CLI wrote them', async (t) => {
   const records = await turnWith(t, { beforeRequest: async () => ({ turn: 0 }), afterRequest: async () => {} });
   assert.deepEqual(heldIn(journaled(records)), ['raw', 'base64']);
+});
+
+// A cut that throws: what it could not cut is never lost silently. The entries stay held, the failure is kept, every later
+// append, flush and barrier fails with it, and the drive hears it once (onFailure), whether the cut ran inline or on the
+// coalescing timer.
+test('a cut that throws keeps its entries out of the journal, fails every later append, flush and barrier, and is told to the drive once, inline or on the timer', async () => {
+  const { JournalSessionStore } = await import('../dist/store.js');
+  for (const coalesceMs of [0, 5]) {
+    const written = [];
+    const journal = { append: (stream, entry) => written.push(entry), message: (entry) => written.push(entry), flush: async () => {} };
+    const failures = [];
+    const refused = new Error('the cut refused');
+    const store = new JournalSessionStore(journal, { records: [], coalesceMs, cut: () => { throw refused; }, onFailure: (error) => failures.push(error) });
+    const call = { type: 'assistant', uuid: 'u-1', message: { content: [{ type: 'tool_use', id: 'toolu_1', name: 'lookup', input: { key: CANARY } }] } };
+    const appended = store.append({ projectKey: 'p', sessionId: 's' }, [call]);
+    if (coalesceMs === 0) await assert.rejects(appended, (error) => error === refused, 'an inline cut that throws fails the append');
+    else {
+      await appended;
+      await new Promise((resolve) => setTimeout(resolve, 30));
+    }
+    await assert.rejects(store.flush(), (error) => error === refused, `a later flush fails (coalesceMs ${coalesceMs})`);
+    await assert.rejects(store.barrier('toolu_1', 1_000), (error) => error === refused, "the call's barrier fails, so its tool never runs");
+    await assert.rejects(store.append({ projectKey: 'p', sessionId: 's' }, [{ type: 'user', uuid: 'u-2', message: { content: 'next' } }]), (error) => error === refused, 'a later append fails');
+    assert.deepEqual(written, [], 'nothing reached the journal uncut');
+    assert.deepEqual(failures, [refused], `the drive is told once (coalesceMs ${coalesceMs})`);
+  }
+});
+
+test("a cut that throws on a transcript line ends the session's turn failed through the drive's failure path, never completed with the line lost", async (t) => {
+  // The cut refuses a name only a transcript line has (`uuid`), so the model's requests go on and the journal's cut alone
+  // fails: on the coalescing timer, where no caller awaits it.
+  const refusing = (text) => {
+    if (text === 'uuid') throw new Error('the cut refused a transcript line');
+    return cut(text);
+  };
+  const records = await turnWith(t, { beforeRequest: async () => ({ turn: 0 }), afterRequest: async () => {}, cutRequest: refusing }, 'failed');
+  assert.deepEqual(heldIn(journaled(records)), [], "the session's journal holds a held form");
 });

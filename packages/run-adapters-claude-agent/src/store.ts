@@ -86,9 +86,18 @@ export interface JournalSessionStoreOptions {
    * each entry, its every string and name, is cut by it before it goes to the
    * journal, so the transcript the run's log keeps holds none of them. What
    * this drive reads back (`load`, the barriers) is the entry as the SDK
-   * gave it. A cut that throws fails the append. None: entries go as given.
+   * gave it. A cut that throws fails the append, or the flush or barrier
+   * that sends the entries: nothing held goes to the journal, and every
+   * later append, flush and barrier fails with the same error
+   * (`onFailure` hears it once). None: entries go as given.
    */
   cut?: (text: string) => string;
+  /**
+   * Told once, when `cut` throws: the drive's failure path (`ctx.halt`), so
+   * a cut that fails on the coalescing timer, where no caller awaits it,
+   * still stops the drive.
+   */
+  onFailure?: (error: Error) => void;
 }
 
 /**
@@ -128,6 +137,9 @@ export class JournalSessionStore {
   private readonly coalesceMs: number;
   private readonly timers: BarrierTimers;
   private readonly cut: ((text: string) => string) | undefined;
+  private readonly onFailure: ((error: Error) => void) | undefined;
+  /** The cut's failure, once it threw: every later release fails with it, and nothing held is sent. */
+  private failure: Error | undefined;
   /** Entries this drive appended (for tests and diagnostics). */
   appended = 0;
 
@@ -138,6 +150,7 @@ export class JournalSessionStore {
     this.coalesceMs = options.coalesceMs ?? 0;
     this.timers = options.timers ?? SYSTEM_TIMERS;
     this.cut = options.cut;
+    this.onFailure = options.onFailure;
     for (const r of options.records) {
       if (r.stream !== CLAUDE_STREAM && !r.stream.startsWith(`${CLAUDE_STREAM}/`)) continue;
       const entry = r.data as TranscriptLine | undefined;
@@ -184,6 +197,8 @@ export class JournalSessionStore {
   }
 
   async append(key: SessionKey, entries: TranscriptLine[]): Promise<void> {
+    // A cut that threw (release): nothing more is taken.
+    if (this.failure) throw this.failure;
     const stream = streamOf(key);
     for (const entry of entries) {
       this.held.push({ stream, entry });
@@ -191,14 +206,16 @@ export class JournalSessionStore {
       this.note(entry);
     }
     if (this.coalesceMs <= 0) this.release();
-    else this.timer ??= setTimeout(() => this.release(), this.coalesceMs);
+    else this.timer ??= setTimeout(() => this.releaseLater(), this.coalesceMs);
   }
 
   /** An entry of the normalized transcript, held and committed with the lines around it. */
   message(entry: TranscriptEntry): void {
+    // A cut that threw (release): nothing more is taken.
+    if (this.failure) throw this.failure;
     this.held.push({ message: entry });
     if (this.coalesceMs <= 0) this.release();
-    else this.timer ??= setTimeout(() => this.release(), this.coalesceMs);
+    else this.timer ??= setTimeout(() => this.releaseLater(), this.coalesceMs);
   }
 
   /** Everything appended so far is committed. */
@@ -207,15 +224,39 @@ export class JournalSessionStore {
     await this.journal.flush();
   }
 
-  /** Hand the held entries to the journal (which group-commits them). */
+  /** Hand the held entries to the journal (which group-commits them), each cut first. A cut that throws sends none of
+   *  them, keeps them held, and fails this release and every later one with its error, told to `onFailure` once. */
   private release(): void {
     clearTimeout(this.timer);
     this.timer = undefined;
+    if (this.failure) throw this.failure;
     const cut = this.cut;
-    for (const item of this.held.splice(0)) {
-      if ('message' in item) this.journal.message(cut ? (cutBody(item.message, cut) as TranscriptEntry) : item.message);
+    let ready: ({ message: TranscriptEntry } | { stream: string; entry: TranscriptLine; id: string | undefined })[];
+    try {
+      ready = this.held.map((item) =>
+        'message' in item
+          ? { message: cut ? (cutBody(item.message, cut) as TranscriptEntry) : item.message }
+          : { stream: item.stream, entry: cut ? (cutBody(item.entry, cut) as TranscriptLine) : item.entry, id: item.entry.uuid }
+      );
+    } catch (error) {
+      this.failure = error instanceof Error ? error : new Error(String(error));
+      this.onFailure?.(this.failure);
+      throw this.failure;
+    }
+    this.held = [];
+    for (const item of ready) {
+      if ('message' in item) this.journal.message(item.message);
       // Entries without a uuid (titles, mode markers, queue operations) are appended as they come.
-      else this.journal.append(item.stream, cut ? cutBody(item.entry, cut) : item.entry, item.entry.uuid ? { id: item.entry.uuid } : {});
+      else this.journal.append(item.stream, item.entry, item.id ? { id: item.id } : {});
+    }
+  }
+
+  /** The coalescing timer's release: no caller awaits it, so a failure is kept and told (`onFailure`), never thrown. */
+  private releaseLater(): void {
+    try {
+      this.release();
+    } catch {
+      // Kept in `failure`; the next append, flush or barrier fails with it.
     }
   }
 
@@ -229,6 +270,8 @@ export class JournalSessionStore {
    * on the log, deduped by its `uuid` like the CLI's own, and in what `load` returns, after the lines before it.
    */
   extend(entry: TranscriptLine): void {
+    // A cut that threw (release): nothing more is taken.
+    if (this.failure) throw this.failure;
     this.loaded.set(CLAUDE_STREAM, [...this.lines(), entry]);
     this.held.push({ stream: CLAUDE_STREAM, entry });
     this.note(entry);

@@ -239,3 +239,22 @@ test("in a run's own process, what it writes through the computer that mounts it
   }
   await assert.rejects(attached.write(`work/${CANARY}.md`, "fine"), /the path names a value the runner keeps secret/);
 });
+
+test("a file that is not UTF-8 text is refused when it holds a non-ASCII held value as its raw bytes, its base64, its hex or percent-encoded", async () => {
+  const WIDE = "pässwörd-not-a-secret-canary-scrub-9";
+  const { ws, file } = await opened(heldRedactor(secretRedactor([WIDE])));
+  const utf8 = Buffer.from(WIDE, "utf8");
+  const forms = { raw: utf8, base64: Buffer.from(utf8.toString("base64")), hex: Buffer.from(utf8.toString("hex")), "percent-encoded": Buffer.from(encodeURIComponent(WIDE)) };
+  const passed = [];
+  for (const [name, form] of Object.entries(forms)) {
+    const bytes = Buffer.concat([Buffer.from([0, 0xff, 0x89]), form, randomBytes(32)]);
+    try {
+      await ws.write(`media/${name}.bin`, bytes);
+      passed.push(name);
+    } catch (error) {
+      assert.equal(error.code, "REFUSED", `${name}: ${error.message}`);
+      assert.equal(file(`media/${name}.bin`), undefined, `${name}: nothing was written`);
+    }
+  }
+  assert.deepEqual(passed, [], "binary files written with a held value's form in them");
+});

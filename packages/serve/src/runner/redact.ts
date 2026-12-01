@@ -151,14 +151,18 @@ export class HeldLeft extends Error {
 
 /** Whether bytes read one to a character (latin1, a file that is not UTF-8 text) hold a value `redact` holds, in a form
  *  the held rule finds in place (heldSpans: as written, JSON-escaped, base64 and base64url, percent-encoded, hex, folded,
- *  split by blanks), each value as its UTF-8 bytes. Not the decoded reads requestCut adds for text: on bytes that are no
- *  text they cost about 50 ms a kilobyte. A redactor that does not know its values: whether it changes them. */
+ *  split by blanks). Each encoded form is made from the value itself, as its UTF-8 bytes encode (a value past ASCII's
+ *  base64, hex or percent-encoding is ASCII, read the same either way); its raw bytes are found by its UTF-8 bytes read
+ *  one to a character too. Not the decoded reads requestCut adds for text: on bytes that are no text they cost about 50
+ *  ms a kilobyte. A redactor that does not know its values: whether it changes them. */
 export function bytesHold(redact: Redact): (latin1: string) => boolean {
   const known = redact.heldValues;
   if (known === undefined) return (latin1) => redact(latin1) !== latin1;
   return (latin1) => {
-    const values = known().map((value) => Buffer.from(value, "utf8").toString("latin1"));
-    return values.length > 0 && heldSpans(latin1, values).length > 0;
+    const values = known();
+    if (values.length === 0) return false;
+    const spelled = values.map((value) => Buffer.from(value, "utf8").toString("latin1"));
+    return heldSpans(latin1, [...new Set([...values, ...spelled])]).length > 0;
   };
 }
 
