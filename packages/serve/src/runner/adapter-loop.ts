@@ -3166,7 +3166,7 @@ function adapterLoop(specOf: (claim: Claim, run: AdapterRun) => AdapterRunSpec |
         // run (a resume, another runner's, a restarted server's) holds it to the raise, never the launch's cap.
         if (spec.cap) raisedCapUsd = capNowOf(spec.cap.capUsd, await entriesOf(gate.journal, root.id, context)) ?? raisedCapUsd;
         // And the budgets that raise set (limitsNowOfEntries), for a run launched with them.
-        const launchedLimits = spec.runCap.budgets?.limits();
+        const launchedLimits = spec.runCap?.budgets?.limits();
         if (launchedLimits) raisedLimits = limitsNowOfEntries(launchedLimits, await entriesOf(gate.journal, root.id, context)) ?? raisedLimits;
         // A paid call an earlier claim refused for room whose pause never landed (the claim lost between the call's stored
         // result and the model's next request): its pending pause, restored, so that request is refused in its words and

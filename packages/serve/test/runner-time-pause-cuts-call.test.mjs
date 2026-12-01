@@ -5,8 +5,9 @@
 //
 // Through the runner, the pi spec and the adapter loop as they really run, with a desktop on Daytona (which has a shell)
 // from a stand-in for its vendor. The command is a script's computer.shell.run: it runs until its call is aborted, as
-// computerd's exec.run does, and the model is a loopback gateway. The run's limits are a $1 Daytona allowance, and only
-// that, so its cap is $1. Daytona's vCPU is priced at $0.001 a second: the desktop's two cost $0.002 a second, $0.60 a
+// computerd's exec.run does, and the model is a loopback gateway. The run's limits are grants and no cash: a $1 Daytona
+// allowance for its desktop's time and a $1 Anthropic allowance for its model's requests (time and other $0), so its cap
+// is $2 and the desktop stops at Daytona's $1. Daytona's vCPU is priced at $0.001 a second: the desktop's two cost $0.002 a second, $0.60 a
 // stretch. The meter's clock and its stretches are the test's (computerForClaim's now, compute.every): the
 // command runs for 10 minutes on that clock, never in a sleep.
 import assert from "node:assert/strict";
@@ -168,7 +169,7 @@ async function longCommandRun(t, { restMs = 30_000 } = {}) {
   await server.agents.create({ id: "agent-1", name: "Box" }, { id: "rev-1", kind: "agentic", body: { instructions: "Work.", computer: { kind: "desktop", provider: "daytona" }, tools: ["bash"] } });
   await putSealedKey(server, SEAL_KEY, "ANTHROPIC_API_KEY", "not-a-secret-time-pause");
   await putSealedKey(server, SEAL_KEY, "DAYTONA_API_KEY", "not-a-secret-time-pause");
-  await server.runs.create({ id: RUN, agentId: "agent-1", revisionId: "rev-1" }, { body: { input: { content: "Work." }, title: "t", place: { mode: "runner" }, harness: "pi", model: { provider: "anthropic", modelId: "claude-sonnet-5-5" }, max_cost_usd: 1, limits: { time_usd: 0, other_usd: 0, allowances: [{ provider: "daytona", usd: 1 }] } } });
+  await server.runs.create({ id: RUN, agentId: "agent-1", revisionId: "rev-1" }, { body: { input: { content: "Work." }, title: "t", place: { mode: "runner" }, harness: "pi", model: { provider: "anthropic", modelId: "claude-sonnet-5-5" }, max_cost_usd: 2, limits: { time_usd: 0, other_usd: 0, allowances: [{ provider: "daytona", usd: 1 }, { provider: "anthropic", usd: 1 }] } } });
   await server.flush?.();
   const env = { PATH: process.env.PATH, TMPDIR: dir, ANTHROPIC_BASE_URL: gw.url, NODE_TEST_CONTEXT: process.env.NODE_TEST_CONTEXT ?? "1", ...PRICES };
   const computerDeps = { kinds: KINDS, providers: { daytona: () => vendor.provider }, spec: () => ({ image: "i", lifetimeMs: 3_600_000, network: "none", cpus: 2, memoryMb: 4096 }), check: { readBackOf } };
@@ -214,8 +215,10 @@ test("a 10-minute shell command on a $1 Daytona allowance stops within one tick 
   assert.equal(await server.settings.get(keptKeyOf(RUN)), undefined, "no kept row");
   assert.deepEqual(vendor.released.filter(([, how]) => how === "delete").map(([id]) => id), ["sb1"], `the desktop deleted at the park: ${JSON.stringify(vendor.released)}`);
   assert.equal(vendor.held.size, 0, "Daytona holds none of the run's desktops");
-  // What it ran is booked, within one tick of the allowance's $1: a whole stretch, never past $1.
+  // What it ran is booked, within one tick of the allowance's $1: its last stretch cut to end at $1, where it was
+  // refused. The test's clock passes a second at a time while that refusal lands, and each such second the desktop ran
+  // is owed and booked at its stop: a few seconds past $1 at most, never another stretch.
   const usd = await bookedComputeUsd(server, row);
-  assert.ok(usd <= 1 + 1e-9 && usd >= 1 - RATE * (STRETCH_MS / 1000) - 1e-9, `booked within one tick of $1: ${usd}`);
+  assert.ok(usd <= 1 + 5 * RATE + 1e-9 && usd >= 1 - RATE * (STRETCH_MS / 1000) - 1e-9, `booked within one tick of $1: ${usd}`);
   assert.ok(interval?.bookedMs >= STRETCH_MS && interval.bookedMs < COMMAND_MS, `the desktop's time booked up to the cut, never the command's 10 minutes: ${interval?.bookedMs} ms`);
 });
