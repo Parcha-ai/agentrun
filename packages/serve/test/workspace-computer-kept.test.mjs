@@ -31,6 +31,7 @@ import { archilControlFetch } from "./archil-control-fake.mjs";
 import { fakeComputer } from "./workspace-fake-computer.mjs";
 import { memoryIntervals } from "./memory-intervals.mjs";
 import { KINDS } from "./workspace-kinds-fixture.mjs";
+import { budgetLinesOf, drawsOf, roomFor } from "@parcha/agentrun-kernel/kernel/cap";
 
 const dirs = [];
 after(() => { for (const dir of dirs) rmSync(dir, { recursive: true, force: true }); });
@@ -2395,6 +2396,42 @@ test("an approval park whose keep's hold fits keeps the computer, its time held 
   assert.ok(resuming.admits.filter((one) => String(one.ref).includes("@kept-")).every((one) => one.tool === "compute" && one.chargedBy === "e2b"));
   assert.equal((await intervalsOf(one))[0].bookedMs, 240_000, "its interval says the kept time is booked");
   await resumed.release();
+});
+
+/** A ledger over a run's budgets as the kernel routes them (kernel/cap budgets.ts drawsOf, roomFor): Daytona's $1.00
+ *  allowance (`allowanceSpent` of it booked), a $1.00 time budget and a $1.00 other budget. Each admit's draws, by
+ *  budget, as [id, budget, USD]. */
+function budgetLedger(allowanceSpent) {
+  const lines = budgetLinesOf({ timeUsd: 1, otherUsd: 1, allowances: [{ provider: "daytona", usd: 1 }] }, 3).map((line) => (typeof line.budget === "string" ? line : { ...line, spentUsd: allowanceSpent }));
+  const draws = [];
+  const requests = [];
+  const paid = {
+    room: (request) => roomFor(lines, request),
+    async admit(request) {
+      requests.push(request);
+      for (const draw of drawsOf(lines, { tool: request.tool, chargedBy: request.chargedBy }, request.holdUsd)) draws.push([request.id, typeof draw.budget === "string" ? draw.budget : `allowance:${draw.budget.allowance}`, Math.round(draw.usd * 1e9) / 1e9]);
+      return {};
+    },
+    async settle(_id, usd) { return usd; },
+  };
+  return { draws, requests, ledger: { paid, pause: async () => {} } };
+}
+/** 2 vCPUs and 4 GiB on Daytona at the e2b test prices: a keep's 600 s is $0.0168. */
+const DAYTONA_PRICES = { AGENTRUN_COMPUTE_USD_PER_VCPU_SECOND_DAYTONA: "0.00001", AGENTRUN_COMPUTE_USD_PER_GIB_SECOND_DAYTONA: "0.000002" };
+
+test("a keep on a run with a Daytona allowance is held as the computer's own time: its allowance first, then the time budget, never other", async () => {
+  for (const [spent, expected] of [[0, [["allowance:daytona", KEEP_HOLD]]], [0.99, [["allowance:daytona", 0.01], ["time", 0.0068]]]]) {
+    const one = await syncedServer();
+    const budgets = budgetLedger(spent);
+    const first = await one.claim(3, { spec: SIZED, compute: { ledger: budgets.ledger, env: DAYTONA_PRICES, every: ticker().every } });
+    assert.equal(await first.keep("approval"), "kept-held", `allowance spent ${spent}`);
+    const keep = budgets.requests.find((one) => String(one.id).includes("#kept"));
+    const stretch = budgets.requests.find((one) => one.hold && !String(one.id).includes("#kept"));
+    assert.deepEqual([keep.tool, keep.chargedBy], [stretch.tool, stretch.chargedBy], "routed as the meter's own stretch of this computer is (compute-cost.ts)");
+    assert.deepEqual([keep.tool, keep.chargedBy], ["compute", "daytona"]);
+    assert.deepEqual(budgets.draws.filter(([id]) => id === keep.id).map(([, budget, usd]) => [budget, usd]), expected, `allowance spent ${spent}: the allowance first, the rest on time`);
+    await first.release();
+  }
 });
 
 test("an approval park whose keep's hold does not fit keeps nothing: no room for it, or a hold the ledger refuses", async () => {
