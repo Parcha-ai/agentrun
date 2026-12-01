@@ -8,10 +8,10 @@
 // returns, the revision's and the kind's. The run's own read answers a path there from the same texts (readingSkills),
 // since the computer can still rewrite the folder mid-claim.
 import type { SkillTexts } from "../skills.js";
-import { globRegex } from "./glob.js";
 import { kindSkillOf } from "./kind-skills.js";
+import { grepTexts } from "./local.js";
 import { AGENTS_DIR, foldedName, relativeSegments } from "./paths.js";
-import { type Entry, GREP_FILE_MAX, GREP_LINE_MAX, GREP_MAX, type GrepMatch, type GrepOptions, type GrepResult, type Stat, type Workspace, WorkspaceError } from "./workspace.js";
+import { type Entry, GREP_MAX, type GrepOptions, type Stat, type Workspace, WorkspaceError } from "./workspace.js";
 
 /** Where a run's skills are, from its folder's root. */
 export const RUN_SKILLS_DIR = ".agents/skills";
@@ -39,11 +39,15 @@ const bytesOf = (file: string | Uint8Array): Uint8Array => (typeof file === "str
  *  folder this makes, that has one is given it again after the lay: a written file is a new one, whose mode is the
  *  Workspace's default, so a script the computer rewrote would lose its executable bit.
  *
+ *  `folders`: a moved project's skill folders, its pinned snapshot's, by path under `.agents/skills/`. Each is kept, and
+ *  made when it is not there, an empty one (a skill's `output/`) included; the run's read lists it (readingSkills).
+ *
  *  Returns the run's skill files by path: the revision's, and the kind's `<name>/SKILL.md` where the kind brings one, so
  *  the run's skill list (the prompt's, or a harness's own) names it as it names the revision's. These, never the
  *  folder's files, are what the run's harness, its prompt and its read get at every claim. */
-export async function layOwnSkills(work: Workspace, skills: SkillTexts, options: { readonly computer?: string; readonly modes?: SkillModes } = {}): Promise<SkillTexts> {
-  for (const path of Object.keys(skills)) {
+export async function layOwnSkills(work: Workspace, skills: SkillTexts, options: { readonly computer?: string; readonly modes?: SkillModes; readonly folders?: readonly string[] } = {}): Promise<SkillTexts> {
+  const dirs = options.folders ?? [];
+  for (const path of [...Object.keys(skills), ...dirs]) {
     if (relativeSegments(path).length === 0) throw new WorkspaceError("ESCAPE", `the skill path ${JSON.stringify(path)} names no file under ${RUN_SKILLS_DIR}/`, { path });
   }
   const files = Object.entries(skills).filter(([path]) => !shadowsSkillFile(path));
@@ -53,14 +57,18 @@ export async function layOwnSkills(work: Workspace, skills: SkillTexts, options:
   // Each file an own property of a plain object: assigned, a file named __proto__ would set the prototype instead.
   const texts: SkillTexts = Object.fromEntries(files);
   try {
-    const made = await layExactly(work, texts, options.modes !== undefined);
+    const made = await layExactly(work, texts, dirs, options.modes !== undefined);
     const moded = options.modes === undefined ? [] : made.filter((path) => options.modes!.has(path));
     if (moded.length) await options.modes!.set(moded);
   } catch (error) {
     throw laidFailed(error);
   }
+  if (dirs.length) laidFolders.set(texts, dirs);
   return texts;
 }
+
+/** The `folders` each lay was given, by the skill files it returned: readingSkills answers them as folders. */
+const laidFolders = new WeakMap<SkillTexts, readonly string[]>();
 
 /** A moved project's skill modes (layOwnSkills `modes`): whether path `path` under `.agents/skills/` (a file's or a
  *  folder's) has one, and setting each of `paths`' to its own in the run's folder. */
@@ -82,11 +90,12 @@ function shadowsSkillFile(path: string): boolean {
  *
  *  With `made`, returns the paths it made under `.agents/skills/`: each file it wrote, and each folder that was not there
  *  before one of them was written; else none. */
-async function layExactly(work: Workspace, texts: SkillTexts, made = false): Promise<string[]> {
+async function layExactly(work: Workspace, texts: SkillTexts, dirs: readonly string[], made = false): Promise<string[]> {
   const wanted = new Map(Object.entries(texts).map(([path, file]) => [path, bytesOf(file)]));
-  // Every folder on the way to a skill file, by its path under .agents/skills/.
-  const folders = new Set<string>();
-  for (const path of wanted.keys()) {
+  // Every folder on the way to a skill file, and each of `dirs` with the folders on the way to it, by its path under
+  // .agents/skills/.
+  const folders = new Set<string>(dirs);
+  for (const path of [...wanted.keys(), ...dirs]) {
     const segments = path.split("/");
     for (let n = 1; n < segments.length; n++) folders.add(segments.slice(0, n).join("/"));
   }
@@ -130,7 +139,7 @@ async function layExactly(work: Workspace, texts: SkillTexts, made = false): Pro
   };
   const agents = await work.stat(AGENTS_DIR);
   if (agents?.kind === "link") {
-    if (wanted.size) throw new WorkspaceError("ESCAPE", `${AGENTS_DIR} is a link, which is never followed or written through`, { path: AGENTS_DIR });
+    if (wanted.size || dirs.length) throw new WorkspaceError("ESCAPE", `${AGENTS_DIR} is a link, which is never followed or written through`, { path: AGENTS_DIR });
     return [];
   }
   if (agents !== undefined && agents.kind !== "dir") await work.remove(AGENTS_DIR, { force: true });
@@ -142,14 +151,17 @@ async function layExactly(work: Workspace, texts: SkillTexts, made = false): Pro
     else if (there !== undefined) await walk("");
   }
   const written = Object.keys(texts).filter((path) => !right.has(path));
-  // The folders on the way to a file to write that are not there: writing it makes them.
+  // The folders that are not there: writing a file in one makes it, and each of `dirs` with nothing to write in it is
+  // made below (mkdir makes the ones on the way).
   const missing: string[] = [];
-  if (made) {
-    for (const folder of [...folders].sort()) {
-      if (written.some((path) => path.startsWith(`${folder}/`)) && (await work.stat(at(folder))) === undefined) missing.push(folder);
-    }
+  if (made || dirs.length) {
+    for (const folder of [...folders].sort()) if ((await work.stat(at(folder))) === undefined) missing.push(folder);
   }
+  const inside = (dir: string, path: string): boolean => path.startsWith(`${dir}/`);
   for (const path of written) await work.write(at(path), texts[path]!);
+  for (const dir of dirs) {
+    if (missing.includes(dir) && !written.some((path) => inside(dir, path)) && !dirs.some((other) => inside(dir, other))) await work.mkdir(at(dir));
+  }
   return made ? [...missing, ...written] : [];
 }
 
@@ -188,12 +200,21 @@ function holdsRunSkills(path: string): boolean {
 
 /** A Workspace's reads with every path under `.agents/skills/` (inRunSkills) answered from `skills`, the claim's skill
  *  files (layOwnSkills'), never from the folder: what the run's read, write and edit, and its hands, read through
- *  (run-tools.ts agentsShut). A path `skills` does not hold is not there; a folder is one on the way to a skill file. A
+ *  (run-tools.ts agentsShut). A path `skills` does not hold is not there; a folder is one on the way to a skill file, or
+ *  one the lay that returned `skills` was given (layOwnSkills `folders`: a moved project's, an empty one included). A
  *  grep over the whole folder finds the skills' lines from `skills`, and none of the folder's own there. Every other
  *  path is `workspace`'s. */
 export function readingSkills(workspace: Workspace, skills: SkillTexts): Pick<Workspace, "read" | "stat" | "list" | "grep"> {
   const files = new Map(Object.entries(skills).map(([path, file]) => [path, bytesOf(file)]));
-  const isFolder = (path: string): boolean => [...files.keys()].some((file) => path === "" || file.startsWith(`${path}/`));
+  // Each folder: one on the way to a skill file, and each the lay was given (layOwnSkills `folders`) with the ones on
+  // the way to it; "" when there is any.
+  const dirs = laidFolders.get(skills) ?? [];
+  const folders = new Set<string>(dirs);
+  for (const path of [...files.keys(), ...dirs]) {
+    const segments = path.split("/");
+    for (let n = 0; n < segments.length; n++) folders.add(segments.slice(0, n).join("/"));
+  }
+  const isFolder = (path: string): boolean => folders.has(path);
   const shown = (path: string): string => JSON.stringify(path);
   const missing = (path: string): WorkspaceError => new WorkspaceError("NOT_FOUND", `${shown(path)} is not there`, { path });
   return {
@@ -226,39 +247,35 @@ export function readingSkills(workspace: Workspace, skills: SkillTexts): Pick<Wo
         if (cut === -1) entries.set(rest, { name: rest, kind: "file", size: file.byteLength, mtimeMs: 0 });
         else if (!entries.has(rest.slice(0, cut))) entries.set(rest.slice(0, cut), { name: rest.slice(0, cut), kind: "dir", size: 0, mtimeMs: 0 });
       }
-      if (!entries.size) throw missing(dir);
+      for (const folder of folders) {
+        const rest = folder.slice(prefix.length);
+        if (folder.startsWith(prefix) && rest !== "" && !rest.includes("/")) entries.set(rest, { name: rest, kind: "dir", size: 0, mtimeMs: 0 });
+      }
+      if (!isFolder(from)) throw missing(dir);
       return [...entries.values()].sort((a, b) => (a.name < b.name ? -1 : a.name > b.name ? 1 : 0));
     },
     async grep(pattern, options: GrepOptions = {}) {
       const from = options.path ?? "";
       const below = inRunSkills(from);
       if (below === undefined && !holdsRunSkills(from)) return workspace.grep(pattern, options);
-      let regex: RegExp;
-      try {
-        regex = new RegExp(pattern);
-      } catch (error) {
-        throw new WorkspaceError("REFUSED", `${JSON.stringify(pattern)} is not a regex: ${(error as Error).message}`, { cause: error });
-      }
       const under = below?.join("/");
       if (under !== undefined && !files.has(under) && !isFolder(under)) throw missing(from);
-      const glob = options.glob === undefined ? undefined : globRegex(options.glob);
-      const ours: GrepMatch[] = [];
-      for (const [path, file] of files) {
-        if (under !== undefined && under !== "" && path !== under && !path.startsWith(`${under}/`)) continue;
-        const full = `${RUN_SKILLS_DIR}/${path}`;
-        if (glob && !glob.test(options.glob!.includes("/") ? full : full.slice(full.lastIndexOf("/") + 1))) continue;
-        // A binary file, or one past grep's size, is skipped, as the Workspace's own grep skips it.
-        if (file.byteLength > GREP_FILE_MAX || file.includes(0)) continue;
-        Buffer.from(file).toString("utf8").split("\n").forEach((line, index) => {
-          if (regex.test(line)) ours.push({ path: full, line: index + 1, text: line.replace(/\r$/, "").slice(0, GREP_LINE_MAX) });
-        });
-      }
-      // The folder's own lines, past .agents/skills/ (the computer's copy there is never shown).
-      const theirs: GrepResult = below !== undefined ? { matches: [], truncated: false } : await workspace.grep(pattern, options);
-      const matches = [...theirs.matches.filter((match) => inRunSkills(match.path) === undefined), ...ours]
+      const texts = [...files]
+        .filter(([path]) => under === undefined || under === "" || path === under || path.startsWith(`${under}/`))
+        .sort(([a], [b]) => (a < b ? -1 : a > b ? 1 : 0))
+        .map(([path, bytes]) => ({ path: `${RUN_SKILLS_DIR}/${path}`, bytes }));
+      const [ours, theirs] = await Promise.all([
+        // The skills' lines, searched in grep's worker as a folder is (local.ts grepTexts): the caller's regex never runs
+        // on the run's thread, and the search stops at grep's deadline (truncated "time") and at `max` matches.
+        grepTexts(texts, pattern, options),
+        // The folder's own lines, past .agents/skills/ (the computer's copy there is never shown).
+        below !== undefined ? { matches: [], truncated: false as const } : workspace.grep(pattern, options),
+      ]);
+      const matches = [...theirs.matches.filter((match) => inRunSkills(match.path) === undefined), ...ours.matches]
         .sort((a, b) => (a.path < b.path ? -1 : a.path > b.path ? 1 : a.line - b.line));
       const max = Math.min(options.max ?? GREP_MAX, GREP_MAX);
-      return matches.length > max ? { matches: matches.slice(0, max), truncated: "max" } : { matches, truncated: theirs.truncated };
+      if (matches.length > max) return { matches: matches.slice(0, max), truncated: "max" };
+      return { matches, truncated: ours.truncated || theirs.truncated };
     },
   };
 }

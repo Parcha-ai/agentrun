@@ -40,7 +40,7 @@ import { Worker } from "node:worker_threads";
 import type { MountSpec } from "@parcha/agentrun-computer";
 import { type AttachableComputer, attachedWorkspace, checkReadBack, type MountCheck, noProcesses } from "./attach.js";
 import { openBeneath } from "./beneath.js";
-import type { GrepJob } from "./grep-worker.js";
+import type { GrepJob, GrepRules, GrepText } from "./grep-worker.js";
 import { relativeSegments } from "./paths.js";
 import {
   abortError, EXEC_OUTPUT_MAX, type Entry, type ExecOptions, type ExecResult, GREP_FILE_MAX, GREP_LINE_MAX, GREP_MAX,
@@ -493,22 +493,13 @@ class LocalWorkspace implements Workspace {
   }
 
   async grep(pattern: string, options: GrepOptions = {}): Promise<GrepResult> {
-    try {
-      new RegExp(pattern);
-    } catch (error) {
-      throw new WorkspaceError("REFUSED", `${JSON.stringify(pattern)} is not a regex: ${(error as Error).message}`, { cause: error });
-    }
-    const max = options.max ?? GREP_MAX;
-    if (!Number.isSafeInteger(max) || max < 1) throw new WorkspaceError("REFUSED", "grep's max is a whole number, 1 or more");
-    const timeMs = options.timeMs ?? GREP_TIME_MS;
-    if (!Number.isFinite(timeMs) || timeMs <= 0) throw new WorkspaceError("REFUSED", "grep's timeMs is a number above 0");
+    const { rules, timeMs } = grepRules(pattern, options);
     const from = options.path ?? "";
     const segments = relativeSegments(from);
-    const job = { pattern, glob: options.glob, limit: Math.min(max, GREP_MAX), fileMax: GREP_FILE_MAX, lineMax: GREP_LINE_MAX, probe: BINARY_PROBE };
     // Off /proc/self/fd the worker opens each entry through no link below the root, as a read does (grep-worker.ts).
     const search = async (dir: Held, rel: string, only?: string): Promise<GrepResult> => {
       await dir.confirm(from);
-      return LocalWorkspace.#searchIn({ ...job, dir: dir.self, rel, procFd: dir.reach.procFd, root: dir.reach.root, ...(only === undefined ? {} : { only }) }, Math.min(timeMs, GREP_TIME_MS));
+      return searchInWorker({ ...rules, dir: dir.self, rel, procFd: dir.reach.procFd, root: dir.reach.root, ...(only === undefined ? {} : { only }) }, timeMs);
     };
     if (segments.length === 0) return this.#in(from, segments, 0, (root) => search(root, ""));
     return this.#in(from, segments, segments.length - 1, async (parent) => {
@@ -524,32 +515,6 @@ class LocalWorkspace implements Workspace {
       } finally {
         await handle.close();
       }
-    });
-  }
-
-  /** `job` run in a worker, terminated after `timeMs`. Resolves once the worker is gone, so the folder it searched
-   *  through can be let go. */
-  static #searchIn(job: GrepJob, timeMs: number): Promise<GrepResult> {
-    return new Promise<GrepResult>((resolve, reject) => {
-      // No process flags: the worker needs none, and some it would inherit refuse a worker started from a file (a
-      // process started with `--input-type=module -e`).
-      const worker = new Worker(GREP_WORKER, { workerData: job, execArgv: [] });
-      const matches: GrepMatch[] = [];
-      let done: GrepResult["truncated"] | undefined;
-      let timedOut = false;
-      let failure: unknown;
-      const timer = setTimeout(() => { timedOut = true; void worker.terminate(); }, timeMs);
-      worker.on("message", (message: { matches?: GrepMatch[]; done?: false | "max" }) => {
-        if (message.matches) matches.push(...message.matches);
-        if (message.done !== undefined) done = message.done;
-      });
-      worker.on("error", (error) => { failure = error; });
-      worker.on("exit", () => {
-        clearTimeout(timer);
-        if (done !== undefined) resolve({ matches, truncated: done });
-        else if (timedOut) resolve({ matches, truncated: "time" });
-        else reject(new WorkspaceError("UNAVAILABLE", `grep failed: ${(failure as Error)?.message ?? "its worker stopped"}`, { cause: failure }));
-      });
     });
   }
 
@@ -748,3 +713,52 @@ export const localFolderOf = (work: Workspace): string | undefined => LocalWorks
 /** `work` as a Workspace: a folder of this machine, by its path, becomes its LocalWorkspace. For the callers that still
  *  hand a run's folder by its path (the run's start and its process), until they hand the run's Workspace. */
 export const workspaceAt = (work: string | Workspace): Workspace => (typeof work === "string" ? localWorkspace(work) : work);
+
+/** grep's pattern and options checked (a bad one REFUSED), as the worker's rules and the search's deadline. */
+function grepRules(pattern: string, options: GrepOptions): { rules: GrepRules; timeMs: number } {
+  try {
+    new RegExp(pattern);
+  } catch (error) {
+    throw new WorkspaceError("REFUSED", `${JSON.stringify(pattern)} is not a regex: ${(error as Error).message}`, { cause: error });
+  }
+  const max = options.max ?? GREP_MAX;
+  if (!Number.isSafeInteger(max) || max < 1) throw new WorkspaceError("REFUSED", "grep's max is a whole number, 1 or more");
+  const timeMs = options.timeMs ?? GREP_TIME_MS;
+  if (!Number.isFinite(timeMs) || timeMs <= 0) throw new WorkspaceError("REFUSED", "grep's timeMs is a number above 0");
+  const rules = { pattern, glob: options.glob, limit: Math.min(max, GREP_MAX), fileMax: GREP_FILE_MAX, lineMax: GREP_LINE_MAX, probe: BINARY_PROBE };
+  return { rules, timeMs: Math.min(timeMs, GREP_TIME_MS) };
+}
+
+/** grep over files handed as bytes (`texts`, each at its own path; a claim's skills, revision-skills.ts readingSkills),
+ *  searched as LocalWorkspace's grep searches a folder: by the same rules, in its worker, stopped at the same deadline
+ *  (truncated "time") and at `max` matches (truncated "max"). */
+export function grepTexts(texts: readonly GrepText[], pattern: string, options: Pick<GrepOptions, "glob" | "max" | "timeMs"> = {}): Promise<GrepResult> {
+  const { rules, timeMs } = grepRules(pattern, options);
+  return searchInWorker({ ...rules, texts }, timeMs);
+}
+
+/** `job` run in a worker, terminated after `timeMs`. Resolves once the worker is gone, so the folder it searched
+ *  through can be let go. */
+function searchInWorker(job: GrepJob, timeMs: number): Promise<GrepResult> {
+  return new Promise<GrepResult>((resolve, reject) => {
+    // No process flags: the worker needs none, and some it would inherit refuse a worker started from a file (a
+    // process started with `--input-type=module -e`).
+    const worker = new Worker(GREP_WORKER, { workerData: job, execArgv: [] });
+    const matches: GrepMatch[] = [];
+    let done: GrepResult["truncated"] | undefined;
+    let timedOut = false;
+    let failure: unknown;
+    const timer = setTimeout(() => { timedOut = true; void worker.terminate(); }, timeMs);
+    worker.on("message", (message: { matches?: GrepMatch[]; done?: false | "max" }) => {
+      if (message.matches) matches.push(...message.matches);
+      if (message.done !== undefined) done = message.done;
+    });
+    worker.on("error", (error) => { failure = error; });
+    worker.on("exit", () => {
+      clearTimeout(timer);
+      if (done !== undefined) resolve({ matches, truncated: done });
+      else if (timedOut) resolve({ matches, truncated: "time" });
+      else reject(new WorkspaceError("UNAVAILABLE", `grep failed: ${(failure as Error)?.message ?? "its worker stopped"}`, { cause: failure }));
+    });
+  });
+}

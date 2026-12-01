@@ -22,7 +22,7 @@ export async function verifyPlacedProject(store: Store, run: RunRow, revision: R
 }
 
 /** A moved project's skills at a claim, by path under .agents/skills/: each file its pinned snapshot seeds there, as its
- * bytes, read from the immutable, digest-checked snapshot store, never from the run's folder, which the run's computer
+ * bytes, and each folder, an empty one included, read from the immutable, digest-checked snapshot store, never from the run's folder, which the run's computer
  * can write. They are laid there again exactly at every claim (layOwnSkills), with the host's computer-kind guidance
  * beside them unless an authored skill took that name, and the run's read answers a path there from them. A moved run
  * reads its skills on demand, so its prompt names each by its SKILL.md alone. A file or folder there the lay makes
@@ -35,8 +35,10 @@ export async function movedSkills(store: Store, run: RunRow, launch: RunLaunch, 
   const skills = new Map(seedEntries(snapshot).filter(entry => entry.path.startsWith(root)).map(entry => [entry.path.slice(root.length), entry] as const));
   const files = [...skills].filter(([, entry]) => entry.type === "file")
     .map(([path, entry]) => [path, textOrBytes(Buffer.from(snapshot.blobs[entry.sha256!]!, "base64"))] as const);
+  // Its folders too, so one with no file in it (a skill's output/) is laid, and listed, as the seed made it.
+  const folders = [...skills].filter(([path, entry]) => entry.type === "directory" && path !== "").map(([path]) => path);
   const modes: SkillModes = { has: path => skills.has(path), set: paths => runModes(reader.mode, options, run.agentId, run.id)(work, paths.map(path => skills.get(path)!)) };
-  return layOwnSkills(work, Object.fromEntries(files), { computer, modes });
+  return layOwnSkills(work, Object.fromEntries(files), { computer, modes, folders });
 }
 
 /** A skill file as its text when its bytes are UTF-8, and as its bytes when they are not (an image, a binary asset). */
