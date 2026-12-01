@@ -7,6 +7,7 @@ import type { BeforeRequest } from "../../runner.js";
 import { CapRefused } from "./errors.js";
 import { inputBound, pricingOf } from "./price.js";
 import { capRule, isFigure } from "./rule.js";
+import { BudgetBook, budgetLinesOf, type BudgetLimits, judgeBudgets, roomFor, type StepRoute } from "./budgets.js";
 import { raiseFigure, SPEND_CAP_REACHED, unmeasured } from "./words.js";
 import type { CapModel, ModelCapRequest } from "./types.js";
 
@@ -30,6 +31,16 @@ export interface BeforeRequestOptions {
   /** What the host keeps back beside model request `request` (priced as `asked`) for the steps it may still ask for while
    *  it streams (the rule's JudgeState.keepUsd): serve's wrap-up reserve for the session's own requests. Undefined: none. */
   keepBackUsd?(request: Parameters<BeforeRequest>[0], asked: ModelCapRequest): number | undefined;
+  /** The run's budgets (budgets.ts), read before every request as the cap is: `limits`, the run's limits now (a raise's,
+   *  else its launch's; undefined: none, and the run is judged on its one cap as before); `chargedByOf`, who charges for
+   *  a model request on model `id` by `route` (its provider), which the run's allowance for that provider pays first. */
+  budgets?: RunBudgets;
+}
+
+/** A run's budgets as its cap reads them (BeforeRequestOptions.budgets). */
+export interface RunBudgets {
+  limits(): BudgetLimits | undefined;
+  chargedByOf?(id: string, route?: string): string | undefined;
 }
 
 /** A model the host has no price for: refused under a cap, by the rule. */
@@ -69,10 +80,12 @@ export function beforeRequestOf(options: BeforeRequestOptions): BeforeRequest {
     // Each request in flight at what the host held for it, else its worst case at the limit it was admitted with; one with
     // neither (no hold, no price or no measure) cannot be kept within the cap: refused for good, as an unmeasured input.
     let inFlight = 0;
+    const flights: { usd: number; route: StepRoute }[] = [];
     for (const flight of request.inFlight) {
       const figure = isFigure(flight.holdUsd) ? flight.holdUsd : worstOf(options.modelOf(flight.model, flight.route), flight.inputTokensMax, flight.outputTokensMax);
       if (figure === undefined) return { refuse: unmeasured(capUsd), code: SPEND_CAP_REACHED };
       inFlight += figure;
+      flights.push({ usd: figure, route: { chargedBy: flight.chargedBy ?? options.budgets?.chargedByOf?.(flight.model, flight.route), tool: flight.tool } });
     }
     // The run's spend and holds: the runner's (its model requests) and the host's (its priced tools).
     // $0 only with no hook: a figure that is not one (null, undefined, NaN, Infinity, below 0), the runner's or a hook's,
@@ -82,6 +95,9 @@ export function beforeRequestOf(options: BeforeRequestOptions): BeforeRequest {
     const spentUsd = isFigure(request.spentUsd) && isFigure(toolSpent) ? request.spentUsd + toolSpent : null;
     const toolHeld = options.heldUsd ? options.heldUsd() : 0;
     const heldUsd = isFigure(toolHeld) ? inFlight + toolHeld : null;
+    // A run with limits: judged on the budgets its step draws on (onBudgets), never on its one cap.
+    const limits = options.budgets?.limits();
+    if (limits) return onBudgets(request, asked, capUsd, limits, flights, toolSpent, toolHeld, options);
     // A paid tool call (a web search's request, a monid call): held at its price, by the rule's tool judgement (main's
     // paidCall), its words naming it, beside the run's spend and holds.
     if (request.paid) {
@@ -119,6 +135,58 @@ export function beforeRequestOf(options: BeforeRequestOptions): BeforeRequest {
     }
     return judge(request.inputTokensMax);
   };
+}
+
+/** `request` judged on a run's budgets (budgets.ts): each budget's figures from the run's spend as its records route it
+ *  (request.spentSteps; the run's whole spend on other where it was not routed), its priced tools' charges and holds on
+ *  other, and each step in flight held on the budgets it was admitted on; then the one rule over the budgets its own
+ *  step draws on: a paid call by who charges for it and its tool, a model request by its provider (chargedByOf), whose
+ *  admission says so (`chargedBy`), so its records route its cost there too. */
+function onBudgets(request: Parameters<BeforeRequest>[0], asked: ModelCapRequest, capUsd: number, limits: BudgetLimits, flights: readonly { usd: number; route: StepRoute }[], toolSpent: number | null, toolHeld: number | null, options: BeforeRequestOptions): ReturnType<BeforeRequest> {
+  const book = new BudgetBook(budgetLinesOf(limits, capUsd));
+  // A figure that is not one makes the budgets of its step unknown: refused, never read as $0.
+  const owe = (route: StepRoute, usd: number | null | undefined) => book.owed(route, isFigure(usd) ? usd : Number.NaN);
+  for (const step of request.spentSteps ?? [{ usd: request.spentUsd }]) owe(step, step.usd);
+  if (options.spentUsd) owe({}, toolSpent);
+  flights.forEach((flight, i) => book.holdOwed(`in-flight-${i}`, flight.route, flight.usd));
+  if (options.heldUsd) {
+    if (isFigure(toolHeld)) book.holdOwed("tools", {}, toolHeld);
+    else owe({}, null);
+  }
+  const lines = book.lines();
+  if (request.paid) {
+    const route: StepRoute = { chargedBy: request.paid.charged_by, tool: request.paid.tool };
+    try {
+      const judged = judgeBudgets({ kind: "tool", id: `turn-${request.turn}`, name: request.paid.name, holdUsd: request.feeUsd ?? 0, basis: request.paid.basis, ...(request.paid.least ? { least: request.paid.least } : {}) }, lines, route);
+      return { holdUsd: judged.heldUsd };
+    } catch (error) {
+      if (error instanceof CapRefused) return refusalOf(error);
+      throw error;
+    }
+  }
+  const chargedBy = options.budgets?.chargedByOf?.(request.model, request.route);
+  const route: StepRoute = { chargedBy };
+  const said = chargedBy === undefined ? {} : { chargedBy };
+  const judge = (input: number | undefined) => {
+    try {
+      const sized: ModelCapRequest = { ...asked, inputTokens: input };
+      const keepUsd = options.keepBackUsd?.(request, sized);
+      const judged = judgeBudgets(sized, lines, route, keepUsd);
+      // Cut to what its budgets have left: the cap's cut, with the least cap that sends it whole beside the run's others.
+      const capCut = judged.outputTokensMax !== undefined && judged.uncutUsd !== undefined ? { capUsd, raiseToUsd: raiseFigure(capUsd, capUsd - roomFor(lines, route) + judged.uncutUsd) } : undefined;
+      return { holdUsd: judged.heldUsd, ...(judged.outputTokensMax === undefined ? {} : { outputTokensMax: judged.outputTokensMax }), stoppedUsd: judged.stoppedUsd, ...(capCut && Number.isFinite(capCut.raiseToUsd) ? { capCut } : {}), ...said };
+    } catch (error) {
+      if (error instanceof CapRefused) return refusalOf(error);
+      throw error;
+    }
+  };
+  if (request.noted && typeof request.inputTokensMaxWithoutNote === "number") {
+    const plain = judge(request.inputTokensMaxWithoutNote);
+    if ("refuse" in plain) return plain;
+    const full = judge(request.inputTokensMax);
+    return "refuse" in full ? { ...plain, withoutNote: true as const } : full;
+  }
+  return judge(request.inputTokensMax);
 }
 
 /** A request in flight with no figure held for it: its input uncached and its output limit at its model's price; no price,

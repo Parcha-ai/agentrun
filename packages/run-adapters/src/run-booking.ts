@@ -48,7 +48,7 @@
 // - Nothing is admitted once its signal is aborted: a step that comes, or reaches its turn, after its client went or the
 //   run stopped is refused with the signal's reason, before any read, so no call starts or is charged after a stop. Money
 //   already owed (`paid.owed`) is the run's stop's exception: nothing starts with it, and the run books it as it lets go.
-import { type BeforeRequest, type InFlight, sessionSpendOf } from "./runner.js";
+import { type BeforeRequest, type InFlight, sessionSpendOf, type SpentStep, stepRoutesOf } from "./runner.js";
 import { freeRequestsIn, localRequestsIn } from "./kernel/cap/free.js";
 import type { SessionRecord } from "./types.js";
 
@@ -110,6 +110,8 @@ export function runBooking(sessions: RunSessions, before: BeforeRequest, options
       // recorded or charged for it, and the next one asks.
       if (signal?.aborted) throw gone(signal);
       let spentUsd: number | null = 0;
+      // The same figures routed, each with who charged for it and what it was (its runner.request's), for the budgets.
+      const spentSteps: SpentStep[] = [];
       // The run's requests on free models so far, each counted once: every one whose runner.request says so, answered, in
       // flight or cut, in any session and any process, and below, each admitted here not yet recorded.
       let freeRequestsMade = 0;
@@ -126,15 +128,18 @@ export function runBooking(sessions: RunSessions, before: BeforeRequest, options
         // Each request's figure (sessionSpendOf's), but one this booking admitted and has not seen answered: that one is
         // held, in flight below, never spent. A hold-only step still open is no figure there: held below too.
         let own: number | null = 0;
+        const routes = stepRoutesOf(records);
         for (const { turn, usd } of spend.figures) {
           if (!spend.answered.has(turn) && admitted.has(idOf(key, turn))) continue;
           own = own === null || usd === null ? null : own + usd;
+          spentSteps.push({ ...routes.get(turn), usd });
         }
         spentUsd = spentUsd === null || own === null ? null : spentUsd + own;
       }
       if (sessions.beside) {
         const beside = await sessions.beside();
         spentUsd = spentUsd === null || beside === null || !Number.isFinite(beside) ? null : spentUsd + beside;
+        spentSteps.push({ usd: beside === null || !Number.isFinite(beside) ? null : beside });
       }
       for (const id of [...admitted.keys()]) if (answered.has(id)) admitted.delete(id);
       const now = Date.now();
@@ -151,12 +156,14 @@ export function runBooking(sessions: RunSessions, before: BeforeRequest, options
         if (!stays) settling.add(id);
         inFlight.push(stays ? { ...flight, stays: true } : flight);
       }
-      const verdict = await before({ ...request, spentUsd, inFlight, freeRequestsMade, localRequestsMade });
+      const verdict = await before({ ...request, spentUsd, spentSteps, inFlight, freeRequestsMade, localRequestsMade });
       if (!(verdict && "refuse" in verdict)) {
         const holdUsd = verdict && "holdUsd" in verdict ? verdict.holdUsd : undefined;
         const freeRequest = !!verdict && "freeRequest" in verdict && verdict.freeRequest === true;
         const localRequest = !!verdict && "localRequest" in verdict && verdict.localRequest === true;
         const outputTokensMax = verdict && "outputTokensMax" in verdict ? verdict.outputTokensMax : request.outputTokensAsked;
+        const chargedBy = request.paid?.charged_by ?? (verdict && "chargedBy" in verdict ? verdict.chargedBy : undefined);
+        const tool = request.paid?.tool;
         admitted.set(idOf(request.key, request.turn), {
           at: Date.now(),
           key: request.key,
@@ -169,6 +176,9 @@ export function runBooking(sessions: RunSessions, before: BeforeRequest, options
           ...(request.route === undefined ? {} : { route: request.route }),
           ...(freeRequest ? { freeRequest: true as const } : {}),
           ...(localRequest ? { localRequest: true as const } : {}),
+          // Who charges for it and what it is: the budgets its hold is on.
+          ...(chargedBy === undefined ? {} : { chargedBy }),
+          ...(tool === undefined ? {} : { tool }),
           // A hold-only step, money already owed (a browser session's reserve or release, settled when its session
           // ends, not when a call answers), or a pending step (a fal job its submit left running, settled only by a later
           // call that may itself be waiting here): never waited on.

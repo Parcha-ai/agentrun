@@ -13,7 +13,7 @@ import { aloneRefusal, overCapEnd, SPEND_CAP_REACHED } from "./words.js";
 import { freeCeilingEnd, freeRequest, limitedFree } from "./free.js";
 import { decisionAsk } from "./admit.js";
 import { CapRefused, DecisionPriceUnreadable } from "./errors.js";
-import { beforeRequestOf, capRequestOf, type PricedRequest } from "./port.js";
+import { beforeRequestOf, capRequestOf, type PricedRequest, type RunBudgets } from "./port.js";
 import type { Admission, CapModel, DecisionCapRequest, ModelCapRequest, RefusalFigures, Settled } from "./types.js";
 
 /** A verdict of the run's rule, as a decision's admission reads it. */
@@ -36,6 +36,8 @@ export interface RunCapOptions {
   heldUsd?(): number | null;
   /** What the host keeps back beside a model request while it streams (BeforeRequestOptions.keepBackUsd). */
   keepBackUsd?(request: Parameters<BeforeRequest>[0], asked: ModelCapRequest): number | undefined;
+  /** The run's budgets (BeforeRequestOptions.budgets): with limits, every step is judged on the budgets it draws on. */
+  budgets?: RunBudgets;
   /** Told each request the rule judged, with the run's totals it was asked with, and its answer (an observer: a live
    *  view of the cap, a test's record). */
   judged?(request: Parameters<BeforeRequest>[0], answer: Awaited<ReturnType<BeforeRequest>>): void;
@@ -137,6 +139,7 @@ export function runCap(options: RunCapOptions): RunCap {
     ...(options.spentUsd ? { spentUsd: options.spentUsd } : {}),
     ...(options.heldUsd ? { heldUsd: options.heldUsd } : {}),
     ...(options.keepBackUsd ? { keepBackUsd: options.keepBackUsd } : {}),
+    ...(options.budgets ? { budgets: options.budgets } : {}),
   });
   // A request on a free model (freeRequest), under a cap or none. The dollar cap cannot stop such requests, so a model
   // request of the run's own sessions past the run's limit of them (`freeRequests`) is refused for good, before the
@@ -177,7 +180,8 @@ export function runCap(options: RunCapOptions): RunCap {
     const alone = await rule({ ...request, inFlight: request.inFlight.filter((flight) => flight.stays) });
     if (!(alone && "refuse" in alone)) return { ...refused, waits: true };
     const capUsd = options.capUsd();
-    if (alone.forGood !== false || !alone.figures || capUsd === undefined) return alone;
+    // A refusal on budgets names them and what they spent and hold already: said as it is.
+    if (alone.forGood !== false || !alone.figures || capUsd === undefined || "budgets" in alone.figures) return alone;
     const figures = { ...alone.figures, heldUsd: refused.figures.heldUsd ?? 0 };
     return { ...alone, refuse: aloneRefusal(capUsd, figures), figures };
   };
