@@ -952,7 +952,7 @@ async function cliSpec(launch: RunLaunch, run: AdapterRun, deps: CliSpecDeps, cl
     // resume instead, its mount credential with it, as the pi spec's, said once its row is written; one the gate turned
     // off is not, nor said to be.
     keptWords: () => (computer.keeps === undefined || gate.computerOff() ? undefined : computerKeptWords(computer.keeps)),
-    ...(computer.keeps && computer.keepRow ? { keep: () => computer.keepRow!() } : {}),
+    ...(computer.keeps && computer.keep ? { keep: (cause) => computer.keep!(cause) } : {}),
     release: (how) => holds.release(how),
     ...(movedProject ? { projectCheckpoint: projectCheckpointForRun({ store: deps.store, agentId: runRow.agentId, claim, launch, tools, computer,
       workspace: { data: deps.data, sealKey: deps.sealKey, env: deps.env, control: { ...deps.mountControl, ...(deps.makeArchilDisk ? { makeDisk: deps.makeArchilDisk } : {}) } },

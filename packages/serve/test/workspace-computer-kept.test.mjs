@@ -1852,14 +1852,15 @@ test("a kept computer holding the run's folder another way is not taken back: as
   await resumed.release();
 });
 
-test("a park closes the desktop's live view with what the run waits for and until when it is kept, never `ended`", async () => {
+test("a park closes the desktop's live view with what the run waits for and until when it is kept, never `ended`; a park for money keeps nothing, so its view ends as at the run's end", async () => {
   for (const cause of ["approval", "answer", "cap", "refusal", "workflow"]) {
     const one = await server();
     const closes = [];
     const openComputerView = async () => ({ ok: true, view: { close: (why) => void closes.push(why) } });
     const first = await one.claim(3, { openComputerView });
-    assert.equal(await first.park(cause), true);
-    assert.deepEqual(closes, [{ parked: cause, until: T0 + KEEP_MS }], cause);
+    const money = cause === "cap" || cause === "refusal";
+    assert.equal(await first.park(cause), !money, cause);
+    assert.deepEqual(closes, money ? ["released"] : [{ parked: cause, until: T0 + KEEP_MS }], cause);
     await first.release();
     assert.equal(closes.length, 1, "the release after the park closes nothing more");
   }
