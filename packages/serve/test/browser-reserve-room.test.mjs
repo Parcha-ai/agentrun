@@ -1,9 +1,10 @@
-// A kept browser session's reserve is owed only within its budget (browser-cost.ts). A session kept across a restart of
-// the run's process is held from the reopen, and its reserve is held again at one stretch once a charge books the time
-// before it: both are owed (its provider bills that time whatever the cap says) while the room the budget its time draws
-// on has left (the ledger's room, by its provider and the browser tool) holds them. Past that room they are asked as a
-// new session's reserve is: the cap refuses them in its words, nothing is held past the budget, and the run pauses, so it
-// parks rather than running its browser on. A ledger with no room, or a run with no cap, holds them owed as before.
+// A kept browser session past its budget pauses the run (browser-cost.ts). A session kept across a restart of the run's
+// process is held from the reopen, and its reserve is held again at one stretch once a charge books the time before
+// it: both stay held in full and owed (its provider bills that time whatever the cap says). When the room the budget its
+// time draws on has left (the ledger's room, by its provider and the browser tool) does not hold one, the run is paused
+// at once, in money's words, so it parks and its session goes with it. One that fits pauses nothing; a run with no cap,
+// or a ledger with no room, is unchanged. A browser call keeps its whole hold (what ran and two stretches): one the room
+// holds only in part is refused, never sent at a part. Past the budget, a session runs at most the stretch held for it.
 // The ledger is a real kernel cap (support.mjs toolLedger), its room the cap less what it spent and holds.
 import assert from "node:assert/strict";
 import { test } from "node:test";
@@ -14,14 +15,15 @@ const T0 = Date.UTC(2026, 10, 5, 12, 0, 0);
 const BROWSERBASE = { usdPerHour: 0.12, minimumS: 60 };
 /** One stretch at Browserbase with a 180 s idle window: (60 + 180 + 30) s at $0.12 an hour. */
 const STRETCH = 0.009;
+const STRETCH_S = 270;
 const near = (a, b) => Math.abs(a - b) < 1e-9;
 
-/** A kernel cap of `cap` with `spent` booked before, and its room (none with `roomless`). */
+/** A kernel cap of `cap` (none: no cap) with `spent` booked before, and its room (none with `roomless`). */
 async function ledgerOf(cap, spent, { roomless = false } = {}) {
   const paid = await toolLedger(cap);
   if (spent) await paid.spend(spent);
-  if (!roomless) paid.room = (request) => (paid.asked.push(request), cap - paid.spentUsd() - paid.heldUsd());
   paid.asked = [];
+  if (!roomless) paid.room = (request) => (paid.asked.push(request), cap === undefined ? undefined : cap - paid.spentUsd() - paid.heldUsd());
   return paid;
 }
 
@@ -32,14 +34,16 @@ async function reopenKept(spend) {
   await spend.ledgerIdle();
 }
 
-/** A charge of ar-kept through now (`seconds` since its last), under no call, committed and seen by `spend`'s watch. */
-async function chargeKept(spend, seconds) {
+/** `spend`'s watch, and a charge of ar-kept through now (`seconds` since its last), under no call, committed and seen. */
+function charger(spend) {
   let listener;
   spend.watch({ observeCommits: (observer) => ((listener = (publication) => observer.advance(publication)), { detach: () => {} }) });
-  const entries = [];
-  await spend.onCharge({ conversationId: 1, tag: "ar-kept", provider: "browserbase", at: new Date(Date.now()).toISOString(), seconds, usd: (seconds * 0.12) / 3600, final: false, state: "priced" }, { appendEntry: async (_, entry) => void entries.push(entry) });
-  listener({ seq: 1, changes: entries.map((value) => ({ type: "entry", value })) });
-  await spend.ledgerIdle();
+  return async (seconds, final = false) => {
+    const entries = [];
+    await spend.onCharge({ conversationId: 1, tag: "ar-kept", provider: "browserbase", at: new Date(Date.now()).toISOString(), seconds, usd: (seconds * 0.12) / 3600, final, state: "priced" }, { appendEntry: async (_, entry) => void entries.push(entry) });
+    listener({ seq: 1, changes: entries.map((value) => ({ type: "entry", value })) });
+    await spend.ledgerIdle();
+  };
 }
 
 function spendOn(paid) {
@@ -49,52 +53,81 @@ function spendOn(paid) {
   return { spend, paused, logs };
 }
 
-test("a reopen's reserve its budget has room for is held owed, as before, and its room asked by the browser's provider and tool", async (t) => {
+test("a reopen's reserve its budget has room for is held owed and pauses nothing; its room is asked by the browser's provider and tool", async (t) => {
   t.mock.timers.enable({ apis: ["Date"], now: T0 + 900_000 });
   const paid = await ledgerOf(1, 0.5);
-  const { spend, paused } = spendOn(paid);
+  const { spend, paused, logs } = spendOn(paid);
   await reopenKept(spend);
   assert.ok(near(paid.heldUsd(), STRETCH + 0.03), `its 900 s down and a stretch held: ${paid.heldUsd()}`);
-  assert.deepEqual(paused, []);
+  assert.deepEqual([paused, logs], [[], []]);
   assert.deepEqual(paid.asked, [{ chargedBy: "browserbase", tool: "browser" }]);
 });
 
-test("a reopen's reserve past its budget's room is not held owed: the cap refuses it in its words, nothing is held past the cap, and the run pauses", async (t) => {
+test("a reopen's reserve past its budget's room is held in full and owed, and the run is paused at once in money's words", async (t) => {
   // $0.095 spent of a $0.10 cap: the reserve from the reopen ($0.039, 900 s down and a stretch) has $0.005 of room.
   t.mock.timers.enable({ apis: ["Date"], now: T0 + 900_000 });
   const paid = await ledgerOf(0.1, 0.095);
   const { spend, paused, logs } = spendOn(paid);
   await reopenKept(spend);
-  assert.equal(paid.heldUsd(), 0, "nothing held past the cap");
+  assert.ok(near(paid.heldUsd(), 0.039), `held in full, owed: ${paid.heldUsd()}`);
   assert.equal(paused.length, 1, `the run paused: ${JSON.stringify(paused)}`);
-  assert.equal(paused[0].code, "spend_cap_reached");
-  assert.ok(logs.some((line) => line.includes("event=browser_reserve_refused") && line.includes("ar-kept")), JSON.stringify(logs));
+  assert.equal(paused[0].code, "spend_cap_reached", "a money pause");
+  assert.equal(paused[0].forGood, false, "a raise lets it go on");
+  assert.match(paused[0].refuse, /^spend_cap_reached: Browser session ar-kept is open, and the room its budget has left \(\$0\.005\) does not hold its next stretch \(\$0\.039\): the run is out of budget\.$/);
+  assert.ok(logs.some((line) => line.includes("event=browser_reserve_past_room") && line.includes("ar-kept")), JSON.stringify(logs));
 });
 
-test("a kept session's reserve held again past its budget's room is refused, nothing held past the cap, and the run paused; the session's next charge asks again", async (t) => {
+test("a kept session's reserve held again past its budget's room (its charge counted) is held in full and owed, and the run paused; past the budget the session books at most that stretch", async (t) => {
   // $0.061 spent of a $0.10 cap: the reopen's $0.039 fits exactly. Its charge (903 s, $0.0301) books the time it held,
   // which leaves $0.0089 of room: the reserve held again at one stretch ($0.009) does not fit.
   t.mock.timers.enable({ apis: ["Date"], now: T0 + 900_000 });
   const paid = await ledgerOf(0.1, 0.061);
   const { spend, paused } = spendOn(paid);
   await reopenKept(spend);
-  assert.ok(near(paid.heldUsd(), 0.039), `the reopen's reserve held: ${paid.heldUsd()}`);
+  assert.deepEqual(paused, [], "the reopen's reserve fits");
+  const charge = charger(spend);
   t.mock.timers.tick(3_000);
-  await chargeKept(spend, 903);
+  await charge(903);
   assert.ok(near(paid.spentUsd(), 0.0911), `the charge booked: ${paid.spentUsd()}`);
-  assert.equal(paid.heldUsd(), 0, `nothing held past the cap: ${paid.heldUsd()}`);
-  assert.equal(paused.length, 1, `the run paused: ${JSON.stringify(paused)}`);
-  assert.ok(paid.spentUsd() + paid.heldUsd() <= 0.1 + 1e-9, "spent and held within the cap");
+  assert.ok(near(paid.heldUsd(), STRETCH), `the reserve held again in full, owed: ${paid.heldUsd()}`);
+  assert.equal(paused.length, 1, `the run paused once its room did not hold the stretch: ${JSON.stringify(paused)}`);
+  assert.match(paused[0].refuse, /room its budget has left \(\$0\.0089\) does not hold its next stretch \(\$0\.009\)/);
+  // Paused, the run parks and its session goes; at the latest pi-browser releases it after its idle window, and the
+  // release's charge (its idle window and release, the stretch held for it) is the most it books past the cap.
+  t.mock.timers.tick(STRETCH_S * 1000);
+  await charge(STRETCH_S, true);
+  assert.equal(paid.heldUsd(), 0, "its reserve let go at its release");
+  const over = paid.spentUsd() - 0.1;
+  assert.ok(over <= STRETCH - 0.0089 + 1e-9, `past the cap by at most the stretch less the room it had: ${over}`);
 });
 
-test("with a ledger that has no room, a kept session's reserves are held owed as before, past the cap, and nothing pauses", async (t) => {
-  t.mock.timers.enable({ apis: ["Date"], now: T0 + 900_000 });
-  const paid = await ledgerOf(0.1, 0.095, { roomless: true });
+for (const [why, cap, roomless] of [["a run with no cap", undefined, false], ["a ledger with no room", 0.1, true]]) {
+  test(`${why}: a kept session's reserves are held owed as before, and nothing pauses`, async (t) => {
+    t.mock.timers.enable({ apis: ["Date"], now: T0 + 900_000 });
+    const paid = await ledgerOf(cap, 0.095, { roomless });
+    const { spend, paused } = spendOn(paid);
+    await reopenKept(spend);
+    // A run with no cap holds nothing on its ledger: only that nothing pauses is its to say.
+    if (cap !== undefined) assert.ok(near(paid.heldUsd(), 0.039), `held owed: ${paid.heldUsd()}`);
+    t.mock.timers.tick(3_000);
+    await charger(spend)(903);
+    if (cap !== undefined) assert.ok(near(paid.heldUsd(), STRETCH), `held again at one stretch, owed: ${paid.heldUsd()}`);
+    assert.deepEqual(paused, []);
+  });
+}
+
+test("a browser call keeps its whole hold: with room for what ran and one stretch but not two, it is refused unsent and the run paused, never held in part", async (t) => {
+  // No session yet: the call's hold is two stretches ($0.018). $0.0865 spent of a $0.10 cap leaves $0.0135: one and a
+  // half stretches.
+  t.mock.timers.enable({ apis: ["Date"], now: T0 });
+  const paid = await ledgerOf(0.1, 0.0865);
   const { spend, paused } = spendOn(paid);
-  await reopenKept(spend);
-  assert.ok(near(paid.heldUsd(), 0.039), `held owed past the cap: ${paid.heldUsd()}`);
-  t.mock.timers.tick(3_000);
-  await chargeKept(spend, 903);
-  assert.ok(near(paid.heldUsd(), STRETCH), `held again at one stretch, owed: ${paid.heldUsd()}`);
-  assert.deepEqual(paused, []);
+  let ran = false;
+  const tool = spend.capped({ name: "snapshot", execute: async () => ((ran = true), { content: [{ type: "text", text: "seen" }] }) });
+  const out = await tool.execute({}, { conversationId: 1, callId: "c1", commit: async () => undefined }, undefined);
+  assert.equal(ran, false, "the call is never sent");
+  assert.match(JSON.stringify(out), /spend_cap_reached/);
+  assert.match(JSON.stringify(out), /could cost up to \$0\.018/, "asked at its whole hold");
+  assert.equal(paused.length, 1, "the run paused");
+  assert.equal(paid.heldUsd(), 0, "nothing held in part");
 });

@@ -21,14 +21,15 @@ const settle = async () => {
   for (let i = 0; i < 10; i += 1) await new Promise((resolve) => setImmediate(resolve));
 };
 
-/** The meter's clock and its ticks: `pass(ms)` moves the clock on, firing each tick at its own moment, in order. */
-function clockOf(start = 1_000_000) {
+/** The meter's clock and its ticks: `pass(ms)` moves the clock on, firing each tick at its own moment, in order, each
+ *  `lagMs` late (a timer's drift, a busy event loop). */
+function clockOf(start = 1_000_000, { lagMs = 0 } = {}) {
   let at = start;
   const timers = new Set();
   return {
     now: () => at,
     every: (tick, ms) => {
-      const one = { tick, ms, due: at + ms };
+      const one = { tick, ms, due: at + ms + lagMs };
       timers.add(one);
       return () => timers.delete(one);
     },
@@ -249,3 +250,28 @@ for (const roomless of [false, true]) {
     await meter.stopAll();
   });
 }
+
+test("on a grant-only payer (no time budget behind its allowance), the cut last stretch keeps a computer's time past the allowance to its tick's lag, and what runs from the pause to its stop", async () => {
+  // A $1 Daytona allowance and $0 of time: every step past the allowance spills onto a budget with no cash. Each tick
+  // fires 2 s late. The first stretch is cut to 285 s ($0.9975); its tick, at 287 s, books 287 s ($1.0045): past the
+  // allowance by the lag less the second the cut left unheld, never by more than the lag. The next hold is refused and
+  // the run paused; its computer is stopped 30 s later (its park), and that time is booked too.
+  const LAG_MS = 2_000;
+  const STOP_AFTER_MS = 30_000;
+  const clock = clockOf(1_000_000, { lagMs: LAG_MS });
+  const cap = capLedger({ capUsd: 1 });
+  const meter = meterOf(cap.ledger, clock);
+  meter.start("daytona", "sb-7", FIGURES);
+  await settle();
+  await clock.pass(285_000 + LAG_MS);
+  assert.equal(cap.paused.length, 1, "paused at the cut stretch's tick");
+  const atPause = cap.spent();
+  assert.ok(near(atPause, 287 * RATE), `what ran to the late tick booked: ${atPause}`);
+  assert.ok(atPause - 1 <= (RATE * LAG_MS) / 1000 + 1e-9, `past the allowance by at most the tick's lag: ${atPause - 1}`);
+  await clock.pass(STOP_AFTER_MS);
+  await meter.stop("daytona", "sb-7");
+  const over = cap.spent() - 1;
+  assert.ok(near(cap.spent(), (287 + 30) * RATE), `its time to the stop booked: ${cap.spent()}`);
+  assert.ok(over <= (RATE * (LAG_MS + STOP_AFTER_MS)) / 1000 + 1e-9, `past the allowance by at most the lag and the pause-to-stop time: ${over}`);
+  assert.equal(cap.heldNow(), 0);
+});
