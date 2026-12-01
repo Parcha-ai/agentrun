@@ -119,13 +119,16 @@ const SECRET_NAME = /(?:^|_)(?:KEY|TOKEN|SECRET|PASSWORD)$/i;
 export const hostSecrets = (env: NodeJS.ProcessEnv, stored?: StoredKeys): string[] => keptSecrets(secretsRead(env, stored), env);
 
 /** Every value hostSecrets reads, before the MIN_SECRET floor: each launcher name's as this process holds it (and the key
- *  `stored` reads under it), each MCP credential, seal key and held token, and every key-, token-, secret- or
- *  password-named value of `env`. Empty ones included; the OTLP ones are keptSecrets'. */
+ *  `stored` reads under it), each MCP credential, seal key and held token, every key-, token-, secret- or
+ *  password-named value of `env`, and the credentials a URL in any of them or in any other variable of `env` writes into
+ *  itself (urlSeeds). Empty ones included; the OTLP ones are keptSecrets'. */
 function secretsRead(env: NodeJS.ProcessEnv, stored?: StoredKeys): string[] {
   // AGENTRUN_TOKENS's each secret too, not only the list whole (api-token.ts secretValues).
   const held = [...SECRET_NAMES.flatMap((name) => [...secretValues(name, secret(name) ?? ""), stored?.(name) ?? ""]), ...mcpSecretValues(mcpCredentials()), ...sealKeys.keys(), ...heldTokens];
   const named = Object.entries(env).filter(([name]) => SECRET_NAME.test(name) && !SECRET_NAMES.includes(name)).map(([, value]) => value ?? "");
-  return [...held, ...named];
+  // The credentials each URL among them, and in every other variable of `env`, writes into itself (urlSeeds).
+  const inUrls = urlSeeds([...SECRET_NAMES.map((name) => secret(name, stored) ?? ""), ...Object.values(env).map((value) => value ?? "")]);
+  return [...held, ...named, ...inUrls];
 }
 
 /** Every secret value hostSecrets reads of `env` with `extra`, and each OTLP header value and endpoint credential, at any
@@ -134,6 +137,15 @@ function secretsRead(env: NodeJS.ProcessEnv, stored?: StoredKeys): string[] {
  *  (runner/redact.ts mustSeed). */
 export const offeredHostSecrets = (env: NodeJS.ProcessEnv, extra: readonly string[] = []): string[] =>
   [...new Set([...secretsRead(env), ...extra, ...otlpValues(env, true)])].filter((value) => value.trim() !== "");
+
+/** The launcher's names (SECRET_NAMES) whose value this process holds is shorter than MIN_SECRET, whitespace aside (an
+ *  empty one is none): a secret the redactor cuts from nothing, as it would match too much text by chance. Names alone,
+ *  never a value. A server that more than one caller reaches does not start with one (server.ts startServe). */
+export const shortSecretNames = (): string[] =>
+  SECRET_NAMES.filter((name) => {
+    const value = (own(name) ?? "").replace(/\s+/g, "");
+    return value !== "" && value.length < MIN_SECRET;
+  });
 
 /** The seal keys this process's open stores were booted with (seal-key.ts bootSealKey), by how many hold each: several
  *  data directories in one process each keep their own. Never read as a secret by name (each holder passes its own key
@@ -368,12 +380,13 @@ const asParsed = (part: string): string => {
  *  (credentialNamed), the query split at `&` alone and again at `&` and `;`, as written and decoded; none when no URL
  *  starts at `start`. A query already in `queriesRead` (several URLs nested in one share it) is not read again, and
  *  after the first one read, one is read only while QUERY_BUDGET has room for all of it. */
-const urlCredentials = (text: string, start = 0, end = text.length, queriesRead: QueriesRead = { spans: new Set(), left: QUERY_BUDGET }): string[] => {
+const urlCredentials = (text: string, start = 0, end = text.length, queriesRead: QueriesRead = { spans: new Set(), left: QUERY_BUDGET }, users: "all" | "alone" = "all"): string[] => {
   const url = urlParts(text, start, end);
   if (!url) return [];
   const userinfo = url.readings.flatMap((reading, at) => {
     const colon = reading.indexOf(":");
-    const parts = (colon < 0 ? [reading] : [reading.slice(0, colon), reading.slice(colon + 1)]).flatMap((part) => [part, decoded(part) ?? part, asParsed(part)]);
+    // `alone`: a user beside a password is an account's name, not its key, and is left out (urlSeeds).
+    const parts = (colon < 0 ? [reading] : [...(users === "all" ? [reading.slice(0, colon)] : []), reading.slice(colon + 1)]).flatMap((part) => [part, decoded(part) ?? part, asParsed(part)]);
     return at === 0 ? parts : parts.filter((part) => part.replace(/\s+/g, "").length >= MIN_SECRET);
   });
   const [from, to] = url.query;
@@ -654,6 +667,26 @@ export const otlpHeaderValues = (env: NodeJS.ProcessEnv, held: boolean): string[
  *  whose name says it is one, each as written and decoded. An exporter's error may quote the URL it posted to. */
 export const otlpEndpointValues = (env: NodeJS.ProcessEnv): string[] =>
   [env.OTEL_EXPORTER_OTLP_ENDPOINT, env.OTEL_EXPORTER_OTLP_TRACES_ENDPOINT, env.OTEL_EXPORTER_OTLP_LOGS_ENDPOINT, env.SENTRY_DSN].flatMap((text) => urlCredentials((text ?? "").trim())).filter((value) => value.trim() !== "");
+
+/** How long a URL's user must be to be held when no password stands beside it (a DSN's `https://<key>@host/1`): a key's
+ *  length, past an ordinary account's name (`postgres://postgres@localhost`), which cutting would cut a word. */
+const KEY_AS_USER = 16;
+
+/** The credentials every URL inside `values` writes into itself (urlSpans, urlCredentials): the password of its
+ *  userinfo, a user with no password beside it (a key, KEY_AS_USER long or more), and the value of each query parameter
+ *  whose name says it is one, each as written, decoded and as a parser writes it back; each MIN_SECRET long or more,
+ *  whitespace aside, so a short one is neither held nor counted as a secret the redactor leaves out (runner/redact.ts
+ *  mustSeed). What a store's, a model upstream's, a base URL's or an endpoint's variable carries in its URL is cut wherever
+ *  a client quotes it apart from the URL (a driver's error, a parsed URL's password, a header made of it). */
+export const urlSeeds = (values: readonly string[]): string[] =>
+  values.flatMap((value) => {
+    if (!value || !URL_START.test(value)) return [];
+    const queriesRead: QueriesRead = { spans: new Set(), left: QUERY_BUDGET };
+    return urlSpans(value).flatMap(({ start, end }) => {
+      const users = new Set(urlParts(value, start, end)?.readings.filter((reading) => !reading.includes(":")).flatMap((user) => [user, decoded(user) ?? user, asParsed(user)]) ?? []);
+      return urlCredentials(value, start, end, queriesRead, "alone").filter((found) => !users.has(found) || found.length >= KEY_AS_USER);
+    });
+  }).filter((value) => value.replace(/\s+/g, "").length >= MIN_SECRET);
 
 /** Every OTLP credential `env` names: its header values (otlpHeaderValues, a cut-only header's only when not `held`) and
  *  its endpoints' (otlpEndpointValues). */

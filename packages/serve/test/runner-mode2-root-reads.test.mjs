@@ -117,8 +117,9 @@ const mountingComputer = async (_launch, _store, given) => {
  *  run's model route (the stub by default). `fails`: the build is expected to throw, and its error is answered.
  *  `controlFetch`: the claim's fetch to the control fake, given the fake's own (a test that loses an answer wraps it).
  *  `controlOptions`: the control fake's own (its users before the claim, `existing`; a forced answer; a lagging list).
- *  `prepare(dir)`: called with the data directory before the build (a test that breaks a folder the build makes). */
-async function mode2Spec(t, { harness, build, watch = false, use = async () => {}, computer = async () => ({ release: async () => {} }), signal, phase, tools = ["read", "write"], monid, routeOf = stubRoute, fails = false, controlFetch = (fetch) => fetch, controlOptions = {}, prepare = async () => {} }) {
+ *  `prepare(dir)`: called with the data directory before the build (a test that breaks a folder the build makes).
+ *  `redact`: the claim's redactor (the runner's, heldRedactor; one that holds nothing by default). */
+async function mode2Spec(t, { harness, build, watch = false, use = async () => {}, computer = async () => ({ release: async () => {} }), signal, phase, tools = ["read", "write"], monid, routeOf = stubRoute, fails = false, controlFetch = (fetch) => fetch, controlOptions = {}, prepare = async () => {}, redact = heldRedactor(keepText) }) {
   const dir = mkdtempSync(join(process.env.TMPDIR ?? tmpdir(), "runner-mode2-"));
   const server = await openSqliteStore({ dataDir: dir, role: "server" });
   const store = await openSqliteStore({ dataDir: dir, role: "runner" });
@@ -172,7 +173,7 @@ async function mode2Spec(t, { harness, build, watch = false, use = async () => {
   try {
     // `signal`: the claim's, as the adapter loop hands the run (AdapterRun.signal: aborted on a lost claim or a shutdown).
     // `phase`: the loop's AdapterRun.phase, a host step said on the run's timeline.
-    spec = await build(launch, { redact: heldRedactor(keepText), harness: harnessRun, registry, setModels: (given) => (models = given), ...(signal ? { signal } : {}), ...(phase ? { phase } : {}) }, deps, claim);
+    spec = await build(launch, { redact, harness: harnessRun, registry, setModels: (given) => (models = given), ...(signal ? { signal } : {}), ...(phase ? { phase } : {}) }, deps, claim);
     await use(spec);
   } catch (thrown) {
     // `fails`: the build is expected to throw; its error is answered, with what the control plane saw by then.
@@ -249,6 +250,13 @@ for (const [name, harness, build] of [["pi's spec", undefined, adapterRunSpecFro
     await spec.release();
     assert.deepEqual(callsOf(control).slice(3), [`DELETE ${disk}/users/token?identifier=tok-1`, `GET ${disk}`], "removed once at the end (the computer's release and the run's end revoke it, idempotently), then the run's earlier epochs looked for");
     assert.deepEqual(outbound, [], "nothing left this machine");
+  });
+
+  test(`${name} in Mode 2 with a computer that mounts the folder: the claim's redactor holds the minted mount credential and the account key it was minted on, and cuts both from text`, async (t) => {
+    const redact = heldRedactor(keepText);
+    await mode2Spec(t, { harness, build, computer: mountingComputer, redact });
+    const left = ["fake-minted-token-1", "fake-test-key-api-0001"].filter((value) => redact(`the mount said ${value} once`) !== "the mount said [redacted] once");
+    assert.deepEqual(left, [], "values the claim's redactor does not cut");
   });
 
   test(`${name} in Mode 2: a lost claim (its signal aborted) removes the run's mount credential at once, before the run's release`, async (t) => {

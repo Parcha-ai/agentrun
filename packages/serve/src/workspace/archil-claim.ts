@@ -80,6 +80,10 @@ export interface ArchilClaimOptions {
   /** Where a remove the claim's end could not leave for the janitor is said (its release's, a lost claim's). Default: the
    *  runner's stderr. */
   readonly log?: (line: string) => void;
+  /** The claim's redactor's hold (runner/redact.ts HeldRedact.hold): the account key once it is opened, and each mount
+   *  credential once it is minted, before any computer is handed it, so nothing the runner writes or sends for the run
+   *  shows either. A runner's claim always passes it. */
+  readonly hold?: (values: string[]) => void;
 }
 
 export interface ArchilClaim {
@@ -172,6 +176,7 @@ export async function archilClaim(options: ArchilClaimOptions): Promise<ArchilCl
   let released = false;
   const apiKey = (await archilApiKey({ ...(options.env ? { env: options.env } : {}), keys: options.keys, sealKey })).value;
   held.add(apiKey);
+  options.hold?.([apiKey]);
   // The run's disk first (run-disk.ts): its launch's, else its agent's, made now when it has none; every call below is on
   // it alone, the run's mount credential minted, revoked and reclaimed there.
   const control = { region: settings.region, key: () => apiKey, ...(options.control?.baseUrl ? { baseUrl: options.control.baseUrl } : {}), ...(options.control?.fetch ? { fetch: options.control.fetch } : {}) };
@@ -324,6 +329,7 @@ export async function archilClaim(options: ArchilClaimOptions): Promise<ArchilCl
         .then(
         (credential) => {
           held.add(credential.token);
+          options.hold?.([credential.token]);
           live = credential;
           return credential;
         },
