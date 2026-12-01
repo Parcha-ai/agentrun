@@ -10,9 +10,9 @@ import threading
 import unittest
 from unittest.mock import patch
 
-from agentrun_cli import cli, daemon
-from agentrun_cli.queue import Queue
-from agentrun_cli.state import State
+from agentrun_connector import cli, daemon
+from agentrun_connector.queue import Queue
+from agentrun_connector.state import State
 import test_cli_process as fixtures
 import test_consent_lifecycle as consent
 

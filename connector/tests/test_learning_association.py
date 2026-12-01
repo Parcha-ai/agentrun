@@ -8,12 +8,12 @@ from types import SimpleNamespace
 import unittest
 from unittest.mock import patch
 
-from agentrun_cli.adapters import candidates
-from agentrun_cli.learning_association import discover_learning, session_role
-from agentrun_cli.queue import Queue
-from agentrun_cli.state import State
-from agentrun_cli import daemon
-from agentrun_cli.network import response_payload
+from agentrun_connector.adapters import candidates
+from agentrun_connector.learning_association import discover_learning, session_role
+from agentrun_connector.queue import Queue
+from agentrun_connector.state import State
+from agentrun_connector import daemon
+from agentrun_connector.network import response_payload
 
 
 class LearningAssociations(unittest.TestCase):
@@ -294,7 +294,7 @@ class LearningAssociations(unittest.TestCase):
         self.install()
         for role, expected in [('delegated', 'unsupported'), ('unknown', 'unknown')]:
             self.candidate.session_role = role
-            with patch('agentrun_cli.learning_association._project', side_effect=AssertionError('must not inspect source files')):
+            with patch('agentrun_connector.learning_association._project', side_effect=AssertionError('must not inspect source files')):
                 self.assertEqual(self.discover().readiness, expected)
         self.assertEqual(session_role('codex', {'source': {'subAgent': {'thread_spawn': {}}}}), 'delegated')
         self.assertEqual(session_role('codex', {'source': 'appServer'}), 'root')

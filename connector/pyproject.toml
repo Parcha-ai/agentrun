@@ -4,14 +4,19 @@ build-backend = "backend"
 backend-path = ["build_support"]
 
 [project]
-name = "agentrun-cli"
+name = "parcha-agentrun-connector"
 version = "0.1.11.dev0"
-description = "Explicit coding-agent observation and opt-in remote native execution"
+description = "AgentRun connector: explicit coding-agent observation and opt-in remote native execution"
+readme = "README.md"
 requires-python = ">=3.12"
 dependencies = ["pydantic>=2.12,<3", "websockets>=15,<17", "prompt-toolkit>=3.0.52,<4"]
+
+[project.urls]
+Homepage = "https://agentrun.ai"
+Source = "https://github.com/Parcha-ai/agentrun/tree/main/connector"
 
 [project.optional-dependencies]
 test = ["pyte>=0.8.2,<0.9"]
 
 [project.scripts]
-agentrun = "agentrun_cli.cli:main"
+agentrun-connector = "agentrun_connector.cli:main"
