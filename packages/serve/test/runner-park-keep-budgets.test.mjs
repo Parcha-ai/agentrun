@@ -144,9 +144,14 @@ async function parkedRun(t, { asks, views, turnOff, money, ends, refuseResume } 
   const vendor = fauxVendor();
   const computerDeps = { kinds: FAUX.kinds, keyTable: FAUX.keyTable, providers: { "faux-desktop": () => vendor.provider }, spec: () => ({ image: "faux", lifetimeMs: 600_000, network: "open", cpus: 2 }), check: { readBackOf }, now,...(views ? { openComputerView: async () => { const closes = []; views.push(closes); return { ok: true, view: { close: (why) => void closes.push(why) } }; } } : {}) };
   const deps = { env: { ...PRICED }, data: dir, journal: (claim) => store.journal(claim), store, sealKey: SEAL_KEY, routeOf: async () => route, computerForClaim, computerDeps };
+  // `ended`: settles once the run's end has done its work (runEnded, which the runner calls once the run's row is final):
+  // its computers deleted and the keep's row gone.
+  let endDone;
+  const ended = new Promise((resolve) => (endDone = resolve));
+  const endComputers = ends && runEndComputers({ store, computers: { kinds: FAUX.kinds, keyTable: FAUX.keyTable, providers: { "faux-desktop": () => vendor.provider } }, env: PRICED, sealKey: SEAL_KEY, log: () => {} });
   runner = startRunner({
     store, name: "runner-a", ...CONFORMANCE_TIMING, leaseMs: 30_000, stopMarginMs: 5_000,
-    ...(ends ? { keptAtEnd: keptAtEnd({ store, env: PRICED, log: () => {} }), runEnded: runEndComputers({ store, computers: { kinds: FAUX.kinds, keyTable: FAUX.keyTable, providers: { "faux-desktop": () => vendor.provider } }, env: PRICED, sealKey: SEAL_KEY, log: () => {} }) } : {}),
+    ...(ends ? { keptAtEnd: keptAtEnd({ store, env: PRICED, log: () => {} }), runEnded: (claim) => endComputers(claim).finally(endDone) } : {}),
     createLoop: createDispatchLoop({ launchOf: (runId) => store.runs.launch(runId), resolve: (name, given) => (name === "pi" ? createAdapterLoop((claim, run) => (refuseResume && claim.from === "parked" ? Promise.reject(new ClaimRefused("The run's sign-in would not read back.")) : adapterRunSpecFromLaunch(given, run, deps, claim))) : undefined) }),
   });
   const row = await until(async () => {
@@ -158,7 +163,7 @@ async function parkedRun(t, { asks, views, turnOff, money, ends, refuseResume } 
   const [ask] = records.entries.filter((entry) => entry.kind === "agentrun.ask").map((entry) => entry.data);
   if (!asks) assert.ok(ask, "parked on the screenshot's ask");
   const read = () => viewOverStore(server, RUN, { origin: "https://run.test", serverSecrets: () => [], sealKey: SEAL_KEY, now });
-  return { server, vendor, clock, requests, ask, entries: records.entries, read };
+  return { server, vendor, clock, requests, ask, entries: records.entries, read, ended };
 }
 
 /** Until the run ends; its row and its timeline's summaries. */
@@ -225,13 +230,10 @@ test("a held keep that ran out before a cancel books its 10 minutes once, on the
   one.clock.offset = KEEP_MS + 300_000;
   assert.equal(await computeBooked(one.server), atPark, "nothing booked while parked");
   await one.server.command(RUN, { kind: "cancel" });
-  await until(async () => {
-    const row = await one.server.runs.get(RUN);
-    return ["ended", "failed", "stopped"].includes(row.state) && row.runner === null && row;
-  }, "the run ends");
-  await deleted(one.vendor, ["d1"], "deleted at that end");
-  // The keep's row reads ended once its booking landed, and goes after the delete answers.
-  await until(async () => (await one.server.settings.get(keptKeyOf(RUN))) === undefined, "the keep taken", 10_000);
+  // The run's end did its work: the desktop deleted, then the keep's row (read ended once its booking landed) gone.
+  await one.ended;
+  assert.deepEqual(deletes(one.vendor), ["d1"], "deleted at that end");
+  assert.equal(await one.server.settings.get(keptKeyOf(RUN)), undefined, "the keep taken");
   // The keep's own 10 minutes at $0.002 a second ($1.20), never the 5 minutes past it, on the time budget the keep held.
   const kept = (await computeBooked(one.server)) - atPark;
   assert.ok(kept >= ((KEEP_MS - 1_000) / 1000) * RATE && kept <= ((KEEP_MS + 30_000) / 1000) * RATE, `the keep booked up to its end: $${kept}`);
@@ -249,10 +251,7 @@ test("a held keep whose resume's spec is refused books the minute it was kept, o
   const atPark = await computeBooked(one.server);
   one.clock.offset = 60_000;
   await one.server.command(RUN, { kind: "approve", body: { approval: one.ask.callId } });
-  await until(async () => {
-    const row = await one.server.runs.get(RUN);
-    return ["ended", "failed", "stopped"].includes(row.state) && row.runner === null && row;
-  }, "the run ends");
+  await one.ended;
   const view = await one.read();
   assert.equal(view.status, "failed");
   const kept = (await computeBooked(one.server)) - atPark;

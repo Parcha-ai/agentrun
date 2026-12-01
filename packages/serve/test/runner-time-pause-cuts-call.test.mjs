@@ -230,6 +230,7 @@ test("a 10-minute shell command on a $1 Daytona allowance stops within one tick 
   // #4419's overshoot table, and the pause lands well within a stretch.
   assert.ok(pauseMs >= 0 && pauseMs < STRETCH_MS, `the pause landed within a stretch of its refused tick: ${pauseMs} ms`);
   const usd = await bookedComputeUsd(server, row);
+  t.diagnostic(`pause landed ${pauseMs} ms (meter clock) after its refused tick; booked $${usd}`);
   assert.ok(usd <= 1 + RATE * (pauseMs / 1000) + 1e-9 && usd >= 1 - RATE * (STRETCH_MS / 1000) - 1e-9, `booked within one tick of $1, plus ${pauseMs} ms owed: ${usd}`);
   assert.ok(interval?.bookedMs >= STRETCH_MS && interval.bookedMs < COMMAND_MS, `the desktop's time booked up to the cut, never the command's 10 minutes: ${interval?.bookedMs} ms`);
 });
