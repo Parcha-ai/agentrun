@@ -40,6 +40,7 @@ const HOST_DOWN = [
   'code-mode host is disabled',
   'failed to spawn code-mode host /opt/codex/bin/codex-code-mode-host: No such file or directory (os error 2)',
   'code-mode host exited during handshake',
+  'failed to write code-mode host hello: Broken pipe (os error 32)',
   'timed out negotiating with the code-mode host',
   'failed to read code-mode host hello: code-mode IPC frame length 1701080931 exceeds 67108864 bytes',
 ];
@@ -156,7 +157,8 @@ test('control: with the real host beside Codex, exec runs the tool and the turn 
 
 const BROKEN = [
   ['no host binary beside Codex', 'missing', undefined, /failed to spawn code-mode host/],
-  ['a host that exits 1 at start', 'exit1', 'echo "stand-in host: refusing to start" >&2\nexit 1', /code-mode host exited during handshake/],
+  // Codex either sees the exit first or writes its hello into the closed pipe first: both are a failed start.
+  ['a host that exits 1 at start', 'exit1', 'echo "stand-in host: refusing to start" >&2\nexit 1', /code-mode host exited during handshake|failed to write code-mode host hello/],
   ['a host that answers bytes that are not the protocol', 'garbage', 'printf "not-the-protocol"\ncat >/dev/null', /failed to read code-mode host hello/],
   ["a host that never answers, past Codex's bootstrap timeout", 'hang', 'exec sleep 600', /timed out negotiating with the code-mode host/],
 ];

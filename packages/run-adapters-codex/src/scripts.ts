@@ -41,9 +41,9 @@ const RUNNING = /^Script running with cell ID (\S+)/;
 const FAILED = /^Script failed\b/;
 /**
  * How Codex answers an exec itself when it could not hand the script to its code-mode host, which then never ran it: the
- * host turned off, or not started (not there, exited at start, answered another protocol, never answered). Codex ends that
- * turn completed; the session fails it (CodeModeDeps.hostDown). Codex 0.164.0's words, the one place they live: an output
- * that starts with one of them is the host's failure, and nothing else is. A Codex release may reword them:
+ * host turned off, or not started (not there, exited at start or before Codex's hello, answered another protocol, never answered).
+ * Codex ends that turn completed; the session fails it (CodeModeDeps.hostDown). Codex 0.164.0's words, the one place they
+ * live: an output that starts with one of them is the host's failure, and nothing else is. A Codex release may reword them:
  * test/code-mode-host-down.test.mjs, which CI runs on the pinned binary under AGENTRUN_CODEX_REQUIRE_BINARY=1, finds each
  * in the pinned binary and runs each failed start end to end, so a pin bump that rewords one fails the build there.
  */
@@ -51,6 +51,7 @@ export const CODE_MODE_HOST_FAILURES: readonly string[] = Object.freeze([
   "code-mode host is disabled",
   "failed to spawn code-mode host",
   "code-mode host exited during handshake",
+  "failed to write code-mode host hello",
   "failed to read code-mode host hello",
   "timed out negotiating with the code-mode host",
 ]);
