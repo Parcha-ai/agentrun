@@ -1,9 +1,9 @@
 // Lays the CLI harnesses an image runs into the image itself, at its build (the Dockerfile's AGENTRUN_BAKE_HARNESSES):
 // each by the same `npm ci` a first use runs (src/harness-install.ts npmInstall), from the lock serve ships, at the pin
 // its adapter names, into <root>/<harness>@<version>-<platform>. A server given AGENTRUN_BAKED_HARNESSES=<root> links its
-// data's harness folder to that install and fetches nothing at run time.
+// data's harness folder to that install and fetches nothing at run time. Each install is sealed (sealBake) once laid.
 //   node scripts/bake-harnesses.mjs <root> <harness>[,<harness>...]     claude-agent, codex
-import { HARNESS_INSTALLS, bakedDirOf, npmInstall } from "../dist/harness-install.js";
+import { HARNESS_INSTALLS, bakedDirOf, npmInstall, sealBake } from "../dist/harness-install.js";
 import { claudePins, codexPins } from "../dist/adapters.js";
 
 const PINS = { "claude-agent": claudePins, codex: codexPins };
@@ -26,5 +26,8 @@ for (const id of list.split(",").map((each) => each.trim()).filter(Boolean)) {
   const pins = await PINS[id]();
   const dir = bakedDirOf(root, id, pins);
   await npmInstall(entry, dir, pins, { env });
+  // Its seal beside it: the digest of its tree and of the lock it was laid from, which a server checks before it links the
+  // install and again at every claim, so a tree changed or cut short since is never used.
+  await sealBake(entry, dir, pins);
   console.log(`bake-harnesses: ${entry.package}@${pins.version} for ${pins.platform} in ${dir}`);
 }

@@ -25,9 +25,9 @@
 // the data's harness folder to the one at its pin and fetches nothing. An API-only server never fetches a harness at run
 // time: with no install of the pin in its image, a first use fails, and says how the image is built with one.
 import { spawn } from "node:child_process";
-import { randomUUID } from "node:crypto";
-import { existsSync, lstatSync, readdirSync, readFileSync, readlinkSync, realpathSync, statSync } from "node:fs";
-import { chmod, copyFile, link, lstat, mkdir, mkdtemp, readdir, readFile, realpath, rename, rm, symlink, writeFile } from "node:fs/promises";
+import { createHash, randomUUID } from "node:crypto";
+import { type BigIntStats, createReadStream, existsSync, lstatSync, readdirSync, readFileSync, readlinkSync, realpathSync, statSync } from "node:fs";
+import { chmod, copyFile, link, lstat, mkdir, mkdtemp, readdir, readFile, readlink, realpath, rename, rm, symlink, writeFile } from "node:fs/promises";
 import { hostname } from "node:os";
 import { basename, dirname, isAbsolute, join, resolve, sep } from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
@@ -283,62 +283,228 @@ export function runtimeFetchRefused(env: NodeJS.ProcessEnv): boolean {
   }
 }
 
+/** Whether `st` is held by root or by this server's user: the one owner rule every look at an image's install keeps. */
+function heldBy(st: { uid: number | bigint }): boolean {
+  const uid = process.getuid?.();
+  return uid === undefined || Number(st.uid) === 0 || Number(st.uid) === uid;
+}
+
 /** A folder only root or this user can write to (no link, no group or world write), else false. */
 function heldAlone(path: string): boolean {
   try {
     const st = lstatSync(path);
-    const uid = process.getuid?.();
-    return st.isDirectory() && (uid === undefined || st.uid === 0 || st.uid === uid) && (st.mode & 0o022) === 0;
+    return st.isDirectory() && heldBy(st) && (st.mode & 0o022) === 0;
   } catch {
     return false;
   }
 }
 
-/** `at` and everything under it held alone: each entry root's or this user's, no file or folder writable by group or
- *  others, and every link resolving inside `at` (npm's own bin links do). A link out of the tree, a link that resolves
- *  nowhere, or anything someone else could change fails it. `at` itself is checked by heldAlone. */
-function treeHeldAlone(at: string): boolean {
-  const uid = process.getuid?.();
+/** Every folder above `path` (as named, and as its real path), up to /, held by root or this user, and none that another
+ *  can write to unless it is sticky (/tmp): whoever can write a folder above an install can swap the install whole, its
+ *  seal with it. */
+function aboveHeld(path: string): boolean {
+  let real: string;
+  try {
+    real = realpathSync(path);
+  } catch {
+    return false;
+  }
+  for (const start of [path, real]) {
+    for (let at = dirname(start); ; at = dirname(at)) {
+      try {
+        const st = statSync(at);
+        if (!st.isDirectory() || !heldBy(st) || ((st.mode & 0o022) !== 0 && (st.mode & 0o1000) === 0)) return false;
+      } catch {
+        return false;
+      }
+      if (dirname(at) === at) break;
+    }
+  }
+  return true;
+}
+
+/** The sha256 of each file read, by its path, kept with the file's device, inode, size and change times: a file the kernel
+ *  says is unchanged is not read again (a look at every claim reads only what changed since), and one that changed while
+ *  it was read is not kept. */
+const fileDigests = new Map<string, { key: string; sha256: string }>();
+const statKey = (st: BigIntStats): string => `${st.dev}:${st.ino}:${st.size}:${st.mtimeNs}:${st.ctimeNs}`;
+async function fileSha256(path: string, st: BigIntStats): Promise<string> {
+  const key = statKey(st);
+  const known = fileDigests.get(path);
+  if (known?.key === key) return known.sha256;
+  const hash = createHash("sha256");
+  for await (const chunk of createReadStream(path)) hash.update(chunk as Buffer);
+  const sha256 = hash.digest("hex");
+  const after = await lstat(path, { bigint: true }).catch(() => undefined);
+  if (after && statKey(after) === key) fileDigests.set(path, { key, sha256 });
+  return sha256;
+}
+
+/** The digest of everything under `at` when all of it is held alone, else undefined: each entry root's or this user's
+ *  (heldBy), no file or folder writable by group or others, nothing but files, folders and links, and every link
+ *  resolving inside `at` (npm's own bin links do). The digest is over each entry's path, kind and bytes (a link's target
+ *  as written), in one order, never its mode or owner (an image's build sets those after the seal). */
+async function heldTreeDigest(at: string): Promise<string | undefined> {
   let top: string;
   try {
     top = realpathSync(at);
   } catch {
-    return false;
+    return undefined;
   }
-  const walk = (path: string): boolean => {
-    let st;
+  // The walk is one pass of lstat (an install holds thousands of entries; a claim waits for it); only the files whose
+  // digest is not known at their stat are read, a few at a time.
+  const entries: Array<{ line: string } | { rel: string; path: string; st: BigIntStats }> = [];
+  const walk = (path: string, rel: string): boolean => {
+    let st: BigIntStats;
     try {
-      st = lstatSync(path);
+      st = lstatSync(path, { bigint: true });
     } catch {
       return false;
     }
-    if (uid !== undefined && st.uid !== 0 && st.uid !== uid) return false;
+    if (!heldBy(st)) return false;
     if (st.isSymbolicLink()) {
       try {
         const real = realpathSync(path);
-        return real === top || real.startsWith(top + sep);
+        if (real !== top && !real.startsWith(top + sep)) return false;
+        entries.push({ line: `l ${rel}\0${readlinkSync(path)}` });
+        return true;
       } catch {
         return false;
       }
     }
-    if ((st.mode & 0o022) !== 0) return false;
-    if (!st.isDirectory()) return true;
+    if ((st.mode & 0o022n) !== 0n) return false;
+    if (st.isFile()) {
+      entries.push({ rel, path, st });
+      return true;
+    }
+    if (!st.isDirectory()) return false;
+    entries.push({ line: `d ${rel}` });
+    let names: string[];
     try {
-      return readdirSync(path).every((name) => walk(join(path, name)));
+      names = readdirSync(path);
     } catch {
       return false;
     }
+    for (const name of names.sort()) if (!walk(join(path, name), rel === "" ? name : `${rel}/${name}`)) return false;
+    return true;
   };
-  return walk(at);
+  if (!walk(at, "")) return undefined;
+  const lines = new Array<string>(entries.length);
+  let next = 0;
+  const reader = async (): Promise<void> => {
+    while (next < entries.length) {
+      const index = next++;
+      const each = entries[index]!;
+      lines[index] = "line" in each ? each.line : `f ${each.rel}\0${await fileSha256(each.path, each.st)}`;
+    }
+  };
+  try {
+    await Promise.all(Array.from({ length: 8 }, reader));
+  } catch {
+    return undefined;
+  }
+  return createHash("sha256").update(lines.join("\n")).digest("hex");
 }
 
-/** The image's own install of `entry` at `pins` (BAKED_HARNESSES_ENV), when there is one whole in folders no one else
- *  can write to, with no link out of it: undefined otherwise. */
-export function bakedInstall(entry: HarnessInstallEntry, pins: HarnessPins, env: NodeJS.ProcessEnv): string | undefined {
+/** The seal an image's build writes beside each install it lays (sealBake): the digest of its tree and the sha256 of the
+ *  lock it was laid from. A file in the image's root, beside `<harness>@<version>-<platform>`. */
+export const bakedSealOf = (at: string): string => `${at}.seal.json`;
+type BakeSeal = { tree: string; lock: string };
+
+const sha256Of = async (path: string): Promise<string> => createHash("sha256").update(await readFile(path)).digest("hex");
+
+/** The packages in the install at `at` against the lock beside them (its package-lock.json, as npmInstall lays it): why
+ *  not every package the lock names is there at its version (an optional one, a platform package of another platform,
+ *  may be absent), or one is there the lock does not name; undefined when they agree. */
+async function treeAgainstLock(at: string): Promise<string | undefined> {
+  const lock = JSON.parse(await readFile(join(at, "package-lock.json"), "utf8")) as { packages?: Record<string, { version?: string; optional?: boolean; dev?: boolean }> };
+  const locked = lock.packages ?? {};
+  const found = new Set<string>();
+  const list = async (folder: string, rel: string): Promise<void> => {
+    for (const name of (await readdir(folder).catch(() => [] as string[])).filter((each) => !each.startsWith("."))) {
+      const names = name.startsWith("@") ? (await readdir(join(folder, name)).catch(() => [] as string[])).map((inner) => `${name}/${inner}`) : [name];
+      for (const each of names) {
+        found.add(`${rel}/${each}`);
+        await list(join(folder, each, "node_modules"), `${rel}/${each}/node_modules`);
+      }
+    }
+  };
+  await list(join(at, "node_modules"), "node_modules");
+  for (const [path, each] of Object.entries(locked)) {
+    if (path === "") continue;
+    if (!found.has(path)) {
+      if (each.optional || each.dev) continue;
+      return `${path} is in its lock and not in the install`;
+    }
+    const version = (JSON.parse(await readFile(join(at, path, "package.json"), "utf8").catch(() => "{}")) as { version?: unknown }).version;
+    if (each.version !== undefined && version !== each.version) return `${path} is at ${String(version)}, and its lock says ${each.version}`;
+  }
+  for (const path of found) if (!(path in locked)) return `${path} is not in its lock`;
+  return undefined;
+}
+
+/** Seals the install npmInstall laid at `at` for an image (scripts/bake-harnesses.mjs): checked whole and held alone, its
+ *  packages the lock's, at its versions, the lock the one `lock` is (entry.lock: the one serve ships), then the seal
+ *  written beside it. A first use links only an install whose tree and lock still match its seal (bakedInstall). */
+export async function sealBake(entry: HarnessInstallEntry, at: string, pins: HarnessPins, lock: string = entry.lock): Promise<void> {
+  const missing = entry.lacking(at, pins);
+  if (missing) throw new Error(`the install of ${entry.id} at ${at} lacks ${missing}`);
+  if (!(await readFile(join(at, "package-lock.json")).then(async (laid) => laid.equals(await readFile(lock)), () => false))) throw new Error(`the install of ${entry.id} at ${at} was not laid from ${lock}`);
+  const off = await treeAgainstLock(at);
+  if (off) throw new Error(`the install of ${entry.id} at ${at} is not its lock's: ${off}`);
+  const tree = await heldTreeDigest(at);
+  if (tree === undefined) throw new Error(`the install of ${entry.id} at ${at} is not held alone (someone other than root or this user can write to it, or it holds a link out of it)`);
+  const seal: BakeSeal = { tree, lock: await sha256Of(lock) };
+  await rm(bakedSealOf(at), { force: true });
+  await writeFile(bakedSealOf(at), `${JSON.stringify(seal)}\n`, { mode: 0o444, flag: "wx" });
+}
+
+/** The seal at `path` when it is a file held alone (heldBy, no group or world write, no link) of the seal's shape. */
+async function readSeal(path: string): Promise<BakeSeal | undefined> {
+  const st = await lstat(path).catch(() => undefined);
+  if (!st?.isFile() || !heldBy(st) || (st.mode & 0o022) !== 0) return undefined;
+  const seal = await readFile(path, "utf8").then((text) => JSON.parse(text) as Partial<BakeSeal>, () => undefined);
+  return typeof seal?.tree === "string" && typeof seal.lock === "string" ? { tree: seal.tree, lock: seal.lock } : undefined;
+}
+
+/** What a look at the image's install of `entry` at `pins` (BAKED_HARNESSES_ENV) finds: none when the image names no root
+ *  or holds no folder at the pin; else the folder, when it is whole, held alone (it, its root and every folder above),
+ *  laid from `lock` and unchanged since its seal; else why not, in words that name no path. */
+async function bakedLook(entry: HarnessInstallEntry, pins: HarnessPins, env: NodeJS.ProcessEnv, lock: string = entry.lock): Promise<{ at: string } | { why: string } | undefined> {
   const root = env[BAKED_HARNESSES_ENV];
   if (!root || !isAbsolute(root)) return undefined;
   const at = bakedDirOf(root, entry.id, pins);
-  return heldAlone(root) && heldAlone(at) && treeHeldAlone(at) && entry.lacking(at, pins) === undefined ? at : undefined;
+  if (!(await lstat(at).catch(() => undefined))) return undefined;
+  if (!heldAlone(root) || !heldAlone(at) || !aboveHeld(at)) return { why: "someone other than root or this server's user can write to it or to a folder above it, or it is a link" };
+  if (entry.lacking(at, pins) !== undefined) return { why: "it is not whole at the pin" };
+  const seal = await readSeal(bakedSealOf(at));
+  if (!seal) return { why: "it has no seal from the image's build" };
+  if (seal.lock !== (await sha256Of(lock).catch(() => undefined))) return { why: "it was not laid from the lock this server ships" };
+  const tree = await heldTreeDigest(at);
+  if (tree === undefined) return { why: "something in it can be written by someone other than root or this server's user, or links out of it" };
+  if (tree !== seal.tree) return { why: "its files are not the ones its seal names" };
+  return { at };
+}
+
+/** The image's own install of `entry` at `pins` (BAKED_HARNESSES_ENV), when there is one whole, held alone and unchanged
+ *  since the image's build sealed it (bakedLook): undefined otherwise. */
+export async function bakedInstall(entry: HarnessInstallEntry, pins: HarnessPins, env: NodeJS.ProcessEnv, lock: string = entry.lock): Promise<string | undefined> {
+  const look = await bakedLook(entry, pins, env, lock);
+  return look && "at" in look ? look.at : undefined;
+}
+
+/** What `dir` lacks to be `entry` installed whole at `pins`, undefined when nothing: its `lacking`, and, where `dir` is a
+ *  link (to the image's install, linkBaked), that the link leads to the image's install at the pin and that install still
+ *  holds (bakedLook), looked at again each time, so a change under it since it was linked is caught at the next claim. A
+ *  link that fails it is no install: the next install links again, or, where it may fetch, replaces it with one from npm. */
+export async function installLacking(entry: HarnessInstallEntry, dir: string, pins: HarnessPins, env: NodeJS.ProcessEnv = process.env): Promise<string | undefined> {
+  const st = await lstat(dir).catch(() => undefined);
+  if (!st?.isSymbolicLink()) return entry.lacking(dir, pins);
+  const look = await bakedLook(entry, pins, env);
+  if (!look) return "the image's install it links to (it holds none at the pin)";
+  if ("why" in look) return `the image's install it links to (${look.why})`;
+  const [real, baked] = await Promise.all([realpath(dir).catch(() => undefined), realpath(look.at).catch(() => undefined)]);
+  return real !== undefined && real === baked ? undefined : "the image's install at the pin (it links elsewhere)";
 }
 
 /** `dir` made a link to the image's install at `baked`: the link made beside it, then renamed over it, so a look at
@@ -370,11 +536,12 @@ export async function npmInstall(entry: HarnessInstallEntry, dir: string, pins: 
   const fail = (why: string) => new HarnessNotInstalled(entry, dir, version, `Couldn't install ${entry.label} (${entry.package}@${version}) from npm: ${why}`, lock);
   // The image's own install, when it has one at this pin: linked, and nothing is fetched. Else an API-only server stops
   // here: it fetches no harness at run time (runtimeFetchRefused).
-  const baked = bakedInstall(entry, pins, env);
-  if (baked) return linkBaked(baked, dir);
+  const baked = await bakedLook(entry, pins, env, lock);
+  if (baked && "at" in baked) return linkBaked(baked.at, dir);
   // Its words name no path of this server and no command to run by hand: its caller has no shell here, and that command
   // would fetch.
-  if (runtimeFetchRefused(env) || runtimeFetchRefused(process.env)) throw new HarnessNotInstalled(entry, dir, version, `${entry.label} (${entry.package}@${version}) can't run here: this server is API-only (${API_ONLY_ENV}) and fetches no harness at run time, and its image holds no install of it for ${pins.platform} (an image built with AGENTRUN_BAKE_HARNESSES=${entry.id} holds one)`, lock, false);
+  const image = baked ? `its image's install of it for ${pins.platform} can't be used (${baked.why})` : `its image holds no install of it for ${pins.platform}`;
+  if (runtimeFetchRefused(env) || runtimeFetchRefused(process.env)) throw new HarnessNotInstalled(entry, dir, version, `${entry.label} (${entry.package}@${version}) can't run here: this server is API-only (${API_ONLY_ENV}) and fetches no harness at run time, and ${image} (an image built with AGENTRUN_BAKE_HARNESSES=${entry.id} holds one)`, lock, false);
   const manifest = join(dirname(lock), "package.json");
   const root = (JSON.parse(await readFile(lock, "utf8")) as { packages?: Record<string, { dependencies?: Record<string, string> }> }).packages?.[""];
   const named = (JSON.parse(await readFile(manifest, "utf8")) as { dependencies?: Record<string, string> }).dependencies;
@@ -394,7 +561,9 @@ export async function npmInstall(entry: HarnessInstallEntry, dir: string, pins: 
     const missing = entry.lacking(staging, pins);
     if (missing) throw fail(`npm ended, and the install lacks ${missing}`);
     // Into place whole: what was there (an install cut short, one by hand) goes aside first, then away.
-    const old = existsSync(dir) ? `${staging}-old` : undefined;
+    // Anything there, a link too (one to an image's install the image no longer holds leads nowhere, and a rename onto it
+    // would fail for good), is moved aside: lstat, never a look that follows it.
+    const old = (await lstat(dir).catch(() => undefined)) ? `${staging}-old` : undefined;
     if (old) await rename(dir, old);
     await rename(staging, dir);
     // Read-only once in place, and readable by every user: a write into it by mistake fails, and a run's process (a slot's
@@ -548,10 +717,10 @@ const alive = (pid: number): boolean => {
 export async function installSettled(entry: HarnessInstallEntry, dir: string, pins: HarnessPins, { signal, onWait, pollMs = 250, timeoutMs = INSTALL_TIMEOUT_MS, isAlive = alive, host = hostname() }: { signal?: AbortSignal; onWait?: () => void; pollMs?: number; timeoutMs?: number; isAlive?: (pid: number) => boolean; host?: string } = {}): Promise<"installed" | "none" | { failed: string }> {
   let waiting = false;
   for (;;) {
-    if (entry.lacking(dir, pins) === undefined) return "installed";
+    if ((await installLacking(entry, dir, pins)) === undefined) return "installed";
     const mark = await readMark(dir);
     // No mark: an install that landed since the look above (its tree whole, then its mark gone) is installed, not none.
-    if (mark === undefined) return entry.lacking(dir, pins) === undefined ? "installed" : "none";
+    if (mark === undefined) return (await installLacking(entry, dir, pins)) === undefined ? "installed" : "none";
     if ("failed" in mark) return { failed: mark.failed };
     if (Date.now() - mark.startedAt > timeoutMs || (mark.host === host && !isAlive(mark.pid))) return "none";
     signal?.throwIfAborted();
@@ -764,7 +933,7 @@ export class HarnessInstall {
   async needed(): Promise<boolean> {
     if (this.done) return false;
     if (this.running) return true;
-    this.done = this.entry.lacking(this.dir, await this.pins()) === undefined;
+    this.done = (await installLacking(this.entry, this.dir, await this.pins())) === undefined;
     if (this.done) await this.swept();
     return !this.done;
   }
@@ -800,7 +969,7 @@ export class HarnessInstall {
         await rm(installMarkOf(this.dir), { force: true }).catch(() => undefined);
         throw error;
       });
-      if (this.entry.lacking(this.dir, pins) === undefined) {
+      if ((await installLacking(this.entry, this.dir, pins)) === undefined) {
         await rm(installMarkOf(this.dir), { force: true });
         return (this.done = true);
       }

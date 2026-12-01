@@ -93,8 +93,9 @@ RUN npm install --global --ignore-scripts --no-audit --no-fund "pnpm@$(node -p "
 # The CLI harnesses this image runs without fetching them, when the build names them (AGENTRUN_BAKE_HARNESSES, say
 # claude-agent,codex; none by default, so the image ships no coding-agent CLI): each laid by the first use's own `npm ci`
 # from the lock serve ships, at its adapter's pin, every package held to its sha512, into /opt/harnesses (outside the
-# tree image-check.sh reads), root's and read-only. The server links its data's harness folder to the one at its pin
-# (AGENTRUN_BAKED_HARNESSES, below). An API-only server fetches no harness at run time: one this image lacks fails on first
+# tree image-check.sh reads), root's and read-only, each sealed beside it (<id>@<version>-<platform>.seal.json: the
+# digest of its files and of its lock). The server links its data's harness folder to the one at its pin only while it
+# matches its seal, looked at again at every claim (AGENTRUN_BAKED_HARNESSES, below). An API-only server fetches no harness at run time: one this image lacks fails on first
 # use, and OpenCode, which installs its plugin from npm each time it starts, is off there.
 ARG AGENTRUN_BAKE_HARNESSES=""
 RUN install -d -m 0755 /opt/harnesses \
