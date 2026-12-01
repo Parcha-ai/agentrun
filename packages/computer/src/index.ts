@@ -118,7 +118,7 @@ export { CHROME_ENV, CHROME_FLAGS, checkChrome, chromeFence, findChrome, killTre
 export { DAEMON_IN_COMPUTER, helloDrift, type HelloExpected } from "./drift.js";
 export { drift, hostOf, inspectDrift, mountOf, networkOf, type DockerHost, type DockerInfo, type DockerInspect, type DriftExpected } from "./docker/inspect.js";
 export { type ReleasedOlder, type ReleasedUnheld, releaseOlder, type ReleaseOlderOptions, releaseUnheld, sweep, type SweepOptions, type Swept, type UnheldHooks } from "./janitor.js";
-export { EPOCH_LABEL, epochOf, epochProblem, IDLE_TTL_LABEL, OWNER_LABEL, OWNER_SERVER_LABEL, ownerFilter, ownerLabels, ownerOf, RUN_HASH_LABEL, RUN_LABEL, runHash, runHashOf, runLabels, runProblem, SERVER_LABEL } from "./labels.js";
+export { EPOCH_LABEL, epochOf, epochProblem, IDLE_TTL_LABEL, OWNER_LABEL, OWNER_SERVER_LABEL, ownerFilter, ownerLabels, ownerOf, RUN_HASH_LABEL, RUN_LABEL, RUN_START_LABEL, runHash, runHashOf, runLabels, runProblem, SERVER_LABEL } from "./labels.js";
 export { waitUntil, type WaitOptions } from "./wait.js";
 export {
 	type BuiltinProviderId,

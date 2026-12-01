@@ -27,6 +27,10 @@ export interface ComputerOwner {
 export interface ComputerClaim {
 	run: string;
 	epoch: number;
+	/** When the run was made (RUN_START_LABEL's value: serve's run row's started_at), where the caller's runs carry one: a
+	 *  run id freed and made again is a run of another start, whose claims an earlier start's epoch never fences. Absent:
+	 *  the run has none, and a computer taken under the claim carries none. */
+	start?: number;
 }
 
 export interface ComputerSpec {
@@ -470,7 +474,8 @@ export type ReleaseHow = "stop" | "delete" | "detach";
 
 /**
  * release's context: with a claim (a provider that declares persistence), a delete of an agent's computer is that claim's
- * alone: done only while the computer still carries exactly the claim's run and epoch and no attach or detach holds it,
+ * alone: done only while the computer still carries exactly the claim's run, epoch and start (RUN_START_LABEL, or none
+ * for a claim with none) and no attach or detach holds it,
  * else refused in words (fenced, or busy) with the computer as it was. So a claim that made the computer and lost it
  * deletes it only where no later claim has taken it. A provider with no persistence has no agent's computer to fence.
  */
@@ -503,9 +508,10 @@ export interface ComputerProvider {
 	/**
 	 * Finds one computer this provider made, by its id or by labels, with the spec read back from it; none or several is
 	 * an error in words. With context.claim (a provider that declares persistence): the agent's computer is brought back
-	 * (started, when detached) and taken under the claim, so it carries the claim's run and epoch labels. A claim of the
-	 * same run below the epoch the computer carries is refused as fenced, and a claim on a run's computer (no owner) is
-	 * refused; neither changes anything.
+	 * (started, when detached) and taken under the claim, so it carries the claim's run and epoch labels, and its start's
+	 * (RUN_START_LABEL, none where the claim has none). A claim of the same run and start below the epoch the computer
+	 * carries is refused as fenced (one of another start is another run's, and takes it), and a claim on a run's computer
+	 * (no owner) is refused; neither changes anything.
 	 */
 	attach(ref: { id: string } | { labels: Record<string, string> }, context?: AttachContext): Promise<Result<AttachedComputer>>;
 	/** Every computer this provider made that carries all of these labels: the janitor's view. */

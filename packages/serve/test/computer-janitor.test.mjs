@@ -58,16 +58,24 @@ function provider(id, computers, { failing, hanging, lifetime = "janitor" } = {}
   };
 }
 
-/** A run's computer's labels, as its claim made it: its run, its epoch, and its server's id (this one's unless given). */
-const labels = (run, epoch, server = SERVER) => ({ "agentrun.run": run, "agentrun.epoch": String(epoch), "agentrun.server": server });
+/** When the store below made each of its runs (their rows' startedAt), and an earlier start of the same ids: a run
+ *  removed and made again under its id. */
+const START = NOW - 3_600_000;
+const EARLIER = START - 86_400_000;
+
+/** A run's computer's labels, as its claim made it: its run, its epoch, its server's id (this one's unless given) and
+ *  its run's start (the store's rows' unless given). */
+const labels = (run, epoch, server = SERVER, start = START) => ({ "agentrun.run": run, "agentrun.epoch": String(epoch), "agentrun.server": server, "agentrun.run.start": String(start) });
+/** The run hash a provider that keeps only that keeps (runHashOf), with this server's id and the run's start unless given. */
+const hashOf = (run, server = SERVER, start = START) => runHashOf(run, server, String(start));
 
 /** This server's runs: one ended (its computer left by a crashed runner); one held by a claim at epoch 3; one a crashed
  *  runner left parked under its name at epoch 2, its claim run out. `held` is what the store says of each claim now, by
  *  its own clock (runs.heldAt); the rows' claimedUntil, read on this process's clock, would say otherwise. */
 const RUNS = {
-  "run-mine": { id: "run-mine", state: "ended", epoch: 1, runner: null, claimedUntil: null, held: undefined },
-  "run-live": { id: "run-live", state: "running", epoch: 3, runner: "runner-b", claimedUntil: NOW - 60_000, held: 3 },
-  "run-parked": { id: "run-parked", state: "parked", epoch: 2, runner: "runner-c", claimedUntil: NOW + 60_000, held: undefined },
+  "run-mine": { id: "run-mine", state: "ended", epoch: 1, runner: null, claimedUntil: null, held: undefined, startedAt: START },
+  "run-live": { id: "run-live", state: "running", epoch: 3, runner: "runner-b", claimedUntil: NOW - 60_000, held: 3, startedAt: START },
+  "run-parked": { id: "run-parked", state: "parked", epoch: 2, runner: "runner-c", claimedUntil: NOW + 60_000, held: undefined, startedAt: START },
 };
 const store = (runs = RUNS) => ({ runs: { get: async (id) => runs[id], list: async () => Object.values(runs), heldAt: async (id) => runs[id]?.held }, computerLedger: {}, settings: SETTINGS, sealedKeys: { clock: async () => NOW } });
 
@@ -104,7 +112,7 @@ test("a sweep ends only this server's computer past its deadline: never another 
 test("a claimed run's computer of an older epoch is a lost claim's, and is swept; one with no readable epoch is kept, and so is one of no run", async () => {
   const docker = provider("docker", [
     { name: "older-epoch", labels: labels("run-live", 2), deadline: PAST },
-    { name: "no-epoch", labels: { "agentrun.run": "run-live", "agentrun.server": SERVER }, deadline: PAST },
+    { name: "no-epoch", labels: { "agentrun.run": "run-live", "agentrun.server": SERVER, "agentrun.run.start": String(START) }, deadline: PAST },
     { name: "no-run", labels: {}, deadline: PAST },
   ]);
   await sweepServerComputers({ store: store(), computers: computers([docker], { DOCKER_KEY: "k" }), now: () => NOW });
@@ -135,10 +143,13 @@ test("a computer of a run that is over is swept before its deadline: a later cla
 
 test("a provider that keeps only the run's hash (Orgo's names) is swept by it: the hash of this store's run with this server's id, and never another server's run of the same id, nor one hashed with no server, before its deadline (review)", async () => {
   const orgo = provider("orgo", [
-    { name: "mine-by-hash", labels: { "agentrun.run.hash": runHashOf("run-mine", SERVER), "agentrun.epoch": "1" }, deadline: PAST },
-    { name: "other-by-hash", labels: { "agentrun.run.hash": runHashOf("run-mine", ANOTHER_SERVER), "agentrun.epoch": "1" }, deadline: AHEAD },
+    { name: "mine-by-hash", labels: { "agentrun.run.hash": hashOf("run-mine"), "agentrun.epoch": "1" }, deadline: PAST },
+    { name: "other-by-hash", labels: { "agentrun.run.hash": hashOf("run-mine", ANOTHER_SERVER), "agentrun.epoch": "1" }, deadline: AHEAD },
     { name: "unscoped-by-hash", labels: { "agentrun.run.hash": runHash("run-mine"), "agentrun.epoch": "1" }, deadline: AHEAD },
-    { name: "held-by-hash", labels: { "agentrun.run.hash": runHashOf("run-live", SERVER), "agentrun.epoch": "3" }, deadline: PAST },
+    // This server's run of the same id hashed with no start, or with an earlier one (a run removed and made again).
+    { name: "no-start-by-hash", labels: { "agentrun.run.hash": runHashOf("run-mine", SERVER), "agentrun.epoch": "1" }, deadline: AHEAD },
+    { name: "earlier-by-hash", labels: { "agentrun.run.hash": hashOf("run-mine", SERVER, EARLIER), "agentrun.epoch": "1" }, deadline: AHEAD },
+    { name: "held-by-hash", labels: { "agentrun.run.hash": hashOf("run-live"), "agentrun.epoch": "3" }, deadline: PAST },
   ]);
   const swept = await sweepServerComputers({ store: store(), computers: computers([orgo], { ORGO_KEY: "k" }), now: () => NOW });
   assert.deepEqual(swept, [{ provider: "orgo", swept: { ok: true, value: { deleted: ["mine-by-hash"], kept: 0 } } }]);
@@ -153,13 +164,18 @@ test("another server's computer, or one with no server label, is ended by this s
     { name: "other-ahead", labels: labels("run-mine", 1, ANOTHER_SERVER), deadline: AHEAD },
     { name: "unlabelled-late", labels: { "agentrun.run": "run-mine", "agentrun.epoch": "1" }, deadline: PAST },
     { name: "unlabelled-ahead", labels: { "agentrun.run": "run-mine", "agentrun.epoch": "1" }, deadline: AHEAD },
-    { name: "other-hash-late", labels: { "agentrun.run.hash": runHashOf("run-live", ANOTHER_SERVER), "agentrun.epoch": "3" }, deadline: PAST },
+    { name: "other-hash-late", labels: { "agentrun.run.hash": hashOf("run-live", ANOTHER_SERVER), "agentrun.epoch": "3" }, deadline: PAST },
     { name: "no-deadline", labels: labels("run-mine", 1, ANOTHER_SERVER), deadline: undefined },
     { name: "live-held", labels: labels("run-live", 3), deadline: PAST },
+    // An earlier run of this server's under a held run's id (removed, then made again): its claims never hold it, at any
+    // epoch, so it goes at its deadline; and one of an ended run's id is not ended early for that run's end.
+    { name: "earlier-late", labels: labels("run-live", 3, SERVER, EARLIER), deadline: PAST },
+    { name: "earlier-ahead", labels: labels("run-mine", 1, SERVER, EARLIER), deadline: AHEAD },
+    { name: "no-start-ahead", labels: { "agentrun.run": "run-mine", "agentrun.epoch": "1", "agentrun.server": SERVER }, deadline: AHEAD },
   ]);
   const swept = await sweepServerComputers({ store: store(), computers: computers([docker], { DOCKER_KEY: "k" }), now: () => NOW });
-  assert.deepEqual(swept, [{ provider: "docker", swept: { ok: true, value: { deleted: ["other-late", "unlabelled-late", "other-hash-late"], kept: 0 } } }]);
-  assert.deepEqual(docker.computers.map((one) => one.name), ["other-ahead", "unlabelled-ahead", "no-deadline", "live-held"]);
+  assert.deepEqual(swept, [{ provider: "docker", swept: { ok: true, value: { deleted: ["other-late", "unlabelled-late", "other-hash-late", "earlier-late"], kept: 0 } } }]);
+  assert.deepEqual(docker.computers.map((one) => one.name), ["other-ahead", "unlabelled-ahead", "no-deadline", "live-held", "earlier-ahead", "no-start-ahead"]);
 });
 
 test("a key that can't be read fails that provider alone: the others are swept (review)", async () => {
@@ -222,6 +238,9 @@ test("under --faux the janitor never sweeps", async () => {
   assert.deepEqual(orgo.released, []);
 });
 
+/** When a real store made its run `run` (its row's startedAt), which that run's computers carry. */
+const startOf = async (store, run) => (await store.runs.get(run)).startedAt;
+
 function dataDir(t) {
   const dir = mkdtempSync(join(process.env.TMPDIR ?? tmpdir(), "agentrun-janitor-data-"));
   t.after(() => rmSync(dir, { recursive: true, force: true }));
@@ -255,7 +274,7 @@ test("the runner process sweeps at its start when asked, with the computers its 
   const id = await serverIdOf(server);
   for (const janitor of [false, true]) {
     // run-1 is this store's; its computer's deadline has passed (the real clock: the runner's own).
-    const orgo = provider("orgo", [{ name: "late", labels: labels("run-1", 0, id), deadline: new Date(Date.now() - 60_000) }]);
+    const orgo = provider("orgo", [{ name: "late", labels: labels("run-1", 0, id, await startOf(server, "run-1")), deadline: new Date(Date.now() - 60_000) }]);
     const faux = fauxLoops();
     const made = ofStore(() => ({ createLoop: faux.createLoop, computers: computers([orgo], { ORGO_KEY: "k" }), env }));
     const runner = await startRunnerProcess({ dataDir: dir, name: `runner-${janitor}`, env, createLoop: made, janitor, warn: () => {} });
@@ -282,7 +301,7 @@ test("the runner's own composition sweeps Docker past a labelled container made 
   const bare = container({ name: "computer-0000000000dd", labels: { "agentrun.run": "run-of-another-server" }, deadline: new Date(Date.now() + 3_600_000).toISOString() });
   delete bare.HostConfig.Mounts;
   bare.Mounts = [];
-  const fake = fakeDocker({ containers: [container({ name: "computer-0000000000aa", labels: labels("run-1", 0, await serverIdOf(server)), deadline: PAST_ISO }), bare] });
+  const fake = fakeDocker({ containers: [container({ name: "computer-0000000000aa", labels: labels("run-1", 0, await serverIdOf(server), await startOf(server, "run-1")), deadline: PAST_ISO }), bare] });
   withEnv(t, { PATH: `${dirname(fake.program)}${delimiter}${process.env.PATH}`, AGENTRUN_SEAL_KEY: randomBytes(32).toString("base64") }, ["AGENTRUN_SERVE_FAUX"]);
   const said = [];
   const runner = await startRunnerProcess({ dataDir: dir, name: "runner-docker", janitor: true, warn: (line) => said.push(line) });
@@ -310,16 +329,17 @@ test("the runner's start removes the egress proxies and volumes this server's ru
   // its deadline, which the sweep ends as before (its line says the start's sweep ran). H: run-1's, its computer gone: a
   // claim holds run-1, so it stays until no claim does (what may be deleted, 3).
   const id = await serverIdOf(server);
+  const started = { "run-done": await startOf(server, "run-done"), "run-1": await startOf(server, "run-1") };
   const partsOf = (name, run, of = id) => {
-    const made = allowed({ name, allow: ["pypi.org"], labels: labels(run, 1, of) });
+    const made = allowed({ name, allow: ["pypi.org"], labels: labels(run, 1, of, started[run]) });
     return { containers: made.containers.filter((one) => one.Name !== `/${name}`), volumes: made.volumes };
   };
   const B = partsOf("computer-0000000000bb", "run-done");
   const H = partsOf("computer-0000000000b9", "run-1");
   const C = partsOf("computer-0000000000cc", "run-done", ANOTHER_SERVER);
-  const D = allowed({ name: "computer-0000000000dd", allow: ["pypi.org"], labels: labels("run-1", claim.epoch, id) });
+  const D = allowed({ name: "computer-0000000000dd", allow: ["pypi.org"], labels: labels("run-1", claim.epoch, id, started["run-1"]) });
   const fake = fakeDocker({
-    containers: [...B.containers, ...C.containers, ...D.containers, ...H.containers, container({ name: "computer-0000000000ee", labels: labels("run-1", 0, id), deadline: PAST_ISO })],
+    containers: [...B.containers, ...C.containers, ...D.containers, ...H.containers, container({ name: "computer-0000000000ee", labels: labels("run-1", 0, id, started["run-1"]), deadline: PAST_ISO })],
     volumes: [...B.volumes, ...C.volumes, ...D.volumes, ...H.volumes],
   });
   withEnv(t, { PATH: `${dirname(fake.program)}${delimiter}${process.env.PATH}`, AGENTRUN_SEAL_KEY: randomBytes(32).toString("base64") }, ["AGENTRUN_SERVE_FAUX"]);
@@ -338,17 +358,20 @@ test("the leftover sweep is asked for this server's alone: a run of this store t
   orgo.made.sweepLeftovers = async ({ mine }) => {
     const parts = {
       "run-label": labels("run-mine", 1),
-      "run-hash": { "agentrun.run.hash": runHashOf("run-parked", SERVER) },
+      "run-hash": { "agentrun.run.hash": hashOf("run-parked") },
       // A claim holds run-live: its runner may be making the computer this part is of.
       "held-run": labels("run-live", 3),
-      "held-hash": { "agentrun.run.hash": runHashOf("run-live", SERVER) },
+      "held-hash": { "agentrun.run.hash": hashOf("run-live") },
+      // An earlier run of this store's run's id (removed, then made again), by its label and by its hash.
+      "earlier-run": labels("run-mine", 1, SERVER, EARLIER),
+      "earlier-hash": { "agentrun.run.hash": hashOf("run-parked", SERVER, EARLIER) },
       // An owner naming another server wins over a run label of this store.
       "mine-run-other-owner": { ...labels("run-mine", 1), "agentrun.owner": "agent:agent-1", "agentrun.owner-server": "ba9876543210" },
       "other-run": labels("run-of-another-server", 1, ANOTHER_SERVER),
-      "other-hash": { "agentrun.run.hash": runHashOf("run-of-another-server", ANOTHER_SERVER) },
+      "other-hash": { "agentrun.run.hash": hashOf("run-of-another-server", ANOTHER_SERVER) },
       // Another server's run of this store's run's id, by its label and by its hash.
       "same-id-other-server": labels("run-mine", 1, ANOTHER_SERVER),
-      "same-id-other-hash": { "agentrun.run.hash": runHashOf("run-parked", ANOTHER_SERVER) },
+      "same-id-other-hash": { "agentrun.run.hash": hashOf("run-parked", ANOTHER_SERVER) },
       // Made before computers carried a server label.
       "no-server": { "agentrun.run": "run-mine", "agentrun.epoch": "1" },
       "no-server-hash": { "agentrun.run.hash": runHash("run-parked") },
@@ -377,18 +400,21 @@ const leftoverOf = (name, labels) => {
 /** A container and a volume named as computer `name`'s proxy, without the egress label: `labels` alone. */
 const lookalikeOf = (name, labels = {}) => ({ containers: [proxyReport({ id: idOf(`${name}-egress`), name: `${name}-egress`, labels, cmd: [] })], volumes: [{ Name: `${name}-egress`, Labels: labels }] });
 const ownedBy = (server) => ({ "agentrun.owner": "agent:agent-1", "agentrun.owner-server": server });
-/** What may be deleted (1) and (2), with `server` this server's id: none of these is this server's. */
-const notMine = (run, server) => ({
+/** What may be deleted (1) and (2), with `server` this server's id and `start` its run's start: none of these is this
+ *  server's. */
+const notMine = (run, server, start = START) => ({
   bare: leftoverOf("computer-0000000000a1", {}),
   lookalike: lookalikeOf("computer-0000000000a2"),
   // This store's run label, on parts that never had the egress label: not a computer's, whatever their name says.
-  lookalikeOfMyRun: lookalikeOf("computer-0000000000a7", labels(run, 1, server)),
+  lookalikeOfMyRun: lookalikeOf("computer-0000000000a7", labels(run, 1, server, start)),
   otherRun: leftoverOf("computer-0000000000a3", { ...labels("run-of-another-server", 1, ANOTHER_SERVER), ...ownedBy(ANOTHER_SERVER) }),
-  myRunOtherOwner: leftoverOf("computer-0000000000a4", { ...labels(run, 1, server), ...ownedBy(ANOTHER_SERVER) }),
+  myRunOtherOwner: leftoverOf("computer-0000000000a4", { ...labels(run, 1, server, start), ...ownedBy(ANOTHER_SERVER) }),
   // Another server's run of this store's run's id.
-  myRunOtherServer: leftoverOf("computer-0000000000a8", labels(run, 1, ANOTHER_SERVER)),
+  myRunOtherServer: leftoverOf("computer-0000000000a8", labels(run, 1, ANOTHER_SERVER, start)),
+  // An earlier run of this store's run's id, removed before the run was made again.
+  myRunEarlier: leftoverOf("computer-0000000000a9", labels(run, 1, server, start - 86_400_000)),
 });
-const KEPT = ["computer-0000000000a1-egress", "computer-0000000000a2-egress", "computer-0000000000a3-egress", "computer-0000000000a4-egress", "computer-0000000000a7-egress", "computer-0000000000a8-egress"];
+const KEPT = ["computer-0000000000a1-egress", "computer-0000000000a2-egress", "computer-0000000000a3-egress", "computer-0000000000a4-egress", "computer-0000000000a7-egress", "computer-0000000000a8-egress", "computer-0000000000a9-egress"];
 /** Whether computer `name`'s proxy and volume are both gone from the fake host. */
 const goneFrom = (fake, name) => !fake.names().includes(`${name}-egress`) && !fake.volumeNames().includes(`${name}-egress`);
 const partsOfAll = (...sets) => ({ containers: sets.flatMap((one) => one.containers), volumes: sets.flatMap((one) => one.volumes) });
@@ -402,8 +428,9 @@ test("what may be deleted (1, 2): the runner's start never removes a part with n
   await server.runs.create({ id: "run-over", agentId: "agent-1", revisionId: "rev-1" });
   assert.deepEqual(await server.runs.failUnclaimed("ended for the test"), ["run-over"]);
   const id = await serverIdOf(server);
-  const others = notMine("run-over", id);
-  const fake = fakeDocker(partsOfAll(...Object.values(others), leftoverOf("computer-0000000000a5", labels("run-over", 1, id))));
+  const start = await startOf(server, "run-over");
+  const others = notMine("run-over", id, start);
+  const fake = fakeDocker(partsOfAll(...Object.values(others), leftoverOf("computer-0000000000a5", labels("run-over", 1, id, start))));
   withEnv(t, { PATH: `${dirname(fake.program)}${delimiter}${process.env.PATH}`, AGENTRUN_SEAL_KEY: randomBytes(32).toString("base64") }, ["AGENTRUN_SERVE_FAUX"]);
   const said = [];
   const runner = await startRunnerProcess({ dataDir: dir, name: "runner-docker", janitor: true, warn: (line) => said.push(line) });
@@ -453,7 +480,7 @@ test("what may be deleted (3): a live claim's proxy is never a leftover while it
   const [claim] = await server.runs.claimMany("runner-other", 1, { leaseMs: 600_000 });
   assert.equal(claim.runId, "run-1");
   const id = await serverIdOf(server);
-  const fake = fakeDocker(partsOfAll(leftoverOf("computer-0000000000b1", labels("run-1", claim.epoch, id)), leftoverOf("computer-0000000000b2", labels("run-over", 1, id))));
+  const fake = fakeDocker(partsOfAll(leftoverOf("computer-0000000000b1", labels("run-1", claim.epoch, id, await startOf(server, "run-1"))), leftoverOf("computer-0000000000b2", labels("run-over", 1, id, await startOf(server, "run-over")))));
   const said = [];
   const janitor = startJanitor({ store: server, computers: computers([{ made: fake.provider }], { DOCKER_KEY: "k" }), env: {}, log: (line) => said.push(line), everyMs: 3_600_000 });
   t.after(() => janitor.close());
@@ -470,9 +497,9 @@ test("what may be deleted (3): a create that finishes and parks (claim released,
   assert.equal(claim.runId, "run-2");
   // Another runner's create under way: its proxy made long ago, its computer not yet.
   const id = await serverIdOf(server);
-  const made = allowed({ name: "computer-0000000000c1", allow: ["pypi.org"], labels: labels("run-2", claim.epoch, id) });
+  const made = allowed({ name: "computer-0000000000c1", allow: ["pypi.org"], labels: labels("run-2", claim.epoch, id, await startOf(server, "run-2")) });
   const computer = made.containers.find((one) => one.Name === "/computer-0000000000c1");
-  const fake = fakeDocker(partsOfAll({ containers: made.containers.filter((one) => one !== computer), volumes: made.volumes }, leftoverOf("computer-0000000000c2", labels("run-over", 1, id))));
+  const fake = fakeDocker(partsOfAll({ containers: made.containers.filter((one) => one !== computer), volumes: made.volumes }, leftoverOf("computer-0000000000c2", labels("run-over", 1, id, await startOf(server, "run-over")))));
   // Inside the leftover sweep, at its first read of run-2 and before that read answers, the create finishes and the run
   // parks, keeping its computer: the worst order for the sweep.
   let sweeping = false;

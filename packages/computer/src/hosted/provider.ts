@@ -20,7 +20,7 @@ import { BACKSTOP_MARGIN_MS, type HostCall, type HostFacts, type Machine, type M
 import { readOwnNetwork, TOOL_USER } from "../isolation.js";
 import { releaseOlder } from "../janitor.js";
 import type { KindCapabilities } from "../kinds.js";
-import { EPOCH_LABEL, epochOf, RUN_LABEL, SERVER_LABEL } from "../labels.js";
+import { EPOCH_LABEL, epochOf, RUN_LABEL, RUN_START_LABEL, SERVER_LABEL } from "../labels.js";
 import { checkMount, type MountKind, type MountReadBack, type Unmounted } from "../mount.js";
 import {
 	ARCHIL_TOOL_UID,
@@ -1126,7 +1126,7 @@ export class HostedProvider implements ComputerProvider {
 		};
 		if (spec.mount?.kind !== "archil") return started();
 		const root = rootOf(this.host, ref.id, ref.name);
-		const mounted = await this.#mountArchil(root, ref, { mount: spec.mount, run: spec.labels?.[RUN_LABEL] as string, epoch: claimEpoch(spec.labels), server: spec.labels?.[SERVER_LABEL] }, signal);
+		const mounted = await this.#mountArchil(root, ref, { mount: spec.mount, run: spec.labels?.[RUN_LABEL] as string, epoch: claimEpoch(spec.labels), server: spec.labels?.[SERVER_LABEL], start: spec.labels?.[RUN_START_LABEL] }, signal);
 		if (!mounted.ok) return mounted;
 		if (this.host.facts.daemon === "pid1") {
 			// The entrypoint waits for this gate as well as the daemon: init starts once the folder is there.
@@ -1239,9 +1239,15 @@ export class HostedProvider implements ComputerProvider {
 	}
 
 	/** The shared Archil steps (archilMount) through root, with the takeover of this provider's lower epochs: of the run's
-	 *  computers that carry its server's label too, when the spec has one (another server's run of the id is never one). */
-	#mountArchil(root: ArchilRoot, computer: ComputerRef, { mount, run, epoch, server }: { mount: ArchilMount; run: string; epoch: number; server: string | undefined }, signal?: AbortSignal): Promise<Result<void>> {
-		const labels: Record<string, string> = server === undefined ? {} : { [SERVER_LABEL]: server };
+	 *  computers that carry its server's and its start's labels too, when the spec has them (another server's run of the
+	 *  id, or an earlier run of the id on this server, is never one). */
+	#mountArchil(
+		root: ArchilRoot,
+		computer: ComputerRef,
+		{ mount, run, epoch, server, start }: { mount: ArchilMount; run: string; epoch: number; server: string | undefined; start: string | undefined },
+		signal?: AbortSignal,
+	): Promise<Result<void>> {
+		const labels: Record<string, string> = { ...(server === undefined ? {} : { [SERVER_LABEL]: server }), ...(start === undefined ? {} : { [RUN_START_LABEL]: start }) };
 		return archilMount({
 			root,
 			mount,

@@ -168,7 +168,8 @@ async function opened(t) {
   const theEnd = () => until(() => ended[0], "the runner says the run ended");
   // The labels of a machine of this server's run made under `epoch`, as its claim makes them (runLabels).
   const serverId = await serverIdOf(server);
-  const labelsOf = (epoch) => ({ "agentrun.run": RUN, "agentrun.epoch": String(epoch), "agentrun.server": serverId });
+  const { startedAt } = await server.runs.get(RUN);
+  const labelsOf = (epoch) => ({ "agentrun.run": RUN, "agentrun.epoch": String(epoch), "agentrun.server": serverId, "agentrun.run.start": String(startedAt) });
   return { server, docker, start, lose, theEnd, logged, labelsOf };
 }
 

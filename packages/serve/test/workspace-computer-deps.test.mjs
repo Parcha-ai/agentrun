@@ -130,7 +130,7 @@ test("a key named in the server's environment wins over its saved one, and goes 
   assert.equal(record.created.length, 1);
   const [spec] = record.created;
   assert.deepEqual(plantsIn(spec), [], `no planted value in the computer's spec: ${JSON.stringify(spec)}`);
-  assert.deepEqual(spec.labels, { "agentrun.run": "run-1", "agentrun.epoch": "3", "agentrun.server": server }, "its labels are the run's and this server's, and only those");
+  assert.deepEqual(spec.labels, { "agentrun.run": "run-1", "agentrun.epoch": "3", "agentrun.server": server, "agentrun.run.start": String(STARTED) }, "its labels are the run's, this server's and the run's start, and only those");
   assert.equal(spec.env, undefined, "no environment is handed to the computer");
   assert.equal(spec.image, PREPARED, "the box template E2B's prepareImage() answers");
   assert.ok(spec.lifetimeMs > 0, "a deadline");
@@ -144,7 +144,7 @@ test("a key only saved in the store is opened with the server's seal key for the
   assert.deepEqual(record.loaded.map(([id, options]) => [id, options.apiKey, options.workspaceId]), [["orgo", PLANTED.orgoKey, "ws-orgo-1"]], "the saved key and the workspace, opened for the provider");
   const [spec] = record.created;
   assert.deepEqual(plantsIn(spec), [], `no planted value in the computer's spec: ${JSON.stringify(spec)}`);
-  assert.deepEqual(spec.labels, { "agentrun.run": "run-1", "agentrun.epoch": "3", "agentrun.server": server });
+  assert.deepEqual(spec.labels, { "agentrun.run": "run-1", "agentrun.epoch": "3", "agentrun.server": server, "agentrun.run.start": String(STARTED) });
   assert.equal(spec.image, "linux", "Orgo's base desktop");
   await answer.release();
 });

@@ -121,3 +121,77 @@ test("Agent37: two servers' machines of one run id in one workspace: each server
 	assert.equal(rest.instances.has(a.id), false);
 	assert.equal(rest.instances.has(b.id), true, "B's machine of the same run id is left as it is");
 });
+
+// One server removes run-1 and makes it again: the earlier run's computer, whose delete failed, is left at epoch 10, and
+// the run made again claims at epochs 1 and 2. Its computers carry its start (agentrun.run.start), and serve lists and
+// releases them by the run, its server and its start: the earlier run's computer, at a later epoch, is never released,
+// kept or counted as a later claim's.
+const START = "agentrun.run.start";
+const [EARLIER, LATER] = [STARTED, STARTED + 60_000];
+/** serve's request and labels for a computer of RUN on server A, of the run made at `start`, at `epoch`. */
+const startedRequest = (start, epoch) => `${A}:${start}:${RUN}#${epoch}`;
+const startedLabels = (start, epoch) => ({ ...labelsOf(A, epoch), [START]: String(start) });
+const ofStart = (start) => ({ labels: { [SERVER]: A, [START]: String(start) } });
+
+test("hosted and Orgo: a run made again under a freed id: the earlier run's computer at a later epoch (10) neither fences nor is released by the new run's releaseOlder at epoch 2, which releases the new run's epoch 1 alone; Orgo lists by the start off the name, stopped too", async () => {
+	const fake = fakeHost();
+	const api = fakeOrgoApi();
+	const channel = fakeOrgoChannel();
+	const providers = {
+		hosted: { provider: new HostedProvider(fake.host, { daemonPath: DAEMON_PATH, timeouts: HOSTED_TIMEOUTS }), spec: HOSTED_SPEC, live: () => fake.live().map((m) => m.id).sort() },
+		orgo: {
+			provider: orgo.create({ apiKey: ORGO_KEY, workspaceId: WORKSPACE, apiUrl: API, fetch: api.fetch, channel, daemonPath: DAEMON_PATH, timeouts: ORGO_TIMEOUTS }),
+			spec: ORGO_SPEC,
+			live: () => [...api.computers.values()].filter((record) => !record.deleted).map((record) => record.id).sort(),
+		},
+	};
+	for (const [name, { provider, spec, live }] of Object.entries(providers)) {
+		const old = made(await provider.create({ ...spec, labels: startedLabels(EARLIER, 10) }, { requestId: startedRequest(EARLIER, 10) }));
+		const one = made(await provider.create({ ...spec, labels: startedLabels(LATER, 1) }, { requestId: startedRequest(LATER, 1) }));
+		const first = await releaseOlder(provider, RUN, 1, ofStart(LATER));
+		assert.equal(first.ok, true, `${name}: the new run's epoch 1 fenced by the earlier run's epoch 10: ${first.ok ? "" : first.error.message}`);
+		assert.deepEqual([ids(first.value.released), ids(first.value.kept)], [[], [one.id]], name);
+		const two = made(await provider.create({ ...spec, labels: startedLabels(LATER, 2) }, { requestId: startedRequest(LATER, 2) }));
+		const second = await releaseOlder(provider, RUN, 2, ofStart(LATER));
+		assert.equal(second.ok, true, `${name}: ${second.ok ? "" : second.error.message}`);
+		assert.deepEqual([ids(second.value.released), ids(second.value.kept)], [[one.id], [two.id]], `${name}: the new run's earlier claim's alone, and its own kept`);
+		assert.deepEqual(live(), [old.id, two.id].sort(), `${name}: the earlier run's computer is left for its deadline`);
+		// The earlier run's own listing, by its start, finds its computer alone.
+		const earlier = await releaseOlder(provider, RUN, 11, ofStart(EARLIER));
+		assert.equal(earlier.ok, true, `${name}: ${earlier.ok ? "" : earlier.error.message}`);
+		assert.deepEqual(ids(earlier.value.released), [old.id], name);
+		assert.deepEqual(live(), [two.id], name);
+	}
+
+	// Orgo keeps the run's hash in the name, with the server and the start: a listing by the run, the server and the start
+	// is proved by the name alone, a stopped computer too, and names the start asked.
+	const { provider } = providers.orgo;
+	const kept = made(await provider.create({ ...ORGO_SPEC, labels: startedLabels(EARLIER, 11) }, { requestId: startedRequest(EARLIER, 11) }));
+	const [ours] = providers.orgo.live().filter((id) => id !== kept.id);
+	for (const id of [kept.id, ours]) api.computers.get(id).status = "frozen";
+	const reads = channel.calls.length;
+	const listed = made(await provider.list({ "agentrun.run": RUN, [SERVER]: A, [START]: String(LATER) }));
+	assert.deepEqual(listed.map((info) => [info.ref.id, info.state]), [[ours, "stopped"]], "the new run's computer alone");
+	assert.deepEqual(listed[0].labels, startedLabels(LATER, 2), "listed with the run, the server and the start asked, and the name's epoch");
+	const listedEarlier = made(await provider.list({ "agentrun.run": RUN, [SERVER]: A, [START]: String(EARLIER) }));
+	assert.deepEqual(listedEarlier.map((info) => info.ref.id), [kept.id], "the earlier run's computer, by its own start alone");
+	assert.equal(channel.calls.length, reads, "the name proves the start: no labels file is read");
+	assert.deepEqual(made(await provider.list({ "agentrun.run": RUN, [SERVER]: A })), [], "a listing that asks no start finds neither: their names hash the start in");
+});
+
+test("Agent37: a run made again under a freed id: the earlier run's machine at epoch 10 neither fences nor is released by the new run's releaseOlder at epoch 2", async () => {
+	const rest = fakeRest();
+	const provider = new Agent37Provider({ apiKey: AGENT37_KEY, sshKey: keyPair().private, ssh2: { Client: class {} }, fetch: rest.fetch, apiUrl: API_URL, proxyDomain: PROXY });
+	const CTX = { timeoutMs: 10_000 };
+	const machine = (n, start, epoch) => {
+		const name = `computer-${String(n).padStart(12, "0")}`;
+		return { name, image: "agent37-base", labels: { "agentrun.computer": "1", "agentrun.computer.name": name, "agentrun.computer.image": "agent37-base", ...startedLabels(start, epoch) }, lifetimeMs: 600_000, egress: false };
+	};
+	const old = await provider.host.create(machine(1, EARLIER, 10), CTX);
+	const one = await provider.host.create(machine(2, LATER, 1), CTX);
+	const two = await provider.host.create(machine(3, LATER, 2), CTX);
+	const released = await releaseOlder(provider, RUN, 2, ofStart(LATER));
+	assert.equal(released.ok, true, released.ok ? "" : released.error.message);
+	assert.deepEqual([ids(released.value.released), ids(released.value.kept)], [[one.id], [two.id]]);
+	assert.deepEqual([rest.instances.has(old.id), rest.instances.has(two.id)], [true, true], "the earlier run's machine is left for its deadline");
+});

@@ -33,7 +33,7 @@ import { checkActions } from "./actions.js";
 import { readPng } from "./conformance/png.js";
 import { MACOS_GROUPS, ORGO_MACOS_IMAGE, ORGO_WINDOWS_IMAGE, WINDOWS_GROUPS } from "./descriptors/orgo.js";
 import { httpsBase } from "./hosted/rest.js";
-import { EPOCH_LABEL, OWNER_LABEL, OWNER_SERVER_LABEL, ownerLabels, RUN_LABEL, SERVER_LABEL } from "./labels.js";
+import { EPOCH_LABEL, OWNER_LABEL, OWNER_SERVER_LABEL, ownerLabels, RUN_LABEL, RUN_START_LABEL, SERVER_LABEL } from "./labels.js";
 import { checkMount } from "./mount.js";
 import { ORGO_API_URL, type OrgoRest, orgoRest } from "./orgo-channel.js";
 import { type WorkspaceHolder, workspaceChoices, workspaceHolder } from "./orgo-workspaces.js";
@@ -963,7 +963,7 @@ export class OrgoDesktopProvider implements ComputerProvider {
 		if (typeof file.value.name !== "string" || !sameComputer(file.value.name, record.name)) found.push(`name: Orgo's is ${record.name}, the labels file's ${show(file.value.name)}`);
 		if ((parts.owner ?? "") !== ownerHashOfLabels(labels)) found.push(`owner: the name's owner hash ${show(parts.owner)} is not the labels file's owner ${show(labels[OWNER_LABEL])}`);
 		// An agent's own computer is no run's: its name carries no run or epoch, whatever run made it.
-		if (parts.owner === undefined && (parts.run ?? "") !== runPartOf(labels)) found.push(`run: the name's run hash ${show(parts.run)} is not the labels file's run ${show(labels[RUN_LABEL])} (server ${show(labels[SERVER_LABEL])})`);
+		if (parts.owner === undefined && (parts.run ?? "") !== runPartOf(labels)) found.push(`run: the name's run hash ${show(parts.run)} is not the labels file's run ${show(labels[RUN_LABEL])} (server ${show(labels[SERVER_LABEL])}, start ${show(labels[RUN_START_LABEL])})`);
 		if (parts.owner === undefined && (parts.epoch ?? "") !== (labels[EPOCH_LABEL] ?? "")) found.push(`epoch: the name says ${show(parts.epoch)}, the labels file ${show(labels[EPOCH_LABEL])}`);
 		if (file.value.image !== this.#profile.image) found.push(`image: the labels file says ${show(file.value.image)}, not ${this.#profile.image}`);
 		const deadline = parts.owner === undefined ? new Date(file.value.deadline) : undefined;

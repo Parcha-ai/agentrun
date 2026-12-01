@@ -156,7 +156,7 @@ test("a persistent setting's first run makes the agent's computer under its owne
   const server = await serverIdOf(store);
   assert.deepEqual(spec.owner, { agent: "agent-1", server });
   assert.equal(spec.lifetimeMs, undefined, "an agent's computer has no run deadline");
-  assert.deepEqual(spec.labels, { "agentrun.run": "run-1", "agentrun.epoch": "1", "agentrun.server": server });
+  assert.deepEqual(spec.labels, { "agentrun.run": "run-1", "agentrun.epoch": "1", "agentrun.server": server, [START]: String(STARTED) });
   assert.match(notes[0], /^Made this agent's own computer computer-c-1/);
   assert.deepEqual(agentComputerView(await agentComputerOf(store, "agent-1")), { provider: "orgo", image: "linux", id: "c-1", name: "computer-c-1", state: "held", run_id: "run-1", since: agentComputerView(await agentComputerOf(store, "agent-1")).since });
   await first.release();
@@ -171,7 +171,7 @@ test("the agent's next run attaches the same computer under its claim, and says 
   await (await claim("run-1")).release();
   const second = await claim("run-2");
   assert.equal(calls.filter(([verb]) => verb === "create").length, 1, "one computer, made once");
-  assert.deepEqual(calls.find(([verb]) => verb === "attach"), ["attach", "c-1", { run: "run-2", epoch: 1 }]);
+  assert.deepEqual(calls.find(([verb]) => verb === "attach"), ["attach", "c-1", { run: "run-2", epoch: 1, start: STARTED }]);
   assert.equal(notes[1], "Attached this agent's computer computer-c-1, kept from its last run.");
   const record = await agentComputerOf(store, "agent-1");
   assert.deepEqual([record.id, record.state, record.run], ["c-1", "held", "run-2"]);
@@ -442,7 +442,7 @@ test("a claim that loses its hold to a resume while it makes the computer delete
       return create(spec);
     };
     await assert.rejects(claim("run-1", 1), (error) => /fenced: .* taken over by a later claim while run run-1's claim at epoch 1 made it; .*computer-c-3, which this claim made, was deleted/.test(error.message));
-    assert.deepEqual(calls.filter(([verb, , how]) => verb === "release" && how === "delete").map(([, id, , claimed]) => [id, claimed]), [["c-3", { run: "run-1", epoch: 1 }]], "exactly the desktop it made, under its claim");
+    assert.deepEqual(calls.filter(([verb, , how]) => verb === "release" && how === "delete").map(([, id, , claimed]) => [id, claimed]), [["c-3", { run: "run-1", epoch: 1, start: STARTED }]], "exactly the desktop it made, under its claim");
     assert.deepEqual([...computers.keys()], ["c-1"], "the resume's desktop alone is left");
     assert.equal(computers.get("c-1").state, "running");
     const record = await agentComputerOf(store, "agent-1");
@@ -479,7 +479,7 @@ test("a launch whose record cannot be saved lets go of exactly what it acquired:
     return put(key, value);
   };
   await assert.rejects(claim("run-1"), (error) => /the store is down; computer-c-1, which this claim made, was deleted/.test(error.message));
-  assert.deepEqual(calls.filter(([verb]) => verb === "release").map(([, id, how, claimed]) => [id, how, claimed]), [["c-1", "delete", { run: "run-1", epoch: 1 }]]);
+  assert.deepEqual(calls.filter(([verb]) => verb === "release").map(([, id, how, claimed]) => [id, how, claimed]), [["c-1", "delete", { run: "run-1", epoch: 1, start: STARTED }]]);
   assert.equal(computers.size, 0, "no desktop left running");
   assert.equal(await agentComputerOf(store, "agent-1"), undefined);
   assert.equal(store.rows.has("agent_computer_hold:agent-1"), false, "the hold goes");

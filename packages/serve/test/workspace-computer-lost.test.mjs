@@ -396,7 +396,7 @@ test("a sandbox taken back from the run's park and then lost is started again un
   assert.deepEqual(await inCall(...STAT), LOST("c0"));
   assert.equal((await inCall(...STAT)).ok, true, "the next call ran on a new one");
   assert.deepEqual(record.requests, [`${CLAIM}#lost-1`], "this claim's request");
-  assert.deepEqual(record.created[0].labels, { "agentrun.run": "run-1", "agentrun.epoch": "3", "agentrun.server": SERVER }, "this claim's labels, not the park's");
+  assert.deepEqual(record.created[0].labels, { "agentrun.run": "run-1", "agentrun.epoch": "3", "agentrun.server": SERVER, "agentrun.run.start": String(STARTED) }, "this claim's labels, not the park's");
   assert.equal(record.created[0].image, "agentrun/computer:prepared");
   assert.notEqual(record.created[0].mount, undefined, "the run's folder mounted in it");
   assert.equal(record.revoked, 1, "the inherited credential removed");

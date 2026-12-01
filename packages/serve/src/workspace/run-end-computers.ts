@@ -5,9 +5,10 @@
 // lost runner's computer ran on to its deadline: a day on Docker, the vendor's own lifetime elsewhere, billed all along.
 // The runner calls this once a run it ended is final (runner.ts announceEnd), before it says the run ended: the run's
 // provider, by the agent's computer setting read as the claim reads it (settingOf), lists the run's computers by its
-// label and this server's (a browser's sessions by the run's alone, as the claim labels them), and each one at or below
-// the ending claim's epoch is deleted (the computer package's releaseOlder). Another server's run of the same id is never
-// touched.
+// label, this server's and the run's start (a browser's sessions by the run's alone, as the claim labels them), and each
+// one at or below the ending claim's epoch is deleted (the computer package's releaseOlder). Another server's run of the
+// same id is never touched, nor an earlier run of the id on this server (removed, then made again): a computer of its
+// left at a later epoch neither fences this end nor goes here, and the janitor ends it at its deadline.
 //
 // Never let go here: the agent's own computer (a persistent setting: it outlives its runs), a paired computer (a person's
 // own, never made or deleted: its id is no provider of the registry), and --faux's computers (the server's own launch
@@ -47,7 +48,7 @@
 // removes a credential for, so one marked ended first would leave it valid for its ttl with no machine. A remove that
 // fails, or an end composed without the runs' environment, leaves the row ending, and the janitor's kept pass removes the
 // credential and ends it.
-import { type ComputerProvider, epochOf, ok, releaseOlder, SERVER_LABEL } from "@parcha/agentrun-computer";
+import { type ComputerProvider, epochOf, ok, releaseOlder, RUN_START_LABEL, SERVER_LABEL } from "@parcha/agentrun-computer";
 import { KEY_TABLE, providerOptions } from "../computer-keys.js";
 import { readLaunchBody } from "../run-launch.js";
 import type { Store } from "../store/index.js";
@@ -177,7 +178,8 @@ export function runEndComputers(deps: RunEndComputersDeps): (claim: { readonly r
   /** The remove of a kept row's Archil mount credential, its ttl judged on the store's clock. */
   const revokeMount = deps.env !== undefined ? keptMountRevoke({ settings: store.settings, sealedKeys: store.sealedKeys, env: deps.env, sealKey: deps.sealKey, ...(deps.mountControl ? { mountControl: deps.mountControl } : {}) }, () => store.sealedKeys.clock()) : undefined;
   /** The provider the run's computers are on, by the agent's setting, and the labels beside the run's they carry (this
-   *  server's, SERVER_LABEL; none for a browser's sessions); undefined where none of them is this end's to let go (none,
+   *  server's and the run's start, SERVER_LABEL and RUN_START_LABEL; none for a browser's sessions); undefined where none
+   *  of them is this end's to let go (none,
    *  the agent's own, a paired computer, --faux's). */
   const providerOf = async (runId: string, epoch: number): Promise<{ readonly provider: ComputerProvider; readonly labels: Record<string, string> } | undefined> => {
     const run = await store.runs.get(runId);
@@ -194,7 +196,7 @@ export function runEndComputers(deps: RunEndComputersDeps): (claim: { readonly r
     const keys = await providerKeys(computers.kinds, computers.keyOf ?? (async () => undefined))(entry.id);
     const options = providerOptions(entry.id, keys, computers.settings ?? {}, computers.keyTable ?? KEY_TABLE);
     if (!options.ok) throw new NoProviderHere(options.error.message);
-    const labels: Record<string, string> = setting.kind === "browser" ? {} : { [SERVER_LABEL]: await serverIdOf(store) };
+    const labels: Record<string, string> = setting.kind === "browser" ? {} : { [SERVER_LABEL]: await serverIdOf(store), [RUN_START_LABEL]: String(run.startedAt) };
     // A throw from here on is the vendor's or the daemon's (Docker's architecture asked): asked again.
     return { provider: endingDeletes(await make(options.options, { ledger: storeLedger(store.computerLedger, entry.id) }), entry.id, writes), labels };
   };

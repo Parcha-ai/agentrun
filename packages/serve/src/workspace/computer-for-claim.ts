@@ -48,7 +48,7 @@
 // deleted, at the run's end. A run that finds it held by another run still going is refused, naming that run.
 import { randomUUID } from "node:crypto";
 import type { BrowserComputerProvider, BrowserSpec, ComputerClient, ComputerConnection, ComputerError, ComputerInfo, ComputerOwner, ComputerProvider, ComputerRef, ComputerSpec, DaemonMethod, DaemonMethods, HelloResult, MountKind, MountReadBack, Result, ScreenWatch, ScreenWatchHandlers, WatchOptions } from "@parcha/agentrun-computer";
-import { epochOf, isBrowserProvider, ownerFilter, ownerOf, releaseOlder, releaseUnheld, RUN_LABEL, runLabels, SERVER_LABEL } from "@parcha/agentrun-computer";
+import { epochOf, isBrowserProvider, ownerFilter, ownerOf, releaseOlder, releaseUnheld, RUN_LABEL, RUN_START_LABEL, runLabels, SERVER_LABEL } from "@parcha/agentrun-computer";
 import { type RecordInput, type Recording, type RecordWatch, startRecording } from "../computer-record.js";
 import { computerOfPlace, type ComputerSetting as RevisionComputer, type PlaceView } from "../computer-setting.js";
 import { KEY_TABLE, type KeyTable, type ProviderSettings, providerOptions, settingOptions } from "../computer-keys.js";
@@ -365,8 +365,8 @@ export const claimRequestId = (claim: ClaimIdentity): string => {
 export const lostRequestId = (claim: ClaimIdentity, times: number) => `${claimRequestId(claim)}#lost-${times}`;
 
 /** The labels of a computer of this claim: its run's, its epoch's (`epoch`, the claim's unless given: a computer kept or
- *  left by an earlier one) and its server's (runLabels). */
-const claimLabels = (claim: ClaimIdentity, epoch = claim.epoch) => runLabels(claim.runId, epoch, claim.server);
+ *  left by an earlier one), its server's and its run's start (runLabels). */
+const claimLabels = (claim: ClaimIdentity, epoch = claim.epoch) => runLabels(claim.runId, epoch, claim.server, claim.startedAt);
 
 /** A kept machine (its provider's `id`) a claim gave back, and what marks its row ended once it is gone. */
 type KeptGone = { readonly id: string; readonly gone: () => Promise<void> };
@@ -392,14 +392,17 @@ function keptDeletes(provider: ComputerProvider, kept: KeptGone): ComputerProvid
  *  failure thrown in its words; the ones it deleted, each an earlier claim's computer its runner never let go (a runner
  *  lost, a crash). A run's first claim is epoch 1 (a queued run is epoch 0; each claim and release moves it up one): no
  *  claim came before it to leave a computer, so the provider is not asked (its list is a vendor round trip before the
- *  create). Only the computers of this server's run (its server label, `claim.server`) are: another server's run of the
- *  same id is never touched. A browser's sessions carry no server label (`server` absent): the run's alone. */
-async function releaseOlderClaims(provider: ComputerProvider, claim: { readonly runId: string; readonly epoch: number; readonly server?: string }, signal: AbortSignal | undefined, ending?: { readonly entry: string; readonly writes: IntervalWrites; readonly keptGone?: KeptGone }): Promise<readonly ComputerRef[]> {
+ *  create). Only the computers of this server's run of this start (its server and start labels, `claim.server` and
+ *  `claim.startedAt`) are: another server's run of the same id is never touched, and nor is an earlier run of the id on
+ *  this server (its run removed and made again), whose computer a failed delete left at any epoch, which neither fences
+ *  this claim nor is released by it: the computer janitor ends it at its deadline (computer-janitor.ts). A browser's
+ *  sessions carry neither label (`server` absent): the run's alone. */
+async function releaseOlderClaims(provider: ComputerProvider, claim: { readonly runId: string; readonly epoch: number; readonly server?: string; readonly startedAt?: number }, signal: AbortSignal | undefined, ending?: { readonly entry: string; readonly writes: IntervalWrites; readonly keptGone?: KeptGone }): Promise<readonly ComputerRef[]> {
   if (claim.epoch <= 1) return [];
   // Each delete that answers ok ends its interval as it answers (computer-intervals.ts endingDeletes), so one deleted
   // before another failed, or before the call was cut, keeps its end; one detached or not let go is left open.
   const releasing = ending ? endingDeletes(provider, ending.entry, ending.writes) : provider;
-  const labels: Record<string, string> = claim.server === undefined ? {} : { [SERVER_LABEL]: claim.server };
+  const labels: Record<string, string> = claim.server === undefined ? {} : { [SERVER_LABEL]: claim.server, ...(claim.startedAt === undefined ? {} : { [RUN_START_LABEL]: String(claim.startedAt) }) };
   const older = await releaseOlder(ending?.keptGone ? keptDeletes(releasing, ending.keptGone) : releasing, claim.runId, claim.epoch, { labels, ...(signal ? { signal } : {}) });
   if (!older.ok) throw failed(older.error);
   return older.value.released;
@@ -924,7 +927,7 @@ async function ownedLaunch(
   // One run at a time, taken in the store before anything is listed or made (agent-computer.ts holdAgentComputer): two
   // runs of the agent that claim at once never both make a computer. With no run rows to read, a holder is still going.
   // The hold is this claim's (its epoch): a later claim of the run takes it over, and this one's end then does nothing.
-  const hold = await holdAgentComputer(store, agentId, claim.runId, liveHolderOf(store), { epoch: claim.epoch });
+  const hold = await holdAgentComputer(store, agentId, claim.runId, liveHolderOf(store), { epoch: claim.epoch, started: claim.startedAt });
   let launched: Awaited<ReturnType<typeof ownedStart>>;
   try {
     launched = await ownedStart(provider, claim, spec, context, hold, signal);
@@ -982,7 +985,7 @@ async function ownedStart(
         throw ownWords(`this agent's computer ${found.ref.name} is held by run ${holder}, which is still ${row?.state ?? "going"}: an agent's own computer serves one run at a time. Start this run again once that one ends`);
       }
     }
-    const attached = await provider.attach({ id: found.ref.id }, { claim: { run: claim.runId, epoch: claim.epoch }, ...call });
+    const attached = await provider.attach({ id: found.ref.id }, { claim: { run: claim.runId, epoch: claim.epoch, start: claim.startedAt }, ...call });
     if (!attached.ok) throw failed(attached.error);
     ref = { id: found.ref.id, name: found.ref.name };
     made = false;
@@ -1026,7 +1029,7 @@ async function ownedStart(
       const undone = await detach().then(() => undefined, whyOf("claim-detach"));
       throw reworded(error, undone === undefined ? words : `${words}; and ${ref.name} could not be detached: ${undone}`, true);
     }
-    const deleted = await provider.release(ref, "delete", { claim: { run: claim.runId, epoch: claim.epoch } });
+    const deleted = await provider.release(ref, "delete", { claim: { run: claim.runId, epoch: claim.epoch, start: claim.startedAt } });
     if (deleted.ok) await forgetAgentComputer(store, agentId, ref.id).catch(() => undefined);
     throw reworded(error, `${words}; ${ref.name}, which this claim made, ${deleted.ok ? "was deleted" : `was not deleted: ${whyOf("claim-delete")(failed(deleted.error))}`}`, true);
   };

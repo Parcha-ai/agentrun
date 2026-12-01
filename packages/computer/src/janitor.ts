@@ -134,7 +134,8 @@ export async function sweep(provider: ComputerProvider, { labels = {}, now, owne
 }
 
 export interface ReleaseOlderOptions extends CallContext {
-	/** More labels every computer it releases carries, beside the run's (serve: its server's, SERVER_LABEL). */
+	/** More labels every computer it releases carries, beside the run's (serve: its server's and its run's start,
+	 *  SERVER_LABEL and RUN_START_LABEL). */
 	labels?: Record<string, string>;
 }
 
@@ -156,7 +157,8 @@ export interface ReleasedOlder {
  * the call is refused as fenced before it releases anything. It lists by the run's label, and still holds each listed
  * computer to it: a computer of another run is never touched, whatever list gives. With `labels`, it lists by those too
  * and holds each listed computer to every one of them, so a computer that lacks one (serve: another server's run of the
- * same id, by its agentrun.server) is never touched, released or counted as a later claim's.
+ * same id, by its agentrun.server, or an earlier run of the id on this server, by its agentrun.run.start) is never
+ * touched, released or counted as a later claim's.
  *
  * Every release is attempted. When any fails, the result is an error naming each computer left and why, and what was
  * released: a partial cleanup is never a success, so a caller revokes nothing and mounts nothing after it. An aborted

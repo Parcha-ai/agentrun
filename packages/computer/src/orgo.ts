@@ -21,7 +21,7 @@ import { DaemonClient } from "./client.js";
 import { ORGO, ORGO_BASE_IMAGE } from "./descriptors/orgo.js";
 import { DESKTOP_GROUPS } from "./desktop.js";
 import { DAEMON_IN_COMPUTER, helloDrift, type ProbeReport, probeNetworkDrift, probeNotes, probeReportOf, SOCKET_DIR, WORK } from "./drift.js";
-import { EPOCH_LABEL, OWNER_LABEL, OWNER_SERVER_LABEL, ownerLabels, RUN_LABEL, SERVER_LABEL } from "./labels.js";
+import { EPOCH_LABEL, OWNER_LABEL, OWNER_SERVER_LABEL, ownerLabels, RUN_LABEL, RUN_START_LABEL, SERVER_LABEL } from "./labels.js";
 import { CreateRequests, endedWords, labelsDiffer, otherSpecWords, readBackDiffer } from "./create-requests.js";
 import { checkMount } from "./mount.js";
 import { type OrgoChannel, type OrgoRest, type OrgoStart, type OrgoWebSocketFactory, ORGO_API_URL, orgoRest, orgoTerminalChannel, START_LOG } from "./orgo-channel.js";
@@ -1101,7 +1101,7 @@ export class OrgoProvider implements ComputerProvider {
 		if (typeof file.value.name !== "string" || !sameComputer(file.value.name, record.name)) found.push(`name: Orgo's is ${record.name}, the labels file's ${show(file.value.name)}`);
 		if ((parts.owner ?? "") !== ownerHashOfLabels(labels)) found.push(`owner: the name's owner hash ${show(parts.owner)} is not the labels file's owner ${show(labels[OWNER_LABEL])}`);
 		// An agent's own computer is no run's: its name carries no run or epoch, whatever run made it.
-		if (parts.owner === undefined && (parts.run ?? "") !== runPartOf(labels)) found.push(`run: the name's run hash ${show(parts.run)} is not the labels file's run ${show(labels[RUN_LABEL])} (server ${show(labels[SERVER_LABEL])})`);
+		if (parts.owner === undefined && (parts.run ?? "") !== runPartOf(labels)) found.push(`run: the name's run hash ${show(parts.run)} is not the labels file's run ${show(labels[RUN_LABEL])} (server ${show(labels[SERVER_LABEL])}, start ${show(labels[RUN_START_LABEL])})`);
 		if (parts.owner === undefined && (parts.epoch ?? "") !== (labels[EPOCH_LABEL] ?? "")) found.push(`epoch: the name says ${show(parts.epoch)}, the labels file ${show(labels[EPOCH_LABEL])}`);
 		const deadline = parts.owner === undefined ? new Date(file.value.deadline) : undefined;
 		if (deadline !== undefined && Number.isNaN(deadline.getTime())) found.push(`deadline: the labels file reads ${show(file.value.deadline)}, not a time`);

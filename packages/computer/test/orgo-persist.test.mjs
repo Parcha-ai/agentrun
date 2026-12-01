@@ -247,6 +247,15 @@ test("Orgo Linux: an agent's computer's init takes the most this provider gives;
 	assert.equal(attached.value.spec.deadline, undefined);
 	assert.deepEqual([JSON.parse(box.labels).labels["agentrun.epoch"], ledger.rows.get(ref.id).labels["agentrun.run"], ledger.rows.get(ref.id).detachedAt], ["2", "run-2", undefined]);
 	assert.match((await provider.attach({ id: ref.id }, { claim: { run: "run-2", epoch: 1 } })).error.message, /fenced/);
+	// run-2 removed and made again under its id (another start): its claim at epoch 1 is another run's, never fenced by
+	// the earlier run's epoch 2; it takes the computer under its start, and a claim of that start below it is fenced.
+	const LATER = 1_764_547_260_000;
+	const again = await provider.attach({ id: ref.id }, { claim: { run: "run-2", epoch: 1, start: LATER } });
+	assert.equal(again.ok, true, JSON.stringify(again));
+	const carried = (labels) => [labels["agentrun.run"], labels["agentrun.epoch"], labels["agentrun.run.start"]];
+	assert.deepEqual([carried(ledger.rows.get(ref.id).labels), carried(JSON.parse(box.labels).labels)], [["run-2", "1", String(LATER)], ["run-2", "1", String(LATER)]]);
+	const below = await provider.attach({ id: ref.id }, { claim: { run: "run-2", epoch: 0, start: LATER } });
+	assert.match(below.error?.message ?? "", new RegExp(`fenced: .* held by run "run-2" started at ${LATER} at epoch 1, above this claim's 0`));
 	assert.equal((await provider.extend(ref, HOUR)).error.code, "refused");
 	assert.deepEqual(await provider.release(ref, "delete"), { ok: true, value: undefined });
 	assert.equal(ledger.rows.has(ref.id), false);

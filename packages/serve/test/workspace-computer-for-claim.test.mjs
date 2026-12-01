@@ -138,7 +138,7 @@ test("a Mode 1 sandbox on Docker is made under the run's labels with the run's f
   const answer = await run();
   assert.equal(answer.computer.kind, "sandbox");
   assert.equal(record.created.length, 1);
-  assert.deepEqual(record.created[0].labels, { "agentrun.run": "run-1", "agentrun.epoch": "3", "agentrun.server": SERVER });
+  assert.deepEqual(record.created[0].labels, { "agentrun.run": "run-1", "agentrun.epoch": "3", "agentrun.server": SERVER, "agentrun.run.start": String(STARTED) });
   assert.deepEqual(record.requests, [`${SERVER}:${STARTED}:run-1#3`], "create's request is the claim: this server, the run's start, the run and its epoch, so a retry of the claim finds its computer and no other server's or freed id's");
   assert.equal(record.created[0].mount?.kind, "bind", "the run's folder, as the provider binds it");
   assert.equal(record.created[0].image, "agentrun/computer:prepared", "the tag Docker's prepareImage() answered, over the spec's");
@@ -258,7 +258,7 @@ test("a desktop's view is told whether its computer is gone by the provider's li
   const answer = await run();
   const [gone] = view.gones;
   assert.equal(typeof gone, "function", "the view is given the question");
-  const info = (id, state) => ({ ref: { id, name: id }, labels: { "agentrun.run": "run-1", "agentrun.epoch": "3", "agentrun.server": SERVER }, deadline: undefined, state, network: "none" });
+  const info = (id, state) => ({ ref: { id, name: id }, labels: { "agentrun.run": "run-1", "agentrun.epoch": "3", "agentrun.server": SERVER, "agentrun.run.start": String(STARTED) }, deadline: undefined, state, network: "none" });
   answers.push(
     { ok: true, value: [info("c1", "running")] },
     { ok: true, value: [info("c1", "stopped")] },
@@ -268,7 +268,7 @@ test("a desktop's view is told whether its computer is gone by the provider's li
     { ok: true, value: [info("c2", "running")] },
   );
   assert.deepEqual([await gone(), await gone(), await gone(), await gone(), await gone()], [false, false, false, true, true]);
-  assert.deepEqual(asked, Array(5).fill({ "agentrun.run": "run-1", "agentrun.epoch": "3", "agentrun.server": SERVER }), "listed under the run's own labels");
+  assert.deepEqual(asked, Array(5).fill({ "agentrun.run": "run-1", "agentrun.epoch": "3", "agentrun.server": SERVER, "agentrun.run.start": String(STARTED) }), "listed under the run's own labels");
   await answer.release();
 });
 
@@ -281,7 +281,7 @@ test("a phone ended under the run, outside its release (the service listing it c
   const answer = await run();
   const [gone] = view.gones;
   assert.equal(typeof gone, "function", "the phone's view is given the question");
-  const info = (id, state) => ({ ref: { id, name: id }, labels: { "agentrun.run": "run-1", "agentrun.epoch": "3", "agentrun.server": SERVER }, deadline: undefined, state, network: "open" });
+  const info = (id, state) => ({ ref: { id, name: id }, labels: { "agentrun.run": "run-1", "agentrun.epoch": "3", "agentrun.server": SERVER, "agentrun.run.start": String(STARTED) }, deadline: undefined, state, network: "open" });
   answers.push(
     { ok: true, value: [info("c1", "running")] },
     { ok: false, error: { code: "vendor", vendor: "phone-harness", message: "GET /sessions answered 503" } },
@@ -289,7 +289,7 @@ test("a phone ended under the run, outside its release (the service listing it c
     { ok: true, value: [] },
   );
   assert.deepEqual([await gone(), await gone(), await gone(), await gone()], [false, false, true, true]);
-  assert.deepEqual(asked, Array(4).fill({ "agentrun.run": "run-1", "agentrun.epoch": "3", "agentrun.server": SERVER }), "listed under the run's own labels");
+  assert.deepEqual(asked, Array(4).fill({ "agentrun.run": "run-1", "agentrun.epoch": "3", "agentrun.server": SERVER, "agentrun.run.start": String(STARTED) }), "listed under the run's own labels");
   await answer.release();
 });
 
@@ -370,7 +370,7 @@ test("a sandbox opens no live view", async () => {
 });
 
 test("the run's computer of an earlier claim is released before this claim's is made", async () => {
-  const older = { ref: { id: "old", name: "old" }, labels: { "agentrun.run": "run-1", "agentrun.epoch": "2", "agentrun.server": SERVER } };
+  const older = { ref: { id: "old", name: "old" }, labels: { "agentrun.run": "run-1", "agentrun.epoch": "2", "agentrun.server": SERVER, "agentrun.run.start": String(STARTED) } };
   const { record, run } = await claim({ kind: "sandbox", provider: "docker" }, { existing: [older] });
   const answer = await run();
   assert.deepEqual(record.released, [["old", "delete"]], "epoch 2's released first");
@@ -384,7 +384,7 @@ test("the run's computer of an earlier claim is released before this claim's is 
 // journal holds the record an earlier claim wrote when it got the run a computer of its own (`made`, the
 // agentrun.computer.made entry; that claim deleted its computer at a server's stop, or at a park).
 const NEW_WORDS = (kind) => `It's a new ${kind}: the one before is gone, with what was on it.`;
-const OLDER = { ref: { id: "old", name: "old" }, labels: { "agentrun.run": "run-1", "agentrun.epoch": "2", "agentrun.server": SERVER } };
+const OLDER = { ref: { id: "old", name: "old" }, labels: { "agentrun.run": "run-1", "agentrun.epoch": "2", "agentrun.server": SERVER, "agentrun.run.start": String(STARTED) } };
 const DESKTOP = ["exec", "files", "processes", "screen", "input.pointer", "input.keys"];
 
 test("a resumed claim on a fresh computer, its earlier claim's let go, says it's a new one once, in the ready words", async () => {
@@ -540,11 +540,11 @@ test("a run's first claim (epoch 1) makes its computer without asking the provid
   const first = await claim({ kind: "desktop", provider: "e2b" }, { keys: { E2B_API_KEY: "e2b-key" }, groups: ["screen", "input.pointer"], epoch: 1 });
   const made = await first.run();
   assert.equal(first.record.listed, undefined, "no list before the first claim's create");
-  assert.deepEqual(first.record.created.map((spec) => spec.labels), [{ "agentrun.run": "run-1", "agentrun.epoch": "1", "agentrun.server": SERVER }]);
+  assert.deepEqual(first.record.created.map((spec) => spec.labels), [{ "agentrun.run": "run-1", "agentrun.epoch": "1", "agentrun.server": SERVER, "agentrun.run.start": String(STARTED) }]);
   await made.release();
   const later = await claim({ kind: "desktop", provider: "e2b" }, { keys: { E2B_API_KEY: "e2b-key" }, groups: ["screen", "input.pointer"], epoch: 2 });
   const remade = await later.run();
-  assert.deepEqual(later.record.listed, [{ "agentrun.server": SERVER, "agentrun.run": "run-1" }], "the run's computers listed once, by its label and this server's, before the create");
+  assert.deepEqual(later.record.listed, [{ "agentrun.server": SERVER, "agentrun.run.start": String(STARTED), "agentrun.run": "run-1" }], "the run's computers listed once, by its label, this server's and its start, before the create");
   await remade.release();
 });
 

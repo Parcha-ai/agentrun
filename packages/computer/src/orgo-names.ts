@@ -3,7 +3,7 @@
 // epoch and the janitor's deadline; the labels a spec may give; Orgo's record of a computer; and the labels file each
 // keeps in the computer, the truth attach reads.
 import { COMPUTER_LABEL } from "./drift.js";
-import { EPOCH_LABEL, IDLE_TTL_LABEL, OWNER_LABEL, OWNER_SERVER_LABEL, ownerLabels, ownerOf, RUN_HASH_LABEL, RUN_LABEL, runHash, runHashOf, SERVER_LABEL } from "./labels.js";
+import { EPOCH_LABEL, IDLE_TTL_LABEL, OWNER_LABEL, OWNER_SERVER_LABEL, ownerLabels, ownerOf, RUN_HASH_LABEL, RUN_LABEL, RUN_START_LABEL, runHash, runHashOf, SERVER_LABEL } from "./labels.js";
 import type { ComputerClaim, ComputerOwner, ComputerRef, ComputerResources } from "./provider.js";
 import { failFor, ok, type Result, vendorFail } from "./result.js";
 
@@ -85,8 +85,20 @@ async function ledgerCall<T>(what: "read" | "written", call: () => T | Promise<T
 	}
 }
 
-/** The run and epoch these labels say, in words, for a claim that lost its computer to another. */
-export const holderOf = (labels: Record<string, string>) => `run ${JSON.stringify(labels[RUN_LABEL] ?? "")} at epoch ${labels[EPOCH_LABEL] ?? "none"}`;
+/** The run and epoch these labels say (and the run's start, where they carry one), in words, for a claim that lost its
+ *  computer to another. */
+export const holderOf = (labels: Record<string, string>) =>
+	`run ${JSON.stringify(labels[RUN_LABEL] ?? "")}${labels[RUN_START_LABEL] === undefined ? "" : ` started at ${labels[RUN_START_LABEL]}`} at epoch ${labels[EPOCH_LABEL] ?? "none"}`;
+
+/** The labels a computer taken under `claim` carries for it: its run, its epoch, and its run's start where it has one. */
+export const claimLabelsOf = (claim: ComputerClaim): Record<string, string> => ({
+	[RUN_LABEL]: claim.run,
+	[EPOCH_LABEL]: String(claim.epoch),
+	...(claim.start === undefined ? {} : { [RUN_START_LABEL]: String(claim.start) }),
+});
+
+/** Whether labels carry `claim`'s run's start: the same one, or none where the claim has none. */
+const sameStart = (labels: Record<string, string>, claim: ComputerClaim) => labels[RUN_START_LABEL] === (claim.start === undefined ? undefined : String(claim.start));
 
 /** How long a busy marker keeps every other attach and detach off the computer: the most one step of an attach or detach
  *  (a resume, a suspend, a stop, a daemon's replacement) is waited on, since each step renews it. A marker older is an
@@ -111,11 +123,12 @@ export interface EntryLease {
 /**
  * An agent's computer's ledger entry taken, before anything is done to the computer, for an attach (under `claim`, held
  * to it, claimProblem) or a detach (no claim): read, refused while another holds it busy, then swapped to carry a busy
- * marker saying `doing` (and the claim's run and epoch) only while it is still the entry read. Two claims of one run that
- * read the same entry never both write it: the one whose swap finds it changed reads it again and is held to the claim
- * again, so a lower epoch never writes over a higher one and is refused (fenced). When it was detached is kept until the
- * holder settles it (settleEntry), so an attach that fails leaves it detached. `only`: the entry is taken only while it
- * carries exactly the claim's run and epoch (a delete under a claim, which never takes a computer another claim has).
+ * marker saying `doing` (and the claim's run, epoch and start, claimLabelsOf: an earlier holder's start goes) only while
+ * it is still the entry read. Two claims of one run that read the same entry never both write it: the one whose swap
+ * finds it changed reads it again and is held to the claim again, so a lower epoch never writes over a higher one and is
+ * refused (fenced). When it was detached is kept until the holder settles it (settleEntry), so an attach that fails
+ * leaves it detached. `only`: the entry is taken only while it carries exactly the claim's run, epoch and start (a delete
+ * under a claim, which never takes a computer another claim has).
  */
 export async function takeEntry(ledger: OrgoLedger, ref: ComputerRef, ownerHash: string, claim: ComputerClaim | undefined, doing: string, { only = false } = {}): Promise<Result<EntryLease>> {
 	for (let tries = 1; ; tries++) {
@@ -130,9 +143,10 @@ export async function takeEntry(ledger: OrgoLedger, ref: ComputerRef, ownerHash:
 		}
 		// A busy marker older than BUSY_MS is an attach or detach that died: this one takes the entry over.
 		const { busy: _stale, ...unmarked } = entry;
+		const { [RUN_START_LABEL]: _earlier, ...held } = entry.labels;
 		const taken: OrgoLedgerEntry = {
 			...unmarked,
-			...(claim === undefined ? {} : { labels: { ...entry.labels, [RUN_LABEL]: claim.run, [EPOCH_LABEL]: String(claim.epoch) } }),
+			...(claim === undefined ? {} : { labels: { ...held, ...claimLabelsOf(claim) } }),
 			busy: { since: new Date().toISOString(), doing },
 		};
 		const swapped = await ledgerCall("written", () => ledger.swap(entry, taken));
@@ -142,11 +156,12 @@ export async function takeEntry(ledger: OrgoLedger, ref: ComputerRef, ownerHash:
 	}
 }
 
-/** Why an entry that does not carry exactly `claim`'s run and epoch is not that claim's to delete, in words; else undefined. */
+/** Why an entry that does not carry exactly `claim`'s run, epoch and start is not that claim's to delete, in words; else
+ *  undefined. */
 const notClaims = (name: string, entry: OrgoLedgerEntry, claim: ComputerClaim) =>
-	entry.labels[RUN_LABEL] === claim.run && entry.labels[EPOCH_LABEL] === String(claim.epoch)
+	entry.labels[RUN_LABEL] === claim.run && entry.labels[EPOCH_LABEL] === String(claim.epoch) && sameStart(entry.labels, claim)
 		? undefined
-		: `fenced: ${name} carries ${holderOf(entry.labels)}, not this claim's (${holderOf({ [RUN_LABEL]: claim.run, [EPOCH_LABEL]: String(claim.epoch) })}): another claim has it, so it is left as it is`;
+		: `fenced: ${name} carries ${holderOf(entry.labels)}, not this claim's (${holderOf(claimLabelsOf(claim))}): another claim has it, so it is left as it is`;
 
 /** Why a holder's swap found its entry changed, in words: it has lost the computer, which it leaves as it is. */
 const lostLease = (ref: ComputerRef, lease: EntryLease) =>
@@ -232,14 +247,15 @@ export const lostEntry = (name: string) =>
 
 /**
  * Why a run cannot take this computer under claim, in words, or undefined when it can: a run's computer (no owner) is
- * its run's, never claimed; a claim of the same run below the epoch the computer carries is fenced. Nothing changes.
+ * its run's, never claimed; a claim of the same run and start below the epoch the computer carries is fenced. A claim of
+ * another start (a run id freed and made again) is another run's, held to no earlier start's epoch. Nothing changes.
  */
-export function claimProblem(name: string, ownerHash: string | undefined, entry: OrgoLedgerEntry | undefined, claim: { run: string; epoch: number }): string | undefined {
+export function claimProblem(name: string, ownerHash: string | undefined, entry: OrgoLedgerEntry | undefined, claim: ComputerClaim): string | undefined {
 	if (ownerHash === undefined) return `${name} is a run's computer, which belongs to its run: no other run takes it under a claim`;
 	const carried = entry?.labels ?? {};
 	const epoch = Number(carried[EPOCH_LABEL]);
-	if (carried[RUN_LABEL] === claim.run && Number.isSafeInteger(epoch) && claim.epoch < epoch) {
-		return `fenced: ${name} is held by run ${JSON.stringify(claim.run)} at epoch ${epoch}, above this claim's ${claim.epoch}; nothing changed`;
+	if (carried[RUN_LABEL] === claim.run && sameStart(carried, claim) && Number.isSafeInteger(epoch) && claim.epoch < epoch) {
+		return `fenced: ${name} is held by ${holderOf(carried)}, above this claim's ${claim.epoch}; nothing changed`;
 	}
 	return undefined;
 }
@@ -306,16 +322,16 @@ export function orgoSize(answer: Pick<OrgoComputer, "ram" | "cpu"> | undefined, 
 
 export const show = (value: unknown) => (value === undefined ? "nothing" : JSON.stringify(value));
 
-/** The run hash a name of a computer with these labels carries (runHashOf: its run's, with its server's when it carries
- *  one), or "" for labels with no run. */
+/** The run hash a name of a computer with these labels carries (runHashOf: its run's, with its server's and its run's
+ *  start when it carries them), or "" for labels with no run. */
 export function runPartOf(labels: Record<string, string>): string {
 	const run = labels[RUN_LABEL];
-	return typeof run === "string" && run !== "" ? runHashOf(run, labels[SERVER_LABEL]) : "";
+	return typeof run === "string" && run !== "" ? runHashOf(run, labels[SERVER_LABEL], labels[RUN_START_LABEL]) : "";
 }
 
 /**
- * The name of a computer with these labels: computer-<hex>, then -r<the run label's hash, with the server label's>
- * (runPartOf) and -e<the epoch label> when the labels carry a run and an epoch that is one, then -d<the deadline> when
+ * The name of a computer with these labels: computer-<hex>, then -r<the run label's hash, with the server and start
+ * labels'> (runPartOf) and -e<the epoch label> when the labels carry a run and an epoch that is one, then -d<the deadline> when
  * given: whole seconds since the epoch, rounded up (never before init's own), in base 36, the janitor's deadline. Only
  * those: a name is no place for a label's value. Everything but the deadline is the name's stable part, which a rename on
  * extend keeps. An agent's own computer (owner) is computer-<hex>-o<the owner label's hash> alone, with no deadline for
@@ -332,23 +348,28 @@ export function orgoName(labels: Record<string, string>, hex: string, deadline?:
 
 /**
  * What a run's computer's name proves of a listing's filter, with nothing run inside it: undefined when it can't carry
- * the filter (another run, or the run of another server or of none, by the hash; another epoch); else the labels it is
- * listed with from its name (the run and the server asked, which the hash proves, or the hash itself with no run asked;
- * its epoch), and the filter's keys its name doesn't prove, which only its labels file can (a running computer's).
+ * the filter (another run, or the run of another server or start or of none, by the hash; another epoch); else the
+ * labels it is listed with from its name (the run, the server and the start asked, which the hash proves, or the hash
+ * itself with no run asked; its epoch), and the filter's keys its name doesn't prove, which only its labels file can (a
+ * running computer's). The hash is of the run with exactly the server and start asked, so a listing that asks fewer of
+ * them than a computer carries leaves it out: serve asks all three.
  */
 export function runListing(parts: { run?: string; epoch?: string }, filter: Record<string, string>): { labels: Record<string, string>; unproved: string[] } | undefined {
 	const run = filter[RUN_LABEL];
 	const server = filter[SERVER_LABEL];
-	if (run !== undefined && parts.run !== runHashOf(run, server)) return undefined;
+	// A start is in the hash only beside a server (runHashOf).
+	const start = server === undefined ? undefined : filter[RUN_START_LABEL];
+	if (run !== undefined && parts.run !== runHashOf(run, server, start)) return undefined;
 	if (filter[EPOCH_LABEL] !== undefined && parts.epoch !== filter[EPOCH_LABEL]) return undefined;
+	const proved = run === undefined ? [] : [SERVER_LABEL, ...(start === undefined ? [] : [RUN_START_LABEL])];
 	return {
 		labels: {
 			// The name keeps the run's hash, not the run: listed with no run to match, the hash is given, so a caller (serve's
 			// janitor) can still tell whose run a computer is.
-			...(run !== undefined ? { [RUN_LABEL]: run, ...(server === undefined ? {} : { [SERVER_LABEL]: server }) } : parts.run !== undefined ? { [RUN_HASH_LABEL]: parts.run } : {}),
+			...(run !== undefined ? { [RUN_LABEL]: run, ...(server === undefined ? {} : { [SERVER_LABEL]: server }), ...(start === undefined ? {} : { [RUN_START_LABEL]: start }) } : parts.run !== undefined ? { [RUN_HASH_LABEL]: parts.run } : {}),
 			...(parts.epoch !== undefined ? { [EPOCH_LABEL]: parts.epoch } : {}),
 		},
-		unproved: Object.keys(filter).filter((key) => key !== RUN_LABEL && key !== EPOCH_LABEL && !(key === SERVER_LABEL && run !== undefined)),
+		unproved: Object.keys(filter).filter((key) => key !== RUN_LABEL && key !== EPOCH_LABEL && !proved.includes(key)),
 	};
 }
 

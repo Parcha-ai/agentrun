@@ -6,13 +6,14 @@
 //
 // Which computers it may end:
 // - a provider's whose keys this server has (saved, or in its environment); Docker takes none, so it is always asked;
-// - one whose agentrun.server label is this server's id and whose agentrun.run label names a run in this server's store
-//   (or, where the provider keeps only a hash, agentrun.run.hash is the hash of one of them with this server's id,
-//   runHashOf): a vendor account or a Docker host shared with another server lists that server's computers too, of runs
-//   whose ids may be this store's, and they are left to it; so is one with no server label (made before computers
-//   carried one). The one exception, so that none is left with no janitor at all: a run's computer, of whichever server
-//   or none, whose deadline is readable and has passed, is ended (no run uses it any more: its own server's janitor
-//   would end it the same);
+// - one whose agentrun.server label is this server's id and whose agentrun.run and agentrun.run.start labels name a run
+//   in this server's store and its start (or, where the provider keeps only a hash, agentrun.run.hash is the hash of one
+//   of them with this server's id and its start, runHashOf): a vendor account or a Docker host shared with another
+//   server lists that server's computers too, of runs whose ids may be this store's, and they are left to it; so is one
+//   with no server or start label (made before computers carried them), and one of an earlier run this store removed
+//   and made again under its id (another start), whose claims never hold it. The one exception, so that none is left
+//   with no janitor at all: a run's computer, of whichever server or none, whose deadline is readable and has passed, is
+//   ended (no run uses it any more: its own server's janitor would end it the same);
 // - never one a claim holds, at the computer's own epoch: whether a claim holds the run now is the store's to say
 //   (runs.heldAt), by its own clock, never this process's. A claim that ran out holds nothing, so a run a crashed runner
 //   left parked under its name still has its computer swept at the deadline;
@@ -45,7 +46,7 @@
 // id, never by its run: it goes only when its agent no longer wants it (ownerGoneOf: gone, archived, or no longer
 // persistent on that provider), never by a deadline. Without the store's settings and agents, none is this server's.
 // Without the store's settings this server has no id, so no run's computer is this server's either: only the exception's.
-import { type ComputerInfo, type ComputerProvider, epochOf, fail, ok, ownerOf, RUN_HASH_LABEL, RUN_LABEL, type Result, runHashOf, SERVER_LABEL, sweep, type Swept } from "@parcha/agentrun-computer";
+import { type ComputerInfo, type ComputerProvider, epochOf, fail, ok, ownerOf, RUN_HASH_LABEL, RUN_LABEL, RUN_START_LABEL, type Result, runHashOf, SERVER_LABEL, sweep, type Swept } from "@parcha/agentrun-computer";
 import { loadArchilSettings } from "../archil-settings.js";
 import { KEY_TABLE, type KeyTable, type ProviderSettings, providerOptions } from "../computer-keys.js";
 import { FAUX_ENV } from "../model.js";
@@ -110,27 +111,43 @@ export interface JanitorDeps {
 /** One provider's sweep: what it ended, or why it could not sweep, in words. */
 export type ProviderSweep = { readonly provider: string; readonly swept: Result<Swept> };
 
-/** This store's runs by their hash with this server's id (runHashOf), read once per sweep and only when a provider lists
- *  a hash. */
-type RunsByHash = () => Promise<ReadonlyMap<string, string>>;
+/** This store's runs (each its id and start) by their hash with this server's id and the run's start (runHashOf), read
+ *  once per sweep and only when a provider lists a hash. */
+type RunsByHash = () => Promise<ReadonlyMap<string, { readonly id: string; readonly startedAt: number }>>;
 const runsByHash = (store: JanitorDeps["store"], serverId: string): RunsByHash => {
-  let read: Promise<ReadonlyMap<string, string>> | undefined;
-  return () => (read ??= store.runs.list({}).then((rows) => new Map(rows.map((row) => [runHashOf(row.id, serverId), row.id]))));
+  let read: ReturnType<RunsByHash> | undefined;
+  return () => (read ??= store.runs.list({}).then((rows) => new Map(rows.map((row) => [runHashOf(row.id, serverId, String(row.startedAt)), { id: row.id, startedAt: row.startedAt }]))));
 };
 
-/** The run of this server's a computer's labels name: by its run label beside this server's label (SERVER_LABEL), or by
- *  its hash with this server's id (runsByHash); undefined for another server's, one with no server label, or no server
- *  id here (`ours` undefined: a store with no settings). Whether the run is in this store is the caller's to read. */
-async function runOf(labels: ComputerInfo["labels"], ours: { readonly serverId: string; readonly byHash: RunsByHash } | undefined): Promise<string | undefined> {
+type RunRow = NonNullable<Awaited<ReturnType<JanitorDeps["store"]["runs"]["get"]>>>;
+
+/** The run of this server's a computer's labels name, as the store reads it now: by its run label beside this server's
+ *  label (SERVER_LABEL) and the run's start (RUN_START_LABEL, its row's startedAt), or by its hash with both
+ *  (runsByHash); undefined for another server's, one with no server label, no server id here (`ours` undefined: a
+ *  store with no settings), and a run gone from this store or made again under its id since: a computer of a run of
+ *  another start is an earlier run's, which this store no longer has. */
+async function runOf(store: JanitorDeps["store"], labels: ComputerInfo["labels"], ours: { readonly serverId: string; readonly byHash: RunsByHash } | undefined): Promise<RunRow | undefined> {
   if (ours === undefined) return undefined;
   const named = labels[RUN_LABEL];
   const hash = labels[RUN_HASH_LABEL];
-  if (typeof named === "string" && named !== "") return labels[SERVER_LABEL] === ours.serverId ? named : undefined;
-  return typeof hash === "string" && hash !== "" ? (await ours.byHash()).get(hash) : undefined;
+  let id: string | undefined;
+  let start: string | undefined;
+  if (typeof named === "string" && named !== "") {
+    if (labels[SERVER_LABEL] !== ours.serverId) return undefined;
+    id = named;
+    start = labels[RUN_START_LABEL];
+  } else if (typeof hash === "string" && hash !== "") {
+    const found = (await ours.byHash()).get(hash);
+    id = found?.id;
+    start = found === undefined ? undefined : String(found.startedAt);
+  }
+  if (id === undefined || start === undefined) return undefined;
+  const run = await store.runs.get(id);
+  return run !== undefined && String(run.startedAt) === start ? run : undefined;
 }
 
 /** This server's own (its id and its runs by hash), or undefined where it has no id (no settings). */
-type Ours = Parameters<typeof runOf>[1];
+type Ours = Parameters<typeof runOf>[2];
 
 /** Whether a listed computer is a run's computer (its run label, or its hash), whose deadline is readable and passed by
  *  `at`: the one rule a run's computer of another server (or of no server label) is ended by. A computer of no run is
@@ -155,9 +172,9 @@ async function sweepable(store: JanitorDeps["store"], info: ComputerInfo, ours: 
   const label = ownerOf(labels);
   const owner = info.owner ?? (label.ok ? label.value : undefined);
   if (info.owned === true || owner !== undefined || !label.ok) return serverId !== undefined && owner?.server === serverId;
-  const runId = await runOf(labels, ours);
-  const run = runId === undefined ? undefined : await store.runs.get(runId);
-  // Not a run of this server's here: another server's computer, or one with no server label, or of a run gone since.
+  const run = await runOf(store, labels, ours);
+  // Not a run of this server's here: another server's computer, or one with no server label, or of a run gone since
+  // (made again under its id or not).
   if (!run) return pastDeadline(info, at);
   const held = await store.runs.heldAt(run.id);
   // A claim holds its own epoch's computer; one of an older epoch is a lost claim's (releaseOlder's too).
@@ -187,9 +204,9 @@ type LeftoverContext = Parameters<NonNullable<ComputerProvider["sweepLeftovers"]
 async function leftoverMine(store: JanitorDeps["store"], labels: Record<string, string>, ours: Ours, serverId: string | undefined): Promise<boolean> {
   const label = ownerOf(labels);
   if (!label.ok || label.value !== undefined) return label.ok && serverId !== undefined && label.value?.server === serverId;
-  const runId = await runOf(labels, ours);
-  if (runId === undefined || (await store.runs.get(runId)) === undefined) return false;
-  return (await store.runs.heldAt(runId)) === undefined;
+  const run = await runOf(store, labels, ours);
+  if (run === undefined) return false;
+  return (await store.runs.heldAt(run.id)) === undefined;
 }
 
 /** `provider` as the sweep sees it: its list cut to this server's computers that no claim holds (and any run's computer
@@ -256,7 +273,7 @@ function thisServers(provider: ComputerProvider, store: JanitorDeps["store"], ou
         const mine = await sweepable(store, info, ours, serverId, at);
         if (!mine) continue;
         // Its run's kept row, read before any delete: whether it keeps this machine (a run of this server's alone).
-        const runId = keeps ? await runOf(info.labels, ours) : undefined;
+        const runId = keeps ? (await runOf(store, info.labels, ours))?.id : undefined;
         if (keeps && runId !== undefined) {
           try {
             const row = await readKept(keeps.settings, runId);

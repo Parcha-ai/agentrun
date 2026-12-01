@@ -607,6 +607,26 @@ test("two servers' sandboxes of one run id in one workspace: each server's relea
 	assert.equal(render.sandboxes.get(theirs).record.status, "running", "another server's sandbox of the same run id is left as it is");
 });
 
+test("a run made again under a freed id: its releaseOlder, listing by the run, its server and its start, reads each sandbox's labels file and leaves the earlier run's at a later epoch (10), unfenced", async () => {
+	const render = fakeRender();
+	const maker = provider(render).host;
+	const SERVER = "0123456789ab";
+	const [EARLIER, LATER] = ["1764547200000", "1764547260000"];
+	/** computer-<n> of run-1 at `epoch`, as the claim of the run made at `start` makes it (serve labels it with both). */
+	const ofStart = (n, start, epoch) => {
+		const request = runRequest(n, "run-1", epoch);
+		return { ...request, labels: { ...request.labels, "agentrun.server": SERVER, "agentrun.run.start": start } };
+	};
+	const { id: old } = await maker.create(ofStart(1, EARLIER, 10), CTX);
+	const { id: one } = await maker.create(ofStart(2, LATER, 1), CTX);
+	const { id: two } = await maker.create(ofStart(3, LATER, 2), CTX);
+	// A restarted server's claim of the run made again, at epoch 2: no process memory, so each start is its file's.
+	const released = await releaseOlder(provider(restarted(render), DIALED), "run-1", 2, { labels: { "agentrun.server": SERVER, "agentrun.run.start": LATER } });
+	assert.equal(released.ok, true, released.ok ? "" : released.error.message);
+	assert.deepEqual([released.value.released.map(({ name }) => name), released.value.kept.map(({ name }) => name)], [["computer-000000000002"], ["computer-000000000003"]]);
+	assert.deepEqual([old, one, two].map((id) => render.sandboxes.get(id).record.status), ["running", "terminated", "running"], "the earlier run's sandbox is left for its lifetime");
+});
+
 test("prepareImage shares an import only between providers of one key: a wrong key's refusal is its own", async () => {
 	const render = fakeRender();
 	const [wrong, right] = await Promise.all([provider(render, { apiKey: "not-a-secret" }).prepareImage(), provider(render).prepareImage()]);

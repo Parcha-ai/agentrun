@@ -21,6 +21,9 @@ import {
 	ownerOf,
 	ownerProblem,
 	RUN_LABEL,
+	RUN_START_LABEL,
+	runHash,
+	runHashOf,
 	runLabels,
 	runLifetimeMs,
 	runProblem,
@@ -51,6 +54,26 @@ test("runLabels refuses a run that is not a run id, or an epoch that is not one,
 	for (const epoch of [-1, 1.5, Number.NaN, Number.MAX_SAFE_INTEGER + 1, "1", undefined]) {
 		assert.throws(() => runLabels("r", epoch), /epoch must be a whole number from 0 to 9007199254740991/, String(epoch));
 	}
+});
+
+test("runLabels(run, epoch, server, start) adds the server's id and the run's start, in decimal; a start with no server, or one that is not a start, throws in words", () => {
+	assert.equal(RUN_START_LABEL, "agentrun.run.start");
+	assert.match(RUN_START_LABEL, /^[a-z.]+$/, "letters and dots alone, as Browserbase's label keys take");
+	assert.deepEqual(runLabels("run-1", 3, "0123456789ab", 1_764_547_200_000), { "agentrun.run": "run-1", "agentrun.epoch": "3", "agentrun.server": "0123456789ab", "agentrun.run.start": "1764547200000" });
+	assert.deepEqual(runLabels("run-1", 3, "0123456789ab", 0)[RUN_START_LABEL], "0");
+	assert.throws(() => runLabels("run-1", 3, undefined, 1_764_547_200_000), /give the server too/);
+	for (const start of [-1, 1.5, Number.NaN, Number.MAX_SAFE_INTEGER + 1, "1764547200000", null]) {
+		assert.throws(() => runLabels("run-1", 3, "0123456789ab", start), /a run's start must be a whole number of milliseconds/, String(start));
+	}
+});
+
+test("runHashOf(run, server, start): one run id made twice on one server, or on two servers, has a hash for each; a start with no server is no part of it", () => {
+	const [server, earlier, later] = ["0123456789ab", "1764547200000", "1764547260000"];
+	const hashes = [runHashOf("run-1"), runHashOf("run-1", server), runHashOf("run-1", server, earlier), runHashOf("run-1", server, later), runHashOf("run-1", "ba9876543210", earlier)];
+	assert.equal(new Set(hashes).size, hashes.length, hashes.join(", "));
+	for (const hash of hashes) assert.match(hash, /^[a-z2-7]{16}$/);
+	assert.equal(runHashOf("run-1", undefined, earlier), runHashOf("run-1"));
+	assert.equal(runHashOf("run-1", server, earlier), runHash(`${server}\0${earlier}\0run-1`));
 });
 
 test("runProblem and epochProblem name what is wrong, or give undefined", () => {

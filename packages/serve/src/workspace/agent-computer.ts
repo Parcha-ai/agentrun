@@ -107,9 +107,9 @@ export function liveHolderOf(store: { readonly runs?: Pick<Store["runs"], "get">
   return async (holder) => !holder.startsWith(DELETER) && (!runs || LIVE_RUN.has((await runs.get(holder))?.state ?? ""));
 }
 
-/** The hold row: its holder, the claim's epoch (a run's), this take of it (`id`, so no two takes are one row), when it
- *  took it, and while it is letting go, until when it keeps others off. */
-type HoldRow = { readonly v: 1; readonly run: string; readonly epoch?: number; readonly id: string; readonly at: string; readonly until?: string };
+/** The hold row: its holder, the claim's epoch and its run's start (a run's), this take of it (`id`, so no two takes are
+ *  one row), when it took it, and while it is letting go, until when it keeps others off. */
+type HoldRow = { readonly v: 1; readonly run: string; readonly epoch?: number; readonly started?: number; readonly id: string; readonly at: string; readonly until?: string };
 
 /** Why a run cannot have the agent's computer: another run, still going, holds it, a holder is letting it go, or a later
  *  claim of the same run holds it. Serve's own words (provider-error-words.ts), which name the run and the fix. */
@@ -143,8 +143,10 @@ export interface AgentComputerHold {
  * that claim at once never both make one. The hold is one settings row per agent naming its holder and the claim's
  * epoch, taken with the store's putIfAbsent (of two writers the first wins). A hold of another run still going
  * (`isLive`), or any hold letting go (until its time: its holder is detaching or deleting the computer), refuses this
- * one in words naming it. A hold of `run`'s own at a higher epoch refuses this claim (fenced); one at this epoch or
- * below (a claim this one resumes) is taken over, as is a hold of a run that ended: with the store's replaceIf on the
+ * one in words naming it. A hold of `run`'s own (of its start, `started`) at a higher epoch refuses this claim (fenced);
+ * one at this epoch or below (a claim this one resumes) is taken over, as is a hold of a run that ended, and a hold of
+ * `run`'s id under another start, which was a run removed before this one was made under its id, at any epoch: with the
+ * store's replaceIf on the
  * row as read, so of two that find the same holder only one replaces it, and one that finds the row changed (taken, or
  * let go) reads it again. Each take is its own row, so a hold taken over is no longer the old take's: its cleanup
  * (releasing, letGo) finds the row changed and does nothing. `until`: a hold that keeps others off until then from
@@ -155,13 +157,14 @@ export async function holdAgentComputer(
   agentId: string,
   run: string,
   isLive: (holder: string) => Promise<boolean>,
-  { epoch, until }: { readonly epoch?: number; readonly until?: number } = {},
+  { epoch, started, until }: { readonly epoch?: number; readonly started?: number; readonly until?: number } = {},
 ): Promise<AgentComputerHold> {
   const key = holdKey(agentId);
   let mine: HoldRow = {
     v: 1,
     run,
     ...(epoch === undefined ? {} : { epoch }),
+    ...(started === undefined ? {} : { started }),
     id: randomBytes(6).toString("hex"),
     at: new Date().toISOString(),
     ...(until === undefined ? {} : { until: new Date(until).toISOString() }),
@@ -187,11 +190,13 @@ export async function holdAgentComputer(
       mine = held as HoldRow;
       return hold;
     }
-    if (holder === run && epoch !== undefined && typeof held?.epoch === "number" && held.epoch > epoch) throw fencedBy(run, held.epoch, epoch);
+    // This run's own hold, of its start: a hold of its id under another start was an earlier run's, removed since.
+    const own = holder === run && held?.started === started;
+    if (own && epoch !== undefined && typeof held?.epoch === "number" && held.epoch > epoch) throw fencedBy(run, held.epoch, epoch);
     if (holder !== undefined && typeof held?.until === "string" && Date.parse(held.until) > Date.now()) throw lettingGo(holder);
     if (holder !== undefined && holder !== run && (await isLive(holder))) throw heldBy(holder);
-    // An ended run's hold, an earlier claim's of this run (or a row that names none): replaced only while it is still the
-    // row read.
+    // An ended run's hold (a removed run's of this id too), an earlier claim's of this run (or a row that names none):
+    // replaced only while it is still the row read.
     if (await store.settings.replaceIf(key, held ?? null, mine)) return hold;
   }
   throw ownWords("this agent's own computer changed hands three times while this run claimed it: start this run again");

@@ -135,9 +135,9 @@ async function fullArchilPath(t, provider, keyed = PROVIDER_KEYS[provider], name
   const spec = record.created[0];
   // The mount's exact shape (the computer package's archil mount, #1994): the per-run minted token goes only here.
   assert.deepEqual(spec.mount, { kind: "archil", disk: SETTINGS.diskId, region: SETTINGS.region, folder: "agents/a/runs/run-1/work", token: "fake-minted-token-1" });
-  // The labels are the run's, the claim epoch's and the server's (runLabels), and never agentrun.mount, which the provider
+  // The labels are the run's, the claim epoch's, the server's and the run's start (runLabels), and never agentrun.mount, which the provider
   // writes itself.
-  assert.deepEqual(spec.labels, { "agentrun.run": "run-1", "agentrun.epoch": "3", "agentrun.server": server });
+  assert.deepEqual(spec.labels, { "agentrun.run": "run-1", "agentrun.epoch": "3", "agentrun.server": server, "agentrun.run.start": "1764547200000" });
   assert.ok(!Object.hasOwn(spec.labels, "agentrun.mount"), "agentrun.mount is the provider's own label");
   assert.equal(spec.env, undefined, "the box is given no environment of ours");
   // Modal and E2B start from the image their prepareImage() answers; Daytona from the one the server names (spec()).
