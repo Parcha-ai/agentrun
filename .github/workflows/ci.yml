@@ -716,7 +716,7 @@ jobs:
         working-directory: packages/serve
         env:
           AGENTRUN_TELEMETRY: '0'
-        run: node scripts/capabilities-diff.mjs --a-env test/capabilities-diff/a.names --b-env test/capabilities-diff/b.names
+        run: node scripts/capabilities-diff.mjs --a-env test/capabilities-diff/a-names.txt --b-env test/capabilities-diff/b-names.txt
 
   macos-local-run:
     # The server on macOS: a run's folder swapped for a link reaches no host file. The binary job builds and runs the Bun binary on a Mac too.

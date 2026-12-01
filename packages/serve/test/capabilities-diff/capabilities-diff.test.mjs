@@ -13,8 +13,8 @@ import { fileURLToPath } from "node:url";
 import { DEFAULT_ALLOW, parseAllow, parseNames, project, startServer } from "../../scripts/capabilities-diff.mjs";
 
 const SCRIPT = fileURLToPath(new URL("../../scripts/capabilities-diff.mjs", import.meta.url));
-const A_NAMES = fileURLToPath(new URL("./a.names", import.meta.url));
-const B_NAMES = fileURLToPath(new URL("./b.names", import.meta.url));
+const A_NAMES = fileURLToPath(new URL("./a-names.txt", import.meta.url));
+const B_NAMES = fileURLToPath(new URL("./b-names.txt", import.meta.url));
 const JEV_LINE = "decisions.jev.available: a=false b=true";
 
 /** The script's CLI with `args`: its exit code and its stdout and stderr lines. */
@@ -41,7 +41,7 @@ const allowFile = async (name, entries) => {
 before(async () => {
   dir = await mkdtemp(join(process.env.TMPDIR ?? tmpdir(), "capabilities-diff-test-"));
   const base = parseNames(await readFile(A_NAMES, "utf8"));
-  const typesafe = join(dir, "typesafe.names");
+  const typesafe = join(dir, "typesafe-names.txt");
   await writeFile(typesafe, [...base, "TYPESAFE_API_KEY"].join("\n"));
   const empty = await allowFile("empty", []);
   // The names-file mode end to end, beside the servers this file reuses for the rest.

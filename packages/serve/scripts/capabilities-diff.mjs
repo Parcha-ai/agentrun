@@ -10,7 +10,7 @@
 //
 // From two lists of environment variable names, each side a server this script starts on loopback:
 //
-//   node packages/serve/scripts/capabilities-diff.mjs --a-env a.names --b-env b.names
+//   node packages/serve/scripts/capabilities-diff.mjs --a-env a-names.txt --b-env b-names.txt
 //
 // A names file holds one variable name a line (# starts a comment). Each name is set to a placeholder,
 // `not-a-secret-<NAME>`, and nothing else of this shell's environment reaches the server, so no real key does. A line
