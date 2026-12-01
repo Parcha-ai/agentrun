@@ -32,6 +32,9 @@ async function dockerSandbox(t, env = {}, waits = []) {
     agents: { revision: async () => undefined },
     sealedKeys: { get: async () => undefined, put: async () => {}, remove: async () => {}, all: async () => [] },
     computerLedger: { put: async () => {}, get: async () => undefined, list: async () => [], remove: async () => {} },
+    // This server's id (serverIdOf), and the run's row and launch, which a claim reads whose run it is from.
+    settings: { get: async () => undefined, putIfAbsent: async () => ({ v: 1, id: "0123456789ab" }), all: async () => [] },
+    runs: { get: async (id) => ({ id, startedAt: 1_764_547_200_000 }), launch: async (runId) => ({ runId, body: { input: { content: "Go." }, title: "t" }, sealed: null, createdAt: 0 }) },
   };
   const sealKey = randomBytes(32);
   // The production builder, told only where the fake's daemon file and cache are; docker is the one first on PATH.

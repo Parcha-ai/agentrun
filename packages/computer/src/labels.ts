@@ -3,6 +3,10 @@
 // (releaseOlder, in janitor.ts). Both names live here alone, with the run label's hash: a provider whose computers keep
 // only that (Orgo's names) lists it under RUN_HASH_LABEL, so a caller can still tell whose run a computer is.
 //
+// A run id is a caller's, unique only within one server's store, so a computer of a server's run carries that server's
+// id too (agentrun.server): two servers on one vendor account can each have a run of the same id, and neither ever
+// takes, attaches or deletes the other's computer by it (serve lists and releases by the run and its server together).
+//
 // An agent's persistent computer carries its owner as more labels, set at create: agentrun.owner=agent:<id>, the
 // agent's server when the owner names one, and the owner's idle TTL when it set one. The run and epoch labels then name
 // the claim that holds it now.
@@ -17,9 +21,20 @@ export { epochProblem };
 export const RUN_LABEL = "agentrun.run";
 /** The claim epoch of the run's runner that made the computer, in decimal. */
 export const EPOCH_LABEL = "agentrun.epoch";
-/** The run label's hash (runHash), listed in place of RUN_LABEL by a provider that keeps only the hash and is listed
- *  with no run label to match. */
+/** The server whose run the computer works for (its id), beside RUN_LABEL: a run id names one run within one server. */
+export const SERVER_LABEL = "agentrun.server";
+/** The run label's hash (runHashOf: with the server label, where the computer carries one), listed in place of
+ *  RUN_LABEL by a provider that keeps only the hash and is listed with no run label to match. */
 export const RUN_HASH_LABEL = "agentrun.run.hash";
+
+/**
+ * The hash a provider that keeps only a hash (Orgo's names) keeps of a run's computer: of its run, and of its server's
+ * before it after a NUL (which neither may hold) when it carries one (SERVER_LABEL), so one run id on two servers has
+ * two hashes, and a computer of one server's run is never listed under the other's.
+ */
+export function runHashOf(run: string, server?: string): string {
+	return runHash(server === undefined ? run : `${server}\0${run}`);
+}
 
 /** The run label's hash, as a provider keeps it where the run itself doesn't fit (a computer's name): base32 of its
  *  sha256, lower case, 16 letters. */
@@ -110,13 +125,15 @@ export function runProblem(run: unknown): string | undefined {
 }
 
 /**
- * The labels of a computer of this run, made under this claim epoch: { "agentrun.run": run, "agentrun.epoch": "<epoch>" }.
- * A run or an epoch that is not one is a caller's mistake, so it throws, in words.
+ * The labels of a computer of this run, made under this claim epoch: { "agentrun.run": run, "agentrun.epoch": "<epoch>" },
+ * and { "agentrun.server": server } with a server, whose run it is (serve gives every computer of its runs one). A run,
+ * an epoch or a server that is not one (a server id is held to a run id's rule) is a caller's mistake, so it throws, in
+ * words.
  */
-export function runLabels(run: string, epoch: number): Record<string, string> {
-	const problem = runProblem(run) ?? epochProblem(epoch);
+export function runLabels(run: string, epoch: number, server?: string): Record<string, string> {
+	const problem = runProblem(run) ?? epochProblem(epoch) ?? (server === undefined || runProblem(server) === undefined ? undefined : "a server id must be a non-empty string with no NUL byte");
 	if (problem !== undefined) throw new TypeError(problem);
-	return { [RUN_LABEL]: run, [EPOCH_LABEL]: String(epoch) };
+	return { [RUN_LABEL]: run, [EPOCH_LABEL]: String(epoch), ...(server === undefined ? {} : { [SERVER_LABEL]: server }) };
 }
 
 /**

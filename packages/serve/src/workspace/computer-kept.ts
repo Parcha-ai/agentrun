@@ -134,6 +134,10 @@ export type Kept = {
    *  again (pinnedOf): both or neither. Absent: any runner takes it back. */
   readonly runner?: string;
   readonly incarnation?: string;
+  /** The start of the run that kept it (its row's started_at, computer-for-claim.ts ClaimIdentity): a claim takes it
+   *  back only for that run, never for a run made again under its id once that one was deleted. Absent (a row from
+   *  before runs' computers carried it): no claim takes it back; it ends at its time. */
+  readonly started?: number;
   /** The epoch of the claim taking it back (takeKept): that claim is reaching it, or could not write what came of that.
    *  No claim takes it, no park writes over it, and at its time it is ended as any row (endKept, sweepKept), so a
    *  take-back that never wrote its end (its process died, the store failed it) leaves the machine a row to end it. */
@@ -199,7 +203,7 @@ export type KeptSettings = Pick<Settings, "get" | "put" | "putIfAbsent" | "repla
 /** A row's value as a Kept, or undefined for anything else. */
 export function keptOf(value: unknown): Kept | undefined {
   if (!value || typeof value !== "object") return undefined;
-  const { provider, kind, id, name, epoch, until, folder, disk, runner, incarnation, taking, ending, ended } = value as Record<string, unknown>;
+  const { provider, kind, id, name, epoch, until, folder, disk, runner, incarnation, started, taking, ending, ended } = value as Record<string, unknown>;
   if (typeof provider !== "string" || (kind !== "desktop" && kind !== "phone" && kind !== "sandbox") || typeof id !== "string" || typeof name !== "string") return undefined;
   if (typeof epoch !== "number" || !Number.isSafeInteger(epoch) || typeof until !== "number" || !Number.isFinite(until)) return undefined;
   if (folder !== undefined && folder !== "bind" && folder !== "archil" && folder !== "sync") return undefined;
@@ -208,7 +212,9 @@ export function keptOf(value: unknown): Kept | undefined {
   if ((runner === undefined) !== (incarnation === undefined)) return undefined;
   if (runner !== undefined && (typeof runner !== "string" || typeof incarnation !== "string")) return undefined;
   if (taking !== undefined && (typeof taking !== "number" || !Number.isSafeInteger(taking))) return undefined;
-  const held = { ...(folder === undefined ? {} : { folder: folder as MountKind }), ...(typeof disk === "string" ? { disk } : {}), ...(typeof runner === "string" && typeof incarnation === "string" ? { runner, incarnation } : {}) };
+  if (started !== undefined && (typeof started !== "number" || !Number.isSafeInteger(started))) return undefined;
+  // In the order rowOf writes them: a row read back compares as the text written.
+  const held = { ...(typeof started === "number" ? { started } : {}), ...(folder === undefined ? {} : { folder: folder as MountKind }), ...(typeof disk === "string" ? { disk } : {}), ...(typeof runner === "string" && typeof incarnation === "string" ? { runner, incarnation } : {}) };
   if (ended === true) return { provider, kind, id, name, epoch, until, ...held, ended: true };
   if (ending === true) return { provider, kind, id, name, epoch, until, ...held, ending: true };
   return { provider, kind, id, name, epoch, until, ...held, ...(typeof taking === "number" ? { taking } : {}) };
@@ -218,6 +224,7 @@ export function keptOf(value: unknown): Kept | undefined {
  *  is no claim's take any more. */
 const rowOf = (kept: Kept, state?: "ending" | "ended"): Kept => ({
   provider: kept.provider, kind: kept.kind, id: kept.id, name: kept.name, epoch: kept.epoch, until: kept.until,
+  ...(kept.started === undefined ? {} : { started: kept.started }),
   ...(kept.folder === undefined ? {} : { folder: kept.folder }),
   ...(kept.disk === undefined ? {} : { disk: kept.disk }),
   ...(kept.runner === undefined || kept.incarnation === undefined ? {} : { runner: kept.runner, incarnation: kept.incarnation }),

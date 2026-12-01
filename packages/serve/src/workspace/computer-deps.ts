@@ -31,6 +31,7 @@ import { BOX_CPUS_ENV, BOX_MAX_TUNNELS_ENV, BOX_MEMORY_ENV, BOX_PIDS_ENV } from 
 import { readLaunchBody } from "../run-launch.js";
 import type { Store } from "../store/index.js";
 import { SERVER_NOTE_LABEL } from "@parcha/agentrun-kernel/kernel/cap";
+import { serverIdOf } from "./agent-computer.js";
 import type { PairedRelay } from "./attached-computers.js";
 import { type ClaimComputer, type ClaimLaunch, computerForClaim, type ComputerForClaimDeps, type ComputerRun, type ComputerSaid, type KeptKind, type OpenComputerView, type Reach, type Replaced } from "./computer-for-claim.js";
 import { computerHeldWords, computerLapsedWords, computerLostWords, computerRefusedWords, KEEP_WORDS } from "./computer-kept.js";
@@ -348,17 +349,21 @@ export const computerReachNote = ({ kind, reach }: { readonly kind: "sandbox" | 
   return `${SERVER_NOTE_LABEL}this ${kind} reaches only these hosts on the internet, on ports 80 and 443: ${reach.allow.join(", ")}. Anything else from it is refused. ${after}`;
 };
 
-/** The claim's computer as the runner's specs call it: what the run's launch lets the computer reach (its box_allow),
- *  read from the launch row when the store has one and the claim does not say, then computerForClaim. */
+/** The claim's computer as the runner's specs call it: whose run it is read from the store (this server's id, serverIdOf,
+ *  and the run row's start: ClaimIdentity), what the run's launch lets the computer reach (its box_allow) read from the
+ *  launch row when the claim does not say, then computerForClaim. A run whose row is gone has no computer. */
 export const claimComputer = async (
-  launch: ClaimLaunch,
-  store: Parameters<typeof computerForClaim>[1] & { readonly runs?: Pick<Store["runs"], "launch"> },
+  launch: Omit<ClaimLaunch, "server" | "startedAt">,
+  store: Parameters<typeof computerForClaim>[1] & { readonly settings: Store["settings"]; readonly runs: Pick<Store["runs"], "get" | "launch"> },
   deps: ComputerForClaimDeps,
 ): Promise<ClaimComputer> => {
-  if (launch.boxAllow !== undefined || !store.runs) return computerForClaim(launch, store, deps);
+  const row = await store.runs.get(launch.runId);
+  if (!row) throw new Error(`run ${launch.runId}: its row is gone from the store, so no computer is made for it`);
+  const identified: ClaimLaunch = { ...launch, server: await serverIdOf(store), startedAt: row.startedAt };
+  if (identified.boxAllow !== undefined) return computerForClaim(identified, store, deps);
   const body = readLaunchBody((await store.runs.launch(launch.runId)).body);
   const boxAllow = body?.boxAllow;
-  return computerForClaim(boxAllow === undefined ? launch : { ...launch, boxAllow, ...(body?.boxAllowSet ? { boxAllowSet: true as const } : {}) }, store, deps);
+  return computerForClaim(boxAllow === undefined ? identified : { ...identified, boxAllow, ...(body?.boxAllowSet ? { boxAllowSet: true as const } : {}) }, store, deps);
 };
 
 /** The kind registry a claim composed with `options` resolves a setting against: a test's own, else the computer

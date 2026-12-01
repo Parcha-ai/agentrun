@@ -33,7 +33,7 @@ import { checkActions } from "./actions.js";
 import { readPng } from "./conformance/png.js";
 import { MACOS_GROUPS, ORGO_MACOS_IMAGE, ORGO_WINDOWS_IMAGE, WINDOWS_GROUPS } from "./descriptors/orgo.js";
 import { httpsBase } from "./hosted/rest.js";
-import { EPOCH_LABEL, OWNER_LABEL, OWNER_SERVER_LABEL, ownerLabels, RUN_HASH_LABEL, RUN_LABEL, runHash } from "./labels.js";
+import { EPOCH_LABEL, OWNER_LABEL, OWNER_SERVER_LABEL, ownerLabels, RUN_LABEL, SERVER_LABEL } from "./labels.js";
 import { checkMount } from "./mount.js";
 import { ORGO_API_URL, type OrgoRest, orgoRest } from "./orgo-channel.js";
 import { type WorkspaceHolder, workspaceChoices, workspaceHolder } from "./orgo-workspaces.js";
@@ -59,6 +59,8 @@ import {
 	ownerHashOfLabels,
 	ownerReadBack,
 	refProblem,
+	runListing,
+	runPartOf,
 	sameComputer,
 	settleEntry,
 	show,
@@ -960,9 +962,8 @@ export class OrgoDesktopProvider implements ComputerProvider {
 		const { labels } = file.value;
 		if (typeof file.value.name !== "string" || !sameComputer(file.value.name, record.name)) found.push(`name: Orgo's is ${record.name}, the labels file's ${show(file.value.name)}`);
 		if ((parts.owner ?? "") !== ownerHashOfLabels(labels)) found.push(`owner: the name's owner hash ${show(parts.owner)} is not the labels file's owner ${show(labels[OWNER_LABEL])}`);
-		const run = labels[RUN_LABEL];
 		// An agent's own computer is no run's: its name carries no run or epoch, whatever run made it.
-		if (parts.owner === undefined && (parts.run ?? "") !== (typeof run === "string" && run !== "" ? runHash(run) : "")) found.push(`run: the name's run hash ${show(parts.run)} is not the labels file's run ${show(run)}`);
+		if (parts.owner === undefined && (parts.run ?? "") !== runPartOf(labels)) found.push(`run: the name's run hash ${show(parts.run)} is not the labels file's run ${show(labels[RUN_LABEL])} (server ${show(labels[SERVER_LABEL])})`);
 		if (parts.owner === undefined && (parts.epoch ?? "") !== (labels[EPOCH_LABEL] ?? "")) found.push(`epoch: the name says ${show(parts.epoch)}, the labels file ${show(labels[EPOCH_LABEL])}`);
 		if (file.value.image !== this.#profile.image) found.push(`image: the labels file says ${show(file.value.image)}, not ${this.#profile.image}`);
 		const deadline = parts.owner === undefined ? new Date(file.value.deadline) : undefined;
@@ -1029,7 +1030,6 @@ export class OrgoDesktopProvider implements ComputerProvider {
 		if (problem) return fail("invalid", problem);
 		const listed = await this.#desktops(signal);
 		if (!listed.ok) return listed;
-		const others = Object.keys(labels).filter((key) => key !== RUN_LABEL && key !== EPOCH_LABEL);
 		const ours = listed.value.filter((record) => nameParts(record.name) !== undefined && this.#ours(record));
 		// An agent's computers' labels are the ledger's: read once, only when the workspace holds one.
 		const owned = ours.some((record) => nameParts(record.name)?.owner !== undefined) ? await this.#entries() : ok(new Map<string, OrgoLedgerEntry>());
@@ -1047,20 +1047,16 @@ export class OrgoDesktopProvider implements ComputerProvider {
 				continue;
 			}
 			if (labels[OWNER_LABEL] !== undefined || labels[OWNER_SERVER_LABEL] !== undefined) continue;
-			if (labels[RUN_LABEL] !== undefined && parts.run !== runHash(labels[RUN_LABEL])) continue;
-			if (labels[EPOCH_LABEL] !== undefined && parts.epoch !== labels[EPOCH_LABEL]) continue;
-			// The name keeps the run's hash, not the run: listed with no run to match, the hash is given, as the Linux
-			// desktop's list gives it, so a caller (serve's janitor) can still tell whose run a computer is.
-			let read: Record<string, string> = {
-				...(labels[RUN_LABEL] !== undefined ? { [RUN_LABEL]: labels[RUN_LABEL] } : parts.run !== undefined ? { [RUN_HASH_LABEL]: parts.run } : {}),
-				...(parts.epoch !== undefined ? { [EPOCH_LABEL]: parts.epoch } : {}),
-			};
+			// The name proves the run (with its server) and the epoch, as the Linux desktop's list reads them (runListing).
+			const named = runListing(parts, labels);
+			if (named === undefined) continue;
+			let read = named.labels;
 			// The janitor's deadline is the name's, which every name this provider makes carries.
 			const deadline = parts.deadline;
-			if (others.length > 0) {
+			if (named.unproved.length > 0) {
 				if (record.status !== "running") continue;
 				const file = await this.#readLabels(ref, signal);
-				if (!file.ok || !others.every((key) => file.value.labels[key] === labels[key])) continue;
+				if (!file.ok || !named.unproved.every((key) => file.value.labels[key] === labels[key])) continue;
 				read = { ...file.value.labels };
 			}
 			infos.push({ ref, labels: read, deadline, state, network: "open" });

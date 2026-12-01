@@ -14,7 +14,7 @@ import { recordedMount } from "../../computer/dist/index.js";
 import { unpackLabels } from "../../computer/dist/hosted/values.js";
 import { ModalProvider } from "../../computer/dist/modal.js";
 import { putSealedKey } from "../dist/server-keys.js";
-import { archilWorkspace, computerForClaim } from "../dist/workspace/index.js";
+import { archilWorkspace, computerForClaim, serverIdOf } from "../dist/workspace/index.js";
 import { computerSpecOf } from "../dist/workspace/computer-deps.js";
 import { FakeArchilDisk } from "./fixtures/archil-fake.mjs";
 import { readBackOf } from "./fixtures/archil-readback.mjs";
@@ -62,8 +62,9 @@ test("a Modal sandbox with the run's Archil folder, for the longest agent id, is
   // The recorder refuses the create, as Modal refuses one, so the claim gets no computer: what was asked is the point.
   // The run reads serve's words; the recorder's are on the runner log line.
   const lines = [];
+  const server = await serverIdOf(store);
   await assert.rejects(
-    computerForClaim({ runId: RUN, epoch: 1, computer: { kind: "sandbox", provider: "modal" } }, store, {
+    computerForClaim({ runId: RUN, epoch: 1, server, startedAt: 1_764_547_200_000, computer: { kind: "sandbox", provider: "modal" } }, store, {
       mode: 2, kinds: KINDS, sealKey,
       providers: { modal: async ({ app }) => new ModalProvider({ sdk: sdk.sdk, app, daemonPath: DAEMON_PATH }) },
       spec: computerSpecOf({}),

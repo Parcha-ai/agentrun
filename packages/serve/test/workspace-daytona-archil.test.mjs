@@ -16,7 +16,7 @@ import { join } from "node:path";
 import { after, test } from "node:test";
 import { PROVIDERS, providerFor, SETTING_KINDS, servingRefusals } from "@parcha/agentrun-computer";
 import { putSealedKey } from "../dist/server-keys.js";
-import { archilClaim, archilWorkspace, computerForClaim, computerProviderMakers } from "../dist/workspace/index.js";
+import { archilClaim, archilWorkspace, computerForClaim, computerProviderMakers, serverIdOf } from "../dist/workspace/index.js";
 import { agentDiskStore, archilControlFake } from "./archil-control-fake.mjs";
 import { FakeArchilDisk } from "./fixtures/archil-fake.mjs";
 import { readBackOf } from "./fixtures/archil-readback.mjs";
@@ -106,12 +106,13 @@ async function archilSandbox(t, provider = "modal", { existing = [], saved = PRO
   });
   // The run's row as the claim's own (epoch 3, its runner), which fences the claim's writes of the run's folder.
   const claimStore = { agents: store.agents, sealedKeys: store.sealedKeys, computerLedger: store.computerLedger, settings: store.settings, runs: { get: async () => ({ epoch: 3, runner: "runner-3" }) } };
-  const run = () => computerForClaim({ runId: "run-1", epoch: 3, computer: { kind: "sandbox", provider } }, claimStore, {
+  const server = await serverIdOf(store);
+  const run = () => computerForClaim({ runId: "run-1", epoch: 3, server, startedAt: 1_764_547_200_000, computer: { kind: "sandbox", provider } }, claimStore, {
     mode: 2, kinds: REAL_KINDS, sealKey, providers, ...(settings ? { settings } : {}),
     spec: () => ({ image: "agentrun/computer:test", lifetimeMs: 60_000, network: "none" }),
     workspace, check: { readBackOf, epoch: 3 }, revokeMount: () => claim.revoke(),
   });
-  return { run, record, control, controller };
+  return { run, record, control, controller, server };
 }
 
 /** Waits (bounded) for the remove on its way to land: the fake's users to come to `size`. */
@@ -128,14 +129,15 @@ async function fullArchilPath(t, provider, keyed = PROVIDER_KEYS[provider], name
   process.env.DATABASE_URL = "postgres://sentinel-db-credential@db.invalid/app";
   process.env.REDIS_URL = "redis://:sentinel-redis-credential@redis.invalid:6379";
   t.after(() => { for (const [name, value] of Object.entries(saved)) { if (value === undefined) delete process.env[name]; else process.env[name] = value; } });
-  const { run, record, control } = await archilSandbox(t, provider, { saved: keyed, named });
+  const { run, record, control, server } = await archilSandbox(t, provider, { saved: keyed, named });
   const answer = await run();
   assert.deepEqual(record.loaded, [[provider, keyed.options]], `built by providerFor('${provider}') from its saved keys`);
   const spec = record.created[0];
   // The mount's exact shape (the computer package's archil mount, #1994): the per-run minted token goes only here.
   assert.deepEqual(spec.mount, { kind: "archil", disk: SETTINGS.diskId, region: SETTINGS.region, folder: "agents/a/runs/run-1/work", token: "fake-minted-token-1" });
-  // The labels are the run's and the claim epoch's (runLabels), and never agentrun.mount, which the provider writes itself.
-  assert.deepEqual(spec.labels, { "agentrun.run": "run-1", "agentrun.epoch": "3" });
+  // The labels are the run's, the claim epoch's and the server's (runLabels), and never agentrun.mount, which the provider
+  // writes itself.
+  assert.deepEqual(spec.labels, { "agentrun.run": "run-1", "agentrun.epoch": "3", "agentrun.server": server });
   assert.ok(!Object.hasOwn(spec.labels, "agentrun.mount"), "agentrun.mount is the provider's own label");
   assert.equal(spec.env, undefined, "the box is given no environment of ours");
   // Modal and E2B start from the image their prepareImage() answers; Daytona from the one the server names (spec()).

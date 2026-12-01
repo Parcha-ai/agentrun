@@ -27,6 +27,11 @@ import { memoryIntervals } from "./memory-intervals.mjs";
 const dirs = [];
 after(() => { for (const dir of dirs) rmSync(dir, { recursive: true, force: true }); });
 
+/** Whose run each claim here is (computer-for-claim.ts ClaimIdentity): this server's id, and the run row's start. */
+const SERVER = "0123456789ab";
+const STARTED = 1_764_547_200_000;
+const CLAIM = `${SERVER}:${STARTED}:run-1#3`;
+
 const HELLO = { version: "0", os: "linux", kind: "linux", arch: "amd64", groups: ["exec", "files", "processes"] };
 const GONE = (id) => ({ ok: false, error: { code: "gone", message: `the connection to ${id} ended` } });
 /** Serve's sentence for a machine its provider refused or no longer has (provider-error-words.ts). */
@@ -100,7 +105,7 @@ async function claim({ recreates, kept = false, synced, archil, keys: saved } = 
   const held = new Map();
   if (kept) {
     held.set("c0", fakeComputer(root));
-    await writeKept(store.settings, "run-1", { provider: "modal", kind: "sandbox", id: "c0", name: "c0", epoch: 2, until: Date.now() + KEEP_MS, folder: "archil" });
+    await writeKept(store.settings, "run-1", { provider: "modal", kind: "sandbox", id: "c0", name: "c0", epoch: 2, until: Date.now() + KEEP_MS, folder: "archil", started: STARTED });
   }
   const provider = {
     id: "fake",
@@ -160,7 +165,7 @@ async function claim({ recreates, kept = false, synced, archil, keys: saved } = 
     workspace.syncStore = () => disk.syncStore();
   }
   /** The run's claim at `epoch`, on this store and provider: a resume is a later one. */
-  const at = (epoch) => computerForClaim({ runId: "run-1", epoch, computer: { kind: "sandbox", provider: vendor } }, store, {
+  const at = (epoch) => computerForClaim({ runId: "run-1", epoch, server: SERVER, startedAt: STARTED, computer: { kind: "sandbox", provider: vendor } }, store, {
     mode: 2,
     kinds: KINDS,
     sealKey,
@@ -193,7 +198,7 @@ test("a lost Mode 2 sandbox: the next tool call's computer call starts a new one
   assert.equal(record.created.length, 1, "nothing made on the cut call itself");
   const next = await inCall(...STAT);
   assert.equal(next.ok, true, "the next call ran on the new sandbox");
-  assert.deepEqual(record.requests, ["run-1#3", "run-1#3#lost-1"], "its own request under the claim: a retry finds it, never a second");
+  assert.deepEqual(record.requests, [CLAIM, `${CLAIM}#lost-1`], "its own request under the claim: a retry finds it, never a second");
   assert.deepEqual(record.created[1].labels, record.created[0].labels, "the claim's labels, its epoch among them");
   assert.notEqual(record.created[1].mount, undefined, "the run's folder mounted in it");
   assert.equal(record.revoked, 1, "the lost one's mount credential removed");
@@ -327,7 +332,7 @@ test("a start that fails answers its words and counts for nothing: the next call
   }
   const next = await inCall(...STAT);
   assert.equal(next.ok, true, "the third try started one, though the bound is 1");
-  assert.deepEqual(record.requests, ["run-1#3", "run-1#3#lost-1", "run-1#3#lost-1", "run-1#3#lost-1"], "each try under the same request");
+  assert.deepEqual(record.requests, [CLAIM, `${CLAIM}#lost-1`, `${CLAIM}#lost-1`, `${CLAIM}#lost-1`], "each try under the same request");
   assert.deepEqual(record.released, [["c1", "delete"]], "the lost one let go once");
   assert.deepEqual(paused, []);
   await answer.release();
@@ -390,8 +395,8 @@ test("a sandbox taken back from the run's park and then lost is started again un
   record.lose = (id) => id === "c0";
   assert.deepEqual(await inCall(...STAT), LOST("c0"));
   assert.equal((await inCall(...STAT)).ok, true, "the next call ran on a new one");
-  assert.deepEqual(record.requests, ["run-1#3#lost-1"], "this claim's request");
-  assert.deepEqual(record.created[0].labels, { "agentrun.run": "run-1", "agentrun.epoch": "3" }, "this claim's labels, not the park's");
+  assert.deepEqual(record.requests, [`${CLAIM}#lost-1`], "this claim's request");
+  assert.deepEqual(record.created[0].labels, { "agentrun.run": "run-1", "agentrun.epoch": "3", "agentrun.server": SERVER }, "this claim's labels, not the park's");
   assert.equal(record.created[0].image, "agentrun/computer:prepared");
   assert.notEqual(record.created[0].mount, undefined, "the run's folder mounted in it");
   assert.equal(record.revoked, 1, "the inherited credential removed");

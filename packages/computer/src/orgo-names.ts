@@ -3,7 +3,7 @@
 // epoch and the janitor's deadline; the labels a spec may give; Orgo's record of a computer; and the labels file each
 // keeps in the computer, the truth attach reads.
 import { COMPUTER_LABEL } from "./drift.js";
-import { EPOCH_LABEL, IDLE_TTL_LABEL, OWNER_LABEL, OWNER_SERVER_LABEL, ownerLabels, ownerOf, RUN_LABEL, runHash } from "./labels.js";
+import { EPOCH_LABEL, IDLE_TTL_LABEL, OWNER_LABEL, OWNER_SERVER_LABEL, ownerLabels, ownerOf, RUN_HASH_LABEL, RUN_LABEL, runHash, runHashOf, SERVER_LABEL } from "./labels.js";
 import type { ComputerClaim, ComputerOwner, ComputerRef, ComputerResources } from "./provider.js";
 import { failFor, ok, type Result, vendorFail } from "./result.js";
 
@@ -306,20 +306,50 @@ export function orgoSize(answer: Pick<OrgoComputer, "ram" | "cpu"> | undefined, 
 
 export const show = (value: unknown) => (value === undefined ? "nothing" : JSON.stringify(value));
 
+/** The run hash a name of a computer with these labels carries (runHashOf: its run's, with its server's when it carries
+ *  one), or "" for labels with no run. */
+export function runPartOf(labels: Record<string, string>): string {
+	const run = labels[RUN_LABEL];
+	return typeof run === "string" && run !== "" ? runHashOf(run, labels[SERVER_LABEL]) : "";
+}
+
 /**
- * The name of a computer with these labels: computer-<hex>, then -r<the run label's hash> and -e<the epoch label> when
- * the labels carry a run and an epoch that is one, then -d<the deadline> when given: whole seconds since the epoch,
- * rounded up (never before init's own), in base 36, the janitor's deadline. Only those: a name is no place for a label's
- * value. Everything but the deadline is the name's stable part, which a rename on extend keeps. An agent's own computer
- * (owner) is computer-<hex>-o<the owner label's hash> alone, with no deadline for the janitor to end it by: the run and
- * the epoch of the claim that holds it change with each attach, so they are in the ledger (OrgoLedger), not the name.
+ * The name of a computer with these labels: computer-<hex>, then -r<the run label's hash, with the server label's>
+ * (runPartOf) and -e<the epoch label> when the labels carry a run and an epoch that is one, then -d<the deadline> when
+ * given: whole seconds since the epoch, rounded up (never before init's own), in base 36, the janitor's deadline. Only
+ * those: a name is no place for a label's value. Everything but the deadline is the name's stable part, which a rename on
+ * extend keeps. An agent's own computer (owner) is computer-<hex>-o<the owner label's hash> alone, with no deadline for
+ * the janitor to end it by: the run and the epoch of the claim that holds it change with each attach, so they are in the
+ * ledger (OrgoLedger), not the name.
  */
 export function orgoName(labels: Record<string, string>, hex: string, deadline?: Date, owner?: ComputerOwner): string {
 	if (owner !== undefined) return `computer-${hex}-o${ownerHashOf(owner)}`;
-	const run = labels[RUN_LABEL];
+	const run = runPartOf(labels);
 	const epoch = labels[EPOCH_LABEL];
-	const stable = `computer-${hex}${typeof run === "string" && run !== "" ? `-r${runHash(run)}` : ""}${typeof epoch === "string" && /^(?:0|[1-9][0-9]{0,15})$/.test(epoch) ? `-e${epoch}` : ""}`;
+	const stable = `computer-${hex}${run !== "" ? `-r${run}` : ""}${typeof epoch === "string" && /^(?:0|[1-9][0-9]{0,15})$/.test(epoch) ? `-e${epoch}` : ""}`;
 	return deadline === undefined ? stable : withDeadline(stable, deadline);
+}
+
+/**
+ * What a run's computer's name proves of a listing's filter, with nothing run inside it: undefined when it can't carry
+ * the filter (another run, or the run of another server or of none, by the hash; another epoch); else the labels it is
+ * listed with from its name (the run and the server asked, which the hash proves, or the hash itself with no run asked;
+ * its epoch), and the filter's keys its name doesn't prove, which only its labels file can (a running computer's).
+ */
+export function runListing(parts: { run?: string; epoch?: string }, filter: Record<string, string>): { labels: Record<string, string>; unproved: string[] } | undefined {
+	const run = filter[RUN_LABEL];
+	const server = filter[SERVER_LABEL];
+	if (run !== undefined && parts.run !== runHashOf(run, server)) return undefined;
+	if (filter[EPOCH_LABEL] !== undefined && parts.epoch !== filter[EPOCH_LABEL]) return undefined;
+	return {
+		labels: {
+			// The name keeps the run's hash, not the run: listed with no run to match, the hash is given, so a caller (serve's
+			// janitor) can still tell whose run a computer is.
+			...(run !== undefined ? { [RUN_LABEL]: run, ...(server === undefined ? {} : { [SERVER_LABEL]: server }) } : parts.run !== undefined ? { [RUN_HASH_LABEL]: parts.run } : {}),
+			...(parts.epoch !== undefined ? { [EPOCH_LABEL]: parts.epoch } : {}),
+		},
+		unproved: Object.keys(filter).filter((key) => key !== RUN_LABEL && key !== EPOCH_LABEL && !(key === SERVER_LABEL && run !== undefined)),
+	};
 }
 
 /** A name's stable part with this deadline. */

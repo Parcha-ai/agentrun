@@ -589,6 +589,24 @@ test("a listing by run reads only that run's sandboxes: another run's wedged gue
 	assert.equal(own.render.sandboxes.get(ours.id).record.status, "running", "nothing released");
 });
 
+test("two servers' sandboxes of one run id in one workspace: each server's releaseOlder, listing by the run and its server, releases its own alone", async () => {
+	const render = fakeRender();
+	const maker = provider(render).host;
+	/** computer-<n> of run-1 at epoch 1, as `server`'s claim makes it (serve labels it with its server's id). */
+	const ofServer = (n, server) => {
+		const request = runRequest(n, "run-1", 1);
+		return { ...request, labels: { ...request.labels, "agentrun.server": server } };
+	};
+	const { id: mine } = await maker.create(ofServer(1, "0123456789ab"), CTX);
+	const { id: theirs } = await maker.create(ofServer(2, "ba9876543210"), CTX);
+	// A restarted server's next claim of its run-1, at epoch 2: it lists by the run and its own server.
+	const released = await releaseOlder(provider(restarted(render), DIALED), "run-1", 2, { labels: { "agentrun.server": "0123456789ab" } });
+	assert.equal(released.ok, true, released.ok ? "" : released.error.message);
+	assert.deepEqual(released.value.released.map(({ name }) => name), ["computer-000000000001"]);
+	assert.equal(render.sandboxes.get(mine).record.status, "terminated");
+	assert.equal(render.sandboxes.get(theirs).record.status, "running", "another server's sandbox of the same run id is left as it is");
+});
+
 test("prepareImage shares an import only between providers of one key: a wrong key's refusal is its own", async () => {
 	const render = fakeRender();
 	const [wrong, right] = await Promise.all([provider(render, { apiKey: "not-a-secret" }).prepareImage(), provider(render).prepareImage()]);

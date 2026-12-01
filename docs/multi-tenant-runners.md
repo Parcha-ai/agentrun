@@ -28,11 +28,16 @@ holds: nothing below defends against that.
 | Run ↔ operator's network, by URL | `web_fetch` and `web_save` refuse loopback, private ranges, carrier-grade NAT (100.64/10), link-local (169.254/16, cloud metadata), unique-local and multicast addresses, by name (`localhost`, `*.local`, `*.internal`) and by every address a name resolves to; each redirect hop is checked again and the connection is dialled at the address checked, so a second DNS answer is never used. Ports 80 and 443 only. | `pi-browser/src/core/public-fetch.ts`; `pi-browser/test/public_fetch.test.mjs`; `serve/test/runner-web-guard.test.mjs` (on a runner apart from its server) |
 | Run ↔ operator's network, by MCP server or calendar | Same address check, https only. An owner may allow named private-network hosts (Settings → MCP servers). **On a shared runner set `AGENTRUN_PRIVATE_HOSTS=none`**: no owner's list is then read or saved, so an owner cannot point an MCP server or a calendar at the operator's private network. A range list (`10.20.0.0/16`) narrows the allowance instead. Loopback, link-local and the machine's own addresses stay refused either way. | `serve/src/mcp-private-hosts.ts`, `serve/test/mcp-private-hosts.test.mjs` |
 | Box ↔ operator's network | The box's own egress policy: Daytona's network policy, or `AGENTRUN_BOX_ALLOW` for a Docker box. The URL guard above does not apply to code in a box. | The box provider; the operator's network policy |
+| Run ↔ computer account keys | Every computer provider's account key (Daytona's, a vendor box's) and the Archil account key stay with the server and the runner, which make the run's computer and mint its own Archil mount credential; a run's process is never handed one. | `serve/src/run-secrets.ts` (`SERVER_ONLY`) |
+| Run ↔ another server's runs, on one vendor account | Each run's computer carries its server's id (label `agentrun.server`) and is made under a request of that server, the run's start, the run and its claim, so two servers on one account (or a run id deleted and given again) never take, attach or delete each other's computers; only a computer whose deadline has passed is ended by any server's janitor. | `serve/src/workspace/computer-for-claim.ts` (`claimRequestId`), `workspace/computer-janitor.ts`; `serve/test/server-scoped-run-computers.test.mjs`, `computer/test/server-scoped-run.test.mjs` |
 
 ## What is not covered
 
-- **Keys the whole account shares** (Archil, Daytona, monid, Parallel) can reach a run's process today. Moving them out is
-  the next isolation step.
+- **Tool keys the whole account shares** (monid, Parallel, and Browserbase's and Kernel's for the `browser` tool) reach a
+  run's process when its revision binds the tool that reads them.
+- **A copied store.** A store restored or copied into a second deployment keeps the original's server id, which names its
+  run computers, its agents' own computers and its Archil disks, and its agents' disk rows name the original's disks. A
+  copy serves on computer and Archil accounts of its own, never the original's.
 - **One kernel.** Runs on a runner share the kernel and the process table: a run sees that other processes exist and
   their command lines (never a secret: the custody check holds that), not their memory, environment or descriptors.
   There is no VM boundary between runs.

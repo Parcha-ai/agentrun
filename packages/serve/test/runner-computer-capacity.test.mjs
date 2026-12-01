@@ -18,7 +18,7 @@ const { openSqliteStore } = await import("../dist/store/index.js");
 const { startRunner } = await import("../dist/runner/runner.js");
 const { createAdapterLoop } = await import("../dist/runner/adapter-loop.js");
 const { adapterRunSpecFromLaunch } = await import("../dist/runner/adapter-run-spec.js");
-const { computerForClaim } = await import("../dist/workspace/index.js");
+const { claimComputer, serverIdOf } = await import("../dist/workspace/index.js");
 const { runTimeline } = await import("../dist/store-reads/journal.js");
 const { viewOverStore } = await import("../dist/store-view.js");
 const { BACKGROUND_CONTEXT: ctx } = await import("@earendil-works/chord/context");
@@ -85,7 +85,7 @@ async function failedRun(t, refusal) {
   stores.push(store);
   const requests = [];
   const route = { model: "claude-sonnet-5.5", provider: { api: "anthropic-messages", origin: "https://route.invalid", credential: () => "not-a-secret" }, fetch: scriptedOrigin([{ say: "done" }], requests) };
-  const deps = { env: {}, data: dir, journal: (claim) => store.journal(claim), store, sealKey: SEAL_KEY, routeOf: async () => route, computerForClaim, computerDeps };
+  const deps = { env: {}, data: dir, journal: (claim) => store.journal(claim), store, sealKey: SEAL_KEY, routeOf: async () => route, computerForClaim: claimComputer, computerDeps };
   const onEvent = (event) => event.type === "released" && ends.push(event.end);
   runners.push(startRunner({ store, name: "runner-a", ...TIMING, onEvent, createLoop: createAdapterLoop((claim, run) => adapterRunSpecFromLaunch(launch, run, deps, claim)) }));
   const row = await until(async () => {
@@ -94,12 +94,14 @@ async function failedRun(t, refusal) {
   }, "the run is released failed");
   const timeline = await runTimeline(server, RUN, ctx);
   const served = await viewOverStore(server, RUN, { origin: "https://run.test", serverSecrets: () => [] });
-  return { row, timeline, served, logged, creates: vendor.creates, requests };
+  // A claim's create request is its server's, its run's start and its run's, then its epoch (claimRequestId).
+  const whose = `${await serverIdOf(server)}:${row.startedAt}:${RUN}`;
+  return { row, timeline, served, logged, creates: vendor.creates, requests, whose };
 }
 
 test("a create the provider refuses for capacity fails the run computer_unavailable, retryable, in the server's words on the run read and the Timeline; the vendor's words reach the server's log alone", { timeout: 120_000 }, async (t) => {
   const run = await failedRun(t, { code: "limit", message: VENDOR });
-  assert.deepEqual(run.creates, [`${RUN}#1`], "one create, never sent again by the claim");
+  assert.deepEqual(run.creates, [`${run.whose}#1`], "one create, never sent again by the claim");
   assert.equal(run.requests.length, 0, "no model request: the run ended before its first turn");
   assert.deepEqual(run.served.error, { code: "computer_unavailable", message: OURS, retryable: true, details: { reason: "capacity" } }, JSON.stringify(run.served.error));
   assert.equal(run.served.status, "failed");

@@ -5,7 +5,9 @@
 // lost runner's computer ran on to its deadline: a day on Docker, the vendor's own lifetime elsewhere, billed all along.
 // The runner calls this once a run it ended is final (runner.ts announceEnd), before it says the run ended: the run's
 // provider, by the agent's computer setting read as the claim reads it (settingOf), lists the run's computers by its
-// label, and each one at or below the ending claim's epoch is deleted (the computer package's releaseOlder).
+// label and this server's (a browser's sessions by the run's alone, as the claim labels them), and each one at or below
+// the ending claim's epoch is deleted (the computer package's releaseOlder). Another server's run of the same id is never
+// touched.
 //
 // Never let go here: the agent's own computer (a persistent setting: it outlives its runs), a paired computer (a person's
 // own, never made or deleted: its id is no provider of the registry), and --faux's computers (the server's own launch
@@ -45,10 +47,11 @@
 // removes a credential for, so one marked ended first would leave it valid for its ttl with no machine. A remove that
 // fails, or an end composed without the runs' environment, leaves the row ending, and the janitor's kept pass removes the
 // credential and ends it.
-import { type ComputerProvider, epochOf, ok, releaseOlder } from "@parcha/agentrun-computer";
+import { type ComputerProvider, epochOf, ok, releaseOlder, SERVER_LABEL } from "@parcha/agentrun-computer";
 import { KEY_TABLE, providerOptions } from "../computer-keys.js";
 import { readLaunchBody } from "../run-launch.js";
 import type { Store } from "../store/index.js";
+import { serverIdOf } from "./agent-computer.js";
 import { settingOf } from "./computer-for-claim.js";
 import type { ComputerDeps } from "./computer-deps.js";
 import { keptMountRevoke } from "./computer-janitor.js";
@@ -173,14 +176,15 @@ export function runEndComputers(deps: RunEndComputersDeps): (claim: { readonly r
   const writes = intervalWrites(store, log);
   /** The remove of a kept row's Archil mount credential, its ttl judged on the store's clock. */
   const revokeMount = deps.env !== undefined ? keptMountRevoke({ settings: store.settings, sealedKeys: store.sealedKeys, env: deps.env, sealKey: deps.sealKey, ...(deps.mountControl ? { mountControl: deps.mountControl } : {}) }, () => store.sealedKeys.clock()) : undefined;
-  /** The provider the run's computers are on, by the agent's setting; undefined where none of them is this end's to let
-   *  go (none, the agent's own, a paired computer, --faux's). */
-  const providerOf = async (runId: string, epoch: number) => {
+  /** The provider the run's computers are on, by the agent's setting, and the labels beside the run's they carry (this
+   *  server's, SERVER_LABEL; none for a browser's sessions); undefined where none of them is this end's to let go (none,
+   *  the agent's own, a paired computer, --faux's). */
+  const providerOf = async (runId: string, epoch: number): Promise<{ readonly provider: ComputerProvider; readonly labels: Record<string, string> } | undefined> => {
     const run = await store.runs.get(runId);
     if (!run) return undefined;
     const launch = readLaunchBody((await store.runs.launch(runId)).body);
     const computer = (launch as { computer?: ComputerSetting } | undefined)?.computer;
-    const setting = await settingOf({ runId, epoch, revisionId: run.revisionId, ...(computer ? { computer } : {}), ...(launch?.place ? { place: launch.place } : {}) }, store);
+    const setting = await settingOf({ revisionId: run.revisionId, ...(computer ? { computer } : {}), ...(launch?.place ? { place: launch.place } : {}) }, store);
     if (!setting || setting.kind === "none" || setting.persistent === true || !setting.provider) return undefined;
     const entry = computers.kinds.PROVIDERS.find((one) => one.id === setting.provider);
     if (!entry) return undefined;
@@ -190,8 +194,9 @@ export function runEndComputers(deps: RunEndComputersDeps): (claim: { readonly r
     const keys = await providerKeys(computers.kinds, computers.keyOf ?? (async () => undefined))(entry.id);
     const options = providerOptions(entry.id, keys, computers.settings ?? {}, computers.keyTable ?? KEY_TABLE);
     if (!options.ok) throw new NoProviderHere(options.error.message);
+    const labels: Record<string, string> = setting.kind === "browser" ? {} : { [SERVER_LABEL]: await serverIdOf(store) };
     // A throw from here on is the vendor's or the daemon's (Docker's architecture asked): asked again.
-    return endingDeletes(await make(options.options, { ledger: storeLedger(store.computerLedger, entry.id) }), entry.id, writes);
+    return { provider: endingDeletes(await make(options.options, { ledger: storeLedger(store.computerLedger, entry.id) }), entry.id, writes), labels };
   };
   /** Whether the end of the claim at `epoch` lets none of run `runId`'s computers go: a later claim took the run since
    *  (that end moved the run's epoch once past the claim's, run-patch.ts, and only a claim or its release moves it
@@ -260,9 +265,9 @@ export function runEndComputers(deps: RunEndComputersDeps): (claim: { readonly r
         try {
           const found = await providerOf(runId, epoch);
           if (!found) return;
-          const provider = spared !== undefined ? sparing(found, spared, epoch) : kept ? finishing(found, kept.id, seen, gone) : found;
+          const provider = spared !== undefined ? sparing(found.provider, spared, epoch) : kept ? finishing(found.provider, kept.id, seen, gone) : found.provider;
           // Every claim's at or below this one's: a computer of a later epoch fences the call (a later claim holds the run).
-          const released = await releaseOlder(provider, runId, epoch + 1, { signal });
+          const released = await releaseOlder(provider, runId, epoch + 1, { signal, labels: found.labels });
           if (released.ok) {
             const names = released.value.released.map((ref) => ref.name);
             if (names.length > 0) log(`run ${runId} is over: let go of ${names.length === 1 ? "the computer" : "the computers"} an earlier claim left on ${provider.id}, ${names.join(", ")}`);

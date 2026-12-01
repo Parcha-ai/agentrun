@@ -7,11 +7,17 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
 import { computerNameFor } from "@parcha/agentrun-computer";
+import { serverIdOf } from "../dist/workspace/agent-computer.js";
 import { claimRequestId, lostRequestId } from "../dist/workspace/computer-for-claim.js";
 import { queued, storeOn } from "./store-helpers.mjs";
 
 /** Every create request a claim's computer may be made under: its own, and the first sandboxes made after a loss. */
 const requestsOf = (claim) => [claimRequestId(claim), ...[1, 2, 3].map((times) => lostRequestId(claim, times))];
+
+/** The claim as a launch carries it: with the server's id and the run's start (the run's incarnation). */
+async function whose(store, claim) {
+  return { ...claim, server: await serverIdOf(store), startedAt: (await store.runs.get(claim.runId)).startedAt };
+}
 
 /** No request, and no computer name, of claim `a` is one of claim `b`'s. */
 function apart(a, b, how) {
@@ -29,18 +35,21 @@ test("two claims of one run never share a computer create request or name: a cla
   const leaseMs = 30_000;
   const { store, clock } = await storeOn(t);
   await queued(store, "run-1");
-  const first = await store.claim("run-1", "runner-a", { leaseMs });
-  assert.ok(first, "runner-a claims the run");
+  const firstClaim = await store.claim("run-1", "runner-a", { leaseMs });
+  assert.ok(firstClaim, "runner-a claims the run");
+  const first = await whose(store, firstClaim);
   // runner-a's lease runs out while it may still be creating its computer; runner-b claims the run.
   clock.now += leaseMs + 1;
-  const second = await store.claim("run-1", "runner-b", { leaseMs });
-  assert.ok(second, "runner-b claims the run once runner-a's lease ran out");
+  const secondClaim = await store.claim("run-1", "runner-b", { leaseMs });
+  assert.ok(secondClaim, "runner-b claims the run once runner-a's lease ran out");
+  const second = await whose(store, secondClaim);
   assert.equal(second.epoch, first.epoch + 1, "the claim takes the run's next epoch");
   apart(first, second, "a lapsed claim and the next");
 
-  await store.release(second);
-  const third = await store.claim("run-1", "runner-a", { leaseMs });
-  assert.ok(third, "runner-a claims the released run again");
+  await store.release(secondClaim);
+  const thirdClaim = await store.claim("run-1", "runner-a", { leaseMs });
+  assert.ok(thirdClaim, "runner-a claims the released run again");
+  const third = await whose(store, thirdClaim);
   // A release moves the epoch too, so a claim held past its release is fenced; the next claim takes the epoch after.
   assert.ok(third.epoch > second.epoch, `the claim after a release takes a later epoch (${second.epoch}, then ${third.epoch})`);
   apart(second, third, "a released claim and the next");
