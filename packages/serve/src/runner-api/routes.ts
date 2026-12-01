@@ -425,6 +425,10 @@ export function runnerRoutes(deps: RunnerApiDeps): { readonly routes: readonly R
       if (!Array.isArray(args)) throw new RunnerApiError(400, "bad_request", "an Archil call takes { disk, args: [...] }");
       return { answer: encodeWire(await archil!.call(claimOf(request), request.body.disk, request.params.call!, args)) };
     })),
+    route("POST", "/claims/{run}/archil:stage", "claim", proxied(async (request) => {
+      opening();
+      return { size: await archil!.stage(claimOf(request), request.body.upload, decodeWire(request.body.bytes)) };
+    })),
     route("POST", "/claims/{run}/archil:mount", "claim", proxied(async (request) => {
       opening();
       return { token: await archil!.mount(claimOf(request)) };
@@ -473,6 +477,7 @@ export function runnerRoutes(deps: RunnerApiDeps): { readonly routes: readonly R
     close: () => {
       unwatch();
       janitor?.close();
+      archil?.close();
       mcp?.close();
     },
   };

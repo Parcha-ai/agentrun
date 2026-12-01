@@ -63,6 +63,7 @@ const PASSES = {
   // The Archil proxy (archil.ts): the claim's own disk, the agent's, over the fakes archilOn sets up.
   "POST /v2/runner/claims/{run}/archil:open": { launched: true, body: {}, ok: (body) => /^dsk-/.test(body.archil?.disk ?? "") },
   "POST /v2/runner/claims/{run}/archil/{call}": { launched: true, call: "listPage", diskArgs: ["", { recursive: false }], ok: (body) => Array.isArray(body.answer?.objects) },
+  "POST /v2/runner/claims/{run}/archil:stage": { launched: true, body: { upload: "custody-upload-1", bytes: encodeWire(Buffer.from("x")) }, ok: (body) => body.size === 1 },
   "POST /v2/runner/claims/{run}/archil:mount": { launched: true, body: {}, ok: (body) => typeof body.token === "string" },
   "POST /v2/runner/claims/{run}/archil:revoke": { launched: true, body: {}, ok: () => true },
   "POST /v2/runner/claims/{run}/archil:inherit": { launched: true, body: {}, ok: () => true },

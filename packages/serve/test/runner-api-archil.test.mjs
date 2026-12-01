@@ -16,6 +16,8 @@ const { openRunWorkspace } = await import("../dist/workspace/run-workspace.js");
 const { encodeWire } = await import("../dist/runner-api/wire.js");
 const { leaveMountRevoke, mountRevokeKeyOf } = await import("../dist/workspace/mount-revoke-left.js");
 const { nicknameOf } = await import("../dist/workspace/archil-mount-credential.js");
+const { ServedArchil, STAGE_PIECE_BYTES } = await import("../dist/runner-api/archil.js");
+const { createHash, randomBytes } = await import("node:crypto");
 
 const log = () => {};
 const PATH = { PATH: process.env.PATH ?? "/usr/bin:/bin" };
@@ -139,4 +141,53 @@ test("D3a: the janitor's Archil work runs on the server: a remove a claim left i
   while ((await server.settings.get(mountRevokeKeyOf("run-left"))) !== undefined && Date.now() < end) await new Promise((resolve) => setTimeout(resolve, 100));
   assert.equal(await server.settings.get(mountRevokeKeyOf("run-left")), undefined, "the server's janitor cleared the left remove");
   assert.equal(archil.control.accepts(made.disk.id, token), false, "and removed the credential at Archil");
+});
+
+test("D3a: two runs of one agent share its disk: one's release leaves the other's calls working", async (t) => {
+  const { server, api, port } = await setup(t);
+  const a = await claimedVia(server, port, "run-a1", { agentId: "agent-a", revisionId: "rev-a" });
+  const b = await claimedVia(server, port, "run-a2", { agentId: "agent-a", revisionId: "rev-a" });
+  const madeA = await remoteArchilClaim(port, a, log);
+  const madeB = await remoteArchilClaim(port, b, log);
+  assert.equal(madeA.disk.id, madeB.disk.id, "the agent's one disk");
+  assert.equal((await api.call("POST", `/v2/runner/claims/${b.runId}:release`, { token: port.tokenOf(b), epoch: b.epoch, body: { state: "parked" } })).status, 200);
+  await madeA.disk.putObject("agents/agent-a/runs/run-a1/work/after.txt", Buffer.from("still here"));
+  assert.equal(Buffer.from((await madeA.disk.getRange("agents/agent-a/runs/run-a1/work/after.txt", "bytes=0-99")).body).toString(), "still here");
+});
+
+test("D3a: a write bigger than one request crosses in staged pieces and is made on the disk in one call; a create of one stays a create", { timeout: 60_000 }, async (t) => {
+  const { server, archil, port } = await setup(t);
+  const claim = await claimedVia(server, port, "run-big", { agentId: "agent-a", revisionId: "rev-a" });
+  const made = await remoteArchilClaim(port, claim, log);
+  const { workspace, end } = await openRunWorkspace({ mode: 2, agentId: "agent-a", runId: "run-big", archil: made, log });
+  const big = randomBytes(5 * STAGE_PIECE_BYTES + 12_345);
+  const sha = (bytes) => createHash("sha256").update(bytes).digest("hex");
+  const disk = archil.disks.get(made.disk.id);
+  const puts = () => disk.calls.filter((one) => one.op === "putObject" || one.op === "createObject").length;
+  const before = puts();
+  await workspace.write("big.bin", big);
+  assert.equal(sha(await workspace.read("big.bin")), sha(big), "read back whole");
+  assert.equal(puts() - before, 1, "one put on the disk");
+  assert.equal(await workspace.writeNew("big-new.bin", big), true);
+  assert.equal(await workspace.writeNew("big-new.bin", randomBytes(STAGE_PIECE_BYTES + 1)), false, "a second create over it is refused, the first kept");
+  assert.equal(sha(await workspace.read("big-new.bin")), sha(big));
+  await end();
+});
+
+test("D3a: a claim whose lease ran out with no release has its Archil claim let go by the server's sweep", async (t) => {
+  const { server, clock, archil, port } = await setup(t);
+  const claim = await claimedVia(server, port, "run-lapsed", { agentId: "agent-a", revisionId: "rev-a" });
+  const served = new ServedArchil({ store: server, ...archil.opens, ...archil.proxies.archil, log }, 50);
+  t.after(() => served.close());
+  assert.ok(await served.open({ ...claim, until: 0, from: "running" }));
+  await new Promise((resolve) => setTimeout(resolve, 200));
+  assert.equal(served.size, 1, "kept while its lease holds");
+  clock.skewMs += 3_600_000;
+  try {
+    const end = Date.now() + 5_000;
+    while (served.size > 0 && Date.now() < end) await new Promise((resolve) => setTimeout(resolve, 25));
+    assert.equal(served.size, 0, "let go once its lease ran out");
+  } finally {
+    clock.skewMs -= 3_600_000;
+  }
 });

@@ -25,6 +25,7 @@ import { type ResourceOperation, resourceToolOperation } from "../mcp-resources.
 import { readLaunchBody } from "../run-launch.js";
 import type { Claim, Store } from "../store/store.js";
 import { ClaimRefused } from "../runner/loop-contract.js";
+import { claimLapsed, HELD_SWEEP_MS } from "./held-claims.js";
 
 /** The header the server marks a proxied answer with, so the runner tells an MCP server's own answer (any status) from
  *  the runner API's refusal. */
@@ -36,8 +37,6 @@ export const MCP_REQUEST_HEADERS: readonly string[] = ["accept", "content-type",
 const MCP_ANSWER_HEADERS: readonly string[] = ["content-type", "mcp-session-id", "mcp-protocol-version", "retry-after", "www-authenticate"];
 /** The methods a Streamable HTTP client sends. */
 const MCP_METHODS: ReadonlySet<string> = new Set(["GET", "POST", "DELETE"]);
-/** How long a claim's MCP, unused, is kept for a claim that was never released (its lease lapsed, its runner gone). */
-const IDLE_MS = 15 * 60_000;
 
 /** A refusal of the proxy's, with the status and code the runner API answers it with. */
 export class McpProxyRefused extends Error {
@@ -78,7 +77,7 @@ export type McpOpened = { readonly pin: NonNullable<McpClaimStep["pin"]>; readon
 /** What a runner's request names: its method, the transport's headers, and its body (JSON text). */
 export type McpRequest = { readonly method: string; readonly headers: Readonly<Record<string, string>>; readonly body?: string };
 
-type Served = { readonly step: McpClaimStep; readonly reach: McpReach | undefined; readonly stop: AbortController; used: number };
+type Served = { readonly step: McpClaimStep; readonly reach: McpReach | undefined; readonly stop: AbortController };
 
 /** The runner's modules, loaded at the first claim's MCP (never at the server's start: they load the server's in turn). */
 const runnerCode = async () => {
@@ -90,12 +89,21 @@ const runnerCode = async () => {
 export const grantedServers = (grants: readonly string[]): ReadonlySet<string> => new Set(grants.flatMap((tool) => mcpServerOf(tool) ?? []));
 
 /** The claim's MCP for each claim the server answers for, by run and epoch: its claim step opened once, at the claim's
- *  first MCP call, and let go at its release, a later claim of its run, or after IDLE_MS unused. */
+ *  first MCP call, and let go at its release, a later claim of its run, or at the first sweep after its lease ran out
+ *  with no release. */
 export class ServedMcp {
   readonly #deps: McpProxyDeps;
-  readonly #served = new Map<string, Promise<Served | undefined>>();
-  constructor(deps: McpProxyDeps) {
+  readonly #served = new Map<string, { readonly claim: Claim; readonly made: Promise<Served | undefined> }>();
+  readonly #sweep: NodeJS.Timeout;
+  constructor(deps: McpProxyDeps, sweepMs = HELD_SWEEP_MS) {
     this.#deps = deps;
+    this.#sweep = setInterval(() => void this.#lapsed(), sweepMs);
+    this.#sweep.unref();
+  }
+
+  /** How many claims it holds: for tests. */
+  get size(): number {
+    return this.#served.size;
   }
 
   /** The claim's pin and servers' state; null when its revision grants no MCP tool. */
@@ -131,6 +139,9 @@ export class ServedMcp {
       this.#deps.log(`run ${claim.runId}: its runner sent the MCP server ${server} ${refused}, which its pin does not hold`);
       throw new McpProxyRefused(403, "mcp_method", `run ${claim.runId}'s agent may not send the MCP server ${server} ${refused}: its pin holds no such tool`);
     }
+    // The credential checked here, before every request, as the gateway's beforeCall checks it before every call: a server
+    // removed, signed out or moved since is refused though the runner never asked mcp:check.
+    await served.step.beforeCall(server, signal);
     const entry = served.step.credentials[server];
     // Its entry as the claim step holds it now: gone (removed since), unopened (signed out, damaged, blocked), moved off
     // its pinned URL, or past a minted token's end are each refused, nothing sent.
@@ -160,7 +171,6 @@ export class ServedMcp {
       await upstream.body?.cancel().catch(() => undefined);
       throw new McpProxyRefused(502, "mcp_redirect", `The MCP server ${server} answered a redirect (HTTP ${upstream.status}), which is never followed.`);
     }
-    served.used = Date.now();
     const answered: Record<string, string> = { [MCP_PROXIED_HEADER]: "1" };
     for (const name of MCP_ANSWER_HEADERS) {
       const value = upstream.headers.get(name);
@@ -172,16 +182,26 @@ export class ServedMcp {
 
   /** Lets go of the claim's MCP of every claim of `runId` but the one at `epoch` (none: all of them). */
   forget(runId: string, epoch?: number): void {
-    for (const [key, served] of this.#served) {
-      if (!key.startsWith(`${runId}:`) || key === `${runId}:${epoch}`) continue;
-      this.#served.delete(key);
-      void served.then((made) => made?.stop.abort(), () => undefined);
-    }
+    for (const key of [...this.#served.keys()]) if (key.startsWith(`${runId}:`) && key !== `${runId}:${epoch}`) this.#drop(key);
   }
 
-  /** Lets go of every claim's MCP. */
+  /** Lets go of every claim's MCP: the API closes. */
   close(): void {
-    for (const key of [...this.#served.keys()]) this.forget(key.slice(0, key.indexOf(":")));
+    clearInterval(this.#sweep);
+    for (const key of [...this.#served.keys()]) this.#drop(key);
+  }
+
+  #drop(key: string): void {
+    const held = this.#served.get(key);
+    this.#served.delete(key);
+    void held?.made.then((made) => made?.stop.abort(), () => undefined);
+  }
+
+  /** Lets go of each claim's MCP whose lease ran out with no release. */
+  async #lapsed(): Promise<void> {
+    for (const [key, held] of [...this.#served]) {
+      if (this.#served.get(key) === held && (await claimLapsed(this.#deps.store, held.claim)) && this.#served.get(key) === held) this.#drop(key);
+    }
   }
 
   /** The claim's MCP, for a call of `server`: refused unless the claim's revision grants it, as its pin holds it. */
@@ -195,19 +215,16 @@ export class ServedMcp {
   }
 
   #of(claim: Claim): Promise<Served | undefined> {
-    this.#sweep();
     const key = `${claim.runId}:${claim.epoch}`;
-    let made = this.#served.get(key);
-    if (!made) {
+    let held = this.#served.get(key);
+    if (!held) {
       this.forget(claim.runId, claim.epoch);
-      made = this.#open(claim);
-      made.catch(() => this.#served.get(key) === made && this.#served.delete(key));
-      this.#served.set(key, made);
+      held = { claim, made: this.#open(claim) };
+      const kept = held;
+      kept.made.catch(() => this.#served.get(key) === kept && this.#served.delete(key));
+      this.#served.set(key, held);
     }
-    return made.then((served) => {
-      if (served) served.used = Date.now();
-      return served;
-    });
+    return held.made;
   }
 
   async #open(claim: Claim): Promise<Served | undefined> {
@@ -251,23 +268,10 @@ export class ServedMcp {
     stop.signal.addEventListener("abort", () => step.release(), { once: true });
     try {
       const reach = await mcpReach({ store, claim, ...common, ...(this.#deps.fetch ? { fetch: this.#deps.fetch } : {}) }, step.pin);
-      return { step, reach, stop, used: Date.now() };
+      return { step, reach, stop };
     } catch (error) {
       stop.abort();
       throw error;
-    }
-  }
-
-  /** Lets go of each claim's MCP unused for IDLE_MS: a claim whose lease lapsed with no release. */
-  #sweep(): void {
-    const now = Date.now();
-    for (const [key, served] of this.#served) {
-      void served.then((made) => {
-        if (made && now - made.used > IDLE_MS && this.#served.get(key) === served) {
-          this.#served.delete(key);
-          made.stop.abort();
-        }
-      }, () => undefined);
     }
   }
 }

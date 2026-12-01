@@ -23,7 +23,7 @@ const { mcpForRemoteClaim } = await import("../dist/runner/mcp-run.js");
 const { remoteMcp } = await import("../dist/runner/remote-mcp.js");
 const { heldRedactor, keepText } = await import("../dist/runner/redact.js");
 const { sealMcpCredential } = await import("../dist/store/index.js");
-const { MCP_PROXIED_HEADER } = await import("../dist/runner-api/mcp-proxy.js");
+const { MCP_PROXIED_HEADER, ServedMcp } = await import("../dist/runner-api/mcp-proxy.js");
 
 const KEY = randomBytes(32);
 const HOUR = 3_600_000;
@@ -234,4 +234,45 @@ test("D5: an SSE answer streams through the server event by event, each event cu
   assert.ok(!text.includes(CANARY));
   assert.equal(heard.length, 1);
   assert.equal(heard[0].authorization, `Bearer ${CANARY}`, "the server's credential, never the runner's header");
+});
+
+test("D5: a server removed while the claim is held: a forwarded request is refused though the runner never asked mcp:check, and nothing reaches it", async (t) => {
+  const { server, registry, api, port, data } = await setup(t);
+  const fake = await startFakeMcp({ token: CANARY });
+  t.after(() => fake.close());
+  await registry.save("fake", { url: fake.url, auth: { type: "bearer", token: CANARY } });
+  const agent = await grantedAgent(server, "r", ["mcp:fake/add"]);
+  const claim = await claimedVia(server, port, "run-r", agent);
+  const { mcp } = await remoteMcpOf(t, port, claim, data);
+  assert.deepEqual(await call(mcp, "fake", "add"), { text: "5" }, "the credential works while it is saved");
+  await registry.remove("fake");
+  const heard = fake.log.length;
+  const asked = { method: "POST", headers: { accept: "application/json, text/event-stream", "content-type": "application/json" }, body: JSON.stringify({ jsonrpc: "2.0", id: 9, method: "tools/call", params: { name: "add", arguments: { a: 1, b: 1 } } }) };
+  const skipped = await api.call("POST", `/v2/runner/claims/${claim.runId}/mcp/fake`, { token: port.tokenOf(claim), epoch: claim.epoch, body: asked });
+  assert.equal(skipped.status, 403, JSON.stringify(skipped.body));
+  assert.equal(skipped.body.error.code, "mcp_unusable");
+  assert.equal(fake.log.length, heard, "the removed server heard nothing with its old credential");
+});
+
+test("D5: a claim whose lease ran out with no release has its MCP let go by the server's sweep", async (t) => {
+  const { server, clock, registry, port } = await setup(t);
+  const fake = await startFakeMcp({ token: CANARY });
+  t.after(() => fake.close());
+  await registry.save("fake", { url: fake.url, auth: { type: "bearer", token: CANARY } });
+  const agent = await grantedAgent(server, "l", ["mcp:fake/add"]);
+  const claim = await claimedVia(server, port, "run-l", agent);
+  const served = new ServedMcp({ store: server, sealKey: KEY, env: {}, log: () => {}, loopback: true }, 50);
+  t.after(() => served.close());
+  assert.ok(await served.open({ ...claim, until: 0, from: "running" }));
+  assert.equal(served.size, 1);
+  await new Promise((resolve) => setTimeout(resolve, 200));
+  assert.equal(served.size, 1, "kept while its lease holds");
+  clock.skewMs += 11 * HOUR;
+  try {
+    const end = Date.now() + 5_000;
+    while (served.size > 0 && Date.now() < end) await new Promise((resolve) => setTimeout(resolve, 25));
+    assert.equal(served.size, 0, "let go once its lease ran out");
+  } finally {
+    clock.skewMs -= 11 * HOUR;
+  }
 });

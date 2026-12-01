@@ -337,7 +337,7 @@ All under `packages/serve/src/`.
 |---|---|---|
 | Server down or restarting | Renew and commit calls fail. The runner retries with backoff inside the lease budget (30 s lease, renew every 10 s). Once the lease lapses, the claim is lost, the epoch bumps on reclaim, and the existing recovery path resumes the run elsewhere. | Server deploys with no gap (two instances, rolling) or a longer remote lease (open decision D2). This is a new coupling: today's runners don't need the server to be up. |
 | Network partition, runner alive | Same as above. Fencing stays on the DB, so a late commit with an old epoch is refused. There is no split brain. | none needed |
-| Server bug in claim scope | Cross-tenant read through the API | One table for both channels; the custody matrix (T2); mutants M1-M13 |
+| Server bug in claim scope | Cross-tenant read through the API | One table for both channels; the custody matrix (T2); mutants M1-M14 |
 | Runner key stolen | Inside the private network: the attacker can act as one runner, up to the cap. Outside it: useless. | Private port and CIDR check; live-runner cap; alerts on `hello` anomalies; rotation with two accepted keys |
 | A run on the same uid steals a claim token | Grants that run's own claim only | Accepted by the threat model |
 | Mixed versions: a legacy runner on the DB, a remote runner on the API | Both claim through the same SQL. A legacy reclaim bumps the epoch, which kills the remote runner's token. | T9 |
@@ -432,6 +432,7 @@ must be killed by the named test, and CI fails if one survives.
 | M11 | send an MCP request before its claim token is checked | another run's token is refused at the MCP routes |
 | M12 | hand an MCP answer back uncut | a server that echoes its credential |
 | M13 | let an MCP request call a tool its pin does not hold | an unpinned tool is refused |
+| M14 | send an MCP request on the credential as opened, unchecked since | a server removed mid-claim is refused |
 
 **Models.** `spec/receipts/Receipts.tla` assumes fenced, atomic commits. Commits stay one server transaction under the
 same epoch fence, so the model does not move. Say so in the pull request, as `AGENTS.md` asks.

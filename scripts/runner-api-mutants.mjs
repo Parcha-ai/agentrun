@@ -80,9 +80,9 @@ export const MUTANTS = [
     killedBy: "the claim cap",
   },
   {
-    id: "M9", name: "a claim's Archil call reaches the disk it names, whichever run's it is (the disk-ownership check dropped)",
+    id: "M9", name: "a claim's Archil call naming another run's disk is made instead of refused (the disk-ownership check dropped)",
     file: "runner-api/archil.js",
-    edits: [["if (named === undefined || disk !== made.disk.id) {", "if (named === undefined) {"]],
+    edits: [["if (disk !== made.disk.id) {", "if (false) {"]],
     tests: ["runner-api-archil.test.mjs"],
     killedBy: "D3a: another run's disk is refused",
   },
@@ -113,6 +113,13 @@ export const MUTANTS = [
     edits: [["if (refused !== undefined) {", "if (false) {"]],
     tests: ["runner-api-mcp.test.mjs"],
     killedBy: "D5: a server the claim's agent is not granted is refused, and so is a tool its pin does not hold",
+  },
+  {
+    id: "M14", name: "an MCP request is sent on the credential the claim opened, unchecked since (a server removed mid-claim still reached)",
+    file: "runner-api/mcp-proxy.js",
+    edits: [["await served.step.beforeCall(server, signal);\n        const entry", "const entry"]],
+    tests: ["runner-api-mcp.test.mjs"],
+    killedBy: "D5: a server removed while the claim is held",
   },
 ];
 

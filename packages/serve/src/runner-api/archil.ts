@@ -3,7 +3,8 @@
 // archilClaim: the server's Archil settings, its key, and the run's own disk, resolved by run-disk.ts from the claim's run,
 // never from what the runner names), and the runner's ArchilDisk (runner/remote-archil.ts) calls the disk's file API and
 // serverless exec through the claim's routes:
-//  - each call names the disk it is for, and is refused unless that is the claim's own disk;
+//  - each call names the disk it is for, and is refused unless that is the claim's own disk; a write bigger than one
+//    request crosses in staged pieces (`archil:stage`) and is made on the disk in one call, so a create stays atomic;
 //  - only the ArchilDisk calls a run's Workspace makes are taken (ARCHIL_CALLS), their answers and errors data alone, an
 //    error's words cut of the key;
 //  - the run's mount credential is minted, revoked and taken on here (`archil:mount`, `archil:revoke`, `archil:inherit`),
@@ -21,6 +22,8 @@ import type { ArchilDisk, ArchilDiskOptions } from "../workspace/archil-disk.js"
 import { JANITOR_EVERY_MS, keptMountRevoke } from "../workspace/computer-janitor.js";
 import { type MountRevokeStart, sweepMountRevokes } from "../workspace/mount-revoke-left.js";
 import { scrub } from "../mcp-wire.js";
+import { SAVE_MAX_BYTES } from "../web-save.js";
+import { claimLapsed, HELD_SWEEP_MS } from "./held-claims.js";
 
 /** The ArchilDisk calls a runner's Workspace makes on its run's disk, and whether each one writes (sent once, never again). */
 export const ARCHIL_CALLS: ReadonlyMap<string, { readonly write: boolean }> = new Map([
@@ -58,16 +61,33 @@ export interface ArchilProxyDeps {
 /** What the runner is told of the claim's disk: never its key. */
 export type ArchilOpened = { readonly disk: string; readonly region: string; readonly image: ArchilClaim["image"]; readonly diskKind: ArchilClaim["diskKind"] };
 
+/** The most bytes one staged piece of a write carries across the runner API (archil:stage): well under its 32 MiB body
+ *  bound once base64 and JSON are added. A write past it crosses in pieces and is made on the disk in one call. */
+export const STAGE_PIECE_BYTES = 8 * 1024 * 1024;
+/** The most bytes one claim holds staged at once: the biggest write a run's process makes (big-writes.ts BIG_WRITE_MAX). */
+export const STAGED_MAX_BYTES = SAVE_MAX_BYTES;
+/** The calls whose second argument is the bytes written, which may be staged ({ staged: <upload> }). */
+const WRITES: ReadonlySet<string> = new Set(["putObject", "createObject", "appendObject"]);
+const UPLOAD = /^[A-Za-z0-9_-]{8,64}$/;
+
 /** The Archil claim of each claim the server answers for, by run and epoch: made at the claim's first Archil call, its
- *  values let go at its release or at a later claim of its run (ArchilClaim.release, which leaves an owed remove for the
- *  janitor). */
+ *  values let go at its release, at a later claim of its run, or at the first sweep after its lease ran out with no
+ *  release (ArchilClaim.release, which leaves an owed remove for the janitor). */
 export class ServedArchil {
   readonly #deps: ArchilProxyDeps;
-  readonly #claims = new Map<string, Promise<ArchilClaim | undefined>>();
-  /** Each disk the server holds open for a claim, by its id: a call reaches the one it names, once that is its claim's. */
-  readonly #disks = new Map<string, ArchilDisk>();
-  constructor(deps: ArchilProxyDeps) {
+  readonly #claims = new Map<string, { readonly claim: Claim; readonly made: Promise<ArchilClaim | undefined> }>();
+  /** Each claim's staged writes, by its key and the upload's name. */
+  readonly #staged = new Map<string, Map<string, Buffer[]>>();
+  readonly #sweep: NodeJS.Timeout;
+  constructor(deps: ArchilProxyDeps, sweepMs = HELD_SWEEP_MS) {
     this.#deps = deps;
+    this.#sweep = setInterval(() => void this.#lapsed(), sweepMs);
+    this.#sweep.unref();
+  }
+
+  /** How many claims it holds: for tests. */
+  get size(): number {
+    return this.#claims.size;
   }
 
   /** The claim's disk as the runner is told it; null when the server keeps no Archil disk (Mode 1). */
@@ -76,21 +96,38 @@ export class ServedArchil {
     return made ? { disk: made.disk.id, region: made.region, image: made.image, diskKind: made.diskKind } : null;
   }
 
-  /** One ArchilDisk call of the claim's own disk: `disk`, the one the runner names, must be it. */
+  /** One ArchilDisk call of the claim's own disk: `disk`, the one the runner names, must be it. A write whose bytes were
+   *  staged (`{ staged }`) is made from them, whole, in this one call. */
   async call(claim: Claim, disk: unknown, method: string, args: readonly unknown[]): Promise<unknown> {
     if (!ARCHIL_CALLS.has(method)) throw new ArchilProxyRefused(400, "bad_request", `the runner API makes no Archil call ${JSON.stringify(method)}`);
     const made = await this.#made(claim);
-    const named = typeof disk === "string" ? this.#disks.get(disk) : undefined;
-    if (named === undefined || disk !== made.disk.id) {
+    if (disk !== made.disk.id) {
       this.#deps.log(`run ${claim.runId}: its runner named the Archil disk ${JSON.stringify(disk)}, which is not its run's`);
       throw new ArchilProxyRefused(403, "archil_disk", `run ${claim.runId}'s runner may call its own run's Archil disk alone, not ${JSON.stringify(disk)}`);
     }
-    const fn = (named as unknown as Record<string, (...a: unknown[]) => Promise<unknown>>)[method]!;
+    const given = WRITES.has(method) ? [args[0], this.#bytesOf(claim, args[1])] : [...args];
+    const fn = (made.disk as unknown as Record<string, (...a: unknown[]) => Promise<unknown>>)[method]!;
     try {
-      return await fn.apply(named, [...args]);
+      return await fn.apply(made.disk, given);
     } catch (error) {
       throw cutOf(error, made.secrets);
     }
+  }
+
+  /** A piece of a write's bytes kept for the claim under `upload`, until the write that names it: its size so far. */
+  async stage(claim: Claim, upload: unknown, bytes: unknown): Promise<number> {
+    await this.#made(claim);
+    if (typeof upload !== "string" || !UPLOAD.test(upload) || !Buffer.isBuffer(bytes)) throw new ArchilProxyRefused(400, "bad_request", "archil:stage takes { upload, bytes }");
+    if (bytes.byteLength > STAGE_PIECE_BYTES) throw new ArchilProxyRefused(413, "too_large", `a staged piece holds at most ${STAGE_PIECE_BYTES} bytes`);
+    const key = keyOf(claim);
+    const uploads = this.#staged.get(key) ?? new Map<string, Buffer[]>();
+    const held = [...uploads.values()].flat().reduce((sum, one) => sum + one.byteLength, 0);
+    if (held + bytes.byteLength > STAGED_MAX_BYTES) throw new ArchilProxyRefused(413, "too_large", `a claim holds at most ${STAGED_MAX_BYTES} bytes staged`);
+    const pieces = uploads.get(upload) ?? [];
+    pieces.push(bytes);
+    uploads.set(upload, pieces);
+    this.#staged.set(key, uploads);
+    return pieces.reduce((sum, one) => sum + one.byteLength, 0);
   }
 
   /** The run's mount credential's token, minted for the claim (ArchilClaim.token). */
@@ -120,13 +157,38 @@ export class ServedArchil {
 
   /** Lets go of the Archil claim of every claim of `runId` but the one at `epoch` (none: all of them). */
   forget(runId: string, epoch?: number): void {
-    for (const [key, made] of this.#claims) {
-      if (!key.startsWith(`${runId}:`) || key === `${runId}:${epoch}`) continue;
-      this.#claims.delete(key);
-      void made.then((claim) => {
-        if (claim && this.#disks.get(claim.disk.id) === claim.disk) this.#disks.delete(claim.disk.id);
-        claim?.release();
-      }, () => undefined);
+    for (const key of [...this.#claims.keys()]) if (key.startsWith(`${runId}:`) && key !== `${runId}:${epoch}`) this.#drop(key);
+  }
+
+  /** Lets go of the claim held under `key`: its staged writes, its values. */
+  #drop(key: string): void {
+    const held = this.#claims.get(key);
+    this.#claims.delete(key);
+    this.#staged.delete(key);
+    void held?.made.then((made) => made?.release(), () => undefined);
+  }
+
+  /** Lets go of every claim: the API closes. */
+  close(): void {
+    clearInterval(this.#sweep);
+    for (const key of [...this.#claims.keys()]) this.forget(key.slice(0, key.indexOf(":")));
+  }
+
+  /** A write's bytes: given, or staged under the upload it names (taken, so they are made once). */
+  #bytesOf(claim: Claim, given: unknown): unknown {
+    if (typeof given !== "object" || given === null || Buffer.isBuffer(given) || !("staged" in given)) return given;
+    const upload = (given as { staged: unknown }).staged;
+    const uploads = this.#staged.get(keyOf(claim));
+    const pieces = typeof upload === "string" ? uploads?.get(upload) : undefined;
+    if (!pieces) throw new ArchilProxyRefused(400, "bad_request", `no write is staged as ${JSON.stringify(upload)} for this claim`);
+    uploads!.delete(upload as string);
+    return Buffer.concat(pieces);
+  }
+
+  /** Lets go of each claim whose lease ran out with no release. */
+  async #lapsed(): Promise<void> {
+    for (const [key, held] of [...this.#claims]) {
+      if (this.#claims.get(key) === held && (await claimLapsed(this.#deps.store, held.claim)) && this.#claims.get(key) === held) this.#drop(key);
     }
   }
 
@@ -137,15 +199,17 @@ export class ServedArchil {
   }
 
   #of(claim: Claim): Promise<ArchilClaim | undefined> {
-    const key = `${claim.runId}:${claim.epoch}`;
-    let made = this.#claims.get(key);
-    if (!made) {
+    const key = keyOf(claim);
+    let held = this.#claims.get(key);
+    if (!held) {
       this.forget(claim.runId, claim.epoch);
-      made = this.#open(claim);
-      made.catch(() => this.#claims.get(key) === made && this.#claims.delete(key));
-      this.#claims.set(key, made);
+      const made = this.#open(claim);
+      held = { claim, made };
+      const kept = held;
+      made.catch(() => this.#claims.get(key) === kept && this.#claims.delete(key));
+      this.#claims.set(key, held);
     }
-    return made;
+    return held.made;
   }
 
   async #open(claim: Claim): Promise<ArchilClaim | undefined> {
@@ -157,17 +221,17 @@ export class ServedArchil {
     const read = readLaunchBody((await store.runs.launch(claim.runId)).body);
     const launch = read && launchOnItsDisk(read);
     // The run's own disk (run-disk.ts): its launch's, else its agent's. Never one the runner names.
-    const made = await archilClaim({
+    return archilClaim({
       settings, keys: store.sealedKeys, sealKey: this.#deps.sealKey, signal: new AbortController().signal, env, log: this.#deps.log,
       mount: { runId: claim.runId, epoch: claim.epoch, ttlMs: MOUNT_TTL_MS },
       run: { agentId: run.agentId, ...(launch?.archilDisk ? { launch: launch.archilDisk } : {}), store },
       ...(this.#deps.control ? { control: this.#deps.control } : {}),
       ...(this.#deps.makeDisk ? { makeDisk: this.#deps.makeDisk } : {}),
     });
-    this.#disks.set(made.disk.id, made.disk);
-    return made;
   }
 }
+
+const keyOf = (claim: Pick<Claim, "runId" | "epoch">): string => `${claim.runId}:${claim.epoch}`;
 
 /** `error` as the runner is told it: its words and its `message` cut of every value the claim holds (the account key, a
  *  minted token), its other fields (an HTTP `status`, a code, a disk and region) kept. */

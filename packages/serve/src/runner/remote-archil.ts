@@ -4,7 +4,8 @@
 // server said is the claim's; the run's mount credential minted, revoked and taken on there. The Workspace over it
 // (workspace/archil.ts) is a runner on the store's, so Mode 2's tools behave the same. A call that may have changed the
 // disk (a write, an exec) is sent once and never again (RemoteRunnerPort.callClaim `write`).
-import { ARCHIL_CALLS, type ArchilOpened } from "../runner-api/archil.js";
+import { randomBytes } from "node:crypto";
+import { ARCHIL_CALLS, type ArchilOpened, STAGE_PIECE_BYTES } from "../runner-api/archil.js";
 import { encodeWire } from "../runner-api/wire.js";
 import type { Claim } from "../store/store.js";
 import type { ArchilClaim } from "../workspace/archil-claim.js";
@@ -24,12 +25,22 @@ export async function remoteArchilClaim(port: Pick<RemoteRunnerPort, "callClaim"
       throw missingOf(error, opened);
     }
   };
+  /** A write: its bytes in the call, or past STAGE_PIECE_BYTES staged first in pieces and named, so the server makes it
+   *  on the disk whole, in one call (a create stays a create). */
+  const write = async (method: string, key: string, body: Uint8Array): Promise<never> => {
+    if (body.byteLength <= STAGE_PIECE_BYTES) return call(method, [key, body]);
+    const upload = randomBytes(12).toString("base64url");
+    for (let at = 0; at < body.byteLength; at += STAGE_PIECE_BYTES) {
+      await port.callClaim(claim, "/archil:stage", { upload, bytes: encodeWire(body.subarray(at, at + STAGE_PIECE_BYTES)) }, null, true);
+    }
+    return call(method, [key, { staged: upload }]);
+  };
   const disk: ArchilDisk = {
     id: opened.disk,
     getRange: (key, range) => call("getRange", [key, range]),
-    putObject: (key, body) => call("putObject", [key, body]),
-    createObject: (key, body) => call("createObject", [key, body]),
-    appendObject: (key, body) => call("appendObject", [key, body]),
+    putObject: (key, body) => write("putObject", key, body),
+    createObject: (key, body) => write("createObject", key, body),
+    appendObject: (key, body) => write("appendObject", key, body),
     deleteObject: (key) => call("deleteObject", [key]),
     deleteObjects: (keys) => call("deleteObjects", [keys]),
     listPage: (prefix, options) => call("listPage", [prefix, options]),
