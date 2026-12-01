@@ -36,6 +36,7 @@
 // usage read (`unheld_quantity`) and in no cap.
 import { PROVIDERS } from "@parcha/agentrun-computer";
 import type { Refusal } from "@parcha/agentrun-kernel";
+import type { RunTools } from "@parcha/agentrun-kernel/kernel/cap";
 import { type PaidBooking, paidStep } from "./paid-calls.js";
 import { logLine } from "./print.js";
 
@@ -147,10 +148,9 @@ export function stretchAhead(usdPerSecond: number, room: number | undefined): St
   return { fits: "partial", seconds, usd: microUsd(usdPerSecond * seconds) };
 }
 
-/** The ledger's room for a step (RunLedger.paid room): the USD the budgets it draws on can still hold (NaN: unknown),
- *  undefined when the run has no cap. A run's process gets it across the run's channel, so it may answer with a promise.
- *  A ledger without it has no budget the meter can read, so every stretch is a whole one. */
-type Room = { room?(request: { chargedBy?: string; tool?: string }): number | undefined | Promise<number | undefined> };
+/** The ledger's room for a step (RunTools.room, as RunLedger.paid carries it): the USD the budgets it draws on can still
+ *  hold (NaN: unknown), undefined when the run has no cap. A ledger without it has no budget the meter can read, so every stretch is a whole one. */
+type Room = Pick<RunTools, "room">;
 
 /** The run's ledger as the meter books on it, the run's pause for a refusal of the next stretch, and whether its cap can
  *  judge a step now (`judges`, RunLedger.judges: false while the run's spec, whose cap it is, is still built). `judged`

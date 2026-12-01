@@ -22,6 +22,7 @@
 // unsent, as a priced MCP call is (mcp-gateway.ts).
 import type { Context } from "@earendil-works/chord/context";
 import type { Refusal } from "@parcha/agentrun-kernel";
+import type { RunTools } from "@parcha/agentrun-kernel/kernel/cap";
 import { type Harness, ROOT_CONVERSATION_ID, type Conversation, type Session, type ToolExecutionApi, type ToolRegistration, type Tx } from "@earendil-works/pi-durable";
 import { PROVIDERS } from "@parcha/agentrun-computer";
 import type { SessionCharge } from "@parcha/pi-browser";
@@ -79,10 +80,9 @@ type Hold = { usd: number; drop(): Promise<void> | void };
 type LedgerRefusal = Refusal;
 /** Up to the millionth of a dollar, so the cap's words name a figure never below the hold. */
 const microUsd = (usd: number) => Math.ceil(Math.round(usd * 1e12) / 1e6) / 1e6;
-/** The ledger's room for a step (RunLedger.paid room): the USD the budgets it draws on can still hold (NaN: unknown),
- *  undefined when the run has no cap. A run's process gets it across the run's channel, so it may answer with a promise.
- *  A ledger without it has no budget a reserve can be judged within. */
-type Room = { room?(request: { chargedBy?: string; tool?: string }): number | undefined | Promise<number | undefined> };
+/** The ledger's room for a step (RunTools.room, as RunLedger.paid carries it): the USD the budgets it draws on can still
+ *  hold (NaN: unknown), undefined when the run has no cap. A ledger without it has no budget a reserve can be judged within. */
+type Room = Pick<RunTools, "room">;
 /** A browser charge as its BROWSER_CHARGED record holds it. */
 type Booked = { tool: "browser"; charged_by: string; call: string | null; usd: number | null; seconds: number; tag: string; conversation: number; at: string; final: boolean; overbooked_s?: number };
 /** An open session: its conversation, its reserve, the through of its last charge and its last call. `refused`: the cap
