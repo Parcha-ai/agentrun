@@ -913,12 +913,12 @@ test('the connector is held to the same two rules on its own line: its package, 
   await bump(root, '0.1.0-beta.14');
   const held = spawnSync(process.execPath, [join(root, 'scripts/changes.mjs'), '--check', '--base', started], { cwd: root, encoding: 'utf8' });
   assert.equal(held.status, 0, held.stderr);
+  // Nor at a pre-release a release left it at: the tag has 0.1.11rc1, a shipped file changed since, and the version did not move.
   await setConnector('0.1.11rc1');
-  assert.equal(await stalePython(root, started, 'connector'), false, 'nor at a pre-release');
-  await setConnector('0.1.11.dev0');
-  await commitAll(git, 'release: the connector stays at its development version');
+  await commitAll(git, 'release: the connector at a release candidate');
   await git('tag', 'v0.1.0-beta.14');
   await writeFile(join(root, 'connector/src/agentrun_connector/cli.py'), 'START = 3\n');
+  assert.equal(await stalePython(root, started, 'connector'), false, 'nothing at its pre-release is published, whatever changed since');
   await setConnector('0.1.11');
   assert.equal(await stalePython(root, started, 'connector'), false, 'the release bumped it');
   assert.equal(await movedPython(root, started, 'connector'), null, 'a base on its development version had no line yet');
