@@ -1096,7 +1096,7 @@ const AZURE_BASE = { 'x-litellm-model-api-base': 'https://acme-east.openai.azure
 const OPENAI_BASE = { 'x-litellm-model-api-base': 'https://api.openai.com/v1' };
 
 test("a response's served host: the host of its gateway's api_base, lowercased, else none", async () => {
-  const { servedHostOf } = await import('@parcha/agentrun-kernel/testing');
+  const { servedHostOf } = await import('@parcha/agentrun-kernel/host');
   const host = (headers) => servedHostOf(new Headers(headers));
   assert.equal(host(AZURE_BASE), 'acme-east.openai.azure.com');
   assert.equal(host(OPENAI_BASE), 'api.openai.com');

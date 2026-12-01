@@ -8822,6 +8822,7 @@ class _GetRunUsageResponseLinesItemRequired(TypedDict):
 
 
 class GetRunUsageResponseLinesItem(_GetRunUsageResponseLinesItemRequired, total=False):
+    charged_by_fallback: Literal[True]
     absorbed: Literal["create_race"]
     so_far_usd: float
     unpriced: int
