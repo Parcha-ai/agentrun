@@ -285,3 +285,45 @@ test("an agent whose held listing a list built before the start is relisted at t
   assert.ok(Object.hasOwn(await store.settings.get(FOLDERS_SETTING), "agent-1"), "the build named its agent before it wrote the listing");
   assert.deepEqual(await start(t, store, at("active")), { marked: 1, written: 1 }, "its learning moved: its held listing is relisted");
 });
+
+test("a build whose write of its agent's fingerprint fails writes no listing, and the next build of it writes both", { timeout: 120_000 }, async (t) => {
+  const { store } = await storeOn(t);
+  await heldRuns(store, 0);
+  const sealKey = Buffer.alloc(32, 7);
+  const at = (status) => deps({ sealKey, statuses: async () => statusesAt(status) });
+  await start(t, store, at("pending"));
+  await store.runs.create({ id: "held-new", agentId: "agent-1", revisionId: "rev-1" }, { body: { input: { content: "File it." }, title: "t", place: { mode: "runner" } } });
+  const claim = await store.claim("held-new", "runner-a", { leaseMs: 60_000 });
+  const kept = { state: "merged", merged: "b".repeat(40), detail: "Waiting for your OK: workflow file-ticket.", workflows: [{ file: FLOW, name: "file-ticket", pending: true }] };
+  await store.runs.update(claim, { state: "ended" }, { also: [{ table: "learning_proposals", row: { turn: {}, proposal: kept } }] });
+  // The store refuses the first write of the fingerprints row.
+  let refuse = 1;
+  const settings = new Proxy(store.settings, { get: (target, key) => (key === "put" ? async (name, value) => { if (name === FOLDERS_SETTING && refuse-- > 0) throw new Error("the store is busy"); return target.put(name, value); } : typeof target[key] === "function" ? target[key].bind(target) : Reflect.get(target, key)) });
+  const flaky = new Proxy(store, { get: (target, key) => (key === "settings" ? settings : typeof target[key] === "function" ? target[key].bind(target) : Reflect.get(target, key)) });
+  const lister = createLister(flaky, () => at("pending"), { idleMs: Infinity });
+  t.after(() => lister.stop());
+  const mark = await store.runs.listMark("held-new");
+  await assert.rejects(lister.build("held-new", mark, at("pending")), /the store is busy/);
+  assert.equal((await store.runs.listings(["held-new"]))[0].behind, true, "no listing was written");
+  assert.equal((await lister.build("held-new", mark, at("pending"))).written, true);
+  assert.ok(Object.hasOwn(await store.settings.get(FOLDERS_SETTING), "agent-1"), "the second build named its agent");
+  await lister.stop();
+  assert.deepEqual(await start(t, store, at("active")), { marked: 1, written: 1 }, "so a start after its learning moved relists it");
+});
+
+test("a pass budget of 0 still builds one listing each pass", { timeout: 120_000 }, async (t) => {
+  const clock = { now: T0 };
+  const { store } = await storeOn(t, { clock });
+  await agentWithRevision(store);
+  await ended(store, 3);
+  const count = counted(store, clock, 30);
+  const timers = handTimers(t);
+  const lister = createLister(count.store, () => deps(), { now: () => clock.now, passMs: 0 });
+  t.after(() => lister.stop());
+  lister.start();
+  for (let pass = 1; pass <= 3; pass++) {
+    await timers.fire();
+    assert.equal(count.total(), pass, `pass ${pass} built one listing`);
+  }
+  assert.equal(timers.yields, 0, "one build a pass: no yield inside a pass");
+});

@@ -187,10 +187,11 @@ export function createLister(
     const listing = await listingOverStore(store, id, buildDeps);
     const agentId = listing ? String(listing.item.agent_id) : "";
     if (listing && listing.flags & LISTING_HELD && !folders.has(agentId)) {
-      folders.set(agentId, read.get(agentId));
       // Kept before the listing is written: a start after a stop between the two still finds the agent named, so it
-      // relists this listing if its learning moved meanwhile.
+      // relists this listing if its learning moved meanwhile. A write that fails fails the build, the listing unwritten,
+      // and the agent is not taken as met: the next build of one of its listings writes it again.
       if (statuses) await keepFolders(agentId, foldersOf(read.get(agentId) as ReadonlyMap<string, ItemStatus> | undefined), true);
+      folders.set(agentId, read.get(agentId));
     }
     const written = listing ? await store.runs.putListing(id, mark, listing) : false;
     return { listing, written };
@@ -257,18 +258,21 @@ export function createLister(
     let count = 0;
     let passed = 0;
     let spent = 0;
+    /** Whether this pass tried a build: each pass tries one, whatever its budget (0 included). */
+    let tried = false;
     const working: { id: string; mark: number }[] = [];
     /** Builds row `id` at `mark` unless this pass's budget is spent: false once it is. */
     const buildRow = async (id: string, mark: number, held: boolean): Promise<boolean> => {
-      if (closing || spent >= passMs) return false;
+      if (closing || (tried && spent >= passMs)) return false;
       const last = built.get(id);
       if ((held && last && now() - last.at < Math.max(minMs, 4 * last.ms)) || (failed.get(id) ?? -Infinity) > now() - LISTING_RETRY_MS) {
         passed++;
         return true;
       }
       // Each build after the first waits its turn on the event loop: requests that came in meanwhile are served first.
-      if (count > 0 || spent > 0) await new Promise<void>((resolve) => setImmediate(resolve));
+      if (tried) await new Promise<void>((resolve) => setImmediate(resolve));
       if (closing) return false;
+      tried = true;
       const start = now();
       let listing: RunListing | undefined;
       let written: boolean;
