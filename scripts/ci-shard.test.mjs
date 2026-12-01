@@ -157,6 +157,11 @@ test('a script of a shape ci-shard does not know fails the shard, naming it, bef
   assert.equal(listed.status, 0, listed.output);
   assert.match(listed.output, /npm exec -w @parcha\/agentrun-serve -c "node --test --test-timeout=600000 --test-concurrency=8 (?:--import=\S+ )?test\/[^"]*"/, listed.output);
   assert.match(listed.output, /npm run test -w @parcha\/pi-browser/, listed.output, 'a whole suite runs as its script is');
+  // Unset, a test has 3 minutes: a hung child process costs its shard 3, not 10. A slower test sets its own `timeout`.
+  const byDefault = await shard(t, dirname(dirname(script)), '--list', { CI_SHARD_TEST_TIMEOUT_MS: undefined });
+  assert.equal(byDefault.status, 0, byDefault.output);
+  assert.match(byDefault.output, /npm exec -w @parcha\/agentrun-serve -c "node --test --test-timeout=180000 /, byDefault.output);
+  assert.doesNotMatch(byDefault.output, /--test-timeout=600000/, byDefault.output);
 });
 
 test('a cancel that reaches ci-shard stops its suite as the limit does: SIGTERM to its group, SIGKILL 10 s on to what ignores it, and ci-shard exits with the signal\'s status', { timeout: 90_000 }, async (t) => {
