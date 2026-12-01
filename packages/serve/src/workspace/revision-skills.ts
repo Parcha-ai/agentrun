@@ -35,10 +35,14 @@ const bytesOf = (file: string | Uint8Array): Uint8Array => (typeof file === "str
  *  A file whose name folds to SKILL.md but is not exactly SKILL.md (`cite/skill.md`, `cite/SKILL.md.`) is skipped
  *  (shadowsSkillFile): it is never laid, and never in what this returns.
  *
+ *  `modes`: a moved project's skill modes, its pinned snapshot's (claim.ts movedSkills). A file this writes, and a
+ *  folder this makes, that has one is given it again after the lay: a written file is a new one, whose mode is the
+ *  Workspace's default, so a script the computer rewrote would lose its executable bit.
+ *
  *  Returns the run's skill files by path: the revision's, and the kind's `<name>/SKILL.md` where the kind brings one, so
  *  the run's skill list (the prompt's, or a harness's own) names it as it names the revision's. These, never the
  *  folder's files, are what the run's harness, its prompt and its read get at every claim. */
-export async function layOwnSkills(work: Workspace, skills: SkillTexts, options: { readonly computer?: string } = {}): Promise<SkillTexts> {
+export async function layOwnSkills(work: Workspace, skills: SkillTexts, options: { readonly computer?: string; readonly modes?: SkillModes } = {}): Promise<SkillTexts> {
   for (const path of Object.keys(skills)) {
     if (relativeSegments(path).length === 0) throw new WorkspaceError("ESCAPE", `the skill path ${JSON.stringify(path)} names no file under ${RUN_SKILLS_DIR}/`, { path });
   }
@@ -49,12 +53,18 @@ export async function layOwnSkills(work: Workspace, skills: SkillTexts, options:
   // Each file an own property of a plain object: assigned, a file named __proto__ would set the prototype instead.
   const texts: SkillTexts = Object.fromEntries(files);
   try {
-    await layExactly(work, texts);
+    const made = await layExactly(work, texts, options.modes !== undefined);
+    const moded = options.modes === undefined ? [] : made.filter((path) => options.modes!.has(path));
+    if (moded.length) await options.modes!.set(moded);
   } catch (error) {
     throw laidFailed(error);
   }
   return texts;
 }
+
+/** A moved project's skill modes (layOwnSkills `modes`): whether path `path` under `.agents/skills/` (a file's or a
+ *  folder's) has one, and setting each of `paths`' to its own in the run's folder. */
+export type SkillModes = { readonly has: (path: string) => boolean; readonly set: (paths: readonly string[]) => Promise<void> };
 
 /** Whether skill path `path` ends in a name a filesystem that folds names reads as SKILL.md (paths.ts foldedName:
  *  `skill.md`, `Skill.MD`, `SKILL.md.`) and is not exactly SKILL.md. On a server whose disk folds names it is the
@@ -68,8 +78,11 @@ function shadowsSkillFile(path: string): boolean {
 /** `.agents/skills/` in `work` made `texts` exactly (layOwnSkills). What is there is asked with stat, which answers a
  *  missing path with undefined: no error is read as "not there", so no check of an error's class decides it (a run's own
  *  process gets its errors over its channel, where beta.50 lost WorkspaceError's class and failed every new run that had
- *  a skill). */
-async function layExactly(work: Workspace, texts: SkillTexts): Promise<void> {
+ *  a skill).
+ *
+ *  With `made`, returns the paths it made under `.agents/skills/`: each file it wrote, and each folder that was not there
+ *  before one of them was written; else none. */
+async function layExactly(work: Workspace, texts: SkillTexts, made = false): Promise<string[]> {
   const wanted = new Map(Object.entries(texts).map(([path, file]) => [path, bytesOf(file)]));
   // Every folder on the way to a skill file, by its path under .agents/skills/.
   const folders = new Set<string>();
@@ -118,7 +131,7 @@ async function layExactly(work: Workspace, texts: SkillTexts): Promise<void> {
   const agents = await work.stat(AGENTS_DIR);
   if (agents?.kind === "link") {
     if (wanted.size) throw new WorkspaceError("ESCAPE", `${AGENTS_DIR} is a link, which is never followed or written through`, { path: AGENTS_DIR });
-    return;
+    return [];
   }
   if (agents !== undefined && agents.kind !== "dir") await work.remove(AGENTS_DIR, { force: true });
   else if (agents !== undefined) {
@@ -128,7 +141,16 @@ async function layExactly(work: Workspace, texts: SkillTexts): Promise<void> {
     else if (there !== undefined && there.kind !== "dir") await work.remove(RUN_SKILLS_DIR, { force: true });
     else if (there !== undefined) await walk("");
   }
-  for (const [path, text] of Object.entries(texts)) if (!right.has(path)) await work.write(at(path), text);
+  const written = Object.keys(texts).filter((path) => !right.has(path));
+  // The folders on the way to a file to write that are not there: writing it makes them.
+  const missing: string[] = [];
+  if (made) {
+    for (const folder of [...folders].sort()) {
+      if (written.some((path) => path.startsWith(`${folder}/`)) && (await work.stat(at(folder))) === undefined) missing.push(folder);
+    }
+  }
+  for (const path of written) await work.write(at(path), texts[path]!);
+  return made ? [...missing, ...written] : [];
 }
 
 /** A lay's failure, saying it was the lay of the run's skills: a WorkspaceError keeps its code, its path and its words

@@ -4,12 +4,12 @@ import type { SourceSnapshot } from "../native/source-snapshot-types.js";
 import type { RunLaunch } from "../run-launch.js";
 import type { SkillTexts } from "../skills.js";
 import type { RevisionRow, RunRow, Store } from "../store/store.js";
-import { layOwnSkills, RUN_SKILLS_DIR } from "../workspace/revision-skills.js";
+import { layOwnSkills, RUN_SKILLS_DIR, type SkillModes } from "../workspace/revision-skills.js";
 import type { Workspace } from "../workspace/workspace.js";
 import { verifySourceProject } from "./projects.js";
 import { readSourceSnapshot, seedEntries, SnapshotError } from "./snapshots.js";
 import { sourceSyncOf } from "./types.js";
-import { sourceRunControl, sourceSnapshotReader, type SourceWorkspaceOptions } from "./workspace.js";
+import { runModes, sourceRunControl, sourceSnapshotReader, type SourceWorkspaceOptions } from "./workspace.js";
 
 export async function verifyPlacedProject(store: Store, run: RunRow, revision: RevisionRow, launch: RunLaunch, options: SourceWorkspaceOptions): Promise<boolean> {
   const binding = sourceSyncOf(revision.body), placed = launch.sourceProject;
@@ -25,15 +25,19 @@ export async function verifyPlacedProject(store: Store, run: RunRow, revision: R
  * bytes, read from the immutable, digest-checked snapshot store, never from the run's folder, which the run's computer
  * can write. They are laid there again exactly at every claim (layOwnSkills), with the host's computer-kind guidance
  * beside them unless an authored skill took that name, and the run's read answers a path there from them. A moved run
- * reads its skills on demand, so its prompt names each by its SKILL.md alone. */
+ * reads its skills on demand, so its prompt names each by its SKILL.md alone. A file or folder there the lay makes
+ * afresh gets the snapshot's mode again, as the seed gave it (workspace.ts runModes): a script stays executable. */
 export async function movedSkills(store: Store, run: RunRow, launch: RunLaunch, work: Workspace, options: SourceWorkspaceOptions, computer?: string): Promise<SkillTexts> {
   const reader = await sourceSnapshotReader(store, run.agentId, options);
   let snapshot: SourceSnapshot;
   try { snapshot = await readSourceSnapshot(reader.workspace, launch.sourceProject!.digest); } finally { await reader.end(); }
   const root = `${RUN_SKILLS_DIR}/`;
-  const files = seedEntries(snapshot).filter(entry => entry.type === "file" && entry.path.startsWith(root))
-    .map(entry => [entry.path.slice(root.length), textOrBytes(Buffer.from(snapshot.blobs[entry.sha256!]!, "base64"))] as const);
-  return layOwnSkills(work, Object.fromEntries(files), { computer });
+  const skills = new Map(seedEntries(snapshot).filter(entry => entry.path.startsWith(root)).map(entry => [entry.path.slice(root.length), entry] as const));
+  const files = [...skills].filter(([, entry]) => entry.type === "file")
+    .map(([path, entry]) => [path, textOrBytes(Buffer.from(snapshot.blobs[entry.sha256!]!, "base64"))] as const);
+  const apply = runModes(reader.mode, options, run.agentId, run.id);
+  const modes: SkillModes = { has: path => skills.has(path), set: paths => apply(work, paths.map(path => skills.get(path)!)) };
+  return layOwnSkills(work, Object.fromEntries(files), { computer, modes });
 }
 
 /** A skill file as its text when its bytes are UTF-8, and as its bytes when they are not (an image, a binary asset). */
