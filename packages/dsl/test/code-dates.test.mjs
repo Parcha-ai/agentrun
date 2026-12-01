@@ -76,10 +76,20 @@ const RETURN_WINDOW = {
   root: { node: 'code', label: 'window', code: "s => ({ result: { days: dates.daysBetween(s.ordered, s.today), within_window: dates.daysBetween(s.ordered, s.today) <= 30, deadline: dates.addDays(s.ordered, 30) } })" },
 };
 
+test('a dry run synthesizes only a plain string date; any other format still stands it down', async () => {
+  const withInput = (ordered) => ({ ...RETURN_WINDOW, schemas: { ...schemas, In: { ...schemas.In, properties: { ...schemas.In.properties, ordered } } } });
+  for (const ordered of [{ type: 'string', format: 'date-time' }, { type: 'string', format: 'date', pattern: '^2' }, { type: 'string', format: 'date', minLength: 11 }]) {
+    const dry = await dryRunWorkflow(withInput(ordered));
+    assert.equal(dry.status, 'not_run', JSON.stringify({ ordered, dry }));
+  }
+});
+
 test('a workflow uses them: it validates, dry-runs on synthesized dates and runs', async () => {
   assert.deepEqual(validateWorkflow(RETURN_WINDOW, { input: { ordered: '2026-11-15', today: '2026-12-01' } }), { ok: true });
-  const dry = await dryRunWorkflow(RETURN_WINDOW);
-  assert.equal(dry.ok, true, JSON.stringify(dry));
+  let synthesized;
+  const dry = await dryRunWorkflow(RETURN_WINDOW, { onOutput: (value) => { synthesized = value; } });
+  assert.deepEqual(dry, { ok: true, status: 'passed' });
+  assert.deepEqual(synthesized, { days: 0, within_window: true, deadline: '2001-03-05' });
   const done = await runWorkflow(RETURN_WINDOW, { ordered: '2026-10-30', today: '2026-12-01' }, {});
   assert.deepEqual(done.output, { days: 32, within_window: false, deadline: '2026-11-29' });
 });

@@ -96,6 +96,7 @@ function synthesize(schema: unknown, definitions: Record<string, unknown>, depth
     return Array.from({ length }, () => synthesize(spec.items, definitions, depth + 1, spend));
   }
   if (type === "string") {
+    if (synthesizableDate(spec)) return (charge(spend, 0, SYNTHETIC_DATE.length), SYNTHETIC_DATE);
     if (spec.maxLength === 0) return "";
     const min = Number.isInteger(spec.minLength) ? spec.minLength : 1;
     charge(spend, 0, Math.max(1, min));
@@ -147,10 +148,19 @@ function synthesize(schema: unknown, definitions: Record<string, unknown>, depth
   return "x";
 }
 
+// A calendar date (`format: "date"`, YYYY-MM-DD) is the one format synthesis writes, so a code node's `dates` helpers
+// run on a real date in a dry run. Fixed, like every synthesized value.
+const SYNTHETIC_DATE = "2001-02-03";
+function synthesizableDate(spec: Record<string, any>): boolean {
+  return spec.format === "date" && (Array.isArray(spec.type) ? spec.type[0] : spec.type) === "string"
+    && !(spec.minLength > SYNTHETIC_DATE.length) && !(spec.maxLength < SYNTHETIC_DATE.length);
+}
+
 function unsupportedConstructs(schema: unknown, path: string, found: string[], depth = 0): string[] {
   if (depth > 12 || !schema || typeof schema !== "object") return found;
   const spec = schema as Record<string, any>;
   for (const keyword of ["pattern", "format", "not", "allOf", "if", "uniqueItems", "multipleOf", "propertyNames", "patternProperties"]) {
+    if (keyword === "format" && synthesizableDate(spec)) continue;
     if (spec[keyword] !== undefined) found.push(`${path}: ${keyword}`);
   }
   // An exclusive bound too large for ±1 to change its float representation cannot be stepped

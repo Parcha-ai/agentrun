@@ -192,7 +192,7 @@ test('agentrun-dsl dry-run keeps its exit codes; --strict exits 3 when a check d
   const write = async (name, value) => { const file = join(dir, name); await writeFile(file, JSON.stringify(value)); return file; };
   const plain = { v: 2, name: 'dry', schemas: { A: { type: 'object', properties: { n: { type: 'number' } } } }, output: { schemaId: 'A' }, root: { node: 'code', label: 'c', code: '() => ({ n: 1 })' } };
   const passed = await write('passed.json', plain);
-  const notRun = await write('not-run.json', { ...plain, schemas: { A: { type: 'object', properties: { n: { type: 'string', format: 'date' } } } }, root: { node: 'code', label: 'c', code: '() => ({ n: "2026-01-01" })' } });
+  const notRun = await write('not-run.json', { ...plain, schemas: { A: { type: 'object', properties: { n: { type: 'string', format: 'date-time' } } } }, root: { node: 'code', label: 'c', code: '() => ({ n: "2026-01-01T00:00:00Z" })' } });
   const failed = await write('failed.json', { ...plain, root: { node: 'code', label: 'c', code: '() => ({ n: "one" })' } });
   const run = (...args) => spawnSync(process.execPath, [cli, ...args], { encoding: 'utf8', timeout: 10_000 });
   const exit = (...args) => { const r = run(...args); return [r.status, r.stderr.trim()]; };
